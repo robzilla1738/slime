@@ -4,6 +4,9 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 #include "slime_tasks.h"
 
 #include <assert.h>
@@ -700,9 +703,91 @@ static void test_cross_pool_channel_blocking(void) {
     printf("[c11] cross-pool blocking channel recv/send: PASS\n");
 }
 
+static void sum_u64_leaf(size_t lo, size_t hi, void *out, void *ctx) {
+    (void)ctx;
+    uint64_t acc = 0;
+    for (size_t i = lo; i < hi; i++) acc += (uint64_t)i;
+    *(uint64_t *)out = acc;
+}
+
+static void sum_u64_merge(const void *l, const void *r, void *out, void *ctx) {
+    (void)ctx;
+    *(uint64_t *)out = *(const uint64_t *)l + *(const uint64_t *)r;
+}
+
+static void pf_nested_leaf(size_t lo, size_t hi, void *out, void *ctx) {
+    (void)ctx;
+    uint64_t id = 0, sub = 0;
+    size_t n = hi - lo;
+    assert(slime_par_for_reduce(2, n, 4, sizeof(uint64_t), &sub, &id, sum_u64_leaf, sum_u64_merge, NULL));
+    /* Shift sum(0..n) by n * lo to equal sum(lo..hi). */
+    *(uint64_t *)out = sub + (uint64_t)n * (uint64_t)lo;
+}
+
+typedef struct {
+    size_t threads;
+    uint64_t expected;
+    int iters;
+} pf_conc_arg_t;
+
+static void *pf_conc_thread(void *arg) {
+    pf_conc_arg_t *a = (pf_conc_arg_t *)arg;
+    uint64_t id = 0;
+    for (int i = 0; i < a->iters; i++) {
+        uint64_t out = 0;
+        assert(slime_par_for_reduce(a->threads, 1024, 32, sizeof(uint64_t), &out, &id, sum_u64_leaf, sum_u64_merge, NULL));
+        assert(out == a->expected);
+    }
+    return NULL;
+}
+
+static void test_par_for_pool_reuse_nested_and_concurrent(void) {
+    const uint64_t id = 0;
+    const uint64_t exp_1024 = (1024ULL * 1023ULL) / 2ULL;
+    /* Repeated calls resizing active pool down and back up. */
+    const size_t seq[] = { 4, 2, 4, 8, 1, 3, 4 };
+    for (int r = 0; r < 20; r++) {
+        for (size_t i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+            uint64_t out = 0;
+            assert(slime_par_for_reduce(seq[i], 1024, 32, sizeof(uint64_t), &out, &id, sum_u64_leaf, sum_u64_merge, NULL));
+            assert(out == exp_1024);
+        }
+    }
+    /* Nested par_for inside map_leaf must fall back cleanly without deadlock. */
+    uint64_t nested = 0;
+    assert(slime_par_for_reduce(4, 256, 32, sizeof(uint64_t), &nested, &id, pf_nested_leaf, sum_u64_merge, NULL));
+    assert(nested == (256ULL * 255ULL) / 2ULL);
+    /* Concurrent callers share or fall back cleanly under TSan. */
+    pthread_t th[4];
+    pf_conc_arg_t args[4] = {
+        { 4, exp_1024, 40 }, { 2, exp_1024, 40 }, { 4, exp_1024, 40 }, { 3, exp_1024, 40 }
+    };
+    for (int i = 0; i < 4; i++) assert(pthread_create(&th[i], NULL, pf_conc_thread, &args[i]) == 0);
+    for (int i = 0; i < 4; i++) assert(pthread_join(th[i], NULL) == 0);
+#ifndef _WIN32
+    /* Child after fork() must bypass dead parent pool threads and exit cleanly. */
+    fflush(stdout);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        alarm(5);
+        uint64_t child_out = 0;
+        if (!slime_par_for_reduce(4, 1024, 32, sizeof(uint64_t), &child_out, &id, sum_u64_leaf, sum_u64_merge, NULL)
+            || child_out != exp_1024) {
+            _exit(2);
+        }
+        exit(0); /* intentionally exercises atexit(pf_pool_shutdown) in child */
+    }
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+#endif
+    printf("[c11] par_for_reduce persistent pool reuse/nested/concurrent: PASS\n");
+}
+
 int main(void) {
     test_worker_cannot_destroy_borrowed_pool();
     test_cross_pool_channel_blocking();
+    test_par_for_pool_reuse_nested_and_concurrent();
     test_cancel_with_borrow();
     test_100k_parked();
     test_par_for_bit_exact();

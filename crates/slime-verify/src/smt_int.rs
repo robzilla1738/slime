@@ -7,6 +7,7 @@
 //! returns `None` so the caller uses exact fixed-width `QF_BV` instead.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use crate::ir::{AssignTarget, VBinOp, VExpr, VExprKind, VFunction, VPattern, VProgram, VStmt, VUnaryOp};
 use crate::smt::{run_z3_raw, SmtOutcome, Z3RawStatus};
@@ -262,6 +263,38 @@ fn scan_dec(e: &VExpr, out: &mut bool) {
     }
 }
 
+/// All queries for one proof share the same wall clock, including retries.
+struct ProofBudget<'a> {
+    z3_path: &'a str,
+    started: Instant,
+    limit_ms: u64,
+}
+
+impl<'a> ProofBudget<'a> {
+    fn new(z3_path: &'a str, limit_ms: u64) -> Self {
+        Self { z3_path, started: Instant::now(), limit_ms }
+    }
+
+    fn remaining_ms(&self) -> u64 {
+        Duration::from_millis(self.limit_ms)
+            .saturating_sub(self.started.elapsed())
+            .as_millis() as u64
+    }
+
+    fn check(&self, script: &str, stage_cap_ms: u64) -> Z3RawStatus {
+        let available = self.remaining_ms().min(stage_cap_ms);
+        if available == 0 {
+            return Z3RawStatus::Timeout;
+        }
+        let result = run_z3_raw(self.z3_path, script, available);
+        if self.remaining_ms() == 0 {
+            Z3RawStatus::Timeout
+        } else {
+            result
+        }
+    }
+}
+
 /// Attempts an exact `Int`+`Array` proof via Z3. Returns `None` if the function uses
 /// bitwise/wrapping/unsupported constructs (never returns a false proof).
 pub(crate) fn verify_with_smt_int(
@@ -269,29 +302,31 @@ pub(crate) fn verify_with_smt_int(
     z3_path: &str,
     timeout_ms: u64,
 ) -> Option<SmtOutcome> {
+    let budget = ProofBudget::new(z3_path, timeout_ms);
     let mut enc = IntEnc::new(program);
     let q = enc.encode_fn(&program.target).ok()?;
     // 1. Check precondition well-formedness before assuming `requires`.
     if !q.pre_traps.is_empty() {
-        match run_z3_raw(z3_path, &q.render_pre(), timeout_ms.min(2_500)) {
+        let pre = q.render_pre();
+        match budget.check(&pre, 2_500) {
             Z3RawStatus::Unsat => {}
             Z3RawStatus::Sat => {
                 // Defer to BV encoder to extract a concrete witness for the precondition trap.
                 return Some(SmtOutcome::Unknown {
                     reason: "precondition trap detected in Int+Array encoder (deferred to BV)".to_owned(),
-                    query: q.render_pre(),
+                    query: pre,
                 });
             }
             Z3RawStatus::Timeout => {
                 return Some(SmtOutcome::Timeout {
                     limit_ms: timeout_ms,
-                    query: q.render_pre(),
+                    query: pre,
                 });
             }
             Z3RawStatus::Unknown(reason) => {
                 return Some(SmtOutcome::Unknown {
                     reason,
-                    query: q.render_pre(),
+                    query: pre,
                 });
             }
         }
@@ -302,35 +337,8 @@ pub(crate) fn verify_with_smt_int(
         timeout_ms
     };
     let script = q.render(&q.vcs);
-    match run_z3_raw(z3_path, &script, main_cap) {
-        Z3RawStatus::Unsat => {
-            let vacuous = if q.preconds.is_empty() {
-                false
-            } else {
-                let vac_script = q.render_vacuity();
-                match run_z3_raw(z3_path, &vac_script, timeout_ms.min(2_000)) {
-                    Z3RawStatus::Unsat => true,
-                    Z3RawStatus::Sat => false,
-                    Z3RawStatus::Timeout => {
-                        return Some(SmtOutcome::Timeout {
-                            limit_ms: timeout_ms,
-                            query: vac_script,
-                        });
-                    }
-                    Z3RawStatus::Unknown(reason) => {
-                        return Some(SmtOutcome::Unknown {
-                            reason: format!("vacuity check unknown: {reason}"),
-                            query: vac_script,
-                        });
-                    }
-                }
-            };
-            Some(SmtOutcome::Proved {
-                vacuous_precondition: vacuous,
-                termination_proved: q.all_loops_terminate,
-                query: script,
-            })
-        }
+    match budget.check(&script, main_cap) {
+        Z3RawStatus::Unsat => Some(q.finish_proof(&budget, script)),
         Z3RawStatus::Sat => {
             // Return Unknown so callers fall back to primary BV model/counterexample cleanly.
             Some(SmtOutcome::Unknown {
@@ -338,34 +346,24 @@ pub(crate) fn verify_with_smt_int(
                 query: script,
             })
         }
-        Z3RawStatus::Unknown(reason) => {
-            if let Some(proved_or_err) = verify_vcs_individually(&q, z3_path, timeout_ms) {
-                return Some(proved_or_err);
+        status @ (Z3RawStatus::Unknown(_) | Z3RawStatus::Timeout) => {
+            if let Some(outcome) = verify_vcs_individually(&q, &budget) {
+                return Some(outcome);
             }
-            Some(SmtOutcome::Unknown {
-                reason,
-                query: script,
-            })
-        }
-        Z3RawStatus::Timeout => {
-            if let Some(proved_or_err) = verify_vcs_individually(&q, z3_path, timeout_ms) {
-                return Some(proved_or_err);
+            if let Z3RawStatus::Unknown(reason) = status {
+                if budget.remaining_ms() > 0 {
+                    return Some(SmtOutcome::Unknown { reason, query: script });
+                }
             }
-            Some(SmtOutcome::Timeout {
-                limit_ms: timeout_ms,
-                query: script,
-            })
+            Some(SmtOutcome::Timeout { limit_ms: timeout_ms, query: script })
         }
     }
 }
 
-fn verify_vcs_individually(
-    q: &Query,
-    z3_path: &str,
-    timeout_ms: u64,
-) -> Option<SmtOutcome> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-    let rem_ms = || deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+fn verify_vcs_individually(q: &Query, budget: &ProofBudget<'_>) -> Option<SmtOutcome> {
+    if budget.remaining_ms() == 0 {
+        return Some(SmtOutcome::Timeout { limit_ms: budget.limit_ms, query: q.render(&q.vcs) });
+    }
     if q.vcs.is_empty() {
         return None;
     }
@@ -401,10 +399,8 @@ fn verify_vcs_individually(
             mods.push((name, a_e, b_e));
         }
     }
-    // Keep the unmutated QF axioms for vacuity checking; only inject Euclidean identities
-    // guarded by `ae >= 0 && be > 0` (exact for truncated-toward-zero div/mod without ever
-    // contradicting negative divisors or negative dividends).
-    let orig_qf_axioms = qf_axioms.clone();
+    // Guard Euclidean identities by ae >= 0 and be > 0 so they agree with
+    // truncated-toward-zero division even when negative inputs are possible.
     let mut replaced_divmod: BTreeSet<String> = BTreeSet::new();
     let mut divmod_pairs: Vec<(String, String, String, String)> = Vec::new();
     for (qn, ae, be) in &divs {
@@ -442,10 +438,9 @@ fn verify_vcs_individually(
     let mut pending_sum_ovf: Vec<(usize, String, String, String, String)> = Vec::new();
 
     for (idx, (_, _, formula)) in q.vcs.iter().enumerate() {
-        let budget = rem_ms();
-        if budget == 0 {
+        if budget.remaining_ms() == 0 {
             return Some(SmtOutcome::Timeout {
-                limit_ms: timeout_ms,
+                limit_ms: budget.limit_ms,
                 query: q.render(&q.vcs),
             });
         }
@@ -474,22 +469,21 @@ fn verify_vcs_individually(
                 if proved_qf.contains(&qf_script) {
                     continue;
                 }
-                if matches!(run_z3_raw(z3_path, &qf_script, budget.min(6_000)), Z3RawStatus::Unsat) {
+                if matches!(budget.check(&qf_script, 6_000), Z3RawStatus::Unsat) {
                     proved_qf.insert(qf_script);
                     continue;
                 }
             }
         }
 
-        let b2 = rem_ms();
-        if b2 == 0 {
+        if budget.remaining_ms() == 0 {
             return Some(SmtOutcome::Timeout {
-                limit_ms: timeout_ms,
+                limit_ms: budget.limit_ms,
                 query: q.render(&q.vcs),
             });
         }
         let one_script = q.render(std::slice::from_ref(&q.vcs[idx]));
-        match run_z3_raw(z3_path, &one_script, b2.min(6_000)) {
+        match budget.check(&one_script, 6_000) {
             Z3RawStatus::Unsat => {
                 if let Some((hyp, s_term, rhs)) = parse_imp_sum_eq(formula) {
                     proved_sum_eqs.insert((hyp, s_term, rhs));
@@ -507,10 +501,9 @@ fn verify_vcs_individually(
             .map(|(_, _, rhs)| rhs.clone());
         let rhs = matched_rhs?;
         let subst = format!("(=> {hyp} (and (>= {rhs} {lo}) (<= {rhs} {hi})))");
-        let budget = rem_ms();
-        if budget == 0 {
+        if budget.remaining_ms() == 0 {
             return Some(SmtOutcome::Timeout {
-                limit_ms: timeout_ms,
+                limit_ms: budget.limit_ms,
                 query: q.render(&q.vcs),
             });
         }
@@ -521,113 +514,25 @@ fn verify_vcs_individually(
             if proved_qf.contains(&qf_script) {
                 continue;
             }
-            if matches!(run_z3_raw(z3_path, &qf_script, budget.min(6_000)), Z3RawStatus::Unsat) {
+            if matches!(budget.check(&qf_script, 6_000), Z3RawStatus::Unsat) {
                 proved_qf.insert(qf_script);
                 continue;
             }
         }
-        let b2 = rem_ms();
-        if b2 == 0 {
+        if budget.remaining_ms() == 0 {
             return Some(SmtOutcome::Timeout {
-                limit_ms: timeout_ms,
+                limit_ms: budget.limit_ms,
                 query: q.render(&q.vcs),
             });
         }
         let one_script = q.render(std::slice::from_ref(&q.vcs[idx]));
-        if !matches!(run_z3_raw(z3_path, &one_script, b2.min(6_000)), Z3RawStatus::Unsat) {
+        if !matches!(budget.check(&one_script, 6_000), Z3RawStatus::Unsat) {
             return None;
         }
     }
 
-    // All VCs independently proved `unsat`; check vacuity honestly.
-    let vacuous = if q.preconds.is_empty() {
-        false
-    } else {
-        let vac_budget = rem_ms().min(2_000);
-        if vac_budget == 0 {
-            return Some(SmtOutcome::Timeout {
-                limit_ms: timeout_ms,
-                query: q.render_vacuity(),
-            });
-        }
-        let vac_script = q.render_vacuity();
-        match run_z3_raw(z3_path, &vac_script, vac_budget) {
-            Z3RawStatus::Unsat => true,
-            Z3RawStatus::Sat => false,
-            Z3RawStatus::Timeout | Z3RawStatus::Unknown(_)
-                if q.preconds.iter().all(|p| {
-                    !p.contains("slice_sum")
-                        && !p.contains("dec_val")
-                        && !p.contains("forall")
-                        && !p.contains("exists")
-                }) =>
-            {
-                // Preconditions do not mention ghost functions or quantifiers;
-                // use unmutated original QF axioms so injected lemmas can never fake vacuity.
-                let qf_vac = render_custom_check(&qf_decls, &orig_qf_axioms, &qf_pres);
-                let b_qf = rem_ms().min(1_500);
-                if b_qf == 0 {
-                    return Some(SmtOutcome::Timeout {
-                        limit_ms: timeout_ms,
-                        query: vac_script,
-                    });
-                }
-                match run_z3_raw(z3_path, &qf_vac, b_qf) {
-                    Z3RawStatus::Unsat => true,
-                    Z3RawStatus::Sat => false,
-                    Z3RawStatus::Timeout => {
-                        return Some(SmtOutcome::Timeout {
-                            limit_ms: timeout_ms,
-                            query: qf_vac,
-                        });
-                    }
-                    Z3RawStatus::Unknown(reason) => {
-                        return Some(SmtOutcome::Unknown {
-                            reason: format!("vacuity check unknown: {reason}"),
-                            query: qf_vac,
-                        });
-                    }
-                }
-            }
-            Z3RawStatus::Timeout => {
-                return Some(SmtOutcome::Timeout {
-                    limit_ms: timeout_ms,
-                    query: vac_script,
-                });
-            }
-            Z3RawStatus::Unknown(reason) => {
-                return Some(SmtOutcome::Unknown {
-                    reason: format!("vacuity check unknown: {reason}"),
-                    query: vac_script,
-                });
-            }
-        }
-    };
-    Some(SmtOutcome::Proved {
-        vacuous_precondition: vacuous,
-        termination_proved: q.all_loops_terminate,
-        query: q.render(&q.vcs),
-    })
-}
-
-fn render_custom_check(decls: &[String], axioms: &[String], pres: &[String]) -> String {
-    let mut s = String::from("(set-logic ALL)\n");
-    for d in decls {
-        s.push_str(d);
-        s.push('\n');
-    }
-    for a in axioms {
-        s.push_str("(assert ");
-        s.push_str(a);
-        s.push_str(")\n");
-    }
-    for p in pres {
-        s.push_str("(assert ");
-        s.push_str(p);
-        s.push_str(")\n");
-    }
-    s.push_str("(check-sat)\n");
-    s
+    // The same input contract applies whether VCs were proved jointly or separately.
+    Some(q.finish_proof(budget, q.render(&q.vcs)))
 }
 
 fn render_custom(decls: &[String], axioms: &[String], pres: &[String], formula: &str) -> String {
@@ -871,6 +776,8 @@ impl Sym {
 }
 
 struct Query {
+    input_decl_count: usize,
+    input_axiom_count: usize,
     decls: Vec<String>,
     axioms: Vec<String>,
     preconds: Vec<String>,
@@ -940,22 +847,46 @@ impl Query {
 
     fn render_vacuity(&self) -> String {
         let mut s = String::from("(set-logic ALL)\n");
-        for d in &self.decls {
+        for d in &self.decls[..self.input_decl_count] {
             s.push_str(d);
             s.push('\n');
         }
-        for a in &self.axioms {
+        for formula in self.axioms[..self.input_axiom_count].iter().chain(&self.preconds) {
             s.push_str("(assert ");
-            s.push_str(a);
-            s.push_str(")\n");
-        }
-        for p in &self.preconds {
-            s.push_str("(assert ");
-            s.push_str(p);
+            s.push_str(formula);
             s.push_str(")\n");
         }
         s.push_str("(check-sat)\n");
         s
+    }
+
+    fn finish_proof(&self, budget: &ProofBudget<'_>, query: String) -> SmtOutcome {
+        if budget.remaining_ms() == 0 {
+            return SmtOutcome::Timeout { limit_ms: budget.limit_ms, query };
+        }
+        let vacuous_precondition = if self.preconds.is_empty() {
+            false
+        } else {
+            let script = self.render_vacuity();
+            match budget.check(&script, 2_000) {
+                Z3RawStatus::Unsat => true,
+                Z3RawStatus::Sat => false,
+                Z3RawStatus::Timeout => {
+                    return SmtOutcome::Timeout { limit_ms: budget.limit_ms, query: script };
+                }
+                Z3RawStatus::Unknown(reason) => {
+                    return SmtOutcome::Unknown {
+                        reason: format!("vacuity check unknown: {reason}"),
+                        query: script,
+                    };
+                }
+            }
+        };
+        SmtOutcome::Proved {
+            vacuous_precondition,
+            termination_proved: self.all_loops_terminate,
+            query,
+        }
     }
 }
 
@@ -1168,6 +1099,11 @@ impl<'a> IntEnc<'a> {
             self.preconds.push(b.clone());
             acc_pre = and_s(&acc_pre, &b);
         }
+        // Encoding appends declarations and axioms as it goes. The input contract
+        // needs every definition emitted so far, including recursive ghost axioms
+        // and quantified bounds, but no assumptions about a particular body.
+        let input_decl_count = self.decls.len();
+        let input_axiom_count = self.axioms.len();
         let mut st = State {
             env,
             var_tys,
@@ -1202,6 +1138,8 @@ impl<'a> IntEnc<'a> {
             }
         }
         Ok(Query {
+            input_decl_count,
+            input_axiom_count,
             decls: std::mem::take(&mut self.decls),
             axioms: std::mem::take(&mut self.axioms),
             preconds: std::mem::take(&mut self.preconds),
@@ -2105,3 +2043,6 @@ fn get_field_path(cur: &Sym, target: &AssignTarget) -> Result<Sym, ()> {
         AssignTarget::Index { .. } => Err(()),
     }
 }
+
+#[cfg(test)]
+mod tests;

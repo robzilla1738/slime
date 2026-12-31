@@ -21,18 +21,30 @@ export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
 if [[ "$platform" == macos-* ]]; then
   export CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed
 fi
-build=(cargo build --locked --release -p slime-cli --bin slime)
+args=(--locked --release -p slime-cli --bin slime --message-format=json-render-diagnostics)
+build=(cargo build "${args[@]}")
 case "$profile" in
-  standard) ;;
+  standard)
+    if [[ "$platform" == linux-x86_64 ]]; then
+      # Group similar functions within DEFLATE's 32 KiB window. Restrict
+      # section ordering to the final link of the installer executable.
+      build=(cargo rustc "${args[@]}" --
+        '-Clink-arg=-Wl,--bp-compression-sort-section=.text.*')
+    fi
+    ;;
   compact)
     export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
     build+=(--offline --config tools/dist/linux-kit.toml)
     case "$platform" in
       macos-arm64) build+=(--config tools/dist/macos-kit.toml) ;;
-      linux-x86_64) build+=(--config tools/dist/linux-x86-kit.toml) ;;
+      linux-x86_64)
+        # Let LLD fold identical sections only when their addresses are insignificant.
+        CARGO_ENCODED_RUSTFLAGS+=$'\x1f-Clink-arg=-Wl,--icf=safe'
+        build+=(--config tools/dist/linux-x86-kit.toml)
+        ;;
       *) echo "No compact compiler profile for $platform" >&2; exit 2 ;;
     esac
     ;;
   *) echo "Unknown compiler profile $profile" >&2; exit 2 ;;
 esac
-"${build[@]}" --message-format=json-render-diagnostics | python3 -B tools/dist/compiler_path.py
+"${build[@]}" | python3 -B tools/dist/compiler_path.py

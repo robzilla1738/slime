@@ -919,7 +919,25 @@ impl Notifications {
             } else {
                 Duration::from_millis(120)
             };
-            let (wakeup, hint, detected, refresh) = self.receive(inputs, timeout);
+            let event = self.receive(inputs, timeout);
+            #[cfg(target_os = "macos")]
+            let (event, snapshot) = if event.0 == "poll" && self.watcher.is_some() {
+                // A write can queue a vnode just after the wait expires, while
+                // hashing the fallback snapshot. Consult the kernel again before
+                // publishing a poll and leaving the edit's notification behind.
+                let before = inputs.snapshot();
+                if before == inputs.files {
+                    continue;
+                }
+                let late = self.receive(inputs, Duration::ZERO);
+                let matched = late.1.as_ref().is_some_and(|path| {
+                    before.get(path) != inputs.files.get(path)
+                });
+                (if matched { late } else { event }, Some(before))
+            } else {
+                (event, None)
+            };
+            let (wakeup, hint, detected, refresh) = event;
             // Only diagnostics may speculate on one source. Tests and live
             // reload always settle the complete snapshot before execution.
             let check = hint.filter(|_| check_only).and_then(|path| {
@@ -942,6 +960,9 @@ impl Notifications {
             let before_closed = self.writes.closed_snapshot();
             #[cfg(not(target_os = "linux"))]
             let before_closed = ();
+            #[cfg(target_os = "macos")]
+            let before = snapshot.unwrap_or_else(|| inputs.snapshot());
+            #[cfg(not(target_os = "macos"))]
             let before = inputs.snapshot();
             if let Some(files) = self.settle_from(inputs, before, check_only, before_closed) {
                 return Change {

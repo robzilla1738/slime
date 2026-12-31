@@ -538,24 +538,24 @@ static slime_io_err_t os_reactor_poll(void *ctx, uint64_t timeout_ms, slime_reac
 #elif defined(SLIME_USE_EPOLL)
     struct epoll_event evs[32];
     int cap = (max_events < 32) ? (int)max_events : 32;
-    int wait_ms = (timeout_ms > (uint64_t)INT_MAX) ? INT_MAX : (int)timeout_ms;
+    /* Retry EINTR against the original monotonic deadline or earlier timer. */
     uint64_t now = os_clock_now_ns(o);
-    for (size_t i = 0; i < o->timer_count; i++) {
-        if (o->timers[i].deadline_ns <= now) { wait_ms = 0; break; }
-        uint64_t d = o->timers[i].deadline_ns - now;
-        uint64_t rem = (d > UINT64_MAX - 999999ULL) ? (uint64_t)INT_MAX : (d + 999999ULL) / 1000000ULL;
-        if (rem < (uint64_t)wait_ms) wait_ms = (int)rem;
+    uint64_t span = (timeout_ms > INT_MAX ? INT_MAX : timeout_ms) * 1000000ULL;
+    uint64_t deadline = span > UINT64_MAX - now ? UINT64_MAX : now + span;
+    for (size_t i = 0; i < o->timer_count; i++)
+        if (o->timers[i].deadline_ns < deadline) deadline = o->timers[i].deadline_ns;
+    int n;
+    for (;;) {
+        uint64_t remaining = deadline > now ? deadline - now : 0;
+        n = epoll_wait(o->reactor_fd, evs, cap, (int)((remaining + 999999ULL) / 1000000ULL));
+        if (n < 0 && errno != EINTR) return map_errno(errno);
+        if (n > 0 || (now = os_clock_now_ns(o)) >= deadline) break;
     }
-    int n = epoll_wait(o->reactor_fd, evs, cap, wait_ms);
-    if (n < 0) return (errno == EINTR) ? SLIME_IO_OK : map_errno(errno);
     size_t out = 0;
-    for (int i = 0; i < n && out < (size_t)cap; i++) {
-        uint32_t mask = 0;
-        if (evs[i].events & EPOLLIN) mask |= SLIME_EV_READ;
-        if (evs[i].events & EPOLLOUT) mask |= SLIME_EV_WRITE;
-        out_events[out].user_tag = evs[i].data.u64;
-        out_events[out].events = mask;
-        out++;
+    for (; (int)out < n; out++) {
+        out_events[out].user_tag = evs[out].data.u64;
+        out_events[out].events = (evs[out].events & EPOLLIN ? SLIME_EV_READ : 0) |
+                                 (evs[out].events & EPOLLOUT ? SLIME_EV_WRITE : 0);
     }
     if (out < (size_t)cap && o->timer_count > 0) {
         uint64_t tids[32];

@@ -2,6 +2,25 @@
 //! access to Slime field definitions or compiler-private helper functions.
 use std::{fs, process::Command};
 
+// The Windows archive targets the MSVC runtime. A MinGW cc on PATH
+// supplies a different stack probe, even though both produce x64 COFF.
+const CC: &str = if cfg!(windows) { "clang" } else { "cc" };
+const CXX: &str = if cfg!(windows) { "clang++" } else { "c++" };
+const HOSTS: [(&str, &str, &str); 2] = [
+    (CC, "-std=c11", "client.c"),
+    (CXX, "-std=c++17", "client.cpp"),
+];
+const CLIENT: &str = if cfg!(windows) { "client.exe" } else { "client" };
+const INVALID_BOOL: &str = if cfg!(windows) { "invalid_bool.exe" } else { "invalid_bool" };
+
+fn host_driver(compiler: &str) -> Command {
+    let mut driver = Command::new(compiler);
+    if cfg!(windows) {
+        driver.args(["-target", slime_llvm::emit::host_triple()]);
+    }
+    driver
+}
+
 fn run(command: &mut Command) -> Vec<u8> {
     let result = command.output().expect("launch native tool");
     assert!(
@@ -76,7 +95,7 @@ fn c_header_digest_tracks_layout_on_native_builds_and_reuse() {
                 ),
             )
             .expect("write C layout assertions");
-            run(Command::new("cc").current_dir(&dir).args([
+            run(host_driver(CC).current_dir(&dir).args([
                 "-std=c11", "-fsyntax-only", "-I", &warm, "layout.c",
             ]));
         }
@@ -135,12 +154,9 @@ fn c_and_cpp_own_and_transfer_native_records() {
             return 0;
         }
     "#;
-    for (compiler, standard, file) in [
-        ("cc", "-std=c11", "client.c"),
-        ("c++", "-std=c++17", "client.cpp"),
-    ] {
+    for (compiler, standard, file) in HOSTS {
         fs::write(dir.join(file), client).expect("write embedding client");
-        run(Command::new(compiler).current_dir(&dir).args([
+        run(host_driver(compiler).current_dir(&dir).args([
             standard,
             "-Wall",
             "-Werror",
@@ -148,9 +164,9 @@ fn c_and_cpp_own_and_transfer_native_records() {
             file,
             "libowners.a",
             "-o",
-            "client",
+            CLIENT,
         ]));
-        run(&mut Command::new(dir.join("client")));
+        run(&mut Command::new(dir.join(CLIENT)));
     }
     fs::remove_dir_all(dir).expect("clean native handle fixture");
 }
@@ -215,7 +231,7 @@ int main(void) {
                 "--out",
                 ".",
             ]));
-        let mut cc = Command::new("cc");
+        let mut cc = host_driver(CC);
         cc.current_dir(&dir).args([
             "-std=c11",
             "-Wall",
@@ -226,9 +242,9 @@ int main(void) {
         if !cfg!(windows) {
             cc.arg("-lm");
         }
-        cc.args(["-o", "client"]);
+        cc.args(["-o", CLIENT]);
         run(&mut cc);
-        run(Command::new(dir.join("client")).current_dir(&dir));
+        run(Command::new(dir.join(CLIENT)).current_dir(&dir));
     }
 }
 
@@ -332,14 +348,11 @@ int main(void) {
             "--out",
             ".",
         ]));
-    for (compiler, standard, file) in [
-        ("cc", "-std=c11", "client.c"),
-        ("c++", "-std=c++17", "client.cpp"),
-    ] {
+    for (compiler, standard, file) in HOSTS {
         if file.ends_with(".cpp") {
             fs::copy(dir.join("client.c"), dir.join(file)).expect("C++ caller");
         }
-        run(Command::new(compiler).current_dir(&dir).args([
+        run(host_driver(compiler).current_dir(&dir).args([
             standard,
             "-Wall",
             "-Werror",
@@ -348,27 +361,27 @@ int main(void) {
             file,
             "libslices.a",
             "-o",
-            "client",
+            CLIENT,
         ]));
-        run(&mut Command::new(dir.join("client")));
+        run(&mut Command::new(dir.join(CLIENT)));
     }
     fs::write(dir.join("invalid_bool.c"),
         "#include \"slices.h\"\nint main(int argc, char **argv) { (void)argv; if (argc > 1) { uint8_t bad = 2; flip_bool(&bad); } else { echo_bool(2); } return 0; }\n")
         .expect("write invalid bool caller");
-    run(Command::new("cc").current_dir(&dir).args([
+    run(host_driver(CC).current_dir(&dir).args([
         "-std=c11",
         "-Wall",
         "-Werror",
         "invalid_bool.c",
         "libslices.a",
         "-o",
-        "invalid_bool",
+        INVALID_BOOL,
     ]));
-    let invalid = Command::new(dir.join("invalid_bool"))
+    let invalid = Command::new(dir.join(INVALID_BOOL))
         .status()
         .expect("run invalid bool caller");
     assert_eq!(invalid.code(), Some(13));
-    let invalid_ref = Command::new(dir.join("invalid_bool"))
+    let invalid_ref = Command::new(dir.join(INVALID_BOOL))
         .arg("ref")
         .status()
         .expect("run invalid bool reference caller");
@@ -446,14 +459,11 @@ int main(int argc, char **argv) {
             "--out",
             ".",
         ]));
-    for (compiler, standard, file) in [
-        ("cc", "-std=c11", "client.c"),
-        ("c++", "-std=c++17", "client.cpp"),
-    ] {
+    for (compiler, standard, file) in HOSTS {
         if file.ends_with(".cpp") {
             fs::copy(dir.join("client.c"), dir.join(file)).expect("C++ caller");
         }
-        run(Command::new(compiler).current_dir(&dir).args([
+        run(host_driver(compiler).current_dir(&dir).args([
             standard,
             "-Wall",
             "-Werror",
@@ -461,11 +471,11 @@ int main(int argc, char **argv) {
             file,
             "librecords.a",
             "-o",
-            "client",
+            CLIENT,
         ]));
-        run(&mut Command::new(dir.join("client")));
+        run(&mut Command::new(dir.join(CLIENT)));
         for case in ["record", "option", "bool", "field", "copy", "pass", "mut"] {
-            let invalid = Command::new(dir.join("client"))
+            let invalid = Command::new(dir.join(CLIENT))
                 .arg(case)
                 .status()
                 .expect("run invalid bool record caller");
@@ -576,14 +586,11 @@ int main(void) {
             "--out",
             ".",
         ]));
-    for (compiler, standard, file) in [
-        ("cc", "-std=c11", "client.c"),
-        ("c++", "-std=c++17", "client.cpp"),
-    ] {
+    for (compiler, standard, file) in HOSTS {
         if file.ends_with(".cpp") {
             fs::copy(dir.join("client.c"), dir.join(file)).expect("C++ caller");
         }
-        run(Command::new(compiler).current_dir(&dir).args([
+        run(host_driver(compiler).current_dir(&dir).args([
             standard,
             "-Wall",
             "-Werror",
@@ -591,9 +598,9 @@ int main(void) {
             file,
             "libarrays.a",
             "-o",
-            "client",
+            CLIENT,
         ]));
-        run(&mut Command::new(dir.join("client")));
+        run(&mut Command::new(dir.join(CLIENT)));
     }
 }
 
@@ -616,7 +623,7 @@ fn c_tagged_values_translate_payloads_and_validate_tags() {
                 "--out",
                 ".",
             ]));
-        let mut cc = Command::new("cc");
+        let mut cc = host_driver(CC);
         cc.current_dir(&dir).args([
             "-std=c11",
             "-Wall",
@@ -627,10 +634,10 @@ fn c_tagged_values_translate_payloads_and_validate_tags() {
         if !cfg!(windows) {
             cc.arg("-lm");
         }
-        cc.args(["-o", "client"]);
+        cc.args(["-o", CLIENT]);
         run(&mut cc);
-        run(Command::new(dir.join("client")).current_dir(&dir));
-        let invalid = Command::new(dir.join("client"))
+        run(Command::new(dir.join(CLIENT)).current_dir(&dir));
+        let invalid = Command::new(dir.join(CLIENT))
             .arg("invalid")
             .status()
             .expect("invalid tag");
@@ -668,12 +675,9 @@ fn native_views_preserve_foreign_storage_across_calls_and_splits() {
                 "unexpected allocator {allocator} in {profile}"
             );
         }
-        for (compiler, standard, file) in [
-            ("cc", "-std=c11", "client.c"),
-            ("c++", "-std=c++17", "client.cpp"),
-        ] {
+        for (compiler, standard, file) in HOSTS {
             fs::write(dir.join(file), include_str!("fixtures/tagged_views.c")).expect("C client");
-            run(Command::new(compiler).current_dir(&dir).args([
+            run(host_driver(compiler).current_dir(&dir).args([
                 standard,
                 "-Wall",
                 "-Werror",
@@ -681,9 +685,9 @@ fn native_views_preserve_foreign_storage_across_calls_and_splits() {
                 file,
                 "libtagged_views.a",
                 "-o",
-                "client",
+                CLIENT,
             ]));
-            run(&mut Command::new(dir.join("client")));
+            run(&mut Command::new(dir.join(CLIENT)));
             for (case, code) in [
                 ("tag", 13),
                 ("bool", 13),
@@ -694,7 +698,7 @@ fn native_views_preserve_foreign_storage_across_calls_and_splits() {
                 ("null", 3),
                 ("bounds", 3),
             ] {
-                let status = Command::new(dir.join("client"))
+                let status = Command::new(dir.join(CLIENT))
                     .arg(case)
                     .status()
                     .expect("negative client");
@@ -725,12 +729,9 @@ fn nested_slice_descriptors_expand_through_tuples_arrays_and_tags() {
             "--out",
             ".",
         ]));
-    for (compiler, standard, file) in [
-        ("cc", "-std=c11", "client.c"),
-        ("c++", "-std=c++17", "client.cpp"),
-    ] {
+    for (compiler, standard, file) in HOSTS {
         fs::write(dir.join(file), include_str!("fixtures/nested_views.c")).expect("C client");
-        run(Command::new(compiler).current_dir(&dir).args([
+        run(host_driver(compiler).current_dir(&dir).args([
             standard,
             "-Wall",
             "-Werror",
@@ -738,11 +739,11 @@ fn nested_slice_descriptors_expand_through_tuples_arrays_and_tags() {
             file,
             "libnested_views.a",
             "-o",
-            "client",
+            CLIENT,
         ]));
-        run(&mut Command::new(dir.join("client")));
+        run(&mut Command::new(dir.join(CLIENT)));
         for (case, code) in [("bool", 13), ("tag", 13), ("bounds", 3)] {
-            let status = Command::new(dir.join("client"))
+            let status = Command::new(dir.join(CLIENT))
                 .arg(case)
                 .status()
                 .expect("invalid nested view");
@@ -779,7 +780,7 @@ fn optimized_library_dwarf_survives_the_client_link() {
     assert!(sections.status.success());
     assert!(!String::from_utf8_lossy(&sections.stdout).contains("__DWARF"));
     for exe in ["shipping", "symbols"] {
-        let mut cc = Command::new("cc");
+        let mut cc = host_driver(CC);
         cc.current_dir(&dir).args(["-g", "client.c"]);
         if exe == "symbols" {
             cc.arg("libcalc.o.debug");
@@ -826,9 +827,44 @@ int main(void) {
     )
     .expect("write consumer");
     for archives in [["north/libnorth.a", "south/libsouth.a"], ["south/libsouth.a", "north/libnorth.a"]] {
-        run(Command::new("cc").current_dir(&dir).args(["-std=c11", "client.c"])
-            .args(archives).args(["-o", "client"]));
-        run(Command::new(dir.join("client")).current_dir(&dir));
+        run(host_driver(CC).current_dir(&dir).args(["-std=c11", "client.c"])
+            .args(archives).args(["-o", CLIENT]));
+        run(Command::new(dir.join(CLIENT)).current_dir(&dir));
     }
     fs::remove_dir_all(dir).expect("clean link fixture");
+}
+
+#[test]
+fn c_and_cpp_resolve_the_native_targets_stack_probe() {
+    let dir = std::env::temp_dir().join(format!("slime-stack-probe-{}", std::process::id()));
+    fs::create_dir(&dir).expect("create stack probe fixture");
+    // Keep the probe independent of changes to Slime's aggregate lowering.
+    // A stack frame this large requires the target CRT's stack probe on x64 Windows.
+    fs::write(
+        dir.join("probe.c"),
+        "int probe(int index) { volatile char page[16384]; page[index] = 42; return page[index]; }\n",
+    )
+    .expect("write probe");
+    run(Command::new("clang").current_dir(&dir).args([
+        "-target",
+        slime_llvm::emit::host_triple(),
+        "-std=c11",
+        "-O0",
+        "-c",
+        "probe.c",
+        "-o",
+        "probe.o",
+    ]));
+    for (compiler, standard, file) in HOSTS {
+        fs::write(
+            dir.join(file),
+            "#ifdef __cplusplus\nextern \"C\"\n#endif\nint probe(int);\nint main(void) { return probe(8192) != 42; }\n",
+        )
+        .expect("write caller");
+        run(host_driver(compiler).current_dir(&dir).args([
+            standard, "-Wall", "-Werror", file, "probe.o", "-o", CLIENT,
+        ]));
+        run(&mut Command::new(dir.join(CLIENT)));
+    }
+    fs::remove_dir_all(dir).expect("clean stack probe fixture");
 }

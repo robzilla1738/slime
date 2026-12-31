@@ -2,7 +2,7 @@
 # Unified Slime CI / verification ratchet script (23 gates).
 # Runs:
 #   1. Host toolchain smoke verification (tools/check_env.sh --verify)
-#   2. Root Rust workspace tests (`cargo test --workspace --no-fail-fast`)
+#   2. Root Rust workspace binaries and doctests (all failures reported)
 #   3. Root Rust workspace strict lint (`cargo clippy --workspace --all-targets -- -D warnings`)
 #   4. Benchmark provenance, statistics and contract evaluator (bench/test_harness.mjs)
 #   5. Web runtime self-tests
@@ -44,6 +44,10 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT" || exit 1
+if [[ ${SLIME_STANDALONE_TARGET_DIR-/} != /* ]]; then
+  echo "SLIME_STANDALONE_TARGET_DIR must be absolute" >&2
+  exit 2
+fi
 
 PASS=0
 FAIL=0
@@ -358,8 +362,13 @@ run_step "toolchain: tools/check_env.sh --verify" ./tools/check_env.sh --verify
 if [ "$RUNTIME_ONLY" -eq 0 ]; then
   if [ -f Cargo.toml ]; then
     # Separate wall-clock steal-sensitive timing budgets into tools/perf_gate.sh (release mode).
-    run_step "rust workspace: cargo test --workspace --no-fail-fast" \
-      env SLIME_ENFORCE_TIMING=0 cargo test --workspace --no-fail-fast
+    if [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_OS:-}" == Linux ]]; then
+      run_step "rust workspace: all binaries and doctests" \
+        env SLIME_ENFORCE_TIMING=0 bash tools/ci_linux_workspace.sh
+    else
+      run_step "rust workspace: cargo test --workspace --no-fail-fast" \
+        env SLIME_ENFORCE_TIMING=0 cargo test --workspace --no-fail-fast
+    fi
     run_step "editor navigation: 10,000 mixed edits and 100,000 repository edits" \
       env -u R13_ATTACK_FILES -u R13_ATTACK_EDITS -u R13_ATTACK_SEED \
       cargo test --locked --release -p slime-db --test editor_identity --test r13_repo_attack -- --nocapture
@@ -387,9 +396,13 @@ if [ "$RUNTIME_ONLY" -eq 0 ]; then
     [ -f "$manifest" ] || continue
     if grep -q '^\[workspace\]' "$manifest"; then
       crate_dir="$(dirname "$manifest")"
-      run_step "standalone ($crate_dir): cargo test" cargo test --manifest-path "$manifest"
+      standalone=(--manifest-path "$manifest")
+      if [[ -n "${SLIME_STANDALONE_TARGET_DIR:-}" ]]; then
+        standalone+=(--target-dir "$SLIME_STANDALONE_TARGET_DIR/${crate_dir##*/}")
+      fi
+      run_step "standalone ($crate_dir): cargo test" cargo test "${standalone[@]}"
       run_step "standalone ($crate_dir): cargo clippy -D warnings" \
-        cargo clippy --manifest-path "$manifest" --all-targets -- -D warnings
+        cargo clippy "${standalone[@]}" --all-targets -- -D warnings
     fi
   done
 fi

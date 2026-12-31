@@ -1,0 +1,246 @@
+//! A token-preserving layout pass. A quoted literal or comment is one
+//! opaque run, including any internal newlines or significant spaces.
+
+@no_alloc
+fn ident(c: u8) -> bool {
+    c == 95u8 || c >= 128u8 || (c >= 65u8 && c <= 90u8) ||
+        (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+}
+
+// Returns start when 'r' is an identifier rather than a raw prefix.
+@no_alloc
+fn raw_end(src: [u8], start: usize) -> usize {
+    if start > 0usize && ident(src[start - 1usize]) { return start }
+    let mut i = start + 1usize
+    while i < src.len() && src[i] == 35u8 { i += 1usize }
+    if i == src.len() || src[i] != 34u8 { return start }
+    let hashes = i - start - 1usize
+    i += 1usize
+    while i < src.len() {
+        let c = src[i]
+        i += 1usize
+        if c == 34u8 {
+            let mut n = 0usize
+            while n < hashes && i < src.len() && src[i] == 35u8 {
+                i += 1usize
+                n += 1usize
+            }
+            if n == hashes { return i }
+        }
+    }
+    i
+}
+
+@no_alloc
+fn char_end(src: [u8], start: usize) -> usize {
+    let mut i = start + 1usize
+    if i < src.len() && ident(src[i]) {
+        while i < src.len() && ident(src[i]) { i += 1usize }
+        if i == src.len() || src[i] != 39u8 { return i } // loop label
+    }
+    while i < src.len() {
+        let c = src[i]
+        i += 1usize
+        if c == 39u8 || c == 10u8 { break }
+        if c == 92u8 && i < src.len() { i += 1usize }
+    }
+    i
+}
+
+@no_alloc
+fn quote_end(src: [u8], start: usize, interpolate: bool, mut stack: [u8]) -> usize {
+    let mut i = start + 1usize
+    let mut depth = 0usize
+    let mut quoted = true
+    while i < src.len() {
+        let c = src[i]
+        i += 1usize
+        if c == 92u8 && i < src.len() {
+            let escape = src[i]
+            i += 1usize
+            if escape == 117u8 && i < src.len() && src[i] == 123u8 {
+                while i < src.len() && src[i] != 125u8 { i += 1usize }
+                if i < src.len() { i += 1usize }
+            }
+        } else if c == 34u8 {
+            if depth == 0usize { return i }
+            quoted = !quoted
+        } else if interpolate {
+            if c == 123u8 {
+                if quoted && i < src.len() && src[i] == 123u8 {
+                    i += 1usize
+                } else {
+                    stack[depth] = if quoted { 1u8 } else { 0u8 }
+                    depth += 1usize
+                    quoted = false
+                }
+            } else if !quoted && c == 125u8 {
+                depth -= 1usize
+                quoted = stack[depth] == 1u8
+            } else if !quoted && c == 39u8 {
+                i = char_end(src, i - 1usize)
+            } else if !quoted && c == 114u8 {
+                let end = raw_end(src, i - 1usize)
+                if end > i { i = end }
+            }
+        }
+    }
+    i
+}
+
+@no_alloc
+fn block_end(src: [u8], start: usize) -> usize {
+    let mut i = start + 2usize
+    let mut depth = 1usize
+    while i + 1usize < src.len() {
+        if src[i] == 47u8 && src[i + 1usize] == 42u8 {
+            depth += 1usize
+            i += 2usize
+        } else if src[i] == 42u8 && src[i + 1usize] == 47u8 {
+            depth -= 1usize
+            i += 2usize
+            if depth == 0usize { return i }
+        } else {
+            i += 1usize
+        }
+    }
+    src.len()
+}
+
+@no_alloc
+fn assignment(src: [u8], pos: usize) -> bool {
+    if pos + 1usize < src.len() && (src[pos + 1usize] == 61u8 || src[pos + 1usize] == 62u8) {
+        return false
+    }
+    if pos == 0usize { return true }
+    let c = src[pos - 1usize]
+    c != 61u8 && c != 33u8 && c != 60u8 && c != 62u8 && c != 43u8 &&
+        c != 45u8 && c != 42u8 && c != 47u8 && c != 37u8 && c != 38u8 &&
+        c != 94u8 && c != 124u8 && c != 46u8
+}
+
+@no_alloc
+fn report(mut lint: [u32], count: usize, pos: usize, rule: u32) -> usize {
+    if count + 1usize >= lint.len() { return count }
+    lint[count] = rule
+    lint[count + 1usize] = pos.to_u32()
+    count + 2usize
+}
+
+// A newline-leading minus or || is binary only when its indentation is
+// greater than the left expression's. That expression can start many
+// lines earlier. Retain all relative columns in such a file and expand
+// tabs with the parser's four-column tab stops. A block comment may sit
+// between the newline and the operator.
+@no_alloc
+fn significant_indent(src: [u8]) -> bool {
+    let mut head = true
+    for i in 0usize..src.len() {
+        let b = src[i]
+        if b == 10u8 || b == 13u8 || (b == 47u8 && i > 0usize && src[i - 1usize] == 42u8) {
+            head = true
+        } else if head && b != 32u8 && b != 9u8 {
+            if b == 45u8 || (b == 124u8 && i + 1usize < src.len() && src[i + 1usize] == 124u8) {
+                return true
+            }
+            head = false
+        }
+    }
+    false
+}
+
+// 0 reports insufficient scratch. Otherwise return bytes written + 1 so
+// empty input can be distinguished from a buffer too small for the result.
+@no_alloc
+pub fn layout(src: [u8], interpolate: bool, mut out: [u8], mut stack: [u8], mut lint: [u32]) -> usize {
+    if interpolate && stack.len() < src.len() { return 0usize }
+    let mut i = 0usize
+    let mut used = 0usize
+    let significant = significant_indent(src)
+    let mut marks = 0usize
+    let mut depth = 0usize
+    let mut line = true
+    let mut space_after = false
+    while i < src.len() {
+        let gap = i
+        let mut tabs = false
+        let mut column = 0usize
+        while i < src.len() && (src[i] == 32u8 || src[i] == 9u8) {
+            if src[i] == 9u8 {
+                tabs = true
+                column = (column / 4usize + 1usize) * 4usize
+            } else {
+                column += 1usize
+            }
+            i += 1usize
+        }
+        if i == src.len() || src[i] == 10u8 || src[i] == 13u8 {
+            if i > gap {
+                marks = report(mut lint, marks, gap, 2u32)
+            }
+            if i == src.len() { break }
+            if used + 2usize > out.len() { return 0usize }
+            if src[i] == 13u8 && i + 1usize < src.len() && src[i + 1usize] == 10u8 {
+                out[used] = 13u8
+                used += 1usize
+                i += 1usize
+            }
+            out[used] = src[i]
+            used += 1usize
+            i += 1usize
+            line = true
+            space_after = false
+            continue
+        }
+        let b = src[i]
+        let closing = b == 125u8 || b == 41u8 || b == 93u8
+        if closing && depth > 0usize { depth -= 1usize }
+        let comment = b == 47u8 && i + 1usize < src.len() && src[i + 1usize] == 47u8
+        let equal = b == 61u8 && assignment(src, i)
+        let mut spaces = 0usize
+        if line {
+            spaces = if significant { column } else { depth * 4usize }
+        } else if comment {
+            spaces = 2usize
+        } else if b != 44u8 && b != 59u8 && (gap != i || space_after || equal) {
+            spaces = 1usize
+        }
+        if i - gap != spaces || tabs {
+            let rule = if line { 1u32 } else { 3u32 }
+            marks = report(mut lint, marks, gap, rule)
+        }
+        if spaces > out.len() - used { return 0usize }
+        for j in 0usize..spaces { out[used + j] = 32u8 }
+        used += spaces
+        line = false
+        if b == 123u8 || b == 40u8 || b == 91u8 { depth += 1usize }
+        space_after = equal || b == 44u8 || (b == 58u8 && (i + 1usize == src.len() || src[i + 1usize] != 58u8))
+        let mut end = i + 1usize
+        if comment {
+            while end < src.len() && src[end] != 10u8 && src[end] != 13u8 { end += 1usize }
+        } else if b == 47u8 && end < src.len() && src[end] == 42u8 {
+            end = block_end(src, i)
+        } else if b == 34u8 {
+            end = quote_end(src, i, interpolate, mut stack)
+        } else if b == 39u8 {
+            end = char_end(src, i)
+        } else if b == 114u8 {
+            let raw = raw_end(src, i)
+            if raw > i { end = raw }
+        }
+        if end - i > out.len() - used { return 0usize }
+        while i < end {
+            out[used] = src[i]
+            used += 1usize
+            i += 1usize
+        }
+    }
+    if used > 0usize && out[used - 1usize] != 10u8 && out[used - 1usize] != 13u8 {
+        if used == out.len() { return 0usize }
+        out[used] = 10u8
+        used += 1usize
+        marks = report(mut lint, marks, src.len(), 4u32)
+    }
+    if marks < lint.len() { lint[marks] = 0u32 }
+    used + 1usize
+}

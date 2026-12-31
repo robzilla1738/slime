@@ -144,3 +144,106 @@ bash tools/check_docs_codeblocks.sh
 python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 git diff --check origin/v0.1.0/integration
 ```
+
+### Candidate 7 native reduction worker reuse
+
+This updates the native thread reuse item above. Commit `29cd2bc5` adds the
+unchanged nested, concurrent, resize and fork cases from `257b8e18`. A new
+two-leaf rendezvous uses thread-local state to distinguish reused workers from
+recycled thread IDs. On the old runtime the first call passed and the next
+call failed the lifetime check.
+
+Commit `169c142f` reuses at most 63 POSIX helpers plus the caller. A nested
+or competing call uses its own caller when the pool is busy. Idle helpers
+retire before fork. Children use their own calling thread. The Windows
+implementation submits work to the system thread pool and waits for all
+active callbacks before returning. Commit `12ffa582` publishes the parent
+PID atomically after both exit and fork handlers register. A failed
+registration leaves the calling thread responsible for all leaves.
+
+The reduction keeps its binary partitioning and merge order. Exact leaf
+counts replace repeated reallocations. One scratch accumulator replaces
+per-merge heap storage. The full runtime is 46,396 C lines against an
+unchanged 46,397 limit. The core remains 4,151 lines. The API is unchanged.
+
+#### Measurements
+
+On Apple M5 Max, macOS 27.3.1 arm64 and Homebrew LLVM 23.1.8, `12ffa582`
+passed the original native tests and all seven S04 scale cases, including the
+512-worker request. The independent ordered-tree check passed 4,386 shapes
+using a 96-byte accumulator. Both new executables passed ASan with leak checks,
+TSan and UBSan. The original native suite passed TSan and UBSan. The
+coordinator reported Linux ASan and UBSan passes for all three binaries on
+`169c142f`. Linux verification of the atomic PID change remains separate.
+
+The new release benchmark checks each result element and the reduction
+against serial execution. It uses the same 262,144 elements and 128 rounds
+as the Rust benchmark, one warmup and seven timed samples per worker count.
+Median times were 103.795 ms at one worker and 27.385 ms at four workers,
+a **3.790×** speedup against the 3.6× threshold. Sanitizer runs verify the
+same outputs without measuring the release target under instrumentation.
+
+```sh
+set -e
+rt=runtime/slime-rt-tasks
+out=$(mktemp -d)
+python3 runtime/tools/amalgamate.py --check
+python3 runtime/contracts/check_contracts.py
+python3 runtime/contracts/test_contracts.py
+python3 runtime/contracts/run_sanitizers.py --test slime-rt-tasks/tests/s07
+git diff --exit-code 257b8e18 HEAD -- "$rt/test_slime_tasks.c"
+for target in test_slime_tasks tests/s04_scale_suite tests/s07_worker_lifetime tests/s07_reduce_bench
+do
+  clang -std=c11 -O3 -Wall -Wextra -Werror -pthread -I"$rt" "$rt/$target.c" "$rt/slime_tasks.c" -lm -o "$out/test"
+  "$out/test"
+done
+for san in thread undefined
+do
+  clang -std=c11 -O1 -g -Wall -Wextra -Werror -pthread -fsanitize="$san" -fno-sanitize-recover=all -I"$rt" "$rt/test_slime_tasks.c" "$rt/slime_tasks.c" -lm -o "$out/main"
+  TSAN_OPTIONS=halt_on_error=1 "$out/main"
+done
+```
+
+The Windows check produced a COFF object with the system thread-pool calls
+using MinGW headers, including errno explicitly for the existing Windows I/O
+code and allowing the existing MSVC library pragma. Windows execution is pending.
+
+```sh
+out=$(mktemp -d)
+clang --target=x86_64-w64-windows-gnu --sysroot=/opt/homebrew/opt/mingw-w64/toolchain-x86_64 -include errno.h -std=c11 -O2 -Wall -Wextra -Werror -Wno-unknown-pragmas -c runtime/slime-rt-tasks/slime_tasks.c -o "$out/tasks.obj"
+llvm-nm -u "$out/tasks.obj" | grep ThreadpoolWork
+```
+
+#### Open macOS leak-sanitizer failure
+
+Homebrew LLVM 23 ASan with leak checks still fails the original five-second
+child-exit assertion. The same local configuration kills the child of a
+standalone program with signal 14, with no Slime code linked. Apple Clang
+reports that leak detection is unsupported on this platform. The test retains
+the original alarm, exit path and status assertion. These commands reproduce
+both failures on the development Mac.
+
+```sh
+out=$(mktemp -d)
+rt=runtime/slime-rt-tasks
+clang -std=c11 -O1 -g -fsanitize=address -fno-sanitize-recover=all -fno-omit-frame-pointer -pthread "$rt/test_slime_tasks.c" "$rt/slime_tasks.c" -lm -o "$out/main"
+ASAN_OPTIONS=detect_leaks=1:abort_on_error=0 "$out/main"
+clang -std=c11 -O1 -g -fsanitize=address -fno-sanitize-recover=all -fno-omit-frame-pointer -pthread -x c - -o "$out/fork" <<'C'
+#include <stdlib.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <sys/wait.h>
+int main(void) {
+    int status = 0;
+    pid_t pid = fork();
+    if (!pid) {
+        alarm(5);
+        exit(0);
+    }
+    if (pid < 0 || waitpid(pid, &status, 0) != pid) return 1;
+    printf("child signal %d\n", WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    return status != 0;
+}
+C
+ASAN_OPTIONS=detect_leaks=1:abort_on_error=0 "$out/fork"
+```

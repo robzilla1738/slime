@@ -15,7 +15,92 @@ pub(crate) fn is_zero_const_operand(op: &Operand) -> bool {
     }
 }
 
+// Count the initialized bytes, independent of ABI padding. Only numeric
+// fields in their ordinary storage representation are eligible.
+fn numeric_bytes(m: &Module, ty: &Type) -> Option<u32> {
+    match ty {
+        Type::I32 | Type::U32 | Type::F32 | Type::I64 | Type::U64 | Type::F64 => {
+            Some(llvm_type_size_align(m, ty, Target::Native).0)
+        }
+        Type::Array(elem, n) => numeric_bytes(m, elem)?.checked_mul(*n),
+        Type::Struct(id) => m.structs[id.index()].fields.iter().enumerate().try_fold(
+            0u32,
+            |bytes, (i, field)| {
+                if m.field_narrow_shape(*id, i).is_some() {
+                    return None;
+                }
+                bytes.checked_add(numeric_bytes(m, &field.ty)?)
+            },
+        ),
+        _ => None,
+    }
+}
+
 impl<'a> FnEmitter<'a> {
+    // Win64 returns these records through an explicit destination pointer.
+    // Copying padding, owned fields or narrowed values needs different handling.
+    pub(super) fn bulk_record(&self, ty: &Type) -> bool {
+        abi::is_win64(self.opts)
+            && !self.in_coro
+            && self.outline_ctx.is_none()
+            && !self.m.contains_secrets
+            && matches!(ty, Type::Struct(_))
+            && is_large_copy_type(self.m, ty, self.opts.target)
+            // Numeric storage can still own a resource through user-defined
+            // drop metadata. Moves must clear both direct and nested owners.
+            && !self.m.type_needs_drop(ty)
+            && numeric_bytes(self.m, ty) == Some(llvm_type_size_align(self.m, ty, self.opts.target).0)
+    }
+
+    fn construct_record(
+        &mut self,
+        place: &Place,
+        ty: &Type,
+        id: slime_mir::StructId,
+        operands: &[Operand],
+    ) -> Result<bool, CodegenError> {
+        if !place.is_plain_local()
+            || place.local.index() < self.f.param_count
+            || ty != &Type::Struct(id)
+            || !self.bulk_record(ty)
+            || self.place_narrow_shape(place).is_some()
+        {
+            return Ok(false);
+        }
+        // Every read must be independent of the destination. A projection
+        // could alias an earlier field or trap after a partially visible write.
+        let fields = &self.m.structs[id.index()].fields;
+        if operands.len() != fields.len() {
+            return Ok(false);
+        }
+        for (field, op) in fields.iter().zip(operands) {
+            match op {
+                Operand::Const(c) if c.ty() == field.ty => {}
+                Operand::Copy(p) | Operand::Move(p)
+                    if p.is_plain_local()
+                        && p.local != place.local
+                        && self.f.locals[p.local.index()].ty == field.ty
+                        && self.place_narrow_shape(p).is_none() => {}
+                _ => return Ok(false),
+            }
+        }
+        for (i, op) in operands.iter().enumerate() {
+            let field = place.clone().field(i as u32);
+            let (dest, field_ty) = self.place_address(&field, view::Access::Write)?;
+            if let Operand::Copy(src) | Operand::Move(src) = op {
+                if is_large_copy_type(self.m, &field_ty, self.opts.target) {
+                    let (ptr, _) = self.emit_place_ptr(src)?;
+                    self.emit_copy_type(&dest, &ptr, &field_ty, None, false);
+                    continue;
+                }
+            }
+            let (value, _) = self.eval_operand(op)?;
+            self.store_value(&dest, &field_ty, &value);
+        }
+        self.finish_writes(false);
+        Ok(true)
+    }
+
     pub(crate) fn emit_type_size_i64(&mut self, ty: &Type, shape: Option<&NarrowShape>) -> String {
         let lty = shaped_storage_type(self.m, ty, shape);
         let sz_p = self.next_tmp();
@@ -192,6 +277,11 @@ impl<'a> FnEmitter<'a> {
                 // evaluate `rvalue` BEFORE resolving `place` so traps on the RHS precede LHS traps.
                 let (lhs_ty, _) = place_type(self.m, self.f, place)
                     .map_err(CodegenError::new)?;
+                if let Rvalue::Aggregate { kind: AggregateKind::Struct(id), operands } = rvalue {
+                    if self.construct_record(place, &lhs_ty, *id, operands)? {
+                        return Ok(());
+                    }
+                }
                 // Initialize large zeroed buffers directly in their storage
                 // width on both native and wasm32. Building one SSA insert per
                 // element is quadratic in LLVM and bloats generated binaries.

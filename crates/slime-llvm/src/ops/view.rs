@@ -3,6 +3,34 @@
 //! A null load function denotes ordinary Slime storage.
 use super::super::*;
 
+// Layout facts and dereferenceable attributes use 56 bytes on every
+// native target. Each of the three trailing callbacks loses four bytes
+// on a 32-bit CPU. Reserve them at the end, as the C adapter does.
+fn needs_padding(opts: &CodegenOptions) -> bool {
+    crate::lookup_target(&opts.native_triple)
+        .is_some_and(|desc| desc.usize_rule.pointer_size_bytes == 4)
+}
+
+pub(crate) fn declaration(opts: &CodegenOptions) -> &'static str {
+    if needs_padding(opts) {
+        "%slime.View = type { ptr, i64, i64, i64, ptr, ptr, ptr, [12 x i8] }"
+    } else {
+        "%slime.View = type { ptr, i64, i64, i64, ptr, ptr, ptr }"
+    }
+}
+
+fn empty_view(opts: &CodegenOptions, len: u32, size: u32, align: u32) -> String {
+    let padding = if needs_padding(opts) {
+        ", [12 x i8] zeroinitializer"
+    } else {
+        ""
+    };
+    let mask = align - 1;
+    format!(
+        "{{ ptr null, i64 {len}, i64 {size}, i64 {mask}, ptr null, ptr null, ptr null{padding} }}"
+    )
+}
+
 pub(crate) fn header(m: &Module, ty: &Type) -> &'static str {
     if m.adapted_slice(ty) {
         "%slime.View"
@@ -84,10 +112,7 @@ impl FnEmitter<'_> {
                 inherited
             } else {
                 let (size, align) = shaped_storage_layout(self.m, elem, self.opts.target, shape);
-                format!(
-                    "{{ ptr null, i64 0, i64 {size}, i64 {}, ptr null, ptr null, ptr null }}",
-                    align - 1
-                )
+                empty_view(self.opts, 0, size, align)
             };
             ("%slime.View", initial)
         } else {
@@ -266,7 +291,8 @@ impl FnEmitter<'_> {
             "  br i1 {native}, label %{raw}, label %{project}\n{raw}:"
         );
         let (size, align) = shaped_storage_layout(self.m, elem, self.opts.target, shape);
-        let _=writeln!(self.out,"  store %slime.View {{ ptr null, i64 {len}, i64 {size}, i64 {}, ptr null, ptr null, ptr null }}, ptr {result}",align-1);
+        let initial = empty_view(self.opts, len, size, align);
+        let _ = writeln!(self.out, "  store %slime.View {initial}, ptr {result}");
         let _ = writeln!(self.out, "  store ptr {ptr}, ptr {result}");
         let _ = writeln!(self.out, "  br label %{done}\n{project}:");
         let depth = path.steps.len();

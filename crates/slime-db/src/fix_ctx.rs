@@ -80,7 +80,7 @@ pub(crate) fn build_fix_context(
         ctx.fn_spans.push((f.name.clone(), f.span));
         if let Some(ret) = &f.ret {
             ctx.fn_return_types
-                .insert(f.name.clone(), format_hir_type_hint(ret));
+                .insert(f.span, format_hir_type_hint(ret));
         }
         if let Some(file) = sources.get(f.span.file) {
             let src = file.source();
@@ -88,7 +88,7 @@ pub(crate) fn build_fix_context(
             let end = file.clamp_offset(f.span.end).max(start);
             if let Some((uses_close, lbrace)) = find_fn_header_spans(src, f.span.file, start, end) {
                 ctx.fn_uses_spans
-                    .insert(f.name.clone(), (uses_close, lbrace));
+                    .insert(f.span, (uses_close, lbrace));
             }
         }
         for p in &f.params {

@@ -68,66 +68,104 @@ private struct PointMap: View {
     let accent: Color
 
     var body: some View {
-        Canvas { ctx, size in
-            let bounds = result.bounds
-            let scale = min((size.width - 108) / max(bounds.width, 1),
-                            (size.height - 96) / max(bounds.height, 1))
-            func location(_ x: UInt32, _ y: UInt32) -> CGPoint {
-                CGPoint(x: size.width / 2 + (CGFloat(x) - bounds.midX) * scale,
-                        y: size.height / 2 - (CGFloat(y) - bounds.midY) * scale)
-            }
-            func circle(_ anchor: CGPoint, _ radius: CGFloat) -> Path {
-                Path(ellipseIn: CGRect(x: anchor.x - radius, y: anchor.y - radius,
-                                       width: radius * 2, height: radius * 2))
-            }
-            var grid = Path()
-            for x in stride(from: size.width / 2 - floor(size.width / 80) * 40, to: size.width, by: 40) {
-                grid.move(to: CGPoint(x: x, y: 0))
-                grid.addLine(to: CGPoint(x: x, y: size.height))
-            }
-            for y in stride(from: size.height / 2 - floor(size.height / 80) * 40, to: size.height, by: 40) {
-                grid.move(to: CGPoint(x: 0, y: y))
-                grid.addLine(to: CGPoint(x: size.width, y: y))
-            }
-            ctx.stroke(grid, with: .color(.secondary.opacity(0.15)), lineWidth: 0.6)
-            let origin = location(result.query.east, result.query.north)
-            let range = min(CGFloat(result.query.radius) * scale, hypot(size.width, size.height))
-            ctx.fill(circle(origin, range), with: .color(accent.opacity(0.08)))
-            ctx.stroke(circle(origin, range), with: .color(accent.opacity(0.45)),
-                       style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
-            let dense = result.snapshot.points.count > 120
-            ctx.withCGContext { cg in
-                for p in result.snapshot.points {
-                    let xy = location(p.x, p.y)
-                    let r: CGFloat = dense ? 1 : 6
-                    cg.setFillColor(result.eligible.contains(p.id)
-                        ? NSColor.systemTeal.cgColor : NSColor.secondaryLabelColor.cgColor)
-                    cg.fillEllipse(in: CGRect(x: xy.x - r, y: xy.y - r, width: r*2, height: r*2))
-                }
-            }
-            ctx.stroke(circle(origin, 10), with: .color(.primary), lineWidth: 1.5)
-            for point in result.snapshot.points where point.id == selection || point.id == result.winner?.id {
+        MapDrawing(result: result, selection: selection, accent: NSColor(accent))
+            .background(accent.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Pickup map")
+            .accessibilityValue("East \(result.query.east), north \(result.query.north), radius \(result.query.radius). \(result.eligible.count) eligible.")
+    }
+}
+
+// Offscreen and virtualized Macs need a drawing path that does not require
+// a Metal pipeline. AppKit supplies the same graphics context for both.
+private struct MapDrawing: NSViewRepresentable {
+    let result: Results
+    let selection: UInt32?
+    let accent: NSColor
+
+    func makeNSView(context: Context) -> Surface { Surface() }
+
+    func updateNSView(_ view: Surface, context: Context) {
+        view.map = self
+        view.needsDisplay = true
+    }
+
+    final class Surface: NSView {
+        var map: MapDrawing?
+        override var isFlipped: Bool { true }
+        override func draw(_ dirtyRect: NSRect) {
+            guard let map, let cg = NSGraphicsContext.current?.cgContext else { return }
+            cg.saveGState()
+            defer { cg.restoreGState() }
+            map.draw(in: cg, size: bounds.size)
+        }
+    }
+
+    private func draw(in cg: CGContext, size: CGSize) {
+        let bounds = result.bounds
+        let scale = min((size.width - 108) / max(bounds.width, 1),
+                        (size.height - 96) / max(bounds.height, 1))
+        func location(_ x: UInt32, _ y: UInt32) -> CGPoint {
+            CGPoint(x: size.width / 2 + (CGFloat(x) - bounds.midX) * scale,
+                    y: size.height / 2 - (CGFloat(y) - bounds.midY) * scale)
+        }
+        func circle(_ center: CGPoint, _ radius: CGFloat) -> CGRect {
+            CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+        }
+        for x in stride(from: size.width / 2 - floor(size.width / 80) * 40, to: size.width, by: 40) {
+            cg.move(to: CGPoint(x: x, y: 0))
+            cg.addLine(to: CGPoint(x: x, y: size.height))
+        }
+        for y in stride(from: size.height / 2 - floor(size.height / 80) * 40, to: size.height, by: 40) {
+            cg.move(to: CGPoint(x: 0, y: y))
+            cg.addLine(to: CGPoint(x: size.width, y: y))
+        }
+        cg.setStrokeColor(NSColor(.secondary.opacity(0.15)).cgColor)
+        cg.setLineWidth(0.6)
+        cg.strokePath()
+
+        let origin = location(result.query.east, result.query.north)
+        let range = min(CGFloat(result.query.radius) * scale, hypot(size.width, size.height))
+        cg.setFillColor(accent.withAlphaComponent(0.08).cgColor)
+        cg.fillEllipse(in: circle(origin, range))
+        cg.setStrokeColor(accent.withAlphaComponent(0.45).cgColor)
+        cg.setLineWidth(1)
+        cg.setLineDash(phase: 0, lengths: [5, 4])
+        cg.strokeEllipse(in: circle(origin, range))
+        cg.setLineDash(phase: 0, lengths: [])
+
+        let radius: CGFloat = result.snapshot.points.count > 120 ? 1 : 6
+        let eligible = NSColor.systemTeal.cgColor
+        let unavailable = NSColor.secondaryLabelColor.cgColor
+        for point in result.snapshot.points {
+            cg.setFillColor(result.eligible.contains(point.id) ? eligible : unavailable)
+            cg.fillEllipse(in: circle(location(point.x, point.y), radius))
+        }
+        cg.setStrokeColor(NSColor.labelColor.cgColor)
+        cg.setLineWidth(1.5)
+        cg.strokeEllipse(in: circle(origin, 10))
+        cg.setFillColor(accent.cgColor)
+        cg.setStrokeColor(accent.cgColor)
+        cg.setLineWidth(2)
+        for point in result.snapshot.points where point.id == selection || point.id == result.winner?.id {
+            let xy = location(point.x, point.y)
+            if point.id == result.winner?.id { cg.fillEllipse(in: circle(xy, 7)) }
+            if point.id == selection { cg.strokeEllipse(in: circle(xy, 14)) }
+        }
+        if result.snapshot.points.count <= 12 {
+            let font = NSFont.preferredFont(forTextStyle: .callout)
+            let style: [NSAttributedString.Key: Any] = [
+                .font: NSFont.boldSystemFont(ofSize: font.pointSize), .foregroundColor: NSColor.labelColor
+            ]
+            for point in result.snapshot.points {
                 let xy = location(point.x, point.y)
-                if point.id == result.winner?.id {
-                    ctx.fill(circle(xy, 7), with: .color(accent))
-                }
-                if point.id == selection {
-                    ctx.stroke(circle(xy, 14), with: .color(accent), lineWidth: 2)
-                }
-            }
-            if result.snapshot.points.count <= 12 {
-                for p in result.snapshot.points {
-                    let xy = location(p.x, p.y)
-                    ctx.draw(Text("#" + String(p.id)).font(.callout.bold()),
-                             at: CGPoint(x: xy.x, y: xy.y + 28))
-                }
+                let label = "#\(point.id)" as NSString
+                let extent = label.size(withAttributes: style)
+                label.draw(at: CGPoint(x: xy.x - extent.width / 2, y: xy.y + 28 - extent.height / 2),
+                           withAttributes: style)
             }
         }
-        .background(accent.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Pickup map")
-        .accessibilityValue("East \(result.query.east), north \(result.query.north), radius \(result.query.radius). \(result.eligible.count) eligible.")
     }
 }
 

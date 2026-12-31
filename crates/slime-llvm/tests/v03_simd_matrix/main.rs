@@ -16,6 +16,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+use slime_llvm::emit::host_triple;
 use slime_llvm::simd::lanes_ifconv::{plan_lanes_func, LanesOptions};
 use slime_llvm::simd::multiversion::{
     default_tiers_for_triple, emit_combined_global_ctors, emit_multiversion_lanes,
@@ -39,18 +40,6 @@ fn llvm_tool(name: &str) -> PathBuf {
         brew
     } else {
         PathBuf::from(name)
-    }
-}
-
-fn host_triple() -> &'static str {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        "arm64-apple-darwin"
-    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        "x86_64-unknown-linux-gnu"
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        "aarch64-unknown-linux-gnu"
-    } else {
-        "x86_64-unknown-linux-gnu"
     }
 }
 
@@ -551,8 +540,9 @@ int main(void) {
                 .arg(&obj),
         );
         let asm = run_ok(Command::new(llvm_tool("llvm-objdump")).args(["-d"]).arg(&obj));
+        let prefix = if triple.contains("apple") { "_" } else { "" };
         let check_fn = |sym: &str, reg: &str, forbidden: &[&str]| {
-            let marker = format!("<{sym}>:");
+            let marker = format!("<{prefix}{sym}>:");
             let (_, rest) = asm.split_once(&marker).unwrap_or_else(|| panic!("missing {marker}"));
             let body = rest.split("\n\n").next().unwrap_or(rest);
             assert!(body.contains(reg), "missing {reg} in {sym}:\n{body}");

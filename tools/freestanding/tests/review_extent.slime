@@ -1,0 +1,12 @@
+//! The length of a UTF-8 byte slice is preserved through a direct descriptor
+//! return even with enough public arguments to force stack passing.
+@export
+pub fn pick(a: str, b: str, c: str, d: str, e: str) -> str from b, e {
+    if a.len() + b.len() == c.len() + d.len() { e } else { b }
+}
+
+@export
+pub fn sum_edges(xs: [u16]) -> u32 {
+    if xs.len() == 0usize { return 0u32 }
+    xs[0usize].to_u32() + xs[xs.len()-1usize].to_u32()
+}

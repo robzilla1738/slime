@@ -178,9 +178,9 @@ pub fn analyze_cfg(func: &Function) -> CfgInfo {
 }
 
 /// Checks if a natural loop is a clean single-header, single-latch loop where
-/// `header` is the only entry from outside and we can cleanly snapshot loop-carried locals.
-pub fn is_checkpointable_loop(cfg: &CfgInfo, lp: &NaturalLoop) -> bool {
-    if lp.latches.len() != 1 || lp.depth != 0 {
+/// `header` is the only entry from outside (at any nesting depth).
+pub fn is_structured_loop(cfg: &CfgInfo, lp: &NaturalLoop) -> bool {
+    if lp.latches.len() != 1 {
         return false;
     }
     // Single external entry into `header` (no jumps into the middle of the loop).
@@ -198,18 +198,33 @@ pub fn is_checkpointable_loop(cfg: &CfgInfo, lp: &NaturalLoop) -> bool {
     true
 }
 
+/// Checks if a natural loop is a clean top-level single-header, single-latch loop where
+/// `header` is the only entry from outside and we can cleanly snapshot loop-carried locals.
+pub fn is_checkpointable_loop(cfg: &CfgInfo, lp: &NaturalLoop) -> bool {
+    lp.depth == 0 && is_structured_loop(cfg, lp)
+}
+
 /// Computes the minimal set of upward-exposed loop-carried locals read before being
 /// written on some path from `lp.header` (exact checkpoint snapshot state).
 pub fn loop_entry_live_locals(func: &Function, lp: &NaturalLoop) -> Vec<LocalId> {
-    let mut def_in_loop = BTreeSet::new();
+    replay_live_locals(func, lp, BTreeSet::new())
+}
+
+/// Replaying a completed loop also needs upward-exposed values that
+/// can change between loop exit and the reverse pass.
+pub(super) fn replay_live_locals(
+    func: &Function,
+    lp: &NaturalLoop,
+    mut modified: BTreeSet<LocalId>,
+) -> Vec<LocalId> {
     let mut used_before_def = BTreeSet::new();
     let mut must_def: BTreeMap<BlockId, BTreeSet<LocalId>> = BTreeMap::new();
     for &b in &lp.body {
         let bb = &func.blocks[b.index()];
         for stmt in &bb.stmts {
-            record_stmt_defs(stmt, &mut def_in_loop);
+            record_stmt_defs(stmt, &mut modified);
         }
-        record_term_defs(&bb.terminator, &mut def_in_loop);
+        record_term_defs(&bb.terminator, &mut modified);
     }
     // BFS forward from header tracking locals definitely defined along every path so far.
     // Partial field/index writes (`s.a = ...`, `arr[0] = ...`) do NOT kill the whole local.
@@ -255,7 +270,7 @@ pub fn loop_entry_live_locals(func: &Function, lp: &NaturalLoop) -> Vec<LocalId>
     used_before_def
         .into_iter()
         .filter(|l| {
-            def_in_loop.contains(l)
+            modified.contains(l)
                 && !func.locals[l.index()].ty.is_scoped_borrow()
                 && !matches!(func.locals[l.index()].ty, Type::Table(_) | Type::Columns(_))
         })

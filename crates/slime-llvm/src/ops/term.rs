@@ -1,6 +1,16 @@
 use super::super::*;
 
 impl<'a> FnEmitter<'a> {
+    fn restore_return_limits(&mut self) {
+        crate::limits::emit_return_restore(
+            &mut self.out,
+            self.opts.trap_mode,
+            self.worker.is_some(),
+            self.saved_depth.as_deref(),
+            self.tracked_stack_bytes,
+        );
+    }
+
     pub(crate) fn emit_term(&mut self, term: &Terminator) -> Result<(), CodegenError> {
         match term {
             Terminator::Goto(b) => {
@@ -319,10 +329,15 @@ impl<'a> FnEmitter<'a> {
                     self.worker_check(locals)?;
                 }
                 if let (Some(d), Some((slot, lty, align))) = (dst, sret_slot) {
-                    let loaded = self.next_tmp();
-                    let _ = writeln!(self.out, "  {loaded} = load {lty}, ptr {slot}, align {align}");
                     let (dp, dt) = self.place_address(d, view::Access::Write)?;
-                    self.store_place(d, &dp, &dt, &loaded);
+                    if &dt == ret_ty && self.bulk_record(ret_ty) && self.place_narrow_shape(d).is_none() {
+                        // The private return slot cannot alias the MIR destination.
+                        self.emit_copy_type(&dp, &slot, &dt, None, false);
+                    } else {
+                        let loaded = self.next_tmp();
+                        let _ = writeln!(self.out, "  {loaded} = load {lty}, ptr {slot}, align {align}");
+                        self.store_place(d, &dp, &dt, &loaded);
+                    }
                     self.finish_writes(false);
                 } else if let (Some(d), Some(res)) = (dst, result) {
                     let store_val = if let Some((eid, words)) = sroa_ret {
@@ -353,8 +368,41 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  br label %{next_lbl}");
             }
             Terminator::Return { value, .. } => {
+                if let Operand::Copy(src) | Operand::Move(src) = value {
+                    let ty = &self.f.ret_ty;
+                    if src.is_plain_local()
+                        && self.bulk_record(ty)
+                        && self.f.locals[src.local.index()].ty == *ty
+                        && self.place_narrow_shape(src).is_none()
+                        && matches!(abi::return_abi(self.m, ty, self.opts), abi::ReturnAbi::Sret { .. })
+                    {
+                        let (ptr, _) = self.emit_place_ptr(src)?;
+                        self.emit_copy_type("%__sret", &ptr, ty, None, true);
+                        self.restore_return_limits();
+                        let _ = writeln!(self.out, "  ret void");
+                        return Ok(());
+                    }
+                }
                 let ret_lty = llvm_type(self.m, &self.f.ret_ty);
-                let (v, _) = self.eval_operand(value)?;
+                let (mut v, _) = self.eval_operand(value)?;
+                // The private tuple proof covers every returned scalar.
+                // Canonicalize before ABI coercion, outlining or sret stores.
+                if self.tbaa.defer_canon_nan() {
+                    if let Type::Tuple(fields) = &self.f.ret_ty {
+                        for (i, ty) in fields.iter().enumerate() {
+                            if !matches!(ty, Type::F32 | Type::F64) {
+                                continue;
+                            }
+                            let lty = llvm_type(self.m, ty);
+                            let raw = self.next_tmp();
+                            let _ = writeln!(self.out, "  {raw} = extractvalue {ret_lty} {v}, {i}");
+                            let canon = self.emit_canon_nan_bits(&lty, *ty == Type::F32, &raw);
+                            let next = self.next_tmp();
+                            let _ = writeln!(self.out, "  {next} = insertvalue {ret_lty} {v}, {lty} {canon}, {i}");
+                            v = next;
+                        }
+                    }
+                }
                 if self.in_coro {
                     if ret_lty != "{}" {
                         let (_, al) = llvm_type_size_align(self.m, &self.f.ret_ty, self.opts.target);
@@ -395,12 +443,7 @@ impl<'a> FnEmitter<'a> {
                         let _ = writeln!(self.out, "  ret {out_ty} {cur}");
                     }
                 } else {
-                    crate::limits::emit_return_restore(
-                        &mut self.out,
-                        self.opts.trap_mode,
-                        self.saved_depth.as_deref(),
-                        self.tracked_stack_bytes,
-                    );
+                    self.restore_return_limits();
                     if ret_lty == "{}" {
                         let _ = writeln!(self.out, "  ret void");
                     } else if let Some(&(eid, words)) = self.sroa_enum_rets.get(&self.f.id) {

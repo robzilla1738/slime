@@ -68,6 +68,12 @@ TESTS = [
     dict(name="slime-rt-tasks/test_slime_tasks",
          sources=[R + "slime-rt-tasks/test_slime_tasks.c", R + "slime-rt-tasks/slime_tasks.c"],
          flags=PTHREAD + LM, timeout=120),
+    dict(name="slime-rt-tasks/tests/s07_worker_lifetime",
+         sources=[R + "slime-rt-tasks/tests/s07_worker_lifetime.c", R + "slime-rt-tasks/slime_tasks.c"],
+         flags=PTHREAD + LM, timeout=120),
+    dict(name="slime-rt-tasks/tests/s07_reduce_bench",
+         sources=[R + "slime-rt-tasks/tests/s07_reduce_bench.c", R + "slime-rt-tasks/slime_tasks.c"],
+         flags=PTHREAD + LM, args=["--verify-results"], timeout=120),
     dict(name="slime-rt-tasks/test_slime_tasks_v007",
          sources=[R + "slime-rt-tasks/test_slime_tasks_v007.c", R + "slime-rt-tasks/slime_tasks.c"],
          flags=PTHREAD + LM),
@@ -77,6 +83,9 @@ TESTS = [
     dict(name="slime-rt-tasks/test_slime_tasks_nested",
          sources=[R + "slime-rt-tasks/test_slime_tasks_nested.c", R + "slime-rt-tasks/slime_tasks.c"],
          flags=PTHREAD + LM),
+    dict(name="slime-rt-tasks/tests/c8_nested_reduce",
+         sources=[R + "slime-rt-tasks/tests/c8_nested_reduce.c", R + "slime-rt-tasks/slime_tasks.c"],
+         flags=PTHREAD + LM, timeout=120),
     dict(name="slime-rt-tasks/test_slime_tasks_wakeup",
          sources=[R + "slime-rt-tasks/test_slime_tasks_wakeup.c", R + "slime-rt-tasks/slime_tasks.c"],
          flags=PTHREAD + LM, timeout=180),
@@ -117,6 +126,8 @@ TESTS = [
     dict(name="slime-rt-tasks/tests/s04_proof_first",
          sources=[R + "slime-rt-tasks/tests/s04_proof_first.c"],
          flags=PTHREAD + LM + ["-I" + str(ROOT / "runtime/slime-rt-tasks")], timeout=180),
+    dict(name="slime-rt-tasks/tests/s04_asymmetric_cache",
+         sources=[R + "slime-rt-tasks/tests/s04_asymmetric_cache.c"], flags=PTHREAD + LM),
     dict(name="slime-rt-tasks/tests/s04_review_tasks_adversarial",
          sources=[R + "slime-rt-tasks/tests/s04_review_tasks_adversarial.c",
                   R + "slime-rt-tasks/slime_tasks.c"],
@@ -161,6 +172,10 @@ TESTS = [
     dict(name="slime-rt-io/test_slime_io",
          sources=[R + "slime-rt-io/test_slime_io.c", R + "slime-rt-io/slime_io.c"],
          flags=PTHREAD + LM),
+    dict(name="slime-rt-io/tests/c7_review_epoll",
+         sources=[R + "slime-rt-io/tests/c7_review_epoll.c", R + "slime-rt-io/slime_io.c"],
+         flags=PTHREAD + LM + ["-Wl,--wrap=epoll_wait,--wrap=clock_gettime"],
+         platforms=["linux"]),
     dict(name="slime-rt-io/test_slime_io_v1",
          sources=[R + "slime-rt-io/test_slime_io_v1.c", R + "slime-rt-io/slime_io.c",
                   R + "slime-rt-io/slime_io_v1.c", R + "slime-rt-io/slime_net_v1.c"],
@@ -314,6 +329,12 @@ TESTS = [
                   R + "slime-rt-tls/slime_cap_tls.c"],
          flags=PTHREAD + LM + ["-DSLIME_USE_OPENSSL", "-I" + str(ROOT / "runtime/slime-rt-tls")],
          pkg=["openssl"], timeout=120),
+    dict(name="slime-rt-tls/tests/s05_tls_wait",
+         sources=[R + "slime-rt-tls/tests/s05_tls_wait.c"],
+         flags=PTHREAD + LM + ["-DSLIME_USE_OPENSSL"], pkg=["openssl"], timeout=30),
+    dict(name="slime-rt-tls/tests/s05_review_wait_direction",
+         sources=[R + "slime-rt-tls/tests/s05_review_wait_direction.c"],
+         flags=PTHREAD + LM + ["-DSLIME_USE_OPENSSL"], pkg=["openssl"], timeout=30),
     dict(name="slime-rt-tls/tests/s05_tls_concurrency_proof",
          sources=[R + "slime-rt-tls/tests/s05_tls_concurrency_proof.c", R + "slime-rt-tls/slime_tls.c",
                   R + "slime-rt-tls/slime_cap_tls.c"],
@@ -470,12 +491,16 @@ def _pkg_flags(pkgs: list[str], kind: str) -> list[str]:
 
 
 def _ensure_http_ffi() -> pathlib.Path:
-    archive = ROOT / "crates/slime-net/ffi/target/release/libslime_net_ffi.a"
-    if not archive.is_file():
+    standalone = os.environ.get("SLIME_STANDALONE_TARGET_DIR")
+    if standalone is not None and not pathlib.Path(standalone).is_absolute():
+        raise ValueError("SLIME_STANDALONE_TARGET_DIR must be absolute")
+    target = pathlib.Path(standalone) / "slime-net-ffi" if standalone else ROOT / "crates/slime-net/ffi/target"
+    archive = target / "release/libslime_net_ffi.a"
+    if standalone or not archive.is_file():
         env = dict(os.environ, CARGO_PROFILE_DEV_DEBUG="0", CARGO_INCREMENTAL="0")
         proc = subprocess.run(
             ["cargo", "build", "--locked", "--release", "--manifest-path",
-             str(ROOT / "crates/slime-net/ffi/Cargo.toml")],
+             str(ROOT / "crates/slime-net/ffi/Cargo.toml"), "--target-dir", str(target)],
             cwd=ROOT, env=env, capture_output=True, text=True,
         )
         if proc.returncode != 0:

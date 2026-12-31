@@ -548,7 +548,7 @@ fn decode_base64_with(input: &str, url_safe: bool) -> Result<Vec<u8>, PrivacyErr
     if pad_count > 2 {
         return Err(PrivacyError::Codec("invalid base64 padding length".to_owned()));
     }
-    if pad_count > 0 && raw.len() % 4 != 0 {
+    if pad_count > 0 && !raw.len().is_multiple_of(4) {
         return Err(PrivacyError::Codec("padded base64 length must be a multiple of 4".to_owned()));
     }
     let bytes = &raw[..raw.len() - pad_count];

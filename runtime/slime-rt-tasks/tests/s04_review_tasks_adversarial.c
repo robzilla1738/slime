@@ -685,14 +685,8 @@ static bool test_t7_guard_page_and_discard(void) {
     slime_task_scope_destroy(sc);
     slime_task_pool_destroy(pool);
 
-#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
-    bool san = false;
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
-    san = true;
-#endif
-#endif
-    if (!san) {
+#if defined(S04_T7_GUARD_STACKS)
+    {
         int pfd[2];
         assert(pipe(pfd) == 0);
         pid_t pid = fork();

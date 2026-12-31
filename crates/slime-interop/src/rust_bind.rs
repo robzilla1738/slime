@@ -1438,35 +1438,9 @@ fn emit_shim_preamble(
         out,
         "enum BridgeJob {{ Closure(Box<dyn FnOnce() + Send + 'static>), Task(Arc<AsyncTask>) }}"
     );
-    let _ = writeln!(out, "struct BridgeState {{ q: VecDeque<BridgeJob>, reserved: usize, closed: bool }}");
-    let _ = writeln!(
-        out,
-        "fn scheduler() -> &'static Arc<(Mutex<BridgeState>, Condvar)> {{"
-    );
-    let _ = writeln!(out, "    static POOL: OnceLock<Arc<(Mutex<BridgeState>, Condvar)>> = OnceLock::new();");
-    let _ = writeln!(out, "    POOL.get_or_init(|| {{");
-    let _ = writeln!(
-        out,
-        "        let pair = Arc::new((Mutex::new(BridgeState {{ q: VecDeque::with_capacity({max_queue}.min(64)), reserved: 0, closed: false }}), Condvar::new()));"
-    );
-    let _ = writeln!(out, "        for idx in 0..{max_workers}usize {{");
-    let _ = writeln!(out, "            let st = Arc::clone(&pair);");
-    let _ = writeln!(out, "            let _ = thread::Builder::new().name(format!(\"slime-rust-bridge-{{idx}}\")).spawn(move || loop {{");
-    let _ = writeln!(out, "                let job = {{");
-    let _ = writeln!(out, "                    let (lock, cv) = &*st;");
-    let _ = writeln!(out, "                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());");
-    let _ = writeln!(out, "                    while g.q.is_empty() && !g.closed {{ g = cv.wait(g).unwrap_or_else(|e| e.into_inner()); }}");
-    let _ = writeln!(out, "                    match g.q.pop_front() {{ Some(j) => j, None => return }}");
-    let _ = writeln!(out, "                }};");
-    let _ = writeln!(out, "                match job {{");
-    let _ = writeln!(out, "                    BridgeJob::Closure(f) => {{ let _ = catch_unwind(AssertUnwindSafe(f)); }}");
-    let _ = writeln!(out, "                    BridgeJob::Task(t) => run_async_task(t),");
-    let _ = writeln!(out, "                }}");
-    let _ = writeln!(out, "            }});");
-    let _ = writeln!(out, "        }}");
-    let _ = writeln!(out, "        pair");
-    let _ = writeln!(out, "    }})");
-    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "const BRIDGE_WORKERS: usize = {max_workers};");
+    let _ = writeln!(out, "const BRIDGE_QUEUE: usize = {max_queue};");
+    out.push_str(include_str!("rust_bind/scheduler.rs.in"));
     let _ = writeln!(out, "pub fn submit_bounded<F: FnOnce() + Send + 'static>(job: F) -> Result<(), i32> {{");
     let _ = writeln!(out, "    let (lock, cv) = &**scheduler();");
     let _ = writeln!(out, "    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());");

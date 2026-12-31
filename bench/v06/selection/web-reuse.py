@@ -23,6 +23,13 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def link_plan(*features):
+    # Match backend_key's linker-only input. Clang prints the plan without
+    # opening an input file or executing a compiler or linker.
+    return ["--target=wasm32-unknown-unknown", "-mcpu=generic", "-nostdlib",
+            "-Wl,--no-entry", *features, "-###", "-Wl,slime-link-input.o", "-o", "check.wasm"]
+
+
 def exercise(root):
     calls = root / "calls"
     calls.touch()
@@ -31,9 +38,7 @@ def exercise(root):
     env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"])
     for name in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH"):
         env.pop(name, None)
-    plan = sp.run(["clang", "--target=wasm32-unknown-unknown", "-mcpu=generic", "-nostdlib",
-                   "-Wl,--no-entry", "-###", "/dev/null", "-o", "check.wasm"],
-                  capture_output=True, text=True, check=True)
+    plan = sp.run(["clang", *link_plan()], capture_output=True, text=True, check=True)
     linker = Path(shlex.split(plan.stderr.splitlines()[-1])[0])
     selected = {"clang": Path(shutil.which("clang")), "wasm-ld": linker}
     for name, path in selected.items():
@@ -41,10 +46,11 @@ def exercise(root):
         flag = shlex.quote("-B" + str(tools)) if name == "clang" else ""
         tool = tools / path.name
         tool.write_text(f'''#!/bin/sh
-case " $* " in
-  *" -### /dev/null -o check.wasm ") echo plan ;;
-  " -target wasm32-unknown-unknown -mcpu=generic -S -emit-llvm -x c - -o - "|\
-  " -target wasm32-unknown-unknown -mcpu=generic -msimd128 -S -emit-llvm -x c - -o - ") echo cpu ;;
+case "{name} $*" in
+  "clang {' '.join(link_plan())}"|\
+  "clang {' '.join(link_plan('-msimd128'))}") echo plan ;;
+  "clang -target wasm32-unknown-unknown -mcpu=generic -S -emit-llvm -x c - -o -"|\
+  "clang -target wasm32-unknown-unknown -mcpu=generic -msimd128 -S -emit-llvm -x c - -o -") echo cpu ;;
   *) echo {name} ;;
 esac >> "{calls}"
 exec {executable} {flag} "$@"

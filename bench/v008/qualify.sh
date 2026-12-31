@@ -29,7 +29,7 @@ out="$(mktemp -d "$PWD/target/qualification-$mode.XXXXXX")"
 echo "Evidence directory $out"
 python3 -B bench/v008/verify/receipt.py start "$mode" "$slime" "$out"
 python3 -B bench/v008/editor/context_test.py "$slime"
-python3 -B bench/v008/editor/context_history.py "$slime" "${extra[@]}" | tee "$out/context-history.log"
+python3 -B bench/v008/editor/context_history.py "$slime" ${extra[@]+"${extra[@]}"} | tee "$out/context-history.log"
 "$slime" build apps/slime_editor/highlight.slime --release --lib --target web --out target/slime_editor
 python3 -B bench/v008/editor/distinct.py "$slime" "$out/distinct.jsonl" ${extra[@]+"${extra[@]}"} >"$out/distinct.json"
 python3 -B tools/dist/check-version.py "$slime"

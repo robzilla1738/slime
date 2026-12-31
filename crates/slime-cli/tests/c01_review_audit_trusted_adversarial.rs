@@ -5,6 +5,9 @@
 //! - End-to-end `slime audit --trusted` adversarial scenarios (fallback warnings,
 //!   dead externs, comments/strings, test entry exclusion, measured line counts)
 
+#[path = "support/trap_harness.rs"]
+mod trap_harness;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -54,8 +57,10 @@ const ADV_C_HARNESS: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 static int g_failures = 0;
 
@@ -90,6 +95,10 @@ static uint64_t rng_next(uint64_t *s) {
 }
 
 #if SLIME_PRIM_DEBUG
+#ifdef _WIN32
+#include "trap_child.h"
+#define expect_fork_trap(fn) EXPECT_CHILD(fn, EXCEPTION_ILLEGAL_INSTRUCTION)
+#else
 static int expect_fork_trap(void (*fn)(void)) {
     fflush(stdout);
     fflush(stderr);
@@ -103,6 +112,7 @@ static int expect_fork_trap(void (*fn)(void)) {
     if (waitpid(pid, &status, 0) != pid) return 0;
     return WIFSIGNALED(status) ? 1 : 0;
 }
+#endif
 
 static void trap_must_null_sink(void) { SLIME_PRIM_MUST(NULL, SLIME_PRIM_ERR_OOB, "prim.test"); }
 static void trap_bump_null_base(void) { SlimeBump b = { NULL, 64, 0, 0 }; (void)slime_prim_bump_alloc_fast(&b, 8, 8); }
@@ -488,7 +498,25 @@ static void test_dma_concurrency_races(void) {
     CHECK_EQ_ST(slime_prim_prov_revoke(&tbl, tok), SLIME_PRIM_OK, "final revoke ok");
 }
 
+#if defined(_WIN32) && SLIME_PRIM_DEBUG
+int main(int argc, char **argv) {
+    if (argc == 2) {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        TRAP_PROBE(trap_must_null_sink);
+        TRAP_PROBE(trap_bump_null_base);
+        TRAP_PROBE(trap_bump_bad_align);
+        TRAP_PROBE(trap_bump_cap_overflow);
+        TRAP_PROBE(trap_atomic_load_bad_order);
+        TRAP_PROBE(trap_atomic_store_bad_order);
+        TRAP_PROBE(trap_bf_get_oob);
+        TRAP_PROBE(trap_bf_set_overflow_val);
+        TRAP_PROBE(trap_mmio_read_oob);
+        TRAP_PROBE(trap_mmio_write_null);
+        return 98;
+    }
+#else
 int main(void) {
+#endif
     test_wrapper_nullable_and_align_parity();
     test_forced_alloc_failures();
     test_provenance_random_oracle();
@@ -514,8 +542,8 @@ fn c01_review_c_primitives_wrappers_races_sanitizers_and_freestanding() {
     fs::write(&src, ADV_C_HARNESS).expect("write adv harness");
 
     // 1. Debug + ASan + UBSan
-    let asan_bin = td.0.join("adv_asan");
-    let cc = Command::new("clang")
+    let asan_bin = td.0.join(format!("adv_asan{}", std::env::consts::EXE_SUFFIX));
+    let cc = trap_harness::compiler()
         .args([
             "-std=c11",
             "-O1",
@@ -528,7 +556,6 @@ fn c01_review_c_primitives_wrappers_races_sanitizers_and_freestanding() {
             "-fno-omit-frame-pointer",
             "-fsanitize=address,undefined",
             "-fno-sanitize-recover=all",
-            "-pthread",
             "-I",
             rt.to_str().expect("utf-8"),
             rt.join("slime_rt.c").to_str().expect("utf-8"),
@@ -554,8 +581,8 @@ fn c01_review_c_primitives_wrappers_races_sanitizers_and_freestanding() {
     assert!(String::from_utf8_lossy(&run.stdout).contains("C01_REV_ADV_OK"));
 
     // 2. Release + TSan (1,000+1,000 concurrent DMA races)
-    let tsan_bin = td.0.join("adv_tsan");
-    let cc = Command::new("clang")
+    let tsan_bin = td.0.join(format!("adv_tsan{}", std::env::consts::EXE_SUFFIX));
+    let cc = trap_harness::compiler()
         .args([
             "-std=c11",
             "-O1",
@@ -568,7 +595,6 @@ fn c01_review_c_primitives_wrappers_races_sanitizers_and_freestanding() {
             "-pedantic",
             "-fno-omit-frame-pointer",
             "-fsanitize=thread",
-            "-pthread",
             "-I",
             rt.to_str().expect("utf-8"),
             rt.join("slime_rt.c").to_str().expect("utf-8"),

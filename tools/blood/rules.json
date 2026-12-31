@@ -1,0 +1,78 @@
+{
+  "needs": [
+    "uses",
+    "Resolve each provider and declare explicit capabilities. Carry the same host grants."
+  ],
+  "fails": [
+    "Result",
+    "Use Result<T, E> and preserve error members and propagation. Handle every case."
+  ],
+  "mut": [
+    "mut",
+    "Mark mutable parameters and arguments. Reject overlapping borrows."
+  ],
+  "take": [
+    "take",
+    "Consume an owned resource exactly once on every return path."
+  ],
+  "defer": [
+    "@linear",
+    "Close or roll back on success, error and cancellation. Inspect cleanup order."
+  ],
+  "Vec": [
+    "Vec",
+    "Match ownership, allocation bounds, order and checked indexes."
+  ],
+  "SoA": [
+    "columns",
+    "Use table with generational IDs if handles survive removal."
+  ],
+  "test": [
+    "test",
+    "Replay the same inputs and assertions on the port."
+  ],
+  "property": [
+    "forall",
+    "Move generators, shrink rules, seeds and failing examples."
+  ],
+  "spawn": [
+    "tasks",
+    "Bound concurrent children, join on exit and preserve cancellation."
+  ],
+  "namespace": [
+    "slime.toml",
+    "Declare the package, edition, entry, dependencies and grants."
+  ],
+  "Package": [
+    "slime.toml",
+    "Review public exports, dependencies and test capabilities."
+  ],
+  "export": [
+    "@export",
+    "Compile both generated headers. Verify calling convention, widths, offsets and ownership."
+  ],
+  "overflow": [
+    "wrapping_*",
+    "Choose wrapping arithmetic only where the source explicitly requests it."
+  ],
+  "handler": [
+    null,
+    "A resumable handler has no automatic capability translation. Specify the continuation explicitly."
+  ],
+  "resume": [
+    null,
+    "Resolve the continuation and exactly-once effects before translating."
+  ],
+  "unsafe": [
+    null,
+    "Review foreign memory ownership and lifetime at a checked boundary."
+  ],
+  "extern": [
+    null,
+    "Validate generated foreign signatures, lifetimes and trap behavior before use."
+  ],
+  "comptime": [
+    null,
+    "Check compile-time inputs and evaluation semantics independently."
+  ]
+}

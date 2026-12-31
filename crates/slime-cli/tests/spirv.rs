@@ -220,10 +220,30 @@ pub fn shade(@location(0) c: vec4) -> @location(0) vec4 {
 }
 "#;
     let gpu = compile_to_gpu("shade", src).expect("lower shader math");
-    let bundle = compile_gpu_module(&gpu, &BackendLimits::default(), &CompileOptions::default())
-        .expect("compile math");
-    let shaders = bundle.shaders;
-    validate(&shaders.spirv_bytes(), "vulkan1.1");
+    // M01 defaults to portable exact arithmetic. Native transcendental
+    // instructions are only valid when the caller requests a tolerance.
+    let compile = |options| {
+        let shaders = compile_gpu_module(&gpu, &BackendLimits::default(), &options)
+            .expect("compile math")
+            .shaders;
+        validate(&shaders.spirv_bytes(), "vulkan1.1");
+        shaders
+    };
+    let exact = compile(CompileOptions::default());
+    let exact_ops = ops(&exact.spirv_words, Op::ExtInst);
+    for (op, helper) in [
+        (GLOp::Pow, "slime_exact_pow"),
+        (GLOp::Exp2, "slime_exact_exp2"),
+        (GLOp::Log2, "slime_exact_log2"),
+        (GLOp::Atan2, "slime_exact_atan2"),
+        (GLOp::Fma, "slime_exact_fma"),
+    ] {
+        assert!(!exact_ops.iter().any(|w| w[4] == op as u32), "{op:?}");
+        for source in [&exact.wgsl, &exact.msl, &exact.hlsl] {
+            assert!(source.contains(helper), "missing {helper}");
+        }
+    }
+    let shaders = compile(CompileOptions::default().with_within_ulps(4));
     for op in [
         GLOp::Pow,
         GLOp::Exp2,

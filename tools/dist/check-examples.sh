@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # Exercise one extracted SDK or development kit without Rust or cached projects.
 set -euo pipefail
-archive=${1:?expected .tar.gz file}
+archive=${1:?expected .tar.xz or .tar.gz file}
+case "$archive" in
+  *.tar.xz) extract=xJf ;;
+  *.tar.gz) extract=xzf ;;
+  *) echo "Expected a .tar.xz or .tar.gz archive" >&2; exit 2 ;;
+esac
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/slime-examples.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-name=$(basename "$archive" .tar.gz)
+name=$(basename "${archive%.tar.*}")
 root="$work/$name"
-tar xzf "$archive" -C "$work"
+tar "$extract" "$archive" -C "$work"
 slime="$root/bin/slime"
 python3 -B "$repo/tools/dist/test_kit_runtime.py" "$root/share/slime/runtime"
 git -C "$repo" archive HEAD examples | tar xf - -C "$work"

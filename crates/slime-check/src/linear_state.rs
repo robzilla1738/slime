@@ -318,7 +318,7 @@ pub(super) fn tuple_struct_or_variant_types(
 }
 
 pub(super) fn callee_param_modes(
-    fn_sigs: &HashMap<DefId, FnSigInfo>,
+    fn_sigs: &HashMap<DefId, SharedSignature>,
     callee_ty: &Ty,
     callee: &HirExpr,
 ) -> ParamModes {
@@ -355,7 +355,7 @@ pub(super) fn callee_param_modes(
 
 pub(super) fn method_param_modes(
     hir: &HirModule,
-    fn_sigs: &HashMap<DefId, FnSigInfo>,
+    fn_sigs: &HashMap<DefId, SharedSignature>,
     base_ty: &Ty,
     method: &str,
 ) -> (ParamMode, ParamModes) {

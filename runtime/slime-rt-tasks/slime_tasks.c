@@ -404,6 +404,26 @@ struct slime_task_pool_t {
     uint32_t mcr_task_lc;
 };
 
+#if defined(_WIN32) || defined(__aarch64__) || defined(__x86_64__)
+/* A stolen wave can finish on one worker and restart on another. Reuse idle
+ * stacks before mapping more. Only multi-entry caches consult other queues. */
+static st_fiber_t *st_fiber_take_cached(slime_task_pool_t *pool, size_t widx) {
+    size_t cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_acquire);
+    for (size_t n = 0; n < pool->num_workers; n++) {
+        st_queue_t *q = &pool->queues[widx];
+        if (cap > 1u) st_mutex_lock(&q->mu);
+        st_fiber_t *f = atomic_exchange_explicit(&q->spare_fiber, NULL, memory_order_acquire);
+        if (!f && cap > 1u && q->extra_fibers_len) f = q->extra_fibers[--q->extra_fibers_len];
+        if (f) atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+        if (cap > 1u) st_mutex_unlock(&q->mu);
+        if (f) return f;
+        if (cap <= 1u || !atomic_load_explicit(&pool->fiber_cache_count, memory_order_relaxed)) break;
+        if (++widx == pool->num_workers) widx = 0;
+    }
+    return NULL;
+}
+#endif
+
 #if defined(_WIN32)
 #define ST_HAS_FIBERS 1
 
@@ -448,20 +468,8 @@ static VOID WINAPI st_fiber_trampoline(void *arg) {
 static void st_fiber_free(st_fiber_t *f);
 
 static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool, size_t widx) {
-    st_queue_t *worker = &pool->queues[widx];
     size_t want_stack = pool->fiber_stack_bytes ? pool->fiber_stack_bytes : (256u * 1024u);
-    size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
-    st_fiber_t *f = atomic_exchange_explicit(&worker->spare_fiber, NULL, memory_order_acquire);
-    if (f) {
-        atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
-    } else if (cache_cap > 1u) {
-        st_mutex_lock(&worker->mu);
-        if (worker->extra_fibers_len > 0u) {
-            f = worker->extra_fibers[--worker->extra_fibers_len];
-            atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
-        }
-        st_mutex_unlock(&worker->mu);
-    }
+    st_fiber_t *f = st_fiber_take_cached(pool, widx);
     if (f && f->stack_bytes != want_stack) {
         st_fiber_free(f);
         f = NULL;
@@ -496,46 +504,6 @@ static void st_fiber_free(st_fiber_t *f) {
     }
     DeleteFiber(f->handle);
     free(f);
-}
-
-static void st_fiber_release(slime_task_pool_t *pool, size_t widx, st_fiber_t *f) {
-    if (!f) return;
-    slime_rt_swap_frame_tls(NULL, &f->rt_frames);
-    st_queue_t *worker = &pool->queues[widx];
-    size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
-    if (cache_cap == 0u) {
-        st_fiber_free(f);
-        return;
-    }
-    st_fiber_t *old = atomic_exchange_explicit(&worker->spare_fiber, f, memory_order_acq_rel);
-    if (!old) {
-        atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
-        return;
-    }
-    if (cache_cap > 1u) {
-        bool stored = false;
-        st_mutex_lock(&worker->mu);
-        size_t max_extra = cache_cap - 1u;
-        if (worker->extra_fibers_len < max_extra) {
-            if (worker->extra_fibers_len == worker->extra_fibers_cap) {
-                size_t nc = worker->extra_fibers_cap ? worker->extra_fibers_cap * 2u : 4u;
-                if (nc > max_extra) nc = max_extra;
-                st_fiber_t **grown = (st_fiber_t **)realloc(worker->extra_fibers, nc * sizeof(*grown));
-                if (grown) {
-                    worker->extra_fibers = grown;
-                    worker->extra_fibers_cap = nc;
-                }
-            }
-            if (worker->extra_fibers_len < worker->extra_fibers_cap) {
-                worker->extra_fibers[worker->extra_fibers_len++] = old;
-                atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
-                stored = true;
-            }
-        }
-        st_mutex_unlock(&worker->mu);
-        if (stored) return;
-    }
-    st_fiber_free(old);
 }
 
 #elif defined(__aarch64__) || defined(__x86_64__)
@@ -910,21 +878,9 @@ static size_t st_align_stack_size(size_t requested) {
 static void st_fiber_free(st_fiber_t *f);
 
 static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool, size_t widx) {
-    st_queue_t *worker = &pool->queues[widx];
     size_t want_stack = pool->fiber_stack_bytes ? pool->fiber_stack_bytes : (256u * 1024u);
     size_t want_max = (!pool->fiber_stack_explicit && want_stack == 256u * 1024u) ? (8u * 1024u * 1024u) : want_stack;
-    size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
-    st_fiber_t *f = atomic_exchange_explicit(&worker->spare_fiber, NULL, memory_order_acquire);
-    if (f) {
-        atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
-    } else if (cache_cap > 1u) {
-        st_mutex_lock(&worker->mu);
-        if (worker->extra_fibers_len > 0u) {
-            f = worker->extra_fibers[--worker->extra_fibers_len];
-            atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
-        }
-        st_mutex_unlock(&worker->mu);
-    }
+    st_fiber_t *f = st_fiber_take_cached(pool, widx);
     if (f && f->map_size - f->guard_bytes != want_max) {
         st_fiber_free(f);
         f = NULL;
@@ -1006,11 +962,31 @@ static ST_FIBER_NOINLINE void st_fiber_free(st_fiber_t *f) {
     }
     free(f);
 }
+#else
+#define ST_HAS_FIBERS 0
+#endif
+
+#if ST_HAS_FIBERS
+/* Called with the queue mutex held. Never hold two queue locks together. */
+static bool st_fiber_store_extra(st_queue_t *q, size_t limit, st_fiber_t *f) {
+    if (q->extra_fibers_len >= limit) return false;
+    if (q->extra_fibers_len == q->extra_fibers_cap) {
+        size_t nc = q->extra_fibers_cap ? q->extra_fibers_cap * 2u : 4u;
+        if (nc > limit) nc = limit;
+        if (nc <= q->extra_fibers_len || nc > SIZE_MAX / sizeof(*q->extra_fibers)) return false;
+        st_fiber_t **grown = realloc(q->extra_fibers, nc * sizeof(*grown));
+        if (!grown) return false;
+        q->extra_fibers = grown;
+        q->extra_fibers_cap = nc;
+    }
+    q->extra_fibers[q->extra_fibers_len++] = f;
+    return true;
+}
 
 static void st_fiber_release(slime_task_pool_t *pool, size_t widx, st_fiber_t *f) {
     if (!f) return;
     slime_rt_swap_frame_tls(NULL, &f->rt_frames);
-#if !defined(ST_SANITIZER_ASAN) && !defined(ST_SANITIZER_TSAN)
+#if !defined(_WIN32) && !defined(ST_SANITIZER_ASAN) && !defined(ST_SANITIZER_TSAN)
     if (f->map_base && f->guard_bytes > 0u && f->stack_committed > f->stack_initial) {
         size_t shrink = f->stack_committed - f->stack_initial;
         void *lo = (void *)((uintptr_t)f->map_base + f->map_size - f->stack_committed);
@@ -1020,47 +996,37 @@ static void st_fiber_release(slime_task_pool_t *pool, size_t widx, st_fiber_t *f
         }
     }
 #endif
-    st_queue_t *worker = &pool->queues[widx];
-    size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
-    if (cache_cap == 0u) {
-        st_fiber_free(f);
-        return;
-    }
-    st_fiber_t *old = atomic_exchange_explicit(&worker->spare_fiber, f, memory_order_acq_rel);
-    if (!old) {
-        atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
-        return;
-    }
-    if (cache_cap > 1u) {
-        bool stored = false;
-        st_mutex_lock(&worker->mu);
-        size_t max_extra = cache_cap - 1u;
-        if (worker->extra_fibers_len < max_extra) {
-            if (worker->extra_fibers_len == worker->extra_fibers_cap) {
-                size_t nc = worker->extra_fibers_cap ? worker->extra_fibers_cap * 2u : 4u;
-                if (nc > max_extra) nc = max_extra;
-                st_fiber_t **grown = (st_fiber_t **)realloc(worker->extra_fibers, nc * sizeof(*grown));
-                if (grown) {
-                    worker->extra_fibers = grown;
-                    worker->extra_fibers_cap = nc;
-                }
-            }
-            if (worker->extra_fibers_len < worker->extra_fibers_cap) {
-                worker->extra_fibers[worker->extra_fibers_len++] = old;
-                atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
-                stored = true;
-            }
+    size_t cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_acquire);
+    if (cap == 1u) {
+        /* Preserve the default lock-free per-worker hot slot. */
+        f = atomic_exchange_explicit(&pool->queues[widx].spare_fiber, f, memory_order_acq_rel);
+        if (!f) {
+            atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+            return;
         }
-        st_mutex_unlock(&worker->mu);
-        if (stored) return;
+    } else if (cap > 1u) {
+        for (size_t n = 0; n < pool->num_workers; n++) {
+            size_t cached = atomic_load_explicit(&pool->fiber_cache_count, memory_order_relaxed);
+            if (cached / pool->num_workers >= cap) break;
+            st_queue_t *q = &pool->queues[widx];
+            st_mutex_lock(&q->mu);
+            cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_acquire);
+            bool stored = false;
+            if (cap > 1u) {
+                st_fiber_t *empty = NULL;
+                stored = atomic_compare_exchange_strong_explicit(&q->spare_fiber, &empty, f,
+                    memory_order_release, memory_order_relaxed) || st_fiber_store_extra(q, cap - 1u, f);
+                if (stored) atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+            }
+            st_mutex_unlock(&q->mu);
+            if (stored) return;
+            if (cap <= 1u) break;
+            if (++widx == pool->num_workers) widx = 0;
+        }
     }
-    st_fiber_free(old);
+    st_fiber_free(f);
 }
-#else
-#define ST_HAS_FIBERS 0
-#endif
 
-#if ST_HAS_FIBERS
 static void st_fiber_yield(st_fiber_t *f) {
     /* Flush per-thread recording events before a fiber can resume on another
      * worker thread; otherwise a response event staged here could be written
@@ -2616,6 +2582,7 @@ bool slime_task_pool_configure_fiber_cache(slime_task_pool_t *pool, size_t max_p
     atomic_store_explicit(&pool->fiber_cache_cap, max_per_worker, memory_order_release);
     for (size_t i = 0; i < pool->num_workers; i++) {
         st_queue_t *q = &pool->queues[i];
+        st_mutex_lock(&q->mu);
         if (max_per_worker == 0u) {
             st_fiber_t *sp = atomic_exchange_explicit(&q->spare_fiber, NULL, memory_order_acquire);
             if (sp) {
@@ -2623,7 +2590,6 @@ bool slime_task_pool_configure_fiber_cache(slime_task_pool_t *pool, size_t max_p
                 st_fiber_free(sp);
             }
         }
-        st_mutex_lock(&q->mu);
         size_t keep_extra = max_per_worker > 1u ? (max_per_worker - 1u) : 0u;
         while (q->extra_fibers_len > keep_extra) {
             st_fiber_t *ev = q->extra_fibers[--q->extra_fibers_len];
@@ -5372,25 +5338,9 @@ bool slime_lock_release(slime_lock_t *lock, slime_task_id_t task_id) {
 /* Deterministic fixed-arity binary chunk-tree parallel reduction */
 #define ST_PAR_TARGET_CHUNKS 256u
 
-#ifdef _WIN32
-typedef volatile LONG64 st_atomic_idx_t;
-static inline void st_atomic_idx_init(st_atomic_idx_t *p) { *p = 0; }
-static inline size_t st_atomic_idx_next(st_atomic_idx_t *p) {
-    return (size_t)InterlockedExchangeAdd64(p, 1);
-}
-#else
-typedef _Atomic size_t st_atomic_idx_t;
-static inline void st_atomic_idx_init(st_atomic_idx_t *p) { atomic_init(p, 0); }
-static inline size_t st_atomic_idx_next(st_atomic_idx_t *p) {
-    return atomic_fetch_add_explicit(p, 1, memory_order_relaxed);
-}
-#endif
-
 static size_t st_resolve_leaf_size(size_t len, size_t leaf_size) {
-    if (leaf_size > 0) {
-        return leaf_size;
-    }
-    return len / ST_PAR_TARGET_CHUNKS + (len % ST_PAR_TARGET_CHUNKS != 0 ? 1u : 0u);
+    if (leaf_size) return leaf_size;
+    return len / ST_PAR_TARGET_CHUNKS + (len % ST_PAR_TARGET_CHUNKS != 0);
 }
 
 #ifdef __linux__
@@ -5485,28 +5435,20 @@ static size_t st_detect_hw_threads(void) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     return si.dwNumberOfProcessors > 0 ? (size_t)si.dwNumberOfProcessors : 1u;
-#elif defined(__linux__)
-    size_t count = 0;
+#else
+    long count = 0;
+#ifdef __linux__
     cpu_set_t set;
     CPU_ZERO(&set);
-    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
-        int c = CPU_COUNT(&set);
-        if (c > 0) {
-            count = (size_t)c;
-        }
-    }
-    if (count == 0) {
-        long n = sysconf(_SC_NPROCESSORS_ONLN);
-        count = n > 0 ? (size_t)n : 1u;
-    }
-    size_t cg = st_cgroup_cpu_limit();
-    if (cg > 0 && cg < count) {
-        count = cg;
-    }
-    return count > 0 ? count : 1u;
-#else
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return n > 0 ? (size_t)n : 1u;
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) count = CPU_COUNT(&set);
+#endif
+    if (count <= 0) count = sysconf(_SC_NPROCESSORS_ONLN);
+    size_t online = count > 0 ? (size_t)count : 1u;
+#ifdef __linux__
+    size_t quota = st_cgroup_cpu_limit();
+    if (quota && quota < online) return quota;
+#endif
+    return online;
 #endif
 }
 
@@ -5530,164 +5472,187 @@ slime_task_pool_t *slime_task_pool_create_default(void) {
     return slime_task_pool_create(st_explicit_worker_count(st_detect_hw_threads()), NULL, NULL);
 }
 
-typedef struct st_range_t {
-    size_t start;
-    size_t end;
-} st_range_t;
-
-typedef struct st_pf_ctx_t {
-    st_range_t *ranges;
-    size_t n_ranges;
-    size_t accum_size;
+typedef struct {
+    size_t *ends;
+    size_t count, size;
     uint8_t *results;
-    st_atomic_idx_t next_idx;
-    slime_reduce_leaf_fn map_leaf;
-    void *user_ctx;
+    _Atomic size_t next;
+    slime_reduce_leaf_fn map;
+    slime_reduce_merge_fn merge;
+    void *user;
 } st_pf_ctx_t;
 
-static bool build_ranges(size_t lo, size_t hi, size_t leaf, st_range_t **out, size_t *len, size_t *cap) {
-    size_t n = hi - lo;
-    if (n <= leaf) {
-        if (*len == *cap) {
-            size_t nc = *cap == 0 ? 16 : *cap * 2;
-            st_range_t *nr = (st_range_t *)realloc(*out, nc * sizeof(st_range_t));
-            if (!nr) {
-                return false;
-            }
-            *out = nr;
-            *cap = nc;
-        }
-        (*out)[*len].start = lo;
-        (*out)[*len].end = hi;
-        (*len)++;
-        return true;
-    }
-    size_t mid = lo + n / 2;
-    return build_ranges(lo, mid, leaf, out, len, cap)
-        && build_ranges(mid, hi, leaf, out, len, cap);
-}
-
-static st_thread_ret_t ST_THREAD_CALL pf_worker(void *arg) {
-    st_pf_ctx_t *ctx = (st_pf_ctx_t *)arg;
-    for (;;) {
-        size_t idx = st_atomic_idx_next(&ctx->next_idx);
-        if (idx >= ctx->n_ranges) {
-            break;
-        }
-        ctx->map_leaf(
-            ctx->ranges[idx].start,
-            ctx->ranges[idx].end,
-            ctx->results + idx * ctx->accum_size,
-            ctx->user_ctx);
-    }
-    return (st_thread_ret_t)0;
-}
-
-static bool reduce_tree(
-    const uint8_t *results,
-    size_t lo,
-    size_t hi,
-    size_t accum_size,
-    void *out,
-    slime_reduce_merge_fn merge,
-    void *user_ctx) {
-    if (hi - lo == 1) {
-        memcpy(out, results + lo * accum_size, accum_size);
-        return true;
+static size_t *pf_ranges(size_t *ends, size_t lo, size_t hi, size_t leaf) {
+    if (hi - lo <= leaf) {
+        *ends = hi;
+        return ends + 1;
     }
     size_t mid = lo + (hi - lo) / 2;
-    uint64_t lstack[8], rstack[8];
-    uint8_t *left = accum_size <= sizeof(lstack) ? (uint8_t *)lstack : (uint8_t *)malloc(accum_size);
-    uint8_t *right = accum_size <= sizeof(rstack) ? (uint8_t *)rstack : (uint8_t *)malloc(accum_size);
-    if (!left || !right) {
-        if (accum_size > sizeof(lstack)) free(left);
-        if (accum_size > sizeof(rstack)) free(right);
-        return false;
+    ends = pf_ranges(ends, lo, mid, leaf);
+    return pf_ranges(ends, mid, hi, leaf);
+}
+
+static void pf_map(st_pf_ctx_t *ctx) {
+    for (;;) {
+        size_t i = atomic_fetch_add_explicit(&ctx->next, 1, memory_order_relaxed);
+        if (i >= ctx->count) return;
+        ctx->map(i ? ctx->ends[i - 1] : 0, ctx->ends[i],
+                 ctx->results + i * ctx->size, ctx->user);
     }
-    bool ok = reduce_tree(results, lo, mid, accum_size, left, merge, user_ctx)
-        && reduce_tree(results, mid, hi, accum_size, right, merge, user_ctx);
-    if (ok) {
-        merge(left, right, out, user_ctx);
+}
+
+#ifdef _WIN32
+static void CALLBACK pf_work(PTP_CALLBACK_INSTANCE instance, void *arg, PTP_WORK work) {
+    (void)instance;
+    (void)work;
+    pf_map(arg);
+    SLIME_REC_TLS_FLUSH();
+}
+
+static void pf_parallel(st_pf_ctx_t *ctx, size_t helpers) {
+    PTP_WORK work = CreateThreadpoolWork(pf_work, ctx, NULL);
+    if (work) {
+        for (size_t i = 0; i < helpers; ++i) SubmitThreadpoolWork(work);
     }
-    if (accum_size > sizeof(lstack)) free(left);
-    if (accum_size > sizeof(rstack)) free(right);
-    return ok;
+    pf_map(ctx);
+    if (work) {
+        /* All leaves are claimed. Cancel only unstarted callbacks, then join. */
+        WaitForThreadpoolWorkCallbacks(work, TRUE);
+        CloseThreadpoolWork(work);
+    }
+}
+#else
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t ready, done;
+    pthread_t workers[63];
+    size_t count, slots, running;
+    st_pf_ctx_t *job;
+    _Atomic pid_t pid;
+    bool stopped;
+} pf = { .lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER,
+         .done = PTHREAD_COND_INITIALIZER };
+
+static void *pf_worker(void *unused) {
+    (void)unused;
+    st_mutex_lock(&pf.lock);
+    while (!pf.stopped) {
+        while (!pf.slots && !pf.stopped) st_cond_wait(&pf.ready, &pf.lock);
+        if (pf.stopped) break;
+        st_pf_ctx_t *job = pf.job;
+        --pf.slots;
+        ++pf.running;
+        st_mutex_unlock(&pf.lock);
+        pf_map(job);
+        SLIME_REC_TLS_FLUSH();
+        st_mutex_lock(&pf.lock);
+        pf.slots = 0;
+        if (!--pf.running) st_cond_signal(&pf.done);
+    }
+    st_mutex_unlock(&pf.lock);
+    return NULL;
+}
+
+/* Retire idle helpers before fork so child cleanup sees no stale threads.
+ * A fork inside a leaf must never wait for its own reduction to finish. */
+static void pf_drain(void) {
+    if (atomic_load_explicit(&pf.pid, memory_order_acquire) != getpid()) return;
+    st_mutex_lock(&pf.lock);
+    if (pf.job || pf.stopped) {
+        st_mutex_unlock(&pf.lock);
+        return;
+    }
+    pf.stopped = true;
+    st_cond_broadcast(&pf.ready);
+    st_mutex_unlock(&pf.lock);
+    for (size_t i = 0; i < pf.count; ++i) st_thread_join(pf.workers[i]);
+    st_mutex_lock(&pf.lock);
+    pf.count = 0;
+    pf.stopped = false;
+    st_mutex_unlock(&pf.lock);
+}
+
+static void pf_init(void) {
+    if (atexit(pf_drain) == 0 && pthread_atfork(pf_drain, NULL, NULL) == 0)
+        atomic_store_explicit(&pf.pid, getpid(), memory_order_release);
+}
+
+static void pf_parallel(st_pf_ctx_t *ctx, size_t helpers) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, pf_init);
+    /* A forked child cannot acquire a mutex held by a vanished parent thread. */
+    if (atomic_load_explicit(&pf.pid, memory_order_acquire) != getpid()) {
+        pf_map(ctx);
+        return;
+    }
+    st_mutex_lock(&pf.lock);
+    /* A nested or competing caller cannot wait on a job it may own. */
+    if (pf.job || pf.stopped) {
+        st_mutex_unlock(&pf.lock);
+        pf_map(ctx);
+        return;
+    }
+    while (pf.count < helpers && st_thread_start(&pf.workers[pf.count], pf_worker, NULL))
+        ++pf.count;
+    pf.job = ctx;
+    pf.slots = helpers < pf.count ? helpers : pf.count;
+    st_cond_broadcast(&pf.ready);
+    st_mutex_unlock(&pf.lock);
+    pf_map(ctx);
+    st_mutex_lock(&pf.lock);
+    /* The caller has exhausted the queue. Only claimed work remains. */
+    pf.slots = 0;
+    while (pf.running) st_cond_wait(&pf.done, &pf.lock);
+    pf.job = NULL;
+    st_mutex_unlock(&pf.lock);
+}
+#endif
+
+/* Merge in the original left-to-right tree order. After the workers join,
+ * a single scratch slot keeps each output separate from both inputs. */
+static uint8_t *pf_reduce(st_pf_ctx_t *ctx, size_t lo, size_t hi) {
+    if (hi - lo == 1) return ctx->results + lo * ctx->size;
+    size_t mid = lo + (hi - lo) / 2;
+    uint8_t *left = pf_reduce(ctx, lo, mid);
+    uint8_t *right = pf_reduce(ctx, mid, hi);
+    uint8_t *out = ctx->results + ctx->count * ctx->size;
+    ctx->merge(left, right, out, ctx->user);
+    return memcpy(left, out, ctx->size);
 }
 
 bool slime_par_for_reduce(
-    size_t threads,
-    size_t len,
-    size_t leaf_size,
-    size_t accum_size,
-    void *out_result,
-    const void *identity,
-    slime_reduce_leaf_fn map_leaf,
-    slime_reduce_merge_fn merge,
-    void *user_ctx) {
-    if (!out_result || !identity || !map_leaf || !merge || accum_size == 0) {
-        return false;
-    }
-    if (len == 0) {
+    size_t threads, size_t len, size_t leaf_size, size_t accum_size,
+    void *out_result, const void *identity, slime_reduce_leaf_fn map_leaf,
+    slime_reduce_merge_fn merge, void *user_ctx) {
+    if (!out_result || !identity || !map_leaf || !merge || !accum_size) return false;
+    if (!len) {
         memcpy(out_result, identity, accum_size);
         return true;
     }
     size_t leaf = st_resolve_leaf_size(len, leaf_size);
-    st_range_t *ranges = NULL;
-    size_t n_ranges = 0, rcap = 0;
-    if (!build_ranges(0, len, leaf, &ranges, &n_ranges, &rcap)) {
-        free(ranges);
-        return false;
+    /* At a complete binary level groups differ in size by at most one.
+     * Split once more only for the groups one element larger than leaf. */
+    size_t count = 1;
+    while (len / count > leaf) count *= 2;
+    if (len / count == leaf) count += len % count;
+    if (count > SIZE_MAX / sizeof(size_t)) return false;
+    st_pf_ctx_t ctx = { .count = count, .size = accum_size, .map = map_leaf,
+                        .merge = merge, .user = user_ctx };
+    ctx.ends = calloc(count, sizeof(size_t));
+    ctx.results = calloc(count + 1, accum_size);
+    bool ok = ctx.ends && ctx.results;
+    if (ok) {
+        pf_ranges(ctx.ends, 0, len, leaf);
+        atomic_init(&ctx.next, 0);
+        size_t workers = threads ? threads : st_detect_hw_threads();
+        if (workers > 64) workers = 64;
+        if (workers > count) workers = count;
+        if (workers > 1) pf_parallel(&ctx, workers - 1);
+        else pf_map(&ctx);
+        memcpy(out_result, pf_reduce(&ctx, 0, count), accum_size);
     }
-    uint8_t *results = (uint8_t *)calloc(n_ranges, accum_size);
-    if (!results) {
-        free(ranges);
-        return false;
-    }
-    size_t workers = threads == 0 ? st_detect_hw_threads() : threads;
-    if (workers == 0) {
-        workers = 1;
-    }
-    if (workers > 64u) {
-        workers = 64u;
-    }
-    if (workers > n_ranges) {
-        workers = n_ranges;
-    }
-    if (workers == 1) {
-        for (size_t i = 0; i < n_ranges; i++) {
-            map_leaf(ranges[i].start, ranges[i].end, results + i * accum_size, user_ctx);
-        }
-    } else {
-        st_pf_ctx_t ctx;
-        ctx.ranges = ranges;
-        ctx.n_ranges = n_ranges;
-        ctx.accum_size = accum_size;
-        ctx.results = results;
-        st_atomic_idx_init(&ctx.next_idx);
-        ctx.map_leaf = map_leaf;
-        ctx.user_ctx = user_ctx;
-        size_t spawn = workers - 1;
-        st_thread_t *ts = (st_thread_t *)calloc(spawn, sizeof(st_thread_t));
-        if (!ts) {
-            free(results);
-            free(ranges);
-            return false;
-        }
-        size_t started = 0;
-        for (size_t i = 0; i < spawn; i++) {
-            if (st_thread_start(&ts[started], pf_worker, &ctx)) {
-                started++;
-            }
-        }
-        (void)pf_worker(&ctx);
-        for (size_t i = 0; i < started; i++) {
-            st_thread_join(ts[i]);
-        }
-        free(ts);
-    }
-    bool ok = reduce_tree(results, 0, n_ranges, accum_size, out_result, merge, user_ctx);
-    free(results);
-    free(ranges);
+    free(ctx.ends);
+    free(ctx.results);
     return ok;
 }
 

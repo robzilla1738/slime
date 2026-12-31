@@ -15,10 +15,15 @@ pub fn bind(
     api: &ExportModule,
     exports: &mut Vec<String>,
     aliases: &mut Vec<(String, String)>,
-    native: bool,
+    triple: Option<&str>,
 ) -> Result<String, String> {
+    let native = triple.is_some();
+    let native32 = triple
+        .and_then(slime_llvm::lookup_target)
+        .is_some_and(|target| target.usize_rule.pointer_size_bytes == 4);
+    let indirect_view = native32 || triple.is_some_and(slime_llvm::driver::is_windows_triple);
     let mut c = if native {
-        crate::native_views::adapters(api, mir)?
+        crate::native_views::adapters(api, mir, native32)?
     } else {
         String::new()
     };
@@ -61,13 +66,10 @@ pub fn bind(
         let func = &mir.functions[original];
         let record = |ty: &AbiType| native && is_record(ty);
         let by_value = |i: usize| !matches!(func.param_locals()[i].ty, Type::Ref { .. });
-        // MSVC x64 lowers a 16-byte struct return through a hidden pointer at
-        // the C ABI, while a direct LLVM aggregate return uses RAX:RDX. Use an
-        // explicit out-pointer adapter and a C shim returning the public
-        // struct so C callers and generated IR agree.
-        let windows_fat_ptr_result =
-            native && cfg!(target_os = "windows") && export.ret.is_fat_ptr();
-        let record_result = record(&export.ret) || windows_fat_ptr_result;
+        // Win64 returns these aggregates through a hidden pointer. On
+        // 32-bit targets the public size_t also differs from LLVM's i64
+        // length. In both cases let Clang classify the public return.
+        let record_result = record(&export.ret) || (indirect_view && export.ret.is_fat_ptr());
         let indirect_result = record_result || matches!(export.ret, AbiType::Handle(_));
         let c_entry = record_result
             || (native && private_scalar(&export.ret).is_some())
@@ -119,6 +121,7 @@ pub fn bind(
                 func,
                 &symbol,
                 record_result,
+                native32,
             )?);
             exports.retain(|name| name != &export.name);
             aliases.retain(|(name, _)| name != &export.name);
@@ -213,6 +216,9 @@ pub fn bind(
     }
     slime_mir::verify_module(mir)
         .map_err(|errors| format!("invalid library record adapter: {errors:?}"))?;
+    if native32 && !c.is_empty() {
+        c.insert_str(0, crate::native_views::SLICE);
+    }
     Ok(c)
 }
 
@@ -225,6 +231,7 @@ fn c_record_entry(
     func: &Function,
     symbol: &str,
     record_result: bool,
+    native32: bool,
 ) -> Result<String, String> {
     let spelling = |ty| slime_interop::c_emit::c_type_name(api, ty);
     let mut params = Vec::new();
@@ -238,16 +245,28 @@ fn c_record_entry(
         api,
         mir,
         encode: false,
+        native32,
     };
     let encode = Conversion {
         api,
         mir,
         encode: true,
+        native32,
     };
     let size = |t| slime_llvm::emit::llvm_type_size_align(mir, t, slime_llvm::Target::Native).0;
     if record_result {
         body = format!("{ret} result = {{0}}; ");
-        if needs_conversion(api, &f.ret) {
+        if native32 && f.ret.is_fat_ptr() {
+            let descriptor = if mir.adapted_slice(&func.ret_ty) {
+                "__slime_view"
+            } else {
+                "__slime_slice"
+            };
+            body.push_str(&format!("{descriptor} output; "));
+            private.push(format!("{descriptor} *"));
+            args.push("&output".into());
+            finish = "result.ptr = (void *)output.ptr; result.len = (size_t)output.len; ".into();
+        } else if needs_conversion(api, &f.ret) {
             body.push_str(&format!(
                 "_Alignas(8) unsigned char output[{}] = {{0}}; ",
                 size(&func.ret_ty)
@@ -301,6 +320,10 @@ fn c_record_entry(
             let constructor = crate::native_views::constructor(api, &p.ty);
             body.push_str(&format!("__slime_view view{i} = {constructor}(a{i}); "));
             private.push("__slime_view *".into());
+            args.push(format!("&view{i}"));
+        } else if native32 && p.ty.is_fat_ptr() {
+            body.push_str(&format!("__slime_slice view{i} = {{a{i}.ptr, a{i}.len}}; "));
+            private.push("__slime_slice *".into());
             args.push(format!("&view{i}"));
         } else if p.ty.is_fat_ptr() {
             // The public C ABI keeps `(ptr, len)` by value. Pass its address

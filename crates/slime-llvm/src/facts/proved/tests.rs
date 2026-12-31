@@ -97,7 +97,7 @@ fn tarjan_scc_closure_matches_bruteforce_oracle() {
             let edge_count = next_rand(&mut seed) as usize % 4;
             for _ in 0..edge_count {
                 // Occasionally emit an out-of-bounds FuncId to test unknown callees.
-                let target = if next_rand(&mut seed) % 19 == 0 {
+                let target = if next_rand(&mut seed).is_multiple_of(19) {
                     n + (next_rand(&mut seed) as usize % 3)
                 } else {
                     next_rand(&mut seed) as usize % n

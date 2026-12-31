@@ -37,25 +37,9 @@ target="${CARGO_TARGET_DIR:-$work/target}"
 [[ "$target" = /* ]] || target="$PWD/$target"
 cd "$work"
 find crates -type f -exec touch {} +
-encoder=
 # The compiler dominates the kit. Optimize across crates only for this
 # distribution build, keeping unwind support and all backends enabled.
 export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-if [[ "$platform" == "linux-x86_64" ]]; then
-  encoder="$work/kit-gzip"
-  cc -std=c11 -Wall -Wextra -Werror -O2 tools/dist/kit-gzip.c -ldeflate -o "$encoder"
-elif [[ "$platform" == "macos-arm64" ]]; then
-  ld_flags=()
-  if command -v brew >/dev/null 2>&1; then
-    ld_prefix="$(brew --prefix libdeflate 2>/dev/null || true)"
-    if [[ -n "$ld_prefix" && -f "$ld_prefix/include/libdeflate.h" ]]; then
-      ld_flags=(-I"$ld_prefix/include" -L"$ld_prefix/lib" "-Wl,-rpath,$ld_prefix/lib")
-    fi
-  fi
-  if cc -std=c11 -Wall -Wextra -Werror -O2 ${ld_flags[@]+"${ld_flags[@]}"} tools/dist/kit-gzip.c -ldeflate -o "$work/kit-gzip" 2>/dev/null; then
-    encoder="$work/kit-gzip"
-  fi
-fi
 compiler="$(CARGO_TARGET_DIR="$target" bash tools/dist/build-compiler.sh compact "$platform")"
 version="$("$compiler" --version | awk '{print $2}')"
 name="slime-$version-${rev:0:12}-$platform"
@@ -114,14 +98,15 @@ else
   echo "Note: skipping W8 Lens SDK member embedding on $platform (bench/v03/w8/archive.mjs pins linux-x64)."
 fi
 
-python3 -B tools/dist/pack_archive.py sdk "$root" "$epoch" "$work/$name.tar.gz" "$encoder"
+archive="$name.tar.xz"
+python3 -B tools/dist/pack_archive.py sdk "$root" "$epoch" "$work/$archive"
 
 check="$(mktemp -d "${TMPDIR:-/tmp}/slime-kit-check.XXXXXX")"
 trap 'rm -rf "$work" "$check"' EXIT
-tar xzf "$work/$name.tar.gz" -C "$check"
+tar xJf "$work/$archive" -C "$check"
 "$check/$name/bin/slime-smoke"
 bash tools/dist/verify-dispatch.sh "$check/$name/bin/slime"
 mkdir -p "$out/symbols"
 cp "$work/symbols/$name.tar.gz" "$work/symbols/$name.tar.gz.sha256" "$out/symbols/"
-cp "$work/$name.tar.gz" "$work/$name.tar.gz.sha256" "$out/"
-echo "$out/$name.tar.gz"
+cp "$work/$archive" "$work/$archive.sha256" "$out/"
+echo "$out/$archive"

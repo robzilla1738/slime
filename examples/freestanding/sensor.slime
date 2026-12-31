@@ -1,0 +1,5 @@
+//! Smooth an 8-bit serial sensor reading with a quarter-weight update.
+@no_alloc
+pub fn step(state: u32, sample: u32) -> u32 {
+    ((state & 255u32) * 3u32 + sample + 2u32) / 4u32
+}

@@ -11,11 +11,19 @@ artifacts alongside `SHA256SUMS`:
 
 ## Generating the Candidate SBOM
 
-```sh
+Pass each archive separately so the SBOM includes both the revisioned
+offline SDK and the installer's toolchain. Run this from the checkout
+with the candidate archives in their packaging output directories.
+
+```fish
+set artifacts
+for file in dist/slime-*.tar.xz dist/toolchain/slime-*.tar.gz
+    set -a artifacts --artifact "$file"
+end
 python3 -B tools/redteam/sbom.py \
   --repo . \
   --out dist/slime-sbom.cdx.json \
-  --artifact dist/slime-*.tar.gz
+  $artifacts
 ```
 
 The generator uses only the Python standard library and records:

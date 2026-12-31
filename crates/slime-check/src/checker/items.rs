@@ -76,7 +76,7 @@ impl Checker<'_> {
         }
         self.fn_sigs.insert(
             def_id,
-            FnSigInfo {
+            std::sync::Arc::new(FnSigInfo {
                 params,
                 ret,
                 return_loans,
@@ -84,7 +84,7 @@ impl Checker<'_> {
                 num_generics: f.generics.len(),
                 impl_generics_count: f.impl_generics_count,
                 generic_bounds,
-            },
+            }),
         );
         has_default
     }

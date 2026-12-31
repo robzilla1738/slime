@@ -40,4 +40,6 @@ test('Slime sources and the standard package keep LF bytes on Windows', () => {
   assert.match(attributes, /^slime\.toml text eol=lf$/m);
   assert.match(attributes, /^slime\.lock text eol=lf$/m);
   assert.match(attributes, /^std\/\*\* text eol=lf$/m);
+  assert.match(attributes, /^crates\/slime-mir\/src\/trusted\/inventory\.tsv text eol=lf$/m);
+  assert.match(attributes, /^crates\/slime-mir\/src\/trusted\/inventory\.tsv\.gz binary$/m);
 });

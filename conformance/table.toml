@@ -19136,7 +19136,7 @@ name = "Secret<T>.expose_secret(self) -> T"
 contract_key = "builtin.Secret.expose_secret.method"
 contract_ref = "contracts/v007_ops.toml#builtins.Secret.expose_secret.method"
 spec = ["04#4.1"]
-description = "Explicitly unwraps a Secret<T> value."
+description = "Unwraps a Secret<T> value. The result remains sensitive. Only declassify a constant-time verdict before branching or asserting."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Secret.expose_secret.method.slime"
 status = "works"
@@ -22079,16 +22079,16 @@ spec = ["01#3.2", "06#2"]
 description = "Stably sorts elements in place using an orderable key closure."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Array.sort_by_key.method.slime"
-status = "refused:E0310"
+status = "works"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Array.sort_by_key.method.slime"
-status = "refused:E0310"
+status = "works"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Array.sort_by_key.method.slime"
-status = "refused:E0310"
+status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Array.sort_by_key.method.slime"
-status = "refused:E0310"
+status = "works"
 
 [[rows]]
 id = "library.builtin.Audio.buffered.cap"
@@ -22604,16 +22604,16 @@ spec = ["01#3.2", "06#2"]
 description = "Stably sorts elements in place using an orderable key closure."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Slice.sort_by_key.method.slime"
-status = "refused:E0310"
+status = "works"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Slice.sort_by_key.method.slime"
-status = "refused:E0310"
+status = "works"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Slice.sort_by_key.method.slime"
-status = "refused:E0310"
+status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Slice.sort_by_key.method.slime"
-status = "refused:E0310"
+status = "works"
 
 [[rows]]
 id = "library.builtin.Vec.sort_by_key.method"

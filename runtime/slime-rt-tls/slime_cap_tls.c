@@ -13,14 +13,16 @@
 #endif
 
 #include "slime_tls.h"
+#ifdef _WIN32
+#include <winsock2.h>
+#else
 #include <fcntl.h>
+#include <sys/socket.h>
+#endif
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
-#include <sys/socket.h>
-#endif
 
 extern int slime_cap_net_internal_stream_fd(uint64_t h);
 extern uint32_t slime_cap_net_tcpstream_close(uint64_t h);
@@ -149,16 +151,20 @@ static char *dup_cstr(const uint8_t *p, uint64_t len) {
 extern int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents);
 static pthread_once_t s_tls_hook_once = PTHREAD_ONCE_INIT;
 static void init_tls_hook(void) { slime_tls_set_wait_hook(slime_task_wait_fd); }
-#else
-static void clear_nonblock(int fd) {
-#if defined(_WIN32)
-    (void)fcntl(fd, F_SETFL, 0);
+#endif
+
+static void prepare_stream_socket(int fd) {
+#ifdef SLIME_HAS_TASKS
+    (void)fd;
+    (void)pthread_once(&s_tls_hook_once, init_tls_hook);
+#elif defined(_WIN32)
+    u_long mode = 0;
+    (void)ioctlsocket((SOCKET)fd, FIONBIO, &mode);
 #else
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0 && (flags & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
 #endif
 }
-#endif
 
 int32_t slime_cap_tls_server_ctx(
     const uint8_t *cert, uint64_t cert_len, const uint8_t *key, uint64_t key_len,
@@ -204,11 +210,7 @@ int32_t slime_cap_tls_tlsserverctx_accept(
         (void)slime_cap_net_tcpstream_close(net_stream);
         return SLIME_TLS_ERR_INVAL;
     }
-#ifdef SLIME_HAS_TASKS
-    (void)pthread_once(&s_tls_hook_once, init_tls_hook);
-#else
-    clear_nonblock(fd);
-#endif
+    prepare_stream_socket(fd);
     slime_tls_conn_t *conn = NULL;
     int rc = slime_tls_accept_fd(ctx, fd, timeout_ms, &conn);
     release_slot(&s_srv, ctx_h, destroy_srv);
@@ -251,11 +253,7 @@ int32_t slime_cap_tls_tlsclientctx_connect(
         (void)slime_cap_net_tcpstream_close(net_stream);
         return SLIME_TLS_ERR_INVAL;
     }
-#ifdef SLIME_HAS_TASKS
-    (void)pthread_once(&s_tls_hook_once, init_tls_hook);
-#else
-    clear_nonblock(fd);
-#endif
+    prepare_stream_socket(fd);
     slime_tls_conn_t *conn = NULL;
     long verify_code = 0;
     int rc = slime_tls_connect_fd(ctx, fd, sni, timeout_ms, &conn, &verify_code);

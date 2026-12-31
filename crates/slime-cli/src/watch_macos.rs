@@ -358,6 +358,53 @@ impl Directories {
 }
 
 #[test]
+fn in_place_write_during_poll_scan_delivers_the_rearmed_vnode() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("slime-rearm-{}", std::process::id()));
+    fs::create_dir(&root).expect("fixture");
+    let path = root.join("main.slime");
+    let stage = root.join("stage");
+    fs::write(&path, "// same").expect("source");
+    let mut inputs = Inputs::default();
+    inputs.track(path.clone());
+    inputs.open_sources();
+    let mut watcher = Notifications::new(&inputs);
+    let old = watcher.watched_identity(&path).expect("initial vnode");
+    fs::write(&stage, "// same").expect("stage");
+    fs::rename(&stage, &path).expect("save");
+    let save = watcher.receive(&inputs, Duration::from_secs(5));
+    assert_eq!(save.0, "notification");
+    assert_eq!(inputs.snapshot(), inputs.files);
+    assert_ne!(identity(&path), Some(old));
+    assert_eq!(watcher.watched_identity(&path), identity(&path));
+
+    // Hold the reader across the timeout. The write is visible to the
+    // snapshot and has queued a vnode event by the time the scan resumes.
+    std::thread::scope(|scope| {
+        let lock = inputs.handles[&path].lock().expect("reader");
+        let worker = scope.spawn(|| watcher.wait(&inputs, true));
+        std::thread::sleep(super::NOTIFICATION_POLL + Duration::from_millis(100));
+        fs::write(&path, "// edited").expect("in-place save");
+        drop(lock);
+        let change = worker.join().expect("watcher");
+        assert_eq!(change.files, inputs.snapshot());
+        assert_eq!(change.wakeup, "notification");
+    });
+    assert_eq!(watcher.receive(&inputs, Duration::ZERO).0, "poll");
+
+    // A file outside the subscription set still depends on real polling.
+    inputs.files = inputs.snapshot();
+    let extra = root.join("unwatched.slime");
+    fs::write(&extra, "// old").expect("unwatched file");
+    inputs.track(extra.clone());
+    fs::write(&extra, "// new").expect("unwatched edit");
+    let change = watcher.wait(&inputs, true);
+    assert_eq!(change.wakeup, "poll");
+    assert_eq!(change.files, inputs.snapshot());
+    fs::remove_dir_all(root).expect("remove fixture");
+}
+
+#[test]
 fn rearm_simultaneous_replacements_before_reconciling() {
     use std::fs;
     let root = std::env::temp_dir().join(format!("slime-watch-group-{}", std::process::id()));

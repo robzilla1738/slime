@@ -122,7 +122,7 @@ pub enum OwnedCheckOutcome {
 /// Cached per-function signatures for fast `same_bindings` incremental checking
 /// on pure function/test modules.
 pub struct CheckSigCache {
-    fn_sigs: HashMap<DefId, FnSigInfo>,
+    fn_sigs: HashMap<DefId, SharedSignature>,
     has_defaults: bool,
     has_linear: bool,
     pointer_width: PointerWidth,

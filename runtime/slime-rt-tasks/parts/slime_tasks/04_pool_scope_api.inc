@@ -460,6 +460,7 @@ bool slime_task_pool_configure_fiber_cache(slime_task_pool_t *pool, size_t max_p
     atomic_store_explicit(&pool->fiber_cache_cap, max_per_worker, memory_order_release);
     for (size_t i = 0; i < pool->num_workers; i++) {
         st_queue_t *q = &pool->queues[i];
+        st_mutex_lock(&q->mu);
         if (max_per_worker == 0u) {
             st_fiber_t *sp = atomic_exchange_explicit(&q->spare_fiber, NULL, memory_order_acquire);
             if (sp) {
@@ -467,7 +468,6 @@ bool slime_task_pool_configure_fiber_cache(slime_task_pool_t *pool, size_t max_p
                 st_fiber_free(sp);
             }
         }
-        st_mutex_lock(&q->mu);
         size_t keep_extra = max_per_worker > 1u ? (max_per_worker - 1u) : 0u;
         while (q->extra_fibers_len > keep_extra) {
             st_fiber_t *ev = q->extra_fibers[--q->extra_fibers_len];
