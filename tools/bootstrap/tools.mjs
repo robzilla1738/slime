@@ -33,9 +33,37 @@ function analyze(api, graph, entry) {
   });
 }
 
+const utf8 = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
+const rules = ["", "indent", "trailing-whitespace", "spacing", "final-newline"];
+
+function layout(api, source, edition, diagnose) {
+  const bytes = new TextEncoder().encode(source);
+  const marks = new Uint32Array(diagnose ? 2 * (bytes.length + 1) : 0);
+  const stack = new Uint8Array(edition === "0.5" ? bytes.length : 0);
+  let capacity = bytes.length + 32;
+  for (;;) {
+    const out = new Uint8Array(capacity);
+    const end = api.format_bytes(bytes, edition === "0.5", out, stack, marks);
+    if (end === 0) {
+      capacity *= 2;
+      continue;
+    }
+    if (!diagnose) return utf8.decode(out.subarray(0, end - 1));
+    const lints = [];
+    for (let i = 0; i < marks.length && marks[i]; i += 2) {
+      lints.push({rule: rules[marks[i]], byte: marks[i+1]});
+    }
+    return lints;
+  }
+}
+
 export async function openTools(directory = process.env.P10_ARTIFACTS ?? "target/p10") {
   const artifact = suffix => pathToFileURL(resolve(directory, "bootstrap." + suffix));
   const { loadBootstrap } = await import(artifact("mjs"));
   const api = await loadBootstrap(await readFile(artifact("wasm")));
-  return { analyze: (graph, entry) => analyze(api, graph, entry) };
+  return {
+    format: (source, edition) => layout(api, source, edition, false),
+    lint: (source, edition) => layout(api, source, edition, true),
+    analyze: (graph, entry) => analyze(api, graph, entry),
+  };
 }
