@@ -652,7 +652,15 @@
    "agent": "codex-root",
    "branch": "v0.1.0/work/P06-give-blood-users-a-verified-migration-pa",
    "since": "2026-12-31T18:53:42Z",
-   "until": "2027-01-01T06:53:42Z"
+   "until": "2027-01-01T06:54:26Z",
+   "writes": [
+    "apps/order_service",
+    "bench/v03",
+    "docs/book/from-blood.md",
+    "docs/v0.4-blood-status.md",
+    "examples/blood_bridge",
+    "tools/blood"
+   ]
   },
   "P09": {
    "agent": "vmfix",
