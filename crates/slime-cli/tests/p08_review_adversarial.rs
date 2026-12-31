@@ -44,6 +44,8 @@ fn slime_with_env(home: &Path, tmp: &Path, tz: &str, locale: &str, epoch: &str, 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_slime"));
     cmd.env("HOME", home)
         .env("TMPDIR", tmp)
+        .env("TEMP", tmp)
+        .env("TMP", tmp)
         .env("TZ", tz)
         .env("LC_ALL", locale)
         .env("SOURCE_DATE_EPOCH", epoch)
@@ -61,25 +63,18 @@ fn assert_clean_bytes(bytes: &[u8], label: &str, extra_forbidden: &[&str]) {
     ];
     for tok in defaults.iter().chain(extra_forbidden.iter()) {
         if !tok.is_empty() {
-            let found = bytes.windows(tok.len()).any(|w| w == tok.as_bytes());
-            assert!(!found, "{label} leaked forbidden ambient token `{tok}`");
+            if let Some(pos) = bytes.windows(tok.len()).position(|w| w == tok.as_bytes()) {
+                let end = (pos + 128).min(bytes.len());
+                let snippet = String::from_utf8_lossy(&bytes[pos..end]);
+                panic!("{label} leaked forbidden ambient token `{tok}` at offset {pos}: {snippet:?}");
+            }
         }
     }
 }
 
 fn sha256_bytes(path: &Path) -> String {
-    let out = if cfg!(target_os = "macos") {
-        Command::new("shasum").args(["-a", "256"]).arg(path).output()
-    } else {
-        Command::new("sha256sum").arg(path).output()
-    }
-    .expect("sha256");
-    assert!(out.status.success(), "sha256 failed on {}", path.display());
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .expect("hex")
-        .to_owned()
+    let file = fs::File::open(path).expect("open for sha256");
+    slime_pkg::sha256_reader(file).expect("sha256").1
 }
 
 #[test]
@@ -218,11 +213,13 @@ pub fn main() -> i32 uses { Fs, Clock } {
     };
 
     // 1. Standalone native release + macOS LC_UUID verification
-    let (nat_a, _) = build_pair("nat", native_src, &["--target", "native"], "nat", ".slime-native/nat.provenance.json");
-    let run_nat = Command::new(nat_a.join("nat")).output().expect("exec nat");
+    let exe_ext = if cfg!(windows) { ".exe" } else { "" };
+    let nat_name = format!("nat{exe_ext}");
+    let (nat_a, _) = build_pair("nat", native_src, &["--target", "native"], &nat_name, ".slime-native/nat.provenance.json");
+    let run_nat = Command::new(nat_a.join(&nat_name)).output().expect("exec nat");
     assert!(run_nat.status.success(), "nat failed: {:?}", run_nat.status);
     if cfg!(target_os = "macos") {
-        let otool = Command::new("otool").args(["-l"]).arg(nat_a.join("nat")).output().expect("otool");
+        let otool = Command::new("otool").args(["-l"]).arg(nat_a.join(&nat_name)).output().expect("otool");
         let txt = String::from_utf8_lossy(&otool.stdout);
         assert!(txt.contains("LC_UUID"), "macOS binary missing LC_UUID");
     }
@@ -239,8 +236,9 @@ pub fn main() -> i32 uses { Fs, Clock } {
     assert_eq!(sha256_bytes(&ar_a), sha256_bytes(&ar_b), "libclib.a differed across dirs/envs/clocks");
 
     // 4. Multi-capability native release (exercises runtime_objects::compile env forwarding)
-    let (mc_a, _) = build_pair("multicap", multi_cap_src, &["--target", "native"], "multicap", ".slime-native/multicap.provenance.json");
-    let run_mc = Command::new(mc_a.join("multicap")).output().expect("exec multicap");
+    let mc_name = format!("multicap{exe_ext}");
+    let (mc_a, _) = build_pair("multicap", multi_cap_src, &["--target", "native"], &mc_name, ".slime-native/multicap.provenance.json");
+    let run_mc = Command::new(mc_a.join(&mc_name)).output().expect("exec multicap");
     assert!(run_mc.status.success(), "multicap failed: {:?}", run_mc.status);
 }
 
