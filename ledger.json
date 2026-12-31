@@ -1205,6 +1205,14 @@
    "open": "hardware: a mid range graphics card, to run the scene and lose the device on purpose",
    "reviewer": "hirfix"
   },
+  "X06": {
+   "at": "2026-12-31T22:06:10Z",
+   "author": "helium-z02",
+   "commit": "5ac80c963d9ccc89f9c745589334c41e1c3eb053",
+   "evidence": "docs/v0.1.0/evidence/orders/X06/README.md",
+   "open": "hardware: a machine with a real GPU and three browsers",
+   "reviewer": "helium-cedar"
+  },
   "X07": {
    "at": "2026-12-30T21:28:25Z",
    "author": "x07-builder",
@@ -1392,20 +1400,6 @@
     "bench/v010/f04",
     "docs/v0.1.0/evidence/orders/F04",
     "tools/demo"
-   ]
-  },
-  "X06": {
-   "agent": "helium-z02",
-   "branch": "v0.1.0/work/X06-run-browser-games-and-simulation-offline",
-   "commit": "cb67510f949ca7ef11e0cd9c32f2a21a5f942040",
-   "evidence": "docs/v0.1.0/evidence/orders/X06/README.md",
-   "since": "2026-12-31T21:37:25Z",
-   "submitted": "2026-12-31T21:55:45Z",
-   "writes": [
-    "apps/fluid",
-    "apps/orbit",
-    "docs/v0.1.0/evidence/orders/X06",
-    "tools/bundle_web.mjs"
    ]
   }
  }
