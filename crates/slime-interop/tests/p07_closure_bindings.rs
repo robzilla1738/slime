@@ -184,17 +184,37 @@ fn has_tool(name: &str) -> bool {
         || Command::new(name).arg("version").output().is_ok_and(|o| o.status.success())
 }
 
-fn write_and_compile_c(dir: &Path, name: &str, src: &str, out_so: &Path) {
+fn dylib_name(stem: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("lib{stem}.dylib")
+    } else if cfg!(windows) {
+        format!("{stem}.dll")
+    } else {
+        format!("lib{stem}.so")
+    }
+}
+
+fn write_and_compile_c(dir: &Path, name: &str, src: &str, out_so: &Path, exports: &[&str]) {
     let c_path = dir.join(name);
     fs::write(&c_path, src).expect("write C source");
-    let st = Command::new("clang")
-        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared"])
-        .arg(&c_path)
-        .arg("-o")
-        .arg(out_so)
-        .status()
-        .expect("run clang");
-    assert!(st.success(), "clang failed for {name}");
+    let mut cmd = Command::new("clang");
+    cmd.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"]);
+    if cfg!(windows) {
+        let stem = out_so.file_stem().and_then(|s| s.to_str()).expect("lib stem");
+        cmd.arg(format!("-Wl,/implib:{}", dir.join(format!("{stem}.lib")).display()));
+        for sym in exports {
+            cmd.arg(format!("-Wl,/EXPORT:{sym}"));
+        }
+    } else {
+        cmd.arg("-fPIC");
+    }
+    let out = cmd.arg(&c_path).arg("-o").arg(out_so).output().expect("run clang");
+    assert!(
+        out.status.success(),
+        "clang failed for {name} ({:?}):\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
@@ -298,24 +318,39 @@ RichRec p07kt_roundtrip(RichRec rec) {
 
 void p07kt_ctx_destroy(Ctx h) { (void)h; }
 "#;
-    let so_name = if cfg!(target_os = "macos") { "libp07kt_jni.dylib" } else { "libp07kt_jni.so" };
-    let core_so = dir.join(if cfg!(target_os = "macos") { "libp07kt.dylib" } else { "libp07kt.so" });
-    write_and_compile_c(&dir, "p07kt_impl.c", impl_c, &core_so);
+    let so_name = dylib_name("p07kt_jni");
+    let core_so = dir.join(dylib_name("p07kt"));
+    write_and_compile_c(
+        &dir,
+        "p07kt_impl.c",
+        impl_c,
+        &core_so,
+        &["p07kt_roundtrip", "p07kt_ctx_destroy"],
+    );
 
     let jni_c_path = dir.join("p07kt_jni.c");
     fs::write(&jni_c_path, &kt.jni_c_src).expect("write jni c");
     let mut cmd = Command::new("clang");
-    cmd.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared"])
+    cmd.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"])
         .arg(format!("-I{}", dir.display()))
         .arg(format!("-I{}", jinc.display()))
         .arg(format!("-I{}", jplat.display()))
-        .arg(&jni_c_path)
-        .arg(&core_so);
-    if !cfg!(target_os = "macos") {
-        cmd.arg(format!("-Wl,-rpath,{}", dir.display()));
+        .arg(&jni_c_path);
+    if cfg!(windows) {
+        cmd.arg(dir.join("p07kt.lib"));
+    } else {
+        cmd.arg("-fPIC").arg(&core_so);
+        if !cfg!(target_os = "macos") {
+            cmd.arg(format!("-Wl,-rpath,{}", dir.display()));
+        }
     }
-    let st = cmd.arg("-o").arg(dir.join(so_name)).status().expect("compile jni");
-    assert!(st.success(), "clang failed for p07kt_jni.c");
+    let out = cmd.arg("-o").arg(dir.join(&so_name)).output().expect("compile jni");
+    assert!(
+        out.status.success(),
+        "clang failed for p07kt_jni.c ({:?}):\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     let run_java = r#"
 import java.nio.ByteBuffer;
@@ -502,8 +537,20 @@ SlimeOption_Array_2_I32 p07go_opt_arr(SlimeOption_Array_2_I32 o) {
     return o;
 }
 "#;
-    let so_name = if cfg!(target_os = "macos") { "libp07go.dylib" } else { "libp07go.so" };
-    write_and_compile_c(&dir, "p07go_impl.c", impl_c, &dir.join(so_name));
+    let so_name = dylib_name("p07go");
+    write_and_compile_c(
+        &dir,
+        "p07go_impl.c",
+        impl_c,
+        &dir.join(&so_name),
+        &[
+            "p07go_echo_rec",
+            "p07go_echo_str",
+            "p07go_echo_slice",
+            "p07go_sum_arr4",
+            "p07go_opt_arr",
+        ],
+    );
 
     let go_test = r#"
 package p07go
@@ -556,13 +603,19 @@ func TestRichTypes(t *testing.T) {
     let vet = Command::new("go").current_dir(&dir).args(["vet", "./..."]).output().expect("go vet");
     assert!(vet.status.success(), "go vet failed: {}", String::from_utf8_lossy(&vet.stderr));
 
-    let test = Command::new("go")
+    let mut go_cmd = Command::new("go");
+    go_cmd
         .current_dir(&dir)
         .env("GOEXPERIMENT", "cgocheck2")
-        .env("LD_LIBRARY_PATH", &dir)
-        .args(["test", "-v", "./..."])
-        .output()
-        .expect("go test");
+        .env("LD_LIBRARY_PATH", &dir);
+    if cfg!(windows) {
+        let mut paths = vec![dir.clone()];
+        if let Some(cur) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&cur));
+        }
+        go_cmd.env("PATH", std::env::join_paths(paths).expect("join PATH"));
+    }
+    let test = go_cmd.args(["test", "-v", "./..."]).output().expect("go test");
     assert!(
         test.status.success(),
         "go test failed:\nstdout={}\nstderr={}",
