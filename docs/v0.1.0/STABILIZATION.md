@@ -1,4 +1,4 @@
-# Slime v0.1.0 Stabilization Dashboard — Candidate #6
+# Slime v0.1.0 Stabilization Dashboard — Candidate 7 verification
 
 > **Hard merge freeze active on `v0.1.0/integration` at Candidate #6 `6788a5b27a52cc5809d277e7c8baacfcb5461771`.**
 > Candidate #6 fast-forwarded `ed61c669 -> 6788a5b2` with **10 `--no-ff` merges (`#303–#312`) — zero conflicts, zero glue needed, zero C lines changed** (**`126` total stabilization PRs** across Cand #2 `26` + Cand #3 `46` + Cand #4 `27` + Cand #5 `17` + Cand #6 `10`!). Do **not** merge to `v0.1.0/integration`, push to `v0.1.0/integration`, or cancel any Candidate #6 run until the coordinator lifts the freeze.
@@ -12,7 +12,7 @@
 | Frozen candidate SHA (`origin/v0.1.0/integration`) | `6788a5b27a52cc5809d277e7c8baacfcb5461771` (**Candidate #6**: 10 PRs `#303–#312`, 0 glue, atop Cand #5 `ed61c669`) |
 | Ledger tip (`origin/v0.1.0/ledger`) | `25ee7605f7ac` (unchanged pending Cand #6 CI & owner-authorized reconciliation) |
 | Dashboard branch | `v0.1.0/stabilization-dashboard` (draft [PR #190](https://github.com/robzilla1738/slime/pull/190); worktree `slime-v100-stab-dash`; **not merged during freeze**) |
-| Audit timestamp | `2026-12-31T12:46Z` (`2026-12-31T06:46-06:00`) |
+| Audit timestamp | `2026-12-31T14:33Z` (`2026-12-31T08:33-06:00`) |
 | Candidate #6 verified invariants | `CORE=4,151 / 8,000`, `FULL=46,397 / 46,397`, `703` bound exports (`gen_slime_binding` fresh), `unlisted_tests: []`, `REVIEWED_WORKFLOW=4d5aaefb53e0f5487010955ba8d97449ee578b3ac0e97286514c70dc0235e919`, `PROFRAW_LEAKS=0`, workspace `clippy --all-targets -- -D warnings` **0w/0e**, `spec_facts.py --check` **OK**, `amalgamate` **10 fresh**, `gen_trusted_wrappers` fresh, `check-snapshots` **PASS**, `conformance --validate-only` **0 error(s)**, `test_verdicts` **8/8**, `docs_codeblocks` **99/99**, `validate_editor` **PASS**, `node --test` **44/44**, `test_audit` **8/8**, `h09_split_guard` **3/3**, `h10_split_layout` **1/1**, **`p05_*` `91/91` (18 suites, `RUSTUP_AUTO_INSTALL=0`)** |
 | Safety / compute policy | Zero `boat.dev` calls (ban active), zero ungranted Mac Cargo builds, zero edits to `tools/ci_perf_baseline.json`, zero `SLIME_PERF_OVERRIDE`, zero `strip = "symbols"` / sidecars |
 
@@ -34,16 +34,46 @@ Provisional acceptances with open checks or missed targets are **never** counted
 
 ---
 
-## 2. Live Candidate #6 CI Runs (`6788a5b27a52cc5809d277e7c8baacfcb5461771`)
+## 2. Candidate 6 results and candidate 7 verification
 
-15 leftover PR-branch runs cancelled (`#2422`). **Do NOT cancel any of the 4 live Candidate #6 runs below:**
+Integration remains frozen at `6788a5b2`. The [verification branch](https://github.com/robzilla1738/slime/tree/v0.1.0/candidate/7-check) at [931cf8e0](https://github.com/robzilla1738/slime/commit/931cf8e095f8c45e3dc43cca1ba72573652c9b76) combines 32 proposed changes for testing. It does not advance the ledger. No provisional orders have closed.
 
-| Workflow | Run | Status (`12:45Z`) | Key Watches |
-| --- | --- | --- | --- |
-| **CI** (`ci.yml`) | [52966968345](https://github.com/robzilla1738/slime/actions/runs/52966968345) | **`in_progress`** (`12:45Z`, `0` competing runs) | `CI self-check` (`linux`, `windows`) **`SUCCESS`**. `in_progress`: **`WinMSVC`** (`#306 R2`, `#307–#310`: `104 -> <= ~73` / `>98%`), **`Linux`** (`28 -> ~21` via `#305/#310` + `conformance 4,360/4,360` + `spec_facts` `#303`!), **`MacIntel`** (`#306 R2`, `#310`, `#312` `host-check --reuse-link`!), `P05`, `Cross-compile`, `Desktop pkg`. *(Watch `MacARM64`: `#304`, `#306 R2`, `#310`.)* |
-| **Linux performance comparison** (`r18-performance.yml`) | [52966968203](https://github.com/robzilla1738/slime/actions/runs/52966968203) | **`in_progress`** (`12:44:55Z`) | Re-confirm **`frozen []` (17/17) + `paired []` (0 misses)** (Cand #5 hit `1.22x` slow runner on `shop.check_ms`; Cand #4 green!). |
-| **Linux candidate qualification** (`qualify-linux.yml`) | [52966967053](https://github.com/robzilla1738/slime/actions/runs/52966967053) | **`in_progress`** (`12:44:55Z`) | Dispatched `-f candidate=6788a5b27a52cc5809d277e7c8baacfcb5461771` — PR `#311` (`snapshot_capacity.c:27` `NULL`) unblocks Step 14! *(Controls remain blocked by owner #7.)* |
-| **v0.1.0 plan** (`v010-plan.yml`) | [52966968233](https://github.com/robzilla1738/slime/actions/runs/52966968233) | **`completed/success`** (`12:45:11Z`) | `Plan, no nerfs and claims` — GREEN. |
+| Candidate 6 run | Result at 14:33 UTC on December 31 |
+| --- | --- |
+| [Full CI](https://github.com/robzilla1738/slime/actions/runs/52966968345) | Still running with failures. Windows and both Intel Mac workspace shards failed. The Intel app check stopped at LLVM version validation before it could measure sizes. The Dispatch viewer failed when drawing the map. Linux and Apple Silicon failed the offline kit check. |
+| [Linux performance](https://github.com/robzilla1738/slime/actions/runs/52966968203) | Failed the frozen comparison. The paired comparison passed. Both must pass. |
+| [Linux qualification](https://github.com/robzilla1738/slime/actions/runs/52966967053) | Primary job passed. Control shard 6 received a different processor and qualification failed. [PR #332](https://github.com/robzilla1738/slime/pull/332) retries allocation before sampling and keeps the full measurement requirements. |
+| [Plan verification](https://github.com/robzilla1738/slime/actions/runs/52966968233) | Passed. All 177 orders, 45 gates and 28 inherited tickets remain in the plan. |
+
+### Verification checkpoints
+
+- At `2884ef5e`, strict workspace Clippy passed. A focused rerun passed 76 tests in 19 binaries, including checks for archive recovery, Win64 slice layout, duplicate wakeups and replicated state.
+- At `931cf8e0`, all 52 CI self-tests and strict workspace Clippy passed on Apple Silicon. The trusted runtime check failed at **46,439 lines against the 46,397 ceiling**. The Metal readback change must recover the excess before promotion.
+- [S04](https://github.com/robzilla1738/slime/pull/345) supersedes #314. Missing or invalid peak memory readings now fail the check. Fresh Linux execution is pending.
+- Hold [S07](https://github.com/robzilla1738/slime/pull/315) for the proposed ceiling increase and [V04](https://github.com/robzilla1738/slime/pull/316) for missing target identity when the driver uses the default host. [M02](https://github.com/robzilla1738/slime/pull/317) still needs independent review.
+- Promotion requires green checks on the combined revision, performance and size evidence, and individual independent acceptance. Keep the 10,000,000-byte kit limit and the existing runtime ceiling.
+
+### Reproduce the local checks
+
+Start at the revision named above with LLVM 23 first on PATH and the locked dependencies available.
+
+```sh
+git diff --check 6788a5b2 HEAD
+python3 -B docs/v0.1.0/swarm.py verify --against 6788a5b2
+python3 -B tools/spec_facts.py --check
+node --test --test-reporter=tap tools/tests/*.test.mjs
+cargo clippy --locked --offline --keep-going --workspace --all-targets -- -D warnings
+cargo test --locked --offline --no-fail-fast \
+  -p slime-cli --test c7_review_archive_member --test c7_review_clap_init --test c7_audit_format_braces --test c7_coff_repro --test c7_vendor_cache_review --test c7_wasm_reuse_paths \
+  -p slime-tasks --test c7_review_parked_bursts --test s04_scale_and_fairness \
+  -p slime-llvm --test c7_win_slice_review --test win64_slice_roundtrip --test codegen_opt --test differential \
+  -p slime-db --test c7_review_stack --test diagnostic_scopes \
+  -p slime-check --test expression_stack \
+  -p slime-lower --test c7_lock_cb_siblings \
+  -p slime-replay --test c7_review_store_retention --test c7_snapshot_oracle --test w05_world_sim -- --test-threads=1
+python3 -B runtime/contracts/check_contracts.py --trusted-only
+```
+
 
 ### Candidate #5 Final Scorecard (`ed61c669`, Superseded by Cand #6)
 - **`Linux` (`163950853860`):** **FIRST-EVER `conformance` `100% SUCCESS` on `v0.1.0/integration` (`4,360` cells + `30/30` Python checks, `#2398`)** AND Step 16 dropped **`74 -> 62 -> 42 -> 28` FAILED (`#2426`; `7` already fixed in Cand #6: `#305` `no_owned_crate_file_exceeds_1500_lines` + `#310` `6` `aggregate_drop` -> heading toward `~21`!)**. Step 12 offline kit failed (`> 10 MB`, owner #3); cancelled post-Step 16 on Cand #6 supersede.
