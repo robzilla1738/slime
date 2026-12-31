@@ -18,6 +18,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "slime_gpu_rpc_common.h"
+#include "slime_metal_readback.h"
 
 typedef struct {
     int alive;
@@ -30,8 +31,6 @@ typedef struct {
 typedef struct {
     int alive;
     uint32_t id;
-    uint32_t width, height;
-    char format[32];
     id<MTLTexture> tex;
 } TexSlot;
 
@@ -139,8 +138,6 @@ static void handle_probe(void) {
     };
     slime_gpu_print_probe_json(&p);
 }
-
-static size_t tex_bpp(const char *fmt) { return strcmp(fmt, "rgba32float") == 0 ? 16 : 4; }
 
 static MTLPixelFormat parse_pixel_format(const char *fmt) {
     if (strcmp(fmt, "r32uint") == 0) return MTLPixelFormatR32Uint;
@@ -314,6 +311,23 @@ static void handle_compile(const char *line) {
     fflush(stdout);
 }
 
+static void reply_texture(id<MTLCommandBuffer> cb, id<MTLTexture> texture) {
+    id<MTLBuffer> pixels = slime_encode_readback(cb, texture);
+    if (!pixels) {
+        slime_gpu_reply_err(SLIME_GPU_ERR_OOM, "cannot allocate Metal texture readback resources");
+        return;
+    }
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+        slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, "Metal texture readback failed");
+        return;
+    }
+    printf("OK %zu\n", (size_t)pixels.length);
+    fwrite(pixels.contents, 1, pixels.length, stdout);
+    fflush(stdout);
+}
+
 static void handle_render_quad(const char *line) {
     uint32_t w = 0, h = 0, vlen = 0, flen = 0, slen = 0;
     if (sscanf(line, "%*s %u %u %u %u %u", &w, &h, &vlen, &flen, &slen) != 5 || w == 0 || h == 0) {
@@ -347,8 +361,9 @@ static void handle_render_quad(const char *line) {
 
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    td.storageMode = MTLStorageModeShared;
+    td.storageMode = MTLStorageModePrivate;
     id<MTLTexture> target = [g_dev newTextureWithDescriptor:td];
+    if (!target) { slime_gpu_reply_err(SLIME_GPU_ERR_OOM, "Metal render target allocation failed"); return; }
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = target;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -356,21 +371,11 @@ static void handle_render_quad(const char *line) {
     pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
     id<MTLCommandBuffer> cb = [g_queues[0] commandBuffer];
     id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass];
+    if (!re) { slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, "Metal render encoder unavailable"); return; }
     [re setRenderPipelineState:rps];
     [re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [re endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
-    if (cb.status == MTLCommandBufferStatusError) { slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, "Metal render pass error"); return; }
-
-    size_t total = (size_t)w * (size_t)h * 4;
-    uint8_t *px = (uint8_t *)malloc(total);
-    if (!px) { slime_gpu_reply_err(SLIME_GPU_ERR_OOM, "host readback malloc failed"); return; }
-    [target getBytes:px bytesPerRow:(size_t)w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
-    printf("OK %zu\n", total);
-    fwrite(px, 1, total, stdout);
-    fflush(stdout);
-    free(px);
+    reply_texture(cb, target);
 }
 
 int main(void) {
@@ -467,11 +472,10 @@ int main(void) {
                 if (slot < 0) { slime_gpu_reply_err(SLIME_GPU_ERR_OOM, "texture table full"); continue; }
                 MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pfmt width:w height:h mipmapped:NO];
                 td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-                td.storageMode = MTLStorageModeShared;
+                td.storageMode = MTLStorageModePrivate;
                 id<MTLTexture> tex = [g_dev newTextureWithDescriptor:td];
                 if (!tex) { slime_gpu_reply_err(SLIME_GPU_ERR_OOM, "newTextureWithDescriptor returned nil"); continue; }
-                g_texs[slot] = (TexSlot){ .alive = 1, .id = rid, .width = w, .height = h, .tex = tex };
-                strncpy(g_texs[slot].format, fmt, sizeof(g_texs[slot].format) - 1);
+                g_texs[slot] = (TexSlot){ .alive = 1, .id = rid, .tex = tex };
                 puts("OK texture_created"); fflush(stdout);
                 continue;
             }
@@ -479,13 +483,9 @@ int main(void) {
                 uint32_t id = 0; sscanf(line, "%*s %u", &id);
                 TexSlot *t = find_tex(id);
                 if (!t) { slime_gpu_reply_err(SLIME_GPU_ERR_STALE_HANDLE, "unknown texture id"); continue; }
-                size_t row = (size_t)t->width * tex_bpp(t->format);
-                size_t total = row * (size_t)t->height;
-                uint8_t *buf = (uint8_t *)malloc(total);
-                if (!buf) { slime_gpu_reply_err(SLIME_GPU_ERR_OOM, "host readback malloc failed"); continue; }
-                [t->tex getBytes:buf bytesPerRow:row fromRegion:MTLRegionMake2D(0, 0, t->width, t->height) mipmapLevel:0];
-                printf("OK %zu\n", total);
-                fwrite(buf, 1, total, stdout); fflush(stdout); free(buf);
+                @autoreleasepool {
+                    reply_texture([g_queues[0] commandBuffer], t->tex);
+                }
                 continue;
             }
             if (strcmp(cmd, "COMPILE") == 0) { handle_compile(line); continue; }
@@ -520,7 +520,12 @@ int main(void) {
                 fflush(stdout);
                 continue;
             }
-            if (strcmp(cmd, "RENDER_QUAD") == 0) { handle_render_quad(line); continue; }
+            if (strcmp(cmd, "RENDER_QUAD") == 0) {
+                @autoreleasepool {
+                    handle_render_quad(line);
+                }
+                continue;
+            }
             slime_gpu_reply_err(SLIME_GPU_ERR_UNSUPPORTED, "unknown runtime command");
         }
     }
