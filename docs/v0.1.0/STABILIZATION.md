@@ -1,4 +1,4 @@
-# Slime v0.1.0 Stabilization Dashboard — Candidate 15 verification
+# Slime v0.1.0 Stabilization Dashboard — Candidate 16 verification
 
 > **Hard merge freeze active on `v0.1.0/integration` at Candidate #6 `6788a5b27a52cc5809d277e7c8baacfcb5461771`.**
 > Candidate #6 fast-forwarded `ed61c669 -> 6788a5b2` with **10 `--no-ff` merges (`#303–#312`) — zero conflicts, zero glue needed, zero C lines changed** (**`126` total stabilization PRs** across Cand #2 `26` + Cand #3 `46` + Cand #4 `27` + Cand #5 `17` + Cand #6 `10`!). Do **not** merge to `v0.1.0/integration`, push to `v0.1.0/integration`, or cancel any Candidate #6 run until the coordinator lifts the freeze.
@@ -12,7 +12,7 @@
 | Frozen candidate SHA (`origin/v0.1.0/integration`) | `6788a5b27a52cc5809d277e7c8baacfcb5461771` (**Candidate #6**: 10 PRs `#303–#312`, 0 glue, atop Cand #5 `ed61c669`) |
 | Ledger tip (`origin/v0.1.0/ledger`) | `25ee7605f7ac` (unchanged pending a green revision and evidence review) |
 | Dashboard branch | `v0.1.0/stabilization-dashboard` (draft [PR #190](https://github.com/robzilla1738/slime/pull/190); worktree `slime-v100-stab-dash`; **not merged during freeze**) |
-| Audit timestamp | `2026-12-31T18:21Z` (`2026-12-31T12:21-06:00`) |
+| Audit timestamp | `2026-12-31T18:37Z` (`2026-12-31T12:37-06:00`) |
 | Candidate #6 verified invariants | `CORE=4,151 / 8,000`, `FULL=46,397 / 46,397`, `703` bound exports (`gen_slime_binding` fresh), `unlisted_tests: []`, `REVIEWED_WORKFLOW=4d5aaefb53e0f5487010955ba8d97449ee578b3ac0e97286514c70dc0235e919`, `PROFRAW_LEAKS=0`, workspace `clippy --all-targets -- -D warnings` **0w/0e**, `spec_facts.py --check` **OK**, `amalgamate` **10 fresh**, `gen_trusted_wrappers` fresh, `check-snapshots` **PASS**, `conformance --validate-only` **0 error(s)**, `test_verdicts` **8/8**, `docs_codeblocks` **99/99**, `validate_editor` **PASS**, `node --test` **44/44**, `test_audit` **8/8**, `h09_split_guard` **3/3**, `h10_split_layout` **1/1**, **`p05_*` `91/91` (18 suites, `RUSTUP_AUTO_INSTALL=0`)** |
 | Safety / compute policy | Zero `boat.dev` calls (ban active), zero ungranted Mac Cargo builds, zero edits to `tools/ci_perf_baseline.json`, zero `SLIME_PERF_OVERRIDE`, zero `strip = "symbols"` / sidecars |
 
@@ -111,12 +111,18 @@ Integration remains frozen at `6788a5b2`. [Candidate 7](https://github.com/robzi
 - [Isolated Windows replay](https://github.com/robzilla1738/slime/actions/runs/53012798380/job/164146558718) passed seven tests on `d9e6de27`. The pool joined exactly once at both optimization levels. All 50 M02 programs agreed across VM, JIT and optimized native execution. The diagnostic workflow lives only on the probe branch.
 - [C05](https://github.com/robzilla1738/slime/pull/462) passed 29 local checks at the intermediate merge `f7c8a3d1` with the locked Z3 4.15.4. The original map proof took 5,591 ms under its 9,000 ms deadline. All eight map mutations timed out, so none supplied a concrete counterexample. [G03](https://github.com/robzilla1738/slime/pull/465) preserves detected feature masks in the CPU test. Linux reproduced an illegal instruction under an artificial CPU mismatch. The original hosted failure did not record its signal.
 
-- [Candidate 15](https://github.com/robzilla1738/slime/commit/594c262b7530b1763660686bc8f3f5c54bb787d4) combines 149 proposals. The [hosted plan](https://github.com/robzilla1738/slime/actions/runs/53015383683) passed. [Linux performance](https://github.com/robzilla1738/slime/actions/runs/53015380925) is running. Full CI on this checkpoint has not been requested. The next combined run needs the proof deadline work.
+- [Candidate 15](https://github.com/robzilla1738/slime/commit/594c262b7530b1763660686bc8f3f5c54bb787d4) combines 149 proposals. The [hosted plan](https://github.com/robzilla1738/slime/actions/runs/53015383683) passed. [Linux performance](https://github.com/robzilla1738/slime/actions/runs/53015380925) passed all ten pairs, the paired aggregate and the frozen comparison. Median check times were 11.24 ms for Dispatch and 15.17 ms for Shop. The median ownership ratio was 4.400486×. The next full run uses Candidate 16.
 - Local checks passed 34 focused Rust tests plus 31 stack and scheduling tests, 55 Node tests, 34 Python tools tests, three PDB tests, five collector tests, 705 runtime contracts, strict workspace Clippy, generated spec facts, the unchanged plan and five live Metal checks. The Metal report SHA-256 is `10168ceeeecb2b2e38c469f9bae99840d59107c55cd32fd7104b97ea3fcbfac8`. The independent CPU control found YMM instructions under the native mask, ZMM with the model alone and XMM under the SSE-only mask.
 - [Windows trace](https://github.com/robzilla1738/slime/actions/runs/53013920135/job/164150257121) showed a 262,144-byte task stack with the entire range reserved for safety. A 1,152-byte frame was rejected. [With the task reservation fix](https://github.com/robzilla1738/slime/actions/runs/53014321953/job/164151612368), 85 tests passed in 16 suites at `52a8e0f9`, including the nine failed children, both new stack boundary cases and the COFF final link. The unchanged map solver missed its 9,000 ms deadline in the first run and proved the target in 6,561 ms in the second. All eight faulty versions timed out. The probe is separate from full CI.
 - [Candidate 10 Intel Mac shard 2](https://github.com/robzilla1738/slime/actions/runs/52995336146/job/164087968569) ran out of time during R13. Earlier failures covered the C05 map proof, S07 native select timing, four Metal capability checks and S04 timed waiters. [S04](https://github.com/robzilla1738/slime/pull/469) is being reviewed separately. Its original 8× limit remains in effect.
 
 - [Linux Candidate 13](https://github.com/robzilla1738/slime/actions/runs/53007164314/job/164127645391) reported the R13 replay mismatch, two H08 file-length checks, two missing sanitizer manifest entries and six unresolved dependency errors during the independent Cargo audit. The missing showcase size file occurred downstream of the audit. [The workspace fix](https://github.com/robzilla1738/slime/pull/470) passed all eight audit checks locally without changing the set of 29 Cargo members.
+
+- [Candidate 16](https://github.com/robzilla1738/slime/commit/0763d3a7e727025e797417bca10c59d09bbbd63a) combines 161 distinct proposals. [Full CI](https://github.com/robzilla1738/slime/actions/runs/53018273611) and [performance](https://github.com/robzilla1738/slime/actions/runs/53018276564) are pending. [Plan verification](https://github.com/robzilla1738/slime/actions/runs/53018279887) passed.
+- Local Candidate 16 checks passed 67 verifier tests, 23 other focused Rust tests, 55 Node tests, 34 Python tooling tests, three PDB controls, five Metal collector tests, all five live Metal tests, 705 runtime contracts and strict workspace Clippy. The Metal report SHA-256 is `5bf018104fb953612f7acf4637b22e563aa1fcdc03e7f89bc3cd3e069b3c2d3c`. Spec generation now reflects all 29 explicitly listed workspace members. [H08](https://github.com/robzilla1738/slime/pull/471) brings both checker files under 1,500 lines.
+- [C05 process reuse](https://github.com/robzilla1738/slime/pull/473) was returned twice during review. The candidate checks complete model-free solver replies and process status. The [witness search](https://github.com/robzilla1738/slime/pull/474) checks solver candidates against the executable contract. The valid map proved in 4,863 ms. All eight mutations produced replay-confirmed postcondition failures. [The evaluator fix](https://github.com/robzilla1738/slime/pull/477) distinguishes step exhaustion from a real trap. Hosted timing is outstanding.
+- [The focused Linux job](https://github.com/robzilla1738/slime/actions/runs/53016343280/job/164158355423) passed eight provider audits and all six sanitizer executions on both newly listed C cases. [Host details](https://github.com/robzilla1738/slime/pull/475) retain the prior failing Windows trace. Native Windows ThreadSanitizer remains unresolved. No C01 requirement has been waived.
+- [Intel Mac shard 1 on Candidate 10](https://github.com/robzilla1738/slime/actions/runs/52995336146/job/164087968566) reported a map timeout, a 389.87 ms Shop run, a one-slot native graph timeout and two simulator misses. W05 measured 596.2× on the two-hour soak and 835.4× across 150 seeds. Both still require at least 1,000×.
 
 - Promotion requires green checks on the combined revision, performance and size evidence, and individual independent acceptance. Keep the 10,000,000-byte kit limit and the existing runtime ceiling.
 
@@ -259,6 +265,23 @@ python3 -B docs/v0.1.0/evidence/orders/G06/metal_report.py > target/c11-metal-pr
 shasum -a 256 target/c11-metal-proof.json
 gh run view 53002660939
 gh run view 53002657418
+```
+
+### Candidate 16 reproduction
+
+Use `0763d3a7` with the LLVM, Rust and Metal setup in the earlier checklists. Install the locked solver as shown below for Candidate 15. Run the shared tooling checks from the Candidate 14 section and the following commands.
+
+```sh
+python3 -B bench/v008/ci/test_audit.py
+python3 -B tools/spec_facts.py --check
+python3 -B runtime/contracts/check_contracts.py
+python3 -B docs/v0.1.0/swarm.py verify --against 6788a5b2
+cargo clippy --locked --offline --keep-going --workspace --all-targets -- -D warnings
+cargo test --offline --locked --no-fail-fast -p slime-check --test h08_module_layout --test h08_review_split_guard --test c15_review_linear_patterns --test b04_type_path --test c7_def_path_review -p slime-lower --test m02_scale_replay --test c7_review_packed_seed --test c7_review_recomputed_scale --test m02_fifty_backend_parity -p slime-tasks --test s04_timer_queue --test c7_review_timer_lifecycle --test s04_proof_first -p slime-test-allocator --test reservation --test thread_isolation -- --nocapture --test-threads=1
+SLIME_Z3_BIN="$PWD/target/c15-z3/bin/z3" cargo test --locked --offline --no-fail-fast -p slime-verify -- --nocapture --test-threads=1
+gh run view 53018273611
+gh run view 53018276564
+gh run view 53018279887
 ```
 
 ### Candidate 15 reproduction
