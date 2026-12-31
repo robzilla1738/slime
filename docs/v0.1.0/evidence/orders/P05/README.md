@@ -474,3 +474,34 @@ Follow-on PR-2 stacked on PR #195 R4 (`fcb0df86`) eliminating the 5 derive-only 
 - **Test suites (`57/57 PASS`, 0 failed, 0 ignored):** `p05_closure2_review_adversarial` **2/2**, `p05_closure2_traits_async` **3/3**, `p05_closure3_hit45` **4/4**, `p05_closure3_review_adversarial` **5/5** (incl. R4 `dep:foo` fix), `p05_proof_first` **7/7**, `p05_reexports` **7/7**, `p05_review_rust_emit_adversarial` **19/19**, `p05_rust_bridge` **8/8**, `p05_substantive_45` **2/2** (incl. non-empty `as_bytes` + `bytes_free` LSan and `mono_ext_rejects_r1_unsound_cases_and_compiles` locking in all 7 R1 fixes).
 - **`cargo clippy --locked -p slime-interop --all-targets -- -D warnings`:** **0 warnings, 0 errors**.
 - **Honest disclosed open items:** external default-type bound proofs (e.g. `struct Weird<K, V, S = NotBuildHasher>` when default type lives outside `doc.index`) are not yet verified statically; `top50_crates.json` full 50/50 refresh on the cached crate set has not yet been re-run in this branch (the 5 newly unlocked + 6 regression crates were checked/built here); `discover_dep_rustdoc_jsons_detailed` forwarding `--features`/`--no-default-features` and handling dev-deps, quiet-host `ci_perf_guard.py`, cross-OS matrix (`Windows MSVC`, `Linux ARM64`, macOS `reqwest` default features), and scorecard campaigns (`A01`–`A03`, `A15`, `A16`, `A19`, `A21`, `A24`–`A26`, `A42`) remain open.
+
+
+## Closure 6: dep-discovery feature forwarding & full `50 / 50` `top50_crates.json` refresh (`v0.1.0/fix/p05-pr3-top50-refresh`)
+
+Follow-on PR-3 stacked on approved PR #200 R2 (`dd691ea1`, hold merge per `#1655` freeze):
+
+1. **Feature forwarding into `discover_dep_rustdoc_jsons_with_features` (`crates/slime-interop/src/rust_bind.rs`, `crates/slime-cli/src/commands/bind/mod.rs`):**
+   - Preserves existing 3-arg `discover_dep_rustdoc_jsons` and `discover_dep_rustdoc_jsons_detailed` signatures (delegating with `(true, &[])`).
+   - Adds `discover_dep_rustdoc_jsons_with_features(..., default_features, features)` validating `features` via `validate_cargo_features` at entry, forwarding `--no-default-features`/`--features` into `cargo metadata --offline --format-version 1`, reading `workspace_members` and `resolve.nodes[].features`, and applying `--no-default-features` + each workspace member's exact resolved active feature list on `-p <spec>` `cargo +nightly rustdoc` calls (non-workspace deps omit `-F` flags because Cargo rejects `--features` outside the workspace).
+   - `slime bind --rust` now calls `discover_dep_rustdoc_jsons_with_features` with `a.default_features` and `&feat_refs`.
+   - Added regression test `discover_dep_rustdoc_jsons_with_features_forwards_flags_and_rejects_injection` in `crates/slime-interop/tests/p05_closure3_review_adversarial.rs`.
+
+2. **Full `50 / 50` refreshed `docs/v0.1.0/evidence/orders/P05/top50_crates.json` (E2B `slime-linux-x64-v2`, `rustc 1.101.0`, `rustdoc 1.103.0-nightly (528ecff3e 2026-12-30)`, `i19m71fy40om631vy39so` auto-killed, `E2B_EXIT=0`):**
+
+| Metric | Prior (`aefd1c00`) | Refreshed (PR-3) | Delta |
+| --- | ---: | ---: | ---: |
+| `rustdoc_ok` / `bind_ok` / `slime_check_ok` / `shim_check_ok` | `50 / 50 / 50 / 50` | **`50 / 50 / 50 / 50`** | `0` |
+| `crates_with_non_drop_shims` | `45 / 50` (incl. 5 derive-only) | **`45 / 50`** (`0` derive-only!) | honest |
+| **`crates_with_substantive_apis`** | `40 / 50` | **`45 / 50`** (`42` callable + `quote`, `serde`, `zerocopy`) | **`+5`** |
+| `diagnostics_only` (`serde_derive`, `cfg-if`, `thiserror`, `futures-core`, `lazy_static`) | `5` | **`5`** | `0` |
+| `real_callable_fn_shims` | `1,689` | **`1,900`** | **`+211`** |
+| `trait_shims` (`trait_bridges` + `trait_method_shims`) | `3,823` (`7 + 3,816`) | **`3,827` (`7 + 3,820`)** | **`+4`** |
+| `drop_shims` *(now counts `*_bridge_drop` too; `emitted_extern_c_total` unchanged on `memchr`/`base64`/`sha2`/`digest`)* | `903` | **`920`** | `+17` |
+| `iter_shims` *(counts `wrapped_iterators=2` instead of `4` new/next syms; `regex` `emitted_extern_c_total=92` unchanged)* | `4` | **`2`** | accounting |
+| `async_shims` | `5` | **`5`** | `0` |
+| `fake_stubs_or_comments` / `slime_missing_shims` / `audit_missing_shims` / `dep_warnings_total` | `0 / 0 / 0 / 0` | **`0 / 0 / 0 / 0`** | `0` |
+| `full_staticlib_cdylib_builds` | `17 / 17` | **`22 / 22`** (`+indexmap, hashbrown, bytemuck, zerocopy, itertools`) | **`+5`** |
+
+- **Per-crate substantive gains:** `indexmap` `0 -> 110` real (`126` ext), `hashbrown` `0 -> 62` real (`75` ext), `num-traits` `0 -> 21` real (`1,081` ext), `ahash` `4 -> 12` real (`28` ext), `bytemuck` `0 -> 8` real (`19` ext), `itertools` `0 -> 2` real (`8` ext), `zerocopy` `trait_shims: 7 -> 11` (`4` safe `IntoBytes::as_bytes`, `15` ext).
+- **Verified (`i19m71fy40om631vy39so`, `ip7m706036snqlumfmkrg` auto-killed):** `cargo clippy --locked -p slime-interop -p slime-cli --all-targets -- -D warnings` **0w/0e**, `p05_closure3_review_adversarial` **6/6**, `p05_reexports` **7/7**, `p05_substantive_45` **2/2**, `p05_service_bridge_e2e` **3/3**.
+- **Remaining open items (external / CI / scorecard only):** nightly `rustdoc` CI lane (`PR #189`), quiet-host `ci_perf_guard.py`, cross-OS matrix (`Windows MSVC`, `Linux ARM64`, macOS `reqwest` default features), external non-workspace `-p <dep>` feature forwarding (Cargo CLI limit) / external default-type bound proofs (`Weird<K, V, S = NotBuildHasher>`), and scorecard campaigns (`A01`–`A03`, `A15`, `A16`, `A19`, `A21`, `A24`–`A26`, `A42`).
