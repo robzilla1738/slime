@@ -697,9 +697,6 @@ pub(crate) fn emit_module_inner(
     let mut specializations = std::collections::BTreeMap::new();
     let mut slice_checks = std::collections::BTreeSet::new();
     let mut pending_retain_fns = Vec::new();
-    conc::emit_task_decls(&mut out, m, options);
-    let workers = task_failure::Workers::emit(&mut out, m, options, &addr_taken_fns);
-    conc::emit_conc_helpers(&mut out, m, options, &workers);
     // Resolve extra external roots on the post-shake/post-opt module `m` so
     // `FuncId`s are never stale after `tree_shake` remapping.
     let mut extra_exports: Vec<slime_mir::FuncId> = options
@@ -718,6 +715,9 @@ pub(crate) fn emit_module_inner(
             }
         }
     }
+    conc::emit_task_decls(&mut out, m, options);
+    let workers = task_failure::Workers::emit(&mut out, m, options, &addr_taken_fns, &extra_exports);
+    conc::emit_conc_helpers(&mut out, m, options, &workers);
     let module_facts = crate::facts::proved::analyze_module(m, options.target, &extra_exports);
     let feat_attr = resolved_cpu.llvm_features_attr();
     let uwtable = if options.target == Target::Native && triple.contains("windows") {
@@ -764,9 +764,18 @@ pub(crate) fn emit_module_inner(
         let offset = out.len();
         let force_inline = retain_callbacks.contains(&func.id);
         let specialized = workers.contains(func.id).then_some(&workers);
+        let skip_normal = options.target == Target::Native
+            && debug.is_none()
+            && pgo_gen.is_none()
+            && pgo_use.is_none()
+            && specialized.is_some()
+            && !workers.needs_normal(func.id)
+            && func.extern_c.is_none()
+            && func.intrinsic.is_none();
         let fn_facts = module_facts.for_fn(func.id);
         let attr_group = fn_attr_groups.get(&func.id).copied().unwrap_or(0);
-        for worker in std::iter::once(None).chain(specialized.map(Some)) {
+        let normal_iter = (!skip_normal).then_some(None);
+        for worker in normal_iter.into_iter().chain(specialized.map(Some)) {
             emit_function(
                 &mut out,
                 m,

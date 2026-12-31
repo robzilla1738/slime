@@ -33,7 +33,10 @@ fn callee(m: &Module, f: &Function, term: &Terminator) -> Option<Node> {
 }
 
 #[derive(Default)]
-pub(crate) struct Workers(BTreeSet<Node>);
+pub(crate) struct Workers {
+    specialized: BTreeSet<Node>,
+    normal_live: BTreeSet<FuncId>,
+}
 
 impl Workers {
     pub(crate) fn emit(
@@ -41,6 +44,7 @@ impl Workers {
         module: &Module,
         options: &CodegenOptions,
         address_taken: &HashSet<FuncId>,
+        extra_exports: &[FuncId],
     ) -> Self {
         if options.target != Target::Native {
             return Self::default();
@@ -129,14 +133,15 @@ impl Workers {
         }
         let mut workers = Self::default();
         while let Some(node) = traps.pop() {
-            if workers.0.insert(node) {
+            if workers.specialized.insert(node) {
                 if let Some(parents) = callers.remove(&node) {
                     traps.extend(parents);
                 }
             }
         }
+        workers.normal_live = compute_normal_live(module, &workers.specialized, address_taken, extra_exports);
         if let Some(index) = candidates {
-            for &node in &workers.0 {
+            for &node in &workers.specialized {
                 if let Node::Indirect(sig) = node {
                     let ids = &index[&module.func_sigs[sig.index()]];
                     workers.dispatch(out, module, options, sig, ids);
@@ -196,7 +201,11 @@ impl Workers {
     }
 
     pub(crate) fn contains(&self, f: FuncId) -> bool {
-        self.0.contains(&Node::Function(f))
+        self.specialized.contains(&Node::Function(f))
+    }
+
+    pub(crate) fn needs_normal(&self, f: FuncId) -> bool {
+        self.normal_live.contains(&f)
     }
 
     pub(crate) fn invoke(&self, out: &mut String, f: &Function, arg: &str) {
@@ -225,11 +234,104 @@ impl Workers {
             .iter()
             .filter_map(|block| {
                 let target = callee(m, f, &block.terminator)?;
-                self.0.contains(&target).then_some(block.id)
+                self.specialized.contains(&target).then_some(block.id)
             })
             .collect();
         Cleanup(slime_mir::ownership::call_failure_drops(m, f, &calls))
     }
+}
+
+/// Computes which functions require a non-worker symbol so specialized-only
+/// internal task graphs skip emitting dead duplicate IR copies.
+fn compute_normal_live(
+    module: &Module,
+    specialized: &BTreeSet<Node>,
+    address_taken: &HashSet<FuncId>,
+    extra_exports: &[FuncId],
+) -> BTreeSet<FuncId> {
+    let mut live = BTreeSet::new();
+    let mut work = Vec::new();
+    let mark = |live: &mut BTreeSet<FuncId>, work: &mut Vec<FuncId>, id: FuncId| {
+        if id.index() < module.functions.len() && live.insert(id) {
+            work.push(id);
+        }
+    };
+    for &id in address_taken.iter().chain(extra_exports.iter()) {
+        mark(&mut live, &mut work, id);
+    }
+    for vt in &module.vtables {
+        if let Some(df) = vt.drop_fn {
+            mark(&mut live, &mut work, df);
+        }
+    }
+    for f in &module.functions {
+        if !specialized.contains(&Node::Function(f.id))
+            || f.is_pub
+            || f.name == "main"
+            || module.entry_points.contains(&f.id)
+            || f.extern_c.is_some()
+            || f.intrinsic.is_some()
+        {
+            mark(&mut live, &mut work, f.id);
+        }
+        for glue in f.call_cleanup.values() {
+            for &(_, cleanup_id) in glue {
+                mark(&mut live, &mut work, cleanup_id);
+            }
+        }
+        match &f.intrinsic {
+            Some(MirIntrinsic::TaskSpawn { on_cancel, discard, .. }) => {
+                if let Some(cf) = on_cancel {
+                    mark(&mut live, &mut work, *cf);
+                }
+                if let Some(df) = discard {
+                    mark(&mut live, &mut work, *df);
+                }
+            }
+            Some(MirIntrinsic::TaskScopeRun { on_cancel, .. }) => {
+                for &cf in on_cancel {
+                    mark(&mut live, &mut work, cf);
+                }
+            }
+            Some(MirIntrinsic::SharedDrop { drop_fn: Some(df), .. }) => {
+                mark(&mut live, &mut work, *df);
+            }
+            _ => {}
+        }
+    }
+    while let Some(id) = work.pop() {
+        let f = &module.functions[id.index()];
+        match &f.intrinsic {
+            Some(MirIntrinsic::FatPtrCall { method_index, .. }) => {
+                for vt in &module.vtables {
+                    if let Some(&method) = vt.methods.get(*method_index as usize) {
+                        mark(&mut live, &mut work, method);
+                    }
+                }
+            }
+            Some(MirIntrinsic::LockWith { callback, .. }) => {
+                mark(&mut live, &mut work, *callback);
+            }
+            Some(
+                MirIntrinsic::TaskSpawn { .. }
+                | MirIntrinsic::TaskScopeRun { .. }
+                | MirIntrinsic::ParForReduce { .. }
+                | MirIntrinsic::SharedDrop { .. },
+            ) => {}
+            _ => {
+                for block in &f.blocks {
+                    if let Terminator::Call {
+                        callee: Operand::FuncRef(cid),
+                        ..
+                    } = &block.terminator
+                    {
+                        mark(&mut live, &mut work, *cid);
+                    }
+                }
+            }
+        }
+    }
+    live
 }
 
 pub(crate) struct Cleanup(BTreeMap<BlockId, Vec<LocalId>>);
