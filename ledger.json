@@ -688,25 +688,6 @@
     "tools/check_jit_asan.sh"
    ]
   },
-  "Q06": {
-   "agent": "helium-k01",
-   "branch": "v0.1.0/work/Q06-build-the-ecosystem-starter-set",
-   "since": "2026-12-31T20:33:24Z",
-   "until": "2027-01-01T08:33:59Z",
-   "writes": [
-    "bench/v008/packages",
-    "crates/slime-pkg",
-    "docs/v0.1.0/evidence/orders/Q06",
-    "packages/base32_rfc4648",
-    "packages/bit_set",
-    "packages/bloom_filter",
-    "packages/cron_field",
-    "packages/fixed_q16",
-    "packages/ip_cidr",
-    "packages/stats_online",
-    "packages/test_prng"
-   ]
-  },
   "W03": {
    "agent": "helium-y03",
    "branch": "v0.1.0/work/W03-try-ten-thousand-futures-at-once",
@@ -1273,6 +1254,27 @@
    "returned": "Blind adversarial test (packages/kernel/tests/review_maple_adversarial.py on submitted 928d1665432ae2e56ce098a16636807137642fdb, 2/5 passed, 3/5 failed) caught 4 concrete bugs: (1) packages/kernel/core/src/lib.slime:242-252 sk_http_route_bytes inspects only 6 bytes (b5=='h' -> 201), so live QEMU 'GET /hack HTTP/1.1' returns 'HTTP/1.1 200 OK {\"ok\":true}'; (2) packages/kernel/os/kernel.c:551-591 ignores route==400U, so live QEMU 'BADREQ\\r\\n\\r\\n' returns 'HTTP/1.1 404 Not Found' instead of '400 Bad Request'; (3) packages/kernel/os/kernel.c:646-651 indexes g_net_rx_bufs[id] and passes len-12U from device used_ring without checking id < QSZ and len <= 2048U; (4) packages/kernel/linux_mod/slime_kmod.c:216-224 truncates 64-bit unsigned long ioctl arg to (uint32_t)arg without rejecting arg > UINT32_MAX with -EINVAL.",
    "since": "2026-12-31T20:26:36Z",
    "submitted": "2026-12-31T20:39:01Z"
+  },
+  "Q06": {
+   "agent": "helium-k01",
+   "branch": "v0.1.0/work/Q06-build-the-ecosystem-starter-set",
+   "commit": "dd558d107aff52c468d3c983771e4f393a022985",
+   "evidence": "docs/v0.1.0/evidence/orders/Q06/README.md",
+   "since": "2026-12-31T20:33:24Z",
+   "submitted": "2026-12-31T20:41:56Z",
+   "writes": [
+    "bench/v008/packages",
+    "crates/slime-pkg",
+    "docs/v0.1.0/evidence/orders/Q06",
+    "packages/base32_rfc4648",
+    "packages/bit_set",
+    "packages/bloom_filter",
+    "packages/cron_field",
+    "packages/fixed_q16",
+    "packages/ip_cidr",
+    "packages/stats_online",
+    "packages/test_prng"
+   ]
   },
   "Z03": {
    "agent": "helium-z03",
