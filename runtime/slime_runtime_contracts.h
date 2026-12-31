@@ -1032,6 +1032,15 @@ SLIME_RT_CONTRACT(
 SLIME_RT_CONTRACT(
     "slime-rt-tasks",
     void,
+    slime_task_scope_set_dl,
+    (slime_task_scope_t *scope, uint64_t dl, bool to),
+    "scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free)",
+    "no error return; invalid arguments are ignored or handled per header; never unwinds",
+    "any thread (pool/scope internal mutex); destroy/join on owner thread after no concurrent calls"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    void,
     slime_task_scope_set_limit,
     (slime_task_scope_t *scope, size_t max_in_flight),
     "scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free)",
@@ -1045,6 +1054,15 @@ SLIME_RT_CONTRACT(
     (slime_task_scope_t *scope, size_t limit),
     "scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free)",
     "returns true on success/valid state, false on invalid argument, capacity/limit failure or unavailable state; no error code; never unwinds",
+    "any thread (pool/scope internal mutex); destroy/join on owner thread after no concurrent calls"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    uint64_t,
+    slime_task_scope_stat,
+    (slime_task_scope_t *scope, uint64_t field),
+    "scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free)",
+    "no error return; invalid arguments are ignored or handled per header; never unwinds",
     "any thread (pool/scope internal mutex); destroy/join on owner thread after no concurrent calls"
 )
 SLIME_RT_CONTRACT(

@@ -8,7 +8,7 @@ Do not edit by hand. Each cell names a runnable program under
 - Rows: 1090 (77 features, 1013 library operations)
 - Cells: 4360 (3992 works, 368 refused)
 - Backends: vm, jit, native, wasm
-- Spec rules linked: 99
+- Spec rules linked: 119
 - Recorded gaps: 5
 
 ## Language features
@@ -71,7 +71,7 @@ Spec: `01#1.3`.
 
 Escaped and raw strings, Unicode chars and bools.
 
-Spec: `01#1.3`.
+Spec: `01#1.3`, `09#4`, `10#3`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -84,7 +84,7 @@ Spec: `01#1.3`.
 
 Arithmetic, bitwise, logical, range and comparison precedence.
 
-Spec: `01#1.4`.
+Spec: `01#1.4`, `10#5`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -110,7 +110,7 @@ Spec: `01#1.5`.
 
 Core item declarations and type aliases.
 
-Spec: `01#1`, `01#2`, `00#5`.
+Spec: `01#1`, `01#2`, `00#5`, `11#3`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -435,7 +435,7 @@ Spec: `02#2`.
 
 Scoped task borrows end at join.
 
-Spec: `02#2.1`.
+Spec: `02#2.1`, `08#1`, `08#5`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -448,7 +448,7 @@ Spec: `02#2.1`.
 
 Generic senders satisfy transfer bounds.
 
-Spec: `02#2.2`.
+Spec: `02#2.2`, `08#2`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -474,7 +474,7 @@ Spec: `02#2.3`.
 
 Send, recv, close and queue states.
 
-Spec: `02#2.4`.
+Spec: `02#2.4`, `08#3`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -526,7 +526,7 @@ Spec: `02#4`.
 
 Linear values are consumed exactly once.
 
-Spec: `02#5`.
+Spec: `02#5`, `08#4`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -760,7 +760,7 @@ Spec: `05#3`, `05#ed25519-package-trust-cards-runtime-libraries`.
 
 Foreign C declaration parses in a module.
 
-Spec: `05#foreign-imports-extern-c-slime-bind-links`.
+Spec: `05#foreign-imports-extern-c-slime-bind-links`, `09#1`.
 
 | Backend | Status | Program |
 | --- | --- | --- |

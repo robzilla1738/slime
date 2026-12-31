@@ -321,6 +321,9 @@ fn record_intrinsic(
             add("slime_lock_release", format!("fn:{fn_name} -> LockWith"));
         }
         MirIntrinsic::LockDrop => add("slime_lock_destroy", format!("fn:{fn_name} -> LockDrop")),
+        MirIntrinsic::TaskScopeStat => {
+            add("slime_task_scope_stat", format!("fn:{fn_name} -> TaskScopeStat"));
+        }
         MirIntrinsic::TaskScopeRun { .. }
         | MirIntrinsic::TaskScopeNew
         | MirIntrinsic::TaskScopeSetLimit

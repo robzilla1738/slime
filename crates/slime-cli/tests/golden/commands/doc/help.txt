@@ -1,0 +1,1 @@
+slime doc <file|dir|slime.toml> [--out DIR] [--check-examples] [--json]  Generate API docs and verify examples

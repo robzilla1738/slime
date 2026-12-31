@@ -44,6 +44,7 @@ pub(crate) fn module_uses_tasks(m: &Module) -> bool {
                     | MirIntrinsic::TaskScopeSetLimit
                     | MirIntrinsic::TaskScopeSetDeadline
                     | MirIntrinsic::TaskScopeCancel
+                    | MirIntrinsic::TaskScopeStat
                     | MirIntrinsic::TaskSpawn { .. }
                     | MirIntrinsic::TaskScopeJoin
                     | MirIntrinsic::ParForReduce { .. }
@@ -145,6 +146,8 @@ declare i64 @slime_task_scope_spawn(ptr, i32, ptr, ptr, ptr)
 declare i64 @slime_task_scope_spawn_fiber(ptr, i32, ptr, ptr, ptr)
 declare i64 @slime_task_scope_spawn_fiber_guarded(ptr, i32, ptr, ptr, ptr, ptr)
 declare void @slime_task_scope_cancel_all(ptr)
+declare i64 @slime_task_scope_stat(ptr, i64)
+declare void @slime_task_scope_set_dl(ptr, i64, i1)
 declare i32 @slime_task_scope_join_all(ptr, ptr, ptr, ptr)
 declare i1 @slime_frame_register_on_cancel(ptr, i32, ptr, ptr, ptr)
 declare ptr @slime_chan_create(ptr, i64, i64, ptr)
@@ -264,6 +267,7 @@ expired:
   %to_p = getelementptr i8, ptr %wrap, i64 32
   store atomic i64 1, ptr %to_p release, align 8
   %raw = load ptr, ptr %wrap, align 8
+  call void @slime_task_scope_set_dl(ptr %raw, i64 0, i1 true)
   call void @slime_task_scope_cancel_all(ptr %raw)
   br label %done
 done:
@@ -836,53 +840,7 @@ pub(crate) fn emit_conc_intrinsic(
         }
         MirIntrinsic::ChanSelectWait => {
             if is_wasm {
-                let _ = writeln!(out, "  %empty = icmp eq i64 %p1, 0");
-                let _ = writeln!(out, "  br i1 %empty, label %all_closed, label %sel_entry");
-                let _ = writeln!(out, "sel_entry:");
-                let _ = writeln!(out, "  br label %probe");
-                let _ = writeln!(out, "probe:");
-                let _ = writeln!(out, "  %i = phi i64 [ 0, %sel_entry ], [ %ni, %next ]");
-                let _ = writeln!(out, "  %open = phi i64 [ 0, %sel_entry ], [ %nopen, %next ]");
-                let _ = writeln!(out, "  %cp = getelementptr i64, ptr %p0, i64 %i");
-                let _ = writeln!(out, "  %chv = load i64, ptr %cp, align 8");
-                let _ = writeln!(out, "  %skip = icmp eq i64 %chv, 0");
-                let _ = writeln!(out, "  br i1 %skip, label %next, label %chk");
-                let _ = writeln!(out, "chk:");
-                let _ = writeln!(out, "  %ch = inttoptr i64 %chv to ptr");
-                let _ = writeln!(out, "  %lp = getelementptr i8, ptr %ch, i64 24");
-                let _ = writeln!(out, "  %len = load i64, ptr %lp, align 8");
-                let _ = writeln!(out, "  %clp = getelementptr i8, ptr %ch, i64 32");
-                let _ = writeln!(out, "  %cl = load i64, ptr %clp, align 8");
-                let _ = writeln!(out, "  %r1 = icmp ne i64 %len, 0");
-                let _ = writeln!(out, "  %r2 = icmp ne i64 %cl, 0");
-                if uses_wasm_sched {
-                    let _ = writeln!(out, "  %shp = getelementptr i8, ptr %ch, i64 56");
-                    let _ = writeln!(out, "  %sh = load ptr, ptr %shp, align 4");
-                    let _ = writeln!(out, "  %r3 = icmp ne ptr %sh, null");
-                    let _ = writeln!(out, "  %r12 = or i1 %r1, %r2");
-                    let _ = writeln!(out, "  %rdy = or i1 %r12, %r3");
-                } else {
-                    let _ = writeln!(out, "  %rdy = or i1 %r1, %r2");
-                }
-                let _ = writeln!(out, "  br i1 %rdy, label %hit, label %inc_open");
-                let _ = writeln!(out, "inc_open:");
-                let _ = writeln!(out, "  %op1 = add i64 %open, 1");
-                let _ = writeln!(out, "  br label %next");
-                let _ = writeln!(out, "next:");
-                let _ = writeln!(out, "  %nopen = phi i64 [ %open, %probe ], [ %op1, %inc_open ]");
-                let _ = writeln!(out, "  %ni = add i64 %i, 1");
-                let _ = writeln!(out, "  %more = icmp ult i64 %ni, %p1");
-                let _ = writeln!(out, "  br i1 %more, label %probe, label %fin");
-                let _ = writeln!(out, "hit:");
-                let _ = writeln!(out, "  %idx = trunc i64 %i to i32");
-                let _ = writeln!(out, "  ret i32 %idx");
-                let _ = writeln!(out, "fin:");
-                let _ = writeln!(out, "  %none = icmp eq i64 %nopen, 0");
-                let _ = writeln!(out, "  br i1 %none, label %all_closed, label %to");
-                let _ = writeln!(out, "all_closed:");
-                let _ = writeln!(out, "  ret i32 -1");
-                let _ = writeln!(out, "to:");
-                let _ = writeln!(out, "  ret i32 -2");
+                let _ = writeln!(out, "  unreachable");
             } else {
                 let is_windows = options.native_triple.contains("windows");
                 let (pfd_ty, pfd_align, pfd_stride, pfd_ev_off, pfd_rv_off, pfd_pollin) =

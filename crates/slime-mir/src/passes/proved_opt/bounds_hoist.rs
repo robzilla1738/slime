@@ -949,6 +949,41 @@ fn stmt_is_pure_loop_dag(
 mod versioning;
 use versioning::version_counting_loops;
 
+pub(crate) fn run_intervals_and_induction(module: &mut Module) -> BoundsHoistStats {
+    let mut stats = BoundsHoistStats::default();
+    for f in &mut module.functions {
+        if f.intrinsic.is_some() || f.extern_c.is_some() || f.blocks.is_empty() {
+            continue;
+        }
+        eliminate_intervals_and_induction(f, &mut stats);
+    }
+    stats
+}
+
+pub(crate) fn run_hoist_header_asserts(module: &mut Module) -> BoundsHoistStats {
+    let mut stats = BoundsHoistStats::default();
+    for f in &mut module.functions {
+        if f.intrinsic.is_some() || f.extern_c.is_some() || f.blocks.is_empty() {
+            continue;
+        }
+        hoist_header_asserts(f, &mut stats);
+    }
+    stats
+}
+
+pub(crate) fn run_version_counting_loops(module: &mut Module) -> BoundsHoistStats {
+    let mut stats = BoundsHoistStats::default();
+    for f in &mut module.functions {
+        if f.intrinsic.is_some() || f.extern_c.is_some() || f.blocks.is_empty() {
+            continue;
+        }
+        if version_counting_loops(f, &mut stats) {
+            eliminate_intervals_and_induction(f, &mut stats);
+        }
+    }
+    stats
+}
+
 pub fn run(module: &mut Module, enable_loop_versioning: bool) -> BoundsHoistStats {
     let mut stats = BoundsHoistStats::default();
     for f in &mut module.functions {

@@ -18,6 +18,7 @@ mod mini_check;
 mod mir_gc;
 mod patch;
 pub mod queries;
+pub mod refactor;
 pub mod workspace;
 
 pub use codelens::CodeLensInfo;
@@ -31,5 +32,10 @@ pub use queries::{
     std_source_map, CapabilityPath, ExpansionOrigin, InlayHintInfo, InlayHintKind,
     LegalNextCalls, MinimalRebuildInfo, NextCallInfo, OwnerChain, PlannedEdit, RenamePlan,
     RenameTarget, SignatureHelpInfo, SignatureParam, TypeAtPoint, WorkspaceSymbolInfo,
+};
+pub use refactor::{
+    apply_refactor_plan_checked, has_placeholder_trap_call, parse_max_control_nesting,
+    render_unified_diff, FileChange, FileChangeKind, InferredTypeExplanation, MigrationStep,
+    ProfileFunctionSummary, RefactorEdit, RefactorPlan, TestExplorerEntry,
 };
 pub use workspace::{LoadedPackage, PackageDiagnostics, PackageUpdateReport, WorkspaceState};

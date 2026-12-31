@@ -252,6 +252,12 @@ impl<'a> MirLowerCtx<'a> {
         call_hir_id: slime_hir::HirId,
         span: MirSpan,
     ) -> Option<Operand> {
+        if matches!(
+            base.kind,
+            HirExprKind::Path { res: Resolution::Builtin(BuiltinSym::TaskScope), .. }
+        ) {
+            return self.lower_task_scope_method(bc, method, args, span);
+        }
         let base_chk = self
             .check
             .expr_types

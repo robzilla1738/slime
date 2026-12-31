@@ -257,20 +257,27 @@ fn lower_user_drops_orders_self_before_fields_and_cleans_on_assert_across_blocks
         other => panic!("expected Outer::drop call first, got {other:?}"),
     };
     assert_eq!(first_call, outer_drop, "Drop::drop must run before fields");
-    let first_field_borrow = outer_glue
+    // Skip the leading `self` reborrow (`&mut *p`) passed to `outer_drop` and
+    // verify the remaining field borrows drop in reverse declaration order.
+    let field_borrows: Vec<_> = outer_glue
         .blocks
         .iter()
         .flat_map(|b| &b.stmts)
-        .find_map(|s| match s {
+        .filter_map(|s| match s {
             Statement::Assign {
                 rvalue: Rvalue::Borrow { place, .. },
                 ..
-            } => place.projections.last().cloned(),
+            } => place
+                .projections
+                .last()
+                .filter(|p| matches!(p, Projection::Field(_)))
+                .cloned(),
             _ => None,
-        });
+        })
+        .collect();
     assert_eq!(
-        first_field_borrow,
-        Some(Projection::Field(1)),
+        field_borrows,
+        vec![Projection::Field(1), Projection::Field(0)],
         "struct fields must drop in reverse declaration order"
     );
 

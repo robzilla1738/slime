@@ -201,6 +201,28 @@ pub(super) fn ir_needs_libm(
     })
 }
 
+/// Returns `true` when `llvm_ir`, `cr_objs`, or an optional C host source requires `libm`.
+pub fn llvm_ir_needs_libm(llvm_ir: &str, cr_objs: &[PathBuf], harness_c: Option<&str>) -> bool {
+    let syms = ir_referenced_symbols(llvm_ir);
+    ir_needs_libm(llvm_ir, &syms, cr_objs, harness_c)
+}
+
+/// Returns `true` iff `llvm_ir` references task, channel, lock, or parallel-reduce runtime symbols.
+pub fn ir_uses_tasks(llvm_ir: &str) -> bool {
+    let syms = ir_referenced_symbols(llvm_ir);
+    const PREFIXES: &[&str] = &[
+        "slime_task_",
+        "slime_chan_",
+        "slime_lock_",
+        "slime_par_for_reduce",
+    ];
+    PREFIXES.iter().any(|p| {
+        syms.range(*p..)
+            .next()
+            .is_some_and(|sym| sym.starts_with(p))
+    })
+}
+
 /// Returns `true` iff `llvm_ir` references a recordable effect capability,
 /// task/sync primitive, or recorder hook.
 pub fn ir_uses_recordable_effect(llvm_ir: &str) -> bool {

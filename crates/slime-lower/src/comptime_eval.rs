@@ -271,6 +271,7 @@ pub fn verify_pure_closure(
                 | MirIntrinsic::TaskScopeSetLimit
                 | MirIntrinsic::TaskScopeSetDeadline
                 | MirIntrinsic::TaskScopeCancel
+                | MirIntrinsic::TaskScopeStat
                 | MirIntrinsic::ChanSelectWait
                 | MirIntrinsic::TaskSpawn { .. }
                 | MirIntrinsic::TaskScopeJoin

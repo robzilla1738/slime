@@ -328,6 +328,153 @@ pub(super) fn compute_entry_intervals(f: &Function) -> Vec<Option<Vec<Option<Int
     in_env
 }
 
+/// Computes independent `lhs < rhs` facts (unborrowed same-width integer locals)
+/// that hold at entry to each reachable block.
+pub(super) fn compute_entry_lt_facts(f: &Function) -> Vec<Option<BTreeSet<(LocalId, LocalId)>>> {
+    let nblocks = f.blocks.len();
+    let nlocals = f.locals.len();
+    let mut in_lt: Vec<Option<BTreeSet<(LocalId, LocalId)>>> = vec![None; nblocks];
+    if nblocks == 0 {
+        return in_lt;
+    }
+    let mut borrowed = BTreeSet::new();
+    for bb in &f.blocks {
+        for s in &bb.stmts {
+            if let Statement::Assign {
+                rvalue: Rvalue::Borrow { place, .. },
+                ..
+            } = s
+            {
+                borrowed.insert(place.local);
+            }
+        }
+    }
+    let is_int = |lid: LocalId| {
+        matches!(
+            f.locals.get(lid.index()).map(|l| &l.ty),
+            Some(crate::types::Type::I32 | crate::types::Type::U32 | crate::types::Type::I64 | crate::types::Type::U64)
+        )
+    };
+    let plain = |op: &Operand| match op {
+        Operand::Copy(p) | Operand::Move(p) if p.is_plain_local() => Some(p.local),
+        _ => None,
+    };
+    let kill = |lid: LocalId, lt: &mut BTreeSet<(LocalId, LocalId)>, preds: &mut [Option<(LocalId, LocalId)>]| {
+        lt.retain(|&(a, b)| a != lid && b != lid);
+        preds[lid.index()] = None;
+        for slot in preds.iter_mut() {
+            if matches!(slot, Some((a, b)) if *a == lid || *b == lid) {
+                *slot = None;
+            }
+        }
+    };
+
+    in_lt[f.entry_block.index()] = Some(BTreeSet::new());
+    let mut q = VecDeque::new();
+    q.push_back(f.entry_block);
+    let mut visits = vec![0u32; nblocks];
+
+    while let Some(bid) = q.pop_front() {
+        let Some(mut lt) = in_lt[bid.index()].clone() else {
+            continue;
+        };
+        visits[bid.index()] += 1;
+        if visits[bid.index()] > 16 {
+            in_lt[bid.index()] = Some(BTreeSet::new());
+            continue;
+        }
+        let mut preds: Vec<Option<(LocalId, LocalId)>> = vec![None; nlocals];
+        let bb = &f.blocks[bid.index()];
+        for s in &bb.stmts {
+            match s {
+                Statement::Assign { place, rvalue, .. } => {
+                    let li = place.local.index();
+                    kill(place.local, &mut lt, &mut preds);
+                    if place.is_plain_local() && !borrowed.contains(&place.local) {
+                        if let Rvalue::BinaryOp { op: BinOp::Lt, lhs, rhs } = rvalue {
+                            if let (Some(xl), Some(rl)) = (plain(lhs), plain(rhs)) {
+                                if xl != rl
+                                    && !borrowed.contains(&xl)
+                                    && !borrowed.contains(&rl)
+                                    && is_int(xl)
+                                    && f.locals[xl.index()].ty == f.locals[rl.index()].ty
+                                {
+                                    preds[li] = Some((xl, rl));
+                                }
+                            }
+                        }
+                    }
+                }
+                Statement::Swap { a, b, .. } => {
+                    kill(a.local, &mut lt, &mut preds);
+                    kill(b.local, &mut lt, &mut preds);
+                }
+                Statement::Drop { place, .. } => kill(place.local, &mut lt, &mut preds),
+                Statement::StorageLive { local, .. } | Statement::StorageDead { local, .. } => {
+                    kill(*local, &mut lt, &mut preds);
+                }
+                Statement::Nop { .. }
+                | Statement::Print { .. }
+                | Statement::WriteGlobal { .. }
+                | Statement::Assert { .. } => {}
+                _ => {
+                    lt.clear();
+                    preds.fill(None);
+                }
+            }
+        }
+        let mut push = |t: BlockId, edge: BTreeSet<(LocalId, LocalId)>| {
+            let ti = t.index();
+            if ti >= nblocks {
+                return;
+            }
+            match &mut in_lt[ti] {
+                None => {
+                    in_lt[ti] = Some(edge);
+                    q.push_back(t);
+                }
+                Some(prev) => {
+                    let before_len = prev.len();
+                    prev.retain(|pair| edge.contains(pair));
+                    if prev.len() != before_len {
+                        q.push_back(t);
+                    }
+                }
+            }
+        };
+        match &bb.terminator {
+            Terminator::Goto(t) => push(*t, lt),
+            Terminator::Branch { cond, then_block, else_block, .. } => {
+                let mut t_lt = lt.clone();
+                if let Some(cid) = plain(cond) {
+                    if let Some(pair) = preds[cid.index()] {
+                        t_lt.insert(pair);
+                    }
+                }
+                push(*then_block, t_lt);
+                push(*else_block, lt);
+            }
+            Terminator::SwitchInt { targets, otherwise, .. } => {
+                for (_, tb) in targets {
+                    push(*tb, lt.clone());
+                }
+                push(*otherwise, lt);
+            }
+            Terminator::Call { dst, next, .. } => {
+                if let Some(d) = dst {
+                    kill(d.local, &mut lt, &mut preds);
+                }
+                for &bl in &borrowed {
+                    kill(bl, &mut lt, &mut preds);
+                }
+                push(*next, lt);
+            }
+            Terminator::Return { .. } | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
+        }
+    }
+    in_lt
+}
+
 /// Computes live-in locals for each block of `f`.
 pub(super) fn compute_live_in(f: &Function) -> Vec<BTreeSet<LocalId>> {
     let n = f.blocks.len();

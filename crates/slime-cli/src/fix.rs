@@ -112,6 +112,18 @@ impl FixArgs {
     }
 }
 
+/// How `0.4` ordinary strings combining consecutive braces (`{{`/`}}`) with
+/// backslash escapes are migrated to Edition `0.5`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DoubleBraceMode {
+    /// Single-file migration without bumping `slime.toml`: refuse atomically so
+    /// re-running cannot silently double-escape a still-`0.4` file.
+    RawOrRefuse,
+    /// Package migration that bumps `slime.toml`: double every raw non-escape
+    /// brace (`{{` -> `{{{{`) so output matches `0.4` and reruns stay idempotent.
+    RawOrDouble,
+}
+
 /// Fixes a file or package while rejecting stale source text before writing.
 pub(crate) fn fix_path_checked(
     raw: &str,
@@ -119,10 +131,16 @@ pub(crate) fn fix_path_checked(
     edition: Option<Edition>,
     expect_sha256: Option<&str>,
 ) -> Result<Vec<FixFileReport>, String> {
-    let files = collect_target_files(raw)?;
+    let (mut files, pkg_manifest) = collect_target_files_with_manifest(raw)?;
     if expect_sha256.is_some() && files.len() != 1 {
         return Err("`--expect-sha256` requires a single target file".to_owned());
     }
+    let bump_manifest = edition.zip(pkg_manifest);
+    let double_brace_mode = if bump_manifest.is_some() {
+        DoubleBraceMode::RawOrDouble
+    } else {
+        DoubleBraceMode::RawOrRefuse
+    };
     let mut pkg_db: Option<(SlimeDb, std::collections::HashSet<PathBuf>, Option<PathBuf>)> = None;
     if let Some(pkg_dir) = crate::commands::resolve_package_dir(raw) {
         let mut db = SlimeDb::new();
@@ -186,11 +204,19 @@ pub(crate) fn fix_path_checked(
             }
         }
         if edition == Some(Edition::V05) && source_edition != Edition::V05 {
-            // Refuse atomically if any 0.4 string combines literal `{{`/`}}` with escapes.
-            let _ = plan_v04_double_brace_raw_edits(&label, &source)?;
+            // Pre-validate (and refuse atomically in RawOrRefuse mode) before writing anything.
+            let _ = plan_v04_double_brace_edits(&label, &source, double_brace_mode)?;
         }
         targets.push((file.clone(), label, source, source_edition));
     }
+    let manifest_snapshot = if let Some((target_ed, ref mpath)) = bump_manifest {
+        let mlabel = mpath.display().to_string();
+        let mtext = read_source(&mlabel)?;
+        let edit = plan_manifest_edition_edit(&mtext, target_ed)?;
+        Some((mpath.clone(), mlabel, mtext, edit))
+    } else {
+        None
+    };
 
     // Collect transitive cross-file `Console` requirements across package entry files
     // and submodules before per-file brace edits shift byte offsets.
@@ -242,7 +268,7 @@ pub(crate) fn fix_path_checked(
                     source_edition,
                     edition,
                     migrate_braces,
-                    migrate_braces,
+                    migrate_braces.then_some(double_brace_mode),
                     extra_console,
                     true,
                     |src| {
@@ -282,7 +308,7 @@ pub(crate) fn fix_path_checked(
                     source_edition,
                     edition,
                     migrate_braces,
-                    migrate_braces,
+                    migrate_braces.then_some(double_brace_mode),
                     extra_console,
                     false,
                     |src| {
@@ -293,13 +319,60 @@ pub(crate) fn fix_path_checked(
                     },
                 )
             }
-            _ => fix_source_with_braces(&label, &source, edition, migrate_braces, migrate_braces),
+            _ => fix_source_with_braces(
+                &label,
+                &source,
+                edition,
+                migrate_braces,
+                migrate_braces.then_some(double_brace_mode),
+            ),
         };
         reports.push(report);
     }
 
+    // Append manifest edition bump report only when every source file ended clean.
+    let all_clean = reports.iter().all(|r| r.errors_after == 0);
+    let wants_manifest_bump = matches!(&manifest_snapshot, Some((_, _, _, Some(_))));
+    if let Some((mpath, mlabel, mtext, Some((start, end, replacement)))) = manifest_snapshot {
+        if all_clean {
+            let mut rewritten = mtext.clone();
+            rewritten.replace_range(start..end, &replacement);
+            let msg = format!(
+                "set package edition to `{}` in `slime.toml`",
+                edition.unwrap_or(Edition::V05).as_str()
+            );
+            let sug = Suggestion::safe(
+                msg,
+                Span::new(slime_diagnostics::FileId(0), start as u32, end as u32),
+                replacement,
+            );
+            files.push(mpath);
+            reports.push(FixFileReport {
+                file: mlabel,
+                original: mtext,
+                rewritten,
+                errors_before: 0,
+                errors_after: 0,
+                #[cfg(test)]
+                had_suggestions: true,
+                applied: vec![sug],
+                hints: Vec::new(),
+                skipped: 0,
+                edition_edits: 1,
+            });
+        }
+    }
+
     // Phase 3: verify no file changed on disk during planning, then commit all writes.
+    // Never write edition 0.5 brace migrations to package files when sibling errors
+    // withhold the `slime.toml` bump, or a subsequent rerun will double-escape them.
     if !plan {
+        if edition == Some(Edition::V05) && wants_manifest_bump && !all_clean {
+            let remaining: usize = reports.iter().map(|r| r.errors_after).sum();
+            return Err(format!(
+                "refusing partial edition `0.5` migration: {remaining} error(s) remain so `slime.toml` was not bumped and no files were written"
+            ));
+        }
         for report in &reports {
             if report.rewritten != report.original {
                 let current_disk = read_source(&report.file)?;
@@ -583,11 +656,17 @@ fn v05_to_v04_ambiguity_reason(source: &str) -> Option<&'static str> {
     saw_escaped.then_some("escaped braces `{{`/`}}` would silently double in literal output in edition 0.4")
 }
 
-/// Rewrites escape-free edition `0.4` ordinary strings containing consecutive
-/// unescaped braces (`{{`/`}}`/`{{{`/`}}}}`, etc.) into raw strings (`r"..."`) so
-/// edition `0.5` preserves the exact runtime byte output idempotently. Refuses any
-/// string that combines consecutive braces with backslash escapes.
-fn plan_v04_double_brace_raw_edits(label: &str, source: &str) -> Result<Vec<Suggestion>, String> {
+/// Plans edition rewrites for `0.4` ordinary strings containing consecutive
+/// unescaped braces (`{{`/`}}`/`{{{`/`}}}}`, etc.):
+/// - Escape-free strings become raw strings (`r"..."`) preserving exact bytes.
+/// - Strings combining consecutive braces with backslash escapes double every
+///   non-escape `{`/`}` under [`DoubleBraceMode::RawOrDouble`], or refuse
+///   atomically under [`DoubleBraceMode::RawOrRefuse`].
+fn plan_v04_double_brace_edits(
+    label: &str,
+    source: &str,
+    mode: DoubleBraceMode,
+) -> Result<Vec<Suggestion>, String> {
     let mut edits = Vec::new();
     let mut refusal = None;
     for_each_ordinary_string_raw(source, |open, close, raw| {
@@ -618,9 +697,40 @@ fn plan_v04_double_brace_raw_edits(label: &str, source: &str) -> Result<Vec<Sugg
             return;
         }
         if raw.contains('\\') || raw.contains('"') {
-            refusal = Some(format!(
-                "refusing ambiguous edition upgrade from `0.4` to `0.5` for `{label}`: string at byte {open} combines literal `{{{{`/`}}}}` with backslash escapes and cannot be rewritten safely to a raw string without altering output (if this file was already migrated once, bump `slime.toml` to `edition = \"0.5\"` first)"
-            ));
+            match mode {
+                DoubleBraceMode::RawOrRefuse => {
+                    refusal = Some(format!(
+                        "refusing ambiguous edition upgrade from `0.4` to `0.5` for `{label}`: string at byte {open} combines literal `{{{{`/`}}}}` with backslash escapes and cannot be rewritten safely to a raw string without altering output (run `slime fix <pkg> --edition 0.5` or bump `slime.toml` to `edition = \"0.5\"` first)"
+                    ));
+                }
+                DoubleBraceMode::RawOrDouble => {
+                    let mut j = 0;
+                    while j < bytes.len() {
+                        match bytes[j] {
+                            b'\\' => j = skip_raw_escape(bytes, j),
+                            b'{' => {
+                                let pos = (open + 1 + j) as u32;
+                                edits.push(Suggestion::safe(
+                                    "escape literal `{` for edition 0.5",
+                                    Span::new(slime_diagnostics::FileId(0), pos, pos + 1),
+                                    "{{",
+                                ));
+                                j += 1;
+                            }
+                            b'}' => {
+                                let pos = (open + 1 + j) as u32;
+                                edits.push(Suggestion::safe(
+                                    "escape literal `}` for edition 0.5",
+                                    Span::new(slime_diagnostics::FileId(0), pos, pos + 1),
+                                    "}}",
+                                ));
+                                j += 1;
+                            }
+                            _ => j += 1,
+                        }
+                    }
+                }
+            }
             return;
         }
         edits.push(Suggestion::safe(
@@ -633,6 +743,98 @@ fn plan_v04_double_brace_raw_edits(label: &str, source: &str) -> Result<Vec<Sugg
         return Err(err);
     }
     Ok(edits)
+}
+
+/// Computes a formatting- and comment-preserving byte replacement to set
+/// `[package] edition = "<target>"` in `slime.toml`.
+fn plan_manifest_edition_edit(
+    text: &str,
+    target: Edition,
+) -> Result<Option<(usize, usize, String)>, String> {
+    let mut in_package = false;
+    let mut pkg_header_insert: Option<(usize, &'static str)> = None;
+    let mut offset = 0usize;
+
+    for chunk in text.split_inclusive('\n') {
+        let (line, eol) = if let Some(s) = chunk.strip_suffix("\r\n") {
+            (s, "\r\n")
+        } else if let Some(s) = chunk.strip_suffix('\n') {
+            (s, "\n")
+        } else {
+            (chunk, "")
+        };
+        let code = strip_toml_comment(line).trim();
+        if code.starts_with('[') && code.ends_with(']') {
+            if code == "[package]" {
+                in_package = true;
+                pkg_header_insert = Some((offset + chunk.len(), if eol.is_empty() { "\n" } else { eol }));
+            } else {
+                in_package = false;
+            }
+        } else if in_package {
+            if let Some((lhs, rhs)) = line.split_once('=') {
+                if lhs.trim() == "edition" {
+                    let rhs_start = offset + lhs.len() + 1;
+                    let ws_len = rhs.len() - rhs.trim_start().len();
+                    let val_start = rhs_start + ws_len;
+                    let rest = &rhs[ws_len..];
+                    let Some(quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'') else {
+                        return Err("`[package] edition` in `slime.toml` must be a quoted string".to_owned());
+                    };
+                    let Some(end_rel) = rest[1..].find(quote) else {
+                        return Err("unterminated `[package] edition` string in `slime.toml`".to_owned());
+                    };
+                    let val_inner = &rest[1..1 + end_rel];
+                    let effective_matches = val_inner == target.as_str()
+                        || (target == Edition::V04 && val_inner == "2026");
+                    if effective_matches {
+                        return Ok(None);
+                    }
+                    return Ok(Some((
+                        val_start + 1,
+                        val_start + 1 + end_rel,
+                        target.as_str().to_owned(),
+                    )));
+                }
+            }
+        }
+        offset += chunk.len();
+    }
+
+    if let Some((insert_at, eol)) = pkg_header_insert {
+        let prefix = if insert_at == text.len() && !text.ends_with('\n') {
+            eol
+        } else {
+            ""
+        };
+        return Ok(Some((
+            insert_at,
+            insert_at,
+            format!("{prefix}edition = \"{}\"{eol}", target.as_str()),
+        )));
+    }
+    Ok(None)
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && q == '"' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch == '#' {
+            return &line[..idx];
+        }
+    }
+    line
 }
 
 fn add_console_uses_for_spans(
@@ -716,6 +918,11 @@ fn collect_console_span_edits(
             slime_syntax::ast::ItemKind::Impl(imp) => {
                 collect_console_span_edits(&imp.items, source, starts, edits);
             }
+            slime_syntax::ast::ItemKind::Mod(m) => {
+                if let Some(body) = &m.body {
+                    collect_console_span_edits(body, source, starts, edits);
+                }
+            }
             _ => {}
         }
     }
@@ -761,7 +968,7 @@ fn error_count(diags: &[Diagnostic]) -> usize {
 /// Applies safe, verified autofixes (and optional `--edition 0.5` brace/effect migration) in memory.
 #[cfg(test)]
 pub(crate) fn fix_source(file_name: &str, source: &str, edition: Option<Edition>) -> FixFileReport {
-    fix_source_with_braces(file_name, source, edition, edition == Some(Edition::V05), false)
+    fix_source_with_braces(file_name, source, edition, edition == Some(Edition::V05), None)
 }
 
 fn fix_source_with_braces(
@@ -769,7 +976,7 @@ fn fix_source_with_braces(
     source: &str,
     edition: Option<Edition>,
     migrate_braces: bool,
-    rewrite_double_braces_to_raw: bool,
+    double_brace_mode: Option<DoubleBraceMode>,
 ) -> FixFileReport {
     let check_edition = edition
         .or_else(|| slime_pkg::Manifest::source_edition(Path::new(file_name)).ok())
@@ -781,7 +988,7 @@ fn fix_source_with_braces(
         check_edition,
         edition,
         migrate_braces,
-        rewrite_double_braces_to_raw,
+        double_brace_mode,
         &empty,
         true,
         |src| check_source_full_with_edition(file_name, src, check_edition),
@@ -795,7 +1002,7 @@ fn fix_with_checker(
     parse_edition: Edition,
     edition: Option<Edition>,
     migrate_braces: bool,
-    rewrite_double_braces_to_raw: bool,
+    double_brace_mode: Option<DoubleBraceMode>,
     extra_console_spans: &BTreeSet<(u32, u32)>,
     run_phase2: bool,
     mut check_fn: impl FnMut(&str) -> (SourceMap, Vec<Diagnostic>),
@@ -835,8 +1042,8 @@ fn fix_with_checker(
             }
         }
         if migrate_braces {
-            if rewrite_double_braces_to_raw {
-                if let Ok(raw_edits) = plan_v04_double_brace_raw_edits(file_name, &current) {
+            if let Some(mode) = double_brace_mode {
+                if let Ok(raw_edits) = plan_v04_double_brace_edits(file_name, &current, mode) {
                     if !raw_edits.is_empty() {
                         let (candidate, accepted) = apply_non_overlapping_edits(&current, &raw_edits);
                         if candidate != current {
@@ -981,16 +1188,31 @@ fn fix_with_checker(
 }
 
 pub(crate) fn collect_target_files(raw: &str) -> Result<Vec<PathBuf>, String> {
+    collect_target_files_with_manifest(raw).map(|(files, _)| files)
+}
+
+fn package_manifest_if_pkg(dir: &Path) -> Option<PathBuf> {
+    let manifest = dir.join("slime.toml");
+    if !manifest.is_file() {
+        return None;
+    }
+    slime_pkg::Manifest::load(&manifest)
+        .ok()
+        .is_some_and(|mf| mf.package.is_some())
+        .then_some(manifest)
+}
+
+fn collect_target_files_with_manifest(raw: &str) -> Result<(Vec<PathBuf>, Option<PathBuf>), String> {
     let p = Path::new(raw);
     if p.is_file() {
         if p.file_name().and_then(|n| n.to_str()) == Some("slime.toml") {
             let dir = p.parent().unwrap_or_else(|| Path::new("."));
-            return collect_slime_dir(dir);
+            return Ok((collect_slime_dir(dir)?, package_manifest_if_pkg(dir)));
         }
-        return Ok(vec![p.to_path_buf()]);
+        return Ok((vec![p.to_path_buf()], None));
     }
     if p.is_dir() {
-        return collect_slime_dir(p);
+        return Ok((collect_slime_dir(p)?, package_manifest_if_pkg(p)));
     }
     Err(format!("path `{raw}` does not exist"))
 }
@@ -998,8 +1220,15 @@ pub(crate) fn collect_target_files(raw: &str) -> Result<Vec<PathBuf>, String> {
 fn collect_slime_dir(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     let src_dir = dir.join("src");
-    let root = if src_dir.is_dir() { &src_dir } else { dir };
-    walk_slime(root, &mut out)?;
+    if src_dir.is_dir() {
+        walk_slime(&src_dir, &mut out)?;
+        let tests_dir = dir.join("tests");
+        if tests_dir.is_dir() {
+            walk_slime(&tests_dir, &mut out)?;
+        }
+    } else {
+        walk_slime(dir, &mut out)?;
+    }
     out.sort();
     if out.is_empty() {
         return Err(format!("no `.slime` files found under `{}`", dir.display()));
@@ -1017,7 +1246,8 @@ fn walk_slime(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
             if matches!(
                 path.file_name().and_then(|n| n.to_str()),
                 Some("target" | ".git" | "node_modules" | ".blood" | "dist")
-            ) {
+            ) || path.join("slime.toml").is_file()
+            {
                 continue;
             }
             walk_slime(&path, out)?;

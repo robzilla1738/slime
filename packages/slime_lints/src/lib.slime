@@ -1,0 +1,134 @@
+//! Built-in Slime lint rules executed directly by `slime-vm` (pure, zero capabilities).
+//!
+//! Each rule receives extracted semantic facts from `SlimeDb` and returns a severity code:
+//! `0` = ok, `1` = hint, `2` = warning, `3` = error.
+
+/// SL001: Public function should have a doc comment.
+pub fn sl001_pub_fn_missing_doc(is_pub: i32, has_doc: i32, is_main: i32) -> i32 {
+    if is_pub != 0 && has_doc == 0 && is_main == 0 {
+        2
+    } else {
+        0
+    }
+}
+
+/// SL002: Function body exceeds recommended line budget (120 warn, 250 error).
+pub fn sl002_long_function(line_count: i32) -> i32 {
+    if line_count > 250 {
+        3
+    } else if line_count > 120 {
+        2
+    } else {
+        0
+    }
+}
+
+/// SL003: Too many parameters hurt readability and ownership clarity (6 warn, 9 error).
+pub fn sl003_too_many_params(param_count: i32) -> i32 {
+    if param_count > 9 {
+        3
+    } else if param_count > 6 {
+        2
+    } else {
+        0
+    }
+}
+
+/// SL004: Deep control-flow nesting makes changes error-prone (4 warn, 6 error).
+pub fn sl004_deep_nesting(max_depth: i32) -> i32 {
+    if max_depth > 6 {
+        3
+    } else if max_depth > 4 {
+        2
+    } else {
+        0
+    }
+}
+
+/// SL005: Broad capability surface (>= 4 capabilities) should be split or narrowed.
+pub fn sl005_broad_capabilities(cap_count: i32) -> i32 {
+    if cap_count >= 4 {
+        2
+    } else {
+        0
+    }
+}
+
+/// SL006: Function marked `@no_alloc` contains MIR allocation sites.
+pub fn sl006_alloc_in_no_alloc(is_no_alloc: i32, alloc_count: i32) -> i32 {
+    if is_no_alloc != 0 && alloc_count > 0 {
+        3
+    } else {
+        0
+    }
+}
+
+/// SL007: Public function contains placeholder `todo`/`panic` trap marker.
+pub fn sl007_pub_placeholder_trap(is_pub: i32, has_placeholder: i32) -> i32 {
+    if is_pub != 0 && has_placeholder != 0 {
+        2
+    } else {
+        0
+    }
+}
+
+/// SL008: Function name does not follow `snake_case` convention.
+pub fn sl008_non_snake_case_fn(is_snake_case: i32, is_extern: i32) -> i32 {
+    if is_snake_case == 0 && is_extern == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// SL009: Unused private function increases maintenance cost.
+pub fn sl009_unused_private_fn(is_pub: i32, is_main: i32, is_method: i32, ref_count: i32) -> i32 {
+    if is_pub == 0 && is_main == 0 && is_method == 0 && ref_count == 0 {
+        2
+    } else {
+        0
+    }
+}
+
+/// SL010: High trap density (many checked traps without explicit error handling).
+pub fn sl010_high_trap_density(trap_count: i32, line_count: i32) -> i32 {
+    if line_count > 0 && trap_count >= 12 && trap_count * 2 >= line_count {
+        1
+    } else {
+        0
+    }
+}
+
+test "pub doc and main rules" {
+    assert sl001_pub_fn_missing_doc(1, 0, 0) == 2
+    assert sl001_pub_fn_missing_doc(1, 1, 0) == 0
+    assert sl001_pub_fn_missing_doc(1, 0, 1) == 0
+    assert sl001_pub_fn_missing_doc(0, 0, 0) == 0
+}
+
+test "complexity and capability thresholds" {
+    assert sl002_long_function(40) == 0
+    assert sl002_long_function(140) == 2
+    assert sl002_long_function(300) == 3
+    assert sl003_too_many_params(5) == 0
+    assert sl003_too_many_params(7) == 2
+    assert sl003_too_many_params(10) == 3
+    assert sl004_deep_nesting(3) == 0
+    assert sl004_deep_nesting(5) == 2
+    assert sl004_deep_nesting(7) == 3
+    assert sl005_broad_capabilities(3) == 0
+    assert sl005_broad_capabilities(4) == 2
+}
+
+test "alloc, placeholder, naming, unused, trap rules" {
+    assert sl006_alloc_in_no_alloc(1, 1) == 3
+    assert sl006_alloc_in_no_alloc(1, 0) == 0
+    assert sl007_pub_placeholder_trap(1, 1) == 2
+    assert sl007_pub_placeholder_trap(0, 1) == 0
+    assert sl008_non_snake_case_fn(0, 0) == 1
+    assert sl008_non_snake_case_fn(0, 1) == 0
+    assert sl009_unused_private_fn(0, 0, 0, 0) == 2
+    assert sl009_unused_private_fn(0, 0, 0, 2) == 0
+    assert sl010_high_trap_density(12, 20) == 1
+    assert sl010_high_trap_density(4, 20) == 0
+}

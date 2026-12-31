@@ -16,6 +16,7 @@ use crate::exclusivity::GpuAccessMode;
 use crate::resources::{
     BufferDesc, ByteSpan, DeviceBufferHandle, DeviceEpoch, DeviceRecoveryReport, FenceToken,
     GpuResourceTracker, QueueId, SubmissionBinding, SubmissionHandle, SubresourceSpan,
+    TransferKind,
 };
 
 /// Explicit direct or GPU-indirect compute dispatch geometry.
@@ -144,6 +145,27 @@ pub trait GpuBackendDriver {
         Err(GpuError::new(
             GpuErrorKind::Unsupported,
             "backend driver does not implement direct resident render submission",
+        ))
+    }
+
+    /// Execute a buffer-to-buffer copy (`Upload`, `Readback`, or `DeviceCopy`) on `queue`.
+    #[allow(clippy::too_many_arguments)]
+    fn submit_copy(
+        &mut self,
+        _queue: QueueId,
+        _kind: TransferKind,
+        _src_driver_id: u32,
+        _src_offset: u64,
+        _dst_driver_id: u32,
+        _dst_offset: u64,
+        _len: u64,
+        _wait_fences: &[u64],
+        _record_timestamps: bool,
+        _async_mode: bool,
+    ) -> Result<(u64, Option<u64>), GpuError> {
+        Err(GpuError::new(
+            GpuErrorKind::Unsupported,
+            "backend driver does not implement buffer copy submission",
         ))
     }
 }
@@ -526,6 +548,116 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
             driver_fence,
         );
         self.dispatches = self.dispatches.saturating_add(1);
+        if !async_mode {
+            self.tracker
+                .complete_fence_token(report.submission.fence)?;
+            self.flush_deferred_releases();
+            self.timings.push(TimingSample {
+                queue,
+                fence: report.submission.fence,
+                gpu_ns: immediate_ns,
+            });
+        }
+        Ok(report.submission)
+    }
+
+    /// Submit a tracked buffer-to-buffer copy and update `bytes_uploaded`, `bytes_readback`,
+    /// or `bytes_device_copied` according to the validated [`TransferKind`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_buffer(
+        &mut self,
+        queue: QueueId,
+        src: DeviceBufferHandle,
+        src_span: ByteSpan,
+        dst: DeviceBufferHandle,
+        dst_span: ByteSpan,
+        wait_fences: &[FenceToken],
+        record_timestamps: bool,
+        async_mode: bool,
+    ) -> Result<SubmissionHandle, GpuError> {
+        self.ensure_device_alive("copy_buffer")?;
+        if let Some(reason) = self.injected_queue_fault.take() {
+            return Err(GpuError::with_context(
+                GpuErrorKind::QueueFault,
+                self.driver.device_info().device_name.clone(),
+                reason,
+            ));
+        }
+        let driver_queue = self.map_driver_queue(queue)?;
+        if record_timestamps
+            && !self
+                .driver
+                .device_info()
+                .features
+                .contains(GpuFeatureFlags::TIMESTAMP_QUERY)
+        {
+            return Err(GpuError::with_context(
+                GpuErrorKind::Unsupported,
+                "copy_buffer",
+                "timestamp query requested on device lacking `timestamp_query`",
+            ));
+        }
+        let src_did = *self.driver_ids.get(&src).ok_or_else(|| {
+            GpuError::new(GpuErrorKind::StaleHandle, "unknown driver source buffer handle")
+        })?;
+        let dst_did = *self.driver_ids.get(&dst).ok_or_else(|| {
+            GpuError::new(GpuErrorKind::StaleHandle, "unknown driver destination buffer handle")
+        })?;
+        let enc = self.tracker.begin_encoder(queue)?;
+        let kind = match self.tracker.encode_copy(enc, src, src_span, dst, dst_span) {
+            Ok(k) => k,
+            Err(err) => {
+                let _ = self.tracker.cancel_encoder(enc);
+                return Err(err);
+            }
+        };
+        let report = match self.tracker.submit(enc, wait_fences) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = self.tracker.cancel_encoder(enc);
+                return Err(err);
+            }
+        };
+        let mut driver_waits = Vec::with_capacity(wait_fences.len());
+        for wf in wait_fences {
+            if let Some(&df) = self.fence_driver_map.get(&(wf.queue, wf.value)) {
+                driver_waits.push(df);
+            }
+        }
+        let (driver_fence, immediate_ns) = match self.driver.submit_copy(
+            driver_queue,
+            kind,
+            src_did,
+            src_span.offset,
+            dst_did,
+            dst_span.offset,
+            src_span.len,
+            &driver_waits,
+            record_timestamps,
+            async_mode,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = self.tracker.cancel_submission(report.submission);
+                self.flush_deferred_releases();
+                return Err(err);
+            }
+        };
+        self.fence_driver_map.insert(
+            (report.submission.fence.queue, report.submission.fence.value),
+            driver_fence,
+        );
+        match kind {
+            TransferKind::Upload => {
+                self.bytes_uploaded = self.bytes_uploaded.saturating_add(src_span.len);
+            }
+            TransferKind::Readback => {
+                self.bytes_readback = self.bytes_readback.saturating_add(src_span.len);
+            }
+            TransferKind::DeviceCopy => {
+                self.bytes_device_copied = self.bytes_device_copied.saturating_add(src_span.len);
+            }
+        }
         if !async_mode {
             self.tracker
                 .complete_fence_token(report.submission.fence)?;

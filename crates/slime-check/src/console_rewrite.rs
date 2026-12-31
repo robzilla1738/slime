@@ -434,7 +434,7 @@ fn collect_edits(
                     continue;
                 }
                 let Some((&def_id, hfn)) = hir.fns.iter().find(|(_, hf)| {
-                    hf.name == f.name.name && hf.span.start == item.span.start
+                    hf.span.start == item.span.start && hf.span.end == item.span.end
                 }) else {
                     continue;
                 };
@@ -479,6 +479,11 @@ fn collect_edits(
             }
             ItemKind::Impl(imp) => {
                 collect_edits(&imp.items, source, hir, console_fns, edits);
+            }
+            ItemKind::Mod(m) => {
+                if let Some(body) = &m.body {
+                    collect_edits(body, source, hir, console_fns, edits);
+                }
             }
             _ => {}
         }

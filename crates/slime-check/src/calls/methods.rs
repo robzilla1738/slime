@@ -20,6 +20,13 @@ impl Checker<'_> {
         }
         self.check_mut_iter_structural_op(base, method, method_span);
 
+        if matches!(
+            base.kind,
+            HirExprKind::Path { res: Resolution::Builtin(slime_hir::BuiltinSym::TaskScope), .. }
+        ) {
+            return self.check_task_scope_method(method, type_args, args, call_span);
+        }
+
         let base_ty = self.check_expr(base, None);
         let resolved = self.tctx.resolve(&base_ty);
 
