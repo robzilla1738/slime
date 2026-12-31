@@ -3327,10 +3327,11 @@ impl BindCtx<'_> {
                 generic_subst = Some(subst);
                 turbofish = tf;
             } else {
-                if !is_trait_method && owner.is_none() {
-                    if self.try_emit_generic_free_fn_shims(crate_idx, name, f, mod_path) > 0 {
-                        return true;
-                    }
+                if !is_trait_method
+                    && owner.is_none()
+                    && self.try_emit_generic_free_fn_shims(crate_idx, name, f, mod_path) > 0
+                {
+                    return true;
                 }
                 if !is_trait_method {
                     self.skip(

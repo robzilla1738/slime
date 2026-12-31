@@ -1236,7 +1236,7 @@ impl BindCtx<'_> {
             return 0;
         };
         let doc = &self.crates[trait_key.crate_idx];
-        let Some(trait_id) = doc.index.get(&trait_key.id).and_then(|_| Some(trait_key.id.as_str())) else {
+        let Some(trait_id) = doc.index.get(&trait_key.id).map(|_| trait_key.id.as_str()) else {
             return 0;
         };
         let trait_scalars = trait_scalar_impls(doc, trait_id);
@@ -1279,8 +1279,8 @@ impl BindCtx<'_> {
                 || inputs[0]
                     .as_array()
                     .and_then(|p| p.get(1))
-                    .is_none_or(|ty| !is_shared_self_ref(ty))
-                || sig.get("output").is_none_or(|o| !is_shared_byte_slice(o))
+                    .map_or(true, |ty| !is_shared_self_ref(ty))
+                || sig.get("output").map_or(true, |o| !is_shared_byte_slice(o))
             {
                 continue;
             }
