@@ -74,7 +74,11 @@ fn dynamic_series_preserves_branch_results_and_overflow_site() {
         };
         (code, span)
     };
-    assert_eq!(trap("series"), trap(&report.func_name));
+    let primal_trap = trap("series");
+    assert_eq!(primal_trap.0, slime_mir::TrapCode::IntegerOverflow);
+    assert!(!primal_trap.1.is_synthetic());
+    assert_eq!(primal_trap, trap(&report.func_name));
+    assert!(cost > 0 && cost < 5634 && f.blocks.len() < 81);
     eprintln!(
         "blocks={} steps={cost} bytes={}",
         f.blocks.len(),
