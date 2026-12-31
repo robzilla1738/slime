@@ -448,14 +448,14 @@ pub(super) fn build_general_reverse(
             *slot = (*slot).max(si);
         }
     }
-    let def_bb_of: BTreeMap<LocalId, BlockId> = shadow_binds.iter().map(|sb| (sb.aid, sb.def_bb)).collect();
+    let def_site_of: BTreeMap<LocalId, (BlockId, usize)> = shadow_binds.iter().map(|sb| (sb.aid, (sb.def_bb, sb.def_si))).collect();
     let mut force_fwd: BTreeSet<LocalId> = BTreeSet::new();
     let is_local_shadow = |aid: LocalId, blocks: &BTreeMap<LocalId, BTreeSet<BlockId>>, fwd: &BTreeSet<LocalId>| {
-        !has_loops
-            && !fwd.contains(&aid)
-            && def_bb_of
-                .get(&aid)
-                .is_some_and(|db| blocks.get(&aid).is_some_and(|bs| bs.len() == 1 && bs.contains(db)))
+        !fwd.contains(&aid)
+            && def_site_of.get(&aid).is_some_and(|&(db, dsi)| {
+                !(has_loops && cfg.in_loop.contains(&db) && shadow_captures.contains_key(&(db, dsi)))
+                    && blocks.get(&aid).is_some_and(|bs| bs.len() == 1 && bs.contains(&db))
+            })
     };
     let mut changed = true;
     while changed {
