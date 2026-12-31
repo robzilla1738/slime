@@ -25,6 +25,7 @@
 //! | 16 | `build_extern_c_thunks` | Compiles C-ABI Cranelift thunks invoking `dlsym`'d pointers for `slime-vm` `ExternCRegistry` | Caller guarantees `addr` matches `ext`'s C ABI signature and keeps backing `DynamicLib` alive for the closure lifetime; `Arc<OwnedJitModule>` pins RX pages until last closure drops. | `trampoline.rs` | `OwnedJitModule::drop` frees RX pages. | `ticket23_c_interop` |
 //! | 17 | `poll_descriptors` | POSIX poll | The slice is exclusively borrowed through the call. No pointer is retained. | `net_wait.rs` | Slice borrow ends on return | `ticket27_net_wait` |
 //! | 18 | `call_osr_entry` | Transmute finalized OSR entry pointer to `JitFn` and invoke | `code_addr` comes strictly from a finalized `PinnedCodeGen` owned by the caller for the call duration and compiled via `lower::compile_body_with_osr`; shares `invoke_code_addr` checks with `call_dispatch`. | `tiered.rs` | Same `u32` trap-code return as `call_dispatch` | `b04_dev_engine` |
+//! | 19 | `safe_max_stack_bytes` | Windows current-thread stack bounds | Both output words are initialized and live for the OS call. | Current thread only. | `c03_frame_entry` |
 #![allow(unsafe_code)]
 
 #[cfg(unix)]
@@ -367,9 +368,24 @@ impl ScopedCapsSlot {
 /// recursion traps with `TrapCode::OutOfMemory` before hitting the OS guard page,
 /// even on 512 KiB / 2 MiB worker or test threads.
 pub(crate) fn safe_max_stack_bytes() -> u64 {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     const GUARD_HEADROOM: usize = 256 * 1024;
     let cap = crate::limits::DEFAULT_MAX_STACK_BYTES;
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+        }
+        let (mut low, mut high) = (0usize, 0usize);
+        // SAFETY: both pointers address distinct, writable ULONG_PTR values.
+        unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+        let sp = ptr::addr_of!(low) as usize;
+        if sp <= low || sp > high {
+            return 0;
+        }
+        sp.saturating_sub(low).saturating_sub(GUARD_HEADROOM).min(cap as usize) as u64
+    }
     #[cfg(target_os = "macos")]
     {
         let marker = 0u8;
@@ -423,7 +439,17 @@ pub(crate) fn safe_max_stack_bytes() -> u64 {
             }
         }
     }
-    cap
+    #[cfg(not(windows))]
+    { cap }
+}
+
+// Windows commits reserved stack one guard page at a time. A legal large
+// frame must touch every intervening page, including in native ABI thunks.
+#[cfg(windows)]
+pub(crate) fn enable_stack_probes(flags: &mut cranelift_codegen::settings::Builder) -> Result<(), String> {
+    use cranelift_codegen::settings::Configurable;
+    flags.set("enable_probestack", "true").map_err(|e| e.to_string())?;
+    flags.set("probestack_strategy", "inline").map_err(|e| e.to_string())
 }
 
 /// Runs `f` with a stack-allocated [`JitContext`] bound to `dispatch` and `host`.
@@ -1244,6 +1270,8 @@ pub unsafe fn build_extern_c_thunks(
     let mut flag_builder = settings::builder();
     flag_builder.set("use_colocated_libcalls", "false").map_err(|e| e.to_string())?;
     flag_builder.set("is_pic", "false").map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    enable_stack_probes(&mut flag_builder)?;
     let isa = cranelift_native::builder()
         .map_err(|e| e.to_string())?
         .finish(settings::Flags::new(flag_builder))
