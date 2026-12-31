@@ -1,50 +1,70 @@
 {
-  "P03": {
-    "state": "Building",
-    "note": "Compare upgrades and replay downstream users"
-  },
-  "P06": {
-    "state": "Building",
-    "note": "Pin Blood and run paired ports"
-  },
-  "P09": {
-    "state": "Building",
-    "note": "Separate core runtime and hosted services"
-  },
-  "P10": {
-    "state": "Building",
-    "note": "Build native Slime tooling and verify parity"
-  },
   "D09": {
-    "state": "Scope check pending",
-    "note": "Check compressed codec support"
+    "note": "Check compressed codec support",
+    "state": "Scope check pending"
   },
   "G07": {
-    "state": "Scope check pending",
-    "note": "Check graph construction from ordinary calls"
+    "note": "Check graph construction from ordinary calls",
+    "state": "Scope check pending"
+  },
+  "G09": {
+    "commit": "b191c061695d8088e40d786a40c7054b75e900a8",
+    "note": "Eight controls include real Metal to scalar recovery after a forced lost submission.",
+    "proof": "https://github.com/robzilla1738/slime/blob/b191c061695d8088e40d786a40c7054b75e900a8/docs/v0.1.0/evidence/orders/G09/README.md",
+    "state": "In review"
   },
   "M02": {
-    "state": "Scope check pending",
-    "note": "Check public gradients for structured inputs"
+    "note": "Check public gradients for structured inputs",
+    "state": "Scope check pending"
+  },
+  "P03": {
+    "note": "Compare upgrades and replay downstream users",
+    "state": "Building"
   },
   "P05": {
-    "state": "Scope check pending",
-    "note": "Check automatic Rust crate bindings"
+    "note": "Check automatic Rust crate bindings",
+    "state": "Scope check pending"
+  },
+  "P06": {
+    "commit": "a98b9d1697746c74320df3258455e749603d7562",
+    "note": "7,125 paired fixtures plus 4,225 reviewer cases. Re-review passed. Combined on development.",
+    "proof": "https://github.com/robzilla1738/slime/blob/a98b9d1697746c74320df3258455e749603d7562/docs/v0.1.0/evidence/orders/P06/README.md",
+    "state": "Implemented"
+  },
+  "P09": {
+    "commit": "a4e741465487c3bd20d6dd5a86b4c04adb598f94",
+    "note": "Two emulated boards. Xtensa and radio support remain open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/a4e741465487c3bd20d6dd5a86b4c04adb598f94/docs/v0.1.0/evidence/orders/P09/README.md",
+    "state": "Partial"
+  },
+  "P10": {
+    "commit": "5559ba631e08538cdb06373e72a90793fade0e43",
+    "note": "Slime formatter, typed manifest reader and control-flow pass.",
+    "proof": "https://github.com/robzilla1738/slime/blob/5559ba631e08538cdb06373e72a90793fade0e43/docs/v0.1.0/evidence/orders/P10/README.md",
+    "state": "In review"
   },
   "S04": {
-    "state": "Scope check pending",
-    "note": "Check growable task frames in native and JIT paths"
+    "note": "Check growable task frames in native and JIT paths",
+    "state": "Scope check pending"
   },
   "S07": {
-    "state": "Scope check pending",
-    "note": "Check source-level channel and task-scope composition"
+    "note": "Check source-level channel and task-scope composition",
+    "state": "Scope check pending"
+  },
+  "X05": {
+    "note": "Typed assets, scene rebuilds and simulation identity.",
+    "state": "Building"
+  },
+  "Y03": {
+    "note": "Shared UI model and platform hosts.",
+    "state": "Building"
   },
   "Y08": {
-    "state": "Scope check pending",
-    "note": "Check piped child processes on Windows"
+    "note": "Check piped child processes on Windows",
+    "state": "Scope check pending"
   },
   "Z01": {
-    "state": "Scope check pending",
-    "note": "Check unedited translation and test parity"
+    "note": "Check unedited translation and test parity",
+    "state": "Scope check pending"
   }
 }
