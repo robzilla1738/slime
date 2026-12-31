@@ -1370,29 +1370,29 @@
     },
     {
       "code": "E0335",
-      "fix": "Compare secrets using a constant-time equality helper (`ct_eq`) rather than short-circuiting comparisons.",
-      "kind": "Internal",
+      "fix": "Avoid short-circuiting comparisons on secrets; combine differences with constant-time bitwise operations.",
+      "kind": "Source",
       "phase": "check/secret",
       "summary": "Non-constant-time comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`, prefix/search/cmp) on `Secret<T>` or secret-tainted value."
     },
     {
       "code": "E0336",
       "fix": "Keep branches, loop bounds, divisors, and shift counts independent of secrets; use branchless selection.",
-      "kind": "Internal",
+      "kind": "Source",
       "phase": "check/secret",
       "summary": "Secret-dependent control flow, variable-time op (`/`, `%`, variable shift/rotate), or unchecked indirect/`extern \"c\"` call with secret input."
     },
     {
       "code": "E0337",
       "fix": "Scan fixed tables unconditionally or avoid keying maps/sets on secret values.",
-      "kind": "Internal",
+      "kind": "Source",
       "phase": "check/secret",
       "summary": "Secret-dependent array/slice indexing or `Map`/`Set` lookup/insertion key (cache/hash timing leak)."
     },
     {
       "code": "E0338",
       "fix": "Redacted secrets must never cross logging or I/O sinks; keep secret values inside constant-time boundaries.",
-      "kind": "Internal",
+      "kind": "Source",
       "phase": "check/secret",
       "summary": "Secret or secret-tainted value passed to recording, logging, tracing, replay, storage, filesystem, network, or database sink."
     },
@@ -1665,7 +1665,7 @@
     {
       "code": "E_ALLOC_IN_REAL_TIME",
       "fix": "Pre-allocate state outside the real-time callback and use fixed-capacity `@no_alloc` structures.",
-      "kind": "Internal",
+      "kind": "Source",
       "phase": "mir/suspension",
       "summary": "`@real_time` function transitively reaches heap allocation or atomic drop."
     },
@@ -1777,14 +1777,14 @@
     {
       "code": "E_BLOCKING_IN_MAY_PARK",
       "fix": "Move blocking I/O or OS waits off cooperative task workers onto a dedicated blocking pool.",
-      "kind": "Internal",
+      "kind": "Source",
       "phase": "mir/suspension",
       "summary": "`@may_park` task function transitively invokes a worker-blocking OS operation."
     },
     {
       "code": "E_BLOCKING_IN_REAL_TIME",
       "fix": "Remove locks, sleeps, syscalls, and blocking waits from `@real_time` callbacks.",
-      "kind": "Internal",
+      "kind": "Source",
       "phase": "mir/suspension",
       "summary": "`@real_time` function transitively invokes a worker-blocking operation."
     },
@@ -4323,5 +4323,43 @@
       "meaning": "World constraint.",
       "mir_name": "WorldConstraint"
     }
-  ]
+  ],
+  "workflow_targets": {
+    "macos-arm64": [
+      "ci.yml",
+      "release.yml"
+    ],
+    "macos-latest": [
+      "ci.yml",
+      "offline-kits.yml",
+      "release.yml"
+    ],
+    "ubuntu-24.04": [
+      "ci.yml",
+      "offline-kits.yml",
+      "pages.yml",
+      "qualify-linux.yml",
+      "r08-progress.yml",
+      "r10-progress.yml",
+      "r18-performance.yml",
+      "release.yml",
+      "v010-plan.yml",
+      "y04-databases.yml"
+    ],
+    "wasm32-unknown-unknown": [
+      "ci.yml",
+      "pages.yml",
+      "qualify-linux.yml",
+      "release.yml"
+    ],
+    "windows-latest": [
+      "ci.yml",
+      "d08-windows-lifecycle.yml",
+      "e06-windows.yml",
+      "s03-windows-iocp.yml"
+    ],
+    "windows-x86_64-msvc": [
+      "ci.yml"
+    ]
+  }
 }

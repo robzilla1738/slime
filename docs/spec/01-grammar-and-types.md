@@ -7,7 +7,7 @@
 Source files are UTF-8 `.slime` modules.
 
 ### 1.1 Comments & Whitespace
-- Horizontal whitespace (`' '`, `'\t'`, `'\r'`) separates tokens. Newlines (`'\n'`) terminate statements per §1.6.
+- Horizontal whitespace (`' '`, `'\t'`, `'\r'`) separates tokens. Newlines (`'\n'`) terminate statements per §1.5.
 - Line comments: `// ...`; doc comments: `/// ...` (item) and `//! ...` (module).
 - Block comments: `/* ... */`, supporting arbitrary nesting.
 
@@ -16,14 +16,16 @@ Identifiers match ASCII `[A-Za-z_][A-Za-z0-9_]*` excluding reserved keywords. `_
 
 The authoritative keyword list is generated from `crates/slime-syntax/src/token.rs` in [`docs/spec/generated/trap-codes-and-abi.md`](generated/trap-codes-and-abi.md) (**36 reserved keywords**, including `defer` and `errdefer`):
 
+<!-- BEGIN GENERATED: spec_keywords -->
 ```text
-assert      break       capability  const       continue    defer
-else        enum        errdefer    extern      false       fn
-for         if          impl        in          let         loop
-match       mod         mut         pub         return      self
-Self        struct      take        test        trait       true
+Self        assert      break       capability  const       continue
+defer       else        enum        errdefer    extern      false
+fn          for         if          impl        in          let
+loop        match       mod         mut         pub         return
+self        struct      take        test        trait       true
 type        use         uses        where       while       with
 ```
+<!-- END GENERATED: spec_keywords -->
 
 There is no `null`, `nil`, `unsafe`, `try`, `catch`, `throw`, `class`, `extends`, or `as` keyword. Built-in constructors (`table`, `columns`, `gpu_buf`, `gpu_columns`, `StrSpan`, `ByteSpan`, `StrSpan64`, `Owned`, `Shared`, `Chan`, `Lock`, `Secret`), console/formatting helpers (`print`, `println`, `fmt_into`, `dbg`), contextual v0.5 modifiers/clauses (`view`, `from`, `comptime`, `dyn`, `tasks`, `spawn`, `par`, `stored`), and `@`-attributes (`@world`, `@copy`, `@linear`, `@gpu`, `@cpu_gpu`, `@no_alloc`, `@fast_math`, `@on_cancel`, `@interpolate`, `@workgroup_var`, `@workgroup_size`, `@export`, `@budget`, `@step`, `@render`, `@params`) are not reserved keywords.
 

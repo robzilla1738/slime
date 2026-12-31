@@ -12,16 +12,16 @@ Compiler version: `0.0.10` · Target descriptors (`TARGETS`): **29** · CLI `--t
 
 | Target ID | Triple | Arch | OS | ABI Env | Tier | `usize` | Link | Static/Dyn | Runtime | Parse | Check | Emit | Link Step | Run | Debug | Qualify |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `linux-x86_64-gnu` | `x86_64-unknown-linux-gnu` | `X86_64` | `Linux` | `Gnu` | `Tier1` | `W64` | `Dynamic` | `Y/Y` | `slime-rt-native+glibc` | yes | yes | yes | yes | CI-verified | yes | primary-CI |
+| `linux-x86_64-gnu` | `x86_64-unknown-linux-gnu` | `X86_64` | `Linux` | `Gnu` | `Tier1` | `W64` | `Dynamic` | `Y/Y` | `slime-rt-native+glibc` | yes | yes | yes | workflow | unverified-static | symbols | ci-workflow |
 | `linux-x86_64-musl` | `x86_64-unknown-linux-musl` | `X86_64` | `Linux` | `Musl` | `Tier2` | `W64` | `Static` | `Y/Y` | `slime-rt-native+musl` | yes | yes | yes | sysroot | unqualified | partial | blocked-machine |
-| `macos-x86_64` | `x86_64-apple-darwin` | `X86_64` | `Macos` | `Apple` | `Tier1` | `W64` | `Dynamic` | `N/Y` | `slime-rt-native+apple` | yes | yes | yes | CI-cross | partial | partial | open-hardware |
-| `windows-x86_64-msvc` | `x86_64-pc-windows-msvc` | `X86_64` | `Windows` | `Msvc` | `Tier1` | `W64` | `Dynamic` | `Y/Y` | `slime-rt-native+win32-msvc` | yes | yes | yes | yes | CI-verified | yes | hosted-CI |
+| `macos-x86_64` | `x86_64-apple-darwin` | `X86_64` | `Macos` | `Apple` | `Tier1` | `W64` | `Dynamic` | `N/Y` | `slime-rt-native+apple` | yes | yes | yes | cross-declared | unverified-static | partial | open-hardware |
+| `windows-x86_64-msvc` | `x86_64-pc-windows-msvc` | `X86_64` | `Windows` | `Msvc` | `Tier1` | `W64` | `Dynamic` | `Y/Y` | `slime-rt-native+win32-msvc` | yes | yes | yes | workflow | unverified-static | symbols | ci-workflow |
 | `windows-x86_64-gnu` | `x86_64-pc-windows-gnu` | `X86_64` | `Windows` | `Gnu` | `Tier2` | `W64` | `Dynamic` | `Y/Y` | `slime-rt-native+win32-mingw` | yes | yes | yes | sysroot | unqualified | partial | blocked-machine |
 | `freebsd-x86_64` | `x86_64-unknown-freebsd` | `X86_64` | `Freebsd` | `Freebsd` | `Tier3` | `W64` | `Dynamic` | `Y/Y` | `slime-rt-native+freebsd` | yes | yes | yes | external | unqualified | limited | blocked-machine |
 | `android-x86_64` | `x86_64-linux-android` | `X86_64` | `Android` | `Android` | `Tier3` | `W64` | `Dynamic` | `N/Y` | `slime-rt-native+bionic` | yes | yes | yes | external | unqualified | limited | blocked-machine |
-| `linux-arm64-gnu` | `aarch64-unknown-linux-gnu` | `Aarch64` | `Linux` | `Gnu` | `Tier1` | `W64` | `Dynamic` | `Y/Y` | `slime-rt-native+glibc` | yes | yes | yes | CI-cross | partial | partial | open-hardware |
+| `linux-arm64-gnu` | `aarch64-unknown-linux-gnu` | `Aarch64` | `Linux` | `Gnu` | `Tier1` | `W64` | `Dynamic` | `Y/Y` | `slime-rt-native+glibc` | yes | yes | yes | cross-declared | unverified-static | partial | open-hardware |
 | `linux-arm64-musl` | `aarch64-unknown-linux-musl` | `Aarch64` | `Linux` | `Musl` | `Tier2` | `W64` | `Static` | `Y/Y` | `slime-rt-native+musl` | yes | yes | yes | sysroot | unqualified | partial | blocked-machine |
-| `macos-arm64` | `arm64-apple-darwin` | `Aarch64` | `Macos` | `Apple` | `Tier1` | `W64` | `Dynamic` | `N/Y` | `slime-rt-native+apple` | yes | yes | yes | yes | CI-verified | yes | primary-CI |
+| `macos-arm64` | `arm64-apple-darwin` | `Aarch64` | `Macos` | `Apple` | `Tier1` | `W64` | `Dynamic` | `N/Y` | `slime-rt-native+apple` | yes | yes | yes | workflow | unverified-static | symbols | ci-workflow |
 | `ios-arm64` | `aarch64-apple-ios` | `Aarch64` | `Ios` | `Apple` | `Tier3` | `W64` | `Dynamic` | `N/Y` | `slime-rt-native+ios` | yes | yes | yes | external | unqualified | limited | blocked-machine |
 | `android-arm64` | `aarch64-linux-android` | `Aarch64` | `Android` | `Android` | `Tier3` | `W64` | `Dynamic` | `N/Y` | `slime-rt-native+bionic` | yes | yes | yes | external | unqualified | limited | blocked-machine |
 | `windows-arm64-msvc` | `aarch64-pc-windows-msvc` | `Aarch64` | `Windows` | `Msvc` | `Tier3` | `W64` | `Dynamic` | `Y/Y` | `slime-rt-native+win32-msvc` | yes | yes | yes | external | unqualified | limited | blocked-machine |
@@ -35,11 +35,11 @@ Compiler version: `0.0.10` · Target descriptors (`TARGETS`): **29** · CLI `--t
 | `android-armv7` | `armv7-linux-androideabi` | `Arm32` | `Android` | `Android` | `Tier3` | `W32` | `Dynamic` | `N/Y` | `slime-rt-native+bionic` | yes | yes | yes | external | unqualified | limited | blocked-machine |
 | `thumbv7em-none-eabihf` | `thumbv7em-none-eabihf` | `Thumb` | `None` | `Eabihf` | `Tier3` | `W32` | `Static` | `Y/N` | `slime-rt-freestanding` | yes | yes | yes | external | unqualified | limited | blocked-machine |
 | `thumbv6m-none-eabi` | `thumbv6m-none-eabi` | `Thumb` | `None` | `Eabi` | `Tier3` | `W32` | `Static` | `Y/N` | `slime-rt-freestanding` | yes | yes | yes | external | unqualified | limited | blocked-machine |
-| `wasm32-browser` | `wasm32-unknown-unknown` | `Wasm32` | `Browser` | `Unknown` | `Tier1` | `W32` | `Static` | `Y/N` | `slime-rt-wasm` | yes | yes | yes | yes | Node-verified | wasm-sym | open-safari |
+| `wasm32-browser` | `wasm32-unknown-unknown` | `Wasm32` | `Browser` | `Unknown` | `Tier1` | `W32` | `Static` | `Y/N` | `slime-rt-wasm` | yes | yes | yes | workflow | unverified-static | wasm-sym | open-safari |
 | `wasm32-wasip1` | `wasm32-wasip1` | `Wasm32` | `Wasi` | `WasiP1` | `Tier2` | `W32` | `Static` | `Y/N` | `slime-rt-wasip1` | yes | yes | yes | sysroot | unqualified | partial | blocked-machine |
 | `wasm32-wasip2` | `wasm32-wasip2` | `Wasm32` | `Wasi` | `WasiP2` | `Tier2` | `W32` | `Static` | `Y/N` | `slime-rt-wasip2` | yes | yes | yes | sysroot | unqualified | partial | blocked-machine |
 | `wasm64-unknown-unknown` | `wasm64-unknown-unknown` | `Wasm64` | `Browser` | `Unknown` | `Tier3` | `W64` | `Static` | `Y/N` | `slime-rt-wasm64` | yes | yes | yes | external | unqualified | limited | blocked-machine |
 | `xtensa-esp32-none-elf` | `xtensa-esp32-none-elf` | `Xtensa` | `None` | `Elf` | `Planned` | `W32` | `Static` | `Y/N` | `slime-rt-xtensa-planned` | yes | yes | yes | external | unqualified | limited | blocked-machine |
 | `xtensa-esp32s3-none-elf` | `xtensa-esp32s3-none-elf` | `Xtensa` | `None` | `Elf` | `Planned` | `W32` | `Static` | `Y/N` | `slime-rt-xtensa-planned` | yes | yes | yes | external | unqualified | limited | blocked-machine |
 
-Status legend: `blocked-machine` / `open-hardware` / `open-safari` indicate targets without physical hardware verification in this repository snapshot. Absence of hardware never downgrades the target contract.
+Status legend: `ci-workflow` means a GitHub Actions workflow references that target/runner in this repo; it does **not** assert that the latest remote CI run is green. `unverified-static` indicates live execution status is not read from remote CI by `spec_facts.py`. `blocked-machine` / `open-hardware` / `open-safari` indicate targets without physical hardware verification in this repository snapshot.

@@ -1,5 +1,6 @@
 //! Safe, verified machine-applicable autofixes (`slime fix`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -39,6 +40,7 @@ pub(crate) struct FixFileReport {
     pub hints: Vec<Suggestion>,
     pub skipped: usize,
     pub edition_edits: usize,
+    pub warnings: Vec<String>,
 }
 
 impl FixArgs {
@@ -163,7 +165,8 @@ pub(crate) fn fix_path_checked(
         }
     }
 
-    let mut reports = Vec::with_capacity(files.len());
+    // Phase 1: pre-read and validate every target file before modifying anything on disk.
+    let mut targets: Vec<(PathBuf, String, String, Edition)> = Vec::with_capacity(files.len());
     for file in &files {
         let label = file.display().to_string();
         let source = read_source(&label)?;
@@ -175,9 +178,6 @@ pub(crate) fn fix_path_checked(
                 ));
             }
         }
-        // An opted-in file already uses interpolation. Escaping its braces
-        // would silently replace expressions with literal text, whereas the
-        // `Console` effect rewriter is idempotent and always runs for `--edition 0.5`.
         let source_edition = slime_pkg::Manifest::source_edition(file)?;
         if edition == Some(Edition::V04) && source_edition == Edition::V05 {
             if let Some(reason) = v05_to_v04_ambiguity_reason(&source) {
@@ -186,36 +186,91 @@ pub(crate) fn fix_path_checked(
                 ));
             }
         }
-        let migrate_braces = edition == Some(Edition::V05) && source_edition != Edition::V05;
-        if migrate_braces && v04_has_double_brace_literal(&source) {
-            eprintln!(
-                "warning: `{label}` contains literal `{{{{`/`}}}}` under edition 0.4; left unchanged for idempotency (in edition 0.5 they decode to single braces — review `--plan` and verify tests/recordings before bumping `slime.toml`)"
-            );
-        }
-        let file_canon = file.canonicalize().unwrap_or_else(|_| file.clone());
-        let report = match pkg_db.as_mut() {
-            Some((db, entry_set, _)) if entry_set.contains(&file_canon) => {
-                let rep = fix_with_checker(&label, &source, edition, migrate_braces, true, |src| {
-                    let (sm, mut diags) = check_pkg_file(db, file, &label, src);
-                    if migrate_braces {
-                        let fid = slime_diagnostics::FileId(0);
-                        let parsed_v05 = slime_syntax::parse_with_edition(fid, src, Edition::V05);
-                        if parsed_v05.diagnostics.has_errors() {
-                            diags.extend(
-                                parsed_v05
-                                    .diagnostics
-                                    .as_slice()
-                                    .iter()
-                                    .filter(|d| d.severity == Severity::Error)
-                                    .cloned(),
-                            );
+        targets.push((file.clone(), label, source, source_edition));
+    }
+
+    // Collect transitive cross-file `Console` requirements across package entry files
+    // and submodules before per-file brace edits shift byte offsets.
+    let mut console_spans_by_canon: BTreeMap<PathBuf, BTreeSet<(u32, u32)>> = BTreeMap::new();
+    if edition == Some(Edition::V05) {
+        if let Some((db, entry_set, Some(pkg_canon))) = pkg_db.as_mut() {
+            for (file, _, source, _) in &targets {
+                let file_canon = file.canonicalize().unwrap_or_else(|_| file.clone());
+                if !entry_set.contains(&file_canon) {
+                    continue;
+                }
+                let rep = db.update_overlay(file, source);
+                if let Some(le) = db.linked_entry_with_mir(rep.file) {
+                    if let Some(ws) = db.workspace() {
+                        for (src_name, spans) in le.console_fns_by_file {
+                            let Some((pkg_name, rel)) = src_name.split_once('/') else {
+                                continue;
+                            };
+                            let Some(pkg) = ws.packages.get(pkg_name) else {
+                                continue;
+                            };
+                            let path = pkg.root.join(rel);
+                            let canon = path.canonicalize().unwrap_or(path);
+                            if canon.starts_with(pkg_canon.as_path()) {
+                                console_spans_by_canon.entry(canon).or_default().extend(spans);
+                            }
                         }
                     }
-                    (sm, diags)
-                });
+                }
+            }
+        }
+    }
+
+    // Phase 2: plan all rewrites in memory.
+    let empty_spans = BTreeSet::new();
+    let mut reports = Vec::with_capacity(targets.len());
+    for (file, label, source, source_edition) in targets {
+        // An opted-in file already uses interpolation. Escaping its braces
+        // would silently replace expressions with literal text, whereas the
+        // `Console` effect rewriter is idempotent and always runs for `--edition 0.5`.
+        let migrate_braces = edition == Some(Edition::V05) && source_edition != Edition::V05;
+        let warnings = if migrate_braces {
+            v04_brace_migration_warnings(&label, &source)
+        } else {
+            Vec::new()
+        };
+        for w in &warnings {
+            eprintln!("warning: {w}");
+        }
+        let file_canon = file.canonicalize().unwrap_or_else(|_| file.clone());
+        let extra_console = console_spans_by_canon.get(&file_canon).unwrap_or(&empty_spans);
+        let mut report = match pkg_db.as_mut() {
+            Some((db, entry_set, _)) if entry_set.contains(&file_canon) => {
+                let rep = fix_with_checker(
+                    &label,
+                    &source,
+                    source_edition,
+                    edition,
+                    migrate_braces,
+                    extra_console,
+                    true,
+                    |src| {
+                        let (sm, mut diags) = check_pkg_file(db, &file, &label, src);
+                        if migrate_braces {
+                            let fid = slime_diagnostics::FileId(0);
+                            let parsed_v05 = slime_syntax::parse_with_edition(fid, src, Edition::V05);
+                            if parsed_v05.diagnostics.has_errors() {
+                                diags.extend(
+                                    parsed_v05
+                                        .diagnostics
+                                        .as_slice()
+                                        .iter()
+                                        .filter(|d| d.severity == Severity::Error)
+                                        .cloned(),
+                                );
+                            }
+                        }
+                        (sm, diags)
+                    },
+                );
                 // Restore file overlay state matching disk when `--plan` leaves it unchanged.
                 let db_src = if plan { &source } else { &rep.rewritten };
-                let _ = db.update_overlay(file, db_src);
+                let _ = db.update_overlay(&file, db_src);
                 rep
             }
             Some((_, _, Some(pkg_canon)))
@@ -225,26 +280,47 @@ pub(crate) fn fix_path_checked(
                 // the package entry file. Verify edition migration edits at the parse level
                 // and skip standalone Phase 2 autofixes that lack full package context.
                 let target_ed = edition.unwrap_or(Edition::V05);
-                fix_with_checker(&label, &source, edition, migrate_braces, false, |src| {
-                    let mut sm = SourceMap::new();
-                    let fid = sm.add_file(&label, src);
-                    let parsed = slime_syntax::parse_with_edition(fid, src, target_ed);
-                    (sm, parsed.diagnostics.into_vec())
-                })
+                fix_with_checker(
+                    &label,
+                    &source,
+                    source_edition,
+                    edition,
+                    migrate_braces,
+                    extra_console,
+                    false,
+                    |src| {
+                        let mut sm = SourceMap::new();
+                        let fid = sm.add_file(&label, src);
+                        let parsed = slime_syntax::parse_with_edition(fid, src, target_ed);
+                        (sm, parsed.diagnostics.into_vec())
+                    },
+                )
             }
             _ => fix_source_with_braces(&label, &source, edition, migrate_braces),
         };
-        if !plan && report.rewritten != report.original {
-            let current_disk = read_source(&label)?;
-            if current_disk != report.original {
-                return Err(format!(
-                    "stale text for `{label}`: file changed on disk during fix planning; refusing to write"
-                ));
-            }
-            fs::write(file, &report.rewritten)
-                .map_err(|e| format!("failed to write `{label}`: {e}"))?;
-        }
+        report.warnings = warnings;
         reports.push(report);
+    }
+
+    // Phase 3: verify no file changed on disk during planning, then commit all writes.
+    if !plan {
+        for report in &reports {
+            if report.rewritten != report.original {
+                let current_disk = read_source(&report.file)?;
+                if current_disk != report.original {
+                    return Err(format!(
+                        "stale text for `{}`: file changed on disk during fix planning; refusing to write",
+                        report.file
+                    ));
+                }
+            }
+        }
+        for (file, report) in files.iter().zip(&reports) {
+            if report.rewritten != report.original {
+                fs::write(file, &report.rewritten)
+                    .map_err(|e| format!("failed to write `{}`: {e}", report.file))?;
+            }
+        }
     }
     Ok(reports)
 }
@@ -262,7 +338,7 @@ fn check_pkg_file(
     let mut diags = db.diagnostics(rep.file);
     let mut used_linked = false;
     if diags.iter().any(Diagnostic::is_error) {
-        if let Some(le) = db.linked_entry(rep.file) {
+        if let Some(le) = db.linked_entry_with_mir(rep.file) {
             diags = le.diagnostics;
             used_linked = true;
         } else {
@@ -345,42 +421,294 @@ fn append_mir_diagnostics(
     }
 }
 
-fn v05_to_v04_ambiguity_reason(source: &str) -> Option<&'static str> {
-    let lexed = slime_syntax::lex_with_edition(slime_diagnostics::FileId(0), source, Edition::V05);
-    let mut saw_escaped = false;
-    for tok in &lexed.tokens {
-        if let slime_syntax::token::TokenKind::String(s) = &tok.kind {
-            let bytes = s.as_bytes();
-            let mut i = 0;
+/// Yields the raw unescaped slice inside every ordinary double-quoted string literal,
+/// skipping comments, nested block comments, raw strings (`r"..."`, `r#"..."#`), loop
+/// labels (`'ident`), and char literals (including `\u{...}` and `\xHH`).
+fn for_each_ordinary_string_raw(source: &str, mut f: impl FnMut(&str)) {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'r'
+            && i.checked_sub(1)
+                .and_then(|p| source[..=p].chars().next_back())
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+        {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while bytes.get(j) == Some(&b'#') {
+                hashes += 1;
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'"') {
+                j += 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'"'
+                        && j + 1 + hashes <= bytes.len()
+                        && bytes[j + 1..j + 1 + hashes].iter().all(|&h| h == b'#')
+                    {
+                        j += 1 + hashes;
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        if b == b'\'' {
+            i += 1;
+            if let Some(ch) = source[i..].chars().next() {
+                if ch.is_ascii_alphabetic() || ch == '_' {
+                    let mut end = i + ch.len_utf8();
+                    for c in source[end..].chars() {
+                        if c.is_ascii_alphanumeric() || c == '_' {
+                            end += c.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    if bytes.get(end) != Some(&b'\'') {
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            if bytes.get(i) == Some(&b'\\') {
+                i = skip_raw_escape(bytes, i);
+            } else {
+                while i < bytes.len() && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            if bytes.get(i) == Some(&b'\'') {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            let start = i;
             while i < bytes.len() {
                 match bytes[i] {
-                    b'{' if bytes.get(i + 1) == Some(&b'{') => {
-                        saw_escaped = true;
-                        i += 2;
-                    }
-                    b'}' if bytes.get(i + 1) == Some(&b'}') => {
-                        saw_escaped = true;
-                        i += 2;
-                    }
-                    b'{' | b'}' => {
-                        return Some("string interpolation `{...}` would silently become literal text in edition 0.4");
+                    b'\\' => i = skip_raw_escape(bytes, i),
+                    b'"' => {
+                        f(&source[start..i]);
+                        i += 1;
+                        break;
                     }
                     _ => i += 1,
                 }
             }
+            continue;
         }
+        i += 1;
+    }
+}
+
+fn skip_raw_escape(bytes: &[u8], i: usize) -> usize {
+    if bytes.get(i + 1) == Some(&b'u') && bytes.get(i + 2) == Some(&b'{') {
+        let mut j = i + 3;
+        while j < bytes.len() && bytes[j] != b'}' && bytes[j] != b'"' && bytes[j] != b'\'' && bytes[j] != b'\n' {
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b'}') {
+            j += 1;
+        }
+        j
+    } else if bytes.get(i + 1) == Some(&b'x') {
+        let mut j = i + 2;
+        let mut hex = 0usize;
+        while hex < 2 && bytes.get(j).is_some_and(|c| c.is_ascii_hexdigit()) {
+            j += 1;
+            hex += 1;
+        }
+        j
+    } else {
+        (i + 2).min(bytes.len())
+    }
+}
+
+fn v05_to_v04_ambiguity_reason(source: &str) -> Option<&'static str> {
+    let mut saw_interp = false;
+    let mut saw_escaped = false;
+    for_each_ordinary_string_raw(source, |raw| {
+        if saw_interp {
+            return;
+        }
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i = skip_raw_escape(bytes, i),
+                b'{' if bytes.get(i + 1) == Some(&b'{') => {
+                    saw_escaped = true;
+                    i += 2;
+                }
+                b'}' if bytes.get(i + 1) == Some(&b'}') => {
+                    saw_escaped = true;
+                    i += 2;
+                }
+                b'{' | b'}' => {
+                    saw_interp = true;
+                    return;
+                }
+                _ => i += 1,
+            }
+        }
+    });
+    if saw_interp {
+        return Some("string interpolation `{...}` would silently become literal text in edition 0.4");
     }
     saw_escaped.then_some("escaped braces `{{`/`}}` would silently double in literal output in edition 0.4")
 }
 
-fn v04_has_double_brace_literal(source: &str) -> bool {
-    let lexed = slime_syntax::lex_with_edition(slime_diagnostics::FileId(0), source, Edition::V04);
-    lexed.tokens.iter().any(|tok| {
-        matches!(
-            &tok.kind,
-            slime_syntax::token::TokenKind::String(s) if s.contains("{{") || s.contains("}}")
-        )
-    })
+fn v04_brace_migration_warnings(label: &str, source: &str) -> Vec<String> {
+    let mut saw_double = false;
+    let mut saw_odd_run = false;
+    for_each_ordinary_string_raw(source, |raw| {
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i = skip_raw_escape(bytes, i),
+                b'{' | b'}' => {
+                    let ch = bytes[i];
+                    let start = i;
+                    while i < bytes.len() && bytes[i] == ch {
+                        i += 1;
+                    }
+                    let run = i - start;
+                    if run >= 3 && run % 2 == 1 {
+                        saw_odd_run = true;
+                    } else if run >= 2 {
+                        saw_double = true;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+    });
+    let mut out = Vec::new();
+    if saw_odd_run {
+        out.push(format!(
+            "`{label}` contains an odd brace run (`{{{{{{`/`}}}}}}`) under edition 0.4; leaving `{{{{`/`}}}}` unchanged while escaping the trailing brace shifts the decoded output count in edition 0.5 (for example `{{{{{{` becomes `{{{{`) — review `--plan` and verify tests/recordings before bumping `slime.toml`"
+        ));
+    } else if saw_double {
+        out.push(format!(
+            "`{label}` contains literal `{{{{`/`}}}}` under edition 0.4; left unchanged for idempotency (in edition 0.5 they decode to single braces — review `--plan` and verify tests/recordings before bumping `slime.toml`)"
+        ));
+    }
+    out
+}
+
+fn add_console_uses_for_spans(
+    source: &str,
+    edition: Edition,
+    target_spans: &BTreeSet<(u32, u32)>,
+) -> (String, Vec<Suggestion>) {
+    if target_spans.is_empty() {
+        return (source.to_owned(), Vec::new());
+    }
+    let parsed = slime_syntax::parse_with_edition(slime_diagnostics::FileId(0), source, edition);
+    if parsed.diagnostics.has_errors() {
+        return (source.to_owned(), Vec::new());
+    }
+    let starts: BTreeSet<u32> = target_spans.iter().map(|(s, _)| *s).collect();
+    let mut edits = Vec::new();
+    collect_console_span_edits(&parsed.module.items, source, &starts, &mut edits);
+    if edits.is_empty() {
+        return (source.to_owned(), Vec::new());
+    }
+    apply_non_overlapping_edits(source, &edits)
+}
+
+fn collect_console_span_edits(
+    items: &[slime_syntax::ast::Item],
+    source: &str,
+    starts: &BTreeSet<u32>,
+    edits: &mut Vec<Suggestion>,
+) {
+    for item in items {
+        match &item.kind {
+            slime_syntax::ast::ItemKind::Fn(f) => {
+                if !matches!(item.vis, slime_syntax::ast::Visibility::Public(_))
+                    || f.name.name == "main"
+                    || f.body.is_none()
+                    || !starts.contains(&item.span.start)
+                {
+                    continue;
+                }
+                if let Some(needs) = &f.needs {
+                    let already = needs.capabilities.iter().any(|p| {
+                        p.segments.first().is_some_and(|seg| seg.ident.name == "Console")
+                    });
+                    if already {
+                        continue;
+                    }
+                    let close = needs.span.end.saturating_sub(1);
+                    let prefix = source.get(..close as usize).unwrap_or("").trim_end();
+                    let insert_at = if needs.capabilities.is_empty() {
+                        needs.span.start + "uses {".len() as u32
+                    } else {
+                        prefix.len() as u32
+                    };
+                    let replacement = if needs.capabilities.is_empty() {
+                        " Console ".to_owned()
+                    } else if prefix.ends_with(',') {
+                        " Console".to_owned()
+                    } else {
+                        ", Console".to_owned()
+                    };
+                    let end_at = if needs.capabilities.is_empty() {
+                        close
+                    } else {
+                        insert_at
+                    };
+                    edits.push(Suggestion {
+                        span: Span::new(slime_diagnostics::FileId(0), insert_at, end_at),
+                        replacement,
+                        message: format!("add `Console` effect to `pub fn {}`", f.name.name),
+                        applicability: Applicability::MachineApplicable,
+                    });
+                } else if let Some(body) = &f.body {
+                    edits.push(Suggestion {
+                        span: Span::new(slime_diagnostics::FileId(0), body.span.start, body.span.start),
+                        replacement: "uses { Console } ".to_owned(),
+                        message: format!("add `Console` effect to `pub fn {}`", f.name.name),
+                        applicability: Applicability::MachineApplicable,
+                    });
+                }
+            }
+            slime_syntax::ast::ItemKind::Impl(imp) => {
+                collect_console_span_edits(&imp.items, source, starts, edits);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Checks a single source file through frontend + HIR import check + MIR verification.
@@ -435,16 +763,20 @@ fn fix_source_with_braces(
     let check_edition = edition
         .or_else(|| slime_pkg::Manifest::source_edition(Path::new(file_name)).ok())
         .unwrap_or(Edition::V05);
-    fix_with_checker(file_name, source, edition, migrate_braces, true, |src| {
+    let empty = BTreeSet::new();
+    fix_with_checker(file_name, source, check_edition, edition, migrate_braces, &empty, true, |src| {
         check_source_full_with_edition(file_name, src, check_edition)
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fix_with_checker(
     file_name: &str,
     source: &str,
+    parse_edition: Edition,
     edition: Option<Edition>,
     migrate_braces: bool,
+    extra_console_spans: &BTreeSet<(u32, u32)>,
     run_phase2: bool,
     mut check_fn: impl FnMut(&str) -> (SourceMap, Vec<Diagnostic>),
 ) -> FixFileReport {
@@ -460,8 +792,28 @@ fn fix_with_checker(
     let mut skipped = 0usize;
     let mut edition_edits = 0usize;
 
-    // 1. Optional `--edition 0.5` migration (braces only when upgrading from <0.5; Console rewrite always idempotent).
+    // 1. Optional `--edition 0.5` migration:
+    //    - apply cross-file Console spans on original offsets first (before brace edits shift bytes)
+    //    - escape unescaped literal braces when upgrading from <0.5
+    //    - run single-file HIR Console rewrite idempotently
     if edition == Some(Edition::V05) {
+        if !extra_console_spans.is_empty() {
+            let (cross_candidate, cross_edits) =
+                add_console_uses_for_spans(&current, parse_edition, extra_console_spans);
+            if !cross_edits.is_empty() && cross_candidate != current {
+                let (_, cand_diags) = check_fn(&cross_candidate);
+                let cand_errors = error_count(&cand_diags);
+                if cand_errors <= current_errors {
+                    edition_edits += cross_edits.len();
+                    applied.extend(cross_edits);
+                    current = cross_candidate;
+                    current_diags = cand_diags;
+                    current_errors = cand_errors;
+                } else {
+                    skipped += cross_edits.len();
+                }
+            }
+        }
         if migrate_braces {
             let mut sm = SourceMap::new();
             let fid = sm.add_file(file_name, &current);
@@ -585,6 +937,7 @@ fn fix_with_checker(
         hints,
         skipped,
         edition_edits,
+        warnings: Vec::new(),
     }
 }
 
@@ -711,8 +1064,18 @@ pub(crate) fn render_json(reports: &[FixFileReport], plan: bool, edition: Option
                     )
                 })
                 .collect();
+            let warnings_suffix = if r.warnings.is_empty() {
+                String::new()
+            } else {
+                let ws: Vec<String> = r
+                    .warnings
+                    .iter()
+                    .map(|w| format!("\"{}\"", json_escape(w)))
+                    .collect();
+                format!(r#","warnings":[{}]"#, ws.join(","))
+            };
             format!(
-                r#"{{"file":"{}","changed":{},"errors_before":{},"errors_after":{},"applied":{},"skipped":{},"edition_edits":{},"edits":[{}]}}"#,
+                r#"{{"file":"{}","changed":{},"errors_before":{},"errors_after":{},"applied":{},"skipped":{},"edition_edits":{},"edits":[{}]{warnings_suffix}}}"#,
                 json_escape(&r.file),
                 r.rewritten != r.original,
                 r.errors_before,

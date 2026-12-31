@@ -354,7 +354,9 @@ impl<'a> ConsoleScan<'a> {
     }
 }
 
-fn console_reaching_fns(hir: &HirModule, checked: &crate::CheckResult) -> HashSet<DefId> {
+/// Returns every function definition in `hir` that transitively performs console output
+/// (`print`, `println`, `dbg`, or `Console.*`) without a local `with { Console }` provider.
+pub fn console_reaching_fns(hir: &HirModule, checked: &crate::CheckResult) -> HashSet<DefId> {
     let mut callers: HashMap<DefId, Vec<DefId>> = HashMap::new();
     let mut dirty = HashSet::new();
     let mut stack = Vec::new();

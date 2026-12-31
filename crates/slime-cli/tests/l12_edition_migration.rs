@@ -505,3 +505,211 @@ fn edition_05_migration_handles_deep_else_if_chain_without_stack_overflow() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn loop_label_before_string_escapes_braces_in_04_to_05() {
+    let root = temp_dir("loop_label");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    let manifest = root.join("slime.toml");
+    fs::write(
+        &manifest,
+        "[package]\nname = \"lbl_app\"\nversion = \"0.1.0\"\nedition = \"0.4\"\n\n[[bin]]\nname = \"lbl_app\"\npath = \"src/main.slime\"\n",
+    )
+    .expect("write manifest");
+    fs::write(
+        root.join("src/main.slime"),
+        "pub fn main() -> i32 {\n    let x = 1\n    let _ = x\n    'outer: loop {\n        let s = \"hi {x}\"\n        assert s == \"hi {x}\"\n        break 'outer\n    }\n    0\n}\n",
+    )
+    .expect("write main");
+
+    let fix = Command::new(slime_bin())
+        .args(["fix", root.to_str().expect("root utf8"), "--edition", "0.5"])
+        .output()
+        .expect("fix loop label");
+    assert!(fix.status.success(), "stderr: {}", String::from_utf8_lossy(&fix.stderr));
+    let out = fs::read_to_string(root.join("src/main.slime")).expect("read main");
+    assert!(out.contains("let s = \"hi {{x}}\""), "got:\n{out}");
+    assert!(out.contains("assert s == \"hi {{x}}\""), "got:\n{out}");
+
+    fs::write(
+        &manifest,
+        "[package]\nname = \"lbl_app\"\nversion = \"0.1.0\"\nedition = \"0.5\"\n\n[[bin]]\nname = \"lbl_app\"\npath = \"src/main.slime\"\n",
+    )
+    .expect("bump manifest");
+    let run = Command::new(slime_bin())
+        .args(["run", root.to_str().expect("root utf8"), "--backend", "vm", "--no-record"])
+        .output()
+        .expect("run loop label");
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pkg_fix_reports_mir_no_alloc_error_when_linked_entry_runs() {
+    let root = temp_dir("linked_mir");
+    fs::create_dir_all(root.join("dep/src")).expect("mkdir dep");
+    fs::create_dir_all(root.join("app/src")).expect("mkdir app");
+    fs::write(
+        root.join("dep/slime.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"0.5\"\n\n[lib]\npath = \"src/lib.slime\"\n",
+    )
+    .expect("write dep manifest");
+    fs::write(root.join("dep/src/lib.slime"), "pub fn val() -> i32 { 7 }\n").expect("write dep lib");
+    fs::write(
+        root.join("app/slime.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"0.5\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n\n[lib]\npath = \"src/lib.slime\"\n",
+    )
+    .expect("write app manifest");
+    fs::write(
+        root.join("app/src/lib.slime"),
+        "use dep.{val}\n@no_alloc pub fn bad() -> Vec<i32> {\n    let mut v: Vec<i32> = Vec.new()\n    v.push(val())\n    v\n}\n",
+    )
+    .expect("write app lib");
+
+    let fix = Command::new(slime_bin())
+        .args(["fix", root.join("app").to_str().expect("app utf8"), "--plan", "--json"])
+        .output()
+        .expect("fix plan app");
+    let stdout = String::from_utf8_lossy(&fix.stdout);
+    assert!(
+        !fix.status.success() && !stdout.contains("\"errors_before\":0"),
+        "linked MIR error was hidden (exit {:?}):\nstdout: {stdout}\nstderr: {}",
+        fix.status.code(),
+        String::from_utf8_lossy(&fix.stderr)
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn v04_to_v05_propagates_console_across_submodules() {
+    let root = temp_dir("submod_console");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    let manifest = root.join("slime.toml");
+    fs::write(
+        &manifest,
+        "[package]\nname = \"con_pkg\"\nversion = \"0.1.0\"\nedition = \"0.4\"\n\n[lib]\npath = \"src/lib.slime\"\n",
+    )
+    .expect("write manifest");
+    fs::write(
+        root.join("src/lib.slime"),
+        "pub mod helper\npub fn run_all() { helper.say() }\n",
+    )
+    .expect("write lib");
+    fs::write(
+        root.join("src/helper.slime"),
+        "pub fn say() { println(\"hello\") }\n",
+    )
+    .expect("write helper");
+
+    let fix = Command::new(slime_bin())
+        .args(["fix", root.to_str().expect("root utf8"), "--edition", "0.5"])
+        .output()
+        .expect("fix con_pkg");
+    assert!(
+        fix.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fix.stdout),
+        String::from_utf8_lossy(&fix.stderr)
+    );
+    let lib_after = fs::read_to_string(root.join("src/lib.slime")).expect("read lib");
+    let helper_after = fs::read_to_string(root.join("src/helper.slime")).expect("read helper");
+    assert!(lib_after.contains("uses { Console }"), "lib missing Console:\n{lib_after}");
+    assert!(helper_after.contains("uses { Console }"), "helper missing Console:\n{helper_after}");
+
+    fs::write(
+        &manifest,
+        "[package]\nname = \"con_pkg\"\nversion = \"0.1.0\"\nedition = \"0.5\"\n\n[lib]\npath = \"src/lib.slime\"\n",
+    )
+    .expect("bump manifest");
+    let check = Command::new(slime_bin())
+        .args(["check", root.to_str().expect("root utf8")])
+        .output()
+        .expect("check bumped con_pkg");
+    assert!(
+        check.status.success(),
+        "0.5 check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn v04_double_and_triple_brace_emit_structured_json_warnings() {
+    let root = temp_dir("brace_warn");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    fs::write(
+        root.join("slime.toml"),
+        "[package]\nname = \"warn_pkg\"\nversion = \"0.1.0\"\nedition = \"0.4\"\n\n[lib]\npath = \"src/lib.slime\"\n",
+    )
+    .expect("write manifest");
+    let f = root.join("src/lib.slime");
+    fs::write(&f, "pub fn mix(x: i32) -> str { let _ = x\n \"{{{x}\" }\n").expect("write lib");
+
+    let plan = Command::new(slime_bin())
+        .args(["fix", f.to_str().expect("f utf8"), "--plan", "--edition", "0.5", "--json"])
+        .output()
+        .expect("plan mix");
+    assert!(plan.status.success(), "stderr: {}", String::from_utf8_lossy(&plan.stderr));
+    let stdout = String::from_utf8_lossy(&plan.stdout);
+    assert!(
+        stdout.contains("\"warnings\":[") && stdout.contains("odd brace run"),
+        "expected structured JSON warning for odd brace run, got:\n{stdout}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn v05_to_v04_pkg_downgrade_is_atomic_and_ignores_unicode_escape() {
+    let root = temp_dir("atomic_down");
+    fs::create_dir_all(root.join("pkg/src")).expect("mkdir pkg");
+    fs::create_dir_all(root.join("uesc/src")).expect("mkdir uesc");
+    fs::write(
+        root.join("pkg/slime.toml"),
+        "[package]\nname = \"atomic_pkg\"\nversion = \"0.1.0\"\nedition = \"0.5\"\n\n[lib]\npath = \"src/lib.slime\"\n",
+    )
+    .expect("write pkg manifest");
+    let a_orig = "pub fn a() -> i32 {\n    let x = 1\n    x = 2\n    x\n}\n";
+    let b_orig = "pub fn b(n: i32) -> String { \"n={n}\" }\n";
+    fs::write(root.join("pkg/src/lib.slime"), "pub mod a\npub mod b\n").expect("write lib");
+    fs::write(root.join("pkg/src/a.slime"), a_orig).expect("write a");
+    fs::write(root.join("pkg/src/b.slime"), b_orig).expect("write b");
+
+    let down_pkg = Command::new(slime_bin())
+        .args(["fix", root.join("pkg").to_str().expect("pkg utf8"), "--edition", "0.4"])
+        .output()
+        .expect("downgrade pkg");
+    assert!(!down_pkg.status.success(), "expected pkg downgrade refusal");
+    assert_eq!(
+        fs::read_to_string(root.join("pkg/src/a.slime")).expect("read a"),
+        a_orig,
+        "a.slime was mutated before b.slime was refused"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("pkg/src/b.slime")).expect("read b"),
+        b_orig
+    );
+
+    fs::write(
+        root.join("uesc/slime.toml"),
+        "[package]\nname = \"uesc_pkg\"\nversion = \"0.1.0\"\nedition = \"0.5\"\n\n[lib]\npath = \"src/lib.slime\"\n",
+    )
+    .expect("write uesc manifest");
+    let uesc_file = root.join("uesc/src/lib.slime");
+    fs::write(&uesc_file, "pub fn brace() -> str { \"\\u{7b}\" }\n").expect("write uesc");
+    let down_uesc = Command::new(slime_bin())
+        .args(["fix", uesc_file.to_str().expect("uesc utf8"), "--edition", "0.4", "--plan"])
+        .output()
+        .expect("downgrade uesc");
+    let stderr = String::from_utf8_lossy(&down_uesc.stderr);
+    assert!(
+        !stderr.contains("string interpolation"),
+        "unicode escape `\\u{{7b}}` falsely reported as interpolation:\n{stderr}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}

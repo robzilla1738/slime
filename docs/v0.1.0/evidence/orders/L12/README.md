@@ -3,7 +3,7 @@
 - **Order:** `L12` (stage 3, reserve `spec`; unblocks `P06`, `P10`, `Q07`, `P03`, `Q02`, `Q05`, `Z03`, `Y11`)
 - **Branch:** `v0.1.0/work/L12-freeze-the-language-users-actually-learn`
 - **Base commit:** `8a1a7627617b088f42d16481465bca5bd284e21f` (`origin/v0.1.0/integration` at branch start; integration is currently frozen at `aefd1c005f5229a96f7e0a4e490e9ee014c87a7c` — PR held unmerged)
-- **Verification host:** E2B `slime-linux-x64-v2` (`ieirh0s8tx6yuna92fi7u`, auto-killed, zero Mac Cargo builds, zero `boat` calls)
+- **Verification host:** E2B `slime-linux-x64-v2` (`iaoh1jvuwxnv7mle6qa6z`, auto-killed, zero Mac Cargo builds, zero `boat` calls; R1 was `ieirh0s8tx6yuna92fi7u`)
   - OS: `Linux e2b.local 6.1.190+ #1 SMP PREEMPT_DYNAMIC Mon Nov 16 07:57:19 UTC 2026 x86_64 GNU/Linux`
   - Toolchain: `rustc 1.101.0 (4fe83d837 2026-12-22)`, `cargo 1.101.0 (6b5fa4792 2026-12-16)`, `Python 3.12.3`
 - **PR #186 coordination:** Zero overlap with PR #186 (`conformance/`, `apps/apex_vela/shade/src/lib.slime`, `apps/apex_vela/web/bundle.mjs`, `bench/v03/w8/public-pin.json`, `crates/slime-db/src/hash.rs`, `crates/slime-hir/src/attrs.rs`, `crates/slime-lower/src/gpu/entry.rs`). New reference chapters live under `docs/spec/reference/08..11.md` until PR #186 merges.
@@ -15,7 +15,10 @@
    - Fixed stale hand-typed prose across `docs/spec/00..05.md` and `skills/slime/SKILL.md` (`0.0.6`/`0.0.8` → `0.0.10`, `34` → `36` keywords, `22` → `56` stdlib modules, `24` → `38` packages, `11-tool` → `16` MCP tools) and added inline `<!-- BEGIN GENERATED: ... -->` blocks.
    - Emits 7 byte-exact generated files under `docs/spec/generated/`: `facts.json`, `diagnostics.md`, `targets.md`, `cli-and-mcp.md`, `stdlib-and-packages.md`, `trap-codes-and-abi.md`, `rule-index.md`.
    - Strips C comment delimiters (`/* ... */`) from `@slime-obligation(...)` entries in `facts.json` and `trap-codes-and-abi.md`.
-   - Validates `docs/spec/rules.toml` (32 numbered rules `SL-OVR-001`..`SL-FES-001` covering all 99 `docs/spec/00..07.md` headings + `08..11`, valid anchors, Core Slime IDs, conformance row IDs, diagnostic codes, and existing test file paths).
+   - Validates `docs/spec/rules.toml` (**47 numbered rules** covering all `docs/spec/00..07.md` and `docs/spec/reference/08..11.md` headings, strict anchor resolution with zero bypass, every `SL-[A-Z]{3}-\d{3}` citation across non-generated spec docs, Core Slime IDs, conformance row IDs, diagnostic codes, and strictly test/proof file paths — zero non-test files like `CORE-SLIME.md`, `token.rs`, `types.rs`, or `conformance/verify.py`).
+   - Enforces exact numeric `TrapCode` parity across `slime-mir` and `slime-interop` (`0..=17`, fails closed on drop/mismatch) and parses CLI `--target` modes from `BuildTarget` match arms (checked against help text).
+   - Derives target lifecycle rows in `generated/targets.md` from tier + `.github/workflows/*.yml` presence only (`ci-workflow` / `unverified-static`; never claims `"CI-verified"` or `"hosted-CI"` from static source).
+   - Replaces the duplicated keyword table in `docs/spec/01-grammar-and-types.md` with `<!-- BEGIN GENERATED: spec_keywords -->` and fixes `§1.6` → `§1.5`.
    - Wired `python3 tools/spec_facts.py --check` and `python3 -B -m unittest tools/tests/test_spec_facts.py` into `tools/ci.sh`.
 
 2. **Reference chapters (`docs/spec/reference/08..11.md`)**
@@ -26,29 +29,33 @@
 
 3. **Doc code-block runner (`tools/check_docs_codeblocks.sh`)**
    - Extended to scan `docs/spec/reference/*.md` and `docs/spec/generated/*.md`.
-   - Added `slime,pkg` multi-file package block verification (`// === file: <rel> ===` markers verified via `slime check`).
+   - Added `slime,pkg` multi-file package block verification (`// === file: <rel> ===` markers verified via `slime check`, plus `slime test --backend vm --json` when `test "` is present and `slime run --backend vm --no-record` when `[[bin]]` is present).
 
 4. **Diagnostic catalog completeness (coordinator `#1648` ask)**
    - `crates/slime-diagnostics/src/diagnostic.rs:509`: replaced prefix literal `c.starts_with("E_GPU")` (matched as a bogus emitted code) with `c.starts_with('E') && c.split('_').nth(1) == Some("GPU")`.
-   - `crates/slime-diagnostics/src/explain.rs`: added all 91 genuinely emitted diagnostic codes missing from `ERROR_CATALOG` (`162` → `253`, 0 duplicates, 0 missing). `explain::tests::catalog_covers_all_compiler_error_codes_and_examples_compile` now passes.
+   - `crates/slime-diagnostics/src/explain.rs`: added all 91 genuinely emitted diagnostic codes missing from `ERROR_CATALOG` (`162` → `253`, 0 duplicates, 0 missing), and promoted `E0335..E0338`, `E_ALLOC_IN_REAL_TIME`, `E_BLOCKING_IN_REAL_TIME`, and `E_BLOCKING_IN_MAY_PARK` from `ExampleKind::Internal` to `ExampleKind::Source` with compiling `fixed` examples. `explain::tests::catalog_covers_all_compiler_error_codes_and_examples_compile` now passes.
 
 5. **Edition migration & compiler root-cause bug fixes**
    - `crates/slime-diagnostics/src/fix.rs`:
-     - Fixed `synthesize_edition_05_brace_edits` char-literal scanning so `\u{7b}` / `\x7b` consume the closing `'` without desyncing.
+     - Fixed `synthesize_edition_05_brace_edits` char-literal scanning so `\u{7b}` / `\x7b` consume the closing `'` without desyncing, and mirrored `lexer.rs:784-800` so loop labels (`'outer:`) are skipped without swallowing subsequent string literals. Added unit test `loop_label_before_string_still_escapes_edition_05_braces`.
      - Guarded `unresolved_ident` pure-case `typo_suggestion` so it is only marked safe when `src[repl_span] == name` (prevents overwriting compound spans like `Stance { ... }` with `stance`). Added unit test `unresolved_ident_never_auto_replaces_compound_span`.
+   - `crates/slime-check/src/{console_rewrite.rs,lib.rs}` + `crates/slime-pkg/src/compile/linked.rs` + `crates/slime-pkg/src/lib.rs` + `crates/slime-db/src/workspace.rs`:
+     - Exposed `slime_check::console_reaching_fns` (reusing `ConsoleScan` rather than altering `infer_private_uses`'s `0.4` behavior) and added `check_linked_entry_with_mir` / `SlimeDb::linked_entry_with_mir` so batch tools like `slime fix` run unresolved-import checks, MIR lowering/verification (`E_ALLOC_IN_NO_ALLOC`, etc.), and cross-file transitive `Console` collection across submodules and path dependencies while leaving LSP's `check_linked_entry` fast.
    - `crates/slime-mir/src/passes/verify/{mod,statement,terminator}.rs`:
      - Added `caller_satisfies_cap` / `caller_satisfies_caps` exempting `Console` on top-level `main` to match `slime-check` (`effects/mod.rs:412`, `cleanup/mod.rs:579`, `effects/suspension.rs:167`). Previously calling `pub fn say() uses { Console }` from `pub fn main()` failed MIR verification with `E_MISSING_CAPABILITY`.
    - `crates/slime-cli/src/fix.rs`:
-     - Added `v05_to_v04_ambiguity_reason` refusing `--edition 0.4` downgrades when Edition `0.5` strings contain `{...}` interpolation or `{{`/`}}` escapes.
-     - Added `v04_has_double_brace_literal` warning when upgrading `0.4` strings containing literal `{{`/`}}` (kept untouched for idempotency per existing tests).
+     - Refactored `fix_path_checked` into 3 strict phases (pre-validate all files before any rewrite, plan all rewrites in memory, verify disk equality for all changed files before writing any file), making `0.5`→`0.4` package downgrade refusal **atomic**.
+     - Rewrote `v05_to_v04_ambiguity_reason` on a raw source scanner (`for_each_ordinary_string_raw` / `skip_raw_escape`) that skips comments, raw strings, loop labels, char literals, and `\` escapes (`\u{...}`/`\xHH`) so `\u{7b}` is never misreported as string interpolation.
+     - Replaced `v04_has_double_brace_literal` with `v04_brace_migration_warnings` distinguishing odd brace runs (`{{{`/`}}}`) from even runs (`{{`/`}}`), printing to stderr and emitting structured `"warnings":[...]` in `--json` output (omitted when empty to preserve `golden/commands/fix/json.txt`).
+     - Propagated transitive cross-file `Console` requirements from `db.linked_entry_with_mir` via `add_console_uses_for_spans` on original file offsets before brace edits shift byte spans.
      - Added `Edition::V05` parse verification when `migrate_braces` is true on package entries.
-     - Fixed `check_pkg_file` to call `db.linked_entry(rep.file)` (matching `commands/query/mod.rs:121` and `context.rs:653`) and discard suggestions on foreign files; previously file-local `db.diagnostics(rep.file)` reported `226..1141` bogus unresolved-symbol errors on multi-package apps (`apps/apex_vela/{game,hud,kit,race,view}`), triggering Phase 2 case-folding rewrites that corrupted `NONE`→`None`, `RUN`→`Run`, `LENGTH`→`length`, `C`→`c`, `clock`→`Clock`, and `Stance { ... }`→`stance`.
+     - Fixed `check_pkg_file` to call `db.linked_entry_with_mir(rep.file)` (matching `commands/query/mod.rs:121` and `context.rs:653`) and discard suggestions on foreign files; previously file-local `db.diagnostics(rep.file)` reported `226..1141` bogus unresolved-symbol errors on multi-package apps (`apps/apex_vela/{game,hud,kit,race,view}`), triggering Phase 2 case-folding rewrites that corrupted `NONE`→`None`, `RUN`→`Run`, `LENGTH`→`length`, `C`→`c`, `clock`→`Clock`, and `Stance { ... }`→`stance`.
      - Fixed package submodule handling (`packages/dispatch_live/src/wire.slime`): verify edition migrations with `parse_with_edition(..., target_ed)` and disable Phase 2 standalone autofixes lacking sibling declarations.
    - `crates/slime-db/src/workspace.rs:268,446`:
      - Replaced default 2 MiB `scope.spawn` worker stacks with explicit 16 MiB `std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn_scoped(scope, ...)`. Previously `apps/dispatch/live/server` deterministically aborted with `fatal runtime error: stack overflow, aborting` (`rc=-6`) during `SlimeDb::load_package` (bisected: `<= 30` `else if` branches OK, `>= 40` aborted on multi-core worker thread even with `ulimit -s unlimited`).
-   - `crates/slime-cli/tests/l12_edition_migration.rs`: 6 new integration tests covering mixed `0.4`/`"2026"`/`0.5` workspace linking, compiler-version independence, previewable/idempotent migration with `\u{7b}` + `Console` + VM stdout parity, downgrade refusal + double-brace warning, submodule JSON brace escaping + cross-package constant preservation, and 72-branch `else if` chain with path dependency exercising parallel `SlimeDb` workers.
+   - `crates/slime-cli/tests/l12_edition_migration.rs`: **11 integration tests** (6 from R1 + 5 R2 regression tests covering loop-label brace escaping, linked-entry `@no_alloc` MIR error visibility, cross-submodule `Console` propagation, odd-brace JSON `warnings`, atomic `0.5`→`0.4` package downgrade refusal, and raw `\u{7b}` downgrade scanning).
 
-## Verification Commands & Results (`l12-final4`, `E2B_EXIT=0` except noted pre-existing `db_suite` item)
+## Verification Commands & Results (`l12-r2-verify4`, `iaoh1jvuwxnv7mle6qa6z`, all checks pass except noted pre-existing `db_suite` item)
 
 ```bash
 python3 tools/spec_facts.py --check
@@ -61,7 +68,7 @@ cargo test --locked -p slime-cli --bin slime explain
 cargo test --locked -p slime-cli --bin slime fix
 cargo test --locked -p slime-cli --test l12_edition_migration --test fix_cli --test l06_providers_proof --test r06_http_imports --test cli_registry_contract
 SLIME_BIN="$PWD/target/debug/slime" SLIME_BIN_PREBUILT=1 bash tools/check_docs_codeblocks.sh
-cargo clippy --locked -p slime-diagnostics -p slime-mir -p slime-db -p slime-cli --no-deps --all-targets -- -D warnings
+cargo clippy --locked -p slime-diagnostics -p slime-mir -p slime-check -p slime-db -p slime-pkg -p slime-cli --no-deps --all-targets -- -D warnings
 for f in examples/*.slime; do "$PWD/target/debug/slime" check "$f"; done
 python3 -B -m unittest formal/semantics/tests/test_features.py
 ```
@@ -69,17 +76,17 @@ python3 -B -m unittest formal/semantics/tests/test_features.py
 | Check | Expected | Observed | Verdict |
 | :--- | :--- | :--- | :--- |
 | `python3 tools/spec_facts.py --check` | 0 contradictions, byte-exact generated files | `OK: spec facts verified (compiler=0.0.10, keywords=36, stdlib=56, packages=38, cli=41, mcp=16, targets=29, diagnostics=253)` | PASS |
-| `tools/tests/test_spec_facts.py` | 6/6 (incl. 4 negative controls) | `Ran 6 tests in 1.716s — OK` | PASS |
-| `slime-diagnostics` (`lib` + `t06_proof` + `t06_review_diagnostics_adversarial`) | All pass | `18 + 9 + 7 = 34/34 passed, 0 failed` | PASS |
+| `tools/tests/test_spec_facts.py` | 9/9 (incl. R2 negative controls) | `Ran 9 tests in 2.059s — OK` | PASS |
+| `slime-diagnostics` (`lib` + `t06_proof` + `t06_review_diagnostics_adversarial`) | All pass | `19 + 9 + 7 = 35/35 passed, 0 failed` | PASS |
 | `slime-mir --lib` | All pass | `23/23 passed, 0 failed` | PASS |
 | `slime-db --test db_suite` | No L12 regressions | `38/39 passed` (`1` pre-existing unrelated failure: `editing_a_transitive_gpu_helper_invalidates_cached_shader_checks`, `E_GPU_DATA_RACE` on `out[0u32] = helper(3u32)`) | PASS (pre-existing noted) |
-| `slime-cli --bin slime explain` | 4/4 (incl. catalog completeness) | `4/4 passed` (fixed 91 missing codes) | PASS |
+| `slime-cli --bin slime explain` | 4/4 (incl. 7 newly promoted `ExampleKind::Source`) | `4/4 passed` (`E0335..E0338`, `E_ALLOC_IN_REAL_TIME`, `E_BLOCKING_IN_REAL_TIME`, `E_BLOCKING_IN_MAY_PARK` verified) | PASS |
 | `slime-cli --bin slime fix` | 4/4 (incl. 300-program corpus) | `4/4 passed` | PASS |
-| `slime-cli` (`cli_registry_contract`, `fix_cli`, `l06_providers_proof`, `l12_edition_migration`, `r06_http_imports`) | All pass | `3/3`, `4/4`, `4/4`, `6/6`, `16/16` (`33/33 passed`) | PASS |
-| `tools/check_docs_codeblocks.sh` | All doc blocks pass or marked `compile_fail` | `OK: verified 99 slime code blocks (check=11, run=48, pkg=1, compile_fail=39, ignore=0, legacy_spec_fragments=0)` | PASS |
-| `cargo clippy -p slime-diagnostics -p slime-mir -p slime-db -p slime-cli --no-deps --all-targets -- -D warnings` | 0 warnings / 0 errors | `Finished dev profile in 30.09s` (0 warnings, 0 errors) | PASS |
+| `slime-cli` (`cli_registry_contract`, `fix_cli`, `l06_providers_proof`, `l12_edition_migration`, `r06_http_imports`) | All pass | `3/3`, `4/4`, `4/4`, `11/11`, `16/16` (`38/38 passed`) | PASS |
+| `tools/check_docs_codeblocks.sh` | All doc blocks pass (`pkg` also runs VM) | `OK: verified 99 slime code blocks (check=11, run=48, pkg=1, compile_fail=39, ignore=0, legacy_spec_fragments=0)` | PASS |
+| `cargo clippy -p slime-diagnostics -p slime-mir -p slime-check -p slime-db -p slime-pkg -p slime-cli --no-deps --all-targets -- -D warnings` | 0 warnings / 0 errors | `Finished dev profile in 29.63s` (0 warnings, 0 errors) | PASS |
 | `examples/*.slime` check | 8/8 | `EXAMPLES: ok=8 fail=0` | PASS |
-| `formal/semantics/tests/test_features.py` | 6/6 | `Ran 6 tests in 0.043s — OK` | PASS |
+| `formal/semantics/tests/test_features.py` | 6/6 | `Ran 6 tests in 0.058s — OK` | PASS |
 
 ### Failing & Passing Controls
 
@@ -108,7 +115,7 @@ Every `[package]` manifest under `packages/` and `apps/` (excluding nested `test
   - `v05_check_pass`: **77 / 77**
   - `base_pass_and_v05_pass`: **77 / 77** (`base_pass_and_v05_fail: 0`)
   - `idempotent_pass`: **77 / 77** (`non_idempotent: []`, `regressions: []`, `base_failures: []`)
-  - `warned` (explicit literal `{{`/`}}` warning): `packages/web/slime.toml`
+  - `warned` & `warned_json` (stderr + structured JSON `warnings` array): `packages/web/slime.toml` (`packages/web/src/openapi.slime` contains an odd brace run `{{{`/`}}}` under edition `0.4`).
 - **Pass B (all 77 manifests migrated together in one combined tree):**
   - `total`: **77**, `pass`: **77 / 77**, `failures`: **`[]`**
 
@@ -133,7 +140,7 @@ Every `[package]` manifest under `packages/` and `apps/` (excluding nested `test
 | :--- | :--- | :--- |
 | `A01` Correctness | Directly applicable (catalog accuracy, compiler defects found & fixed) | Fixed 91 missing `explain` codes, `main` `Console` MIR check, `fix.rs` linked-entry/submodule corruption, `typo_suggestion` compound-span safety, and 2 MiB `slime-db` worker stack overflow. `db_suite` has 1 pre-existing unrelated `E_GPU_DATA_RACE` test failure. |
 | `A02` Ownership | Referenced in normative spec (`02-memory-and-tables.md`, `rules.toml` `SL-MEM-*`, `09-abi-and-stability.md` safety-auditor map) | Spec rules mapped to tests and Lean proof; full 1,167/100k campaign out of `L12` scope. |
-| `A03` Language conformance | Directly unblocks `Y11` (numbered rules tied to conformance rows & Core Slime) | `rules.toml` covers 32 rules across all `00..07` headings + `08..11` referencing `conformance/table.toml` (`1,048` rows) and Core Slime `R1..R11`. Full 100k/10k campaign out of `L12` scope. |
+| `A03` Language conformance | Directly unblocks `Y11` (numbered rules tied to conformance rows & Core Slime) | `rules.toml` covers **47** rules across all `00..07` and `reference/08..11` headings referencing `conformance/table.toml` (`1,048` rows) and Core Slime `R1..R11`. Full 100k/10k campaign out of `L12` scope. |
 | `A04` Everyday use | Directly applicable (`examples/*.slime`, doc blocks, `77/77` edition migration) | `8/8` `examples/*.slime`, `99/99` doc code blocks, `77/77` isolated & combined `0.4`/`"2026"`→`0.5` checks pass. Sealed 40/40 everyday task suite remains owned by `A04`. |
 | `A14` Real-time audio | Referenced normatively (`08-concurrency-model.md`, `09-abi-and-stability.md`) | Rules documented (`@real_time`, `@no_alloc`, `E_PARK_IN_REAL_TIME`, `E_ALLOC_IN_REAL_TIME`); 1M-block audio benchmark out of `L12` scope. |
 | `A17` Compiler feedback | Touches `slime-db` worker stack size only (zero perf baseline changes) | No algorithm or cache changes; `tools/ci_perf_baseline.json` untouched. F100 timing campaign out of `L12` scope. |
@@ -148,7 +155,9 @@ Every `[package]` manifest under `packages/` and `apps/` (excluding nested `test
   - `rewrite_console_uses` walks `ItemKind::Fn` and `ItemKind::Impl` items only (`pub fn` inside inline `mod { ... }` or `@when(...)` is not auto-rewritten).
   - `collect_slime_dir` walks `src/` when `src/` exists, omitting standalone `tests/*.slime` outside `src/` unless invoked directly.
   - `0.4` literal `{{`/`}}` strings (e.g., `packages/web/slime.toml`) are warned and left untouched for idempotency because doubling them breaks idempotency; reviewers must confirm runtime tests/recordings before bumping `slime.toml`.
-- **Untouched minor findings:**
+- **Pre-existing lexer/checker findings (disclosed honestly):**
+  - `crates/slime-syntax/src/lexer.rs:622-625` (`scan_string`) decodes `\u{7b}` directly into `{` before Edition `0.5` interpolation parsing, so compiling `"\u{7b}"` under `edition = "0.5"` fails with an unterminated format string error (while `slime fix --edition 0.4` scans raw escapes and avoids misreporting it as interpolation).
+  - `crates/slime-check/src/effects/inference.rs:211-235` (`infer_private_uses`) omits `BuiltinSym::FnPrint | FnPrintln | FnDbg`; `slime fix` reuses `slime_check::console_reaching_fns` instead of modifying `0.4` capability inference semantics.
   - `crates/slime-lsp/src/server.rs:506,734` uses `unwrap_or_default()` (`Edition::V04`) for loose files rather than `Manifest::source_edition` (`Edition::V05`).
   - `slime-db/tests/db_suite.rs` `editing_a_transitive_gpu_helper_invalidates_cached_shader_checks` fails pre-existing on `E_GPU_DATA_RACE` (`out[0u32] = helper(3u32)`).
   - Runtime test execution of every migrated repo app's full test suite/recordings (beyond `check` across all 77 manifests, `examples/*.slime`, and VM execution in `l12_edition_migration.rs`) remains follow-up for `Q05`/`Y11`/full CI; note `packages/web` warned on literal `{{`/`}}`.

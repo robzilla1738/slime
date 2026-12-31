@@ -125,16 +125,31 @@ def _extract_trap_codes(root: Path) -> list[dict[str, Any]]:
     m = re.search(r"pub enum TrapCode \{(.*?)\}", mir_types, re.S)
     if not m:
         raise ValueError("could not locate TrapCode in crates/slime-mir/src/types.rs")
-    mir_rows = [(int(num), name) for name, num in re.findall(r"\b([A-Za-z0-9_]+)\s*=\s*(\d+)", m.group(1))]
+    mir_rows = sorted(
+        (int(num), name)
+        for name, num in re.findall(r"\b([A-Za-z0-9_]+)\s*=\s*(\d+)", m.group(1))
+    )
     abi_rs = (root / "crates/slime-interop/src/abi.rs").read_text(encoding="utf-8")
     am = re.search(r"pub enum TrapCode \{(.*?)\}", abi_rs, re.S)
+    if not am:
+        raise ValueError("could not locate TrapCode in crates/slime-interop/src/abi.rs")
     abi_by_num: dict[int, tuple[str, str]] = {}
-    if am:
-        for doc, name, num in re.findall(r"(?:///([^\n]*)\n\s*)?([A-Za-z0-9_]+)\s*=\s*(\d+)", am.group(1)):
-            abi_by_num[int(num)] = (name, doc.strip())
-    rows = [{"code": 0, "mir_name": "Ok", "abi_name": abi_by_num.get(0, ("Ok", "Normal exit (no trap)."))[0], "meaning": abi_by_num.get(0, ("Ok", "Normal exit (no trap)."))[1]}]
-    for num, mir_name in sorted(mir_rows):
-        abi_name, doc = abi_by_num.get(num, (mir_name, ""))
+    for doc, name, num in re.findall(
+        r"(?:///([^\n]*)\n\s*)?([A-Za-z0-9_]+)\s*=\s*(\d+)", am.group(1)
+    ):
+        abi_by_num[int(num)] = (name, doc.strip())
+    if 0 not in abi_by_num:
+        raise ValueError("slime-interop::TrapCode missing code 0 (Ok)")
+    abi_nonzero_nums = sorted(num for num in abi_by_num if num != 0)
+    mir_nums = [num for num, _ in mir_rows]
+    if mir_nums != abi_nonzero_nums:
+        raise ValueError(
+            f"TrapCode numeric mismatch between slime-mir ({mir_nums}) and slime-interop ({abi_nonzero_nums})"
+        )
+    ok_name, ok_doc = abi_by_num[0]
+    rows = [{"code": 0, "mir_name": ok_name, "abi_name": ok_name, "meaning": ok_doc}]
+    for num, mir_name in mir_rows:
+        abi_name, doc = abi_by_num[num]
         rows.append({"code": num, "mir_name": mir_name, "abi_name": abi_name, "meaning": doc})
     return rows
 
@@ -266,10 +281,50 @@ def _extract_targets(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
 
 def _extract_cartridge_targets(root: Path) -> list[str]:
     build_rs = (root / "crates/slime-cli/src/commands/build/mod.rs").read_text(encoding="utf-8")
-    m = re.search(r'flags: &\[r##"--target"##\].*?help: r##"Target ([^"]+)"##', build_rs, re.S)
-    if not m:
+    match_m = re.search(r"target\s*=\s*match\s+t\.as_str\(\)\s*\{(.*?)\n\s*\};", build_rs, re.S)
+    if not match_m:
+        raise ValueError("could not locate `--target` match block in crates/slime-cli/src/commands/build/mod.rs")
+    parsed_targets: list[str] = []
+    for pat, _variant in re.findall(r'((?:"[^"]+"\s*(?:\|\s*"[^"]+"\s*)*))=>\s*BuildTarget::(\w+)', match_m.group(1)):
+        first = re.search(r'"([^"]+)"', pat)
+        if first:
+            parsed_targets.append(first.group(1))
+    if not parsed_targets:
+        raise ValueError("no BuildTarget arms parsed in crates/slime-cli/src/commands/build/mod.rs")
+    help_m = re.search(r'flags: &\[r##"--target"##\].*?help: r##"Target ([^"]+)"##', build_rs, re.S)
+    if not help_m:
         raise ValueError("could not locate --target option help in crates/slime-cli/src/commands/build/mod.rs")
-    return [t.strip() for t in m.group(1).split("|") if t.strip()]
+    help_targets = [t.strip() for t in help_m.group(1).split("|") if t.strip()]
+    if parsed_targets != help_targets:
+        raise ValueError(
+            f"`--target` parser arms {parsed_targets} disagree with help text {help_targets}"
+        )
+    return parsed_targets
+
+
+def _extract_workflow_targets(root: Path) -> dict[str, list[str]]:
+    """Derive which target ids / OS jobs appear in `.github/workflows/*.yml` (presence only, never run status)."""
+    wf_dir = root / ".github/workflows"
+    if not wf_dir.is_dir():
+        return {}
+    found: dict[str, set[str]] = {}
+    needles = (
+        "linux-x86_64-gnu",
+        "linux-arm64-gnu",
+        "macos-arm64",
+        "macos-x86_64",
+        "windows-x86_64-msvc",
+        "wasm32-unknown-unknown",
+        "ubuntu-24.04",
+        "windows-latest",
+        "macos-latest",
+    )
+    for wf in sorted(wf_dir.glob("*.yml")):
+        text = wf.read_text(encoding="utf-8")
+        for needle in needles:
+            if needle in text:
+                found.setdefault(needle, set()).add(wf.name)
+    return {k: sorted(v) for k, v in sorted(found.items())}
 
 
 def _extract_diagnostics(root: Path) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
@@ -388,9 +443,10 @@ def _extract_conformance_summary(root: Path) -> dict[str, Any]:
 
 
 def _extract_spec_headings(root: Path) -> dict[str, str]:
-    """Mirror conformance/verify.py:spec_rules for docs/spec/*.md."""
+    """Extract heading anchors for `docs/spec/*.md` and `docs/spec/reference/*.md`."""
     rules: dict[str, str] = {}
-    for path in sorted((root / "docs/spec").glob("*.md")):
+    paths = sorted((root / "docs/spec").glob("*.md")) + sorted((root / "docs/spec/reference").glob("*.md"))
+    for path in paths:
         stem = path.name[:2]
         seen: dict[str, int] = {}
         fence = False
@@ -427,6 +483,7 @@ def collect_facts(root: Path = ROOT) -> dict[str, Any]:
     commands, mcp_tools = _extract_cli_and_mcp(root)
     targets, syntax_target_ids = _extract_targets(root)
     cartridge_targets = _extract_cartridge_targets(root)
+    workflow_targets = _extract_workflow_targets(root)
     diagnostics, topics = _extract_diagnostics(root)
     abi = _extract_abi_and_obligations(root)
     core_slime_rules = _extract_core_slime_rules(root)
@@ -445,6 +502,7 @@ def collect_facts(root: Path = ROOT) -> dict[str, Any]:
         "targets": targets,
         "syntax_target_ids": syntax_target_ids,
         "cartridge_targets": cartridge_targets,
+        "workflow_targets": workflow_targets,
         "diagnostics": diagnostics,
         "topics": topics,
         "abi": abi,
@@ -499,16 +557,25 @@ def _render_diagnostics_md(facts: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _target_lifecycle(tier: str, os_name: str, tid: str) -> tuple[str, str, str, str, str, str, str]:
-    """Explicit parse/check/emit/link/run/debug/qualify status grounded in tier & host."""
-    if tid in ("linux-x86_64-gnu", "macos-arm64"):
-        return ("yes", "yes", "yes", "yes", "CI-verified", "yes", "primary-CI")
+def _target_lifecycle(
+    tier: str,
+    tid: str,
+    workflow_targets: dict[str, list[str]],
+) -> tuple[str, str, str, str, str, str, str]:
+    """Derive parse/check/emit/link/run/debug/qualify status from tier and `.github/workflows/*.yml` presence only."""
+    has_wf = tid in workflow_targets
+    if tid == "linux-x86_64-gnu":
+        wf = "ubuntu-24.04" in workflow_targets
+        return ("yes", "yes", "yes", "workflow" if wf else "declared", "unverified-static", "symbols", "ci-workflow" if wf else "declared")
+    if tid == "macos-arm64":
+        return ("yes", "yes", "yes", "workflow" if has_wf else "declared", "unverified-static", "symbols", "ci-workflow" if has_wf else "declared")
     if tid == "windows-x86_64-msvc":
-        return ("yes", "yes", "yes", "yes", "CI-verified", "yes", "hosted-CI")
+        return ("yes", "yes", "yes", "workflow" if has_wf else "declared", "unverified-static", "symbols", "ci-workflow" if has_wf else "declared")
     if tid in ("macos-x86_64", "linux-arm64-gnu"):
-        return ("yes", "yes", "yes", "CI-cross", "partial", "partial", "open-hardware")
+        return ("yes", "yes", "yes", "cross-workflow" if has_wf else "cross-declared", "unverified-static", "partial", "open-hardware")
     if tid == "wasm32-browser":
-        return ("yes", "yes", "yes", "yes", "Node-verified", "wasm-sym", "open-safari")
+        wf = "wasm32-unknown-unknown" in workflow_targets
+        return ("yes", "yes", "yes", "workflow" if wf else "declared", "unverified-static", "wasm-sym", "open-safari")
     if tier == "Tier1":
         return ("yes", "yes", "yes", "host-sdk", "unqualified", "partial", "blocked-machine")
     if tier == "Tier2":
@@ -519,6 +586,7 @@ def _target_lifecycle(tier: str, os_name: str, tid: str) -> tuple[str, str, str,
 def _render_targets_md(facts: dict[str, Any]) -> str:
     targets = facts["targets"]
     cart = facts["cartridge_targets"]
+    wf_targets = facts.get("workflow_targets", {})
     lines = [
         "# Generated Catalog — Target Matrix",
         "",
@@ -536,7 +604,7 @@ def _render_targets_md(facts: dict[str, Any]) -> str:
         "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
     for t in targets:
-        p, c, e, lk, rn, db, q = _target_lifecycle(t["tier"], t["os"], t["id"])
+        p, c, e, lk, rn, db, q = _target_lifecycle(t["tier"], t["id"], wf_targets)
         sd = f"{'Y' if t['supports_static_exe'] else 'N'}/{'Y' if t['supports_dynamic_exe'] else 'N'}"
         lines.append(
             f"| `{t['id']}` | `{t['triple']}` | `{t['arch']}` | `{t['os']}` | `{t['env']}` | `{t['tier']}` | "
@@ -545,7 +613,7 @@ def _render_targets_md(facts: dict[str, Any]) -> str:
         )
     lines.extend([
         "",
-        "Status legend: `blocked-machine` / `open-hardware` / `open-safari` indicate targets without physical hardware verification in this repository snapshot. Absence of hardware never downgrades the target contract.",
+        "Status legend: `ci-workflow` means a GitHub Actions workflow references that target/runner in this repo; it does **not** assert that the latest remote CI run is green. `unverified-static` indicates live execution status is not read from remote CI by `spec_facts.py`. `blocked-machine` / `open-hardware` / `open-safari` indicate targets without physical hardware verification in this repository snapshot.",
     ])
     return "\n".join(lines) + "\n"
 
@@ -667,10 +735,19 @@ def _render_trap_codes_and_abi_md(facts: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _format_keyword_grid(keywords: list[str], cols: int = 6) -> str:
+    rows = []
+    for i in range(0, len(keywords), cols):
+        chunk = keywords[i : i + cols]
+        rows.append("".join(w.ljust(12) for w in chunk).rstrip())
+    return "```text\n" + "\n".join(rows) + "\n```"
+
+
 def _render_inline_blocks(facts: dict[str, Any]) -> dict[str, str]:
     ed = facts["editions"]
     conf = facts["conformance"]
     return {
+        "spec_keywords": _format_keyword_grid(facts["keywords"]),
         "spec_overview_facts": (
             f"Compiler version: **`{facts['cargo']['compiler_version']}`** (independent of language editions "
             f"{', '.join(f'`{e}`' for e in ed['canonical'])}; legacy manifest alias `\"2026\"` maps to `\"0.4\"`; "
@@ -746,6 +823,19 @@ def _expected_generated_files(facts: dict[str, Any], rules_data: dict[str, Any])
     }
 
 
+def _is_test_or_proof_path(rel: str) -> bool:
+    p = rel.replace("\\", "/")
+    name = p.rsplit("/", 1)[-1]
+    return (
+        "/tests/" in p
+        or p.startswith("tests/")
+        or name.startswith("test_") and name.endswith(".py")
+        or name.endswith("_test.py")
+        or p.endswith(".lean")
+        or p in ("runtime/contracts/check_contracts.py", "runtime/contracts/run_sanitizers.py")
+    )
+
+
 def _check_rules_toml(root: Path, facts: dict[str, Any], rules_data: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     headings = _extract_spec_headings(root)
@@ -777,7 +867,7 @@ def _check_rules_toml(root: Path, facts: dict[str, Any], rules_data: dict[str, A
         for a in anchors:
             if a in headings:
                 covered_headings.add(a)
-            elif not (a.startswith(("08#", "09#", "10#", "11#")) and (root / "docs/spec/reference").is_dir()):
+            else:
                 errors.append(f"rules.toml: `{rid}` references unknown spec anchor `{a}`")
         for cs in r.get("core_slime", []):
             if cs not in core_ids:
@@ -796,10 +886,27 @@ def _check_rules_toml(root: Path, facts: dict[str, Any], rules_data: dict[str, A
         for t in tests:
             if not (root / t).exists():
                 errors.append(f"rules.toml: `{rid}` references missing test path `{t}`")
+            elif not _is_test_or_proof_path(t):
+                errors.append(f"rules.toml: `{rid}` test path `{t}` is not a test or proof file")
 
     uncovered = sorted(set(headings) - covered_headings)
     if uncovered:
         errors.append(f"rules.toml: uncovered docs/spec heading(s): {uncovered}")
+
+    # Every exact SL-XXX-NNN rule citation across non-generated spec docs must resolve in rules.toml.
+    spec_docs = sorted((root / "docs/spec").glob("*.md")) + sorted((root / "docs/spec/reference").glob("*.md"))
+    for path in spec_docs:
+        rel = path.relative_to(root).as_posix()
+        in_fence = False
+        for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if line.lstrip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            for cited in re.findall(r"\bSL-[A-Z]{3}-\d{3}\b", line):
+                if cited not in seen_ids:
+                    errors.append(f"{rel}:{idx}: dangling rule citation `{cited}` missing from docs/spec/rules.toml")
     return errors
 
 

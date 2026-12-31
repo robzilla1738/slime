@@ -2210,9 +2210,25 @@ pub fn synthesize_edition_05_brace_edits(source: &str, file: FileId) -> Vec<Sugg
                 continue;
             }
         }
-        // Char literal (handle `\u{...}` and `\xHH` escapes without desyncing on the closing quote)
+        // Loop label (`'outer`) or char literal (handle `\u{...}` and `\xHH` escapes without desyncing).
         if b == b'\'' {
             i += 1;
+            if let Some(ch) = source[i..].chars().next() {
+                if ch.is_ascii_alphabetic() || ch == '_' {
+                    let mut end = i + ch.len_utf8();
+                    for c in source[end..].chars() {
+                        if c.is_ascii_alphanumeric() || c == '_' {
+                            end += c.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    if bytes.get(end) != Some(&b'\'') {
+                        i = end;
+                        continue;
+                    }
+                }
+            }
             if bytes.get(i) == Some(&b'\\') {
                 if bytes.get(i + 1) == Some(&b'u') && bytes.get(i + 2) == Some(&b'{') {
                     i += 3;
@@ -2582,6 +2598,17 @@ mod tests {
             assert_eq!(clone_suggestion("m", sp, good, true)[0].replacement, format!("{good}.clone()"));
             assert_eq!(clone_suggestion("m", sp, good, false)[0].replacement, ".clone()");
         }
+    }
+
+    #[test]
+    fn loop_label_before_string_still_escapes_edition_05_braces() {
+        let src = "fn f(x: i32) {\n    'outer: loop {\n        let s = \"hi {x}\"\n        assert s == \"hi {x}\"\n        break 'outer\n    }\n}\n";
+        let edits = synthesize_edition_05_brace_edits(src, FileId(0));
+        let (out, accepted) = apply_non_overlapping_edits(src, &edits);
+        assert_eq!(accepted.len(), 4, "expected 4 brace escapes, got: {edits:?}");
+        assert!(out.contains("let s = \"hi {{x}}\""), "got:\n{out}");
+        assert!(out.contains("assert s == \"hi {{x}}\""), "got:\n{out}");
+        assert!(out.contains("break 'outer"), "got:\n{out}");
     }
 
     #[test]

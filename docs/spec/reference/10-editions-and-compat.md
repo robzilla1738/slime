@@ -75,7 +75,7 @@ pub fn missing_console() {
 | Feature | Edition `0.4` (and legacy `"2026"`) | Edition `0.5` (and standalone default) |
 | :--- | :--- | :--- |
 | Double-quoted string `{...}` | Literal brace characters; `{ident}` matching an in-scope name warns `W0101` | String interpolation (`{expr}`, `:x`, `:X`, `:b`, `:.N`) returning owned `String`; `{{`/`}}` escape literal braces |
-| `Console` effect on `pub fn` | Implicit compatibility | Transitive `print`/`println`/`dbg`/`Console.*` must be declared in `uses { Console }` (or satisfied via `with`) |
+| `Console` effect on `pub fn` | Implicit compatibility | Transitive `print`/`println`/`dbg`/`Console.*` must be declared in `uses { Console }` (or satisfied via `with`); top-level `main` and `test` blocks receive an explicit `Console` exemption (`crates/slime-check/src/checker/items.rs:182,324`, `crates/slime-check/src/effects/mod.rs:412`, mirrored by `caller_satisfies_cap` in `slime-mir`) |
 | Standalone files outside any `slime.toml` | N/A | Default to `0.5` |
 
 ## 4. Automated Migration (`slime fix --edition`) (`SL-EDI-004`)
@@ -88,14 +88,15 @@ pub fn missing_console() {
 - **Idempotent**: `synthesize_edition_05_brace_edits` skips already-doubled `{{`/`}}`, comments, raw strings (`r"..."`, `r#"..."#`), and char literals (including `\u{...}` and `\xHH`), and `rewrite_console_uses` uses HIR/effect analysis so running `--edition 0.5` a second time emits zero edits.
 - **Refuses ambiguous semantic changes**:
   - Fuzzy/non-safe suggestions (typo corrections, narrowing casts that may lose precision) are never auto-applied — they appear as `hint:` entries only.
-  - Downgrading `--edition 0.4` on an Edition `0.5` file containing string interpolation `{...}` or escaped braces `{{`/`}}` is **refused** with an explicit error because silent downgrading changes runtime output.
-  - Upgrading a `0.4` file that already contains literal `{{`/`}}` emits an explicit warning because `{{`/`}}` stays untouched for idempotency while changing meaning from two literal braces (`0.4`) to one literal brace (`0.5`); reviewers must inspect `--plan` and run tests/recordings before updating `slime.toml`.
+  - Downgrading `--edition 0.4` on an Edition `0.5` package is **atomic**: every target file is pre-validated before any file is written, so an ambiguous file refuses the entire package rewrite without mutating sibling files. The scanner inspects raw source text (skipping comments, raw strings, char literals, loop labels, and `\` escapes including `\u{...}`/`\xHH`) so escaped Unicode characters are not misclassified as string interpolation.
+  - Upgrading a `0.4` file that already contains literal `{{`/`}}` (or odd/mixed runs such as `{{{`/`}}}`) emits a warning both on stderr and in `--json` output (`warnings` array) because leaving `{{`/`}}` unchanged preserves idempotency while changing decoded output from two literal braces (`0.4`) to one (`0.5`), or dropping one brace in mixed runs (`{{{` → `{{`); reviewers must inspect `--plan` and run tests/recordings before updating `slime.toml`.
 
 ### Known Migration Gaps (Disclosed Honestly)
 
 - `slime fix --edition 0.5` rewrites `.slime` files but does not automatically edit `slime.toml`'s `edition = "0.5"` line (operators review `--plan`, verify tests/recordings, then bump `slime.toml`).
 - `rewrite_console_uses` walks `ItemKind::Fn` and `ItemKind::Impl` items; `pub fn` items nested inside inline `mod { ... }` or `@when(...)` blocks are not rewritten automatically.
 - `collect_slime_dir` walks `src/` when `src/` exists, omitting standalone `tests/*.slime` files outside `src/` unless invoked on them directly.
+- Pre-existing lexer bug: `scan_string` (`crates/slime-syntax/src/lexer.rs:622-625`) decodes `\u{7b}` directly into `{` before Edition `0.5` interpolation parsing, so compiling `"\u{7b}"` under `edition = "0.5"` fails with an unterminated format string error (while `slime fix --edition 0.4` scans raw escapes and avoids misreporting it as interpolation).
 - Full repository-wide edition migration results (all packages and apps probed in temporary copies) are recorded in `docs/v0.1.0/evidence/orders/L12/README.md`.
 
 ## 5. Intentional Incompatibilities (vs. Rust, C, Blood, and Prior Slime) (`SL-CMP-001`)

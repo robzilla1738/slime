@@ -6,7 +6,7 @@
 #   ```slime                       -> must pass `slime check --json`
 #   ```slime,check                 -> must pass `slime check --json`
 #   ```slime,run                   -> must pass `slime check --json` AND `slime test`/`slime run`
-#   ```slime,pkg                   -> multi-file package (`// === file: <rel> ===` sections) verified via `slime check` + `slime test`
+#   ```slime,pkg                   -> multi-file package (`// === file: <rel> ===` sections) verified via `slime check` (+ `slime test --backend vm` / `slime run --backend vm --no-record` when present)
 #   ```slime,compile_fail(CODE)    -> must fail `slime check --json` with CODE (comma-separated allowed)
 #   ```slime,ignore                -> allowed ONLY in docs/spec/*.md for syntax grammar fragments
 set -euo pipefail
@@ -150,6 +150,34 @@ with tempfile.TemporaryDirectory(prefix="slime-docblocks-") as tmp:
                         f"  stdout: {check_res.stdout.strip()}\n  stderr: {check_res.stderr.strip()}"
                     )
                     continue
+                manifest_path = os.path.join(pkg_dir, "slime.toml")
+                manifest_txt = open(manifest_path, encoding="utf-8").read() if os.path.isfile(manifest_path) else ""
+                has_pkg_test = False
+                for dp, _, fns in os.walk(pkg_dir):
+                    for fn in fns:
+                        if fn.endswith(".slime"):
+                            txt = open(os.path.join(dp, fn), encoding="utf-8").read()
+                            if re.search(r'^\s*test\s+"', txt, re.M):
+                                has_pkg_test = True
+                                break
+                    if has_pkg_test:
+                        break
+                if has_pkg_test:
+                    test_res = run_slime(["test", pkg_dir, "--backend", "vm", "--json"])
+                    if test_res.returncode != 0:
+                        failures.append(
+                            f"{label}: package `slime test --backend vm` failed (exit {test_res.returncode})\n"
+                            f"  stdout: {test_res.stdout.strip()}\n  stderr: {test_res.stderr.strip()}"
+                        )
+                        continue
+                if "[[bin]]" in manifest_txt:
+                    run_res = run_slime(["run", pkg_dir, "--backend", "vm", "--no-record"])
+                    if run_res.returncode != 0:
+                        failures.append(
+                            f"{label}: package `slime run --backend vm --no-record` failed (exit {run_res.returncode})\n"
+                            f"  stdout: {run_res.stdout.strip()}\n  stderr: {run_res.stderr.strip()}"
+                        )
+                        continue
                 counts["pkg"] += 1
                 continue
 

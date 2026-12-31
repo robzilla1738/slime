@@ -10,7 +10,7 @@ stability = "stable"
 core_slime = ["R1", "R2", "R3", "R4", "R5", "R6", "R7"]
 conformance_rows = ["feature.types_scalars_math", "feature.ownership_move_copy", "feature.gpu_entry_points", "feature.caps_uses_with", "feature.tooling_world"]
 diagnostics = []
-tests = ["crates/slime-syntax/tests/examples_roundtrip.rs", "formal/semantics/CORE-SLIME.md"]
+tests = ["crates/slime-syntax/tests/examples_roundtrip.rs", "formal/semantics/tests/test_features.py"]
 summary = "Overview, design pillars, non-goals, and specification conventions."
 
 [[rules]]
@@ -30,7 +30,7 @@ stability = "stable"
 core_na_reason = "Surface identifiers and keyword table; Core Slime v1 uses S-expressions"
 conformance_rows = ["feature.lex_identifiers_keywords"]
 diagnostics = ["E0101"]
-tests = ["crates/slime-syntax/src/token.rs", "crates/slime-syntax/tests/parser_suite.rs"]
+tests = ["crates/slime-syntax/tests/parser_suite.rs"]
 summary = "ASCII identifiers and exact reserved keyword table generated from token.rs."
 
 [[rules]]
@@ -190,7 +190,7 @@ stability = "stable"
 core_slime = ["R6"]
 conformance_rows = ["feature.map_set_deterministic", "feature.no_alloc_pure", "feature.refusal_no_alloc_heap"]
 diagnostics = ["E_ALLOC_IN_NO_ALLOC", "E_INDIRECT_IN_NO_ALLOC", "E_ALLOC_IN_REAL_TIME"]
-tests = ["crates/slime-mir/src/types.rs", "crates/slime-cli/tests/l09_collections_and_tools.rs"]
+tests = ["crates/slime-cli/tests/l09_collections_and_tools.rs", "crates/slime-cli/tests/l11_review_rt_adversarial.rs"]
 summary = "Deterministic Map/Set, transitive @no_alloc purity, and standardized runtime trap codes 0..=17."
 
 [[rules]]
@@ -222,6 +222,46 @@ conformance_rows = ["feature.tasks_borrow_until_join", "feature.tasks_generic_tr
 diagnostics = ["E0420", "E0421", "E0422", "E0423", "E0424", "E0425"]
 tests = ["crates/slime-check/tests/s01_task_semantics.rs", "crates/slime-check/tests/generic_transfer.rs", "crates/slime-pkg/tests/s01_package_transfer.rs"]
 summary = "Structured tasks/spawn, borrow-until-join, generic transfer, bounded channels, and par for."
+
+[[rules]]
+id = "SL-CON-002"
+spec_anchors = ["08#2"]
+stability = "stable"
+core_slime = ["R7"]
+conformance_rows = ["feature.tasks_borrow_until_join", "feature.tasks_generic_transfer", "feature.refusal_str_in_task"]
+diagnostics = ["E0409", "E0420", "E0421", "E0425", "E0318"]
+tests = ["crates/slime-tasks/tests/s01_transfer_matrix.rs", "crates/slime-check/tests/generic_transfer.rs"]
+summary = "Static capture, Send/transfer propagation, and data-race freedom across spawn, Chan, and Lock."
+
+[[rules]]
+id = "SL-CON-003"
+spec_anchors = ["08#3"]
+stability = "stable"
+core_na_reason = "Blocking channels, Lock, Atomics, and Shared are verified by slime-tasks rather than Core Slime v1"
+conformance_rows = ["feature.tasks_bounded_channel", "feature.generics_dyn_shared"]
+diagnostics = ["E0422", "E0425", "E_ALLOC_IN_REAL_TIME", "E_BLOCKING_IN_REAL_TIME", "E_PARK_IN_REAL_TIME"]
+tests = ["crates/slime-tasks/tests/s01_runtime.rs", "crates/slime-check/tests/l06_effects_proof.rs"]
+summary = "Bounded Chan<T>, inline Lock<T>, lock-free atomics, Shared<T>, and suspension classifications."
+
+[[rules]]
+id = "SL-CON-004"
+spec_anchors = ["08#4"]
+stability = "stable"
+core_slime = ["R7"]
+conformance_rows = ["feature.tasks_borrow_until_join", "feature.linear_consume"]
+diagnostics = ["E0423", "E_MOVE_OUT_OF_DROP"]
+tests = ["crates/slime-check/tests/d07_cleanup_proof.rs", "crates/slime-tasks/tests/c04_containment.rs"]
+summary = "LIFO defer/errdefer cleanup, @linear @on_cancel rules, and child trap propagation."
+
+[[rules]]
+id = "SL-CON-005"
+spec_anchors = ["08#5"]
+stability = "stable"
+core_na_reason = "Cooperative scheduler modes and --sims serial exploration are runtime/tooling contracts"
+conformance_rows = ["feature.tasks_borrow_until_join"]
+diagnostics = []
+tests = ["crates/slime-tasks/tests/s01_reference.rs", "crates/slime-tasks/tests/s04_scale_and_fairness.rs"]
+summary = "Deterministic cooperative scheduling, multicore pools, and --sims sibling-order exploration."
 
 [[rules]]
 id = "SL-GPU-001"
@@ -275,13 +315,53 @@ summary = "Opt-in @world, 0-based Tape/Run, 3-tier .slimerun recording, Secret s
 
 [[rules]]
 id = "SL-ABI-001"
-spec_anchors = ["05#1", "05#2", "05#3", "05#foreign-imports-extern-c-slime-bind-links", "05#ed25519-package-trust-cards-runtime-libraries", "05#4", "05#5", "05#6", "09#1", "09#2", "09#3"]
+spec_anchors = ["05#1", "05#2", "05#3", "05#foreign-imports-extern-c-slime-bind-links", "05#ed25519-package-trust-cards-runtime-libraries", "05#4", "05#5", "05#6", "09#1"]
 stability = "stable"
 core_na_reason = "Binary size budgets, cartridge targets, Trust Cards, CLI surface, and C11/C++17 ABI are outside Core Slime v1"
 conformance_rows = ["feature.tooling_budget_export", "feature.tooling_cartridge_columns", "feature.tooling_extern_c"]
 diagnostics = ["E0207", "E0221", "E0610", "E0611", "E_RELEASE_DEV_CAP"]
 tests = ["crates/slime-interop/tests/p04_foreign_boundary.rs", "crates/slime-cli/tests/cartridges_e2e.rs", "crates/slime-cli/tests/cli_registry_contract.rs"]
 summary = "Decimal byte budgets, @export cartridge targets, Trust Cards, generated CLI/MCP surface, and durable slime_abi_v1.h contract."
+
+[[rules]]
+id = "SL-ABI-002"
+spec_anchors = ["09#2"]
+stability = "stable"
+core_na_reason = "C11/C++17 ABI header version/digest checks, error containment, and provenance belong to runtime ABI"
+conformance_rows = ["feature.tooling_extern_c"]
+diagnostics = ["E0610", "E0611"]
+tests = ["crates/slime-interop/tests/p04_proof_first.rs", "runtime/slime-rt-abi/tests/test_p04_abi_v1.c"]
+summary = "ABI version/digest/pointer-width verification, SlimeAbiStatus 0..=18 error containment, opaque handles, and buffer provenance."
+
+[[rules]]
+id = "SL-ABI-003"
+spec_anchors = ["09#3"]
+stability = "stable"
+core_na_reason = "Foreign imports and workspace trust ceilings are package-policy boundaries"
+conformance_rows = ["feature.tooling_extern_c"]
+diagnostics = ["E0221"]
+tests = ["crates/slime-pkg/tests/l13_workspace_policy.rs", "crates/slime-pkg/tests/c06_security_proof.rs"]
+summary = "Explicit trusted = true opt-in, workspace forbid_trusted/max_trusted caps, and @slime-obligation checks."
+
+[[rules]]
+id = "SL-STB-001"
+spec_anchors = ["09#4"]
+stability = "stable"
+core_na_reason = "Surface stability tiers govern language/std/file/ABI compatibility policy"
+conformance_rows = ["feature.tooling_extern_c", "feature.lex_string_char_bool"]
+diagnostics = ["E_INCONCLUSIVE_INCOMPATIBLE_VERSION", "E_TIMELINE_VERSION", "E0221"]
+tests = ["crates/slime-cli/tests/l12_edition_migration.rs", "runtime/contracts/check_contracts.py"]
+summary = "Stability tiers across language editions, std.*, versioned file formats, C ABI, and experimental surfaces."
+
+[[rules]]
+id = "SL-STB-002"
+spec_anchors = ["09#5"]
+stability = "stable"
+core_na_reason = "Safety-auditor evidence map links normative rules to independent checks"
+conformance_rows = ["feature.ownership_move_copy", "feature.no_alloc_pure", "feature.caps_uses_with"]
+diagnostics = ["E0315", "E0221"]
+tests = ["crates/slime-check/tests/ownership_matrix.rs", "runtime/contracts/check_contracts.py", "runtime/contracts/run_sanitizers.py", "formal/ownership/Ownership.lean"]
+summary = "Auditor evidence mapping ownership, @no_alloc, capability/trust boundaries, C ABI sanitizers, and replay soundness."
 
 [[rules]]
 id = "SL-STD-001"
@@ -305,20 +385,90 @@ summary = "Freestanding and capability-gated streams, bytes/scalars/graphemes, b
 
 [[rules]]
 id = "SL-EDI-001"
-spec_anchors = ["10#1", "10#2", "10#3", "10#4", "10#5"]
+spec_anchors = ["10#1"]
 stability = "stable"
-core_na_reason = "Per-package editions, compiler version independence, migration tooling, and cross-language incompatibilities are outside Core Slime v1"
+core_na_reason = "Compiler version vs edition and package version axes are toolchain/manifest contracts"
+conformance_rows = ["feature.lex_string_char_bool"]
+diagnostics = ["E0201"]
+tests = ["crates/slime-cli/tests/l12_edition_migration.rs"]
+summary = "Independent compiler version, min compiler requirement, language edition (0.4/0.5/legacy 2026), and package version."
+
+[[rules]]
+id = "SL-EDI-002"
+spec_anchors = ["10#2"]
+stability = "stable"
+core_na_reason = "Multi-package cross-edition source_editions linking is outside single-module Core Slime v1"
 conformance_rows = ["feature.lex_string_char_bool", "feature.caps_uses_with"]
-diagnostics = ["E0008", "E0201", "E0301", "E0315"]
-tests = ["crates/slime-cli/tests/r06_http_imports.rs", "crates/slime-cli/tests/l06_providers_proof.rs", "crates/slime-cli/tests/fix_cli.rs"]
-summary = "Compiler version vs edition independence, mixed 0.4/0.5 linking, previewable idempotent migration with ambiguity refusal, and intentional incompatibilities."
+diagnostics = ["E0315"]
+tests = ["crates/slime-cli/tests/l12_edition_migration.rs", "crates/slime-cli/tests/r06_http_imports.rs"]
+summary = "Mixed 0.4/2026/0.5 workspaces retain per-file Edition in source_editions and invalidate slime-db caches on changes."
+
+[[rules]]
+id = "SL-EDI-003"
+spec_anchors = ["10#3"]
+stability = "stable"
+core_na_reason = "Edition 0.4 vs 0.5 surface string interpolation and Console pub fn compatibility are outside Core Slime v1"
+conformance_rows = ["feature.lex_string_char_bool", "feature.caps_uses_with"]
+diagnostics = ["E0301", "E0315"]
+tests = ["crates/slime-cli/tests/l12_edition_migration.rs", "crates/slime-cli/tests/l06_providers_proof.rs"]
+summary = "Behavioral differences between Editions 0.4 and 0.5 (string interpolation, pub fn Console with main/test exemption)."
+
+[[rules]]
+id = "SL-EDI-004"
+spec_anchors = ["10#4", "10#known-migration-gaps-disclosed-honestly"]
+stability = "stable"
+core_na_reason = "Automated slime fix --edition migration tooling is outside Core Slime v1"
+conformance_rows = ["feature.lex_string_char_bool", "feature.caps_uses_with"]
+diagnostics = ["E0315"]
+tests = ["crates/slime-cli/tests/l12_edition_migration.rs", "crates/slime-cli/tests/fix_cli.rs"]
+summary = "Previewable, stale-checked, verified, idempotent, atomic slime fix --edition migration with ambiguity refusal and disclosed gaps."
+
+[[rules]]
+id = "SL-CMP-001"
+spec_anchors = ["10#5"]
+stability = "stable"
+core_na_reason = "Cross-language intentional incompatibilities summarize surface differences vs Rust, C, Blood, and prior Slime"
+conformance_rows = ["feature.lex_operators_precedence", "feature.numeric_conversions_checked", "feature.ownership_parameter_modes"]
+diagnostics = ["E0008", "E0301", "E0312", "E0313", "E0315", "E0316", "E0404", "E0406", "E0407"]
+tests = ["crates/slime-cli/tests/city_numeric.rs", "crates/slime-check/tests/ownership_matrix.rs"]
+summary = "Intentional incompatibilities vs Rust, C, Blood, and prior Slime (dot paths, explicit casts, trapping arithmetic, capabilities, exit status)."
 
 [[rules]]
 id = "SL-FES-001"
-spec_anchors = ["11#1", "11#2", "11#3", "11#4"]
+spec_anchors = ["11#1"]
 stability = "stable"
 core_slime = ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11"]
 conformance_rows = ["feature.lex_identifiers_keywords", "feature.grammar_items", "feature.ownership_move_copy", "feature.caps_uses_with", "feature.tasks_borrow_until_join"]
 diagnostics = ["E0008", "E0301", "E0315", "E0404", "E0407", "E0409", "E0421", "E0424"]
-tests = ["formal/semantics/CORE-SLIME.md", "conformance/verify.py"]
-summary = "Independent front-end roadmap, Core Slime R1-R11 correspondence, and disclosed gaps for Y11."
+tests = ["formal/semantics/tests/test_features.py", "formal/semantics/tests/test_library.py"]
+summary = "Authoritative ordered reading map for implementing a second independent front end (Y11)."
+
+[[rules]]
+id = "SL-FES-002"
+spec_anchors = ["11#2"]
+stability = "stable"
+core_slime = ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11"]
+conformance_rows = ["feature.types_scalars_math", "feature.ownership_move_copy", "feature.caps_uses_with", "feature.tasks_borrow_until_join"]
+diagnostics = ["E0301", "E0315", "E0401", "E0404", "E0407", "E0409", "E0421", "E0424"]
+tests = ["formal/semantics/tests/test_features.py", "formal/semantics/tests/test_h07.py"]
+summary = "Core Slime v1 R1-R11 correspondence to concrete spec sections and diagnostic families."
+
+[[rules]]
+id = "SL-FES-003"
+spec_anchors = ["11#3"]
+stability = "stable"
+core_slime = ["R1", "R2", "R3", "R4", "R5", "R6", "R7"]
+conformance_rows = ["feature.lex_identifiers_keywords", "feature.grammar_items", "feature.numeric_conversions_checked", "feature.ownership_move_copy"]
+diagnostics = ["E0008", "E0212", "E0301", "E0312", "E0313", "E0315", "E0319", "E0401", "E0404", "E0406", "E0407", "E0409", "E_LINEAR_UNCONSUMED", "E_ALLOC_IN_NO_ALLOC"]
+tests = ["crates/slime-syntax/tests/examples_roundtrip.rs", "crates/slime-cli/tests/l12_edition_migration.rs"]
+summary = "Minimal clean-room pipeline checklist for reaching conformance parity without hidden compiler assumptions."
+
+[[rules]]
+id = "SL-FES-004"
+spec_anchors = ["11#4"]
+stability = "stable"
+core_na_reason = "Discloses features intentionally outside Core Slime v1 and pending PR #186 promotions"
+conformance_rows = ["feature.generics_traits", "feature.gpu_entry_points"]
+diagnostics = []
+tests = ["formal/semantics/tests/test_features.py", "formal/semantics/tests/test_library.py"]
+summary = "Disclosed spec-vs-Core-Slime gaps and reference chapter promotion status for Y11."
