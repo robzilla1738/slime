@@ -1,0 +1,6 @@
+test "t09_pkg_04" {
+    assert compat_4(4u32, 0u32, 5u32, 5u32)
+    assert compat_4(4u32, 1u32, 0u32, 9u32)
+    assert !compat_4(4u32, 0u32, 4u32, 5u32)
+    assert !compat_4(5u32, 1u32, 9u32, 0u32)
+}

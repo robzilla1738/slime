@@ -1,0 +1,12 @@
+{
+  "allowed_uses": [],
+  "family": "packages",
+  "id": "t09_pkg_05",
+  "issue_sha256": "90eb9a07203405427db244897667fa7e0badc07843767e01ac87f09863cdf719",
+  "oracle_sha256": "dd7eab226b7a65fabf31bc882b446163487b89d4d108a153afe853d1dd518566",
+  "prompt": "Return true from compat_5(cand_maj, cand_min, cand_patch, req_patch) iff cand_maj == 5 and (cand_min > 1 or (cand_min == 1 and cand_patch >= req_patch)).",
+  "required_pub_fns": [
+    "compat_5"
+  ],
+  "title": "Semver compatibility check #5 (v5.1)"
+}

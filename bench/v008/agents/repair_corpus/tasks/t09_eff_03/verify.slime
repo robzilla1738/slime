@@ -1,0 +1,3 @@
+test "t09_eff_03" {
+    assert step_sum_3() == 3.75f32
+}

@@ -1,0 +1,12 @@
+{
+  "allowed_uses": [],
+  "family": "cache",
+  "id": "t09_cac_02",
+  "issue_sha256": "8d638794f9b79d9698f03be6f3032dc9be7ab067c943ea68e4cc8aa0f16b2168",
+  "oracle_sha256": "8467219e2b367096be4d3a2fbb69b5875fe99c42d17420c8570a2c44e937a657",
+  "prompt": "Return true from cache_hit_2 iff entry_ver == cur_ver, entry_layout == cur_layout, now_ms >= stored_ms, and (now_ms - stored_ms) < 100.",
+  "required_pub_fns": [
+    "cache_hit_2"
+  ],
+  "title": "Cache validity epoch & TTL guard #2 (ttl=100)"
+}
