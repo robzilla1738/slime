@@ -643,6 +643,17 @@
    "branch": "v0.1.0/work/P06-give-blood-users-a-verified-migration-pa",
    "since": "2026-12-31T18:53:42Z",
    "until": "2027-01-01T06:53:42Z"
+  },
+  "P10": {
+   "agent": "review_vm",
+   "branch": "v0.1.0/work/P10-let-slime-build-its-own-tools",
+   "since": "2026-12-31T18:53:54Z",
+   "until": "2027-01-01T06:53:54Z",
+   "writes": [
+    "docs/v0.1.0/evidence/orders/P10",
+    "packages/bootstrap_tools",
+    "tools/bootstrap"
+   ]
   }
  },
  "held": {},
