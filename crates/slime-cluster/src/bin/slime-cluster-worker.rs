@@ -1,31 +1,61 @@
-//! Standalone OS worker process spawned by `slime-cluster` coordinator.
-//! Connects over TCP loopback, processes assigned shards using exact `i128`
-//! gradient accumulation, and replies with authenticated `SLMCLST1` frames.
+//! Standalone OS worker process spawned by `slime-cluster` coordinator or run
+//! standalone on a remote machine via `--listen <bind_addr> --rank <r>`.
+//! Supports authenticated/encrypted `SLMCLST2` framing via `--auth-key-hex`.
 
 #![forbid(unsafe_code)]
 
 use slime_cluster::{
+    auth::{read_frame_v2, verify_peer_auth_proof, write_frame_v2, SessionKey},
     batch_micro_gradients_i128,
     text_model::{decode_shard_request, encode_grad_response},
     wire::{read_frame, write_frame, Frame, FrameType},
 };
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() != 3 {
-        eprintln!("usage: slime-cluster-worker <coord_addr> <rank>");
-        std::process::exit(2);
-    }
-    let addr = &args[1];
-    let rank: u32 = args[2].parse().expect("rank u32");
-    let mut stream = TcpStream::connect(addr).expect("connect coordinator");
+fn serve_stream(mut stream: TcpStream, rank: u32, auth: Option<SessionKey>) {
     stream.set_nodelay(true).expect("nodelay");
+    // Optional mutual peer authentication handshake in SLMCLST2 mode.
+    if let Some(ref key) = auth {
+        let (hs, _) = match read_frame_v2(&mut stream, key) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("auth handshake rejected: {e}");
+                std::process::exit(4);
+            }
+        };
+        if hs.frame_type != FrameType::Ack || hs.payload.len() != 48 {
+            eprintln!("auth handshake invalid payload");
+            std::process::exit(4);
+        }
+        let challenge: [u8; 16] = hs.payload[0..16].try_into().unwrap();
+        let proof = &hs.payload[16..48];
+        if verify_peer_auth_proof(key, &format!("coord->rank-{rank}"), &challenge, proof).is_err() {
+            eprintln!("auth handshake coordinator identity mismatch");
+            std::process::exit(4);
+        }
+        let wproof = slime_cluster::auth::peer_auth_proof(key, &format!("rank-{rank}->coord"), &challenge);
+        let ack = Frame {
+            frame_type: FrameType::Ack,
+            epoch: hs.epoch,
+            rank,
+            seq: hs.seq,
+            payload: wproof.to_vec(),
+        };
+        if write_frame_v2(&mut stream, &ack, key).is_err() {
+            return;
+        }
+    }
 
     loop {
-        let (frame, _) = match read_frame(&mut stream) {
-            Ok(v) => v,
-            Err(_) => return, // coordinator closed or killed us
+        let (frame, _) = match auth {
+            Some(ref key) => match read_frame_v2(&mut stream, key) {
+                Ok(v) => v,
+                Err(_) => return,
+            },
+            None => match read_frame(&mut stream) {
+                Ok(v) => v,
+                Err(_) => return,
+            },
         };
         match frame.frame_type {
             FrameType::Shutdown => return,
@@ -41,7 +71,11 @@ fn main() {
                     seq: frame.seq,
                     payload: encode_grad_response(loss_sum, &grad_i128),
                 };
-                if write_frame(&mut stream, &resp).is_err() {
+                let wr = match auth {
+                    Some(ref key) => write_frame_v2(&mut stream, &resp, key),
+                    None => write_frame(&mut stream, &resp),
+                };
+                if wr.is_err() {
                     return;
                 }
             }
@@ -49,6 +83,63 @@ fn main() {
                 eprintln!("unexpected frame type: {:?}", frame.frame_type);
                 std::process::exit(3);
             }
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && !args[1].starts_with("--") {
+        let rank: u32 = args[2].parse().expect("rank u32");
+        let stream = TcpStream::connect(&args[1]).expect("connect coordinator");
+        serve_stream(stream, rank, None);
+        return;
+    }
+
+    let mut connect: Option<String> = None;
+    let mut listen: Option<String> = None;
+    let mut rank: Option<u32> = None;
+    let mut auth_key: Option<SessionKey> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--connect" => {
+                connect = Some(args.get(i + 1).expect("--connect addr").clone());
+                i += 2;
+            }
+            "--listen" => {
+                listen = Some(args.get(i + 1).expect("--listen bind_addr").clone());
+                i += 2;
+            }
+            "--rank" => {
+                rank = Some(args.get(i + 1).expect("--rank u32").parse().expect("rank u32"));
+                i += 2;
+            }
+            "--auth-key-hex" => {
+                let hex = args.get(i + 1).expect("--auth-key-hex 64hex");
+                auth_key = Some(SessionKey::from_hex(hex).expect("valid auth key"));
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown flag: {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let rank = rank.expect("--rank required");
+    match (connect, listen) {
+        (Some(addr), None) => {
+            let stream = TcpStream::connect(addr).expect("connect coordinator");
+            serve_stream(stream, rank, auth_key);
+        }
+        (None, Some(bind_addr)) => {
+            let listener = TcpListener::bind(&bind_addr).expect("bind worker listen addr");
+            let (stream, _) = listener.accept().expect("accept coordinator");
+            serve_stream(stream, rank, auth_key);
+        }
+        _ => {
+            eprintln!("usage: slime-cluster-worker (--connect ADDR | --listen BIND) --rank R [--auth-key-hex HEX]");
+            std::process::exit(2);
         }
     }
 }

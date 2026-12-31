@@ -408,3 +408,80 @@ fn m04_multi_process_scaling_1_2_4_workers() {
         (sp4 / 4.0) * 100.0
     );
 }
+
+#[test]
+fn slmclst2_auth_encryption_tamper_downgrade_and_live_tcp_training() {
+    use slime_cluster::{
+        auth::{hmac_sha256, open_frame_v2, peer_auth_proof, seal_frame_v2, verify_peer_auth_proof, SessionKey},
+        text_model::run_cluster_training_with_auth,
+    };
+
+    // RFC 4231 test case 2 (HMAC-SHA256).
+    let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+    assert_eq!(
+        sha256_hex(&mac),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+
+    let key_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    let key = SessionKey::from_hex(key_hex).unwrap();
+    let bad_key = SessionKey::from_hex("ff112233445566778899aabbccddeeff00112233445566778899aabbccddeeff").unwrap();
+    let f = Frame {
+        frame_type: FrameType::AssignShard,
+        epoch: 1,
+        rank: 0,
+        seq: 7,
+        payload: b"secret-gradients-payload".to_vec(),
+    };
+    let sealed = seal_frame_v2(&f, &key).unwrap();
+    // Ciphertext must differ from plaintext bytes.
+    assert_ne!(&sealed[36..36 + f.payload.len()], f.payload.as_slice());
+    assert_eq!(open_frame_v2(&sealed, &key).unwrap(), f);
+    // Wrong key rejected.
+    assert_eq!(open_frame_v2(&sealed, &bad_key), Err(WireError::ChecksumMismatch));
+    // Tampered ciphertext rejected.
+    let mut bad_ct = sealed.clone();
+    bad_ct[38] ^= 0x01;
+    assert_eq!(open_frame_v2(&bad_ct, &key), Err(WireError::ChecksumMismatch));
+    // Plaintext SLMCLST1 downgrade rejected.
+    let plain = f.encode().unwrap();
+    assert_eq!(open_frame_v2(&plain, &key), Err(WireError::BadMagic));
+    // Mutual peer identity proof check.
+    let ch = [42u8; 16];
+    let proof = peer_auth_proof(&key, "coord->rank-0", &ch);
+    assert!(verify_peer_auth_proof(&key, "coord->rank-0", &ch, &proof).is_ok());
+    assert!(verify_peer_auth_proof(&key, "coord->rank-1", &ch, &proof).is_err());
+    assert!(verify_peer_auth_proof(&bad_key, "coord->rank-0", &ch, &proof).is_err());
+
+    // Live 2-process authenticated SLMCLST2 training matches exact M04 parity digest.
+    let cfg = TrainClusterConfig {
+        seed: 2026,
+        steps: 60,
+        total_batch: 8,
+        world_size: 2,
+        lr: 0.08,
+        extra_iters: 1,
+        kill_steps: vec![],
+    };
+    let res = run_cluster_training_with_auth(&worker_bin(), "127.0.0.1:0", &[], key_hex, &cfg).unwrap();
+    assert_eq!(
+        res.weights_sha256,
+        "c961aa0b454b48b2578183e29c57c1a0a783fddfe91aea00440ec70e31492d0f"
+    );
+    // Live --listen / --peers mode (remote worker binding).
+    let l0 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let a0 = l0.local_addr().unwrap().to_string();
+    drop(l0);
+    let mut w0 = std::process::Command::new(worker_bin())
+        .args(["--listen", &a0, "--rank", "0", "--auth-key-hex", key_hex])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let cfg1 = TrainClusterConfig { world_size: 1, ..cfg };
+    let res1 = run_cluster_training_with_auth(&worker_bin(), "127.0.0.1:0", &[a0], key_hex, &cfg1).unwrap();
+    assert!(w0.wait().unwrap().success());
+    assert_eq!(
+        res1.weights_sha256,
+        "c961aa0b454b48b2578183e29c57c1a0a783fddfe91aea00440ec70e31492d0f"
+    );
+}

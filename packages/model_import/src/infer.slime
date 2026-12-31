@@ -1,0 +1,345 @@
+//! Real end-to-end weight extraction and forward linear/ReLU inference
+//! directly on imported SafeTensors (F32), GGUF v2/v3 (F32, Q4_0, Q8_0),
+//! and ONNX protobuf (FLOAT raw_data / float_data) models.
+
+use super.error.{ImportError, import_err, read_u32_le, bytes_eq_ascii}
+use super.safetensors.SafeTensorsHeader
+use super.gguf.GgufModel
+
+@no_alloc
+fn is_finite_f32(x: f32) -> bool {
+    x == x && abs(x) <= 3.4028234663852886e38f32
+}
+
+@no_alloc
+fn read_u16_le(buf: [u8], pos: usize) -> Result<u16, ImportError> {
+    if pos + 2usize > buf.len() {
+        return Err(import_err(.Truncated, pos, 50u32))
+    }
+    Ok((buf[pos].to_u32() | (buf[pos + 1usize].to_u32() << 8u32)).to_u16())
+}
+
+@no_alloc
+fn read_f32_le(buf: [u8], pos: usize) -> Result<f32, ImportError> {
+    let bits = read_u32_le(buf, pos)?
+    let v = f32.from_bits(bits)
+    if !is_finite_f32(v) {
+        return Err(import_err(.InvalidHeader, pos, 51u32))
+    }
+    Ok(v)
+}
+
+/// Exact IEEE-754 binary16 -> binary32 conversion (normal, subnormal, zero; rejects NaN/Inf).
+@no_alloc
+pub fn decode_f16_le(bits: u16) -> Result<f32, ImportError> {
+    let h = bits.to_u32()
+    let sign = (h & 0x8000u32) << 16u32
+    let exp = (h >> 10u32) & 0x1fu32
+    let frac = h & 0x03ffu32
+    if exp == 0x1fu32 {
+        return Err(import_err(.InvalidHeader, 0usize, 52u32))
+    }
+    if exp == 0u32 {
+        if frac == 0u32 {
+            return Ok(f32.from_bits(sign))
+        }
+        let mut e = 0i32
+        let mut m = frac
+        while (m & 0x0400u32) == 0u32 {
+            m = m << 1u32
+            e -= 1i32
+        }
+        let f_exp = (127i32 - 15i32 + 1i32 + e).to_u32()
+        let f_frac = (m & 0x03ffu32) << 13u32
+        return Ok(f32.from_bits(sign | (f_exp << 23u32) | f_frac))
+    }
+    let f_exp = exp + (127u32 - 15u32)
+    let f_frac = frac << 13u32
+    Ok(f32.from_bits(sign | (f_exp << 23u32) | f_frac))
+}
+
+/// Extracts a named F32 tensor from a parsed SafeTensors image.
+pub fn safetensors_load_f32(data: [u8], hdr: SafeTensorsHeader, name: [u8]) -> Result<Vec<f32>, ImportError> {
+    let mut ti = 0usize
+    while ti < hdr.tensors.len() {
+        if bytes_eq_ascii(hdr.tensors[ti].name.as_slice(), 0usize, hdr.tensors[ti].name.len(), name) {
+            match hdr.tensors[ti].dtype {
+                .F32 => {}
+                _ => return Err(import_err(.InvalidDtype, ti, 53u32)),
+            }
+            let s0 = hdr.data_base + hdr.tensors[ti].data_start.to_usize()
+            let s1 = hdr.data_base + hdr.tensors[ti].data_end.to_usize()
+            if s1 > data.len() || ((s1 - s0) % 4usize) != 0usize {
+                return Err(import_err(.InvalidOffset, s0, 54u32))
+            }
+            let n = (s1 - s0) / 4usize
+            let mut out = Vec.with_capacity(n)
+            let mut i = 0usize
+            while i < n {
+                out.push(read_f32_le(data, s0 + i * 4usize)?)
+                i += 1usize
+            }
+            return Ok(out)
+        }
+        ti += 1usize
+    }
+    Err(import_err(.InvalidHeader, 0usize, 55u32))
+}
+
+/// Extracts and dequantizes a named GGUF tensor (`F32`, `Q4_0`, or `Q8_0`) into F32.
+pub fn gguf_load_tensor_f32(data: [u8], model: GgufModel, name: [u8]) -> Result<Vec<f32>, ImportError> {
+    let mut ti = 0usize
+    while ti < model.tensors.len() {
+        if bytes_eq_ascii(model.tensors[ti].name.as_slice(), 0usize, model.tensors[ti].name.len(), name) {
+            let mut numel = 1u64
+            let mut di = 0usize
+            while di < model.tensors[ti].dims.len() {
+                let d = model.tensors[ti].dims[di]
+                if d == 0u64 || numel > 0xffffffffffffffffu64 / d {
+                    return Err(import_err(.IntegerOverflow, di, 56u32))
+                }
+                numel = numel * d
+                di += 1usize
+            }
+            let base = model.data_offset + model.tensors[ti].offset.to_usize()
+            let ty = model.tensors[ti].ggml_type
+            if ty == 0u32 {
+                // F32
+                let n = numel.to_usize()
+                if base + n * 4usize > data.len() { return Err(import_err(.Truncated, base, 57u32)) }
+                let mut out = Vec.with_capacity(n)
+                let mut i = 0usize
+                while i < n {
+                    out.push(read_f32_le(data, base + i * 4usize)?)
+                    i += 1usize
+                }
+                return Ok(out)
+            } else if ty == 2u32 {
+                // Q4_0: 32 weights per 18-byte block (2B f16 scale + 16B packed nibbles q-8)
+                if (numel % 32u64) != 0u64 { return Err(import_err(.InvalidHeader, base, 58u32)) }
+                let blocks = (numel / 32u64).to_usize()
+                if base + blocks * 18usize > data.len() { return Err(import_err(.Truncated, base, 59u32)) }
+                let mut out = Vec.with_capacity(numel.to_usize())
+                let mut b = 0usize
+                while b < blocks {
+                    let bo = base + b * 18usize
+                    let scale = decode_f16_le(read_u16_le(data, bo)?)?
+                    // First 16 low nibbles, then 16 high nibbles (llama.cpp Q4_0 layout).
+                    let mut j = 0usize
+                    while j < 16usize {
+                        let lo = (data[bo + 2usize + j].to_u32() & 0x0fu32).to_i32() - 8i32
+                        out.push(lo.to_f32() * scale)
+                        j += 1usize
+                    }
+                    let mut j2 = 0usize
+                    while j2 < 16usize {
+                        let hi = ((data[bo + 2usize + j2].to_u32() >> 4u32) & 0x0fu32).to_i32() - 8i32
+                        out.push(hi.to_f32() * scale)
+                        j2 += 1usize
+                    }
+                    b += 1usize
+                }
+                return Ok(out)
+            } else if ty == 8u32 {
+                // Q8_0: 32 weights per 34-byte block (2B f16 scale + 32B signed i8)
+                if (numel % 32u64) != 0u64 { return Err(import_err(.InvalidHeader, base, 60u32)) }
+                let blocks = (numel / 32u64).to_usize()
+                if base + blocks * 34usize > data.len() { return Err(import_err(.Truncated, base, 61u32)) }
+                let mut out = Vec.with_capacity(numel.to_usize())
+                let mut b = 0usize
+                while b < blocks {
+                    let bo = base + b * 34usize
+                    let scale = decode_f16_le(read_u16_le(data, bo)?)?
+                    let mut j = 0usize
+                    while j < 32usize {
+                        let raw_u = data[bo + 2usize + j].to_i32()
+                        let q = if raw_u >= 128i32 { raw_u - 256i32 } else { raw_u }
+                        out.push(q.to_f32() * scale)
+                        j += 1usize
+                    }
+                    b += 1usize
+                }
+                return Ok(out)
+            }
+            return Err(import_err(.InvalidDtype, ti, 62u32))
+        }
+        ti += 1usize
+    }
+    Err(import_err(.InvalidHeader, 0usize, 63u32))
+}
+
+@no_alloc
+fn onnx_varint(data: [u8], pos_in: usize, end: usize) -> Result<(u64, usize), ImportError> {
+    let mut pos = pos_in
+    let mut val = 0u64
+    let mut shift = 0u32
+    while shift < 64u32 {
+        if pos >= end { return Err(import_err(.Truncated, pos, 70u32)) }
+        let b = data[pos]
+        pos += 1usize
+        if shift == 63u32 && b >= 2u8 { return Err(import_err(.InvalidWireType, pos, 71u32)) }
+        val = val | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 { return Ok((val, pos)) }
+        shift += 7u32
+    }
+    Err(import_err(.InvalidWireType, pos, 71u32))
+}
+
+@no_alloc
+fn onnx_skip(data: [u8], pos: usize, end: usize, wire: u64) -> Result<usize, ImportError> {
+    match wire {
+        0u64 => { let (_v, n) = onnx_varint(data, pos, end)?; Ok(n) }
+        1u64 => if pos + 8usize > end { Err(import_err(.Truncated, pos, 72u32)) } else { Ok(pos + 8usize) },
+        2u64 => {
+            let (len, p1) = onnx_varint(data, pos, end)?
+            if len > (end - p1).to_u64() { return Err(import_err(.Truncated, p1, 73u32)) }
+            Ok(p1 + len.to_usize())
+        }
+        5u64 => if pos + 4usize > end { Err(import_err(.Truncated, pos, 74u32)) } else { Ok(pos + 4usize) },
+        _ => Err(import_err(.InvalidWireType, pos, 75u32)),
+    }
+}
+
+/// Extracts a FLOAT (`data_type == 1`) initializer from an ONNX protobuf model,
+/// supporting both `float_data` (field 4, unpacked or packed) and `raw_data` (field 9).
+pub fn onnx_load_initializer_f32(data: [u8], name: [u8]) -> Result<(Vec<u64>, Vec<f32>), ImportError> {
+    let mut p = 0usize
+    let end = data.len()
+    while p < end {
+        let (tag, p1) = onnx_varint(data, p, end)?
+        let field = tag >> 3u32
+        let wire = tag & 7u64
+        if field == 7u64 && wire == 2u64 {
+            let (glen, gp) = onnx_varint(data, p1, end)?
+            if glen > (end - gp).to_u64() { return Err(import_err(.Truncated, gp, 76u32)) }
+            let ge = gp + glen.to_usize()
+            let mut g = gp
+            while g < ge {
+                let (gtag, gp1) = onnx_varint(data, g, ge)?
+                let gf = gtag >> 3u32
+                let gw = gtag & 7u64
+                if gf == 5u64 && gw == 2u64 {
+                    let (tlen, tp) = onnx_varint(data, gp1, ge)?
+                    if tlen > (ge - tp).to_u64() { return Err(import_err(.Truncated, tp, 77u32)) }
+                    let te = tp + tlen.to_usize()
+                    let mut q = tp
+                    let mut dims: Vec<u64> = Vec.new()
+                    let mut dtype = 0u32
+                    let mut tname: Vec<u8> = Vec.new()
+                    let mut fvals: Vec<f32> = Vec.new()
+                    let mut rvals: Vec<f32> = Vec.new()
+                    while q < te {
+                        let (ttag, q1) = onnx_varint(data, q, te)?
+                        let tf = ttag >> 3u32
+                        let tw = ttag & 7u64
+                        if tf == 1u64 && tw == 0u64 {
+                            let (d, q2) = onnx_varint(data, q1, te)?
+                            dims.push(d); q = q2
+                        } else if tf == 1u64 && tw == 2u64 {
+                            let (dl, q2) = onnx_varint(data, q1, te)?
+                            if dl > (te - q2).to_u64() { return Err(import_err(.Truncated, q2, 78u32)) }
+                            let de = q2 + dl.to_usize()
+                            let mut dq = q2
+                            while dq < de {
+                                let (d, dq2) = onnx_varint(data, dq, de)?
+                                dims.push(d); dq = dq2
+                            }
+                            q = de
+                        } else if tf == 2u64 && tw == 0u64 {
+                            let (dt, q2) = onnx_varint(data, q1, te)?
+                            dtype = dt.to_u32(); q = q2
+                        } else if tf == 4u64 && tw == 5u64 {
+                            fvals.push(read_f32_le(data, q1)?)
+                            q = q1 + 4usize
+                        } else if tf == 4u64 && tw == 2u64 {
+                            let (fl, q2) = onnx_varint(data, q1, te)?
+                            if fl > (te - q2).to_u64() || (fl % 4u64) != 0u64 {
+                                return Err(import_err(.InvalidOffset, q2, 79u32))
+                            }
+                            let n = (fl / 4u64).to_usize()
+                            let mut fi = 0usize
+                            while fi < n { fvals.push(read_f32_le(data, q2 + fi * 4usize)?); fi += 1usize }
+                            q = q2 + fl.to_usize()
+                        } else if tf == 8u64 && tw == 2u64 {
+                            let (nl, q2) = onnx_varint(data, q1, te)?
+                            if nl > (te - q2).to_u64() { return Err(import_err(.Truncated, q2, 80u32)) }
+                            let mut ni = 0usize
+                            while ni < nl.to_usize() { tname.push(data[q2 + ni]); ni += 1usize }
+                            q = q2 + nl.to_usize()
+                        } else if tf == 9u64 && tw == 2u64 {
+                            let (rl, q2) = onnx_varint(data, q1, te)?
+                            if rl > (te - q2).to_u64() || (rl % 4u64) != 0u64 {
+                                return Err(import_err(.InvalidOffset, q2, 81u32))
+                            }
+                            let n = (rl / 4u64).to_usize()
+                            let mut ri = 0usize
+                            while ri < n { rvals.push(read_f32_le(data, q2 + ri * 4usize)?); ri += 1usize }
+                            q = q2 + rl.to_usize()
+                        } else {
+                            q = onnx_skip(data, q1, te, tw)?
+                        }
+                    }
+                    if bytes_eq_ascii(tname.as_slice(), 0usize, tname.len(), name) {
+                        if dtype != 1u32 { return Err(import_err(.InvalidDtype, tp, 82u32)) }
+                        let vals = if rvals.len() > 0usize { rvals } else { fvals }
+                        let mut numel = 1u64
+                        let mut di = 0usize
+                        while di < dims.len() {
+                            if dims[di] == 0u64 || numel > 0xffffffffffffffffu64 / dims[di] {
+                                return Err(import_err(.IntegerOverflow, di, 83u32))
+                            }
+                            numel = numel * dims[di]; di += 1usize
+                        }
+                        if numel != vals.len().to_u64() {
+                            return Err(import_err(.InvalidOffset, tp, 84u32))
+                        }
+                        return Ok((dims, vals))
+                    }
+                    g = te
+                } else {
+                    g = onnx_skip(data, gp1, ge, gw)?
+                }
+            }
+            p = ge
+        } else {
+            p = onnx_skip(data, p1, end, wire)?
+        }
+    }
+    Err(import_err(.InvalidHeader, 0usize, 85u32))
+}
+
+/// Runs forward `y = relu?(W * x + b)` directly on imported F32 weights (f64 accumulation).
+pub fn imported_linear_relu_forward(
+    w: [f32],
+    b: [f32],
+    x: [f32],
+    in_dim: usize,
+    out_dim: usize,
+    apply_relu: bool,
+) -> Result<Vec<f32>, ImportError> {
+    if in_dim == 0usize || out_dim == 0usize || x.len() != in_dim || b.len() != out_dim ||
+        w.len() != out_dim * in_dim
+    {
+        return Err(import_err(.InvalidHeader, w.len(), 90u32))
+    }
+    let mut y = Vec.with_capacity(out_dim)
+    let mut o = 0usize
+    while o < out_dim {
+        if !is_finite_f32(b[o]) { return Err(import_err(.InvalidHeader, o, 91u32)) }
+        let mut acc = b[o].to_f64()
+        let row = o * in_dim
+        let mut k = 0usize
+        while k < in_dim {
+            if !is_finite_f32(w[row + k]) || !is_finite_f32(x[k]) {
+                return Err(import_err(.InvalidHeader, row + k, 92u32))
+            }
+            acc = acc + w[row + k].to_f64() * x[k].to_f64()
+            k += 1usize
+        }
+        let mut v = acc.to_f32()
+        if apply_relu && v < 0.0f32 { v = 0.0f32 }
+        y.push(v)
+        o += 1usize
+    }
+    Ok(y)
+}

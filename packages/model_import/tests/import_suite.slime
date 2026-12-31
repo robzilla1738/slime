@@ -8,6 +8,10 @@ use model_import.families.{
     LlamaSpec, Gpt2Spec, VitSpec,
     validate_llama_safetensors, validate_gpt2_gguf, validate_vit_onnx,
 }
+use model_import.infer.{
+    decode_f16_le, safetensors_load_f32, gguf_load_tensor_f32,
+    onnx_load_initializer_f32, imported_linear_relu_forward,
+}
 
 fn push_u32_le(mut buf: Vec<u8>, v: u32) {
     buf.push((v & 0xffu32).to_u8())
@@ -205,4 +209,67 @@ test "ViT ONNX protobuf valid load plus corrupt/missing rejections" {
     let spec = VitSpec { hidden_size: 16u64, patch_size: 4u64, in_channels: 3u64, num_classes: 10u64 }
     assert(validate_vit_onnx(parsed, spec).is_ok())
     assert(parse_onnx_model([].as_slice()).is_err())
+}
+
+fn push_f32_le(mut buf: Vec<u8>, v: f32) {
+    push_u32_le(mut buf, v.to_bits())
+}
+
+test "end-to-end forward inference on imported SafeTensors, GGUF F32/Q4_0/Q8_0, and ONNX" {
+    // 1. SafeTensors F32 linear: W = [[1, 2], [-3, 4]], b = [0.5, -1.0], x = [2, 1] -> [4.5, 0.0] (with ReLU -> [4.5, 0.0])
+    let st_json = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]},\"b\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[16,24]}}".as_bytes()
+    let mut st = Vec.new()
+    push_u64_le(mut st, st_json.len().to_u64())
+    push_bytes(mut st, st_json)
+    push_f32_le(mut st, 1.0f32); push_f32_le(mut st, 2.0f32)
+    push_f32_le(mut st, -3.0f32); push_f32_le(mut st, 4.0f32)
+    push_f32_le(mut st, 0.5f32); push_f32_le(mut st, -3.0f32)
+    let sh = parse_safetensors(st.as_slice()).unwrap()
+    let sw = safetensors_load_f32(st.as_slice(), sh, "w".as_bytes()).unwrap()
+    let sh2 = parse_safetensors(st.as_slice()).unwrap()
+    let sb = safetensors_load_f32(st.as_slice(), sh2, "b".as_bytes()).unwrap()
+    let x2 = [2.0f32, 1.0f32]
+    let sy = imported_linear_relu_forward(sw.as_slice(), sb.as_slice(), x2.as_slice(), 2usize, 2usize, true).unwrap()
+    assert(abs(sy[0usize] - 4.5f32) <= 1.0e-5f32 && abs(sy[1usize] - 0.0f32) <= 1.0e-5f32)
+
+    // 2. GGUF Q4_0 (type 2) and Q8_0 (type 8) + f16 decode check
+    assert(abs(decode_f16_le(0x3c00u16).unwrap() - 1.0f32) <= 1.0e-6f32)
+    assert(decode_f16_le(0x7c00u16).is_err()) // reject Inf f16
+    let mut g = Vec.new()
+    push_bytes(mut g, "GGUF".as_bytes()); push_u32_le(mut g, 3u32)
+    push_u64_le(mut g, 2u64); push_u64_le(mut g, 0u64)
+    push_gguf_tensor(mut g, "wq4".as_bytes(), [32u64].as_slice(), 2u32, 0u64)
+    push_gguf_tensor(mut g, "wq8".as_bytes(), [32u64].as_slice(), 8u32, 32u64)
+    while (g.len() % 32usize) != 0usize { g.push(0u8) }
+    // Q4_0 block at offset 0: f16 scale = 1.0 (0x3c00), all bytes = 0x99 => lo=9-8=1, hi=9-8=1
+    g.push(0x00u8); g.push(0x3cu8)
+    let mut qi = 0usize; while qi < 16usize { g.push(0x99u8); qi += 1usize }
+    while (g.len() % 32usize) != 0usize { g.push(0u8) }
+    // Q8_0 block at offset 32: f16 scale = 0.5 (0x3800), all bytes = 2 => value = 1.0
+    g.push(0x00u8); g.push(0x38u8)
+    let mut qi8 = 0usize; while qi8 < 32usize { g.push(2u8); qi8 += 1usize }
+    let gm = parse_gguf(g.as_slice()).unwrap()
+    let q4w = gguf_load_tensor_f32(g.as_slice(), gm, "wq4".as_bytes()).unwrap()
+    let gm2 = parse_gguf(g.as_slice()).unwrap()
+    let q8w = gguf_load_tensor_f32(g.as_slice(), gm2, "wq8".as_bytes()).unwrap()
+    assert(q4w.len() == 32usize && abs(q4w[0usize] - 1.0f32) <= 1.0e-5f32 && abs(q4w[31usize] - 1.0f32) <= 1.0e-5f32)
+    assert(q8w.len() == 32usize && abs(q8w[0usize] - 1.0f32) <= 1.0e-5f32 && abs(q8w[31usize] - 1.0f32) <= 1.0e-5f32)
+
+    // 3. ONNX protobuf raw_data initializer + forward inference
+    let mut raw_w = Vec.new()
+    push_f32_le(mut raw_w, 2.0f32); push_f32_le(mut raw_w, -1.0f32)
+    let mut ot = Vec.new()
+    build_varint(mut ot, 8u64); build_varint(mut ot, 1u64)
+    build_varint(mut ot, 8u64); build_varint(mut ot, 2u64)
+    build_varint(mut ot, 16u64); build_varint(mut ot, 1u64) // FLOAT
+    build_varint(mut ot, 66u64); build_varint(mut ot, 1u64); ot.push(87u8) // "W"
+    build_varint(mut ot, 74u64); build_varint(mut ot, 8u64); push_bytes(mut ot, raw_w.as_slice()) // field 9 raw_data
+    let mut og = Vec.new()
+    build_varint(mut og, 42u64); build_varint(mut og, ot.len().to_u64()); push_bytes(mut og, ot.as_slice())
+    let mut om = Vec.new()
+    build_varint(mut om, 8u64); build_varint(mut om, 9u64)
+    build_varint(mut om, 58u64); build_varint(mut om, og.len().to_u64()); push_bytes(mut om, og.as_slice())
+    let (_odims, ow) = onnx_load_initializer_f32(om.as_slice(), "W".as_bytes()).unwrap()
+    let oy = imported_linear_relu_forward(ow.as_slice(), [0.25f32].as_slice(), [3.0f32, 4.0f32].as_slice(), 2usize, 1usize, false).unwrap()
+    assert(abs(oy[0usize] - 2.25f32) <= 1.0e-5f32)
 }
