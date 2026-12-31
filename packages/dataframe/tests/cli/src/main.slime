@@ -3,9 +3,9 @@
 //! bounded-memory streaming aggregation, SVG charts, and `columns<OrderRow>`.
 
 use dataframe.{
-    ColType, DfError, DataFrame, OrderRow,
+    ColType, DfError, DfErrorKind, Column, DataFrame, OrderRow,
     CmpOp, FilterPred, JoinKind, AggKind, AggSpec, WindowKind, WindowSpec,
-    PlanQuery, execute_plan_query, plan_report_to_json,
+    PlanReport, PlanQuery, execute_plan_query, plan_report_to_json,
     parse_csv_frame, write_csv_frame,
     parse_ndjson_frame, write_ndjson_frame,
     write_arrow_ipc_stream, read_arrow_ipc_stream,
@@ -493,6 +493,122 @@ pub fn main() uses { Process, Console, Fs } {
             Ok(r) => { print_stream_result(r); return }
             Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
         }
+    }
+    if cmd == "csv-roundtrip-generic" && Process.arg_count() >= 5u32 {
+        let b = match Fs.read_bytes(Process.arg(2u32)) { Ok(v) => v, Err(_) => { Process.exit(1i32); return } }
+        let names: [str] = ["id", "name", "score"]
+        let types: [ColType] = [.Int64, .Utf8, .Float64]
+        let df = match parse_csv_frame(b.as_slice(), names, types) {
+            Ok(d) => d,
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
+        let csv = write_csv_frame(df)
+        let _ = write_all(Process.arg(3u32), csv.as_bytes())
+        let back = match parse_csv_frame(csv.as_bytes(), names, types) {
+            Ok(d) => d,
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
+        let _ = write_all(Process.arg(4u32), back.format_tsv().as_bytes())
+        println("OK csv-roundtrip-generic")
+        return
+    }
+    if cmd == "ndjson-roundtrip-generic" && Process.arg_count() >= 5u32 {
+        let b = match Fs.read_bytes(Process.arg(2u32)) { Ok(v) => v, Err(_) => { Process.exit(1i32); return } }
+        let names: [str] = ["id", "name", "score"]
+        let types: [ColType] = [.Int64, .Utf8, .Float64]
+        let df = match parse_ndjson_frame(b.as_slice(), names, types) {
+            Ok(d) => d,
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
+        let nd = write_ndjson_frame(df)
+        let _ = write_all(Process.arg(3u32), nd.as_bytes())
+        let back = match parse_ndjson_frame(nd.as_bytes(), names, types) {
+            Ok(d) => d,
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
+        let _ = write_all(Process.arg(4u32), back.format_tsv().as_bytes())
+        println("OK ndjson-roundtrip-generic")
+        return
+    }
+    if cmd == "round2-probes" && Process.arg_count() >= 4u32 {
+        // 1. UTF-8 + control-char plan JSON
+        let ctrl_src = String.from("café\x08\x01")
+        let rep = PlanReport {
+            source_name: ctrl_src,
+            input_rows: 1usize,
+            input_cols: 1usize,
+            pushed_predicates: 0usize,
+            projected_columns: Vec.new(),
+            pruned_columns: 0usize,
+            materializations: 0usize,
+            steps: Vec.new(),
+            streaming_chunks: 1usize,
+            output_rows: 1usize,
+            output_cols: 1usize,
+            peak_bytes: 0usize,
+        }
+        let _ = write_all(Process.arg(2u32), plan_report_to_json(rep).as_bytes())
+        // 2. UTF-8 + NaN/Inf SVG charts
+        let nan = 0.0f64 / 0.0f64
+        let inf = 1.0f64 / 0.0f64
+        let ninf = -1.0f64 / 0.0f64
+        let mut labels: Vec<String> = Vec.new()
+        labels.push(String.from("café"))
+        labels.push(String.from("a&b<c>"))
+        labels.push(String.from("東京"))
+        let mut vals: Vec<f64> = Vec.new()
+        vals.push(nan); vals.push(inf); vals.push(12.5f64)
+        let bar = render_bar_chart_svg("café chart", labels.as_slice(), vals.as_slice(), 320u32, 180u32)
+        let _ = write_all(Process.arg(3u32), bar.as_bytes())
+        let mut hvals: Vec<f64> = Vec.new()
+        hvals.push(nan); hvals.push(ninf); hvals.push(1.0f64); hvals.push(2.0f64)
+        let _ = render_line_chart_svg("café line", labels.as_slice(), vals.as_slice(), 320u32, 180u32)
+        let _ = render_histogram_svg("café hist", hvals.as_slice(), 4usize, 320u32, 180u32)
+        // 3. Wrong column types return Err(.TypeMismatch) instead of trapping
+        let mut id_col = Column.new_empty("id", .Int64)
+        let mut name_col = Column.new_empty("name", .Utf8)
+        id_col.push_i64(1i64); name_col.push_str("café")
+        let mut cols: Vec<Column> = Vec.new()
+        cols.push(id_col); cols.push(name_col)
+        let df = match DataFrame.from_columns(take cols) {
+            Ok(d) => d,
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
+        let gcols: [str] = []
+        let aggs: [AggSpec] = [AggSpec { col: String.from("name"), kind: .Sum, alias: String.from("s") }]
+        match group_by_agg(df, gcols, aggs) {
+            Ok(_) => { Console.eprintln("expected TypeMismatch on Sum(Utf8)"); Process.exit(1i32); return }
+            Err(e) => {
+                match e.kind {
+                    .TypeMismatch => {}
+                    _ => { Console.eprintln("wrong error kind on Sum(Utf8)"); Process.exit(1i32); return }
+                }
+            }
+        }
+        let mut df2 = match parse_csv_frame("id,name,score\n1,\"café\",1.5\n".as_bytes(), ["id", "name", "score"], [.Int64, .Utf8, .Float64]) {
+            Ok(d) => d,
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
+        let ws = WindowSpec {
+            partition_col: String.new(),
+            order_col: String.from("id"),
+            value_col: String.from("name"),
+            kind: .RunningSum,
+            param: 0usize,
+            desc: false,
+            alias: String.from("rs"),
+        }
+        match apply_window(mut df2, ws) {
+            Ok(_) => { Console.eprintln("expected TypeMismatch on RunningSum(Utf8)"); Process.exit(1i32); return }
+            Err(e) => {
+                match e.kind {
+                    .TypeMismatch => {}
+                    _ => { Console.eprintln("wrong error kind on RunningSum(Utf8)"); Process.exit(1i32); return }
+                }
+            }
+        }
+        println("OK round2-probes")
+        return
     }
     Console.eprintln("ERR unknown_command")
     Process.exit(2i32)

@@ -203,7 +203,7 @@ impl Column {
                 push_i64_dec(mut out, v)
             }
             .Float64 => {
-                push_f64_fixed4(mut out, self.f64_vals[row])
+                push_f64_full(mut out, self.f64_vals[row])
             }
             .Bool => {
                 out.push_str(if self.bool_vals[row] != 0u8 { "true" } else { "false" })
@@ -225,15 +225,120 @@ pub fn push_i64_dec(mut out: String, v: i64) {
     }
 }
 
-pub fn push_f64_fixed4(mut out: String, v: f64) {
+pub fn bytes_to_utf8(raw: [u8]) -> Result<String, DfError> {
+    match String.from_utf8(raw) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(df_err(.InvalidData, "invalid utf-8 byte sequence")),
+    }
+}
+
+pub fn push_f64_full(mut out: String, v: f64) {
     if v != v {
         out.push_str("NaN")
+        return
+    }
+    if (v - v) != 0.0f64 {
+        if v < 0.0f64 { out.push_str("-Infinity") } else { out.push_str("Infinity") }
+        return
+    }
+    if v == 0.0f64 {
+        if (v.to_bits() >> 63u32) != 0u64 { out.push_str("-0.0") } else { out.push_str("0.0") }
         return
     }
     let mut x = v
     if x < 0.0f64 {
         out.push_str("-")
         x = 0.0f64 - x
+    }
+    let mut exp = 0i32
+    while x >= 1.0e16f64 { x = x * 1.0e-16f64; exp += 16i32 }
+    while x < 1.0e-16f64 { x = x * 1.0e16f64; exp -= 16i32 }
+    while x >= 10.0f64 { x = x * 0.1f64; exp += 1i32 }
+    while x < 1.0f64 { x = x * 10.0f64; exp -= 1i32 }
+    let mut scaled = (x * 1.0e14f64 + 0.5f64).trunc_i64().to_u64()
+    if scaled >= 1000000000000000u64 {
+        scaled = scaled / 10u64
+        exp += 1i32
+    }
+    let mut digits_rev: Vec<u8> = Vec.with_capacity(16usize)
+    let mut rem = scaled
+    let mut k = 0usize
+    while k < 15usize {
+        digits_rev.push((48u64 + (rem % 10u64)).to_u8())
+        rem = rem / 10u64
+        k += 1usize
+    }
+    let mut digits: Vec<u8> = Vec.with_capacity(16usize)
+    let mut i = 15usize
+    while i > 0usize {
+        i -= 1usize
+        digits.push(digits_rev[i])
+    }
+    let mut sig_len = 15usize
+    while sig_len > 1usize && digits[sig_len - 1usize] == 48u8 {
+        sig_len -= 1usize
+    }
+    let mut buf: Vec<u8> = Vec.with_capacity(32usize)
+    if exp >= -6i32 && exp < 15i32 {
+        if exp < 0i32 {
+            buf.push(48u8)
+            buf.push(46u8)
+            let mut z = 0i32
+            let zeros = 0i32 - exp - 1i32
+            while z < zeros { buf.push(48u8); z += 1i32 }
+            let mut j = 0usize
+            while j < sig_len { buf.push(digits[j]); j += 1usize }
+        } else {
+            let int_len = (exp + 1i32).to_usize()
+            let mut j = 0usize
+            while j < int_len {
+                if j < sig_len { buf.push(digits[j]) } else { buf.push(48u8) }
+                j += 1usize
+            }
+            buf.push(46u8)
+            if sig_len <= int_len {
+                buf.push(48u8)
+            } else {
+                while j < sig_len { buf.push(digits[j]); j += 1usize }
+            }
+        }
+        if let Ok(s) = String.from_utf8(buf.as_slice()) { out.push_str(s.as_str()) }
+    } else {
+        buf.push(digits[0usize])
+        if sig_len > 1usize {
+            buf.push(46u8)
+            let mut j = 1usize
+            while j < sig_len { buf.push(digits[j]); j += 1usize }
+        }
+        buf.push(101u8)
+        if let Ok(s) = String.from_utf8(buf.as_slice()) { out.push_str(s.as_str()) }
+        if exp < 0i32 {
+            out.push_str("-")
+            out.push_u64_dec((0i32 - exp).to_u64())
+        } else {
+            out.push_str("+")
+            out.push_u64_dec(exp.to_u64())
+        }
+    }
+}
+
+pub fn push_f64_fixed4(mut out: String, v: f64) {
+    if v != v {
+        out.push_str("NaN")
+        return
+    }
+    if (v - v) != 0.0f64 {
+        if v < 0.0f64 { out.push_str("-Infinity") } else { out.push_str("Infinity") }
+        return
+    }
+    let mut x = v
+    if x < 0.0f64 {
+        out.push_str("-")
+        x = 0.0f64 - x
+    }
+    if x > 9.0e14f64 {
+        push_f64_full(mut out, x)
+        return
     }
     let scaled = (x * 10000.0f64 + 0.5f64).trunc_i64().to_u64()
     let whole = scaled / 10000u64

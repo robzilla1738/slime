@@ -3,24 +3,37 @@
 
 use super.frame.{push_f64_fixed4}
 
+fn is_finite_f64(v: f64) -> bool {
+    v == v && (v - v) == 0.0f64
+}
+
 fn push_xml_esc(mut out: String, s: str) {
     let b = s.as_bytes()
+    let mut buf: Vec<u8> = Vec.with_capacity(b.len())
     let mut i = 0usize
     while i < b.len() {
         let c = b[i]
-        if c == 60u8 { out.push_str("&lt;") }
-        else if c == 62u8 { out.push_str("&gt;") }
-        else if c == 38u8 { out.push_str("&amp;") }
-        else if c == 34u8 { out.push_str("&quot;") }
-        else if c == 39u8 { out.push_str("&apos;") }
-        else { let _ = out.push_scalar(c.to_u32()) }
+        if c == 60u8 { buf.push(38u8); buf.push(108u8); buf.push(116u8); buf.push(59u8) }
+        else if c == 62u8 { buf.push(38u8); buf.push(103u8); buf.push(116u8); buf.push(59u8) }
+        else if c == 38u8 { buf.push(38u8); buf.push(97u8); buf.push(109u8); buf.push(112u8); buf.push(59u8) }
+        else if c == 34u8 { buf.push(38u8); buf.push(113u8); buf.push(117u8); buf.push(111u8); buf.push(116u8); buf.push(59u8) }
+        else if c == 39u8 { buf.push(38u8); buf.push(97u8); buf.push(112u8); buf.push(111u8); buf.push(115u8); buf.push(59u8) }
+        else { buf.push(c) }
         i += 1usize
+    }
+    if let Ok(escaped) = String.from_utf8(buf.as_slice()) {
+        out.push_str(escaped.as_str())
     }
 }
 
 fn push_f64_2(mut out: String, v: f64) {
+    if !is_finite_f64(v) {
+        out.push_str("0.00")
+        return
+    }
     let mut x = v
     if x < 0.0f64 { out.push_str("-"); x = 0.0f64 - x }
+    if x > 9.0e15f64 { x = 9.0e15f64 }
     let sc = (x * 100.0f64 + 0.5f64).trunc_i64().to_u64()
     out.push_u64_dec(sc / 100u64)
     out.push_str(".")
@@ -95,7 +108,7 @@ pub fn render_bar_chart_svg(title: str, labels: [String], values: [f64], width: 
     let mut max_v = 1.0f64
     let mut i = 0usize
     while i < n {
-        if values[i] > max_v { max_v = values[i] }
+        if is_finite_f64(values[i]) && values[i] > max_v { max_v = values[i] }
         i += 1usize
     }
     push_grid(mut out, pad_l, pad_t, plot_w, plot_h, 0.0f64, max_v)
@@ -104,7 +117,7 @@ pub fn render_bar_chart_svg(title: str, labels: [String], values: [f64], width: 
         let bw = slot * 0.65f64
         i = 0usize
         while i < n {
-            let v = if values[i] < 0.0f64 { 0.0f64 } else { values[i] }
+            let v = if !is_finite_f64(values[i]) || values[i] < 0.0f64 { 0.0f64 } else { values[i] }
             let bh = (v / max_v) * plot_h
             let x = pad_l + i.to_f64() * slot + (slot - bw) * 0.5f64
             let y = pad_t + plot_h - bh
@@ -143,18 +156,23 @@ pub fn render_line_chart_svg(title: str, xs: [String], ys: [f64], width: u32, he
     let n = if xs.len() < ys.len() { xs.len() } else { ys.len() }
     let mut min_v = 0.0f64
     let mut max_v = 1.0f64
-    if n > 0usize {
-        min_v = ys[0usize]
-        max_v = ys[0usize]
-        let mut i = 1usize
-        while i < n {
-            if ys[i] < min_v { min_v = ys[i] }
-            if ys[i] > max_v { max_v = ys[i] }
-            i += 1usize
+    let mut has_fin = false
+    let mut fi = 0usize
+    while fi < n {
+        if is_finite_f64(ys[fi]) {
+            if !has_fin {
+                min_v = ys[fi]
+                max_v = ys[fi]
+                has_fin = true
+            } else {
+                if ys[fi] < min_v { min_v = ys[fi] }
+                if ys[fi] > max_v { max_v = ys[fi] }
+            }
         }
-        if max_v <= min_v {
-            max_v = min_v + 1.0f64
-        }
+        fi += 1usize
+    }
+    if has_fin && max_v <= min_v {
+        max_v = min_v + 1.0f64
     }
     push_grid(mut out, pad_l, pad_t, plot_w, plot_h, min_v, max_v)
     if n > 0usize {
@@ -163,7 +181,8 @@ pub fn render_line_chart_svg(title: str, xs: [String], ys: [f64], width: u32, he
         let mut i = 0usize
         while i < n {
             let x = pad_l + (i.to_f64() / denom) * plot_w
-            let y = pad_t + plot_h * (1.0f64 - (ys[i] - min_v) / (max_v - min_v))
+            let yv = if is_finite_f64(ys[i]) { ys[i] } else { min_v }
+            let y = pad_t + plot_h * (1.0f64 - (yv - min_v) / (max_v - min_v))
             if i > 0usize { out.push_str(" ") }
             push_f64_2(mut out, x)
             out.push_str(",")
@@ -174,7 +193,8 @@ pub fn render_line_chart_svg(title: str, xs: [String], ys: [f64], width: u32, he
         i = 0usize
         while i < n {
             let x = pad_l + (i.to_f64() / denom) * plot_w
-            let y = pad_t + plot_h * (1.0f64 - (ys[i] - min_v) / (max_v - min_v))
+            let yv = if is_finite_f64(ys[i]) { ys[i] } else { min_v }
+            let y = pad_t + plot_h * (1.0f64 - (yv - min_v) / (max_v - min_v))
             out.push_str("<circle cx=\"")
             push_f64_2(mut out, x)
             out.push_str("\" cy=\"")
@@ -205,21 +225,38 @@ pub fn render_histogram_svg(title: str, vals: [f64], bins: usize, width: u32, he
         counts.push(0.0f64)
         b += 1usize
     }
-    if vals.len() > 0usize {
-        let mut lo = vals[0usize]
-        let mut hi = vals[0usize]
-        let mut i = 1usize
-        while i < vals.len() {
-            if vals[i] < lo { lo = vals[i] }
-            if vals[i] > hi { hi = vals[i] }
-            i += 1usize
+    let mut lo = 0.0f64
+    let mut hi = 0.0f64
+    let mut has_fin = false
+    let mut fi = 0usize
+    while fi < vals.len() {
+        if is_finite_f64(vals[fi]) {
+            if !has_fin {
+                lo = vals[fi]
+                hi = vals[fi]
+                has_fin = true
+            } else {
+                if vals[fi] < lo { lo = vals[fi] }
+                if vals[fi] > hi { hi = vals[fi] }
+            }
         }
+        fi += 1usize
+    }
+    if has_fin {
         let span = if hi > lo { hi - lo } else { 1.0f64 }
-        i = 0usize
+        let mut i = 0usize
         while i < vals.len() {
-            let mut bi = ((vals[i] - lo) / span * nb.to_f64()).trunc_i32().to_usize()
-            if bi >= nb { bi = nb - 1usize }
-            counts[bi] += 1.0f64
+            if is_finite_f64(vals[i]) {
+                let bi_f = ((vals[i] - lo) / span) * nb.to_f64()
+                let bi = if !is_finite_f64(bi_f) || bi_f <= 0.0f64 {
+                    0usize
+                } else if bi_f >= nb.to_f64() {
+                    nb - 1usize
+                } else {
+                    bi_f.trunc_i32().to_usize()
+                }
+                counts[bi] += 1.0f64
+            }
             i += 1usize
         }
         b = 0usize

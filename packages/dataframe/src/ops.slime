@@ -212,7 +212,7 @@ fn col_cell_cmp_nulls_last(col: Column, r1: usize, r2: usize) -> i32 {
     }
 }
 
-/// Stable merge-sort of row indices (preserves original order on ties; NULLs sort last for ASC, first for DESC).
+/// Stable merge-sort of row indices (preserves original order on ties; NULLs sort last for both ASC and DESC, matching SQLite).
 pub fn sort_indices_by(col: Column, desc: bool, rows: usize) -> Vec<usize> {
     let mut idxs: Vec<usize> = Vec.with_capacity(rows)
     let mut i = 0usize
@@ -404,7 +404,26 @@ pub fn group_by_agg(df: DataFrame, group_cols: [str], aggs: [AggSpec]) -> Result
     while a < aggs.len() {
         match aggs[a].kind {
             .CountRows => { a_idxs.push(0usize) }
-            _ => { a_idxs.push(df.col_index(aggs[a].col.as_str())?) }
+            _ => {
+                let ci = df.col_index(aggs[a].col.as_str())?
+                let ty = df.cols[ci].ty
+                match aggs[a].kind {
+                    .Sum => {
+                        match ty {
+                            .Utf8 | .Bool => { return Err(df_err(.TypeMismatch, "sum requires numeric column")) }
+                            _ => {}
+                        }
+                    }
+                    .Mean | .Stddev => {
+                        match ty {
+                            .Utf8 => { return Err(df_err(.TypeMismatch, "mean/stddev requires numeric or bool column")) }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                a_idxs.push(ci)
+            }
         }
         a += 1usize
     }
@@ -582,6 +601,24 @@ pub fn apply_window(mut df: DataFrame, spec: WindowSpec) -> Result<(), DfError> 
         _ => true,
     }
     let val_ci = if need_val { df.col_index(spec.value_col.as_str())? } else { 0usize }
+    if need_val {
+        let vty = df.cols[val_ci].ty
+        match spec.kind {
+            .RunningSum => {
+                match vty {
+                    .Utf8 | .Bool => { return Err(df_err(.TypeMismatch, "running sum requires numeric column")) }
+                    _ => {}
+                }
+            }
+            .MovingAvg => {
+                match vty {
+                    .Utf8 => { return Err(df_err(.TypeMismatch, "moving avg requires numeric or bool column")) }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
     let out_ty: ColType = match spec.kind {
         .RowNumber | .Rank | .DenseRank => .Int64,
         .MovingAvg => .Float64,

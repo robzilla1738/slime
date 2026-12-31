@@ -33,12 +33,12 @@ def run_slime(slime_bin: str, work_dir: Path, slime_file: Path, extra_args: list
             (tmp / "src/main.slime").write_text(slime_file.read_text(encoding="utf-8"), encoding="utf-8")
             cmd = [slime_bin, "run", str(tmp)]
             if extra_args:
-                cmd.extend(["--", *extra_args])
+                cmd.extend(extra_args)
             proc = subprocess.run(cmd, cwd=work_dir, env=env, capture_output=True, text=True)
             return proc.returncode, proc.stdout, proc.stderr
     cmd = [slime_bin, "run", str(slime_file)]
     if extra_args:
-        cmd.extend(["--", *extra_args])
+        cmd.extend(extra_args)
     proc = subprocess.run(cmd, cwd=work_dir, env=env, capture_output=True, text=True)
     return proc.returncode, proc.stdout, proc.stderr
 
@@ -72,7 +72,9 @@ def execute_notebook(slime_bin: str, nb_path: Path, out_path: Path, df_pkg_dir: 
             code = cell.get("source", "")
             if cell.get("persist_preamble"):
                 preamble.append(code)
-            main_src = "\n".join(preamble) + ("\n" if preamble else "") + code
+                main_src = "\n".join(preamble)
+            else:
+                main_src = "\n".join(preamble) + ("\n" if preamble else "") + code
             main_file = src_dir / "main.slime"
             main_file.write_text(main_src, encoding="utf-8")
             env = os.environ.copy()

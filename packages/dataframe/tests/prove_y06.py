@@ -357,6 +357,143 @@ def test_notebook_service_and_pyhost(
     print(f"PASS notebook + script + orders_service + Python ctypes host (rev={rev}, paid={paid}, net={net})")
 
 
+def test_round2_regressions(slime_bin: str, df_pkg: Path, cli_bin: str, tmp: Path) -> None:
+    import struct
+
+    # 1. UTF-8 round-trip (café / 東京) + control-char JSON escaping + NaN/Inf SVG + Sum/RunningSum(Utf8)
+    r2 = run_cmd([cli_bin, "round2-probes", "plan_ctrl.json", "utf8_nan.svg"], tmp, grant_root=tmp)
+    assert r2.stdout.strip() == "OK round2-probes", r2.stdout
+    plan_txt = (tmp / "plan_ctrl.json").read_text(encoding="utf-8")
+    plan_obj = json.loads(plan_txt)
+    assert plan_obj["source"] == "café\x08\x01", repr(plan_obj)
+    assert (tmp / "plan_ctrl.json").read_bytes().count(b"caf\xc3\xa9") == 1
+    svg_bytes = (tmp / "utf8_nan.svg").read_bytes()
+    assert b"caf\xc3\xa9" in svg_bytes and b"\xe6\x9d\xb1\xe4\xba\xac" in svg_bytes, svg_bytes
+    ET.fromstring(svg_bytes.decode("utf-8"))
+
+    # 2. CSV: UTF-8, embedded newline, high-precision floats, unclosed quote, i64 overflow
+    good_csv = 'id,name,score\n1,"café",1.23456789\n2,"hello\nworld",0.00001\n3,"東京",42.0\n'.encode("utf-8")
+    (tmp / "r2_good.csv").write_bytes(good_csv)
+    run_cmd([cli_bin, "csv-roundtrip-generic", "r2_good.csv", "r2_out.csv", "r2_out.tsv"], tmp, grant_root=tmp)
+    out_csv = (tmp / "r2_out.csv").read_text(encoding="utf-8")
+    assert "1.23456789" in out_csv and "0.00001" in out_csv, out_csv
+    tsv_bytes = (tmp / "r2_out.tsv").read_bytes()
+    assert b"caf\xc3\xa9" in tsv_bytes and b"\xe6\x9d\xb1\xe4\xba\xac" in tsv_bytes and b"hello\nworld" in tsv_bytes, tsv_bytes
+
+    for label, payload in [
+        ("unclosed_quote", b'id,name,score\n1,"unclosed,1.0\n'),
+        ("trailing_quote_junk", b'id,name,score\n1,"ok"junk,1.0\n'),
+        ("i64_overflow", b"id,name,score\n99999999999999999999999999,a,1.0\n"),
+    ]:
+        p = tmp / f"bad_{label}.csv"
+        p.write_bytes(payload)
+        res = run_cmd([cli_bin, "csv-roundtrip-generic", p.name, "x.csv", "x.tsv"], tmp, grant_root=tmp, check=False)
+        assert res.returncode == 1, (label, res.returncode, res.stderr)
+        assert "trap" not in res.stderr.lower() and "overflow" != res.stderr.strip().lower(), (label, res.stderr)
+
+    # 3. NDJSON: UTF-8, high-precision floats, trailing garbage, trailing comma, truncated, dup keys
+    good_nd = (
+        '{"id":1,"name":"café","score":1.23456789}\n'
+        '{"id":2,"name":"東京","score":0.00001}\n'
+    ).encode("utf-8")
+    (tmp / "r2_good.ndjson").write_bytes(good_nd)
+    run_cmd([cli_bin, "ndjson-roundtrip-generic", "r2_good.ndjson", "r2_out.ndjson", "r2_nd.tsv"], tmp, grant_root=tmp)
+    out_nd = (tmp / "r2_out.ndjson").read_text(encoding="utf-8")
+    assert "1.23456789" in out_nd and "0.00001" in out_nd, out_nd
+    assert b"caf\xc3\xa9" in (tmp / "r2_nd.tsv").read_bytes()
+
+    for label, payload in [
+        ("trailing_garbage", b'{"id":1,"name":"a","score":1.0}GARBAGE\n'),
+        ("trailing_comma", b'{"id":1,"name":"a","score":1.0,}\n'),
+        ("truncated_val", b'{"id":\n'),
+        ("dup_key", b'{"id":1,"id":2,"name":"a","score":1.0}\n'),
+    ]:
+        p = tmp / f"bad_{label}.ndjson"
+        p.write_bytes(payload)
+        res = run_cmd([cli_bin, "ndjson-roundtrip-generic", p.name, "x.nd", "x.tsv"], tmp, grant_root=tmp, check=False)
+        assert res.returncode == 1, (label, res.returncode, res.stderr)
+        assert "outofbounds" not in res.stderr.lower() and "trap" not in res.stderr.lower(), (label, res.stderr)
+
+    dup_stream = tmp / "dup_stream.ndjson"
+    dup_stream.write_bytes(b'{"id":1,"id":2,"name":"a"}\n')
+    res_dup = run_cmd([cli_bin, "stream-ndjson", dup_stream.name, "name", "id", "10", "4096"], tmp, grant_root=tmp, check=False)
+    assert res_dup.returncode == 1 and "duplicate" in res_dup.stderr.lower(), (res_dup.returncode, res_dup.stderr)
+
+    # 4. Arrow IPC & Parquet UTF-8 round-trip + negative bodyLength + trailing junk + multi-RG + dict rejection
+    utf8_tbl = pa.table({
+        "order_id": pa.array([1, 2, 3, 4, 5], type=pa.int64()),
+        "region": pa.array(["café", "東京", None, "naïve", "east"], type=pa.string()),
+    })
+    utf8_ar = tmp / "utf8.arrow"
+    with utf8_ar.open("wb") as fh:
+        w = pa_ipc.new_stream(fh, utf8_tbl.schema)
+        w.write_table(utf8_tbl)
+        w.close()
+    run_cmd([cli_bin, "arrow-read", utf8_ar.name, "utf8_ar.tsv"], tmp, grant_root=tmp)
+    ar_bytes = (tmp / "utf8_ar.tsv").read_bytes()
+    assert b"caf\xc3\xa9" in ar_bytes and b"\xe6\x9d\xb1\xe4\xba\xac" in ar_bytes, ar_bytes
+
+    # Negative bodyLength in Arrow IPC message header (schema message bodyLength sits at offset 8 + root + 16)
+    bad_ar = bytearray(utf8_ar.read_bytes())
+    meta_len = struct.unpack_from("<I", bad_ar, 4)[0]
+    root_off = struct.unpack_from("<I", bad_ar, 8)[0]
+    bl_off = 8 + root_off + 16
+    struct.pack_into("<q", bad_ar, bl_off, -1)
+    (tmp / "neg_bl.arrow").write_bytes(bytes(bad_ar))
+    res_neg = run_cmd([cli_bin, "arrow-read", "neg_bl.arrow", "x.tsv"], tmp, grant_root=tmp, check=False)
+    assert res_neg.returncode == 1 and "trap" not in res_neg.stderr.lower(), (res_neg.returncode, res_neg.stderr)
+
+    # Trailing bytes after Arrow IPC EOS
+    (tmp / "trail.arrow").write_bytes(utf8_ar.read_bytes() + b"JUNK")
+    res_tr = run_cmd([cli_bin, "arrow-read", "trail.arrow", "x.tsv"], tmp, grant_root=tmp, check=False)
+    assert res_tr.returncode == 1, (res_tr.returncode, res_tr.stderr)
+
+    # Multi-row-group Parquet (5 rows, row_group_size=2 -> 3 row groups) + UTF-8
+    mrg_pq = tmp / "multi_rg.parquet"
+    pq.write_table(utf8_tbl, mrg_pq, compression="NONE", use_dictionary=False, row_group_size=2)
+    run_cmd([cli_bin, "parquet-read", mrg_pq.name, "multi_rg.tsv"], tmp, grant_root=tmp)
+    _, mrg_rows = read_tsv(tmp / "multi_rg.tsv")
+    assert len(mrg_rows) == 5, mrg_rows
+    mrg_bytes = (tmp / "multi_rg.tsv").read_bytes()
+    assert b"caf\xc3\xa9" in mrg_bytes and b"\xe6\x9d\xb1\xe4\xba\xac" in mrg_bytes, mrg_bytes
+
+    # Dictionary-encoded Parquet rejected cleanly as UnsupportedFeature
+    dict_pq = tmp / "dict.parquet"
+    pq.write_table(utf8_tbl, dict_pq, compression="NONE", use_dictionary=True)
+    res_dict = run_cmd([cli_bin, "parquet-read", dict_pq.name, "x.tsv"], tmp, grant_root=tmp, check=False)
+    assert res_dict.returncode == 1 and "encoding" in res_dict.stderr.lower(), (res_dict.returncode, res_dict.stderr)
+
+    # 5. Notebook persist_preamble + script mode with extra slime run flags (no '--')
+    nb_pre = tmp / "pre.slime-nb.json"
+    nb_pre.write_text(json.dumps({
+        "format": "slime-notebook-v1",
+        "cells": [
+            {
+                "id": "p0",
+                "type": "code",
+                "persist_preamble": True,
+                "source": "fn helper_val() -> i64 { 42i64 }\npub fn main() uses { Console } { println(\"p0\") }\n",
+            },
+            {
+                "id": "p1",
+                "type": "code",
+                "source": "use dataframe.{OrderRow}\nfn check_it() -> i64 { helper_val() }\n",
+            },
+        ],
+    }), encoding="utf-8")
+    nb_pre_out = tmp / "pre_out.json"
+    run_cmd([sys.executable, "-B", str(df_pkg / "notebook/slime_nb.py"), slime_bin, "notebook", str(nb_pre), str(nb_pre_out), str(df_pkg)], tmp)
+    pre_res = json.loads(nb_pre_out.read_text(encoding="utf-8"))
+    assert all(c["exit_code"] == 0 for c in pre_res["cells"] if c["type"] == "code"), pre_res
+
+    scr_vm = run_cmd(
+        [sys.executable, "-B", str(df_pkg / "notebook/slime_nb.py"), slime_bin, "script", str(df_pkg / "notebook/orders_script.slime"), str(df_pkg), "--backend", "vm"],
+        tmp,
+    )
+    assert scr_vm.stdout.strip() == "rev=5900 paid=2000", scr_vm.stdout
+    print("PASS Round 2 regressions (UTF-8, CSV RFC4180/overflow/precision, NDJSON, Arrow, multi-RG/dict Parquet, TypeMismatch/NaN, JSON ctrl, notebook preamble/script)")
+
+
 def main() -> int:
     if len(sys.argv) != 5:
         print("usage: prove_y06.py <slime-bin> <dataframe-cli> <orders-service> <libdf_pyhost.dylib>", file=sys.stderr)
@@ -371,6 +508,7 @@ def main() -> int:
         test_adapters_arrow_parquet_ndjson(cli_bin, opath, tmp)
         test_streaming_larger_than_budget(cli_bin, tmp)
         test_notebook_service_and_pyhost(slime_bin, df_pkg, svc_bin, dylib, opath, db, tmp)
+        test_round2_regressions(slime_bin, df_pkg, cli_bin, tmp)
     print("ALL Y06 PROOFS PASSED")
     return 0
 
