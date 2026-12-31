@@ -145,6 +145,11 @@ pub fn bind(
         let output = indirect_result.then(|| wrapper.add_param("out", output_ty, true, span));
         wrapper.is_pub = true;
         wrapper.needs = func.needs.clone();
+        // Keep the source function's return-loan contract when returning directly.
+        if !indirect_result {
+            wrapper.return_loan_shared_mask = func.return_loan_shared_mask;
+            wrapper.return_loan_mut_mask = func.return_loan_mut_mask;
+        }
         let mut args = Vec::new();
         let mut borrows = Vec::new();
         let mut borrowed_args = Vec::new();
@@ -410,4 +415,233 @@ fn is_record(ty: &AbiType) -> bool {
             | AbiType::Vec4
             | AbiType::Mat4
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slime_interop::{AbiFunc, AbiParam};
+    use slime_mir::{Operand, Rvalue, Span, Terminator};
+
+    fn slice_abi(mutable: bool) -> AbiType {
+        AbiType::Slice {
+            elem: Box::new(AbiType::U8),
+            mutable,
+        }
+    }
+
+    fn export_fn(name: &str, params: Vec<AbiType>, ret: AbiType) -> AbiFunc {
+        AbiFunc {
+            name: name.to_owned(),
+            export_symbol: name.to_owned(),
+            params: params
+                .into_iter()
+                .enumerate()
+                .map(|(i, ty)| AbiParam {
+                    name: format!("p{i}"),
+                    ty,
+                })
+                .collect(),
+            ret,
+            no_alloc: false,
+            doc: None,
+        }
+    }
+
+    #[test]
+    fn direct_wrapper_preserves_shared_and_mut_return_loan_masks() {
+        let span = Span::synthetic();
+        let mut mir = Module::new("loan_masks");
+        let shared_slice = Type::Slice {
+            elem: Box::new(Type::U32),
+            mutable: false,
+        };
+        let mut_slice = Type::Slice {
+            elem: Box::new(Type::U32),
+            mutable: true,
+        };
+        let mut f = Function::new("pick_mut", mut_slice.clone(), span);
+        f.is_pub = true;
+        let _a = f.add_param("a", shared_slice, false, span);
+        let b = f.add_param("b", mut_slice.clone(), true, span);
+        let c = f.add_param("c", mut_slice, true, span);
+        f.return_loan_mut_mask = 0b110;
+        let entry = f.add_block();
+        let pick = f.add_block();
+        let alt = f.add_block();
+        f.block_mut(entry).set_term(Terminator::Branch {
+            cond: Operand::Const(ConstValue::Bool(true)),
+            then_block: pick,
+            else_block: alt,
+            span,
+        });
+        f.block_mut(pick).set_term(Terminator::Return {
+            value: Operand::move_local(b),
+            span,
+        });
+        f.block_mut(alt).set_term(Terminator::Return {
+            value: Operand::move_local(c),
+            span,
+        });
+        mir.add_function(f);
+
+        let mut api = ExportModule::new("loan_masks");
+        api.functions.push(export_fn(
+            "pick_mut",
+            vec![slice_abi(false), slice_abi(true), slice_abi(true)],
+            slice_abi(true),
+        ));
+
+        let mut exports = vec!["pick_mut".to_owned()];
+        let mut aliases = Vec::new();
+        bind(
+            &mut mir,
+            &api,
+            &mut exports,
+            &mut aliases,
+            Some("x86_64-unknown-linux-gnu"),
+        )
+        .expect("direct 64-bit wrapper should preserve mut return loans");
+        let wrapper = mir
+            .func_by_name("__slime_record_pick_mut")
+            .expect("wrapper function");
+        assert_eq!(wrapper.return_loan_shared_mask, 0);
+        assert_eq!(wrapper.return_loan_mut_mask, 0b110);
+
+        let mut tampered = mir.clone();
+        let w = tampered
+            .functions
+            .iter_mut()
+            .find(|func| func.name == "__slime_record_pick_mut")
+            .expect("wrapper function");
+        w.return_loan_mut_mask = 0;
+        let errs = slime_mir::verify_module(&tampered).expect_err("clearing mut mask must fail");
+        assert!(errs.iter().any(|d| d.code == "E_BORROW_ESCAPE"), "{errs:?}");
+    }
+
+    #[test]
+    fn direct_wrapper_preserves_mixed_shared_and_mut_return_loan_masks() {
+        let span = Span::synthetic();
+        let mut mir = Module::new("loan_masks_mixed");
+        let shared_slice = Type::Slice {
+            elem: Box::new(Type::U32),
+            mutable: false,
+        };
+        let mut_slice = Type::Slice {
+            elem: Box::new(Type::U32),
+            mutable: true,
+        };
+        let mut f = Function::new("pick_shared", shared_slice.clone(), span);
+        f.is_pub = true;
+        let a = f.add_param("a", shared_slice.clone(), false, span);
+        let b = f.add_param("b", mut_slice, true, span);
+        f.return_loan_shared_mask = 0b11;
+        let entry = f.add_block();
+        let pick = f.add_block();
+        let alt = f.add_block();
+        f.block_mut(entry).set_term(Terminator::Branch {
+            cond: Operand::Const(ConstValue::Bool(false)),
+            then_block: pick,
+            else_block: alt,
+            span,
+        });
+        f.block_mut(pick).set_term(Terminator::Return {
+            value: Operand::move_local(a),
+            span,
+        });
+        let view = f.add_local("view", shared_slice, false, span);
+        f.block_mut(alt).push(Statement::Assign {
+            place: Place::local(view),
+            rvalue: Rvalue::Subslice {
+                place: Place::local(b),
+                start: Operand::Const(ConstValue::U64(0)),
+                end: Operand::Const(ConstValue::U64(1)),
+                mutable: false,
+            },
+            span,
+        });
+        f.block_mut(alt).set_term(Terminator::Return {
+            value: Operand::move_local(view),
+            span,
+        });
+        mir.add_function(f);
+
+        let mut api = ExportModule::new("loan_masks_mixed");
+        api.functions.push(export_fn(
+            "pick_shared",
+            vec![slice_abi(false), slice_abi(true)],
+            slice_abi(false),
+        ));
+
+        let mut exports = vec!["pick_shared".to_owned()];
+        let mut aliases = Vec::new();
+        bind(
+            &mut mir,
+            &api,
+            &mut exports,
+            &mut aliases,
+            Some("x86_64-unknown-linux-gnu"),
+        )
+        .expect("direct 64-bit wrapper should preserve shared return loans");
+        let wrapper = mir
+            .func_by_name("__slime_record_pick_shared")
+            .expect("wrapper function");
+        assert_eq!(wrapper.return_loan_shared_mask, 0b11);
+        assert_eq!(wrapper.return_loan_mut_mask, 0);
+    }
+
+    #[test]
+    fn indirect_wrapper_clears_return_loan_masks_for_unit_return() {
+        let span = Span::synthetic();
+        let mut mir = Module::new("loan_masks_indirect");
+        let str_ty = Type::Slice {
+            elem: Box::new(Type::U32),
+            mutable: false,
+        };
+        let pair_ty = Type::Tuple(vec![str_ty.clone(), str_ty.clone()]);
+        let mut f = Function::new("pair_text", pair_ty, span);
+        f.is_pub = true;
+        let a = f.add_param("a", str_ty.clone(), false, span);
+        let b = f.add_param("b", str_ty, false, span);
+        f.return_loan_shared_mask = 0b11;
+        let entry = f.add_block();
+        let out = f.add_local("out", f.ret_ty.clone(), false, span);
+        f.block_mut(entry).push(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::Aggregate {
+                kind: slime_mir::AggregateKind::Tuple,
+                operands: vec![Operand::move_local(a), Operand::move_local(b)],
+            },
+            span,
+        });
+        f.block_mut(entry).set_term(Terminator::Return {
+            value: Operand::move_local(out),
+            span,
+        });
+        mir.add_function(f);
+
+        let mut api = ExportModule::new("loan_masks_indirect");
+        api.functions.push(export_fn(
+            "pair_text",
+            vec![AbiType::Str, AbiType::Str],
+            AbiType::Tuple(vec![AbiType::Str, AbiType::Str]),
+        ));
+
+        let mut exports = vec!["pair_text".to_owned()];
+        let mut aliases = Vec::new();
+        bind(
+            &mut mir,
+            &api,
+            &mut exports,
+            &mut aliases,
+            Some("x86_64-unknown-linux-gnu"),
+        )
+        .expect("indirect wrapper should verify cleanly");
+        let wrapper = mir
+            .func_by_name("__slime_record_pair_text")
+            .expect("wrapper function");
+        assert_eq!(wrapper.ret_ty, Type::Unit);
+        assert_eq!(wrapper.return_loan_shared_mask, 0);
+        assert_eq!(wrapper.return_loan_mut_mask, 0);
+    }
 }

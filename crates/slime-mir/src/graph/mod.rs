@@ -16,6 +16,7 @@ use crate::span::Span;
 use crate::types::{FuncId, TrapCode, Type};
 
 mod fuse_mir;
+pub mod placement;
 mod plan;
 mod plan_memory;
 mod validate;
