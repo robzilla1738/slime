@@ -91,7 +91,9 @@ impl MultiHeadAttention {
         mut dv: Vec<f64>,
     ) -> Result<(), MlError> {
         let expect = seq * self.d_model
-        if dy.len() != expect || dq.len() != expect || dk.len() != expect || dv.len() != expect {
+        if seq == 0usize || q.len() != expect || k.len() != expect || v.len() != expect ||
+            dy.len() != expect || dq.len() != expect || dk.len() != expect || dv.len() != expect
+        {
             return Err(ml_err(.ShapeMismatch, dy.len(), 3u32))
         }
         let scale = 1.0f64 / sqrt(self.head_dim.to_f64())

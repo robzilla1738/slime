@@ -10,5 +10,5 @@ Pure Slime (`edition = "2026"`, zero `unsafe`, zero implicit capabilities) packa
 - `src/hash.slime`: pure FIPS-180-4 SHA-256 and exact IEEE-754 binary32 LE encoder (`sha256_f32_le`).
 - `src/train.slime`: replayable end-to-end training loops (`train_image_cnn`, `train_text_model`) producing identical `weights_sha256` digests for identical `(seed, data, config)`.
 - `src/error.slime`: tolerance-gated `select_chip_route` (selects Apple Neural Engine / Metal / external GPU only when available and within stated probe tolerance; fails closed on forced refusal).
-- `src/gpu_infer.slime`: `@cpu_gpu` inference kernels compiling to a `< 1 MB` web/Wasm build before weights (`7,780 B` raw / `5,077 B` gzip).
-- `bench/`: C++20 strict deterministic runner and live Apple M5 Max Metal 4 GPU trainer with SHA-256 comparison (`verify_m03.py`).
+- `src/gpu_infer.slime`: `@cpu_gpu` inference kernels compiling to a `< 1 MB` web/Wasm build before weights (`7,780–8,057 B` raw / `5,076–5,117 B` gzip).
+- Standalone cross-chip harness (`docs/v0.1.0/evidence/orders/M03/bench/`): C++20 strict deterministic runner and live Apple M5 Max Metal 4 GPU trainer with SHA-256 comparison (`verify_m03.py`), kept outside the package root so `packages/ml` stays 100% pure Slime with zero native inputs.

@@ -192,3 +192,30 @@ test "tolerance-gated AI chip selection refuses out-of-tolerance or missing acce
     assert(select_chip_route(Some(.AppleNeuralEngine), .WithinTol, 1.0e-4f64, true, 5.0e-4f64, true, 0.0f64, false, 0.0f64).is_err())
     assert(select_chip_route(Some(.ExternalGpu), .WithinTol, 1.0e-2f64, false, 0.0f64, true, 0.0f64, false, 0.0f64).is_err())
 }
+
+test "round2 review regressions: Inf quant, attention backward shape, LayerNorm Inf eps, CE Inf, Conv2d batch 0, Inf tol" {
+    let inf32 = 1.0f32 / 0.0f32
+    let mut bad_w = [0.0f32; 32]
+    bad_w[0usize] = inf32
+    assert(QuantInt8.quantize(2usize, 16usize, bad_w.as_slice()).is_err())
+    assert(QuantQ4Block.quantize(bad_w).is_err())
+    bad_w[0usize] = -inf32
+    assert(QuantInt8.quantize(2usize, 16usize, bad_w.as_slice()).is_err())
+    assert(QuantQ4Block.quantize(bad_w).is_err())
+
+    let mha = MultiHeadAttention.new(4usize, 2usize, true).unwrap()
+    let short_q = [0.1f64, 0.2f64]
+    let full = [0.0f64; 8]
+    let mut dq = zero_vec(8usize)
+    let mut dk = zero_vec(8usize)
+    let mut dv = zero_vec(8usize)
+    assert(mha.backward(short_q.as_slice(), full.as_slice(), full.as_slice(), full.as_slice(), 2usize, mut dq, mut dk, mut dv).is_err())
+
+    let inf64 = 1.0f64 / 0.0f64
+    assert(LayerNorm.init(4usize, inf64).is_err())
+    assert(softmax_cross_entropy([inf64, 0.0f64].as_slice(), [0u32].as_slice(), 2usize).is_err())
+    let mut crng = MlRng.seed(7u64)
+    let conv = Conv2d.init(1usize, 1usize, 2usize, 2usize, mut crng).unwrap()
+    assert(conv.forward([].as_slice(), 0usize, 2usize, 2usize).is_err())
+    assert(select_chip_route(None, .WithinTol, inf64, true, 0.0f64, true, 0.0f64, false, 0.0f64).is_err())
+}

@@ -109,7 +109,17 @@ fn require_onnx_shape(g: OnnxGraphInfo, name: [u8], expect_d0: u64, expect_d1: u
 
 /// Validates a Vision Transformer (ViT) ONNX protobuf graph (`patch_embed.weight`, `head.weight`, `head.bias`).
 pub fn validate_vit_onnx(g: OnnxGraphInfo, spec: VitSpec) -> Result<ModelFamily, ImportError> {
+    if spec.patch_size == 0u64 { return Err(import_err(.ShapeMismatch, 0usize, 34u32)) }
     require_onnx_shape(g, "patch_embed.weight".as_bytes(), spec.hidden_size, spec.in_channels, 4usize)?
+    let mut i = 0usize
+    while i < g.initializers.len() {
+        if bytes_eq_ascii(g.initializers[i].name.as_slice(), 0usize, g.initializers[i].name.len(), "patch_embed.weight".as_bytes()) {
+            if g.initializers[i].dims[2usize] != spec.patch_size || g.initializers[i].dims[3usize] != spec.patch_size {
+                return Err(import_err(.ShapeMismatch, i, 35u32))
+            }
+        }
+        i += 1usize
+    }
     require_onnx_shape(g, "head.weight".as_bytes(), spec.num_classes, spec.hidden_size, 2usize)?
     require_onnx_shape(g, "head.bias".as_bytes(), spec.num_classes, 0u64, 1usize)?
     Ok(.Vit)

@@ -30,6 +30,11 @@ fn round_clamp_i32(x: f32, lo: i32, hi: i32) -> i32 {
     hi
 }
 
+@no_alloc
+fn is_finite_f32(x: f32) -> bool {
+    x == x && abs(x) <= 3.4028234663852886e38f32
+}
+
 impl QuantInt8 {
     /// Symmetric per-row absmax INT8 quantization (`[-127, 127]`).
     pub fn quantize(rows: usize, cols: usize, src: [f32]) -> Result<QuantInt8, MlError> {
@@ -44,8 +49,9 @@ impl QuantInt8 {
             let mut amax = 0.0f32
             let mut c = 0usize
             while c < cols {
-                let v = abs(src[base + c])
-                if !(v == v) { return Err(ml_err(.NonFiniteValue, base + c, 2u32)) }
+                let raw = src[base + c]
+                if !is_finite_f32(raw) { return Err(ml_err(.NonFiniteValue, base + c, 2u32)) }
+                let v = abs(raw)
                 if v > amax { amax = v }
                 c += 1usize
             }
@@ -120,8 +126,9 @@ impl QuantQ4Block {
         let mut amax = 0.0f32
         let mut i = 0usize
         while i < 32usize {
-            let v = abs(src[i])
-            if !(v == v) { return Err(ml_err(.NonFiniteValue, i, 10u32)) }
+            let raw = src[i]
+            if !is_finite_f32(raw) { return Err(ml_err(.NonFiniteValue, i, 10u32)) }
+            let v = abs(raw)
             if v > amax { amax = v }
             i += 1usize
         }

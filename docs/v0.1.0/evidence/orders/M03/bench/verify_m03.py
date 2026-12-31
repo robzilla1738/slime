@@ -41,7 +41,7 @@ def main() -> None:
     assert len(wasm_raw) < 1_000_000 and total_web_raw < 1_000_000, "web build exceeded 1 MB!"
 
     # 2. C++20 strict deterministic runner vs Apple Metal 4 GPU trainer
-    bench_dir = os.path.join(repo_root, "packages", "ml", "bench")
+    bench_dir = os.path.dirname(os.path.abspath(__file__))
     cpp_bin = os.path.join(out_dir, "ml_runner")
     metal_bin = os.path.join(out_dir, "ml_metal_train")
     subprocess.run([

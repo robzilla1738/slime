@@ -88,6 +88,11 @@ impl Linear {
     }
 }
 
+@no_alloc
+fn is_finite_f64(x: f64) -> bool {
+    x == x && abs(x) <= 1.7976931348623157e308f64
+}
+
 pub struct Conv2d {
     pub cin: usize,
     pub cout: usize,
@@ -115,7 +120,7 @@ impl Conv2d {
     }
 
     pub fn forward(self, x: [f64], batch: usize, h: usize, w_in: usize) -> Result<Vec<f64>, MlError> {
-        if h < self.kh || w_in < self.kw || x.len() != batch * self.cin * h * w_in {
+        if batch == 0usize || h < self.kh || w_in < self.kw || x.len() != batch * self.cin * h * w_in {
             return Err(ml_err(.ShapeMismatch, x.len(), 11u32))
         }
         let ho = h - self.kh + 1usize
@@ -169,7 +174,9 @@ impl Conv2d {
     ) -> Result<Vec<f64>, MlError> {
         let ho = h - self.kh + 1usize
         let wo = w_in - self.kw + 1usize
-        if x.len() != batch * self.cin * h * w_in || dy.len() != batch * self.cout * ho * wo {
+        if batch == 0usize || h < self.kh || w_in < self.kw ||
+            x.len() != batch * self.cin * h * w_in || dy.len() != batch * self.cout * ho * wo
+        {
             return Err(ml_err(.ShapeMismatch, dy.len(), 12u32))
         }
         let mut dx = Vec.with_capacity(x.len())
@@ -223,7 +230,7 @@ pub struct LayerNorm {
 
 impl LayerNorm {
     pub fn init(dim: usize, eps: f64) -> Result<LayerNorm, MlError> {
-        if dim == 0usize || !(eps > 0.0f64) {
+        if dim == 0usize || !(eps > 0.0f64) || !is_finite_f64(eps) {
             return Err(ml_err(.InvalidConfig, dim, 20u32))
         }
         let mut g = Vec.with_capacity(dim)
@@ -391,9 +398,12 @@ pub fn softmax_cross_entropy(logits: [f64], targets: [u32], classes: usize) -> R
         if tgt >= classes { return Err(ml_err(.IndexOutOfBounds, tgt, 41u32)) }
         let base = r * classes
         let mut max_v = logits[base]
+        if !is_finite_f64(max_v) { return Err(ml_err(.NonFiniteValue, base, 42u32)) }
         let mut c = 1usize
         while c < classes {
-            if logits[base + c] > max_v { max_v = logits[base + c] }
+            let lv = logits[base + c]
+            if !is_finite_f64(lv) { return Err(ml_err(.NonFiniteValue, base + c, 43u32)) }
+            if lv > max_v { max_v = lv }
             c += 1usize
         }
         let mut sum_e = 0.0f64

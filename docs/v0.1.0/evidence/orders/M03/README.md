@@ -17,8 +17,8 @@ Implemented two pure Slime (`edition = "2026"`, zero `unsafe`, zero implicit cap
   - `src/optim.slime`: deterministic `clip_grad_norm`, `SgdState`, and `AdamWState` (decoupled weight decay + bias correction).
   - `src/train.slime`: replayable end-to-end training loops (`train_image_cnn` — Conv2d -> ReLU -> GlobalAvgPool -> Linear on 4-class 6×6 images; `train_text_model` — Embedding -> Causal MHA -> Residual -> LayerNorm -> LM head on cyclic sequences), hashing final weights via `sha256_f32_le`.
   - `src/gpu_infer.slime`: `@cpu_gpu` pointwise/activation inference kernels (`ml_silu_scale`, `ml_gelu_affine`, `ml_rmsnorm_elem`, `ml_swiglu`) emitting 18 web/GPU artifacts (`gpu_infer.wasm` `7,780 B` raw / `5,076 B` gzip).
-  - `tests/{slime.toml,ml_suite.slime}`: consumer test suite (6/6 pass on both VM and JIT).
-  - `bench/{ml_runner.cpp,ml_metal_train.m,verify_m03.py}`: C++20 strict deterministic reference runner (`-fno-fast-math -ffp-contract=off`), live physical Apple M5 Max Metal 4 GPU trainer (`MTLMathModeSafe`), and web build / hash comparison script.
+  - `tests/{slime.toml,ml_suite.slime}`: consumer test suite (7/7 pass on both VM and JIT; pure Slime with zero native inputs).
+  - Standalone cross-chip harness (`docs/v0.1.0/evidence/orders/M03/bench/{ml_runner.cpp,ml_metal_train.m,verify_m03.py}`): moved outside `packages/ml/` in Round 2 so `packages/ml` remains 100% pure Slime zero-trust.
 - **`packages/model_import/`**:
   - `src/safetensors.slime`: strict SafeTensors parser checking header size bounds, dtypes (`F64`/`F32`/`F16`/`BF16`/`I32`/`I8`/`U8`), checked shape byte counts, truncation, and pairwise non-overlapping `data_offsets`.
   - `src/gguf.slime`: strict GGUF v2/v3 parser validating magic, version, KV metadata skipping (all standard types), tensor descriptors, and 32-byte payload alignment.
@@ -44,7 +44,7 @@ target/debug/slime test packages/ml/tests --backend vm
 target/debug/slime test packages/ml/tests --backend jit
 target/debug/slime test packages/model_import/tests --backend vm
 target/debug/slime test packages/model_import/tests --backend jit
-python3 -B packages/ml/bench/verify_m03.py "$PWD/target/debug/slime" "$PWD" /tmp/slime-m03-out
+python3 -B docs/v0.1.0/evidence/orders/M03/bench/verify_m03.py "$PWD/target/debug/slime" "$PWD" /tmp/slime-m03-out
 python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 ```
 
@@ -60,10 +60,10 @@ python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 | --- | --- |
 | `slime check packages/ml` | `ok: package ml (2 package(s) checked, 0 errors)` |
 | `slime check packages/model_import` | `ok: package model_import (1 package(s) checked, 0 errors)` |
-| `slime test packages/ml/tests --backend vm` | **6 passed; 0 failed** (`13,446.54 ms`) |
-| `slime test packages/ml/tests --backend jit` | **6 passed; 0 failed** (`compile 3,359.93 ms, run 610.03 ms`) |
-| `slime test packages/model_import/tests --backend vm` | **3 passed; 0 failed** (`40.06 ms`) |
-| `slime test packages/model_import/tests --backend jit` | **3 passed; 0 failed** (`compile 1,335.63 ms, run 0.97 ms`) |
+| `slime test packages/ml/tests --backend vm` | **7 passed; 0 failed** (`13,872.80 ms`) |
+| `slime test packages/ml/tests --backend jit` | **7 passed; 0 failed** (`compile 3,003.10 ms, run 582.49 ms`) |
+| `slime test packages/model_import/tests --backend vm` | **4 passed; 0 failed** (`80.72 ms`) |
+| `slime test packages/model_import/tests --backend jit` | **4 passed; 0 failed** (`compile 1,801.80 ms, run 1.60 ms`) |
 | Web build (`packages/ml/src/gpu_infer.slime --lib --target web --emit-shaders --emit-compute`) | **18 artifacts**; `gpu_infer.wasm` **`7,780 B` raw (`5,076 B` gzip)**; total `.wasm + .mjs + .wgsl` **`199,901 B`** (`< 1,000,000 B` budget before weights) |
 | Central finite-difference gradient checks | Pass (`<= 1e-6`) across `Linear`, `Conv2d`, `LayerNorm`, causal `MultiHeadAttention`, and `softmax_cross_entropy` |
 | `QuantInt8` / `QuantQ4Block` | Pass (`cosine > 0.999` / `> 0.99`, compression ratio `> 3.0×` / `> 7.0×`) |
@@ -76,8 +76,8 @@ python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 
 | Runner | `loss0` | `lossN` | Time (ms) | `weights_sha256` |
 | --- | ---: | ---: | ---: | --- |
-| C++20 `-O3 -fno-fast-math -ffp-contract=off` (`ml_runner.cpp`) | `1.446976` | `0.002932` | `0.07917` (avg of 500) | `7fd70e3a4c37f76ba46997ed92f9310c0c307597c69975a6736367d48aac9412` |
-| Apple M5 Max Metal 4 `MTLMathModeSafe` (`ml_metal_train.m`) | `1.446976` | `0.002932` | `12.90533` (1-thread GPU launch) | `fa822885b2ee838477f52fa59b031faf388f34552a38d78bd1d0d34841e02114` |
+| C++20 `-O3 -fno-fast-math -ffp-contract=off` (`ml_runner.cpp`) | `1.446976` | `0.002932` | `0.03432` (avg of 500) | `7fd70e3a4c37f76ba46997ed92f9310c0c307597c69975a6736367d48aac9412` |
+| Apple M5 Max Metal 4 `MTLMathModeSafe` (`ml_metal_train.m`) | `1.446976` | `0.002932` | `13.15317` (1-thread GPU launch) | `fa822885b2ee838477f52fa59b031faf388f34552a38d78bd1d0d34841e02114` |
 
 `loss0` and `lossN` agree to all 6 printed decimals (`1.446976 -> 0.002932`), while final FP32 `weights_sha256` differs (`exact_match = False`) because Apple Metal's native `exp`/`log`/`pow` approximations differ slightly from macOS `libm` even under `MTLMathModeSafe`.
 

@@ -66,6 +66,11 @@ pub struct ChipDecision {
     pub tolerance: f64,
 }
 
+@no_alloc
+fn is_finite_f64(x: f64) -> bool {
+    x == x && abs(x) <= 1.7976931348623157e308f64
+}
+
 /// Selects an accelerator chip only when available AND its measured probe error
 /// satisfies the stated tolerance. Explicit requests fail closed.
 @no_alloc
@@ -80,7 +85,7 @@ pub fn select_chip_route(
     has_external_gpu: bool,
     ext_probe_err: f64,
 ) -> Result<ChipDecision, MlError> {
-    if !(max_abs_tol >= 0.0f64) {
+    if !(max_abs_tol >= 0.0f64) || !is_finite_f64(max_abs_tol) {
         return Err(ml_err(.InvalidConfig, 0usize, 1u32))
     }
     let effective_tol = match precision {

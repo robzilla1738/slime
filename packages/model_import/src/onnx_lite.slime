@@ -26,6 +26,9 @@ fn read_varint(data: [u8], pos_in: usize, end: usize) -> Result<(u64, usize), Im
         if pos >= end { return Err(import_err(.Truncated, pos, 1u32)) }
         let b = data[pos]
         pos += 1usize
+        if shift == 63u32 && b >= 2u8 {
+            return Err(import_err(.InvalidWireType, pos, 2u32))
+        }
         val = val | ((b & 0x7fu8).to_u64() << shift)
         if (b & 0x80u8) == 0u8 {
             return Ok((val, pos))
