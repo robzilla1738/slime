@@ -16,6 +16,7 @@ use crate::{graph::collect_imports, mangle_sym, ImportDecl, PackageGraph, Resolv
 type Names = BTreeMap<String, String>;
 
 struct ParsedStd {
+    first_root: Option<String>,
     file_id: FileId,
     span: Span,
     items: Vec<Item>,
@@ -627,7 +628,8 @@ impl Unit<'_> {
         } else if first == "std" && rest.len() == 1 {
             let std_name = &rest[0];
             if !self.linker.std_exports.contains_key(std_name) {
-                let Some(parsed) = slime_hir::resolve_std_module_with_sources(std_name, self.sources)
+                let roots = BTreeSet::from([imp.item.clone()]);
+                let Some(parsed) = slime_hir::resolve_std_import(std_name, &roots, Some(self.sources))
                 else {
                     return self.error(
                         span,
@@ -658,6 +660,7 @@ impl Unit<'_> {
                 self.linker.std_parsed.insert(
                     std_name.clone(),
                     ParsedStd {
+                        first_root: (imp.item != "*").then(|| imp.item.clone()),
                         file_id: std_id,
                         span: std_span,
                         items,
@@ -665,7 +668,15 @@ impl Unit<'_> {
                 );
                 self.linker.std_exports.insert(std_name.clone(), exports);
             }
-            if let Some(parsed) = self.linker.std_parsed.get(std_name) {
+            if let Some(parsed) = self.linker.std_parsed.get_mut(std_name) {
+                // Imports arrive from independently resolved packages. A second
+                // distinct root or a later glob needs the complete module.
+                if parsed.first_root.as_ref().is_some_and(|root| root != &imp.item) {
+                    let full = slime_hir::resolve_std_module(std_name, parsed.file_id)
+                        .expect("registered standard module");
+                    parsed.items = full.module.items;
+                    parsed.first_root = None;
+                }
                 self.linker.cur_std_files.insert(parsed.file_id);
             }
             let req = self.linker.std_requests.entry(std_name.clone()).or_default();

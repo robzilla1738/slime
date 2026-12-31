@@ -98,6 +98,79 @@ pub fn resolve_std_module_with_sources(
     Some(parse_std_module(file, module))
 }
 
+/// Prepare a named standard-library import for [`prune_std_items`].
+/// Only the requested roots and their dependencies have full bodies. Pass
+/// every requested name, or `*` for a glob. Always register original text.
+pub fn resolve_std_import(
+    name: &str,
+    roots: &BTreeSet<String>,
+    sources: Option<&mut SourceMap>,
+) -> Option<slime_syntax::ParseResult> {
+    let (index, module) = std_module(name)?;
+    let file = std_file_id(index)?;
+    if let Some(map) = sources {
+        map.add_file_with_id(file, module.path, module.source())?;
+    }
+    let bodies: &[(usize, usize, &str)] = include!(concat!(env!("OUT_DIR"), "/std_bodies.rs"));
+    if roots.contains("*") || bodies.is_empty() {
+        return Some(parse_std_module(file, module));
+    }
+    let mut bytes = module.source_no_tests().into_owned().into_bytes();
+    let helpers = all_helpers(name);
+    let mut omitted = Vec::new();
+    for &(start, end, callers) in bodies {
+        if !callers.split_ascii_whitespace().any(|symbol| roots.contains(symbol) || helpers.contains(&symbol)) {
+            omitted.push(start);
+            bytes[start..end].fill(b' ');
+        }
+    }
+    let text = String::from_utf8(bytes).expect("body boundaries are complete syntax spans");
+    let mut parsed = slime_syntax::parse_with_edition(file, &text, module.edition);
+    if !parsed.diagnostics.is_empty() {
+        return Some(parse_std_module(file, module));
+    }
+    parsed.module.items.retain(|item| !matches!(item.kind, ItemKind::Test(_)));
+    if !omitted.is_empty() && !omissions_are_dead(&parsed.module.items, roots, helpers, &omitted) {
+        return Some(parse_std_module(file, module));
+    }
+    Some(parsed)
+}
+
+/// The index is a hint. Check its omissions against the real resolver with
+/// every method and intrinsic enabled. The first reachable omitted body
+/// would itself be reached from intact syntax, so this check does not need
+/// to inspect any omitted body. Future resolution rules remain safe.
+fn omissions_are_dead(
+    items: &[Item],
+    seeds: &BTreeSet<String>,
+    helpers: &[&str],
+    omitted: &[usize],
+) -> bool {
+    let mut methods = BTreeSet::new();
+    for item in items {
+        if let ItemKind::Impl(imp) = &item.kind {
+            for member in &imp.items {
+                if let ItemKind::Fn(f) = &member.kind {
+                    methods.insert(f.name.name.clone());
+                }
+            }
+        }
+    }
+    let helpers = helpers.iter().map(|&name| name.to_owned()).collect();
+    let reach = compute_reachability(items, StdItemFilter::Reachable {
+        seeds,
+        referenced_methods: &methods,
+        required_helpers: &helpers,
+    });
+    items.iter().zip(reach.live_items).all(|(item, live)| {
+        if !live {
+            return true;
+        }
+        let idx = omitted.partition_point(|&pos| pos < item.span.start as usize);
+        !omitted.get(idx).is_some_and(|&pos| pos < item.span.end as usize)
+    })
+}
+
 fn parse_std_module(file: FileId, module: &StdModule) -> slime_syntax::ParseResult {
     let source = module.source_no_tests();
     let mut parsed = slime_syntax::parse_with_edition(file, &source, module.edition);
@@ -137,6 +210,10 @@ pub fn required_std_helpers(
     if !needed {
         return &[];
     }
+    all_helpers(mod_name)
+}
+
+fn all_helpers(mod_name: &str) -> &'static [&'static str] {
     match mod_name {
         "map" => &["erase_index"],
         "collections" => &["sort_unstable", "stable_order"],
