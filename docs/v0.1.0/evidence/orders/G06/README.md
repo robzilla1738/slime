@@ -216,3 +216,21 @@ G06 touches infrastructure serving `A01` (correctness & zero silent fallbacks), 
    - Physical NVIDIA CUDA GPU for executing emitted PTX `sm_80` kernels (validated structurally via `validate_ptx_text`).
    - Safari Remote Automation UI execution (engine verified via Playwright WebKit `27.2`).
    - Quiet-machine `ci_perf_guard.py` timing rerun after concurrent swarm load subsides.
+
+## Physical Metal evidence for Candidate 10
+
+The [physical run](candidate-10-metal.json) at `64e8f34b7e6faf6ec5c0c06581b2a7fdfec4dad1` passed all five G06 cases on an integrated Apple M5 Max using Metal 4 and 32-lane subgroups. The report records the device limits, driver, exact runtime binary, test source and all 15 pairs of Metal shader and layout hashes. Both the rebuilt runtime and the 15 regenerated shaders matched the earlier files. The tests cover lane results, hardware matrix units, graphics, faults and recovery.
+
+The [hosted Intel run on Candidate 7](https://github.com/robzilla1738/slime/actions/runs/52983421106/job/164047921246) reported an Apple Paravirtual device without required subgroup features. Four tests failed during session creation. Keep those tests required. This report covers a single integrated device. Discrete Metal, Vulkan, D3D12, browser and performance evidence remain separate.
+
+Run the collector from a clean checkout of the revision under test. The commands below use a new worktree to reproduce this historical measurement. Run them from the revision containing this evidence with the pinned toolchain on the path.
+
+```sh
+python3 -B -m unittest discover -s docs/v0.1.0/evidence/orders/G06/tests
+git worktree add --detach ../slime-metal-c10 64e8f34b7e6faf6ec5c0c06581b2a7fdfec4dad1
+git show HEAD:docs/v0.1.0/evidence/orders/G06/metal_report.py > ../metal-c10-report.py
+cd ../slime-metal-c10
+python3 -B ../metal-c10-report.py > ../metal-c10.json
+```
+
+The collector rebuilds the runtime and regenerates the fixtures before running the unfiltered hardware suite. It checks the runtime, shader and layout digests again after the tests. The reported result file has SHA-256 `f5fee88e3b397912a7d5a39b3d0d15b29ed96942f3f7fbf65b3103e02eb857e2`. Other toolchains or hardware may produce different results.
