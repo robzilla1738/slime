@@ -5,10 +5,10 @@ Do not edit by hand. Each cell names a runnable program under
 `conformance/cases/` and is either `works` or `refused:<error code>`
 (`E<code>` compiler diagnostic or `TRAP_<n>` standardized runtime trap code).
 
-- Rows: 1048 (70 features, 978 library operations)
-- Cells: 4192 (3860 works, 332 refused)
+- Rows: 1075 (70 features, 1005 library operations)
+- Cells: 4300 (3917 works, 383 refused)
 - Backends: vm, jit, native, wasm
-- Spec rules linked: 77
+- Spec rules linked: 99
 - Recorded gaps: 5
 
 ## Language features
@@ -123,7 +123,7 @@ Spec: `01#1`, `01#2`, `00#5`.
 
 Inline modules and use aliases preserve type identity.
 
-Spec: `01#2`, `01#2.1`.
+Spec: `01#2`, `01#2.1`, `06#1`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -162,7 +162,7 @@ Spec: `01#3.1`.
 
 Built-in compound and verification types.
 
-Spec: `01#3.2`.
+Spec: `01#3.2`, `02#7.2`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -279,7 +279,7 @@ Spec: `01#3.5`.
 
 Search, split, trim, replace, chars/bytes and parse.
 
-Spec: `01#3.5`.
+Spec: `01#3.5`, `07#2`, `07#5`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -318,7 +318,7 @@ Spec: `02#1`, `02#1.1`, `00#1`, `00#2`, `00#5`.
 
 Derived cloning and structural comparison.
 
-Spec: `02#explicit-cloning-and-comparison`, `01#3.2`.
+Spec: `02#explicit-cloning-and-comparison`, `01#3.2`, `02#7.4`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -357,7 +357,7 @@ Spec: `02#1.2.1`, `02#1.2.4`, `00#3`.
 
 Borrowed aggregates, spans and owned views.
 
-Spec: `02#1.2.1`, `02#1.2.2`.
+Spec: `02#1.2.1`, `02#1.2.2`, `07#3`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -539,7 +539,7 @@ Spec: `02#5`.
 
 Insertion order, str lookup, entry and removal.
 
-Spec: `02#6`, `00#1`, `04#5`.
+Spec: `02#6`, `00#1`, `04#5`, `06#2`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -552,7 +552,7 @@ Spec: `02#6`, `00#1`, `04#5`.
 
 Pure allocation-free function compiles.
 
-Spec: `02#6`.
+Spec: `02#6`, `02#7`, `07#1.1`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -565,7 +565,7 @@ Spec: `02#6`.
 
 Shader entry points and attributes compile in the @gpu subset.
 
-Spec: `03#1`, `03#2`, `03#running-a-map-in-the-browser`, `03#choosing-a-backend-by-measured-cost`, `03#keeping-simulation-state-on-the-gpu`, `03#replaying-a-sequence-on-the-gpu`, `00#2`, `00#3`, `03#6`.
+Spec: `03#1`, `03#2`, `03#running-a-map-in-the-browser`, `03#choosing-a-backend-by-measured-cost`, `03#keeping-simulation-state-on-the-gpu`, `03#replaying-a-sequence-on-the-gpu`, `00#2`, `00#3`, `03#6`, `03#8`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -578,7 +578,7 @@ Spec: `03#1`, `03#2`, `03#running-a-map-in-the-browser`, `03#choosing-a-backend-
 
 CPU call and shader generation for @cpu_gpu.
 
-Spec: `03#pointwise-cpu-gpu-functions-v0-0-6-preview`, `03#6`.
+Spec: `03#pointwise-cpu-gpu-functions-v0-0-6-preview`, `03#6`, `03#7`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -630,7 +630,7 @@ Spec: `04#1`, `04#fixed-frame-deltas-in-callbacks`, `00#3`, `04#5`.
 
 File access uses the runtime grant.
 
-Spec: `04#runtime-grants`, `04#rooted-files-in-0-0-8`.
+Spec: `04#runtime-grants`, `04#rooted-files-in-0-0-8`, `06#4`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -656,7 +656,7 @@ Spec: `04#rooted-files-in-0-0-8`.
 
 forall tests type-check and run in the test runner.
 
-Spec: `04#2`, `04#2.1`.
+Spec: `04#2`, `04#2.1`, `02#8.2`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -669,7 +669,7 @@ Spec: `04#2`, `04#2.1`.
 
 std.verify explore runs over packed states.
 
-Spec: `04#2.2`, `04#2`, `00#2`.
+Spec: `04#2.2`, `04#2`, `00#2`, `02#8`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -760,7 +760,7 @@ Spec: `05#3`, `05#ed25519-package-trust-cards-runtime-libraries`.
 
 Foreign C declaration parses in a module.
 
-Spec: `05#foreign-imports-extern-c-slime-bind-links`.
+Spec: `05#foreign-imports-extern-c-slime-bind-links`, `02#7.1`, `05#6`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -825,7 +825,7 @@ Spec: `02#5`.
 
 Vec allocation inside @no_alloc is refused.
 
-Spec: `02#6`.
+Spec: `02#6`, `02#7.3`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -12539,7 +12539,7 @@ Contract: `contracts/v007_ops.toml#builtins.AtomicU64.fetch_add.method`.
 
 Atomically replaces expected with desired; returns observed value.
 
-Spec: `02#6`, `01#3.4`.
+Spec: `02#6`, `01#3.4`, `02#8.1`.
 Contract: `contracts/v007_ops.toml#builtins.AtomicU64.compare_exchange.method`.
 
 | Backend | Status | Program |
@@ -12875,7 +12875,7 @@ Contract: `contracts/v007_ops.toml#builtins.Net.wait.cap`.
 
 Canonicalizes a JSON string for deterministic storage.
 
-Spec: `04#1`.
+Spec: `04#1`, `07#4`.
 Contract: `contracts/v007_ops.toml#builtins.Db.canon_json.cap`.
 
 | Backend | Status | Program |
@@ -12945,7 +12945,7 @@ Contract: `contracts/v007_ops.toml#builtins.Process.arg_count.cap`.
 
 Returns the CLI argument at index.
 
-Spec: `04#runtime-grants`.
+Spec: `04#runtime-grants`, `06#3`.
 Contract: `contracts/v007_ops.toml#builtins.Process.arg.cap`.
 
 | Backend | Status | Program |
@@ -12985,7 +12985,7 @@ Contract: `contracts/v007_ops.toml#builtins.Process.current_dir.cap`.
 
 ### `library.builtin.Process.install_shutdown_signals.cap` — Process.install_shutdown_signals()
 
-Installs SIGINT/SIGTERM cooperative shutdown handlers.
+Installs SIGINT/SIGTERM/SIGHUP/console-close cooperative lifecycle handlers.
 
 Spec: `04#runtime-grants`.
 Contract: `contracts/v007_ops.toml#builtins.Process.install_shutdown_signals.cap`.
@@ -13015,7 +13015,7 @@ Contract: `contracts/v007_ops.toml#builtins.Process.shutdown_requested.cap`.
 
 Reads one line from stdin or None on EOF.
 
-Spec: `04#runtime-grants`.
+Spec: `04#runtime-grants`, `07#1.2`.
 Contract: `contracts/v007_ops.toml#builtins.Process.stdin_readline.cap`.
 
 | Backend | Status | Program |
@@ -13561,7 +13561,7 @@ Contract: `contracts/v007_ops.toml#builtins.TlsClientCtx.free.handle`.
 
 Reads decrypted bytes from a TLS stream.
 
-Spec: `05#3`.
+Spec: `05#3`, `07#1`.
 Contract: `contracts/v007_ops.toml#builtins.TlsStream.read.handle`.
 
 | Backend | Status | Program |
@@ -14620,6 +14620,384 @@ Contract: `contracts/v007_ops.toml#builtins.builtin.fmt_into.free`.
 | jit | `works` | `conformance/cases/library/builtin__builtin.fmt_into.free.slime` |
 | native | `works` | `conformance/cases/library/builtin__builtin.fmt_into.free.slime` |
 | wasm | `works` | `conformance/cases/library/builtin__builtin.fmt_into.free.slime` |
+
+### `library.builtin.Array.sort_by_key.method` — Array.sort_by_key(mut self, key: Fn(T) -> K)
+
+Stably sorts elements in place using an orderable key closure.
+
+Spec: `01#3.2`, `06#2`.
+Contract: `contracts/v007_ops.toml#builtins.Array.sort_by_key.method`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `refused:E0310` | `conformance/cases/library/builtin__Array.sort_by_key.method.slime` |
+| jit | `refused:E0310` | `conformance/cases/library/builtin__Array.sort_by_key.method.slime` |
+| native | `refused:E0310` | `conformance/cases/library/builtin__Array.sort_by_key.method.slime` |
+| wasm | `refused:E0310` | `conformance/cases/library/builtin__Array.sort_by_key.method.slime` |
+
+### `library.builtin.Audio.buffered.cap` — Audio.buffered() -> u64
+
+Returns the number of queued audio capture samples.
+
+Spec: `04#runtime-grants`.
+Contract: `contracts/v007_ops.toml#builtins.Audio.buffered.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Audio.buffered.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Audio.buffered.cap.slime` |
+| native | `refused:TRAP_14` | `conformance/cases/library/builtin__Audio.buffered.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Audio.buffered.cap.slime` |
+
+### `library.builtin.Audio.next_sample.cap` — Audio.next_sample() -> f32
+
+Pops the next captured audio sample (or 0.0 when empty).
+
+Spec: `04#runtime-grants`.
+Contract: `contracts/v007_ops.toml#builtins.Audio.next_sample.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Audio.next_sample.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Audio.next_sample.cap.slime` |
+| native | `refused:TRAP_14` | `conformance/cases/library/builtin__Audio.next_sample.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Audio.next_sample.cap.slime` |
+
+### `library.builtin.Audio.push_sample.cap` — Audio.push_sample(sample: f32)
+
+Queues one deterministic audio capture sample.
+
+Spec: `04#runtime-grants`.
+Contract: `contracts/v007_ops.toml#builtins.Audio.push_sample.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Audio.push_sample.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Audio.push_sample.cap.slime` |
+| native | `refused:TRAP_14` | `conformance/cases/library/builtin__Audio.push_sample.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Audio.push_sample.cap.slime` |
+
+### `library.builtin.Audio.sample_rate.cap` — Audio.sample_rate() -> u32
+
+Returns the audio capture sample rate in Hz.
+
+Spec: `04#runtime-grants`.
+Contract: `contracts/v007_ops.toml#builtins.Audio.sample_rate.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Audio.sample_rate.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Audio.sample_rate.cap.slime` |
+| native | `refused:TRAP_14` | `conformance/cases/library/builtin__Audio.sample_rate.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Audio.sample_rate.cap.slime` |
+
+### `library.builtin.Process.child_kill.cap` — Process.child_kill(scope: u64, child: u64, grace_ms: u64) -> Result<(), IoError>
+
+Terminates a scoped child process tree within grace_ms.
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.child_kill.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_kill.cap.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_kill.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.child_kill.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_kill.cap.slime` |
+
+### `library.builtin.Process.child_scope_close.cap` — Process.child_scope_close(scope: u64, grace_ms: u64) -> Result<(), IoError>
+
+Terminates all remaining children in the scope and releases its handle.
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.child_scope_close.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_scope_close.cap.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_scope_close.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.child_scope_close.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_scope_close.cap.slime` |
+
+### `library.builtin.Process.child_scope_open.cap` — Process.child_scope_open() -> Result<u64, IoError>
+
+Opens a child process scope that terminates all descendants on close or parent death.
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.child_scope_open.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_scope_open.cap.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_scope_open.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.child_scope_open.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_scope_open.cap.slime` |
+
+### `library.builtin.Process.child_spawn.cap` — Process.child_spawn(scope: u64, cmd: str, args_nul: [u8]) -> Result<u64, IoError>
+
+Spawns a child process bound to the given scope handle.
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.child_spawn.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_spawn.cap.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_spawn.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.child_spawn.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_spawn.cap.slime` |
+
+### `library.builtin.Process.child_wait.cap` — Process.child_wait(scope: u64, child: u64, timeout_ms: u64) -> Result<i32, IoError>
+
+Waits up to timeout_ms for a scoped child process to exit.
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.child_wait.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_wait.cap.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_wait.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.child_wait.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_wait.cap.slime` |
+
+### `library.builtin.Process.install_signals.cap` — Process.install_signals(opts: u32)
+
+Installs typed signal and console-close handlers with option flags (1 = HUP closes console).
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.install_signals.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Process.install_signals.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.install_signals.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.install_signals.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.install_signals.cap.slime` |
+
+### `library.builtin.Process.mark_stopped.cap` — Process.mark_stopped(reason: u32, exit_code: i32, timed_out: bool, completed: u64, cancelled: u64)
+
+Records final shutdown status and unblocks console-close waiters.
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.mark_stopped.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Process.mark_stopped.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.mark_stopped.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.mark_stopped.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.mark_stopped.cap.slime` |
+
+### `library.builtin.Process.poll_signal.cap` — Process.poll_signal() -> u32
+
+Pops the next unconsumed typed signal code (0=none, 1=interrupt, 2=terminate, 3=reload, 4=console_close).
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.poll_signal.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Process.poll_signal.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.poll_signal.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.poll_signal.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.poll_signal.cap.slime` |
+
+### `library.builtin.Process.set_shutdown_phase.cap` — Process.set_shutdown_phase(phase: u32)
+
+Sets the current shutdown lifecycle phase discriminant (0..=5).
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.set_shutdown_phase.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Process.set_shutdown_phase.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.set_shutdown_phase.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.set_shutdown_phase.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.set_shutdown_phase.cap.slime` |
+
+### `library.builtin.Process.shutdown_count.cap` — Process.shutdown_count() -> u32
+
+Returns total shutdown-triggering signals received (excludes non-fatal reloads).
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.shutdown_count.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Process.shutdown_count.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.shutdown_count.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.shutdown_count.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.shutdown_count.cap.slime` |
+
+### `library.builtin.Process.shutdown_escalated.cap` — Process.shutdown_escalated() -> bool
+
+Returns true after a second shutdown signal escalated drain to cancel.
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.shutdown_escalated.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Process.shutdown_escalated.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.shutdown_escalated.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.shutdown_escalated.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.shutdown_escalated.cap.slime` |
+
+### `library.builtin.Process.shutdown_phase.cap` — Process.shutdown_phase() -> u32
+
+Returns the current shutdown lifecycle phase discriminant (0..=5).
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.shutdown_phase.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Process.shutdown_phase.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.shutdown_phase.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.shutdown_phase.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.shutdown_phase.cap.slime` |
+
+### `library.builtin.Process.shutdown_reason.cap` — Process.shutdown_reason() -> u32
+
+Returns the canonical exit reason discriminant (0..=9).
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.shutdown_reason.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Process.shutdown_reason.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.shutdown_reason.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.shutdown_reason.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.shutdown_reason.cap.slime` |
+
+### `library.builtin.Process.signal_count.cap` — Process.signal_count(sig: u32) -> u32
+
+Returns total deliveries of the given signal kind.
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.signal_count.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Process.signal_count.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.signal_count.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.signal_count.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.signal_count.cap.slime` |
+
+### `library.builtin.Process.wait_signal.cap` — Process.wait_signal(timeout_ms: u64) -> u32
+
+Waits up to timeout_ms for a typed signal notice.
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.wait_signal.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Process.wait_signal.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.wait_signal.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.wait_signal.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.wait_signal.cap.slime` |
+
+### `library.builtin.Slice.sort_by_key.method` — Slice.sort_by_key(mut self, key: Fn(T) -> K)
+
+Stably sorts elements in place using an orderable key closure.
+
+Spec: `01#3.2`, `06#2`.
+Contract: `contracts/v007_ops.toml#builtins.Slice.sort_by_key.method`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `refused:E0310` | `conformance/cases/library/builtin__Slice.sort_by_key.method.slime` |
+| jit | `refused:E0310` | `conformance/cases/library/builtin__Slice.sort_by_key.method.slime` |
+| native | `refused:E0310` | `conformance/cases/library/builtin__Slice.sort_by_key.method.slime` |
+| wasm | `refused:E0310` | `conformance/cases/library/builtin__Slice.sort_by_key.method.slime` |
+
+### `library.builtin.Vec.sort_by_key.method` — Vec<T>.sort_by_key(mut self, key: Fn(T) -> K)
+
+Stably sorts elements in place using an orderable key closure.
+
+Spec: `01#3.2`, `06#2`.
+Contract: `contracts/v007_ops.toml#builtins.Vec.sort_by_key.method`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Vec.sort_by_key.method.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Vec.sort_by_key.method.slime` |
+| native | `works` | `conformance/cases/library/builtin__Vec.sort_by_key.method.slime` |
+| wasm | `works` | `conformance/cases/library/builtin__Vec.sort_by_key.method.slime` |
+
+### `library.builtin.Window.close.cap` — Window.close()
+
+Closes the virtual window.
+
+Spec: `04#runtime-grants`.
+Contract: `contracts/v007_ops.toml#builtins.Window.close.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Window.close.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Window.close.cap.slime` |
+| native | `refused:TRAP_14` | `conformance/cases/library/builtin__Window.close.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Window.close.cap.slime` |
+
+### `library.builtin.Window.height.cap` — Window.height() -> u32
+
+Returns the active virtual window height in pixels.
+
+Spec: `04#runtime-grants`.
+Contract: `contracts/v007_ops.toml#builtins.Window.height.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Window.height.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Window.height.cap.slime` |
+| native | `refused:TRAP_14` | `conformance/cases/library/builtin__Window.height.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Window.height.cap.slime` |
+
+### `library.builtin.Window.is_open.cap` — Window.is_open() -> bool
+
+Returns true while the virtual window is open.
+
+Spec: `04#runtime-grants`.
+Contract: `contracts/v007_ops.toml#builtins.Window.is_open.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Window.is_open.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Window.is_open.cap.slime` |
+| native | `refused:TRAP_14` | `conformance/cases/library/builtin__Window.is_open.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Window.is_open.cap.slime` |
+
+### `library.builtin.Window.open.cap` — Window.open(width: u32, height: u32)
+
+Opens or resizes the virtual window.
+
+Spec: `04#runtime-grants`.
+Contract: `contracts/v007_ops.toml#builtins.Window.open.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Window.open.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Window.open.cap.slime` |
+| native | `refused:TRAP_14` | `conformance/cases/library/builtin__Window.open.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Window.open.cap.slime` |
+
+### `library.builtin.Window.width.cap` — Window.width() -> u32
+
+Returns the active virtual window width in pixels.
+
+Spec: `04#runtime-grants`.
+Contract: `contracts/v007_ops.toml#builtins.Window.width.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Window.width.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Window.width.cap.slime` |
+| native | `refused:TRAP_14` | `conformance/cases/library/builtin__Window.width.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Window.width.cap.slime` |
 
 ## Recorded gaps
 

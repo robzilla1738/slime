@@ -75,6 +75,8 @@ pub struct ValidatedAttrs {
     pub is_uniform: bool,
     /// `@gpu(vertex | fragment | compute)` stage.
     pub gpu_stage: Option<GpuStage>,
+    /// `@within(ulps)` maximum allowed GPU floating-point ULP tolerance (`None` = exact 0 ULP).
+    pub within_ulps: Option<u32>,
     /// `@cpu_gpu` dual CPU + `@gpu(compute)` pure kernel marker.
     pub is_cpu_gpu: bool,
     /// `@interpolate(flat)` flat shader varying interpolation qualifier.
@@ -272,6 +274,33 @@ fn validate_for_site(
                             .with_code("E0201")
                             .with_primary(attr.args[0].span, "expected `vertex`, `fragment`, or `compute`"),
                     ),
+                }
+            }
+            "within" => {
+                if out.within_ulps.is_some() {
+                    diagnostics.push(
+                        Diagnostic::error("duplicate `@within` attribute")
+                            .with_code("E0201")
+                            .with_primary(attr.span, "choose at most one `@within(ulps)` tolerance"),
+                    );
+                    continue;
+                }
+                if attr.args.len() != 1 {
+                    diagnostics.push(
+                        Diagnostic::error("`@within` expects a single non-negative integer ULP tolerance")
+                            .with_code("E0201")
+                            .with_primary(attr.span, "expected `@within(ulps)`"),
+                    );
+                    continue;
+                }
+                if let Some(ulps) = arg_as_u32(&attr.args[0].value) {
+                    out.within_ulps = Some(ulps);
+                } else {
+                    diagnostics.push(
+                        Diagnostic::error("`@within` tolerance must be a non-negative integer literal")
+                            .with_code("E0201")
+                            .with_primary(attr.args[0].span, "expected non-negative integer literal"),
+                    );
                 }
             }
             "export" => {

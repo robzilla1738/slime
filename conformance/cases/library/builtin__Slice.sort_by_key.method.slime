@@ -1,0 +1,6 @@
+pub fn main() {
+    let mut a = [3, 1, 2]
+    let mut s = a.as_mut_slice()
+    s.sort_by_key(|x| x)
+    assert s[0] == 1
+}
