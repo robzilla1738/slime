@@ -79,6 +79,38 @@ fn negated_implication_exposes_all_guards_without_losing_counterexamples() {
 }
 
 #[test]
+fn retry_preserves_wrapped_array_constraints_and_both_verdicts() {
+    for (offset, expected) in [(0, false), (1, true)] {
+        let source = format!(
+            "(set-logic QF_AUFBV)
+(declare-const values (Array (_ BitVec 8) (_ BitVec 8)))
+(declare-const i (_ BitVec 8))
+(assert (= i (_ bv255 8)))
+(assert (= (select values (bvadd i (_ bv1 8))) (bvsub (_ bv0 8) (_ bv1 8))))
+(assert (not (= (select values (_ bv{offset} 8)) i)))
+(check-sat)"
+        );
+        let (plain, dropped) = qf_aufbv_to_auflia(&source).expect("ordinary translation");
+        let (retry, retry_dropped) =
+            render_auflia(&source, AufliaCheck::Retry).expect("retry translation");
+        assert!(!dropped && !retry_dropped);
+        assert_eq!(
+            plain.strip_suffix("(check-sat)\n").expect("ordinary check"),
+            retry
+                .split_once("(check-sat-using ")
+                .expect("retry check")
+                .0
+        );
+        for script in [&source, &plain, &retry] {
+            assert!(matches!(
+                (expected, status(script)),
+                (false, Z3RawStatus::Unsat) | (true, Z3RawStatus::Sat)
+            ));
+        }
+    }
+}
+
+#[test]
 fn unsupported_implication_guard_requires_the_original_bitvector_query() {
     let script = "(set-logic QF_AUFBV)
 (declare-const divisor (_ BitVec 32))
