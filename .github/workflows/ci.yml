@@ -5,7 +5,6 @@ on:
     branches:
       - main
       - 'v*/integration'
-      - 'v0.1.0/integration'
       - 'release/**'
       - 'v0.1.0/next'
       - 'claude/project-thread-e4uoym'
@@ -29,10 +28,10 @@ env:
   CARGO_PROFILE_TEST_DEBUG: '0'
 
 concurrency:
-  # Cancel superseded PR and non-main/non-release branch runs; keep main,
-  # release, tag, and manual dispatch commits isolated and uncancelled.
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/tags/')) && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/tags/')) }}
+  # Cancel superseded PR and ephemeral branch pushes; keep main, release,
+  # integration, candidate, tag, and manual dispatch commits isolated and uncancelled.
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/heads/candidate/') && !(startsWith(github.ref, 'refs/heads/v') && endsWith(github.ref, '/integration')) && !startsWith(github.ref, 'refs/tags/')) && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/heads/candidate/') && !(startsWith(github.ref, 'refs/heads/v') && endsWith(github.ref, '/integration')) && !startsWith(github.ref, 'refs/tags/')) }}
 
 jobs:
   changes:
@@ -126,6 +125,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install Python codec test dependencies
+        run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -195,6 +196,7 @@ jobs:
           bash tools/dist/package-kit.sh | tee "$log"
           python3 -B bench/v06/w8/check-kit.py "$(tail -1 "$log")" > target/wasm-determinism/offline-kit.json
       - name: Strict workspace clippy
+        if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Check wasm32-unknown-unknown crates
         if: ${{ !cancelled() }}
@@ -426,6 +428,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install Python codec test dependencies
+        run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -435,7 +439,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ matrix.arch }}" = "ARM64" ]; then
-            brew install llvm@23 lld openssl@3 pkgconf
+            brew install llvm@23 lld openssl@3 pkgconf libdeflate
             openssl_bin="$(brew --prefix openssl@3)/bin"
             llvm_bin="$(brew --prefix llvm@23)/bin"
             lld_bin="$(brew --prefix lld)/bin"
@@ -498,6 +502,7 @@ jobs:
           bash tools/dist/package-kit.sh | tee "$log"
           python3 -B bench/v06/w8/check-kit.py "$(tail -1 "$log")" > target/wasm-determinism/offline-kit.json
       - name: Strict workspace clippy
+        if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build and check the candidate used by integration tests
         if: ${{ !cancelled() }}
@@ -919,6 +924,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install Python codec test dependencies
+        shell: pwsh
+        run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -1465,10 +1473,88 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  p05-rustdoc:
+    name: P05 nightly rustdoc JSON (ASan + LSan + UBSan)
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TESTED_COMMIT }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify checked-out commit
+        run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
+      - name: Install nightly rustdoc toolchain (non-default)
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly --profile minimal --no-self-update
+          rustc +nightly --version
+          rustdoc +nightly --version
+          test -n "$(rustup which --toolchain nightly rustdoc)"
+      - name: Install LLVM 23 and sanitizer runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils build-essential curl gnupg lsb-release pkg-config sqlite3 libsqlite3-dev openssl libssl-dev
+          CODENAME="$(lsb_release -cs)"
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/llvm-23.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-23.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          sudo apt-get update
+          sudo apt-get install -y llvm-23 clang-23 lld-23 libclang-rt-23-dev
+          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
+          /usr/lib/llvm-23/bin/clang --version | head -n 1
+      - name: Run P05 rustdoc JSON suites without silent skips
+        env:
+          CC: clang
+          CXX: clang++
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+        run: |
+          cargo fetch --locked
+          cargo build --locked -p slime-cli
+          node tools/ci_result.mjs run --job p05-rustdoc --label p05-rustdoc-tests -- bash -euo pipefail -c '
+            log="$RUNNER_TEMP/p05-rustdoc.log"
+            cargo test --locked -p slime-interop \
+              --test p05_closure2_traits_async \
+              --test p05_closure2_review_adversarial \
+              --test p05_closure3_hit45 \
+              --test p05_closure3_review_adversarial \
+              --test p05_reexports \
+              --test p05_reexport_review_adversarial \
+              --test p05_review_rust_emit_adversarial \
+              --test p05_rust_bridge \
+              -- --nocapture 2>&1 | tee "$log"
+            if grep -qiE "skip:[[:space:]]*nightly rustdoc" "$log"; then
+              echo "ERROR: p05-rustdoc test unexpectedly skipped nightly rustdoc" >&2
+              exit 1
+            fi
+            if grep -qiE "SKIP:[[:space:]]*(serde@|none of serde/clap/futures)" "$log"; then
+              echo "ERROR: p05-rustdoc failed to exercise locked serde facade crate" >&2
+              exit 1
+            fi
+          '
+      - name: Record job result
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: node tools/ci_result.mjs record --job p05-rustdoc --name "P05 nightly rustdoc JSON (ASan + LSan + UBSan)" --out target/ci-results/p05-rustdoc.json
+      - name: Upload job result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-job-p05-rustdoc
+          path: target/ci-results/p05-rustdoc.json
+          if-no-files-found: error
+          retention-days: 14
+
   promotion:
     name: CI result (promotion gate)
     if: always() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs.changes.outputs.docs_only != 'true'))
-    needs: [changes, linux, macos, wasm-determinism, windows-msvc, cross-targets, desktop-package, windows-installer-verify, ci-self-check]
+    needs: [changes, linux, macos, wasm-determinism, windows-msvc, cross-targets, desktop-package, windows-installer-verify, ci-self-check, p05-rustdoc]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -1491,7 +1577,7 @@ jobs:
           node tools/ci_result.mjs gate \
             --dir target/ci-results/download \
             --baseline docs/v0.1.0/baseline.json \
-            --expected-jobs linux,macos-arm64,macos-intel,wasm-determinism,windows-msvc,cross-targets,desktop-package,windows-installer-verify,ci-self-check-linux,ci-self-check-macos-arm64,ci-self-check-macos-intel,ci-self-check-windows \
+            --expected-jobs linux,macos-arm64,macos-intel,wasm-determinism,windows-msvc,cross-targets,desktop-package,windows-installer-verify,ci-self-check-linux,ci-self-check-macos-arm64,ci-self-check-macos-intel,ci-self-check-windows,p05-rustdoc \
             --commit "$TESTED_COMMIT" \
             --run-id "$GITHUB_RUN_ID" \
             --run-attempt "$GITHUB_RUN_ATTEMPT" \

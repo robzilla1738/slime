@@ -12,7 +12,7 @@ const commit = '1111111111111111111111111111111111111111';
 const expectedJobs = [
   'linux', 'macos-arm64', 'macos-intel', 'wasm-determinism', 'windows-msvc', 'cross-targets',
   'desktop-package', 'windows-installer-verify', 'ci-self-check-linux', 'ci-self-check-macos-arm64',
-  'ci-self-check-macos-intel', 'ci-self-check-windows',
+  'ci-self-check-macos-intel', 'ci-self-check-windows', 'p05-rustdoc',
 ];
 
 function runScript(args, options = {}) {
@@ -294,7 +294,7 @@ test('GitHub matrix results apply to each matching child job', (t) => {
   const fixture = writeRun();
   t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
   const needs = Object.fromEntries(['linux', 'macos', 'wasm-determinism', 'windows-msvc',
-    'cross-targets', 'desktop-package', 'windows-installer-verify', 'ci-self-check']
+    'cross-targets', 'desktop-package', 'windows-installer-verify', 'ci-self-check', 'p05-rustdoc']
     .map(id => [id, { result: 'success' }]));
   const gate = () => runGate(fixture, [], { env: { NEEDS_JSON: JSON.stringify(needs) } });
   assert.equal(gate().proc.status, 0);
