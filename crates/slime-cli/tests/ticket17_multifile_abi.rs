@@ -266,3 +266,66 @@ fn library_abi_build_still_rejects_public_vec_with_e0611() {
         assert!(stderr.contains("E0611"), "expected E0611 for {args:?}, got:\n{stderr}");
     }
 }
+
+#[test]
+fn binary_package_target_c_allows_internal_string_but_rejects_export_and_lib_flag() {
+    let dir = TempDir::new("bin-target-c-abi");
+    dir.write(
+        "app/slime.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"0.4\"\n\n[[bin]]\nname = \"app\"\npath = \"src/main.slime\"\n",
+    );
+    dir.write(
+        "app/src/main.slime",
+        "pub fn greet() -> String { \"ok\" }\npub fn main() { println(greet()) }\n",
+    );
+    let app = dir.0.join("app");
+    let ok_out = dir.0.join("dist_c_bin");
+    let ok = slime()
+        .args(["build", "--target", "c", "--release", "--out"])
+        .arg(&ok_out)
+        .arg(&app)
+        .output()
+        .expect("build bin target c");
+    assert!(
+        ok.status.success(),
+        "expected [[bin]] --target c to succeed:\n{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(ok_out.join("libapp.a").is_file(), "expected libapp.a artifact");
+
+    let lib_flag_out = dir.0.join("dist_c_libflag");
+    let lib_flag = slime()
+        .args(["build", "--target", "c", "--lib", "--out"])
+        .arg(&lib_flag_out)
+        .arg(&app)
+        .output()
+        .expect("build bin target c --lib");
+    assert!(!lib_flag.status.success(), "--lib must still enforce E0611");
+    assert!(
+        String::from_utf8_lossy(&lib_flag.stderr).contains("E0611"),
+        "expected E0611 with --lib, got:\n{}",
+        String::from_utf8_lossy(&lib_flag.stderr)
+    );
+
+    dir.write(
+        "bad_export/slime.toml",
+        "[package]\nname = \"bad_export\"\nversion = \"0.1.0\"\nedition = \"0.4\"\n\n[[bin]]\nname = \"bad_export\"\npath = \"src/main.slime\"\n",
+    );
+    dir.write(
+        "bad_export/src/main.slime",
+        "@export(\"bad_greet\")\npub fn bad_greet() -> String { \"no\" }\npub fn main() {}\n",
+    );
+    let bad_out = dir.0.join("dist_c_bad_export");
+    let bad = slime()
+        .args(["build", "--target", "c", "--release", "--out"])
+        .arg(&bad_out)
+        .arg(dir.0.join("bad_export"))
+        .output()
+        .expect("build bad @export target c");
+    assert!(!bad.status.success(), "@export String must still fail E0611");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("E0611"),
+        "expected E0611 for @export String, got:\n{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
