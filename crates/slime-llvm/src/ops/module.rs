@@ -271,14 +271,21 @@ pub(crate) fn emit_module_inner(
         if native_memory::emit(&mut out, m, ext, options.target)? {
             continue;
         }
-        let ext_ret = llvm_type(m, &ext.ret);
-        let ext_ret = if ext_ret == "{}" { "void" } else { &ext_ret };
-        let ext_params: Vec<String> = ext
-            .params
-            .iter()
-            .filter(|t| !matches!(t, Type::Unit))
-            .map(|t| llvm_type(m, t))
-            .collect();
+        let ret_abi = abi::return_abi(m, &ext.ret, options);
+        let ext_ret_lty = llvm_type(m, &ext.ret);
+        let ext_ret = abi::return_header(&ret_abi, &ext_ret_lty);
+        let mut ext_params = Vec::new();
+        if let abi::ReturnAbi::Sret { lty, align } = &ret_abi {
+            ext_params.push(format!("ptr sret({lty}) align {align}"));
+        }
+        let mut param_abi = abi::Parameters::new(m, options, &ext.ret);
+        for t in &ext.params {
+            if matches!(t, Type::Unit) {
+                continue;
+            }
+            let mode = param_abi.next(m, t, options);
+            ext_params.push(abi::argument_type(m, t, options, &mode));
+        }
         let _ = writeln!(
             out,
             "declare {ext_ret} @{}({})",
@@ -844,8 +851,9 @@ pub(crate) fn emit_module_inner(
                 mir_name
             )));
         };
+        let ret_abi = abi::return_abi(m, &func.ret_ty, options);
         let ret_lty = llvm_type(m, &func.ret_ty);
-        let ret_hdr = if ret_lty == "{}" { "void" } else { &ret_lty };
+        let ret_hdr = abi::return_header(&ret_abi, &ret_lty);
         let sig_params = abi::signature(m, func, options);
         let call_args = sig_params.clone();
         let _ = writeln!(
@@ -855,18 +863,18 @@ pub(crate) fn emit_module_inner(
             export_sym,
             sig_params.join(", ")
         );
-        if ret_lty == "{}" {
+        if ret_hdr == "void" {
             let _ = writeln!(out, "  call void @{}({})", mir_name, call_args.join(", "));
             let _ = writeln!(out, "  ret void");
         } else {
             let _ = writeln!(
                 out,
                 "  %r = tail call {} @{}({})",
-                ret_lty,
+                ret_hdr,
                 mir_name,
                 call_args.join(", ")
             );
-            let _ = writeln!(out, "  ret {} %r", ret_lty);
+            let _ = writeln!(out, "  ret {} %r", ret_hdr);
         }
         let _ = writeln!(out, "}}");
         let _ = writeln!(out);

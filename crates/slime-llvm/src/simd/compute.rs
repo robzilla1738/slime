@@ -178,13 +178,34 @@ pub(crate) fn append_batch(
             format!("%element{i}")
         };
         if i == out {
-            let _ = writeln!(
-                body,
-                "  %result = call {lty} @{}({})",
-                func.name,
-                args.join(", ")
-            );
-            let _ = writeln!(body, "  store {lty} %result, ptr {ptr}, align {align}");
+            match abi::return_abi(module, ty, opts) {
+                abi::ReturnAbi::Sret { lty: sret_lty, align: sret_al } => {
+                    args.insert(0, format!("ptr sret({sret_lty}) align {sret_al} {ptr}"));
+                    let _ = writeln!(body, "  call void @{}({})", func.name, args.join(", "));
+                }
+                abi::ReturnAbi::Coerced(cty) => {
+                    let cal = abi::coerced_align(cty, align);
+                    let _ = writeln!(ir, "  %rescs = alloca {cty}, align {cal}");
+                    let _ = writeln!(
+                        body,
+                        "  %result = call {cty} @{}({})",
+                        func.name,
+                        args.join(", ")
+                    );
+                    let _ = writeln!(body, "  store {cty} %result, ptr %rescs, align {cal}");
+                    let _ = writeln!(body, "  %resraw = load {lty}, ptr %rescs, align {align}");
+                    let _ = writeln!(body, "  store {lty} %resraw, ptr {ptr}, align {align}");
+                }
+                abi::ReturnAbi::Direct => {
+                    let _ = writeln!(
+                        body,
+                        "  %result = call {lty} @{}({})",
+                        func.name,
+                        args.join(", ")
+                    );
+                    let _ = writeln!(body, "  store {lty} %result, ptr {ptr}, align {align}");
+                }
+            }
             if buffer.needs_pack() {
                 buffer.transfer(&mut body, i, true);
             }

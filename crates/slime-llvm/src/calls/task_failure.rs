@@ -164,8 +164,9 @@ impl Workers {
         let f = &module.functions[ids[0].index()];
         let args = abi::signature(module, f, options).join(", ");
         let sep = if args.is_empty() { "" } else { ", " };
+        let ret_abi = abi::return_abi(module, &f.ret_ty, options);
         let ty = llvm_type(module, &f.ret_ty);
-        let ret = if ty == "{}" { "void" } else { &ty };
+        let ret = abi::return_header(&ret_abi, &ty);
         let assign = if ret == "void" { "" } else { "%value = " };
         let _ = writeln!(out, "define internal {ret} @__slime.dispatch.{sig}({args}{sep}ptr %target, ptr %failed) nounwind #0 {{");
         for &id in ids.iter().filter(|id| self.contains(**id)) {

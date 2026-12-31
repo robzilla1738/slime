@@ -1248,8 +1248,12 @@ pub(crate) fn emit_conc_intrinsic(
             let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
             let use_worker_cb = !is_wasm && workers.current.is_some() && workers.all.contains(*callback);
             let dst = if ret_hdr == "void" { "" } else { "%rv = " };
+            let sret_prefix = match abi::return_abi(m, &f.ret_ty, options) {
+                abi::ReturnAbi::Sret { lty, align } => format!("ptr sret({lty}) align {align} %__sret, "),
+                _ => String::new(),
+            };
             if use_worker_cb {
-                let _ = writeln!(out, "  {dst}call {ret_hdr} @__slime.worker.{}(ptr %pay, i64 %p1, ptr %worker_failed)", callback.0);
+                let _ = writeln!(out, "  {dst}call {ret_hdr} @__slime.worker.{}({sret_prefix}ptr %pay, i64 %p1, ptr %worker_failed)", callback.0);
                 let _ = writeln!(out, "  %wfc = load i32, ptr %worker_failed");
                 let _ = writeln!(out, "  %wf_bad = icmp ne i32 %wfc, 0");
                 let _ = writeln!(out, "  br i1 %wf_bad, label %lw_poison, label %lw_release");
@@ -1265,7 +1269,7 @@ pub(crate) fn emit_conc_intrinsic(
                 if !is_wasm {
                     let _ = writeln!(out, "  call void @__slime_task_push_lock(ptr %blk, i64 %tid, ptr @__slime_lock_release_cb)");
                 }
-                let _ = writeln!(out, "  {dst}call {ret_hdr} @{cb_name}(ptr %pay, i64 %p1)");
+                let _ = writeln!(out, "  {dst}call {ret_hdr} @{cb_name}({sret_prefix}ptr %pay, i64 %p1)");
                 if !is_wasm {
                     let _ = writeln!(out, "  call void @__slime_task_pop_lock(ptr %blk)");
                 }
@@ -1579,6 +1583,27 @@ pub(crate) fn emit_conc_intrinsic(
             } else {
                 let _ = writeln!(out, "  store {lty} %p3, ptr %idp, align {al}");
             }
+            let ret_abi = abi::return_abi(m, elem_ty, options);
+            let emit_pf_ret = |out: &mut String, tag: &str| {
+                let _ = writeln!(out, "  %res{tag} = load {lty}, ptr %outp, align {al}");
+                match &ret_abi {
+                    abi::ReturnAbi::Sret { align, .. } => {
+                        let _ = writeln!(out, "  store {lty} %res{tag}, ptr %__sret, align {align}");
+                        let _ = writeln!(out, "  ret void");
+                    }
+                    abi::ReturnAbi::Coerced(cty) => {
+                        let cal = abi::coerced_align(cty, al);
+                        let _ = writeln!(out, "  %rcs{tag} = alloca {cty}, align {cal}");
+                        let _ = writeln!(out, "  store {cty} zeroinitializer, ptr %rcs{tag}, align {cal}");
+                        let _ = writeln!(out, "  store {lty} %res{tag}, ptr %rcs{tag}, align {al}");
+                        let _ = writeln!(out, "  %rc{tag} = load {cty}, ptr %rcs{tag}, align {cal}");
+                        let _ = writeln!(out, "  ret {cty} %rc{tag}");
+                    }
+                    abi::ReturnAbi::Direct => {
+                        let _ = writeln!(out, "  ret {ret_hdr} %res{tag}");
+                    }
+                }
+            };
             if is_wasm {
                 let _ = writeln!(out, "  %isz = icmp eq i64 %p1, 0");
                 let _ = writeln!(out, "  br i1 %isz, label %empty, label %go");
@@ -1630,8 +1655,7 @@ pub(crate) fn emit_conc_intrinsic(
                     let _ = writeln!(out, "  unreachable");
                 }
                 let _ = writeln!(out, "pf_ok:");
-                let _ = writeln!(out, "  %res = load {lty}, ptr %outp, align {al}");
-                let _ = writeln!(out, "  ret {ret_hdr} %res");
+                emit_pf_ret(out, "");
             } else {
                 let _ = writeln!(out, "  %ucp = inttoptr i64 %p4 to ptr");
                 let _ = writeln!(
@@ -1641,8 +1665,7 @@ pub(crate) fn emit_conc_intrinsic(
                     f.id.0,
                     f.id.0
                 );
-                let _ = writeln!(out, "  %res = load {lty}, ptr %outp, align {al}");
-                let _ = writeln!(out, "  ret {ret_hdr} %res");
+                emit_pf_ret(out, "");
             }
         }
         _ => return false,
