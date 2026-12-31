@@ -49,11 +49,28 @@ struct IrFn<'a> {
 /// Partition emitted LLVM IR into up to `count` standalone translation units.
 /// Returns `Ok(None)` when the IR contains constructs that require a single unit
 /// or external `llvm-split` (debug info, inline module asm, aliases, sections, comdats).
+/// Partitioned LLVM IR units together with the exact unquoted `orig -> mangled`
+/// rename map for internal/private symbols promoted across codegen units.
+pub struct PartitionedIr {
+    pub units: Vec<String>,
+    pub renames: BTreeMap<String, String>,
+}
+
 pub fn partition_module_ir(
     llvm_ir: &str,
     count: usize,
     is_windows: bool,
 ) -> Result<Option<Vec<String>>, CodegenError> {
+    Ok(partition_module_ir_with_renames(llvm_ir, count, is_windows)?.map(|p| p.units))
+}
+
+/// Partition emitted LLVM IR and also return the exact unquoted `orig -> mangled`
+/// rename map for internal/private symbols promoted across codegen units.
+pub fn partition_module_ir_with_renames(
+    llvm_ir: &str,
+    count: usize,
+    is_windows: bool,
+) -> Result<Option<PartitionedIr>, CodegenError> {
     if count <= 1 || has_unsupported_construct(llvm_ir) {
         return Ok(None);
     }
@@ -334,7 +351,14 @@ pub fn partition_module_ir(
         units.push(out);
     }
 
-    Ok(Some(units))
+    let owned_renames = renames
+        .into_iter()
+        .map(|(orig, mangled)| (unquote_symbol(orig).to_owned(), unquote_symbol(&mangled).to_owned()))
+        .collect();
+    Ok(Some(PartitionedIr {
+        units,
+        renames: owned_renames,
+    }))
 }
 
 fn has_debug_cu(llvm_ir: &str) -> bool {

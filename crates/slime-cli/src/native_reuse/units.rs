@@ -175,10 +175,29 @@ impl NativeUnits for Units {
             return Ok(Vec::new());
         }
 
-        if let Some(parts) = cgu::partition_module_ir(&llvm_ir, desired, self.is_windows)? {
+        let renames_path = dir.join("cgu.renames");
+        let _ = fs::remove_file(&renames_path);
+        if let Some(cgu::PartitionedIr { units: parts, renames }) =
+            cgu::partition_module_ir_with_renames(&llvm_ir, desired, self.is_windows)?
+        {
             if parts.len() <= 1 {
                 self.effective.store(1, Ordering::Relaxed);
                 return Ok(Vec::new());
+            }
+            if !renames.is_empty() {
+                let mut text = String::new();
+                for (orig, mangled) in &renames {
+                    if !orig.contains(['\t', '\r', '\n']) && !mangled.contains(['\t', '\r', '\n']) {
+                        text.push_str(orig);
+                        text.push('\t');
+                        text.push_str(mangled);
+                        text.push('\n');
+                    }
+                }
+                if !text.is_empty() {
+                    fs::write(&renames_path, text)
+                        .map_err(|e| CodegenError::new(format!("failed to write {}: {e}", renames_path.display())))?;
+                }
             }
             let mut inputs = Vec::with_capacity(parts.len());
             for (index, text) in parts.iter().enumerate() {
