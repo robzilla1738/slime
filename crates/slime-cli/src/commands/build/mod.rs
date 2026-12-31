@@ -1482,7 +1482,13 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
         }
     };
 
-    if req.debug && req.target == BuildTarget::Native && !req.lib && (req.release || cfg!(target_os = "macos")) {
+    if req.debug
+        && req.target == BuildTarget::Native
+        && !req.lib
+        && (req.release
+            || cfg!(target_os = "macos")
+            || (cfg!(target_os = "windows") && effective_triple.contains("msvc")))
+    {
         let output = publication.as_ref().expect("native staging directory");
         debug_bytes += crate::debugging::split_symbols(output, &primary_path, &mut artifacts)?;
     }

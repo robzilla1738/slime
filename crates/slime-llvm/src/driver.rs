@@ -1075,7 +1075,7 @@ pub fn compile_native_with_link_mode(
         clang_cmd.args(["-target", triple]);
     }
     if debug {
-        clang_cmd.arg("-gdwarf-4");
+        clang_cmd.arg(if is_msvc { "-gcodeview" } else { "-gdwarf-4" });
         if out_path != published_path {
             clang_cmd.arg(format!(
                 "-fdebug-prefix-map={}={}",
@@ -1205,6 +1205,9 @@ pub fn compile_native_with_link_mode(
         if let Some(desc) = target_desc {
             cmd.args(repro_link_flags(desc, link_mode, release, debug));
         }
+        if is_msvc && debug {
+            cmd.arg("-Wl,/DEBUG");
+        }
         if options.profile == slime_mir::BuildProfile::Release {
             cmd.arg("-Wl,--gc-sections");
             if record_enabled {
@@ -1303,6 +1306,9 @@ pub fn compile_native_with_link_mode(
         }
         if let Some(desc) = target_desc {
             cmd.args(repro_link_flags(desc, link_mode, release, debug));
+        }
+        if is_msvc && debug {
+            cmd.arg("-Wl,/DEBUG");
         }
         if options.profile == slime_mir::BuildProfile::Release {
             if is_apple {

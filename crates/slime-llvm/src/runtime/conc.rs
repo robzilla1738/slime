@@ -153,16 +153,16 @@ declare i32 @slime_chan_send_wait_blocking(ptr, ptr, i64, ptr)
 declare void @slime_chan_close(ptr, i64)
 declare void @slime_chan_get_stats(ptr, ptr)
 declare ptr @slime_lock_create(ptr, ptr)
-define weak void @__slime_task_push_lock(ptr %blk, i64 %tid, ptr %rel) nounwind {
+define weak void @__slime_task_push_lock(ptr %blk, i64 %tid, ptr %rel) nounwind #0 {
   ret void
 }
-define weak void @__slime_task_pop_lock(ptr %blk) nounwind {
+define weak void @__slime_task_pop_lock(ptr %blk) nounwind #0 {
   ret void
 }
-define weak i64 @__slime_task_current_meta(i32 %code) nounwind {
+define weak i64 @__slime_task_current_meta(i32 %code) nounwind #0 {
   ret i64 0
 }
-define internal void @__slime_lock_release_cb(ptr %blk, i64 %tid) nounwind {
+define internal void @__slime_lock_release_cb(ptr %blk, i64 %tid) nounwind #0 {
   %lk = load ptr, ptr %blk, align 8
   %tp = getelementptr i8, ptr %blk, i64 8
   store i64 0, ptr %tp, align 8
@@ -1543,14 +1543,25 @@ pub(crate) fn emit_conc_intrinsic(
         MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge } => {
             let (sz, al) = llvm_type_size_align(m, elem_ty, target);
             let lty = llvm_type(m, elem_ty);
+            let is_indirect = abi::indirect(m, elem_ty, options).is_some();
             let _ = writeln!(out, "  %idp = alloca {lty}, align {al}");
             let _ = writeln!(out, "  %outp = alloca {lty}, align {al}");
-            let _ = writeln!(out, "  store {lty} %p3, ptr %idp, align {al}");
+            if is_indirect {
+                let _ = writeln!(out, "  %idv = load {lty}, ptr %p3, align {al}");
+                let _ = writeln!(out, "  store {lty} %idv, ptr %idp, align {al}");
+            } else {
+                let _ = writeln!(out, "  store {lty} %p3, ptr %idp, align {al}");
+            }
             if is_wasm {
                 let _ = writeln!(out, "  %isz = icmp eq i64 %p1, 0");
                 let _ = writeln!(out, "  br i1 %isz, label %empty, label %go");
                 let _ = writeln!(out, "empty:");
-                let _ = writeln!(out, "  ret {ret_hdr} %p3");
+                if is_indirect {
+                    let _ = writeln!(out, "  %ev = load {lty}, ptr %p3, align {al}");
+                    let _ = writeln!(out, "  ret {ret_hdr} %ev");
+                } else {
+                    let _ = writeln!(out, "  ret {ret_hdr} %p3");
+                }
                 let _ = writeln!(out, "go:");
                 let _ = writeln!(out, "  %lf0 = icmp eq i64 %p2, 0");
                 let _ = writeln!(out, "  %lm1 = sub i64 %p1, 1");

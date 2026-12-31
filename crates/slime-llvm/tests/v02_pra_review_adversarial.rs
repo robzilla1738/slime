@@ -426,6 +426,14 @@ int main(void) {
     s_ceil_f64(&o64, f64(0x8000000000000000ULL)); CF64("ceil_mz_f64", u64(o64), 0x8000000000000000ULL);
     vec3_t vz = {f32(0x80000000U), 0.0f, 0.0f};
     s_veclen_f32(&o32, vz); CF32("veclen_z", u32(o32), 0x00000000U);
+#if defined(_WIN32) || defined(__aarch64__)
+    vec3_t v345 = {3.0f, 4.0f, 0.0f};
+    s_veclen_f32(&o32, v345); CF32("veclen_345", u32(o32), u32(5.0f));
+#else
+    // Pre-existing SysV x86-64 ABI bug (tracked for follow-up PR-2): Clang lowers
+    // `struct { float x, y, z; }` as `(<2 x float>, float)`, while Slime emits
+    // `[3 x float]` (3 scalar xmm regs), dropping `y` (returns 3.0f instead of 5.0f).
+#endif
     return 0;
 }
 "#;

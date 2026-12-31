@@ -57,6 +57,15 @@ fn relocate_bundle(symbols: &Path, output: &BuildOutput) -> std::io::Result<()> 
     Ok(())
 }
 
+fn is_pe_coff(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 2];
+    fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && magic == *b"MZ"
+}
+
 /// A Mach-O object has no final addresses or executable UUID. Keep a
 /// linkable copy with DWARF so the client's linker can produce a debug map.
 /// Stripping happens before archiving, just as for the ELF object path.
@@ -65,15 +74,25 @@ pub fn split_object_symbols(
     path: &Path,
     artifacts: &mut Vec<String>,
 ) -> Result<u64, String> {
-    if !cfg!(target_os = "macos") {
-        return split_symbols(output, path, artifacts);
+    if cfg!(target_os = "macos") {
+        let symbols = path.with_extension("o.debug");
+        let bytes = fs::copy(path, &symbols)
+            .map_err(|e| format!("cannot preserve {}: {e}", symbols.display()))?;
+        run(Command::new("/usr/bin/strip").arg("-S").arg(path))?;
+        artifacts.push(symbols.display().to_string());
+        return Ok(bytes);
     }
-    let symbols = path.with_extension("o.debug");
-    let bytes = fs::copy(path, &symbols)
-        .map_err(|e| format!("cannot preserve {}: {e}", symbols.display()))?;
-    run(Command::new("/usr/bin/strip").arg("-S").arg(path))?;
-    artifacts.push(symbols.display().to_string());
-    Ok(bytes)
+    if cfg!(target_os = "windows") {
+        // COFF objects carry embedded debug sections until linked; keep an
+        // unstripped copy and strip debug info without ELF `--add-gnu-debuglink`.
+        let symbols = path.with_extension("o.debug");
+        let bytes = fs::copy(path, &symbols)
+            .map_err(|e| format!("cannot preserve {}: {e}", symbols.display()))?;
+        run(Command::new("llvm-strip").arg("--strip-debug").arg(path))?;
+        artifacts.push(symbols.display().to_string());
+        return Ok(bytes);
+    }
+    split_symbols(output, path, artifacts)
 }
 
 pub fn split_symbols(
@@ -93,6 +112,17 @@ pub fn split_symbols(
         relocate_bundle(&symbols, output)
             .map_err(|e| format!("cannot relocate {}: {e}", symbols.display()))?;
         run(Command::new("/usr/bin/strip").arg("-S").arg(path))?;
+        symbols
+    } else if cfg!(target_os = "windows") || is_pe_coff(path) {
+        // PE/COFF executables emit a sibling `.pdb` sidecar when linked with `/DEBUG`.
+        // ELF `llvm-objcopy --only-keep-debug` / `--add-gnu-debuglink` does not apply.
+        let symbols = path.with_extension("pdb");
+        if !symbols.is_file() {
+            return Err(format!(
+                "missing {}. On Windows PE/COFF use --debug with a linked CodeView/PDB executable",
+                symbols.display()
+            ));
+        }
         symbols
     } else {
         let symbols = PathBuf::from(format!("{}.debug", path.display()));
@@ -684,4 +714,38 @@ fn parse_macho64_dwarf_sections(data: &[u8]) -> Result<BTreeMap<String, Vec<u8>>
         off = off.checked_add(cmdsize).ok_or("Mach-O offset overflow")?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_output::{BuildOutput, Product};
+
+    #[test]
+    fn pe_coff_split_symbols_uses_real_pdb_and_never_runs_elf_objcopy() {
+        let root = std::env::temp_dir().join(format!("slime_dbg_pe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("mkdir");
+        let output = BuildOutput::new(&root, Product::Executable).expect("output");
+        let exe = output.path().join("app.exe");
+        let pe_bytes = b"MZ\x90\x00fake-pe-image";
+        fs::write(&exe, pe_bytes).expect("write exe");
+
+        let mut artifacts = Vec::new();
+        let err = split_symbols(&output, &exe, &mut artifacts)
+            .expect_err("PE/COFF without .pdb must fail honestly");
+        assert!(err.contains("app.pdb"), "unexpected error: {err}");
+        assert!(artifacts.is_empty(), "must not record fake artifact: {artifacts:?}");
+        assert!(!output.path().join("app.exe.debug").exists());
+        assert_eq!(fs::read(&exe).expect("read exe"), pe_bytes);
+
+        let pdb = output.path().join("app.pdb");
+        let pdb_bytes = b"Microsoft C/C++ MSF 7.00\r\n";
+        fs::write(&pdb, pdb_bytes).expect("write pdb");
+        let bytes = split_symbols(&output, &exe, &mut artifacts).expect("existing .pdb");
+        assert_eq!(bytes, pdb_bytes.len() as u64);
+        assert_eq!(artifacts, vec![pdb.display().to_string()]);
+        assert_eq!(fs::read(&exe).expect("exe untouched"), pe_bytes);
+        let _ = fs::remove_dir_all(&root);
+    }
 }
