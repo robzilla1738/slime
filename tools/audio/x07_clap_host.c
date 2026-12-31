@@ -10,7 +10,6 @@
 #endif
 
 #include <clap/clap.h>
-#include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -22,12 +21,9 @@
 #include <time.h>
 
 #include "slime_clap_hotswap.h"
+#include "x07_clap_loader.h"
 
-#if defined(__APPLE__)
-#include <malloc/malloc.h>
-#else
-#include <malloc.h>
-#endif
+#include "x07_host_metrics.h"
 
 static const double TWO_PI = 6.283185307179586;
 
@@ -122,25 +118,6 @@ static clap_event_midi_t make_midi_event(uint32_t time, uint8_t b0, uint8_t b1, 
     return e;
 }
 
-static uint64_t now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
-
-static int64_t alloc_bytes_in_use(void) {
-#if defined(__APPLE__)
-    malloc_statistics_t st = { 0 };
-    malloc_zone_statistics(NULL, &st);
-    return (int64_t)st.blocks_in_use;
-#elif defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
-    struct mallinfo2 mi = mallinfo2();
-    return (int64_t)mi.uordblks;
-#else
-    return 0;
-#endif
-}
-
 static int cmp_u64(const void *a, const void *b) {
     uint64_t x = *(const uint64_t *)a;
     uint64_t y = *(const uint64_t *)b;
@@ -168,6 +145,7 @@ typedef struct WorkerCtx {
     const clap_plugin_t *plugin;
     const clap_plugin_params_t *params_ext;
     _Atomic bool stop;
+    _Atomic uint32_t running;
     _Atomic uint64_t param_reads;
     _Atomic uint64_t bad_reads;
     _Atomic uint64_t render_iters;
@@ -178,6 +156,7 @@ static void *param_and_render_thread(void *arg) {
     WorkerCtx *ctx = (WorkerCtx *)arg;
     float acc = 0.0f;
     uint32_t iter = 0u;
+    atomic_fetch_add_explicit(&ctx->running, 1u, memory_order_release);
     while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
         double v = 0.0;
         if (ctx->params_ext->get_value(ctx->plugin, 0u, &v)) {
@@ -202,6 +181,7 @@ static void *param_and_render_thread(void *arg) {
 static void *cpu_burn_thread(void *arg) {
     WorkerCtx *ctx = (WorkerCtx *)arg;
     uint64_t x = 0x9E3779B97F4A7C15ULL ^ (uintptr_t)pthread_self();
+    atomic_fetch_add_explicit(&ctx->running, 1u, memory_order_release);
     while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
         for (int i = 0; i < 4096; i++) {
             x ^= x << 13;
@@ -284,12 +264,11 @@ static double rms_f32(const float *buf, int n) {
 static int verify_unload_cycles(const char *path, bool is_fx, uint32_t cycles) {
     int64_t b0 = alloc_bytes_in_use();
     for (uint32_t c = 0; c < cycles; c++) {
-        void *h = dlopen(path, RTLD_LOCAL | RTLD_NOW);
-        if (!h) { fprintf(stderr, "unload cycle %u dlopen failed: %s\n", c, dlerror()); return 1; }
-        const clap_plugin_entry_t *e = (const clap_plugin_entry_t *)dlsym(h, "clap_entry");
-        if (!e || !e->init(path)) { dlclose(h); return 1; }
+        x07_library h;
+        const clap_plugin_entry_t *e = x07_open(path, &h);
+        if (!e) return 1;
         const clap_plugin_factory_t *f = (const clap_plugin_factory_t *)e->get_factory(CLAP_PLUGIN_FACTORY_ID);
-        if (!f) { e->deinit(); dlclose(h); return 1; }
+        if (!f) { e->deinit(); x07_close(h); return 1; }
         const clap_plugin_descriptor_t *d = f->get_plugin_descriptor(f, 0);
         const clap_plugin_t *p = f->create_plugin(f, &g_host, d->id);
         if (!p || !p->init(p) || !p->activate(p, 48000.0, 1, 256) || !p->start_processing(p)) return 1;
@@ -300,7 +279,7 @@ static int verify_unload_cycles(const char *path, bool is_fx, uint32_t cycles) {
         p->deactivate(p);
         p->destroy(p);
         e->deinit();
-        dlclose(h);
+        x07_close(h);
     }
     int64_t b1 = alloc_bytes_in_use();
     printf("[clap:%s] unloadCycles=%u allocDelta=%lld\n", is_fx ? "effect" : "synth", cycles, (long long)(b1 - b0));
@@ -335,10 +314,9 @@ int main(int argc, char **argv) {
     }
     bool is_fx = strcmp(kind, "effect") == 0;
 
-    void *handle = dlopen(dso_path, RTLD_LOCAL | RTLD_NOW);
-    if (!handle) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 1; }
-    const clap_plugin_entry_t *entry = (const clap_plugin_entry_t *)dlsym(handle, "clap_entry");
-    if (!entry || !entry->init(dso_path)) { fprintf(stderr, "clap_entry init failed\n"); return 1; }
+    x07_library handle;
+    const clap_plugin_entry_t *entry = x07_open(dso_path, &handle);
+    if (!entry) return 1;
     const clap_plugin_factory_t *factory = (const clap_plugin_factory_t *)entry->get_factory(CLAP_PLUGIN_FACTORY_ID);
     const clap_plugin_descriptor_t *desc = factory->get_plugin_descriptor(factory, 0);
     const clap_plugin_t *plug = factory->create_plugin(factory, &g_host, desc->id);
@@ -581,6 +559,7 @@ int main(int argc, char **argv) {
 
     WorkerCtx wctx = { .plugin = plug, .params_ext = pm };
     atomic_init(&wctx.stop, false);
+    atomic_init(&wctx.running, 0u);
     atomic_init(&wctx.param_reads, 0);
     atomic_init(&wctx.bad_reads, 0);
     atomic_init(&wctx.render_iters, 0);
@@ -591,9 +570,10 @@ int main(int argc, char **argv) {
         if (pthread_create(&burners[t], NULL, cpu_burn_thread, &wctx) != 0) return 1;
     }
 
+    wait_for_workers(&wctx.running, cpu_burn + 1u);
     const uint64_t period_ns = (uint64_t)llround((double)frames * 1000000000.0 / 48000.0);
     int64_t a0 = alloc_bytes_in_use();
-    uint32_t underruns = 0u, nan_inf = 0u;
+    uint32_t nan_inf = 0u;
     float peak = 0.0f;
     for (uint32_t b = 0; b < blocks; b++) {
         double ph = (double)(b & 4095u) / 4096.0;
@@ -611,12 +591,6 @@ int main(int argc, char **argv) {
             return 1;
         }
         lat_ns[b] = dt;
-        if (dt >= period_ns) {
-            underruns++;
-            if (underruns <= 10u) {
-                fprintf(stderr, "[clap:%s] GLITCH block=%u dt=%.3fus period=%.3fus\n", kind, b, (double)dt / 1000.0, (double)period_ns / 1000.0);
-            }
-        }
         for (uint32_t i = 0; i < frames; i++) {
             if (!isfinite(out_l[i]) || !isfinite(out_r[i])) nan_inf++;
             float al = fabsf(out_l[i]), ar = fabsf(out_r[i]);
@@ -637,6 +611,7 @@ int main(int argc, char **argv) {
     for (uint32_t t = 0; t < cpu_burn; t++) pthread_join(burners[t], NULL);
     free(burners);
 
+    uint32_t underruns = report_underruns("clap", kind, lat_ns, blocks, period_ns);
     qsort(lat_ns, blocks, sizeof(uint64_t), cmp_u64);
     double p50 = (double)lat_ns[blocks / 2u] / 1000.0;
     double p95 = (double)lat_ns[(size_t)((double)(blocks - 1u) * 0.95)] / 1000.0;
@@ -657,7 +632,7 @@ int main(int argc, char **argv) {
     plug->deactivate(plug);
     plug->destroy(plug);
     entry->deinit();
-    dlclose(handle);
+    x07_close(handle);
 
     if (verify_unload_cycles(dso_path, is_fx, unload_cycles) != 0) return 1;
 

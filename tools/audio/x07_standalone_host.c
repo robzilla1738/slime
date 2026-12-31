@@ -17,11 +17,7 @@
 #include <string.h>
 #include <time.h>
 
-#if defined(__APPLE__)
-#include <malloc/malloc.h>
-#else
-#include <malloc.h>
-#endif
+#include "x07_host_metrics.h"
 
 #if defined(X07_HOST_EFFECT)
 #include "slime_audio_fx.h"
@@ -158,25 +154,6 @@ static void run_proc(
 #endif
 }
 
-static uint64_t now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
-
-static int64_t alloc_bytes_in_use(void) {
-#if defined(__APPLE__)
-    malloc_statistics_t st = { 0 };
-    malloc_zone_statistics(NULL, &st);
-    return (int64_t)st.blocks_in_use;
-#elif defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
-    struct mallinfo2 mi = mallinfo2();
-    return (int64_t)mi.uordblks;
-#else
-    return 0;
-#endif
-}
-
 static int cmp_u64(const void *a, const void *b) {
     uint64_t x = *(const uint64_t *)a;
     uint64_t y = *(const uint64_t *)b;
@@ -185,6 +162,7 @@ static int cmp_u64(const void *a, const void *b) {
 
 typedef struct WorkerCtx {
     _Atomic bool stop;
+    _Atomic uint32_t running;
     _Atomic uint64_t render_iters;
     _Atomic uint64_t sink;
 } WorkerCtx;
@@ -193,6 +171,7 @@ static void *render_thread(void *arg) {
     WorkerCtx *ctx = (WorkerCtx *)arg;
     float acc = 0.0f;
     uint32_t iter = 0u;
+    atomic_fetch_add_explicit(&ctx->running, 1u, memory_order_release);
     while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
         float t = (float)(iter & 1023u) * 0.006135923f;
         for (int k = 0; k < 128; k++) {
@@ -210,6 +189,7 @@ static void *render_thread(void *arg) {
 static void *cpu_burn_thread(void *arg) {
     WorkerCtx *ctx = (WorkerCtx *)arg;
     uint64_t x = 0xD1B54A32D192ED03ULL ^ (uintptr_t)pthread_self();
+    atomic_fetch_add_explicit(&ctx->running, 1u, memory_order_release);
     while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
         for (int i = 0; i < 4096; i++) {
             x ^= x << 13;
@@ -323,6 +303,7 @@ int main(int argc, char **argv) {
     if (!lat_ns || (cpu_burn > 0 && !burners)) return 1;
     WorkerCtx wctx;
     atomic_init(&wctx.stop, false);
+    atomic_init(&wctx.running, 0u);
     atomic_init(&wctx.render_iters, 0);
     atomic_init(&wctx.sink, 0);
     pthread_t rth;
@@ -331,9 +312,10 @@ int main(int argc, char **argv) {
         if (pthread_create(&burners[t], NULL, cpu_burn_thread, &wctx) != 0) return 1;
     }
 
+    wait_for_workers(&wctx.running, cpu_burn + 1u);
     const uint64_t period_ns = (uint64_t)llround((double)frames * 1000000000.0 / 48000.0);
     int64_t a0 = alloc_bytes_in_use();
-    uint32_t underruns = 0u, nan_inf = 0u;
+    uint32_t nan_inf = 0u;
     float peak = 0.0f;
     for (uint32_t b = 0; b < blocks; b++) {
         double ph = (double)(b & 4095u) / 4096.0;
@@ -346,12 +328,6 @@ int main(int argc, char **argv) {
         run_proc(fn, state, params, 48000.0f, in_l, in_r, out_l, out_r, frames);
         uint64_t dt = now_ns() - t0;
         lat_ns[b] = dt;
-        if (dt >= period_ns) {
-            underruns++;
-            if (underruns <= 10u) {
-                fprintf(stderr, "[standalone:%s] GLITCH block=%u dt=%.3fus period=%.3fus\n", X07_KIND, b, (double)dt / 1000.0, (double)period_ns / 1000.0);
-            }
-        }
         for (uint32_t i = 0; i < frames; i++) {
             if (!isfinite(out_l[i]) || !isfinite(out_r[i])) nan_inf++;
             float al = fabsf(out_l[i]), ar = fabsf(out_r[i]);
@@ -371,6 +347,7 @@ int main(int argc, char **argv) {
     for (uint32_t t = 0; t < cpu_burn; t++) pthread_join(burners[t], NULL);
     free(burners);
 
+    uint32_t underruns = report_underruns("standalone", X07_KIND, lat_ns, blocks, period_ns);
     qsort(lat_ns, blocks, sizeof(uint64_t), cmp_u64);
     double p50 = (double)lat_ns[blocks / 2u] / 1000.0;
     double p95 = (double)lat_ns[(size_t)((double)(blocks - 1u) * 0.95)] / 1000.0;
