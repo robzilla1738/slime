@@ -679,6 +679,12 @@
    "submitted": "2026-12-31T20:21:29Z",
    "until": "2027-01-01T08:25:47Z"
   },
+  "W03": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/W03-try-ten-thousand-futures-at-once",
+   "since": "2026-12-31T20:26:09Z",
+   "until": "2027-01-01T08:26:09Z"
+  },
   "X08": {
    "agent": "helium-x08",
    "branch": "v0.1.0/work/X08-serve-an-end-to-end-product",
