@@ -72,6 +72,117 @@ static st_thread_ret_t ST_THREAD_CALL pf_worker(void *arg) {
     return (st_thread_ret_t)0;
 }
 
+typedef struct st_pf_pool_t {
+    st_mutex_t mu;
+    st_cond_t work_cv, done_cv;
+    st_pf_ctx_t *ctx;
+    uint64_t gen;
+    size_t active, target, pending;
+    bool stop, busy;
+    st_thread_t threads[63];
+} st_pf_pool_t;
+
+static st_pf_pool_t g_pf_pool;
+
+static st_thread_ret_t ST_THREAD_CALL pf_pool_worker(void *arg) {
+    size_t id = (size_t)(uintptr_t)arg;
+    uint64_t seen = 0;
+    st_mutex_lock(&g_pf_pool.mu);
+    for (;;) {
+        while (!g_pf_pool.stop && (g_pf_pool.gen == seen || id >= g_pf_pool.target))
+            st_cond_wait(&g_pf_pool.work_cv, &g_pf_pool.mu);
+        if (g_pf_pool.stop) { st_mutex_unlock(&g_pf_pool.mu); return (st_thread_ret_t)0; }
+        st_pf_ctx_t *ctx = g_pf_pool.ctx;
+        seen = g_pf_pool.gen;
+        st_mutex_unlock(&g_pf_pool.mu);
+        (void)pf_worker(ctx);
+        st_mutex_lock(&g_pf_pool.mu);
+        if (--g_pf_pool.pending == 0) st_cond_signal(&g_pf_pool.done_cv);
+    }
+}
+
+#ifdef _WIN32
+static INIT_ONCE g_pf_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK pf_pool_init_win(PINIT_ONCE o, PVOID p, PVOID *c) {
+    (void)o; (void)p; (void)c;
+    st_mutex_init(&g_pf_pool.mu);
+    st_cond_init(&g_pf_pool.work_cv);
+    st_cond_init(&g_pf_pool.done_cv);
+    return TRUE;
+}
+static void pf_pool_ensure(void) { InitOnceExecuteOnce(&g_pf_once, pf_pool_init_win, NULL, NULL); }
+#else
+static pthread_once_t g_pf_once = PTHREAD_ONCE_INIT;
+static void pf_pool_shutdown(void) {
+    st_mutex_lock(&g_pf_pool.mu);
+    if (g_pf_pool.busy) { st_mutex_unlock(&g_pf_pool.mu); return; }
+    g_pf_pool.stop = true;
+    st_cond_broadcast(&g_pf_pool.work_cv);
+    size_t n = g_pf_pool.active;
+    g_pf_pool.active = 0;
+    st_mutex_unlock(&g_pf_pool.mu);
+    for (size_t i = 0; i < n; i++) st_thread_join(g_pf_pool.threads[i]);
+    st_cond_destroy(&g_pf_pool.done_cv);
+    st_cond_destroy(&g_pf_pool.work_cv);
+    st_mutex_destroy(&g_pf_pool.mu);
+}
+static void pf_pool_init_posix(void) {
+    st_mutex_init(&g_pf_pool.mu);
+    st_cond_init(&g_pf_pool.work_cv);
+    st_cond_init(&g_pf_pool.done_cv);
+    (void)atexit(pf_pool_shutdown);
+}
+static void pf_pool_ensure(void) { (void)pthread_once(&g_pf_once, pf_pool_init_posix); }
+#endif
+
+static bool pf_run_spawned(st_pf_ctx_t *ctx, size_t spawn) {
+    st_thread_t *ts = (st_thread_t *)calloc(spawn, sizeof(st_thread_t));
+    if (!ts) return false;
+    size_t started = 0;
+    for (size_t i = 0; i < spawn; i++) {
+        if (st_thread_start(&ts[started], pf_worker, ctx)) started++;
+    }
+    (void)pf_worker(ctx);
+    for (size_t i = 0; i < started; i++) st_thread_join(ts[i]);
+    free(ts);
+    return true;
+}
+
+static bool pf_run_parallel(st_pf_ctx_t *ctx, size_t spawn) {
+    pf_pool_ensure();
+    st_mutex_lock(&g_pf_pool.mu);
+    if (g_pf_pool.busy || g_pf_pool.stop) {
+        st_mutex_unlock(&g_pf_pool.mu);
+        return pf_run_spawned(ctx, spawn);
+    }
+    g_pf_pool.busy = true;
+    while (g_pf_pool.active < spawn) {
+        size_t id = g_pf_pool.active;
+        if (!st_thread_start(&g_pf_pool.threads[id], pf_pool_worker, (void *)(uintptr_t)id)) break;
+        g_pf_pool.active++;
+    }
+    size_t use = g_pf_pool.active < spawn ? g_pf_pool.active : spawn;
+    if (use == 0) {
+        g_pf_pool.busy = false;
+        st_mutex_unlock(&g_pf_pool.mu);
+        (void)pf_worker(ctx);
+        return true;
+    }
+    g_pf_pool.ctx = ctx;
+    g_pf_pool.target = use;
+    g_pf_pool.pending = use;
+    g_pf_pool.gen++;
+    st_cond_broadcast(&g_pf_pool.work_cv);
+    st_mutex_unlock(&g_pf_pool.mu);
+    (void)pf_worker(ctx);
+    st_mutex_lock(&g_pf_pool.mu);
+    while (g_pf_pool.pending > 0) st_cond_wait(&g_pf_pool.done_cv, &g_pf_pool.mu);
+    g_pf_pool.ctx = NULL;
+    g_pf_pool.busy = false;
+    st_mutex_unlock(&g_pf_pool.mu);
+    return true;
+}
+
 static bool reduce_tree(
     const uint8_t *results,
     size_t lo,
@@ -155,24 +266,11 @@ bool slime_par_for_reduce(
         st_atomic_idx_init(&ctx.next_idx);
         ctx.map_leaf = map_leaf;
         ctx.user_ctx = user_ctx;
-        size_t spawn = workers - 1;
-        st_thread_t *ts = (st_thread_t *)calloc(spawn, sizeof(st_thread_t));
-        if (!ts) {
+        if (!pf_run_parallel(&ctx, workers - 1)) {
             free(results);
             free(ranges);
             return false;
         }
-        size_t started = 0;
-        for (size_t i = 0; i < spawn; i++) {
-            if (st_thread_start(&ts[started], pf_worker, &ctx)) {
-                started++;
-            }
-        }
-        (void)pf_worker(&ctx);
-        for (size_t i = 0; i < started; i++) {
-            st_thread_join(ts[i]);
-        }
-        free(ts);
     }
     bool ok = reduce_tree(results, 0, n_ranges, accum_size, out_result, merge, user_ctx);
     free(results);
