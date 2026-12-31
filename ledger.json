@@ -946,6 +946,16 @@
    "reviewer": "m02-reviewer",
    "second": "m02-second-reviewer"
   },
+  "M03": {
+   "at": "2026-12-31T21:47:44Z",
+   "author": "helium-g08",
+   "commit": "e079f8e135f8af1c692562c227ec153d48f8ef70",
+   "evidence": "docs/v0.1.0/evidence/orders/M03/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: exact bitwise cross-chip weight SHA-256 parity (CPU vs Metal 4 raw exp/log/pow exact_match=False; train.slime runs f64 while C++/Metal run f32); release native Slime speed within 1.5x of C++20 runner; downloaded multi-GB checkpoints, end-to-end forward inference directly on imported weights, and live CoreML/ANE execution probes; fleet-wide A01/A24/A32 gates. Also open: money: training time on those machines, if they are rented",
+   "reviewer": "helium-birch",
+   "second": "helium-cedar"
+  },
   "P05": {
    "at": "2026-12-30T14:55:53Z",
    "author": "p05-builder",
@@ -1355,20 +1365,5 @@
    "second": "helium-birch"
   }
  },
- "review": {
-  "M03": {
-   "agent": "helium-g08",
-   "branch": "v0.1.0/work/M03-train-and-run-models-in-slime",
-   "commit": "135b62cd3cf8aef3d3cf7f70cdb7d39c60fd4506",
-   "evidence": "docs/v0.1.0/evidence/orders/M03/README.md",
-   "returned": "PR #537 (743a2f23): (1) slime test packages/ml/tests fails on both VM and JIT with E0221 undeclared native input [bench/ml_runner.cpp] requires trusted=true / allow_trusted=true (contradicts M03/README.md); (2) packages/model_import blind suite 5/13 passed, 8 failed: safetensors accepts duplicate tensor names, unclosed outer/inner braces, and trailing garbage; gguf accepts OOB offset 999999999, unaligned offset 1, and dims product overflow [u64::MAX, u64::MAX]; families::validate_vit_onnx ignores spec.patch_size for patch_embed.weight dims[2]/[3]; (3) packages/ml blind suite (with bench/ omitted) 2/6 passed, 4 failed: QuantInt8 and QuantQ4Block accept +/-Inf instead of Err(.NonFiniteValue) producing scale=Inf; MultiHeadAttention.backward omits seq==0 and q/k/v length checks and panics OutOfBounds; LayerNorm.init accepts eps=+Inf.",
-   "since": "2026-12-31T21:29:46Z",
-   "submitted": "2026-12-31T21:44:38Z",
-   "writes": [
-    "docs/v0.1.0/evidence/orders/M03",
-    "packages/ml",
-    "packages/model_import"
-   ]
-  }
- }
+ "review": {}
 }
