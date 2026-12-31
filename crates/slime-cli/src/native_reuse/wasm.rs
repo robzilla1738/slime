@@ -82,8 +82,10 @@ fn backend_key(ir: &str, opts: &CodegenOptions) -> io::Result<blake3::Hash> {
     if opts.simd128 {
         driver.arg("-msimd128");
     }
+    // Supply a linker-only argument so Clang plans one link without looking
+    // for a host input file. In particular, Windows has no /dev/null.
     let plan = driver
-        .args(["-###", "/dev/null", "-o", "check.wasm"])
+        .args(["-###", "-Wl,slime-link-input.o", "-o", "check.wasm"])
         .output()?;
     let raw = std::str::from_utf8(&plan.stderr).map_err(io::Error::other)?;
     let selected = planned_linker(raw)?;
@@ -105,10 +107,20 @@ fn planned_linker(raw: &str) -> io::Result<String> {
         .and_then(|line| line.split_once(r#"" "-m" "wasm32" "#))
         .map(|(path, _)| path)
         .ok_or(io::ErrorKind::Unsupported)?;
-    if commands.next().is_some() || selected.contains(['"', '\\']) {
+    if commands.next().is_some() || selected.contains('"') {
         return Err(io::ErrorKind::Unsupported.into());
     }
-    Ok(selected.to_owned())
+    // Clang doubles literal backslashes inside quoted arguments. Reject
+    // unknown escapes so the key cannot hash a different linker.
+    let mut path = String::with_capacity(selected.len());
+    let mut chars = selected.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.next() != Some('\\') {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        path.push(ch);
+    }
+    Ok(path)
 }
 
 fn save(
