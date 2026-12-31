@@ -16,6 +16,33 @@ function writeScript(dir, name, code) {
   return file;
 }
 
+test("Cargo-only children can still launch the selected toolchain after limiting PATH", () => {
+  if (process.platform === "win32") return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "slime-cargo-path-"));
+  try {
+    const exe = writeScript(dir, "probe", `#!/bin/sh
+set -eu
+test "$CARGO_MANIFEST_DIR" -ef "$PWD"
+PATH=/usr/bin:/bin
+"$CARGO" --version
+`);
+    const item = {
+      reason: "compiler-artifact", executable: exe, manifest_path: path.join(dir, "Cargo.toml"),
+      target: { name: "probe", kind: ["test"] }, profile: { test: true },
+    };
+    writeScript(dir, "cargo", `#!/bin/sh
+if [ "$1" = --version ]; then echo selected-toolchain; else echo '${JSON.stringify(item)}'; fi
+`);
+    const env = { ...process.env, PATH: `${dir}:${process.env.PATH}`, CARGO_MANIFEST_DIR: "/outside" };
+    delete env.CARGO;
+    const res = spawnSync(pythonBin, ["-B", runner], { encoding: "utf8", env });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    assert.match(res.stdout, /selected-toolchain/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("parallel Cargo test runner partitions disjointly, preserves libtest output, and propagates failures", () => {
   if (process.platform === "win32") return;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "slime-par-runner-"));

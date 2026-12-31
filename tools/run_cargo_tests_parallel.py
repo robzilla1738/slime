@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
@@ -52,7 +53,14 @@ def parse_shard(spec: str) -> tuple[int, int]:
 
 
 def discover_binaries(cargo_args: list[str]) -> list[dict]:
-    cmd = ["cargo", "test", "--no-run", "--message-format=json", *cargo_args]
+    # Use precisely the same executable for discovery and nested Cargo calls.
+    # Keep the rustup proxy name intact even if the child restricts PATH.
+    selected = os.environ.get("CARGO") or "cargo"
+    located = shutil.which(selected)
+    if not located:
+        raise SystemExit(f"error: Cargo executable not found: {selected}")
+    cargo = os.path.abspath(located)
+    cmd = [cargo, "test", "--no-run", "--message-format=json", *cargo_args]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=None, text=True)
     bins: dict[str, dict] = {}
     assert proc.stdout is not None
@@ -73,6 +81,7 @@ def discover_binaries(cargo_args: list[str]) -> list[dict]:
         name = target.get("name") or Path(exe).stem
         manifest = msg.get("manifest_path") or ""
         bins[exe] = {
+            "cargo": cargo,
             "executable": exe,
             "name": name,
             "kind": ",".join(target.get("kind") or []),
@@ -101,8 +110,10 @@ def assign_shards(bins: list[dict], shard_idx: int, shard_total: int) -> list[di
 
 def run_binary(item: dict, extra_args: list[str]) -> tuple[dict, int, float, str, str]:
     env = os.environ.copy()
+    if item.get("cargo"):
+        env["CARGO"] = item["cargo"]
     if item.get("manifest_path"):
-        env.setdefault("CARGO_MANIFEST_DIR", item["cwd"])
+        env["CARGO_MANIFEST_DIR"] = item["cwd"]
     start = time.monotonic()
     try:
         proc = subprocess.run(
