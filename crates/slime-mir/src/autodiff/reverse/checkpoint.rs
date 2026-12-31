@@ -1,5 +1,7 @@
 //! Bounded-memory reverse-mode emission using fixed-size stack checkpoint and window arrays.
 
+mod scale;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{AggregateKind, BinOp, ConstValue, Function, Module, Operand, Place, Rvalue, Terminator};
@@ -216,7 +218,6 @@ pub(super) fn build_checkpointed_reverse(
             }
         }
     }
-    let iter_sid = add_frame_struct(module, format!("__ad_if_{}_{}", orig.id.0, module.structs.len()), &iter_field_tys, span);
 
     let (combined_ret, grad_tys) = build_return_type(module, work, plan, tmap);
     let mut out = Function::new(gen_name.to_owned(), combined_ret, span);
@@ -263,14 +264,45 @@ pub(super) fn build_checkpointed_reverse(
     let retained = scalar_saved.values().chain(pred_local.values()).chain([&saved_ret]);
     let fixed = tape_bytes(module, orig, retained.map(|id| &out.locals[id.index()].ty))?;
     let remaining = options.memory_budget.reserve(fixed, &orig.name, span)?;
-    let iter_fr_ty = Type::Struct(iter_sid);
     let cp_ty = Type::Struct(cp_sid);
+    let trips = super::counted::fixed_trip_count(work, cfg);
+    // A proven counted loop always enters the comparison-only header.
+    // Each completed row contains the entire body. Drop both visit tags
+    // and reconstruct a scaled result only if that avoids replay.
+    let mut scaled = None;
+    let state = tape_bytes(module, orig, [&cp_ty])?;
+    let candidate = trips.filter(|&n| straight && !work.is_fast_math && n > 0)
+        .and_then(|n| Some((n, *lp.latches.first()?)))
+        .and_then(|(n, body)| Some((n, scale::saved_scale(work, body, needs.get(&body)?)?)));
+    if let Some((n, (slot, scale))) = candidate {
+        // Price both field lists at their ABI offsets before interning the
+        // chosen struct. Charge the actual struct and arrays below.
+        let fits = |fields: &[Type]| {
+            let row = tape_bytes(module, orig, [&Type::Tuple(fields.to_vec())])?;
+            plan_loop_budget_with_trips(remaining, row, state, true, trips, &orig.name, span)
+                .map(|plan| plan.window_iters == n)
+        };
+        let compact: Vec<_> = slot_field.iter().filter(|(&sid, _)| sid != slot)
+            .map(|(_, &f)| iter_field_tys[f as usize].clone()).collect();
+        if !fits(&iter_field_tys)? && fits(&compact)? {
+            scaled = Some((slot, scale));
+            iter_field_tys = compact;
+            took_field.clear();
+            slot_field.remove(&slot);
+            for (i, field) in slot_field.values_mut().enumerate() {
+                *field = i as u32;
+            }
+            stored_values -= 1;
+        }
+    }
+    let iter_sid = add_frame_struct(module, format!("__ad_if_{}_{}", orig.id.0, module.structs.len()), &iter_field_tys, span);
+    let iter_fr_ty = Type::Struct(iter_sid);
     let cp = plan_loop_budget_with_trips(
         remaining,
         tape_bytes(module, orig, [&iter_fr_ty])?,
-        tape_bytes(module, orig, [&cp_ty])?,
+        state,
         true,
-        super::counted::fixed_trip_count(work, cfg),
+        trips,
         &orig.name,
         span,
     )?;
@@ -484,7 +516,9 @@ pub(super) fn build_checkpointed_reverse(
         // A bypass can leave the exit frame untouched, so even a
         // straight loop must check the header marker here.
         let exit_blocks = if straight { std::slice::from_ref(&lp.header) } else { &topo_body };
-        emit_reverse_iter_frame(module, work, exit_blocks, &needs, Some(&took_field), &slot_field, exit_frame, active_locals, &adj_local, &map_local, tmap, &rev_info, &mut ctx);
+        if scaled.is_none() {
+            emit_reverse_iter_frame(module, work, exit_blocks, &needs, Some(&took_field), &slot_field, exit_frame, None, active_locals, &adj_local, &map_local, tmap, &rev_info, &mut ctx);
+        }
         ctx.assign(Place::local(rev_iter), Rvalue::Use(Operand::copy_local(total_iters)));
         // The forward ring already holds the final window. Compute its
         // lower bound once, when reverse traversal actually needs it.
@@ -587,7 +621,8 @@ pub(super) fn build_checkpointed_reverse(
         let slot = sctx.binop(BinOp::CheckedRem, Type::U32, Operand::copy_local(rev_iter), Operand::Const(ConstValue::U32(window_iters as u32)));
         let loaded = sctx.assign_new("__ad_lf", Type::Struct(iter_sid), Rvalue::Use(Operand::Copy(Place::local(win_buf).index(slot))));
         let guards = (!straight).then_some(&took_field);
-        emit_reverse_iter_frame(module, work, &topo_body, &needs, guards, &slot_field, loaded, active_locals, &adj_local, &map_local, tmap, &rev_info, &mut sctx);
+        let product = scaled.as_ref().map(|(slot, scale)| (*slot, scale.emit(&mut sctx, loaded, &slot_field)));
+        emit_reverse_iter_frame(module, work, &topo_body, &needs, guards, &slot_field, loaded, product, active_locals, &adj_local, &map_local, tmap, &rev_info, &mut sctx);
         let se = sctx.cur_bb;
         sctx.func.blocks[se.index()].set_term(Terminator::Goto(rev_loop_hdr));
     }
