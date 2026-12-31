@@ -399,6 +399,35 @@ fn kotlin_returns_callbacks_and_async_completions_live_jni() {
                 ret: AbiType::Void,
                 no_alloc: true,
             },
+            AbiFunc {
+                name: "make_slow_cb".to_owned(),
+                export_symbol: "cb_ret_make_slow_cb".to_owned(),
+                doc: None,
+                params: vec![],
+                ret: AbiType::Callback {
+                    params: vec![AbiType::I32],
+                    ret: Box::new(AbiType::I32),
+                    thread_safe: true,
+                    reentrant: false,
+                },
+                no_alloc: false,
+            },
+            AbiFunc {
+                name: "stats_in_flight".to_owned(),
+                export_symbol: "cb_ret_stats_in_flight".to_owned(),
+                doc: None,
+                params: vec![],
+                ret: AbiType::I32,
+                no_alloc: true,
+            },
+            AbiFunc {
+                name: "release_slow".to_owned(),
+                export_symbol: "cb_ret_release_slow".to_owned(),
+                doc: None,
+                params: vec![],
+                ret: AbiType::Void,
+                no_alloc: true,
+            },
         ],
     };
 
@@ -408,8 +437,11 @@ fn kotlin_returns_callbacks_and_async_completions_live_jni() {
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static _Atomic int g_drops = 0;
+static _Atomic int g_in_flight = 0;
+static _Atomic int g_slow_go = 0;
 static _Atomic int g_pings = 0;
 static _Atomic int g_ac_calls = 0;
 static _Atomic int g_ac_code = -1;
@@ -428,6 +460,24 @@ SlimeCallback_I32_to_I32_Ts cb_ret_make_mul(int32_t factor) {
     ctx->factor = factor;
     return (SlimeCallback_I32_to_I32_Ts){ mul_fn, ctx, drop_mul, 0u, 0u };
 }
+
+static int32_t slow_fn(void *ud, int32_t x) {
+    (void)ud;
+    atomic_store(&g_in_flight, 1);
+    while (!atomic_load(&g_slow_go)) {
+        struct timespec ts = { 0, 1000000L };
+        nanosleep(&ts, NULL);
+    }
+    atomic_store(&g_in_flight, 0);
+    return x + 100;
+}
+SlimeCallback_I32_to_I32_Ts cb_ret_make_slow_cb(void) {
+    atomic_store(&g_in_flight, 0);
+    atomic_store(&g_slow_go, 0);
+    return (SlimeCallback_I32_to_I32_Ts){ slow_fn, NULL, drop_static, 0u, 0u };
+}
+int32_t cb_ret_stats_in_flight(void) { return atomic_load(&g_in_flight); }
+void cb_ret_release_slow(void) { atomic_store(&g_slow_go, 1); }
 
 SlimeCallback_I32_to_I32_Ts cb_ret_make_null_cb(void) {
     return (SlimeCallback_I32_to_I32_Ts){ NULL, NULL, drop_static, 0u, 0u };
@@ -608,6 +658,24 @@ public class RunCbRet {
             t1.join(); t2.join();
         }
         check(CbRetJni.stats_drops() == baseDrops + rounds, "race drops=" + (CbRetJni.stats_drops() - baseDrops));
+
+        // 7b. Deferred close: close() while invoke() is in-flight must NOT drop_ctx until invoke() exits.
+        int preSlowDrops = CbRetJni.stats_drops();
+        final var slowCb = CbRetJni.make_slow_cb();
+        final int[] slowResult = new int[1];
+        Thread caller = new Thread(() -> slowResult[0] = slowCb.invoke(7));
+        caller.start();
+        for (int i = 0; i < 200 && CbRetJni.stats_in_flight() == 0; i++) Thread.sleep(2);
+        check(CbRetJni.stats_in_flight() == 1, "slow cb did not enter");
+        ((AutoCloseable) slowCb).close();
+        check(CbRetJni.stats_drops() == preSlowDrops, "close() dropped ctx while invoke() in flight");
+        threw = false;
+        try { slowCb.invoke(1); } catch (IllegalStateException expected) { threw = true; }
+        check(threw, "new invoke() after closing must reject while old call is in flight");
+        CbRetJni.release_slow();
+        caller.join();
+        check(slowResult[0] == 107, "slow result=" + slowResult[0]);
+        check(CbRetJni.stats_drops() == preSlowDrops + 1, "ctx not dropped after in-flight invoke exited");
 
         // 8. Cleaner fallback drops unclosed callback once reclaimed.
         int preGcDrops = CbRetJni.stats_drops();

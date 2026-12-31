@@ -538,7 +538,7 @@ pub fn emit_kotlin_package(
     let mut java = String::with_capacity(2048);
     let _ = writeln!(java, "// Generated Java JNI facade for module `{}` — do not edit.", module.name);
     let _ = writeln!(java, "package {pkg};\n");
-    java.push_str("import java.lang.ref.Cleaner;\nimport java.lang.ref.Reference;\nimport java.nio.ByteBuffer;\nimport java.util.concurrent.atomic.AtomicBoolean;\n\n");
+    java.push_str("import java.lang.ref.Cleaner;\nimport java.lang.ref.Reference;\nimport java.nio.ByteBuffer;\nimport java.util.concurrent.atomic.AtomicBoolean;\nimport java.util.concurrent.atomic.AtomicInteger;\n\n");
     let _ = writeln!(java, "public final class {mod_pascal}Jni {{");
     java.push_str("    public static final Cleaner CLEANER = Cleaner.create();\n");
     java.push_str("    public static final class CancelToken {\n");
@@ -649,15 +649,29 @@ pub fn emit_kotlin_package(
                         java,
                         "    public static final class Native{name} implements {name}, AutoCloseable {{\n\
                          \x20       private final long handle;\n\
-                         \x20       private final AtomicBoolean closed = new AtomicBoolean(false);\n\
+                         \x20       private final AtomicInteger state = new AtomicInteger(0);\n\
                          \x20       private final Cleaner.Cleanable cleanable;\n\
                          \x20       private static Runnable dropper(final long h) {{ return () -> dropNative_{name}(h); }}\n\
                          \x20       private Native{name}(long handle) {{ this.handle = handle; this.cleanable = CLEANER.register(this, dropper(handle)); }}\n\
-                         \x20       @Override public {jret} invoke({}) {{\n\
-                         \x20           if (closed.get()) throw new IllegalStateException(\"{name} closed\");\n\
-                         \x20           try {{ {call} }} finally {{ Reference.reachabilityFence(this); }}\n\
+                         \x20       private boolean enter() {{\n\
+                         \x20           for (;;) {{\n\
+                         \x20               int s = state.get();\n\
+                         \x20               if ((s & 1) != 0) return false;\n\
+                         \x20               if (state.compareAndSet(s, s + 2)) return true;\n\
+                         \x20           }}\n\
                          \x20       }}\n\
-                         \x20       @Override public void close() {{ if (closed.compareAndSet(false, true)) cleanable.clean(); }}\n\
+                         \x20       private void exit() {{ if (state.addAndGet(-2) == 1) cleanable.clean(); }}\n\
+                         \x20       @Override public {jret} invoke({}) {{\n\
+                         \x20           if (!enter()) throw new IllegalStateException(\"{name} closed\");\n\
+                         \x20           try {{ {call} }} finally {{ exit(); Reference.reachabilityFence(this); }}\n\
+                         \x20       }}\n\
+                         \x20       @Override public void close() {{\n\
+                         \x20           for (;;) {{\n\
+                         \x20               int s = state.get();\n\
+                         \x20               if ((s & 1) != 0) return;\n\
+                         \x20               if (state.compareAndSet(s, s | 1)) {{ if (s == 0) cleanable.clean(); return; }}\n\
+                         \x20           }}\n\
+                         \x20       }}\n\
                          \x20   }}",
                         jp.join(", ")
                     );
@@ -670,17 +684,24 @@ pub fn emit_kotlin_package(
                         java,
                         "    public static final class Native{name} implements {name}, AutoCloseable {{\n\
                          \x20       private final long handle;\n\
-                         \x20       private final AtomicBoolean closed = new AtomicBoolean(false);\n\
-                         \x20       private final AtomicBoolean invoked = new AtomicBoolean(false);\n\
+                         \x20       private final AtomicInteger state = new AtomicInteger(0);\n\
                          \x20       private final Cleaner.Cleanable cleanable;\n\
                          \x20       private static Runnable dropper(final long h) {{ return () -> dropNative_{name}(h); }}\n\
                          \x20       private Native{name}(long handle) {{ this.handle = handle; this.cleanable = CLEANER.register(this, dropper(handle)); }}\n\
                          \x20       @Override public void onComplete(int errCode, String errMsg, byte[] resultBytes) {{\n\
-                         \x20           if (closed.get()) throw new IllegalStateException(\"{name} closed\");\n\
-                         \x20           if (!invoked.compareAndSet(false, true)) throw new IllegalStateException(\"{name} already completed\");\n\
-                         \x20           try {{ completeNative_{name}(handle, errCode, errMsg, resultBytes); }} finally {{ close(); Reference.reachabilityFence(this); }}\n\
+                         \x20           if (!state.compareAndSet(0, 6)) {{\n\
+                         \x20               throw new IllegalStateException((state.get() & 4) != 0 ? \"{name} already completed\" : \"{name} closed\");\n\
+                         \x20           }}\n\
+                         \x20           try {{ completeNative_{name}(handle, errCode, errMsg, resultBytes); }}\n\
+                         \x20           finally {{ state.set(5); cleanable.clean(); Reference.reachabilityFence(this); }}\n\
                          \x20       }}\n\
-                         \x20       @Override public void close() {{ if (closed.compareAndSet(false, true)) cleanable.clean(); }}\n\
+                         \x20       @Override public void close() {{\n\
+                         \x20           for (;;) {{\n\
+                         \x20               int s = state.get();\n\
+                         \x20               if ((s & 1) != 0) return;\n\
+                         \x20               if (state.compareAndSet(s, s | 1)) {{ if ((s & 2) == 0) cleanable.clean(); return; }}\n\
+                         \x20           }}\n\
+                         \x20       }}\n\
                          \x20   }}"
                     );
                 }
@@ -872,6 +893,13 @@ pub fn emit_kotlin_package(
         jni_c.push_str(
             "static void slime_jni_throw_ise(JNIEnv *env, const char *msg) {\n\
              \x20   jclass ex = (*env)->FindClass(env, \"java/lang/IllegalStateException\");\n\
+             \x20   if (ex) {\n\
+             \x20       (*env)->ThrowNew(env, ex, msg);\n\
+             \x20       (*env)->DeleteLocalRef(env, ex);\n\
+             \x20   }\n\
+             }\n\
+             static void slime_jni_throw_oom(JNIEnv *env, const char *msg) {\n\
+             \x20   jclass ex = (*env)->FindClass(env, \"java/lang/OutOfMemoryError\");\n\
              \x20   if (ex) {\n\
              \x20       (*env)->ThrowNew(env, ex, msg);\n\
              \x20       (*env)->DeleteLocalRef(env, ex);\n\
@@ -1068,7 +1096,7 @@ pub fn emit_kotlin_package(
                          static jobject slime_jni_from_c_{name}(JNIEnv *env, {name} val) {{\n\
                          \x20   if (!val.fn) {{ if (val.drop_ctx) val.drop_ctx(val.user_data); return NULL; }}\n\
                          \x20   SlimeJniNatCb_{name} *c = (SlimeJniNatCb_{name} *)calloc(1u, sizeof(*c));\n\
-                         \x20   if (!c) {{ if (val.drop_ctx) val.drop_ctx(val.user_data); return NULL; }}\n\
+                         \x20   if (!c) {{ if (val.drop_ctx) val.drop_ctx(val.user_data); slime_jni_throw_oom(env, \"out of memory allocating {name}\"); return NULL; }}\n\
                          \x20   c->cb = val; atomic_init(&c->dropped, 0); atomic_init(&c->refs, 1);\n\
                          \x20   jclass cls = (*env)->FindClass(env, \"{nat_cls_sig}\");\n\
                          \x20   if (!cls) {{ slime_jni_nat_drop_{name}(c); return NULL; }}\n\
@@ -1169,7 +1197,7 @@ pub fn emit_kotlin_package(
                          static jobject slime_jni_from_c_{name}(JNIEnv *env, {name} val) {{\n\
                          \x20   if (!val.on_complete) {{ if (val.drop_ctx) val.drop_ctx(val.user_data); return NULL; }}\n\
                          \x20   SlimeJniNatCb_{name} *c = (SlimeJniNatCb_{name} *)calloc(1u, sizeof(*c));\n\
-                         \x20   if (!c) {{ if (val.drop_ctx) val.drop_ctx(val.user_data); return NULL; }}\n\
+                         \x20   if (!c) {{ if (val.drop_ctx) val.drop_ctx(val.user_data); slime_jni_throw_oom(env, \"out of memory allocating {name}\"); return NULL; }}\n\
                          \x20   c->cb = val; atomic_init(&c->dropped, 0); atomic_init(&c->refs, 1);\n\
                          \x20   jclass cls = (*env)->FindClass(env, \"{nat_cls_sig}\");\n\
                          \x20   if (!cls) {{ slime_jni_nat_drop_{name}(c); return NULL; }}\n\
@@ -1197,9 +1225,13 @@ pub fn emit_kotlin_package(
                          \x20       slime_jni_nat_release_{name}(c); return;\n\
                          \x20   }}\n\
                          \x20   SlimeAbiError _err; memset(&_err, 0, sizeof(_err));\n\
-                         \x20   _err.code = (int32_t)errCode; _err.domain = errCode == 0 ? 0u : 2u;\n\
-                         \x20   _err.message.ptr = _mb ? (const char *)_mb : NULL; _err.message.len = _mb ? (size_t)_ml : 0u;\n\
-                         \x20   c->cb.on_complete(c->cb.user_data, &_err, _rb ? (const uint8_t *)_rb : NULL, _rb ? (size_t)_rl : 0u);\n\
+                         \x20   const SlimeAbiError *_err_ptr = NULL;\n\
+                         \x20   if (errCode != 0 || _mb) {{\n\
+                         \x20       _err.code = (int32_t)errCode; _err.domain = errCode == 0 ? 0u : 2u;\n\
+                         \x20       _err.message.ptr = _mb ? (const char *)_mb : NULL; _err.message.len = _mb ? (size_t)_ml : 0u;\n\
+                         \x20       _err_ptr = &_err;\n\
+                         \x20   }}\n\
+                         \x20   c->cb.on_complete(c->cb.user_data, _err_ptr, _rb ? (const uint8_t *)_rb : NULL, _rb ? (size_t)_rl : 0u);\n\
                          \x20   if (resultBytes && _rb) (*env)->ReleaseByteArrayElements(env, resultBytes, _rb, JNI_ABORT);\n\
                          \x20   if (_marr && _mb) (*env)->ReleaseByteArrayElements(env, _marr, _mb, JNI_ABORT);\n\
                          \x20   if (_marr) (*env)->DeleteLocalRef(env, _marr);\n\
