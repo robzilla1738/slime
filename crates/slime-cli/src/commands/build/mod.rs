@@ -573,7 +573,11 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
     }).transpose()?;
     let native_header = || -> Result<String, String> {
         let mut hdr = if let Some(ref em) = interop_opt {
-            emit_slime_c_header(em, &CEmitOptions::default(), passing, |name| {
+            let mut header_options = CEmitOptions::default();
+            if let Some(desc) = slime_llvm::lookup_target(effective_triple) {
+                header_options.target.ptr_bytes = usize::from(desc.usize_rule.pointer_size_bytes);
+            }
+            emit_slime_c_header(em, &header_options, passing, |name| {
                 mir.structs.iter().find(|s| s.name == name).map(|s| {
                     slime_llvm::emit::llvm_type_size_align(&mir, &MirType::Struct(s.id), Target::Native)
                 })
@@ -867,7 +871,11 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 output.root().join(format!("lib{stem}.o"))
             } else {
                 let emitted = emit_build(&opts)?;
-                let mut lib_ir = rewrite_weak_trap_ir(&emitted.llvm_ir);
+                let mut lib_ir = if slime_llvm::freestanding::is_device(&opts) {
+                    emitted.llvm_ir
+                } else {
+                    rewrite_weak_trap_ir(&emitted.llvm_ir)
+                };
                 if let Some(source) = adapter_source {
                     lib_ir = slime_llvm::driver::link_c_entries_for_cpu(
                         &lib_ir,
