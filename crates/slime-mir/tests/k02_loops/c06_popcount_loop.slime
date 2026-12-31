@@ -1,0 +1,12 @@
+//! K02 control loop 06: 16-bit population count loop.
+@no_alloc
+pub fn step(state: u32, sample: u32) -> u32 {
+    let x = state ^ sample
+    let mut count = 0u32
+    let mut i = 0u32
+    while i < 16u32 {
+        count = count.wrapping_add((x >> i) & 1u32)
+        i = i.wrapping_add(1u32)
+    }
+    count
+}
