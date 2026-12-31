@@ -8,7 +8,9 @@ type_projection_version = 1
 [[package]]
 name = "lens_core"
 version = "0.1.0"
-source = "sha256:e077f2839d9bb8c4b7b8efa39edad8285d892a4b464d7849ae4c921e6e22078c"
-sha256 = "e077f2839d9bb8c4b7b8efa39edad8285d892a4b464d7849ae4c921e6e22078c"
+source = "sha256:b2f923a4e83aa248d2f447f69680e43d753a05ae271f381ee73e4d8ce277e577"
+sha256 = "b2f923a4e83aa248d2f447f69680e43d753a05ae271f381ee73e4d8ce277e577"
 dependencies = []
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"

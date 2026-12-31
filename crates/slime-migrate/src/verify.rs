@@ -1,6 +1,7 @@
 //! Differential verifier running Rust and translated Slime outputs/tests side-by-side with timing.
 
 use crate::json;
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
@@ -218,14 +219,352 @@ fn count_json_diagnostics(stdout: &str) -> usize {
     if trimmed.is_empty() || trimmed == "[]" {
         return 0;
     }
-    // Count error-severity diagnostics emitted by `slime check --json` so warnings
-    // (such as stale lockfile notices on a clean check) do not inflate error counts.
-    let errors = trimmed.matches("\"severity\":\"error\"").count()
-        + trimmed.matches("\"severity\": \"error\"").count();
-    if trimmed.contains("\"severity\"") {
-        errors
+    let Ok(val) = parse_json_strict(trimmed) else {
+        return 1;
+    };
+    match &val {
+        JsonVal::Array(items) => items.iter().map(count_diag_item).sum(),
+        JsonVal::Object(entries) => {
+            let has_sev = entries.iter().any(|(k, _)| k == "severity");
+            let has_ok = entries.iter().any(|(k, _)| k == "ok");
+            let has_code = entries.iter().any(|(k, _)| k == "code");
+            if has_sev {
+                count_diag_object(entries)
+            } else if has_ok {
+                scan_object_errors(entries)
+            } else if has_code {
+                scan_object_errors(entries).max(1)
+            } else {
+                1
+            }
+        }
+        _ => 1,
+    }
+}
+
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Str(String),
+    Num,
+    Array(Vec<JsonVal>),
+    Object(Vec<(String, JsonVal)>),
+}
+
+const MAX_JSON_DEPTH: usize = 64;
+
+fn parse_json_strict(input: &str) -> Result<JsonVal, ()> {
+    let mut p = JsonParser {
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    p.skip_ws();
+    let val = p.parse_value(0)?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return Err(());
+    }
+    Ok(val)
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonVal, ()> {
+        if depth >= MAX_JSON_DEPTH {
+            return Err(());
+        }
+        let &b = self.bytes.get(self.pos).ok_or(())?;
+        match b {
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b'"' => self.parse_string().map(JsonVal::Str),
+            b't' => self.expect_lit(b"true", JsonVal::Bool(true)),
+            b'f' => self.expect_lit(b"false", JsonVal::Bool(false)),
+            b'n' => self.expect_lit(b"null", JsonVal::Null),
+            b'-' | b'0'..=b'9' => self.parse_number().map(|()| JsonVal::Num),
+            _ => Err(()),
+        }
+    }
+
+    fn expect_lit(&mut self, lit: &[u8], val: JsonVal) -> Result<JsonVal, ()> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            Err(())
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonVal, ()> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Ok(JsonVal::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            if !seen.insert(key.clone()) {
+                return Err(());
+            }
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return Err(());
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let val = self.parse_value(depth)?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Object(entries));
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonVal, ()> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return Ok(JsonVal::Array(items));
+        }
+        loop {
+            self.skip_ws();
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b']') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Array(items));
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, ()> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err(());
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b < 0x20 {
+                return Err(());
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let &esc = self.bytes.get(self.pos).ok_or(())?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err(());
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(());
+                            }
+                            let cp = 0x10000
+                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                            out.push(char::from_u32(cp).ok_or(())?);
+                        } else {
+                            out.push(char::from_u32(u32::from(code)).ok_or(())?);
+                        }
+                    }
+                    _ => return Err(()),
+                }
+            } else if b < 0x80 {
+                out.push(b as char);
+                self.pos += 1;
+            } else {
+                let tail = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| ())?;
+                let ch = tail.chars().next().ok_or(())?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err(())
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, ()> {
+        let hex = self.bytes.get(self.pos..self.pos + 4).ok_or(())?;
+        let s = std::str::from_utf8(hex).map_err(|_| ())?;
+        self.pos += 4;
+        u16::from_str_radix(s, 16).map_err(|_| ())
+    }
+
+    fn parse_number(&mut self) -> Result<(), ()> {
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        match self.bytes.get(self.pos) {
+            Some(&b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(()),
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            let start = self.pos;
+            while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == start {
+                return Err(());
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let start = self.pos;
+            while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == start {
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_non_error_severity(val: &JsonVal) -> bool {
+    matches!(val, JsonVal::Str(s) if matches!(s.as_str(), "warning" | "note" | "info" | "help"))
+}
+
+fn count_diag_item(val: &JsonVal) -> usize {
+    match val {
+        JsonVal::Object(entries) => count_diag_object(entries),
+        _ => 1,
+    }
+}
+
+fn count_diag_object(entries: &[(String, JsonVal)]) -> usize {
+    let sev = entries
+        .iter()
+        .find(|(k, _)| k == "severity")
+        .map(|(_, v)| v);
+    let sev_err = sev.map_or(0, |v| usize::from(!is_non_error_severity(v)));
+    let nested = scan_object_errors(entries);
+    if sev.is_some() {
+        sev_err.max(nested)
     } else {
-        trimmed.matches("\"code\"").count().max(1)
+        nested.max(1)
+    }
+}
+
+fn scan_object_errors(entries: &[(String, JsonVal)]) -> usize {
+    let non_err_sev = entries
+        .iter()
+        .find(|(k, _)| k == "severity")
+        .is_some_and(|(_, v)| is_non_error_severity(v));
+    let mut ok_failed = false;
+    let mut count = 0usize;
+    for (k, v) in entries {
+        match k.as_str() {
+            "ok" => {
+                if !matches!(v, JsonVal::Bool(true)) {
+                    ok_failed = true;
+                }
+            }
+            "severity" => {
+                if !is_non_error_severity(v) {
+                    ok_failed = true;
+                }
+            }
+            "code" => {
+                if !non_err_sev {
+                    count += 1;
+                }
+            }
+            "error" | "failure" => match v {
+                JsonVal::Null => {}
+                JsonVal::Object(sub) => count += scan_object_errors(sub).max(1),
+                JsonVal::Array(items) if !items.is_empty() => count += items.len(),
+                _ => count += 1,
+            },
+            "errors" | "failures" => match v {
+                JsonVal::Null => {}
+                JsonVal::Array(items) => {
+                    count += items
+                        .iter()
+                        .map(|item| match item {
+                            JsonVal::Object(sub) => scan_object_errors(sub).max(1),
+                            _ => 1,
+                        })
+                        .sum::<usize>();
+                }
+                _ => count += 1,
+            },
+            "diagnostics" => match v {
+                JsonVal::Null => {}
+                JsonVal::Array(items) => {
+                    count += items.iter().map(count_diag_item).sum::<usize>();
+                }
+                _ => count += 1,
+            },
+            _ => count += scan_nested_value(v),
+        }
+    }
+    if ok_failed {
+        count.max(1)
+    } else {
+        count
+    }
+}
+
+fn scan_nested_value(val: &JsonVal) -> usize {
+    match val {
+        JsonVal::Object(entries) => scan_object_errors(entries),
+        JsonVal::Array(items) => items.iter().map(scan_nested_value).sum(),
+        _ => 0,
     }
 }
 
@@ -254,4 +593,78 @@ fn first_line_nonempty(a: &str, b: &str) -> String {
         .find(|l| !l.is_empty())
         .unwrap_or("")
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_json_diagnostics;
+
+    #[test]
+    fn count_json_diagnostics_handles_clean_pkg_objects_and_errors() {
+        assert_eq!(count_json_diagnostics(""), 0);
+        assert_eq!(count_json_diagnostics("[]"), 0);
+        assert_eq!(
+            count_json_diagnostics(r#"{"ok":true,"package":"demo","packages":1}"#),
+            0
+        );
+        assert_eq!(
+            count_json_diagnostics(r#"{ "ok": true, "package": "demo", "packages": 2 }"#),
+            0
+        );
+        assert_eq!(
+            count_json_diagnostics(r#"[{"severity":"warning","code":"W0001"}]"#),
+            0
+        );
+        assert_eq!(
+            count_json_diagnostics(
+                r#"[{"severity":"error","code":"E0301"},{"severity":"warning","code":"W0001"}]"#
+            ),
+            1
+        );
+        assert_eq!(
+            count_json_diagnostics(r#"[{"code":"E0202"},{"code":"E0212"}]"#),
+            2
+        );
+        assert_eq!(
+            count_json_diagnostics(r#"{"ok":false,"error":"parse failed"}"#),
+            1
+        );
+        assert_eq!(
+            count_json_diagnostics(r#"{"ok":true,"error":"contradictory"}"#),
+            1
+        );
+        assert_eq!(
+            count_json_diagnostics(r#"{"ok":true,"errors":["something broke"]}"#),
+            1
+        );
+        assert_eq!(count_json_diagnostics(r#"{"ok":true,"errors":[]}"#), 0);
+        assert_eq!(count_json_diagnostics(r#"{"ok":true,"ok":false}"#), 1);
+        assert_eq!(
+            count_json_diagnostics("{\"ok\":true,\"error\"\t:\"boom\"}"),
+            1
+        );
+        assert_eq!(
+            count_json_diagnostics(r#"{"ok":true} trailing-error"#),
+            1
+        );
+        assert_eq!(
+            count_json_diagnostics(r#"{"ok":true,"result":{"ok":false}}"#),
+            1
+        );
+        assert_eq!(
+            count_json_diagnostics(r#"{"ok":true,"failure":"bad"}"#),
+            1
+        );
+        assert_eq!(
+            count_json_diagnostics(r#"{"ok":true,"diagnostics":[{"severity":"error","code":"E1"}]}"#),
+            1
+        );
+        assert_eq!(
+            count_json_diagnostics(r#"{"ok":true,"diagnostics":[{"severity":"warning","code":"W1"}]}"#),
+            0
+        );
+        assert_eq!(count_json_diagnostics(r#"{"ok":true,}"#), 1);
+        assert_eq!(count_json_diagnostics(r#"{"ok":"true"}"#), 1);
+        assert_eq!(count_json_diagnostics(r#"{}"#), 1);
+    }
 }

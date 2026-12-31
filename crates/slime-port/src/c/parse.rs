@@ -974,16 +974,32 @@ impl<'a> Parser<'a> {
             if self.check_sym("(") {
                 let start = self.pos;
                 self.skip_balanced("(", ")");
+                let mut prev_word = false;
                 for t in &self.toks[start..self.pos] {
                     match &t.kind {
-                        TokKind::Ident(s) | TokKind::Int(s) => raw.push_str(s),
-                        TokKind::Sym(s) => raw.push_str(s),
+                        TokKind::Ident(s) | TokKind::Int(s) => {
+                            if prev_word {
+                                raw.push(' ');
+                            }
+                            raw.push_str(s);
+                            prev_word = true;
+                        }
+                        TokKind::Sym(s) => {
+                            if *s == "*" && prev_word {
+                                raw.push(' ');
+                            }
+                            raw.push_str(s);
+                            prev_word = false;
+                        }
                         _ => {}
                     }
                 }
             } else {
                 let e = self.parse_unary()?;
-                raw = format!("{e:?}");
+                raw = match e {
+                    Expr::Ident(name, _) => name,
+                    other => format!("{other:?}"),
+                };
             }
             return Ok(Expr::Sizeof(raw, line));
         }

@@ -654,3 +654,35 @@ pub fn st7735_fill_span<B: SpiBus, O: GpioOutput>(
     }
     Ok(count)
 }
+
+test "bme280 compensation, ds18b20 crc, sx1276 frf, and display helpers" {
+    let cal = Bme280Calib.default_reference()
+    let sample = bme280_compensate(cal, 519888i32, 415148i32, 30000i32)
+    assert sample.primary == 2508i32
+    assert sample.secondary > 90000i32 && sample.secondary < 110000i32
+    assert sample.tertiary >= 0i32 && sample.tertiary <= 100000i32
+
+    let zero_pad: [u8; 9] = [0u8; 9]
+    assert match ds18b20_decode_scratchpad(zero_pad) {
+        Ok(s) => s.primary == 0i32 && s.secondary == 0i32,
+        Err(_) => false,
+    }
+    let bad_len: [u8; 4] = [0u8; 4]
+    assert match ds18b20_decode_scratchpad(bad_len) { Err(.InvalidArg) => true, _ => false }
+    let bad_crc: [u8; 9] = [0x90u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8]
+    assert match ds18b20_decode_scratchpad(bad_crc) { Err(.BadCrc) => true, _ => false }
+
+    assert sx1276_frf(915_000_000u64) == 14991360u32
+
+    let oled = ssd1306_info()
+    assert oled.width == 128u16 && oled.height == 64u16 && oled.bpp == 1u8
+    let tft = st7735_info()
+    assert tft.width == 128u16 && tft.height == 160u16 && tft.bpp == 16u8
+
+    let mut fb: [u8; 1024] = [0u8; 1024]
+    assert match ssd1306_set_pixel(mut fb, 5u8, 10u8, true) { Ok(_) => true, Err(_) => false }
+    assert fb[133usize] == 4u8
+    assert match ssd1306_set_pixel(mut fb, 5u8, 10u8, false) { Ok(_) => true, Err(_) => false }
+    assert fb[133usize] == 0u8
+    assert match ssd1306_set_pixel(mut fb, 128u8, 0u8, true) { Err(.InvalidArg) => true, _ => false }
+}

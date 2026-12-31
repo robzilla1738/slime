@@ -288,3 +288,10 @@ cargo test --locked --offline --no-fail-fast \
   -p slime-cli --test v04_pgo_cli --test t14b_cli_record_e2e -- --test-threads=1
 git diff --check 6788a5b2 HEAD
 ```
+
+## Addendum — Wave 1D (`v0.1.0/feat/w1d-backend-m02-v04-t07-v02-b05`)
+
+- **`SLMRNG01` `target_triple` provenance (`crates/slime-replay/src/compact_ring.rs`):** added `pub target_triple: String` on `RingHeader`, optional `REC_TAG_META = 4` JSON frame (omitted when empty so existing v1 images stay byte-identical), shared `write_framed`, `CompactRingWriter::set_target_triple` (rejecting `> 256 B`), `CompactRingWriter::from_archive`, decoding in `recover_ring`, and propagation into `RecoveredRing::to_request_archive().header.target_triple`.
+- **Confirmed on base:** `extract_slmrun01` (`crates/slime-llvm/src/profile/recording.rs:202-279`) already extracts real `slimerun.{kind_name}.{target_id}` event counts, and `SLMRUN02` already emits/validates `target_triple`.
+- **Verified (`Darwin arm64`):** `slime-replay` `v04_w1d_ring_triple` **1/1**, `t02_compact_ring` **4/4**, `t02_review_adversarial` **12/12**; `slime-llvm` `v04_pgo` **5/5**; `clippy --no-deps -p slime-replay --lib --test v04_w1d_ring_triple -- -D warnings` **0w/0e**.
+- **Still open:** `>= 10%` wall speedup / `A16 <= 2%` size bars on fsync-bound Order service & Shop, and live C runtime `SLMRNG01` `REC_TAG_META` emission.

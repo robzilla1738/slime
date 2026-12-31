@@ -11,3 +11,17 @@ pub use fixture.{FixtureSpec, sha256_bytes, sha256_hex, verify_fixture_sha256}
 pub use layout_conv.{NormParams, nhwc_u8_to_nchw_f32, nchw_to_nhwc_f32, strided_to_contiguous_f32, contiguous_to_strided_f32, f32_to_f64_tensor, f64_to_f32_tensor}
 pub use metrics.{ErrorDistribution, MismatchRecord, MemoryLedger, f32_to_ieee_bits, encode_f32_le_bytes, compute_error_distribution, first_mismatch_f32, compute_eigenmode_decay}
 pub use pipeline.{ExecConfig, ExecReceipt, CnnWeights, ImageInferenceOutput, StencilBatchOutput, check_cpu_route, run_image_inference_f32, run_image_inference_ref_f64, run_stencil_batch_f32, run_stencil_batch_ref_f64}
+
+test "fips sha256 verification, tamper rejection, and ieee bits" {
+    let msg: [u8; 3] = [0x61u8, 0x62u8, 0x63u8]
+    let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert verify_fixture_sha256(msg, 3usize, expected).is_ok()
+    let bad: [u8; 3] = [0x61u8, 0x62u8, 0x64u8]
+    assert verify_fixture_sha256(bad, 3usize, expected).is_err()
+    assert verify_fixture_sha256(msg, 4usize, expected).is_err()
+    assert f32_to_ieee_bits(1.0f32) == 0x3f800000u32
+    assert f32_to_ieee_bits(-2.5f32) == 0xc0200000u32
+    let le = encode_f32_le_bytes([1.0f32])
+    assert le[0usize] == 0x00u8 && le[1usize] == 0x00u8 && le[2usize] == 0x80u8 && le[3usize] == 0x3fu8
+    assert sha256_hex(sha256_bytes(msg)) == expected
+}

@@ -196,3 +196,23 @@ Q02 is **not** claiming closure of any item below:
    - Post-fix `ddd78c56...` ran the 15-stage smoke campaign, `run_corpus.py` (19/19), `check_everyday.py`, `q02_jit_reverify_last_use`, and 57/57 `slime-mir` borrow/ownership/cleanup tests; `conformance_full` (100k/10k) and `q02_matrix_full` (64 cases) were executed on `55d0bee3...` prior to the 2-file `liveness.rs`/`drops.rs` fix.
 4. **Other scorecard gates listed on Q02 (`A07, A10, A17, A18, A19, A20, A21, A22, A23, A25, A26, A43`):**
    - `b03_planted_faults` (300 planted faults) ran for `A43` and `c01_trusted_inventory` (805 rows) ran for `A26`. Performance/soak/study/adoption gates (`A07` W5, `A10` GPU p99/joules, `A17` F100/1M, `A18` W7/CI, `A19` 7-family peer comparison, `A20` paid agent trials, `A21` external adoption, `A22` 7,200s soak, `A23` 20 first-time devs, `A25` reason-to-switch) are not closed by Q02 and remain with their owning orders and final qualification (`Q10`/`Z06`).
+
+## Wave 1I Addendum (9 Open `check_everyday.py` Tasks Diagnosis & Parity)
+
+- **Branch:** `v0.1.0/feat/w1i-q06-packages-q02-everyday` (base `9d753c4b`)
+- **Compiler:** release `slime 0.0.10` (SHA-256 `d9be0000fb53ed2b3c9ddb5773f10d3ece380a071e11eb8b0222fa21d3fa86b8`)
+- **Frozen integrity:** `check_everyday.py --slime` verified `frozen_manifest_sha256: f0a90bab0a0b77ab254d1c79c61f4abd6e384de7a0ff96080c71cc192b086088` unchanged (`reconstructed_original_16: 12/16`, `new_24: 19/24` `first_try_all3` / `20/24` `first_try_check`, `original_16: 0/16` missing external originals). No frozen files under `bench/v009/everyday/` were edited, and none of the 9 failures are `std/` defects (all 9 are first-draft syntax/API mismatches in `bench/v009/everyday/orig/`).
+
+| Task | Frozen `orig/` failure | `idiomatic/` fix | `vm` / `jit` / `native` on `idiomatic/` |
+| --- | --- | --- | --- |
+| `03_dates` | `E0406`: missing call-site `mut` on `d` in `add_days(d1, 2)` | Uses `std.time.{CivilDate, civil_from_days, day_of_year, days_from_civil, is_leap_year}` | PASS / PASS / PASS |
+| `04_environment` | `E0310`: `Env.get` (capability `Env` has no built-in `get`) | `uses { Process }` + `Process.env(...)` (`SLIME_EXAM_APP=slime_cli`) | PASS / PASS / PASS |
+| `07_web_page` | `E0423`: `@linear` `TcpListener` captured by `spawn` | Connects into listen backlog before `accept` (run with `--grant-net loopback`) | PASS / PASS / PASS |
+| `12_threads` | `E0424`: `spawn` in `for` loop requires `tasks(max: N)` | `tasks(max: 8) { for ... { spawn { ... } } }` | PASS / PASS / PASS |
+| `33_roman_numerals` | `E0405`: `fn to_roman(mut n: i32)` rejects immutable arg | `fn to_roman(n_in: i32)` with `let mut n = n_in` | PASS / PASS / PASS |
+| `37_bracket_matcher` | `E0302`: unescaped `{` in `"({[]})"` | Escaped `"({{[]}})"` | PASS / PASS / PASS |
+| `38_mini_template` | Compiles cleanly; prints `{name}` instead of `{{name}}` (brace escape) | Quadrupled braces `"Hello {{{{name}}}}..."` | PASS / PASS / PASS |
+| `39_http_loopback` | `E0423`: `@linear` `TcpListener` captured by `spawn` (plus unescaped `{` in JSON literal) | Backlog connect + escaped JSON braces (run with `--grant-net loopback`) | PASS / PASS / PASS |
+| `40_zlib_roundtrip` | `E0310`: `Vec<u8>` has no `as_mut_ptr` (plus top-level `extern "c" fn`) | `extern "c" { ... }` block + `mut comp` / `src` slices | PASS / PASS / PASS |
+
+- **Honest status:** `bench/v009/everyday/orig/` stays untouched because `check_everyday.py` SHA-256-freezes it as the historical first-draft benchmark (`12/16` and `19/24` stay honest). All **9/9** `bench/v009/everyday/idiomatic/` counterparts pass across VM, JIT, and native with zero `std/`, `crates/`, or `runtime/` changes needed.

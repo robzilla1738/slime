@@ -104,6 +104,9 @@ fn link_wasm(
         .arg("-nostdlib")
         .arg("-Wl,--no-entry")
         .arg("-Wl,--gc-sections");
+    if options.profile == slime_mir::BuildProfile::Release {
+        cmd.arg("-Wl,--icf=safe");
+    }
     if options.strip_wasm {
         // LLD reserves five bytes per relocatable LEB operand. Once debug
         // offsets are discarded, encode those operands at their final width.

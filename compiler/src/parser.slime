@@ -417,10 +417,11 @@ struct AttrFlags {
     is_copy: bool,
     is_no_alloc: bool,
     is_trusted: bool,
+    is_storage_rw: bool,
 }
 
 fn parse_attrs(toks: [Token], mut p: Parser) -> AttrFlags {
-    let mut flags = AttrFlags { is_copy: false, is_no_alloc: false, is_trusted: false }
+    let mut flags = AttrFlags { is_copy: false, is_no_alloc: false, is_trusted: false, is_storage_rw: false }
     while check(toks, p, .At) {
         let _ = bump_idx(toks, mut p)
         let name = expect_ident_str(toks, mut p, " after `@`")
@@ -428,6 +429,19 @@ fn parse_attrs(toks: [Token], mut p: Parser) -> AttrFlags {
         if ns == "copy" { flags.is_copy = true }
         else if ns == "no_alloc" { flags.is_no_alloc = true }
         else if ns == "trusted" { flags.is_trusted = true }
+        if ns == "storage" && check(toks, p, .LParen) {
+            let mut k = p.pos + 1usize
+            while k < toks.len() {
+                let kk = toks[k].kind
+                let is_rp = match kk { .RParen => true, _ => false }
+                if is_rp { break }
+                if toks[k].text.as_str() == "read_write" {
+                    flags.is_storage_rw = true
+                    break
+                }
+                k += 1usize
+            }
+        }
         skip_attr_args(toks, mut p)
     }
     flags
@@ -1440,9 +1454,26 @@ fn parse_primary_expr(toks: [Token], mut p: Parser, allow_struct_lit: bool) -> u
         }
         .For => {
             let _ = bump_idx(toks, mut p)
-            let pat = parse_pattern(toks, mut p)
+            let mut pats: Vec<u32> = Vec.new()
+            pats.push(parse_pattern(toks, mut p))
             while eat(toks, mut p, .Comma) {
-                let _p2 = parse_pattern(toks, mut p)
+                pats.push(parse_pattern(toks, mut p))
+            }
+            let pat = if pats.len() == 1usize {
+                pats[0usize]
+            } else {
+                let ps0 = p.ast.pat_ids.len().to_u32()
+                let mut pi = 0usize
+                while pi < pats.len() {
+                    p.ast.pat_ids.push(pats[pi])
+                    pi += 1usize
+                }
+                let _pe = prev_end(toks, p)
+                push_pat(mut p, PatNode {
+                    kind: .Tuple, name: String.new(), is_mut: false,
+                    kids_start: ps0, kids_len: pats.len().to_u32(),
+                    field_names_start: 0u32, start: start, end: _pe,
+                })
             }
             let _ = expect(toks, mut p, .In, " in `for` loop")
             let iter = parse_expr(toks, mut p, false)
@@ -1576,13 +1607,40 @@ fn parse_prefix_expr(toks: [Token], mut p: Parser, allow_struct_lit: bool) -> u3
         }
         .Pipe => {
             let _ = bump_idx(toks, mut p)
+            let ps0 = p.ast.strs.len().to_u32()
+            let mut plen = 0u32
+            let mut expect_name = true
+            let mut depth = 0u32
             while !check(toks, p, .Pipe) && !at_eof(toks, p) {
-                let _ = bump_idx(toks, mut p)
+                let ck = cur_kind(toks, p)
+                let is_comma = match ck { .Comma => true, _ => false }
+                let is_colon = match ck { .Colon => true, _ => false }
+                let is_open = match ck { .LParen => true, .Lt => true, .LBracket => true, _ => false }
+                let is_close = match ck { .RParen => true, .Gt => true, .RBracket => true, _ => false }
+                let is_ident = match ck { .Ident => true, _ => false }
+                if is_open { depth += 1u32 }
+                else if is_close && depth > 0u32 { depth -= 1u32 }
+                if depth == 0u32 && is_comma {
+                    expect_name = true
+                    let _ = bump_idx(toks, mut p)
+                } else if depth == 0u32 && is_colon {
+                    expect_name = false
+                    let _ = bump_idx(toks, mut p)
+                } else if depth == 0u32 && expect_name && is_ident {
+                    let pidx = bump_idx(toks, mut p)
+                    p.ast.strs.push(toks[pidx].text.clone())
+                    plen += 1u32
+                    expect_name = false
+                } else {
+                    let _ = bump_idx(toks, mut p)
+                }
             }
             let _ = expect(toks, mut p, .Pipe, " to close closure params")
             let body = parse_expr(toks, mut p, true)
             let mut node = make_expr(.Closure, start, prev_end(toks, p))
             node.a = body
+            node.list_start = ps0
+            node.list_len = plen
             push_expr(mut p, node)
         }
         .PipePipe => {
@@ -1798,9 +1856,9 @@ fn parse_params(toks: [Token], mut p: Parser) -> (u32, u32) {
     while !check(toks, p, .RParen) && !at_eof(toks, p) {
         let before = p.pos
         let p_s = cur_start(toks, p)
-        let _pattrs = parse_attrs(toks, mut p)
+        let pattrs = parse_attrs(toks, mut p)
         let mut mode = ParamMode.Read
-        if eat(toks, mut p, .Mut) { mode = .Mut }
+        if eat(toks, mut p, .Mut) || pattrs.is_storage_rw { mode = .Mut }
         else if eat(toks, mut p, .Take) { mode = .Take }
         if eat(toks, mut p, .SelfLower) {
             let ty = if eat(toks, mut p, .Colon) { parse_type(toks, mut p) } else { NO_NODE }
@@ -1894,6 +1952,9 @@ fn parse_struct_item(toks: [Token], mut p: Parser, is_pub: bool, flags: AttrFlag
             let fname = expect_ident_str(toks, mut p, " for field name")
             let _ = expect(toks, mut p, .Colon, " after field name")
             let fty = parse_type(toks, mut p)
+            if eat(toks, mut p, .Eq) {
+                let _def = parse_expr(toks, mut p, true)
+            }
             if eat(toks, mut p, .Where) {
                 let mut wd = 0u32
                 while !at_eof(toks, p) {

@@ -27,8 +27,9 @@ pub use io.{
     parse_csv_frame, write_csv_frame,
     parse_ndjson_frame, write_ndjson_frame,
     write_arrow_ipc_stream, read_arrow_ipc_stream,
-    write_parquet_uncompressed, read_parquet_uncompressed,
+    write_parquet_uncompressed, read_parquet_uncompressed, read_parquet,
     StreamGroupResult, stream_csv_group_sum, stream_ndjson_group_sum,
+    stream_parquet_group_sum,
 }
 pub use chart.{
     render_bar_chart_svg, render_line_chart_svg, render_histogram_svg,

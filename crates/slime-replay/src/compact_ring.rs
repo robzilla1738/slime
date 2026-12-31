@@ -24,6 +24,7 @@ pub const RING_FLAG_CRASH_DUMP: u16 = 4;
 const REC_TAG_BATCH: u8 = 1;
 const REC_TAG_JSON_EVENT: u8 = 2;
 const REC_TAG_JSON_BATCH: u8 = 3;
+const REC_TAG_META: u8 = 4;
 const REC_FLAG_LZ: u8 = 1;
 const WRAP_MARKER: u32 = u32::MAX;
 const ENTRY_DICT: u8 = 1;
@@ -65,6 +66,8 @@ pub struct RingHeader {
     pub base_ns: u64,
     pub uncovered_head_last_seq: u64,
     pub uncovered_head_first_seq: u64,
+    /// Optional target triple populated from a `REC_TAG_META` record inside the ring.
+    pub target_triple: String,
 }
 
 impl RingHeader {
@@ -136,6 +139,7 @@ impl RingHeader {
             base_ns,
             uncovered_head_last_seq,
             uncovered_head_first_seq,
+            target_triple: String::new(),
         })
     }
 }
@@ -176,6 +180,7 @@ impl CompactRingWriter {
             base_ns,
             uncovered_head_last_seq: 0,
             uncovered_head_first_seq: 0,
+            target_triple: String::new(),
         };
         let mut w = Self {
             buf: vec![0u8; RING_DATA_OFFSET + capacity],
@@ -200,6 +205,135 @@ impl CompactRingWriter {
         self.commit_header(true);
     }
 
+    /// Writes a `REC_TAG_META` record carrying `target_triple` so recovered
+    /// `SLMRNG01` rings preserve provenance and reject cross-target replay/PGO.
+    pub fn set_target_triple(&mut self, triple: impl Into<String>) -> Result<usize, String> {
+        let triple = triple.into();
+        if triple.len() > 256 {
+            return Err("ring target_triple exceeds 256 bytes".to_owned());
+        }
+        let prev_empty = self.header.target_triple.is_empty();
+        self.header.target_triple = triple.clone();
+        if triple.is_empty() && prev_empty {
+            return Ok(0);
+        }
+        let body = crate::mini_json::Json::obj(vec![(
+            "target_triple",
+            crate::mini_json::Json::s(&triple),
+        )])
+        .to_compact()
+        .into_bytes();
+        self.write_framed(REC_TAG_META, 0u8, &body, 0, 0, 0)
+    }
+
+    /// Builds a `SLMRNG01` compact ring from an existing `RequestArchive`,
+    /// preserving `header.target_triple` when non-empty.
+    pub fn from_archive(
+        archive: &RequestArchive,
+        capacity: usize,
+        compress: bool,
+    ) -> Result<Self, String> {
+        let mut w = Self::new(capacity, 0, compress)?;
+        if !archive.header.target_triple.is_empty() {
+            w.set_target_triple(&archive.header.target_triple)?;
+        }
+        if !archive.events.is_empty() {
+            w.append_batch(&archive.events)?;
+        }
+        Ok(w)
+    }
+
+    fn write_framed(
+        &mut self,
+        tag: u8,
+        flags: u8,
+        body: &[u8],
+        batch_first_seq: u64,
+        batch_last_seq: u64,
+        event_count: u64,
+    ) -> Result<usize, String> {
+        if body.len() > u32::MAX as usize - 1 {
+            return Err("frame exceeds u32 frame length".to_owned());
+        }
+        let rec_len = RING_RECORD_HEADER_BYTES + body.len();
+        let cap = self.header.capacity as usize;
+        if rec_len > cap {
+            return Err(format!("encoded frame ({rec_len} bytes) exceeds ring capacity ({cap})"));
+        }
+        let mut wp = self.header.write_pos;
+        let phys = (wp as usize) % cap;
+        let rem = cap - phys;
+        let wrap_skip = if rec_len > rem { rem as u64 } else { 0 };
+        let need_total = wrap_skip + rec_len as u64;
+        while wp + need_total - self.header.read_pos > self.header.capacity {
+            let Some(old) = self.batches.pop_front() else {
+                return Err("ring invariant violated while evicting".to_owned());
+            };
+            self.header.dropped_events = self.header.dropped_events.saturating_add(old.events);
+            self.header.dropped_bytes = self.header.dropped_bytes.saturating_add(old.end - old.start);
+            if old.events > 0 {
+                self.header.uncovered_head_first_seq = if self.header.uncovered_head_first_seq == 0 {
+                    old.first_seq
+                } else {
+                    self.header.uncovered_head_first_seq.min(old.first_seq)
+                };
+                self.header.uncovered_head_last_seq = self.header.uncovered_head_last_seq.max(old.last_seq);
+            }
+            self.header.flags |= RING_FLAG_WRAPPED;
+            self.header.flags &= !RING_FLAG_COMPLETE;
+            self.header.read_pos = match self.batches.front() {
+                Some(next) => next.start,
+                None => wp + wrap_skip,
+            };
+        }
+        if wrap_skip > 0 {
+            if wrap_skip >= 4 {
+                self.buf[RING_DATA_OFFSET + phys..RING_DATA_OFFSET + phys + 4]
+                    .copy_from_slice(&WRAP_MARKER.to_le_bytes());
+            } else {
+                self.buf[RING_DATA_OFFSET + phys..RING_DATA_OFFSET + cap].fill(0);
+            }
+            wp += wrap_skip;
+        }
+        let start = wp;
+        let off = RING_DATA_OFFSET + ((wp as usize) % cap);
+        let mut rhdr = [0u8; RING_RECORD_HEADER_BYTES];
+        rhdr[0..4].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        rhdr[4] = tag;
+        rhdr[5] = flags;
+        rhdr[6..8].copy_from_slice(&0u16.to_le_bytes());
+        let mut csum_in = Vec::with_capacity(8 + body.len());
+        csum_in.extend_from_slice(&rhdr[0..8]);
+        csum_in.extend_from_slice(body);
+        rhdr[8..16].copy_from_slice(&fnv1a64(&csum_in).to_le_bytes());
+        self.buf[off..off + RING_RECORD_HEADER_BYTES].copy_from_slice(&rhdr);
+        self.buf[off + RING_RECORD_HEADER_BYTES..off + rec_len].copy_from_slice(body);
+        wp += rec_len as u64;
+        self.batches.push_back(BatchMeta {
+            start,
+            end: wp,
+            first_seq: batch_first_seq,
+            last_seq: batch_last_seq,
+            events: event_count,
+        });
+        if self.batches.len() == 1 && self.header.read_pos < start {
+            self.header.read_pos = start;
+        }
+        self.header.write_pos = wp;
+        if event_count > 0 {
+            self.header.first_seq = if self.header.uncovered_head_last_seq > 0 {
+                self.header.uncovered_head_last_seq.saturating_add(1)
+            } else if self.header.first_seq == 0 {
+                batch_first_seq
+            } else {
+                self.header.first_seq
+            };
+            self.header.last_seq = self.header.last_seq.max(batch_last_seq);
+        }
+        self.commit_header(true);
+        Ok(rec_len)
+    }
+
     /// Encodes `events` as one self-contained checksummed batch (with its own compact
     /// dictionary and optional `SLMCMP01` content compression), wrapping cleanly and
     /// recording exact evicted head ranges and counters.
@@ -220,92 +354,9 @@ impl CompactRingWriter {
         } else {
             (0u8, raw)
         };
-        if body.len() > u32::MAX as usize - 1 {
-            return Err("batch exceeds u32 frame length".to_owned());
-        }
-        let rec_len = RING_RECORD_HEADER_BYTES + body.len();
-        let cap = self.header.capacity as usize;
-        if rec_len > cap {
-            return Err(format!("encoded batch ({rec_len} bytes) exceeds ring capacity ({cap})"));
-        }
-
         let batch_first_seq = events.first().map_or(0, |e| e.seq);
         let batch_last_seq = events.last().map_or(0, |e| e.seq);
-
-        // Compute write position, inserting a wrap marker if the record would straddle the end.
-        let mut wp = self.header.write_pos;
-        let phys = (wp as usize) % cap;
-        let rem = cap - phys;
-        let wrap_skip = if rec_len > rem { rem as u64 } else { 0 };
-        let need_total = wrap_skip + rec_len as u64;
-
-        // Evict oldest complete batches until there is room for wrap padding + new record.
-        while wp + need_total - self.header.read_pos > self.header.capacity {
-            let Some(old) = self.batches.pop_front() else {
-                return Err("ring invariant violated while evicting".to_owned());
-            };
-            self.header.dropped_events = self.header.dropped_events.saturating_add(old.events);
-            self.header.dropped_bytes = self.header.dropped_bytes.saturating_add(old.end - old.start);
-            self.header.uncovered_head_first_seq = if self.header.uncovered_head_first_seq == 0 {
-                old.first_seq
-            } else {
-                self.header.uncovered_head_first_seq.min(old.first_seq)
-            };
-            self.header.uncovered_head_last_seq = self.header.uncovered_head_last_seq.max(old.last_seq);
-            self.header.flags |= RING_FLAG_WRAPPED;
-            self.header.flags &= !RING_FLAG_COMPLETE;
-            self.header.read_pos = match self.batches.front() {
-                Some(next) => next.start,
-                None => wp + wrap_skip,
-            };
-        }
-
-        if wrap_skip > 0 {
-            if wrap_skip >= 4 {
-                self.buf[RING_DATA_OFFSET + phys..RING_DATA_OFFSET + phys + 4]
-                    .copy_from_slice(&WRAP_MARKER.to_le_bytes());
-            } else {
-                self.buf[RING_DATA_OFFSET + phys..RING_DATA_OFFSET + cap].fill(0);
-            }
-            wp += wrap_skip;
-        }
-
-        let start = wp;
-        let off = RING_DATA_OFFSET + ((wp as usize) % cap);
-        let mut rhdr = [0u8; RING_RECORD_HEADER_BYTES];
-        rhdr[0..4].copy_from_slice(&(body.len() as u32).to_le_bytes());
-        rhdr[4] = REC_TAG_BATCH;
-        rhdr[5] = flags;
-        rhdr[6..8].copy_from_slice(&0u16.to_le_bytes());
-        let mut csum_in = Vec::with_capacity(8 + body.len());
-        csum_in.extend_from_slice(&rhdr[0..8]);
-        csum_in.extend_from_slice(&body);
-        rhdr[8..16].copy_from_slice(&fnv1a64(&csum_in).to_le_bytes());
-        self.buf[off..off + RING_RECORD_HEADER_BYTES].copy_from_slice(&rhdr);
-        self.buf[off + RING_RECORD_HEADER_BYTES..off + rec_len].copy_from_slice(&body);
-        wp += rec_len as u64;
-
-        self.batches.push_back(BatchMeta {
-            start,
-            end: wp,
-            first_seq: batch_first_seq,
-            last_seq: batch_last_seq,
-            events: events.len() as u64,
-        });
-        if self.batches.len() == 1 && self.header.read_pos < start {
-            self.header.read_pos = start;
-        }
-        self.header.write_pos = wp;
-        self.header.first_seq = if self.header.uncovered_head_last_seq > 0 {
-            self.header.uncovered_head_last_seq.saturating_add(1)
-        } else if self.header.first_seq == 0 {
-            batch_first_seq
-        } else {
-            self.header.first_seq
-        };
-        self.header.last_seq = self.header.last_seq.max(batch_last_seq);
-        self.commit_header(true);
-        Ok(rec_len)
+        self.write_framed(REC_TAG_BATCH, flags, &body, batch_first_seq, batch_last_seq, events.len() as u64)
     }
 
     fn commit_header(&mut self, bump_gen: bool) {
@@ -342,6 +393,7 @@ impl RecoveredRing {
         };
         let header = RequestHeader {
             build_options: "ring".to_owned(),
+            target_triple: self.header.target_triple.clone(),
             complete: self.complete,
             incomplete_reason,
             dropped_events: self.header.dropped_events,
@@ -368,7 +420,7 @@ pub fn recover_ring(buf: &[u8]) -> Result<RecoveredRing, String> {
     }
     let slot_a = RingHeader::decode(&buf[0..RING_HEADER_SLOT_BYTES], buf.len());
     let slot_b = RingHeader::decode(&buf[RING_HEADER_SLOT_BYTES..RING_DATA_OFFSET], buf.len());
-    let (header, recovered_header_slot) = match (slot_a, slot_b) {
+    let (mut header, recovered_header_slot) = match (slot_a, slot_b) {
         (Some(a), Some(b)) => {
             if b.generation > a.generation {
                 (b, 1u8)
@@ -427,7 +479,10 @@ pub fn recover_ring(buf: &[u8]) -> Result<RecoveredRing, String> {
         let mut csum_in = Vec::with_capacity(8 + body.len());
         csum_in.extend_from_slice(&rhdr[0..8]);
         csum_in.extend_from_slice(body);
-        if (tag != REC_TAG_BATCH && tag != REC_TAG_JSON_EVENT && tag != REC_TAG_JSON_BATCH)
+        if (tag != REC_TAG_BATCH
+            && tag != REC_TAG_JSON_EVENT
+            && tag != REC_TAG_JSON_BATCH
+            && tag != REC_TAG_META)
             || fnv1a64(&csum_in) != want_csum
         {
             corrupt_tail_bytes = header.write_pos - pos;
@@ -534,6 +589,18 @@ pub fn recover_ring(buf: &[u8]) -> Result<RecoveredRing, String> {
                 complete = false;
                 break;
             }
+        } else if tag == REC_TAG_META {
+            let Some(triple) = std::str::from_utf8(&raw)
+                .ok()
+                .and_then(|t| crate::mini_json::parse(t).ok())
+                .and_then(|v| v.get("target_triple").and_then(Json::as_str).map(str::to_owned))
+                .filter(|s| s.len() <= 256)
+            else {
+                corrupt_tail_bytes = header.write_pos - pos;
+                complete = false;
+                break;
+            };
+            header.target_triple = triple;
         } else {
             corrupt_tail_bytes = header.write_pos - pos;
             complete = false;
