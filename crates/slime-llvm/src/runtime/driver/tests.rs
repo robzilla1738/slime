@@ -201,18 +201,93 @@ fn ir_needs_libm_skips_pure_integer_programs_and_detects_math_refs() {
     let empty_cr: Vec<std::path::PathBuf> = Vec::new();
     let pure_ir = "define i32 @main() { ret i32 0 }\n";
     let pure_syms = super::ir_referenced_symbols(pure_ir);
-    assert!(!super::ir_needs_libm(&pure_syms, &empty_cr, None));
-    assert!(!super::ir_needs_libm(&pure_syms, &empty_cr, Some("int main(void) { return 0; }")));
+    assert!(!super::ir_needs_libm(pure_ir, &pure_syms, &empty_cr, None));
+    assert!(!super::ir_needs_libm(
+        pure_ir,
+        &pure_syms,
+        &empty_cr,
+        Some("int main(void) { return 0; }"),
+    ));
+
+    // Comments, quoted strings, labels, and @/% identifiers named `frem` must not trigger `-lm`.
+    let decoy_ir = "\
+; frem double %a, %b
+@s = private constant [11 x i8] c\"x = frem y\\00\"
+define i32 @frem(i32 %frem) {
+frem:
+  ret i32 %frem
+}
+";
+    assert!(!super::ir_needs_libm(
+        decoy_ir,
+        &super::ir_referenced_symbols(decoy_ir),
+        &empty_cr,
+        None,
+    ));
 
     let pow_ir = "declare double @llvm.pow.f64(double, double)\ndefine double @f(double %x) { %r = call double @llvm.pow.f64(double %x, double 2.0) ret double %r }\n";
-    assert!(super::ir_needs_libm(&super::ir_referenced_symbols(pow_ir), &empty_cr, None));
+    assert!(super::ir_needs_libm(pow_ir, &super::ir_referenced_symbols(pow_ir), &empty_cr, None));
 
     let sin_ir = "declare double @sin(double)\ndefine double @f(double %x) { %r = call double @sin(double %x) ret double %r }\n";
-    assert!(super::ir_needs_libm(&super::ir_referenced_symbols(sin_ir), &empty_cr, None));
+    assert!(super::ir_needs_libm(sin_ir, &super::ir_referenced_symbols(sin_ir), &empty_cr, None));
 
     let cr_ir = "declare double @__slime_cr_sin(double)\ndefine double @f(double %x) { %r = call double @__slime_cr_sin(double %x) ret double %r }\n";
-    assert!(super::ir_needs_libm(&super::ir_referenced_symbols(cr_ir), &empty_cr, None));
+    assert!(super::ir_needs_libm(cr_ir, &super::ir_referenced_symbols(cr_ir), &empty_cr, None));
 
-    assert!(super::ir_needs_libm(&pure_syms, &[std::path::PathBuf::from("cr.o")], None));
-    assert!(super::ir_needs_libm(&pure_syms, &empty_cr, Some("#include <math.h>\n")));
+    let frem_ir = "define double @f(double %a, double %b) { %r = frem double %a, %b ret double %r }\n";
+    assert!(super::ir_needs_libm(frem_ir, &super::ir_referenced_symbols(frem_ir), &empty_cr, None));
+
+    let frem_vec_ir = "define <4 x float> @f(<4 x float> %a, <4 x float> %b) { %r = frem fast <4 x float> %a, %b ret <4 x float> %r }\n";
+    assert!(super::ir_needs_libm(
+        frem_vec_ir,
+        &super::ir_referenced_symbols(frem_vec_ir),
+        &empty_cr,
+        None,
+    ));
+
+    assert!(super::ir_needs_libm(pure_ir, &pure_syms, &[std::path::PathBuf::from("cr.o")], None));
+    assert!(super::ir_needs_libm(pure_ir, &pure_syms, &empty_cr, Some("#include <math.h>\n")));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn frem_scalar_and_vector_ir_links_libm_without_explicit_fmod_symbol() {
+    let dir = unique_temp_dir("slime_b05_frem");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let out = dir.join("frem_bin");
+    let frem_ir = "\
+define double @srem(double %a, double %b) {
+  %r = frem double %a, %b
+  ret double %r
+}
+define <4 x float> @vrem(<4 x float> %a, <4 x float> %b) {
+  %r = frem <4 x float> %a, %b
+  ret <4 x float> %r
+}
+define i32 @main() {
+  %d = call double @srem(double 7.5, double 2.0)
+  %v = call <4 x float> @vrem(<4 x float> <float 7.5, float 5.5, float 3.5, float 1.5>, <4 x float> <float 2.0, float 2.0, float 2.0, float 2.0>)
+  %e = extractelement <4 x float> %v, i32 0
+  %ok1 = fcmp oeq double %d, 1.5
+  %ok2 = fcmp oeq float %e, 1.5
+  %ok = and i1 %ok1, %ok2
+  %rc = select i1 %ok, i32 0, i32 1
+  ret i32 %rc
+}
+";
+    let res = super::compile_native_with_link_mode(
+        frem_ir,
+        &out,
+        &crate::CodegenOptions::default(),
+        None,
+        false,
+        &[],
+        &out,
+        None,
+        crate::targets::LinkMode::Dynamic,
+    );
+    let status = res.as_ref().ok().and_then(|_| std::process::Command::new(&out).status().ok());
+    let _ = fs::remove_dir_all(&dir);
+    assert!(res.is_ok(), "frem IR failed to link: {:?}", res.err());
+    assert!(status.is_some_and(|s| s.success()), "frem binary failed: {status:?}");
 }

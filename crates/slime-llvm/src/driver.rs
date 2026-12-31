@@ -235,12 +235,64 @@ pub fn ir_referenced_symbols(llvm_ir: &str) -> BTreeSet<&str> {
 
 /// Returns `true` when the linked LLVM IR, CR math objects, or C harness can
 /// require `libm` symbols so pure integer binaries omit `-lm` (`libm.so.6`).
-fn ir_needs_libm(ir_syms: &BTreeSet<&str>, cr_objs: &[PathBuf], harness_c: Option<&str>) -> bool {
-    if !cr_objs.is_empty() || harness_c.is_some_and(|h| h.contains("<math.h>")) {
+fn ir_has_frem(llvm_ir: &str) -> bool {
+    for line in llvm_ir.lines() {
+        let bytes = line.as_bytes();
+        let mut in_str = false;
+        let mut start = None;
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'"' {
+                in_str = !in_str;
+                if let Some(s) = start.take() {
+                    if &bytes[s..idx] == b"frem" {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            if in_str {
+                continue;
+            }
+            if b == b';' {
+                if let Some(s) = start.take() {
+                    if &bytes[s..idx] == b"frem" {
+                        return true;
+                    }
+                }
+                break;
+            }
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@' | b'%') {
+                start.get_or_insert(idx);
+            } else if let Some(s) = start.take() {
+                if &bytes[s..idx] == b"frem" && b != b':' {
+                    return true;
+                }
+            }
+        }
+        if !in_str && start.is_some_and(|s| &bytes[s..] == b"frem") {
+            return true;
+        }
+    }
+    false
+}
+
+fn ir_needs_libm(
+    llvm_ir: &str,
+    ir_syms: &BTreeSet<&str>,
+    cr_objs: &[PathBuf],
+    harness_c: Option<&str>,
+) -> bool {
+    if !cr_objs.is_empty()
+        || harness_c.is_some_and(|h| h.contains("<math.h>"))
+        || ir_has_frem(llvm_ir)
+    {
         return true;
     }
     const LLVM_PREFIXES: &[&str] = &[
-        "llvm.sqrt.", "llvm.sin.", "llvm.cos.", "llvm.pow.", "llvm.powi.",
+        "llvm.sqrt.", "llvm.sin.", "llvm.cos.", "llvm.tan.",
+        "llvm.asin.", "llvm.acos.", "llvm.atan.", "llvm.atan2.",
+        "llvm.sinh.", "llvm.cosh.", "llvm.tanh.", "llvm.sincos.",
+        "llvm.pow.", "llvm.powi.", "llvm.ldexp.", "llvm.frexp.",
         "llvm.exp.", "llvm.exp2.", "llvm.exp10.", "llvm.log.", "llvm.log2.",
         "llvm.log10.", "llvm.fma.", "llvm.fmuladd.", "llvm.floor.", "llvm.ceil.",
         "llvm.trunc.", "llvm.round.", "llvm.roundeven.", "llvm.rint.",
@@ -1070,7 +1122,9 @@ pub fn compile_native_with_link_mode(
         None
     };
 
-    let needs_libm = ir_needs_libm(&ir_syms, &cr_objs, harness_c) || uses_cap_db;
+    let needs_libm = ir_needs_libm(&staged_ir, &ir_syms, &cr_objs, harness_c)
+        || uses_cap_db
+        || uses_cap_desktop;
     let has_cap_c = !cap_c_srcs.is_empty();
     let output = if let Some((gcc, gcc_has_pthread)) = cross_gcc {
         if !is_win {
