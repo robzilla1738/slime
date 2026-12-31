@@ -1,5 +1,11 @@
 # R19 repaired-base qualification
 
+The [Candidate 6 failure ledger](candidate-6-failures.md) tracks 84 distinct
+failed workspace tests, additional job failures and proposed corrections
+through Candidate 9. Qualification remains open.
+
+## Historical scope
+
 R19 starts from integration `da4e2773b6bac205cdc8b8e07aa64e386aaa518c`.
 This page records the controls and the historical failure ledger before the
 candidate is merged. The exact accepted merge SHA, three full CI run IDs, the
