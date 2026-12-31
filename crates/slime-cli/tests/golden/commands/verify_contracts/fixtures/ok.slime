@@ -1,0 +1,6 @@
+fn add_one(x: u32) -> u32
+    requires x < 10u32
+    ensures |out| out == x + 1u32
+{
+    x + 1u32
+}
