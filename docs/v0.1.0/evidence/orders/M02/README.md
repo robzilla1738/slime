@@ -1,5 +1,27 @@
 # M02 · Gradients of any function
 
+## M02 cost update through #393
+
+**M02 remains open.** The latest combined tree passes all 50 correctness cases across VM, JIT and native O3. **40 of 50** programs meet the 3× VM step limit. The five scalar math and five checkpointed loop misses in the full table below remain. Power is still the largest ratio at 15.5×.
+
+#393 (`53acdff9`) adds a bounded compile-time trace for small scalar loops under an unlimited memory budget. It keeps each floating-point statement in order. An unknown comparison, overflowing update or excessive trace size selects the original path. The two rows below are the only changes to the preceding 50-case step audit. The other 48 rows and all primal counts are identical.
+
+| Case | Primal | Reverse through #390 | Reverse through #393 | Latest ratio | 3× |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `lp05_two_unlim` | 48 | 182 | 32 | 0.667× | Pass |
+| `lp07_nest_unlim` | 84 | 242 | 45 | 0.536× | Pass |
+
+Tree `fed3e9ad636a1f3ccbe7c6534391ff131034341e` passed strict focused Clippy and 46 debug tests across 21 suites, including exact gradient, runtime bound and checked overflow controls. The additional two-loop polynomial ran in 22 reverse steps for 48 primal. The release and warm timings below apply to the earlier tree through #390.
+
+To reproduce, start from the completed [#390 verification worktree](#reproduction-through-390), run the following and repeat the [step probe](#reproduction). Compare both 50-row outputs.
+
+```sh
+git merge --no-edit 53acdff9
+git rev-parse 'HEAD^{tree}'
+cargo clippy --locked --offline -p slime-mir -p slime-vm --lib --test m02_scalar_math --test m02_scalar_fields --test m02_constant_extrema --test m02_scalar_paths --test m02_static_series --test m02_short_loop --test m02_scalar_storage --test c7_review_compact_tape --test c7_review_mixed_tape --test c7_review_scalar_seed --test c7_review_trip_boundaries --no-deps -- -D warnings
+cargo test --locked --offline -p slime-lower -p slime-mir -p slime-vm --test c7_review_m02_tape --test c7_review_m02_cost --test c7_m02_budget --test c7_m02_triangular --test m02_saved_tape --test m02_counted_tape --test m02_scalar_math --test m02_scalar_fields --test m02_scalar_paths --test m02_constant_extrema --test m02_static_series --test m02_short_loop --test m02_scalar_storage --test c7_review_compact_tape --test c7_review_mixed_tape --test c7_review_scalar_seed --test c7_review_trip_boundaries --test m02_autodiff --test m02_review_adversarial --test m02_fifty_backend_parity --test m02_ad_alias_and_adj --no-fail-fast -- --test-threads=1 --nocapture
+```
+
 ## M02 cost audit through #390
 
 **M02 remains open.** All 50 programs passed the unchanged correctness checks on VM, JIT and native O3. **39 of 50** now run within the 3× whole-call VM step limit. The other 11 include five scalar math cases, five checkpointed loops and one unlimited loop. The largest ratio is 15.5× for power. The slowest warm VM elapsed ratio was 3.35×.
