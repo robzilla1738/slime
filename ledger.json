@@ -1004,6 +1004,16 @@
    "reviewer": "helium-cedar",
    "second": "helium-spruce"
   },
+  "Q08": {
+   "at": "2026-12-31T22:24:09Z",
+   "author": "helium-k01",
+   "commit": "785c2ca60f0332de27449f492ec4d5fdfd7b4115",
+   "evidence": "docs/v0.1.0/evidence/orders/Q08/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: paired_rounds=3 < 30 on busy swarm host (advantage_claims_withheld=true, no Slime-beats-peer speed claim made); Blood version skew (blood 0.0.19 measured and 0.0.27 installed locally vs bench/evaluation/register.json pinned 0.0.22); single-OS macOS ARM64 only (Linux x86-64 and Windows unrun); max_rss_bytes uses cumulative RUSAGE_CHILDREN high-water mark (71.8/115.0 MB trial starts, 227.5-289.0 MB decimal MB summary cells) rather than isolated per-language RSS; full 1,000,000-edit external save-to-print A27 campaign, end-to-end save-to-running CLI orchestration across external editors, and downstream developer/agent/adoption rows (A07/A10/A20-A26/A44) remain open for Q10/qualification; five_project_sizes_instant_start_and_steady_parity failed once under concurrent swarm load before passing standalone (ratio=1.000x)",
+   "reviewer": "helium-aspen",
+   "second": "helium-birch"
+  },
   "R02": {
    "at": "2026-12-29T05:58:44Z",
    "author": "onyx",
@@ -1391,19 +1401,5 @@
    "second": "helium-birch"
   }
  },
- "review": {
-  "Q08": {
-   "agent": "helium-k01",
-   "branch": "v0.1.0/work/Q08-run-change-to-result-trials",
-   "commit": "e419b39ff9267f2e33087d8eb58433640cc8e860",
-   "evidence": "docs/v0.1.0/evidence/orders/Q08/README.md",
-   "returned": "5 fail-closed integrity holes in bench/v010/q08/verify_q08.py (spoofed cross-language output_sha256==clean_output_sha256 accepted; total_ms phase sum and NaN/inf/0.0 unchecked; summary stats unchecked against trials; duplicate round indices unchecked; duplicate JSON keys and C:\\Users\\ leak unchecked), unconditional tool_version() crash in run_q08.py:573-575 when --languages omits a tool (FileNotFoundError on blood with --languages slime,rust), and bench/v010/q08/README.md:28 missing --ignored for v05_stage_breakdown_100k (results-macos-arm64.json itself passed all 5 independent audit checks; no rerun needed).",
-   "since": "2026-12-31T22:00:49Z",
-   "submitted": "2026-12-31T22:21:37Z",
-   "writes": [
-    "bench/v010/q08",
-    "docs/v0.1.0/evidence/orders/Q08"
-   ]
-  }
- }
+ "review": {}
 }
