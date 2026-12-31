@@ -200,3 +200,48 @@ fn solver_respects_transitive_enables_and_per_profile_folding() {
     );
     assert!(disjoint_with_enables(&partitioned, &partitioned.clone().negate(), &[], &[]));
 }
+
+#[test]
+fn dpll_solver_handles_24_and_64_features_with_transitive_enables_and_conflicts() {
+    // 24-feature chain f0 -> f1 -> ... -> f23 plus unclosed conflict (f11, f20)
+    // and direct assertion over >12 features.
+    let enables_24: Vec<(String, String)> = (0..23)
+        .map(|i| (format!("f{i}"), format!("f{}", i + 1)))
+        .collect();
+    let conflicts_24 = vec![("f11".to_owned(), "f23".to_owned())];
+
+    let f0 = TargetCond::Feature("f0".to_owned());
+    let f15 = TargetCond::Feature("f15".to_owned());
+    let f23 = TargetCond::Feature("f23".to_owned());
+
+    // Without enables/conflicts, f0 && !f23 is satisfiable.
+    assert!(is_satisfiable_with_enables(
+        &TargetCond::conjoin(f0.clone(), f23.clone().negate()),
+        &[],
+        &[],
+    ));
+    // With transitive enables f0 -> ... -> f23, f0 implies f23 (and even f0 alone hits f11/f23 conflict).
+    assert_eq!(
+        first_counterexample_with_enables(&f0, &f23, &[], &enables_24),
+        None
+    );
+    assert!(disjoint_with_enables(&f0, &f15.clone().negate(), &[], &enables_24));
+    assert!(!is_satisfiable_with_enables(&f0, &conflicts_24, &enables_24));
+    assert!(disjoint_with_enables(&f0, &f23, &conflicts_24, &enables_24));
+
+    // Monotonicity over 24 features: (f23 || !f0) is monotone under f0 -> ... -> f23.
+    let f23_or_not_f0 = TargetCond::disjoin(f23.clone(), f0.clone().negate());
+    assert!(is_semantically_monotone_with_enables(&f23_or_not_f0, &[], &enables_24));
+    assert!(!is_semantically_monotone_with_enables(&f23_or_not_f0, &[], &[]));
+
+    // 64 distinct features (far beyond legacy MAX_SOLVER_FEATURES=12): solved exactly in ms.
+    let mut conj_64 = TargetCond::Bool(true);
+    for i in 0..64 {
+        conj_64 = TargetCond::conjoin(conj_64, TargetCond::Feature(format!("g{i}")));
+    }
+    let g0 = TargetCond::Feature("g0".to_owned());
+    let g63 = TargetCond::Feature("g63".to_owned());
+    assert!(disjoint_with_enables(&conj_64, &g63.clone().negate(), &[], &[]));
+    assert_eq!(first_counterexample_with_enables(&conj_64, &g0, &[], &[]), None);
+    assert!(is_satisfiable_with_enables(&conj_64, &[], &[]));
+}

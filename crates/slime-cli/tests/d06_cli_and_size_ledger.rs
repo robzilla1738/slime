@@ -291,15 +291,18 @@ pub fn main() -> i32 {
         wasi_json.contains("\"item\":\"beta_fn\",\"kind\":\"fn\",\"condition\":\"feature(\\\"beta\\\")\",\"active\":true"),
         "expected beta_fn active via default->alpha->beta: {wasi_json}"
     );
-    // Active inline `when` expressions inside `return` and binary exprs must be listed
-    // with `linked_bytes:null` (never falsely reported as 0).
+    // Active inline `when` expressions now attribute real non-null `linked_bytes`
+    // from `ByteLedger` (sum of active branch callee symbols, or enclosing owner
+    // bytes when inline) rather than emitting `null`.
     assert!(
-        wasi_json.contains("\"kind\":\"when_expr\",\"condition\":\"target.os == \\\"wasi\\\"\",\"active\":true,\"linked_bytes\":null"),
-        "expected active when_expr with null linked_bytes: {wasi_json}"
+        wasi_json.contains("\"kind\":\"when_expr\",\"condition\":\"target.os == \\\"wasi\\\"\",\"active\":true,\"linked_bytes\":")
+            && !wasi_json.contains("\"kind\":\"when_expr\",\"condition\":\"target.os == \\\"wasi\\\"\",\"active\":true,\"linked_bytes\":null"),
+        "expected active when_expr with non-null linked_bytes: {wasi_json}"
     );
     assert!(
-        wasi_json.contains("feature(\\\"beta\\\")\",\"active\":true,\"linked_bytes\":null"),
-        "expected nested active beta when_expr with null linked_bytes: {wasi_json}"
+        wasi_json.contains("feature(\\\"beta\\\")\",\"active\":true,\"linked_bytes\":")
+            && !wasi_json.contains("feature(\\\"beta\\\")\",\"active\":true,\"linked_bytes\":null"),
+        "expected nested active beta when_expr with non-null linked_bytes: {wasi_json}"
     );
 
     let _ = fs::remove_dir_all(&ws);
