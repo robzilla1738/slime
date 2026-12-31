@@ -125,8 +125,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install Python codec test dependencies
-        run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
+      - uses: ./.github/actions/workspace-tools
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -428,8 +427,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install Python codec test dependencies
-        run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
+      - uses: ./.github/actions/workspace-tools
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -783,8 +781,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install Python codec test dependencies
-        run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
+      - uses: ./.github/actions/workspace-tools
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -1161,9 +1158,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install Python codec test dependencies
-        shell: pwsh
-        run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
+      - uses: ./.github/actions/workspace-tools
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -1393,11 +1388,17 @@ jobs:
           target/release/slime build "$work/app.slime" --target native --target-triple x86_64-unknown-linux-gnu --release --out "$work/x64"
           "$work/x64/app"
           target/release/slime build "$work/app.slime" --target native --target-triple aarch64-unknown-linux-gnu --release --emit-llvm --out "$work/arm64"
-          file "$work/arm64/app" | grep -q "ARM aarch64"
-          ! grep -q "llvm\.x86\." "$work/arm64/app.ll"
+          file "$work/arm64/app" | grep "ARM aarch64"
+          if grep -F 'llvm.x86.' "$work/arm64/app.ll"; then
+            echo "Unexpected x86 intrinsic in AArch64 IR" >&2
+            exit 1
+          else
+            # Only grep status 1 means no match. Propagate read errors.
+            test "$?" -eq 1
+          fi
           grep -q "llvm\.fptosi\.sat\." "$work/arm64/app.ll"
           target/release/slime build "$work/app.slime" --target native --target-triple x86_64-pc-windows-gnu --release --out "$work/win"
-          file "$work/win/app.exe" | grep -q "PE32+"
+          file "$work/win/app.exe" | grep "PE32+"
       - name: Record job result
         if: always()
         env:
@@ -1755,7 +1756,7 @@ jobs:
         run: |
           cargo fetch --locked
           cargo build --locked -p slime-cli
-          node tools/ci_result.mjs run --job p05-rustdoc --label p05-rustdoc-tests -- bash -euo pipefail -c '
+          node tools/ci_result.mjs run --job p05-rustdoc --label p05-rustdoc-tests -- bash -euo pipefail -s <<'P05_TESTS'
             log="$RUNNER_TEMP/p05-rustdoc.log"
             cargo test --locked -p slime-interop \
               --test p05_closure2_traits_async \
@@ -1779,7 +1780,7 @@ jobs:
               echo "ERROR: p05-rustdoc failed to exercise locked serde facade crate" >&2
               exit 1
             fi
-          '
+          P05_TESTS
       - name: Record job result
         if: always()
         env:

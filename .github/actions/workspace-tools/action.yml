@@ -1,0 +1,33 @@
+name: Workspace test tools
+description: Install codec dependencies, the Z3 prover and Go for generated cgo packages.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+      with:
+        go-version: '1.25.5'
+        cache: false
+    - name: Install Python codec test dependencies and proof solver
+      shell: bash
+      run: |
+        python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
+        python -m pip install --quiet --require-hashes --only-binary=:all: -r "$GITHUB_ACTION_PATH/z3.lock"
+    - name: Expose the solver on all runners
+      shell: python
+      run: |
+        import os
+        import sys
+        from pathlib import Path
+
+        # The wheel ships the executable under data/bin, even on Windows.
+        directory = Path(sys.prefix) / "bin"
+        solver = directory / ("z3.exe" if os.name == "nt" else "z3")
+        if not solver.is_file():
+            sys.exit(f"Missing solver: {solver}")
+        with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as paths:
+            print(directory, file=paths)
+    - name: Check proof and interoperability tools
+      shell: bash
+      run: |
+        z3 --version
+        go version
