@@ -1,0 +1,8 @@
+[package]
+name = "q08_slime_svc"
+version = "0.1.0"
+edition = "2026"
+
+[[bin]]
+name = "q08_slime_svc"
+path = "src/main.slime"

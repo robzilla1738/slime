@@ -1,0 +1,1 @@
+Package { name: "q08_blood_svc", entry: "q08_blood_svc.main" }
