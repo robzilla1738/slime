@@ -1,4 +1,4 @@
-# Slime Specification — 04 · Capabilities, `.slimerun`, Verification, and Worlds (compiler 0.0.8)
+# Slime Specification — 04 · Capabilities, `.slimerun`, Verification, and Worlds (compiler 0.0.10)
 
 Slime keeps side effects explicit through statically specialized capabilities (`uses` / `with`), separates real OS execution (`slime run`) from zero-syscall test sandboxing (`slime test`), records 3-tier **`.slimerun` (`SLMRUN01`)** flight traces for CoW time-travel debugging and differential **`slime prove`**, and ships seeded `forall`, `std.verify`, `std.sim`, and opt-in `@world` with **zero bytes** linked into default `--release` builds.
 

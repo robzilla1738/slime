@@ -265,19 +265,22 @@ impl SlimeDb {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..workers)
                     .map(|_| {
-                        scope.spawn(|| {
-                            let mut chunk = Vec::new();
-                            loop {
-                                let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let Some(&idx) = indices_ref.get(slot) else {
-                                    break;
-                                };
-                                let task = &tasks_ref[idx];
-                                let fid = task.fresh_fid.expect("fresh fid");
-                                chunk.push((idx, build_fresh(task, fid)));
-                            }
-                            chunk
-                        })
+                        std::thread::Builder::new()
+                            .stack_size(16 * 1024 * 1024)
+                            .spawn_scoped(scope, || {
+                                let mut chunk = Vec::new();
+                                loop {
+                                    let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let Some(&idx) = indices_ref.get(slot) else {
+                                        break;
+                                    };
+                                    let task = &tasks_ref[idx];
+                                    let fid = task.fresh_fid.expect("fresh fid");
+                                    chunk.push((idx, build_fresh(task, fid)));
+                                }
+                                chunk
+                            })
+                            .expect("spawn parallel package check worker")
                     })
                     .collect();
                 for h in handles {
@@ -443,17 +446,20 @@ impl SlimeDb {
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = (0..n)
                         .map(|_| {
-                            scope.spawn(|| {
-                                let mut chunk = Vec::new();
-                                loop {
-                                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    let Some(mdir) = batch.get(idx) else {
-                                        break;
-                                    };
-                                    chunk.push((idx, resolve_package_graph(mdir, target)));
-                                }
-                                chunk
-                            })
+                            std::thread::Builder::new()
+                                .stack_size(16 * 1024 * 1024)
+                                .spawn_scoped(scope, || {
+                                    let mut chunk = Vec::new();
+                                    loop {
+                                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        let Some(mdir) = batch.get(idx) else {
+                                            break;
+                                        };
+                                        chunk.push((idx, resolve_package_graph(mdir, target)));
+                                    }
+                                    chunk
+                                })
+                                .expect("spawn parallel package graph worker")
                         })
                         .collect();
                     for h in handles {

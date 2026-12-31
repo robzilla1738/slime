@@ -122,7 +122,7 @@ pub(crate) fn fix_path_checked(
     if expect_sha256.is_some() && files.len() != 1 {
         return Err("`--expect-sha256` requires a single target file".to_owned());
     }
-    let mut pkg_db: Option<(SlimeDb, std::collections::HashSet<PathBuf>)> = None;
+    let mut pkg_db: Option<(SlimeDb, std::collections::HashSet<PathBuf>, Option<PathBuf>)> = None;
     if let Some(pkg_dir) = crate::commands::resolve_package_dir(raw) {
         let mut db = SlimeDb::new();
         match db.load_package(&pkg_dir, slime_pkg::TargetKind::Native) {
@@ -147,7 +147,7 @@ pub(crate) fn fix_path_checked(
                             .collect()
                     })
                     .unwrap_or_default();
-                pkg_db = Some((db, entry_set));
+                pkg_db = Some((db, entry_set, pkg_canon));
             }
             Err(diags) => {
                 let msg = diags
@@ -179,17 +179,58 @@ pub(crate) fn fix_path_checked(
         // would silently replace expressions with literal text, whereas the
         // `Console` effect rewriter is idempotent and always runs for `--edition 0.5`.
         let source_edition = slime_pkg::Manifest::source_edition(file)?;
+        if edition == Some(Edition::V04) && source_edition == Edition::V05 {
+            if let Some(reason) = v05_to_v04_ambiguity_reason(&source) {
+                return Err(format!(
+                    "refusing ambiguous edition downgrade from `0.5` to `0.4` for `{label}`: {reason}"
+                ));
+            }
+        }
         let migrate_braces = edition == Some(Edition::V05) && source_edition != Edition::V05;
+        if migrate_braces && v04_has_double_brace_literal(&source) {
+            eprintln!(
+                "warning: `{label}` contains literal `{{{{`/`}}}}` under edition 0.4; left unchanged for idempotency (in edition 0.5 they decode to single braces — review `--plan` and verify tests/recordings before bumping `slime.toml`)"
+            );
+        }
         let file_canon = file.canonicalize().unwrap_or_else(|_| file.clone());
         let report = match pkg_db.as_mut() {
-            Some((db, entry_set)) if entry_set.contains(&file_canon) => {
-                let rep = fix_with_checker(&label, &source, edition, migrate_braces, |src| {
-                    check_pkg_file(db, file, &label, src)
+            Some((db, entry_set, _)) if entry_set.contains(&file_canon) => {
+                let rep = fix_with_checker(&label, &source, edition, migrate_braces, true, |src| {
+                    let (sm, mut diags) = check_pkg_file(db, file, &label, src);
+                    if migrate_braces {
+                        let fid = slime_diagnostics::FileId(0);
+                        let parsed_v05 = slime_syntax::parse_with_edition(fid, src, Edition::V05);
+                        if parsed_v05.diagnostics.has_errors() {
+                            diags.extend(
+                                parsed_v05
+                                    .diagnostics
+                                    .as_slice()
+                                    .iter()
+                                    .filter(|d| d.severity == Severity::Error)
+                                    .cloned(),
+                            );
+                        }
+                    }
+                    (sm, diags)
                 });
                 // Restore file overlay state matching disk when `--plan` leaves it unchanged.
                 let db_src = if plan { &source } else { &rep.rewritten };
                 let _ = db.update_overlay(file, db_src);
                 rep
+            }
+            Some((_, _, Some(pkg_canon)))
+                if file_canon.starts_with(pkg_canon.as_path()) && edition.is_some() =>
+            {
+                // Package submodule: standalone type checking misses sibling declarations in
+                // the package entry file. Verify edition migration edits at the parse level
+                // and skip standalone Phase 2 autofixes that lack full package context.
+                let target_ed = edition.unwrap_or(Edition::V05);
+                fix_with_checker(&label, &source, edition, migrate_braces, false, |src| {
+                    let mut sm = SourceMap::new();
+                    let fid = sm.add_file(&label, src);
+                    let parsed = slime_syntax::parse_with_edition(fid, src, target_ed);
+                    (sm, parsed.diagnostics.into_vec())
+                })
             }
             _ => fix_source_with_braces(&label, &source, edition, migrate_braces),
         };
@@ -219,17 +260,38 @@ fn check_pkg_file(
     slime_hir::register_std_sources(&mut sources);
     let rep = db.update_overlay(path, source);
     let mut diags = db.diagnostics(rep.file);
-    diags.extend(db.cross_pkg_diagnostics_for_file(rep.file));
-    if let Some(hir) = db.hir(rep.file) {
-        let mut import_diags = Vec::new();
-        slime_hir::check_unresolved_imports(hir, &mut import_diags);
-        if !import_diags.is_empty() {
-            synthesize_suggestions(&mut import_diags, &sources, &FixContext::default());
-            diags.extend(import_diags);
+    let mut used_linked = false;
+    if diags.iter().any(Diagnostic::is_error) {
+        if let Some(le) = db.linked_entry(rep.file) {
+            diags = le.diagnostics;
+            used_linked = true;
+        } else {
+            diags.extend(db.cross_pkg_diagnostics_for_file(rep.file));
         }
+    } else {
+        diags.extend(db.cross_pkg_diagnostics_for_file(rep.file));
     }
-    append_mir_diagnostics(db, rep.file, fid, label, &sources, &mut diags);
+    if !used_linked {
+        if let Some(hir) = db.hir(rep.file) {
+            let mut import_diags = Vec::new();
+            slime_hir::check_unresolved_imports(hir, &mut import_diags);
+            if !import_diags.is_empty() {
+                synthesize_suggestions(&mut import_diags, &sources, &FixContext::default());
+                diags.extend(import_diags);
+            }
+        }
+        append_mir_diagnostics(db, rep.file, fid, label, &sources, &mut diags);
+    }
     for d in &mut diags {
+        let foreign_primary = used_linked
+            && d.primary_span()
+                .is_some_and(|sp| !sp.file.is_dummy() && sp.file != rep.file);
+        if foreign_primary {
+            d.suggestions.clear();
+        } else {
+            d.suggestions
+                .retain(|s| s.span.file.is_dummy() || s.span.file == rep.file);
+        }
         for l in &mut d.labels {
             if l.span.file.is_dummy() || l.span.file == rep.file {
                 l.span.file = fid;
@@ -283,16 +345,62 @@ fn append_mir_diagnostics(
     }
 }
 
+fn v05_to_v04_ambiguity_reason(source: &str) -> Option<&'static str> {
+    let lexed = slime_syntax::lex_with_edition(slime_diagnostics::FileId(0), source, Edition::V05);
+    let mut saw_escaped = false;
+    for tok in &lexed.tokens {
+        if let slime_syntax::token::TokenKind::String(s) = &tok.kind {
+            let bytes = s.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'{' if bytes.get(i + 1) == Some(&b'{') => {
+                        saw_escaped = true;
+                        i += 2;
+                    }
+                    b'}' if bytes.get(i + 1) == Some(&b'}') => {
+                        saw_escaped = true;
+                        i += 2;
+                    }
+                    b'{' | b'}' => {
+                        return Some("string interpolation `{...}` would silently become literal text in edition 0.4");
+                    }
+                    _ => i += 1,
+                }
+            }
+        }
+    }
+    saw_escaped.then_some("escaped braces `{{`/`}}` would silently double in literal output in edition 0.4")
+}
+
+fn v04_has_double_brace_literal(source: &str) -> bool {
+    let lexed = slime_syntax::lex_with_edition(slime_diagnostics::FileId(0), source, Edition::V04);
+    lexed.tokens.iter().any(|tok| {
+        matches!(
+            &tok.kind,
+            slime_syntax::token::TokenKind::String(s) if s.contains("{{") || s.contains("}}")
+        )
+    })
+}
+
 /// Checks a single source file through frontend + HIR import check + MIR verification.
 pub(crate) fn check_source_full(file_name: &str, source: &str) -> (SourceMap, Vec<Diagnostic>) {
+    let edition = match slime_pkg::Manifest::source_edition(Path::new(file_name)) {
+        Ok(edition) => edition,
+        Err(e) => return (SourceMap::new(), vec![Diagnostic::error(e).with_code("E0201")]),
+    };
+    check_source_full_with_edition(file_name, source, edition)
+}
+
+fn check_source_full_with_edition(
+    file_name: &str,
+    source: &str,
+    edition: Edition,
+) -> (SourceMap, Vec<Diagnostic>) {
     let mut sources = SourceMap::new();
     let fid = sources.add_file(file_name, source);
     slime_hir::register_std_sources(&mut sources);
     let mut db = SlimeDb::new();
-    let edition = match slime_pkg::Manifest::source_edition(Path::new(file_name)) {
-        Ok(edition) => edition,
-        Err(e) => return (sources, vec![Diagnostic::error(e).with_code("E0201")]),
-    };
     let rep = db.set_file_with_edition(file_name, source, slime_pkg::TargetKind::Native, edition);
     // `db.diagnostics` already synthesizes suggestions using the full semantic FixContext.
     let mut diags = db.diagnostics(rep.file);
@@ -324,8 +432,11 @@ fn fix_source_with_braces(
     edition: Option<Edition>,
     migrate_braces: bool,
 ) -> FixFileReport {
-    fix_with_checker(file_name, source, edition, migrate_braces, |src| {
-        check_source_full(file_name, src)
+    let check_edition = edition
+        .or_else(|| slime_pkg::Manifest::source_edition(Path::new(file_name)).ok())
+        .unwrap_or(Edition::V05);
+    fix_with_checker(file_name, source, edition, migrate_braces, true, |src| {
+        check_source_full_with_edition(file_name, src, check_edition)
     })
 }
 
@@ -334,6 +445,7 @@ fn fix_with_checker(
     source: &str,
     edition: Option<Edition>,
     migrate_braces: bool,
+    run_phase2: bool,
     mut check_fn: impl FnMut(&str) -> (SourceMap, Vec<Diagnostic>),
 ) -> FixFileReport {
     let (_sm0, initial_diags) = check_fn(source);
@@ -397,7 +509,7 @@ fn fix_with_checker(
 
     // 2. Iterative verified `Safe` diagnostic fixes: retain only edits that strictly reduce errors.
     for _ in 0..MAX_FIX_ROUNDS {
-        if current_errors == 0 {
+        if !run_phase2 || current_errors == 0 {
             break;
         }
         let safe_edits: Vec<Suggestion> = current_diags

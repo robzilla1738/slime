@@ -506,7 +506,7 @@ pub fn diagnostic_rule(code: Option<ErrorCode>) -> &'static str {
         c if c.starts_with("E04") => "ownership/check",
         "E0501" => "contract/refinement",
         "E0590" | "E_RELEASE_DEV_CAP" => "contract/release-capability",
-        c if c.starts_with("E05") || c.starts_with("E_GPU") => "contract/gpu-budget",
+        c if c.starts_with("E05") || (c.starts_with('E') && c.split('_').nth(1) == Some("GPU")) => "contract/gpu-budget",
         "E_ALLOC_IN_NO_ALLOC" | "E_INDIRECT_IN_NO_ALLOC" => "contract/no-alloc",
         "E_LINEAR_UNCONSUMED" => "ownership/linear-unconsumed",
         "E_MOVE_OUT_OF_BORROW" => "ownership/move-out-of-borrow",

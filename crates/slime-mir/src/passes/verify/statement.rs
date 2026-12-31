@@ -489,7 +489,7 @@ pub(crate) fn verify_stmt(
             dst,
             span,
         } => {
-            if !func.needs.contains(cap) {
+            if !caller_satisfies_cap(func, cap) {
                 diags.push(err(
                     "E_MISSING_CAPABILITY",
                     format!(
@@ -592,7 +592,7 @@ pub(crate) fn verify_table_callback(
         diags.push(err("E_BAD_FUNC_ID", format!("{} callback {:?} does not exist", op_name, callback)));
         return;
     };
-    if !cb.needs.is_subset_of(&func.needs) {
+    if !caller_satisfies_caps(&cb.needs, func) {
         diags.push(err(
             "E_MISSING_CAPABILITY",
             format!(

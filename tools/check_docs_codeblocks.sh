@@ -6,6 +6,7 @@
 #   ```slime                       -> must pass `slime check --json`
 #   ```slime,check                 -> must pass `slime check --json`
 #   ```slime,run                   -> must pass `slime check --json` AND `slime test`/`slime run`
+#   ```slime,pkg                   -> multi-file package (`// === file: <rel> ===` sections) verified via `slime check` + `slime test`
 #   ```slime,compile_fail(CODE)    -> must fail `slime check --json` with CODE (comma-separated allowed)
 #   ```slime,ignore                -> allowed ONLY in docs/spec/*.md for syntax grammar fragments
 set -euo pipefail
@@ -39,6 +40,8 @@ slime_bin = sys.argv[2]
 
 files = [os.path.join(root, "skills/slime/SKILL.md")]
 files.extend(sorted(glob.glob(os.path.join(root, "docs/spec/*.md"))))
+files.extend(sorted(glob.glob(os.path.join(root, "docs/spec/reference/*.md"))))
+files.extend(sorted(glob.glob(os.path.join(root, "docs/spec/generated/*.md"))))
 files.extend(sorted(glob.glob(os.path.join(root, "docs/book/*.md"))))
 
 # All code blocks in skills/slime/SKILL.md and docs/spec/*.md are verified directly;
@@ -48,7 +51,7 @@ LEGACY_SPEC_FIRST_LINE_COUNTS = {}
 
 FENCE_RE = re.compile(r"^[ \t]*```(slime[^\n]*)\n(.*?)^[ \t]*```[ \t]*$", re.M | re.S)
 
-counts = {"check": 0, "run": 0, "compile_fail": 0, "ignore": 0, "legacy_fragment": 0}
+counts = {"check": 0, "run": 0, "pkg": 0, "compile_fail": 0, "ignore": 0, "legacy_fragment": 0}
 failures = []
 legacy_seen = {}
 
@@ -59,6 +62,8 @@ def parse_info(info: str):
         return ("check", [])
     if info == "slime,run":
         return ("run", [])
+    if info == "slime,pkg":
+        return ("pkg", [])
     if info == "slime,ignore":
         return ("ignore", [])
     m = re.fullmatch(r"slime,compile_fail\(([A-Z0-9_,]+)\)", info)
@@ -117,6 +122,35 @@ with tempfile.TemporaryDirectory(prefix="slime-docblocks-") as tmp:
                     failures.append(f"{label}: `slime,ignore` is forbidden in {rel}")
                     continue
                 counts["ignore"] += 1
+                continue
+
+            if mode == "pkg":
+                pkg_dir = os.path.join(tmp, f"pkg_{block_idx}")
+                os.makedirs(pkg_dir, exist_ok=True)
+                parts = re.split(r"^//\s*===\s*file:\s*([^\n=]+?)\s*===\s*$", code, flags=re.M)
+                if len(parts) < 3 or parts[0].strip():
+                    failures.append(f"{label}: `slime,pkg` block must start with `// === file: <relative-path> ===`")
+                    continue
+                for pi in range(1, len(parts), 2):
+                    rel_f = os.path.normpath(parts[pi].strip())
+                    if os.path.isabs(rel_f) or rel_f.startswith(".."):
+                        failures.append(f"{label}: invalid relative file path `{parts[pi].strip()}`")
+                        rel_f = None
+                        break
+                    full_f = os.path.join(pkg_dir, rel_f)
+                    os.makedirs(os.path.dirname(full_f), exist_ok=True)
+                    with open(full_f, "w", encoding="utf-8") as fh:
+                        fh.write(parts[pi + 1].lstrip("\n"))
+                if rel_f is None:
+                    continue
+                check_res = run_slime(["check", pkg_dir, "--json"])
+                if check_res.returncode != 0:
+                    failures.append(
+                        f"{label}: package `slime check` failed (exit {check_res.returncode})\n"
+                        f"  stdout: {check_res.stdout.strip()}\n  stderr: {check_res.stderr.strip()}"
+                    )
+                    continue
+                counts["pkg"] += 1
                 continue
 
             src_path = os.path.join(tmp, f"block_{block_idx}.slime")
@@ -204,7 +238,7 @@ if failures:
 
 print(
     f"OK: verified {sum(counts.values())} slime code blocks "
-    f"(check={counts['check']}, run={counts['run']}, compile_fail={counts['compile_fail']}, "
+    f"(check={counts['check']}, run={counts['run']}, pkg={counts['pkg']}, compile_fail={counts['compile_fail']}, "
     f"ignore={counts['ignore']}, legacy_spec_fragments={counts['legacy_fragment']})"
 )
 PY

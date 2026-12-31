@@ -1,4 +1,4 @@
-# Slime Specification — 03 · CPU and GPU Shaders (compiler 0.0.6)
+# Slime Specification — 03 · CPU and GPU Shaders (compiler 0.0.10)
 
 Slime keeps GPU compute explicit and hardware-sympathetic while making CPU/GPU data hazards impossible in safe code. Pure, `@no_alloc` functions compile through **Naga 24** to **WGSL** (WebGPU), **SPIR-V 1.3** (Vulkan), **MSL 2.1** (Metal), and **HLSL SM 6.0** (Direct3D 12), sharing `@copy` structs, math helpers, and `table<T>`/`columns<T>` layouts with CPU code.
 
