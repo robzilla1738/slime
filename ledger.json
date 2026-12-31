@@ -631,19 +631,7 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {
-  "Y03": {
-   "agent": "codex-root",
-   "branch": "v0.1.0/work/Y03-give-application-authors-a-shared-ui-cor",
-   "since": "2026-12-31T19:10:15Z",
-   "until": "2027-01-01T07:10:15Z",
-   "writes": [
-    "apps/ledger_ui",
-    "bench/ui_kit",
-    "packages/ui_kit"
-   ]
-  }
- },
+ "active": {},
  "held": {},
  "provisional": {
   "B05": {
