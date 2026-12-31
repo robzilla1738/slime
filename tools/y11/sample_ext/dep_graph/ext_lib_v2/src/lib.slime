@@ -1,0 +1,11 @@
+//! Version 2 additive API: preserves `score_v1` unchanged alongside `score_v2`.
+
+/// Kept compatible for v1 consumers during migration.
+pub fn score_v1(x: i32) -> i32 {
+    x * 2 + 1
+}
+
+/// New v2 weighted scoring entry point.
+pub fn score_v2(x: i32, weight: i32) -> i32 {
+    x * weight + 1
+}
