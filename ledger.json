@@ -638,6 +638,23 @@
    "since": "2026-12-31T00:03:30Z",
    "until": "2026-12-31T12:03:30Z"
   },
+  "L12": {
+   "agent": "l12-builder",
+   "branch": "v0.1.0/work/L12-freeze-the-language-users-actually-learn",
+   "since": "2026-12-31T00:20:41Z",
+   "until": "2026-12-31T12:20:41Z",
+   "writes": [
+    "crates/slime-cli/src/fix.rs",
+    "crates/slime-cli/tests/l12_edition_migration.rs",
+    "docs/spec",
+    "docs/v0.1.0/evidence/orders/L12",
+    "skills/slime/SKILL.md",
+    "tools/check_docs_codeblocks.sh",
+    "tools/ci.sh",
+    "tools/spec_facts.py",
+    "tools/tests/test_spec_facts.py"
+   ]
+  },
   "X04": {
    "agent": "x04-builder",
    "branch": "v0.1.0/work/X04-use-the-same-core-on-phones",
