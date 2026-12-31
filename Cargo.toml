@@ -29,6 +29,7 @@ members = [
     "crates/slime-fuzz",
     "crates/slime-migrate",
     "crates/slime-live",
+    "crates/slime-bind-registers",
     "tools/test-allocator",
 ]
 
