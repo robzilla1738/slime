@@ -254,7 +254,7 @@ fn cmd_check_with_mode(args: &CheckArgs) -> Result<i32, String> {
             abi_exports,
         };
         let mut sources = SourceMap::new();
-        return match slime_pkg::compile_package_with_target_and_features(
+        return match slime_pkg::check_package_with_target_and_features(
             &pkg_dir,
             &opts,
             condition_target_id,

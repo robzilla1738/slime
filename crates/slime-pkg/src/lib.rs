@@ -48,7 +48,7 @@ pub use vendor::{create_offline_mirror, vendor_package};
 
 pub use compile::linked::{check_linked_entry, check_linked_entry_with_mir, LinkedEntry};
 pub use compile::buffer::{check_buffer, BufferSession, BufferReport, BufferOutline};
-pub use compile::{compile_package_tracking_calls, compile_package_with_features, compile_package_with_sources, compile_package_with_target_and_features, compile_package, compile_workspace, mangle_sym, AbiExports, CompiledPackage, CompilePkgOptions, EntryContract, EntryFacts};
+pub use compile::{check_package_with_target_and_features, compile_package_tracking_calls, compile_package_with_features, compile_package_with_sources, compile_package_with_target_and_features, compile_package, compile_workspace, mangle_sym, AbiExports, CompiledPackage, CompilePkgOptions, EntryContract, EntryFacts};
 pub use features::{
     build_target_context, check_feature_monotonicity, declared_feature_names,
     evaluate_all_feature_pairs, is_valid_feature_name, lookup_target_profile,
