@@ -1423,7 +1423,7 @@ mod tests {
         for group in 0..4 {
             assert!(ir.contains(&format!("%sparse_raw{group} = sext <16 x i1>")));
             if group != 0 {
-                assert!(ir.contains(&format!("add nuw i64 %sparse_base, {}", group * 16)));
+                assert!(ir.contains(&format!("%sparse_pred_idx{group} = add i64 %sparse_base, {}", group * 16)));
             }
         }
         for sub in ir.lines().filter(|s| s.contains(" = fsub ")) {

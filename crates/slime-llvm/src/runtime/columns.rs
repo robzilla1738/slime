@@ -1444,6 +1444,8 @@ mod tests {
         for phase in ["i32 0, i32 2, i32 4, i32 6", "i32 1, i32 3, i32 5, i32 7"] {
             assert_eq!(ir.matches(phase).count(), columns.len());
         }
-        assert!(ir.contains("%alt_next = add nuw nsw i64 %alt_i, 4"));
+        // The vector cursor is absent from the scalar lowering. It must
+        // carry neither a signed nor an unsigned overflow assumption.
+        assert!(ir.contains("%alt_next = add i64 %alt_i, 4"));
     }
 }
