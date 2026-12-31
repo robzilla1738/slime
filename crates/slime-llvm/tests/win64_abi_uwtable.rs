@@ -327,6 +327,7 @@ fn build_abi_module() -> Module {
         elem_ty: Type::Vec3,
         map_leaf: map_id,
         merge: merge_id,
+        disjoint_writes: None,
     });
     let pfb = pf.add_block();
     pf.entry_block = pfb;

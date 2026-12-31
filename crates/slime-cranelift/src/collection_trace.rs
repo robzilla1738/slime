@@ -47,6 +47,14 @@ impl CollectionTrace {
         }
     }
 
+    pub(crate) fn take_owner(&mut self, handle: CollectionHandle) -> Option<CollectionId> {
+        self.owners.remove(&handle)
+    }
+
+    pub(crate) fn insert_owner(&mut self, handle: CollectionHandle, id: CollectionId) {
+        self.owners.insert(handle, id);
+    }
+
     pub(crate) fn release(&mut self, handle: CollectionHandle) {
         let Ok(mut log) = self.log.lock() else { return };
         match self.owners.remove(&handle) {

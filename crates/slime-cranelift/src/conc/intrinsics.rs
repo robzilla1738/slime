@@ -354,7 +354,7 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             emit_stub_check_status(self.fb, jst);
         }
 
-        MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge } => {
+        MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge, .. } => {
             let sz = type_size_abi(self.mir_module, elem_ty)?;
             let threads = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
             let len = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 8);

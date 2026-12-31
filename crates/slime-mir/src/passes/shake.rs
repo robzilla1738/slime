@@ -237,8 +237,11 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                             visit_op(&Operand::FuncRef(*c));
                         }
                     }
-                    MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge } => {
+                    MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge, disjoint_writes } => {
                         mark_type(module, elem_ty, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs, &mut live_slice_elems);
+                        if let Some(meta) = disjoint_writes {
+                            mark_type(module, &Type::Struct(meta.env_struct), &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs, &mut live_slice_elems);
+                        }
                         visit_op(&Operand::FuncRef(*map_leaf));
                         visit_op(&Operand::FuncRef(*merge));
                     }
@@ -977,10 +980,18 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                     discard: discard.map(|c| func_map[&c]),
                     on_cancel: on_cancel.map(|c| func_map[&c]),
                 },
-                MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge } => MirIntrinsic::ParForReduce {
+                MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge, disjoint_writes } => MirIntrinsic::ParForReduce {
                     elem_ty: remap_ty(elem_ty),
                     map_leaf: func_map[map_leaf],
                     merge: func_map[merge],
+                    disjoint_writes: disjoint_writes.as_ref().map(|meta| {
+                        Box::new(crate::ir::ParWriteMeta {
+                            env_struct: struct_map[&meta.env_struct],
+                            write_fields: meta.write_fields.clone(),
+                            index_base: meta.index_base,
+                            binder_signed_i32: meta.binder_signed_i32,
+                        })
+                    }),
                 },
                 MirIntrinsic::ExternCall { extern_id, args } => MirIntrinsic::ExternCall {
                     extern_id: extern_map[extern_id],

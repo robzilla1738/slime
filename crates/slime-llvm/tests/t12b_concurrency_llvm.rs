@@ -209,7 +209,7 @@ fn build_t12b_module() -> Module {
         f.block_mut(bb).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp() });
         m.add_function(f)
     };
-    let pf_red = add_intr(&mut m, "pf_red", vec![("threads", Type::U64), ("len", Type::U64), ("leaf", Type::U64), ("id", Type::F64), ("ctx", Type::U64)], Type::F64, MirIntrinsic::ParForReduce { elem_ty: Type::F64, map_leaf: pf_leaf, merge: pf_merge });
+    let pf_red = add_intr(&mut m, "pf_red", vec![("threads", Type::U64), ("len", Type::U64), ("leaf", Type::U64), ("id", Type::F64), ("ctx", Type::U64)], Type::F64, MirIntrinsic::ParForReduce { elem_ty: Type::F64, map_leaf: pf_leaf, merge: pf_merge, disjoint_writes: None });
 
     // Exported ParForReduce driver for 1..16 thread sweep.
     let run_pf = {

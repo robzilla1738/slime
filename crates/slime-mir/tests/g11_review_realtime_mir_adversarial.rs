@@ -251,7 +251,7 @@ fn blind_transitive_planted_blocking_alloc_foreign_and_drop_catalog() {
     let merge = m2.add_function(Function::new("merge", Type::U64, sp(3)));
     finish_ret(&mut m2, merge);
     let mut pf = Function::new("par_for", Type::U64, sp(4));
-    pf.intrinsic = Some(MirIntrinsic::ParForReduce { elem_ty: Type::U64, map_leaf: leaf, merge });
+    pf.intrinsic = Some(MirIntrinsic::ParForReduce { elem_ty: Type::U64, map_leaf: leaf, merge, disjoint_writes: None });
     let pf_id = m2.add_function(pf);
     wire_call(&mut m2, rt2, pf_id, sp(5));
     assert!(check_real_time_roots(&m2, &[rt2]).is_err(), "ParForReduce must fail even with pure leaf/merge");

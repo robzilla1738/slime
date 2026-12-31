@@ -183,7 +183,7 @@ fn verify_scope(trap_child: bool) {
         f.block_mut(bb).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp() });
         m.add_function(f)
     };
-    let pf_red = add_intr(&mut m, "pf_red", vec![("t", Type::U64), ("n", Type::U64), ("l", Type::U64), ("id", Type::F64), ("c", Type::U64)], Type::F64, MirIntrinsic::ParForReduce { elem_ty: Type::F64, map_leaf: pf_leaf, merge: pf_merge });
+    let pf_red = add_intr(&mut m, "pf_red", vec![("t", Type::U64), ("n", Type::U64), ("l", Type::U64), ("id", Type::F64), ("c", Type::U64)], Type::F64, MirIntrinsic::ParForReduce { elem_ty: Type::F64, map_leaf: pf_leaf, merge: pf_merge, disjoint_writes: None });
 
     let run_pf = {
         let mut f = Function::new("run_pf", Type::F64, sp());
