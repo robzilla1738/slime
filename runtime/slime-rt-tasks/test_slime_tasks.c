@@ -4,6 +4,9 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 #include "slime_tasks.h"
 
 #include <assert.h>
@@ -761,6 +764,23 @@ static void test_par_for_pool_reuse_nested_and_concurrent(void) {
     };
     for (int i = 0; i < 4; i++) assert(pthread_create(&th[i], NULL, pf_conc_thread, &args[i]) == 0);
     for (int i = 0; i < 4; i++) assert(pthread_join(th[i], NULL) == 0);
+#ifndef _WIN32
+    /* Child after fork() must bypass dead parent pool threads and exit cleanly. */
+    fflush(stdout);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        alarm(5);
+        uint64_t child_out = 0;
+        if (!slime_par_for_reduce(4, 1024, 32, sizeof(uint64_t), &child_out, &id, sum_u64_leaf, sum_u64_merge, NULL)
+            || child_out != exp_1024) {
+            _exit(2);
+        }
+        exit(0); /* intentionally exercises atexit(pf_pool_shutdown) in child */
+    }
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+#endif
     printf("[c11] par_for_reduce persistent pool reuse/nested/concurrent: PASS\n");
 }
 

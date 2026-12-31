@@ -5622,9 +5622,13 @@ static BOOL CALLBACK pf_pool_init_win(PINIT_ONCE o, PVOID p, PVOID *c) {
     return TRUE;
 }
 static void pf_pool_ensure(void) { InitOnceExecuteOnce(&g_pf_once, pf_pool_init_win, NULL, NULL); }
+static bool pf_pool_forked(void) { return false; }
 #else
 static pthread_once_t g_pf_once = PTHREAD_ONCE_INIT;
+static pid_t g_pf_pid;
+static bool pf_pool_forked(void) { return g_pf_pid != getpid(); }
 static void pf_pool_shutdown(void) {
+    if (pf_pool_forked()) return;
     st_mutex_lock(&g_pf_pool.mu);
     if (g_pf_pool.busy) { st_mutex_unlock(&g_pf_pool.mu); return; }
     g_pf_pool.stop = true;
@@ -5641,6 +5645,7 @@ static void pf_pool_init_posix(void) {
     st_mutex_init(&g_pf_pool.mu);
     st_cond_init(&g_pf_pool.work_cv);
     st_cond_init(&g_pf_pool.done_cv);
+    g_pf_pid = getpid();
     (void)atexit(pf_pool_shutdown);
 }
 static void pf_pool_ensure(void) { (void)pthread_once(&g_pf_once, pf_pool_init_posix); }
@@ -5650,9 +5655,8 @@ static bool pf_run_spawned(st_pf_ctx_t *ctx, size_t spawn) {
     st_thread_t *ts = (st_thread_t *)calloc(spawn, sizeof(st_thread_t));
     if (!ts) return false;
     size_t started = 0;
-    for (size_t i = 0; i < spawn; i++) {
+    for (size_t i = 0; i < spawn; i++)
         if (st_thread_start(&ts[started], pf_worker, ctx)) started++;
-    }
     (void)pf_worker(ctx);
     for (size_t i = 0; i < started; i++) st_thread_join(ts[i]);
     free(ts);
@@ -5661,6 +5665,7 @@ static bool pf_run_spawned(st_pf_ctx_t *ctx, size_t spawn) {
 
 static bool pf_run_parallel(st_pf_ctx_t *ctx, size_t spawn) {
     pf_pool_ensure();
+    if (pf_pool_forked()) { (void)pf_worker(ctx); return true; }
     st_mutex_lock(&g_pf_pool.mu);
     if (g_pf_pool.busy || g_pf_pool.stop) {
         st_mutex_unlock(&g_pf_pool.mu);
