@@ -15,8 +15,14 @@ use super::traits::{STD_CLONE, STD_DEBUG, STD_DEFAULT, STD_PARTIAL_EQ, STD_SIZED
 use super::*;
 
 const STD_INTO_ITERATOR: &[&[&str]] = &[
+    &["core", "iter", "traits", "collect", "IntoIterator"],
     &["core", "iter", "IntoIterator"],
+    &["std", "iter", "traits", "collect", "IntoIterator"],
     &["std", "iter", "IntoIterator"],
+];
+const STD_ALLOCATOR: &[&[&str]] = &[
+    &["core", "alloc", "Allocator"],
+    &["std", "alloc", "Allocator"],
 ];
 const STD_BUILD_HASHER: &[&[&str]] = &[
     &["core", "hash", "BuildHasher"],
@@ -165,6 +171,30 @@ fn collect_param_bounds(generics: Option<&Json>, pname: &str) -> Option<Vec<Json
 
 fn is_build_hasher_bound(doc: &CrateDoc, tid: &str) -> bool {
     is_std_item(doc, tid, STD_BUILD_HASHER)
+}
+
+fn is_allocator_bound(doc: &CrateDoc, tid: &str) -> bool {
+    if is_std_item(doc, tid, STD_ALLOCATOR) {
+        return true;
+    }
+    let Some(entry) = doc.paths.as_ref().and_then(|pm| pm.get(tid)) else {
+        return false;
+    };
+    let is_ext_alloc = entry
+        .get("crate_id")
+        .and_then(Json::as_u64)
+        .and_then(|cid| doc.external_crates.get(&cid.to_string()))
+        .is_some_and(|n| n == "allocator_api2");
+    if !is_ext_alloc {
+        return false;
+    }
+    entry
+        .get("path")
+        .and_then(Json::as_array)
+        .is_some_and(|segs| {
+            let names: Vec<&str> = segs.iter().filter_map(Json::as_str).collect();
+            names == ["allocator_api2", "alloc", "Allocator"]
+        })
 }
 
 fn is_equivalent_trait(doc: &CrateDoc, tr: &Json) -> bool {
@@ -321,7 +351,9 @@ fn map_set_bound_ok(doc: &CrateDoc, b: &Json, allow_default_bounds: bool) -> boo
         return true;
     }
     if allow_default_bounds {
-        return is_build_hasher_bound(doc, &tid) || is_marker_bound(doc, &tid);
+        return is_build_hasher_bound(doc, &tid)
+            || is_allocator_bound(doc, &tid)
+            || is_marker_bound(doc, &tid);
     }
     false
 }
