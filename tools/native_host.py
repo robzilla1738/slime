@@ -48,11 +48,15 @@ def compiler_identity(driver, args, source, root):
     # -pipe keeps the GCC dry-run free of random assembler filenames.
     # Hash the actual frontend and assembler too (Apple c++ can be a shim).
     plan = subprocess.check_output([driver, "-###", *args, "-o", "consumer.o"], cwd=root, stderr=subprocess.STDOUT)
-    commands = [shlex.split(line) for line in plan.decode().splitlines() if line.startswith(" ")]
+    # Modern LLVM Clang prints a standalone " (in-process)" marker line before
+    # the real -cc1 invocation when -fintegrated-cc1 is active.
+    commands = [
+        cmd
+        for line in plan.decode().splitlines()
+        if line.startswith(" ") and (cmd := shlex.split(line)) and cmd != ["(in-process)"]
+    ]
     tools = {driver}
     for command in commands:
-        if not command:
-            continue
         tool = command[0]
         if tool == "as":
             tool = subprocess.check_output([driver, "-print-prog-name=as"], text=True).strip()
