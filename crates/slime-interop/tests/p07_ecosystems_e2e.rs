@@ -211,6 +211,13 @@ fn build_shared_module(dir: &Path, module: &ExportModule) -> PathBuf {
     lib
 }
 
+fn prepend_path(cmd: &mut Command, key: &str, dir: &Path) {
+    let current = env::var_os(key);
+    let paths = std::iter::once(dir.to_owned())
+        .chain(current.iter().flat_map(env::split_paths));
+    cmd.env(key, env::join_paths(paths).expect("join search paths"));
+}
+
 fn run_cmd(cmd: &mut Command, label: &str) -> String {
     let out = cmd.output().unwrap_or_else(|e| panic!("{label} spawn failed: {e}"));
     assert!(
@@ -1883,15 +1890,21 @@ inline void free_bump(int &val) noexcept { val += 7; }
 
 #[test]
 fn p07_direct_call_cost_parity_probe() {
-    // Measures direct C chained crc32 vs a REAL Slime-compiled native `extern "c"` chained crc32 call (-lz),
-    // timed in-process with CLOCK_MONOTONIC (zero subprocess spawn noise).
-    let slime_bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/slime");
+    // Both loops time the same zlib call using the platform monotonic clock.
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let slime_bin = workspace.join(format!("target/release/slime{}", env::consts::EXE_SUFFIX));
     let dir = CleanDir::new("cost");
     let iters: u64 = 10_000_000;
-    let clk_monotonic: i32 = if cfg!(target_os = "macos") { 6 } else { 1 };
+    // zlib's uLong is 32 bits on Win64 and pointer-sized on Unix.
+    let crc_word = if cfg!(windows) { "u32" } else { "usize" };
+    let link = if cfg!(target_env = "msvc") { "zlib" } else { "z" };
+    let zlib = env::var_os("SLIME_ZLIB_DIR").map(PathBuf::from);
     let c_src = format!(
         r#"
 #define _POSIX_C_SOURCE 199309L
+#if defined(_WIN32) && defined(_MSC_VER)
+#include "slime_win32.h"
+#endif
 #include <stdio.h>
 #include <stdint.h>
 #include <time.h>
@@ -1915,12 +1928,23 @@ int main(void) {{
 "#
     );
     fs::write(dir.0.join("bench.c"), c_src).expect("p07 test");
-    let bin = dir.0.join("bench");
+    let bin = dir.0.join(format!("bench{}", env::consts::EXE_SUFFIX));
+    let mut cc = Command::new("clang");
+    cc.args(["-std=c11", "-O2", "-Wall", "-Wextra"]);
+    if cfg!(target_env = "msvc") {
+        cc.arg("-fms-runtime-lib=static")
+            .arg("-I").arg(workspace.join("runtime/win32-compat"));
+    }
+    if let Some(root) = &zlib {
+        assert!(root.join("include/zlib.h").is_file(), "missing zlib.h in {root:?}");
+        if cfg!(target_env = "msvc") {
+            assert!(root.join("lib/zlib.lib").is_file(), "missing zlib.lib in {root:?}");
+        }
+        cc.arg("-I").arg(root.join("include")).arg("-L").arg(root.join("lib"));
+    }
     run_cmd(
-        Command::new("clang")
-            .args(["-std=c11", "-O2", "-Wall", "-Wextra"])
-            .arg(dir.0.join("bench.c"))
-            .arg("-lz")
+        cc.arg(dir.0.join("bench.c"))
+            .arg(format!("-l{link}"))
             .arg("-o")
             .arg(&bin),
         "compile direct C cost bench",
@@ -1945,29 +1969,25 @@ int main(void) {{
         fs::create_dir_all(&pkg).expect("mkdir slime_crc");
         fs::write(
             pkg.join("slime.toml"),
-            "[package]\nname = \"slime_crc\"\nversion = \"0.1.0\"\nedition = \"0.5\"\ntrusted = true\nlinks = [\"z\"]\n",
+            format!("[package]\nname = \"slime_crc\"\nversion = \"0.1.0\"\nedition = \"0.5\"\ntrusted = true\nlinks = [\"{link}\"]\n"),
         )
         .expect("write slime_crc slime.toml");
         let slime_src = format!(
             r#"extern "c" {{
-    pub fn crc32(crc: usize, buf: Ptr<u8>, len: u32) -> usize
-    pub fn clock_gettime(clk_id: i32, tp: MutPtr<i64>) -> i32
+    pub fn crc32(crc: {crc_word}, buf: Ptr<u8>, len: u32) -> {crc_word}
 }}
 
-pub fn main() -> i32 {{
+pub fn main() -> i32 uses {{ Clock }} {{
     let data = "slime-p07-direct-call-cost-parity-benchmark-payload-1234567890!"
     let bytes: [u8] = data.as_bytes()
-    let mut ts0: [i64; 2] = [0i64, 0i64]
-    let mut ts1: [i64; 2] = [0i64, 0i64]
-    let _r0: i32 = clock_gettime({clk_monotonic}i32, mut ts0)
+    let start = Clock.now_ns()
     let mut i: i32 = 0i32
-    let mut sink: usize = 0usize
+    let mut sink: {crc_word} = 0{crc_word}
     while i < {iters}i32 {{
         sink = crc32(sink, bytes, 63u32)
         i = i + 1i32
     }}
-    let _r1: i32 = clock_gettime({clk_monotonic}i32, mut ts1)
-    let ns: i64 = (ts1[0usize] - ts0[0usize]) * 1000000000i64 + (ts1[1usize] - ts0[1usize])
+    let ns = Clock.now_ns() - start
     println("SLIME_ELAPSED_NS={{ns}} SLIME_SINK={{sink}}")
     0
 }}
@@ -1975,9 +1995,13 @@ pub fn main() -> i32 {{
         );
         fs::write(pkg.join("lib.slime"), slime_src).expect("write slime_crc lib.slime");
         let out_dir = dir.0.join("slime_crc_out");
+        let mut build = Command::new(&slime_bin);
+        if let Some(root) = &zlib {
+            let key = if cfg!(target_env = "msvc") { "LIB" } else { "LIBRARY_PATH" };
+            prepend_path(&mut build, key, &root.join("lib"));
+        }
         run_cmd(
-            Command::new(&slime_bin)
-                .args(["build", "--release", "--out"])
+            build.args(["build", "--release", "--out"])
                 .arg(&out_dir)
                 .arg(&pkg),
             "slime build --release extern c crc32",
@@ -1986,8 +2010,9 @@ pub fn main() -> i32 {{
         let s_out = run_cmd(&mut Command::new(&slime_exe), "run slime_crc_bin");
         let elapsed_ns = parse_val(&s_out, "SLIME_ELAPSED_NS=");
         let slime_ns = elapsed_ns / iters as f64;
-        let expected_tag = format!("SLIME_SINK={c_sink}");
-        assert!(s_out.contains(&expected_tag), "mismatch: expected {expected_tag}, got {s_out}");
+        assert!(elapsed_ns > 0.0 && direct_ns > 0.0, "monotonic clock failed");
+        let tag = format!("SLIME_SINK={c_sink}");
+        assert!(s_out.split_whitespace().any(|field| field == tag), "expected {tag}, got {s_out}");
         eprintln!(
             "P07 zlib crc32 call-cost parity (real Slime extern \"c\", in-process {iters}x): DIRECT_NS={direct_ns:.2} SLIME_EXTERN_C_NS={slime_ns:.2} RATIO={:.3} SINK={c_sink}",
             slime_ns / direct_ns
