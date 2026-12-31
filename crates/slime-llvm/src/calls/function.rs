@@ -38,6 +38,8 @@ pub(crate) fn emit_function(
     depth_plan: &slime_mir::CallDepthPlan,
     frame_bytes: u64,
     track_stack: bool,
+    pgo_gen: Option<&profile::instrument::PgoGenPlan>,
+    pgo_use: Option<&profile::apply::PgoApply>,
 ) -> Result<(), CodegenError> {
     let ret_lty = llvm_type(m, &f.ret_ty);
     let ret_hdr = match sroa_enum_rets.get(&f.id) {
@@ -110,23 +112,36 @@ pub(crate) fn emit_function(
         Some(info) => info.begin_function(f)?,
         None => String::new(),
     };
-    let inline_attr = if force_inline {
-        " alwaysinline"
-    } else if f.name.starts_with("__slime.float_fmt.") {
-        // One shared formatter body; keep it out of caller loops and call sites.
-        " noinline"
-    } else if !is_exported
+    let default_small = !is_exported
         && debug.is_none()
         && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3)
-        && is_small_inline_hint(f)
-    {
-        " inlinehint"
+        && is_small_inline_hint(f);
+    let (inline_attr, section_attr, prof_attr) = if force_inline {
+        (" alwaysinline", "", String::new())
+    } else if f.name.starts_with("__slime.float_fmt.") {
+        // One shared formatter body; keep it out of caller loops and call sites.
+        (" noinline", "", String::new())
+    } else if let Some(pgo) = pgo_use {
+        let ia = pgo.inline_attr(f, is_exported, debug.is_some(), default_small);
+        let sa = if options.target == Target::Native && worker.is_none() {
+            pgo.section_attr(&f.name, &options.native_triple)
+        } else {
+            ""
+        };
+        let pa = if worker.is_none() {
+            pgo.entry_prof_attr(&f.name)
+        } else {
+            String::new()
+        };
+        (ia, sa, pa)
+    } else if default_small {
+        (" inlinehint", "", String::new())
     } else {
-        ""
+        ("", "", String::new())
     };
     let _ = writeln!(
         out,
-        "define {}{} @{}({}) nounwind{inline_attr} #{attr_group}{annotation} {{",
+        "define {}{} @{}({}) nounwind{inline_attr} #{attr_group}{section_attr}{annotation}{prof_attr} {{",
         linkage,
         ret_hdr,
         name,
@@ -174,7 +189,13 @@ pub(crate) fn emit_function(
     em.worker = cleanup.as_ref();
     em.fault_inject = fault_inject;
     em.record_files = record_files;
-    let loop_plans = if worker.is_none() && debug.is_none() && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3) {
+    em.pgo_gen = if worker.is_none() { pgo_gen } else { None };
+    em.pgo_use = if worker.is_none() { pgo_use } else { None };
+    let loop_plans = if worker.is_none()
+        && debug.is_none()
+        && em.pgo_gen.is_none()
+        && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3)
+    {
         em.slice_dom.loop_plans.clone()
     } else {
         Vec::new()
@@ -266,6 +287,10 @@ pub(crate) fn emit_function(
         em.saved_depth = saved;
         em.tracked_stack_bytes = tracked;
     }
+    if let Some(pg) = em.pgo_gen {
+        let param_tys: Vec<Type> = f.param_locals().iter().map(|l| l.ty.clone()).collect();
+        pg.emit_fn_entry(&mut em.out, f.id.0, &param_tys);
+    }
     let _ = writeln!(em.out, "  br label %bb{}", f.entry_block.0);
 
     let mut outlined_plans = Vec::with_capacity(loop_plans.len());
@@ -283,6 +308,9 @@ pub(crate) fn emit_function(
         }
         em.cur_block = Some(block.id.0);
         let _ = writeln!(em.out, "bb{}:", block.id.0);
+        if let Some(pg) = em.pgo_gen {
+            pg.emit_block_entry(&mut em.out, f.id.0, block.id.0);
+        }
         for (si, stmt) in block.stmts.iter().enumerate() {
             em.cur_stmt = si;
             em.cur_span = stmt.span();

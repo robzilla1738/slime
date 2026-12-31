@@ -117,6 +117,8 @@ pub struct CodegenOptions {
     /// When `Some(print_ok)` on `Target::Native` and `main` returns `Result<T, E>`,
     /// emits `@__slime_result_main() -> i32` using post-shake enum/struct IDs.
     pub result_main: Option<bool>,
+    /// Profile-guided optimization mode (`Off`, `Generate`, or `Use(ProfileData)`).
+    pub pgo: profile::PgoMode,
 }
 
 /// Canonical default LLVM triple for the current host platform.
@@ -147,6 +149,7 @@ impl Default for CodegenOptions {
             profile: BuildProfile::Dev,
             app_adapter: None,
             result_main: None,
+            pgo: profile::PgoMode::Off,
         }
     }
 }
@@ -377,6 +380,8 @@ pub(crate) struct FnEmitter<'a> {
     outline_ctx: Option<OutlineCtx>,
     pub(crate) fault_inject: bool,
     record_files: Option<&'a slime_diagnostics::SourceMap>,
+    pub(crate) pgo_gen: Option<&'a profile::instrument::PgoGenPlan>,
+    pub(crate) pgo_use: Option<&'a profile::apply::PgoApply>,
 }
 
 struct OutlineCtx {

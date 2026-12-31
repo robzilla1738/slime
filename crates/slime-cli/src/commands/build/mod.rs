@@ -13,6 +13,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
                    [--target-cpu generic|x86-64-v3|apple-m1|native] [--target-triple TRIPLE]
                    [--simd128|--no-simd128 (web|web-worklet)] [--simd128 (native|c|windows-x86_64-msvc with --emit-compute)]
                    [--host-allocator (web)] [--record-runtime] [--fault-inject] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
+                   [--pgo-generate|--pgo-use PATH (native)]
                    [--emit-llvm] [--emit-shaders [--emit-glsl-es]] [--emit-compute] [--bundle-html] [--budget-bytes N]
                    [--spirv-y-up|--spirv-y-down] [--spirv-combined-samplers]
                    [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]
@@ -43,6 +44,8 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--record-runtime"##], value: None, help: r##"Link flight recording runtime"## },
         OptionSpec { flags: &[r##"--record"##], value: None, help: r##"Alias for --record-runtime"## },
         OptionSpec { flags: &[r##"--fault-inject"##], value: None, help: r##"Link fault injection barriers"## },
+        OptionSpec { flags: &[r##"--pgo-generate"##], value: None, help: r##"Instrument native build to write $SLIME_PGO_OUT"## },
+        OptionSpec { flags: &[r##"--pgo-use"##], value: Some(r##"PATH"##), help: r##"Tune release with a .pgo, .slimerun, or .slimering file"## },
         OptionSpec { flags: &[r##"--locked"##], value: None, help: r##"Enforce slime.lock verification"## },
         OptionSpec { flags: &[r##"--offline"##], value: None, help: r##"Forbid non-local fetches"## },
         OptionSpec { flags: &[r##"--emit-iface"##], value: None, help: r##"Emit .slime.iface.json interfaces"## },
@@ -447,7 +450,8 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
     let _ = &mut mir;
 
     let default_triple = CodegenOptions::default().native_triple;
-    let units = (req.target == BuildTarget::Native && !req.lib && !req.window && req.codegen_units != Some(1))
+    let pgo_active = req.pgo_generate || req.pgo_use.is_some();
+    let units = (req.target == BuildTarget::Native && !req.lib && !req.window && !pgo_active && req.codegen_units != Some(1))
         .then(|| crate::native_reuse::Units::new(&req, &mir, default_triple.contains("windows")));
     let mut reuse_slot = None;
     let mut reused = false;
@@ -469,6 +473,39 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
     let effective_triple = match req.target {
         BuildTarget::WindowsX86_64Msvc => "x86_64-pc-windows-msvc",
         _ => req.target_triple.unwrap_or(default_opts.native_triple.as_str()),
+    };
+    let (pgo_mode, pgo_sha256) = if req.pgo_generate {
+        (slime_llvm::profile::PgoMode::Generate, None)
+    } else if let Some(pgo_path) = req.pgo_use {
+        let raw = fs::read(pgo_path)
+            .map_err(|e| format!("failed to read PGO profile `{pgo_path}`: {e}"))?;
+        let prof_bytes = if raw.starts_with(slime_replay::SLMRNG01_MAGIC) {
+            let rec = slime_replay::recover_ring(&raw)
+                .map_err(|e| format!("failed to recover SLMRNG01 ring `{pgo_path}`: {e}"))?;
+            if !rec.complete || rec.corrupt_tail_bytes > 0 {
+                return Err(format!(
+                    "incomplete or corrupted SLMRNG01 ring `{pgo_path}` (complete={}, corrupt_tail_bytes={}); refusing PGO profile",
+                    rec.complete, rec.corrupt_tail_bytes
+                ).into());
+            }
+            rec.to_request_archive()
+                .encode()
+                .map_err(|e| format!("failed to encode recovered ring `{pgo_path}`: {e}"))?
+        } else {
+            raw
+        };
+        let prof = slime_llvm::profile::parse_profile_or_recording(
+            &prof_bytes,
+            effective_triple,
+            env!("CARGO_PKG_VERSION"),
+        )
+        .map_err(|e| format!("invalid PGO profile `{pgo_path}`: {e}"))?;
+        slime_llvm::profile::validate_profile_for_target(&prof, effective_triple)
+            .map_err(|e| format!("incompatible PGO profile `{pgo_path}`: {e}"))?;
+        let sha = prof.identity().sha256;
+        (slime_llvm::profile::PgoMode::Use(prof), Some(sha))
+    } else {
+        (slime_llvm::profile::PgoMode::Off, None)
     };
     let is_cross_target = slime_llvm::driver::is_cross_triple(effective_triple);
     let mut resolved_cpu_info: Option<slime_llvm::ResolvedCpu> = None;
@@ -1159,6 +1196,7 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 export_aliases,
                 app_adapter,
                 result_main: build_is_result_main.then_some(false),
+                pgo: pgo_mode.clone(),
                 ..CodegenOptions::default()
             };
             let emitted = emit_build(&opts)?;
@@ -1540,11 +1578,18 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
             .collect::<Vec<_>>()
             .join(",");
         let record_json = if req.record { ",\"record\":true" } else { "" };
+        let pgo_json = if req.pgo_generate {
+            ",\"pgo_mode\":\"generate\"".to_owned()
+        } else if let Some(ref sha) = pgo_sha256 {
+            format!(r#","pgo_mode":"use","pgo_sha256":"{sha}""#)
+        } else {
+            String::new()
+        };
         let header_json = c_header_sha256.map_or_else(String::new, |digest| {
             format!(r#","c_header_sha256":"{digest}""#)
         });
         println!(
-            "{{\"ok\":{all_passed},\"profile\":\"{}\",\"optimization\":\"{}\",\"target_cpu\":\"{}\",\"resolved_cpu\":\"{}\",\"target_features\":[{feat_json}],\"simd128\":{},\"host_allocator\":{}{record_json}{reuse_json}{header_json},\"artifacts\":[{arts}],\"raw_bytes\":{},\"debug_bytes\":{debug_bytes},\"specializations\":{specializations},\"size\":{size_json}}}",
+            "{{\"ok\":{all_passed},\"profile\":\"{}\",\"optimization\":\"{}\",\"target_cpu\":\"{}\",\"resolved_cpu\":\"{}\",\"target_features\":[{feat_json}],\"simd128\":{},\"host_allocator\":{}{record_json}{pgo_json}{reuse_json}{header_json},\"artifacts\":[{arts}],\"raw_bytes\":{},\"debug_bytes\":{debug_bytes},\"specializations\":{specializations},\"size\":{size_json}}}",
             profile_name,
             opt.as_flag(),
             json_escape(&cpu_info.requested),
@@ -1579,6 +1624,8 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
     let mut dev = false;
     let mut record = false;
     let mut fault_inject = false;
+    let mut pgo_generate = false;
+    let mut pgo_use: Option<String> = None;
     let mut opt = None;
     let mut codegen_units: Option<Option<usize>> = None;
     let mut target_cpu = None;
@@ -1631,6 +1678,8 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
             "--release" => release = true,
             "--record" | "--record-runtime" => record = true,
             "--fault-inject" => fault_inject = true,
+            "--pgo-generate" => pgo_generate = true,
+            "--pgo-use" => pgo_use = Some(next_arg(args, &mut i, "--pgo-use")?),
             "--codegen-units" => {
                 let raw = next_arg(args, &mut i, "--codegen-units")?;
                 codegen_units = Some(match raw.as_str() {
@@ -1779,6 +1828,18 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
     if fault_inject && target != BuildTarget::Native {
         return Err("--fault-inject requires --target native".into());
     }
+    if pgo_generate && pgo_use.is_some() {
+        return Err("--pgo-generate and --pgo-use are mutually exclusive".into());
+    }
+    if (pgo_generate || pgo_use.is_some()) && target != BuildTarget::Native {
+        return Err("--pgo-generate/--pgo-use require --target native".into());
+    }
+    if pgo_use.is_some() && !release {
+        return Err("--pgo-use requires --release".into());
+    }
+    if (pgo_generate || pgo_use.is_some()) && (lib || window) {
+        return Err("--pgo-generate/--pgo-use require a native executable without --lib/--window".into());
+    }
     if reuse && !(matches!(target, BuildTarget::C | BuildTarget::Rust | BuildTarget::Web | BuildTarget::WebWorklet) || (target == BuildTarget::Native && (lib || codegen_units != Some(1)))) {
         return Err("build --reuse requires --target web, web-worklet, c, rust or native --lib or --codegen-units > 1".into());
     }
@@ -1796,6 +1857,8 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
         release,
         record,
         fault_inject,
+        pgo_generate,
+        pgo_use,
         debug,
         no_strip,
         locked,
@@ -1832,6 +1895,8 @@ struct BuildArgs {
     release: bool,
     record: bool,
     fault_inject: bool,
+    pgo_generate: bool,
+    pgo_use: Option<String>,
     debug: bool,
     no_strip: bool,
     locked: bool,
@@ -1860,7 +1925,7 @@ pub(crate) fn run(raw: &[String]) -> Result<i32, CliError> {
     }
     cmd_build(BuildRequest {
         file: &a.file, target: a.target, lib: a.lib, window: a.window, release: a.release,
-        record: a.record, fault_inject: a.fault_inject, opt: a.opt, codegen_units: a.codegen_units,
+        record: a.record, fault_inject: a.fault_inject, pgo_generate: a.pgo_generate, pgo_use: a.pgo_use.as_deref(), opt: a.opt, codegen_units: a.codegen_units,
         target_cpu: a.target_cpu, target_triple: a.target_triple.as_deref(), simd128: a.simd128,
         host_allocator: a.host_allocator, debug: a.debug, no_strip: a.no_strip, locked: a.locked,
         offline: a.offline, emit_iface: a.emit_iface, reuse: a.reuse, out: a.out.as_deref(),

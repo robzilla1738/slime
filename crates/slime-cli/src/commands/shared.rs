@@ -59,6 +59,10 @@ pub struct BuildRequest<'a> {
     pub record: bool,
     /// Opt-in fault-injection barrier linking for `--target native` (`0 B` linked when omitted).
     pub fault_inject: bool,
+    /// Instrument native build with race-free PGO counters writing `$SLIME_PGO_OUT`.
+    pub pgo_generate: bool,
+    /// Apply a verified `.pgo`, `.slimerun`, or `.slimering` profile (`--release --target native`).
+    pub pgo_use: Option<&'a str>,
     pub opt: Option<OptLevel>,
     pub codegen_units: Option<usize>,
     pub target_cpu: slime_llvm::TargetCpu,

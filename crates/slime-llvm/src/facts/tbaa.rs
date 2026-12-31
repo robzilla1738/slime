@@ -229,6 +229,16 @@ impl Tbaa {
             .map_or_else(String::new, |(sc, na)| format!(", !alias.scope !{sc}, !noalias !{na}"))
     }
 
+    pub(crate) fn alloc_raw_node(&mut self, text: String, debug: Option<&mut DebugInfo<'_>>) -> usize {
+        if let Some(info) = debug {
+            info.add_raw_node(text)
+        } else {
+            let id = self.nodes.len();
+            self.nodes.push(text);
+            id
+        }
+    }
+
     pub(crate) fn finish(&self, out: &mut String) {
         for (id, node) in self.nodes.iter().enumerate() {
             let _ = writeln!(out, "!{id} = {node}");

@@ -1,6 +1,14 @@
 use super::*;
 
+pub(crate) mod apply;
+pub(crate) mod instrument;
+pub mod pgo;
+pub mod recording;
 pub(crate) mod record_sites;
+pub(crate) mod specialize;
+
+pub use pgo::{merge_profiles, validate_profile_for_target, FnTemp, PgoMode};
+pub use recording::{parse_profile_or_recording, summarize_slmrun02};
 
 // Recording is selected at native link time, after the caller has obtained
 // the ordinary IR. Substitute only our own complete allocator definition.

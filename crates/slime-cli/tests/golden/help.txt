@@ -74,6 +74,7 @@ Commands:
                    [--target-cpu generic|x86-64-v3|apple-m1|native] [--target-triple TRIPLE]
                    [--simd128|--no-simd128 (web|web-worklet)] [--simd128 (native|c|windows-x86_64-msvc with --emit-compute)]
                    [--host-allocator (web)] [--record-runtime] [--fault-inject] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
+                   [--pgo-generate|--pgo-use PATH (native)]
                    [--emit-llvm] [--emit-shaders [--emit-glsl-es]] [--emit-compute] [--bundle-html] [--budget-bytes N]
                    [--spirv-y-up|--spirv-y-down] [--spirv-combined-samplers]
                    [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]

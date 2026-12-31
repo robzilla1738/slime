@@ -87,28 +87,82 @@ pub(crate) fn emit_module_inner(
     } else {
         module
     };
-    let m: &Module = if sources.is_none()
+    let pgo_profile_opt = match &options.pgo {
+        profile::PgoMode::Use(p) if options.target == Target::Native => {
+            profile::validate_profile_for_target(p, &options.native_triple)
+                .map_err(CodegenError::new)?;
+            Some(p)
+        }
+        _ => None,
+    };
+    let mut guard_hints: Vec<profile::specialize::GuardHint> = Vec::new();
+    let m: &Module = if (sources.is_none()
         && options.trap_mode != TrapMode::TrapSite
-        && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3 | OptLevel::Oz)
+        && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3 | OptLevel::Oz))
+        || pgo_profile_opt.is_some()
     {
         m_owned = m_base.clone();
-        let proved_cfg = slime_mir::passes::proved_opt::ProvedOptConfig {
-            // Dev builds keep MIR shape/trap/nsw counts aligned with `-O0`
-            // (preserving `b03_llvm_slices`); Release builds run the full
-            // fixed-point inliner, proved bounds/overflow pass, and loop versioning.
-            enable_inline: options.profile == BuildProfile::Release
-                && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3),
-            enable_bounds_hoist: options.profile == BuildProfile::Release
-                && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3),
-            enable_loop_versioning: options.profile == BuildProfile::Release
-                && options.opt_level == OptLevel::O3,
-            enable_private_layout: options.app_adapter.is_none()
-                && batches.is_empty()
-                && options.wasm_exports.is_empty()
-                && options.export_aliases.is_empty(),
-            ..slime_mir::passes::proved_opt::ProvedOptConfig::default()
-        };
-        let _ = slime_mir::passes::proved_opt::run_proved_passes(&mut m_owned, &proved_cfg);
+        if sources.is_none()
+            && options.trap_mode != TrapMode::TrapSite
+            && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3 | OptLevel::Oz)
+        {
+            let proved_cfg = slime_mir::passes::proved_opt::ProvedOptConfig {
+                // Dev builds keep MIR shape/trap/nsw counts aligned with `-O0`
+                // (preserving `b03_llvm_slices`); Release builds run the full
+                // fixed-point inliner, proved bounds/overflow pass, and loop versioning.
+                enable_inline: options.profile == BuildProfile::Release
+                    && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3),
+                enable_bounds_hoist: options.profile == BuildProfile::Release
+                    && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3),
+                enable_loop_versioning: options.profile == BuildProfile::Release
+                    && options.opt_level == OptLevel::O3,
+                enable_private_layout: options.app_adapter.is_none()
+                    && batches.is_empty()
+                    && options.wasm_exports.is_empty()
+                    && options.export_aliases.is_empty(),
+                ..slime_mir::passes::proved_opt::ProvedOptConfig::default()
+            };
+            let _ = slime_mir::passes::proved_opt::run_proved_passes(&mut m_owned, &proved_cfg);
+        }
+        if let Some(prof) = pgo_profile_opt {
+            let mut protected: std::collections::BTreeSet<slime_mir::FuncId> = options
+                .wasm_exports
+                .iter()
+                .chain(batches.iter().map(|b| &b.function))
+                .chain(options.export_aliases.iter().map(|(name, _)| name))
+                .filter_map(|name| m_owned.func_by_name(name).map(|f| f.id))
+                .collect();
+            if let Some(ref adapter) = options.app_adapter {
+                for mir_name in adapter.required_mir_fns() {
+                    if let Some(f) = m_owned.func_by_name(mir_name) {
+                        protected.insert(f.id);
+                    }
+                }
+            }
+            let (_, hints) =
+                profile::specialize::specialize_hot_values(&mut m_owned, prof, &protected);
+            guard_hints = hints;
+            if options.profile == BuildProfile::Release
+                && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3)
+            {
+                let pgo_opt_mode = slime_mir::opt::OptMode::ProfileGuided(prof.clone());
+                let _ = slime_mir::opt::run_single_pass(
+                    &mut m_owned,
+                    slime_mir::opt::PassId::Inline,
+                    &pgo_opt_mode,
+                );
+                let _ = slime_mir::opt::run_single_pass(
+                    &mut m_owned,
+                    slime_mir::opt::PassId::Specialize,
+                    &pgo_opt_mode,
+                );
+                let _ = slime_mir::opt::run_single_pass(
+                    &mut m_owned,
+                    slime_mir::opt::PassId::ColdOutline,
+                    &pgo_opt_mode,
+                );
+            }
+        }
         &m_owned
     } else {
         m_base
@@ -689,7 +743,28 @@ pub(crate) fn emit_module_inner(
     };
     let (fn_attr_groups, attr_group_ir) = module_facts.assign_attr_groups(m, &base_group_body);
 
-    for (fi, func) in m.functions.iter().enumerate() {
+    let pgo_gen = (options.target == Target::Native
+        && matches!(options.pgo, profile::PgoMode::Generate))
+    .then(|| {
+        profile::instrument::PgoGenPlan::new(m, triple, env!("CARGO_PKG_VERSION"))
+    });
+    if let Some(ref pg) = pgo_gen {
+        pg.emit_ir_globals(&mut out);
+    }
+    let pgo_use = pgo_profile_opt.map(|prof| {
+        profile::apply::PgoApply::new(m, prof.clone(), &guard_hints, &mut tbaa, debug.as_mut())
+    });
+    let extra_hits: std::collections::BTreeMap<String, u64> = guard_hints
+        .iter()
+        .map(|h| (h.spec_name.clone(), h.hot_hits))
+        .collect();
+    let emit_order: Vec<usize> = match pgo_profile_opt {
+        Some(prof) => profile::pgo::sorted_fn_indices(m, prof, &extra_hits),
+        None => (0..m.functions.len()).collect(),
+    };
+
+    for fi in emit_order {
+        let func = &m.functions[fi];
         if func.is_pub || func.name == "main" || m.entry_points.contains(&func.id) {
             exported.push(func.name.clone());
         }
@@ -726,6 +801,8 @@ pub(crate) fn emit_module_inner(
                 &depth_plan,
                 func_frame_bytes[fi],
                 func_track_stack[fi],
+                pgo_gen.as_ref(),
+                pgo_use.as_ref(),
             )?;
         }
         if let Some(start) = start {
