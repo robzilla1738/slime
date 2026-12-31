@@ -660,11 +660,13 @@ fn main() {
 "#;
     fs::write(crate_dir.join("src/main.rs"), rs_main).expect("write main.rs");
 
-    // Verify narrowing cast `300_u32 as u8` is explicitly flagged `M_LOSSY_CAST`.
+    // Wave 3: concrete int->int `300_u32 as u8` lowers to exact `.wrapping_to_u8()` matching Rust `as`.
     let lossy = translate_source("pub fn f() -> u8 { 300_u32 as u8 }\n", "src/lossy.rs", &MigrateOptions::default()).expect("translate lossy");
     assert!(
-        lossy.diagnostics.iter().any(|d| d.code == "M_LOSSY_CAST"),
-        "expected M_LOSSY_CAST on `300_u32 as u8`: {:?}",
+        lossy.slime_source.contains("300u32.wrapping_to_u8()")
+            && !lossy.diagnostics.iter().any(|d| d.code == "M_LOSSY_CAST"),
+        "expected exact wrapping_to_u8 on `300_u32 as u8`: {} {:?}",
+        lossy.slime_source,
         lossy.diagnostics
     );
 

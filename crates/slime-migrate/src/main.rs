@@ -200,6 +200,17 @@ fn cmd_batch(args: &[String]) -> Result<(), String> {
 
     let total_prod: usize = reports.iter().map(|r| r.prod_fns_total).sum();
     let clean_prod: usize = reports.iter().map(|r| r.prod_fns_clean).sum();
+    let trusted_only_dirty: usize = reports.iter().map(|r| r.trusted_only_dirty_prod).sum();
+    let mut diag_counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut dirty_prod_by_diag = std::collections::BTreeMap::<String, usize>::new();
+    for r in &reports {
+        for (k, v) in &r.diag_counts {
+            *diag_counts.entry(k.clone()).or_insert(0) += v;
+        }
+        for (k, v) in &r.dirty_prod_by_diag {
+            *dirty_prod_by_diag.entry(k.clone()).or_insert(0) += v;
+        }
+    }
     let check_ok = reports
         .iter()
         .filter(|r| r.slime_check.as_ref().is_some_and(|s| s.check_ok))
@@ -210,8 +221,34 @@ fn cmd_batch(args: &[String]) -> Result<(), String> {
         (clean_prod as f64 / total_prod as f64) * 100.0
     };
     if as_json {
+        let mut diag_json = String::from("{");
+        for (idx, (k, v)) in diag_counts.iter().enumerate() {
+            if idx > 0 {
+                diag_json.push(',');
+            }
+            diag_json.push(' ');
+            json::write_str(&mut diag_json, k);
+            diag_json.push_str(&format!(": {v}"));
+        }
+        if !diag_counts.is_empty() {
+            diag_json.push(' ');
+        }
+        diag_json.push('}');
+        let mut dirty_json = String::from("{");
+        for (idx, (k, v)) in dirty_prod_by_diag.iter().enumerate() {
+            if idx > 0 {
+                dirty_json.push(',');
+            }
+            dirty_json.push(' ');
+            json::write_str(&mut dirty_json, k);
+            dirty_json.push_str(&format!(": {v}"));
+        }
+        if !dirty_prod_by_diag.is_empty() {
+            dirty_json.push(' ');
+        }
+        dirty_json.push('}');
         println!(
-            "{{\n  \"crates\": {},\n  \"prod_fns_total\": {total_prod},\n  \"prod_fns_clean\": {clean_prod},\n  \"clean_prod_pct\": {pct:.2},\n  \"slime_check_ok\": {check_ok},\n  \"items\": [",
+            "{{\n  \"crates\": {},\n  \"prod_fns_total\": {total_prod},\n  \"prod_fns_clean\": {clean_prod},\n  \"trusted_only_dirty_prod\": {trusted_only_dirty},\n  \"clean_prod_pct\": {pct:.2},\n  \"slime_check_ok\": {check_ok},\n  \"diag_counts\": {diag_json},\n  \"dirty_prod_by_diag\": {dirty_json},\n  \"items\": [",
             reports.len()
         );
         for (idx, r) in reports.iter().enumerate() {
@@ -221,7 +258,7 @@ fn cmd_batch(args: &[String]) -> Result<(), String> {
         println!("  ]\n}}");
     } else {
         println!(
-            "TOTAL: {} crates, prod_clean={clean_prod}/{total_prod} ({pct:.2}%), slime_check_ok={check_ok}/{}",
+            "TOTAL: {} crates, prod_clean={clean_prod}/{total_prod} ({pct:.2}%), trusted_only_dirty={trusted_only_dirty}, slime_check_ok={check_ok}/{}",
             reports.len(),
             reports.len()
         );
