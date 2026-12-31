@@ -75,7 +75,7 @@ static struct {
     pthread_t workers[63];
     size_t count, slots, running;
     st_pf_ctx_t *job;
-    pid_t pid;
+    _Atomic pid_t pid;
     bool stopped;
 } pf = { .lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER,
          .done = PTHREAD_COND_INITIALIZER };
@@ -103,7 +103,7 @@ static void *pf_worker(void *unused) {
 /* Retire idle helpers before fork so child cleanup sees no stale threads.
  * A fork inside a leaf must never wait for its own reduction to finish. */
 static void pf_drain(void) {
-    if (pf.pid != getpid()) return;
+    if (atomic_load_explicit(&pf.pid, memory_order_acquire) != getpid()) return;
     st_mutex_lock(&pf.lock);
     if (pf.job || pf.stopped) {
         st_mutex_unlock(&pf.lock);
@@ -121,14 +121,14 @@ static void pf_drain(void) {
 
 static void pf_init(void) {
     if (atexit(pf_drain) == 0 && pthread_atfork(pf_drain, NULL, NULL) == 0)
-        pf.pid = getpid();
+        atomic_store_explicit(&pf.pid, getpid(), memory_order_release);
 }
 
 static void pf_parallel(st_pf_ctx_t *ctx, size_t helpers) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, pf_init);
     /* A forked child cannot acquire a mutex held by a vanished parent thread. */
-    if (pf.pid != getpid()) {
+    if (atomic_load_explicit(&pf.pid, memory_order_acquire) != getpid()) {
         pf_map(ctx);
         return;
     }
