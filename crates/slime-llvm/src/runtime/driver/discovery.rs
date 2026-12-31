@@ -136,7 +136,11 @@ pub(super) fn ensure_net_ffi_staticlib(staging: &Path) -> Result<PathBuf, Codege
     let root = source_net_ffi_root(&exe, Path::new(env!("CARGO_MANIFEST_DIR"))).ok_or_else(|| {
         CodegenError::new("Slime HTTP source library is missing from this checkout")
     })?;
-    let target = root.join("target");
+    let target = match std::env::var_os("SLIME_STANDALONE_TARGET_DIR") {
+        Some(dir) if Path::new(&dir).is_absolute() => PathBuf::from(dir).join("slime-net-ffi"),
+        Some(_) => return Err(CodegenError::new("SLIME_STANDALONE_TARGET_DIR must be absolute")),
+        None => root.join("target"),
+    };
     // Cargo may unlink its top-level archive alias even on a warm build.
     // Its own lock ends when Cargo exits, before clang opens that alias.
     // Serialize validation and snapshotting only. Concurrent linkers consume
