@@ -688,6 +688,12 @@
    "since": "2026-12-31T19:57:25Z",
    "until": "2027-01-01T07:57:25Z"
   },
+  "Y07": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/Y07-make-games-and-tools-extensible",
+   "since": "2026-12-31T20:07:50Z",
+   "until": "2027-01-01T08:07:50Z"
+  },
   "Y09": {
    "agent": "helium-y09",
    "branch": "v0.1.0/work/Y09-make-a-large-codebase-pleasant-to-change",
