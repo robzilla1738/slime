@@ -989,7 +989,12 @@ pub(super) fn build_general_reverse(
 
     if single_block_fast && options.memory_budget == super::MemoryBudget::Unlimited {
         if let Some(compact) = super::scalar::compact(&out) {
+            // Compaction emits only SSA computations and the result tuple.
+            // The saved primal values still feed their adjoints, but they
+            // no longer have separate snapshot slots. Keep stored_values
+            // as the logical count and charge only dedicated tape storage.
             out = compact;
+            tape_bytes_est = 0;
         }
     }
     let func_id = module.add_function(out);
