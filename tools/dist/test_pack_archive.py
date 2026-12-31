@@ -13,6 +13,27 @@ from compiler_path import compiler_path
 
 
 class Pack(unittest.TestCase):
+    def test_x86_calls_are_filtered_only_in_linux_kits(self):
+        pack = Path(__file__).with_name("pack_archive.py")
+        with tempfile.TemporaryDirectory() as work:
+            for platform in ["linux-x86_64", "macos-arm64"]:
+                with self.subTest(platform=platform):
+                    root = Path(work) / f"slime-test-{platform}"
+                    (root / "bin").mkdir(parents=True)
+                    calls = b"".join(b"\xe8" + (50000 - off).to_bytes(4, "little")
+                                     for off in range(0, 50000, 5))
+                    (root / "bin/slime").write_bytes(calls)
+                    archive = root.with_suffix(".tar.xz")
+                    subprocess.run([sys.executable, pack, "sdk", root, "42", archive], check=True)
+                    raw = archive.with_suffix("").read_bytes()
+                    plain = lzma.compress(raw, preset=9)
+                    if platform == "linux-x86_64":
+                        self.assertLess(archive.stat().st_size, len(plain))
+                    else:
+                        self.assertEqual(archive.read_bytes(), plain)
+                    with tarfile.open(archive, "r:xz") as tar:
+                        self.assertEqual(tar.extractfile(f"{root.name}/bin/slime").read(), calls)
+
     def test_sdk_checker_keeps_legacy_gzip_and_checks_the_declared_codec(self):
         repo = Path(__file__).resolve().parents[2]
         checker = repo / "bench/v06/w8/check-kit.py"

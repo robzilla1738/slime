@@ -3,17 +3,13 @@
 [profile.release]
 opt-level = "z"
 
-# Prioritize the interactive paths in the size-constrained offline SDK.
 # Keep the VM, numeric kernels and task scheduler at release speed.
+# The compiler pipeline inherits "z" above. Override shared "s" settings
+# only for the largest remaining support crates.
 [profile.release.package]
 slime-vm = { opt-level = 3 }
 slime-tasks = { opt-level = 3 }
 slime-math = { opt-level = 3 }
-slime-syntax = { opt-level = "s" }
-slime-check = { opt-level = "s" }
-slime-lower = { opt-level = "s" }
-slime-mir = { opt-level = "s" }
-slime-db = { opt-level = "s" }
 slime-cli = { opt-level = "z" }
 slime-debug = { opt-level = "z" }
 slime-lsp = { opt-level = "z" }

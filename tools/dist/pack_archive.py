@@ -68,8 +68,12 @@ with tarfile.open(tar_path, mode="w", format=tarfile.GNU_FORMAT) as tf:
     for p in all_entries:
         add_path(p, f"{prefix}/{p.relative_to(root).as_posix()}")
 if xz:
-    # Use standard LZMA2 on both hosts. No CPU-specific decoder is required.
-    with tar_path.open("rb") as src, lzma.open(archive_path, "wb", format=lzma.FORMAT_XZ, preset=9) as dst:
+    # The standard XZ x86 filter normalizes relative calls for compression.
+    # Select by payload, so a non-x86 host can reproduce and extract the kit.
+    filters = [{"id": lzma.FILTER_LZMA2, "preset": 9}]
+    if prefix.endswith("-linux-x86_64"):
+        filters.insert(0, {"id": lzma.FILTER_X86})
+    with tar_path.open("rb") as src, lzma.open(archive_path, "wb", format=lzma.FORMAT_XZ, filters=filters) as dst:
         shutil.copyfileobj(src, dst)
 elif args.encoder:
     subprocess.run([args.encoder, tar_path, archive_path], check=True)
