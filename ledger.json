@@ -880,6 +880,16 @@
    "open": "hardware: two simple boards for the measured worst case",
    "reviewer": "helium-spruce"
   },
+  "K03": {
+   "at": "2026-12-31T20:43:07Z",
+   "author": "helium-k01",
+   "commit": "d86e39fd39ef3acd1903789cca8977a80153209d",
+   "evidence": "docs/v0.1.0/evidence/orders/K03/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Live Linux kernel kbuild/insmod/rmmod/KASAN/lockdep/kmemleak/sparse (C=2) checks not run on macOS host (Docker daemon stopped, Linux kernel headers absent); host ASan+UBSan and TSan 100k-op 4-thread stress verified against real libkernel_core.a; linux_mod/Kbuild expects kernel_core.o built separately for target arch; polling VirtIO and RISC-V virt only (x86_64/aarch64 bare-metal not yet added). Also open: hardware: one real machine that may be wiped to boot the kernel. An emulator covers the rest",
+   "reviewer": "helium-maple",
+   "second": "helium-spruce"
+  },
   "L12": {
    "at": "2026-12-31T03:33:20Z",
    "author": "l12-builder",
@@ -1247,15 +1257,6 @@
     "crates/slime-cli/src/perf_explain.rs",
     "docs/v0.1.0/evidence/orders/G10"
    ]
-  },
-  "K03": {
-   "agent": "helium-k01",
-   "branch": "v0.1.0/work/K03-write-a-kernel-and-a-linux-module",
-   "commit": "8f78483d0bdff30a0d11d6f0d1df2f974a35dc4d",
-   "evidence": "docs/v0.1.0/evidence/orders/K03/README.md",
-   "returned": "Blind adversarial test (packages/kernel/tests/review_maple_adversarial.py on submitted 928d1665432ae2e56ce098a16636807137642fdb, 2/5 passed, 3/5 failed) caught 4 concrete bugs: (1) packages/kernel/core/src/lib.slime:242-252 sk_http_route_bytes inspects only 6 bytes (b5=='h' -> 201), so live QEMU 'GET /hack HTTP/1.1' returns 'HTTP/1.1 200 OK {\"ok\":true}'; (2) packages/kernel/os/kernel.c:551-591 ignores route==400U, so live QEMU 'BADREQ\\r\\n\\r\\n' returns 'HTTP/1.1 404 Not Found' instead of '400 Bad Request'; (3) packages/kernel/os/kernel.c:646-651 indexes g_net_rx_bufs[id] and passes len-12U from device used_ring without checking id < QSZ and len <= 2048U; (4) packages/kernel/linux_mod/slime_kmod.c:216-224 truncates 64-bit unsigned long ioctl arg to (uint32_t)arg without rejecting arg > UINT32_MAX with -EINVAL.",
-   "since": "2026-12-31T20:26:36Z",
-   "submitted": "2026-12-31T20:39:01Z"
   },
   "Q06": {
    "agent": "helium-k01",
