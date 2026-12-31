@@ -745,12 +745,6 @@
     "docs/v0.1.0/evidence/orders/Y10"
    ]
   },
-  "Z04": {
-   "agent": "helium-z03",
-   "branch": "v0.1.0/work/Z04-prove-the-compiler-built-itself-honestly",
-   "since": "2026-12-31T20:47:40Z",
-   "until": "2027-01-01T08:47:40Z"
-  },
   "Z05": {
    "agent": "helium-x08",
    "branch": "v0.1.0/work/Z05-move-a-whole-real-product",
@@ -1310,6 +1304,14 @@
    "returned": "All 3 Round 1 bugs + 2 notes verified fixed (w03_forks 6/6, metal_gpu_soft_float_ieee754_corners 100% pass, metal_gpu_parity_edge_cases_and_no_fallback incl. world 10 & 11 100% pass, build_physics_forks odd bijection pass, clippy clean). However, world 11 (inv_mass=f32::INFINITY colliding with static 0.0 -> px/py=NaN) caught 1 remaining parity bug between step_physics_world_scalar/gpu.rs and step_group4: scalar (physics.rs:242: min_dist <= 0.0 || dist_sq >= min_dist*min_dist) and gpu.rs:299 (fle(min_dist,0) || fge(dist_sq,...)) fall through on NaN and enter collision with normal (1,0), producing b0.vx=b0.vy=NaN (0x7fc00000); whereas step_group4 (physics.rs:503-505: inv_sum > 0.0 && min_dist > 0.0 && dist_sq < min_dist*min_dist) skips on NaN, leaving b0.vx=1.99 (0x3ffeb852) and b0.vy=-1.1575166 (0xbf942981). Align all 3 executors (prefer !(dist_sq < min_dist*min_dist) / !flt in scalar & gpu.rs, or match in step_group4).",
    "since": "2026-12-31T20:26:09Z",
    "submitted": "2026-12-31T20:54:08Z"
+  },
+  "Z04": {
+   "agent": "helium-z03",
+   "branch": "v0.1.0/work/Z04-prove-the-compiler-built-itself-honestly",
+   "commit": "8de0e9f88dc36f10e785beefa92fdb89517da166",
+   "evidence": "docs/v0.1.0/evidence/orders/Z04/README.md",
+   "since": "2026-12-31T20:47:40Z",
+   "submitted": "2026-12-31T20:54:43Z"
   }
  }
 }
