@@ -12,7 +12,7 @@ use slime_syntax::ast::{ArgMode, AssignOp, Literal, ParamMode};
 
 use crate::checker::{
     loan_flow, resolve_hir_type, view_fields, BorrowedViewInfo, ClosureCaptures, FnSigInfo,
-    PlacePath, PlaceProj,
+    PlacePath, PlaceProj, SharedSignature,
 };
 use crate::ty::{subst_ty, Ty};
 

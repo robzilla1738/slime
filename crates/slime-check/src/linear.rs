@@ -16,7 +16,7 @@ use slime_hir::{
 };
 use slime_syntax::ast::{ArgMode, AssignOp, BinaryOp, ParamMode};
 
-use crate::checker::{resolve_hir_type, FnSigInfo};
+use crate::checker::{resolve_hir_type, SharedSignature};
 use super::linear_state::*;
 use crate::ty::{subst_ty, Ty, TypeCtx};
 
@@ -24,7 +24,7 @@ struct LinearChecker<'a, 'b> {
     hir: &'a HirModule,
     local_types: &'a HashMap<LocalId, Ty>,
     expr_types: &'a HirIdMap<Ty>,
-    fn_sigs: &'a HashMap<DefId, FnSigInfo>,
+    fn_sigs: &'a HashMap<DefId, SharedSignature>,
     call_type_args: &'a HirIdMap<Vec<Ty>>,
     tctx: &'a TypeCtx,
     pointer_width: slime_hir::PointerWidth,
@@ -44,7 +44,7 @@ struct LinearChecker<'a, 'b> {
     hir: &HirModule,
     local_types: &HashMap<LocalId, Ty>,
     expr_types: &HirIdMap<Ty>,
-    fn_sigs: &HashMap<DefId, FnSigInfo>,
+    fn_sigs: &HashMap<DefId, SharedSignature>,
     call_type_args: &HirIdMap<Vec<Ty>>,
     tctx: &TypeCtx,
     pointer_width: slime_hir::PointerWidth,
@@ -100,7 +100,7 @@ pub(crate) fn check_test(
     hir: &HirModule,
     local_types: &HashMap<LocalId, Ty>,
     expr_types: &HirIdMap<Ty>,
-    fn_sigs: &HashMap<DefId, FnSigInfo>,
+    fn_sigs: &HashMap<DefId, SharedSignature>,
     call_type_args: &HirIdMap<Vec<Ty>>,
     tctx: &TypeCtx,
     pointer_width: slime_hir::PointerWidth,
