@@ -22,7 +22,9 @@ host. Neither script publishes a release.
   for the checks and Python 3 with `lzma` for kit packaging and smoke tests.
   On Debian and Ubuntu install `xz-utils` for GNU tar.
 - On Debian or Ubuntu Linux, provide `build-essential` and `binutils` for
-  the native tools and libc/C++ headers. The LLVM packages used by CI are
+  the native tools and libc/C++ headers. On Linux x86-64 both toolchain
+  profiles also require `libdeflate-dev` at package time. The installer
+  reads ordinary gzip archives. The LLVM packages used by CI are
   `llvm-23`, `clang-23`, `lld-23` and `libclang-rt-23-dev`. Put
   `/usr/lib/llvm-23/bin` first on `PATH` so the unversioned tools resolve
   to that installation.
@@ -89,7 +91,7 @@ the workspace version and matches the mode and content of each staged
 Dispatch file against `apps/dispatch/example.files` and its source. This
 catches equally stale examples in both profiles. Omit this option only for
 a payload comparison independent of a checkout. Use the preview checks above
-for behavior. On Linux the compact build also needs `libdeflate-dev`.
+for behavior.
 
 To retain the archive for `tools/dist/install.sh`, set `SLIME_DIST_OUT` to
 an output directory. The script writes `slime-<version>-<target>.tar.gz`
