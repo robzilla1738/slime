@@ -23,7 +23,7 @@ static int replay(size_t n, size_t capacity, uint32_t cancel, uint32_t invalid) 
     bridge_orders_BatchReport old = blood_quote(orders, n, a, capacity, cancel);
     CHECK(blood_last_trap_code() == 0);
     BatchReport port = quote_batch((SlimeSlice_U32){ orders, n },
-                                   (SlimeSliceMut_U32){ b, capacity }, cancel);
+                                   (SlimeMutSlice_U32){ b, capacity }, cancel);
     uint32_t status = n > 64 ? 1 : capacity < n ? 4 : 0;
     uint32_t written = 0, released = 0;
     if (!status) {

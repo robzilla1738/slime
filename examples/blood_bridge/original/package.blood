@@ -1,0 +1,8 @@
+Package {
+    name: "bridge-orders"
+    src: "."
+    entry: "bridge.orders.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["blood_quote"] }
+}

@@ -1,0 +1,44 @@
+namespace bridge.orders
+
+@repr(C) @derive(Copy)
+pub struct BatchReport {
+    pub written: u32
+    pub released: u32
+    pub status: u32
+}
+
+priv fn price(quantity: u32, cancelled: bool) -> Result<u32, u32> {
+    if cancelled { return .Err(2) }
+    if quantity == 0 || quantity > 10000 { return .Err(3) }
+    .Ok(quantity * 125)
+}
+
+@export("blood_quote")
+pub fn quote(orders: [u32], mut prices: [u32], cancel_at: u32) -> BatchReport {
+    let result: BatchReport = BatchReport { written: 0, released: 0, status: 0 }
+    if orders.len() > 64 {
+        result.status = 1
+        return result
+    }
+    if prices.len() < orders.len() {
+        result.status = 4
+        return result
+    }
+    for i in 0..orders.len() {
+        let response: Result<u32, u32> = price(orders[i], i == cancel_at.to_u64())
+        result.released += 1
+        match response {
+            .Err(reason) => {
+                result.status = reason
+                return result
+            }
+            .Ok(cents) => {
+                prices[i] = cents
+                result.written += 1
+            }
+        }
+    }
+    result
+}
+
+pub fn root() -> u8 { 0 }
