@@ -95,7 +95,8 @@ python3 -B -m unittest formal/semantics/tests/test_features.py
   - `test_detects_stale_inline_generated_block`: flags mutated `Keywords (34):` in `skills/slime/SKILL.md`.
   - `test_detects_broken_rules_toml_references`: flags unknown anchor, `R99`, `feature.nonexistent`, `E9999`, missing test path, and uncovered headings.
   - `test_detects_stale_generated_file`: detects mismatch between stale `facts.json` and expected generator output.
-  - `ambiguous_edition_downgrade_is_refused_and_double_brace_upgrade_warns`: refuses `--edition 0.4` on `0.5` interpolation (`"n={n}"`) and escaped braces (`"{{ok}}"`), warns on `0.4` literal `"{{two}}"`.
+  - `ambiguous_edition_downgrade_is_refused_and_double_brace_upgrade_warns`: refuses `--edition 0.4` on `0.5` interpolation (`"n={n}"`) and escaped braces (`"{{ok}}"`), rewrites `0.4` literal `"{{two}}"` to `r"{{two}}"`, and asserts idempotency.
+  - `v04_triple_brace_rewrites_to_raw_and_escaped_double_brace_refuses_atomically`: rewrites `0.4` `"{{{x}"` and `"}}}}"` to `r"{{{x}"` and `r"}}}}"` with exact VM stdout parity and post-bump idempotency, and refuses `"line\n{{two}}"` atomically without mutating sibling files.
   - `edition_05_migration_is_previewable_idempotent_handles_unicode_char_escape_and_preserves_behavior`: wrong `--expect-sha256` refuses to write; `--plan` does not mutate disk.
   - `unresolved_ident_never_auto_replaces_compound_span`: `Stance { x: 1 }` is never auto-replaced with `stance`.
   - Prior failing bugs reproduced before fixing: `explain::tests::catalog_covers_all_compiler_error_codes_and_examples_compile` (91 missing codes), `E_MISSING_CAPABILITY` on `main()` calling `pub fn say() uses { Console }`, `apex_vela` corruption (`NONE`→`None`, `Stance {...}`→`stance`, 6/74 audit failures), `dispatch_live/src/wire.slime` skipped 25 brace edits, and `apps/dispatch/live/server` `SIGABRT` stack overflow (`rc=-6`).
@@ -107,9 +108,11 @@ python3 -B -m unittest formal/semantics/tests/test_features.py
 
 - **R3 verification (`l12-r3-verify2`, `i572d2556z410wx3ugze9`, `E2B_EXIT=0`, `L12_R3_ALL_OK`):**
   - `spec_facts.py --check` OK (`rules=47`, `diagnostics=253`); `test_spec_facts.py` **9/9**; `slime-cli --bin slime fix` **4/4**; `fix_cli` **4/4**; `l06_providers_proof` **4/4**; `l12_edition_migration` **11/11**; `r06_http_imports` **16/16**; `clippy -p slime-cli --no-deps --all-targets -- -D warnings` **0w/0e**; `check_docs_codeblocks.sh` **99/99**.
-  - Real `packages/web` temp-copy upgrade: `applied: 23, skipped: 0`, exact raw strings (`out.push_str(r"}}}")`, `out.push_str(r"}}")`, `out.push_str(r"}}}}")`), `edition = "0.5"` check **PASS**, post-bump re-run strictly idempotent (`changed: false, edition_edits: 0`).
+  - Real `packages/web` temp-copy upgrade: `applied: 23, skipped: 0` (`4` raw-string rewrites + `19` single-brace escapes), exact raw strings (`out.push_str(r"}}}")`, `out.push_str(r"}}")`, `out.push_str(r"}}}}")`), `edition = "0.5"` check **PASS**, post-bump re-run strictly idempotent (`changed: false, edition_edits: 0`).
 
-Every `[package]` manifest under `packages/` and `apps/` (excluding nested `tests/` fixtures) with effective edition `0.4` (including omitted and `"2026"`) was tested in two passes inside temporary copies:
+## Repo-Wide `0.4`/`"2026"` → `0.5` Edition Upgrade Audit (77 Manifests, Temp Copies — R2 Sweep)
+
+Every `[package]` manifest under `packages/` and `apps/` (excluding nested `tests/` fixtures) with effective edition `0.4` (including omitted and `"2026"`) was tested in two passes inside temporary copies during R2 (`iaoh1jvuwxnv7mle6qa6z`; **not re-run across all 77 manifests after R3**, where `packages/web` was re-verified separately above with `applied: 23, skipped: 0`):
 
 - **Pass A (isolated per manifest, restoring each package directory after testing):**
   - `total_v04_manifests`: **77**
@@ -117,14 +120,14 @@ Every `[package]` manifest under `packages/` and `apps/` (excluding nested `test
   - `v05_check_pass`: **77 / 77**
   - `base_pass_and_v05_pass`: **77 / 77** (`base_pass_and_v05_fail: 0`)
   - `idempotent_pass`: **77 / 77** (`non_idempotent: []`, `regressions: []`, `base_failures: []`)
-  - `warned` & `warned_json` (stderr + structured JSON `warnings` array): `packages/web/slime.toml` (`packages/web/src/openapi.slime` contains an odd brace run `{{{`/`}}}` under edition `0.4`).
+  - *(Note: R2 reported `packages/web/slime.toml` via the removed `warnings` JSON field; R3 removed `warnings` from `FixFileReport`/`render_json` and rewrites `packages/web/src/openapi.slime`'s `"}}}"`/`"}}"`/`"}}}}"` directly to raw strings `r"..."` — `applied: 23, skipped: 0`.)*
 - **Pass B (all 77 manifests migrated together in one combined tree):**
   - `total`: **77**, `pass`: **77 / 77**, `failures`: **`[]`**
 
-| Changed Manifest | Applied Edits | Files Modified | Skipped | Post-Bump `0.5` Check |
+| Changed Manifest | Applied Edits (R2) | Files Modified | Skipped | Post-Bump `0.5` Check |
 | :--- | ---: | ---: | ---: | :--- |
 | `packages/dispatch_live/slime.toml` | 29 | 2 | 0 | PASS |
-| `packages/web/slime.toml` (warned: literal `{{`/`}}`) | 20 | 1 | 0 | PASS |
+| `packages/web/slime.toml` (R3: `23` edits via `r"..."`, `skipped: 0`) | 20 | 1 | 0 | PASS |
 | `apps/dispatch/desktop/linux/slime.toml` | 90 | 2 | 0 | PASS |
 | `apps/dispatch/live/cli/slime.toml` | 2 | 1 | 0 | PASS |
 | `apps/dispatch/live/server/slime.toml` | 16 | 1 | 0 | PASS |
@@ -132,7 +135,7 @@ Every `[package]` manifest under `packages/` and `apps/` (excluding nested `test
 | `apps/order_service/slime_native/slime.toml` | 28 | 1 | 0 | PASS |
 | `apps/relay/native/slime.toml` | 12 | 1 | 0 | PASS |
 | `apps/slime_shop/web/server/slime.toml` | 36 | 1 | 0 | PASS |
-| **Total (remaining 68 manifests needed 0 edits)** | **247** | **12** | **0** | **77 / 77 PASS** |
+| **Total (R2; remaining 68 manifests needed 0 edits)** | **247** | **12** | **0** | **77 / 77 PASS** |
 
 ## Applicable Scorecard Rows (`A01, A02, A03, A04, A14, A17, A32, A34`)
 
@@ -162,6 +165,6 @@ Every `[package]` manifest under `packages/` and `apps/` (excluding nested `test
   - `crates/slime-check/src/effects/inference.rs:211-235` (`infer_private_uses`) omits `BuiltinSym::FnPrint | FnPrintln | FnDbg`; `slime fix` reuses `slime_check::console_reaching_fns` instead of modifying `0.4` capability inference semantics.
   - `crates/slime-lsp/src/server.rs:506,734` uses `unwrap_or_default()` (`Edition::V04`) for loose files rather than `Manifest::source_edition` (`Edition::V05`).
   - `slime-db/tests/db_suite.rs` `editing_a_transitive_gpu_helper_invalidates_cached_shader_checks` fails pre-existing on `E_GPU_DATA_RACE` (`out[0u32] = helper(3u32)`).
-  - Runtime test execution of every migrated repo app's full test suite/recordings (beyond `check` across all 77 manifests, `examples/*.slime`, and VM execution in `l12_edition_migration.rs`) remains follow-up for `Q05`/`Y11`/full CI; note `packages/web` warned on literal `{{`/`}}`.
+  - Runtime test execution of every migrated repo app's full test suite/recordings (beyond `check` across all 77 manifests in R2, `packages/web` temp-copy check + idempotency in R3, `examples/*.slime`, and VM execution in `l12_edition_migration.rs`) remains follow-up for `Q05`/`Y11`/full CI; the full 77-manifest sweep was not re-run after R3.
   - Second independent front-end execution (`Y11`, `>= 98%` conformance) and full doc-site audit (`Q05`) are downstream orders unlocked by `L12`.
   - macOS/Windows runs of `check_docs_codeblocks.sh` and `l12_edition_migration.rs` were not run in this Linux E2B pass (will run via PR CI).
