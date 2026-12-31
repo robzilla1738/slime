@@ -145,6 +145,7 @@ TIMED_SUITES = {
     "r09_task_graphs",
     "s07_deadline_race",
     "s07_select",
+    "s07_task_composition",
     "ticket13_context_builtins",
     "ticket21_http",
     "w05_world_sim",
