@@ -1,15 +1,16 @@
 //! Compare isolated executions of the exact verified graphs used for the diff.
 use super::history::{self, Playback, Record};
 use slime_mir::Type;
-use slime_pkg::{CompiledPackage, ContractChange, TargetKind};
+use slime_pkg::{CompiledPackage, ContractChange};
 use slime_replay::mini_json::Json;
 use slime_vm::{Value, VmImage};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[derive(Default)]
 pub(super) struct Checks {
-    pending: BTreeMap<String, Vec<Record>>,
+    history: BTreeMap<String, Vec<Record>>,
+    covered: BTreeSet<String>,
     groups: Vec<Json>,
     recordings: usize,
     tests: usize,
@@ -139,7 +140,7 @@ fn compare(
 impl Checks {
     pub fn new(file: Option<&Path>) -> Result<Self, String> {
         Ok(Self {
-            pending: file.map(history::load).transpose()?.unwrap_or_default(),
+            history: file.map(history::load).transpose()?.unwrap_or_default(),
             ..Self::default()
         })
     }
@@ -153,17 +154,12 @@ impl Checks {
     ) -> Result<Vec<ContractChange>, String> {
         let name = &old.graph.root_name;
         let target = old.graph.target;
-        let meta = old.graph.packages[name]
-            .manifest
-            .package
-            .as_ref()
-            .ok_or("missing root package")?;
-        // Public contracts and consumer compilation still cover both targets.
-        // Replay each history once on the preferred common VM target.
-        if target == TargetKind::Web && meta.targets.contains(&TargetKind::Native) {
-            return Ok(vec![]);
+        // A platform-specific body or target dependency may change only one
+        // graph. Recheck each common target, counting unique saved runs once.
+        let records = self.history.get(name).map_or(&[][..], Vec::as_slice);
+        if self.covered.insert(name.clone()) {
+            self.recordings += records.len();
         }
-        let records = self.pending.remove(name).unwrap_or_default();
         let mut tests = vec![];
         if name != dependency {
             for f in old
@@ -234,12 +230,12 @@ impl Checks {
             Ok(())
         })?;
         self.tests += tests.len();
-        self.recordings += records.len();
         let mut changes = Vec::new();
         for ((function, reason, wanted), group) in groups {
             let item = format!("{name}.{function}");
             self.groups.push(Json::obj([
                 ("function", Json::s(&item)),
+                ("target", Json::s(target.as_str())),
                 ("cause", Json::s(&reason)),
                 ("wanted", Json::Bool(wanted)),
                 ("count", Json::Uint(group.count as u64)),
@@ -261,7 +257,11 @@ impl Checks {
     }
 
     pub fn finish(self) -> Result<Json, String> {
-        if let Some(package) = self.pending.keys().next() {
+        if let Some(package) = self
+            .history
+            .keys()
+            .find(|name| !self.covered.contains(*name))
+        {
             return Err(format!("unmatched recordings for {package}"));
         }
         Ok(Json::obj([

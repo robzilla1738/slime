@@ -100,3 +100,94 @@ fn replay_demands_agreement_with_baseline_and_exact_requested_result() -> io::Re
     }
     Ok(())
 }
+
+#[test]
+fn preview_apply_and_restore_preserve_bytes_and_reject_stale_writes() -> io::Result<()> {
+    use slime_replay::mini_json::parse;
+    let pair = Pair::create("apply", FUNC)?;
+    let app = pair.0.join("app");
+    let source = app.join("lib.slime");
+    let manifest = app.join("slime.toml");
+    let contents = fs::read_to_string(&source)?
+        + "\n// Keep this note\npub fn note()->str { \"{literal}\" }\n";
+    fs::write(&source, &contents)?;
+    let before = fs::read_to_string(&manifest)?;
+    let options = ["old", "new", "--consumer", "app", "--edition", "0.5"];
+    let mut cmd = options.to_vec();
+    cmd.push("--plan");
+    let plan = pair.run(&cmd, 0)?;
+    assert!(
+        plan.contains("../new") && plan.contains("keep this line"),
+        "{plan}"
+    );
+    assert_eq!(fs::read_to_string(&manifest)?, before);
+    assert_eq!(fs::read_to_string(&source)?, contents);
+    let mut cmd = options.to_vec();
+    cmd.push("--apply");
+    let result = pair.run(&cmd, 0)?;
+    let data = parse(&result).expect("JSON");
+    let token = data
+        .get("proposal")
+        .and_then(|x| x.get("restore"))
+        .and_then(|x| x.as_str())
+        .expect("undo id");
+    let changed = fs::read_to_string(&manifest)?;
+    assert_eq!(
+        changed,
+        before.replace("../old", "../new").replace("0.4", "0.5")
+    );
+    let edited = fs::read_to_string(&source)?;
+    assert!(
+        edited.contains("// Keep this note") && edited.contains("{{literal}}"),
+        "{edited}"
+    );
+    let restore = ["app", "--restore", token];
+    fs::write(&source, format!("{edited}// New comment\n"))?;
+    pair.run(&restore, 1)?;
+    assert_eq!(fs::read_to_string(&manifest)?, changed);
+    fs::write(&source, edited)?;
+    pair.run(&restore, 0)?;
+    assert_eq!(fs::read_to_string(&manifest)?, before);
+    assert_eq!(fs::read_to_string(&source)?, contents);
+    Ok(())
+}
+
+#[test]
+fn a_new_clock_request_has_no_live_fallback() -> io::Result<()> {
+    let source = "pub fn tick()->u64 uses { Clock } { Clock.now_ns() }";
+    let pair = Pair::create("ticks", source)?;
+    let line = r#"{"id":"timer","package":"counter","function":"tick","args":[],"expect":"u64:5","calls":[{"cap":"Clock","method":"now_ns","args":[],"result":"u64:5"}]}"#;
+    fs::write(pair.0.join("clock.jsonl"), line)?;
+    let args = ["old", "new", "--history", "clock.jsonl"];
+    pair.run(&args, 0)?;
+    fs::write(
+        pair.0.join("new/lib.slime"),
+        "pub fn tick()->u64 uses { Clock } { let a = Clock.now_ns()\n let _b = Clock.now_ns()\n a }",
+    )?;
+    let result = pair.run(&args, 3)?;
+    assert!(result.contains("unrecorded input Clock.now_ns"), "{result}");
+    Ok(())
+}
+
+#[test]
+fn apply_requires_downstream_evidence_and_refuses_regressions() -> io::Result<()> {
+    let pair = Pair::create("guard", FUNC)?;
+    let args = ["old", "new", "--consumer", "app", "--apply"];
+    let manifest = pair.0.join("app/slime.toml");
+    let before = fs::read(&manifest)?;
+    fs::write(
+        pair.0.join("new/lib.slime"),
+        "pub fn count(x:u32)->u32 { x+1u32 }",
+    )?;
+    let report = pair.run(&args, 3)?;
+    assert!(report.contains("\"applied\":false"));
+    assert_eq!(fs::read(&manifest)?, before);
+    fs::write(pair.0.join("new/lib.slime"), FUNC)?;
+    fs::write(
+        pair.0.join("app/lib.slime"),
+        "use counter.count\npub fn call(x:u32)->u32 { count(x) }",
+    )?;
+    pair.run(&args, 1)?;
+    assert_eq!(fs::read(&manifest)?, before);
+    Ok(())
+}

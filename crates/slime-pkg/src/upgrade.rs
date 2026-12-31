@@ -199,7 +199,10 @@ pub fn compare_upgrade_with_checks(
         }
         if let (Some(old), Some(new)) = (&before, &after) {
             semantic::compare(
-                target, &old.interfaces[&report.name], &new.interfaces[&report.name], &mut report.changes,
+                target,
+                &old.interfaces[&report.name],
+                &new.interfaces[&report.name],
+                &mut report.changes,
             );
             report.changes.extend(observe(old, new)?);
             let previous = contracts(old)?;
@@ -334,7 +337,12 @@ fn contracts(pkg: &CompiledPackage) -> Result<Contracts, String> {
     if !pkg.graph.trusted_closure(&root.name).is_empty() || !root.native_inputs.is_empty() {
         out.insert((root.name.clone(), "trusted"), "true".to_owned());
     }
-    if let Some(license) = root.manifest.package.as_ref().and_then(|m| m.license.as_ref()) {
+    if let Some(license) = root
+        .manifest
+        .package
+        .as_ref()
+        .and_then(|m| m.license.as_ref())
+    {
         out.insert((root.name.clone(), "license"), license.clone());
     }
     let host_tools: Vec<String> = pkg
@@ -345,11 +353,7 @@ fn contracts(pkg: &CompiledPackage) -> Result<Contracts, String> {
     if !host_tools.is_empty() {
         out.insert((root.name.clone(), "host_tools"), host_tools.join(", "));
     }
-    let links: Vec<String> = pkg
-        .graph
-        .transitive_links(&root.name)
-        .into_iter()
-        .collect();
+    let links: Vec<String> = pkg.graph.transitive_links(&root.name).into_iter().collect();
     if !links.is_empty() {
         out.insert((root.name.clone(), "links"), links.join(", "));
     }
@@ -428,9 +432,15 @@ fn contracts(pkg: &CompiledPackage) -> Result<Contracts, String> {
     // Check each public spelling separately. Re-exports can rename a
     // dependency item or expose the same declaration along multiple paths.
     for (path, symbol) in &root.public_symbols {
-        let Some(id) = pkg.hir.symbols.get(symbol) else { continue };
+        let Some(id) = pkg.hir.symbols.get(symbol) else {
+            continue;
+        };
         if let Some(alias) = pkg.hir.type_aliases.get(id) {
-            let ty = alias.target.as_ref().map(format_hir_ty).unwrap_or_else(|| "opaque".into());
+            let ty = alias
+                .target
+                .as_ref()
+                .map(format_hir_ty)
+                .unwrap_or_else(|| "opaque".into());
             out.insert(
                 (path.clone(), "alias"),
                 format!("{} = {ty}", format_generics(&alias.generics)),
@@ -441,8 +451,15 @@ fn contracts(pkg: &CompiledPackage) -> Result<Contracts, String> {
                 format!("trait {}", format_generics(&tr.generics)),
             );
         } else if let Some(c) = pkg.hir.consts.get(id) {
-            let value = c.value.as_ref()
-                .and_then(|v| pkg.sources.get(v.span.file)?.source().get(v.span.start as usize..v.span.end as usize))
+            let value = c
+                .value
+                .as_ref()
+                .and_then(|v| {
+                    pkg.sources
+                        .get(v.span.file)?
+                        .source()
+                        .get(v.span.start as usize..v.span.end as usize)
+                })
                 .unwrap_or("");
             out.insert(
                 (path.clone(), "constant"),
@@ -553,4 +570,92 @@ fn package_size_bytes(root: &Path) -> Result<(usize, usize), String> {
             .len() as usize;
     }
     Ok((source_bytes, native_bytes))
+}
+
+impl CompiledPackage {
+    /// Recheck a direct path upgrade and any 0.5 source migration in memory.
+    /// Only the path already resolved by substitution and the edition may change.
+    pub fn preview_upgrade(
+        &self,
+        dependency: &str,
+        manifest: &str,
+        sources: &BTreeMap<PathBuf, String>,
+    ) -> Result<Self, String> {
+        use crate::{hash_package_sources, DepSource, Edition};
+        let mut graph = self.graph.clone();
+        let candidate = graph
+            .packages
+            .get(dependency)
+            .ok_or("unknown dependency")?
+            .root
+            .clone();
+        let root = graph
+            .packages
+            .get_mut(&graph.root_name)
+            .ok_or("missing consumer")?;
+        let parsed = Manifest::parse(manifest)?;
+        let mut expected = root.manifest.clone();
+        let dep = expected
+            .dependencies
+            .get_mut(dependency)
+            .ok_or("expected a direct dependency")?;
+        if !matches!(dep.source, DepSource::Path(_)) {
+            return Err("applying an upgrade requires a direct path dependency".into());
+        }
+        let proposed = parsed
+            .dependencies
+            .get(dependency)
+            .ok_or("missing dependency")?;
+        let DepSource::Path(path) = &proposed.source else {
+            return Err("expected a path".into());
+        };
+        if root
+            .root
+            .join(path)
+            .canonicalize()
+            .map_err(|e| e.to_string())?
+            != candidate
+        {
+            return Err("proposed path differs from the checked candidate".into());
+        }
+        dep.source = proposed.source.clone();
+        if parsed
+            .package
+            .as_ref()
+            .is_some_and(|p| p.edition == Edition::V05)
+        {
+            expected.package.as_mut().ok_or("missing package")?.edition = Edition::V05;
+        }
+        if parsed != expected {
+            return Err("upgrade would alter unrelated manifest settings".into());
+        }
+        root.manifest = parsed;
+        root.manifest_source = manifest.into();
+        for (path, text) in sources {
+            if path == &root.entry_file {
+                root.entry_source.clone_from(text);
+            } else {
+                std::sync::Arc::make_mut(&mut root.sources)
+                    .get_mut(path)
+                    .ok_or_else(|| format!("{} is outside the package snapshot", path.display()))?
+                    .clone_from(text);
+            }
+        }
+        let files = root.source_snapshot().collect::<BTreeMap<_, _>>();
+        root.sha256 = hash_package_sources(&root.root, Some(manifest.as_bytes()), |path| {
+            files
+                .get(path)
+                .map(|s| std::borrow::Cow::Borrowed(s.as_bytes()))
+                .ok_or_else(|| format!("unexpected source {}", path.display()))
+        })?;
+        graph
+            .recheck_overlay(CompilePkgOptions::default().abi_exports)
+            .map_err(|errors| {
+                errors
+                    .into_iter()
+                    .map(|e| e.message)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+    }
 }
