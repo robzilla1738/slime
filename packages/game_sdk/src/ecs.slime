@@ -1,0 +1,266 @@
+//! Deterministic SoA entity table, generation handles, fixed simulation clock,
+//! system scheduler stage telemetry, asset registry, and FNV-1a64 world checksum.
+//! Buffer layout (all u32 words, caller-owned):
+//!   Header (24 words):
+//!     0=magic(0x47535632 'GSV2'), 1=version(2), 2=cap, 3=tick, 4=acc_us,
+//!     5=seed, 6=score, 7=plugin_id, 8=plugin_caps, 9=cam_x_mm, 10=cam_y_mm,
+//!     11=cam_z_mm, 12=contacts, 13=sfx_mask, 14=asset_gen, 15=flags,
+//!     16=ctrl_mask_p0, 17=ctrl_mask_p1, 18=ctrl_mask_p2, 19=ctrl_mask_p3,
+//!     20=rng_state, 21=mode (0=platformer,1=racer,2=arena), 22=checksum_lo, 23=checksum_hi
+//!   Entity stride (16 words per slot):
+//!     0=alive(0/1), 1=gen, 2=kind, 3=flags,
+//!     4=x_mm(i32), 5=y_mm(i32), 6=z_mm(i32),
+//!     7=vx_mm(i32), 8=vy_mm(i32), 9=vz_mm(i32),
+//!     10=hw_mm, 11=hh_mm, 12=hd_mm,
+//!     13=yaw_mrad(i32), 14=anim_frame, 15=mat_slot
+
+pub const MAGIC_V2: u32 = 0x47535632u32
+pub const VERSION_V2: u32 = 2u32
+pub const HDR: usize = 24usize
+pub const STRIDE: usize = 16usize
+
+pub const H_MAGIC: usize = 0usize
+pub const H_VER: usize = 1usize
+pub const H_CAP: usize = 2usize
+pub const H_TICK: usize = 3usize
+pub const H_ACC_US: usize = 4usize
+pub const H_SEED: usize = 5usize
+pub const H_SCORE: usize = 6usize
+pub const H_PLUGIN_ID: usize = 7usize
+pub const H_PLUGIN_CAPS: usize = 8usize
+pub const H_CAM_X: usize = 9usize
+pub const H_CAM_Y: usize = 10usize
+pub const H_CAM_Z: usize = 11usize
+pub const H_CONTACTS: usize = 12usize
+pub const H_SFX: usize = 13usize
+pub const H_ASSET_GEN: usize = 14usize
+pub const H_FLAGS: usize = 15usize
+pub const H_CTRL0: usize = 16usize
+pub const H_RNG: usize = 20usize
+pub const H_MODE: usize = 21usize
+pub const H_CSUM_LO: usize = 22usize
+pub const H_CSUM_HI: usize = 23usize
+
+// Entity flags
+pub const EF_SOLID: u32 = 1u32
+pub const EF_GROUNDED: u32 = 2u32
+pub const EF_DYNAMIC: u32 = 4u32
+pub const EF_COLLECTIBLE: u32 = 8u32
+pub const EF_HAZARD: u32 = 16u32
+pub const EF_BOOST: u32 = 32u32
+
+// Entity kinds
+pub const EK_PLAYER: u32 = 1u32
+pub const EK_WALL: u32 = 2u32
+pub const EK_COIN: u32 = 3u32
+pub const EK_RIVAL: u32 = 4u32
+pub const EK_PROJECTILE: u32 = 5u32
+
+// Controller input bits
+pub const IN_LEFT: u32 = 1u32
+pub const IN_RIGHT: u32 = 2u32
+pub const IN_UP: u32 = 4u32
+pub const IN_DOWN: u32 = 8u32
+pub const IN_JUMP: u32 = 16u32
+pub const IN_ACTION: u32 = 32u32
+
+// Audio cue bits emitted deterministically per tick
+pub const SFX_JUMP: u32 = 1u32
+pub const SFX_LAND: u32 = 2u32
+pub const SFX_COIN: u32 = 4u32
+pub const SFX_HIT: u32 = 8u32
+pub const SFX_BOOST: u32 = 16u32
+
+pub const TICK_US: u32 = 16667u32
+pub const MAX_CATCHUP_TICKS: u32 = 4u32
+
+pub fn world_words_impl(cap: u32) -> u32 {
+    if cap == 0u32 || cap > 65536u32 { return 0u32 }
+    HDR.to_u32() + cap * STRIDE.to_u32()
+}
+
+pub fn ent_base(idx: u32) -> usize { HDR + idx.to_usize() * STRIDE }
+
+pub fn i32_to_word(v: i32) -> u32 {
+    if v >= 0 { v.to_u32() } else { (v.to_i64() + 4294967296i64).to_u64().to_u32() }
+}
+pub fn word_to_i32(w: u32) -> i32 {
+    if w <= 2147483647u32 { w.to_i32() } else { (w.to_u64().to_i64() - 4294967296i64).to_i32() }
+}
+
+fn fnv_start() -> u64 { 0xcbf29ce484222325u64 }
+fn fnv_byte(h: u64, b: u8) -> u64 { (h ^ b.to_u64()).wrapping_mul(0x00000100000001b3u64) }
+pub fn fnv_word(h0: u64, v: u32) -> u64 {
+    let mut h = h0
+    h = fnv_byte(h, (v & 255u32).to_u8())
+    h = fnv_byte(h, ((v >> 8u32) & 255u32).to_u8())
+    h = fnv_byte(h, ((v >> 16u32) & 255u32).to_u8())
+    fnv_byte(h, ((v >> 24u32) & 255u32).to_u8())
+}
+
+pub fn world_checksum_u64(s: [u32]) -> u64 {
+    if s.len() < HDR { return 0u64 }
+    let cap = s[H_CAP]
+    let need = world_words_impl(cap)
+    if need == 0u32 || s.len() < need.to_usize() { return 0u64 }
+    let mut h = fnv_start()
+    let mut i = 0usize
+    while i < H_CSUM_LO {
+        h = fnv_word(h, s[i])
+        i = i + 1usize
+    }
+    let lim = need.to_usize()
+    i = HDR
+    while i < lim {
+        h = fnv_word(h, s[i])
+        i = i + 1usize
+    }
+    h
+}
+
+pub fn update_checksum(mut s: [u32]) {
+    let h = world_checksum_u64(s)
+    s[H_CSUM_LO] = (h & 0xffffffffu64).to_u32()
+    s[H_CSUM_HI] = ((h >> 32u32) & 0xffffffffu64).to_u32()
+}
+
+pub fn world_valid(s: [u32]) -> bool {
+    if s.len() < HDR || s[H_MAGIC] != MAGIC_V2 || s[H_VER] != VERSION_V2 { return false }
+    let need = world_words_impl(s[H_CAP])
+    need != 0u32 && s.len() >= need.to_usize()
+}
+
+pub fn world_init_impl(mut s: [u32], cap: u32, mode: u32, seed: u32) -> u32 {
+    let need = world_words_impl(cap)
+    if need == 0u32 || s.len() < need.to_usize() || mode > 2u32 { return 0u32 }
+    let mut i = 0usize
+    let lim = need.to_usize()
+    while i < lim {
+        s[i] = 0u32
+        i = i + 1usize
+    }
+    s[H_MAGIC] = MAGIC_V2
+    s[H_VER] = VERSION_V2
+    s[H_CAP] = cap
+    s[H_SEED] = seed
+    s[H_RNG] = if seed == 0u32 { 0x9e3779b9u32 } else { seed }
+    s[H_MODE] = mode
+    s[H_ASSET_GEN] = 1u32
+    update_checksum(mut s)
+    1u32
+}
+
+pub fn spawn_impl(
+    mut s: [u32], idx: u32, kind: u32, flags: u32,
+    x_mm: i32, y_mm: i32, z_mm: i32,
+    hw_mm: u32, hh_mm: u32, hd_mm: u32,
+    mat_slot: u32,
+) -> u32 {
+    if !world_valid(s) || idx >= s[H_CAP] || hw_mm == 0u32 || hh_mm == 0u32 || hd_mm == 0u32 {
+        return 0u32
+    }
+    let b = ent_base(idx)
+    let next_gen = s[b + 1usize].wrapping_add(1u32)
+    let gen = if next_gen == 0u32 { 1u32 } else { next_gen }
+    s[b] = 1u32
+    s[b + 1usize] = gen
+    s[b + 2usize] = kind
+    s[b + 3usize] = flags
+    s[b + 4usize] = i32_to_word(x_mm)
+    s[b + 5usize] = i32_to_word(y_mm)
+    s[b + 6usize] = i32_to_word(z_mm)
+    s[b + 7usize] = 0u32
+    s[b + 8usize] = 0u32
+    s[b + 9usize] = 0u32
+    s[b + 10usize] = hw_mm
+    s[b + 11usize] = hh_mm
+    s[b + 12usize] = hd_mm
+    s[b + 13usize] = 0u32
+    s[b + 14usize] = 0u32
+    s[b + 15usize] = mat_slot
+    update_checksum(mut s)
+    gen
+}
+
+pub fn despawn_impl(mut s: [u32], idx: u32, gen: u32) -> u32 {
+    if !world_valid(s) || idx >= s[H_CAP] { return 0u32 }
+    let b = ent_base(idx)
+    if s[b] == 0u32 || s[b + 1usize] != gen { return 0u32 }
+    s[b] = 0u32
+    s[b + 1usize] = gen.wrapping_add(1u32)
+    if s[b + 1usize] == 0u32 { s[b + 1usize] = 1u32 }
+    update_checksum(mut s)
+    1u32
+}
+
+pub fn hot_edit_entity_impl(
+    mut s: [u32], idx: u32, gen: u32,
+    x_mm: i32, y_mm: i32, z_mm: i32,
+    hw_mm: u32, hh_mm: u32, hd_mm: u32,
+    mat_slot: u32,
+) -> u32 {
+    if !world_valid(s) || idx >= s[H_CAP] { return 0u32 }
+    if hw_mm == 0u32 || hh_mm == 0u32 || hd_mm == 0u32 { return 0u32 }
+    let b = ent_base(idx)
+    if s[b] == 0u32 || s[b + 1usize] != gen { return 0u32 }
+    // Reject edits that would create extreme coordinates risking i32 overflow.
+    if x_mm < -50000000 || x_mm > 50000000 || y_mm < -50000000 || y_mm > 50000000 || z_mm < -50000000 || z_mm > 50000000 {
+        return 0u32
+    }
+    s[b + 4usize] = i32_to_word(x_mm)
+    s[b + 5usize] = i32_to_word(y_mm)
+    s[b + 6usize] = i32_to_word(z_mm)
+    s[b + 10usize] = hw_mm
+    s[b + 11usize] = hh_mm
+    s[b + 12usize] = hd_mm
+    s[b + 15usize] = mat_slot
+    s[H_ASSET_GEN] = s[H_ASSET_GEN].wrapping_add(1u32)
+    update_checksum(mut s)
+    1u32
+}
+
+pub fn attach_plugin_impl(mut s: [u32], plugin_id: u32, api_version: u32, requested_caps: u32) -> u32 {
+    if !world_valid(s) { return 0u32 }
+    // Plugins must match API version 1 and request zero host capabilities (pure sim sandbox).
+    if api_version != 1u32 || requested_caps != 0u32 { return 0u32 }
+    s[H_PLUGIN_ID] = plugin_id
+    s[H_PLUGIN_CAPS] = 0u32
+    update_checksum(mut s)
+    1u32
+}
+
+pub fn clock_accumulate_impl(mut s: [u32], dt_us: u32) -> u32 {
+    if !world_valid(s) { return 0u32 }
+    let capped_dt = if dt_us > 250000u32 { 250000u32 } else { dt_us }
+    let mut acc = s[H_ACC_US].saturating_add(capped_dt)
+    let mut steps = 0u32
+    while acc >= TICK_US && steps < MAX_CATCHUP_TICKS {
+        acc = acc - TICK_US
+        steps = steps + 1u32
+    }
+    if steps == MAX_CATCHUP_TICKS && acc >= TICK_US { acc = 0u32 }
+    s[H_ACC_US] = acc
+    steps
+}
+
+pub fn rng_next(mut s: [u32]) -> u32 {
+    let mut x = s[H_RNG]
+    if x == 0u32 { x = 0x9e3779b9u32 }
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    s[H_RNG] = x
+    x
+}
+
+pub fn world_header_get(s: [u32], field: u32) -> u32 {
+    if !world_valid(s) || field >= HDR.to_u32() { return 0u32 }
+    s[field.to_usize()]
+}
+
+pub fn world_ent_get(s: [u32], idx: u32, gen: u32, field: u32) -> u32 {
+    if !world_valid(s) || idx >= s[H_CAP] || field >= STRIDE.to_u32() { return 0u32 }
+    let b = ent_base(idx)
+    if gen != 0u32 && s[b + 1usize] != gen { return 0u32 }
+    s[b + field.to_usize()]
+}
