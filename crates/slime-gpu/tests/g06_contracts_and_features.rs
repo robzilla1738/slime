@@ -832,7 +832,7 @@ fn round2_probe_spoof_ptx_reflection_naga_and_f16() {
     bad_ver[1] = 0x0002_0000;
     assert_eq!(validate_spirv_words(&bad_ver, &["arr_k"]).unwrap_err().kind, GpuErrorKind::ShaderInvalid);
 
-    // 3. PTX: bad sm_target, F16 0H literal, real warp shuffle, Floor, Break/Continue, unsupported stubs.
+    // 3. PTX: bad sm_target, valid F16 mov.b16 literal (no 0H / 0x3c00), real warp shuffle, Floor, Break/Continue, unsupported stubs.
     let mut ptx_mod = r2_simple_compute(
         "ptx_check",
         [32, 1, 1],
@@ -871,8 +871,11 @@ fn round2_probe_spoof_ptx_reflection_naga_and_f16() {
     );
     assert!(emit_ptx(&ptx_mod, "sm_abc").is_err());
     let ptx_text = emit_ptx(&ptx_mod, "sm_80").unwrap();
-    assert!(ptx_text.contains("0H3c00"), "{ptx_text}");
+    assert!(ptx_text.contains("mov.b16") && ptx_text.contains("15360"), "{ptx_text}");
+    assert!(!ptx_text.contains("0H"), "PTX ISA 8.0 has no 0H float prefix:\n{ptx_text}");
     assert!(!ptx_text.contains("0x3c00"), "{ptx_text}");
+    assert!(ptx_text.contains("st.global.b16"), "{ptx_text}");
+    assert!(!ptx_text.contains("st.global.f16"), "{ptx_text}");
     assert!(ptx_text.contains("shfl.sync.bfly.b32"), "{ptx_text}");
     assert!(ptx_text.contains("cvt.rmi.f32.f32"), "{ptx_text}");
     assert!(ptx_text.contains("bra BB_loop_cont_"), "{ptx_text}");
@@ -1220,10 +1223,14 @@ fn g06_d3d12_probe_is_honest_and_ptx_lowers_fields_vectors_and_valid_opcodes() {
     assert!(ptx.contains("ld.global.v4.u32"), "{ptx}");
     assert!(ptx.contains("st.global.v4.u32"), "{ptx}");
     assert!(ptx.contains("+4]") && ptx.contains("+8]"), "vec3 scalar stores missing:\n{ptx}");
-    assert!(ptx.contains("st.shared.release.cta.u32"), "{ptx}");
-    assert!(ptx.contains("ld.shared.acquire.cta.u32"), "{ptx}");
-    assert!(!ptx.contains(".shared.acquire.gpu"), "{ptx}");
-    assert!(!ptx.contains(".shared.release.gpu"), "{ptx}");
+    assert!(ptx.contains("st.release.cta.shared.u32"), "{ptx}");
+    assert!(ptx.contains("ld.acquire.cta.shared.u32"), "{ptx}");
+    assert!(!ptx.contains(".shared.acquire."), "{ptx}");
+    assert!(!ptx.contains(".shared.release."), "{ptx}");
+    assert!(!ptx.contains(".global.acquire."), "{ptx}");
+    assert!(!ptx.contains(".global.release."), "{ptx}");
+    assert!(!ptx.contains("0xffffffff"), "must use activemask.b32 instead of hardcoded 0xffffffff:\n{ptx}");
+    assert!(ptx.contains("activemask.b32"), "{ptx}");
     assert!(ptx.contains("atom.shared.or.b32"), "{ptx}");
     assert!(ptx.contains("atom.shared.xor.b32"), "{ptx}");
     assert!(ptx.contains("atom.global.exch.b32"), "{ptx}");
@@ -1280,4 +1287,100 @@ fn g06_d3d12_probe_is_honest_and_ptx_lowers_fields_vectors_and_valid_opcodes() {
         }],
     });
     assert_eq!(emit_ptx(&bad_f16_s, "sm_80").unwrap_err().kind, GpuErrorKind::Unsupported);
+
+    // 3. R1 regression checks: immediate-free st.v4, f16 selp.b16/mov.b16, array<f16> in struct, 3D LocalInvocationIndex, smem RuntimeArray.
+    let mut vec_lit = r2_simple_compute(
+        "vec_lit_ballot",
+        [32, 1, 1],
+        vec![r2_rw_buf("out", 0, GpuType::runtime_array(GpuType::vec4u()))],
+        vec![
+            GpuStmt::SubgroupBallot { predicate: None, result_local: 9 },
+            GpuStmt::Assign {
+                target: GpuPlace::global(GpuGlobalId(0)).index(r2_swz(0, 0)),
+                value: GpuExpr::Local(9),
+            },
+        ],
+    );
+    let vl_ptx = emit_ptx(&vec_lit, "sm_80").unwrap();
+    assert!(vl_ptx.contains("st.global.v4.u32") && !vl_ptx.contains(", 0,") && !vl_ptx.contains(", 0}"), "{vl_ptx}");
+    vec_lit.functions[0].params.push(GpuParam {
+        mutable: false,
+        name: "lidx".into(),
+        ty: GpuType::u32(),
+        binding: Some(GpuIoBinding::Builtin(GpuBuiltin::LocalInvocationIndex)),
+    });
+    vec_lit.functions[0].body.push(GpuStmt::Assign {
+        target: GpuPlace::global(GpuGlobalId(0)).index(r2_swz(0, 0)),
+        value: GpuExpr::VectorCompose {
+            size: GpuVecSize::Quad,
+            scalar: GpuScalar::U32,
+            args: vec![GpuExpr::Param(3), r2_u32(1), r2_u32(2), r2_u32(3)],
+        },
+    });
+    let vl_ptx2 = emit_ptx(&vec_lit, "sm_80").unwrap();
+    assert!(vl_ptx2.contains("%tid.z") && vl_ptx2.contains("%ntid.y"), "3D LocalInvocationIndex missing:\n{vl_ptx2}");
+    for line in vl_ptx2.lines().filter(|l| l.contains("st.global.v4.")) {
+        let brace = line.split('{').nth(1).unwrap().split('}').next().unwrap();
+        for tok in brace.split(',') {
+            assert!(tok.trim().starts_with('%'), "immediate in vector store list: {line}");
+        }
+    }
+
+    let f16_sel = r2_simple_compute(
+        "f16_sel",
+        [32, 1, 1],
+        vec![r2_rw_buf("ho", 0, GpuType::runtime_array(GpuType::f16()))],
+        vec![GpuStmt::Assign {
+            target: GpuPlace::global(GpuGlobalId(0)).index(r2_swz(0, 0)),
+            value: GpuExpr::Select {
+                cond: Box::new(GpuExpr::Literal(GpuLiteral::Bool(true))),
+                then_val: Box::new(GpuExpr::Literal(GpuLiteral::F16(0x3c00))),
+                else_val: Box::new(GpuExpr::Literal(GpuLiteral::F16(0x4000))),
+            },
+        }],
+    );
+    let fs_ptx = emit_ptx(&f16_sel, "sm_80").unwrap();
+    assert!(fs_ptx.contains("selp.b16") && fs_ptx.contains("st.global.b16"), "{fs_ptx}");
+    assert!(!fs_ptx.contains("selp.f16") && !fs_ptx.contains("ld.global.f16") && !fs_ptx.contains("st.global.f16") && !fs_ptx.contains("0H"), "{fs_ptx}");
+
+    let mut bad_arr_f16_s = GpuModule::new("bad_arr_f16_s");
+    let afs = bad_arr_f16_s.add_struct(GpuStructDef {
+        name: "S".into(),
+        is_copy: true,
+        fields: vec![
+            GpuStructField { name: "a".into(), ty: GpuType::array(GpuType::f16(), 4), binding: None },
+            GpuStructField { name: "b".into(), ty: GpuType::u32(), binding: None },
+        ],
+    });
+    let afg = bad_arr_f16_s.add_global(GpuGlobalVar {
+        name: "s".into(),
+        group: 0,
+        binding: 0,
+        space: GpuAddressSpace::StorageRead,
+        ty: GpuType::Struct(afs),
+        source_table: None,
+        source_column: None,
+    });
+    let afo = bad_arr_f16_s.add_global(r2_rw_buf("o", 1, GpuType::runtime_array(GpuType::u32())));
+    bad_arr_f16_s.add_function(GpuFunction {
+        name: "k".into(),
+        params: vec![GpuParam {
+            mutable: false,
+            name: "gid".into(),
+            ty: GpuType::vec3u(),
+            binding: Some(GpuIoBinding::Builtin(GpuBuiltin::GlobalInvocationId)),
+        }],
+        ret: GpuReturn { ty: GpuType::Unit, binding: None },
+        stage: Some(GpuStage::Compute),
+        workgroup_size: Some([32, 1, 1]),
+        body: vec![GpuStmt::Assign {
+            target: GpuPlace::global(afo).index(r2_swz(0, 0)),
+            value: GpuExpr::Field { base: Box::new(GpuExpr::Global(afg)), index: 1 },
+        }],
+    });
+    assert_eq!(emit_ptx(&bad_arr_f16_s, "sm_80").unwrap_err().kind, GpuErrorKind::Unsupported);
+
+    let mut bad_smem = r2_simple_compute("bad_smem", [32, 1, 1], vec![], vec![]);
+    bad_smem.add_workgroup_var("dyn_sm", GpuType::runtime_array(GpuType::u32()));
+    assert!(emit_ptx(&bad_smem, "sm_80").is_err(), "unsized workgroup var must fail instead of smem[64]");
 }
