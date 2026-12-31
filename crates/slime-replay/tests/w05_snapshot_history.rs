@@ -2,6 +2,30 @@
 use slime_replay::sim::world::{run_store_world, StoreConfig};
 
 #[test]
+fn every_wire_tail_matches_bytewise_checksums_and_transcripts() {
+    use slime_replay::sim::world::{fnv1a_u32, WorldDigest};
+    let input: Vec<u8> = (0..1024u32).map(|n| (n * 173) as u8).collect();
+    let mut expected = WorldDigest::new();
+    let mut actual = expected;
+    for n in 0..=input.len() {
+        let bytes = &input[..n];
+        let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
+        assert_eq!(fnv1a_u32(bytes), (hash ^ (hash >> 32)) as u32);
+        let tag = n as u32;
+        expected.record_u64(tag, n as u64);
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            expected.record_u64(0, u64::from_le_bytes(word));
+        }
+        actual.record_bytes(tag, bytes);
+        assert_eq!(actual.value(), expected.value(), "prefix {n}");
+    }
+}
+
+#[test]
 fn snapshot_turnover_preserves_acknowledgements_and_transcripts() {
     let mut observed = Vec::new();
     for (nodes, period) in [(1, 1), (3, 3), (5, 11)] {
