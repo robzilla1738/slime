@@ -688,17 +688,6 @@
    "since": "2026-12-31T19:57:25Z",
    "until": "2027-01-01T07:57:25Z"
   },
-  "Y03": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/Y03-give-application-authors-a-shared-ui-cor",
-   "since": "2026-12-31T19:50:35Z",
-   "until": "2027-01-01T07:50:35Z",
-   "writes": [
-    "apps/ledger_ui",
-    "bench/ui_kit",
-    "packages/ui_kit"
-   ]
-  },
   "Y09": {
    "agent": "helium-y09",
    "branch": "v0.1.0/work/Y09-make-a-large-codebase-pleasant-to-change",
@@ -1192,6 +1181,19 @@
    "writes": [
     "docs/v0.1.0/traceability",
     "tools/traceability"
+   ]
+  },
+  "Y03": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/Y03-give-application-authors-a-shared-ui-cor",
+   "commit": "eb4d19f7e97886ccc6dd09a20decaf1c091f6e6e",
+   "evidence": "docs/v0.1.0/evidence/orders/Y03/README.md",
+   "since": "2026-12-31T19:50:35Z",
+   "submitted": "2026-12-31T20:06:43Z",
+   "writes": [
+    "apps/ledger_ui",
+    "bench/ui_kit",
+    "packages/ui_kit"
    ]
   }
  }
