@@ -1114,8 +1114,9 @@ pub(super) fn build_multi_checkpointed_reverse(
     });
 
     // Specialize only after planning, ABI storage checks and replay
-    // emission. Dynamic decisions keep this entire program unchanged.
+    // emission. Dynamic decisions keep the online replay schedule.
     schedule::specialize(&mut out);
+    super::join::join_blocks(&mut out);
     let func_id = module.add_function(out);
     Ok(AutodiffReport {
         func_id,

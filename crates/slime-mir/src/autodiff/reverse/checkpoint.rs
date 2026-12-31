@@ -601,6 +601,7 @@ pub(super) fn build_checkpointed_reverse(
         span,
     });
 
+    super::join::join_blocks(&mut out);
     let func_id = module.add_function(out);
     Ok(AutodiffReport {
         func_id,
