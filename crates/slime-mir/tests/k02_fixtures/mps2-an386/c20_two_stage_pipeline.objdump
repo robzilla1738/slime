@@ -1,0 +1,50 @@
+00000284 <step>:
+     284: 4048         	eors	r0, r1
+     286: eb00 1040    	add.w	r0, r0, r0, lsl #5
+     28a: eb00 0051    	add.w	r0, r0, r1, lsr #1
+     28e: 1c4a         	adds	r2, r1, #0x1
+     290: 4050         	eors	r0, r2
+     292: eb00 1040    	add.w	r0, r0, r0, lsl #5
+     296: eb00 0052    	add.w	r0, r0, r2, lsr #1
+     29a: 1c8a         	adds	r2, r1, #0x2
+     29c: 4050         	eors	r0, r2
+     29e: eb00 1040    	add.w	r0, r0, r0, lsl #5
+     2a2: eb00 0052    	add.w	r0, r0, r2, lsr #1
+     2a6: 1cca         	adds	r2, r1, #0x3
+     2a8: 4050         	eors	r0, r2
+     2aa: eb00 1040    	add.w	r0, r0, r0, lsl #5
+     2ae: eb00 0052    	add.w	r0, r0, r2, lsr #1
+     2b2: 1d0a         	adds	r2, r1, #0x4
+     2b4: 4050         	eors	r0, r2
+     2b6: eb00 1040    	add.w	r0, r0, r0, lsl #5
+     2ba: eb00 0052    	add.w	r0, r0, r2, lsr #1
+     2be: 1d4a         	adds	r2, r1, #0x5
+     2c0: 4050         	eors	r0, r2
+     2c2: eb00 1040    	add.w	r0, r0, r0, lsl #5
+     2c6: eb00 0052    	add.w	r0, r0, r2, lsr #1
+     2ca: 1d8a         	adds	r2, r1, #0x6
+     2cc: 4050         	eors	r0, r2
+     2ce: eb00 1040    	add.w	r0, r0, r0, lsl #5
+     2d2: eb00 0052    	add.w	r0, r0, r2, lsr #1
+     2d6: 3107         	adds	r1, #0x7
+     2d8: 4048         	eors	r0, r1
+     2da: eb00 1040    	add.w	r0, r0, r0, lsl #5
+     2de: eb00 0051    	add.w	r0, r0, r1, lsr #1
+     2e2: 2121         	movs	r1, #0x21
+     2e4: eb01 0090    	add.w	r0, r1, r0, lsr #2
+     2e8: 2142         	movs	r1, #0x42
+     2ea: eb01 0050    	add.w	r0, r1, r0, lsr #1
+     2ee: 2101         	movs	r1, #0x1
+     2f0: ea81 0050    	eor.w	r0, r1, r0, lsr #1
+     2f4: 3063         	adds	r0, #0x63
+     2f6: ea81 0090    	eor.w	r0, r1, r0, lsr #2
+     2fa: 3042         	adds	r0, #0x42
+     2fc: f080 0002    	eor	r0, r0, #0x2
+     300: 30a5         	adds	r0, #0xa5
+     302: 2102         	movs	r1, #0x2
+     304: ea81 0050    	eor.w	r0, r1, r0, lsr #1
+     308: 30c6         	adds	r0, #0xc6
+     30a: 2103         	movs	r1, #0x3
+     30c: ea81 0050    	eor.w	r0, r1, r0, lsr #1
+     310: 30e7         	adds	r0, #0xe7
+     312: 4770         	bx	lr

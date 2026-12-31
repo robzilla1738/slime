@@ -1,0 +1,16 @@
+//! K02 control loop 08: 8-step fixed-point PI controller with anti-windup clamp.
+@no_alloc
+pub fn step(state: u32, sample: u32) -> u32 {
+    let mut integ = state & 0xffffu32
+    let target = (sample & 0xffu32).wrapping_mul(16u32)
+    let mut i = 0u32
+    while i < 8u32 {
+        let err = target.wrapping_sub(integ >> 2u32)
+        integ = integ.wrapping_add(err >> 1u32)
+        if integ > 4096u32 {
+            integ = 4096u32
+        }
+        i = i.wrapping_add(1u32)
+    }
+    integ
+}
