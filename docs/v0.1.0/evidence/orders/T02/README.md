@@ -139,6 +139,18 @@ SIGKILL wrapped-ring E2E (t02_recording_e2e::native_shop_flight_history_mmap_rin
 
 \*Shared Boat VM contention caused wide `off_med` swings (e.g., `shop c=1` ranged from `19,293 rps` down to `2,526 rps` across runs on the same binary, and bit-identical `tight_loop` binaries showed `worst=0.9126`). Quiet-host 30-pair qualification remains open.
 
+**Post-PR-#249-R2 live C `SLMRNG01` update (`3b09f034`, merged at `a996ef03`, in `6788a5b2`):**
+The table above predates PR #249 R2, which wired `mm_encode_batch_v1` (`REC_TAG_BATCH = 1`, byte-compatible with `CompactRingWriter`) into `mm_ring_flush` (`runtime/slime-rt-record/parts/slime_runtime_record/04_snapshots_frames.inc:760-791`), keeping `REC_TAG_JSON_BATCH` (`tag=3`) only as an atomic fallback on encode error/OOM. `crates/slime-cli/tests/t02_recording_e2e.rs:452-464` enforces `tag1 > 0`, `tag3 == 0`, `(reqs, resps) == (200, 200)`, and `projected_mb < 50.0`. Pre-R2 PR #249 (`404a3db3`, E2B `i8btlcftuuwwifaxsxf58`, zero `tag=3` fallback) measured:
+
+| Service | Tier | Concurrency | Ring bytes | `B/exch` | Est. 10 min @ 400 rps | vs. pre-PR-#249 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `shop` | `flight_history` | `c=1` | `176,251 B` | `83.9` | **`20.14 MB`** | `-71%` (was `69.27 MB`) |
+| `shop` | `flight_history` | `c=4` | `91,955 B` | `83.6` | **`20.06 MB`** | `-71%` (was `68.89 MB`) |
+| `w5` | `flight_history` | `c=1` | `133,078 B` | `118.0` | **`28.31 MB`** | `-50%` (was `56.47 MB`) |
+| `w5` | `flight_history` | `c=4` | `151,834 B` | `93.3` | **`22.38 MB`** | `-47%` (was `42.05 MB`) |
+
+*(R2 `3b09f034` added NUL-in-key and trailing-JSON-byte rejection in `mm_encode_batch_v1` without changing the wire format or hot-path sizing; re-measuring all 4 cells on a quiet dedicated runner remains part of `QL` qualification.)*
+
 **Offline structural `CompactRingWriter` (`crates/slime-replay/src/compact_ring.rs`, Phase 1.5):**
 
 | Trace | Raw bytes | `SLMRNG01` bytes | Ratio | `B/exch` | Est. 10 min @ 400 rps |
@@ -248,7 +260,7 @@ cargo test --locked -p slime-cli --test t02_recording_e2e
 
 1. **Pre-existing unrelated failure in `t14b_cli_record_e2e.rs`:** `vm_trace_redacts_secret_arguments_writes_and_output` fails on `fea53599` with `error[E0315]: public function fail requires explicit uses { Console }` introduced by `c6c7ca68` (L06), untouched by T02.
 2. **Raised-bar quiet-host & `>= 98%` proof:** On the shared Boat EPYC VM, bit-identical `tight_loop` binaries varied `0.9126–1.000`, `shop flight` was `0.9568` (`c=1` pre-`DbTx` cut) / `1.0810` (`c=4`), `w5 flight` was `0.9734` (`c=1`) / `0.9922` (`c=4`), and standalone `apps/slime_asteroids/main.slime` is a `--lib`/`--window` target (not a standalone executable, so no direct game binary throughput run was recorded). Quiet-host 30-pair `>= 98%` qualification across Order service, Shop, a game, and tight compute loop remains open.
-3. **Ring size in live C vs structural Rust codec:** Live C `flight_history` hits **`42.05 MB` / 10 min** on `w5 c=4`, while `w5 c=1` is `56.47 MB` and `shop` is `68.89–69.27 MB` (emitting `REC_TAG_JSON_BATCH` JSON events). Wiring `CompactRingWriter`'s binary dictionary+delta encoder directly into C is the clear follow-up to pull all live C services under `20 MB` / 10 min. Complete mode (`SLMRUN02`) remains `888.93 MB` (`shop`) / `2,145.09 MB` (`w5`) per 10 min by design (full unpruned table snapshots).
+3. **Ring size in live C (`SLMRNG01`):** The pre-PR-#249 numbers above (`w5 c=1` `56.47 MB`, `shop` `68.89–69.27 MB`, emitting `REC_TAG_JSON_BATCH`) are **superseded** by PR #249 R2 (`3b09f034`, merged `a996ef03`): `mm_encode_batch_v1` (`REC_TAG_BATCH = 1`) is wired directly into `runtime/slime-rt-record/parts/slime_runtime_record/04_snapshots_frames.inc:760-791` (`tag=3` retained only as an error/OOM fallback), bringing all four measured cells well under `50 MB / 10 min` (`shop` `20.06–20.14 MB`, `w5` `22.38–28.31 MB` on `404a3db3`; `t02_recording_e2e.rs:452-464` asserts `tag1 > 0 && tag3 == 0 && projected_mb < 50.0`). Complete mode (`SLMRUN02`) remains `888.93 MB` (`shop`) / `2,145.09 MB` (`w5`) per 10 min by design (full unpruned table snapshots).
 4. **Opt-in flag vs default-on:** Explicit `--record`/`--record-runtime` is still required on effectful programs; `ir_uses_recordable_effect()` guarantees pure programs link zero recorder bytes even when `--record` is supplied.
 5. **Platforms & scorecard:** Phase 2/3/erasure macOS ARM64 rerun deferred per `#840`; Windows x86-64 and Linux ARM64 unrun; full `A01, A03, A04, A07, A09, A17, A18, A20, A22, A23, A26, A30, A36` campaigns remain outside this PR.
 6. **Hygiene:** Zero `SLIME_PERF_OVERRIDE` env use, `tools/ci_perf_baseline.json` untouched, zero `/Users/` paths.
