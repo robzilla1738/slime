@@ -4,6 +4,17 @@
 
 The owner prioritized functionality on December 31, 2026. Keep one [development branch](https://github.com/robzilla1738/slime/tree/v0.1.0/development). Use focused correctness and regression checks before combining changes. Keep unsafe, incorrect or data-losing paths out of dependent work. Schedule full CI and performance qualification at major integration milestones and after all functionality is in place.
 
+## New focused observations
+
+See the [handoff](HANDOFF.md) for the branch and exact review commits. These are development checks and leave the scorecard intact.
+
+| Area | Observed | Remaining |
+| --- | --- | --- |
+| Y03 | Chrome 159 headless, 16.7 ms median and p95 for both viewport probes. [Proof](https://github.com/robzilla1738/slime/blob/070a28a9/docs/v0.1.0/evidence/orders/Y03/README.md) | Verify 120 fps and one-frame typing on capable displays, high DPI, screen readers, Android and iPhone. |
+| P09 and G09 | Firmware emulation and real Metal readback passed, including negative controls | Physical board, radio, Xtensa and real device loss. Track the separate 64-bit borrowed return bug as correctness work. |
+| X05 | Five WebGPU references and fixed replay passed | Midrange hardware measurements and the remaining platform matrix. |
+| P03, P06, P10 | Upgrade replay, Blood comparison and bootstrap tool checks passed | Complete original corpus, clean bootstrap, cross-platform and performance requirements at the applicable milestone. |
+
 ## Current measurements
 
 The [combined revision](https://github.com/robzilla1738/slime/commit/5893eab7adb9c56c078339e11149e63ca2187ce3) preserves 167 proposals. It has no release sign-off. Earlier results below apply only to their linked revisions.

@@ -7,11 +7,17 @@
     "note": "Check graph construction from ordinary calls",
     "state": "Scope check pending"
   },
+  "G08": {
+    "commit": "e4be547d2c7c0eb103a01deb22b0e514a6836a99",
+    "note": "Placement checkpoint only. Real dispatch, adaptation and measurement remain open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/e4be547d2c7c0eb103a01deb22b0e514a6836a99/docs/v0.1.0/evidence/orders/G08/README.md",
+    "state": "Paused"
+  },
   "G09": {
-    "commit": "b191c061695d8088e40d786a40c7054b75e900a8",
-    "note": "Eight controls include real Metal to scalar recovery after a forced lost submission.",
-    "proof": "https://github.com/robzilla1738/slime/blob/b191c061695d8088e40d786a40c7054b75e900a8/docs/v0.1.0/evidence/orders/G09/README.md",
-    "state": "In review"
+    "commit": "4d474e6c62b216c8ee03993e16ab0e7d0d656836",
+    "note": "12 focused checks including dynamic shapes and capacity, stale completion and real Metal dispatch. Physical failure tests remain open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/4d474e6c62b216c8ee03993e16ab0e7d0d656836/docs/v0.1.0/evidence/orders/G09/README.md",
+    "state": "Implemented"
   },
   "M02": {
     "note": "Check public gradients for structured inputs",
@@ -34,10 +40,10 @@
     "state": "Implemented"
   },
   "P09": {
-    "commit": "a4e741465487c3bd20d6dd5a86b4c04adb598f94",
-    "note": "Firmware passed emulation. Combined builds exposed a 32-bit native view mismatch under repair. Hardware still required.",
-    "proof": "https://github.com/robzilla1738/slime/blob/a4e741465487c3bd20d6dd5a86b4c04adb598f94/docs/v0.1.0/evidence/orders/P09/README.md",
-    "state": "In review"
+    "commit": "fa90153a9939333aab23a723b72c72ec2a2b1f6d",
+    "note": "Emulator proof plus two independent reviews. Companion 32-bit slice layout repair c6235cbd is required. Physical hardware remains open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/fa90153a9939333aab23a723b72c72ec2a2b1f6d/docs/v0.1.0/evidence/orders/P09/README.md",
+    "state": "Implemented"
   },
   "P10": {
     "commit": "e31bdb24a10c182d8ea2616ba1ae37399182e1c9",
@@ -46,8 +52,10 @@
     "state": "Implemented"
   },
   "Q07": {
-    "note": "Mapping inherited obligations to original evidence and outstanding tests.",
-    "state": "Building"
+    "commit": "e0ff245041860524a6ca8317f7190471fb8db4ae",
+    "note": "2,015 inherited records. Candidate binding, validation and tests remain open.",
+    "proof": "https://github.com/robzilla1738/slime/commit/e0ff245041860524a6ca8317f7190471fb8db4ae",
+    "state": "Paused"
   },
   "S04": {
     "note": "Check growable task frames in native and JIT paths",
@@ -58,12 +66,16 @@
     "state": "Scope check pending"
   },
   "X05": {
-    "note": "Typed assets, scene rebuilds and simulation identity.",
-    "state": "Building"
+    "commit": "722391af7e417e3e586b758de127a7f2a9599934",
+    "note": "Nine checks, five GPU references and 260 replay ticks after correcting winding per connected shell. Midrange device proof remains open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/722391af7e417e3e586b758de127a7f2a9599934/docs/v0.1.0/evidence/orders/X05/README.md",
+    "state": "Implemented"
   },
   "Y03": {
-    "note": "One retained Slime model builds for native and web. Both list sizes passed selection, undo and state restore in Wasm.",
-    "state": "Building"
+    "commit": "070a28a9afc14da74cf5ae747357e0e5c5a30cee",
+    "note": "Slime model, browser and SwiftUI hosts. See the evidence for open functionality and hardware.",
+    "proof": "https://github.com/robzilla1738/slime/blob/070a28a9afc14da74cf5ae747357e0e5c5a30cee/docs/v0.1.0/evidence/orders/Y03/README.md",
+    "state": "Paused"
   },
   "Y08": {
     "note": "Check piped child processes on Windows",

@@ -2,22 +2,20 @@
 
 [Qualification backlog](QUALIFICATION-BACKLOG.md) · [Roadmap](ROADMAP.md) · [Development branch](https://github.com/robzilla1738/slime/tree/v0.1.0/development)
 
-**93 of 177 orders have confirmed implementations.** This is a lower bound. Existing provisional work stays visible while its functionality is checked against the brief. An implementation can have focused proof and still need release qualification.
+**96 of 177 orders have confirmed implementations.** This is a lower bound. Existing provisional work stays visible while its functionality is checked against the brief. An implementation can have focused proof and still need release qualification.
 
-Ledger [`9f9ab3d154dc`](https://github.com/robzilla1738/slime/commit/9f9ab3d154dc82eff4c3c0f24f526730425bbb95) records 90 accepted, 44 provisional, 3 building, 5 in review, 0 held and 35 unclaimed.
+Ledger [`a937b1fbd210`](https://github.com/robzilla1738/slime/commit/a937b1fbd210e99cd08c1e75940264d83def2ced) records 90 accepted, 44 provisional, 0 building, 6 in review, 0 held and 37 unclaimed.
 
 Use focused checks for each change. Fix correctness, safety and data loss before dependents use that path. Reserve full cross-platform CI and exhaustive performance comparisons for major integrations and final qualification. The existing acceptance criteria apply throughout.
 
 | Order | Deliverable | Implementation | Qualification |
 | --- | --- | --- | --- |
-| [Q07](work/Q07.md) | Reconcile every inherited promise | Building · Mapping inherited obligations to original evidence and outstanding tests. | Open |
-| [X05](work/X05.md) | Build a real asset and game pipeline | Building · Typed assets, scene rebuilds and simulation identity. | Open |
-| [Y03](work/Y03.md) | Give application authors a shared UI core | Building · One retained Slime model builds for native and web. Both list sizes passed selection, undo and state restore in Wasm. | Open |
-| [G09](work/G09.md) | Recover without repeating effects | [In review](https://github.com/robzilla1738/slime/blob/b191c061695d8088e40d786a40c7054b75e900a8/docs/v0.1.0/evidence/orders/G09/README.md) · Eight controls include real Metal to scalar recovery after a forced lost submission. | Open |
+| [G09](work/G09.md) | Recover without repeating effects | [Implemented](https://github.com/robzilla1738/slime/blob/4d474e6c62b216c8ee03993e16ab0e7d0d656836/docs/v0.1.0/evidence/orders/G09/README.md) · 12 focused checks including dynamic shapes and capacity, stale completion and real Metal dispatch. Physical failure tests remain open. | Open |
 | [P03](work/P03.md) | Offer compatibility checks before an upgrade | [Implemented](https://github.com/robzilla1738/slime/blob/6129c3f7e1e921112be89a8d1b595fa6b8590e65/docs/v0.1.0/evidence/orders/P03/README.md) · Package upgrades, exact case replay, reversible apply and independent per-customer regression passed. Staged transition realism remains a qualification check. | Open |
 | [P06](work/P06.md) | Give Blood users a verified migration path | [Implemented](https://github.com/robzilla1738/slime/blob/a98b9d1697746c74320df3258455e749603d7562/docs/v0.1.0/evidence/orders/P06/README.md) · 7,125 paired fixtures plus 4,225 reviewer cases. Re-review passed. Combined on development. | Open |
-| [P09](work/P09.md) | Make the runtime optional on bare metal | [In review](https://github.com/robzilla1738/slime/blob/a4e741465487c3bd20d6dd5a86b4c04adb598f94/docs/v0.1.0/evidence/orders/P09/README.md) · Firmware passed emulation. Combined builds exposed a 32-bit native view mismatch under repair. Hardware still required. | Open |
+| [P09](work/P09.md) | Make the runtime optional on bare metal | [Implemented](https://github.com/robzilla1738/slime/blob/fa90153a9939333aab23a723b72c72ec2a2b1f6d/docs/v0.1.0/evidence/orders/P09/README.md) · Emulator proof plus two independent reviews. Companion 32-bit slice layout repair c6235cbd is required. Physical hardware remains open. | Open |
 | [P10](work/P10.md) | Let Slime build its own tools | [Implemented](https://github.com/robzilla1738/slime/blob/e31bdb24a10c182d8ea2616ba1ae37399182e1c9/docs/v0.1.0/evidence/orders/P10/README.md) · Slime formatter, lint, manifest reader and compiler analysis passed corpus and independent graph checks. Clean bootstrap and final qualification remain open. | Open |
+| [X05](work/X05.md) | Build a real asset and game pipeline | [Implemented](https://github.com/robzilla1738/slime/blob/722391af7e417e3e586b758de127a7f2a9599934/docs/v0.1.0/evidence/orders/X05/README.md) · Nine checks, five GPU references and 260 replay ticks after correcting winding per connected shell. Midrange device proof remains open. | Open |
 | [B05](work/B05.md) | Make binary ownership visible | Scope check pending | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
 | [C01](work/C01.md) | Shrink and fence the code that must be trusted | Scope check pending | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
 | [C05](work/C05.md) | Prove your own code, one step at a time | Scope check pending | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
@@ -64,7 +62,7 @@ Use focused checks for each change. Fix correctness, safety and data loss before
 | [Z01](work/Z01.md) | Turn Rust code into Slime code | Scope check pending · Check unedited translation and test parity | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
 | [F03](work/F03.md) | Execute one source everywhere | Needs G10, T05 | Open |
 | [F04](work/F04.md) | Make the demonstration independently repeatable | Needs F03, X08 | Open |
-| [G08](work/G08.md) | Choose the cheapest correct execution plan | Ready | Open |
+| [G08](work/G08.md) | Choose the cheapest correct execution plan | [Paused](https://github.com/robzilla1738/slime/blob/e4be547d2c7c0eb103a01deb22b0e514a6836a99/docs/v0.1.0/evidence/orders/G08/README.md) · Placement checkpoint only. Real dispatch, adaptation and measurement remain open. | Open |
 | [G10](work/G10.md) | Make performance explainable at the source | Needs G08, G09 | Open |
 | [G12](work/G12.md) | Run scientific and tensor workloads | Needs G10 | Open |
 | [K01](work/K01.md) | Drivers and boards | Needs P09 | Open |
@@ -77,6 +75,7 @@ Use focused checks for each change. Fix correctness, safety and data loss before
 | [Q04](work/Q04.md) | Qualify installations and devices | Needs P09, X06 | Open |
 | [Q05](work/Q05.md) | Teach from working applications | Needs F03, P03, P06 | Open |
 | [Q06](work/Q06.md) | Build the ecosystem starter set | Needs P03 | Open |
+| [Q07](work/Q07.md) | Reconcile every inherited promise | [Paused](https://github.com/robzilla1738/slime/commit/e0ff245041860524a6ca8317f7190471fb8db4ae) · 2,015 inherited records. Candidate binding, validation and tests remain open. | Open |
 | [Q08](work/Q08.md) | Run change-to-result trials | Needs F03, P06, X08 | Open |
 | [Q09](work/Q09.md) | Rehearse a complete release locally | Needs K02, P10, Q04, Q05, Q06, Q07, X05, X09, Y12, Z02, Z04, Z05, Z06 | Open |
 | [Q10](work/Q10.md) | Decide v0.1.0 on one immutable candidate | Needs F04, Q02, Q03, Q08, Q09, T09, Y12 | Open |
@@ -86,6 +85,7 @@ Use focused checks for each change. Fix correctness, safety and data loss before
 | [X06](work/X06.md) | Run browser games and simulation offline | Needs G09, T05 | Open |
 | [X08](work/X08.md) | Serve an end-to-end product | Needs P03 | Open |
 | [X09](work/X09.md) | Run on-device inference and science | Needs G12, T05 | Open |
+| [Y03](work/Y03.md) | Give application authors a shared UI core | [Paused](https://github.com/robzilla1738/slime/blob/070a28a9afc14da74cf5ae747357e0e5c5a30cee/docs/v0.1.0/evidence/orders/Y03/README.md) · Slime model, browser and SwiftUI hosts. See the evidence for open functionality and hardware. | Open |
 | [Y06](work/Y06.md) | Make data exploration productive | Needs G12 | Open |
 | [Y07](work/Y07.md) | Make games and tools extensible | Needs X05 | Open |
 | [Y09](work/Y09.md) | Make a large codebase pleasant to change | Needs P03 | Open |
