@@ -524,16 +524,48 @@ pub fn emit_forward_binop(
     Some(Operand::copy_local(res))
 }
 
+// Only a completed read of the same element in this block proves its
+// index safe. Stop at any move, indirect write or change of either local.
+// A second checked load can then stay on the nonzero tangent branch.
+fn checked_result_field(ctx: &EmitCtx<'_>, value: &Operand) -> bool {
+    let Operand::Copy(p) = value else { return false };
+    let ty = &ctx.func.locals[p.local.index()].ty;
+    let [Projection::Index(index), Projection::Field(_)] = p.projections.as_slice() else {
+        return matches!(p.projections.as_slice(), [Projection::Field(_)])
+            && matches!(ty, Type::Struct(_));
+    };
+    if !matches!(ty, Type::Array(elem, _) if matches!(elem.as_ref(), Type::Struct(_))) {
+        return false;
+    }
+    let pure = |op: &Operand| matches!(op, Operand::Copy(_) | Operand::Const(_));
+    for stmt in ctx.func.blocks[ctx.cur_bb.index()].stmts.iter().rev() {
+        let Statement::Assign { place, rvalue, .. } = stmt else { return false };
+        if !place.is_plain_local() || place.local == *index || place.local == p.local {
+            return false;
+        }
+        match rvalue {
+            Rvalue::BinaryOp { lhs, rhs, .. } if pure(lhs) && pure(rhs) => {
+                if lhs == value || rhs == value {
+                    return true;
+                }
+            }
+            Rvalue::Use(op) | Rvalue::UnaryOp { operand: op, .. } if pure(op) => {
+                if op == value {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn sqrt_derivative(ctx: &mut EmitCtx<'_>, ty: &Type, seed: Operand, result: Operand) -> LocalId {
     let d = ctx.ensure_local(seed, ty);
-    // The saved result in an iteration frame is a direct struct field.
-    // No writes intervene before its single use. Materialize other
-    // projections eagerly so the zero branch cannot mask an index trap.
-    let y = match &result {
-        Operand::Copy(p)
-            if matches!(p.projections.as_slice(), [Projection::Field(_)])
-                && matches!(ctx.func.locals[p.local.index()].ty, Type::Struct(_)) => result,
-        _ => Operand::copy_local(ctx.ensure_local(result, ty)),
+    let y = if checked_result_field(ctx, &result) {
+        result
+    } else {
+        Operand::copy_local(ctx.ensure_local(result, ty))
     };
     let zero = ctx.binop(BinOp::Eq, Type::Bool, Operand::copy_local(d), fzero(ty));
     let dst = ctx.func.add_local("__ad_sel", ty.clone(), true, ctx.span);

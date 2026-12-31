@@ -554,7 +554,7 @@ pub(super) fn build_checkpointed_reverse(
         // straight loop must check the header marker here.
         let exit_blocks = if straight { std::slice::from_ref(&lp.header) } else { &topo_body };
         if scaled.is_none() {
-            emit_reverse_iter_frame(module, work, exit_blocks, &needs, Some(&took_field), &slot_field, exit_frame, None, active_locals, &adj_local, &map_local, tmap, &rev_info, &mut ctx);
+            emit_reverse_iter_frame(module, work, exit_blocks, &needs, Some(&took_field), &slot_field, &Place::local(exit_frame), None, active_locals, &adj_local, &map_local, tmap, &rev_info, &mut ctx);
         }
         ctx.assign(Place::local(rev_iter), Rvalue::Use(Operand::copy_local(total_iters)));
         // The forward ring already holds the final window. Compute its
@@ -662,10 +662,17 @@ pub(super) fn build_checkpointed_reverse(
 
             sctx.binop(BinOp::CheckedRem, Type::U32, Operand::copy_local(rev_iter), Operand::Const(ConstValue::U32(window_iters as u32)))
         };
-        let loaded = sctx.assign_new("__ad_lf", Type::Struct(iter_sid), Rvalue::Use(Operand::Copy(Place::local(win_buf).index(slot))));
+        // No row can be overwritten during reverse traversal of a
+        // complete window. Its index changes only on the next trip.
+        let row = Place::local(win_buf).index(slot);
+        let frame = if complete && scaled.is_some() {
+            row
+        } else {
+            Place::local(sctx.assign_new("__ad_lf", Type::Struct(iter_sid), Rvalue::Use(Operand::Copy(row))))
+        };
         let guards = (!straight).then_some(&took_field);
-        let product = scaled.as_ref().map(|(slot, scale)| (*slot, scale.emit(&mut sctx, loaded, &slot_field)));
-        emit_reverse_iter_frame(module, work, &topo_body, &needs, guards, &slot_field, loaded, product, active_locals, &adj_local, &map_local, tmap, &rev_info, &mut sctx);
+        let product = scaled.as_ref().map(|(slot, scale)| (*slot, scale.emit(&mut sctx, &frame, &slot_field)));
+        emit_reverse_iter_frame(module, work, &topo_body, &needs, guards, &slot_field, &frame, product, active_locals, &adj_local, &map_local, tmap, &rev_info, &mut sctx);
         let se = sctx.cur_bb;
         sctx.func.blocks[se.index()].set_term(Terminator::Goto(rev_loop_hdr));
     }
