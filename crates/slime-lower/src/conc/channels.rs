@@ -740,6 +740,7 @@ impl<'a> MirLowerCtx<'a> {
                 let cb_name = format!("__lock_cb_{}", self.synth_counter);
                 self.synth_counter += 1;
                 let mut cb = Function::new(cb_name, Type::I64, span);
+                cb.needs = bc.func.needs.clone();
                 let p_ml = cb.add_param("val", ref_ty, true, span);
                 let extra_ml = cb.add_param("extra", Type::U64, false, span);
                 let entry = cb.add_block();
@@ -758,6 +759,8 @@ impl<'a> MirLowerCtx<'a> {
                 if !cbc.terminated {
                     cbc.func.block_mut(cbc.cur_block).set_term(Terminator::Return { value: ret_v, span });
                 }
+                cbc.func.needs = self.helper_needs(&cbc.func);
+                let cb_needs = cbc.func.needs.clone();
                 let cb_fid = self.module.add_function(cbc.func);
                 let h = self.lower_expr(bc, base);
                 let key = format!("__conc_lock_with_{}", cb_fid.0);
@@ -768,6 +771,7 @@ impl<'a> MirLowerCtx<'a> {
                     MirIntrinsic::LockWith { elem_ty, callback: cb_fid },
                     span,
                 );
+                self.module.functions[fid.index()].needs = cb_needs;
                 let out = self.call_stub(bc, fid, vec![h, extra_op], Type::I64, span);
                 if let Some(e) = env {
                     self.drop_env(bc, &e, span);
