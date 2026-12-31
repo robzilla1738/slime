@@ -4373,6 +4373,7 @@
     ],
     "ubuntu-24.04": [
       "ci.yml",
+      "linux-control-shard.yml",
       "offline-kits.yml",
       "pages.yml",
       "qualify-linux.yml",
