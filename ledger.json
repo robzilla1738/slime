@@ -406,6 +406,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/P06/README.md",
    "reviewer": "vmfix"
   },
+  "P10": {
+   "at": "2026-12-31T19:55:36Z",
+   "author": "review_vm",
+   "commit": "e31bdb24a10c182d8ea2616ba1ae37399182e1c9",
+   "evidence": "docs/v0.1.0/evidence/orders/P10/README.md",
+   "reviewer": "hirfix"
+  },
   "Q01": {
    "at": "2026-12-29T05:42:33Z",
    "author": "sage",
@@ -1129,19 +1136,6 @@
     "runtime",
     "runtime/slime-rt-freestanding",
     "tools/freestanding"
-   ]
-  },
-  "P10": {
-   "agent": "review_vm",
-   "branch": "v0.1.0/work/P10-let-slime-build-its-own-tools",
-   "commit": "5559ba631e08538cdb06373e72a90793fade0e43",
-   "evidence": "docs/v0.1.0/evidence/orders/P10/README.md",
-   "since": "2026-12-31T18:53:54Z",
-   "submitted": "2026-12-31T19:06:53Z",
-   "writes": [
-    "docs/v0.1.0/evidence/orders/P10",
-    "packages/bootstrap_tools",
-    "tools/bootstrap"
    ]
   },
   "X05": {
