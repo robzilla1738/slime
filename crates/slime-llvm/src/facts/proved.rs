@@ -863,6 +863,134 @@ fn const_int_bits(c: &ConstValue) -> Option<(i128, u32)> {
     }
 }
 
+fn merge_summary(dst: &mut DirectSummary, src: &DirectSummary) {
+    dst.acyclic &= src.acyclic;
+    dst.has_trap |= src.has_trap;
+    dst.has_global_read |= src.has_global_read;
+    dst.has_global_write |= src.has_global_write;
+    dst.has_arg_read |= src.has_arg_read;
+    dst.has_arg_write |= src.has_arg_write;
+    dst.has_opaque_effect |= src.has_opaque_effect;
+    dst.has_sync |= src.has_sync;
+    dst.has_extern_or_indirect |= src.has_extern_or_indirect;
+}
+
+/// Computes recursion flags (true for cycles and any caller reaching a cycle)
+/// and transitive effect/trap summaries in O(V + E) via iterative Tarjan SCC
+/// and reverse-topological DP.
+fn compute_call_closure(
+    direct: &[DirectSummary],
+    callee_lists: &[Vec<FuncId>],
+) -> (Vec<bool>, Vec<DirectSummary>) {
+    let n = direct.len();
+    debug_assert_eq!(n, callee_lists.len());
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut index_of = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut scc_of = vec![usize::MAX; n];
+    let mut tarjan_stack = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+    let mut next_index = 0usize;
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
+
+    for start in 0..n {
+        if index_of[start] != usize::MAX {
+            continue;
+        }
+        index_of[start] = next_index;
+        low[start] = next_index;
+        next_index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some((u, ei)) = call_stack.last_mut() {
+            let u = *u;
+            if *ei < callee_lists[u].len() {
+                let v = callee_lists[u][*ei].index();
+                *ei += 1;
+                if v >= n {
+                    continue;
+                }
+                if index_of[v] == usize::MAX {
+                    index_of[v] = next_index;
+                    low[v] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(v);
+                    on_stack[v] = true;
+                    call_stack.push((v, 0));
+                } else if on_stack[v] {
+                    low[u] = low[u].min(index_of[v]);
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    low[parent] = low[parent].min(low[u]);
+                }
+                if low[u] == index_of[u] {
+                    let sid = sccs.len();
+                    let mut comp = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        scc_of[w] = sid;
+                        comp.push(w);
+                        if w == u {
+                            break;
+                        }
+                    }
+                    sccs.push(comp);
+                }
+            }
+        }
+    }
+
+    // Tarjan emits sink SCCs first, so cross-SCC callees are already finalized.
+    let mut recursive = vec![false; n];
+    let mut scc_recursive = vec![false; sccs.len()];
+    let mut closure = direct.to_vec();
+
+    for (sid, comp) in sccs.iter().enumerate() {
+        let mut is_rec = comp.len() > 1;
+        let mut agg = direct[comp[0]];
+        for &u in &comp[1..] {
+            merge_summary(&mut agg, &direct[u]);
+        }
+        for &u in comp {
+            for &cid in &callee_lists[u] {
+                let v = cid.index();
+                if v >= n {
+                    agg.has_extern_or_indirect = true;
+                    agg.has_opaque_effect = true;
+                    agg.has_trap = true;
+                    continue;
+                }
+                if v == u {
+                    is_rec = true;
+                }
+                let vsid = scc_of[v];
+                if vsid != sid {
+                    is_rec |= scc_recursive[vsid];
+                    merge_summary(&mut agg, &closure[v]);
+                }
+            }
+        }
+        scc_recursive[sid] = is_rec;
+        for &u in comp {
+            recursive[u] = is_rec;
+            closure[u] = DirectSummary {
+                direct_callees: direct[u].direct_callees,
+                ..agg
+            };
+        }
+    }
+
+    (recursive, closure)
+}
+
 /// Computes proved facts for every function in `module`.
 ///
 /// `extra_exports` lists non-`pub` functions exported externally (such as
@@ -883,98 +1011,7 @@ pub(crate) fn analyze_module(
         callee_lists.push(cs);
     }
 
-    // Detect all direct recursion, mutual recursion, and callers of any recursive SCC.
-    let mut reaches: Vec<HashSet<usize>> = (0..n)
-        .map(|i| {
-            callee_lists[i]
-                .iter()
-                .map(|c| c.index())
-                .filter(|&ci| ci < n)
-                .collect()
-        })
-        .collect();
-    let mut r_changed = true;
-    while r_changed {
-        r_changed = false;
-        let snap = reaches.clone();
-        for i in 0..n {
-            for &j in &snap[i] {
-                for &k in &snap[j] {
-                    if reaches[i].insert(k) {
-                        r_changed = true;
-                    }
-                }
-            }
-        }
-    }
-    let mut recursive = vec![false; n];
-    for i in 0..n {
-        if reaches[i].contains(&i) || reaches[i].iter().any(|&j| reaches[j].contains(&j)) {
-            recursive[i] = true;
-        }
-    }
-
-    // Transitive closure over direct calls for effect/trap summaries.
-    let mut closure = direct.clone();
-    let mut changed = true;
-    let mut iters = 0usize;
-    while changed && iters <= n + 1 {
-        changed = false;
-        iters += 1;
-        let snap = closure.clone();
-        for i in 0..n {
-            for &cid in &callee_lists[i] {
-                let ci = cid.index();
-                if ci == i {
-                    continue;
-                }
-                let Some(cs) = snap.get(ci) else {
-                    if !closure[i].has_extern_or_indirect {
-                        closure[i].has_extern_or_indirect = true;
-                        closure[i].has_opaque_effect = true;
-                        closure[i].has_trap = true;
-                        changed = true;
-                    }
-                    continue;
-                };
-                let cur = &mut closure[i];
-                let before = (
-                    cur.acyclic,
-                    cur.has_trap,
-                    cur.has_global_read,
-                    cur.has_global_write,
-                    cur.has_arg_read,
-                    cur.has_arg_write,
-                    cur.has_opaque_effect,
-                    cur.has_sync,
-                    cur.has_extern_or_indirect,
-                );
-                cur.acyclic &= cs.acyclic;
-                cur.has_trap |= cs.has_trap;
-                cur.has_global_read |= cs.has_global_read;
-                cur.has_global_write |= cs.has_global_write;
-                cur.has_arg_read |= cs.has_arg_read;
-                cur.has_arg_write |= cs.has_arg_write;
-                cur.has_opaque_effect |= cs.has_opaque_effect;
-                cur.has_sync |= cs.has_sync;
-                cur.has_extern_or_indirect |= cs.has_extern_or_indirect;
-                let after = (
-                    cur.acyclic,
-                    cur.has_trap,
-                    cur.has_global_read,
-                    cur.has_global_write,
-                    cur.has_arg_read,
-                    cur.has_arg_write,
-                    cur.has_opaque_effect,
-                    cur.has_sync,
-                    cur.has_extern_or_indirect,
-                );
-                if before != after {
-                    changed = true;
-                }
-            }
-        }
-    }
+    let (recursive, closure) = compute_call_closure(&direct, &callee_lists);
 
     // Collect constant argument ranges for strictly internal non-address-taken functions.
     type CallArgRanges = Vec<Option<(i128, i128, u32)>>;
@@ -1176,5 +1213,138 @@ pub(crate) fn analyze_module(
     ModuleFacts {
         fns,
         common_attrs: common_attrs.unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brute_force_closure(
+        direct: &[DirectSummary],
+        callee_lists: &[Vec<FuncId>],
+    ) -> (Vec<bool>, Vec<DirectSummary>) {
+        let n = direct.len();
+        let mut reaches: Vec<HashSet<usize>> = (0..n)
+            .map(|i| callee_lists[i].iter().map(|c| c.index()).filter(|&ci| ci < n).collect())
+            .collect();
+        let mut r_changed = true;
+        while r_changed {
+            r_changed = false;
+            let snap = reaches.clone();
+            for i in 0..n {
+                for &j in &snap[i] {
+                    for &k in &snap[j] {
+                        if reaches[i].insert(k) {
+                            r_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        let recursive: Vec<bool> = (0..n)
+            .map(|i| reaches[i].contains(&i) || reaches[i].iter().any(|&j| reaches[j].contains(&j)))
+            .collect();
+        let mut closure = direct.to_vec();
+        let mut changed = true;
+        let mut iters = 0usize;
+        while changed && iters <= n + 1 {
+            changed = false;
+            iters += 1;
+            let snap = closure.clone();
+            for i in 0..n {
+                for &cid in &callee_lists[i] {
+                    let ci = cid.index();
+                    if ci == i {
+                        continue;
+                    }
+                    let before = summary_tuple(&closure[i]);
+                    let Some(cs) = snap.get(ci) else {
+                        closure[i].has_extern_or_indirect = true;
+                        closure[i].has_opaque_effect = true;
+                        closure[i].has_trap = true;
+                        if before != summary_tuple(&closure[i]) {
+                            changed = true;
+                        }
+                        continue;
+                    };
+                    merge_summary(&mut closure[i], cs);
+                    if before != summary_tuple(&closure[i]) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        (recursive, closure)
+    }
+
+    fn summary_tuple(s: &DirectSummary) -> (bool, bool, bool, bool, bool, bool, bool, bool, bool, usize) {
+        (
+            s.acyclic,
+            s.has_trap,
+            s.has_global_read,
+            s.has_global_write,
+            s.has_arg_read,
+            s.has_arg_write,
+            s.has_opaque_effect,
+            s.has_sync,
+            s.has_extern_or_indirect,
+            s.direct_callees,
+        )
+    }
+
+    fn next_rand(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    #[test]
+    fn tarjan_scc_closure_matches_bruteforce_oracle() {
+        let (r0, c0) = compute_call_closure(&[], &[]);
+        assert!(r0.is_empty() && c0.is_empty());
+
+        let mut seed = 0x51a7_e018_beef_cafe_u64;
+        for case in 0..500usize {
+            let n = if case < 4 { case + 1 } else { (next_rand(&mut seed) as usize % 18) + 1 };
+            let mut direct = Vec::with_capacity(n);
+            let mut callee_lists = Vec::with_capacity(n);
+            for i in 0..n {
+                let mut edges = Vec::new();
+                let edge_count = next_rand(&mut seed) as usize % 4;
+                for _ in 0..edge_count {
+                    // Occasionally emit an out-of-bounds FuncId to test unknown callees.
+                    let target = if next_rand(&mut seed) % 19 == 0 {
+                        n + (next_rand(&mut seed) as usize % 3)
+                    } else {
+                        next_rand(&mut seed) as usize % n
+                    };
+                    edges.push(FuncId(target as u32));
+                }
+                let bits = next_rand(&mut seed);
+                direct.push(DirectSummary {
+                    acyclic: bits & 1 != 0,
+                    has_trap: bits & 2 != 0,
+                    has_global_read: bits & 4 != 0,
+                    has_global_write: bits & 8 != 0,
+                    has_arg_read: bits & 16 != 0,
+                    has_arg_write: bits & 32 != 0,
+                    has_opaque_effect: bits & 64 != 0,
+                    has_sync: bits & 128 != 0,
+                    has_extern_or_indirect: bits & 256 != 0,
+                    direct_callees: i + edges.len(),
+                });
+                callee_lists.push(edges);
+            }
+            let (exp_rec, exp_cl) = brute_force_closure(&direct, &callee_lists);
+            let (got_rec, got_cl) = compute_call_closure(&direct, &callee_lists);
+            assert_eq!(got_rec, exp_rec, "case {case} recursive mismatch");
+            let exp_t: Vec<_> = exp_cl.iter().map(summary_tuple).collect();
+            let got_t: Vec<_> = got_cl.iter().map(summary_tuple).collect();
+            assert_eq!(got_t, exp_t, "case {case} closure mismatch");
+        }
     }
 }
