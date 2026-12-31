@@ -533,82 +533,116 @@ impl Checker<'_> {
     }
 
     pub(crate) fn check_gpu_print_reachability(&mut self) {
-        let gpu_roots: Vec<DefId> = self
+        let mut gpu_roots: Vec<DefId> = self
             .hir
             .fns
             .iter()
-            .filter(|(_, f)| f.attrs.gpu_stage.is_some())
+            .filter(|(_, f)| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu)
             .map(|(&id, _)| id)
             .collect();
         if gpu_roots.is_empty() {
             return;
         }
-        fn scan_block(
-            checker: &Checker<'_>,
-            block: &HirBlock,
-            print_span: &mut Option<Span>,
-            callees: &mut Vec<DefId>,
-        ) {
+        gpu_roots.sort_unstable();
+        #[derive(Default)]
+        struct GpuScan {
+            host_io_span: Option<Span>,
+            extern_span: Option<Span>,
+            callees: Vec<DefId>,
+            direct_callees: Vec<DefId>,
+        }
+        fn is_extern_fn(checker: &Checker<'_>, did: DefId) -> bool {
+            checker
+                .hir
+                .def(did)
+                .is_some_and(|d| d.kind == slime_hir::DefKind::ExternFn)
+        }
+        fn scan_block(checker: &Checker<'_>, block: &HirBlock, out: &mut GpuScan) {
             for s in &block.stmts {
                 match &s.kind {
                     HirStmtKind::Let { init, else_branch, .. } => {
-                        scan_expr(checker, init, print_span, callees);
+                        scan_expr(checker, init, out);
                         if let Some(eb) = else_branch {
-                            scan_block(checker, eb, print_span, callees);
+                            scan_block(checker, eb, out);
                         }
                     }
                     HirStmtKind::Expr { expr, .. }
                     | HirStmtKind::Defer { body: expr }
                     | HirStmtKind::ErrDefer { body: expr } => {
-                        scan_expr(checker, expr, print_span, callees);
+                        scan_expr(checker, expr, out);
                     }
                     HirStmtKind::Assign { target, value, .. } => {
-                        scan_expr(checker, target, print_span, callees);
-                        scan_expr(checker, value, print_span, callees);
+                        scan_expr(checker, target, out);
+                        scan_expr(checker, value, out);
                     }
                     HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
                 }
             }
             if let Some(t) = &block.tail {
-                scan_expr(checker, t, print_span, callees);
+                scan_expr(checker, t, out);
             }
         }
-        fn scan_expr(
-            checker: &Checker<'_>,
-            expr: &HirExpr,
-            print_span: &mut Option<Span>,
-            callees: &mut Vec<DefId>,
-        ) {
+        fn scan_expr(checker: &Checker<'_>, expr: &HirExpr, out: &mut GpuScan) {
             match &expr.kind {
+                HirExprKind::Path { res, .. } => {
+                    if let Resolution::Def(did) = res {
+                        if is_extern_fn(checker, *did) {
+                            if out.extern_span.is_none() {
+                                out.extern_span = Some(expr.span);
+                            }
+                        } else if checker.hir.fns.contains_key(did) {
+                            out.callees.push(*did);
+                        }
+                    }
+                }
                 HirExprKind::Call { callee, args, .. } => {
                     match &callee.kind {
                         HirExprKind::Path {
-                            res: Resolution::Builtin(BuiltinSym::FnPrint | BuiltinSym::FnPrintln),
+                            res:
+                                Resolution::Builtin(
+                                    BuiltinSym::FnPrint
+                                    | BuiltinSym::FnPrintln
+                                    | BuiltinSym::FnDbg
+                                    | BuiltinSym::FnFmtInto,
+                                ),
                             ..
-                        } if print_span.is_none() => {
-                            *print_span = Some(expr.span);
+                        } if out.host_io_span.is_none() => {
+                            out.host_io_span = Some(expr.span);
                         }
                         HirExprKind::Path {
                             res: Resolution::Def(did),
                             ..
-                        } => callees.push(*did),
-                        _ => scan_expr(checker, callee, print_span, callees),
+                        } => {
+                            if is_extern_fn(checker, *did) {
+                                if out.extern_span.is_none() {
+                                    out.extern_span = Some(expr.span);
+                                }
+                            } else {
+                                out.callees.push(*did);
+                                out.direct_callees.push(*did);
+                            }
+                        }
+                        _ => scan_expr(checker, callee, out),
                     }
                     for a in args {
-                        scan_expr(checker, &a.value, print_span, callees);
+                        scan_expr(checker, &a.value, out);
                     }
                 }
                 HirExprKind::MethodCall { base, method, args, .. } => {
-                    scan_expr(checker, base, print_span, callees);
+                    scan_expr(checker, base, out);
                     if let Some(base_ty) = checker.expr_types.get(&base.id) {
-                        let resolved = checker.tctx.resolve(base_ty);
-                        let owner = match resolved {
-                            Ty::Named(did, _) => Some(did),
-                            Ty::TypeRef(inner) => match checker.tctx.resolve(&inner) {
-                                Ty::Named(did, _) => Some(did),
-                                _ => None,
-                            },
-                            _ => None,
+                        let mut resolved = checker.tctx.resolve(base_ty);
+                        let owner = loop {
+                            match resolved {
+                                Ty::Named(did, _) => break Some(did),
+                                Ty::TypeRef(inner)
+                                | Ty::View(inner)
+                                | Ty::MutView(inner)
+                                | Ty::Owned(inner) => {
+                                    resolved = checker.tctx.resolve(&inner);
+                                }
+                                _ => break None,
+                            }
                         };
                         if let Some(owner) = owner {
                             if let Some(&tid) = checker.call_trait_ids.get(&expr.id) {
@@ -617,131 +651,290 @@ impl Checker<'_> {
                                 {
                                     for c in cands {
                                         if c.trait_id == tid {
-                                            callees.push(c.fn_id);
+                                            out.callees.push(c.fn_id);
+                                            out.direct_callees.push(c.fn_id);
                                         }
                                     }
                                 }
                             } else if let Some(&mid) =
                                 checker.hir.inherent_methods.get(&(owner, method.clone()))
                             {
-                                callees.push(mid);
+                                out.callees.push(mid);
+                                out.direct_callees.push(mid);
                             } else if let Some(cands) =
                                 checker.hir.all_trait_impl_methods.get(&(owner, method.clone()))
                             {
                                 for c in cands {
-                                    callees.push(c.fn_id);
+                                    out.callees.push(c.fn_id);
+                                    if cands.len() == 1 {
+                                        out.direct_callees.push(c.fn_id);
+                                    }
                                 }
                             } else if let Some(&(_, mid)) =
                                 checker.hir.trait_impl_methods.get(&(owner, method.clone()))
                             {
-                                callees.push(mid);
+                                out.callees.push(mid);
+                                out.direct_callees.push(mid);
                             }
                         }
                     }
                     for a in args {
-                        scan_expr(checker, &a.value, print_span, callees);
+                        scan_expr(checker, &a.value, out);
                     }
                 }
                 HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => {
-                    scan_block(checker, b, print_span, callees);
+                    scan_block(checker, b, out);
                 }
                 HirExprKind::If { cond, then_branch, else_branch, .. } => {
-                    scan_expr(checker, cond, print_span, callees);
-                    scan_block(checker, then_branch, print_span, callees);
+                    scan_expr(checker, cond, out);
+                    scan_block(checker, then_branch, out);
                     if let Some(e) = else_branch {
-                        scan_expr(checker, e, print_span, callees);
+                        scan_expr(checker, e, out);
                     }
                 }
                 HirExprKind::While { cond, body, .. } => {
-                    scan_expr(checker, cond, print_span, callees);
-                    scan_block(checker, body, print_span, callees);
+                    scan_expr(checker, cond, out);
+                    scan_block(checker, body, out);
                 }
                 HirExprKind::For { iter, body, .. } => {
-                    scan_expr(checker, iter, print_span, callees);
-                    scan_block(checker, body, print_span, callees);
+                    scan_expr(checker, iter, out);
+                    scan_block(checker, body, out);
                 }
                 HirExprKind::Match { scrutinee, arms } => {
-                    scan_expr(checker, scrutinee, print_span, callees);
+                    scan_expr(checker, scrutinee, out);
                     for a in arms {
                         if let Some(g) = &a.guard {
-                            scan_expr(checker, g, print_span, callees);
+                            scan_expr(checker, g, out);
                         }
-                        scan_expr(checker, &a.body, print_span, callees);
+                        scan_expr(checker, &a.body, out);
                     }
                 }
                 HirExprKind::Binary { lhs, rhs, .. } => {
-                    scan_expr(checker, lhs, print_span, callees);
-                    scan_expr(checker, rhs, print_span, callees);
+                    scan_expr(checker, lhs, out);
+                    scan_expr(checker, rhs, out);
                 }
                 HirExprKind::Unary { expr: e, .. }
                 | HirExprKind::Try(e)
                 | HirExprKind::Field { base: e, .. }
                 | HirExprKind::TypeApply { expr: e, .. }
                 | HirExprKind::Closure { body: e, .. } => {
-                    scan_expr(checker, e, print_span, callees);
+                    scan_expr(checker, e, out);
                 }
                 HirExprKind::Index { base, index } => {
-                    scan_expr(checker, base, print_span, callees);
-                    scan_expr(checker, index, print_span, callees);
+                    scan_expr(checker, base, out);
+                    scan_expr(checker, index, out);
                 }
                 HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
                     for e in es {
-                        scan_expr(checker, e, print_span, callees);
+                        scan_expr(checker, e, out);
                     }
                 }
                 HirExprKind::StructLit { fields, rest, .. } => {
                     for (_, e, _) in fields {
-                        scan_expr(checker, e, print_span, callees);
+                        scan_expr(checker, e, out);
                     }
                     if let Some(r) = rest {
-                        scan_expr(checker, r, print_span, callees);
+                        scan_expr(checker, r, out);
                     }
                 }
                 HirExprKind::ArrayRepeat { value, count, .. } => {
-                    scan_expr(checker, value, print_span, callees);
-                    scan_expr(checker, count, print_span, callees);
+                    scan_expr(checker, value, out);
+                    scan_expr(checker, count, out);
                 }
                 HirExprKind::MapLit(entries) => {
                     for (k, v) in entries {
-                        scan_expr(checker, k, print_span, callees);
-                        scan_expr(checker, v, print_span, callees);
+                        scan_expr(checker, k, out);
+                        scan_expr(checker, v, out);
                     }
                 }
                 HirExprKind::Return(Some(e))
                 | HirExprKind::Break { value: Some(e), .. }
                 | HirExprKind::Yield(e) => {
-                    scan_expr(checker, e, print_span, callees);
+                    scan_expr(checker, e, out);
                 }
-                _ => {}
+                HirExprKind::Range { start, end, .. } => {
+                    if let Some(s) = start {
+                        scan_expr(checker, s, out);
+                    }
+                    if let Some(e) = end {
+                        scan_expr(checker, e, out);
+                    }
+                }
+                HirExprKind::FormatString { parts } => {
+                    for p in parts {
+                        if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
+                            scan_expr(checker, inner, out);
+                        }
+                    }
+                }
+                HirExprKind::Assert { cond, message } => {
+                    scan_expr(checker, cond, out);
+                    if let Some(m) = message {
+                        scan_expr(checker, m, out);
+                    }
+                }
+                HirExprKind::EnumShorthand { args, .. } => {
+                    for a in args.iter().flatten() {
+                        scan_expr(checker, &a.value, out);
+                    }
+                }
+                HirExprKind::Provide { providers, body } => {
+                    for p in providers {
+                        scan_expr(checker, p, out);
+                    }
+                    scan_block(checker, body, out);
+                }
+                HirExprKind::When { cond, then_branch, else_branch, .. } => {
+                    let active = checker
+                        .hir
+                        .file_target_contexts
+                        .get(&expr.span.file)
+                        .or(checker.hir.target_context.as_ref())
+                        .map(|ctx| cond.eval(ctx));
+                    if active != Some(false) {
+                        scan_block(checker, then_branch, out);
+                    }
+                    if active != Some(true) {
+                        if let Some(other) = else_branch {
+                            scan_expr(checker, other, out);
+                        }
+                    }
+                }
+                HirExprKind::ComptimeFor { body, .. } => scan_block(checker, body, out),
+                HirExprKind::FieldProject { base, .. } => scan_expr(checker, base, out),
+                HirExprKind::Literal(_)
+                | HirExprKind::Continue { .. }
+                | HirExprKind::Break { value: None, .. }
+                | HirExprKind::Return(None)
+                | HirExprKind::Error => {}
             }
         }
+        fn find_cycle(
+            node: DefId,
+            adj: &HashMap<DefId, Vec<DefId>>,
+            color: &mut HashMap<DefId, u8>,
+        ) -> Option<DefId> {
+            color.insert(node, 1);
+            if let Some(nexts) = adj.get(&node) {
+                for &n in nexts {
+                    match color.get(&n).copied().unwrap_or(0) {
+                        1 => return Some(n),
+                        0 => {
+                            if let Some(cyc) = find_cycle(n, adj, color) {
+                                return Some(cyc);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            color.insert(node, 2);
+            None
+        }
         for root in gpu_roots {
+            let Some(root_fn) = self.hir.fns.get(&root) else { continue };
+            let root_name = root_fn.name.as_str();
+            let root_is_gpu_stage = root_fn.attrs.gpu_stage.is_some();
             let mut visited = HashSet::new();
             let mut stack = vec![root];
+            let mut adj: HashMap<DefId, Vec<DefId>> = HashMap::new();
             visited.insert(root);
             while let Some(fid) = stack.pop() {
                 let Some(f) = self.hir.fns.get(&fid) else { continue };
-                let Some(body) = &f.body else { continue };
-                let mut print_span = None;
-                let mut callees = Vec::new();
-                scan_block(self, body, &mut print_span, &mut callees);
-                if fid != root {
-                    if let Some(sp) = print_span {
-                        let root_name = self.hir.fns.get(&root).map_or("?", |rf| rf.name.as_str());
-                        self.diagnostics.push(
-                            Diagnostic::error(format!(
-                                "@gpu function `{root_name}` transitively reaches host I/O (`print`/`println`) in `{}`",
-                                f.name
-                            ))
+                if !f.needs.is_empty() {
+                    let msg = if fid == root {
+                        format!(
+                            "@gpu function `{root_name}` cannot declare capabilities {:?} (missing feature: host_capabilities)",
+                            f.needs
+                        )
+                    } else {
+                        format!(
+                            "@gpu function `{root_name}` reaches `{}` which declares capabilities {:?} (missing feature: host_capabilities)",
+                            f.name, f.needs
+                        )
+                    };
+                    self.diagnostics.push(
+                        Diagnostic::error(msg)
                             .with_code("E_GPU_EFFECT")
-                            .with_primary(sp, "forbidden host I/O reachable from `@gpu`"),
+                            .with_primary(f.span, "forbidden host capability in `@gpu` call graph")
+                            .with_note("missing_feature=host_capabilities"),
+                    );
+                } else if self
+                    .inferred_caps
+                    .get(&fid)
+                    .is_some_and(|caps| !caps.is_empty())
+                {
+                    let caps = &self.inferred_caps[&fid];
+                    let msg = if fid == root {
+                        format!(
+                            "@gpu function `{root_name}` requires inferred capabilities {caps:?} (missing feature: host_capabilities)"
+                        )
+                    } else {
+                        format!(
+                            "@gpu function `{root_name}` reaches `{}` which requires inferred capabilities {caps:?} (missing feature: host_capabilities)",
+                            f.name
+                        )
+                    };
+                    self.diagnostics.push(
+                        Diagnostic::error(msg)
+                            .with_code("E_GPU_EFFECT")
+                            .with_primary(f.span, "forbidden host capability in `@gpu` call graph")
+                            .with_note("missing_feature=host_capabilities"),
+                    );
+                }
+                let Some(body) = &f.body else { continue };
+                let mut scan = GpuScan::default();
+                scan_block(self, body, &mut scan);
+                if fid != root || !root_is_gpu_stage {
+                    if let Some(sp) = scan.host_io_span {
+                        let msg = if fid == root {
+                            format!(
+                                "@gpu function `{root_name}` cannot perform host I/O (`print`/`println`/`dbg`/`fmt_into`) (missing feature: host_io)"
+                            )
+                        } else {
+                            format!(
+                                "@gpu function `{root_name}` transitively reaches host I/O (`print`/`println`/`dbg`/`fmt_into`) in `{}`",
+                                f.name
+                            )
+                        };
+                        self.diagnostics.push(
+                            Diagnostic::error(msg)
+                                .with_code("E_GPU_EFFECT")
+                                .with_primary(sp, "forbidden host I/O reachable from `@gpu`")
+                                .with_note("missing_feature=host_io"),
                         );
                     }
                 }
-                for cid in callees {
+                if let Some(sp) = scan.extern_span {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "@gpu function `{root_name}` cannot call `extern \"c\"` function from `{}` (missing feature: host_ffi)",
+                            f.name
+                        ))
+                        .with_code("E_GPU_ILLEGAL_OP")
+                        .with_primary(sp, "forbidden host FFI call reachable from `@gpu`")
+                        .with_note("missing_feature=host_ffi"),
+                    );
+                }
+                adj.insert(fid, scan.direct_callees);
+                for cid in scan.callees {
                     if visited.insert(cid) {
                         stack.push(cid);
                     }
+                }
+            }
+            let mut color = HashMap::new();
+            if let Some(cyc) = find_cycle(root, &adj, &mut color) {
+                if let Some(cyc_fn) = self.hir.fns.get(&cyc) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "@gpu entry `{root_name}` reaches recursive call involving `{}` (missing feature: recursion)",
+                            cyc_fn.name
+                        ))
+                        .with_code("E_GPU_RECURSION")
+                        .with_primary(cyc_fn.span, "recursion is illegal in `@gpu` call graphs")
+                        .with_note("missing_feature=recursion"),
+                    );
                 }
             }
         }
