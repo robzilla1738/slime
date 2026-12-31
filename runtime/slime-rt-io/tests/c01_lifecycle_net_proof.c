@@ -51,12 +51,27 @@ int main(void) {
     assert(slime_cap_process_shutdown_escalated() == 0u);
     assert(slime_cap_process_signal_count(SLIME_SIG_TERMINATE) == 0u);
 
-    /* Wire wake fd directly into net_v1 and verify reset clears cleanly. */
+    /* Wire wake fd directly into net_v1 and prove slime_net_v1_wait wakes promptly. */
     slime_net_v1_set_signal_wake_fd((int)wfd);
-    slime_net_v1_set_signal_wake_fd(-1);
-
-    /* Notify, inspect, drain, and verify phase + snapshot + mark_stopped. */
+    slime_net_v1_t *net = NULL;
+    assert(slime_net_v1_create_loopback(4u, &net) == SLIME_IO_OK && net != NULL);
+    uint64_t lst = 0u;
+    slime_sockaddr_t bound;
+    memset(&bound, 0, sizeof(bound));
+    assert(slime_net_v1_tcp_listen_addr(net, "127.0.0.1:0", 11u, &lst, &bound) == SLIME_IO_OK);
     slime_lifecycle_notify(SLIME_SIG_TERMINATE);
+    uint64_t t0 = slime_lifecycle_now_ns();
+    uint32_t kind = 99u;
+    uint64_t out_s = 0u;
+    assert(slime_net_v1_wait(
+        net, lst, NULL, 0u, NULL, t0 + 1000000000ULL, &kind, &out_s, NULL, 0u, NULL, NULL) == SLIME_IO_OK);
+    uint64_t dt_ms = (slime_lifecycle_now_ns() - t0) / 1000000ULL;
+    assert(kind == SLIME_WAIT_TIME_UP && dt_ms < 250u);
+    slime_net_v1_set_signal_wake_fd(-1);
+    assert(slime_net_v1_listener_close(net, lst) == SLIME_IO_OK);
+    slime_net_v1_destroy(net);
+
+    /* Inspect, drain, and verify phase + snapshot + mark_stopped. */
     assert(slime_lifecycle_first_shutdown_signal() == SLIME_SIG_TERMINATE);
     assert(slime_lifecycle_shutdown_count() == 1u);
     assert(slime_cap_process_shutdown_count() == 1u);
