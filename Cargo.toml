@@ -29,6 +29,7 @@ members = [
     "crates/slime-fuzz",
     "crates/slime-migrate",
     "crates/slime-live",
+    "tools/test-allocator",
 ]
 
 [workspace.package]
