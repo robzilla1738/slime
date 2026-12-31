@@ -614,3 +614,247 @@ pub fn ambig_not(t: &Tok) -> bool {
     assert_eq!(rep.dirty_prod_by_diag.get("M_DEREF").copied(), Some(1));
     assert_eq!(rep.dirty_prod_by_diag.get("M_AMBIGUOUS_NOT").copied(), Some(1));
 }
+
+#[test]
+fn wave3_r2_slice_none_diverging_fallback_and_nested_subpat() {
+    let rs = r#"
+pub fn mixed_opt_arms(opt: Option<&[i32]>) -> i32 {
+    match opt {
+        Some([a, b]) => a + b,
+        Some([x, ..]) => x,
+        None => -99i32,
+    }
+}
+
+pub fn rest_only(s: &[i32]) -> i32 {
+    match s {
+        [rest @ ..] => rest.len() as i32,
+    }
+}
+
+pub fn both_ends_rest(s: &[i32]) -> i32 {
+    match s {
+        [a, mid @ .., b] => a + b + (mid.len() as i32),
+        [x] => x,
+        [] => 0i32,
+    }
+}
+
+pub fn non_exhaustive_trap(s: &[i32]) -> i32 {
+    match s {
+        [a, b] => a + b,
+    }
+}
+
+pub fn bad_nested_subpat(s: &[Option<i32>]) -> i32 {
+    match s {
+        [Some(x @ 1i32), _] => x,
+        _ => 0i32,
+    }
+}
+"#;
+    let m = translate_source(rs, "src/slice_r2.rs", &MigrateOptions::default()).expect("translate");
+    let by_fn = |name: &str| {
+        m.functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing fn {name}"))
+    };
+    assert!(
+        by_fn("bad_nested_subpat")
+            .diag_codes
+            .contains(&"M_UNSUPPORTED_PAT".to_owned()),
+        "nested subpat must keep M_UNSUPPORTED_PAT: {:?}",
+        by_fn("bad_nested_subpat")
+    );
+    assert!(
+        !m.slime_source.contains("let None ="),
+        "None must not be lowered as binding:\n{}",
+        m.slime_source
+    );
+
+    let exec_prog = format!(
+        "{}\nfn main() {{\n\
+           let empty: Vec<i32> = Vec.new()\n\
+           let one = [7i32]\n\
+           let two = [3i32, 4i32]\n\
+           let four = [10i32, 1i32, 2i32, 20i32]\n\
+           println(\"{{mixed_opt_arms(Some(two.as_slice()))}}\")\n\
+           println(\"{{mixed_opt_arms(Some(four.as_slice()))}}\")\n\
+           println(\"{{mixed_opt_arms(None)}}\")\n\
+           println(\"{{rest_only(four.as_slice())}}\")\n\
+           println(\"{{both_ends_rest(empty.as_slice())}}\")\n\
+           println(\"{{both_ends_rest(one.as_slice())}}\")\n\
+           println(\"{{both_ends_rest(four.as_slice())}}\")\n\
+           println(\"{{non_exhaustive_trap(two.as_slice())}}\")\n\
+         }}\n",
+        m.slime_source
+    );
+    let out = run_slime_file(&exec_prog, "slice_r2_ok");
+    let got: Vec<&str> = out.lines().collect();
+    assert_eq!(got, vec!["7", "10", "-99", "4", "0", "7", "32", "7"]);
+
+    // Verify non_exhaustive_trap actually traps (non-zero exit) when unmatched.
+    let trap_prog = format!(
+        "{}\nfn main() {{\n\
+           let three = [1i32, 2i32, 3i32]\n\
+           println(\"{{non_exhaustive_trap(three.as_slice())}}\")\n\
+         }}\n",
+        m.slime_source
+    );
+    let dir = temp_dir("slice_r2_trap");
+    let path = dir.join("main.slime");
+    fs::write(&path, &trap_prog).expect("write trap");
+    let trap_out = Command::new(slime_bin())
+        .args(["run", path.to_str().expect("utf8")])
+        .output()
+        .expect("run trap");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        !trap_out.status.success(),
+        "non_exhaustive_trap must trap on unmatched length:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&trap_out.stdout),
+        String::from_utf8_lossy(&trap_out.stderr)
+    );
+}
+
+#[test]
+fn wave3_r2_safe_deref_adversarial_probes_stay_flagged() {
+    let rs = r#"
+pub struct BoxWrap(pub Box<i32>);
+
+pub struct Inner {
+    pub boxes: Vec<Box<i32>>,
+    pub opt_box: Option<Box<i32>>,
+    pub mut_raw: *mut i32,
+}
+
+pub fn get_safe_ref<'a>(x: &'a i32) -> &'a i32 { x }
+
+impl Inner {
+    pub fn deref_iter_box_vec(&self) -> i32 {
+        let mut s = 0i32;
+        for b in self.boxes.iter() {
+            s += **b;
+        }
+        s
+    }
+
+    pub fn deref_iter_box_vec_ref(&self) -> i32 {
+        let mut s = 0i32;
+        for b in &self.boxes {
+            s += **b;
+        }
+        s
+    }
+
+    pub fn deref_match_opt_box(&self) -> i32 {
+        match &self.opt_box {
+            Some(b) => **b,
+            None => 0i32,
+        }
+    }
+
+    pub fn deref_match_box_wrap(&self, w: &BoxWrap) -> i32 {
+        match w {
+            BoxWrap(b) => **b,
+        }
+    }
+
+    pub fn deref_match_qual_struct(&self) -> i32 {
+        match self {
+            mymod::Inner { mut_raw, .. } => *mut_raw,
+        }
+    }
+
+    pub fn deref_local_shadow_fn(&self, get_safe_ref: fn() -> *mut i32) -> i32 {
+        *get_safe_ref()
+    }
+}
+"#;
+    let m = translate_source(rs, "src/deref_r2.rs", &MigrateOptions::default()).expect("translate");
+    for dirty in [
+        "Inner.deref_iter_box_vec",
+        "Inner.deref_iter_box_vec_ref",
+        "Inner.deref_match_opt_box",
+        "Inner.deref_match_box_wrap",
+        "Inner.deref_match_qual_struct",
+        "Inner.deref_local_shadow_fn",
+    ] {
+        let f = m
+            .functions
+            .iter()
+            .find(|f| f.name == dirty)
+            .unwrap_or_else(|| panic!("missing fn {dirty}"));
+        assert!(
+            f.diag_codes.contains(&"M_DEREF".to_owned()),
+            "{dirty} must keep M_DEREF flagged: {f:?}"
+        );
+    }
+}
+
+#[test]
+fn wave3_r2_nested_fn_diag_stack_and_submod_solo_mod_rs() {
+    let dir = temp_dir("r2_stack_submod");
+    let sub = dir.join("src/a/b");
+    fs::create_dir_all(&sub).expect("mkdir sub");
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"r2pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlicense = \"MIT\"\n",
+    )
+    .expect("Cargo.toml");
+    fs::write(dir.join("src/lib.rs"), "pub mod a;\n").expect("lib.rs");
+    fs::write(
+        dir.join("src/a/mod.rs"),
+        "pub struct RootTok { pub v: i32 }\npub mod b;\n",
+    )
+    .expect("a/mod.rs");
+    fs::write(
+        sub.join("mod.rs"),
+        r#"
+use super::RootTok;
+
+pub fn make_tok(v: i32) -> RootTok {
+    RootTok { v }
+}
+
+pub fn outer_hides_unsafe() {
+    unsafe { ext_call() }
+    fn inner_clean() {}
+    inner_clean();
+}
+
+pub fn outer_clean_inner_never() {
+    fn inner_never() -> ! { loop {} }
+    let _ = inner_never;
+}
+"#,
+    )
+    .expect("a/b/mod.rs");
+    let out = dir.join("out");
+    let rep = translate_crate(&dir, &out, &MigrateOptions::default()).expect("translate crate");
+    let root_extracted = out.join("src/a/_crate_root.slime").is_file();
+    let b_mod = fs::read_to_string(out.join("src/a/b/mod.slime")).expect("read b/mod.slime");
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(rep.prod_fns_total, 5);
+    assert_eq!(
+        rep.prod_fns_clean, 3,
+        "outer_hides_unsafe and inner_never must be dirty: {:?}",
+        rep.dirty_prod_by_diag
+    );
+    assert_eq!(rep.dirty_prod_by_diag.get("M_UNSAFE").copied(), Some(1));
+    assert_eq!(rep.dirty_prod_by_diag.get("M_NEVER_TYPE").copied(), Some(1));
+    for (k, &v) in &rep.dirty_prod_by_diag {
+        let raw = rep.diag_counts.get(k).copied().unwrap_or(0);
+        assert!(v <= raw, "dirty_prod_by_diag[{k}] ({v}) > diag_counts[{k}] ({raw})");
+    }
+    assert!(
+        root_extracted,
+        "solo src/a/b/mod.rs importing super::RootTok should extract src/a/_crate_root.slime"
+    );
+    assert!(
+        b_mod.contains("_crate_root"),
+        "src/a/b/mod.slime should rewrite super::RootTok to _crate_root:\n{b_mod}"
+    );
+}

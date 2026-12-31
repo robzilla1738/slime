@@ -142,7 +142,7 @@ impl Emitter {
             Stmt::Expr(expr, semi) => {
                 let line = expr_start_line(expr);
                 if let Expr::Unsafe(eu) = expr {
-                    let owner = self.current_fn.clone().unwrap_or_else(|| "block".to_owned());
+                    let owner = self.active_fn_name().unwrap_or("block").to_owned();
                     let obs = analyze_unsafe_block(&eu.block, &owner, &mut self.obligation_counter);
                     self.emit_obligations(obs);
                     self.flag("M_UNSAFE", line, "unsafe block converted to trusted obligation comments");
@@ -336,6 +336,9 @@ impl Emitter {
                     if ep.qself.is_none() {
                         if ep.path.segments.len() == 1 {
                             let name = escape_ident(&ep.path.segments[0].ident.to_string());
+                            if self.lookup_local_info(&name).is_some() {
+                                return None;
+                            }
                             if matches!(name.as_str(), "size_of" | "align_of" | "size_of_val" | "align_of_val") {
                                 return Some("usize".to_owned());
                             }
@@ -877,7 +880,7 @@ impl Emitter {
             }
             Expr::Unsafe(eu) => {
                 let line = eu.unsafe_token.span.start().line;
-                let owner = self.current_fn.clone().unwrap_or_else(|| "expr".to_owned());
+                let owner = self.active_fn_name().unwrap_or("expr").to_owned();
                 let obs = analyze_unsafe_block(&eu.block, &owner, &mut self.obligation_counter);
                 self.flag("M_UNSAFE", line, "unsafe expression converted to trusted obligation comments");
                 self.uses_trusted = true;
@@ -919,13 +922,19 @@ impl Emitter {
                 let pat = self.render_pat(&ef.pat);
                 let iter = self.render_for_iter(&ef.expr);
                 self.push_type_scope();
-                let iter_safe_ref = !self.in_unsafe && self.is_proven_safe_iter_ref(&ef.expr);
-                if let (Pat::Ident(pi), Some(elem_ty)) = (ef.pat.as_ref(), self.infer_for_iter_elem_type(&ef.expr)) {
+                let elem_ty = self.infer_for_iter_elem_type(&ef.expr);
+                let iter_safe_ref = !self.in_unsafe
+                    && self.is_proven_safe_iter_ref(&ef.expr)
+                    && !matches!(
+                        elem_ty.as_deref(),
+                        Some(t) if t.contains("Box<") || t.contains("Ptr<")
+                    );
+                if let (Pat::Ident(pi), Some(et)) = (ef.pat.as_ref(), elem_ty.as_deref()) {
                     let depth = if iter_safe_ref && pi.mutability.is_none() { 1 } else { 0 };
-                    self.bind_local_info(escape_ident(&pi.ident.to_string()), elem_ty, depth);
-                } else if let (Pat::Reference(pr), Some(elem_ty)) = (ef.pat.as_ref(), self.infer_for_iter_elem_type(&ef.expr)) {
+                    self.bind_local_info(escape_ident(&pi.ident.to_string()), et.to_owned(), depth);
+                } else if let (Pat::Reference(pr), Some(et)) = (ef.pat.as_ref(), elem_ty.as_deref()) {
                     if let Pat::Ident(pi) = pr.pat.as_ref() {
-                        self.bind_local_info(escape_ident(&pi.ident.to_string()), elem_ty, 0);
+                        self.bind_local_info(escape_ident(&pi.ident.to_string()), et.to_owned(), 0);
                     } else {
                         self.bind_pat_shadow_types(&ef.pat);
                     }
@@ -1114,7 +1123,7 @@ impl Emitter {
                             let depth = if !self.in_unsafe
                                 && pi.mutability.is_none()
                                 && !ty.contains("Ptr<")
-                                && !ty.starts_with("Box<")
+                                && !ty.contains("Box<")
                                 && (scrut_is_safe_ref || pi.by_ref.is_some())
                             {
                                 1
@@ -1123,12 +1132,12 @@ impl Emitter {
                             };
                             self.bind_local_info(name, ty.to_owned(), depth);
                             if let Some((_, sub)) = &pi.subpat {
-                                self.bind_pat_safe_refs(sub, scrut_is_safe_ref);
+                                self.bind_pat_safe_refs(sub, scrut_is_safe_ref && depth > 0);
                             }
                             continue;
                         }
                     }
-                    self.bind_pat_safe_refs(e, scrut_is_safe_ref);
+                    self.bind_pat_safe_refs(e, false);
                 }
             }
             Pat::Struct(ps) => {
@@ -1137,15 +1146,24 @@ impl Emitter {
                     let fty = match &f.member {
                         Member::Named(id) => {
                             let fname = escape_ident(&id.to_string());
-                            if segs == 2 {
-                                let first = ps.path.segments[0].ident.to_string();
-                                let second = escape_ident(&ps.path.segments[1].ident.to_string());
-                                let owner = if first == "Self" {
+                            if segs >= 2 {
+                                let prev = ps.path.segments[segs - 2].ident.to_string();
+                                let last = escape_ident(&ps.path.segments[segs - 1].ident.to_string());
+                                let owner = if prev == "Self" {
                                     self.self_ty_name.as_deref()
                                 } else {
-                                    Some(first.as_str())
+                                    Some(prev.as_str())
                                 };
-                                owner.and_then(|o| self.index.enum_struct_field(o, &second, &fname))
+                                let enum_ty = owner
+                                    .and_then(|o| self.index.enum_struct_field(o, &last, &fname));
+                                enum_ty.or_else(|| {
+                                    let sowner = if last == "Self" {
+                                        self.self_ty_name.as_deref()
+                                    } else {
+                                        Some(last.as_str())
+                                    };
+                                    sowner.and_then(|o| self.index.field_type(o, &fname))
+                                })
                             } else if segs == 1 {
                                 let first = ps.path.segments[0].ident.to_string();
                                 let owner = if first == "Self" {
@@ -1166,7 +1184,7 @@ impl Emitter {
                             let depth = if !self.in_unsafe
                                 && pi.mutability.is_none()
                                 && !ty.contains("Ptr<")
-                                && !ty.starts_with("Box<")
+                                && !ty.contains("Box<")
                                 && (scrut_is_safe_ref || pi.by_ref.is_some())
                             {
                                 1
@@ -1175,12 +1193,12 @@ impl Emitter {
                             };
                             self.bind_local_info(name, ty.to_owned(), depth);
                             if let Some((_, sub)) = &pi.subpat {
-                                self.bind_pat_safe_refs(sub, scrut_is_safe_ref);
+                                self.bind_pat_safe_refs(sub, scrut_is_safe_ref && depth > 0);
                             }
                             continue;
                         }
                     }
-                    self.bind_pat_safe_refs(&f.pat, scrut_is_safe_ref);
+                    self.bind_pat_safe_refs(&f.pat, false);
                 }
             }
             Pat::Slice(ps) => {
@@ -1205,7 +1223,7 @@ impl Emitter {
             Expr::Path(ep) if ep.qself.is_none() && ep.path.segments.len() == 1 => {
                 let name = escape_ident(&ep.path.segments[0].ident.to_string());
                 self.lookup_local_info(&name).is_some_and(|i| {
-                    i.safe_ref_depth > 0 && !i.ty.contains("Ptr<") && !i.ty.starts_with("Box<")
+                    i.safe_ref_depth > 0 && !i.ty.contains("Ptr<") && !i.ty.contains("Box<")
                 })
             }
             Expr::Field(ef) => {
@@ -1226,7 +1244,7 @@ impl Emitter {
                     && self
                         .index
                         .field_type(&base_ty, &fname)
-                        .is_some_and(|t| t != "unknown" && !t.contains("Ptr<") && !t.starts_with("Box<"))
+                        .is_some_and(|t| t != "unknown" && !t.contains("Ptr<") && !t.contains("Box<"))
             }
             _ => false,
         }
@@ -1261,7 +1279,7 @@ impl Emitter {
                             .map(str::to_owned);
                         let is_ref = !matches!(
                             elem.as_deref(),
-                            Some(t) if t.contains("Ptr<") || t.starts_with("Box<")
+                            Some(t) if t.contains("Ptr<") || t.contains("Box<")
                         );
                         Some((elem, is_ref))
                     }
@@ -1293,7 +1311,7 @@ impl Emitter {
                 if let Some((ref elem_ty, is_ref)) = param_hint {
                     if ec.inputs.len() == 1 {
                         match p {
-                            Pat::Ident(pi) if pi.subpat.is_none() => {
+                            Pat::Ident(pi) if self.is_plain_binding_ident(pi) => {
                                 let name = escape_ident(&pi.ident.to_string());
                                 if name != "_" {
                                     let depth = if is_ref && pi.mutability.is_none() { 1 } else { 0 };
@@ -1356,10 +1374,10 @@ impl Emitter {
         match unwrap_parens(expr) {
             Expr::Reference(er) => self
                 .infer_simple_expr_type(&er.expr)
-                .is_some_and(|t| is_known_safe_container(&t)),
+                .is_some_and(|t| is_known_safe_container(&t) && !t.contains("Box<")),
             Expr::MethodCall(mc) if mc.args.is_empty() && mc.method == "iter" => self
                 .infer_simple_expr_type(&mc.receiver)
-                .is_some_and(|t| is_known_safe_container(&t)),
+                .is_some_and(|t| is_known_safe_container(&t) && !t.contains("Box<")),
             _ => false,
         }
     }
@@ -2367,7 +2385,11 @@ fn is_supported_slice_elem(pat: &Pat) -> bool {
         Pat::Ident(pi) => pi.subpat.is_none(),
         Pat::TupleStruct(pts) => {
             !pts.elems.iter().any(pat_has_slice)
-                && pts.elems.iter().all(|e| matches!(unwrap_pat_wrappers(e), Pat::Wild(_) | Pat::Ident(_) | Pat::Rest(_) | Pat::Lit(_)))
+                && pts.elems.iter().all(|e| match unwrap_pat_wrappers(e) {
+                    Pat::Wild(_) | Pat::Rest(_) | Pat::Lit(_) => true,
+                    Pat::Ident(pi) => pi.subpat.is_none(),
+                    _ => false,
+                })
         }
         _ => false,
     }
@@ -2412,6 +2434,24 @@ fn pat_has_duplicate_bindings(pat: &Pat) -> bool {
 }
 
 impl Emitter {
+    fn is_plain_binding_ident(&self, pi: &syn::PatIdent) -> bool {
+        if pi.subpat.is_some() {
+            return false;
+        }
+        let raw = pi.ident.to_string();
+        if raw == "_" {
+            return true;
+        }
+        // Rust parses unit enum variants (`None`, `Foo`) and `const` items as
+        // single-segment `Pat::Ident`; route them through `match` instead of `let`.
+        if raw == "None" || raw.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return false;
+        }
+        let escaped = escape_ident(&raw);
+        !self.index.const_types.contains_key(&escaped)
+            && !self.index.const_types.contains_key(&raw)
+    }
+
     fn fresh_slice_tmp(&self, base: &str, avoid: &[&str]) -> String {
         let mut cand = base.to_owned();
         let mut n = 1usize;
@@ -2482,13 +2522,13 @@ impl Emitter {
                 let p = translate_expr_path(&pp.path, this.self_ty_name.as_deref()).0;
                 conds.push(format!("{access} == {p}"));
             }
-            Pat::Ident(pi) => {
+            Pat::Ident(pi) if this.is_plain_binding_ident(pi) => {
                 let name = escape_ident(&pi.ident.to_string());
                 if name != "_" {
                     bindings.push((pi.mutability.is_some(), name, access));
                 }
             }
-            Pat::TupleStruct(_) => {
+            Pat::Ident(_) | Pat::TupleStruct(_) => {
                 let p = this.render_pat(elem);
                 sub_if_lets.push((p, access));
             }
@@ -2621,10 +2661,11 @@ impl Emitter {
         let needs_res = !is_stmt_void && !all_diverging;
         let last_catchall = em.arms.last().is_some_and(|a| {
             a.guard.is_none()
-                && matches!(
-                    unwrap_pat_wrappers(&a.pat),
-                    Pat::Wild(_) | Pat::Ident(syn::PatIdent { subpat: None, .. })
-                )
+                && match unwrap_pat_wrappers(&a.pat) {
+                    Pat::Wild(_) => true,
+                    Pat::Ident(pi) => self.is_plain_binding_ident(pi),
+                    _ => false,
+                }
         });
         let arm_count = em.arms.len();
         let scrut = self.render_no_struct_cond(&em.expr);
@@ -2737,7 +2778,7 @@ impl Emitter {
                     format!("if let {ctor}({inner_tmp}) = {scrut_tmp} {{ {check} }}")
                 }
                 Pat::Wild(_) => format!("{{ {guarded_action} }}"),
-                Pat::Ident(pi) if pi.subpat.is_none() => {
+                Pat::Ident(pi) if self.is_plain_binding_ident(pi) => {
                     let nm = escape_ident(&pi.ident.to_string());
                     if nm == "_" {
                         format!("{{ {guarded_action} }}")
@@ -2760,8 +2801,9 @@ impl Emitter {
         }
         if needs_res {
             let val_tmp = self.fresh_slice_tmp("_m_val", &avoid);
-            let fallback = catchall_tail
-                .unwrap_or_else(|| "{ assert false, \"unreachable match arm\" }".to_owned());
+            let fallback = catchall_tail.unwrap_or_else(|| {
+                "{ loop { assert false, \"unreachable match arm\" } }".to_owned()
+            });
             s.push_str(&self.indent_str());
             s.push_str(&format!(
                 "match {res_tmp} {{ Some({val_tmp}) => {val_tmp}, None => {fallback} }}\n"
@@ -2935,6 +2977,9 @@ impl Emitter {
                     if ep.qself.is_none() {
                         if ep.path.segments.len() == 1 {
                             let name = escape_ident(&ep.path.segments[0].ident.to_string());
+                            if self.lookup_local_info(&name).is_some() {
+                                return 0;
+                            }
                             return self.index.fn_ret_ref_depth(&name);
                         }
                         if ep.path.segments.len() == 2 {

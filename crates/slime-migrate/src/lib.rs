@@ -916,9 +916,12 @@ fn plan_module_cycle_break(
             continue;
         }
         let is_direct_child = !dir_prefix.is_empty()
-            && rel
-                .strip_prefix(&dir_prefix)
-                .is_some_and(|rest| !rest.contains('/'));
+            && rel.strip_prefix(&dir_prefix).is_some_and(|rest| {
+                !rest.contains('/')
+                    || rest
+                        .split_once('/')
+                        .is_some_and(|(_, tail)| tail == "mod.rs")
+            });
         if let Some(pf) = parsed {
             collect_module_root_refs(&pf.items, prefix_segs, is_direct_child, &mut needed_from_root);
         }

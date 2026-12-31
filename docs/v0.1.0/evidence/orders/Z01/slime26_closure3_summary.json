@@ -1,26 +1,26 @@
 {
   "crates": 26,
   "files_total": 1595,
-  "rust_loc": 852208,
-  "slime_loc": 547756,
   "parse_errors": 0,
-  "slime_parse_clean_files": 1583,
-  "slime_parse_total_files": 1595,
-  "slime_parse_clean_pct": 99.25,
-  "slime_e01xx_raw": 77,
-  "slime_e01xx_unique": 11,
+  "rust_loc": 852208,
+  "slime_loc": 547757,
   "prod_fns_total": 12799,
-  "prod_fns_clean": 8774,
+  "prod_fns_clean": 8725,
   "trusted_only_dirty_prod": 73,
-  "clean_prod_pct": 68.55,
+  "clean_prod_pct": 68.17,
   "test_fns_total": 6443,
-  "test_fns_clean": 4336,
+  "test_fns_clean": 4335,
   "macros_expanded": 40,
   "comments_emitted": 30066,
   "comments_total": 30092,
   "trusted_crates": 2,
   "obligations_count": 118,
   "slime_check_ok_crates": 0,
+  "slime_parse_clean_files": 1583,
+  "slime_parse_total_files": 1595,
+  "slime_parse_clean_pct": 99.25,
+  "slime_e01xx_raw": 77,
+  "slime_e01xx_unique": 7,
   "diag_counts": {
     "M_AMBIGUOUS_NOT": 1907,
     "M_CAST": 35,
@@ -28,7 +28,7 @@
     "M_CFG_MACRO": 194,
     "M_CHAR_API": 23,
     "M_CLONED_COPIED": 1334,
-    "M_DEREF": 4164,
+    "M_DEREF": 4467,
     "M_DERIVE_CUSTOM": 27,
     "M_DERIVE_UNSUPPORTED": 510,
     "M_DYN_TRAIT": 215,
@@ -38,7 +38,7 @@
     "M_FORMAT_SPEC": 1924,
     "M_IMPL_TRAIT": 604,
     "M_INLINE_ASM": 4,
-    "M_LOSSY_CAST": 3723,
+    "M_LOSSY_CAST": 3730,
     "M_MACRO_UNEXPANDED": 611,
     "M_QUALIFIED_PATH": 19,
     "M_RAW_PTR": 484,
@@ -54,27 +54,27 @@
     "M_VIEW_ENUM": 42
   },
   "dirty_prod_by_diag": {
-    "M_AMBIGUOUS_NOT": 775,
+    "M_AMBIGUOUS_NOT": 773,
     "M_CAST": 12,
     "M_CFG_ATTR": 36,
     "M_CFG_MACRO": 31,
     "M_CHAR_API": 17,
     "M_CLONED_COPIED": 733,
-    "M_DEREF": 1191,
-    "M_DYN_TRAIT": 133,
+    "M_DEREF": 1278,
+    "M_DYN_TRAIT": 134,
     "M_EPRINT": 9,
     "M_FORMAT_DUP_ARG": 4,
-    "M_FORMAT_SPEC": 424,
-    "M_IMPL_TRAIT": 458,
+    "M_FORMAT_SPEC": 420,
+    "M_IMPL_TRAIT": 464,
     "M_LOSSY_CAST": 1137,
     "M_MACRO_UNEXPANDED": 33,
     "M_QUALIFIED_PATH": 9,
     "M_RAW_PTR": 177,
-    "M_SHARED_PTR": 92,
+    "M_SHARED_PTR": 93,
     "M_STATIC": 16,
-    "M_STRUCT_UPDATE": 88,
-    "M_SYNC_WRAPPER": 2,
-    "M_TO_OWNED": 330,
+    "M_STRUCT_UPDATE": 89,
+    "M_SYNC_WRAPPER": 3,
+    "M_TO_OWNED": 332,
     "M_UNINIT_LET": 28,
     "M_UNSAFE": 55,
     "M_UNSUPPORTED_PAT": 67,
@@ -82,46 +82,92 @@
   },
   "e02_pareto": {
     "slime-fuzz": {
+      "rc": 1,
       "count": 1,
       "codes": {
         "E0212": 1
-      }
+      },
+      "sample": [
+        "E0212: module import cycle: features -> model -> features"
+      ]
     },
     "slime-store": {
+      "rc": 1,
       "count": 1,
       "codes": {
         "E0212": 1
-      }
+      },
+      "sample": [
+        "E0212: module import cycle: inspect -> store -> inspect"
+      ]
     },
     "slime-hir": {
+      "rc": 1,
       "count": 11,
       "codes": {
         "E0101": 8,
         "E0203": 1,
         "E0210": 1,
         "E0212": 1
-      }
+      },
+      "sample": [
+        "E0101: expected `,` or `)` in call arguments, found `=`",
+        "E0101: expected `)` to close call arguments, found `=`",
+        "E0101: expected expression, found `=`",
+        "E0101: expected `;` or newline after statement, found identifier",
+        "E0101: expected `,` or `)` in call arguments, found `=`",
+        "E0101: expected `)` to close call arguments, found `=`",
+        "E0101: expected expression, found `=`",
+        "E0101: expected `;` or newline after statement, found identifier"
+      ]
     },
     "slime-mir": {
+      "rc": 1,
       "count": 3,
       "codes": {
         "E0210": 2,
         "E0212": 1
-      }
+      },
+      "sample": [
+        "E0210: cannot import through private module `opt._crate_root`",
+        "E0210: cannot import through private module `opt._crate_root`",
+        "E0212: module import cycle: borrow -> borrow.checks -> borrow"
+      ]
     },
     "slime-diagnostics": {
+      "rc": 1,
       "count": 7,
       "codes": {
         "E0211": 6,
         "E0321": 1
-      }
+      },
+      "sample": [
+        "E0211: cannot find trait `fmt.Display` in this scope",
+        "E0211: cannot find trait `fmt.Display` in this scope",
+        "E0211: cannot find trait `IntoIterator` in this scope",
+        "E0321: invalid constant `ERROR_CATALOG`: expected a named constant",
+        "E0211: cannot find trait `Default` in this scope",
+        "E0211: cannot find trait `fmt.Display` in this scope",
+        "E0211: cannot find trait `fmt.Display` in this scope"
+      ]
     },
     "slime-syntax": {
+      "rc": 1,
       "count": 14,
       "codes": {
         "E0211": 11,
         "E0321": 3
-      }
+      },
+      "sample": [
+        "E0211: cannot find trait `fmt.Display` in this scope",
+        "E0211: cannot find trait `fmt.Display` in this scope",
+        "E0211: cannot find trait `IntoIterator` in this scope",
+        "E0321: invalid constant `ERROR_CATALOG`: expected a named constant",
+        "E0211: cannot find trait `Default` in this scope",
+        "E0211: cannot find trait `fmt.Display` in this scope",
+        "E0211: cannot find trait `fmt.Display` in this scope",
+        "E0211: cannot find trait `fmt.Display` in this scope"
+      ]
     }
   },
   "items": [
@@ -144,6 +190,7 @@
       "comments_total": 108,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 11
     },
@@ -156,9 +203,9 @@
       "rust_loc": 59859,
       "slime_loc": 35949,
       "prod_fns_total": 758,
-      "prod_fns_clean": 464,
+      "prod_fns_clean": 440,
       "trusted_only_dirty_prod": 0,
-      "clean_prod_pct": 61.21,
+      "clean_prod_pct": 58.05,
       "test_fns_total": 457,
       "test_fns_clean": 378,
       "macros_expanded": 0,
@@ -166,6 +213,7 @@
       "comments_total": 1350,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 127
     },
@@ -176,18 +224,19 @@
       "files_total": 290,
       "parse_errors": 0,
       "rust_loc": 124164,
-      "slime_loc": 67869,
+      "slime_loc": 67870,
       "prod_fns_total": 1221,
-      "prod_fns_clean": 760,
+      "prod_fns_clean": 761,
       "trusted_only_dirty_prod": 0,
-      "clean_prod_pct": 62.24,
+      "clean_prod_pct": 62.33,
       "test_fns_total": 1509,
-      "test_fns_clean": 875,
+      "test_fns_clean": 876,
       "macros_expanded": 0,
       "comments_emitted": 3115,
       "comments_total": 3115,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 518
     },
@@ -200,9 +249,9 @@
       "rust_loc": 37640,
       "slime_loc": 27382,
       "prod_fns_total": 700,
-      "prod_fns_clean": 326,
+      "prod_fns_clean": 325,
       "trusted_only_dirty_prod": 56,
-      "clean_prod_pct": 46.57,
+      "clean_prod_pct": 46.43,
       "test_fns_total": 201,
       "test_fns_clean": 119,
       "macros_expanded": 1,
@@ -210,6 +259,7 @@
       "comments_total": 1492,
       "uses_trusted": true,
       "obligations_count": 99,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 102
     },
@@ -222,9 +272,9 @@
       "rust_loc": 26443,
       "slime_loc": 19728,
       "prod_fns_total": 395,
-      "prod_fns_clean": 255,
+      "prod_fns_clean": 247,
       "trusted_only_dirty_prod": 0,
-      "clean_prod_pct": 64.56,
+      "clean_prod_pct": 62.53,
       "test_fns_total": 218,
       "test_fns_clean": 158,
       "macros_expanded": 0,
@@ -232,6 +282,7 @@
       "comments_total": 944,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 229
     },
@@ -254,6 +305,7 @@
       "comments_total": 975,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 163
     },
@@ -276,6 +328,7 @@
       "comments_total": 351,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 7
     },
@@ -298,6 +351,7 @@
       "comments_total": 479,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 1
     },
@@ -310,9 +364,9 @@
       "rust_loc": 34618,
       "slime_loc": 21316,
       "prod_fns_total": 523,
-      "prod_fns_clean": 351,
+      "prod_fns_clean": 349,
       "trusted_only_dirty_prod": 0,
-      "clean_prod_pct": 67.11,
+      "clean_prod_pct": 66.73,
       "test_fns_total": 319,
       "test_fns_clean": 290,
       "macros_expanded": 0,
@@ -320,6 +374,7 @@
       "comments_total": 1942,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 64
     },
@@ -342,6 +397,7 @@
       "comments_total": 1053,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 11
     },
@@ -354,9 +410,9 @@
       "rust_loc": 52985,
       "slime_loc": 31235,
       "prod_fns_total": 667,
-      "prod_fns_clean": 493,
+      "prod_fns_clean": 494,
       "trusted_only_dirty_prod": 0,
-      "clean_prod_pct": 73.91,
+      "clean_prod_pct": 74.06,
       "test_fns_total": 287,
       "test_fns_clean": 192,
       "macros_expanded": 0,
@@ -364,6 +420,7 @@
       "comments_total": 1714,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 7
     },
@@ -386,6 +443,7 @@
       "comments_total": 687,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 17
     },
@@ -398,9 +456,9 @@
       "rust_loc": 67634,
       "slime_loc": 43064,
       "prod_fns_total": 699,
-      "prod_fns_clean": 512,
+      "prod_fns_clean": 511,
       "trusted_only_dirty_prod": 0,
-      "clean_prod_pct": 73.25,
+      "clean_prod_pct": 73.1,
       "test_fns_total": 404,
       "test_fns_clean": 229,
       "macros_expanded": 0,
@@ -408,6 +466,7 @@
       "comments_total": 1771,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 24
     },
@@ -420,9 +479,9 @@
       "rust_loc": 100803,
       "slime_loc": 55837,
       "prod_fns_total": 956,
-      "prod_fns_clean": 685,
+      "prod_fns_clean": 678,
       "trusted_only_dirty_prod": 0,
-      "clean_prod_pct": 71.65,
+      "clean_prod_pct": 70.92,
       "test_fns_total": 961,
       "test_fns_clean": 585,
       "macros_expanded": 0,
@@ -430,6 +489,7 @@
       "comments_total": 2093,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 187
     },
@@ -446,12 +506,13 @@
       "trusted_only_dirty_prod": 0,
       "clean_prod_pct": 66.67,
       "test_fns_total": 69,
-      "test_fns_clean": 43,
+      "test_fns_clean": 42,
       "macros_expanded": 0,
       "comments_emitted": 153,
       "comments_total": 153,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 236
     },
@@ -474,6 +535,7 @@
       "comments_total": 371,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 1
     },
@@ -486,9 +548,9 @@
       "rust_loc": 65053,
       "slime_loc": 45387,
       "prod_fns_total": 1021,
-      "prod_fns_clean": 656,
+      "prod_fns_clean": 651,
       "trusted_only_dirty_prod": 0,
-      "clean_prod_pct": 64.25,
+      "clean_prod_pct": 63.76,
       "test_fns_total": 274,
       "test_fns_clean": 213,
       "macros_expanded": 36,
@@ -496,6 +558,7 @@
       "comments_total": 2129,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 3
     },
@@ -508,9 +571,9 @@
       "rust_loc": 17590,
       "slime_loc": 12748,
       "prod_fns_total": 356,
-      "prod_fns_clean": 283,
+      "prod_fns_clean": 282,
       "trusted_only_dirty_prod": 0,
-      "clean_prod_pct": 79.49,
+      "clean_prod_pct": 79.21,
       "test_fns_total": 106,
       "test_fns_clean": 56,
       "macros_expanded": 0,
@@ -518,6 +581,7 @@
       "comments_total": 1161,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 27
     },
@@ -530,9 +594,9 @@
       "rust_loc": 27760,
       "slime_loc": 17283,
       "prod_fns_total": 376,
-      "prod_fns_clean": 261,
+      "prod_fns_clean": 262,
       "trusted_only_dirty_prod": 0,
-      "clean_prod_pct": 69.41,
+      "clean_prod_pct": 69.68,
       "test_fns_total": 264,
       "test_fns_clean": 202,
       "macros_expanded": 0,
@@ -540,6 +604,7 @@
       "comments_total": 1010,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 190
     },
@@ -562,6 +627,7 @@
       "comments_total": 2772,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 92
     },
@@ -584,6 +650,7 @@
       "comments_total": 104,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 18
     },
@@ -606,6 +673,7 @@
       "comments_total": 1106,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 1
     },
@@ -618,16 +686,17 @@
       "rust_loc": 16123,
       "slime_loc": 13201,
       "prod_fns_total": 399,
-      "prod_fns_clean": 362,
+      "prod_fns_clean": 361,
       "trusted_only_dirty_prod": 0,
-      "clean_prod_pct": 90.73,
+      "clean_prod_pct": 90.48,
       "test_fns_total": 89,
-      "test_fns_clean": 66,
+      "test_fns_clean": 65,
       "macros_expanded": 2,
       "comments_emitted": 1225,
       "comments_total": 1225,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 14
     },
@@ -640,9 +709,9 @@
       "rust_loc": 16016,
       "slime_loc": 12532,
       "prod_fns_total": 323,
-      "prod_fns_clean": 227,
+      "prod_fns_clean": 225,
       "trusted_only_dirty_prod": 0,
-      "clean_prod_pct": 70.28,
+      "clean_prod_pct": 69.66,
       "test_fns_total": 137,
       "test_fns_clean": 74,
       "macros_expanded": 0,
@@ -650,6 +719,7 @@
       "comments_total": 1030,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 42
     },
@@ -672,6 +742,7 @@
       "comments_total": 902,
       "uses_trusted": false,
       "obligations_count": 0,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 83
     },
@@ -694,6 +765,7 @@
       "comments_total": 55,
       "uses_trusted": true,
       "obligations_count": 19,
+      "rust_check_ok": null,
       "slime_check_ok": false,
       "slime_check_diag_count": 232
     }
