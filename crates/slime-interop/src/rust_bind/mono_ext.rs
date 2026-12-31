@@ -353,6 +353,22 @@ fn item_satisfies_default_bound(
     if bound == DefaultBound::Static {
         return has_no_lifetime_params(kind_obj.get("generics"));
     }
+    let has_generic_params = kind_obj
+        .get("generics")
+        .and_then(|g| g.get("params"))
+        .and_then(Json::as_array)
+        .is_some_and(|ps| {
+            ps.iter().any(|p| {
+                !p.get("kind")
+                    .and_then(|k| k.get("type"))
+                    .and_then(|t| t.get("is_synthetic"))
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false)
+            })
+        });
+    if has_generic_params {
+        return false;
+    }
     if bound == DefaultBound::Sized {
         return !is_struct || !is_unsized_struct(&doc.index, kind_obj);
     }
@@ -388,6 +404,17 @@ fn item_satisfies_default_bound(
                 .and_then(Json::as_array)
                 .is_some_and(|ws| !ws.is_empty());
         if has_extra_bounds {
+            continue;
+        }
+        let for_has_args = imp
+            .get("for")
+            .and_then(|f| f.get("resolved_path"))
+            .and_then(|rp| rp.get("args"))
+            .and_then(|a| a.get("angle_bracketed"))
+            .and_then(|ab| ab.get("args"))
+            .and_then(Json::as_array)
+            .is_some_and(|args| !args.is_empty());
+        if for_has_args {
             continue;
         }
         let Some(tid) = imp

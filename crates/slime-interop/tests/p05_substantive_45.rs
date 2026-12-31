@@ -458,6 +458,11 @@ impl BuildHasher for ExtGoodHasher {
     type Hasher = DefaultHasher;
     fn build_hasher(&self) -> DefaultHasher { DefaultHasher::new() }
 }
+pub struct ExtWrapper<T = ExtNotHasher>(pub std::marker::PhantomData<T>);
+impl BuildHasher for ExtWrapper<ExtGoodHasher> {
+    type Hasher = DefaultHasher;
+    fn build_hasher(&self) -> DefaultHasher { DefaultHasher::new() }
+}
 "#,
     )
     .expect("write ext lib.rs");
@@ -510,6 +515,27 @@ pub struct ExtGood<K, V, S = ext_hasher::ExtGoodHasher>(HashMap<K, V, S>);
 impl<K: Eq + Hash, V, S: BuildHasher> ExtGood<K, V, S> {
     pub fn ext_ok_len(&self) -> usize { self.0.len() }
 }
+
+pub struct LocalWrapper<T = LocalNotHasher>(pub PhantomData<T>);
+impl BuildHasher for LocalWrapper<LocalGoodHasher> {
+    type Hasher = DefaultHasher;
+    fn build_hasher(&self) -> DefaultHasher { DefaultHasher::new() }
+}
+pub struct LocalWrapBad<K, V, S = LocalWrapper>(PhantomData<(K, V, S)>);
+impl<K: Eq + Hash, V, S: BuildHasher> LocalWrapBad<K, V, S> {
+    pub fn local_wrap_len(&self) -> usize { 0 }
+}
+
+pub struct ExtWrapBad<K, V, S = ext_hasher::ExtWrapper>(PhantomData<(K, V, S)>);
+impl<K: Eq + Hash, V, S: BuildHasher> ExtWrapBad<K, V, S> {
+    pub fn ext_wrap_len(&self) -> usize { 0 }
+}
+
+pub struct GenericDst<T: ?Sized = [u8]>(PhantomData<()>, T);
+pub struct GenDstBad<K, V, S: ?Sized = GenericDst>(PhantomData<(K, V)>, S);
+impl<K: Eq + Hash, V, S: Sized> GenDstBad<K, V, S> {
+    pub fn gendst_sized_len(&self) -> usize { 0 }
+}
 "#,
     )
     .expect("write main lib.rs");
@@ -545,6 +571,9 @@ impl<K: Eq + Hash, V, S: BuildHasher> ExtGood<K, V, S> {
     assert!(!sn.contains("extbad_"), "unproven ext default leaked:\n{sn}");
     assert!(!sn.contains("aliasbad_"), "alias to unproven ext default leaked:\n{sn}");
     assert!(!sn.contains("extgood_"), "unloaded ext default must fail closed:\n{sn}");
+    assert!(!sn.contains("local_wrap_len"), "generic local wrapper default leaked:\n{sn}");
+    assert!(!sn.contains("ext_wrap_len"), "generic ext wrapper default leaked:\n{sn}");
+    assert!(!sn.contains("gendst_sized_len"), "generic ?Sized default leaked:\n{sn}");
 
     // With ext_hasher JSON: ExtGoodHasher is proven and admitted; ExtNotHasher stays rejected.
     let opts = RustBindOptions {
@@ -559,6 +588,9 @@ impl<K: Eq + Hash, V, S: BuildHasher> ExtGood<K, V, S> {
     assert!(!sw.contains("localbad_"), "unproven local default leaked:\n{sw}");
     assert!(!sw.contains("extbad_"), "unproven ext default leaked:\n{sw}");
     assert!(!sw.contains("aliasbad_"), "alias to unproven ext default leaked:\n{sw}");
+    assert!(!sw.contains("local_wrap_len"), "generic local wrapper default leaked:\n{sw}");
+    assert!(!sw.contains("ext_wrap_len"), "generic ext wrapper default leaked:\n{sw}");
+    assert!(!sw.contains("gendst_sized_len"), "generic ?Sized default leaked:\n{sw}");
 
     let shim_dir = tmp.0.join("shim");
     fs::create_dir_all(shim_dir.join("src")).expect("mkdir shim");
