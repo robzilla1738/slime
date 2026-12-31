@@ -354,7 +354,25 @@ impl<'a> FnEmitter<'a> {
             }
             Terminator::Return { value, .. } => {
                 let ret_lty = llvm_type(self.m, &self.f.ret_ty);
-                let (v, _) = self.eval_operand(value)?;
+                let (mut v, _) = self.eval_operand(value)?;
+                // The private tuple proof covers every returned scalar.
+                // Canonicalize before ABI coercion, outlining or sret stores.
+                if self.tbaa.defer_canon_nan() {
+                    if let Type::Tuple(fields) = &self.f.ret_ty {
+                        for (i, ty) in fields.iter().enumerate() {
+                            if !matches!(ty, Type::F32 | Type::F64) {
+                                continue;
+                            }
+                            let lty = llvm_type(self.m, ty);
+                            let raw = self.next_tmp();
+                            let _ = writeln!(self.out, "  {raw} = extractvalue {ret_lty} {v}, {i}");
+                            let canon = self.emit_canon_nan_bits(&lty, *ty == Type::F32, &raw);
+                            let next = self.next_tmp();
+                            let _ = writeln!(self.out, "  {next} = insertvalue {ret_lty} {v}, {lty} {canon}, {i}");
+                            v = next;
+                        }
+                    }
+                }
                 if self.in_coro {
                     if ret_lty != "{}" {
                         let (_, al) = llvm_type_size_align(self.m, &self.f.ret_ty, self.opts.target);
