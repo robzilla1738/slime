@@ -74,6 +74,8 @@ pre,textarea {
 #numbers {text-align:right;width:var(--gutter);flex:none;color:var(--muted);user-select:none;padding-inline:0 4px;overflow:hidden}
 #numbers .here {color:var(--ink);font-weight:650}
 #numbers .flag {color:var(--error);text-decoration:underline}
+#numbers .bp {color:var(--error);font-weight:700}
+#numbers .dbg {background:var(--active);color:var(--accent);font-weight:700;padding-inline:3px;border-radius:3px}
 #paint,textarea {position:absolute;inset:0;width:100%;height:100%;text-align:left}
 #paint {overflow:hidden;pointer-events:none}
 textarea {color:transparent;caret-color:var(--ink);background:transparent;overflow:auto;outline:none;overscroll-behavior:contain}
@@ -85,6 +87,20 @@ textarea::selection {background:color-mix(in srgb,var(--accent) 30%,transparent)
 .c4 {color:light-dark(#864025,#edba92)}
 .c5 {color:light-dark(#684596,#ccabe4)}
 #problems {border-top:1px solid var(--line);min-height:0;height:clamp(98px,16vh,175px);display:flex;flex-direction:column}
+#debug {border-top:1px solid var(--line);background:var(--panel);max-height:36vh;overflow:auto;padding:8px var(--gap);display:flex;flex-direction:column;gap:8px;font-size:12px}
+.dbg-bar,.dbg-eval {display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.dbg-bar button,.dbg-eval button {height:28px;min-width:28px;padding:0 8px;box-shadow:inset 0 0 0 1px var(--line)}
+.dbg-status {color:var(--muted);margin-right:auto;overflow-wrap:anywhere}
+.dbg-note {color:var(--accent)}
+.dbg-eval input {font:inherit;height:28px;padding:0 8px;border:1px solid var(--line);border-radius:6px;background:var(--canvas);color:var(--ink);min-width:180px;flex:1}
+.dbg-eval-out {color:var(--accent);font-family:ui-monospace,"SFMono-Regular",Consolas,monospace}
+.dbg-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.dbg-col h3,.dbg-col h4 {margin:0 0 4px;font-size:12px;color:var(--muted)}
+.dbg-frame,.dbg-expand {height:auto;min-height:24px;justify-content:start;text-align:left;padding:2px 6px;font-family:ui-monospace,"SFMono-Regular",Consolas,monospace;font-size:12px;width:100%}
+.dbg-frame.current {background:var(--active);color:var(--accent)}
+.dbg-vars {list-style:none;margin:0;padding-left:10px}
+.dbg-vars li {overflow-wrap:anywhere;font-family:ui-monospace,"SFMono-Regular",Consolas,monospace;padding:1px 0}
+.dbg-vars small,.dbg-empty,.dbg-meta-row {color:var(--muted)}
 #problems .bar {min-height:38px}
 #elapsed {font-size:12px;font-variant-numeric:tabular-nums}
 #results {overflow:auto;padding:0 8px 8px}
@@ -103,7 +119,7 @@ form {justify-content:flex-end}
 @media(max-width:760px) {
   :root {--control:40px;--gap:12px;--gutter:3.5em;--height:25px;--face:16px/var(--height) ui-monospace,monospace}
   aside {position:absolute;inset:0 auto 0 0;z-index:3;background:var(--panel);width:min(296px,86vw);box-shadow:4px 10px 18px #0002}
-  .brand span,#check span,#reopen span,#encoding {display:none}
+  .brand span,#check span,#dbg-toggle span,#reopen span,#encoding {display:none}
   header,nav {gap:4px}
   #check {padding:0 8px;box-shadow:none}
   #save {padding:0 12px}

@@ -1,0 +1,73 @@
+//! Signed Q16.16 fixed-point arithmetic (`@no_alloc`, zero grants, no `trusted`).
+
+pub const Q16_ONE: i32 = 65536i32
+const I32_MAX_I64: i64 = 2147483647i64
+const I32_MIN_I64: i64 = -2147483648i64
+
+@copy
+pub struct Q16 {
+    pub raw: i32,
+}
+
+@no_alloc
+fn sat_i32(x: i64) -> Q16 {
+    if x > I32_MAX_I64 { return Q16 { raw: 2147483647i32 } }
+    if x < I32_MIN_I64 { return Q16 { raw: -2147483648i32 } }
+    Q16 { raw: x.to_i32() }
+}
+
+impl Q16 {
+    @no_alloc
+    pub fn from_int(v: i32) -> Q16 {
+        sat_i32(v.to_i64() * 65536i64)
+    }
+
+    @no_alloc
+    pub fn from_ratio(num: i32, den: i32) -> Option<Q16> {
+        if den == 0i32 { return None }
+        Some(sat_i32((num.to_i64() * 65536i64) / den.to_i64()))
+    }
+
+    @no_alloc
+    pub fn add_sat(self, o: Q16) -> Q16 {
+        sat_i32(self.raw.to_i64() + o.raw.to_i64())
+    }
+
+    @no_alloc
+    pub fn sub_sat(self, o: Q16) -> Q16 {
+        sat_i32(self.raw.to_i64() - o.raw.to_i64())
+    }
+
+    @no_alloc
+    pub fn mul_sat(self, o: Q16) -> Q16 {
+        sat_i32((self.raw.to_i64() * o.raw.to_i64()) / 65536i64)
+    }
+
+    @no_alloc
+    pub fn div_checked(self, o: Q16) -> Option<Q16> {
+        if o.raw == 0i32 { return None }
+        Some(sat_i32((self.raw.to_i64() * 65536i64) / o.raw.to_i64()))
+    }
+
+    @no_alloc
+    pub fn clamp(self, lo: Q16, hi: Q16) -> Q16 {
+        if self.raw < lo.raw { return lo }
+        if self.raw > hi.raw { return hi }
+        self
+    }
+
+    @no_alloc
+    pub fn to_int_trunc(self) -> i32 {
+        self.raw / Q16_ONE
+    }
+}
+
+test "fixed_q16 arithmetic, saturation, division by zero, and clamp" {
+    let a = Q16.from_int(3i32)
+    let half = match Q16.from_ratio(1i32, 2i32) { Some(v) => v, None => Q16 { raw: 0i32 } }
+    assert a.mul_sat(half).raw == 98304i32 // 1.5
+    assert a.add_sat(half).sub_sat(half).raw == a.raw
+    assert match a.div_checked(Q16.from_int(0i32)) { None => true, Some(_) => false }
+    assert Q16.from_int(20000i32).mul_sat(Q16.from_int(20000i32)).raw == 2147483647i32
+    assert Q16.from_int(10i32).clamp(Q16.from_int(0i32), Q16.from_int(5i32)).to_int_trunc() == 5i32
+}

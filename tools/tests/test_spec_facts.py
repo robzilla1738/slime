@@ -107,7 +107,7 @@ class SpecFactsTest(unittest.TestCase):
         rules_data = spec_facts.tomllib.loads((ROOT / "docs/spec/rules.toml").read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory() as td:
             tmp = self._copy_minimal_spec_root(Path(td))
-            ref = tmp / "docs/spec/reference/08-concurrency-model.md"
+            ref = tmp / "docs/spec/08-concurrency-model.md"
             ref.write_text(ref.read_text(encoding="utf-8") + "\nSee `SL-ZZZ-999`.\n", encoding="utf-8")
             errs = spec_facts._check_rules_toml(tmp, facts, rules_data)
             self.assertTrue(any("SL-ZZZ-999" in e and "dangling rule citation" in e for e in errs), errs)

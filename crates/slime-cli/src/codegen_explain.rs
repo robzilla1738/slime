@@ -146,6 +146,9 @@ pub(crate) struct LlvmCodegenReport {
     pub stack_frame_bytes: Option<u32>,
     pub vectorization: VectorizationReport,
     pub remarks: Vec<String>,
+    pub sync_ops: Vec<String>,
+    pub device_selector_hits: Vec<String>,
+    pub cpu_simd_dispatch_hits: Vec<String>,
 }
 
 /// Shader workgroup variable entry.
@@ -216,6 +219,17 @@ pub(crate) struct CodegenExplainReport {
     pub alloc_chains: Vec<AllocChain>,
     pub llvm: Option<LlvmCodegenReport>,
     pub gpu: Option<GpuCodegenReport>,
+    pub build: Option<crate::perf_explain::BuildInfo>,
+    pub device_selector: Option<crate::perf_explain::DeviceSelectorReport>,
+    pub span_facts: Option<crate::perf_explain::MirSpanFacts>,
+    pub budgets: Vec<crate::perf_explain::BudgetEval>,
+    pub budget_verdict: &'static str,
+}
+
+impl CodegenExplainReport {
+    pub(crate) fn target_str(&self) -> &'static str {
+        self.target.as_str()
+    }
 }
 
 impl CodegenArgs {
@@ -312,15 +326,15 @@ impl CodegenArgs {
     }
 }
 
-struct LoadedProgram {
-    stem: String,
-    sources: SourceMap,
-    mir: MirModule,
-    interop: Option<ExportModule>,
-    gpu: Option<GpuModule>,
+pub(crate) struct LoadedProgram {
+    pub stem: String,
+    pub sources: SourceMap,
+    pub mir: MirModule,
+    pub interop: Option<ExportModule>,
+    pub gpu: Option<GpuModule>,
 }
 
-fn load_program(args: &CodegenArgs) -> Result<LoadedProgram, String> {
+pub(crate) fn load_program(args: &CodegenArgs) -> Result<LoadedProgram, String> {
     let opt = default_opt(args.target, args.opt);
     let profile = if opt == OptLevel::O0 {
         BuildProfile::Dev
@@ -465,6 +479,19 @@ pub(crate) fn analyze_codegen(args: &CodegenArgs) -> Result<CodegenExplainReport
                         alloc_chains: Vec::new(),
                         llvm: None,
                         gpu: Some(gpu),
+                        build: Some(crate::perf_explain::BuildInfo::for_codegen(
+                            &loaded.sources,
+                            args.target,
+                            None,
+                        )),
+                        device_selector: Some(crate::perf_explain::DeviceSelectorReport {
+                            present: true,
+                            gpu_symbols: vec!["@gpu".to_owned()],
+                            cpu_simd_dispatch_symbols: Vec::new(),
+                        }),
+                        span_facts: None,
+                        budgets: Vec::new(),
+                        budget_verdict: "ok",
                     });
                 }
             }
@@ -503,6 +530,49 @@ pub(crate) fn analyze_codegen(args: &CodegenArgs) -> Result<CodegenExplainReport
     };
 
     let trap_breakdown = build_trap_breakdown(&mir_traps, llvm.as_ref());
+    let span_facts = crate::perf_explain::analyze_mir_span_facts(&loaded.sources, &loaded.mir, func);
+    let build = crate::perf_explain::BuildInfo::for_codegen(&loaded.sources, args.target, llvm.as_ref());
+    let device_selector = if let Some(ref l) = llvm {
+        let mut gpu_set: BTreeSet<String> = l.device_selector_hits.iter().cloned().collect();
+        let mut cpu_set: BTreeSet<String> = l.cpu_simd_dispatch_hits.iter().cloned().collect();
+        let extra = crate::perf_explain::scan_device_selectors(
+            std::iter::once(l.symbol_name.as_str()).chain(l.heap_calls.iter().map(String::as_str)),
+        );
+        gpu_set.extend(extra.gpu_symbols);
+        cpu_set.extend(extra.cpu_simd_dispatch_symbols);
+        if span_facts.has_gpu_capability {
+            gpu_set.insert("Gpu".to_owned());
+        }
+        crate::perf_explain::DeviceSelectorReport {
+            present: !gpu_set.is_empty(),
+            gpu_symbols: gpu_set.into_iter().collect(),
+            cpu_simd_dispatch_symbols: cpu_set.into_iter().collect(),
+        }
+    } else {
+        crate::perf_explain::DeviceSelectorReport {
+            present: span_facts.has_gpu_capability,
+            gpu_symbols: if span_facts.has_gpu_capability {
+                vec!["@gpu".to_owned()]
+            } else {
+                Vec::new()
+            },
+            cpu_simd_dispatch_symbols: Vec::new(),
+        }
+    };
+    let (budgets, budget_verdict) = crate::perf_explain::evaluate_budgets(
+        &[],
+        Some(func.is_no_alloc),
+        Some(no_alloc_verified),
+        Some(&span_facts),
+        &crate::perf_explain::MeasuredView {
+            profile: None,
+            transfers: None,
+            p99_ns: None,
+            energy_nj: None,
+            clones: None,
+            hidden_clones: None,
+        },
+    );
 
     Ok(CodegenExplainReport {
         file: args.file.clone(),
@@ -518,6 +588,11 @@ pub(crate) fn analyze_codegen(args: &CodegenArgs) -> Result<CodegenExplainReport
         alloc_chains,
         llvm,
         gpu,
+        build: Some(build),
+        device_selector: Some(device_selector),
+        span_facts: Some(span_facts),
+        budgets,
+        budget_verdict,
     })
 }
 
@@ -1216,6 +1291,13 @@ fn analyze_llvm_in_dir(
         .as_deref()
         .map(scan_ir_vectors)
         .unwrap_or_default();
+    let sync_ops = post_body
+        .as_deref()
+        .map(crate::perf_explain::scan_llvm_sync_ops)
+        .unwrap_or_default();
+    let ir_dev_scan = crate::perf_explain::scan_device_selectors(
+        [ir_text, post_body.as_deref().unwrap_or("")],
+    );
 
     let (
         symbol_name,
@@ -1269,6 +1351,9 @@ fn analyze_llvm_in_dir(
         stack_frame_bytes,
         vectorization,
         remarks,
+        sync_ops,
+        device_selector_hits: ir_dev_scan.gpu_symbols,
+        cpu_simd_dispatch_hits: ir_dev_scan.cpu_simd_dispatch_symbols,
     })
 }
 
@@ -2143,15 +2228,15 @@ fn collect_remarks(stderr: &str, func_name: &str, export_symbol: Option<&str>) -
         .collect()
 }
 
-fn q(s: &str) -> String {
+pub(crate) fn q(s: &str) -> String {
     format!("\"{}\"", json_escape(s))
 }
 
-fn opt_u32_json(v: Option<u32>) -> String {
+pub(crate) fn opt_u32_json(v: Option<u32>) -> String {
     v.map_or_else(|| "null".to_owned(), |n| n.to_string())
 }
 
-fn opt_str_json(v: Option<&str>) -> String {
+pub(crate) fn opt_str_json(v: Option<&str>) -> String {
     v.map_or_else(|| "null".to_owned(), q)
 }
 
@@ -2338,8 +2423,34 @@ impl CodegenExplainReport {
             .as_ref()
             .map_or_else(|| "null".to_owned(), |l| l.emitted_bytes.to_string());
         let size_source = self.llvm.as_ref().map(|l| l.size_source);
+        let build_json = self
+            .build
+            .as_ref()
+            .map_or_else(|| "null".to_owned(), crate::perf_explain::BuildInfo::to_json);
+        let dev_sel_json = self
+            .device_selector
+            .as_ref()
+            .map_or_else(
+                || "null".to_owned(),
+                crate::perf_explain::DeviceSelectorReport::to_json,
+            );
+        let span_facts_json = self
+            .span_facts
+            .as_ref()
+            .map_or_else(|| "null".to_owned(), crate::perf_explain::MirSpanFacts::to_json);
+        let llvm_sync_json = self
+            .llvm
+            .as_ref()
+            .map(|l| l.sync_ops.iter().map(|s| q(s)).collect::<Vec<_>>().join(","))
+            .unwrap_or_default();
+        let budgets_json = self
+            .budgets
+            .iter()
+            .map(crate::perf_explain::BudgetEval::to_json)
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
-            r#"{{"schema_version":1,"file":{},"fn":{},"export_symbol":{},"target":{},"emitted_bytes":{emitted_bytes},"size_source":{},"no_alloc_attr":{},"no_alloc_verified":{},"blocks":[{blocks}],"mir_traps":[{mir_traps}],"trap_breakdown":[{breakdown}],"mir_heap_allocs":[{mir_allocs}],"alloc_chains":[{chains}],"llvm":{llvm_json},"gpu":{gpu_json}}}"#,
+            r#"{{"schema_version":1,"file":{},"fn":{},"export_symbol":{},"target":{},"emitted_bytes":{emitted_bytes},"size_source":{},"no_alloc_attr":{},"no_alloc_verified":{},"blocks":[{blocks}],"mir_traps":[{mir_traps}],"trap_breakdown":[{breakdown}],"mir_heap_allocs":[{mir_allocs}],"alloc_chains":[{chains}],"llvm":{llvm_json},"gpu":{gpu_json},"build":{build_json},"device_selector":{dev_sel_json},"predicted":{{"is_estimate":true,"mir_spans":{span_facts_json},"llvm_sync_ops":[{llvm_sync_json}]}},"measured":{{"available":false,"is_estimate":false}},"budget_verdict":{},"budgets":[{budgets_json}]}}"#,
             q(&self.file),
             q(&self.func_name),
             opt_str_json(self.export_symbol.as_deref()),
@@ -2347,6 +2458,7 @@ impl CodegenExplainReport {
             opt_str_json(size_source),
             self.no_alloc_attr,
             self.no_alloc_verified,
+            q(self.budget_verdict),
         )
     }
 
@@ -2404,6 +2516,30 @@ impl CodegenExplainReport {
                 l.vectorization.ir_vector_op_count
             );
         }
+        if let Some(ref d) = self.device_selector {
+            let _ = writeln!(
+                out,
+                "  Device selector: present={} gpu={} cpu_simd_dispatch={}",
+                d.present,
+                d.gpu_symbols.len(),
+                d.cpu_simd_dispatch_symbols.len()
+            );
+        }
+        if let Some(ref sf) = self.span_facts {
+            let _ = writeln!(
+                out,
+                "  [predicted] loops={} clones={} (hidden={}) sync={} transfers={} (full_readbacks={}) allocs={} (in_loop={})",
+                sf.loop_block_count,
+                sf.clones.len(),
+                sf.hidden_clone_count(),
+                sf.synchronization.len(),
+                sf.transfers.len(),
+                sf.full_readback_count(),
+                sf.allocs.len(),
+                sf.loop_alloc_count()
+            );
+        }
+        let _ = writeln!(out, "  [measured] available=false | budget_verdict={}", self.budget_verdict);
         if let Some(ref g) = self.gpu {
             let wg = g
                 .workgroup_size

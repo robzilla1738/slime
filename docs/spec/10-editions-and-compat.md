@@ -6,7 +6,7 @@ Three distinct version axes never substitute for one another:
 
 | Axis | Where Declared | Current Value | Controls |
 | :--- | :--- | :--- | :--- |
-| **Compiler version** | Root `Cargo.toml` `[workspace.package] version` (`slime --version`) | See [`facts.json`](../generated/facts.json) | Toolchain features, bug fixes, codegen, CLI flags |
+| **Compiler version** | Root `Cargo.toml` `[workspace.package] version` (`slime --version`) | See [`facts.json`](generated/facts.json) | Toolchain features, bug fixes, codegen, CLI flags |
 | **Minimum compiler requirement** | Package `slime.toml` `[package] slime = "..."` | Per package (optional) | Refuses older compilers (`manifest.rs:check_min_compiler_version`) |
 | **Language edition** | Package `slime.toml` `[package] edition = "0.4" \| "0.5"` | `"0.4"` or `"0.5"` | Source syntax and diagnostic compatibility rules |
 | **Package version** | Package `slime.toml` `[package] version = "x.y.z"` | Per package | Semver dependency resolution and `slime upgrade-diff` |
@@ -16,7 +16,7 @@ Exact manifest/default resolution (`crates/slime-pkg/src/manifest.rs`):
 - `edition = "0.4"` or legacy `edition = "2026"` selects Edition `0.4`.
 - Omitting `edition` in a package `slime.toml` defaults to Edition `0.4` and emits a warning.
 - Standalone `.slime` files outside any package default to Edition `0.5` (`Manifest::source_edition`). A virtual workspace `slime.toml` (no `[package]` table) stops ancestor lookup so enclosing packages never leak their edition.
-- Embedded `std.*` modules each carry their own fixed edition in `crates/slime-stdlib/src/lib.rs` (see [`stdlib-and-packages.md`](../generated/stdlib-and-packages.md)), independent of the importing package's edition.
+- Embedded `std.*` modules each carry their own fixed edition in `crates/slime-stdlib/src/lib.rs` (see [`stdlib-and-packages.md`](generated/stdlib-and-packages.md)), independent of the importing package's edition.
 
 ## 2. Mixed-Edition Workspaces and Cross-Edition Linking (`SL-EDI-002`)
 
@@ -93,10 +93,9 @@ pub fn missing_console() {
 
 ### Known Migration Gaps (Disclosed Honestly)
 
-- `slime fix --edition 0.5` rewrites `.slime` files but does not automatically edit `slime.toml`'s `edition = "0.5"` line (operators review `--plan`, verify tests/recordings, then bump `slime.toml`).
-- `rewrite_console_uses` walks `ItemKind::Fn` and `ItemKind::Impl` items; `pub fn` items nested inside inline `mod { ... }` or `@when(...)` blocks are not rewritten automatically.
-- `collect_slime_dir` walks `src/` when `src/` exists, omitting standalone `tests/*.slime` files outside `src/` unless invoked on them directly.
-- Pre-existing lexer bug: `scan_string` (`crates/slime-syntax/src/lexer.rs:622-625`) decodes `\u{7b}` directly into `{` before Edition `0.5` interpolation parsing, so compiling `"\u{7b}"` under `edition = "0.5"` fails with an unterminated format string error (while `slime fix --edition 0.4` scans raw escapes and avoids misreporting it as interpolation).
+- `slime fix <pkg> --edition 0.5` bumps `slime.toml`, migrates `src/` and standalone `tests/*.slime` (skipping nested fixture packages that carry their own `slime.toml`), rewrites `pub fn` inside inline `mod { ... }` and `@when(...)` blocks, converts escape-free `0.4` consecutive-brace strings to raw strings (`r"..."`), and doubles non-escape braces in `0.4` strings that combine `{{`/`}}` with backslash escapes.
+- Single-file `slime fix <file> --edition 0.5` does not edit `slime.toml`, so it still refuses `0.4` strings combining `{{`/`}}` with backslash escapes atomically to avoid non-idempotent double-escaping before the manifest is bumped.
+- `slime fix <pkg> --edition 0.5` withholds the `slime.toml` bump if any file in the package still ends with errors (`errors_after > 0`).
 - Full repository-wide edition migration results (all packages and apps probed in temporary copies) are recorded in `docs/v0.1.0/evidence/orders/L12/README.md`.
 
 ## 5. Intentional Incompatibilities (vs. Rust, C, Blood, and Prior Slime) (`SL-CMP-001`)

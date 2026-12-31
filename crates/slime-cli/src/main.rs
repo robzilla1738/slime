@@ -37,6 +37,7 @@ mod native_reuse;
 mod native_values;
 mod native_views;
 mod program_inputs;
+mod perf_explain;
 mod portable_case;
 mod prop_test;
 mod replay;

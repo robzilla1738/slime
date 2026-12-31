@@ -1,0 +1,65 @@
+//! IPv4 CIDR subnet calculations (`@no_alloc`, zero grants, no `trusted`).
+
+@copy
+pub struct Ipv4Cidr {
+    pub network: u32,
+    pub prefix: u8,
+}
+
+@no_alloc
+pub fn ipv4_pack(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() << 24u32) | (b.to_u32() << 16u32) | (c.to_u32() << 8u32) | d.to_u32()
+}
+
+@no_alloc
+pub fn prefix_mask(prefix: u8) -> Option<u32> {
+    if prefix > 32u8 { return None }
+    if prefix == 0u8 { return Some(0u32) }
+    if prefix == 32u8 { return Some(0xFFFFFFFFu32) }
+    Some(0xFFFFFFFFu32 << (32u32 - prefix.to_u32()))
+}
+
+impl Ipv4Cidr {
+    @no_alloc
+    pub fn new(addr: u32, prefix: u8) -> Option<Ipv4Cidr> {
+        let mask = prefix_mask(prefix)?
+        Some(Ipv4Cidr { network: addr & mask, prefix })
+    }
+
+    @no_alloc
+    pub fn contains(self, addr: u32) -> bool {
+        match prefix_mask(self.prefix) {
+            Some(mask) => (addr & mask) == self.network,
+            None => false,
+        }
+    }
+
+    @no_alloc
+    pub fn broadcast(self) -> u32 {
+        match prefix_mask(self.prefix) {
+            Some(mask) => self.network | (mask ^ 0xFFFFFFFFu32),
+            None => self.network,
+        }
+    }
+
+    @no_alloc
+    pub fn is_rfc1918(addr: u32) -> bool {
+        let a = (addr >> 24u32) & 0xFFu32
+        let b = (addr >> 16u32) & 0xFFu32
+        a == 10u32 || (a == 172u32 && b >= 16u32 && b <= 31u32) || (a == 192u32 && b == 168u32)
+    }
+}
+
+test "ipv4 cidr containment, broadcast, invalid prefix, and rfc1918" {
+    assert match prefix_mask(33u8) { None => true, Some(_) => false }
+    let net = match Ipv4Cidr.new(ipv4_pack(10u8, 0u8, 2u8, 15u8), 24u8) {
+        Some(n) => n,
+        None => { assert false; Ipv4Cidr { network: 0u32, prefix: 0u8 } },
+    }
+    assert net.network == ipv4_pack(10u8, 0u8, 2u8, 0u8)
+    assert net.broadcast() == ipv4_pack(10u8, 0u8, 2u8, 255u8)
+    assert net.contains(ipv4_pack(10u8, 0u8, 2u8, 42u8))
+    assert !net.contains(ipv4_pack(10u8, 0u8, 3u8, 1u8))
+    assert Ipv4Cidr.is_rfc1918(ipv4_pack(192u8, 168u8, 1u8, 10u8))
+    assert !Ipv4Cidr.is_rfc1918(ipv4_pack(8u8, 8u8, 8u8, 8u8))
+}

@@ -30,7 +30,6 @@ GENERATED_DIR = ROOT / "docs" / "spec" / "generated"
 RULES_PATH = ROOT / "docs" / "spec" / "rules.toml"
 PROSE_GLOBS = [
     "docs/spec/*.md",
-    "docs/spec/reference/*.md",
     "docs/book/*.md",
     "skills/slime/SKILL.md",
 ]
@@ -443,9 +442,9 @@ def _extract_conformance_summary(root: Path) -> dict[str, Any]:
 
 
 def _extract_spec_headings(root: Path) -> dict[str, str]:
-    """Extract heading anchors for `docs/spec/*.md` and `docs/spec/reference/*.md`."""
+    """Extract heading anchors for `docs/spec/*.md`."""
     rules: dict[str, str] = {}
-    paths = sorted((root / "docs/spec").glob("*.md")) + sorted((root / "docs/spec/reference").glob("*.md"))
+    paths = sorted((root / "docs/spec").glob("*.md"))
     for path in paths:
         stem = path.name[:2]
         seen: dict[str, int] = {}
@@ -894,7 +893,7 @@ def _check_rules_toml(root: Path, facts: dict[str, Any], rules_data: dict[str, A
         errors.append(f"rules.toml: uncovered docs/spec heading(s): {uncovered}")
 
     # Every exact SL-XXX-NNN rule citation across non-generated spec docs must resolve in rules.toml.
-    spec_docs = sorted((root / "docs/spec").glob("*.md")) + sorted((root / "docs/spec/reference").glob("*.md"))
+    spec_docs = sorted((root / "docs/spec").glob("*.md"))
     for path in spec_docs:
         rel = path.relative_to(root).as_posix()
         in_fence = False
