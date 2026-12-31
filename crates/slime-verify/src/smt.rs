@@ -329,7 +329,8 @@ fn verify_with_branch_splits(
 
     type ScopeMeta = (usize, usize, usize, Vec<Vc>);
     type ScopeJob = (String, Option<ScopeMeta>);
-    type QfiJob = (String, usize, usize, usize, Vc);
+    type QfBatchJob = (String, usize, usize, usize, Vec<Vc>);
+    type QfiScopeGroup = (usize, usize, usize, String, Vec<(String, Vc)>);
 
     // Run independent leaf queries concurrently (capped at 4 workers) and fail closed on any non-unsat.
     let mut seen_scripts: BTreeSet<String> = BTreeSet::new();
@@ -340,18 +341,24 @@ fn verify_with_branch_splits(
     } {
         job_scripts.push((ps, None));
     }
-    // Schedule pure-QF universal-instantiation jobs for single-/double-binder `forall` VCs;
-    // any VC proved `unsat` via QF_AUFBV skips the slow `ALL` solver.
-    let mut qfi_jobs: Vec<QfiJob> = Vec::new();
+    // Schedule pure-QF jobs:
+    // - `qf_groups`: batched `QF_AUFBV` per `(leaf, dl, al)` for quantifier-free VCs (150ms budget).
+    // - `qfi_scopes`: `(push)/(pop)`-scoped lean `QF_AUFBV` universal-instantiation cases sharing
+    //   each `(leaf, dl, al)` prefix (40ms/case; misses retry standalone with E-matching at 350ms).
+    let mut qf_groups: BTreeMap<(usize, usize, usize), Vec<Vc>> = BTreeMap::new();
+    let mut qfi_by_scope: BTreeMap<(usize, usize, usize), Vec<Vc>> = BTreeMap::new();
+    let mut qf_group_jobs: Vec<QfBatchJob> = Vec::new();
     for (li, leaf) in leaves.iter().enumerate() {
         let mut by_scope: BTreeMap<(usize, usize, u8), Vec<Vc>> = BTreeMap::new();
         for vc in &leaf.vcs {
             let dl = vc.decl_len.min(leaf.decls.len());
             let al = vc.axiom_len.min(leaf.axioms.len());
-            if let Some(qfi) = leaf.render_check_qf_inst(vc, dl, al) {
-                if seen_scripts.insert(qfi.clone()) {
-                    qfi_jobs.push((qfi, li, dl, al, vc.clone()));
-                }
+            if !needs_logic_all(&vc.formula) {
+                qf_groups.entry((li, dl, al)).or_default().push(vc.clone());
+                continue;
+            }
+            if leaf.can_qf_inst(vc, dl) {
+                qfi_by_scope.entry((li, dl, al)).or_default().push(vc.clone());
                 continue;
             }
             let bucket = if vc.formula.contains("probe_dist0") {
@@ -364,57 +371,317 @@ fn verify_with_branch_splits(
             by_scope.entry((dl, al, bucket)).or_default().push(vc.clone());
         }
         for ((dl, al, bucket), group) in by_scope {
-            let script = if bucket >= 1 && group.len() == 1 {
-                // Sound weakening upfront for `probe_dist0` / `exists` singletons; any non-`unsat`
-                // falls back cleanly via `prove_scope_group_individually` to the full `ALL` query.
+            if bucket >= 1 {
+                // Sound weakening upfront for every `probe_dist0` / `exists` VC individually;
+                // batching them unpruned explodes E-matching. Any non-`unsat` falls back cleanly
+                // to the full `ALL` query.
                 let mode = if bucket == 1 { 1 } else { 2 };
-                leaf.render_check_pruned(&group[0], dl, al, mode)
+                for vc in group {
+                    let script = leaf.render_check_pruned(&vc, dl, al, mode);
+                    if seen_scripts.insert(script.clone()) {
+                        job_scripts.push((script, Some((li, dl, al, vec![vc]))));
+                    }
+                }
             } else {
-                leaf.render_check_prefix(&group, false, dl, al)
-            };
-            if seen_scripts.insert(script.clone()) {
-                job_scripts.push((script, Some((li, dl, al, group))));
+                let script = leaf.render_check_prefix(&group, false, dl, al);
+                if seen_scripts.insert(script.clone()) {
+                    job_scripts.push((script, Some((li, dl, al, group))));
+                }
             }
+        }
+    }
+    let max_workers = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(4);
+    let leaf_caches: Vec<ParsedLeafCache> = leaves.iter().map(ParsedLeafCache::new).collect();
+    type ScopeEntry = ((usize, usize, usize), Vec<Vc>);
+    let scope_entries: Vec<ScopeEntry> = qfi_by_scope.into_iter().collect();
+    let built_scopes: Vec<(QfiScopeGroup, Vec<ScopeJob>)> = if scope_entries.is_empty() {
+        Vec::new()
+    } else {
+        let bw = scope_entries.len().min(max_workers).max(1);
+        let chunk_sz = scope_entries.len().div_ceil(bw);
+        let chunks: Vec<&[ScopeEntry]> = scope_entries.chunks(chunk_sz).collect();
+        let (leaves_ref, caches_ref) = (&leaves, &leaf_caches);
+        thread::scope(|s| {
+            let handles: Vec<_> = chunks
+                .into_iter()
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for ((li, dl, al), vcs) in chunk {
+                            let leaf = &leaves_ref[*li];
+                            let cache = &caches_ref[*li];
+                            let prefix = leaf.render_qf_scope_prefix(*dl, *al, vcs, cache);
+                            let mut cases = Vec::new();
+                            let mut unrendered = Vec::new();
+                            for vc in vcs {
+                                if let Some(delta) = leaf.render_qf_inst_delta(vc, *al, cache) {
+                                    cases.push((delta, vc.clone()));
+                                } else {
+                                    let full = leaf.render_check_prefix(
+                                        std::slice::from_ref(vc),
+                                        false,
+                                        *dl,
+                                        *al,
+                                    );
+                                    unrendered.push((full, Some((*li, *dl, *al, vec![vc.clone()]))));
+                                }
+                            }
+                            let prefix = if cases.is_empty() {
+                                prefix
+                            } else {
+                                let roots: Vec<&str> = cases.iter().map(|(d, _)| d.as_str()).collect();
+                                coi_prune_qf_script(&prefix, &roots)
+                            };
+                            out.push(((*li, *dl, *al, prefix, cases), unrendered));
+                        }
+                        out
+                    })
+                })
+                .collect();
+            let mut merged = Vec::with_capacity(scope_entries.len());
+            for h in handles {
+                if let Ok(mut part) = h.join() {
+                    merged.append(&mut part);
+                }
+            }
+            merged
+        })
+    };
+    let mut qfi_scopes: Vec<QfiScopeGroup> = Vec::new();
+    let mut seen_qfi_cases: BTreeSet<String> = BTreeSet::new();
+    for ((li, dl, al, prefix, cases), unrendered) in built_scopes {
+        for (full, meta) in unrendered {
+            if seen_scripts.insert(full.clone()) {
+                job_scripts.push((full, meta));
+            }
+        }
+        let deduped: Vec<(String, Vc)> = cases
+            .into_iter()
+            .filter(|(d, _)| seen_qfi_cases.insert(format!("{prefix}\n{d}")))
+            .collect();
+        if !deduped.is_empty() {
+            qfi_scopes.push((li, dl, al, prefix, deduped));
+        }
+    }
+    qfi_scopes.sort_by_key(|x| std::cmp::Reverse(x.4.len()));
+    for ((li, dl, al), group) in qf_groups {
+        let qf = leaves[li].render_check_qf_group(&group, dl, al, &leaf_caches[li]);
+        if seen_scripts.insert(qf.clone()) {
+            qf_group_jobs.push((qf, li, dl, al, group));
         }
     }
     let representative = leaves[0].render_check(&leaves[0].vcs, false, true);
 
     let failed = std::sync::atomic::AtomicBool::new(false);
     let timed_out = std::sync::atomic::AtomicBool::new(false);
-    let max_workers = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(4);
-    // Run fast `QF_AUFBV` universal-instantiation jobs via 4 persistent `z3 -in` `(reset)` streams
-    // (avoiding per-query fork/exec overhead); any non-`unsat` falls back cleanly to `ALL`.
+    // Phase 1: run grouped `QF_AUFBV` batches (450ms) and `(push)/(pop)`-scoped unbatched lean
+    // `qfi` cases (40ms/case) LPT-balanced across `max_workers` persistent `z3 -in` streams.
+    // Phase 2: single unified work-stealing queue across `max_workers` threads combining tiered
+    // `QF_AUFBV` retries (`t0` 180ms -> `t1` 450ms -> `t2` 700ms; timeouts retry `QF_AUFBV` up to
+    // 3.5s instead of falling back to slow `ALL` E-matching!) and the remaining `ALL` jobs, so zero
+    // threads stall at tier barriers.
     let qfi_fallback: std::sync::Mutex<Vec<ScopeJob>> = std::sync::Mutex::new(Vec::new());
-    if !qfi_jobs.is_empty() {
-        let workers = qfi_jobs.len().min(max_workers).max(1);
-        let chunk_size = qfi_jobs.len().div_ceil(workers);
-        let chunks: Vec<&[QfiJob]> = qfi_jobs.chunks(chunk_size).collect();
+    let qfi_retry_t0: std::sync::Mutex<Vec<QfBatchJob>> = std::sync::Mutex::new(Vec::new());
+    let qfi_retry_t1: std::sync::Mutex<Vec<QfBatchJob>> = std::sync::Mutex::new(Vec::new());
+    if !qf_group_jobs.is_empty() || !qfi_scopes.is_empty() {
+        enum P1Item<'a> {
+            Qfg(&'a QfBatchJob),
+            Qfi(&'a QfiScopeGroup),
+        }
+        let workers = (qf_group_jobs.len() + qfi_scopes.len()).min(max_workers).max(1);
+        let mut buckets: Vec<Vec<P1Item<'_>>> = (0..workers).map(|_| Vec::new()).collect();
+        let mut loads: Vec<usize> = vec![0; workers];
+        let min_bucket = |ls: &[usize]| -> usize {
+            ls.iter()
+                .enumerate()
+                .min_by_key(|(_, &l)| l)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        // LPT bin-packing: `qfi_scopes` is already sorted descending by case count, so assigning
+        // each scope (and then each `qfg` batch) to the lightest bucket balances Z3 load evenly.
+        for sc in &qfi_scopes {
+            let b = min_bucket(&loads);
+            loads[b] += sc.4.len();
+            buckets[b].push(P1Item::Qfi(sc));
+        }
+        for qfg in &qf_group_jobs {
+            let b = min_bucket(&loads);
+            loads[b] += 1;
+            buckets[b].push(P1Item::Qfg(qfg));
+        }
+        let (
+            timed_out_ref,
+            failed_ref,
+            rem_ms_ref,
+            leaves_ref,
+            caches_ref,
+            qfi_fallback_ref,
+            qfi_retry_t0_ref,
+            qfi_retry_t1_ref,
+        ) = (
+            &timed_out,
+            &failed,
+            &rem_ms,
+            &leaves,
+            &leaf_caches,
+            &qfi_fallback,
+            &qfi_retry_t0,
+            &qfi_retry_t1,
+        );
         thread::scope(|s| {
-            for chunk in chunks {
-                s.spawn(|| {
-                    let b = rem_ms();
+            for bucket in buckets {
+                s.spawn(move || {
+                    let b = rem_ms_ref();
                     if b == 0 {
-                        timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
-                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        timed_out_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                        failed_ref.store(true, std::sync::atomic::Ordering::Relaxed);
                         return;
                     }
-                    let scripts: Vec<&str> = chunk.iter().map(|(sc, _, _, _, _)| sc.as_str()).collect();
-                    let verdicts = run_z3_reset_batch(z3_path, &scripts, 200, b);
-                    for ((_, li, dl, al, vc), v) in chunk.iter().zip(verdicts) {
-                        if v == Some(true) {
+                    enum Meta<'b> {
+                        Qfg(usize, usize, usize, &'b [Vc]),
+                        Qfi(usize, usize, usize, &'b Vc),
+                    }
+                    let mut combined = String::new();
+                    let mut metas: Vec<Meta<'_>> = Vec::new();
+                    for item in bucket {
+                        match item {
+                            P1Item::Qfg((sc, li, dl, al, vcs)) => {
+                                let idx = metas.len();
+                                let q = match qf_aufbv_to_auflia(sc) {
+                                    Some((lia, false)) => lia,
+                                    _ => sc.clone(),
+                                };
+                                combined.push_str("(set-option :timeout 450)\n");
+                                combined.push_str(&q);
+                                combined.push_str(&format!("\n(echo \"__SLIME_QEND_{idx}__\")\n(reset)\n"));
+                                metas.push(Meta::Qfg(*li, *dl, *al, vcs));
+                            }
+                            P1Item::Qfi((li, dl, al, prefix, cases)) => {
+                                let deltas: Vec<&str> = cases.iter().map(|(d, _)| d.as_str()).collect();
+                                let lia_cases = qf_scope_to_auflia(prefix, &deltas);
+                                if let Some((lia_prefix, ref lia_deltas)) = lia_cases {
+                                    let any_lia = lia_deltas.iter().any(Option::is_some);
+                                    if any_lia {
+                                        combined.push_str("(set-option :timeout 40)\n");
+                                        combined.push_str(&lia_prefix);
+                                        for (ld, (_, vc)) in lia_deltas.iter().zip(cases) {
+                                            if let Some(d) = ld {
+                                                let idx = metas.len();
+                                                combined.push_str("(push)\n");
+                                                combined.push_str(d);
+                                                combined.push_str(&format!("(check-sat)\n(echo \"__SLIME_QEND_{idx}__\")\n(pop)\n"));
+                                                metas.push(Meta::Qfi(*li, *dl, *al, vc));
+                                            }
+                                        }
+                                        combined.push_str("(reset)\n");
+                                    }
+                                    if lia_deltas.iter().any(Option::is_none) {
+                                        combined.push_str("(set-option :timeout 40)\n");
+                                        combined.push_str(prefix);
+                                        for (ld, (delta, vc)) in lia_deltas.iter().zip(cases) {
+                                            if ld.is_none() {
+                                                let idx = metas.len();
+                                                combined.push_str("(push)\n");
+                                                combined.push_str(delta);
+                                                combined.push_str(&format!("(check-sat)\n(echo \"__SLIME_QEND_{idx}__\")\n(pop)\n"));
+                                                metas.push(Meta::Qfi(*li, *dl, *al, vc));
+                                            }
+                                        }
+                                        combined.push_str("(reset)\n");
+                                    }
+                                } else {
+                                    combined.push_str("(set-option :timeout 40)\n");
+                                    combined.push_str(prefix);
+                                    for (delta, vc) in cases {
+                                        let idx = metas.len();
+                                        combined.push_str("(push)\n");
+                                        combined.push_str(delta);
+                                        combined.push_str(&format!("(check-sat)\n(echo \"__SLIME_QEND_{idx}__\")\n(pop)\n"));
+                                        metas.push(Meta::Qfi(*li, *dl, *al, vc));
+                                    }
+                                    combined.push_str("(reset)\n");
+                                }
+                            }
+                        }
+                    }
+                    let verdicts = run_z3_sentinel_script(z3_path, &combined, metas.len(), b);
+                    for (meta, v) in metas.into_iter().zip(verdicts) {
+                        if v == ResetVerdict::Unsat {
                             continue;
                         }
-                        let full = leaves[*li].render_check_prefix(std::slice::from_ref(vc), false, *dl, *al);
-                        if let Ok(mut fb) = qfi_fallback.lock() {
-                            fb.push((full, Some((*li, *dl, *al, vec![vc.clone()]))));
+                        match meta {
+                            Meta::Qfg(li, dl, al, vcs) => {
+                                if let Some(inst_qfg) = leaves_ref[li].render_check_qf_group_inst(vcs, dl, al, &caches_ref[li]) {
+                                    if let Ok(mut rt) = qfi_retry_t1_ref.lock() {
+                                        rt.push((inst_qfg, li, dl, al, vcs.to_vec()));
+                                    }
+                                } else {
+                                    let full = leaves_ref[li].render_check_prefix(vcs, false, dl, al);
+                                    if let Ok(mut fb) = qfi_fallback_ref.lock() {
+                                        fb.push((full, Some((li, dl, al, vcs.to_vec()))));
+                                    }
+                                }
+                            }
+                            Meta::Qfi(li, dl, al, vc) => {
+                                if v == ResetVerdict::Other {
+                                    if let Some(s) = leaves_ref[li].render_check_qf_inst(vc, dl, al, 0) {
+                                        if let Ok(mut rt) = qfi_retry_t0_ref.lock() {
+                                            rt.push((s, li, dl, al, vec![vc.clone()]));
+                                        }
+                                        continue;
+                                    }
+                                }
+                                if let Some(s) = leaves_ref[li].render_check_qf_inst(vc, dl, al, 1) {
+                                    if let Ok(mut rt) = qfi_retry_t1_ref.lock() {
+                                        rt.push((s, li, dl, al, vec![vc.clone()]));
+                                    }
+                                } else {
+                                    let full = leaves_ref[li].render_check_prefix(std::slice::from_ref(vc), false, dl, al);
+                                    if let Ok(mut fb) = qfi_fallback_ref.lock() {
+                                        fb.push((full, Some((li, dl, al, vec![vc.clone()]))));
+                                    }
+                                }
+                            }
                         }
                     }
                 });
             }
         });
+    }
+    enum WorkItem {
+        Qf {
+            script: String,
+            li: usize,
+            dl: usize,
+            al: usize,
+            vcs: Vec<Vc>,
+            tier: u8,
+            cap_ms: u64,
+        },
+        All {
+            script: String,
+            meta: Option<ScopeMeta>,
+        },
+    }
+    struct QueueState {
+        items: std::collections::VecDeque<WorkItem>,
+        inflight: usize,
+        seen: BTreeSet<String>,
+    }
+    let mut initial_items = std::collections::VecDeque::new();
+    let mut t1_init = qfi_retry_t1.into_inner().unwrap_or_default();
+    t1_init.sort_by_key(|j| std::cmp::Reverse(j.0.len()));
+    let mut t0_init = qfi_retry_t0.into_inner().unwrap_or_default();
+    t0_init.sort_by_key(|j| std::cmp::Reverse(j.0.len()));
+    for (script, li, dl, al, vcs) in t1_init {
+        initial_items.push_back(WorkItem::Qf { script, li, dl, al, vcs, tier: 1, cap_ms: 700 });
+    }
+    for (script, li, dl, al, vcs) in t0_init {
+        initial_items.push_back(WorkItem::Qf { script, li, dl, al, vcs, tier: 0, cap_ms: 180 });
     }
     if let Ok(mut fb) = qfi_fallback.lock() {
         for (s, m) in fb.drain(..) {
@@ -423,69 +690,180 @@ fn verify_with_branch_splits(
             }
         }
     }
-    let next_idx = std::sync::atomic::AtomicUsize::new(0);
-    let workers = job_scripts.len().min(max_workers).max(1);
+    for (script, meta) in job_scripts {
+        initial_items.push_back(WorkItem::All { script, meta });
+    }
+    let total_init = initial_items.len();
+    let qstate = std::sync::Mutex::new(QueueState {
+        items: initial_items,
+        inflight: 0,
+        seen: seen_scripts,
+    });
+    let qcv = std::sync::Condvar::new();
+    let workers = total_init.min(max_workers).max(1);
     thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
-                while !failed.load(std::sync::atomic::Ordering::Relaxed) {
-                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((script, meta)) = job_scripts.get(i) else {
-                        break;
+                loop {
+                    let item = {
+                        let Ok(mut st) = qstate.lock() else {
+                            break;
+                        };
+                        loop {
+                            if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                                return;
+                            }
+                            if let Some(it) = st.items.pop_front() {
+                                st.inflight += 1;
+                                break it;
+                            }
+                            if st.inflight == 0 {
+                                return;
+                            }
+                            let Ok(guard) = qcv.wait(st) else {
+                                return;
+                            };
+                            st = guard;
+                        }
                     };
                     let b = rem_ms();
                     if b == 0 {
                         timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
                         failed.store(true, std::sync::atomic::Ordering::Relaxed);
-                        break;
-                    }
-                    let batch_b = match meta {
-                        Some((_, _, _, g)) if g.len() > 1 => b.min(1_800),
-                        Some((_, _, _, g))
-                            if g[0].formula.contains("probe_dist0")
-                                || g[0].formula.contains("(exists ") =>
-                        {
-                            b.min(600)
+                        if let Ok(mut st) = qstate.lock() {
+                            st.inflight = st.inflight.saturating_sub(1);
                         }
-                        _ => b,
-                    };
-                    match run_z3(z3_path, script, batch_b) {
-                        Z3Run::Unsat => {}
-                        Z3Run::Timeout | Z3Run::Unknown(_) => {
-                            if let Some((li, dl, al, group)) = meta {
-                                if prove_scope_group_individually(
-                                    z3_path,
-                                    &leaves[*li],
-                                    group,
-                                    *dl,
-                                    *al,
-                                    &rem_ms,
-                                ) {
-                                    continue;
+                        qcv.notify_all();
+                        return;
+                    }
+                    let mut spawned: Vec<WorkItem> = Vec::new();
+                    match item {
+                        WorkItem::Qf {
+                            script,
+                            li,
+                            dl,
+                            al,
+                            vcs,
+                            tier,
+                            cap_ms,
+                        } => match run_qf_auflia_first(z3_path, &script, b.min(cap_ms), tier < 2) {
+                            Z3Run::Unsat => {}
+                            Z3Run::Sat(_) => {
+                                if tier == 0 && vcs.len() == 1 {
+                                    if let Some(ns) = leaves[li].render_check_qf_inst(&vcs[0], dl, al, 1) {
+                                        spawned.push(WorkItem::Qf {
+                                            script: ns, li, dl, al, vcs, tier: 1, cap_ms: 700,
+                                        });
+                                    } else {
+                                        let full = leaves[li].render_check_prefix(&vcs, false, dl, al);
+                                        spawned.push(WorkItem::All { script: full, meta: Some((li, dl, al, vcs)) });
+                                    }
+                                } else if tier == 1 && vcs.len() == 1 {
+                                    if let Some(ns) = leaves[li].render_check_qf_inst(&vcs[0], dl, al, 2) {
+                                        spawned.push(WorkItem::Qf {
+                                            script: ns, li, dl, al, vcs, tier: 2, cap_ms: 3_500,
+                                        });
+                                    } else {
+                                        let full = leaves[li].render_check_prefix(&vcs, false, dl, al);
+                                        spawned.push(WorkItem::All { script: full, meta: Some((li, dl, al, vcs)) });
+                                    }
+                                } else {
+                                    let full = leaves[li].render_check_prefix(&vcs, false, dl, al);
+                                    spawned.push(WorkItem::All { script: full, meta: Some((li, dl, al, vcs)) });
                                 }
                             }
-                            timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
-                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        Z3Run::Sat(_) => {
-                            // If a pruned singleton returned `sat`, fall back to full unpruned check!
-                            if let Some((li, dl, al, group)) = meta {
-                                if group.len() == 1
-                                    && (group[0].formula.contains("probe_dist0")
-                                        || group[0].formula.contains("(exists "))
+                            Z3Run::Timeout | Z3Run::Unknown(_) => {
+                                if tier == 0 && vcs.len() == 1 {
+                                    if let Some(ns) = leaves[li].render_check_qf_inst(&vcs[0], dl, al, 1) {
+                                        spawned.push(WorkItem::Qf {
+                                            script: ns, li, dl, al, vcs, tier: 1, cap_ms: 700,
+                                        });
+                                    } else {
+                                        timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                } else if cap_ms < 2_500 && b > cap_ms {
+                                    spawned.push(WorkItem::Qf {
+                                        script, li, dl, al, vcs, tier, cap_ms: b.min(3_500),
+                                    });
+                                } else {
+                                    timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                        },
+                        WorkItem::All { script, meta } => {
+                            let batch_b = match &meta {
+                                Some((_, _, _, g)) if g.len() > 1 => b.min(1_800),
+                                Some((_, _, _, g))
+                                    if g[0].formula.contains("probe_dist0")
+                                        || g[0].formula.contains("(exists ") =>
                                 {
-                                    let full = leaves[*li].render_check_prefix(group, false, *dl, *al);
-                                    let b2 = rem_ms();
-                                    if b2 > 0
-                                        && matches!(run_z3(z3_path, &full, b2.min(2_500)), Z3Run::Unsat)
-                                    {
-                                        continue;
+                                    b.min(600)
+                                }
+                                _ => b,
+                            };
+                            match run_z3(z3_path, &script, batch_b) {
+                                Z3Run::Unsat => {}
+                                Z3Run::Timeout | Z3Run::Unknown(_) => {
+                                    if let Some((li, dl, al, group)) = &meta {
+                                        if prove_scope_group_individually(
+                                            z3_path,
+                                            &leaves[*li],
+                                            group,
+                                            *dl,
+                                            *al,
+                                            &rem_ms,
+                                        ) {
+                                            if let Ok(mut st) = qstate.lock() {
+                                                st.inflight = st.inflight.saturating_sub(1);
+                                            }
+                                            qcv.notify_all();
+                                            continue;
+                                        }
+                                    }
+                                    timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                Z3Run::Sat(_) => {
+                                    // If a pruned singleton returned `sat`, fall back to full unpruned check!
+                                    if let Some((li, dl, al, group)) = &meta {
+                                        if group.len() == 1
+                                            && (group[0].formula.contains("probe_dist0")
+                                                || group[0].formula.contains("(exists "))
+                                        {
+                                            let full = leaves[*li].render_check_prefix(group, false, *dl, *al);
+                                            let b2 = rem_ms();
+                                            if b2 > 0
+                                                && matches!(run_z3(z3_path, &full, b2.min(2_500)), Z3Run::Unsat)
+                                            {
+                                                if let Ok(mut st) = qstate.lock() {
+                                                    st.inflight = st.inflight.saturating_sub(1);
+                                                }
+                                                qcv.notify_all();
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(mut st) = qstate.lock() {
+                        st.inflight = st.inflight.saturating_sub(1);
+                        for next in spawned.into_iter().rev() {
+                            match &next {
+                                WorkItem::All { script, .. } => {
+                                    if st.seen.insert(script.clone()) {
+                                        st.items.push_front(next);
                                     }
                                 }
+                                WorkItem::Qf { .. } => st.items.push_front(next),
                             }
-                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
+                    qcv.notify_all();
                 }
             });
         }
@@ -525,7 +903,11 @@ fn verify_with_branch_splits(
                     });
                 }
                 Z3Run::Unknown(reason) => {
-                    return Some(SmtOutcome::Unknown { reason, query: vs });
+                    if rem_ms() > 0 && leaves[0].try_prove_preconds_sat(z3_path, &rem_ms) {
+                        false
+                    } else {
+                        return Some(SmtOutcome::Unknown { reason, query: vs });
+                    }
                 }
             }
         }
@@ -554,7 +936,7 @@ fn prove_scope_group_individually(
         // and conclusion-guided weakening (mode 1 first for `probe_dist0` VCs, which only need
         // `exists` witnesses and `pow2_ok`, not unrelated `forall` invariants).
         if group.len() == 1 {
-            if let Some(qfi) = leaf.render_check_qf_inst(vc, dl, al) {
+            if let Some(qfi) = leaf.render_check_qf_inst(vc, dl, al, 2) {
                 let b_now = rem_ms();
                 if b_now == 0 {
                     return false;
@@ -597,7 +979,7 @@ fn prove_scope_group_individually(
             Z3Run::Unsat => continue,
             Z3Run::Timeout | Z3Run::Unknown(_) => {
                 // Sound fallback 1: universal instantiation + Skolemization to pure QF_AUFBV.
-                if let Some(qfi) = leaf.render_check_qf_inst(vc, dl, al) {
+                if let Some(qfi) = leaf.render_check_qf_inst(vc, dl, al, 2) {
                     let b_q = rem_ms();
                     if b_q == 0 {
                         return false;
@@ -680,24 +1062,22 @@ enum Z3Run {
     Timeout,
 }
 
-/// Runs independent SMT-LIB2 scripts inside one persistent `z3 -in` process separated by
-/// `(reset)` and uniquely indexed `(echo ...)` sentinels. Returns `Some(true)` ONLY for
-/// cleanly delimited `unsat` results (every other outcome returns `None`, failing closed).
-fn run_z3_reset_batch(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResetVerdict {
+    Unsat,
+    Sat,
+    Other,
+}
+
+fn run_z3_sentinel_script(
     z3_path: &str,
-    scripts: &[&str],
-    per_query_ms: u64,
+    combined: &str,
+    count: usize,
     total_budget_ms: u64,
-) -> Vec<Option<bool>> {
-    let mut results = vec![None; scripts.len()];
-    if scripts.is_empty() {
+) -> Vec<ResetVerdict> {
+    let mut results = vec![ResetVerdict::Other; count];
+    if count == 0 {
         return results;
-    }
-    let mut combined = String::new();
-    for (idx, sc) in scripts.iter().enumerate() {
-        combined.push_str(&format!("(set-option :timeout {per_query_ms})\n"));
-        combined.push_str(sc);
-        combined.push_str(&format!("\n(echo \"__SLIME_QEND_{idx}__\")\n(reset)\n"));
     }
     let mut child = match Command::new(z3_path)
         .args(["-in", "-smt2"])
@@ -710,7 +1090,7 @@ fn run_z3_reset_batch(
         Err(_) => return results,
     };
     if let Some(mut stdin) = child.stdin.take() {
-        let payload = combined.into_bytes();
+        let payload = combined.as_bytes().to_vec();
         thread::spawn(move || {
             let _ = stdin.write_all(&payload);
         });
@@ -730,6 +1110,7 @@ fn run_z3_reset_batch(
         })
     });
     let deadline = Instant::now() + Duration::from_millis(total_budget_ms.max(1));
+    let mut polls = 0u32;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -739,7 +1120,8 @@ fn run_z3_reset_batch(
                     let _ = child.wait();
                     break;
                 }
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(if polls < 25 { 1 } else { 5 }));
+                polls = polls.saturating_add(1);
             }
             Err(_) => {
                 let _ = child.kill();
@@ -758,8 +1140,12 @@ fn run_z3_reset_batch(
             .or_else(|| line.strip_prefix("__SLIME_QEND_").and_then(|s| s.strip_suffix("__")))
         {
             if let Ok(idx) = rest.parse::<usize>() {
-                if idx < results.len() && !saw_error && last_verdict == Some("unsat") {
-                    results[idx] = Some(true);
+                if idx < results.len() && !saw_error {
+                    results[idx] = match last_verdict {
+                        Some("unsat") => ResetVerdict::Unsat,
+                        Some("sat") => ResetVerdict::Sat,
+                        _ => ResetVerdict::Other,
+                    };
                 }
             }
             last_verdict = None;
@@ -787,7 +1173,10 @@ fn run_z3(z3_path: &str, script: &str, timeout_ms: u64) -> Z3Run {
     };
 
     if let Some(mut stdin) = child.stdin.take() {
-        if stdin.write_all(script.as_bytes()).is_err() {
+        let timeout_hdr = format!("(set-option :timeout {timeout_ms})\n");
+        if stdin.write_all(timeout_hdr.as_bytes()).is_err()
+            || stdin.write_all(script.as_bytes()).is_err()
+        {
             let _ = child.kill();
             let _ = child.wait();
             return Z3Run::Unknown("failed writing query to z3 stdin".to_owned());
@@ -810,7 +1199,8 @@ fn run_z3(z3_path: &str, script: &str, timeout_ms: u64) -> Z3Run {
         })
     });
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.saturating_add(500));
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.saturating_add(250));
+    let mut polls = 0u32;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -826,7 +1216,8 @@ fn run_z3(z3_path: &str, script: &str, timeout_ms: u64) -> Z3Run {
                     }
                     return Z3Run::Timeout;
                 }
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(if polls < 25 { 1 } else { 5 }));
+                polls = polls.saturating_add(1);
             }
             Err(e) => {
                 let _ = child.kill();
@@ -974,11 +1365,190 @@ impl<'a> EncodedQuery<'a> {
         }
         s.replace("(check-sat)\n", &format!("{bounds}(check-sat)\n"))
     }
-    fn render_check_qf_inst(&self, vc: &Vc, decl_len: usize, axiom_len: usize) -> Option<String> {
-        // Sound first-order logic reduction for 1- or 2-binder nested `forall` VCs:
-        // Skolemize outer `forall` binder(s) to fresh constants `__slime_sk_0`, `__slime_sk_1`,
-        // and apply universal instantiation (`∀x. P(x) ⊢ P(c)`) to matching antecedent `forall`s
-        // (dropping uninstantiated quantifiers is strictly sound antecedent weakening).
+    fn render_check_qf_group(
+        &self,
+        vcs: &[Vc],
+        decl_len: usize,
+        axiom_len: usize,
+        cache: &ParsedLeafCache,
+    ) -> String {
+        let mut out = self.render_qf_scope_prefix(decl_len, axiom_len, vcs, cache);
+        if vcs.len() == 1 {
+            out.push_str(&format!("(assert (not {}))\n", vcs[0].formula));
+        } else {
+            let negs: Vec<String> = vcs.iter().map(|v| format!("(not {})", v.formula)).collect();
+            out.push_str(&format!("(assert (or {}))\n", negs.join(" ")));
+        }
+        out.push_str("(check-sat)\n");
+        coi_prune_qf_script(&out, &[])
+    }
+
+    fn can_qf_inst(&self, vc: &Vc, decl_len: usize) -> bool {
+        if self.decls.iter().take(decl_len).any(|d| d.contains("__slime_sk_") || d.contains("__slime_esk_")) {
+            return false;
+        }
+        let Some(Sexp::List(imp)) = parse_sexps(&vc.formula).into_iter().next() else {
+            return false;
+        };
+        if imp.len() != 3 || !matches!(&imp[0], Sexp::Atom(op) if op == "=>") {
+            return false;
+        }
+        let (binders, _, _) = peel_forall_guards(&imp[2], 2);
+        !binders.is_empty()
+    }
+
+    fn render_qf_scope_prefix(
+        &self,
+        decl_len: usize,
+        axiom_len: usize,
+        vcs: &[Vc],
+        cache: &ParsedLeafCache,
+    ) -> String {
+        let concls: Vec<&str> = vcs.iter().map(|v| vc_conclusion(&v.formula)).collect();
+        let mut out = String::from("(set-logic QF_AUFBV)\n");
+        for d in self.decls.iter().take(decl_len) {
+            if d.contains("probe_dist0") || d.contains("dec_val") {
+                continue;
+            }
+            out.push_str(d);
+            out.push('\n');
+        }
+        for (i, a) in self.axioms.iter().take(axiom_len).enumerate() {
+            if let Some((sym, qf)) = &cache.chained[i] {
+                if !concls.iter().any(|c| c.contains(sym.as_str())) {
+                    out.push_str(&format!("(assert (=> {sym} {qf}))\n"));
+                    continue;
+                }
+            }
+            if cache.ax_needs_all[i] {
+                continue;
+            }
+            out.push_str("(assert ");
+            out.push_str(a);
+            out.push_str(")\n");
+        }
+        for (i, p) in self.preconds.iter().enumerate() {
+            if cache.pre_needs_all[i] {
+                continue;
+            }
+            out.push_str("(assert ");
+            out.push_str(p);
+            out.push_str(")\n");
+        }
+        out
+    }
+
+    fn render_check_qf_group_inst(
+        &self,
+        vcs: &[Vc],
+        decl_len: usize,
+        axiom_len: usize,
+        cache: &ParsedLeafCache,
+    ) -> Option<String> {
+        // Sound `QF_AUFBV` retry for quantifier-free VC groups that returned `sat` without any
+        // `forall` axioms: instantiate matching 1-binder `forall` axioms at ground array-index
+        // terms collected from the VC formulas and QF array-alias equalities.
+        let concls: Vec<&str> = vcs.iter().map(|v| vc_conclusion(&v.formula)).collect();
+        let ptr_sort = format!("(_ BitVec {})", self.ptr_bits.bits());
+        let mut combined_tail = Vec::with_capacity(vcs.len() + 1);
+        combined_tail.push(Sexp::Atom("and".to_owned()));
+        for vc in vcs {
+            if let Some(s) = parse_sexps(&vc.formula).into_iter().next() {
+                combined_tail.push(s);
+            }
+        }
+        let (arr_alias, arr_indices) =
+            collect_array_index_terms(&self.axioms[..axiom_len], &Sexp::List(combined_tail), &[]);
+        let inst_one = |sexp: &Sexp| -> Option<String> {
+            let (vars, guards, body) = peel_forall_guards_raw(sexp, 1);
+            if vars.len() != 1 || vars[0].1 != ptr_sort {
+                return None;
+            }
+            let full = guards.iter().rev().fold(body.clone(), |acc, g| {
+                Sexp::List(vec![Sexp::Atom("=>".to_owned()), g.clone(), acc])
+            });
+            let mut terms = Vec::new();
+            collect_selected_base_arrays(&full, &vars[0].0, &arr_alias, &arr_indices, &mut terms);
+            let mut conj = Vec::new();
+            for term in terms {
+                let s = sexp_subst(&full, &vars[0].0, &term).to_smt();
+                if !needs_logic_all(&s) && !conj.contains(&s) {
+                    conj.push(s);
+                }
+            }
+            match conj.len() {
+                0 => None,
+                1 => Some(conj.remove(0)),
+                _ => Some(format!("(and {})", conj.join(" "))),
+            }
+        };
+        let mut out = self.render_qf_scope_prefix(decl_len, axiom_len, vcs, cache);
+        let mut added = 0usize;
+        for (i, ax_opt) in cache.axioms.iter().take(axiom_len).enumerate() {
+            if !cache.ax_needs_all[i] {
+                continue;
+            }
+            let Some(ax_sexp) = ax_opt.as_ref() else {
+                continue;
+            };
+            if let Sexp::List(eqp) = &ax_sexp {
+                if eqp.len() == 3 && matches!(&eqp[0], Sexp::Atom(op) if op == "=") {
+                    if let Sexp::Atom(sym) = &eqp[1] {
+                        if (sym.starts_with("inv_")
+                            || sym.starts_with("einv_")
+                            || sym.starts_with("post_"))
+                            && !concls.iter().any(|c| c.contains(sym.as_str()))
+                        {
+                            if let Sexp::List(andp) = &eqp[2] {
+                                if andp.len() == 3
+                                    && matches!(&andp[0], Sexp::Atom(op) if op == "and")
+                                {
+                                    if let Some(inst_s) = inst_one(&andp[2]) {
+                                        out.push_str(&format!("(assert (=> {sym} {inst_s}))\n"));
+                                        added += 1;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(inst_s) = inst_one(ax_sexp) {
+                out.push_str(&format!("(assert {inst_s})\n"));
+                added += 1;
+            }
+        }
+        for p in &self.preconds {
+            if !needs_logic_all(p) {
+                continue;
+            }
+            if let Some(p_sexp) = parse_sexps(p).into_iter().next() {
+                if let Some(inst_s) = inst_one(&p_sexp) {
+                    out.push_str(&format!("(assert {inst_s})\n"));
+                    added += 1;
+                }
+            }
+        }
+        if added == 0 {
+            return None;
+        }
+        if vcs.len() == 1 {
+            out.push_str(&format!("(assert (not {}))\n", vcs[0].formula));
+        } else {
+            let negs: Vec<String> = vcs.iter().map(|v| format!("(not {})", v.formula)).collect();
+            out.push_str(&format!("(assert (or {}))\n", negs.join(" ")));
+        }
+        out.push_str("(check-sat)\n");
+        Some(coi_prune_qf_script(&out, &[]))
+    }
+
+    fn render_qf_inst_delta(
+        &self,
+        vc: &Vc,
+        axiom_len: usize,
+        cache: &ParsedLeafCache,
+    ) -> Option<String> {
         let vc_sexp = parse_sexps(&vc.formula).into_iter().next()?;
         let Sexp::List(imp_parts) = vc_sexp else {
             return None;
@@ -987,72 +1557,47 @@ impl<'a> EncodedQuery<'a> {
             return None;
         }
         let hyp = &imp_parts[1];
-        let mut sk_binders: Vec<(String, String, String)> = Vec::new();
-        let mut cur = &imp_parts[2];
-        while sk_binders.len() < 2 {
-            let Sexp::List(fa_parts) = cur else {
-                break;
-            };
-            if fa_parts.len() != 3 || !matches!(&fa_parts[0], Sexp::Atom(op) if op == "forall") {
-                break;
-            }
-            let Sexp::List(binders) = &fa_parts[1] else {
-                break;
-            };
-            if binders.len() != 1 {
-                break;
-            }
-            let Sexp::List(bpair) = &binders[0] else {
-                break;
-            };
-            if bpair.len() != 2 {
-                break;
-            }
-            let Sexp::Atom(qv) = &bpair[0] else {
-                break;
-            };
-            let sk = format!("__slime_sk_{}", sk_binders.len());
-            sk_binders.push((qv.clone(), bpair[1].to_smt(), sk));
-            cur = &fa_parts[2];
-        }
+        let (sk_binders, sk_guards, cur) = peel_forall_guards(&imp_parts[2], 2);
         if sk_binders.is_empty() {
             return None;
         }
-        let inst_match = |sexp: &Sexp| -> Option<String> {
-            let mut vars: Vec<(String, String)> = Vec::new();
-            let mut node = sexp;
-            while vars.len() < sk_binders.len() {
-                let Sexp::List(parts) = node else {
-                    break;
-                };
-                if parts.len() != 3 || !matches!(&parts[0], Sexp::Atom(op) if op == "forall") {
-                    break;
-                }
-                let Sexp::List(bs) = &parts[1] else {
-                    break;
-                };
-                if bs.len() != 1 {
-                    break;
-                }
-                let Sexp::List(bp) = &bs[0] else {
-                    break;
-                };
-                let Sexp::Atom(v) = &bp[0] else {
-                    break;
-                };
-                vars.push((v.clone(), bp[1].to_smt()));
-                node = &parts[2];
+        let concl_exists = parse_single_exists(cur);
+        let concl_str = vc_conclusion(&vc.formula);
+        let concl_uses_f0 = concl_str.contains("_f0_") || concl_str.contains("_d0_");
+        let concl_uses_f12 = concl_str.contains("_f1_")
+            || concl_str.contains("_f2_")
+            || concl_str.contains("_d1_")
+            || concl_str.contains("_d2_");
+        let drop_disjoint = concl_uses_f0 != concl_uses_f12;
+        let is_disjoint = |s: &str| -> bool {
+            if !drop_disjoint {
+                return false;
             }
+            let has_f0 = s.contains("_f0_") || s.contains("_d0_");
+            let has_f12 = s.contains("_f1_")
+                || s.contains("_f2_")
+                || s.contains("_d1_")
+                || s.contains("_d2_");
+            (concl_uses_f0 && has_f12 && !has_f0) || (concl_uses_f12 && has_f0 && !has_f12)
+        };
+        let mut extra_decls: Vec<String> = Vec::new();
+        let mut extra_asserts: Vec<String> = Vec::new();
+        let mut exists_witnesses: Vec<String> = Vec::new();
+        let mut next_esk = 0usize;
+
+        let inst_forall = |sexp: &Sexp| -> Option<String> {
+            let (vars, guards, body) = peel_forall_guards_raw(sexp, sk_binders.len());
             if vars.is_empty() {
                 return None;
             }
-            // Match either exact arity (1->1, 2->2 at `(sk0, sk1)` — plus symmetric `(sk1, sk0)`)
-            // or 1-binder antecedent at each matching `sk_i`.
+            let full = guards.iter().rev().fold(body.clone(), |acc, g| {
+                Sexp::List(vec![Sexp::Atom("=>".to_owned()), g.clone(), acc])
+            });
             if vars.len() == sk_binders.len()
                 && vars.iter().zip(&sk_binders).all(|((_, vt), (_, st, _))| vt == st)
             {
                 let mut conj = Vec::new();
-                let mut inst1 = node.clone();
+                let mut inst1 = full.clone();
                 for ((v, _), (_, _, sk)) in vars.iter().zip(&sk_binders) {
                     inst1 = sexp_subst(&inst1, v, sk);
                 }
@@ -1061,8 +1606,12 @@ impl<'a> EncodedQuery<'a> {
                     conj.push(s1);
                 }
                 if vars.len() == 2 && vars[0].1 == vars[1].1 {
-                    let inst2 = sexp_subst(&sexp_subst(node, &vars[0].0, &sk_binders[1].2), &vars[1].0, &sk_binders[0].2);
-                    let s2 = inst2.to_smt();
+                    let s2 = sexp_subst(
+                        &sexp_subst(&full, &vars[0].0, &sk_binders[1].2),
+                        &vars[1].0,
+                        &sk_binders[0].2,
+                    )
+                    .to_smt();
                     if !needs_logic_all(&s2) {
                         conj.push(s2);
                     }
@@ -1077,8 +1626,8 @@ impl<'a> EncodedQuery<'a> {
                 let mut conj = Vec::new();
                 for (_, st, sk) in &sk_binders {
                     if &vars[0].1 == st {
-                        let s = sexp_subst(node, &vars[0].0, sk).to_smt();
-                        if !needs_logic_all(&s) {
+                        let s = sexp_subst(&full, &vars[0].0, sk).to_smt();
+                        if !needs_logic_all(&s) && !conj.contains(&s) {
                             conj.push(s);
                         }
                     }
@@ -1090,6 +1639,431 @@ impl<'a> EncodedQuery<'a> {
                 };
             }
             None
+        };
+
+        let mut try_skolem_exists = |sexp: &Sexp, sym_guard: Option<&str>| {
+            let Some((_, ref want_sort, _)) = concl_exists else {
+                return;
+            };
+            if sk_binders.len() != 1 {
+                return;
+            }
+            let (vars, mut guards, mut body) = peel_forall_guards_raw(sexp, 1);
+            if vars.len() != 1 || vars[0].1 != sk_binders[0].1 {
+                return;
+            }
+            while let Sexp::List(imp) = body {
+                if imp.len() == 3 && matches!(&imp[0], Sexp::Atom(op) if op == "=>") {
+                    guards.push(imp[1].clone());
+                    body = &imp[2];
+                } else {
+                    break;
+                }
+            }
+            let Some((ev, esort, ebody)) = parse_single_exists(body) else {
+                return;
+            };
+            if &esort != want_sort {
+                return;
+            }
+            let sk0 = &sk_binders[0].2;
+            let esk = format!("__slime_esk_{next_esk}");
+            next_esk += 1;
+            let mut hyps = Vec::new();
+            if let Some(sg) = sym_guard {
+                hyps.push(sg.to_owned());
+            }
+            for g in guards {
+                let gs = sexp_subst(&g, &vars[0].0, sk0).to_smt();
+                if needs_logic_all(&gs) {
+                    return;
+                }
+                hyps.push(gs);
+            }
+            let bs = sexp_subst(&sexp_subst(ebody, &vars[0].0, sk0), &ev, &esk).to_smt();
+            if needs_logic_all(&bs) {
+                return;
+            }
+            extra_decls.push(format!("(declare-const {esk} {esort})"));
+            if hyps.is_empty() {
+                extra_asserts.push(format!("(assert {bs})"));
+            } else if hyps.len() == 1 {
+                extra_asserts.push(format!("(assert (=> {} {bs}))", hyps[0]));
+            } else {
+                extra_asserts.push(format!("(assert (=> (and {}) {bs}))", hyps.join(" ")));
+            }
+            exists_witnesses.push(esk);
+        };
+
+        let mut body_out = String::new();
+        let skip_insts =
+            concl_exists.is_none() && !concl_str.contains("select ") && !concl_str.contains("store ");
+        for (i, a) in self.axioms.iter().take(axiom_len).enumerate() {
+            if skip_insts {
+                break;
+            }
+            if !cache.ax_needs_all[i] {
+                continue;
+            }
+            let Some(ax_sexp) = cache.axioms[i].as_ref() else {
+                continue;
+            };
+            if let Sexp::List(eqp) = &ax_sexp {
+                if eqp.len() == 3 && matches!(&eqp[0], Sexp::Atom(op) if op == "=") {
+                    if let Sexp::Atom(sym) = &eqp[1] {
+                        if (sym.starts_with("inv_")
+                            || sym.starts_with("einv_")
+                            || sym.starts_with("post_"))
+                            && !concl_str.contains(sym.as_str())
+                        {
+                            if let Sexp::List(andp) = &eqp[2] {
+                                if andp.len() == 3
+                                    && matches!(&andp[0], Sexp::Atom(op) if op == "and")
+                                {
+                                    let body_s = andp[2].to_smt();
+                                    if needs_logic_all(&body_s) && !is_disjoint(&body_s) {
+                                        if let Some(inst_s) = inst_forall(&andp[2]) {
+                                            body_out.push_str(&format!(
+                                                "(assert (=> {sym} {inst_s}))\n"
+                                            ));
+                                        } else {
+                                            try_skolem_exists(&andp[2], Some(sym));
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !is_disjoint(a) {
+                if let Some(inst_s) = inst_forall(ax_sexp) {
+                    body_out.push_str(&format!("(assert {inst_s})\n"));
+                } else {
+                    try_skolem_exists(ax_sexp, None);
+                }
+            }
+        }
+        for (i, p) in self.preconds.iter().enumerate() {
+            if skip_insts {
+                break;
+            }
+            if !cache.pre_needs_all[i] || is_disjoint(p) {
+                continue;
+            }
+            if let Some(p_sexp) = cache.preconds[i].as_ref() {
+                if let Some(inst_s) = inst_forall(p_sexp) {
+                    body_out.push_str(&format!("(assert {inst_s})\n"));
+                } else {
+                    try_skolem_exists(p_sexp, None);
+                }
+            }
+        }
+        let hyp_s = hyp.to_smt();
+        if needs_logic_all(&hyp_s) {
+            return None;
+        }
+        for g in &sk_guards {
+            let gs = g.to_smt();
+            if needs_logic_all(&gs) {
+                return None;
+            }
+            body_out.push_str(&format!("(assert {gs})\n"));
+        }
+        let body_s = if let Some((ev, esort, ebody)) = concl_exists {
+            let mut cands = exists_witnesses;
+            collect_store_index_witnesses(&vc.formula, &self.axioms[..axiom_len], &esort, self.ptr_bits.bits(), &mut cands);
+            if cands.is_empty() {
+                return None;
+            }
+            let mut disj = Vec::with_capacity(cands.len());
+            for w in &cands {
+                let mut instantiated = ebody.clone();
+                for (qv, _, sk) in &sk_binders {
+                    instantiated = sexp_subst(&instantiated, qv, sk);
+                }
+                instantiated = sexp_subst(&instantiated, &ev, w);
+                let ws = instantiated.to_smt();
+                if !needs_logic_all(&ws) {
+                    disj.push(ws);
+                }
+            }
+            match disj.len() {
+                0 => return None,
+                1 => disj.remove(0),
+                _ => format!("(or {})", disj.join(" ")),
+            }
+        } else {
+            let mut body_node = cur.clone();
+            for (qv, _, sk) in &sk_binders {
+                body_node = sexp_subst(&body_node, qv, sk);
+            }
+            let s = body_node.to_smt();
+            if needs_logic_all(&s) {
+                return None;
+            }
+            s
+        };
+        let mut out = String::new();
+        for (_, qsort, sk) in &sk_binders {
+            out.push_str(&format!("(declare-const {sk} {qsort})\n"));
+        }
+        for ed in extra_decls {
+            out.push_str(&ed);
+            out.push('\n');
+        }
+        out.push_str(&body_out);
+        for ea in extra_asserts {
+            out.push_str(&ea);
+            out.push('\n');
+        }
+        out.push_str(&format!("(assert {hyp_s})\n(assert (not {body_s}))\n"));
+        Some(out)
+    }
+
+    fn render_check_qf_inst(
+        &self,
+        vc: &Vc,
+        decl_len: usize,
+        axiom_len: usize,
+        tier: u8,
+    ) -> Option<String> {
+        // Sound first-order logic reduction for 1- or 2-binder nested `forall` (including
+        // `forall x. G1(x) => forall y. G2(x, y) => R` and `forall x. G(x) => exists y. B(x, y)`):
+        // Skolemize outer `forall` binder(s) to `__slime_sk_0`, `__slime_sk_1`, assert their guards,
+        // and apply universal instantiation (`∀x. P(x) ⊢ P(c)`) to matching antecedent `forall`s.
+        let vc_sexp = parse_sexps(&vc.formula).into_iter().next()?;
+        let Sexp::List(imp_parts) = vc_sexp else {
+            return None;
+        };
+        if imp_parts.len() != 3 || !matches!(&imp_parts[0], Sexp::Atom(op) if op == "=>") {
+            return None;
+        }
+        let hyp = &imp_parts[1];
+        let (sk_binders, sk_guards, cur) = peel_forall_guards(&imp_parts[2], 2);
+        if sk_binders.is_empty() {
+            return None;
+        }
+        let concl_exists = parse_single_exists(cur);
+        let concl_str = vc_conclusion(&vc.formula);
+        let concl_uses_f0 = concl_str.contains("_f0_") || concl_str.contains("_d0_");
+        let concl_uses_f12 = concl_str.contains("_f1_")
+            || concl_str.contains("_f2_")
+            || concl_str.contains("_d1_")
+            || concl_str.contains("_d2_");
+        let drop_disjoint = concl_uses_f0 != concl_uses_f12;
+        let is_disjoint = |s: &str| -> bool {
+            if !drop_disjoint {
+                return false;
+            }
+            let has_f0 = s.contains("_f0_") || s.contains("_d0_");
+            let has_f12 = s.contains("_f1_")
+                || s.contains("_f2_")
+                || s.contains("_d1_")
+                || s.contains("_d2_");
+            (concl_uses_f0 && has_f12 && !has_f0) || (concl_uses_f12 && has_f0 && !has_f12)
+        };
+        let ptr_bits = self.ptr_bits.bits();
+        let ptr_sort = format!("(_ BitVec {ptr_bits})");
+        let (arr_alias, arr_indices) = if tier >= 1 {
+            collect_array_index_terms(&self.axioms[..axiom_len], cur, &sk_binders)
+        } else {
+            (BTreeMap::new(), BTreeMap::new())
+        };
+
+        let mut extra_decls: Vec<String> = Vec::new();
+        let mut extra_asserts: Vec<String> = Vec::new();
+        let mut exists_witnesses: Vec<String> = Vec::new();
+        let mut next_esk = 0usize;
+
+        let inst_forall = |sexp: &Sexp| -> Option<String> {
+            let (vars, guards, body) = peel_forall_guards_raw(sexp, 2);
+            if vars.is_empty() {
+                return None;
+            }
+            let wrap_guards = |inner: Sexp| -> Sexp {
+                guards.iter().rev().fold(inner, |acc, g| {
+                    Sexp::List(vec![Sexp::Atom("=>".to_owned()), g.clone(), acc])
+                })
+            };
+            let full = wrap_guards(body.clone());
+            // Match either exact arity (1->1, 2->2 at `(sk0, sk1)` — plus symmetric `(sk1, sk0)`)
+            // or 1-binder antecedent at each matching `sk_i` plus ground array-index E-matching terms.
+            if vars.len() == sk_binders.len()
+                && vars.iter().zip(&sk_binders).all(|((_, vt), (_, st, _))| vt == st)
+            {
+                let mut conj = Vec::new();
+                let mut inst1 = full.clone();
+                for ((v, _), (_, _, sk)) in vars.iter().zip(&sk_binders) {
+                    inst1 = sexp_subst(&inst1, v, sk);
+                }
+                let s1 = inst1.to_smt();
+                if !needs_logic_all(&s1) {
+                    conj.push(s1);
+                }
+                if vars.len() == 2 && vars[0].1 == vars[1].1 {
+                    let inst2 = sexp_subst(
+                        &sexp_subst(&full, &vars[0].0, &sk_binders[1].2),
+                        &vars[1].0,
+                        &sk_binders[0].2,
+                    );
+                    let s2 = inst2.to_smt();
+                    if !needs_logic_all(&s2) {
+                        conj.push(s2);
+                    }
+                    if tier >= 2 && vars[0].1 == ptr_sort {
+                        let mut extra_terms = Vec::new();
+                        collect_selected_base_arrays(&full, &vars[0].0, &arr_alias, &arr_indices, &mut extra_terms);
+                        collect_selected_base_arrays(&full, &vars[1].0, &arr_alias, &arr_indices, &mut extra_terms);
+                        for term in extra_terms
+                            .into_iter()
+                            .filter(|t| !sk_binders.iter().any(|(_, _, s)| s == t))
+                            .take(2)
+                        {
+                            for (_, _, sk) in &sk_binders {
+                                for (a, b) in [(sk.as_str(), term.as_str()), (term.as_str(), sk.as_str())] {
+                                    let s = sexp_subst(&sexp_subst(&full, &vars[0].0, a), &vars[1].0, b).to_smt();
+                                    if !needs_logic_all(&s) && !conj.contains(&s) {
+                                        conj.push(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if tier >= 1 && vars.len() == 1 && vars[0].1 == ptr_sort {
+                    let mut extra_terms = Vec::new();
+                    collect_selected_base_arrays(&full, &vars[0].0, &arr_alias, &arr_indices, &mut extra_terms);
+                    if tier >= 2 {
+                        collect_bvult_hi_minus_one(&full, &vars[0].0, ptr_bits, &mut extra_terms);
+                    }
+                    for term in extra_terms {
+                        let s = sexp_subst(&full, &vars[0].0, &term).to_smt();
+                        if !needs_logic_all(&s) && !conj.contains(&s) {
+                            conj.push(s);
+                        }
+                    }
+                }
+                return match conj.len() {
+                    0 => None,
+                    1 => Some(conj.remove(0)),
+                    _ => Some(format!("(and {})", conj.join(" "))),
+                };
+            }
+            if vars.len() == 1 {
+                let mut conj = Vec::new();
+                for (_, st, sk) in &sk_binders {
+                    if &vars[0].1 == st {
+                        let s = sexp_subst(&full, &vars[0].0, sk).to_smt();
+                        if !needs_logic_all(&s) && !conj.contains(&s) {
+                            conj.push(s);
+                        }
+                    }
+                }
+                if tier >= 1 && vars[0].1 == ptr_sort {
+                    let mut extra_terms = Vec::new();
+                    collect_selected_base_arrays(&full, &vars[0].0, &arr_alias, &arr_indices, &mut extra_terms);
+                    if tier >= 2 {
+                        collect_bvult_hi_minus_one(&full, &vars[0].0, ptr_bits, &mut extra_terms);
+                    }
+                    for term in extra_terms {
+                        let s = sexp_subst(&full, &vars[0].0, &term).to_smt();
+                        if !needs_logic_all(&s) && !conj.contains(&s) {
+                            conj.push(s);
+                        }
+                    }
+                }
+                return match conj.len() {
+                    0 => None,
+                    1 => Some(conj.remove(0)),
+                    _ => Some(format!("(and {})", conj.join(" "))),
+                };
+            }
+            if tier >= 2
+                && vars.len() == 2
+                && sk_binders.len() == 1
+                && vars[0].1 == ptr_sort
+                && vars[1].1 == ptr_sort
+                && sk_binders[0].1 == ptr_sort
+            {
+                let sk0 = &sk_binders[0].2;
+                let mut extra_terms = Vec::new();
+                collect_selected_base_arrays(&full, &vars[0].0, &arr_alias, &arr_indices, &mut extra_terms);
+                collect_selected_base_arrays(&full, &vars[1].0, &arr_alias, &arr_indices, &mut extra_terms);
+                let mut conj = Vec::new();
+                for term in extra_terms.into_iter().take(3) {
+                    if &term == sk0 {
+                        continue;
+                    }
+                    for (a, b) in [(sk0.as_str(), term.as_str()), (term.as_str(), sk0.as_str())] {
+                        let s = sexp_subst(&sexp_subst(&full, &vars[0].0, a), &vars[1].0, b).to_smt();
+                        if !needs_logic_all(&s) && !conj.contains(&s) {
+                            conj.push(s);
+                        }
+                    }
+                }
+                return match conj.len() {
+                    0 => None,
+                    1 => Some(conj.remove(0)),
+                    _ => Some(format!("(and {})", conj.join(" "))),
+                };
+            }
+            None
+        };
+
+        let mut try_skolem_exists = |sexp: &Sexp, sym_guard: Option<&str>| {
+            let Some((_, ref want_sort, _)) = concl_exists else {
+                return;
+            };
+            if sk_binders.len() != 1 {
+                return;
+            }
+            let (vars, mut guards, mut body) = peel_forall_guards_raw(sexp, 1);
+            if vars.len() != 1 || vars[0].1 != sk_binders[0].1 {
+                return;
+            }
+            while let Sexp::List(imp) = body {
+                if imp.len() == 3 && matches!(&imp[0], Sexp::Atom(op) if op == "=>") {
+                    guards.push(imp[1].clone());
+                    body = &imp[2];
+                } else {
+                    break;
+                }
+            }
+            let Some((ev, esort, ebody)) = parse_single_exists(body) else {
+                return;
+            };
+            if &esort != want_sort {
+                return;
+            }
+            let sk0 = &sk_binders[0].2;
+            let esk = format!("__slime_esk_{next_esk}");
+            next_esk += 1;
+            let mut hyps = Vec::new();
+            if let Some(sg) = sym_guard {
+                hyps.push(sg.to_owned());
+            }
+            for g in guards {
+                let gs = sexp_subst(&g, &vars[0].0, sk0).to_smt();
+                if needs_logic_all(&gs) {
+                    return;
+                }
+                hyps.push(gs);
+            }
+            let bs = sexp_subst(&sexp_subst(ebody, &vars[0].0, sk0), &ev, &esk).to_smt();
+            if needs_logic_all(&bs) {
+                return;
+            }
+            extra_decls.push(format!("(declare-const {esk} {esort})"));
+            if hyps.is_empty() {
+                extra_asserts.push(format!("(assert {bs})"));
+            } else if hyps.len() == 1 {
+                extra_asserts.push(format!("(assert (=> {} {bs}))", hyps[0]));
+            } else {
+                extra_asserts.push(format!("(assert (=> (and {}) {bs}))", hyps.join(" ")));
+            }
+            exists_witnesses.push(esk);
         };
 
         let mut out = String::new();
@@ -1107,20 +2081,37 @@ impl<'a> EncodedQuery<'a> {
             out.push_str(d);
             out.push('\n');
         }
+        let mut body_out = String::new();
         for a in self.axioms.iter().take(axiom_len) {
             if let Some(ax_sexp) = parse_sexps(a).into_iter().next() {
                 if let Sexp::List(eqp) = &ax_sexp {
                     if eqp.len() == 3 && matches!(&eqp[0], Sexp::Atom(op) if op == "=") {
                         if let Sexp::Atom(sym) = &eqp[1] {
-                            if sym.starts_with("inv_") || sym.starts_with("einv_") {
+                            if (sym.starts_with("inv_")
+                                || sym.starts_with("einv_")
+                                || sym.starts_with("post_"))
+                                && !concl_str.contains(sym.as_str())
+                            {
                                 if let Sexp::List(andp) = &eqp[2] {
-                                    if andp.len() == 3 && matches!(&andp[0], Sexp::Atom(op) if op == "and") {
+                                    if andp.len() == 3
+                                        && matches!(&andp[0], Sexp::Atom(op) if op == "and")
+                                    {
                                         let body_s = andp[2].to_smt();
+                                        let prev_s = andp[1].to_smt();
                                         if needs_logic_all(&body_s) {
-                                            if let Some(inst_s) = inst_match(&andp[2]) {
-                                                out.push_str(&format!("(assert (= {sym} (and {} {inst_s})))\n", andp[1].to_smt()));
-                                            } else {
-                                                out.push_str(&format!("(assert (= {sym} {}))\n", andp[1].to_smt()));
+                                            if !needs_logic_all(&prev_s) {
+                                                body_out.push_str(&format!(
+                                                    "(assert (=> {sym} {prev_s}))\n"
+                                                ));
+                                            }
+                                            if !is_disjoint(&body_s) {
+                                                if let Some(inst_s) = inst_forall(&andp[2]) {
+                                                    body_out.push_str(&format!(
+                                                        "(assert (=> {sym} {inst_s}))\n"
+                                                    ));
+                                                } else {
+                                                    try_skolem_exists(&andp[2], Some(sym));
+                                                }
                                             }
                                             continue;
                                         }
@@ -1131,8 +2122,12 @@ impl<'a> EncodedQuery<'a> {
                     }
                 }
                 if needs_logic_all(a) {
-                    if let Some(inst_s) = inst_match(&ax_sexp) {
-                        out.push_str(&format!("(assert {inst_s})\n"));
+                    if !is_disjoint(a) {
+                        if let Some(inst_s) = inst_forall(&ax_sexp) {
+                            body_out.push_str(&format!("(assert {inst_s})\n"));
+                        } else {
+                            try_skolem_exists(&ax_sexp, None);
+                        }
                     }
                     continue;
                 }
@@ -1140,30 +2135,80 @@ impl<'a> EncodedQuery<'a> {
             if needs_logic_all(a) {
                 continue;
             }
-            out.push_str(&format!("(assert {a})\n"));
+            body_out.push_str(&format!("(assert {a})\n"));
         }
         for p in &self.preconds {
             if needs_logic_all(p) {
-                if let Some(p_sexp) = parse_sexps(p).into_iter().next() {
-                    if let Some(inst_s) = inst_match(&p_sexp) {
-                        out.push_str(&format!("(assert {inst_s})\n"));
+                if !is_disjoint(p) {
+                    if let Some(p_sexp) = parse_sexps(p).into_iter().next() {
+                        if let Some(inst_s) = inst_forall(&p_sexp) {
+                            body_out.push_str(&format!("(assert {inst_s})\n"));
+                        } else {
+                            try_skolem_exists(&p_sexp, None);
+                        }
                     }
                 }
                 continue;
             }
-            out.push_str(&format!("(assert {p})\n"));
+            body_out.push_str(&format!("(assert {p})\n"));
         }
         let hyp_s = hyp.to_smt();
-        let mut body_node = cur.clone();
-        for (qv, _, sk) in &sk_binders {
-            body_node = sexp_subst(&body_node, qv, sk);
-        }
-        let body_s = body_node.to_smt();
-        if needs_logic_all(&hyp_s) || needs_logic_all(&body_s) {
+        if needs_logic_all(&hyp_s) {
             return None;
         }
+        for g in &sk_guards {
+            let gs = g.to_smt();
+            if needs_logic_all(&gs) {
+                return None;
+            }
+            body_out.push_str(&format!("(assert {gs})\n"));
+        }
+        let body_s = if let Some((ev, esort, ebody)) = concl_exists {
+            // Also offer ground store indices & loop scalar consts of matching sort as sound witness candidates.
+            let mut cands = exists_witnesses;
+            collect_store_index_witnesses(&vc.formula, &self.axioms[..axiom_len], &esort, self.ptr_bits.bits(), &mut cands);
+            if cands.is_empty() {
+                return None;
+            }
+            let mut disj = Vec::with_capacity(cands.len());
+            for w in &cands {
+                let mut instantiated = ebody.clone();
+                for (qv, _, sk) in &sk_binders {
+                    instantiated = sexp_subst(&instantiated, qv, sk);
+                }
+                instantiated = sexp_subst(&instantiated, &ev, w);
+                let ws = instantiated.to_smt();
+                if !needs_logic_all(&ws) {
+                    disj.push(ws);
+                }
+            }
+            match disj.len() {
+                0 => return None,
+                1 => disj.remove(0),
+                _ => format!("(or {})", disj.join(" ")),
+            }
+        } else {
+            let mut body_node = cur.clone();
+            for (qv, _, sk) in &sk_binders {
+                body_node = sexp_subst(&body_node, qv, sk);
+            }
+            let s = body_node.to_smt();
+            if needs_logic_all(&s) {
+                return None;
+            }
+            s
+        };
+        for ed in extra_decls {
+            out.push_str(&ed);
+            out.push('\n');
+        }
+        out.push_str(&body_out);
+        for ea in extra_asserts {
+            out.push_str(&ea);
+            out.push('\n');
+        }
         out.push_str(&format!("(assert {hyp_s})\n(assert (not {body_s}))\n(check-sat)\n"));
-        Some(out)
+        Some(coi_prune_qf_script(&out, &[]))
     }
 
     fn render_check_pruned(&self, vc: &Vc, decl_len: usize, axiom_len: usize, mode: u8) -> String {
@@ -1225,7 +2270,7 @@ impl<'a> EncodedQuery<'a> {
             if mode == 0 && !vc_has_nested_fa && p.matches("(forall ").count() >= 2 {
                 continue;
             }
-            if mode == 1 && uses_pd0 && (p.contains("(forall ") || p.contains("(exists ")) {
+            if mode == 1 && uses_pd0 && p.contains("(forall ") {
                 continue;
             }
             if mode == 2
@@ -1303,7 +2348,7 @@ impl<'a> EncodedQuery<'a> {
             out.push_str(&format!("(assert (or {}))\n", negs.join(" ")));
         }
         out.push_str("(check-sat)\n");
-        out
+        coi_prune_qf_script(&out, &[])
     }
 
     fn render_check(&self, vcs: &[Vc], is_pre: bool, include_axioms: bool) -> String {
@@ -1373,6 +2418,75 @@ impl<'a> EncodedQuery<'a> {
         }
         out.push_str("(check-sat)\n");
         out
+    }
+
+    /// Soundly witnesses satisfiability of `self.preconds` when the full vacuity query returns
+    /// `unknown` (e.g. quantified slice preconditions). Only returns `true` on an explicit `sat`
+    /// result from Z3 with `mbqi=true` over all preconditions (plus any referenced `probe_dist0` /
+    /// `dec_val` axioms); pinning `*_len_*` to a small size only strengthens the query, so `sat`
+    /// still proves non-vacuity while `unsat`/`unknown` never falsely flag vacuity.
+    fn try_prove_preconds_sat(&self, z3_path: &str, rem_ms: &dyn Fn() -> u64) -> bool {
+        let pre_uses_pd0 = self.preconds.iter().any(|p| p.contains("probe_dist0"));
+        let pre_uses_dec = self.preconds.iter().any(|p| p.contains("dec_val"));
+        let mut pre_idents: BTreeSet<&str> = BTreeSet::new();
+        for p in &self.preconds {
+            for_each_smt_ident(p, |id| {
+                pre_idents.insert(id);
+            });
+        }
+        let mut base = String::from("(set-option :smt.mbqi true)\n(set-logic ALL)\n");
+        let mut len_consts: Vec<String> = Vec::new();
+        for d in &self.decls {
+            let keep = (pre_uses_pd0 && d.contains("probe_dist0"))
+                || (pre_uses_dec && d.contains("dec_val"))
+                || d.strip_prefix("(declare-const ")
+                    .and_then(|r| r.split_once(' '))
+                    .is_some_and(|(name, rest)| {
+                        if !pre_idents.contains(name) {
+                            return false;
+                        }
+                        if name.contains("_len_") && rest.starts_with("(_ BitVec 64)") {
+                            len_consts.push(name.to_owned());
+                        }
+                        true
+                    });
+            if keep {
+                base.push_str(d);
+                base.push('\n');
+            }
+        }
+        for a in &self.axioms {
+            if (pre_uses_pd0 && a.contains("probe_dist0"))
+                || (pre_uses_dec && a.contains("dec_val"))
+            {
+                base.push_str("(assert ");
+                base.push_str(a);
+                base.push_str(")\n");
+            }
+        }
+        for p in &self.preconds {
+            base.push_str("(assert ");
+            base.push_str(p);
+            base.push_str(")\n");
+        }
+        let pin_sizes: &[u64] = if len_consts.is_empty() { &[0] } else { &[2, 4] };
+        for &sz in pin_sizes {
+            let b = rem_ms().min(600);
+            if b == 0 {
+                return false;
+            }
+            let mut script = base.clone();
+            if sz > 0 {
+                for name in &len_consts {
+                    script.push_str(&format!("(assert (= {name} (_ bv{sz} 64)))\n"));
+                }
+            }
+            script.push_str("(check-sat)\n");
+            if matches!(run_z3(z3_path, &script, b), Z3Run::Sat(_)) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -2253,6 +3367,14 @@ impl<'a> Encoder<'a> {
                 self.split_in_loop = true;
                 self.branch_idx = 0;
                 self.first_unsplit_branch = None;
+                let saved_enc = (
+                    self.decls.len(),
+                    self.axioms.len(),
+                    self.vcs.len(),
+                    self.all_loops_terminate,
+                    self.probe_dist0_emitted.clone(),
+                    self.dec_val_emitted,
+                );
                 let mut body_st = ExecState {
                     env: havoc_env.clone(),
                     var_tys: state.var_tys.clone(),
@@ -2262,6 +3384,12 @@ impl<'a> Encoder<'a> {
                 };
                 self.exec_scoped_stmts(body, &mut body_st, true)?;
                 if let Some(d) = self.first_unsplit_branch.take() {
+                    self.decls.truncate(saved_enc.0);
+                    self.axioms.truncate(saved_enc.1);
+                    self.vcs.truncate(saved_enc.2);
+                    self.all_loops_terminate = saved_enc.3;
+                    self.probe_dist0_emitted = saved_enc.4;
+                    self.dec_val_emitted = saved_enc.5;
                     let mut f_b = choices[..d].to_vec();
                     f_b.push(false);
                     let mut t_b = choices[..d].to_vec();
@@ -3584,6 +4712,1000 @@ fn vc_conclusion(formula: &str) -> &str {
     formula
 }
 
+type SkolemBinders = Vec<(String, String, String)>;
+
+fn peel_forall_guards_raw(
+    mut node: &Sexp,
+    max_depth: usize,
+) -> (Vec<(String, String)>, Vec<Sexp>, &Sexp) {
+    let mut vars = Vec::new();
+    let mut guards = Vec::new();
+    while vars.len() < max_depth {
+        let Sexp::List(parts) = node else {
+            break;
+        };
+        if parts.len() != 3 || !matches!(&parts[0], Sexp::Atom(op) if op == "forall") {
+            break;
+        }
+        let Sexp::List(bs) = &parts[1] else {
+            break;
+        };
+        if bs.len() != 1 {
+            break;
+        }
+        let Sexp::List(bp) = &bs[0] else {
+            break;
+        };
+        if bp.len() != 2 {
+            break;
+        }
+        let Sexp::Atom(v) = &bp[0] else {
+            break;
+        };
+        vars.push((v.clone(), bp[1].to_smt()));
+        node = &parts[2];
+        if vars.len() < max_depth {
+            let mut probe = node;
+            let mut pending = Vec::new();
+            while let Sexp::List(imp) = probe {
+                if imp.len() == 3 && matches!(&imp[0], Sexp::Atom(op) if op == "=>") {
+                    pending.push(imp[1].clone());
+                    probe = &imp[2];
+                    if matches!(probe, Sexp::List(next) if next.len() == 3 && matches!(&next[0], Sexp::Atom(op) if op == "forall")) {
+                        guards.extend(pending);
+                        node = probe;
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    (vars, guards, node)
+}
+
+fn peel_forall_guards(
+    node: &Sexp,
+    max_depth: usize,
+) -> (SkolemBinders, Vec<Sexp>, &Sexp) {
+    let (vars, raw_guards, mut tail) = peel_forall_guards_raw(node, max_depth);
+    let binders: Vec<(String, String, String)> = vars
+        .into_iter()
+        .enumerate()
+        .map(|(i, (v, s))| (v, s, format!("__slime_sk_{i}")))
+        .collect();
+    let mut guards: Vec<Sexp> = raw_guards
+        .into_iter()
+        .map(|mut g| {
+            for (v, _, sk) in &binders {
+                g = sexp_subst(&g, v, sk);
+            }
+            g
+        })
+        .collect();
+    let mut probe = tail;
+    let mut pending = Vec::new();
+    while let Sexp::List(imp) = probe {
+        if imp.len() == 3 && matches!(&imp[0], Sexp::Atom(op) if op == "=>") {
+            let mut g = imp[1].clone();
+            for (v, _, sk) in &binders {
+                g = sexp_subst(&g, v, sk);
+            }
+            pending.push(g);
+            probe = &imp[2];
+            if parse_single_exists(probe).is_some() {
+                guards.extend(pending);
+                tail = probe;
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    (binders, guards, tail)
+}
+
+fn store_root_array(s: &Sexp) -> Option<&str> {
+    match s {
+        Sexp::Atom(name) => Some(name.as_str()),
+        Sexp::List(parts) if parts.len() == 4 && matches!(&parts[0], Sexp::Atom(op) if op == "store") => {
+            store_root_array(&parts[1])
+        }
+        _ => None,
+    }
+}
+
+fn collect_array_index_terms(
+    axioms: &[String],
+    vc_tail: &Sexp,
+    sk_binders: &[(String, String, String)],
+) -> (BTreeMap<String, String>, BTreeMap<String, Vec<String>>) {
+    let mut alias: BTreeMap<String, String> = BTreeMap::new();
+    let mut qf_sexps: Vec<Sexp> = Vec::new();
+    for a in axioms {
+        if needs_logic_all(a) {
+            continue;
+        }
+        for s in parse_sexps(a) {
+            if let Sexp::List(parts) = &s {
+                if parts.len() == 3 && matches!(&parts[0], Sexp::Atom(op) if op == "=") {
+                    if let (Sexp::Atom(sym), Some(root)) = (&parts[1], store_root_array(&parts[2])) {
+                        if matches!(&parts[2], Sexp::List(_)) {
+                            let mut canon = root.to_owned();
+                            while let Some(next) = alias.get(&canon) {
+                                canon = next.clone();
+                            }
+                            alias.insert(sym.clone(), canon);
+                        }
+                    }
+                }
+            }
+            qf_sexps.push(s);
+        }
+    }
+    let canon = |name: &str| -> String {
+        let mut cur = name.to_owned();
+        for _ in 0..8 {
+            match alias.get(&cur) {
+                Some(next) => cur = next.clone(),
+                None => break,
+            }
+        }
+        cur
+    };
+    let mut indices: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    fn walk(s: &Sexp, canon: &dyn Fn(&str) -> String, indices: &mut BTreeMap<String, Vec<String>>) {
+        if let Sexp::List(parts) = s {
+            if (parts.len() == 3 && matches!(&parts[0], Sexp::Atom(op) if op == "select"))
+                || (parts.len() == 4 && matches!(&parts[0], Sexp::Atom(op) if op == "store"))
+            {
+                if let Some(root) = store_root_array(&parts[1]) {
+                    let idx_s = parts[2].to_smt();
+                    if !idx_s.contains("q_") && !needs_logic_all(&idx_s) {
+                        let list = indices.entry(canon(root)).or_default();
+                        if list.len() < 4 && !list.contains(&idx_s) {
+                            list.push(idx_s);
+                        }
+                    }
+                }
+            }
+            for p in parts {
+                walk(p, canon, indices);
+            }
+        }
+    }
+    let mut sk_tail = vc_tail.clone();
+    for (v, _, sk) in sk_binders {
+        sk_tail = sexp_subst(&sk_tail, v, sk);
+    }
+    if !needs_logic_all(&sk_tail.to_smt()) {
+        walk(&sk_tail, &canon, &mut indices);
+    }
+    for s in qf_sexps.iter().rev() {
+        walk(s, &canon, &mut indices);
+    }
+    (alias, indices)
+}
+
+fn collect_bvult_hi_minus_one(s: &Sexp, bound_var: &str, ptr_bits: u16, out: &mut Vec<String>) {
+    fn walk_guard(g: &Sexp, bound_var: &str, ptr_bits: u16, out: &mut Vec<String>) {
+        if out.len() >= 5 {
+            return;
+        }
+        let Sexp::List(parts) = g else {
+            return;
+        };
+        if parts.len() == 3
+            && matches!(&parts[0], Sexp::Atom(op) if op == "bvult")
+            && matches!(&parts[1], Sexp::Atom(v) if v == bound_var)
+        {
+            let hi = parts[2].to_smt();
+            if !hi.contains("q_") && !needs_logic_all(&hi) {
+                let term = format!("(bvsub {hi} (_ bv1 {ptr_bits}))");
+                if !out.contains(&term) {
+                    out.push(term);
+                }
+            }
+            return;
+        }
+        if matches!(parts.first(), Some(Sexp::Atom(op)) if op == "and") {
+            for p in &parts[1..] {
+                walk_guard(p, bound_var, ptr_bits, out);
+            }
+        }
+    }
+    let mut cur = s;
+    while let Sexp::List(parts) = cur {
+        if parts.len() == 3 && matches!(&parts[0], Sexp::Atom(op) if op == "=>") {
+            walk_guard(&parts[1], bound_var, ptr_bits, out);
+            cur = &parts[2];
+        } else {
+            break;
+        }
+    }
+}
+
+fn collect_selected_base_arrays(
+    s: &Sexp,
+    bound_var: &str,
+    alias: &BTreeMap<String, String>,
+    indices: &BTreeMap<String, Vec<String>>,
+    out: &mut Vec<String>,
+) {
+    if out.len() >= 4 {
+        return;
+    }
+    if let Sexp::List(parts) = s {
+        if parts.len() == 3
+            && matches!(&parts[0], Sexp::Atom(op) if op == "select")
+            && matches!(&parts[2], Sexp::Atom(v) if v == bound_var)
+        {
+            if let Some(root) = store_root_array(&parts[1]) {
+                let mut key = root.to_owned();
+                for _ in 0..8 {
+                    match alias.get(&key) {
+                        Some(next) => key = next.clone(),
+                        None => break,
+                    }
+                }
+                if let Some(list) = indices.get(&key) {
+                    for t in list {
+                        if out.len() >= 4 {
+                            break;
+                        }
+                        if !out.contains(t) {
+                            out.push(t.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for p in parts {
+            collect_selected_base_arrays(p, bound_var, alias, indices, out);
+        }
+    }
+}
+
+fn parse_single_exists(node: &Sexp) -> Option<(String, String, &Sexp)> {
+    let Sexp::List(parts) = node else {
+        return None;
+    };
+    if parts.len() != 3 || !matches!(&parts[0], Sexp::Atom(op) if op == "exists") {
+        return None;
+    }
+    let Sexp::List(bs) = &parts[1] else {
+        return None;
+    };
+    if bs.len() != 1 {
+        return None;
+    }
+    let Sexp::List(bp) = &bs[0] else {
+        return None;
+    };
+    if bp.len() != 2 {
+        return None;
+    }
+    let Sexp::Atom(v) = &bp[0] else {
+        return None;
+    };
+    Some((v.clone(), bp[1].to_smt(), &parts[2]))
+}
+
+fn collect_store_index_witnesses(
+    formula: &str,
+    axioms: &[String],
+    want_sort: &str,
+    ptr_bits: u16,
+    out: &mut Vec<String>,
+) {
+    if want_sort != format!("(_ BitVec {ptr_bits})") {
+        return;
+    }
+    fn walk(s: &Sexp, out: &mut Vec<String>) {
+        if out.len() >= 8 {
+            return;
+        }
+        if let Sexp::List(parts) = s {
+            if parts.len() == 4 && matches!(&parts[0], Sexp::Atom(op) if op == "store") {
+                let idx_s = parts[2].to_smt();
+                if !needs_logic_all(&idx_s) && !idx_s.contains("q_") && !out.contains(&idx_s) {
+                    out.push(idx_s);
+                }
+            }
+            for p in parts {
+                walk(p, out);
+            }
+        }
+    }
+    for f in std::iter::once(formula).chain(axioms.iter().rev().map(String::as_str)) {
+        if f.contains("(store ") && !needs_logic_all(f) {
+            for s in parse_sexps(f) {
+                walk(&s, out);
+            }
+        }
+    }
+}
+
+struct ParsedLeafCache {
+    axioms: Vec<Option<Sexp>>,
+    ax_needs_all: Vec<bool>,
+    chained: Vec<Option<(String, String)>>,
+    preconds: Vec<Option<Sexp>>,
+    pre_needs_all: Vec<bool>,
+}
+
+impl ParsedLeafCache {
+    fn new(leaf: &EncodedQuery<'_>) -> Self {
+        let mut axioms = Vec::with_capacity(leaf.axioms.len());
+        let mut ax_needs_all = Vec::with_capacity(leaf.axioms.len());
+        let mut chained = Vec::with_capacity(leaf.axioms.len());
+        for a in &leaf.axioms {
+            let need = needs_logic_all(a);
+            ax_needs_all.push(need);
+            let parsed = if need {
+                parse_sexps(a).into_iter().next()
+            } else {
+                None
+            };
+            let split = parsed.as_ref().and_then(split_chained_inv_sexp);
+            axioms.push(parsed);
+            chained.push(split);
+        }
+        let mut preconds = Vec::with_capacity(leaf.preconds.len());
+        let mut pre_needs_all = Vec::with_capacity(leaf.preconds.len());
+        for p in &leaf.preconds {
+            let need = needs_logic_all(p);
+            pre_needs_all.push(need);
+            preconds.push(if need {
+                parse_sexps(p).into_iter().next()
+            } else {
+                None
+            });
+        }
+        Self {
+            axioms,
+            ax_needs_all,
+            chained,
+            preconds,
+            pre_needs_all,
+        }
+    }
+}
+
+fn for_each_smt_ident<'a>(s: &'a str, mut f: impl FnMut(&'a str)) {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            f(&s[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn is_ssa_def_name(sym: &str) -> bool {
+    !sym.is_empty()
+        && sym
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && (sym.starts_with("inv_")
+            || sym.starts_with("einv_")
+            || sym.starts_with("post_")
+            || sym.starts_with("iter_")
+            || sym.starts_with("pact_")
+            || sym.starts_with("eact_")
+            || sym.starts_with("cond_")
+            || sym.starts_with("let_")
+            || sym.starts_with("st_")
+            || sym.starts_with("loop_")
+            || sym.starts_with("after_"))
+}
+
+fn coi_prune_qf_script(script: &str, extra_roots: &[&str]) -> String {
+    // Sound equisatisfiable cone-of-influence pruning for `QF_AUFBV` scripts: drop SSA
+    // definitions `(= sym rhs)` / `(=> sym rhs)` and `(declare-const sym _)` entries that are
+    // not transitively reachable from roots (non-def assertions, preconditions, goals, or deltas).
+    let lines: Vec<&str> = script.lines().collect();
+    let mut decls: Vec<(usize, &str)> = Vec::new();
+    let mut defs: BTreeMap<&str, Vec<(usize, &str)>> = BTreeMap::new();
+    let mut kept_indices: Vec<usize> = Vec::with_capacity(lines.len());
+    let mut need: BTreeSet<&str> = BTreeSet::new();
+    let mut stack: Vec<&str> = Vec::new();
+
+    for (idx, &line) in lines.iter().enumerate() {
+        if let Some(rest) = line.strip_prefix("(declare-const ") {
+            if let Some(sp) = rest.find(' ') {
+                decls.push((idx, &rest[..sp]));
+                continue;
+            }
+        }
+        let def_lhs = line
+            .strip_prefix("(assert (= ")
+            .or_else(|| line.strip_prefix("(assert (=> "))
+            .and_then(|r| r.strip_suffix("))"))
+            .and_then(|r| r.find(' ').map(|sp| (&r[..sp], &r[sp + 1..])))
+            .filter(|(sym, _)| is_ssa_def_name(sym));
+        if let Some((sym, rhs)) = def_lhs {
+            defs.entry(sym).or_default().push((idx, rhs));
+            continue;
+        }
+        kept_indices.push(idx);
+        for_each_smt_ident(line, |id| {
+            if need.insert(id) {
+                stack.push(id);
+            }
+        });
+    }
+    for root in extra_roots {
+        for_each_smt_ident(root, |id| {
+            if need.insert(id) {
+                stack.push(id);
+            }
+        });
+    }
+    while let Some(sym) = stack.pop() {
+        if let Some(entries) = defs.get(sym) {
+            for &(idx, rhs) in entries {
+                kept_indices.push(idx);
+                for_each_smt_ident(rhs, |id| {
+                    if need.insert(id) {
+                        stack.push(id);
+                    }
+                });
+            }
+        }
+    }
+    for (idx, sym) in decls {
+        if need.contains(sym) {
+            kept_indices.push(idx);
+        }
+    }
+    kept_indices.sort_unstable();
+    let mut out = String::with_capacity(script.len());
+    for idx in kept_indices {
+        out.push_str(lines[idx]);
+        out.push('\n');
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AufliaSort {
+    Bool,
+    Bv(u32),
+    Array(u32),
+}
+
+#[derive(Clone)]
+struct AufliaCtx {
+    sorts: BTreeMap<String, AufliaSort>,
+    select_bounds: BTreeMap<String, u32>,
+}
+
+fn parse_bv_sort_width(s: &Sexp) -> Option<u32> {
+    let Sexp::List(parts) = s else {
+        return None;
+    };
+    if parts.len() == 3
+        && matches!(&parts[0], Sexp::Atom(a) if a == "_")
+        && matches!(&parts[1], Sexp::Atom(b) if b == "BitVec")
+    {
+        if let Sexp::Atom(w) = &parts[2] {
+            let width = w.parse::<u32>().ok()?;
+            return (1..=64).contains(&width).then_some(width);
+        }
+    }
+    None
+}
+
+fn parse_bv_lit(s: &Sexp) -> Option<(u128, u32)> {
+    let Sexp::List(parts) = s else {
+        return None;
+    };
+    if parts.len() == 3 && matches!(&parts[0], Sexp::Atom(a) if a == "_") {
+        if let (Sexp::Atom(val_s), Sexp::Atom(w_s)) = (&parts[1], &parts[2]) {
+            let digits = val_s.strip_prefix("bv")?;
+            let width = w_s.parse::<u32>().ok()?;
+            let val = digits.parse::<u128>().ok()?;
+            if (1..=64).contains(&width) && val < (1u128 << width) {
+                return Some((val, width));
+            }
+        }
+    }
+    None
+}
+
+fn parse_auflia_sort(s: &Sexp) -> Option<(String, AufliaSort)> {
+    if matches!(s, Sexp::Atom(a) if a == "Bool") {
+        return Some(("Bool".to_owned(), AufliaSort::Bool));
+    }
+    if let Some(w) = parse_bv_sort_width(s) {
+        return Some(("Int".to_owned(), AufliaSort::Bv(w)));
+    }
+    let Sexp::List(parts) = s else {
+        return None;
+    };
+    if parts.len() == 3 && matches!(&parts[0], Sexp::Atom(a) if a == "Array") {
+        let _idx_w = parse_bv_sort_width(&parts[1])?;
+        let val_w = parse_bv_sort_width(&parts[2])?;
+        return Some(("(Array Int Int)".to_owned(), AufliaSort::Array(val_w)));
+    }
+    None
+}
+
+impl AufliaCtx {
+    fn new() -> Self {
+        Self {
+            sorts: BTreeMap::new(),
+            select_bounds: BTreeMap::new(),
+        }
+    }
+
+    fn conv_expr(&mut self, e: &Sexp) -> Option<(String, AufliaSort)> {
+        match e {
+            Sexp::Atom(a) => match a.as_str() {
+                "true" | "false" => Some((a.clone(), AufliaSort::Bool)),
+                _ => self.sorts.get(a).copied().map(|s| (a.clone(), s)),
+            },
+            Sexp::List(parts) => {
+                if let Some((val, w)) = parse_bv_lit(e) {
+                    return Some((val.to_string(), AufliaSort::Bv(w)));
+                }
+                let head = parts.first()?;
+                if let Sexp::List(idx_op) = head {
+                    if parts.len() != 2
+                        || idx_op.is_empty()
+                        || !matches!(&idx_op[0], Sexp::Atom(a) if a == "_")
+                    {
+                        return None;
+                    }
+                    let (inner, AufliaSort::Bv(w)) = self.conv_expr(&parts[1])? else {
+                        return None;
+                    };
+                    match idx_op.get(1) {
+                        Some(Sexp::Atom(op)) if op == "zero_extend" && idx_op.len() == 3 => {
+                            let Sexp::Atom(k_s) = &idx_op[2] else {
+                                return None;
+                            };
+                            let k = k_s.parse::<u32>().ok()?;
+                            let nw = w.checked_add(k)?;
+                            return (nw <= 64).then_some((inner, AufliaSort::Bv(nw)));
+                        }
+                        Some(Sexp::Atom(op)) if op == "extract" && idx_op.len() == 4 => {
+                            let (Sexp::Atom(hi_s), Sexp::Atom(lo_s)) = (&idx_op[2], &idx_op[3])
+                            else {
+                                return None;
+                            };
+                            let hi = hi_s.parse::<u32>().ok()?;
+                            let lo = lo_s.parse::<u32>().ok()?;
+                            if lo != 0 || hi >= w {
+                                return None;
+                            }
+                            let nw = hi + 1;
+                            if nw == w {
+                                return Some((inner, AufliaSort::Bv(w)));
+                            }
+                            return Some((
+                                format!("(mod {inner} {})", 1u128 << nw),
+                                AufliaSort::Bv(nw),
+                            ));
+                        }
+                        _ => return None,
+                    }
+                }
+                let Sexp::Atom(op) = head else {
+                    return None;
+                };
+                match op.as_str() {
+                    "bvadd" | "bvsub" if parts.len() == 3 => {
+                        let (a, AufliaSort::Bv(wa)) = self.conv_expr(&parts[1])? else {
+                            return None;
+                        };
+                        let (b, AufliaSort::Bv(wb)) = self.conv_expr(&parts[2])? else {
+                            return None;
+                        };
+                        if wa != wb {
+                            return None;
+                        }
+                        let m = 1u128 << wa;
+                        // Exact modular wraparound over `[0, m)` without introducing `mod`.
+                        let expr = if op == "bvadd" {
+                            let sum = format!("(+ {a} {b})");
+                            format!("(ite (< {sum} {m}) {sum} (- {sum} {m}))")
+                        } else {
+                            let diff = format!("(- {a} {b})");
+                            format!("(ite (>= {diff} 0) {diff} (+ {diff} {m}))")
+                        };
+                        Some((expr, AufliaSort::Bv(wa)))
+                    }
+                    "bvudiv" | "bvurem" if parts.len() == 3 => {
+                        let (a, AufliaSort::Bv(wa)) = self.conv_expr(&parts[1])? else {
+                            return None;
+                        };
+                        let (k, wb) = parse_bv_lit(&parts[2])?;
+                        if wa != wb || k == 0 {
+                            return None;
+                        }
+                        let iop = if op == "bvudiv" { "div" } else { "mod" };
+                        Some((format!("({iop} {a} {k})"), AufliaSort::Bv(wa)))
+                    }
+                    "bvult" | "bvule" | "bvugt" | "bvuge" if parts.len() == 3 => {
+                        let (a, AufliaSort::Bv(wa)) = self.conv_expr(&parts[1])? else {
+                            return None;
+                        };
+                        let (b, AufliaSort::Bv(wb)) = self.conv_expr(&parts[2])? else {
+                            return None;
+                        };
+                        if wa != wb {
+                            return None;
+                        }
+                        let iop = match op.as_str() {
+                            "bvult" => "<",
+                            "bvule" => "<=",
+                            "bvugt" => ">",
+                            _ => ">=",
+                        };
+                        Some((format!("({iop} {a} {b})"), AufliaSort::Bool))
+                    }
+                    "and" | "or" | "=>" | "not" if parts.len() >= 2 => {
+                        let mut args = Vec::with_capacity(parts.len() - 1);
+                        for p in &parts[1..] {
+                            let (s, AufliaSort::Bool) = self.conv_expr(p)? else {
+                                return None;
+                            };
+                            args.push(s);
+                        }
+                        Some((format!("({op} {})", args.join(" ")), AufliaSort::Bool))
+                    }
+                    "=" | "distinct" if parts.len() == 3 => {
+                        let (a, sa) = self.conv_expr(&parts[1])?;
+                        let (b, sb) = self.conv_expr(&parts[2])?;
+                        if sa != sb {
+                            return None;
+                        }
+                        Some((format!("({op} {a} {b})"), AufliaSort::Bool))
+                    }
+                    "ite" if parts.len() == 4 => {
+                        let (c, AufliaSort::Bool) = self.conv_expr(&parts[1])? else {
+                            return None;
+                        };
+                        let (t, st) = self.conv_expr(&parts[2])?;
+                        let (f, sf) = self.conv_expr(&parts[3])?;
+                        if st != sf {
+                            return None;
+                        }
+                        Some((format!("(ite {c} {t} {f})"), st))
+                    }
+                    "select" if parts.len() == 3 => {
+                        let (arr, AufliaSort::Array(rw)) = self.conv_expr(&parts[1])? else {
+                            return None;
+                        };
+                        let (idx, AufliaSort::Bv(_)) = self.conv_expr(&parts[2])? else {
+                            return None;
+                        };
+                        let sel = format!("(select {arr} {idx})");
+                        self.select_bounds.insert(sel.clone(), rw);
+                        Some((sel, AufliaSort::Bv(rw)))
+                    }
+                    "store" if parts.len() == 4 => {
+                        let (arr, AufliaSort::Array(rw)) = self.conv_expr(&parts[1])? else {
+                            return None;
+                        };
+                        let (idx, AufliaSort::Bv(_)) = self.conv_expr(&parts[2])? else {
+                            return None;
+                        };
+                        let (val, AufliaSort::Bv(vw)) = self.conv_expr(&parts[3])? else {
+                            return None;
+                        };
+                        if vw != rw {
+                            return None;
+                        }
+                        Some((format!("(store {arr} {idx} {val})"), AufliaSort::Array(rw)))
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+/// Exact integer translation of `QF_AUFBV` arithmetic and array queries into `QF_AUFLIA`
+/// (with `[0, 2^w)` bounds on every scalar BV variable and `select` term).
+/// Unsupported positive top-level conjuncts (e.g. `bvand`) are soundly dropped and flagged via
+/// the returned `dropped` boolean so callers can fall back to `QF_AUFBV` when non-`unsat`.
+fn qf_aufbv_to_auflia(script: &str) -> Option<(String, bool)> {
+    let forms = parse_sexps(script);
+    let mut ctx = AufliaCtx::new();
+    let mut out = String::from("(set-logic QF_AUFLIA)\n");
+    let mut scalar_bounds = Vec::new();
+    let mut asserts = Vec::new();
+    let mut is_qf_aufbv = false;
+    let mut has_check_sat = false;
+    let mut dropped = false;
+
+    for f in &forms {
+        let Sexp::List(parts) = f else {
+            return None;
+        };
+        let Some(Sexp::Atom(head)) = parts.first() else {
+            return None;
+        };
+        match head.as_str() {
+            "set-logic" if parts.len() == 2 => {
+                is_qf_aufbv = matches!(&parts[1], Sexp::Atom(l) if l == "QF_AUFBV");
+            }
+            "declare-const" if parts.len() == 3 => {
+                let Sexp::Atom(name) = &parts[1] else {
+                    return None;
+                };
+                let (sort_s, sort_info) = parse_auflia_sort(&parts[2])?;
+                ctx.sorts.insert(name.clone(), sort_info);
+                out.push_str(&format!("(declare-const {name} {sort_s})\n"));
+                if let AufliaSort::Bv(w) = sort_info {
+                    scalar_bounds.push(format!(
+                        "(assert (and (<= 0 {name}) (< {name} {})))\n",
+                        1u128 << w
+                    ));
+                }
+            }
+            "assert" if parts.len() == 2 => asserts.push(&parts[1]),
+            "check-sat" if parts.len() == 1 => has_check_sat = true,
+            _ => return None,
+        }
+    }
+    if !is_qf_aufbv || !has_check_sat || asserts.is_empty() {
+        return None;
+    }
+    let last_idx = asserts.len() - 1;
+    let mut body = String::new();
+    for (idx, &a) in asserts.iter().enumerate() {
+        if idx == last_idx {
+            let (s, AufliaSort::Bool) = ctx.conv_expr(a)? else {
+                return None;
+            };
+            body.push_str(&format!("(assert {s})\n"));
+            continue;
+        }
+        let conj_parts: Vec<&Sexp> = match a {
+            Sexp::List(p) if matches!(p.first(), Some(Sexp::Atom(op)) if op == "and") => {
+                p[1..].iter().collect()
+            }
+            _ => vec![a],
+        };
+        for c in conj_parts {
+            match ctx.conv_expr(c) {
+                Some((s, AufliaSort::Bool)) => body.push_str(&format!("(assert {s})\n")),
+                _ => dropped = true,
+            }
+        }
+    }
+    for b in scalar_bounds {
+        out.push_str(&b);
+    }
+    for (sel, w) in ctx.select_bounds {
+        out.push_str(&format!(
+            "(assert (and (<= 0 {sel}) (< {sel} {})))\n",
+            1u128 << w
+        ));
+    }
+    out.push_str(&body);
+    out.push_str("(check-sat)\n");
+    Some((out, dropped))
+}
+
+fn qf_scope_to_auflia(prefix: &str, deltas: &[&str]) -> Option<(String, Vec<Option<String>>)> {
+    let mut ctx = AufliaCtx::new();
+    let mut out = String::from("(set-logic QF_AUFLIA)\n");
+    let mut scalar_bounds = Vec::new();
+    let mut body = String::new();
+    let mut is_qf_aufbv = false;
+    for f in &parse_sexps(prefix) {
+        let Sexp::List(parts) = f else {
+            return None;
+        };
+        let Some(Sexp::Atom(head)) = parts.first() else {
+            return None;
+        };
+        match head.as_str() {
+            "set-logic" if parts.len() == 2 => {
+                is_qf_aufbv = matches!(&parts[1], Sexp::Atom(l) if l == "QF_AUFBV");
+            }
+            "declare-const" if parts.len() == 3 => {
+                let Sexp::Atom(name) = &parts[1] else {
+                    return None;
+                };
+                let (sort_s, sort_info) = parse_auflia_sort(&parts[2])?;
+                ctx.sorts.insert(name.clone(), sort_info);
+                out.push_str(&format!("(declare-const {name} {sort_s})\n"));
+                if let AufliaSort::Bv(w) = sort_info {
+                    scalar_bounds.push(format!(
+                        "(assert (and (<= 0 {name}) (< {name} {})))\n",
+                        1u128 << w
+                    ));
+                }
+            }
+            "assert" if parts.len() == 2 => {
+                let conj_parts: Vec<&Sexp> = match &parts[1] {
+                    Sexp::List(p) if matches!(p.first(), Some(Sexp::Atom(op)) if op == "and") => {
+                        p[1..].iter().collect()
+                    }
+                    other => vec![other],
+                };
+                for c in conj_parts {
+                    if let Some((s, AufliaSort::Bool)) = ctx.conv_expr(c) {
+                        body.push_str(&format!("(assert {s})\n"));
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    if !is_qf_aufbv {
+        return None;
+    }
+    for b in scalar_bounds {
+        out.push_str(&b);
+    }
+    for (sel, w) in &ctx.select_bounds {
+        out.push_str(&format!(
+            "(assert (and (<= 0 {sel}) (< {sel} {})))\n",
+            1u128 << *w
+        ));
+    }
+    out.push_str(&body);
+    let mut converted_deltas = Vec::with_capacity(deltas.len());
+    for delta in deltas {
+        let mut dctx = AufliaCtx {
+            sorts: ctx.sorts.clone(),
+            select_bounds: BTreeMap::new(),
+        };
+        let mut dout = String::new();
+        let mut dbounds = Vec::new();
+        let mut dasserts = Vec::new();
+        let mut ok = true;
+        let delta_forms = parse_sexps(delta);
+        for f in &delta_forms {
+            let Sexp::List(parts) = f else {
+                ok = false;
+                break;
+            };
+            let Some(Sexp::Atom(head)) = parts.first() else {
+                ok = false;
+                break;
+            };
+            match head.as_str() {
+                "declare-const" if parts.len() == 3 => {
+                    let Sexp::Atom(name) = &parts[1] else {
+                        ok = false;
+                        break;
+                    };
+                    let Some((sort_s, sort_info)) = parse_auflia_sort(&parts[2]) else {
+                        ok = false;
+                        break;
+                    };
+                    dctx.sorts.insert(name.clone(), sort_info);
+                    dout.push_str(&format!("(declare-const {name} {sort_s})\n"));
+                    if let AufliaSort::Bv(w) = sort_info {
+                        dbounds.push(format!(
+                            "(assert (and (<= 0 {name}) (< {name} {})))\n",
+                            1u128 << w
+                        ));
+                    }
+                }
+                "assert" if parts.len() == 2 => dasserts.push(&parts[1]),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || dasserts.is_empty() {
+            converted_deltas.push(None);
+            continue;
+        }
+        let mut dbody = String::new();
+        let last = dasserts.len() - 1;
+        for (i, &a) in dasserts.iter().enumerate() {
+            match dctx.conv_expr(a) {
+                Some((s, AufliaSort::Bool)) => dbody.push_str(&format!("(assert {s})\n")),
+                _ if i == last => {
+                    ok = false;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !ok {
+            converted_deltas.push(None);
+            continue;
+        }
+        for b in dbounds {
+            dout.push_str(&b);
+        }
+        for (sel, w) in dctx.select_bounds {
+            if !ctx.select_bounds.contains_key(&sel) {
+                dout.push_str(&format!(
+                    "(assert (and (<= 0 {sel}) (< {sel} {})))\n",
+                    1u128 << w
+                ));
+            }
+        }
+        dout.push_str(&dbody);
+        converted_deltas.push(Some(dout));
+    }
+    Some((out, converted_deltas))
+}
+
+fn run_qf_auflia_first(
+    z3_path: &str,
+    script: &str,
+    timeout_ms: u64,
+    trust_sat_for_promote: bool,
+) -> Z3Run {
+    let start = Instant::now();
+    if let Some((lia, dropped)) = qf_aufbv_to_auflia(script) {
+        match run_z3(z3_path, &lia, timeout_ms.min(600)) {
+            Z3Run::Unsat => return Z3Run::Unsat,
+            Z3Run::Sat(m) if !dropped || trust_sat_for_promote => return Z3Run::Sat(m),
+            _ => {}
+        }
+    }
+    let spent = start.elapsed().as_millis() as u64;
+    let rem = timeout_ms.saturating_sub(spent);
+    if rem == 0 {
+        return Z3Run::Timeout;
+    }
+    run_z3(z3_path, script, rem)
+}
+
+fn split_chained_inv_sexp(sexp: &Sexp) -> Option<(String, String)> {
+    let Sexp::List(eqp) = sexp else {
+        return None;
+    };
+    if eqp.len() != 3 || !matches!(&eqp[0], Sexp::Atom(op) if op == "=") {
+        return None;
+    }
+    let Sexp::Atom(sym) = &eqp[1] else {
+        return None;
+    };
+    if !sym.starts_with("inv_") && !sym.starts_with("einv_") && !sym.starts_with("post_") {
+        return None;
+    }
+    let Sexp::List(andp) = &eqp[2] else {
+        return None;
+    };
+    if andp.len() < 3 || !matches!(&andp[0], Sexp::Atom(op) if op == "and") {
+        return None;
+    }
+    let mut qf_parts = Vec::new();
+    let mut has_quant = false;
+    for part in &andp[1..] {
+        let s = part.to_smt();
+        if needs_logic_all(&s) {
+            has_quant = true;
+        } else {
+            qf_parts.push(s);
+        }
+    }
+    if !has_quant || qf_parts.is_empty() {
+        return None;
+    }
+    let qf_expr = if qf_parts.len() == 1 {
+        qf_parts.remove(0)
+    } else {
+        format!("(and {})", qf_parts.join(" "))
+    };
+    Some((sym.clone(), qf_expr))
+}
+
 fn weaken_chained_hyp_mode(
     axiom: &str,
     uses_pd0: bool,
@@ -4360,5 +6482,90 @@ fn eval_array_select(expr: &Sexp, idx: u128) -> Option<u128> {
             None
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qf_aufbv_to_auflia_preserves_soundness_boundaries() {
+        let bvand_premise = "\
+(set-logic QF_AUFBV)
+(declare-const x (_ BitVec 64))
+(assert (and (bvuge x (_ bv2 64)) (= (bvand x (bvsub x (_ bv1 64))) (_ bv0 64))))
+(assert (not (bvuge x (_ bv1 64))))
+(check-sat)
+";
+        let (lia, dropped) = qf_aufbv_to_auflia(bvand_premise).expect("premise bvand drops cleanly");
+        assert!(dropped);
+        assert!(lia.starts_with("(set-logic QF_AUFLIA)\n"));
+        assert!(lia.contains("(<= 0 x) (< x 18446744073709551616)"));
+
+        let bvand_goal = "\
+(set-logic QF_AUFBV)
+(declare-const x (_ BitVec 64))
+(assert (not (= (bvand x (_ bv1 64)) (_ bv0 64))))
+(check-sat)
+";
+        assert!(qf_aufbv_to_auflia(bvand_goal).is_none());
+
+        let div_zero = "\
+(set-logic QF_AUFBV)
+(declare-const x (_ BitVec 32))
+(assert (not (= (bvudiv x (_ bv0 32)) (_ bv0 32))))
+(check-sat)
+";
+        assert!(qf_aufbv_to_auflia(div_zero).is_none());
+
+        let div_nonconst = "\
+(set-logic QF_AUFBV)
+(declare-const x (_ BitVec 32))
+(declare-const y (_ BitVec 32))
+(assert (not (= (bvudiv x y) (_ bv0 32))))
+(check-sat)
+";
+        assert!(qf_aufbv_to_auflia(div_nonconst).is_none());
+
+        let arr_query = "\
+(set-logic QF_AUFBV)
+(declare-const a (Array (_ BitVec 64) (_ BitVec 32)))
+(declare-const i (_ BitVec 64))
+(assert (bvult (select a i) (_ bv10 32)))
+(assert (not (bvult (select (store a i (_ bv5 32)) i) (_ bv10 32))))
+(check-sat)
+";
+        let (lia, dropped) = qf_aufbv_to_auflia(arr_query).expect("pure array query converts");
+        assert!(!dropped);
+        assert!(lia.contains("(<= 0 (select a i)) (< (select a i) 4294967296)"));
+        assert!(lia.contains("(<= 0 (select (store a i 5) i)) (< (select (store a i 5) i) 4294967296)"));
+
+        // Verify Z3 4.8.12 agrees on a BV-only `bvand` fact via `run_qf_auflia_first` fallback.
+        if let Some(z3) = resolve_z3_bin(None) {
+            let bvand_needed = "\
+(set-logic QF_AUFBV)
+(declare-const x (_ BitVec 64))
+(assert (= (bvand x (_ bv1 64)) (_ bv0 64)))
+(assert (not (= (bvand x (_ bv1 64)) (_ bv0 64))))
+(check-sat)
+";
+            assert!(matches!(
+                run_qf_auflia_first(&z3, bvand_needed, 2_000, false),
+                Z3Run::Unsat
+            ));
+            let sat_arr = "\
+(set-logic QF_AUFBV)
+(declare-const a (Array (_ BitVec 64) (_ BitVec 32)))
+(declare-const i (_ BitVec 64))
+(declare-const j (_ BitVec 64))
+(assert (not (= (select (store a i (_ bv7 32)) j) (_ bv7 32))))
+(check-sat)
+";
+            assert!(matches!(
+                run_qf_auflia_first(&z3, sat_arr, 2_000, false),
+                Z3Run::Sat(_)
+            ));
+        }
     }
 }
