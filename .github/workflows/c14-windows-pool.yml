@@ -46,4 +46,4 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $bin
           Add-Content -Path $env:GITHUB_PATH -Value $runtime
       - name: Exercise real pool shutdown and trace lifetime boundaries
-        run: cargo test --locked --no-fail-fast -p slime-lower --test s07_pool_shutdown --test s07_shutdown_phases --test c7_pool_object -- --nocapture --test-threads=1
+        run: cargo test --locked --no-fail-fast -p slime-lower --test s07_pool_shutdown --test s07_shutdown_phases --test s07_early_pool_exit --test c7_pool_object --test m02_fifty_backend_parity -- --nocapture --test-threads=1
