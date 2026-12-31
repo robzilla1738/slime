@@ -402,6 +402,22 @@ pub fn compile_native_with_link_mode(
     if record_enabled || uses_cap_desktop {
         cap_cflags.push(concat!("-DSLIME_COMPILER_VERSION=\"", env!("CARGO_PKG_VERSION"), "\"").to_owned());
     }
+    if record_enabled {
+        // An empty request compiles for this host. Record that identity now,
+        // before an archive can be replayed on a different host.
+        let rt_triple = if options.native_triple.is_empty() {
+            crate::emit::host_triple()
+        } else {
+            options.native_triple.as_str()
+        };
+        if !rt_triple.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(CodegenError::new(format!(
+                "unsafe character in target triple `{rt_triple}`"
+            )));
+        }
+        cap_cflags.push(format!("-DSLIME_TARGET_TRIPLE=\"{rt_triple}\""));
+    }
     let mut cap_link_args: Vec<String> = Vec::new();
     let mut stage_c = |name: &str, content: &[u8]| -> Result<PathBuf, CodegenError> {
         let p = tmp.join(name);

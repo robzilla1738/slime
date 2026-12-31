@@ -632,12 +632,34 @@ fn slmrun01_extracts_real_counts_and_slmrun02_target_triple() {
     assert!(parse_profile_or_recording(&build_slmrun01("x86_64-unknown-linux-gnu", 0, 2, &[]), "local", "0.1.0").is_err());
     assert!(parse_profile_or_recording(&raw[..raw.len() - 1], "local", "0.1.0").is_err());
 
-    // SLMRUN02 explicit target_triple overrides default.
+    // SLMRUN02 explicit target_triple overrides default and rejects foreign targets.
     let s2 = make_slmrun02("x86_64-unknown-linux-gnu", &["handle_checkout"]);
     let p2 = parse_profile_or_recording(&s2, "arm64-apple-darwin", "0.1.0")
         .expect("valid SLMRUN02");
     assert_eq!(p2.target_triple, "x86_64-unknown-linux-gnu");
     assert_eq!(p2.func_count("handle_checkout"), 1);
+    assert!(validate_profile_for_target(&p2, "x86_64-unknown-linux-gnu").is_ok());
+    assert!(validate_profile_for_target(&p2, "arm64-apple-darwin").is_err());
+    assert!(validate_profile_for_target(&p2, "aarch64-unknown-linux-gnu").is_err());
+
+    // Defense-in-depth: driver refuses unsafe chars in SLIME_TARGET_TRIPLE macro.
+    let dir = temp_dir("unsafe_triple");
+    let bad_opts = CodegenOptions {
+        target: Target::Native,
+        native_triple: "x86_64\"-evil\\linux".to_owned(),
+        ..CodegenOptions::default()
+    };
+    let err = slime_llvm::driver::compile_native_with_record(
+        "declare void @slime_runtime_record_init(i32, ptr)\n\
+         define i32 @main() { call void @slime_runtime_record_init(i32 0, ptr null) ret i32 0 }",
+        &dir.join("evil"),
+        &bad_opts,
+        None,
+        true,
+    )
+    .expect_err("unsafe triple must fail closed");
+    assert!(err.to_string().contains("unsafe character"), "unexpected error: {err}");
+    fs::remove_dir_all(&dir).expect("cleanup temp dir");
 }
 
 #[test]

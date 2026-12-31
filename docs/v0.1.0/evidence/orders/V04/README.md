@@ -182,7 +182,7 @@ Full SHA-256 hashes from Linux Run C:
 5. **`calls/function.rs` (counter bias & Linux LLVM IR syntax):** skips `loop_plans` cloning/outlining during `PgoMode::Generate` so hot loops never bypass block/edge counters, and emits `#{attr_group}{section_attr}` (fixing Linux `clang` parse failure on ELF `section ".text.hot"`/`".text.unlikely"`).
 6. **`bench/v04_pgo/run_v04_proof.py`:** samples per-PID CPU time (`libproc` `PROC_PIDTASKINFO` on macOS, `/proc/<pid>/stat` on Linux) strictly across the timed request window (excluding startup, 3 warmup `/health` probes, and shutdown).
 
-*Additional honest notes:* `SLMRUN02` `RequestHeader` currently omits a `target_triple` field (fixed in Round 3 below), so real `SLMRUN02`/recovered `SLMRNG01` recordings inherited `default_target_triple` unless a `target_triple` field was supplied. In Run A/B above (measured on R1 `20cfed04` before R2's clone-suppression fix), `shop` grew `+16,416 B` (`+9.5%`, exceeding `A16`'s `<= 2%` cap) and in Run C (Linux R2) `shop` grew `+26,832 B` (`+17.5%`). `shop_workload` sends 10 fresh orders followed by `count - 10` idempotent replays (`GET /orders/<id>`, `GET /state`, `GET /health`).
+*Additional honest notes:* In R1, `SLMRUN02` `RequestHeader` omitted `target_triple`; R3 added optional `target_triple` to `RequestHeader` and real `SLMRUN01` count extraction (see Round 3 below), and Round 5 wires sanitized `-DSLIME_TARGET_TRIPLE` from `driver.rs` into live C `build_slmrun02_header` plus end-to-end foreign-target `--pgo-use` rejection tests (`SLMRNG01` `RingHeader` still omits `target_triple`). In Run A/B above (measured on R1 `20cfed04` before R2's clone-suppression fix), `shop` grew `+16,416 B` (`+9.5%`, exceeding `A16`'s `<= 2%` cap) and in Run C (Linux R2) `shop` grew `+26,832 B` (`+17.5%`). `shop_workload` sends 10 fresh orders followed by `count - 10` idempotent replays (`GET /orders/<id>`, `GET /state`, `GET /health`).
 
 ## Round 3 Closure (`v0.1.0/fix/v04-closure` off `dcf92ece`, E2B `slime-linux-x64-v2`)
 
@@ -273,3 +273,18 @@ Full SHA-256 hashes from Round 4 `run_v04_proof.py` (`ii5sdsnpghfaem6beftcb`):
 - **`<= 2%` binary growth:** **MET for BOTH Slime-only PGO (`-0.20%` / `+1.20%`) AND Slime + C-PGO `-Os` (`-3.00%` / `+0.80%`).**
 - **`>= 10%` wall speedup target:** **still `--missed`** (SQLite FULL `fsync` dominates wall time; `order_service` C-PGO improved `+0.03% -> +6.51%` wall / `+6.96%` rps / `+3.70%` CPU).
 - **Killed E2B sandboxes (`slime-linux-x64-v2`):** `i3ffe62l9n8si41ob88ep`, `iml9ulx2tmhxq1dsy84ug`, `idpd6a1y7j9apthutzsd8`, `ig2o6egqzm54vqnd7hxxd`, `ii5sdsnpghfaem6beftcb`.
+
+### Round 5 native archive target identity
+
+This revision follows [PR #316](https://github.com/robzilla1738/slime/pull/316). The reviewer reproduced a missing target field at `458ab4f0` with the host requested implicitly. Record the compiler host when the caller leaves the native triple empty. An explicit triple is validated before use. Live and finalized SLMRUN02 archives share the same header writer.
+
+On Apple Silicon, 23 tests passed across the five binaries below, including foreign-target rejection. The runtime contract check passed at the unchanged ceiling. The writer now reuses the existing live-file cleanup after successful publication and fails a zero-byte write instead of spinning. The speed target above remains open.
+
+```sh
+python3 -B runtime/tools/amalgamate.py --check
+python3 -B runtime/contracts/check_contracts.py --trusted-only
+cargo test --locked --offline --no-fail-fast \
+  -p slime-llvm --test v04_pgo --test v04_review_adversarial --test t14_native_record_link \
+  -p slime-cli --test v04_pgo_cli --test t14b_cli_record_e2e -- --test-threads=1
+git diff --check 6788a5b2 HEAD
+```
