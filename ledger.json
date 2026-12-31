@@ -659,7 +659,22 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {},
+ "active": {
+  "Q08": {
+   "agent": "helium-k01",
+   "branch": "v0.1.0/work/Q08-run-change-to-result-trials",
+   "commit": "b8226840bddbaca67a95d85fb41ebcd9f2c74e0b",
+   "evidence": "docs/v0.1.0/evidence/orders/Q08/README.md",
+   "returned": "5 fail-closed integrity holes in bench/v010/q08/verify_q08.py (spoofed cross-language output_sha256==clean_output_sha256 accepted; total_ms phase sum and NaN/inf/0.0 unchecked; summary stats unchecked against trials; duplicate round indices unchecked; duplicate JSON keys and C:\\Users\\ leak unchecked), unconditional tool_version() crash in run_q08.py:573-575 when --languages omits a tool (FileNotFoundError on blood with --languages slime,rust), and bench/v010/q08/README.md:28 missing --ignored for v05_stage_breakdown_100k (results-macos-arm64.json itself passed all 5 independent audit checks; no rerun needed).",
+   "since": "2026-12-31T22:00:49Z",
+   "submitted": "2026-12-31T22:17:08Z",
+   "until": "2027-01-01T10:20:33Z",
+   "writes": [
+    "bench/v010/q08",
+    "docs/v0.1.0/evidence/orders/Q08"
+   ]
+  }
+ },
  "held": {},
  "provisional": {
   "B05": {
@@ -1396,18 +1411,6 @@
     "apps/plugin_editor_demo/native_bench/c_policy_host.c",
     "bench/v010/q04",
     "docs/v0.1.0/evidence/orders/Q04"
-   ]
-  },
-  "Q08": {
-   "agent": "helium-k01",
-   "branch": "v0.1.0/work/Q08-run-change-to-result-trials",
-   "commit": "b8226840bddbaca67a95d85fb41ebcd9f2c74e0b",
-   "evidence": "docs/v0.1.0/evidence/orders/Q08/README.md",
-   "since": "2026-12-31T22:00:49Z",
-   "submitted": "2026-12-31T22:17:08Z",
-   "writes": [
-    "bench/v010/q08",
-    "docs/v0.1.0/evidence/orders/Q08"
    ]
   }
  }
