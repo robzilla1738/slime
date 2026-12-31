@@ -272,6 +272,7 @@ fn collect_reachable_topo(module: &Module, root: FuncId) -> Result<Vec<FuncId>, 
                 | MirIntrinsic::TaskScopeSetLimit
                 | MirIntrinsic::TaskScopeSetDeadline
                 | MirIntrinsic::TaskScopeCancel
+                | MirIntrinsic::TaskScopeStat
                 | MirIntrinsic::TaskSpawn { .. }
                 | MirIntrinsic::TaskScopeJoin
                 | MirIntrinsic::ParForReduce { .. }

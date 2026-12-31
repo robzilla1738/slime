@@ -632,6 +632,19 @@ void slime_task_scope_cancel_all(slime_task_scope_t *scope) {
     }
 }
 
+void slime_task_scope_set_dl(slime_task_scope_t *s, uint64_t dl, bool to) {
+    if (s && s->pool) { st_mutex_lock(&s->pool->mu); if (dl) s->deadline_ns = dl; if (to) s->timed_out = true; st_mutex_unlock(&s->pool->mu); }
+}
+uint64_t slime_task_scope_stat(slime_task_scope_t *scope, uint64_t field) {
+    if (!scope) scope = st_cur_scope;
+    if (!scope || !scope->pool) return 0;
+    st_mutex_lock(&scope->pool->mu);
+    uint64_t v = field == 0 ? scope->remaining : field == 2 ? scope->completed : field == 3 ? scope->cancelled_count : field == 4 ? scope->cancelled : field == 5 ? scope->timed_out : field == 6 ? scope->max_in_flight : field == 7 ? scope->deadline_ns : 0;
+    if (field == 1) for (st_task_entry_t *e = scope->first_task; e; e = e->scope_next) if (atomic_load_explicit(&e->status, memory_order_acquire) == ST_PARKED) v++;
+    st_mutex_unlock(&scope->pool->mu);
+    return v;
+}
+
 slime_scope_status_t slime_task_scope_join_all(
     slime_task_scope_t *scope,
     slime_task_id_t *out_trap_task,

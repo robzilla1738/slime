@@ -170,6 +170,10 @@ pub enum MirIntrinsic {
     TaskScopeSetDeadline,
     /// S07: Cancel all tasks in a dynamic task scope (`(scope: u64) -> ()`).
     TaskScopeCancel,
+    /// S07: Read a task scope inspection stat (`(scope: u64, field: u64) -> u64`:
+    /// 0=active, 1=parked, 2=completed, 3=cancelled, 4=is_cancelled,
+    /// 5=is_timed_out, 6=limit, 7=deadline_ns; `scope == 0` queries the current task's scope).
+    TaskScopeStat,
     /// S07: Wait across multiple channels until one is ready/closed, all close, deadline expires, or cancelled (`(chans: &u64, count: u64, deadline_ns: u64) -> i32`: >=0 index, -1 all closed, -2 timeout, -3 cancelled).
     ChanSelectWait,
     /// T12b: Spawn a task closure into a dynamic scope (`(scope: u64, ctx: u64) -> u64`).
@@ -325,6 +329,7 @@ fn visit_intrinsic_func_ids(intr: &MirIntrinsic, visit: &mut impl FnMut(FuncId))
         | MirIntrinsic::TaskScopeSetLimit
         | MirIntrinsic::TaskScopeSetDeadline
         | MirIntrinsic::TaskScopeCancel
+        | MirIntrinsic::TaskScopeStat
         | MirIntrinsic::ChanSelectWait
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32
@@ -413,6 +418,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::TaskScopeSetLimit
         | MirIntrinsic::TaskScopeSetDeadline
         | MirIntrinsic::TaskScopeCancel
+        | MirIntrinsic::TaskScopeStat
         | MirIntrinsic::ChanSelectWait
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32

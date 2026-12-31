@@ -1,7 +1,7 @@
 //! Cooperative heap-frame scheduler for freestanding `wasm32`.
 //!
-//! Emits **0 bytes** unless a module uses `ChanRecvWait`, `ChanSendWait`, or
-//! `TaskScopeSetDeadline`. Uses a deterministic monotonic virtual clock
+//! Emits **0 bytes** unless a module uses `ChanRecvWait`, `ChanSendWait`,
+//! `ChanSelectWait`, `TaskScopeSetDeadline`, or `TaskScopeStat`. Uses a deterministic monotonic virtual clock
 //! (`@__slime_ws_now_ns`) so freestanding `WebAssembly.instantiate(buf, {})`
 //! needs zero host imports and expires timeouts without sleeping.
 //!
@@ -11,13 +11,14 @@
 //!   `32`: ptr next, `36`: ptr prev, `40`: ptr wait_next, `44`: ptr wait_prev,
 //!   `48`: ptr wait_obj, `52`: ptr scope, `56`: ptr frame, `60`: ptr poll_fn,
 //!   `64`: ptr on_cancel, `68`: ptr scope_next,
-//!   `72`: i32 state (0=READY,1=PARK_RECV,2=PARK_SEND,3=PARK_LOCK,4=PARK_JOIN,5=DONE,6=RUN),
+//!   `72`: i32 state (0=READY,1=PARK_RECV,2=PARK_SEND,3=PARK_LOCK,4=PARK_JOIN,5=DONE,6=RUN,7=PARK_SELECT),
 //!   `76`: i32 flags (1=CANCELLED,2=WAIT_RESOLVED,4=CANCEL_RAN,8=IN_PARK_LIST),
 //!   `80`: i32 wait_rc, `84`: i32 exit_code, `88`: i32 trap_code, `92`: ptr scope_prev.
 //! - `ScopeNode` (48 B, align 8):
 //!   `0`: i64 deadline_ns, `8`: ptr tasks_head, `12`: ptr waiter,
 //!   `16`: ptr dl_next, `20`: ptr dl_prev, `24`: i32 live_count, `28`: i32 first_err,
-//!   `32`: i32 flags (1=CANCELLED,2=DEADLINE_SET,4=TIMED_OUT,8=IN_DL_LIST), `36`: i32 limit.
+//!   `32`: i32 flags (1=CANCELLED,2=DEADLINE_SET,4=TIMED_OUT,8=IN_DL_LIST), `36`: i32 limit,
+//!   `40`: i32 completed_count, `44`: i32 cancelled_count.
 //! - `Chan` header (80 B, align 8; ring buffer follows at offset 80):
 //!   `0`: i64 cap, `8`: i64 head, `16`: i64 tail, `24`: i64 len, `32`: i64 closed,
 //!   `40`: i64 elem_sz, `48`: ptr recv_head, `52`: ptr recv_tail, `56`: ptr send_head,
@@ -43,6 +44,7 @@ pub(crate) const TASK_STATE_PARK_LOCK: i32 = 3;
 pub(crate) const TASK_STATE_PARK_JOIN: i32 = 4;
 pub(crate) const TASK_STATE_DONE: i32 = 5;
 pub(crate) const TASK_STATE_RUN: i32 = 6;
+pub(crate) const TASK_STATE_PARK_SELECT: i32 = 7;
 
 pub(crate) const TASK_FLAG_CANCELLED: i32 = 1;
 pub(crate) const TASK_FLAG_WAIT_RESOLVED: i32 = 2;
@@ -76,7 +78,9 @@ pub(crate) fn module_uses_wasm_parked_waits(m: &Module) -> bool {
             Some(
                 MirIntrinsic::ChanRecvWait { .. }
                     | MirIntrinsic::ChanSendWait { .. }
+                    | MirIntrinsic::ChanSelectWait
                     | MirIntrinsic::TaskScopeSetDeadline
+                    | MirIntrinsic::TaskScopeStat
             )
         )
     })
@@ -102,6 +106,7 @@ pub(crate) fn emit_scheduler_ir(out: &mut String, m: &Module, target: Target) {
         TASK_STATE_PARK_JOIN,
         TASK_STATE_DONE,
         TASK_STATE_RUN,
+        TASK_STATE_PARK_SELECT,
         TASK_FLAG_CANCELLED,
         TASK_FLAG_WAIT_RESOLVED,
         TASK_FLAG_CANCEL_RAN,
@@ -595,8 +600,10 @@ body:
   %is_rs = icmp eq i32 %tst, 1
   %is_ss = icmp eq i32 %tst, 2
   %is_lk = icmp eq i32 %tst, 3
+  %is_sel = icmp eq i32 %tst, 7
   %is_ch = or i1 %is_rs, %is_ss
-  %is_wait = or i1 %is_ch, %is_lk
+  %is_wl = or i1 %is_ch, %is_lk
+  %is_wait = or i1 %is_wl, %is_sel
   br i1 %is_wait, label %wake, label %chk_join
 wake:
   call void @__slime_ws_unlink_waiter(ptr %cur)
@@ -753,6 +760,10 @@ run:
   %has_tc = icmp ne i32 %tc, 0
   %err = select i1 %has_tc, i32 %tc, i32 %ec
   %is_err = icmp ne i32 %err, 0
+  %tfp = getelementptr i8, ptr %t, i32 76
+  %tfl = load i32, ptr %tfp, align 4
+  %tc_b = and i32 %tfl, 1
+  %was_c = icmp ne i32 %tc_b, 0
   br i1 %is_err, label %rec_err, label %maybe_free_early
 rec_err:
   %ep = getelementptr i8, ptr %s, i32 28
@@ -775,6 +786,22 @@ free_early:
   call void @__slime_free(ptr %t)
   br label %dec
 dec:
+  br i1 %was_c, label %inc_canc, label %chk_ok
+inc_canc:
+  %cnp = getelementptr i8, ptr %s, i32 44
+  %cn = load i32, ptr %cnp, align 4
+  %cn1 = add i32 %cn, 1
+  store i32 %cn1, ptr %cnp, align 4
+  br label %dec_live
+chk_ok:
+  br i1 %is_err, label %dec_live, label %inc_ok
+inc_ok:
+  %okp = getelementptr i8, ptr %s, i32 40
+  %okn = load i32, ptr %okp, align 4
+  %okn1 = add i32 %okn, 1
+  store i32 %okn1, ptr %okp, align 4
+  br label %dec_live
+dec_live:
   %lcp = getelementptr i8, ptr %s, i32 24
   %lc = load i32, ptr %lcp, align 4
   %lc1 = sub i32 %lc, 1
@@ -881,6 +908,7 @@ badv:
   store i64 %t2, ptr %tailp, align 8
   %l1 = add i64 %len, 1
   store i64 %l1, ptr %lenp, align 8
+  call void @__slime_ws_wake_select_waiters(ptr %ch)
   ret i32 1
 full:
   ret i32 0
@@ -1145,6 +1173,7 @@ park:
   %scnt1 = add i64 %scnt, 1
   store i64 %scnt1, ptr %scp, align 8
   call void @__slime_ws_park_add(ptr %task)
+  call void @__slime_ws_wake_select_waiters(ptr %ch)
   ret i32 1
 }
 
@@ -1179,7 +1208,247 @@ swake:
   call void @__slime_ws_wake_task(ptr %s, i32 -1)
   br label %sloop
 done:
+  call void @__slime_ws_wake_select_waiters(ptr %ch)
   ret void
+}
+
+define internal i64 @__slime_ws_scope_stat(ptr %s, i64 %field) nounwind #0 {
+entry:
+  %s_null = icmp eq ptr %s, null
+  br i1 %s_null, label %cur, label %have
+cur:
+  %t = load ptr, ptr @__slime_ws_cur_task, align 4
+  %t_null = icmp eq ptr %t, null
+  br i1 %t_null, label %ret0, label %from_t
+from_t:
+  %sp = getelementptr i8, ptr %t, i32 52
+  %ts = load ptr, ptr %sp, align 4
+  %ts_null = icmp eq ptr %ts, null
+  br i1 %ts_null, label %ret0, label %have
+have:
+  %sc = phi ptr [ %s, %entry ], [ %ts, %from_t ]
+  switch i64 %field, label %ret0 [
+    i64 0, label %f0
+    i64 1, label %f1_init
+    i64 2, label %f2
+    i64 3, label %f3
+    i64 4, label %f4
+    i64 5, label %f5
+    i64 6, label %f6
+    i64 7, label %f7
+  ]
+f0:
+  %lcp = getelementptr i8, ptr %sc, i32 24
+  %lc = load i32, ptr %lcp, align 4
+  %lc64 = zext i32 %lc to i64
+  ret i64 %lc64
+f1_init:
+  %hp = getelementptr i8, ptr %sc, i32 8
+  %h = load ptr, ptr %hp, align 4
+  br label %f1_loop
+f1_loop:
+  %c = phi ptr [ %h, %f1_init ], [ %cnx, %f1_next ]
+  %acc = phi i64 [ 0, %f1_init ], [ %nacc, %f1_next ]
+  %end = icmp eq ptr %c, null
+  br i1 %end, label %f1_done, label %f1_body
+f1_body:
+  %cnp = getelementptr i8, ptr %c, i32 68
+  %cnx = load ptr, ptr %cnp, align 4
+  %cstp = getelementptr i8, ptr %c, i32 72
+  %cst = load i32, ptr %cstp, align 4
+  %p1 = icmp eq i32 %cst, 1
+  %p2 = icmp eq i32 %cst, 2
+  %p3 = icmp eq i32 %cst, 3
+  %p4 = icmp eq i32 %cst, 4
+  %p7 = icmp eq i32 %cst, 7
+  %pa = or i1 %p1, %p2
+  %pb = or i1 %p3, %p4
+  %pc = or i1 %pa, %pb
+  %is_p = or i1 %pc, %p7
+  %add = zext i1 %is_p to i64
+  %nacc = add i64 %acc, %add
+  br label %f1_next
+f1_next:
+  br label %f1_loop
+f1_done:
+  ret i64 %acc
+f2:
+  %okp = getelementptr i8, ptr %sc, i32 40
+  %okc = load i32, ptr %okp, align 4
+  %ok64 = zext i32 %okc to i64
+  ret i64 %ok64
+f3:
+  %cnp3 = getelementptr i8, ptr %sc, i32 44
+  %cnc = load i32, ptr %cnp3, align 4
+  %cn64 = zext i32 %cnc to i64
+  ret i64 %cn64
+f4:
+  %fp4 = getelementptr i8, ptr %sc, i32 32
+  %fl4 = load i32, ptr %fp4, align 4
+  %b4 = and i32 %fl4, 1
+  %is4 = icmp ne i32 %b4, 0
+  %r4 = zext i1 %is4 to i64
+  ret i64 %r4
+f5:
+  %fp5 = getelementptr i8, ptr %sc, i32 32
+  %fl5 = load i32, ptr %fp5, align 4
+  %b5 = and i32 %fl5, 4
+  %is5 = icmp ne i32 %b5, 0
+  %r5 = zext i1 %is5 to i64
+  ret i64 %r5
+f6:
+  %limp = getelementptr i8, ptr %sc, i32 36
+  %lim = load i32, ptr %limp, align 4
+  %lim64 = zext i32 %lim to i64
+  ret i64 %lim64
+f7:
+  %fp7 = getelementptr i8, ptr %sc, i32 32
+  %fl7 = load i32, ptr %fp7, align 4
+  %b7 = and i32 %fl7, 2
+  %has7 = icmp ne i32 %b7, 0
+  br i1 %has7, label %f7_load, label %ret0
+f7_load:
+  %dl = load i64, ptr %sc, align 8
+  ret i64 %dl
+ret0:
+  ret i64 0
+}
+
+define internal void @__slime_ws_wake_select_waiters(ptr %ch) nounwind #0 {
+entry:
+  %ch_i32 = ptrtoint ptr %ch to i32
+  %ch_i64 = zext i32 %ch_i32 to i64
+  %p0 = load ptr, ptr @__slime_ws_park_head, align 4
+  br label %outer
+outer:
+  %cur = phi ptr [ %p0, %entry ], [ %nx, %next ]
+  %done = icmp eq ptr %cur, null
+  br i1 %done, label %ret, label %check_task
+check_task:
+  %np = getelementptr i8, ptr %cur, i32 32
+  %nx = load ptr, ptr %np, align 4
+  %stp = getelementptr i8, ptr %cur, i32 72
+  %st = load i32, ptr %stp, align 4
+  %is_sel = icmp eq i32 %st, 7
+  br i1 %is_sel, label %scan_init, label %next
+scan_init:
+  %opp = getelementptr i8, ptr %cur, i32 16
+  %arr_i64 = load i64, ptr %opp, align 8
+  %arr_i32 = trunc i64 %arr_i64 to i32
+  %arr = inttoptr i32 %arr_i32 to ptr
+  %spp = getelementptr i8, ptr %cur, i32 24
+  %cnt = load i64, ptr %spp, align 8
+  br label %inner
+inner:
+  %i = phi i64 [ 0, %scan_init ], [ %ni, %inext ]
+  %more = icmp ult i64 %i, %cnt
+  br i1 %more, label %ibody, label %next
+ibody:
+  %ep = getelementptr i64, ptr %arr, i64 %i
+  %cv = load i64, ptr %ep, align 8
+  %hit = icmp eq i64 %cv, %ch_i64
+  br i1 %hit, label %wake, label %inext
+wake:
+  %idx = trunc i64 %i to i32
+  call void @__slime_ws_wake_task(ptr %cur, i32 %idx)
+  br label %next
+inext:
+  %ni = add i64 %i, 1
+  br label %inner
+next:
+  br label %outer
+ret:
+  ret void
+}
+
+define internal i32 @__slime_ws_chan_select_wait(ptr %chans, i64 %count, i64 %dl, ptr %task) nounwind #0 {
+entry:
+  %fp = getelementptr i8, ptr %task, i32 76
+  %fl = load i32, ptr %fp, align 4
+  %cb = and i32 %fl, 1
+  %is_c = icmp ne i32 %cb, 0
+  br i1 %is_c, label %ret_cancel, label %chk_empty
+ret_cancel:
+  %rcp_c = getelementptr i8, ptr %task, i32 80
+  store i32 -3, ptr %rcp_c, align 4
+  %nfl_c = or i32 %fl, 2
+  store i32 %nfl_c, ptr %fp, align 4
+  ret i32 0
+chk_empty:
+  %empty = icmp eq i64 %count, 0
+  br i1 %empty, label %ret_closed, label %probe
+probe:
+  %i = phi i64 [ 0, %chk_empty ], [ %ni, %pnext ]
+  %open = phi i64 [ 0, %chk_empty ], [ %nopen, %pnext ]
+  %cp = getelementptr i64, ptr %chans, i64 %i
+  %chv = load i64, ptr %cp, align 8
+  %skip = icmp eq i64 %chv, 0
+  br i1 %skip, label %pnext, label %chk
+chk:
+  %chv32 = trunc i64 %chv to i32
+  %ch = inttoptr i32 %chv32 to ptr
+  %lp = getelementptr i8, ptr %ch, i32 24
+  %len = load i64, ptr %lp, align 8
+  %clp = getelementptr i8, ptr %ch, i32 32
+  %cl = load i64, ptr %clp, align 8
+  %shp = getelementptr i8, ptr %ch, i32 56
+  %sh = load ptr, ptr %shp, align 4
+  %r1 = icmp ne i64 %len, 0
+  %r2 = icmp ne i64 %cl, 0
+  %r3 = icmp ne ptr %sh, null
+  %r12 = or i1 %r1, %r2
+  %rdy = or i1 %r12, %r3
+  br i1 %rdy, label %ret_hit, label %inc_open
+inc_open:
+  %op1 = add i64 %open, 1
+  br label %pnext
+pnext:
+  %nopen = phi i64 [ %open, %probe ], [ %op1, %inc_open ]
+  %ni = add i64 %i, 1
+  %more = icmp ult i64 %ni, %count
+  br i1 %more, label %probe, label %fin
+ret_hit:
+  %idx = trunc i64 %i to i32
+  %rcp_h = getelementptr i8, ptr %task, i32 80
+  store i32 %idx, ptr %rcp_h, align 4
+  %nfl_h = or i32 %fl, 2
+  store i32 %nfl_h, ptr %fp, align 4
+  ret i32 0
+fin:
+  %none = icmp eq i64 %nopen, 0
+  br i1 %none, label %ret_closed, label %chk_dl
+ret_closed:
+  %rcp_a = getelementptr i8, ptr %task, i32 80
+  store i32 -1, ptr %rcp_a, align 4
+  %nfl_a = or i32 %fl, 2
+  store i32 %nfl_a, ptr %fp, align 4
+  ret i32 0
+chk_dl:
+  %now = load i64, ptr @__slime_ws_now_ns, align 8
+  %expired = icmp ule i64 %dl, %now
+  br i1 %expired, label %ret_to, label %park
+ret_to:
+  %rcp_t = getelementptr i8, ptr %task, i32 80
+  store i32 -2, ptr %rcp_t, align 4
+  %nfl_t = or i32 %fl, 2
+  store i32 %nfl_t, ptr %fp, align 4
+  ret i32 0
+park:
+  store i64 %dl, ptr %task, align 8
+  %ai = ptrtoint ptr %chans to i32
+  %ai64 = zext i32 %ai to i64
+  %opp = getelementptr i8, ptr %task, i32 16
+  store i64 %ai64, ptr %opp, align 8
+  %spp = getelementptr i8, ptr %task, i32 24
+  store i64 %count, ptr %spp, align 8
+  %wop = getelementptr i8, ptr %task, i32 48
+  store ptr null, ptr %wop, align 4
+  %stp = getelementptr i8, ptr %task, i32 72
+  store i32 7, ptr %stp, align 4
+  %nfl_p = and i32 %fl, -3
+  store i32 %nfl_p, ptr %fp, align 4
+  call void @__slime_ws_park_add(ptr %task)
+  ret i32 1
 }
 
 define internal i32 @__slime_ws_lock_acquire(ptr %blk, ptr %task) nounwind #0 {
