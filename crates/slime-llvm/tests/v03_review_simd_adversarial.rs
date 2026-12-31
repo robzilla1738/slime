@@ -108,6 +108,10 @@ fn compile_and_run_c(tag: &str, ll: &str, c_src: &str, extra_flags: &[&str]) -> 
     for f in extra_flags {
         cmd.arg(f);
     }
+    // The native reference uses fmaf, provided by libm on Linux.
+    if cfg!(target_os = "linux") {
+        cmd.arg("-lm");
+    }
     let build = cmd.output().expect("spawn clang");
     assert!(
         build.status.success(),
