@@ -580,7 +580,9 @@ fn cli_slime_dap_live_stdio_and_native_dwarf_visibility() {
         }
         let b = cmd.output().expect("slime build --debug");
         assert!(b.status.success(), "build {flag} failed: {}", String::from_utf8_lossy(&b.stderr));
-        let sidecar = if cfg!(target_os = "macos") {
+        let sidecar = if cfg!(all(target_os = "windows", target_env = "msvc")) {
+            out_dir.join("prog.pdb")
+        } else if cfg!(target_os = "macos") {
             out_dir.join("prog.dSYM")
         } else if optimized {
             out_dir.join("prog.debug")
@@ -773,7 +775,9 @@ fn round2_cli_release_dwarf_filters_runtime_and_handles_inlined_origins() {
         .output()
         .expect("build release --debug");
     assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
-    let sidecar = if cfg!(target_os = "macos") {
+    let sidecar = if cfg!(all(target_os = "windows", target_env = "msvc")) {
+        out_dir.join("nt.pdb")
+    } else if cfg!(target_os = "macos") {
         out_dir.join("nt.dSYM")
     } else {
         out_dir.join("nt.debug")
@@ -925,7 +929,9 @@ fn t07_package_release_dap_excludes_dev_tests_and_dead_std() {
         .output()
         .expect("build pkg release --debug");
     assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
-    let sidecar = if cfg!(target_os = "macos") {
+    let sidecar = if cfg!(all(target_os = "windows", target_env = "msvc")) {
+        out_dir.join("t07_shake_dbg.pdb")
+    } else if cfg!(target_os = "macos") {
         out_dir.join("t07_shake_dbg.dSYM")
     } else {
         out_dir.join("t07_shake_dbg.debug")

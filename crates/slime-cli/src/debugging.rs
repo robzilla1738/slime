@@ -363,8 +363,9 @@ pub fn package_sources(
     mapped
 }
 
-/// Extract an honest variable visibility report from an ELF64 or Mach-O 64-bit
-/// DWARF debug image/sidecar using `gimli` (zero extra dependencies).
+/// Extract an honest variable visibility report from an ELF64, Mach-O 64-bit
+/// DWARF debug image/sidecar (via `gimli`), MSF v7 `.pdb`, or COFF `.o.debug`
+/// CodeView object (zero extra dependencies).
 pub fn inspect_dwarf_variables(
     binary_or_sidecar: &Path,
     profile: &str,
@@ -372,6 +373,9 @@ pub fn inspect_dwarf_variables(
 ) -> Result<slime_debug::VisibilityReport, String> {
     let target = resolve_dwarf_object(binary_or_sidecar);
     let data = fs::read(&target).map_err(|e| format!("read {}: {e}", target.display()))?;
+    if crate::codeview::is_msf7_pdb(&data) || crate::codeview::is_coff_object(&data) {
+        return crate::codeview::inspect_codeview_bytes(&data, profile, is_optimized);
+    }
     let sections = extract_dwarf_sections(&data)?;
     let get = |name: &str| sections.get(name).map(Vec::as_slice).unwrap_or(&[]);
 

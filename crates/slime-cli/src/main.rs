@@ -7,6 +7,7 @@ mod child_scope;
 mod ci;
 mod cli;
 mod codegen_explain;
+mod codeview;
 mod commands;
 mod jit_tests;
 mod compute;
