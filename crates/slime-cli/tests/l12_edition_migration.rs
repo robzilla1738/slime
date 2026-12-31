@@ -347,12 +347,22 @@ fn ambiguous_edition_downgrade_is_refused_and_double_brace_upgrade_warns() {
     fs::write(&dbl_file, "pub fn dbl() -> str { \"{{two}}\" }\n").expect("write dbl");
 
     let up_dbl = Command::new(slime_bin())
-        .args(["fix", dbl_file.to_str().expect("dbl utf8"), "--plan", "--edition", "0.5"])
+        .args(["fix", dbl_file.to_str().expect("dbl utf8"), "--edition", "0.5"])
         .output()
         .expect("upgrade double brace");
-    assert!(up_dbl.status.success());
-    let warn = String::from_utf8_lossy(&up_dbl.stderr);
-    assert!(warn.contains("literal `{{`/`}}` under edition 0.4"), "expected ambiguity warning, got: {warn}");
+    assert!(up_dbl.status.success(), "stderr: {}", String::from_utf8_lossy(&up_dbl.stderr));
+    let dbl_after = fs::read_to_string(&dbl_file).expect("read dbl after");
+    assert!(dbl_after.contains("r\"{{two}}\""), "expected raw string rewrite, got:\n{dbl_after}");
+    let dbl_idem = Command::new(slime_bin())
+        .args(["fix", dbl_file.to_str().expect("dbl utf8"), "--edition", "0.5", "--json"])
+        .output()
+        .expect("idempotent double brace");
+    assert!(dbl_idem.status.success());
+    let dbl_idem_out = String::from_utf8_lossy(&dbl_idem.stdout);
+    assert!(
+        dbl_idem_out.contains("\"changed\":false") && dbl_idem_out.contains("\"edition_edits\":0"),
+        "raw string rewrite must be idempotent:\n{dbl_idem_out}"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -640,27 +650,77 @@ fn v04_to_v05_propagates_console_across_submodules() {
 }
 
 #[test]
-fn v04_double_and_triple_brace_emit_structured_json_warnings() {
-    let root = temp_dir("brace_warn");
-    fs::create_dir_all(root.join("src")).expect("mkdir src");
-    fs::write(
-        root.join("slime.toml"),
-        "[package]\nname = \"warn_pkg\"\nversion = \"0.1.0\"\nedition = \"0.4\"\n\n[lib]\npath = \"src/lib.slime\"\n",
-    )
-    .expect("write manifest");
-    let f = root.join("src/lib.slime");
-    fs::write(&f, "pub fn mix(x: i32) -> str { let _ = x\n \"{{{x}\" }\n").expect("write lib");
+fn v04_triple_brace_rewrites_to_raw_and_escaped_double_brace_refuses_atomically() {
+    let root = temp_dir("raw_and_refuse");
+    fs::create_dir_all(root.join("raw_pkg/src")).expect("mkdir raw_pkg");
+    fs::create_dir_all(root.join("esc_pkg/src")).expect("mkdir esc_pkg");
 
-    let plan = Command::new(slime_bin())
-        .args(["fix", f.to_str().expect("f utf8"), "--plan", "--edition", "0.5", "--json"])
+    let raw_manifest = root.join("raw_pkg/slime.toml");
+    fs::write(
+        &raw_manifest,
+        "[package]\nname = \"raw_pkg\"\nversion = \"0.1.0\"\nedition = \"0.4\"\n\n[[bin]]\nname = \"raw_pkg\"\npath = \"src/main.slime\"\n",
+    )
+    .expect("write raw manifest");
+    fs::write(
+        root.join("raw_pkg/src/main.slime"),
+        "pub fn main() -> i32 {\n    let x = 1\n    let _ = x\n    println(\"{{{x}\")\n    println(\"}}}}\")\n    0\n}\n",
+    )
+    .expect("write raw main");
+
+    let before = Command::new(slime_bin())
+        .args(["run", root.join("raw_pkg").to_str().expect("raw utf8"), "--backend", "vm", "--no-record"])
         .output()
-        .expect("plan mix");
-    assert!(plan.status.success(), "stderr: {}", String::from_utf8_lossy(&plan.stderr));
-    let stdout = String::from_utf8_lossy(&plan.stdout);
-    assert!(
-        stdout.contains("\"warnings\":[") && stdout.contains("odd brace run"),
-        "expected structured JSON warning for odd brace run, got:\n{stdout}"
-    );
+        .expect("run 0.4 raw");
+    assert!(before.status.success(), "stderr: {}", String::from_utf8_lossy(&before.stderr));
+
+    let fix = Command::new(slime_bin())
+        .args(["fix", root.join("raw_pkg").to_str().expect("raw utf8"), "--edition", "0.5"])
+        .output()
+        .expect("fix raw_pkg");
+    assert!(fix.status.success(), "stderr: {}", String::from_utf8_lossy(&fix.stderr));
+    let out = fs::read_to_string(root.join("raw_pkg/src/main.slime")).expect("read main");
+    assert!(out.contains("r\"{{{x}\"") && out.contains("r\"}}}}\""), "got:\n{out}");
+
+    fs::write(
+        &raw_manifest,
+        "[package]\nname = \"raw_pkg\"\nversion = \"0.1.0\"\nedition = \"0.5\"\n\n[[bin]]\nname = \"raw_pkg\"\npath = \"src/main.slime\"\n",
+    )
+    .expect("bump raw manifest");
+    let after = Command::new(slime_bin())
+        .args(["run", root.join("raw_pkg").to_str().expect("raw utf8"), "--backend", "vm", "--no-record"])
+        .output()
+        .expect("run 0.5 raw");
+    assert!(after.status.success(), "stderr: {}", String::from_utf8_lossy(&after.stderr));
+    assert_eq!(after.stdout, before.stdout, "0.5 output drifted across raw brace rewrite");
+
+    let idem = Command::new(slime_bin())
+        .args(["fix", root.join("raw_pkg").to_str().expect("raw utf8"), "--edition", "0.5", "--json"])
+        .output()
+        .expect("idempotent raw_pkg");
+    assert!(idem.status.success());
+    let idem_out = String::from_utf8_lossy(&idem.stdout);
+    assert!(idem_out.contains("\"changed\":false") && idem_out.contains("\"edition_edits\":0"), "{idem_out}");
+
+    // Escape + double-brace string in a 0.4 package must refuse atomically without mutating sibling files.
+    fs::write(
+        root.join("esc_pkg/slime.toml"),
+        "[package]\nname = \"esc_pkg\"\nversion = \"0.1.0\"\nedition = \"0.4\"\n\n[lib]\npath = \"src/lib.slime\"\n",
+    )
+    .expect("write esc manifest");
+    let a_orig = "pub fn a() -> str { \"hi {x}\" }\n";
+    let b_orig = "pub fn b() -> str { \"line\\n{{two}}\" }\n";
+    fs::write(root.join("esc_pkg/src/lib.slime"), "pub mod a\npub mod b\n").expect("write esc lib");
+    fs::write(root.join("esc_pkg/src/a.slime"), a_orig).expect("write a");
+    fs::write(root.join("esc_pkg/src/b.slime"), b_orig).expect("write b");
+    let refused = Command::new(slime_bin())
+        .args(["fix", root.join("esc_pkg").to_str().expect("esc utf8"), "--edition", "0.5"])
+        .output()
+        .expect("refuse esc_pkg");
+    assert!(!refused.status.success(), "expected refusal for escaped double-brace string");
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(err.contains("ambiguous edition upgrade"), "unexpected stderr: {err}");
+    assert_eq!(fs::read_to_string(root.join("esc_pkg/src/a.slime")).expect("read a"), a_orig);
+    assert_eq!(fs::read_to_string(root.join("esc_pkg/src/b.slime")).expect("read b"), b_orig);
     let _ = fs::remove_dir_all(&root);
 }
 

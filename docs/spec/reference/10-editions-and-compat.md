@@ -89,7 +89,7 @@ pub fn missing_console() {
 - **Refuses ambiguous semantic changes**:
   - Fuzzy/non-safe suggestions (typo corrections, narrowing casts that may lose precision) are never auto-applied — they appear as `hint:` entries only.
   - Downgrading `--edition 0.4` on an Edition `0.5` package is **atomic**: every target file is pre-validated before any file is written, so an ambiguous file refuses the entire package rewrite without mutating sibling files. The scanner inspects raw source text (skipping comments, raw strings, char literals, loop labels, and `\` escapes including `\u{...}`/`\xHH`) so escaped Unicode characters are not misclassified as string interpolation.
-  - Upgrading a `0.4` file that already contains literal `{{`/`}}` (or odd/mixed runs such as `{{{`/`}}}`) emits a warning both on stderr and in `--json` output (`warnings` array) because leaving `{{`/`}}` unchanged preserves idempotency while changing decoded output from two literal braces (`0.4`) to one (`0.5`), or dropping one brace in mixed runs (`{{{` → `{{`); reviewers must inspect `--plan` and run tests/recordings before updating `slime.toml`.
+  - Upgrading a `0.4` file that already contains literal `{{`/`}}` (including odd/mixed runs such as `{{{`/`}}}`/`}}}}`) converts escape-free ordinary strings directly to raw strings (`r"..."`) so Edition `0.5` preserves the **exact** runtime bytes idempotently (for example, `packages/web/src/openapi.slime`'s `"}}}"` → `r"}}}"`). If a `0.4` string combines consecutive braces with backslash escapes (e.g. `"line\n{{two}}"`), `slime fix --edition 0.5` refuses the upgrade **atomically** without mutating any file in the package.
 
 ### Known Migration Gaps (Disclosed Honestly)
 

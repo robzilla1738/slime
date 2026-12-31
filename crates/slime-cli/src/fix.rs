@@ -40,7 +40,6 @@ pub(crate) struct FixFileReport {
     pub hints: Vec<Suggestion>,
     pub skipped: usize,
     pub edition_edits: usize,
-    pub warnings: Vec<String>,
 }
 
 impl FixArgs {
@@ -186,6 +185,10 @@ pub(crate) fn fix_path_checked(
                 ));
             }
         }
+        if edition == Some(Edition::V05) && source_edition != Edition::V05 {
+            // Refuse atomically if any 0.4 string combines literal `{{`/`}}` with escapes.
+            let _ = plan_v04_double_brace_raw_edits(&label, &source)?;
+        }
         targets.push((file.clone(), label, source, source_edition));
     }
 
@@ -229,23 +232,16 @@ pub(crate) fn fix_path_checked(
         // would silently replace expressions with literal text, whereas the
         // `Console` effect rewriter is idempotent and always runs for `--edition 0.5`.
         let migrate_braces = edition == Some(Edition::V05) && source_edition != Edition::V05;
-        let warnings = if migrate_braces {
-            v04_brace_migration_warnings(&label, &source)
-        } else {
-            Vec::new()
-        };
-        for w in &warnings {
-            eprintln!("warning: {w}");
-        }
         let file_canon = file.canonicalize().unwrap_or_else(|_| file.clone());
         let extra_console = console_spans_by_canon.get(&file_canon).unwrap_or(&empty_spans);
-        let mut report = match pkg_db.as_mut() {
+        let report = match pkg_db.as_mut() {
             Some((db, entry_set, _)) if entry_set.contains(&file_canon) => {
                 let rep = fix_with_checker(
                     &label,
                     &source,
                     source_edition,
                     edition,
+                    migrate_braces,
                     migrate_braces,
                     extra_console,
                     true,
@@ -286,6 +282,7 @@ pub(crate) fn fix_path_checked(
                     source_edition,
                     edition,
                     migrate_braces,
+                    migrate_braces,
                     extra_console,
                     false,
                     |src| {
@@ -296,9 +293,8 @@ pub(crate) fn fix_path_checked(
                     },
                 )
             }
-            _ => fix_source_with_braces(&label, &source, edition, migrate_braces),
+            _ => fix_source_with_braces(&label, &source, edition, migrate_braces, migrate_braces),
         };
-        report.warnings = warnings;
         reports.push(report);
     }
 
@@ -421,10 +417,10 @@ fn append_mir_diagnostics(
     }
 }
 
-/// Yields the raw unescaped slice inside every ordinary double-quoted string literal,
-/// skipping comments, nested block comments, raw strings (`r"..."`, `r#"..."#`), loop
-/// labels (`'ident`), and char literals (including `\u{...}` and `\xHH`).
-fn for_each_ordinary_string_raw(source: &str, mut f: impl FnMut(&str)) {
+/// Yields `(open_quote, close_quote_excl, raw_inner)` for every ordinary double-quoted
+/// string literal, skipping comments, nested block comments, raw strings (`r"..."`,
+/// `r#"..."#`), loop labels (`'ident`), and char literals (including `\u{...}` and `\xHH`).
+fn for_each_ordinary_string_raw(source: &str, mut f: impl FnMut(usize, usize, &str)) {
     let bytes = source.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -510,13 +506,14 @@ fn for_each_ordinary_string_raw(source: &str, mut f: impl FnMut(&str)) {
             continue;
         }
         if b == b'"' {
+            let open = i;
             i += 1;
             let start = i;
             while i < bytes.len() {
                 match bytes[i] {
                     b'\\' => i = skip_raw_escape(bytes, i),
                     b'"' => {
-                        f(&source[start..i]);
+                        f(open, i + 1, &source[start..i]);
                         i += 1;
                         break;
                     }
@@ -555,7 +552,7 @@ fn skip_raw_escape(bytes: &[u8], i: usize) -> usize {
 fn v05_to_v04_ambiguity_reason(source: &str) -> Option<&'static str> {
     let mut saw_interp = false;
     let mut saw_escaped = false;
-    for_each_ordinary_string_raw(source, |raw| {
+    for_each_ordinary_string_raw(source, |_, _, raw| {
         if saw_interp {
             return;
         }
@@ -586,11 +583,19 @@ fn v05_to_v04_ambiguity_reason(source: &str) -> Option<&'static str> {
     saw_escaped.then_some("escaped braces `{{`/`}}` would silently double in literal output in edition 0.4")
 }
 
-fn v04_brace_migration_warnings(label: &str, source: &str) -> Vec<String> {
-    let mut saw_double = false;
-    let mut saw_odd_run = false;
-    for_each_ordinary_string_raw(source, |raw| {
+/// Rewrites escape-free edition `0.4` ordinary strings containing consecutive
+/// unescaped braces (`{{`/`}}`/`{{{`/`}}}}`, etc.) into raw strings (`r"..."`) so
+/// edition `0.5` preserves the exact runtime byte output idempotently. Refuses any
+/// string that combines consecutive braces with backslash escapes.
+fn plan_v04_double_brace_raw_edits(label: &str, source: &str) -> Result<Vec<Suggestion>, String> {
+    let mut edits = Vec::new();
+    let mut refusal = None;
+    for_each_ordinary_string_raw(source, |open, close, raw| {
+        if refusal.is_some() {
+            return;
+        }
         let bytes = raw.as_bytes();
+        let mut has_double_brace = false;
         let mut i = 0;
         while i < bytes.len() {
             match bytes[i] {
@@ -601,28 +606,33 @@ fn v04_brace_migration_warnings(label: &str, source: &str) -> Vec<String> {
                     while i < bytes.len() && bytes[i] == ch {
                         i += 1;
                     }
-                    let run = i - start;
-                    if run >= 3 && run % 2 == 1 {
-                        saw_odd_run = true;
-                    } else if run >= 2 {
-                        saw_double = true;
+                    if i - start >= 2 {
+                        has_double_brace = true;
+                        break;
                     }
                 }
                 _ => i += 1,
             }
         }
+        if !has_double_brace {
+            return;
+        }
+        if raw.contains('\\') || raw.contains('"') {
+            refusal = Some(format!(
+                "refusing ambiguous edition upgrade from `0.4` to `0.5` for `{label}`: string at byte {open} combines literal `{{{{`/`}}}}` with backslash escapes and cannot be rewritten safely to a raw string without altering output (if this file was already migrated once, bump `slime.toml` to `edition = \"0.5\"` first)"
+            ));
+            return;
+        }
+        edits.push(Suggestion::safe(
+            "convert edition 0.4 literal brace string to raw string for exact edition 0.5 output",
+            Span::new(slime_diagnostics::FileId(0), open as u32, close as u32),
+            format!("r\"{raw}\""),
+        ));
     });
-    let mut out = Vec::new();
-    if saw_odd_run {
-        out.push(format!(
-            "`{label}` contains an odd brace run (`{{{{{{`/`}}}}}}`) under edition 0.4; leaving `{{{{`/`}}}}` unchanged while escaping the trailing brace shifts the decoded output count in edition 0.5 (for example `{{{{{{` becomes `{{{{`) — review `--plan` and verify tests/recordings before bumping `slime.toml`"
-        ));
-    } else if saw_double {
-        out.push(format!(
-            "`{label}` contains literal `{{{{`/`}}}}` under edition 0.4; left unchanged for idempotency (in edition 0.5 they decode to single braces — review `--plan` and verify tests/recordings before bumping `slime.toml`)"
-        ));
+    if let Some(err) = refusal {
+        return Err(err);
     }
-    out
+    Ok(edits)
 }
 
 fn add_console_uses_for_spans(
@@ -751,7 +761,7 @@ fn error_count(diags: &[Diagnostic]) -> usize {
 /// Applies safe, verified autofixes (and optional `--edition 0.5` brace/effect migration) in memory.
 #[cfg(test)]
 pub(crate) fn fix_source(file_name: &str, source: &str, edition: Option<Edition>) -> FixFileReport {
-    fix_source_with_braces(file_name, source, edition, edition == Some(Edition::V05))
+    fix_source_with_braces(file_name, source, edition, edition == Some(Edition::V05), false)
 }
 
 fn fix_source_with_braces(
@@ -759,14 +769,23 @@ fn fix_source_with_braces(
     source: &str,
     edition: Option<Edition>,
     migrate_braces: bool,
+    rewrite_double_braces_to_raw: bool,
 ) -> FixFileReport {
     let check_edition = edition
         .or_else(|| slime_pkg::Manifest::source_edition(Path::new(file_name)).ok())
         .unwrap_or(Edition::V05);
     let empty = BTreeSet::new();
-    fix_with_checker(file_name, source, check_edition, edition, migrate_braces, &empty, true, |src| {
-        check_source_full_with_edition(file_name, src, check_edition)
-    })
+    fix_with_checker(
+        file_name,
+        source,
+        check_edition,
+        edition,
+        migrate_braces,
+        rewrite_double_braces_to_raw,
+        &empty,
+        true,
+        |src| check_source_full_with_edition(file_name, src, check_edition),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -776,6 +795,7 @@ fn fix_with_checker(
     parse_edition: Edition,
     edition: Option<Edition>,
     migrate_braces: bool,
+    rewrite_double_braces_to_raw: bool,
     extra_console_spans: &BTreeSet<(u32, u32)>,
     run_phase2: bool,
     mut check_fn: impl FnMut(&str) -> (SourceMap, Vec<Diagnostic>),
@@ -815,6 +835,26 @@ fn fix_with_checker(
             }
         }
         if migrate_braces {
+            if rewrite_double_braces_to_raw {
+                if let Ok(raw_edits) = plan_v04_double_brace_raw_edits(file_name, &current) {
+                    if !raw_edits.is_empty() {
+                        let (candidate, accepted) = apply_non_overlapping_edits(&current, &raw_edits);
+                        if candidate != current {
+                            let (_, cand_diags) = check_fn(&candidate);
+                            let cand_errors = error_count(&cand_diags);
+                            if cand_errors <= current_errors {
+                                edition_edits += accepted.len();
+                                applied.extend(accepted);
+                                current = candidate;
+                                current_diags = cand_diags;
+                                current_errors = cand_errors;
+                            } else {
+                                skipped += accepted.len();
+                            }
+                        }
+                    }
+                }
+            }
             let mut sm = SourceMap::new();
             let fid = sm.add_file(file_name, &current);
             let brace_edits = synthesize_edition_05_brace_edits(&current, fid);
@@ -824,7 +864,7 @@ fn fix_with_checker(
                     let (_, cand_diags) = check_fn(&candidate);
                     let cand_errors = error_count(&cand_diags);
                     if cand_errors <= current_errors {
-                        edition_edits = accepted.len();
+                        edition_edits += accepted.len();
                         applied.extend(accepted);
                         current = candidate;
                         current_diags = cand_diags;
@@ -937,7 +977,6 @@ fn fix_with_checker(
         hints,
         skipped,
         edition_edits,
-        warnings: Vec::new(),
     }
 }
 
@@ -1064,18 +1103,8 @@ pub(crate) fn render_json(reports: &[FixFileReport], plan: bool, edition: Option
                     )
                 })
                 .collect();
-            let warnings_suffix = if r.warnings.is_empty() {
-                String::new()
-            } else {
-                let ws: Vec<String> = r
-                    .warnings
-                    .iter()
-                    .map(|w| format!("\"{}\"", json_escape(w)))
-                    .collect();
-                format!(r#","warnings":[{}]"#, ws.join(","))
-            };
             format!(
-                r#"{{"file":"{}","changed":{},"errors_before":{},"errors_after":{},"applied":{},"skipped":{},"edition_edits":{},"edits":[{}]{warnings_suffix}}}"#,
+                r#"{{"file":"{}","changed":{},"errors_before":{},"errors_after":{},"applied":{},"skipped":{},"edition_edits":{},"edits":[{}]}}"#,
                 json_escape(&r.file),
                 r.rewritten != r.original,
                 r.errors_before,

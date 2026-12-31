@@ -3,7 +3,7 @@
 - **Order:** `L12` (stage 3, reserve `spec`; unblocks `P06`, `P10`, `Q07`, `P03`, `Q02`, `Q05`, `Z03`, `Y11`)
 - **Branch:** `v0.1.0/work/L12-freeze-the-language-users-actually-learn`
 - **Base commit:** `8a1a7627617b088f42d16481465bca5bd284e21f` (`origin/v0.1.0/integration` at branch start; integration is currently frozen at `aefd1c005f5229a96f7e0a4e490e9ee014c87a7c` — PR held unmerged)
-- **Verification host:** E2B `slime-linux-x64-v2` (`iaoh1jvuwxnv7mle6qa6z`, auto-killed, zero Mac Cargo builds, zero `boat` calls; R1 was `ieirh0s8tx6yuna92fi7u`)
+- **Verification host:** E2B `slime-linux-x64-v2` (`i572d2556z410wx3ugze9` for R3; `iaoh1jvuwxnv7mle6qa6z` for R2; `ieirh0s8tx6yuna92fi7u` for R1 — all auto-killed, zero Mac Cargo builds, zero `boat` calls)
   - OS: `Linux e2b.local 6.1.190+ #1 SMP PREEMPT_DYNAMIC Mon Nov 16 07:57:19 UTC 2026 x86_64 GNU/Linux`
   - Toolchain: `rustc 1.101.0 (4fe83d837 2026-12-22)`, `cargo 1.101.0 (6b5fa4792 2026-12-16)`, `Python 3.12.3`
 - **PR #186 coordination:** Zero overlap with PR #186 (`conformance/`, `apps/apex_vela/shade/src/lib.slime`, `apps/apex_vela/web/bundle.mjs`, `bench/v03/w8/public-pin.json`, `crates/slime-db/src/hash.rs`, `crates/slime-hir/src/attrs.rs`, `crates/slime-lower/src/gpu/entry.rs`). New reference chapters live under `docs/spec/reference/08..11.md` until PR #186 merges.
@@ -46,14 +46,14 @@
    - `crates/slime-cli/src/fix.rs`:
      - Refactored `fix_path_checked` into 3 strict phases (pre-validate all files before any rewrite, plan all rewrites in memory, verify disk equality for all changed files before writing any file), making `0.5`→`0.4` package downgrade refusal **atomic**.
      - Rewrote `v05_to_v04_ambiguity_reason` on a raw source scanner (`for_each_ordinary_string_raw` / `skip_raw_escape`) that skips comments, raw strings, loop labels, char literals, and `\` escapes (`\u{...}`/`\xHH`) so `\u{7b}` is never misreported as string interpolation.
-     - Replaced `v04_has_double_brace_literal` with `v04_brace_migration_warnings` distinguishing odd brace runs (`{{{`/`}}}`) from even runs (`{{`/`}}`), printing to stderr and emitting structured `"warnings":[...]` in `--json` output (omitted when empty to preserve `golden/commands/fix/json.txt`).
+     - Replaced `v04_has_double_brace_literal` with `plan_v04_double_brace_raw_edits` (R3): converts escape-free `0.4` ordinary strings containing consecutive braces (`{{`/`}}`/`{{{`/`}}}}`, e.g., `packages/web/src/openapi.slime`'s `"}}}"` → `r"}}}"`, `"}}"` → `r"}}"`, `"}}}}"` → `r"}}}}"`) into raw strings so Edition `0.5` preserves exact runtime bytes idempotently; refuses atomically when consecutive braces share a string with backslash escapes (zero silent output shift, zero sibling mutation).
      - Propagated transitive cross-file `Console` requirements from `db.linked_entry_with_mir` via `add_console_uses_for_spans` on original file offsets before brace edits shift byte spans.
      - Added `Edition::V05` parse verification when `migrate_braces` is true on package entries.
      - Fixed `check_pkg_file` to call `db.linked_entry_with_mir(rep.file)` (matching `commands/query/mod.rs:121` and `context.rs:653`) and discard suggestions on foreign files; previously file-local `db.diagnostics(rep.file)` reported `226..1141` bogus unresolved-symbol errors on multi-package apps (`apps/apex_vela/{game,hud,kit,race,view}`), triggering Phase 2 case-folding rewrites that corrupted `NONE`→`None`, `RUN`→`Run`, `LENGTH`→`length`, `C`→`c`, `clock`→`Clock`, and `Stance { ... }`→`stance`.
      - Fixed package submodule handling (`packages/dispatch_live/src/wire.slime`): verify edition migrations with `parse_with_edition(..., target_ed)` and disable Phase 2 standalone autofixes lacking sibling declarations.
    - `crates/slime-db/src/workspace.rs:268,446`:
      - Replaced default 2 MiB `scope.spawn` worker stacks with explicit 16 MiB `std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn_scoped(scope, ...)`. Previously `apps/dispatch/live/server` deterministically aborted with `fatal runtime error: stack overflow, aborting` (`rc=-6`) during `SlimeDb::load_package` (bisected: `<= 30` `else if` branches OK, `>= 40` aborted on multi-core worker thread even with `ulimit -s unlimited`).
-   - `crates/slime-cli/tests/l12_edition_migration.rs`: **11 integration tests** (6 from R1 + 5 R2 regression tests covering loop-label brace escaping, linked-entry `@no_alloc` MIR error visibility, cross-submodule `Console` propagation, odd-brace JSON `warnings`, atomic `0.5`→`0.4` package downgrade refusal, and raw `\u{7b}` downgrade scanning).
+   - `crates/slime-cli/tests/l12_edition_migration.rs`: **11 integration tests** (6 from R1 + 5 R2/R3 regression tests covering loop-label brace escaping, linked-entry `@no_alloc` MIR error visibility, cross-submodule `Console` propagation, raw-string rewriting for `{{`/`{{{`/`}}}}` with exact VM parity + atomic refusal on escaped double-brace strings, atomic `0.5`→`0.4` package downgrade refusal, and raw `\u{7b}` downgrade scanning).
 
 ## Verification Commands & Results (`l12-r2-verify4`, `iaoh1jvuwxnv7mle6qa6z`, all checks pass except noted pre-existing `db_suite` item)
 
@@ -105,7 +105,9 @@ python3 -B -m unittest formal/semantics/tests/test_features.py
   - `edition_05_migration_escapes_submodule_and_preserves_cross_package_constants`: submodule JSON string escaped, imported `NONE` untouched, `0.5` check green.
   - `edition_05_migration_handles_deep_else_if_chain_without_stack_overflow`: 72-branch `else if` app with path dep migrates and runs identically on VM.
 
-## Repo-Wide `0.4`/`"2026"` → `0.5` Edition Upgrade Audit (77 Manifests, Temp Copies)
+- **R3 verification (`l12-r3-verify2`, `i572d2556z410wx3ugze9`, `E2B_EXIT=0`, `L12_R3_ALL_OK`):**
+  - `spec_facts.py --check` OK (`rules=47`, `diagnostics=253`); `test_spec_facts.py` **9/9**; `slime-cli --bin slime fix` **4/4**; `fix_cli` **4/4**; `l06_providers_proof` **4/4**; `l12_edition_migration` **11/11**; `r06_http_imports` **16/16**; `clippy -p slime-cli --no-deps --all-targets -- -D warnings` **0w/0e**; `check_docs_codeblocks.sh` **99/99**.
+  - Real `packages/web` temp-copy upgrade: `applied: 23, skipped: 0`, exact raw strings (`out.push_str(r"}}}")`, `out.push_str(r"}}")`, `out.push_str(r"}}}}")`), `edition = "0.5"` check **PASS**, post-bump re-run strictly idempotent (`changed: false, edition_edits: 0`).
 
 Every `[package]` manifest under `packages/` and `apps/` (excluding nested `tests/` fixtures) with effective edition `0.4` (including omitted and `"2026"`) was tested in two passes inside temporary copies:
 
@@ -151,10 +153,10 @@ Every `[package]` manifest under `packages/` and `apps/` (excluding nested `test
 
 - **PR #186 pending merge:** `docs/spec/reference/08..11.md` sit under `reference/` rather than top-level `docs/spec/*.md` so we do not collide with PR #186's `conformance/{SPEC_RULES.md,TABLE.md,table.toml}`. Promote after PR #186 merges (also clears the pre-existing 22 missing headings in `conformance/` at `8a1a7627`).
 - **Edition migration boundaries (disclosed in `10-editions-and-compat.md`):**
-  - `slime fix --edition 0.5` rewrites `.slime` files but does not automatically bump `slime.toml`'s `edition = "0.5"` line (operators review `--plan`, verify tests/recordings, then bump).
+  - `slime fix --edition 0.5` rewrites `.slime` files but does not automatically bump `slime.toml`'s `edition = "0.5"` line (operators review `--plan`, verify tests/recordings, bump `slime.toml`, then re-run `slime fix --edition 0.5` to confirm idempotency).
   - `rewrite_console_uses` walks `ItemKind::Fn` and `ItemKind::Impl` items only (`pub fn` inside inline `mod { ... }` or `@when(...)` is not auto-rewritten).
   - `collect_slime_dir` walks `src/` when `src/` exists, omitting standalone `tests/*.slime` outside `src/` unless invoked directly.
-  - `0.4` literal `{{`/`}}` strings (e.g., `packages/web/slime.toml`) are warned and left untouched for idempotency because doubling them breaks idempotency; reviewers must confirm runtime tests/recordings before bumping `slime.toml`.
+  - Escape-free `0.4` strings containing consecutive braces (`{{`/`}}`/`{{{`/`}}}}`, including `packages/web/src/openapi.slime`) are rewritten to raw strings (`r"..."`) preserving exact runtime output; `0.4` strings combining consecutive braces with backslash escapes are refused atomically (and re-running `--edition 0.5` before bumping `slime.toml` on a file already containing `\"` + escaped `{{` produces the same refusal until `slime.toml` is bumped).
 - **Pre-existing lexer/checker findings (disclosed honestly):**
   - `crates/slime-syntax/src/lexer.rs:622-625` (`scan_string`) decodes `\u{7b}` directly into `{` before Edition `0.5` interpolation parsing, so compiling `"\u{7b}"` under `edition = "0.5"` fails with an unterminated format string error (while `slime fix --edition 0.4` scans raw escapes and avoids misreporting it as interpolation).
   - `crates/slime-check/src/effects/inference.rs:211-235` (`infer_private_uses`) omits `BuiltinSym::FnPrint | FnPrintln | FnDbg`; `slime fix` reuses `slime_check::console_reaching_fns` instead of modifying `0.4` capability inference semantics.
