@@ -287,10 +287,17 @@ pub fn compile_native_with_link_mode(
     fs::write(&ll_path, staged_ir.as_bytes())
         .map_err(|e| CodegenError::new(format!("failed to write {}: {}", ll_path.display(), e)))?;
 
-    let windows_target = is_windows_triple(&options.native_triple);
-    let windows_msvc = windows_target && options.native_triple.contains("msvc");
+    let triple = options.native_triple.as_str();
+    let is_win = is_windows_triple(triple);
+    // An implicit native build inherits both host OS and host ABI. Use the
+    // same decision for header staging, include flags, debug info and TLS.
+    let is_msvc = is_win && if triple.is_empty() {
+        cfg!(target_env = "msvc")
+    } else {
+        triple.contains("msvc")
+    };
     let mut compat_include: Option<PathBuf> = None;
-    if windows_msvc {
+    if is_msvc {
         let compat_dir = tmp.join("win32-compat");
         fs::create_dir_all(compat_dir.join("sys"))
             .and_then(|_| fs::create_dir_all(compat_dir.join("netinet")))
@@ -312,7 +319,7 @@ pub fn compile_native_with_link_mode(
         compat_include = Some(compat_dir);
     }
     let mut shim = String::new();
-    if windows_target {
+    if is_win {
         // Windows C runtime stdio defaults to text mode and rewrites newlines.
         // Set the standard streams to binary before any generated or harness
         // code runs so native output stays byte-identical to VM/JIT/Wasm.
@@ -546,7 +553,6 @@ pub fn compile_native_with_link_mode(
             stage_c("slime_cap_tls.c", &gunzip_bytes(blobs::SLIME_CAP_TLS_C_GZ))?;
         }
     }
-    let triple = options.native_triple.as_str();
     let is_cross = is_cross_triple(triple);
     let is_apple = triple.contains("apple") || (triple.is_empty() && cfg!(target_os = "macos"));
     if uses_cap_desktop {
@@ -612,8 +618,6 @@ pub fn compile_native_with_link_mode(
             cap_cflags.push("-DSLIME_HAS_MACOS_MENU".to_owned());
         }
     }
-    let is_win = is_windows_triple(triple);
-    let is_msvc = is_win && triple.contains("msvc");
     if is_win {
         if is_msvc {
             cap_cflags.push("-D_CRT_SECURE_NO_WARNINGS".to_owned());
