@@ -20,8 +20,11 @@ pub fn build_clap_host(root: &Path, src: &Path, dir: &Path) -> PathBuf {
         }
     }
     cc.arg(src);
+    if !cfg!(all(windows, target_env = "msvc")) {
+        cc.arg("-pthread");
+    }
     if !cfg!(windows) {
-        cc.args(["-pthread", "-ldl", "-lm"]);
+        cc.args(["-ldl", "-lm"]);
     }
     let result = cc.arg("-o").arg(&host).output().expect("compile CLAP host");
     assert!(

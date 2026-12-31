@@ -31,8 +31,11 @@ pub fn build_standalone(
     for unit in ["f32", "f64", "bf", "fma", "fmod", "half"] {
         cc.arg(cr.join(format!("slime_math_{unit}.c")));
     }
+    if !cfg!(all(windows, target_env = "msvc")) {
+        cc.arg("-pthread");
+    }
     if !cfg!(windows) {
-        cc.args(["-pthread", "-lm"]);
+        cc.arg("-lm");
     }
     let result = cc
         .arg("-o")
