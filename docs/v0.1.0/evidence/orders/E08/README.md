@@ -297,3 +297,12 @@ All under `docs/v0.1.0/evidence/orders/E08/results/`:
 (+ `.sha256`), `bench_progress.txt`, `cell_medians.csv`, `summary.md`,
 `summary.json`, `score_stdout.txt`, `extra_analysis.md`,
 `extra_analysis.json`, `host_load.txt`.
+
+## Wave 1C Addendum (Portable CPU-Only E08 Harness)
+
+Added `experiments/v010/e08/harness_cpu.c` (pure C11 + POSIX pthreads, zero Foundation/Metal dependency) and updated `experiments/v010/e08/build.sh` and `experiments/v010/e08/run_experiment.sh` to auto-detect GCC/Clang vectorization flags, build the portable CPU-only harness on non-macOS hosts (or `E08_CPU_ONLY=1`), and preserve the macOS Metal harness intact on Darwin.
+
+Verified (Homebrew Clang 23.1.8):
+- Portable CPU-only (`E08_CPU_ONLY=1`): `verify cells_checked=900 mismatches=0 kernels=30 sizes=10`; mutant detected (`MISMATCH backend=simd kernel=0(add) size=64 index=0`, non-zero exit).
+- macOS Metal (`./build.sh`): `verify cells_checked=16 mismatches=0 kernels=2 sizes=2` (`E08_METAL_OK`).
+- Still open: second physical GPU host (discrete/non-Apple) and Linux execution of `run_experiment.sh`.

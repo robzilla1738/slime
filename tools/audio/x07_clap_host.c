@@ -24,6 +24,7 @@
 #include "x07_clap_loader.h"
 
 #include "x07_host_metrics.h"
+#include "x07_rt_thread.h"
 
 static const double TWO_PI = 6.283185307179586;
 
@@ -571,6 +572,7 @@ int main(int argc, char **argv) {
     }
 
     wait_for_workers(&wctx.running, cpu_burn + 1u);
+    const char *rt_mode = slime_promote_audio_rt_thread(frames, 48000.0);
     const uint64_t period_ns = (uint64_t)llround((double)frames * 1000000000.0 / 48000.0);
     int64_t a0 = alloc_bytes_in_use();
     uint32_t nan_inf = 0u;
@@ -643,8 +645,8 @@ int main(int argc, char **argv) {
         printf("[clap:effect] id=%s lpRatio4k=%.4f hotswap=%s blockInv=PASS srSweep=PASS presetFile=PASS\n",
                plugin_id, last_lp_ratio, swap_verified ? "PASS" : "FAIL");
     }
-    printf("[clap:%s] blocks=%u frames=%u period=%.3fus cpuBurn=%u p50=%.3fus p95=%.3fus p99=%.3fus p99.99=%.3fus max=%.3fus underruns=%u allocDelta=%lld nanInf=%u peak=%.4f paramReads=%llu badReads=%llu renderIters=%llu\n",
-           kind, blocks, frames, (double)period_ns / 1000.0, cpu_burn,
+    printf("[clap:%s] blocks=%u frames=%u period=%.3fus cpuBurn=%u rt=%s p50=%.3fus p95=%.3fus p99=%.3fus p99.99=%.3fus max=%.3fus underruns=%u allocDelta=%lld nanInf=%u peak=%.4f paramReads=%llu badReads=%llu renderIters=%llu\n",
+           kind, blocks, frames, (double)period_ns / 1000.0, cpu_burn, rt_mode,
            p50, p95, p99, p9999, mx, underruns, (long long)alloc_delta, nan_inf, peak,
            (unsigned long long)reads, (unsigned long long)bad_reads, (unsigned long long)riters);
 

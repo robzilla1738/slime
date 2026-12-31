@@ -102,3 +102,16 @@ Round 2 verification results:
 - `slime-gpu` emits `SLMDEVR1` from Rust API calls; automatic CLI recording of arbitrary `@gpu` programs directly into `SLMDEVR1` files and automatic `apps/dispatch/compute/verify.mjs` integration remain follow-on work (`X06` / `X09` / `F03`).
 - `cancelled_submission_replay_and_leaked_output_rejection` exercises `GpuExecutionSession::cancel_submission` against an in-flight async mock driver so cancellation happens deterministically before retirement; hardware cancellation timing on a real long-running GPU queue remains unmeasured.
 - Full workspace CI (`tools/ci.sh`) and Linux/Windows hosted CI runs were not executed in this focused submission.
+
+## Wave 1C Addendum (`NativeGpuDriver::submit_copy`)
+
+Implemented `submit_copy` in `crates/slime-gpu/src/native_rt.rs` and added the `COPY` blit command in `runtime/slime-rt-gpu/slime_gpu_metal.m`, `runtime/slime-rt-gpu/slime_gpu_vulkan.c`, and `runtime/slime-rt-gpu/slime_gpu_d3d12.c`. Validates `u64` offset+len overflow, overlapping same-buffer ranges, queue indices, and buffer bounds fail-closed; uses `MTLBlitCommandEncoder` + `MTLEvent` fences + GPU timestamps on Metal.
+
+Verified (Apple M5 Max, Homebrew Clang 23.1.8, branch `v0.1.0/feat/w1c-gpu-vulkan-rt-audio-e01-e08`, base `9d753c4b`):
+```sh
+cargo test --locked --offline -p slime-gpu --test w1c_native_rt_and_gpu --test g07_copy_telemetry --test t05_device_replay
+```
+- `w1c_native_rt_and_gpu`: `3 passed; 0 failed` (live Metal sync/async `copy_buffer`, `bytes_device_copied=128/192`, GPU timestamps present, overflow/overlap/queue/OOB rejected).
+- `g07_copy_telemetry`: `1 passed; 0 failed`.
+- `t05_device_replay`: `6 passed; 0 failed`.
+- Still open: automatic CLI `@gpu` `SLMDEVR1` capture plumbing (Wave 1B) and Vulkan/D3D12 live hardware `COPY` execution (no Vulkan headers on macOS host; Windows D3D12 hardware unavailable).

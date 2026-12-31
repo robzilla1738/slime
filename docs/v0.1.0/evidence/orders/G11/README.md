@@ -204,3 +204,16 @@ git diff --check
 - Windows x86-64 and Linux ARM64 native audio runs were not executed.
 - The raised-bar host campaign ("a synth and an effect in three hosts under full CPU load" and "no missed buffer at 64 samples in a sustained run") is deferred to `X07` per `docs/v0.1.0/work/G11.md`.
 - One early macOS CLAP 1,000,000-block run under concurrent workspace builds observed 1 OS preemption spike (`max=3,344 us`, `underruns=1`, `p99.99=44.000 us`); real-time thread scheduling (`THREAD_TIME_CONSTRAINT_POLICY` / `SCHED_FIFO`) and physical audio hardware belong to the open audio-interface run.
+
+## Wave 1C Addendum (OS Real-Time Audio Thread Scheduling)
+
+Wired best-effort OS real-time thread promotion (`THREAD_TIME_CONSTRAINT_POLICY` via Mach `thread_policy_set` with `QOS_CLASS_USER_INTERACTIVE` fallback on macOS, `SCHED_FIFO` via `pthread_setschedparam` on Linux, dynamic `avrt.dll` `AvSetMmThreadCharacteristicsW(L"Pro Audio")` on Windows, honest `"default"` fallback when unprivileged) into:
+- `tools/audio/x07_rt_thread.h` (included by `tools/audio/x07_standalone_host.c` and `tools/audio/x07_clap_host.c`)
+- `apps/slime_studio/clap/clap_host_verify.c`
+- `apps/slime_studio/macos/SlimeStudioHost.swift`
+
+Verified (zero `runtime/` ratchet impact):
+- `clang -std=c11 -O2 -Wall -Wextra -Werror -I runtime/slime-rt-clap/include -c apps/slime_studio/clap/clap_host_verify.c`: `AUDIO_RT_COMPILE_OK`.
+- `tools/audio/x07_rt_thread.h` C11 compile check: `AUDIO_RT_COMPILE_OK`.
+- `swiftc -parse-as-library -typecheck` of `promoteAudioRtThread`: `SWIFT_RT_OK`.
+- Still open: physical audio-interface million-block DAC/ADC run, `clap-validator`, Windows/Linux ARM64 audio runs, and `X07` 3-host full-load campaign.
