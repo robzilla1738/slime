@@ -1,27 +1,147 @@
 {
+  "B05": {
+    "commit": "691b6b6487486798da125c283bec3eaa6cfa1432",
+    "note": "PR #532 gated CLAP/CLI-host -lm, unified sweep shipped_total_bytes, and added PR size-diff workflow. Quiet-host size/perf CI remains open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/532",
+    "state": "Implemented"
+  },
+  "C01": {
+    "commit": "34d16bcedaac241e8f2e0485dca93a718d21a8b2",
+    "note": "Whole-runtime line target and slime_safe_core LLVM wiring remain incomplete.",
+    "proof": "https://github.com/robzilla1738/slime/blob/34d16bcedaac241e8f2e0485dca93a718d21a8b2/docs/v0.1.0/evidence/orders/C01/README.md",
+    "state": "Missing functionality"
+  },
+  "C05": {
+    "commit": "78d5e6c71a42072119d9fd29facd893ff29dff00",
+    "note": "PR #505 wired slime verify-contracts CLI and removed assert(false) fallback. Windows 9,000 ms proof budget remains open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/505",
+    "state": "Implemented"
+  },
+  "C06": {
+    "commit": "1d71195e0e7ce3f2b61d1886d56bc398b8c9e9fb",
+    "note": "Implemented on integration with focused evidence. Cross-OS and release qualification checks remain open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/1d71195e0e7ce3f2b61d1886d56bc398b8c9e9fb/docs/v0.1.0/evidence/orders/C06/README.md",
+    "state": "Implemented"
+  },
+  "D05": {
+    "commit": "6e054402ab16a194d2f8330ee934585d2f45b4e8",
+    "note": "PR #496 wipes secret enum buffers, task-failure Ref allocs, and retain_mut tails. Cross-OS and sanitizer qualification remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/496",
+    "state": "Implemented"
+  },
+  "D06": {
+    "commit": "d9148b8475d765fd03a02444da18e8eeb61f4a13",
+    "note": "MAX_SOLVER_FEATURES=12 cliff and linked_bytes: None in size attribution (actively fixing).",
+    "proof": "https://github.com/robzilla1738/slime/blob/d9148b8475d765fd03a02444da18e8eeb61f4a13/docs/v0.1.0/evidence/orders/D06/README.md",
+    "state": "Missing functionality"
+  },
   "D09": {
-    "note": "Check compressed codec support",
-    "state": "Scope check pending"
+    "commit": "b7361218a862d5534d784bb53880553224a07f49",
+    "note": "PR #527 wired media.gpu, animated lossless WebP ANMF, OpenType glyf/GSUB/GPOS, and SVG gradients/text; lossy VP8, MP3 Layer III, AV1/AVIF, Opus SILK/CELT, and H.264/HEVC/VP9 remain missing.",
+    "proof": "https://github.com/robzilla1738/slime/blob/b7361218a862d5534d784bb53880553224a07f49/docs/v0.1.0/evidence/orders/D09/README.md",
+    "state": "Missing functionality"
+  },
+  "E01": {
+    "commit": "d505195796111df2e867f48f3758208c0d378b09",
+    "note": "Remaining effect/capability surface gaps and cross-engine enforcement checks remain open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/d505195796111df2e867f48f3758208c0d378b09/docs/v0.1.0/evidence/orders/E01/README.md",
+    "state": "Missing functionality"
+  },
+  "E08": {
+    "commit": "4128efecd5dd078f8b7e94f0b41ad1194f5a6bb8",
+    "note": "Remaining GPU effect/resource lowering and cross-backend parity gaps remain open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/4128efecd5dd078f8b7e94f0b41ad1194f5a6bb8/docs/v0.1.0/evidence/orders/E08/README.md",
+    "state": "Missing functionality"
+  },
+  "G01": {
+    "commit": "8bded56425b5faafae3864fc39e738fbb72c4d69",
+    "note": "40/56 std GPU modules unswept and check_gpu_for_target unwired on integration (fix PR #539 in review).",
+    "proof": "https://github.com/robzilla1738/slime/blob/8bded56425b5faafae3864fc39e738fbb72c4d69/docs/v0.1.0/evidence/orders/G01/README.md",
+    "state": "Missing functionality"
+  },
+  "G04": {
+    "commit": "9f96cf48d9aa7220e32edd96b735533e02d66ee3",
+    "note": "Implemented on integration with focused evidence. Multi-vendor GPU hardware and perf checks remain open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/9f96cf48d9aa7220e32edd96b735533e02d66ee3/docs/v0.1.0/evidence/orders/G04/README.md",
+    "state": "Implemented"
+  },
+  "G06": {
+    "commit": "afc7a3a4c8963ed6602d609bd608e51e4945e6f4",
+    "note": "PR #529 completed PTX 14/14; D3D12 compute submission and Vulkan storage_textures remain missing.",
+    "proof": "https://github.com/robzilla1738/slime/blob/afc7a3a4c8963ed6602d609bd608e51e4945e6f4/docs/v0.1.0/evidence/orders/G06/README.md",
+    "state": "Missing functionality"
   },
   "G07": {
-    "note": "Check graph construction from ordinary calls",
-    "state": "Scope check pending"
+    "commit": "60b55323d5afdb85c833781dac075df5acc76605",
+    "note": "PR #516 added real transfer/live telemetry, aligned scratch totals, and ordinary-call graph capture. Discrete GPU and perf checks remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/516",
+    "state": "Implemented"
   },
   "G08": {
-    "commit": "e4be547d2c7c0eb103a01deb22b0e514a6836a99",
-    "note": "Placement checkpoint only. Real dispatch, adaptation and measurement remain open.",
-    "proof": "https://github.com/robzilla1738/slime/blob/e4be547d2c7c0eb103a01deb22b0e514a6836a99/docs/v0.1.0/evidence/orders/G08/README.md",
-    "state": "Paused"
+    "commit": "c85ea571f42bdfdf396458c80824f82406905ff7",
+    "note": "PR #495 implemented cheapest execution plan selection across backends. Multi-vendor hardware and quiet-host measurements remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/495",
+    "state": "Implemented"
   },
   "G09": {
     "commit": "4d474e6c62b216c8ee03993e16ab0e7d0d656836",
-    "note": "12 focused checks including dynamic shapes and capacity, stale completion and real Metal dispatch. Physical failure tests remain open.",
+    "note": "12 focused checks incl. dynamic shapes/capacity, stale completion, and real Metal dispatch. Physical GPU failure tests remain open.",
     "proof": "https://github.com/robzilla1738/slime/blob/4d474e6c62b216c8ee03993e16ab0e7d0d656836/docs/v0.1.0/evidence/orders/G09/README.md",
     "state": "Implemented"
   },
+  "G10": {
+    "commit": "55d79f751246389575e1940777abd632bb297abe",
+    "note": "Surface Gpu.readback/map_read API and --help golden entry missing (actively fixing).",
+    "proof": "https://github.com/robzilla1738/slime/blob/55d79f751246389575e1940777abd632bb297abe/docs/v0.1.0/evidence/orders/G10/README.md",
+    "state": "Missing functionality"
+  },
+  "G11": {
+    "commit": "9c12ca0a00b3e5be698448ebbd1ee3e73b4e8b7e",
+    "note": "Remaining GPU scheduling/profiling features and cross-vendor backend paths remain incomplete.",
+    "proof": "https://github.com/robzilla1738/slime/blob/9c12ca0a00b3e5be698448ebbd1ee3e73b4e8b7e/docs/v0.1.0/evidence/orders/G11/README.md",
+    "state": "Missing functionality"
+  },
+  "G12": {
+    "commit": "5dd7d78a517a2cd2c2249dbee1557862064b8467",
+    "note": "PR #535 shipped packages/tensor + M5 Max Metal/MPS; slime-gpu tensor op provider for compiled Slime binaries remains missing.",
+    "proof": "https://github.com/robzilla1738/slime/blob/5dd7d78a517a2cd2c2249dbee1557862064b8467/docs/v0.1.0/evidence/orders/G12/README.md",
+    "state": "Missing functionality"
+  },
+  "K01": {
+    "commit": "08e436e29d82d509b2862d8ffd63277f003c95aa",
+    "note": "PR #498 implemented slime-bind-registers SVD codegen and untrusted @no_alloc HAL. Physical boards/sensors/radios remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/498",
+    "state": "Implemented"
+  },
+  "K02": {
+    "commit": "696f5c69ae33e87ddd4ed5936648520a1b60c748",
+    "note": "PR #499 implemented static bounds and WCET proofs (16 E_BOUND_* codes registered in PR #515). Target hardware measurements remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/499",
+    "state": "Implemented"
+  },
+  "K03": {
+    "commit": "d86e39fd39ef3acd1903789cca8977a80153209d",
+    "note": "PR #506 implemented kernel_core, Linux module interface, and bootable RV32 virt OS. Physical hardware checks remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/506",
+    "state": "Implemented"
+  },
+  "L12": {
+    "commit": "0c4fbff79df5043d06fb3bb64e91ba04af1d0c0b",
+    "note": "PR #513 fixed slime fix edition bump/tests/inline-mod/escaped braces, lexer \\u{7b}, and promoted spec 08..11. Cross-OS CI remains open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/513",
+    "state": "Implemented"
+  },
+  "M01": {
+    "commit": "483a5ecd7f5c0cc5f3557897297894f446dc665d",
+    "note": "PR #524 wired live GPU startup exactness probe and GPUM replay provenance. Non-Apple GPUs and Linux/Windows runs remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/524",
+    "state": "Implemented"
+  },
   "M02": {
-    "note": "Check public gradients for structured inputs",
-    "state": "Scope check pending"
+    "commit": "db88cd26b4b107d29ec9b0404ba1cdc4825c4123",
+    "note": "PR #503 added grad over struct, generic struct, array-of-struct, and mixed tuple inputs. LP02 checkpoint cost (3.044x vs 3x) remains open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/503",
+    "state": "Implemented"
   },
   "P03": {
     "commit": "6129c3f7e1e921112be89a8d1b595fa6b8590e65",
@@ -30,8 +150,10 @@
     "state": "Implemented"
   },
   "P05": {
-    "note": "Check automatic Rust crate bindings",
-    "state": "Scope check pending"
+    "commit": "bcff828c65f8f62902f3c698b341cb79eb949fea",
+    "note": "Automatic Rust crate bindings implemented on integration with focused evidence. Cross-OS qualification remains open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/bcff828c65f8f62902f3c698b341cb79eb949fea/docs/v0.1.0/evidence/orders/P05/README.md",
+    "state": "Implemented"
   },
   "P06": {
     "commit": "a98b9d1697746c74320df3258455e749603d7562",
@@ -39,9 +161,21 @@
     "proof": "https://github.com/robzilla1738/slime/blob/a98b9d1697746c74320df3258455e749603d7562/docs/v0.1.0/evidence/orders/P06/README.md",
     "state": "Implemented"
   },
+  "P07": {
+    "commit": "960fc51ff988156999425d6ed1245046153a2ec6",
+    "note": "PR #519 fixed Kotlin Callback/AsyncCompletion returns with wait-free close gate and sandbox stat/access deny. Android SDK and cross-OS checks remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/519",
+    "state": "Implemented"
+  },
+  "P08": {
+    "commit": "11ae3ef9987d4e8a7c339c9c28016a5d81ee49c2",
+    "note": "slime.graph.json multi-node execution and shared warm cache missing (actively fixing).",
+    "proof": "https://github.com/robzilla1738/slime/blob/11ae3ef9987d4e8a7c339c9c28016a5d81ee49c2/docs/v0.1.0/evidence/orders/P08/README.md",
+    "state": "Missing functionality"
+  },
   "P09": {
     "commit": "fa90153a9939333aab23a723b72c72ec2a2b1f6d",
-    "note": "Emulator proof plus two independent reviews. Companion 32-bit slice layout repair c6235cbd is required. Physical hardware remains open.",
+    "note": "Emulator proof plus two independent reviews; companion 32-bit slice repair c6235cbd (PR #490) merged. Physical hardware remains open.",
     "proof": "https://github.com/robzilla1738/slime/blob/fa90153a9939333aab23a723b72c72ec2a2b1f6d/docs/v0.1.0/evidence/orders/P09/README.md",
     "state": "Implemented"
   },
@@ -51,38 +185,238 @@
     "proof": "https://github.com/robzilla1738/slime/blob/e31bdb24a10c182d8ea2616ba1ae37399182e1c9/docs/v0.1.0/evidence/orders/P10/README.md",
     "state": "Implemented"
   },
-  "Q07": {
-    "commit": "e0ff245041860524a6ca8317f7190471fb8db4ae",
-    "note": "2,015 inherited records. Candidate binding, validation and tests remain open.",
-    "proof": "https://github.com/robzilla1738/slime/commit/e0ff245041860524a6ca8317f7190471fb8db4ae",
-    "state": "Paused"
+  "Q02": {
+    "commit": "56b138298b6c16a7f6033c21e956907b020e5ef7",
+    "note": "PR #514 added cross-engine matrix/campaign and fixed JIT Drop reverification. Linux/Windows and full campaign runs remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/514",
+    "state": "Implemented"
+  },
+  "Q06": {
+    "commit": "8d710e0272615d2af04fb4f379ada3e6b6d61a64",
+    "note": "PR #511 delivered 55 starter packages with offline audit and 46/46 test suites. Cross-OS and campaign checks remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/511",
+    "state": "Implemented"
+  },
+  "R02": {
+    "commit": "fb965ddf275394060c5ef2b8f359743ae4251647",
+    "note": "Implemented on integration with focused evidence. Cross-OS and release qualification checks remain open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/fb965ddf275394060c5ef2b8f359743ae4251647/docs/v0.1.0/evidence/orders/R02/README.md",
+    "state": "Implemented"
+  },
+  "R12": {
+    "commit": "3734ddc5e0b95d7c9c9744a7406085740722822f",
+    "note": "Implemented on integration with focused evidence. Cross-OS and release qualification checks remain open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/3734ddc5e0b95d7c9c9744a7406085740722822f/docs/v0.1.0/evidence/orders/R12/README.md",
+    "state": "Implemented"
+  },
+  "R18": {
+    "commit": "544ba2d3a525c3bad1cdb6a6dd3da9385999c594",
+    "note": "Strict CI/perf guards implemented on integration. Quiet-host paired cold-start check remains open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/544ba2d3a525c3bad1cdb6a6dd3da9385999c594/docs/v0.1.0/evidence/orders/R18/README.md",
+    "state": "Implemented"
+  },
+  "R19": {
+    "commit": "2fa62aa06dda11ecf1982b2c42123c865a97bf7f",
+    "note": "9-run cross-OS freeze bar and release gate stabilization remain incomplete.",
+    "proof": "https://github.com/robzilla1738/slime/blob/2fa62aa06dda11ecf1982b2c42123c865a97bf7f/docs/v0.1.0/evidence/orders/R19/README.md",
+    "state": "Missing functionality"
   },
   "S04": {
-    "note": "Check growable task frames in native and JIT paths",
-    "state": "Scope check pending"
+    "commit": "1f39782c2a4f241844e49e314419b626fc8feaaa",
+    "note": "PR #531 implemented compact heap-frame stackless coroutines for native tasks. Cross-OS and perf qualification remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/531",
+    "state": "Implemented"
+  },
+  "S05": {
+    "commit": "082d246f013618a7fe72757af88ea7fadfeb6a05",
+    "note": "PR #528 added zero-unsafe RFC 9204 QPACK, RFC 9000/9001/9002 QUIC v1, and RFC 9114 HTTP/3 in slime-net. 1-RTT AEAD/DNS/perf remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/528",
+    "state": "Implemented"
+  },
+  "S06": {
+    "commit": "407601c0d0a9d1c5040c0bc3749326e4166eb14a",
+    "note": "PR #520 added non-empty HTTP error bodies, Net.wait Shop concurrency, and reactor fast-poll. Linux epoll fast-poll and perf remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/520",
+    "state": "Implemented"
   },
   "S07": {
-    "note": "Check source-level channel and task-scope composition",
-    "state": "Scope check pending"
+    "commit": "61037ccbc9cc38c0a87fc289028833588e2c1aca",
+    "note": "PR #523 added source-level TaskScope inspection and wasm32 ChanSelectWait parking. Cross-OS qualification remains open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/523",
+    "state": "Implemented"
+  },
+  "T02": {
+    "commit": "e5819dd9fa5a408363b2bd719d3cad5ac0b910eb",
+    "note": "Default-on recording for effectful programs remains missing.",
+    "proof": "https://github.com/robzilla1738/slime/blob/e5819dd9fa5a408363b2bd719d3cad5ac0b910eb/docs/v0.1.0/evidence/orders/T02/README.md",
+    "state": "Missing functionality"
+  },
+  "T05": {
+    "commit": "4f53d7fa530bb4370cc6019ffc4c313c5e7d0684",
+    "note": "PR #534 implemented SLMDEVR1 accelerated work replay and Metal 4 checks. External discrete GPU timing hardware remains open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/534",
+    "state": "Implemented"
+  },
+  "T07": {
+    "commit": "7be28cb731f647bafe10c93729dc8e4c0f4fe185",
+    "note": "PR #518 wired live DAP into slime_editor and upgraded 100-program visibility suite. Cross-OS GUI editor checks remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/518",
+    "state": "Implemented"
+  },
+  "T09": {
+    "commit": "79632376eddd84d759c1ede64cafe3cfe28ff383",
+    "note": "PR #502 built agent/new-user protocol, 100-task corpus, first-use kits, and repair loop. External human trials remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/502",
+    "state": "Implemented"
+  },
+  "V02": {
+    "commit": "15261d13a82ee9fe1e3c8f9699bc6a73ea3c9e74",
+    "note": "PR #530 added independent private_layout B03 validation and fixed bounds_hoist TrapOrder rollbacks. A33, Linux, and AArch64 drift remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/530",
+    "state": "Implemented"
+  },
+  "V03": {
+    "commit": "c1cb8065f47d2b36141e6c29d9681f9aee2690b3",
+    "note": "Remaining vectorization/SIMD lowering and cross-engine parity gaps remain open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/c1cb8065f47d2b36141e6c29d9681f9aee2690b3/docs/v0.1.0/evidence/orders/V03/README.md",
+    "state": "Missing functionality"
+  },
+  "V04": {
+    "commit": "9b43a3bb5664a1330d35f8e299b05e862bea5ad2",
+    "note": "Remaining AArch64/x86-64/Wasm vector proof and optimization gaps remain open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/9b43a3bb5664a1330d35f8e299b05e862bea5ad2/docs/v0.1.0/evidence/orders/V04/README.md",
+    "state": "Missing functionality"
+  },
+  "W01": {
+    "commit": "902cf2dc310a959e94d9c600367b8f27600aba03",
+    "note": "PR #509 wired native SLMMCRR1 multicore recording in LLVM and CLI. Cross-OS and quiet-host perf remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/509",
+    "state": "Implemented"
+  },
+  "W03": {
+    "commit": "71ad5b0b02ee143b4bd120962083019019eb1107",
+    "note": "PR #508 shipped slime-forks and std/forks.slime; MTLMathModeSafe opt-in and forks surface syntax remain missing.",
+    "proof": "https://github.com/robzilla1738/slime/blob/71ad5b0b02ee143b4bd120962083019019eb1107/docs/v0.1.0/evidence/orders/W03/README.md",
+    "state": "Missing functionality"
+  },
+  "X02": {
+    "commit": "f6cee2b0eb012fad57d5b505239cc40f5e79eafe",
+    "note": "PR #517 implemented extended grapheme cluster editing and navigation in TextBoxState. IME and cross-OS UI checks remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/517",
+    "state": "Implemented"
+  },
+  "X03": {
+    "commit": "818236383adcfbbc681ed90fdbf03fe71912f3b6",
+    "note": "PR #522 fixed Windows StateId lookup, installer env/collision guards, and --release --debug trap paths. Signing/Linux/Windows install checks remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/522",
+    "state": "Implemented"
+  },
+  "X04": {
+    "commit": "ced0a325a4ecdf54339d9a7d950cb294deddfe50",
+    "note": "PR #525 wired slime run --device, 5 Android JNI bindings, and self-contained iOS sim build. Android SDK and physical devices remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/525",
+    "state": "Implemented"
   },
   "X05": {
     "commit": "722391af7e417e3e586b758de127a7f2a9599934",
-    "note": "Nine checks, five GPU references and 260 replay ticks after correcting winding per connected shell. Midrange device proof remains open.",
+    "note": "Nine checks, five GPU references, and 260 replay ticks after winding repair. Midrange device proof remains open.",
     "proof": "https://github.com/robzilla1738/slime/blob/722391af7e417e3e586b758de127a7f2a9599934/docs/v0.1.0/evidence/orders/X05/README.md",
     "state": "Implemented"
   },
+  "X07": {
+    "commit": "9fe1f343d48116e7233199e5f424d44b2cfa7c1f",
+    "note": "Remaining cross-platform app/packaging/media functionality remains open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/9fe1f343d48116e7233199e5f424d44b2cfa7c1f/docs/v0.1.0/evidence/orders/X07/README.md",
+    "state": "Missing functionality"
+  },
+  "X08": {
+    "commit": "5052f0d3f71094886c39381eda86268145a0f334",
+    "note": "PR #497 delivered end-to-end Slime Shop product. Clean installs, people, and perf checks remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/497",
+    "state": "Implemented"
+  },
+  "X10": {
+    "commit": "997dc956b7ee14178dd725f4ecd7560ebdb3fd5e",
+    "note": "Implemented on integration with focused evidence. External, cross-OS, and perf checks remain open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/997dc956b7ee14178dd725f4ecd7560ebdb3fd5e/docs/v0.1.0/evidence/orders/X10/README.md",
+    "state": "Implemented"
+  },
+  "Y01": {
+    "commit": "0828ffbb728adbe9e157feacd3c41cc25019cb52",
+    "note": "Implemented on integration with focused evidence. External, cross-OS, and people checks remain open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/0828ffbb728adbe9e157feacd3c41cc25019cb52/docs/v0.1.0/evidence/orders/Y01/README.md",
+    "state": "Implemented"
+  },
+  "Y02": {
+    "commit": "c767e7f830a9b52b23edaf017ace873c3deedab6",
+    "note": "Implemented on integration with focused evidence. External, cross-OS, and people checks remain open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/c767e7f830a9b52b23edaf017ace873c3deedab6/docs/v0.1.0/evidence/orders/Y02/README.md",
+    "state": "Implemented"
+  },
   "Y03": {
-    "commit": "070a28a9afc14da74cf5ae747357e0e5c5a30cee",
-    "note": "Slime model, browser and SwiftUI hosts. See the evidence for open functionality and hardware.",
-    "proof": "https://github.com/robzilla1738/slime/blob/070a28a9afc14da74cf5ae747357e0e5c5a30cee/docs/v0.1.0/evidence/orders/Y03/README.md",
-    "state": "Paused"
+    "commit": "7ac4d1a6af29066dc3fd927d5859e6e2bb9990b8",
+    "note": "PR #494 implemented shared Slime UI core, 7 apps, Apple and Android JNI hosts. 120 fps, a11y, and physical devices remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/494",
+    "state": "Implemented"
+  },
+  "Y05": {
+    "commit": "e12ffc89ea15635e7e9f981b77a78d8ad9487ad8",
+    "note": "PR #533 added native HTTP header trace correlation, relay auto-build, and native recording proof. Quiet-host <1% overhead remains open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/533",
+    "state": "Implemented"
+  },
+  "Y07": {
+    "commit": "9fe93e67d2a984adfeed72e14e660f29de2c2fe8",
+    "note": "PR #500 shipped game_sdk and 3 starter prototypes; 3D SDF/MSDF text and ray queries remain missing.",
+    "proof": "https://github.com/robzilla1738/slime/blob/9fe93e67d2a984adfeed72e14e660f29de2c2fe8/docs/v0.1.0/evidence/orders/Y07/README.md",
+    "state": "Missing functionality"
   },
   "Y08": {
-    "note": "Check piped child processes on Windows",
-    "state": "Scope check pending"
+    "commit": "fba6eb039d47f0927a0c4e96da5cbf6480d840f2",
+    "note": "Win32 child_run_piped and argv[0] support remain missing.",
+    "proof": "https://github.com/robzilla1738/slime/blob/fba6eb039d47f0927a0c4e96da5cbf6480d840f2/docs/v0.1.0/evidence/orders/Y08/README.md",
+    "state": "Missing functionality"
+  },
+  "Y09": {
+    "commit": "bfe09a4cbb14b94b7dca89a69b382515a03afc3c",
+    "note": "PR #507 delivered large-codebase refactors, LSP features, and editor plugins. 53.63 ms vs 50 ms busy-host, GUI IDEs, and cross-OS remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/507",
+    "state": "Implemented"
+  },
+  "Y10": {
+    "commit": "40993edaa803bb774666f0862a18cfa9a9bed1cb",
+    "note": "Top-level slime catalog CLI, deferred publish flags, and package_registry search remain missing (actively fixing).",
+    "proof": "https://github.com/robzilla1738/slime/blob/40993edaa803bb774666f0862a18cfa9a9bed1cb/docs/v0.1.0/evidence/orders/Y10/README.md",
+    "state": "Missing functionality"
   },
   "Z01": {
-    "note": "Check unedited translation and test parity",
-    "state": "Scope check pending"
+    "commit": "31bf481fcdfbc922747ffcd95c46da1979b7e00e",
+    "note": "Wave 4 reached 71.21%/68.37% M-clean (<90%) and 0/26 whole-package slime check (Wave 5 PR #540 in review).",
+    "proof": "https://github.com/robzilla1738/slime/blob/31bf481fcdfbc922747ffcd95c46da1979b7e00e/docs/v0.1.0/evidence/orders/Z01/README.md",
+    "state": "Missing functionality"
+  },
+  "Z02": {
+    "commit": "f0a2cbfcf00cbd67d758c7b678b6b995a7c9da64",
+    "note": "PR #501 added Blood/C/Go/TS readers; open-package translation remains below 85% target.",
+    "proof": "https://github.com/robzilla1738/slime/blob/f0a2cbfcf00cbd67d758c7b678b6b995a7c9da64/docs/v0.1.0/evidence/orders/Z02/README.md",
+    "state": "Missing functionality"
+  },
+  "Z03": {
+    "commit": "fd0e36d4f9e2bbd13a3142cd0eb1a85f9e4eb623",
+    "note": "PR #504 shipped self-hosted compiler under compiler/; full parity beyond 12k-line C backend remains missing.",
+    "proof": "https://github.com/robzilla1738/slime/blob/fd0e36d4f9e2bbd13a3142cd0eb1a85f9e4eb623/docs/v0.1.0/evidence/orders/Z03/README.md",
+    "state": "Missing functionality"
+  },
+  "Z04": {
+    "commit": "93ea0f3466e304a8999a434ada477c7b5bacc71b",
+    "note": "PR #521 shipped DDC verifier; slime build compiler/src/main.slime --target c fails E0611 (actively fixing).",
+    "proof": "https://github.com/robzilla1738/slime/blob/93ea0f3466e304a8999a434ada477c7b5bacc71b/docs/v0.1.0/evidence/orders/Z04/README.md",
+    "state": "Missing functionality"
+  },
+  "Z05": {
+    "commit": "cd7b8fdb15f8014bf36dba14d8e7116a4cdfefa4",
+    "note": "PR #510 migrated durable rust_order service piece by piece (hybrid, upgrade, rollback, runbook). Real-service access and quiet-host parity remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/510",
+    "state": "Implemented"
   }
 }

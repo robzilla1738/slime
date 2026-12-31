@@ -1,0 +1,302 @@
+//! End-to-end replayable training loops for a small image CNN classifier and
+//! a small causal BPE attention text model, hashed with SHA-256 over f32 weights.
+
+use super.error.{MlError, ml_err}
+use super.rng.MlRng
+use super.hash.sha256_f32_le
+use super.layers.{Conv2d, Linear, LayerNorm, Embedding, softmax_cross_entropy}
+use super.attention.MultiHeadAttention
+use super.optim.AdamWState
+
+@copy
+pub struct TrainConfig {
+    pub seed: u64,
+    pub steps: usize,
+    pub lr: f64,
+}
+
+@copy
+pub struct TrainReport {
+    pub initial_loss: f64,
+    pub final_loss: f64,
+    pub accuracy: f64,
+    pub weights_sha256: [u8; 32],
+    pub param_count: usize,
+}
+
+fn zero_vec(n: usize) -> Vec<f64> {
+    let mut v = Vec.with_capacity(n)
+    let mut i = 0usize
+    while i < n { v.push(0.0f64); i += 1usize }
+    v
+}
+
+/// Generates a deterministic 4-class 6x6 image sample:
+/// 0=vertical stripe, 1=horizontal stripe, 2=cross, 3=border.
+fn synthetic_image_6x6(cls: usize) -> Vec<f64> {
+    let mut img = Vec.with_capacity(36usize)
+    let mut y = 0usize
+    while y < 6usize {
+        let mut x = 0usize
+        while x < 6usize {
+            let v = match cls {
+                0usize => if x == 2usize || x == 3usize { 1.0f64 } else { -0.5f64 },
+                1usize => if y == 2usize || y == 3usize { 1.0f64 } else { -0.5f64 },
+                2usize => if x == 2usize || y == 2usize { 1.0f64 } else { -0.5f64 },
+                _ => if x == 0usize || x == 5usize || y == 0usize || y == 5usize { 1.0f64 } else { -0.5f64 },
+            }
+            img.push(v)
+            x += 1usize
+        }
+        y += 1usize
+    }
+    img
+}
+
+/// Trains a small Conv2d(1->4, 3x3) -> ReLU -> GlobalAvgPool -> Linear(4->4)
+/// classifier start-to-end with AdamW and returns deterministic SHA-256 hash.
+pub fn train_image_cnn(cfg: TrainConfig) -> Result<TrainReport, MlError> {
+    if cfg.steps == 0usize || !(cfg.lr > 0.0f64) {
+        return Err(ml_err(.InvalidConfig, cfg.steps, 1u32))
+    }
+    let mut rng = MlRng.seed(cfg.seed)
+    let mut conv = Conv2d.init(1usize, 4usize, 3usize, 3usize, mut rng)?
+    let mut rng_h = MlRng.seed(cfg.seed + 7u64)
+    let mut head = Linear.init(4usize, 4usize, mut rng_h)?
+    let mut opt_cw = AdamWState.new(conv.weight.len(), 0.9f64, 0.999f64, 1.0e-8f64, 0.0f64)
+    let mut opt_cb = AdamWState.new(conv.bias.len(), 0.9f64, 0.999f64, 1.0e-8f64, 0.0f64)
+    let mut opt_hw = AdamWState.new(head.weight.len(), 0.9f64, 0.999f64, 1.0e-8f64, 0.0f64)
+    let mut opt_hb = AdamWState.new(head.bias.len(), 0.9f64, 0.999f64, 1.0e-8f64, 0.0f64)
+
+    let mut xs = Vec.with_capacity(4usize * 36usize)
+    let mut targets = Vec.with_capacity(4usize)
+    let mut c = 0usize
+    while c < 4usize {
+        let im = synthetic_image_6x6(c)
+        let mut p = 0usize
+        while p < 36usize { xs.push(im[p]); p += 1usize }
+        targets.push(c.to_u32())
+        c += 1usize
+    }
+
+    let mut initial_loss = 0.0f64
+    let mut final_loss = 0.0f64
+    let mut step = 0usize
+    while step < cfg.steps {
+        let fm = conv.forward(xs.as_slice(), 4usize, 6usize, 6usize)?
+        let mut pooled = zero_vec(16usize)
+        let mut bi = 0usize
+        while bi < 4usize {
+            let mut ch = 0usize
+            while ch < 4usize {
+                let mut s = 0.0f64
+                let mut k = 0usize
+                while k < 16usize {
+                    let v = fm[(bi * 4usize + ch) * 16usize + k]
+                    if v > 0.0f64 { s = s + v }
+                    k += 1usize
+                }
+                pooled[bi * 4usize + ch] = s / 16.0f64
+                ch += 1usize
+            }
+            bi += 1usize
+        }
+        let logits = head.forward(pooled.as_slice(), 4usize)?
+        let lg = softmax_cross_entropy(logits.as_slice(), targets.as_slice(), 4usize)?
+        if step == 0usize { initial_loss = lg.loss }
+        final_loss = lg.loss
+
+        let mut d_hw = zero_vec(head.weight.len())
+        let mut d_hb = zero_vec(head.bias.len())
+        let d_pooled = head.backward(pooled.as_slice(), lg.d_logits.as_slice(), 4usize, mut d_hw, mut d_hb)?
+
+        let mut d_fm = zero_vec(fm.len())
+        let mut bi2 = 0usize
+        while bi2 < 4usize {
+            let mut ch2 = 0usize
+            while ch2 < 4usize {
+                let g = d_pooled[bi2 * 4usize + ch2] / 16.0f64
+                let mut k2 = 0usize
+                while k2 < 16usize {
+                    let idx = (bi2 * 4usize + ch2) * 16usize + k2
+                    if fm[idx] > 0.0f64 { d_fm[idx] = g }
+                    k2 += 1usize
+                }
+                ch2 += 1usize
+            }
+            bi2 += 1usize
+        }
+        let mut d_cw = zero_vec(conv.weight.len())
+        let mut d_cb = zero_vec(conv.bias.len())
+        let _dx = conv.backward(xs.as_slice(), d_fm.as_slice(), 4usize, 6usize, 6usize, mut d_cw, mut d_cb)?
+
+        opt_cw.step(mut conv.weight, d_cw.as_slice(), cfg.lr)?
+        opt_cb.step(mut conv.bias, d_cb.as_slice(), cfg.lr)?
+        opt_hw.step(mut head.weight, d_hw.as_slice(), cfg.lr)?
+        opt_hb.step(mut head.bias, d_hb.as_slice(), cfg.lr)?
+        step += 1usize
+    }
+
+    // Evaluate accuracy and hash all weights as exact LE f32 bytes.
+    let fm_ev = conv.forward(xs.as_slice(), 4usize, 6usize, 6usize)?
+    let mut pooled_ev = zero_vec(16usize)
+    let mut bi3 = 0usize
+    while bi3 < 4usize {
+        let mut ch3 = 0usize
+        while ch3 < 4usize {
+            let mut s = 0.0f64
+            let mut k = 0usize
+            while k < 16usize {
+                let v = fm_ev[(bi3 * 4usize + ch3) * 16usize + k]
+                if v > 0.0f64 { s = s + v }
+                k += 1usize
+            }
+            pooled_ev[bi3 * 4usize + ch3] = s / 16.0f64
+            ch3 += 1usize
+        }
+        bi3 += 1usize
+    }
+    let logits_ev = head.forward(pooled_ev.as_slice(), 4usize)?
+    let mut correct = 0usize
+    let mut b4 = 0usize
+    while b4 < 4usize {
+        let mut best_c = 0usize
+        let mut best_v = logits_ev[b4 * 4usize]
+        let mut cc = 1usize
+        while cc < 4usize {
+            if logits_ev[b4 * 4usize + cc] > best_v {
+                best_v = logits_ev[b4 * 4usize + cc]
+                best_c = cc
+            }
+            cc += 1usize
+        }
+        if best_c == b4 { correct += 1usize }
+        b4 += 1usize
+    }
+    let mut flat = Vec.with_capacity(conv.weight.len() + conv.bias.len() + head.weight.len() + head.bias.len())
+    let mut i1 = 0usize
+    while i1 < conv.weight.len() { flat.push(conv.weight[i1].to_f32()); i1 += 1usize }
+    let mut i2 = 0usize
+    while i2 < conv.bias.len() { flat.push(conv.bias[i2].to_f32()); i2 += 1usize }
+    let mut i3 = 0usize
+    while i3 < head.weight.len() { flat.push(head.weight[i3].to_f32()); i3 += 1usize }
+    let mut i4 = 0usize
+    while i4 < head.bias.len() { flat.push(head.bias[i4].to_f32()); i4 += 1usize }
+
+    Ok(TrainReport {
+        initial_loss: initial_loss,
+        final_loss: final_loss,
+        accuracy: correct.to_f64() / 4.0f64,
+        weights_sha256: sha256_f32_le(flat.as_slice()),
+        param_count: flat.len(),
+    })
+}
+
+/// Trains a small causal Multi-Head Attention + LayerNorm + LM-head text model
+/// on next-token prediction over a deterministic cyclic token sequence.
+pub fn train_text_model(cfg: TrainConfig) -> Result<TrainReport, MlError> {
+    if cfg.steps == 0usize || !(cfg.lr > 0.0f64) {
+        return Err(ml_err(.InvalidConfig, cfg.steps, 2u32))
+    }
+    let vocab = 8usize
+    let d_model = 4usize
+    let seq = 6usize
+    let mut rng_e = MlRng.seed(cfg.seed)
+    let mut emb = Embedding.init(vocab, d_model, mut rng_e)?
+    let attn = MultiHeadAttention.new(d_model, 2usize, true)?
+    let mut norm = LayerNorm.init(d_model, 1.0e-5f64)?
+    let mut rng_lh = MlRng.seed(cfg.seed + 13u64)
+    let mut lm_head = Linear.init(d_model, vocab, mut rng_lh)?
+
+    let mut opt_emb = AdamWState.new(emb.table.len(), 0.9f64, 0.999f64, 1.0e-8f64, 0.0f64)
+    let mut opt_ng = AdamWState.new(norm.gamma.len(), 0.9f64, 0.999f64, 1.0e-8f64, 0.0f64)
+    let mut opt_nb = AdamWState.new(norm.beta.len(), 0.9f64, 0.999f64, 1.0e-8f64, 0.0f64)
+    let mut opt_hw = AdamWState.new(lm_head.weight.len(), 0.9f64, 0.999f64, 1.0e-8f64, 0.0f64)
+    let mut opt_hb = AdamWState.new(lm_head.bias.len(), 0.9f64, 0.999f64, 1.0e-8f64, 0.0f64)
+
+    let tokens = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]
+    let targets = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32]
+
+    let mut initial_loss = 0.0f64
+    let mut final_loss = 0.0f64
+    let mut step = 0usize
+    while step < cfg.steps {
+        let x = emb.forward(tokens.as_slice())?
+        let a = attn.forward(x.as_slice(), x.as_slice(), x.as_slice(), seq)?
+        let mut h = zero_vec(seq * d_model)
+        let mut hi = 0usize
+        while hi < h.len() { h[hi] = x[hi] + a[hi]; hi += 1usize }
+        let hn = norm.forward(h.as_slice(), seq)?
+        let logits = lm_head.forward(hn.as_slice(), seq)?
+        let lg = softmax_cross_entropy(logits.as_slice(), targets.as_slice(), vocab)?
+        if step == 0usize { initial_loss = lg.loss }
+        final_loss = lg.loss
+
+        let mut d_hw = zero_vec(lm_head.weight.len())
+        let mut d_hb = zero_vec(lm_head.bias.len())
+        let d_hn = lm_head.backward(hn.as_slice(), lg.d_logits.as_slice(), seq, mut d_hw, mut d_hb)?
+        let mut d_ng = zero_vec(norm.gamma.len())
+        let mut d_nb = zero_vec(norm.beta.len())
+        let d_h = norm.backward(h.as_slice(), d_hn.as_slice(), seq, mut d_ng, mut d_nb)?
+        let mut dq = zero_vec(seq * d_model)
+        let mut dk = zero_vec(seq * d_model)
+        let mut dv = zero_vec(seq * d_model)
+        attn.backward(x.as_slice(), x.as_slice(), x.as_slice(), d_h.as_slice(), seq, mut dq, mut dk, mut dv)?
+        let mut dx = zero_vec(seq * d_model)
+        let mut xi = 0usize
+        while xi < dx.len() { dx[xi] = d_h[xi] + dq[xi] + dk[xi] + dv[xi]; xi += 1usize }
+        let mut d_emb = zero_vec(emb.table.len())
+        emb.backward(tokens.as_slice(), dx.as_slice(), mut d_emb)?
+
+        opt_emb.step(mut emb.table, d_emb.as_slice(), cfg.lr)?
+        opt_ng.step(mut norm.gamma, d_ng.as_slice(), cfg.lr)?
+        opt_nb.step(mut norm.beta, d_nb.as_slice(), cfg.lr)?
+        opt_hw.step(mut lm_head.weight, d_hw.as_slice(), cfg.lr)?
+        opt_hb.step(mut lm_head.bias, d_hb.as_slice(), cfg.lr)?
+        step += 1usize
+    }
+
+    let x_ev = emb.forward(tokens.as_slice())?
+    let a_ev = attn.forward(x_ev.as_slice(), x_ev.as_slice(), x_ev.as_slice(), seq)?
+    let mut h_ev = zero_vec(seq * d_model)
+    let mut he = 0usize
+    while he < h_ev.len() { h_ev[he] = x_ev[he] + a_ev[he]; he += 1usize }
+    let hn_ev = norm.forward(h_ev.as_slice(), seq)?
+    let logits_ev = lm_head.forward(hn_ev.as_slice(), seq)?
+    let mut correct = 0usize
+    let mut r = 0usize
+    while r < seq {
+        let mut best_c = 0usize
+        let mut best_v = logits_ev[r * vocab]
+        let mut c = 1usize
+        while c < vocab {
+            if logits_ev[r * vocab + c] > best_v {
+                best_v = logits_ev[r * vocab + c]
+                best_c = c
+            }
+            c += 1usize
+        }
+        if best_c == targets[r].to_usize() { correct += 1usize }
+        r += 1usize
+    }
+
+    let mut flat = Vec.with_capacity(emb.table.len() + norm.gamma.len() + norm.beta.len() + lm_head.weight.len() + lm_head.bias.len())
+    let mut i1 = 0usize
+    while i1 < emb.table.len() { flat.push(emb.table[i1].to_f32()); i1 += 1usize }
+    let mut i2 = 0usize
+    while i2 < norm.gamma.len() { flat.push(norm.gamma[i2].to_f32()); i2 += 1usize }
+    let mut i3 = 0usize
+    while i3 < norm.beta.len() { flat.push(norm.beta[i3].to_f32()); i3 += 1usize }
+    let mut i4 = 0usize
+    while i4 < lm_head.weight.len() { flat.push(lm_head.weight[i4].to_f32()); i4 += 1usize }
+    let mut i5 = 0usize
+    while i5 < lm_head.bias.len() { flat.push(lm_head.bias[i5].to_f32()); i5 += 1usize }
+
+    Ok(TrainReport {
+        initial_loss: initial_loss,
+        final_loss: final_loss,
+        accuracy: correct.to_f64() / seq.to_f64(),
+        weights_sha256: sha256_f32_le(flat.as_slice()),
+        param_count: flat.len(),
+    })
+}

@@ -106,16 +106,10 @@ fn is_gpu_legal_type_for(
                 format!("host table/columns/handle type {:?} is not legal inside @gpu code (bind SoA column views instead)", ty),
             ))
         }
-        Type::Slice { elem, .. } => {
-            if profile.allow_tagged_enums && allow_ref {
-                is_gpu_legal_type_for(module, elem, false, profile, visiting, visiting_enum)
-            } else {
-                Err((
-                    "unsized_slice",
-                    format!("type {:?} is not legal inside @gpu code (missing feature: unsized_slice)", ty),
-                ))
-            }
-        }
+        Type::Slice { .. } => Err((
+            "unsized_slice",
+            format!("type {:?} is not legal inside @gpu code (missing feature: unsized_slice)", ty),
+        )),
         Type::Func(_) => {
             if profile.allow_closures_static && allow_ref {
                 Ok(("", String::new()))
@@ -265,17 +259,26 @@ pub fn check_gpu(module: &Module) -> Result<GpuReport, Vec<MirDiagnostic>> {
     check_gpu_impl(module, &roots, GpuTargetProfile::legacy_strict())
 }
 
-/// Validates all `@gpu`-annotated entry points against `profile`, naming the
-/// exact source span and missing chip feature on every refusal.
+/// Validates all `@gpu`-annotated entry points and `@cpu_gpu` functions against
+/// `profile`, naming the exact source span and missing chip feature on every refusal.
 pub fn check_gpu_for_target(
     module: &Module,
     profile: GpuTargetProfile,
 ) -> Result<GpuReport, Vec<MirDiagnostic>> {
-    let roots: Vec<(FuncId, GpuStage)> = module
-        .functions
-        .iter()
-        .filter_map(|f| f.gpu_stage.map(|s| (f.id, s)))
-        .collect();
+    let mut seen = HashSet::new();
+    let mut roots = Vec::new();
+    for f in &module.functions {
+        if let Some(s) = f.gpu_stage {
+            if seen.insert(f.id) {
+                roots.push((f.id, s));
+            }
+        }
+    }
+    for &fid in &module.cpu_gpu_fns {
+        if seen.insert(fid) {
+            roots.push((fid, GpuStage::Compute));
+        }
+    }
     check_gpu_impl(module, &roots, profile)
 }
 
@@ -415,6 +418,7 @@ fn check_gpu_impl(
             collect_structs_in_type(module, &f.ret_ty, &mut referenced_structs);
 
             // Check ops for purity & @no_alloc.
+            let mut local_funcrefs: HashMap<LocalId, Vec<FuncId>> = HashMap::new();
             for block in &f.blocks {
                 for stmt in &block.stmts {
                     match stmt {
@@ -488,11 +492,27 @@ fn check_gpu_impl(
                             diags.push(d);
                         }
                         Statement::Assign {
+                            place,
                             rvalue: Rvalue::Use(Operand::FuncRef(cb)),
                             ..
                         } if profile.allow_closures_static => {
+                            if place.projections.is_empty() {
+                                local_funcrefs.entry(place.local).or_default().push(*cb);
+                            }
                             if visited.insert(*cb) {
                                 queue.push_back(*cb);
+                            }
+                        }
+                        Statement::Assign {
+                            rvalue: Rvalue::Aggregate { operands, .. },
+                            ..
+                        } if profile.allow_closures_static => {
+                            for op in operands {
+                                if let Operand::FuncRef(cb) = op {
+                                    if visited.insert(*cb) {
+                                        queue.push_back(*cb);
+                                    }
+                                }
                             }
                         }
                         Statement::TableReserve { span, .. }
@@ -602,6 +622,26 @@ fn check_gpu_impl(
                 nexts.push(c);
                 if visited.insert(c) {
                     queue.push_back(c);
+                }
+            }
+            if profile.allow_closures_static {
+                for block in &f.blocks {
+                    if let Terminator::Call {
+                        callee: Operand::Copy(place) | Operand::Move(place),
+                        ..
+                    } = &block.terminator
+                    {
+                        if place.projections.is_empty() {
+                            if let Some(targets) = local_funcrefs.get(&place.local) {
+                                for &c in targets {
+                                    nexts.push(c);
+                                    if visited.insert(c) {
+                                        queue.push_back(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             adj.insert(fid, nexts);
