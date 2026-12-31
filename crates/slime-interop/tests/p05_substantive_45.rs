@@ -260,7 +260,12 @@ int main(void) {
         .arg(&exe)
         .status()
         .expect("clang");
-    assert!(cst.success(), "clang failed");
+    assert!(
+        cst.success(),
+        "clang failed\n---shim---\n{}\n---skipped---\n{:?}",
+        bound.shim_lib_rs,
+        bound.report.skipped
+    );
     let asan_opts = if cfg!(target_os = "macos") {
         "halt_on_error=1"
     } else {
