@@ -1409,21 +1409,17 @@
    "open": "MISSED TARGET: W5 throughput and CPU-per-req parity behind rust_order on busy-host quick paired run (n=1, load1=33.97-36.38: c=1 0.470x goodput / 4.84x CPU-per-req, c=4 0.206x goodput / 7.64x CPU-per-req); quiet-host 5x30s paired campaign not run; slime upgrade-diff verifies ABI compatibility and size deltas only (not semantic equivalence); Linux x86-64 and Windows x86-64 not rerun. Also open: people: permission and access for one real Rust service that people use. An open source service stands in until then",
    "reviewer": "helium-maple",
    "second": "helium-birch"
+  },
+  "Z06": {
+   "at": "2026-12-31T22:59:28Z",
+   "author": "helium-g08",
+   "commit": "9d753c4ba8c9ac59d690e04fc776af8a175e9a21",
+   "evidence": "docs/v0.1.0/evidence/orders/Z06/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: 0/45 Moonshot rows meet full stretch targets (35 partial, 1 not_met [A25], 9 blocked_external) and 0/45 rows have 3 dedicated post-Required moonshot code-change sprints (38/45 have >=3 distinct linked roadmap authors); see bench/v010/moonshot/OWNER-DECISION-DOSSIER.md. Also open: people: the project owner's decision on any stretch target the evidence says can't be reached",
+   "reviewer": "helium-maple",
+   "second": "helium-spruce"
   }
  },
- "review": {
-  "Z06": {
-   "agent": "helium-g08",
-   "branch": "v0.1.0/work/Z06-drive-every-stretch-target",
-   "commit": "b2b6622c76fd09573ad9afbecb00ef967580b1c9",
-   "evidence": "docs/v0.1.0/evidence/orders/Z06/README.md",
-   "returned": "Blind adversarial tests (bench/v010/tests/test_review_maple_z06_adversarial.py) caught 4 fail-closed defects in Z06's validator/verifier: (1) protocol.py HEX40_RE/HEX64_RE use '$' instead of '\\Z'/fullmatch, accepting trailing '\\n' (e.g. 'a'*40+'\\n'); (2) protocol.py SECRET_OR_PII_RE is case-sensitive on paths, letting 'c:\\users\\alice\\work' bypass PII rejection; (3) verify_moonshot.py only checks '| {gid} |' presence in OWNER-DECISION-DOSSIER.md, accepting a spoofed dossier flipping A25 from not_met to met (with refreshed manifest); (4) verify_moonshot.py skips '*.pyc' before symlink checking, accepting symlinked 'evil.pyc'. Minor accuracy note: A15 attributes orbit.wasm (739 B/431 B) under X09 when that measurement is X06.",
-   "since": "2026-12-31T22:45:22Z",
-   "submitted": "2026-12-31T22:56:35Z",
-   "writes": [
-    "bench/v010/moonshot",
-    "docs/v0.1.0/evidence/orders/Z06"
-   ]
-  }
- }
+ "review": {}
 }
