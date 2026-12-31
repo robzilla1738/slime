@@ -660,24 +660,6 @@
   }
  },
  "active": {
-  "G10": {
-   "agent": "helium-g08",
-   "branch": "v0.1.0/work/G10-make-performance-explainable-at-the-sour",
-   "commit": "f50251ad482f62f74cd6387acd277d5f55eea78b",
-   "evidence": "docs/v0.1.0/evidence/orders/G10/README.md",
-   "returned": "Blind adversarial suite (g10_review_spruce_adversarial.rs, 1/5 passed, 4/5 failed) caught 4 concrete fail-open bugs in crates/slime-cli/src/perf_explain.rs: (1) lines 1586-1605 max_gpu_ns uses .all(estimated) instead of .any(estimated), so a mixed trace with tiny measured (100 ns) + huge estimated (100 ms) GPU passes silently drops the estimated pass and exits 0 (satisfied, evidence_kind=measured); (2) lines 1951-1957, 2064-2079, 412-427 silently drop invalid/non-integer embedded independent_counters (e.g. 'corrupted' -> reconciliation.ok=true, exit 0), silently drop invalid/negative embedded budgets, and coerce non-integer transfers.* fields to 0; (3) lines 3057-3064 classify_gpu_call checks snippet.contains('summary'|'prefix'|'read_explicit'), so 'let summary = gpu_readback(42i64) // not actually a summary' sets full_readback=false (full_readback_count=0); (4) lines 1248-1317 extract_wasm_names swallows truncation/parse errors with break/return (and line 1218 clamps custom section name len), so huge_import_count.wasm (import count=u32::MAX, 0 bytes) exits 0 with device_selector.present=false.",
-   "since": "2026-12-31T20:27:00Z",
-   "submitted": "2026-12-31T20:42:53Z",
-   "until": "2027-01-01T08:48:33Z",
-   "writes": [
-    "crates/slime-cli/src/codegen_explain.rs",
-    "crates/slime-cli/src/compute.rs",
-    "crates/slime-cli/src/explain.rs",
-    "crates/slime-cli/src/main.rs",
-    "crates/slime-cli/src/perf_explain.rs",
-    "docs/v0.1.0/evidence/orders/G10"
-   ]
-  },
   "Q02": {
    "agent": "helium-q07",
    "branch": "v0.1.0/work/Q02-prove-cross-engine-correctness",
@@ -1296,6 +1278,23 @@
   }
  },
  "review": {
+  "G10": {
+   "agent": "helium-g08",
+   "branch": "v0.1.0/work/G10-make-performance-explainable-at-the-sour",
+   "commit": "456c19dd50e3d0dff1028d9209bd5f7e5b3368de",
+   "evidence": "docs/v0.1.0/evidence/orders/G10/README.md",
+   "returned": "Blind adversarial suite (g10_review_spruce_adversarial.rs, 1/5 passed, 4/5 failed) caught 4 concrete fail-open bugs in crates/slime-cli/src/perf_explain.rs: (1) lines 1586-1605 max_gpu_ns uses .all(estimated) instead of .any(estimated), so a mixed trace with tiny measured (100 ns) + huge estimated (100 ms) GPU passes silently drops the estimated pass and exits 0 (satisfied, evidence_kind=measured); (2) lines 1951-1957, 2064-2079, 412-427 silently drop invalid/non-integer embedded independent_counters (e.g. 'corrupted' -> reconciliation.ok=true, exit 0), silently drop invalid/negative embedded budgets, and coerce non-integer transfers.* fields to 0; (3) lines 3057-3064 classify_gpu_call checks snippet.contains('summary'|'prefix'|'read_explicit'), so 'let summary = gpu_readback(42i64) // not actually a summary' sets full_readback=false (full_readback_count=0); (4) lines 1248-1317 extract_wasm_names swallows truncation/parse errors with break/return (and line 1218 clamps custom section name len), so huge_import_count.wasm (import count=u32::MAX, 0 bytes) exits 0 with device_selector.present=false.",
+   "since": "2026-12-31T20:27:00Z",
+   "submitted": "2026-12-31T20:55:50Z",
+   "writes": [
+    "crates/slime-cli/src/codegen_explain.rs",
+    "crates/slime-cli/src/compute.rs",
+    "crates/slime-cli/src/explain.rs",
+    "crates/slime-cli/src/main.rs",
+    "crates/slime-cli/src/perf_explain.rs",
+    "docs/v0.1.0/evidence/orders/G10"
+   ]
+  },
   "W03": {
    "agent": "helium-y03",
    "branch": "v0.1.0/work/W03-try-ten-thousand-futures-at-once",
