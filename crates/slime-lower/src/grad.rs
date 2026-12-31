@@ -120,8 +120,25 @@ impl<'a> MirLowerCtx<'a> {
 
     pub(super) fn finish_grads(&mut self) {
         let pending = std::mem::take(&mut self.pending_grads);
+        let stub_set: std::collections::BTreeSet<FuncId> =
+            pending.iter().map(|(stub_fid, _, _)| *stub_fid).collect();
         for (stub_fid, primal_fid, call_span) in pending {
             let primal_name = self.module.functions[primal_fid.index()].name.clone();
+            if calls_any_grad_stub(&self.module, primal_fid, &stub_set) {
+                let src = SrcSpan::new(
+                    slime_diagnostics::FileId(call_span.file),
+                    call_span.start,
+                    call_span.end,
+                );
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "nested `grad(...)` inside `{primal_name}` is not yet supported"
+                    ))
+                    .with_code("E_AD_UNSUPPORTED_OP")
+                    .with_primary(src, "remove nested `grad(...)` call from differentiated target"),
+                );
+                continue;
+            }
             let opts = slime_mir::autodiff::AutodiffOptions {
                 mode: slime_mir::autodiff::DiffMode::ReverseGrad,
                 memory_budget: slime_mir::autodiff::MemoryBudget::Unlimited,
@@ -183,4 +200,30 @@ impl<'a> MirLowerCtx<'a> {
             }
         }
     }
+}
+
+fn calls_any_grad_stub(
+    module: &Module,
+    root: FuncId,
+    stubs: &std::collections::BTreeSet<FuncId>,
+) -> bool {
+    let mut visited = std::collections::BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(fid) = stack.pop() {
+        if !visited.insert(fid) {
+            continue;
+        }
+        let Some(func) = module.functions.get(fid.index()) else {
+            continue;
+        };
+        for block in &func.blocks {
+            if let Terminator::Call { callee: Operand::FuncRef(callee), .. } = &block.terminator {
+                if stubs.contains(callee) {
+                    return true;
+                }
+                stack.push(*callee);
+            }
+        }
+    }
+    false
 }
