@@ -201,7 +201,7 @@ static int find_node_index_locked(const slime_a11y_v1_t *a11y, uint64_t id, size
 }
 
 static int valid_role(uint32_t role) {
-    return role >= SLIME_DESKTOP_ROLE_WINDOW && role <= SLIME_DESKTOP_ROLE_DIALOG;
+    return role >= SLIME_DESKTOP_ROLE_WINDOW && role <= SLIME_DESKTOP_ROLE_SCROLL_VIEW;
 }
 
 static void enqueue_action_locked(
@@ -267,8 +267,9 @@ static accesskit_role map_role(uint32_t role, uint32_t flags) {
         case SLIME_DESKTOP_ROLE_TAB:       return ACCESSKIT_ROLE_TAB;
         case SLIME_DESKTOP_ROLE_MENU:      return ACCESSKIT_ROLE_MENU;
         case SLIME_DESKTOP_ROLE_MENU_ITEM: return ACCESSKIT_ROLE_MENU_ITEM;
-        case SLIME_DESKTOP_ROLE_DIALOG:    return ACCESSKIT_ROLE_DIALOG;
-        default:                           return ACCESSKIT_ROLE_UNKNOWN;
+        case SLIME_DESKTOP_ROLE_DIALOG:      return ACCESSKIT_ROLE_DIALOG;
+        case SLIME_DESKTOP_ROLE_SCROLL_VIEW: return ACCESSKIT_ROLE_SCROLL_VIEW;
+        default:                             return ACCESSKIT_ROLE_UNKNOWN;
     }
 }
 

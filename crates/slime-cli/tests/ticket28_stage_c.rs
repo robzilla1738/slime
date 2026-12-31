@@ -22,14 +22,14 @@ fn slime_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_slime"))
 }
 
-// SLMD v1 stores the 64-bit slime_desktop_event_t layout. Exercise the native
+// SLMD v2 stores the 64-bit slime_desktop_event_t layout. Exercise the native
 // application loop, including event_text, without a screen or system clipboard.
 #[cfg(target_pointer_width = "64")]
 fn notes_typing_replay() -> Vec<u8> {
     let mut data = Vec::from(*b"SLMD");
-    data.extend(1u32.to_ne_bytes());
+    data.extend(2u32.to_ne_bytes());
     let mut event = |kind: u32, mods: u32, key: u32, text: &str, click: Option<(f32, f32)>| {
-        let mut record = [0u8; 224];
+        let mut record = [0u8; 1120];
         record[..4].copy_from_slice(&kind.to_ne_bytes());
         record[4..8].copy_from_slice(&mods.to_ne_bytes());
         record[8..12].copy_from_slice(&key.to_ne_bytes());

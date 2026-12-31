@@ -159,7 +159,7 @@ static void test_core_contract(void) {
     /* Replay rejects out-of-bounds ev.text_len even with valid checksum */
     uint8_t bad_rec[12u + sizeof(slime_desktop_event_t)];
     memset(bad_rec, 0, sizeof(bad_rec));
-    uint32_t magic = SLIME_DESKTOP_RECORD_MAGIC, ver = SLIME_DESKTOP_V1_ABI_VERSION;
+    uint32_t magic = SLIME_DESKTOP_RECORD_MAGIC, ver = SLIME_DESKTOP_RECORD_VERSION;
     slime_desktop_event_t bad_ev;
     memset(&bad_ev, 0, sizeof(bad_ev));
     bad_ev.kind = SLIME_DESKTOP_EV_TEXT_INPUT;
@@ -172,6 +172,17 @@ static void test_core_contract(void) {
     memcpy(bad_rec + 8 + sizeof(bad_ev), &h, 4);
     slime_desktop_v1_t *bad_rep = NULL;
     assert(slime_desktop_create_replay(bad_rec, sizeof(bad_rec), &bad_rep) == SLIME_IO_ERR_INVALID_INPUT);
+
+    /* Legacy SLMD v1 header is rejected even when body aligns to sizeof(slime_desktop_event_t). */
+    uint8_t v1_rec[12u + sizeof(slime_desktop_event_t)];
+    memset(v1_rec, 0, sizeof(v1_rec));
+    uint32_t v1_ver = 1u;
+    memcpy(v1_rec, &magic, 4);
+    memcpy(v1_rec + 4, &v1_ver, 4);
+    uint32_t v1_h = 2166136261u;
+    for (size_t i = 0; i < sizeof(slime_desktop_event_t); i++) { v1_h ^= v1_rec[8 + i]; v1_h *= 16777619u; }
+    memcpy(v1_rec + 8 + sizeof(slime_desktop_event_t), &v1_h, 4);
+    assert(slime_desktop_create_replay(v1_rec, sizeof(v1_rec), &bad_rep) == SLIME_IO_ERR_INVALID_INPUT);
 
     /* Close invalidates handle */
     assert(slime_desktop_close(ctx, w) == SLIME_IO_OK);

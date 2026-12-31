@@ -429,7 +429,7 @@ static void test_replay_over_4096_verbatim(void) {
     size_t total = 12u + body;
     uint8_t *buf = (uint8_t *)calloc(1u, total);
     assert(buf != NULL);
-    uint32_t magic = SLIME_DESKTOP_RECORD_MAGIC, ver = SLIME_DESKTOP_V1_ABI_VERSION;
+    uint32_t magic = SLIME_DESKTOP_RECORD_MAGIC, ver = SLIME_DESKTOP_RECORD_VERSION;
     memcpy(buf, &magic, 4u);
     memcpy(buf + 4u, &ver, 4u);
     for (size_t i = 0; i < count; i++) {

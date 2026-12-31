@@ -435,7 +435,7 @@ pub fn a11y_role_code(role: UiRole) -> u32 {
         UiRole.Table => 9u32,
         UiRole.TabBar => 10u32,
         UiRole.Tab => 10u32,
-        UiRole.ScrollView => 7u32,
+        UiRole.ScrollView => 14u32,
         UiRole.MenuBar => 11u32,
         UiRole.Menu => 11u32,
         UiRole.MenuItem => 12u32,
@@ -2427,6 +2427,7 @@ test "all desktop controls, keyboard shortcuts, ime cancel, menu bar, context me
     assert a11y_role_code(UiRole.Button) == 3u32
     assert a11y_role_code(UiRole.TextBox) == 4u32
     assert a11y_role_code(UiRole.Dialog) == 13u32
+    assert a11y_role_code(UiRole.ScrollView) == 14u32
     let mut i = 0usize
     while i < frame.nodes.len() {
         assert frame.nodes[i].name.len() > 0usize

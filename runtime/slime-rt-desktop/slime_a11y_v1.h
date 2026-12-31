@@ -26,7 +26,7 @@ void           slime_a11y_destroy(slime_a11y_v1_t *a11y);
  *
  * Validation rejects (SLIME_IO_ERR_INVALID_INPUT) any tree containing:
  *   - id == 0 or duplicate id
- *   - invalid role outside SLIME_DESKTOP_ROLE_WINDOW..SLIME_DESKTOP_ROLE_DIALOG
+ *   - invalid role outside SLIME_DESKTOP_ROLE_WINDOW..SLIME_DESKTOP_ROLE_SCROLL_VIEW
  *   - NULL, empty, whitespace-only, or invalid UTF-8 `name`
  *   - invalid UTF-8 `value`
  *   - dangling `parent_id` or `focus_id`

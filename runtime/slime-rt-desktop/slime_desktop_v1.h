@@ -46,9 +46,10 @@ extern "C" {
 #define SLIME_DESKTOP_A11Y_EXPANDED  (1u << 4)
 #define SLIME_DESKTOP_A11Y_MULTILINE (1u << 5)
 
-#define SLIME_DESKTOP_TEXT_MAX 128u
+#define SLIME_DESKTOP_TEXT_MAX 1024u
 #define SLIME_DESKTOP_QUEUE_MAX 4096u
 #define SLIME_DESKTOP_RECORD_MAGIC 0x444D4C53u /* "SLMD" little-endian */
+#define SLIME_DESKTOP_RECORD_VERSION 2u
 /* Supported clipboard text size in UTF-8 bytes (excluding the NUL terminator). */
 #define SLIME_DESKTOP_CLIPBOARD_MAX (64u * 1024u * 1024u)
 
@@ -99,7 +100,8 @@ typedef enum {
     SLIME_DESKTOP_ROLE_TAB       = 10,
     SLIME_DESKTOP_ROLE_MENU      = 11,
     SLIME_DESKTOP_ROLE_MENU_ITEM = 12,
-    SLIME_DESKTOP_ROLE_DIALOG    = 13
+    SLIME_DESKTOP_ROLE_DIALOG      = 13,
+    SLIME_DESKTOP_ROLE_SCROLL_VIEW = 14
 } slime_desktop_a11y_role_t;
 
 typedef enum {

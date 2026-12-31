@@ -980,7 +980,7 @@ slime_io_err_t slime_desktop_create_replay(
         memcpy(&magic, record_bytes, 4);
         memcpy(&ver, record_bytes + 4, 4);
         memcpy(&csum, record_bytes + record_len - 4, 4);
-        if (magic != SLIME_DESKTOP_RECORD_MAGIC || ver != SLIME_DESKTOP_V1_ABI_VERSION) {
+        if (magic != SLIME_DESKTOP_RECORD_MAGIC || ver != SLIME_DESKTOP_RECORD_VERSION) {
             free(c);
             return SLIME_IO_ERR_INVALID_INPUT;
         }
@@ -1093,7 +1093,7 @@ int slime_desktop_is_software(const slime_desktop_v1_t *ctx, uint64_t win) { win
 slime_io_err_t slime_desktop_record_start(slime_desktop_v1_t *ctx) {
     if (!ctx) return SLIME_IO_ERR_INVALID_INPUT;
     ctx->rec_len = 0; ctx->recording = 1;
-    uint32_t magic = SLIME_DESKTOP_RECORD_MAGIC, ver = SLIME_DESKTOP_V1_ABI_VERSION;
+    uint32_t magic = SLIME_DESKTOP_RECORD_MAGIC, ver = SLIME_DESKTOP_RECORD_VERSION;
     if (rec_append(ctx, (const uint8_t *)&magic, 4) != 0 || rec_append(ctx, (const uint8_t *)&ver, 4) != 0) { ctx->recording = 0; return SLIME_IO_ERR_NO_SPACE; }
     return SLIME_IO_OK;
 }

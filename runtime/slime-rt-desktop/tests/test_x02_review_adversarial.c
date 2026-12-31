@@ -126,7 +126,7 @@ static void adv_replay_over_4096_events(void) {
     size_t body = count * sizeof(slime_desktop_event_t);
     uint8_t *rec = (uint8_t *)calloc(1u, 12u + body);
     if (!rec) { ADV_CHECK(0, "oom"); return; }
-    uint32_t magic = SLIME_DESKTOP_RECORD_MAGIC, ver = SLIME_DESKTOP_V1_ABI_VERSION;
+    uint32_t magic = SLIME_DESKTOP_RECORD_MAGIC, ver = SLIME_DESKTOP_RECORD_VERSION;
     memcpy(rec, &magic, 4u);
     memcpy(rec + 4u, &ver, 4u);
     for (size_t i = 0; i < count; i++) {
