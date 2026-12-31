@@ -2,9 +2,11 @@
 
 - **Order:** `D06` ([work/D06.md](../../work/D06.md))
 - **Branch:** `v0.1.0/work/D06-build-one-source-for-many-targets`
-- **Base revision:** `a90e9757` (`origin/v0.1.0/integration` after P08 merge; clean `merge-tree` checked against latest `origin/v0.1.0/integration` `caa3d2ef`)
-- **Submitted commit:** recorded on the PR and `v0.1.0/ledger`
-- **Verification host:** macOS `27.3.1` (`Darwin 27.3.0 arm64`), `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, `Apple clang version 21.0.0 (clang-2100.5.3.3)` (`CARGO_BUILD_JOBS=2 nice -n 10`, serialized Mac Slot #30)
+- **Base revision:** `a90e9757` (`origin/v0.1.0/integration` after P08 merge; clean `merge-tree` checked against latest `origin/v0.1.0/integration`)
+- **Submitted commit:** recorded on PR #179 and `v0.1.0/ledger` (R1 `7342feb8`; R2 addresses all 9 `#1556` review defects plus 3 additional catches surfaced by R2 regression tests)
+- **Verification hosts:**
+  - R1: macOS `27.3.1` (`Darwin 27.3.0 arm64`), `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, `Apple clang version 21.0.0 (clang-2100.5.3.3)` (`CARGO_BUILD_JOBS=2 nice -n 10`, serialized Mac Slot #30)
+  - R2: Linux `6.1.190+ x86_64` (E2B `slime-linux-x64-v2`), `rustc 1.101.0 (4fe83d837 2026-12-22)`, `cargo 1.101.0 (6b5fa4792 2026-12-16)`, `clippy 0.1.101 (4fe83d837d 2026-12-22)`, `Ubuntu clang version 23.1.8` (`--jobs 4`)
 
 ## Scope & Implementation
 
@@ -36,35 +38,47 @@ Diff size: `79` modified tracked files (`+1235 / -124`) plus `10` new files (`37
 4. **MSRV 1.80.0 compatibility (`clippy::incompatible_msrv`):** replaced 5 `.is_none_or(...)` calls (Rust 1.82+) in `slime-hir/src/relocate.rs` and `slime-lower/src/{core/types.rs,gpu/mod.rs,interop_lower.rs}` with explicit `match`.
 5. **Clippy cleanliness (`-W missing-docs`, `result_large_err`, `too_many_arguments`, `unwrap_used`, `unused_mut`):** documented all public items in `targets/mod.rs`, `features/mod.rs`, and crate headers in the 3 new test files; boxed `Diagnostic` in `build_target_context`; passed `&CheckArgs` to `cmd_check_with_mode`; removed unused `mut` in `commands/check/mod.rs:374`; replaced `unwrap()`/`unwrap_err()` with `expect()`/`expect_err()` in the 3 new test files.
 
-## Verification Commands & Observed Results
+### Round 2 Fixes (`#1556` Review Defects + E2B Self-Catches)
+
+1. **`pointer_width` from resolved profile (`crates/slime-pkg/src/compile.rs`):** resolved `target_ctx` before lowering and derived `PointerWidth` from `target_ctx.profile.pointer_width` (`riscv32-none-elf` -> `W32`, `wasm64-unknown-unknown` -> `W64`).
+2. **`--target web` preserves `--target-triple` (`crates/slime-cli/src/commands/build/mod.rs`):** changed `BuildTarget::Web | BuildTarget::WebWorklet` to `req.target_triple.or(Some("wasm32-browser"))` and allowed Wasm triples on `--target web` while keeping `ticket24_cross_compile`'s `--target-triple requires --target native` diagnostic for non-Wasm triples.
+3. **Strict `impl_when` + conditional trait-impl/`Drop` siblings (`crates/slime-hir/src/forms/item/lower.rs`, `crates/slime-lower/src/core/types.rs`):** computed `impl_when` strictly from `self.mod_attrs.when_cond` + `item.attrs` (no longer inheriting `mids.first()`); grouped conditional sibling methods on the same trait into `cond_groups`; filtered `register_drop_impls` with `self.is_def_active(mid)` and `self.lookup_func(&drop_did)`.
+4. **Expanded guard implication (`crates/slime-check/src/targets/mod.rs`, `calls/methods.rs`, `checker/{access,items}.rs`):** wired `check_def_guard` into `Enum.Variant(...)`, associated fns, inherent/trait/fallback methods, `Resolution::Variant` path/struct-variant literals, `let` annotations, and deterministically sorted top-level struct/enum/alias/const/fn/extern type annotations.
+5. **Non-monotone checks + exact semantic group monotonicity (`crates/slime-check/src/targets/mod.rs`, `crates/slime-syntax/src/forms/targets/solver.rs`, `crates/slime-pkg/src/linked_source.rs`):** enforced `is_feature_monotone()` on module `@!when`, `mod` items (caught during `linked_source.rs` flattening where `mod sub {}` was otherwise erased before HIR, including undeclared feature `E0218` checks), ungrouped/empty/trait `impl`, and `test`; added `is_semantically_monotone` (`k * 2^k`, `<= 12` features) for sibling group unions so fallback pairs like `feature("dep_feat") || !feature("dep_feat")` are accepted.
+6. **Per-package dependency feature contexts (`crates/slime-hir/src/hir/module.rs`, `crates/slime-pkg/src/compile.rs`, `slime-check/src/targets/mod.rs`, `slime-lower/`):** added `file_target_contexts: HashMap<FileId, TargetContext>` so dependencies validate and evaluate `@when(feature(...))` against their own manifest, enabled features, and conflicts.
+7. **Size-ledger accuracy (`crates/slime-cli/src/commands/size/conditions.rs`, `crates/slime-pkg/src/features/mod.rs`):** added `resolve_enabled_features` (seeding `default` when declared and expanding transitive `enables` — caught when `beta_fn` via `default -> alpha -> beta` first showed `active: false` in `wasi_demo`), removed loose `_{symbol}` suffix aliasing, reported `linked_bytes: null` for active inline `when_expr` (`0` when inactive), and walked `@!when`, `mod`, `impl`, `extern`, `const`, `test`, and every `ExprKind` variant exhaustively.
+8. **Sibling parity (`crates/slime-check/src/targets/mod.rs`):** compared `vis.is_pub()` (fixing a `Span`-equality bug on `Visibility::Public(Span)` caught by `dependency_features_evaluate_against_dependency_manifest`), generic count/const-kind/bounds/closure-bounds, and `TypeAlias` generics.
+9. **Control-flow header `when(...)` (`crates/slime-syntax/src/forms/expression/primary.rs`):** gated `is_when_expr_start()` on `allow_struct_lit` so `if`/`match`/`while` headers parse `when(flag)` as a normal function call.
+
+## Verification Commands & Observed Results (R2, E2B `slime-linux-x64-v2`, `rustc 1.101.0`, `clippy 0.1.101`, `Ubuntu clang 23.1.8`)
 
 ```text
-CARGO_BUILD_JOBS=2 nice -n 10 cargo test --locked --offline -p slime-syntax --test d06_target_conditions
-  -> test result: ok. 4 passed; 0 failed; 0 ignored; finished in 0.00s
+cargo test --locked -p slime-syntax --test d06_target_conditions
+  -> ok. 4 passed; 0 failed; 0 ignored; finished in 0.00s
 
-CARGO_BUILD_JOBS=2 nice -n 10 cargo test --locked --offline -p slime-pkg --test d06_multi_target_and_features --test p01_resolution
-  -> d06_multi_target_and_features: ok. 5 passed; 0 failed; 0 ignored; finished in 0.31s
-  -> p01_resolution:                ok. 11 passed; 0 failed; 0 ignored; finished in 0.14s
-
-CARGO_BUILD_JOBS=2 nice -n 10 cargo test --locked --offline -p slime-cli --test d06_cli_and_size_ledger --test cli_registry_contract
-  -> d06_cli_and_size_ledger: ok. 2 passed; 0 failed; 0 ignored; finished in 0.47s
-  -> cli_registry_contract:   ok. 3 passed; 0 failed; 0 ignored; finished in 3.60s
-
-CARGO_BUILD_JOBS=2 nice -n 10 cargo test --locked --offline -p slime-hir --lib
+cargo test --locked --no-fail-fast -p slime-hir --lib
   -> ok. 2 passed; 0 failed; 0 ignored; finished in 0.00s
 
-CARGO_BUILD_JOBS=2 nice -n 10 cargo test --locked --offline -p slime-check --lib
+cargo test --locked --no-fail-fast -p slime-check --lib
   -> ok. 24 passed; 0 failed; 0 ignored; finished in 0.01s
 
-CARGO_BUILD_JOBS=2 nice -n 10 cargo test --locked --offline -p slime-lower --lib
+cargo test --locked --no-fail-fast -p slime-lower --lib
   -> ok. 5 passed; 0 failed; 0 ignored; finished in 0.01s
 
-CARGO_BUILD_JOBS=2 nice -n 10 cargo test --locked --offline -p slime-db --lib
+cargo test --locked --no-fail-fast -p slime-db --lib
   -> ok. 12 passed; 0 failed; 0 ignored; finished in 0.01s
 
-CARGO_BUILD_JOBS=2 nice -n 10 cargo clippy --locked --offline --keep-going -p slime-syntax -p slime-hir -p slime-check -p slime-lower -p slime-db -p slime-pkg -p slime-cli --no-deps --all-targets -- -D warnings
-  -> slime-syntax, slime-hir, slime-check, slime-lower, slime-db, slime-pkg: 0 warnings, 0 errors
-  -> slime-cli: 0 warnings/errors in all D06 files (1 pre-existing untouched lint: crates/slime-cli/src/v05_cli.rs:416 collapsible_match on rustc 1.100.1)
+cargo test --locked --no-fail-fast -p slime-pkg --test d06_multi_target_and_features --test p01_resolution
+  -> d06_multi_target_and_features: ok. 9 passed; 0 failed; 0 ignored; finished in 0.57s
+  -> p01_resolution:                ok. 11 passed; 0 failed; 0 ignored; finished in 0.02s
+
+cargo test --locked --no-fail-fast -p slime-cli --test d06_cli_and_size_ledger --test cli_registry_contract --test ticket24_cross_compile
+  -> d06_cli_and_size_ledger: ok. 2 passed; 0 failed; 0 ignored; finished in 2.05s
+  -> cli_registry_contract:   ok. 3 passed; 0 failed; 0 ignored; finished in 0.18s
+  -> ticket24_cross_compile:  ok. 6 passed; 0 failed; 0 ignored; finished in 0.51s
+
+cargo clippy --locked --keep-going -p slime-syntax -p slime-hir -p slime-check -p slime-lower -p slime-db -p slime-pkg -p slime-cli --no-deps --all-targets -- -D warnings
+  -> CLIPPY_RC=0 (0 warnings, 0 errors across all 7 crates on clippy 0.1.101; re-checked after final edits on slime-check/slime-pkg/slime-cli and slime-hir/slime-lower/slime-pkg)
 
 bash tools/check_docs_codeblocks.sh
   -> OK: verified 95 slime code blocks (check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0)
@@ -88,7 +102,7 @@ bash tools/check_docs_codeblocks.sh
 
 | Row | Status for D06 | Notes |
 | --- | --- | --- |
-| A01 | Partial | Zero D06 defects across 68 passing tests listed above and 0 D06 clippy lints; full cross-OS native linking/execution remains unrun on this macOS ARM64 host. |
+| A01 | Partial | Zero D06 defects across 78 passing tests (R2 E2B `slime-linux-x64-v2`, `rustc 1.101.0`) and 0 clippy warnings across all 7 crates (`clippy 0.1.101`); full cross-OS native linking/execution remains unrun here. |
 | A21 | Open | Physical/cross-OS clean-machine execution for Linux, Windows, Wasm runtimes, and bare-metal hardware is not run on this macOS-only slot. |
 | A38 | Partial | Both sides parsed/type-checked, exact finite solver over 29 profiles × non-conflicting features (≤ 12 features), additive-only enforcement, and size-ledger condition attribution implemented and tested. |
 

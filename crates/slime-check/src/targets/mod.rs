@@ -1,24 +1,34 @@
 //! Static verification of typed `@when(...)` and `when <cond> { ... }` guards.
 //!
 //! Enforces:
-//! - declared package feature validation (`E0218`)
-//! - disjointness and signature parity across conditional sibling groups (`E0219`)
-//! - additive-only feature monotonicity (`E0219`)
-//! - caller-guard implication / target coverage on references (`E0219`)
+//! - declared package feature validation per owning package manifest (`E0218`)
+//! - disjointness, visibility parity, generic bound parity, and signature parity
+//!   across conditional sibling groups (`E0219`)
+//! - additive-only feature monotonicity across modules, items, impls, mods, and tests (`E0219`)
+//! - caller-guard implication / target coverage on references and type annotations (`E0219`)
 
 use std::collections::{BTreeSet, HashMap};
 
-use slime_diagnostics::{Diagnostic, Span};
-use slime_hir::{DefId, DefKind, HirFn, HirModule};
-use slime_syntax::targets::{disjoint, first_counterexample, first_overlap, TargetCond};
+use slime_diagnostics::{Diagnostic, FileId, Span};
+use slime_hir::{
+    DefId, DefKind, HirFn, HirGenericParam, HirModule, HirType, HirTypeKind, HirVariantKind,
+    Resolution,
+};
+use slime_syntax::targets::{
+    disjoint, first_counterexample, first_overlap, is_semantically_monotone, TargetCond,
+};
 
 use crate::checker::{resolve_hir_type, Checker};
 
-/// Precomputed group lookup table built once per checked module.
+/// Per-file declared feature set and conflict pairs.
+type FileFeatureRules = (Option<BTreeSet<String>>, Vec<(String, String)>);
+
+/// Precomputed group and per-file manifest lookup table built once per checked module.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TargetGuardIndex {
     pub(crate) conflicts: Vec<(String, String)>,
     pub(crate) declared_features: Option<BTreeSet<String>>,
+    pub(crate) file_rules: HashMap<FileId, FileFeatureRules>,
     /// Maps every conditional sibling `DefId` to its group's union condition.
     pub(crate) group_union: HashMap<DefId, TargetCond>,
     /// Members belonging to any conditional sibling group.
@@ -31,10 +41,16 @@ impl TargetGuardIndex {
             Some(ctx) => (ctx.feature_conflicts.clone(), ctx.declared_features.clone()),
             None => (Vec::new(), None),
         };
+        let file_rules: HashMap<FileId, FileFeatureRules> = hir
+            .file_target_contexts
+            .iter()
+            .map(|(&fid, ctx)| (fid, (ctx.declared_features.clone(), ctx.feature_conflicts.clone())))
+            .collect();
         if hir.cond_groups.is_empty() {
             return Self {
                 conflicts,
                 declared_features,
+                file_rules,
                 group_union: HashMap::new(),
                 in_group: BTreeSet::new(),
             };
@@ -54,8 +70,23 @@ impl TargetGuardIndex {
         Self {
             conflicts,
             declared_features,
+            file_rules,
             group_union,
             in_group,
+        }
+    }
+
+    pub(crate) fn declared_for_file(&self, file: FileId) -> Option<&BTreeSet<String>> {
+        match self.file_rules.get(&file) {
+            Some((declared, _)) => declared.as_ref(),
+            None => self.declared_features.as_ref(),
+        }
+    }
+
+    pub(crate) fn conflicts_for_file(&self, file: FileId) -> &[(String, String)] {
+        match self.file_rules.get(&file) {
+            Some((_, conflicts)) => conflicts.as_slice(),
+            None => self.conflicts.as_slice(),
         }
     }
 
@@ -72,14 +103,14 @@ impl TargetGuardIndex {
 }
 
 /// Validates that every `feature("...")` predicate inside `cond` is declared in `[features]`
-/// when checking a package with a `slime.toml` manifest.
+/// of the package owning `span.file`.
 pub(crate) fn validate_declared_features(
     index: &TargetGuardIndex,
     cond: &TargetCond,
     span: Span,
     diagnostics: &mut slime_diagnostics::DiagnosticBag,
 ) {
-    let Some(declared) = &index.declared_features else {
+    let Some(declared) = index.declared_for_file(span.file) else {
         return;
     };
     let mut used = BTreeSet::new();
@@ -100,14 +131,43 @@ pub(crate) fn validate_declared_features(
     }
 }
 
-/// Validates module-level `@when(...)` attributes, sibling disjointness, signature parity,
-/// and additive-only feature monotonicity.
+fn push_non_additive_error(
+    diagnostics: &mut slime_diagnostics::DiagnosticBag,
+    kind_label: &str,
+    name: &str,
+    cond: &TargetCond,
+    span: Span,
+) {
+    diagnostics.push(
+        Diagnostic::error(format!(
+            "non-additive feature condition on {kind_label} `{name}`: enabling a feature would remove it"
+        ))
+        .with_code("E0219")
+        .with_primary(span, format!("`{cond}` negates a feature predicate"))
+        .with_help(
+            "features only add: provide a matching fallback definition with the same signature or guard an inner `when` expression instead",
+        ),
+    );
+}
+
+/// Validates module-level `@!when(...)`, item/impl/mod/test `@when(...)` attributes,
+/// sibling disjointness, signature/visibility/bounds parity, additive monotonicity,
+/// and type-annotation guards.
 pub(crate) fn check_module_targets(checker: &mut Checker<'_>) {
     let hir = checker.hir;
     let index = &checker.target_guards;
 
     if let Some(cond) = &hir.attrs.when_cond {
         validate_declared_features(index, cond, Span::DUMMY, &mut checker.diagnostics);
+        if !cond.is_feature_monotone() {
+            push_non_additive_error(
+                &mut checker.diagnostics,
+                "module",
+                "<module>",
+                cond,
+                Span::DUMMY,
+            );
+        }
     }
 
     for def in &hir.defs {
@@ -123,19 +183,20 @@ pub(crate) fn check_module_targets(checker: &mut Checker<'_>) {
                         | DefKind::Trait
                         | DefKind::Const
                         | DefKind::TypeAlias
+                        | DefKind::Mod
                 )
                 && !cond.is_feature_monotone()
             {
-                checker.diagnostics.push(
-                    Diagnostic::error(format!(
-                        "non-additive feature condition on `{}`: enabling a feature would remove it",
-                        def.name
-                    ))
-                    .with_code("E0219")
-                    .with_primary(def.span, format!("`{cond}` negates a feature predicate"))
-                    .with_help(
-                        "features only add: provide a matching fallback definition with the same signature or guard an inner `when` expression instead",
-                    ),
+                let label = match def.kind {
+                    DefKind::Mod => "module",
+                    _ => "item",
+                };
+                push_non_additive_error(
+                    &mut checker.diagnostics,
+                    label,
+                    &def.name,
+                    cond,
+                    def.span,
                 );
             }
         }
@@ -144,12 +205,33 @@ pub(crate) fn check_module_targets(checker: &mut Checker<'_>) {
     for imp in &hir.impls {
         if let Some(cond) = &imp.when_cond {
             validate_declared_features(index, cond, imp.span, &mut checker.diagnostics);
+            let ungrouped_impl = imp.methods.is_empty()
+                || imp.trait_id.is_some()
+                || imp.methods.iter().any(|m| !index.in_group.contains(m));
+            if ungrouped_impl && !cond.is_feature_monotone() {
+                push_non_additive_error(
+                    &mut checker.diagnostics,
+                    "impl",
+                    "<impl>",
+                    cond,
+                    imp.span,
+                );
+            }
         }
     }
 
     for test in &hir.tests {
         if let Some(cond) = &test.when_cond {
             validate_declared_features(index, cond, test.span, &mut checker.diagnostics);
+            if !cond.is_feature_monotone() {
+                push_non_additive_error(
+                    &mut checker.diagnostics,
+                    "test",
+                    &test.name,
+                    cond,
+                    test.span,
+                );
+            }
         }
     }
 
@@ -161,6 +243,143 @@ pub(crate) fn check_module_targets(checker: &mut Checker<'_>) {
         };
         check_cond_group(hir, index, members, &mut checker.diagnostics);
     }
+
+    // Check top-level type annotations so unconditional structs, enums, aliases,
+    // consts, and function/extern signatures cannot reference conditional types.
+    let mut struct_ids: Vec<DefId> = hir.structs.keys().copied().collect();
+    struct_ids.sort();
+    for sid in struct_ids {
+        let Some(s) = hir.structs.get(&sid) else { continue };
+        let prev = set_def_when(checker, sid);
+        for f in &s.fields {
+            check_hir_type_guards(checker, &f.ty);
+        }
+        checker.active_when_cond = prev;
+    }
+    let mut enum_ids: Vec<DefId> = hir.enums.keys().copied().collect();
+    enum_ids.sort();
+    for eid in enum_ids {
+        let Some(e) = hir.enums.get(&eid) else { continue };
+        let prev = set_def_when(checker, eid);
+        for v in &e.variants {
+            match &v.kind {
+                HirVariantKind::Tuple(ts) => {
+                    for t in ts {
+                        check_hir_type_guards(checker, t);
+                    }
+                }
+                HirVariantKind::Struct(fs) => {
+                    for f in fs {
+                        check_hir_type_guards(checker, &f.ty);
+                    }
+                }
+                HirVariantKind::Unit => {}
+            }
+        }
+        checker.active_when_cond = prev;
+    }
+    let mut alias_ids: Vec<DefId> = hir.type_aliases.keys().copied().collect();
+    alias_ids.sort();
+    for aid in alias_ids {
+        let Some(ta) = hir.type_aliases.get(&aid) else { continue };
+        if let Some(target) = &ta.target {
+            let prev = set_def_when(checker, aid);
+            check_hir_type_guards(checker, target);
+            checker.active_when_cond = prev;
+        }
+    }
+    let mut const_ids: Vec<DefId> = hir.consts.keys().copied().collect();
+    const_ids.sort();
+    for cid in const_ids {
+        let Some(c) = hir.consts.get(&cid) else { continue };
+        let prev = set_def_when(checker, cid);
+        check_hir_type_guards(checker, &c.ty);
+        checker.active_when_cond = prev;
+    }
+    let mut fn_ids: Vec<DefId> = hir.fns.keys().copied().collect();
+    fn_ids.sort();
+    for fid in fn_ids {
+        let Some(f) = hir.fns.get(&fid) else { continue };
+        let prev = set_def_when(checker, fid);
+        for p in &f.params {
+            if let Some(ty) = &p.ty {
+                check_hir_type_guards(checker, ty);
+            }
+        }
+        if let Some(ret) = &f.ret {
+            check_hir_type_guards(checker, ret);
+        }
+        checker.active_when_cond = prev;
+    }
+}
+
+fn set_def_when(checker: &mut Checker<'_>, def_id: DefId) -> TargetCond {
+    let next = checker
+        .hir
+        .def(def_id)
+        .and_then(|d| d.attrs.when_cond.clone())
+        .unwrap_or(TargetCond::Bool(true));
+    std::mem::replace(&mut checker.active_when_cond, next)
+}
+
+/// Recursively verifies that every nominal type referenced inside `ty` is available
+/// under `checker.active_when_cond`.
+pub(crate) fn check_hir_type_guards(checker: &mut Checker<'_>, ty: &HirType) {
+    match &ty.kind {
+        HirTypeKind::Named { res, args, .. } => {
+            if let Resolution::Def(def_id) = res {
+                check_def_guard(checker, *def_id, ty.span);
+            }
+            for arg in args {
+                check_hir_type_guards(checker, arg);
+            }
+        }
+        HirTypeKind::Tuple(elems) => {
+            for elem in elems {
+                check_hir_type_guards(checker, elem);
+            }
+        }
+        HirTypeKind::Array { elem, .. } | HirTypeKind::Slice(elem) => {
+            check_hir_type_guards(checker, elem);
+        }
+        HirTypeKind::Fn { params, ret, .. } => {
+            for (_, pty) in params {
+                check_hir_type_guards(checker, pty);
+            }
+            check_hir_type_guards(checker, ret);
+        }
+        HirTypeKind::Infer | HirTypeKind::Error => {}
+    }
+}
+
+fn generics_mismatch(a: &[HirGenericParam], b: &[HirGenericParam]) -> Option<String> {
+    if a.len() != b.len() {
+        return Some(format!("generic parameter count {} vs {}", a.len(), b.len()));
+    }
+    for (i, (ga, gb)) in a.iter().zip(b).enumerate() {
+        if ga.is_const != gb.is_const {
+            return Some(format!("generic parameter #{i} const/type kind differs"));
+        }
+        if ga.bounds != gb.bounds || ga.bound_ids != gb.bound_ids {
+            return Some(format!(
+                "generic parameter `{}` bounds differ ({:?} vs {:?})",
+                ga.name, ga.bounds, gb.bounds
+            ));
+        }
+        if ga.fn_bounds.len() != gb.fn_bounds.len()
+            || ga
+                .fn_bounds
+                .iter()
+                .zip(&gb.fn_bounds)
+                .any(|((na, _), (nb, _))| na != nb)
+        {
+            return Some(format!(
+                "generic parameter `{}` closure trait bounds differ",
+                ga.name
+            ));
+        }
+    }
+    None
 }
 
 fn check_cond_group(
@@ -175,6 +394,7 @@ fn check_cond_group(
     let Some(first_def) = hir.def(first_id) else {
         return;
     };
+    let conflicts = index.conflicts_for_file(first_def.span.file);
 
     // Disjointness across every pair of variants sharing the same name.
     for i in 0..members.len() {
@@ -185,8 +405,8 @@ fn check_cond_group(
             let (Some(ca), Some(cb)) = (&a.attrs.when_cond, &b.attrs.when_cond) else {
                 continue;
             };
-            if !disjoint(ca, cb, &index.conflicts) {
-                let witness = first_overlap(ca, cb, &index.conflicts)
+            if !disjoint(ca, cb, conflicts) {
+                let witness = first_overlap(ca, cb, conflicts)
                     .unwrap_or_else(|| "overlapping target/feature".to_owned());
                 diagnostics.push(
                     Diagnostic::error(format!(
@@ -206,7 +426,7 @@ fn check_cond_group(
 
     // Additive-only monotonicity check for the group's union.
     if let Some(union) = index.group_union.get(&first_id) {
-        if !union.is_feature_monotone() {
+        if !is_semantically_monotone(union, conflicts) {
             diagnostics.push(
                 Diagnostic::error(format!(
                     "non-additive feature condition group for `{}`: enabling a feature removes all matching variants",
@@ -219,11 +439,23 @@ fn check_cond_group(
         }
     }
 
-    // Signature parity across every sibling in the group.
+    // Visibility, generic bounds, and signature parity across every sibling.
     for &mid in &members[1..] {
         let Some(other_def) = hir.def(mid) else {
             continue;
         };
+        if first_def.vis.is_pub() != other_def.vis.is_pub() {
+            diagnostics.push(
+                Diagnostic::error(format!(
+                    "conditional variants of `{}` must have identical visibility",
+                    first_def.name
+                ))
+                .with_code("E0219")
+                .with_primary(other_def.span, "mismatched visibility here")
+                .with_secondary(first_def.span, "first variant visibility here"),
+            );
+            continue;
+        }
         match (first_def.kind, other_def.kind) {
             (DefKind::Fn | DefKind::ExternFn, DefKind::Fn | DefKind::ExternFn) => {
                 if let (Some(fa), Some(fb)) = (hir.fns.get(&first_id), hir.fns.get(&mid)) {
@@ -253,6 +485,18 @@ fn check_cond_group(
                 if let (Some(ta), Some(tb)) =
                     (hir.type_aliases.get(&first_id), hir.type_aliases.get(&mid))
                 {
+                    if let Some(reason) = generics_mismatch(&ta.generics, &tb.generics) {
+                        diagnostics.push(
+                            Diagnostic::error(format!(
+                                "conditional type alias `{}` must have identical generics ({reason})",
+                                first_def.name
+                            ))
+                            .with_code("E0219")
+                            .with_primary(tb.span, "incompatible generic signature here")
+                            .with_secondary(ta.span, "first generic signature here"),
+                        );
+                        continue;
+                    }
                     let ra = ta.target.as_ref().map(|t| resolve_hir_type(hir, t));
                     let rb = tb.target.as_ref().map(|t| resolve_hir_type(hir, t));
                     if ra != rb {
@@ -286,12 +530,8 @@ fn check_fn_sig_parity(
             a.params.len(),
             b.params.len()
         ));
-    } else if a.generics.len() != b.generics.len() {
-        mismatch = Some(format!(
-            "generic parameter count {} vs {}",
-            a.generics.len(),
-            b.generics.len()
-        ));
+    } else if let Some(reason) = generics_mismatch(&a.generics, &b.generics) {
+        mismatch = Some(reason);
     } else {
         for (pa, pb) in a.params.iter().zip(&b.params) {
             if pa.mode != pb.mode {
@@ -355,11 +595,12 @@ pub(crate) fn check_def_guard(checker: &mut Checker<'_>, def_id: DefId, span: Sp
     let Some(available) = checker.target_guards.available_cond(checker.hir, def_id) else {
         return;
     };
-    if let Some(witness) = first_counterexample(
-        &checker.active_when_cond,
-        available,
-        &checker.target_guards.conflicts,
-    ) {
+    let conflicts = checker
+        .hir
+        .def(def_id)
+        .map(|d| checker.target_guards.conflicts_for_file(d.span.file))
+        .unwrap_or_else(|| checker.target_guards.conflicts_for_file(span.file));
+    if let Some(witness) = first_counterexample(&checker.active_when_cond, available, conflicts) {
         let name = checker
             .hir
             .def(def_id)

@@ -321,7 +321,7 @@ impl<'a> MirLowerCtx<'a> {
         for (idx, t) in hir.tests.iter().enumerate() {
             if t.when_cond
                 .as_ref()
-                .is_some_and(|c| !c.eval(&self.target_ctx))
+                .is_some_and(|c| !c.eval(self.target_ctx_for_file(t.span.file)))
             {
                 continue;
             }

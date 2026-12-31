@@ -14,8 +14,14 @@ impl<'a> MirLowerCtx<'a> {
         let mut cond_redirects = HashMap::new();
         for (&canonical, members) in &hir.cond_groups {
             if let Some(&active) = members.iter().find(|&&mid| {
-                match hir.def(mid).and_then(|d| d.attrs.when_cond.as_ref()) {
-                    Some(c) => c.eval(&target_ctx),
+                let Some(def) = hir.def(mid) else {
+                    return false;
+                };
+                let ctx = hir
+                    .target_context_for_file(def.span.file)
+                    .unwrap_or(&target_ctx);
+                match def.attrs.when_cond.as_ref() {
+                    Some(c) => c.eval(ctx),
                     None => true,
                 }
             }) {
@@ -76,9 +82,24 @@ impl<'a> MirLowerCtx<'a> {
     }
 
     #[inline]
+    pub(crate) fn target_ctx_for_file(
+        &self,
+        file: slime_diagnostics::FileId,
+    ) -> &slime_syntax::targets::TargetContext {
+        self.hir
+            .file_target_contexts
+            .get(&file)
+            .unwrap_or(&self.target_ctx)
+    }
+
+    #[inline]
     pub(crate) fn is_def_active(&self, did: DefId) -> bool {
-        match self.hir.def(did).and_then(|d| d.attrs.when_cond.as_ref()) {
-            Some(c) => c.eval(&self.target_ctx),
+        let Some(def) = self.hir.def(did) else {
+            return false;
+        };
+        let ctx = self.target_ctx_for_file(def.span.file);
+        match def.attrs.when_cond.as_ref() {
+            Some(c) => c.eval(ctx),
             None => true,
         }
     }
@@ -204,7 +225,7 @@ impl<'a> MirLowerCtx<'a> {
             if imp
                 .when_cond
                 .as_ref()
-                .is_some_and(|c| !c.eval(&self.target_ctx))
+                .is_some_and(|c| !c.eval(self.target_ctx_for_file(imp.span.file)))
             {
                 continue;
             }
@@ -216,14 +237,13 @@ impl<'a> MirLowerCtx<'a> {
             let Some(target_did) = Self::drop_impl_target_def(self.hir, imp) else {
                 continue;
             };
-            let Some(&drop_did) = imp
-                .methods
-                .iter()
-                .find(|&&mid| self.hir.fns.get(&mid).is_some_and(|f| f.name == "drop"))
-            else {
+            let Some(&drop_did) = imp.methods.iter().find(|&&mid| {
+                self.is_def_active(mid)
+                    && self.hir.fns.get(&mid).is_some_and(|f| f.name == "drop")
+            }) else {
                 continue;
             };
-            let Some(&fid) = self.func_map.get(&drop_did) else {
+            let Some(fid) = self.lookup_func(&drop_did) else {
                 continue;
             };
             if let Some(&sid) = self.struct_map.get(&target_did) {

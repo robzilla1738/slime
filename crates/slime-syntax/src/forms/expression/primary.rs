@@ -127,7 +127,7 @@ impl<'a> Parser<'a> {
                 if name == "yield" && self.starts_yield_operand() {
                     return self.parse_yield_expr();
                 }
-                if self.is_when_expr_start() {
+                if allow_struct_lit && self.is_when_expr_start() {
                     return self.parse_when_expr();
                 }
                 let tok = self.bump();

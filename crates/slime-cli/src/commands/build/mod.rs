@@ -141,8 +141,8 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
         AbiExports::ExplicitOnly
     };
     let condition_target_id = match req.target {
-        BuildTarget::Web | BuildTarget::WebWorklet => Some("wasm32-browser"),
-        BuildTarget::WindowsX86_64Msvc => Some("windows-x86_64-msvc"),
+        BuildTarget::Web | BuildTarget::WebWorklet => req.target_triple.or(Some("wasm32-browser")),
+        BuildTarget::WindowsX86_64Msvc => req.target_triple.or(Some("windows-x86_64-msvc")),
         _ => req.target_triple,
     };
     let mut sources = SourceMap::new();
@@ -1764,14 +1764,25 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
         return Err("--window requires --target native".into());
     }
     if let Some(ref triple) = target_triple {
-        if target != BuildTarget::Native {
+        let is_web_target = matches!(target, BuildTarget::Web | BuildTarget::WebWorklet);
+        let desc = slime_llvm::resolve_target(triple).map_err(|e| e.message)?;
+        let is_web_triple = slime_syntax::targets::lookup_target_profile(desc.triple)
+            .is_some_and(|p| p.kind() == slime_syntax::targets::TargetKindName::Web);
+        if is_web_target && !is_web_triple {
+            return Err("--target-triple requires --target native (or a WebAssembly triple with --target web)".into());
+        }
+        if !is_web_target && target != BuildTarget::Native {
             return Err("--target-triple requires --target native".into());
         }
-        let desc = slime_llvm::resolve_target(triple).map_err(|e| e.message)?;
+        if !is_web_target && is_web_triple {
+            return Err(format!("WebAssembly target `{triple}` requires --target web"));
+        }
         if window && slime_llvm::driver::is_cross_triple(desc.triple) {
             return Err("--window requires the host target triple".into());
         }
-        target_cpu.validate_for_triple(desc.triple).map_err(|e| e.message)?;
+        if !is_web_target {
+            target_cpu.validate_for_triple(desc.triple).map_err(|e| e.message)?;
+        }
         target_triple = Some(desc.triple.to_owned());
     }
     if native_map && target == BuildTarget::WindowsX86_64Msvc

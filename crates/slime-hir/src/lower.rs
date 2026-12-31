@@ -390,6 +390,7 @@ impl<'a> LowerCtx<'a> {
             const_generic_args: self.const_generic_args,
             cond_groups: self.cond_groups,
             target_context: None,
+            file_target_contexts: HashMap::new(),
             diagnostics: self.diagnostics,
         }
     }

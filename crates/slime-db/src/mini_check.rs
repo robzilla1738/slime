@@ -182,6 +182,7 @@ pub(crate) fn try_check_single_pure_fn(
         const_generic_args: HashMap::new(),
         cond_groups: HashMap::new(),
         target_context: None,
+        file_target_contexts: HashMap::new(),
         diagnostics: DiagnosticBag::new(),
     };
     let mini = check_module_for_target(&mini_hir, previous.pointer_width);

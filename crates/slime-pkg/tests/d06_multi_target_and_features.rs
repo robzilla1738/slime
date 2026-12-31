@@ -404,3 +404,177 @@ fn mode_val() -> i32 {
     assert_eq!(refused_pairs, 7, "7 conflict-marked packages x 1 (fast, tiny) conflict pair");
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn pointer_width_follows_resolved_target_profile() {
+    let ws = temp_ws("ptr_width");
+    let pkg_dir = ws.join("ptr_demo");
+    write_pkg(
+        &pkg_dir,
+        "ptr_demo",
+        "",
+        "pub fn main() -> i32 { 0 }\n",
+    );
+    let rv32 = compile_for(&pkg_dir, TargetKind::Native, "riscv32-none-elf", &[])
+        .expect("riscv32 should compile");
+    assert_eq!(rv32.check.pointer_width, slime_check::PointerWidth::W32);
+    let w64 = compile_for(&pkg_dir, TargetKind::Web, "wasm64-unknown-unknown", &[])
+        .expect("wasm64 should compile");
+    assert_eq!(w64.check.pointer_width, slime_check::PointerWidth::W64);
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn unconditional_drop_impl_with_conditional_first_method_keeps_drop() {
+    let ws = temp_ws("drop_impl");
+    let pkg_dir = ws.join("drop_demo");
+    write_pkg(
+        &pkg_dir,
+        "drop_demo",
+        "",
+        r#"
+struct Handle { id: i32 }
+trait Drop {
+    fn drop(mut self)
+}
+impl Drop for Handle {
+    @when(target.os == "linux")
+    fn drop(mut self) {}
+    @when(target.os != "linux")
+    fn drop(mut self) {}
+}
+impl Handle {
+    @when(target.os == "linux")
+    fn linux_trace(self) {}
+    fn keep(self) -> i32 { self.id }
+}
+pub fn main() -> i32 {
+    let h = Handle { id: 1 };
+    h.keep()
+}
+"#,
+    );
+    let mac = compile_for(&pkg_dir, TargetKind::Native, "macos-arm64", &[])
+        .expect("macos compile");
+    assert!(
+        mac.hir
+            .impls
+            .iter()
+            .any(|imp| imp.trait_id.is_none() && imp.when_cond.is_none()),
+        "unconditional inherent impl must not inherit first method's @when"
+    );
+    assert!(
+        !mac.mir.user_drops.struct_drops.is_empty(),
+        "conditional Drop impl siblings must stay registered on non-Linux targets"
+    );
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn guards_cover_methods_assoc_fns_types_variants_non_monotone_and_parity() {
+    let ws = temp_ws("r2_guards");
+
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "method_call",
+            "[features]\n",
+            "struct Dev { x: i32 }\nimpl Dev {\n    @when(target.os == \"linux\")\n    fn linux_only(self) -> i32 { self.x }\n}\npub fn main() -> i32 { let d = Dev { x: 1 }; d.linux_only() }\n",
+        ),
+        (
+            "assoc_call",
+            "[features]\n",
+            "struct Dev { x: i32 }\nimpl Dev {\n    @when(target.os == \"linux\")\n    fn linux_new() -> i32 { 1 }\n}\npub fn main() -> i32 { Dev.linux_new() }\n",
+        ),
+        (
+            "param_type",
+            "[features]\n",
+            "@when(target.os == \"linux\")\nstruct LinOnly { x: i32 }\npub fn take(v: LinOnly) -> i32 { v.x }\npub fn main() -> i32 { 0 }\n",
+        ),
+        (
+            "struct_field_type",
+            "[features]\n",
+            "@when(target.os == \"linux\")\nstruct LinOnly { x: i32 }\nstruct Wrap { inner: LinOnly }\npub fn main() -> i32 { 0 }\n",
+        ),
+        (
+            "enum_variant",
+            "[features]\n",
+            "@when(target.os == \"linux\")\nenum LinEnum { A }\npub fn main() -> i32 { let _ = LinEnum.A; 0 }\n",
+        ),
+        (
+            "mod_attr_neg",
+            "[features]\nslim = []\n",
+            "@!when(!feature(\"slim\"))\npub fn main() -> i32 { 0 }\n",
+        ),
+        (
+            "impl_neg",
+            "[features]\nslim = []\n",
+            "struct S { x: i32 }\n@when(!feature(\"slim\"))\nimpl S {}\npub fn main() -> i32 { 0 }\n",
+        ),
+        (
+            "mod_neg",
+            "[features]\nslim = []\n",
+            "@when(!feature(\"slim\"))\nmod sub {}\npub fn main() -> i32 { 0 }\n",
+        ),
+        (
+            "test_neg",
+            "[features]\nslim = []\n",
+            "@when(!feature(\"slim\"))\ntest \"t\" { assert true }\npub fn main() -> i32 { 0 }\n",
+        ),
+        (
+            "vis_mismatch",
+            "[features]\n",
+            "@when(target.os == \"linux\")\npub fn f() -> i32 { 1 }\n@when(target.os != \"linux\")\nfn f() -> i32 { 2 }\npub fn main() -> i32 { f() }\n",
+        ),
+        (
+            "generic_bound_mismatch",
+            "[features]\n",
+            "trait Mark {}\n@when(target.os == \"linux\")\nfn f<T: Mark>(x: T) -> T { x }\n@when(target.os != \"linux\")\nfn f<T>(x: T) -> T { x }\npub fn main() -> i32 { 0 }\n",
+        ),
+        (
+            "alias_generic_mismatch",
+            "[features]\n",
+            "@when(target.os == \"linux\")\ntype Boxed<T> = (T, i32)\n@when(target.os != \"linux\")\ntype Boxed = (i32, i32)\npub fn main() -> i32 { 0 }\n",
+        ),
+    ];
+
+    for (name, features, src) in cases {
+        let dir = ws.join(name);
+        write_pkg(&dir, name, features, src);
+        let diags = compile_for(&dir, TargetKind::Native, "linux-x86_64-gnu", &[])
+            .expect_err(&format!("expected E0219 for {name}"));
+        assert!(
+            diags.iter().any(|d| d.code.as_ref().map(|c| c.0) == Some("E0219")),
+            "{name}: expected E0219, got {diags:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn dependency_features_evaluate_against_dependency_manifest() {
+    let ws = temp_ws("dep_features");
+    write_pkg(
+        &ws.join("dep"),
+        "dep",
+        "[features]\ndep_feat = []\n",
+        "@when(feature(\"dep_feat\"))\npub fn bonus() -> i32 { 41 }\n@when(!feature(\"dep_feat\"))\npub fn bonus() -> i32 { 0 }\n",
+    );
+    write_pkg(
+        &ws.join("app"),
+        "app",
+        "[dependencies]\ndep = { path = \"../dep\", features = [\"dep_feat\"] }\n",
+        "use dep.bonus\npub fn main() -> i32 { bonus() + 1 }\n",
+    );
+    let compiled = compile_for(&ws.join("app"), TargetKind::Native, "linux-x86_64-gnu", &[])
+        .expect("dep with dep_feat enabled should compile cleanly");
+    let bonus = compiled
+        .mir
+        .functions
+        .iter()
+        .find(|f| f.name.ends_with("bonus"))
+        .expect("active dep bonus function lowered");
+    let mir_dump = format!("{bonus:?}");
+    assert!(mir_dump.contains("41"), "expected dep_feat=true bonus body (41), got {mir_dump}");
+    let _ = fs::remove_dir_all(&ws);
+}

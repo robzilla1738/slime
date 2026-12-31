@@ -115,7 +115,10 @@ pub fn lower_to_gpu(
         .filter(|f| {
             (f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu)
                 && match f.attrs.when_cond.as_ref() {
-                    Some(c) => c.eval(&target_ctx),
+                    Some(c) => {
+                        let ctx = hir.target_context_for_file(f.span.file).unwrap_or(&target_ctx);
+                        c.eval(ctx)
+                    }
                     None => true,
                 }
         })

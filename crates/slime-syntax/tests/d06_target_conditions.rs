@@ -105,8 +105,9 @@ fn contextual_when_expr_formats_and_preserves_when_identifier() {
     assert!(!reparsed.diagnostics.has_errors(), "{formatted}");
     assert_eq!(format_source(&formatted).expect("idempotent"), formatted);
 
-    // `when` remains a valid variable and function name outside `when <cond> { ... }`.
-    let ident_src = "fn when(x: i32) -> i32 { x }\nfn main() -> i32 { let when = 7; when(when) }\n";
+    // `when` remains a valid variable and function name outside `when <cond> { ... }`,
+    // including inside `if`, `match`, and `while` headers.
+    let ident_src = "fn when(x: i32) -> i32 { x }\nfn check_headers(flag: i32) -> i32 {\n    let a = if when(flag) { 1 } else { 2 };\n    let b = match when(flag) { 0 => 1, _ => 2 };\n    while when(flag) { break; }\n    let when = a + b;\n    when(when)\n}\n";
     let parsed_id = parse(FileId(0), ident_src);
     assert!(!parsed_id.diagnostics.has_errors(), "{:?}", parsed_id.diagnostics.as_slice());
 }

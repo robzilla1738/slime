@@ -139,6 +139,7 @@ impl Checker<'_> {
                 Ty::Error
             }
             Resolution::Variant(enum_id, vidx) => {
+                targets::check_def_guard(self, *enum_id, span);
                 if let Some(e) = self.hir.enums.get(enum_id) {
                     if let Some(v) = e.variants.get(*vidx) {
                         let args: Vec<_> = e.generics.iter().map(|_| self.tctx.fresh(InferKind::General)).collect();
@@ -347,6 +348,7 @@ impl Checker<'_> {
                 Ty::Named(*def_id, g_vars)
             }
             Resolution::Variant(enum_id, vidx) => {
+                targets::check_def_guard(self, *enum_id, span);
                 let mut g_vars = Vec::new();
                 if let Some(edef) = self.hir.enums.get(enum_id).cloned() {
                     g_vars = (0..edef.generics.len())

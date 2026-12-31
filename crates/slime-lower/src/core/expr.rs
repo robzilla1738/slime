@@ -1296,11 +1296,11 @@ impl<'a> MirLowerCtx<'a> {
             }
             HirExprKind::When {
                 cond,
+                cond_span,
                 then_branch,
                 else_branch,
-                ..
             } => {
-                if cond.eval(&self.target_ctx) {
+                if cond.eval(self.target_ctx_for_file(cond_span.file)) {
                     self.lower_block(bc, then_branch)
                         .unwrap_or(Operand::Const(ConstValue::Unit))
                 } else if let Some(eb) = else_branch {

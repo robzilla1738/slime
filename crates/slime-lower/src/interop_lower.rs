@@ -93,8 +93,16 @@ fn lower_abi(
     let mut fn_ids: Vec<DefId> = hir.fns.keys().copied().collect();
     fn_ids.sort();
     fn_ids.retain(|id| {
-        match hir.fns.get(id).and_then(|f| f.attrs.when_cond.as_ref()) {
-            Some(c) => c.eval(&target_ctx),
+        match hir.fns.get(id).and_then(|f| {
+            f.attrs
+                .when_cond
+                .as_ref()
+                .map(|c| (c, f.span.file))
+        }) {
+            Some((c, file)) => {
+                let ctx = hir.target_context_for_file(file).unwrap_or(&target_ctx);
+                c.eval(ctx)
+            }
             None => true,
         }
     });

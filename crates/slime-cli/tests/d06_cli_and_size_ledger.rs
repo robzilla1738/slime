@@ -215,5 +215,92 @@ fn cli_check_build_explain_and_condition_size_ledger_zero_bytes() {
     assert!(ledger_json.contains("\"active\":false,\"linked_bytes\":0"), "{ledger_json}");
     assert!(ledger_json.contains("\"item\":\"extra_only\""), "{ledger_json}");
 
+    // Defect #2: `--target web --target-triple wasm32-wasip1` must keep `wasm32-wasip1`
+    // rather than silently overriding it with `wasm32-browser`.
+    let pkg_wasi = ws.join("wasi_pkg");
+    fs::create_dir_all(pkg_wasi.join("src")).expect("create wasi src");
+    fs::write(
+        pkg_wasi.join("slime.toml"),
+        "[package]\nname = \"wasi_demo\"\nversion = \"0.1.0\"\nedition = \"0.5\"\n[features]\ndefault = [\"alpha\"]\nalpha = [\"beta\"]\nbeta = []\n",
+    )
+    .expect("write wasi slime.toml");
+    fs::write(
+        pkg_wasi.join("src/main.slime"),
+        r#"
+@when(target.os == "wasi")
+pub fn wasi_only() -> i32 { 7 }
+@when(feature("beta"))
+pub fn beta_fn() -> i32 { 1 }
+pub fn id() -> i32 { 1 }
+pub fn host_id() -> i32 { 2 }
+pub fn main() -> i32 {
+    when target.os == "wasi" {
+        return wasi_only() + (when feature("beta") { beta_fn() } else { 0 })
+    } else {
+        id() + host_id()
+    }
+}
+"#,
+    )
+    .expect("write wasi main.slime");
+    let pkg_wasi_str = pkg_wasi.to_str().expect("utf8 pkg_wasi path");
+    let out_wasi = ws.join("out_wasi");
+    let out_wasi_str = out_wasi.to_str().expect("utf8 out_wasi path");
+    let b_wasi = Command::new(slime)
+        .args([
+            "build",
+            pkg_wasi_str,
+            "--target",
+            "web",
+            "--target-triple",
+            "wasm32-wasip1",
+            "--release",
+            "--out",
+            out_wasi_str,
+        ])
+        .output()
+        .expect("build wasip1");
+    assert!(
+        b_wasi.status.success(),
+        "wasip1 build failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&b_wasi.stdout),
+        String::from_utf8_lossy(&b_wasi.stderr)
+    );
+    let wasi_wasm = out_wasi.join("wasi_demo.wasm");
+    let wasi_ledger = Command::new(slime)
+        .args([
+            "size",
+            wasi_wasm.to_str().expect("utf8 wasi_wasm path"),
+            "--ledger",
+            "--source",
+            pkg_wasi_str,
+            "--target-triple",
+            "wasm32-wasip1",
+            "--json",
+        ])
+        .output()
+        .expect("size ledger wasip1");
+    assert!(
+        wasi_ledger.status.success(),
+        "{}",
+        String::from_utf8_lossy(&wasi_ledger.stderr)
+    );
+    let wasi_json = String::from_utf8_lossy(&wasi_ledger.stdout);
+    // Default feature `alpha` -> transitive `beta` must expand as active.
+    assert!(
+        wasi_json.contains("\"item\":\"beta_fn\",\"kind\":\"fn\",\"condition\":\"feature(\\\"beta\\\")\",\"active\":true"),
+        "expected beta_fn active via default->alpha->beta: {wasi_json}"
+    );
+    // Active inline `when` expressions inside `return` and binary exprs must be listed
+    // with `linked_bytes:null` (never falsely reported as 0).
+    assert!(
+        wasi_json.contains("\"kind\":\"when_expr\",\"condition\":\"target.os == \\\"wasi\\\"\",\"active\":true,\"linked_bytes\":null"),
+        "expected active when_expr with null linked_bytes: {wasi_json}"
+    );
+    assert!(
+        wasi_json.contains("feature(\\\"beta\\\")\",\"active\":true,\"linked_bytes\":null"),
+        "expected nested active beta when_expr with null linked_bytes: {wasi_json}"
+    );
+
     let _ = fs::remove_dir_all(&ws);
 }

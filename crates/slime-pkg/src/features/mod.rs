@@ -114,6 +114,29 @@ pub fn declared_feature_names(manifest: &Manifest) -> BTreeSet<String> {
     manifest.features.keys().cloned().collect()
 }
 
+/// Expands `requested` features against `manifest` (including `default` and
+/// transitive `enables` closure) for `target`.
+pub fn resolve_enabled_features(
+    manifest: &Manifest,
+    target: TargetKind,
+    requested: &[String],
+) -> Result<BTreeSet<String>, Vec<Diagnostic>> {
+    let pkg_name = manifest
+        .package
+        .as_ref()
+        .map(|p| p.name.as_str())
+        .unwrap_or("<package>");
+    let mut with_default = requested.to_vec();
+    if manifest.features.contains_key("default") && !with_default.iter().any(|f| f == "default") {
+        with_default.push("default".to_owned());
+    }
+    let plan = plan_features_for_manifest(pkg_name, manifest, target, &with_default);
+    if !plan.diagnostics.is_empty() {
+        return Err(plan.diagnostics);
+    }
+    Ok(plan.enabled)
+}
+
 /// Builds the [`TargetContext`] for a compilation against a resolved root package.
 pub fn build_target_context(
     target_kind: TargetKind,

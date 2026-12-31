@@ -13,7 +13,7 @@ use std::fmt;
 pub use parse::{parse_cond_expr, parse_when_attr};
 pub use solver::{
     covers_all, disjoint, first_counterexample, first_overlap, implies, is_satisfiable,
-    MAX_SOLVER_FEATURES,
+    is_semantically_monotone, MAX_SOLVER_FEATURES,
 };
 
 /// Canonical CPU architecture enum matching P08 `Arch`.

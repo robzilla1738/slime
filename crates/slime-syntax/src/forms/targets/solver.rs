@@ -119,3 +119,50 @@ pub fn covers_all(conds: &[TargetCond], conflicts: &[(String, String)]) -> Resul
         Some(missing) => Err(missing),
     }
 }
+
+/// Returns `true` if enabling any additional non-conflicting feature can never
+/// flip `cond` from `true` to `false` on any P08 target profile.
+///
+/// Falls back to the syntactic polarity check when more than
+/// [`MAX_SOLVER_FEATURES`] distinct features appear in `cond`.
+pub fn is_semantically_monotone(cond: &TargetCond, conflicts: &[(String, String)]) -> bool {
+    if cond.is_feature_monotone() {
+        return true;
+    }
+    let mut feat_set = BTreeSet::new();
+    cond.collect_features(&mut feat_set);
+    let feats: Vec<String> = feat_set.into_iter().collect();
+    if feats.len() > MAX_SOLVER_FEATURES {
+        return false;
+    }
+    let combos = 1usize << feats.len();
+    let mut active = BTreeSet::new();
+    let mut next = BTreeSet::new();
+    for profile in ALL_TARGETS {
+        for mask in 0..combos {
+            active.clear();
+            for (bit, name) in feats.iter().enumerate() {
+                if (mask & (1usize << bit)) != 0 {
+                    active.insert(name.clone());
+                }
+            }
+            if conflicts_hold(&active, conflicts) || !cond.eval_with_features(profile, &active) {
+                continue;
+            }
+            for (bit, name) in feats.iter().enumerate() {
+                if (mask & (1usize << bit)) != 0 {
+                    continue;
+                }
+                next.clone_from(&active);
+                next.insert(name.clone());
+                if conflicts_hold(&next, conflicts) {
+                    continue;
+                }
+                if !cond.eval_with_features(profile, &next) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}

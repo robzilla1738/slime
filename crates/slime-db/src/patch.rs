@@ -947,6 +947,7 @@ fn make_error_outcome(
         const_generic_args: HashMap::new(),
         cond_groups: HashMap::new(),
         target_context: None,
+        file_target_contexts: HashMap::new(),
         diagnostics: bad_hir_diags,
     };
     PatchOutcome {

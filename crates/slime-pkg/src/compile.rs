@@ -756,7 +756,6 @@ fn check_graph(
     target_id: Option<&str>,
     calls: Option<&mut slime_check::DirectCalls>,
 ) -> Result<CheckedGraph, Vec<Diagnostic>> {
-    let width = graph.target.pointer_width();
     let root_pkg = &graph.packages[&graph.root_name];
     let target_ctx = crate::features::build_target_context(
         graph.target,
@@ -765,8 +764,29 @@ fn check_graph(
         &root_pkg.manifest,
     )
     .map_err(|d| vec![*d])?;
+    let width = if target_ctx.profile.pointer_width == 32 {
+        slime_hir::PointerWidth::W32
+    } else {
+        slime_hir::PointerWidth::W64
+    };
     let mut hir = slime_hir::lower_scoped_module(slime_hir::ModuleId(0), &linked.module, width, &linked.scopes);
+    let mut file_target_contexts = std::collections::HashMap::new();
+    for (pkg_name, files) in &linked.package_files {
+        if let Some(pkg) = graph.packages.get(pkg_name) {
+            let pkg_ctx = crate::features::build_target_context(
+                graph.target,
+                Some(target_ctx.profile.id),
+                &pkg.enabled_features,
+                &pkg.manifest,
+            )
+            .map_err(|d| vec![*d])?;
+            for &fid in files {
+                file_target_contexts.insert(fid, pkg_ctx.clone());
+            }
+        }
+    }
     hir.target_context = Some(target_ctx);
+    hir.file_target_contexts = file_target_contexts;
     // HIR owns the resolved names and original spans. Release syntax before
     // allocating inference tables and MIR for the same package graph.
     drop(linked.module);

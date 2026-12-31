@@ -594,6 +594,9 @@ impl Checker<'_> {
             HirStmtKind::Let {
                 pattern, ty, init, is_mut, from_sources, else_branch
             } => {
+                if let Some(t) = ty {
+                    targets::check_hir_type_guards(self, t);
+                }
                 let ann_ty = ty.as_ref().map(|t| self.lower_hir_type(t));
                 let init_ty = self.check_expr(init, ann_ty.as_ref());
                 let final_ty = if let Some(ref ann) = ann_ty {
