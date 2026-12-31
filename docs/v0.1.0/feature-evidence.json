@@ -18,8 +18,10 @@
     "state": "Scope check pending"
   },
   "P03": {
-    "note": "Compare upgrades and replay downstream users",
-    "state": "Building"
+    "commit": "6129c3f7e1e921112be89a8d1b595fa6b8590e65",
+    "note": "Package upgrades, exact case replay, reversible apply and independent per-customer regression passed. Staged transition realism remains a qualification check.",
+    "proof": "https://github.com/robzilla1738/slime/blob/6129c3f7e1e921112be89a8d1b595fa6b8590e65/docs/v0.1.0/evidence/orders/P03/README.md",
+    "state": "Implemented"
   },
   "P05": {
     "note": "Check automatic Rust crate bindings",
@@ -33,15 +35,19 @@
   },
   "P09": {
     "commit": "a4e741465487c3bd20d6dd5a86b4c04adb598f94",
-    "note": "Two emulated boards. Xtensa and radio support remain open.",
+    "note": "Firmware passed emulation. Combined builds exposed a 32-bit native view mismatch under repair. Hardware still required.",
     "proof": "https://github.com/robzilla1738/slime/blob/a4e741465487c3bd20d6dd5a86b4c04adb598f94/docs/v0.1.0/evidence/orders/P09/README.md",
-    "state": "Partial"
+    "state": "In review"
   },
   "P10": {
-    "commit": "5559ba631e08538cdb06373e72a90793fade0e43",
-    "note": "Slime formatter, typed manifest reader and control-flow pass.",
-    "proof": "https://github.com/robzilla1738/slime/blob/5559ba631e08538cdb06373e72a90793fade0e43/docs/v0.1.0/evidence/orders/P10/README.md",
-    "state": "In review"
+    "commit": "e31bdb24a10c182d8ea2616ba1ae37399182e1c9",
+    "note": "Slime formatter, lint, manifest reader and compiler analysis passed corpus and independent graph checks. Clean bootstrap and final qualification remain open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/e31bdb24a10c182d8ea2616ba1ae37399182e1c9/docs/v0.1.0/evidence/orders/P10/README.md",
+    "state": "Implemented"
+  },
+  "Q07": {
+    "note": "Mapping inherited obligations to original evidence and outstanding tests.",
+    "state": "Building"
   },
   "S04": {
     "note": "Check growable task frames in native and JIT paths",
@@ -56,7 +62,7 @@
     "state": "Building"
   },
   "Y03": {
-    "note": "Shared UI model and platform hosts.",
+    "note": "One retained Slime model builds for native and web. Both list sizes passed selection, undo and state restore in Wasm.",
     "state": "Building"
   },
   "Y08": {

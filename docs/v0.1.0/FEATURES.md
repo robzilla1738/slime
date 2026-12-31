@@ -2,21 +2,22 @@
 
 [Qualification backlog](QUALIFICATION-BACKLOG.md) · [Roadmap](ROADMAP.md) · [Development branch](https://github.com/robzilla1738/slime/tree/v0.1.0/development)
 
-**91 of 177 orders have confirmed implementations.** This is a lower bound. Existing provisional work stays visible while its functionality is checked against the brief. An implementation can have focused proof and still need release qualification.
+**93 of 177 orders have confirmed implementations.** This is a lower bound. Existing provisional work stays visible while its functionality is checked against the brief. An implementation can have focused proof and still need release qualification.
 
-Ledger [`f96122749fcb`](https://github.com/robzilla1738/slime/commit/f96122749fcbd103297034c12bc3d4cfe70369a1) records 90 accepted, 44 provisional, 3 building, 4 in review, 0 held and 36 unclaimed.
+Ledger [`9f9ab3d154dc`](https://github.com/robzilla1738/slime/commit/9f9ab3d154dc82eff4c3c0f24f526730425bbb95) records 90 accepted, 44 provisional, 3 building, 5 in review, 0 held and 35 unclaimed.
 
 Use focused checks for each change. Fix correctness, safety and data loss before dependents use that path. Reserve full cross-platform CI and exhaustive performance comparisons for major integrations and final qualification. The existing acceptance criteria apply throughout.
 
 | Order | Deliverable | Implementation | Qualification |
 | --- | --- | --- | --- |
-| [P03](work/P03.md) | Offer compatibility checks before an upgrade | Building · Compare upgrades and replay downstream users | Open |
+| [Q07](work/Q07.md) | Reconcile every inherited promise | Building · Mapping inherited obligations to original evidence and outstanding tests. | Open |
 | [X05](work/X05.md) | Build a real asset and game pipeline | Building · Typed assets, scene rebuilds and simulation identity. | Open |
-| [Y03](work/Y03.md) | Give application authors a shared UI core | Building · Shared UI model and platform hosts. | Open |
+| [Y03](work/Y03.md) | Give application authors a shared UI core | Building · One retained Slime model builds for native and web. Both list sizes passed selection, undo and state restore in Wasm. | Open |
 | [G09](work/G09.md) | Recover without repeating effects | [In review](https://github.com/robzilla1738/slime/blob/b191c061695d8088e40d786a40c7054b75e900a8/docs/v0.1.0/evidence/orders/G09/README.md) · Eight controls include real Metal to scalar recovery after a forced lost submission. | Open |
+| [P03](work/P03.md) | Offer compatibility checks before an upgrade | [Implemented](https://github.com/robzilla1738/slime/blob/6129c3f7e1e921112be89a8d1b595fa6b8590e65/docs/v0.1.0/evidence/orders/P03/README.md) · Package upgrades, exact case replay, reversible apply and independent per-customer regression passed. Staged transition realism remains a qualification check. | Open |
 | [P06](work/P06.md) | Give Blood users a verified migration path | [Implemented](https://github.com/robzilla1738/slime/blob/a98b9d1697746c74320df3258455e749603d7562/docs/v0.1.0/evidence/orders/P06/README.md) · 7,125 paired fixtures plus 4,225 reviewer cases. Re-review passed. Combined on development. | Open |
-| [P09](work/P09.md) | Make the runtime optional on bare metal | [Partial](https://github.com/robzilla1738/slime/blob/a4e741465487c3bd20d6dd5a86b4c04adb598f94/docs/v0.1.0/evidence/orders/P09/README.md) · Two emulated boards. Xtensa and radio support remain open. | Open |
-| [P10](work/P10.md) | Let Slime build its own tools | [In review](https://github.com/robzilla1738/slime/blob/5559ba631e08538cdb06373e72a90793fade0e43/docs/v0.1.0/evidence/orders/P10/README.md) · Slime formatter, typed manifest reader and control-flow pass. | Open |
+| [P09](work/P09.md) | Make the runtime optional on bare metal | [In review](https://github.com/robzilla1738/slime/blob/a4e741465487c3bd20d6dd5a86b4c04adb598f94/docs/v0.1.0/evidence/orders/P09/README.md) · Firmware passed emulation. Combined builds exposed a 32-bit native view mismatch under repair. Hardware still required. | Open |
+| [P10](work/P10.md) | Let Slime build its own tools | [Implemented](https://github.com/robzilla1738/slime/blob/e31bdb24a10c182d8ea2616ba1ae37399182e1c9/docs/v0.1.0/evidence/orders/P10/README.md) · Slime formatter, lint, manifest reader and compiler analysis passed corpus and independent graph checks. Clean bootstrap and final qualification remain open. | Open |
 | [B05](work/B05.md) | Make binary ownership visible | Scope check pending | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
 | [C01](work/C01.md) | Shrink and fence the code that must be trusted | Scope check pending | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
 | [C05](work/C05.md) | Prove your own code, one step at a time | Scope check pending | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
@@ -76,7 +77,6 @@ Use focused checks for each change. Fix correctness, safety and data loss before
 | [Q04](work/Q04.md) | Qualify installations and devices | Needs P09, X06 | Open |
 | [Q05](work/Q05.md) | Teach from working applications | Needs F03, P03, P06 | Open |
 | [Q06](work/Q06.md) | Build the ecosystem starter set | Needs P03 | Open |
-| [Q07](work/Q07.md) | Reconcile every inherited promise | Ready | Open |
 | [Q08](work/Q08.md) | Run change-to-result trials | Needs F03, P06, X08 | Open |
 | [Q09](work/Q09.md) | Rehearse a complete release locally | Needs K02, P10, Q04, Q05, Q06, Q07, X05, X09, Y12, Z02, Z04, Z05, Z06 | Open |
 | [Q10](work/Q10.md) | Decide v0.1.0 on one immutable candidate | Needs F04, Q02, Q03, Q08, Q09, T09, Y12 | Open |
