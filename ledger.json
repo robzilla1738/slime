@@ -678,20 +678,6 @@
     "docs/v0.1.0/evidence/orders/Q03"
    ]
   },
-  "Q05": {
-   "agent": "helium-k02",
-   "branch": "v0.1.0/work/Q05-teach-from-working-applications",
-   "since": "2026-12-31T22:01:23Z",
-   "until": "2027-01-01T10:03:23Z",
-   "writes": [
-    "crates/slime-diagnostics/src/explain.rs",
-    "docs/book",
-    "docs/spec/00-overview.md",
-    "docs/spec/generated",
-    "docs/v0.1.0/evidence/orders/Q05",
-    "tools/q05"
-   ]
-  },
   "Q08": {
    "agent": "helium-k01",
    "branch": "v0.1.0/work/Q08-run-change-to-result-trials",
@@ -1400,6 +1386,22 @@
     "bench/v010/f04",
     "docs/v0.1.0/evidence/orders/F04",
     "tools/demo"
+   ]
+  },
+  "Q05": {
+   "agent": "helium-k02",
+   "branch": "v0.1.0/work/Q05-teach-from-working-applications",
+   "commit": "ff0e28494d007f035b532eacb05f995f37893fcf",
+   "evidence": "docs/v0.1.0/evidence/orders/Q05/README.md",
+   "since": "2026-12-31T22:01:23Z",
+   "submitted": "2026-12-31T22:06:54Z",
+   "writes": [
+    "crates/slime-diagnostics/src/explain.rs",
+    "docs/book",
+    "docs/spec/00-overview.md",
+    "docs/spec/generated",
+    "docs/v0.1.0/evidence/orders/Q05",
+    "tools/q05"
    ]
   }
  }
