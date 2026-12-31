@@ -88,13 +88,16 @@ impl<'a> MirLowerCtx<'a> {
         } = &callee.kind
         {
             if matches!(sym, BuiltinSym::FnSwap | BuiltinSym::FnReplace) {
-                let Some(left) = self.place_for_access(bc, &args[0].value, true) else {
+                let [first, second] = args else {
+                    return self.unsupported_value(span, "expected two arguments");
+                };
+                let Some(left) = self.place_for_access(bc, &first.value, true) else {
                     return self.unsupported_value(span, "expected mutable storage");
                 };
                 if *sym == BuiltinSym::FnReplace {
                     // Evaluate the new owner before touching the destination.
                     // A trapping RHS leaves the old value initialized.
-                    let value = self.lower_expr(bc, &args[1].value);
+                    let value = self.lower_expr(bc, &second.value);
                     let tmp = bc.new_temp(self.place_ty(&bc.func, &left), span);
                     let slot = Place::local(tmp);
                     bc.emit(Statement::Assign {
@@ -103,7 +106,7 @@ impl<'a> MirLowerCtx<'a> {
                     bc.emit(Statement::Swap { a: left, b: slot.clone(), span });
                     return self.read_place_op(&bc.func, slot);
                 }
-                let Some(right) = self.place_for_access(bc, &args[1].value, true) else {
+                let Some(right) = self.place_for_access(bc, &second.value, true) else {
                     return self.unsupported_value(span, "expected mutable storage");
                 };
                 bc.emit(Statement::Swap { a: left, b: right, span });
@@ -160,13 +163,19 @@ impl<'a> MirLowerCtx<'a> {
                 | BuiltinSym::FnAsin | BuiltinSym::FnAcos | BuiltinSym::FnSign
                 | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep)
             {
-                return self.lower_math(bc, *sym, &args[0].value, &args[1..], span);
+                let Some((first, rest)) = args.split_first() else {
+                    return self.unsupported_value(span, "expected math operand");
+                };
+                return self.lower_math(bc, *sym, &first.value, rest, span);
             }
             match sym {
                 BuiltinSym::FnRefract => {
-                    let incident = self.lower_expr(bc, &args[0].value);
-                    let normal = self.lower_expr(bc, &args[1].value);
-                    let eta = self.lower_expr(bc, &args[2].value);
+                    let [a0, a1, a2] = args else {
+                        return self.unsupported_value(span, "refract expects 3 arguments");
+                    };
+                    let incident = self.lower_expr(bc, &a0.value);
+                    let normal = self.lower_expr(bc, &a1.value);
+                    let eta = self.lower_expr(bc, &a2.value);
                     let ty = self.operand_ty(&bc.func, &incident);
                     let dot = bc.value(Type::F32, Rvalue::BinaryOp {
                         op: BinOp::VecDot, lhs: normal.clone(), rhs: incident.clone(),
@@ -197,8 +206,11 @@ impl<'a> MirLowerCtx<'a> {
                     );
                 }
                 BuiltinSym::FnReflect => {
-                    let incident = self.lower_expr(bc, &args[0].value);
-                    let normal = self.lower_expr(bc, &args[1].value);
+                    let [a0, a1] = args else {
+                        return self.unsupported_value(span, "reflect expects 2 arguments");
+                    };
+                    let incident = self.lower_expr(bc, &a0.value);
+                    let normal = self.lower_expr(bc, &a1.value);
                     let ty = self.operand_ty(&bc.func, &incident);
                     let dot = bc.value(Type::F32, Rvalue::BinaryOp {
                         op: BinOp::VecDot, lhs: normal.clone(), rhs: incident.clone(),
@@ -214,17 +226,26 @@ impl<'a> MirLowerCtx<'a> {
                     }, span);
                 }
                 BuiltinSym::FnNormalize => {
-                    let operand = self.lower_expr(bc, &args[0].value);
+                    let [a0] = args else {
+                        return self.unsupported_value(span, "normalize expects 1 argument");
+                    };
+                    let operand = self.lower_expr(bc, &a0.value);
                     let ty = self.operand_ty(&bc.func, &operand);
                     return bc.value(ty, Rvalue::UnaryOp { op: UnOp::VecNormalize, operand }, span);
                 }
                 BuiltinSym::FnLength => {
-                    let operand = self.lower_expr(bc, &args[0].value);
+                    let [a0] = args else {
+                        return self.unsupported_value(span, "length expects 1 argument");
+                    };
+                    let operand = self.lower_expr(bc, &a0.value);
                     return bc.value(Type::F32, Rvalue::UnaryOp { op: UnOp::VecLen, operand }, span);
                 }
                 BuiltinSym::FnDistance => {
-                    let a = self.lower_expr(bc, &args[0].value);
-                    let b = self.lower_expr(bc, &args[1].value);
+                    let [a0, a1] = args else {
+                        return self.unsupported_value(span, "distance expects 2 arguments");
+                    };
+                    let a = self.lower_expr(bc, &a0.value);
+                    let b = self.lower_expr(bc, &a1.value);
                     let ty = self.operand_ty(&bc.func, &a);
                     let diff = bc.value(ty, Rvalue::BinaryOp { op: BinOp::VecSub, lhs: b, rhs: a }, span);
                     return bc.value(Type::F32, Rvalue::UnaryOp { op: UnOp::VecLen, operand: diff }, span);
@@ -236,7 +257,10 @@ impl<'a> MirLowerCtx<'a> {
                     return self.construct_vector(bc, ty, args, span);
                 }
                 BuiltinSym::Some => {
-                    let v = self.lower_expr(bc, &args[0].value);
+                    let [a0] = args else {
+                        return self.unsupported_value(span, "Some expects 1 argument");
+                    };
+                    let v = self.lower_expr(bc, &a0.value);
                     let vt = self.operand_ty(&bc.func, &v);
                     let eid = self.ensure_option_enum(vt);
                     let tmp = bc.new_temp(Type::Enum(eid), span);
@@ -252,7 +276,13 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 BuiltinSym::Ok | BuiltinSym::Err => {
                     let is_ok = *sym == BuiltinSym::Ok;
-                    let v = self.lower_expr(bc, &args[0].value);
+                    let [a0] = args else {
+                        return self.unsupported_value(
+                            span,
+                            if is_ok { "Ok expects 1 argument" } else { "Err expects 1 argument" },
+                        );
+                    };
+                    let v = self.lower_expr(bc, &a0.value);
                     let (ok_ty, err_ty) = match self.check.expr_types.get(&call_hir_id) {
                         Some(Ty::Result(o, e)) => (self.lower_checked_ty(o), self.lower_checked_ty(e)),
                         _ if is_ok => (self.operand_ty(&bc.func, &v), Type::I32),
@@ -274,8 +304,11 @@ impl<'a> MirLowerCtx<'a> {
                     return self.read_place_op(&bc.func, Place::local(tmp));
                 }
                 BuiltinSym::FnDot => {
-                    let a = self.lower_expr(bc, &args[0].value);
-                    let b = self.lower_expr(bc, &args[1].value);
+                    let [a0, a1] = args else {
+                        return self.unsupported_value(span, "dot expects 2 arguments");
+                    };
+                    let a = self.lower_expr(bc, &a0.value);
+                    let b = self.lower_expr(bc, &a1.value);
                     let tmp = bc.new_temp(Type::F32, span);
                     bc.emit(Statement::Assign {
                         place: Place::local(tmp),
@@ -285,8 +318,11 @@ impl<'a> MirLowerCtx<'a> {
                     return Operand::Copy(Place::local(tmp));
                 }
                 BuiltinSym::FnCross => {
-                    let a = self.lower_expr(bc, &args[0].value);
-                    let b = self.lower_expr(bc, &args[1].value);
+                    let [a0, a1] = args else {
+                        return self.unsupported_value(span, "cross expects 2 arguments");
+                    };
+                    let a = self.lower_expr(bc, &a0.value);
+                    let b = self.lower_expr(bc, &a1.value);
                     let tmp = bc.new_temp(Type::Vec3, span);
                     bc.emit(Statement::Assign {
                         place: Place::local(tmp),
@@ -306,8 +342,11 @@ impl<'a> MirLowerCtx<'a> {
                     return self.lower_fmt_into(bc, args, span);
                 }
                 BuiltinSym::FnSimulate => {
-                    let init_op = self.lower_expr(bc, &args[0].value);
-                    let tape_op = self.lower_expr(bc, &args[1].value);
+                    let (Some(init_arg), Some(tape_arg)) = (args.first(), args.get(1)) else {
+                        return self.unsupported_value(span, "simulate expects at least 2 arguments");
+                    };
+                    let init_op = self.lower_expr(bc, &init_arg.value);
+                    let tape_op = self.lower_expr(bc, &tape_arg.value);
                     let ticks_raw = args
                         .iter()
                         .find(|a| a.label.as_deref() == Some("ticks"))
