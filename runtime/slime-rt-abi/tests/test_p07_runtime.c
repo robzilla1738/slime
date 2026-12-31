@@ -178,8 +178,8 @@ static int32_t sandbox_handler(
         return SLIME_ABI_OK;
     }
     if (op == 7u) {
-        /* Adversarial escape probe: try openat, socket, connect, execve, chmod, bind. */
-        int res[6];
+        /* Adversarial escape probe: try openat, socket, connect, execve, chmod, bind, stat, lstat, access, faccessat. */
+        int res[10];
         errno = 0;
         int f = openat(AT_FDCWD, (const char *)req_ptr, O_RDONLY);
         res[0] = (f >= 0) ? 0 : errno;
@@ -219,6 +219,16 @@ static int32_t sandbox_handler(
         int b = bind(target_fd, (struct sockaddr *)&addr, sizeof(addr));
         res[5] = (b == 0) ? 0 : errno;
         if (s >= 0) close(s);
+
+        struct stat st;
+        errno = 0;
+        res[6] = (stat((const char *)req_ptr, &st) == 0) ? 0 : errno;
+        errno = 0;
+        res[7] = (lstat((const char *)req_ptr, &st) == 0) ? 0 : errno;
+        errno = 0;
+        res[8] = (access((const char *)req_ptr, F_OK) == 0) ? 0 : errno;
+        errno = 0;
+        res[9] = (faccessat(AT_FDCWD, (const char *)req_ptr, F_OK, 0) == 0) ? 0 : errno;
 
         if (sizeof(res) > resp_cap) return SLIME_ABI_ERR_BUFFER_TOO_SMALL;
         memcpy(resp_buf, res, sizeof(res));
@@ -312,6 +322,11 @@ static void test_sandbox_isolation(void) {
     assert(fchmod(pfd, 0600) == 0);
     assert(write(pfd, "secret", 6) == 6);
     close(pfd);
+    /* Control: parent can stat/lstat/access probe_path before strict confinement check. */
+    struct stat pst;
+    assert(stat(probe_path, &pst) == 0 && (pst.st_mode & 0777) == 0600);
+    assert(lstat(probe_path, &pst) == 0);
+    assert(access(probe_path, F_OK) == 0);
     SlimeSandboxLimits conf_lim = {
         0, 3u, 0, 500u, 4096u,
         SLIME_SANDBOX_CONFINE_FS | SLIME_SANDBOX_CONFINE_NET | SLIME_SANDBOX_CONFINE_STRICT
@@ -323,7 +338,7 @@ static void test_sandbox_isolation(void) {
 #else
     assert(sb.applied_confinement != 0u);
 #endif
-    int probe_res[6] = { 0, 0, 0, 0, 0, 0 };
+    int probe_res[10] = { 0 };
     assert(slime_sandbox_call(&sb, 7u, (const uint8_t *)probe_path, strlen(probe_path) + 1u,
                               (uint8_t *)probe_res, sizeof(probe_res), &out_len, NULL, &err) == SLIME_ABI_OK);
     assert(out_len == sizeof(probe_res));
@@ -338,7 +353,10 @@ static void test_sandbox_isolation(void) {
     assert(probe_res[3] == EPERM || probe_res[3] == EACCES);
     assert(probe_res[4] == EACCES || probe_res[4] == EPERM);
     assert(probe_res[5] == EPERM || probe_res[5] == EACCES);
-    struct stat pst;
+    assert(probe_res[6] == EACCES || probe_res[6] == EPERM);
+    assert(probe_res[7] == EACCES || probe_res[7] == EPERM);
+    assert(probe_res[8] == EACCES || probe_res[8] == EPERM);
+    assert(probe_res[9] == EACCES || probe_res[9] == EPERM);
     assert(stat(probe_path, &pst) == 0 && (pst.st_mode & 0777) == 0600);
     assert(slime_sandbox_destroy(&sb, &err) == SLIME_ABI_OK);
     unlink(probe_path);
