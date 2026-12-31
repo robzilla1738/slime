@@ -8,7 +8,9 @@ type_projection_version = 1
 [[package]]
 name = "dispatch_score"
 version = "0.1.0"
-source = "sha256:7aec0553c63ec04d565ed86874a5d48bce30e7254fbf4b7fff9d4ed99a8a1f7c"
-sha256 = "7aec0553c63ec04d565ed86874a5d48bce30e7254fbf4b7fff9d4ed99a8a1f7c"
+source = "sha256:65d368dfe0b89058dc8abf425ab2e35e64374b23d8b5ade1ce184adfe3b4ce52"
+sha256 = "65d368dfe0b89058dc8abf425ab2e35e64374b23d8b5ade1ce184adfe3b4ce52"
 dependencies = []
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"

@@ -96,3 +96,30 @@ python3 -B bench/v008/packages/verify.py "$SLIME_BIN"
   - `packages/hal/mmio` (`trusted = true`) has 0 in-package `test` blocks or `@slime-obligation` tags (covered externally by `packages/hal/tools/qemu_proof.py`).
   - **Platform:** verified on macOS ARM64 only (`Linux`/`Windows` CI runs not yet linked here).
   - **Scorecard rows:** `A01`, `A03`, `A07`, `A10`, `A17`, `A18`, `A19`, `A20`, `A21`, `A22`, `A23`, `A25`, `A26`, `A39` remain open at the repository campaign level.
+
+## Wave 1I Addendum (55 In-Scope Packages Completeness)
+
+- **Branch:** `v0.1.0/feat/w1i-q06-packages-q02-everyday` (base `9d753c4b`)
+- **Compiler:** release `slime 0.0.10` (SHA-256 `d9be0000fb53ed2b3c9ddb5773f10d3ece380a071e11eb8b0222fa21d3fa86b8`)
+- **Excluded (other wave ownership):** `packages/{ml,model_import,tensor,cluster,media,dataframe,scene_3d,kernel}/`
+
+### Changes applied across all 55 in-scope packages
+
+1. **Manifest metadata (`slime.toml`):** added missing `license = "MIT OR Apache-2.0"` and `slime = ">=0.0.10"` across all 47 pre-existing packages missing them (`slime = ">=0.1.0"` is rejected with `E0201` because the current compiler reports `0.0.10`; `>=0.0.10` matches the 8 Q06 starter packages).
+2. **Documentation (`README.md`):** added concise, truthful `README.md` files for all 46 packages missing one (summary, version/edition, license, compatibility range, dependencies, grants/effects, trust boundary, public API, test count, and runnable `sh` verification commands). Updated `packages/game_sdk/README.md` test count after adding its `src/lib.slime` test block.
+3. **Runnable self-tests (`src/lib.slime` / `lib.slime`) & safety obligations:**
+   - `packages/bootstrap_tools`: 3/3 passed (`analyze_cfg` outer + nested loops, `format_bytes`, `read_manifest` / `package_profile` valid + bad edition `15`).
+   - `packages/dsp_ring`: 2/2 passed (`Ring` wrap/FIFO, `sum_array`, `delay_line_sum`, `biquad_step`, `run_dsp_kernel() == 2950`).
+   - `packages/hal/drivers`: 1/1 passed (`bme280_compensate`, `ds18b20_decode_scratchpad` valid/bad-len/bad-crc, `sx1276_frf`, `ssd1306_info`/`set_pixel`, `st7735_info`).
+   - `packages/hal/mmio` (`trusted = true`): 1/1 passed (null/alignment contract check; physical register dereference remains in `packages/hal/tools/qemu_proof.py`) plus 5 `@slime-obligation(...)` tags (`src/lib.slime` + `slime_mmio.h`, compiler reports `total_obligations = 5`, `total_extern_c = 2`, `total_trusted_packages = 1`).
+   - `packages/stream_parser`: 1/1 passed (`count_events` split vs unsplit parity + invalid JSON returns `0`).
+   - `packages/ui_kit`: 4/4 passed (`ui_words`/`ui_init`, easing/spring reduced motion, chart builders & form validation, packed search & replay journal tamper rejection).
+   - `packages/edge_science` & `packages/game_sdk`: added 1/1 `src/lib.slime` test block each because `slime test <pkg>` executes `src/lib.slime` tests directly (previously both reported `executed: 0` in `ecosystem_audit.py` despite having `tests/*.slime` sub-packages).
+4. **Lockfiles (`slime.lock`):** refreshed all 12 in-scope locked packages via `slime build --lib --offline --out <tmp>` and verified every one passes `slime check --locked --offline` (`0` errors).
+
+### Verification (`ecosystem_audit.py --strict-trusted`)
+
+- **In-scope packages (`55 / 55`):** `IN_SCOPE_ISSUES: 0` (`55/55` license, `55/55` slime compat, `55/55` README, `55/55` `check_ok`, `55/55` `verify_ok`, `55/55` `consumer_ok`, `55/55` `test_ok`, `trusted_unverified_self: []`).
+- **Whole `packages/` tree (`66` packages, `12` excluded fixtures):** `check_passed = 66/66`, `verify_passed = 66/66`, `consumer_passed = 65/65`, `packages_with_tests = 60`, `tests_passed_packages = 56/60`, `total_tests_executed = 113`, `grant_free_packages = 60`, `with_license = 55`, `with_slime_compat = 55`, `with_readme = 61`, `trusted_unverified_self = []`.
+- **Remaining out-of-scope audit failures (4):** `packages/cluster`, `packages/ml`, `packages/model_import`, `packages/tensor` (owned by other waves; untouched here).
+- **Pre-existing warning noted:** `packages/stream_parser/slime.toml` has no `edition` field and defaults to `0.4`.

@@ -305,3 +305,15 @@ pub fn game_post_frag(
 pub fn game_probe_frag(i: LitVarying) -> @location(0) vec4 {
     vec4(pbr_finish(i.coat, i.world.z), 1.0)
 }
+
+test "game_sdk world init, spawn, text3d median, and ray slab" {
+    assert game_world_words(0u32) == 0u32
+    let words = game_world_words(4u32)
+    assert words > 0u32
+    assert text3d.median3(0.75, 0.75, 0.05) == 0.75
+    assert text3d.median3(0.2, 0.8, 0.5) == 0.5
+    let (hit, t) = rayquery.ray_aabb_slab(0.5, 0.5, -2.0, 0.0, 0.0, 1.0, 0.0, 10.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    assert hit && t > 1.99 && t < 2.01
+    let (miss, _) = rayquery.ray_aabb_slab(1.5, 0.5, -2.0, 0.0, 0.0, 1.0, 0.0, 10.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    assert !miss
+}
