@@ -1,0 +1,210 @@
+//! Per-row symmetric INT8 and GGUF-compatible Q4_0 (32-weight block) quantization.
+
+use super.error.{MlError, ml_err}
+
+@copy
+pub struct QuantErrorReport {
+    pub max_abs: f64,
+    pub rmse: f64,
+    pub cosine: f64,
+    pub compression_ratio: f64,
+}
+
+pub struct QuantInt8 {
+    pub rows: usize,
+    pub cols: usize,
+    pub scales: Vec<f32>,
+    pub weights: Vec<i8>,
+}
+
+@no_alloc
+fn round_clamp_i32(x: f32, lo: i32, hi: i32) -> i32 {
+    let r = round(x)
+    let mut k = lo
+    while k < hi {
+        if (k.to_f32() + 0.5f32) > r {
+            return k
+        }
+        k += 1i32
+    }
+    hi
+}
+
+@no_alloc
+fn is_finite_f32(x: f32) -> bool {
+    x == x && abs(x) <= 3.4028234663852886e38f32
+}
+
+impl QuantInt8 {
+    /// Symmetric per-row absmax INT8 quantization (`[-127, 127]`).
+    pub fn quantize(rows: usize, cols: usize, src: [f32]) -> Result<QuantInt8, MlError> {
+        if rows == 0usize || cols == 0usize || src.len() != rows * cols {
+            return Err(ml_err(.ShapeMismatch, src.len(), 1u32))
+        }
+        let mut scales = Vec.with_capacity(rows)
+        let mut weights = Vec.with_capacity(rows * cols)
+        let mut r = 0usize
+        while r < rows {
+            let base = r * cols
+            let mut amax = 0.0f32
+            let mut c = 0usize
+            while c < cols {
+                let raw = src[base + c]
+                if !is_finite_f32(raw) { return Err(ml_err(.NonFiniteValue, base + c, 2u32)) }
+                let v = abs(raw)
+                if v > amax { amax = v }
+                c += 1usize
+            }
+            let scale = if amax == 0.0f32 { 1.0f32 } else { amax / 127.0f32 }
+            let inv = if amax == 0.0f32 { 0.0f32 } else { 127.0f32 / amax }
+            scales.push(scale)
+            let mut c2 = 0usize
+            while c2 < cols {
+                let q = round_clamp_i32(src[base + c2] * inv, -127i32, 127i32)
+                weights.push(q.to_i8())
+                c2 += 1usize
+            }
+            r += 1usize
+        }
+        Ok(QuantInt8 { rows: rows, cols: cols, scales: scales, weights: weights })
+    }
+
+    pub fn dequantize(self) -> Vec<f32> {
+        let mut out = Vec.with_capacity(self.rows * self.cols)
+        let mut r = 0usize
+        while r < self.rows {
+            let s = self.scales[r]
+            let base = r * self.cols
+            let mut c = 0usize
+            while c < self.cols {
+                out.push(self.weights[base + c].to_i32().to_f32() * s)
+                c += 1usize
+            }
+            r += 1usize
+        }
+        out
+    }
+
+    /// Direct quantized matrix-vector product `y = W_q * x` with f64 accumulation.
+    pub fn matvec(self, x: [f32]) -> Result<Vec<f32>, MlError> {
+        if x.len() != self.cols {
+            return Err(ml_err(.ShapeMismatch, x.len(), 3u32))
+        }
+        let mut y = Vec.with_capacity(self.rows)
+        let mut r = 0usize
+        while r < self.rows {
+            let base = r * self.cols
+            let mut acc = 0.0f64
+            let mut c = 0usize
+            while c < self.cols {
+                acc = acc + self.weights[base + c].to_i32().to_f64() * x[c].to_f64()
+                c += 1usize
+            }
+            y.push((acc * self.scales[r].to_f64()).to_f32())
+            r += 1usize
+        }
+        Ok(y)
+    }
+
+    @no_alloc
+    pub fn storage_bytes(self) -> usize {
+        self.scales.len() * 4usize + self.weights.len()
+    }
+}
+
+/// GGUF-compatible Q4_0 block holding 32 signed 4-bit weights (`q - 8`, `q in 0..15`)
+/// packed two nibbles per byte plus a single block scale.
+@copy
+pub struct QuantQ4Block {
+    pub scale: f32,
+    pub qs: [u8; 16],
+}
+
+impl QuantQ4Block {
+    @no_alloc
+    pub fn quantize(src: [f32; 32]) -> Result<QuantQ4Block, MlError> {
+        let mut amax = 0.0f32
+        let mut i = 0usize
+        while i < 32usize {
+            let raw = src[i]
+            if !is_finite_f32(raw) { return Err(ml_err(.NonFiniteValue, i, 10u32)) }
+            let v = abs(raw)
+            if v > amax { amax = v }
+            i += 1usize
+        }
+        let scale = if amax == 0.0f32 { 0.0f32 } else { amax / 7.0f32 }
+        let inv = if amax == 0.0f32 { 0.0f32 } else { 7.0f32 / amax }
+        let mut qs = [0u8; 16]
+        let mut j = 0usize
+        while j < 16usize {
+            let q0 = round_clamp_i32(src[j] * inv + 8.0f32, 0i32, 15i32)
+            let q1 = round_clamp_i32(src[j + 16usize] * inv + 8.0f32, 0i32, 15i32)
+            qs[j] = (q0.to_u32() | (q1.to_u32() << 4u32)).to_u8()
+            j += 1usize
+        }
+        Ok(QuantQ4Block { scale: scale, qs: qs })
+    }
+
+    @no_alloc
+    pub fn dequantize(self) -> [f32; 32] {
+        let mut out = [0.0f32; 32]
+        let mut j = 0usize
+        while j < 16usize {
+            let b = self.qs[j].to_u32()
+            let lo = (b & 0x0fu32).to_i32() - 8i32
+            let hi = ((b >> 4u32) & 0x0fu32).to_i32() - 8i32
+            out[j] = lo.to_f32() * self.scale
+            out[j + 16usize] = hi.to_f32() * self.scale
+            j += 1usize
+        }
+        out
+    }
+
+    @no_alloc
+    pub fn dot(self, x: [f32; 32]) -> f64 {
+        let mut acc = 0.0f64
+        let mut j = 0usize
+        while j < 16usize {
+            let b = self.qs[j].to_u32()
+            let lo = ((b & 0x0fu32).to_i32() - 8i32).to_f64()
+            let hi = (((b >> 4u32) & 0x0fu32).to_i32() - 8i32).to_f64()
+            acc = acc + lo * x[j].to_f64() + hi * x[j + 16usize].to_f64()
+            j += 1usize
+        }
+        acc * self.scale.to_f64()
+    }
+}
+
+@no_alloc
+pub fn measure_quant_error(orig: [f32], deq: [f32], packed_bytes: usize) -> Result<QuantErrorReport, MlError> {
+    if orig.len() == 0usize || orig.len() != deq.len() || packed_bytes == 0usize {
+        return Err(ml_err(.ShapeMismatch, orig.len(), 20u32))
+    }
+    let mut max_abs = 0.0f64
+    let mut sq_err = 0.0f64
+    let mut dot = 0.0f64
+    let mut na = 0.0f64
+    let mut nb = 0.0f64
+    let mut i = 0usize
+    while i < orig.len() {
+        let a = orig[i].to_f64()
+        let b = deq[i].to_f64()
+        let d = abs(a - b)
+        if d > max_abs { max_abs = d }
+        sq_err = sq_err + d * d
+        dot = dot + a * b
+        na = na + a * a
+        nb = nb + b * b
+        i += 1usize
+    }
+    let rmse = sqrt(sq_err / orig.len().to_f64())
+    let denom = sqrt(na) * sqrt(nb)
+    let cosine = if denom > 0.0f64 { dot / denom } else { 1.0f64 }
+    let ratio = (orig.len() * 4usize).to_f64() / packed_bytes.to_f64()
+    Ok(QuantErrorReport {
+        max_abs: max_abs,
+        rmse: rmse,
+        cosine: cosine,
+        compression_ratio: ratio,
+    })
+}
