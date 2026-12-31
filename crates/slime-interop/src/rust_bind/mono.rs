@@ -6,12 +6,12 @@ use super::traits::{STD_CLONE, STD_DEBUG, STD_DEFAULT, STD_DISPLAY, STD_ORD, STD
 use super::*;
 
 const STD_COPY: &[&[&str]] = &[&["core", "marker", "Copy"], &["std", "marker", "Copy"]];
-const STD_EQ: &[&[&str]] = &[&["core", "cmp", "Eq"], &["std", "cmp", "Eq"]];
-const STD_PARTIAL_ORD: &[&[&str]] = &[
+pub(super) const STD_EQ: &[&[&str]] = &[&["core", "cmp", "Eq"], &["std", "cmp", "Eq"]];
+pub(super) const STD_PARTIAL_ORD: &[&[&str]] = &[
     &["core", "cmp", "PartialOrd"],
     &["std", "cmp", "PartialOrd"],
 ];
-const STD_HASH: &[&[&str]] = &[&["core", "hash", "Hash"], &["std", "hash", "Hash"]];
+pub(super) const STD_HASH: &[&[&str]] = &[&["core", "hash", "Hash"], &["std", "hash", "Hash"]];
 
 const MONO_TARGETS: &[(&str, &str, usize)] = &[("u8", "u8", 16), ("i64", "i64", 8)];
 
@@ -210,7 +210,7 @@ fn collect_type_ext_crates(
     }
 }
 
-fn is_allowed_scalar_bound(doc: &CrateDoc, tid: &str) -> bool {
+pub(super) fn is_allowed_scalar_bound(doc: &CrateDoc, tid: &str) -> bool {
     is_std_item(doc, tid, STD_SIZED)
         || is_std_item(doc, tid, STD_SEND)
         || is_std_item(doc, tid, STD_SYNC)
@@ -227,18 +227,18 @@ fn is_allowed_scalar_bound(doc: &CrateDoc, tid: &str) -> bool {
         || is_std_item(doc, tid, STD_HASH)
 }
 
-fn is_marker_bound(doc: &CrateDoc, tid: &str) -> bool {
+pub(super) fn is_marker_bound(doc: &CrateDoc, tid: &str) -> bool {
     is_std_item(doc, tid, STD_SIZED)
         || is_std_item(doc, tid, STD_SEND)
         || is_std_item(doc, tid, STD_SYNC)
         || is_std_item(doc, tid, STD_UNPIN)
 }
 
-fn is_generic_param(ty: &Json, name: &str) -> bool {
+pub(super) fn is_generic_param(ty: &Json, name: &str) -> bool {
     ty.get("generic").and_then(Json::as_str) == Some(name)
 }
 
-fn is_assoc_item_of(ty: &Json, param_name: &str) -> bool {
+pub(super) fn is_assoc_item_of(ty: &Json, param_name: &str) -> bool {
     ty.get("qualified_path").is_some_and(|qp| {
         qp.get("name").and_then(Json::as_str) == Some("Item")
             && qp
@@ -247,7 +247,7 @@ fn is_assoc_item_of(ty: &Json, param_name: &str) -> bool {
     })
 }
 
-fn is_sized_bound(b: &Json) -> bool {
+pub(super) fn is_sized_bound(b: &Json) -> bool {
     b.get("trait_bound")
         .and_then(|tb| tb.get("trait"))
         .and_then(|t| t.get("path"))
