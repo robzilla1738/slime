@@ -1,6 +1,6 @@
 # Slime Reference — 09 · ABI Rules and Stability Tiers
 
-Generated numeric facts (C ABI version, trap codes `0..=17`, and trusted obligation count) live in [`docs/spec/generated/trap-codes-and-abi.md`](../generated/trap-codes-and-abi.md). Target descriptors and cartridge targets live in [`docs/spec/generated/targets.md`](../generated/targets.md).
+Generated numeric facts (C ABI version, trap codes `0..=17`, and trusted obligation count) live in [`docs/spec/generated/trap-codes-and-abi.md`](generated/trap-codes-and-abi.md). Target descriptors and cartridge targets live in [`docs/spec/generated/targets.md`](generated/targets.md).
 
 ## 1. Calling Convention and Value Layout ABI (`SL-ABI-001`)
 

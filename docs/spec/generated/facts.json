@@ -2914,6 +2914,19 @@
     {
       "effective_edition": "0.4",
       "links": [],
+      "manifest": "packages/bootstrap_tools/slime.toml",
+      "name": "bootstrap",
+      "raw_edition": "0.4",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
       "manifest": "packages/cache/slime.toml",
       "name": "cache",
       "raw_edition": "2026",
@@ -3267,6 +3280,19 @@
       "links": [],
       "manifest": "packages/rpc/slime.toml",
       "name": "rpc",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/scene_3d/slime.toml",
+      "name": "scene_3d",
       "raw_edition": "2026",
       "targets": [
         "native",
