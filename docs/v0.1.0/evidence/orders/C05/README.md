@@ -1,5 +1,63 @@
 # C05 · Prove your own code, one step at a time — Evidence
 
+## Candidate 10 rehearsal on December 31, 2026
+
+All 11 positive targets across the five requested areas proved with satisfiable preconditions and termination. All 9 negative controls produced counterexamples and ran in Slime's VM. **8 replayed their full input.** The ninth only reproduced the exact overflowing instruction. A literal requirement for a physical replay of every solver input remains open.
+
+The combined pin was `54302776` from `v0.1.0/candidate/10-check`, including #391, #392 and #398. The verifier included replay fix `8f263dd4` on that base, yielding tree `5c0f46ededeaea11a6d511fa434e5d626f45225a`. Slime CLI used the combined pin unchanged. The independent CLI fixture driver is in `55b5726d`. This was a local component run on an Apple M5 Max, arm64 macOS 27.3.1, rustc 1.100.1, Python 3.15.3 and CI-pinned Z3 4.15.4. Full release qualification remains separate.
+
+| Verified function | Total ms |
+| --- | ---: |
+| Binary search lower_bound | 64 |
+| Map erase_index, all four loops | 4,497 |
+| Ring try_push / pop / push_overwrite | 1,124 / 583 / 2,257 |
+| Shop charge_units / checkout_status | 21 / 27 |
+| Shop remaining_after_debit / reserve / commit_checkout | 20 / 188 / 57 |
+| HTTP content length parser | 20 |
+
+The per-target clock includes all rungs. The slowest counterexample took 1,132 ms. The original 10,000 ms order limit and default solver budget are unchanged. All 48 verifier tests and 7 contract syntax tests passed, along with strict verifier Clippy. The 9 snippets grew from 4,297 to 4,331 bytes total. The debug verifier executable was 7,678,304 bytes.
+
+### Replay details
+
+On the combined pin before the fix, Shop reserve could not compile because its linear token escaped unconsumed. The ring test substituted an empty buffer and violated its precondition. Inline controls also depended on source embedded in the verifier. The new driver requires the exact generated test name, one fresh execution and the expected VM trap. It rejects compile failures. It appends snippets to temporary copies of the actual modules and Shop package. For the map it preserves the original erase function verbatim and omits the preceding built-in impl that user modules cannot define. Emitted inline controls now include their source.
+
+The binary search and payment status controls raised `AssertFailed`. The map scan raised `OutOfBounds`. Map erase, reserve, commit, the content length parser and the SQL parameter parser raised `IntegerOverflow` on the original function. The ring control has symbolic capacity 18,446,744,071,427,850,226 elements. Both head and count were below capacity, but adding 9,223,372,036,854,775,722 and 9,223,372,036,854,775,947 exceeded 64-bit usize. Materializing that many i64 elements is impossible in a 64-bit address space. The verifier evaluated the real preconditions and traced the operands up to the first checked overflow using only the length. The Slime VM executed the addition and raised `IntegerOverflow`. The driver checks its operands against the witness. The report keeps `replay_confirmed=false` for this control. An unknown element read or excluded input cannot supply this projection.
+
+### Reproduction
+
+Run in a fresh checkout with both refs fetched, the Rust dependencies cached, and the workspace LLVM toolchain on PATH. The first commit `edd2a9a5` captured the emitter failures. One negative fixture needed a statement separator in `8f263dd4`.
+
+```sh
+git switch --detach 54302776519441b7c21c6b2d52096f34304f4384
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
+proof=$(mktemp -d)
+python3 -m venv "$proof/env"
+"$proof/env/bin/python" -m pip install --require-hashes -r .github/actions/workspace-tools/z3.lock
+export PATH="$proof/env/bin:$PATH"
+z3 --version
+cargo build --offline --locked -p slime-cli --bin slime
+git merge --no-edit 8f263dd42a6e24411b1ad926ccdfbf39cfcd8e25
+git rev-parse 'HEAD^{tree}'
+git show 55b5726d:crates/slime-verify/tests/replay_controls.py > "$proof/replay_controls.py"
+cargo build --locked --offline -p slime-verify
+target/debug/slime-verify targets --repo . --json --emit-tests "$proof/controls" > "$proof/targets.json"
+python3 "$proof/replay_controls.py" target/debug/slime "$proof/targets.json" "$proof/controls"
+cargo test --locked --offline -p slime-verify --no-fail-fast -- --test-threads=1
+cargo test --locked --offline -p slime-syntax --test c05_contracts_roundtrip --test c05_contracts_syntax --test c05_review_contracts_adversarial -- --test-threads=1
+cargo clippy --locked --offline -p slime-verify --all-targets --no-deps -- -D warnings
+```
+
+The local artifacts remain outside Git. Their SHA-256 digests are listed below.
+
+| Artifact | Digest |
+| --- | --- |
+| targets.json | `c5b3c6197e8f107ad6944619bb4e5e91184099e922681b978949277596b411e5` |
+| CLI replay log | `9f246ed6872f815ac6edde0fcbc87627d642ba70ed2a2fc40549b589f56dbbcb` |
+| Verifier tests | `3c35ceda3d04ce1fe25d08ed948f8c2a9d23962fe912bf305dcb4ea1eb9ad527` |
+| Syntax tests | `d1dd142a5a31a23425bcb1121e11cc168990c6dbe305e26976b1127eb969e2ff` |
+
+## Earlier rounds
+
 - **Agent:** `c05-builder`
 - **Branch:** `v0.1.0/work/C05-prove-your-own-code-one-step-at-a-time` (PR #132)
 - **Started from:** `origin/v0.1.0/integration` at `4d40f7791175dfcbfe8fb8a12fa9ebd44320fbbb`
