@@ -777,7 +777,7 @@ fn verify_with_branch_splits(
                             // falls back to standalone `WorkItem::Qf` (and then `WorkItem::All`).
                             let mut combined = String::new();
                             for (idx, job) in bucket.iter().enumerate() {
-                                let q = match qf_aufbv_to_auflia(&job.0) {
+                                let q = match render_auflia(&job.0, AufliaCheck::Retry) {
                                     Some((lia, _)) => lia,
                                     None => job.0.clone(),
                                 };
@@ -5945,6 +5945,15 @@ fn append_auflia_goal(ctx: &mut AufliaCtx, goal: &Sexp, out: &mut String) -> Opt
 /// Unsupported positive top-level conjuncts (e.g. `bvand`) are soundly dropped and flagged via
 /// the returned `dropped` boolean so callers can fall back to `QF_AUFBV` when non-`unsat`.
 fn qf_aufbv_to_auflia(script: &str) -> Option<(String, bool)> {
+    render_auflia(script, AufliaCheck::Default)
+}
+
+enum AufliaCheck {
+    Default,
+    Retry,
+}
+
+fn render_auflia(script: &str, check: AufliaCheck) -> Option<(String, bool)> {
     let forms = parse_sexps(script);
     let mut ctx = AufliaCtx::new();
     let mut out = String::from("(set-logic QF_AUFLIA)\n");
@@ -6034,7 +6043,18 @@ fn qf_aufbv_to_auflia(script: &str) -> Option<(String, bool)> {
         out.push_str(&fmt_bvand_bound(&uf, &a, &b, pow2_cap.as_deref()));
     }
     out.push_str(&body);
-    out.push_str("(check-sat)\n");
+    out.push_str(match check {
+        AufliaCheck::Default => "(check-sat)\n",
+        // Wraparound arithmetic creates nested conditionals inside array
+        // indices. For a retry, simplify the guards, lift term ITEs, then
+        // propagate the resulting equations before the same SMT check.
+        // Only UNSAT retires a retry. All other outcomes take the original
+        // standalone path, including exact bitvector fallback.
+        AufliaCheck::Retry => concat!(
+            "(check-sat-using (then simplify propagate-values solve-eqs ",
+            "elim-term-ite simplify propagate-values solve-eqs smt))\n"
+        ),
+    });
     Some((out, dropped || ctx.approx))
 }
 
