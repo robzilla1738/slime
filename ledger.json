@@ -680,6 +680,12 @@
     "tools/traceability"
    ]
   },
+  "X08": {
+   "agent": "helium-x08",
+   "branch": "v0.1.0/work/X08-serve-an-end-to-end-product",
+   "since": "2026-12-31T19:57:25Z",
+   "until": "2027-01-01T07:57:25Z"
+  },
   "Y03": {
    "agent": "helium-y03",
    "branch": "v0.1.0/work/Y03-give-application-authors-a-shared-ui-cor",
