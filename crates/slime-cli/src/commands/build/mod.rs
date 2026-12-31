@@ -901,10 +901,16 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
                         clang_cmd.arg(flag);
                     }
-                    if !slime_llvm::driver::is_windows_triple(&opts.native_triple) {
-                        clang_cmd.arg("-fPIC");
-                    }
+                    // Clang's MSVC-compatible incremental linking mode stamps
+                    // COFF objects with the wall clock, even under SOURCE_DATE_EPOCH.
+                    // Use the same object policy for every member of the archive.
+                    let object_flags: &[&str] = if slime_llvm::driver::is_windows_triple(&opts.native_triple) {
+                        &["-mno-incremental-linker-compatible"]
+                    } else {
+                        &["-fPIC"]
+                    };
                     let clang_result = clang_cmd
+                        .args(object_flags)
                         .args([opts.opt_level.as_flag(), "-c", "-x", "ir"])
                         .arg(&ll)
                         .arg("-o")
@@ -929,28 +935,24 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     }
                     let cr_dir = out_dir.join(".slime_cr_tmp");
                     let _ = fs::create_dir_all(&cr_dir);
-                    let pic_flags: &[&str] = if slime_llvm::driver::is_windows_triple(&opts.native_triple) {
-                        &[]
-                    } else {
-                        &["-fPIC"]
-                    };
                     let cr_objs = slime_llvm::compile_cr_math_objects(
                         &cr_dir,
                         &lib_ir,
                         is_cross_target.then_some(opts.native_triple.as_str()),
-                        pic_flags,
+                        object_flags,
                     )
                         .map_err(|e| {
                             let _ = fs::remove_dir_all(&cr_dir);
                             e.to_string()
                         })?;
                     let archive_out = out_dir.join(format!("lib{stem}.a"));
-                    let ar_out = crate::native_output::archive(&archive_out, &obj_out, &cr_objs)
-                        .map_err(|e| format!("failed to invoke `ar`: {e}"))?;
+                    let archiver = crate::native_output::archiver(&opts.native_triple);
+                    let ar_out = crate::native_output::archive(&archive_out, &obj_out, &cr_objs, archiver)
+                        .map_err(|e| format!("failed to invoke `{archiver}`: {e}"))?;
                     let _ = fs::remove_dir_all(&cr_dir);
                     if !ar_out.status.success() {
                         return Err(format!(
-                            "`ar` failed:\n{}",
+                            "`{archiver}` failed:\n{}",
                             String::from_utf8_lossy(&ar_out.stderr)
                         ).into());
                     }

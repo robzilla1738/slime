@@ -119,13 +119,13 @@ impl Key {
         Ok(key)
     }
 
-    fn native() -> io::Result<Self> {
+    fn native(triple: &str) -> io::Result<Self> {
         // Apple dispatcher resolution can take almost as long as hashing
         // Slime itself. Both inputs are independent and both must succeed
         // before consulting the record, still under the output writer lock.
         let archiver = || -> io::Result<_> {
             let mut key = Key::default();
-            key.tool(if cfg!(windows) { "llvm-ar" } else { "ar" })?;
+            key.tool(crate::native_output::archiver(triple))?;
             Ok(key.0.finalize())
         };
         let compiler = || Key::compiler("slime-native-v3");
@@ -273,7 +273,7 @@ impl Slot {
         if req.debug || opts.target_cpu == TargetCpu::Native {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        let mut key = Key::native()?;
+        let mut key = Key::native(&opts.native_triple)?;
         // Include each option even when it currently has no effect. The
         // encoding is local to this exact compiler executable.
         format!("{:?} {opts:?}", req.target).hash(&mut key);

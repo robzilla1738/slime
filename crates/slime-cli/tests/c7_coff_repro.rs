@@ -1,24 +1,8 @@
 //! Exercise the Windows object writer even when CI runs on a Unix host.
 
 use std::fs;
-use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-fn archive_member(archive: &Path, name: &str) -> Vec<u8> {
-    let result = Command::new("llvm-ar")
-        .arg("p")
-        .arg(archive)
-        .arg(name)
-        .output()
-        .expect("read COFF archive");
-    assert!(
-        result.status.success() && !result.stdout.is_empty(),
-        "missing {name}: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    result.stdout
-}
 
 fn check_coff(bytes: &[u8]) {
     assert!(bytes.len() >= 20);
@@ -26,8 +10,7 @@ fn check_coff(bytes: &[u8]) {
     assert_eq!(&bytes[4..8], &[0; 4], "COFF TimeDateStamp must be zero");
 }
 
-#[test]
-fn windows_library_has_reproducible_ir_and_math_objects() {
+fn check_archive(triple: &str, check_object: fn(&[u8])) {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -46,21 +29,38 @@ fn windows_library_has_reproducible_ir_and_math_objects() {
             "--target",
             "native",
             "--target-triple",
-            "x86_64-pc-windows-msvc",
+            triple,
             "--out",
         ])
         .arg(&out)
         .output()
-        .expect("build Windows library");
+        .expect("build native library");
     assert!(
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
     let object = fs::read(out.join("libmath.o")).unwrap();
-    check_coff(&object);
-    let archive = out.join("libmath.a");
-    assert_eq!(archive_member(&archive, "libmath.o"), object);
-    check_coff(&archive_member(&archive, "slime_math_fmod.o"));
+    check_object(&object);
+    let status = Command::new("llvm-ar")
+        .current_dir(&root)
+        .args(["x", "out/libmath.a"])
+        .status()
+        .expect("extract native archive");
+    assert!(status.success());
+    assert_eq!(fs::read(root.join("libmath.o")).unwrap(), object);
+    check_object(&fs::read(root.join("slime_math_fmod.o")).unwrap());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn windows_library_has_reproducible_ir_and_math_objects() {
+    check_archive("x86_64-pc-windows-msvc", check_coff);
+}
+
+#[test]
+fn linux_library_retains_elf_ir_and_math_objects() {
+    check_archive("x86_64-unknown-linux-gnu", |bytes| {
+        assert!(bytes.starts_with(b"\x7fELF"));
+    });
 }
