@@ -385,6 +385,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/P02/README.md",
    "reviewer": "p02-reviewer"
   },
+  "P03": {
+   "at": "2026-12-31T19:55:28Z",
+   "author": "hirfix",
+   "commit": "6129c3f7e1e921112be89a8d1b595fa6b8590e65",
+   "evidence": "docs/v0.1.0/evidence/orders/P03/README.md",
+   "reviewer": "codex-root"
+  },
   "P04": {
    "at": "2026-12-30T13:23:45Z",
    "author": "p04-builder",
@@ -1101,27 +1108,6 @@
     "crates/slime-vm/src/compute_graph_plan.rs",
     "crates/slime-vm/src/compute_recovery.rs",
     "crates/slime-vm/src/lib.rs"
-   ]
-  },
-  "P03": {
-   "agent": "hirfix",
-   "branch": "v0.1.0/work/P03-offer-compatibility-checks-before-an-upg",
-   "commit": "5bf8414681c746926595199e8be53ef43a26e9a4",
-   "evidence": "docs/v0.1.0/evidence/orders/P03/README.md",
-   "since": "2026-12-31T18:53:49Z",
-   "submitted": "2026-12-31T19:10:56Z",
-   "writes": [
-    "bench/v008/upgrade",
-    "bench/v010/upgrade",
-    "crates/slime-cli/src/commands/upgrade_diff",
-    "crates/slime-cli/src/upgrade",
-    "crates/slime-cli/src/upgrade.rs",
-    "crates/slime-cli/tests/golden/commands/completions/output.txt",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-pkg/src/compile.rs",
-    "crates/slime-pkg/src/iface.rs",
-    "crates/slime-pkg/src/upgrade",
-    "crates/slime-pkg/src/upgrade.rs"
    ]
   },
   "P09": {
