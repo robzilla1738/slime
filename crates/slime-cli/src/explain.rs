@@ -15,12 +15,16 @@ pub(crate) enum ExplainArgs {
     List { json: bool },
     Entry { query: String, json: bool },
     Codegen(crate::codegen_explain::CodegenArgs),
+    Perf(crate::perf_explain::PerfArgs),
 }
 
 impl ExplainArgs {
     pub(crate) fn parse(args: &[String]) -> Result<Self, String> {
         if args.first().map(String::as_str) == Some("codegen") {
             return crate::codegen_explain::CodegenArgs::parse(&args[1..]).map(Self::Codegen);
+        }
+        if args.first().map(String::as_str) == Some("perf") {
+            return crate::perf_explain::PerfArgs::parse(&args[1..]).map(Self::Perf);
         }
         let mut list = false;
         let mut json = false;
@@ -47,7 +51,7 @@ impl ExplainArgs {
             return Ok(Self::List { json });
         }
         let query = query.ok_or_else(|| {
-            "usage: slime explain <E0xxx|E_*|topic> [--json]  (or `--list`, or `codegen <file|pkg> --fn <NAME> [--target native|web|gpu] [--json]`)"
+            "usage: slime explain <E0xxx|E_*|topic> [--json]  (or `--list`, or `codegen <file|pkg> --fn <NAME> [--target native|web|gpu] [--json]`, or `perf <file|pkg|recording.slimerun|trace.json> [OPTIONS] [--json]`)"
                 .to_owned()
         })?;
         Ok(Self::Entry { query, json })
@@ -56,6 +60,7 @@ impl ExplainArgs {
     pub(crate) fn run(self) -> Result<i32, String> {
         match self {
             Self::Codegen(args) => args.run(),
+            Self::Perf(args) => args.run(),
             Self::List { json } => {
                 if json {
                     println!("{}", list_json());
