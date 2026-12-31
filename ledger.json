@@ -660,6 +660,21 @@
   }
  },
  "active": {
+  "F04": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/F04-make-the-demonstration-independently-rep",
+   "commit": "5120d88020e62ec5dcaf84f89a8bcaa9fd76a203",
+   "evidence": "docs/v0.1.0/evidence/orders/F04/README.md",
+   "returned": "PR #550 (5120d880): Blind test review_birch_f04_adversarial.mjs (4/5 passed, 1 failed) caught symlink escape in generated verify.mjs (tools/demo/build_f04_kit.mjs:464-483): listKitFiles() and manifest verification use statSync/readFileSync which follow symlinks instead of rejecting symlinks via lstatSync().isSymbolicLink(). Replacing WALKTHROUGH.md with a symlink pointing outside the kit to identical content passes verify.mjs silently.",
+   "since": "2026-12-31T22:01:14Z",
+   "submitted": "2026-12-31T22:05:50Z",
+   "until": "2027-01-01T10:07:24Z",
+   "writes": [
+    "bench/v010/f04",
+    "docs/v0.1.0/evidence/orders/F04",
+    "tools/demo"
+   ]
+  },
   "Q03": {
    "agent": "helium-y10",
    "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
@@ -1385,19 +1400,6 @@
   }
  },
  "review": {
-  "F04": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/F04-make-the-demonstration-independently-rep",
-   "commit": "5120d88020e62ec5dcaf84f89a8bcaa9fd76a203",
-   "evidence": "docs/v0.1.0/evidence/orders/F04/README.md",
-   "since": "2026-12-31T22:01:14Z",
-   "submitted": "2026-12-31T22:05:50Z",
-   "writes": [
-    "bench/v010/f04",
-    "docs/v0.1.0/evidence/orders/F04",
-    "tools/demo"
-   ]
-  },
   "Q05": {
    "agent": "helium-k02",
    "branch": "v0.1.0/work/Q05-teach-from-working-applications",
