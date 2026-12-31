@@ -52,3 +52,26 @@ test("loop pass distinguishes unreachable edges, nesting and structural edits", 
   cfg[3] = [4];
   assert.equal(tools.analyze(cfg, 0).loops.length, 1);
 });
+
+test("retain the indentation that selects subtraction and logical-or continuation", async () => {
+  const tools = await load();
+  const leading = 'fn f(a:i32)->i32 {\n  a\n\t/* subtract */ - 1\n}\n';
+  assert.equal(tools.format(leading), 'fn f(a: i32)->i32 {\n  a\n    /* subtract */ - 1\n}\n');
+  const or = 'fn g(a: bool) -> bool {\r\n  a\r\n    || false\r\n}\r\n';
+  assert.equal(tools.format(or), or);
+  const interpolation = String.raw`fn f() -> str { "{if true { "one:2" } else { "a=  b" }}" }`;
+  assert.equal(tools.format(interpolation, "0.5"), interpolation + "\n");
+});
+
+test("reject broken nested manifests without losing large integer fidelity", async () => {
+  const tools = await load();
+  const doc = tools.manifest('x=[-9_223_372_036_854_775_808,9223372036854775807,{a.b=1}]\n["__proto__"]\nkey="ok"');
+  assert.equal(doc.x[0], -9223372036854775808n);
+  assert.equal(doc.x[1], 9223372036854775807n);
+  assert.equal(doc.x[2].a.b, 1);
+  assert.equal(doc.__proto__.key, "ok");
+  for (const bad of ["x=9223372036854775808", "x=[1,,]", "[a", "b=1\n[b]", "a={x=1,x=2}"]) {
+    assert.throws(() => tools.manifest(bad), /line /);
+  }
+});
+
