@@ -17,8 +17,9 @@ use std::process::Command;
 
 use slime_llvm::{emit_module, CodegenOptions, OptLevel, Target, TrapMode};
 use slime_mir::{
-    verify_module, BinOp, ConstValue, FuncId, Function, GlobalDef, GlobalId, MirIntrinsic, Module,
-    Operand, Place, Rvalue, Span, Statement, Terminator, TrapCode, Type,
+    verify_module, AggregateKind, BinOp, ConstValue, FuncId, Function, GlobalDef, GlobalId,
+    MirIntrinsic, Module, Operand, Place, Projection, Rvalue, Span, Statement, Terminator,
+    TrapCode, Type,
 };
 
 struct TempDir(PathBuf);
@@ -698,4 +699,324 @@ fn wasm32_100k_parked_tasks_under_1070_bytes_each() {
         OptLevel::O2,
     );
     eprintln!("S04 wasm32 scale: {out}");
+}
+
+#[test]
+fn poisoned_lock_parked_waiters_never_enter_critical_section() {
+    let mut m = Module::new("s04_wasm_poison_parked");
+    let g_lk = add_u64_global(&mut m, "g_lk");
+    let g_ch = add_u64_global(&mut m, "g_ch");
+    let g_entered = add_u64_global(&mut m, "g_entered");
+
+    let ch_new = add_intr(&mut m, "ch_new", vec![("cap", Type::U64)], Type::U64, MirIntrinsic::ChanNew { elem_ty: Type::U64 });
+    let ch_rw = add_intr(&mut m, "ch_rw", vec![("h", Type::U64), ("dl", Type::U64), ("out", Type::Ref { mutable: true, inner: Box::new(Type::U64) })], Type::I32, MirIntrinsic::ChanRecvWait { elem_ty: Type::U64 });
+    let ch_sw = add_intr(&mut m, "ch_sw", vec![("h", Type::U64), ("v", Type::U64), ("dl", Type::U64), ("rej", Type::Ref { mutable: true, inner: Box::new(Type::U64) })], Type::I32, MirIntrinsic::ChanSendWait { elem_ty: Type::U64 });
+    let lk_new = add_intr(&mut m, "lk_new", vec![("init", Type::U64)], Type::U64, MirIntrinsic::LockNew { elem_ty: Type::U64 });
+    let lk_acq = add_intr(&mut m, "lk_acq", vec![("h", Type::U64)], Type::Unit, MirIntrinsic::LockAcquire);
+    let lk_rel = add_intr(&mut m, "lk_rel", vec![("h", Type::U64)], Type::Unit, MirIntrinsic::LockRelease);
+    let at_new = add_intr(&mut m, "at_new", vec![("v", Type::U64)], Type::U64, MirIntrinsic::AtomicU64New);
+    let at_load = add_intr(&mut m, "at_load", vec![("h", Type::U64)], Type::U64, MirIntrinsic::AtomicU64Load);
+    let at_store = add_intr(&mut m, "at_store", vec![("h", Type::U64), ("v", Type::U64)], Type::Unit, MirIntrinsic::AtomicU64Store);
+
+    let mut cb_hold_trap = Function::new("cb_hold_trap", Type::U64, sp());
+    cb_hold_trap.add_param("pay", Type::Ref { mutable: true, inner: Box::new(Type::U64) }, true, sp());
+    let ht_ch = cb_hold_trap.add_param("ch", Type::U64, false, sp());
+    let ht_sl = cb_hold_trap.add_local("sl", Type::U64, true, sp());
+    let ht_rf = cb_hold_trap.add_local("rf", Type::Ref { mutable: true, inner: Box::new(Type::U64) }, false, sp());
+    let b0 = cb_hold_trap.add_block();
+    let b1 = cb_hold_trap.add_block();
+    cb_hold_trap.block_mut(b0).push(Statement::Assign { place: Place::local(ht_sl), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span: sp() });
+    cb_hold_trap.block_mut(b0).push(Statement::Assign { place: Place::local(ht_rf), rvalue: Rvalue::Borrow { mutable: true, place: Place::local(ht_sl) }, span: sp() });
+    call_ret(&mut cb_hold_trap, b0, ch_rw, vec![Operand::copy_local(ht_ch), Operand::Const(ConstValue::U64(u64::MAX)), Operand::copy_local(ht_rf)], None, b1);
+    cb_hold_trap.block_mut(b1).set_term(Terminator::Trap { code: TrapCode::Panic, span: sp() });
+    let cb_hold_trap_id = m.add_function(cb_hold_trap);
+    let lk_with_hold_trap = add_intr(&mut m, "lk_with_hold_trap", vec![("lk", Type::U64), ("ch", Type::U64)], Type::U64, MirIntrinsic::LockWith { elem_ty: Type::U64, callback: cb_hold_trap_id });
+
+    let mut cb_mark = Function::new("cb_mark", Type::U64, sp());
+    cb_mark.add_param("pay", Type::Ref { mutable: true, inner: Box::new(Type::U64) }, true, sp());
+    cb_mark.add_param("ctx", Type::U64, false, sp());
+    let cm_h = cb_mark.add_local("h", Type::U64, false, sp());
+    let cm_v = cb_mark.add_local("v", Type::U64, false, sp());
+    let cm_n = cb_mark.add_local("n", Type::U64, false, sp());
+    let b0 = cb_mark.add_block();
+    let b1 = cb_mark.add_block();
+    let b2 = cb_mark.add_block();
+    cb_mark.block_mut(b0).push(Statement::Assign { place: Place::local(cm_h), rvalue: Rvalue::ReadGlobal(g_entered), span: sp() });
+    call_ret(&mut cb_mark, b0, at_load, vec![Operand::copy_local(cm_h)], Some(cm_v), b1);
+    cb_mark.block_mut(b1).push(Statement::Assign { place: Place::local(cm_n), rvalue: Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(cm_v), rhs: Operand::Const(ConstValue::U64(1)) }, span: sp() });
+    call_ret(&mut cb_mark, b1, at_store, vec![Operand::copy_local(cm_h), Operand::copy_local(cm_n)], None, b2);
+    cb_mark.block_mut(b2).set_term(Terminator::Return { value: Operand::copy_local(cm_n), span: sp() });
+    let cb_mark_id = m.add_function(cb_mark);
+    let lk_with_mark = add_intr(&mut m, "lk_with_mark", vec![("lk", Type::U64), ("ctx", Type::U64)], Type::U64, MirIntrinsic::LockWith { elem_ty: Type::U64, callback: cb_mark_id });
+
+    let mut holder = Function::new("holder", Type::I32, sp());
+    holder.add_param("ctx", Type::U64, false, sp());
+    let h_lk = holder.add_local("lk", Type::U64, false, sp());
+    let h_ch = holder.add_local("ch", Type::U64, false, sp());
+    let b0 = holder.add_block();
+    let b1 = holder.add_block();
+    holder.block_mut(b0).push(Statement::Assign { place: Place::local(h_lk), rvalue: Rvalue::ReadGlobal(g_lk), span: sp() });
+    holder.block_mut(b0).push(Statement::Assign { place: Place::local(h_ch), rvalue: Rvalue::ReadGlobal(g_ch), span: sp() });
+    call_ret(&mut holder, b0, lk_with_hold_trap, vec![Operand::copy_local(h_lk), Operand::copy_local(h_ch)], None, b1);
+    holder.block_mut(b1).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span: sp() });
+    let holder_id = m.add_function(holder);
+
+    let mut waiter_with = Function::new("waiter_with", Type::I32, sp());
+    waiter_with.add_param("ctx", Type::U64, false, sp());
+    let ww_lk = waiter_with.add_local("lk", Type::U64, false, sp());
+    let b0 = waiter_with.add_block();
+    let b1 = waiter_with.add_block();
+    waiter_with.block_mut(b0).push(Statement::Assign { place: Place::local(ww_lk), rvalue: Rvalue::ReadGlobal(g_lk), span: sp() });
+    call_ret(&mut waiter_with, b0, lk_with_mark, vec![Operand::copy_local(ww_lk), Operand::Const(ConstValue::U64(0))], None, b1);
+    waiter_with.block_mut(b1).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span: sp() });
+    let waiter_with_id = m.add_function(waiter_with);
+
+    let mut waiter_acq = Function::new("waiter_acq", Type::I32, sp());
+    waiter_acq.add_param("ctx", Type::U64, false, sp());
+    let wa_lk = waiter_acq.add_local("lk", Type::U64, false, sp());
+    let wa_h = waiter_acq.add_local("h", Type::U64, false, sp());
+    let wa_v = waiter_acq.add_local("v", Type::U64, false, sp());
+    let wa_n = waiter_acq.add_local("n", Type::U64, false, sp());
+    let b0 = waiter_acq.add_block();
+    let b1 = waiter_acq.add_block();
+    let b2 = waiter_acq.add_block();
+    let b3 = waiter_acq.add_block();
+    let b4 = waiter_acq.add_block();
+    waiter_acq.block_mut(b0).push(Statement::Assign { place: Place::local(wa_lk), rvalue: Rvalue::ReadGlobal(g_lk), span: sp() });
+    waiter_acq.block_mut(b0).push(Statement::Assign { place: Place::local(wa_h), rvalue: Rvalue::ReadGlobal(g_entered), span: sp() });
+    call_ret(&mut waiter_acq, b0, lk_acq, vec![Operand::copy_local(wa_lk)], None, b1);
+    call_ret(&mut waiter_acq, b1, at_load, vec![Operand::copy_local(wa_h)], Some(wa_v), b2);
+    waiter_acq.block_mut(b2).push(Statement::Assign { place: Place::local(wa_n), rvalue: Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(wa_v), rhs: Operand::Const(ConstValue::U64(1)) }, span: sp() });
+    call_ret(&mut waiter_acq, b2, at_store, vec![Operand::copy_local(wa_h), Operand::copy_local(wa_n)], None, b3);
+    call_ret(&mut waiter_acq, b3, lk_rel, vec![Operand::copy_local(wa_lk)], None, b4);
+    waiter_acq.block_mut(b4).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span: sp() });
+    let waiter_acq_id = m.add_function(waiter_acq);
+
+    let mut trigger = Function::new("trigger", Type::I32, sp());
+    trigger.add_param("ctx", Type::U64, false, sp());
+    let tr_ch = trigger.add_local("ch", Type::U64, false, sp());
+    let tr_rej = trigger.add_local("rej", Type::U64, true, sp());
+    let tr_rr = trigger.add_local("rr", Type::Ref { mutable: true, inner: Box::new(Type::U64) }, false, sp());
+    let b0 = trigger.add_block();
+    let b1 = trigger.add_block();
+    trigger.block_mut(b0).push(Statement::Assign { place: Place::local(tr_ch), rvalue: Rvalue::ReadGlobal(g_ch), span: sp() });
+    trigger.block_mut(b0).push(Statement::Assign { place: Place::local(tr_rej), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span: sp() });
+    trigger.block_mut(b0).push(Statement::Assign { place: Place::local(tr_rr), rvalue: Rvalue::Borrow { mutable: true, place: Place::local(tr_rej) }, span: sp() });
+    call_ret(&mut trigger, b0, ch_sw, vec![Operand::copy_local(tr_ch), Operand::Const(ConstValue::U64(1)), Operand::Const(ConstValue::U64(u64::MAX)), Operand::copy_local(tr_rr)], None, b1);
+    trigger.block_mut(b1).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span: sp() });
+    let trigger_id = m.add_function(trigger);
+
+    let scope_pp = add_intr(&mut m, "scope_pp", vec![("ctx", Type::U64)], Type::I32, MirIntrinsic::TaskScopeRun { tasks: vec![holder_id, waiter_with_id, waiter_acq_id, trigger_id], on_cancel: vec![] });
+
+    let mut test_fn = Function::new("test_poison_parked", Type::I32, sp());
+    test_fn.is_pub = true;
+    let lk = test_fn.add_local("lk", Type::U64, false, sp());
+    let ch = test_fn.add_local("ch", Type::U64, false, sp());
+    let en = test_fn.add_local("en", Type::U64, false, sp());
+    let rc = test_fn.add_local("rc", Type::I32, false, sp());
+    let ev = test_fn.add_local("ev", Type::U64, false, sp());
+    let bad = test_fn.add_local("bad", Type::Bool, false, sp());
+    let b0 = test_fn.add_block();
+    let b1 = test_fn.add_block();
+    let b2 = test_fn.add_block();
+    let b3 = test_fn.add_block();
+    let b4 = test_fn.add_block();
+    let b_bad = test_fn.add_block();
+    let b_ok = test_fn.add_block();
+    call_ret(&mut test_fn, b0, lk_new, vec![Operand::Const(ConstValue::U64(0))], Some(lk), b1);
+    call_ret(&mut test_fn, b1, ch_new, vec![Operand::Const(ConstValue::U64(1))], Some(ch), b2);
+    call_ret(&mut test_fn, b2, at_new, vec![Operand::Const(ConstValue::U64(0))], Some(en), b3);
+    test_fn.block_mut(b3).push(Statement::WriteGlobal { global: g_lk, value: Operand::copy_local(lk), span: sp() });
+    test_fn.block_mut(b3).push(Statement::WriteGlobal { global: g_ch, value: Operand::copy_local(ch), span: sp() });
+    test_fn.block_mut(b3).push(Statement::WriteGlobal { global: g_entered, value: Operand::copy_local(en), span: sp() });
+    call_ret(&mut test_fn, b3, scope_pp, vec![Operand::Const(ConstValue::U64(0))], Some(rc), b4);
+    call_ret(&mut test_fn, b4, at_load, vec![Operand::copy_local(en)], Some(ev), b_ok);
+    let b_ret = test_fn.add_block();
+    test_fn.block_mut(b_ok).push(Statement::Assign { place: Place::local(bad), rvalue: Rvalue::BinaryOp { op: BinOp::Ne, lhs: Operand::copy_local(ev), rhs: Operand::Const(ConstValue::U64(0)) }, span: sp() });
+    test_fn.block_mut(b_ok).set_term(Terminator::Branch { cond: Operand::copy_local(bad), then_block: b_bad, else_block: b_ret, span: sp() });
+    test_fn.block_mut(b_bad).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(999)), span: sp() });
+    test_fn.block_mut(b_ret).set_term(Terminator::Return { value: Operand::copy_local(rc), span: sp() });
+    let test_id = m.add_function(test_fn);
+    m.entry_points.push(test_id);
+
+    let out = compile_and_run_wasm(
+        &m,
+        &["test_poison_parked"],
+        "const r=e.test_poison_parked();console.log(r);if(r!==5)process.exit(1);",
+        OptLevel::O2,
+    );
+    assert_eq!(out, "5");
+}
+
+#[test]
+fn non_plain_dst_dead_after_suspend_spills_at_o0_and_o2() {
+    let mut m = Module::new("s04_wasm_dst_spill");
+    let g_ch = add_u64_global(&mut m, "g_ch");
+    let g_out = add_u64_global(&mut m, "g_out");
+    let g_seed = add_u64_global(&mut m, "g_seed");
+
+    let ch_new = add_intr(&mut m, "ch_new", vec![("cap", Type::U64)], Type::U64, MirIntrinsic::ChanNew { elem_ty: Type::U64 });
+    let ch_rw = add_intr(&mut m, "ch_rw", vec![("h", Type::U64), ("dl", Type::U64), ("out", Type::Ref { mutable: true, inner: Box::new(Type::U64) })], Type::I32, MirIntrinsic::ChanRecvWait { elem_ty: Type::U64 });
+    let ch_sw = add_intr(&mut m, "ch_sw", vec![("h", Type::U64), ("v", Type::U64), ("dl", Type::U64), ("rej", Type::Ref { mutable: true, inner: Box::new(Type::U64) })], Type::I32, MirIntrinsic::ChanSendWait { elem_ty: Type::U64 });
+    let at_new = add_intr(&mut m, "at_new", vec![("v", Type::U64)], Type::U64, MirIntrinsic::AtomicU64New);
+    let at_load = add_intr(&mut m, "at_load", vec![("h", Type::U64)], Type::U64, MirIntrinsic::AtomicU64Load);
+    let at_store = add_intr(&mut m, "at_store", vec![("h", Type::U64), ("v", Type::U64)], Type::Unit, MirIntrinsic::AtomicU64Store);
+
+    let mut sub = Function::new("sub_coro", Type::U64, sp());
+    let s_ch = sub.add_param("ch", Type::U64, false, sp());
+    let s_val = sub.add_param("val", Type::U64, false, sp());
+    let s_sl = sub.add_local("sl", Type::U64, true, sp());
+    let s_rf = sub.add_local("rf", Type::Ref { mutable: true, inner: Box::new(Type::U64) }, false, sp());
+    let b0 = sub.add_block();
+    let b1 = sub.add_block();
+    sub.block_mut(b0).push(Statement::Assign { place: Place::local(s_sl), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span: sp() });
+    sub.block_mut(b0).push(Statement::Assign { place: Place::local(s_rf), rvalue: Rvalue::Borrow { mutable: true, place: Place::local(s_sl) }, span: sp() });
+    call_ret(&mut sub, b0, ch_rw, vec![Operand::copy_local(s_ch), Operand::Const(ConstValue::U64(u64::MAX)), Operand::copy_local(s_rf)], None, b1);
+    sub.block_mut(b1).set_term(Terminator::Return { value: Operand::copy_local(s_val), span: sp() });
+    let sub_id = m.add_function(sub);
+
+    let mut writer = Function::new("writer", Type::I32, sp());
+    writer.add_param("ctx", Type::U64, false, sp());
+    let w_ch = writer.add_local("ch", Type::U64, false, sp());
+    let w_out = writer.add_local("out", Type::U64, false, sp());
+    let w_seed = writer.add_local("seed", Type::U64, false, sp());
+    let w_dead_idx = writer.add_local("dead_idx", Type::U64, false, sp());
+    let w_arr = writer.add_local("arr", Type::Array(Box::new(Type::U64), 4), true, sp());
+    let w_read_idx = writer.add_local("read_idx", Type::U64, false, sp());
+    let w_res = writer.add_local("res", Type::U64, false, sp());
+    let b0 = writer.add_block();
+    let b1 = writer.add_block();
+    let b2 = writer.add_block();
+    writer.block_mut(b0).push(Statement::Assign { place: Place::local(w_ch), rvalue: Rvalue::ReadGlobal(g_ch), span: sp() });
+    writer.block_mut(b0).push(Statement::Assign { place: Place::local(w_out), rvalue: Rvalue::ReadGlobal(g_out), span: sp() });
+    writer.block_mut(b0).push(Statement::Assign { place: Place::local(w_seed), rvalue: Rvalue::ReadGlobal(g_seed), span: sp() });
+    writer.block_mut(b0).push(Statement::Assign { place: Place::local(w_dead_idx), rvalue: Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(w_seed), rhs: Operand::Const(ConstValue::U64(1)) }, span: sp() });
+    writer.block_mut(b0).push(Statement::Assign {
+        place: Place::local(w_arr),
+        rvalue: Rvalue::Aggregate {
+            kind: AggregateKind::Array(Type::U64),
+            operands: vec![Operand::Const(ConstValue::U64(0)); 4],
+        },
+        span: sp(),
+    });
+    writer.block_mut(b0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(sub_id),
+        args: vec![Operand::copy_local(w_ch), Operand::Const(ConstValue::U64(117910))],
+        dst: Some(Place { local: w_arr, projections: vec![Projection::Index(w_dead_idx)] }),
+        next: b1,
+        span: sp(),
+    });
+    writer.block_mut(b1).push(Statement::Assign { place: Place::local(w_read_idx), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(2))), span: sp() });
+    writer.block_mut(b1).push(Statement::Assign {
+        place: Place::local(w_res),
+        rvalue: Rvalue::Use(Operand::Copy(Place { local: w_arr, projections: vec![Projection::Index(w_read_idx)] })),
+        span: sp(),
+    });
+    call_ret(&mut writer, b1, at_store, vec![Operand::copy_local(w_out), Operand::copy_local(w_res)], None, b2);
+    writer.block_mut(b2).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span: sp() });
+    let writer_id = m.add_function(writer);
+
+    let mut sender = Function::new("sender", Type::I32, sp());
+    sender.add_param("ctx", Type::U64, false, sp());
+    let sn_ch = sender.add_local("ch", Type::U64, false, sp());
+    let sn_rej = sender.add_local("rej", Type::U64, true, sp());
+    let sn_rr = sender.add_local("rr", Type::Ref { mutable: true, inner: Box::new(Type::U64) }, false, sp());
+    let b0 = sender.add_block();
+    let b1 = sender.add_block();
+    sender.block_mut(b0).push(Statement::Assign { place: Place::local(sn_ch), rvalue: Rvalue::ReadGlobal(g_ch), span: sp() });
+    sender.block_mut(b0).push(Statement::Assign { place: Place::local(sn_rej), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span: sp() });
+    sender.block_mut(b0).push(Statement::Assign { place: Place::local(sn_rr), rvalue: Rvalue::Borrow { mutable: true, place: Place::local(sn_rej) }, span: sp() });
+    call_ret(&mut sender, b0, ch_sw, vec![Operand::copy_local(sn_ch), Operand::Const(ConstValue::U64(9)), Operand::Const(ConstValue::U64(u64::MAX)), Operand::copy_local(sn_rr)], None, b1);
+    sender.block_mut(b1).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span: sp() });
+    let sender_id = m.add_function(sender);
+
+    let scope_ds = add_intr(&mut m, "scope_ds", vec![("ctx", Type::U64)], Type::I32, MirIntrinsic::TaskScopeRun { tasks: vec![writer_id, sender_id], on_cancel: vec![] });
+
+    let mut test_fn = Function::new("test_dst_spill", Type::U64, sp());
+    test_fn.is_pub = true;
+    let ch = test_fn.add_local("ch", Type::U64, false, sp());
+    let out_h = test_fn.add_local("out_h", Type::U64, false, sp());
+    let val = test_fn.add_local("val", Type::U64, false, sp());
+    let b0 = test_fn.add_block();
+    let b1 = test_fn.add_block();
+    let b2 = test_fn.add_block();
+    let b3 = test_fn.add_block();
+    let b4 = test_fn.add_block();
+    call_ret(&mut test_fn, b0, ch_new, vec![Operand::Const(ConstValue::U64(1))], Some(ch), b1);
+    call_ret(&mut test_fn, b1, at_new, vec![Operand::Const(ConstValue::U64(0))], Some(out_h), b2);
+    test_fn.block_mut(b2).push(Statement::WriteGlobal { global: g_ch, value: Operand::copy_local(ch), span: sp() });
+    test_fn.block_mut(b2).push(Statement::WriteGlobal { global: g_out, value: Operand::copy_local(out_h), span: sp() });
+    test_fn.block_mut(b2).push(Statement::WriteGlobal { global: g_seed, value: Operand::Const(ConstValue::U64(1)), span: sp() });
+    call_ret(&mut test_fn, b2, scope_ds, vec![Operand::Const(ConstValue::U64(0))], None, b3);
+    call_ret(&mut test_fn, b3, at_load, vec![Operand::copy_local(out_h)], Some(val), b4);
+    test_fn.block_mut(b4).set_term(Terminator::Return { value: Operand::copy_local(val), span: sp() });
+    let test_id = m.add_function(test_fn);
+    m.entry_points.push(test_id);
+
+    for opt in [OptLevel::O0, OptLevel::O2] {
+        let out = compile_and_run_wasm(
+            &m,
+            &["test_dst_spill"],
+            "const v=e.test_dst_spill();console.log(v.toString());if(v!==117910n)process.exit(1);",
+            opt,
+        );
+        assert_eq!(out, "117910", "failed at {opt:?}");
+    }
+}
+
+#[test]
+fn cancelled_scope_set_deadline_then_advance_clock_terminates() {
+    let mut m = Module::new("s04_wasm_cancelled_dl");
+    let sc_new = add_intr(&mut m, "sc_new", vec![], Type::U64, MirIntrinsic::TaskScopeNew);
+    let sc_cancel = add_intr(&mut m, "sc_cancel", vec![("s", Type::U64)], Type::Unit, MirIntrinsic::TaskScopeCancel);
+    let sc_dl = add_intr(&mut m, "sc_dl", vec![("s", Type::U64), ("dl", Type::U64)], Type::Unit, MirIntrinsic::TaskScopeSetDeadline);
+    let ch_new = add_intr(&mut m, "ch_new", vec![("cap", Type::U64)], Type::U64, MirIntrinsic::ChanNew { elem_ty: Type::U64 });
+    let ch_rw = add_intr(&mut m, "ch_rw", vec![("h", Type::U64), ("dl", Type::U64), ("out", Type::Ref { mutable: true, inner: Box::new(Type::U64) })], Type::I32, MirIntrinsic::ChanRecvWait { elem_ty: Type::U64 });
+
+    let mut test_fn = Function::new("test_cancelled_dl", Type::I32, sp());
+    test_fn.is_pub = true;
+    let s = test_fn.add_local("s", Type::U64, false, sp());
+    let ch = test_fn.add_local("ch", Type::U64, false, sp());
+    let sl = test_fn.add_local("sl", Type::U64, true, sp());
+    let rf = test_fn.add_local("rf", Type::Ref { mutable: true, inner: Box::new(Type::U64) }, false, sp());
+    let rc = test_fn.add_local("rc", Type::I32, false, sp());
+    let b0 = test_fn.add_block();
+    let b1 = test_fn.add_block();
+    let b2 = test_fn.add_block();
+    let b3 = test_fn.add_block();
+    let b4 = test_fn.add_block();
+    let b5 = test_fn.add_block();
+    call_ret(&mut test_fn, b0, sc_new, vec![], Some(s), b1);
+    call_ret(&mut test_fn, b1, sc_cancel, vec![Operand::copy_local(s)], None, b2);
+    call_ret(&mut test_fn, b2, sc_dl, vec![Operand::copy_local(s), Operand::Const(ConstValue::U64(1000))], None, b3);
+    call_ret(&mut test_fn, b3, ch_new, vec![Operand::Const(ConstValue::U64(1))], Some(ch), b4);
+    test_fn.block_mut(b4).push(Statement::Assign { place: Place::local(sl), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span: sp() });
+    test_fn.block_mut(b4).push(Statement::Assign { place: Place::local(rf), rvalue: Rvalue::Borrow { mutable: true, place: Place::local(sl) }, span: sp() });
+    call_ret(&mut test_fn, b4, ch_rw, vec![Operand::copy_local(ch), Operand::Const(ConstValue::U64(5000)), Operand::copy_local(rf)], Some(rc), b5);
+    test_fn.block_mut(b5).set_term(Terminator::Return { value: Operand::copy_local(rc), span: sp() });
+    let test_id = m.add_function(test_fn);
+
+    let mut dup_fn = Function::new("test_cancelled_dup_dl", Type::I32, sp());
+    dup_fn.is_pub = true;
+    let ds = dup_fn.add_local("s", Type::U64, false, sp());
+    let db0 = dup_fn.add_block();
+    let db1 = dup_fn.add_block();
+    let db2 = dup_fn.add_block();
+    let db3 = dup_fn.add_block();
+    call_ret(&mut dup_fn, db0, sc_new, vec![], Some(ds), db1);
+    call_ret(&mut dup_fn, db1, sc_cancel, vec![Operand::copy_local(ds)], None, db2);
+    call_ret(&mut dup_fn, db2, sc_dl, vec![Operand::copy_local(ds), Operand::Const(ConstValue::U64(1000))], None, db3);
+    let db4 = dup_fn.add_block();
+    call_ret(&mut dup_fn, db3, sc_dl, vec![Operand::copy_local(ds), Operand::Const(ConstValue::U64(2000))], None, db4);
+    dup_fn.block_mut(db4).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span: sp() });
+    let dup_id = m.add_function(dup_fn);
+
+    m.entry_points.extend([test_id, dup_id]);
+    let out = compile_and_run_wasm(
+        &m,
+        &["test_cancelled_dl", "test_cancelled_dup_dl"],
+        "const r=e.test_cancelled_dl();console.log(r);if(r!==-2)process.exit(1);let trapped=false;try{e.test_cancelled_dup_dl();}catch(_){trapped=true;}if(!trapped)process.exit(2);",
+        OptLevel::O2,
+    );
+    assert_eq!(out, "-2");
 }

@@ -639,6 +639,10 @@ arm:
   %nfl = or i32 %fl, 2
   store i32 %nfl, ptr %fp, align 4
   store i64 %dl, ptr %s, align 8
+  %c_b = and i32 %fl, 1
+  %is_cancelled = icmp ne i32 %c_b, 0
+  br i1 %is_cancelled, label %done, label %chk_exp
+chk_exp:
   %now = load i64, ptr @__slime_ws_now_ns, align 8
   %expired = icmp ule i64 %dl, %now
   br i1 %expired, label %fire, label %enqueue
@@ -649,6 +653,8 @@ fire:
   ret void
 enqueue:
   call void @__slime_ws_dl_add(ptr %s)
+  ret void
+done:
   ret void
 }
 
@@ -1225,6 +1231,23 @@ entry:
   %tp = getelementptr i8, ptr %blk, i32 8
   %lh = getelementptr i8, ptr %blk, i32 32
   %lt = getelementptr i8, ptr %blk, i32 36
+  %pp = getelementptr i8, ptr %blk, i32 16
+  %pcode = load i64, ptr %pp, align 8
+  %poisoned = icmp ne i64 %pcode, 0
+  br i1 %poisoned, label %poison_all, label %pop_one
+poison_all:
+  store i64 0, ptr %tp, align 8
+  br label %ploop
+ploop:
+  %pw = call ptr @__slime_ws_wq_pop(ptr %lh, ptr %lt)
+  %p_empty = icmp eq ptr %pw, null
+  br i1 %p_empty, label %done, label %pwake
+pwake:
+  %ptcp = getelementptr i8, ptr %pw, i32 88
+  store i32 5, ptr %ptcp, align 4
+  call void @__slime_ws_wake_task(ptr %pw, i32 -3)
+  br label %ploop
+pop_one:
   %w = call ptr @__slime_ws_wq_pop(ptr %lh, ptr %lt)
   %has_w = icmp ne ptr %w, null
   br i1 %has_w, label %handoff, label %unlock
@@ -1236,6 +1259,8 @@ handoff:
   ret void
 unlock:
   store i64 0, ptr %tp, align 8
+  ret void
+done:
   ret void
 }
 
@@ -1303,6 +1328,7 @@ dfire:
   %dfl = load i32, ptr %dfp, align 4
   %dnfl = or i32 %dfl, 4
   store i32 %dnfl, ptr %dfp, align 4
+  call void @__slime_ws_dl_unlink(ptr %dc)
   call void @__slime_ws_scope_cancel(ptr %dc)
   br label %exp_dl
 dnext:

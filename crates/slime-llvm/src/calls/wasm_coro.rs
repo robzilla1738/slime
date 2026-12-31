@@ -636,6 +636,12 @@ fn compute_frame_layout(m: &Module, f: &Function, plan: &CoroPlan) -> FrameLayou
                 }
                 if let Some(kind) = plan.classify_call(m, f, callee) {
                     suspend_blocks[bi] = true;
+                    // Non-plain `dst` projections run in the resume block, so their locals must survive suspension even when dead afterward.
+                    if let Some(d) = dst {
+                        if !d.is_plain_local() {
+                            collect_place_uses(d, &mut spilled);
+                        }
+                    }
                     match kind {
                         SuspendKind::ChanRecvWait { .. } => {
                             let (sz, al) = llvm_type_size_align(m, &Type::I32, Target::Wasm32);
@@ -668,7 +674,10 @@ fn compute_frame_layout(m: &Module, f: &Function, plan: &CoroPlan) -> FrameLayou
                                 bump_max(&mut max_child_ret, sz, al);
                             }
                         }
-                        SuspendKind::LockAcquire | SuspendKind::TaskScopeJoin | SuspendKind::TaskScopeRun { .. } => {}
+                        SuspendKind::LockAcquire => {
+                            need_lock_blk = true;
+                        }
+                        SuspendKind::TaskScopeJoin | SuspendKind::TaskScopeRun { .. } => {}
                     }
                 }
                 for a in args {
@@ -938,6 +947,62 @@ pub(crate) fn emit_coro_and_wrapper(
     Ok(())
 }
 
+/// Rejects a cancelled, trapped, or poisoned lock acquisition, releasing if unexpectedly owned.
+fn emit_lock_resume_guard(
+    em: &mut FnEmitter<'_>,
+    blk_off: u32,
+    trap_lbl: &str,
+    rel_lbl: &str,
+    set_trap_lbl: &str,
+    ok_lbl: &str,
+) {
+    let tcp = em.next_tmp();
+    let tc = em.next_tmp();
+    let rcp = em.next_tmp();
+    let rc = em.next_tmp();
+    let blk_slot = em.next_tmp();
+    let blk_now = em.next_tmp();
+    let pp = em.next_tmp();
+    let pcode = em.next_tmp();
+    let is_tc = em.next_tmp();
+    let is_cn = em.next_tmp();
+    let is_p = em.next_tmp();
+    let bad0 = em.next_tmp();
+    let bad = em.next_tmp();
+    let _ = writeln!(em.out, "  {tcp} = getelementptr i8, ptr %__slime_task, i32 {TASK_OFF_TRAP_CODE}");
+    let _ = writeln!(em.out, "  {tc} = load i32, ptr {tcp}, align 4");
+    let _ = writeln!(em.out, "  {rcp} = getelementptr i8, ptr %__slime_task, i32 {TASK_OFF_WAIT_RC}");
+    let _ = writeln!(em.out, "  {rc} = load i32, ptr {rcp}, align 4");
+    let _ = writeln!(em.out, "  {blk_slot} = getelementptr i8, ptr %__slime_frame, i32 {blk_off}");
+    let _ = writeln!(em.out, "  {blk_now} = load ptr, ptr {blk_slot}, align 4");
+    let _ = writeln!(em.out, "  {pp} = getelementptr i8, ptr {blk_now}, i32 16");
+    let _ = writeln!(em.out, "  {pcode} = load i64, ptr {pp}, align 8");
+    let _ = writeln!(em.out, "  {is_tc} = icmp ne i32 {tc}, 0");
+    let _ = writeln!(em.out, "  {is_cn} = icmp eq i32 {rc}, -3");
+    let _ = writeln!(em.out, "  {is_p} = icmp ne i64 {pcode}, 0");
+    let _ = writeln!(em.out, "  {bad0} = or i1 {is_tc}, {is_cn}");
+    let _ = writeln!(em.out, "  {bad} = or i1 {bad0}, {is_p}");
+    let _ = writeln!(em.out, "  br i1 {bad}, label %{trap_lbl}, label %{ok_lbl}");
+    let _ = writeln!(em.out, "{trap_lbl}:");
+    let op = em.next_tmp();
+    let owner = em.next_tmp();
+    let self32 = em.next_tmp();
+    let self64 = em.next_tmp();
+    let owns = em.next_tmp();
+    let _ = writeln!(em.out, "  {op} = getelementptr i8, ptr {blk_now}, i32 8");
+    let _ = writeln!(em.out, "  {owner} = load i64, ptr {op}, align 8");
+    let _ = writeln!(em.out, "  {self32} = ptrtoint ptr %__slime_task to i32");
+    let _ = writeln!(em.out, "  {self64} = zext i32 {self32} to i64");
+    let _ = writeln!(em.out, "  {owns} = icmp eq i64 {owner}, {self64}");
+    let _ = writeln!(em.out, "  br i1 {owns}, label %{rel_lbl}, label %{set_trap_lbl}");
+    let _ = writeln!(em.out, "{rel_lbl}:");
+    let _ = writeln!(em.out, "  call void @__slime_ws_lock_release(ptr {blk_now})");
+    let _ = writeln!(em.out, "  br label %{set_trap_lbl}");
+    let _ = writeln!(em.out, "{set_trap_lbl}:");
+    let _ = writeln!(em.out, "  store i32 {}, ptr {tcp}, align 4", TrapCode::Panic as u32);
+    let _ = writeln!(em.out, "  ret i32 0");
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_coro_suspend_call(
     em: &mut FnEmitter<'_>,
@@ -1052,11 +1117,17 @@ fn emit_coro_suspend_call(
             let (lk_i64, _) = em.eval_operand(&args[0])?;
             let blk = em.next_tmp();
             let _ = writeln!(em.out, "  {blk} = inttoptr i64 {lk_i64} to ptr");
+            let blk_off = layout.lock_blk_off.ok_or_else(|| CodegenError::new("missing lock_blk slot"))?;
+            let blk_slot0 = em.next_tmp();
+            let _ = writeln!(em.out, "  {blk_slot0} = getelementptr i8, ptr %__slime_frame, i32 {blk_off}");
+            let _ = writeln!(em.out, "  store ptr {blk}, ptr {blk_slot0}, align 4");
             let st = em.next_tmp();
             let _ = writeln!(em.out, "  {st} = call i32 @__slime_ws_lock_acquire(ptr {blk}, ptr %__slime_task)");
             let res_lbl = em.next_lbl("la_res");
             let park_lbl = em.next_lbl("la_park");
             let trap_lbl = em.next_lbl("la_trap");
+            let rel_lbl = em.next_lbl("la_rel");
+            let set_trap_lbl = em.next_lbl("la_settrap");
             let ok_lbl = em.next_lbl("la_ok");
             let sid = alloc_state(res_lbl.clone(), dispatch_arms);
             let is_p = em.next_tmp();
@@ -1068,24 +1139,7 @@ fn emit_coro_suspend_call(
             let _ = writeln!(em.out, "  store i32 {sid}, ptr {stp}, align 4");
             let _ = writeln!(em.out, "  ret i32 1");
             let _ = writeln!(em.out, "{res_lbl}:");
-            let tcp = em.next_tmp();
-            let tc = em.next_tmp();
-            let rcp = em.next_tmp();
-            let rc = em.next_tmp();
-            let _ = writeln!(em.out, "  {tcp} = getelementptr i8, ptr %__slime_task, i32 {TASK_OFF_TRAP_CODE}");
-            let _ = writeln!(em.out, "  {tc} = load i32, ptr {tcp}, align 4");
-            let _ = writeln!(em.out, "  {rcp} = getelementptr i8, ptr %__slime_task, i32 {TASK_OFF_WAIT_RC}");
-            let _ = writeln!(em.out, "  {rc} = load i32, ptr {rcp}, align 4");
-            let is_tc = em.next_tmp();
-            let is_cn = em.next_tmp();
-            let bad = em.next_tmp();
-            let _ = writeln!(em.out, "  {is_tc} = icmp ne i32 {tc}, 0");
-            let _ = writeln!(em.out, "  {is_cn} = icmp eq i32 {rc}, -3");
-            let _ = writeln!(em.out, "  {bad} = or i1 {is_tc}, {is_cn}");
-            let _ = writeln!(em.out, "  br i1 {bad}, label %{trap_lbl}, label %{ok_lbl}");
-            let _ = writeln!(em.out, "{trap_lbl}:");
-            let _ = writeln!(em.out, "  store i32 {}, ptr {tcp}, align 4", TrapCode::Panic as u32);
-            let _ = writeln!(em.out, "  ret i32 0");
+            emit_lock_resume_guard(em, blk_off, &trap_lbl, &rel_lbl, &set_trap_lbl, &ok_lbl);
             let _ = writeln!(em.out, "{ok_lbl}:");
             let _ = writeln!(em.out, "  br label %bb{next_bb}");
         }
@@ -1115,6 +1169,8 @@ fn emit_coro_suspend_call(
             let acq_lbl = em.next_lbl("lw_acq");
             let acq_park = em.next_lbl("lw_apark");
             let acq_trap = em.next_lbl("lw_atrap");
+            let acq_rel = em.next_lbl("lw_arel");
+            let acq_set_trap = em.next_lbl("lw_asettrap");
             let run_cb = em.next_lbl("lw_run");
             let acq_sid = alloc_state(acq_lbl.clone(), dispatch_arms);
 
@@ -1129,24 +1185,7 @@ fn emit_coro_suspend_call(
             let _ = writeln!(em.out, "  store i32 {acq_sid}, ptr {stp}, align 4");
             let _ = writeln!(em.out, "  ret i32 1");
             let _ = writeln!(em.out, "{acq_lbl}:");
-            let tcp = em.next_tmp();
-            let tc = em.next_tmp();
-            let rcp = em.next_tmp();
-            let rc = em.next_tmp();
-            let _ = writeln!(em.out, "  {tcp} = getelementptr i8, ptr %__slime_task, i32 {TASK_OFF_TRAP_CODE}");
-            let _ = writeln!(em.out, "  {tc} = load i32, ptr {tcp}, align 4");
-            let _ = writeln!(em.out, "  {rcp} = getelementptr i8, ptr %__slime_task, i32 {TASK_OFF_WAIT_RC}");
-            let _ = writeln!(em.out, "  {rc} = load i32, ptr {rcp}, align 4");
-            let is_tc = em.next_tmp();
-            let is_cn = em.next_tmp();
-            let bad = em.next_tmp();
-            let _ = writeln!(em.out, "  {is_tc} = icmp ne i32 {tc}, 0");
-            let _ = writeln!(em.out, "  {is_cn} = icmp eq i32 {rc}, -3");
-            let _ = writeln!(em.out, "  {bad} = or i1 {is_tc}, {is_cn}");
-            let _ = writeln!(em.out, "  br i1 {bad}, label %{acq_trap}, label %{run_cb}");
-            let _ = writeln!(em.out, "{acq_trap}:");
-            let _ = writeln!(em.out, "  store i32 {}, ptr {tcp}, align 4", TrapCode::Panic as u32);
-            let _ = writeln!(em.out, "  ret i32 0");
+            emit_lock_resume_guard(em, blk_off, &acq_trap, &acq_rel, &acq_set_trap, &run_cb);
             let _ = writeln!(em.out, "{run_cb}:");
             let blk_slot_run = em.next_tmp();
             let blk_now = em.next_tmp();
