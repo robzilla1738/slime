@@ -942,7 +942,7 @@ impl CapabilityProvider for HostCapabilities {
             },
             Self::Recorded(r) => match cap {
                 "Console" => call_console_mem(&mut r.console, method, args),
-                "Net" if method == "tcp_connect_host" => {
+                "Net" if method == "tcp_connect_host" || method == "tcp_connect_host_phased" => {
                     let recorded_dns = match r.entries.front() {
                         Some((rcap, rmethod, _)) if rcap == "Net" && rmethod == "dns_lookup" => {
                             r.entries.pop_front().map(|(_, _, v)| v)
@@ -950,7 +950,7 @@ impl CapabilityProvider for HostCapabilities {
                         _ => None,
                     };
                     let val = match r.entries.pop_front() {
-                        Some((rcap, rmethod, val)) if rcap == "Net" && rmethod == "tcp_connect_host" => val,
+                        Some((rcap, rmethod, val)) if rcap == "Net" && rmethod == method => val,
                         _ => return Err(TrapCode::MissingCapability),
                     };
                     if let (Some(dns_val), Value::Enum { variant: 0, .. }) = (recorded_dns, &val) {
@@ -973,8 +973,12 @@ impl CapabilityProvider for HostCapabilities {
                         .as_mut()
                         .map_or(Err(TrapCode::MissingCapability), |rpc| call_tls_rpc(rpc, method, args)),
                     "Net" if net_tls.is_some() => call_net_rpc(net_tls.as_mut().expect("checked"), method, args),
-                    "Net" if method == "tcp_connect_host" => {
-                        let (res, dns_ips) = call_net_connect_host_os(net, clock, args);
+                    "Net" if method == "tcp_connect_host" || method == "tcp_connect_host_phased" => {
+                        let (res, dns_ips) = if method == "tcp_connect_host_phased" {
+                            call_net_connect_host_phased_os(net, clock, args)
+                        } else {
+                            call_net_connect_host_os(net, clock, args)
+                        };
                         if let (Some(log), Some(ips)) = (io_log.as_mut(), dns_ips) {
                             log.push(encode_dns_lookup(&ips));
                         }
@@ -999,7 +1003,7 @@ impl CapabilityProvider for HostCapabilities {
                 "Fs" => call_fs_mem(&mut m.fs, method, args),
                 "Desktop" => m.desktop.call(method, args),
                 "Http" => m.http.call(method, args),
-                "Net" if method == "tcp_connect_host" => {
+                "Net" if method == "tcp_connect_host" || method == "tcp_connect_host_phased" => {
                     let (res, dns_ips) = call_net_connect_host_mem(&mut m.net, args);
                     if let (Some(log), Some(ips)) = (m.io_log.as_mut(), dns_ips) {
                         log.push(encode_dns_lookup(&ips));
@@ -1471,6 +1475,32 @@ fn call_net_connect_host_os(
     (Ok(val), ips)
 }
 
+fn call_net_connect_host_phased_os(
+    net: &mut OsNet,
+    clock: &mut OsClock,
+    args: &[Value],
+) -> (Result<Value, TrapCode>, Option<Vec<std::net::IpAddr>>) {
+    let (host, port_res, dns_dl) = match parse_host_port_dl(args) {
+        Ok(t) => t,
+        Err(e) => return (Err(e), None),
+    };
+    let conn_timeout_ns = match val_to_u64(args.get(3)) {
+        Ok(v) => v,
+        Err(e) => return (Err(e), None),
+    };
+    let port = match port_res {
+        Ok(p) => p,
+        Err(kind) => return (Ok(res_err(kind)), None),
+    };
+    let (res, ips) =
+        net.connect_tcp_host_phased_recorded(&host, port, Deadline::at_ns(dns_dl), conn_timeout_ns, clock);
+    let val = match res {
+        Ok(h) => res_ok(Value::U64(h.0.raw())),
+        Err(e) => res_err(e.kind),
+    };
+    (Ok(val), ips)
+}
+
 fn call_net_connect_host_mem(
     net: &mut LoopbackNet,
     args: &[Value],
@@ -1524,6 +1554,13 @@ fn call_net_handle<N: NetHandleCap, C: ClockCap>(
         "tcplistener_local_addr" => {
             let h = ListenerHandle(HandleId(val_to_u64(args.first())?));
             Ok(match net.listener_local_addr(h) {
+                Ok(a) => res_ok(pack_sockaddr_val(a)),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "tcpstream_peer_addr" => {
+            let h = StreamHandle(HandleId(val_to_u64(args.first())?));
+            Ok(match net.stream_peer_addr(h) {
                 Ok(a) => res_ok(pack_sockaddr_val(a)),
                 Err(e) => res_err(e.kind),
             })
@@ -1598,7 +1635,7 @@ fn call_net_mem<C: ClockCap>(
 ) -> Result<Value, TrapCode> {
     match method {
         "tcp_listen" | "tcp_listen_addr" | "tcp_connect" | "tcplistener_local_addr"
-        | "tcplistener_accept" | "tcplistener_close" | "tcpstream_read_into"
+        | "tcplistener_accept" | "tcplistener_close" | "tcpstream_peer_addr" | "tcpstream_read_into"
         | "tcpstream_write" | "tcpstream_poll_ready" | "tcpstream_shutdown_write"
         | "tcpstream_close" => {
             call_net_handle(net, clock, false, method, args)
@@ -1652,6 +1689,29 @@ fn call_net_rpc(rpc: &mut NetTlsRpcClient, method: &str, args: &[Value]) -> Resu
             pay.extend_from_slice(host.as_bytes());
             match rpc.call(4, &pay) {
                 Ok((0, b)) => res_ok(Value::U64(rd_u64(&b, 0))),
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
+            }
+        }
+        "tcp_connect_host_phased" => {
+            let (host, port_res, dns_dl) = parse_host_port_dl(args)?;
+            let conn_timeout_ns = val_to_u64(args.get(3))?;
+            let port = match port_res {
+                Ok(p) => p,
+                Err(kind) => return Ok(res_err(kind)),
+            };
+            pay.extend_from_slice(&u32::from(port).to_le_bytes());
+            pay.extend_from_slice(&DbRpcClient::translate_deadline(dns_dl).to_le_bytes());
+            pay.extend_from_slice(&conn_timeout_ns.to_le_bytes());
+            pay.extend_from_slice(host.as_bytes());
+            match rpc.call(14, &pay) {
+                Ok((0, b)) => res_ok(Value::U64(rd_u64(&b, 0))),
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
+            }
+        }
+        "tcpstream_peer_addr" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            match rpc.call(13, &pay) {
+                Ok((0, b)) => res_ok(Value::Tuple(vec![Value::U32(rd_u32(&b, 0)), Value::U32(rd_u32(&b, 4))])),
                 Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
@@ -1846,6 +1906,16 @@ fn call_tls_rpc(rpc: &mut NetTlsRpcClient, method: &str, args: &[Value]) -> Resu
             pay.extend_from_slice(&(val_to_u64(args.get(2))? as u32).to_le_bytes());
             match rpc.call(30, &pay) {
                 Ok((0, _)) => res_ok(Value::Unit),
+                Ok((rc, _)) => i32_res_err(rc as i32),
+                Err(_) => i32_res_err(-4),
+            }
+        }
+        "tlsstream_poll_ready" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            pay.extend_from_slice(&(val_to_u64(args.get(1))? as u32).to_le_bytes());
+            pay.extend_from_slice(&DbRpcClient::translate_deadline(val_to_u64(args.get(2))?).to_le_bytes());
+            match rpc.call(35, &pay) {
+                Ok((0, b)) => res_ok(Value::U32(rd_u32(&b, 0))),
                 Ok((rc, _)) => i32_res_err(rc as i32),
                 Err(_) => i32_res_err(-4),
             }

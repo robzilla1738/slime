@@ -1260,24 +1260,40 @@ slime_io_err_t slime_net_v1_tcp_listen_addr(
     return listen_ss(net, is_v6, ip, port, out_listener, out_bound);
 }
 
-slime_io_err_t slime_net_v1_tcp_local_addr(
-    const slime_net_v1_t *net,
-    uint64_t listener,
-    slime_sockaddr_t *out_addr) {
-    if (!net || !out_addr) return SLIME_IO_ERR_INVALID_INPUT;
-    if (!slime_handle_valid(listener)) return SLIME_IO_ERR_STALE_HANDLE;
-    uint32_t slot = slime_handle_slot(listener);
-    net_slot_t *l = slot_table_at(&net->listeners, net->chunk_base_size, (size_t)(slot - 1u));
-    if (!l) return SLIME_IO_ERR_STALE_HANDLE;
-    pthread_mutex_lock(&l->mu);
-    int fd = (l->used && !l->exhausted && l->gen == slime_handle_gen(listener)) ? l->fd : -1;
-    pthread_mutex_unlock(&l->mu);
-    if (fd < 0) return SLIME_IO_ERR_STALE_HANDLE;
+enum { SOCK_QUERY_LOCAL = 0, SOCK_QUERY_PEER = 1 };
+
+static slime_io_err_t sock_addr_query(
+    const net_slot_table_t *table, size_t chunk_base_size,
+    uint64_t handle, int kind, slime_sockaddr_t *out_addr) {
+    if (!out_addr) return SLIME_IO_ERR_INVALID_INPUT;
+    if (!slime_handle_valid(handle)) return SLIME_IO_ERR_STALE_HANDLE;
+    net_slot_t *s = slot_table_at(table, chunk_base_size, (size_t)(slime_handle_slot(handle) - 1u));
+    if (!s) return SLIME_IO_ERR_STALE_HANDLE;
+    pthread_mutex_lock(&s->mu);
+    if (!s->used || s->exhausted || s->gen != slime_handle_gen(handle) || s->fd < 0) {
+        pthread_mutex_unlock(&s->mu);
+        return SLIME_IO_ERR_STALE_HANDLE;
+    }
     struct sockaddr_storage ss;
     socklen_t slen = sizeof(ss);
-    if (getsockname(fd, (struct sockaddr *)&ss, &slen) != 0) return map_net_errno(errno);
+    int rc = (kind == SOCK_QUERY_PEER)
+        ? getpeername(s->fd, (struct sockaddr *)&ss, &slen)
+        : getsockname(s->fd, (struct sockaddr *)&ss, &slen);
+    int e = errno;
+    pthread_mutex_unlock(&s->mu);
+    if (rc != 0) return map_net_errno(e);
     *out_addr = from_ss(&ss);
     return SLIME_IO_OK;
+}
+
+slime_io_err_t slime_net_v1_tcp_local_addr(const slime_net_v1_t *net, uint64_t listener, slime_sockaddr_t *out_addr) {
+    if (!net) return SLIME_IO_ERR_INVALID_INPUT;
+    return sock_addr_query(&net->listeners, net->chunk_base_size, listener, SOCK_QUERY_LOCAL, out_addr);
+}
+
+slime_io_err_t slime_net_v1_tcp_peer_addr(const slime_net_v1_t *net, uint64_t stream, slime_sockaddr_t *out_addr) {
+    if (!net) return SLIME_IO_ERR_INVALID_INPUT;
+    return sock_addr_query(&net->streams, net->chunk_base_size, stream, SOCK_QUERY_PEER, out_addr);
 }
 
 #ifdef SLIME_STORE_RECORDING
@@ -1738,17 +1754,18 @@ static int net_dns_run_fallback(net_dns_job_t *job, uint64_t deadline_ns) {
     return 0;
 }
 
-slime_io_err_t slime_net_v1_tcp_connect_host(
-    slime_net_v1_t *net,
-    const char *host,
-    size_t host_len,
-    uint32_t port,
-    uint64_t deadline_ns,
-    uint64_t *out_stream) {
-    if (!net || !out_stream || !host || host_len == 0u || port == 0u || port > 65535u) {
+static uint64_t connect_deadline_after(uint64_t timeout_ns) {
+    if (timeout_ns == 0u || timeout_ns == UINT64_MAX) return timeout_ns;
+    uint64_t now = net_now_ns();
+    return (timeout_ns > UINT64_MAX - now) ? UINT64_MAX : (now + timeout_ns);
+}
+
+static slime_io_err_t tcp_connect_host_core(
+    slime_net_v1_t *net, const char *host, size_t host_len, uint32_t port,
+    uint64_t dns_deadline_ns, uint64_t connect_arg_ns, int phased, uint64_t *out_stream) {
+    if (!net || !out_stream || !host || host_len == 0u || host_len > 254u || port == 0u || port > 65535u) {
         return SLIME_IO_ERR_INVALID_INPUT;
     }
-    if (host_len > 254u) return SLIME_IO_ERR_INVALID_INPUT;
     for (size_t i = 0; i < host_len; i++) {
         if (host[i] == '\0') return SLIME_IO_ERR_INVALID_INPUT;
     }
@@ -1761,7 +1778,8 @@ slime_io_err_t slime_net_v1_tcp_connect_host(
         struct sockaddr_storage ss;
         socklen_t slen = 0;
         to_ss(is_v6, ip, (uint16_t)port, &ss, &slen);
-        return connect_one_ss(net, &ss, slen, deadline_ns, out_stream);
+        uint64_t conn_dl = phased ? connect_deadline_after(connect_arg_ns) : connect_arg_ns;
+        return connect_one_ss(net, &ss, slen, conn_dl, out_stream);
     }
     char norm[256];
     if (!normalize_hostname_c(host, host_len, norm, sizeof(norm))) {
@@ -1771,8 +1789,8 @@ slime_io_err_t slime_net_v1_tcp_connect_host(
     if (!rules_match_host(net->connect_rules, net->connect_count, norm, (uint16_t)port)) {
         return SLIME_IO_ERR_PERMISSION_DENIED;
     }
-    if (deadline_ns == 0) return SLIME_IO_ERR_WOULD_BLOCK;
-    if (deadline_ns != UINT64_MAX && net_now_ns() >= deadline_ns) return SLIME_IO_ERR_TIMED_OUT;
+    if (dns_deadline_ns == 0) return SLIME_IO_ERR_WOULD_BLOCK;
+    if (dns_deadline_ns != UINT64_MAX && net_now_ns() >= dns_deadline_ns) return SLIME_IO_ERR_TIMED_OUT;
 
     slime_net_dns_fn dns_hook = atomic_load_explicit(&g_dns_hook, memory_order_acquire);
     slime_net_blocking_fn blk_hook = atomic_load_explicit(&g_blocking_hook, memory_order_acquire);
@@ -1790,47 +1808,38 @@ slime_io_err_t slime_net_v1_tcp_connect_host(
     int brc = 0;
     if (blk_hook) {
         int out_rc = 0;
-        brc = blk_hook(net_dns_job_run, job, net_dns_job_destroy_cb, deadline_ns, &out_rc);
-    } else if (deadline_ns != UINT64_MAX) {
-        brc = net_dns_run_fallback(job, deadline_ns);
-        if (brc != 0) {
-            net_dns_job_unref(job);
-            if (brc == -2) return SLIME_IO_ERR_TIMED_OUT;
-            if (brc == -3) return SLIME_IO_ERR_LIMIT_EXCEEDED;
-            return SLIME_IO_ERR_IO;
-        }
-        slime_io_err_t rc = job->err;
-        if (rc == SLIME_IO_OK) {
-            rc = slime_net_v1_tcp_connect_host_with_addrs(
-                net, norm, nlen, port, job->addrs, job->count, deadline_ns, out_stream);
-        }
-        net_dns_job_unref(job);
-        return rc;
+        brc = blk_hook(net_dns_job_run, job, net_dns_job_destroy_cb, dns_deadline_ns, &out_rc);
+    } else if (dns_deadline_ns != UINT64_MAX) {
+        brc = net_dns_run_fallback(job, dns_deadline_ns);
     } else {
         (void)net_dns_job_run(job);
-        slime_io_err_t rc = job->err;
+        net_dns_job_unref(job);
+    }
+    slime_io_err_t rc = SLIME_IO_ERR_IO;
+    if (brc == -2) rc = SLIME_IO_ERR_TIMED_OUT;
+    else if (brc == -3) rc = SLIME_IO_ERR_LIMIT_EXCEEDED;
+    else if (brc == 0) {
+        rc = job->err;
         if (rc == SLIME_IO_OK) {
+            uint64_t conn_dl = phased ? connect_deadline_after(connect_arg_ns) : connect_arg_ns;
             rc = slime_net_v1_tcp_connect_host_with_addrs(
-                net, norm, nlen, port, job->addrs, job->count, deadline_ns, out_stream);
+                net, norm, nlen, port, job->addrs, job->count, conn_dl, out_stream);
         }
-        net_dns_job_unref(job);
-        net_dns_job_unref(job);
-        return rc;
-    }
-    if (brc != 0) {
-        /* blk_hook owns the runner ref via destroy; caller only drops its own ref. */
-        net_dns_job_unref(job);
-        if (brc == -2) return SLIME_IO_ERR_TIMED_OUT;
-        if (brc == -3) return SLIME_IO_ERR_LIMIT_EXCEEDED;
-        return SLIME_IO_ERR_IO;
-    }
-    slime_io_err_t rc = job->err;
-    if (rc == SLIME_IO_OK) {
-        rc = slime_net_v1_tcp_connect_host_with_addrs(
-            net, norm, nlen, port, job->addrs, job->count, deadline_ns, out_stream);
     }
     net_dns_job_unref(job);
     return rc;
+}
+
+slime_io_err_t slime_net_v1_tcp_connect_host(
+    slime_net_v1_t *net, const char *host, size_t host_len, uint32_t port,
+    uint64_t deadline_ns, uint64_t *out_stream) {
+    return tcp_connect_host_core(net, host, host_len, port, deadline_ns, deadline_ns, 0, out_stream);
+}
+
+slime_io_err_t slime_net_v1_tcp_connect_host_phased(
+    slime_net_v1_t *net, const char *host, size_t host_len, uint32_t port,
+    uint64_t dns_deadline_ns, uint64_t connect_timeout_ns, uint64_t *out_stream) {
+    return tcp_connect_host_core(net, host, host_len, port, dns_deadline_ns, connect_timeout_ns, 1, out_stream);
 }
 
 slime_io_err_t slime_net_v1_tcp_read(

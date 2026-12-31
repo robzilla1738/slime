@@ -6311,6 +6311,30 @@ doc = "Resolves a granted hostname once, blocks private/non-global IPs, and conn
 
 [[builtins]]
 receiver = "Net"
+method = "tcp_connect_host_phased"
+kind = "cap"
+cap = "Net"
+signature = "Net.tcp_connect_host_phased(host: str, port: u32, dns_deadline_ns: u64, connect_timeout_ns: u64) -> Result<TcpStream, IoError>"
+params = ["Str", "U32", "U64", "U64"]
+returns = "Result<TcpStream, IoError>"
+example = "pub fn main() uses { Net } { if false { match Net.tcp_connect_host_phased(\"example.com\", 443u32, 0u64, 0u64) { Ok(s) => { let _ = s.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Resolves a granted hostname under dns_deadline_ns, blocks private/non-global IPs, then connects with a fresh relative connect_timeout_ns budget."
+
+[[builtins]]
+receiver = "TcpStream"
+method = "peer_addr"
+kind = "handle"
+cap = "Net"
+signature = "TcpStream.peer_addr(self) -> Result<SockAddr, IoError>"
+params = []
+returns = "Result<SockAddr, IoError>"
+example = "pub fn main() uses { Net } { if false { match Net.tcp_connect(SockAddr.loopback(1u32), 0u64) { Ok(s) => { let _ = s.peer_addr(); let _ = s.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Returns the remote peer address of a connected TCP stream."
+
+[[builtins]]
+receiver = "Net"
 method = "wait"
 kind = "cap"
 cap = "Net"
@@ -7193,6 +7217,19 @@ mutates = true
 example = "pub fn main() uses { Tls, Net } { if false { match Tls.client_ctx(\"\", true, 771u32, \"\") { Ok(ctx) => { match Net.tcp_connect(SockAddr.loopback(1u32), 0u64) { Ok(s) => { match ctx.connect(s, \"localhost\", 100u32) { Ok(mut ts) => { let _ = ts.set_timeout(150u32, 150u32); let _ = ts.close() }, Err(_) => {} } }, Err(_) => {} }; let _ = ctx.free() }, Err(_) => {} } } }"
 targets = ["native"]
 doc = "Sets per-operation socket read and write timeouts (in milliseconds; 0 clears) on the underlying TLS socket."
+
+[[builtins]]
+receiver = "TlsStream"
+method = "poll_ready"
+kind = "handle"
+cap = "Tls"
+signature = "TlsStream.poll_ready(mut self, interest: u32, deadline_ns: u64) -> Result<u32, i32>"
+params = ["u32", "u64"]
+returns = "Result<U32, I32>"
+mutates = true
+example = "pub fn main() uses { Tls, Net } { if false { match Tls.client_ctx(\"\", true, 771u32, \"\") { Ok(ctx) => { match Net.tcp_connect(SockAddr.loopback(1u32), 0u64) { Ok(s) => { match ctx.connect(s, \"localhost\", 100u32) { Ok(mut ts) => { let _ = ts.poll_ready(1u32, 0u64); let _ = ts.close() }, Err(_) => {} } }, Err(_) => {} }; let _ = ctx.free() }, Err(_) => {} } } }"
+targets = ["native"]
+doc = "Polls a TLS stream for buffered or socket readiness (1 read, 2 write, 4 error, 8 hup), returning -6 on timeout and draining TLS 1.3 post-handshake messages without false readiness."
 
 [[builtins]]
 receiver = "TlsStream"

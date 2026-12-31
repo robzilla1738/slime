@@ -47,6 +47,8 @@ extern int32_t slime_cap_tls_tlsclientctx_connect(
 extern int32_t slime_cap_tls_tlsclientctx_free(uint64_t h);
 extern int32_t slime_cap_tls_tlsstream_read(uint64_t h, uint8_t *buf, uint64_t cap, uint64_t *out_n);
 extern int32_t slime_cap_tls_tlsstream_write(uint64_t h, const uint8_t *buf, uint64_t len, uint64_t *out_n);
+extern int32_t slime_cap_tls_tlsstream_poll_ready(
+    uint64_t h, uint32_t interest, uint64_t deadline_ns, uint32_t *out_events);
 extern int32_t slime_cap_tls_tlsstream_close(uint64_t h);
 extern uint64_t slime_cap_tls_tlsserverctx_epoch(uint64_t h);
 extern uint32_t slime_cap_tls_tlsstream_version(uint64_t h);
@@ -152,6 +154,35 @@ static void test_alpn_stability_and_concurrent_close(void) {
     assert(first_alpn_len == 8 && memcmp(first_alpn, "http/1.1", 8) == 0);
     assert(slime_cap_tls_tlsstream_version(c_hs[0]) == 0x0304u);
 
+    /* TLS 1.3 poll_ready: idle (incl. NewSessionTicket) -> TIMEOUT, app data -> READ without
+     * consuming bytes, write -> WRITE, close_notify -> HUP, invalid/stale -> INVAL. */
+    uint32_t pev = 0u;
+    assert(slime_cap_tls_tlsstream_poll_ready(0u, 1u, 0u, &pev) == SLIME_TLS_ERR_INVAL);
+    assert(slime_cap_tls_tlsstream_poll_ready(c_hs[1], 0u, 0u, &pev) == SLIME_TLS_ERR_INVAL);
+    assert(slime_cap_tls_tlsstream_poll_ready(c_hs[1], 1u, 0u, NULL) == SLIME_TLS_ERR_INVAL);
+    /* Wait briefly so OpenSSL 3.x server post-handshake NewSessionTicket reaches client. */
+    usleep(20000);
+    assert(slime_cap_tls_tlsstream_poll_ready(c_hs[1], 1u, 0u, &pev) == SLIME_TLS_ERR_TIMEOUT);
+    struct timespec pnow;
+    clock_gettime(CLOCK_MONOTONIC, &pnow);
+    uint64_t short_dl = (uint64_t)pnow.tv_sec * 1000000000ULL + (uint64_t)pnow.tv_nsec + 30000000ULL;
+    assert(slime_cap_tls_tlsstream_poll_ready(c_hs[1], 1u, short_dl, &pev) == SLIME_TLS_ERR_TIMEOUT);
+    assert(slime_cap_tls_tlsstream_poll_ready(c_hs[1], 2u, 0u, &pev) == SLIME_TLS_OK && (pev & 2u) != 0u);
+    uint64_t twn = 0u, trn = 0u;
+    assert(slime_cap_tls_tlsstream_write(s_hs[1], (const uint8_t *)"hi", 2u, &twn) == SLIME_TLS_OK && twn == 2u);
+    clock_gettime(CLOCK_MONOTONIC, &pnow);
+    uint64_t data_dl = (uint64_t)pnow.tv_sec * 1000000000ULL + (uint64_t)pnow.tv_nsec + 500000000ULL;
+    assert(slime_cap_tls_tlsstream_poll_ready(c_hs[1], 1u, data_dl, &pev) == SLIME_TLS_OK && (pev & 1u) != 0u);
+    uint8_t pbuf[4] = { 0 };
+    assert(slime_cap_tls_tlsstream_read(c_hs[1], pbuf, sizeof(pbuf), &trn) == SLIME_TLS_OK
+           && trn == 2u && memcmp(pbuf, "hi", 2u) == 0);
+    assert(slime_cap_tls_tlsstream_poll_ready(c_hs[1], 1u, 0u, &pev) == SLIME_TLS_ERR_TIMEOUT);
+    extern int32_t slime_cap_tls_tlsstream_shutdown(uint64_t h);
+    assert(slime_cap_tls_tlsstream_shutdown(s_hs[1]) == SLIME_TLS_OK);
+    clock_gettime(CLOCK_MONOTONIC, &pnow);
+    uint64_t hup_dl = (uint64_t)pnow.tv_sec * 1000000000ULL + (uint64_t)pnow.tv_nsec + 500000000ULL;
+    assert(slime_cap_tls_tlsstream_poll_ready(c_hs[1], 1u, hup_dl, &pev) == SLIME_TLS_OK && (pev & 8u) != 0u);
+
     /* Embedded NUL in SNI / paths / ALPN must be rejected cleanly. */
     const uint8_t nul_sni[] = "localhost\0evil.invalid";
     int nsv[2];
@@ -195,6 +226,8 @@ static void test_alpn_stability_and_concurrent_close(void) {
 int main(void) {
     /* Control: invalid handle returns 0/NULL safely, and no-trust-roots rejected. */
     uint64_t h = 0;
+    uint32_t ev = 0;
+    assert(slime_tls_conn_poll_ready(NULL, 1u, 0u, &ev) == SLIME_TLS_ERR_INVAL);
     assert(slime_cap_tls_tlsserverctx_epoch(0) == 0);
     const uint8_t *ap = (const uint8_t *)0x1;
     uint64_t al = 99;

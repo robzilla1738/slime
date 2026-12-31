@@ -1417,6 +1417,21 @@ impl NetHandleCap for LoopbackNet {
         self.tcp_local_addr(lid)
     }
 
+    fn stream_peer_addr(&self, stream: StreamHandle) -> IoResult<SocketAddr> {
+        let sid = *self.stream_handles.get(stream.0)?;
+        let s = self
+            .streams
+            .get(&sid)
+            .ok_or_else(|| IoError::new(IoErrorKind::StaleHandle, "unknown stream"))?;
+        let pid = s
+            .peer
+            .ok_or_else(|| IoError::new(IoErrorKind::Closed, "peer closed"))?;
+        self.streams
+            .get(&pid)
+            .map(|p| p.local)
+            .ok_or_else(|| IoError::new(IoErrorKind::Closed, "peer closed"))
+    }
+
     fn accept_tcp(&mut self, listener: ListenerHandle) -> IoResult<(StreamHandle, SocketAddr)> {
         if self.stream_handles.live_count() >= self.grant.max_connections {
             return Err(IoError::new(

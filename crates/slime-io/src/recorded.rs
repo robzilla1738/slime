@@ -517,6 +517,10 @@ impl<N: NetHandleCap, S: CapRecordSink> NetHandleCap for RecordedNet<'_, N, S> {
         self.inner.listener_local_addr(listener)
     }
 
+    fn stream_peer_addr(&self, stream: StreamHandle) -> IoResult<SocketAddr> {
+        self.inner.stream_peer_addr(stream)
+    }
+
     fn accept_tcp(&mut self, listener: ListenerHandle) -> IoResult<(StreamHandle, SocketAddr)> {
         match self.inner.accept_tcp(listener) {
             Ok((sid, peer)) => {
@@ -895,6 +899,10 @@ impl<N: NetHandleCap> NetHandleCap for FaultInjectNet<'_, N> {
 
     fn listener_local_addr(&self, listener: ListenerHandle) -> IoResult<SocketAddr> {
         self.inner.listener_local_addr(listener)
+    }
+
+    fn stream_peer_addr(&self, stream: StreamHandle) -> IoResult<SocketAddr> {
+        self.inner.stream_peer_addr(stream)
     }
 
     fn accept_tcp(&mut self, listener: ListenerHandle) -> IoResult<(StreamHandle, SocketAddr)> {
