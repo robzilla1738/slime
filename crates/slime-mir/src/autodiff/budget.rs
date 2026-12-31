@@ -173,6 +173,18 @@ pub fn plan_loop_budget(
     func_name: &str,
     span: Span,
 ) -> Result<CheckpointPlan, AutodiffError> {
+    plan_loop_budget_with_trips(budget, frame_bytes, checkpoint_state_bytes, has_loops, None, func_name, span)
+}
+
+pub(super) fn plan_loop_budget_with_trips(
+    budget: MemoryBudget,
+    frame_bytes: usize,
+    checkpoint_state_bytes: usize,
+    has_loops: bool,
+    trips: Option<usize>,
+    func_name: &str,
+    span: Span,
+) -> Result<CheckpointPlan, AutodiffError> {
     if !has_loops {
         budget.reserve(frame_bytes, func_name, span)?;
         return Ok(CheckpointPlan {
@@ -220,7 +232,13 @@ pub fn plan_loop_budget(
             // checkpoints (cut replay depth logarithmically) and window (cut replay count linearly).
             let loop_buf_limit = limit - scalar_frame_bytes;
             let max_total_cps = ((loop_buf_limit - eff_frame) / eff_state).clamp(1, 64);
-            let cp_slots = if max_total_cps == 1 {
+            // With at most two windows, one snapshot at iteration zero
+            // covers the entire prefix in a single replay. Putting every
+            // other available byte toward the window minimizes that prefix.
+            const MAX_WINDOW: usize = 256;
+            let pinned_window = ((loop_buf_limit - eff_state) / eff_frame).min(MAX_WINDOW);
+            let pinned = trips.filter(|&n| n > 0 && n <= 2 * pinned_window);
+            let cp_slots = if pinned.is_some() || max_total_cps == 1 {
                 1
             } else {
                 // Aim for ~40% checkpoints (capped at 16) and ~60% contiguous replay window.
@@ -229,7 +247,8 @@ pub fn plan_loop_budget(
             };
             let cp_bytes = cp_slots.saturating_mul(eff_state);
             let rem_bytes = loop_buf_limit.saturating_sub(cp_bytes);
-            let window_iters = (rem_bytes / eff_frame).clamp(1, 256);
+            let window_limit = pinned.unwrap_or(MAX_WINDOW).min(MAX_WINDOW);
+            let window_iters = (rem_bytes / eff_frame).clamp(1, window_limit);
             let peak_bytes = cp_bytes
                 .saturating_add(window_iters.saturating_mul(eff_frame))
                 .saturating_add(scalar_frame_bytes);

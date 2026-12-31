@@ -31,7 +31,7 @@ impl CountedTape {
         const MAX_FRAMES: u32 = 256;
         const MAX_BYTES: usize = 16 * 1024;
 
-        let counted = CountedLoop::recognize(work, cfg)?;
+        let counted = CountedLoop::recognize(work, cfg, false)?;
         if counted.body != body || !(1..=MAX_FRAMES).contains(&counted.len) {
             return None;
         }
@@ -75,8 +75,12 @@ struct CountedLoop {
     len: u32,
 }
 
+pub(super) fn fixed_trip_count(work: &Function, cfg: &CfgInfo) -> Option<usize> {
+    CountedLoop::recognize(work, cfg, true).map(|loop_info| loop_info.len as usize)
+}
+
 impl CountedLoop {
-    fn recognize(work: &Function, cfg: &CfgInfo) -> Option<Self> {
+    fn recognize(work: &Function, cfg: &CfgInfo, allow_copy: bool) -> Option<Self> {
         let [lp] = cfg.loops.as_slice() else {
             return None;
         };
@@ -150,7 +154,19 @@ impl CountedLoop {
         if place != i || *start != zero {
             return None;
         }
-        let (step, rest) = latch.stmts.split_last()?;
+        let (last, rest) = latch.stmts.split_last()?;
+        // Lowered source may compute the increment into a temporary and
+        // immediately copy it to the counter. Only use this form to choose
+        // a replay window. Both operations remain in the emitted body.
+        let (step, result, rest) = match last {
+            Statement::Assign { place, rvalue: Rvalue::Use(Operand::Copy(tmp)), .. }
+                if allow_copy && place == i && tmp.is_plain_local() && tmp != i =>
+            {
+                let (step, rest) = rest.split_last()?;
+                (step, tmp, rest)
+            }
+            _ => (last, i, rest),
+        };
         if !rest.iter().all(|s| {
             matches!(s, Statement::Assign { place, .. }
             if place.is_plain_local() && place.local != i.local)
@@ -170,7 +186,7 @@ impl CountedLoop {
         else {
             return None;
         };
-        if dst != i || src != i || *by != one {
+        if dst != result || src != i || *by != one {
             return None;
         }
 
@@ -192,7 +208,7 @@ pub(super) fn flatten_short(work: &mut Function) {
     if work.blocks.len() != 4 || !work.call_cleanup.is_empty() || !work.trap_cleanup.is_empty() {
         return;
     }
-    let Some(lp) = CountedLoop::recognize(work, &analyze_cfg(work)) else {
+    let Some(lp) = CountedLoop::recognize(work, &analyze_cfg(work), false) else {
         return;
     };
     let exit = &work.blocks[lp.exit.index()];

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ir::{AggregateKind, BinOp, ConstValue, Function, Module, Operand, Place, Rvalue, Terminator};
 use crate::types::{BlockId, LocalId, Type};
 
-use super::super::budget::{plan_loop_budget, tape_bytes};
+use super::super::budget::{plan_loop_budget_with_trips, tape_bytes};
 use super::super::cfg::{record_stmt_defs, record_term_defs, replay_live_locals, CfgInfo};
 use super::super::derivatives::EmitCtx;
 use super::super::effects::DiffPlan;
@@ -259,11 +259,12 @@ pub(super) fn build_checkpointed_reverse(
     let remaining = options.memory_budget.reserve(fixed, &orig.name, span)?;
     let iter_fr_ty = Type::Struct(iter_sid);
     let cp_ty = Type::Struct(cp_sid);
-    let cp = plan_loop_budget(
+    let cp = plan_loop_budget_with_trips(
         remaining,
         tape_bytes(module, orig, [&iter_fr_ty])?,
         tape_bytes(module, orig, [&cp_ty])?,
         true,
+        super::counted::fixed_trip_count(work, cfg),
         &orig.name,
         span,
     )?;
