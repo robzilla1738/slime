@@ -172,7 +172,11 @@ macro_rules! llvm_simple_unop {
                             if ($fism || ($ficanon && !self.f.is_fast_math))
                                 && !self.tbaa.defer_canon_nan()
                             {
-                                self.emit_canon_nan_arith(&lty, *t == Type::F32, &out)
+                                if op == UnOp::FSqrt {
+                                    self.emit_canon_nan_bits(&lty, *t == Type::F32, &out)
+                                } else {
+                                    self.emit_canon_nan_arith(&lty, *t == Type::F32, &out)
+                                }
                             } else {
                                 out
                             }

@@ -586,11 +586,12 @@ impl<'a> FnEmitter<'a> {
                 });
             if escaped_float {
                 let is_f32 = *ty == Type::F32;
-                let canon = self.emit_canon_nan_arith(
-                    if is_f32 { "float" } else { "double" },
-                    is_f32,
-                    val,
-                );
+                let lty = if is_f32 { "float" } else { "double" };
+                let canon = if self.fn_uses_fsqrt() {
+                    self.emit_canon_nan_bits(lty, is_f32, val)
+                } else {
+                    self.emit_canon_nan_arith(lty, is_f32, val)
+                };
                 self.store_value_with_alias(ptr, ty, &canon, &alias_suffix);
             } else {
                 self.store_value_with_alias(ptr, ty, val, &alias_suffix);
