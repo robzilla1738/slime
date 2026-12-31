@@ -389,7 +389,8 @@ impl<'m> Session<'m> {
             .module
             .func_by_name(step.function)
             .ok_or_else(|| format!("missing function {}", step.function))?;
-        if !f.needs.is_empty() {
+        // `Console` is captured deterministically by `self.vm.take_stdout()` below.
+        if f.needs.caps.iter().any(|c| c != "Console") {
             return Err(format!("unrecorded provider {:?}", f.needs.caps));
         }
         let offset = usize::from(self.state.is_some());
