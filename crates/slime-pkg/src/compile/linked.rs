@@ -12,8 +12,11 @@ pub struct LinkedEntry {
     pub diagnostics: Vec<Diagnostic>,
     /// Asset requests observed by a successful linked type check.
     pub embeds: Vec<slime_check::EmbedRequest>,
-    /// Inferred capability names by the source range of each function.
+    /// Inferred capability names by the source range of each function in the active file.
     pub inferred_caps: BTreeMap<(u32, u32), BTreeSet<String>>,
+    /// Source ranges of non-`main` `pub fn` items that transitively require `Console`,
+    /// keyed by linked source name (`"{pkg}/{rel_path}"`).
+    pub console_fns_by_file: BTreeMap<String, BTreeSet<(u32, u32)>>,
 }
 
 /// Link the transitive inputs of a loaded entry, including unsaved dependency
@@ -23,6 +26,28 @@ pub fn check_linked_entry<'a>(
     file: FileId,
     target: TargetKind,
     lookup: impl Fn(&str) -> Option<(&'a ResolvedPackage, &'a str)>,
+) -> Option<LinkedEntry> {
+    check_linked_entry_inner(root, file, target, lookup, false)
+}
+
+/// Same as [`check_linked_entry`], plus HIR unresolved-import checks and MIR
+/// lowering/verification so batch tools like `slime fix` never miss MIR errors
+/// (`@no_alloc`, exclusivity, etc.) on linked package entries.
+pub fn check_linked_entry_with_mir<'a>(
+    root: &str,
+    file: FileId,
+    target: TargetKind,
+    lookup: impl Fn(&str) -> Option<(&'a ResolvedPackage, &'a str)>,
+) -> Option<LinkedEntry> {
+    check_linked_entry_inner(root, file, target, lookup, true)
+}
+
+fn check_linked_entry_inner<'a>(
+    root: &str,
+    file: FileId,
+    target: TargetKind,
+    lookup: impl Fn(&str) -> Option<(&'a ResolvedPackage, &'a str)>,
+    run_mir: bool,
 ) -> Option<LinkedEntry> {
     let mut packages = BTreeMap::new();
     let mut edges = BTreeMap::new();
@@ -56,22 +81,87 @@ pub fn check_linked_entry<'a>(
     let mut sources = SourceMap::new();
     let result = LinkedSource::resolve(&mut graph, &mut sources)
         .and_then(|linked| check_graph(&graph, linked, None, None));
+    let source_names: BTreeMap<FileId, String> = sources
+        .files()
+        .map(|s| (s.id(), s.name().to_owned()))
+        .collect();
     let active = sources.files().find(|source| source.name() == label)?.id();
     let mut report = LinkedEntry::default();
     let diagnostics = match result {
         Ok(checked) => {
-            report.embeds.extend(checked.check.embed_requests);
-            for (id, caps) in checked.check.inferred_caps {
-                if let Some(f) = checked.hir.fns.get(&id) {
+            report.embeds.extend(checked.check.embed_requests.clone());
+            for (id, caps) in &checked.check.inferred_caps {
+                if let Some(f) = checked.hir.fns.get(id) {
                     if f.span.file == active {
                         report
                             .inferred_caps
-                            .insert((f.span.start, f.span.end), caps);
+                            .insert((f.span.start, f.span.end), caps.clone());
                     }
                 }
             }
-            let mut diagnostics = checked.hir.diagnostics.into_vec();
-            diagnostics.extend(checked.check.diagnostics.into_vec());
+            if run_mir {
+                // `infer_private_uses` omits `FnPrint`/`FnPrintln`/`FnDbg`; reuse the
+                // shared transitive `Console` reachability scan from `slime-check`.
+                for id in slime_check::console_reaching_fns(&checked.hir, &checked.check) {
+                    if let Some(f) = checked.hir.fns.get(&id) {
+                        if f.vis.is_pub() && f.name != "main" && f.body.is_some() {
+                            if let Some(src_name) = source_names.get(&f.span.file) {
+                                report
+                                    .console_fns_by_file
+                                    .entry(src_name.clone())
+                                    .or_default()
+                                    .insert((f.span.start, f.span.end));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut diagnostics = checked.hir.diagnostics.as_slice().to_vec();
+            diagnostics.extend_from_slice(checked.check.diagnostics.as_slice());
+            if run_mir {
+                let mut import_diags = Vec::new();
+                slime_hir::check_unresolved_imports(&checked.hir, &mut import_diags);
+                diagnostics.extend(import_diags);
+                if !diagnostics.iter().any(Diagnostic::is_error) {
+                    let normalize_resources = |pkg: &ResolvedPackage| -> BTreeSet<String> {
+                        pkg.manifest
+                            .resources
+                            .iter()
+                            .map(|p| p.to_string_lossy().replace('\\', "/"))
+                            .collect()
+                    };
+                    let root_resources = normalize_resources(&graph.packages[&graph.root_name]);
+                    let mut resources_by_file = Vec::new();
+                    for (pkg_name, files) in &checked.package_files {
+                        if let Some(pkg) = graph.packages.get(pkg_name) {
+                            let set = normalize_resources(pkg);
+                            for &fid in files {
+                                resources_by_file.push((fid, set.clone()));
+                            }
+                        }
+                    }
+                    let mir_res = slime_lower::with_declared_resources_by_file(
+                        resources_by_file,
+                        Some(root_resources),
+                        || {
+                            slime_lower::lower_to_mir_with_profile(
+                                &graph.root_name,
+                                &checked.hir,
+                                &checked.check,
+                                slime_lower::BuildProfile::Dev,
+                            )
+                        },
+                    )
+                    .and_then(|mut mir| {
+                        mir.target = Some(graph.target.as_str().to_owned());
+                        slime_lower::verify_mir(&mut mir)?;
+                        Ok(mir)
+                    });
+                    if let Err(mir_diags) = mir_res {
+                        diagnostics.extend(mir_diags);
+                    }
+                }
+            }
             diagnostics
         }
         Err(errors) => errors,

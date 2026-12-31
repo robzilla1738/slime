@@ -13,7 +13,9 @@ Slime targets native, freestanding `wasm32`, GPU shaders, real-time `@no_alloc` 
 
 - **No `::` separator:** use `.` for module paths, associated functions, and user-defined enum variants (`ParseErr.Negative`, `columns.<Particle>.new()`). `::` is `E0008`. Built-in `Option`/`Result` constructors use bare `Some(v)`, `None`, `Ok(v)`, `Err(e)` (or `.Some(v)` / `.None` in `match` arms), **not** `Option.None` (`E0323`/`E0320`).
 - **Optional semicolons** at newlines. Keep binary operators at end of previous line; method chains may start with `.`. Comparison operators (`<`, `<=`, `>`, `>=`, `==`, `!=`) cannot be chained without parentheses or `&&` (`E0108`).
-- **Keywords (34):** `assert break capability const continue else enum extern false fn for if impl in let loop match mod mut pub return self Self struct take test trait true type use uses where while with`.
+<!-- BEGIN GENERATED: skill_keywords -->
+- **Keywords (36):** `Self assert break capability const continue defer else enum errdefer extern false fn for if impl in let loop match mod mut pub return self struct take test trait true type use uses where while with`.
+<!-- END GENERATED: skill_keywords -->
 - **Absent by design:** no `'a` lifetimes, `unsafe`, `null`, `nil`, `try`, `catch`, `throw`, `class`, `extends`, or `as`.
 - **Value structs/enums & equality:** add `@copy` on small structs/enums that are copied by value or compared with `==`.
 - **Numerics & casts:** unsuffixed ints default to `i32` (`i8..i64`, `isize`, `u8..u64`, `usize`); floats default to `f32` (`f32`/`f64`). No implicit casts — use `.to_i32()`, `.to_i64()`, `.to_u32()`, `.to_usize()`, `.to_f32()`, `u8.try_from(x)`, `.to_bits()`, `f32.from_bits(u32)`. Array indices and range bounds use `usize` (`0usize..len`, `xs[0usize]`); bit-shift counts use `u32`.
@@ -290,10 +292,14 @@ fn bad_dispatch(buf: gpu_buf<f32>) uses { Gpu } { Gpu.dispatch(copy_buf, [1u32, 
 
 For pointwise maps use `@cpu_gpu` on a pure function returning one value per record. Mark broadcasts `@uniform`. See `examples/07_cpu_gpu.slime`. Build with `--lib --target web --release --emit-compute`. Load the generated compute module with `loadCompute("advance",{backend:"auto"})`. Inspect the backend and fallbackReason. Use disjoint buffers for runInto, or bindGPU for resident GPU data. Check both backends on a non-multiple of the workgroup width.
 
-## 9. Standard Library (`std/`, 22 Modules)
+<!-- BEGIN GENERATED: skill_stdlib_heading -->
+## 9. Standard Library (`std/`, 56 Embedded Modules)
+<!-- END GENERATED: skill_stdlib_heading -->
 
+<!-- BEGIN GENERATED: skill_stdlib_list -->
 Import with `use std.<module>.*` or `use std.<module>.{...}`:
-`math`, `color`, `ui`, `audio`, `physics2d`, `utf8`, `io`, `json`, `csv`, `collections`, `verify` (model checker), `sim` (`SimClock`/`FaultSchedule16`/`ReplayDigest`), `http` (`@linear Reply`), `ws`, `rpc`, `store` (`@linear Tx`), `sql`, `render`, `assets`, `wire` (`LEB128`/zigzag), `cli`, `serde` (JSON + `struct_eq`/`struct_hash`).
+`math`, `color`, `ui`, `audio`, `physics2d`, `utf8`, `io`, `json`, `csv`, `collections`, `verify`, `sim`, `http`, `ws`, `rpc`, `store`, `sql`, `render`, `assets`, `wire`, `cli`, `serde`, `option`, `result`, `vec`, `str`, `iter`, `map`, `set`, `rand`, `a11y`, `graph`, `hash`, `ordered_map`, `smallvec`, `bitset`, `slotmap`, `ring`, `interner`, `path`, `time`, `term`, `compress`, `stream`, `io_stream`, `toml`, `yaml`, `xml`, `msgpack`, `protobuf`, `tar`, `zip`, `arrow`, `parquet`, `simd`, `grad`.
+<!-- END GENERATED: skill_stdlib_list -->
 
 ## 10. Agent Kit & CLI Workflow
 
@@ -310,7 +316,9 @@ Import with `use std.<module>.*` or `use std.<module>.{...}`:
   - `slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle] [--fuzz-cases N] [--seed S] [--json]` (`--jit-verify` requires `--backend jit`; standalone files cannot `use` another `.slime` file without `slime.toml` + `mod`, so put inline `test` blocks in the file or a temp copy)
   - `slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]` (`--jit-verify` requires `--backend jit`)
 - **MCP server (stdio JSON-RPC 2.0, NDJSON or Content-Length):**
-  - `slime mcp` — tools: `slime_check`, `slime_fix`, `slime_context`, `slime_explain`, `slime_guide`, `slime_fmt`, `slime_query`, `slime_prove`, `slime_keep`, `slime_diff`, `slime_ci_plan`, `slime_gpu_cost`, `slime_audit`.
+<!-- BEGIN GENERATED: skill_mcp_tools -->
+  - `slime mcp` (16 tools) — `slime_check`, `slime_fix`, `slime_context`, `slime_explain`, `slime_guide`, `slime_fmt`, `slime_query`, `slime_inspect_case`, `slime_rewind`, `slime_prove`, `slime_test_plan`, `slime_keep`, `slime_gpu_cost`, `slime_diff`, `slime_ci_plan`, `slime_audit`.
+<!-- END GENERATED: skill_mcp_tools -->
 - **v0.5 time-travel, GPU cost, FFI & package trust:**
   - `slime open|query|dap|prove|keep <file.slimerun>` (3-tier recording: `--save-run [PATH]` / `--no-record` on `run`/`test`; `--record` opt-in on `build --release`)
   - `slime gpu cost <file|pkg> [--json]`, `slime bind <header.h> --out DIR [--json]`, `slime audit [<file|pkg>] [--json]`
@@ -321,7 +329,7 @@ Import with `use std.<module>.*` or `use std.<module>.{...}`:
   - `slime inspect layout <file|pkg> --type NAME [--target native|web] [--json]` / `slime inspect draw <file> [--json]`
   - `slime upgrade-diff <path> [--baseline OLD.wasm] [--json]`
 
-### v0.0.6 development workflow
+### Development workflow (watch, plan, diff, prove, replay)
 
 - `slime check PATH --watch --json` watches files. Add `--stdin` (requires both flags) for manual checks. Read generation 1. After closing each batch of edits, send `check` + LF or CRLF. Read one JSON `check` or `error` even if unchanged. EOF exits cleanly. Invalid or unterminated commands fail.
 - `slime test PATH --plan --json` runs tests and predicts reuse. Inspect dependencies, reason and blocker. `--reuse` accepts verified VM passes. Failures rerun. Absence proves nothing. Verify with `--fresh --all`.

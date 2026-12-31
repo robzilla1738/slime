@@ -1,4 +1,4 @@
-# Slime Specification — 01 · Grammar and Type System (compiler 0.0.6)
+# Slime Specification — 01 · Grammar and Type System (compiler 0.0.10)
 
 ---
 
@@ -7,23 +7,25 @@
 Source files are UTF-8 `.slime` modules.
 
 ### 1.1 Comments & Whitespace
-- Horizontal whitespace (`' '`, `'\t'`, `'\r'`) separates tokens. Newlines (`'\n'`) terminate statements per §1.6.
+- Horizontal whitespace (`' '`, `'\t'`, `'\r'`) separates tokens. Newlines (`'\n'`) terminate statements per §1.5.
 - Line comments: `// ...`; doc comments: `/// ...` (item) and `//! ...` (module).
 - Block comments: `/* ... */`, supporting arbitrary nesting.
 
 ### 1.2 Identifiers & Keywords
 Identifiers match ASCII `[A-Za-z_][A-Za-z0-9_]*` excluding reserved keywords. `_` is a wildcard pattern, not a readable binding.
 
-Slime has **34 reserved keywords**:
+The authoritative keyword list is generated from `crates/slime-syntax/src/token.rs` in [`docs/spec/generated/trap-codes-and-abi.md`](generated/trap-codes-and-abi.md) (**36 reserved keywords**, including `defer` and `errdefer`):
 
+<!-- BEGIN GENERATED: spec_keywords -->
 ```text
-assert      break       capability  const       continue    else
-enum        extern      false       fn          for         if
-impl        in          let         loop        match       mod
-mut         pub         return      self        Self        struct
-take        test        trait       true        type        use
-uses        where       while       with
+Self        assert      break       capability  const       continue
+defer       else        enum        errdefer    extern      false
+fn          for         if          impl        in          let
+loop        match       mod         mut         pub         return
+self        struct      take        test        trait       true
+type        use         uses        where       while       with
 ```
+<!-- END GENERATED: spec_keywords -->
 
 There is no `null`, `nil`, `unsafe`, `try`, `catch`, `throw`, `class`, `extends`, or `as` keyword. Built-in constructors (`table`, `columns`, `gpu_buf`, `gpu_columns`, `StrSpan`, `ByteSpan`, `StrSpan64`, `Owned`, `Shared`, `Chan`, `Lock`, `Secret`), console/formatting helpers (`print`, `println`, `fmt_into`, `dbg`), contextual v0.5 modifiers/clauses (`view`, `from`, `comptime`, `dyn`, `tasks`, `spawn`, `par`, `stored`), and `@`-attributes (`@world`, `@copy`, `@linear`, `@gpu`, `@cpu_gpu`, `@no_alloc`, `@fast_math`, `@on_cancel`, `@interpolate`, `@workgroup_var`, `@workgroup_size`, `@export`, `@budget`, `@step`, `@render`, `@params`) are not reserved keywords.
 
@@ -194,7 +196,8 @@ Disambiguation rules:
 - `assert cond, "msg"` and `assert(cond, "msg")` are equivalent.
 - `[T]` is a non-escaping contiguous slice view (accepting `[T; N]`, `Vec<T>`, and conditional `if` arms of differing array lengths whose owners stay live).
 - Top-level item recovery fences (`fn`, `struct`, `enum`, `capability`, `test`) isolate parse errors to the active item during incremental editing.
-- Embedded standard-library modules (`22` modules: `math`, `color`, `ui`, `audio`, `physics2d`, `utf8`, `io`, `json`, `csv`, `collections`, `verify`, `sim`, `http`, `ws`, `rpc`, `store`, `sql`, `render`, `assets`, `wire`, `cli`, `serde`) resolve via standalone `use std.<mod>.*` or `use std.<mod>.{...}` across CLI, package, and `slime-wasm` builds (embedded `test` blocks are stripped). Unresolved `use` declarations fail with `E0211`.
+- Additional accepted forms beyond the core EBNF above (documented in their normative chapters): `defer Expr` / `errdefer Expr` scoped cleanup statements ([08](reference/08-concurrency-model.md)), typed `@when(<cond>)` item attributes and `when <cond> { ... }` conditional expressions (`E0218`/`E0219`), structured `tasks { spawn { ... } }` and `par for` blocks ([08](reference/08-concurrency-model.md)), `comptime for` reflection loops (§3.4), and `requires`/`ensures`/`invariant`/`decreases` contract clauses (`E0217`).
+- Embedded standard-library modules (generated full table in [`docs/spec/generated/stdlib-and-packages.md`](generated/stdlib-and-packages.md)) resolve via standalone `use std.<mod>.*` or `use std.<mod>.{...}` across CLI, package, and `slime-wasm` builds (embedded `test` blocks are stripped). Unresolved `use` declarations fail with `E0211`.
 
 ---
 

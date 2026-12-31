@@ -1,8 +1,16 @@
-# Slime Specification — 00 · Overview and Design (compiler 0.0.6)
+# Slime Specification — 00 · Overview and Design (compiler 0.0.10)
 
-This specification covers compiler `0.0.6`. The language edition is set separately in each package’s `slime.toml`. Use `edition = "0.5"` for string interpolation. Omitting the edition or using the legacy value `"2026"` selects `"0.4"`. Keep the package’s own version independent of both settings.
+<!-- BEGIN GENERATED: spec_overview_facts -->
+Compiler version: **`0.0.10`** (independent of language editions `0.4`, `0.5`; legacy manifest alias `"2026"` maps to `"0.4"`; omitted package `edition` defaults to `"0.4"`, standalone files default to `"0.5"`). Workspace crates: **28** · Keywords: **36** · Embedded `std.*` modules: **56** · Packages: **38** · App manifests: **41** · CLI subcommands: **41** · MCP tools: **16** · Target profiles: **29** · Diagnostics: **253** · C ABI: **`1.0.0`** · Trusted obligations: **19** · Conformance rows: **1048** (70 feature, 978 library).
+<!-- END GENERATED: spec_overview_facts -->
 
-See [01 · Grammar and types](01-grammar-and-types.md), [02 · Memory, exclusivity, views, and `@linear`](02-memory-and-tables.md), [03 · CPU and GPU shaders](03-gpu-and-shaders.md), [04 · Capabilities, `.slimerun`, and verification](04-capabilities-and-worlds.md), and [05 · Interop, packages, cartridges, and CLI](05-interop-and-budgets.md).
+The language edition is set separately in each package’s `slime.toml`. Use `edition = "0.5"` for string interpolation and explicit `Console` effects. Omitting the edition or using the legacy value `"2026"` selects `"0.4"`. Standalone `.slime` files outside any package default to `"0.5"`. Keep the package’s own version independent of both compiler version and language edition.
+
+See [01 · Grammar and types](01-grammar-and-types.md), [02 · Memory, exclusivity, views, and `@linear`](02-memory-and-tables.md), [03 · CPU and GPU shaders](03-gpu-and-shaders.md), [04 · Capabilities, `.slimerun`, and verification](04-capabilities-and-worlds.md), [05 · Interop, packages, cartridges, and CLI](05-interop-and-budgets.md), [06 · Portable standard library](06-portable-stdlib.md), and [07 · Streaming and codecs](07-streaming-and-codecs.md).
+
+Reference chapters: [08 · Concurrency and structured tasks](reference/08-concurrency-model.md), [09 · ABI rules and stability tiers](reference/09-abi-and-stability.md), [10 · Editions, version independence, and incompatibilities](reference/10-editions-and-compat.md), and [11 · Core Slime and independent front ends](reference/11-core-slime-and-frontends.md).
+
+Generated catalogs (never hand-edited; verified by `python3 tools/spec_facts.py --check`): [diagnostics](generated/diagnostics.md), [target matrix](generated/targets.md), [CLI & MCP tools](generated/cli-and-mcp.md), [stdlib, packages & apps](generated/stdlib-and-packages.md), [trap codes, keywords & ABI](generated/trap-codes-and-abi.md), [numbered rule index](generated/rule-index.md), and [facts.json](generated/facts.json).
 
 Slime is a **zero-GC, lifetime-free, data-oriented systems language** for sub-megabyte (`< 1,000,000 B`) interactive apps, unified CPU/GPU compute, real-time `@no_alloc` DSP, deterministic flight-recorded services, and drop-in Web, C, Swift, Rust, Windows MSVC, `AudioWorklet`, and CLAP engine cartridges from one codebase.
 
@@ -30,11 +38,11 @@ Opt-in deterministic replay (`.slimerun` / `SLMRUN01`, `@world`, `Tape<I>`, `Run
    - 3-tier **`.slimerun` (`SLMRUN01`)** flight recording, `Secret<T>` scrubbing, CoW checkpoints, `last-write` provenance, DAP debugging, differential **`slime prove`**, and `@!budget(...)` / `slime size --why` decimal byte attribution.
 
 5. **Safe FFI, Trust Cards & Universal Engine Cartridges**
-   - **`slime bind`** generates `@linear` C11 bindings with `trusted = true` and `links = [...]` (`E0221` unless trusted); Ed25519 **Trust Cards** guard `slime add` / `publish` across `24` capability-sandboxed packages.
+   - **`slime bind`** generates `@linear` C11 bindings with `trusted = true` and `links = [...]` (`E0221` unless trusted); Ed25519 **Trust Cards** guard `slime add` / `publish` across capability-sandboxed packages (see [generated package catalog](generated/stdlib-and-packages.md)).
    - One `slime build --lib --target <T>` packages **Web (`wasm32+simd128`)**, **`AudioWorklet`**, **CLAP 1.2**, **C11/C++17**, **Swift `.xcframework`**, **Safe Rust**, and **Windows x86-64 MSVC**.
 
 6. **Instant Incremental Loop & Agent Kit**
-   - Symbol-projection & `T.fields` shape hashing in `slime-db`, `slime fix` (incl. `--edition 0.5`), `slime context`, `slime guide`, 11-tool `slime mcp`, `slime explain codegen`, and `< 100 ms` state-preserving `slime dev` hot-reload.
+   - Symbol-projection & `T.fields` shape hashing in `slime-db`, `slime fix` (incl. `--edition 0.5`), `slime context`, `slime guide`, `slime mcp` (see [generated CLI & MCP catalog](generated/cli-and-mcp.md)), `slime explain codegen`, and `< 100 ms` state-preserving `slime dev` hot-reload.
 
 ---
 
