@@ -1,0 +1,200 @@
+//! Blind adversarial tests for `packages/model_import` (Order M03, reviewer helium-birch).
+//! Written strictly before reading `packages/model_import/tests/import_suite.slime`.
+
+use model_import.safetensors.parse_safetensors
+use model_import.gguf.parse_gguf
+use model_import.onnx_lite.parse_onnx_model
+use model_import.families.{validate_vit_onnx, VitSpec}
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, (v & 0xffffffffu64).to_u32())
+    push_u32_le(mut out, ((v >> 32u32) & 0xffffffffu64).to_u32())
+}
+
+fn push_bytes(mut out: Vec<u8>, s: [u8]) {
+    let mut i = 0usize
+    while i < s.len() {
+        out.push(s[i])
+        i += 1usize
+    }
+}
+
+fn make_safetensors(hdr: str, payload_len: usize) -> Vec<u8> {
+    let hb = hdr.as_bytes()
+    let mut out = Vec.with_capacity(8usize + hb.len() + payload_len)
+    push_u64_le(mut out, hb.len().to_u64())
+    push_bytes(mut out, hb)
+    let mut i = 0usize
+    while i < payload_len {
+        out.push(0u8)
+        i += 1usize
+    }
+    out
+}
+
+fn make_gguf_one_tensor(name: str, dims: [u64], ggml_type: u32, offset: u64, payload_len: usize) -> Vec<u8> {
+    let mut out = Vec.new()
+    out.push(71u8); out.push(71u8); out.push(85u8); out.push(70u8)
+    push_u32_le(mut out, 3u32)
+    push_u64_le(mut out, 1u64)
+    push_u64_le(mut out, 0u64)
+    let nb = name.as_bytes()
+    push_u64_le(mut out, nb.len().to_u64())
+    push_bytes(mut out, nb)
+    push_u32_le(mut out, dims.len().to_u32())
+    let mut i = 0usize
+    while i < dims.len() {
+        push_u64_le(mut out, dims[i])
+        i += 1usize
+    }
+    push_u32_le(mut out, ggml_type)
+    push_u64_le(mut out, offset)
+    while (out.len() % 32usize) != 0usize {
+        out.push(0u8)
+    }
+    let mut j = 0usize
+    while j < payload_len {
+        out.push(0u8)
+        j += 1usize
+    }
+    out
+}
+
+fn push_varint(mut out: Vec<u8>, v_in: u64) {
+    let mut v = v_in
+    while v >= 0x80u64 {
+        out.push(((v & 0x7fu64) | 0x80u64).to_u8())
+        v = v >> 7u32
+    }
+    out.push(v.to_u8())
+}
+
+fn push_ld_field(mut out: Vec<u8>, field_num: u64, payload: [u8]) {
+    push_varint(mut out, (field_num << 3u32) | 2u64)
+    push_varint(mut out, payload.len().to_u64())
+    push_bytes(mut out, payload)
+}
+
+fn make_onnx_tensor(name: str, dims: [u64], data_type: u64) -> Vec<u8> {
+    let mut t = Vec.new()
+    let mut i = 0usize
+    while i < dims.len() {
+        push_varint(mut t, (1u64 << 3u32) | 0u64)
+        push_varint(mut t, dims[i])
+        i += 1usize
+    }
+    push_varint(mut t, (2u64 << 3u32) | 0u64)
+    push_varint(mut t, data_type)
+    push_ld_field(mut t, 8u64, name.as_bytes())
+    t
+}
+
+fn make_onnx_vit(patch_h: u64, patch_w: u64) -> Vec<u8> {
+    let mut graph = Vec.new()
+    push_ld_field(mut graph, 2u64, "vit".as_bytes())
+    let pe = make_onnx_tensor("patch_embed.weight", [8u64, 3u64, patch_h, patch_w].as_slice(), 1u64)
+    push_ld_field(mut graph, 5u64, pe.as_slice())
+    let hw = make_onnx_tensor("head.weight", [4u64, 8u64].as_slice(), 1u64)
+    push_ld_field(mut graph, 5u64, hw.as_slice())
+    let hb = make_onnx_tensor("head.bias", [4u64].as_slice(), 1u64)
+    push_ld_field(mut graph, 5u64, hb.as_slice())
+
+    let mut model = Vec.new()
+    push_varint(mut model, (1u64 << 3u32) | 0u64)
+    push_varint(mut model, 9u64)
+    push_ld_field(mut model, 7u64, graph.as_slice())
+    model
+}
+
+test "birch safetensors valid control" {
+    let buf = make_safetensors("{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}", 8usize)
+    let hdr = parse_safetensors(buf.as_slice()).unwrap()
+    assert(hdr.tensors.len() == 1usize)
+}
+
+test "birch safetensors rejects duplicate tensor name" {
+    let buf = make_safetensors(
+        "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]}}",
+        2usize,
+    )
+    assert(parse_safetensors(buf.as_slice()).is_err())
+}
+
+test "birch safetensors rejects unclosed outer brace" {
+    let no_outer = make_safetensors("{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}", 1usize)
+    assert(parse_safetensors(no_outer.as_slice()).is_err())
+}
+
+test "birch safetensors rejects unclosed inner brace" {
+    let no_inner = make_safetensors("{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]", 1usize)
+    assert(parse_safetensors(no_inner.as_slice()).is_err())
+}
+
+test "birch safetensors rejects unclosed shape bracket" {
+    let no_shape_end = make_safetensors("{\"w\":{\"dtype\":\"U8\",\"shape\":[1", 1usize)
+    assert(parse_safetensors(no_shape_end.as_slice()).is_err())
+}
+
+test "birch safetensors rejects trailing garbage" {
+    let buf = make_safetensors("{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}GARBAGE", 1usize)
+    assert(parse_safetensors(buf.as_slice()).is_err())
+}
+
+test "birch gguf valid control" {
+    let buf = make_gguf_one_tensor("w", [2u64].as_slice(), 0u32, 0u64, 8usize)
+    assert(parse_gguf(buf.as_slice()).is_ok())
+}
+
+test "birch gguf rejects oob tensor offset" {
+    let oob = make_gguf_one_tensor("w", [2u64].as_slice(), 0u32, 999999999u64, 8usize)
+    assert(parse_gguf(oob.as_slice()).is_err())
+}
+
+test "birch gguf rejects unaligned tensor offset" {
+    let unaligned = make_gguf_one_tensor("w", [2u64].as_slice(), 0u32, 1u64, 16usize)
+    assert(parse_gguf(unaligned.as_slice()).is_err())
+}
+
+test "birch gguf rejects dims product overflow" {
+    let ovf = make_gguf_one_tensor("w", [0xffffffffffffffffu64, 0xffffffffffffffffu64].as_slice(), 0u32, 0u64, 8usize)
+    assert(parse_gguf(ovf.as_slice()).is_err())
+}
+
+test "birch onnx vit valid control and rejects wrong patch size" {
+    let spec = VitSpec { hidden_size: 8u64, patch_size: 16u64, in_channels: 3u64, num_classes: 4u64 }
+    let good = parse_onnx_model(make_onnx_vit(16u64, 16u64).as_slice())
+    assert(good.is_ok())
+    assert(validate_vit_onnx(good.unwrap(), spec).is_ok())
+
+    let bad = parse_onnx_model(make_onnx_vit(999u64, 1u64).as_slice())
+    assert(bad.is_ok())
+    assert(validate_vit_onnx(bad.unwrap(), spec).is_err())
+}
+
+test "birch onnx rejects overflowing 10th varint byte" {
+    let mut ovf = Vec.new()
+    let mut i = 0usize
+    while i < 9usize {
+        ovf.push(0x80u8)
+        i += 1usize
+    }
+    ovf.push(0x7fu8)
+    assert(parse_onnx_model(ovf.as_slice()).is_err())
+}
+
+test "birch onnx rejects huge length prefix control" {
+    let mut huge = Vec.new()
+    push_varint(mut huge, (1u64 << 3u32) | 0u64)
+    push_varint(mut huge, 9u64)
+    push_varint(mut huge, (7u64 << 3u32) | 2u64)
+    push_varint(mut huge, 999999u64)
+    let r = parse_onnx_model(huge.as_slice())
+    assert(r.is_err())
+}
