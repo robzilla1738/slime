@@ -94,8 +94,17 @@ impl Units {
         let object = dir.join(format!("{base}.o"));
         let entry = self.cache.as_ref().and_then(|(root, key)| {
             let mut hash = Key(key.0.clone());
+            // `driver.rs` attaches `-ffile-prefix-map=<tmp>=/slime-build` using a
+            // fresh staging directory per build; hash only the mapped destination
+            // so warm LLVM unit caches still hit while non-staging maps bust.
+            let dir_prefix = format!("-ffile-prefix-map={}=", dir.display());
             for arg in clang.get_args() {
-                arg.hash(&mut hash);
+                if let Some(dst) = arg.to_str().and_then(|s| s.strip_prefix(&dir_prefix)) {
+                    "-ffile-prefix-map=".hash(&mut hash);
+                    dst.hash(&mut hash);
+                } else {
+                    arg.hash(&mut hash);
+                }
             }
             hash.file(input).ok()?;
             Some((root.join(&base), hash.0.finalize()))

@@ -31,34 +31,68 @@ impl Hasher for Key {
     }
 }
 
+const BYPASS_ENV_VARS: &[&str] = &[
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH",
+    "OBJC_INCLUDE_PATH",
+    "CLANG_CONFIG_FILE_SYSTEM_DIR",
+    "CLANG_CONFIG_FILE_USER_DIR",
+    "CCC_OVERRIDE_OPTIONS",
+    "COMPILER_PATH",
+    "LIBRARY_PATH",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+];
+
+/// Explicit environment allowlist of variables that can alter compiler/linker
+/// output without changing command-line flags or resolved toolchain binaries.
+/// `SOURCE_DATE_EPOCH`, `ZERO_AR_DATE`, `LC_ALL`, and `TZ` are overridden by
+/// `sanitize_env_for_repro()`. `PATH` is omitted because resolved tool binaries
+/// are hashed directly.
+const SEMANTIC_ENV_VARS: &[&str] = &[
+    "SDKROOT",
+    "DEVELOPER_DIR",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "IPHONEOS_DEPLOYMENT_TARGET",
+    "TVOS_DEPLOYMENT_TARGET",
+    "WATCHOS_DEPLOYMENT_TARGET",
+];
+
 impl Key {
     fn compiler(domain: &str) -> io::Result<Self> {
+        Self::compiler_with_env(domain, |name| env::var_os(name))
+    }
+
+    fn compiler_with_env(
+        domain: &str,
+        mut get_env: impl FnMut(&str) -> Option<std::ffi::OsString>,
+    ) -> io::Result<Self> {
         // Include paths and external driver config/override inputs can alter
         // compilation outside the installed toolchain binary.
-        for name in [
-            "CPATH",
-            "C_INCLUDE_PATH",
-            "CPLUS_INCLUDE_PATH",
-            "OBJC_INCLUDE_PATH",
-            "CLANG_CONFIG_FILE_SYSTEM_DIR",
-            "CLANG_CONFIG_FILE_USER_DIR",
-            "CCC_OVERRIDE_OPTIONS",
-            "COMPILER_PATH",
-            "LIBRARY_PATH",
-            "LD_PRELOAD",
-            "DYLD_INSERT_LIBRARIES",
-        ] {
-            if env::var_os(name).is_some_and(|value| !value.is_empty()) {
+        for name in BYPASS_ENV_VARS {
+            if get_env(name).is_some_and(|value| !value.is_empty()) {
                 return Err(io::ErrorKind::Unsupported.into());
             }
         }
         let mut key = Key::default();
         domain.hash(&mut key);
         key.file(&env::current_exe()?)?;
-        env::current_dir()?.hash(&mut key);
-        env::vars_os().collect::<BTreeMap<_, _>>().hash(&mut key);
-        if let Some(sdk) = env::var_os("SDKROOT").filter(|v| !v.is_empty()) {
-            let sdk = PathBuf::from(sdk);
+        let mut sdk_root = None;
+        for name in SEMANTIC_ENV_VARS {
+            name.hash(&mut key);
+            match get_env(name) {
+                Some(value) if !value.is_empty() => {
+                    1u8.hash(&mut key);
+                    value.hash(&mut key);
+                    if *name == "SDKROOT" {
+                        sdk_root = Some(PathBuf::from(value));
+                    }
+                }
+                _ => 0u8.hash(&mut key),
+            }
+        }
+        if let Some(sdk) = sdk_root {
             for meta in ["SDKSettings.plist", "SDKSettings.json"] {
                 let candidate = sdk.join(meta);
                 if candidate.is_file() {
@@ -379,5 +413,45 @@ impl Slot {
         let tmp = stage.join("reuse");
         fs::write(&tmp, [seal.as_bytes().as_slice(), &payload].concat())?;
         fs::rename(tmp, &self.path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn key_for(pairs: &[(&str, &str)]) -> io::Result<blake3::Hash> {
+        let map: BTreeMap<String, OsString> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), OsString::from(v)))
+            .collect();
+        Key::compiler_with_env("slime-native-v3", |name| map.get(name).cloned())
+            .map(|k| k.0.finalize())
+    }
+
+    #[test]
+    fn compiler_key_ignores_unrelated_env_vars_and_hashes_semantic_ones() {
+        let a = key_for(&[("UNRELATED_A", "alpha"), ("TZ", "America/New_York"), ("HOME", "/a")])
+            .expect("key a");
+        let b = key_for(&[("UNRELATED_B", "beta"), ("TZ", "Asia/Tokyo"), ("HOME", "/b")])
+            .expect("key b");
+        assert_eq!(a, b);
+
+        let with_target = key_for(&[("MACOSX_DEPLOYMENT_TARGET", "14.0")]).expect("key 14");
+        let with_other_target = key_for(&[("MACOSX_DEPLOYMENT_TARGET", "15.0")]).expect("key 15");
+        assert_ne!(a, with_target);
+        assert_ne!(with_target, with_other_target);
+
+        let with_sdk = key_for(&[("SDKROOT", "/nonexistent/sdk-a")]).expect("sdk a");
+        assert_ne!(a, with_sdk);
+    }
+
+    #[test]
+    fn compiler_key_bypasses_on_override_env_vars() {
+        for name in BYPASS_ENV_VARS {
+            let err = key_for(&[(name, "/override")]).expect_err("must bypass");
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{name}");
+        }
     }
 }

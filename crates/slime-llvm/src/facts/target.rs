@@ -297,23 +297,30 @@ impl ResolvedCpu {
 /// LLVM's generic fallback layout (which downgrades `i64` alignment to `4`).
 pub fn canonical_datalayout(target: Target, triple: &str) -> Option<&'static str> {
     if target == Target::Wasm32 {
-        return Some("e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20");
+        return crate::targets::lookup_target("wasm32-unknown-unknown").map(|d| d.data_layout);
     }
-    if triple.starts_with("arm64-apple-") || triple.starts_with("aarch64-apple-") {
-        Some("e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32")
-    } else if triple.starts_with("aarch64-") && triple.contains("linux") {
-        Some("e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32")
-    } else if triple.starts_with("x86_64-") && triple.contains("apple") {
-        Some("e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
-    } else if triple.starts_with("x86_64-") && triple.contains("windows") {
-        Some("e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
-    } else if triple.starts_with("x86_64-") && triple.contains("linux") {
-        Some("e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
-    } else if triple.starts_with("riscv64") {
-        Some("e-m:e-p:64:64-i64:64-i128:128-n32:64-S128")
-    } else {
-        None
+    if triple.is_empty() {
+        return None;
     }
+    if let Some(desc) = crate::targets::lookup_target(triple).filter(|d| d.tier.is_enabled()) {
+        return Some(desc.data_layout);
+    }
+    // Preserve layout lookup for unregistered vendor/OS-versioned triples (e.g. arm64-apple-macosx14.0).
+    let canonical = match crate::targets::canonical_arch_os_env(triple) {
+        ("aarch64", "darwin" | "ios", _) => "arm64-apple-darwin",
+        ("aarch64", "linux" | "android" | "freebsd", _) => "aarch64-unknown-linux-gnu",
+        ("aarch64", "windows", _) => "aarch64-pc-windows-msvc",
+        ("x86_64", "darwin", _) => "x86_64-apple-darwin",
+        ("x86_64", "windows", _) => "x86_64-pc-windows-msvc",
+        ("x86_64", "linux" | "android" | "freebsd", _) => "x86_64-unknown-linux-gnu",
+        ("riscv64", _, _) => "riscv64-unknown-linux-gnu",
+        ("riscv32", _, _) => "riscv32-unknown-linux-gnu",
+        ("arm32" | "thumb", _, _) => "armv7-unknown-linux-gnueabihf",
+        ("wasm32", _, _) => "wasm32-unknown-unknown",
+        ("wasm64", _, _) => "wasm64-unknown-unknown",
+        _ => return None,
+    };
+    crate::targets::lookup_target(canonical).map(|d| d.data_layout)
 }
 
 /// Probes Clang's emitted LLVM IR once for the exact `"target-cpu"` and
