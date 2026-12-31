@@ -765,7 +765,7 @@ entry:
     let coro_plan = uses_wasm_sched.then(|| wasm_coro::CoroPlan::analyze(m, &addr_taken_fns));
     let workers = task_failure::Workers::emit(&mut out, m, options, &addr_taken_fns, &extra_exports);
     conc::emit_conc_helpers(&mut out, m, options, &workers);
-    let module_facts = crate::facts::proved::analyze_module(
+    let mut module_facts = crate::facts::proved::analyze_module(
         m,
         options.target,
         &extra_exports,
@@ -773,6 +773,7 @@ entry:
         &depth_plan,
         &func_track_stack,
     );
+    relax_facts_for_abi(m, options, &sroa_enum_rets, &mut module_facts);
     let feat_attr = resolved_cpu.llvm_features_attr();
     let uwtable = if options.target == Target::Native && triple.contains("windows") {
         " uwtable(sync)"
@@ -1076,4 +1077,41 @@ define internal i64 @__slime_write(i32 %fd, ptr %buf, i64 %len) nounwind #0 {\n\
         uses_tables,
         trap_table,
     })
+}
+
+/// Relax proved effect attributes for ABI-lowered hidden `sret` writes and
+/// indirect/byval pointer parameter reads (for example Win64 `sret` and `ptr`).
+fn relax_facts_for_abi(
+    m: &Module,
+    opts: &CodegenOptions,
+    sroa_enum_rets: &std::collections::HashMap<slime_mir::FuncId, (slime_mir::EnumId, u32)>,
+    facts: &mut crate::facts::proved::ModuleFacts,
+) {
+    use crate::facts::proved::MemoryEffect;
+    for func in &m.functions {
+        let Some(ff) = facts.fns.get_mut(&func.id) else {
+            continue;
+        };
+        let has_sret = !sroa_enum_rets.contains_key(&func.id)
+            && matches!(abi::return_abi(m, &func.ret_ty, opts), abi::ReturnAbi::Sret { .. });
+        let mut params = abi::Parameters::new(m, opts, &func.ret_ty);
+        let has_indirect_param = func.param_locals().iter().any(|l| {
+            matches!(
+                params.next(m, &l.ty, opts),
+                abi::ParamAbi::Indirect(_) | abi::ParamAbi::StackSlice
+            )
+        });
+        if has_sret {
+            ff.memory = match ff.memory {
+                MemoryEffect::None | MemoryEffect::ArgMemRead | MemoryEffect::ArgMemReadWrite => {
+                    MemoryEffect::ArgMemReadWrite
+                }
+                MemoryEffect::Read | MemoryEffect::Unknown => MemoryEffect::Unknown,
+            };
+            ff.speculatable = false;
+        } else if has_indirect_param && ff.memory == MemoryEffect::None {
+            ff.memory = MemoryEffect::ArgMemRead;
+            ff.speculatable = false;
+        }
+    }
 }

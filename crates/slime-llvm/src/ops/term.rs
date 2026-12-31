@@ -297,9 +297,11 @@ impl<'a> FnEmitter<'a> {
                         _ => None,
                     };
                     if let Some((out_idx, elem_ty)) = chan_out {
+                        let sret_shift = usize::from(sret_slot.is_some());
                         if self.m.type_needs_drop(elem_ty) {
-                            if let Some(ptr) =
-                                arg_strs.get(out_idx).and_then(|s| s.strip_prefix("ptr "))
+                            if let Some(ptr) = arg_strs
+                                .get(out_idx + sret_shift)
+                                .and_then(|s| s.strip_prefix("ptr "))
                             {
                                 let ptr = ptr.to_owned();
                                 let elem_ty = elem_ty.clone();
