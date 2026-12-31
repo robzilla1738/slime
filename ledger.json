@@ -660,20 +660,6 @@
   }
  },
  "active": {
-  "G10": {
-   "agent": "helium-g08",
-   "branch": "v0.1.0/work/G10-make-performance-explainable-at-the-sour",
-   "since": "2026-12-31T20:27:00Z",
-   "until": "2027-01-01T08:29:51Z",
-   "writes": [
-    "crates/slime-cli/src/codegen_explain.rs",
-    "crates/slime-cli/src/compute.rs",
-    "crates/slime-cli/src/explain.rs",
-    "crates/slime-cli/src/main.rs",
-    "crates/slime-cli/src/perf_explain.rs",
-    "docs/v0.1.0/evidence/orders/G10"
-   ]
-  },
   "Q02": {
    "agent": "helium-q07",
    "branch": "v0.1.0/work/Q02-prove-cross-engine-correctness",
@@ -1246,6 +1232,22 @@
   }
  },
  "review": {
+  "G10": {
+   "agent": "helium-g08",
+   "branch": "v0.1.0/work/G10-make-performance-explainable-at-the-sour",
+   "commit": "f50251ad482f62f74cd6387acd277d5f55eea78b",
+   "evidence": "docs/v0.1.0/evidence/orders/G10/README.md",
+   "since": "2026-12-31T20:27:00Z",
+   "submitted": "2026-12-31T20:42:53Z",
+   "writes": [
+    "crates/slime-cli/src/codegen_explain.rs",
+    "crates/slime-cli/src/compute.rs",
+    "crates/slime-cli/src/explain.rs",
+    "crates/slime-cli/src/main.rs",
+    "crates/slime-cli/src/perf_explain.rs",
+    "docs/v0.1.0/evidence/orders/G10"
+   ]
+  },
   "K03": {
    "agent": "helium-k01",
    "branch": "v0.1.0/work/K03-write-a-kernel-and-a-linux-module",
