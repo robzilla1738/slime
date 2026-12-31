@@ -1592,7 +1592,7 @@ impl<'a> EncodedQuery<'a> {
             collect_selected_base_arrays(&full, &vars[0].0, &arr_alias, &arr_indices, &mut terms);
             let mut conj = Vec::new();
             for term in terms {
-                let s = sexp_subst(&full, &vars[0].0, &term).to_smt();
+                let s = full.substituted_smt(&vars[0].0, &term);
                 if !needs_logic_all(&s) && !conj.contains(&s) {
                     conj.push(s);
                 }
@@ -1740,7 +1740,7 @@ impl<'a> EncodedQuery<'a> {
                 let mut conj = Vec::new();
                 for (_, st, sk) in &sk_binders {
                     if &vars[0].1 == st {
-                        let s = sexp_subst(&full, &vars[0].0, sk).to_smt();
+                        let s = full.substituted_smt(&vars[0].0, sk);
                         if !needs_logic_all(&s) && !conj.contains(&s) {
                             conj.push(s);
                         }
@@ -1788,13 +1788,13 @@ impl<'a> EncodedQuery<'a> {
                 hyps.push(sg.to_owned());
             }
             for g in guards {
-                let gs = sexp_subst(&g, &vars[0].0, sk0).to_smt();
+                let gs = g.substituted_smt(&vars[0].0, sk0);
                 if needs_logic_all(&gs) {
                     return;
                 }
                 hyps.push(gs);
             }
-            let bs = sexp_subst(&sexp_subst(ebody, &vars[0].0, sk0), &ev, &esk).to_smt();
+            let bs = sexp_subst(ebody, &vars[0].0, sk0).substituted_smt(&ev, &esk);
             if needs_logic_all(&bs) {
                 return;
             }
@@ -2030,7 +2030,7 @@ impl<'a> EncodedQuery<'a> {
                         {
                             for (_, _, sk) in &sk_binders {
                                 for (a, b) in [(sk.as_str(), term.as_str()), (term.as_str(), sk.as_str())] {
-                                    let s = sexp_subst(&sexp_subst(&full, &vars[0].0, a), &vars[1].0, b).to_smt();
+                                    let s = sexp_subst(&full, &vars[0].0, a).substituted_smt(&vars[1].0, b);
                                     if !needs_logic_all(&s) && !conj.contains(&s) {
                                         conj.push(s);
                                     }
@@ -2046,7 +2046,7 @@ impl<'a> EncodedQuery<'a> {
                         collect_bvult_hi_minus_one(&full, &vars[0].0, ptr_bits, &mut extra_terms);
                     }
                     for term in extra_terms {
-                        let s = sexp_subst(&full, &vars[0].0, &term).to_smt();
+                        let s = full.substituted_smt(&vars[0].0, &term);
                         if !needs_logic_all(&s) && !conj.contains(&s) {
                             conj.push(s);
                         }
@@ -2062,7 +2062,7 @@ impl<'a> EncodedQuery<'a> {
                 let mut conj = Vec::new();
                 for (_, st, sk) in &sk_binders {
                     if &vars[0].1 == st {
-                        let s = sexp_subst(&full, &vars[0].0, sk).to_smt();
+                        let s = full.substituted_smt(&vars[0].0, sk);
                         if !needs_logic_all(&s) && !conj.contains(&s) {
                             conj.push(s);
                         }
@@ -2075,7 +2075,7 @@ impl<'a> EncodedQuery<'a> {
                         collect_bvult_hi_minus_one(&full, &vars[0].0, ptr_bits, &mut extra_terms);
                     }
                     for term in extra_terms {
-                        let s = sexp_subst(&full, &vars[0].0, &term).to_smt();
+                        let s = full.substituted_smt(&vars[0].0, &term);
                         if !needs_logic_all(&s) && !conj.contains(&s) {
                             conj.push(s);
                         }
@@ -2104,7 +2104,7 @@ impl<'a> EncodedQuery<'a> {
                         continue;
                     }
                     for (a, b) in [(sk0.as_str(), term.as_str()), (term.as_str(), sk0.as_str())] {
-                        let s = sexp_subst(&sexp_subst(&full, &vars[0].0, a), &vars[1].0, b).to_smt();
+                        let s = sexp_subst(&full, &vars[0].0, a).substituted_smt(&vars[1].0, b);
                         if !needs_logic_all(&s) && !conj.contains(&s) {
                             conj.push(s);
                         }
@@ -2152,13 +2152,13 @@ impl<'a> EncodedQuery<'a> {
                 hyps.push(sg.to_owned());
             }
             for g in guards {
-                let gs = sexp_subst(&g, &vars[0].0, sk0).to_smt();
+                let gs = g.substituted_smt(&vars[0].0, sk0);
                 if needs_logic_all(&gs) {
                     return;
                 }
                 hyps.push(gs);
             }
-            let bs = sexp_subst(&sexp_subst(ebody, &vars[0].0, sk0), &ev, &esk).to_smt();
+            let bs = sexp_subst(ebody, &vars[0].0, sk0).substituted_smt(&ev, &esk);
             if needs_logic_all(&bs) {
                 return;
             }
@@ -6695,35 +6695,56 @@ impl Sexp {
     }
 
     fn to_smt(&self) -> String {
+        let mut out = String::new();
+        self.write_smt(&mut out, None);
+        out
+    }
+
+    // Render the final substitution directly. Earlier substitutions must
+    // still run in order because their replacements may contain a later name.
+    fn substituted_smt(&self, var: &str, replacement: &str) -> String {
+        let mut out = String::new();
+        self.write_smt(&mut out, Some((var, replacement)));
+        out
+    }
+
+    fn write_smt(&self, out: &mut String, substitution: Option<(&str, &str)>) {
         match self {
-            Self::Atom(s) => s.clone(),
+            Self::Atom(s) => match substitution {
+                Some((var, value)) if s == var => out.push_str(value),
+                _ => out.push_str(s),
+            },
             Self::List(items) => {
-                let parts: Vec<String> = items.iter().map(Self::to_smt).collect();
-                format!("({})", parts.join(" "))
+                let active = substitution.filter(|(var, _)| !shadows(items, var));
+                out.push('(');
+                for (i, item) in items.iter().enumerate() {
+                    if i != 0 {
+                        out.push(' ');
+                    }
+                    item.write_smt(out, active);
+                }
+                out.push(')');
             }
         }
     }
+}
+
+fn shadows(items: &[Sexp], var: &str) -> bool {
+    let [Sexp::Atom(kw), Sexp::List(binders), _] = items else {
+        return false;
+    };
+    matches!(kw.as_str(), "forall" | "exists")
+        && binders.iter().any(|binder| {
+            matches!(binder, Sexp::List(pair) if matches!(pair.first(), Some(Sexp::Atom(n)) if n == var))
+        })
 }
 
 fn sexp_subst(s: &Sexp, var: &str, repl: &str) -> Sexp {
     match s {
         Sexp::Atom(a) if a == var => Sexp::Atom(repl.to_owned()),
         Sexp::Atom(_) => s.clone(),
-        Sexp::List(items) => {
-            if items.len() == 3 {
-                if let (Sexp::Atom(kw), Sexp::List(bs)) = (&items[0], &items[1]) {
-                    if kw == "forall" || kw == "exists" {
-                        let shadowed = bs.iter().any(|b| {
-                            matches!(b, Sexp::List(pair) if matches!(pair.first(), Some(Sexp::Atom(n)) if n == var))
-                        });
-                        if shadowed {
-                            return s.clone();
-                        }
-                    }
-                }
-            }
-            Sexp::List(items.iter().map(|e| sexp_subst(e, var, repl)).collect())
-        }
+        Sexp::List(items) if shadows(items, var) => s.clone(),
+        Sexp::List(items) => Sexp::List(items.iter().map(|e| sexp_subst(e, var, repl)).collect()),
     }
 }
 
