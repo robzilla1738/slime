@@ -1,8 +1,136 @@
 # M02 · Gradients of any function
 
-## Candidate 7 follow-up proof
+## M02 cost update through #393
 
-**M02 remains open.** All 50 programs agree with the Richardson finite-difference reference on VM, JIT and native O3. The complete reverse function still exceeds three times the primal VM step count on **33 of 50 programs**. The worst ratio is **16.5×** for minimum and maximum. VM elapsed times also exceed 3× on some instrumented workloads.
+**M02 remains open.** The latest combined tree passes all 50 correctness cases across VM, JIT and native O3. **40 of 50** programs meet the 3× VM step limit. The five scalar math and five checkpointed loop misses in the full table below remain. Power is still the largest ratio at 15.5×.
+
+#393 (`53acdff9`) adds a bounded compile-time trace for small scalar loops under an unlimited memory budget. It keeps each floating-point statement in order. An unknown comparison, overflowing update or excessive trace size selects the original path. The two rows below are the only changes to the preceding 50-case step audit. The other 48 rows and all primal counts are identical.
+
+| Case | Primal | Reverse through #390 | Reverse through #393 | Latest ratio | 3× |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `lp05_two_unlim` | 48 | 182 | 32 | 0.667× | Pass |
+| `lp07_nest_unlim` | 84 | 242 | 45 | 0.536× | Pass |
+
+Tree `fed3e9ad636a1f3ccbe7c6534391ff131034341e` passed strict focused Clippy and 46 debug tests across 21 suites, including exact gradient, runtime bound and checked overflow controls. The additional two-loop polynomial ran in 22 reverse steps for 48 primal. The release and warm timings below apply to the earlier tree through #390.
+
+To reproduce, start from the completed [#390 verification worktree](#reproduction-through-390), run the following and repeat the [step probe](#reproduction). Compare both 50-row outputs.
+
+```sh
+git merge --no-edit 53acdff9
+git rev-parse 'HEAD^{tree}'
+cargo clippy --locked --offline -p slime-mir -p slime-vm --lib --test m02_scalar_math --test m02_scalar_fields --test m02_constant_extrema --test m02_scalar_paths --test m02_static_series --test m02_short_loop --test m02_scalar_storage --test c7_review_compact_tape --test c7_review_mixed_tape --test c7_review_scalar_seed --test c7_review_trip_boundaries --no-deps -- -D warnings
+cargo test --locked --offline -p slime-lower -p slime-mir -p slime-vm --test c7_review_m02_tape --test c7_review_m02_cost --test c7_m02_budget --test c7_m02_triangular --test m02_saved_tape --test m02_counted_tape --test m02_scalar_math --test m02_scalar_fields --test m02_scalar_paths --test m02_constant_extrema --test m02_static_series --test m02_short_loop --test m02_scalar_storage --test c7_review_compact_tape --test c7_review_mixed_tape --test c7_review_scalar_seed --test c7_review_trip_boundaries --test m02_autodiff --test m02_review_adversarial --test m02_fifty_backend_parity --test m02_ad_alias_and_adj --no-fail-fast -- --test-threads=1 --nocapture
+```
+
+## M02 cost audit through #390
+
+**M02 remains open.** All 50 programs passed the unchanged correctness checks on VM, JIT and native O3. **39 of 50** now run within the 3× whole-call VM step limit. The other 11 include five scalar math cases, five checkpointed loops and one unlimited loop. The largest ratio is 15.5× for power. The slowest warm VM elapsed ratio was 3.35×.
+
+The [order](../../../work/M02.md), [roadmap](../../../ROADMAP.md) and [plan](../../../plan.json) give a 3× cost ceiling without a unit. The original test assertions compare VM steps for a complete reverse call to those for a complete primal call. The same comparison below covers each parity input. Wall time is a separate measurement on the workloads the suite times. No tolerance, operation cost, input or memory budget changed.
+
+### Correctness and storage
+
+Tree `684feabad838865bbc5b8f466e00274f517ebde7` combines the earlier build documented below with #379, #381, #383, #384, #385, #387 and #390 and three independent review commits. On the same M5 Max and toolchain, 44 debug tests in 20 suites and 15 targeted release tests in four suites passed. Focused strict Clippy passed. These are local results on a combined tree.
+
+- #379 reuses scalar intermediates and removes provably redundant operations. #381 reduces proven zero and one trip loops before reverse analysis. The mixed series with signed and unsigned counters improved from 7 → 36 to 7 → 8 steps for zero trips and from 14 → 48 to 14 → 12 for one.
+- The first combination of #379 and #381 reported 8 and 16 bytes for the zero and one trip power controls while the actual saved locals occupied zero. Independent three-square controls showed the same mismatch for f32 and f64 at 12 and 24 bytes. #383 charges the remaining snapshots after compaction. #384 checks that the zero-trip mixed case has no loop frames, no tape array and a byte count matching the remaining snapshot copies. Both short mixed cases now report zero bytes. Controls for bounded snapshots and the 256 → 257 transition still pass.
+- #385 specializes small scalar branches while retaining checked selector traps. #387 reduces eligible minimum and maximum from 33 to 6 steps for two primal steps. #390 tracks copied fields and static array updates while preserving checked dynamic accesses. The existing array swap now uses 5 reverse steps for 6 primal steps.
+
+### Instrumented workloads through #390
+
+The first three rows are direct VM calls. The other rows use the backend suite's separate 100-trip fixture. JIT and native time the gradient projection wrapper. Measurements were serial on a shared machine. The isolated projectile module still occupies 788 bytes of Mach-O `__TEXT`.
+
+| Workload | Primal → reverse | Step ratio | Debug wall | Release wall first | Five warm release runs, median / worst |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| VM polynomial, degree 6 | 13 → 30 | 2.31× | 2.20× | 2.43× | 2.41× / 2.43× |
+| VM projectile 50 | 1,066 → 2,871 | 2.69× | 3.01× | 3.05× | 3.20× / 3.31× |
+| VM projectile 100 | 2,116 → 5,671 | 2.68× | 3.09× | 3.22× | 3.11× / 3.21× |
+| Backend projectile 100, VM | 2,114 → 5,665 | 2.68× | 2.99× | 3.03× | 3.05× / 3.35× |
+| Backend projectile 100, JIT | — | — | 1.88× | 2.11× | 2.10× / 2.19× |
+| Backend projectile 100, native O3 | — | — | 2.150× | 2.282× | 2.189× / 2.292× |
+
+### Whole-call VM steps through #390
+
+The baseline missed 45 cases. The four reverse columns below missed 33, 23, 15 and 11 respectively. All primal counts stayed unchanged. Each column adds the changes through the indicated PR to the previous build. The final decision uses integer counts before rounding.
+
+| Case | Primal | #374 | #384 | #387 | #390 | #390 / primal | 3× |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `u01_neg` | 2 | 4 | 4 | 4 | 4 | 2.000× | Pass |
+| `u02_sin` | 2 | 12 | 5 | 5 | 5 | 2.500× | Pass |
+| `u03_cos` | 2 | 13 | 6 | 6 | 6 | 3.000× | Pass |
+| `u04_tan` | 2 | 15 | 6 | 6 | 6 | 3.000× | Pass |
+| `u05_exp` | 2 | 13 | 4 | 4 | 4 | 2.000× | Pass |
+| `u07_log` | 2 | 11 | 5 | 5 | 5 | 2.500× | Pass |
+| `u08_log2` | 2 | 12 | 6 | 6 | 6 | 3.000× | Pass |
+| `u10_sqrt` | 2 | 18 | 6 | 6 | 6 | 3.000× | Pass |
+| `u11_abs` | 2 | 19 | 19 | 9 | 9 | 4.500× | Miss |
+| `u06_exp2_eq` | 3 | 16 | 6 | 6 | 6 | 2.000× | Pass |
+| `u09_log10_eq` | 3 | 14 | 7 | 7 | 7 | 2.333× | Pass |
+| `u12_asin` | 2 | 16 | 16 | 16 | 16 | 8.000× | Miss |
+| `u13_acos` | 2 | 17 | 17 | 17 | 17 | 8.500× | Miss |
+| `b01_add` | 2 | 4 | 4 | 4 | 4 | 2.000× | Pass |
+| `b02_sub` | 2 | 4 | 4 | 4 | 4 | 2.000× | Pass |
+| `b03_mul` | 2 | 5 | 4 | 4 | 4 | 2.000× | Pass |
+| `b04_div` | 2 | 5 | 5 | 5 | 5 | 2.500× | Pass |
+| `b05_pow` | 2 | 31 | 31 | 31 | 31 | 15.500× | Miss |
+| `b06_atan2` | 2 | 25 | 14 | 14 | 14 | 7.000× | Miss |
+| `b07_frem` | 2 | 10 | 4 | 4 | 4 | 2.000× | Pass |
+| `b08_fmin` | 2 | 33 | 33 | 6 | 6 | 3.000× | Pass |
+| `b09_fmax` | 2 | 33 | 33 | 6 | 6 | 3.000× | Pass |
+| `p_poly_1` | 3 | 7 | 6 | 6 | 6 | 2.000× | Pass |
+| `p_poly_2` | 5 | 12 | 10 | 10 | 10 | 2.000× | Pass |
+| `p_poly_3` | 7 | 17 | 15 | 15 | 15 | 2.143× | Pass |
+| `p_poly_4` | 9 | 22 | 20 | 20 | 20 | 2.222× | Pass |
+| `p_poly_5` | 11 | 27 | 25 | 25 | 25 | 2.273× | Pass |
+| `p_poly_6` | 13 | 32 | 30 | 30 | 30 | 2.308× | Pass |
+| `p_poly_7` | 15 | 37 | 35 | 35 | 35 | 2.333× | Pass |
+| `p_poly_8` | 17 | 42 | 40 | 40 | 40 | 2.353× | Pass |
+| `br01_pos` | 5 | 18 | 18 | 7 | 7 | 1.400× | Pass |
+| `br02_neg` | 5 | 18 | 18 | 7 | 7 | 1.400× | Pass |
+| `br03_lo` | 5 | 18 | 18 | 7 | 7 | 1.400× | Pass |
+| `br04_hi` | 5 | 18 | 18 | 7 | 7 | 1.400× | Pass |
+| `br05_switch` | 5 | 19 | 19 | 6 | 6 | 1.200× | Pass |
+| `br06_early_ret` | 4 | 22 | 22 | 7 | 7 | 1.750× | Pass |
+| `lp01_proj5_unlim` | 119 | 345 | 345 | 345 | 345 | 2.899× | Pass |
+| `lp02_proj15_cp512` | 329 | 2070 | 2070 | 2070 | 2070 | 6.292× | Miss |
+| `lp03_proj30_cp1024` | 644 | 3891 | 3891 | 3891 | 3891 | 6.042× | Miss |
+| `lp04_proj50_unlim` | 1064 | 2865 | 2865 | 2865 | 2865 | 2.693× | Pass |
+| `lp05_two_unlim` | 48 | 182 | 182 | 182 | 182 | 3.792× | Miss |
+| `lp06_two_cp1024` | 48 | 717 | 717 | 717 | 717 | 14.938× | Miss |
+| `lp07_nest_unlim` | 84 | 242 | 242 | 242 | 242 | 2.881× | Pass |
+| `lp08_nest_cp1536` | 84 | 1182 | 1182 | 1182 | 1182 | 14.071× | Miss |
+| `ag01_struct` | 3 | 26 | 26 | 26 | 5 | 1.667× | Pass |
+| `ag02_tuple` | 3 | 20 | 20 | 20 | 5 | 1.667× | Pass |
+| `ag03_array_swap` | 6 | 31 | 31 | 31 | 5 | 0.833× | Pass |
+| `ag04_imm_alias` | 4 | 25 | 25 | 25 | 6 | 1.500× | Pass |
+| `ag05_borrow_loop_cp` | 41 | 476 | 476 | 476 | 476 | 11.610× | Miss |
+| `ag06_rosen1d` | 8 | 19 | 17 | 17 | 17 | 2.125× | Pass |
+
+### Reproduction through #390
+
+Start from the repository root with LLVM 23 tools and Rust on the path and the locked dependencies available locally. For the intermediate step columns, stop after `9da574d7` or `7a2cf088` in a separate clean worktree, build the debug parity suite and run the same step probe. The [earlier reproduction](#reproduction) includes the full probe that produces all 50 counts and the isolated object size. Run it in the verification worktree after building the debug suites.
+
+```sh
+git worktree add --detach ../m02-verify d917908b
+cd ../m02-verify
+for revision in 8ba261ab 2d6413b3 e1b54115 c0dcfb13 c0644575 da23c883 e5b6110b 960a40f7 1c472957 9da574d7 72874ac2 7a2cf088 ab7031fc
+do
+  git merge --no-edit "$revision" || exit 1
+done
+git rev-parse 'HEAD^{tree}'
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=2
+cargo clippy --locked --offline -p slime-mir -p slime-vm --lib --test m02_scalar_math --test m02_scalar_fields --test m02_constant_extrema --test m02_scalar_paths --test m02_short_loop --test m02_scalar_storage --test c7_review_compact_tape --test c7_review_mixed_tape --test c7_review_scalar_seed --test c7_review_trip_boundaries --no-deps -- -D warnings
+cargo test --locked --offline -p slime-lower -p slime-mir -p slime-vm --test c7_review_m02_tape --test c7_review_m02_cost --test c7_m02_budget --test c7_m02_triangular --test m02_saved_tape --test m02_counted_tape --test m02_scalar_math --test m02_scalar_fields --test m02_scalar_paths --test m02_constant_extrema --test m02_short_loop --test m02_scalar_storage --test c7_review_compact_tape --test c7_review_mixed_tape --test c7_review_scalar_seed --test c7_review_trip_boundaries --test m02_autodiff --test m02_review_adversarial --test m02_fifty_backend_parity --test m02_ad_alias_and_adj --no-fail-fast -- --test-threads=1 --nocapture
+cargo test --release --locked --offline -p slime-lower -p slime-vm --test m02_fifty_backend_parity --test m02_autodiff --test m02_scalar_fields --test c7_review_mixed_tape -- --nocapture --test-threads=1
+for run in 1 2 3 4 5
+do
+  cargo test --release --locked --offline -p slime-lower -p slime-vm --test m02_fifty_backend_parity --test m02_autodiff -- --nocapture --test-threads=1 fifty_programs_match_richardson_fd reverse_pass_cost_ratio_report_and_budget
+done
+```
+
+## Earlier combined build through #374
+
+**Historical result.** All 50 programs agree with the Richardson finite-difference reference on VM, JIT and native O3. The complete reverse function still exceeds three times the primal VM step count on **33 of 50 programs**. The worst ratio is **16.5×** for minimum and maximum. VM elapsed times also exceed 3× on some instrumented workloads.
 
 The [order](../../../work/M02.md), [roadmap](../../../ROADMAP.md) and [plan](../../../plan.json) specify a 3× cost ceiling without specifying a unit. The existing cost tests compare whole-call VM steps. This page preserves that count and reports elapsed ratios separately. The three VM benchmark assertions and the backend projectile assertion pass. They do not cover the cost of every parity case.
 
