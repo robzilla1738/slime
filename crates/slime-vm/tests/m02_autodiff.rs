@@ -2188,4 +2188,127 @@ fn closure_regressions_terminator_shadow_and_budget_frames() {
         assert!(err.message.contains("iter_frame/exit_frame"), "unexpected message: {}", err.message);
         assert!(!err.message.contains("state=0 B"), "state bytes must be nonzero: {}", err.message);
     }
+
+    // 5. Overwritten borrow index before terminator use: `arr=[x,0.2]; i=0; r=&mut arr[i]; i=1; y=asin(*r)`.
+    verify_scalar_1d_f64(
+        "term_borrow_index_overwritten",
+        |m| {
+            let stub = add_intrinsic_stub(m, "__asin_f64", Type::F64, MirIntrinsic::FAsinF64);
+            let (fid, b) = new_fn(m, "idx_ov", &[("x", Type::F64)], Type::F64);
+            let arr = local(m, fid, "arr", Type::Array(Box::new(Type::F64), 2));
+            let i = local(m, fid, "i", Type::U64);
+            let r = local(m, fid, "r", Type::Ref { mutable: true, inner: Box::new(Type::F64) });
+            let y = local(m, fid, "y", Type::F64);
+            let b2 = m.functions[fid.index()].add_block();
+            push_assign(m, fid, b, arr, Rvalue::Aggregate { kind: AggregateKind::Array(Type::F64), operands: vec![Operand::copy_local(LocalId(0)), Operand::Const(ConstValue::F64(0.2))] });
+            push_assign(m, fid, b, i, Rvalue::Use(Operand::Const(ConstValue::U64(0))));
+            push_assign(m, fid, b, r, Rvalue::Borrow { mutable: true, place: Place::local(arr).index(i) });
+            push_assign(m, fid, b, i, Rvalue::Use(Operand::Const(ConstValue::U64(1))));
+            m.functions[fid.index()].blocks[b.index()].set_term(Terminator::Call {
+                callee: Operand::FuncRef(stub),
+                args: vec![Operand::Copy(Place::local(r).deref())],
+                dst: Some(Place::local(y)),
+                next: b2,
+                span: sp(),
+            });
+            set_ret(m, fid, b2, Operand::copy_local(y));
+            fid
+        },
+        0.4,
+        1e-9,
+        1e-9,
+    );
+
+    // 6. Overwritten subslice start before terminator use: `arr=[x,0.2,0.3]; s0=0; s=arr[s0..3]; s0=1; y=asin(s[0])`.
+    verify_scalar_1d_f64(
+        "term_subslice_start_overwritten",
+        |m| {
+            let stub = add_intrinsic_stub(m, "__asin_f64", Type::F64, MirIntrinsic::FAsinF64);
+            let (fid, b) = new_fn(m, "sub_ov", &[("x", Type::F64)], Type::F64);
+            let arr = local(m, fid, "arr", Type::Array(Box::new(Type::F64), 3));
+            let s0 = local(m, fid, "s0", Type::U64);
+            let i0 = local(m, fid, "i0", Type::U64);
+            let s = local(m, fid, "s", Type::Slice { mutable: true, elem: Box::new(Type::F64) });
+            let y = local(m, fid, "y", Type::F64);
+            let b2 = m.functions[fid.index()].add_block();
+            push_assign(m, fid, b, arr, Rvalue::Aggregate { kind: AggregateKind::Array(Type::F64), operands: vec![Operand::copy_local(LocalId(0)), Operand::Const(ConstValue::F64(0.2)), Operand::Const(ConstValue::F64(0.3))] });
+            push_assign(m, fid, b, s0, Rvalue::Use(Operand::Const(ConstValue::U64(0))));
+            push_assign(m, fid, b, i0, Rvalue::Use(Operand::Const(ConstValue::U64(0))));
+            push_assign(m, fid, b, s, Rvalue::Subslice { place: Place::local(arr), start: Operand::copy_local(s0), end: Operand::Const(ConstValue::U64(3)), mutable: true });
+            push_assign(m, fid, b, s0, Rvalue::Use(Operand::Const(ConstValue::U64(1))));
+            m.functions[fid.index()].blocks[b.index()].set_term(Terminator::Call {
+                callee: Operand::FuncRef(stub),
+                args: vec![Operand::Copy(Place::local(s).index(i0))],
+                dst: Some(Place::local(y)),
+                next: b2,
+                span: sp(),
+            });
+            set_ret(m, fid, b2, Operand::copy_local(y));
+            fid
+        },
+        0.35,
+        1e-9,
+        1e-9,
+    );
+
+    // 7. Local immutable `&T` borrows must upgrade their reverse shadow adjoint ref to `mutable: true`.
+    verify_scalar_1d_f64(
+        "term_two_imm_aliases",
+        |m| {
+            let stub = add_intrinsic_stub(m, "__asin_f64", Type::F64, MirIntrinsic::FAsinF64);
+            let (fid, b) = new_fn(m, "imm_refs", &[("x", Type::F64)], Type::F64);
+            let rty = Type::Ref { mutable: false, inner: Box::new(Type::F64) };
+            let r1 = local(m, fid, "r1", rty.clone());
+            let r2 = local(m, fid, "r2", rty);
+            let y = local(m, fid, "y", Type::F64);
+            let z = local(m, fid, "z", Type::F64);
+            let b2 = m.functions[fid.index()].add_block();
+            push_assign(m, fid, b, r1, Rvalue::Borrow { mutable: false, place: Place::local(LocalId(0)) });
+            push_assign(m, fid, b, r2, Rvalue::Borrow { mutable: false, place: Place::local(LocalId(0)) });
+            m.functions[fid.index()].blocks[b.index()].set_term(Terminator::Call {
+                callee: Operand::FuncRef(stub),
+                args: vec![Operand::Copy(Place::local(r1).deref())],
+                dst: Some(Place::local(y)),
+                next: b2,
+                span: sp(),
+            });
+            push_assign(m, fid, b2, z, Rvalue::BinaryOp { op: BinOp::FAdd, lhs: Operand::copy_local(y), rhs: Operand::Copy(Place::local(r2).deref()) });
+            set_ret(m, fid, b2, Operand::copy_local(z));
+            fid
+        },
+        0.3,
+        1e-9,
+        1e-9,
+    );
+
+    // 8. `plan_loop_budget` handles `usize::MAX` without overflow or underflow.
+    let huge = slime_mir::autodiff::budget::plan_loop_budget(
+        MemoryBudget::Bytes(usize::MAX),
+        16,
+        16,
+        true,
+        "huge_limit",
+        sp(),
+    )
+    .expect("usize::MAX budget with small frames succeeds without overflow");
+    assert_eq!(huge.checkpoint_slots, 16);
+    assert_eq!(huge.window_iters, 256);
+    assert_eq!(huge.peak_bytes, 16 * 16 + 256 * 16 + 32);
+
+    for (label, frame, state) in [
+        ("huge_frame_half", usize::MAX / 2, 16usize),
+        ("huge_state_max", 16usize, usize::MAX),
+        ("huge_frame_max", usize::MAX, 16usize),
+    ] {
+        let e = slime_mir::autodiff::budget::plan_loop_budget(
+            MemoryBudget::Bytes(usize::MAX),
+            frame,
+            state,
+            true,
+            label,
+            sp(),
+        )
+        .expect_err("overflowing min_required must fail with E_AD_BUDGET_EXCEEDED");
+        assert_eq!(e.code, "E_AD_BUDGET_EXCEEDED", "{label}");
+    }
 }

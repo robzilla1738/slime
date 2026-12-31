@@ -348,8 +348,8 @@ pub fn build_reverse(
                 let mut total_state_bytes = 0usize;
                 for lp in &cfg.loops {
                     let (fb, sb) = loop_frame_and_state_bytes(module, &work, lp, &needs);
-                    total_frame_bytes = total_frame_bytes.saturating_add(fb);
-                    total_state_bytes = total_state_bytes.saturating_add(sb);
+                    total_frame_bytes = total_frame_bytes.saturating_add(fb.max(4));
+                    total_state_bytes = total_state_bytes.saturating_add(sb.max(4));
                 }
                 let min_multi_bytes = total_state_bytes.saturating_add(total_frame_bytes.saturating_mul(3));
                 return Err(AutodiffError::new(
@@ -1370,6 +1370,8 @@ fn build_general_reverse(
 
     // Map borrowed locals (`p = &mut x`, `s = arr[a..b]`, `c = ColumnsViewField`) to matching adjoint locals.
     let mut shadow_alias_stmts: Vec<(BlockId, usize, LocalId, LocalId, Rvalue)> = Vec::new();
+    let mut shadow_captures: BTreeMap<(BlockId, usize), Vec<(LocalId, Operand)>> = BTreeMap::new();
+    let mut shadow_capture_locals: Vec<LocalId> = Vec::new();
     for bb in &work.blocks {
         if !cfg.reachable[bb.id.index()] {
             continue;
@@ -1409,6 +1411,10 @@ fn build_general_reverse(
                                 mutable: true,
                                 inner: Box::new(dty),
                             });
+                            let target_ty = match target_ty {
+                                Type::Ref { inner, .. } => Type::Ref { mutable: true, inner },
+                                other => other,
+                            };
                             let aid = out.add_local(format!("adj_ref_{}", place.local.0), target_ty, true, stmt.span());
                             adj_local.insert(place.local, aid);
                             let mut projs = Vec::new();
@@ -1476,24 +1482,33 @@ fn build_general_reverse(
                                             ));
                                         }
                                     },
-                                    Projection::Index(il) => match cur_ty {
-                                        Type::Array(elem, _) | Type::Slice { elem, .. } => {
-                                            cur_ty = *elem;
-                                            projs.push(Projection::Index(map_local(*il)));
+                                    Projection::Index(il) => {
+                                        match cur_ty {
+                                            Type::Array(elem, _) | Type::Slice { elem, .. } => {
+                                                cur_ty = *elem;
+                                            }
+                                            Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => {
+                                                cur_ty = Type::F32;
+                                            }
+                                            _ => {
+                                                return Err(AutodiffError::new(
+                                                    "E_AD_UNSUPPORTED_TYPE",
+                                                    format!("unsupported index borrow projection on `{cur_ty:?}`"),
+                                                    &orig.name,
+                                                    stmt.span(),
+                                                ));
+                                            }
                                         }
-                                        Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => {
-                                            cur_ty = Type::F32;
-                                            projs.push(Projection::Index(map_local(*il)));
-                                        }
-                                        _ => {
-                                            return Err(AutodiffError::new(
-                                                "E_AD_UNSUPPORTED_TYPE",
-                                                format!("unsupported index borrow projection on `{cur_ty:?}`"),
-                                                &orig.name,
-                                                stmt.span(),
-                                            ));
-                                        }
-                                    },
+                                        // Snapshot the index value at `si` so deferred reverse shadow borrows never read an overwritten local.
+                                        let ity = work.locals[il.index()].ty.clone();
+                                        let cap = out.add_local(format!("__ad_bidx_{}", il.0), ity, true, stmt.span());
+                                        shadow_capture_locals.push(cap);
+                                        shadow_captures
+                                            .entry((bb.id, si))
+                                            .or_default()
+                                            .push((cap, Operand::copy_local(map_local(*il))));
+                                        projs.push(Projection::Index(cap));
+                                    }
                                     Projection::Downcast(_) => {
                                         return Err(AutodiffError::new(
                                             "E_AD_UNSUPPORTED_TYPE",
@@ -1533,6 +1548,23 @@ fn build_general_reverse(
                             };
                             let aid = out.add_local(format!("adj_sub_{}", place.local.0), target_ty, true, stmt.span());
                             adj_local.insert(place.local, aid);
+                            let mut cap_bound = |op: &Operand, tag: &str| -> Operand {
+                                match op {
+                                    Operand::Copy(_) | Operand::Move(_) => {
+                                        let bty = op_ty(module, work, op);
+                                        let cap = out.add_local(tag, bty, true, stmt.span());
+                                        shadow_capture_locals.push(cap);
+                                        shadow_captures
+                                            .entry((bb.id, si))
+                                            .or_default()
+                                            .push((cap, map_operand(op, &map_local)));
+                                        Operand::copy_local(cap)
+                                    }
+                                    other => map_operand(other, &map_local),
+                                }
+                            };
+                            let cap_start = cap_bound(start, "__ad_sub_s");
+                            let cap_end = cap_bound(end, "__ad_sub_e");
                             shadow_alias_stmts.push((
                                 bb.id,
                                 si,
@@ -1540,8 +1572,8 @@ fn build_general_reverse(
                                 aid,
                                 Rvalue::Subslice {
                                     place: Place::local(d_src),
-                                    start: map_operand(start, &map_local),
-                                    end: map_operand(end, &map_local),
+                                    start: cap_start,
+                                    end: cap_end,
                                     mutable: true,
                                 },
                             ));
@@ -1665,7 +1697,7 @@ fn build_general_reverse(
             });
         }
     }
-    for &lid in scalar_saved.values() {
+    for &lid in scalar_saved.values().chain(shadow_capture_locals.iter()) {
         let ty = out.locals[lid.index()].ty.clone();
         let z = emit_zero_value(module, &mut out, init_bb, &ty, span);
         out.blocks[init_bb.index()].push(Statement::Assign {
@@ -1835,6 +1867,12 @@ fn build_general_reverse(
                     } else if let Some(&lid) = scalar_saved.get(slot_id) {
                         ctx.assign(Place::local(lid), Rvalue::Use(val_op));
                     }
+                }
+            }
+            // Snapshot borrow index / subslice bounds at `si` before statement execution.
+            if let Some(caps) = shadow_captures.get(&(bb.id, si)) {
+                for (cap_l, val_op) in caps {
+                    ctx.assign(Place::local(*cap_l), Rvalue::Use(val_op.clone()));
                 }
             }
             // Execute original primal statement.
@@ -2038,11 +2076,12 @@ fn build_general_reverse(
 
         // Reverse intrinsic call terminator (if any), emitting terminator-scoped shadows first.
         if let Some(shadows) = rev_term_shadows.get(&bb.id) {
+            let tspan = bb.terminator.span();
             for (aid, rv) in shadows {
                 out.blocks[cur_bb.index()].push(Statement::Assign {
                     place: Place::local(*aid),
                     rvalue: rv.clone(),
-                    span,
+                    span: tspan,
                 });
             }
         }
