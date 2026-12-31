@@ -178,8 +178,6 @@ struct RevBlockInfo {
     use_counts: BTreeMap<LocalId, usize>,
     /// Locals whose address or subslice is borrowed anywhere in the function.
     borrowed_locals: BTreeSet<LocalId>,
-    /// Blocks that reference each local (for scoping reverse shadow borrows to a single block).
-    blocks_touching: BTreeMap<LocalId, BTreeSet<BlockId>>,
 }
 
 /// Mutable per-block reverse emission state.
@@ -729,7 +727,6 @@ fn analyze_rev_block_info(
         def_counts,
         use_counts,
         borrowed_locals: borrowed,
-        blocks_touching,
     }
 }
 
@@ -1112,6 +1109,55 @@ fn op_ty(module: &Module, func: &Function, op: &Operand) -> Type {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BorrowAdj {
+    local: LocalId,
+    /// Owned tangent value local for immutable `&T` borrows; `adj_place` strips the leading `Deref`.
+    is_owned_value: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotTarget {
+    /// Pre-existing scoped-borrow parameter adjoint local.
+    Param(LocalId),
+    /// Active `ColumnsView` field adjoint slice.
+    ColView(LocalId),
+    /// Binding created at a reachable `(block, stmt_index)` site.
+    Site(BlockId, usize),
+    /// Conflicting incoming bindings merged at a CFG join.
+    Ambiguous,
+}
+
+struct ShadowBind {
+    def_bb: BlockId,
+    def_si: usize,
+    aid: LocalId,
+    parent_aid: Option<LocalId>,
+    rv: Rvalue,
+}
+
+struct ImmFlush {
+    aid: LocalId,
+    ty: Type,
+    dst: Place,
+    parent_aid: Option<LocalId>,
+}
+
+/// Resolves the scoped-borrow binding active for `local`, falling back to `adj_local` for value locals/params.
+fn resolve_adj_entry(
+    local: LocalId,
+    adj_local: &BTreeMap<LocalId, LocalId>,
+    borrow_env: Option<&BTreeMap<LocalId, BorrowAdj>>,
+) -> Option<BorrowAdj> {
+    if let Some(ba) = borrow_env.and_then(|env| env.get(&local)) {
+        return Some(*ba);
+    }
+    adj_local.get(&local).map(|&local| BorrowAdj {
+        local,
+        is_owned_value: false,
+    })
+}
+
 /// Maps a primal `Place` onto its adjoint `Place` using either live or saved index locals.
 #[allow(clippy::too_many_arguments)]
 fn adj_place(
@@ -1119,20 +1165,23 @@ fn adj_place(
     work: &Function,
     p: &Place,
     adj_local: &BTreeMap<LocalId, LocalId>,
+    borrow_env: Option<&BTreeMap<LocalId, BorrowAdj>>,
     map_local: &impl Fn(LocalId) -> LocalId,
     saved_idx: &BTreeMap<LocalId, Operand>,
     ctx: &mut EmitCtx<'_>,
     tmap: &TangentMap,
 ) -> Option<Place> {
-    let base_adj = *adj_local.get(&p.local)?;
+    let base = resolve_adj_entry(p.local, adj_local, borrow_env)?;
     let mut ty = work.locals[p.local.index()].ty.clone();
     let mut projs = Vec::with_capacity(p.projections.len());
-    for pr in &p.projections {
+    for (pi, pr) in p.projections.iter().enumerate() {
         match pr {
             Projection::Deref => {
                 let Type::Ref { inner, .. } = ty else { return None };
                 ty = *inner;
-                projs.push(Projection::Deref);
+                if !(pi == 0 && base.is_owned_value) {
+                    projs.push(Projection::Deref);
+                }
             }
             Projection::Field(idx) => match ty {
                 Type::Struct(sid) => {
@@ -1178,9 +1227,374 @@ fn adj_place(
         }
     }
     Some(Place {
-        local: base_adj,
+        local: base.local,
         projections: projs,
     })
+}
+
+fn merge_slot_env(
+    dst: &mut BTreeMap<LocalId, SlotTarget>,
+    incoming: &BTreeMap<LocalId, SlotTarget>,
+) -> bool {
+    let mut changed = false;
+    for (&local, &slot) in incoming {
+        match dst.get_mut(&local) {
+            None => {
+                dst.insert(local, slot);
+                changed = true;
+            }
+            Some(existing) if *existing != slot && *existing != SlotTarget::Ambiguous => {
+                *existing = SlotTarget::Ambiguous;
+                changed = true;
+            }
+            Some(_) => {}
+        }
+    }
+    changed
+}
+
+type ShadowEntry = (usize, LocalId, Rvalue);
+
+fn step_slot_binding(
+    module: &Module,
+    work: &Function,
+    active_locals: &BTreeSet<LocalId>,
+    col_view_adjs: &BTreeMap<(LocalId, u32), LocalId>,
+    site: (BlockId, usize),
+    stmt: &Statement,
+    env: &mut BTreeMap<LocalId, SlotTarget>,
+) {
+    let Statement::Assign { place, rvalue, .. } = stmt else {
+        return;
+    };
+    if !place.is_plain_local() {
+        return;
+    }
+    let pty = place_ty(module, work, place);
+    if !pty.is_scoped_borrow() || !active_locals.contains(&place.local) {
+        return;
+    }
+    match rvalue {
+        Rvalue::ColumnsViewField { view, field_pos } => {
+            if let Some(&src_adj) = col_view_adjs.get(&(view.local, *field_pos)) {
+                env.insert(place.local, SlotTarget::ColView(src_adj));
+            } else {
+                env.remove(&place.local);
+            }
+        }
+        Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if src.is_plain_local() => {
+            if let Some(&slot) = env.get(&src.local) {
+                env.insert(place.local, slot);
+            } else {
+                env.remove(&place.local);
+            }
+        }
+        Rvalue::Borrow { place: src, .. } | Rvalue::Subslice { place: src, .. } => {
+            if matches!(env.get(&src.local), Some(SlotTarget::Ambiguous)) {
+                env.insert(place.local, SlotTarget::Ambiguous);
+            } else {
+                env.insert(place.local, SlotTarget::Site(site.0, site.1));
+            }
+        }
+        _ => {
+            env.insert(place.local, SlotTarget::Ambiguous);
+        }
+    }
+}
+
+fn compute_borrow_block_ins(
+    module: &Module,
+    work: &Function,
+    cfg: &CfgInfo,
+    active_locals: &BTreeSet<LocalId>,
+    adj_local: &BTreeMap<LocalId, LocalId>,
+    col_view_adjs: &BTreeMap<(LocalId, u32), LocalId>,
+) -> BTreeMap<BlockId, BTreeMap<LocalId, SlotTarget>> {
+    let mut initial = BTreeMap::new();
+    for (&orig_l, &aid) in adj_local {
+        if work.locals[orig_l.index()].ty.is_scoped_borrow() {
+            initial.insert(orig_l, SlotTarget::Param(aid));
+        }
+    }
+    let mut block_in: BTreeMap<BlockId, BTreeMap<LocalId, SlotTarget>> = BTreeMap::new();
+    block_in.insert(work.entry_block, initial);
+    let mut worklist: Vec<BlockId> = (0..work.blocks.len())
+        .rev()
+        .filter(|&i| cfg.reachable[i])
+        .map(|i| BlockId(i as u32))
+        .collect();
+    while let Some(bid) = worklist.pop() {
+        if !cfg.reachable[bid.index()] {
+            continue;
+        }
+        let mut env = block_in.get(&bid).cloned().unwrap_or_default();
+        let bb = &work.blocks[bid.index()];
+        for (si, stmt) in bb.stmts.iter().enumerate() {
+            step_slot_binding(module, work, active_locals, col_view_adjs, (bid, si), stmt, &mut env);
+        }
+        if env.is_empty() {
+            continue;
+        }
+        for succ in bb.terminator.successors() {
+            if succ.index() >= work.blocks.len() || !cfg.reachable[succ.index()] {
+                continue;
+            }
+            let entry = block_in.entry(succ).or_default();
+            if merge_slot_env(entry, &env) {
+                worklist.push(succ);
+            }
+        }
+    }
+    block_in
+}
+
+fn collect_stmt_borrow_uses(stmt: &Statement) -> Vec<LocalId> {
+    let mut locals = Vec::new();
+    record_stmt_reads(stmt, &mut locals);
+    match stmt {
+        Statement::Assign { place, .. } if !place.is_plain_local() => locals.push(place.local),
+        Statement::Swap { a, b, .. } => {
+            if !a.is_plain_local() {
+                locals.push(a.local);
+            }
+            if !b.is_plain_local() {
+                locals.push(b.local);
+            }
+        }
+        _ => {}
+    }
+    locals
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_borrow_place(
+    module: &Module,
+    work: &Function,
+    orig_name: &str,
+    stmt_span: Span,
+    bb_id: BlockId,
+    si: usize,
+    src: &Place,
+    src_is_owned: bool,
+    map_local: &impl Fn(LocalId) -> LocalId,
+    out: &mut Function,
+    tmap: &TangentMap,
+    shadow_capture_locals: &mut Vec<LocalId>,
+    shadow_captures: &mut BTreeMap<(BlockId, usize), Vec<(LocalId, Operand)>>,
+) -> Result<Vec<Projection>, AutodiffError> {
+    let mut projs = Vec::new();
+    let mut cur_ty = work.locals[src.local.index()].ty.clone();
+    for (pi, pr) in src.projections.iter().enumerate() {
+        match pr {
+            Projection::Deref => {
+                let Type::Ref { inner, .. } = cur_ty else {
+                    return Err(AutodiffError::new(
+                        "E_AD_UNSUPPORTED_TYPE",
+                        "cannot dereference non-Ref inside borrow projection",
+                        orig_name,
+                        stmt_span,
+                    ));
+                };
+                cur_ty = *inner;
+                if !(pi == 0 && src_is_owned) {
+                    projs.push(Projection::Deref);
+                }
+            }
+            Projection::Field(fi) => match cur_ty {
+                Type::Struct(sid) => {
+                    let Some(lay) = tmap.struct_layout(sid) else {
+                        return Err(AutodiffError::new(
+                            "E_AD_UNSUPPORTED_TYPE",
+                            "borrowed struct has no differentiable layout",
+                            orig_name,
+                            stmt_span,
+                        ));
+                    };
+                    let Some(ti) = lay.field_map.get(*fi as usize).copied().flatten() else {
+                        return Err(AutodiffError::new(
+                            "E_AD_UNSUPPORTED_TYPE",
+                            "borrowed struct field is not differentiable",
+                            orig_name,
+                            stmt_span,
+                        ));
+                    };
+                    cur_ty = module.structs[sid.index()].fields[*fi as usize].ty.clone();
+                    projs.push(Projection::Field(ti));
+                }
+                Type::Tuple(ref elems) => {
+                    let (fm, cnt) = tmap.tuple_field_map(module, elems);
+                    let Some(ti) = fm.get(*fi as usize).copied().flatten() else {
+                        return Err(AutodiffError::new(
+                            "E_AD_UNSUPPORTED_TYPE",
+                            "borrowed tuple field is not differentiable",
+                            orig_name,
+                            stmt_span,
+                        ));
+                    };
+                    cur_ty = elems[*fi as usize].clone();
+                    if cnt > 1 {
+                        projs.push(Projection::Field(ti));
+                    }
+                }
+                Type::Vec2 | Type::Vec3 | Type::Vec4 => {
+                    cur_ty = Type::F32;
+                    projs.push(Projection::Field(*fi));
+                }
+                _ => {
+                    return Err(AutodiffError::new(
+                        "E_AD_UNSUPPORTED_TYPE",
+                        format!("unsupported field borrow projection on `{cur_ty:?}`"),
+                        orig_name,
+                        stmt_span,
+                    ));
+                }
+            },
+            Projection::Index(il) => {
+                match cur_ty {
+                    Type::Array(elem, _) | Type::Slice { elem, .. } => {
+                        cur_ty = *elem;
+                    }
+                    Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => {
+                        cur_ty = Type::F32;
+                    }
+                    _ => {
+                        return Err(AutodiffError::new(
+                            "E_AD_UNSUPPORTED_TYPE",
+                            format!("unsupported index borrow projection on `{cur_ty:?}`"),
+                            orig_name,
+                            stmt_span,
+                        ));
+                    }
+                }
+                // Snapshot the index value at `si` so deferred reverse shadow borrows never read an overwritten local.
+                let ity = work.locals[il.index()].ty.clone();
+                let cap = out.add_local(format!("__ad_bidx_{}", il.0), ity, true, stmt_span);
+                shadow_capture_locals.push(cap);
+                shadow_captures
+                    .entry((bb_id, si))
+                    .or_default()
+                    .push((cap, Operand::copy_local(map_local(*il))));
+                projs.push(Projection::Index(cap));
+            }
+            Projection::Downcast(_) => {
+                return Err(AutodiffError::new(
+                    "E_AD_UNSUPPORTED_TYPE",
+                    "enum downcast borrow projection is not differentiable",
+                    orig_name,
+                    stmt_span,
+                ));
+            }
+        }
+    }
+    Ok(projs)
+}
+
+fn check_ambiguous_borrow_use(
+    locals: &[LocalId],
+    active_locals: &BTreeSet<LocalId>,
+    env: &BTreeMap<LocalId, SlotTarget>,
+    orig_name: &str,
+    span: Span,
+) -> Result<(), AutodiffError> {
+    for l in locals {
+        if active_locals.contains(l) && matches!(env.get(l), Some(SlotTarget::Ambiguous)) {
+            return Err(AutodiffError::new(
+                "E_AD_ALIASED_VIEW",
+                "reassigned borrow local has ambiguous binding at merge point",
+                orig_name,
+                span,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reachable_rpo(work: &Function, cfg: &CfgInfo) -> Vec<BlockId> {
+    let mut visited = vec![false; work.blocks.len()];
+    let mut post = Vec::new();
+    let entry = work.entry_block;
+    if entry.index() >= work.blocks.len() || !cfg.reachable[entry.index()] {
+        return post;
+    }
+    visited[entry.index()] = true;
+    let mut stack = vec![(entry, 0usize)];
+    while let Some((bid, next_i)) = stack.pop() {
+        let succs = work.blocks[bid.index()].terminator.successors();
+        if let Some(&succ) = succs.get(next_i) {
+            stack.push((bid, next_i + 1));
+            if succ.index() < work.blocks.len()
+                && cfg.reachable[succ.index()]
+                && !visited[succ.index()]
+            {
+                visited[succ.index()] = true;
+                stack.push((succ, 0));
+            }
+        } else {
+            post.push(bid);
+        }
+    }
+    post.reverse();
+    post
+}
+
+fn resolve_src_adj(
+    local: LocalId,
+    env: &BTreeMap<LocalId, SlotTarget>,
+    resolved_sites: &BTreeMap<(BlockId, usize), BorrowAdj>,
+    adj_local: &BTreeMap<LocalId, LocalId>,
+    orig_name: &str,
+    span: Span,
+) -> Result<Option<BorrowAdj>, AutodiffError> {
+    match env.get(&local).copied() {
+        Some(SlotTarget::Param(aid) | SlotTarget::ColView(aid)) => {
+            Ok(Some(BorrowAdj { local: aid, is_owned_value: false }))
+        }
+        Some(SlotTarget::Site(db, dsi)) => resolved_sites.get(&(db, dsi)).copied().map(Some).ok_or_else(|| {
+            AutodiffError::new(
+                "E_AD_ALIASED_VIEW",
+                "borrow binding could not be resolved before use",
+                orig_name,
+                span,
+            )
+        }),
+        Some(SlotTarget::Ambiguous) => Ok(None),
+        None => Ok(adj_local.get(&local).copied().map(|local| BorrowAdj {
+            local,
+            is_owned_value: false,
+        })),
+    }
+}
+
+fn snapshot_borrow_env(
+    locals: &[LocalId],
+    env: &BTreeMap<LocalId, SlotTarget>,
+    resolved_sites: &BTreeMap<(BlockId, usize), BorrowAdj>,
+    orig_name: &str,
+    span: Span,
+) -> Result<BTreeMap<LocalId, BorrowAdj>, AutodiffError> {
+    let mut snap = BTreeMap::new();
+    for l in locals {
+        if let Some(slot) = env.get(l) {
+            let ba = match *slot {
+                SlotTarget::Param(aid) | SlotTarget::ColView(aid) => {
+                    Some(BorrowAdj { local: aid, is_owned_value: false })
+                }
+                SlotTarget::Site(db, dsi) => Some(resolved_sites.get(&(db, dsi)).copied().ok_or_else(|| {
+                    AutodiffError::new(
+                        "E_AD_ALIASED_VIEW",
+                        "borrow binding could not be resolved before use",
+                        orig_name,
+                        span,
+                    )
+                })?),
+                SlotTarget::Ambiguous => None,
+            };
+            if let Some(ba) = ba {
+                snap.insert(*l, ba);
+            }
+        }
+    }
+    Ok(snap)
 }
 
 fn add_columns_type(module: &mut Module, name: &str, elem_ty: Type) -> ElemTypeId {
@@ -1364,7 +1778,7 @@ fn build_general_reverse(
     out.is_pub = orig.is_pub;
     out.is_fast_math = orig.is_fast_math;
 
-    let RevSetup { seed_param, mut adj_local, col_view_adjs, local_offset, adj_to_zero } =
+    let RevSetup { seed_param, adj_local, col_view_adjs, local_offset, adj_to_zero } =
         setup_reverse_params_and_adjoints(module, work, options, plan, tmap, &mut out, active_locals);
     let map_local = |l: LocalId| -> LocalId {
         if l.index() < work.param_count {
@@ -1374,220 +1788,201 @@ fn build_general_reverse(
         }
     };
 
-    // Map borrowed locals (`p = &mut x`, `s = arr[a..b]`, `c = ColumnsViewField`) to matching adjoint locals.
-    let mut shadow_alias_stmts: Vec<(BlockId, usize, LocalId, LocalId, Rvalue)> = Vec::new();
+    // Track per-binding scoped borrow adjoints across reassignments and CFG joins.
+    // Immutable `&T` borrows get owned value accumulators flushed at their binding site
+    // so simultaneously live shared aliases never create overlapping `&mut` shadow loans.
+    let borrow_block_ins = compute_borrow_block_ins(module, work, cfg, active_locals, &adj_local, &col_view_adjs);
+    let mut resolved_sites: BTreeMap<(BlockId, usize), BorrowAdj> = BTreeMap::new();
+    let mut stmt_borrow_env: BTreeMap<(BlockId, usize), BTreeMap<LocalId, BorrowAdj>> = BTreeMap::new();
+    let mut term_borrow_env: BTreeMap<BlockId, BTreeMap<LocalId, BorrowAdj>> = BTreeMap::new();
+    let mut shadow_binds: Vec<ShadowBind> = Vec::new();
+    let mut shadow_aid_set: BTreeSet<LocalId> = BTreeSet::new();
+    let mut imm_flushes: BTreeMap<(BlockId, usize), ImmFlush> = BTreeMap::new();
+    let mut imm_borrow_flush_locals: Vec<LocalId> = Vec::new();
     let mut shadow_captures: BTreeMap<(BlockId, usize), Vec<(LocalId, Operand)>> = BTreeMap::new();
     let mut shadow_capture_locals: Vec<LocalId> = Vec::new();
-    for bb in &work.blocks {
-        if !cfg.reachable[bb.id.index()] {
-            continue;
-        }
+
+    for bid in reachable_rpo(work, cfg) {
+        let bb = &work.blocks[bid.index()];
+        let mut env = borrow_block_ins.get(&bb.id).cloned().unwrap_or_default();
         for (si, stmt) in bb.stmts.iter().enumerate() {
+            let uses = collect_stmt_borrow_uses(stmt);
+            check_ambiguous_borrow_use(&uses, active_locals, &env, &orig.name, stmt.span())?;
+            let snap = snapshot_borrow_env(&uses, &env, &resolved_sites, &orig.name, stmt.span())?;
+            if !snap.is_empty() {
+                stmt_borrow_env.insert((bb.id, si), snap);
+            }
             if let Statement::Assign { place, rvalue, .. } = stmt {
-                let pty = place_ty(module, work, place);
-                if !pty.is_scoped_borrow() || !active_locals.contains(&place.local) {
-                    continue;
-                }
-                match rvalue {
-                    Rvalue::ColumnsViewField { view, field_pos } => {
-                        if let Some(&src_adj) = col_view_adjs.get(&(view.local, *field_pos)) {
-                            adj_local.insert(place.local, src_adj);
-                        }
-                    }
-                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if src.is_plain_local() => {
-                        if let Some(&src_adj) = adj_local.get(&src.local) {
-                            adj_local.insert(place.local, src_adj);
-                        }
-                    }
-                    Rvalue::Borrow { place: src, .. } => {
-                        if has_loops
-                            && cfg.in_loop.contains(&bb.id)
-                            && src.projections.iter().any(|p| matches!(p, Projection::Index(_)))
-                        {
-                            return Err(AutodiffError::new(
-                                "E_AD_ALIASED_VIEW",
-                                "indexed borrow created inside a loop cannot be safely reversed",
-                                &orig.name,
-                                stmt.span(),
-                            ));
-                        }
-                        if let Some(d_src) = adj_local.get(&src.local).copied() {
-                            let dty = out.locals[d_src.index()].ty.clone();
-                            let target_ty = tmap.value_tangent_type(module, &pty).unwrap_or(Type::Ref {
-                                mutable: true,
-                                inner: Box::new(dty),
-                            });
-                            let target_ty = match target_ty {
-                                Type::Ref { inner, .. } => Type::Ref { mutable: true, inner },
-                                other => other,
-                            };
-                            let aid = out.add_local(format!("adj_ref_{}", place.local.0), target_ty, true, stmt.span());
-                            adj_local.insert(place.local, aid);
-                            let mut projs = Vec::new();
-                            let mut cur_ty = work.locals[src.local.index()].ty.clone();
-                            for pr in &src.projections {
-                                match pr {
-                                    Projection::Deref => {
-                                        let Type::Ref { inner, .. } = cur_ty else {
-                                            return Err(AutodiffError::new(
-                                                "E_AD_UNSUPPORTED_TYPE",
-                                                "cannot dereference non-Ref inside borrow projection",
-                                                &orig.name,
-                                                stmt.span(),
-                                            ));
-                                        };
-                                        cur_ty = *inner;
-                                        projs.push(Projection::Deref);
-                                    }
-                                    Projection::Field(fi) => match cur_ty {
-                                        Type::Struct(sid) => {
-                                            let Some(lay) = tmap.struct_layout(sid) else {
-                                                return Err(AutodiffError::new(
-                                                    "E_AD_UNSUPPORTED_TYPE",
-                                                    "borrowed struct has no differentiable layout",
-                                                    &orig.name,
-                                                    stmt.span(),
-                                                ));
-                                            };
-                                            let Some(ti) = lay.field_map.get(*fi as usize).copied().flatten() else {
-                                                return Err(AutodiffError::new(
-                                                    "E_AD_UNSUPPORTED_TYPE",
-                                                    "borrowed struct field is not differentiable",
-                                                    &orig.name,
-                                                    stmt.span(),
-                                                ));
-                                            };
-                                            cur_ty = module.structs[sid.index()].fields[*fi as usize].ty.clone();
-                                            projs.push(Projection::Field(ti));
+                if place.is_plain_local() {
+                    let pty = place_ty(module, work, place);
+                    if pty.is_scoped_borrow() && active_locals.contains(&place.local) {
+                        match rvalue {
+                            Rvalue::Borrow { mutable, place: src } => {
+                                if has_loops
+                                    && cfg.in_loop.contains(&bb.id)
+                                    && src.projections.iter().any(|p| matches!(p, Projection::Index(_)))
+                                {
+                                    return Err(AutodiffError::new(
+                                        "E_AD_ALIASED_VIEW",
+                                        "indexed borrow created inside a loop cannot be safely reversed",
+                                        &orig.name,
+                                        stmt.span(),
+                                    ));
+                                }
+                                let src_adj = resolve_src_adj(src.local, &env, &resolved_sites, &adj_local, &orig.name, stmt.span())?;
+                                if let Some(d_src) = src_adj {
+                                    let projs = project_borrow_place(
+                                        module,
+                                        work,
+                                        &orig.name,
+                                        stmt.span(),
+                                        bb.id,
+                                        si,
+                                        src,
+                                        d_src.is_owned_value,
+                                        &map_local,
+                                        &mut out,
+                                        tmap,
+                                        &mut shadow_capture_locals,
+                                        &mut shadow_captures,
+                                    )?;
+                                    let parent_aid = shadow_aid_set.contains(&d_src.local).then_some(d_src.local);
+                                    let imm_inner_dty = if !*mutable {
+                                        if let Type::Ref { mutable: false, inner } = &pty {
+                                            tmap.value_tangent_type(module, inner)
+                                        } else {
+                                            None
                                         }
-                                        Type::Tuple(ref elems) => {
-                                            let (fm, cnt) = tmap.tuple_field_map(module, elems);
-                                            let Some(ti) = fm.get(*fi as usize).copied().flatten() else {
-                                                return Err(AutodiffError::new(
-                                                    "E_AD_UNSUPPORTED_TYPE",
-                                                    "borrowed tuple field is not differentiable",
-                                                    &orig.name,
-                                                    stmt.span(),
-                                                ));
-                                            };
-                                            cur_ty = elems[*fi as usize].clone();
-                                            if cnt > 1 {
-                                                projs.push(Projection::Field(ti));
-                                            }
-                                        }
-                                        Type::Vec2 | Type::Vec3 | Type::Vec4 => {
-                                            cur_ty = Type::F32;
-                                            projs.push(Projection::Field(*fi));
-                                        }
-                                        _ => {
-                                            return Err(AutodiffError::new(
-                                                "E_AD_UNSUPPORTED_TYPE",
-                                                format!("unsupported field borrow projection on `{cur_ty:?}`"),
-                                                &orig.name,
-                                                stmt.span(),
-                                            ));
-                                        }
-                                    },
-                                    Projection::Index(il) => {
-                                        match cur_ty {
-                                            Type::Array(elem, _) | Type::Slice { elem, .. } => {
-                                                cur_ty = *elem;
-                                            }
-                                            Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => {
-                                                cur_ty = Type::F32;
-                                            }
-                                            _ => {
-                                                return Err(AutodiffError::new(
-                                                    "E_AD_UNSUPPORTED_TYPE",
-                                                    format!("unsupported index borrow projection on `{cur_ty:?}`"),
-                                                    &orig.name,
-                                                    stmt.span(),
-                                                ));
-                                            }
-                                        }
-                                        // Snapshot the index value at `si` so deferred reverse shadow borrows never read an overwritten local.
-                                        let ity = work.locals[il.index()].ty.clone();
-                                        let cap = out.add_local(format!("__ad_bidx_{}", il.0), ity, true, stmt.span());
-                                        shadow_capture_locals.push(cap);
-                                        shadow_captures
-                                            .entry((bb.id, si))
-                                            .or_default()
-                                            .push((cap, Operand::copy_local(map_local(*il))));
-                                        projs.push(Projection::Index(cap));
-                                    }
-                                    Projection::Downcast(_) => {
-                                        return Err(AutodiffError::new(
-                                            "E_AD_UNSUPPORTED_TYPE",
-                                            "enum downcast borrow projection is not differentiable",
-                                            &orig.name,
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(d_inner) = imm_inner_dty {
+                                        let aid = out.add_local(
+                                            format!("adj_imm_{}_{}", place.local.0, si),
+                                            d_inner.clone(),
+                                            true,
                                             stmt.span(),
-                                        ));
+                                        );
+                                        imm_borrow_flush_locals.push(aid);
+                                        imm_flushes.insert(
+                                            (bb.id, si),
+                                            ImmFlush {
+                                                aid,
+                                                ty: d_inner,
+                                                dst: Place { local: d_src.local, projections: projs },
+                                                parent_aid,
+                                            },
+                                        );
+                                        resolved_sites.insert(
+                                            (bb.id, si),
+                                            BorrowAdj { local: aid, is_owned_value: true },
+                                        );
+                                    } else {
+                                        let dty = out.locals[d_src.local.index()].ty.clone();
+                                        let target_ty = tmap.value_tangent_type(module, &pty).unwrap_or(Type::Ref {
+                                            mutable: true,
+                                            inner: Box::new(dty),
+                                        });
+                                        let target_ty = match target_ty {
+                                            Type::Ref { inner, .. } => Type::Ref { mutable: true, inner },
+                                            other => other,
+                                        };
+                                        let aid = out.add_local(
+                                            format!("adj_ref_{}_{}", place.local.0, si),
+                                            target_ty,
+                                            true,
+                                            stmt.span(),
+                                        );
+                                        shadow_aid_set.insert(aid);
+                                        shadow_binds.push(ShadowBind {
+                                            def_bb: bb.id,
+                                            def_si: si,
+                                            aid,
+                                            parent_aid,
+                                            rv: Rvalue::Borrow {
+                                                mutable: true,
+                                                place: Place { local: d_src.local, projections: projs },
+                                            },
+                                        });
+                                        resolved_sites.insert(
+                                            (bb.id, si),
+                                            BorrowAdj { local: aid, is_owned_value: false },
+                                        );
                                     }
                                 }
                             }
-                            shadow_alias_stmts.push((
-                                bb.id,
-                                si,
-                                place.local,
-                                aid,
-                                Rvalue::Borrow {
-                                    mutable: true,
-                                    place: Place { local: d_src, projections: projs },
-                                },
-                            ));
-                        }
-                    }
-                    Rvalue::Subslice { place: src, start, end, .. } => {
-                        if has_loops && cfg.in_loop.contains(&bb.id) {
-                            return Err(AutodiffError::new(
-                                "E_AD_ALIASED_VIEW",
-                                "subslice created inside a loop cannot be safely reversed",
-                                &orig.name,
-                                stmt.span(),
-                            ));
-                        }
-                        if let Some(d_src) = adj_local.get(&src.local).copied() {
-                            let target_ty = tmap.value_tangent_type(module, &pty).unwrap_or(pty.clone());
-                            let target_ty = match target_ty {
-                                Type::Slice { elem, .. } => Type::Slice { mutable: true, elem },
-                                other => other,
-                            };
-                            let aid = out.add_local(format!("adj_sub_{}", place.local.0), target_ty, true, stmt.span());
-                            adj_local.insert(place.local, aid);
-                            let mut cap_bound = |op: &Operand, tag: &str| -> Operand {
-                                match op {
-                                    Operand::Copy(_) | Operand::Move(_) => {
-                                        let bty = op_ty(module, work, op);
-                                        let cap = out.add_local(tag, bty, true, stmt.span());
-                                        shadow_capture_locals.push(cap);
-                                        shadow_captures
-                                            .entry((bb.id, si))
-                                            .or_default()
-                                            .push((cap, map_operand(op, &map_local)));
-                                        Operand::copy_local(cap)
-                                    }
-                                    other => map_operand(other, &map_local),
+                            Rvalue::Subslice { place: src, start, end, .. } => {
+                                if has_loops && cfg.in_loop.contains(&bb.id) {
+                                    return Err(AutodiffError::new(
+                                        "E_AD_ALIASED_VIEW",
+                                        "subslice created inside a loop cannot be safely reversed",
+                                        &orig.name,
+                                        stmt.span(),
+                                    ));
                                 }
-                            };
-                            let cap_start = cap_bound(start, "__ad_sub_s");
-                            let cap_end = cap_bound(end, "__ad_sub_e");
-                            shadow_alias_stmts.push((
-                                bb.id,
-                                si,
-                                place.local,
-                                aid,
-                                Rvalue::Subslice {
-                                    place: Place::local(d_src),
-                                    start: cap_start,
-                                    end: cap_end,
-                                    mutable: true,
-                                },
-                            ));
+                                let src_adj = resolve_src_adj(src.local, &env, &resolved_sites, &adj_local, &orig.name, stmt.span())?;
+                                if let Some(d_src) = src_adj {
+                                    let target_ty = tmap.value_tangent_type(module, &pty).unwrap_or(pty.clone());
+                                    let target_ty = match target_ty {
+                                        Type::Slice { elem, .. } => Type::Slice { mutable: true, elem },
+                                        other => other,
+                                    };
+                                    let aid = out.add_local(
+                                        format!("adj_sub_{}_{}", place.local.0, si),
+                                        target_ty,
+                                        true,
+                                        stmt.span(),
+                                    );
+                                    let mut cap_bound = |op: &Operand, tag: &str| -> Operand {
+                                        match op {
+                                            Operand::Copy(_) | Operand::Move(_) => {
+                                                let bty = op_ty(module, work, op);
+                                                let cap = out.add_local(tag, bty, true, stmt.span());
+                                                shadow_capture_locals.push(cap);
+                                                shadow_captures
+                                                    .entry((bb.id, si))
+                                                    .or_default()
+                                                    .push((cap, map_operand(op, &map_local)));
+                                                Operand::copy_local(cap)
+                                            }
+                                            other => map_operand(other, &map_local),
+                                        }
+                                    };
+                                    let cap_start = cap_bound(start, "__ad_sub_s");
+                                    let cap_end = cap_bound(end, "__ad_sub_e");
+                                    let parent_aid = shadow_aid_set.contains(&d_src.local).then_some(d_src.local);
+                                    shadow_aid_set.insert(aid);
+                                    shadow_binds.push(ShadowBind {
+                                        def_bb: bb.id,
+                                        def_si: si,
+                                        aid,
+                                        parent_aid,
+                                        rv: Rvalue::Subslice {
+                                            place: Place::local(d_src.local),
+                                            start: cap_start,
+                                            end: cap_end,
+                                            mutable: true,
+                                        },
+                                    });
+                                    resolved_sites.insert(
+                                        (bb.id, si),
+                                        BorrowAdj { local: aid, is_owned_value: false },
+                                    );
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    _ => {}
                 }
             }
+            step_slot_binding(module, work, active_locals, &col_view_adjs, (bb.id, si), stmt, &mut env);
+        }
+        let mut t_reads = Vec::new();
+        record_term_reads(&bb.terminator, &mut t_reads);
+        check_ambiguous_borrow_use(&t_reads, active_locals, &env, &orig.name, bb.terminator.span())?;
+        let tsnap = snapshot_borrow_env(&t_reads, &env, &resolved_sites, &orig.name, bb.terminator.span())?;
+        if !tsnap.is_empty() {
+            term_borrow_env.insert(bb.id, tsnap);
         }
     }
 
@@ -1703,7 +2098,11 @@ fn build_general_reverse(
             });
         }
     }
-    for &lid in scalar_saved.values().chain(shadow_capture_locals.iter()) {
+    for &lid in scalar_saved
+        .values()
+        .chain(shadow_capture_locals.iter())
+        .chain(imm_borrow_flush_locals.iter())
+    {
         let ty = out.locals[lid.index()].ty.clone();
         let z = emit_zero_value(module, &mut out, init_bb, &ty, span);
         out.blocks[init_bb.index()].push(Statement::Assign {
@@ -1741,75 +2140,110 @@ fn build_general_reverse(
     out.blocks[init_bb.index()].set_term(Terminator::Goto(fwd_blocks[work.entry_block.index()]));
 
     // Emit forward pass blocks.
-    // Scope single-block non-loop shadow borrows right before their first reverse use
-    // (terminator if referenced there, else highest `use_si > def_si`) so exclusive loans
-    // never overlap `adj_ret = seed`, `epilogue`, or subsequent root reads/writes.
-    let mut shadow_by_pos: BTreeMap<(BlockId, usize), (LocalId, Rvalue)> = BTreeMap::new();
-    let mut rev_stmt_shadows: BTreeMap<(BlockId, usize), Vec<(LocalId, Rvalue)>> = BTreeMap::new();
-    let mut rev_term_shadows: BTreeMap<BlockId, Vec<(LocalId, Rvalue)>> = BTreeMap::new();
-    for (b, si, orig_ref_l, aid, rv) in shadow_alias_stmts {
-        let same_block_only = !has_loops
-            && rev_info
-                .blocks_touching
-                .get(&orig_ref_l)
-                .is_some_and(|bs| bs.len() == 1 && bs.contains(&b));
-        if same_block_only {
-            let bb = &work.blocks[b.index()];
-            let mut alias_set = BTreeSet::from([orig_ref_l]);
-            let mut last_use_si: Option<usize> = None;
-            let mut escapes_block = false;
-            for (j, s) in bb.stmts.iter().enumerate().skip(si + 1) {
-                let mut reads = Vec::new();
-                record_stmt_reads(s, &mut reads);
-                let mut defs = BTreeSet::new();
-                record_stmt_defs(s, &mut defs);
-                if reads.iter().any(|l| alias_set.contains(l)) || defs.iter().any(|l| alias_set.contains(l)) {
-                    last_use_si = Some(j);
-                    let derived = match s {
-                        Statement::Assign {
-                            place,
-                            rvalue: Rvalue::Use(Operand::Copy(src) | Operand::Move(src)),
-                            ..
-                        } if src.is_plain_local() && alias_set.contains(&src.local) => Some(place.local),
-                        Statement::Assign {
-                            place,
-                            rvalue: Rvalue::Borrow { place: src, .. } | Rvalue::Subslice { place: src, .. },
-                            ..
-                        } if alias_set.contains(&src.local) => Some(place.local),
-                        _ => None,
-                    };
-                    if let Some(dl) = derived {
-                        if rev_info
-                            .blocks_touching
-                            .get(&dl)
-                            .is_some_and(|bs| bs.len() > 1 || !bs.contains(&b))
-                        {
-                            escapes_block = true;
-                            break;
-                        }
-                        alias_set.insert(dl);
+    // Scope single-block non-loop shadow borrows per binding right before their first reverse use
+    // (propagating to parent shadows so parents always initialize before children).
+    let mut aid_blocks: BTreeMap<LocalId, BTreeSet<BlockId>> = BTreeMap::new();
+    let mut aid_last_stmt: BTreeMap<(LocalId, BlockId), usize> = BTreeMap::new();
+    let mut aid_in_term: BTreeSet<(LocalId, BlockId)> = BTreeSet::new();
+    for (&(b, si), env) in &stmt_borrow_env {
+        for ba in env.values() {
+            if shadow_aid_set.contains(&ba.local) {
+                aid_blocks.entry(ba.local).or_default().insert(b);
+                let slot = aid_last_stmt.entry((ba.local, b)).or_insert(si);
+                *slot = (*slot).max(si);
+            }
+        }
+    }
+    for (&b, env) in &term_borrow_env {
+        for ba in env.values() {
+            if shadow_aid_set.contains(&ba.local) {
+                aid_blocks.entry(ba.local).or_default().insert(b);
+                aid_in_term.insert((ba.local, b));
+            }
+        }
+    }
+    for (&(b, si), flush) in &imm_flushes {
+        if let Some(pa) = flush.parent_aid {
+            aid_blocks.entry(pa).or_default().insert(b);
+            let slot = aid_last_stmt.entry((pa, b)).or_insert(si);
+            *slot = (*slot).max(si);
+        }
+    }
+    let def_bb_of: BTreeMap<LocalId, BlockId> = shadow_binds.iter().map(|sb| (sb.aid, sb.def_bb)).collect();
+    let mut force_fwd: BTreeSet<LocalId> = BTreeSet::new();
+    let is_local_shadow = |aid: LocalId, blocks: &BTreeMap<LocalId, BTreeSet<BlockId>>, fwd: &BTreeSet<LocalId>| {
+        !has_loops
+            && !fwd.contains(&aid)
+            && def_bb_of
+                .get(&aid)
+                .is_some_and(|db| blocks.get(&aid).is_some_and(|bs| bs.len() == 1 && bs.contains(db)))
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for sb in &shadow_binds {
+            let Some(pa) = sb.parent_aid else {
+                continue;
+            };
+            if let Some(child_bs) = aid_blocks.get(&sb.aid).cloned() {
+                let parent_bs = aid_blocks.entry(pa).or_default();
+                for b in child_bs {
+                    if parent_bs.insert(b) {
+                        changed = true;
                     }
                 }
             }
-            if escapes_block {
-                shadow_by_pos.insert((b, si), (aid, rv));
-                continue;
+            if is_local_shadow(sb.aid, &aid_blocks, &force_fwd) {
+                if aid_in_term.contains(&(sb.aid, sb.def_bb)) && aid_in_term.insert((pa, sb.def_bb)) {
+                    changed = true;
+                }
+                if let Some(&csi) = aid_last_stmt.get(&(sb.aid, sb.def_bb)) {
+                    let slot = aid_last_stmt.entry((pa, sb.def_bb)).or_insert(csi);
+                    if csi > *slot {
+                        *slot = csi;
+                        changed = true;
+                    }
+                }
+            } else if force_fwd.insert(pa) {
+                changed = true;
             }
-            let mut term_reads = Vec::new();
-            record_term_reads(&bb.terminator, &mut term_reads);
-            let mut term_defs = BTreeSet::new();
-            record_term_defs(&bb.terminator, &mut term_defs);
-            if term_reads.iter().any(|l| alias_set.contains(l))
-                || term_defs.iter().any(|l| alias_set.contains(l))
-            {
-                rev_term_shadows.entry(b).or_default().push((aid, rv));
-            } else if let Some(use_si) = last_use_si {
-                rev_stmt_shadows.entry((b, use_si)).or_default().push((aid, rv));
-            }
-        } else {
-            shadow_by_pos.insert((b, si), (aid, rv));
         }
     }
+
+    let mut shadow_by_pos: BTreeMap<(BlockId, usize), (LocalId, Rvalue)> = BTreeMap::new();
+    let mut rev_stmt_shadows_raw: BTreeMap<(BlockId, usize), Vec<ShadowEntry>> = BTreeMap::new();
+    let mut rev_term_shadows_raw: BTreeMap<BlockId, Vec<ShadowEntry>> = BTreeMap::new();
+    for sb in shadow_binds {
+        if is_local_shadow(sb.aid, &aid_blocks, &force_fwd) {
+            if aid_in_term.contains(&(sb.aid, sb.def_bb)) {
+                rev_term_shadows_raw
+                    .entry(sb.def_bb)
+                    .or_default()
+                    .push((sb.def_si, sb.aid, sb.rv));
+            } else if let Some(&use_si) = aid_last_stmt.get(&(sb.aid, sb.def_bb)) {
+                rev_stmt_shadows_raw
+                    .entry((sb.def_bb, use_si))
+                    .or_default()
+                    .push((sb.def_si, sb.aid, sb.rv));
+            }
+        } else {
+            shadow_by_pos.insert((sb.def_bb, sb.def_si), (sb.aid, sb.rv));
+        }
+    }
+    let rev_stmt_shadows: BTreeMap<(BlockId, usize), Vec<(LocalId, Rvalue)>> = rev_stmt_shadows_raw
+        .into_iter()
+        .map(|(k, mut v)| {
+            v.sort_by_key(|(def_si, _, _)| *def_si);
+            (k, v.into_iter().map(|(_, aid, rv)| (aid, rv)).collect())
+        })
+        .collect();
+    let rev_term_shadows: BTreeMap<BlockId, Vec<(LocalId, Rvalue)>> = rev_term_shadows_raw
+        .into_iter()
+        .map(|(k, mut v)| {
+            v.sort_by_key(|(def_si, _, _)| *def_si);
+            (k, v.into_iter().map(|(_, aid, rv)| (aid, rv)).collect())
+        })
+        .collect();
 
     let indirectly_mutated = collect_indirectly_mutated_locals(work);
     for bb in &work.blocks {
@@ -2093,7 +2527,19 @@ fn build_general_reverse(
         }
         {
             let mut ctx = EmitCtx::new(&mut out, cur_bb, bb.terminator.span());
-            emit_rev_intrinsic_call(module, work, bb, b_needs, &load_saved, active_locals, &adj_local, &map_local, tmap, &mut ctx);
+            emit_rev_intrinsic_call(
+                module,
+                work,
+                bb,
+                b_needs,
+                &load_saved,
+                active_locals,
+                &adj_local,
+                term_borrow_env.get(&bb.id),
+                &map_local,
+                tmap,
+                &mut ctx,
+            );
             cur_bb = ctx.cur_bb;
         }
 
@@ -2119,19 +2565,35 @@ fn build_general_reverse(
                 }
             }
             let mut ctx = EmitCtx::new(&mut out, cur_bb, stmt.span());
-            let saved = SavedBundle::from_need(b_needs.and_then(|m| m.get(&si)), &load_saved);
-            emit_reverse_stmt(
-                module,
-                work,
-                stmt,
-                active_locals,
-                &adj_local,
-                &map_local,
-                &saved,
-                tmap,
-                &mut rstate,
-                &mut ctx,
-            );
+            if let Some(flush) = imm_flushes.get(&(bb.id, si)) {
+                emit_accum_into(
+                    module,
+                    ctx.func,
+                    ctx.cur_bb,
+                    flush.dst.clone(),
+                    &flush.ty,
+                    Operand::copy_local(flush.aid),
+                    false,
+                    stmt.span(),
+                );
+                let z = emit_zero_value(module, ctx.func, ctx.cur_bb, &flush.ty, stmt.span());
+                ctx.assign(Place::local(flush.aid), Rvalue::Use(z));
+            } else {
+                let saved = SavedBundle::from_need(b_needs.and_then(|m| m.get(&si)), &load_saved);
+                emit_reverse_stmt(
+                    module,
+                    work,
+                    stmt,
+                    active_locals,
+                    &adj_local,
+                    stmt_borrow_env.get(&(bb.id, si)),
+                    &map_local,
+                    &saved,
+                    tmap,
+                    &mut rstate,
+                    &mut ctx,
+                );
+            }
             cur_bb = ctx.cur_bb;
         }
 
@@ -3183,7 +3645,7 @@ fn emit_rev_block_body(
 ) {
     let bb = &work.blocks[b.index()];
     let b_needs = needs.get(&b);
-    emit_rev_intrinsic_call(module, work, bb, b_needs, load_saved, active_locals, adj_local, map_local, tmap, ctx);
+    emit_rev_intrinsic_call(module, work, bb, b_needs, load_saved, active_locals, adj_local, None, map_local, tmap, ctx);
     let empty = BTreeSet::new();
     let cur_block_locals = rev_info.block_local_adjs.get(&b).unwrap_or(&empty);
     let mut rstate = RevBlockState {
@@ -3197,7 +3659,7 @@ fn emit_rev_block_body(
     for (si, stmt) in bb.stmts.iter().enumerate().rev() {
         rstate.cur_si = si;
         let saved = SavedBundle::from_need(b_needs.and_then(|m| m.get(&si)), load_saved);
-        emit_reverse_stmt(module, work, stmt, active_locals, adj_local, map_local, &saved, tmap, &mut rstate, ctx);
+        emit_reverse_stmt(module, work, stmt, active_locals, adj_local, None, map_local, &saved, tmap, &mut rstate, ctx);
     }
 }
 
@@ -3210,6 +3672,7 @@ fn emit_rev_intrinsic_call(
     load_saved: &impl Fn(usize) -> Option<Operand>,
     active_locals: &BTreeSet<LocalId>,
     adj_local: &BTreeMap<LocalId, LocalId>,
+    borrow_env: Option<&BTreeMap<LocalId, BorrowAdj>>,
     map_local: &impl Fn(LocalId) -> LocalId,
     tmap: &TangentMap,
     ctx: &mut EmitCtx<'_>,
@@ -3228,14 +3691,14 @@ fn emit_rev_intrinsic_call(
     let need = b_needs.and_then(|m| m.get(&bb.stmts.len()));
     let saved = SavedBundle::from_need(need, load_saved);
     let x_op = saved.unary.unwrap_or_else(|| map_operand(&args[0], map_local));
-    if let Some(dst_adj) = adj_place(module, work, dst, adj_local, map_local, &BTreeMap::new(), ctx, tmap) {
+    if let Some(dst_adj) = adj_place(module, work, dst, adj_local, borrow_env, map_local, &BTreeMap::new(), ctx, tmap) {
         let dty = place_ty(module, work, dst);
         let g = ctx.assign_new("__ad_gi", dty.clone(), Rvalue::Use(Operand::Copy(dst_adj.clone())));
         let z = fzero(&dty);
         ctx.assign(dst_adj, Rvalue::Use(z));
         if let Some(contrib) = emit_reverse_intrinsic(ctx, &intr, &dty, x_op, Operand::copy_local(g)) {
             if let Operand::Copy(ap) | Operand::Move(ap) = &args[0] {
-                if let Some(a_adj) = adj_place(module, work, ap, adj_local, map_local, &BTreeMap::new(), ctx, tmap) {
+                if let Some(a_adj) = adj_place(module, work, ap, adj_local, borrow_env, map_local, &BTreeMap::new(), ctx, tmap) {
                     emit_accum_into(module, ctx.func, ctx.cur_bb, a_adj, &dty, contrib, false, *cspan);
                 }
             }
@@ -3388,6 +3851,7 @@ fn emit_reverse_stmt(
     stmt: &Statement,
     active_locals: &BTreeSet<LocalId>,
     adj_local: &BTreeMap<LocalId, LocalId>,
+    borrow_env: Option<&BTreeMap<LocalId, BorrowAdj>>,
     map_local: &impl Fn(LocalId) -> LocalId,
     saved: &SavedBundle,
     tmap: &TangentMap,
@@ -3578,7 +4042,7 @@ fn emit_reverse_stmt(
                 }
             }
 
-            let Some(mut dst_adj) = adj_place(module, work, place, adj_local, map_local, saved_idx, ctx, tmap) else {
+            let Some(mut dst_adj) = adj_place(module, work, place, adj_local, borrow_env, map_local, saved_idx, ctx, tmap) else {
                 return;
             };
             let raw_dst_adj = dst_adj.local;
@@ -3621,7 +4085,7 @@ fn emit_reverse_stmt(
 
             match rvalue {
                 Rvalue::Use(Operand::Copy(ap) | Operand::Move(ap)) if active_locals.contains(&ap.local) => {
-                    if let Some(a_adj) = adj_place(module, work, ap, adj_local, map_local, saved_idx, ctx, tmap) {
+                    if let Some(a_adj) = adj_place(module, work, ap, adj_local, borrow_env, map_local, saved_idx, ctx, tmap) {
                         accum_place(module, ctx, rstate, a_adj, ap.is_plain_local(), &g_ty, g_op, span);
                     }
                 }
@@ -3635,12 +4099,12 @@ fn emit_reverse_stmt(
                     let yv = saved.result.clone().unwrap_or_else(|| Operand::Copy(map_place(place, map_local)));
                     let (da, db) = emit_reverse_binop(ctx, *op, &p_ty, &l_ty, &r_ty, lv, rv, yv, g_op, l_act, r_act);
                     if let (Some(delta), Operand::Copy(lp) | Operand::Move(lp)) = (da, lhs) {
-                        if let Some(a_adj) = adj_place(module, work, lp, adj_local, map_local, saved_idx, ctx, tmap) {
+                        if let Some(a_adj) = adj_place(module, work, lp, adj_local, borrow_env, map_local, saved_idx, ctx, tmap) {
                             accum_place(module, ctx, rstate, a_adj, lp.is_plain_local(), &l_ty, delta, span);
                         }
                     }
                     if let (Some(delta), Operand::Copy(rp) | Operand::Move(rp)) = (db, rhs) {
-                        if let Some(b_adj) = adj_place(module, work, rp, adj_local, map_local, saved_idx, ctx, tmap) {
+                        if let Some(b_adj) = adj_place(module, work, rp, adj_local, borrow_env, map_local, saved_idx, ctx, tmap) {
                             accum_place(module, ctx, rstate, b_adj, rp.is_plain_local(), &r_ty, delta, span);
                         }
                     }
@@ -3652,7 +4116,7 @@ fn emit_reverse_stmt(
                         let yv = saved.result.clone().unwrap_or_else(|| Operand::Copy(map_place(place, map_local)));
                         if let Some(delta) = emit_reverse_unop(ctx, *op, &p_ty, &in_ty, xv, yv, g_op) {
                             if let Operand::Copy(ap) | Operand::Move(ap) = operand {
-                                if let Some(a_adj) = adj_place(module, work, ap, adj_local, map_local, saved_idx, ctx, tmap) {
+                                if let Some(a_adj) = adj_place(module, work, ap, adj_local, borrow_env, map_local, saved_idx, ctx, tmap) {
                                     accum_place(module, ctx, rstate, a_adj, ap.is_plain_local(), &in_ty, delta, span);
                                 }
                             }
@@ -3664,7 +4128,7 @@ fn emit_reverse_stmt(
                         if let Some(delta) = emit_reverse_cast(ctx, *kind, g_op) {
                             let in_ty = op_ty(module, work, operand);
                             if let Operand::Copy(ap) | Operand::Move(ap) = operand {
-                                if let Some(a_adj) = adj_place(module, work, ap, adj_local, map_local, saved_idx, ctx, tmap) {
+                                if let Some(a_adj) = adj_place(module, work, ap, adj_local, borrow_env, map_local, saved_idx, ctx, tmap) {
                                     accum_place(module, ctx, rstate, a_adj, ap.is_plain_local(), &in_ty, delta, span);
                                 }
                             }
@@ -3683,7 +4147,7 @@ fn emit_reverse_stmt(
                                     if let Some(tidx) = layout.field_map[i] {
                                         if let Operand::Copy(ap) | Operand::Move(ap) = op {
                                             if active_locals.contains(&ap.local) {
-                                                if let Some(a_adj) = adj_place(module, work, ap, adj_local, map_local, saved_idx, ctx, tmap) {
+                                                if let Some(a_adj) = adj_place(module, work, ap, adj_local, borrow_env, map_local, saved_idx, ctx, tmap) {
                                                     let ft = &layout.tangent_fields[tidx as usize];
                                                     accum_place(module, ctx, rstate, a_adj, ap.is_plain_local(), ft, Operand::Copy(Place::local(g_local).field(tidx)), span);
                                                 }
@@ -3700,7 +4164,7 @@ fn emit_reverse_stmt(
                                 if let Some(tidx) = fm[i] {
                                     if let Operand::Copy(ap) | Operand::Move(ap) = op {
                                         if active_locals.contains(&ap.local) {
-                                            if let Some(a_adj) = adj_place(module, work, ap, adj_local, map_local, saved_idx, ctx, tmap) {
+                                            if let Some(a_adj) = adj_place(module, work, ap, adj_local, borrow_env, map_local, saved_idx, ctx, tmap) {
                                                 let elem_g = if cnt == 1 {
                                                     Operand::copy_local(g_local)
                                                 } else {
@@ -3719,7 +4183,7 @@ fn emit_reverse_stmt(
                             for (i, op) in operands.iter().enumerate() {
                                 if let Operand::Copy(ap) | Operand::Move(ap) = op {
                                     if active_locals.contains(&ap.local) {
-                                        if let Some(a_adj) = adj_place(module, work, ap, adj_local, map_local, saved_idx, ctx, tmap) {
+                                        if let Some(a_adj) = adj_place(module, work, ap, adj_local, borrow_env, map_local, saved_idx, ctx, tmap) {
                                             let idx_l = ctx.assign_new("__ad_ai", Type::U32, Rvalue::Use(Operand::Const(ConstValue::U32(i as u32))));
                                             accum_place(module, ctx, rstate, a_adj, ap.is_plain_local(), &dt, Operand::Copy(Place::local(g_local).index(idx_l)), span);
                                         }
@@ -3732,7 +4196,7 @@ fn emit_reverse_stmt(
                             for (i, op) in operands.iter().enumerate() {
                                 if let Operand::Copy(ap) | Operand::Move(ap) = op {
                                     if active_locals.contains(&ap.local) {
-                                        if let Some(a_adj) = adj_place(module, work, ap, adj_local, map_local, saved_idx, ctx, tmap) {
+                                        if let Some(a_adj) = adj_place(module, work, ap, adj_local, borrow_env, map_local, saved_idx, ctx, tmap) {
                                             let elem_g = if is_mat {
                                                 let idx_l = ctx.assign_new("__ad_mi", Type::U32, Rvalue::Use(Operand::Const(ConstValue::U32(i as u32))));
                                                 Operand::Copy(Place::local(g_local).index(idx_l))
@@ -3756,8 +4220,8 @@ fn emit_reverse_stmt(
             }
         }
         Statement::Swap { a, b, .. } => {
-            let da = adj_place(module, work, a, adj_local, map_local, saved_idx, ctx, tmap);
-            let db = adj_place(module, work, b, adj_local, map_local, saved_idx, ctx, tmap);
+            let da = adj_place(module, work, a, adj_local, borrow_env, map_local, saved_idx, ctx, tmap);
+            let db = adj_place(module, work, b, adj_local, borrow_env, map_local, saved_idx, ctx, tmap);
             if let (Some(mut pa), Some(mut pb)) = (da, db) {
                 if a.is_plain_local() {
                     pa.local = rstate.resolve_adj(pa.local);

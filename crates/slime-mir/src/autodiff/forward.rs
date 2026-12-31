@@ -416,8 +416,12 @@ fn tan_operand(
 ) -> Option<Operand> {
     match op {
         Operand::Copy(p) | Operand::Move(p) => {
-            let (tp, _) = tangent_place(module, orig, p, tan_local, map_orig_local, tmap)?;
-            Some(Operand::Copy(tp))
+            let (tp, dty) = tangent_place(module, orig, p, tan_local, map_orig_local, tmap)?;
+            if matches!(op, Operand::Move(_)) && !module.is_type_copy(&dty) {
+                Some(Operand::Move(tp))
+            } else {
+                Some(Operand::Copy(tp))
+            }
         }
         Operand::Const(_) | Operand::FuncRef(_) => None,
     }
