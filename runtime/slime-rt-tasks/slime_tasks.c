@@ -5372,25 +5372,9 @@ bool slime_lock_release(slime_lock_t *lock, slime_task_id_t task_id) {
 /* Deterministic fixed-arity binary chunk-tree parallel reduction */
 #define ST_PAR_TARGET_CHUNKS 256u
 
-#ifdef _WIN32
-typedef volatile LONG64 st_atomic_idx_t;
-static inline void st_atomic_idx_init(st_atomic_idx_t *p) { *p = 0; }
-static inline size_t st_atomic_idx_next(st_atomic_idx_t *p) {
-    return (size_t)InterlockedExchangeAdd64(p, 1);
-}
-#else
-typedef _Atomic size_t st_atomic_idx_t;
-static inline void st_atomic_idx_init(st_atomic_idx_t *p) { atomic_init(p, 0); }
-static inline size_t st_atomic_idx_next(st_atomic_idx_t *p) {
-    return atomic_fetch_add_explicit(p, 1, memory_order_relaxed);
-}
-#endif
-
 static size_t st_resolve_leaf_size(size_t len, size_t leaf_size) {
-    if (leaf_size > 0) {
-        return leaf_size;
-    }
-    return len / ST_PAR_TARGET_CHUNKS + (len % ST_PAR_TARGET_CHUNKS != 0 ? 1u : 0u);
+    if (leaf_size) return leaf_size;
+    return len / ST_PAR_TARGET_CHUNKS + (len % ST_PAR_TARGET_CHUNKS != 0);
 }
 
 #ifdef __linux__
@@ -5485,28 +5469,20 @@ static size_t st_detect_hw_threads(void) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     return si.dwNumberOfProcessors > 0 ? (size_t)si.dwNumberOfProcessors : 1u;
-#elif defined(__linux__)
-    size_t count = 0;
+#else
+    long count = 0;
+#ifdef __linux__
     cpu_set_t set;
     CPU_ZERO(&set);
-    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
-        int c = CPU_COUNT(&set);
-        if (c > 0) {
-            count = (size_t)c;
-        }
-    }
-    if (count == 0) {
-        long n = sysconf(_SC_NPROCESSORS_ONLN);
-        count = n > 0 ? (size_t)n : 1u;
-    }
-    size_t cg = st_cgroup_cpu_limit();
-    if (cg > 0 && cg < count) {
-        count = cg;
-    }
-    return count > 0 ? count : 1u;
-#else
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return n > 0 ? (size_t)n : 1u;
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) count = CPU_COUNT(&set);
+#endif
+    if (count <= 0) count = sysconf(_SC_NPROCESSORS_ONLN);
+    size_t online = count > 0 ? (size_t)count : 1u;
+#ifdef __linux__
+    size_t quota = st_cgroup_cpu_limit();
+    if (quota && quota < online) return quota;
+#endif
+    return online;
 #endif
 }
 
@@ -5530,164 +5506,187 @@ slime_task_pool_t *slime_task_pool_create_default(void) {
     return slime_task_pool_create(st_explicit_worker_count(st_detect_hw_threads()), NULL, NULL);
 }
 
-typedef struct st_range_t {
-    size_t start;
-    size_t end;
-} st_range_t;
-
-typedef struct st_pf_ctx_t {
-    st_range_t *ranges;
-    size_t n_ranges;
-    size_t accum_size;
+typedef struct {
+    size_t *ends;
+    size_t count, size;
     uint8_t *results;
-    st_atomic_idx_t next_idx;
-    slime_reduce_leaf_fn map_leaf;
-    void *user_ctx;
+    _Atomic size_t next;
+    slime_reduce_leaf_fn map;
+    slime_reduce_merge_fn merge;
+    void *user;
 } st_pf_ctx_t;
 
-static bool build_ranges(size_t lo, size_t hi, size_t leaf, st_range_t **out, size_t *len, size_t *cap) {
-    size_t n = hi - lo;
-    if (n <= leaf) {
-        if (*len == *cap) {
-            size_t nc = *cap == 0 ? 16 : *cap * 2;
-            st_range_t *nr = (st_range_t *)realloc(*out, nc * sizeof(st_range_t));
-            if (!nr) {
-                return false;
-            }
-            *out = nr;
-            *cap = nc;
-        }
-        (*out)[*len].start = lo;
-        (*out)[*len].end = hi;
-        (*len)++;
-        return true;
-    }
-    size_t mid = lo + n / 2;
-    return build_ranges(lo, mid, leaf, out, len, cap)
-        && build_ranges(mid, hi, leaf, out, len, cap);
-}
-
-static st_thread_ret_t ST_THREAD_CALL pf_worker(void *arg) {
-    st_pf_ctx_t *ctx = (st_pf_ctx_t *)arg;
-    for (;;) {
-        size_t idx = st_atomic_idx_next(&ctx->next_idx);
-        if (idx >= ctx->n_ranges) {
-            break;
-        }
-        ctx->map_leaf(
-            ctx->ranges[idx].start,
-            ctx->ranges[idx].end,
-            ctx->results + idx * ctx->accum_size,
-            ctx->user_ctx);
-    }
-    return (st_thread_ret_t)0;
-}
-
-static bool reduce_tree(
-    const uint8_t *results,
-    size_t lo,
-    size_t hi,
-    size_t accum_size,
-    void *out,
-    slime_reduce_merge_fn merge,
-    void *user_ctx) {
-    if (hi - lo == 1) {
-        memcpy(out, results + lo * accum_size, accum_size);
-        return true;
+static size_t *pf_ranges(size_t *ends, size_t lo, size_t hi, size_t leaf) {
+    if (hi - lo <= leaf) {
+        *ends = hi;
+        return ends + 1;
     }
     size_t mid = lo + (hi - lo) / 2;
-    uint64_t lstack[8], rstack[8];
-    uint8_t *left = accum_size <= sizeof(lstack) ? (uint8_t *)lstack : (uint8_t *)malloc(accum_size);
-    uint8_t *right = accum_size <= sizeof(rstack) ? (uint8_t *)rstack : (uint8_t *)malloc(accum_size);
-    if (!left || !right) {
-        if (accum_size > sizeof(lstack)) free(left);
-        if (accum_size > sizeof(rstack)) free(right);
-        return false;
+    ends = pf_ranges(ends, lo, mid, leaf);
+    return pf_ranges(ends, mid, hi, leaf);
+}
+
+static void pf_map(st_pf_ctx_t *ctx) {
+    for (;;) {
+        size_t i = atomic_fetch_add_explicit(&ctx->next, 1, memory_order_relaxed);
+        if (i >= ctx->count) return;
+        ctx->map(i ? ctx->ends[i - 1] : 0, ctx->ends[i],
+                 ctx->results + i * ctx->size, ctx->user);
     }
-    bool ok = reduce_tree(results, lo, mid, accum_size, left, merge, user_ctx)
-        && reduce_tree(results, mid, hi, accum_size, right, merge, user_ctx);
-    if (ok) {
-        merge(left, right, out, user_ctx);
+}
+
+#ifdef _WIN32
+static void CALLBACK pf_work(PTP_CALLBACK_INSTANCE instance, void *arg, PTP_WORK work) {
+    (void)instance;
+    (void)work;
+    pf_map(arg);
+    SLIME_REC_TLS_FLUSH();
+}
+
+static void pf_parallel(st_pf_ctx_t *ctx, size_t helpers) {
+    PTP_WORK work = CreateThreadpoolWork(pf_work, ctx, NULL);
+    if (work) {
+        for (size_t i = 0; i < helpers; ++i) SubmitThreadpoolWork(work);
     }
-    if (accum_size > sizeof(lstack)) free(left);
-    if (accum_size > sizeof(rstack)) free(right);
-    return ok;
+    pf_map(ctx);
+    if (work) {
+        /* All leaves are claimed. Cancel only unstarted callbacks, then join. */
+        WaitForThreadpoolWorkCallbacks(work, TRUE);
+        CloseThreadpoolWork(work);
+    }
+}
+#else
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t ready, done;
+    pthread_t workers[63];
+    size_t count, slots, running;
+    st_pf_ctx_t *job;
+    pid_t pid;
+    bool stopped;
+} pf = { .lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER,
+         .done = PTHREAD_COND_INITIALIZER };
+
+static void *pf_worker(void *unused) {
+    (void)unused;
+    st_mutex_lock(&pf.lock);
+    while (!pf.stopped) {
+        while (!pf.slots && !pf.stopped) st_cond_wait(&pf.ready, &pf.lock);
+        if (pf.stopped) break;
+        st_pf_ctx_t *job = pf.job;
+        --pf.slots;
+        ++pf.running;
+        st_mutex_unlock(&pf.lock);
+        pf_map(job);
+        SLIME_REC_TLS_FLUSH();
+        st_mutex_lock(&pf.lock);
+        pf.slots = 0;
+        if (!--pf.running) st_cond_signal(&pf.done);
+    }
+    st_mutex_unlock(&pf.lock);
+    return NULL;
+}
+
+/* Retire idle helpers before fork so child cleanup sees no stale threads.
+ * A fork inside a leaf must never wait for its own reduction to finish. */
+static void pf_drain(void) {
+    if (pf.pid != getpid()) return;
+    st_mutex_lock(&pf.lock);
+    if (pf.job || pf.stopped) {
+        st_mutex_unlock(&pf.lock);
+        return;
+    }
+    pf.stopped = true;
+    st_cond_broadcast(&pf.ready);
+    st_mutex_unlock(&pf.lock);
+    for (size_t i = 0; i < pf.count; ++i) st_thread_join(pf.workers[i]);
+    st_mutex_lock(&pf.lock);
+    pf.count = 0;
+    pf.stopped = false;
+    st_mutex_unlock(&pf.lock);
+}
+
+static void pf_init(void) {
+    if (atexit(pf_drain) == 0 && pthread_atfork(pf_drain, NULL, NULL) == 0)
+        pf.pid = getpid();
+}
+
+static void pf_parallel(st_pf_ctx_t *ctx, size_t helpers) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, pf_init);
+    /* A forked child cannot acquire a mutex held by a vanished parent thread. */
+    if (pf.pid != getpid()) {
+        pf_map(ctx);
+        return;
+    }
+    st_mutex_lock(&pf.lock);
+    /* A nested or competing caller cannot wait on a job it may own. */
+    if (pf.job || pf.stopped) {
+        st_mutex_unlock(&pf.lock);
+        pf_map(ctx);
+        return;
+    }
+    while (pf.count < helpers && st_thread_start(&pf.workers[pf.count], pf_worker, NULL))
+        ++pf.count;
+    pf.job = ctx;
+    pf.slots = helpers < pf.count ? helpers : pf.count;
+    st_cond_broadcast(&pf.ready);
+    st_mutex_unlock(&pf.lock);
+    pf_map(ctx);
+    st_mutex_lock(&pf.lock);
+    /* The caller has exhausted the queue. Only claimed work remains. */
+    pf.slots = 0;
+    while (pf.running) st_cond_wait(&pf.done, &pf.lock);
+    pf.job = NULL;
+    st_mutex_unlock(&pf.lock);
+}
+#endif
+
+/* Merge in the original left-to-right tree order. After the workers join,
+ * a single scratch slot keeps each output separate from both inputs. */
+static uint8_t *pf_reduce(st_pf_ctx_t *ctx, size_t lo, size_t hi) {
+    if (hi - lo == 1) return ctx->results + lo * ctx->size;
+    size_t mid = lo + (hi - lo) / 2;
+    uint8_t *left = pf_reduce(ctx, lo, mid);
+    uint8_t *right = pf_reduce(ctx, mid, hi);
+    uint8_t *out = ctx->results + ctx->count * ctx->size;
+    ctx->merge(left, right, out, ctx->user);
+    return memcpy(left, out, ctx->size);
 }
 
 bool slime_par_for_reduce(
-    size_t threads,
-    size_t len,
-    size_t leaf_size,
-    size_t accum_size,
-    void *out_result,
-    const void *identity,
-    slime_reduce_leaf_fn map_leaf,
-    slime_reduce_merge_fn merge,
-    void *user_ctx) {
-    if (!out_result || !identity || !map_leaf || !merge || accum_size == 0) {
-        return false;
-    }
-    if (len == 0) {
+    size_t threads, size_t len, size_t leaf_size, size_t accum_size,
+    void *out_result, const void *identity, slime_reduce_leaf_fn map_leaf,
+    slime_reduce_merge_fn merge, void *user_ctx) {
+    if (!out_result || !identity || !map_leaf || !merge || !accum_size) return false;
+    if (!len) {
         memcpy(out_result, identity, accum_size);
         return true;
     }
     size_t leaf = st_resolve_leaf_size(len, leaf_size);
-    st_range_t *ranges = NULL;
-    size_t n_ranges = 0, rcap = 0;
-    if (!build_ranges(0, len, leaf, &ranges, &n_ranges, &rcap)) {
-        free(ranges);
-        return false;
+    /* At a complete binary level groups differ in size by at most one.
+     * Split once more only for the groups one element larger than leaf. */
+    size_t count = 1;
+    while (len / count > leaf) count *= 2;
+    if (len / count == leaf) count += len % count;
+    if (count > SIZE_MAX / sizeof(size_t)) return false;
+    st_pf_ctx_t ctx = { .count = count, .size = accum_size, .map = map_leaf,
+                        .merge = merge, .user = user_ctx };
+    ctx.ends = calloc(count, sizeof(size_t));
+    ctx.results = calloc(count + 1, accum_size);
+    bool ok = ctx.ends && ctx.results;
+    if (ok) {
+        pf_ranges(ctx.ends, 0, len, leaf);
+        atomic_init(&ctx.next, 0);
+        size_t workers = threads ? threads : st_detect_hw_threads();
+        if (workers > 64) workers = 64;
+        if (workers > count) workers = count;
+        if (workers > 1) pf_parallel(&ctx, workers - 1);
+        else pf_map(&ctx);
+        memcpy(out_result, pf_reduce(&ctx, 0, count), accum_size);
     }
-    uint8_t *results = (uint8_t *)calloc(n_ranges, accum_size);
-    if (!results) {
-        free(ranges);
-        return false;
-    }
-    size_t workers = threads == 0 ? st_detect_hw_threads() : threads;
-    if (workers == 0) {
-        workers = 1;
-    }
-    if (workers > 64u) {
-        workers = 64u;
-    }
-    if (workers > n_ranges) {
-        workers = n_ranges;
-    }
-    if (workers == 1) {
-        for (size_t i = 0; i < n_ranges; i++) {
-            map_leaf(ranges[i].start, ranges[i].end, results + i * accum_size, user_ctx);
-        }
-    } else {
-        st_pf_ctx_t ctx;
-        ctx.ranges = ranges;
-        ctx.n_ranges = n_ranges;
-        ctx.accum_size = accum_size;
-        ctx.results = results;
-        st_atomic_idx_init(&ctx.next_idx);
-        ctx.map_leaf = map_leaf;
-        ctx.user_ctx = user_ctx;
-        size_t spawn = workers - 1;
-        st_thread_t *ts = (st_thread_t *)calloc(spawn, sizeof(st_thread_t));
-        if (!ts) {
-            free(results);
-            free(ranges);
-            return false;
-        }
-        size_t started = 0;
-        for (size_t i = 0; i < spawn; i++) {
-            if (st_thread_start(&ts[started], pf_worker, &ctx)) {
-                started++;
-            }
-        }
-        (void)pf_worker(&ctx);
-        for (size_t i = 0; i < started; i++) {
-            st_thread_join(ts[i]);
-        }
-        free(ts);
-    }
-    bool ok = reduce_tree(results, 0, n_ranges, accum_size, out_result, merge, user_ctx);
-    free(results);
-    free(ranges);
+    free(ctx.ends);
+    free(ctx.results);
     return ok;
 }
 

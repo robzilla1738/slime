@@ -262,25 +262,9 @@ bool slime_lock_release(slime_lock_t *lock, slime_task_id_t task_id) {
 /* Deterministic fixed-arity binary chunk-tree parallel reduction */
 #define ST_PAR_TARGET_CHUNKS 256u
 
-#ifdef _WIN32
-typedef volatile LONG64 st_atomic_idx_t;
-static inline void st_atomic_idx_init(st_atomic_idx_t *p) { *p = 0; }
-static inline size_t st_atomic_idx_next(st_atomic_idx_t *p) {
-    return (size_t)InterlockedExchangeAdd64(p, 1);
-}
-#else
-typedef _Atomic size_t st_atomic_idx_t;
-static inline void st_atomic_idx_init(st_atomic_idx_t *p) { atomic_init(p, 0); }
-static inline size_t st_atomic_idx_next(st_atomic_idx_t *p) {
-    return atomic_fetch_add_explicit(p, 1, memory_order_relaxed);
-}
-#endif
-
 static size_t st_resolve_leaf_size(size_t len, size_t leaf_size) {
-    if (leaf_size > 0) {
-        return leaf_size;
-    }
-    return len / ST_PAR_TARGET_CHUNKS + (len % ST_PAR_TARGET_CHUNKS != 0 ? 1u : 0u);
+    if (leaf_size) return leaf_size;
+    return len / ST_PAR_TARGET_CHUNKS + (len % ST_PAR_TARGET_CHUNKS != 0);
 }
 
 #ifdef __linux__
@@ -375,27 +359,19 @@ static size_t st_detect_hw_threads(void) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     return si.dwNumberOfProcessors > 0 ? (size_t)si.dwNumberOfProcessors : 1u;
-#elif defined(__linux__)
-    size_t count = 0;
+#else
+    long count = 0;
+#ifdef __linux__
     cpu_set_t set;
     CPU_ZERO(&set);
-    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
-        int c = CPU_COUNT(&set);
-        if (c > 0) {
-            count = (size_t)c;
-        }
-    }
-    if (count == 0) {
-        long n = sysconf(_SC_NPROCESSORS_ONLN);
-        count = n > 0 ? (size_t)n : 1u;
-    }
-    size_t cg = st_cgroup_cpu_limit();
-    if (cg > 0 && cg < count) {
-        count = cg;
-    }
-    return count > 0 ? count : 1u;
-#else
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return n > 0 ? (size_t)n : 1u;
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) count = CPU_COUNT(&set);
+#endif
+    if (count <= 0) count = sysconf(_SC_NPROCESSORS_ONLN);
+    size_t online = count > 0 ? (size_t)count : 1u;
+#ifdef __linux__
+    size_t quota = st_cgroup_cpu_limit();
+    if (quota && quota < online) return quota;
+#endif
+    return online;
 #endif
 }
