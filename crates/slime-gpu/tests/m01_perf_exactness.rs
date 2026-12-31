@@ -352,12 +352,24 @@ fn transcendentals_use_division_free_log_single_div_atan_and_split_bsearch() {
         .expect("rsqrt compiles");
     assert!(rb.shaders.wgsl.contains("slime_tr_rsqrt_bsearch"));
 
+    let pow_m = compute_unary_f32("m01_pow", |x| GpuExpr::Math {
+        func: GpuMathFn::Pow,
+        args: vec![x.clone(), x],
+    });
+    let pb = compile_gpu_module(&pow_m, &BackendLimits::default(), &CompileOptions::default())
+        .expect("pow compiles");
+    assert!(pb.shaders.wgsl.contains("slime_fx_log2_val_pow"));
+    assert!(!pb.shaders.wgsl.contains("SLIME_FX_INV_C"));
+    assert!(!pb.shaders.wgsl.contains("slime_fx_ln_m_frac"));
+    assert!(!pb.shaders.spirv_words.is_empty());
+
     let hypot_m = compute_unary_f32("m01_hypot", |x| GpuExpr::Math {
         func: GpuMathFn::Hypot,
         args: vec![x.clone(), x],
     });
     let hb = compile_gpu_module(&hypot_m, &BackendLimits::default(), &CompileOptions::default())
         .expect("hypot compiles");
-    assert!(hb.shaders.wgsl.contains("slime_tr_hypot_bsearch"));
-    assert!(hb.shaders.wgsl.contains("slime_tr_hypot_subnormal"));
+    assert!(!hb.shaders.wgsl.contains("slime_tr_hypot_bsearch"));
+    assert!(!hb.shaders.wgsl.contains("slime_tr_hypot_subnormal"));
+    assert!(!hb.shaders.spirv_words.is_empty());
 }

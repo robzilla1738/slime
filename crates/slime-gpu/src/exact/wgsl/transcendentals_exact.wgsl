@@ -1327,6 +1327,50 @@ fn slime_fx_ln_m_frac(frac: u32, idx: u32) -> vec2<u32> {
     return slime_fx_mul(q, slime_fx_add(SLIME_FX_ONE, slime_fx_mul(q, p)));
 }
 
+// Compute ln(m) in Q2.61 for m in [1, 2), |m - c| <= 1/128. Returns (lnm.x, lnm.y, ok).
+// Kept for slime_exact_pow so k30_pow does not pull SLIME_FX_INV_C atop LOG2_TBL + EXP2_TBL.
+fn slime_fx_ln_m(m_in: f32, idx: u32) -> vec3<u32> {
+    let m_fx = slime_fx_from_f32(m_in, 61);
+    let c_fx = vec2<u32>(0u, 0x20000000u + (idx << 23u));
+    let num = slime_fx_sub(m_fx, c_fx);
+    if ((num.x | num.y) == 0u) { return vec3<u32>(0u, 0u, 1u); }
+    let den = slime_fx_add(m_fx, c_fx);
+    let t = slime_fx_div_checked(num, den, 0x100u);
+    if (t.z == 0u) { return vec3<u32>(0u, 0u, 0u); }
+    let tv = vec2<u32>(t.x, t.y);
+    let tm = select(tv, slime_fx_neg(tv), (tv.y & 0x80000000u) != 0u);
+    let t2 = slime_fx_mul_pos(tm, tm);
+    let p = slime_fx_add(SLIME_FX_INV_3, slime_fx_mul_pos(t2, SLIME_FX_INV_5));
+    let series = slime_fx_add(SLIME_FX_ONE, slime_fx_mul_pos(t2, p));
+    let lnm = slime_fx_shl(slime_fx_mul(tv, series), 1u);
+    return vec3<u32>(lnm.x, lnm.y, 1u);
+}
+
+// Compute log2(x) in Q10.53 for positive normal x using slime_fx_ln_m (avoids SLIME_FX_INV_C).
+fn slime_fx_log2_val_pow(x: f32) -> vec3<u32> {
+    let bx = bitcast<u32>(x);
+    let ea = bx & 0x7f800000u;
+    if ((bx & 0x80000000u) != 0u || ea == 0u || ea == 0x7f800000u) {
+        return vec3<u32>(0u, 0u, 0u);
+    }
+    var e = i32(ea >> 23u) - 127;
+    var m = bitcast<f32>((bx & 0x007fffffu) | 0x3f800000u);
+    var idx = ((bx & 0x007fffffu) + 0x00010000u) >> 17u;
+    if (idx == 64u) {
+        m = bitcast<f32>(bitcast<u32>(m) - 0x00800000u);
+        e += 1;
+        idx = 0u;
+    }
+    let lm = slime_fx_ln_m(m, idx);
+    if (lm.z == 0u) { return vec3<u32>(0u, 0u, 0u); }
+    let frac = slime_fx_mul(vec2<u32>(lm.x, lm.y), SLIME_FX_INV_LN2);
+    let lv = slime_fx_add(
+        vec2<u32>(0u, u32(e) << 21u),
+        slime_fx_add(SLIME_FX53_LOG2_TBL[idx], slime_fx_shr_s(frac, 8u)),
+    );
+    return vec3<u32>(lv.x, lv.y, 1u);
+}
+
 // Compute log2(x) in Q10.53 for positive normal x. Returns (lv.x, lv.y, ok).
 fn slime_fx_log2_val(x: f32) -> vec3<u32> {
     let bx = bitcast<u32>(x);
@@ -2092,7 +2136,7 @@ fn slime_exact_pow(x: f32, y: f32) -> f32 {
     let eax = mx & 0x7f800000u;
     let ey = i32((my >> 23u) & 0xffu) - 127;
     if (eax != 0u && ey >= -24 && ey <= 24) {
-        let l2 = slime_fx_log2_val(bitcast<f32>(mx));
+        let l2 = slime_fx_log2_val_pow(bitcast<f32>(mx));
         if (l2.z != 0u) {
             let lv = vec2<u32>(l2.x, l2.y);
             let lneg = (lv.y & 0x80000000u) != 0u;
@@ -2382,48 +2426,6 @@ fn slime_tr_check_hypot_74(s: vec3<u32>, carry: bool, q: u32) -> u32 {
     return select(1u, 2u, w_ge);
 }
 
-// Cold pure-u32 hypot fallbacks kept out of slime_exact_hypot's hot body.
-fn slime_tr_hypot_subnormal(ba: u32, bb: u32) -> f32 {
-    let sa = slime_tr_mul24(ba, ba);
-    let sb = slime_tr_mul24(bb, bb);
-    let s_lo = sa.x + sb.x;
-    let s_hi = sa.y + sb.y + select(0u, 1u, s_lo < sa.x);
-    var lo = ba;
-    var hi = 0x00b504f4u;
-    for (var i = 0; i < 24; i += 1) {
-        let mid = (lo + hi) >> 1u;
-        let sq = slime_tr_mul24(mid, mid);
-        let s_ge = s_hi > sq.y || (s_hi == sq.y && s_lo >= sq.x);
-        let d_hi = select(
-            sq.y - s_hi - select(0u, 1u, sq.x < s_lo),
-            s_hi - sq.y - select(0u, 1u, s_lo < sq.x),
-            s_ge,
-        );
-        let d_lo = select(sq.x - s_lo, s_lo - sq.x, s_ge);
-        if (d_hi == 0u && (d_lo < mid || (s_ge && d_lo == mid))) {
-            return bitcast<f32>(mid);
-        }
-        if (s_ge) { lo = mid + 1u; } else { hi = mid - 1u; }
-    }
-    return bitcast<f32>(lo);
-}
-
-fn slime_tr_hypot_bsearch(s: vec3<u32>, carry: bool, er_out: u32) -> f32 {
-    if (er_out >= 255u) { return slime_tr_f32_from_bits(0x7f800000u); }
-    var lo = 0x800000u;
-    var hi = 0xffffffu;
-    for (var i = 0; i < 25; i += 1) {
-        let mid = (lo + hi) >> 1u;
-        let st = slime_tr_check_hypot_74(s, carry, mid);
-        if (st == 0u) {
-            return bitcast<f32>((er_out << 23u) | (mid & 0x7fffffu));
-        }
-        if (st == 1u) { hi = mid - 1u; } else { lo = mid + 1u; }
-    }
-    if (er_out + 1u >= 255u) { return slime_tr_f32_from_bits(0x7f800000u); }
-    return bitcast<f32>((er_out + 1u) << 23u);
-}
-
 fn slime_exact_hypot(x: f32, y: f32) -> f32 {
     let bx = bitcast<u32>(x) & 0x7fffffffu;
     let by = bitcast<u32>(y) & 0x7fffffffu;
@@ -2436,7 +2438,28 @@ fn slime_exact_hypot(x: f32, y: f32) -> f32 {
     let ea = ba >> 23u;
     let eb = bb >> 23u;
     if (ea == 0u) {
-        return slime_tr_hypot_subnormal(ba, bb);
+        let sa = slime_tr_mul24(ba, ba);
+        let sb = slime_tr_mul24(bb, bb);
+        let s_lo = sa.x + sb.x;
+        let s_hi = sa.y + sb.y + select(0u, 1u, s_lo < sa.x);
+        var lo = ba;
+        var hi = 0x00b504f4u;
+        for (var i = 0; i < 24; i += 1) {
+            let mid = (lo + hi) >> 1u;
+            let sq = slime_tr_mul24(mid, mid);
+            let s_ge = s_hi > sq.y || (s_hi == sq.y && s_lo >= sq.x);
+            let d_hi = select(
+                sq.y - s_hi - select(0u, 1u, sq.x < s_lo),
+                s_hi - sq.y - select(0u, 1u, s_lo < sq.x),
+                s_ge,
+            );
+            let d_lo = select(sq.x - s_lo, s_lo - sq.x, s_ge);
+            if (d_hi == 0u && (d_lo < mid || (s_ge && d_lo == mid))) {
+                return bitcast<f32>(mid);
+            }
+            if (s_ge) { lo = mid + 1u; } else { hi = mid - 1u; }
+        }
+        return bitcast<f32>(lo);
     }
     let eb_eff = max(eb, 1u);
     if (ea - eb_eff >= 14u) {
@@ -2488,7 +2511,20 @@ fn slime_exact_hypot(x: f32, y: f32) -> f32 {
             }
         }
     }
-    return slime_tr_hypot_bsearch(s, carry, er_out);
+    // Pure-u32 exact fallback (zero f64/u64 software engine pulled into k20_hypot).
+    if (er_out >= 255u) { return slime_tr_f32_from_bits(0x7f800000u); }
+    var lo = 0x800000u;
+    var hi = 0xffffffu;
+    for (var i = 0; i < 25; i += 1) {
+        let mid = (lo + hi) >> 1u;
+        let st = slime_tr_check_hypot_74(s, carry, mid);
+        if (st == 0u) {
+            return bitcast<f32>((er_out << 23u) | (mid & 0x7fffffu));
+        }
+        if (st == 1u) { hi = mid - 1u; } else { lo = mid + 1u; }
+    }
+    if (er_out + 1u >= 255u) { return slime_tr_f32_from_bits(0x7f800000u); }
+    return bitcast<f32>((er_out + 1u) << 23u);
 }
 
 fn slime_f64_sq(x: vec2<u32>) -> vec2<u32> {
