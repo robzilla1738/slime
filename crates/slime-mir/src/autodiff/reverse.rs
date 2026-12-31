@@ -132,6 +132,7 @@ struct SaveCtx<'a> {
     cfg: &'a CfgInfo,
     written_in_block: &'a [BTreeSet<LocalId>],
     written_anywhere: &'a BTreeSet<LocalId>,
+    entry_scalars: &'a BTreeSet<LocalId>,
     indirectly_mutated: &'a BTreeSet<LocalId>,
     always_tape_loops: bool,
 }
@@ -145,7 +146,7 @@ impl<'a> SaveCtx<'a> {
             return false;
         }
         if self.always_tape_loops && self.cfg.in_loop.contains(&bid) {
-            return true;
+            return !self.entry_scalars.contains(&local);
         }
         let bb = &self.work.blocks[bid.index()];
         for s in &bb.stmts[stmt_idx..] {

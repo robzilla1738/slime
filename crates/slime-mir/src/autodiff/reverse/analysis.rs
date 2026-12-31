@@ -243,18 +243,33 @@ pub(super) fn collect_saved_needs(
     let mut written_in_block = vec![BTreeSet::new(); work.blocks.len()];
     let mut written_anywhere = BTreeSet::new();
     for bb in &work.blocks {
+        let defs = &mut written_in_block[bb.id.index()];
         for s in &bb.stmts {
-            record_stmt_defs(s, &mut written_in_block[bb.id.index()]);
-            record_stmt_defs(s, &mut written_anywhere);
+            record_stmt_defs(s, defs);
         }
-        record_term_defs(&bb.terminator, &mut written_in_block[bb.id.index()]);
-        record_term_defs(&bb.terminator, &mut written_anywhere);
+        record_term_defs(&bb.terminator, defs);
+        if bb.id != work.entry_block {
+            written_anywhere.extend(defs.iter().copied());
+        }
     }
+
+    // An entry-only scalar is initialized before any loop. It remains
+    // readable during replay unless a mutable borrow can reach it.
+    let entry = &written_in_block[work.entry_block.index()];
+    let mut entry_scalars = BTreeSet::new();
+    if always_tape_loops && !cfg.in_loop.contains(&work.entry_block) {
+        entry_scalars.extend(entry.difference(&written_anywhere).copied().filter(|id| {
+            matches!(work.locals[id.index()].ty, Type::F32 | Type::F64)
+        }));
+    }
+    written_anywhere.extend(entry.iter().copied());
+
     let sctx = SaveCtx {
         work,
         cfg,
         written_in_block: &written_in_block,
         written_anywhere: &written_anywhere,
+        entry_scalars: &entry_scalars,
         indirectly_mutated: &indirectly_mutated,
         always_tape_loops,
     };
