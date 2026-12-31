@@ -761,7 +761,11 @@ impl LiveUpdater {
                                 .to_owned(),
                         });
                     }
-                    if cutover_spins > 4 {
+                    if cutover_spins > 32 {
+                        // Back off briefly so OS preemption during a swap/rollback cannot exhaust
+                        // max_cutover_spins or starve the updater thread holding the slot lock.
+                        thread::sleep(Duration::from_micros(50));
+                    } else if cutover_spins > 4 {
                         thread::yield_now();
                     }
                 }
