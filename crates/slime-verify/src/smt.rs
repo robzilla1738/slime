@@ -7386,3 +7386,6 @@ mod render_tests;
 
 #[cfg(test)]
 mod batch_tests;
+
+#[cfg(test)]
+mod guarded_store_tests;
