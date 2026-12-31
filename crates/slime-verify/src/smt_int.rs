@@ -2105,3 +2105,6 @@ fn get_field_path(cur: &Sym, target: &AssignTarget) -> Result<Sym, ()> {
         AssignTarget::Index { .. } => Err(()),
     }
 }
+
+#[cfg(test)]
+mod tests;
