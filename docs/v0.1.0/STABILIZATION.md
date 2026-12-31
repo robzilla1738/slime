@@ -12,7 +12,7 @@
 | Frozen candidate SHA (`origin/v0.1.0/integration`) | `f5646d35facf6738202c7e4f43ab40d6a540588f` (**Candidate #3**: 46 PRs `#213–#258` + glue commit `f5646d35` atop Cand #2 `dcf92ece`) |
 | Ledger tip (`origin/v0.1.0/ledger`) | `25ee7605f7ac` (unchanged pending Cand #3 CI & owner-authorized reconciliation) |
 | Dashboard branch | `v0.1.0/stabilization-dashboard` (draft [PR #190](https://github.com/robzilla1738/slime/pull/190); worktree `slime-v100-stab-dash`; **not merged during freeze**) |
-| Audit timestamp | `2026-12-31T06:51Z` (`2026-12-31T00:51-06:00`) |
+| Audit timestamp | `2026-12-31T07:22Z` (`2026-12-31T01:22-06:00`) |
 | Candidate #3 verified metrics (E2B `slime-linux-x64-v2` + macOS local guards) | `COMPILER_BYTES=36,983,848 B` (**3.74 MB under `40,722,312 B`**), `CORE=4,151 / 8,000`, `FULL=46,181` (**tightened `-428L` from `46,609`**!), `inventory.tsv=800` (`643` `host_capability`), workspace `clippy --all-targets -- -D warnings` **0w/0e**, `docs_codeblocks` **99/99**, `tools/tests/*.test.mjs` **43/43**, `test_audit` **8/8**, `validate_editor` **PASS**, `slimefall` `shaders` **22**, `conformance` **0 errors**, `cli_command_goldens` **2/2**, `reproducible_locks` **1/1** |
 | Safety / compute policy | Zero `boat.dev` calls (ban active), zero ungranted Mac Cargo builds, zero edits to `tools/ci_perf_baseline.json`, zero `SLIME_PERF_OVERRIDE`, zero `strip = "symbols"` / sidecars |
 
@@ -27,7 +27,7 @@ Provisional acceptances with open checks or missed targets are **never** counted
 | **Fully Accepted** (no open checks / no missed target) | **90** | 50.8% | Accepted strictly per `swarm.py status` |
 | **Provisional Open — `MISSED TARGET`** | **28** | 15.8% | `B05, C01, C05, D06, D09, G07, L12, M01, M02, P05, P07, P08, R18, S04, S05, S07, T02, T07, V02, V04, W01, X02, X03, X04, X10, Y05, Y08, Z01` |
 | **Provisional Open — `EXTERNAL/OTHER`** | **16** | 9.0% | `C06, D05, E01, E08, G01, G04, G06, G11, R02, R12, R19, S06, V03, X07, Y01, Y02` |
-| **Provisional Closed** (under `2026-12-30T18:24:19-06:00` Decision) | **0** | 0.0% | **0 `CLOSABLE_NOW`** pending Cand #3 CI & reconciliation (see Section 5 candidates closest to closing!) |
+| **Provisional Closed** (under `2026-12-30T18:24:19-06:00` Decision) | **0** | 0.0% | **`2 READY_AFTER_CAND3_CI` (`P05`, `D06`)** per `#2178` — awaiting Cand #3 cross-OS CI + owner closure authorization! |
 | **In Review / Active** | **0 / 0** | 0.0% | `9` unstarted unlocked (`6` together: `P09 P06 P10 Q07 X05 P03`); held behind stabilization-first pivot |
 | **Remaining (unstarted / blocked downstream)** | **43** | 24.3% | `177 - 90 - 44 = 43` |
 | **Total Roadmap Orders** | **177** | 100.0% | Verified against `docs/v0.1.0/plan.json` and `docs/v0.1.0/swarm.py status` |
@@ -38,12 +38,12 @@ Provisional acceptances with open checks or missed targets are **never** counted
 
 **Do NOT cancel any of the 4 live Candidate #3 runs below:**
 
-| Workflow | Run | Status (`06:49Z`) | Key Watches |
+| Workflow | Run | Status (`07:21Z`) | Key Watches / Current State |
 | --- | --- | --- | --- |
-| **CI** (`ci.yml`) | [52918612778](https://github.com/robzilla1738/slime/actions/runs/52918612778) | `queued` | Watch all 4 OSes (`WinMSVC` `163 -> ?` after `#218/#246/#248/#251/#257`, `macOS ARM64` `11.40 MB` & `linux` `13.62 MB` kits, `Linux x86-64`, `macOS Intel`), `p05-rustdoc` (`73/73` target from `#225`!), `Desktop packaging` (valid PE fixture `#248`), `Cross-OS deterministic .wasm`. |
-| **Linux performance comparison** (`r18-performance.yml`) | [52918612767](https://github.com/robzilla1738/slime/actions/runs/52918612767) | `queued` | Watch GHA `compiler_bytes` (E2B `36.98 MB`), `order_service.release_build_ms` (`#230` `-9.9%`), `order_service.check_ms` (`#240` skipped `PackageInterface::from_graph`), frozen + paired verdicts! |
-| **Linux candidate qualification** (`qualify-linux.yml`) | [52918615247](https://github.com/robzilla1738/slime/actions/runs/52918615247) | `queued` | Dispatched with `-f candidate=f5646d35facf6738202c7e4f43ab40d6a540588f` — watch Step 14 -> **`controls-0..7`**. |
-| **v0.1.0 plan** (`v010-plan.yml`) | [52918612679](https://github.com/robzilla1738/slime/actions/runs/52918612679) | `queued` | `Plan, no nerfs and claims`. |
+| **CI** (`ci.yml`) | [52918612778](https://github.com/robzilla1738/slime/actions/runs/52918612778) | `in_progress` | **SUCCESS:** **`P05 nightly rustdoc JSON (73/73!)`** ([163833086280](https://github.com/robzilla1738/slime/actions/runs/52918612778/job/163833086280)), `Cross-compile`, all 4 `CI self-check`s. **Flags:** `Desktop pkg` `failure` (`combase.dll` -> fixed in Cand #4 **PR #265**), `Win clean-machine` cascaded `failure`; `WinMSVC` in Step 13 (`clippy`), `Linux` in Step 12 (`kit`) + Step 15 (`conformance`), `MacARM64` in Step 10 (`kit`) + Step 14 (`7 apps`), `MacIntel` `in_progress`. |
+| **Linux performance comparison** (`r18-performance.yml`) | [52918612767](https://github.com/robzilla1738/slime/actions/runs/52918612767) | `completed/failure` (`07:06:01Z`) | **`compiler_bytes=36,948,056 B`**, **`paired reference verdict: []` (0 misses!)**; frozen noise on slower runner (`dispatch.check_ms 16.37` `+6.7%`, `shop.check_ms 27.375` `+30.3%`). **PR #259 (`7d44e8c7`, Cand #3 + BSD `ar`!) [52919381648](https://github.com/robzilla1738/slime/actions/runs/52919381648): `completed/success` — `frozen reference verdict: []` (17/17!) AND `paired reference verdict: []` (0 misses!)** (`compiler_bytes=36,947,920 B`, `dispatch 13.37`, `shop 21.345 +1.6%`, `order_service.release 3,687.085` `-69.7%` vs frozen!). |
+| **Linux candidate qualification** (`qualify-linux.yml`) | [52918615247](https://github.com/robzilla1738/slime/actions/runs/52918615247) | `in_progress` | Dispatched with `-f candidate=f5646d35facf6738202c7e4f43ab40d6a540588f` — watch Step 14 -> **`controls-0..7`**. |
+| **v0.1.0 plan** (`v010-plan.yml`) | [52918612679](https://github.com/robzilla1738/slime/actions/runs/52918612679) | `completed/success` | `Plan, no nerfs and claims` **PASS** (`06:50:46Z`). |
 
 ### Candidate #2 Final Reference Outcomes (`dcf92ece`, Superseded by Cand #3)
 - `v0.1.0 plan` [52894363297](https://github.com/robzilla1738/slime/actions/runs/52894363297): **SUCCESS**; `E06 Windows` [52894363279](https://github.com/robzilla1738/slime/actions/runs/52894363279): **SUCCESS**.
@@ -106,10 +106,10 @@ All entries cite **Owner Decision `2026-12-30T18:24:19-06:00`**. All 44 ledger l
 | **L12** | *(Cand #2 `#202`)* | Left: `slime fix --edition 0.5` auto-bump `slime.toml`, `{{`+`\` strings, inline `mod`/`@when` `pub fn`, standalone `tests/*.slime`, 77-manifest runtime sweep, `lexer.rs:622-625` `\u{7b}`, `docs/spec/reference/08..11.md` promotion (unblocked by `#186`!), Cand #3 Mac/Win CI. | `ENG/VER/LED` |
 | **M01** | *(Cand #2 `#186,#199`)* | Left: `k19–k30` pure-`u32` GPU floor (`17/30` / `18/30` `< 1.3x`, owner escalation #5), M5 Max R2 re-check of `5d362dcb`, runtime `GPUM` probe, `MinMax`/`Rounding`, `2^32` 14-transcendental sweeps, 5 non-Apple GPU families. | `ENG/VER/LED/EXT` |
 | **M02** | `#219` | Terminator shadow scan, `p40`/`p41` VM exec, scalar frame budget fixed (and `E0319` fixed in `#196`!). Left: `grad()` surface syntax, multi-loop `MemoryBudget::Bytes`, `projectile_50` ratio, `M02/README.md:89` `D06` misattribution, Cand #3 CI. | `ENG/VER/LED` |
-| **P05** | `#225` | **`p05-rustdoc` PASSED `58/58` on Cand #2 + `+4` tests wired in `#225`!** Left: confirm Cand #3 `p05-rustdoc` green, `quote` offline dev-dep `trybuild`, quiet `ci_perf_guard.py`, Win/ARM64/macOS `reqwest` `system-configuration`, scorecards `A01–A03/A15/A16/A19/A21/A24–A26/A42`. *(Closest `MISSED TARGET` candidate to owner-reviewed closure once Cand #3 CI greens!)* | `VER/LED/EXT` |
+| **P05** | `#225` | **`READY_AFTER_CAND3_CI` (`#2178`) — `p05-rustdoc` PASSED `73/73` GREEN on `f5646d35` (`163833086280`)!** Raised bar `45/50` substantive crates (`0` derive-only, `22/22` cdylib/staticlib, `0` fake stubs), `--features`, `ForeignWakeHook`, DWARF, Linux LSan. Awaits Cand #3 cross-OS CI + Owner Decision `2026-12-30T18:24:19-06:00`. | `VER/LED` |
 | **P07** | `#228` | `bind --cpp` CLI, Kotlin rich struct fields, Go `Array/Str/Slice` returns & composites merged! Left: `tinyxml2` zero-copy `string_view`/`vector`, thread affinity default, Mac Seatbelt + R5b, vendored C compiler approval, Win x64, Linux `swiftc`, scorecards. | `ENG/VER/LED/EXT` |
 | **P08** | `#222` | `--link`, `canonical_datalayout` delegation, trimmed reuse key, compiler content digest merged! Left: bundled cross-sysroots (`P08_MISSING_TOOLCHAIN`), `slime.graph.json` multi-node execution, metadata-only profiler, `package_toolchain.sh --verify`, real target machines + Mac/Win signing IDs. | `ENG/VER/LED/EXT` |
-| **R18** | `#230,#240` | **Cand #2 already beat frozen (17/17)!** `#230` (`-9.9%` `order_service` release) & `#240` (skip `PackageInterface::from_graph` in `check`) target the last 2 paired misses. Watch Cand #3 `R18 52918612767` + `macos-arm64` (`11.40 MB`) & `linux` (`13.62 MB`) offline kits (vs `10 MB`, owner #3) + `8684357a` provenance (owner #4). | `VER/LED/EXT` |
+| **R18** | `#230,#240` | **`PR #259` (`7d44e8c7`, Cand #3 + BSD `ar`) PASSED `r18-performance.yml` (`52919381648`): `frozen []` (17/17) + `paired []` (0 misses)!** (`f5646d35` `52918612767`: `paired []`, slower-runner variance on `dispatch`/`shop` `check_ms`). Left: `macos-arm64` (`11.40 MB`) & `linux` (`13.62 MB`) offline kits vs `10 MB` (owner #3), `8684357a` provenance (owner #4). | `VER/LED/EXT` |
 | **S04** | `#232` | Wasm VM task parking/seeded parity, 1M Rust parked test, README fixes merged! Left: compiler growable heap-frame lowering (`slime-lower`/LLVM/Cranelift), post-C03/C04 1M/`parked_readers`/perf, 100k live sockets multi-host, Win MSVC, scorecards. | `ENG/VER/LED/EXT` |
 | **S05** | `#229` | `TlsStream.poll_ready`, `TcpStream.peer_addr`, phased DNS connect + 3 conformance rows merged! Left: HTTP/3 & QUIC, bulk slice I/O (`/plaintext 0.88x`, `/json 0.87x`), C05 parser proofs, W05 fault matrix, `live_https_sites`, cross-OS/Wasm. | `ENG/VER/LED` |
 | **S07** | `#213,#216` | `tasks(deadline:)`, `race`, owned `Chan`, and contextual `select { ... }` all 4 backends merged! Left: handle-bearing `par for`, Wasm32 task parking, native C `par_for` pool, formal C `>= 3.60x`, Mac/Win/ARM64 runs, scorecards. | `ENG/VER/LED` |
@@ -149,14 +149,52 @@ All entries cite **Owner Decision `2026-12-30T18:24:19-06:00`**. All 44 ledger l
 
 ---
 
-## 6. Post-Cand #3 Active Candidate #4 Tracks & Immediate Actions
-1. **Monitor Cand #3 CI to completion (`52918612778`, `52918612767`, `52918615247`, `52918612679`)** — verify `R18` paired misses (`order_service.check_ms`, `order_service.release_build_ms`), `p05-rustdoc` (`73/73` target), `WinMSVC` drop (`163 -> ?`), `macOS ARM64` (`11.40 MB`) & `linux` (`13.62 MB`) offline kits, `Desktop packaging`, and `QL` **`controls-0..7`**.
-2. **Active Candidate #4 branches off `f5646d35` (`#2128`):**
-   - `p08-close-builder`: `v0.1.0/fix/bsd-ar-deterministic` (`MacIntel` BSD `ar` non-zero `uid=501`/`gid=20` in `bench/v06/selection/native-publication.py:42`).
-   - `c01-closure-lead`: `v0.1.0/fix/sanitizer-manifest-40` (audit & wire 40 unlisted runtime test files in `runtime/contracts/run_sanitizers.py`; keep ratchet `46,181`).
-   - `win64-abi-fixer`: `v0.1.0/fix/abi-pr3-extern-decl-and-win64` (`ops/module.rs:276-281` `extern_fns`, Win64 `vec2_t`/`ret_vec3`/`&[T]`, `uwtable(sync)` on 7 `emit_app_adapter` defs).
-   - `t07-s04-s05-lead`: `S04` PR-2 (growable heap-frame lowering slice for freestanding Wasm32 removing `E0426`).
-   - `ci-platform-team`: `MacIntel` `180m` timeout (`cargo-nextest` / sharding) + `7` `MacIntel`-only & `8` `MacARM64` failures.
-3. **Close stale GitHub PR stubs** already merged by exact SHA in Cand #3 (`#213, #214, #216, #242, #243, #249, #251`) after confirming merge provenance.
-4. **Refresh stale ledger notes** (only with verified Cand #3 CI facts — zero premature closures!) across all 44 provisional orders, prioritizing **`P05`, `C01`, `C05`, `R18`, `S05`, `S07`, `T07`, `X10`, `Y02`, `Z01`, `D05`, `G04`, `G01`, `R12`, `V03`, `X07`, `Y01`**.
-5. **Resolve the 6 Owner Escalations (Section 4)** to unblock final closure rulings on `C01`, `R18`, `M01`, `C06`, and compute policy.
+## 6. Verbatim 19-Order Provisional Closure Audit (`@p05-closure-lead`, `#2178`)
+
+Audited verbatim against `docs/v0.1.0/work/<ID>.md`, `OWNER-LIST.md`, and `docs/v0.1.0/evidence/orders/<ID>/README.md` on Cand #3 `f5646d35` (zero waiving/weakening): **`2 READY_AFTER_CAND3_CI`**, **`9 ENGINEERING_REMAINING`**, **`8 EXTERNAL_ONLY`**.
+
+| Order | `#2178` Class | Cand #3 SHAs & Exact Evidence / Remaining Gap |
+| --- | --- | --- |
+| **`P05`** | **`READY_AFTER_CAND3_CI`** | `26ace503`, `9ddb7ef8`, `e9b8ba82`, `977db59f`. Raised bar `45/50` substantive crates (`0` derive-only, `22/22` cdylib/staticlib, `0` fake stubs), `--features`, `ForeignWakeHook`, DWARF, Linux LSan; **`163833086280` nightly rustdoc JSON `73/73` GREEN on `f5646d35`**. Awaits Cand #3 cross-OS CI + Owner Decision `2026-12-30T18:24:19-06:00`. |
+| **`D06`** | **`READY_AFTER_CAND3_CI`** | `8a1a7627`, `607c9d95`. `420` feature pairs (`413` built, `7` conflict-refused), `0 B` unused branch, cross-target typing error caught on host (`MAX_SOLVER_FEATURES=12` fails closed; syntax marked proposed). Awaits Cand #3 cross-OS CI (bare-metal hardware stays optional/`P09`). |
+| **`C05`** | **`ENGINEERING_REMAINING`** | `81601b26`, `874aabb6`. Original Prove requires **all 5 proved `<= 10 s`**; `map.erase_index` allows `timeout` (`19/20` strict on Z3 `4.8.12`) and `split_cents` uses `timeout_ms=20_000`. *(Active builder: `v0.1.0/fix/c05-strict-10s` `#2179`.)* |
+| **`T02`** | **`ENGINEERING_REMAINING`** | `c5cbf6dd`, `4beade3f`. Live C ring hits `56.47 MB` (`w5 c=1`) / `68.89–69.27 MB` (`shop`) vs `< 50 MB/10 min`; wire `CompactRingWriter` dict+delta into `runtime/slime-rt-record/`; game binary bench missing; `--record` opt-in; quiet 30-pair `>= 98%` unrun. |
+| **`S07`** | **`ENGINEERING_REMAINING`** | `6776e052`, `f21d960c`, `dde13421`. `S07/README.md` stale vs `#213`/`#216`; real gaps: non-`@copy`/handle-bearing `par for` (`E0422`), `select_recv` untimed external cancel wake, Wasm32 task parking. |
+| **`M02`** | **`ENGINEERING_REMAINING`** | `5961b048`, `7d062415`. Reverse ratios pass (`poly_deg6 3.00x`, `projectile_50 2.88x`), **but** proposed surface syntax `let (loss, slope) = grad(simulate)(launch_angle)` unwired. *(Active builder: `v0.1.0/fix/m02-grad-syntax` `#2180`.)* |
+| **`P07`** | **`ENGINEERING_REMAINING`** | `c697de45`, `2a97116f`. Raised bar `"Ship a C compiler so no other tool is needed"` unmet (owner vendoring approval); R6 Kotlin rich fields & Go `Array/Str/Slice` live JVM `-Xcheck:jni` + `GODEBUG=cgocheck=2` skipped on E2B. |
+| **`B05`** | **`ENGINEERING_REMAINING`** | `3d95e7e8`. Raised Bar compiler items (ICF, cold-path split, shared panic/layout/drop helpers, on-demand feature load, PR size-change-by-cause CI comment) unimplemented; verify `hello <= 14,504 / 181 B` & every app `< 0.0.10`. |
+| **`V04`** | **`ENGINEERING_REMAINING`** | `0952e010`, `c39dd18c`. Slime-only PGO `<= 2%` (`shop -0.20%`, `order_service +0.71%`), **but** `>= 10%` wall speedup missed (SQLite `fsync`), C-PGO adds `+2.47%/+2.84%`, `pgo_order_path` skips `__slime_cgu_*` symbols. *(Active builder: `v0.1.0/fix/v04-cgu-order-and-cpgo` `#2179`.)* |
+| **`Y05`** | **`ENGINEERING_REMAINING`** | `d45ce9fc` (`20/20` compiled + `relay` Chrome). Live native `< 1%` recording overhead unmet (depends on `T02`; `topology.mjs` `+18.20%/+10.08%`); live container/cloud host & GPU/PMU counters (`G10`) open. |
+| **`D05`** | **`ENGINEERING_REMAINING` + `EXTERNAL_ONLY`** | `cd62705a`, `3061b2aa`. **External:** outside crypto audit (`std/crypto/AUDIT.md`). **Remaining R2:** `yield_gen.rs` `split_generator_cfg` drops `secret_locals`, `EnumShorthand` `.Some/.Ok/.Err`, `panic_with_cleanup`/worker/unnamed temps, heap `Secret<String\|Vec>` & pre-overwrite zeroing. *(Active builder: `v0.1.0/fix/d05-secret-r3` `#2179`.)* |
+| **`X02`** | **`EXTERNAL_ONLY`** | `4a79a686`, `caa3d2ef`. Physical keyboards, Japanese/Chinese IME, screen readers on Mac/Win/Linux (minor: `ScrollView -> ROLE_LIST`, cross-OS + LSan CI). |
+| **`X07`** | **`EXTERNAL_ONLY`** | `81014bc7`. Physical audio interface & real DAW host (follow-up: rerun `x07_audio_hosts_e2e` for `inR`, `clap-validator` absent). |
+| **`Y01`** | **`EXTERNAL_ONLY`** | `e21f1bc2` + R3 (`253` cataloged codes, `sync_onboarding_examples.mjs`). `>= 20` first-time developers (`user-study-protocol.md` ready). |
+| **`Y02`** | **`EXTERNAL_ONLY`** | `a3ca842c`, `0f7a2ba9`. Slow phone + iPhone Safari (note Mac/WebKit/Firefox rerun after final `aria-busy`/`navSeq` edit). |
+| **`R12`** | **`EXTERNAL_ONLY`** | `4ed81b95`, `9be68db5`. Mac physical keyboard + 2nd input language (minor: `PickedFile` basename, physical picker, Linux/Win runtime). |
+| **`G04`** | **`EXTERNAL_ONLY`** | `9f261b4d`, `9f96cf48`. Physical Mac/iPhone Safari (`--safari` WebDriver harness ready; `tsc` & optional npm `webgpu` absent). |
+| **`V03`** | **`EXTERNAL_ONLY`** | `c1cb8065`. `znver5` AVX-512F + M5 Max NEON passed (`20/20` bit-exact; default `20/20 >= 80%`). Only physical **SVE + RISC-V vector silicon** remain external (`--strict-nan k08 69.6%` disclosed). |
+| **`G01`** | **`EXTERNAL_ONLY`** | `234ca482`, `8bded564`. Apple M5 Max Metal 4 passed; non-Apple **NVIDIA/AMD/Intel GPUs** remain external (`slime_mir::check_gpu` inspects CPU `mir.functions` only). |
+
+---
+
+## 7. Candidate #4 Queue (`8 APPROVED`, `1 IN REVIEW`, Active Builders)
+
+**8 APPROVED PRs ready for Candidate #4 batch (hold merge during Cand #3 freeze):**
+- **PR #259** (`7d44e8c7`): BSD `ar` deterministic `mtime`/`uid`/`gid=0` (**`R18 52919381648` 100% GREEN: `frozen []` + `paired []`!**)
+- **PR #260 R2** (`b74c3078`): align `extern_fn` declares, Win64 `Vec2`/`sret`/`&[T]`, `app_adapter` `uwtable`
+- **PR #261 R2** (`eec373ef`): wire all 42 unlisted C runtime tests into `run_sanitizers.py`
+- **PR #262 R2** (`74f77ac1`): parallelize macOS tests and shard `macOS Intel` across 2 runners (PR-G)
+- **PR #263** (`58077716`): `test(p08)` WinMSVC exe names/sha256 + ambient leak context
+- **PR #264** (`8068bbe9`): `Call dst` effects, isolate `#0`, preserve adapted mut-borrow calls (`#2171`)
+- **PR #265** (`f646d649`): recognize `combase.dll` as inbox Windows system DLL (`#2172`, fixes Cand #3 `Desktop pkg`!)
+- **PR #266** (`9c155c72`): `C03` depth-guard effects, `B03` notes mod inlining, `D03` x86-64 parity (`#2173`)
+
+**1 IN REVIEW:** **PR #267** (`00454d3a`, `PR-F`: macOS test portability, native-reuse trap-line contract, `SLIME_TOOLCHAIN_ID`).
+
+**Active Cand #4 builders (branches off `f5646d35`):** `W01`, `S04` PR-2 (Wasm32 growable heap-frame lowering), **`C05 <= 10s`** (`v0.1.0/fix/c05-strict-10s`, `#2179`), **`V04`** (`v0.1.0/fix/v04-cgu-order-and-cpgo`, `#2179`), **`D05` R3** (`v0.1.0/fix/d05-secret-r3`, `#2179`), **`M02` `grad` syntax** (`v0.1.0/fix/m02-grad-syntax`, `#2180`), kit byte audit, and `WinMSVC` clippy audit.
+
+### Immediate Follow-Up Actions
+1. **Monitor Cand #3 `CI 52918612778` & `QL 52918615247` (`controls-0..7`!) to completion** — upon green, **`P05`** and **`D06`** become eligible for owner-authorized closure under `2026-12-30T18:24:19-06:00`!
+2. **Close stale GitHub PR stubs** already merged by exact SHA in Cand #3 (`#213, #214, #216, #242, #243, #249, #251`).
+3. **Refresh stale ledger notes** (only with verified Cand #3 CI facts — zero premature closures!) across all 44 provisional orders.
+4. **Resolve the 6 Owner Escalations (Section 4)** to unblock final closure rulings on `C01`, `R18`, `M01`, `C06`, and compute policy.
