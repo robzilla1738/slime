@@ -232,7 +232,7 @@ mod tests {
         let plan =
             r#" "C:\\Program Files\\LLVM\\bin\\wasm-ld.exe" "-m" "wasm32" "-o" "check.wasm""#;
         assert_eq!(
-            planned_linker(plan).unwrap(),
+            planned_linker(plan).expect("decode Windows Clang linker plan"),
             r"C:\Program Files\LLVM\bin\wasm-ld.exe"
         );
     }
@@ -240,7 +240,10 @@ mod tests {
     #[test]
     fn clang_plan_requires_one_unambiguous_wasm_link() {
         let plan = r#" "/llvm/bin/wasm-ld-23" "-m" "wasm32" "-o" "check.wasm""#;
-        assert_eq!(planned_linker(plan).unwrap(), "/llvm/bin/wasm-ld-23");
+        assert_eq!(
+            planned_linker(plan).expect("read versioned Unix linker"),
+            "/llvm/bin/wasm-ld-23"
+        );
         assert!(planned_linker(&format!("{plan}\n{plan}")).is_err());
         assert!(planned_linker(&plan.replace("wasm32", "wasm64")).is_err());
         assert!(planned_linker(&plan.replace("/llvm", r"/a\b")).is_err());
