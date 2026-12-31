@@ -1,0 +1,5 @@
+//! Version 1 public API.
+
+pub fn score_v1(x: i32) -> i32 {
+    x * 2 + 1
+}

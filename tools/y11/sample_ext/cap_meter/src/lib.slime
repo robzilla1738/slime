@@ -1,0 +1,44 @@
+//! Ordinary library capability (`QuotaMeter`) requiring zero compiler special cases.
+
+@copy
+pub struct QuotaMeter {
+    pub limit: u64,
+    pub used: u64,
+}
+
+impl QuotaMeter {
+    @no_alloc
+    pub fn new(limit: u64) -> QuotaMeter {
+        QuotaMeter { limit: limit, used: 0u64 }
+    }
+
+    @no_alloc
+    pub fn remaining(self) -> u64 {
+        if self.used >= self.limit { 0u64 } else { self.limit - self.used }
+    }
+
+    @no_alloc
+    pub fn consume(self, units: u64) -> Result<QuotaMeter, u32> {
+        if units > self.remaining() {
+            return Err(1u32)
+        }
+        Ok(QuotaMeter { limit: self.limit, used: self.used + units })
+    }
+
+    @no_alloc
+    pub fn reset(self) -> QuotaMeter {
+        QuotaMeter { limit: self.limit, used: 0u64 }
+    }
+}
+
+test "quota meter enforces bounds and resets cleanly" {
+    let m0 = QuotaMeter.new(100u64)
+    let m1 = m0.consume(60u64).unwrap()
+    assert m1.remaining() == 40u64
+    assert m1.consume(41u64).is_err()
+    let m2 = m1.consume(40u64).unwrap()
+    assert m2.remaining() == 0u64
+    assert m2.consume(1u64).is_err()
+    let m3 = m2.reset()
+    assert m3.remaining() == 100u64
+}
