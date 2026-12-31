@@ -4,7 +4,7 @@
 //! exact byte sizing from [`crate::layout::type_size_align`] so [`MemoryBudget::Bytes`]
 //! drives real code generation rather than post-hoc estimates.
 
-use crate::ir::Module;
+use crate::ir::{Function, Module};
 use crate::layout::type_size_align;
 use crate::span::Span;
 use crate::types::{LayoutRule, Type};
@@ -113,15 +113,51 @@ pub fn struct_abi_bytes(module: &Module, field_tys: &[Type]) -> usize {
     offset as usize
 }
 
-/// Estimates ABI storage bytes for `ty` in tape/checkpoint buffers.
-pub fn storage_bytes(module: &Module, ty: &Type) -> usize {
+fn abi_size(module: &Module, ty: &Type) -> Option<usize> {
     let rule = match module.target.as_deref() {
         Some("web") | Some("wasm32") => LayoutRule::Wasm32Abi,
         _ => LayoutRule::Abi,
     };
-    type_size_align(module, ty, rule)
-        .map(|(sz, _)| sz as usize)
-        .unwrap_or(8)
+    type_size_align(module, ty, rule).map(|(sz, _)| sz as usize)
+}
+
+/// Estimates ABI storage bytes for `ty` in tape/checkpoint buffers.
+pub fn storage_bytes(module: &Module, ty: &Type) -> usize {
+    abi_size(module, ty).unwrap_or(8)
+}
+
+/// Fixed storage must be charged at its target ABI size, never an estimate.
+pub(super) fn tape_bytes<'a>(
+    module: &Module,
+    orig: &Function,
+    types: impl IntoIterator<Item = &'a Type>,
+) -> Result<usize, AutodiffError> {
+    types.into_iter().try_fold(0usize, |total, ty| {
+        let size = abi_size(module, ty).ok_or_else(|| {
+            AutodiffError::new("E_AD_BUDGET_EXCEEDED", "cannot size reverse tape at target ABI", &orig.name, orig.span)
+        })?;
+        total.checked_add(size).ok_or_else(|| {
+            AutodiffError::new("E_AD_BUDGET_EXCEEDED", "reverse tape size overflows usize", &orig.name, orig.span)
+        })
+    })
+}
+
+impl MemoryBudget {
+    /// Charge values retained for reverse execution before distributing
+    /// the rest of the budget among checkpoint and replay buffers.
+    pub(super) fn reserve(self, bytes: usize, func: &str, span: Span) -> Result<Self, AutodiffError> {
+        let Self::Bytes(limit) = self else {
+            return Ok(Self::Unlimited);
+        };
+        limit.checked_sub(bytes).map(Self::Bytes).ok_or_else(|| {
+            AutodiffError::new(
+                "E_AD_BUDGET_EXCEEDED",
+                format!("fixed reverse tape ({bytes} B) exceeds budget {limit} B"),
+                func,
+                span,
+            )
+        })
+    }
 }
 
 /// Plans loop tape/checkpoint allocation respecting `budget`.
@@ -138,6 +174,7 @@ pub fn plan_loop_budget(
     span: Span,
 ) -> Result<CheckpointPlan, AutodiffError> {
     if !has_loops {
+        budget.reserve(frame_bytes, func_name, span)?;
         return Ok(CheckpointPlan {
             budget,
             frame_bytes,
@@ -301,7 +338,11 @@ pub fn plan_multi_loop_budget(
             func_name,
             span,
         )?;
-        p.peak_bytes = p.peak_bytes.saturating_add(es);
+        // The nested planner sees only buffer capacity. Return the full
+        // per-loop allocation, including the entry snapshot in both fields.
+        p.budget = MemoryBudget::Bytes(alloc_i);
+        p.peak_bytes = p.peak_bytes.checked_add(es)
+            .ok_or_else(|| min_err("loop entry snapshot overflows usize".to_owned()))?;
         plans.push(p);
     }
     Ok(plans)

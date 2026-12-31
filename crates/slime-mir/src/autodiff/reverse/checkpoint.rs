@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ir::{AggregateKind, BinOp, ConstValue, Function, Module, Operand, Place, Rvalue, Terminator, UnOp};
 use crate::types::{BlockId, LocalId, Type};
 
-use super::super::budget::{storage_bytes, CheckpointPlan, LoopStrategy};
+use super::super::budget::{plan_loop_budget, tape_bytes};
 use super::super::cfg::{loop_entry_live_locals, CfgInfo};
 use super::super::derivatives::EmitCtx;
 use super::super::effects::DiffPlan;
@@ -17,7 +17,6 @@ use super::emit::{
     emit_loop_body_forward, emit_pack_return, emit_rev_block_body, emit_reverse_iter_frame,
     emit_zero_struct, topo_sort_subset,
 };
-use super::general::build_general_reverse;
 use super::{add_frame_struct, build_return_type, setup_reverse_params_and_adjoints, RevSetup};
 
 /// Emits bounded-memory reverse-mode AD using fixed-size stack checkpoint + window arrays
@@ -34,15 +33,10 @@ pub(super) fn build_checkpointed_reverse(
     gen_name: &str,
     options: &AutodiffOptions,
     plan: &DiffPlan,
-    cp: &CheckpointPlan,
     tmap: &mut TangentMap,
 ) -> Result<AutodiffReport, AutodiffError> {
     let span = orig.span;
     let lp = &cfg.loops[0];
-    let LoopStrategy::CheckpointRecompute { checkpoint_slots, window_iters } = cp.strategy else {
-        return build_general_reverse(module, orig, work, ret_local, exit_bb, cfg, active_locals, gen_name, options, plan, tmap);
-    };
-
     // Order `lp.body` blocks topologically ignoring back-edge to `lp.header`.
     let topo_body = topo_sort_subset(work, &lp.body, lp.header);
     // `post_blocks`: reachable from `lp.body` (outside `lp.body`).
@@ -157,18 +151,34 @@ pub(super) fn build_checkpointed_reverse(
         }
     }
 
-    // Fixed-size stack arrays for checkpoints & replay window + scalar `iter_frame`/`exit_frame` (ZERO heap allocation!).
-    let cp_arr_ty = Type::Array(Box::new(Type::Struct(cp_sid)), checkpoint_slots as u32);
-    let win_arr_ty = Type::Array(Box::new(Type::Struct(iter_sid)), window_iters as u32);
+    // Dedicated return snapshot so checkpoint replay can never clobber `ret_local`!
+    let saved_ret = out.add_local("__ad_ret_sv", work.ret_ty.clone(), true, span);
+    let retained = scalar_saved.values().chain(pred_local.values()).chain([&saved_ret]);
+    let fixed = tape_bytes(module, orig, retained.map(|id| &out.locals[id.index()].ty))?;
+    let remaining = options.memory_budget.reserve(fixed, &orig.name, span)?;
     let iter_fr_ty = Type::Struct(iter_sid);
-    let actual_peak_bytes = storage_bytes(module, &cp_arr_ty)
-        .saturating_add(storage_bytes(module, &win_arr_ty))
-        .saturating_add(storage_bytes(module, &iter_fr_ty).saturating_mul(2));
+    let cp_ty = Type::Struct(cp_sid);
+    let cp = plan_loop_budget(
+        remaining,
+        tape_bytes(module, orig, [&iter_fr_ty])?,
+        tape_bytes(module, orig, [&cp_ty])?,
+        true,
+        &orig.name,
+        span,
+    )?;
+    let checkpoint_slots = cp.checkpoint_slots;
+    let window_iters = cp.window_iters;
+    let cp_arr_ty = Type::Array(Box::new(cp_ty), checkpoint_slots as u32);
+    let win_arr_ty = Type::Array(Box::new(iter_fr_ty.clone()), window_iters as u32);
+    let buffers = tape_bytes(module, orig, [&cp_arr_ty, &win_arr_ty, &iter_fr_ty, &iter_fr_ty])?;
+    let actual_peak_bytes = fixed.checked_add(buffers).ok_or_else(|| {
+        AutodiffError::new("E_AD_BUDGET_EXCEEDED", "checkpoint and tape size overflows usize", &orig.name, span)
+    })?;
     if let MemoryBudget::Bytes(limit) = options.memory_budget {
         if actual_peak_bytes > limit {
             return Err(AutodiffError::new(
                 "E_AD_BUDGET_EXCEEDED",
-                format!("actual ABI checkpoint + window + scalar frames ({actual_peak_bytes} B) exceed budget {limit} B"),
+                format!("actual ABI checkpoint + window + fixed tape ({actual_peak_bytes} B) exceed budget {limit} B"),
                 &orig.name,
                 orig.span,
             ));
@@ -176,8 +186,6 @@ pub(super) fn build_checkpointed_reverse(
     }
     let cp_buf = out.add_local("__ad_cp_buf", cp_arr_ty.clone(), true, span);
     let win_buf = out.add_local("__ad_win_buf", win_arr_ty.clone(), true, span);
-    // Dedicated return snapshot so checkpoint replay can never clobber `ret_local`!
-    let saved_ret = out.add_local("__ad_ret_sv", work.ret_ty.clone(), true, span);
     let cp_len = out.add_local("__ad_cp_len", Type::U32, true, span);
     let cp_stride = out.add_local("__ad_cp_stride", Type::U32, true, span);
     let cur_iter = out.add_local("__ad_iter", Type::U32, true, span);

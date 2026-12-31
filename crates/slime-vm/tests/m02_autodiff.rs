@@ -1756,7 +1756,11 @@ fn memory_budget_checkpointing_matches_unlimited_exactly() {
             assert_eq!(bounded.stats.checkpointed_loops, 1);
             assert!(bounded.stats.tape_is_stack_only);
             let f = &bm.functions[bounded.func_id.index()];
-            let actual_locals_bytes: usize = ["__ad_cp_buf", "__ad_win_buf", "__ad_cur_fr", "__ad_exit_fr"]
+            // Replay must also preserve the forward return value while the
+            // checkpointed loop executes again. Charge that snapshot too.
+            let actual_locals_bytes: usize = [
+                "__ad_cp_buf", "__ad_win_buf", "__ad_cur_fr", "__ad_exit_fr", "__ad_ret_sv",
+            ]
                 .into_iter()
                 .map(|nm| {
                     let l = f.locals.iter().find(|l| l.name == nm).expect(nm);
@@ -1767,7 +1771,7 @@ fn memory_budget_checkpointing_matches_unlimited_exactly() {
                 .sum();
             assert_eq!(
                 bounded.stats.estimated_tape_bytes, actual_locals_bytes,
-                "steps={steps} budget={budget}: estimated_tape_bytes must include cp_buf + win_buf + iter_frame + exit_frame"
+                "steps={steps} budget={budget}: estimated_tape_bytes must include cp_buf + win_buf + iter_frame + exit_frame + saved return"
             );
             assert!(
                 actual_locals_bytes <= budget,
