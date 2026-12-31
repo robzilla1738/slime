@@ -87,6 +87,8 @@ impl<'a> FnEmitter<'a> {
             outline_ctx: None,
             fault_inject: false,
             record_files: None,
+            pgo_gen: None,
+            pgo_use: None,
         }
     }
 

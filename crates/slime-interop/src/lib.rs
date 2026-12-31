@@ -26,6 +26,7 @@ pub mod go_emit;
 pub mod kotlin_emit;
 mod macho_size;
 pub mod pkg_emit;
+pub mod plugin_host;
 pub mod python_emit;
 pub mod rust_bind;
 pub mod rust_emit;

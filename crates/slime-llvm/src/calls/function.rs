@@ -17,7 +17,9 @@ pub(crate) fn emit_function(
     m: &Module,
     f: &Function,
     options: &CodegenOptions,
-    tbaa: &crate::tbaa::Tbaa,
+    tbaa: &mut crate::tbaa::Tbaa,
+    fn_facts: Option<&crate::facts::proved::FnFacts>,
+    attr_group: usize,
     slice_checks: &mut std::collections::BTreeSet<(u32, u32)>,
     pending_retain_fns: &mut Vec<String>,
     sroa_enum_rets: &std::collections::HashMap<slime_mir::FuncId, (slime_mir::EnumId, u32)>,
@@ -36,6 +38,8 @@ pub(crate) fn emit_function(
     depth_plan: &slime_mir::CallDepthPlan,
     frame_bytes: u64,
     track_stack: bool,
+    pgo_gen: Option<&profile::instrument::PgoGenPlan>,
+    pgo_use: Option<&profile::apply::PgoApply>,
 ) -> Result<(), CodegenError> {
     let ret_lty = llvm_type(m, &f.ret_ty);
     let ret_hdr = match sroa_enum_rets.get(&f.id) {
@@ -43,7 +47,7 @@ pub(crate) fn emit_function(
         None if ret_lty == "{}" => "void",
         None => &ret_lty,
     };
-    let mut params = abi::signature(m, f, options);
+    let mut params = abi::signature_with_facts(m, f, options, fn_facts);
 
     if let Some(eid) = f.extern_c {
         let ext = &m.extern_fns[eid.index()];
@@ -108,23 +112,36 @@ pub(crate) fn emit_function(
         Some(info) => info.begin_function(f)?,
         None => String::new(),
     };
-    let inline_attr = if force_inline {
-        " alwaysinline"
-    } else if f.name.starts_with("__slime.float_fmt.") {
-        // One shared formatter body; keep it out of caller loops and call sites.
-        " noinline"
-    } else if !is_exported
+    let default_small = !is_exported
         && debug.is_none()
         && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3)
-        && is_small_inline_hint(f)
-    {
-        " inlinehint"
+        && is_small_inline_hint(f);
+    let (inline_attr, section_attr, prof_attr) = if force_inline {
+        (" alwaysinline", "", String::new())
+    } else if f.name.starts_with("__slime.float_fmt.") {
+        // One shared formatter body; keep it out of caller loops and call sites.
+        (" noinline", "", String::new())
+    } else if let Some(pgo) = pgo_use {
+        let ia = pgo.inline_attr(f, is_exported, debug.is_some(), default_small);
+        let sa = if options.target == Target::Native && worker.is_none() {
+            pgo.section_attr(&f.name, &options.native_triple)
+        } else {
+            ""
+        };
+        let pa = if worker.is_none() {
+            pgo.entry_prof_attr(&f.name)
+        } else {
+            String::new()
+        };
+        (ia, sa, pa)
+    } else if default_small {
+        (" inlinehint", "", String::new())
     } else {
-        ""
+        ("", "", String::new())
     };
     let _ = writeln!(
         out,
-        "define {}{} @{}({}) nounwind{inline_attr} #0{annotation} {{",
+        "define {}{} @{}({}) nounwind{inline_attr} #{attr_group}{section_attr}{annotation}{prof_attr} {{",
         linkage,
         ret_hdr,
         name,
@@ -147,6 +164,13 @@ pub(crate) fn emit_function(
         None
     };
     let f = elided.as_ref().unwrap_or(f);
+    // Register per-parameter `!alias.scope` / `!noalias` metadata nodes on `tbaa`
+    // before borrowing `tbaa` immutably inside `FnEmitter`.
+    if let Some(ff) = fn_facts {
+        ff.install_alias_scopes(tbaa, debug.as_deref_mut());
+    } else {
+        tbaa.clear_active_alias_scopes();
+    }
     let cleanup = worker.map(|w| w.cleanup(m, f));
     let mut em = FnEmitter::new(
         m,
@@ -165,7 +189,13 @@ pub(crate) fn emit_function(
     em.worker = cleanup.as_ref();
     em.fault_inject = fault_inject;
     em.record_files = record_files;
-    let loop_plans = if worker.is_none() && debug.is_none() && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3) {
+    em.pgo_gen = if worker.is_none() { pgo_gen } else { None };
+    em.pgo_use = if worker.is_none() { pgo_use } else { None };
+    let loop_plans = if worker.is_none()
+        && debug.is_none()
+        && em.pgo_gen.is_none()
+        && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3)
+    {
         em.slice_dom.loop_plans.clone()
     } else {
         Vec::new()
@@ -175,9 +205,11 @@ pub(crate) fn emit_function(
         em.cloned_loop_blocks.extend(plan.blocks.iter().copied());
     }
     for l in &f.locals {
-        let lty = shaped_storage_type(m, &l.ty, em.view_shapes[l.id.index()].as_ref());
+        let shape = em.view_shapes[l.id.index()].as_ref();
+        let lty = shaped_storage_type(m, &l.ty, shape);
         if lty != "{}" {
-            let _ = writeln!(em.out, "  %l{} = alloca {}", l.id.0, lty);
+            let (_, al) = shaped_storage_layout(m, &l.ty, options.target, shape);
+            let _ = writeln!(em.out, "  %l{} = alloca {}, align {}", l.id.0, lty, al.max(1));
         }
     }
     if let Some(info) = &mut debug { info.declare_locals(f, &mut em.out); }
@@ -255,6 +287,10 @@ pub(crate) fn emit_function(
         em.saved_depth = saved;
         em.tracked_stack_bytes = tracked;
     }
+    if let Some(pg) = em.pgo_gen {
+        let param_tys: Vec<Type> = f.param_locals().iter().map(|l| l.ty.clone()).collect();
+        pg.emit_fn_entry(&mut em.out, f.id.0, &param_tys);
+    }
     let _ = writeln!(em.out, "  br label %bb{}", f.entry_block.0);
 
     let mut outlined_plans = Vec::with_capacity(loop_plans.len());
@@ -272,6 +308,9 @@ pub(crate) fn emit_function(
         }
         em.cur_block = Some(block.id.0);
         let _ = writeln!(em.out, "bb{}:", block.id.0);
+        if let Some(pg) = em.pgo_gen {
+            pg.emit_block_entry(&mut em.out, f.id.0, block.id.0);
+        }
         for (si, stmt) in block.stmts.iter().enumerate() {
             em.cur_stmt = si;
             em.cur_span = stmt.span();
@@ -348,8 +387,11 @@ pub(crate) fn emit_function(
 
     out.push_str(&em.scratch);
     out.push_str(&em.out);
+    let literals = std::mem::take(&mut em.literals);
+    drop(em);
+    tbaa.clear_active_alias_scopes();
     let _ = writeln!(out, "}}");
-    for (bytes, id) in em.literals {
+    for (bytes, id) in literals {
         let n = bytes.len().max(1);
         let (ty, align) = if options.target == Target::Native { ("i8", 1) } else { ("i32", 4) };
         let suffix = if worker.is_some() { ".worker" } else { "" };

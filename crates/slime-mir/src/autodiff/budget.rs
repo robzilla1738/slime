@@ -1,0 +1,203 @@
+//! Memory-budgeted checkpointing vs recomputation planner for reverse-mode AD.
+//!
+//! Uses Griewank-Walther binomial checkpoint spacing (`revolve_split`) and
+//! exact byte sizing from [`crate::layout::type_size_align`] so [`MemoryBudget::Bytes`]
+//! drives real code generation rather than post-hoc estimates.
+
+use crate::ir::Module;
+use crate::layout::type_size_align;
+use crate::span::Span;
+use crate::types::{LayoutRule, Type};
+
+use super::{AutodiffError, MemoryBudget};
+
+/// How a natural loop stores or replays intermediate state during reverse mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopStrategy {
+    /// Growable typed tape storing every iteration's frame (`MemoryBudget::Unlimited`).
+    FullTape,
+    /// Fixed-size typed tape/window array holding up to `window_iters` iterations in stack memory.
+    BoundedWindow { window_iters: usize },
+    /// Online checkpoint compaction with `checkpoint_slots` snapshots and a `window_iters` replay window.
+    CheckpointRecompute {
+        checkpoint_slots: usize,
+        window_iters: usize,
+    },
+}
+
+/// Concrete tape and checkpoint allocation plan under a caller-specified [`MemoryBudget`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointPlan {
+    pub budget: MemoryBudget,
+    /// Byte size of one saved iteration frame (0 if loop saves no primal values).
+    pub frame_bytes: usize,
+    /// Byte size of one loop-entry checkpoint snapshot.
+    pub checkpoint_state_bytes: usize,
+    /// Selected loop execution strategy.
+    pub strategy: LoopStrategy,
+    /// Guaranteed peak bytes used by checkpoints + tape window arrays (for bounded modes).
+    pub peak_bytes: usize,
+    /// Number of checkpoints chosen for optimal binomial scheduling.
+    pub checkpoint_slots: usize,
+    /// Replay window capacity in iterations.
+    pub window_iters: usize,
+}
+
+/// Computes `min(C(n, k), u32::MAX)` without overflow.
+pub fn binomial_saturating(n: u32, k: u32) -> u32 {
+    if k > n {
+        return 0;
+    }
+    let k = k.min(n - k);
+    let mut acc: u64 = 1;
+    for i in 0..k {
+        acc = acc.saturating_mul((n - i) as u64) / ((i + 1) as u64);
+        if acc >= u32::MAX as u64 {
+            return u32::MAX;
+        }
+    }
+    acc as u32
+}
+
+/// Optimal Griewank-Walther (`Revolve`) split offset for `steps` iterations with `slots` checkpoints.
+/// Returns a relative offset in `1..steps` (or `0` when `steps <= 1` or `slots == 0`).
+pub fn revolve_split(steps: u32, slots: u32) -> u32 {
+    if steps <= 1 || slots == 0 {
+        return 0;
+    }
+    if slots == 1 {
+        return steps / 2;
+    }
+    let mut reps: u32 = 1;
+    while binomial_saturating(slots + reps, reps) < steps {
+        reps = reps.saturating_add(1);
+        if reps > 64 {
+            return steps / 2;
+        }
+    }
+    let b1 = binomial_saturating(slots + reps - 1, reps - 1);
+    let b2 = binomial_saturating(slots + reps - 2, reps - 1);
+    let b3 = binomial_saturating(slots + reps - 1, reps);
+    let half = if steps <= b1.saturating_add(b2) {
+        b1
+    } else if steps > b3.saturating_add(b2) {
+        steps.saturating_sub(b3)
+    } else {
+        b3.saturating_sub(binomial_saturating(slots + reps - 2, reps))
+    };
+    half.clamp(1, steps - 1)
+}
+
+/// Computes the exact ABI byte size of a struct with fields `field_tys` (including alignment padding).
+pub fn struct_abi_bytes(module: &Module, field_tys: &[Type]) -> usize {
+    let rule = match module.target.as_deref() {
+        Some("web") | Some("wasm32") => LayoutRule::Wasm32Abi,
+        _ => LayoutRule::Abi,
+    };
+    let mut offset = 0u64;
+    let mut max_align = 1u64;
+    for ty in field_tys {
+        let (sz, al) = type_size_align(module, ty, rule).unwrap_or((8, 8));
+        let align = u64::from(al.max(1));
+        max_align = max_align.max(align);
+        let rem = offset % align;
+        if rem != 0 {
+            offset = offset.saturating_add(align - rem);
+        }
+        offset = offset.saturating_add(u64::from(sz));
+    }
+    let rem = offset % max_align;
+    if rem != 0 {
+        offset = offset.saturating_add(max_align - rem);
+    }
+    offset as usize
+}
+
+/// Estimates ABI storage bytes for `ty` in tape/checkpoint buffers.
+pub fn storage_bytes(module: &Module, ty: &Type) -> usize {
+    let rule = match module.target.as_deref() {
+        Some("web") | Some("wasm32") => LayoutRule::Wasm32Abi,
+        _ => LayoutRule::Abi,
+    };
+    type_size_align(module, ty, rule)
+        .map(|(sz, _)| sz as usize)
+        .unwrap_or(8)
+}
+
+/// Plans loop tape/checkpoint allocation respecting `budget`.
+///
+/// Under [`MemoryBudget::Bytes`], guarantees `peak_bytes <= budget` whenever feasible,
+/// returning `E_AD_BUDGET_EXCEEDED` if even 1 checkpoint snapshot + 1 iteration frame cannot fit.
+pub fn plan_loop_budget(
+    budget: MemoryBudget,
+    frame_bytes: usize,
+    checkpoint_state_bytes: usize,
+    has_loops: bool,
+    func_name: &str,
+    span: Span,
+) -> Result<CheckpointPlan, AutodiffError> {
+    if !has_loops {
+        return Ok(CheckpointPlan {
+            budget,
+            frame_bytes,
+            checkpoint_state_bytes: 0,
+            strategy: LoopStrategy::FullTape,
+            peak_bytes: frame_bytes,
+            checkpoint_slots: 0,
+            window_iters: 0,
+        });
+    }
+
+    match budget {
+        MemoryBudget::Unlimited => Ok(CheckpointPlan {
+            budget,
+            frame_bytes,
+            checkpoint_state_bytes: 0,
+            strategy: LoopStrategy::FullTape,
+            peak_bytes: frame_bytes,
+            checkpoint_slots: 0,
+            window_iters: 0,
+        }),
+        MemoryBudget::Bytes(limit) => {
+            let eff_frame = frame_bytes.max(4); // at least 4 bytes for iteration pred tag
+            let eff_state = checkpoint_state_bytes.max(4);
+            let min_required = eff_state.saturating_add(eff_frame);
+            if limit < min_required {
+                return Err(AutodiffError::new(
+                    "E_AD_BUDGET_EXCEEDED",
+                    format!(
+                        "memory budget {limit} B is smaller than minimum checkpoint + 1-iter window ({min_required} B: state={eff_state} B, frame={eff_frame} B)"
+                    ),
+                    func_name,
+                    span,
+                ));
+            }
+            // Reserve at least 1 checkpoint slot and 1 window slot, then split remaining budget
+            // evenly between checkpoints (cut replay depth logarithmically) and window (cut replay count linearly).
+            let max_total_cps = ((limit - eff_frame) / eff_state).clamp(1, 64);
+            let cp_slots = if max_total_cps == 1 {
+                1
+            } else {
+                // Aim for ~40% checkpoints (capped at 16) and ~60% contiguous replay window.
+                let target_cp_bytes = limit * 2 / 5;
+                (target_cp_bytes / eff_state).clamp(2, 16.min(max_total_cps))
+            };
+            let cp_bytes = cp_slots.saturating_mul(eff_state);
+            let rem_bytes = limit.saturating_sub(cp_bytes);
+            let window_iters = (rem_bytes / eff_frame).clamp(1, 256);
+            let peak_bytes = cp_bytes.saturating_add(window_iters.saturating_mul(eff_frame));
+            Ok(CheckpointPlan {
+                budget,
+                frame_bytes: eff_frame,
+                checkpoint_state_bytes: eff_state,
+                strategy: LoopStrategy::CheckpointRecompute {
+                    checkpoint_slots: cp_slots,
+                    window_iters,
+                },
+                peak_bytes,
+                checkpoint_slots: cp_slots,
+                window_iters,
+            })
+        }
+    }
+}

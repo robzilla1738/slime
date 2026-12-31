@@ -9,21 +9,33 @@
 
 mod notes
 mod editor
-use editor.{draw_editor, place_cursor}
+use editor.{draw_editor, line_range_at, place_cursor_line}
+use notes.grapheme.{line_grapheme_bounds}
 use notes.{
+    GrantEntry,
     ID_CONFIRM_CANCEL_BTN,
     ID_CONFIRM_DISCARD_BTN,
     ID_CONFIRM_SAVE_BTN,
+    ID_DIALOG_OK_BTN,
+    ID_GRANTS_BTN,
+    ID_GRANTS_CLOSE_BTN,
+    ID_GRANTS_NEXT_BTN,
+    ID_GRANTS_PREV_BTN,
+    ID_GRANTS_REVOKE_ALL_BTN,
+    ID_GRANTS_REVOKE_BASE,
     ID_NOTE_EDITOR,
     ID_OPEN_BTN,
     ID_SAVE_BTN,
     ID_THEME_CHK,
+    MAX_VISIBLE_GRANTS,
     MENU_EDIT_PASTE,
+    MENU_FILE_GRANTS,
     NotesApp,
 }
 use std.ui.{
     ConfirmChoice,
     KeyModifiers,
+    Rect,
     UiDrawCmd,
     UiFrame,
     UiKey,
@@ -184,65 +196,184 @@ fn bytes_to_utf8_string(bytes: [u8]) -> Option<String> {
     Some(out)
 }
 
+fn read_all_bytes(take f: PickedFile) -> Result<Vec<u8>, u32> uses { Desktop } {
+    let mut pf = f
+    let mut all: Vec<u8> = Vec.new()
+    let mut offset = 0u64
+    let mut total = 0usize
+    let mut err_code = 0u32
+    loop {
+        match pf.read(offset, READ_CHUNK_BYTES) {
+            Ok(chunk) => {
+                let n = chunk.len()
+                if n == 0usize { break }
+                if n > MAX_NOTE_BYTES - total {
+                    err_code = 1u32
+                    break
+                }
+                all.reserve(n)
+                let mut j = 0usize
+                while j < n {
+                    all.push(chunk[j])
+                    j = j + 1usize
+                }
+                total = total + n
+                offset = offset + n.to_u64()
+            },
+            Err(_) => {
+                err_code = 2u32
+                break
+            },
+        }
+    }
+    let _ = pf.close()
+    if err_code != 0u32 { return Err(err_code) }
+    Ok(all)
+}
+
+fn open_picked_note(mut win: DesktopWindow, mut app: NotesApp, filter: str) uses { Desktop } {
+    match win.open_file_dialog(app.filename.as_str(), filter) {
+        Ok(f) => {
+            let picked = win.event_text()
+            let fname = if picked.len() > 0usize { picked } else { String.from("Untitled.txt") }
+            match read_all_bytes(f) {
+                Ok(all) => match bytes_to_utf8_string(all.as_slice()) {
+                    Some(txt) => app.offer_open(fname.as_str(), txt.as_str()),
+                    None => app.dialog.show("Open failed", "File is not valid UTF-8."),
+                },
+                Err(code) => {
+                    if code == 1u32 {
+                        app.dialog.show("Open failed", "File is too large (limit 64 MiB).")
+                    } else {
+                        app.dialog.show("Open failed", "Could not read file.")
+                    }
+                },
+            }
+        },
+        Err(_) => {},
+    }
+}
+
+fn parse_u64_ascii(s: str) -> u64 {
+    let mut v = 0u64
+    let mut i = 0usize
+    while i < s.len() {
+        let b = s[i]
+        if b < 48u8 || b > 57u8 { return 0u64 }
+        v = v * 10u64 + (b - 48u8).to_u64()
+        i = i + 1usize
+    }
+    v
+}
+
+fn refresh_grants(mut win: DesktopWindow, mut app: NotesApp) uses { Desktop } {
+    app.grants.clear()
+    let Ok(f) = win.open_file_dialog("", "slime:grants") else { return }
+    let Ok(all) = read_all_bytes(f) else { return }
+    let Some(text) = bytes_to_utf8_string(all.as_slice()) else { return }
+    let s = text.as_str()
+    let mut start = 0usize
+    while start < s.len() {
+        let mut end = start
+        while end < s.len() && s[end] != 10u8 { end = end + 1usize }
+        let line = s[start..end]
+        let mut t1 = 0usize
+        while t1 < line.len() && line[t1] != 9u8 { t1 = t1 + 1usize }
+        let mut t2 = t1 + 1usize
+        while t2 < line.len() && line[t2] != 9u8 { t2 = t2 + 1usize }
+        if t1 > 0usize && t2 < line.len() {
+            let gid = parse_u64_ascii(line[0usize..t1])
+            if gid > 0u64 {
+                app.grants.push(GrantEntry {
+                    id: gid,
+                    scope: String.from(line[(t1 + 1usize)..t2]),
+                    name: String.from(line[(t2 + 1usize)..line.len()]),
+                })
+            }
+        }
+        start = end + 1usize
+    }
+}
+
+fn revoke_grants(mut win: DesktopWindow, spec: str) -> bool uses { Desktop } {
+    let Ok(mut f) = win.save_file_dialog("", "slime:grant-revoke") else { return false }
+    let ok = match f.write(spec.as_bytes()) {
+        Ok(n) => n == spec.len(),
+        Err(_) => false,
+    }
+    match f.close() {
+        Ok(_) => ok,
+        Err(_) => false,
+    }
+}
+
+fn save_recovery_draft(mut win: DesktopWindow, app: NotesApp) uses { Desktop } {
+    if !app.dirty { return }
+    let Ok(mut f) = win.save_file_dialog(app.filename.as_str(), "slime:recovery") else { return }
+    let raw = app.editor.text.as_bytes()
+    if raw.len() == 0usize {
+        let _ = f.close()
+        return
+    }
+    let _ = f.write(raw)
+    let _ = f.close()
+}
+
+fn clear_recovery_draft(mut win: DesktopWindow) uses { Desktop } {
+    let Ok(mut f) = win.save_file_dialog("", "slime:recovery") else { return }
+    let _ = f.close()
+}
+
+fn check_recovery_draft(mut win: DesktopWindow, mut app: NotesApp) uses { Desktop } {
+    if win.event_u32(19u32) == 0u32 { return }
+    let Ok(f) = win.open_file_dialog("", "slime:recovery") else { return }
+    let Ok(all) = read_all_bytes(f) else { return }
+    let Some(text) = bytes_to_utf8_string(all.as_slice()) else { return }
+    let s = text.as_str()
+    let mut nl = 0usize
+    while nl < s.len() && s[nl] != 10u8 { nl = nl + 1usize }
+    if nl < s.len() {
+        app.offer_recovery(s[0usize..nl], s[(nl + 1usize)..s.len()])
+    }
+}
+
 fn handle_dialogs(mut win: DesktopWindow, mut app: NotesApp, mut frame: UiFrame) -> bool uses { Desktop } {
+    let mut changed = false
     if frame.last_copied.len() > 0usize {
         let _ = win.clipboard_set(frame.last_copied.as_str())
         frame.last_copied = String.new()
     }
+    if app.pending_revoke_all {
+        app.pending_revoke_all = false
+        let _ = revoke_grants(mut win, "*")
+        refresh_grants(mut win, mut app)
+        app.status = String.from("All grants revoked")
+        changed = true
+    } else if app.pending_revoke_id > 0u64 {
+        let gid = app.pending_revoke_id
+        app.pending_revoke_id = 0u64
+        let _ = revoke_grants(mut win, gid.to_string().as_str())
+        refresh_grants(mut win, mut app)
+        app.status = String.from("Grant revoked")
+        changed = true
+    }
+    if app.pending_grants_refresh {
+        app.pending_grants_refresh = false
+        refresh_grants(mut win, mut app)
+        changed = true
+    }
+    if app.pending_recovery_clear {
+        app.pending_recovery_clear = false
+        app.pending_recovery_save = false
+        clear_recovery_draft(mut win)
+    }
     if app.pending_open || frame.has_open_file_request() {
         app.pending_open = false
-        match win.open_file_dialog(app.filename.as_str(), "*.txt") {
-            Ok(mut f) => {
-                let picked = win.event_text()
-                let fname = if picked.len() > 0usize {
-                    picked
-                } else {
-                    String.from("Untitled.txt")
-                }
-                let mut all: Vec<u8> = Vec.new()
-                let mut offset = 0u64
-                let mut total = 0usize
-                let mut failed = false
-                let mut too_large = false
-                loop {
-                    match f.read(offset, READ_CHUNK_BYTES) {
-                        Ok(chunk) => {
-                            let n = chunk.len()
-                            if n == 0usize { break }
-                            if n > MAX_NOTE_BYTES - total {
-                                too_large = true
-                                break
-                            }
-                            all.reserve(n)
-                            let mut j = 0usize
-                            while j < n {
-                                all.push(chunk[j])
-                                j = j + 1usize
-                            }
-                            total = total + n
-                            offset = offset + n.to_u64()
-                        },
-                        Err(_) => {
-                            failed = true
-                            break
-                        },
-                    }
-                }
-                let _ = f.close()
-                if too_large {
-                    app.dialog.show("Open failed", "File is too large (limit 64 MiB).")
-                } else if failed {
-                    app.dialog.show("Open failed", "Could not read file.")
-                } else {
-                    match bytes_to_utf8_string(all.as_slice()) {
-                        Some(txt) => app.offer_open(fname.as_str(), txt.as_str()),
-                        None => app.dialog.show("Open failed", "File is not valid UTF-8."),
-                    }
-                }
-            },
-            Err(_) => { app.pending_open = false },
-        }
-    } else if app.pending_save || frame.has_save_file_request() {
+        open_picked_note(mut win, mut app, "*.txt")
+        frame.focused_id = ID_NOTE_EDITOR
+        return true
+    }
+    if app.pending_save || frame.has_save_file_request() {
         app.pending_save = false
         match win.save_file_dialog(app.filename.as_str(), "*.txt") {
             Ok(mut f) => {
@@ -270,17 +401,24 @@ fn handle_dialogs(mut win: DesktopWindow, mut app: NotesApp, mut frame: UiFrame)
                 }
                 if saved_ok {
                     app.note_saved(fname.as_str())
+                    if app.pending_recovery_clear {
+                        app.pending_recovery_clear = false
+                        clear_recovery_draft(mut win)
+                    }
+                    if app.pending_grants_refresh {
+                        app.pending_grants_refresh = false
+                        refresh_grants(mut win, mut app)
+                    }
                 }
             },
             Err(_) => {
                 app.cancel_save()
             },
         }
-    } else {
-        return false
+        frame.focused_id = ID_NOTE_EDITOR
+        return true
     }
-    frame.focused_id = ID_NOTE_EDITOR
-    true
+    changed
 }
 
 pub fn run_self_test() -> bool {
@@ -410,6 +548,20 @@ pub fn run_self_test() -> bool {
     true
 }
 
+fn select_at_point(
+    win: DesktopWindow,
+    mut app: NotesApp,
+    rect: Rect,
+    point: vec2,
+    extend: bool,
+) uses { Desktop } {
+    if !extend && !rect.contains(point) { return }
+    let _ = app.editor.cancel_preedit()
+    let (start, end) = line_range_at(app.editor.text.as_str(), rect, point, app.scroll.offset_y)
+    let bounds = line_grapheme_bounds(app.editor.text.as_str(), start, end)
+    place_cursor_line(win, mut app.editor, rect, point, start, end, bounds, extend)
+}
+
 fn run_window(test_mode: bool, expected: Option<String>) -> Result<(), IoError> uses { Desktop, Stdio } {
     let mut win = match Desktop.open("Notes", 800u32, 600u32) {
         Ok(w) => w,
@@ -425,65 +577,132 @@ fn run_window(test_mode: bool, expected: Option<String>) -> Result<(), IoError> 
     let mut width = 800.0
     let mut height = 600.0
     push_menus(mut win, app)
+    check_recovery_draft(mut win, mut app)
     let _ = win.begin_frame()
     app.render(mut frame, width, height)
     flush_frame(mut win, mut app, frame, true)
 
     let mut pointer_moved = false
+    let mut needs_paint = false
+    let mut reveal_pending = false
+    let mut recovery_dirty = false
+    let mut batch_count = 0u32
     while true {
-        // Coalesce motion before presenting. A fast mouse can enqueue hundreds
-        // of motion events per second ahead of the next text commit.
-        let timeout = if test_mode || pointer_moved { 0 } else { -1 }
+        // Drain all immediately queued input events in strict FIFO order and
+        // present once per burst so a 1 ms stream never stalls behind vsync.
+        let timeout = if test_mode || needs_paint || pointer_moved { 0 } else { -1 }
         let kind = match win.next_event(timeout) {
             Ok(k) => k,
             Err(_) => { break },
         }
-        if kind == 0u32 && !pointer_moved {
+        if kind == 0u32 {
+            if pointer_moved && app.selecting && !app.is_modal() && app.editor_draw < frame.draw_cmds.len() {
+                if let UiDrawCmd.Text { rect, text, color, font_size, rtl } = frame.draw_cmds[app.editor_draw] {
+                    select_at_point(win, mut app, rect, frame.pointer, true)
+                }
+                needs_paint = true
+                reveal_pending = true
+            }
+            pointer_moved = false
+            if needs_paint {
+                reset_event(mut frame)
+                let _ = win.begin_frame()
+                app.render(mut frame, width, height)
+                flush_frame(mut win, mut app, frame, reveal_pending)
+                needs_paint = false
+                reveal_pending = false
+                batch_count = 0u32
+            }
+            if recovery_dirty && app.dirty {
+                recovery_dirty = false
+                save_recovery_draft(mut win, app)
+            }
             if test_mode { break }
             continue
-        }
-        if kind == 2u32 {
-            if app.request_close() { break }
         }
         if kind == 7u32 {
             frame.pointer = vec2(win.event_f32(0u32), win.event_f32(1u32))
             pointer_moved = true
             continue
         }
-        // Key-up and button-up do not change this editor. Repainting each one
-        // would leave text commits waiting behind synchronous frame presents.
-        if kind == 4u32 || kind == 9u32 { continue }
+        if kind == 4u32 { continue }
+        if kind == 9u32 {
+            if app.selecting && win.event_u32(3u32) == 1u32 {
+                if app.editor_draw < frame.draw_cmds.len() {
+                    let pt = vec2(win.event_f32(0u32), win.event_f32(1u32))
+                    if let UiDrawCmd.Text { rect, text, color, font_size, rtl } = frame.draw_cmds[app.editor_draw] {
+                        select_at_point(win, mut app, rect, pt, true)
+                    }
+                }
+                app.selecting = false
+                pointer_moved = false
+                needs_paint = true
+                reveal_pending = true
+            }
+            continue
+        }
+        if pointer_moved && app.selecting && !app.is_modal() && app.editor_draw < frame.draw_cmds.len() {
+            if let UiDrawCmd.Text { rect, text, color, font_size, rtl } = frame.draw_cmds[app.editor_draw] {
+                select_at_point(win, mut app, rect, frame.pointer, true)
+            }
+        }
+        pointer_moved = false
         let editing = frame.focused_id == ID_NOTE_EDITOR
+        let prev_dirty = app.dirty
+        let prev_text_len = app.editor.text.len()
+        let prev_undo_len = app.editor.undo_stack.len()
+        let prev_redo_len = app.editor.redo_stack.len()
         reset_event(mut frame)
-        if kind == 3u32 {
+        if kind == 2u32 {
+            if app.request_close() {
+                if app.pending_recovery_clear {
+                    app.pending_recovery_clear = false
+                    clear_recovery_draft(mut win)
+                }
+                break
+            }
+        } else if kind == 3u32 {
             frame.mods = map_sdl_mods(win.event_u32(0u32))
             let keycode = win.event_u32(1u32)
-            if editing && !frame.mods.command() && keycode >= 32u32 && keycode < 127u32 { continue }
-            frame.key = map_sdl_key(keycode)
-            let is_v = match frame.key { UiKey.KeyV => true, _ => false }
-            let is_enter = match frame.key { UiKey.Enter => true, _ => false }
-            if (frame.mods.command() && is_v) || (app.ctx_menu.open && is_enter) {
-                if let Ok(clip) = win.clipboard_get() {
-                    frame.clipboard = clip
+            if frame.mods.command() && keycode == 110u32 && !app.is_modal() {
+                app.request_new()
+            } else {
+                if editing && !app.is_modal() && !frame.mods.command() && keycode >= 32u32 && keycode < 127u32 {
+                    continue
+                }
+                frame.key = map_sdl_key(keycode)
+                let is_v = match frame.key { UiKey.KeyV => true, _ => false }
+                let is_enter = match frame.key { UiKey.Enter => true, _ => false }
+                if (frame.mods.command() && is_v) || (app.ctx_menu.open && is_enter) {
+                    if let Ok(clip) = win.clipboard_get() {
+                        frame.clipboard = clip
+                    }
                 }
             }
         } else if kind == 5u32 {
-            if !editing { continue }
+            if !editing || app.is_modal() { continue }
             frame.key = UiKey.Char
             frame.text_input = win.event_text()
         } else if kind == 6u32 {
-            if !editing { continue }
+            if !editing || app.is_modal() { continue }
             let pre = win.event_text()
-            let cur = win.event_u32(9u32).to_usize()
+            let raw_cur = win.event_u32(9u32)
+            let cur = if raw_cur >= 2147483648u32 { pre.len() } else { raw_cur.to_usize() }
             app.editor.set_preedit(pre.as_str(), cur)
         } else if kind == 8u32 {
+            frame.mods = map_sdl_mods(win.event_u32(0u32))
             frame.pointer = vec2(win.event_f32(0u32), win.event_f32(1u32))
             let btn = win.event_u32(3u32)
             frame.pointer_pressed = btn == 1u32
             frame.right_pressed = btn == 3u32
-            if frame.pointer_pressed && app.open_menu < 0 && !app.ctx_menu.open && !app.confirm.open {
-                if let UiDrawCmd.Text { rect, text, color, font_size, rtl } = frame.draw_cmds[app.editor_draw] {
-                    place_cursor(win, mut app.editor, rect, frame.pointer, app.scroll.offset_y)
+            if frame.pointer_pressed && app.open_menu < 0 && !app.ctx_menu.open && !app.is_modal() {
+                if app.editor_draw < frame.draw_cmds.len() {
+                    if let UiDrawCmd.Text { rect, text, color, font_size, rtl } = frame.draw_cmds[app.editor_draw] {
+                        if rect.contains(frame.pointer) {
+                            app.selecting = true
+                            select_at_point(win, mut app, rect, frame.pointer, frame.mods.shift)
+                        }
+                    }
                 }
             }
             if btn == 1u32 && (app.open_menu >= 0 || app.ctx_menu.open) {
@@ -496,9 +715,25 @@ fn run_window(test_mode: bool, expected: Option<String>) -> Result<(), IoError> 
         } else if kind == 11u32 {
             width = max(320.0, win.event_u32(5u32).to_f32())
             height = max(240.0, win.event_u32(6u32).to_f32())
+        } else if kind == 12u32 {
+            let sc = win.event_f32(4u32)
+            if sc > 0.0 { frame.scale = sc }
         } else if kind == 14u32 {
             let _ = app.editor.cancel_preedit()
+            app.selecting = false
+            if app.dirty {
+                save_recovery_draft(mut win, app)
+                recovery_dirty = false
+            }
+        } else if kind == 16u32 {
+            if app.is_modal() {
+                app.status = String.from("Close the dialog before dropping a file")
+            } else {
+                open_picked_note(mut win, mut app, "*.txt")
+                frame.focused_id = ID_NOTE_EDITOR
+            }
         } else if kind == 17u32 {
+            if app.is_modal() { continue }
             let act = win.event_u32(11u32)
             if act == MENU_EDIT_PASTE {
                 if let Ok(clip) = win.clipboard_get() {
@@ -509,40 +744,99 @@ fn run_window(test_mode: bool, expected: Option<String>) -> Result<(), IoError> 
         } else if kind == 18u32 {
             let target = win.event_u32(11u32)
             let act = win.event_u32(3u32)
-            if act == 2u32 {
-                frame.focused_id = target
+            if app.confirm.open {
+                let is_confirm_btn = target == ID_CONFIRM_SAVE_BTN || target == ID_CONFIRM_DISCARD_BTN || target == ID_CONFIRM_CANCEL_BTN
+                if act == 2u32 && is_confirm_btn {
+                    frame.focused_id = target
+                } else if target == ID_CONFIRM_SAVE_BTN && act == 1u32 {
+                    app.choose_confirm(ConfirmChoice.Primary)
+                } else if target == ID_CONFIRM_DISCARD_BTN && act == 1u32 {
+                    app.choose_confirm(ConfirmChoice.Secondary)
+                } else if target == ID_CONFIRM_CANCEL_BTN && act == 1u32 {
+                    app.choose_confirm(ConfirmChoice.Cancel)
+                }
+            } else if app.dialog.open {
+                if act == 2u32 && target == ID_DIALOG_OK_BTN {
+                    frame.focused_id = target
+                } else if target == ID_DIALOG_OK_BTN && act == 1u32 {
+                    app.dialog.close()
+                }
+            } else if app.grants_open {
+                let is_rev_btn = target >= ID_GRANTS_REVOKE_BASE && target < ID_GRANTS_REVOKE_BASE + MAX_VISIBLE_GRANTS.to_u32()
+                let is_grant_btn = target == ID_GRANTS_REVOKE_ALL_BTN || target == ID_GRANTS_CLOSE_BTN ||
+                    target == ID_GRANTS_PREV_BTN || target == ID_GRANTS_NEXT_BTN || is_rev_btn
+                if act == 2u32 && is_grant_btn {
+                    frame.focused_id = target
+                } else if target == ID_GRANTS_REVOKE_ALL_BTN && act == 1u32 {
+                    app.request_revoke_all_grants()
+                } else if target == ID_GRANTS_CLOSE_BTN && act == 1u32 {
+                    app.close_grants()
+                } else if target == ID_GRANTS_PREV_BTN && act == 1u32 {
+                    if app.grants_page > 0usize { app.grants_page = app.grants_page - 1usize }
+                } else if target == ID_GRANTS_NEXT_BTN && act == 1u32 {
+                    let n = app.grants.len()
+                    let max_page = if n == 0usize { 0usize } else { (n - 1usize) / MAX_VISIBLE_GRANTS }
+                    if app.grants_page < max_page { app.grants_page = app.grants_page + 1usize }
+                } else if is_rev_btn && act == 1u32 {
+                    let idx = app.grants_page * MAX_VISIBLE_GRANTS + (target - ID_GRANTS_REVOKE_BASE).to_usize()
+                    if idx < app.grants.len() {
+                        let gid = app.grants[idx].id
+                        app.request_revoke_grant(gid)
+                    }
+                }
+            } else if act == 2u32 {
+                if target == ID_SAVE_BTN || target == ID_OPEN_BTN || target == ID_GRANTS_BTN ||
+                    target == ID_THEME_CHK || target == ID_NOTE_EDITOR {
+                    frame.focused_id = target
+                }
             } else if target == ID_SAVE_BTN && act == 1u32 {
                 app.request_save(mut frame)
             } else if target == ID_OPEN_BTN && act == 1u32 {
                 app.request_open(mut frame)
-            } else if target == ID_CONFIRM_SAVE_BTN && act == 1u32 {
-                app.choose_confirm(ConfirmChoice.Primary)
-            } else if target == ID_CONFIRM_DISCARD_BTN && act == 1u32 {
-                app.choose_confirm(ConfirmChoice.Secondary)
-            } else if target == ID_CONFIRM_CANCEL_BTN && act == 1u32 {
-                app.choose_confirm(ConfirmChoice.Cancel)
+            } else if target == ID_GRANTS_BTN && act == 1u32 {
+                app.open_grants()
             } else if target == ID_THEME_CHK && (act == 1u32 || act == 4u32) {
                 app.toggle_theme()
             } else if target == ID_NOTE_EDITOR && act == 3u32 {
                 let txt = win.event_text()
-                app.editor.set_text(txt.as_str())
-                app.dirty = true
+                if txt.as_str() != app.editor.text.as_str() {
+                    app.editor.replace_all_undoable(txt.as_str())
+                    app.dirty = true
+                }
             }
         }
-        pointer_moved = false
-        let _ = win.begin_frame()
         app.render(mut frame, width, height)
         if handle_dialogs(mut win, mut app, mut frame) {
             reset_event(mut frame)
             app.render(mut frame, width, height)
         }
-        if app.close_approved { break }
+        if app.dirty && (!prev_dirty || app.editor.text.len() != prev_text_len ||
+            app.editor.undo_stack.len() != prev_undo_len || app.editor.redo_stack.len() != prev_redo_len) {
+            recovery_dirty = true
+        }
+        if app.close_approved {
+            if app.pending_recovery_clear {
+                app.pending_recovery_clear = false
+                clear_recovery_draft(mut win)
+            }
+            break
+        }
         if editing && frame.focused_id != ID_NOTE_EDITOR {
             let _ = app.editor.cancel_preedit()
             let _ = win.text_input_stop()
         }
-        let reveal = kind == 3u32 || kind == 5u32 || kind == 6u32 || kind == 8u32 || kind == 11u32 || kind >= 17u32
-        flush_frame(mut win, mut app, frame, reveal)
+        needs_paint = true
+        if kind == 3u32 || kind == 5u32 || kind == 6u32 || kind == 8u32 || kind == 11u32 || kind == 12u32 || kind >= 16u32 {
+            reveal_pending = true
+        }
+        batch_count = batch_count + 1u32
+        if batch_count >= 1024u32 {
+            let _ = win.begin_frame()
+            flush_frame(mut win, mut app, frame, reveal_pending)
+            needs_paint = false
+            reveal_pending = false
+            batch_count = 0u32
+        }
     }
 
     let _ = win.text_input_stop()

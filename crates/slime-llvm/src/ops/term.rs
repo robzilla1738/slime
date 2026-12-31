@@ -16,10 +16,33 @@ impl<'a> FnEmitter<'a> {
                 let (c, _) = self.eval_operand(cond)?;
                 let then_lbl = self.term_block_label(then_block.0);
                 let else_lbl = self.term_block_label(else_block.0);
-                let _ = writeln!(
-                    self.out,
-                    "  br i1 {c}, label %{then_lbl}, label %{else_lbl}"
-                );
+                if let (Some(pg), Some(from_bb)) = (
+                    self.pgo_gen.filter(|_| !self.in_fast_loop && self.outline_ctx.is_none()),
+                    self.cur_block,
+                ) {
+                    let t_tramp = self.next_lbl("pgo_bt");
+                    let e_tramp = self.next_lbl("pgo_be");
+                    let _ = writeln!(self.out, "  br i1 {c}, label %{t_tramp}, label %{e_tramp}");
+                    let _ = writeln!(self.out, "{t_tramp}:");
+                    let u_t = self.tmp;
+                    self.tmp += 1;
+                    pg.emit_edge_inc(&mut self.out, self.f.id.0, from_bb, then_block.0, u_t);
+                    let _ = writeln!(self.out, "  br label %{then_lbl}");
+                    let _ = writeln!(self.out, "{e_tramp}:");
+                    let u_e = self.tmp;
+                    self.tmp += 1;
+                    pg.emit_edge_inc(&mut self.out, self.f.id.0, from_bb, else_block.0, u_e);
+                    let _ = writeln!(self.out, "  br label %{else_lbl}");
+                } else {
+                    let prof = match (self.pgo_use, self.cur_block) {
+                        (Some(pu), Some(from_bb)) => pu.branch_prof_suffix(&self.f.name, from_bb),
+                        _ => String::new(),
+                    };
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {c}, label %{then_lbl}, label %{else_lbl}{prof}"
+                    );
+                }
             }
             Terminator::SwitchInt {
                 discr,
@@ -30,20 +53,59 @@ impl<'a> FnEmitter<'a> {
                 let (v, ty) = self.eval_operand(discr)?;
                 let lty = llvm_type(self.m, &ty);
                 let oth_lbl = self.term_block_label(otherwise.0);
-                let _ = writeln!(
-                    self.out,
-                    "  switch {lty} {v}, label %{oth_lbl} ["
-                );
-                for (k, b) in targets {
-                    let k_str = match ty {
-                        Type::Bool => if *k != 0 { "true" } else { "false" }.to_string(),
-                        Type::I32 | Type::U32 => (*k as i32).to_string(),
-                        _ => (*k as i64).to_string(),
+                if let (Some(pg), Some(from_bb)) = (
+                    self.pgo_gen.filter(|_| !self.in_fast_loop && self.outline_ctx.is_none()),
+                    self.cur_block,
+                ) {
+                    let mut tramps: std::collections::BTreeMap<u32, (String, String)> =
+                        std::collections::BTreeMap::new();
+                    let oth_tramp = self.next_lbl("pgo_sw");
+                    tramps.insert(otherwise.0, (oth_tramp.clone(), oth_lbl));
+                    let _ = writeln!(self.out, "  switch {lty} {v}, label %{oth_tramp} [");
+                    for (k, b) in targets {
+                        let k_str = match ty {
+                            Type::Bool => if *k != 0 { "true" } else { "false" }.to_string(),
+                            Type::I32 | Type::U32 => (*k as i32).to_string(),
+                            _ => (*k as i64).to_string(),
+                        };
+                        let t_tramp = if let Some((existing, _)) = tramps.get(&b.0) {
+                            existing.clone()
+                        } else {
+                            let tl = self.next_lbl("pgo_sw");
+                            let dest = self.term_block_label(b.0);
+                            tramps.insert(b.0, (tl.clone(), dest));
+                            tl
+                        };
+                        let _ = writeln!(self.out, "    {lty} {k_str}, label %{t_tramp}");
+                    }
+                    let _ = writeln!(self.out, "  ]");
+                    for (to_bb, (tramp_lbl, dest_lbl)) in tramps {
+                        let _ = writeln!(self.out, "{tramp_lbl}:");
+                        let u = self.tmp;
+                        self.tmp += 1;
+                        pg.emit_edge_inc(&mut self.out, self.f.id.0, from_bb, to_bb, u);
+                        let _ = writeln!(self.out, "  br label %{dest_lbl}");
+                    }
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "  switch {lty} {v}, label %{oth_lbl} ["
+                    );
+                    for (k, b) in targets {
+                        let k_str = match ty {
+                            Type::Bool => if *k != 0 { "true" } else { "false" }.to_string(),
+                            Type::I32 | Type::U32 => (*k as i32).to_string(),
+                            _ => (*k as i64).to_string(),
+                        };
+                        let t_lbl = self.term_block_label(b.0);
+                        let _ = writeln!(self.out, "    {lty} {k_str}, label %{t_lbl}");
+                    }
+                    let prof = match (self.pgo_use, self.cur_block) {
+                        (Some(pu), Some(from_bb)) => pu.branch_prof_suffix(&self.f.name, from_bb),
+                        _ => String::new(),
                     };
-                    let t_lbl = self.term_block_label(b.0);
-                    let _ = writeln!(self.out, "    {lty} {k_str}, label %{t_lbl}");
+                    let _ = writeln!(self.out, "  ]{prof}");
                 }
-                let _ = writeln!(self.out, "  ]");
             }
             Terminator::Call {
                 callee,

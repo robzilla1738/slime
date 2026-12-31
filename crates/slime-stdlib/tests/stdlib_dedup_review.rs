@@ -28,7 +28,7 @@ fn apply_ranges_reference(src: &str, ranges: &[(u32, u32)]) -> String {
 
 #[test]
 fn all_std_modules_match_range_invariants_bytes_spans_and_borrow_contract() {
-    assert_eq!(ALL_MODULES.len(), 55, "expected 55 bundled std modules");
+    assert_eq!(ALL_MODULES.len(), 56, "expected 56 bundled std modules");
     let mut saw_non_empty = 0usize;
     let mut saw_empty = 0usize;
 

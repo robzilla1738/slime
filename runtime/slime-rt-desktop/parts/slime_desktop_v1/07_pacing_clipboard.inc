@@ -49,9 +49,11 @@ slime_io_err_t slime_desktop_clipboard_get(
     size_t n = ctx->clipboard_len;
 #if defined(SLIME_HAS_SDL3)
     char *sdl_text = NULL;
-    if (ctx->sdl_ready && SDL_HasClipboardText()) {
-        sdl_text = SDL_GetClipboardText();
-        if (sdl_text) { src = sdl_text; n = strlen(sdl_text); }
+    if (ctx->sdl_ready) {
+        if (SDL_HasClipboardText()) {
+            sdl_text = SDL_GetClipboardText();
+            if (sdl_text) { src = sdl_text; n = strlen(sdl_text); }
+        } else { src = ""; n = 0u; }
     }
 #endif
     slime_io_err_t err = SLIME_IO_OK;

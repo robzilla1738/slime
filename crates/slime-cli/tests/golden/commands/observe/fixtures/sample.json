@@ -1,0 +1,1 @@
+{"workload":"golden_sample","source":"trace","total_wall_ns":100000000,"request_count":10,"storage_io_ns":80000000,"time":[{"name":"db_commit","calls":10,"inclusive_ns":80000000,"exclusive_ns":80000000,"max_ns":9000000}]}

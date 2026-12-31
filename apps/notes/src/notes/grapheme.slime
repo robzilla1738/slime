@@ -1,0 +1,217 @@
+//! Extended grapheme cluster cursor movement and boundary helpers built
+//! directly on `std.utf8.GraphemeSegmenter` (Unicode 17.0.0 UAX #29 GB1-GB13 + GB9c).
+//! Uses O(1) ASCII fast paths and line-local segmentation so keystrokes stay
+//! proportional to line length without duplicating Unicode tables.
+
+use std.utf8.{GraphemeSegmenter, Utf8Policy}
+
+fn is_ascii_simple_byte(b: u8) -> bool {
+    b < 128u8 && b != 13u8 && b != 10u8
+}
+
+pub fn line_start_at(s: str, pos: usize) -> usize {
+    let mut i = min(pos, s.len())
+    while i > 0usize {
+        if s[i - 1usize] == 10u8 {
+            return i
+        }
+        i = i - 1usize
+    }
+    0usize
+}
+
+pub fn line_end_at(s: str, pos: usize) -> usize {
+    let n = s.len()
+    let mut i = min(pos, n)
+    while i < n {
+        if s[i] == 10u8 {
+            return i
+        }
+        i = i + 1usize
+    }
+    n
+}
+
+pub fn line_grapheme_bounds(s: str, start: usize, end: usize) -> Vec<usize> {
+    let mut bounds: Vec<usize> = Vec.new()
+    bounds.push(start)
+    if start >= end {
+        return bounds
+    }
+    let bytes = s.as_bytes()
+    let mut seg = GraphemeSegmenter.new(Utf8Policy.Replace)
+    let mut i = start
+    while i < end {
+        let mut ev = seg.feed_byte(bytes[i])
+        loop {
+            match ev {
+                .Cluster(sp) => { bounds.push(start + sp.byte_end) },
+                _ => {},
+            }
+            if !seg.has_pending() { break }
+            ev = seg.drain_pending()
+        }
+        i = i + 1usize
+    }
+    loop {
+        match seg.finish() {
+            .Cluster(sp) => { bounds.push(start + sp.byte_end) },
+            _ => break,
+        }
+    }
+    bounds
+}
+
+pub fn grapheme_clamp_boundary(s: str, pos: usize) -> usize {
+    let n = s.len()
+    let p = min(pos, n)
+    if p == 0usize || p == n {
+        return p
+    }
+    if s[p - 1usize] == 13u8 && s[p] == 10u8 {
+        return p - 1usize
+    }
+    if s[p - 1usize] == 10u8 || (s[p] == 10u8 && s[p - 1usize] != 13u8) {
+        return p
+    }
+    if is_ascii_simple_byte(s[p - 1usize]) && is_ascii_simple_byte(s[p]) {
+        return p
+    }
+    let ls = line_start_at(s, p)
+    let le = line_end_at(s, p)
+    let bounds = line_grapheme_bounds(s, ls, le)
+    let mut best = ls
+    let mut i = 0usize
+    while i < bounds.len() {
+        if bounds[i] <= p {
+            best = bounds[i]
+        } else {
+            break
+        }
+        i = i + 1usize
+    }
+    best
+}
+
+pub fn grapheme_prev_boundary(s: str, pos: usize) -> usize {
+    let n = s.len()
+    let p = grapheme_clamp_boundary(s, pos)
+    if p == 0usize {
+        return 0usize
+    }
+    if s[p - 1usize] == 10u8 {
+        if p >= 2usize && s[p - 2usize] == 13u8 {
+            return p - 2usize
+        }
+        return p - 1usize
+    }
+    if is_ascii_simple_byte(s[p - 1usize]) &&
+        (p == 1usize || is_ascii_simple_byte(s[p - 2usize])) &&
+        (p >= n || is_ascii_simple_byte(s[p]) || s[p] == 10u8 || s[p] == 13u8) {
+        return p - 1usize
+    }
+    let ls = line_start_at(s, p - 1usize)
+    let le = line_end_at(s, p - 1usize)
+    let bounds = line_grapheme_bounds(s, ls, le)
+    let mut prev = ls
+    let mut i = 0usize
+    while i < bounds.len() {
+        if bounds[i] < p {
+            prev = bounds[i]
+        } else {
+            break
+        }
+        i = i + 1usize
+    }
+    prev
+}
+
+pub fn grapheme_next_boundary(s: str, pos: usize) -> usize {
+    let n = s.len()
+    let p = grapheme_clamp_boundary(s, pos)
+    if p >= n {
+        return n
+    }
+    if s[p] == 10u8 {
+        return p + 1usize
+    }
+    if s[p] == 13u8 {
+        if p + 1usize < n && s[p + 1usize] == 10u8 {
+            return p + 2usize
+        }
+        return p + 1usize
+    }
+    if is_ascii_simple_byte(s[p]) &&
+        (p + 1usize >= n || is_ascii_simple_byte(s[p + 1usize]) || s[p + 1usize] == 10u8 || s[p + 1usize] == 13u8) {
+        return p + 1usize
+    }
+    let ls = line_start_at(s, p)
+    let le = line_end_at(s, p)
+    let bounds = line_grapheme_bounds(s, ls, le)
+    let mut i = 0usize
+    while i < bounds.len() {
+        if bounds[i] > p {
+            return bounds[i]
+        }
+        i = i + 1usize
+    }
+    le
+}
+
+pub fn grapheme_count_between(s: str, start: usize, end: usize) -> usize {
+    let lo = grapheme_clamp_boundary(s, start)
+    let hi = grapheme_clamp_boundary(s, end)
+    if lo >= hi {
+        return 0usize
+    }
+    let mut cur = lo
+    let mut count = 0usize
+    while cur < hi {
+        let next = grapheme_next_boundary(s, cur)
+        if next <= cur { break }
+        cur = next
+        count = count + 1usize
+    }
+    count
+}
+
+pub fn advance_graphemes(s: str, start: usize, end: usize, count: usize) -> usize {
+    let mut cur = grapheme_clamp_boundary(s, start)
+    let lim = grapheme_clamp_boundary(s, end)
+    let mut left = count
+    while left > 0usize && cur < lim {
+        let next = grapheme_next_boundary(s, cur)
+        if next <= cur { break }
+        cur = min(next, lim)
+        left = left - 1usize
+    }
+    cur
+}
+
+test "grapheme boundaries keep combining marks, flags, zwj emoji, skin tones, and crlf intact" {
+    let combining = "e\u{0301}x"
+    assert grapheme_clamp_boundary(combining, 1usize) == 0usize
+    assert grapheme_next_boundary(combining, 0usize) == 3usize
+    assert grapheme_prev_boundary(combining, 3usize) == 0usize
+    assert grapheme_prev_boundary(combining, combining.len()) == 3usize
+
+    let flag = "🇺🇸!"
+    assert grapheme_next_boundary(flag, 0usize) == 8usize
+    assert grapheme_clamp_boundary(flag, 4usize) == 0usize
+    assert grapheme_prev_boundary(flag, 8usize) == 0usize
+
+    let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦!"
+    assert grapheme_next_boundary(family, 0usize) == 25usize
+    assert grapheme_clamp_boundary(family, 11usize) == 0usize
+    assert grapheme_prev_boundary(family, 25usize) == 0usize
+
+    let skin = "👍🏽!"
+    assert grapheme_next_boundary(skin, 0usize) == 8usize
+    assert grapheme_prev_boundary(skin, 8usize) == 0usize
+
+    let crlf = "a\r\nb"
+    assert grapheme_clamp_boundary(crlf, 2usize) == 1usize
+    assert grapheme_next_boundary(crlf, 1usize) == 3usize
+    assert grapheme_prev_boundary(crlf, 3usize) == 1usize
+    assert grapheme_count_between("a\u{0301}🇺🇸👨\u{200d}👩\u{200d}👧\u{200d}👦", 0usize, 36usize) == 3usize
+}

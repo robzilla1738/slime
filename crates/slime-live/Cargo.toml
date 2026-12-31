@@ -1,0 +1,16 @@
+[package]
+name = "slime-live"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Verified live program updates with replay proofs, CoW snapshots, explicit type migration, atomic swap, and instant rollback."
+
+[dependencies]
+slime-app = { path = "../slime-app" }
+slime-mir = { path = "../slime-mir" }
+slime-replay = { path = "../slime-replay" }
+slime-vm = { path = "../slime-vm" }
+
+[lints]
+workspace = true

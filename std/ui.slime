@@ -874,12 +874,48 @@ impl TextBoxState {
         self.cursor = self.text.len()
     }
 
-    fn apply_cursor(mut self, next: usize, extend: bool) {
+    pub fn apply_cursor(mut self, next: usize, extend: bool) {
         let clamped = utf8_clamp_boundary(self.text.as_str(), next)
         self.cursor = clamped
         if !extend {
             self.anchor = clamped
         }
+    }
+
+    pub fn set_cursor_at(mut self, next: usize, extend: bool) {
+        self.apply_cursor(next, extend)
+    }
+
+    pub fn delete_range(mut self, lo: usize, hi: usize) -> bool {
+        let s = self.text.as_str()
+        let a = utf8_clamp_boundary(s, lo)
+        let b = utf8_clamp_boundary(s, hi)
+        if a >= b {
+            return false
+        }
+        self.record_undo()
+        self.replace_range(a, b, "")
+        self.preedit = String.new()
+        self.preedit_cursor = 0usize
+        true
+    }
+
+    pub fn replace_all_undoable(mut self, incoming: str) {
+        let clean = if self.multiline {
+            String.from(incoming)
+        } else {
+            strip_newlines_to_string(incoming)
+        }
+        if clean.as_str() == self.text.as_str() {
+            self.preedit = String.new()
+            self.preedit_cursor = 0usize
+            return
+        }
+        self.record_undo()
+        let end = self.text.len()
+        self.replace_range(0usize, end, clean.as_str())
+        self.preedit = String.new()
+        self.preedit_cursor = 0usize
     }
 
     pub fn move_prev(mut self, extend: bool) {
@@ -1545,6 +1581,10 @@ impl UiFrame {
     }
 
     pub fn button(mut self, id: u32, name: str, bounds: Rect, text: str) -> bool {
+        self.button_in(id, 0u32, name, bounds, text)
+    }
+
+    fn button_in(mut self, id: u32, parent_id: u32, name: str, bounds: Rect, text: str) -> bool {
         let th = self.theme
         let hovered = bounds.contains(self.pointer)
         let focused = self.focused_id == id
@@ -1567,7 +1607,7 @@ impl UiFrame {
         let border = if focused { th.border_focus } else { th.border }
         self.draw_box(bounds, fill, border, 6.0, if focused { 2.0 } else { 1.0 })
         self.draw_text(bounds.inset(Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 }), text, th.text, 14.0)
-        self.push_node(id, name, UiRole.Button, bounds, text, false, true)
+        self.push_node_full(id, parent_id, name, UiRole.Button, bounds, text, false, false, false, true, -1, -1)
         clicked
     }
 
@@ -1768,6 +1808,29 @@ impl UiFrame {
         content_height: f32,
         mut scroll: ScrollState,
     ) -> Rect {
+        self.scroll_panel_inner(id, name, bounds, content_height, mut scroll, true)
+    }
+
+    pub fn scroll_region(
+        mut self,
+        id: u32,
+        name: str,
+        bounds: Rect,
+        content_height: f32,
+        mut scroll: ScrollState,
+    ) -> Rect {
+        self.scroll_panel_inner(id, name, bounds, content_height, mut scroll, false)
+    }
+
+    fn scroll_panel_inner(
+        mut self,
+        id: u32,
+        name: str,
+        bounds: Rect,
+        content_height: f32,
+        mut scroll: ScrollState,
+        focusable: bool,
+    ) -> Rect {
         let th = self.theme
         scroll.content_height = max(0.0, content_height)
         if bounds.contains(self.pointer) && self.scroll_delta != 0.0 {
@@ -1775,7 +1838,7 @@ impl UiFrame {
         } else {
             scroll.clamp(bounds.h)
         }
-        let focused = self.focused_id == id
+        let focused = focusable && self.focused_id == id
         if focused && !self.key_consumed {
             match self.key {
                 UiKey.Down => {
@@ -1797,7 +1860,7 @@ impl UiFrame {
                 _ => {},
             }
         }
-        self.push_node(id, name, UiRole.ScrollView, bounds, "", false, true)
+        self.push_node(id, name, UiRole.ScrollView, bounds, "", false, focusable)
         self.draw_cmds.push(UiDrawCmd.ClipPush { rect: bounds })
         if content_height > bounds.h && bounds.h > 0.0 {
             let ratio = clamp(bounds.h / content_height, 0.08, 1.0)
@@ -2042,7 +2105,11 @@ impl UiFrame {
         if esc {
             self.key_consumed = true
         }
-        let dismissed = esc || self.button(id + 1u32, ok_label, btn_r, ok_label)
+        self.focus_order.clear()
+        if self.focused_id != id + 1u32 {
+            self.focused_id = id + 1u32
+        }
+        let dismissed = esc || self.button_in(id + 1u32, id, ok_label, btn_r, ok_label)
         if dismissed {
             state.close()
         }
@@ -2074,15 +2141,20 @@ impl UiFrame {
         let r_primary = Rect { x: bx, y: by, w: bw, h: 30.0 }
         let r_secondary = Rect { x: bx + bw + gap, y: by, w: bw, h: 30.0 }
         let r_cancel = Rect { x: bx + (bw + gap) * 2.0, y: by, w: bw, h: 30.0 }
+        self.focus_order.clear()
+        let in_modal = self.focused_id == id + 1u32 || self.focused_id == id + 2u32 || self.focused_id == id + 3u32
+        if !in_modal {
+            self.focused_id = id + 1u32
+        }
         let esc_key = match self.key { UiKey.Escape => true, _ => false }
         if !self.key_consumed && esc_key {
             self.key_consumed = true
             state.close()
             return ConfirmChoice.Cancel
         }
-        let primary = self.button(id + 1u32, state.primary_label.as_str(), r_primary, state.primary_label.as_str())
-        let secondary = self.button(id + 2u32, state.secondary_label.as_str(), r_secondary, state.secondary_label.as_str())
-        let cancel = self.button(id + 3u32, state.cancel_label.as_str(), r_cancel, state.cancel_label.as_str())
+        let primary = self.button_in(id + 1u32, id, state.primary_label.as_str(), r_primary, state.primary_label.as_str())
+        let secondary = self.button_in(id + 2u32, id, state.secondary_label.as_str(), r_secondary, state.secondary_label.as_str())
+        let cancel = self.button_in(id + 3u32, id, state.cancel_label.as_str(), r_cancel, state.cancel_label.as_str())
         if primary {
             state.close()
             return ConfirmChoice.Primary

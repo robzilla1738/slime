@@ -987,6 +987,32 @@ pub fn compile_native_with_link_mode(
         // emulated TLS; Clang's native `.tls$` / `gs:0x58` codegen faults on Windows.
         clang_cmd.arg("-femulated-tls");
     }
+    let pgo_gen_enabled = matches!(options.pgo, crate::profile::PgoMode::Generate);
+    let pgo_rt_c_path = tmp.join("slime_pgo_rt.c");
+    if pgo_gen_enabled {
+        fs::write(&pgo_rt_c_path, crate::profile::instrument::SLIME_PGO_RT_C.as_bytes())
+            .map_err(|e| CodegenError::new(format!("failed to stage slime_pgo_rt.c: {e}")))?;
+    }
+    let pgo_order_path = if let crate::profile::PgoMode::Use(ref prof) = options.pgo {
+        if !is_cross && (is_apple || (release && linux && command_exists("ld.lld"))) {
+            let syms = crate::profile::pgo::linker_order_symbols(&staged_ir, prof, is_apple);
+            if !syms.is_empty() {
+                let path = tmp.join("pgo.order");
+                let content = format!("{}\n", syms.join("\n"));
+                fs::write(&path, content.as_bytes()).map_err(|e| {
+                    CodegenError::new(format!("failed to write pgo.order: {e}"))
+                })?;
+                Some(path)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let has_cap_c = !cap_c_srcs.is_empty();
     let output = if let Some((gcc, gcc_has_pthread)) = cross_gcc {
         if !is_win {
@@ -1028,12 +1054,12 @@ pub fn compile_native_with_link_mode(
             cmd.args(["-ffunction-sections", "-fdata-sections"]);
         }
         cmd.args(&ir_objs).args(&cr_objs);
-        if has_shim || record_enabled || uses_tasks || has_cap_c {
+        if has_shim || record_enabled || uses_tasks || has_cap_c || pgo_gen_enabled {
             cmd.arg("-I").arg(&tmp);
             if has_shim && uses_trap_site {
                 cmd.arg(&rt_c_path);
             }
-            if record_enabled || uses_tasks || has_cap_c {
+            if record_enabled || uses_tasks || has_cap_c || pgo_gen_enabled {
                 cmd.arg("-std=c11");
             }
             for flag in &cap_cflags {
@@ -1042,6 +1068,9 @@ pub fn compile_native_with_link_mode(
             if record_enabled {
                 cmd.arg("-DSLIME_RECORD_HEAP=1")
                     .arg(&rec_c_path).arg(&rt_rec_c_path).arg(&ckpt_c_path);
+            }
+            if pgo_gen_enabled {
+                cmd.arg(&pgo_rt_c_path);
             }
             if uses_tasks {
                 cmd.arg(&tasks_c_path);
@@ -1115,12 +1144,12 @@ pub fn compile_native_with_link_mode(
                 cmd.arg(obj);
             }
         }
-        if has_shim || record_enabled || uses_tasks || has_cap_c {
+        if has_shim || record_enabled || uses_tasks || has_cap_c || pgo_gen_enabled {
             cmd.arg("-x").arg("c").arg("-I").arg(&tmp);
             if has_shim && uses_trap_site {
                 cmd.arg(&rt_c_path);
             }
-            if record_enabled || uses_tasks || has_cap_c {
+            if record_enabled || uses_tasks || has_cap_c || pgo_gen_enabled {
                 cmd.arg("-std=c11");
             }
             for flag in &cap_cflags {
@@ -1129,6 +1158,9 @@ pub fn compile_native_with_link_mode(
             if record_enabled {
                 cmd.arg("-DSLIME_RECORD_HEAP=1")
                     .arg(&rec_c_path).arg(&rt_rec_c_path).arg(&ckpt_c_path);
+            }
+            if pgo_gen_enabled {
+                cmd.arg(&pgo_rt_c_path);
             }
             if uses_tasks {
                 cmd.arg(&tasks_c_path);
@@ -1178,6 +1210,13 @@ pub fn compile_native_with_link_mode(
                 if record_enabled {
                     cmd.args(["-Wl,-u,slime_record_cap", "-Wl,-u,slime_ckpt_snapshot"]);
                 }
+            }
+        }
+        if let Some(ref order_path) = pgo_order_path {
+            if is_apple {
+                cmd.arg(format!("-Wl,-order_file,{}", order_path.display()));
+            } else {
+                cmd.arg(format!("-Wl,--symbol-ordering-file={}", order_path.display()));
             }
         }
         if uses_threads && !is_msvc {

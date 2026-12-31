@@ -1,0 +1,759 @@
+//! Pure `@no_alloc` automatic differentiation helpers (`std.grad`).
+//!
+//! Provides:
+//! - Exact forward-mode dual numbers (`Dual` for `f32`, `Dual64` for `f64`,
+//!   plus `DualVec2` and `DualVec3`) matching the strict IEEE-754 derivative
+//!   rules in `slime_mir::autodiff`.
+//! - Gradient result carriers (`GradResult`, `GradResult64`) matching
+//!   `(value, slope)`.
+//! - Griewank-Walther binomial checkpoint scheduling (`binomial_saturating`,
+//!   `revolve_split`, `fits_memory_budget`).
+//! - Central finite-difference and Richardson extrapolation checkers.
+
+const LOG2_E_F32: f32 = 1.442695
+const LOG2_E_F64: f64 = 1.4426950408889634
+
+/// Paired `(value, derivative)` result for scalar `f32` differentiation.
+@copy
+pub struct GradResult {
+    pub value: f32,
+    pub grad: f32,
+}
+
+/// Paired `(value, derivative)` result for scalar `f64` differentiation.
+@copy
+pub struct GradResult64 {
+    pub value: f64,
+    pub grad: f64,
+}
+
+/// Forward-mode dual number `val + dot * eps` (`eps^2 = 0`) in strict IEEE-754 `f32`.
+@copy
+pub struct Dual {
+    pub val: f32,
+    pub dot: f32,
+}
+
+impl Dual {
+    @no_alloc
+    pub fn new(val: f32, dot: f32) -> Dual {
+        Dual { val: val, dot: dot }
+    }
+
+    @no_alloc
+    pub fn constant(val: f32) -> Dual {
+        Dual { val: val, dot: 0.0 }
+    }
+
+    @no_alloc
+    pub fn variable(val: f32) -> Dual {
+        Dual { val: val, dot: 1.0 }
+    }
+
+    @no_alloc
+    pub fn add(self, other: Dual) -> Dual {
+        Dual { val: self.val + other.val, dot: self.dot + other.dot }
+    }
+
+    @no_alloc
+    pub fn sub(self, other: Dual) -> Dual {
+        Dual { val: self.val - other.val, dot: self.dot - other.dot }
+    }
+
+    @no_alloc
+    pub fn neg(self) -> Dual {
+        Dual { val: -self.val, dot: -self.dot }
+    }
+
+    @no_alloc
+    pub fn mul(self, other: Dual) -> Dual {
+        Dual {
+            val: self.val * other.val,
+            dot: self.dot * other.val + self.val * other.dot,
+        }
+    }
+
+    @no_alloc
+    pub fn div(self, other: Dual) -> Dual {
+        let q = self.val / other.val
+        Dual { val: q, dot: (self.dot - q * other.dot) / other.val }
+    }
+
+    @no_alloc
+    pub fn sqrt(self) -> Dual {
+        let y = sqrt(self.val)
+        let dy = if self.dot == 0.0 {
+            0.0
+        } else {
+            self.dot / (2.0 * y)
+        }
+        Dual { val: y, dot: dy }
+    }
+
+    @no_alloc
+    pub fn abs(self) -> Dual {
+        let y = abs(self.val)
+        let dy = if self.val > 0.0 {
+            self.dot
+        } else if self.val < 0.0 {
+            -self.dot
+        } else if self.val == 0.0 {
+            0.0
+        } else {
+            self.val
+        }
+        Dual { val: y, dot: dy }
+    }
+
+    @no_alloc
+    pub fn exp(self) -> Dual {
+        let y = exp(self.val)
+        Dual { val: y, dot: y * self.dot }
+    }
+
+    @no_alloc
+    pub fn ln(self) -> Dual {
+        Dual { val: log(self.val), dot: self.dot / self.val }
+    }
+
+    @no_alloc
+    pub fn log2(self) -> Dual {
+        Dual {
+            val: log2(self.val),
+            dot: (self.dot / self.val) * LOG2_E_F32,
+        }
+    }
+
+    @no_alloc
+    pub fn sin(self) -> Dual {
+        Dual { val: sin(self.val), dot: cos(self.val) * self.dot }
+    }
+
+    @no_alloc
+    pub fn cos(self) -> Dual {
+        Dual { val: cos(self.val), dot: -sin(self.val) * self.dot }
+    }
+
+    @no_alloc
+    pub fn tan(self) -> Dual {
+        let y = tan(self.val)
+        Dual { val: y, dot: (1.0 + y * y) * self.dot }
+    }
+
+    @no_alloc
+    pub fn asin(self) -> Dual {
+        let denom = sqrt(1.0 - self.val * self.val)
+        Dual { val: asin(self.val), dot: self.dot / denom }
+    }
+
+    @no_alloc
+    pub fn acos(self) -> Dual {
+        let denom = sqrt(1.0 - self.val * self.val)
+        Dual { val: acos(self.val), dot: -self.dot / denom }
+    }
+
+    @no_alloc
+    pub fn pow(self, exp_d: Dual) -> Dual {
+        let y = pow(self.val, exp_d.val)
+        let mut dy: f32 = 0.0
+        if self.dot != 0.0 && exp_d.val != 0.0 {
+            let y_fin = (y - y) == 0.0
+            let px = if self.val != 0.0 && y_fin {
+                exp_d.val * (y / self.val)
+            } else {
+                exp_d.val * pow(self.val, exp_d.val - 1.0)
+            }
+            dy = dy + px * self.dot
+        }
+        if exp_d.dot != 0.0 {
+            let pp = if self.val > 0.0 {
+                y * log(self.val)
+            } else if self.val == 0.0 && exp_d.val > 0.0 {
+                0.0
+            } else {
+                0.0 / 0.0
+            }
+            dy = dy + pp * exp_d.dot
+        }
+        Dual { val: y, dot: dy }
+    }
+
+    @no_alloc
+    pub fn atan2(self, x: Dual) -> Dual {
+        let scale = max(abs(x.val), abs(self.val))
+        let sy = self.val / scale
+        let sx = x.val / scale
+        let d = sx * sx + sy * sy
+        let py = (sx / d) / scale
+        let px = (-sy / d) / scale
+        Dual {
+            val: atan2(self.val, x.val),
+            dot: py * self.dot + px * x.dot,
+        }
+    }
+
+    @no_alloc
+    pub fn min(self, other: Dual) -> Dual {
+        let a = self.val
+        let b = other.val
+        let a_nan = a != a
+        let b_nan = b != b
+        let dy = if a_nan && b_nan {
+            a
+        } else if b_nan {
+            self.dot
+        } else if a_nan {
+            other.dot
+        } else {
+            let a_nz = a == 0.0 && (1.0 / a < 0.0)
+            let b_nz = b == 0.0 && (1.0 / b < 0.0)
+            let pick_b = b < a || (a == b && !a_nz && b_nz)
+            if pick_b { other.dot } else { self.dot }
+        }
+        Dual { val: min(a, b), dot: dy }
+    }
+
+    @no_alloc
+    pub fn max(self, other: Dual) -> Dual {
+        let a = self.val
+        let b = other.val
+        let a_nan = a != a
+        let b_nan = b != b
+        let dy = if a_nan && b_nan {
+            a
+        } else if b_nan {
+            self.dot
+        } else if a_nan {
+            other.dot
+        } else {
+            let a_nz = a == 0.0 && (1.0 / a < 0.0)
+            let b_nz = b == 0.0 && (1.0 / b < 0.0)
+            let pick_b = b > a || (a == b && a_nz && !b_nz)
+            if pick_b { other.dot } else { self.dot }
+        }
+        Dual { val: max(a, b), dot: dy }
+    }
+
+    @no_alloc
+    pub fn floor(self) -> Dual {
+        let dy = if self.val == self.val { 0.0 } else { self.val }
+        Dual { val: floor(self.val), dot: dy }
+    }
+
+    @no_alloc
+    pub fn ceil(self) -> Dual {
+        let dy = if self.val == self.val { 0.0 } else { self.val }
+        Dual { val: ceil(self.val), dot: dy }
+    }
+
+    @no_alloc
+    pub fn round(self) -> Dual {
+        let dy = if self.val == self.val { 0.0 } else { self.val }
+        Dual { val: round(self.val), dot: dy }
+    }
+
+    @no_alloc
+    pub fn result(self) -> GradResult {
+        GradResult { value: self.val, grad: self.dot }
+    }
+}
+
+/// Forward-mode dual number `val + dot * eps` (`eps^2 = 0`) in strict IEEE-754 `f64`.
+@copy
+pub struct Dual64 {
+    pub val: f64,
+    pub dot: f64,
+}
+
+impl Dual64 {
+    @no_alloc
+    pub fn new(val: f64, dot: f64) -> Dual64 {
+        Dual64 { val: val, dot: dot }
+    }
+
+    @no_alloc
+    pub fn constant(val: f64) -> Dual64 {
+        Dual64 { val: val, dot: 0.0 }
+    }
+
+    @no_alloc
+    pub fn variable(val: f64) -> Dual64 {
+        Dual64 { val: val, dot: 1.0 }
+    }
+
+    @no_alloc
+    pub fn add(self, other: Dual64) -> Dual64 {
+        Dual64 { val: self.val + other.val, dot: self.dot + other.dot }
+    }
+
+    @no_alloc
+    pub fn sub(self, other: Dual64) -> Dual64 {
+        Dual64 { val: self.val - other.val, dot: self.dot - other.dot }
+    }
+
+    @no_alloc
+    pub fn neg(self) -> Dual64 {
+        Dual64 { val: -self.val, dot: -self.dot }
+    }
+
+    @no_alloc
+    pub fn mul(self, other: Dual64) -> Dual64 {
+        Dual64 {
+            val: self.val * other.val,
+            dot: self.dot * other.val + self.val * other.dot,
+        }
+    }
+
+    @no_alloc
+    pub fn div(self, other: Dual64) -> Dual64 {
+        let q = self.val / other.val
+        Dual64 { val: q, dot: (self.dot - q * other.dot) / other.val }
+    }
+
+    @no_alloc
+    pub fn sqrt(self) -> Dual64 {
+        let y = sqrt(self.val)
+        let dy = if self.dot == 0.0 {
+            0.0
+        } else {
+            self.dot / (2.0 * y)
+        }
+        Dual64 { val: y, dot: dy }
+    }
+
+    @no_alloc
+    pub fn exp(self) -> Dual64 {
+        let y = exp(self.val)
+        Dual64 { val: y, dot: y * self.dot }
+    }
+
+    @no_alloc
+    pub fn ln(self) -> Dual64 {
+        Dual64 { val: log(self.val), dot: self.dot / self.val }
+    }
+
+    @no_alloc
+    pub fn log2(self) -> Dual64 {
+        Dual64 {
+            val: log2(self.val),
+            dot: (self.dot / self.val) * LOG2_E_F64,
+        }
+    }
+
+    @no_alloc
+    pub fn sin(self) -> Dual64 {
+        Dual64 { val: sin(self.val), dot: cos(self.val) * self.dot }
+    }
+
+    @no_alloc
+    pub fn cos(self) -> Dual64 {
+        Dual64 { val: cos(self.val), dot: -sin(self.val) * self.dot }
+    }
+
+    @no_alloc
+    pub fn tan(self) -> Dual64 {
+        let y = tan(self.val)
+        Dual64 { val: y, dot: (1.0 + y * y) * self.dot }
+    }
+
+    @no_alloc
+    pub fn asin(self) -> Dual64 {
+        let denom = sqrt(1.0 - self.val * self.val)
+        Dual64 { val: asin(self.val), dot: self.dot / denom }
+    }
+
+    @no_alloc
+    pub fn acos(self) -> Dual64 {
+        let denom = sqrt(1.0 - self.val * self.val)
+        Dual64 { val: acos(self.val), dot: -self.dot / denom }
+    }
+
+    @no_alloc
+    pub fn pow(self, exp_d: Dual64) -> Dual64 {
+        let y = pow(self.val, exp_d.val)
+        let mut dy: f64 = 0.0
+        if self.dot != 0.0 && exp_d.val != 0.0 {
+            let y_fin = (y - y) == 0.0
+            let px = if self.val != 0.0 && y_fin {
+                exp_d.val * (y / self.val)
+            } else {
+                exp_d.val * pow(self.val, exp_d.val - 1.0)
+            }
+            dy = dy + px * self.dot
+        }
+        if exp_d.dot != 0.0 {
+            let pp = if self.val > 0.0 {
+                y * log(self.val)
+            } else if self.val == 0.0 && exp_d.val > 0.0 {
+                0.0
+            } else {
+                0.0 / 0.0
+            }
+            dy = dy + pp * exp_d.dot
+        }
+        Dual64 { val: y, dot: dy }
+    }
+
+    @no_alloc
+    pub fn atan2(self, x: Dual64) -> Dual64 {
+        let scale = max(abs(x.val), abs(self.val))
+        let sy = self.val / scale
+        let sx = x.val / scale
+        let d = sx * sx + sy * sy
+        let py = (sx / d) / scale
+        let px = (-sy / d) / scale
+        Dual64 {
+            val: atan2(self.val, x.val),
+            dot: py * self.dot + px * x.dot,
+        }
+    }
+
+    @no_alloc
+    pub fn abs(self) -> Dual64 {
+        let y = abs(self.val)
+        let dy = if self.val > 0.0 {
+            self.dot
+        } else if self.val < 0.0 {
+            -self.dot
+        } else if self.val == 0.0 {
+            0.0
+        } else {
+            self.val
+        }
+        Dual64 { val: y, dot: dy }
+    }
+
+    @no_alloc
+    pub fn min(self, other: Dual64) -> Dual64 {
+        let a = self.val
+        let b = other.val
+        let a_nan = a != a
+        let b_nan = b != b
+        let dy = if a_nan && b_nan {
+            a
+        } else if b_nan {
+            self.dot
+        } else if a_nan {
+            other.dot
+        } else {
+            let a_nz = a == 0.0 && (1.0 / a < 0.0)
+            let b_nz = b == 0.0 && (1.0 / b < 0.0)
+            let pick_b = b < a || (a == b && !a_nz && b_nz)
+            if pick_b { other.dot } else { self.dot }
+        }
+        Dual64 { val: min(a, b), dot: dy }
+    }
+
+    @no_alloc
+    pub fn max(self, other: Dual64) -> Dual64 {
+        let a = self.val
+        let b = other.val
+        let a_nan = a != a
+        let b_nan = b != b
+        let dy = if a_nan && b_nan {
+            a
+        } else if b_nan {
+            self.dot
+        } else if a_nan {
+            other.dot
+        } else {
+            let a_nz = a == 0.0 && (1.0 / a < 0.0)
+            let b_nz = b == 0.0 && (1.0 / b < 0.0)
+            let pick_b = b > a || (a == b && a_nz && !b_nz)
+            if pick_b { other.dot } else { self.dot }
+        }
+        Dual64 { val: max(a, b), dot: dy }
+    }
+
+    @no_alloc
+    pub fn floor(self) -> Dual64 {
+        let dy = if self.val == self.val { 0.0 } else { self.val }
+        Dual64 { val: floor(self.val), dot: dy }
+    }
+
+    @no_alloc
+    pub fn ceil(self) -> Dual64 {
+        let dy = if self.val == self.val { 0.0 } else { self.val }
+        Dual64 { val: ceil(self.val), dot: dy }
+    }
+
+    @no_alloc
+    pub fn round(self) -> Dual64 {
+        let dy = if self.val == self.val { 0.0 } else { self.val }
+        Dual64 { val: round(self.val), dot: dy }
+    }
+
+    @no_alloc
+    pub fn result(self) -> GradResult64 {
+        GradResult64 { value: self.val, grad: self.dot }
+    }
+}
+
+/// Forward-mode dual 2D vector (`val + dot * eps`).
+@copy
+pub struct DualVec2 {
+    pub val: vec2,
+    pub dot: vec2,
+}
+
+impl DualVec2 {
+    @no_alloc
+    pub fn new(val: vec2, dot: vec2) -> DualVec2 {
+        DualVec2 { val: val, dot: dot }
+    }
+
+    @no_alloc
+    pub fn add(self, other: DualVec2) -> DualVec2 {
+        DualVec2 { val: self.val + other.val, dot: self.dot + other.dot }
+    }
+
+    @no_alloc
+    pub fn sub(self, other: DualVec2) -> DualVec2 {
+        DualVec2 { val: self.val - other.val, dot: self.dot - other.dot }
+    }
+
+    @no_alloc
+    pub fn scale(self, s: Dual) -> DualVec2 {
+        DualVec2 {
+            val: self.val * s.val,
+            dot: self.dot * s.val + self.val * s.dot,
+        }
+    }
+
+    @no_alloc
+    pub fn dot_prod(self, other: DualVec2) -> Dual {
+        Dual {
+            val: self.val.dot(other.val),
+            dot: self.dot.dot(other.val) + self.val.dot(other.dot),
+        }
+    }
+
+    @no_alloc
+    pub fn len(self) -> Dual {
+        let l = self.val.len()
+        let dl = if l == 0.0 {
+            0.0
+        } else {
+            self.val.dot(self.dot) / l
+        }
+        Dual { val: l, dot: dl }
+    }
+}
+
+/// Forward-mode dual 3D vector (`val + dot * eps`).
+@copy
+pub struct DualVec3 {
+    pub val: vec3,
+    pub dot: vec3,
+}
+
+impl DualVec3 {
+    @no_alloc
+    pub fn new(val: vec3, dot: vec3) -> DualVec3 {
+        DualVec3 { val: val, dot: dot }
+    }
+
+    @no_alloc
+    pub fn add(self, other: DualVec3) -> DualVec3 {
+        DualVec3 { val: self.val + other.val, dot: self.dot + other.dot }
+    }
+
+    @no_alloc
+    pub fn sub(self, other: DualVec3) -> DualVec3 {
+        DualVec3 { val: self.val - other.val, dot: self.dot - other.dot }
+    }
+
+    @no_alloc
+    pub fn scale(self, s: Dual) -> DualVec3 {
+        DualVec3 {
+            val: self.val * s.val,
+            dot: self.dot * s.val + self.val * s.dot,
+        }
+    }
+
+    @no_alloc
+    pub fn dot_prod(self, other: DualVec3) -> Dual {
+        Dual {
+            val: self.val.dot(other.val),
+            dot: self.dot.dot(other.val) + self.val.dot(other.dot),
+        }
+    }
+
+    @no_alloc
+    pub fn cross(self, other: DualVec3) -> DualVec3 {
+        DualVec3 {
+            val: cross(self.val, other.val),
+            dot: cross(self.dot, other.val) + cross(self.val, other.dot),
+        }
+    }
+
+    @no_alloc
+    pub fn len(self) -> Dual {
+        let l = self.val.len()
+        let dl = if l == 0.0 {
+            0.0
+        } else {
+            self.val.dot(self.dot) / l
+        }
+        Dual { val: l, dot: dl }
+    }
+}
+
+/// Overflow-saturating binomial coefficient `C(n, k)` matching `slime_mir::autodiff::budget`.
+@no_alloc
+pub fn binomial_saturating(n: u32, k: u32) -> u32 {
+    if k > n {
+        return 0u32
+    }
+    let kk = if k < n - k { k } else { n - k }
+    let mut acc = 1u64
+    let mut i = 0u32
+    while i < kk {
+        let num = (n - i).to_u64()
+        let den = (i + 1u32).to_u64()
+        if num > 0u64 && acc > 4294967295u64 / num {
+            return 4294967295u32
+        }
+        acc = (acc * num) / den
+        i += 1u32
+    }
+    if acc >= 4294967295u64 {
+        4294967295u32
+    } else {
+        acc.to_u32()
+    }
+}
+
+/// Optimal Griewank-Walther (`Revolve`) split offset in `1..steps`.
+@no_alloc
+pub fn revolve_split(steps: u32, slots: u32) -> u32 {
+    if steps <= 1u32 || slots == 0u32 {
+        return 0u32
+    }
+    if slots == 1u32 {
+        return steps / 2u32
+    }
+    let mut reps = 1u32
+    while binomial_saturating(slots + reps, reps) < steps {
+        reps += 1u32
+        if reps > 64u32 {
+            return steps / 2u32
+        }
+    }
+    let b1 = binomial_saturating(slots + reps - 1u32, reps - 1u32)
+    let b2 = binomial_saturating(slots + reps - 2u32, reps - 1u32)
+    let b3 = binomial_saturating(slots + reps - 1u32, reps)
+    let half = if steps <= b1.saturating_add(b2) {
+        b1
+    } else if steps > b3.saturating_add(b2) {
+        steps.saturating_sub(b3)
+    } else {
+        b3.saturating_sub(binomial_saturating(slots + reps - 2u32, reps))
+    }
+    if half < 1u32 {
+        1u32
+    } else if half >= steps {
+        steps - 1u32
+    } else {
+        half
+    }
+}
+
+/// Returns true if at least one checkpoint snapshot and one iteration frame fit in `budget_bytes`.
+@no_alloc
+pub fn fits_memory_budget(state_bytes: u64, frame_bytes: u64, budget_bytes: u64) -> bool {
+    if state_bytes > budget_bytes {
+        return false
+    }
+    budget_bytes - state_bytes >= frame_bytes
+}
+
+/// Second-order central finite difference `(f(x + h) - f(x - h)) / (2h)`.
+@no_alloc
+pub fn central_diff_f64(f_plus: f64, f_minus: f64, h: f64) -> f64 {
+    (f_plus - f_minus) / (2.0 * h)
+}
+
+/// Fourth-order Richardson extrapolation from central differences at steps `h` and `h / 2`.
+@no_alloc
+pub fn richardson_diff_f64(d_h: f64, d_half: f64) -> f64 {
+    (4.0 * d_half - d_h) / 3.0
+}
+
+/// Returns true when `ad` agrees with finite-difference estimate `fd` within `abs_tol + rel_tol * max(|ad|, |fd|)`.
+@no_alloc
+pub fn grad_close_f64(ad: f64, fd: f64, abs_tol: f64, rel_tol: f64) -> bool {
+    let diff = abs(ad - fd)
+    let scale = max(abs(ad), abs(fd))
+    diff <= abs_tol + rel_tol * scale
+}
+
+/// Returns true when `ad` agrees with finite-difference estimate `fd` within `abs_tol + rel_tol * max(|ad|, |fd|)`.
+@no_alloc
+pub fn grad_close_f32(ad: f32, fd: f32, abs_tol: f32, rel_tol: f32) -> bool {
+    let diff = abs(ad - fd)
+    let scale = max(abs(ad), abs(fd))
+    diff <= abs_tol + rel_tol * scale
+}
+
+test "dual arithmetic and transcendence match analytic derivatives" {
+    let x = Dual64.variable(1.3)
+    let y = x.sin().mul(x.exp()).add(x.ln())
+    let expected = cos(1.3) * exp(1.3) + sin(1.3) * exp(1.3) + 1.0 / 1.3
+    assert grad_close_f64(y.dot, expected, 1.0e-12, 1.0e-12)
+
+    let p = Dual64.variable(-2.0).pow(Dual64.constant(3.0))
+    assert grad_close_f64(p.val, -8.0, 1.0e-12, 1.0e-12)
+    assert grad_close_f64(p.dot, 12.0, 1.0e-12, 1.0e-12)
+
+    let ang = Dual64.variable(1.2).atan2(Dual64.constant(0.5))
+    let expected_ang = 0.5 / (1.2 * 1.2 + 0.5 * 0.5)
+    assert grad_close_f64(ang.dot, expected_ang, 1.0e-12, 1.0e-12)
+}
+
+test "dual vec2 vec3 and checkpoint scheduler" {
+    let a = DualVec3.new(vec3(1.0, 2.0, 3.0), vec3(1.0, 0.0, 0.0))
+    let b = DualVec3.new(vec3(4.0, 5.0, 6.0), vec3(0.0, 1.0, 0.0))
+    let c = a.cross(b)
+    assert grad_close_f32(c.dot.x, -3.0, 1.0e-5, 1.0e-5)
+    assert grad_close_f32(c.dot.y, -6.0, 1.0e-5, 1.0e-5)
+    assert grad_close_f32(c.dot.z, 6.0, 1.0e-5, 1.0e-5)
+
+    assert binomial_saturating(6u32, 2u32) == 15u32
+    let split = revolve_split(100u32, 5u32)
+    assert split >= 1u32 && split < 100u32
+    assert fits_memory_budget(32u64, 16u64, 64u64)
+    assert !fits_memory_budget(48u64, 32u64, 64u64)
+}
+
+test "central difference and richardson checker" {
+    let x = 0.75
+    let h = 1.0e-3
+    let d1 = central_diff_f64(sin(x + h), sin(x - h), h)
+    let d2 = central_diff_f64(sin(x + h * 0.5), sin(x - h * 0.5), h * 0.5)
+    let dr = richardson_diff_f64(d1, d2)
+    assert grad_close_f64(dr, cos(x), 1.0e-11, 1.0e-11)
+}
+
+test "dual min max preserve ieee754 nan and signed zero" {
+    let qnan32: f32 = 0.0 / 0.0
+    let m1 = Dual.new(1.0, 5.0).min(Dual.new(qnan32, 9.0))
+    assert grad_close_f32(m1.dot, 5.0, 1.0e-6, 1.0e-6)
+    let m2 = Dual.new(1.0, 5.0).max(Dual.new(qnan32, 9.0))
+    assert grad_close_f32(m2.dot, 5.0, 1.0e-6, 1.0e-6)
+    let zmin = Dual.new(0.0, 2.0).min(Dual.new(-0.0, 7.0))
+    assert grad_close_f32(zmin.dot, 7.0, 1.0e-6, 1.0e-6)
+    let zmax = Dual.new(-0.0, 2.0).max(Dual.new(0.0, 7.0))
+    assert grad_close_f32(zmax.dot, 7.0, 1.0e-6, 1.0e-6)
+
+    let d64 = Dual64.new(-2.25, 3.0).abs()
+    assert grad_close_f64(d64.val, 2.25, 1.0e-12, 1.0e-12)
+    assert grad_close_f64(d64.dot, -3.0, 1.0e-12, 1.0e-12)
+    let zmin64 = Dual64.new(0.0, 2.0).min(Dual64.new(-0.0, 7.0))
+    assert grad_close_f64(zmin64.dot, 7.0, 1.0e-12, 1.0e-12)
+    let zmax64 = Dual64.new(-0.0, 2.0).max(Dual64.new(0.0, 7.0))
+    assert grad_close_f64(zmax64.dot, 7.0, 1.0e-12, 1.0e-12)
+    assert grad_close_f64(Dual64.new(1.7, 4.0).floor().dot, 0.0, 1.0e-12, 1.0e-12)
+    assert grad_close_f64(Dual64.new(1.7, 4.0).ceil().dot, 0.0, 1.0e-12, 1.0e-12)
+    assert grad_close_f64(Dual64.new(1.7, 4.0).round().dot, 0.0, 1.0e-12, 1.0e-12)
+}

@@ -461,6 +461,8 @@ fn build_binary_for_package(args: &PackageArgs, slug: &str) -> Result<PathBuf, S
         release: true,
         record: false,
         fault_inject: false,
+        pgo_generate: false,
+        pgo_use: None,
         opt: None,
         codegen_units: None,
         target_cpu: slime_llvm::TargetCpu::Generic,
