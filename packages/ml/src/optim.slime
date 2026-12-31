@@ -1,0 +1,100 @@
+//! Deterministic optimizers: SGD with momentum/weight-decay and AdamW.
+
+use super.error.{MlError, ml_err}
+
+@no_alloc
+pub fn clip_grad_norm(mut grads: [f64], max_norm: f64) -> f64 {
+    let mut sq = 0.0f64
+    let mut i = 0usize
+    while i < grads.len() {
+        sq = sq + grads[i] * grads[i]
+        i += 1usize
+    }
+    let norm = sqrt(sq)
+    if max_norm > 0.0f64 && norm > max_norm {
+        let s = max_norm / norm
+        let mut j = 0usize
+        while j < grads.len() {
+            grads[j] = grads[j] * s
+            j += 1usize
+        }
+    }
+    norm
+}
+
+pub struct SgdState {
+    pub velocity: Vec<f64>,
+    pub momentum: f64,
+    pub weight_decay: f64,
+}
+
+impl SgdState {
+    pub fn new(param_len: usize, momentum: f64, weight_decay: f64) -> SgdState {
+        let mut v = Vec.with_capacity(param_len)
+        let mut i = 0usize
+        while i < param_len { v.push(0.0f64); i += 1usize }
+        SgdState { velocity: v, momentum: momentum, weight_decay: weight_decay }
+    }
+
+    pub fn step(mut self, mut params: Vec<f64>, grads: [f64], lr: f64) -> Result<(), MlError> {
+        if params.len() != grads.len() || params.len() != self.velocity.len() {
+            return Err(ml_err(.ShapeMismatch, params.len(), 1u32))
+        }
+        let mut i = 0usize
+        while i < params.len() {
+            let g = grads[i] + self.weight_decay * params[i]
+            let vel = self.momentum * self.velocity[i] + g
+            self.velocity[i] = vel
+            params[i] = params[i] - lr * vel
+            i += 1usize
+        }
+        Ok(())
+    }
+}
+
+pub struct AdamWState {
+    pub m: Vec<f64>,
+    pub v: Vec<f64>,
+    pub step_count: u64,
+    pub beta1: f64,
+    pub beta2: f64,
+    pub eps: f64,
+    pub weight_decay: f64,
+}
+
+impl AdamWState {
+    pub fn new(param_len: usize, beta1: f64, beta2: f64, eps: f64, weight_decay: f64) -> AdamWState {
+        let mut m = Vec.with_capacity(param_len)
+        let mut v = Vec.with_capacity(param_len)
+        let mut i = 0usize
+        while i < param_len { m.push(0.0f64); v.push(0.0f64); i += 1usize }
+        AdamWState {
+            m: m, v: v, step_count: 0u64,
+            beta1: beta1, beta2: beta2, eps: eps, weight_decay: weight_decay,
+        }
+    }
+
+    pub fn step(mut self, mut params: Vec<f64>, grads: [f64], lr: f64) -> Result<(), MlError> {
+        if params.len() != grads.len() || params.len() != self.m.len() {
+            return Err(ml_err(.ShapeMismatch, params.len(), 2u32))
+        }
+        self.step_count = self.step_count + 1u64
+        let t = self.step_count.to_f64()
+        let bc1 = 1.0f64 - pow(self.beta1, t)
+        let bc2 = 1.0f64 - pow(self.beta2, t)
+        let mut i = 0usize
+        while i < params.len() {
+            let p = params[i] * (1.0f64 - lr * self.weight_decay)
+            let g = grads[i]
+            let mi = self.beta1 * self.m[i] + (1.0f64 - self.beta1) * g
+            let vi = self.beta2 * self.v[i] + (1.0f64 - self.beta2) * g * g
+            self.m[i] = mi
+            self.v[i] = vi
+            let m_hat = mi / bc1
+            let v_hat = vi / bc2
+            params[i] = p - lr * m_hat / (sqrt(v_hat) + self.eps)
+            i += 1usize
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,63 @@
+//! Shared errors and safe little-endian / varint binary readers.
+
+@copy
+pub enum ImportErrorKind {
+    Empty,
+    Truncated,
+    InvalidMagic,
+    UnsupportedVersion,
+    InvalidHeader,
+    InvalidDtype,
+    InvalidOffset,
+    OverlappingSpans,
+    IntegerOverflow,
+    InvalidWireType,
+    MissingTensor,
+    ShapeMismatch,
+}
+
+@copy
+pub struct ImportError {
+    pub kind: ImportErrorKind,
+    pub offset: usize,
+    pub code: u32,
+}
+
+@no_alloc
+pub fn import_err(kind: ImportErrorKind, offset: usize, code: u32) -> ImportError {
+    ImportError { kind: kind, offset: offset, code: code }
+}
+
+@no_alloc
+pub fn read_u32_le(data: [u8], pos: usize) -> Result<u32, ImportError> {
+    if data.len() < 4usize || pos > data.len() - 4usize {
+        return Err(import_err(.Truncated, pos, 1u32))
+    }
+    Ok(data[pos].to_u32() |
+       (data[pos + 1usize].to_u32() << 8u32) |
+       (data[pos + 2usize].to_u32() << 16u32) |
+       (data[pos + 3usize].to_u32() << 24u32))
+}
+
+@no_alloc
+pub fn read_u64_le(data: [u8], pos: usize) -> Result<u64, ImportError> {
+    if data.len() < 8usize || pos > data.len() - 8usize {
+        return Err(import_err(.Truncated, pos, 2u32))
+    }
+    let lo = read_u32_le(data, pos)?.to_u64()
+    let hi = read_u32_le(data, pos + 4usize)?.to_u64()
+    Ok(lo | (hi << 32u32))
+}
+
+@no_alloc
+pub fn bytes_eq_ascii(data: [u8], start: usize, end: usize, lit: [u8]) -> bool {
+    if end < start || end > data.len() || (end - start) != lit.len() {
+        return false
+    }
+    let mut i = 0usize
+    while i < lit.len() {
+        if data[start + i] != lit[i] { return false }
+        i += 1usize
+    }
+    true
+}

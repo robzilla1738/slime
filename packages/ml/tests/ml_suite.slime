@@ -1,0 +1,221 @@
+//! Executable verification suite for `packages/ml`: FIPS-180-4 SHA-256,
+//! IEEE-754 encoder, finite-difference gradient checks across every layer,
+//! INT8/Q4_0 quantization, BPE round-trip, end-to-end replayable image CNN &
+//! causal text model training, and tolerance-gated AI chip routing.
+
+use ml.error.{select_chip_route, MlPrecision, ChipKind}
+use ml.rng.MlRng
+use ml.hash.{sha256_bytes, f32_to_le_bytes, digest_eq}
+use ml.quant.{QuantInt8, QuantQ4Block, measure_quant_error}
+use ml.tokenizer.BpeTokenizer
+use ml.layers.{Linear, Conv2d, LayerNorm, softmax_cross_entropy}
+use ml.attention.MultiHeadAttention
+use ml.train.{TrainConfig, train_image_cnn, train_text_model}
+
+fn close(a: f64, b: f64, tol: f64) -> bool {
+    abs(a - b) <= tol
+}
+
+fn zero_vec(n: usize) -> Vec<f64> {
+    let mut v = Vec.with_capacity(n)
+    let mut i = 0usize
+    while i < n { v.push(0.0f64); i += 1usize }
+    v
+}
+
+test "FIPS-180-4 SHA-256 vector and exact IEEE-754 binary32 LE encoding" {
+    let h = sha256_bytes("abc".as_bytes())
+    // ba7816bf 8f01cfea 414140de 5dae2223 b00361a3 96177a9c b410ff61 f20015ad
+    assert(h[0usize] == 0xbau8 && h[1usize] == 0x78u8 && h[2usize] == 0x16u8 && h[3usize] == 0xbfu8)
+    assert(h[28usize] == 0xf2u8 && h[29usize] == 0x00u8 && h[30usize] == 0x15u8 && h[31usize] == 0xadu8)
+
+    let b1 = f32_to_le_bytes(1.0f32)
+    assert(b1[0usize] == 0x00u8 && b1[1usize] == 0x00u8 && b1[2usize] == 0x80u8 && b1[3usize] == 0x3fu8)
+    let bm0 = f32_to_le_bytes(-0.0f32)
+    assert(bm0[3usize] == 0x80u8)
+}
+
+test "finite-difference gradient checks for Linear, Conv2d, LayerNorm, Attention, and CE" {
+    let eps = 1.0e-6f64
+    // Linear + CE gradient check
+    let mut rng = MlRng.seed(42u64)
+    let mut lin = Linear.init(3usize, 2usize, mut rng).unwrap()
+    let x = [0.4f64, -0.7f64, 1.2f64]
+    let targets = [1u32]
+    let y0 = lin.forward(x.as_slice(), 1usize).unwrap()
+    let lg = softmax_cross_entropy(y0.as_slice(), targets.as_slice(), 2usize).unwrap()
+    let mut dw = zero_vec(lin.weight.len())
+    let mut db = zero_vec(lin.bias.len())
+    let _dx = lin.backward(x.as_slice(), lg.d_logits.as_slice(), 1usize, mut dw, mut db).unwrap()
+    let mut idx = 0usize
+    while idx < lin.weight.len() {
+        let orig = lin.weight[idx]
+        lin.weight[idx] = orig + eps
+        let lp = softmax_cross_entropy(lin.forward(x.as_slice(), 1usize).unwrap().as_slice(), targets.as_slice(), 2usize).unwrap().loss
+        lin.weight[idx] = orig - eps
+        let lm = softmax_cross_entropy(lin.forward(x.as_slice(), 1usize).unwrap().as_slice(), targets.as_slice(), 2usize).unwrap().loss
+        lin.weight[idx] = orig
+        let fd = (lp - lm) / (2.0f64 * eps)
+        assert(close(dw[idx], fd, 1.0e-6f64))
+        idx += 1usize
+    }
+
+    // Conv2d weight gradient check
+    let mut crng = MlRng.seed(99u64)
+    let mut conv = Conv2d.init(1usize, 2usize, 2usize, 2usize, mut crng).unwrap()
+    let cx = [0.1f64, 0.5f64, -0.3f64, 0.8f64, -0.2f64, 0.4f64, 0.9f64, -0.6f64, 0.3f64]
+    let cy = conv.forward(cx.as_slice(), 1usize, 3usize, 3usize).unwrap()
+    let mut dy = zero_vec(cy.len())
+    let mut i = 0usize
+    while i < cy.len() { dy[i] = (i + 1usize).to_f64() * 0.1f64; i += 1usize }
+    let mut dcw = zero_vec(conv.weight.len())
+    let mut dcb = zero_vec(conv.bias.len())
+    let _cdx = conv.backward(cx.as_slice(), dy.as_slice(), 1usize, 3usize, 3usize, mut dcw, mut dcb).unwrap()
+    let orig_cw = conv.weight[2usize]
+    conv.weight[2usize] = orig_cw + eps
+    let yp = conv.forward(cx.as_slice(), 1usize, 3usize, 3usize).unwrap()
+    conv.weight[2usize] = orig_cw - eps
+    let ym = conv.forward(cx.as_slice(), 1usize, 3usize, 3usize).unwrap()
+    conv.weight[2usize] = orig_cw
+    let mut fd_cw = 0.0f64
+    let mut k = 0usize
+    while k < yp.len() { fd_cw = fd_cw + dy[k] * (yp[k] - ym[k]) / (2.0f64 * eps); k += 1usize }
+    assert(close(dcw[2usize], fd_cw, 1.0e-6f64))
+
+    // LayerNorm dx check
+    let mut ln = LayerNorm.init(4usize, 1.0e-5f64).unwrap()
+    ln.gamma[0usize] = 1.3f64; ln.gamma[2usize] = 0.7f64
+    let mut lnx = [0.2f64, -0.5f64, 1.1f64, 0.3f64]
+    let ldy = [0.4f64, -0.2f64, 0.6f64, -0.8f64]
+    let mut dg = zero_vec(4usize)
+    let mut db2 = zero_vec(4usize)
+    let ldx = ln.backward(lnx.as_slice(), ldy.as_slice(), 1usize, mut dg, mut db2).unwrap()
+    let mut j = 0usize
+    while j < 4usize {
+        let orig = lnx[j]
+        lnx[j] = orig + eps
+        let fp = ln.forward(lnx.as_slice(), 1usize).unwrap()
+        lnx[j] = orig - eps
+        let fm = ln.forward(lnx.as_slice(), 1usize).unwrap()
+        lnx[j] = orig
+        let mut fd = 0.0f64
+        let mut c = 0usize
+        while c < 4usize { fd = fd + ldy[c] * (fp[c] - fm[c]) / (2.0f64 * eps); c += 1usize }
+        assert(close(ldx[j], fd, 1.0e-6f64))
+        j += 1usize
+    }
+
+    // Causal Multi-Head Attention dq check
+    let mha = MultiHeadAttention.new(4usize, 2usize, true).unwrap()
+    assert(MultiHeadAttention.new(5usize, 2usize, true).is_err())
+    let mut q = [0.1f64, -0.2f64, 0.3f64, 0.4f64, -0.5f64, 0.6f64, 0.2f64, -0.1f64]
+    let kv = [0.2f64, 0.3f64, -0.4f64, 0.1f64, 0.5f64, -0.2f64, 0.3f64, 0.4f64]
+    let ady = [0.3f64, -0.1f64, 0.2f64, 0.5f64, -0.4f64, 0.6f64, 0.1f64, -0.2f64]
+    let mut dq = zero_vec(8usize)
+    let mut dk = zero_vec(8usize)
+    let mut dv = zero_vec(8usize)
+    mha.backward(q.as_slice(), kv.as_slice(), kv.as_slice(), ady.as_slice(), 2usize, mut dq, mut dk, mut dv).unwrap()
+    let oq = q[5usize]
+    q[5usize] = oq + eps
+    let ap = mha.forward(q.as_slice(), kv.as_slice(), kv.as_slice(), 2usize).unwrap()
+    q[5usize] = oq - eps
+    let am = mha.forward(q.as_slice(), kv.as_slice(), kv.as_slice(), 2usize).unwrap()
+    q[5usize] = oq
+    let mut fd_q = 0.0f64
+    let mut p = 0usize
+    while p < 8usize { fd_q = fd_q + ady[p] * (ap[p] - am[p]) / (2.0f64 * eps); p += 1usize }
+    assert(close(dq[5usize], fd_q, 1.0e-6f64))
+}
+
+test "INT8 and Q4_0 quantization fidelity and compression ratio" {
+    let mut w = [0.0f32; 32]
+    let mut i = 0usize
+    while i < 32usize {
+        w[i] = (i.to_f32() - 16.0f32) * 0.125f32
+        i += 1usize
+    }
+    let qi8 = QuantInt8.quantize(2usize, 16usize, w.as_slice()).unwrap()
+    let deq8 = qi8.dequantize()
+    let rep8 = measure_quant_error(w.as_slice(), deq8.as_slice(), qi8.storage_bytes()).unwrap()
+    assert(rep8.cosine > 0.999f64 && rep8.compression_ratio > 3.0f64)
+
+    let x = [0.5f32, -0.25f32, 0.75f32, 1.0f32, -0.5f32, 0.25f32, -0.75f32, 0.1f32,
+             0.3f32, -0.4f32, 0.2f32, -0.6f32, 0.8f32, -0.1f32, 0.4f32, -0.2f32]
+    let mv = qi8.matvec(x.as_slice()).unwrap()
+    assert(mv.len() == 2usize)
+
+    let q4 = QuantQ4Block.quantize(w).unwrap()
+    let deq4 = q4.dequantize()
+    let rep4 = measure_quant_error(w.as_slice(), deq4.as_slice(), 18usize).unwrap()
+    assert(rep4.cosine > 0.99f64 && rep4.compression_ratio > 7.0f64)
+}
+
+test "byte-level BPE tokenizer deterministic merges and UTF-8 round-trip" {
+    let corpus = "slime trains models, slime runs models, slime verifies models!".as_bytes()
+    let tok = BpeTokenizer.train(corpus, 8usize)
+    assert(tok.merges.len() == 8usize)
+    let sample = "slime models 2026".as_bytes()
+    let ids = tok.encode(sample, true)
+    assert(ids.len() < sample.len() + 2usize)
+    let back = tok.decode(ids.as_slice()).unwrap()
+    assert(back.len() == sample.len())
+    let mut i = 0usize
+    while i < sample.len() { assert(back[i] == sample[i]); i += 1usize }
+    assert(tok.decode([9999u32].as_slice()).is_err())
+}
+
+test "replayable end-to-end training of image CNN and causal text model" {
+    let cfg_img = TrainConfig { seed: 1337u64, steps: 60usize, lr: 0.08f64 }
+    let r1 = train_image_cnn(cfg_img).unwrap()
+    let r2 = train_image_cnn(cfg_img).unwrap()
+    let r_other = train_image_cnn(TrainConfig { seed: 1338u64, steps: 60usize, lr: 0.08f64 }).unwrap()
+    assert(r1.final_loss < r1.initial_loss * 0.25f64)
+    assert(close(r1.accuracy, 1.0f64, 1.0e-9f64))
+    assert(digest_eq(r1.weights_sha256, r2.weights_sha256))
+    assert(!digest_eq(r1.weights_sha256, r_other.weights_sha256))
+
+    let cfg_txt = TrainConfig { seed: 2026u64, steps: 80usize, lr: 0.08f64 }
+    let t1 = train_text_model(cfg_txt).unwrap()
+    let t2 = train_text_model(cfg_txt).unwrap()
+    assert(t1.final_loss < t1.initial_loss * 0.25f64)
+    assert(close(t1.accuracy, 1.0f64, 1.0e-9f64))
+    assert(digest_eq(t1.weights_sha256, t2.weights_sha256))
+}
+
+test "tolerance-gated AI chip selection refuses out-of-tolerance or missing accelerators" {
+    let d_ok = select_chip_route(None, .WithinTol, 1.0e-3f64, true, 5.0e-4f64, true, 1.0e-5f64, false, 1.0f64).unwrap()
+    assert(d_ok.used_ai_chip && d_ok.chip.label() == "apple_ane")
+
+    let d_exact = select_chip_route(None, .ExactBits, 1.0e-3f64, true, 5.0e-4f64, true, 0.0f64, false, 1.0f64).unwrap()
+    assert(!d_exact.used_ai_chip && d_exact.chip.label() == "gpu_metal")
+
+    assert(select_chip_route(Some(.AppleNeuralEngine), .WithinTol, 1.0e-4f64, true, 5.0e-4f64, true, 0.0f64, false, 0.0f64).is_err())
+    assert(select_chip_route(Some(.ExternalGpu), .WithinTol, 1.0e-2f64, false, 0.0f64, true, 0.0f64, false, 0.0f64).is_err())
+}
+
+test "round2 review regressions: Inf quant, attention backward shape, LayerNorm Inf eps, CE Inf, Conv2d batch 0, Inf tol" {
+    let inf32 = 1.0f32 / 0.0f32
+    let mut bad_w = [0.0f32; 32]
+    bad_w[0usize] = inf32
+    assert(QuantInt8.quantize(2usize, 16usize, bad_w.as_slice()).is_err())
+    assert(QuantQ4Block.quantize(bad_w).is_err())
+    bad_w[0usize] = -inf32
+    assert(QuantInt8.quantize(2usize, 16usize, bad_w.as_slice()).is_err())
+    assert(QuantQ4Block.quantize(bad_w).is_err())
+
+    let mha = MultiHeadAttention.new(4usize, 2usize, true).unwrap()
+    let short_q = [0.1f64, 0.2f64]
+    let full = [0.0f64; 8]
+    let mut dq = zero_vec(8usize)
+    let mut dk = zero_vec(8usize)
+    let mut dv = zero_vec(8usize)
+    assert(mha.backward(short_q.as_slice(), full.as_slice(), full.as_slice(), full.as_slice(), 2usize, mut dq, mut dk, mut dv).is_err())
+
+    let inf64 = 1.0f64 / 0.0f64
+    assert(LayerNorm.init(4usize, inf64).is_err())
+    assert(softmax_cross_entropy([inf64, 0.0f64].as_slice(), [0u32].as_slice(), 2usize).is_err())
+    let mut crng = MlRng.seed(7u64)
+    let conv = Conv2d.init(1usize, 1usize, 2usize, 2usize, mut crng).unwrap()
+    assert(conv.forward([].as_slice(), 0usize, 2usize, 2usize).is_err())
+    assert(select_chip_route(None, .WithinTol, inf64, true, 0.0f64, true, 0.0f64, false, 0.0f64).is_err())
+}
