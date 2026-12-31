@@ -638,23 +638,6 @@
    "since": "2026-12-31T00:03:30Z",
    "until": "2026-12-31T12:03:30Z"
   },
-  "X03": {
-   "agent": "x03-builder",
-   "branch": "v0.1.0/work/X03-deliver-complete-desktop-installers",
-   "since": "2026-12-31T00:15:28Z",
-   "until": "2026-12-31T12:16:56Z",
-   "writes": [
-    "crates/slime-cli/src/package.rs",
-    "crates/slime-cli/src/package/dependencies.rs",
-    "crates/slime-cli/src/package/macos.rs",
-    "crates/slime-cli/src/package/symbols.rs",
-    "crates/slime-cli/tests/golden/commands/package/json.txt",
-    "crates/slime-cli/tests/x03_desktop_installers.rs",
-    "docs/v0.1.0/evidence/orders/X03",
-    "tools/dist/desktop_installers.py",
-    "tools/dist/test_x03_desktop_installers.py"
-   ]
-  },
   "X04": {
    "agent": "x04-builder",
    "branch": "v0.1.0/work/X04-use-the-same-core-on-phones",
@@ -1034,5 +1017,25 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "X03": {
+   "agent": "x03-builder",
+   "branch": "v0.1.0/work/X03-deliver-complete-desktop-installers",
+   "commit": "27609fc79dc9b08ed39096ef6eeaf12c6fea7ec6",
+   "evidence": "docs/v0.1.0/evidence/orders/X03/README.md",
+   "since": "2026-12-31T00:15:28Z",
+   "submitted": "2026-12-31T00:18:55Z",
+   "writes": [
+    "crates/slime-cli/src/package.rs",
+    "crates/slime-cli/src/package/dependencies.rs",
+    "crates/slime-cli/src/package/macos.rs",
+    "crates/slime-cli/src/package/symbols.rs",
+    "crates/slime-cli/tests/golden/commands/package/json.txt",
+    "crates/slime-cli/tests/x03_desktop_installers.rs",
+    "docs/v0.1.0/evidence/orders/X03",
+    "tools/dist/desktop_installers.py",
+    "tools/dist/test_x03_desktop_installers.py"
+   ]
+  }
+ }
 }
