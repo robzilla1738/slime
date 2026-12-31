@@ -122,15 +122,7 @@ impl Checker<'_> {
                     let why = self
                         .hir
                         .linear_handle_reason(elem_ty)
-                        .or_else(|| self.check_boundary(elem_ty, Boundary::Scoped, sp))
-                        .or_else(|| {
-                            (!elem_ty.is_copy(self.hir)).then(|| {
-                                format!(
-                                    "disjoint `par for` writes require `@copy` elements without owned handles, found `{}`",
-                                    elem_ty.display(self.hir)
-                                )
-                            })
-                        });
+                        .or_else(|| self.check_boundary(elem_ty, Boundary::Scoped, sp));
                     if let Some(why) = why {
                         self.diagnostics.push(
                             Diagnostic::error(format!("`par for` cannot write `{lname}` ({why})"))

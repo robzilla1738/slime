@@ -312,7 +312,7 @@ done:
                     }
                 }
             }
-            MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge } => {
+            MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge, .. } => {
                 let lty = llvm_type(m, elem_ty);
                 let (sz, al) = llvm_type_size_align(m, elem_ty, target);
                 let map_name = &m.functions[map_leaf.index()].name;
@@ -1685,7 +1685,7 @@ pub(crate) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  ret i32 %rc");
             }
         }
-        MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge } => {
+        MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge, .. } => {
             let (sz, al) = llvm_type_size_align(m, elem_ty, target);
             let lty = llvm_type(m, elem_ty);
             let is_indirect = abi::indirect(m, elem_ty, options).is_some();

@@ -875,11 +875,11 @@ mod tests {
             ),
             (
                 "ParForReduce.map_leaf",
-                MirIntrinsic::ParForReduce { elem_ty: Type::I32, map_leaf: target, merge: other },
+                MirIntrinsic::ParForReduce { elem_ty: Type::I32, map_leaf: target, merge: other, disjoint_writes: None },
             ),
             (
                 "ParForReduce.merge",
-                MirIntrinsic::ParForReduce { elem_ty: Type::I32, map_leaf: other, merge: target },
+                MirIntrinsic::ParForReduce { elem_ty: Type::I32, map_leaf: other, merge: target, disjoint_writes: None },
             ),
         ];
 

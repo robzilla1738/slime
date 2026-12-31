@@ -58,6 +58,11 @@ fn disjoint_write_rejects_all_aliasing_and_non_index_patterns() {
             "E0422",
         ),
         (
+            "raw_ptr_element",
+            "pub fn f(mut out: Vec<Ptr<i32>>, n: usize, p: Ptr<i32>) { par for i in 0usize..n { out[i] = p } }",
+            "E0422",
+        ),
+        (
             "self_iter_and_write_same_vec",
             "pub fn f(mut out: Vec<u64>) { par for i, v in out { out[i] = v + 1u64 } }",
             "E0421",
@@ -76,26 +81,6 @@ fn disjoint_write_rejects_all_aliasing_and_non_index_patterns() {
             "self_iter_mut_array",
             "pub fn f() { let mut arr = [1i32; 8]\npar for i, v in arr { arr[i] = v + i.to_i32() } }",
             "E0421",
-        ),
-        (
-            "vec_string_disjoint_write",
-            "pub fn f(mut out: Vec<String>, n: usize) { par for i in 0usize..n { out[i] = \"updated\" } }",
-            "E0422",
-        ),
-        (
-            "mut_slice_string_disjoint_write",
-            "pub fn f(mut out: [String], n: usize) { par for i in 0usize..n { out[i] = \"updated\" } }",
-            "E0422",
-        ),
-        (
-            "vec_vec_disjoint_write",
-            "pub fn f(mut out: Vec<Vec<u64>>, n: usize) { let empty: Vec<u64> = Vec.new()\npar for i in 0usize..n { out[i] = empty } }",
-            "E0422",
-        ),
-        (
-            "vec_opt_string_disjoint_write",
-            "pub fn f(mut out: Vec<Option<String>>, n: usize) { par for i in 0usize..n { out[i] = .None } }",
-            "E0422",
         ),
     ];
     for (name, src, expected_code) in bad_cases {
@@ -303,7 +288,7 @@ fn spoofed_view_struct_with_mut_slice_is_rejected_by_verifier() {
     merge.block_mut(mb).set_term(Terminator::Return { value: Operand::Const(slime_mir::ConstValue::Unit), span: sp });
     let merge_fid = m.add_function(merge);
     let mut par = Function::new("par", Type::U32, sp);
-    par.intrinsic = Some(MirIntrinsic::ParForReduce { elem_ty: Type::U32, map_leaf: leaf_fid, merge: merge_fid });
+    par.intrinsic = Some(MirIntrinsic::ParForReduce { elem_ty: Type::U32, map_leaf: leaf_fid, merge: merge_fid, disjoint_writes: None });
     m.add_function(par);
 
     let sig_id = m.intern_sig(slime_mir::FuncSig {
@@ -324,4 +309,238 @@ fn spoofed_view_struct_with_mut_slice_is_rejected_by_verifier() {
 
     let err2 = verify_module(&m).expect_err("indirect FuncRef to SharedGet must fail");
     assert!(err2.iter().any(|d| d.code == "E_BORROW_ESCAPE"), "got {err2:?}");
+}
+
+#[test]
+fn disjoint_write_non_copy_owned_types_all_4_backends() {
+    let src = r#"
+struct Row {
+    label: String,
+    xs: Vec<u64>,
+}
+
+fn rewrite_slice(mut s: [String]) {
+    let n = s.len()
+    par for i in 0usize..n {
+        let old_len = s[i].len()
+        s[i] = "len={old_len}:{i}"
+    }
+}
+
+pub fn run_string_vec_and_slice() -> i32 {
+    let mut out: Vec<String> = Vec.with_capacity(64usize)
+    for i in 0usize..64usize {
+        out.push("init-{i}")
+    }
+    par for i in 0usize..64usize {
+        if i % 2usize == 0usize {
+            out[i] = "even-{i}"
+        }
+    }
+    rewrite_slice(mut out[..])
+    for i in 0usize..64usize {
+        let exp_len = if i % 2usize == 0usize {
+            "even-{i}".len()
+        } else {
+            "init-{i}".len()
+        }
+        if out[i] != "len={exp_len}:{i}" {
+            return i.to_i32() + 1
+        }
+    }
+    42
+}
+
+pub fn run_offset_range_and_nested_vecs() -> i32 {
+    let mut cells: Vec<Vec<u64>> = Vec.with_capacity(16usize)
+    for _ in 0usize..16usize {
+        let mut v: Vec<u64> = Vec.new()
+        v.push(99u64)
+        cells.push(v)
+    }
+    let lo = 4usize
+    let hi = 12usize
+    par for i in lo..hi {
+        let mut fresh: Vec<u64> = Vec.with_capacity(2usize)
+        fresh.push(i.to_u64())
+        fresh.push(i.to_u64() * 10u64)
+        cells[i] = fresh
+    }
+    for i in 0usize..16usize {
+        if i >= lo && i < hi {
+            if cells[i].len() != 2usize || cells[i][0] != i.to_u64() || cells[i][1] != i.to_u64() * 10u64 {
+                return 1
+            }
+        } else if cells[i].len() != 1usize || cells[i][0] != 99u64 {
+            return 2
+        }
+    }
+    42
+}
+
+pub fn run_option_struct_and_two_outputs() -> i32 {
+    let mut opts: Vec<Option<String>> = Vec.with_capacity(32usize)
+    let mut rows: Vec<Row> = Vec.with_capacity(32usize)
+    for i in 0usize..32usize {
+        if i % 2usize == 0usize {
+            opts.push(Some("old-{i}"))
+        } else {
+            opts.push(None)
+        }
+        rows.push(Row { label: "r-{i}", xs: Vec.new() })
+    }
+    par for i in 0usize..32usize {
+        if i % 2usize == 0usize {
+            opts[i] = None
+        } else {
+            opts[i] = Some("new-{i}")
+        }
+        let mut xs: Vec<u64> = Vec.with_capacity(1usize)
+        xs.push(i.to_u64() + 5u64)
+        rows[i] = Row { label: "row-{i}", xs: xs }
+    }
+    for i in 0usize..32usize {
+        if i % 2usize == 0usize {
+            if opts[i] != None { return 1 }
+        } else {
+            match opts[i] {
+                Some(s) => {
+                    if s != "new-{i}" { return 2 }
+                },
+                None => { return 3 },
+            }
+        }
+        if rows[i].label != "row-{i}" || rows[i].xs.len() != 1usize || rows[i].xs[0] != i.to_u64() + 5u64 {
+            return 4
+        }
+    }
+    42
+}
+
+pub fn run_fixed_array_and_read_only_mut_param() -> i32 {
+    let mut arr: [String; 4] = ["a", "bb", "ccc", "dddd"]
+    par for i in 0usize..4usize {
+        arr[i] = "arr-{i}-{arr[i].len()}"
+    }
+    for i in 0usize..4usize {
+        if arr[i] != "arr-{i}-{i + 1usize}" {
+            return 1
+        }
+    }
+    let mut readonly_src: Vec<String> = Vec.with_capacity(4usize)
+    let mut dst: Vec<String> = Vec.with_capacity(4usize)
+    for i in 0usize..4usize {
+        readonly_src.push("s{i}")
+        dst.push("empty")
+    }
+    copy_with_ro_slice(readonly_src[..], mut dst[..])
+    for i in 0usize..4usize {
+        if dst[i] != "from-ro-{readonly_src[0].len()}-{i}" {
+            return 2
+        }
+    }
+    42
+}
+
+fn copy_with_ro_slice(src: [String], mut dst: [String]) {
+    let n = dst.len()
+    par for i in 0usize..n {
+        dst[i] = "from-ro-{src[0].len()}-{i}"
+    }
+}
+"#;
+    support::run_4_backends_i32(
+        "s07_par_non_copy",
+        src,
+        &[
+            ("run_string_vec_and_slice", 42),
+            ("run_offset_range_and_nested_vecs", 42),
+            ("run_option_struct_and_two_outputs", 42),
+            ("run_fixed_array_and_read_only_mut_param", 42),
+        ],
+        true,
+    );
+}
+
+#[test]
+fn disjoint_write_non_copy_trap_reclaims_handles_and_rejects_outer_vec_capture() {
+    let bad_capture = "pub fn f(mut out: Vec<Vec<u64>>, n: usize) { let empty: Vec<u64> = Vec.new()\npar for i in 0usize..n { out[i] = empty } }";
+    let parsed = slime_syntax::parse_with_edition(slime_diagnostics::FileId(0), bad_capture, slime_check::Edition::V05);
+    assert!(!parsed.diagnostics.has_errors(), "{:?}", parsed.diagnostics);
+    let hir = slime_hir::lower_module(slime_hir::ModuleId(0), &parsed.module);
+    assert!(!hir.diagnostics.has_errors(), "{:?}", hir.diagnostics);
+    let check = slime_check::check_module_with_options(
+        &hir,
+        slime_check::PointerWidth::W64,
+        slime_check::Edition::V05,
+        None,
+        false,
+    );
+    assert!(!check.diagnostics.has_errors(), "{:?}", check.diagnostics);
+    let lower_err = slime_lower::lower_to_mir_with_embed_root(
+        "bad_capture",
+        &hir,
+        &check,
+        slime_lower::BuildProfile::Dev,
+        None,
+    )
+    .expect_err("capturing outer Vec<u64> in par for must be rejected at lowering");
+    assert!(
+        lower_err.iter().any(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0323")),
+        "expected E0323, got {lower_err:?}"
+    );
+
+    let trap_src = r#"
+pub fn trap_mid_chunk() -> i32 {
+    let mut out: Vec<String> = Vec.with_capacity(32usize)
+    for i in 0usize..32usize {
+        out.push("orig-{i}")
+    }
+    par for i in 0usize..32usize {
+        let _tmp = "scratch-{i}"
+        out[i] = "updated-{i}"
+        if i == 13usize {
+            assert false
+        }
+    }
+    0
+}
+"#;
+    let mir = support::compile_mir_opts(
+        "s07_par_non_copy_trap",
+        trap_src,
+        slime_check::PointerWidth::W64,
+        slime_check::Edition::V05,
+        None,
+        false,
+    );
+    let mut session = slime_cranelift::LiveSession::new(
+        mir,
+        slime_cranelift::JitOptions {
+            verify_mode: slime_cranelift::VerifyMode::Structural,
+            verify_memory: true,
+            ..Default::default()
+        },
+    )
+    .expect("compile");
+    session.trace_collections();
+    let err = session
+        .call_by_name("trap_mid_chunk", vec![])
+        .expect_err("must trap");
+    assert!(
+        matches!(err, slime_cranelift::CraneliftError::Trap { code: slime_mir::TrapCode::AssertFailed, .. }),
+        "got {err:?}"
+    );
+    let (_created, _released) = session
+        .collection_releases()
+        .expect("collection trace must stay complete across par for trap unwind");
+    assert!(
+        session.alloc_count() > 0
+            && session.drop_count() > 0
+            && session.free_count() == session.drop_count(),
+        "expected reclaimed drops on trap: alloc={} free={} drop={}",
+        session.alloc_count(),
+        session.free_count(),
+        session.drop_count()
+    );
 }

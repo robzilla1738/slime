@@ -186,6 +186,7 @@ pub enum MirIntrinsic {
         elem_ty: Type,
         map_leaf: FuncId,
         merge: FuncId,
+        disjoint_writes: Option<Box<ParWriteMeta>>,
     },
     /// T18: Correctly-rounded `asin(f32)` (`0 ULP` CORE-MATH; `llvm.asin.f32 fast` under `@fast_math`).
     FAsinF32,
@@ -201,6 +202,23 @@ pub enum MirIntrinsic {
         extern_id: ExternFnId,
         args: Vec<ExternArgMode>,
     },
+}
+
+/// Metadata describing disjoint mutable write-slice fields in a `par for` environment.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ParWriteMeta {
+    pub env_struct: StructId,
+    pub write_fields: Vec<u32>,
+    pub index_base: ParIndexBase,
+    pub binder_signed_i32: bool,
+}
+
+/// How a `par for` loop converts its chunk index `0..len` into slice indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ParIndexBase {
+    Zero,
+    Const(u64),
+    EnvField(u32),
 }
 
 /// Argument marshaling mode for a scoped single-call [`MirIntrinsic::ExternCall`].

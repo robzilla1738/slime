@@ -428,11 +428,12 @@ fn hash_intrinsic(
                 hash_fid(*fid, self_id, remap, h);
             }
         }
-        Some(MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge }) => {
+        Some(MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge, disjoint_writes }) => {
             5u8.hash(h);
             elem_ty.hash(h);
             hash_fid(*map_leaf, self_id, remap, h);
             hash_fid(*merge, self_id, remap, h);
+            disjoint_writes.hash(h);
         }
         Some(other) => {
             6u8.hash(h);

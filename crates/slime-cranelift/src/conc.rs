@@ -715,6 +715,7 @@ mod atomics;
 mod channels;
 mod intrinsics;
 mod locks;
+mod par_handles;
 mod scope;
 #[cfg(test)]
 mod tests;

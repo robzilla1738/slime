@@ -209,6 +209,12 @@ pub(crate) enum ParLeafMode {
     },
 }
 
+pub(crate) struct ParWriteSpec {
+    write_fields: Vec<u32>,
+    index_base: slime_mir::ParIndexBase,
+    binder_signed_i32: bool,
+}
+
 pub(crate) struct ParReduceSpec<'a> {
     len_u64: Operand,
     ctx_op: Operand,
@@ -219,6 +225,7 @@ pub(crate) struct ParReduceSpec<'a> {
     is_float: bool,
     zero: ConstValue,
     mode: ParLeafMode,
+    writes: Option<ParWriteSpec>,
 }
 
 pub(crate) struct ParRange<'a> {
