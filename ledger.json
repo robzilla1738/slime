@@ -685,12 +685,6 @@
     "tools/traceability"
    ]
   },
-  "X08": {
-   "agent": "helium-x08",
-   "branch": "v0.1.0/work/X08-serve-an-end-to-end-product",
-   "since": "2026-12-31T19:57:25Z",
-   "until": "2027-01-01T07:57:25Z"
-  },
   "Y07": {
    "agent": "helium-y03",
    "branch": "v0.1.0/work/Y07-make-games-and-tools-extensible",
@@ -1202,6 +1196,14 @@
     "crates/slime-vm/src/compute_placement.rs",
     "docs/v0.1.0/evidence/orders/G08"
    ]
+  },
+  "X08": {
+   "agent": "helium-x08",
+   "branch": "v0.1.0/work/X08-serve-an-end-to-end-product",
+   "commit": "674a94e2a70a67767e5c21a3d91820fb918a60c4",
+   "evidence": "docs/v0.1.0/evidence/orders/X08/README.md",
+   "since": "2026-12-31T19:57:25Z",
+   "submitted": "2026-12-31T20:10:39Z"
   },
   "Y03": {
    "agent": "helium-y03",
