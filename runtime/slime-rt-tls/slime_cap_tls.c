@@ -300,6 +300,14 @@ int32_t slime_cap_tls_tlsstream_set_timeout(uint64_t h, uint32_t read_ms, uint32
     return rc;
 }
 
+int32_t slime_cap_tls_tlsstream_poll_ready(uint64_t h, uint32_t interest, uint64_t deadline_ns, uint32_t *out_events) {
+    tls_stm_t *o = (tls_stm_t *)acquire_slot(&s_stm, h);
+    if (!o) return SLIME_TLS_ERR_INVAL;
+    int rc = slime_tls_conn_poll_ready(o->conn, interest, deadline_ns, out_events);
+    release_slot(&s_stm, h, destroy_stm);
+    return rc;
+}
+
 int32_t slime_cap_tls_tlsstream_shutdown(uint64_t h) {
     tls_stm_t *o = (tls_stm_t *)acquire_slot(&s_stm, h);
     if (!o) return SLIME_TLS_ERR_INVAL;

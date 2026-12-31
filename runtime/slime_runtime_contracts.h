@@ -1566,6 +1566,15 @@ SLIME_RT_CONTRACT(
 SLIME_RT_CONTRACT(
     "slime-rt-io",
     uint32_t,
+    slime_cap_net_tcp_connect_host_phased,
+    (const uint8_t *host, uint64_t host_len, uint32_t port, uint64_t dns_dl, uint64_t conn_timeout_ns, uint64_t *out_h),
+    "host=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); out_h=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
+    "returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds",
+    "any thread (capability provider uses pthread_once and internal locks; process startup state)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
     slime_cap_net_tcp_listen,
     (uint32_t ip_be, uint32_t port, uint64_t *out_h),
     "out_h=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
@@ -1603,6 +1612,15 @@ SLIME_RT_CONTRACT(
     "slime-rt-io",
     uint32_t,
     slime_cap_net_tcplistener_local_addr,
+    (uint64_t h, uint32_t out_addr[2]),
+    "out_addr=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
+    "returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds",
+    "any thread (capability provider uses pthread_once and internal locks; process startup state)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_cap_net_tcpstream_peer_addr,
     (uint64_t h, uint32_t out_addr[2]),
     "out_addr=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
     "returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds",
@@ -2349,6 +2367,15 @@ SLIME_RT_CONTRACT(
 SLIME_RT_CONTRACT(
     "slime-rt-io",
     slime_io_err_t,
+    slime_net_v1_tcp_connect_host_phased,
+    (slime_net_v1_t *net, const char *host, size_t host_len, uint32_t port, uint64_t dns_deadline_ns, uint64_t connect_timeout_ns, uint64_t *out_stream),
+    "net=borrowed_opaque (caller-owned slime_net_v1_t borrowed for this call; callee does not free); host=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); out_stream=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)",
+    "returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds",
+    "any thread (net/listener/stream internal mutex); destroy only after concurrent calls stop"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    slime_io_err_t,
     slime_net_v1_tcp_connect_host_with_addrs,
     (slime_net_v1_t *net, const char *host, size_t host_len, uint32_t port, const struct sockaddr_storage *addrs, size_t addr_count, uint64_t deadline_ns, uint64_t *out_stream),
     "net=borrowed_opaque (caller-owned slime_net_v1_t borrowed for this call; callee does not free); host=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); addrs=borrowed_in (read-only pointer to sockaddr_storage; caller retains ownership for the call); out_stream=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)",
@@ -2378,6 +2405,15 @@ SLIME_RT_CONTRACT(
     slime_io_err_t,
     slime_net_v1_tcp_local_addr,
     (const slime_net_v1_t *net, uint64_t listener, slime_sockaddr_t *out_addr),
+    "net=borrowed_in (read-only pointer to slime_net_v1_t; caller retains ownership for the call); out_addr=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
+    "returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds",
+    "any thread (net/listener/stream internal mutex); destroy only after concurrent calls stop"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    slime_io_err_t,
+    slime_net_v1_tcp_peer_addr,
+    (const slime_net_v1_t *net, uint64_t stream, slime_sockaddr_t *out_addr),
     "net=borrowed_in (read-only pointer to slime_net_v1_t; caller retains ownership for the call); out_addr=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
     "returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds",
     "any thread (net/listener/stream internal mutex); destroy only after concurrent calls stop"
@@ -5594,6 +5630,15 @@ SLIME_RT_CONTRACT(
 SLIME_RT_CONTRACT(
     "slime-rt-tls",
     int32_t,
+    slime_cap_tls_tlsstream_poll_ready,
+    (uint64_t h, uint32_t interest, uint64_t deadline_ns, uint32_t *out_events),
+    "out_events=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)",
+    "returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present",
+    "single thread per tls stream handle (caller serializes same stream)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tls",
+    int32_t,
     slime_cap_tls_tlsstream_read,
     (uint64_t h, uint8_t *buf, uint64_t cap, uint64_t *out_n),
     "buf=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_n=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)",
@@ -5689,6 +5734,15 @@ SLIME_RT_CONTRACT(
     "conn=borrowed_in (read-only pointer to slime_tls_conn_t; caller retains ownership for the call); buf=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
     "returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present",
     "single thread per connection if concurrent mutation"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tls",
+    int,
+    slime_tls_conn_poll_ready,
+    (slime_tls_conn_t *conn, uint32_t interest, uint64_t deadline_ns, uint32_t *out_events),
+    "conn=borrowed_opaque (caller-owned slime_tls_conn_t borrowed for this call; callee does not free); out_events=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)",
+    "returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present",
+    "single thread per connection (no internal lock)"
 )
 SLIME_RT_CONTRACT(
     "slime-rt-tls",

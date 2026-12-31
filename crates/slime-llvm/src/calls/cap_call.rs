@@ -224,7 +224,19 @@ impl<'a> FnEmitter<'a> {
                     self.cap_store_result_scalar(d, &rc, &out_h, "i64")?;
                 }
             }
-            ("Net", "tcplistener_local_addr") => {
+            ("Net", "tcp_connect_host_phased") => {
+                let (hp, hl) = self.cap_slice_parts(&args[0])?;
+                let (port, _) = self.eval_operand(&args[1])?;
+                let (dns_dl, _) = self.eval_operand(&args[2])?;
+                let (conn_to, _) = self.eval_operand(&args[3])?;
+                let out_h = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {hp}, i64 {hl}, i32 {port}, i64 {dns_dl}, i64 {conn_to}, ptr {out_h})");
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_h, "i64")?;
+                }
+            }
+            ("Net", "tcplistener_local_addr" | "tcpstream_peer_addr") => {
                 let (h, _) = self.eval_operand(&args[0])?;
                 let out_a = self.cap_alloc_slot("[2 x i32]");
                 let rc = self.next_tmp();
@@ -1035,6 +1047,17 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, i32 {rm}, i32 {wm})");
                 if let Some(d) = dst {
                     self.cap_store_result_unit(d, &rc)?;
+                }
+            }
+            ("Tls", "tlsstream_poll_ready") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (interest, _) = self.eval_operand(&args[1])?;
+                let (dl, _) = self.eval_operand(&args[2])?;
+                let out_ev = self.cap_alloc_slot("i32");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, i32 {interest}, i64 {dl}, ptr {out_ev})");
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_ev, "i32")?;
                 }
             }
 

@@ -70,6 +70,7 @@ fn classify_cap_call(cap: &str, method: &str) -> (ExecutionClass, &'static str) 
             | "tcp_listen_addr"
             | "tcp_connect"
             | "tcp_connect_host"
+            | "tcp_connect_host_phased"
             | "tcplistener_accept"
             | "tcpstream_read_into"
             | "tcpstream_write",

@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef PATH_MAX
@@ -32,7 +33,11 @@ extern uint32_t slime_cap_net_tcp_listen_addr(const uint8_t *addr, uint64_t len,
 extern uint32_t slime_cap_net_tcp_connect(uint32_t ip_be, uint32_t port, uint64_t dl, uint64_t *out_h);
 extern uint32_t slime_cap_net_tcp_connect_host(
     const uint8_t *host, uint64_t host_len, uint32_t port, uint64_t dl, uint64_t *out_h);
+extern uint32_t slime_cap_net_tcp_connect_host_phased(
+    const uint8_t *host, uint64_t host_len, uint32_t port,
+    uint64_t dns_dl, uint64_t conn_timeout_ns, uint64_t *out_h);
 extern uint32_t slime_cap_net_tcplistener_local_addr(uint64_t h, uint32_t out_addr[2]);
+extern uint32_t slime_cap_net_tcpstream_peer_addr(uint64_t h, uint32_t out_addr[2]);
 extern uint32_t slime_cap_net_tcplistener_accept(
     uint64_t h, uint64_t dl, uint64_t *out_stream, uint32_t out_addr[2]);
 extern uint32_t slime_cap_net_tcpstream_read(
@@ -147,13 +152,24 @@ static void check_net_ipv6_loopback_roundtrip(void) {
     assert(slime_cap_net_tcp_connect_host((const uint8_t *)"::1", 3u, addr[1], UINT64_MAX, &cli) == SLIME_IO_OK);
     uint32_t peer[2] = { 0, 0 };
     assert(slime_cap_net_tcplistener_accept(l, UINT64_MAX, &srv, peer) == SLIME_IO_OK);
+    uint32_t cli_peer[2] = { 0, 0 }, srv_peer[2] = { 0, 0 };
+    assert(slime_cap_net_tcpstream_peer_addr(cli, cli_peer) == SLIME_IO_OK && cli_peer[1] == addr[1]);
+    assert(slime_cap_net_tcpstream_peer_addr(srv, srv_peer) == SLIME_IO_OK && srv_peer[1] == peer[1]);
+    assert(slime_cap_net_tcpstream_peer_addr(0u, cli_peer) == SLIME_IO_ERR_STALE_HANDLE);
+    assert(slime_cap_net_tcpstream_peer_addr(cli, NULL) == SLIME_IO_ERR_INVALID_INPUT);
     uint64_t wn = 0, rn = 0;
     assert(slime_cap_net_tcpstream_write(cli, (const uint8_t *)"hi6", 3u, UINT64_MAX, &wn) == SLIME_IO_OK && wn == 3u);
     uint8_t buf[8];
     assert(slime_cap_net_tcpstream_read(srv, buf, sizeof(buf), UINT64_MAX, &rn) == SLIME_IO_OK && rn == 3u);
     assert(memcmp(buf, "hi6", 3u) == 0);
     assert(slime_cap_net_tcpstream_close(cli) == SLIME_IO_OK);
+    assert(slime_cap_net_tcpstream_peer_addr(cli, cli_peer) == SLIME_IO_ERR_STALE_HANDLE);
     assert(slime_cap_net_tcpstream_close(srv) == SLIME_IO_OK);
+    uint64_t cli_ph = 0;
+    assert(slime_cap_net_tcp_connect_host_phased(
+        (const uint8_t *)"::1", 3u, addr[1], 0u, 500000000ULL, &cli_ph) == SLIME_IO_OK);
+    assert(slime_cap_net_tcpstream_peer_addr(cli_ph, cli_peer) == SLIME_IO_OK && cli_peer[1] == addr[1]);
+    assert(slime_cap_net_tcpstream_close(cli_ph) == SLIME_IO_OK);
     assert(slime_cap_net_tcplistener_close(l) == SLIME_IO_OK);
 
     /* Hostname "localhost" is denied by hostname anti-SSRF even when granted. */
@@ -226,6 +242,78 @@ static void check_ssrf_blocklist_and_mixed_addrs(void) {
     slime_net_v1_destroy(n);
 }
 
+static int g_phased_dns_calls = 0;
+static int g_phased_wait_called = 0;
+static uint64_t g_phased_after_dns_ns = 0;
+static uint64_t g_phased_captured_conn_dl = 0;
+
+static uint64_t test_mono_ns(void) {
+    struct timespec ts;
+    assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int phased_slow_dns_hook(
+    const char *host, uint16_t port, struct sockaddr_storage **out_addrs, size_t *out_count) {
+    (void)host;
+    g_phased_dns_calls++;
+    struct timespec req = { 0, 120000000L };
+    nanosleep(&req, NULL);
+    struct sockaddr_storage *a = (struct sockaddr_storage *)calloc(1, sizeof(*a));
+    assert(a);
+    *a = make_ip_ss("192.0.2.1", port);
+    *out_addrs = a;
+    *out_count = 1u;
+    g_phased_after_dns_ns = test_mono_ns();
+    return 0;
+}
+
+static int phased_capture_wait_hook(int fd, short events, uint64_t deadline_ns, short *out_revents) {
+    (void)fd; (void)events; (void)out_revents;
+    g_phased_wait_called = 1;
+    g_phased_captured_conn_dl = deadline_ns;
+    return -2;
+}
+
+static void check_peer_addr_and_phased_dns(void) {
+    slime_net_v1_t *n = NULL;
+    assert(slime_net_v1_create_with_grant("connect:phased.example:443", 8u, &n) == SLIME_IO_OK);
+    slime_sockaddr_t out_a;
+    uint64_t out_s = 0;
+    assert(slime_net_v1_tcp_peer_addr(NULL, 1u, &out_a) == SLIME_IO_ERR_INVALID_INPUT);
+    assert(slime_net_v1_tcp_peer_addr(n, 0u, &out_a) == SLIME_IO_ERR_STALE_HANDLE);
+    assert(slime_net_v1_tcp_peer_addr(n, 1u, NULL) == SLIME_IO_ERR_INVALID_INPUT);
+
+    g_phased_dns_calls = 0;
+    g_phased_wait_called = 0;
+    g_phased_after_dns_ns = 0;
+    g_phased_captured_conn_dl = 0;
+    slime_net_v1_set_dns_hook(phased_slow_dns_hook);
+    slime_net_v1_set_wait_hook(phased_capture_wait_hook);
+    /* Ungranted host must fail before invoking DNS. */
+    assert(slime_net_v1_tcp_connect_host_phased(
+               n, "blocked.example", 15u, 443u, test_mono_ns() + 500000000ULL, 250000000ULL, &out_s)
+           == SLIME_IO_ERR_PERMISSION_DENIED);
+    assert(g_phased_dns_calls == 0);
+    /* Slow DNS (120 ms) under 50 ms DNS deadline times out in phase 1. */
+    assert(slime_net_v1_tcp_connect_host_phased(
+               n, "phased.example", 14u, 443u, test_mono_ns() + 50000000ULL, 250000000ULL, &out_s)
+           == SLIME_IO_ERR_TIMED_OUT);
+    /* Slow DNS (120 ms) under 500 ms DNS deadline completes; connect gets fresh 250 ms budget. */
+    slime_io_err_t prc = slime_net_v1_tcp_connect_host_phased(
+        n, "phased.example", 14u, 443u, test_mono_ns() + 500000000ULL, 250000000ULL, &out_s);
+    assert(g_phased_after_dns_ns > 0u);
+    if (g_phased_wait_called) {
+        assert(prc == SLIME_IO_ERR_TIMED_OUT);
+        assert(g_phased_captured_conn_dl >= g_phased_after_dns_ns + 200000000ULL);
+    } else {
+        assert(prc != SLIME_IO_OK);
+    }
+    slime_net_v1_set_wait_hook(NULL);
+    slime_net_v1_set_dns_hook(NULL);
+    slime_net_v1_destroy(n);
+}
+
 int main(void) {
     char tmpl[] = "/tmp/slime_caps_root_XXXXXX";
     char *root = mkdtemp(tmpl);
@@ -280,6 +368,7 @@ int main(void) {
     run_child(check_net_listen_connect_separation_and_ipv6);
     run_child(check_net_ipv6_loopback_roundtrip);
     check_ssrf_blocklist_and_mixed_addrs();
+    check_peer_addr_and_phased_dns();
 
     printf("ALL runtime/slime-rt-io capability safety tests passed.\n");
     return 0;

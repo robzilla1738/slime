@@ -133,10 +133,8 @@ slime_io_err_t slime_net_v1_tcp_listen_addr(
     size_t addr_len,
     uint64_t *out_listener,
     slime_sockaddr_t *out_bound);
-slime_io_err_t slime_net_v1_tcp_local_addr(
-    const slime_net_v1_t *net,
-    uint64_t listener,
-    slime_sockaddr_t *out_addr);
+slime_io_err_t slime_net_v1_tcp_local_addr(const slime_net_v1_t *net, uint64_t listener, slime_sockaddr_t *out_addr);
+slime_io_err_t slime_net_v1_tcp_peer_addr(const slime_net_v1_t *net, uint64_t stream, slime_sockaddr_t *out_addr);
 /* For accept/connect/read/write/poll_ready: deadline_ns == 0 means non-blocking
  * (returns SLIME_IO_ERR_WOULD_BLOCK immediately); UINT64_MAX means wait indefinitely. */
 slime_io_err_t slime_net_v1_tcp_accept(
@@ -157,6 +155,10 @@ slime_io_err_t slime_net_v1_tcp_connect_host(
     uint32_t port,
     uint64_t deadline_ns,
     uint64_t *out_stream);
+/* Two-phase connect: absolute dns_deadline_ns, then relative connect_timeout_ns after DNS. */
+slime_io_err_t slime_net_v1_tcp_connect_host_phased(
+    slime_net_v1_t *net, const char *host, size_t host_len, uint32_t port,
+    uint64_t dns_deadline_ns, uint64_t connect_timeout_ns, uint64_t *out_stream);
 slime_io_err_t slime_net_v1_tcp_read(
     slime_net_v1_t *net,
     uint64_t stream,

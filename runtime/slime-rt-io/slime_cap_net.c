@@ -124,10 +124,24 @@ uint32_t slime_cap_net_tcp_connect_host(
         cap_net(), (const char *)host, (size_t)host_len, port, dl, out_h);
 }
 
+uint32_t slime_cap_net_tcp_connect_host_phased(
+    const uint8_t *host, uint64_t host_len, uint32_t port, uint64_t dns_dl, uint64_t conn_timeout_ns, uint64_t *out_h) {
+    return (uint32_t)slime_net_v1_tcp_connect_host_phased(cap_net(), (const char *)host, (size_t)host_len, port, dns_dl, conn_timeout_ns, out_h);
+}
+
 uint32_t slime_cap_net_tcplistener_local_addr(uint64_t h, uint32_t out_addr[2]) {
     slime_sockaddr_t addr;
     memset(&addr, 0, sizeof(addr));
     slime_io_err_t rc = slime_net_v1_tcp_local_addr(cap_net(), h, &addr);
+    if (rc == SLIME_IO_OK) pack_addr(addr, out_addr);
+    return (uint32_t)rc;
+}
+
+uint32_t slime_cap_net_tcpstream_peer_addr(uint64_t h, uint32_t out_addr[2]) {
+    if (!out_addr) return (uint32_t)SLIME_IO_ERR_INVALID_INPUT;
+    slime_sockaddr_t addr;
+    memset(&addr, 0, sizeof(addr));
+    slime_io_err_t rc = slime_net_v1_tcp_peer_addr(cap_net(), h, &addr);
     if (rc == SLIME_IO_OK) pack_addr(addr, out_addr);
     return (uint32_t)rc;
 }

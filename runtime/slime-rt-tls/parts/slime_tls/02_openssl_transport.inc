@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <openssl/bn.h>
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <poll.h>
 #endif
 #include <stdatomic.h>
@@ -35,9 +36,8 @@ static uint64_t tls_deadline_from_ms(uint32_t timeout_ms) {
     return (dur > UINT64_MAX - now) ? UINT64_MAX : (now + dur);
 }
 
-static int tls_wait_io(int fd, int ssl_err, uint64_t deadline_ns) {
+static int tls_wait_events(int fd, short events, uint64_t deadline_ns) {
 #if !defined(_WIN32)
-    short events = (ssl_err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
     slime_tls_wait_fn hook = atomic_load_explicit(&g_tls_wait_hook, memory_order_acquire);
     if (hook) {
         int hrc = hook(fd, events, deadline_ns, NULL);
@@ -63,6 +63,15 @@ static int tls_wait_io(int fd, int ssl_err, uint64_t deadline_ns) {
         }
         return 0;
     }
+#else
+    (void)fd; (void)events; (void)deadline_ns;
+    return -1;
+#endif
+}
+
+static int tls_wait_io(int fd, int ssl_err, uint64_t deadline_ns) {
+#if !defined(_WIN32)
+    return tls_wait_events(fd, (ssl_err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT, deadline_ns);
 #else
     (void)fd; (void)ssl_err; (void)deadline_ns;
     return -1;
@@ -424,6 +433,67 @@ int slime_tls_conn_set_timeouts(slime_tls_conn_t *conn, uint32_t read_timeout_ms
     return SLIME_TLS_OK;
 }
 
+int slime_tls_conn_poll_ready(slime_tls_conn_t *conn, uint32_t interest, uint64_t deadline_ns, uint32_t *out_events) {
+#if !defined(_WIN32)
+    if (!conn || !conn->ssl || !out_events || conn->fd < 0 || interest == 0u || (interest & ~15u) != 0u) return SLIME_TLS_ERR_INVAL;
+    *out_events = 0u;
+    int want_r = (interest & (1u | 4u | 8u)) != 0u, want_w = (interest & 2u) != 0u;
+    for (unsigned spins = 0u;;) {
+        uint32_t ev = 0u;
+        int wait_err = SSL_ERROR_WANT_READ;
+        if (want_r) {
+            if (SSL_pending(conn->ssl) > 0) ev |= 1u;
+            else {
+                int flags = fcntl(conn->fd, F_GETFL, 0), flipped = 0;
+                if (flags < 0) return SLIME_TLS_ERR_IO;
+                if (!(flags & O_NONBLOCK)) {
+                    if (fcntl(conn->fd, F_SETFL, flags | O_NONBLOCK) != 0) return SLIME_TLS_ERR_IO;
+                    flipped = 1;
+                }
+                uint8_t b = 0u;
+                errno = 0;
+                ERR_clear_error();
+                int n = SSL_peek(conn->ssl, &b, 1), saved_errno = errno;
+                int ssl_err = (n > 0) ? SSL_ERROR_NONE : SSL_get_error(conn->ssl, n);
+                unsigned long ossl_err = (ssl_err == SSL_ERROR_SSL || ssl_err == SSL_ERROR_SYSCALL) ? ERR_peek_last_error() : 0ul;
+                if (flipped) (void)fcntl(conn->fd, F_SETFL, flags);
+                if (n > 0) ev |= 1u;
+                else if (ssl_err == SSL_ERROR_ZERO_RETURN
+                    || (ssl_err == SSL_ERROR_SYSCALL && saved_errno == 0 && ossl_err == 0ul)
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+                    || (ssl_err == SSL_ERROR_SSL && ERR_GET_REASON(ossl_err) == SSL_R_UNEXPECTED_EOF_WHILE_READING)
+#endif
+                ) { ERR_clear_error(); ev |= 8u; }
+                else if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE
+                    || (ssl_err == SSL_ERROR_SYSCALL && (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK))) {
+                    wait_err = (ssl_err == SSL_ERROR_WANT_WRITE) ? SSL_ERROR_WANT_WRITE : SSL_ERROR_WANT_READ;
+                } else { ERR_clear_error(); ev |= 4u; }
+            }
+        }
+        if (want_w) {
+            struct pollfd pfd = { .fd = conn->fd, .events = POLLOUT, .revents = 0 };
+            int pr = poll(&pfd, 1, 0);
+            if (pr < 0 && errno != EINTR) return SLIME_TLS_ERR_IO;
+            if (pr > 0) {
+                if (pfd.revents & POLLOUT) ev |= 2u;
+                if (pfd.revents & (POLLERR | POLLNVAL)) ev |= 4u;
+                if (pfd.revents & POLLHUP) ev |= 8u;
+            } else if (!want_r) wait_err = SSL_ERROR_WANT_WRITE;
+        }
+        if (ev != 0u) { *out_events = ev; return SLIME_TLS_OK; }
+        if (deadline_ns == 0u || (deadline_ns != UINT64_MAX && tls_now_ns() >= deadline_ns)) return SLIME_TLS_ERR_TIMEOUT;
+        short wait_events = (want_r ? ((wait_err == SSL_ERROR_WANT_WRITE) ? POLLOUT : POLLIN) : 0) | (want_w ? POLLOUT : 0);
+        int w = tls_wait_events(conn->fd, wait_events, deadline_ns);
+        if (w == -2) return SLIME_TLS_ERR_TIMEOUT;
+        if (w < 0) return SLIME_TLS_ERR_IO;
+        if (++spins >= 64u) return SLIME_TLS_ERR_IO;
+    }
+#else
+    (void)conn; (void)interest; (void)deadline_ns; (void)out_events;
+    return SLIME_TLS_ERR_UNSUPPORTED;
+#endif
+}
+
 static int tls_conn_io(
     slime_tls_conn_t *conn,
     uint8_t *rbuf,
@@ -569,6 +639,7 @@ int slime_tls_connect_fd(slime_tls_client_ctx_t *a, int b, const char *c, uint32
 int slime_tls_conn_read(slime_tls_conn_t *a, uint8_t *b, size_t c, size_t *d) { (void)a; (void)b; (void)c; (void)d; return SLIME_TLS_ERR_UNSUPPORTED; }
 int slime_tls_conn_write(slime_tls_conn_t *a, const uint8_t *b, size_t c, size_t *d) { (void)a; (void)b; (void)c; (void)d; return SLIME_TLS_ERR_UNSUPPORTED; }
 int slime_tls_conn_set_timeouts(slime_tls_conn_t *a, uint32_t b, uint32_t c) { (void)a; (void)b; (void)c; return SLIME_TLS_ERR_UNSUPPORTED; }
+int slime_tls_conn_poll_ready(slime_tls_conn_t *a, uint32_t b, uint64_t c, uint32_t *d) { (void)a; (void)b; (void)c; (void)d; return SLIME_TLS_ERR_UNSUPPORTED; }
 int slime_tls_conn_shutdown(slime_tls_conn_t *a) { (void)a; return SLIME_TLS_ERR_UNSUPPORTED; }
 uint16_t slime_tls_conn_version(const slime_tls_conn_t *a) { (void)a; return 0; }
 int slime_tls_conn_alpn(const slime_tls_conn_t *a, char *b, size_t c) { (void)a; (void)b; (void)c; return SLIME_TLS_ERR_UNSUPPORTED; }

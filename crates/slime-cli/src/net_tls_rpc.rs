@@ -44,7 +44,11 @@ extern uint32_t slime_cap_net_tcp_listen_addr(const uint8_t *addr, uint64_t len,
 extern uint32_t slime_cap_net_tcp_connect(uint32_t ip_be, uint32_t port, uint64_t dl, uint64_t *out_h);
 extern uint32_t slime_cap_net_tcp_connect_host(
     const uint8_t *host, uint64_t host_len, uint32_t port, uint64_t dl, uint64_t *out_h);
+extern uint32_t slime_cap_net_tcp_connect_host_phased(
+    const uint8_t *host, uint64_t host_len, uint32_t port,
+    uint64_t dns_dl, uint64_t conn_timeout_ns, uint64_t *out_h);
 extern uint32_t slime_cap_net_tcplistener_local_addr(uint64_t h, uint32_t out_addr[2]);
+extern uint32_t slime_cap_net_tcpstream_peer_addr(uint64_t h, uint32_t out_addr[2]);
 extern uint32_t slime_cap_net_tcplistener_accept(
     uint64_t h, uint64_t dl, uint64_t *out_stream, uint32_t out_addr[2]);
 extern uint32_t slime_cap_net_tcplistener_close(uint64_t h);
@@ -76,6 +80,8 @@ extern int32_t slime_cap_tls_tlsclientctx_free(uint64_t h);
 extern int32_t slime_cap_tls_tlsstream_read(uint64_t h, uint8_t *buf, uint64_t cap, uint64_t *out_n);
 extern int32_t slime_cap_tls_tlsstream_write(uint64_t h, const uint8_t *buf, uint64_t len, uint64_t *out_n);
 extern int32_t slime_cap_tls_tlsstream_set_timeout(uint64_t h, uint32_t read_ms, uint32_t write_ms);
+extern int32_t slime_cap_tls_tlsstream_poll_ready(
+    uint64_t h, uint32_t interest, uint64_t deadline_ns, uint32_t *out_events);
 extern int32_t slime_cap_tls_tlsstream_shutdown(uint64_t h);
 extern uint32_t slime_cap_tls_tlsstream_version(uint64_t h);
 extern void slime_cap_tls_tlsstream_alpn(uint64_t h, const uint8_t **out_ptr, uint64_t *out_len);
@@ -201,6 +207,17 @@ int main(void) {
                 if (len < 8u) break;
                 rc = slime_cap_net_tcpstream_close(rd_u64(buf));
                 break;
+            case 13:
+                if (len < 8u) break;
+                rc = slime_cap_net_tcpstream_peer_addr(rd_u64(buf), pair);
+                write_resp(rc, pair, 8);
+                continue;
+            case 14:
+                if (len < 20u) break;
+                rc = slime_cap_net_tcp_connect_host_phased(
+                    buf + 20, len - 20u, rd_u32(buf), abs_dl(rd_u64(buf + 4)), rd_u64(buf + 12), &u64);
+                write_resp(rc, &u64, 8);
+                continue;
             case 20: {
                 if (len < 12u) break;
                 uint32_t min_v = rd_u32(buf);
@@ -302,6 +319,12 @@ int main(void) {
                 if (len < 8u) break;
                 rc = (uint32_t)slime_cap_tls_tlsstream_close(rd_u64(buf));
                 break;
+            case 35:
+                if (len < 20u) break;
+                rc = (uint32_t)slime_cap_tls_tlsstream_poll_ready(
+                    rd_u64(buf), rd_u32(buf + 8), abs_dl(rd_u64(buf + 12)), &u32);
+                write_resp(rc, &u32, 4);
+                continue;
             default:
                 break;
         }

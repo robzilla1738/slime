@@ -844,6 +844,10 @@ extern "c" {
     // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
     pub fn slime_cap_net_tcp_connect_host(host: Ptr<u8>, host_len: u64, port: u32, dl: u64, out_h: MutPtr<u64>) -> u32
+    // ownership: host=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); out_h=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
+    // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
+    // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
+    pub fn slime_cap_net_tcp_connect_host_phased(host: Ptr<u8>, host_len: u64, port: u32, dns_dl: u64, conn_timeout_ns: u64, out_h: MutPtr<u64>) -> u32
     // ownership: out_h=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
     // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
@@ -864,6 +868,10 @@ extern "c" {
     // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
     pub fn slime_cap_net_tcplistener_local_addr(h: u64, arg1: MutPtr<u32>) -> u32
+    // ownership: out_addr=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
+    // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
+    // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
+    pub fn slime_cap_net_tcpstream_peer_addr(h: u64, arg1: MutPtr<u32>) -> u32
     // ownership: no pointer parameters or return; all values passed by value
     // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
@@ -1192,6 +1200,10 @@ extern "c" {
     // errors: returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (net/listener/stream internal mutex); destroy only after concurrent calls stop
     pub fn slime_net_v1_tcp_connect_host(net: MutPtr<slime_net_v1_t>, host: Ptr<u8>, host_len: usize, port: u32, deadline_ns: u64, out_stream: MutPtr<u64>) -> i32
+    // ownership: net=borrowed_opaque (caller-owned slime_net_v1_t borrowed for this call; callee does not free); host=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); out_stream=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
+    // errors: returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
+    // threads: any thread (net/listener/stream internal mutex); destroy only after concurrent calls stop
+    pub fn slime_net_v1_tcp_connect_host_phased(net: MutPtr<slime_net_v1_t>, host: Ptr<u8>, host_len: usize, port: u32, dns_deadline_ns: u64, connect_timeout_ns: u64, out_stream: MutPtr<u64>) -> i32
     // ownership: net=borrowed_opaque (caller-owned slime_net_v1_t borrowed for this call; callee does not free); host=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); addrs=borrowed_in (read-only pointer to sockaddr_storage; caller retains ownership for the call); out_stream=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (net/listener/stream internal mutex); destroy only after concurrent calls stop
@@ -1208,6 +1220,10 @@ extern "c" {
     // errors: returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (net/listener/stream internal mutex); destroy only after concurrent calls stop
     pub fn slime_net_v1_tcp_local_addr(net: Ptr<slime_net_v1_t>, listener: u64, out_addr: MutPtr<slime_sockaddr_t>) -> i32
+    // ownership: net=borrowed_in (read-only pointer to slime_net_v1_t; caller retains ownership for the call); out_addr=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
+    // errors: returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
+    // threads: any thread (net/listener/stream internal mutex); destroy only after concurrent calls stop
+    pub fn slime_net_v1_tcp_peer_addr(net: Ptr<slime_net_v1_t>, stream: u64, out_addr: MutPtr<slime_sockaddr_t>) -> i32
     // ownership: net=borrowed_opaque (caller-owned slime_net_v1_t borrowed for this call; callee does not free); out_events=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (net/listener/stream internal mutex); destroy only after concurrent calls stop
@@ -2648,6 +2664,10 @@ extern "c" {
     // errors: returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present
     // threads: any thread (handle table mutex; closes stream once)
     pub fn slime_cap_tls_tlsstream_close(h: u64) -> i32
+    // ownership: out_events=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
+    // errors: returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present
+    // threads: single thread per tls stream handle (caller serializes same stream)
+    pub fn slime_cap_tls_tlsstream_poll_ready(h: u64, interest: u32, deadline_ns: u64, out_events: MutPtr<u32>) -> i32
     // ownership: buf=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_n=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present
     // threads: single thread per tls stream handle (caller serializes same stream)
@@ -2692,6 +2712,10 @@ extern "c" {
     // errors: returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present
     // threads: single thread per connection if concurrent mutation
     pub fn slime_tls_conn_peer_cert_serial_hex(conn: Ptr<slime_tls_conn_t>, buf: MutPtr<u8>, cap: usize) -> i32
+    // ownership: conn=borrowed_opaque (caller-owned slime_tls_conn_t borrowed for this call; callee does not free); out_events=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
+    // errors: returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present
+    // threads: single thread per connection (no internal lock)
+    pub fn slime_tls_conn_poll_ready(conn: MutPtr<slime_tls_conn_t>, interest: u32, deadline_ns: u64, out_events: MutPtr<u32>) -> i32
     // ownership: conn=borrowed_opaque (caller-owned slime_tls_conn_t borrowed for this call; callee does not free); buf=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_read=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present
     // threads: single thread per connection (no internal lock)
