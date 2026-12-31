@@ -636,8 +636,9 @@ pub fn emit_kotlin_package(
     });
     let needs_slice_param = module.functions.iter().any(|f| {
         f.params.iter().any(|p| {
-            jni_is_composite(module, &p.ty)
-                && jni_type_contains(module, &p.ty, &|t| matches!(t, AbiType::Slice { .. }))
+            matches!(p.ty, AbiType::Slice { .. })
+                || (jni_is_composite(module, &p.ty)
+                    && jni_type_contains(module, &p.ty, &|t| matches!(t, AbiType::Slice { .. })))
         })
     });
     let needs_slice_ret = module.functions.iter().any(|f| {
@@ -767,6 +768,9 @@ pub fn emit_kotlin_package(
              \x20   void *p = (*env)->GetDirectBufferAddress(env, bb);\n\
              \x20   jlong cap = (*env)->GetDirectBufferCapacity(env, bb);\n\
              \x20   if (!p || cap < 0) { slime_jni_throw_iae(env, \"zero-copy Slime slice requires a direct ByteBuffer\"); return 0; }\n\
+             \x20   if (esz == 0u || (uint64_t)cap > (uint64_t)SIZE_MAX) { slime_jni_throw_iae(env, \"slice byte length overflow\"); return 0; }\n\
+             \x20   if (((uint64_t)cap % (uint64_t)esz) != 0u) { slime_jni_throw_iae(env, \"slice byte length is not a multiple of element size\"); return 0; }\n\
+             \x20   if (cap > 0 && ((uintptr_t)p % esz) != 0u) { slime_jni_throw_iae(env, \"slice direct ByteBuffer pointer is misaligned\"); return 0; }\n\
              \x20   *out_ptr = p; *out_len = (size_t)cap / esz;\n\
              \x20   return 1;\n\
              }\n\n",
@@ -776,7 +780,7 @@ pub fn emit_kotlin_package(
         jni_c.push_str(
             "static jobject slime_jni_slice_from_c(JNIEnv *env, const void *ptr, size_t len, size_t esz) {\n\
              \x20   if (!ptr || len == 0u) return NULL;\n\
-             \x20   if (len > (size_t)0x7fffffffffffffffULL / esz) { slime_jni_throw_iae(env, \"slice byte length overflow\"); return NULL; }\n\
+             \x20   if (esz == 0u || len > (size_t)0x7fffffffffffffffULL / esz) { slime_jni_throw_iae(env, \"slice byte length overflow\"); return NULL; }\n\
              \x20   return (*env)->NewDirectByteBuffer(env, (void *)(uintptr_t)ptr, (jlong)(len * esz));\n\
              }\n\n",
         );
@@ -1137,24 +1141,19 @@ pub fn emit_kotlin_package(
             match &p.ty {
                 AbiType::Slice { elem, mutable } => {
                     let sname = format!("Slime{}", module.mangle_type_name(&p.ty));
+                    let esz = elem_size_hint(elem);
                     let _ = writeln!(jni_c, "    void *_ptr_{} = NULL;", p.name);
-                    let _ = writeln!(jni_c, "    jlong _cap_{} = 0;", p.name);
-                    let _ = writeln!(jni_c, "    if ({name}) {{", name = p.name);
-                    let _ = writeln!(jni_c, "        _ptr_{} = (*env)->GetDirectBufferAddress(env, {name});", p.name, name = p.name);
-                    let _ = writeln!(jni_c, "        _cap_{} = (*env)->GetDirectBufferCapacity(env, {name});", p.name, name = p.name);
-                    let _ = writeln!(jni_c, "        if (!_ptr_{} || _cap_{} < 0) {{", p.name, p.name);
+                    let _ = writeln!(jni_c, "    size_t _len_{} = 0u;", p.name);
+                    let _ = writeln!(jni_c, "    if (!slime_jni_slice_to_c(env, {}, {esz}u, &_ptr_{}, &_len_{})) {{", p.name, p.name, p.name);
                     for name in &str_cleanups {
-                        let _ = writeln!(jni_c, "            if (_sarr_{name} && _s_{name}) (*env)->ReleaseByteArrayElements(env, _sarr_{name}, _s_{name}, JNI_ABORT);");
-                        let _ = writeln!(jni_c, "            if (_sarr_{name}) (*env)->DeleteLocalRef(env, _sarr_{name});");
+                        let _ = writeln!(jni_c, "        if (_sarr_{name} && _s_{name}) (*env)->ReleaseByteArrayElements(env, _sarr_{name}, _s_{name}, JNI_ABORT);");
+                        let _ = writeln!(jni_c, "        if (_sarr_{name}) (*env)->DeleteLocalRef(env, _sarr_{name});");
                     }
                     if needs_tmp {
-                        jni_c.push_str("            slime_jni_tmp_free(&_tmp);\n");
+                        jni_c.push_str("        slime_jni_tmp_free(&_tmp);\n");
                     }
-                    let _ = writeln!(jni_c, "            slime_jni_throw_iae(env, \"zero-copy Slime slice requires a direct ByteBuffer\");");
-                    let _ = writeln!(jni_c, "            return{default_ret};");
-                    jni_c.push_str("        }\n    }\n");
-                    let esz = elem_size_hint(elem);
-                    let _ = writeln!(jni_c, "    size_t _len_{} = _cap_{} > 0 ? (size_t)_cap_{} / {esz}u : 0u;", p.name, p.name, p.name);
+                    let _ = writeln!(jni_c, "        return{default_ret};");
+                    jni_c.push_str("    }\n");
                     let cast = if *mutable { "" } else { "const " };
                     let _ = writeln!(jni_c, "    {sname} _slice_{} = {{ ({cast}{} *)_ptr_{}, _len_{} }};", p.name, c_elem_hint(elem), p.name, p.name);
                     call_args.push(format!("_slice_{}", p.name));
@@ -1449,7 +1448,8 @@ fn emit_jni_array_to_c(
     }
     if let Some((jarr_ty, je_ty, reg, _)) = jni_prim_array_info(module, elem) {
         let c_ty = c_scalar_cast(elem);
-        let _ = writeln!(out, "{ind}{{ {je_ty} *_abuf = ({je_ty} *)malloc((size_t){len}u * sizeof({je_ty}));");
+        let _ = writeln!(out, "{ind}{{ if ((size_t){len}u > SIZE_MAX / sizeof({je_ty})) {{ slime_jni_throw_iae(env, \"array byte length overflow\"); {on_err} }}");
+        let _ = writeln!(out, "{ind}  {je_ty} *_abuf = ({je_ty} *)malloc((size_t){len}u * sizeof({je_ty}));");
         let _ = writeln!(out, "{ind}  if (!_abuf) {{ {on_err} }}");
         let _ = writeln!(out, "{ind}  (*env)->Get{reg}ArrayRegion(env, ({jarr_ty}){jarr}, 0, (jsize){len}u, _abuf);");
         let _ = writeln!(out, "{ind}  if ((*env)->ExceptionCheck(env)) {{ free(_abuf); {on_err} }}");
@@ -1583,7 +1583,8 @@ fn emit_jni_array_from_c(
         let _ = writeln!(out, "{ind}{jarr_ty} {jvar} = (*env)->New{new_suf}Array(env, (jsize){len}u);");
         let _ = writeln!(out, "{ind}if (!{jvar}) {{ {on_err} }}");
         if len > 0 {
-            let _ = writeln!(out, "{ind}{{ {je_ty} *_abuf = ({je_ty} *)malloc((size_t){len}u * sizeof({je_ty}));");
+            let _ = writeln!(out, "{ind}{{ if ((size_t){len}u > SIZE_MAX / sizeof({je_ty})) {{ (*env)->DeleteLocalRef(env, {jvar}); slime_jni_throw_iae(env, \"array byte length overflow\"); {on_err} }}");
+            let _ = writeln!(out, "{ind}  {je_ty} *_abuf = ({je_ty} *)malloc((size_t){len}u * sizeof({je_ty}));");
             let _ = writeln!(out, "{ind}  if (!_abuf) {{ (*env)->DeleteLocalRef(env, {jvar}); {on_err} }}");
             let _ = writeln!(out, "{ind}  for (size_t _ai = 0u; _ai < (size_t){len}u; _ai++) {{");
             match elem {

@@ -572,3 +572,198 @@ func TestRichTypes(t *testing.T) {
     eprintln!("P07_GO_RICH=PASS (GOEXPERIMENT=cgocheck2 + go vet)");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn p07_kotlin_slice_alignment_truncation_and_array_mul_overflow_guards() {
+    let mut m = ExportModule::new("ktsafe");
+    let sid = m.add_struct(AbiStruct {
+        name: "Wrap".to_owned(),
+        fields: vec![
+            AbiField {
+                name: "sl".to_owned(),
+                ty: AbiType::Slice { elem: Box::new(AbiType::I32), mutable: false },
+                doc: None,
+            },
+            AbiField {
+                name: "arr".to_owned(),
+                ty: AbiType::Array(Box::new(AbiType::I64), 3),
+                doc: None,
+            },
+        ],
+        doc: None,
+    });
+    m.add_function(AbiFunc {
+        name: "top_len".to_owned(),
+        export_symbol: "ktsafe_top_len".to_owned(),
+        params: vec![AbiParam {
+            name: "xs".to_owned(),
+            ty: AbiType::Slice { elem: Box::new(AbiType::I32), mutable: false },
+        }],
+        ret: AbiType::U64,
+        no_alloc: true,
+        doc: None,
+    });
+    m.add_function(AbiFunc {
+        name: "wrap_echo".to_owned(),
+        export_symbol: "ktsafe_wrap_echo".to_owned(),
+        params: vec![AbiParam { name: "w".to_owned(), ty: AbiType::Struct(sid) }],
+        ret: AbiType::Struct(sid),
+        no_alloc: false,
+        doc: None,
+    });
+
+    let c_hdr = emit_c_header(&m, &CEmitOptions::default()).expect("emit c header");
+    let kt = emit_kotlin_package(&m, &KotlinEmitOptions::default()).expect("emit kotlin");
+    let jni = &kt.jni_c_src;
+    assert!(jni.contains("esz == 0u || (uint64_t)cap > (uint64_t)SIZE_MAX"));
+    assert!(jni.contains("((uint64_t)cap % (uint64_t)esz) != 0u"));
+    assert!(jni.contains("cap > 0 && ((uintptr_t)p % esz) != 0u"));
+    assert!(jni.contains("esz == 0u || len > (size_t)0x7fffffffffffffffULL / esz"));
+    assert_eq!(jni.matches("SIZE_MAX / sizeof(jlong)").count(), 2, "expected to_c and from_c guards:\n{jni}");
+    assert!(
+        jni.contains("if (!slime_jni_slice_to_c(env, xs, 4u, &_ptr_xs, &_len_xs))"),
+        "top-level slice should reuse slime_jni_slice_to_c:\n{jni}"
+    );
+
+    let dir = temp_dir("kt_ovf");
+    let mock_jni_h = r#"
+#pragma once
+#include <stdint.h>
+typedef uint8_t jboolean;
+typedef int8_t jbyte;
+typedef int16_t jshort;
+typedef int32_t jint;
+typedef int64_t jlong;
+typedef float jfloat;
+typedef double jdouble;
+typedef jint jsize;
+typedef void *jobject;
+typedef jobject jclass;
+typedef jobject jstring;
+typedef jobject jarray;
+typedef jobject jbyteArray;
+typedef jobject jlongArray;
+typedef jobject jobjectArray;
+typedef void *jfieldID;
+typedef void *jmethodID;
+#define JNI_FALSE 0
+#define JNI_TRUE 1
+#define JNIEXPORT
+#define JNICALL
+struct JNINativeInterface_;
+typedef const struct JNINativeInterface_ *JNIEnv;
+struct JNINativeInterface_ {
+    jclass (*FindClass)(JNIEnv *, const char *);
+    jclass (*GetObjectClass)(JNIEnv *, jobject);
+    jmethodID (*GetMethodID)(JNIEnv *, jclass, const char *, const char *);
+    jobject (*NewObject)(JNIEnv *, jclass, jmethodID, ...);
+    jfieldID (*GetFieldID)(JNIEnv *, jclass, const char *, const char *);
+    jobject (*GetObjectField)(JNIEnv *, jobject, jfieldID);
+    jlong (*GetLongField)(JNIEnv *, jobject, jfieldID);
+    void (*SetObjectField)(JNIEnv *, jobject, jfieldID, jobject);
+    jlongArray (*NewLongArray)(JNIEnv *, jsize);
+    jsize (*GetArrayLength)(JNIEnv *, jarray);
+    void (*GetLongArrayRegion)(JNIEnv *, jlongArray, jsize, jsize, jlong *);
+    void (*SetLongArrayRegion)(JNIEnv *, jlongArray, jsize, jsize, const jlong *);
+    void (*DeleteLocalRef)(JNIEnv *, jobject);
+    jint (*ThrowNew)(JNIEnv *, jclass, const char *);
+    jboolean (*ExceptionCheck)(JNIEnv *);
+    void *(*GetDirectBufferAddress)(JNIEnv *, jobject);
+    jlong (*GetDirectBufferCapacity)(JNIEnv *, jobject);
+    jobject (*NewDirectByteBuffer)(JNIEnv *, void *, jlong);
+};
+"#;
+    let body_start = jni.find("#include \"").expect("include header");
+    let stripped = format!(
+        "#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"jni.h\"\n{}",
+        &jni[body_start..]
+    );
+    let harness = r#"
+#include <stdio.h>
+#include "jni.h"
+#include "ktsafe.h"
+extern jlong Java_slime_generated_KtsafeJni_top_1len(JNIEnv *, jclass, jobject);
+extern jobject Java_slime_generated_KtsafeJni_wrap_1echo(JNIEnv *, jclass, jobject);
+
+static int dummy_obj;
+static int dummy_cls;
+static int dummy_fid;
+static int dummy_mid;
+static _Alignas(16) unsigned char backing[32];
+static void *cur_ptr = backing;
+static jlong cur_cap = 16;
+static int throws = 0;
+static int pending = 0;
+
+static jclass m_FindClass(JNIEnv *e, const char *n) { (void)e;(void)n; return &dummy_cls; }
+static jclass m_GetObjectClass(JNIEnv *e, jobject o) { (void)e;(void)o; return &dummy_cls; }
+static jmethodID m_GetMethodID(JNIEnv *e, jclass c, const char *n, const char *s) { (void)e;(void)c;(void)n;(void)s; return &dummy_mid; }
+static jobject m_NewObject(JNIEnv *e, jclass c, jmethodID m, ...) { (void)e;(void)c;(void)m; return &dummy_obj; }
+static jfieldID m_GetFieldID(JNIEnv *e, jclass c, const char *n, const char *s) { (void)e;(void)c;(void)n;(void)s; return &dummy_fid; }
+static jobject m_GetObjectField(JNIEnv *e, jobject o, jfieldID f) { (void)e;(void)o;(void)f; return &dummy_obj; }
+static jlong m_GetLongField(JNIEnv *e, jobject o, jfieldID f) { (void)e;(void)o;(void)f; return 0; }
+static void m_SetObjectField(JNIEnv *e, jobject o, jfieldID f, jobject v) { (void)e;(void)o;(void)f;(void)v; }
+static jlongArray m_NewLongArray(JNIEnv *e, jsize n) { (void)e;(void)n; return &dummy_obj; }
+static jsize m_GetArrayLength(JNIEnv *e, jarray a) { (void)e;(void)a; return 3; }
+static void m_GetLongArrayRegion(JNIEnv *e, jlongArray a, jsize s, jsize n, jlong *b) { (void)e;(void)a;(void)s; for (jsize i = 0; i < n; i++) b[i] = i + 1; }
+static void m_SetLongArrayRegion(JNIEnv *e, jlongArray a, jsize s, jsize n, const jlong *b) { (void)e;(void)a;(void)s;(void)n;(void)b; }
+static void m_DeleteLocalRef(JNIEnv *e, jobject o) { (void)e;(void)o; }
+static jint m_ThrowNew(JNIEnv *e, jclass c, const char *m) { (void)e;(void)c;(void)m; throws++; pending = 1; return 0; }
+static jboolean m_ExceptionCheck(JNIEnv *e) { (void)e; return pending ? JNI_TRUE : JNI_FALSE; }
+static void *m_GetDirectBufferAddress(JNIEnv *e, jobject o) { (void)e;(void)o; return cur_ptr; }
+static jlong m_GetDirectBufferCapacity(JNIEnv *e, jobject o) { (void)e;(void)o; return cur_cap; }
+static jobject m_NewDirectByteBuffer(JNIEnv *e, void *p, jlong n) { (void)e;(void)p;(void)n; return &dummy_obj; }
+
+uint64_t ktsafe_top_len(SlimeSlice_I32 xs) { return (uint64_t)xs.len; }
+Wrap ktsafe_wrap_echo(Wrap w) { return w; }
+
+int main(void) {
+    struct JNINativeInterface_ table = {
+        m_FindClass, m_GetObjectClass, m_GetMethodID, m_NewObject, m_GetFieldID,
+        m_GetObjectField, m_GetLongField, m_SetObjectField, m_NewLongArray,
+        m_GetArrayLength, m_GetLongArrayRegion, m_SetLongArrayRegion,
+        m_DeleteLocalRef, m_ThrowNew, m_ExceptionCheck,
+        m_GetDirectBufferAddress, m_GetDirectBufferCapacity, m_NewDirectByteBuffer
+    };
+    JNIEnv env = &table;
+    // Valid aligned 16-byte buffer -> len 4
+    cur_ptr = backing; cur_cap = 16; throws = 0; pending = 0;
+    if (Java_slime_generated_KtsafeJni_top_1len(&env, NULL, &dummy_obj) != 4 || throws != 0) return 1;
+    // Zero-length buffer -> len 0
+    cur_ptr = backing + 1; cur_cap = 0; throws = 0; pending = 0;
+    if (Java_slime_generated_KtsafeJni_top_1len(&env, NULL, &dummy_obj) != 0 || throws != 0) return 2;
+    // Non-multiple cap (14 % 4 != 0) -> throws on both top-level and composite slice
+    cur_ptr = backing; cur_cap = 14; throws = 0; pending = 0;
+    if (Java_slime_generated_KtsafeJni_top_1len(&env, NULL, &dummy_obj) != 0 || throws != 1) return 3;
+    throws = 0; pending = 0;
+    if (Java_slime_generated_KtsafeJni_wrap_1echo(&env, NULL, &dummy_obj) != NULL || throws != 1) return 4;
+    // Misaligned pointer (backing + 1) -> throws on both top-level and composite slice
+    cur_ptr = backing + 1; cur_cap = 16; throws = 0; pending = 0;
+    if (Java_slime_generated_KtsafeJni_top_1len(&env, NULL, &dummy_obj) != 0 || throws != 1) return 5;
+    throws = 0; pending = 0;
+    if (Java_slime_generated_KtsafeJni_wrap_1echo(&env, NULL, &dummy_obj) != NULL || throws != 1) return 6;
+    // Composite valid roundtrip
+    cur_ptr = backing; cur_cap = 16; throws = 0; pending = 0;
+    if (Java_slime_generated_KtsafeJni_wrap_1echo(&env, NULL, &dummy_obj) == NULL || throws != 0) return 7;
+    return 0;
+}
+"#;
+    fs::write(dir.join("jni.h"), mock_jni_h).expect("write mock jni.h");
+    fs::write(dir.join("ktsafe.h"), c_hdr).expect("write ktsafe.h");
+    fs::write(dir.join("ktsafe_jni.c"), stripped).expect("write ktsafe_jni.c");
+    fs::write(dir.join("harness.c"), harness).expect("write harness.c");
+    let bin = dir.join("harness");
+    let cc = Command::new("clang")
+        .args(["-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-I"])
+        .arg(&dir)
+        .arg(dir.join("ktsafe_jni.c"))
+        .arg(dir.join("harness.c"))
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("clang compile");
+    assert!(cc.status.success(), "clang failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = Command::new(&bin).output().expect("run harness");
+    assert!(run.status.success(), "harness failed rc={:?} stderr={}", run.status.code(), String::from_utf8_lossy(&run.stderr));
+    let _ = fs::remove_dir_all(&dir);
+}
