@@ -43,9 +43,7 @@ INTEROP_HARNESS_FILES = {"runtime/slime-rt-tls/tls_interop_server.c"}
 
 
 def _is_valid_proof_file(proof_rel: str, tier: str) -> bool:
-    if tier == "host_capability" and (
-        proof_rel == "runtime/contracts/check_contracts.py" or proof_rel in INTEROP_HARNESS_FILES
-    ):
+    if tier == "host_capability" and proof_rel in INTEROP_HARNESS_FILES:
         return True
     name = pathlib.Path(proof_rel).name
     return (
