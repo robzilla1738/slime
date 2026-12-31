@@ -983,6 +983,18 @@ impl BindCtx<'_> {
             let Some(bs) = collect_param_bounds(f.get("generics"), tp) else {
                 return 0;
             };
+            // Require at least one crate-defined trait bound proven via `trait.implementations`
+            // so unbounded `<T>` and std-only `<T: Display>` keep emitting `R_BIND_GENERIC_FN`.
+            let has_crate_trait_bound = bs.iter().any(|b| {
+                b.get("trait_bound")
+                    .and_then(|tb| tb.get("trait"))
+                    .and_then(|t| t.get("id"))
+                    .and_then(Json::as_id)
+                    .is_some_and(|tid| !is_allowed_scalar_bound(doc, &tid) && doc.index.contains_key(&tid))
+            });
+            if !has_crate_trait_bound {
+                return 0;
+            }
             param_bounds.push(bs);
         }
         let candidates: Vec<Vec<&'static str>> = if tparams.len() == 1 {
