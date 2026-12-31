@@ -1129,3 +1129,156 @@ fn win64_shared_weak_and_fat_ptr_intrinsics_verify_and_write_sret() {
     let sysv_ir = emit_module(&m, &sysv_opts).expect("emit sysv intrinsics ir").llvm_ir;
     opt_verify(&sysv_ir, "sysv shared/weak/fatptr intrinsics");
 }
+
+#[test]
+fn win64_sret_and_indirect_relax_proved_memory_effects() {
+    let mut m = Module::new("win64_sret_facts");
+
+    // 1. Pure sret-only function: `make_vec3(x: f32) -> Vec3`
+    let mut mk = Function::new("make_vec3", Type::Vec3, sp());
+    mk.is_pub = true;
+    mk.add_param("x", Type::F32, false, sp());
+    let b = mk.add_block();
+    mk.entry_block = b;
+    let out = mk.add_local("out", Type::Vec3, false, sp());
+    mk.blocks[b.index()].push(Statement::Assign {
+        place: Place::local(out),
+        rvalue: Rvalue::Aggregate {
+            kind: slime_mir::AggregateKind::Vec3,
+            operands: vec![
+                Operand::copy_local(slime_mir::LocalId(0)),
+                Operand::Const(ConstValue::F32(2.0)),
+                Operand::Const(ConstValue::F32(3.0)),
+            ],
+        },
+        span: sp(),
+    });
+    mk.blocks[b.index()].set_term(Terminator::Return {
+        value: Operand::copy_local(out),
+        span: sp(),
+    });
+    m.add_function(mk);
+
+    // 2. Pure sret + indirect param: `bump_vec3(v: Vec3) -> Vec3`
+    let mut bump = Function::new("bump_vec3", Type::Vec3, sp());
+    bump.is_pub = true;
+    bump.add_param("v", Type::Vec3, false, sp());
+    let bb = bump.add_block();
+    bump.entry_block = bb;
+    bump.blocks[bb.index()].set_term(Terminator::Return {
+        value: Operand::copy_local(slime_mir::LocalId(0)),
+        span: sp(),
+    });
+    m.add_function(bump);
+
+    // 3. Pure indirect param with scalar return: `read_vec3_x(v: Vec3) -> f32`
+    let mut rx = Function::new("read_vec3_x", Type::F32, sp());
+    rx.is_pub = true;
+    rx.add_param("v", Type::Vec3, false, sp());
+    let rb = rx.add_block();
+    rx.entry_block = rb;
+    let vx = rx.add_local("vx", Type::F32, false, sp());
+    rx.blocks[rb.index()].push(Statement::Assign {
+        place: Place::local(vx),
+        rvalue: Rvalue::Use(Operand::Copy(Place::local(slime_mir::LocalId(0)).field(0))),
+        span: sp(),
+    });
+    rx.blocks[rb.index()].set_term(Terminator::Return {
+        value: Operand::copy_local(vx),
+        span: sp(),
+    });
+    m.add_function(rx);
+
+    // 4. SysV byval param with scalar return: `read_big_x(s: Big24) -> i64`
+    let big_ty = add_struct(&mut m, "Big24", vec![Type::I64, Type::I64, Type::I64]);
+    let mut rbx = Function::new("read_big_x", Type::I64, sp());
+    rbx.is_pub = true;
+    rbx.add_param("s", big_ty, false, sp());
+    let rbb = rbx.add_block();
+    rbx.entry_block = rbb;
+    let sx = rbx.add_local("sx", Type::I64, false, sp());
+    rbx.blocks[rbb.index()].push(Statement::Assign {
+        place: Place::local(sx),
+        rvalue: Rvalue::Use(Operand::Copy(Place::local(slime_mir::LocalId(0)).field(0))),
+        span: sp(),
+    });
+    rbx.blocks[rbb.index()].set_term(Terminator::Return {
+        value: Operand::copy_local(sx),
+        span: sp(),
+    });
+    m.add_function(rbx);
+
+    let attr_body = |ir: &str, name: &str| -> String {
+        let def = def_line(ir, name);
+        let gid = def
+            .rsplit('#')
+            .next()
+            .expect("attr group")
+            .trim()
+            .trim_end_matches('{')
+            .trim();
+        let needle = format!("attributes #{gid} = {{");
+        ir.lines()
+            .find(|l| l.starts_with(&needle))
+            .unwrap_or_else(|| panic!("missing {needle} in:\n{ir}"))
+            .to_owned()
+    };
+
+    let win_opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O3,
+        native_triple: "x86_64-pc-windows-msvc".to_owned(),
+        tree_shake: false,
+        ..CodegenOptions::default()
+    };
+    let win_ir = emit_module(&m, &win_opts).expect("emit win64").llvm_ir;
+    opt_verify(&win_ir, "win64 sret/indirect facts");
+    for name in ["make_vec3", "bump_vec3"] {
+        let body = attr_body(&win_ir, name);
+        assert!(
+            body.contains("memory(argmem: readwrite)") && !body.contains("speculatable"),
+            "{name} must relax to memory(argmem: readwrite) without speculatable: {body}"
+        );
+    }
+    let rx_body = attr_body(&win_ir, "read_vec3_x");
+    assert!(
+        rx_body.contains("memory(argmem: read)") && !rx_body.contains("speculatable"),
+        "read_vec3_x must relax to memory(argmem: read) without speculatable: {rx_body}"
+    );
+
+    if let Ok(mut child) = Command::new("opt")
+        .args(["-passes=default<O3>", "-S"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(win_ir.as_bytes()).expect("write win_ir");
+        }
+        let out = child.wait_with_output().expect("opt wait");
+        assert!(out.status.success(), "opt -O3 failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        let opt_ir = String::from_utf8_lossy(&out.stdout);
+        let mk_sec = opt_ir.split("define void @make_vec3").nth(1).expect("opt make_vec3");
+        let mk_fn = mk_sec.split('}').next().expect("opt make_vec3 body");
+        assert!(
+            mk_fn.contains("store ") && mk_fn.contains("%__sret"),
+            "opt -O3 must preserve sret store in @make_vec3:\n{mk_fn}"
+        );
+    }
+
+    let sysv_opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O3,
+        native_triple: "x86_64-unknown-linux-gnu".to_owned(),
+        tree_shake: false,
+        ..CodegenOptions::default()
+    };
+    let sysv_ir = emit_module(&m, &sysv_opts).expect("emit sysv").llvm_ir;
+    opt_verify(&sysv_ir, "sysv byval facts");
+    let rbx_body = attr_body(&sysv_ir, "read_big_x");
+    assert!(
+        rbx_body.contains("memory(argmem: read)") && !rbx_body.contains("speculatable"),
+        "SysV byval read_big_x must not carry memory(none): {rbx_body}"
+    );
+}
