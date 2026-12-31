@@ -1,0 +1,380 @@
+//! Shared untrusted `@no_alloc` kernel and Linux module core (`packages/kernel/core`).
+//!
+//! Compiled directly to freestanding `riscv32-unknown-none-elf` for the QEMU `virt`
+//! OS kernel AND linked into the Linux kernel module C shim (`packages/kernel/linux_mod`).
+//! Zero `trusted` blocks, zero `extern "c"`, zero raw pointers, zero allocation.
+
+// ============================================================================
+// 1. Sv32 hardware page-table helpers & W^X / privilege validation
+// ============================================================================
+
+pub const PAGE_SIZE: u32 = 4096u32
+pub const PTE_V: u32 = 1u32
+pub const PTE_R: u32 = 2u32
+pub const PTE_W: u32 = 4u32
+pub const PTE_X: u32 = 8u32
+pub const PTE_U: u32 = 16u32
+pub const PTE_G: u32 = 32u32
+pub const PTE_A: u32 = 64u32
+pub const PTE_D: u32 = 128u32
+
+/// Error codes returned across the C <-> Slime ABI (kept in sync with `kernel_abi.h`).
+pub const KERR_OK: i32 = 0i32
+pub const KERR_INVALID_ARG: i32 = 1i32
+pub const KERR_WX_VIOLATION: i32 = 2i32
+pub const KERR_UNALIGNED: i32 = 3i32
+pub const KERR_OOB: i32 = 4i32
+pub const KERR_DMA_BUSY: i32 = 5i32
+pub const KERR_DMA_STALE_SEQ: i32 = 6i32
+pub const KERR_DMA_STATE: i32 = 7i32
+pub const KERR_PRIV_DENIED: i32 = 8i32
+pub const KERR_BAD_CHECKSUM: i32 = 9i32
+pub const KERR_FULL: i32 = 10i32
+pub const KERR_EMPTY: i32 = 11i32
+
+@no_alloc
+@export("sk_sv32_pte_make")
+pub fn sk_sv32_pte_make(pa: u32, flags: u32) -> u32 {
+    if (pa & 0xFFFu32) != 0u32 { return 0u32 }
+    // Enforce W^X: reject any writable + executable leaf mapping.
+    if (flags & PTE_W) != 0u32 && (flags & PTE_X) != 0u32 { return 0u32 }
+    // RISC-V Sv32 forbids write-only mappings (W=1, R=0).
+    if (flags & PTE_W) != 0u32 && (flags & PTE_R) == 0u32 { return 0u32 }
+    ((pa >> 12u32) << 10u32) | (flags & 0x3FFu32) | PTE_V
+}
+
+@no_alloc
+@export("sk_sv32_validate_leaf")
+pub fn sk_sv32_validate_leaf(va: u32, pa: u32, flags: u32) -> i32 {
+    if (va & 0xFFFu32) != 0u32 || (pa & 0xFFFu32) != 0u32 { return KERR_UNALIGNED }
+    if (flags & (PTE_R | PTE_W | PTE_X)) == 0u32 { return KERR_INVALID_ARG }
+    if (flags & PTE_W) != 0u32 && (flags & PTE_X) != 0u32 { return KERR_WX_VIOLATION }
+    if (flags & PTE_W) != 0u32 && (flags & PTE_R) == 0u32 { return KERR_INVALID_ARG }
+    KERR_OK
+}
+
+@no_alloc
+@export("sk_sv32_vpn1")
+pub fn sk_sv32_vpn1(va: u32) -> u32 {
+    (va >> 22u32) & 0x3FFu32
+}
+
+@no_alloc
+@export("sk_sv32_vpn0")
+pub fn sk_sv32_vpn0(va: u32) -> u32 {
+    (va >> 12u32) & 0x3FFu32
+}
+
+@no_alloc
+@export("sk_sv32_satp")
+pub fn sk_sv32_satp(root_table_pa: u32) -> u32 {
+    if (root_table_pa & 0xFFFu32) != 0u32 { return 0u32 }
+    0x80000000u32 | (root_table_pa >> 12u32)
+}
+
+// ============================================================================
+// 2. Bounded DMA descriptor state machine & reset recovery
+// ============================================================================
+
+pub const DMA_CPU_OWNED: u32 = 0u32
+pub const DMA_SUBMITTED: u32 = 1u32
+pub const DMA_COMPLETE: u32 = 2u32
+pub const DMA_CANCELLED: u32 = 3u32
+
+/// Validate a DMA buffer range against alignment, maximum size, and u32 overflow.
+@no_alloc
+@export("sk_dma_validate_range")
+pub fn sk_dma_validate_range(addr: u32, len: u32, max_len: u32, align: u32) -> i32 {
+    if align == 0u32 || (align & (align - 1u32)) != 0u32 { return KERR_INVALID_ARG }
+    if len == 0u32 || len > max_len { return KERR_OOB }
+    if (addr & (align - 1u32)) != 0u32 { return KERR_UNALIGNED }
+    if len > (0xFFFFFFFFu32 - addr) { return KERR_OOB }
+    KERR_OK
+}
+
+/// Transition validation for `submit` (CpuOwned -> Submitted).
+@no_alloc
+@export("sk_dma_can_submit")
+pub fn sk_dma_can_submit(state: u32, addr: u32, len: u32, max_len: u32, align: u32) -> i32 {
+    if state != DMA_CPU_OWNED { return KERR_DMA_BUSY }
+    sk_dma_validate_range(addr, len, max_len, align)
+}
+
+/// Transition validation for device IRQ completion (Submitted -> Complete) with epoch/seq check.
+@no_alloc
+@export("sk_dma_can_complete")
+pub fn sk_dma_can_complete(state: u32, expected_seq: u32, got_seq: u32) -> i32 {
+    if got_seq != expected_seq { return KERR_DMA_STALE_SEQ }
+    if state != DMA_SUBMITTED { return KERR_DMA_STATE }
+    KERR_OK
+}
+
+/// Transition validation for reclaiming a DMA descriptor back to CPU ownership.
+@no_alloc
+@export("sk_dma_can_reclaim")
+pub fn sk_dma_can_reclaim(state: u32, expected_seq: u32, got_seq: u32) -> i32 {
+    if got_seq != expected_seq { return KERR_DMA_STALE_SEQ }
+    if state != DMA_COMPLETE && state != DMA_CANCELLED { return KERR_DMA_BUSY }
+    KERR_OK
+}
+
+/// Advance DMA epoch after device reset so any pre-reset completion is rejected as stale.
+@no_alloc
+@export("sk_dma_next_epoch")
+pub fn sk_dma_next_epoch(epoch: u32) -> u32 {
+    let next = epoch.wrapping_add(1u32)
+    if next == 0u32 { 1u32 } else { next }
+}
+
+// ============================================================================
+// 3. Process scheduler & U-mode syscall validator
+// ============================================================================
+
+pub const MAX_PROCS: u32 = 8u32
+pub const SYS_YIELD: u32 = 1u32
+pub const SYS_GET_TICKS: u32 = 2u32
+pub const SYS_PING: u32 = 3u32
+pub const SYS_EXIT: u32 = 4u32
+pub const SYS_KMOD_ADMIN: u32 = 99u32
+
+/// Fair round-robin next runnable process from an 8-bit `ready_mask`.
+/// Returns `MAX_PROCS` if no process is runnable.
+@no_alloc
+@export("sk_sched_next")
+pub fn sk_sched_next(current: u32, ready_mask: u32) -> u32 {
+    if ready_mask == 0u32 { return MAX_PROCS }
+    let start = if current < MAX_PROCS { current + 1u32 } else { 0u32 }
+    for step in 0u32..MAX_PROCS {
+        let cand = (start + step) & 7u32
+        if ((ready_mask >> cand) & 1u32) != 0u32 {
+            return cand
+        }
+    }
+    MAX_PROCS
+}
+
+/// Validate a syscall number and privilege level (`from_user == 1` for U-mode).
+@no_alloc
+@export("sk_syscall_validate")
+pub fn sk_syscall_validate(num: u32, from_user: u32) -> i32 {
+    if num == SYS_YIELD || num == SYS_GET_TICKS || num == SYS_PING || num == SYS_EXIT {
+        return KERR_OK
+    }
+    if num == SYS_KMOD_ADMIN {
+        return if from_user != 0u32 { KERR_PRIV_DENIED } else { KERR_OK }
+    }
+    KERR_INVALID_ARG
+}
+
+// ============================================================================
+// 4. Network checksums, packet classifiers, and HTTP route matcher
+// ============================================================================
+
+/// RFC 1071 ones'-complement internet checksum over `bytes`.
+@no_alloc
+pub fn inet_checksum_fold(sum_in: u32) -> u16 {
+    let mut s = sum_in
+    while (s >> 16u32) != 0u32 {
+        s = (s & 0xFFFFu32) + (s >> 16u32)
+    }
+    ((s & 0xFFFFu32) ^ 0xFFFFu32).to_u16()
+}
+
+/// Accumulate big-endian 16-bit words for incremental IPv4/ICMP/TCP checksums.
+@no_alloc
+@export("sk_inet_checksum_step")
+pub fn sk_inet_checksum_step(sum_in: u32, hi: u8, lo: u8) -> u32 {
+    sum_in + (hi.to_u32() << 8u32) + lo.to_u32()
+}
+
+@no_alloc
+@export("sk_inet_checksum_finish")
+pub fn sk_inet_checksum_finish(sum_in: u32) -> u32 {
+    inet_checksum_fold(sum_in).to_u32()
+}
+
+/// Classify Ethernet frame EtherType (`0x0806` ARP, `0x0800` IPv4, else `0`).
+@no_alloc
+@export("sk_eth_classify")
+pub fn sk_eth_classify(frame_len: u32, etype_hi: u8, etype_lo: u8) -> u32 {
+    if frame_len < 14u32 || frame_len > 1514u32 { return 0u32 }
+    (etype_hi.to_u32() << 8u32) | etype_lo.to_u32()
+}
+
+/// Validate minimal IPv4 header (version 4, ihl >= 5, total_len within frame).
+@no_alloc
+@export("sk_ipv4_header_valid")
+pub fn sk_ipv4_header_valid(ver_ihl: u8, total_len: u32, avail_len: u32) -> i32 {
+    let ver = (ver_ihl >> 4u32).to_u32()
+    let ihl_bytes = (ver_ihl & 0x0Fu8).to_u32() * 4u32
+    if ver != 4u32 || ihl_bytes < 20u32 || ihl_bytes > total_len { return KERR_INVALID_ARG }
+    if total_len > avail_len { return KERR_OOB }
+    KERR_OK
+}
+
+/// TCP server state transitions (RFC 793 subset for HTTP serving).
+pub const TCP_CLOSED: u32 = 0u32
+pub const TCP_LISTEN: u32 = 1u32
+pub const TCP_SYN_RCVD: u32 = 2u32
+pub const TCP_ESTABLISHED: u32 = 3u32
+pub const TCP_CLOSE_WAIT: u32 = 4u32
+
+pub const TCP_FLAG_FIN: u32 = 0x01u32
+pub const TCP_FLAG_SYN: u32 = 0x02u32
+pub const TCP_FLAG_RST: u32 = 0x04u32
+pub const TCP_FLAG_ACK: u32 = 0x10u32
+
+@no_alloc
+@export("sk_tcp_next_state")
+pub fn sk_tcp_next_state(cur: u32, flags: u32, payload_len: u32) -> u32 {
+    if (flags & TCP_FLAG_RST) != 0u32 { return TCP_LISTEN }
+    if cur == TCP_LISTEN && (flags & TCP_FLAG_SYN) != 0u32 { return TCP_SYN_RCVD }
+    if cur == TCP_SYN_RCVD && (flags & TCP_FLAG_ACK) != 0u32 { return TCP_ESTABLISHED }
+    if cur == TCP_ESTABLISHED && payload_len > 0u32 { return TCP_ESTABLISHED }
+    if cur == TCP_ESTABLISHED && (flags & TCP_FLAG_FIN) != 0u32 { return TCP_CLOSE_WAIT }
+    if cur == TCP_CLOSE_WAIT && (flags & TCP_FLAG_ACK) != 0u32 { return TCP_LISTEN }
+    cur
+}
+
+/// Classify HTTP/1.x GET request path bytes: returns 200 for exact `/`, 404 for other paths, 400 malformed.
+@no_alloc
+@export("sk_http_route_bytes")
+pub fn sk_http_route_bytes(b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8) -> u32 {
+    if b0 != 0x47u8 || b1 != 0x45u8 || b2 != 0x54u8 || b3 != 0x20u8 || b4 != 0x2Fu8 {
+        return 400u32
+    }
+    if b5 == 0x20u8 { return 200u32 }
+    404u32
+}
+
+/// Classify HTTP/1.x GET request target across 12 bytes: 200 for `GET / `, 201 for `GET /health `, 404 other `GET /`, 400 malformed.
+@no_alloc
+@export("sk_http_route_target")
+pub fn sk_http_route_target(
+    b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8,
+    b6: u8, b7: u8, b8: u8, b9: u8, b10: u8, b11: u8,
+    plen: u32,
+) -> u32 {
+    if plen < 6u32 {
+        return 400u32
+    }
+    if b0 != 0x47u8 || b1 != 0x45u8 || b2 != 0x54u8 || b3 != 0x20u8 || b4 != 0x2Fu8 {
+        return 400u32
+    }
+    if b5 == 0x20u8 {
+        return 200u32
+    }
+    if plen >= 12u32
+        && b5 == 0x68u8 && b6 == 0x65u8 && b7 == 0x61u8
+        && b8 == 0x6Cu8 && b9 == 0x74u8 && b10 == 0x68u8 && b11 == 0x20u8
+    {
+        return 201u32
+    }
+    404u32
+}
+
+// ============================================================================
+// 5. Linux kernel module bounded ring-buffer & checksum contract
+// ============================================================================
+
+pub const KMOD_RING_CAP: u32 = 64u32
+
+@no_alloc
+@export("sk_kmod_ring_can_push")
+pub fn sk_kmod_ring_can_push(count: u32, cap: u32, payload_len: u32, max_payload: u32) -> i32 {
+    if cap == 0u32 || cap > KMOD_RING_CAP { return KERR_INVALID_ARG }
+    if payload_len == 0u32 || payload_len > max_payload { return KERR_OOB }
+    if count >= cap { return KERR_FULL }
+    KERR_OK
+}
+
+@no_alloc
+@export("sk_kmod_ring_can_pop")
+pub fn sk_kmod_ring_can_pop(count: u32, cap: u32) -> i32 {
+    if cap == 0u32 || cap > KMOD_RING_CAP { return KERR_INVALID_ARG }
+    if count == 0u32 { return KERR_EMPTY }
+    KERR_OK
+}
+
+/// Deterministic FNV-1a 32-bit digest for block-sector and kmod stress verification.
+@no_alloc
+@export("sk_fnv1a32_step")
+pub fn sk_fnv1a32_step(hash: u32, byte: u8) -> u32 {
+    (hash ^ byte.to_u32()).wrapping_mul(16777619u32)
+}
+
+@no_alloc
+@export("sk_fnv1a32_init")
+pub fn sk_fnv1a32_init() -> u32 {
+    2166136261u32
+}
+
+// ============================================================================
+// Self-tests
+// ============================================================================
+
+test "sv32 enforces W^X, alignment, and write-only rejection" {
+    assert sk_sv32_validate_leaf(0x80000000u32, 0x80000000u32, PTE_R | PTE_X) == KERR_OK
+    assert sk_sv32_validate_leaf(0x80001000u32, 0x80001000u32, PTE_R | PTE_W | PTE_U) == KERR_OK
+    assert sk_sv32_validate_leaf(0x80001000u32, 0x80001000u32, PTE_R | PTE_W | PTE_X) == KERR_WX_VIOLATION
+    assert sk_sv32_validate_leaf(0x80001004u32, 0x80001000u32, PTE_R) == KERR_UNALIGNED
+    assert sk_sv32_validate_leaf(0x80001000u32, 0x80001000u32, PTE_W) == KERR_INVALID_ARG
+    assert sk_sv32_pte_make(0x80000000u32, PTE_R | PTE_W | PTE_X) == 0u32
+    assert sk_sv32_satp(0x80010000u32) == 0x80080010u32
+    assert sk_sv32_vpn1(0x80401000u32) == 513u32
+    assert sk_sv32_vpn0(0x80401000u32) == 1u32
+}
+
+test "dma state machine rejects overflow, stale seq, and double submit" {
+    assert sk_dma_can_submit(DMA_CPU_OWNED, 0x80020000u32, 512u32, 4096u32, 16u32) == KERR_OK
+    assert sk_dma_can_submit(DMA_SUBMITTED, 0x80020000u32, 512u32, 4096u32, 16u32) == KERR_DMA_BUSY
+    assert sk_dma_can_submit(DMA_CPU_OWNED, 0xFFFFFF00u32, 512u32, 4096u32, 16u32) == KERR_OOB
+    assert sk_dma_can_submit(DMA_CPU_OWNED, 0x80020003u32, 512u32, 4096u32, 16u32) == KERR_UNALIGNED
+    assert sk_dma_can_complete(DMA_SUBMITTED, 7u32, 6u32) == KERR_DMA_STALE_SEQ
+    assert sk_dma_can_complete(DMA_SUBMITTED, 7u32, 7u32) == KERR_OK
+    assert sk_dma_can_reclaim(DMA_SUBMITTED, 7u32, 7u32) == KERR_DMA_BUSY
+    assert sk_dma_can_reclaim(DMA_COMPLETE, 7u32, 7u32) == KERR_OK
+    assert sk_dma_can_reclaim(DMA_CANCELLED, 8u32, 8u32) == KERR_OK
+    assert sk_dma_next_epoch(0xFFFFFFFFu32) == 1u32
+}
+
+test "scheduler, syscall guard, rfc1071 checksum, tcp, and http" {
+    assert sk_sched_next(0u32, 0b00000101u32) == 2u32
+    assert sk_sched_next(2u32, 0b00000101u32) == 0u32
+    assert sk_sched_next(0u32, 0u32) == MAX_PROCS
+    assert sk_syscall_validate(SYS_GET_TICKS, 1u32) == KERR_OK
+    assert sk_syscall_validate(SYS_KMOD_ADMIN, 1u32) == KERR_PRIV_DENIED
+    assert sk_syscall_validate(SYS_KMOD_ADMIN, 0u32) == KERR_OK
+
+    // RFC 1071 example sum
+    let mut s = 0u32
+    s = sk_inet_checksum_step(s, 0x00u8, 0x01u8)
+    s = sk_inet_checksum_step(s, 0xf2u8, 0x03u8)
+    s = sk_inet_checksum_step(s, 0xf4u8, 0xf5u8)
+    s = sk_inet_checksum_step(s, 0xf6u8, 0xf7u8)
+    assert sk_inet_checksum_finish(s) == 0x220Du32
+
+    assert sk_tcp_next_state(TCP_LISTEN, TCP_FLAG_SYN, 0u32) == TCP_SYN_RCVD
+    assert sk_tcp_next_state(TCP_SYN_RCVD, TCP_FLAG_ACK, 0u32) == TCP_ESTABLISHED
+    assert sk_tcp_next_state(TCP_ESTABLISHED, TCP_FLAG_FIN, 0u32) == TCP_CLOSE_WAIT
+    assert sk_http_route_bytes(0x47u8, 0x45u8, 0x54u8, 0x20u8, 0x2Fu8, 0x20u8) == 200u32
+    assert sk_http_route_bytes(0x47u8, 0x45u8, 0x54u8, 0x20u8, 0x2Fu8, 0x68u8) == 404u32
+    assert sk_http_route_bytes(0x47u8, 0x45u8, 0x54u8, 0x20u8, 0x2Fu8, 0x78u8) == 404u32
+    assert sk_http_route_bytes(0x50u8, 0x4Fu8, 0x53u8, 0x54u8, 0x20u8, 0x2Fu8) == 400u32
+    assert sk_http_route_target(
+        0x47u8, 0x45u8, 0x54u8, 0x20u8, 0x2Fu8, 0x68u8,
+        0x65u8, 0x61u8, 0x6Cu8, 0x74u8, 0x68u8, 0x20u8, 12u32,
+    ) == 201u32
+    assert sk_http_route_target(
+        0x47u8, 0x45u8, 0x54u8, 0x20u8, 0x2Fu8, 0x68u8,
+        0x61u8, 0x63u8, 0x6Bu8, 0x20u8, 0x48u8, 0x54u8, 12u32,
+    ) == 404u32
+    assert sk_http_route_target(
+        0x47u8, 0x45u8, 0x54u8, 0x20u8, 0x2Fu8, 0x68u8,
+        0x65u8, 0x61u8, 0x6Cu8, 0x74u8, 0x68u8, 0x78u8, 12u32,
+    ) == 404u32
+    assert sk_http_route_target(
+        0x42u8, 0x41u8, 0x44u8, 0x0Du8, 0x0Au8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u32,
+    ) == 400u32
+}
