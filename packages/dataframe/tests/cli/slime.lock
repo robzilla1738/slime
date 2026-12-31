@@ -24,16 +24,16 @@ origin = "path"
 [[package]]
 name = "dataframe"
 version = "0.1.0"
-source = "sha256:30fcd113800fb8e121fca6db7db444c3c91d2f665947ee7480318faf588b41e5"
-sha256 = "30fcd113800fb8e121fca6db7db444c3c91d2f665947ee7480318faf588b41e5"
+source = "sha256:2a653fdc9b85b731221e63518bb80110c3e71bded91f67b3adb22a24a3e363f8"
+sha256 = "2a653fdc9b85b731221e63518bb80110c3e71bded91f67b3adb22a24a3e363f8"
 dependencies = ["csv_table", "ring_stats"]
 origin = "path"
 
 [[package]]
 name = "dataframe_cli"
 version = "0.1.0"
-source = "sha256:086b3d2d6cd816e7085435eaf9fd018b59034bb2e2740875ccfcc80e18c4f1e1"
-sha256 = "086b3d2d6cd816e7085435eaf9fd018b59034bb2e2740875ccfcc80e18c4f1e1"
+source = "sha256:30455ab42271d97a12ce9f55eeac5f2d25d557ff87581d9089257d1e0b064401"
+sha256 = "30455ab42271d97a12ce9f55eeac5f2d25d557ff87581d9089257d1e0b064401"
 dependencies = ["dataframe", "orders_pkg"]
 capabilities = ["Console", "Fs", "Process"]
 origin = "path"

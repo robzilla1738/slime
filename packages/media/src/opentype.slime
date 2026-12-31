@@ -1164,3 +1164,118 @@ pub fn gpos_pair_adjust(data: [u8], first_gid: u16, second_gid: u16, limits: Med
     }
     gpos_pair_adjust_table(data, gpos, first_gid, second_gid, limits)
 }
+
+/// Applies OpenType `GSUB` LookupType 4 Format 1 (`LigatureSubst`) substitutions
+/// to a glyph ID slice with strict offset, component count, and overflow checks.
+pub fn apply_gsub_ligature(data: [u8], gids: [u16], limits: MediaLimits) -> Result<Vec<u16>, MediaError> {
+    let mut cur: Vec<u16> = Vec.with_capacity(gids.len())
+    let mut gi = 0usize
+    while gi < gids.len() {
+        cur.push(gids[gi])
+        gi += 1usize
+    }
+    let tables = parse_sfnt_tables(data, limits)?
+    let Some(gsub) = find_table(tables.as_slice(), tag4(71u8, 83u8, 85u8, 66u8)) else {
+        return Ok(cur)
+    }
+    let (list_off, end) = ot_lookup_list_offset(data, gsub)?
+    let lcount = read_u16_be(data, list_off)?.to_usize()
+    if end.saturating_sub(list_off + 2usize) < lcount * 2usize {
+        return Err(media_err(.Truncated, list_off + 2usize, 1020u32))
+    }
+    let mut li = 0usize
+    while li < lcount && li < limits.max_chunks {
+        let lrel = read_u16_be(data, list_off + 2usize + li * 2usize)?.to_usize()
+        let loff = checked_add_usize(list_off, lrel, list_off)?
+        if end.saturating_sub(loff) < 6usize {
+            return Err(media_err(.Truncated, loff, 1021u32))
+        }
+        let ltype = read_u16_be(data, loff)?
+        let scount = read_u16_be(data, loff + 4usize)?.to_usize()
+        if ltype == 4u16 {
+            if end.saturating_sub(loff + 6usize) < scount * 2usize {
+                return Err(media_err(.Truncated, loff + 6usize, 1022u32))
+            }
+            let mut next: Vec<u16> = Vec.with_capacity(cur.len())
+            let mut idx = 0usize
+            while idx < cur.len() {
+                let mut matched = false
+                let mut si = 0usize
+                while si < scount && si < limits.max_chunks && !matched {
+                    let srel = read_u16_be(data, loff + 6usize + si * 2usize)?.to_usize()
+                    let soff = checked_add_usize(loff, srel, loff)?
+                    if end.saturating_sub(soff) < 6usize {
+                        return Err(media_err(.Truncated, soff, 1023u32))
+                    }
+                    let sfmt = read_u16_be(data, soff)?
+                    if sfmt == 1u16 {
+                        let cov_off = checked_add_usize(soff, read_u16_be(data, soff + 2usize)?.to_usize(), soff)?
+                        let set_cnt = read_u16_be(data, soff + 4usize)?.to_usize()
+                        if end.saturating_sub(soff + 6usize) < set_cnt * 2usize {
+                            return Err(media_err(.Truncated, soff + 6usize, 1024u32))
+                        }
+                        let cidx = ot_coverage_index(data, cov_off, end, cur[idx])?
+                        if cidx >= 0i32 {
+                            let ci = cidx.to_usize()
+                            if ci >= set_cnt {
+                                return Err(media_err(.InvalidData, soff + 4usize, 1025u32))
+                            }
+                            let lset_rel = read_u16_be(data, soff + 6usize + ci * 2usize)?.to_usize()
+                            let lset_off = checked_add_usize(soff, lset_rel, soff)?
+                            if end.saturating_sub(lset_off) < 2usize {
+                                return Err(media_err(.Truncated, lset_off, 1026u32))
+                            }
+                            let lig_cnt = read_u16_be(data, lset_off)?.to_usize()
+                            if end.saturating_sub(lset_off + 2usize) < lig_cnt * 2usize {
+                                return Err(media_err(.Truncated, lset_off + 2usize, 1027u32))
+                            }
+                            let mut lgi = 0usize
+                            while lgi < lig_cnt && lgi < limits.max_chunks && !matched {
+                                let lig_rel = read_u16_be(data, lset_off + 2usize + lgi * 2usize)?.to_usize()
+                                let lig_off = checked_add_usize(lset_off, lig_rel, lset_off)?
+                                if end.saturating_sub(lig_off) < 4usize {
+                                    return Err(media_err(.Truncated, lig_off, 1028u32))
+                                }
+                                let lig_gid = read_u16_be(data, lig_off)?
+                                let comp_cnt = read_u16_be(data, lig_off + 2usize)?.to_usize()
+                                if comp_cnt == 0usize {
+                                    return Err(media_err(.InvalidData, lig_off + 2usize, 1029u32))
+                                }
+                                let tail_cnt = comp_cnt - 1usize
+                                if end.saturating_sub(lig_off + 4usize) < tail_cnt * 2usize {
+                                    return Err(media_err(.Truncated, lig_off + 4usize, 1030u32))
+                                }
+                                if cur.len() - idx >= comp_cnt {
+                                    let mut all_ok = true
+                                    let mut ti = 0usize
+                                    while ti < tail_cnt {
+                                        let want = read_u16_be(data, lig_off + 4usize + ti * 2usize)?
+                                        if cur[idx + 1usize + ti] != want {
+                                            all_ok = false
+                                            break
+                                        }
+                                        ti += 1usize
+                                    }
+                                    if all_ok {
+                                        next.push(lig_gid)
+                                        idx += comp_cnt
+                                        matched = true
+                                    }
+                                }
+                                lgi += 1usize
+                            }
+                        }
+                    }
+                    si += 1usize
+                }
+                if !matched {
+                    next.push(cur[idx])
+                    idx += 1usize
+                }
+            }
+            cur = next
+        }
+        li += 1usize
+    }
+    Ok(cur)
+}

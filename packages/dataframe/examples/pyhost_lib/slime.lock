@@ -24,8 +24,8 @@ origin = "path"
 [[package]]
 name = "dataframe"
 version = "0.1.0"
-source = "sha256:30fcd113800fb8e121fca6db7db444c3c91d2f665947ee7480318faf588b41e5"
-sha256 = "30fcd113800fb8e121fca6db7db444c3c91d2f665947ee7480318faf588b41e5"
+source = "sha256:2a653fdc9b85b731221e63518bb80110c3e71bded91f67b3adb22a24a3e363f8"
+sha256 = "2a653fdc9b85b731221e63518bb80110c3e71bded91f67b3adb22a24a3e363f8"
 dependencies = ["csv_table", "ring_stats"]
 origin = "path"
 
