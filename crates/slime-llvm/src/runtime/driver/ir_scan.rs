@@ -1,6 +1,20 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+/// Sum and largest frame in the emitted stack guards, before LLVM can
+/// optimize out dead allocas. Debug metadata may follow the call.
+pub(super) fn guarded_ir_frames(llvm_ir: &str) -> (u64, u64) {
+    const MARKER: &str = "@llvm.uadd.with.overflow.i64(i64 %__slime_saved_stack, i64 ";
+    llvm_ir
+        .lines()
+        .filter(|line| line.trim_start().starts_with('%'))
+        .filter_map(|line| line.split_once(MARKER))
+        .filter_map(|(_, rest)| rest.split_once(')')?.0.parse::<u64>().ok())
+        .fold((0u64, 0u64), |(sum, max), frame| {
+            (sum.saturating_add(frame), max.max(frame))
+        })
+}
+
 /// Collects external `@symbol` identifiers referenced in LLVM IR bodies,
 /// skipping comments, quoted string literals, `declare` lines, and symbols
 /// defined within the module itself.

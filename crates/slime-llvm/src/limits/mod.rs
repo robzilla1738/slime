@@ -10,7 +10,7 @@ use crate::emit::{llvm_type_size_align, Target, TrapMode};
 /// Native/Wasm32 stack-tracking threshold (`8 KiB`): even at `DEFAULT_MAX_CALL_DEPTH = 512`,
 /// frames below `8 KiB` total `< 4 MiB < DEFAULT_MAX_STACK_BYTES (6 MiB)`, so small app
 /// functions pay zero code-size or compile-time overhead while big frames stay guarded.
-const LLVM_STACK_FRAME_TRACK_THRESHOLD_BYTES: u64 = 8192;
+pub(crate) const LLVM_STACK_FRAME_TRACK_THRESHOLD_BYTES: u64 = 8192;
 
 /// Compute conservative alloca byte footprint for a MIR function on `target`.
 pub(crate) fn function_frame_bytes(m: &Module, f: &Function, target: Target) -> u64 {

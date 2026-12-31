@@ -71,3 +71,32 @@ fn single_large_frame_runs_and_has_room_for_the_guard() {
     std::fs::remove_file(bin).expect("clean up probe");
     assert!(status.success(), "{status:?}");
 }
+
+#[test]
+fn embedding_reserve_accounts_for_largest_prologue_once() {
+    use slime_llvm::driver::windows_stack_reserve;
+
+    assert_eq!(
+        windows_stack_reserve("define void @plain() { ret void }"),
+        None
+    );
+    let depth = "%__slime_saved_depth = load i32, ptr @__slime_depth, align 4";
+    let base = windows_stack_reserve(depth).expect("recursive module");
+    assert!(base >= slime_mir::DEFAULT_TASK_STACK_MAX_BYTES as u64);
+    let opts = CodegenOptions {
+        target: Target::Native,
+        native_triple: "x86_64-pc-windows-msvc".to_owned(),
+        opt_level: OptLevel::O0,
+        trap_mode: TrapMode::TrapCode,
+        ..Default::default()
+    };
+    let ir = emit_module(&module(), &opts)
+        .expect("emit Windows probe")
+        .llvm_ir;
+    assert_eq!(windows_stack_reserve(&ir), Some(base + u64::from(FRAME)));
+    let with_debug = format!("{ir}\n  %next = call {{ i64, i1 }} @llvm.uadd.with.overflow.i64(i64 %__slime_saved_stack, i64 2097152), !dbg !9\n");
+    assert_eq!(
+        windows_stack_reserve(&with_debug),
+        Some(base + 2 * u64::from(FRAME))
+    );
+}

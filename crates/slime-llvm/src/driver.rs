@@ -108,6 +108,25 @@ fn compile_cr_math_objects_with_cc(
     Ok(cr_objs)
 }
 
+/// Windows stack reservation in bytes for a module with stack or depth guards.
+/// The PE header supplies this reserve for the executable's main thread and
+/// threads using the process default. A library cannot resize a caller's stack.
+/// Hosts should provision this much available stack on each calling thread,
+/// plus their own stack use. A module with no guards returns `None`.
+pub fn windows_stack_reserve(llvm_ir: &str) -> Option<u64> {
+    let (_, largest) = ir_scan::guarded_ir_frames(llvm_ir);
+    if largest == 0 && !llvm_ir.contains("%__slime_saved_depth =") {
+        return None;
+    }
+    // The native stack includes runtime headroom above the 6 MiB limit.
+    // Small, untracked frames can coexist with the tracked frames. Windows
+    // probes one more frame before the first IR instruction can check it.
+    let small_frames = u64::from(slime_mir::DEFAULT_MAX_CALL_DEPTH)
+        * crate::limits::LLVM_STACK_FRAME_TRACK_THRESHOLD_BYTES;
+    let reserve = slime_mir::DEFAULT_TASK_STACK_MAX_BYTES as u64 + small_frames;
+    Some(reserve.saturating_add(largest))
+}
+
 /// Compiles emitted LLVM IR to a native executable linked against a minimal trap shim
 /// and an optional C driver `harness_c` (which can define `main` and call exported Slime functions).
 ///
@@ -599,6 +618,13 @@ pub fn compile_native_with_link_mode(
     let is_win = is_windows_triple(triple);
     let is_msvc = is_win && triple.contains("msvc");
     if is_win {
+        if let Some(bytes) = windows_stack_reserve(&staged_ir) {
+            cap_link_args.push(if is_msvc {
+                format!("-Wl,/STACK:{bytes}")
+            } else {
+                format!("-Wl,--stack,{bytes}")
+            });
+        }
         if is_msvc {
             cap_cflags.push("-D_CRT_SECURE_NO_WARNINGS".to_owned());
             if let Some(dir) = &compat_include {
