@@ -1,0 +1,17 @@
+//! Standalone script entrypoint sharing the exact same `slime` compiler as notebooks.
+
+use dataframe.{OrderRow, order_revenue_sum_cols, order_status_filtered_sum_cols}
+
+pub fn main() uses { Console } {
+    let mut cols = columns.<OrderRow>.with_capacity(3u32)
+    cols.push(OrderRow { id: 1i64, customer_id: 10i64, region: 1u32, status: 1u32, amount_cents: 1500i64, qty: 2i64, discount_bps: 0i64, ts_ms: 100i64 })
+    cols.push(OrderRow { id: 2i64, customer_id: 11i64, region: 2u32, status: 0u32, amount_cents: 900i64, qty: 1i64, discount_bps: 0i64, ts_ms: 200i64 })
+    cols.push(OrderRow { id: 3i64, customer_id: 12i64, region: 1u32, status: 1u32, amount_cents: 500i64, qty: 4i64, discount_bps: 0i64, ts_ms: 300i64 })
+    let rev = order_revenue_sum_cols(cols.project(amount_cents, qty))
+    let paid = order_status_filtered_sum_cols(cols.project(status, amount_cents), 1u32)
+    let mut s = String.from("rev=")
+    s.push_u64_dec(rev.to_u64())
+    s.push_str(" paid=")
+    s.push_u64_dec(paid.to_u64())
+    println(s.as_str())
+}
