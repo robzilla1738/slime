@@ -1,0 +1,129 @@
+[
+  {
+    "number": 2,
+    "source": "https://github.com/robzilla1738/slime/issues/2",
+    "updated_at": "2026-12-27T15:53:31Z",
+    "state": "open",
+    "body_sha256": "55d1b2f5cd1b734225e31ad69a70a97815922eb397d69e306a5ec422d99bf357",
+    "claims": [
+      "P0-1 L02,R04 | Non-copy Vec slice inside a borrowed forwarder",
+      "P0-2 L04,S01 | Trait type identity through tasks and nested references",
+      "P0-3 L04,P01 | Alias transparency across packages",
+      "P0-4 G01,G06 | Vertical coordinates and combined texture sampler portability",
+      "P0-5 R09,S01 | JIT task teardown and owned enum vector payloads",
+      "P1-1 B02 | Parallel LLVM translation units on a large project",
+      "P1-2 B04 | Development optimization profile and build time",
+      "P1-3 B04,C03 | Explicit VM test step budget",
+      "P1-4 B04 | Reuse checked and compiled filtered test artifacts",
+      "P2-1 R06,L04 | Sibling modules without cycles",
+      "P2-2a L03 | Derived clone and equality on non-copy values",
+      "P2-2b L07 | Complete checked integer conversion matrix",
+      "P2-2c L07 | Option comparisons for compound values",
+      "P2-2d D04 | String byte access and slicing",
+      "P2-2e D03 | Loop keyword with expression bodies",
+      "P2-3a L09 | Capability-controlled filesystem and binary streams",
+      "P2-3b P08 | Embedded binary data on every supported target",
+      "P2-3c G01 | Shader math built-ins and target parity"
+    ]
+  },
+  {
+    "number": 3,
+    "source": "https://github.com/robzilla1738/slime/issues/3",
+    "updated_at": "2026-12-27T17:12:47Z",
+    "state": "open",
+    "body_sha256": "ef1d2dd0d0a2d01f812590e95d3231a1f80825d72b92a28e296309aa38d835c7",
+    "claims": [
+      "1 L12,T06 | Valid programs remain formattable",
+      "2 V01 | Reject invalid struct operators before lowering",
+      "3 L03 | Diagnose or implement requested Clone derivation",
+      "4 T06,L09 | Vec method suggestions resolve",
+      "5 B04 | JIT tests share compilation work",
+      "6 L12 | Break excessive line lengths under canonical formatting",
+      "7 L02,D04 | Shorten a string view without extending a loan",
+      "8 L02 | Swap or replace values behind mutable parameters",
+      "9 T06 | User diagnostics hide compiler internals"
+    ]
+  },
+  {
+    "number": 5,
+    "source": "https://github.com/robzilla1738/slime/issues/5",
+    "updated_at": "2026-12-27T19:39:16Z",
+    "state": "open",
+    "body_sha256": "5341934f0b4fc70da992d4d81b980b7c7dc556a1769a8a9e483314e94fd6a291",
+    "claims": [
+      "1 V01,L07 | Lower accepted float min and max expressions",
+      "2 V01 | Match expressions as vector factors",
+      "3 L07 | Default integer receiver resolution",
+      "4 V01,G01 | Shader check and build diagnostics agree",
+      "5 G01 | Binding identity across entry points",
+      "6 G01,T06 | Point at the divergent sample",
+      "7 T06 | Actionable and terminating diagnostic hints",
+      "8 G04 | GLSL ES generation for WebGL2",
+      "abi P04,Q05 | Explain raw and mutable slice ABI and trap decoding at allocator entry"
+    ]
+  },
+  {
+    "number": 6,
+    "source": "https://github.com/robzilla1738/slime/issues/6",
+    "updated_at": "2026-12-27T23:12:29Z",
+    "state": "open",
+    "body_sha256": "b932c671a97c40f2091cb94dcebb93962d4fd09a0c2b15c745b73fc8ca0ea89c",
+    "claims": [
+      "1 B05 | Strip production binaries with trace support",
+      "2 R15,P01 | Detect stale lockfiles after dependency edits",
+      "3 B02,P08 | Automatic codegen units on a stock Mac",
+      "4 P01 | Enforce minimum compiler version in dependencies",
+      "5 B04 | Quantify JIT verification overhead",
+      "6 L09 | Report current working directory via Process",
+      "7 P08,Q04 | Document compiler and linker tool prerequisites accurately",
+      "desktop X02,X03 | Desktop template checklist for starting folder, trailing slash, keyboard focus and quit events"
+    ]
+  },
+  {
+    "number": 7,
+    "source": "https://github.com/robzilla1738/slime/issues/7",
+    "updated_at": "2026-12-28T03:07:40Z",
+    "state": "open",
+    "body_sha256": "3f42c132f769a512abeeedfc6b62d1dcdbc9f894d9cf86f5f5a6376b97a7f130",
+    "claims": [
+      "1 R14,T06 | Retain atan during automatic spelling corrections",
+      "2 R17 | Reject invalid main instead of silently building an empty executable",
+      "3 S07,G03 | Measured multicore parallel loops",
+      "4 L12 | Interpolated calls unaffected by declaration order",
+      "5 L07,V01 | Fast math inverse trig, atan2 and pow",
+      "6 L07 | Trigonometric cost with large arguments",
+      "7 P04,P08 | Imported structs in C and Windows builds",
+      "8 R06,P01 | Check and test library packages independently",
+      "9 R17 | Native traps report sources and fail visibly",
+      "10 L05,T06 | Diagnose misspelled constants in patterns",
+      "11 R04,L02 | Mutable and read aliases in the same invocation",
+      "12 L04 | Avoid namespace collisions",
+      "13 P08,Q04 | Cross-build desktop applications for other hosts",
+      "14 T06 | Repair misleading messages and suggestions",
+      "15a L07,G01 | Consistent scalar and vector CPU and shader functions",
+      "15b D04 | Decode owned strings from UTF-8 bytes",
+      "15c L07 | Float-to-integer ceiling and floor",
+      "15d G01 | Preserve original shader entry names across modules",
+      "15e P04,Q05 | Document direct SDL pointer bridge operations"
+    ]
+  },
+  {
+    "number": 8,
+    "source": "https://github.com/robzilla1738/slime/issues/8",
+    "updated_at": "2026-12-28T05:22:04Z",
+    "state": "open",
+    "body_sha256": "90127fdbfd1e423b8d243598411b9d05caed2a4b7384c807223608636f592941",
+    "claims": [
+      "1 X05 | Common asset schema and before measurements",
+      "2 X05 | General authoring operations independent of an asset",
+      "3 X05 | Evaluate the emitted, posed triangle geometry",
+      "4 X05 | Visual and machine-readable feedback for failed constraints",
+      "5 X05 | Transfer geometry tools to unseen assets",
+      "offline X05,Q04 | Offline regeneration, three policies, native and web agreement, GPU deformation",
+      "cost X05,B05 | Matched image, startup, memory, generation and frame-time measurements",
+      "briefs X05,T09 | Paired five unseen briefs and three runs each, at least 12 of 15 in two revisions",
+      "human X05,T09 | Blinded visual comparison with reviewer reasons",
+      "palm X05 | Prior palm penetration 15.53 mm ±0.1 against capped triangles at 807049b2, then full surface check"
+    ]
+  }
+]
