@@ -71,11 +71,13 @@ SLIME="$SLIME" python3 -m unittest tools/bootstrap/tests/test_z04_ddc.py -v
 
 ### 3. Unit Tests (`tools/bootstrap/tests/test_z04_ddc.py`)
 
-- `test_absolute_work_dir_rejected` ... `ok`
-- `test_clean_ddc_and_env_reproducibility` ... `ok`
-- `test_missing_compiler_fails_closed` ... `ok`
-- `test_planted_thompson_trojan_fools_naive_but_caught_by_ddc` ... `ok`
-- Total: `4/4 OK` in `45.219 s`.
+- `TestZ04Ddc` (`SLIME` required): `test_absolute_work_dir_rejected`, `test_clean_ddc_and_env_reproducibility`, `test_missing_compiler_fails_closed`, `test_planted_thompson_trojan_fools_naive_but_caught_by_ddc` ... all `ok`.
+- `TestZ04DdcValidation` (runs without `SLIME`): `test_work_traversal_dot_and_symlink_rejected_for_both_subcommands` (`""`, `"."`, `".."`, `"../__z04_escape_probe__"`, `"sub/../../__z04_escape_probe__"`, symlink, `"/tmp/z04_abs"` all exit `2` cleanly), `test_missing_or_duplicate_cc_rejected_for_both_subcommands` (missing, existing+missing, duplicate `--cc` all exit `2` cleanly) ... all `ok`.
+- Round 2 total: `6/6 OK` in `69.960 s` (Round 1 was `4/4 OK` in `45.219 s`).
+
+### 4. Round 2 Review Fixes
+
+- Shared `resolve_work_dir` and `resolve_inputs` helpers in `tools/bootstrap/ddc_verify.py` so both `verify` and `trojan-test` reject empty/absolute/symlink/`..`/`.` `--work` paths and missing or duplicate `--cc` flags with exit code `2` before any `rmtree` or build step.
 
 ## Gaps and Open Items (Honest Accounting — No Nerfs)
 

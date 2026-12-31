@@ -80,5 +80,55 @@ class TestZ04Ddc(unittest.TestCase):
                 shutil.rmtree(p)
 
 
+class TestZ04DdcValidation(unittest.TestCase):
+    """Fail-closed CLI validation tests (do not require SLIME to run)."""
+
+    def test_work_traversal_dot_and_symlink_rejected_for_both_subcommands(self) -> None:
+        fake_slime = Path(sys.executable)
+        symlink_name = ".z04_test_symlink"
+        symlink_path = ROOT / symlink_name
+        escape_path = ROOT.parent / "__z04_escape_probe__"
+        try:
+            if symlink_path.is_symlink() or symlink_path.exists():
+                symlink_path.unlink()
+            symlink_path.symlink_to(ROOT / "compiler")
+            for sub in ("verify", "trojan-test"):
+                for bad_work in ("", ".", "..", "../__z04_escape_probe__", "sub/../../__z04_escape_probe__", symlink_name, "/tmp/z04_abs"):
+                    r = subprocess.run(
+                        [sys.executable, str(DDC), sub, "--slime", str(fake_slime), "--work", bad_work],
+                        cwd=ROOT,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(r.returncode, 2, msg=f"{sub} --work {bad_work!r}: rc={r.returncode} stderr={r.stderr}")
+                    self.assertFalse(escape_path.exists(), msg=f"{sub} created path outside ROOT for {bad_work!r}")
+                    self.assertTrue((ROOT / "compiler").exists(), msg=f"{sub} touched symlink target")
+        finally:
+            if symlink_path.is_symlink():
+                symlink_path.unlink()
+            if escape_path.exists():
+                shutil.rmtree(escape_path)
+
+    def test_missing_or_duplicate_cc_rejected_for_both_subcommands(self) -> None:
+        fake_slime = Path(sys.executable)
+        cc_existing = "/usr/bin/clang" if os.access("/usr/bin/clang", os.X_OK) else shutil.which("cc")
+        self.assertIsNotNone(cc_existing, "expected at least one host C compiler")
+        assert cc_existing is not None
+        for sub in ("verify", "trojan-test"):
+            for cc_args in (
+                ["--cc", "/nonexistent/slime-z04-missing-clang"],
+                ["--cc", cc_existing, "--cc", "/nonexistent/slime-z04-missing-clang"],
+                ["--cc", cc_existing, "--cc", cc_existing],
+            ):
+                r = subprocess.run(
+                    [sys.executable, str(DDC), sub, "--slime", str(fake_slime), *cc_args, "--work", ".z04_test_cc"],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r.returncode, 2, msg=f"{sub} {cc_args}: rc={r.returncode} stderr={r.stderr}")
+                self.assertFalse((ROOT / ".z04_test_cc").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

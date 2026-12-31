@@ -146,24 +146,49 @@ def build_with_slimec(
     return out_exe, c_file, dt, sha256_file(c_file), sha256_file(out_exe)
 
 
-def verify_ddc(args: argparse.Namespace) -> int:
+def resolve_work_dir(work_arg: str) -> Optional[Path]:
+    if not work_arg:
+        print("error: --work must be a non-empty relative path under the repository root", file=sys.stderr)
+        return None
+    work_rel = Path(work_arg)
+    if work_rel.is_absolute():
+        print("error: --work must be a relative path under the repository root", file=sys.stderr)
+        return None
+    root_resolved = ROOT.resolve()
+    candidate = root_resolved / work_rel
+    if candidate.is_symlink():
+        print("error: --work must not be a symlink", file=sys.stderr)
+        return None
+    work = candidate.resolve()
+    if work == root_resolved or not work.is_relative_to(root_resolved):
+        print("error: --work must stay strictly inside the repository root", file=sys.stderr)
+        return None
+    return work
+
+
+def resolve_inputs(args: argparse.Namespace) -> Optional[Tuple[str, List[str], Path]]:
     slime_bin = args.slime
     if not slime_bin or not os.access(slime_bin, os.X_OK):
         print("error: --slime must point to an executable Rust seed `slime` binary", file=sys.stderr)
-        return 2
+        return None
     ccs = discover_c_compilers(args.cc)
     if not ccs:
         print("error: no usable C compiler found", file=sys.stderr)
-        return 2
+        return None
     if args.cc and len(ccs) < len(args.cc):
-        print("error: one or more requested --cc compilers were not found", file=sys.stderr)
-        return 2
+        print("error: one or more requested --cc compilers were missing or duplicate", file=sys.stderr)
+        return None
+    work = resolve_work_dir(args.work)
+    if work is None:
+        return None
+    return slime_bin, ccs, work
 
-    work_rel = Path(args.work)
-    if work_rel.is_absolute():
-        print("error: --work must be a relative path under the repository root", file=sys.stderr)
+
+def verify_ddc(args: argparse.Namespace) -> int:
+    resolved = resolve_inputs(args)
+    if resolved is None:
         return 2
-    work = ROOT / work_rel
+    slime_bin, ccs, work = resolved
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
@@ -280,21 +305,11 @@ def verify_ddc(args: argparse.Namespace) -> int:
 
 def run_trojan_test(args: argparse.Namespace) -> int:
     """Prove a real self-reproducing Thompson trojan fools `s2 == s3` yet DDC catches it."""
-    slime_bin = args.slime
-    if not slime_bin or not os.access(slime_bin, os.X_OK):
-        print("error: --slime must point to an executable Rust seed `slime` binary", file=sys.stderr)
+    resolved = resolve_inputs(args)
+    if resolved is None:
         return 2
-    ccs = discover_c_compilers(args.cc)
-    if not ccs:
-        print("error: no usable C compiler found", file=sys.stderr)
-        return 2
+    slime_bin, ccs, work = resolved
     primary_cc = ccs[0]
-
-    work_rel = Path(args.work)
-    if work_rel.is_absolute():
-        print("error: --work must be a relative path under the repository root", file=sys.stderr)
-        return 2
-    work = ROOT / work_rel
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
