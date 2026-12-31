@@ -113,6 +113,8 @@ pub struct slime_io_t {}
 pub struct slime_io_v1_fs_t {}
 // opaque C struct slime_lock_t
 pub struct slime_lock_t {}
+// opaque C struct slime_mcr_t
+pub struct slime_mcr_t {}
 // opaque C struct slime_net_v1_t
 pub struct slime_net_v1_t {}
 @copy
@@ -572,6 +574,10 @@ extern "c" {
     // errors: returns count/value only (0 when empty/invalid); no error code; never unwinds
     // threads: any thread (pool internal lock)
     pub fn slime_task_pool_parked_count(pool: MutPtr<slime_task_pool_t>) -> usize
+    // ownership: pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free); fn=callback (optional per-core SLMMCR01 sync sink invoked under resource lock or leaf external mutex); ctx=borrowed_opaque_ctx (caller-owned opaque context retained while pool lives; callee neither inspects nor frees)
+    // errors: returns true when attached before any task/lock/channel is created, false on NULL pool or after pool activity; never unwinds
+    // threads: single thread before spawning tasks or creating locks/channels (internal pool mutex)
+    pub fn slime_task_pool_set_mcr(pool: MutPtr<slime_task_pool_t>, fn_: Ptr<u8>, ctx: MutPtr<u8>) -> bool
     // ownership: pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free)
     // errors: returns true when updated, false on NULL pool or invalid/zero size; clamps to page-aligned minimum; never unwinds
     // threads: any thread (atomic config store; applies to newly allocated fibers)
@@ -1956,6 +1962,22 @@ extern "c" {
     // errors: returns 1 and writes generation/slot when valid, 0 for invalid handle; no error code
     // threads: any thread; writes only caller-owned out pointers
     pub fn slime_handle_unpack(raw: u64, out_generation: MutPtr<u32>, out_slot: MutPtr<u32>) -> i32
+    // ownership: m=borrowed_struct_released (callee releases internal per-core buffers; caller owns struct storage; do not reuse without init)
+    // errors: no error return; NULL/invalid args no-op; never unwinds
+    // threads: single thread after pool workers stop
+    pub fn slime_mcr_destroy(m: MutPtr<slime_mcr_t>)
+    // ownership: m=borrowed_in (read-only pointer to slime_mcr_t; caller retains ownership for the call); out_buf=owned_out_transfer (callee allocates/writes SLMMCRR1 buffer; caller owns and frees with free); out_len=borrowed_out (caller-owned byte count written for this call)
+    // errors: returns 1 on success, 0 on invalid args, overflow, or allocation failure; never unwinds
+    // threads: single thread after pool workers stop
+    pub fn slime_mcr_encode_raw(m: Ptr<slime_mcr_t>, out_buf: MutPtr<MutPtr<u8>>, out_len: MutPtr<usize>) -> i32
+    // ownership: m=borrowed_opaque (caller-owned slime_mcr_t initialized for this call; callee does not free)
+    // errors: returns 1 on success, 0 on NULL, core_count==0 or >1024, overflow, or allocation failure; never unwinds
+    // threads: single thread before publishing to pool workers
+    pub fn slime_mcr_init(m: MutPtr<slime_mcr_t>, core_count: u32, cap_per_core: usize) -> i32
+    // ownership: m=borrowed_opaque (caller-owned slime_mcr_t borrowed for this call; callee does not free); out_core_seq=borrowed_out (optional caller-owned sequence number written for this call; 0 if dropped)
+    // errors: no error return; out-of-range core_id increments dropped_overflow and full ring increments core dropped; never unwinds
+    // threads: single writer per core_id (external callers serialized by caller mutex)
+    pub fn slime_mcr_record(m: MutPtr<slime_mcr_t>, core_id: u32, resource_seq: u64, task_id: u32, resource_id: u32, kind: u8, outcome_tag: u8, outcome_data: u64, msg_id: u64, value: u64, has_dep: i32, dep_core: u32, dep_seq: u64, trusted_sym_id: u32, out_core_seq: MutPtr<u64>)
     // ownership: r=borrowed_opaque (caller-owned slime_task_ring_t borrowed for this call; callee does not free)
     // errors: no error return; NULL/invalid args no-op; never unwinds
     // threads: single thread per ring (one producer; no internal lock)

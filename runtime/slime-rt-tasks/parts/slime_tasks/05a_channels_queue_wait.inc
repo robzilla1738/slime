@@ -242,6 +242,8 @@ struct slime_chan_t {
     slime_chan_t *next_chan;
     size_t in_timer_scan;
     bool destroying;
+    uint64_t mcr_seq, mcr_ls, mcr_send_msg, mcr_recv_msg;
+    uint32_t mcr_lc;
 };
 
 static void chan_set_earliest_locked(slime_chan_t *c, uint64_t dl) {
@@ -765,6 +767,12 @@ static void chan_set_task_wait_locked(slime_chan_t *chan, slime_task_id_t tid) {
     st_mutex_unlock(&chan->pool->mu);
 }
 
+static void chan_mcr_locked(slime_chan_t *chan, uint8_t kind, slime_task_id_t tid, uint64_t val) {
+    uint64_t mid = (kind == 1u) ? ++chan->mcr_send_msg : (kind == 2u ? ++chan->mcr_recv_msg : 0u);
+    mcr_emit(chan->pool, &chan->mcr_seq, &chan->mcr_lc, &chan->mcr_ls,
+        (uint32_t)tid, (uint32_t)chan->id, kind, 1u, 0u, mid, val);
+}
+
 static void chan_emit_ev(slime_chan_t *chan, slime_event_kind_t kind, slime_task_id_t task_id, uint64_t seq) {
     slime_runtime_event_t ev = { kind, task_id, chan->id, 0, seq, chan->label };
     emit_event(chan->pool, ev);
@@ -784,6 +792,8 @@ static bool chan_handoff_blk_locked(
     if (bump_seq && out_seq) *out_seq = ++chan->seq;
     chan->sent_total++;
     chan->recv_total++;
+    chan_mcr_locked(chan, 1u, src ? 0u : b->tid, chan->seq);
+    chan_mcr_locked(chan, 2u, src ? b->tid : 0u, chan->seq);
     if (b->tid == 0) chan_notify_locked(chan);
     return true;
 }
@@ -926,7 +936,9 @@ static uint64_t chan_ring_push_locked(slime_chan_t *chan, const void *item) {
     chan->len++;
     note_peak_len(chan);
     chan->sent_total++;
-    return ++chan->seq;
+    uint64_t seq = ++chan->seq;
+    chan_mcr_locked(chan, 1u, 0u, seq);
+    return seq;
 }
 
 static void note_peak_sw(slime_chan_t *c) {
@@ -1034,6 +1046,7 @@ int slime_chan_poll_send_wait(
             deliver_handoff_locked(chan, rtid, item);
             seq = ++chan->seq;
             chan->sent_total++;
+            chan_mcr_locked(chan, 1u, task_id, seq);
             chan_clear_task_wait_locked(chan, task_id);
             wake_recv = rtid;
             st_mutex_unlock(&chan->pool->mu);
@@ -1229,6 +1242,7 @@ int slime_chan_poll_recv_wait_seq(
         free(handoff);
         rseq = ++chan->seq;
         chan->recv_total++;
+        chan_mcr_locked(chan, 2u, task_id, rseq);
         st_mutex_lock(&chan->pool->mu);
         chan_clear_task_wait_locked(chan, task_id);
         st_mutex_unlock(&chan->pool->mu);
@@ -1242,6 +1256,7 @@ int slime_chan_poll_recv_wait_seq(
         chan_notify_locked(chan);
         rseq = ++chan->seq;
         chan->recv_total++;
+        chan_mcr_locked(chan, 2u, task_id, rseq);
         st_mutex_lock(&chan->pool->mu);
         chan_clear_task_wait_locked(chan, task_id);
         slime_task_id_t stid = 0;
@@ -1267,6 +1282,8 @@ int slime_chan_poll_recv_wait_seq(
             rseq = ++chan->seq;
             chan->sent_total++;
             chan->recv_total++;
+            chan_mcr_locked(chan, 1u, stid, sseq);
+            chan_mcr_locked(chan, 2u, task_id, rseq);
             wake_sender = stid;
             record_send_res_locked(chan, wake_sender, 1, NULL);
             chan_clear_task_wait_locked(chan, task_id);

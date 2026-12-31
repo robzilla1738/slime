@@ -15,6 +15,7 @@
 //! code never report [`ReplayVerdict::ExactMatch`]; they return [`ReplayVerdict::Inconclusive`].
 
 pub mod codec;
+pub mod native;
 pub mod primitives;
 pub mod recorder;
 pub mod replay;
@@ -30,6 +31,7 @@ use crate::slimerun::{ReplayFidelity, RunEvent, RunEventKind};
 pub use codec::{
     decode_multicore_bin, encode_multicore_bin, encode_multicore_json, validate_archive,
 };
+pub use native::{decode_native_mcr_raw, SLMMCRR1_MAGIC, SLMMCRR1_VERSION};
 pub use primitives::{
     ChanRecvStatus, ChanSendStatus, RecordedAtomicU64, RecordedBarrier, RecordedChannel,
     RecordedClock, RecordedMutex, ReplayBarrierState, ReplayChannelState, ReplayClockState,

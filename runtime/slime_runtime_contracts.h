@@ -960,6 +960,15 @@ SLIME_RT_CONTRACT(
 SLIME_RT_CONTRACT(
     "slime-rt-tasks",
     bool,
+    slime_task_pool_set_mcr,
+    (slime_task_pool_t *pool, slime_mcr_fn fn, void *ctx),
+    "pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free); fn=callback (optional per-core SLMMCR01 sync sink invoked under resource lock or leaf external mutex); ctx=borrowed_opaque_ctx (caller-owned opaque context retained while pool lives; callee neither inspects nor frees)",
+    "returns true when attached before any task/lock/channel is created, false on NULL pool or after pool activity; never unwinds",
+    "single thread before spawning tasks or creating locks/channels (internal pool mutex)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    bool,
     slime_task_pool_set_stack_size,
     (slime_task_pool_t *pool, size_t stack_bytes),
     "pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free)",
@@ -4051,6 +4060,42 @@ SLIME_RT_CONTRACT(
     "out_generation=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_slot=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
     "returns 1 and writes generation/slot when valid, 0 for invalid handle; no error code",
     "any thread; writes only caller-owned out pointers"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-record",
+    void,
+    slime_mcr_destroy,
+    (slime_mcr_t *m),
+    "m=borrowed_struct_released (callee releases internal per-core buffers; caller owns struct storage; do not reuse without init)",
+    "no error return; NULL/invalid args no-op; never unwinds",
+    "single thread after pool workers stop"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-record",
+    int,
+    slime_mcr_encode_raw,
+    (const slime_mcr_t *m, uint8_t **out_buf, size_t *out_len),
+    "m=borrowed_in (read-only pointer to slime_mcr_t; caller retains ownership for the call); out_buf=owned_out_transfer (callee allocates/writes SLMMCRR1 buffer; caller owns and frees with free); out_len=borrowed_out (caller-owned byte count written for this call)",
+    "returns 1 on success, 0 on invalid args, overflow, or allocation failure; never unwinds",
+    "single thread after pool workers stop"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-record",
+    int,
+    slime_mcr_init,
+    (slime_mcr_t *m, uint32_t core_count, size_t cap_per_core),
+    "m=borrowed_opaque (caller-owned slime_mcr_t initialized for this call; callee does not free)",
+    "returns 1 on success, 0 on NULL, core_count==0 or >1024, overflow, or allocation failure; never unwinds",
+    "single thread before publishing to pool workers"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-record",
+    void,
+    slime_mcr_record,
+    (slime_mcr_t *m, uint32_t core_id, uint64_t resource_seq, uint32_t task_id, uint32_t resource_id, uint8_t kind, uint8_t outcome_tag, uint64_t outcome_data, uint64_t msg_id, uint64_t value, int has_dep, uint32_t dep_core, uint64_t dep_seq, uint32_t trusted_sym_id, uint64_t *out_core_seq),
+    "m=borrowed_opaque (caller-owned slime_mcr_t borrowed for this call; callee does not free); out_core_seq=borrowed_out (optional caller-owned sequence number written for this call; 0 if dropped)",
+    "no error return; out-of-range core_id increments dropped_overflow and full ring increments core dropped; never unwinds",
+    "single writer per core_id (external callers serialized by caller mutex)"
 )
 SLIME_RT_CONTRACT(
     "slime-rt-record",

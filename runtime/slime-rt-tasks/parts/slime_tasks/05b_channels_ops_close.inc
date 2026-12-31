@@ -33,6 +33,7 @@ int slime_chan_try_send_owned(slime_chan_t *chan, const void *item, void *out_re
         deliver_handoff_locked(chan, rtid, item);
         seq = ++chan->seq;
         chan->sent_total++;
+        chan_mcr_locked(chan, 1u, 0u, seq);
         wake_recv = rtid;
         st_mutex_unlock(&chan->pool->mu);
         st_mutex_unlock(&chan->mu);
@@ -100,6 +101,8 @@ int slime_chan_recv_state(slime_chan_t *chan, void *out_item) {
                 rseq = ++chan->seq;
                 chan->sent_total++;
                 chan->recv_total++;
+                chan_mcr_locked(chan, 1u, stid, sseq);
+                chan_mcr_locked(chan, 2u, 0u, rseq);
                 wake_sender = stid;
                 record_send_res_locked(chan, wake_sender, 1, NULL);
                 st_mutex_unlock(&chan->pool->mu);
@@ -120,6 +123,7 @@ int slime_chan_recv_state(slime_chan_t *chan, void *out_item) {
     chan_notify_locked(chan);
     rseq = ++chan->seq;
     chan->recv_total++;
+    chan_mcr_locked(chan, 2u, 0u, rseq);
     if (chan->blk_send_head) {
         st_blk_node_t *bs = blk_pop_live_send_locked(chan, &skipped_wakes);
         if (bs) {
@@ -173,6 +177,7 @@ bool slime_chan_cancel_recv_waiter(slime_chan_t *chan, slime_task_id_t task_id, 
     chan_clear_task_wait_locked(chan, task_id);
     st_mutex_unlock(&chan->pool->mu);
     uint8_t *handoff = take_recv_handoff_locked(chan, task_id);
+    if (handoff) chan_mcr_locked(chan, 2u, task_id, chan->seq);
     st_mutex_unlock(&chan->mu);
     if (!handoff) {
         return false;
@@ -309,6 +314,7 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
             chan->len--;
             chan->seq++;
             chan->recv_total++;
+            chan_mcr_locked(chan, 2u, 0u, chan->seq);
             if (chan->blk_send_head) {
                 st_blk_node_t *bs = blk_pop_live_send_locked(chan, &skipped_wakes);
                 if (bs) {
@@ -667,6 +673,7 @@ void slime_chan_close(slime_chan_t *chan, slime_task_id_t by_task) {
     chan_notify_locked(chan);
     chan_signal_wake_locked(chan);
     uint64_t seq = ++chan->seq;
+    chan_mcr_locked(chan, 5u, by_task, seq);
     st_mutex_lock(&pool->mu);
     for (uint32_t idx = chan->sw_head; idx != UINT32_MAX; idx = chan->send_waiters[idx].next) {
         st_chan_sender_t *sender = &chan->send_waiters[idx];

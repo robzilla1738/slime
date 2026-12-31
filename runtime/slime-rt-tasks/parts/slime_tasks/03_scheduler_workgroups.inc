@@ -4,6 +4,22 @@ typedef struct st_worker_arg_t {
     size_t idx;
 } st_worker_arg_t;
 
+static _Thread_local slime_task_pool_t *st_mcr_pool = NULL;
+static _Thread_local uint32_t st_mcr_core = 0;
+
+static void mcr_emit(slime_task_pool_t *pool, uint64_t *rseq, uint32_t *lc, uint64_t *ls,
+    uint32_t tid, uint32_t rid, uint8_t kind, uint8_t otag, uint64_t odata, uint64_t mid, uint64_t val) {
+    if (__builtin_expect(!pool || !pool->mcr_fn, 1)) return;
+    bool is_worker = (!pool->deterministic && st_mcr_pool == pool);
+    uint32_t core = pool->deterministic ? 0u : (is_worker ? st_mcr_core : (uint32_t)pool->num_workers);
+    slime_mcr_event_t ev = { core, tid, rid, ++(*rseq), odata, mid, val, *ls, *lc, kind, otag, *ls != 0u };
+    uint64_t cseq = 0;
+    if (!is_worker) st_mutex_lock(&pool->mcr_ext_mu);
+    pool->mcr_fn(&ev, &cseq, pool->mcr_ctx);
+    if (!is_worker) st_mutex_unlock(&pool->mcr_ext_mu);
+    if (cseq != 0u) { *lc = core; *ls = cseq; }
+}
+
 static void emit_event(slime_task_pool_t *pool, slime_runtime_event_t ev) {
     if (pool && pool->hook) {
         pool->hook(&ev, pool->hook_ctx);
@@ -328,6 +344,8 @@ static void run_on_cancel_lifo(slime_task_pool_t *pool, slime_task_frame_t *fram
         slime_cancel_entry_t e = entries[i - 1];
         st_mutex_lock(&pool->mu);
         uint64_t seq = ++pool->cancel_seq;
+        mcr_emit(pool, &pool->mcr_task_seq, &pool->mcr_task_lc, &pool->mcr_task_ls,
+            (uint32_t)frame->id, 0u, 9u, 6u, 0u, 0u, e.resource_slot);
         st_mutex_unlock(&pool->mu);
         e.fn(frame, e.resource_slot, e.ctx);
         slime_runtime_event_t ev;
@@ -917,6 +935,10 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         st_mutex_lock(&pool->mu);
         wl = e->waiting_lock;
         wc = e->waiting_chan;
+        if (trapped) {
+            mcr_emit(pool, &pool->mcr_task_seq, &pool->mcr_task_lc, &pool->mcr_task_ls,
+                (uint32_t)tid, 0u, 22u, 10u, 0u, 0u, 0u);
+        }
         wg_remove_task_locked(pool, tid);
         release_running_locked(scope);
         pool->retiring++;
@@ -967,6 +989,8 @@ static st_thread_ret_t ST_THREAD_CALL worker_main(void *arg) {
     slime_task_pool_t *pool = wa->pool;
     size_t idx = wa->idx;
     free(wa);
+    st_mcr_pool = pool;
+    st_mcr_core = (uint32_t)idx;
     for (;;) {
         if (__builtin_expect(atomic_load_explicit(&pool->shutdown_flag, memory_order_acquire) != 0, 0)) {
             break;
@@ -1041,5 +1065,6 @@ static st_thread_ret_t ST_THREAD_CALL worker_main(void *arg) {
         atomic_fetch_sub_explicit(&pool->waiting_workers_atomic, 1, memory_order_seq_cst);
         st_mutex_unlock(&pool->mu);
     }
+    st_mcr_pool = NULL;
     return (st_thread_ret_t)0;
 }
