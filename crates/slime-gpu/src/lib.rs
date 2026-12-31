@@ -5,6 +5,7 @@
 pub mod backend;
 pub mod capabilities;
 pub mod cost;
+pub mod device_replay;
 pub mod error;
 pub mod exact;
 pub mod exclusivity;
@@ -38,11 +39,20 @@ pub use capabilities::{
 pub use cost::{
     analyze_gpu_cost, GpuBottleneckKind, GpuCostConfig, GpuCostReport, GpuPassCost,
 };
+pub use device_replay::{
+    run_capture_and_restore_no_readback, slice_first_divergence, ulp_distance_f32,
+    verify_device_replay, CaptureAndRestoreOutcome, CaptureOverhead, CaptureStageSpec,
+    CertificationTarget, DeviceReplayRecord, DiagnosticCheckpoint, DispatchShape, DivergenceSlice,
+    ExecutionPlan, FenceOutcome, FenceOutcomeRecord, LaneElemKind, PlanStage, PlannedBuffer,
+    PrecisionMode, RecordedDispatchMode, RecordedInput, ReplayBackend, ReplayMode, ReplayPrecision,
+    ReplayReport, ReplayVerdict, DEVICE_REPLAY_MAGIC, DEVICE_REPLAY_SCHEMA_VERSION,
+};
 pub use error::{GpuError, GpuErrorKind};
 pub use exact::{
-    validate_precision_flow, ChipExactnessProfile, ChipProofCertificate, ExactnessOp,
-    FloatPrecision, OpStartupResult, OpStrategy, PrecisionAnnotations, ProofScope,
-    SoftwareGpuModel, StartupTestReport,
+    build_startup_probe_module, run_live_startup_probe, validate_precision_flow,
+    ChipExactnessProfile, ChipProofCertificate, ExactnessOp, FloatPrecision,
+    GpuMathModeProvenance, LiveStartupProbeResult, OpStartupResult, OpStrategy,
+    PrecisionAnnotations, ProofScope, SoftwareGpuModel, StartupTestReport,
 };
 pub use exclusivity::{
     validate_entry_access, DirtyMask, GpuAccessMode, GpuBindingExclusivity, GpuDispatchPlan,

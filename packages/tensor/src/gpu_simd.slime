@@ -1,0 +1,11 @@
+//! Two-storage-argument straight-line `@cpu_gpu` kernel compatible with
+//! `slime build --target native --emit-compute --simd128` as well as WebGPU/Wasm.
+
+/// Fused symmetric multiply-add polynomial kernel (`(a * b) * (a + b) + (a - b)`).
+@cpu_gpu
+pub fn tensor_fused_pair_poly(a: f32, b: f32) -> f32 {
+    let p = a * b
+    let s = a + b
+    let d = a - b
+    p * s + d
+}

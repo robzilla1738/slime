@@ -1,0 +1,818 @@
+//! Stable reductions, statistics, strided/transposed GEMM & BMM, 2D stencil,
+//! NCHW 2D convolution, fused elementwise ops, LayerNorm, and inference block.
+
+use super.error.{
+    TensorError, tensor_err, BoundaryMode, PrecisionPolicy,
+    checked_add_usize, checked_mul_usize, is_finite_f64,
+}
+use super.layout.{TensorLayout, TensorF32, TensorF64}
+
+/// Exact left-to-right IEEE-754 f32 reduction.
+@no_alloc
+pub fn sum_strict_f32(xs: [f32]) -> f32 {
+    let mut s = 0.0f32
+    let mut i = 0usize
+    while i < xs.len() {
+        s = s + xs[i]
+        i += 1usize
+    }
+    s
+}
+
+/// Compensated Neumaier summation of f32 inputs accumulated in f64.
+@no_alloc
+pub fn sum_compensated_f32(xs: [f32]) -> f64 {
+    let mut sum = 0.0f64
+    let mut c = 0.0f64
+    let mut i = 0usize
+    while i < xs.len() {
+        let x = xs[i].to_f64()
+        let t = sum + x
+        if abs(sum) >= abs(x) {
+            c = c + ((sum - t) + x)
+        } else {
+            c = c + ((x - t) + sum)
+        }
+        sum = t
+        i += 1usize
+    }
+    sum + c
+}
+
+/// Neumaier compensated summation for f64 inputs (handles catastrophic cancellation).
+@no_alloc
+pub fn sum_neumaier_f64(xs: [f64]) -> f64 {
+    let mut sum = 0.0f64
+    let mut c = 0.0f64
+    let mut i = 0usize
+    while i < xs.len() {
+        let x = xs[i]
+        let t = sum + x
+        if abs(sum) >= abs(x) {
+            c = c + ((sum - t) + x)
+        } else {
+            c = c + ((x - t) + sum)
+        }
+        sum = t
+        i += 1usize
+    }
+    sum + c
+}
+
+/// Pairwise tree reduction for f64 inputs (`O(log n)` rounding error growth).
+pub fn sum_pairwise_f64(xs: [f64]) -> f64 {
+    let n = xs.len()
+    if n == 0usize {
+        return 0.0f64
+    }
+    if n <= 16usize {
+        return sum_neumaier_f64(xs)
+    }
+    let mut buf = Vec.with_capacity((n + 1usize) / 2usize)
+    let mut i = 0usize
+    while i + 1usize < n {
+        buf.push(xs[i] + xs[i + 1usize])
+        i += 2usize
+    }
+    if i < n {
+        buf.push(xs[i])
+    }
+    while buf.len() > 16usize {
+        let m = buf.len()
+        let mut next = Vec.with_capacity((m + 1usize) / 2usize)
+        let mut j = 0usize
+        while j + 1usize < m {
+            next.push(buf[j] + buf[j + 1usize])
+            j += 2usize
+        }
+        if j < m {
+            next.push(buf[j])
+        }
+        buf = next
+    }
+    sum_neumaier_f64(buf.as_slice())
+}
+
+@no_alloc
+pub fn dot_f64(a: [f64], b: [f64]) -> Result<f64, TensorError> {
+    if a.len() != b.len() {
+        return Err(tensor_err(.ShapeMismatch, a.len(), 1u32))
+    }
+    let mut sum = 0.0f64
+    let mut c = 0.0f64
+    let mut i = 0usize
+    while i < a.len() {
+        let p = a[i] * b[i]
+        let t = sum + p
+        if abs(sum) >= abs(p) {
+            c = c + ((sum - t) + p)
+        } else {
+            c = c + ((p - t) + sum)
+        }
+        sum = t
+        i += 1usize
+    }
+    Ok(sum + c)
+}
+
+@copy
+pub struct WelfordStats {
+    pub count: usize,
+    pub mean: f64,
+    pub m2: f64,
+}
+
+impl WelfordStats {
+    @no_alloc
+    pub fn variance_population(self) -> f64 {
+        if self.count == 0usize {
+            return 0.0f64
+        }
+        self.m2 / self.count.to_f64()
+    }
+
+    @no_alloc
+    pub fn variance_sample(self) -> f64 {
+        if self.count <= 1usize {
+            return 0.0f64
+        }
+        self.m2 / (self.count - 1usize).to_f64()
+    }
+
+    @no_alloc
+    pub fn std_population(self) -> f64 {
+        sqrt(self.variance_population())
+    }
+
+    @no_alloc
+    pub fn std_sample(self) -> f64 {
+        sqrt(self.variance_sample())
+    }
+}
+
+/// One-pass Welford mean/M2 avoiding catastrophic cancellation for shifted data.
+@no_alloc
+pub fn stats_welford_f64(xs: [f64]) -> Result<WelfordStats, TensorError> {
+    if xs.len() == 0usize {
+        return Err(tensor_err(.EmptyDimension, 0usize, 2u32))
+    }
+    let mut mean = 0.0f64
+    let mut m2 = 0.0f64
+    let mut i = 0usize
+    while i < xs.len() {
+        let k = (i + 1usize).to_f64()
+        let x = xs[i]
+        let delta = x - mean
+        mean = mean + delta / k
+        let delta2 = x - mean
+        m2 = m2 + delta * delta2
+        i += 1usize
+    }
+    Ok(WelfordStats { count: xs.len(), mean: mean, m2: m2 })
+}
+
+/// Overflow- and underflow-safe Euclidean norm (Blue/LAPACK-style max scaling).
+@no_alloc
+pub fn l2_norm_f64(xs: [f64]) -> f64 {
+    let mut scale = 0.0f64
+    let mut i = 0usize
+    while i < xs.len() {
+        let ax = abs(xs[i])
+        if ax > scale {
+            scale = ax
+        }
+        i += 1usize
+    }
+    if scale == 0.0f64 {
+        return 0.0f64
+    }
+    let mut sum = 0.0f64
+    let mut c = 0.0f64
+    let mut j = 0usize
+    while j < xs.len() {
+        let r = xs[j] / scale
+        let p = r * r
+        let t = sum + p
+        if abs(sum) >= abs(p) {
+            c = c + ((sum - t) + p)
+        } else {
+            c = c + ((p - t) + sum)
+        }
+        sum = t
+        j += 1usize
+    }
+    scale * sqrt(sum + c)
+}
+
+@no_alloc
+pub fn cosine_similarity_f64(a: [f64], b: [f64]) -> Result<f64, TensorError> {
+    if a.len() != b.len() {
+        return Err(tensor_err(.ShapeMismatch, a.len(), 3u32))
+    }
+    let na = l2_norm_f64(a)
+    let nb = l2_norm_f64(b)
+    if na == 0.0f64 || nb == 0.0f64 {
+        return Err(tensor_err(.NonFiniteValue, 0usize, 4u32))
+    }
+    let d = dot_f64(a, b)?
+    Ok(d / (na * nb))
+}
+
+@no_alloc
+pub fn logsumexp_f64(xs: [f64]) -> Result<f64, TensorError> {
+    if xs.len() == 0usize {
+        return Err(tensor_err(.EmptyDimension, 0usize, 5u32))
+    }
+    let mut max_v = xs[0usize]
+    let mut i = 1usize
+    while i < xs.len() {
+        if xs[i] > max_v {
+            max_v = xs[i]
+        }
+        i += 1usize
+    }
+    if !is_finite_f64(max_v) {
+        return Ok(max_v)
+    }
+    let mut sum = 0.0f64
+    let mut c = 0.0f64
+    let mut j = 0usize
+    while j < xs.len() {
+        let e = exp(xs[j] - max_v)
+        let t = sum + e
+        if abs(sum) >= abs(e) {
+            c = c + ((sum - t) + e)
+        } else {
+            c = c + ((e - t) + sum)
+        }
+        sum = t
+        j += 1usize
+    }
+    Ok(max_v + log(sum + c))
+}
+
+pub fn softmax_f64(xs: [f64]) -> Result<Vec<f64>, TensorError> {
+    let lse = logsumexp_f64(xs)?
+    let mut out = Vec.with_capacity(xs.len())
+    let mut i = 0usize
+    while i < xs.len() {
+        out.push(exp(xs[i] - lse))
+        i += 1usize
+    }
+    Ok(out)
+}
+
+/// Strided/transposed/sliced `C = alpha * A * B + beta * C` in IEEE-754 `f64`.
+/// Uses Neumaier compensated inner product when `policy.permits_reorder()` is false
+/// or always keeps high accuracy with deterministic `k = 0..K` ordering.
+pub fn gemm_f64(
+    a: TensorF64,
+    b: TensorF64,
+    mut c: TensorF64,
+    alpha: f64,
+    beta: f64,
+) -> Result<(), TensorError> {
+    if a.layout.rank != 2usize || b.layout.rank != 2usize || c.layout.rank != 2usize {
+        return Err(tensor_err(.RankMismatch, 0usize, 10u32))
+    }
+    let m = a.layout.dims[0usize]
+    let k_dim = a.layout.dims[1usize]
+    let k_b = b.layout.dims[0usize]
+    let n = b.layout.dims[1usize]
+    if k_dim != k_b || c.layout.dims[0usize] != m || c.layout.dims[1usize] != n {
+        return Err(tensor_err(.ShapeMismatch, k_dim, 11u32))
+    }
+    let a_off = a.layout.offset
+    let b_off = b.layout.offset
+    let c_off = c.layout.offset
+    let sa0 = a.layout.strides[0usize]
+    let sa1 = a.layout.strides[1usize]
+    let sb0 = b.layout.strides[0usize]
+    let sb1 = b.layout.strides[1usize]
+    let sc0 = c.layout.strides[0usize]
+    let sc1 = c.layout.strides[1usize]
+    let mut i = 0usize
+    while i < m {
+        let mut j = 0usize
+        while j < n {
+            let mut sum = 0.0f64
+            let mut comp = 0.0f64
+            let mut k = 0usize
+            while k < k_dim {
+                let p = a.data[a_off + i * sa0 + k * sa1] * b.data[b_off + k * sb0 + j * sb1]
+                let t = sum + p
+                if abs(sum) >= abs(p) {
+                    comp = comp + ((sum - t) + p)
+                } else {
+                    comp = comp + ((p - t) + sum)
+                }
+                sum = t
+                k += 1usize
+            }
+            let c_idx = c_off + i * sc0 + j * sc1
+            let prev = if beta == 0.0f64 { 0.0f64 } else { beta * c.data[c_idx] }
+            c.data[c_idx] = alpha * (sum + comp) + prev
+            j += 1usize
+        }
+        i += 1usize
+    }
+    Ok(())
+}
+
+/// Strided/transposed/sliced `C = alpha * A * B + beta * C` in `f32`, obeying `PrecisionPolicy`.
+pub fn gemm_f32(
+    a: TensorF32,
+    b: TensorF32,
+    mut c: TensorF32,
+    alpha: f32,
+    beta: f32,
+    policy: PrecisionPolicy,
+) -> Result<(), TensorError> {
+    if a.layout.rank != 2usize || b.layout.rank != 2usize || c.layout.rank != 2usize {
+        return Err(tensor_err(.RankMismatch, 0usize, 12u32))
+    }
+    let m = a.layout.dims[0usize]
+    let k_dim = a.layout.dims[1usize]
+    let n = b.layout.dims[1usize]
+    if k_dim != b.layout.dims[0usize] || c.layout.dims[0usize] != m || c.layout.dims[1usize] != n {
+        return Err(tensor_err(.ShapeMismatch, k_dim, 13u32))
+    }
+    let use_f64_acc = match policy.kind {
+        .F32Compensated => true,
+        .F64Ref => true,
+        _ => false,
+    }
+    let a_off = a.layout.offset
+    let b_off = b.layout.offset
+    let c_off = c.layout.offset
+    let sa0 = a.layout.strides[0usize]
+    let sa1 = a.layout.strides[1usize]
+    let sb0 = b.layout.strides[0usize]
+    let sb1 = b.layout.strides[1usize]
+    let sc0 = c.layout.strides[0usize]
+    let sc1 = c.layout.strides[1usize]
+    let mut i = 0usize
+    while i < m {
+        let mut j = 0usize
+        while j < n {
+            let c_idx = c_off + i * sc0 + j * sc1
+            if use_f64_acc {
+                let mut sum = 0.0f64
+                let mut comp = 0.0f64
+                let mut k = 0usize
+                while k < k_dim {
+                    let av = a.data[a_off + i * sa0 + k * sa1].to_f64()
+                    let bv = b.data[b_off + k * sb0 + j * sb1].to_f64()
+                    let p = av * bv
+                    let t = sum + p
+                    if abs(sum) >= abs(p) {
+                        comp = comp + ((sum - t) + p)
+                    } else {
+                        comp = comp + ((p - t) + sum)
+                    }
+                    sum = t
+                    k += 1usize
+                }
+                let prev = if beta == 0.0f32 { 0.0f64 } else { beta.to_f64() * c.data[c_idx].to_f64() }
+                c.data[c_idx] = (alpha.to_f64() * (sum + comp) + prev).to_f32()
+            } else {
+                let mut sum = 0.0f32
+                let mut k = 0usize
+                while k < k_dim {
+                    sum = sum + a.data[a_off + i * sa0 + k * sa1] * b.data[b_off + k * sb0 + j * sb1]
+                    k += 1usize
+                }
+                let prev = if beta == 0.0f32 { 0.0f32 } else { beta * c.data[c_idx] }
+                c.data[c_idx] = alpha * sum + prev
+            }
+            j += 1usize
+        }
+        i += 1usize
+    }
+    Ok(())
+}
+
+/// Batched matrix product `(B, M, K) x (B, K, N) -> (B, M, N)` supporting strided,
+/// transposed, broadcast (`batch stride == 0`), and odd shapes.
+pub fn bmm_f32(
+    a: TensorF32,
+    b: TensorF32,
+    mut c: TensorF32,
+    alpha: f32,
+    beta: f32,
+    policy: PrecisionPolicy,
+) -> Result<(), TensorError> {
+    if a.layout.rank != 3usize || b.layout.rank != 3usize || c.layout.rank != 3usize {
+        return Err(tensor_err(.RankMismatch, 0usize, 14u32))
+    }
+    let batch = a.layout.dims[0usize]
+    let m = a.layout.dims[1usize]
+    let k_dim = a.layout.dims[2usize]
+    let n = b.layout.dims[2usize]
+    if b.layout.dims[0usize] != batch || c.layout.dims[0usize] != batch ||
+        b.layout.dims[1usize] != k_dim || c.layout.dims[1usize] != m || c.layout.dims[2usize] != n
+    {
+        return Err(tensor_err(.ShapeMismatch, batch, 15u32))
+    }
+    let use_f64_acc = match policy.kind {
+        .F32Compensated => true,
+        .F64Ref => true,
+        _ => false,
+    }
+    let mut bi = 0usize
+    while bi < batch {
+        let ab = a.layout.offset + bi * a.layout.strides[0usize]
+        let bb = b.layout.offset + bi * b.layout.strides[0usize]
+        let cb = c.layout.offset + bi * c.layout.strides[0usize]
+        let mut i = 0usize
+        while i < m {
+            let mut j = 0usize
+            while j < n {
+                let c_idx = cb + i * c.layout.strides[1usize] + j * c.layout.strides[2usize]
+                if use_f64_acc {
+                    let mut sum = 0.0f64
+                    let mut comp = 0.0f64
+                    let mut k = 0usize
+                    while k < k_dim {
+                        let av = a.data[ab + i * a.layout.strides[1usize] + k * a.layout.strides[2usize]].to_f64()
+                        let bv = b.data[bb + k * b.layout.strides[1usize] + j * b.layout.strides[2usize]].to_f64()
+                        let p = av * bv
+                        let t = sum + p
+                        if abs(sum) >= abs(p) {
+                            comp = comp + ((sum - t) + p)
+                        } else {
+                            comp = comp + ((p - t) + sum)
+                        }
+                        sum = t
+                        k += 1usize
+                    }
+                    let prev = if beta == 0.0f32 { 0.0f64 } else { beta.to_f64() * c.data[c_idx].to_f64() }
+                    c.data[c_idx] = (alpha.to_f64() * (sum + comp) + prev).to_f32()
+                } else {
+                    let mut sum = 0.0f32
+                    let mut k = 0usize
+                    while k < k_dim {
+                        let av = a.data[ab + i * a.layout.strides[1usize] + k * a.layout.strides[2usize]]
+                        let bv = b.data[bb + k * b.layout.strides[1usize] + j * b.layout.strides[2usize]]
+                        sum = sum + av * bv
+                        k += 1usize
+                    }
+                    let prev = if beta == 0.0f32 { 0.0f32 } else { beta * c.data[c_idx] }
+                    c.data[c_idx] = alpha * sum + prev
+                }
+                j += 1usize
+            }
+            i += 1usize
+        }
+        bi += 1usize
+    }
+    Ok(())
+}
+
+@no_alloc
+fn sample_coord(idx: i64, limit: usize, mode: BoundaryMode) -> i64 {
+    let hi = limit.to_i64() - 1i64
+    if idx >= 0i64 && idx <= hi {
+        return idx
+    }
+    match mode {
+        .Zero => -1i64,
+        .Clamp => {
+            if idx < 0i64 { 0i64 } else { hi }
+        }
+        .Reflect => {
+            if limit == 1usize {
+                return 0i64
+            }
+            let period = 2i64 * hi
+            let mut m = idx % period
+            if m < 0i64 {
+                m = m + period
+            }
+            if m > hi { period - m } else { m }
+        }
+    }
+}
+
+/// 2D 3x3 stencil on arbitrary strided/sliced/transposed 2D inputs.
+pub fn stencil2d_3x3_f64(
+    src: TensorF64,
+    weights: [f64; 9],
+    mode: BoundaryMode,
+) -> Result<TensorF64, TensorError> {
+    if src.layout.rank != 2usize {
+        return Err(tensor_err(.RankMismatch, src.layout.rank, 20u32))
+    }
+    let h = src.layout.dims[0usize]
+    let w = src.layout.dims[1usize]
+    let mut out = TensorF64.zeros_2d(h, w)?
+    let mut y = 0usize
+    while y < h {
+        let mut x = 0usize
+        while x < w {
+            let mut sum = 0.0f64
+            let mut comp = 0.0f64
+            let mut ky = 0usize
+            while ky < 3usize {
+                let sy = sample_coord(y.to_i64() + ky.to_i64() - 1i64, h, mode)
+                let mut kx = 0usize
+                while kx < 3usize {
+                    let sx = sample_coord(x.to_i64() + kx.to_i64() - 1i64, w, mode)
+                    if sy >= 0i64 && sx >= 0i64 {
+                        let off = src.layout.offset + sy.to_usize() * src.layout.strides[0usize] + sx.to_usize() * src.layout.strides[1usize]
+                        let p = src.data[off] * weights[ky * 3usize + kx]
+                        let t = sum + p
+                        if abs(sum) >= abs(p) {
+                            comp = comp + ((sum - t) + p)
+                        } else {
+                            comp = comp + ((p - t) + sum)
+                        }
+                        sum = t
+                    }
+                    kx += 1usize
+                }
+                ky += 1usize
+            }
+            out.data[y * w + x] = sum + comp
+            x += 1usize
+        }
+        y += 1usize
+    }
+    Ok(out)
+}
+
+/// General NCHW 2D convolution supporting stride, padding, dilation, optional
+/// bias, strided/sliced views, and arbitrary odd spatial sizes.
+pub fn conv2d_nchw_f32(
+    input: TensorF32,
+    weight: TensorF32,
+    bias: Option<[f32]>,
+    stride_h: usize,
+    stride_w: usize,
+    pad_h: usize,
+    pad_w: usize,
+    dilation_h: usize,
+    dilation_w: usize,
+    policy: PrecisionPolicy,
+) -> Result<TensorF32, TensorError> {
+    if input.layout.rank != 4usize || weight.layout.rank != 4usize {
+        return Err(tensor_err(.RankMismatch, 0usize, 30u32))
+    }
+    if stride_h == 0usize || stride_w == 0usize || dilation_h == 0usize || dilation_w == 0usize {
+        return Err(tensor_err(.InvalidKernel, 0usize, 31u32))
+    }
+    let n = input.layout.dims[0usize]
+    let cin = input.layout.dims[1usize]
+    let h_in = input.layout.dims[2usize]
+    let w_in = input.layout.dims[3usize]
+    let cout = weight.layout.dims[0usize]
+    let kh = weight.layout.dims[2usize]
+    let kw = weight.layout.dims[3usize]
+    if weight.layout.dims[1usize] != cin {
+        return Err(tensor_err(.ShapeMismatch, cin, 32u32))
+    }
+    let eff_kh = checked_add_usize(checked_mul_usize(kh - 1usize, dilation_h, 0usize)?, 1usize, 0usize)?
+    let eff_kw = checked_add_usize(checked_mul_usize(kw - 1usize, dilation_w, 1usize)?, 1usize, 1usize)?
+    let ph_in = checked_add_usize(h_in, checked_mul_usize(2usize, pad_h, 2usize)?, 2usize)?
+    let pw_in = checked_add_usize(w_in, checked_mul_usize(2usize, pad_w, 3usize)?, 3usize)?
+    if ph_in < eff_kh || pw_in < eff_kw {
+        return Err(tensor_err(.ShapeMismatch, eff_kh, 33u32))
+    }
+    let h_out = (ph_in - eff_kh) / stride_h + 1usize
+    let w_out = (pw_in - eff_kw) / stride_w + 1usize
+    let use_f64_acc = match policy.kind {
+        .F32Compensated => true,
+        .F64Ref => true,
+        _ => false,
+    }
+    let mut out = TensorF32.zeros_4d(n, cout, h_out, w_out)?
+    let mut bi = 0usize
+    while bi < n {
+        let mut co = 0usize
+        while co < cout {
+            let b_val = match bias {
+                Some(bs) => {
+                    if bs.len() != cout {
+                        return Err(tensor_err(.ShapeMismatch, bs.len(), 34u32))
+                    }
+                    bs[co]
+                }
+                None => 0.0f32,
+            }
+            let mut oh = 0usize
+            while oh < h_out {
+                let mut ow = 0usize
+                while ow < w_out {
+                    if use_f64_acc {
+                        let mut sum = b_val.to_f64()
+                        let mut comp = 0.0f64
+                        let mut ci = 0usize
+                        while ci < cin {
+                            let mut ry = 0usize
+                            while ry < kh {
+                                let iy = (oh * stride_h + ry * dilation_h).to_i64() - pad_h.to_i64()
+                                if iy >= 0i64 && iy < h_in.to_i64() {
+                                    let mut rx = 0usize
+                                    while rx < kw {
+                                        let ix = (ow * stride_w + rx * dilation_w).to_i64() - pad_w.to_i64()
+                                        if ix >= 0i64 && ix < w_in.to_i64() {
+                                            let ioff = input.layout.offset +
+                                                bi * input.layout.strides[0usize] +
+                                                ci * input.layout.strides[1usize] +
+                                                iy.to_usize() * input.layout.strides[2usize] +
+                                                ix.to_usize() * input.layout.strides[3usize]
+                                            let woff = weight.layout.offset +
+                                                co * weight.layout.strides[0usize] +
+                                                ci * weight.layout.strides[1usize] +
+                                                ry * weight.layout.strides[2usize] +
+                                                rx * weight.layout.strides[3usize]
+                                            let p = input.data[ioff].to_f64() * weight.data[woff].to_f64()
+                                            let t = sum + p
+                                            if abs(sum) >= abs(p) {
+                                                comp = comp + ((sum - t) + p)
+                                            } else {
+                                                comp = comp + ((p - t) + sum)
+                                            }
+                                            sum = t
+                                        }
+                                        rx += 1usize
+                                    }
+                                }
+                                ry += 1usize
+                            }
+                            ci += 1usize
+                        }
+                        let ooff = ((bi * cout + co) * h_out + oh) * w_out + ow
+                        out.data[ooff] = (sum + comp).to_f32()
+                    } else {
+                        let mut sum = b_val
+                        let mut ci = 0usize
+                        while ci < cin {
+                            let mut ry = 0usize
+                            while ry < kh {
+                                let iy = (oh * stride_h + ry * dilation_h).to_i64() - pad_h.to_i64()
+                                if iy >= 0i64 && iy < h_in.to_i64() {
+                                    let mut rx = 0usize
+                                    while rx < kw {
+                                        let ix = (ow * stride_w + rx * dilation_w).to_i64() - pad_w.to_i64()
+                                        if ix >= 0i64 && ix < w_in.to_i64() {
+                                            let ioff = input.layout.offset +
+                                                bi * input.layout.strides[0usize] +
+                                                ci * input.layout.strides[1usize] +
+                                                iy.to_usize() * input.layout.strides[2usize] +
+                                                ix.to_usize() * input.layout.strides[3usize]
+                                            let woff = weight.layout.offset +
+                                                co * weight.layout.strides[0usize] +
+                                                ci * weight.layout.strides[1usize] +
+                                                ry * weight.layout.strides[2usize] +
+                                                rx * weight.layout.strides[3usize]
+                                            sum = sum + input.data[ioff] * weight.data[woff]
+                                        }
+                                        rx += 1usize
+                                    }
+                                }
+                                ry += 1usize
+                            }
+                            ci += 1usize
+                        }
+                        let ooff = ((bi * cout + co) * h_out + oh) * w_out + ow
+                        out.data[ooff] = sum
+                    }
+                    ow += 1usize
+                }
+                oh += 1usize
+            }
+            co += 1usize
+        }
+        bi += 1usize
+    }
+    Ok(out)
+}
+
+/// Fused affine + SiLU over a slice in `f64`.
+pub fn fused_affine_silu_f64(xs: [f64], scale: f64, bias: f64) -> Vec<f64> {
+    let mut out = Vec.with_capacity(xs.len())
+    let mut i = 0usize
+    while i < xs.len() {
+        let z = xs[i] * scale + bias
+        let sig = if z >= 0.0f64 {
+            let e = exp(-z)
+            1.0f64 / (1.0f64 + e)
+        } else {
+            let e = exp(z)
+            e / (1.0f64 + e)
+        }
+        out.push(z * sig)
+        i += 1usize
+    }
+    out
+}
+
+/// Numerically stable LayerNorm across each row `(rows, cols)`.
+pub fn layernorm_rows_f64(x: TensorF64, gamma: [f64], beta: [f64], eps: f64) -> Result<TensorF64, TensorError> {
+    if x.layout.rank != 2usize {
+        return Err(tensor_err(.RankMismatch, x.layout.rank, 40u32))
+    }
+    let rows = x.layout.dims[0usize]
+    let cols = x.layout.dims[1usize]
+    if gamma.len() != cols || beta.len() != cols {
+        return Err(tensor_err(.ShapeMismatch, cols, 41u32))
+    }
+    let mut out = TensorF64.zeros_2d(rows, cols)?
+    let mut r = 0usize
+    while r < rows {
+        let mut mean = 0.0f64
+        let mut m2 = 0.0f64
+        let mut c = 0usize
+        while c < cols {
+            let v = x.get_2d(r, c)?
+            let k = (c + 1usize).to_f64()
+            let d1 = v - mean
+            mean = mean + d1 / k
+            let d2 = v - mean
+            m2 = m2 + d1 * d2
+            c += 1usize
+        }
+        let inv_std = 1.0f64 / sqrt(m2 / cols.to_f64() + eps)
+        let mut c2 = 0usize
+        while c2 < cols {
+            let v = x.get_2d(r, c2)?
+            out.data[r * cols + c2] = (v - mean) * inv_std * gamma[c2] + beta[c2]
+            c2 += 1usize
+        }
+        r += 1usize
+    }
+    Ok(out)
+}
+
+/// Small single-head causal-optional attention + residual SiLU MLP inference block.
+/// Computes `h = attn(x) + x`, then `y = SiLU(h * w1) * w2 + h`.
+pub fn inference_block_f64(
+    x: TensorF64,
+    wq: TensorF64,
+    wk: TensorF64,
+    wv: TensorF64,
+    w1: TensorF64,
+    w2: TensorF64,
+) -> Result<TensorF64, TensorError> {
+    let seq = x.layout.dims[0usize]
+    let d_model = x.layout.dims[1usize]
+    let d_ff = w1.layout.dims[1usize]
+    let mut q = TensorF64.zeros_2d(seq, d_model)?
+    let mut k = TensorF64.zeros_2d(seq, d_model)?
+    let mut v = TensorF64.zeros_2d(seq, d_model)?
+    gemm_f64(x, wq, mut q, 1.0f64, 0.0f64)?
+    gemm_f64(x, wk, mut k, 1.0f64, 0.0f64)?
+    gemm_f64(x, wv, mut v, 1.0f64, 0.0f64)?
+    let kt = k.layout.transpose_last2()?
+    let kt_t = TensorF64.from_vec(kt, take k.data)?
+    let mut scores = TensorF64.zeros_2d(seq, seq)?
+    let inv_sqrt_d = 1.0f64 / sqrt(d_model.to_f64())
+    gemm_f64(q, kt_t, mut scores, inv_sqrt_d, 0.0f64)?
+    let mut probs = TensorF64.zeros_2d(seq, seq)?
+    let mut r = 0usize
+    while r < seq {
+        let mut row = Vec.with_capacity(seq)
+        let mut c = 0usize
+        while c < seq {
+            row.push(scores.get_2d(r, c)?)
+            c += 1usize
+        }
+        let sm = softmax_f64(row.as_slice())?
+        let mut c2 = 0usize
+        while c2 < seq {
+            probs.data[r * seq + c2] = sm[c2]
+            c2 += 1usize
+        }
+        r += 1usize
+    }
+    let mut h = TensorF64.zeros_2d(seq, d_model)?
+    gemm_f64(probs, v, mut h, 1.0f64, 0.0f64)?
+    let mut i = 0usize
+    while i < seq * d_model {
+        h.data[i] = h.data[i] + x.data[i]
+        i += 1usize
+    }
+    let mut mid = TensorF64.zeros_2d(seq, d_ff)?
+    gemm_f64(h, w1, mut mid, 1.0f64, 0.0f64)?
+    let mut j = 0usize
+    while j < seq * d_ff {
+        let z = mid.data[j]
+        let sig = if z >= 0.0f64 {
+            1.0f64 / (1.0f64 + exp(-z))
+        } else {
+            let e = exp(z)
+            e / (1.0f64 + e)
+        }
+        mid.data[j] = z * sig
+        j += 1usize
+    }
+    let mut out = TensorF64.zeros_2d(seq, d_model)?
+    gemm_f64(mid, w2, mut out, 1.0f64, 0.0f64)?
+    let mut p = 0usize
+    while p < seq * d_model {
+        out.data[p] = out.data[p] + h.data[p]
+        p += 1usize
+    }
+    Ok(out)
+}

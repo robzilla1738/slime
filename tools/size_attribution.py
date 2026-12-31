@@ -403,6 +403,9 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             results["hello"][target] = {
                 "raw_bytes": raw,
                 "gzip_bytes": attr["compression"]["gzip_bytes"],
+                "shipped_sidecar_bytes": attr["shipped_sidecar_bytes"],
+                "shipped_total_bytes": attr["shipped_total_bytes"],
+                "unassigned_bytes": attr["unassigned_bytes"],
                 "cap_bytes": cap,
                 "passed": raw <= cap,
                 "class_totals": attr["class_totals"],
@@ -425,6 +428,8 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                         "ok": True,
                         "raw_bytes": attr["primary_raw_bytes"],
                         "gzip_bytes": attr["compression"]["gzip_bytes"],
+                        "shipped_sidecar_bytes": attr["shipped_sidecar_bytes"],
+                        "shipped_total_bytes": attr["shipped_total_bytes"],
                         "unassigned_bytes": attr["unassigned_bytes"],
                     }
                 except RuntimeError as exc:

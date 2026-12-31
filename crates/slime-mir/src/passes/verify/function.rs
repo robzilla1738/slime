@@ -560,6 +560,7 @@ pub(crate) fn verify_function(module: &Module, func: &Function, diags: &mut Vec<
             | crate::ir::MirIntrinsic::TaskScopeSetLimit
             | crate::ir::MirIntrinsic::TaskScopeSetDeadline
             | crate::ir::MirIntrinsic::TaskScopeCancel
+            | crate::ir::MirIntrinsic::TaskScopeStat
             | crate::ir::MirIntrinsic::ChanSelectWait
             | crate::ir::MirIntrinsic::TaskScopeJoin
             | crate::ir::MirIntrinsic::FAsinF32

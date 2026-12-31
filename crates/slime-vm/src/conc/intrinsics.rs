@@ -575,6 +575,69 @@ impl<'m> Vm<'m> {
                 Ok(Ok(Value::Unit))
             }
 
+            MirIntrinsic::TaskScopeStat => {
+                let sid_arg = arg_u64(&args, 0, "TaskScopeStat")?;
+                let field = arg_u64(&args, 1, "TaskScopeStat")?;
+                let sid = if sid_arg != 0 {
+                    if !self.task_scopes.contains_key(&sid_arg) {
+                        return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, sid_arg, 0, "TaskScope closed", span));
+                    }
+                    sid_arg
+                } else {
+                    let Some(cur) = self
+                        .scheduler
+                        .as_ref()
+                        .and_then(|s| s.tasks.get(&self.task_id))
+                        .and_then(|t| t.scope_id)
+                    else {
+                        if field >= 8 {
+                            return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, field, 0, "invalid TaskScopeStat field", span));
+                        }
+                        return Ok(Ok(Value::U64(0)));
+                    };
+                    cur
+                };
+                if field >= 8 {
+                    return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, field, 0, "invalid TaskScopeStat field", span));
+                }
+                let entry = self.task_scopes.get(&sid);
+                let val = if let Some(sched) = self.scheduler.as_ref() {
+                    if let Some(sc) = sched.scopes.get(&sid) {
+                        match field {
+                            0 => sc.live as u64,
+                            1 => sc
+                                .child_tasks
+                                .iter()
+                                .filter(|cid| {
+                                    sched.tasks.get(cid).is_some_and(|t| {
+                                        !t.terminal && t.wait_kind != crate::ParkedWaitKind::None
+                                    })
+                                })
+                                .count() as u64,
+                            2 => sc.completed as u64,
+                            3 => sc.cancelled_count as u64,
+                            4 => u64::from(sc.cancelled),
+                            5 => u64::from(sc.timed_out),
+                            6 => sc.limit.or_else(|| entry.and_then(|e| e.limit)).unwrap_or(0) as u64,
+                            _ => sc.deadline_ns.or_else(|| entry.and_then(|e| e.deadline_ns)).unwrap_or(0),
+                        }
+                    } else {
+                        match field {
+                            6 => entry.and_then(|e| e.limit).unwrap_or(0) as u64,
+                            7 => entry.and_then(|e| e.deadline_ns).unwrap_or(0),
+                            _ => 0,
+                        }
+                    }
+                } else {
+                    match field {
+                        6 => entry.and_then(|e| e.limit).unwrap_or(0) as u64,
+                        7 => entry.and_then(|e| e.deadline_ns).unwrap_or(0),
+                        _ => 0,
+                    }
+                };
+                Ok(Ok(Value::U64(val)))
+            }
+
             MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
                 let sid = arg_u64(&args, 0, "TaskSpawn")?;
                 let ctx_arg = arg_u64(&args, 1, "TaskSpawn")?;

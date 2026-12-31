@@ -559,8 +559,9 @@ complex_ops!(
         (53, MirIntrinsic::ChanStat, "intrinsic.chan_stat", "(U64, U64) -> U64", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_TRAP, "Read channel snapshot field (len/cap/closed/send_waiters/recv_waiters).", BackendSupportMatrix::ALL, "s07_chan_inspect"),
         (54, MirIntrinsic::TaskScopeSetDeadline, "intrinsic.task_scope_set_deadline", "(U64, U64) -> ()", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_WRITE, "Attach absolute monotonic deadline (ns) to dynamic task scope.", BackendSupportMatrix::ALL, "s07_deadline_race"),
         (55, MirIntrinsic::TaskScopeCancel, "intrinsic.task_scope_cancel", "(U64) -> ()", &[TrapCode::StaleHandle], EFF_WRITE, "Cancel all child tasks in a dynamic task scope.", BackendSupportMatrix::ALL, "s07_deadline_race"),
-        (56, MirIntrinsic::ChanSelectWait, "intrinsic.chan_select_wait", "(&U64, U64, U64) -> I32", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_SUSPEND, "Wait across channels for readiness, close, deadline, or cancellation (non-blocking single probe on wasm32).", BackendSupportMatrix::ALL, "s07_select"),
+        (56, MirIntrinsic::ChanSelectWait, "intrinsic.chan_select_wait", "(&U64, U64, U64) -> I32", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_SUSPEND, "Wait across channels for readiness, close, deadline, or cancellation.", BackendSupportMatrix::ALL, "s07_select"),
         (57, MirIntrinsic::SecretMarkBuf, "intrinsic.secret_mark_buf", "(&mut Table) -> ()", &[], EFF_WRITE_NO_TRAP, "Mark a heap buffer as carrying secret bytes for volatile zeroing on free/realloc/remove.", BackendSupportMatrix::ALL, "d05_secret_closure"),
+        (58, MirIntrinsic::TaskScopeStat, "intrinsic.task_scope_stat", "(U64, U64) -> U64", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_TRAP, "Read task scope snapshot field (active/parked/completed/cancelled/is_cancelled/is_timed_out/limit/deadline_ns).", BackendSupportMatrix::ALL, "s07_task_scope_inspect"),
     ]
 );
 

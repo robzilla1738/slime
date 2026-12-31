@@ -1,0 +1,380 @@
+//! Errors, precision policies, routing enums, and reporting structs.
+
+@copy
+pub enum TensorErrorKind {
+    EmptyDimension,
+    InvalidRank,
+    IntegerOverflow,
+    RankMismatch,
+    ShapeMismatch,
+    StrideMismatch,
+    OutOfBounds,
+    AliasedBuffer,
+    NotContiguous,
+    InvalidPrecision,
+    InvalidSparse,
+    InvalidKernel,
+    SingularMatrix,
+    NotPositiveDefinite,
+    NotConverged,
+    RouteUnavailable,
+    ToleranceExceeded,
+    DimensionUnitMismatch,
+    NonFiniteValue,
+}
+
+@copy
+pub struct TensorError {
+    pub kind: TensorErrorKind,
+    pub index: usize,
+    pub code: u32,
+}
+
+@no_alloc
+pub fn tensor_err(kind: TensorErrorKind, index: usize, code: u32) -> TensorError {
+    TensorError { kind: kind, index: index, code: code }
+}
+
+@copy
+pub enum PrecisionKind {
+    /// Bit-exact agreement with strict left-to-right IEEE-754 order.
+    ExactBits,
+    /// Strict IEEE-754 f32 with deterministic order.
+    F32Strict,
+    /// f32 inputs accumulated in f64 / Neumaier compensated arithmetic.
+    F32Compensated,
+    /// Double precision IEEE-754 f64.
+    F64Ref,
+    /// Bounded absolute + relative tolerance against reference.
+    WithinAbsRel,
+}
+
+@copy
+pub struct PrecisionPolicy {
+    pub kind: PrecisionKind,
+    pub abs_tol: f64,
+    pub rel_tol: f64,
+    pub allow_non_finite: bool,
+}
+
+impl PrecisionPolicy {
+    @no_alloc
+    pub fn exact_bits() -> PrecisionPolicy {
+        PrecisionPolicy {
+            kind: .ExactBits,
+            abs_tol: 0.0f64,
+            rel_tol: 0.0f64,
+            allow_non_finite: false,
+        }
+    }
+
+    @no_alloc
+    pub fn f32_strict() -> PrecisionPolicy {
+        PrecisionPolicy {
+            kind: .F32Strict,
+            abs_tol: 1.0e-5f64,
+            rel_tol: 1.0e-5f64,
+            allow_non_finite: false,
+        }
+    }
+
+    @no_alloc
+    pub fn f32_compensated() -> PrecisionPolicy {
+        PrecisionPolicy {
+            kind: .F32Compensated,
+            abs_tol: 1.0e-6f64,
+            rel_tol: 1.0e-6f64,
+            allow_non_finite: false,
+        }
+    }
+
+    @no_alloc
+    pub fn f64_ref() -> PrecisionPolicy {
+        PrecisionPolicy {
+            kind: .F64Ref,
+            abs_tol: 1.0e-12f64,
+            rel_tol: 1.0e-12f64,
+            allow_non_finite: false,
+        }
+    }
+
+    @no_alloc
+    pub fn within(abs_tol: f64, rel_tol: f64) -> Result<PrecisionPolicy, TensorError> {
+        if !(abs_tol >= 0.0f64) || !(rel_tol >= 0.0f64) {
+            return Err(tensor_err(.InvalidPrecision, 0usize, 1u32))
+        }
+        Ok(PrecisionPolicy {
+            kind: .WithinAbsRel,
+            abs_tol: abs_tol,
+            rel_tol: rel_tol,
+            allow_non_finite: false,
+        })
+    }
+
+    @no_alloc
+    pub fn permits_reorder(self) -> bool {
+        match self.kind {
+            .ExactBits => false,
+            .F32Strict => false,
+            .F32Compensated => true,
+            .F64Ref => true,
+            .WithinAbsRel => true,
+        }
+    }
+}
+
+/// Execution route selection. Explicit vendor or GPU routes never silently
+/// substitute a different backend when unavailable.
+@copy
+pub enum TensorRoute {
+    Auto,
+    Scalar,
+    Simd,
+    GpuMetal,
+    VendorAccelerate,
+    VendorMps,
+}
+
+impl TensorRoute {
+    @no_alloc
+    pub fn is_vendor(self) -> bool {
+        match self {
+            .VendorAccelerate => true,
+            .VendorMps => true,
+            _ => false,
+        }
+    }
+
+    @no_alloc
+    pub fn is_gpu(self) -> bool {
+        match self {
+            .GpuMetal => true,
+            .VendorMps => true,
+            _ => false,
+        }
+    }
+
+    @no_alloc
+    pub fn label(self) -> str {
+        match self {
+            .Auto => "auto",
+            .Scalar => "scalar",
+            .Simd => "simd",
+            .GpuMetal => "gpu_metal",
+            .VendorAccelerate => "vendor_accelerate",
+            .VendorMps => "vendor_mps",
+        }
+    }
+}
+
+@copy
+pub enum BoundaryMode {
+    Zero,
+    Clamp,
+    Reflect,
+}
+
+/// Numerical error summary kept separate from data movement metrics.
+@copy
+pub struct ErrorReport {
+    pub elements: usize,
+    pub max_abs: f64,
+    pub max_rel: f64,
+    pub l2_rel: f64,
+    pub rmse: f64,
+    pub non_finite_count: usize,
+    pub within_policy: bool,
+}
+
+/// Data movement accounting kept separate from numerical error.
+@copy
+pub struct DataMovementReport {
+    pub upload_bytes: u64,
+    pub readback_bytes: u64,
+    pub scratch_bytes: u64,
+    pub resident_bytes: u64,
+    pub logical_read_bytes: u64,
+    pub logical_write_bytes: u64,
+    pub host_copy_bytes: u64,
+}
+
+impl DataMovementReport {
+    @no_alloc
+    pub fn zero() -> DataMovementReport {
+        DataMovementReport {
+            upload_bytes: 0u64,
+            readback_bytes: 0u64,
+            scratch_bytes: 0u64,
+            resident_bytes: 0u64,
+            logical_read_bytes: 0u64,
+            logical_write_bytes: 0u64,
+            host_copy_bytes: 0u64,
+        }
+    }
+
+    @no_alloc
+    pub fn total_bus_bytes(self) -> u64 {
+        self.upload_bytes + self.readback_bytes
+    }
+}
+
+@no_alloc
+pub fn checked_add_usize(a: usize, b: usize, idx: usize) -> Result<usize, TensorError> {
+    if b > usize_max_approx() - a {
+        return Err(tensor_err(.IntegerOverflow, idx, 1u32))
+    }
+    Ok(a + b)
+}
+
+@no_alloc
+fn usize_max_approx() -> usize {
+    // Portable safe ceiling fitting both 32-bit and 64-bit targets without wrap.
+    0x7fffffffusize
+}
+
+@no_alloc
+pub fn checked_mul_usize(a: usize, b: usize, idx: usize) -> Result<usize, TensorError> {
+    if a == 0usize || b == 0usize {
+        return Ok(0usize)
+    }
+    if a > usize_max_approx() / b {
+        return Err(tensor_err(.IntegerOverflow, idx, 2u32))
+    }
+    Ok(a * b)
+}
+
+@no_alloc
+pub fn checked_mul_u64(a: u64, b: u64, idx: usize) -> Result<u64, TensorError> {
+    if a == 0u64 || b == 0u64 {
+        return Ok(0u64)
+    }
+    if a > 0xffffffffffffffffu64 / b {
+        return Err(tensor_err(.IntegerOverflow, idx, 3u32))
+    }
+    Ok(a * b)
+}
+
+@no_alloc
+pub fn is_finite_f64(x: f64) -> bool {
+    x == x && abs(x) < 1.7976931348623157e308f64
+}
+
+@no_alloc
+pub fn is_finite_f32(x: f32) -> bool {
+    x == x && abs(x) < 3.4028234663852886e38f32
+}
+
+@no_alloc
+pub fn check_error_f64(actual: [f64], expected: [f64], policy: PrecisionPolicy) -> Result<ErrorReport, TensorError> {
+    if actual.len() != expected.len() {
+        return Err(tensor_err(.ShapeMismatch, actual.len(), 1u32))
+    }
+    let n = actual.len()
+    let mut max_abs = 0.0f64
+    let mut max_rel = 0.0f64
+    let mut sq_err = 0.0f64
+    let mut sq_ref = 0.0f64
+    let mut non_finite = 0usize
+    let mut ok = true
+    let mut i = 0usize
+    while i < n {
+        let a = actual[i]
+        let e = expected[i]
+        if !is_finite_f64(a) || !is_finite_f64(e) {
+            non_finite += 1usize
+            if !policy.allow_non_finite {
+                ok = false
+            }
+        } else {
+            let diff = abs(a - e)
+            let denom = abs(e)
+            let rel = if denom > 0.0f64 { diff / denom } else { diff }
+            if diff > max_abs {
+                max_abs = diff
+            }
+            if rel > max_rel {
+                max_rel = rel
+            }
+            sq_err = sq_err + diff * diff
+            sq_ref = sq_ref + e * e
+            let bound = policy.abs_tol + policy.rel_tol * denom
+            match policy.kind {
+                .ExactBits => {
+                    if a != e {
+                        ok = false
+                    }
+                }
+                _ => {
+                    if diff > bound {
+                        ok = false
+                    }
+                }
+            }
+        }
+        i += 1usize
+    }
+    let rmse = if n > 0usize { sqrt(sq_err / n.to_f64()) } else { 0.0f64 }
+    let l2_rel = if sq_ref > 0.0f64 { sqrt(sq_err) / sqrt(sq_ref) } else { sqrt(sq_err) }
+    Ok(ErrorReport {
+        elements: n,
+        max_abs: max_abs,
+        max_rel: max_rel,
+        l2_rel: l2_rel,
+        rmse: rmse,
+        non_finite_count: non_finite,
+        within_policy: ok,
+    })
+}
+
+@no_alloc
+pub fn check_error_f32_vs_f64(actual: [f32], expected: [f64], policy: PrecisionPolicy) -> Result<ErrorReport, TensorError> {
+    if actual.len() != expected.len() {
+        return Err(tensor_err(.ShapeMismatch, actual.len(), 2u32))
+    }
+    let n = actual.len()
+    let mut max_abs = 0.0f64
+    let mut max_rel = 0.0f64
+    let mut sq_err = 0.0f64
+    let mut sq_ref = 0.0f64
+    let mut non_finite = 0usize
+    let mut ok = true
+    let mut i = 0usize
+    while i < n {
+        let a = actual[i].to_f64()
+        let e = expected[i]
+        if !is_finite_f64(a) || !is_finite_f64(e) {
+            non_finite += 1usize
+            if !policy.allow_non_finite {
+                ok = false
+            }
+        } else {
+            let diff = abs(a - e)
+            let denom = abs(e)
+            let rel = if denom > 0.0f64 { diff / denom } else { diff }
+            if diff > max_abs {
+                max_abs = diff
+            }
+            if rel > max_rel {
+                max_rel = rel
+            }
+            sq_err = sq_err + diff * diff
+            sq_ref = sq_ref + e * e
+            let bound = policy.abs_tol + policy.rel_tol * denom
+            if diff > bound {
+                ok = false
+            }
+        }
+        i += 1usize
+    }
+    let rmse = if n > 0usize { sqrt(sq_err / n.to_f64()) } else { 0.0f64 }
+    let l2_rel = if sq_ref > 0.0f64 { sqrt(sq_err) / sqrt(sq_ref) } else { sqrt(sq_err) }
+    Ok(ErrorReport {
+        elements: n,
+        max_abs: max_abs,
+        max_rel: max_rel,
+        l2_rel: l2_rel,
+        rmse: rmse,
+        non_finite_count: non_finite,
+        within_policy: ok,
+    })
+}
