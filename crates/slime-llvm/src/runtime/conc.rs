@@ -74,10 +74,11 @@ pub(crate) fn module_uses_conc_alloc(m: &Module) -> bool {
     })
 }
 
-pub(crate) fn emit_task_decls(out: &mut String, m: &Module, target: Target) {
-    if !module_uses_tasks(m) || target != Target::Native {
+pub(crate) fn emit_task_decls(out: &mut String, m: &Module, options: &CodegenOptions) {
+    if !module_uses_tasks(m) || options.target != Target::Native {
         return;
     }
+    let is_windows = options.native_triple.contains("windows");
     let uses_net_wait = m.functions.iter().any(|f| matches!(f.intrinsic, Some(MirIntrinsic::NetWait { .. })));
     let uses_select = m.functions.iter().any(|f| matches!(f.intrinsic, Some(MirIntrinsic::ChanSelectWait)));
     if uses_net_wait || uses_select {
@@ -99,8 +100,15 @@ declare void @slime_chan_wake_disarm(ptr)
         out.push_str(
             r#"
 declare i32 @slime_task_wait_fds(ptr, ptr, ptr, i64, i64)
-declare i32 @poll(ptr, i64, i32)
-define internal void @__slime_select_disarm(ptr %armed, i64 %k) nounwind {
+"#,
+        );
+        if is_windows {
+            out.push_str("declare i32 @WSAPoll(ptr, i32, i32)\n");
+        } else {
+            out.push_str("declare i32 @poll(ptr, i64, i32)\n");
+        }
+        out.push_str(
+            r#"define internal void @__slime_select_disarm(ptr %armed, i64 %k) nounwind {
 entry:
   %empty = icmp eq i64 %k, 0
   br i1 %empty, label %done, label %loop
@@ -761,10 +769,12 @@ pub(crate) fn emit_conc_intrinsic(
         MirIntrinsic::ChanSelectWait => {
             if is_wasm {
                 let _ = writeln!(out, "  %empty = icmp eq i64 %p1, 0");
-                let _ = writeln!(out, "  br i1 %empty, label %all_closed, label %probe");
+                let _ = writeln!(out, "  br i1 %empty, label %all_closed, label %sel_entry");
+                let _ = writeln!(out, "sel_entry:");
+                let _ = writeln!(out, "  br label %probe");
                 let _ = writeln!(out, "probe:");
-                let _ = writeln!(out, "  %i = phi i64 [ 0, %entry ], [ %ni, %next ]");
-                let _ = writeln!(out, "  %open = phi i64 [ 0, %entry ], [ %nopen, %next ]");
+                let _ = writeln!(out, "  %i = phi i64 [ 0, %sel_entry ], [ %ni, %next ]");
+                let _ = writeln!(out, "  %open = phi i64 [ 0, %sel_entry ], [ %nopen, %next ]");
                 let _ = writeln!(out, "  %cp = getelementptr i64, ptr %p0, i64 %i");
                 let _ = writeln!(out, "  %chv = load i64, ptr %cp, align 8");
                 let _ = writeln!(out, "  %skip = icmp eq i64 %chv, 0");
@@ -798,6 +808,13 @@ pub(crate) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "to:");
                 let _ = writeln!(out, "  ret i32 -2");
             } else {
+                let is_windows = options.native_triple.contains("windows");
+                let (pfd_ty, pfd_align, pfd_stride, pfd_ev_off, pfd_rv_off, pfd_pollin) =
+                    if is_windows {
+                        ("[2 x i64]", 8, 16, 8, 10, 0x0300)
+                    } else {
+                        ("[2 x i32]", 4, 8, 4, 6, 1)
+                    };
                 let _ = writeln!(out, "  %empty = icmp eq i64 %p1, 0");
                 let _ = writeln!(out, "  br i1 %empty, label %ret_all_closed, label %alloc");
                 let _ = writeln!(out, "alloc:");
@@ -807,7 +824,7 @@ pub(crate) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  %revs = alloca i16, i64 %p1, align 2");
                 let _ = writeln!(out, "  %orig = alloca i32, i64 %p1, align 4");
                 let _ = writeln!(out, "  %armed = alloca ptr, i64 %p1, align 8");
-                let _ = writeln!(out, "  %pfds = alloca [2 x i32], i64 %p1, align 4");
+                let _ = writeln!(out, "  %pfds = alloca {pfd_ty}, i64 %p1, align {pfd_align}");
                 let _ = writeln!(out, "  %has_dl = icmp ne i64 %p2, -1");
                 let _ = writeln!(out, "  br label %sel_loop");
                 let _ = writeln!(out, "sel_loop:");
@@ -832,7 +849,7 @@ pub(crate) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  %fp = getelementptr i32, ptr %fds, i64 %k");
                 let _ = writeln!(out, "  store i32 %wfd, ptr %fp, align 4");
                 let _ = writeln!(out, "  %ep = getelementptr i16, ptr %evs, i64 %k");
-                let _ = writeln!(out, "  store i16 1, ptr %ep, align 2");
+                let _ = writeln!(out, "  store i16 {pfd_pollin}, ptr %ep, align 2");
                 let _ = writeln!(out, "  %rp = getelementptr i16, ptr %revs, i64 %k");
                 let _ = writeln!(out, "  store i16 0, ptr %rp, align 2");
                 let _ = writeln!(out, "  %op = getelementptr i32, ptr %orig, i64 %k");
@@ -878,12 +895,17 @@ pub(crate) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  %pi = phi i64 [ 0, %poll_prep ], [ %pi1, %poll_fill ]");
                 let _ = writeln!(out, "  %sfp = getelementptr i32, ptr %fds, i64 %pi");
                 let _ = writeln!(out, "  %sfd = load i32, ptr %sfp, align 4");
-                let _ = writeln!(out, "  %poff = mul i64 %pi, 8");
+                let _ = writeln!(out, "  %poff = mul i64 %pi, {pfd_stride}");
                 let _ = writeln!(out, "  %pp = getelementptr i8, ptr %pfds, i64 %poff");
-                let _ = writeln!(out, "  store i32 %sfd, ptr %pp, align 4");
-                let _ = writeln!(out, "  %evp = getelementptr i8, ptr %pp, i64 4");
-                let _ = writeln!(out, "  store i16 1, ptr %evp, align 2");
-                let _ = writeln!(out, "  %rvp = getelementptr i8, ptr %pp, i64 6");
+                if is_windows {
+                    let _ = writeln!(out, "  %sfd64 = sext i32 %sfd to i64");
+                    let _ = writeln!(out, "  store i64 %sfd64, ptr %pp, align 8");
+                } else {
+                    let _ = writeln!(out, "  store i32 %sfd, ptr %pp, align 4");
+                }
+                let _ = writeln!(out, "  %evp = getelementptr i8, ptr %pp, i64 {pfd_ev_off}");
+                let _ = writeln!(out, "  store i16 {pfd_pollin}, ptr %evp, align 2");
+                let _ = writeln!(out, "  %rvp = getelementptr i8, ptr %pp, i64 {pfd_rv_off}");
                 let _ = writeln!(out, "  store i16 0, ptr %rvp, align 2");
                 let _ = writeln!(out, "  %pi1 = add i64 %pi, 1");
                 let _ = writeln!(out, "  %pmore = icmp ult i64 %pi1, %nk");
@@ -904,7 +926,12 @@ pub(crate) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  br label %poll_call");
                 let _ = writeln!(out, "poll_call:");
                 let _ = writeln!(out, "  %tmo = phi i32 [ -1, %poll_to ], [ %ms_fin, %poll_ms ]");
-                let _ = writeln!(out, "  %prc = call i32 @poll(ptr %pfds, i64 %nk, i32 %tmo)");
+                if is_windows {
+                    let _ = writeln!(out, "  %nk32 = trunc i64 %nk to i32");
+                    let _ = writeln!(out, "  %prc = call i32 @WSAPoll(ptr %pfds, i32 %nk32, i32 %tmo)");
+                } else {
+                    let _ = writeln!(out, "  %prc = call i32 @poll(ptr %pfds, i64 %nk, i32 %tmo)");
+                }
                 let _ = writeln!(out, "  call void @__slime_select_disarm(ptr %armed, i64 %nk)");
                 let _ = writeln!(out, "  %pt0 = icmp eq i32 %prc, 0");
                 let _ = writeln!(out, "  br i1 %pt0, label %ret_to, label %poll_chk");
@@ -913,9 +940,9 @@ pub(crate) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  br i1 %perr, label %sel_loop, label %poll_scan");
                 let _ = writeln!(out, "poll_scan:");
                 let _ = writeln!(out, "  %si = phi i64 [ 0, %poll_chk ], [ %si1, %poll_scan_next ]");
-                let _ = writeln!(out, "  %soff = mul i64 %si, 8");
+                let _ = writeln!(out, "  %soff = mul i64 %si, {pfd_stride}");
                 let _ = writeln!(out, "  %spp = getelementptr i8, ptr %pfds, i64 %soff");
-                let _ = writeln!(out, "  %srvp = getelementptr i8, ptr %spp, i64 6");
+                let _ = writeln!(out, "  %srvp = getelementptr i8, ptr %spp, i64 {pfd_rv_off}");
                 let _ = writeln!(out, "  %srv = load i16, ptr %srvp, align 2");
                 let _ = writeln!(out, "  %srdy = icmp ne i16 %srv, 0");
                 let _ = writeln!(out, "  br i1 %srdy, label %ret_orig_si, label %poll_scan_next");

@@ -898,7 +898,7 @@ pub(crate) extern "C" fn rt_chan_select_wait(
     } else {
         (NEXT_START.fetch_add(1, Ordering::Relaxed) as usize) % n
     };
-    let token = NEXT_START.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let token = slime_tasks::compose::next_select_token();
     let sel_notify = if fiber.is_none() {
         Some(slime_tasks::SelectNotify::new())
     } else {

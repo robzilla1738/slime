@@ -977,7 +977,7 @@ impl ProgramSnapshot {
                 )));
             }
             for (&tid, t) in &sched.tasks {
-                if t.wait_kind > 8 {
+                if t.wait_kind > 9 {
                     return Err(SnapshotError::InvalidData(format!(
                         "task {tid} invalid wait_kind {}",
                         t.wait_kind
@@ -1027,12 +1027,21 @@ impl ProgramSnapshot {
                                 )));
                             }
                         }
-                        PortableWaitPayload::Slot(_) | PortableWaitPayload::Join | PortableWaitPayload::Select(_) => {
+                        PortableWaitPayload::Slot(_) | PortableWaitPayload::Join => {
                             if !sched.scopes.contains_key(&w.target) {
                                 return Err(SnapshotError::DanglingReference(format!(
                                     "task {tid} wait references missing scope {}",
                                     w.target
                                 )));
+                            }
+                        }
+                        PortableWaitPayload::Select(chans) => {
+                            for &ch in chans {
+                                if ch != 0 && !self.chans.contains_key(&ch) {
+                                    return Err(SnapshotError::DanglingReference(format!(
+                                        "task {tid} select wait references missing channel {ch}"
+                                    )));
+                                }
                             }
                         }
                         PortableWaitPayload::Socket(_) => {}
@@ -1113,7 +1122,7 @@ impl ProgramSnapshot {
                 }
             }
             for &(_, tid, kind) in &sched.timers {
-                if kind > 8 || !sched.tasks.contains_key(&tid) {
+                if kind > 9 || !sched.tasks.contains_key(&tid) {
                     return Err(SnapshotError::DanglingReference(format!(
                         "scheduler timer references invalid task {tid} or kind {kind}"
                     )));
@@ -1765,8 +1774,15 @@ fn rewrite_wait_state(w: &mut PortableWaitState, remap: &IdRemap) {
             rewrite_compact_ref(&mut args.out_ready, remap);
             rewrite_compact_ref(&mut args.out_msg, remap);
         }
-        PortableWaitPayload::Slot(_) | PortableWaitPayload::Join | PortableWaitPayload::Select(_) => {
+        PortableWaitPayload::Slot(_) | PortableWaitPayload::Join => {
             w.target = *remap.scopes.get(&w.target).unwrap_or(&w.target);
+        }
+        PortableWaitPayload::Select(chans) => {
+            for ch in chans {
+                if *ch != 0 {
+                    *ch = *remap.chans.get(ch).unwrap_or(ch);
+                }
+            }
         }
     }
 }
