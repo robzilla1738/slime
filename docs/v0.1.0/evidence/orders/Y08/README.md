@@ -3,8 +3,8 @@
 - **Order:** `Y08` ([work/Y08.md](../../work/Y08.md))
 - **Branch:** `v0.1.0/work/Y08-bring-scripting-and-automation-into-the`
 - **Base revision:** `aefd1c005f5229a96f7e0a4e490e9ee014c87a7c` (`origin/v0.1.0/integration`, frozen during `#1655` qualification)
-- **Submitted commit:** recorded on PR #192 and `v0.1.0/ledger` (R1 `67878850`; R2 addresses all `#1720` review defects and tightens the C ratchet `-45` lines to `46,609`)
-- **Verification host (R2):** Linux `x86_64` (E2B `slime-linux-x64-v2`), `rustc 1.101.0 (4fe83d837 2026-12-22)`, `Ubuntu clang version 23.1.8 (++20261215074230+8bd1f7f0e771-1~exp1~20261215074251.108)` (`--jobs 4`, sandbox `iblz6lh07ibrqiz4e3df5`, auto-killed)
+- **Submitted commit:** recorded on PR #192 and `v0.1.0/ledger` (R1 `67878850`; R2 `3b40a876` addressed all `#1720` review defects and tightened the C ratchet `-45` lines to `46,609`; R3 addresses both `#1757` blind-test findings: portable root lockfile digest and per-history-entry `preamble_hash`)
+- **Verification host (R3):** Linux `x86_64` (E2B `slime-linux-x64-v2`), `rustc 1.101.0 (4fe83d837 2026-12-22)`, `Ubuntu clang version 23.1.8 (++20261215074230+8bd1f7f0e771-1~exp1~20261215074251.108)` (`--jobs 4`, sandbox `i9wfp46dwcxx6qi5o75mh`, auto-killed)
 
 ## Scope & Implementation
 
@@ -47,8 +47,8 @@ clang -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall
      max_bytes -> 14, timeout -> 11, double-free -> 1)
 
 cargo test -p slime-cli --test y08_scripting_e2e -- --nocapture
-  -> repl_warm_latency_ms median=0.654 max=0.719
-  -> ok. 7 passed; 0 failed; 0 ignored; 0 measured; finished in 4.06s
+  -> repl_warm_latency_ms median=0.680 max=0.738
+  -> ok. 7 passed; 0 failed; 0 ignored; 0 measured; finished in 4.02s
 
 cargo test -p slime-cli --test cli_command_goldens global_help_and_version_match_goldens
   -> ok. 1 passed; 0 failed; 0 ignored; 1 filtered out; finished in 0.02s
@@ -57,7 +57,7 @@ cargo test -p slime-cli --test d08_process_lifecycle
   -> ok. 3 passed; 0 failed; 0 ignored; 0 measured; finished in 0.59s
 
 cargo test -p slime-cli --test cli_registry_contract
-  -> ok. 3 passed; 0 failed; 0 ignored; 0 measured; finished in 0.18s
+  -> ok. 3 passed; 0 failed; 0 ignored; 0 measured; finished in 0.20s
 
 4 new command goldens (repl, script, notebook, completions; --help + output/json exact match with elapsed_ms normalized):
   -> GOLDEN_OK: repl
@@ -66,7 +66,7 @@ cargo test -p slime-cli --test cli_registry_contract
   -> GOLDEN_OK: completions
 
 cargo clippy -p slime-io -p slime-llvm -p slime-mir -p slime-cli --no-deps --all-targets -- -D warnings
-  -> Finished `dev` profile [unoptimized] target(s) in 32.73s  (0 warnings, 0 errors)
+  -> 0 warnings, 0 errors
 
 slime script compile hello.slime --dev -o hello_dev --json
   -> raw_bytes: 16168
@@ -82,7 +82,7 @@ cargo test -p slime-mir --test c01_trusted_inventory
   -> ok. 5 passed; 0 failed; 0 ignored; finished in 0.02s
 
 cargo test -p slime-cli --bin slime -- --skip explain::tests::catalog_covers_all_compiler_error_codes_and_examples_compile
-  -> ok. 87 passed; 0 failed; 0 ignored; 1 filtered out; finished in 10.46s
+  -> ok. 87 passed; 0 failed; 0 ignored; 1 filtered out; finished in 9.86s
      (includes child_scope::tests::parse_args_nul_preserves_trailing_empty_args)
 ```
 
@@ -94,7 +94,7 @@ cargo test -p slime-cli --bin slime -- --skip explain::tests::catalog_covers_all
   - `structured_large_pipes_failed_child_and_timeout_kills_descendants`: 256 KiB round-trip through `/bin/cat` across VM, JIT, and native; failing child preserves exit code `42`, `OUT_LINE` stdout, `ERR_LINE` stderr; ASan+UBSan verifies SIGPIPE safety, free-before-read zero UAF, trailing empty arg, and 270 concurrent handles.
   - `zero_shipped_bytes_for_interactive_runtime_and_shell_completions`: `hello_dev` (`16,168 B`), stripped `hello_rel` (`14,408 B`), `nm_forbidden_hits=0`, and all 4 shell completions (`bash -n` clean).
   - `notebook_snapshots_selective_rerun_step_back_plots_tables_and_replay`: plain `.slime` notebook passes `slime check`/`run`, renders `<svg`, `#` ASCII plot, and `|` ASCII table, edits `scale` rerunning only `scale`+`scaled`, steps back to exact `digest1`, and replays in a clean directory to exact `digest2`.
-  - `repl_warm_latency_and_shebang_error_line_and_bad_notebook_controls`: 20-line REPL session `median = 0.654 ms`, `max = 0.719 ms` (unoptimized debug build, limit `< 20 ms`); data+model notebook replays with `score = 300`.
+  - `repl_warm_latency_and_shebang_error_line_and_bad_notebook_controls`: 20-line REPL session `median = 0.680 ms`, `max = 0.738 ms` (unoptimized debug build, limit `< 20 ms`); data+model notebook replays with `score = 300`.
   - `r2_review_regressions_notebook_repl_arg0_and_orphan_grandchild`: verifies top-level helper `fn` outside `main()`, multi-`let` (incl. nested block `let`) + cell-defined `fn` + trailing `println` surviving snapshot reuse after unrelated edit and dependent re-edit, spaced `:grant fs <dir> ro`, `/* { */` and `'{'` delimiter handling, dynamic `str` slice (`dyn_own.as_str()`) snapshotting, `:save` export passing `slime check` with bare non-unit expr, `Process.arg(0)` matching script path on native and VM, and orphan pipe-holding grandchild (no `; wait`) killed quickly with zero leaked PID on VM and native.
 - **Failing controls:**
   - Tampered local dependency fails closed under `slime script run --locked`.
@@ -112,6 +112,11 @@ cargo test -p slime-cli --bin slime -- --skip explain::tests::catalog_covers_all
 4. **`session.rs`:** removed silent `Unit` array fallback, added `str` materialization to owned `String` (preserving `ty_src = "str"`), validated exact `i32` integer/range JSON decode, wrapped bare non-unit expressions in `export_slime`, made `parse_let_binding` depth-aware, and unified comment/string/char scanning in `skip_trivia_or_literal`.
 5. **`commands/repl/mod.rs` & `scripting/mod.rs`:** space-safe `:grant fs <dir> [ro]` (optional quotes), EOF unclosed-delimiter error exit, unique `AtomicU64` + nanos temp binary name, and Unix `CommandExt::arg0(&prepared.path)`.
 
+- **R3 Review Fixes (`#1757`):**
+  1. **`crates/slime-cli/src/scripting/mod.rs`:** `materialize_script_manifest` now returns both `rewritten_toml` (for staging resolution) and `portable_toml` (un-rewritten relative dependency paths); `portable_lockfile` hashes `portable_toml` + staged sources via `slime_pkg::hash_package_sources` and replaces the root script entry's `sha256` and `source` (`sha256:...`), so relocating `<script>.slime` + `<script>.slime.lock` + relative deps succeeds under `--locked` while tampering with any script/manifest/dep still fails closed.
+  2. **`crates/slime-cli/src/scripting/notebook.rs`:** `NotebookState::history` now stores `HistoryEntry { preamble_hash, cells }` (decoding legacy bare arrays cleanly on load), and `step_back` restores both `preamble_hash` and `cells` so stepping back after a preamble edit reproduces the exact prior `notebook_digest`.
+  3. **`crates/slime-cli/tests/y08_scripting_e2e.rs`:** added relocation + relocated-script-tamper assertions to `script_locked_local_dep_spaces_effects_and_tamper_rejection` and preamble-edit `step-back` digest equality assertion to `r2_review_regressions_notebook_repl_arg0_and_orphan_grandchild`.
+
 ## Applicable Scorecard Rows
 
 | Row | Status for Y08 | Notes |
@@ -124,7 +129,7 @@ cargo test -p slime-cli --bin slime -- --skip explain::tests::catalog_covers_all
 
 ## Costs, Remaining Risks & Honest Unrun Gaps
 
-- **REPL warm latency:** `median = 0.654 ms`, `max = 0.719 ms` on unoptimized debug `slime` (limit `< 20 ms`).
+- **REPL warm latency:** `median = 0.680 ms`, `max = 0.738 ms` on unoptimized debug `slime` (limit `< 20 ms`).
 - **Runtime C line count:** `core = 4,151 / 4,151` (unchanged); `full = 46,609 / 46,609` (`+274` lines from `46,335`; ratchet tightened from R1's `46,654` to `46,609`).
 - **Unused interactive runtime bytes:** `hello_dev` = `16,168 B`, `hello_rel` (stripped) = `14,408 B`, `nm_forbidden_hits = 0`.
 - **Platform / unrun disclosures:**

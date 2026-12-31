@@ -180,13 +180,20 @@ impl CellSnapshot {
     }
 }
 
+/// One historical notebook snapshot paired with its file-level preamble hash.
+#[derive(Clone, Debug)]
+pub(crate) struct HistoryEntry {
+    pub preamble_hash: String,
+    pub cells: Vec<CellSnapshot>,
+}
+
 /// Complete persisted notebook state including step-back history snapshots.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NotebookState {
     pub preamble_hash: String,
     pub cells: Vec<CellSnapshot>,
     pub notebook_digest: String,
-    pub history: Vec<Vec<CellSnapshot>>,
+    pub history: Vec<HistoryEntry>,
 }
 
 impl NotebookState {
@@ -219,8 +226,21 @@ impl NotebookState {
             .and_then(JsonValue::as_array)
             .map(|arr| {
                 arr.iter()
-                    .map(|item| decode_cell_list(Some(item)))
-                    .collect::<Result<Vec<_>, _>>()
+                    .map(|item| match item {
+                        JsonValue::Array(_) => Ok(HistoryEntry {
+                            preamble_hash: preamble_hash.clone(),
+                            cells: decode_cell_list(Some(item))?,
+                        }),
+                        _ => Ok(HistoryEntry {
+                            preamble_hash: item
+                                .get("preamble_hash")
+                                .and_then(JsonValue::as_str)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| preamble_hash.clone()),
+                            cells: decode_cell_list(item.get("cells"))?,
+                        }),
+                    })
+                    .collect::<Result<Vec<_>, String>>()
             })
             .transpose()?
             .unwrap_or_default();
@@ -243,8 +263,12 @@ impl NotebookState {
             .history
             .iter()
             .map(|h| {
-                let items: Vec<String> = h.iter().map(CellSnapshot::to_json).collect();
-                format!("[{}]", items.join(","))
+                let items: Vec<String> = h.cells.iter().map(CellSnapshot::to_json).collect();
+                format!(
+                    "{{\"preamble_hash\":\"{}\",\"cells\":[{}]}}",
+                    json_escape(&h.preamble_hash),
+                    items.join(",")
+                )
             })
             .collect();
         format!(
@@ -586,7 +610,10 @@ pub(crate) fn run_notebook_source(
     let mut history = previous.map(|p| p.history.clone()).unwrap_or_default();
     if let Some(prev) = previous {
         if prev.notebook_digest != notebook_digest {
-            history.push(prev.cells.clone());
+            history.push(HistoryEntry {
+                preamble_hash: prev.preamble_hash.clone(),
+                cells: prev.cells.clone(),
+            });
             if history.len() > 64 {
                 history.remove(0);
             }
@@ -715,11 +742,12 @@ pub(crate) fn step_back(state: &mut NotebookState, steps: usize) -> Result<usize
         let Some(prev) = state.history.pop() else {
             break;
         };
-        let mut buf = format!("preamble:{}\n", state.preamble_hash);
-        for c in &prev {
+        let mut buf = format!("preamble:{}\n", prev.preamble_hash);
+        for c in &prev.cells {
             let _ = writeln!(buf, "{}:{}", c.id, c.digest);
         }
-        state.cells = prev;
+        state.preamble_hash = prev.preamble_hash;
+        state.cells = prev.cells;
         state.notebook_digest = digest_str(&buf);
         applied += 1;
     }

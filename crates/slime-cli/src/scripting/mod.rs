@@ -248,7 +248,7 @@ fn materialize_script_manifest(
     manifest_toml: &str,
     stem: &str,
     script_dir: &Path,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, String), String> {
     let mut root = parse_toml(manifest_toml)?;
     if !root.contains_key("package") {
         let mut pkg = std::collections::BTreeMap::new();
@@ -257,6 +257,13 @@ fn materialize_script_manifest(
         pkg.insert("edition".to_owned(), TomlValue::Str("0.5".to_owned()));
         root.insert("package".to_owned(), TomlValue::Table(pkg));
     }
+    let entry_rel = "main.slime".to_owned();
+    let mut bin_tbl = std::collections::BTreeMap::new();
+    bin_tbl.insert("name".to_owned(), TomlValue::Str(stem.to_owned()));
+    bin_tbl.insert("path".to_owned(), TomlValue::Str(entry_rel.clone()));
+    root.insert("bin".to_owned(), TomlValue::Array(vec![TomlValue::Table(bin_tbl)]));
+    // Hash the un-rewritten manifest (relative dep paths) for portable root lockfile identity.
+    let portable_toml = serialize_toml_root(&root);
     if let Some(TomlValue::Table(deps)) = root.get_mut("dependencies") {
         rewrite_relative_paths(deps, script_dir);
     }
@@ -269,12 +276,7 @@ fn materialize_script_manifest(
             }
         }
     }
-    let entry_rel = "main.slime".to_owned();
-    let mut bin_tbl = std::collections::BTreeMap::new();
-    bin_tbl.insert("name".to_owned(), TomlValue::Str(stem.to_owned()));
-    bin_tbl.insert("path".to_owned(), TomlValue::Str(entry_rel.clone()));
-    root.insert("bin".to_owned(), TomlValue::Array(vec![TomlValue::Table(bin_tbl)]));
-    Ok((serialize_toml_root(&root), entry_rel))
+    Ok((serialize_toml_root(&root), portable_toml, entry_rel))
 }
 
 fn unique_stage_dir(stem: &str) -> PathBuf {
@@ -288,14 +290,25 @@ fn unique_stage_dir(stem: &str) -> PathBuf {
     ))
 }
 
-/// Normalizes absolute local `path:` sources inside `<script>.lock` to content-addressed
-/// `sha256:` identities so lockfiles remain portable across directories and machines.
-pub(crate) fn portable_lockfile(lock: &Lockfile, script_dir: &Path) -> Lockfile {
+/// Normalizes absolute local `path:` sources inside `<script>.lock` to portable relative
+/// paths or content-addressed `sha256:` identities, and replaces the staged root script's
+/// hash with `portable_root_sha` computed over relative (un-rewritten) manifest paths.
+pub(crate) fn portable_lockfile(
+    lock: &Lockfile,
+    script_dir: &Path,
+    root_name: &str,
+    portable_root_sha: &str,
+) -> Lockfile {
     let mut out = lock.clone();
     let canonical_base = script_dir
         .canonicalize()
         .unwrap_or_else(|_| script_dir.to_path_buf());
     for pkg in &mut out.packages {
+        if pkg.name == root_name {
+            pkg.sha256 = portable_root_sha.to_owned();
+            pkg.source = format!("sha256:{portable_root_sha}");
+            continue;
+        }
         if let Some(raw) = pkg.source.strip_prefix("path:") {
             let p = Path::new(raw);
             if p.is_absolute() {
@@ -379,7 +392,7 @@ pub(crate) fn prepare_script(
     let lock_path = script_lock_path(&path);
 
     if let Some(manifest_toml) = parsed.manifest_toml {
-        let (rewritten_toml, entry_rel) =
+        let (rewritten_toml, portable_toml, entry_rel) =
             materialize_script_manifest(&manifest_toml, &stem, &script_dir)?;
         let stage = unique_stage_dir(&stem);
         fs::create_dir_all(&stage)
@@ -405,7 +418,21 @@ pub(crate) fn prepare_script(
             if !pkg.graph.warnings.is_empty() && !json {
                 eprint!("{}", render_mapped_diags(&sources, &pkg.graph.warnings, false));
             }
-            let normalized_lock = portable_lockfile(&pkg.lockfile, &script_dir);
+            let portable_root_sha = slime_pkg::hash_package_sources(
+                &stage,
+                Some(portable_toml.as_bytes()),
+                |p| {
+                    fs::read(p)
+                        .map(std::borrow::Cow::Owned)
+                        .map_err(|e| format!("failed to read `{}`: {e}", p.display()))
+                },
+            )?;
+            let normalized_lock = portable_lockfile(
+                &pkg.lockfile,
+                &script_dir,
+                &pkg.graph.root_name,
+                &portable_root_sha,
+            );
             if locked {
                 let expected = Lockfile::load(&lock_path).map_err(|e| {
                     format!(

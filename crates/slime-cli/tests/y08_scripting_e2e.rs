@@ -170,6 +170,29 @@ pub fn main() -> i32 uses { Console, Process } {
     assert!(bin_out.status.success());
     assert_eq!(String::from_utf8_lossy(&bin_out.stdout).trim(), "path with spaces:43");
 
+    // 3b. Relocate script + lockfile + relative local dep to a brand-new directory: --locked MUST pass!
+    let reloc_dir = unique_dir("relocated script");
+    let reloc_dep = reloc_dir.join("deps/report fmt");
+    fs::create_dir_all(reloc_dep.join("src")).expect("create reloc dep");
+    fs::copy(dep_dir.join("slime.toml"), reloc_dep.join("slime.toml")).expect("copy dep toml");
+    fs::copy(dep_dir.join("src/lib.slime"), reloc_dep.join("src/lib.slime")).expect("copy dep lib");
+    let reloc_script = reloc_dir.join("repo report.slime");
+    fs::copy(&script, &reloc_script).expect("copy script");
+    fs::copy(&lock_path, reloc_dir.join("repo report.slime.lock")).expect("copy lockfile");
+    let reloc_out = run_slime(&["script", "run", reloc_script.to_str().expect("utf8"), "--locked", "--", "moved arg"]);
+    assert!(
+        reloc_out.status.success(),
+        "relocated --locked script failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&reloc_out.stdout),
+        String::from_utf8_lossy(&reloc_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&reloc_out.stdout).trim(), "moved arg:43");
+    // Tampering with the relocated script itself must also fail --locked.
+    let orig_reloc_src = fs::read_to_string(&reloc_script).expect("read reloc script");
+    fs::write(&reloc_script, orig_reloc_src.replace("score(7)", "score(8)")).expect("tamper reloc script");
+    assert!(!run_slime(&["script", "run", reloc_script.to_str().expect("utf8"), "--locked"]).status.success());
+    let _ = fs::remove_dir_all(&reloc_dir);
+
     // 4. Negative control: tamper with local dependency -> --locked must fail closed.
     fs::write(
         dep_dir.join("src/lib.slime"),
@@ -719,6 +742,24 @@ pub fn main() uses { Console } {
     assert_eq!(fs::read_to_string(&nb).expect("read after bad"), before_bad);
     assert!(!run_slime(&["notebook", "edit", np, "--cell", "indep", "--code", "let z = 1\n// @end-cell\nlet y = 2"]).status.success());
     assert_eq!(fs::read_to_string(&nb).expect("read after marker"), before_bad);
+
+    // Preamble edit followed by step-back MUST restore exact prior digest (no hybrid digest).
+    let d_before_preamble = j3.get("notebook_digest").and_then(JsonValue::as_str).expect("d3").to_owned();
+    let edited_preamble = before_bad.replace("n * 2", "n * 4");
+    fs::write(&nb, &edited_preamble).expect("write edited preamble");
+    let rp = run_slime(&["notebook", "run", np, "--use", "Console", "--json"]);
+    assert!(rp.status.success(), "preamble rerun failed: {}", String::from_utf8_lossy(&rp.stderr));
+    let jp = parse_stdout_json(&rp);
+    let d_after_preamble = jp.get("notebook_digest").and_then(JsonValue::as_str).expect("dp").to_owned();
+    assert_ne!(d_before_preamble, d_after_preamble);
+    let sbp = run_slime(&["notebook", "step-back", np, "--steps", "1", "--json"]);
+    assert!(sbp.status.success(), "preamble step-back failed: {}", String::from_utf8_lossy(&sbp.stderr));
+    let jsbp = parse_stdout_json(&sbp);
+    assert_eq!(
+        jsbp.get("notebook_digest").and_then(JsonValue::as_str),
+        Some(d_before_preamble.as_str()),
+        "step-back after preamble edit returned hybrid digest"
+    );
 
     // 2. REPL: spaced `:grant fs ... ro`, char/block-comment delimiters, dynamic `str` slice,
     //    `:save` exports valid `.slime` with bare non-unit expr, EOF unclosed `{` exits non-zero.
