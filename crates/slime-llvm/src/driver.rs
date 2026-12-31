@@ -460,6 +460,16 @@ pub fn compile_native_with_link_mode(
             )
             .map_err(|e| CodegenError::new(format!("failed to stage slime_rt.h: {e}")))?;
             fs::write(
+                tmp.join("slime_primitives.h"),
+                gunzip_bytes(blobs::SLIME_PRIMITIVES_H_GZ),
+            )
+            .map_err(|e| CodegenError::new(format!("failed to stage slime_primitives.h: {e}")))?;
+            fs::write(
+                tmp.join("slime_trusted_wrappers.h"),
+                gunzip_bytes(blobs::SLIME_TRUSTED_WRAPPERS_H_GZ),
+            )
+            .map_err(|e| CodegenError::new(format!("failed to stage slime_trusted_wrappers.h: {e}")))?;
+            fs::write(
                 &rt_c_path,
                 gunzip_bytes(blobs::SLIME_RT_C_GZ),
             )
