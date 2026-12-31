@@ -463,3 +463,126 @@ fn observability_round2_traceparent_pii_isolation_and_error_tokens() {
     assert!(leak_ver.regressed_views.iter().any(|v| v == "alloc_count"));
     assert!(leak_ver.regressed_views.iter().any(|v| v == "bytes_allocated"));
 }
+
+#[test]
+fn observability_extracts_traceparent_and_tenant_from_native_http_headers() {
+    let secret = "sk_live_NATIVE_HDR_SECRET_424242";
+    let cookie = "sid=supersecretcookievalue";
+    let tp_ok = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let tp_fail = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01";
+
+    let mut archive = RequestArchive::new(RequestHeader::default());
+    archive.events = vec![
+        ev(
+            1,
+            RunEventKind::RequestStart,
+            "ord-1",
+            1_000_000,
+            Json::obj([
+                ("method", Json::s("POST")),
+                ("path", Json::s("/import")),
+                (
+                    "headers",
+                    Json::obj([
+                        ("Traceparent", Json::s(tp_ok)),
+                        ("X-Tenant-Id", Json::s("alpha")),
+                        ("Authorization", Json::s(format!("Bearer {secret}"))),
+                        ("Cookie", Json::s(cookie)),
+                    ]),
+                ),
+            ]),
+        ),
+        ev(
+            2,
+            RunEventKind::ResponseSent,
+            "ord-1",
+            4_000_000,
+            Json::obj([("status", Json::Uint(200))]),
+        ),
+        ev(
+            3,
+            RunEventKind::RequestStart,
+            "ord-miss-1",
+            10_000_000,
+            Json::obj([
+                ("method", Json::s("GET")),
+                ("path", Json::s("/orders/9999")),
+                (
+                    "headers",
+                    Json::obj([
+                        ("traceparent", Json::s(tp_fail)),
+                        ("x-tenant-id", Json::s("bravo")),
+                    ]),
+                ),
+            ]),
+        ),
+        ev(
+            4,
+            RunEventKind::ResponseSent,
+            "ord-miss-1",
+            12_000_000,
+            Json::obj([("status", Json::Uint(404))]),
+        ),
+        ev(
+            5,
+            RunEventKind::RequestStart,
+            "ord-redacted",
+            20_000_000,
+            Json::obj([
+                ("method", Json::s("GET")),
+                ("path", Json::s("/orders/1")),
+                (
+                    "headers",
+                    Json::obj([
+                        ("Traceparent", Json::s("00-00000000000000000000000000000000-00f067aa0ba902b7-01")),
+                        ("X-Tenant-Id", Json::s("<REDACTED>")),
+                    ]),
+                ),
+            ]),
+        ),
+    ];
+
+    let cfg = ObservabilityConfig {
+        service_name: "slime-order".to_owned(),
+        recording_path: Some("runs/native.slimerun".to_owned()),
+        ..ObservabilityConfig::default()
+    };
+    let tel = derive_telemetry(&archive, &cfg);
+
+    let ok_root = tel
+        .spans
+        .iter()
+        .find(|s| s.kind == "SERVER" && s.request_id == "ord-1")
+        .expect("ord-1 root span");
+    assert_eq!(ok_root.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(ok_root.parent_span_id, "00f067aa0ba902b7");
+    assert_eq!(ok_root.tenant_id.as_deref(), Some("alpha"));
+
+    let fail_root = tel
+        .spans
+        .iter()
+        .find(|s| s.kind == "SERVER" && s.request_id == "ord-miss-1")
+        .expect("ord-miss-1 root span");
+    assert_eq!(fail_root.trace_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert_eq!(fail_root.parent_span_id, "bbbbbbbbbbbbbbbb");
+    assert_eq!(fail_root.tenant_id.as_deref(), Some("bravo"));
+    assert!(fail_root.recording_ref.is_some());
+
+    let red_root = tel
+        .spans
+        .iter()
+        .find(|s| s.kind == "SERVER" && s.request_id == "ord-redacted")
+        .expect("ord-redacted root span");
+    assert_ne!(red_root.trace_id, "00000000000000000000000000000000");
+    assert!(red_root.parent_span_id.is_empty());
+    assert_eq!(red_root.tenant_id, None);
+
+    let metrics = tel.to_openmetrics();
+    assert!(metrics.contains("slime_tenant_requests_total{service=\"slime-order\",tenant=\"alpha\"} 1"));
+    assert!(metrics.contains("slime_tenant_requests_total{service=\"slime-order\",tenant=\"bravo\"} 1"));
+    assert!(metrics.contains("slime_tenant_errors_total{service=\"slime-order\",tenant=\"bravo\"} 1"));
+    assert!(!metrics.contains("<REDACTED>"));
+
+    let iso = verify_telemetry_isolation(&tel, &[], &[secret.to_owned(), cookie.to_owned()]);
+    assert!(iso.ok, "unexpected leaks: {:?}", iso);
+}
