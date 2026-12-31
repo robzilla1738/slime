@@ -584,16 +584,15 @@ impl Checker<'_> {
         }
         fn scan_expr(checker: &Checker<'_>, expr: &HirExpr, out: &mut GpuScan) {
             match &expr.kind {
-                HirExprKind::Path {
-                    res: Resolution::Def(did),
-                    ..
-                } => {
-                    if is_extern_fn(checker, *did) {
-                        if out.extern_span.is_none() {
-                            out.extern_span = Some(expr.span);
+                HirExprKind::Path { res, .. } => {
+                    if let Resolution::Def(did) = res {
+                        if is_extern_fn(checker, *did) {
+                            if out.extern_span.is_none() {
+                                out.extern_span = Some(expr.span);
+                            }
+                        } else if checker.hir.fns.contains_key(did) {
+                            out.callees.push(*did);
                         }
-                    } else if checker.hir.fns.contains_key(did) {
-                        out.callees.push(*did);
                     }
                 }
                 HirExprKind::Call { callee, args, .. } => {
@@ -632,14 +631,18 @@ impl Checker<'_> {
                 HirExprKind::MethodCall { base, method, args, .. } => {
                     scan_expr(checker, base, out);
                     if let Some(base_ty) = checker.expr_types.get(&base.id) {
-                        let resolved = checker.tctx.resolve(base_ty);
-                        let owner = match resolved {
-                            Ty::Named(did, _) => Some(did),
-                            Ty::TypeRef(inner) => match checker.tctx.resolve(&inner) {
-                                Ty::Named(did, _) => Some(did),
-                                _ => None,
-                            },
-                            _ => None,
+                        let mut resolved = checker.tctx.resolve(base_ty);
+                        let owner = loop {
+                            match resolved {
+                                Ty::Named(did, _) => break Some(did),
+                                Ty::TypeRef(inner)
+                                | Ty::View(inner)
+                                | Ty::MutView(inner)
+                                | Ty::Owned(inner) => {
+                                    resolved = checker.tctx.resolve(&inner);
+                                }
+                                _ => break None,
+                            }
                         };
                         if let Some(owner) = owner {
                             if let Some(&tid) = checker.call_trait_ids.get(&expr.id) {
@@ -749,7 +752,61 @@ impl Checker<'_> {
                 | HirExprKind::Yield(e) => {
                     scan_expr(checker, e, out);
                 }
-                _ => {}
+                HirExprKind::Range { start, end, .. } => {
+                    if let Some(s) = start {
+                        scan_expr(checker, s, out);
+                    }
+                    if let Some(e) = end {
+                        scan_expr(checker, e, out);
+                    }
+                }
+                HirExprKind::FormatString { parts } => {
+                    for p in parts {
+                        if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
+                            scan_expr(checker, inner, out);
+                        }
+                    }
+                }
+                HirExprKind::Assert { cond, message } => {
+                    scan_expr(checker, cond, out);
+                    if let Some(m) = message {
+                        scan_expr(checker, m, out);
+                    }
+                }
+                HirExprKind::EnumShorthand { args, .. } => {
+                    for a in args.iter().flatten() {
+                        scan_expr(checker, &a.value, out);
+                    }
+                }
+                HirExprKind::Provide { providers, body } => {
+                    for p in providers {
+                        scan_expr(checker, p, out);
+                    }
+                    scan_block(checker, body, out);
+                }
+                HirExprKind::When { cond, then_branch, else_branch, .. } => {
+                    let active = checker
+                        .hir
+                        .file_target_contexts
+                        .get(&expr.span.file)
+                        .or(checker.hir.target_context.as_ref())
+                        .map(|ctx| cond.eval(ctx));
+                    if active != Some(false) {
+                        scan_block(checker, then_branch, out);
+                    }
+                    if active != Some(true) {
+                        if let Some(other) = else_branch {
+                            scan_expr(checker, other, out);
+                        }
+                    }
+                }
+                HirExprKind::ComptimeFor { body, .. } => scan_block(checker, body, out),
+                HirExprKind::FieldProject { base, .. } => scan_expr(checker, base, out),
+                HirExprKind::Literal(_)
+                | HirExprKind::Continue { .. }
+                | HirExprKind::Break { value: None, .. }
+                | HirExprKind::Return(None)
+                | HirExprKind::Error => {}
             }
         }
         fn find_cycle(
@@ -802,21 +859,27 @@ impl Checker<'_> {
                             .with_primary(f.span, "forbidden host capability in `@gpu` call graph")
                             .with_note("missing_feature=host_capabilities"),
                     );
-                } else if fid != root
-                    && self
-                        .inferred_caps
-                        .get(&fid)
-                        .is_some_and(|caps| !caps.is_empty())
+                } else if self
+                    .inferred_caps
+                    .get(&fid)
+                    .is_some_and(|caps| !caps.is_empty())
                 {
                     let caps = &self.inferred_caps[&fid];
+                    let msg = if fid == root {
+                        format!(
+                            "@gpu function `{root_name}` requires inferred capabilities {caps:?} (missing feature: host_capabilities)"
+                        )
+                    } else {
+                        format!(
+                            "@gpu function `{root_name}` reaches `{}` which requires inferred capabilities {caps:?} (missing feature: host_capabilities)",
+                            f.name
+                        )
+                    };
                     self.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "@gpu function `{root_name}` reaches `{}` which requires inferred capabilities {:?} (missing feature: host_capabilities)",
-                            f.name, caps
-                        ))
-                        .with_code("E_GPU_EFFECT")
-                        .with_primary(f.span, "forbidden host capability in `@gpu` call graph")
-                        .with_note("missing_feature=host_capabilities"),
+                        Diagnostic::error(msg)
+                            .with_code("E_GPU_EFFECT")
+                            .with_primary(f.span, "forbidden host capability in `@gpu` call graph")
+                            .with_note("missing_feature=host_capabilities"),
                     );
                 }
                 let Some(body) = &f.body else { continue };

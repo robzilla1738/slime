@@ -245,7 +245,11 @@ impl<'a> Scan<'a> {
                     if let Some(name) = symbol.capability_name() {
                         let constructor = super::builtin_cap_spec(name)
                             .is_some_and(|spec| spec.provider_ctors.contains(&method.as_str()));
-                        if !constructor && !provided.contains(name) {
+                        // Compute shader barriers are checked by stage at `effects/mod.rs:181`,
+                        // not dispatched through the host `Gpu` capability.
+                        let shader_barrier = name == "Gpu"
+                            && matches!(method.as_str(), "workgroup_barrier" | "storage_barrier");
+                        if !constructor && !shader_barrier && !provided.contains(name) {
                             self.direct.insert(name.to_owned());
                         }
                     }
