@@ -235,9 +235,7 @@ for (const key of [...Object.keys(values), ...Object.keys(traps)]) {
   check(name);
   const file = source(name);
   const fn = key === "entry" ? "main" : "probe";
-  const parks = key === "delayed" || key === "cancel";
   for (const backend of ["vm", "jit", "native"]) {
-    const refused = false;
     const args = [
       "run",
       file,
@@ -249,12 +247,9 @@ for (const key of [...Object.keys(values), ...Object.keys(traps)]) {
       "--json",
     ];
     if (input !== undefined) args.push("--arg", "i32:" + input);
-    const { stdout, stderr } = execute(bin, args, refused || trap ? 1 : 0);
+    const { stdout, stderr } = execute(bin, args, trap ? 1 : 0);
     const row = { name, backend };
-    if (refused) {
-      assert.match(stderr, /\[E0426\].*parked-task/);
-      row.refusal = "E0426";
-    } else if (trap) {
+    if (trap) {
       assert.ok(stderr.includes("trap ") && stderr.includes(trap), stderr);
       if (backend !== "native" && trap === "Panic")
         assert.ok(
@@ -274,30 +269,30 @@ for (const key of [...Object.keys(values), ...Object.keys(traps)]) {
   }
   if (key === "entry") continue; // Host CLI entry, no exported web function.
   const build = join(out, key);
-  const { stderr } = execute(
-    bin,
-    ["build", file, "--target", "web", "--lib", "--release", "--out", build],
-    parks ? 1 : 0,
-  );
+  execute(bin, [
+    "build",
+    file,
+    "--target",
+    "web",
+    "--lib",
+    "--release",
+    "--out",
+    build,
+  ]);
   const row = { name, backend: "wasm" };
-  if (parks) {
-    assert.match(stderr, /\[E0426\].*parked-task/);
-    row.refusal = "E0426";
-  } else {
-    const args = [
-      fileURLToPath(import.meta.url),
-      "--wasm",
-      join(build, key + ".wasm"),
-    ];
-    if (input !== undefined) args.push(String(input));
-    const actual = JSON.parse(execute(process.execPath, args).stdout);
-    assert.deepEqual(
-      actual,
-      trap ? { trap: "unreachable" } : { result: values[key] },
-      name,
-    );
-    Object.assign(row, actual);
-  }
+  const args = [
+    fileURLToPath(import.meta.url),
+    "--wasm",
+    join(build, key + ".wasm"),
+  ];
+  if (input !== undefined) args.push(String(input));
+  const actual = JSON.parse(execute(process.execPath, args).stdout);
+  assert.deepEqual(
+    actual,
+    trap ? { trap: "unreachable" } : { result: values[key] },
+    name,
+  );
+  Object.assign(row, actual);
   report.checks.push(row);
   console.log("PASS", name);
 }

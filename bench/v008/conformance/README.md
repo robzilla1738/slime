@@ -93,8 +93,7 @@ Every probe combines atomic effects in an empty and a nonempty parallel
 range, an empty queue, a later delivery, a task join and two items drained
 in FIFO order after close. The bounded program runs on VM, JIT, native and
 freestanding Wasm. The second program uses a rendezvous to coordinate the
-producer and consumer. It runs on JIT and native. VM execution and Wasm
-compilation must explicitly refuse parked waits with `E0426`.
+producer and consumer. It runs on VM, JIT, native and freestanding Wasm.
 
 Four smoke probes or 64 full probes run per supported path. Count their
 outputs separately from distinct source files. The offline audit checks
