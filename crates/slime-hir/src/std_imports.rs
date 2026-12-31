@@ -115,7 +115,7 @@ pub fn resolve_std_import(
     roots: &BTreeSet<String>,
     sources: Option<&mut SourceMap>,
 ) -> Option<slime_syntax::ParseResult> {
-    parse_import(name, roots, sources, ImportMode::Signatures)
+    parse_lossless_import(name, roots, sources, ImportMode::Signatures)
 }
 
 /// Parse only declarations needed to bind the supplied roots. All requested
@@ -126,7 +126,17 @@ pub fn resolve_std_bindings(
     roots: &BTreeSet<String>,
     sources: Option<&mut SourceMap>,
 ) -> Option<slime_syntax::ParseResult> {
-    parse_import(name, roots, sources, ImportMode::Bindings)
+    parse_lossless_import(name, roots, sources, ImportMode::Bindings)
+}
+
+/// Resolve the same declarations as [`resolve_std_bindings`] without retaining
+/// a token stream. The compiler needs the annotated tree and diagnostics only.
+pub fn resolve_std_bindings_ast(
+    name: &str,
+    roots: &BTreeSet<String>,
+    sources: Option<&mut SourceMap>,
+) -> Option<slime_syntax::AstResult> {
+    parse_import(name, roots, sources, ImportMode::Bindings, None)
 }
 
 enum ImportMode {
@@ -145,20 +155,49 @@ struct ImportDecl {
     ident: Range<usize>,
 }
 
-fn parse_import(
+fn parse_lossless_import(
     name: &str,
     roots: &BTreeSet<String>,
     sources: Option<&mut SourceMap>,
     mode: ImportMode,
 ) -> Option<slime_syntax::ParseResult> {
+    let mut tokens = Vec::new();
+    let ast = parse_import(name, roots, sources, mode, Some(&mut tokens))?;
+    Some(slime_syntax::ParseResult {
+        module: ast.module,
+        diagnostics: ast.diagnostics,
+        tokens,
+    })
+}
+
+fn parse_import(
+    name: &str,
+    roots: &BTreeSet<String>,
+    sources: Option<&mut SourceMap>,
+    mode: ImportMode,
+    mut tokens: Option<&mut Vec<slime_syntax::token::Token>>,
+) -> Option<slime_syntax::AstResult> {
     let (index, module) = std_module(name)?;
     let file = std_file_id(index)?;
     if let Some(map) = sources {
         map.add_file_with_id(file, module.path, module.source())?;
     }
+    // An invalid index can force a second, complete parse. Keep tokens only
+    // for the tree we return, including when we take that recovery path.
+    let mut parse = |text: &str| {
+        let mut parsed = if let Some(out) = tokens.as_deref_mut() {
+            let full = slime_syntax::parse_with_edition(file, text, module.edition);
+            *out = full.tokens;
+            slime_syntax::AstResult { module: full.module, diagnostics: full.diagnostics }
+        } else {
+            slime_syntax::parse_ast_with_edition(file, text, module.edition)
+        };
+        parsed.module.items.retain(|item| !matches!(item.kind, ItemKind::Test(_)));
+        parsed
+    };
     let bodies: &[ImportBody] = include!(concat!(env!("OUT_DIR"), "/std_bodies.rs"));
     if roots.contains("*") || bodies.is_empty() {
-        return Some(parse_std_module(file, module));
+        return Some(parse(&module.source_no_tests()));
     }
     let source = module.source();
     let mut bytes = module.source_no_tests().into_owned().into_bytes();
@@ -182,15 +221,14 @@ fn parse_import(
         }
     }
     let text = String::from_utf8(bytes).expect("body boundaries are complete syntax spans");
-    let mut parsed = slime_syntax::parse_with_edition(file, &text, module.edition);
+    let parsed = parse(&text);
     if !parsed.diagnostics.is_empty() {
-        return Some(parse_std_module(file, module));
+        return Some(parse(&module.source_no_tests()));
     }
-    parsed.module.items.retain(|item| !matches!(item.kind, ItemKind::Test(_)));
     if (!omitted.is_empty() || !names.is_empty())
         && !omissions_are_dead(&parsed.module.items, roots, helpers, &omitted, &names)
     {
-        return Some(parse_std_module(file, module));
+        return Some(parse(&module.source_no_tests()));
     }
     Some(parsed)
 }

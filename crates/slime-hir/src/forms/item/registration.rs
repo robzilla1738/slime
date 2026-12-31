@@ -4,7 +4,7 @@ use crate::forms::prelude::*;
 use super::apply_where_clause;
 
 struct ParsedStd {
-    parsed: slime_syntax::ParseResult,
+    parsed: slime_syntax::AstResult,
     exports: BTreeSet<String>,
 }
 
@@ -251,7 +251,7 @@ impl<'a> LowerCtx<'a> {
         &mut self,
         mod_name: &str,
         width: PointerWidth,
-        parsed: slime_syntax::ParseResult,
+        parsed: slime_syntax::AstResult,
     ) -> HashMap<String, DefId> {
         let empty_scopes = crate::ModuleScopes::default();
         let def_start = self.defs.len();
@@ -359,7 +359,7 @@ impl<'a> LowerCtx<'a> {
         }
         let implicit = BTreeSet::new();
         let roots = requested.unwrap_or(&implicit);
-        let Some(parsed) = crate::std_imports::resolve_std_bindings(mod_name, roots, None) else {
+        let Some(parsed) = crate::std_imports::resolve_std_bindings_ast(mod_name, roots, None) else {
             if requested.is_some() {
                 self.diagnostics.push(
                     Diagnostic::error(format!(

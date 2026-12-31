@@ -651,7 +651,7 @@ impl Unit<'_> {
                     let roots = self.std_roots[std_name].clone();
                     (roots, Some(&mut *self.sources))
                 };
-                let Some(parsed) = slime_hir::resolve_std_bindings(std_name, &roots, sources)
+                let Some(parsed) = slime_hir::resolve_std_bindings_ast(std_name, &roots, sources)
                 else {
                     return self.error(
                         span,
