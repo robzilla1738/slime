@@ -584,7 +584,15 @@ fn fifty_programs_match_richardson_fd_across_vm_jit_native_o3_and_report_costs()
     let c_harness = format!(
         r#"#include <math.h>
 #include <stdio.h>
+#ifdef _WIN32
+#include <stdlib.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+/* The Windows headers define near as a legacy pointer qualifier. */
+#undef near
+#else
 #include <time.h>
+#endif
 {c_decls}
 extern double bench_proj100(double);
 extern double bench_proj100_rd(double);
@@ -594,9 +602,19 @@ static int near(double got, double want, double tol) {{
   return err <= lim;
 }}
 static double now_ns(void) {{
+#ifdef _WIN32
+  LARGE_INTEGER ticks, frequency;
+  if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0 ||
+      !QueryPerformanceCounter(&ticks)) {{
+    fputs("Windows performance counter unavailable\n", stderr);
+    exit(EXIT_FAILURE);
+  }}
+  return (double)ticks.QuadPart * 1e9 / (double)frequency.QuadPart;
+#else
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (double)ts.tv_sec * 1e9 + (double)ts.tv_nsec;
+#endif
 }}
 int main(void) {{
 {c_checks}
