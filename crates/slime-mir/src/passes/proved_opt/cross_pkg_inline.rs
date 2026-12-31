@@ -92,16 +92,10 @@ fn type_contains_borrow(module: &Module, ty: &Type, seen: &mut HashSet<u32>) -> 
     }
 }
 
-fn is_inlineable(module: &Module, caller: &Function, callee: &Function, cfg: &ProvedOptConfig) -> bool {
-    if callee.id == caller.id
-        || callee.intrinsic.is_some()
+fn is_inlineable_callee(module: &Module, callee: &Function, cfg: &ProvedOptConfig) -> bool {
+    if callee.intrinsic.is_some()
         || callee.extern_c.is_some()
         || callee.gpu_stage.is_some()
-        || callee.is_fast_math != caller.is_fast_math
-        || (callee.is_may_park && !caller.is_may_park)
-        || (callee.is_worker_blocking && !caller.is_worker_blocking)
-        || (caller.is_no_alloc && !callee.is_no_alloc)
-        || (caller.is_real_time && !callee.is_real_time)
         || !callee.call_cleanup.is_empty()
         || !callee.trap_cleanup.is_empty()
         || !callee.narrow_views.is_empty()
@@ -114,9 +108,6 @@ fn is_inlineable(module: &Module, caller: &Function, callee: &Function, cfg: &Pr
         || type_contains_borrow(module, &callee.ret_ty, &mut HashSet::new())
         || !is_acyclic(callee)
     {
-        return false;
-    }
-    if !callee.needs.is_subset_of(&caller.needs) {
         return false;
     }
     for l in &callee.locals {
@@ -427,21 +418,80 @@ pub fn run(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
     total
 }
 
-fn run_one_round(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
-    let snapshot: Vec<Function> = module.functions.clone();
-    let mut inlined_calls = 0usize;
+fn caller_allows_callee(caller: &Function, callee: &Function) -> bool {
+    callee.id != caller.id
+        && callee.is_fast_math == caller.is_fast_math
+        && (!callee.is_may_park || caller.is_may_park)
+        && (!callee.is_worker_blocking || caller.is_worker_blocking)
+        && (!caller.is_no_alloc || callee.is_no_alloc)
+        && (!caller.is_real_time || callee.is_real_time)
+        && callee.needs.is_subset_of(&caller.needs)
+}
 
-    for fi in 0..module.functions.len() {
-        if !module.functions[fi].call_cleanup.is_empty()
-            || !module.functions[fi].trap_cleanup.is_empty()
-            || module.functions[fi].intrinsic.is_some()
-            || module.functions[fi].extern_c.is_some()
-        {
+fn caller_is_eligible(f: &Function) -> bool {
+    f.call_cleanup.is_empty()
+        && f.trap_cleanup.is_empty()
+        && f.intrinsic.is_none()
+        && f.extern_c.is_none()
+}
+
+fn run_one_round(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
+    let n = module.functions.len();
+    let mut callee_ok = vec![false; n];
+    let mut callee_stmts = vec![0usize; n];
+    for (ci, f) in module.functions.iter().enumerate() {
+        if is_inlineable_callee(module, f, cfg) {
+            callee_ok[ci] = true;
+            callee_stmts[ci] = func_stmt_count(f);
+        }
+    }
+
+    // Clone only eligible callees that are actually targeted by an eligible caller.
+    let mut need_snapshot = vec![false; n];
+    let mut any_candidate = false;
+    for f in &module.functions {
+        if !caller_is_eligible(f) {
             continue;
         }
-        let orig_blocks = module.functions[fi].blocks.len();
+        for bb in &f.blocks {
+            if let Terminator::Call {
+                callee: Operand::FuncRef(cid),
+                args,
+                ..
+            } = &bb.terminator
+            {
+                let ci = cid.index();
+                if ci < n
+                    && callee_ok[ci]
+                    && module.functions[ci].param_count == args.len()
+                    && caller_allows_callee(f, &module.functions[ci])
+                {
+                    need_snapshot[ci] = true;
+                    any_candidate = true;
+                }
+            }
+        }
+    }
+    if !any_candidate {
+        return 0;
+    }
+
+    let snapshot: Vec<Option<Function>> = module
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| need_snapshot[i].then(|| f.clone()))
+        .collect();
+    let mut inlined_calls = 0usize;
+
+    for caller in &mut module.functions {
+        if !caller_is_eligible(caller) {
+            continue;
+        }
+        let mut caller_stmts = func_stmt_count(caller);
+        let orig_blocks = caller.blocks.len();
         for bi in 0..orig_blocks {
-            let term = module.functions[fi].blocks[bi].terminator.clone();
+            let term = caller.blocks[bi].terminator.clone();
             let Terminator::Call {
                 callee: Operand::FuncRef(callee_id),
                 args,
@@ -452,21 +502,21 @@ fn run_one_round(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
             else {
                 continue;
             };
-            let Some(callee) = snapshot.get(callee_id.index()) else {
+            let Some(Some(callee)) = snapshot.get(callee_id.index()) else {
                 continue;
             };
             if callee.param_count != args.len() {
                 continue;
             }
-            if func_stmt_count(&module.functions[fi]) + func_stmt_count(callee) > cfg.max_caller_stmts {
+            let c_stmts = callee_stmts[callee_id.index()];
+            if caller_stmts + c_stmts > cfg.max_caller_stmts {
                 continue;
             }
-            if !is_inlineable(module, &module.functions[fi], callee, cfg) {
+            if !caller_allows_callee(caller, callee) {
                 continue;
             }
 
             let mut lmap: HashMap<LocalId, LocalId> = HashMap::new();
-            let caller = &mut module.functions[fi];
             for l in &callee.locals {
                 let new_id = LocalId(caller.locals.len() as u32);
                 caller.locals.push(LocalDecl {
@@ -496,6 +546,7 @@ fn run_one_round(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
                 let Terminator::Return { value: ret_val, .. } = &entry.terminator else {
                     continue;
                 };
+                let added_stmts = arg_stmts.len() + entry.stmts.len() + usize::from(dst.is_some());
                 let bb: &mut BasicBlock = &mut caller.blocks[bi];
                 bb.stmts.extend(arg_stmts);
                 for s in &entry.stmts {
@@ -509,7 +560,9 @@ fn run_one_round(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
                     });
                 }
                 bb.terminator = Terminator::Goto(next);
+                caller_stmts += added_stmts;
             } else {
+                let mut added_stmts = arg_stmts.len();
                 let mut bmap: HashMap<BlockId, BlockId> = HashMap::new();
                 for cb in &callee.blocks {
                     bmap.insert(cb.id, caller.add_block());
@@ -558,8 +611,9 @@ fn run_one_round(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
                         Terminator::Unreachable { span: tsp } => {
                             Terminator::Unreachable { span: *tsp }
                         }
-                        Terminator::Call { .. } => unreachable!("filtered by is_inlineable"),
+                        Terminator::Call { .. } => unreachable!("filtered by is_inlineable_callee"),
                     };
+                    added_stmts += stmts.len();
                     let target_bb = &mut caller.blocks[nb.index()];
                     target_bb.stmts = stmts;
                     target_bb.terminator = new_term;
@@ -567,6 +621,7 @@ fn run_one_round(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
                 let call_bb = &mut caller.blocks[bi];
                 call_bb.stmts.extend(arg_stmts);
                 call_bb.terminator = Terminator::Goto(bmap[&callee.entry_block]);
+                caller_stmts += added_stmts;
             }
             inlined_calls += 1;
         }

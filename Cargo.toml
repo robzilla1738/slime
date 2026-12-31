@@ -54,11 +54,20 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 
-# Optimize large third-party codegen/shader/DWARF backends for size while keeping
-# every slime-* crate at opt-level = 3 (with symbols intact).
+# Optimize large third-party codegen/shader/DWARF backends and cold non-hot-path
+# workspace crates for size while keeping compiler front-end/IR/codegen, pkg,
+# VM, scheduler, and math crates at opt-level = 3 (with symbols intact).
 [profile.release.package]
 cranelift-assembler-x64 = { opt-level = "z" }
 cranelift-codegen = { opt-level = "z" }
 gimli = { opt-level = "z" }
 naga = { opt-level = "z" }
 regalloc2 = { opt-level = "z" }
+slime-cli = { opt-level = "z" }
+slime-cranelift = { opt-level = "z" }
+slime-debug = { opt-level = "z" }
+slime-diagnostics = { opt-level = "z" }
+slime-gpu = { opt-level = "z" }
+slime-interop = { opt-level = "z" }
+slime-lsp = { opt-level = "z" }
+slime-replay = { opt-level = "z" }

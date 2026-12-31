@@ -44,6 +44,17 @@ export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 if [[ "$platform" == "linux-x86_64" ]]; then
   encoder="$work/kit-gzip"
   cc -std=c11 -Wall -Wextra -Werror -O2 tools/dist/kit-gzip.c -ldeflate -o "$encoder"
+elif [[ "$platform" == "macos-arm64" ]]; then
+  ld_flags=()
+  if command -v brew >/dev/null 2>&1; then
+    ld_prefix="$(brew --prefix libdeflate 2>/dev/null || true)"
+    if [[ -n "$ld_prefix" && -f "$ld_prefix/include/libdeflate.h" ]]; then
+      ld_flags=(-I"$ld_prefix/include" -L"$ld_prefix/lib" "-Wl,-rpath,$ld_prefix/lib")
+    fi
+  fi
+  if cc -std=c11 -Wall -Wextra -Werror -O2 ${ld_flags[@]+"${ld_flags[@]}"} tools/dist/kit-gzip.c -ldeflate -o "$work/kit-gzip" 2>/dev/null; then
+    encoder="$work/kit-gzip"
+  fi
 fi
 compiler="$(CARGO_TARGET_DIR="$target" bash tools/dist/build-compiler.sh compact "$platform")"
 version="$("$compiler" --version | awk '{print $2}')"
