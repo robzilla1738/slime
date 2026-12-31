@@ -11,33 +11,36 @@ use slime_net::{
 
 #[test]
 fn unified_protocol_negotiation_and_roundtrips() {
-    assert_eq!(negotiate_protocol(&["http/1.1", "h2", "h3"]).unwrap(), ProtocolVersion::Http3);
-    assert_eq!(negotiate_protocol(&["http/1.1", "h2"]).unwrap(), ProtocolVersion::Http2);
-    assert_eq!(negotiate_protocol(&["http/1.1"]).unwrap(), ProtocolVersion::Http1);
+    assert_eq!(negotiate_protocol(&["http/1.1", "h2", "h3"]).expect("h3"), ProtocolVersion::Http3);
+    assert_eq!(negotiate_protocol(&["http/1.1", "h2"]).expect("h2"), ProtocolVersion::Http2);
+    assert_eq!(negotiate_protocol(&["http/1.1"]).expect("h1"), ProtocolVersion::Http1);
     assert!(negotiate_protocol(&["spdy/3"]).is_err());
 
-    let req_bytes = encode_http1_request("GET", "/health", "localhost", b"");
-    let req = decode_http1_request(&req_bytes).unwrap();
+    let req_bytes = encode_http1_request("GET", "/health", "localhost", b"").expect("encode h1");
+    let req = decode_http1_request(&req_bytes).expect("decode h1");
     assert_eq!(req.method, "GET");
     assert_eq!(req.target, "/health");
+    assert!(encode_http1_request("GET", "/", "a\r\nX-Injected: yes", b"").is_err());
+    assert!(encode_http1_request("GET\r\n", "/", "localhost", b"").is_err());
+    assert!(encode_http1_request("GET", "/\0x", "localhost", b"").is_err());
 
     let mut h2 = H2Connection::new(true);
     let h2_settings = h2_encode_frame(&H2Frame::settings(&[], false));
-    let h2_events = h2_feed_bytes(&mut h2, &h2_settings).unwrap();
+    let h2_events = h2_feed_bytes(&mut h2, &h2_settings).expect("h2 feed");
     assert!(!h2_events.is_empty());
 
-    let (ctrl, stream) = h3_encode_request(&[(":method", "GET"), (":path", "/ok")], b"hi").unwrap();
+    let (ctrl, stream) = h3_encode_request(&[(":method", "GET"), (":path", "/ok")], b"hi").expect("h3 encode");
     let mut h3 = H3Connection::new(true, H3Settings::default());
-    let events = h3_decode_request(&mut h3, 0, &ctrl, &stream).unwrap();
+    let events = h3_decode_request(&mut h3, 0, &ctrl, &stream).expect("h3 decode");
     assert!(events.len() >= 3, "expected SETTINGS+HEADERS+DATA, got {events:?}");
 
-    let vbuf = quic_encode_varint(1_000_000).unwrap();
-    let (v, n) = quic_decode_varint(&vbuf).unwrap();
+    let vbuf = quic_encode_varint(1_000_000).expect("quic encode varint");
+    let (v, n) = quic_decode_varint(&vbuf).expect("quic decode varint");
     assert_eq!(v, 1_000_000);
     assert_eq!(n, vbuf.len());
 
     let frame = ws_encode_frame(WsOpcode::Text, b"hello", true, Some([1, 2, 3, 4]));
-    let (decoded, consumed) = ws_decode_frame(&frame, &WsConfig::server(65_536)).unwrap();
+    let (decoded, consumed) = ws_decode_frame(&frame, &WsConfig::server(65_536)).expect("ws decode");
     assert_eq!(consumed, frame.len());
     assert_eq!(decoded.payload, b"hello");
 }
@@ -73,4 +76,9 @@ fn malformed_frames_never_panic_across_all_six_parsers() {
     assert!(decode_http1_request(b"GET / HTTP/1.1\r\n").is_err());
     assert!(ws_decode_frame(&[0x81, 0x7f, 0xff], &ws_cfg).is_err());
     assert!(quic_decode_varint(&[0xc0, 0x01]).is_err());
+    let mut h3 = H3Connection::new(true, H3Settings::default());
+    assert!(matches!(
+        h3_decode_request(&mut h3, 0, &[], &[0x01, 0x05, 0xaa]),
+        Err(slime_net::UnifiedError::Http3(_))
+    ));
 }

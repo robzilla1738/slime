@@ -54,10 +54,12 @@ s_trap_vec:
     bnez sp, 1f
     csrrw sp, sscratch, sp
     addi sp, sp, -80
+    sw t0, 36(sp)
     sw zero, 64(sp)
     j 2f
 1:
     addi sp, sp, -80
+    sw t0, 36(sp)
     li t0, 1
     sw t0, 64(sp)
 2:
@@ -70,7 +72,6 @@ s_trap_vec:
     sw a5, 24(sp)
     sw a6, 28(sp)
     sw a7, 32(sp)
-    sw t0, 36(sp)
     sw t1, 40(sp)
     sw t2, 44(sp)
     sw t3, 48(sp)

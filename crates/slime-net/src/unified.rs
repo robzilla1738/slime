@@ -3,7 +3,7 @@
 
 use crate::http1::{Http1Config, Http1Error, Http1Request, Http1Response};
 use crate::http2::{H2Connection, H2Error, H2Event, H2Frame};
-use crate::http3::{H3Connection, H3Error, H3Event, H3Frame, H3Settings};
+use crate::http3::{H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3Settings};
 use crate::qpack::{QpackDecoder, QpackEncoder, QpackError};
 use crate::quic::{decode_varint, encode_varint, QuicError};
 use crate::ws::{WsConfig, WsError, WsFrame, WsOpcode};
@@ -89,15 +89,31 @@ pub fn negotiate_protocol(alpn_offer: &[&str]) -> Result<ProtocolVersion, Unifie
     Err(UnifiedError::UnsupportedAlpn(alpn_offer.join(",")))
 }
 
-/// Encodes an HTTP/1.1 request wire frame using the shared request model.
-pub fn encode_http1_request(method: &str, target: &str, host: &str, body: &[u8]) -> Vec<u8> {
+/// Encodes an HTTP/1.1 request wire frame using the shared request model,
+/// rejecting empty values, whitespace, NUL, or control bytes to prevent CRLF injection.
+pub fn encode_http1_request(
+    method: &str,
+    target: &str,
+    host: &str,
+    body: &[u8],
+) -> Result<Vec<u8>, UnifiedError> {
+    let bad_hdr_val = |s: &str| s.is_empty() || s.bytes().any(|b| b <= 0x20 || b == 0x7f);
+    if bad_hdr_val(method) {
+        return Err(UnifiedError::Http1(Http1Error::Malformed("invalid HTTP/1.1 method")));
+    }
+    if bad_hdr_val(target) {
+        return Err(UnifiedError::Http1(Http1Error::Malformed("invalid HTTP/1.1 target")));
+    }
+    if bad_hdr_val(host) {
+        return Err(UnifiedError::Http1(Http1Error::Malformed("invalid HTTP/1.1 host")));
+    }
     let mut head = format!(
         "{method} {target} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )
     .into_bytes();
     head.extend_from_slice(body);
-    head
+    Ok(head)
 }
 
 /// Decodes a complete HTTP/1.1 request or returns a structured error without panicking.
@@ -171,7 +187,10 @@ pub fn h3_decode_request(
     let mut pos = 0usize;
     while pos < stream_bytes.len() {
         let Some((frame, consumed)) = H3Frame::decode_one(&stream_bytes[pos..])? else {
-            return Err(UnifiedError::Qpack(QpackError::Truncated));
+            return Err(UnifiedError::Http3(H3Error::new(
+                H3ErrorCode::FrameError,
+                "truncated HTTP/3 frame",
+            )));
         };
         if consumed == 0 {
             break;

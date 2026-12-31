@@ -1,4 +1,6 @@
-/* Minimal freestanding x86-64 entry stub with Multiboot1 header. */
+/* Minimal freestanding x86-64 compile/link entry skeleton with Multiboot1 header.
+ * Note: Multiboot1 enters `_start` in 32-bit protected mode; booting via QEMU
+ * `-kernel` requires adding a 32->64-bit paging/GDT long-mode trampoline first. */
 .section .multiboot,"a"
 .align 4
 .long 0x1BADB002              /* magic */

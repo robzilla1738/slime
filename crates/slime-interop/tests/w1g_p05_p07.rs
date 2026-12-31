@@ -19,7 +19,7 @@ impl TempDir {
     fn new(label: &str) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .expect("clock")
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
             "slime_w1g_interop_{label}_{}_{nanos}",
