@@ -216,16 +216,12 @@ pub(super) fn is_linux_system_lib(name: &str) -> bool {
     EXACT_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-/// Windows OS and API-set DLLs provided by every supported Windows desktop host.
+/// Windows OS and API-set DLLs provided inbox by supported Windows desktop hosts.
+/// Deliberately excludes non-inbox DirectX helper DLLs (`d3dx9_*.dll`), arbitrary `mf*.dll`
+/// third-party libraries, and redistributable runtimes (`vcruntime*.dll`, `msvcp*.dll`).
 pub(super) fn is_windows_system_dll(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if lower.starts_with("api-ms-win-")
-        || lower.starts_with("ext-ms-win-")
-        || lower.starts_with("vcruntime")
-        || lower.starts_with("msvcp")
-        || lower.starts_with("d3d")
-        || lower.starts_with("mf")
-    {
+    if lower.starts_with("api-ms-win-") || lower.starts_with("ext-ms-win-") {
         return true;
     }
     matches!(
@@ -249,6 +245,12 @@ pub(super) fn is_windows_system_dll(name: &str) -> bool {
             | "setupapi.dll"
             | "version.dll"
             | "cfgmgr32.dll"
+            | "d3d9.dll"
+            | "d3d10.dll"
+            | "d3d10_1.dll"
+            | "d3d11.dll"
+            | "d3d12.dll"
+            | "d3dcompiler_47.dll"
             | "dxgi.dll"
             | "opengl32.dll"
             | "dwmapi.dll"
@@ -281,6 +283,12 @@ pub(super) fn is_windows_system_dll(name: &str) -> bool {
             | "gdiplus.dll"
             | "winhttp.dll"
             | "wininet.dll"
+            | "mf.dll"
+            | "mfplat.dll"
+            | "mfreadwrite.dll"
+            | "mfcore.dll"
+            | "mferror.dll"
+            | "mfsensorgroup.dll"
     )
 }
 
@@ -350,24 +358,49 @@ pub(super) fn formats(
     Ok(requested.to_owned())
 }
 
-fn find_library_in_order(
-    name: &str,
+fn build_search_dirs(
     origin: &Path,
     rpaths: &[String],
+    inherited_rpaths: &[PathBuf],
     runpaths: &[String],
     base_dirs: &[PathBuf],
     windows: bool,
-) -> Option<PathBuf> {
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    for entry in rpaths {
-        dirs.push(expand_origin(entry, origin));
+    if !windows {
+        // ELF ld.so(8) precedence: DT_RPATH (only when DT_RUNPATH is absent), LD_LIBRARY_PATH,
+        // DT_RUNPATH, then system/default search paths.
+        if runpaths.is_empty() {
+            for entry in rpaths {
+                dirs.push(expand_origin(entry, origin));
+            }
+            for dir in inherited_rpaths {
+                dirs.push(dir.clone());
+            }
+        }
+        if let Some(paths) = std::env::var_os("LD_LIBRARY_PATH") {
+            dirs.extend(std::env::split_paths(&paths).filter(|path| path.is_absolute()));
+        }
+        for entry in runpaths {
+            dirs.push(expand_origin(entry, origin));
+        }
     }
     for d in base_dirs {
         dirs.push(d.clone());
     }
-    for entry in runpaths {
-        dirs.push(expand_origin(entry, origin));
-    }
+    dirs
+}
+
+fn find_library_in_order(
+    name: &str,
+    origin: &Path,
+    rpaths: &[String],
+    inherited_rpaths: &[PathBuf],
+    runpaths: &[String],
+    base_dirs: &[PathBuf],
+    windows: bool,
+) -> Option<PathBuf> {
+    let dirs = build_search_dirs(origin, rpaths, inherited_rpaths, runpaths, base_dirs, windows);
     if windows {
         let lower = name.to_ascii_lowercase();
         for dir in dirs {
@@ -445,10 +478,10 @@ pub(super) fn resolve(
 
     let base_dirs = library_dirs(path, windows, arch);
     let mut visited = BTreeSet::new();
-    let mut queue: VecDeque<PathBuf> = VecDeque::new();
-    queue.push_back(path.to_owned());
+    let mut queue: VecDeque<(PathBuf, Vec<PathBuf>)> = VecDeque::new();
+    queue.push_back((path.to_owned(), Vec::new()));
     for staged in files.values() {
-        queue.push_back(staged.clone());
+        queue.push_back((staged.clone(), Vec::new()));
     }
     let mut seen_case = BTreeSet::new();
     for key in files.keys() {
@@ -459,7 +492,7 @@ pub(super) fn resolve(
         });
     }
 
-    while let Some(current) = queue.pop_front() {
+    while let Some((current, inherited_rpaths)) = queue.pop_front() {
         let canonical = fs::canonicalize(&current).unwrap_or_else(|_| current.clone());
         if !visited.insert(canonical.clone()) {
             continue;
@@ -469,6 +502,19 @@ pub(super) fn resolve(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
+        let next_inherited = if !windows && dyn_info.runpaths.is_empty() {
+            let mut merged: Vec<PathBuf> = dyn_info
+                .rpaths
+                .iter()
+                .map(|r| expand_origin(r, origin))
+                .collect();
+            for p in &inherited_rpaths {
+                super::push_unique(&mut merged, p.clone());
+            }
+            merged
+        } else {
+            inherited_rpaths.clone()
+        };
         let deps = if windows {
             &dyn_info.dlls
         } else {
@@ -495,6 +541,7 @@ pub(super) fn resolve(
                 name,
                 origin,
                 &dyn_info.rpaths,
+                &inherited_rpaths,
                 &dyn_info.runpaths,
                 &base_dirs,
                 windows,
@@ -507,7 +554,7 @@ pub(super) fn resolve(
             })?;
             seen_case.insert(dedup);
             files.insert(name.clone(), source.clone());
-            queue.push_back(source);
+            queue.push_back((source, next_inherited.clone()));
         }
     }
     Ok(files)
@@ -521,6 +568,55 @@ pub(super) fn debian_depends(bytes: &[u8]) -> Vec<&'static str> {
     } else {
         Vec::new()
     }
+}
+
+fn debian_doc_candidates(doc_root: &Path, name: &str, package: &str) -> Vec<PathBuf> {
+    let soname_stem = name
+        .split(".so")
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    let mapped: Option<&[&str]> = match soname_stem.as_str() {
+        "libglib-2.0" => Some(&["libglib2.0-0t64", "libglib2.0-0"]),
+        "libharfbuzz" => Some(&["libharfbuzz0b"]),
+        "libfreetype" => Some(&["libfreetype6"]),
+        "libpng16" => Some(&["libpng16-16t64", "libpng16-16"]),
+        "libgraphite2" => Some(&["libgraphite2-3"]),
+        "libpcre2-8" => Some(&["libpcre2-8-0"]),
+        "libbrotlidec" | "libbrotlicommon" => Some(&["libbrotli1"]),
+        "libbz2" => Some(&["libbz2-1.0"]),
+        "libfribidi" => Some(&["libfribidi0"]),
+        "libz" => Some(&["zlib1g"]),
+        "libdecor-0" => Some(&["libdecor-0-0"]),
+        "libsdl3" => Some(&["libsdl3-0"]),
+        "libsdl3_ttf" => Some(&["libsdl3-ttf-0"]),
+        _ => None,
+    };
+    if let Some(pkgs) = mapped {
+        return pkgs
+            .iter()
+            .map(|pkg| doc_root.join(pkg).join("copyright"))
+            .collect();
+    }
+    let abi_major = name
+        .split_once(".so.")
+        .map(|(_, rest)| rest.split('.').next().unwrap_or(rest));
+    let mut exact = vec![soname_stem.clone(), package.to_owned()];
+    if let Some(maj) = abi_major {
+        for cand in [
+            format!("{soname_stem}{maj}"),
+            format!("{soname_stem}{maj}t64"),
+            format!("{soname_stem}-{maj}"),
+            format!("{soname_stem}-{maj}t64"),
+            format!("{soname_stem}{maj}b"),
+        ] {
+            super::push_unique(&mut exact, cand);
+        }
+    }
+    exact
+        .into_iter()
+        .map(|pkg| doc_root.join(pkg).join("copyright"))
+        .collect()
 }
 
 fn find_license_files(source: &Path, name: &str) -> Vec<PathBuf> {
@@ -585,48 +681,12 @@ fn find_license_files(source: &Path, name: &str) -> Vec<PathBuf> {
         }
     }
 
-    // Debian/Ubuntu distro copyright files (handles versioned names such as libharfbuzz0b,
-    // libfreetype6, libpng16-16t64, libglib2.0-0t64, libpcre2-8-0, libbrotli1, libbz2-1.0).
-    let doc_root = Path::new("/usr/share/doc");
-    if doc_root.is_dir() {
-        let soname_stem = name
-            .split(".so")
-            .next()
-            .unwrap_or(name)
-            .to_ascii_lowercase();
-        let mut exact_candidates = vec![
-            soname_stem.clone(),
-            format!("{soname_stem}0"),
-            format!("{soname_stem}0b"),
-            format!("{soname_stem}1"),
-            format!("{soname_stem}6"),
-            package.clone(),
-        ];
-        if soname_stem == "libz" {
-            exact_candidates.push("zlib1g".to_owned());
-        }
-        for pkg in exact_candidates {
-            candidates.push(doc_root.join(pkg).join("copyright"));
-        }
-        if let Ok(rd) = fs::read_dir(doc_root) {
-            let mut matched: Vec<PathBuf> = rd
-                .flatten()
-                .filter_map(|e| {
-                    let fname = e.file_name().to_string_lossy().to_ascii_lowercase();
-                    if fname.starts_with(&soname_stem)
-                        && !fname.ends_with("-dev")
-                        && !fname.ends_with("-doc")
-                    {
-                        let copy = e.path().join("copyright");
-                        if copy.is_file() {
-                            return Some(copy);
-                        }
-                    }
-                    None
-                })
-                .collect();
-            matched.sort();
-            candidates.extend(matched);
+    // Only consult Linux `/usr/share/doc` for ELF shared libraries on Linux hosts.
+    let is_linux_so = cfg!(target_os = "linux") && (name.ends_with(".so") || name.contains(".so."));
+    if is_linux_so {
+        let doc_root = Path::new("/usr/share/doc");
+        if doc_root.is_dir() {
+            candidates.extend(debian_doc_candidates(doc_root, name, &package));
         }
     }
 
@@ -653,7 +713,7 @@ pub(super) fn notices(files: &Libraries) -> Result<String, String> {
             let text = fs::read_to_string(&path)
                 .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
             super::push_unique(&mut texts, text);
-            if path.file_name().is_some_and(|n| n == format!("{name}.LICENSE").as_str()) {
+            if path.file_name().is_some_and(|n| n == format!("{name}.LICENSE").as_str() || n == "copyright") {
                 break;
             }
         }
@@ -685,22 +745,37 @@ pub(super) fn missing_licenses(files: &Libraries) -> Vec<String> {
     missing
 }
 
-/// Collects project-level license notices from `project_dir` when present, plus all
-/// bundled library notices.
-#[allow(dead_code)]
+/// Collects project-level license notices from `project_dir` (falling back to an enclosing
+/// workspace root containing both `Cargo.toml` and `LICENSE`), plus all bundled library notices.
 pub(super) fn notices_with_project(
     files: &Libraries,
     project_dir: Option<&Path>,
 ) -> Result<String, String> {
     let mut out = String::new();
     if let Some(dir) = project_dir {
+        let mut found = false;
         for name in ["LICENSE", "LICENSE.txt", "LICENSE.md", "COPYING", "NOTICE"] {
             let p = dir.join(name);
             if p.is_file() {
                 let text = fs::read_to_string(&p)
                     .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
                 out.push_str(&format!("\nApplication ({name})\n\n{text}\n"));
+                found = true;
                 break;
+            }
+        }
+        if !found {
+            let abs = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+            let mut cur = abs.parent();
+            for _ in 0..5 {
+                let Some(ancestor) = cur else { break };
+                if ancestor.join("Cargo.toml").is_file() && ancestor.join("LICENSE").is_file() {
+                    let text = fs::read_to_string(ancestor.join("LICENSE"))
+                        .map_err(|e| format!("cannot read {}: {e}", ancestor.join("LICENSE").display()))?;
+                    out.push_str(&format!("\nSlime License (MIT)\n\n{text}\n"));
+                    break;
+                }
+                cur = ancestor.parent();
             }
         }
     }
@@ -750,7 +825,7 @@ Dynamic Section:
         assert!(!is_linux_system_lib("libbrotlicommon.so.1"));
         assert!(!is_linux_system_lib("libaccesskit.so"));
 
-        let pe_dump = "\tDLL Name: SDL3.dll\n\tDLL Name: SDL3_ttf.dll\n\tDLL Name: KERNEL32.dll\n\tDLL Name: api-ms-win-crt-runtime-l1-1-0.dll\n\tDLL Name: libharfbuzz-0.dll\n";
+        let pe_dump = "\tDLL Name: SDL3.dll\n\tDLL Name: SDL3_ttf.dll\n\tDLL Name: KERNEL32.dll\n\tDLL Name: d3d11.dll\n\tDLL Name: mfplat.dll\n\tDLL Name: mflib.dll\n\tDLL Name: d3dx9_43.dll\n\tDLL Name: vcruntime140.dll\n\tDLL Name: api-ms-win-crt-runtime-l1-1-0.dll\n\tDLL Name: libharfbuzz-0.dll\n";
         let pe = parse_objdump_dynamic(pe_dump);
         let non_sys: Vec<&str> = pe
             .dlls
@@ -758,7 +833,54 @@ Dynamic Section:
             .map(String::as_str)
             .filter(|n| !is_windows_system_dll(n))
             .collect();
-        assert_eq!(non_sys, vec!["SDL3.dll", "SDL3_ttf.dll", "libharfbuzz-0.dll"]);
+        assert_eq!(
+            non_sys,
+            vec!["SDL3.dll", "SDL3_ttf.dll", "mflib.dll", "d3dx9_43.dll", "vcruntime140.dll", "libharfbuzz-0.dll"]
+        );
+
+        let rpath_dirs = build_search_dirs(
+            Path::new("/app/bin"),
+            &["$ORIGIN/../rlib".to_owned()],
+            &[PathBuf::from("/app/root-rpath")],
+            &[],
+            &[PathBuf::from("/usr/lib/x86_64-linux-gnu")],
+            false,
+        );
+        assert_eq!(rpath_dirs[0], PathBuf::from("/app/bin/../rlib"));
+        assert_eq!(rpath_dirs[1], PathBuf::from("/app/root-rpath"));
+
+        let runpath_dirs = build_search_dirs(
+            Path::new("/app/bin"),
+            &["$ORIGIN/../ignored-rpath".to_owned()],
+            &[PathBuf::from("/app/ignored-root-rpath")],
+            &["$ORIGIN/../custom-runpath".to_owned()],
+            &[PathBuf::from("/usr/lib/x86_64-linux-gnu")],
+            false,
+        );
+        let rp_idx = runpath_dirs.iter().position(|p| p == &PathBuf::from("/app/bin/../custom-runpath")).expect("runpath present");
+        let sys_idx = runpath_dirs.iter().position(|p| p == &PathBuf::from("/usr/lib/x86_64-linux-gnu")).expect("sys dir present");
+        assert!(rp_idx < sys_idx, "DT_RUNPATH must precede system base_dirs");
+        assert!(!runpath_dirs.contains(&PathBuf::from("/app/ignored-root-rpath")));
+    }
+
+    #[test]
+    fn debian_doc_candidates_avoid_unrelated_siblings_and_find_glib() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = std::env::temp_dir().join(format!("slime_deb_doc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for pkg in ["libz3-4", "libzmq5", "libzstd1", "zlib1g", "libglib2.0-0t64", "libglib2.0-dev"] {
+            fs::create_dir_all(tmp.join(pkg))?;
+            fs::write(tmp.join(pkg).join("copyright"), format!("{pkg} license"))?;
+        }
+        let z_hits = debian_doc_candidates(&tmp, "libz.so.1", "z");
+        assert!(z_hits.contains(&tmp.join("zlib1g/copyright")), "{z_hits:?}");
+        for bad in ["libz3-4/copyright", "libzmq5/copyright", "libzstd1/copyright"] {
+            assert!(!z_hits.contains(&tmp.join(bad)), "unexpected sibling match {bad} in {z_hits:?}");
+        }
+        let glib_hits = debian_doc_candidates(&tmp, "libglib-2.0.so.0", "glib");
+        assert!(glib_hits.contains(&tmp.join("libglib2.0-0t64/copyright")), "{glib_hits:?}");
+        assert!(!glib_hits.contains(&tmp.join("libglib2.0-dev/copyright")), "{glib_hits:?}");
+        let _ = fs::remove_dir_all(&tmp);
+        Ok(())
     }
 
     #[test]

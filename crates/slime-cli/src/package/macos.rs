@@ -74,6 +74,36 @@ fn inspect(path: &Path) -> Result<MachOHeaders, String> {
     )))
 }
 
+/// Returns `true` when a Mach-O 64-bit little-endian file contains a `__DWARF` segment.
+#[allow(dead_code)]
+pub(super) fn macho_has_dwarf(path: &Path) -> bool {
+    let Ok(data) = fs::read(path) else { return false };
+    if data.len() < 32 || &data[..4] != b"\xcf\xfa\xed\xfe" {
+        return false;
+    }
+    let ncmds = u32::from_le_bytes(data[16..20].try_into().unwrap_or([0; 4])) as usize;
+    let mut off = 32usize;
+    for _ in 0..ncmds {
+        if off + 8 > data.len() {
+            return false;
+        }
+        let cmd = u32::from_le_bytes(data[off..off + 4].try_into().unwrap_or([0; 4]));
+        let cmdsize = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap_or([0; 4])) as usize;
+        if cmdsize < 8 || off.saturating_add(cmdsize) > data.len() {
+            return false;
+        }
+        if cmd == 0x19 && cmdsize >= 24 {
+            let seg = &data[off + 8..off + 24];
+            let end = seg.iter().position(|&b| b == 0).unwrap_or(seg.len());
+            if &seg[..end] == b"__DWARF" {
+                return true;
+            }
+        }
+        off += cmdsize;
+    }
+    false
+}
+
 /// Extracts the primary `LC_UUID` from a Mach-O executable or `.dSYM` DWARF binary.
 #[allow(dead_code)]
 pub(super) fn binary_uuid(path: &Path) -> Result<Option<String>, String> {

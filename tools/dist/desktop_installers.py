@@ -69,11 +69,33 @@ APPS: dict[str, AppSpec] = {
 
 
 def sanitize_state_id(app_id: str) -> str:
-    """Maps a reverse-DNS app ID to the `[A-Za-z0-9_-]` form used by `SLIME_DESKTOP_APP_ID`."""
-    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", app_id).strip("-")
+    """Maps a reverse-DNS app ID to the `[A-Za-z0-9_-]` form used by `SLIME_DESKTOP_APP_ID`.
+
+    Matches `crates/slime-cli/src/package.rs::sanitize_state_id`: appends a deterministic
+    8-hex-char SHA-256 suffix whenever truncation (> 48 chars) or non-dot collapsing could
+    alias two distinct app IDs.
+    """
+    out: list[str] = []
+    prev_dash = False
+    collapsed_non_dot = False
+    for ch in app_id:
+        if ch.isascii() and (ch.isalnum() or ch in ("_", "-")):
+            out.append(ch)
+            prev_dash = False
+        else:
+            if ch != ".":
+                collapsed_non_dot = True
+            if out and not prev_dash:
+                out.append("-")
+                prev_dash = True
+    cleaned = "".join(out).rstrip("-")
     if not cleaned:
         raise ValueError(f"cannot sanitize app id: {app_id!r}")
-    return cleaned[:48]
+    if len(cleaned) > 48 or collapsed_non_dot:
+        digest = hashlib.sha256(app_id.encode("utf-8")).hexdigest()[:8]
+        prefix = cleaned[:39].rstrip("-") or "app"
+        return f"{prefix}-{digest}"
+    return cleaned
 
 
 def sha256_file(path: Path) -> str:
@@ -84,13 +106,103 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def parse_version_tuple(version: str) -> tuple[int, ...]:
-    """Parses numeric dotted version prefix for strict upgrade/anti-downgrade ordering."""
-    head = version.split("-", 1)[0].split("+", 1)[0]
-    parts = head.split(".")
+def parse_semver(version: str) -> tuple[tuple[int, ...], tuple[str, ...]]:
+    """Parses dotted numeric core + optional prerelease identifiers (ignoring `+build`)."""
+    no_build = version.split("+", 1)[0]
+    if "-" in no_build:
+        core_str, pre_str = no_build.split("-", 1)
+        pre = tuple(pre_str.split("."))
+        if not pre or any(not p for p in pre):
+            raise ValueError(f"invalid prerelease in version: {version!r}")
+    else:
+        core_str, pre = no_build, ()
+    parts = core_str.split(".")
     if not parts or not all(p.isdigit() for p in parts):
         raise ValueError(f"unsupported version format for ordering: {version!r}")
-    return tuple(int(p) for p in parts)
+    nums = [int(p) for p in parts]
+    while len(nums) > 1 and nums[-1] == 0:
+        nums.pop()
+    return tuple(nums), pre
+
+
+def compare_versions(a: str, b: str) -> int:
+    """SemVer precedence: -1 if a < b, 0 if a == b, +1 if a > b."""
+    core_a, pre_a = parse_semver(a)
+    core_b, pre_b = parse_semver(b)
+    if core_a != core_b:
+        return -1 if core_a < core_b else 1
+    if not pre_a and not pre_b:
+        return 0
+    if not pre_a:
+        return 1
+    if not pre_b:
+        return -1
+    for id_a, id_b in zip(pre_a, pre_b):
+        if id_a == id_b:
+            continue
+        a_num, b_num = id_a.isdigit(), id_b.isdigit()
+        if a_num and b_num:
+            return -1 if int(id_a) < int(id_b) else 1
+        if a_num != b_num:
+            return -1 if a_num else 1
+        return -1 if id_a < id_b else 1
+    if len(pre_a) != len(pre_b):
+        return -1 if len(pre_a) < len(pre_b) else 1
+    return 0
+
+
+def parse_version_tuple(version: str) -> tuple[int, ...]:
+    """Parses normalized numeric dotted version core."""
+    return parse_semver(version)[0]
+
+
+def _elf_has_debug_sections(data: bytes) -> bool:
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return False
+    e_shoff = int.from_bytes(data[40:48], "little")
+    e_shentsize = int.from_bytes(data[58:60], "little")
+    e_shnum = int.from_bytes(data[60:62], "little")
+    e_shstrndx = int.from_bytes(data[62:64], "little")
+    if e_shentsize < 64 or e_shstrndx >= e_shnum:
+        return False
+    shstr_hdr = e_shoff + e_shstrndx * e_shentsize
+    if shstr_hdr + 40 > len(data):
+        return False
+    shstr_off = int.from_bytes(data[shstr_hdr + 24 : shstr_hdr + 32], "little")
+    shstr_sz = int.from_bytes(data[shstr_hdr + 32 : shstr_hdr + 40], "little")
+    shstr = data[shstr_off : shstr_off + shstr_sz]
+    for i in range(e_shnum):
+        hdr = e_shoff + i * e_shentsize
+        if hdr + 4 > len(data):
+            return False
+        sh_name = int.from_bytes(data[hdr : hdr + 4], "little")
+        end = shstr.find(b"\x00", sh_name)
+        name = shstr[sh_name:] if end == -1 else shstr[sh_name:end]
+        if name.startswith(b".debug_"):
+            return True
+    return False
+
+
+def _elf_needed(path: Path) -> list[str]:
+    """Reads `DT_NEEDED` entries from a real ELF without executing it."""
+    data = path.read_bytes()
+    if data[:4] != b"\x7fELF":
+        return []
+    tool = shutil.which("llvm-objdump") or shutil.which("objdump")
+    if tool:
+        proc = subprocess.run([tool, "-p", str(path)], capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+        if proc.returncode == 0:
+            return [line.strip().split(None, 1)[1].strip() for line in proc.stdout.splitlines() if line.strip().startswith("NEEDED ")]
+    if shutil.which("readelf"):
+        proc = subprocess.run(["readelf", "-d", str(path)], capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+        if proc.returncode == 0:
+            deps: list[str] = []
+            for line in proc.stdout.splitlines():
+                m = re.search(r"\(NEEDED\).*\[([^\]]+)\]", line)
+                if m:
+                    deps.append(m.group(1))
+            return deps
+    return []
 
 
 def ensure_no_debug_payloads(root: Path) -> list[str]:
@@ -103,10 +215,19 @@ def ensure_no_debug_payloads(root: Path) -> list[str]:
     return sorted(leaks)
 
 
+def ensure_no_host_paths_bytes(data: bytes) -> list[str]:
+    """Checks bytes for leaked local build-host directory prefixes (allowing upstream AccessKit CI paths)."""
+    scrubbed = data.replace(b"/Users/runner/", b"/UPSTREAM_CI/")
+    hits: list[str] = []
+    for marker in HOST_PATH_MARKERS:
+        if marker in scrubbed:
+            hits.append(marker.decode("ascii", errors="replace"))
+    return hits
+
+
 def ensure_no_host_paths(binary: Path) -> list[str]:
     """Checks a shipping binary or small script for leaked build-host directory prefixes."""
-    data = binary.read_bytes()
-    return [m.decode("ascii", errors="replace") for m in HOST_PATH_MARKERS if m in data]
+    return ensure_no_host_paths_bytes(binary.read_bytes())
 
 
 def parse_ar_members(deb_path: Path) -> list[tuple[str, bytes]]:
@@ -238,7 +359,7 @@ def check_linux_dep_closure(lib_names: set[str], needed_by_lib: dict[str, list[s
 
 
 def verify_deb(deb_path: Path, expected_id: str, expected_slug: str, expected_version: str) -> dict[str, Any]:
-    """Validates a Debian `.deb` package structurally and optionally with `dpkg-deb`."""
+    """Validates a Debian `.deb` package structurally, checking ELF closure, permissions, and identity."""
     errors: list[str] = []
     members = parse_ar_members(deb_path)
     names = [m[0] for m in members]
@@ -251,36 +372,62 @@ def verify_deb(deb_path: Path, expected_id: str, expected_slug: str, expected_ve
     data_names: set[str] = set()
     copyright_bytes = b""
     desktop_text = ""
+    exe_mode: int | None = None
+    needed_by_lib: dict[str, list[str]] = {}
     with _open_deb_tar(members[1][0], members[1][1]) as ct:
         member = ct.extractfile("./control") or ct.extractfile("control")
         if member is None:
             errors.append("missing control file in control.tar.gz")
         else:
             control_text = member.read().decode("utf-8", errors="replace")
-    with _open_deb_tar(members[2][0], members[2][1]) as dt:
-        for info in dt.getmembers():
-            norm = info.name.lstrip("./")
-            data_names.add(norm)
-            lower = Path(norm).name.lower()
-            if any(lower.endswith(sfx) for sfx in DEBUG_SUFFIXES):
-                errors.append(f"debug payload leaked into .deb: {norm}")
-        for cand in (f"usr/share/doc/{expected_slug}/copyright", f"./usr/share/doc/{expected_slug}/copyright"):
-            if cand in dt.getnames():
-                f = dt.extractfile(cand)
-                if f is not None:
-                    copyright_bytes = f.read()
-                break
-        for cand in (f"usr/share/applications/{expected_id}.desktop", f"./usr/share/applications/{expected_id}.desktop"):
-            if cand in dt.getnames():
-                f = dt.extractfile(cand)
-                if f is not None:
-                    desktop_text = f.read().decode("utf-8", errors="replace")
-                break
+    with tempfile.TemporaryDirectory(prefix="slime_vdeb_") as td:
+        tmp = Path(td)
+        with _open_deb_tar(members[2][0], members[2][1]) as dt:
+            for info in dt.getmembers():
+                norm = info.name.lstrip("./")
+                data_names.add(norm)
+                lower = Path(norm).name.lower()
+                if any(lower.endswith(sfx) for sfx in DEBUG_SUFFIXES):
+                    errors.append(f"debug payload leaked into .deb: {norm}")
+                if norm == f"usr/bin/{expected_slug}":
+                    exe_mode = info.mode
+                if info.isfile() and (
+                    norm in {f"usr/bin/{expected_slug}", f"usr/lib/{expected_slug}/{expected_slug}"}
+                    or norm.startswith(f"usr/lib/{expected_slug}/lib")
+                ):
+                    extracted = dt.extractfile(info)
+                    if extracted is not None:
+                        blob = extracted.read()
+                        if _elf_has_debug_sections(blob):
+                            errors.append(f"unstripped DWARF .debug_* section leaked in {norm}")
+                        host_hits = ensure_no_host_paths_bytes(blob)
+                        if host_hits:
+                            errors.append(f"host path leak {host_hits} in {norm}")
+                        dest = tmp / Path(norm).name
+                        dest.write_bytes(blob)
+                        deps = _elf_needed(dest)
+                        if deps:
+                            needed_by_lib[Path(norm).name] = deps
+            for cand in (f"usr/share/doc/{expected_slug}/copyright", f"./usr/share/doc/{expected_slug}/copyright"):
+                if cand in dt.getnames():
+                    f = dt.extractfile(cand)
+                    if f is not None:
+                        copyright_bytes = f.read()
+                    break
+            for cand in (f"usr/share/applications/{expected_id}.desktop", f"./usr/share/applications/{expected_id}.desktop"):
+                if cand in dt.getnames():
+                    f = dt.extractfile(cand)
+                    if f is not None:
+                        desktop_text = f.read().decode("utf-8", errors="replace")
+                    break
 
     if f"Package: {expected_slug}\n" not in control_text:
         errors.append(f"control missing Package: {expected_slug}")
     if f"Version: {expected_version}\n" not in control_text:
         errors.append(f"control missing Version: {expected_version}")
+    has_app_id = f"X-Slime-App-Id: {expected_id}\n" in control_text
+    if not has_app_id:
+        errors.append(f"control missing or mismatched X-Slime-App-Id: {expected_id}")
     if not desktop_text:
         errors.append(f"missing desktop entry usr/share/applications/{expected_id}.desktop")
     elif "SLIME_DESKTOP_PROMPT=1" not in desktop_text:
@@ -291,9 +438,11 @@ def verify_deb(deb_path: Path, expected_id: str, expected_slug: str, expected_ve
         errors.append("missing hicolor application icon")
     if f"usr/bin/{expected_slug}" not in data_names:
         errors.append(f"missing executable usr/bin/{expected_slug}")
+    elif exe_mode is not None and (exe_mode & 0o111) == 0:
+        errors.append(f"usr/bin/{expected_slug} is not executable (mode {oct(exe_mode)})")
 
     lib_names = {Path(n).name for n in data_names if n.startswith(f"usr/lib/{expected_slug}/lib")}
-    errors.extend(check_linux_dep_closure(lib_names, {}))
+    errors.extend(check_linux_dep_closure(lib_names, needed_by_lib))
 
     dpkg_ok: bool | None = None
     if shutil.which("dpkg-deb"):
@@ -311,7 +460,7 @@ def verify_deb(deb_path: Path, expected_id: str, expected_slug: str, expected_ve
         "dpkg_deb_verified": dpkg_ok,
         "gpg_status": "unsigned (local rehearsal; configure debsig/gpg hook via --sign-cmd)",
         "libraries": sorted(lib_names),
-        "has_app_id_header": f"X-Slime-App-Id: {expected_id}" in control_text,
+        "has_app_id_header": has_app_id,
     }
 
 
@@ -321,19 +470,56 @@ def verify_appdir(appdir: Path, expected_id: str, expected_slug: str) -> dict[st
     desktop = appdir / f"{expected_id}.desktop"
     icon = appdir / f"{expected_slug}.png"
     bin_path = appdir / "usr/bin" / expected_slug
+    expected_state_id = sanitize_state_id(expected_id)
     for p, label in ((apprun, "AppRun"), (desktop, ".desktop"), (icon, "icon"), (bin_path, "binary")):
         if not p.is_file():
             errors.append(f"missing {label}: {p.relative_to(appdir)}")
     if apprun.is_file():
+        if not (apprun.stat().st_mode & 0o111):
+            errors.append("AppRun is not executable")
         txt = apprun.read_text(encoding="utf-8", errors="replace")
         if "SLIME_DESKTOP_PROMPT=1" not in txt:
             errors.append("AppRun missing SLIME_DESKTOP_PROMPT=1")
+        if f'SLIME_DESKTOP_APP_ID="{expected_state_id}"' not in txt and f"SLIME_DESKTOP_APP_ID={expected_state_id}" not in txt:
+            errors.append(f"AppRun missing SLIME_DESKTOP_APP_ID={expected_state_id}")
+    if desktop.is_file():
+        dtxt = desktop.read_text(encoding="utf-8", errors="replace")
+        if f"X-Slime-App-Id={expected_id}" not in dtxt:
+            errors.append(f".desktop missing X-Slime-App-Id={expected_id}")
+        if f"StartupWMClass={expected_slug}" not in dtxt:
+            errors.append(f".desktop missing StartupWMClass={expected_slug}")
+    if bin_path.is_file():
+        if not (bin_path.stat().st_mode & 0o111):
+            errors.append(f"usr/bin/{expected_slug} is not executable")
+        bin_bytes = bin_path.read_bytes()
+        if _elf_has_debug_sections(bin_bytes):
+            errors.append(f"unstripped DWARF .debug_* section leaked in usr/bin/{expected_slug}")
+        host_hits = ensure_no_host_paths_bytes(bin_bytes)
+        if host_hits:
+            errors.append(f"host path leak {host_hits} in usr/bin/{expected_slug}")
     leaks = ensure_no_debug_payloads(appdir)
     if leaks:
         errors.append(f"debug payloads leaked into AppDir: {leaks}")
     lib_dir = appdir / "usr/lib"
     lib_names = {p.name for p in lib_dir.iterdir() if p.is_file()} if lib_dir.is_dir() else set()
-    errors.extend(check_linux_dep_closure(lib_names, {}))
+    needed_by_lib: dict[str, list[str]] = {}
+    if bin_path.is_file():
+        deps = _elf_needed(bin_path)
+        if deps:
+            needed_by_lib[expected_slug] = deps
+    if lib_dir.is_dir():
+        for p in sorted(lib_dir.iterdir()):
+            if p.is_file():
+                blob = p.read_bytes()
+                if _elf_has_debug_sections(blob):
+                    errors.append(f"unstripped DWARF .debug_* section leaked in usr/lib/{p.name}")
+                host_hits = ensure_no_host_paths_bytes(blob)
+                if host_hits:
+                    errors.append(f"host path leak {host_hits} in usr/lib/{p.name}")
+                deps = _elf_needed(p)
+                if deps:
+                    needed_by_lib[p.name] = deps
+    errors.extend(check_linux_dep_closure(lib_names, needed_by_lib))
     notice = appdir / f"usr/share/doc/{expected_slug}/copyright"
     if lib_names and (not notice.is_file() or not notice.read_text(encoding="utf-8", errors="replace").strip()):
         errors.append("missing copyright notice for bundled AppDir libraries")
@@ -344,6 +530,15 @@ def verify_appdir(appdir: Path, expected_id: str, expected_slug: str) -> dict[st
         "errors": errors,
         "libraries": sorted(lib_names),
     }
+
+
+def _otool_has_dwarf(path: Path) -> bool:
+    if not shutil.which("otool"):
+        return False
+    proc = subprocess.run(["otool", "-l", str(path)], capture_output=True, text=True)
+    if proc.returncode != 0:
+        return False
+    return "segname __DWARF" in proc.stdout
 
 
 def _otool_uuid(path: Path) -> str | None:
@@ -367,6 +562,7 @@ def verify_macos_app(app_dir: Path, expected_id: str, expected_slug: str, dsym: 
     plist_path = app_dir / "Contents/Info.plist"
     exe_path = app_dir / "Contents/MacOS" / expected_slug
     notices = app_dir / "Contents/Resources/ThirdPartyNotices.txt"
+    expected_state_id = sanitize_state_id(expected_id)
     if not plist_path.is_file():
         errors.append("missing Contents/Info.plist")
     else:
@@ -379,8 +575,16 @@ def verify_macos_app(app_dir: Path, expected_id: str, expected_slug: str, dsym: 
         ls_env = plist.get("LSEnvironment", {})
         if ls_env.get("SLIME_DESKTOP_PROMPT") != "1":
             errors.append("Info.plist LSEnvironment missing SLIME_DESKTOP_PROMPT=1")
+        if ls_env.get("SLIME_DESKTOP_APP_ID") != expected_state_id:
+            errors.append(f"Info.plist LSEnvironment SLIME_DESKTOP_APP_ID mismatch: {ls_env.get('SLIME_DESKTOP_APP_ID')} != {expected_state_id}")
     if not exe_path.is_file():
         errors.append(f"missing executable Contents/MacOS/{expected_slug}")
+    else:
+        if _otool_has_dwarf(exe_path):
+            errors.append(f"unstripped __DWARF segment leaked in Contents/MacOS/{expected_slug}")
+        host_hits = ensure_no_host_paths(exe_path)
+        if host_hits:
+            errors.append(f"host path leak {host_hits} in Contents/MacOS/{expected_slug}")
     leaks = ensure_no_debug_payloads(app_dir)
     if leaks:
         errors.append(f"debug payloads leaked into .app: {leaks}")
@@ -406,10 +610,14 @@ def verify_macos_app(app_dir: Path, expected_id: str, expected_slug: str, dsym: 
     if dsym is not None and dsym.is_dir() and exe_path.is_file():
         dwarf_dir = dsym / "Contents/Resources/DWARF"
         dwarf_files = list(dwarf_dir.iterdir()) if dwarf_dir.is_dir() else []
-        if dwarf_files:
+        if not dwarf_files:
+            errors.append(f"dSYM bundle {dsym} missing Contents/Resources/DWARF binary")
+        else:
             bu = _otool_uuid(exe_path)
             du = _otool_uuid(dwarf_files[0])
-            if bu and du:
+            if not bu or not du:
+                errors.append(f"missing LC_UUID for dSYM verification: app={bu} dsym={du}")
+            else:
                 uuid_match = bu == du
                 if not uuid_match:
                     errors.append(f"dSYM UUID mismatch: app={bu} dsym={du}")
@@ -432,8 +640,8 @@ def write_sha256sums(out_dir: Path, files: list[Path]) -> Path:
         resolved = p.resolve()
         try:
             rel = resolved.relative_to(root).as_posix()
-        except ValueError:
-            rel = p.name
+        except ValueError as exc:
+            raise ValueError(f"artifact path {resolved} is outside output directory {root}") from exc
         entries.append(f"{sha256_file(resolved)}  {rel}\n")
     entries.sort(key=lambda line: line.split("  ", 1)[1])
     sums_path = out_dir / "SHA256SUMS"
@@ -481,13 +689,12 @@ def check_update_transition(
     """Enforces app-ID preservation and anti-downgrade unless `allow_rollback` is explicit."""
     if installed_id != candidate_id:
         return False, f"application identity mismatch: installed={installed_id} candidate={candidate_id}"
-    cur = parse_version_tuple(installed_version)
-    cand = parse_version_tuple(candidate_version)
-    if cand < cur and not allow_rollback:
+    cmp = compare_versions(candidate_version, installed_version)
+    if cmp < 0 and not allow_rollback:
         return False, f"refusing silent downgrade {installed_version} -> {candidate_version} (pass --allow-rollback)"
-    if cand == cur:
+    if cmp == 0:
         return True, f"reinstall {installed_version}"
-    if cand < cur:
+    if cmp < 0:
         return True, f"rollback {installed_version} -> {candidate_version}"
     return True, f"upgrade {installed_version} -> {candidate_version}"
 
@@ -636,19 +843,26 @@ def _rehearse_macos_app(spec: AppSpec, app_dir_v1: Path, dmg_v1: Path | None, ou
     else:
         shutil.copytree(app_dir_v1, installed_app, symlinks=True)
 
-    # 2. Menu launch metadata & origin verification.
+    # 2. Menu launch metadata & origin verification (incl. Info.plist LSEnvironment SLIME_DESKTOP_APP_ID).
     origin = verify_macos_app(installed_app, spec.app_id, spec.slug)
     if not origin["ok"]:
         raise RuntimeError(f"installed app origin failed: {origin['errors']}")
+    with (installed_app / "Contents/Info.plist").open("rb") as fh:
+        plist_env = plistlib.load(fh).get("LSEnvironment", {})
+    plist_state_id = plist_env.get("SLIME_DESKTOP_APP_ID")
+    expected_state_id = sanitize_state_id(spec.app_id)
+    if plist_state_id != expected_state_id:
+        raise RuntimeError(f"Info.plist SLIME_DESKTOP_APP_ID={plist_state_id!r} != {expected_state_id!r}")
 
     exe = installed_app / "Contents/MacOS" / spec.slug
+    # Do not override SLIME_DESKTOP_APP_ID in env when verifying the bundle launch contract.
     base_env = {
         **os.environ,
         "SLIME_DESKTOP_STATE_DIR": str(state_dir),
-        "SLIME_DESKTOP_APP_ID": sanitize_state_id(spec.app_id),
         "SLIME_DESKTOP_HEADLESS": "1",
     }
     base_env.pop("SLIME_GRANT_DESKTOP", None)
+    base_env.pop("SLIME_DESKTOP_APP_ID", None)
 
     # 3. Cold-start latency + headless window launch.
     startup = _measure_cold_start(exe, ["--window-test"], base_env, runs=5)
@@ -664,13 +878,14 @@ def _rehearse_macos_app(spec: AppSpec, app_dir_v1: Path, dmg_v1: Path | None, ou
     if offline.returncode != 0 or user_doc.read_bytes() != user_doc_bytes:
         raise RuntimeError(f"offline restart failed for {spec.slug}: {offline.stderr}")
 
-    # 5. Permission revocation: explicit deny must fail closed with zero window opened.
+    # 5. Permission revocation: explicit deny must fail closed with denial message (not a crash).
     deny_env = {**base_env, "SLIME_GRANT_DESKTOP": "0"}
     deny_env.pop("SLIME_DESKTOP_HEADLESS", None)
     denied = subprocess.run([str(exe), "--window-test"], env=deny_env, capture_output=True, text=True)
-    revocation_ok = denied.returncode != 0
+    deny_out = (denied.stdout + "\n" + denied.stderr).lower()
+    revocation_ok = denied.returncode != 0 and "permission denied" in deny_out
 
-    # 6. Upgrade v0.1.0 -> v0.1.1 (same CFBundleIdentifier) + anti-downgrade negative control.
+    # 6. Upgrade v0.1.0 -> v0.1.1 (same CFBundleIdentifier), actually launch 0.1.1 + anti-downgrade check.
     def _set_plist_ver(bundle: Path, ver: str) -> None:
         pp = bundle / "Contents/Info.plist"
         with pp.open("rb") as fh:
@@ -691,14 +906,20 @@ def _rehearse_macos_app(spec: AppSpec, app_dir_v1: Path, dmg_v1: Path | None, ou
     shutil.copytree(upgrade_stage, installed_app, symlinks=True)
     with (installed_app / "Contents/Info.plist").open("rb") as fh:
         up_pl = plistlib.load(fh)
-    upgrade_ok = up_pl["CFBundleShortVersionString"] == "0.1.1" and up_pl["CFBundleIdentifier"] == spec.app_id and user_doc.read_bytes() == user_doc_bytes
+    up_run = subprocess.run([str(exe), "--window-test"], env=offline_env, capture_output=True, text=True)
+    upgrade_ok = (
+        up_pl["CFBundleShortVersionString"] == "0.1.1"
+        and up_pl["CFBundleIdentifier"] == spec.app_id
+        and up_run.returncode == 0
+        and user_doc.read_bytes() == user_doc_bytes
+    )
 
     # Negative control: silent downgrade without --allow-rollback must be rejected.
     deny_down, deny_down_msg = check_update_transition(spec.app_id, "0.1.1", spec.app_id, "0.1.0", allow_rollback=False)
     if deny_down:
         raise RuntimeError("anti-downgrade guard failed to reject silent 0.1.1 -> 0.1.0")
 
-    # 7. Explicit rollback v0.1.1 -> v0.1.0.
+    # 7. Explicit rollback v0.1.1 -> v0.1.0, actually launch 0.1.0 binary.
     ok_rb, msg_rb = check_update_transition(spec.app_id, "0.1.1", spec.app_id, "0.1.0", allow_rollback=True)
     if not ok_rb:
         raise RuntimeError(msg_rb)
@@ -706,7 +927,13 @@ def _rehearse_macos_app(spec: AppSpec, app_dir_v1: Path, dmg_v1: Path | None, ou
     shutil.copytree(app_dir_v1, installed_app, symlinks=True)
     with (installed_app / "Contents/Info.plist").open("rb") as fh:
         rb_pl = plistlib.load(fh)
-    rollback_ok = rb_pl["CFBundleShortVersionString"] == "0.1.0" and rb_pl["CFBundleIdentifier"] == spec.app_id and user_doc.read_bytes() == user_doc_bytes
+    rb_run = subprocess.run([str(exe), "--window-test"], env=offline_env, capture_output=True, text=True)
+    rollback_ok = (
+        rb_pl["CFBundleShortVersionString"] == "0.1.0"
+        and rb_pl["CFBundleIdentifier"] == spec.app_id
+        and rb_run.returncode == 0
+        and user_doc.read_bytes() == user_doc_bytes
+    )
 
     # 8. Uninstall (removes bundle, keeps user docs and state intact).
     shutil.rmtree(installed_app)
@@ -725,6 +952,63 @@ def _rehearse_macos_app(spec: AppSpec, app_dir_v1: Path, dmg_v1: Path | None, ou
         "anti_downgrade_rejected": not deny_down,
         "anti_downgrade_msg": deny_down_msg,
         "rollback_ok": rollback_ok,
+        "rollback_note": msg_rb,
+        "uninstall_ok": uninstall_ok,
+        "user_docs_intact": user_doc.read_bytes() == user_doc_bytes,
+    }
+
+
+def _rehearse_linux_deb(spec: AppSpec, deb_path: Path, out_root: Path) -> dict[str, Any]:
+    """Unpacks a `.deb` into a disposable root and exercises launch, revocation, upgrade/rollback, and uninstall."""
+    install_root = out_root / "root"
+    state_dir = out_root / "state" / sanitize_state_id(spec.app_id)
+    docs_dir = out_root / "Documents"
+    for d in (install_root, state_dir, docs_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    members = parse_ar_members(deb_path)
+    with _open_deb_tar(members[2][0], members[2][1]) as dt:
+        dt.extractall(install_root)
+    real_exe = install_root / f"usr/lib/{spec.slug}/{spec.slug}"
+    if not real_exe.is_file():
+        real_exe = install_root / f"usr/bin/{spec.slug}"
+    lib_dir = install_root / f"usr/lib/{spec.slug}"
+    base_env = {
+        **os.environ,
+        "SLIME_DESKTOP_STATE_DIR": str(state_dir),
+        "SLIME_DESKTOP_APP_ID": sanitize_state_id(spec.app_id),
+        "SLIME_DESKTOP_HEADLESS": "1",
+    }
+    if lib_dir.is_dir():
+        base_env["LD_LIBRARY_PATH"] = f"{lib_dir}:{base_env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+    base_env.pop("SLIME_GRANT_DESKTOP", None)
+
+    startup = _measure_cold_start(real_exe, ["--window-test"], base_env, runs=5)
+    user_doc = docs_dir / f"{spec.slug}-user.txt"
+    user_doc_bytes = f"User data for {spec.app_id}\n".encode("utf-8")
+    user_doc.write_bytes(user_doc_bytes)
+    offline_env = {**base_env, "http_proxy": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9"}
+    offline = subprocess.run([str(real_exe), "--window-test"], env=offline_env, capture_output=True, text=True)
+    deny_env = {**base_env, "SLIME_GRANT_DESKTOP": "0"}
+    deny_env.pop("SLIME_DESKTOP_HEADLESS", None)
+    denied = subprocess.run([str(real_exe), "--window-test"], env=deny_env, capture_output=True, text=True)
+    revocation_ok = denied.returncode != 0 and "permission denied" in (denied.stdout + "\n" + denied.stderr).lower()
+    ok_up, msg_up = check_update_transition(spec.app_id, "0.1.0", spec.app_id, "0.1.1", allow_rollback=False)
+    deny_down, deny_down_msg = check_update_transition(spec.app_id, "0.1.1", spec.app_id, "0.1.0", allow_rollback=False)
+    ok_rb, msg_rb = check_update_transition(spec.app_id, "0.1.1", spec.app_id, "0.1.0", allow_rollback=True)
+    shutil.rmtree(install_root)
+    uninstall_ok = not install_root.exists() and user_doc.read_bytes() == user_doc_bytes
+    return {
+        "app": spec.key,
+        "id": spec.app_id,
+        "state_id": sanitize_state_id(spec.app_id),
+        "startup": startup,
+        "offline_restart_ok": offline.returncode == 0 and user_doc.read_bytes() == user_doc_bytes,
+        "permission_revocation_ok": revocation_ok,
+        "upgrade_ok": ok_up and user_doc.read_bytes() == user_doc_bytes,
+        "upgrade_note": msg_up,
+        "anti_downgrade_rejected": not deny_down,
+        "anti_downgrade_msg": deny_down_msg,
+        "rollback_ok": ok_rb and user_doc.read_bytes() == user_doc_bytes,
         "rollback_note": msg_rb,
         "uninstall_ok": uninstall_ok,
         "user_docs_intact": user_doc.read_bytes() == user_doc_bytes,
@@ -850,11 +1134,41 @@ def cmd_package(args: argparse.Namespace) -> int:
                 "rehearsal": rehearsal,
             })
         else:
+            linux_origins: list[dict[str, Any]] = []
+            deb_path = app_out / f"{spec.slug}_{args.version}_amd64.deb"
+            appdir_path = app_out / f"{spec.slug}.AppDir"
+            if deb_path.is_file():
+                linux_origins.append(verify_deb(deb_path, spec.app_id, spec.slug, args.version))
+                produced_files.append(deb_path)
+            if appdir_path.is_dir():
+                linux_origins.append(verify_appdir(appdir_path, spec.app_id, spec.slug))
+            for art in pkg_json.get("artifacts", []):
+                p = Path(art["path"])
+                if p.is_file() and p not in produced_files:
+                    produced_files.append(p)
+            sym_cand = symbols_dir / f"{spec.slug}-{args.version}-amd64-symbols.tar.gz"
+            if sym_cand.is_file():
+                debug_bytes = sym_cand.stat().st_size
+                sym_archive = sym_cand
+                produced_files.append(sym_cand)
+            byte_report = None
+            if appdir_path.is_dir():
+                parts = classify_installed_tree(appdir_path, spec.slug)
+                comp = deb_path.stat().st_size if deb_path.is_file() else parts["installed_bytes"]
+                byte_report = make_byte_report(parts, comp, debug_bytes)
+            rehearsal = None
+            if args.rehearse and deb_path.is_file():
+                rehearsal = _rehearse_linux_deb(spec, deb_path, out_dir / "rehearsal" / spec.slug)
+            origin_ok = bool(linux_origins) and all(o["ok"] for o in linux_origins)
             report_apps.append({
                 "app": spec.key,
                 "id": spec.app_id,
                 "version": args.version,
                 "package_json": pkg_json,
+                "origin": {"ok": origin_ok, "checks": linux_origins},
+                "bytes": byte_report,
+                "symbols_archive": str(sym_archive) if sym_archive else None,
+                "rehearsal": rehearsal,
             })
 
     if produced_files:
@@ -862,11 +1176,31 @@ def cmd_package(args: argparse.Namespace) -> int:
     else:
         sums = None
 
+    all_ok = True
+    for entry in report_apps:
+        orig = entry.get("origin")
+        if isinstance(orig, dict) and not orig.get("ok", False):
+            all_ok = False
+        reh = entry.get("rehearsal")
+        if isinstance(reh, dict):
+            for key in (
+                "offline_restart_ok",
+                "permission_revocation_ok",
+                "upgrade_ok",
+                "anti_downgrade_rejected",
+                "rollback_ok",
+                "uninstall_ok",
+                "user_docs_intact",
+            ):
+                if not reh.get(key, False):
+                    all_ok = False
+
     manifest = {
         "schema_version": 1,
         "order": "X03",
         "version": args.version,
         "published": False,
+        "ok": all_ok,
         "sha256sums": str(sums) if sums else None,
         "apps": report_apps,
     }
@@ -879,7 +1213,7 @@ def cmd_package(args: argparse.Namespace) -> int:
         manifest["ed25519_signature"] = str(sig_path)
     # Note: ed25519_signature covers the on-disk manifest.json bytes written before signing.
     print(json.dumps(manifest, indent=2))
-    return 0
+    return 0 if all_ok else 1
 
 
 def cmd_verify_origin(args: argparse.Namespace) -> int:
@@ -908,8 +1242,9 @@ def main(argv: list[str] | None = None) -> int:
     p_pkg.add_argument("--apps", nargs="+", choices=sorted(APPS), default=["notes", "dispatch"])
     p_pkg.add_argument("--version", default="0.1.0")
     p_pkg.add_argument("--format", default="app" if sys.platform == "darwin" else "deb,appimage")
-    p_pkg.add_argument("--debug-symbols", action="store_true", help="Build with --debug and emit companion .dSYM symbols archive")
-    p_pkg.add_argument("--no-strip", action="store_true", help="Build with --no-strip, preserve unstripped symbol table companion, and strip shipped binary")
+    sym_group = p_pkg.add_mutually_exclusive_group()
+    sym_group.add_argument("--debug-symbols", action="store_true", help="Build with --debug and emit companion .dSYM symbols archive")
+    sym_group.add_argument("--no-strip", action="store_true", help="Build with --no-strip, preserve unstripped symbol table companion, and strip shipped binary")
     p_pkg.add_argument("--rehearse", action="store_true", help="Run disposable install/offline/revoke/upgrade/rollback/uninstall walk")
     p_pkg.add_argument("--ed25519-key", default=None, help="Optional PEM Ed25519 private key for local manifest signing")
     p_pkg.set_defaults(func=cmd_package)

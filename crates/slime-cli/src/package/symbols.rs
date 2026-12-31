@@ -259,9 +259,14 @@ fn gnu_debuglink_arg(debug_file: &Path) -> Result<String, String> {
 /// `binary`, and links it via basename-only `.gnu_debuglink`.
 #[allow(dead_code)]
 pub(super) fn split_elf_symbols(binary: &Path, out_debug: &Path) -> Result<SplitSymbolsReport, String> {
-    let Some(tool) = find_on_path("llvm-objcopy").or_else(|| find_on_path("objcopy")) else {
-        return Ok(SplitSymbolsReport::empty("objcopy-unavailable"));
-    };
+    let tool = find_on_path("llvm-objcopy")
+        .or_else(|| find_on_path("objcopy"))
+        .ok_or_else(|| {
+            format!(
+                "splitting ELF debug symbols from {} requires `llvm-objcopy` or `objcopy`",
+                binary.display()
+            )
+        })?;
     if let Some(parent) = out_debug.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
@@ -368,20 +373,17 @@ pub(super) fn split_macho_symbols(
     }
     let dwarf_dir = out_dsym.join("Contents/Resources/DWARF");
     let dwarf_file = fs::read_dir(&dwarf_dir)
-        .ok()
-        .and_then(|mut rd| rd.find_map(|e| e.ok().map(|x| x.path())));
-    let bin_uuid = super::macos::binary_uuid(binary)?;
-    let dsym_uuid = match dwarf_file {
-        Some(f) => super::macos::binary_uuid(&f)?,
-        None => None,
-    };
-    let uuid_match = match (bin_uuid, dsym_uuid) {
-        (Some(a), Some(b)) => Some(a == b),
-        _ => None,
-    };
-    if uuid_match == Some(false) {
+        .map_err(|e| format!("dSYM bundle {} missing Contents/Resources/DWARF: {e}", out_dsym.display()))?
+        .find_map(|e| e.ok().map(|x| x.path()))
+        .ok_or_else(|| format!("dSYM bundle {} contains no DWARF binary", out_dsym.display()))?;
+    let bin_uuid = super::macos::binary_uuid(binary)?
+        .ok_or_else(|| format!("missing LC_UUID in Mach-O binary {}", binary.display()))?;
+    let dsym_uuid = super::macos::binary_uuid(&dwarf_file)?
+        .ok_or_else(|| format!("missing LC_UUID in dSYM binary {}", dwarf_file.display()))?;
+    let uuid_match = Some(bin_uuid == dsym_uuid);
+    if bin_uuid != dsym_uuid {
         return Err(format!(
-            "dSYM UUID mismatch for {} vs {}",
+            "dSYM UUID mismatch for {} ({bin_uuid}) vs {} ({dsym_uuid})",
             binary.display(),
             out_dsym.display()
         ));

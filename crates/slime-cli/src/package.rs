@@ -393,26 +393,38 @@ fn resolve_metadata(args: &PackageArgs) -> Result<AppMeta, String> {
 fn sanitize_state_id(app_id: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
+    let mut collapsed_non_dot = false;
     for ch in app_id.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
             out.push(ch);
             prev_dash = false;
-        } else if !out.is_empty() && !prev_dash {
-            out.push('-');
-            prev_dash = true;
-        }
-        if out.len() >= 48 {
-            break;
+        } else {
+            if ch != '.' {
+                collapsed_non_dot = true;
+            }
+            if !out.is_empty() && !prev_dash {
+                out.push('-');
+                prev_dash = true;
+            }
         }
     }
     while out.ends_with('-') {
         out.pop();
     }
     if out.is_empty() {
-        "slime-app".to_owned()
-    } else {
-        out
+        return "slime-app".to_owned();
     }
+    // Preserve readable IDs when <= 48 chars and unambiguous; append deterministic 8-hex SHA-256
+    // suffix whenever truncation or non-dot collapsing could alias two distinct app IDs.
+    if out.len() > 48 || collapsed_non_dot {
+        let digest = slime_pkg::sha256_hex(app_id.as_bytes());
+        let mut prefix = out[..out.len().min(39)].trim_end_matches('-').to_owned();
+        if prefix.is_empty() {
+            prefix = "app".to_owned();
+        }
+        return format!("{prefix}-{}", &digest[..8]);
+    }
+    out
 }
 
 fn win_four_part_version(version: &str) -> String {
@@ -779,9 +791,14 @@ fn desktop_entry(meta: &AppMeta, exec: &str) -> String {
 fn build_deb(out_dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8], libraries: &Libraries) -> Result<ProducedArtifact, String> {
     let shipped_bin = symbols::maybe_split_elf_bytes(out_dir, &meta.slug, &meta.version, &meta.arch, bin)?;
     let bin = shipped_bin.as_slice();
-    let library_size = libraries.values().try_fold(0u64, |size, file| {
-        fs::metadata(file).map(|m| size + m.len()).map_err(|e| format!("failed to read {}: {e}", file.display()))
-    })?;
+    let mut staged_libs = Vec::with_capacity(libraries.len());
+    let mut library_size = 0u64;
+    for (name, path) in libraries {
+        let raw = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let shipped = symbols::maybe_split_elf_bytes(out_dir, name, &meta.version, &meta.arch, &raw)?;
+        library_size += shipped.len() as u64;
+        staged_libs.push((name, shipped));
+    }
     let copyright = format!(
         "{}\nPackaged by slime package.\n{}",
         meta.name,
@@ -831,9 +848,8 @@ fn build_deb(out_dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8], librar
         data_tar.add_dir("./usr/lib/")?;
         data_tar.add_dir(&format!(".{lib_dir}/"))?;
         data_tar.add_file(&format!(".{lib_dir}/{}", meta.slug), bin, 0o755)?;
-        for (name, path) in libraries {
-            let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            data_tar.add_file(&format!(".{lib_dir}/{name}"), &bytes, 0o644)?;
+        for (name, bytes) in &staged_libs {
+            data_tar.add_file(&format!(".{lib_dir}/{name}"), bytes, 0o644)?;
         }
         let launcher = format!(
             "#!/bin/sh\nexport SLIME_DESKTOP_APP_ID=\"{}\"\nexport LD_LIBRARY_PATH=\"{lib_dir}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\nexec {lib_dir}/{} \"$@\"\n",
@@ -903,7 +919,9 @@ fn stage_appdir(dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8], librari
     let lib_dir = dir.join("usr/lib");
     fs::create_dir_all(&lib_dir).map_err(|e| format!("cannot create {}: {e}", lib_dir.display()))?;
     for (name, path) in libraries {
-        fs::copy(path, lib_dir.join(name)).map_err(|e| format!("cannot stage {}: {e}", path.display()))?;
+        let raw = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let shipped = symbols::maybe_split_elf_bytes(out_dir, name, &meta.version, &meta.arch, &raw)?;
+        fs::write(lib_dir.join(name), shipped).map_err(|e| format!("cannot stage {}: {e}", path.display()))?;
     }
     let apprun = format!(
         "#!/bin/sh\nHERE=\"$(dirname \"$(readlink -f \"$0\")\")\"\nexport SLIME_DESKTOP_PROMPT=1\nexport SLIME_DESKTOP_APP_ID=\"{}\"\nexport LD_LIBRARY_PATH=\"$HERE/usr/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\nexec \"$HERE/usr/bin/{}\" \"$@\"\n",
@@ -1074,6 +1092,7 @@ fn render_nsis_script(
         .collect();
     let n_dir = escape_nsis(if win_dir.trim().is_empty() { &meta.slug } else { win_dir.trim() });
     let n_id = escape_nsis(&meta.id);
+    let n_state_id = escape_nsis(&meta.state_id);
     let n_ver = escape_nsis(&meta.version);
     let n_vi_ver = win_four_part_version(&meta.version);
     let n_desc = escape_nsis(&meta.description);
@@ -1135,6 +1154,8 @@ Section "Install"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "DisplayIcon" "$INSTDIR\{n_ico}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "UninstallString" "$\"$INSTDIR\Uninstall.exe$\""
+  WriteRegStr HKCU "Software\Slime\Apps\{n_id}" "StateId" "{n_state_id}"
+  WriteRegStr HKCU "Software\Slime\Apps\{n_id}" "InstallLocation" "$INSTDIR"
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "EstimatedSize" {estimated_kb}
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "NoRepair" 1
@@ -1148,6 +1169,7 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\{n_dir}\Uninstall {n_dir}.lnk"
   RMDir "$SMPROGRAMS\{n_dir}"
   RMDir "$INSTDIR"
+  DeleteRegKey HKCU "Software\Slime\Apps\{n_id}"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}"
 SectionEnd
 "#
@@ -1177,11 +1199,12 @@ fn build_macos_app(
     let exe_path = macos_dir.join(&meta.slug);
     let libraries = macos::stage_executable(source, &exe_path, &app_dir.join("Contents/Frameworks"), includes)?;
     let sibling_dsym = PathBuf::from(format!("{}.dSYM", source.display()));
-    if sibling_dsym.is_dir() && cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") && (sibling_dsym.is_dir() || macos::macho_has_dwarf(&exe_path)) {
         let out_dsym = out_dir
             .join("symbols")
             .join(format!("{}-{}-{}.app.dSYM", meta.slug, meta.version, meta.arch));
-        let report = symbols::split_macho_symbols(&exe_path, Some(&sibling_dsym), &out_dsym)?;
+        let dsym_src = sibling_dsym.is_dir().then_some(sibling_dsym.as_path());
+        let report = symbols::split_macho_symbols(&exe_path, dsym_src, &out_dsym)?;
         if let Some(sidecar) = &report.sidecar_path {
             let archive = out_dir
                 .join("symbols")
@@ -1469,6 +1492,10 @@ mod tests {
         assert_eq!(escape_xml("A&<B>\"C"), "A&amp;&lt;B&gt;&quot;C");
         assert_eq!(sanitize_state_id("dev.slime.notes"), "dev-slime-notes");
         assert_ne!(sanitize_state_id("dev.slime.notes"), sanitize_state_id("dev.slime.dispatch"));
+        let long_a = format!("dev.slime.{}.notes", "a".repeat(40));
+        let long_b = format!("dev.slime.{}.dispatch", "a".repeat(40));
+        assert_ne!(sanitize_state_id(&long_a), sanitize_state_id(&long_b));
+        assert!(sanitize_state_id(&long_a).len() <= 48);
         assert_eq!(win_four_part_version("0.1.0"), "0.1.0.0");
         assert_eq!(win_four_part_version("1.2.3-rc1"), "1.2.3.0");
     }

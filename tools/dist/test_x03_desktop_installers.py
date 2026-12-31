@@ -85,6 +85,12 @@ class X03DesktopInstallersTests(unittest.TestCase):
         self.assertEqual(notes_id, "dev-slime-notes")
         self.assertEqual(dispatch_id, "dev-slime-dispatch")
         self.assertNotEqual(notes_id, dispatch_id)
+        long_a = f"dev.slime.{'a' * 40}.notes"
+        long_b = f"dev.slime.{'a' * 40}.dispatch"
+        sa, sb = di.sanitize_state_id(long_a), di.sanitize_state_id(long_b)
+        self.assertNotEqual(sa, sb)
+        self.assertLessEqual(len(sa), 48)
+        self.assertLessEqual(len(sb), 48)
 
     def test_deb_verifier_accepts_complete_and_rejects_missing_harfbuzz_debug_and_notice(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -113,6 +119,33 @@ class X03DesktopInstallersTests(unittest.TestCase):
             self.assertFalse(res_lic["ok"])
             self.assertTrue(any("copyright" in e for e in res_lic["errors"]), res_lic)
 
+            wrong_id = root / "wrong_id.deb"
+            _write_fake_deb(wrong_id, app_id="dev.slime.dispatch")
+            res_id = di.verify_deb(wrong_id, "dev.slime.notes", "notes", "0.1.0")
+            self.assertFalse(res_id["ok"])
+            self.assertTrue(any("X-Slime-App-Id" in e for e in res_id["errors"]), res_id)
+
+            bad_mode = root / "non_exec.deb"
+            _write_fake_deb(bad_mode)
+            members = di.parse_ar_members(bad_mode)
+            raw_data = io.BytesIO()
+            with tarfile.open(fileobj=io.BytesIO(gzip.decompress(members[2][1])), mode="r:") as old_dt:
+                with tarfile.open(fileobj=raw_data, mode="w:") as new_dt:
+                    for info in old_dt.getmembers():
+                        payload = old_dt.extractfile(info).read() if info.isfile() else b""
+                        if info.name.lstrip("./") == "usr/bin/notes":
+                            info.mode = 0o644
+                        new_dt.addfile(info, io.BytesIO(payload))
+            bad_mode.write_bytes(
+                b"!<arch>\n"
+                + _ar_member("debian-binary", members[0][1])
+                + _ar_member("control.tar.gz", members[1][1])
+                + _ar_member("data.tar.gz", gzip.compress(raw_data.getvalue(), mtime=0))
+            )
+            res_mode = di.verify_deb(bad_mode, "dev.slime.notes", "notes", "0.1.0")
+            self.assertFalse(res_mode["ok"])
+            self.assertTrue(any("not executable" in e for e in res_mode["errors"]), res_mode)
+
     def test_upgrade_anti_downgrade_and_identity_guards(self) -> None:
         ok, msg = di.check_update_transition("dev.slime.notes", "0.1.0", "dev.slime.notes", "0.1.1")
         self.assertTrue(ok)
@@ -131,6 +164,18 @@ class X03DesktopInstallersTests(unittest.TestCase):
         ok_id, msg_id = di.check_update_transition("dev.slime.notes", "0.1.0", "dev.slime.dispatch", "0.1.1")
         self.assertFalse(ok_id)
         self.assertIn("identity mismatch", msg_id)
+
+        ok_pre, msg_pre = di.check_update_transition("dev.slime.notes", "1.0.0", "dev.slime.notes", "1.0.0-alpha")
+        self.assertFalse(ok_pre)
+        self.assertIn("downgrade", msg_pre)
+
+        ok_eq, msg_eq = di.check_update_transition("dev.slime.notes", "1.0.0", "dev.slime.notes", "1.0")
+        self.assertTrue(ok_eq)
+        self.assertIn("reinstall", msg_eq)
+
+        ok_alpha, msg_alpha = di.check_update_transition("dev.slime.notes", "1.0.0-alpha.1", "dev.slime.notes", "1.0.0-alpha.2")
+        self.assertTrue(ok_alpha)
+        self.assertIn("upgrade", msg_alpha)
 
     def test_byte_breakdown_conservation_and_sha256_tamper_detection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -169,16 +214,23 @@ class X03DesktopInstallersTests(unittest.TestCase):
             bad_errs = di.verify_sha256sums(bad_sums)
             self.assertEqual(len(bad_errs), 2, bad_errs)
 
+            outside = root / "outside.dmg"
+            outside.write_bytes(b"outside")
+            with self.assertRaises(ValueError):
+                di.write_sha256sums(art_dir, [outside])
+
     def test_appdir_checks_missing_harfbuzz_and_notices(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ad = Path(td) / "notes.AppDir"
             (ad / "usr/bin").mkdir(parents=True)
             (ad / "usr/lib").mkdir(parents=True)
             (ad / "usr/share/doc/notes").mkdir(parents=True)
-            (ad / "AppRun").write_text("#!/bin/sh\nSLIME_DESKTOP_PROMPT=1\n", encoding="utf-8")
-            (ad / "dev.slime.notes.desktop").write_text("[Desktop Entry]\n", encoding="utf-8")
+            (ad / "AppRun").write_text('#!/bin/sh\nexport SLIME_DESKTOP_PROMPT=1\nexport SLIME_DESKTOP_APP_ID="dev-slime-notes"\n', encoding="utf-8")
+            os.chmod(ad / "AppRun", 0o755)
+            (ad / "dev.slime.notes.desktop").write_text("[Desktop Entry]\nX-Slime-App-Id=dev.slime.notes\nStartupWMClass=notes\n", encoding="utf-8")
             (ad / "notes.png").write_bytes(b"\x89PNG\r\n\x1a\n")
             (ad / "usr/bin/notes").write_bytes(b"bin")
+            os.chmod(ad / "usr/bin/notes", 0o755)
             (ad / "usr/lib/libSDL3_ttf.so.0").write_bytes(b"ttf")
             (ad / "usr/share/doc/notes/copyright").write_text("MIT\n", encoding="utf-8")
             bad = di.verify_appdir(ad, "dev.slime.notes", "notes")
@@ -188,6 +240,17 @@ class X03DesktopInstallersTests(unittest.TestCase):
             (ad / "usr/lib/libharfbuzz.so.0").write_bytes(b"hb")
             good = di.verify_appdir(ad, "dev.slime.notes", "notes")
             self.assertTrue(good["ok"], good)
+
+            # Fail closed on non-exec AppRun and local host path leak.
+            os.chmod(ad / "AppRun", 0o644)
+            bad_exec = di.verify_appdir(ad, "dev.slime.notes", "notes")
+            self.assertFalse(bad_exec["ok"])
+            self.assertTrue(any("AppRun is not executable" in e for e in bad_exec["errors"]), bad_exec)
+            os.chmod(ad / "AppRun", 0o755)
+            (ad / "usr/bin/notes").write_bytes(b"bin /Users/alice/secret")
+            bad_leak = di.verify_appdir(ad, "dev.slime.notes", "notes")
+            self.assertFalse(bad_leak["ok"])
+            self.assertTrue(any("host path leak" in e for e in bad_leak["errors"]), bad_leak)
 
     def test_deterministic_symbols_archive_and_optional_ed25519(self) -> None:
         with tempfile.TemporaryDirectory() as td:
