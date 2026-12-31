@@ -701,17 +701,6 @@
     "tools/bundle_web.mjs"
    ]
   },
-  "X09": {
-   "agent": "helium-k02",
-   "branch": "v0.1.0/work/X09-run-on-device-inference-and-science",
-   "since": "2026-12-31T21:37:43Z",
-   "until": "2027-01-01T09:37:43Z",
-   "writes": [
-    "bench/v010/x09",
-    "docs/v0.1.0/evidence/orders/X09",
-    "packages/edge_science"
-   ]
-  },
   "Y06": {
    "agent": "helium-k01",
    "branch": "v0.1.0/work/Y06-make-data-exploration-productive",
@@ -1377,6 +1366,19 @@
     "apps/dispatch/web",
     "bench/v010/f03",
     "docs/v0.1.0/evidence/orders/F03"
+   ]
+  },
+  "X09": {
+   "agent": "helium-k02",
+   "branch": "v0.1.0/work/X09-run-on-device-inference-and-science",
+   "commit": "c93d4617b5ce4e23c7711dc656ee65f5dd64ae0d",
+   "evidence": "docs/v0.1.0/evidence/orders/X09/README.md",
+   "since": "2026-12-31T21:37:43Z",
+   "submitted": "2026-12-31T21:51:23Z",
+   "writes": [
+    "bench/v010/x09",
+    "docs/v0.1.0/evidence/orders/X09",
+    "packages/edge_science"
    ]
   }
  }
