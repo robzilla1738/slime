@@ -1,4 +1,12 @@
 
+static void release_stmt_and_conn(slime_store_handle_t stmt_h, slime_store_handle_t conn_h, v1_conn_t *conn) {
+    pthread_mutex_unlock(&conn->mu);
+    pthread_mutex_lock(&g_handles_mu);
+    handle_release_locked(conn_h);
+    handle_release_locked(stmt_h);
+    pthread_mutex_unlock(&g_handles_mu);
+}
+
 static int acquire_stmt_and_conn(
     slime_store_handle_t stmt_h,
     v1_stmt_t **out_stmt,
@@ -21,25 +29,13 @@ static int acquire_stmt_and_conn(
 
     pthread_mutex_lock(&conn->mu);
     if (stmt->closed || !stmt->raw) {
-        pthread_mutex_unlock(&conn->mu);
-        pthread_mutex_lock(&g_handles_mu);
-        handle_release_locked(conn_h);
-        handle_release_locked(stmt_h);
-        pthread_mutex_unlock(&g_handles_mu);
+        release_stmt_and_conn(stmt_h, conn_h, conn);
         return SLIME_DB_ERR_FINALIZED_HANDLE;
     }
     *out_stmt = stmt;
     *out_conn_h = conn_h;
     *out_conn = conn;
     return SLIME_DB_OK;
-}
-
-static void release_stmt_and_conn(slime_store_handle_t stmt_h, slime_store_handle_t conn_h, v1_conn_t *conn) {
-    pthread_mutex_unlock(&conn->mu);
-    pthread_mutex_lock(&g_handles_mu);
-    handle_release_locked(conn_h);
-    handle_release_locked(stmt_h);
-    pthread_mutex_unlock(&g_handles_mu);
 }
 
 static int stmt_bind_value(
@@ -53,20 +49,16 @@ static int stmt_bind_value(
     if (rc != SLIME_DB_OK) return rc;
     clear_conn_err(conn);
     if (kind == SLIME_DB_VAL_F64 && isnan(f64)) {
-        set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_MISMATCH, "NaN float cannot be bound (SQLite coerces NaN to NULL)");
-        rc = SLIME_DB_ERR_RANGE;
+        rc = set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_MISMATCH, "NaN float cannot be bound (SQLite coerces NaN to NULL)");
     } else if ((kind == SLIME_DB_VAL_TEXT || kind == SLIME_DB_VAL_BLOB) &&
                ((!ptr && len > 0u) || len > (size_t)INT_MAX)) {
-        set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_TOOBIG,
-                     kind == SLIME_DB_VAL_TEXT ? "text bind length invalid or exceeds INT_MAX"
-                                               : "blob bind length invalid or exceeds INT_MAX");
-        rc = SLIME_DB_ERR_RANGE;
+        rc = set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_TOOBIG,
+                          kind == SLIME_DB_VAL_TEXT ? "text bind length invalid or exceeds INT_MAX"
+                                                    : "blob bind length invalid or exceeds INT_MAX");
     } else if (kind == SLIME_DB_VAL_TEXT && len > 0u && !valid_utf8((const uint8_t *)ptr, len)) {
-        set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_MISMATCH, "text bind is not valid UTF-8");
-        rc = SLIME_DB_ERR_RANGE;
+        rc = set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_MISMATCH, "text bind is not valid UTF-8");
     } else if (idx < 1 || idx > sqlite3_bind_parameter_count(stmt->raw)) {
-        set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_RANGE, "bind parameter index out of range");
-        rc = SLIME_DB_ERR_RANGE;
+        rc = set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_RANGE, "bind parameter index out of range");
     } else {
         int brc = SQLITE_ERROR;
         switch (kind) {

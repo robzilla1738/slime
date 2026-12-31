@@ -285,6 +285,14 @@ float slime_cap_desktop_event_f32(uint64_t win, uint32_t field) {
     return val;
 }
 
+static void dup_out_bytes(const void *src, size_t n, uint8_t **out_ptr, uint64_t *out_len) {
+    uint8_t *buf = (uint8_t *)malloc(n ? n : 1u);
+    if (!buf) return;
+    if (n) memcpy(buf, src, n);
+    *out_ptr = buf;
+    *out_len = (uint64_t)n;
+}
+
 int32_t slime_cap_desktop_event_text(uint64_t win, uint8_t **out_ptr, uint64_t *out_len) {
     if (!out_ptr || !out_len) return SLIME_IO_ERR_INVALID_INPUT;
     *out_ptr = NULL;
@@ -292,22 +300,11 @@ int32_t slime_cap_desktop_event_text(uint64_t win, uint8_t **out_ptr, uint64_t *
     pthread_mutex_lock(&s_lock);
     win_slot_t *slot = find_slot(win);
     if (slot && slot->picked_name) {
-        size_t n = strlen(slot->picked_name);
-        uint8_t *buf = (uint8_t *)malloc(n ? n : 1u);
-        if (buf) {
-            if (n) memcpy(buf, slot->picked_name, n);
-            *out_ptr = buf;
-            *out_len = (uint64_t)n;
-        }
+        dup_out_bytes(slot->picked_name, strlen(slot->picked_name), out_ptr, out_len);
     } else if (slot && slot->last_ev.text_len > 0u) {
         size_t n = slot->last_ev.text_len;
         if (n >= SLIME_DESKTOP_TEXT_MAX) n = SLIME_DESKTOP_TEXT_MAX - 1u;
-        uint8_t *buf = (uint8_t *)malloc(n);
-        if (buf) {
-            memcpy(buf, slot->last_ev.text, n);
-            *out_ptr = buf;
-            *out_len = (uint64_t)n;
-        }
+        dup_out_bytes(slot->last_ev.text, n, out_ptr, out_len);
     }
     pthread_mutex_unlock(&s_lock);
     return SLIME_IO_OK;
@@ -463,23 +460,26 @@ float slime_cap_desktop_text_width(uint64_t win, const uint8_t *ptr, uint64_t le
 int32_t slime_cap_desktop_text_input_start(uint64_t win, float x, float y, float w, float h) { return (int32_t)slime_desktop_text_input_start(cap_desktop(), win, x, y, w, h); }
 int32_t slime_cap_desktop_text_input_stop(uint64_t win) { return (int32_t)slime_desktop_text_input_stop(cap_desktop(), win); }
 
+static int ensure_vec_cap(void **ptr, size_t len, size_t *cap, size_t init_cap, size_t elem_size) {
+    if (len < *cap) return 1;
+    size_t nc = *cap ? (*cap * 2u) : init_cap;
+    void *grown = realloc(*ptr, nc * elem_size);
+    if (!grown) return 0;
+    *ptr = grown;
+    *cap = nc;
+    return 1;
+}
+
 void slime_cap_desktop_a11y_begin(uint64_t win) {
     pthread_mutex_lock(&s_lock); win_slot_t *slot = find_slot(win); if (slot) clear_a11y(slot); pthread_mutex_unlock(&s_lock);
 }
 void slime_cap_desktop_a11y_push(uint64_t win, uint64_t id, uint64_t parent_id, uint32_t role, uint32_t flags, const uint8_t *name_ptr, uint64_t name_len, const uint8_t *val_ptr, uint64_t val_len, float x, float y, float w, float h, int32_t sel_start, int32_t sel_end) {
     pthread_mutex_lock(&s_lock);
     win_slot_t *slot = find_slot(win);
-    if (slot) {
-        if (slot->a11y_len == slot->a11y_cap) {
-            size_t nc = slot->a11y_cap ? slot->a11y_cap * 2u : 32u;
-            staged_a11y_t *grown = (staged_a11y_t *)realloc(slot->a11y, nc * sizeof(*grown));
-            if (grown) { slot->a11y = grown; slot->a11y_cap = nc; }
-        }
-        if (slot->a11y_len < slot->a11y_cap) {
-            staged_a11y_t *e = &slot->a11y[slot->a11y_len++];
-            e->name = dup_slice_cstr(name_ptr, name_len); e->value = dup_slice_cstr(val_ptr, val_len);
-            e->node = (slime_desktop_a11y_node_t){id, parent_id, role, flags, e->name ? e->name : "", e->value ? e->value : "", x, y, w, h, sel_start, sel_end};
-        }
+    if (slot && ensure_vec_cap((void **)&slot->a11y, slot->a11y_len, &slot->a11y_cap, 32u, sizeof(*slot->a11y))) {
+        staged_a11y_t *e = &slot->a11y[slot->a11y_len++];
+        e->name = dup_slice_cstr(name_ptr, name_len); e->value = dup_slice_cstr(val_ptr, val_len);
+        e->node = (slime_desktop_a11y_node_t){id, parent_id, role, flags, e->name ? e->name : "", e->value ? e->value : "", x, y, w, h, sel_start, sel_end};
     }
     pthread_mutex_unlock(&s_lock);
 }
@@ -502,17 +502,10 @@ void slime_cap_desktop_menu_begin(uint64_t win) {
 void slime_cap_desktop_menu_push(uint64_t win, uint64_t id, uint64_t parent_id, const uint8_t *lbl_ptr, uint64_t lbl_len, const uint8_t *sc_ptr, uint64_t sc_len, uint32_t flags) {
     pthread_mutex_lock(&s_lock);
     win_slot_t *slot = find_slot(win);
-    if (slot) {
-        if (slot->menu_len == slot->menu_cap) {
-            size_t nc = slot->menu_cap ? slot->menu_cap * 2u : 16u;
-            staged_menu_t *grown = (staged_menu_t *)realloc(slot->menu, nc * sizeof(*grown));
-            if (grown) { slot->menu = grown; slot->menu_cap = nc; }
-        }
-        if (slot->menu_len < slot->menu_cap) {
-            staged_menu_t *e = &slot->menu[slot->menu_len++];
-            e->label = dup_slice_cstr(lbl_ptr, lbl_len); e->shortcut = dup_slice_cstr(sc_ptr, sc_len);
-            e->item = (slime_desktop_menu_item_t){id, parent_id, e->label ? e->label : "", e->shortcut ? e->shortcut : "", flags};
-        }
+    if (slot && ensure_vec_cap((void **)&slot->menu, slot->menu_len, &slot->menu_cap, 16u, sizeof(*slot->menu))) {
+        staged_menu_t *e = &slot->menu[slot->menu_len++];
+        e->label = dup_slice_cstr(lbl_ptr, lbl_len); e->shortcut = dup_slice_cstr(sc_ptr, sc_len);
+        e->item = (slime_desktop_menu_item_t){id, parent_id, e->label ? e->label : "", e->shortcut ? e->shortcut : "", flags};
     }
     pthread_mutex_unlock(&s_lock);
 }

@@ -27,9 +27,9 @@ int slime_store_v1_begin_immediate(slime_store_handle_t conn_h, uint64_t deadlin
     clear_conn_err(conn);
     arm_op_deadline(conn, deadline_ns);
     if (conn->active_tx != NULL || !sqlite3_get_autocommit(conn->raw)) {
-        set_conn_err(conn, SLIME_DB_ERR_LOCKED, SQLITE_LOCKED, "transaction already active on connection");
+        rc = set_conn_err(conn, SLIME_DB_ERR_LOCKED, SQLITE_LOCKED, "transaction already active on connection");
         conn_unlock(conn_h, conn);
-        return SLIME_DB_ERR_LOCKED;
+        return rc;
     }
     pthread_mutex_unlock(&conn->mu);
     fire_barrier(conn, SLIME_STORE_HANDLE_INVALID, "before_begin");
@@ -169,7 +169,7 @@ int slime_store_v1_commit(slime_store_handle_t tx_h) {
         if (ferr == SLIME_DB_OK) { ferr = SLIME_DB_ERR_OTHER; fext = SQLITE_ERROR; }
         int rrc = sqlite3_get_autocommit(conn->raw) ? SLIME_DB_OK : exec_pragma_checked(conn, "ROLLBACK;");
         if (rrc != SLIME_DB_OK) { ferr = SLIME_DB_ERR_COMMIT_UNCERTAIN; fext = conn->last_sqlite_ext_err; }
-        set_conn_err(conn, ferr, fext, "injected commit failure");
+        (void)set_conn_err(conn, ferr, fext, "injected commit failure");
         end_tx_and_release(conn_h, conn, tx_h, tx, SLIME_DB_OP_COMMIT, ferr, fext,
                            rrc == SLIME_DB_OK ? SLIME_DB_OUTCOME_ROLLED_BACK : SLIME_DB_OUTCOME_UNCERTAIN,
                            changes, "commit_fault_rollback");
