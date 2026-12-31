@@ -15,10 +15,7 @@
 #endif
 
 #include "slime_http_v1.h"
-
-#include <pthread.h>
-#include <stdlib.h>
-#include <string.h>
+#include "slime_handle_table.h"
 
 typedef struct {
     uint8_t fin;
@@ -29,58 +26,10 @@ typedef struct {
     size_t payload_len;
 } ws_frame_t;
 
-typedef struct {
-    int used;
-    int exhausted;
-    uint32_t gen;
-    ws_frame_t *frame;
-} ws_frame_slot_t;
+static slime_htab_t s_ws_tab = SLIME_HTAB_INIT;
 
-static pthread_mutex_t s_ws_mu = PTHREAD_MUTEX_INITIALIZER;
-static ws_frame_slot_t *s_ws_slots = NULL;
-static size_t s_ws_cap = 0;
-
-static uint64_t pack_ws_h(size_t idx, uint32_t gen) {
-    return ((uint64_t)gen << 32) | (uint64_t)(idx + 1u);
-}
-
-static ws_frame_slot_t *lookup_ws_locked(uint64_t h) {
-    uint32_t slot = (uint32_t)(h & 0xffffffffu);
-    uint32_t gen = (uint32_t)(h >> 32);
-    if (!s_ws_slots || slot == 0u || gen == 0u || slot > s_ws_cap) return NULL;
-    ws_frame_slot_t *s = &s_ws_slots[slot - 1u];
-    if (!s->used || s->exhausted || s->gen != gen || !s->frame) return NULL;
-    return s;
-}
-
-static int alloc_ws_slot(ws_frame_t *f, uint64_t *out_h) {
-    pthread_mutex_lock(&s_ws_mu);
-    for (size_t i = 0; i < s_ws_cap; i++) {
-        if (!s_ws_slots[i].used && !s_ws_slots[i].exhausted) {
-            if (s_ws_slots[i].gen == 0u) s_ws_slots[i].gen = 1u;
-            s_ws_slots[i].used = 1;
-            s_ws_slots[i].frame = f;
-            *out_h = pack_ws_h(i, s_ws_slots[i].gen);
-            pthread_mutex_unlock(&s_ws_mu);
-            return 1;
-        }
-    }
-    size_t ncap = s_ws_cap ? (s_ws_cap * 2u) : 64u;
-    ws_frame_slot_t *ns = (ws_frame_slot_t *)realloc(s_ws_slots, ncap * sizeof(ws_frame_slot_t));
-    if (!ns) {
-        pthread_mutex_unlock(&s_ws_mu);
-        return 0;
-    }
-    memset(ns + s_ws_cap, 0, (ncap - s_ws_cap) * sizeof(ws_frame_slot_t));
-    s_ws_slots = ns;
-    size_t idx = s_ws_cap;
-    s_ws_cap = ncap;
-    s_ws_slots[idx].gen = 1u;
-    s_ws_slots[idx].used = 1;
-    s_ws_slots[idx].frame = f;
-    *out_h = pack_ws_h(idx, 1u);
-    pthread_mutex_unlock(&s_ws_mu);
-    return 1;
+static ws_frame_t *lookup_ws_locked(uint64_t h) {
+    return (ws_frame_t *)slime_htab_get_locked(&s_ws_tab, h);
 }
 
 int32_t slime_cap_ws_accept_key(
@@ -207,7 +156,7 @@ int32_t slime_cap_ws_decode_frame(
         free(pbuf);
         f->payload = NULL;
     }
-    if (!alloc_ws_slot(f, out_h)) {
+    if (!slime_htab_alloc(&s_ws_tab, f, out_h)) {
         free(f->payload);
         free(f);
         return SLIME_HTTP_V1_ERR_LIMIT;
@@ -216,58 +165,48 @@ int32_t slime_cap_ws_decode_frame(
 }
 
 uint8_t slime_cap_ws_wsframe_fin(uint64_t h) {
-    pthread_mutex_lock(&s_ws_mu);
-    ws_frame_slot_t *s = lookup_ws_locked(h);
-    uint8_t v = s ? (s->frame->fin ? 1u : 0u) : 0u;
-    pthread_mutex_unlock(&s_ws_mu);
+    pthread_mutex_lock(&s_ws_tab.mu);
+    ws_frame_t *f = lookup_ws_locked(h);
+    uint8_t v = f ? (f->fin ? 1u : 0u) : 0u;
+    pthread_mutex_unlock(&s_ws_tab.mu);
     return v;
 }
 
 uint32_t slime_cap_ws_wsframe_opcode(uint64_t h) {
-    pthread_mutex_lock(&s_ws_mu);
-    ws_frame_slot_t *s = lookup_ws_locked(h);
-    uint32_t v = s ? (uint32_t)s->frame->opcode : 0u;
-    pthread_mutex_unlock(&s_ws_mu);
+    pthread_mutex_lock(&s_ws_tab.mu);
+    ws_frame_t *f = lookup_ws_locked(h);
+    uint32_t v = f ? (uint32_t)f->opcode : 0u;
+    pthread_mutex_unlock(&s_ws_tab.mu);
     return v;
 }
 
 uint32_t slime_cap_ws_wsframe_close_code(uint64_t h) {
-    pthread_mutex_lock(&s_ws_mu);
-    ws_frame_slot_t *s = lookup_ws_locked(h);
-    uint32_t v = s ? (uint32_t)s->frame->close_code : 0u;
-    pthread_mutex_unlock(&s_ws_mu);
+    pthread_mutex_lock(&s_ws_tab.mu);
+    ws_frame_t *f = lookup_ws_locked(h);
+    uint32_t v = f ? (uint32_t)f->close_code : 0u;
+    pthread_mutex_unlock(&s_ws_tab.mu);
     return v;
 }
 
 uint64_t slime_cap_ws_wsframe_consumed(uint64_t h) {
-    pthread_mutex_lock(&s_ws_mu);
-    ws_frame_slot_t *s = lookup_ws_locked(h);
-    uint64_t v = s ? s->frame->consumed : 0u;
-    pthread_mutex_unlock(&s_ws_mu);
+    pthread_mutex_lock(&s_ws_tab.mu);
+    ws_frame_t *f = lookup_ws_locked(h);
+    uint64_t v = f ? f->consumed : 0u;
+    pthread_mutex_unlock(&s_ws_tab.mu);
     return v;
 }
 
 void slime_cap_ws_wsframe_payload(uint64_t h, const uint8_t **out_ptr, uint64_t *out_len) {
-    pthread_mutex_lock(&s_ws_mu);
-    ws_frame_slot_t *s = lookup_ws_locked(h);
-    if (out_ptr) *out_ptr = s ? s->frame->payload : NULL;
-    if (out_len) *out_len = s ? (uint64_t)s->frame->payload_len : 0u;
-    pthread_mutex_unlock(&s_ws_mu);
+    pthread_mutex_lock(&s_ws_tab.mu);
+    ws_frame_t *f = lookup_ws_locked(h);
+    if (out_ptr) *out_ptr = f ? f->payload : NULL;
+    if (out_len) *out_len = f ? (uint64_t)f->payload_len : 0u;
+    pthread_mutex_unlock(&s_ws_tab.mu);
 }
 
 int32_t slime_cap_ws_wsframe_free(uint64_t h) {
-    pthread_mutex_lock(&s_ws_mu);
-    ws_frame_slot_t *s = lookup_ws_locked(h);
-    if (!s) {
-        pthread_mutex_unlock(&s_ws_mu);
-        return SLIME_HTTP_V1_ERR_STALE_HANDLE;
-    }
-    ws_frame_t *f = s->frame;
-    s->frame = NULL;
-    s->used = 0;
-    if (s->gen == UINT32_MAX) s->exhausted = 1;
-    else s->gen++;
-    pthread_mutex_unlock(&s_ws_mu);
+    ws_frame_t *f = (ws_frame_t *)slime_htab_take(&s_ws_tab, h);
+    if (!f) return SLIME_HTTP_V1_ERR_STALE_HANDLE;
     free(f->payload);
     free(f);
     return SLIME_HTTP_V1_OK;

@@ -16,12 +16,10 @@
 #endif
 
 #include "slime_http_v1.h"
+#include "slime_handle_table.h"
 
 #include <ctype.h>
-#include <pthread.h>
 #include <stdatomic.h>
-#include <stdlib.h>
-#include <string.h>
 
 typedef struct {
     char *name;
@@ -31,7 +29,6 @@ typedef struct {
 } http_hdr_t;
 
 typedef struct {
-    uint8_t *arena;
     uint8_t *method;
     size_t method_len;
     uint8_t *path;
@@ -46,47 +43,10 @@ typedef struct {
     uint16_t status;
 } http_req_t;
 
-typedef struct {
-    int used;
-    int exhausted;
-    uint32_t gen;
-    http_req_t *req;
-} http_slot_t;
+static slime_htab_t s_http_tab = SLIME_HTAB_INIT;
 
-static pthread_mutex_t s_http_mu = PTHREAD_MUTEX_INITIALIZER;
-static http_slot_t *s_http_slots = NULL;
-static size_t s_http_cap = 0;
-
-static uint64_t pack_h(size_t idx, uint32_t gen) {
-    return ((uint64_t)gen << 32) | (uint64_t)(idx + 1u);
-}
-
-static http_slot_t *lookup_http_locked(uint64_t h) {
-    uint32_t slot = (uint32_t)(h & 0xffffffffu);
-    uint32_t gen = (uint32_t)(h >> 32);
-    if (!s_http_slots || slot == 0u || gen == 0u || slot > s_http_cap) return NULL;
-    http_slot_t *s = &s_http_slots[slot - 1u];
-    if (!s->used || s->exhausted || s->gen != gen || !s->req) return NULL;
-    return s;
-}
-
-static void free_req(http_req_t *r) {
-    if (!r) return;
-    if (r->arena) {
-        free(r->arena);
-        return;
-    }
-    free(r->method);
-    free(r->path);
-    free(r->body);
-    if (r->headers) {
-        for (size_t i = 0; i < r->header_count; i++) {
-            free(r->headers[i].name);
-            free(r->headers[i].val);
-        }
-        free(r->headers);
-    }
-    free(r);
+static http_req_t *lookup_http_locked(uint64_t h) {
+    return (http_req_t *)slime_htab_get_locked(&s_http_tab, h);
 }
 
 #ifdef SLIME_RECORD_HEAP
@@ -142,34 +102,119 @@ static size_t find_header_end(const uint8_t *buf, size_t len) {
     return 0u;
 }
 
-static int alloc_http_slot(http_req_t *req, uint64_t *out_h) {
-    pthread_mutex_lock(&s_http_mu);
-    for (size_t i = 0; i < s_http_cap; i++) {
-        if (!s_http_slots[i].used && !s_http_slots[i].exhausted) {
-            if (s_http_slots[i].gen == 0u) s_http_slots[i].gen = 1u;
-            s_http_slots[i].used = 1;
-            s_http_slots[i].req = req;
-            *out_h = pack_h(i, s_http_slots[i].gen);
-            pthread_mutex_unlock(&s_http_mu);
-            return 1;
-        }
-    }
-    size_t ncap = s_http_cap ? (s_http_cap * 2u) : 64u;
-    http_slot_t *ns = (http_slot_t *)realloc(s_http_slots, ncap * sizeof(http_slot_t));
-    if (!ns) {
-        pthread_mutex_unlock(&s_http_mu);
+typedef struct {
+    slime_http_config_v1_t cfg;
+    size_t hdr_cap;
+    size_t body_cap;
+    slime_http_header_span_v1_t local_spans[64];
+    slime_http_header_span_v1_t *spans;
+    uint8_t local_body[4096];
+    uint8_t *body_buf;
+} http_scratch_t;
+
+static int http_scratch_init(
+    http_scratch_t *sc,
+    uint64_t raw_len,
+    uint32_t max_headers,
+    uint32_t max_header_bytes,
+    uint32_t max_body_bytes) {
+    sc->cfg = slime_http_v1_config_default();
+    if (max_headers > 0u) sc->cfg.max_headers = (size_t)max_headers;
+    if (max_header_bytes > 0u) sc->cfg.max_header_bytes = (size_t)max_header_bytes;
+    if (max_body_bytes > 0u) sc->cfg.max_body_bytes = (size_t)max_body_bytes;
+    sc->hdr_cap = (size_t)(raw_len / 4u + 1u);
+    if (sc->cfg.max_headers < sc->hdr_cap) sc->hdr_cap = sc->cfg.max_headers;
+    sc->body_cap = (size_t)raw_len;
+    if (sc->cfg.max_body_bytes < sc->body_cap) sc->body_cap = sc->cfg.max_body_bytes;
+    sc->spans = sc->hdr_cap <= 64u
+        ? sc->local_spans
+        : (slime_http_header_span_v1_t *)calloc(sc->hdr_cap ? sc->hdr_cap : 1u, sizeof(*sc->spans));
+    sc->body_buf = sc->body_cap <= sizeof(sc->local_body)
+        ? sc->local_body
+        : (uint8_t *)malloc(sc->body_cap ? sc->body_cap : 1u);
+    if (!sc->spans || !sc->body_buf) {
+        if (sc->spans != sc->local_spans) free(sc->spans);
+        if (sc->body_buf != sc->local_body) free(sc->body_buf);
+        sc->spans = NULL;
+        sc->body_buf = NULL;
         return 0;
     }
-    memset(ns + s_http_cap, 0, (ncap - s_http_cap) * sizeof(http_slot_t));
-    s_http_slots = ns;
-    size_t idx = s_http_cap;
-    s_http_cap = ncap;
-    s_http_slots[idx].gen = 1u;
-    s_http_slots[idx].used = 1;
-    s_http_slots[idx].req = req;
-    *out_h = pack_h(idx, 1u);
-    pthread_mutex_unlock(&s_http_mu);
     return 1;
+}
+
+static void http_scratch_free(http_scratch_t *sc) {
+    if (sc->spans != sc->local_spans) free(sc->spans);
+    if (sc->body_buf != sc->local_body) free(sc->body_buf);
+}
+
+static int add_sz(size_t *acc, size_t n) {
+    if (n > SIZE_MAX - *acc) return 0;
+    *acc += n;
+    return 1;
+}
+
+/* Pack http_req_t, headers[], and all copied byte spans into one allocation. */
+static int32_t http_store_req(
+    const uint8_t *raw,
+    size_t raw_len,
+    const uint8_t *method,
+    size_t method_len,
+    const uint8_t *path,
+    size_t path_len,
+    uint16_t status,
+    uint32_t flags,
+    size_t consumed,
+    const slime_http_header_span_v1_t *spans,
+    size_t hcount,
+    const uint8_t *body_buf,
+    size_t body_len,
+    uint64_t *out_h) {
+    size_t str_bytes = 0u;
+    if (hcount > SIZE_MAX / sizeof(http_hdr_t)) return SLIME_HTTP_V1_ERR_LIMIT;
+    size_t hdr_bytes = hcount * sizeof(http_hdr_t);
+    if (!add_sz(&str_bytes, method_len) || !add_sz(&str_bytes, path_len) || !add_sz(&str_bytes, body_len)) {
+        return SLIME_HTTP_V1_ERR_LIMIT;
+    }
+    for (size_t i = 0; i < hcount; i++) {
+        if (!add_sz(&str_bytes, spans[i].name.len) || !add_sz(&str_bytes, spans[i].value.len)) {
+            return SLIME_HTTP_V1_ERR_LIMIT;
+        }
+    }
+    size_t base_sz = (sizeof(http_req_t) + 7u) & ~(size_t)7u;
+    size_t total = base_sz;
+    if (!add_sz(&total, hdr_bytes) || !add_sz(&total, str_bytes)) return SLIME_HTTP_V1_ERR_LIMIT;
+    uint8_t *arena = (uint8_t *)malloc(total);
+    if (!arena) return SLIME_HTTP_V1_ERR_LIMIT;
+    http_req_t *req = (http_req_t *)arena;
+    memset(req, 0, sizeof(*req));
+    req->headers = hcount > 0u ? (http_hdr_t *)(arena + base_sz) : NULL;
+    req->header_count = hcount;
+    uint8_t *cursor = arena + base_sz + hdr_bytes;
+    uint64_t copy_ops = 0u, copy_bytes = 0u;
+    req->method = arena_copy(&cursor, method, method_len, &copy_ops, &copy_bytes);
+    req->method_len = method_len;
+    req->path = arena_copy(&cursor, path, path_len, &copy_ops, &copy_bytes);
+    req->path_len = path_len;
+    req->body = body_len > 0u ? arena_copy(&cursor, body_buf, body_len, &copy_ops, &copy_bytes) : NULL;
+    req->body_len = body_len;
+    req->status = status;
+    req->flags = flags;
+    req->consumed = (uint64_t)consumed;
+    req->body_offset = (uint64_t)find_header_end(raw, raw_len);
+    for (size_t i = 0; i < hcount; i++) {
+        const uint8_t *np = spans[i].name.len > 0u ? raw + spans[i].name.offset : NULL;
+        const uint8_t *vp = spans[i].value.len > 0u ? raw + spans[i].value.offset : NULL;
+        req->headers[i].name = (char *)arena_copy(&cursor, np, spans[i].name.len, &copy_ops, &copy_bytes);
+        req->headers[i].name_len = spans[i].name.len;
+        req->headers[i].val = (char *)arena_copy(&cursor, vp, spans[i].value.len, &copy_ops, &copy_bytes);
+        req->headers[i].val_len = spans[i].value.len;
+    }
+    flush_http_copies(copy_ops, copy_bytes);
+    if (!slime_htab_alloc(&s_http_tab, req, out_h)) {
+        free(req);
+        return SLIME_HTTP_V1_ERR_LIMIT;
+    }
+    return SLIME_HTTP_V1_OK;
 }
 
 int32_t slime_cap_http_parse_request(
@@ -180,118 +225,24 @@ int32_t slime_cap_http_parse_request(
     uint32_t max_body_bytes,
     uint64_t *out_h) {
     if (!out_h || (raw_len > 0 && !raw) || raw_len > (uint64_t)SIZE_MAX) return SLIME_HTTP_V1_ERR_INVALID_ARG;
-    slime_http_config_v1_t cfg = slime_http_v1_config_default();
-    if (max_headers > 0u) cfg.max_headers = (size_t)max_headers;
-    if (max_header_bytes > 0u) cfg.max_header_bytes = (size_t)max_header_bytes;
-    if (max_body_bytes > 0u) cfg.max_body_bytes = (size_t)max_body_bytes;
-
-    size_t hdr_cap = (size_t)(raw_len / 4u + 1u);
-    if (cfg.max_headers < hdr_cap) hdr_cap = cfg.max_headers;
-    size_t body_cap = (size_t)raw_len;
-    if (cfg.max_body_bytes < body_cap) body_cap = cfg.max_body_bytes;
-    slime_http_header_span_v1_t local_spans[64];
-    slime_http_header_span_v1_t *spans = hdr_cap <= 64u
-        ? local_spans
-        : (slime_http_header_span_v1_t *)calloc(hdr_cap ? hdr_cap : 1u, sizeof(*spans));
-    uint8_t local_body[4096];
-    uint8_t *body_buf = body_cap <= sizeof(local_body)
-        ? local_body
-        : (uint8_t *)malloc(body_cap ? body_cap : 1u);
-    if (!spans || !body_buf) {
-        if (spans != local_spans) free(spans);
-        if (body_buf != local_body) free(body_buf);
+    http_scratch_t sc;
+    if (!http_scratch_init(&sc, raw_len, max_headers, max_header_bytes, max_body_bytes)) {
         return SLIME_HTTP_V1_ERR_LIMIT;
     }
     slime_http_req_meta_v1_t meta;
     memset(&meta, 0, sizeof(meta));
     int32_t rc = slime_http_v1_parse_request(
-        &cfg, raw, (size_t)raw_len, 0u, &meta, spans, hdr_cap, body_buf, body_cap);
-    if (rc != SLIME_HTTP_V1_OK) {
-        if (spans != local_spans) free(spans);
-        if (body_buf != local_body) free(body_buf);
-        return rc;
+        &sc.cfg, raw, (size_t)raw_len, 0u, &meta, sc.spans, sc.hdr_cap, sc.body_buf, sc.body_cap);
+    if (rc == SLIME_HTTP_V1_OK) {
+        const uint8_t *mp = meta.method.len > 0u ? raw + meta.method.offset : NULL;
+        const uint8_t *pp = meta.target.len > 0u ? raw + meta.target.offset : NULL;
+        rc = http_store_req(
+            raw, (size_t)raw_len, mp, meta.method.len, pp, meta.target.len,
+            0u, meta.flags, meta.consumed, sc.spans, meta.header_count,
+            sc.body_buf, meta.body_len, out_h);
     }
-    /* Pack http_req_t, headers[], and all copied byte spans into one allocation. */
-    size_t hdr_bytes = 0u;
-    size_t str_bytes = meta.method.len + meta.target.len + meta.body_len;
-    if (meta.header_count > SIZE_MAX / sizeof(http_hdr_t)) {
-        if (spans != local_spans) free(spans);
-        if (body_buf != local_body) free(body_buf);
-        return SLIME_HTTP_V1_ERR_LIMIT;
-    }
-    hdr_bytes = meta.header_count * sizeof(http_hdr_t);
-    for (size_t i = 0; i < meta.header_count; i++) {
-        if (spans[i].name.len > SIZE_MAX - str_bytes) {
-            if (spans != local_spans) free(spans);
-            if (body_buf != local_body) free(body_buf);
-            return SLIME_HTTP_V1_ERR_LIMIT;
-        }
-        str_bytes += spans[i].name.len;
-        if (spans[i].value.len > SIZE_MAX - str_bytes) {
-            if (spans != local_spans) free(spans);
-            if (body_buf != local_body) free(body_buf);
-            return SLIME_HTTP_V1_ERR_LIMIT;
-        }
-        str_bytes += spans[i].value.len;
-    }
-    size_t base_sz = (sizeof(http_req_t) + 7u) & ~(size_t)7u;
-    if (hdr_bytes > SIZE_MAX - base_sz || str_bytes > SIZE_MAX - (base_sz + hdr_bytes)) {
-        if (spans != local_spans) free(spans);
-        if (body_buf != local_body) free(body_buf);
-        return SLIME_HTTP_V1_ERR_LIMIT;
-    }
-    uint8_t *arena = (uint8_t *)malloc(base_sz + hdr_bytes + str_bytes);
-    if (!arena) {
-        if (spans != local_spans) free(spans);
-        if (body_buf != local_body) free(body_buf);
-        return SLIME_HTTP_V1_ERR_LIMIT;
-    }
-    http_req_t *req = (http_req_t *)arena;
-    memset(req, 0, sizeof(*req));
-    req->arena = arena;
-    req->headers = meta.header_count > 0u ? (http_hdr_t *)(arena + base_sz) : NULL;
-    req->header_count = meta.header_count;
-    uint8_t *cursor = arena + base_sz + hdr_bytes;
-    uint64_t copy_ops = 0u, copy_bytes = 0u;
-    req->method = arena_copy(&cursor, raw + meta.method.offset, meta.method.len, &copy_ops, &copy_bytes);
-    req->method_len = meta.method.len;
-    req->path = arena_copy(&cursor, raw + meta.target.offset, meta.target.len, &copy_ops, &copy_bytes);
-    req->path_len = meta.target.len;
-    req->body = meta.body_len > 0u ? arena_copy(&cursor, body_buf, meta.body_len, &copy_ops, &copy_bytes) : NULL;
-    req->body_len = meta.body_len;
-    if (body_buf != local_body) free(body_buf);
-    req->consumed = (uint64_t)meta.consumed;
-    req->body_offset = (uint64_t)find_header_end(raw, (size_t)raw_len);
-    req->flags = meta.flags;
-    for (size_t i = 0; i < meta.header_count; i++) {
-        req->headers[i].name = (char *)arena_copy(&cursor, raw + spans[i].name.offset, spans[i].name.len, &copy_ops, &copy_bytes);
-        req->headers[i].name_len = spans[i].name.len;
-        req->headers[i].val = (char *)arena_copy(&cursor, raw + spans[i].value.offset, spans[i].value.len, &copy_ops, &copy_bytes);
-        req->headers[i].val_len = spans[i].value.len;
-    }
-    if (spans != local_spans) free(spans);
-    flush_http_copies(copy_ops, copy_bytes);
-    if (!alloc_http_slot(req, out_h)) {
-        free_req(req);
-        return SLIME_HTTP_V1_ERR_LIMIT;
-    }
-    return SLIME_HTTP_V1_OK;
-}
-
-static uint8_t *dup_bytes(const uint8_t *src, size_t len, uint64_t *copy_ops, uint64_t *copy_bytes) {
-    uint8_t *out = (uint8_t *)malloc(len ? len : 1u);
-    if (!out) return NULL;
-    if (len > 0) {
-        memcpy(out, src, len);
-#ifdef SLIME_RECORD_HEAP
-        (*copy_ops)++;
-        *copy_bytes += (uint64_t)len;
-#else
-        (void)copy_ops;
-        (void)copy_bytes;
-#endif
-    }
-    return out;
+    http_scratch_free(&sc);
+    return rc;
 }
 
 static int32_t parse_response_impl(
@@ -303,92 +254,28 @@ static int32_t parse_response_impl(
     uint64_t *out_h,
     int eof) {
     if (!out_h || (raw_len > 0 && !raw) || raw_len > (uint64_t)SIZE_MAX) return SLIME_HTTP_V1_ERR_INVALID_ARG;
-    slime_http_config_v1_t cfg = slime_http_v1_config_default();
-    if (max_headers > 0u) cfg.max_headers = (size_t)max_headers;
-    if (max_header_bytes > 0u) cfg.max_header_bytes = (size_t)max_header_bytes;
-    if (max_body_bytes > 0u) cfg.max_body_bytes = (size_t)max_body_bytes;
-
-    size_t hdr_cap = (size_t)(raw_len / 4u + 1u);
-    if (cfg.max_headers < hdr_cap) hdr_cap = cfg.max_headers;
-    size_t body_cap = (size_t)raw_len;
-    if (cfg.max_body_bytes < body_cap) body_cap = cfg.max_body_bytes;
-    slime_http_header_span_v1_t local_spans[64];
-    slime_http_header_span_v1_t *spans = hdr_cap <= 64u
-        ? local_spans
-        : (slime_http_header_span_v1_t *)calloc(hdr_cap ? hdr_cap : 1u, sizeof(*spans));
-    uint8_t *body_buf = (uint8_t *)malloc(body_cap ? body_cap : 1u);
-    if (!spans || !body_buf) {
-        if (spans != local_spans) free(spans);
-        free(body_buf);
+    http_scratch_t sc;
+    if (!http_scratch_init(&sc, raw_len, max_headers, max_header_bytes, max_body_bytes)) {
         return SLIME_HTTP_V1_ERR_LIMIT;
     }
     uint16_t status = 0u;
     uint32_t flags = 0u;
-    size_t consumed = 0u;
-    size_t hcount = 0u;
-    size_t body_len = 0u;
+    size_t consumed = 0u, hcount = 0u, body_len = 0u;
     int32_t rc = eof
         ? slime_http_v1_parse_response_eof(
-            &cfg, raw, (size_t)raw_len, &status, &flags, &consumed,
-            spans, hdr_cap, &hcount, body_buf, body_cap, &body_len)
+            &sc.cfg, raw, (size_t)raw_len, &status, &flags, &consumed,
+            sc.spans, sc.hdr_cap, &hcount, sc.body_buf, sc.body_cap, &body_len)
         : slime_http_v1_parse_response(
-            &cfg, raw, (size_t)raw_len, &status, &flags, &consumed,
-            spans, hdr_cap, &hcount, body_buf, body_cap, &body_len);
-    if (rc != SLIME_HTTP_V1_OK) {
-        if (spans != local_spans) free(spans);
-        free(body_buf);
-        return rc;
+            &sc.cfg, raw, (size_t)raw_len, &status, &flags, &consumed,
+            sc.spans, sc.hdr_cap, &hcount, sc.body_buf, sc.body_cap, &body_len);
+    if (rc == SLIME_HTTP_V1_OK) {
+        rc = http_store_req(
+            raw, (size_t)raw_len, NULL, 0u, NULL, 0u,
+            status, flags, consumed, sc.spans, hcount,
+            sc.body_buf, body_len, out_h);
     }
-    http_req_t *req = (http_req_t *)calloc(1, sizeof(*req));
-    if (!req) {
-        if (spans != local_spans) free(spans);
-        free(body_buf);
-        return SLIME_HTTP_V1_ERR_LIMIT;
-    }
-    uint64_t copy_ops = 0u, copy_bytes = 0u;
-    req->method = dup_bytes((const uint8_t *)"", 0u, &copy_ops, &copy_bytes);
-    req->path = dup_bytes((const uint8_t *)"", 0u, &copy_ops, &copy_bytes);
-    req->status = status;
-    req->flags = flags;
-    req->consumed = (uint64_t)consumed;
-    req->body_offset = (uint64_t)find_header_end(raw, (size_t)raw_len);
-    if (body_len > 0u) {
-        if (body_cap > body_len + 256u) {
-            uint8_t *shrunk = (uint8_t *)realloc(body_buf, body_len);
-            if (shrunk) body_buf = shrunk;
-        }
-        req->body = body_buf;
-        body_buf = NULL;
-    } else {
-        free(body_buf);
-    }
-    req->body_len = body_len;
-    if (hcount > 0u) {
-        req->headers = (http_hdr_t *)calloc(hcount, sizeof(http_hdr_t));
-        req->header_count = hcount;
-        if (!req->headers) {
-            if (spans != local_spans) free(spans);
-            free_req(req);
-            return SLIME_HTTP_V1_ERR_LIMIT;
-        }
-        for (size_t i = 0; i < hcount; i++) {
-            req->headers[i].name = (char *)dup_bytes(raw + spans[i].name.offset, spans[i].name.len, &copy_ops, &copy_bytes);
-            req->headers[i].name_len = spans[i].name.len;
-            req->headers[i].val = (char *)dup_bytes(raw + spans[i].value.offset, spans[i].value.len, &copy_ops, &copy_bytes);
-            req->headers[i].val_len = spans[i].value.len;
-            if (!req->headers[i].name || !req->headers[i].val) {
-                if (spans != local_spans) free(spans);
-                free_req(req);
-                return SLIME_HTTP_V1_ERR_LIMIT;
-            }
-        }
-    }
-    if (spans != local_spans) free(spans);
-    if (!req->method || !req->path || !alloc_http_slot(req, out_h)) {
-        free_req(req);
-        return SLIME_HTTP_V1_ERR_LIMIT;
-    }
-    return SLIME_HTTP_V1_OK;
+    http_scratch_free(&sc);
+    return rc;
 }
 
 int32_t slime_cap_http_parse_response(
@@ -412,111 +299,101 @@ int32_t slime_cap_http_parse_response_eof(
 }
 
 uint32_t slime_cap_http_httpreq_status(uint64_t h) {
-    pthread_mutex_lock(&s_http_mu);
-    http_slot_t *s = lookup_http_locked(h);
-    uint32_t st = s ? (uint32_t)s->req->status : 0u;
-    pthread_mutex_unlock(&s_http_mu);
+    pthread_mutex_lock(&s_http_tab.mu);
+    http_req_t *r = lookup_http_locked(h);
+    uint32_t st = r ? (uint32_t)r->status : 0u;
+    pthread_mutex_unlock(&s_http_tab.mu);
     return st;
 }
 
 void slime_cap_http_httpreq_method(uint64_t h, const uint8_t **out_ptr, uint64_t *out_len) {
-    pthread_mutex_lock(&s_http_mu);
-    http_slot_t *s = lookup_http_locked(h);
-    if (out_ptr) *out_ptr = s ? s->req->method : NULL;
-    if (out_len) *out_len = s ? (uint64_t)s->req->method_len : 0u;
-    pthread_mutex_unlock(&s_http_mu);
+    pthread_mutex_lock(&s_http_tab.mu);
+    http_req_t *r = lookup_http_locked(h);
+    if (out_ptr) *out_ptr = r ? r->method : NULL;
+    if (out_len) *out_len = r ? (uint64_t)r->method_len : 0u;
+    pthread_mutex_unlock(&s_http_tab.mu);
 }
 
 void slime_cap_http_httpreq_path(uint64_t h, const uint8_t **out_ptr, uint64_t *out_len) {
-    pthread_mutex_lock(&s_http_mu);
-    http_slot_t *s = lookup_http_locked(h);
-    if (out_ptr) *out_ptr = s ? s->req->path : NULL;
-    if (out_len) *out_len = s ? (uint64_t)s->req->path_len : 0u;
-    pthread_mutex_unlock(&s_http_mu);
+    pthread_mutex_lock(&s_http_tab.mu);
+    http_req_t *r = lookup_http_locked(h);
+    if (out_ptr) *out_ptr = r ? r->path : NULL;
+    if (out_len) *out_len = r ? (uint64_t)r->path_len : 0u;
+    pthread_mutex_unlock(&s_http_tab.mu);
 }
 
 uint32_t slime_cap_http_httpreq_header(
     uint64_t h, const uint8_t *name, uint64_t name_len, const uint8_t **out_ptr, uint64_t *out_len) {
-    pthread_mutex_lock(&s_http_mu);
-    http_slot_t *s = lookup_http_locked(h);
-    if (s && name) {
-        for (size_t i = 0; i < s->req->header_count; i++) {
-            if (ascii_eq_ci(s->req->headers[i].name, s->req->headers[i].name_len, name, (size_t)name_len)) {
-                if (out_ptr) *out_ptr = (const uint8_t *)s->req->headers[i].val;
-                if (out_len) *out_len = (uint64_t)s->req->headers[i].val_len;
-                pthread_mutex_unlock(&s_http_mu);
+    pthread_mutex_lock(&s_http_tab.mu);
+    http_req_t *r = lookup_http_locked(h);
+    if (r && name) {
+        for (size_t i = 0; i < r->header_count; i++) {
+            if (ascii_eq_ci(r->headers[i].name, r->headers[i].name_len, name, (size_t)name_len)) {
+                if (out_ptr) *out_ptr = (const uint8_t *)r->headers[i].val;
+                if (out_len) *out_len = (uint64_t)r->headers[i].val_len;
+                pthread_mutex_unlock(&s_http_tab.mu);
                 return 0u;
             }
         }
     }
     if (out_ptr) *out_ptr = NULL;
     if (out_len) *out_len = 0u;
-    pthread_mutex_unlock(&s_http_mu);
+    pthread_mutex_unlock(&s_http_tab.mu);
     return 1u;
 }
 
 void slime_cap_http_httpreq_body(uint64_t h, const uint8_t **out_ptr, uint64_t *out_len) {
-    pthread_mutex_lock(&s_http_mu);
-    http_slot_t *s = lookup_http_locked(h);
-    if (out_ptr) *out_ptr = s ? s->req->body : NULL;
-    if (out_len) *out_len = s ? (uint64_t)s->req->body_len : 0u;
-    pthread_mutex_unlock(&s_http_mu);
+    pthread_mutex_lock(&s_http_tab.mu);
+    http_req_t *r = lookup_http_locked(h);
+    if (out_ptr) *out_ptr = r ? r->body : NULL;
+    if (out_len) *out_len = r ? (uint64_t)r->body_len : 0u;
+    pthread_mutex_unlock(&s_http_tab.mu);
 }
 
 uint64_t slime_cap_http_httpreq_content_length(uint64_t h) {
-    pthread_mutex_lock(&s_http_mu);
-    http_slot_t *s = lookup_http_locked(h);
-    uint64_t n = s ? (uint64_t)s->req->body_len : 0u;
-    pthread_mutex_unlock(&s_http_mu);
+    pthread_mutex_lock(&s_http_tab.mu);
+    http_req_t *r = lookup_http_locked(h);
+    uint64_t n = r ? (uint64_t)r->body_len : 0u;
+    pthread_mutex_unlock(&s_http_tab.mu);
     return n;
 }
 
 uint8_t slime_cap_http_httpreq_keep_alive(uint64_t h) {
-    pthread_mutex_lock(&s_http_mu);
-    http_slot_t *s = lookup_http_locked(h);
-    uint8_t v = (s && (s->req->flags & SLIME_HTTP_FLAG_KEEP_ALIVE)) ? 1u : 0u;
-    pthread_mutex_unlock(&s_http_mu);
+    pthread_mutex_lock(&s_http_tab.mu);
+    http_req_t *r = lookup_http_locked(h);
+    uint8_t v = (r && (r->flags & SLIME_HTTP_FLAG_KEEP_ALIVE)) ? 1u : 0u;
+    pthread_mutex_unlock(&s_http_tab.mu);
     return v;
 }
 
 uint8_t slime_cap_http_httpreq_chunked(uint64_t h) {
-    pthread_mutex_lock(&s_http_mu);
-    http_slot_t *s = lookup_http_locked(h);
-    uint8_t v = (s && (s->req->flags & SLIME_HTTP_FLAG_CHUNKED)) ? 1u : 0u;
-    pthread_mutex_unlock(&s_http_mu);
+    pthread_mutex_lock(&s_http_tab.mu);
+    http_req_t *r = lookup_http_locked(h);
+    uint8_t v = (r && (r->flags & SLIME_HTTP_FLAG_CHUNKED)) ? 1u : 0u;
+    pthread_mutex_unlock(&s_http_tab.mu);
     return v;
 }
 
 uint64_t slime_cap_http_httpreq_consumed(uint64_t h) {
-    pthread_mutex_lock(&s_http_mu);
-    http_slot_t *s = lookup_http_locked(h);
-    uint64_t n = s ? s->req->consumed : 0u;
-    pthread_mutex_unlock(&s_http_mu);
+    pthread_mutex_lock(&s_http_tab.mu);
+    http_req_t *r = lookup_http_locked(h);
+    uint64_t n = r ? r->consumed : 0u;
+    pthread_mutex_unlock(&s_http_tab.mu);
     return n;
 }
 
 uint64_t slime_cap_http_httpreq_body_offset(uint64_t h) {
-    pthread_mutex_lock(&s_http_mu);
-    http_slot_t *s = lookup_http_locked(h);
-    uint64_t n = s ? s->req->body_offset : 0u;
-    pthread_mutex_unlock(&s_http_mu);
+    pthread_mutex_lock(&s_http_tab.mu);
+    http_req_t *r = lookup_http_locked(h);
+    uint64_t n = r ? r->body_offset : 0u;
+    pthread_mutex_unlock(&s_http_tab.mu);
     return n;
 }
 
 int32_t slime_cap_http_httpreq_free(uint64_t h) {
-    pthread_mutex_lock(&s_http_mu);
-    http_slot_t *s = lookup_http_locked(h);
-    if (!s) {
-        pthread_mutex_unlock(&s_http_mu);
-        return SLIME_HTTP_V1_ERR_STALE_HANDLE;
-    }
-    http_req_t *r = s->req;
-    s->req = NULL;
-    s->used = 0;
-    if (s->gen == UINT32_MAX) s->exhausted = 1;
-    else s->gen++;
-    pthread_mutex_unlock(&s_http_mu);
-    free_req(r);
+    http_req_t *r = (http_req_t *)slime_htab_take(&s_http_tab, h);
+    if (!r) return SLIME_HTTP_V1_ERR_STALE_HANDLE;
+    free(r);
     return SLIME_HTTP_V1_OK;
 }
 
@@ -585,14 +462,10 @@ int32_t slime_cap_http_encode_response(
         hcount += added;
     }
     size_t cap = 256u;
-    if (reason_len > SIZE_MAX - cap) return SLIME_HTTP_V1_ERR_LIMIT;
-    cap += (size_t)reason_len;
-    if (ct_len > SIZE_MAX - cap) return SLIME_HTTP_V1_ERR_LIMIT;
-    cap += (size_t)ct_len;
-    if (eh_len > SIZE_MAX - cap) return SLIME_HTTP_V1_ERR_LIMIT;
-    cap += (size_t)eh_len;
-    if (body_len > SIZE_MAX - cap) return SLIME_HTTP_V1_ERR_LIMIT;
-    cap += (size_t)body_len;
+    if (!add_sz(&cap, (size_t)reason_len) || !add_sz(&cap, (size_t)ct_len) ||
+        !add_sz(&cap, (size_t)eh_len) || !add_sz(&cap, (size_t)body_len)) {
+        return SLIME_HTTP_V1_ERR_LIMIT;
+    }
     if (status < 100u || status > 599u) return SLIME_HTTP_V1_ERR_MALFORMED;
     uint32_t flags = keep_alive ? SLIME_HTTP_FLAG_KEEP_ALIVE : 0u;
     for (int attempt = 0; attempt < 4; attempt++) {

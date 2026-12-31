@@ -575,6 +575,10 @@ pub fn compile_native_with_link_mode(
     }
     if uses_cap_http || uses_cap_ws {
         stage_c("slime_http_v1.h", &gunzip_bytes(blobs::SLIME_HTTP_V1_H_GZ))?;
+        stage_c(
+            "slime_handle_table.h",
+            &gunzip_bytes(blobs::SLIME_HANDLE_TABLE_H_GZ),
+        )?;
         if uses_cap_http {
             stage_c("slime_cap_http.c", &gunzip_bytes(blobs::SLIME_CAP_HTTP_C_GZ))?;
         }
