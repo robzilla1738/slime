@@ -1,0 +1,13 @@
+[package]
+name = "slime-port"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Blood, C, Go, and TypeScript readers targeting Slime, sharing Z01 checking and verification."
+
+[dependencies]
+slime-migrate = { path = "../slime-migrate" }
+
+[lints]
+workspace = true

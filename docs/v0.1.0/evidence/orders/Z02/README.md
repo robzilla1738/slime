@@ -1,0 +1,82 @@
+# Z02 · Move over from Blood, C, Go and TypeScript — Evidence
+
+- **Agent:** `helium-z02`
+- **Branch:** `v0.1.0/work/Z02-move-over-from-blood-c-go-and-typescript`
+- **Base commit (`origin/v0.1.0/integration`):** `706a95cc2dcc63e234681e77aa4a4ed1f7420807`
+- **Scope:** `crates/slime-port/` (standalone library + CLI `slime-port`), `Cargo.toml` (+1 workspace member line), `Cargo.lock` (+7 lines referencing existing `slime-migrate` — zero new third-party dependencies), and `docs/v0.1.0/evidence/orders/Z02/{README.md,open20_manifest.json,open20_blood_summary.json,open20_c_summary.json,open20_go_summary.json,open20_ts_summary.json}`. Zero edits to any compiler crate, runtime, stdlib, `slime-cli`, or `slime-migrate`.
+- **Scorecard rows:** `A01`, `A21`, `A42`.
+- **No `SLIME_PERF_OVERRIDE` used.** Zero compiler/app binary impact (`0.000%` delta by construction).
+
+## Host and Toolchains
+
+- **macOS ARM64 (`arm64-apple-darwin`):** macOS `27.3.1`, Apple M5 Max (18 cores, 128 GiB RAM)
+- **Compilers & runtimes:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, Homebrew `clang 23.1.8`, `go version go1.27.5 darwin/arm64`, `node v26.15.1`, `Python 3.15.3`, [Blood v0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) (`ebe937efe9b4639d2767c8978a81a69ca41f9a3b7ffab14624a953df24d551c4`)
+- **Measured binaries:**
+  - `slime` (debug build in isolated target dir): SHA-256 `9252608a085f6e723cf68df7c3542175366d2a16e71aa50f1d0981677cbe9fda`
+  - `slime-port` (debug build): `3,799,840 B`, SHA-256 `e04ae7bd95c9aad45e4868f903dec6f0408357737a4c17ffc1243f4037b63450`
+
+## Deliverable (`crates/slime-port/`)
+
+Shares Z01's checking, verification, obligation, keyword, and JSON layers directly via `slime-migrate = { path = "../slime-migrate" }` (`check_with_slime`, `compare_executables`, `ParityReport`, `SlimeCheckOutcome`, `SafetyObligation`, `MigrateDiag`, `escape_ident`, `sanitize_pkg_name`, `json::*`).
+
+| Module | Real Parser & Lowering Coverage |
+| --- | --- |
+| `src/common.rs`, `src/lib.rs`, `src/main.rs` | `SourceLang`, `PortEmitter` (comment preservation, `fn_stack` diagnostic attribution, `@slime-obligation` emission, `{`/`}` brace escaping for Slime string literals), `slime.toml` manifest generation, `package.blood` manifest exclusion, `slime-port {file,pkg,batch,verify}` CLI |
+| `src/blood/{lex,ast,parse,emit}.rs` | Full lexer (nested `/* */`, doc comments, chars, suffixes), recursive-descent + Pratt parser (`namespace`, attrs, `struct`/`enum`/`impl`/`fn`/`test`/`property`, `needs`/`fails`, `try`/`catch`/`fail`/`is`/`defer`/`move`, dotted `Type.method` fns, tuple `for` patterns, or-patterns), emitter mapping `needs` -> `uses { ... }`, `fails` -> `Result<T, E>`, `fail` -> `return Err`, `@overflow(wrap)` -> `.wrapping_*`, `@derive(std.SoA)` -> typed `*SoA` structs + zero-copy `view_of`/`view_of_mut` aliasing, `let` -> `let mut` pre-scan, `checked_*` -> `Option` matching, `f32.to_i32()` -> `.trunc_i32()`, `usize` indexing/ranges, honest `M_BLOOD_*` diagnostics (`handler`, `extern`, `unsafe`, `comptime`, `property`, `std.perf.heap_allocs`) |
+| `src/c/{lex,ast,parse,emit}.rs` | Full C11 lexer (`#define` object/function macro capture, continuations, hex/oct/bin/float suffixes, comments), parser (`typedef`, `struct`/`union`/`enum`, export-macro wrappers like `CJSON_PUBLIC(...)`, typedef names in decl position, `switch`/`for`/`do-while`/`while`/`goto`/`asm`, casts, ternary, compound ops), emitter mapping fixed-width ints (`u` -> `u32`, `ul`/`ull` -> `u64`), unsigned wrapping arithmetic, pass-by-value scalar param shadowing (`let mut x = x`), `for`-loop `continue` step injection, `test_*` + `assert`, honest `M_C_*` diagnostics (`union`, `goto`, `malloc`/`free`/`memcpy`, raw pointers, `->`, `&`, `sizeof`, `asm`, variadics, mutable globals, fallthrough) |
+| `src/go/{lex,ast,parse,emit}.rs` | Full Go lexer (raw `` `...` `` strings, runes, **automatic semicolon insertion**), parser (`package`, `import`, `const` + `iota`, `var`, `type`, generics `[T any]`, methods with receivers, `if init;`, `for`/`for range`, `switch`/type switch, `defer`, `go`, `select`, composite literals incl. nested anonymous struct elements, closures), emitter mapping wrapping integers, `(T, error)` -> `Result<T, str>`, `defer`, `TestXxx(t *testing.T)` -> `test`, `t.Fatal`/`Error` -> `assert false`, pass-by-value scalar shadowing, honest `M_GO_*` diagnostics (`chan`, `go`, `select`, `interface`, type switch/assert, closures, variadics, `unsafe`, `goto`) |
+| `src/ts/{lex,ast,parse,emit}.rs` | Full TypeScript lexer (template literals, regex disambiguation, BigInt, `?.`, `??`, `===`, `!==`, `>>>`, `**`), parser (`import`/`export`, `interface`, `type` aliases incl. object types & discriminated unions, `enum`, `class`, `function`, arrow fns, generic calls, `in`/`instanceof`, object method shorthand, `try`/`catch`/`throw`, `for..of`/`for..in`, `switch`), emitter mapping types, discriminated unions -> `enum`, `test`/`it` + `assert.strictEqual`/`expect().toBe` -> Slime `test`, `Math.*`, honest `M_TS_*` diagnostics (`any`/`unknown`, `async`/`await`, `try`/`catch`, `throw`, regex, `for..in`, `typeof`, optional chaining) |
+
+## Before vs After — Three Matched Blood Programs in Repo (+ W6, W10, W1)
+
+Baseline from [`docs/v0.1.0/evidence/orders/P06/README.md`](../P06/README.md): **0 / 60** functions translated unchanged across W2/W3/W4, with zero C, Go, or TypeScript readers in the workspace.
+
+| Program | Functions (clean / total) | `slime check` | Slime `--lib --target c --release` `.o` | Parity vs Blood v0.0.22 |
+| --- | ---: | :---: | ---: | --- |
+| `w2_stable_filter` | **27 / 27 (100.00%)** | PASS (0 errors) | `41,504 B` | **315 / 315 exact** (AoS, Scalar SoA, Handle SoA) |
+| `w3_particles` | **21 / 21 (100.00%)** | PASS (0 errors) | `33,432 B` | **5,165 / 5,165 exact** (incl. **5,120 IEEE-754 `f32` words**) |
+| `w4_order_policy` | **12 / 12 (100.00%)** | PASS (0 errors) | `7,760 B` | **10 / 10 exact** (CRLF, `i64::MIN`/`MAX`, `u64::MAX+1`, overflow) |
+| **Matched trio total** | **60 / 60 (100.00%)** | **3 / 3 PASS** | `82,696 B` | **5,490 / 5,490 exact (0 hand edits)** |
+| `w6_graph_pq` *(extra)* | **7 / 7 (100.00%)** | PASS (0 errors) | `10,344 B` | **2 / 2 exact** (incl. checked `i64` overflow) |
+| `w10_dsp` *(extra)* | **6 / 7 (85.71%)** (`M_BLOOD_PERF_HOOK`) | PASS (0 errors) | `4,080 B` | **2 / 2 exact** (`1677797323`, `-1166039341`) |
+| `w1_stream_log` *(extra)* | `parse_err=0`, `8/8` M-clean, `4` `Result` conversions (`needs -> uses { Env, Fs, Stdio }`, `fails -> Result<(), IoError>`) | FAIL (`86` errors, external `std.json`/`std.sys`) | n/a | unverified (depends on Blood stdlib I/O/JSON APIs) |
+
+## Cross-Language Tests & Failing Controls (`cargo test --locked --offline -p slime-port`)
+
+**8 / 8 tests pass** (`z02_blood_parity` 1/1, `z02_c_go_ts_parity` 3/3, `z02_failing_controls` 4/4):
+- **Failing controls:** malformed syntax rejected with language tag & line number for all 4 languages; `parse_err=1, prod_fns_total=0` reports `clean_prod_pct() == 0.0`; Blood (`extern`, `handler`), C (`union`, `malloc`, `goto`, raw pointer), Go (`chan`, `go`, `select`, `unsafe`), and TypeScript (`async`, `any`, `try`/`catch`, regex, `throw`) all flagged honestly with `0` falsely clean functions.
+- **Passing controls:** Blood `needs { std.sys.Fs, std.sys.Clock } fails { IoErr }` -> `-> Result<i32, IoErr> uses { Fs, Clock }`; C `xorshift32` + `sum_skip_mult3` (wrapping `u32`, `#define`, `for`/`continue`) matches `clang -O2` (`270369`, `295378962`) AND passes `slime test` unedited; Go (`iota`, `(int64, error) -> Result<i64, str>`, `foldOdd` wrapping `uint32` + `continue`) matches `go test` (`487713492`) AND passes `slime test` unedited; TypeScript (discriminated union `Shape` -> `enum Shape`, `clamp`, `sumRange`, `test` + `assert.strictEqual`) matches `node --test` AND passes `slime test` unedited.
+
+## 80 Open Permissive Packages (`20` per language)
+
+Every package was filtered strictly via GitHub API SPDX license check (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Unlicense`). Full repo URLs, commit SHAs, licenses, and per-package metrics (zero local paths): [`open20_manifest.json`](open20_manifest.json), [`open20_blood_summary.json`](open20_blood_summary.json), [`open20_c_summary.json`](open20_c_summary.json), [`open20_go_summary.json`](open20_go_summary.json), [`open20_ts_summary.json`](open20_ts_summary.json).
+
+| Language | Packages | Files (parsed / total) | Parse err | Prod fns clean / total *(among parsed files)* | Test fns clean / total | Top honest `M_*` drivers |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **Blood** (`anomalyco/blood/pkg/*`) | 20 | `23 / 247` (`9.3%`) | `224` | `267 / 267` (`100.00%` of parsed) | `24 / 24` | `M_BLOOD_UNSUPPORTED` (21) |
+| **C** | 20 | `116 / 147` (`78.9%`) | `31` | `186 / 725` (`25.66%`) | `205 / 282` | `M_C_ARROW` (1,472), `M_C_RAW_PTR` (637), `M_C_ADDR_OF` (586), `M_C_SIZEOF` (273), `M_C_PRINTF` (192), `M_C_ALLOC` (148), `M_C_MUT_GLOBAL` (104), `M_C_GOTO` (68) |
+| **Go** | 20 | `224 / 259` (`86.5%`) | `35` | `971 / 1,559` (`62.28%`) | `458 / 762` | `M_GO_CLOSURE` (697), `M_GO_VAR_GLOBAL` (243), `M_GO_TYPE_ASSERT` (238), `M_GO_DEREF` (170), `M_GO_VARIADIC` (162), `M_GO_INTERFACE` (86), `M_GO_TYPE_SWITCH` (37), `M_GO_UNSAFE` (35) |
+| **TypeScript** | 20 | `1,088 / 3,582` (`30.4%`) | `2,494` | `231 / 318` (`72.64%`) | `191 / 218` | `M_TS_DYNAMIC` (249), `M_TS_ANY` (138), `M_TS_ASYNC` (73), `M_TS_REGEX` (60), `M_TS_TRY_CATCH` (20), `M_TS_OPTIONAL_CHAIN` (19), `M_TS_THROW` (17) |
+
+## Reproduce
+
+```sh
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+cargo build --locked --offline -p slime-cli --bin slime -p slime-port
+SLIME_BIN=target/debug/slime cargo test --locked --offline -p slime-port --no-fail-fast
+target/debug/slime-port pkg blood bench/v03/blood/w2_stable_filter -o target/z02-w2 --check-with target/debug/slime
+target/debug/slime-port pkg blood bench/v03/blood/w3_particles -o target/z02-w3 --check-with target/debug/slime
+target/debug/slime-port pkg blood bench/v03/blood/w4_order_policy -o target/z02-w4 --check-with target/debug/slime
+python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+```
+
+Note on Blood v0.0.22 oracle reproduction: use the exact SHA-256-verified archive recipe in [`docs/v0.1.0/evidence/orders/P06/README.md`](../P06/README.md#reproduce) to link `blood_w*` staticlibs against `slime build --lib --target c --release` outputs (`check_w2` -> `315/315`, `check_w3` -> `5165/5165`, `check_w4` -> `10/10`, `check_w6` -> `2/2`, `check_w10` -> `2/2`).
+
+## Honest Missed Targets / Remaining Risks (for owner decision via `--missed`)
+
+Consistent with `AGENTS.md`'s no-nerfs rule and Z01's honest reporting, Z02 preserves the full 85% open-package target bar intact and records these misses explicitly:
+
+1. **85% unedited function translation across 20 open packages per language:** **met on the repo's matched Blood trio (`60/60 = 100.00%`)**, **missed on the 80 external open packages** — Blood parsed `23/247` files (`267/267` clean among parsed files; `224` files from `anomalyco/blood` HEAD `b3b3ac58` hit newer Blood v0.0.27 syntax), C parsed `116/147` (`186/725 = 25.66%` clean), Go parsed `224/259` (`971/1,559 = 62.28%` clean), and TypeScript parsed `1,088/3,582` (`231/318 = 72.64%` clean).
+2. **Whole-package `slime check` and execution of every translated test in the 80 open packages:** NOT achieved (each language's real packages depend on external stdlibs/runtimes, C pointer/heap semantics, Go goroutines/interfaces/reflection, and TS dynamic objects/async/regex). End-to-end compile-and-run parity IS proved on the repo's Blood benchmarks (`W2`, `W3`, `W4`, `W6`, `W10`) and focused C/Go/TS parity tests (`clang`, `go test`, `node --test`).
+3. **Minor `slime-migrate` reporting quirk (untouched, outside Z02 scope):** `slime_migrate::verify::count_json_diagnostics` reports `diag_count=1` on `{"ok":true,"package":"...","packages":1}` (which lacks a `"severity"` field); `check_ok=true` reflects the true exit status.
+4. **Linux x86-64 / Windows / Linux ARM64 runs:** not yet executed for `slime-port`.
