@@ -30,6 +30,7 @@ members = [
     "crates/slime-migrate",
     "crates/slime-live",
     "crates/slime-bind-registers",
+    "crates/slime-forks",
     "tools/test-allocator",
 ]
 
