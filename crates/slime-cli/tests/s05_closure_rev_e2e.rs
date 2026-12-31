@@ -649,9 +649,9 @@ import os, socket, ssl, subprocess, sys, tempfile, threading, time
 
 bin_path = sys.argv[1]
 
-def run_bin(args, grant):
+def run_bin(args, grant, stdin=None):
     env = dict(os.environ, SLIME_GRANT_NET=grant)
-    p = subprocess.run([bin_path] + args, env=env, capture_output=True, text=True, timeout=15)
+    p = subprocess.run([bin_path] + args, env=env, stdin=stdin, capture_output=True, text=True, timeout=15)
     return p.returncode, p.stdout.strip(), p.stderr.strip()
 
 def read_req(conn, timeout=2.0):
@@ -739,6 +739,16 @@ def srv_once(handler):
     t.start()
     return ls, port, stats
 
+def run_delayed(mode, handler, *args):
+    # sendall and the client run on different schedulers. A timer on one
+    # cannot establish the completion of a write on the other.
+    ls, port, stats = srv_once(handler)
+    reader, writer = os.pipe()
+    with ls, os.fdopen(reader, "rb") as ready, os.fdopen(writer, "wb", buffering=0) as sent:
+        stats["sent"] = sent
+        rc, out, err = run_bin([mode, str(port), *args], f"connect:127.0.0.1:{port}", stdin=ready)
+        return rc, out, err, stats["accepts"]
+
 results = {}
 
 # 1. Non-idempotent POST must NOT retry when server closes after receiving POST bytes on reused socket.
@@ -825,18 +835,17 @@ with tempfile.TemporaryDirectory() as td:
                 if rl is None: return
                 if stats["accepts"] == 1:
                     sc.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ngood")
+                    sc.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     time.sleep(0.02)
                     sc.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil")
+                    stats["sent"].write(b"sent\n")
                     time.sleep(0.5)
                 else:
                     sc.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfresh")
                     time.sleep(0.2)
         except OSError:
             pass
-    ls, p, st = srv_once(h_smuggle_tls)
-    rc, out, err = run_bin(["smuggle_delayed_tls", str(p), cert], f"connect:127.0.0.1:{p}")
-    ls.close()
-    results["smuggle_delayed_tls"] = (rc, out, err, st["accepts"])
+    results["smuggle_delayed_tls"] = run_delayed("smuggle_delayed_tls", h_smuggle_tls, cert)
 
 # 6. Delayed smuggled response over plain TCP!
 def h_smuggle_tcp(c, stats):
@@ -845,16 +854,15 @@ def h_smuggle_tcp(c, stats):
         if rl is None: return
         if stats["accepts"] == 1:
             c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ngood")
+            c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             time.sleep(0.02)
             c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil")
+            stats["sent"].write(b"sent\n")
             time.sleep(0.5)
         else:
             c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfresh")
             time.sleep(0.2)
-ls, p, st = srv_once(h_smuggle_tcp)
-rc, out, err = run_bin(["smuggle_delayed_tcp", str(p)], f"connect:127.0.0.1:{p}")
-ls.close()
-results["smuggle_delayed_tcp"] = (rc, out, err, st["accepts"])
+results["smuggle_delayed_tcp"] = run_delayed("smuggle_delayed_tcp", h_smuggle_tcp)
 
 # 7. Immediate trailing bytes on chunked & HEAD responses must NOT pool.
 def h_imm(c, stats):
