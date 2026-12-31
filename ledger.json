@@ -660,6 +660,18 @@
   }
  },
  "active": {
+  "F03": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/F03-execute-one-source-everywhere",
+   "since": "2026-12-31T21:37:21Z",
+   "until": "2027-01-01T09:37:21Z",
+   "writes": [
+    "apps/dispatch/compute",
+    "apps/dispatch/web",
+    "bench/v010/f03",
+    "docs/v0.1.0/evidence/orders/F03"
+   ]
+  },
   "Q03": {
    "agent": "helium-y10",
    "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
