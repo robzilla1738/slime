@@ -103,23 +103,41 @@ pub fn relower_module(
     {
         return Err(RelowerFallback);
     }
+    let suffix_new_start = module.items.get(new_end).map_or(module.span.end, |i| i.span.start);
     if edit.old_items.is_empty() && edit.new_item_count == 0 {
-        if edit.byte_delta != 0 {
+        // The parser proved that only trivia changed. Node IDs stay fixed,
+        // but every span after the old gap must follow the new byte offsets.
+        if !crate::shift_hir_spans_from(
+            &mut hir,
+            module.span.file,
+            edit.old_range.end,
+            edit.byte_delta,
+        ) {
             return Err(RelowerFallback);
         }
+        let unchanged_ranges = hir
+            .items
+            .iter()
+            .filter_map(|item| match *item {
+                HirItem::Fn(id) => Some((id, &hir.fns.get(&id)?.node_ids)),
+                HirItem::Test(idx) => Some((hir.tests[idx].def_id, &hir.tests[idx].node_ids)),
+                _ => None,
+            })
+            .map(|(id, range)| (id, range.clone(), range.clone()))
+            .collect();
         return Ok((
             hir,
             RelowerSummary {
                 same_bindings: true,
                 changed_defs: Vec::new(),
-                unchanged_ranges: Vec::new(),
+                unchanged_ranges,
                 replaced_ranges: Vec::new(),
                 def_remap: None,
-                byte_delta: 0,
+                byte_delta: edit.byte_delta,
                 hir_delta: 0,
                 local_delta: 0,
-                suffix_first_item: 0,
-                suffix_new_start: 0,
+                suffix_first_item: hir_first,
+                suffix_new_start,
             },
         ));
     }
@@ -839,11 +857,6 @@ pub fn relower_module(
             _ => {}
         }
     }
-    let suffix_new_start = if new_end < module.items.len() {
-        module.items[new_end].span.start
-    } else {
-        module.span.end
-    };
     hir.items.splice(hir_first..hir_old_end, new_hir_items);
 
     Ok((
