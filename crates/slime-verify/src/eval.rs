@@ -2175,7 +2175,29 @@ pub fn render_slime_test(
 
     let mut pre_old = String::new();
     let mut post_checks = String::new();
+    let mut param_snapshots: BTreeMap<String, ParamSnapshot> = BTreeMap::new();
     if kind == FailureKind::PostconditionViolated && !f.contract.ensures.is_empty() {
+        for (p, (_, v)) in f.params.iter().zip(witness) {
+            if p.is_vec {
+                let elem_ty = match &p.ty {
+                    Ty::Slice(elem) => elem.slime_name(),
+                    other => other.slime_name(),
+                };
+                let items = match v {
+                    Value::Slice(xs) => xs.iter().map(Value::to_slime_literal).collect(),
+                    _ => Vec::new(),
+                };
+                param_snapshots.insert(p.name.clone(), ParamSnapshot::Vec { elem_ty, items });
+            } else if matches!(p.ty, Ty::Slice(_)) {
+                param_snapshots.insert(
+                    p.name.clone(),
+                    ParamSnapshot::Slice {
+                        lit: v.to_slime_literal(),
+                    },
+                );
+            }
+        }
+        let mut old_param_vars: BTreeMap<String, String> = BTreeMap::new();
         let mut next_id = 0usize;
         let mut all_rendered = true;
         let mut rendered_pre = String::new();
@@ -2188,6 +2210,8 @@ pub fn render_slime_test(
                 .unwrap_or(&f.contract.ensures_binder);
             let mut ctx = ContractRenderCtx {
                 param_exprs: &param_exprs,
+                param_snapshots: &param_snapshots,
+                old_param_vars: &mut old_param_vars,
                 binder,
                 locals: Vec::new(),
                 pre_stmts: &mut rendered_pre,
@@ -2209,6 +2233,14 @@ pub fn render_slime_test(
         }
     }
 
+    if kind == FailureKind::PostconditionViolated
+        && !f.contract.ensures.is_empty()
+        && post_checks.is_empty()
+    {
+        out.push_str("// Postcondition violated on this witness; contract expression cannot be rendered as a runnable Slime assertion.\n");
+        return out;
+    }
+
     out.push_str(&format!(
         "test \"{short_name}_counterexample_{}\" {{\n{setup}{pre_old}",
         kind.as_str()
@@ -2228,12 +2260,7 @@ pub fn render_slime_test(
         out.push_str(&format!("    let _out = {}({args_joined})\n", f.name));
     }
     if kind == FailureKind::PostconditionViolated {
-        if !post_checks.is_empty() {
-            out.push_str(&post_checks);
-        } else {
-            out.push_str("    // Postcondition failed on this witness (contract expression not yet renderable as runnable Slime assertion).\n");
-            out.push_str("    assert(false, \"slime-verify: postcondition violated (contract expression not yet renderable as runnable Slime)\")\n");
-        }
+        out.push_str(&post_checks);
     }
     consume_result(prog, &mut out);
     out.push_str("}\n");
@@ -2252,8 +2279,115 @@ fn value_has_symbolic(v: &Value) -> bool {
     }
 }
 
+enum ParamSnapshot {
+    Slice { lit: String },
+    Vec { elem_ty: String, items: Vec<String> },
+}
+
+fn expr_uses_any_local(expr: &VExpr, locals: &[String]) -> bool {
+    if locals.is_empty() {
+        return false;
+    }
+    match &expr.kind {
+        VExprKind::Lit(_) | VExprKind::OptionNone | VExprKind::VecNew => false,
+        VExprKind::Var(name) => locals.iter().any(|l| l == name),
+        VExprKind::Old(inner)
+        | VExprKind::Unary { expr: inner, .. }
+        | VExprKind::Cast { expr: inner, .. }
+        | VExprKind::Field { base: inner, .. }
+        | VExprKind::Len(inner)
+        | VExprKind::IsEmpty(inner)
+        | VExprKind::Sum(inner)
+        | VExprKind::OptionSome(inner)
+        | VExprKind::ResultOk(inner)
+        | VExprKind::ResultErr(inner)
+        | VExprKind::IsSome(inner)
+        | VExprKind::IsNone(inner)
+        | VExprKind::IsOk(inner)
+        | VExprKind::IsErr(inner)
+        | VExprKind::Unwrap(inner)
+        | VExprKind::Sorted(inner) => expr_uses_any_local(inner, locals),
+        VExprKind::Binary { lhs, rhs, .. }
+        | VExprKind::Index { base: lhs, index: rhs }
+        | VExprKind::FieldSet { base: lhs, value: rhs, .. }
+        | VExprKind::VecPush { base: lhs, value: rhs } => {
+            expr_uses_any_local(lhs, locals) || expr_uses_any_local(rhs, locals)
+        }
+        VExprKind::IndexSet { base, index, value }
+        | VExprKind::If { cond: base, then_expr: index, else_expr: value }
+        | VExprKind::ProbeDist0 { slots: base, pos: index, target: value }
+        | VExprKind::AllDigits { bytes: base, start: index, end: value }
+        | VExprKind::DecFitsU64 { bytes: base, start: index, end: value } => {
+            expr_uses_any_local(base, locals)
+                || expr_uses_any_local(index, locals)
+                || expr_uses_any_local(value, locals)
+        }
+        VExprKind::DecEq { bytes, start, end, target }
+        | VExprKind::DecCmp { bytes, start, end, target, .. } => {
+            expr_uses_any_local(bytes, locals)
+                || expr_uses_any_local(start, locals)
+                || expr_uses_any_local(end, locals)
+                || expr_uses_any_local(target, locals)
+        }
+        VExprKind::StructLit { fields, .. } => {
+            fields.iter().any(|(_, e)| expr_uses_any_local(e, locals))
+        }
+        VExprKind::TupleLit(es)
+        | VExprKind::EnumLit { payload: es, .. }
+        | VExprKind::SliceLit(es)
+        | VExprKind::Call { args: es, .. } => es.iter().any(|e| expr_uses_any_local(e, locals)),
+        VExprKind::Forall { var, lo, hi, body } | VExprKind::Exists { var, lo, hi, body } => {
+            if expr_uses_any_local(lo, locals) || expr_uses_any_local(hi, locals) {
+                return true;
+            }
+            let inner: Vec<String> = locals.iter().filter(|l| *l != var).cloned().collect();
+            expr_uses_any_local(body, &inner)
+        }
+        VExprKind::Match { scrutinee, arms } => {
+            if expr_uses_any_local(scrutinee, locals) {
+                return true;
+            }
+            arms.iter().any(|arm| {
+                let mut bound = Vec::new();
+                collect_pattern_binds(&arm.pattern, &mut bound);
+                let inner: Vec<String> = locals
+                    .iter()
+                    .filter(|l| !bound.contains(l))
+                    .cloned()
+                    .collect();
+                arm.guard.as_ref().is_some_and(|g| expr_uses_any_local(g, &inner))
+                    || expr_uses_any_local(&arm.body, &inner)
+            })
+        }
+        VExprKind::Block { .. } => true,
+    }
+}
+
+fn collect_pattern_binds(pat: &crate::ir::VPattern, out: &mut Vec<String>) {
+    use crate::ir::VPattern;
+    match pat {
+        VPattern::Wildcard | VPattern::Lit(_) | VPattern::OptionNone => {}
+        VPattern::Bind(name) => out.push(name.clone()),
+        VPattern::OptionSome(p) | VPattern::ResultOk(p) | VPattern::ResultErr(p) => {
+            collect_pattern_binds(p, out);
+        }
+        VPattern::Enum { payload, .. } | VPattern::Tuple(payload) => {
+            for p in payload {
+                collect_pattern_binds(p, out);
+            }
+        }
+        VPattern::Struct { fields, .. } => {
+            for (_, p) in fields {
+                collect_pattern_binds(p, out);
+            }
+        }
+    }
+}
+
 struct ContractRenderCtx<'a> {
     param_exprs: &'a BTreeMap<String, String>,
+    param_snapshots: &'a BTreeMap<String, ParamSnapshot>,
+    old_param_vars: &'a mut BTreeMap<String, String>,
     binder: &'a str,
     locals: Vec<String>,
     pre_stmts: &'a mut String,
@@ -2269,11 +2403,40 @@ impl<'a> ContractRenderCtx<'a> {
         format!("{prefix}_{id}")
     }
 
+    fn snapshot_param(&mut self, name: &str) -> Option<String> {
+        if let Some(existing) = self.old_param_vars.get(name) {
+            return Some(existing.clone());
+        }
+        let snap_spec = self.param_snapshots.get(name)?;
+        let snap = self.fresh("__old");
+        match snap_spec {
+            ParamSnapshot::Slice { lit } => {
+                self.pre_stmts.push_str(&format!("    let {snap} = {lit}\n"));
+            }
+            ParamSnapshot::Vec { elem_ty, items } => {
+                self.pre_stmts
+                    .push_str(&format!("    let mut {snap}: Vec<{elem_ty}> = Vec.new()\n"));
+                for item in items {
+                    self.pre_stmts.push_str(&format!("    {snap}.push({item})\n"));
+                }
+            }
+        }
+        self.old_param_vars.insert(name.to_owned(), snap.clone());
+        Some(snap)
+    }
+
     fn hoist_old(&mut self, expr: &VExpr) -> Result<String, ()> {
+        if let VExprKind::Var(name) = &expr.kind {
+            if let Some(snap) = self.snapshot_param(name) {
+                return Ok(snap);
+            }
+        }
         let mut pre_body = String::new();
         let val_expr = {
             let mut sub = ContractRenderCtx {
                 param_exprs: self.param_exprs,
+                param_snapshots: self.param_snapshots,
+                old_param_vars: self.old_param_vars,
                 binder: self.binder,
                 locals: Vec::new(),
                 pre_stmts: self.pre_stmts,
@@ -2294,6 +2457,8 @@ impl<'a> ContractRenderCtx<'a> {
         let val = {
             let mut sub = ContractRenderCtx {
                 param_exprs: self.param_exprs,
+                param_snapshots: self.param_snapshots,
+                old_param_vars: self.old_param_vars,
                 binder: self.binder,
                 locals: self.locals.clone(),
                 pre_stmts: self.pre_stmts,
@@ -2314,6 +2479,14 @@ impl<'a> ContractRenderCtx<'a> {
                     Ok(name.clone())
                 } else if !in_old && name == self.binder {
                     Ok("_out".to_owned())
+                } else if in_old {
+                    if let Some(snap) = self.snapshot_param(name) {
+                        Ok(snap)
+                    } else if let Some(mapped) = self.param_exprs.get(name) {
+                        Ok(mapped.clone())
+                    } else {
+                        Err(())
+                    }
                 } else if let Some(mapped) = self.param_exprs.get(name) {
                     Ok(mapped.clone())
                 } else {
@@ -2321,14 +2494,17 @@ impl<'a> ContractRenderCtx<'a> {
                 }
             }
             VExprKind::Old(inner) => {
-                if in_old {
+                if in_old || expr_uses_any_local(inner, &self.locals) {
                     self.render_expr(inner, true)
                 } else {
                     self.hoist_old(inner)
                 }
             }
             VExprKind::Field { base, name } => {
-                if !in_old && matches!(base.kind, VExprKind::Old(_)) {
+                if !in_old
+                    && matches!(base.kind, VExprKind::Old(_))
+                    && !expr_uses_any_local(base, &self.locals)
+                {
                     let VExprKind::Old(inner) = &base.kind else { unreachable!() };
                     return self.hoist_old(&VExpr::new(
                         VExprKind::Field {
@@ -2341,21 +2517,31 @@ impl<'a> ContractRenderCtx<'a> {
                 Ok(format!("({}).{name}", self.render_expr(base, in_old)?))
             }
             VExprKind::Len(base) => {
-                if !in_old && matches!(base.kind, VExprKind::Old(_)) {
+                if !in_old
+                    && matches!(base.kind, VExprKind::Old(_))
+                    && !expr_uses_any_local(base, &self.locals)
+                {
                     let VExprKind::Old(inner) = &base.kind else { unreachable!() };
                     return self.hoist_old(&VExpr::new(VExprKind::Len(inner.clone()), expr.ty.clone()));
                 }
                 Ok(format!("({}).len()", self.render_expr(base, in_old)?))
             }
             VExprKind::IsEmpty(base) => {
-                if !in_old && matches!(base.kind, VExprKind::Old(_)) {
+                if !in_old
+                    && matches!(base.kind, VExprKind::Old(_))
+                    && !expr_uses_any_local(base, &self.locals)
+                {
                     let VExprKind::Old(inner) = &base.kind else { unreachable!() };
                     return self.hoist_old(&VExpr::new(VExprKind::IsEmpty(inner.clone()), expr.ty.clone()));
                 }
                 Ok(format!("({}).is_empty()", self.render_expr(base, in_old)?))
             }
             VExprKind::Index { base, index } => {
-                if !in_old && matches!(base.kind, VExprKind::Old(_)) {
+                if !in_old
+                    && matches!(base.kind, VExprKind::Old(_))
+                    && !expr_uses_any_local(base, &self.locals)
+                    && !expr_uses_any_local(index, &self.locals)
+                {
                     let VExprKind::Old(inner) = &base.kind else { unreachable!() };
                     return self.hoist_old(&VExpr::new(
                         VExprKind::Index {
@@ -2521,6 +2707,9 @@ impl<'a> ContractRenderCtx<'a> {
                 ));
                 Ok(acc)
             }
+            // If `old(...)` is pushed inside a local-bearing expression (e.g. `forall`),
+            // keep the pre-state snapshot in `self.pre_stmts` and emit the predicate into
+            // the enclosing `self.post_stmts` so loop locals stay in scope.
             VExprKind::Forall { var, lo, hi, body } => {
                 let lo_s = self.render_expr(lo, in_old)?;
                 let hi_s = self.render_expr(hi, in_old)?;
@@ -2531,6 +2720,8 @@ impl<'a> ContractRenderCtx<'a> {
                     sub_locals.push(var.clone());
                     let mut sub = ContractRenderCtx {
                         param_exprs: self.param_exprs,
+                        param_snapshots: self.param_snapshots,
+                        old_param_vars: self.old_param_vars,
                         binder: self.binder,
                         locals: sub_locals,
                         pre_stmts: self.pre_stmts,
@@ -2540,13 +2731,12 @@ impl<'a> ContractRenderCtx<'a> {
                     };
                     sub.render_expr(body, in_old)?
                 };
-                let stmts = if in_old { &mut *self.pre_stmts } else { &mut *self.post_stmts };
-                stmts.push_str(&format!("    let mut {flag} = true\n"));
-                stmts.push_str(&format!("    for {var} in {lo_s}..{hi_s} {{\n"));
+                self.post_stmts.push_str(&format!("    let mut {flag} = true\n"));
+                self.post_stmts.push_str(&format!("    for {var} in {lo_s}..{hi_s} {{\n"));
                 for line in inner_stmts.lines() {
-                    stmts.push_str(&format!("    {line}\n"));
+                    self.post_stmts.push_str(&format!("    {line}\n"));
                 }
-                stmts.push_str(&format!("        if !({body_s}) {{ {flag} = false }}\n    }}\n"));
+                self.post_stmts.push_str(&format!("        if !({body_s}) {{ {flag} = false }}\n    }}\n"));
                 Ok(flag)
             }
             VExprKind::Exists { var, lo, hi, body } => {
@@ -2559,6 +2749,8 @@ impl<'a> ContractRenderCtx<'a> {
                     sub_locals.push(var.clone());
                     let mut sub = ContractRenderCtx {
                         param_exprs: self.param_exprs,
+                        param_snapshots: self.param_snapshots,
+                        old_param_vars: self.old_param_vars,
                         binder: self.binder,
                         locals: sub_locals,
                         pre_stmts: self.pre_stmts,
@@ -2568,13 +2760,12 @@ impl<'a> ContractRenderCtx<'a> {
                     };
                     sub.render_expr(body, in_old)?
                 };
-                let stmts = if in_old { &mut *self.pre_stmts } else { &mut *self.post_stmts };
-                stmts.push_str(&format!("    let mut {flag} = false\n"));
-                stmts.push_str(&format!("    for {var} in {lo_s}..{hi_s} {{\n"));
+                self.post_stmts.push_str(&format!("    let mut {flag} = false\n"));
+                self.post_stmts.push_str(&format!("    for {var} in {lo_s}..{hi_s} {{\n"));
                 for line in inner_stmts.lines() {
-                    stmts.push_str(&format!("    {line}\n"));
+                    self.post_stmts.push_str(&format!("    {line}\n"));
                 }
-                stmts.push_str(&format!("        if {body_s} {{ {flag} = true }}\n    }}\n"));
+                self.post_stmts.push_str(&format!("        if {body_s} {{ {flag} = true }}\n    }}\n"));
                 Ok(flag)
             }
             VExprKind::Sorted(slice) => {
@@ -2670,6 +2861,8 @@ impl<'a> ContractRenderCtx<'a> {
                         let mut guard_stmts = String::new();
                         let mut gsub = ContractRenderCtx {
                             param_exprs: self.param_exprs,
+                            param_snapshots: self.param_snapshots,
+                            old_param_vars: self.old_param_vars,
                             binder: self.binder,
                             locals: arm_locals.clone(),
                             pre_stmts: self.pre_stmts,
@@ -2687,6 +2880,8 @@ impl<'a> ContractRenderCtx<'a> {
                     let body = {
                         let mut bsub = ContractRenderCtx {
                             param_exprs: self.param_exprs,
+                            param_snapshots: self.param_snapshots,
+                            old_param_vars: self.old_param_vars,
                             binder: self.binder,
                             locals: arm_locals,
                             pre_stmts: self.pre_stmts,
@@ -2704,7 +2899,211 @@ impl<'a> ContractRenderCtx<'a> {
                 }
                 Ok(format!("match {s} {{ {} }}", rendered_arms.join(", ")))
             }
-            _ => Err(()),
+            VExprKind::FieldSet { base, name, value } => {
+                if name.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(());
+                }
+                let b = self.render_expr(base, in_old)?;
+                let v = self.render_expr(value, in_old)?;
+                let tmp = self.fresh("__fs");
+                self.post_stmts.push_str(&format!("    let mut {tmp} = {b}\n    {tmp}.{name} = {v}\n"));
+                Ok(tmp)
+            }
+            VExprKind::IndexSet { base, index, value } => {
+                let b = self.render_expr(base, in_old)?;
+                let i = self.render_expr(index, in_old)?;
+                let v = self.render_expr(value, in_old)?;
+                let tmp = self.fresh("__is");
+                self.post_stmts.push_str(&format!("    let mut {tmp} = {b}\n    {tmp}[{i}] = {v}\n"));
+                Ok(tmp)
+            }
+            VExprKind::VecPush { base, value } => {
+                let b = self.render_expr(base, in_old)?;
+                let v = self.render_expr(value, in_old)?;
+                let tmp = self.fresh("__vp");
+                self.post_stmts.push_str(&format!("    let mut {tmp} = {b}\n    {tmp}.push({v})\n"));
+                Ok(tmp)
+            }
+            VExprKind::Call { name, args } => {
+                let mut rendered = Vec::with_capacity(args.len());
+                for a in args {
+                    rendered.push(self.render_expr(a, in_old)?);
+                }
+                if let Some((_, method)) = name.split_once("::") {
+                    if let Some((recv, rest)) = rendered.split_first() {
+                        return Ok(format!("({recv}).{method}({})", rest.join(", ")));
+                    }
+                }
+                Ok(format!("{name}({})", rendered.join(", ")))
+            }
+            VExprKind::Block { stmts, tail } => {
+                let mut inner = String::new();
+                let mut sub_locals = self.locals.clone();
+                let tail_s = {
+                    let mut sub = ContractRenderCtx {
+                        param_exprs: self.param_exprs,
+                        param_snapshots: self.param_snapshots,
+                        old_param_vars: self.old_param_vars,
+                        binder: self.binder,
+                        locals: sub_locals.clone(),
+                        pre_stmts: self.pre_stmts,
+                        post_stmts: &mut inner,
+                        next_id: self.next_id,
+                        ptr_bits: self.ptr_bits,
+                    };
+                    for st in stmts {
+                        sub.render_stmt(st, in_old, &mut sub_locals)?;
+                    }
+                    match tail {
+                        Some(t) => Some(sub.render_expr(t, in_old)?),
+                        None => None,
+                    }
+                };
+                let Some(val) = tail_s else {
+                    self.post_stmts.push_str(&inner);
+                    return Ok("()".to_owned());
+                };
+                let tmp = self.fresh("__blk");
+                self.post_stmts.push_str(&format!("    let {tmp} = {{\n"));
+                for line in inner.lines() {
+                    self.post_stmts.push_str(&format!("    {line}\n"));
+                }
+                self.post_stmts.push_str(&format!("        {val}\n    }}\n"));
+                Ok(tmp)
+            }
+        }
+    }
+
+    fn render_stmt(
+        &mut self,
+        stmt: &crate::ir::VStmt,
+        in_old: bool,
+        locals: &mut Vec<String>,
+    ) -> Result<(), ()> {
+        use crate::ir::VStmt;
+        match stmt {
+            VStmt::Let { name, init, .. } => {
+                let v = self.render_expr(init, in_old)?;
+                self.post_stmts.push_str(&format!("    let mut {name} = {v}\n"));
+                locals.push(name.clone());
+                self.locals.push(name.clone());
+                Ok(())
+            }
+            VStmt::Assign { target, value } => {
+                let lhs = self.render_assign_target(target, in_old)?;
+                let rhs = self.render_expr(value, in_old)?;
+                self.post_stmts.push_str(&format!("    {lhs} = {rhs}\n"));
+                Ok(())
+            }
+            VStmt::If { cond, then_body, else_body } => {
+                let c = self.render_expr(cond, in_old)?;
+                let mut t_s = String::new();
+                self.render_nested_stmts(then_body, in_old, &mut t_s)?;
+                let mut e_s = String::new();
+                self.render_nested_stmts(else_body, in_old, &mut e_s)?;
+                self.post_stmts.push_str(&format!("    if {c} {{\n{t_s}    }}"));
+                if !else_body.is_empty() {
+                    self.post_stmts.push_str(&format!(" else {{\n{e_s}    }}"));
+                }
+                self.post_stmts.push('\n');
+                Ok(())
+            }
+            VStmt::While { cond, body, .. } => {
+                let (cs, c) = self.render_guarded(cond, in_old)?;
+                if !cs.is_empty() {
+                    return Err(());
+                }
+                let mut b_s = String::new();
+                self.render_nested_stmts(body, in_old, &mut b_s)?;
+                self.post_stmts.push_str(&format!("    while {c} {{\n{b_s}    }}\n"));
+                Ok(())
+            }
+            VStmt::ForRange { var, start, end, inclusive, body, .. } => {
+                let st = self.render_expr(start, in_old)?;
+                let en = self.render_expr(end, in_old)?;
+                let sep = if *inclusive { "..=" } else { ".." };
+                let mut b_s = String::new();
+                let mut inner_locals = self.locals.clone();
+                inner_locals.push(var.clone());
+                let mut sub = ContractRenderCtx {
+                    param_exprs: self.param_exprs,
+                    param_snapshots: self.param_snapshots,
+                    old_param_vars: self.old_param_vars,
+                    binder: self.binder,
+                    locals: inner_locals.clone(),
+                    pre_stmts: self.pre_stmts,
+                    post_stmts: &mut b_s,
+                    next_id: self.next_id,
+                    ptr_bits: self.ptr_bits,
+                };
+                for bs in body {
+                    sub.render_stmt(bs, in_old, &mut inner_locals)?;
+                }
+                self.post_stmts.push_str(&format!("    for {var} in {st}{sep}{en} {{\n{b_s}    }}\n"));
+                Ok(())
+            }
+            VStmt::Assert(e) => {
+                let c = self.render_expr(e, in_old)?;
+                self.post_stmts.push_str(&format!("    assert {c}\n"));
+                Ok(())
+            }
+            VStmt::Expr(e) => {
+                let v = self.render_expr(e, in_old)?;
+                self.post_stmts.push_str(&format!("    {v}\n"));
+                Ok(())
+            }
+            VStmt::Break => {
+                self.post_stmts.push_str("    break\n");
+                Ok(())
+            }
+            VStmt::Continue => {
+                self.post_stmts.push_str("    continue\n");
+                Ok(())
+            }
+            VStmt::Return(_) => Err(()),
+        }
+    }
+
+    fn render_nested_stmts(
+        &mut self,
+        stmts: &[crate::ir::VStmt],
+        in_old: bool,
+        out: &mut String,
+    ) -> Result<(), ()> {
+        let mut inner_locals = self.locals.clone();
+        let mut sub = ContractRenderCtx {
+            param_exprs: self.param_exprs,
+            param_snapshots: self.param_snapshots,
+            old_param_vars: self.old_param_vars,
+            binder: self.binder,
+            locals: inner_locals.clone(),
+            pre_stmts: self.pre_stmts,
+            post_stmts: out,
+            next_id: self.next_id,
+            ptr_bits: self.ptr_bits,
+        };
+        for st in stmts {
+            sub.render_stmt(st, in_old, &mut inner_locals)?;
+        }
+        Ok(())
+    }
+
+    fn render_assign_target(
+        &mut self,
+        target: &crate::ir::AssignTarget,
+        in_old: bool,
+    ) -> Result<String, ()> {
+        use crate::ir::AssignTarget;
+        match target {
+            AssignTarget::Var(name) => Ok(name.clone()),
+            AssignTarget::Field { base, name } => {
+                Ok(format!("{}.{name}", self.render_assign_target(base, in_old)?))
+            }
+            AssignTarget::Index { base, index } => {
+                let b = self.render_assign_target(base, in_old)?;
+                let i = self.render_expr(index, in_old)?;
+                Ok(format!("{b}[{i}]"))
+            }
         }
     }
 

@@ -2,7 +2,7 @@
 
 - **Agent:** `helium-y09`
 - **Branch:** `v0.1.0/work/Y09-make-a-large-codebase-pleasant-to-change`
-- **Base branch:** `v0.1.0/integration` (started from `706a95cc`, merged through `f0a2cbfc` cleanly)
+- **Base branch:** `v0.1.0/integration` (started from `706a95cc`, merged cleanly through `d86e39fd` / latest integration)
 - **Failing-first baseline proof commit:** `9e95b72f` (`crates/slime-db/tests/y09_proof_first.rs`)
 - **Code commit measured:** `631b6e6b` (plus clean merge and Clippy MSRV/style cleanup)
 - **Machine & toolchains:** Apple M5 Max (`arm64` macOS 27.3.1), `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1`, Homebrew Clang/LLVM `23.1.8`, Node `v26.15.1`, Python `3.15.3`, Neovim `v0.13.0`
@@ -55,6 +55,7 @@ Three real bugs caught during `y09_refactor_suite` and fixed at root cause:
 1. `inline-fn` precedence bug (`add_k(10, 20) * 2` evaluated to `50` instead of `60`): wrapped binary/range/if inlined bodies in parentheses.
 2. `rename_never_changes_meaning_in_10000_tries` trial 100 (`Pair { a, b }` local rename turned into `Pair { alpha, b }`): added `shorthand_field_spans` so local renames expand shorthand struct literals/patterns to `a: alpha`.
 3. Cross-package migration bugs (`pub pub fn`, overlapping doc-link edit inside moved slice, and grouped `use core_pkg.{Status, pick_first}` moving `Status`): checked item visibility instead of leading comment prefix, skipped deleted span in doc rewrite, and split grouped `use` imports cleanly.
+4. Round 2 inline-local soundness fix (`#149`): refused inlining when free variables are mutated, mutably passed, method-called, or shadowed before use, or when the initializer has side effects (even for single-use or unused locals); wrapped `Range`/`If` arguments in `inline-fn`; refused deleting `pub fn` or multi-ref callees; reported panicked `slime fmt` worker threads as errors; resolved `completions/output.txt` keeping both `verify-contracts` and Y09 commands.
 
 ## Verification commands and results
 

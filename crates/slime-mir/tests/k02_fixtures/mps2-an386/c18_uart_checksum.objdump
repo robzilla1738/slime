@@ -1,0 +1,64 @@
+00000284 <step>:
+     284: b580         	push	{r7, lr}
+     286: b2c3         	uxtb	r3, r0
+     288: f3c0 2007    	ubfx	r0, r0, #0x8, #0x8
+     28c: f04f 0c00    	mov.w	r12, #0x0
+     290: eb01 0e0c    	add.w	lr, r1, r12
+     294: fa53 f38e    	uxtab	r3, r3, lr
+     298: 2bfe         	cmp	r3, #0xfe
+     29a: bf88         	it	hi
+     29c: 3bff         	subhi	r3, #0xff
+     29e: 4418         	add	r0, r3
+     2a0: f10e 020d    	add.w	r2, lr, #0xd
+     2a4: 28fe         	cmp	r0, #0xfe
+     2a6: bf88         	it	hi
+     2a8: 38ff         	subhi	r0, #0xff
+     2aa: fa53 f282    	uxtab	r2, r3, r2
+     2ae: 2afe         	cmp	r2, #0xfe
+     2b0: bf88         	it	hi
+     2b2: 3aff         	subhi	r2, #0xff
+     2b4: 4410         	add	r0, r2
+     2b6: f10e 031a    	add.w	r3, lr, #0x1a
+     2ba: 28fe         	cmp	r0, #0xfe
+     2bc: bf88         	it	hi
+     2be: 38ff         	subhi	r0, #0xff
+     2c0: fa52 f283    	uxtab	r2, r2, r3
+     2c4: 2afe         	cmp	r2, #0xfe
+     2c6: bf88         	it	hi
+     2c8: 3aff         	subhi	r2, #0xff
+     2ca: 4410         	add	r0, r2
+     2cc: f10e 0327    	add.w	r3, lr, #0x27
+     2d0: 28fe         	cmp	r0, #0xfe
+     2d2: bf88         	it	hi
+     2d4: 38ff         	subhi	r0, #0xff
+     2d6: fa52 f283    	uxtab	r2, r2, r3
+     2da: 2afe         	cmp	r2, #0xfe
+     2dc: bf88         	it	hi
+     2de: 3aff         	subhi	r2, #0xff
+     2e0: 4410         	add	r0, r2
+     2e2: f10e 0334    	add.w	r3, lr, #0x34
+     2e6: 28fe         	cmp	r0, #0xfe
+     2e8: bf88         	it	hi
+     2ea: 38ff         	subhi	r0, #0xff
+     2ec: fa52 f283    	uxtab	r2, r2, r3
+     2f0: 2afe         	cmp	r2, #0xfe
+     2f2: bf88         	it	hi
+     2f4: 3aff         	subhi	r2, #0xff
+     2f6: 4410         	add	r0, r2
+     2f8: f10e 0341    	add.w	r3, lr, #0x41
+     2fc: 28fe         	cmp	r0, #0xfe
+     2fe: bf88         	it	hi
+     300: 38ff         	subhi	r0, #0xff
+     302: fa52 f383    	uxtab	r3, r2, r3
+     306: 2bfe         	cmp	r3, #0xfe
+     308: bf88         	it	hi
+     30a: 3bff         	subhi	r3, #0xff
+     30c: 4418         	add	r0, r3
+     30e: 28fe         	cmp	r0, #0xfe
+     310: f10c 0c4e    	add.w	r12, r12, #0x4e
+     314: bf88         	it	hi
+     316: 38ff         	subhi	r0, #0xff
+     318: f1bc 0f9c    	cmp.w	r12, #0x9c
+     31c: d1b8         	bne	0x290 <step+0xc>        @ imm = #-0x90
+     31e: ea43 2000    	orr.w	r0, r3, r0, lsl #8
+     322: bd80         	pop	{r7, pc}

@@ -149,6 +149,12 @@ Commands:
                                                  Verify trusted obligations and workspace bans
   publish [<pkg_dir>] --dry-run [--baseline OLD] [--json]
                                                  Run pre-publish check, Trust Card & semver diff
+  verify-contracts check <file.slime> [--fn NAME] [--emit-test PATH] [--timeout-ms N]
+                                       [--max-random N] [--small-bound N] [--no-solver]
+                                       [--allow-bounded] [--json]
+                                                 Prove or refute function contracts across all ladder steps
+  verify-contracts targets [--repo DIR] [--emit-tests DIR] [--timeout-ms N] [--dump-smt ID] [--json]
+                                                 Run all built-in C05 repository proofs and controls
   upgrade [<dir>] [--advisories FILE] [--advisory-sig FILE] [--advisory-pubkey HEX] [--min-seq N] [--check] [--json]
                                                  Check compiler and slime.lock against a security advisory feed
   lsp                                            Run Slime LSP 3.17 server over stdio

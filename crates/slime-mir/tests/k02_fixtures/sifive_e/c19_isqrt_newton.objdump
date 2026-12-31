@@ -1,0 +1,50 @@
+2040039a <step>:
+2040039a: 0552         	slli	a0, a0, 0x14
+2040039c: 00459613     	slli	a2, a1, 0x4
+204003a0: 8151         	srli	a0, a0, 0x14
+204003a2: 95b2         	add	a1, a1, a2
+204003a4: 952e         	add	a0, a0, a1
+204003a6: 0541         	addi	a0, a0, 0x10
+204003a8: 00155593     	srli	a1, a0, 0x1
+204003ac: 0585         	addi	a1, a1, 0x1
+204003ae: 02b55633     	divu	a2, a0, a1
+204003b2: 95b2         	add	a1, a1, a2
+204003b4: 8185         	srli	a1, a1, 0x1
+204003b6: 0015b613     	seqz	a2, a1
+204003ba: 95b2         	add	a1, a1, a2
+204003bc: 02b55633     	divu	a2, a0, a1
+204003c0: 95b2         	add	a1, a1, a2
+204003c2: 8185         	srli	a1, a1, 0x1
+204003c4: 0015b613     	seqz	a2, a1
+204003c8: 95b2         	add	a1, a1, a2
+204003ca: 02b55633     	divu	a2, a0, a1
+204003ce: 95b2         	add	a1, a1, a2
+204003d0: 8185         	srli	a1, a1, 0x1
+204003d2: 0015b613     	seqz	a2, a1
+204003d6: 95b2         	add	a1, a1, a2
+204003d8: 02b55633     	divu	a2, a0, a1
+204003dc: 95b2         	add	a1, a1, a2
+204003de: 8185         	srli	a1, a1, 0x1
+204003e0: 0015b613     	seqz	a2, a1
+204003e4: 95b2         	add	a1, a1, a2
+204003e6: 02b55633     	divu	a2, a0, a1
+204003ea: 95b2         	add	a1, a1, a2
+204003ec: 8185         	srli	a1, a1, 0x1
+204003ee: 0015b613     	seqz	a2, a1
+204003f2: 95b2         	add	a1, a1, a2
+204003f4: 02b55633     	divu	a2, a0, a1
+204003f8: 95b2         	add	a1, a1, a2
+204003fa: 8185         	srli	a1, a1, 0x1
+204003fc: 0015b613     	seqz	a2, a1
+20400400: 95b2         	add	a1, a1, a2
+20400402: 02b55633     	divu	a2, a0, a1
+20400406: 95b2         	add	a1, a1, a2
+20400408: 8185         	srli	a1, a1, 0x1
+2040040a: 0015b613     	seqz	a2, a1
+2040040e: 95b2         	add	a1, a1, a2
+20400410: 02b55533     	divu	a0, a0, a1
+20400414: 952e         	add	a0, a0, a1
+20400416: 8105         	srli	a0, a0, 0x1
+20400418: 00153593     	seqz	a1, a0
+2040041c: 952e         	add	a0, a0, a1
+2040041e: 8082         	ret

@@ -1,0 +1,6 @@
+verify-contracts
+check
+ok.slime
+--no-solver
+--allow-bounded
+--json

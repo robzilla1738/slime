@@ -1,0 +1,100 @@
+00000284 <step>:
+     284: f001 011f    	and	r1, r1, #0x1f
+     288: 3101         	adds	r1, #0x1
+     28a: f000 021f    	and	r2, r0, #0x1f
+     28e: 428a         	cmp	r2, r1
+     290: bf04         	itt	eq
+     292: 2000         	moveq	r0, #0x0
+     294: 4770         	bxeq	lr
+     296: 1dc2         	adds	r2, r0, #0x7
+     298: f002 021f    	and	r2, r2, #0x1f
+     29c: 428a         	cmp	r2, r1
+     29e: bf04         	itt	eq
+     2a0: 2001         	moveq	r0, #0x1
+     2a2: 4770         	bxeq	lr
+     2a4: f100 020e    	add.w	r2, r0, #0xe
+     2a8: f002 021f    	and	r2, r2, #0x1f
+     2ac: 428a         	cmp	r2, r1
+     2ae: bf04         	itt	eq
+     2b0: 2002         	moveq	r0, #0x2
+     2b2: 4770         	bxeq	lr
+     2b4: f100 0215    	add.w	r2, r0, #0x15
+     2b8: f002 021f    	and	r2, r2, #0x1f
+     2bc: 428a         	cmp	r2, r1
+     2be: bf04         	itt	eq
+     2c0: 2003         	moveq	r0, #0x3
+     2c2: 4770         	bxeq	lr
+     2c4: f100 021c    	add.w	r2, r0, #0x1c
+     2c8: f002 021f    	and	r2, r2, #0x1f
+     2cc: 428a         	cmp	r2, r1
+     2ce: bf04         	itt	eq
+     2d0: 2004         	moveq	r0, #0x4
+     2d2: 4770         	bxeq	lr
+     2d4: 1cc2         	adds	r2, r0, #0x3
+     2d6: f002 021f    	and	r2, r2, #0x1f
+     2da: 428a         	cmp	r2, r1
+     2dc: bf04         	itt	eq
+     2de: 2005         	moveq	r0, #0x5
+     2e0: 4770         	bxeq	lr
+     2e2: f100 020a    	add.w	r2, r0, #0xa
+     2e6: f002 021f    	and	r2, r2, #0x1f
+     2ea: 428a         	cmp	r2, r1
+     2ec: bf04         	itt	eq
+     2ee: 2006         	moveq	r0, #0x6
+     2f0: 4770         	bxeq	lr
+     2f2: f100 0211    	add.w	r2, r0, #0x11
+     2f6: f002 021f    	and	r2, r2, #0x1f
+     2fa: 428a         	cmp	r2, r1
+     2fc: bf04         	itt	eq
+     2fe: 2007         	moveq	r0, #0x7
+     300: 4770         	bxeq	lr
+     302: f100 0218    	add.w	r2, r0, #0x18
+     306: f002 021f    	and	r2, r2, #0x1f
+     30a: 428a         	cmp	r2, r1
+     30c: bf04         	itt	eq
+     30e: 2008         	moveq	r0, #0x8
+     310: 4770         	bxeq	lr
+     312: 1e42         	subs	r2, r0, #0x1
+     314: f002 021f    	and	r2, r2, #0x1f
+     318: 428a         	cmp	r2, r1
+     31a: bf04         	itt	eq
+     31c: 2009         	moveq	r0, #0x9
+     31e: 4770         	bxeq	lr
+     320: 1d82         	adds	r2, r0, #0x6
+     322: f002 021f    	and	r2, r2, #0x1f
+     326: 428a         	cmp	r2, r1
+     328: bf04         	itt	eq
+     32a: 200a         	moveq	r0, #0xa
+     32c: 4770         	bxeq	lr
+     32e: f100 020d    	add.w	r2, r0, #0xd
+     332: f002 021f    	and	r2, r2, #0x1f
+     336: 428a         	cmp	r2, r1
+     338: bf04         	itt	eq
+     33a: 200b         	moveq	r0, #0xb
+     33c: 4770         	bxeq	lr
+     33e: f100 0214    	add.w	r2, r0, #0x14
+     342: f002 021f    	and	r2, r2, #0x1f
+     346: 428a         	cmp	r2, r1
+     348: bf04         	itt	eq
+     34a: 200c         	moveq	r0, #0xc
+     34c: 4770         	bxeq	lr
+     34e: f100 021b    	add.w	r2, r0, #0x1b
+     352: f002 021f    	and	r2, r2, #0x1f
+     356: 428a         	cmp	r2, r1
+     358: bf04         	itt	eq
+     35a: 200d         	moveq	r0, #0xd
+     35c: 4770         	bxeq	lr
+     35e: 1c82         	adds	r2, r0, #0x2
+     360: f002 021f    	and	r2, r2, #0x1f
+     364: 428a         	cmp	r2, r1
+     366: bf04         	itt	eq
+     368: 200e         	moveq	r0, #0xe
+     36a: 4770         	bxeq	lr
+     36c: 3009         	adds	r0, #0x9
+     36e: f000 001f    	and	r0, r0, #0x1f
+     372: 4288         	cmp	r0, r1
+     374: f04f 0010    	mov.w	r0, #0x10
+     378: bf08         	it	eq
+     37a: 200f         	moveq	r0, #0xf
+     37c: 4770         	bx	lr
+     37e: d4d4         	bmi	0x32a <step+0xa6>       @ imm = #-0x58

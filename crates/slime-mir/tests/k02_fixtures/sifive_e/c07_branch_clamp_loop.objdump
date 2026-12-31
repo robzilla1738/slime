@@ -1,0 +1,69 @@
+2040039a <step>:
+2040039a: 0ff57613     	zext.b	a2, a0
+2040039e: 01f5f513     	andi	a0, a1, 0x1f
+204003a2: 962a         	add	a2, a2, a0
+204003a4: 45c1         	li	a1, 0x10
+204003a6: 04c5f863     	bgeu	a1, a2, 0x204003f6 <step+0x5c>
+204003aa: 0f000593     	li	a1, 0xf0
+204003ae: 04b67963     	bgeu	a2, a1, 0x20400400 <step+0x66>
+204003b2: 962a         	add	a2, a2, a0
+204003b4: 04b67b63     	bgeu	a2, a1, 0x2040040a <step+0x70>
+204003b8: 962a         	add	a2, a2, a0
+204003ba: 04b67d63     	bgeu	a2, a1, 0x20400414 <step+0x7a>
+204003be: 962a         	add	a2, a2, a0
+204003c0: 04b67f63     	bgeu	a2, a1, 0x2040041e <step+0x84>
+204003c4: 962a         	add	a2, a2, a0
+204003c6: 06b67163     	bgeu	a2, a1, 0x20400428 <step+0x8e>
+204003ca: 962a         	add	a2, a2, a0
+204003cc: 06b67363     	bgeu	a2, a1, 0x20400432 <step+0x98>
+204003d0: 962a         	add	a2, a2, a0
+204003d2: 06b67563     	bgeu	a2, a1, 0x2040043c <step+0xa2>
+204003d6: 962a         	add	a2, a2, a0
+204003d8: 06b67763     	bgeu	a2, a1, 0x20400446 <step+0xac>
+204003dc: 962a         	add	a2, a2, a0
+204003de: 06b67963     	bgeu	a2, a1, 0x20400450 <step+0xb6>
+204003e2: 962a         	add	a2, a2, a0
+204003e4: 06b67b63     	bgeu	a2, a1, 0x2040045a <step+0xc0>
+204003e8: 962a         	add	a2, a2, a0
+204003ea: 06b67d63     	bgeu	a2, a1, 0x20400464 <step+0xca>
+204003ee: 9532         	add	a0, a0, a2
+204003f0: 06b57f63     	bgeu	a0, a1, 0x2040046e <step+0xd4>
+204003f4: 8082         	ret
+204003f6: 4641         	li	a2, 0x10
+204003f8: 0f000593     	li	a1, 0xf0
+204003fc: fab66be3     	bltu	a2, a1, 0x204003b2 <step+0x18>
+20400400: 0f000613     	li	a2, 0xf0
+20400404: 962a         	add	a2, a2, a0
+20400406: fab669e3     	bltu	a2, a1, 0x204003b8 <step+0x1e>
+2040040a: 0f000613     	li	a2, 0xf0
+2040040e: 962a         	add	a2, a2, a0
+20400410: fab667e3     	bltu	a2, a1, 0x204003be <step+0x24>
+20400414: 0f000613     	li	a2, 0xf0
+20400418: 962a         	add	a2, a2, a0
+2040041a: fab665e3     	bltu	a2, a1, 0x204003c4 <step+0x2a>
+2040041e: 0f000613     	li	a2, 0xf0
+20400422: 962a         	add	a2, a2, a0
+20400424: fab663e3     	bltu	a2, a1, 0x204003ca <step+0x30>
+20400428: 0f000613     	li	a2, 0xf0
+2040042c: 962a         	add	a2, a2, a0
+2040042e: fab661e3     	bltu	a2, a1, 0x204003d0 <step+0x36>
+20400432: 0f000613     	li	a2, 0xf0
+20400436: 962a         	add	a2, a2, a0
+20400438: f8b66fe3     	bltu	a2, a1, 0x204003d6 <step+0x3c>
+2040043c: 0f000613     	li	a2, 0xf0
+20400440: 962a         	add	a2, a2, a0
+20400442: f8b66de3     	bltu	a2, a1, 0x204003dc <step+0x42>
+20400446: 0f000613     	li	a2, 0xf0
+2040044a: 962a         	add	a2, a2, a0
+2040044c: f8b66be3     	bltu	a2, a1, 0x204003e2 <step+0x48>
+20400450: 0f000613     	li	a2, 0xf0
+20400454: 962a         	add	a2, a2, a0
+20400456: f8b669e3     	bltu	a2, a1, 0x204003e8 <step+0x4e>
+2040045a: 0f000613     	li	a2, 0xf0
+2040045e: 962a         	add	a2, a2, a0
+20400460: f8b667e3     	bltu	a2, a1, 0x204003ee <step+0x54>
+20400464: 0f000613     	li	a2, 0xf0
+20400468: 9532         	add	a0, a0, a2
+2040046a: f8b565e3     	bltu	a0, a1, 0x204003f4 <step+0x5a>
+2040046e: 0f000513     	li	a0, 0xf0
+20400472: 8082         	ret

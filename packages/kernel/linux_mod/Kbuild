@@ -1,0 +1,3 @@
+obj-m += slime_k03.o
+slime_k03-y := slime_kmod.o kernel_core.o
+ccflags-y := -std=gnu11 -Wall -Wextra -Werror

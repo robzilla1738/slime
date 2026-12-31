@@ -1,0 +1,33 @@
+2040039a <step>:
+2040039a: 952e         	add	a0, a0, a1
+2040039c: 0025c613     	xori	a2, a1, 0x2
+204003a0: 0045c693     	xori	a3, a1, 0x4
+204003a4: 0065c713     	xori	a4, a1, 0x6
+204003a8: 9532         	add	a0, a0, a2
+204003aa: 96ba         	add	a3, a3, a4
+204003ac: 0085c613     	xori	a2, a1, 0x8
+204003b0: 00a5c713     	xori	a4, a1, 0xa
+204003b4: 963a         	add	a2, a2, a4
+204003b6: 00c5c713     	xori	a4, a1, 0xc
+204003ba: 9536         	add	a0, a0, a3
+204003bc: 963a         	add	a2, a2, a4
+204003be: 00e5c693     	xori	a3, a1, 0xe
+204003c2: 0105c713     	xori	a4, a1, 0x10
+204003c6: 96ba         	add	a3, a3, a4
+204003c8: 0125c713     	xori	a4, a1, 0x12
+204003cc: 96ba         	add	a3, a3, a4
+204003ce: 0145c713     	xori	a4, a1, 0x14
+204003d2: 9532         	add	a0, a0, a2
+204003d4: 96ba         	add	a3, a3, a4
+204003d6: 0165c613     	xori	a2, a1, 0x16
+204003da: 0185c713     	xori	a4, a1, 0x18
+204003de: 963a         	add	a2, a2, a4
+204003e0: 01a5c713     	xori	a4, a1, 0x1a
+204003e4: 963a         	add	a2, a2, a4
+204003e6: 01c5c713     	xori	a4, a1, 0x1c
+204003ea: 963a         	add	a2, a2, a4
+204003ec: 01e5c593     	xori	a1, a1, 0x1e
+204003f0: 9536         	add	a0, a0, a3
+204003f2: 95b2         	add	a1, a1, a2
+204003f4: 952e         	add	a0, a0, a1
+204003f6: 8082         	ret

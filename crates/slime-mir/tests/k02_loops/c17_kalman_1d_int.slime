@@ -1,0 +1,17 @@
+//! K02 control loop 17: 6-step fixed-point 1D Kalman-like smoothing filter.
+@no_alloc
+pub fn step(state: u32, sample: u32) -> u32 {
+    let mut est = state & 0xffffu32
+    let meas = (sample & 0xffu32).wrapping_mul(64u32)
+    let mut p = 256u32
+    let mut i = 0u32
+    while i < 6u32 {
+        let gain_num = p.wrapping_mul(16u32)
+        let gain_den = p.wrapping_add(64u32)
+        let k = gain_num / gain_den
+        est = est.wrapping_add((meas.wrapping_sub(est).wrapping_mul(k)) >> 4u32)
+        p = ((16u32.wrapping_sub(k)).wrapping_mul(p) >> 4u32).wrapping_add(8u32)
+        i = i.wrapping_add(1u32)
+    }
+    est & 0xffffu32
+}
