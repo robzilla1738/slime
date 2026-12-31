@@ -31,6 +31,7 @@ mod borrow;
 mod checkpoint;
 mod checkpoint_borrow;
 mod checkpoint_multi;
+mod control;
 mod counted;
 mod emit;
 mod general;
@@ -281,6 +282,7 @@ pub fn build_reverse(
     inline_direct_callees(module, &mut work)?;
     if options.memory_budget == MemoryBudget::Unlimited {
         counted::flatten_short(&mut work);
+        control::flatten_series(&mut work);
     }
     let (ret_local, exit_bb) = normalize_single_exit(&mut work);
     let cfg = analyze_cfg(&work);
