@@ -135,3 +135,51 @@ Sample workspace provenance receipt (`p08_demo.provenance.json`):
   - Full Q09 bar ("every app built twice on different machines, folders and users; clean checkout with warm shared cache in < 5 s") was not run across separate machines; `crates/slime-cli/src/native_reuse.rs` still hashes `current_dir()` and `env::vars_os()` for local `--reuse` soundness.
   - Full `slime-cli` release archive build (`package_toolchain.sh --verify`) and Linux/Windows symbol-tool checks (`readelf`, `llvm-dwarfdump`, `objdump`, CodeView/PDB) were not executed locally on this macOS-only slot.
   - Pre-existing untouched `cli_command_goldens` `expand` mismatch (`memory_bytes: 25192 vs 10084`) and `v05_cli.rs:416` `collapsible_match` (`rustc 1.100.1`) remain outside P08 scope.
+
+## Candidate #3 Offline Kit Byte Breakdown (`10,000,000 B` Decimal Budget Proof)
+
+Measured on E2B `slime-linux-x64-v2` (`iowngtmr11sp5tn4oa7rd`, `E2B_EXIT=0`, auto-killed) for the compact Linux `x86_64` kit at `f646d649` (identical kit payload to Candidate #3 `f5646d35`) alongside Candidate #2 `macos-arm64` GH log `163753840364`. Zero waivers, zero edits to `pack_archive.py`, `package-kit.sh`, or `Cargo.toml`.
+
+### Archive Totals vs `10,000,000 B` (`tools/dist/pack_archive.py:83`)
+
+| Kit / Encoder | Exact Bytes | Delta vs `10 MB` |
+| --- | ---: | ---: |
+| Linux `x86_64` `gzip -9` (`f646d649`) | `14,159,304 B` | `+4,159,304 B` |
+| Linux `x86_64` `libdeflate -12` (`f646d649`, shipped `kit-gzip.c`) | `13,707,015 B` | `+3,707,015 B` *(Cand #2 `dcf92ece`: `13,620,962 B`, `+86 KB` across 46 PRs)* |
+| Linux `x86_64` `xz -9e` (reference only; breaks `.tar.gz` format) | `10,659,840 B` | `+659,840 B` |
+| `macos-arm64` `libdeflate -12` (Cand #2 `dcf92ece`, no `lens`) | `11,395,625 B` | `+1,395,625 B` |
+
+### Linux `x86_64` Component Breakdown (`35,175,149 B` raw / `14,144,550 B` summed `gzip -9`)
+
+| Component | Raw Bytes | `gzip -9` Bytes | Share |
+| --- | ---: | ---: | ---: |
+| `bin/slime` (stripped, `lto=fat`, `cgu=1`, `opt-level=z` w/ `vm/tasks/math=3`, `syntax/check/lower/mir/db=s`) | `27,173,616` | `12,085,592` | `85.4%` |
+| `share/lib` (`libslime_net_ffi.a`) | `2,606,044` | `540,149` | `3.8%` |
+| `share/std` | `1,712,557` | `418,683` | `3.0%` |
+| `share/runtime/DejaVuSans` (`DejaVuSans.ttf` + license) | `763,579` | `384,031` | `2.7%` |
+| `share/runtime/slime-rt-clap` | `311,808` | `82,709` | `0.6%` |
+| `share/lens` (`lens-embed.tar.gz` `61,343 B` + scripts; Linux-only) | `87,092` | `72,963` | `0.5%` |
+| `share/runtime/{web,tasks,io,record,desktop,store,c,native,tls,checkpoint,app}` | `1,859,886` | `391,171` | `2.8%` |
+| `share/{apps,contracts,packages,tools,examples,onboarding,bench,skills}` | `703,803` | `148,805` | `1.1%` |
+| Top-level docs + `bin/slime-*` + `LICENSE` + `revision` | `66,764` | `30,447` | `0.2%` |
+
+### Stripped `bin/slime` ELF Sections
+
+| Section | Raw Bytes | `gzip -9` Bytes | Share of `bin/slime` |
+| --- | ---: | ---: | ---: |
+| `.text` | `19,916,501` | `9,081,431` | `75.1%` |
+| `.rodata` *(upper-bounds all embedded `.gz`/LZSS blobs)* | `2,421,840` | `1,368,010` | `11.3%` |
+| `.gcc_except_table` *(unwind)* | `959,404` | `678,442` | `5.6%` |
+| `.eh_frame` + `.eh_frame_hdr` *(unwind)* | `2,424,524` | `765,957` | `6.3%` |
+| `.rela.dyn` | `739,536` | `120,481` | `1.0%` |
+| `.data.rel.ro` | `689,776` | `65,367` | `0.5%` |
+
+*(Note: the `OUT_DIR` glob used depth 3 instead of Cargo 1.98's nested `build/<crate>/<hash>/out/` layout and printed `0 B`, so individual embedded blobs were not split out; `.rodata` total `gzip -9` is `1,368,010 B`.)*
+
+### Owner Escalation Summary
+
+- Deleting 100% of `share/`, `docs/`, `lens`, `DejaVuSans.ttf`, `std/`, and `libslime_net_ffi.a` still leaves `bin/slime` alone at `12.09 MB` `gzip -9` (`~11.7 MB` `libdeflate -12`), `+1.7–2.1 MB` over `10.00 MB`.
+- Switching `linux-x86-kit.toml` `syntax/check/lower/mir/db` from `"s"` to `"z"` (matching `macos-kit.toml`) cannot bridge `-3.71 MB`.
+- Even `xz -9e` (non-gzip) is `10,659,840 B` (`+660 KB` over `10.00 MB`).
+- Even `panic="abort"` (which violates `tools/dist/package-kit.sh:42`'s unwind contract) removes at most `~1.44 MB` `gzip -9` (`13.71 -> ~12.27 MB` Linux; `11.40 -> ~9.96 MB` `macos-arm64`).
+- Decision required: raise the compact SDK decimal budget (e.g. `15 MB` matching `standard`'s `15 MiB` in `tools/dist/compare_toolchains.py:13`) or split backends (`cranelift`/`naga`/etc.) into optional downloads.
