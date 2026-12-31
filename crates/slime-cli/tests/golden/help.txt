@@ -31,8 +31,10 @@ Commands:
   mcp                                            Run zero-dep stdio MCP server (JSON-RPC 2.0)
   upgrade-diff <path> [--baseline OLD.wasm] [--json]
                                                  Audit v0.2/v0.3 compatibility and v0.4 upgrades
-  upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]
+  upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--history FILE] [--plan|--apply] [--edition 0.5] [--json]
                                                  Check package changes and consumers (exit 3 on breakage)
+  upgrade-diff CONSUMER --restore DIGEST [--json]
+                                                 Restore the exact files from a verified upgrade
   expand <file> [--target native|web] [--origins] [--sizes] [--json] [--out FILE]
                                                  Expand @derive_fn derivations into standalone source
   fmt <file|dir|slime.toml> [--check] [--json]   Format file or package canonically (or verify)
