@@ -57,7 +57,8 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
 /// Shared in-process `slime test --plan --json` entry point for CLI and MCP.
 pub(crate) fn test_plan_render(file: &str, offline: bool) -> Result<(i32, String), String> {
     let start = Instant::now();
-    let mut program = match compile_tests(file, false, offline, true, false, false) {
+    let compile = || compile_tests(file, false, offline, true, false, false);
+    let mut program = match crate::test_plan::prepare(true, compile) {
         Ok(program) => program,
         Err(CompileError::Diagnostics(diagnostics)) => return Ok((1, diagnostics)),
         Err(error) => return Err(error.into_message()),
@@ -85,6 +86,10 @@ pub(crate) fn test_plan_render(file: &str, offline: bool) -> Result<(i32, String
     Ok((code, summary))
 }
 
+fn can_plan(mode: Mode, sims: usize, gpu_oracle: bool, filter: &[String], save_run: Option<&str>) -> bool {
+    mode != Mode::Full && sims == 0 && !gpu_oracle && filter.is_empty() && save_run.is_none()
+}
+
 /// `slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle] [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]`
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_test(
@@ -110,7 +115,10 @@ pub fn cmd_test(
         run_tests(sims, program, file, filter, max_steps, jobs, backend, jit_verify, gpu_oracle, fuzz_cases,
                   seed, save_run, no_record, plan, json, start, summary)
     };
-    let compile = || compile_tests(file, locked, offline, json, watch, gpu_oracle);
+    let planning = can_plan(plan, sims, gpu_oracle, filter, save_run);
+    let compile = || crate::test_plan::prepare(planning, || {
+        compile_tests(file, locked, offline, json, watch, gpu_oracle)
+    });
     if watch {
         return crate::test_watch::run(
             file,
@@ -172,7 +180,9 @@ fn compile_tests(
     let mut sources = SourceMap::new();
     let mut lockfile = None;
     let (ast_names, mir, gpu, _loaded_libs): (Vec<_>, _, _, Vec<_>) = if let Some(pkg_dir) = resolve_package_dir(file) {
-        let pkg = compile_package_with_sources(
+        // Tests consume verified MIR, sources and graph metadata. They
+        // never publish package interfaces, including in watch mode.
+        let pkg = slime_pkg::check_package_with_target_and_features(
             &pkg_dir,
             &CompilePkgOptions {
                 target: TargetKind::Native,
@@ -181,6 +191,8 @@ fn compile_tests(
                 offline,
                 ..Default::default()
             },
+            None,
+            &[],
             &mut sources,
         )
         .map_err(|diags| CompileError::Diagnostics(render_mapped_diags(&sources, &diags, json)))?;
@@ -307,7 +319,7 @@ fn run_tests(
         (TestBackend::Jit, false) => "jit-v2",
         (TestBackend::Jit, true) => "jit-verify-v2",
     };
-    let can_plan = sims == 0 && plan != Mode::Full && !gpu_oracle && filter.is_empty() && save_run.is_none();
+    let can_plan = can_plan(plan, sims, gpu_oracle, filter, save_run);
     // Opening the store invalidates prior verdicts before execution. An
     // empty watched suite executes nothing, so defer eviction to publication.
     let mut cache = if can_plan && tests.is_empty() && !inputs.files.is_empty() {
