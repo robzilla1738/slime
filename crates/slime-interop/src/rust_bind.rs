@@ -620,6 +620,12 @@ pub fn discover_dep_rustdoc_jsons_with_features(
     }
     let mut pkg_specs: Option<HashMap<String, DepPkgSpec>> = None;
     let doc_dir = target_dir.join("doc");
+    let mut sorted_features: Vec<&str> = features.to_vec();
+    sorted_features.sort_unstable();
+    let expected_stamp = format!(
+        "default_features={default_features}\nfeatures={}\n",
+        sorted_features.join(",")
+    );
     while let Some(crate_name) = queue.pop_front() {
         if out.len() >= MAX_DEP_CRATES {
             warnings.push(format!(
@@ -632,7 +638,14 @@ pub fn discover_dep_rustdoc_jsons_with_features(
             continue;
         }
         let json_path = doc_dir.join(format!("{crate_key}.json"));
-        let raw_json = if json_path.is_file() {
+        let stamp_path = doc_dir.join(format!("{crate_key}.json.features"));
+        let cached_ok = json_path.is_file()
+            && match std::fs::read_to_string(&stamp_path) {
+                Ok(stamp) => stamp == expected_stamp,
+                // Allow pre-staged dep JSONs without a sidecar only for default features.
+                Err(_) => default_features && features.is_empty(),
+            };
+        let raw_json = if cached_ok {
             match std::fs::read_to_string(&json_path) {
                 Ok(s) => s,
                 Err(e) => {
@@ -669,10 +682,15 @@ pub fn discover_dep_rustdoc_jsons_with_features(
                 .arg(target_dir)
                 .args(["-p", &dep_pkg.spec]);
             if dep_pkg.is_workspace_member {
+                let resolved_refs: Vec<&str> = dep_pkg
+                    .resolved_features
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                validate_cargo_features(&resolved_refs)?;
                 cmd.arg("--no-default-features");
-                if !dep_pkg.resolved_features.is_empty() {
-                    cmd.arg("--features")
-                        .arg(dep_pkg.resolved_features.join(","));
+                if !resolved_refs.is_empty() {
+                    cmd.arg("--features").arg(resolved_refs.join(","));
                 }
             }
             let cmd_out = cmd
@@ -693,7 +711,7 @@ pub fn discover_dep_rustdoc_jsons_with_features(
                 ));
                 continue;
             }
-            match std::fs::read_to_string(&json_path) {
+            let s = match std::fs::read_to_string(&json_path) {
                 Ok(s) => s,
                 Err(e) => {
                     warnings.push(format!(
@@ -703,7 +721,14 @@ pub fn discover_dep_rustdoc_jsons_with_features(
                     ));
                     continue;
                 }
+            };
+            if let Err(e) = std::fs::write(&stamp_path, &expected_stamp) {
+                warnings.push(format!(
+                    "failed to write feature stamp `{}`: {e}",
+                    stamp_path.display()
+                ));
             }
+            s
         };
         let dep_doc = match parse_crate_doc(&crate_key, &raw_json) {
             Ok(d) => d,

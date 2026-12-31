@@ -814,4 +814,36 @@ pub fn opt_enabled() -> i32 { 2 }
         !dep_json.contains("legacy_only"),
         "default feature `bad_def` must not leak when `--no-default-features --features use_opt` is set"
     );
+
+    // Reusing target_dir with default features must regenerate instead of serving stale opt JSON.
+    let disc_def = discover_dep_rustdoc_jsons_with_features(
+        &root_json,
+        &ws.join("Cargo.toml"),
+        &target_dir,
+        true,
+        &[],
+    )
+    .expect("discover dep with default features");
+    assert!(disc_def.warnings.is_empty(), "unexpected warnings: {:?}", disc_def.warnings);
+    let dep_def = disc_def.jsons.get("dep_feat").expect("dep_feat default json missing");
+    assert!(
+        dep_def.contains("legacy_only") && !dep_def.contains("opt_enabled"),
+        "reusing target_dir for default features served stale opt dep_feat.json"
+    );
+
+    // Switching back to --no-default-features --features use_opt must regenerate again.
+    let disc_opt2 = discover_dep_rustdoc_jsons_with_features(
+        &root_json,
+        &ws.join("Cargo.toml"),
+        &target_dir,
+        false,
+        &["use_opt"],
+    )
+    .expect("discover dep with opt features again");
+    assert!(disc_opt2.warnings.is_empty(), "unexpected warnings: {:?}", disc_opt2.warnings);
+    let dep_opt2 = disc_opt2.jsons.get("dep_feat").expect("dep_feat opt json missing");
+    assert!(
+        dep_opt2.contains("opt_enabled") && !dep_opt2.contains("legacy_only"),
+        "reusing target_dir for use_opt served stale default dep_feat.json"
+    );
 }
