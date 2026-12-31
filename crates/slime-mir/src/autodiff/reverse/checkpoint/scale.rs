@@ -41,10 +41,10 @@ impl Scale {
     pub(super) fn emit(
         &self,
         ctx: &mut EmitCtx<'_>,
-        frame: LocalId,
+        frame: &Place,
         fields: &BTreeMap<usize, u32>,
     ) -> LocalId {
-        let value = Operand::Copy(Place::local(frame).field(fields[&self.source]));
+        let value = Operand::Copy(frame.clone().field(fields[&self.source]));
         let constant = Operand::Const(self.factor.clone());
         let ty = if matches!(self.factor, ConstValue::F32(_)) {
             Type::F32

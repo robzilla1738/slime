@@ -392,7 +392,7 @@ pub(super) fn emit_reverse_iter_frame(
     needs: &BTreeMap<BlockId, BTreeMap<usize, SavedNeed>>,
     guards: Option<&BTreeMap<BlockId, u32>>,
     slot_field: &BTreeMap<usize, u32>,
-    frame_local: LocalId,
+    frame: &Place,
     product: Option<(usize, LocalId)>,
     active_locals: &BTreeSet<LocalId>,
     adj_local: &BTreeMap<LocalId, LocalId>,
@@ -410,7 +410,7 @@ pub(super) fn emit_reverse_iter_frame(
                 needs,
                 &|sid| match product {
                     Some((slot, value)) if slot == sid => Some(Operand::copy_local(value)),
-                    _ => slot_field.get(&sid).map(|&f| Operand::Copy(Place::local(frame_local).field(f))),
+                    _ => slot_field.get(&sid).map(|&f| Operand::Copy(frame.clone().field(f))),
                 },
                 active_locals,
                 adj_local,
@@ -421,7 +421,7 @@ pub(super) fn emit_reverse_iter_frame(
             );
         };
         if let Some(fields) = guards {
-            let took = Operand::Copy(Place::local(frame_local).field(fields[&b]));
+            let took = Operand::Copy(frame.clone().field(fields[&b]));
             ctx.branch_if(took, reverse, |_| {});
         } else {
             reverse(ctx);
