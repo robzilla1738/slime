@@ -832,3 +832,44 @@ int main(void) {
     }
     fs::remove_dir_all(dir).expect("clean link fixture");
 }
+
+const HOSTS: [(&str, &str, &str); 2] = [
+    ("cc", "-std=c11", "client.c"),
+    ("c++", "-std=c++17", "client.cpp"),
+];
+
+#[test]
+fn c_and_cpp_resolve_the_native_targets_stack_probe() {
+    let dir = std::env::temp_dir().join(format!("slime-stack-probe-{}", std::process::id()));
+    fs::create_dir(&dir).expect("create stack probe fixture");
+    // Keep the probe independent of changes to Slime's aggregate lowering.
+    // A stack frame this large requires the target CRT's stack probe on x64 Windows.
+    fs::write(
+        dir.join("probe.c"),
+        "int probe(int index) { volatile char page[16384]; page[index] = 42; return page[index]; }\n",
+    )
+    .expect("write probe");
+    run(Command::new("clang").current_dir(&dir).args([
+        "-target",
+        slime_llvm::emit::host_triple(),
+        "-std=c11",
+        "-O0",
+        "-c",
+        "probe.c",
+        "-o",
+        "probe.o",
+    ]));
+    let exe = format!("probe-host{}", std::env::consts::EXE_SUFFIX);
+    for (compiler, standard, file) in HOSTS {
+        fs::write(
+            dir.join(file),
+            "#ifdef __cplusplus\nextern \"C\"\n#endif\nint probe(int);\nint main(void) { return probe(8192) != 42; }\n",
+        )
+        .expect("write caller");
+        run(Command::new(compiler).current_dir(&dir).args([
+            standard, "-Wall", "-Werror", file, "probe.o", "-o", &exe,
+        ]));
+        run(&mut Command::new(dir.join(&exe)));
+    }
+    fs::remove_dir_all(dir).expect("clean stack probe fixture");
+}
