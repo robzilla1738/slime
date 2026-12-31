@@ -660,6 +660,22 @@
   }
  },
  "active": {
+  "F03": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/F03-execute-one-source-everywhere",
+   "commit": "8e2eaa378d90e388aa780525536da059080dbd2d",
+   "evidence": "docs/v0.1.0/evidence/orders/F03/README.md",
+   "returned": "PR #542 (8e2eaa37): (1) Live Metal 4 GPU race condition in bench/v010/f03/live_metal_and_parallel.m:288-301 (stage_render_resident): dispatched across 2 threadgroups (256 threads) with NO barrier between all threads clearing rgb[off]=12 and gid==0 writing top-8 pixels (24,192,255) \u2014 reproduced rgb_exact=0 all_exact=0 live on Apple M5 Max during verify_f03.mjs; (2) Blind adversarial test review_birch_f03_adversarial.mjs (10/13 passed, 3 failed) caught 3 fail-closed bugs in apps/dispatch/compute/live-graph.mjs: (a) limits.maxGpuBufferBytes=NaN bypasses budget check (est > NaN is false); (b) forced mode='browser_wasm' without wasmDispatch silently falls back to JS loop; (c) inspectFirstDivergence accepts workgroupSize<=0 producing Infinity/NaN.",
+   "since": "2026-12-31T21:37:21Z",
+   "submitted": "2026-12-31T21:51:01Z",
+   "until": "2027-01-01T09:55:38Z",
+   "writes": [
+    "apps/dispatch/compute",
+    "apps/dispatch/web",
+    "bench/v010/f03",
+    "docs/v0.1.0/evidence/orders/F03"
+   ]
+  },
   "Q03": {
    "agent": "helium-y10",
    "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
@@ -1329,20 +1345,6 @@
   }
  },
  "review": {
-  "F03": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/F03-execute-one-source-everywhere",
-   "commit": "8e2eaa378d90e388aa780525536da059080dbd2d",
-   "evidence": "docs/v0.1.0/evidence/orders/F03/README.md",
-   "since": "2026-12-31T21:37:21Z",
-   "submitted": "2026-12-31T21:51:01Z",
-   "writes": [
-    "apps/dispatch/compute",
-    "apps/dispatch/web",
-    "bench/v010/f03",
-    "docs/v0.1.0/evidence/orders/F03"
-   ]
-  },
   "M04": {
    "agent": "helium-g08",
    "branch": "v0.1.0/work/M04-spread-one-program-across-many-machines",
