@@ -1,0 +1,69 @@
+//! Rank-ordered deterministic collectives with strict non-finite checks.
+
+use super.graph.{ClusterError, cluster_err}
+
+@no_alloc
+fn is_finite_f64(x: f64) -> bool {
+    x == x && abs(x) <= 1.7976931348623157e308f64
+}
+
+/// Rank-ordered Neumaier-compensated AllReduce sum across `world` contiguous rank slices.
+pub fn all_reduce_sum_f64(flat: [f64], world: usize, elem_len: usize) -> Result<Vec<f64>, ClusterError> {
+    if world == 0usize || elem_len == 0usize || flat.len() % world != 0usize || flat.len() / world != elem_len {
+        return Err(cluster_err(.ShapeMismatch, flat.len(), 1u32))
+    }
+    let mut out = Vec.with_capacity(elem_len)
+    let mut i = 0usize
+    while i < elem_len {
+        let mut sum = 0.0f64
+        let mut comp = 0.0f64
+        let mut r = 0usize
+        while r < world {
+            let x = flat[r * elem_len + i]
+            if !is_finite_f64(x) { return Err(cluster_err(.NonFiniteValue, r * elem_len + i, 2u32)) }
+            let t = sum + x
+            if !is_finite_f64(t) { return Err(cluster_err(.NonFiniteValue, r * elem_len + i, 2u32)) }
+            if abs(sum) >= abs(x) { comp = comp + ((sum - t) + x) } else { comp = comp + ((x - t) + sum) }
+            if !is_finite_f64(comp) { return Err(cluster_err(.NonFiniteValue, r * elem_len + i, 2u32)) }
+            sum = t
+            r += 1usize
+        }
+        let res = sum + comp
+        if !is_finite_f64(res) { return Err(cluster_err(.NonFiniteValue, i, 2u32)) }
+        out.push(res)
+        i += 1usize
+    }
+    Ok(out)
+}
+
+pub fn all_gather_f64(flat: [f64], world: usize, elem_len: usize) -> Result<Vec<f64>, ClusterError> {
+    if world == 0usize || elem_len == 0usize || flat.len() % world != 0usize || flat.len() / world != elem_len {
+        return Err(cluster_err(.ShapeMismatch, flat.len(), 3u32))
+    }
+    let mut out = Vec.with_capacity(flat.len())
+    let mut i = 0usize
+    while i < flat.len() {
+        if !is_finite_f64(flat[i]) { return Err(cluster_err(.NonFiniteValue, i, 4u32)) }
+        out.push(flat[i])
+        i += 1usize
+    }
+    Ok(out)
+}
+
+pub fn broadcast_f64(src: [f64], world: usize) -> Result<Vec<f64>, ClusterError> {
+    if world == 0usize || src.len() == 0usize {
+        return Err(cluster_err(.Empty, world, 5u32))
+    }
+    let mut out = Vec.with_capacity(src.len() * world)
+    let mut r = 0usize
+    while r < world {
+        let mut i = 0usize
+        while i < src.len() {
+            if !is_finite_f64(src[i]) { return Err(cluster_err(.NonFiniteValue, i, 6u32)) }
+            out.push(src[i])
+            i += 1usize
+        }
+        r += 1usize
+    }
+    Ok(out)
+}
