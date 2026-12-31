@@ -2270,7 +2270,16 @@ slime_io_err_t slime_net_v1_wait(
         }
 
         int hooked = 0;
-        if (deadline_ns != 0) {
+        int fast_n = 0;
+#if defined(SLIME_NET_KQUEUE)
+        struct kevent evs[128];
+        struct timespec ts_zero = { 0, 0 };
+        if (deadline_ns != 0) fast_n = kevent(rfd, NULL, 0, evs, 128, &ts_zero);
+#else
+        struct epoll_event evs[128];
+        if (deadline_ns != 0) fast_n = epoll_wait(rfd, evs, 128, 0);
+#endif
+        if (deadline_ns != 0 && fast_n == 0) {
             net_waiter_t waiter;
             int any_closing = 0;
             pthread_mutex_lock(&net->mu);
@@ -2324,7 +2333,6 @@ slime_io_err_t slime_net_v1_wait(
         }
 
 #if defined(SLIME_NET_KQUEUE)
-        struct kevent evs[128];
         struct timespec ts = { 0, 0 };
         const struct timespec *tsp = NULL;
         if (deadline_ns == 0 || hooked) {
@@ -2334,7 +2342,7 @@ slime_io_err_t slime_net_v1_wait(
             ts.tv_nsec = (long)(rem_ns % 1000000000ULL);
             tsp = &ts;
         }
-        int n = kevent(rfd, NULL, 0, evs, 128, tsp);
+        int n = fast_n > 0 ? fast_n : kevent(rfd, NULL, 0, evs, 128, tsp);
         if (n < 0) {
             if (errno == EINTR) {
                 slime_net_signal_wake_fn sw = atomic_load_explicit(&g_signal_wake_hook, memory_order_acquire);
@@ -2366,9 +2374,8 @@ slime_io_err_t slime_net_v1_wait(
             }
         }
 #else
-        struct epoll_event evs[128];
         int wait_ms = hooked ? 0 : timeout_ms;
-        int n = epoll_wait(rfd, evs, 128, wait_ms);
+        int n = fast_n > 0 ? fast_n : epoll_wait(rfd, evs, 128, wait_ms);
         if (n < 0) {
             if (errno == EINTR) {
                 slime_net_signal_wake_fn sw = atomic_load_explicit(&g_signal_wake_hook, memory_order_acquire);

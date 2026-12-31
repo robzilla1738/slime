@@ -606,6 +606,9 @@ impl<'a> Lexer<'a> {
                     }
                     '\\' => {
                         if let Some(escaped) = self.scan_escape(start) {
+                            if interpolate && matches!(escaped, '{' | '}') {
+                                value.push(escaped);
+                            }
                             value.push(escaped);
                         }
                     }
@@ -672,6 +675,9 @@ impl<'a> Lexer<'a> {
                     }
                     '\\' => {
                         if let Some(escaped) = self.scan_escape(start) {
+                            if interpolate && matches!(escaped, '{' | '}') {
+                                value.push(escaped);
+                            }
                             value.push(escaped);
                         }
                     }
@@ -965,6 +971,23 @@ fn is_ident_continue(ch: char) -> bool {
     ch == '_' || ch.is_ascii_alphanumeric()
 }
 
+/// Decodes Edition 0.5 doubled literal braces (`{{`/`}}`) back to `{`/`}` for
+/// non-interpolated string token positions (patterns, test names, extern ABIs).
+pub(crate) fn unescape_v05_braces(s: String) -> String {
+    if !s.contains("{{") && !s.contains("}}") {
+        return s;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if (ch == '{' || ch == '}') && chars.peek() == Some(&ch) {
+            let _ = chars.next();
+        }
+        out.push(ch);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1061,5 +1084,96 @@ mod tests {
         let (kc, ec) = kinds("'a' '\\n' '\\''");
         assert_eq!(ec, 0);
         assert_eq!(kc, vec![TokenKind::Char('a'), TokenKind::Char('\n'), TokenKind::Char('\'')]);
+    }
+
+    #[test]
+    fn edition_05_unicode_and_hex_brace_escapes_stay_literal() {
+        for (src, expected) in [
+            (r#"fn f() -> str { "\u{7b}" }"#, "{"),
+            (r#"fn f() -> str { "\u{7d}" }"#, "}"),
+            (r#"fn f() -> str { "\x7b" }"#, "{"),
+            (r#"fn f() -> str { "\x7d" }"#, "}"),
+            (r#"fn f() -> str { "\u{007b}x\u{007d}" }"#, "{x}"),
+        ] {
+            let parsed = crate::parse_with_edition(FileId(0), src, crate::Edition::V05);
+            assert!(
+                !parsed.diagnostics.has_errors(),
+                "unexpected errors for {src}: {:?}",
+                parsed.diagnostics.as_slice()
+            );
+            let crate::ast::ItemKind::Fn(f) = &parsed.module.items[0].kind else {
+                panic!("expected fn");
+            };
+            let Some(crate::ast::ExprKind::Literal(crate::ast::Literal::String(val))) =
+                f.body.as_ref().and_then(|b| b.tail.as_ref()).map(|e| &e.kind)
+            else {
+                panic!("expected literal string for {src}, got {:?}", f.body);
+            };
+            assert_eq!(val, expected, "source: {src}");
+        }
+
+        // Mixed escaped unicode brace + interpolations + literal `{{b}}`.
+        let mixed = r#"fn f(a: i32, c: i32) -> String { "\u{7b}{a}{{b}}{c}\u{7d}" }"#;
+        let parsed = crate::parse_with_edition(FileId(0), mixed, crate::Edition::V05);
+        assert!(!parsed.diagnostics.has_errors(), "{:?}", parsed.diagnostics.as_slice());
+
+        // Pattern string with `\u{7b}` matches literal `{`.
+        let pat_src = r#"fn f(s: str) -> i32 { match s { "\u{7b}" => 1, _ => 0 } }"#;
+        let pat_parsed = crate::parse_with_edition(FileId(0), pat_src, crate::Edition::V05);
+        assert!(!pat_parsed.diagnostics.has_errors(), "{:?}", pat_parsed.diagnostics.as_slice());
+        let crate::ast::ItemKind::Fn(pf) = &pat_parsed.module.items[0].kind else {
+            panic!("expected fn");
+        };
+        let Some(crate::ast::ExprKind::Match { arms, .. }) =
+            pf.body.as_ref().and_then(|b| b.tail.as_ref()).map(|e| &e.kind)
+        else {
+            panic!("expected match");
+        };
+        let crate::ast::PatternKind::Literal {
+            lit: crate::ast::Literal::String(pat_val),
+            ..
+        } = &arms[0].pattern.kind
+        else {
+            panic!("expected literal string pattern");
+        };
+        assert_eq!(pat_val, "{");
+
+        // Negative controls: unescaped `{x}` still interpolates; `\\u{7b}` is literal `\\u` + `{7b}` (error).
+        let interp = crate::parse_with_edition(
+            FileId(0),
+            r#"fn f(x: i32) -> String { "{x}" }"#,
+            crate::Edition::V05,
+        );
+        assert!(!interp.diagnostics.has_errors());
+        let crate::ast::ItemKind::Fn(fi) = &interp.module.items[0].kind else {
+            panic!("expected fn");
+        };
+        assert!(matches!(
+            fi.body.as_ref().and_then(|b| b.tail.as_ref()).map(|e| &e.kind),
+            Some(crate::ast::ExprKind::FormatString { .. })
+        ));
+        let escaped_bs = crate::parse_with_edition(
+            FileId(0),
+            r#"fn f() -> String { "\\u{7b}" }"#,
+            crate::Edition::V05,
+        );
+        let crate::ast::ItemKind::Fn(fb) = &escaped_bs.module.items[0].kind else {
+            panic!("expected fn");
+        };
+        assert!(
+            matches!(
+                fb.body.as_ref().and_then(|b| b.tail.as_ref()).map(|e| &e.kind),
+                Some(crate::ast::ExprKind::FormatString { parts })
+                    if matches!(parts.first(), Some(crate::ast::FormatPart::Literal(s)) if s == r"\u")
+            ),
+            "expected `\\\\u{{7b}}` to interpolate `{{7b}}`, got {:?}",
+            fb.body
+        );
+        let escaped_bs_bad = crate::parse_with_edition(
+            FileId(0),
+            r#"fn f() -> String { "\\u{7b +}" }"#,
+            crate::Edition::V05,
+        );
+        assert!(escaped_bs_bad.diagnostics.has_errors(), "expected error for `\\\\u{{7b +}}`");
     }
 }

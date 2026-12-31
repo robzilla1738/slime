@@ -6,16 +6,16 @@ This chapter equips a second independent small front end (roadmap order `Y11`) t
 
 A clean-room front end reads these exact files in order:
 
-1. **Lexical tokens & keywords**: `docs/spec/01-grammar-and-types.md` §1 + generated [`trap-codes-and-abi.md`](../generated/trap-codes-and-abi.md) (exact keyword list from `crates/slime-syntax/src/token.rs`).
+1. **Lexical tokens & keywords**: `docs/spec/01-grammar-and-types.md` §1 + generated [`trap-codes-and-abi.md`](generated/trap-codes-and-abi.md) (exact keyword list from `crates/slime-syntax/src/token.rs`).
 2. **Grammar & editions**: `docs/spec/01-grammar-and-types.md` §2 + [`10-editions-and-compat.md`](10-editions-and-compat.md) (`0.4` vs `0.5` string interpolation and `Console` effect rules).
 3. **Types, numeric semantics & conversions**: `docs/spec/01-grammar-and-types.md` §3 + `docs/spec/06-portable-stdlib.md` + `docs/spec/07-streaming-and-codecs.md`.
 4. **Ownership, views, exclusivity, `columns<T>`, `table<T>`, `@linear`, `@no_alloc`**: `docs/spec/02-memory-and-tables.md`.
 5. **Concurrency & structured tasks**: [`08-concurrency-model.md`](08-concurrency-model.md).
 6. **GPU shaders & compute graphs**: `docs/spec/03-gpu-and-shaders.md`.
 7. **Capabilities, replay, `forall`, `std.verify`, `@world`**: `docs/spec/04-capabilities-and-worlds.md`.
-8. **Cartridges, ABI, stability tiers, CLI**: `docs/spec/05-interop-and-budgets.md` + [`09-abi-and-stability.md`](09-abi-and-stability.md) + generated [`targets.md`](../generated/targets.md) & [`cli-and-mcp.md`](../generated/cli-and-mcp.md).
-9. **Diagnostic catalog**: generated [`diagnostics.md`](../generated/diagnostics.md) (100% of codes emitted in `crates/`).
-10. **Numbered rules, Core Slime, and tests**: generated [`rule-index.md`](../generated/rule-index.md) backed by `docs/spec/rules.toml`.
+8. **Cartridges, ABI, stability tiers, CLI**: `docs/spec/05-interop-and-budgets.md` + [`09-abi-and-stability.md`](09-abi-and-stability.md) + generated [`targets.md`](generated/targets.md) & [`cli-and-mcp.md`](generated/cli-and-mcp.md).
+9. **Diagnostic catalog**: generated [`diagnostics.md`](generated/diagnostics.md) (100% of codes emitted in `crates/`).
+10. **Numbered rules, Core Slime, and tests**: generated [`rule-index.md`](generated/rule-index.md) backed by `docs/spec/rules.toml`.
 
 ## 2. Core Slime v1 Rule Correspondence (`SL-FES-002`)
 
@@ -51,6 +51,6 @@ To achieve >= 98% conformance against `conformance/table.toml` without hidden co
 Disclosed honestly so `Y11` knows exactly what sits outside Core Slime v1:
 
 - Core Slime v1 intentionally omits traits, generics, closures, strings, `Map`/`Set`, `table<T>`/`columns<T>`, `@linear`, `@no_alloc`, `@gpu`, `forall`/`std.verify`, capabilities beyond `Clock`, blocking channel waits, and arbitrary thread interleavings.
-- `conformance/table.toml` contains a small set of recorded backend `[[gaps]]` (exact count in [`facts.json`](../generated/facts.json)).
+- `conformance/table.toml` contains a small set of recorded backend `[[gaps]]` (exact count in [`facts.json`](generated/facts.json)).
 - `docs/spec/01-grammar-and-types.md` §2 EBNF predates `defer`/`errdefer` and `@when(...)`/`when` conditional syntax; normative grammar notes in `01#1.2` / `01#2` and `docs/spec/generated/trap-codes-and-abi.md` carry the exact generated keyword list.
-- Full `08..11` promotion into top-level `docs/spec/08-*.md`..`11-*.md` (so `conformance/SPEC_RULES.md` indexes them directly alongside `00..07`) waits for PR #186's `conformance/` changes to merge onto `v0.1.0/integration`.
+- Chapters `08..11` live at top-level `docs/spec/08-*.md`..`11-*.md` and are indexed directly alongside `00..07` by both `conformance/SPEC_RULES.md` and `docs/spec/generated/rule-index.md`.
