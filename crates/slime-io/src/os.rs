@@ -1226,14 +1226,56 @@ impl ProcessCap for OsProcess {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(map_io_err)?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(stdin_data).map_err(map_io_err)?;
-        }
-        let output = child.wait_with_output().map_err(map_io_err)?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (out_bytes, err_bytes) = std::thread::scope(|s| {
+            let writer = s.spawn(move || {
+                if let Some(mut pipe) = stdin {
+                    if !stdin_data.is_empty() {
+                        // A child may exit before draining stdin; let exit status and stderr stand.
+                        if let Err(err) = pipe.write_all(stdin_data) {
+                            if err.kind() != io::ErrorKind::BrokenPipe {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            });
+            let out_reader = s.spawn(move || -> io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                if let Some(mut pipe) = stdout {
+                    pipe.read_to_end(&mut buf)?;
+                }
+                Ok(buf)
+            });
+            let err_reader = s.spawn(move || -> io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                if let Some(mut pipe) = stderr {
+                    pipe.read_to_end(&mut buf)?;
+                }
+                Ok(buf)
+            });
+            let write_res = writer
+                .join()
+                .map_err(|_| IoError::new(IoErrorKind::Io, "stdin writer panicked"))?;
+            let out = out_reader
+                .join()
+                .map_err(|_| IoError::new(IoErrorKind::Io, "stdout reader panicked"))?
+                .map_err(map_io_err)?;
+            let err = err_reader
+                .join()
+                .map_err(|_| IoError::new(IoErrorKind::Io, "stderr reader panicked"))?
+                .map_err(map_io_err)?;
+            write_res.map_err(map_io_err)?;
+            Ok::<_, IoError>((out, err))
+        })?;
+        let status = child.wait().map_err(map_io_err)?;
         Ok(ProcessOutput {
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: output.stdout,
-            stderr: output.stderr,
+            exit_code: status.code().unwrap_or(-1),
+            stdout: out_bytes,
+            stderr: err_bytes,
         })
     }
 }

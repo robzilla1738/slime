@@ -1,0 +1,1 @@
+{"ok":true,"action":"inspect","file":"nb.slime","cells":[{"id":"data","title":"Samples","view":"plot","defines":["xs"],"deps":[],"start_line":2,"end_line":4},{"id":"out","title":null,"view":"value","defines":["n"],"deps":["data"],"start_line":5,"end_line":7}]}

@@ -3,6 +3,7 @@
 mod behavior_diff;
 mod cap_providers;
 mod cartridge;
+mod child_scope;
 mod ci;
 mod cli;
 mod codegen_explain;
@@ -38,6 +39,7 @@ mod program_inputs;
 mod portable_case;
 mod prop_test;
 mod replay;
+mod scripting;
 mod snapshot_test;
 mod specializations;
 mod templates;

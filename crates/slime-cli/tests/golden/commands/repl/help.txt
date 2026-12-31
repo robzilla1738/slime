@@ -1,0 +1,3 @@
+slime repl [--use CAP]... [--grant-fs DIR [--grant-fs-ro]] [--grant-net SPEC] [--grant-db PATH]
+       [--io-mode os|memory|recorded|failing] [--strict] [--json]
+                                                 Checked interactive prompt with snapshots and grants

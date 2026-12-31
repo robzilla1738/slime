@@ -1,0 +1,5 @@
+slime script <run|check|compile|lock|effects> <file.slime> [--backend vm|jit|native]
+         [--locked] [--offline] [--release|--dev] [--opt size|speed] [-o PATH]
+         [--grant-fs DIR [--grant-fs-ro]] [--grant-net SPEC] [--grant-db PATH]
+         [--io-mode os|memory|recorded|failing] [--json] [-- <args>...]
+                                                 Single-file script runner, lockfile, and native compiler

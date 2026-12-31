@@ -1,0 +1,5 @@
+slime notebook <run|replay|inspect|edit|step-back> <file.slime> [--state PATH] [--cell ID]
+           [--code SRC] [--steps N] [--expect-digest HEX] [--use CAP]...
+           [--grant-fs DIR [--grant-fs-ro]] [--grant-net SPEC] [--grant-db PATH]
+           [--io-mode os|memory|recorded|failing] [--json]
+                                                 Snapshot notebook stored as a normal Slime file

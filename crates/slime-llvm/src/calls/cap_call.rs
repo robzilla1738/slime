@@ -637,6 +637,57 @@ impl<'a> FnEmitter<'a> {
                     self.cap_store_result_unit(d, &rc)?;
                 }
             }
+            ("Process", "child_run_piped") => {
+                let (sh, _) = self.eval_operand(&args[0])?;
+                let (cp, cl) = self.cap_slice_parts(&args[1])?;
+                let (ap, al) = self.cap_slice_parts(&args[2])?;
+                let (ip, il) = self.cap_slice_parts(&args[3])?;
+                let (tmo, _) = self.eval_operand(&args[4])?;
+                let (maxb, _) = self.eval_operand(&args[5])?;
+                let out_h = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store i64 0, ptr {out_h}");
+                let rc = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {rc} = call i32 @{sym}(i64 {sh}, ptr {cp}, i64 {cl}, ptr {ap}, i64 {al}, ptr {ip}, i64 {il}, i64 {tmo}, i64 {maxb}, ptr {out_h})"
+                );
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_h, "i64")?;
+                }
+            }
+            ("Process", "child_pipe_exit_code") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let r = self.next_tmp();
+                let _ = writeln!(self.out, "  {r} = call i32 @{sym}(i64 {h})");
+                if let Some(d) = dst {
+                    let (dp, dty) = self.place_address(d, crate::emit::view::Access::Write)?;
+                    self.store_place(d, &dp, &dty, &r);
+                }
+            }
+            ("Process", "child_pipe_stdout" | "child_pipe_stderr") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let out_p = self.cap_alloc_slot("ptr");
+                let out_l = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store ptr null, ptr {out_p}");
+                let _ = writeln!(self.out, "  store i64 0, ptr {out_l}");
+                let _ = writeln!(self.out, "  call void @{sym}(i64 {h}, ptr {out_p}, ptr {out_l})");
+                if let Some(d) = dst {
+                    let dty = self.place_ty_for_cap(d)?;
+                    let (dp, _) = self.place_address(d, crate::emit::view::Access::Write)?;
+                    self.cap_fill_byte_table_direct(&dp, &dty, &out_p, &out_l)?;
+                }
+                let bp = self.next_tmp();
+                let _ = writeln!(self.out, "  {bp} = load ptr, ptr {out_p}");
+                let _ = writeln!(self.out, "  call void @slime_cap_process_free_buf(ptr {bp})");
+            }
+            ("Process", "child_pipe_free") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h})");
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
+                }
+            }
             ("Stdio", "read_bytes") => {
                 let (limit, _) = self.eval_operand(&args[0])?;
                 let out_p = self.cap_alloc_slot("ptr");

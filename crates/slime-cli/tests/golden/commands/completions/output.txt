@@ -1,0 +1,138 @@
+_slime_completions() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  local cmd="${COMP_WORDS[1]}"
+  if [[ $COMP_CWORD -eq 1 ]]; then
+    COMPREPLY=( $(compgen -W "add audit bind branch build check ci compare completions context dap dev diff expand explain fix fmt gpu guide inspect keep lsp map mcp new notebook observe open package prove publish query repl replay restore rewind run script size test upgrade upgrade-diff vendor verify yank --help --version" -- "$cur") )
+    return 0
+  fi
+  case "$cmd" in
+    add)
+      COMPREPLY=( $(compgen -W "--c --name --path --rev --registry --pubkey --cap --allow-trusted --json" -- "$cur") )
+      ;;
+    audit)
+      COMPREPLY=( $(compgen -W "--trusted --json" -- "$cur") )
+      ;;
+    bind)
+      COMPREPLY=( $(compgen -W "--rust --out -o --name --lib --link --umbrella --max-workers --max-queue --allow-unsafe --no-default-features --json" -- "$cur") )
+      ;;
+    branch)
+      COMPREPLY=( $(compgen -W "--tape --candidate --after --init --step --params --candidate-params --observe --json" -- "$cur") )
+      ;;
+    build)
+      COMPREPLY=( $(compgen -W "--target --backend --lib --window --release --dev --debug --no-strip --opt --codegen-units --target-cpu --target-triple --features --simd128 --no-simd128 --host-allocator --record-runtime --record --fault-inject --pgo-generate --pgo-use --locked --offline --emit-iface --reuse --out -o --emit-llvm --emit-shaders --emit-glsl-es --emit-compute --bundle-html --budget-bytes --gzip-budget-bytes --budget-kib --budget-kb --gzip-budget-kib --gzip-budget-kb --spirv-y-up --spirv-y-down --spirv-combined-samplers --json" -- "$cur") )
+      ;;
+    check)
+      COMPREPLY=( $(compgen -W "--locked --offline --watch --stdin --json --grouped --target --target-triple --features --release" -- "$cur") )
+      ;;
+    ci)
+      COMPREPLY=( $(compgen -W "--plan --base --json --shadow-tip --assume-changed" -- "$cur") )
+      ;;
+    compare)
+      COMPREPLY=( $(compgen -W "--tape --after --init --step --params --candidate-params --observe --json" -- "$cur") )
+      ;;
+    completions)
+      COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") )
+      ;;
+    context)
+      COMPREPLY=( $(compgen -W "--tokens --path --target --json" -- "$cur") )
+      ;;
+    dap)
+      COMPREPLY=( $(compgen -W "--live --fn --arg --capture --no-capture --gpu-kernel --workgroups --dwarf --optimized" -- "$cur") )
+      ;;
+    dev)
+      COMPREPLY=( $(compgen -W "--fn --once --watch --max-reloads --allow-reset --json" -- "$cur") )
+      ;;
+    diff)
+      COMPREPLY=( $(compgen -W "--case --prefix --reduce --keep-baseline --json" -- "$cur") )
+      ;;
+    expand)
+      COMPREPLY=( $(compgen -W "--target --origins --sizes --json --out" -- "$cur") )
+      ;;
+    explain)
+      COMPREPLY=( $(compgen -W "--list --json --fn --target --opt --target-cpu --simd128 --no-simd128" -- "$cur") )
+      ;;
+    fix)
+      COMPREPLY=( $(compgen -W "--plan --edition --json" -- "$cur") )
+      ;;
+    fmt)
+      COMPREPLY=( $(compgen -W "--check --json" -- "$cur") )
+      ;;
+    gpu)
+      COMPREPLY=( $(compgen -W "--json" -- "$cur") )
+      ;;
+    guide)
+      COMPREPLY=( $(compgen -W "--section --list --json" -- "$cur") )
+      ;;
+    inspect)
+      COMPREPLY=( $(compgen -W "--type --target --json" -- "$cur") )
+      ;;
+    keep)
+      COMPREPLY=( $(compgen -W "--bundle --fixture --max-opens --expect --out -o --reduce-with --replay --file --name --stdout --tape --candidate --after --init --step --params --candidate-params --observe --sims --source --original --json" -- "$cur") )
+      ;;
+    map)
+      COMPREPLY=( $(compgen -W "--sig --path --json" -- "$cur") )
+      ;;
+    new)
+      COMPREPLY=( $(compgen -W "--template -t" -- "$cur") )
+      ;;
+    notebook)
+      COMPREPLY=( $(compgen -W "--state --cell --code --steps --expect-digest --use --io-mode --grant-fs --grant-fs-ro --grant-net --grant-db --record-io --replay-io --json run replay inspect edit step-back" -- "$cur") )
+      ;;
+    observe)
+      COMPREPLY=( $(compgen -W "--format --service --version --slow-ms --view --compare --expect-cause --tenant --secret --out --json export profile verify-isolation" -- "$cur") )
+      ;;
+    open)
+      COMPREPLY=( $(compgen -W "--json" -- "$cur") )
+      ;;
+    package)
+      COMPREPLY=( $(compgen -W "--format --name --id --version --description --categories --icon --binary --include --triple --target-triple --no-window --out --sign-cmd --json" -- "$cur") )
+      ;;
+    prove)
+      COMPREPLY=( $(compgen -W "--history --policy --jobs --require-approved --candidate --source --original --expect --emit-test --continue --sims --json" -- "$cur") )
+      ;;
+    publish)
+      COMPREPLY=( $(compgen -W "--dry-run --baseline --json" -- "$cur") )
+      ;;
+    query)
+      COMPREPLY=( $(compgen -W "--fn --explain-allocation --offset --name --query --expect-sha256 --apply --at --target --json" -- "$cur") )
+      ;;
+    repl)
+      COMPREPLY=( $(compgen -W "--use --io-mode --grant-fs --grant-fs-ro --grant-net --grant-db --record-io --replay-io --strict --json" -- "$cur") )
+      ;;
+    replay)
+      COMPREPLY=( $(compgen -W "--tape --tick --init --step --params --json" -- "$cur") )
+      ;;
+    rewind)
+      COMPREPLY=( $(compgen -W "--request --at --step-back --json" -- "$cur") )
+      ;;
+    run)
+      COMPREPLY=( $(compgen -W "--fn --arg --backend --jit-verify --save-run --record --record-policy --record-out --record-clock --no-record --io-mode --grant-fs --grant-fs-ro --grant-net --grant-db --record-io --replay-io --json" -- "$cur") )
+      ;;
+    script)
+      COMPREPLY=( $(compgen -W "--backend --locked --offline --release --dev --opt -o --out --io-mode --grant-fs --grant-fs-ro --grant-net --grant-db --record-io --replay-io --json run check compile lock effects" -- "$cur") )
+      ;;
+    size)
+      COMPREPLY=( $(compgen -W "--asset --why --attribution --diff-causes --source --old-source --bundle-dir --old-bundle-dir --manifest --opt --markdown --max-growth-bytes --max-growth-pct --target --target-triple --features --ledger --diff --budget-bytes --gzip-budget-bytes --budget-kib --budget-kb --gzip-budget-kib --gzip-budget-kb --json" -- "$cur") )
+      ;;
+    test)
+      COMPREPLY=( $(compgen -W "--sims --watch --plan --reuse --all --fresh --filter --backend --max-steps --jobs --jit-verify --gpu-oracle --fuzz-cases --seed --locked --offline --save-run --no-record --candidate --json" -- "$cur") )
+      ;;
+    upgrade)
+      COMPREPLY=( $(compgen -W "--advisories --advisory-sig --advisory-pubkey --min-seq --check --json" -- "$cur") )
+      ;;
+    upgrade-diff)
+      COMPREPLY=( $(compgen -W "--baseline --consumer --repin --json" -- "$cur") )
+      ;;
+    vendor)
+      COMPREPLY=( $(compgen -W "--into" -- "$cur") )
+      ;;
+    verify)
+      COMPREPLY=( $(compgen -W "--strict --forbid-trusted --json" -- "$cur") )
+      ;;
+    yank)
+      COMPREPLY=( $(compgen -W "--registry" -- "$cur") )
+      ;;
+  esac
+  return 0
+}
+complete -F _slime_completions slime
