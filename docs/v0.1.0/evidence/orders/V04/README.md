@@ -273,3 +273,18 @@ Full SHA-256 hashes from Round 4 `run_v04_proof.py` (`ii5sdsnpghfaem6beftcb`):
 - **`<= 2%` binary growth:** **MET for BOTH Slime-only PGO (`-0.20%` / `+1.20%`) AND Slime + C-PGO `-Os` (`-3.00%` / `+0.80%`).**
 - **`>= 10%` wall speedup target:** **still `--missed`** (SQLite FULL `fsync` dominates wall time; `order_service` C-PGO improved `+0.03% -> +6.51%` wall / `+6.96%` rps / `+3.70%` CPU).
 - **Killed E2B sandboxes (`slime-linux-x64-v2`):** `i3ffe62l9n8si41ob88ep`, `iml9ulx2tmhxq1dsy84ug`, `idpd6a1y7j9apthutzsd8`, `ig2o6egqzm54vqnd7hxxd`, `ii5sdsnpghfaem6beftcb`.
+
+### Round 5 native archive target identity
+
+This revision follows [PR #316](https://github.com/robzilla1738/slime/pull/316). The reviewer reproduced a missing target field at `458ab4f0` with the host requested implicitly. Record the compiler host when the caller leaves the native triple empty. An explicit triple is validated before use. Live and finalized SLMRUN02 archives share the same header writer.
+
+On Apple Silicon, 23 tests passed across the five binaries below, including foreign-target rejection. The runtime contract check passed at the unchanged ceiling. The writer now reuses the existing live-file cleanup after successful publication and fails a zero-byte write instead of spinning. The speed target above remains open.
+
+```sh
+python3 -B runtime/tools/amalgamate.py --check
+python3 -B runtime/contracts/check_contracts.py --trusted-only
+cargo test --locked --offline --no-fail-fast \
+  -p slime-llvm --test v04_pgo --test v04_review_adversarial --test t14_native_record_link \
+  -p slime-cli --test v04_pgo_cli --test t14b_cli_record_e2e -- --test-threads=1
+git diff --check 6788a5b2 HEAD
+```

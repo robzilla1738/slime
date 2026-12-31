@@ -79,10 +79,8 @@ static int write_all_fd(int fd, const void *buf, size_t n) {
     size_t done = 0u;
     while (done < n) {
         ssize_t w = write(fd, p + done, n - done);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return -1;
         done += (size_t)w;
     }
     return 0;
@@ -132,16 +130,14 @@ static void append_live_frames_enc(void) {
 
 static char *build_slmrun02_header(int live, size_t *out_len) {
     rec_shutdown_t sh = {"unclean_exit_or_killed", "none", 137, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-    int complete = 0;
-    const char *reason = sh.reason;
     if (!live) {
         pthread_mutex_lock(&s_shutdown_mu);
         sh = s_shutdown;
         pthread_mutex_unlock(&s_shutdown_mu);
         if (sh.timed_out || strstr(sh.reason, "_twice") != NULL) mark_incomplete_locked(sh.reason, 0);
-        complete = s_rec_complete;
-        reason = s_incomplete_reason;
     }
+    int complete = !live && s_rec_complete;
+    const char *reason = live ? sh.reason : s_incomplete_reason;
     json_buf header = {0}, *hmem = &header;
     json_format(hmem,
         "{\"abi_version\":\"0.0.7-v1\",\"build_options\":\"record\",\"capability_grants\":[],"
@@ -164,10 +160,14 @@ static char *build_slmrun02_header(int live, size_t *out_len) {
         if (i > 0u) json_char(hmem, ',');
         json_escape_append(hmem, s_redacted_fields[i], strlen(s_redacted_fields[i]));
     }
-    json_format(hmem, "],\"reload_count\":%u,\"schema_id\":\"%s\",\"schema_version\":1,\"seed\":0,\"shutdown_elapsed_ms\":%llu,\"shutdown_limit_ms\":%llu,\"shutdown_reason\":",
-        (unsigned)sh.reload_count, (!live && s_saw_http) ? "native_http_sql_v1" : "native_v1", (unsigned long long)sh.elapsed_ms, (unsigned long long)sh.limit_ms);
-    json_escape_append(hmem, sh.reason, strlen(sh.reason)); json_kv_s(hmem, ",\"shutdown_signal\":", sh.signal, strlen(sh.signal));
-    json_format(hmem, ",\"shutdown_timed_out\":%s,\"signal_count\":%u,\"source_sha256\":\"\"", sh.timed_out ? "true" : "false", (unsigned)sh.signal_count);
+    json_format(hmem, "],\"reload_count\":%u,\"schema_id\":\"%s\",\"schema_version\":1,\"seed\":0,"
+        "\"shutdown_elapsed_ms\":%llu,\"shutdown_limit_ms\":%llu,\"shutdown_reason\":",
+        (unsigned)sh.reload_count, (!live && s_saw_http) ? "native_http_sql_v1" : "native_v1",
+        (unsigned long long)sh.elapsed_ms, (unsigned long long)sh.limit_ms);
+    json_escape_append(hmem, sh.reason, strlen(sh.reason));
+    json_kv_s(hmem, ",\"shutdown_signal\":", sh.signal, strlen(sh.signal));
+    json_format(hmem, ",\"shutdown_timed_out\":%s,\"signal_count\":%u,\"source_sha256\":\"\"",
+        sh.timed_out ? "true" : "false", (unsigned)sh.signal_count);
 #ifdef SLIME_TARGET_TRIPLE
     if (SLIME_TARGET_TRIPLE[0]) json_kv_s(hmem, ",\"target_triple\":", SLIME_TARGET_TRIPLE, strlen(SLIME_TARGET_TRIPLE));
 #endif
@@ -237,10 +237,7 @@ static void flush_archive_locked(void) {
         unlink(temp);
         fputs(!s_retention_enabled ? "slime: cannot publish recording\n"
             : "slime: cannot retain recording, check max_retained and fresh .slimerun path\n", stderr);
-    } else if (s_live_path[0] != '\0') {
-        unlink(s_live_path);
-        s_live_path[0] = '\0';
-    }
+    } else close_live_archive(1);
 }
 
 static void enc_net_accept(uint64_t handle, uint64_t ns);
