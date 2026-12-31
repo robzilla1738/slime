@@ -1229,6 +1229,16 @@
    "reviewer": "helium-cedar",
    "second": "helium-spruce"
   },
+  "Y10": {
+   "at": "2026-12-31T21:20:41Z",
+   "author": "helium-y10",
+   "commit": "40993edaa803bb774666f0862a18cfa9a9bed1cb",
+   "evidence": "docs/v0.1.0/evidence/orders/Y10/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Top-level slime catalog CLI subcommand and extra slime publish flags deferred to avoid conflicting with Y09/G10 (slime publish --dry-run [--baseline OLD] [--json] works today; full Y10 API exposed in slime_pkg); apps/package_registry/server.slime search endpoints/tables not added in this PR (existing server handles signed log, index, and content-addressed blobs); verified on macOS ARM64 only (Linux/Windows CI open); campaign scorecard rows A01, A23, A24, A25, and A26 remain open at the repository level",
+   "reviewer": "helium-birch",
+   "second": "helium-cedar"
+  },
   "Z01": {
    "at": "2026-12-30T16:11:08Z",
    "author": "z01-builder",
@@ -1297,19 +1307,6 @@
     "crates/slime-mir/src/cleanup/mod.rs",
     "crates/slime-mir/tests",
     "tools/check_jit_asan.sh"
-   ]
-  },
-  "Y10": {
-   "agent": "helium-y10",
-   "branch": "v0.1.0/work/Y10-make-package-discovery-trustworthy",
-   "commit": "e64cb4f63b3c9392dbe6a00ea05de5fdc0267bd1",
-   "evidence": "docs/v0.1.0/evidence/orders/Y10/README.md",
-   "since": "2026-12-31T20:54:23Z",
-   "submitted": "2026-12-31T21:10:44Z",
-   "writes": [
-    "crates/slime-cli/src/guide.rs",
-    "crates/slime-pkg/src",
-    "docs/v0.1.0/evidence/orders/Y10"
    ]
   }
  }
