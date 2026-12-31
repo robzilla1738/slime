@@ -5,6 +5,7 @@ use std::process::Command;
 
 use crate::emit::{CodegenError, CodegenOptions, Target, TrapMode};
 use super::discovery::unique_temp_dir;
+use super::ir_scan::guarded_ir_frames;
 use super::CompileArtifact;
 
 pub fn compile_wasm(
@@ -276,17 +277,6 @@ fn link_wasm(
         bytes,
         debug_harness: None,
     })
-}
-
-fn guarded_ir_frames(llvm_ir: &str) -> (u64, u64) {
-    const MARKER: &str = "@llvm.uadd.with.overflow.i64(i64 %__slime_saved_stack, i64 ";
-    llvm_ir
-        .lines()
-        .filter_map(|line| line.split_once(MARKER))
-        .filter_map(|(_, rest)| rest.strip_suffix(')')?.parse::<u64>().ok())
-        .fold((0u64, 0u64), |(sum, max), frame| {
-            (sum.saturating_add(frame), max.max(frame))
-        })
 }
 
 /// Sum one frame per emitted function to cover acyclic paths even through
