@@ -1077,6 +1077,16 @@
    "reviewer": "w01-reviewer",
    "second": "w01-second-reviewer"
   },
+  "W03": {
+   "at": "2026-12-31T21:03:17Z",
+   "author": "helium-y03",
+   "commit": "71ad5b0b02ee143b4bd120962083019019eb1107",
+   "evidence": "docs/v0.1.0/evidence/orders/W03/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: 100x speedup target at 10,000 physics worlds not reached on Apple M5 Max (2.22x kernel / 1.97x wall with stock slime_gpu_metal pure-u32 IEEE-754 RN; 16.50x kernel / 9.20x wall with MTLMathModeSafe native f32 probe; 62.92x kernel / 35.44x wall at 100,000 worlds); opt-in MTLMathModeSafe flag in runtime/slime-rt-gpu/slime_gpu_metal.m not yet exposed (outside W03 scope); proposed forks(start, n) |mut world, i| { ... } compiler syntax/closure-to-GPU lowering not yet implemented; Vulkan/D3D12/WebGPU, Linux x86-64 AVX2/AVX-512, and Windows runs not executed on macOS arm64 host. Also open: hardware: a mid range graphics card for the hundred times figure",
+   "reviewer": "helium-spruce",
+   "second": "helium-birch"
+  },
   "X02": {
    "at": "2026-12-30T22:58:10Z",
    "author": "x02-builder",
@@ -1247,15 +1257,6 @@
     "crates/slime-cli/src/perf_explain.rs",
     "docs/v0.1.0/evidence/orders/G10"
    ]
-  },
-  "W03": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/W03-try-ten-thousand-futures-at-once",
-   "commit": "b782e4712da499917944ade05d65ea53ed70cabb",
-   "evidence": "docs/v0.1.0/evidence/orders/W03/README.md",
-   "returned": "All 3 Round 1 bugs + 2 notes verified fixed (w03_forks 6/6, metal_gpu_soft_float_ieee754_corners 100% pass, metal_gpu_parity_edge_cases_and_no_fallback incl. world 10 & 11 100% pass, build_physics_forks odd bijection pass, clippy clean). However, world 11 (inv_mass=f32::INFINITY colliding with static 0.0 -> px/py=NaN) caught 1 remaining parity bug between step_physics_world_scalar/gpu.rs and step_group4: scalar (physics.rs:242: min_dist <= 0.0 || dist_sq >= min_dist*min_dist) and gpu.rs:299 (fle(min_dist,0) || fge(dist_sq,...)) fall through on NaN and enter collision with normal (1,0), producing b0.vx=b0.vy=NaN (0x7fc00000); whereas step_group4 (physics.rs:503-505: inv_sum > 0.0 && min_dist > 0.0 && dist_sq < min_dist*min_dist) skips on NaN, leaving b0.vx=1.99 (0x3ffeb852) and b0.vy=-1.1575166 (0xbf942981). Align all 3 executors (prefer !(dist_sq < min_dist*min_dist) / !flt in scalar & gpu.rs, or match in step_group4).",
-   "since": "2026-12-31T20:26:09Z",
-   "submitted": "2026-12-31T20:54:08Z"
   },
   "Y09": {
    "agent": "helium-y09",
