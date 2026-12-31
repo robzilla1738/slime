@@ -77,7 +77,7 @@ Note: The Linux `1M` full scorecard rows above are from the `blk_*` `ST_NOINLINE
 - `100,000` parked tasks: `9.16 MiB` (`96.0 B/task`).
 - `500,000` parked tasks: `45.78 MiB` (`96.0 B/task`).
 - `t12_tcp_echo_bench` (Linux x86-64 release, 4 threads, 32 clients, 256 B): `slime_tasks=387,285 req/s` vs `baseline_rust=383,842 req/s` (`ratio=1.009x`; macOS `0.993x`).
-- Priority lanes + `FAIR_PRIORITY_BURST = 16` anti-starvation, `ScheduleMode::Seeded` determinism, and `PoolStats` lifecycle verified (`s04_scale_and_fairness` 4/4 on macOS & Linux).
+- Priority lanes + `FAIR_PRIORITY_BURST = 16` anti-starvation, `ScheduleMode::Seeded` determinism, and `PoolStats` lifecycle verified (`s04_scale_and_fairness` 7/7 after Round 2 regressions; 8/8 on Linux x86-64 with `one_million_parked_tasks_under_1gb` in Closure PR-1 below).
 
 ## Actual TCP Sockets (Measured Separately from Synthetic Tasks)
 
@@ -136,9 +136,9 @@ git diff --check
 ## Applicable Scorecard Rows & Honest Disclosures
 
 - **A06 (High fan-out):** Met on Linux x86-64 (`100,000` real native fibers at `4,556.6 B/fiber` cold RSS delta / `4,306.5 B/fiber` `mincore`, `<= 8 KiB`; `500,000` synthetic parked tasks in `107.00 MiB` C / `45.78 MiB` Rust; `256` and `4,095` real TCP readers verified with prompt probes and clean join). On macOS ARM64, the `16 KiB` hardware page floor bounds any demand-backed OS stackful fiber to `>= 16 KiB` RSS (`16,840 B/fiber`). The raised bar (`100,000` live sockets) is not run on multi-host hardware; `s04_stream_scaling` proved `4,400` live loopback stream slots past the old `4,096` cap.
-- **A31 (Tasks at rest):** Met on both C and Rust task runtimes (`1,000,000` waiting tasks in `213.99 MiB` approx / `333–341 MiB` max RSS C, `96.0 B/task` Rust; raw switch `2.80 ns` Linux / `5.85 ns` macOS, `< 100 ns`; `1,000,000` timers, `1,000,000` chain, `100,000` wake storms under ASan/UBSan/TSan, seeded deterministic mode, and priority lanes with anti-starvation).
+- **A31 (Tasks at rest):** Met on both C and Rust task runtimes (`1,000,000` waiting tasks in `213.99 MiB` approx / `333–341 MiB` max RSS C; `91.55 MiB` approx / `96.0 B/task` / `661.21 MiB` Linux RSS delta / `662.32 MiB` HWM Rust in Closure PR-1; raw switch `2.80 ns` Linux / `5.85 ns` macOS, `< 100 ns`; `1,000,000` timers, `1,000,000` chain, and `100,000` wake storms verified in non-sanitizer `-O2` C runs; ASan+LSan+UBSan and TSan ran `s04_concurrency_scorecard --max-tasks 100000 --fibers 256` [`100k` tasks, not `1M`], seeded deterministic mode, and priority lanes with anti-starvation).
 - **Open / outside S04 claimed files:**
-  - Growable heap-frame state-machine lowering in `slime-lower` / LLVM / Cranelift (`crates/slime-lower/src/conc/mod.rs` locked by D07) and Wasm task parking are not implemented in S04; `s04_proof_first` and `s04_concurrency_scorecard` prove the C/Rust runtime layer.
+  - Growable heap-frame state-machine lowering in `slime-lower` / LLVM / Cranelift (`crates/slime-lower/src/conc/`) is scoped for Closure PR-2 below; freestanding `wasm32` (`--target web`) intentionally retains check-time `E0426` (`NO_WASM_PARKED_WAIT`) until PR-2 lands. The `crates/slime-wasm` browser VM already provides cooperative task parking, virtual deadlines, contended `Lock.with`, channel backpressure/close wake, and (in Closure PR-1) explicit `seed` scheduling parity with `slime-vm`.
   - Pre-existing `s03_coop_waits` close/reuse race reproduced on untouched `f2bd76e6` baseline (`1/30` fails; `0/30` fails on S04; one intermittent macOS `nw=1` hit seen during testing).
   - Pre-existing Linux `runtime/slime-rt-io/test_slime_io.c:184` timer assertion reproduced identically on untouched `f2bd76e6` baseline.
   - Windows MSVC build/test execution was not run in this session (Windows `st_fiber_t::stack_bytes` resize accounting fix is in source).
@@ -186,3 +186,31 @@ git diff --check
   - `slime_net_v1.o`: `32,718 B` (base `f2bd76e6`) -> `34,406 B` (Round 1) -> `34,686 B` (Round 2, `+280 B` vs Round 1).
   - Combined `tasks + net`: `112,066 B` (Round 1) -> `110,546 B` (Round 2, **`-1,520 B` smaller than Round 1**).
 - Note: `05a_channels_queue_wait.inc` ordering fix (`scan_active` read strictly before `earliest_timer_atomic`) was verified via 25,000 macOS + 10,000 Linux white-box iterations; `ci_perf_guard.py` was not re-run in Round 2 because combined `slime_tasks.o + slime_net_v1.o` text shrank by `1,520 B` relative to Round 1 (`order_service` was `+1.925%` in Round 1).
+
+## Closure PR-1 (`v0.1.0/fix/s04-wasm-and-1m` off `dcf92ece`)
+
+- **Scope:** Zero C lines added; zero overlap with `runtime/slime-rt-tasks` (PR #226), `S05` (PR #229), or `build/mod.rs`.
+- **Current runtime C line counts on base `dcf92ece`:** `runtime/slime-rt-tasks` = **`9,360`** non-test C lines (post-`C03`/`C04`); `runtime/slime-rt-c` = `4,151 / 8,000`; `FULL_RUNTIME_RATCHET_LINES` = `46,609` (superseding historical `45,078` and `47,734` figures above).
+- **Sanitizer wording reconciliation:** Every ASan+LSan+UBSan and TSan run of `s04_concurrency_scorecard` above used `--max-tasks 100000 --fibers 256` (`100k` tasks, not `1M`). The `1,000,000` parked, `1,000,000` timer, and `1,000,000` chain C rows are non-sanitizer `-O2` measurements.
+- **Changes:**
+  1. `crates/slime-wasm/src/engine.rs`: changed `Request::seed` to `Option<u64>` (`run_forall_in_browser` defaults to `req.seed.unwrap_or(0)`); when `seed` is explicitly supplied to `run_json`, runs via `TaskSchedule::seeded(seed)` (`vm.call_scheduled`) for deterministic seeded task scheduling parity with `slime-vm` and `slime-tasks`, while keeping `NullCapabilities` unchanged (no weakened capability checks).
+  2. `crates/slime-wasm/src/lib.rs`: kept `runs_parked_waits_without_e0426` intact and added `covers_wasm_vm_task_parking_backpressure_deadlines_and_seeded_order` covering `controlforever.slime` (`tasks(max: 3u32)`), `Chan.bounded(1)` `send_wait` backpressure + `recv_wait` + `Chan.close()` wake (`RecvWaitResult.Closed`), contended `Lock.with` while holder parks on `Chan.recv_wait`, finite virtual deadline timeouts (`RecvWaitResult.TimedOut` and `SendWaitResult.TimedOut(v)` with zero host sleep), explicit `seed` determinism and distinct-order variation (`seed` in `0..16`), and `run_tests_json` with parked `Chan.rendezvous()` waits.
+  3. `crates/slime-tasks/tests/s04_scale_and_fairness.rs`: added `one_million_parked_tasks_under_1gb` (keeping `five_hundred_thousand_parked_tasks_under_1gb` unchanged) with Linux `/proc/self/status` `VmRSS` delta and `VmHWM` reporting alongside `approx_task_bytes()` and `PoolStats::committed_bytes`.
+- **Freestanding `wasm32` (`--target web`) safety boundary:** Intentionally **not** changed in PR-1. `NO_WASM_PARKED_WAIT` (`E0426`) in `crates/slime-mir/src/ops/table.rs:382-390` remains enforced by `v01_backend_check`, `contracts_v007_sync`, `v01_op_table`, `review_v01_check_vs_build_adversarial`, and `s02_loopback_and_cli` because compiled freestanding `wasm32` has neither stackful fibers nor heap-frame state-machine lowering yet.
+- **E2B `slime-linux-x64-v2` verification (`ip8h1eozc39u3q6h6mjqa`, `E2B_EXIT=0`, auto-killed; earlier aborted `ihnj7nteiuh024ect9p9o` missing `--manifest-path crates/slime-wasm/Cargo.toml` also auto-killed):**
+  - `cargo clippy --manifest-path crates/slime-wasm/Cargo.toml --no-deps --all-targets -- -D warnings`: **0 warnings, 0 errors**.
+  - `cargo test --manifest-path crates/slime-wasm/Cargo.toml -- --nocapture`: **15/15 PASS** (`0.06s`).
+  - `cargo check --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown --lib`: **PASS**.
+  - `cargo clippy --locked -p slime-tasks --no-deps --all-targets -- -D warnings`: **0 warnings, 0 errors**.
+  - `cargo test --locked --release -p slime-tasks --test s04_scale_and_fairness -- --nocapture`: **8/8 PASS** (`2.49s`):
+    - `500k parked Rust tasks: approx=45.78 MiB (96.0 B/task) committed=45.78 MiB`
+    - `1M parked Rust tasks: park=1134.2ms approx=91.55 MiB (96.0 B/task) committed=91.55 MiB rss_delta=661.21 MiB hwm=662.32 MiB` (drained in `951.0ms`, `live == parked == ready == running == 0` after join). Both `approx_task_bytes()` (`96.0 B/task`) and real OS RSS delta (`~693 B/task`, including `HashMap` shards, waiter slab, `Box<dyn FnMut>` closures, `Arc<Chan<u64>>`, cancel flags, and allocator overhead) sit well under the `1,070 B/task` / `1 GiB` ceiling.
+  - `cargo test --locked --release -p slime-tasks`: **118/118 PASS** across `25` non-empty test binaries (`0` failed, `0` ignored, `0` doc-tests).
+
+### PR-2 Scope Note: Growable Heap-Frame Lowering (`slime-lower` / LLVM / Cranelift)
+
+To close the remaining raised-bar gap (same compiled program parking at `< 1,070 B/task` across `vm`, `jit`, `native`, and freestanding `wasm32`) without weakening `E0426` or mixing a multi-backend rewrite into PR-1:
+
+1. **`crates/slime-lower/src/conc/` (`tasks.rs`, `channels.rs`, `env.rs`):** Drive suspension-point discovery from `EFF_SUSPEND` (`crates/slime-mir/src/ops/table.rs`) transitively across call edges. Split suspending functions into pollable state machines (`state_tag: u32` + spilled locals live across suspension points only + linked parent continuation pointer for growable nested call chains) keeping rest frames well under `1,070 B/task`.
+2. **`crates/slime-llvm/src/runtime/conc.rs`:** Emit pollable state-machine frames on freestanding `wasm32` (backed by a small cooperative ready/waiter queue inside `slime-rt-web` / generated IR) and optionally on native for zero-fiber-stack `1M`-task mode. Remove `NO_WASM_PARKED_WAIT` (`E0426`) **only** after `ChanRecvWait`, `ChanSendWait`, `Lock.with` across yields, and `TaskScope` trap/cancel unwinding pass full cross-backend parity in Node 24.
+3. **`crates/slime-cranelift/src/conc.rs`:** Share the same lowered MIR state-machine poll entry so `vm`, `jit`, `native`, and freestanding `wasm32` execute identical `1M` parked / timer / chain / wake-storm programs.

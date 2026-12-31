@@ -289,6 +289,156 @@ pub fn main() -> u64 {
     }
 
     #[test]
+    fn covers_wasm_vm_task_parking_backpressure_deadlines_and_seeded_order() {
+        let control_forever = include_str!("../../../docs/v0.1.0/evidence/0.0.10/controlforever.slime");
+        let (ok_cf, res_cf) = run_json(&req(control_forever));
+        assert!(ok_cf, "controlforever.slime failed in slime-wasm: {res_cf}");
+        assert!(res_cf.contains("\"stdout\":\"42\\n\""), "unexpected stdout: {res_cf}");
+        assert!(!res_cf.contains("E0426"), "unexpected E0426: {res_cf}");
+
+        let backpressure_and_close = r#"
+pub fn main() -> u64 {
+    let ch: Chan<u64> = Chan.bounded(1usize)
+    let done: Chan<u64> = Chan.rendezvous()
+    let total = AtomicU64.new(0u64)
+    let inf = 18446744073709551615u64
+    tasks {
+        spawn {
+            match ch.send_wait(10u64, inf) { SendWaitResult.Ok => {}, _ => { assert false } }
+            match ch.send_wait(20u64, inf) { SendWaitResult.Ok => {}, _ => { assert false } }
+            match ch.send_wait(30u64, inf) { SendWaitResult.Ok => {}, _ => { assert false } }
+        }
+        spawn {
+            for _ in 0..3 {
+                match ch.recv_wait(inf) {
+                    RecvWaitResult.Item(v) => { let _ = total.fetch_add(v) },
+                    _ => { assert false },
+                }
+            }
+            done.close()
+        }
+        spawn {
+            match done.recv_wait(inf) {
+                RecvWaitResult.Closed => { let _ = total.fetch_add(100u64) },
+                _ => { assert false },
+            }
+        }
+    }
+    total.load()
+}
+"#;
+        let (ok_bp, res_bp) = run_json(&req(backpressure_and_close));
+        assert!(ok_bp, "bounded backpressure+close failed: {res_bp}");
+        assert!(res_bp.contains("\"value\":\"160\""), "unexpected value: {res_bp}");
+
+        let contended_lock = r#"
+pub fn main() -> u64 {
+    let ch: Chan<u64> = Chan.rendezvous()
+    let gate: Chan<u64> = Chan.rendezvous()
+    let lk: Lock<u64> = Lock.new(0u64)
+    let inf = 18446744073709551615u64
+    tasks {
+        spawn {
+            let _ = lk.with(|mut v| {
+                match gate.send_wait(1u64, inf) { SendWaitResult.Ok => {}, _ => { assert false } }
+                let got = match ch.recv_wait(inf) {
+                    RecvWaitResult.Item(x) => x,
+                    _ => 0u64,
+                }
+                v = got
+                got.to_i64()
+            })
+        }
+        spawn {
+            match gate.recv_wait(inf) { RecvWaitResult.Item(_) => {}, _ => { assert false } }
+            let _ = lk.with(|mut v| {
+                v = v + 5u64
+                v.to_i64()
+            })
+        }
+        spawn {
+            match ch.send_wait(37u64, inf) { SendWaitResult.Ok => {}, _ => { assert false } }
+        }
+    }
+    lk.with(|mut v| v.to_i64()).to_u64()
+}
+"#;
+        let (ok_lk, res_lk) = run_json(&req(contended_lock));
+        assert!(ok_lk, "contended lock parking failed: {res_lk}");
+        assert!(res_lk.contains("\"value\":\"42\""), "unexpected value: {res_lk}");
+
+        let virtual_deadlines = r#"
+pub fn main() -> u64 {
+    let ch: Chan<u64> = Chan.bounded(1usize)
+    let r = match ch.recv_wait(100u64) {
+        RecvWaitResult.TimedOut => 1u64,
+        _ => 0u64,
+    }
+    match ch.send_wait(7u64, 150u64) { SendWaitResult.Ok => {}, _ => { assert false } }
+    let s = match ch.send_wait(9u64, 200u64) {
+        SendWaitResult.TimedOut(v) => v,
+        _ => 0u64,
+    }
+    r * 10u64 + s
+}
+"#;
+        let (ok_dl, res_dl) = run_json(&req(virtual_deadlines));
+        assert!(ok_dl, "virtual deadline timeout failed: {res_dl}");
+        assert!(res_dl.contains("\"value\":\"19\""), "unexpected value: {res_dl}");
+
+        let seeded_src = r#"
+pub fn main() -> u64 {
+    let acc = AtomicU64.new(0u64)
+    tasks {
+        spawn { acc.store(acc.load() * 10u64 + 1u64) }
+        spawn { acc.store(acc.load() * 10u64 + 2u64) }
+        spawn { acc.store(acc.load() * 10u64 + 3u64) }
+    }
+    acc.load()
+}
+"#;
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 0u64..16 {
+            let sreq = req(seeded_src).replacen('{', &format!("{{\"seed\":{seed},"), 1);
+            let (ok_a, res_a) = run_json(&sreq);
+            let (ok_b, res_b) = run_json(&sreq);
+            assert!(ok_a && ok_b, "seeded run failed for seed={seed}: {res_a} / {res_b}");
+            assert_eq!(res_a, res_b, "same seed {seed} diverged");
+            let marker = "\"value\":\"";
+            let val = res_a
+                .split(marker)
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .expect("value field");
+            seen.insert(val.to_owned());
+        }
+        assert!(seen.len() >= 2, "expected distinct seeded orders, got {seen:?}");
+
+        let parked_test = r#"
+test "parked rendezvous waits pass in slime-wasm" {
+    let ch: Chan<u64> = Chan.rendezvous()
+    let got = AtomicU64.new(0u64)
+    let inf = 18446744073709551615u64
+    tasks {
+        spawn {
+            match ch.recv_wait(inf) {
+                RecvWaitResult.Item(v) => got.store(v),
+                _ => { assert false },
+            }
+        }
+        spawn {
+            match ch.send_wait(42u64, inf) { SendWaitResult.Ok => {}, _ => { assert false } }
+        }
+    }
+    assert got.load() == 42u64
+}
+"#;
+        let (ok_t, res_t) = run_tests_json(&req(parked_test));
+        assert!(ok_t, "parked unit test failed in slime-wasm: {res_t}");
+        assert!(res_t.contains("\"passed\":1,\"failed\":0"), "got {res_t}");
+    }
+
+    #[test]
     fn explains_error_codes_and_exports_locked_project() {
         let (ok_list, list_json) = explain_json("--list");
         assert!(
