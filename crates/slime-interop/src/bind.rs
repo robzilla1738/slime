@@ -666,7 +666,9 @@ fn parse_clang_ast_json_with_siblings(
                 }
                 None => true,
             };
-        if !in_target {
+        // Keep compiler-supplied types for resolution in pass 1, but only
+        // export declarations written in headers (e.g. not MSVC's implicit _GUID).
+        if !in_target || node.get("isImplicit").and_then(Json::as_bool) == Some(true) {
             continue;
         }
         let Some(kind) = node.get("kind").and_then(Json::as_str) else {
