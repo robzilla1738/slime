@@ -1,0 +1,182 @@
+//! Exact 1D DFT/IDFT and iterative radix-2 Cooley-Tukey FFT/IFFT in f64.
+
+use super.error.{TensorError, tensor_err}
+
+const TAU_F64: f64 = 6.283185307179586476925286766559f64
+
+pub struct ComplexVec {
+    pub re: Vec<f64>,
+    pub im: Vec<f64>,
+}
+
+impl ComplexVec {
+    pub fn from_real(xs: [f64]) -> ComplexVec {
+        let mut re = Vec.with_capacity(xs.len())
+        let mut im = Vec.with_capacity(xs.len())
+        let mut i = 0usize
+        while i < xs.len() {
+            re.push(xs[i])
+            im.push(0.0f64)
+            i += 1usize
+        }
+        ComplexVec { re: re, im: im }
+    }
+
+    pub fn zeros(n: usize) -> ComplexVec {
+        let mut re = Vec.with_capacity(n)
+        let mut im = Vec.with_capacity(n)
+        let mut i = 0usize
+        while i < n {
+            re.push(0.0f64)
+            im.push(0.0f64)
+            i += 1usize
+        }
+        ComplexVec { re: re, im: im }
+    }
+
+    @no_alloc
+    pub fn energy(self) -> f64 {
+        let mut sum = 0.0f64
+        let mut c = 0.0f64
+        let mut i = 0usize
+        while i < self.re.len() {
+            let e = self.re[i] * self.re[i] + self.im[i] * self.im[i]
+            let t = sum + e
+            if abs(sum) >= abs(e) {
+                c = c + ((sum - t) + e)
+            } else {
+                c = c + ((e - t) + sum)
+            }
+            sum = t
+            i += 1usize
+        }
+        sum + c
+    }
+}
+
+@no_alloc
+pub fn is_pow2(n: usize) -> bool {
+    n > 0usize && (n & (n - 1usize)) == 0usize
+}
+
+/// Direct `O(N^2)` compensated DFT supporting arbitrary odd/prime lengths.
+pub fn dft_1d_f64(input: ComplexVec, inverse: bool) -> Result<ComplexVec, TensorError> {
+    let n = input.re.len()
+    if n == 0usize || input.im.len() != n {
+        return Err(tensor_err(.EmptyDimension, n, 1u32))
+    }
+    let sign = if inverse { 1.0f64 } else { -1.0f64 }
+    let inv_n = if inverse { 1.0f64 / n.to_f64() } else { 1.0f64 }
+    let mut out = ComplexVec.zeros(n)
+    let mut k = 0usize
+    while k < n {
+        let mut sr = 0.0f64
+        let mut cr = 0.0f64
+        let mut si = 0.0f64
+        let mut ci = 0.0f64
+        let mut j = 0usize
+        while j < n {
+            // Keep angle reduced mod N before multiplying by TAU for high accuracy.
+            let prod_mod = ((k.to_u64() * j.to_u64()) % n.to_u64()).to_f64()
+            let angle = sign * TAU_F64 * (prod_mod / n.to_f64())
+            let ca = cos(angle)
+            let sa = sin(angle)
+            let tr = input.re[j] * ca - input.im[j] * sa
+            let ti = input.re[j] * sa + input.im[j] * ca
+            let xr = sr + tr
+            if abs(sr) >= abs(tr) { cr = cr + ((sr - xr) + tr) } else { cr = cr + ((tr - xr) + sr) }
+            sr = xr
+            let xi = si + ti
+            if abs(si) >= abs(ti) { ci = ci + ((si - xi) + ti) } else { ci = ci + ((ti - xi) + si) }
+            si = xi
+            j += 1usize
+        }
+        out.re[k] = (sr + cr) * inv_n
+        out.im[k] = (si + ci) * inv_n
+        k += 1usize
+    }
+    Ok(out)
+}
+
+/// Iterative in-place-style radix-2 Cooley-Tukey FFT/IFFT (`n` must be a power of 2).
+pub fn fft_radix2_f64(input: ComplexVec, inverse: bool) -> Result<ComplexVec, TensorError> {
+    let n = input.re.len()
+    if !is_pow2(n) || input.im.len() != n {
+        return Err(tensor_err(.ShapeMismatch, n, 2u32))
+    }
+    let mut re = Vec.with_capacity(n)
+    let mut im = Vec.with_capacity(n)
+    let mut i = 0usize
+    while i < n {
+        re.push(input.re[i])
+        im.push(input.im[i])
+        i += 1usize
+    }
+    // Bit-reversal permutation.
+    let mut j = 0usize
+    let mut idx = 1usize
+    while idx < n {
+        let mut bit = n >> 1u32
+        while (j & bit) != 0usize {
+            j = j ^ bit
+            bit = bit >> 1u32
+        }
+        j = j ^ bit
+        if idx < j {
+            let tr = re[idx]
+            re[idx] = re[j]
+            re[j] = tr
+            let ti = im[idx]
+            im[idx] = im[j]
+            im[j] = ti
+        }
+        idx += 1usize
+    }
+    let sign = if inverse { 1.0f64 } else { -1.0f64 }
+    let mut len = 2usize
+    while len <= n {
+        let half = len / 2usize
+        let step = sign * TAU_F64 / len.to_f64()
+        let mut start = 0usize
+        while start < n {
+            let mut k = 0usize
+            while k < half {
+                let angle = step * k.to_f64()
+                let wr = cos(angle)
+                let wi = sin(angle)
+                let p = start + k
+                let q = p + half
+                let vr = re[q] * wr - im[q] * wi
+                let vi = re[q] * wi + im[q] * wr
+                let ur = re[p]
+                let ui = im[p]
+                re[p] = ur + vr
+                im[p] = ui + vi
+                re[q] = ur - vr
+                im[q] = ui - vi
+                k += 1usize
+            }
+            start += len
+        }
+        len = len * 2usize
+    }
+    if inverse {
+        let inv_n = 1.0f64 / n.to_f64()
+        let mut t = 0usize
+        while t < n {
+            re[t] = re[t] * inv_n
+            im[t] = im[t] * inv_n
+            t += 1usize
+        }
+    }
+    Ok(ComplexVec { re: re, im: im })
+}
+
+/// Dispatches radix-2 FFT for power-of-2 lengths and compensated DFT for odd/prime lengths.
+pub fn fft_any_f64(input: ComplexVec, inverse: bool) -> Result<ComplexVec, TensorError> {
+    if is_pow2(input.re.len()) {
+        fft_radix2_f64(input, inverse)
+    } else {
+        dft_1d_f64(input, inverse)
+    }
+}

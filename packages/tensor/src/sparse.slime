@@ -1,0 +1,215 @@
+//! Validated CSR sparse matrices with SpMV, SpMM, and transpose.
+
+use super.error.{TensorError, tensor_err}
+use super.layout.TensorF64
+
+pub struct CsrF32 {
+    pub rows: usize,
+    pub cols: usize,
+    pub row_ptr: Vec<usize>,
+    pub col_idx: Vec<usize>,
+    pub values: Vec<f32>,
+}
+
+pub struct CsrF64 {
+    pub rows: usize,
+    pub cols: usize,
+    pub row_ptr: Vec<usize>,
+    pub col_idx: Vec<usize>,
+    pub values: Vec<f64>,
+}
+
+fn validate_csr_structure(rows: usize, cols: usize, row_ptr: [usize], col_idx: [usize], val_len: usize) -> Result<(), TensorError> {
+    if rows == 0usize || cols == 0usize {
+        return Err(tensor_err(.EmptyDimension, 0usize, 1u32))
+    }
+    if row_ptr.len() != rows + 1usize {
+        return Err(tensor_err(.InvalidSparse, row_ptr.len(), 2u32))
+    }
+    if col_idx.len() != val_len {
+        return Err(tensor_err(.InvalidSparse, col_idx.len(), 3u32))
+    }
+    if row_ptr[0usize] != 0usize || row_ptr[rows] != val_len {
+        return Err(tensor_err(.InvalidSparse, row_ptr[0usize], 4u32))
+    }
+    let mut r = 0usize
+    while r < rows {
+        let start = row_ptr[r]
+        let end = row_ptr[r + 1usize]
+        if start > end || end > val_len {
+            return Err(tensor_err(.InvalidSparse, r, 5u32))
+        }
+        let mut p = start
+        while p < end {
+            let col = col_idx[p]
+            if col >= cols {
+                return Err(tensor_err(.OutOfBounds, col, 6u32))
+            }
+            if p > start && col <= col_idx[p - 1usize] {
+                return Err(tensor_err(.InvalidSparse, col, 7u32))
+            }
+            p += 1usize
+        }
+        r += 1usize
+    }
+    Ok(())
+}
+
+impl CsrF32 {
+    pub fn new(rows: usize, cols: usize, take row_ptr: Vec<usize>, take col_idx: Vec<usize>, take values: Vec<f32>) -> Result<CsrF32, TensorError> {
+        validate_csr_structure(rows, cols, row_ptr.as_slice(), col_idx.as_slice(), values.len())?
+        Ok(CsrF32 { rows: rows, cols: cols, row_ptr: row_ptr, col_idx: col_idx, values: values })
+    }
+
+    pub fn spmv_f64_accum(self, x: [f32]) -> Result<Vec<f32>, TensorError> {
+        if x.len() != self.cols {
+            return Err(tensor_err(.ShapeMismatch, x.len(), 8u32))
+        }
+        let mut y = Vec.with_capacity(self.rows)
+        let mut r = 0usize
+        while r < self.rows {
+            let mut sum = 0.0f64
+            let mut comp = 0.0f64
+            let mut p = self.row_ptr[r]
+            let end = self.row_ptr[r + 1usize]
+            while p < end {
+                let prod = self.values[p].to_f64() * x[self.col_idx[p]].to_f64()
+                let t = sum + prod
+                if abs(sum) >= abs(prod) {
+                    comp = comp + ((sum - t) + prod)
+                } else {
+                    comp = comp + ((prod - t) + sum)
+                }
+                sum = t
+                p += 1usize
+            }
+            y.push((sum + comp).to_f32())
+            r += 1usize
+        }
+        Ok(y)
+    }
+}
+
+impl CsrF64 {
+    pub fn new(rows: usize, cols: usize, take row_ptr: Vec<usize>, take col_idx: Vec<usize>, take values: Vec<f64>) -> Result<CsrF64, TensorError> {
+        validate_csr_structure(rows, cols, row_ptr.as_slice(), col_idx.as_slice(), values.len())?
+        Ok(CsrF64 { rows: rows, cols: cols, row_ptr: row_ptr, col_idx: col_idx, values: values })
+    }
+
+    pub fn spmv(self, x: [f64]) -> Result<Vec<f64>, TensorError> {
+        if x.len() != self.cols {
+            return Err(tensor_err(.ShapeMismatch, x.len(), 9u32))
+        }
+        let mut y = Vec.with_capacity(self.rows)
+        let mut r = 0usize
+        while r < self.rows {
+            let mut sum = 0.0f64
+            let mut comp = 0.0f64
+            let mut p = self.row_ptr[r]
+            let end = self.row_ptr[r + 1usize]
+            while p < end {
+                let prod = self.values[p] * x[self.col_idx[p]]
+                let t = sum + prod
+                if abs(sum) >= abs(prod) {
+                    comp = comp + ((sum - t) + prod)
+                } else {
+                    comp = comp + ((prod - t) + sum)
+                }
+                sum = t
+                p += 1usize
+            }
+            y.push(sum + comp)
+            r += 1usize
+        }
+        Ok(y)
+    }
+
+    pub fn spmm(self, b: TensorF64) -> Result<TensorF64, TensorError> {
+        if b.layout.rank != 2usize {
+            return Err(tensor_err(.RankMismatch, b.layout.rank, 10u32))
+        }
+        if b.layout.dims[0usize] != self.cols {
+            return Err(tensor_err(.ShapeMismatch, b.layout.dims[0usize], 11u32))
+        }
+        let n = b.layout.dims[1usize]
+        let mut out = TensorF64.zeros_2d(self.rows, n)?
+        let mut r = 0usize
+        while r < self.rows {
+            let start = self.row_ptr[r]
+            let end = self.row_ptr[r + 1usize]
+            let mut j = 0usize
+            while j < n {
+                let mut sum = 0.0f64
+                let mut comp = 0.0f64
+                let mut p = start
+                while p < end {
+                    let col = self.col_idx[p]
+                    let boff = b.layout.offset + col * b.layout.strides[0usize] + j * b.layout.strides[1usize]
+                    let prod = self.values[p] * b.data[boff]
+                    let t = sum + prod
+                    if abs(sum) >= abs(prod) {
+                        comp = comp + ((sum - t) + prod)
+                    } else {
+                        comp = comp + ((prod - t) + sum)
+                    }
+                    sum = t
+                    p += 1usize
+                }
+                out.data[r * n + j] = sum + comp
+                j += 1usize
+            }
+            r += 1usize
+        }
+        Ok(out)
+    }
+
+    pub fn transpose(self) -> Result<CsrF64, TensorError> {
+        let nnz = self.values.len()
+        let mut counts = Vec.with_capacity(self.cols + 1usize)
+        let mut i = 0usize
+        while i <= self.cols {
+            counts.push(0usize)
+            i += 1usize
+        }
+        let mut p = 0usize
+        while p < nnz {
+            let c = self.col_idx[p]
+            counts[c + 1usize] = counts[c + 1usize] + 1usize
+            p += 1usize
+        }
+        let mut r = 0usize
+        while r < self.cols {
+            counts[r + 1usize] = counts[r + 1usize] + counts[r]
+            r += 1usize
+        }
+        let mut cursor = Vec.with_capacity(self.cols)
+        let mut c2 = 0usize
+        while c2 < self.cols {
+            cursor.push(counts[c2])
+            c2 += 1usize
+        }
+        let mut out_cols = Vec.with_capacity(nnz)
+        let mut out_vals = Vec.with_capacity(nnz)
+        let mut z = 0usize
+        while z < nnz {
+            out_cols.push(0usize)
+            out_vals.push(0.0f64)
+            z += 1usize
+        }
+        let mut row = 0usize
+        while row < self.rows {
+            let mut q = self.row_ptr[row]
+            let end = self.row_ptr[row + 1usize]
+            while q < end {
+                let col = self.col_idx[q]
+                let dst = cursor[col]
+                out_cols[dst] = row
+                out_vals[dst] = self.values[q]
+                cursor[col] = dst + 1usize
+                q += 1usize
+            }
+            row += 1usize
+        }
+        CsrF64.new(self.cols, self.rows, take counts, take out_cols, take out_vals)
+    }
+}
