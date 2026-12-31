@@ -132,7 +132,7 @@ def run_binary(item: dict, extra_args: list[str]) -> tuple[dict, int, float, str
     return item, rc, time.monotonic() - start, out, err
 
 
-# These suites enforce deadlines for compilation, solvers and audio callbacks,
+# These suites enforce deadlines for CLI startup, compilation, solvers and audio callbacks,
 # or a simulation throughput floor. A full shard can otherwise contend for the
 # same cores with up to jobs * test_threads concurrent tests.
 TIMED_SUITES = {
@@ -145,6 +145,7 @@ TIMED_SUITES = {
     "r09_task_graphs",
     "s07_deadline_race",
     "s07_select",
+    "ticket13_context_builtins",
     "ticket21_http",
     "w05_world_sim",
     "x07_audio_hosts_e2e",
