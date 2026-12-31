@@ -52,7 +52,7 @@ elif [[ "$platform" == "macos-arm64" ]]; then
       ld_flags=(-I"$ld_prefix/include" -L"$ld_prefix/lib" "-Wl,-rpath,$ld_prefix/lib")
     fi
   fi
-  if cc -std=c11 -Wall -Wextra -Werror -O2 "${ld_flags[@]}" tools/dist/kit-gzip.c -ldeflate -o "$work/kit-gzip" 2>/dev/null; then
+  if cc -std=c11 -Wall -Wextra -Werror -O2 ${ld_flags[@]+"${ld_flags[@]}"} tools/dist/kit-gzip.c -ldeflate -o "$work/kit-gzip" 2>/dev/null; then
     encoder="$work/kit-gzip"
   fi
 fi
