@@ -176,3 +176,10 @@ SLIME_BIN="$PWD/target/release/slime" SLIME_BIN_PREBUILT=1 bash tools/check_docs
   - `b03_llvm_slices` passes 2/2 on Linux x86-64; on AArch64 it hits a pre-existing `retain_filter.slime` `nsw/nuw` drift (`23 -> 41`) from `column_loops`.
   - Final v4 changes (`FSqrt` deferral, `max_inline_blocks=16`, masked-shift DAG versioning for `k57`) ran on macOS ARM64; Linux x86-64 v4 re-run remains for CI (v1/v2 ran on Linux x86-64 prior to `#1347`).
   - `P08` landed `targets::lookup_target` in `a90e9757`; `crates/slime-llvm/src/facts/target.rs` was left untouched to avoid merge conflicts.
+
+## Addendum — Wave 1D (`v0.1.0/feat/w1d-backend-m02-v04-t07-v02-b05`)
+
+- **Confirmed resolved on `origin/v0.1.0/integration` (Darwin `arm64`, Apple M5 Max):**
+  - `cargo test --locked --offline -p slime-lower --test b03_llvm_slices`: **2/2 ok** (`1.09s`), including `bench/slime/retain_filter.slime` (`o3_slices=27 oz_slices=27 ok=true`) — prior AArch64 `nsw/nuw` drift (`23 -> 41`) is no longer present.
+  - `cargo test --locked --offline -p slime-mir --test v02_b03_validation --test v02_proved_passes`: **3/3** (`0.68s`) and **5/5** (`0.08s`) — `check_masked`, `sum_step`, and `private_layout` all assert `proved_count == 1`, `fallback_count == 0`, `rejected_count == 0`, and `ProofMethod::StructuralIdentical`.
+- **Still open:** A33 60-kernel performance bar and Linux/Windows cross-OS reruns.
