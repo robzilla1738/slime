@@ -80,7 +80,7 @@ pub fn series(x: f64, n: i32) -> f64 {{
             } else {
                 (y, 0.)
             };
-            let expected = extra + dy + dg * x + dg * x;
+            let expected = (extra + dy) + (dg * x + dg * x);
             let mut vm = Vm::new(&m);
             let result = vm
                 .call_by_name(&report.func_name, vec![Value::F64(x), Value::I32(n as i32)])
@@ -102,6 +102,26 @@ pub fn series(x: f64, n: i32) -> f64 {{
     }
     if overwrite {
         assert_eq!(bytes(&frame.ty), 24);
+        // Three 24-byte frames, 32 bytes of state (including gain), 8 bytes for the return value.
+        let bounded = |limit| {
+            let mut m = compile_to_mir("series", &source).expect("lower");
+            let opts = AutodiffOptions {
+                memory_budget: MemoryBudget::Bytes(limit),
+                ..Default::default()
+            };
+            differentiate_module_fn(&mut m, "series", &opts)
+        };
+        assert_eq!(
+            bounded(111).expect_err("short by one byte").code,
+            "E_AD_BUDGET_EXCEEDED"
+        );
+        assert_eq!(
+            bounded(112)
+                .expect("exact budget")
+                .stats
+                .estimated_tape_bytes,
+            112
+        );
     }
 }
 
