@@ -952,6 +952,9 @@ impl<'a> FnEmitter<'a> {
                 }
                 let _ = writeln!(self.out, "{}:", ok);
                 let _ = writeln!(self.out, "  {} = call ptr @__slime_alloc(i64 {})", p, bytes);
+                if self.m.contains_secrets {
+                    self.last_alloc_bytes = Some(bytes);
+                }
                 Ok(p)
             }
         }
