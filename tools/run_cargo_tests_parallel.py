@@ -138,10 +138,12 @@ def run_binary(item: dict, extra_args: list[str]) -> tuple[dict, int, float, str
 TIMED_SUITES = {
     "b04_dev_engine",
     "b04_test_cache",
+    "c05_verification_suite",
     "r09_task_admission",
     "r09_task_graphs",
     "s07_deadline_race",
     "s07_select",
+    "ticket21_http",
     "w05_world_sim",
     "y08_scripting_e2e",
 }
