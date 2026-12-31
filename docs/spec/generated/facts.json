@@ -594,7 +594,8 @@
       "crates/slime-cli",
       "crates/slime-fuzz",
       "crates/slime-migrate",
-      "crates/slime-live"
+      "crates/slime-live",
+      "tools/test-allocator"
     ]
   },
   "cartridge_targets": [
