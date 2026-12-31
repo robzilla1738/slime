@@ -331,7 +331,7 @@ static size_t rec_encode_heap_batch(rec_tls_t *t, uint8_t *dst) {
         used += (sizeof(hp) + hp.len1 + 7u) & ~(size_t)7u;
     }
     t->cur_cnt = 0u; t->local_live = t->local_peak = t->transient_allocs = 0u;
-    t->transient_bytes = (rec_u128_t){0u, 0u}; t->last_fg_off = SIZE_MAX; t->sync_gen++;
+    t->transient_bytes = (rec_u128_t){0u, 0u}; rec_clear_last_fg(t); t->sync_gen++;
     return used;
 }
 #endif
@@ -342,12 +342,13 @@ static int rec_stage_heap_mark_extra(rec_tls_t *t, size_t extra) {
     if (!t->cur_cnt && !t->transient_allocs && !t->local_peak) return extra <= avail;
     size_t need = sizeof(rec_ev_hdr_t) + sizeof(rec_heap_mark_t);
     if (need > avail || extra > avail - need) return 0;
-    rec_ev_hdr_t h = {.op = REC_OP_HEAP_MARK, .len1 = (uint32_t)sizeof(rec_heap_mark_t)};
-    rec_heap_mark_t m = {t->tid, t->sync_gen, t->local_peak, t->local_live, t->transient_allocs,
+    rec_ev_hdr_t h = {.op = REC_OP_HEAP_MARK, .len1 = (uint32_t)sizeof(rec_heap_mark_t), .handle = t->tid, .ns = t->sync_gen};
+    rec_heap_mark_t m = {t->local_peak, t->local_live, t->transient_allocs,
                          t->transient_bytes.hi, t->transient_bytes.lo, t->cur_cnt};
+    rec_clear_last_fg(t);
     memcpy(t->raw->data + t->raw_used, &h, sizeof(h));
     memcpy(t->raw->data + t->raw_used + sizeof(h), &m, sizeof(m));
-    t->raw_used += need; t->last_fg_off = SIZE_MAX;
+    t->raw_used += need;
     if (t->cur_cnt) t->sync_gen++;
     t->cur_cnt = 0u; t->local_live = t->local_peak = t->transient_allocs = 0u;
     t->transient_bytes = (rec_u128_t){0u, 0u};
@@ -375,6 +376,7 @@ static void rec_flush_tls_locked(rec_tls_t *t, void **out_free, uint32_t *out_fr
         return;
     }
     if (t->raw_used != 0u) {
+        rec_clear_last_fg(t);
         if (t->raw_used >= REC_SLAB_BYTES / 2u && (!s_q_cur || s_q_cur->cap - s_q_cur->used < t->raw_used)) {
             rec_slab_t *rep = (s_q_free && s_q_free->cap == REC_TLS_RAW_BYTES) ? s_q_free
                 : (s_q_alloc_slabs < s_q_max_slabs ? rec_tls_alloc_slab() : NULL);
@@ -455,7 +457,7 @@ static void rec_enqueue(
         if (t && !t->raw) t->raw = rec_tls_alloc_slab();
         if (t && t->raw && (!need_heap_mark ? (need <= REC_TLS_RAW_BYTES - t->raw_used)
                                             : rec_stage_heap_mark_extra(t, need))) {
-            t->last_fg_off = SIZE_MAX;
+            rec_clear_last_fg(t);
             rec_write_ev_bytes(t->raw->data + t->raw_used, op, flags, event_kind, handle, ns, meta, p1, len1, p2, len2);
             t->raw_used += need;
             return;
@@ -552,10 +554,10 @@ static void enc_process_slab(const rec_slab_t *s) {
                 break;
             }
             case REC_OP_HEAP_MARK: {
-                rec_heap_mark_t m; memcpy(&m, p, sizeof(m)); enc_heap_mark(&m); break;
+                rec_heap_mark_t m; memcpy(&m, p, sizeof(m)); enc_heap_mark(h.handle, h.ns, &m); break;
             }
             case REC_OP_FREE_GEN: {
-                rec_free_gen_t fg; memcpy(&fg, p, sizeof(fg)); enc_free_gen(&fg); break;
+                rec_free_gen_t fg; memcpy(&fg, p, sizeof(fg)); enc_free_gen(h.handle, h.ns, &fg); break;
             }
             case REC_OP_HEAP_PIN:
                 enc_heap_pin(h.handle, (const rec_pin_slot_t *)p, h.len1 / sizeof(rec_pin_slot_t));

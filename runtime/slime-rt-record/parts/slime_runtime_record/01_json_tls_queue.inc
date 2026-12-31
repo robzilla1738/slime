@@ -134,10 +134,8 @@ static uint64_t fnv1a64_update(uint64_t h, const uint8_t *data, size_t len) {
 static uint64_t fnv1a64(const uint8_t *data, size_t len) { return fnv1a64_update(0xcbf29ce484222325ULL, data, len); }
 
 static uint64_t rd_u64_le(const uint8_t *p) { uint64_t v = 0u; for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i] << (i * 8)); return v; }
-#ifdef SLIME_CAP_DB_ACTIVE
 static uint16_t rd_u16_le(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
 static uint32_t rd_u32_le(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
-#endif
 static void put_u16_le(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void put_u32_le(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (i * 8)); }
 static void put_u64_le(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (i * 8)); }
@@ -232,8 +230,8 @@ static inline size_t rec_ptr_hash(uint64_t ptr) { uint64_t k = ptr >> 3; return 
 
 typedef struct { uint64_t peak_over_entry, transient_allocs, transient_bytes_hi, transient_bytes_lo; } rec_heap_summary_t;
 typedef struct { uint64_t ptr, bytes; } rec_live_slot_t;
-typedef struct { uint64_t tid, gen, peak, live, allocs, bytes_hi, bytes_lo, cnt; } rec_heap_mark_t;
-typedef struct { uint64_t tid, gen, bytes, cnt; } rec_free_gen_t;
+typedef struct { uint64_t peak, live, allocs, bytes_hi, bytes_lo, cnt; } rec_heap_mark_t;
+typedef struct { uint64_t bytes, cnt; } rec_free_gen_t;
 typedef struct { uint64_t ptr, bytes, gen; } rec_pin_slot_t;
 
 typedef struct rec_slab {
@@ -250,17 +248,17 @@ typedef struct rec_slab {
 typedef struct {
     uint64_t epoch, drop_ev, drop_by, local_live, local_peak, transient_allocs;
     size_t raw_used, last_fg_off;
-    uint64_t last_fg_gen;
+    uint64_t last_fg_gen, last_fg_bytes, last_fg_cnt;
     rec_slab_t *raw;
     uint32_t live_n, cur_cnt;
     rec_u128_t transient_bytes;
 #ifdef SLIME_RECORD_HEAP
-    uint64_t tid, sync_gen, live_gen[REC_TLS_LIVE_CAP];
+    uint64_t tid, sync_gen;
     uint32_t free_n;
     void *free_q[REC_TLS_FREE_CAP];
 #endif
     uint64_t live_mask[4]; /* 256-bit occupancy mask for live[] */
-    rec_live_slot_t live[REC_TLS_LIVE_CAP];
+    rec_pin_slot_t live[REC_TLS_LIVE_CAP];
 } rec_tls_t;
 
 static inline int rec_tls_has_heap(const rec_tls_t *t) {
@@ -307,8 +305,8 @@ static inline size_t rec_pack_live_split(rec_tls_t *t, rec_live_slot_t *batch, r
     for (size_t wi = 0u; t->live_n && wi < 4u; wi++) {
         for (uint64_t w = t->live_mask[wi]; w; w &= w - 1u) {
             size_t idx = (wi << 6) | (unsigned)__builtin_ctzll(w);
-            if (t->live_gen[idx] == t->sync_gen) batch[bn++] = t->live[idx];
-            else pin[pn++] = (rec_pin_slot_t){t->live[idx].ptr, t->live[idx].bytes, t->live_gen[idx]};
+            if (t->live[idx].gen == t->sync_gen) batch[bn++] = (rec_live_slot_t){t->live[idx].ptr, t->live[idx].bytes};
+            else pin[pn++] = t->live[idx];
             t->live[idx].ptr = 0u;
         }
         t->live_mask[wi] = 0u;
@@ -325,6 +323,14 @@ typedef struct {
     uint32_t len1, len2, pad;
     uint64_t handle, ns;
 } rec_ev_hdr_t;
+static inline void rec_clear_last_fg(rec_tls_t *t) {
+    if (t->last_fg_off == SIZE_MAX) return;
+    if (t->raw) {
+        rec_free_gen_t fg = {t->last_fg_bytes, t->last_fg_cnt};
+        memcpy(t->raw->data + t->last_fg_off + sizeof(rec_ev_hdr_t), &fg, sizeof(fg));
+    }
+    t->last_fg_off = SIZE_MAX;
+}
 
 typedef struct { uint64_t conn, tx, stmt, changes, schema_version, user_version; int32_t db_err, sqlite_ext_err; uint32_t line, col; const char *file, *func; } rec_store_meta_t;
 static pthread_mutex_t s_q_mu = PTHREAD_MUTEX_INITIALIZER;

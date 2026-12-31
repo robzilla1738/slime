@@ -132,16 +132,16 @@ static void test_overlapping_windows_and_peak(void) {
     slime_runtime_record_net_accept(4u);
     slime_runtime_record_net_read(4u, (const uint8_t *)k_req_get, strlen(k_req_get));
     rec_drain_encoder();
-    rec_heap_mark_t mk = {.tid = 9999u, .gen = 1u, .peak = 512u, .live = 512u, .allocs = 1u, .bytes_lo = 512u, .cnt = 1u};
+    rec_heap_mark_t mk = {.peak = 512u, .live = 512u, .allocs = 1u, .bytes_lo = 512u, .cnt = 1u};
     pthread_mutex_lock(&s_heap_mu);
-    enc_heap_mark(&mk);
+    enc_heap_mark(9999u, 1u, &mk);
     pthread_mutex_unlock(&s_heap_mu);
     slime_runtime_record_net_accept(5u);
     slime_runtime_record_net_read(5u, (const uint8_t *)k_req_get, strlen(k_req_get));
     rec_drain_encoder();
     pthread_mutex_lock(&s_heap_mu);
-    rec_free_gen_t fg = {.tid = 9999u, .gen = 1u, .bytes = 512u, .cnt = 1u};
-    enc_free_gen(&fg);
+    rec_free_gen_t fg = {.bytes = 512u, .cnt = 1u};
+    enc_free_gen(9999u, 1u, &fg);
     CHECK(s_window_count == 2u, "overlap filter expected 2 windows, got %zu", s_window_count);
     for (size_t i = 0u; i < s_window_count; i++) {
         CHECK(s_win_state[i].new_live == 0u, "overlap filter window[%zu] new_live=%llu want 0",
@@ -184,12 +184,13 @@ static void test_zero_byte_coalesce_overflow_and_oom(void) {
           "expected 1 coalesced FREE_GEN (%zu B), got %zu B",
           sizeof(rec_ev_hdr_t) + sizeof(rec_free_gen_t), after_20 - before);
     CHECK(s_tls_ptr->last_fg_off == before, "last_fg_off mismatch");
-    rec_free_gen_t fg;
-    memcpy(&fg, s_tls_ptr->raw->data + before + sizeof(rec_ev_hdr_t), sizeof(fg));
-    CHECK(fg.cnt == 20u, "coalesced cnt=%llu want 20", (unsigned long long)fg.cnt);
+    CHECK(s_tls_ptr->last_fg_cnt == 20u, "cached coalesced cnt=%llu want 20", (unsigned long long)s_tls_ptr->last_fg_cnt);
 
     slime_runtime_record_net_accept(99u);
     CHECK(s_tls_ptr->last_fg_off == SIZE_MAX, "NET_ACCEPT did not break FREE_GEN coalescing");
+    rec_free_gen_t fg;
+    memcpy(&fg, s_tls_ptr->raw->data + before + sizeof(rec_ev_hdr_t), sizeof(fg));
+    CHECK(fg.cnt == 20u, "flushed coalesced cnt=%llu want 20", (unsigned long long)fg.cnt);
     size_t after_accept = s_tls_ptr->raw_used;
     slime_runtime_record_free_release(ptrs[20]);
     CHECK(s_tls_ptr->raw_used - after_accept == sizeof(rec_ev_hdr_t) + sizeof(rec_free_gen_t),
