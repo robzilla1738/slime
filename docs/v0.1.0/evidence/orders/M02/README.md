@@ -1,6 +1,212 @@
 # M02 · Gradients of any function
 
-Status: **PR #183 (`f6591a3c`) merged into `v0.1.0/integration`; post-Candidate #2 (`dcf92ece`) closure fixes verified on E2B Linux x86-64 (`rustc 1.101.0` / `clippy 0.1.101`)**.
+## Candidate 7 follow-up proof
+
+**M02 remains open.** All 50 programs agree with the Richardson finite-difference reference on VM, JIT and native O3. The complete reverse function still exceeds three times the primal VM step count on **33 of 50 programs**. The worst ratio is **16.5×** for minimum and maximum. VM elapsed times also exceed 3× on some instrumented workloads.
+
+The [order](../../../work/M02.md), [roadmap](../../../ROADMAP.md) and [plan](../../../plan.json) specify a 3× cost ceiling without specifying a unit. The existing cost tests compare whole-call VM steps. This page preserves that count and reports elapsed ratios separately. The three VM benchmark assertions and the backend projectile assertion pass. They do not cover the cost of every parity case.
+
+### Builds and correctness
+
+The baseline is #370 (`6dbc9389`), including #317 (`dbf49b66`). The combined tree `31ccdb5166075115e5925eea1a565ee88fc63433` adds #374 (`d917908b`), #373 (`8ba261ab`), #371 (`2d6413b3`) and the lint fixes in `e1b54115`. This is a local combination of review branches. The measurements do not assert integration, CI completion or a release decision.
+
+- Apple M5 Max, macOS 27.3.1, Rust 1.100.1, LLVM 23.1.8. Shared machine, serial test threads. All 26 tests across ten suites passed in debug and release. Strict Clippy passed for the focused MIR and VM targets below.
+- The 50-case backend suite compares primal values, forward derivatives and reverse derivatives to the VM primal and its Richardson estimate. Each comparison uses the original bound `tol × (1 + max(abs(got), abs(want)))`. Tolerances run from `1e-8` to `1e-5` depending on the case. The separate VM suite covers math operations, IEEE edge cases, negative controls and its own 50 programs.
+- #373 versions overwritten scalar values. The independent twelve-square case improved from 115 to 38 reverse steps for 13 primal steps. The linear control fell from 19 to 14 for 13. The shifted recurrence in `7280714e` takes 66 for 33 and agrees bitwise with the bounded path, including signed-zero controls.
+- #374 uses fixed stack storage for a proven induction variable with 1–256 trips and at most 16 KiB of frames. Unknown counts and extra counter writes retain the general implementation. Independent case `a0a69eb3` verified exact results for signed and unsigned counters at 0, 1, 7, 255, 256 and 257. The mixed series measured 707 → 1,533 steps at 100, 1,799 → 3,873 at 256 and 1,806 → 4,662 at 257. Short cases miss the ceiling at **7 → 36** for zero and **14 → 48** for one.
+- #371 defers redundant NaN checks to the tuple result only for proven arithmetic producers. A raw payload must still survive a direct return. The isolated projectile module's Mach-O `__TEXT` size declined from 2,321 to 788 bytes with the combined changes.
+
+### Tape accounting
+
+The controls at `336fcbdc` exposed five failures before #370. A 512-byte plan reported 462 bytes while omitting 320 bytes of saved values and 13 bytes for control and the saved result. Additional checks exposed a 56-byte estimate for a 64-byte loop peak, acceptance of an 11-byte budget for 12 bytes, an acyclic 16-byte estimate for 20 bytes and a 504-byte estimate for 512 bytes with a saved return.
+
+#370 reserves the saved values, return and branch history before allocating checkpoint storage. The 512-byte request now fails closed. A 1,024-byte request uses 937 bytes comprising 604 bytes of frames, 320 bytes of saved values and 13 bytes of control and return storage. The tests cover exact and one-byte-short budgets, triangular nesting, sequential loops, aliases and immutable projections. Unsupported mutable borrowed replay remains rejected.
+
+### Instrumented workloads
+
+Each entry shows whole-call steps. Wall columns are reverse elapsed time divided by primal elapsed time. The first three rows are VM benchmarks. The backend suite uses a separate projectile fixture with two fewer primal steps. JIT and native measure its gradient projection wrapper, while VM measures the direct tuple result. No elapsed measurements were taken per row of the 50-case table.
+
+| Workload | Primal | Reverse before → after | Steps after | Debug wall before → after | Release wall first | Five warm release runs, median / worst |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| VM polynomial, degree 6 | 13 | 39 → 32 | 2.46× | 2.38× → 2.42× | 2.57× | 2.54× / 2.62× |
+| VM projectile 50 | 1,066 | 3,074 → 2,871 | 2.69× | 2.98× → 2.95× | 3.06× | 3.12× / 3.22× |
+| VM projectile 100 | 2,116 | 6,074 → 5,671 | 2.68× | 3.11× → 2.96× | 2.95× | 3.10× / 3.14× |
+| Backend projectile 100, VM | 2,114 | 6,068 → 5,665 | 2.68× | 3.44× → 2.92× | 3.02× | 3.11× / 3.13× |
+| Backend projectile 100, JIT | — | — | — | 104.14× → 1.70× | 2.14× | 2.10× / 2.19× |
+| Backend projectile 100, native O3 | — | — | — | 5.278× → 2.447× | 2.159× | 2.194× / 2.219× |
+
+### All 50 programs by VM steps
+
+The baseline missed 45 of 50. The combined build misses 33. All primal counts stayed unchanged. Each call uses a fresh VM at the same input as the parity suite and includes every operation through return. Pass requires reverse ≤ 3 × primal, evaluated before rounding. This column describes performance only.
+
+| Case | Primal | Reverse before | Reverse after | After / primal | 3× |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `u01_neg` | 2 | 10 | 4 | 2.000× | Pass |
+| `u02_sin` | 2 | 12 | 12 | 6.000× | Miss |
+| `u03_cos` | 2 | 13 | 13 | 6.500× | Miss |
+| `u04_tan` | 2 | 15 | 15 | 7.500× | Miss |
+| `u05_exp` | 2 | 13 | 13 | 6.500× | Miss |
+| `u07_log` | 2 | 11 | 11 | 5.500× | Miss |
+| `u08_log2` | 2 | 12 | 12 | 6.000× | Miss |
+| `u10_sqrt` | 2 | 18 | 18 | 9.000× | Miss |
+| `u11_abs` | 2 | 19 | 19 | 9.500× | Miss |
+| `u06_exp2_eq` | 3 | 16 | 16 | 5.333× | Miss |
+| `u09_log10_eq` | 3 | 14 | 14 | 4.667× | Miss |
+| `u12_asin` | 2 | 16 | 16 | 8.000× | Miss |
+| `u13_acos` | 2 | 17 | 17 | 8.500× | Miss |
+| `b01_add` | 2 | 10 | 4 | 2.000× | Pass |
+| `b02_sub` | 2 | 10 | 4 | 2.000× | Pass |
+| `b03_mul` | 2 | 11 | 5 | 2.500× | Pass |
+| `b04_div` | 2 | 11 | 5 | 2.500× | Pass |
+| `b05_pow` | 2 | 31 | 31 | 15.500× | Miss |
+| `b06_atan2` | 2 | 25 | 25 | 12.500× | Miss |
+| `b07_frem` | 2 | 10 | 10 | 5.000× | Miss |
+| `b08_fmin` | 2 | 33 | 33 | 16.500× | Miss |
+| `b09_fmax` | 2 | 33 | 33 | 16.500× | Miss |
+| `p_poly_1` | 3 | 14 | 7 | 2.333× | Pass |
+| `p_poly_2` | 5 | 19 | 12 | 2.400× | Pass |
+| `p_poly_3` | 7 | 24 | 17 | 2.429× | Pass |
+| `p_poly_4` | 9 | 29 | 22 | 2.444× | Pass |
+| `p_poly_5` | 11 | 34 | 27 | 2.455× | Pass |
+| `p_poly_6` | 13 | 39 | 32 | 2.462× | Pass |
+| `p_poly_7` | 15 | 44 | 37 | 2.467× | Pass |
+| `p_poly_8` | 17 | 49 | 42 | 2.471× | Pass |
+| `br01_pos` | 5 | 18 | 18 | 3.600× | Miss |
+| `br02_neg` | 5 | 18 | 18 | 3.600× | Miss |
+| `br03_lo` | 5 | 18 | 18 | 3.600× | Miss |
+| `br04_hi` | 5 | 18 | 18 | 3.600× | Miss |
+| `br05_switch` | 5 | 19 | 19 | 3.800× | Miss |
+| `br06_early_ret` | 4 | 22 | 22 | 5.500× | Miss |
+| `lp01_proj5_unlim` | 119 | 368 | 345 | 2.899× | Pass |
+| `lp02_proj15_cp512` | 329 | 2070 | 2070 | 6.292× | Miss |
+| `lp03_proj30_cp1024` | 644 | 3891 | 3891 | 6.042× | Miss |
+| `lp04_proj50_unlim` | 1064 | 3068 | 2865 | 2.693× | Pass |
+| `lp05_two_unlim` | 48 | 182 | 182 | 3.792× | Miss |
+| `lp06_two_cp1024` | 48 | 717 | 717 | 14.938× | Miss |
+| `lp07_nest_unlim` | 84 | 242 | 242 | 2.881× | Pass |
+| `lp08_nest_cp1536` | 84 | 1182 | 1182 | 14.071× | Miss |
+| `ag01_struct` | 3 | 26 | 26 | 8.667× | Miss |
+| `ag02_tuple` | 3 | 20 | 20 | 6.667× | Miss |
+| `ag03_array_swap` | 6 | 31 | 31 | 5.167× | Miss |
+| `ag04_imm_alias` | 4 | 25 | 25 | 6.250× | Miss |
+| `ag05_borrow_loop_cp` | 41 | 476 | 476 | 11.610× | Miss |
+| `ag06_rosen1d` | 8 | 27 | 19 | 2.375× | Pass |
+
+### Reproduction
+
+Use Rust and LLVM 23 tools on the path, cached locked dependencies and separate clean target directories. The following commands start at the repository root.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
+git worktree add --detach ../m02-before 6dbc9389
+git worktree add --detach ../m02-combined d917908b
+cd ../m02-combined
+git merge --no-edit 8ba261ab
+git merge --no-edit 2d6413b3
+git merge --no-edit e1b54115
+git rev-parse 'HEAD^{tree}'
+cargo test --locked --offline -p slime-lower -p slime-mir -p slime-vm --test c7_review_m02_tape --test c7_review_m02_cost --test c7_m02_budget --test c7_m02_triangular --test m02_saved_tape --test m02_counted_tape --test m02_autodiff --test m02_review_adversarial --test m02_fifty_backend_parity --test m02_ad_alias_and_adj --no-fail-fast -- --test-threads=1 --nocapture
+cargo test --release --locked --offline -p slime-lower -p slime-mir -p slime-vm --test c7_review_m02_tape --test c7_review_m02_cost --test c7_m02_budget --test c7_m02_triangular --test m02_saved_tape --test m02_counted_tape --test m02_autodiff --test m02_review_adversarial --test m02_fifty_backend_parity --test m02_ad_alias_and_adj --no-fail-fast -- --test-threads=1 --nocapture
+cargo clippy --locked --offline -p slime-mir -p slime-vm --lib --test m02_counted_tape --test c7_review_m02_cost --test c7_review_m02_tape --no-deps -- -D warnings
+for run in 1 2 3 4 5
+do
+  cargo test --release --locked --offline -p slime-lower -p slime-vm --test m02_fifty_backend_parity --test m02_autodiff -- --nocapture --test-threads=1 fifty_programs_match_richardson_fd reverse_pass_cost_ratio_report_and_budget
+done
+(
+  cd ../m02-before
+  cargo test --locked --offline -p slime-lower -p slime-vm --test c7_m02_budget --test m02_autodiff --test m02_fifty_backend_parity -- --test-threads=1 --nocapture
+)
+```
+
+Run this in each of the two worktrees after the debug builds. The helper copies the suite's case builder into the target directory. It measures both entry points and emits the isolated projectile module for the size comparison.
+
+```sh
+python3 - <<'PY'
+from pathlib import Path
+import subprocess
+src=Path("crates/slime-lower/tests/m02_fifty_backend_parity.rs").read_text()
+projectile=src[src.index("    let proj100_fid ="):src.index('    verify_all(&mut m).unwrap_or_else', src.index('    let proj100_fid ='))]
+src = src[:src.index("    let mut vm = Vm::new(&m);")]
+start=src.index("#[test]")
+src=src[:start]+"fn main() {" + src[src.index("{",start)+1:] + """
+    for (name, x, _, _, _, _, _) in cases {
+        let count = |n:&str| {
+            let mut vm=Vm::new(&m);
+            vm.call_by_name(n,vec![Value::F64(x)]).expect("valid call");
+            vm.steps
+        };
+        let p=count(&name);
+        let r=count(&format!("{name}_rev"));
+        println!("{name} {p} {r} {:.3}",r as f64/p as f64);
+    }
+    let mut m=Module::new("bench");
+""" + projectile + """
+    verify_all(&mut m).expect("valid benchmark");
+    let opts=CodegenOptions{target:Target::Native,opt_level:OptLevel::O3,..Default::default()};
+    fs::write("target/projectile.ll",emit_module(&m,&opts).expect("emit").llvm_ir).expect("write");
+}
+"""
+p=Path("target")
+(p/"step_audit.rs").write_text(src)
+cmd=['rustc','--edition=2021','-A','unused-imports','-A','dead-code','target/step_audit.rs','-o','target/step_audit']
+for out in (p/'debug/build').glob('*/*/out'):
+    cmd += ['-L', f'dependency={out}']
+for name in ['slime_mir','slime_vm','slime_cranelift','slime_llvm']:
+    lib=max((p/'debug/build').glob(f'*/*/out/lib{name}-*.rlib'), key=lambda f:f.stat().st_mtime)
+    cmd+=['--extern',f'{name}={lib}']
+subprocess.run(cmd,check=True)
+subprocess.run(['target/step_audit'],check=True)
+PY
+clang -Wno-override-module -O3 -c target/projectile.ll -o target/projectile.o
+llvm-size target/projectile.o
+```
+
+Run the tape breakdown at the baseline.
+
+```sh
+python3 - <<'PY'
+from pathlib import Path
+import subprocess
+src=Path("crates/slime-lower/tests/c7_m02_budget.rs").read_text()
+src=src[src.index("use slime_lower"):src.index("#[test]")]+src[src.index("fn saved_nonlinear_values"):].replace("fn saved_nonlinear_values_between_loops_are_also_tape()", "fn probe(limit: usize)").replace("    let limit = 512;","")
+src=src.replace('            return;', '            println!("limit={limit} rejected: {err}"); return;')
+src=src.replace('    assert!(\n        frames', '''    let control = bytes("__ad_tb_") + bytes("__ad_tl_") + bytes("__ad_ret_sv");
+    println!("limit={limit}: frames={frames}, saved={saved}, control={control}, total={estimated}");
+    assert_eq!(frames + saved + control, estimated);
+    assert!(
+        frames''')
+src+='\nfn main(){for limit in [256, 384, 512, 1024, 4096] {probe(limit);}}\n'
+p=Path("target")
+(p/"tape_measure.rs").write_text(src)
+cmd=['rustc','--edition=2021','-A','unused-imports','target/tape_measure.rs','-o','target/tape_measure']
+for out in (p/'debug/build').glob('*/*/out'):
+    cmd += ['-L', f'dependency={out}']
+for name in ['slime_lower','slime_mir']:
+    lib=max((p/'debug/build').glob(f'*/*/out/lib{name}-*.rlib'), key=lambda f:f.stat().st_mtime)
+    cmd+=['--extern',f'{name}={lib}']
+subprocess.run(cmd,check=True)
+subprocess.run(['target/tape_measure'],check=True)
+PY
+```
+
+Run the following from the repository root to reproduce the earlier accounting failures and the two independent post-change checks. The first test command should fail on five cases.
+
+```sh
+git worktree add --detach ../m02-red 336fcbdc
+git worktree add --detach ../m02-review-scalar 7280714e
+git worktree add --detach ../m02-review-mixed a0a69eb3
+(cd ../m02-red && cargo test --locked --offline -p slime-lower -p slime-vm --test c7_m02_budget --test m02_saved_tape --test m02_autodiff --no-fail-fast)
+(cd ../m02-review-scalar && cargo test --locked --offline -p slime-vm --test c7_review_scalar_bits -- --nocapture)
+(cd ../m02-review-mixed && cargo test --locked --offline -p slime-vm --test c7_review_mixed_tape -- --nocapture)
+```
+
+---
+
+## Historical R1, R2 and closure evidence
+
+These earlier results apply to the revisions named below. The candidate measurements above supersede the earlier scope and cost statements.
+
+Earlier status — **PR #183 (`f6591a3c`) merged into `v0.1.0/integration`; post-Candidate #2 (`dcf92ece`) closure fixes verified on E2B Linux x86-64 (`rustc 1.101.0` / `clippy 0.1.101`)**.
 
 - Base branch commit: `30925b19` (`origin/v0.1.0/integration` moved to `40822126` post-PR #184; clean `merge-tree` verified before R2 submission).
 - R1 implementation commit: `5ea6eeb689ce906ff95f0116348bd29dac338bca` / R1 submitted commit: `6f5ea0b56269ce75602380510091ff080a54f19e` (returned for 8 concrete defects).
@@ -47,16 +253,20 @@ cargo test --locked -p slime-stdlib --test m02_grad_runtime --test stdlib_check 
 cargo clippy --locked -p slime-mir -p slime-stdlib -p slime-vm --no-deps --all-targets -- -D warnings
 ```
 
-| Command | R2 Result (`rustc 1.101.0`, Linux x86-64) |
+```sh
+bash tools/check_docs_codeblocks.sh
+```
+
+| Suite | R2 Result (`rustc 1.101.0`, Linux x86-64) |
 | --- | --- |
-| `cargo test --locked -p slime-mir --lib` | **PASS** (`23 passed; 0 failed`, `0.19s`, 0 warnings) |
-| `cargo test --locked -p slime-vm --test m02_autodiff -- --nocapture` | **PASS** (`7 passed; 0 failed`, `0.69s`, 0 warnings; incl. `r2_review_defect_regressions`) |
-| `cargo test --locked -p slime-stdlib --test m02_grad_runtime` | **PASS** (`1 passed; 0 failed`, `0.07s`) |
-| `cargo test --locked -p slime-stdlib --test source_no_tests` | **PASS** (`2 passed; 0 failed`, `0.59s`) |
-| `cargo test --locked -p slime-stdlib --test stdlib_check` | **PASS** (`5 passed; 0 failed`, `3.40s`; formatter round-trip + all bundled tests) |
-| `cargo test --locked -p slime-stdlib --test stdlib_dedup_review` | **PASS** (`3 passed; 0 failed`, `0.54s`) |
-| `cargo clippy --locked -p slime-mir -p slime-stdlib -p slime-vm --no-deps --all-targets -- -D warnings` | **PASS** (0 warnings, 0 errors, `13.23s`) |
-| `bash tools/check_docs_codeblocks.sh` | **PASS in R1** (`95 slime code blocks: check=11, run=47, compile_fail=37, ignore=0`, zero `.slime` doc blocks modified in R2). Inside E2B v2 its internal `--offline` cargo call stopped on uncached `allocator-api2 v0.2.22`. |
+| MIR library | **PASS** (`23 passed; 0 failed`, `0.19s`, 0 warnings) |
+| VM autodiff | **PASS** (`7 passed; 0 failed`, `0.69s`, 0 warnings; incl. `r2_review_defect_regressions`) |
+| Grad runtime | **PASS** (`1 passed; 0 failed`, `0.07s`) |
+| Standard library sources | **PASS** (`2 passed; 0 failed`, `0.59s`) |
+| Standard library validation | **PASS** (`5 passed; 0 failed`, `3.40s`; formatter round-trip + all bundled tests) |
+| Standard library duplication | **PASS** (`3 passed; 0 failed`, `0.54s`) |
+| Strict Clippy | **PASS** (0 warnings, 0 errors, `13.23s`) |
+| Documentation blocks | **PASS in R1** (`95 slime code blocks: check=11, run=47, compile_fail=37, ignore=0`, zero `.slime` doc blocks modified in R2). Inside E2B v2 its internal `--offline` cargo call stopped on uncached `allocator-api2 v0.2.22`. |
 
 ### Reverse-pass cost ratio before vs after optimization (`reverse_pass_cost_ratio_report_and_budget`)
 
@@ -97,13 +307,21 @@ cargo clippy --locked -p slime-mir -p slime-stdlib -p slime-vm --no-deps --all-t
 
 ### Closure verification results (E2B Linux x86-64 `slime-linux-x64-v2`, `rustc 1.101.0`, `clippy 0.1.101`)
 
-| Command | Result |
+```sh
+cargo test --locked -p slime-mir --lib
+cargo test --locked -p slime-vm --test m02_autodiff -- --nocapture
+cargo test --locked -p slime-vm --test m02_review_adversarial -- --nocapture
+cargo test --locked --release -p slime-vm --test m02_autodiff reverse_pass_cost_ratio_report_and_budget -- --nocapture
+cargo clippy --locked -p slime-mir -p slime-vm --no-deps --all-targets -- -D warnings
+```
+
+| Suite | Result |
 | --- | --- |
-| `cargo test --locked -p slime-mir --lib` | **PASS** (`24 passed; 0 failed`, `0.20s`) |
-| `cargo test --locked -p slime-vm --test m02_autodiff -- --nocapture` | **PASS** (`8 passed; 0 failed`, `2.00s`; `p40`/`p41` executed in VM + closure regressions) |
-| `cargo test --locked -p slime-vm --test m02_review_adversarial -- --nocapture` | **PASS** (`4 passed; 0 failed`, `0.01s`) |
-| `cargo test --locked --release -p slime-vm --test m02_autodiff reverse_pass_cost_ratio_report_and_budget -- --nocapture` | **PASS** (`1 passed; 0 failed`, `0.37s`) |
-| `cargo clippy --locked -p slime-mir -p slime-vm --no-deps --all-targets -- -D warnings` | **PASS** (`0 warnings, 0 errors`, `8.94s`) |
+| MIR library | **PASS** (`24 passed; 0 failed`, `0.20s`) |
+| VM autodiff | **PASS** (`8 passed; 0 failed`, `2.00s`; `p40`/`p41` executed in VM + closure regressions) |
+| VM adversarial review | **PASS** (`4 passed; 0 failed`, `0.01s`) |
+| VM release cost | **PASS** (`1 passed; 0 failed`, `0.37s`) |
+| Strict Clippy | **PASS** (`0 warnings, 0 errors`, `8.94s`) |
 
 | Program (closure run `iqiq4g6qa1h7gmy4ogm4x`) | Primal steps | Reverse steps | Step ratio (`<= 3.00x`) | Debug wall ratio | Release wall ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -111,9 +329,9 @@ cargo clippy --locked -p slime-mir -p slime-stdlib -p slime-vm --no-deps --all-t
 | `projectile_50` | `1066` | `3074` | **`2.88x`** | `3.06x` | `2.96x` |
 | `projectile_100` | `2116` | `6074` | **`2.87x`** | `3.42x` | `3.02x` |
 
-Note: E2B sandboxes `ix24njtwr9xh1xj0ck64j` (initial run caught `E_COPY_NON_COPY` on `r_adj` in the new `p40` test wrapper; fixed via `Operand::Move`) and `iqiq4g6qa1h7gmy4ogm4x` (R1 all green) were both auto-killed (`E2B_KILLED`). R2 verification (`ij6dxfhtjei1hmqwl2w6z`, auto-killed, `E2B_EXIT=0`): `slime-mir --lib` **24/24** (`0.19s`), `m02_autodiff` **8/8** (`2.15s`, debug cost ratios `poly_deg6` `3.00x / 1.80x wall`, `projectile_50` `2.88x / 2.43x wall`, `projectile_100` `2.87x / 3.17x wall`), `m02_review_adversarial` **4/4** (`0.02s`), `clippy -p slime-mir -p slime-vm --no-deps --all-targets -- -D warnings` **0w/0e** (`10.22s`). No `.md` files scanned by `tools/check_docs_codeblocks.sh` (`skills/slime/SKILL.md`, `docs/spec/**`, `docs/book/**`) were modified.
+Note: E2B sandboxes `ix24njtwr9xh1xj0ck64j` (initial run caught `E_COPY_NON_COPY` on `r_adj` in the new `p40` test wrapper; fixed via `Operand::Move`) and `iqiq4g6qa1h7gmy4ogm4x` (R1 all green) were both auto-killed (`E2B_KILLED`). R2 verification (`ij6dxfhtjei1hmqwl2w6z`, auto-killed, `E2B_EXIT=0`): `slime-mir --lib` **24/24** (`0.19s`), `m02_autodiff` **8/8** (`2.15s`, debug cost ratios `poly_deg6` `3.00x / 1.80x wall`, `projectile_50` `2.88x / 2.43x wall`, `projectile_100` `2.87x / 3.17x wall`), `m02_review_adversarial` **4/4** (`0.02s`), strict Clippy **0w/0e** (`10.22s`). No `.md` files scanned by `tools/check_docs_codeblocks.sh` (`skills/slime/SKILL.md`, `docs/spec/**`, `docs/book/**`) were modified.
 
-## Known scope limits & honest disclosures
+## Historical closure limits before PR #317
 
 - **Surface syntax wired (`v0.1.0/fix/m02-grad-syntax` off Cand #3 `f5646d35`):** Proposed syntax `let (loss, slope) = grad(simulate)(launch_angle)` is now wired end-to-end across `slime-hir` (`BuiltinSym::FnGrad`), `slime-check` (`calls/mod.rs`, `checker/access.rs`), and `slime-lower` (`grad.rs`, `mir_lower.rs`, `core/types.rs`, `calls/direct.rs`) onto `slime_mir::autodiff::build_reverse_grad` (user `fn grad` / locals still shadow `BuiltinSym::FnGrad` via `paths.rs`). Active ref/view/struct/mixed-tuple/generic/method targets are explicitly rejected with `E_AD_*` diagnostics. E2E testing also uncovered and fixed two real bugs in `crates/slime-mir/src/autodiff/reverse.rs`: pre-write `SavedExpr::{Lhs, Rhs, Unary}` snapshots now copy (`copy_saved_operand`), acyclic non-entry locals are saved to `init_bb`-initialized slots (preventing `MaybeMoved` at reverse joins), and `remap_stmt_basic` converts `Operand::Move` to `Operand::Copy` on `Copy` types (`map_primal_operand`). Verified on E2B `slime-linux-x64-v2` (`i99qq76xp068ohbpdqq3f`): `clippy` 5 crates **0w/0e**, `m02_grad_syntax` **2/2** (check + VM + JIT + native `--release` + 12 diagnostics), `m02_autodiff` **8/8**, `m02_review_adversarial` **4/4**, `m02_grad_runtime` **1/1**, `stdlib_check` **5/5**, `map_explain_e2e` **3/3**. Note: `docs/spec` refresh awaits post-freeze regeneration.
 - **Bounded memory mode scope:** `MemoryBudget::Bytes` checkpointing targets single-loop value-state functions (now accounting for scalar `iter_frame` + `exit_frame` alongside `cp_buf` + `win_buf`); nested loops, multi-loop CFGs, and loops mutating borrowed `Ref`/`Slice` state honestly fail with `E_AD_BUDGET_EXCEEDED` reporting per-loop ABI frame/state/scalar-frame byte totals instead of exceeding the memory budget.
