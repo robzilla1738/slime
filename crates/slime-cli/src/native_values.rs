@@ -115,7 +115,7 @@ fn requires_conversion(
     match (abi, ty) {
         // A nested descriptor can expand when any other export registers
         // the same storage type. Convert its enclosing aggregate explicitly.
-        (Abi::Slice { .. } | Abi::Option(_) | Abi::Result { .. }, _) => true,
+        (Abi::Slice { .. } | Abi::Str | Abi::Option(_) | Abi::Result { .. }, _) => true,
         (Abi::Enum(id), _) => !api.enums[id.0].is_unit_only(),
         (Abi::Struct(id), Type::Struct(sid)) => api.structs[id.0]
             .fields
@@ -142,14 +142,13 @@ fn requires_conversion(
 pub fn needs_conversion(api: &ExportModule, ty: &Abi) -> bool {
     match ty {
         Abi::Option(_) | Abi::Result { .. } | Abi::Enum(_) | Abi::Tuple(_) => true,
-        Abi::Struct(id) => api.structs[id.0]
-            .fields
-            .iter()
-            .any(|f| matches!(f.ty, Abi::Bool | Abi::Slice { .. }) || needs_conversion(api, &f.ty)),
+        Abi::Struct(id) => api.structs[id.0].fields.iter().any(|f| {
+            matches!(f.ty, Abi::Bool | Abi::Str | Abi::Slice { .. }) || needs_conversion(api, &f.ty)
+        }),
         Abi::Array(inner, _) => {
             matches!(
                 inner.as_ref(),
-                Abi::Bool | Abi::I8 | Abi::I16 | Abi::U8 | Abi::U16 | Abi::Slice { .. }
+                Abi::Bool | Abi::I8 | Abi::I16 | Abi::U8 | Abi::U16 | Abi::Str | Abi::Slice { .. }
             ) || needs_conversion(api, inner)
         }
         _ => false,
@@ -168,6 +167,7 @@ pub struct Conversion<'a> {
     pub api: &'a ExportModule,
     pub mir: &'a Module,
     pub encode: bool,
+    pub native32: bool,
 }
 
 impl Conversion<'_> {
@@ -195,14 +195,19 @@ impl Conversion<'_> {
         let layout = |t| llvm_type_size_align(self.mir, t, Target::Native);
         match (abi, ty) {
             (Abi::Void, Type::Unit) => {}
-            (Abi::Slice { .. }, Type::Slice { elem, .. })
-                if self.mir.adapted_slice_elements.contains(elem) =>
+            (Abi::Slice { .. } | Abi::Str, Type::Slice { .. })
+                if self.native32 || self.mir.adapted_slice(ty) =>
             {
-                if self.encode {
+                if self.encode && self.mir.adapted_slice(ty) {
                     let constructor = crate::native_views::constructor(self.api, abi);
                     let _=writeln!(out, "{{ __slime_view view = {constructor}({value}); __builtin_memcpy({bytes}, &view, sizeof(view)); }}");
+                } else if self.encode {
+                    let _ = writeln!(out, "{{ __slime_slice view = {{{value}.ptr, {value}.len}}; __builtin_memcpy({bytes}, &view, sizeof(view)); }}");
+                } else if self.native32 {
+                    // The first two fields of a projected view use the
+                    // same private header as an ordinary native slice.
+                    let _ = writeln!(out, "{{ __slime_slice view; __builtin_memcpy(&view, {bytes}, sizeof(view)); {value}.ptr = (void *)view.ptr; {value}.len = (size_t)view.len; }}");
                 } else {
-                    // Only the public pointer and length leave the adapter.
                     let _ = writeln!(
                         out,
                         "__builtin_memcpy(&({value}), {bytes}, sizeof({value}));"
