@@ -1,0 +1,8 @@
+[package]
+name = "hal_mmio"
+version = "0.1.0"
+edition = "0.5"
+trusted = true
+
+[lib]
+path = "src/lib.slime"
