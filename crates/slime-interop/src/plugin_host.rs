@@ -698,11 +698,123 @@ pub fn emit_plugin_host_mjs(
              }}\n\
              return {{ env }};\n\
            }};\n\
+           const inspectWasmMemories = (bytes, maxPages) => {{\n\
+             const maxLimit = BigInt(maxPages);\n\
+             const readLeb = (state, secEnd, maxBits) => {{\n\
+               let result = 0n;\n\
+               let shift = 0n;\n\
+               while (true) {{\n\
+                 if (state.pos >= secEnd || shift >= maxBits) {{\n\
+                   throw new PluginHostError(\"INCOMPATIBLE_MODULE\", \"invalid wasm leb128 integer\");\n\
+                 }}\n\
+                 const b = bytes[state.pos++];\n\
+                 result |= BigInt(b & 0x7f) << shift;\n\
+                 if ((b & 0x80) === 0) return result;\n\
+                 shift += 7n;\n\
+               }}\n\
+             }};\n\
+             const skipValType = (state, secEnd) => {{\n\
+               if (state.pos >= secEnd) {{\n\
+                 throw new PluginHostError(\"INCOMPATIBLE_MODULE\", \"truncated wasm value type\");\n\
+               }}\n\
+               const t = bytes[state.pos++];\n\
+               if (t === 0x63 || t === 0x64) readLeb(state, secEnd, 35n);\n\
+             }};\n\
+             const readLimits = (state, secEnd) => {{\n\
+               const flags = Number(readLeb(state, secEnd, 32n));\n\
+               if ((flags & ~0x07) !== 0) {{\n\
+                 throw new PluginHostError(\"MEMORY_LIMIT_EXCEEDED\", `unsupported wasm memory flags 0x${{flags.toString(16)}}`);\n\
+               }}\n\
+               const hasMax = (flags & 0x01) !== 0;\n\
+               const bits = (flags & 0x04) !== 0 ? 64n : 32n;\n\
+               const min = readLeb(state, secEnd, bits);\n\
+               const max = hasMax ? readLeb(state, secEnd, bits) : null;\n\
+               return {{ min, max }};\n\
+             }};\n\
+             const state = {{ pos: 8 }};\n\
+             let importedMemory = false;\n\
+             let importedMin = 0n;\n\
+             let importedMax = null;\n\
+             let internalMaxTotal = 0n;\n\
+             while (state.pos < bytes.length) {{\n\
+               const secId = bytes[state.pos++];\n\
+               const secLen = Number(readLeb(state, bytes.length, 32n));\n\
+               const secEnd = state.pos + secLen;\n\
+               if (secEnd > bytes.length) {{\n\
+                 throw new PluginHostError(\"INCOMPATIBLE_MODULE\", \"truncated wasm section\");\n\
+               }}\n\
+               if (secId === 2) {{\n\
+                 const count = Number(readLeb(state, secEnd, 32n));\n\
+                 for (let i = 0; i < count; i++) {{\n\
+                   const modLen = Number(readLeb(state, secEnd, 32n));\n\
+                   if (state.pos + modLen > secEnd) throw new PluginHostError(\"INCOMPATIBLE_MODULE\", \"truncated wasm import module\");\n\
+                   state.pos += modLen;\n\
+                   const nameLen = Number(readLeb(state, secEnd, 32n));\n\
+                   if (state.pos + nameLen > secEnd) throw new PluginHostError(\"INCOMPATIBLE_MODULE\", \"truncated wasm import name\");\n\
+                   state.pos += nameLen;\n\
+                   if (state.pos >= secEnd) throw new PluginHostError(\"INCOMPATIBLE_MODULE\", \"truncated wasm import kind\");\n\
+                   const kind = bytes[state.pos++];\n\
+                   if (kind === 0x00) {{\n\
+                     readLeb(state, secEnd, 32n);\n\
+                   }} else if (kind === 0x01) {{\n\
+                     skipValType(state, secEnd);\n\
+                     readLimits(state, secEnd);\n\
+                   }} else if (kind === 0x02) {{\n\
+                     const lim = readLimits(state, secEnd);\n\
+                     importedMemory = true;\n\
+                     if (lim.min > maxLimit || (lim.max !== null && lim.min > lim.max)) {{\n\
+                       record(\"memory_denied\", \"import.memory\", \"MEMORY_LIMIT_EXCEEDED\");\n\
+                       throw new PluginHostError(\"MEMORY_LIMIT_EXCEEDED\", `imported wasm memory min ${{lim.min}} exceeds maxPages ${{maxLimit}}`);\n\
+                     }}\n\
+                     if (lim.min > importedMin) importedMin = lim.min;\n\
+                     if (lim.max !== null && (importedMax === null || lim.max < importedMax)) importedMax = lim.max;\n\
+                   }} else if (kind === 0x03) {{\n\
+                     skipValType(state, secEnd);\n\
+                     if (state.pos >= secEnd) throw new PluginHostError(\"INCOMPATIBLE_MODULE\", \"truncated wasm global import\");\n\
+                     state.pos += 1;\n\
+                   }} else if (kind === 0x04) {{\n\
+                     if (state.pos >= secEnd) throw new PluginHostError(\"INCOMPATIBLE_MODULE\", \"truncated wasm tag import\");\n\
+                     state.pos += 1;\n\
+                     readLeb(state, secEnd, 32n);\n\
+                   }} else {{\n\
+                     throw new PluginHostError(\"INCOMPATIBLE_MODULE\", `unsupported wasm import kind ${{kind}}`);\n\
+                   }}\n\
+                 }}\n\
+                 if (state.pos !== secEnd) throw new PluginHostError(\"INCOMPATIBLE_MODULE\", \"trailing bytes in wasm import section\");\n\
+               }} else if (secId === 5) {{\n\
+                 const count = Number(readLeb(state, secEnd, 32n));\n\
+                 for (let i = 0; i < count; i++) {{\n\
+                   const lim = readLimits(state, secEnd);\n\
+                   if (lim.max === null) {{\n\
+                     record(\"memory_denied\", \"internal.memory\", \"MEMORY_LIMIT_EXCEEDED\");\n\
+                     throw new PluginHostError(\"MEMORY_LIMIT_EXCEEDED\", \"internal wasm memory must declare a maximum page limit\");\n\
+                   }}\n\
+                   if (lim.min > lim.max || lim.min > maxLimit || lim.max > maxLimit) {{\n\
+                     record(\"memory_denied\", \"internal.memory\", \"MEMORY_LIMIT_EXCEEDED\");\n\
+                     throw new PluginHostError(\"MEMORY_LIMIT_EXCEEDED\", `internal wasm memory limits (${{lim.min}}, ${{lim.max}}) exceed maxPages ${{maxLimit}}`);\n\
+                   }}\n\
+                   internalMaxTotal += lim.max;\n\
+                   if (internalMaxTotal > maxLimit) {{\n\
+                     record(\"memory_denied\", \"internal.memory\", \"MEMORY_LIMIT_EXCEEDED\");\n\
+                     throw new PluginHostError(\"MEMORY_LIMIT_EXCEEDED\", `total internal wasm memory ${{internalMaxTotal}} exceeds maxPages ${{maxLimit}}`);\n\
+                   }}\n\
+                 }}\n\
+                 if (state.pos !== secEnd) throw new PluginHostError(\"INCOMPATIBLE_MODULE\", \"trailing bytes in wasm memory section\");\n\
+               }}\n\
+               state.pos = secEnd;\n\
+             }}\n\
+             if (importedMemory && internalMaxTotal > 0n) {{\n\
+               record(\"memory_denied\", \"internal.memory\", \"MEMORY_LIMIT_EXCEEDED\");\n\
+               throw new PluginHostError(\"MEMORY_LIMIT_EXCEEDED\", \"module combines imported and internal wasm memory exceeding maxPages\");\n\
+             }}\n\
+             return {{ importedMemory, importedMin, importedMax }};\n\
+           }};\n\
            const instantiate = async (bytes, initFn) => {{\n\
-             const memory = new WebAssembly.Memory({{ initial: 1, maximum: maxPages }});\n\
+             const raw = ArrayBuffer.isView(bytes)\n\
+               ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength).slice()\n\
+               : new Uint8Array(bytes).slice();\n\
              const imports = makeImports(options.hostFns);\n\
-             imports.env.memory = memory;\n\
-             const mod = await WebAssembly.compile(bytes);\n\
+             const mod = await WebAssembly.compile(raw);\n\
              for (const imp of WebAssembly.Module.imports(mod)) {{\n\
                const id = `${{imp.module}}.${{imp.name}}`;\n\
                if (id !== \"env.memory\" && !ALLOWED_GRANTS.has(id)) {{\n\
@@ -710,6 +822,11 @@ pub fn emit_plugin_host_mjs(
                  throw new PluginHostError(\"MISSING_CAPABILITY\", `undeclared wasm import ${{id}}`);\n\
                }}\n\
              }}\n\
+             const memInfo = inspectWasmMemories(raw, maxPages);\n\
+             const hostMax = memInfo.importedMax !== null && memInfo.importedMax < BigInt(maxPages) ? Number(memInfo.importedMax) : maxPages;\n\
+             const hostInit = Math.min(hostMax, Math.max(1, Number(memInfo.importedMin)));\n\
+             const memory = memInfo.importedMemory ? new WebAssembly.Memory({{ initial: hostInit, maximum: hostMax }}) : null;\n\
+             if (memory) imports.env.memory = memory;\n\
              const modExports = new Map(WebAssembly.Module.exports(mod).map((e) => [e.name, e.kind]));\n\
              for (const sym of REQUIRED_EXPORTS) {{\n\
                if (modExports.get(sym) !== \"function\") {{\n\
@@ -718,7 +835,8 @@ pub fn emit_plugin_host_mjs(
              }}\n\
              const inst = await WebAssembly.instantiate(mod, imports);\n\
              if (initFn) initFn(inst.exports);\n\
-             return {{ mod, inst, memory }};\n\
+             const activeMemory = memory ?? (inst.exports.memory instanceof WebAssembly.Memory ? inst.exports.memory : null);\n\
+             return {{ mod, inst, memory: activeMemory }};\n\
            }};\n\
            let active = await instantiate(wasmBytes, options.initFn);\n\
            return {{\n\

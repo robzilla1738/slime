@@ -1013,6 +1013,7 @@ impl EmbedHost {
                 slot.total_fuel_used = slot.total_fuel_used.saturating_add(init_fuel);
             }
             if let Err(err) = init_res {
+                self.recording.absorb_excluding(staged_recording, Some(id));
                 return Err(record_rollback(
                     self,
                     format!("init failed: {}", format_error_outcome(&err, redacted || new_arc.contains_secrets)),
@@ -1234,28 +1235,26 @@ fn step_loop(
                 )?;
                 continue;
             }
+            let mut array_charge = 0u64;
             if let Statement::Assign {
                 rvalue:
                     Rvalue::Aggregate {
-                        kind: AggregateKind::Array(_),
+                        kind: AggregateKind::Array(elem_ty),
                         operands,
                     },
                 ..
             } = &stmt
             {
-                let approx = (operands.len() as u64).saturating_mul(8);
-                if vm.memory_budget.is_active()
-                    && approx
-                        > vm
-                            .memory_budget
-                            .limit_bytes()
-                            .saturating_sub(vm.memory_budget.used_bytes())
-                {
-                    return Err(EmbedError::MemoryExhausted {
-                        instance,
-                        used: vm.reserved_bytes(),
-                        limit: budget.max_memory_bytes,
-                    });
+                if vm.memory_budget.is_active() && !operands.is_empty() {
+                    let elem_bytes = Vm::vm_type_bytes_in(vm.module, elem_ty, 0).max(8);
+                    let approx = slime_mir::checked_alloc_bytes(operands.len() as u64, elem_bytes)
+                        .map_err(|err| {
+                            let trap = vm.alloc_error_to_trap(err, stmt.span());
+                            map_vm_error(instance, vm, budget, trap)
+                        })?;
+                    vm.charge_memory(approx, stmt.span())
+                        .map_err(|err| map_vm_error(instance, vm, budget, err))?;
+                    array_charge = approx;
                 }
             }
             let prev_stdout_len = vm.stdout.len();
@@ -1280,6 +1279,9 @@ fn step_loop(
                     }
                 }
                 Ok(Some(_req)) => {
+                    if array_charge > 0 {
+                        vm.release_memory(array_charge);
+                    }
                     return Err(EmbedError::GuestTrap {
                         instance,
                         code: TrapCode::MissingCapability,
@@ -1288,6 +1290,9 @@ fn step_loop(
                     });
                 }
                 Err(err) => {
+                    if array_charge > 0 {
+                        vm.release_memory(array_charge);
+                    }
                     vm.capture_missing_trap(&err);
                     return Err(map_vm_error(instance, vm, budget, err));
                 }

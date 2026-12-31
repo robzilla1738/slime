@@ -154,8 +154,25 @@ impl PluginRecording {
     }
 
     /// Appends staged records into `self`, assigning contiguous sequence numbers.
-    pub(crate) fn absorb(&mut self, mut staged: PluginRecording) {
+    pub(crate) fn absorb(&mut self, staged: PluginRecording) {
+        let dropped = staged.dropped;
+        let tainted = staged.tainted;
+        self.absorb_excluding(staged, None);
+        self.dropped = self.dropped.saturating_add(dropped);
+        self.tainted |= tainted;
+    }
+
+    /// Appends staged records belonging to instances other than `excluded`,
+    /// preserving neighbor and native-plugin activity across a rollback.
+    pub(crate) fn absorb_excluding(
+        &mut self,
+        mut staged: PluginRecording,
+        excluded: Option<InstanceId>,
+    ) {
         for r in staged.events.drain(..) {
+            if Some(r.instance) == excluded {
+                continue;
+            }
             self.push(
                 r.instance,
                 r.generation,
@@ -168,8 +185,6 @@ impl PluginRecording {
                 r.tainted,
             );
         }
-        self.dropped = self.dropped.saturating_add(staged.dropped);
-        self.tainted |= staged.tainted;
     }
 
     /// Deterministic line-oriented digest format for offline parity checks.

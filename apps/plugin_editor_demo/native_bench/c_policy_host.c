@@ -1,23 +1,35 @@
 /*
  * X10 C11 host harness:
  *   1. Drives the real Slime-compiled `editor_policy` C cartridge (`editor_policy.h`).
- *   2. Verifies FIPS 180-4 SHA-256 of the native plugin file bytes on disk BEFORE
- *      calling `dlopen()`, so untrusted/tampered binaries never execute constructors.
+ *   2. Opens the native plugin once with O_NOFOLLOW|O_NONBLOCK, verifies it is a
+ *      regular file, streams bytes into a private snapshot (sealed memfd on Linux,
+ *      0700 temp dir + 0500 file on macOS/POSIX) while hashing FIPS 180-4 SHA-256,
+ *      and calls `dlopen()` strictly on that verified snapshot (no pathname TOCTOU).
  *   3. Honestly times native plugin calls via a separately compiled shared library
  *      (`native_plugin_lib.c`) using CLOCK_MONOTONIC, reporting pipelined throughput,
  *      serial dependency-chained latency, and empty-loop overhead separately.
  */
+#ifdef __linux__
+#define _GNU_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 
 #include "editor_policy.h"
 
 #include <assert.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 typedef int64_t (*x10_native_fn_t)(int64_t);
 
@@ -76,18 +88,39 @@ static void sha256_transform(Sha256Ctx *ctx, const uint8_t block[64]) {
     ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
 }
 
-static int sha256_file_hex(const char *path, char out_hex[65]) {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return -1;
+static int write_all(int fd, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+static int copy_and_sha256_fd(int src_fd, int dst_fd, char out_hex[65]) {
+    struct stat st;
+    if (fstat(src_fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return -1;
     Sha256Ctx ctx = {
         { 0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u },
         0, {0}, 0
     };
     uint8_t chunk[4096];
-    size_t n;
-    while ((n = fread(chunk, 1, sizeof(chunk), fp)) > 0) {
+    uint64_t total = 0;
+    for (;;) {
+        ssize_t n = read(src_fd, chunk, sizeof(chunk));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) break;
+        if (write_all(dst_fd, chunk, (size_t)n) != 0) return -1;
+        total += (uint64_t)n;
         ctx.bitlen += (uint64_t)n * 8ULL;
-        for (size_t i = 0; i < n; ++i) {
+        for (ssize_t i = 0; i < n; ++i) {
             ctx.buf[ctx.buflen++] = chunk[i];
             if (ctx.buflen == 64) {
                 sha256_transform(&ctx, ctx.buf);
@@ -95,9 +128,7 @@ static int sha256_file_hex(const char *path, char out_hex[65]) {
             }
         }
     }
-    int ferr = ferror(fp);
-    fclose(fp);
-    if (ferr) return -1;
+    if (total == 0) return -1;
     ctx.buf[ctx.buflen++] = 0x80;
     if (ctx.buflen > 56) {
         while (ctx.buflen < 64) ctx.buf[ctx.buflen++] = 0;
@@ -142,11 +173,100 @@ static int verify_and_open_native(
     void **out_dl
 ) {
     if (!slot || !explicit_trust || !label || !*label || !path || !symbol || !out_dl) return -1;
+    /* Open once without following symlinks or blocking on FIFOs. */
+    int src_fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (src_fd < 0) return -3;
+
     char actual_sha[65];
-    if (sha256_file_hex(path, actual_sha) != 0) return -3;
-    /* Verify artifact file digest strictly BEFORE dlopen() runs any constructor. */
-    if (!hex64_eq(expected_sha, actual_sha)) return -2;
-    void *dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    void *dl = NULL;
+
+#ifdef __linux__
+    int mfd = memfd_create("x10_verified_plugin", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (mfd < 0) {
+        close(src_fd);
+        return -3;
+    }
+    int copy_rc = copy_and_sha256_fd(src_fd, mfd, actual_sha);
+    close(src_fd);
+    if (copy_rc != 0) {
+        close(mfd);
+        return -3;
+    }
+    if (!hex64_eq(expected_sha, actual_sha)) {
+        close(mfd);
+        return -2;
+    }
+    if (fcntl(mfd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
+        close(mfd);
+        return -3;
+    }
+    char fd_path[64];
+    int pn = snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", mfd);
+    if (pn < 0 || (size_t)pn >= sizeof(fd_path)) {
+        close(mfd);
+        return -3;
+    }
+    dl = dlopen(fd_path, RTLD_NOW | RTLD_LOCAL);
+    close(mfd);
+#else
+    const char *base = getenv("TMPDIR");
+    if (!base || !*base) base = "/tmp";
+    size_t blen = strlen(base);
+    while (blen > 1 && base[blen - 1] == '/') blen--;
+    char dir_tmpl[1024];
+    if (blen >= sizeof(dir_tmpl) - 32) {
+        close(src_fd);
+        return -3;
+    }
+    int dn = snprintf(dir_tmpl, sizeof(dir_tmpl), "%.*s/x10_plugin.XXXXXX", (int)blen, base);
+    if (dn < 0 || (size_t)dn >= sizeof(dir_tmpl) || !mkdtemp(dir_tmpl)) {
+        close(src_fd);
+        return -3;
+    }
+#ifdef __APPLE__
+    const char *leaf = "plugin.dylib";
+#else
+    const char *leaf = "plugin.so";
+#endif
+    char tmp_path[1088];
+    int pn = snprintf(tmp_path, sizeof(tmp_path), "%s/%s", dir_tmpl, leaf);
+    if (pn < 0 || (size_t)pn >= sizeof(tmp_path)) {
+        rmdir(dir_tmpl);
+        close(src_fd);
+        return -3;
+    }
+    int dst_fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0700);
+    if (dst_fd < 0) {
+        rmdir(dir_tmpl);
+        close(src_fd);
+        return -3;
+    }
+    int copy_rc = copy_and_sha256_fd(src_fd, dst_fd, actual_sha);
+    close(src_fd);
+    if (copy_rc != 0) {
+        close(dst_fd);
+        unlink(tmp_path);
+        rmdir(dir_tmpl);
+        return -3;
+    }
+    if (!hex64_eq(expected_sha, actual_sha)) {
+        close(dst_fd);
+        unlink(tmp_path);
+        rmdir(dir_tmpl);
+        return -2;
+    }
+    int chmod_rc = fchmod(dst_fd, 0500);
+    int close_rc = close(dst_fd);
+    if (chmod_rc != 0 || close_rc != 0) {
+        unlink(tmp_path);
+        rmdir(dir_tmpl);
+        return -3;
+    }
+    dl = dlopen(tmp_path, RTLD_NOW | RTLD_LOCAL);
+    unlink(tmp_path);
+    rmdir(dir_tmpl);
+#endif
+
     if (!dl) return -4;
     x10_native_fn_t fn = (x10_native_fn_t)dlsym(dl, symbol);
     if (!fn) {
