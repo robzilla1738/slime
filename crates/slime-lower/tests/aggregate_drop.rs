@@ -162,7 +162,8 @@ fn call_result_replaces_a_live_sibling_after_argument_evaluation() {
 #[test]
 fn conditional_call_cleans_up_its_result_only_after_return() {
     check_drops(partial(Scenario::Branch(true)), "taken", 54);
-    check_drops(partial(Scenario::Branch(false)), "skipped", 45);
+    // The skipped edge releases pair.1 (5) before the join block drops pair.0 (4).
+    check_drops(partial(Scenario::Branch(false)), "skipped", 54);
 }
 
 #[derive(Clone, Copy)]
