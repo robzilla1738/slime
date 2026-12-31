@@ -50,14 +50,14 @@ pub fn main() {
     emit(build_scene(0.0f32, -1, false))
 }
 
-pub fn emit_gap() {
+pub fn emit_gap() uses { Console } {
     emit(build_scene(12.0f32, -1, false))
 }
 
-pub fn emit_flipped_face() {
+pub fn emit_flipped_face() uses { Console } {
     emit(build_scene(0.0f32, 0, false))
 }
 
-pub fn emit_collision() {
+pub fn emit_collision() uses { Console } {
     emit(build_scene(0.0f32, -1, true))
 }
