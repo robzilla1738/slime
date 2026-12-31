@@ -44,6 +44,7 @@ pub(crate) use ops::slow_loop::{
     analyze_slow_loop_outline, SlowLoopOutline,
 };
 pub(crate) use ops::{overflow_elide, view, wrapping_fold};
+pub(crate) use profile::mcr::{instrument_default_pool, mcr_bridge_c, mcr_record_shim_c};
 pub(crate) use profile::recording_ir;
 pub(crate) use profile::record_sites;
 pub(crate) use runtime::allocator::{
