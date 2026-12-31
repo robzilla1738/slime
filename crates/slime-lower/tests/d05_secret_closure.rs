@@ -1202,6 +1202,15 @@ void *slime_spy_malloc(size_t sz) {
     return p;
 }
 
+static int has_secret_tag(const uint8_t *bytes, size_t sz) {
+    static const uint8_t needle[6] = { 'S', 'E', 'C', 'R', 'E', 'T' };
+    if (sz < 6) return 0;
+    for (size_t i = 0; i + 6 <= sz; i++) {
+        if (memcmp(bytes + i, needle, 6) == 0) return 1;
+    }
+    return 0;
+}
+
 void slime_spy_free(void *p) {
     size_t sz = 0;
     for (size_t i = 0; i < rec_n; i++) {
@@ -1217,7 +1226,7 @@ void slime_spy_free(void *p) {
         for (size_t i = 0; i < sz; i++) {
             if (bytes[i] == 0xa7 || bytes[i] == 0xa8) { secret_leak = 1; break; }
         }
-        if (sz >= 6 && memmem(bytes, sz, "SECRET", 6) != NULL) { secret_leak = 2; }
+        if (has_secret_tag(bytes, sz)) { secret_leak = 2; }
     } else if (spy_mode == 2) {
         for (size_t i = 0; i < sz; i++) {
             if (bytes[i] == 0xb3) { saw_plain_b3 = 1; break; }
@@ -1249,26 +1258,31 @@ int main(void) {
 "#;
     let ll_path = std::env::temp_dir().join(format!("slime_d05_heap_{}.ll", std::process::id()));
     let c_path = std::env::temp_dir().join(format!("slime_d05_heap_{}.c", std::process::id()));
-    let bin_path = std::env::temp_dir().join(format!("slime_d05_heap_bin_{}", std::process::id()));
+    let bin_path = std::env::temp_dir().join(format!(
+        "slime_d05_heap_bin_{}{}",
+        std::process::id(),
+        if cfg!(windows) { ".exe" } else { "" }
+    ));
     fs::write(&ll_path, &n_ir).expect("write ll");
     fs::write(&c_path, c_harness).expect("write c");
-    let st = Command::new("clang")
-        .args([
-            "-O3",
-            "-D_GNU_SOURCE",
-            "-fsanitize=address,undefined",
-            ll_path.to_str().expect("ll path"),
-            c_path.to_str().expect("c path"),
-            "-o",
-            bin_path.to_str().expect("bin path"),
-        ])
+    let mut cc = Command::new("clang");
+    cc.arg("-O3");
+    if !cfg!(windows) {
+        cc.args(["-D_GNU_SOURCE", "-fsanitize=address,undefined"]);
+    }
+    let st = cc
+        .arg(ll_path.to_str().expect("ll path"))
+        .arg(c_path.to_str().expect("c path"))
+        .arg("-o")
+        .arg(bin_path.to_str().expect("bin path"))
         .status()
         .expect("clang spy compile");
-    assert!(st.success(), "clang -O3 ASan spy compile failed");
-    let run = Command::new(&bin_path)
-        .env("ASAN_OPTIONS", "detect_leaks=1")
-        .status()
-        .expect("run spy binary");
+    assert!(st.success(), "clang -O3 spy compile failed");
+    let mut run_cmd = Command::new(&bin_path);
+    if !cfg!(windows) {
+        run_cmd.env("ASAN_OPTIONS", "detect_leaks=1");
+    }
+    let run = run_cmd.status().expect("run spy binary");
     let _ = fs::remove_file(&ll_path);
     let _ = fs::remove_file(&c_path);
     let _ = fs::remove_file(&bin_path);

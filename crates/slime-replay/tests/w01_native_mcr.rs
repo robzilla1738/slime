@@ -239,7 +239,11 @@ fn native_c11_slmmcr01_records_and_replays_on_1_4_64_cores() {
     fs::write(&bridge, c_bridge()).expect("write bridge");
     fs::write(&drv, c_driver()).expect("write driver");
     let mut cc = Command::new("clang");
-    cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread", "-I"])
+    cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread"]);
+    if cfg!(windows) {
+        cc.arg("-D_CRT_SECURE_NO_WARNINGS");
+    }
+    cc.arg("-I")
         .arg(&rec_dir)
         .arg("-I")
         .arg(&tasks_dir)
