@@ -75,6 +75,7 @@ pub(super) fn rebuild_module(
     };
 
     let mut out = Module::new(module.name.clone());
+    out.contains_secrets = module.contains_secrets;
     out.adapted_slice_elements = module
         .adapted_slice_elements
         .iter()

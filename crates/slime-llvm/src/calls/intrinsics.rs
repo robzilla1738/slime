@@ -72,6 +72,11 @@ pub(crate) fn emit_intrinsic_function(
             let _ = writeln!(out, "  %r = call{ff} {ty} @{symbol}({ty} %p0)");
             let _ = writeln!(out, "  ret {ty} %r");
         }
+        MirIntrinsic::SecretMarkBuf => {
+            let _ = writeln!(out, "  %sp = getelementptr %slime.Table, ptr %p0, i32 0, i32 11");
+            let _ = writeln!(out, "  store i32 1, ptr %sp");
+            let _ = writeln!(out, "  ret void");
+        }
         MirIntrinsic::ExternCall { extern_id, args: ext_modes } => {
             let ext = &m.extern_fns[extern_id.index()];
             let ext_ret_abi = abi::return_abi(m, &ext.ret, options);

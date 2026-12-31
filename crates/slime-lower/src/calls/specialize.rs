@@ -800,6 +800,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::FAcosF32
         | MirIntrinsic::FAsinF64
         | MirIntrinsic::FAcosF64
+        | MirIntrinsic::SecretMarkBuf
         | MirIntrinsic::ExternCall { .. } => {}
     }
 }

@@ -130,7 +130,8 @@ fn classify_intrinsic(func: &Function) -> Option<(ExecutionClass, &'static str)>
         | MirIntrinsic::FAsinF32
         | MirIntrinsic::FAcosF32
         | MirIntrinsic::FAsinF64
-        | MirIntrinsic::FAcosF64 => None,
+        | MirIntrinsic::FAcosF64
+        | MirIntrinsic::SecretMarkBuf => None,
         _ => None,
     }
 }

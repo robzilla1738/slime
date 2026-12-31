@@ -36,6 +36,7 @@ impl<'m> Vm<'m> {
                 Some(Value::F64(x)) => Ok(Value::F64(slime_math::acos(*x))),
                 _ => Err(VmError::Runtime("FAcosF64 expects f64".into())),
             },
+            MirIntrinsic::SecretMarkBuf => Ok(Value::Unit),
 
             _ => unreachable!("intrinsic routed to wrong operation group"),
         }

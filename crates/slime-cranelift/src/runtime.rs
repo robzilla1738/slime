@@ -3,7 +3,9 @@
 //! Zero `unsafe` code lives in this module; all raw pointer access is delegated
 //! to the audited scoped helpers in [`crate::trampoline`].
 
-use crate::iter::buffer::{fetch_table_with_cols, insert_buffer_tree, is_buffer, rt_buffer_view};
+use crate::iter::buffer::{
+    fetch_table_with_cols, insert_buffer_tree, is_buffer, rt_buffer_view, rt_secret_mark_buf,
+};
 #[path = "collection_trace.rs"]
 pub(crate) mod collection_trace;
 pub(crate) use collection_trace::{CollectionTrace, ReleaseLog};
@@ -733,6 +735,7 @@ impl JitHostState {
             ("slime_rt_f64_atan2", crate::numeric::rt::rt_f64_atan2 as *const u8),
             ("slime_rt_alloc", crate::patterns::rt::rt_alloc as *const u8),
             ("slime_rt_drop_table", crate::patterns::rt::rt_drop_table as *const u8),
+            ("slime_rt_secret_mark_buf", rt_secret_mark_buf as *const u8),
             ("slime_rt_drop_heap_ptr", crate::patterns::rt::rt_drop_heap_ptr as *const u8),
             ("slime_rt_table_new", crate::iter::table::rt_table_new as *const u8),
             ("slime_rt_buffer_view", rt_buffer_view as *const u8),

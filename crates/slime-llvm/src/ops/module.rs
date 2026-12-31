@@ -604,6 +604,39 @@ pub(crate) fn emit_module_inner(
             emit_table_helpers_for_type(&mut out, m, *etid, options.target, &tbaa, &layouts, options.trap_mode)?;
         }
     }
+    if m.contains_secrets && uses_alloc && (uses_tables || module_mentions_table_types(m)) {
+        let _ = writeln!(
+            out,
+            r#"define internal void @__slime_secret_buf_wipe(ptr %t, ptr %data, i32 %cap, i64 %elem_sz) nounwind #0 {{
+entry:
+  %sp = getelementptr %slime.Table, ptr %t, i32 0, i32 11
+  %sec = load i32, ptr %sp
+  %is_sec = icmp ne i32 %sec, 0
+  %nz = icmp ne ptr %data, null
+  %cnz = icmp ne i32 %cap, 0
+  %a0 = and i1 %is_sec, %nz
+  %ok = and i1 %a0, %cnz
+  br i1 %ok, label %wipe, label %done
+wipe:
+  %c64 = zext i32 %cap to i64
+  %bytes = mul i64 %c64, %elem_sz
+  call void @llvm.memset.p0.p0.i64(ptr %data, i8 0, i64 %bytes, i1 true)
+  br label %done
+done:
+  ret void
+}}
+define internal void @__slime_secret_free_buf(ptr %t, i64 %elem_sz) nounwind #0 {{
+entry:
+  %data = load ptr, ptr %t
+  %cp = getelementptr %slime.Table, ptr %t, i32 0, i32 2
+  %cap = load i32, ptr %cp
+  call void @__slime_secret_buf_wipe(ptr %t, ptr %data, i32 %cap, i64 %elem_sz)
+  call void @__slime_free(ptr %data)
+  ret void
+}}
+"#
+        );
+    }
 
     if uses_columns {
         columns::emit_common(&mut out);

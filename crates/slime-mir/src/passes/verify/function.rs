@@ -565,7 +565,8 @@ pub(crate) fn verify_function(module: &Module, func: &Function, diags: &mut Vec<
             | crate::ir::MirIntrinsic::FAsinF32
             | crate::ir::MirIntrinsic::FAcosF32
             | crate::ir::MirIntrinsic::FAsinF64
-            | crate::ir::MirIntrinsic::FAcosF64 => {}
+            | crate::ir::MirIntrinsic::FAcosF64
+            | crate::ir::MirIntrinsic::SecretMarkBuf => {}
             crate::ir::MirIntrinsic::ExternCall { extern_id, args } => {
                 match module.extern_fns.get(extern_id.index()) {
                     None => diags.push(
