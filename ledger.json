@@ -684,6 +684,12 @@
     "bench/ui_kit",
     "packages/ui_kit"
    ]
+  },
+  "Z03": {
+   "agent": "helium-z03",
+   "branch": "v0.1.0/work/Z03-write-slime-in-slime",
+   "since": "2026-12-31T19:57:14Z",
+   "until": "2027-01-01T07:57:14Z"
   }
  },
  "held": {},
