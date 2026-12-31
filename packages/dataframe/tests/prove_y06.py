@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Independent end-to-end proof suite for Y06 (`packages/dataframe`).
+
+Cross-checks all 20 order-history queries against SQLite (`sqlite3`), verifies
+compile-time `columns<OrderRow>` column-name checking, lazy plan pushdown &
+materialization reports, bounded-memory streaming > chunk limit, real Arrow IPC
+and Parquet interoperability with `pyarrow`, RFC 4180 CSV & NDJSON round-trips,
+SVG chart XML, shared-compiler notebook + script entrypoints, `orders_service`
+package reuse, Python `ctypes` native host calls, and honest timings.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import math
+import os
+import random
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.ipc as pa_ipc
+import pyarrow.parquet as pq
+
+
+def run_cmd(cmd: list[str], cwd: Path, grant_root: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    if grant_root is not None:
+        env["SLIME_GRANT_FS_ROOT"] = str(grant_root)
+    proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        raise AssertionError(f"cmd failed ({proc.returncode}): {cmd}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+    return proc
+
+
+def read_tsv(path: Path) -> tuple[list[str], list[list[str]]]:
+    lines = [l for l in path.read_text(encoding="utf-8").splitlines() if l]
+    hdr = lines[0].split("\t")
+    rows = [l.split("\t") for l in lines[1:]]
+    return hdr, rows
+
+
+def fmt_sql_val(v: object) -> str:
+    if v is None:
+        return "NULL"
+    if isinstance(v, float):
+        return f"{v:.4f}"
+    return str(v)
+
+
+def compare_tsv_to_sql(tsv_path: Path, sql_rows: list[tuple], label: str, float_cols: set[int] | None = None) -> None:
+    hdr, got = read_tsv(tsv_path)
+    assert len(got) == len(sql_rows), f"[{label}] row count mismatch: got={len(got)} sql={len(sql_rows)}\nGOT={got}\nSQL={sql_rows}"
+    for ri, (gr, sr) in enumerate(zip(got, sql_rows)):
+        assert len(gr) == len(sr), f"[{label}] col count mismatch row {ri}: {gr} vs {sr}"
+        for ci, (gv, sv) in enumerate(zip(gr, sr)):
+            if sv is None:
+                assert gv == "NULL", f"[{label}] row {ri} col {hdr[ci]}: expected NULL got {gv!r}"
+            elif float_cols and ci in float_cols:
+                assert gv != "NULL" and math.isclose(float(gv), float(sv), abs_tol=1e-3, rel_tol=1e-3), (
+                    f"[{label}] row {ri} col {hdr[ci]}: got={gv} sql={sv}"
+                )
+            else:
+                assert gv == fmt_sql_val(sv), f"[{label}] row {ri} col {hdr[ci]}: got={gv!r} sql={sv!r}"
+
+
+def build_fixtures(tmp: Path) -> tuple[Path, Path, sqlite3.Connection]:
+    # Rich orders & customers fixture with NULLs, duplicate join keys, timestamps, ties
+    orders = [
+        (1, 10, "east", "paid", 1200, 2, 0, 1700000100000),
+        (2, 10, "east", "paid", 1200, 1, 500, 1700000200000),
+        (3, 11, "west", "pending", 800, 3, 0, 1700000300000),
+        (4, 12, None, "paid", 2500, 1, 1000, 1700000400000),
+        (5, None, "north", "paid", None, 2, 0, 1700000500000),
+        (6, 13, "west", "paid", 1500, 2, 250, 1700000600000),
+        (7, 10, "east", "refund", 400, 1, 0, 1700000700000),
+        (8, 11, "north", "paid", 3000, 1, 0, 1700000800000),
+        (9, 14, "west", "paid", 1500, 4, 0, 1700000900000),
+        (10, 10, "east", "paid", 600, 2, 100, 1700001000000),
+        (11, None, None, "pending", 900, 1, 0, 1700001100000),
+        (12, 12, "south", "paid", 2000, 5, 500, 1700001200000),
+    ]
+    # Duplicate key customer_id=10 in customers tests stable join ordering!
+    customers = [
+        (10, "gold", "US"),
+        (10, "vip", "US"),
+        (11, "silver", "CA"),
+        (12, "gold", "UK"),
+        (13, "bronze", "US"),
+    ]
+    opath = tmp / "orders.csv"
+    cpath = tmp / "customers.csv"
+    with opath.open("w", encoding="utf-8") as fh:
+        fh.write("order_id,customer_id,region,status,amount_cents,qty,discount_bps,ts_ms\n")
+        for r in orders:
+            fh.write(",".join("" if v is None else str(v) for v in r) + "\n")
+    with cpath.open("w", encoding="utf-8") as fh:
+        fh.write("customer_id,tier,country\n")
+        for r in customers:
+            fh.write(",".join("" if v is None else str(v) for v in r) + "\n")
+
+    db = sqlite3.connect(":memory:")
+    db.execute(
+        "CREATE TABLE orders (order_id INTEGER, customer_id INTEGER, region TEXT, status TEXT, amount_cents INTEGER, qty INTEGER, discount_bps INTEGER, ts_ms INTEGER)"
+    )
+    db.execute("CREATE TABLE customers (customer_id INTEGER, tier TEXT, country TEXT)")
+    db.executemany("INSERT INTO orders VALUES (?,?,?,?,?,?,?,?)", orders)
+    db.executemany("INSERT INTO customers VALUES (?,?,?)", customers)
+    return opath, cpath, db
+
+
+def test_compile_fail_wrong_column(slime_bin: str, df_pkg: Path, tmp: Path) -> None:
+    bad_dir = tmp / "bad_cols_pkg"
+    (bad_dir / "src").mkdir(parents=True)
+    (bad_dir / "slime.toml").write_text(
+        '[package]\nname = "bad_cols"\nversion = "0.1.0"\nedition = "2026"\n'
+        '[lib]\npath = "src/lib.slime"\n'
+        f'[dependencies]\ndataframe = {{ path = "{df_pkg.resolve()}", capabilities = [] }}\n',
+        encoding="utf-8",
+    )
+    (bad_dir / "src/lib.slime").write_text(
+        "use dataframe.{OrderRow}\n"
+        "pub fn bad(v: columns<OrderRow, amount_cents>) -> i64 {\n"
+        "    v.nonexistent_col[0usize]\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    proc = run_cmd([slime_bin, "check", str(bad_dir), "--offline"], bad_dir, check=False)
+    assert proc.returncode != 0, "wrong column name MUST fail at slime check time"
+    combined = proc.stdout + proc.stderr
+    assert "nonexistent_col" in combined and "projected view" in combined, combined
+    print("PASS compile-fail wrong column name rejected at check time")
+
+
+def test_20_queries_vs_sqlite_and_plan_reports(cli_bin: str, opath: Path, cpath: Path, db: sqlite3.Connection, tmp: Path) -> None:
+    qdir = tmp / "q20"
+    qdir.mkdir()
+    r = run_cmd([cli_bin, "query20", opath.name, cpath.name, qdir.name], tmp, grant_root=tmp)
+    assert r.stdout.strip() == "OK query20", r.stdout
+
+    def sample_sd(status_sql: str) -> float | None:
+        vals = [row[0] for row in db.execute(f"SELECT amount_cents FROM orders WHERE status = ? AND amount_cents IS NOT NULL", (status_sql,)).fetchall()]
+        if len(vals) < 2:
+            return None
+        mean = sum(vals) / len(vals)
+        return math.sqrt(sum((x - mean) ** 2 for x in vals) / (len(vals) - 1))
+
+    sql_q: dict[str, tuple[list[tuple], set[int]]] = {
+        "q01": (db.execute("SELECT order_id, amount_cents FROM orders ORDER BY order_id LIMIT 5").fetchall(), set()),
+        "q02": (db.execute("SELECT order_id, amount_cents FROM orders WHERE status = 'paid' ORDER BY order_id").fetchall(), set()),
+        "q03": (db.execute("SELECT order_id FROM orders WHERE amount_cents IS NULL ORDER BY order_id").fetchall(), set()),
+        "q04": (db.execute("SELECT order_id, region FROM orders WHERE region != 'east' ORDER BY order_id").fetchall(), set()),
+        "q05": (db.execute("SELECT order_id, ts_ms FROM orders WHERE ts_ms >= 1700000200000 AND ts_ms <= 1700000600000 ORDER BY order_id").fetchall(), set()),
+        "q06": (db.execute("SELECT COUNT(*), COUNT(amount_cents), SUM(amount_cents) FROM orders").fetchall(), set()),
+        "q07": (db.execute("SELECT region, COUNT(*), SUM(amount_cents), AVG(amount_cents) FROM orders GROUP BY region ORDER BY region IS NULL, region").fetchall(), {3}),
+        "q08": ([(s, mn, mx, sample_sd(s)) for s, mn, mx in db.execute("SELECT status, MIN(amount_cents), MAX(amount_cents) FROM orders GROUP BY status ORDER BY status").fetchall()], {3}),
+        "q09": (db.execute("SELECT region, status, SUM(qty) FROM orders GROUP BY region, status").fetchall(), set()),
+        "q10": (db.execute("SELECT o.order_id, o.customer_id, c.tier, o.amount_cents FROM orders o INNER JOIN customers c ON o.customer_id = c.customer_id").fetchall(), set()),
+        "q11": (db.execute("SELECT o.order_id, o.customer_id, c.tier FROM orders o LEFT JOIN customers c ON o.customer_id = c.customer_id").fetchall(), set()),
+        "q12": (db.execute("SELECT c.tier, SUM(o.amount_cents) FROM orders o LEFT JOIN customers c ON o.customer_id = c.customer_id GROUP BY c.tier ORDER BY c.tier IS NULL, c.tier").fetchall(), set()),
+        "q13": (db.execute("SELECT order_id, region, ROW_NUMBER() OVER (PARTITION BY region ORDER BY ts_ms) FROM orders ORDER BY order_id").fetchall(), set()),
+        "q14": (db.execute("SELECT order_id, amount_cents, RANK() OVER (ORDER BY amount_cents IS NULL, amount_cents DESC) FROM orders ORDER BY order_id").fetchall(), set()),
+        "q15": (db.execute("SELECT order_id, amount_cents, DENSE_RANK() OVER (ORDER BY amount_cents IS NULL, amount_cents DESC) FROM orders ORDER BY order_id").fetchall(), set()),
+        "q16": (db.execute("SELECT order_id, region, LAG(amount_cents, 1) OVER (PARTITION BY region ORDER BY ts_ms) FROM orders ORDER BY order_id").fetchall(), set()),
+        "q17": (db.execute("SELECT order_id, region, LEAD(amount_cents, 1) OVER (PARTITION BY region ORDER BY ts_ms) FROM orders ORDER BY order_id").fetchall(), set()),
+        "q18": (db.execute("SELECT order_id, region, SUM(amount_cents) OVER (PARTITION BY region ORDER BY ts_ms ROWS UNBOUNDED PRECEDING) FROM orders ORDER BY order_id").fetchall(), set()),
+        "q19": (db.execute("SELECT order_id, AVG(amount_cents) OVER (ORDER BY ts_ms ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM orders ORDER BY order_id").fetchall(), {1}),
+        "q20": (db.execute("SELECT c.country, SUM(o.amount_cents) AS rev FROM orders o INNER JOIN customers c ON o.customer_id = c.customer_id WHERE o.status = 'paid' GROUP BY c.country ORDER BY rev DESC LIMIT 3").fetchall(), set()),
+    }
+
+    for tag, (sql_rows, fcols) in sql_q.items():
+        if tag == "q09":
+            # Compare as unordered multiset (first-seen group order vs SQLite)
+            _, got = read_tsv(qdir / f"{tag}.tsv")
+            got_set = sorted(tuple(r) for r in got)
+            sql_set = sorted(tuple(fmt_sql_val(x) for x in r) for r in sql_rows)
+            assert got_set == sql_set, (tag, got_set, sql_set)
+        else:
+            compare_tsv_to_sql(qdir / f"{tag}.tsv", sql_rows, tag, fcols)
+        plan = json.loads((qdir / f"{tag}.plan.json").read_text(encoding="utf-8"))
+        assert plan["materializations"] >= 1 or tag == "q06", (tag, plan)
+        assert plan["output_rows"] == len(sql_rows), (tag, plan)
+
+    # Verify pushdown & pruning explicitly in plan reports
+    p02 = json.loads((qdir / "q02.plan.json").read_text(encoding="utf-8"))
+    assert p02["pushed_predicates"] == 1 and p02["pruned_columns"] == 5, p02
+    assert p02["steps"][0] == "scan_project_pushdown" and p02["steps"][1] == "filter_pushdown(1)", p02
+    p20 = json.loads((qdir / "q20.plan.json").read_text(encoding="utf-8"))
+    assert p20["pushed_predicates"] == 1 and "stable_inner_join" in p20["steps"], p20
+    assert p20["steps"].index("filter_pushdown(1)") < p20["steps"].index("stable_inner_join"), p20
+
+    # Verify all 3 SVG charts parse cleanly as valid XML with real primitives
+    for cname, expected_tag in [("chart_bar.svg", "rect"), ("chart_line.svg", "polyline"), ("chart_hist.svg", "rect")]:
+        root = ET.fromstring((qdir / cname).read_text(encoding="utf-8"))
+        assert any(el.tag.endswith(expected_tag) for el in root.iter()), cname
+    print("PASS 20/20 order-history queries match SQLite + plan pushdown/materialization reports + 3 SVG charts")
+
+
+def test_adapters_arrow_parquet_ndjson(cli_bin: str, opath: Path, tmp: Path) -> None:
+    # 1. NDJSON round-trip
+    run_cmd([cli_bin, "ndjson-roundtrip", opath.name, "o.ndjson", "o_nd.tsv"], tmp, grant_root=tmp)
+    # 2. Arrow IPC round-trip + independent PyArrow verification (both directions!)
+    run_cmd([cli_bin, "arrow-roundtrip", opath.name, "o.arrow", "o_ar.tsv"], tmp, grant_root=tmp)
+    with (tmp / "o.arrow").open("rb") as fh:
+        tbl_from_slime = pa_ipc.open_stream(fh).read_all()
+    assert tbl_from_slime.num_rows == 12 and tbl_from_slime.num_columns == 8, tbl_from_slime
+    assert tbl_from_slime.column("amount_cents").null_count == 1
+    assert tbl_from_slime.column("region").to_pylist()[3] is None
+    assert tbl_from_slime.column("amount_cents").to_pylist()[0] == 1200
+
+    # Write Arrow IPC from PyArrow -> Slime reads it
+    py_arrow_path = tmp / "from_py.arrow"
+    with py_arrow_path.open("wb") as fh:
+        writer = pa_ipc.new_stream(fh, tbl_from_slime.schema)
+        writer.write_table(tbl_from_slime)
+        writer.close()
+    run_cmd([cli_bin, "arrow-read", py_arrow_path.name, "from_py_ar.tsv"], tmp, grant_root=tmp)
+    assert (tmp / "from_py_ar.tsv").read_text() == (tmp / "o_ar.tsv").read_text() == (tmp / "o_nd.tsv").read_text()
+
+    # 3. Parquet v1 round-trip + independent PyArrow Parquet verification (both directions!)
+    run_cmd([cli_bin, "parquet-roundtrip", opath.name, "o.parquet", "o_pq.tsv"], tmp, grant_root=tmp)
+    pq_from_slime = pq.read_table(tmp / "o.parquet")
+    assert pq_from_slime.num_rows == 12 and pq_from_slime.num_columns == 8, pq_from_slime
+    assert pq_from_slime.column("amount_cents").to_pylist() == tbl_from_slime.column("amount_cents").to_pylist()
+    assert pq_from_slime.column("region").to_pylist() == tbl_from_slime.column("region").to_pylist()
+
+    py_pq_path = tmp / "from_py.parquet"
+    pq.write_table(pq_from_slime, py_pq_path, compression="NONE", use_dictionary=False)
+    run_cmd([cli_bin, "parquet-read", py_pq_path.name, "from_py_pq.tsv"], tmp, grant_root=tmp)
+    assert (tmp / "from_py_pq.tsv").read_text() == (tmp / "o_pq.tsv").read_text()
+    print("PASS Arrow IPC Stream + Parquet v1 (bidirectional PyArrow 26.0.1 parity) + NDJSON + CSV")
+
+
+def test_streaming_larger_than_budget(cli_bin: str, tmp: Path) -> tuple[float, float, float]:
+    rng = random.Random(2026)
+    n_rows = 20000
+    regions = ["east", "west", "north", "south", None]
+    csv_p = tmp / "big.csv"
+    nd_p = tmp / "big.ndjson"
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE big (region TEXT, amount_cents INTEGER)")
+    batch_sql = []
+    with csv_p.open("w", encoding="utf-8") as cf, nd_p.open("w", encoding="utf-8") as nf:
+        cf.write("region,amount_cents\n")
+        for i in range(n_rows):
+            reg = regions[rng.randrange(len(regions))]
+            amt = None if (i % 13 == 0) else rng.randint(100, 50000)
+            cf.write(f"{'' if reg is None else reg},{'' if amt is None else amt}\n")
+            nf.write(json.dumps({"region": reg, "amount_cents": amt}) + "\n")
+            batch_sql.append((reg, amt))
+    db.executemany("INSERT INTO big VALUES (?,?)", batch_sql)
+    want = {
+        ("NULL" if r is None else r): (cnt, nn, s)
+        for r, cnt, nn, s in db.execute(
+            "SELECT region, COUNT(*), COUNT(amount_cents), SUM(amount_cents) FROM big GROUP BY region"
+        ).fetchall()
+    }
+
+    t0 = time.perf_counter()
+    rc = run_cmd([cli_bin, "stream-csv", "big.csv", "region", "amount_cents", "250", "65536"], tmp, grant_root=tmp)
+    slime_csv_ms = (time.perf_counter() - t0) * 1000.0
+    lines = rc.stdout.strip().splitlines()
+    assert f"rows={n_rows} chunks=80 " in lines[0], lines[0]
+    got = {}
+    for l in lines[1:]:
+        k, cnt, nn, s = l.split("\t")
+        got[k] = (int(cnt), int(nn), int(s))
+    assert got == want, (got, want)
+
+    # NDJSON streaming parity
+    rn = run_cmd([cli_bin, "stream-ndjson", "big.ndjson", "region", "amount_cents", "250", "65536"], tmp, grant_root=tmp)
+    nlines = rn.stdout.strip().splitlines()
+    assert f"rows={n_rows} chunks=80 " in nlines[0], nlines[0]
+    ngot = {l.split("\t")[0]: tuple(int(x) for x in l.split("\t")[1:]) for l in nlines[1:]}
+    assert ngot == want
+
+    # Negative control: chunk exceeding max_chunk_bytes fails closed
+    bad = run_cmd([cli_bin, "stream-csv", "big.csv", "region", "amount_cents", "250", "128"], tmp, grant_root=tmp, check=False)
+    assert bad.returncode != 0 and "memory limit" in (bad.stdout + bad.stderr).lower(), (bad.returncode, bad.stderr)
+
+    # Honest peer timing (SQLite + PyArrow CSV group_by on same 20k-row file)
+    t1 = time.perf_counter()
+    _ = db.execute("SELECT region, COUNT(*), COUNT(amount_cents), SUM(amount_cents) FROM big GROUP BY region").fetchall()
+    sqlite_ms = (time.perf_counter() - t1) * 1000.0
+    import pyarrow.csv as pa_csv
+    t2 = time.perf_counter()
+    at = pa_csv.read_csv(csv_p)
+    _ = at.group_by("region").aggregate([("amount_cents", "count"), ("amount_cents", "sum")])
+    pyarrow_ms = (time.perf_counter() - t2) * 1000.0
+    print(
+        f"PASS streaming {n_rows} rows (80 bounded chunks < 64 KiB, CSV+NDJSON == SQLite, MemoryLimit rejected); "
+        f"bench: slime_csv_cli={slime_csv_ms:.2f}ms sqlite_mem={sqlite_ms:.2f}ms pyarrow={pyarrow_ms:.2f}ms"
+    )
+    return slime_csv_ms, sqlite_ms, pyarrow_ms
+
+
+def test_notebook_service_and_pyhost(
+    slime_bin: str,
+    df_pkg: Path,
+    svc_bin: Path,
+    dylib_path: Path,
+    opath: Path,
+    db: sqlite3.Connection,
+    tmp: Path,
+) -> None:
+    # 1. Shared-compiler notebook & script
+    nb_out = tmp / "nb_executed.json"
+    run_cmd([sys.executable, "-B", str(df_pkg / "notebook/slime_nb.py"), slime_bin, "notebook", str(df_pkg / "notebook/orders_exploration.slime-nb.json"), str(nb_out), str(df_pkg)], tmp)
+    nb_res = json.loads(nb_out.read_text(encoding="utf-8"))
+    code_cells = [c for c in nb_res["cells"] if c["type"] == "code"]
+    assert len(code_cells) == 2 and all(c["exit_code"] == 0 for c in code_cells), nb_res
+    assert code_cells[0]["stdout"].strip() == "rev=5900 paid=2000", code_cells[0]
+    ET.fromstring(code_cells[1]["stdout"])
+    scr = run_cmd([sys.executable, "-B", str(df_pkg / "notebook/slime_nb.py"), slime_bin, "script", str(df_pkg / "notebook/orders_script.slime"), str(df_pkg)], tmp)
+    assert scr.stdout.strip() == "rev=5900 paid=2000", scr.stdout
+
+    # 2. Exported package reused in standalone Slime service
+    chart_p = tmp / "svc_chart.svg"
+    svc = run_cmd([str(svc_bin), opath.name, chart_p.name], tmp, grant_root=tmp)
+    svc_tsv = tmp / "svc.tsv"
+    svc_tsv.write_text(svc.stdout, encoding="utf-8")
+    sql_svc = db.execute(
+        "SELECT region, SUM(amount_cents), COUNT(*) FROM orders WHERE status = 'paid' GROUP BY region ORDER BY region IS NULL, region"
+    ).fetchall()
+    compare_tsv_to_sql(svc_tsv, sql_svc, "orders_service")
+    ET.fromstring(chart_p.read_text(encoding="utf-8"))
+
+    # 3. Python host via ctypes calling native compiled Slime dylib!
+    class SlimeSliceI64(ctypes.Structure):
+        _fields_ = [("ptr", ctypes.POINTER(ctypes.c_int64)), ("len", ctypes.c_size_t)]
+
+    class SlimeSliceU32(ctypes.Structure):
+        _fields_ = [("ptr", ctypes.POINTER(ctypes.c_uint32)), ("len", ctypes.c_size_t)]
+
+    lib = ctypes.CDLL(str(dylib_path))
+    lib.slime_df_order_revenue_sum.argtypes = [SlimeSliceI64, SlimeSliceI64]
+    lib.slime_df_order_revenue_sum.restype = ctypes.c_int64
+    lib.slime_df_paid_status_sum.argtypes = [SlimeSliceU32, SlimeSliceI64, ctypes.c_uint32]
+    lib.slime_df_paid_status_sum.restype = ctypes.c_int64
+    lib.slime_df_net_discount_sum.argtypes = [SlimeSliceI64, SlimeSliceI64]
+    lib.slime_df_net_discount_sum.restype = ctypes.c_int64
+
+    amts = (ctypes.c_int64 * 3)(1500, 900, 500)
+    qtys = (ctypes.c_int64 * 3)(2, 1, 4)
+    stats = (ctypes.c_uint32 * 3)(1, 0, 1)
+    discs = (ctypes.c_int64 * 3)(500, 1000, 0)
+    rev = lib.slime_df_order_revenue_sum(SlimeSliceI64(amts, 3), SlimeSliceI64(qtys, 3))
+    paid = lib.slime_df_paid_status_sum(SlimeSliceU32(stats, 3), SlimeSliceI64(amts, 3), 1)
+    net = lib.slime_df_net_discount_sum(SlimeSliceI64(amts, 3), SlimeSliceI64(discs, 3))
+    assert rev == 5900 and paid == 2000 and net == (1425 + 810 + 500), (rev, paid, net)
+    print(f"PASS notebook + script + orders_service + Python ctypes host (rev={rev}, paid={paid}, net={net})")
+
+
+def main() -> int:
+    if len(sys.argv) != 5:
+        print("usage: prove_y06.py <slime-bin> <dataframe-cli> <orders-service> <libdf_pyhost.dylib>", file=sys.stderr)
+        return 2
+    slime_bin, cli_bin, svc_bin, dylib = sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4])
+    df_pkg = Path(__file__).resolve().parent.parent
+    with tempfile.TemporaryDirectory(prefix="y06_proof_") as td:
+        tmp = Path(td)
+        opath, cpath, db = build_fixtures(tmp)
+        test_compile_fail_wrong_column(slime_bin, df_pkg, tmp)
+        test_20_queries_vs_sqlite_and_plan_reports(cli_bin, opath, cpath, db, tmp)
+        test_adapters_arrow_parquet_ndjson(cli_bin, opath, tmp)
+        test_streaming_larger_than_budget(cli_bin, tmp)
+        test_notebook_service_and_pyhost(slime_bin, df_pkg, svc_bin, dylib, opath, db, tmp)
+    print("ALL Y06 PROOFS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

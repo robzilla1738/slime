@@ -1,0 +1,289 @@
+//! Lazy query plan optimizer with predicate & projection pushdown and a
+//! deterministic JSON plan report accounting for every materialization.
+
+use super.frame.{DfError, Column, DataFrame, push_i64_dec}
+use super.ops.{
+    FilterPred, JoinKind, AggSpec, WindowSpec,
+    filter_frame, stable_join, group_by_agg, apply_window,
+    sort_frame_by_col, limit_frame,
+}
+
+pub struct PlanQuery {
+    pub source_name: String,
+    pub filters: Vec<FilterPred>,
+    pub projected_cols: Vec<String>,
+    pub has_join: bool,
+    pub join_kind: JoinKind,
+    pub left_key: String,
+    pub right_key: String,
+    pub right_prefix: String,
+    pub group_cols: Vec<String>,
+    pub aggs: Vec<AggSpec>,
+    pub has_window: bool,
+    pub window: WindowSpec,
+    pub sort_col: String,
+    pub sort_desc: bool,
+    pub has_limit: bool,
+    pub limit: usize,
+}
+
+pub struct PlanReport {
+    pub source_name: String,
+    pub input_rows: usize,
+    pub input_cols: usize,
+    pub pushed_predicates: usize,
+    pub projected_columns: Vec<String>,
+    pub pruned_columns: usize,
+    pub materializations: usize,
+    pub steps: Vec<String>,
+    pub streaming_chunks: usize,
+    pub output_rows: usize,
+    pub output_cols: usize,
+    pub peak_bytes: usize,
+}
+
+fn push_json_escaped(mut out: String, s: str) {
+    let b = s.as_bytes()
+    out.push_str("\"")
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 { out.push_str("\\\"") }
+        else if c == 92u8 { out.push_str("\\\\") }
+        else if c == 10u8 { out.push_str("\\n") }
+        else if c == 13u8 { out.push_str("\\r") }
+        else if c == 9u8 { out.push_str("\\t") }
+        else { let _ = out.push_scalar(c.to_u32()) }
+        i += 1usize
+    }
+    out.push_str("\"")
+}
+
+pub fn plan_report_to_json(rep: PlanReport) -> String {
+    let mut out = String.from("{\"source\":")
+    push_json_escaped(mut out, rep.source_name.as_str())
+    out.push_str(",\"input_rows\":")
+    out.push_u64_dec(rep.input_rows.to_u64())
+    out.push_str(",\"input_cols\":")
+    out.push_u64_dec(rep.input_cols.to_u64())
+    out.push_str(",\"pushed_predicates\":")
+    out.push_u64_dec(rep.pushed_predicates.to_u64())
+    out.push_str(",\"projected_columns\":[")
+    let mut i = 0usize
+    while i < rep.projected_columns.len() {
+        if i > 0usize { out.push_str(",") }
+        push_json_escaped(mut out, rep.projected_columns[i].as_str())
+        i += 1usize
+    }
+    out.push_str("],\"pruned_columns\":")
+    out.push_u64_dec(rep.pruned_columns.to_u64())
+    out.push_str(",\"materializations\":")
+    out.push_u64_dec(rep.materializations.to_u64())
+    out.push_str(",\"streaming_chunks\":")
+    out.push_u64_dec(rep.streaming_chunks.to_u64())
+    out.push_str(",\"steps\":[")
+    i = 0usize
+    while i < rep.steps.len() {
+        if i > 0usize { out.push_str(",") }
+        push_json_escaped(mut out, rep.steps[i].as_str())
+        i += 1usize
+    }
+    out.push_str("],\"output_rows\":")
+    out.push_u64_dec(rep.output_rows.to_u64())
+    out.push_str(",\"output_cols\":")
+    out.push_u64_dec(rep.output_cols.to_u64())
+    out.push_str(",\"peak_bytes\":")
+    out.push_u64_dec(rep.peak_bytes.to_u64())
+    out.push_str("}\n")
+    out
+}
+
+fn contains_str(list: [String], needle: str) -> bool {
+    let mut i = 0usize
+    while i < list.len() {
+        if list[i].as_str() == needle {
+            return true
+        }
+        i += 1usize
+    }
+    false
+}
+
+fn add_unique(mut list: Vec<String>, name: str) {
+    if name.len() > 0usize && !contains_str(list.as_slice(), name) {
+        list.push(String.from(name))
+    }
+}
+
+/// Optimizes and executes a lazy `PlanQuery` with predicate pushdown and
+/// column-pruning projection pushdown, recording every materialization.
+pub fn execute_plan_query(
+    take left_src: DataFrame,
+    right_src: DataFrame,
+    take q: PlanQuery,
+) -> Result<(DataFrame, PlanReport), DfError> {
+    let input_rows = left_src.rows
+    let input_cols = left_src.cols.len()
+    let mut peak = left_src.approx_bytes()
+    let mut steps: Vec<String> = Vec.new()
+    let mut mat = 0usize
+
+    // Compute exact required left-side columns (projection pushdown).
+    let mut needed: Vec<String> = Vec.new()
+    if q.projected_cols.len() > 0usize {
+        let mut i = 0usize
+        while i < q.projected_cols.len() {
+            add_unique(mut needed, q.projected_cols[i].as_str())
+            i += 1usize
+        }
+        i = 0usize
+        while i < q.filters.len() {
+            add_unique(mut needed, q.filters[i].col.as_str())
+            i += 1usize
+        }
+        if q.has_join {
+            add_unique(mut needed, q.left_key.as_str())
+        }
+        i = 0usize
+        while i < q.group_cols.len() {
+            add_unique(mut needed, q.group_cols[i].as_str())
+            i += 1usize
+        }
+        i = 0usize
+        while i < q.aggs.len() {
+            add_unique(mut needed, q.aggs[i].col.as_str())
+            i += 1usize
+        }
+        if q.has_window {
+            add_unique(mut needed, q.window.partition_col.as_str())
+            add_unique(mut needed, q.window.order_col.as_str())
+            add_unique(mut needed, q.window.value_col.as_str())
+        }
+        if q.sort_col.len() > 0usize {
+            add_unique(mut needed, q.sort_col.as_str())
+        }
+    }
+
+    let mut cur = left_src
+    let mut pushed_names: Vec<String> = Vec.new()
+    let mut pruned = 0usize
+    if needed.len() > 0usize && needed.len() < cur.cols.len() {
+        let mut keep_owned: Vec<String> = Vec.new()
+        let mut i = 0usize
+        while i < cur.cols.len() {
+            if contains_str(needed.as_slice(), cur.cols[i].name.as_str()) {
+                keep_owned.push(String.from(cur.cols[i].name.as_str()))
+                pushed_names.push(String.from(cur.cols[i].name.as_str()))
+            }
+            i += 1usize
+        }
+        pruned = input_cols - keep_owned.len()
+        let mut next_cols: Vec<Column> = Vec.new()
+        i = 0usize
+        while i < keep_owned.len() {
+            let idx = cur.col_index(keep_owned[i].as_str())?
+            next_cols.push(cur.cols[idx].clone_col())
+            i += 1usize
+        }
+        cur = DataFrame.from_columns(next_cols)?
+        mat += 1usize
+        steps.push(String.from("scan_project_pushdown"))
+    } else {
+        let mut i = 0usize
+        while i < cur.cols.len() {
+            pushed_names.push(String.from(cur.cols[i].name.as_str()))
+            i += 1usize
+        }
+        steps.push(String.from("scan"))
+    }
+    let b0 = cur.approx_bytes()
+    if b0 > peak { peak = b0 }
+
+    // Predicate pushdown immediately after scan (before join/group/window).
+    let pushed_preds = q.filters.len()
+    if pushed_preds > 0usize {
+        cur = filter_frame(cur, q.filters.as_slice())?
+        mat += 1usize
+        let mut s = String.from("filter_pushdown(")
+        push_i64_dec(mut s, pushed_preds.to_i64())
+        s.push_str(")")
+        steps.push(s)
+        let b1 = cur.approx_bytes()
+        if b1 > peak { peak = b1 }
+    }
+
+    if q.has_join {
+        cur = stable_join(cur, right_src, q.left_key.as_str(), q.right_key.as_str(), q.join_kind, q.right_prefix.as_str())?
+        mat += 1usize
+        steps.push(match q.join_kind {
+            .Inner => String.from("stable_inner_join"),
+            .Left => String.from("stable_left_join"),
+        })
+        let b2 = cur.approx_bytes()
+        if b2 > peak { peak = b2 }
+    }
+
+    if q.group_cols.len() > 0usize || q.aggs.len() > 0usize {
+        let g_slice = q.group_cols.as_slice()
+        let mut g_refs: Vec<str> = Vec.with_capacity(g_slice.len())
+        let mut i = 0usize
+        while i < g_slice.len() {
+            g_refs.push(g_slice[i].as_str())
+            i += 1usize
+        }
+        cur = group_by_agg(cur, g_refs.as_slice(), q.aggs.as_slice())?
+        mat += 1usize
+        steps.push(String.from("group_by_welford"))
+        let b3 = cur.approx_bytes()
+        if b3 > peak { peak = b3 }
+    }
+
+    if q.has_window {
+        apply_window(mut cur, q.window)?
+        mat += 1usize
+        steps.push(String.from("window"))
+        let b4 = cur.approx_bytes()
+        if b4 > peak { peak = b4 }
+    }
+
+    if q.sort_col.len() > 0usize {
+        cur = sort_frame_by_col(cur, q.sort_col.as_str(), q.sort_desc)?
+        mat += 1usize
+        steps.push(String.from(if q.sort_desc { "sort_desc" } else { "sort_asc" }))
+    }
+
+    if q.has_limit {
+        cur = limit_frame(cur, q.limit)
+        mat += 1usize
+        steps.push(String.from("limit"))
+    }
+
+    if q.projected_cols.len() > 0usize {
+        let p_slice = q.projected_cols.as_slice()
+        let mut p_refs: Vec<str> = Vec.with_capacity(p_slice.len())
+        let mut i = 0usize
+        while i < p_slice.len() {
+            p_refs.push(p_slice[i].as_str())
+            i += 1usize
+        }
+        cur = cur.select(p_refs.as_slice())?
+        mat += 1usize
+        steps.push(String.from("project_final"))
+    }
+
+    let rep = PlanReport {
+        source_name: q.source_name,
+        input_rows: input_rows,
+        input_cols: input_cols,
+        pushed_predicates: pushed_preds,
+        projected_columns: pushed_names,
+        pruned_columns: pruned,
+        materializations: mat,
+        steps: steps,
+        streaming_chunks: 1usize,
+        output_rows: cur.rows,
+        output_cols: cur.cols.len(),
+        peak_bytes: peak,
+    }
+    Ok((cur, rep))
+}

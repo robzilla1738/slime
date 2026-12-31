@@ -1,0 +1,1738 @@
+//! Data adapters: RFC 4180 CSV (reusing `csv_table.next_field`), NDJSON,
+//! Apache Arrow IPC Stream v1 (Flatbuffers), Apache Parquet v1 (uncompressed,
+//! Thrift Compact Protocol + PLAIN + RLE definition levels), and bounded-memory
+//! chunked streaming aggregation.
+
+use csv_table.{CsvCursor, next_field}
+use ring_stats.{Welford}
+use super.frame.{
+    ColType, DfError, Column, DataFrame, df_err, bit_is_set, bit_set,
+    push_i64_dec, push_f64_fixed4,
+}
+
+// ---------- Byte & number helpers ----------
+
+fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u32) & 0xffu16).to_u8())
+}
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+fn push_i32_le(mut out: Vec<u8>, v: i32) {
+    push_u32_le(mut out, v.to_u32())
+}
+
+fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, (v & 0xffffffffu64).to_u32())
+    push_u32_le(mut out, ((v >> 32u32) & 0xffffffffu64).to_u32())
+}
+
+fn push_i64_le(mut out: Vec<u8>, v: i64) {
+    push_u64_le(mut out, v.to_u64())
+}
+
+fn push_f64_le(mut out: Vec<u8>, v: f64) {
+    push_u64_le(mut out, v.to_bits())
+}
+
+fn put_u32_le(mut out: Vec<u8>, pos: usize, v: u32) {
+    out[pos] = (v & 0xffu32).to_u8()
+    out[pos + 1usize] = ((v >> 8u32) & 0xffu32).to_u8()
+    out[pos + 2usize] = ((v >> 16u32) & 0xffu32).to_u8()
+    out[pos + 3usize] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+fn put_i32_le(mut out: Vec<u8>, pos: usize, v: i32) {
+    put_u32_le(mut out, pos, v.to_u32())
+}
+
+fn read_u16_le(b: [u8], pos: usize) -> Result<u16, DfError> {
+    if pos + 2usize > b.len() { return Err(df_err(.InvalidData, "truncated u16")) }
+    Ok(b[pos].to_u16() | (b[pos + 1usize].to_u16() << 8u32))
+}
+
+fn read_u32_le(b: [u8], pos: usize) -> Result<u32, DfError> {
+    if pos + 4usize > b.len() { return Err(df_err(.InvalidData, "truncated u32")) }
+    Ok(
+        b[pos].to_u32() |
+        (b[pos + 1usize].to_u32() << 8u32) |
+        (b[pos + 2usize].to_u32() << 16u32) |
+        (b[pos + 3usize].to_u32() << 24u32)
+    )
+}
+
+fn read_i32_le(b: [u8], pos: usize) -> Result<i32, DfError> {
+    let u = read_u32_le(b, pos)?
+    let mag = (u & 0x7fffffffu32).to_i32()
+    if (u & 0x80000000u32) != 0u32 {
+        Ok(mag.wrapping_sub(2147483647i32).wrapping_sub(1i32))
+    } else {
+        Ok(mag)
+    }
+}
+
+fn read_u64_le(b: [u8], pos: usize) -> Result<u64, DfError> {
+    let lo = read_u32_le(b, pos)?.to_u64()
+    let hi = read_u32_le(b, pos + 4usize)?.to_u64()
+    Ok(lo | (hi << 32u32))
+}
+
+fn read_i64_le(b: [u8], pos: usize) -> Result<i64, DfError> {
+    let u = read_u64_le(b, pos)?
+    let mag = (u & 0x7fffffffffffffffu64).to_i64()
+    if (u & 0x8000000000000000u64) != 0u64 {
+        Ok(mag.wrapping_sub(9223372036854775807i64).wrapping_sub(1i64))
+    } else {
+        Ok(mag)
+    }
+}
+
+fn read_f64_le(b: [u8], pos: usize) -> Result<f64, DfError> {
+    Ok(f64.from_bits(read_u64_le(b, pos)?))
+}
+
+fn pad_to_8(mut out: Vec<u8>) {
+    while (out.len() & 7usize) != 0usize {
+        out.push(0u8)
+    }
+}
+
+fn parse_i64_strict(s: str) -> Result<i64, DfError> {
+    let b = s.as_bytes()
+    if b.len() == 0usize {
+        return Err(df_err(.InvalidData, "empty integer"))
+    }
+    let mut i = 0usize
+    let mut neg = false
+    if b[0usize] == 45u8 { neg = true; i = 1usize }
+    else if b[0usize] == 43u8 { i = 1usize }
+    if i >= b.len() {
+        return Err(df_err(.InvalidData, "invalid integer"))
+    }
+    let mut acc = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 {
+            return Err(df_err(.InvalidData, "non-digit in integer"))
+        }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+        i += 1usize
+    }
+    if neg {
+        Ok(0i64.wrapping_sub(acc.to_i64()))
+    } else {
+        Ok(acc.to_i64())
+    }
+}
+
+fn parse_f64_strict(s: str) -> Result<f64, DfError> {
+    let b = s.as_bytes()
+    if b.len() == 0usize {
+        return Err(df_err(.InvalidData, "empty float"))
+    }
+    let mut i = 0usize
+    let mut sign = 1.0f64
+    if b[0usize] == 45u8 { sign = -1.0f64; i = 1usize }
+    else if b[0usize] == 43u8 { i = 1usize }
+    let mut val = 0.0f64
+    let mut digits = 0usize
+    while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+        val = val * 10.0f64 + (b[i] - 48u8).to_f64()
+        digits += 1usize
+        i += 1usize
+    }
+    if i < b.len() && b[i] == 46u8 {
+        i += 1usize
+        let mut scale = 0.1f64
+        while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+            val += (b[i] - 48u8).to_f64() * scale
+            scale *= 0.1f64
+            digits += 1usize
+            i += 1usize
+        }
+    }
+    if digits == 0usize {
+        return Err(df_err(.InvalidData, "invalid float"))
+    }
+    if i < b.len() && (b[i] == 101u8 || b[i] == 69u8) {
+        i += 1usize
+        let mut esign = 1i32
+        if i < b.len() && b[i] == 45u8 { esign = -1i32; i += 1usize }
+        else if i < b.len() && b[i] == 43u8 { i += 1usize }
+        let mut exp = 0i32
+        let mut ed = 0usize
+        while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+            if exp < 308i32 { exp = exp * 10i32 + (b[i] - 48u8).to_i32() }
+            ed += 1usize
+            i += 1usize
+        }
+        if ed == 0usize { return Err(df_err(.InvalidData, "invalid float exponent")) }
+        let mut p = 0i32
+        while p < exp {
+            if esign > 0i32 { val *= 10.0f64 } else { val *= 0.1f64 }
+            p += 1i32
+        }
+    }
+    if i != b.len() {
+        return Err(df_err(.InvalidData, "trailing bytes in float"))
+    }
+    Ok(sign * val)
+}
+
+fn unquote_csv_field(raw: [u8]) -> (bool, String) {
+    if raw.len() >= 2usize && raw[0usize] == 34u8 && raw[raw.len() - 1usize] == 34u8 {
+        let mut s = String.new()
+        let mut i = 1usize
+        let end = raw.len() - 1usize
+        while i < end {
+            if raw[i] == 34u8 && i + 1usize < end && raw[i + 1usize] == 34u8 {
+                let _ = s.push_scalar(34u32)
+                i += 2usize
+            } else {
+                let _ = s.push_scalar(raw[i].to_u32())
+                i += 1usize
+            }
+        }
+        return (true, s)
+    }
+    let mut s = String.new()
+    let mut i = 0usize
+    while i < raw.len() {
+        let _ = s.push_scalar(raw[i].to_u32())
+        i += 1usize
+    }
+    (false, s)
+}
+
+fn split_csv_fields(line: [u8]) -> Vec<(bool, String)> {
+    let mut out: Vec<(bool, String)> = Vec.new()
+    let mut cur = CsvCursor { pos: 0usize, row_done: false }
+    while !cur.row_done {
+        match next_field(line, cur) {
+            Some((f, next_c)) => {
+                out.push(unquote_csv_field(f))
+                cur = next_c
+            }
+            None => { break }
+        }
+    }
+    out
+}
+
+fn push_typed_text_cell(mut col: Column, quoted: bool, text: str) -> Result<(), DfError> {
+    if !quoted && (text.len() == 0usize || text == "NULL") {
+        col.push_null()
+        return Ok(())
+    }
+    match col.ty {
+        .Int64 | .TimestampMs => { col.push_i64(parse_i64_strict(text)?) }
+        .Float64 => { col.push_f64(parse_f64_strict(text)?) }
+        .Bool => {
+            if text == "true" || text == "1" { col.push_bool(true) }
+            else if text == "false" || text == "0" { col.push_bool(false) }
+            else { return Err(df_err(.InvalidData, "invalid bool literal")) }
+        }
+        .Utf8 => { col.push_str(text) }
+    }
+    Ok(())
+}
+
+/// Parses RFC 4180 CSV bytes against an explicit typed schema (`col_names`, `col_types`).
+pub fn parse_csv_frame(data: [u8], col_names: [str], col_types: [ColType]) -> Result<DataFrame, DfError> {
+    if col_names.len() != col_types.len() || col_names.len() == 0usize {
+        return Err(df_err(.SchemaMismatch, "csv schema mismatch"))
+    }
+    let mut cols: Vec<Column> = Vec.with_capacity(col_names.len())
+    let mut ci = 0usize
+    while ci < col_names.len() {
+        cols.push(Column.new_empty(col_names[ci], col_types[ci]))
+        ci += 1usize
+    }
+    let mut pos = 0usize
+    let mut first_line = true
+    while pos < data.len() {
+        let mut end = pos
+        while end < data.len() && data[end] != 10u8 {
+            end += 1usize
+        }
+        let mut line_end = end
+        if line_end > pos && data[line_end - 1usize] == 13u8 {
+            line_end -= 1usize
+        }
+        let line = data[pos..line_end]
+        pos = if end < data.len() { end + 1usize } else { end }
+        if line.len() == 0usize {
+            continue
+        }
+        let fields = split_csv_fields(line)
+        if first_line {
+            first_line = false
+            if fields.len() != col_names.len() {
+                return Err(df_err(.SchemaMismatch, "csv header column count mismatch"))
+            }
+            let mut hi = 0usize
+            while hi < col_names.len() {
+                if fields[hi].1.as_str() != col_names[hi] {
+                    return Err(df_err(.SchemaMismatch, "csv header name mismatch"))
+                }
+                hi += 1usize
+            }
+            continue
+        }
+        if fields.len() != cols.len() {
+            return Err(df_err(.InvalidData, "csv row column count mismatch"))
+        }
+        let mut fi = 0usize
+        while fi < cols.len() {
+            push_typed_text_cell(mut cols[fi], fields[fi].0, fields[fi].1.as_str())?
+            fi += 1usize
+        }
+    }
+    if first_line {
+        return Err(df_err(.InvalidData, "empty csv input"))
+    }
+    DataFrame.from_columns(cols)
+}
+
+fn push_csv_escaped(mut out: String, s: str) {
+    let b = s.as_bytes()
+    let mut need_q = b.len() == 0usize || s == "NULL"
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c == 44u8 || c == 34u8 || c == 10u8 || c == 13u8 { need_q = true }
+        i += 1usize
+    }
+    if !need_q {
+        out.push_str(s)
+        return
+    }
+    out.push_str("\"")
+    i = 0usize
+    while i < b.len() {
+        if b[i] == 34u8 { out.push_str("\"\"") }
+        else { let _ = out.push_scalar(b[i].to_u32()) }
+        i += 1usize
+    }
+    out.push_str("\"")
+}
+
+pub fn write_csv_frame(df: DataFrame) -> String {
+    let mut out = String.new()
+    let mut c = 0usize
+    while c < df.cols.len() {
+        if c > 0usize { out.push_str(",") }
+        push_csv_escaped(mut out, df.cols[c].name.as_str())
+        c += 1usize
+    }
+    out.push_str("\n")
+    let mut r = 0usize
+    while r < df.rows {
+        c = 0usize
+        while c < df.cols.len() {
+            if c > 0usize { out.push_str(",") }
+            if df.cols[c].is_valid(r) {
+                match df.cols[c].ty {
+                    .Utf8 => { push_csv_escaped(mut out, df.cols[c].str_vals[r].as_str()) }
+                    _ => { df.cols[c].push_value_text(r, mut out) }
+                }
+            }
+            c += 1usize
+        }
+        out.push_str("\n")
+        r += 1usize
+    }
+    out
+}
+
+// ---------- NDJSON adapter ----------
+
+fn skip_jws(b: [u8], start: usize) -> usize {
+    let mut i = start
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 13u8 || b[i] == 10u8) {
+        i += 1usize
+    }
+    i
+}
+
+fn parse_jstring(b: [u8], start: usize) -> Result<(String, usize), DfError> {
+    if start >= b.len() || b[start] != 34u8 {
+        return Err(df_err(.InvalidData, "expected json string"))
+    }
+    let mut i = start + 1usize
+    let mut out = String.new()
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 {
+            return Ok((out, i + 1usize))
+        }
+        if c == 92u8 {
+            i += 1usize
+            if i >= b.len() { return Err(df_err(.InvalidData, "truncated json escape")) }
+            let e = b[i]
+            if e == 34u8 { let _ = out.push_scalar(34u32) }
+            else if e == 92u8 { let _ = out.push_scalar(92u32) }
+            else if e == 47u8 { let _ = out.push_scalar(47u32) }
+            else if e == 110u8 { let _ = out.push_scalar(10u32) }
+            else if e == 114u8 { let _ = out.push_scalar(13u32) }
+            else if e == 116u8 { let _ = out.push_scalar(9u32) }
+            else { let _ = out.push_scalar(e.to_u32()) }
+            i += 1usize
+        } else {
+            let _ = out.push_scalar(c.to_u32())
+            i += 1usize
+        }
+    }
+    Err(df_err(.InvalidData, "unterminated json string"))
+}
+
+fn parse_ndjson_row(line: [u8], mut cols: [Column]) -> Result<(), DfError> {
+    let n = cols.len()
+    let mut seen: Vec<u8> = Vec.with_capacity(n)
+    let mut si = 0usize
+    while si < n { seen.push(0u8); si += 1usize }
+    let mut i = skip_jws(line, 0usize)
+    if i >= line.len() || line[i] != 123u8 {
+        return Err(df_err(.InvalidData, "expected json object"))
+    }
+    i = skip_jws(line, i + 1usize)
+    while i < line.len() && line[i] != 125u8 {
+        let (key, p1) = parse_jstring(line, i)?
+        i = skip_jws(line, p1)
+        if i >= line.len() || line[i] != 58u8 {
+            return Err(df_err(.InvalidData, "expected ':' in json object"))
+        }
+        i = skip_jws(line, i + 1usize)
+        let mut target = n
+        let mut ci = 0usize
+        while ci < n {
+            if cols[ci].name.as_str() == key.as_str() {
+                target = ci
+                break
+            }
+            ci += 1usize
+        }
+        if i + 4usize <= line.len() && line[i] == 110u8 && line[i + 1usize] == 117u8 && line[i + 2usize] == 108u8 && line[i + 3usize] == 108u8 {
+            if target < n { cols[target].push_null(); seen[target] = 1u8 }
+            i += 4usize
+        } else if line[i] == 34u8 {
+            let (sv, p2) = parse_jstring(line, i)?
+            if target < n {
+                match cols[target].ty {
+                    .Utf8 => { cols[target].push_str(sv.as_str()); seen[target] = 1u8 }
+                    _ => { return Err(df_err(.TypeMismatch, "json string for non-utf8 column")) }
+                }
+            }
+            i = p2
+        } else if i + 4usize <= line.len() && line[i] == 116u8 && line[i + 1usize] == 114u8 && line[i + 2usize] == 117u8 && line[i + 3usize] == 101u8 {
+            if target < n {
+                match cols[target].ty {
+                    .Bool => { cols[target].push_bool(true); seen[target] = 1u8 }
+                    _ => { return Err(df_err(.TypeMismatch, "json bool for non-bool column")) }
+                }
+            }
+            i += 4usize
+        } else if i + 5usize <= line.len() && line[i] == 102u8 && line[i + 1usize] == 97u8 && line[i + 2usize] == 108u8 && line[i + 3usize] == 115u8 && line[i + 4usize] == 101u8 {
+            if target < n {
+                match cols[target].ty {
+                    .Bool => { cols[target].push_bool(false); seen[target] = 1u8 }
+                    _ => { return Err(df_err(.TypeMismatch, "json bool for non-bool column")) }
+                }
+            }
+            i += 5usize
+        } else {
+            let ns = i
+            while i < line.len() && line[i] != 44u8 && line[i] != 125u8 && line[i] != 32u8 && line[i] != 9u8 && line[i] != 13u8 {
+                i += 1usize
+            }
+            let mut tok = String.new()
+            let mut k = ns
+            while k < i { let _ = tok.push_scalar(line[k].to_u32()); k += 1usize }
+            if target < n {
+                match cols[target].ty {
+                    .Int64 | .TimestampMs => { cols[target].push_i64(parse_i64_strict(tok.as_str())?); seen[target] = 1u8 }
+                    .Float64 => { cols[target].push_f64(parse_f64_strict(tok.as_str())?); seen[target] = 1u8 }
+                    _ => { return Err(df_err(.TypeMismatch, "json number for incompatible column")) }
+                }
+            }
+        }
+        i = skip_jws(line, i)
+        if i < line.len() && line[i] == 44u8 {
+            i = skip_jws(line, i + 1usize)
+        } else if i < line.len() && line[i] != 125u8 {
+            return Err(df_err(.InvalidData, "expected ',' or '}' in json object"))
+        }
+    }
+    if i >= line.len() || line[i] != 125u8 {
+        return Err(df_err(.InvalidData, "unterminated json object"))
+    }
+    si = 0usize
+    while si < n {
+        if seen[si] == 0u8 {
+            cols[si].push_null()
+        }
+        si += 1usize
+    }
+    Ok(())
+}
+
+pub fn parse_ndjson_frame(data: [u8], col_names: [str], col_types: [ColType]) -> Result<DataFrame, DfError> {
+    if col_names.len() != col_types.len() || col_names.len() == 0usize {
+        return Err(df_err(.SchemaMismatch, "ndjson schema mismatch"))
+    }
+    let mut cols: Vec<Column> = Vec.with_capacity(col_names.len())
+    let mut ci = 0usize
+    while ci < col_names.len() {
+        cols.push(Column.new_empty(col_names[ci], col_types[ci]))
+        ci += 1usize
+    }
+    let mut pos = 0usize
+    while pos < data.len() {
+        let mut end = pos
+        while end < data.len() && data[end] != 10u8 { end += 1usize }
+        let line = data[pos..end]
+        pos = if end < data.len() { end + 1usize } else { end }
+        let trimmed_s = skip_jws(line, 0usize)
+        if trimmed_s >= line.len() { continue }
+        parse_ndjson_row(line[trimmed_s..line.len()], mut cols.as_mut_slice())?
+    }
+    DataFrame.from_columns(cols)
+}
+
+fn push_jstr(mut out: String, s: str) {
+    let b = s.as_bytes()
+    out.push_str("\"")
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 { out.push_str("\\\"") }
+        else if c == 92u8 { out.push_str("\\\\") }
+        else if c == 10u8 { out.push_str("\\n") }
+        else if c == 13u8 { out.push_str("\\r") }
+        else if c == 9u8 { out.push_str("\\t") }
+        else { let _ = out.push_scalar(c.to_u32()) }
+        i += 1usize
+    }
+    out.push_str("\"")
+}
+
+pub fn write_ndjson_frame(df: DataFrame) -> String {
+    let mut out = String.new()
+    let mut r = 0usize
+    while r < df.rows {
+        out.push_str("{")
+        let mut c = 0usize
+        while c < df.cols.len() {
+            if c > 0usize { out.push_str(",") }
+            push_jstr(mut out, df.cols[c].name.as_str())
+            out.push_str(":")
+            if !df.cols[c].is_valid(r) {
+                out.push_str("null")
+            } else {
+                match df.cols[c].ty {
+                    .Utf8 => { push_jstr(mut out, df.cols[c].str_vals[r].as_str()) }
+                    _ => { df.cols[c].push_value_text(r, mut out) }
+                }
+            }
+            c += 1usize
+        }
+        out.push_str("}\n")
+        r += 1usize
+    }
+    out
+}
+
+// ---------- Apache Arrow IPC Stream v1 (Flatbuffers) ----------
+
+fn fb_align4(mut b: Vec<u8>) {
+    while (b.len() & 3usize) != 0usize { b.push(0u8) }
+}
+
+fn fb_patch_uoff(mut b: Vec<u8>, slot: usize, target: usize) {
+    put_u32_le(mut b, slot, (target - slot).to_u32())
+}
+
+fn fb_write_str(mut b: Vec<u8>, s: str) -> usize {
+    fb_align4(mut b)
+    let pos = b.len()
+    let sb = s.as_bytes()
+    push_u32_le(mut b, sb.len().to_u32())
+    let mut i = 0usize
+    while i < sb.len() { b.push(sb[i]); i += 1usize }
+    b.push(0u8)
+    fb_align4(mut b)
+    pos
+}
+
+fn fb_write_table_start(mut b: Vec<u8>, slots: [u16], obj_len: u16) -> usize {
+    fb_align4(mut b)
+    let vt_pos = b.len()
+    let vt_len = (4usize + slots.len() * 2usize).to_u16()
+    push_u16_le(mut b, vt_len)
+    push_u16_le(mut b, obj_len)
+    let mut i = 0usize
+    while i < slots.len() {
+        push_u16_le(mut b, slots[i])
+        i += 1usize
+    }
+    fb_align4(mut b)
+    let tbl_pos = b.len()
+    push_i32_le(mut b, (tbl_pos - vt_pos).to_i32())
+    tbl_pos
+}
+
+fn build_arrow_schema_fb(df: DataFrame) -> Vec<u8> {
+    let mut b: Vec<u8> = Vec.new()
+    push_u32_le(mut b, 0u32) // root uoffset placeholder
+    // Message: [0:version(i16@4), 1:header_type(u8@6), 2:header(uoff@8), 3:bodyLength(i64@16)]
+    let msg_slots: [u16] = [4u16, 6u16, 8u16, 16u16]
+    let msg_tbl = fb_write_table_start(mut b, msg_slots.as_slice(), 24u16)
+    put_u32_le(mut b, 0usize, msg_tbl.to_u32())
+    let _msg_ver_pos = b.len()
+    push_u16_le(mut b, 4u16) // MetadataVersion::V5
+    b.push(1u8) // MessageHeader::Schema
+    b.push(0u8)
+    let msg_hdr_slot = b.len()
+    push_u32_le(mut b, 0u32)
+    push_u32_le(mut b, 0u32) // align bodyLength to +16
+    push_i64_le(mut b, 0i64)
+
+    // Schema: [0:endianness(i16@4), 1:fields(uoff@8)]
+    let sch_slots: [u16] = [4u16, 8u16]
+    let sch_tbl = fb_write_table_start(mut b, sch_slots.as_slice(), 12u16)
+    fb_patch_uoff(mut b, msg_hdr_slot, sch_tbl)
+    push_u16_le(mut b, 0u16) // Little
+    push_u16_le(mut b, 0u16)
+    let fields_vec_slot = b.len()
+    push_u32_le(mut b, 0u32)
+
+    fb_align4(mut b)
+    let fields_vec_pos = b.len()
+    fb_patch_uoff(mut b, fields_vec_slot, fields_vec_pos)
+    push_u32_le(mut b, df.cols.len().to_u32())
+    let mut field_slots: Vec<usize> = Vec.with_capacity(df.cols.len())
+    let mut c = 0usize
+    while c < df.cols.len() {
+        field_slots.push(b.len())
+        push_u32_le(mut b, 0u32)
+        c += 1usize
+    }
+
+    c = 0usize
+    while c < df.cols.len() {
+        let ty = df.cols[c].ty
+        // Field: [0:name(uoff@4), 1:nullable(u8@8), 2:type_type(u8@9), 3:type(uoff@12), 4:dict(0), 5:children(uoff@16)]
+        let f_slots: [u16] = [4u16, 8u16, 9u16, 12u16, 0u16, 16u16]
+        let f_tbl = fb_write_table_start(mut b, f_slots.as_slice(), 20u16)
+        fb_patch_uoff(mut b, field_slots[c], f_tbl)
+        let name_slot = b.len()
+        push_u32_le(mut b, 0u32)
+        b.push(1u8) // nullable = true
+        let tt: u8 = match ty {
+            .Int64 => 2u8,
+            .Float64 => 3u8,
+            .Utf8 => 5u8,
+            .Bool => 6u8,
+            .TimestampMs => 10u8,
+        }
+        b.push(tt)
+        push_u16_le(mut b, 0u16)
+        let type_slot = b.len()
+        push_u32_le(mut b, 0u32)
+        let children_slot = b.len()
+        push_u32_le(mut b, 0u32)
+
+        let name_pos = fb_write_str(mut b, df.cols[c].name.as_str())
+        fb_patch_uoff(mut b, name_slot, name_pos)
+
+        let empty_vec = b.len()
+        push_u32_le(mut b, 0u32)
+        fb_patch_uoff(mut b, children_slot, empty_vec)
+
+        let t_tbl = match ty {
+            .Int64 => {
+                let is: [u16] = [4u16, 8u16]
+                let tp = fb_write_table_start(mut b, is.as_slice(), 12u16)
+                push_i32_le(mut b, 64i32)
+                b.push(1u8) // is_signed = true
+                b.push(0u8); b.push(0u8); b.push(0u8)
+                tp
+            }
+            .Float64 => {
+                let fs: [u16] = [4u16]
+                let tp = fb_write_table_start(mut b, fs.as_slice(), 8u16)
+                push_u16_le(mut b, 2u16) // DOUBLE
+                push_u16_le(mut b, 0u16)
+                tp
+            }
+            .TimestampMs => {
+                let ts: [u16] = [4u16]
+                let tp = fb_write_table_start(mut b, ts.as_slice(), 8u16)
+                push_u16_le(mut b, 1u16) // MILLISECOND
+                push_u16_le(mut b, 0u16)
+                tp
+            }
+            .Utf8 | .Bool => {
+                let es: [u16] = []
+                fb_write_table_start(mut b, es.as_slice(), 4u16)
+            }
+        }
+        fb_patch_uoff(mut b, type_slot, t_tbl)
+        c += 1usize
+    }
+    pad_to_8(mut b)
+    b
+}
+
+fn push_arrow_message(mut out: Vec<u8>, meta: [u8]) {
+    push_u32_le(mut out, 0xffffffffu32)
+    push_u32_le(mut out, meta.len().to_u32())
+    let mut i = 0usize
+    while i < meta.len() { out.push(meta[i]); i += 1usize }
+}
+
+/// Encodes a `DataFrame` as an Apache Arrow IPC Stream v1 byte vector.
+pub fn write_arrow_ipc_stream(df: DataFrame) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.new()
+    let sch_meta = build_arrow_schema_fb(df)
+    push_arrow_message(mut out, sch_meta.as_slice())
+
+    let mut body: Vec<u8> = Vec.new()
+    let mut buf_offs: Vec<i64> = Vec.new()
+    let mut buf_lens: Vec<i64> = Vec.new()
+    let mut node_nulls: Vec<i64> = Vec.new()
+    let mut c = 0usize
+    while c < df.cols.len() {
+        node_nulls.push(df.cols[c].null_count().to_i64())
+        // Validity bitmap buffer (8-byte padded)
+        pad_to_8(mut body)
+        let v_off = body.len()
+        let v_len = (df.rows + 7usize) / 8usize
+        let mut bi = 0usize
+        while bi < v_len {
+            let vbyte = if bi < df.cols[c].validity.len() { df.cols[c].validity[bi] } else { 0u8 }
+            body.push(vbyte)
+            bi += 1usize
+        }
+        buf_offs.push(v_off.to_i64())
+        buf_lens.push(v_len.to_i64())
+        pad_to_8(mut body)
+
+        match df.cols[c].ty {
+            .Int64 | .TimestampMs => {
+                let d_off = body.len()
+                let mut r = 0usize
+                while r < df.rows {
+                    push_i64_le(mut body, df.cols[c].i64_vals[r])
+                    r += 1usize
+                }
+                buf_offs.push(d_off.to_i64())
+                buf_lens.push((df.rows * 8usize).to_i64())
+                pad_to_8(mut body)
+            }
+            .Float64 => {
+                let d_off = body.len()
+                let mut r = 0usize
+                while r < df.rows {
+                    push_f64_le(mut body, df.cols[c].f64_vals[r])
+                    r += 1usize
+                }
+                buf_offs.push(d_off.to_i64())
+                buf_lens.push((df.rows * 8usize).to_i64())
+                pad_to_8(mut body)
+            }
+            .Bool => {
+                let d_off = body.len()
+                let blen = (df.rows + 7usize) / 8usize
+                let mut bytes: Vec<u8> = Vec.with_capacity(blen)
+                let mut k = 0usize
+                while k < blen { bytes.push(0u8); k += 1usize }
+                let mut r = 0usize
+                while r < df.rows {
+                    if df.cols[c].is_valid(r) && df.cols[c].bool_vals[r] != 0u8 {
+                        bit_set(mut bytes, r, true)
+                    }
+                    r += 1usize
+                }
+                k = 0usize
+                while k < blen { body.push(bytes[k]); k += 1usize }
+                buf_offs.push(d_off.to_i64())
+                buf_lens.push(blen.to_i64())
+                pad_to_8(mut body)
+            }
+            .Utf8 => {
+                let o_off = body.len()
+                let mut cur_s = 0i32
+                push_i32_le(mut body, 0i32)
+                let mut r = 0usize
+                while r < df.rows {
+                    if df.cols[c].is_valid(r) {
+                        cur_s += df.cols[c].str_vals[r].as_bytes().len().to_i32()
+                    }
+                    push_i32_le(mut body, cur_s)
+                    r += 1usize
+                }
+                buf_offs.push(o_off.to_i64())
+                buf_lens.push(((df.rows + 1usize) * 4usize).to_i64())
+                pad_to_8(mut body)
+
+                let d_off = body.len()
+                r = 0usize
+                while r < df.rows {
+                    if df.cols[c].is_valid(r) {
+                        let slen = df.cols[c].str_vals[r].as_bytes().len()
+                        let mut k = 0usize
+                        while k < slen { body.push(df.cols[c].str_vals[r].as_bytes()[k]); k += 1usize }
+                    }
+                    r += 1usize
+                }
+                buf_offs.push(d_off.to_i64())
+                buf_lens.push(cur_s.to_i64())
+                pad_to_8(mut body)
+            }
+        }
+        c += 1usize
+    }
+
+    // Build RecordBatch Message flatbuffer
+    let mut b: Vec<u8> = Vec.new()
+    push_u32_le(mut b, 0u32)
+    let msg_slots: [u16] = [4u16, 6u16, 8u16, 16u16]
+    let msg_tbl = fb_write_table_start(mut b, msg_slots.as_slice(), 24u16)
+    put_u32_le(mut b, 0usize, msg_tbl.to_u32())
+    push_u16_le(mut b, 4u16) // V5
+    b.push(3u8) // MessageHeader::RecordBatch
+    b.push(0u8)
+    let hdr_slot = b.len()
+    push_u32_le(mut b, 0u32)
+    push_u32_le(mut b, 0u32)
+    push_i64_le(mut b, body.len().to_i64())
+
+    // RecordBatch: [0:length(i64@8), 1:nodes(uoff@16), 2:buffers(uoff@20)]
+    // Align table start to 8 bytes (vtable is 10B -> padded to 12B, so vt_pos % 8 == 4).
+    pad_to_8(mut b)
+    push_u32_le(mut b, 0u32)
+    let rb_slots: [u16] = [8u16, 16u16, 20u16]
+    let rb_tbl = fb_write_table_start(mut b, rb_slots.as_slice(), 24u16)
+    fb_patch_uoff(mut b, hdr_slot, rb_tbl)
+    push_u32_le(mut b, 0u32) // align length to +8
+    push_i64_le(mut b, df.rows.to_i64())
+    let nodes_slot = b.len()
+    push_u32_le(mut b, 0u32)
+    let bufs_slot = b.len()
+    push_u32_le(mut b, 0u32)
+
+    // Struct vectors need elements (at vec_pos + 4) aligned to 8 bytes.
+    pad_to_8(mut b)
+    push_u32_le(mut b, 0u32)
+    let nodes_pos = b.len()
+    fb_patch_uoff(mut b, nodes_slot, nodes_pos)
+    push_u32_le(mut b, node_nulls.len().to_u32())
+    let mut ni = 0usize
+    while ni < node_nulls.len() {
+        push_i64_le(mut b, df.rows.to_i64())
+        push_i64_le(mut b, node_nulls[ni])
+        ni += 1usize
+    }
+
+    pad_to_8(mut b)
+    push_u32_le(mut b, 0u32)
+    let bufs_pos = b.len()
+    fb_patch_uoff(mut b, bufs_slot, bufs_pos)
+    push_u32_le(mut b, buf_offs.len().to_u32())
+    let mut bi = 0usize
+    while bi < buf_offs.len() {
+        push_i64_le(mut b, buf_offs[bi])
+        push_i64_le(mut b, buf_lens[bi])
+        bi += 1usize
+    }
+    pad_to_8(mut b)
+
+    push_arrow_message(mut out, b.as_slice())
+    let mut k = 0usize
+    while k < body.len() { out.push(body[k]); k += 1usize }
+    // Arrow EOS marker
+    push_u32_le(mut out, 0xffffffffu32)
+    push_u32_le(mut out, 0u32)
+    out
+}
+
+fn fb_field_pos(b: [u8], tbl: usize, slot: usize) -> Result<usize, DfError> {
+    let soff = read_i32_le(b, tbl)?
+    let vt = (tbl.to_i64() - soff.to_i64()).to_usize()
+    let vt_len = read_u16_le(b, vt)?.to_usize()
+    let entry = vt + 4usize + slot * 2usize
+    if entry + 2usize > vt + vt_len {
+        return Ok(0usize)
+    }
+    let rel = read_u16_le(b, entry)?.to_usize()
+    if rel == 0usize { return Ok(0usize) }
+    Ok(tbl + rel)
+}
+
+fn fb_read_str(b: [u8], pos: usize) -> Result<String, DfError> {
+    let slen = read_u32_le(b, pos)?.to_usize()
+    let sstart = pos + 4usize
+    if sstart + slen > b.len() { return Err(df_err(.InvalidData, "truncated fb string")) }
+    let mut s = String.new()
+    let mut i = 0usize
+    while i < slen { let _ = s.push_scalar(b[sstart + i].to_u32()); i += 1usize }
+    Ok(s)
+}
+
+/// Decodes an Apache Arrow IPC Stream v1 buffer into a `DataFrame`.
+pub fn read_arrow_ipc_stream(data: [u8]) -> Result<DataFrame, DfError> {
+    let mut pos = 0usize
+    let mut cols: Vec<Column> = Vec.new()
+    let mut saw_schema = false
+    while pos + 8usize <= data.len() {
+        let marker = read_u32_le(data, pos)?
+        if marker != 0xffffffffu32 {
+            return Err(df_err(.InvalidData, "missing Arrow IPC continuation marker"))
+        }
+        let meta_len = read_u32_le(data, pos + 4usize)?.to_usize()
+        pos += 8usize
+        if meta_len == 0usize { break }
+        if pos + meta_len > data.len() {
+            return Err(df_err(.InvalidData, "truncated Arrow IPC metadata"))
+        }
+        let meta = data[pos..(pos + meta_len)]
+        pos += meta_len
+        let root_off = read_u32_le(meta, 0usize)?.to_usize()
+        let ht_pos = fb_field_pos(meta, root_off, 1usize)?
+        let htype = if ht_pos > 0usize { meta[ht_pos] } else { 0u8 }
+        let hdr_p = fb_field_pos(meta, root_off, 2usize)?
+        let hdr_tbl = if hdr_p > 0usize { hdr_p + read_u32_le(meta, hdr_p)?.to_usize() } else { 0usize }
+        let bl_p = fb_field_pos(meta, root_off, 3usize)?
+        let body_len = if bl_p > 0usize { read_i64_le(meta, bl_p)?.to_usize() } else { 0usize }
+        if pos + body_len > data.len() {
+            return Err(df_err(.InvalidData, "truncated Arrow IPC body"))
+        }
+        let body = data[pos..(pos + body_len)]
+        pos += body_len
+        if htype == 1u8 {
+            let f_p = fb_field_pos(meta, hdr_tbl, 1usize)?
+            let fvec = f_p + read_u32_le(meta, f_p)?.to_usize()
+            let fc = read_u32_le(meta, fvec)?.to_usize()
+            let mut ci = 0usize
+            while ci < fc {
+                let fslot = fvec + 4usize + ci * 4usize
+                let ftbl = fslot + read_u32_le(meta, fslot)?.to_usize()
+                let np = fb_field_pos(meta, ftbl, 0usize)?
+                let npos = np + read_u32_le(meta, np)?.to_usize()
+                let name = fb_read_str(meta, npos)?
+                let ttp = fb_field_pos(meta, ftbl, 2usize)?
+                let tt = if ttp > 0usize { meta[ttp] } else { 0u8 }
+                let ty: ColType = match tt {
+                    2u8 => .Int64,
+                    3u8 => .Float64,
+                    5u8 => .Utf8,
+                    6u8 => .Bool,
+                    10u8 => .TimestampMs,
+                    _ => { return Err(df_err(.UnsupportedFeature, "unsupported Arrow field type")) }
+                }
+                cols.push(Column.new_empty(name.as_str(), ty))
+                ci += 1usize
+            }
+            saw_schema = true
+        } else if htype == 3u8 {
+            if !saw_schema { return Err(df_err(.InvalidData, "Arrow RecordBatch before Schema")) }
+            let lp = fb_field_pos(meta, hdr_tbl, 0usize)?
+            let nrows = if lp > 0usize { read_i64_le(meta, lp)?.to_usize() } else { 0usize }
+            let bp = fb_field_pos(meta, hdr_tbl, 2usize)?
+            let bvec = bp + read_u32_le(meta, bp)?.to_usize()
+            let _bc = read_u32_le(meta, bvec)?.to_usize()
+            let mut bi = 0usize
+            let mut ci = 0usize
+            while ci < cols.len() {
+                let vo = read_i64_le(meta, bvec + 4usize + bi * 16usize)?.to_usize()
+                let vl = read_i64_le(meta, bvec + 4usize + bi * 16usize + 8usize)?.to_usize()
+                bi += 1usize
+                let valid_all = vl == 0usize
+                let vslice = if valid_all { body[0usize..0usize] } else { body[vo..(vo + vl)] }
+                match cols[ci].ty {
+                    .Int64 | .TimestampMs => {
+                        let doff = read_i64_le(meta, bvec + 4usize + bi * 16usize)?.to_usize()
+                        bi += 1usize
+                        let mut r = 0usize
+                        while r < nrows {
+                            if !valid_all && !bit_is_set(vslice, r) {
+                                cols[ci].push_null()
+                            } else {
+                                cols[ci].push_i64(read_i64_le(body, doff + r * 8usize)?)
+                            }
+                            r += 1usize
+                        }
+                    }
+                    .Float64 => {
+                        let doff = read_i64_le(meta, bvec + 4usize + bi * 16usize)?.to_usize()
+                        bi += 1usize
+                        let mut r = 0usize
+                        while r < nrows {
+                            if !valid_all && !bit_is_set(vslice, r) {
+                                cols[ci].push_null()
+                            } else {
+                                cols[ci].push_f64(read_f64_le(body, doff + r * 8usize)?)
+                            }
+                            r += 1usize
+                        }
+                    }
+                    .Bool => {
+                        let doff = read_i64_le(meta, bvec + 4usize + bi * 16usize)?.to_usize()
+                        let dlen = read_i64_le(meta, bvec + 4usize + bi * 16usize + 8usize)?.to_usize()
+                        bi += 1usize
+                        let bslice = body[doff..(doff + dlen)]
+                        let mut r = 0usize
+                        while r < nrows {
+                            if !valid_all && !bit_is_set(vslice, r) {
+                                cols[ci].push_null()
+                            } else {
+                                cols[ci].push_bool(bit_is_set(bslice, r))
+                            }
+                            r += 1usize
+                        }
+                    }
+                    .Utf8 => {
+                        let ooff = read_i64_le(meta, bvec + 4usize + bi * 16usize)?.to_usize()
+                        bi += 1usize
+                        let doff = read_i64_le(meta, bvec + 4usize + bi * 16usize)?.to_usize()
+                        bi += 1usize
+                        let mut r = 0usize
+                        while r < nrows {
+                            if !valid_all && !bit_is_set(vslice, r) {
+                                cols[ci].push_null()
+                            } else {
+                                let s0 = read_i32_le(body, ooff + r * 4usize)?.to_usize()
+                                let s1 = read_i32_le(body, ooff + (r + 1usize) * 4usize)?.to_usize()
+                                if s1 < s0 || doff + s1 > body.len() {
+                                    return Err(df_err(.InvalidData, "invalid Arrow utf8 offsets"))
+                                }
+                                let mut s = String.new()
+                                let mut k = s0
+                                while k < s1 { let _ = s.push_scalar(body[doff + k].to_u32()); k += 1usize }
+                                cols[ci].push_str(s.as_str())
+                            }
+                            r += 1usize
+                        }
+                    }
+                }
+                ci += 1usize
+            }
+        }
+    }
+    if !saw_schema { return Err(df_err(.InvalidData, "missing Arrow schema message")) }
+    DataFrame.from_columns(cols)
+}
+
+// ---------- Apache Parquet v1 (uncompressed, Thrift Compact Protocol) ----------
+
+fn tc_write_uleb(mut out: Vec<u8>, v_in: u64) {
+    let mut v = v_in
+    loop {
+        let mut byte = (v & 0x7fu64).to_u8()
+        v = v >> 7u32
+        if v != 0u64 { byte = byte | 0x80u8 }
+        out.push(byte)
+        if v == 0u64 { break }
+    }
+}
+
+fn tc_write_zigzag(mut out: Vec<u8>, v: i64) {
+    let zz = ((v << 1u32) ^ (v >> 63u32)).to_u64()
+    tc_write_uleb(mut out, zz)
+}
+
+fn tc_write_hdr(mut out: Vec<u8>, prev_id: i32, fid: i32, ty: u8) -> i32 {
+    let delta = fid - prev_id
+    if delta > 0i32 && delta <= 15i32 {
+        out.push(((delta.to_u8() << 4u32) | (ty & 0x0fu8)))
+    } else {
+        out.push(ty & 0x0fu8)
+        tc_write_zigzag(mut out, fid.to_i64())
+    }
+    fid
+}
+
+fn tc_write_list_hdr(mut out: Vec<u8>, len: usize, elem_ty: u8) {
+    if len < 15usize {
+        out.push(((len.to_u8() << 4u32) | (elem_ty & 0x0fu8)))
+    } else {
+        out.push(0xf0u8 | (elem_ty & 0x0fu8))
+        tc_write_uleb(mut out, len.to_u64())
+    }
+}
+
+fn tc_write_str(mut out: Vec<u8>, s: str) {
+    let b = s.as_bytes()
+    tc_write_uleb(mut out, b.len().to_u64())
+    let mut i = 0usize
+    while i < b.len() { out.push(b[i]); i += 1usize }
+}
+
+fn tc_read_uleb(b: [u8], pos: usize) -> Result<(u64, usize), DfError> {
+    let mut i = pos
+    let mut shift = 0u32
+    let mut val = 0u64
+    loop {
+        if i >= b.len() || shift >= 64u32 { return Err(df_err(.InvalidData, "bad thrift varint")) }
+        let byte = b[i]
+        i += 1usize
+        val = val | ((byte & 0x7fu8).to_u64() << shift)
+        if (byte & 0x80u8) == 0u8 { return Ok((val, i)) }
+        shift += 7u32
+    }
+}
+
+fn tc_read_zigzag(b: [u8], pos: usize) -> Result<(i64, usize), DfError> {
+    let (u, next) = tc_read_uleb(b, pos)?
+    let half = (u >> 1u32).to_i64()
+    if (u & 1u64) != 0u64 {
+        Ok((0i64.wrapping_sub(half).wrapping_sub(1i64), next))
+    } else {
+        Ok((half, next))
+    }
+}
+
+fn tc_read_hdr(b: [u8], pos: usize, prev_id: i32) -> Result<(i32, u8, usize), DfError> {
+    if pos >= b.len() { return Err(df_err(.InvalidData, "truncated thrift header")) }
+    let byte = b[pos]
+    if byte == 0u8 { return Ok((0i32, 0u8, pos + 1usize)) }
+    let ty = byte & 0x0fu8
+    let delta = (byte >> 4u32).to_i32()
+    if delta == 0i32 {
+        let (fid, next) = tc_read_zigzag(b, pos + 1usize)?
+        Ok((fid.to_i32(), ty, next))
+    } else {
+        Ok((prev_id + delta, ty, pos + 1usize))
+    }
+}
+
+fn tc_read_list_hdr(b: [u8], pos: usize) -> Result<(usize, u8, usize), DfError> {
+    if pos >= b.len() { return Err(df_err(.InvalidData, "truncated thrift list")) }
+    let byte = b[pos]
+    let hi = (byte >> 4u32).to_usize()
+    let ty = byte & 0x0fu8
+    if hi < 15usize {
+        Ok((hi, ty, pos + 1usize))
+    } else {
+        let (n, next) = tc_read_uleb(b, pos + 1usize)?
+        Ok((n.to_usize(), ty, next))
+    }
+}
+
+fn tc_skip_value(b: [u8], pos: usize, ty: u8) -> Result<usize, DfError> {
+    if ty == 1u8 || ty == 2u8 { return Ok(pos) }
+    if ty == 3u8 { return Ok(pos + 1usize) }
+    if ty == 4u8 || ty == 5u8 || ty == 6u8 {
+        let (_, next) = tc_read_uleb(b, pos)?
+        return Ok(next)
+    }
+    if ty == 7u8 { return Ok(pos + 8usize) }
+    if ty == 8u8 {
+        let (ln, next) = tc_read_uleb(b, pos)?
+        return Ok(next + ln.to_usize())
+    }
+    if ty == 9u8 || ty == 10u8 {
+        let (cnt, ety, mut p) = tc_read_list_hdr(b, pos)?
+        let mut i = 0usize
+        while i < cnt { p = tc_skip_value(b, p, ety)?; i += 1usize }
+        return Ok(p)
+    }
+    if ty == 11u8 {
+        let (cnt, mut p) = tc_read_uleb(b, pos)?
+        if cnt == 0u64 { return Ok(p) }
+        let kv = b[p]
+        p += 1usize
+        let mut i = 0u64
+        while i < cnt {
+            p = tc_skip_value(b, p, kv >> 4u32)?
+            p = tc_skip_value(b, p, kv & 0x0fu8)?
+            i += 1u64
+        }
+        return Ok(p)
+    }
+    if ty == 12u8 {
+        let mut p = pos
+        let mut prev = 0i32
+        loop {
+            let (fid, fty, next) = tc_read_hdr(b, p, prev)?
+            p = next
+            if fty == 0u8 { return Ok(p) }
+            p = tc_skip_value(b, p, fty)?
+            prev = fid
+        }
+    }
+    Err(df_err(.InvalidData, "unknown thrift type"))
+}
+
+fn pq_phys_type(ty: ColType) -> i32 {
+    match ty {
+        .Bool => 0i32,
+        .Int64 | .TimestampMs => 2i32,
+        .Float64 => 5i32,
+        .Utf8 => 6i32,
+    }
+}
+
+/// Encodes a `DataFrame` as an uncompressed Apache Parquet v1 file (`PAR1`).
+pub fn write_parquet_uncompressed(df: DataFrame) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.new()
+    out.push(80u8); out.push(65u8); out.push(82u8); out.push(49u8) // "PAR1"
+
+    let mut chunk_offs: Vec<i64> = Vec.with_capacity(df.cols.len())
+    let mut chunk_sizes: Vec<i64> = Vec.with_capacity(df.cols.len())
+    let mut total_rg_bytes = 0i64
+
+    let mut c = 0usize
+    while c < df.cols.len() {
+        let page_off = out.len().to_i64()
+        let mut pbody: Vec<u8> = Vec.new()
+        // RLE/bit-packed hybrid definition levels (max_def = 1, bit_width = 1)
+        let n_bytes = (df.rows + 7usize) / 8usize
+        let mut def_rle: Vec<u8> = Vec.new()
+        tc_write_uleb(mut def_rle, ((n_bytes << 1u32) | 1usize).to_u64())
+        let mut bi = 0usize
+        while bi < n_bytes {
+            let vbyte = if bi < df.cols[c].validity.len() { df.cols[c].validity[bi] } else { 0u8 }
+            def_rle.push(vbyte)
+            bi += 1usize
+        }
+        push_u32_le(mut pbody, def_rle.len().to_u32())
+        bi = 0usize
+        while bi < def_rle.len() { pbody.push(def_rle[bi]); bi += 1usize }
+
+        // PLAIN encoded non-null values
+        match df.cols[c].ty {
+            .Int64 | .TimestampMs => {
+                let mut r = 0usize
+                while r < df.rows {
+                    if df.cols[c].is_valid(r) { push_i64_le(mut pbody, df.cols[c].i64_vals[r]) }
+                    r += 1usize
+                }
+            }
+            .Float64 => {
+                let mut r = 0usize
+                while r < df.rows {
+                    if df.cols[c].is_valid(r) { push_f64_le(mut pbody, df.cols[c].f64_vals[r]) }
+                    r += 1usize
+                }
+            }
+            .Bool => {
+                let mut bbits: Vec<u8> = Vec.new()
+                let mut bpos = 0usize
+                let mut r = 0usize
+                while r < df.rows {
+                    if df.cols[c].is_valid(r) {
+                        bit_set(mut bbits, bpos, df.cols[c].bool_vals[r] != 0u8)
+                        bpos += 1usize
+                    }
+                    r += 1usize
+                }
+                let blen = (bpos + 7usize) / 8usize
+                let mut k = 0usize
+                while k < blen {
+                    pbody.push(if k < bbits.len() { bbits[k] } else { 0u8 })
+                    k += 1usize
+                }
+            }
+            .Utf8 => {
+                let mut r = 0usize
+                while r < df.rows {
+                    if df.cols[c].is_valid(r) {
+                        let slen = df.cols[c].str_vals[r].as_bytes().len()
+                        push_u32_le(mut pbody, slen.to_u32())
+                        let mut k = 0usize
+                        while k < slen { pbody.push(df.cols[c].str_vals[r].as_bytes()[k]); k += 1usize }
+                    }
+                    r += 1usize
+                }
+            }
+        }
+
+        // Write PageHeader
+        let mut ph: Vec<u8> = Vec.new()
+        let mut prev = 0i32
+        prev = tc_write_hdr(mut ph, prev, 1i32, 5u8); tc_write_zigzag(mut ph, 0i64) // DATA_PAGE
+        prev = tc_write_hdr(mut ph, prev, 2i32, 5u8); tc_write_zigzag(mut ph, pbody.len().to_i64())
+        prev = tc_write_hdr(mut ph, prev, 3i32, 5u8); tc_write_zigzag(mut ph, pbody.len().to_i64())
+        prev = tc_write_hdr(mut ph, prev, 5i32, 12u8) // DataPageHeader
+        let mut dph = 0i32
+        dph = tc_write_hdr(mut ph, dph, 1i32, 5u8); tc_write_zigzag(mut ph, df.rows.to_i64())
+        dph = tc_write_hdr(mut ph, dph, 2i32, 5u8); tc_write_zigzag(mut ph, 0i64) // PLAIN
+        dph = tc_write_hdr(mut ph, dph, 3i32, 5u8); tc_write_zigzag(mut ph, 3i64) // RLE
+        dph = tc_write_hdr(mut ph, dph, 4i32, 5u8); tc_write_zigzag(mut ph, 3i64) // RLE
+        ph.push(0u8) // end DataPageHeader
+        ph.push(0u8) // end PageHeader
+        let _ = prev
+
+        let csize = (ph.len() + pbody.len()).to_i64()
+        let mut k = 0usize
+        while k < ph.len() { out.push(ph[k]); k += 1usize }
+        k = 0usize
+        while k < pbody.len() { out.push(pbody[k]); k += 1usize }
+        chunk_offs.push(page_off)
+        chunk_sizes.push(csize)
+        total_rg_bytes += csize
+        c += 1usize
+    }
+
+    // Write FileMetaData footer
+    let mut ft: Vec<u8> = Vec.new()
+    let mut fp = 0i32
+    fp = tc_write_hdr(mut ft, fp, 1i32, 5u8); tc_write_zigzag(mut ft, 2i64) // version = 2
+    fp = tc_write_hdr(mut ft, fp, 2i32, 9u8)
+    tc_write_list_hdr(mut ft, 1usize + df.cols.len(), 12u8)
+    // Root SchemaElement
+    let mut sp = 0i32
+    sp = tc_write_hdr(mut ft, sp, 4i32, 8u8); tc_write_str(mut ft, "schema")
+    sp = tc_write_hdr(mut ft, sp, 5i32, 5u8); tc_write_zigzag(mut ft, df.cols.len().to_i64())
+    ft.push(0u8)
+    let _ = sp
+    c = 0usize
+    while c < df.cols.len() {
+        let mut cp = 0i32
+        cp = tc_write_hdr(mut ft, cp, 1i32, 5u8); tc_write_zigzag(mut ft, pq_phys_type(df.cols[c].ty).to_i64())
+        cp = tc_write_hdr(mut ft, cp, 3i32, 5u8); tc_write_zigzag(mut ft, 1i64) // OPTIONAL
+        cp = tc_write_hdr(mut ft, cp, 4i32, 8u8); tc_write_str(mut ft, df.cols[c].name.as_str())
+        match df.cols[c].ty {
+            .Utf8 => { cp = tc_write_hdr(mut ft, cp, 6i32, 5u8); tc_write_zigzag(mut ft, 0i64) }
+            .TimestampMs => { cp = tc_write_hdr(mut ft, cp, 6i32, 5u8); tc_write_zigzag(mut ft, 9i64) }
+            _ => {}
+        }
+        ft.push(0u8)
+        let _ = cp
+        c += 1usize
+    }
+    fp = tc_write_hdr(mut ft, fp, 3i32, 6u8); tc_write_zigzag(mut ft, df.rows.to_i64())
+    fp = tc_write_hdr(mut ft, fp, 4i32, 9u8)
+    tc_write_list_hdr(mut ft, 1usize, 12u8) // 1 RowGroup
+    let mut rgp = 0i32
+    rgp = tc_write_hdr(mut ft, rgp, 1i32, 9u8)
+    tc_write_list_hdr(mut ft, df.cols.len(), 12u8)
+    c = 0usize
+    while c < df.cols.len() {
+        let mut ccp = 0i32
+        ccp = tc_write_hdr(mut ft, ccp, 2i32, 6u8); tc_write_zigzag(mut ft, chunk_offs[c])
+        ccp = tc_write_hdr(mut ft, ccp, 3i32, 12u8) // ColumnMetaData
+        let mut mp = 0i32
+        mp = tc_write_hdr(mut ft, mp, 1i32, 5u8); tc_write_zigzag(mut ft, pq_phys_type(df.cols[c].ty).to_i64())
+        mp = tc_write_hdr(mut ft, mp, 2i32, 9u8)
+        tc_write_list_hdr(mut ft, 2usize, 5u8); tc_write_zigzag(mut ft, 0i64); tc_write_zigzag(mut ft, 3i64)
+        mp = tc_write_hdr(mut ft, mp, 3i32, 9u8)
+        tc_write_list_hdr(mut ft, 1usize, 8u8); tc_write_str(mut ft, df.cols[c].name.as_str())
+        mp = tc_write_hdr(mut ft, mp, 4i32, 5u8); tc_write_zigzag(mut ft, 0i64) // UNCOMPRESSED
+        mp = tc_write_hdr(mut ft, mp, 5i32, 6u8); tc_write_zigzag(mut ft, df.rows.to_i64())
+        mp = tc_write_hdr(mut ft, mp, 6i32, 6u8); tc_write_zigzag(mut ft, chunk_sizes[c])
+        mp = tc_write_hdr(mut ft, mp, 7i32, 6u8); tc_write_zigzag(mut ft, chunk_sizes[c])
+        mp = tc_write_hdr(mut ft, mp, 9i32, 6u8); tc_write_zigzag(mut ft, chunk_offs[c])
+        ft.push(0u8) // end ColumnMetaData
+        ft.push(0u8) // end ColumnChunk
+        let _ = ccp; let _ = mp
+        c += 1usize
+    }
+    rgp = tc_write_hdr(mut ft, rgp, 2i32, 6u8); tc_write_zigzag(mut ft, total_rg_bytes)
+    rgp = tc_write_hdr(mut ft, rgp, 3i32, 6u8); tc_write_zigzag(mut ft, df.rows.to_i64())
+    ft.push(0u8) // end RowGroup
+    fp = tc_write_hdr(mut ft, fp, 6i32, 8u8); tc_write_str(mut ft, "slime-dataframe")
+    ft.push(0u8) // end FileMetaData
+    let _ = fp; let _ = rgp
+
+    let mut k = 0usize
+    while k < ft.len() { out.push(ft[k]); k += 1usize }
+    push_u32_le(mut out, ft.len().to_u32())
+    out.push(80u8); out.push(65u8); out.push(82u8); out.push(49u8)
+    out
+}
+
+fn decode_rle_hybrid_bits(buf: [u8], count: usize) -> Result<Vec<u8>, DfError> {
+    let mut out: Vec<u8> = Vec.new()
+    let mut p = 0usize
+    let mut emitted = 0usize
+    while emitted < count {
+        let (hdr, next) = tc_read_uleb(buf, p)?
+        p = next
+        if (hdr & 1u64) == 1u64 {
+            let groups = (hdr >> 1u32).to_usize()
+            let total = groups * 8usize
+            if p + groups > buf.len() { return Err(df_err(.InvalidData, "truncated parquet bitpack run")) }
+            let mut gi = 0usize
+            while gi < total && emitted < count {
+                let b = buf[p + (gi >> 3u32)]
+                let bit = (b >> (gi & 7usize).to_u32()) & 1u8
+                bit_set(mut out, emitted, bit != 0u8)
+                emitted += 1usize
+                gi += 1usize
+            }
+            p += groups
+        } else {
+            let run = (hdr >> 1u32).to_usize()
+            if p >= buf.len() { return Err(df_err(.InvalidData, "truncated parquet rle run")) }
+            let v = (buf[p] & 1u8) != 0u8
+            p += 1usize
+            let mut ri = 0usize
+            while ri < run && emitted < count {
+                bit_set(mut out, emitted, v)
+                emitted += 1usize
+                ri += 1usize
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes an uncompressed Apache Parquet v1 file (`PAR1`, `PLAIN` + `RLE` def levels).
+pub fn read_parquet_uncompressed(data: [u8]) -> Result<DataFrame, DfError> {
+    if data.len() < 12usize { return Err(df_err(.InvalidData, "parquet file too short")) }
+    if data[0usize] != 80u8 || data[1usize] != 65u8 || data[2usize] != 82u8 || data[3usize] != 49u8 {
+        return Err(df_err(.InvalidData, "bad parquet header magic"))
+    }
+    let n = data.len()
+    if data[n - 4usize] != 80u8 || data[n - 3usize] != 65u8 || data[n - 2usize] != 82u8 || data[n - 1usize] != 49u8 {
+        return Err(df_err(.InvalidData, "bad parquet footer magic"))
+    }
+    let ft_len = read_u32_le(data, n - 8usize)?.to_usize()
+    if ft_len + 12usize > n { return Err(df_err(.InvalidData, "invalid parquet footer length")) }
+    let ft = data[(n - 8usize - ft_len)..(n - 8usize)]
+
+    let mut cols: Vec<Column> = Vec.new()
+    let mut chunk_offs: Vec<usize> = Vec.new()
+    let mut p = 0usize
+    let mut prev = 0i32
+    loop {
+        let (fid, fty, next) = tc_read_hdr(ft, p, prev)?
+        p = next
+        if fty == 0u8 { break }
+        prev = fid
+        if fid == 2i32 && fty == 9u8 {
+            let (scnt, _, sp0) = tc_read_list_hdr(ft, p)?
+            p = sp0
+            let mut si = 0usize
+            while si < scnt {
+                let mut sp = 0i32
+                let mut sname = String.new()
+                let mut ptype = -1i32
+                let mut ctype = -1i32
+                loop {
+                    let (sf, st, sn) = tc_read_hdr(ft, p, sp)?
+                    p = sn
+                    if st == 0u8 { break }
+                    sp = sf
+                    if sf == 1i32 && st == 5u8 { let (v, np) = tc_read_zigzag(ft, p)?; ptype = v.to_i32(); p = np }
+                    else if sf == 4i32 && st == 8u8 {
+                        let (ln, np) = tc_read_uleb(ft, p)?
+                        p = np
+                        let mut k = 0usize
+                        while k < ln.to_usize() { let _ = sname.push_scalar(ft[p + k].to_u32()); k += 1usize }
+                        p += ln.to_usize()
+                    }
+                    else if sf == 6i32 && st == 5u8 { let (v, np) = tc_read_zigzag(ft, p)?; ctype = v.to_i32(); p = np }
+                    else { p = tc_skip_value(ft, p, st)? }
+                }
+                if si > 0usize {
+                    let ty: ColType = if ptype == 0i32 { .Bool }
+                    else if ptype == 2i32 && ctype == 9i32 { .TimestampMs }
+                    else if ptype == 2i32 { .Int64 }
+                    else if ptype == 5i32 { .Float64 }
+                    else if ptype == 6i32 { .Utf8 }
+                    else { return Err(df_err(.UnsupportedFeature, "unsupported parquet column type")) }
+                    cols.push(Column.new_empty(sname.as_str(), ty))
+                }
+                si += 1usize
+            }
+        } else if fid == 4i32 && fty == 9u8 {
+            let (rgcnt, _, rp0) = tc_read_list_hdr(ft, p)?
+            p = rp0
+            let mut rgi = 0usize
+            while rgi < rgcnt {
+                let mut rgp = 0i32
+                loop {
+                    let (rf, rt, rn) = tc_read_hdr(ft, p, rgp)?
+                    p = rn
+                    if rt == 0u8 { break }
+                    rgp = rf
+                    if rf == 1i32 && rt == 9u8 {
+                        let (ccnt, _, cp0) = tc_read_list_hdr(ft, p)?
+                        p = cp0
+                        let mut ci = 0usize
+                        while ci < ccnt {
+                            let mut ccp = 0i32
+                            let mut data_off = 0usize
+                            loop {
+                                let (cf, ct, cn) = tc_read_hdr(ft, p, ccp)?
+                                p = cn
+                                if ct == 0u8 { break }
+                                ccp = cf
+                                if cf == 3i32 && ct == 12u8 {
+                                    let mut mp = 0i32
+                                    loop {
+                                        let (mf, mt, mn) = tc_read_hdr(ft, p, mp)?
+                                        p = mn
+                                        if mt == 0u8 { break }
+                                        mp = mf
+                                        if mf == 4i32 && mt == 5u8 {
+                                            let (cod, np) = tc_read_zigzag(ft, p)?
+                                            if cod != 0i64 { return Err(df_err(.UnsupportedFeature, "compressed parquet requires uncompressed adapter")) }
+                                            p = np
+                                        } else if mf == 9i32 && mt == 6u8 {
+                                            let (ov, np) = tc_read_zigzag(ft, p)?
+                                            data_off = ov.to_usize()
+                                            p = np
+                                        } else {
+                                            p = tc_skip_value(ft, p, mt)?
+                                        }
+                                    }
+                                } else {
+                                    p = tc_skip_value(ft, p, ct)?
+                                }
+                            }
+                            if rgi == 0usize { chunk_offs.push(data_off) }
+                            ci += 1usize
+                        }
+                    } else {
+                        p = tc_skip_value(ft, p, rt)?
+                    }
+                }
+                rgi += 1usize
+            }
+        } else {
+            p = tc_skip_value(ft, p, fty)?
+        }
+    }
+
+    let mut c = 0usize
+    while c < cols.len() && c < chunk_offs.len() {
+        let mut dp = chunk_offs[c]
+        let mut php = 0i32
+        let mut pg_rows = 0usize
+        let mut pg_comp = 0usize
+        loop {
+            let (pf, pt, pn) = tc_read_hdr(data, dp, php)?
+            dp = pn
+            if pt == 0u8 { break }
+            php = pf
+            if pf == 3i32 && pt == 5u8 { let (v, np) = tc_read_zigzag(data, dp)?; pg_comp = v.to_usize(); dp = np }
+            else if pf == 5i32 && pt == 12u8 {
+                let mut dhp = 0i32
+                loop {
+                    let (df, dt, dn) = tc_read_hdr(data, dp, dhp)?
+                    dp = dn
+                    if dt == 0u8 { break }
+                    dhp = df
+                    if df == 1i32 && dt == 5u8 { let (v, np) = tc_read_zigzag(data, dp)?; pg_rows = v.to_usize(); dp = np }
+                    else { dp = tc_skip_value(data, dp, dt)? }
+                }
+            } else {
+                dp = tc_skip_value(data, dp, pt)?
+            }
+        }
+        if dp + pg_comp > data.len() { return Err(df_err(.InvalidData, "truncated parquet page")) }
+        let def_len = read_u32_le(data, dp)?.to_usize()
+        let def_slice = data[(dp + 4usize)..(dp + 4usize + def_len)]
+        let valid_bits = decode_rle_hybrid_bits(def_slice, pg_rows)?
+        let mut vp = dp + 4usize + def_len
+        let mut bpos = 0usize
+        let mut r = 0usize
+        while r < pg_rows {
+            if !bit_is_set(valid_bits.as_slice(), r) {
+                cols[c].push_null()
+            } else {
+                match cols[c].ty {
+                    .Int64 | .TimestampMs => { cols[c].push_i64(read_i64_le(data, vp)?); vp += 8usize }
+                    .Float64 => { cols[c].push_f64(read_f64_le(data, vp)?); vp += 8usize }
+                    .Bool => {
+                        let byte = data[vp + (bpos >> 3u32)]
+                        cols[c].push_bool(((byte >> (bpos & 7usize).to_u32()) & 1u8) != 0u8)
+                        bpos += 1usize
+                    }
+                    .Utf8 => {
+                        let sl = read_u32_le(data, vp)?.to_usize()
+                        vp += 4usize
+                        if vp + sl > data.len() { return Err(df_err(.InvalidData, "truncated parquet string")) }
+                        let mut s = String.new()
+                        let mut k = 0usize
+                        while k < sl { let _ = s.push_scalar(data[vp + k].to_u32()); k += 1usize }
+                        vp += sl
+                        cols[c].push_str(s.as_str())
+                    }
+                }
+            }
+            r += 1usize
+        }
+        c += 1usize
+    }
+    DataFrame.from_columns(cols)
+}
+
+// ---------- Bounded-memory chunked streaming group aggregator ----------
+
+pub struct StreamGroup {
+    pub key: String,
+    pub key_is_null: bool,
+    pub row_count: i64,
+    pub non_null_count: i64,
+    pub sum: i64,
+    pub wf: Welford,
+}
+
+pub struct StreamGroupResult {
+    pub groups: Vec<StreamGroup>,
+    pub total_rows: usize,
+    pub chunks_processed: usize,
+    pub peak_chunk_bytes: usize,
+}
+
+fn stream_update_group(mut groups: Vec<StreamGroup>, key_is_null: bool, key: str, val_is_null: bool, val: i64) {
+    let mut gi = groups.len()
+    let mut k = 0usize
+    while k < groups.len() {
+        if groups[k].key_is_null == key_is_null && (key_is_null || groups[k].key.as_str() == key) {
+            gi = k
+            break
+        }
+        k += 1usize
+    }
+    if gi == groups.len() {
+        groups.push(StreamGroup {
+            key: String.from(key),
+            key_is_null: key_is_null,
+            row_count: 0i64,
+            non_null_count: 0i64,
+            sum: 0i64,
+            wf: Welford.new(),
+        })
+    }
+    groups[gi].row_count += 1i64
+    if !val_is_null {
+        groups[gi].non_null_count += 1i64
+        groups[gi].sum += val
+        groups[gi].wf.push(val.to_f64())
+    }
+}
+
+/// Streams RFC 4180 CSV bytes in bounded chunks (`chunk_rows`), never materializing the
+/// full table in memory. Rejects with `MemoryLimit` if a single chunk exceeds `max_chunk_bytes`.
+pub fn stream_csv_group_sum(
+    data: [u8],
+    key_col: str,
+    val_col: str,
+    chunk_rows: usize,
+    max_chunk_bytes: usize,
+) -> Result<StreamGroupResult, DfError> {
+    let batch = if chunk_rows == 0usize { 64usize } else { chunk_rows }
+    let mut groups: Vec<StreamGroup> = Vec.new()
+    let mut pos = 0usize
+    let mut first = true
+    let mut key_idx = 0usize
+    let mut val_idx = 0usize
+    let mut ncols = 0usize
+    let mut total_rows = 0usize
+    let mut chunks = 0usize
+    let mut peak = 0usize
+    let mut cur_rows = 0usize
+    let mut cur_bytes = 0usize
+    while pos < data.len() {
+        let mut end = pos
+        while end < data.len() && data[end] != 10u8 { end += 1usize }
+        let mut lend = end
+        if lend > pos && data[lend - 1usize] == 13u8 { lend -= 1usize }
+        let line = data[pos..lend]
+        pos = if end < data.len() { end + 1usize } else { end }
+        if line.len() == 0usize { continue }
+        let fields = split_csv_fields(line)
+        if first {
+            first = false
+            ncols = fields.len()
+            let mut fk = false
+            let mut fv = false
+            let mut i = 0usize
+            while i < ncols {
+                if fields[i].1.as_str() == key_col { key_idx = i; fk = true }
+                if fields[i].1.as_str() == val_col { val_idx = i; fv = true }
+                i += 1usize
+            }
+            if !fk || !fv { return Err(df_err(.ColumnNotFound, "streaming csv column missing")) }
+            continue
+        }
+        if fields.len() != ncols { return Err(df_err(.InvalidData, "streaming csv row width mismatch")) }
+        cur_bytes += line.len()
+        if max_chunk_bytes > 0usize && cur_bytes > max_chunk_bytes {
+            return Err(df_err(.MemoryLimit, "streaming chunk exceeded memory limit"))
+        }
+        let k_null = !fields[key_idx].0 && (fields[key_idx].1.len() == 0usize || fields[key_idx].1.as_str() == "NULL")
+        let v_null = !fields[val_idx].0 && (fields[val_idx].1.len() == 0usize || fields[val_idx].1.as_str() == "NULL")
+        let v = if v_null { 0i64 } else { parse_i64_strict(fields[val_idx].1.as_str())? }
+        stream_update_group(mut groups, k_null, fields[key_idx].1.as_str(), v_null, v)
+        total_rows += 1usize
+        cur_rows += 1usize
+        if cur_rows >= batch {
+            chunks += 1usize
+            if cur_bytes > peak { peak = cur_bytes }
+            cur_rows = 0usize
+            cur_bytes = 0usize
+        }
+    }
+    if cur_rows > 0usize {
+        chunks += 1usize
+        if cur_bytes > peak { peak = cur_bytes }
+    }
+    Ok(StreamGroupResult { groups: groups, total_rows: total_rows, chunks_processed: chunks, peak_chunk_bytes: peak })
+}
+
+/// Streams NDJSON bytes in bounded chunks (`chunk_rows`) aggregating `sum`/`count`/`Welford` per key.
+pub fn stream_ndjson_group_sum(
+    data: [u8],
+    key_col: str,
+    val_col: str,
+    chunk_rows: usize,
+    max_chunk_bytes: usize,
+) -> Result<StreamGroupResult, DfError> {
+    let batch = if chunk_rows == 0usize { 64usize } else { chunk_rows }
+    let mut groups: Vec<StreamGroup> = Vec.new()
+    let mut pos = 0usize
+    let mut total_rows = 0usize
+    let mut chunks = 0usize
+    let mut peak = 0usize
+    let mut cur_rows = 0usize
+    let mut cur_bytes = 0usize
+    let names: [str] = [key_col, val_col]
+    let types: [ColType] = [.Utf8, .Int64]
+    while pos < data.len() {
+        let mut end = pos
+        while end < data.len() && data[end] != 10u8 { end += 1usize }
+        let line = data[pos..end]
+        pos = if end < data.len() { end + 1usize } else { end }
+        let s0 = skip_jws(line, 0usize)
+        if s0 >= line.len() { continue }
+        cur_bytes += line.len()
+        if max_chunk_bytes > 0usize && cur_bytes > max_chunk_bytes {
+            return Err(df_err(.MemoryLimit, "ndjson chunk exceeded memory limit"))
+        }
+        let mut cols: Vec<Column> = Vec.with_capacity(2usize)
+        cols.push(Column.new_empty(names[0usize], types[0usize]))
+        cols.push(Column.new_empty(names[1usize], types[1usize]))
+        parse_ndjson_row(line[s0..line.len()], mut cols.as_mut_slice())?
+        let k_null = !cols[0usize].is_valid(0usize)
+        let v_null = !cols[1usize].is_valid(0usize)
+        let v = if v_null { 0i64 } else { cols[1usize].i64_vals[0usize] }
+        stream_update_group(mut groups, k_null, cols[0usize].str_vals[0usize].as_str(), v_null, v)
+        total_rows += 1usize
+        cur_rows += 1usize
+        if cur_rows >= batch {
+            chunks += 1usize
+            if cur_bytes > peak { peak = cur_bytes }
+            cur_rows = 0usize
+            cur_bytes = 0usize
+        }
+    }
+    if cur_rows > 0usize {
+        chunks += 1usize
+        if cur_bytes > peak { peak = cur_bytes }
+    }
+    Ok(StreamGroupResult { groups: groups, total_rows: total_rows, chunks_processed: chunks, peak_chunk_bytes: peak })
+}

@@ -1,0 +1,743 @@
+//! Relational & analytical execution engine: SQL 3-valued NULL filtering,
+//! stable Inner/Left joins preserving duplicate-key order, GroupBy with Welford
+//! streaming aggregates, sorting, limits, and partitioned/ordered window functions.
+
+use ring_stats.{Welford}
+use super.frame.{
+    ColType, DfError, Column, DataFrame, df_err, col_type_eq,
+}
+
+@copy
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    IsNull,
+    IsNotNull,
+}
+
+pub struct FilterPred {
+    pub col: String,
+    pub op: CmpOp,
+    pub i64_val: i64,
+    pub f64_val: f64,
+    pub bool_val: bool,
+    pub str_val: String,
+}
+
+impl FilterPred {
+    pub fn i64_cmp(col: str, op: CmpOp, v: i64) -> FilterPred {
+        FilterPred { col: String.from(col), op: op, i64_val: v, f64_val: 0.0f64, bool_val: false, str_val: String.new() }
+    }
+
+    pub fn f64_cmp(col: str, op: CmpOp, v: f64) -> FilterPred {
+        FilterPred { col: String.from(col), op: op, i64_val: 0i64, f64_val: v, bool_val: false, str_val: String.new() }
+    }
+
+    pub fn str_cmp(col: str, op: CmpOp, v: str) -> FilterPred {
+        FilterPred { col: String.from(col), op: op, i64_val: 0i64, f64_val: 0.0f64, bool_val: false, str_val: String.from(v) }
+    }
+
+    pub fn bool_cmp(col: str, op: CmpOp, v: bool) -> FilterPred {
+        FilterPred { col: String.from(col), op: op, i64_val: 0i64, f64_val: 0.0f64, bool_val: v, str_val: String.new() }
+    }
+
+    pub fn null_check(col: str, is_not_null: bool) -> FilterPred {
+        FilterPred {
+            col: String.from(col),
+            op: if is_not_null { .IsNotNull } else { .IsNull },
+            i64_val: 0i64,
+            f64_val: 0.0f64,
+            bool_val: false,
+            str_val: String.new(),
+        }
+    }
+}
+
+fn eval_cmp_i64(a: i64, op: CmpOp, b: i64) -> bool {
+    match op {
+        .Eq => a == b,
+        .Ne => a != b,
+        .Lt => a < b,
+        .Le => a <= b,
+        .Gt => a > b,
+        .Ge => a >= b,
+        _ => false,
+    }
+}
+
+fn eval_cmp_f64(a: f64, op: CmpOp, b: f64) -> bool {
+    match op {
+        .Eq => a == b,
+        .Ne => a != b,
+        .Lt => a < b,
+        .Le => a <= b,
+        .Gt => a > b,
+        .Ge => a >= b,
+        _ => false,
+    }
+}
+
+fn cmp_str_order(a: str, b: str) -> i32 {
+    let ab = a.as_bytes()
+    let bb = b.as_bytes()
+    let lim = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let mut i = 0usize
+    while i < lim {
+        if ab[i] < bb[i] { return -1i32 }
+        if ab[i] > bb[i] { return 1i32 }
+        i += 1usize
+    }
+    if ab.len() < bb.len() { -1i32 }
+    else if ab.len() > bb.len() { 1i32 }
+    else { 0i32 }
+}
+
+pub fn eval_pred_row(col: Column, row: usize, pred: FilterPred) -> bool {
+    let valid = col.is_valid(row)
+    match pred.op {
+        .IsNull => { return !valid }
+        .IsNotNull => { return valid }
+        _ => {}
+    }
+    // SQL 3-valued logic: any comparison with NULL evaluates to UNKNOWN (excluded by WHERE).
+    if !valid {
+        return false
+    }
+    match col.ty {
+        .Int64 | .TimestampMs => eval_cmp_i64(col.i64_vals[row], pred.op, pred.i64_val),
+        .Float64 => eval_cmp_f64(col.f64_vals[row], pred.op, pred.f64_val),
+        .Bool => {
+            let av = col.bool_vals[row] != 0u8
+            match pred.op {
+                .Eq => av == pred.bool_val,
+                .Ne => av != pred.bool_val,
+                _ => false,
+            }
+        }
+        .Utf8 => {
+            let c = cmp_str_order(col.str_vals[row].as_str(), pred.str_val.as_str())
+            match pred.op {
+                .Eq => c == 0i32,
+                .Ne => c != 0i32,
+                .Lt => c < 0i32,
+                .Le => c <= 0i32,
+                .Gt => c > 0i32,
+                .Ge => c >= 0i32,
+                _ => false,
+            }
+        }
+    }
+}
+
+pub fn filter_frame(df: DataFrame, preds: [FilterPred]) -> Result<DataFrame, DfError> {
+    let mut idxs: Vec<usize> = Vec.with_capacity(preds.len())
+    let mut p = 0usize
+    while p < preds.len() {
+        idxs.push(df.col_index(preds[p].col.as_str())?)
+        p += 1usize
+    }
+    let mut keep: Vec<usize> = Vec.new()
+    let mut r = 0usize
+    while r < df.rows {
+        let mut ok = true
+        p = 0usize
+        while p < preds.len() {
+            if !eval_pred_row(df.cols[idxs[p]], r, preds[p]) {
+                ok = false
+                break
+            }
+            p += 1usize
+        }
+        if ok {
+            keep.push(r)
+        }
+        r += 1usize
+    }
+    Ok(df.take_rows(keep.as_slice()))
+}
+
+fn col_cell_eq(a: Column, ar: usize, b: Column, br: usize) -> bool {
+    let av = a.is_valid(ar)
+    let bv = b.is_valid(br)
+    if !av || !bv {
+        return false
+    }
+    match a.ty {
+        .Int64 | .TimestampMs => a.i64_vals[ar] == b.i64_vals[br],
+        .Float64 => a.f64_vals[ar] == b.f64_vals[br],
+        .Bool => a.bool_vals[ar] == b.bool_vals[br],
+        .Utf8 => a.str_vals[ar].as_str() == b.str_vals[br].as_str(),
+    }
+}
+
+fn col_cell_eq_group(a: Column, ar: usize, b: Column, br: usize) -> bool {
+    let av = a.is_valid(ar)
+    let bv = b.is_valid(br)
+    if !av && !bv {
+        return true
+    }
+    if !av || !bv {
+        return false
+    }
+    col_cell_eq(a, ar, b, br)
+}
+
+fn col_cell_cmp_nulls_last(col: Column, r1: usize, r2: usize) -> i32 {
+    let v1 = col.is_valid(r1)
+    let v2 = col.is_valid(r2)
+    if !v1 && !v2 { return 0i32 }
+    if !v1 { return 1i32 }
+    if !v2 { return -1i32 }
+    match col.ty {
+        .Int64 | .TimestampMs => {
+            if col.i64_vals[r1] < col.i64_vals[r2] { -1i32 }
+            else if col.i64_vals[r1] > col.i64_vals[r2] { 1i32 }
+            else { 0i32 }
+        }
+        .Float64 => {
+            if col.f64_vals[r1] < col.f64_vals[r2] { -1i32 }
+            else if col.f64_vals[r1] > col.f64_vals[r2] { 1i32 }
+            else { 0i32 }
+        }
+        .Bool => {
+            if col.bool_vals[r1] < col.bool_vals[r2] { -1i32 }
+            else if col.bool_vals[r1] > col.bool_vals[r2] { 1i32 }
+            else { 0i32 }
+        }
+        .Utf8 => cmp_str_order(col.str_vals[r1].as_str(), col.str_vals[r2].as_str()),
+    }
+}
+
+/// Stable merge-sort of row indices (preserves original order on ties; NULLs sort last for ASC, first for DESC).
+pub fn sort_indices_by(col: Column, desc: bool, rows: usize) -> Vec<usize> {
+    let mut idxs: Vec<usize> = Vec.with_capacity(rows)
+    let mut i = 0usize
+    while i < rows {
+        idxs.push(i)
+        i += 1usize
+    }
+    let mut tmp: Vec<usize> = Vec.with_capacity(rows)
+    i = 0usize
+    while i < rows {
+        tmp.push(0usize)
+        i += 1usize
+    }
+    let mut width = 1usize
+    while width < rows {
+        let mut lo = 0usize
+        while lo < rows {
+            let mid = if lo + width < rows { lo + width } else { rows }
+            let hi = if lo + width * 2usize < rows { lo + width * 2usize } else { rows }
+            let mut a = lo
+            let mut b = mid
+            let mut dst = lo
+            while a < mid && b < hi {
+                let va = col.is_valid(idxs[a])
+                let vb = col.is_valid(idxs[b])
+                let take_left = if !va && !vb {
+                    true
+                } else if !va {
+                    false
+                } else if !vb {
+                    true
+                } else {
+                    let c = col_cell_cmp_nulls_last(col, idxs[a], idxs[b])
+                    if desc { c >= 0i32 } else { c <= 0i32 }
+                }
+                if take_left {
+                    tmp[dst] = idxs[a]
+                    a += 1usize
+                } else {
+                    tmp[dst] = idxs[b]
+                    b += 1usize
+                }
+                dst += 1usize
+            }
+            while a < mid { tmp[dst] = idxs[a]; a += 1usize; dst += 1usize }
+            while b < hi { tmp[dst] = idxs[b]; b += 1usize; dst += 1usize }
+            lo = hi
+        }
+        let mut k = 0usize
+        while k < rows {
+            idxs[k] = tmp[k]
+            k += 1usize
+        }
+        width = width * 2usize
+    }
+    idxs
+}
+
+pub fn sort_frame_by_col(df: DataFrame, col_name: str, desc: bool) -> Result<DataFrame, DfError> {
+    let ci = df.col_index(col_name)?
+    let idxs = sort_indices_by(df.cols[ci], desc, df.rows)
+    Ok(df.take_rows(idxs.as_slice()))
+}
+
+pub fn limit_frame(df: DataFrame, n: usize) -> DataFrame {
+    df.slice(0usize, n)
+}
+
+@copy
+pub enum JoinKind {
+    Inner,
+    Left,
+}
+
+/// Stable equi-join preserving exact `(left_row, right_row)` ordering on duplicate keys.
+/// Follows SQL semantics: NULL keys never match NULL keys (emitted once with NULL right cols on LEFT JOIN).
+pub fn stable_join(
+    left: DataFrame,
+    right: DataFrame,
+    left_key: str,
+    right_key: str,
+    kind: JoinKind,
+    right_prefix: str,
+) -> Result<DataFrame, DfError> {
+    let lk = left.col_index(left_key)?
+    let rk = right.col_index(right_key)?
+    if !col_type_eq(left.cols[lk].ty, right.cols[rk].ty) {
+        return Err(df_err(.TypeMismatch, "join key types do not match"))
+    }
+    let mut out_cols: Vec<Column> = Vec.with_capacity(left.cols.len() + right.cols.len())
+    let mut c = 0usize
+    while c < left.cols.len() {
+        out_cols.push(Column.new_empty(left.cols[c].name.as_str(), left.cols[c].ty))
+        c += 1usize
+    }
+    c = 0usize
+    while c < right.cols.len() {
+        let mut rname = String.from(right_prefix)
+        rname.push_str(right.cols[c].name.as_str())
+        out_cols.push(Column.new_empty(rname.as_str(), right.cols[c].ty))
+        c += 1usize
+    }
+    let lcount = left.cols.len()
+    let mut lr = 0usize
+    while lr < left.rows {
+        let mut matched = false
+        let mut rr = 0usize
+        while rr < right.rows {
+            if col_cell_eq(left.cols[lk], lr, right.cols[rk], rr) {
+                matched = true
+                let mut lc = 0usize
+                while lc < lcount {
+                    out_cols[lc].copy_row_from(left.cols[lc], lr)
+                    lc += 1usize
+                }
+                let mut rc = 0usize
+                while rc < right.cols.len() {
+                    out_cols[lcount + rc].copy_row_from(right.cols[rc], rr)
+                    rc += 1usize
+                }
+            }
+            rr += 1usize
+        }
+        if !matched {
+            if let .Left = kind {
+                let mut lc = 0usize
+                while lc < lcount {
+                    out_cols[lc].copy_row_from(left.cols[lc], lr)
+                    lc += 1usize
+                }
+                let mut rc = 0usize
+                while rc < right.cols.len() {
+                    out_cols[lcount + rc].push_null()
+                    rc += 1usize
+                }
+            }
+        }
+        lr += 1usize
+    }
+    DataFrame.from_columns(out_cols)
+}
+
+@copy
+pub enum AggKind {
+    CountRows,
+    CountNonNull,
+    Sum,
+    Mean,
+    Min,
+    Max,
+    Stddev,
+}
+
+pub struct AggSpec {
+    pub col: String,
+    pub kind: AggKind,
+    pub alias: String,
+}
+
+fn agg_output_type(k: AggKind, input_ty: ColType) -> ColType {
+    match k {
+        .CountRows | .CountNonNull => .Int64,
+        .Mean | .Stddev => .Float64,
+        .Sum => match input_ty { .Float64 => .Float64, _ => .Int64 },
+        .Min | .Max => input_ty,
+    }
+}
+
+fn cell_to_f64(col: Column, row: usize) -> f64 {
+    match col.ty {
+        .Int64 | .TimestampMs => col.i64_vals[row].to_f64(),
+        .Float64 => col.f64_vals[row],
+        .Bool => if col.bool_vals[row] != 0u8 { 1.0f64 } else { 0.0f64 },
+        .Utf8 => 0.0f64,
+    }
+}
+
+/// Groups rows by `group_cols` preserving first-seen group order (SQL NULLs group together).
+/// Computes streaming Welford stats (`mean`, `stddev`, `min`, `max`, `sum`, `count`).
+pub fn group_by_agg(df: DataFrame, group_cols: [str], aggs: [AggSpec]) -> Result<DataFrame, DfError> {
+    let mut g_idxs: Vec<usize> = Vec.with_capacity(group_cols.len())
+    let mut g = 0usize
+    while g < group_cols.len() {
+        g_idxs.push(df.col_index(group_cols[g])?)
+        g += 1usize
+    }
+    let mut a_idxs: Vec<usize> = Vec.with_capacity(aggs.len())
+    let mut a = 0usize
+    while a < aggs.len() {
+        match aggs[a].kind {
+            .CountRows => { a_idxs.push(0usize) }
+            _ => { a_idxs.push(df.col_index(aggs[a].col.as_str())?) }
+        }
+        a += 1usize
+    }
+    // Collect distinct group representative row indices (first-seen order).
+    let mut group_reps: Vec<usize> = Vec.new()
+    let mut row_group: Vec<usize> = Vec.with_capacity(df.rows)
+    if group_cols.len() == 0usize {
+        if df.rows > 0usize || aggs.len() > 0usize {
+            group_reps.push(0usize)
+        }
+        let mut r = 0usize
+        while r < df.rows {
+            row_group.push(0usize)
+            r += 1usize
+        }
+    } else {
+        let mut r = 0usize
+        while r < df.rows {
+            let mut found = group_reps.len()
+            let mut gi = 0usize
+            while gi < group_reps.len() {
+                let rep = group_reps[gi]
+                let mut eq = true
+                let mut gc = 0usize
+                while gc < g_idxs.len() {
+                    if !col_cell_eq_group(df.cols[g_idxs[gc]], r, df.cols[g_idxs[gc]], rep) {
+                        eq = false
+                        break
+                    }
+                    gc += 1usize
+                }
+                if eq {
+                    found = gi
+                    break
+                }
+                gi += 1usize
+            }
+            if found == group_reps.len() {
+                group_reps.push(r)
+            }
+            row_group.push(found)
+            r += 1usize
+        }
+    }
+    let ng = group_reps.len()
+    let mut out_cols: Vec<Column> = Vec.with_capacity(group_cols.len() + aggs.len())
+    g = 0usize
+    while g < g_idxs.len() {
+        let mut col = Column.new_empty(df.cols[g_idxs[g]].name.as_str(), df.cols[g_idxs[g]].ty)
+        let mut gi = 0usize
+        while gi < ng {
+            col.copy_row_from(df.cols[g_idxs[g]], group_reps[gi])
+            gi += 1usize
+        }
+        out_cols.push(col)
+        g += 1usize
+    }
+    a = 0usize
+    while a < aggs.len() {
+        let spec_kind = aggs[a].kind
+        let in_ty: ColType = match spec_kind {
+            .CountRows => .Int64,
+            _ => df.cols[a_idxs[a]].ty,
+        }
+        let out_ty = agg_output_type(spec_kind, in_ty)
+        let mut ocol = Column.new_empty(aggs[a].alias.as_str(), out_ty)
+        let mut gi = 0usize
+        while gi < ng {
+            let mut row_cnt = 0i64
+            let mut nn_cnt = 0i64
+            let mut isum = 0i64
+            let mut fsum = 0.0f64
+            let mut wf = Welford.new()
+            let mut has_minmax = false
+            let mut min_row = 0usize
+            let mut max_row = 0usize
+            let mut r = 0usize
+            while r < df.rows {
+                if row_group[r] == gi {
+                    row_cnt += 1i64
+                    if let .CountRows = spec_kind {
+                        // counted above
+                    } else if df.cols[a_idxs[a]].is_valid(r) {
+                        nn_cnt += 1i64
+                        match spec_kind {
+                            .Sum => {
+                                match in_ty {
+                                    .Float64 => { fsum += df.cols[a_idxs[a]].f64_vals[r] }
+                                    _ => { isum += df.cols[a_idxs[a]].i64_vals[r] }
+                                }
+                            }
+                            .Mean | .Stddev => {
+                                wf.push(cell_to_f64(df.cols[a_idxs[a]], r))
+                            }
+                            .Min => {
+                                if !has_minmax || col_cell_cmp_nulls_last(df.cols[a_idxs[a]], r, min_row) < 0i32 {
+                                    min_row = r
+                                    has_minmax = true
+                                }
+                            }
+                            .Max => {
+                                if !has_minmax || col_cell_cmp_nulls_last(df.cols[a_idxs[a]], r, max_row) > 0i32 {
+                                    max_row = r
+                                    has_minmax = true
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                r += 1usize
+            }
+            match spec_kind {
+                .CountRows => { ocol.push_i64(row_cnt) }
+                .CountNonNull => { ocol.push_i64(nn_cnt) }
+                .Sum => {
+                    if nn_cnt == 0i64 {
+                        ocol.push_null()
+                    } else {
+                        match out_ty {
+                            .Float64 => { ocol.push_f64(fsum) }
+                            _ => { ocol.push_i64(isum) }
+                        }
+                    }
+                }
+                .Mean => {
+                    if wf.count == 0u64 { ocol.push_null() } else { ocol.push_f64(wf.mean) }
+                }
+                .Stddev => {
+                    if wf.count < 2u64 { ocol.push_null() } else { ocol.push_f64(sqrt(wf.variance())) }
+                }
+                .Min => {
+                    if !has_minmax { ocol.push_null() } else { ocol.copy_row_from(df.cols[a_idxs[a]], min_row) }
+                }
+                .Max => {
+                    if !has_minmax { ocol.push_null() } else { ocol.copy_row_from(df.cols[a_idxs[a]], max_row) }
+                }
+            }
+            gi += 1usize
+        }
+        out_cols.push(ocol)
+        a += 1usize
+    }
+    DataFrame.from_columns(out_cols)
+}
+
+@copy
+pub enum WindowKind {
+    RowNumber,
+    Rank,
+    DenseRank,
+    Lag,
+    Lead,
+    RunningSum,
+    MovingAvg,
+}
+
+pub struct WindowSpec {
+    pub partition_col: String,
+    pub order_col: String,
+    pub value_col: String,
+    pub kind: WindowKind,
+    pub param: usize,
+    pub desc: bool,
+    pub alias: String,
+}
+
+/// Evaluates a partitioned, ordered window function and appends the result column.
+pub fn apply_window(mut df: DataFrame, spec: WindowSpec) -> Result<(), DfError> {
+    let has_part = spec.partition_col.len() > 0usize
+    let part_ci = if has_part { df.col_index(spec.partition_col.as_str())? } else { 0usize }
+    let ord_ci = df.col_index(spec.order_col.as_str())?
+    let need_val = match spec.kind {
+        .RowNumber | .Rank | .DenseRank => false,
+        _ => true,
+    }
+    let val_ci = if need_val { df.col_index(spec.value_col.as_str())? } else { 0usize }
+    let out_ty: ColType = match spec.kind {
+        .RowNumber | .Rank | .DenseRank => .Int64,
+        .MovingAvg => .Float64,
+        .Lag | .Lead | .RunningSum => if need_val { df.cols[val_ci].ty } else { .Int64 },
+    }
+    let mut out_col = Column.new_empty(spec.alias.as_str(), out_ty)
+    let mut r = 0usize
+    while r < df.rows {
+        out_col.push_null()
+        r += 1usize
+    }
+    let sorted = sort_indices_by(df.cols[ord_ci], spec.desc, df.rows)
+    // Group sorted indices by partition (preserving order within each partition).
+    let mut part_reps: Vec<usize> = Vec.new()
+    let mut buckets: Vec<Vec<usize>> = Vec.new()
+    let mut s = 0usize
+    while s < sorted.len() {
+        let row = sorted[s]
+        let mut bi = part_reps.len()
+        if !has_part {
+            bi = 0usize
+            if part_reps.len() == 0usize {
+                part_reps.push(row)
+                buckets.push(Vec.new())
+            }
+        } else {
+            let mut k = 0usize
+            while k < part_reps.len() {
+                if col_cell_eq_group(df.cols[part_ci], row, df.cols[part_ci], part_reps[k]) {
+                    bi = k
+                    break
+                }
+                k += 1usize
+            }
+            if bi == part_reps.len() {
+                part_reps.push(row)
+                buckets.push(Vec.new())
+            }
+        }
+        buckets[bi].push(row)
+        s += 1usize
+    }
+    let mut b = 0usize
+    while b < buckets.len() {
+        let n = buckets[b].len()
+        let mut running_i = 0i64
+        let mut running_f = 0.0f64
+        let mut seen_val = false
+        let mut cur_rank = 1i64
+        let mut cur_dense = 0i64
+        let mut i = 0usize
+        while i < n {
+            let row = buckets[b][i]
+            let same_as_prev = if i > 0usize {
+                col_cell_eq_group(df.cols[ord_ci], row, df.cols[ord_ci], buckets[b][i - 1usize])
+            } else {
+                false
+            }
+            if i == 0usize {
+                cur_rank = 1i64
+                cur_dense = 1i64
+            } else if !same_as_prev {
+                cur_rank = (i + 1usize).to_i64()
+                cur_dense += 1i64
+            }
+            match spec.kind {
+                .RowNumber => {
+                    bit_set_col(mut out_col, row, true)
+                    out_col.i64_vals[row] = (i + 1usize).to_i64()
+                }
+                .Rank => {
+                    bit_set_col(mut out_col, row, true)
+                    out_col.i64_vals[row] = cur_rank
+                }
+                .DenseRank => {
+                    bit_set_col(mut out_col, row, true)
+                    out_col.i64_vals[row] = cur_dense
+                }
+                .Lag => {
+                    let off = if spec.param == 0usize { 1usize } else { spec.param }
+                    if i >= off {
+                        let src_r = buckets[b][i - off]
+                        copy_into_slot(mut out_col, row, df.cols[val_ci], src_r)
+                    }
+                }
+                .Lead => {
+                    let off = if spec.param == 0usize { 1usize } else { spec.param }
+                    if i + off < n {
+                        let src_r = buckets[b][i + off]
+                        copy_into_slot(mut out_col, row, df.cols[val_ci], src_r)
+                    }
+                }
+                .RunningSum => {
+                    if df.cols[val_ci].is_valid(row) {
+                        seen_val = true
+                        match out_ty {
+                            .Float64 => { running_f += df.cols[val_ci].f64_vals[row] }
+                            _ => { running_i += df.cols[val_ci].i64_vals[row] }
+                        }
+                    }
+                    if seen_val {
+                        bit_set_col(mut out_col, row, true)
+                        match out_ty {
+                            .Float64 => { out_col.f64_vals[row] = running_f }
+                            _ => { out_col.i64_vals[row] = running_i }
+                        }
+                    }
+                }
+                .MovingAvg => {
+                    let win = if spec.param == 0usize { 3usize } else { spec.param }
+                    let lo = if i + 1usize > win { i + 1usize - win } else { 0usize }
+                    let mut sum = 0.0f64
+                    let mut cnt = 0usize
+                    let mut j = lo
+                    while j <= i {
+                        let sr = buckets[b][j]
+                        if df.cols[val_ci].is_valid(sr) {
+                            sum += cell_to_f64(df.cols[val_ci], sr)
+                            cnt += 1usize
+                        }
+                        j += 1usize
+                    }
+                    if cnt > 0usize {
+                        bit_set_col(mut out_col, row, true)
+                        out_col.f64_vals[row] = sum / cnt.to_f64()
+                    }
+                }
+            }
+            i += 1usize
+        }
+        b += 1usize
+    }
+    df.add_column(take out_col)?
+    Ok(())
+}
+
+fn bit_set_col(mut col: Column, row: usize, valid: bool) {
+    let byte_i = row >> 3u32
+    let mask = 1u8 << (row & 7usize).to_u32()
+    if valid {
+        col.validity[byte_i] = col.validity[byte_i] | mask
+    } else {
+        col.validity[byte_i] = col.validity[byte_i] & (mask ^ 0xffu8)
+    }
+}
+
+fn copy_into_slot(mut dst: Column, dst_r: usize, src: Column, src_r: usize) {
+    if !src.is_valid(src_r) {
+        bit_set_col(mut dst, dst_r, false)
+        return
+    }
+    bit_set_col(mut dst, dst_r, true)
+    match src.ty {
+        .Int64 | .TimestampMs => { dst.i64_vals[dst_r] = src.i64_vals[src_r] }
+        .Float64 => { dst.f64_vals[dst_r] = src.f64_vals[src_r] }
+        .Bool => { dst.bool_vals[dst_r] = src.bool_vals[src_r] }
+        .Utf8 => { dst.str_vals[dst_r] = String.from(src.str_vals[src_r].as_str()) }
+    }
+}

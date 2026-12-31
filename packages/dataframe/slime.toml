@@ -1,0 +1,11 @@
+[package]
+name = "dataframe"
+version = "0.1.0"
+edition = "2026"
+
+[lib]
+path = "src/lib.slime"
+
+[dependencies]
+csv_table = { path = "../csv_table", capabilities = [] }
+ring_stats = { path = "../ring_stats", capabilities = [] }

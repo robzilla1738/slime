@@ -1,0 +1,499 @@
+//! Verification CLI for `packages/dataframe` executing all 20 order-history
+//! analytical queries, plan reports, CSV/NDJSON/Arrow IPC/Parquet adapters,
+//! bounded-memory streaming aggregation, SVG charts, and `columns<OrderRow>`.
+
+use dataframe.{
+    ColType, DfError, DataFrame, OrderRow,
+    CmpOp, FilterPred, JoinKind, AggKind, AggSpec, WindowKind, WindowSpec,
+    PlanQuery, execute_plan_query, plan_report_to_json,
+    parse_csv_frame, write_csv_frame,
+    parse_ndjson_frame, write_ndjson_frame,
+    write_arrow_ipc_stream, read_arrow_ipc_stream,
+    write_parquet_uncompressed, read_parquet_uncompressed,
+    StreamGroupResult, stream_csv_group_sum, stream_ndjson_group_sum,
+    filter_frame, stable_join, group_by_agg, apply_window,
+    sort_frame_by_col, limit_frame,
+    order_revenue_sum_cols, order_status_filtered_sum_cols, order_weighted_discount_cols,
+    render_bar_chart_svg, render_line_chart_svg, render_histogram_svg,
+}
+use orders_pkg.{
+    parse_orders_csv, parse_orders_ndjson, parse_customers_csv,
+    revenue_by_region, revenue_bar_svg,
+}
+
+fn write_all(path: str, data: [u8]) -> bool uses { Fs } {
+    match Fs.open(path, 14u32) {
+        Ok(f) => {
+            let mut mf = f
+            let mut off = 0usize
+            let mut ok = true
+            while off < data.len() && ok {
+                match mf.write(data[off..data.len()]) {
+                    Ok(0usize) => { ok = false }
+                    Ok(n) => { off += n }
+                    Err(_) => { ok = false }
+                }
+            }
+            let _ = mf.close()
+            ok
+        }
+        Err(_) => false,
+    }
+}
+
+fn parse_u64(s: str) -> u64 {
+    let b = s.as_bytes()
+    let mut acc = 0u64
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c >= 48u8 && c <= 57u8 { acc = acc * 10u64 + (c - 48u8).to_u64() }
+        i += 1usize
+    }
+    acc
+}
+
+fn path_join(dir: str, name: str) -> String {
+    let mut s = String.from(dir)
+    s.push_str("/")
+    s.push_str(name)
+    s
+}
+
+fn save_df(dir: str, name: str, df: DataFrame) -> bool uses { Fs } {
+    let txt = df.format_tsv()
+    write_all(path_join(dir, name).as_str(), txt.as_bytes())
+}
+
+fn empty_win() -> WindowSpec {
+    WindowSpec {
+        partition_col: String.new(),
+        order_col: String.new(),
+        value_col: String.new(),
+        kind: .RowNumber,
+        param: 0usize,
+        desc: false,
+        alias: String.new(),
+    }
+}
+
+fn empty_plan(src: str) -> PlanQuery {
+    PlanQuery {
+        source_name: String.from(src),
+        filters: Vec.new(),
+        projected_cols: Vec.new(),
+        has_join: false,
+        join_kind: .Inner,
+        left_key: String.new(),
+        right_key: String.new(),
+        right_prefix: String.new(),
+        group_cols: Vec.new(),
+        aggs: Vec.new(),
+        has_window: false,
+        window: empty_win(),
+        sort_col: String.new(),
+        sort_desc: false,
+        has_limit: false,
+        limit: 0usize,
+    }
+}
+
+fn run_q(dir: str, tag: str, take orders: DataFrame, customers: DataFrame, take q: PlanQuery) -> Result<(), DfError> uses { Fs } {
+    let (res, rep) = execute_plan_query(take orders, customers, take q)?
+    let mut tname = String.from(tag); tname.push_str(".tsv")
+    let mut pname = String.from(tag); pname.push_str(".plan.json")
+    let _ = save_df(dir, tname.as_str(), res)
+    let j = plan_report_to_json(rep)
+    let _ = write_all(path_join(dir, pname.as_str()).as_str(), j.as_bytes())
+    Ok(())
+}
+
+fn load_pair(opath: str, cpath: str) -> Result<(DataFrame, DataFrame), DfError> uses { Fs } {
+    let ob = match Fs.read_bytes(opath) { Ok(b) => b, Err(_) => { return Err(DfError { kind: .InvalidData, message: String.from("read orders failed") }) } }
+    let cb = match Fs.read_bytes(cpath) { Ok(b) => b, Err(_) => { return Err(DfError { kind: .InvalidData, message: String.from("read customers failed") }) } }
+    let o = parse_orders_csv(ob.as_slice())?
+    let c = parse_customers_csv(cb.as_slice())?
+    Ok((o, c))
+}
+
+fn run_all_20(opath: str, cpath: str, out_dir: str) -> Result<(), DfError> uses { Fs } {
+    let (o0, c0) = load_pair(opath, cpath)?
+    let empty_df = DataFrame.empty()
+
+    // q01: select + sort + limit
+    {
+        let (oo, _) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.projected_cols.push(String.from("order_id")); q.projected_cols.push(String.from("amount_cents"))
+        q.sort_col = String.from("order_id"); q.has_limit = true; q.limit = 5usize
+        run_q(out_dir, "q01", take oo, DataFrame.empty(), take q)?
+    }
+    // q02: filter paid + projection pushdown (prunes 5 cols)
+    {
+        let (oo, _) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.filters.push(FilterPred.str_cmp("status", .Eq, "paid"))
+        q.projected_cols.push(String.from("order_id")); q.projected_cols.push(String.from("amount_cents"))
+        q.sort_col = String.from("order_id")
+        run_q(out_dir, "q02", take oo, DataFrame.empty(), take q)?
+    }
+    // q03: filter amount_cents NULL
+    {
+        let (oo, _) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.filters.push(FilterPred.null_check("amount_cents", false))
+        q.projected_cols.push(String.from("order_id")); q.sort_col = String.from("order_id")
+        run_q(out_dir, "q03", take oo, DataFrame.empty(), take q)?
+    }
+    // q04: SQL 3-valued logic: region != 'east' must EXCLUDE NULL region rows
+    {
+        let (oo, _) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.filters.push(FilterPred.str_cmp("region", .Ne, "east"))
+        q.projected_cols.push(String.from("order_id")); q.projected_cols.push(String.from("region"))
+        q.sort_col = String.from("order_id")
+        run_q(out_dir, "q04", take oo, DataFrame.empty(), take q)?
+    }
+    // q05: timestamp range filter
+    {
+        let (oo, _) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.filters.push(FilterPred.i64_cmp("ts_ms", .Ge, 1700000200000i64))
+        q.filters.push(FilterPred.i64_cmp("ts_ms", .Le, 1700000600000i64))
+        q.projected_cols.push(String.from("order_id")); q.projected_cols.push(String.from("ts_ms"))
+        q.sort_col = String.from("order_id")
+        run_q(out_dir, "q05", take oo, DataFrame.empty(), take q)?
+    }
+    // q06: global count(*), count(amount_cents), sum(amount_cents)
+    {
+        let (oo, _) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.aggs.push(AggSpec { col: String.from(""), kind: .CountRows, alias: String.from("cnt") })
+        q.aggs.push(AggSpec { col: String.from("amount_cents"), kind: .CountNonNull, alias: String.from("nn") })
+        q.aggs.push(AggSpec { col: String.from("amount_cents"), kind: .Sum, alias: String.from("tot") })
+        run_q(out_dir, "q06", take oo, DataFrame.empty(), take q)?
+    }
+    // q07: group by region (NULL grouped together) count, sum, mean
+    {
+        let (oo, _) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.group_cols.push(String.from("region"))
+        q.aggs.push(AggSpec { col: String.from(""), kind: .CountRows, alias: String.from("cnt") })
+        q.aggs.push(AggSpec { col: String.from("amount_cents"), kind: .Sum, alias: String.from("tot") })
+        q.aggs.push(AggSpec { col: String.from("amount_cents"), kind: .Mean, alias: String.from("avg") })
+        q.sort_col = String.from("region")
+        run_q(out_dir, "q07", take oo, DataFrame.empty(), take q)?
+    }
+    // q08: group by status min, max, stddev (Welford)
+    {
+        let (oo, _) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.group_cols.push(String.from("status"))
+        q.aggs.push(AggSpec { col: String.from("amount_cents"), kind: .Min, alias: String.from("mn") })
+        q.aggs.push(AggSpec { col: String.from("amount_cents"), kind: .Max, alias: String.from("mx") })
+        q.aggs.push(AggSpec { col: String.from("amount_cents"), kind: .Stddev, alias: String.from("sd") })
+        q.sort_col = String.from("status")
+        run_q(out_dir, "q08", take oo, DataFrame.empty(), take q)?
+    }
+    // q09: group by (region, status) sum(qty)
+    {
+        let (oo, _) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.group_cols.push(String.from("region")); q.group_cols.push(String.from("status"))
+        q.aggs.push(AggSpec { col: String.from("qty"), kind: .Sum, alias: String.from("qty_sum") })
+        run_q(out_dir, "q09", take oo, DataFrame.empty(), take q)?
+    }
+    // q10: stable inner join with duplicate keys (NULL customer_id never matches)
+    {
+        let (oo, cc) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.has_join = true; q.join_kind = .Inner
+        q.left_key = String.from("customer_id"); q.right_key = String.from("customer_id")
+        q.right_prefix = String.from("c_")
+        q.projected_cols.push(String.from("order_id")); q.projected_cols.push(String.from("customer_id"))
+        q.projected_cols.push(String.from("c_tier")); q.projected_cols.push(String.from("amount_cents"))
+        run_q(out_dir, "q10", take oo, cc, take q)?
+    }
+    // q11: stable left join preserving unmatched + NULL customer_id rows
+    {
+        let (oo, cc) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.has_join = true; q.join_kind = .Left
+        q.left_key = String.from("customer_id"); q.right_key = String.from("customer_id")
+        q.right_prefix = String.from("c_")
+        q.projected_cols.push(String.from("order_id")); q.projected_cols.push(String.from("customer_id"))
+        q.projected_cols.push(String.from("c_tier"))
+        run_q(out_dir, "q11", take oo, cc, take q)?
+    }
+    // q12: join + group by c_tier sum(amount_cents)
+    {
+        let (oo, cc) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.has_join = true; q.join_kind = .Left
+        q.left_key = String.from("customer_id"); q.right_key = String.from("customer_id")
+        q.right_prefix = String.from("c_")
+        q.group_cols.push(String.from("c_tier"))
+        q.aggs.push(AggSpec { col: String.from("amount_cents"), kind: .Sum, alias: String.from("tot") })
+        q.sort_col = String.from("c_tier")
+        run_q(out_dir, "q12", take oo, cc, take q)?
+    }
+    // q13: window row_number() partition by region order by ts_ms
+    {
+        let (oo, _) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.has_window = true
+        q.window = WindowSpec { partition_col: String.from("region"), order_col: String.from("ts_ms"), value_col: String.new(), kind: .RowNumber, param: 0usize, desc: false, alias: String.from("rn") }
+        q.projected_cols.push(String.from("order_id")); q.projected_cols.push(String.from("region")); q.projected_cols.push(String.from("rn"))
+        q.sort_col = String.from("order_id")
+        run_q(out_dir, "q13", take oo, DataFrame.empty(), take q)?
+    }
+    // q14: window rank() order by amount_cents desc
+    {
+        let (oo, _) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.has_window = true
+        q.window = WindowSpec { partition_col: String.new(), order_col: String.from("amount_cents"), value_col: String.new(), kind: .Rank, param: 0usize, desc: true, alias: String.from("rk") }
+        q.projected_cols.push(String.from("order_id")); q.projected_cols.push(String.from("amount_cents")); q.projected_cols.push(String.from("rk"))
+        q.sort_col = String.from("order_id")
+        run_q(out_dir, "q14", take oo, DataFrame.empty(), take q)?
+    }
+    // q15: window dense_rank() order by amount_cents desc
+    {
+        let (oo, _) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.has_window = true
+        q.window = WindowSpec { partition_col: String.new(), order_col: String.from("amount_cents"), value_col: String.new(), kind: .DenseRank, param: 0usize, desc: true, alias: String.from("drk") }
+        q.projected_cols.push(String.from("order_id")); q.projected_cols.push(String.from("amount_cents")); q.projected_cols.push(String.from("drk"))
+        q.sort_col = String.from("order_id")
+        run_q(out_dir, "q15", take oo, DataFrame.empty(), take q)?
+    }
+    // q16: window lag(amount_cents, 1) partition by region order by ts_ms
+    {
+        let (oo, _) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.has_window = true
+        q.window = WindowSpec { partition_col: String.from("region"), order_col: String.from("ts_ms"), value_col: String.from("amount_cents"), kind: .Lag, param: 1usize, desc: false, alias: String.from("prev_amt") }
+        q.projected_cols.push(String.from("order_id")); q.projected_cols.push(String.from("region")); q.projected_cols.push(String.from("prev_amt"))
+        q.sort_col = String.from("order_id")
+        run_q(out_dir, "q16", take oo, DataFrame.empty(), take q)?
+    }
+    // q17: window lead(amount_cents, 1) partition by region order by ts_ms
+    {
+        let (oo, _) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.has_window = true
+        q.window = WindowSpec { partition_col: String.from("region"), order_col: String.from("ts_ms"), value_col: String.from("amount_cents"), kind: .Lead, param: 1usize, desc: false, alias: String.from("next_amt") }
+        q.projected_cols.push(String.from("order_id")); q.projected_cols.push(String.from("region")); q.projected_cols.push(String.from("next_amt"))
+        q.sort_col = String.from("order_id")
+        run_q(out_dir, "q17", take oo, DataFrame.empty(), take q)?
+    }
+    // q18: window running sum(amount_cents) partition by region order by ts_ms
+    {
+        let (oo, _) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.has_window = true
+        q.window = WindowSpec { partition_col: String.from("region"), order_col: String.from("ts_ms"), value_col: String.from("amount_cents"), kind: .RunningSum, param: 0usize, desc: false, alias: String.from("rsum") }
+        q.projected_cols.push(String.from("order_id")); q.projected_cols.push(String.from("region")); q.projected_cols.push(String.from("rsum"))
+        q.sort_col = String.from("order_id")
+        run_q(out_dir, "q18", take oo, DataFrame.empty(), take q)?
+    }
+    // q19: window moving avg(amount_cents, 3) order by ts_ms
+    {
+        let (oo, _) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.has_window = true
+        q.window = WindowSpec { partition_col: String.new(), order_col: String.from("ts_ms"), value_col: String.from("amount_cents"), kind: .MovingAvg, param: 3usize, desc: false, alias: String.from("mavg3") }
+        q.projected_cols.push(String.from("order_id")); q.projected_cols.push(String.from("mavg3"))
+        q.sort_col = String.from("order_id")
+        run_q(out_dir, "q19", take oo, DataFrame.empty(), take q)?
+    }
+    // q20: full pipeline: filter paid + inner join + group by country + sort desc + limit 3
+    {
+        let (oo, cc) = load_pair(opath, cpath)?
+        let mut q = empty_plan("orders")
+        q.filters.push(FilterPred.str_cmp("status", .Eq, "paid"))
+        q.has_join = true; q.join_kind = .Inner
+        q.left_key = String.from("customer_id"); q.right_key = String.from("customer_id")
+        q.right_prefix = String.from("c_")
+        q.group_cols.push(String.from("c_country"))
+        q.aggs.push(AggSpec { col: String.from("amount_cents"), kind: .Sum, alias: String.from("rev") })
+        q.sort_col = String.from("rev"); q.sort_desc = true
+        q.has_limit = true; q.limit = 3usize
+        run_q(out_dir, "q20", take oo, cc, take q)?
+    }
+
+    // Generate 3 real SVG charts
+    let grouped = revenue_by_region(o0)?
+    let bar = revenue_bar_svg(grouped)
+    let _ = write_all(path_join(out_dir, "chart_bar.svg").as_str(), bar.as_bytes())
+
+    let mut xs: Vec<String> = Vec.new()
+    let mut ys: Vec<f64> = Vec.new()
+    let mut vals: Vec<f64> = Vec.new()
+    let mut r = 0usize
+    while r < c0.rows { r += 1usize }
+    let (o_chart, _) = load_pair(opath, cpath)?
+    let o_sorted = sort_frame_by_col(o_chart, "ts_ms", false)?
+    r = 0usize
+    while r < o_sorted.rows {
+        if o_sorted.cols[4usize].is_valid(r) {
+            let mut lbl = String.from("#")
+            lbl.push_u64_dec(o_sorted.cols[0usize].i64_vals[r].to_u64())
+            xs.push(lbl)
+            let v = o_sorted.cols[4usize].i64_vals[r].to_f64() / 100.0f64
+            ys.push(v)
+            vals.push(v)
+        }
+        r += 1usize
+    }
+    let line = render_line_chart_svg("Order Amounts Over Time (USD)", xs.as_slice(), ys.as_slice(), 640u32, 320u32)
+    let hist = render_histogram_svg("Order Amount Distribution (USD)", vals.as_slice(), 6usize, 640u32, 320u32)
+    let _ = write_all(path_join(out_dir, "chart_line.svg").as_str(), line.as_bytes())
+    let _ = write_all(path_join(out_dir, "chart_hist.svg").as_str(), hist.as_bytes())
+    let _ = empty_df
+    Ok(())
+}
+
+fn print_stream_result(res: StreamGroupResult) uses { Console } {
+    let mut s = String.from("OK rows=")
+    s.push_u64_dec(res.total_rows.to_u64())
+    s.push_str(" chunks=")
+    s.push_u64_dec(res.chunks_processed.to_u64())
+    s.push_str(" peak_bytes=")
+    s.push_u64_dec(res.peak_chunk_bytes.to_u64())
+    println(s.as_str())
+    let mut i = 0usize
+    while i < res.groups.len() {
+        let mut line = String.new()
+        if res.groups[i].key_is_null { line.push_str("NULL") }
+        else { line.push_str(res.groups[i].key.as_str()) }
+        line.push_str("\t")
+        line.push_u64_dec(res.groups[i].row_count.to_u64())
+        line.push_str("\t")
+        line.push_u64_dec(res.groups[i].non_null_count.to_u64())
+        line.push_str("\t")
+        if res.groups[i].sum < 0i64 {
+            line.push_str("-")
+            line.push_u64_dec(0u64.wrapping_sub(res.groups[i].sum.to_u64()))
+        } else {
+            line.push_u64_dec(res.groups[i].sum.to_u64())
+        }
+        println(line.as_str())
+        i += 1usize
+    }
+}
+
+pub fn main() uses { Process, Console, Fs } {
+    if Process.arg_count() < 2u32 {
+        Console.eprintln("usage: dataframe_cli <cmd> ...")
+        Process.exit(2i32)
+        return
+    }
+    let cmd = Process.arg(1u32)
+    if cmd == "cols-check" {
+        let mut cols = columns.<OrderRow>.with_capacity(4u32)
+        cols.push(OrderRow { id: 1i64, customer_id: 10i64, region: 1u32, status: 1u32, amount_cents: 1000i64, qty: 2i64, discount_bps: 500i64, ts_ms: 100i64 })
+        cols.push(OrderRow { id: 2i64, customer_id: 11i64, region: 2u32, status: 0u32, amount_cents: 2000i64, qty: 3i64, discount_bps: 1000i64, ts_ms: 200i64 })
+        let rev = order_revenue_sum_cols(cols.project(amount_cents, qty))
+        let paid = order_status_filtered_sum_cols(cols.project(status, amount_cents), 1u32)
+        let net = order_weighted_discount_cols(cols.project(amount_cents, discount_bps))
+        let mut s = String.from("OK rev=")
+        s.push_u64_dec(rev.to_u64())
+        s.push_str(" paid=")
+        s.push_u64_dec(paid.to_u64())
+        s.push_str(" net=")
+        s.push_u64_dec(net.to_u64())
+        println(s.as_str())
+        return
+    }
+    if cmd == "query20" && Process.arg_count() >= 5u32 {
+        match run_all_20(Process.arg(2u32), Process.arg(3u32), Process.arg(4u32)) {
+            Ok(_) => { println("OK query20"); return }
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
+    }
+    if cmd == "arrow-roundtrip" && Process.arg_count() >= 5u32 {
+        let b = match Fs.read_bytes(Process.arg(2u32)) { Ok(v) => v, Err(_) => { Process.exit(1i32); return } }
+        let df = match parse_orders_csv(b.as_slice()) {
+            Ok(d) => d,
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
+        let ipc = write_arrow_ipc_stream(df)
+        let _ = write_all(Process.arg(3u32), ipc.as_slice())
+        let back = match read_arrow_ipc_stream(ipc.as_slice()) {
+            Ok(d) => d,
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
+        let _ = write_all(Process.arg(4u32), back.format_tsv().as_bytes())
+        println("OK arrow-roundtrip")
+        return
+    }
+    if cmd == "arrow-read" && Process.arg_count() >= 4u32 {
+        let b = match Fs.read_bytes(Process.arg(2u32)) { Ok(v) => v, Err(_) => { Process.exit(1i32); return } }
+        let df = match read_arrow_ipc_stream(b.as_slice()) {
+            Ok(d) => d,
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
+        let _ = write_all(Process.arg(3u32), df.format_tsv().as_bytes())
+        println("OK arrow-read")
+        return
+    }
+    if cmd == "parquet-roundtrip" && Process.arg_count() >= 5u32 {
+        let b = match Fs.read_bytes(Process.arg(2u32)) { Ok(v) => v, Err(_) => { Process.exit(1i32); return } }
+        let df = match parse_orders_csv(b.as_slice()) {
+            Ok(d) => d,
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
+        let pq = write_parquet_uncompressed(df)
+        let _ = write_all(Process.arg(3u32), pq.as_slice())
+        let back = match read_parquet_uncompressed(pq.as_slice()) {
+            Ok(d) => d,
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
+        let _ = write_all(Process.arg(4u32), back.format_tsv().as_bytes())
+        println("OK parquet-roundtrip")
+        return
+    }
+    if cmd == "parquet-read" && Process.arg_count() >= 4u32 {
+        let b = match Fs.read_bytes(Process.arg(2u32)) { Ok(v) => v, Err(_) => { Process.exit(1i32); return } }
+        let df = match read_parquet_uncompressed(b.as_slice()) {
+            Ok(d) => d,
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
+        let _ = write_all(Process.arg(3u32), df.format_tsv().as_bytes())
+        println("OK parquet-read")
+        return
+    }
+    if cmd == "ndjson-roundtrip" && Process.arg_count() >= 5u32 {
+        let b = match Fs.read_bytes(Process.arg(2u32)) { Ok(v) => v, Err(_) => { Process.exit(1i32); return } }
+        let df = match parse_orders_csv(b.as_slice()) {
+            Ok(d) => d,
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
+        let nd = write_ndjson_frame(df)
+        let _ = write_all(Process.arg(3u32), nd.as_bytes())
+        let back = match parse_orders_ndjson(nd.as_bytes()) {
+            Ok(d) => d,
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
+        let _ = write_all(Process.arg(4u32), back.format_tsv().as_bytes())
+        println("OK ndjson-roundtrip")
+        return
+    }
+    if cmd == "stream-csv" && Process.arg_count() >= 7u32 {
+        let b = match Fs.read_bytes(Process.arg(2u32)) { Ok(v) => v, Err(_) => { Process.exit(1i32); return } }
+        match stream_csv_group_sum(b.as_slice(), Process.arg(3u32), Process.arg(4u32), parse_u64(Process.arg(5u32)).to_usize(), parse_u64(Process.arg(6u32)).to_usize()) {
+            Ok(r) => { print_stream_result(r); return }
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
+    }
+    if cmd == "stream-ndjson" && Process.arg_count() >= 7u32 {
+        let b = match Fs.read_bytes(Process.arg(2u32)) { Ok(v) => v, Err(_) => { Process.exit(1i32); return } }
+        match stream_ndjson_group_sum(b.as_slice(), Process.arg(3u32), Process.arg(4u32), parse_u64(Process.arg(5u32)).to_usize(), parse_u64(Process.arg(6u32)).to_usize()) {
+            Ok(r) => { print_stream_result(r); return }
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
+    }
+    Console.eprintln("ERR unknown_command")
+    Process.exit(2i32)
+}

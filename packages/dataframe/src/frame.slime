@@ -1,0 +1,430 @@
+//! Core typed columnar storage with explicit LSB-first validity bitmaps (SQL NULL semantics),
+//! runtime schema validation, and check-time verified `columns<OrderRow>` kernels.
+
+@copy
+pub enum ColType {
+    Int64,
+    Float64,
+    Utf8,
+    TimestampMs,
+    Bool,
+}
+
+@copy
+pub enum DfErrorKind {
+    SchemaMismatch,
+    ColumnNotFound,
+    TypeMismatch,
+    InvalidData,
+    MemoryLimit,
+    UnsupportedFeature,
+}
+
+pub struct DfError {
+    pub kind: DfErrorKind,
+    pub message: String,
+}
+
+pub fn df_err(kind: DfErrorKind, msg: str) -> DfError {
+    DfError { kind: kind, message: String.from(msg) }
+}
+
+pub fn col_type_name(t: ColType) -> str {
+    match t {
+        .Int64 => "int64",
+        .Float64 => "float64",
+        .Utf8 => "utf8",
+        .TimestampMs => "timestamp_ms",
+        .Bool => "bool",
+    }
+}
+
+pub fn col_type_eq(a: ColType, b: ColType) -> bool {
+    match (a, b) {
+        (.Int64, .Int64) => true,
+        (.Float64, .Float64) => true,
+        (.Utf8, .Utf8) => true,
+        (.TimestampMs, .TimestampMs) => true,
+        (.Bool, .Bool) => true,
+        _ => false,
+    }
+}
+
+@no_alloc
+pub fn bit_bytes(len: usize) -> usize {
+    (len + 7usize) / 8usize
+}
+
+@no_alloc
+pub fn bit_is_set(bitmap: [u8], idx: usize) -> bool {
+    let byte_i = idx >> 3u32
+    if byte_i >= bitmap.len() {
+        return false
+    }
+    let mask = 1u8 << (idx & 7usize).to_u32()
+    (bitmap[byte_i] & mask) != 0u8
+}
+
+pub fn bit_set(mut bitmap: Vec<u8>, idx: usize, val: bool) {
+    let byte_i = idx >> 3u32
+    while bitmap.len() <= byte_i {
+        bitmap.push(0u8)
+    }
+    let mask = 1u8 << (idx & 7usize).to_u32()
+    if val {
+        bitmap[byte_i] = bitmap[byte_i] | mask
+    } else {
+        bitmap[byte_i] = bitmap[byte_i] & (mask ^ 0xffu8)
+    }
+}
+
+pub struct Column {
+    pub name: String,
+    pub ty: ColType,
+    pub len: usize,
+    pub validity: Vec<u8>,
+    pub i64_vals: Vec<i64>,
+    pub f64_vals: Vec<f64>,
+    pub bool_vals: Vec<u8>,
+    pub str_vals: Vec<String>,
+}
+
+impl Column {
+    pub fn new_empty(name: str, ty: ColType) -> Column {
+        Column {
+            name: String.from(name),
+            ty: ty,
+            len: 0usize,
+            validity: Vec.new(),
+            i64_vals: Vec.new(),
+            f64_vals: Vec.new(),
+            bool_vals: Vec.new(),
+            str_vals: Vec.new(),
+        }
+    }
+
+    pub fn push_null(mut self) {
+        let idx = self.len
+        bit_set(mut self.validity, idx, false)
+        match self.ty {
+            .Int64 | .TimestampMs => { self.i64_vals.push(0i64) }
+            .Float64 => { self.f64_vals.push(0.0f64) }
+            .Bool => { self.bool_vals.push(0u8) }
+            .Utf8 => { self.str_vals.push(String.new()) }
+        }
+        self.len = idx + 1usize
+    }
+
+    pub fn push_i64(mut self, v: i64) {
+        let idx = self.len
+        bit_set(mut self.validity, idx, true)
+        self.i64_vals.push(v)
+        self.len = idx + 1usize
+    }
+
+    pub fn push_f64(mut self, v: f64) {
+        let idx = self.len
+        bit_set(mut self.validity, idx, true)
+        self.f64_vals.push(v)
+        self.len = idx + 1usize
+    }
+
+    pub fn push_bool(mut self, v: bool) {
+        let idx = self.len
+        bit_set(mut self.validity, idx, true)
+        self.bool_vals.push(if v { 1u8 } else { 0u8 })
+        self.len = idx + 1usize
+    }
+
+    pub fn push_str(mut self, v: str) {
+        let idx = self.len
+        bit_set(mut self.validity, idx, true)
+        self.str_vals.push(String.from(v))
+        self.len = idx + 1usize
+    }
+
+    pub fn is_valid(self, idx: usize) -> bool {
+        idx < self.len && bit_is_set(self.validity.as_slice(), idx)
+    }
+
+    pub fn null_count(self) -> usize {
+        let mut nulls = 0usize
+        let mut i = 0usize
+        while i < self.len {
+            if !bit_is_set(self.validity.as_slice(), i) {
+                nulls += 1usize
+            }
+            i += 1usize
+        }
+        nulls
+    }
+
+    pub fn copy_row_from(mut self, src: Column, row: usize) {
+        if !bit_is_set(src.validity.as_slice(), row) {
+            self.push_null()
+            return
+        }
+        match src.ty {
+            .Int64 | .TimestampMs => { self.push_i64(src.i64_vals[row]) }
+            .Float64 => { self.push_f64(src.f64_vals[row]) }
+            .Bool => { self.push_bool(src.bool_vals[row] != 0u8) }
+            .Utf8 => { self.push_str(src.str_vals[row].as_str()) }
+        }
+    }
+
+    pub fn clone_col(self) -> Column {
+        let mut out = Column.new_empty(self.name.as_str(), self.ty)
+        let mut i = 0usize
+        while i < self.len {
+            out.copy_row_from(self, i)
+            i += 1usize
+        }
+        out
+    }
+
+    pub fn take_rows(self, rows: [usize]) -> Column {
+        let mut out = Column.new_empty(self.name.as_str(), self.ty)
+        let mut i = 0usize
+        while i < rows.len() {
+            out.copy_row_from(self, rows[i])
+            i += 1usize
+        }
+        out
+    }
+
+    pub fn push_value_text(self, row: usize, mut out: String) {
+        if !self.is_valid(row) {
+            out.push_str("NULL")
+            return
+        }
+        match self.ty {
+            .Int64 | .TimestampMs => {
+                let v = self.i64_vals[row]
+                push_i64_dec(mut out, v)
+            }
+            .Float64 => {
+                push_f64_fixed4(mut out, self.f64_vals[row])
+            }
+            .Bool => {
+                out.push_str(if self.bool_vals[row] != 0u8 { "true" } else { "false" })
+            }
+            .Utf8 => {
+                out.push_str(self.str_vals[row].as_str())
+            }
+        }
+    }
+}
+
+pub fn push_i64_dec(mut out: String, v: i64) {
+    if v < 0i64 {
+        out.push_str("-")
+        let mag = 0u64.wrapping_sub(v.to_u64())
+        out.push_u64_dec(mag)
+    } else {
+        out.push_u64_dec(v.to_u64())
+    }
+}
+
+pub fn push_f64_fixed4(mut out: String, v: f64) {
+    if v != v {
+        out.push_str("NaN")
+        return
+    }
+    let mut x = v
+    if x < 0.0f64 {
+        out.push_str("-")
+        x = 0.0f64 - x
+    }
+    let scaled = (x * 10000.0f64 + 0.5f64).trunc_i64().to_u64()
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    out.push_u64_dec(whole)
+    out.push_str(".")
+    if frac < 1000u64 { out.push_str("0") }
+    if frac < 100u64 { out.push_str("0") }
+    if frac < 10u64 { out.push_str("0") }
+    out.push_u64_dec(frac)
+}
+
+pub struct DataFrame {
+    pub cols: Vec<Column>,
+    pub rows: usize,
+}
+
+impl DataFrame {
+    pub fn empty() -> DataFrame {
+        DataFrame { cols: Vec.new(), rows: 0usize }
+    }
+
+    pub fn from_columns(take cols: Vec<Column>) -> Result<DataFrame, DfError> {
+        if cols.len() == 0usize {
+            return Ok(DataFrame.empty())
+        }
+        let n = cols[0usize].len
+        let mut i = 1usize
+        while i < cols.len() {
+            if cols[i].len != n {
+                return Err(df_err(.SchemaMismatch, "column length mismatch"))
+            }
+            let mut j = 0usize
+            while j < i {
+                if cols[j].name.as_str() == cols[i].name.as_str() {
+                    return Err(df_err(.SchemaMismatch, "duplicate column name"))
+                }
+                j += 1usize
+            }
+            i += 1usize
+        }
+        Ok(DataFrame { cols: cols, rows: n })
+    }
+
+    pub fn col_index(self, name: str) -> Result<usize, DfError> {
+        let mut i = 0usize
+        while i < self.cols.len() {
+            if self.cols[i].name.as_str() == name {
+                return Ok(i)
+            }
+            i += 1usize
+        }
+        let mut msg = String.from("column not found: ")
+        msg.push_str(name)
+        Err(DfError { kind: .ColumnNotFound, message: msg })
+    }
+
+    pub fn select(self, names: [str]) -> Result<DataFrame, DfError> {
+        let mut out: Vec<Column> = Vec.with_capacity(names.len())
+        let mut i = 0usize
+        while i < names.len() {
+            let idx = self.col_index(names[i])?
+            out.push(self.cols[idx].clone_col())
+            i += 1usize
+        }
+        DataFrame.from_columns(out)
+    }
+
+    pub fn take_rows(self, indices: [usize]) -> DataFrame {
+        let mut out: Vec<Column> = Vec.with_capacity(self.cols.len())
+        let mut c = 0usize
+        while c < self.cols.len() {
+            out.push(self.cols[c].take_rows(indices))
+            c += 1usize
+        }
+        DataFrame { cols: out, rows: indices.len() }
+    }
+
+    pub fn slice(self, start: usize, count: usize) -> DataFrame {
+        let hi = if start + count < self.rows { start + count } else { self.rows }
+        let mut idxs: Vec<usize> = Vec.new()
+        let mut r = start
+        while r < hi {
+            idxs.push(r)
+            r += 1usize
+        }
+        self.take_rows(idxs.as_slice())
+    }
+
+    pub fn add_column(mut self, take col: Column) -> Result<(), DfError> {
+        if self.cols.len() > 0usize && col.len != self.rows {
+            return Err(df_err(.SchemaMismatch, "new column length mismatch"))
+        }
+        let mut i = 0usize
+        while i < self.cols.len() {
+            if self.cols[i].name.as_str() == col.name.as_str() {
+                return Err(df_err(.SchemaMismatch, "duplicate column name"))
+            }
+            i += 1usize
+        }
+        self.rows = col.len
+        self.cols.push(col)
+        Ok(())
+    }
+
+    pub fn approx_bytes(self) -> usize {
+        let mut total = 0usize
+        let mut c = 0usize
+        while c < self.cols.len() {
+            total += self.cols[c].validity.len()
+            total += self.cols[c].i64_vals.len() * 8usize
+            total += self.cols[c].f64_vals.len() * 8usize
+            total += self.cols[c].bool_vals.len()
+            let mut s = 0usize
+            while s < self.cols[c].str_vals.len() {
+                total += self.cols[c].str_vals[s].len() + 24usize
+                s += 1usize
+            }
+            c += 1usize
+        }
+        total
+    }
+
+    pub fn format_tsv(self) -> String {
+        let mut out = String.new()
+        let mut c = 0usize
+        while c < self.cols.len() {
+            if c > 0usize { out.push_str("\t") }
+            out.push_str(self.cols[c].name.as_str())
+            c += 1usize
+        }
+        out.push_str("\n")
+        let mut r = 0usize
+        while r < self.rows {
+            c = 0usize
+            while c < self.cols.len() {
+                if c > 0usize { out.push_str("\t") }
+                self.cols[c].push_value_text(r, mut out)
+                c += 1usize
+            }
+            out.push_str("\n")
+            r += 1usize
+        }
+        out
+    }
+}
+
+/// Struct-of-arrays row schema checked at compile time by Slime's built-in `columns<T, ...>`.
+@copy
+pub struct OrderRow {
+    pub id: i64,
+    pub customer_id: i64,
+    pub region: u32,
+    pub status: u32,
+    pub amount_cents: i64,
+    pub qty: i64,
+    pub discount_bps: i64,
+    pub ts_ms: i64,
+}
+
+/// Computes total revenue using a check-time verified projected view over `amount_cents` and `qty`.
+@no_alloc
+pub fn order_revenue_sum_cols(v: columns<OrderRow, amount_cents, qty>) -> i64 {
+    let mut total = 0i64
+    let n = v.len()
+    for i in 0usize..n {
+        total += v.amount_cents[i] * v.qty[i]
+    }
+    total
+}
+
+/// Sums `amount_cents` strictly for rows matching `target_status`.
+@no_alloc
+pub fn order_status_filtered_sum_cols(v: columns<OrderRow, status, amount_cents>, target_status: u32) -> i64 {
+    let mut total = 0i64
+    let n = v.len()
+    for i in 0usize..n {
+        if v.status[i] == target_status {
+            total += v.amount_cents[i]
+        }
+    }
+    total
+}
+
+/// Computes net amount after basis-point discount over projected columns only.
+@no_alloc
+pub fn order_weighted_discount_cols(v: columns<OrderRow, amount_cents, discount_bps>) -> i64 {
+    let mut total = 0i64
+    let n = v.len()
+    for i in 0usize..n {
+        total += (v.amount_cents[i] * (10000i64 - v.discount_bps[i])) / 10000i64
+    }
+    total
+}

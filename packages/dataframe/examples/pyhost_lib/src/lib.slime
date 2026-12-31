@@ -1,0 +1,74 @@
+//! C-ABI exported functions enabling a Python host (`ctypes`) to execute
+//! Slime `dataframe` `columns<OrderRow>` kernels natively with zero wrappers.
+
+use dataframe.{
+    OrderRow, order_revenue_sum_cols, order_status_filtered_sum_cols,
+    order_weighted_discount_cols,
+}
+
+@export("slime_df_order_revenue_sum")
+pub fn slime_df_order_revenue_sum(
+    amount_cents: [i64],
+    qty: [i64],
+) -> i64 {
+    let n = if amount_cents.len() < qty.len() { amount_cents.len() } else { qty.len() }
+    let mut cols = columns.<OrderRow>.with_capacity(n.to_u32())
+    for i in 0usize..n {
+        cols.push(OrderRow {
+            id: i.to_i64(),
+            customer_id: 0i64,
+            region: 0u32,
+            status: 1u32,
+            amount_cents: amount_cents[i],
+            qty: qty[i],
+            discount_bps: 0i64,
+            ts_ms: 0i64,
+        })
+    }
+    order_revenue_sum_cols(cols.project(amount_cents, qty))
+}
+
+@export("slime_df_paid_status_sum")
+pub fn slime_df_paid_status_sum(
+    status: [u32],
+    amount_cents: [i64],
+    target_status: u32,
+) -> i64 {
+    let n = if status.len() < amount_cents.len() { status.len() } else { amount_cents.len() }
+    let mut cols = columns.<OrderRow>.with_capacity(n.to_u32())
+    for i in 0usize..n {
+        cols.push(OrderRow {
+            id: i.to_i64(),
+            customer_id: 0i64,
+            region: 0u32,
+            status: status[i],
+            amount_cents: amount_cents[i],
+            qty: 1i64,
+            discount_bps: 0i64,
+            ts_ms: 0i64,
+        })
+    }
+    order_status_filtered_sum_cols(cols.project(status, amount_cents), target_status)
+}
+
+@export("slime_df_net_discount_sum")
+pub fn slime_df_net_discount_sum(
+    amount_cents: [i64],
+    discount_bps: [i64],
+) -> i64 {
+    let n = if amount_cents.len() < discount_bps.len() { amount_cents.len() } else { discount_bps.len() }
+    let mut cols = columns.<OrderRow>.with_capacity(n.to_u32())
+    for i in 0usize..n {
+        cols.push(OrderRow {
+            id: i.to_i64(),
+            customer_id: 0i64,
+            region: 0u32,
+            status: 1u32,
+            amount_cents: amount_cents[i],
+            qty: 1i64,
+            discount_bps: discount_bps[i],
+            ts_ms: 0i64,
+        })
+    }
+    order_weighted_discount_cols(cols.project(amount_cents, discount_bps))
+}
