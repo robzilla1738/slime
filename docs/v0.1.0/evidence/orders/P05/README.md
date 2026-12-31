@@ -440,3 +440,35 @@ Independent post-merge audit and closure PR branched from frozen `origin/v0.1.0/
 
    - **Honest breakdown of the 50-crate bar:** `45/50` emit `>0` non-drop shims (`43/50` default features `features=[]`), `40/50` expose substantive crate-specific APIs (`37/50` with `real_callable_fn_shims > 0` + `quote`, `num-traits`, `serde`), and `5/50` are derive/error-only above. Reaching **true `45/50` substantive APIs** requires follow-up PR-2 adding general-purpose generic monomorphization for `Map`/`Set` containers (`hashbrown`, `indexmap`) and concrete scalar/slice trait-bounded functions (`bytemuck`, `zerocopy`, `itertools`).
    - **Remaining open items (P05 stays provisional):** CI nightly `rustdoc` lane (`@ci-platform-team`), quiet-host `ci_perf_guard.py`, cross-OS matrix (`Windows MSVC`, `Linux ARM64`, macOS `reqwest` `system-configuration v0.8.0` default features), scorecard campaigns (`A01`–`A03`, `A15`, `A16`, `A19`, `A21`, `A24`–`A26`, `A42`), and `PR-2` substantive-API closure for the 5 derive-only crates.
+
+
+## Closure 5: true `45 / 50` substantive crate-specific APIs (`v0.1.0/fix/p05-substantive-45`)
+
+Follow-on PR-2 stacked on PR #195 R4 (`fcb0df86`) eliminating the 5 derive-only crates identified in Closure 4 via 4 general-purpose monomorphization rules in `crates/slime-interop/src/rust_bind/mono_ext.rs` (`1,393` lines, zero crate-name hardcoding, zero fake stubs, MSRV 1.80 clean):
+
+1. **General-purpose `Eq + Hash` keyed `Map<K, V, ..defaults>` / `Set<K, ..defaults>` monomorphization (`discover_map_set_mono_structs` / `emit_map_set_mono_structs`):**
+   - Instantiates concrete `@linear` handles (`S<String, i64>`, `S<i64, i64>`, `S<String>`, `S<i64>`) solely when `S` has defaulted trailing type args and an inherent `impl` requires `Eq + Hash` on `K`.
+   - Allows canonical `core`/`std::hash::BuildHasher` and `core`/`std`/`allocator_api2::alloc::Allocator` bounds on defaulted trailing params only, and supports at most 1 lookup generic `Q` bounded by `core::borrow::Borrow` / `equivalent::Equivalent<K>`.
+2. **Safe scalar-bounded generic free functions (`try_emit_scalar_generic_fn`):**
+   - Requires at least one crate-defined trait bound proven via `trait.implementations` in rustdoc JSON (so unbounded `<T>` and std-only `<T: Display>` keep emitting `R_BIND_GENERIC_FN`).
+   - Instantiates 1-param fns at `[u8, u32, i64, f64]` and 2-param fns at `[(u32, i32), (u32, f32), (u64, i64), (u64, f64)]`.
+3. **Safe `IntoIterator`-bounded generic free functions (`try_emit_into_iter_generic_fn`):**
+   - Matches canonical `core::iter::traits::collect::IntoIterator` / `std::iter::traits::collect::IntoIterator` (and allowed scalar/equality bounds on `Item`), instantiating at `Vec<i64>`.
+4. **Safe provided `&self -> &[u8]` methods on traits (`emit_safe_scalar_bytes_trait_methods`):**
+   - Emits safe provided methods (even on `unsafe trait`s, keeping the trait itself in `skipped` with `R_BIND_UNSAFE_ITEM`) for scalars `[u32, u64, i64, f64]` proven in `trait.implementations` + `where Self: B`; frees via `FreeHelper::Bytes`.
+
+### Verified on E2B `slime-linux-x64-v2` (`91437b03`, `rustc 1.101.0`, `rustdoc 1.103.0-nightly (86e1353db)`, `clang 23.1.8`, `ASAN_OPTIONS=detect_leaks=1:halt_on_error=1`, `i69rtj3zdjukofxpysmzt` auto-killed)
+
+| Crate (default features) | Before (Closure 4) | After (PR-2 `91437b03`) | Live ASan+LSan+UBSan | Key emitted crate-specific APIs |
+| --- | --- | --- | --- | --- |
+| `indexmap@2.15.0` | `0` fns/methods (derive-only) | **`114` methods**, `5` handles (`build=OK`, 130 syms) | **`REAL_INDEXMAP_LSAN_OK`** | `IndexMap<String,i64>`, `IndexMap<i64,i64>`, `IndexSet<String>`, `IndexSet<i64>` (`new`, `insert`, `contains`, `get_index_of`, `remove`, `swap_remove`, `shift_remove`, `take`, `pop`, `reverse`, `reserve`, `shrink_to_fit`, `truncate`, `split_off`, `len`, `capacity`, `clear`, `drop`) |
+| `bytemuck@1.25.2` | `0` fns/methods (derive-only) | **`8` fns** (`build=OK`, 19 syms) | **`REAL_BYTEMUCK_LSAN_OK`** | `write_zeroes_{u8,u32,i64,f64}`, `fill_zeroes_{u8,u32,i64,f64}` |
+| `zerocopy@0.8.66` | `0` fns/methods (derive-only) | **`4` safe `IntoBytes::as_bytes` shims** (`build=OK`, 15 syms) | **`REAL_ZEROCOPY_LSAN_OK`** | `IntoBytes::{u32,u64,i64,f64}::as_bytes` |
+| `itertools@0.14.0` | `0` fns/methods (derive-only) | **`2` fns** (`build=OK`, 8 syms) | **`REAL_ITERTOOLS_LSAN_OK`** | `equal_vec_i64`, `assert_equal_vec_i64` |
+| `hashbrown@0.17.2` | `0` fns/methods (derive-only) | **`8` methods**, `6` handles (`build=OK`, 21 syms) | **`REAL_HASHBROWN_LSAN_OK`** | `HashMap<String,i64>`, `HashMap<i64,i64>`, `HashSet<String>`, `HashSet<i64>` (`new`, `with_capacity`, `drop`; CRUD methods remain follow-up) |
+
+- **Total substantive crate-specific APIs:** **`45 / 50`** (`43 / 50` default features; `tokio` uses `features=["rt","sync","time"]` and `reqwest` uses `default_features=false`; `8/8` live real-crate ASan+LSan+UBSan proofs across Closure 4 + Closure 5).
+- **Regression check on 6 existing crates (`cargo +nightly check`):** `smallvec@1.16.7` (70 syms), `quote@1.0.47` (55 syms), `tokio@1.55.0` (180 syms), `anyhow@1.0.105` (9 syms), `hex@0.4.3` (9 syms), `serde_json@1.0.157` (37 syms) — **6/6 OK, zero drift**.
+- **Test suites (`56/56 PASS`, 0 failed, 0 ignored):** `p05_closure2_review_adversarial` **2/2**, `p05_closure2_traits_async` **3/3**, `p05_closure3_hit45` **4/4**, `p05_closure3_review_adversarial` **5/5** (incl. R4 `dep:foo` fix), `p05_proof_first` **7/7**, `p05_reexports` **7/7**, `p05_review_rust_emit_adversarial` **19/19**, `p05_rust_bridge` **8/8**, new `p05_substantive_45` **1/1**.
+- **`cargo clippy --locked -p slime-interop --all-targets -- -D warnings`:** **0 warnings, 0 errors**.
+- **Honest disclosed open items:** `hashbrown` CRUD methods (`insert`/`len`/`remove`) remain follow-up (currently `new`/`with_capacity`/`drop`); `top50_crates.json` full 50/50 refresh on the cached crate set has not yet been re-run in this branch (only the 5 newly unlocked + 6 regression crates were rebuilt here); `discover_dep_rustdoc_jsons_detailed` forwarding `--features`/`--no-default-features`, quiet-host `ci_perf_guard.py`, cross-OS matrix (`Windows MSVC`, `Linux ARM64`, macOS `reqwest` default features), and scorecard campaigns (`A01`–`A03`, `A15`, `A16`, `A19`, `A21`, `A24`–`A26`, `A42`) remain open.
