@@ -232,14 +232,14 @@ pub fn step_physics_world_scalar(world: &mut PhysicsWorld, ticks: u32) {
                 let mut a = world.bodies[i];
                 let mut b = world.bodies[j];
                 let inv_sum = a.inv_mass + b.inv_mass;
-                if inv_sum <= 0.0 {
+                if inv_sum.is_nan() || inv_sum <= 0.0 {
                     continue;
                 }
                 let dx = b.px - a.px;
                 let dy = b.py - a.py;
                 let dist_sq = dx * dx + dy * dy;
                 let min_dist = a.radius + b.radius;
-                if min_dist <= 0.0 || dist_sq >= min_dist * min_dist {
+                if !(min_dist > 0.0 && dist_sq < min_dist * min_dist) {
                     continue;
                 }
                 let (nx, ny, dist) = if dist_sq > 0.0 {
@@ -279,7 +279,7 @@ pub fn step_physics_world_scalar(world: &mut PhysicsWorld, ticks: u32) {
             }
         }
         for b in &mut world.bodies {
-            if b.inv_mass <= 0.0 {
+            if b.inv_mass.is_nan() || b.inv_mass <= 0.0 {
                 continue;
             }
             let e = clamp_f32(b.restitution, 0.0, 1.0);

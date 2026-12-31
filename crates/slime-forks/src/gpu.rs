@@ -299,12 +299,12 @@ kernel void slime_forks_physics(
         for (uint i = 0; i < BODIES; i++) {
             for (uint j = i + 1u; j < BODIES; j++) {
                 uint inv_sum = fadd_rn(inv_m[i], inv_m[j]);
-                if (fle(inv_sum, ZERO_BITS)) continue;
+                if (!fgt(inv_sum, ZERO_BITS)) continue;
                 uint dx = fsub_rn(px[j], px[i]);
                 uint dy = fsub_rn(py[j], py[i]);
                 uint dist_sq = fadd_rn(fmul_rn(dx, dx), fmul_rn(dy, dy));
                 uint min_dist = fadd_rn(rad[i], rad[j]);
-                if (fle(min_dist, ZERO_BITS) || fge(dist_sq, fmul_rn(min_dist, min_dist))) continue;
+                if (!fgt(min_dist, ZERO_BITS) || !flt(dist_sq, fmul_rn(min_dist, min_dist))) continue;
                 uint nx = ONE_BITS;
                 uint ny = ZERO_BITS;
                 uint dist = ZERO_BITS;
@@ -338,7 +338,7 @@ kernel void slime_forks_physics(
             }
         }
         for (uint i = 0; i < BODIES; i++) {
-            if (fle(inv_m[i], ZERO_BITS)) continue;
+            if (!fgt(inv_m[i], ZERO_BITS)) continue;
             uint e = clamp_b(rest[i], ZERO_BITS, ONE_BITS);
             if (flt(fsub_rn(px[i], rad[i]), BOUND_MIN_BITS)) {
                 px[i] = fadd_rn(BOUND_MIN_BITS, rad[i]);

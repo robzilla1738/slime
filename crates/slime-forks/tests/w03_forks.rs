@@ -241,6 +241,26 @@ fn metal_gpu_10k_futures_parity_and_error_handling() {
         "subnormal collision diverged on GPU: {sub_mismatches} fields, first={sub_first:?}"
     );
 
+    // 1c. NaN-producing collision (inv_mass = +Inf vs static 0.0) parity across
+    //     scalar, packed CPU, parallel CPU, and Metal GPU.
+    let mut inf_world = sub_world;
+    inf_world.bodies[0].inv_mass = f32::INFINITY;
+    let inf_batch = vec![inf_world];
+    let inf_scalar = run_physics_scalar(&inf_batch, 2);
+    let (inf_packed, _) = run_physics_packed_cpu(&inf_batch, 2, true);
+    let inf_par = run_physics_parallel_cpu(&inf_batch, 2, 2);
+    let inf_gpu = run_physics_metal_gpu(
+        &rt,
+        &inf_batch,
+        2,
+        "slime_forks_physics",
+        PHYSICS_MSL_SOURCE,
+    )
+    .expect("inf/NaN Metal GPU run");
+    assert_eq!(inf_scalar[0].diff_bits(&inf_packed[0]).0, 0, "scalar vs packed NaN mismatch");
+    assert_eq!(inf_scalar[0].diff_bits(&inf_par[0]).0, 0, "scalar vs parallel NaN mismatch");
+    assert_eq!(inf_scalar[0].diff_bits(&inf_gpu.worlds[0]).0, 0, "scalar vs GPU NaN mismatch");
+
     // 2. FMA-mutant shader negative control on real Metal GPU.
     let mut_run = run_physics_metal_gpu(
         &rt,
