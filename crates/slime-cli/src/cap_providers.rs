@@ -403,6 +403,15 @@ impl HttpCaps {
     }
 }
 
+const DESKTOP_CLIPBOARD_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+struct HeadlessPickedFile {
+    is_save: bool,
+    committed: Vec<u8>,
+    staged: Vec<u8>,
+    save_started: bool,
+}
+
 /// Minimal deterministic virtual-screen `Desktop` state for VM & Cranelift JIT.
 #[derive(Default)]
 struct HeadlessDesktop {
@@ -410,7 +419,8 @@ struct HeadlessDesktop {
     next_win: u64,
     windows: std::collections::BTreeMap<u64, (u32, u32, String)>,
     next_file: u64,
-    files: std::collections::BTreeMap<u64, (bool, Vec<u8>)>,
+    files: std::collections::BTreeMap<u64, HeadlessPickedFile>,
+    last_saved: Vec<u8>,
     a11y_nodes: Vec<(u64, String)>,
     menu_items: Vec<(u64, String)>,
 }
@@ -418,6 +428,20 @@ struct HeadlessDesktop {
 impl HeadlessDesktop {
     fn new(allowed: bool) -> Self {
         Self { allowed, next_win: 1, next_file: 1, ..Self::default() }
+    }
+
+    fn set_clipboard(&mut self, win_id: u64, bytes: &[u8]) -> Value {
+        let Some((_, _, clip)) = self.windows.get_mut(&win_id) else {
+            return res_err(IoErrorKind::StaleHandle);
+        };
+        if bytes.len() > DESKTOP_CLIPBOARD_MAX_BYTES {
+            return res_err(IoErrorKind::LimitExceeded);
+        }
+        let Ok(txt) = std::str::from_utf8(bytes) else {
+            return res_err(IoErrorKind::InvalidInput);
+        };
+        txt.clone_into(clip);
+        res_ok(Value::Unit)
     }
 
     fn call(&mut self, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
@@ -493,14 +517,8 @@ impl HeadlessDesktop {
             }
             "desktopwindow_clipboard_set" => {
                 let id = val_to_u64(args.first())?;
-                let txt = val_to_string(args.get(1))?;
-                match self.windows.get_mut(&id) {
-                    Some((_, _, clip)) => {
-                        *clip = txt;
-                        Ok(res_ok(Value::Unit))
-                    }
-                    None => Ok(res_err(IoErrorKind::StaleHandle)),
-                }
+                let bytes = val_to_bytes(args.get(1))?;
+                Ok(self.set_clipboard(id, &bytes))
             }
             "desktopwindow_open_file_dialog" | "desktopwindow_save_file_dialog" => {
                 let id = val_to_u64(args.first())?;
@@ -510,7 +528,12 @@ impl HeadlessDesktop {
                 let fh = self.next_file;
                 self.next_file += 1;
                 let is_save = method == "desktopwindow_save_file_dialog";
-                self.files.insert(fh, (is_save, Vec::new()));
+                self.files.insert(fh, HeadlessPickedFile {
+                    is_save,
+                    committed: Vec::new(),
+                    staged: Vec::new(),
+                    save_started: false,
+                });
                 Ok(res_ok(Value::U64(fh)))
             }
             "pickedfile_read" => {
@@ -518,8 +541,9 @@ impl HeadlessDesktop {
                 let off = val_to_u64(args.get(1))? as usize;
                 let lim = val_to_u64(args.get(2))? as usize;
                 match self.files.get(&fh) {
-                    Some((true, _)) => Ok(res_err(IoErrorKind::PermissionDenied)),
-                    Some((false, buf)) => {
+                    Some(file) if file.is_save => Ok(res_err(IoErrorKind::PermissionDenied)),
+                    Some(file) => {
+                        let buf = &file.committed;
                         let slice = if off >= buf.len() {
                             &[][..]
                         } else {
@@ -535,11 +559,11 @@ impl HeadlessDesktop {
                 let fh = val_to_u64(args.first())?;
                 let data = val_to_bytes(args.get(1))?;
                 match self.files.get_mut(&fh) {
-                    Some((false, _)) => Ok(res_err(IoErrorKind::PermissionDenied)),
-                    Some((true, buf)) => {
+                    Some(file) if !file.is_save => Ok(res_err(IoErrorKind::PermissionDenied)),
+                    Some(file) => {
                         let n = data.len();
-                        buf.clear();
-                        buf.extend_from_slice(&data);
+                        file.save_started = true;
+                        file.staged.extend_from_slice(&data);
                         Ok(res_ok(Value::U64(n as u64)))
                     }
                     None => Ok(res_err(IoErrorKind::StaleHandle)),
@@ -547,7 +571,10 @@ impl HeadlessDesktop {
             }
             "pickedfile_close" => {
                 let fh = val_to_u64(args.first())?;
-                if self.files.remove(&fh).is_some() {
+                if let Some(file) = self.files.remove(&fh) {
+                    if file.is_save && file.save_started {
+                        self.last_saved = file.staged;
+                    }
                     Ok(res_ok(Value::Unit))
                 } else {
                     Ok(res_err(IoErrorKind::StaleHandle))
@@ -3119,6 +3146,75 @@ mod tests {
         assert!(matches!(d.call("pickedfile_write", &[save_fh.clone(), bytes_to_val(b"ok")]).expect("pickedfile_write host call"), Value::Enum { variant: 0, .. }));
         assert!(matches!(d.call("pickedfile_close", &[open_fh]).expect("pickedfile_close host call"), Value::Enum { variant: 0, .. }));
         assert!(matches!(d.call("pickedfile_close", &[save_fh]).expect("pickedfile_close host call"), Value::Enum { variant: 0, .. }));
+        assert_eq!(d.last_saved, b"ok");
         assert!(matches!(d.call("desktopwindow_close", &[win]).expect("desktopwindow_close host call"), Value::Enum { variant: 0, .. }));
+    }
+
+    #[test]
+    fn headless_desktop_clipboard_and_atomic_save_match_r12_semantics() {
+        let mut d = HeadlessDesktop::new(true);
+        let win = match d.call("open", &[bytes_to_val(b"T"), Value::U32(320), Value::U32(200)]).expect("open") {
+            Value::Enum { variant: 0, payload, .. } => payload[0].clone(),
+            other => panic!("expected Ok(win), got {other:?}"),
+        };
+        let Value::U64(win_id) = win else { panic!("expected u64 win") };
+
+        // Exact UTF-8 boundary round-trips across 4095/4096/4097 bytes ending in multibyte chars.
+        for (size, suffix) in [(4095, "é"), (4096, "東"), (4097, "🚀")] {
+            let mut text = "a".repeat(size - suffix.len());
+            text.push_str(suffix);
+            assert_eq!(text.len(), size);
+            let set = d.call("desktopwindow_clipboard_set", &[win.clone(), bytes_to_val(text.as_bytes())]).expect("clip set");
+            assert_eq!(set, res_ok(Value::Unit));
+            let got = d.call("desktopwindow_clipboard_get", std::slice::from_ref(&win)).expect("clip get");
+            assert_eq!(got, res_ok(bytes_to_val(text.as_bytes())));
+        }
+
+        // Invalid UTF-8 sequences and max+1 reject cleanly without replacing prior clipboard.
+        let keep = b"keep-me";
+        assert_eq!(d.call("desktopwindow_clipboard_set", &[win.clone(), bytes_to_val(keep)]).expect("keep"), res_ok(Value::Unit));
+        for bad in [
+            &[0xC0u8, 0xAF][..],
+            &[0xED, 0xA0, 0x80],
+            &[0xF4, 0x90, 0x80, 0x80],
+            &[0xE2, 0x82],
+            &[0x80],
+            &[0xFF],
+        ] {
+            assert_eq!(
+                d.call("desktopwindow_clipboard_set", &[win.clone(), bytes_to_val(bad)]).expect("bad utf8"),
+                res_err(IoErrorKind::InvalidInput)
+            );
+            assert_eq!(d.call("desktopwindow_clipboard_get", std::slice::from_ref(&win)).expect("get"), res_ok(bytes_to_val(keep)));
+        }
+        let max_buf = vec![b'x'; DESKTOP_CLIPBOARD_MAX_BYTES];
+        assert_eq!(d.set_clipboard(win_id, &max_buf), res_ok(Value::Unit));
+        let over_buf = vec![b'y'; DESKTOP_CLIPBOARD_MAX_BYTES + 1];
+        assert_eq!(d.set_clipboard(win_id, &over_buf), res_err(IoErrorKind::LimitExceeded));
+        assert_eq!(d.windows.get(&win_id).expect("win").2.len(), DESKTOP_CLIPBOARD_MAX_BYTES);
+
+        // Multi-chunk save stages and commits atomically on close; closing without write leaves prior save intact.
+        let open_save = |desk: &mut HeadlessDesktop| match desk.call("desktopwindow_save_file_dialog", std::slice::from_ref(&win)).expect("save dialog") {
+            Value::Enum { variant: 0, payload, .. } => payload[0].clone(),
+            other => panic!("expected Ok(fh), got {other:?}"),
+        };
+        let fh1 = open_save(&mut d);
+        assert_eq!(d.call("pickedfile_write", &[fh1.clone(), bytes_to_val(b"part-")]).expect("w1"), res_ok(Value::U64(5)));
+        assert!(d.last_saved.is_empty(), "must not commit before close");
+        assert_eq!(d.call("pickedfile_write", &[fh1.clone(), bytes_to_val("東🚀".as_bytes())]).expect("w2"), res_ok(Value::U64(7)));
+        assert!(d.last_saved.is_empty(), "must not commit before close");
+        assert_eq!(d.call("pickedfile_close", &[fh1]).expect("c1"), res_ok(Value::Unit));
+        assert_eq!(d.last_saved, "part-東🚀".as_bytes());
+
+        // Closing a new save handle without writing preserves the previous committed save.
+        let fh2 = open_save(&mut d);
+        assert_eq!(d.call("pickedfile_close", &[fh2]).expect("c2"), res_ok(Value::Unit));
+        assert_eq!(d.last_saved, "part-東🚀".as_bytes());
+
+        // Abandoning a written save handle (closing window without closing handle) preserves the previous committed save.
+        let _fh3 = open_save(&mut d);
+        assert_eq!(d.call("pickedfile_write", &[_fh3, bytes_to_val(b"uncommitted")]).expect("w3"), res_ok(Value::U64(11)));
+        assert_eq!(d.call("desktopwindow_close", &[win]).expect("close"), res_ok(Value::Unit));
+        assert_eq!(d.last_saved, "part-東🚀".as_bytes());
     }
 }
