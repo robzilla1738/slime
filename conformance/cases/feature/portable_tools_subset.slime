@@ -1,0 +1,10 @@
+use std.path.{OsPath, PathFlavor}
+use std.compress.{crc32_update}
+
+pub fn main() {
+    let p = OsPath.from_str("/srv/a/../data/file.slime").normalize(PathFlavor.Posix)
+    let Ok(s) = p.to_str() else { assert false; return }
+    assert s.as_str() == "/srv/data/file.slime"
+    let c = crc32_update(0u32, "123456789".as_bytes())
+    assert c == 0xcbf43926u32
+}

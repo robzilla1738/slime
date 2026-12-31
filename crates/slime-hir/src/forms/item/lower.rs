@@ -18,7 +18,7 @@ impl<'a> LowerCtx<'a> {
                         let mut mids = Vec::new();
                         for ti in &t.items {
                             if let ItemKind::Fn(f) = &ti.kind {
-                                let mattrs = validate_attrs(&ti.attrs, false, &mut self.diagnostics);
+                                let mattrs = crate::attrs::validate_fn_attrs(&ti.attrs, &mut self.diagnostics);
                                 let mid = self.alloc_def(
                                     f.name.name.clone(),
                                     DefKind::Fn,
@@ -88,7 +88,7 @@ impl<'a> LowerCtx<'a> {
                     let mut mids = Vec::new();
                     for ii in &imp.items {
                         if let ItemKind::Fn(f) = &ii.kind {
-                            let mut mattrs = validate_attrs(&ii.attrs, false, &mut self.diagnostics);
+                            let mut mattrs = crate::attrs::validate_fn_attrs(&ii.attrs, &mut self.diagnostics);
                             if let Some(iw) = &impl_when {
                                 mattrs.when_cond = Some(match mattrs.when_cond.take() {
                                     Some(own) => slime_syntax::targets::TargetCond::conjoin(iw.clone(), own),

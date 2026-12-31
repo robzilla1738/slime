@@ -1,0 +1,18 @@
+use std.utf8.{text_metrics_slice}
+use std.json.{fast_validate_json}
+use std.stream.{SliceReader}
+
+pub fn main() {
+    let text = "e\u{0301}🇺🇸".as_bytes()
+    let Ok(m) = text_metrics_slice(text, 0usize, text.len()) else { assert false; return }
+    assert m.byte_len == 11usize
+    assert m.scalar_len == 4usize
+    assert m.grapheme_len == 2usize
+
+    let mut r = SliceReader.of(text)
+    let Ok(head) = r.read_borrowed(text, 3usize) else { assert false; return }
+    assert head.len() == 3usize
+
+    assert fast_validate_json("{\"ok\":true}".as_bytes(), 8u32).is_ok()
+    assert fast_validate_json("[1,]".as_bytes(), 8u32).is_err()
+}

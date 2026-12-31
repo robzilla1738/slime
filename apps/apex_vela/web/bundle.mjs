@@ -5,7 +5,11 @@ import { gzipSync } from "node:zlib";
 const path = name => new URL(name, import.meta.url);
 const text = name => readFileSync(path(name), "utf8");
 const wasm = readFileSync(path("dist/apex_vela.wasm"));
-const shaders = text("dist/apex_vela.wgsl");
+const shaders = text("dist/apex_vela.wgsl")
+  .split("\n")
+  .map(line => line.trim())
+  .filter(line => line.length > 0 && !line.startsWith("//"))
+  .join("\n");
 const manifest = JSON.parse(text("dist/apex_vela.manifest.json"));
 if (!manifest.resources?.length) throw Error("Apex Vela requires typed shader resources");
 const page = text("page.html")

@@ -40,26 +40,37 @@ struct Flat { @builtin(position) clip: vec4, @location(0) uv: vec2 }
 
 // ---------------------------------------------------------------- small tools
 
+@within(4)
 fn s01(x: f32) -> f32 { clamp(x, 0.0, 1.0) }
+@within(4)
 fn sq(x: f32) -> f32 { x * x }
+@within(4)
 fn ramp(a: f32, b: f32, x: f32) -> f32 {
     let t = s01((x - a) / (b - a))
     t * t * (3.0 - 2.0 * t)
 }
 /// Every hue in turn as `h` goes from 0 to 1.
+@within(4)
 fn hue(h: f32) -> vec3 { cos(vec3(h, h + 0.33, h + 0.67) * 6.28318) * 0.5 + vec3(0.5, 0.5, 0.5) }
+@within(4)
 fn hash(p: vec2) -> f32 { fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453) }
+@within(4)
 fn lum(c: vec3) -> f32 { dot(c, vec3(0.2126, 0.7152, 0.0722)) }
+@within(4)
 fn turn(q: vec4, v: vec3) -> vec3 { v + 2.0 * cross(q.xyz, cross(q.xyz, v) + v * q.w) }
 /// Colours are kept squeezed below 1 until the last pass, so that smoothing
 /// an edge between sun and shade looks right.
+@within(4)
 fn squeeze(c: vec3) -> vec3 { c / (1.0 + max(c.x, max(c.y, c.z))) }
+@within(4)
 fn unsqueeze(c: vec3) -> vec3 { c / max(1.0 - max(c.x, max(c.y, c.z)), 0.004) }
 /// A stripe of half width `w` around 0, smooth over one pixel.
+@within(4)
 fn stripe(x: f32, w: f32, px: f32) -> f32 { s01((w - abs(x)) / max(px, 0.0001) + 0.5) }
 
 // ---------------------------------------------------------------- sky, haze
 
+@within(4)
 fn sky(frame: Frame, d: vec3) -> vec3 {
     let y = max(d.y, 0.0)
     let c = max(dot(d, frame.sun.xyz), 0.0)
@@ -72,6 +83,7 @@ fn sky(frame: Frame, d: vec3) -> vec3 {
     col
 }
 
+@within(4)
 fn cloud(p: vec2,
     noise_map: texture2d<f32>,
     tile_sampler: sampler) -> f32 {
@@ -81,6 +93,7 @@ fn cloud(p: vec2,
     a * 0.58 + b * 0.28 + c * 0.14
 }
 
+@within(4)
 fn sky_full(frame: Frame, d: vec3, disc: f32,
     noise_map: texture2d<f32>,
     tile_sampler: sampler) -> vec3 {
@@ -109,6 +122,7 @@ fn sky_full(frame: Frame, d: vec3, disc: f32,
 }
 
 /// Air between the eye and `w`: thicker near the ground, warm towards the sun.
+@within(4)
 fn haze(frame: Frame, col: vec3, w: vec3) -> vec3 {
     let v = w - frame.cam.xyz
     let dist = v.len()
@@ -121,6 +135,7 @@ fn haze(frame: Frame, col: vec3, w: vec3) -> vec3 {
 
 // ---------------------------------------------------------------- shadow
 
+@within(4)
 fn shade_near(p: vec3,
     near_shadow: depth_texture2d,
     depth_sampler: comparison_sampler) -> f32 {
@@ -128,6 +143,7 @@ fn shade_near(p: vec3,
     (near_shadow.compare(depth_sampler, p.xy + vec2(0.0 - t, 0.0 - t * 0.4), p.z) + near_shadow.compare(depth_sampler, p.xy + vec2(t * 0.4, 0.0 - t), p.z) +
         near_shadow.compare(depth_sampler, p.xy + vec2(t, t * 0.4), p.z) + near_shadow.compare(depth_sampler, p.xy + vec2(0.0 - t * 0.4, t), p.z)) * 0.25
 }
+@within(4)
 fn shade_far(p: vec3,
     far_shadow: depth_texture2d,
     depth_sampler: comparison_sampler) -> f32 {
@@ -135,6 +151,7 @@ fn shade_far(p: vec3,
     (far_shadow.compare(depth_sampler, p.xy + vec2(0.0 - t, 0.0 - t * 0.4), p.z) + far_shadow.compare(depth_sampler, p.xy + vec2(t * 0.4, 0.0 - t), p.z) +
         far_shadow.compare(depth_sampler, p.xy + vec2(t, t * 0.4), p.z) + far_shadow.compare(depth_sampler, p.xy + vec2(0.0 - t * 0.4, t), p.z)) * 0.25
 }
+@within(4)
 fn shadow(frame: Frame, w: vec3, n: vec3,
     near_shadow: depth_texture2d,
     far_shadow: depth_texture2d,
@@ -154,6 +171,7 @@ fn shadow(frame: Frame, w: vec3, n: vec3,
 
 // ---------------------------------------------------------------- light
 
+@within(4)
 fn ambient(frame: Frame, n: vec3) -> vec3 {
     let up = n.y * 0.5 + 0.5
     let side = 0.5 + 0.5 * dot(n, (frame.sun.xyz * vec3(1.0, 0.0, 1.0)).normalize())
@@ -161,6 +179,7 @@ fn ambient(frame: Frame, n: vec3) -> vec3 {
     let under = frame.sunc.xyz * 0.030 + frame.gnd.xyz * 0.16
     mix(under, over, up)
 }
+@within(4)
 fn ggx(n: vec3, v: vec3, l: vec3, rough: f32) -> f32 {
     let h = (v + l).normalize()
     let a = max(rough * rough, 0.0025)
@@ -173,12 +192,14 @@ fn ggx(n: vec3, v: vec3, l: vec3, rough: f32) -> f32 {
 }
 /// How much of the surroundings a surface mirrors: scale and bias on its base
 /// reflectance.
+@within(4)
 fn mirror(rough: f32, nv: f32) -> vec2 {
     let r = vec4(rough * -1.0 + 1.0, rough * -0.0275 + 0.0425, rough * -0.572 + 1.04, rough * 0.022 - 0.04)
     let a = min(r.x * r.x, exp(nv * -6.4327)) * r.x + r.y
     vec2(a * -1.04 + r.z, a * 1.04 + r.w)
 }
 /// A lit surface. `f0` is what it reflects head on.
+@within(4)
 fn lit(frame: Frame, alb: vec3, f0: vec3, rough: f32, n: vec3, w: vec3, ao: f32, sh: f32,
     sky_reflection: texturecube<f32>,
     edge_sampler: sampler) -> vec3 {
@@ -193,6 +214,7 @@ fn lit(frame: Frame, alb: vec3, f0: vec3, rough: f32, n: vec3, w: vec3, ao: f32,
         f0 * (frame.sunc.xyz * (ggx(n, v, l, rough) * sh)) + env * ((f0 * e.x + vec3(e.y, e.y, e.y)) * occ)
 }
 /// Lacquer over a surface already lit as `under`.
+@within(4)
 fn lacquer(frame: Frame, under: vec3, rough: f32, n: vec3, w: vec3, ao: f32, sh: f32,
     sky_reflection: texturecube<f32>,
     edge_sampler: sampler) -> vec3 {
@@ -204,6 +226,7 @@ fn lacquer(frame: Frame, under: vec3, rough: f32, n: vec3, w: vec3, ao: f32, sh:
     let occ = s01(ao * 1.4 - 0.05)
     under * (1.0 - f) + env * (f * occ) + frame.sunc.xyz * (min(ggx(n, v, frame.sun.xyz, rough), 60.0) * sh * 0.045)
 }
+@within(4)
 fn done(frame: Frame, col: vec3, w: vec3) -> vec4 {
     let z = dot(w - frame.cam.xyz, frame.f.xyz)
     vec4(squeeze(max(haze(frame, col, w), vec3(0.0, 0.0, 0.0))), min(2.0 / max(z, 0.01), 4.0))
@@ -211,22 +234,26 @@ fn done(frame: Frame, col: vec3, w: vec3) -> vec4 {
 
 // ---------------------------------------------------------------- meshes
 
+@within(4)
 fn place(frame: Frame, p: vec3, n: vec3, uv: vec2, m: vec4, a: vec4, q: vec4, k: vec4) -> Vary {
     let w = a.xyz + turn(q, p * a.w)
     Vary { clip: frame.vp * vec4(w, 1.0), w: w, n: turn(q, n), uv: uv, m: m, k: k, l: p, ln: n }
 }
 @gpu(vertex)
+@within(4)
 pub fn v01_mesh(@location(0) p: vec3, @location(1) n: vec3, @location(2) uv: vec2, @location(3) m: vec4,
     @location(4) a: vec4, @location(5) q: vec4, @location(6) k: vec4, @binding(0, 0) @uniform frame: Frame) -> Vary {
     place(frame, p, n, uv, m, a, q, k)
 }
 /// The same mesh, position only, for shadows.
 @gpu(vertex)
+@within(4)
 pub fn v02_depth(@location(0) p: vec3, @location(4) a: vec4, @location(5) q: vec4, @binding(0, 0) @uniform frame: Frame) -> @builtin(position) vec4 {
     frame.vp * vec4(a.xyz + turn(q, p * a.w), 1.0)
 }
 /// Leaves sway.
 @gpu(vertex)
+@within(4)
 pub fn v03_leaf(@location(0) p: vec3, @location(1) n: vec3, @location(2) uv: vec2, @location(3) m: vec4,
     @location(4) a: vec4, @location(5) q: vec4, @location(6) k: vec4, @binding(0, 0) @uniform frame: Frame) -> Vary {
     let t = frame.cam.w * 1.7 + a.x * 0.13 + a.z * 0.11
@@ -237,12 +264,14 @@ pub fn v03_leaf(@location(0) p: vec3, @location(1) n: vec3, @location(2) uv: vec
 // ---------------------------------------------------------------- sky
 
 @gpu(vertex)
+@within(4)
 pub fn v04_screen(@builtin(vertex_index) i: u32) -> Flat {
     let x = if i == 1u32 { 3.0 } else { -1.0 }
     let y = if i == 2u32 { -3.0 } else { 1.0 }
     Flat { clip: vec4(x, y, 0.0, 1.0), uv: vec2(x * 0.5 + 0.5, 0.5 - y * 0.5) }
 }
 @gpu(fragment)
+@within(4)
 pub fn f04_sky(i: Flat, @binding(0, 0) @uniform frame: Frame,
     @binding(1, 0) noise_map: texture2d<f32>,
     @binding(2, 0) tile_sampler: sampler) -> @location(0) vec4 {
@@ -252,6 +281,7 @@ pub fn f04_sky(i: Flat, @binding(0, 0) @uniform frame: Frame,
 
 // ---------------------------------------------------------------- the car
 
+@within(4)
 fn weave(uv: vec2) -> f32 {
     // Two-over-two twill: which way the thread on top runs.
     let c = floor(uv)
@@ -260,6 +290,7 @@ fn weave(uv: vec2) -> f32 {
 }
 
 @gpu(fragment)
+@within(4)
 pub fn f03_car(i: Vary, @binding(0, 0) @uniform frame: Frame,
     @binding(1, 0) noise_map: texture2d<f32>,
     @binding(1, 1) paint_atlas: texture2d<f32>,
@@ -432,6 +463,7 @@ pub fn f03_car(i: Vary, @binding(0, 0) @uniform frame: Frame,
 
 /// The soft dark patch a car leaves under itself where no sky reaches.
 @gpu(fragment)
+@within(4)
 pub fn f07_under(i: Vary, @binding(0, 0) @uniform frame: Frame) -> @location(0) vec4 {
     let p = i.l
     let q = abs(vec2(p.x, p.z))
@@ -445,6 +477,7 @@ pub fn f07_under(i: Vary, @binding(0, 0) @uniform frame: Frame) -> @location(0) 
 // ---------------------------------------------------------------- the ground
 
 /// Bend a normal by the slope of a height seen on screen.
+@within(4)
 fn bump(w: vec3, n: vec3, h: f32) -> vec3 {
     let px = dpdx(w)
     let py = dpdy(w)
@@ -456,9 +489,11 @@ fn bump(w: vec3, n: vec3, h: f32) -> vec3 {
     let g = (a * hx + b * hy) * signum(det)
     (n * abs(det) - g).normalize()
 }
+@within(4)
 fn signum(x: f32) -> f32 { if x < 0.0 { -1.0 } else { 1.0 } }
 
 /// Noise over open country: two turned copies, so that no pattern repeats.
+@within(4)
 fn wide(p: vec2, k: f32,
     noise_map: texture2d<f32>,
     tile_sampler: sampler) -> vec4 {
@@ -468,6 +503,7 @@ fn wide(p: vec2, k: f32,
 }
 /// Tarmac. `uv` is metres from the middle and metres along the lap; `half` is
 /// half the road; `line` is where the cars drive.
+@within(4)
 fn tarmac(uv: vec2, uv_dx: vec2, uv_dy: vec2, half: f32, line: f32, dist: f32,
     noise_map: texture2d<f32>,
     tile_sampler: sampler) -> vec4 {
@@ -492,6 +528,7 @@ fn tarmac(uv: vec2, uv_dx: vec2, uv_dy: vec2, half: f32, line: f32, dist: f32,
 }
 
 @gpu(fragment)
+@within(4)
 pub fn f01_ground(i: Vary, @binding(0, 0) @uniform frame: Frame,
     @binding(1, 0) noise_map: texture2d<f32>,
     @binding(1, 4) sky_reflection: texturecube<f32>,
@@ -638,6 +675,7 @@ pub fn f01_ground(i: Vary, @binding(0, 0) @uniform frame: Frame,
 
 // ---------------------------------------------------------------- buildings, stands, walls
 
+@within(4)
 fn person(uv: vec2, t: f32) -> vec4 {
     // One cell is one seat: a head over shoulders, in a colour of its own.
     let c = floor(uv)
@@ -657,6 +695,7 @@ fn person(uv: vec2, t: f32) -> vec4 {
 }
 
 /// Colours a model carries itself; 0 takes the colour of the instance.
+@within(4)
 fn pal(n: f32) -> vec3 {
     if n < 1.5 { return vec3(0.72, 0.71, 0.68) }
     if n < 2.5 { return vec3(0.035, 0.037, 0.042) }
@@ -669,6 +708,7 @@ fn pal(n: f32) -> vec3 {
     vec3(0.95, 0.80, 0.55)
 }
 @gpu(fragment)
+@within(4)
 pub fn f02_props(i: Vary, @binding(0, 0) @uniform frame: Frame,
     @binding(1, 0) noise_map: texture2d<f32>,
     @binding(1, 1) paint_atlas: texture2d<f32>,
@@ -837,6 +877,7 @@ pub fn f02_props(i: Vary, @binding(0, 0) @uniform frame: Frame,
 
 /// Wire fence: blended, because no pixel is as thin as the wire.
 @gpu(fragment)
+@within(4)
 pub fn f08_fence(i: Vary, @binding(0, 0) @uniform frame: Frame,
     @binding(1, 5) near_shadow: depth_texture2d,
     @binding(1, 6) far_shadow: depth_texture2d,
@@ -858,6 +899,7 @@ pub fn f08_fence(i: Vary, @binding(0, 0) @uniform frame: Frame,
 // ---------------------------------------------------------------- leaves
 
 @gpu(fragment)
+@within(4)
 pub fn f05_leaf(i: Vary, @binding(0, 0) @uniform frame: Frame,
     @binding(1, 3) leaf_map: texture2d<f32>,
     @binding(1, 5) near_shadow: depth_texture2d,
@@ -883,10 +925,12 @@ pub fn f05_leaf(i: Vary, @binding(0, 0) @uniform frame: Frame,
 @copy
 struct Cut { @builtin(position) clip: vec4, @location(0) uv: vec2 }
 @gpu(vertex)
+@within(4)
 pub fn v06_leafdepth(@location(0) p: vec3, @location(2) uv: vec2, @location(4) a: vec4, @location(5) q: vec4, @binding(0, 0) @uniform frame: Frame) -> Cut {
     Cut { clip: frame.vp * vec4(a.xyz + turn(q, p * a.w), 1.0), uv: uv }
 }
 @gpu(fragment)
+@within(4)
 pub fn f06_leafdepth(i: Cut,
     @binding(1, 3) leaf_map: texture2d<f32>,
     @binding(2, 0) tile_sampler: sampler) {
@@ -896,6 +940,7 @@ pub fn f06_leafdepth(i: Cut,
 // ---------------------------------------------------------------- the sea
 
 @gpu(fragment)
+@within(4)
 pub fn f09_sea(i: Vary, @binding(0, 0) @uniform frame: Frame,
     @binding(1, 0) noise_map: texture2d<f32>,
     @binding(1, 5) near_shadow: depth_texture2d,
@@ -941,6 +986,7 @@ pub fn f09_sea(i: Vary, @binding(0, 0) @uniform frame: Frame,
 struct Puff { @builtin(position) clip: vec4, @location(0) uv: vec2, @location(1) c: vec4, @location(2) w: vec3, @location(3) k: vec2 }
 /// a: place, size. b: colour, strength. c: stretch along the velocity, kind.
 @gpu(vertex)
+@within(4)
 pub fn v10_puff(@builtin(vertex_index) i: u32, @location(0) a: vec4, @location(1) b: vec4, @location(2) c: vec4, @binding(0, 0) @uniform frame: Frame) -> Puff {
     let x = if i == 1u32 || i == 2u32 || i == 4u32 { 1.0 } else { -1.0 }
     let y = if i == 2u32 || i == 4u32 || i == 5u32 { 1.0 } else { -1.0 }
@@ -963,6 +1009,7 @@ pub fn v10_puff(@builtin(vertex_index) i: u32, @location(0) a: vec4, @location(1
 /// Kinds, in k.x: 0 smoke, 1 spark, 2 an arrow painted in light, 3 rubber
 /// left on the road, 4 a lamp.
 @gpu(fragment)
+@within(4)
 pub fn f10_puff(i: Puff, @binding(0, 0) @uniform frame: Frame,
     @binding(1, 0) noise_map: texture2d<f32>,
     @binding(2, 0) tile_sampler: sampler) -> @location(0) vec4 {
@@ -1008,6 +1055,7 @@ struct Ink { @builtin(position) clip: vec4, @location(0) p: vec2, @location(1) h
 /// a: middle and half size. b: colour at the top. c: colour at the bottom.
 /// d: turn (cosine, sine), kind and corner radius. e: numbers for the kind.
 @gpu(vertex)
+@within(4)
 pub fn v11_ink(@builtin(vertex_index) i: u32, @location(0) a: vec4, @location(1) b: vec4, @location(2) c: vec4, @location(3) d: vec4, @location(4) e: vec4, @binding(0, 0) @uniform frame: Frame) -> Ink {
     let x = if i == 1u32 || i == 2u32 || i == 4u32 { 1.0 } else { -1.0 }
     let y = if i == 2u32 || i == 4u32 || i == 5u32 { 1.0 } else { -1.0 }
@@ -1021,6 +1069,7 @@ pub fn v11_ink(@builtin(vertex_index) i: u32, @location(0) a: vec4, @location(1)
     Ink { clip: vec4(s.x * frame.res.z * 2.0 - 1.0, 1.0 - s.y * frame.res.w * 2.0, 0.0, 1.0), p: q, h: a.zw, c: mix(b, c, s01(f.x)), d: d, k: e }
 }
 @gpu(fragment)
+@within(4)
 pub fn f11_ink(i: Ink) -> @location(0) vec4 {
     let kind = i.d.z
     let r = i.d.w
@@ -1052,8 +1101,10 @@ pub fn f11_ink(i: Ink) -> @location(0) vec4 {
 
 // ---------------------------------------------------------------- textures made at the start
 
+@within(4)
 fn ihash(x: f32, y: f32, s: f32) -> f32 { fract(sin(x * 127.1 + y * 311.7 + s * 74.7) * 43758.5453) }
 /// Noise that repeats every `per` cells.
+@within(4)
 fn tnoise(p: vec2, per: f32, s: f32) -> f32 {
     let c = floor(p)
     let f = fract(p)
@@ -1064,6 +1115,7 @@ fn tnoise(p: vec2, per: f32, s: f32) -> f32 {
     let y1 = (c.y + 1.0) % per
     mix(mix(ihash(x0, y0, s), ihash(x1, y0, s), u.x), mix(ihash(x0, y1, s), ihash(x1, y1, s), u.x), u.y)
 }
+@within(4)
 fn tfbm(uv: vec2, per: f32, s: f32) -> f32 {
     let mut a = 0.5
     let mut n = 0.0
@@ -1078,6 +1130,7 @@ fn tfbm(uv: vec2, per: f32, s: f32) -> f32 {
     t / n
 }
 /// Distance to the nearest of one point per cell, repeating.
+@within(4)
 fn tcell(p: vec2, per: f32, s: f32) -> f32 {
     let c = floor(p)
     let mut best = 9.0
@@ -1092,6 +1145,7 @@ fn tcell(p: vec2, per: f32, s: f32) -> f32 {
 }
 /// x: grain. y, z: two independent fractal noises. w: pebbles.
 @gpu(fragment)
+@within(4)
 pub fn f12_noise(i: Flat) -> @location(0) vec4 {
     let g = tnoise(i.uv * 256.0, 256.0, 1.0) * 0.55 + tnoise(i.uv * 128.0, 128.0, 2.0) * 0.45
     let y = tfbm(i.uv, 4.0, 11.0)
@@ -1102,6 +1156,7 @@ pub fn f12_noise(i: Flat) -> @location(0) vec4 {
 
 /// Four kinds of foliage, one to a quarter: pine needles, broad leaves,
 /// cypress, palm frond.
+@within(4)
 fn leaf_at(p: vec2, kind: u32) -> vec2 {
     let mut shade = 0.0
     let mut a = 0.0
@@ -1140,6 +1195,7 @@ fn leaf_at(p: vec2, kind: u32) -> vec2 {
     vec2(shade, a)
 }
 @gpu(fragment)
+@within(4)
 pub fn f13_leaf(i: Flat) -> @location(0) vec4 {
     let q = i.uv * 2.0
     let p = fract(q)
@@ -1161,12 +1217,14 @@ pub fn f13_leaf(i: Flat) -> @location(0) vec4 {
 // ---------------------------------------------------------------- after the scene
 
 @gpu(fragment)
+@within(4)
 pub fn f20_copy(i: Flat,
     @binding(1, 7) source_image: texture2d<f32>,
     @binding(2, 1) edge_sampler: sampler) -> @location(0) vec4 { source_image.sample_level(edge_sampler, i.uv, 0.0) }
 
 /// Half size, keeping what is brighter than the picture will show.
 @gpu(fragment)
+@within(4)
 pub fn f21_bright(i: Flat, @binding(0, 0) @uniform frame: Frame,
     @binding(1, 7) source_image: texture2d<f32>,
     @binding(2, 1) edge_sampler: sampler) -> @location(0) vec4 {
@@ -1180,8 +1238,10 @@ pub fn f21_bright(i: Flat, @binding(0, 0) @uniform frame: Frame,
     }
     vec4(c, 1.0)
 }
+@within(4)
 fn min3(c: vec3, m: f32) -> vec3 { min(c, vec3(m, m, m)) }
 @gpu(fragment)
+@within(4)
 pub fn f22_down(i: Flat, @binding(0, 0) @uniform frame: Frame,
     @binding(1, 7) source_image: texture2d<f32>,
     @binding(2, 1) edge_sampler: sampler) -> @location(0) vec4 {
@@ -1192,6 +1252,7 @@ pub fn f22_down(i: Flat, @binding(0, 0) @uniform frame: Frame,
     vec4(c * 0.125, 1.0)
 }
 @gpu(fragment)
+@within(4)
 pub fn f23_up(i: Flat, @binding(0, 0) @uniform frame: Frame,
     @binding(1, 7) source_image: texture2d<f32>,
     @binding(2, 1) edge_sampler: sampler) -> @location(0) vec4 {
@@ -1204,12 +1265,14 @@ pub fn f23_up(i: Flat, @binding(0, 0) @uniform frame: Frame,
 }
 
 /// Film response (Hill's fit of ACES), which keeps hot colours from clipping.
+@within(4)
 fn film(c: vec3) -> vec3 {
     let a = vec3(dot(c, vec3(0.59719, 0.35458, 0.04823)), dot(c, vec3(0.07600, 0.90834, 0.01566)), dot(c, vec3(0.02840, 0.13383, 0.83777)))
     let b = (a * (a + vec3(0.0245786, 0.0245786, 0.0245786)) - vec3(0.000090537, 0.000090537, 0.000090537)) /
         (a * (0.983729 * a + vec3(0.4329510, 0.4329510, 0.4329510)) + vec3(0.238081, 0.238081, 0.238081))
     vec3(dot(b, vec3(1.60475, -0.53108, -0.07367)), dot(b, vec3(-0.10208, 1.10813, -0.00605)), dot(b, vec3(-0.00327, -0.07276, 1.07602)))
 }
+@within(4)
 fn curve(x: f32) -> f32 {
     let c = s01(x)
     if c < 0.0031308 { c * 12.92 } else { 1.055 * pow(c, 0.4166667) - 0.055 }
@@ -1217,6 +1280,7 @@ fn curve(x: f32) -> f32 {
 
 /// Motion blur, bloom, film, grain. fx: exposure, bloom, shutter, vignette.
 @gpu(fragment)
+@within(4)
 pub fn f24_final(i: Flat, @binding(0, 0) @uniform frame: Frame,
     @binding(1, 7) source_image: texture2d<f32>,
     @binding(1, 8) bloom_image: texture2d<f32>,
