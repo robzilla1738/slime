@@ -1,5 +1,133 @@
 # M02 · Gradients of any function
 
+## M02 cost update through #427
+
+**M02 remains open.** All 50 programs pass the VM, JIT and native O3 correctness comparisons. The 3× whole-call VM step target still passes for **43 of 50**. All primal counts match [#416](#m02-cost-update-through-416). Only two reverse counts changed.
+
+| Case | Primal | Reverse #416 | Reverse #424 | Reverse #427 | Latest ratio | 3× |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `lp02_proj15_cp512` | 329 | 1,906 | 1,810 | 1,691 | 5.140× | Miss |
+| `lp03_proj30_cp1024` | 644 | 3,552 | 3,372 | 3,133 | 4.865× | Miss |
+
+The other five misses are `u11_abs` (2→7), `u12_asin` and `u13_acos` (2→8 each), `b05_pow` (2→11), and `b06_atan2` (2→14), the largest ratio at 7.000×.
+
+- #424 (`81a5976d`) groups stable fields into a single frame write. Reads with a later overwrite before the grouped write remain separate. Against `a6301774`, the 57-trip stable case fell from 4,905 to 4,683 steps. The overwritten control stayed at 4,961. Both retained the 512-byte limit. Independent reviewer `6a528885` checked 36 inputs with earlier fields and intervening writes.
+- #427 (`a084f471`) shares one insertion routine between single and multiple loops. Slot zero remains pinned. A buffer of capacity C with stride S fills before iteration C·S. Compaction retains even indices and doubles the stride. C·S is therefore aligned exactly when C is even. The code avoids a second alignment test and writes checked counter arithmetic directly to the local. The generated loops stay shared, with no extra slots or unrolling.
+
+The 33-trip controls at `fd84b59b` had correct results but failed all four cost comparisons. At #427 all 192 primal and derivative pairs pass and every measured loop uses fewer blocks and steps. Independent `ca2e98be` passed 120 seeded f32 comparisons across one to five slots and descending nonunit trip counts.
+
+| Workload | Budget B | Slots | Steps before | Steps after | Blocks before | Blocks after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 33 trips | 96 | 1 | 7,533 | 7,103 | 54 | 51 |
+| 33 trips | 256 | 3 | 2,466 | 2,235 | 60 | 57 |
+| 33 trips | 320 | 4 | 2,390 | 2,155 | 60 | 57 |
+| 3 × 33 trips | 832 | 3, 2 | 15,525 | 14,608 | 193 | 184 |
+
+For the separate 73-trip controls, #424 retained the #416 counts. At #427 pinned, three-slot and four-slot cases measured 59,677, 7,271 and 6,503 steps respectively. The 57-trip stable and overwritten cases took 4,271 and 4,549 steps at the same 512-byte charge.
+
+### Elapsed ratios through #427
+
+Both combined trees passed focused strict Clippy. The #424 tree `6b4582c0c8fe692734b9438b44aa39cb12107109` passed 58 debug checks across 27 suites and 16 release checks across four suites. The #427 tree `4bb124d46c5be30607e877aee730ea0de63d008c` passed 62 debug checks across 28 suites and 20 release checks across five suites. Runs used a shared machine. Warm medians and maxima cover five repeats per tree. The separate uncombined #427 builder run at `47b9f0a1` recorded 4.527× for native O3 in debug.
+
+| Tree and workload | Debug | Release first | Warm release median | Warm release worst |
+| --- | ---: | ---: | ---: | ---: |
+| #424 VM polynomial, degree 6 | 2.31× | 2.42× | 2.38× | 2.46× |
+| #424 VM projectile 50 | 2.89× | 3.20× | 3.20× | 3.28× |
+| #424 VM projectile 100 | 2.96× | 3.17× | 3.13× | 3.16× |
+| #424 Backend projectile 100, VM | 2.87× | 3.07× | 3.03× | 3.24× |
+| #424 Backend projectile 100, JIT | 1.84× | 2.13× | 2.07× | 2.21× |
+| #424 Backend projectile 100, native O3 | 2.281× | 2.139× | 2.227× | 2.252× |
+| #427 VM polynomial, degree 6 | 2.30× | 2.41× | 2.42× | 2.51× |
+| #427 VM projectile 50 | 3.01× | 3.15× | 3.14× | 3.27× |
+| #427 VM projectile 100 | 3.06× | 3.33× | 3.15× | 3.43× |
+| #427 Backend projectile 100, VM | 3.03× | 3.05× | 3.17× | 3.82× |
+| #427 Backend projectile 100, JIT | 1.81× | 2.26× | 2.12× | 2.55× |
+| #427 Backend projectile 100, native O3 | 2.231× | 2.162× | 2.242× | 2.392× |
+
+Both trees exceeded the limit for all three VM projectile warm medians. The worst warm ratio was 3.82× on the #427 VM backend. Warm JIT and native O3 measurements stayed below 3×.
+
+### Reproduction through #427
+
+Run from the repository root with the pinned toolchain. Use the [50-case step probe](#reproduction) after the debug build. To check #424 separately, omit the last merge, omit `--test m02_checkpoint_compaction`, and set the job count to two.
+
+```sh
+git worktree add --detach ../m02-verify-compaction d917908b
+cd ../m02-verify-compaction
+for revision in 8ba261ab 2d6413b3 e1b54115 c0dcfb13 c0644575 da23c883 e5b6110b 960a40f7 1c472957 9da574d7 72874ac2 7a2cf088 ab7031fc 53acdff9 96d50479 ce142de2 452a6944 12c78fcb b96406f5 81a5976d a084f471
+do
+  git merge --no-edit "$revision" || exit 1
+done
+git rev-parse 'HEAD^{tree}'
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=1
+cargo clippy --locked --offline -p slime-mir -p slime-vm -p slime-lower --lib --test m02_checkpoint_compaction --test m02_checkpoint_frames --test m02_checkpoint_lookup --test m02_borrow_schedule --test m02_checkpoint_schedule --test m02_scalar_intrinsics --test m02_scalar_guards --test m02_scalar_math --test m02_scalar_fields --test m02_constant_extrema --test m02_scalar_paths --test m02_static_series --test m02_short_loop --test m02_scalar_storage --test c7_review_compact_tape --test c7_review_mixed_tape --test c7_review_scalar_seed --test c7_review_trip_boundaries --no-deps -- -D warnings
+cargo test --locked --offline -p slime-lower -p slime-mir -p slime-vm --test c7_review_m02_tape --test c7_review_m02_cost --test c7_m02_budget --test c7_m02_triangular --test m02_saved_tape --test m02_counted_tape --test m02_checkpoint_compaction --test m02_checkpoint_frames --test m02_checkpoint_lookup --test m02_borrow_schedule --test m02_checkpoint_schedule --test m02_scalar_intrinsics --test m02_scalar_guards --test m02_scalar_math --test m02_scalar_fields --test m02_scalar_paths --test m02_constant_extrema --test m02_static_series --test m02_short_loop --test m02_scalar_storage --test c7_review_compact_tape --test c7_review_mixed_tape --test c7_review_scalar_seed --test c7_review_trip_boundaries --test m02_autodiff --test m02_review_adversarial --test m02_fifty_backend_parity --test m02_ad_alias_and_adj --no-fail-fast -- --test-threads=1 --nocapture
+cargo test --release --locked --offline -p slime-lower -p slime-vm --test m02_checkpoint_compaction --test m02_checkpoint_frames --test m02_fifty_backend_parity --test m02_autodiff --test m02_review_adversarial -- --nocapture --test-threads=1
+for run in 1 2 3 4 5
+do
+  cargo test --release --locked --offline -p slime-lower -p slime-vm --test m02_fifty_backend_parity --test m02_autodiff -- --nocapture --test-threads=1 fifty_programs_match_richardson_fd reverse_pass_cost_ratio_report_and_budget
+done
+```
+
+Use independent worktrees from the repository root to check the two original failing controls followed by the two reviewer cases.
+
+```sh
+git worktree add --detach ../m02-red-frame a6301774
+git worktree add --detach ../m02-red-checkpoint fd84b59b
+git worktree add --detach ../m02-review-frame 6a528885
+git worktree add --detach ../m02-review-checkpoint ca2e98be
+(cd ../m02-red-frame && cargo test --locked --offline -p slime-lower --test m02_checkpoint_frames -- --test-threads=1 --nocapture)
+(cd ../m02-red-checkpoint && cargo test --locked --offline -p slime-lower --test m02_checkpoint_compaction -- --test-threads=1 --nocapture)
+(cd ../m02-review-frame && cargo test --locked --offline -p slime-vm --test c7_review_frame_fields -- --test-threads=1 --nocapture)
+(cd ../m02-review-checkpoint && cargo test --locked --offline -p slime-lower --test c7_review_descending_checkpoint -- --test-threads=1 --nocapture)
+```
+
+### Replay after a post-loop assignment
+
+The 50 programs missed a separate correctness defect. At x = −0.25 and 33 trips, a loop repeatedly evaluated `y = y * gain + 0.125` with an initial `gain = x * x + 0.25`. Assigning `gain = x + 1` after exit and returning `y + gain` left the primal at 0.9318181818181818 but corrupted replay. The #427 combined tree returned a derivative of 0.8677681080254998.
+
+The first red case `7c3ce2ed` accumulated the two contributions of the square separately. Corrected test `47714040` follows the compiler's existing `t + t` rule for `x * x` before accumulating the result. Its exact reference is `(1 + dy) + (dg * x + dg * x)`, where dy and dg accumulate derivatives of the loop relative to its initial y and gain. At the failing input this gives 0.8677685950413229. The same defect remained after correcting the grouping.
+
+#428 (`ef8574c4`) includes values overwritten after exit when determining the checkpoint layout. At 512 bytes, 70 exact result pairs passed. The overwritten case charged 504 bytes. Its smallest working budget is 112 bytes, comprising three 24-byte frames, 32 bytes of state and an 8-byte return value. A limit of 111 failed with `E_AD_BUDGET_EXCEEDED`. Independent `9c9a37ba` checked 10 f32 VJPs with a conditional write and seed 1.5.
+
+#430 (`47ef56fc`) omits a frame field for an entry-only float that cannot be mutated through a borrow. The red case `889c0cc5` retained a 24-byte frame. The overwritten case kept its exact result and storage checks. Independent `09a327e9` compared 20 f32 VJPs at seed −1.5 and verified that only the unmodified scalar has a smaller frame.
+
+| 512-byte case, 73 trips | Frame B | Window | Charge B | Reverse steps |
+| --- | ---: | ---: | ---: | ---: |
+| Entry only, #428 | 24 | 12 | 512 | 4,874 |
+| Entry only, #430 | 16 | 19 | 512 | 4,507 |
+| Overwritten after exit, both | 24 | 12 | 504 | 4,850 |
+
+These two builder branches each passed 35 debug tests across 13 suites and strict Clippy on the affected tests. Their 50 step rows matched the separate #427 builder branch. These measurements are separate from the combined trees above. VM, JIT and native O3 debug elapsed ratios were 2.99×, 1.90× and 4.684× for #428, then 3.09×, 1.65× and 5.260× for #430.
+
+#433 (`883bea25`) verified 120 exact pairs for nested and sequential loops over 0, 1, 2, 7, 33 and 65 trips. The multiple-loop planner already retains all read values that may be changed. At limits of 1,024 and 1,536 bytes, sequential loops charged 1,021 and 1,533 bytes. Nested loops charged 955 and 1,515 bytes.
+
+### Reproduction for the overwrite controls
+
+Start at the repository root. Both red revisions are expected to fail one case. The remaining commands check the fixes and review cases.
+
+```sh
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=1
+git worktree add --detach ../m02-red-replay-state 47714040
+git worktree add --detach ../m02-red-entry-scalar 889c0cc5
+(cd ../m02-red-replay-state && cargo test --locked --offline -p slime-lower --test m02_checkpoint_invariant -- --nocapture)
+(cd ../m02-red-entry-scalar && cargo test --locked --offline -p slime-lower --test m02_checkpoint_invariant -- --nocapture)
+for revision in ef8574c4 47ef56fc
+do
+  git worktree add --detach "../m02-verify-$revision" "$revision" || exit 1
+  (
+    cd "../m02-verify-$revision" || exit 1
+    cargo test --locked --offline -p slime-lower -p slime-vm -p slime-mir --test m02_checkpoint_invariant --test m02_checkpoint_compaction --test m02_checkpoint_frames --test m02_checkpoint_lookup --test m02_borrow_schedule --test m02_checkpoint_schedule --test m02_ad_alias_and_adj --test c7_m02_budget --test c7_m02_triangular --test m02_saved_tape --test m02_review_adversarial --test m02_autodiff --test m02_fifty_backend_parity --no-fail-fast -- --test-threads=1 --nocapture || exit 1
+    cargo clippy --offline --locked -p slime-lower --test m02_checkpoint_invariant --test m02_checkpoint_compaction --test m02_checkpoint_frames --no-deps -- -D warnings
+  ) || exit 1
+done
+git worktree add --detach ../m02-verify-nested 883bea25
+(cd ../m02-verify-nested && cargo test --locked --offline -p slime-lower --test m02_replay_multi_overwrite -- --nocapture)
+git worktree add --detach ../m02-verify-entry-review 09a327e9
+(cd ../m02-verify-entry-review && cargo test --locked --offline -p slime-lower --test c7_review_entry_scalar -- --nocapture)
+git worktree add --detach ../m02-verify-exit-branch 9c9a37ba
+(cd ../m02-verify-exit-branch && cargo test --locked --offline -p slime-lower --test c7_review_post_loop_branch -- --nocapture)
+```
+
 ## M02 cost update through #416
 
 **M02 remains open.** All 50 programs still agree with the correctness oracle on VM, JIT and native O3. **43 of 50** now satisfy the 3× whole-call VM step target. All primal counts are unchanged. The table shows all three changes from [#407](#m02-cost-update-through-407).
