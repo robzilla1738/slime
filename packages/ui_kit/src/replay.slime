@@ -1,0 +1,215 @@
+//! Deterministic SLU1 UI recording journal & cross-host FNV-1a64 state checksums.
+//! Every event is plain u32 data with a chained running hash so tampered,
+//! truncated, or divergent recordings fail cleanly without mutating live state.
+
+const REPLAY_MAGIC: u32 = 0x534c5531u32
+const REPLAY_VERSION: u32 = 1u32
+const HDR: usize = 10usize
+const STRIDE: usize = 8usize
+
+const H_VER: usize = 1usize
+const H_APP: usize = 2usize
+const H_MAX: usize = 3usize
+const H_COUNT: usize = 4usize
+const H_INIT_LO: usize = 5usize
+const H_INIT_HI: usize = 6usize
+const H_HASH_LO: usize = 7usize
+const H_HASH_HI: usize = 8usize
+
+fn fnv_start() -> u64 { 0xcbf29ce484222325u64 }
+
+fn fnv_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()).wrapping_mul(0x00000100000001b3u64)
+}
+
+fn fnv_u32(h0: u64, v: u32) -> u64 {
+    let mut h = h0
+    h = fnv_byte(h, (v & 255u32).to_u8())
+    h = fnv_byte(h, ((v >> 8u32) & 255u32).to_u8())
+    h = fnv_byte(h, ((v >> 16u32) & 255u32).to_u8())
+    fnv_byte(h, ((v >> 24u32) & 255u32).to_u8())
+}
+
+pub fn fnv_u32_hash(data: [u32]) -> u64 {
+    let mut h = fnv_start()
+    let mut i = 0usize
+    while i < data.len() {
+        h = fnv_u32(h, data[i])
+        i = i + 1usize
+    }
+    h
+}
+
+pub fn fnv_u8_hash(data: [u8]) -> u64 {
+    let mut h = fnv_start()
+    let mut i = 0usize
+    while i < data.len() {
+        h = fnv_byte(h, data[i])
+        i = i + 1usize
+    }
+    h
+}
+
+fn pair_to_u64(lo: u32, hi: u32) -> u64 {
+    lo.to_u64() | (hi.to_u64() << 32u32)
+}
+
+fn seed_hash(app_id: u32, init_lo: u32, init_hi: u32) -> u64 {
+    let mut h = fnv_start()
+    h = fnv_u32(h, REPLAY_MAGIC)
+    h = fnv_u32(h, REPLAY_VERSION)
+    h = fnv_u32(h, app_id)
+    h = fnv_u32(h, init_lo)
+    fnv_u32(h, init_hi)
+}
+
+fn step_hash(
+    prev: u64,
+    tick_ms: u32,
+    kind: u32,
+    target_id: u32,
+    a: u32,
+    b: u32,
+    c: u32,
+    aux_flags: u32,
+) -> u64 {
+    let mut h = prev
+    h = fnv_u32(h, tick_ms)
+    h = fnv_u32(h, kind)
+    h = fnv_u32(h, target_id)
+    h = fnv_u32(h, a)
+    h = fnv_u32(h, b)
+    h = fnv_u32(h, c)
+    fnv_u32(h, aux_flags)
+}
+
+pub fn replay_words_impl(max_events: u32) -> u32 {
+    if max_events == 0u32 || max_events > 131072u32 { return 0u32 }
+    HDR.to_u32() + max_events * STRIDE.to_u32()
+}
+
+pub fn replay_init_impl(
+    mut buf: [u32],
+    app_id: u32,
+    max_events: u32,
+    init_lo: u32,
+    init_hi: u32,
+) -> u32 {
+    let need = replay_words_impl(max_events)
+    if need == 0u32 || buf.len() < need.to_usize() { return 0u32 }
+    let mut i = 0usize
+    let lim = need.to_usize()
+    while i < lim {
+        buf[i] = 0u32
+        i = i + 1usize
+    }
+    let h = seed_hash(app_id, init_lo, init_hi)
+    buf[0] = REPLAY_MAGIC
+    buf[H_VER] = REPLAY_VERSION
+    buf[H_APP] = app_id
+    buf[H_MAX] = max_events
+    buf[H_COUNT] = 0u32
+    buf[H_INIT_LO] = init_lo
+    buf[H_INIT_HI] = init_hi
+    buf[H_HASH_LO] = (h & 0xffffffffu64).to_u32()
+    buf[H_HASH_HI] = ((h >> 32u32) & 0xffffffffu64).to_u32()
+    1u32
+}
+
+pub fn replay_push_impl(
+    mut buf: [u32],
+    tick_ms: u32,
+    kind: u32,
+    target_id: u32,
+    a: u32,
+    b: u32,
+    c: u32,
+    aux_flags: u32,
+) -> u32 {
+    if buf.len() < HDR || buf[0] != REPLAY_MAGIC || buf[H_VER] != REPLAY_VERSION { return 0u32 }
+    let count = buf[H_COUNT]
+    let max_ev = buf[H_MAX]
+    if max_ev == 0u32 || count >= max_ev || kind == 0u32 || kind > 64u32 { return 0u32 }
+    let need = replay_words_impl(max_ev)
+    if need == 0u32 || buf.len() < need.to_usize() { return 0u32 }
+    let prev = pair_to_u64(buf[H_HASH_LO], buf[H_HASH_HI])
+    let next = step_hash(prev, tick_ms, kind, target_id, a, b, c, aux_flags)
+    let base = HDR + count.to_usize() * STRIDE
+    buf[base] = tick_ms
+    buf[base + 1usize] = kind
+    buf[base + 2usize] = target_id
+    buf[base + 3usize] = a
+    buf[base + 4usize] = b
+    buf[base + 5usize] = c
+    buf[base + 6usize] = aux_flags
+    buf[base + 7usize] = (next & 0xffffffffu64).to_u32()
+    buf[H_COUNT] = count + 1u32
+    buf[H_HASH_LO] = (next & 0xffffffffu64).to_u32()
+    buf[H_HASH_HI] = ((next >> 32u32) & 0xffffffffu64).to_u32()
+    1u32
+}
+
+pub fn replay_validate_impl(buf: [u32]) -> u32 {
+    if buf.len() < HDR || buf[0] != REPLAY_MAGIC || buf[H_VER] != REPLAY_VERSION { return 0u32 }
+    let max_ev = buf[H_MAX]
+    let count = buf[H_COUNT]
+    let need = replay_words_impl(max_ev)
+    if need == 0u32 || buf.len() < need.to_usize() || count > max_ev { return 0u32 }
+    let mut h = seed_hash(buf[H_APP], buf[H_INIT_LO], buf[H_INIT_HI])
+    let mut i = 0u32
+    while i < count {
+        let base = HDR + i.to_usize() * STRIDE
+        let kind = buf[base + 1usize]
+        if kind == 0u32 || kind > 64u32 { return 0u32 }
+        h = step_hash(h, buf[base], kind, buf[base + 2usize], buf[base + 3usize], buf[base + 4usize], buf[base + 5usize], buf[base + 6usize])
+        if buf[base + 7usize] != (h & 0xffffffffu64).to_u32() { return 0u32 }
+        i = i + 1u32
+    }
+    if buf[H_HASH_LO] != (h & 0xffffffffu64).to_u32() { return 0u32 }
+    if buf[H_HASH_HI] != ((h >> 32u32) & 0xffffffffu64).to_u32() { return 0u32 }
+    1u32
+}
+
+pub fn replay_get_impl(buf: [u32], field: u32) -> u32 {
+    if buf.len() < HDR || buf[0] != REPLAY_MAGIC { return 0u32 }
+    if field == 0u32 { return buf[H_APP] }
+    if field == 1u32 { return buf[H_MAX] }
+    if field == 2u32 { return buf[H_COUNT] }
+    if field == 3u32 { return buf[H_INIT_LO] }
+    if field == 4u32 { return buf[H_INIT_HI] }
+    if field == 5u32 { return buf[H_HASH_LO] }
+    if field == 6u32 { return buf[H_HASH_HI] }
+    if field == 7u32 { return buf[H_VER] }
+    0u32
+}
+
+pub fn replay_event_impl(buf: [u32], index: u32, field: u32) -> u32 {
+    if buf.len() < HDR || buf[0] != REPLAY_MAGIC || index >= buf[H_COUNT] || field >= STRIDE.to_u32() {
+        return 0u32
+    }
+    buf[HDR + index.to_usize() * STRIDE + field.to_usize()]
+}
+
+pub fn replay_compare_impl(a: [u32], b: [u32]) -> u32 {
+    if replay_validate_impl(a) == 0u32 || replay_validate_impl(b) == 0u32 {
+        return 0xffffffffu32
+    }
+    if a[H_APP] != b[H_APP] || a[H_INIT_LO] != b[H_INIT_LO] || a[H_INIT_HI] != b[H_INIT_HI] {
+        return 0xffffffffu32
+    }
+    let na = a[H_COUNT]
+    let nb = b[H_COUNT]
+    let lim = if na < nb { na } else { nb }
+    let mut i = 0u32
+    while i < lim {
+        let base = HDR + i.to_usize() * STRIDE
+        let mut f = 0usize
+        while f < STRIDE {
+            if a[base + f] != b[base + f] { return i + 1u32 }
+            f = f + 1usize
+        }
+        i = i + 1u32
+    }
+    if na != nb { return lim + 1u32 }
+    0u32
+}

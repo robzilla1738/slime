@@ -5,41 +5,70 @@ mod builtins;
 mod exclusivity;
 mod methods;
 
-fn grad_param_tangent_ty(ty: &Ty) -> Result<Option<Ty>, &'static str> {
-    match ty {
-        Ty::Float(FloatTy::F32 | FloatTy::F64)
-        | Ty::Vec(VecElem::F32, 2..=4)
-        | Ty::Mat(4) => Ok(Some(ty.clone())),
-        Ty::Array(elem, _) => match grad_param_tangent_ty(elem)? {
-            Some(_) => Ok(Some(ty.clone())),
-            None => Ok(None),
-        },
-        Ty::Tuple(elems) => {
-            let mut any_diff = false;
-            let mut any_non_diff = false;
-            for e in elems {
-                match grad_param_tangent_ty(e)? {
-                    Some(_) => any_diff = true,
-                    None => any_non_diff = true,
-                }
-            }
-            if any_diff && any_non_diff {
-                Err("mixed tuple parameters are not yet supported by `grad(...)`")
-            } else if any_diff {
-                Ok(Some(ty.clone()))
-            } else {
-                Ok(None)
-            }
+/// Gradient type of one `grad(...)` parameter, mirroring MIR `TangentMap::value_tangent_type`.
+/// A gradient keeps its input's type, with non-differentiable struct fields zeroed. Only a
+/// parameter tuple may mix both kinds; its gradient keeps just the differentiable elements.
+fn grad_param_tangent_ty(hir: &HirModule, ty: &Ty) -> Result<Option<Ty>, String> {
+    let Ty::Tuple(elems) = ty else {
+        return Ok(grad_carries_tangent(hir, ty, &mut HashSet::new())?.then(|| ty.clone()));
+    };
+    let mut tangents = Vec::new();
+    for e in elems {
+        if grad_carries_tangent(hir, e, &mut HashSet::new())? {
+            tangents.push(e.clone());
         }
+    }
+    Ok(match tangents.len() {
+        0 => None,
+        1 => tangents.pop(),
+        _ => Some(Ty::Tuple(tangents)),
+    })
+}
+
+/// Whether a value nested inside a `grad(...)` parameter carries a gradient. Every other
+/// value must have a zero the gradient can hold in its place.
+fn grad_carries_tangent(
+    hir: &HirModule,
+    ty: &Ty,
+    visiting: &mut HashSet<DefId>,
+) -> Result<bool, String> {
+    match ty {
+        Ty::Float(FloatTy::F32 | FloatTy::F64) | Ty::Vec(VecElem::F32, 2..=4) | Ty::Mat(4) => Ok(true),
         Ty::Unit
         | Ty::Bool
         | Ty::Char
         | Ty::Int(_)
-        | Ty::Vec(VecElem::I32 | VecElem::U32, _) => Ok(None),
-        Ty::Named(..) => {
-            Err("struct or enum parameters are not yet supported by `grad(...)`; use scalars, vectors, `mat4`, arrays, or homogeneous float tuples")
+        | Ty::Vec(VecElem::I32 | VecElem::U32, _) => Ok(false),
+        Ty::Wrapping(inner) | Ty::Saturating(inner) => grad_carries_tangent(hir, inner, visiting),
+        Ty::Array(elem, _) => grad_carries_tangent(hir, elem, visiting),
+        Ty::Tuple(elems) => {
+            let mut carrying = 0;
+            for e in elems {
+                carrying += usize::from(grad_carries_tangent(hir, e, visiting)?);
+            }
+            if carrying == 0 || carrying == elems.len() {
+                Ok(carrying > 0)
+            } else {
+                Err("a nested tuple inside a `grad(...)` parameter must be entirely differentiable or entirely non-differentiable".into())
+            }
         }
-        _ => Err("parameter type is not supported by `grad(...)`"),
+        Ty::Named(did, args) => {
+            let Some(def) = hir.structs.get(did) else {
+                return Err("enum values are not supported by `grad(...)`".into());
+            };
+            if !visiting.insert(*did) {
+                return Err(format!("recursive struct `{}` is not supported by `grad(...)`", def.name));
+            }
+            let mut any = false;
+            for field in &def.fields {
+                let fty = subst_ty(&resolve_hir_type(hir, &field.ty), args);
+                any |= grad_carries_tangent(hir, &fty, visiting)
+                    .map_err(|e| format!("field `{}.{}`: {e}", def.name, field.name))?;
+            }
+            visiting.remove(did);
+            Ok(any)
+        }
+        _ => Err("parameter type is not supported by `grad(...)`".into()),
     }
 }
 
@@ -178,7 +207,7 @@ impl Checker<'_> {
                 return Ty::Error;
             }
             let resolved = self.tctx.zonk(pty, true);
-            match grad_param_tangent_ty(&resolved) {
+            match grad_param_tangent_ty(self.hir, &resolved) {
                 Ok(Some(dt)) => active_tys.push(dt),
                 Ok(None) => {}
                 Err(msg) => {

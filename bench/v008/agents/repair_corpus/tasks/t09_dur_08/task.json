@@ -1,0 +1,12 @@
+{
+  "allowed_uses": [],
+  "family": "durability",
+  "id": "t09_dur_08",
+  "issue_sha256": "fefbbefc0a7faaf63b2ab1ba990afa681644ec810b75de17ec6bedb8a140e567",
+  "oracle_sha256": "d78c676f3c3f092277581cd7c5f23d7e1479de5e7309b24a0b9ee9e7c2639c60",
+  "prompt": "Advance durable_seq by 1 only when uncommitted > 0 and durable_seq + uncommitted <= 8000; reject overflow without mutating durable_seq.",
+  "required_pub_fns": [
+    "wal_commit"
+  ],
+  "title": "WAL sequence monotonic commit #8 (cap 8000)"
+}

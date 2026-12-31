@@ -1,0 +1,25 @@
+00000284 <step>:
+     284: b282         	uxth	r2, r0
+     286: b2c9         	uxtb	r1, r1
+     288: ebc2 1281    	rsb	r2, r2, r1, lsl #6
+     28c: eb02 0242    	add.w	r2, r2, r2, lsl #1
+     290: f3c2 029b    	ubfx	r2, r2, #0x2, #0x1c
+     294: fa12 f080    	uxtah	r0, r2, r0
+     298: ebc0 1281    	rsb	r2, r0, r1, lsl #6
+     29c: f3c2 025b    	ubfx	r2, r2, #0x1, #0x1c
+     2a0: 4410         	add	r0, r2
+     2a2: ebc0 1281    	rsb	r2, r0, r1, lsl #6
+     2a6: eb02 0242    	add.w	r2, r2, r2, lsl #1
+     2aa: 0052         	lsls	r2, r2, #0x1
+     2ac: eb00 1012    	add.w	r0, r0, r2, lsr #4
+     2b0: ebc0 1281    	rsb	r2, r0, r1, lsl #6
+     2b4: eb02 0282    	add.w	r2, r2, r2, lsl #2
+     2b8: eb00 1012    	add.w	r0, r0, r2, lsr #4
+     2bc: ebc0 1281    	rsb	r2, r0, r1, lsl #6
+     2c0: eb02 0282    	add.w	r2, r2, r2, lsl #2
+     2c4: eb00 1012    	add.w	r0, r0, r2, lsr #4
+     2c8: ebc0 1181    	rsb	r1, r0, r1, lsl #6
+     2cc: eb01 0181    	add.w	r1, r1, r1, lsl #2
+     2d0: eb00 1011    	add.w	r0, r0, r1, lsr #4
+     2d4: b280         	uxth	r0, r0
+     2d6: 4770         	bx	lr

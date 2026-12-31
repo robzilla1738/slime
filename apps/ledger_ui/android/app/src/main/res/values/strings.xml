@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Fieldwork</string>
+    <string name="inventory">Inventory</string>
+    <string name="search_hint">Search item number or text</string>
+    <string name="category_all">All categories</string>
+    <string name="on_hand">On hand</string>
+    <string name="save">Save</string>
+    <string name="undo">Undo</string>
+    <string name="redo">Redo</string>
+    <string name="invalid_quantity">Enter a whole number from 0 to 9,999.</string>
+    <string name="empty_results">No matching items</string>
+    <string name="selected_item">Selected item</string>
+    <string name="notes_hint">Field note (rich text / IME)</string>
+    <string name="chart_description">Nearby item quantities chart</string>
+    <string name="replay_verify">Verify replay</string>
+    <string name="high_contrast">High contrast</string>
+</resources>

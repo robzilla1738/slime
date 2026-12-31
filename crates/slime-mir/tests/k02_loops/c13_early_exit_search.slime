@@ -1,0 +1,16 @@
+//! K02 control loop 13: early-exit search loop (max 16 iterations, worst case miss).
+@no_alloc
+pub fn step(state: u32, sample: u32) -> u32 {
+    let mut found = 16u32
+    let target = (sample & 0x1fu32).wrapping_add(1u32)
+    let mut i = 0u32
+    while i < 16u32 {
+        let probe = (state.wrapping_add(i.wrapping_mul(7u32))) & 0x1fu32
+        if probe == target {
+            found = i
+            break
+        }
+        i = i.wrapping_add(1u32)
+    }
+    found
+}

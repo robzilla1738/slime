@@ -1,0 +1,5 @@
+@no_alloc
+pub fn dispatch_groups_4(n: u32, byte_cap: u32) -> u32 {
+    if byte_cap < n * 32u32 { return 0u32 }
+    n / 256u32
+}
