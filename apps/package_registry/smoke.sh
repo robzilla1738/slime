@@ -11,9 +11,9 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin"
 "$slime" build "$here" --backend native --release --no-strip -o "$work/bin" >/dev/null
 tar -xzf "$here/fixture_registry.tar.gz" -C "$work"
-python3 - "$work/bin/package_registry" "$work" <<'PY'
+python3 - "$work/bin/package_registry" "$work" "$here/fixture_registry.tar.gz" <<'PY'
 import json, os, shutil, signal, subprocess, sys, urllib.request
-binary, work = sys.argv[1:]
+binary, work, fixture_tar = sys.argv[1:]
 db = os.path.join(work, "tables.sqlite")
 reg = os.path.join(work, "registry")
 env = dict(os.environ, SLIME_GRANT_DB=db, SLIME_GRANT_NET="loopback",
@@ -100,5 +100,31 @@ assert [c["name"] for c in json.loads(get(port, "/catalog/search?q=math")[1])["p
 assert b"42" in get(port, f"/content/sha256/{digest}/src/lib.slime")[1], "content blob lost on failed import"
 p.send_signal(signal.SIGTERM)
 p.wait(timeout=5)
-print("package_registry smoke: signed registry + catalog search served from Slime SQLite tables offline OK (rollback verified)")
+# Verify a suffix-sharing key like "filename" cannot hijack "name", and escapes decode cleanly.
+spoof_reg = os.path.join(work, "spoof_registry")
+os.makedirs(spoof_reg, exist_ok=True)
+subprocess.run(["tar", "-xzf", fixture_tar, "-C", spoof_reg], check=True)
+idx_path = os.path.join(spoof_reg, "registry", "index", "math.json")
+idx_raw = json.load(open(idx_path))
+spoof_obj = {"filename": "spoof_name", "summary": "line1\nline2\t\"ok\""}
+spoof_obj.update(idx_raw)
+open(idx_path, "w").write(json.dumps(spoof_obj))
+spoof_db = os.path.join(work, "spoof.sqlite")
+spoof_env = dict(env, SLIME_GRANT_DB=spoof_db)
+sp = subprocess.Popen([binary, "--db", spoof_db, "--registry", os.path.join("spoof_registry", "registry"), "--port", "0"],
+                      cwd=work, env=spoof_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+sport = int(sp.stdout.readline().strip())
+try:
+    math_entry = json.loads(get(sport, "/catalog/packages/math")[1])
+    assert math_entry["name"] == "math", f"filename hijacked name: {math_entry}"
+    assert math_entry["summary"] == 'line1\nline2\t"ok"', f"escape decode mismatch: {math_entry!r}"
+    try:
+        get(sport, "/catalog/packages/spoof_name")
+        raise SystemExit("spoof_name unexpectedly indexed")
+    except urllib.error.HTTPError as e:
+        assert e.code == 404
+finally:
+    sp.send_signal(signal.SIGTERM)
+    sp.wait(timeout=5)
+print("package_registry smoke: signed registry + catalog search served from Slime SQLite tables offline OK (rollback + JSON boundary verified)")
 PY

@@ -87,8 +87,18 @@ struct CatalogArgs {
     json: bool,
 }
 
+fn has_url_scheme(val: &str) -> bool {
+    let s = val.trim_start();
+    let Some(colon) = s.find("://") else {
+        return false;
+    };
+    let mut chars = s[..colon].chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 fn reject_remote(val: &str, flag: &str) -> Result<(), String> {
-    if val.starts_with("http://") || val.starts_with("https://") {
+    if has_url_scheme(val) {
         return Err(format!("`{flag}` must be a local path (`slime catalog` is offline; got `{val}`)"));
     }
     Ok(())
@@ -171,7 +181,11 @@ fn parse_catalog(args: &[String]) -> Result<CatalogArgs, String> {
                 reject_remote(&v, "--advisories")?;
                 advisories = Some(PathBuf::from(v));
             }
-            "--advisory-sig" => advisory_sig = Some(PathBuf::from(next_arg(args, &mut i, "--advisory-sig")?)),
+            "--advisory-sig" => {
+                let v = next_arg(args, &mut i, "--advisory-sig")?;
+                reject_remote(&v, "--advisory-sig")?;
+                advisory_sig = Some(PathBuf::from(v));
+            }
             "--advisory-pubkey" => advisory_pubkey = Some(next_arg(args, &mut i, "--advisory-pubkey")?),
             "--min-seq" => {
                 let raw = next_arg(args, &mut i, "--min-seq")?;
@@ -215,6 +229,9 @@ fn parse_catalog(args: &[String]) -> Result<CatalogArgs, String> {
     }
     if matches!(sub, Subcmd::List | Subcmd::Audit) && positional.is_some() {
         return Err(format!("`slime catalog {first}` does not accept a positional argument"));
+    }
+    if advisories.is_none() && (advisory_sig.is_some() || advisory_pubkey.is_some()) {
+        return Err("`--advisory-sig` and `--advisory-pubkey` require `--advisories FILE`".to_owned());
     }
     if roots.is_empty() && registry.is_none() {
         let default_pkgs = PathBuf::from("packages");

@@ -175,95 +175,88 @@ fn insert_log_line(conn: DbConn, seq: u64, line: str, dl: u64) -> bool uses { Db
     }
 }
 
-fn json_extract_str(text: str, key: str) -> String {
-    let mut pat = String.new()
-    pat.push_str("\"")
-    pat.push_str(key)
-    pat.push_str("\":\"")
-    let pb = pat.as_bytes()
-    let tb = text.as_bytes()
-    if tb.len() < pb.len() {
-        return String.new()
-    }
-    let mut i = 0usize
-    while i + pb.len() <= tb.len() {
-        let mut matched = true
-        let mut k = 0usize
-        while k < pb.len() {
-            if tb[i + k] != pb[k] {
-                matched = false
-                k = pb.len()
-            } else {
-                k = k + 1usize
-            }
-        }
-        if matched {
-            let mut j = i + pb.len()
-            let mut out: Vec<u8> = Vec.new()
-            while j < tb.len() && tb[j] != 34u8 {
-                if tb[j] == 92u8 && j + 1usize < tb.len() {
-                    out.push(tb[j + 1usize])
-                    j = j + 2usize
-                } else {
-                    out.push(tb[j])
-                    j = j + 1usize
-                }
-            }
-            return match str.from_utf8(out.as_slice()) {
-                Ok(s) => s,
-                Err(_) => String.new(),
-            }
-        }
-        i = i + 1usize
-    }
-    String.new()
+fn is_json_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
 }
 
-fn json_extract_last_str(text: str, key: str) -> String {
+fn is_json_key_boundary(b: u8) -> bool {
+    b == 123u8 || b == 44u8 || is_json_ws(b)
+}
+
+fn json_extract_value(text: str, key: str, pick_last: bool) -> String {
     let mut pat = String.new()
     pat.push_str("\"")
     pat.push_str(key)
-    pat.push_str("\":\"")
+    pat.push_str("\"")
     let pb = pat.as_bytes()
     let tb = text.as_bytes()
-    let mut last = String.new()
-    if tb.len() < pb.len() {
-        return last
+    let mut found = String.new()
+    if tb.len() < pb.len() + 3usize {
+        return found
     }
     let mut i = 0usize
     while i + pb.len() <= tb.len() {
-        let mut matched = true
+        let mut matched = i == 0usize || is_json_key_boundary(tb[i - 1usize])
         let mut k = 0usize
-        while k < pb.len() {
+        while matched && k < pb.len() {
             if tb[i + k] != pb[k] {
                 matched = false
-                k = pb.len()
             } else {
                 k = k + 1usize
             }
         }
         if matched {
             let mut j = i + pb.len()
-            let mut out: Vec<u8> = Vec.new()
-            while j < tb.len() && tb[j] != 34u8 {
-                if tb[j] == 92u8 && j + 1usize < tb.len() {
-                    out.push(tb[j + 1usize])
-                    j = j + 2usize
-                } else {
-                    out.push(tb[j])
+            while j < tb.len() && is_json_ws(tb[j]) { j = j + 1usize }
+            if j < tb.len() && tb[j] == 58u8 {
+                j = j + 1usize
+                while j < tb.len() && is_json_ws(tb[j]) { j = j + 1usize }
+                if j < tb.len() && tb[j] == 34u8 {
                     j = j + 1usize
+                    let mut out: Vec<u8> = Vec.new()
+                    while j < tb.len() && tb[j] != 34u8 {
+                        if tb[j] == 92u8 && j + 1usize < tb.len() {
+                            let esc = tb[j + 1usize]
+                            if esc == 110u8 { out.push(10u8) }
+                            else if esc == 114u8 { out.push(13u8) }
+                            else if esc == 116u8 { out.push(9u8) }
+                            else if esc == 98u8 { out.push(8u8) }
+                            else if esc == 102u8 { out.push(12u8) }
+                            else { out.push(esc) }
+                            j = j + 2usize
+                        } else {
+                            out.push(tb[j])
+                            j = j + 1usize
+                        }
+                    }
+                    let decoded = match str.from_utf8(out.as_slice()) {
+                        Ok(s) => s,
+                        Err(_) => String.new(),
+                    }
+                    if !pick_last {
+                        return decoded
+                    }
+                    found = decoded
+                    i = j + 1usize
+                } else {
+                    i = j + 1usize
                 }
+            } else {
+                i = j + 1usize
             }
-            match str.from_utf8(out.as_slice()) {
-                Ok(s) => { last = s },
-                Err(_) => {}
-            }
-            i = j + 1usize
         } else {
             i = i + 1usize
         }
     }
-    last
+    found
+}
+
+fn json_extract_str(text: str, key: str) -> String {
+    json_extract_value(text, key, false)
+}
+
+fn json_extract_last_str(text: str, key: str) -> String {
+    json_extract_value(text, key, true)
 }
 
 fn contains_bytes(text: str, needle: str) -> bool {

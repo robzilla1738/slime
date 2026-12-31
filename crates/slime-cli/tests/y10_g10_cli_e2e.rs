@@ -108,13 +108,28 @@ fn catalog_cli_lists_searches_inspects_trust_checks_audits_and_stays_offline() {
         .expect("run missing catalog info");
     assert!(!missing_info.status.success());
 
-    for flag in ["--root", "--registry", "--advisories"] {
+    for (flag, url) in [
+        ("--root", "ftp://example.invalid/pkgs"),
+        ("--registry", "HTTP://example.invalid/reg"),
+        ("--advisories", "file:///etc/passwd"),
+        ("--advisory-sig", "https://example.invalid/adv.sig"),
+    ] {
         let remote = Command::new(slime_bin())
-            .args(["catalog", "list", flag, "https://example.invalid/reg", "--offline"])
+            .args(["catalog", "list", flag, url, "--offline"])
             .output()
             .expect("run remote rejection");
-        assert!(!remote.status.success(), "{flag} remote URL must be rejected");
+        assert!(!remote.status.success(), "{flag} remote URL `{url}` must be rejected");
+        let stderr = String::from_utf8_lossy(&remote.stderr);
+        assert!(
+            stderr.contains("must be a local path"),
+            "{flag} remote URL `{url}` must fail offline check, got: {stderr}"
+        );
     }
+    let stray_sig = Command::new(slime_bin())
+        .args(["catalog", "list", "--offline", "--advisory-sig", "local.sig"])
+        .output()
+        .expect("stray advisory sig");
+    assert!(!stray_sig.status.success(), "stray --advisory-sig without --advisories must fail");
 
     // Synthetic root testing capability grants, native link grants, yanked version blocking, and audit exit code.
     let tmp = temp_dir("catalog_trust");
@@ -265,6 +280,25 @@ fn publish_rehearse_cli_gates_docs_stages_signed_release_and_verifies_in_catalog
         .output()
         .expect("bad key");
     assert!(!bad_key.status.success());
+
+    for (flag, url) in [
+        ("--owner-key-file", "https://example.invalid/owner.key"),
+        ("--log-key-file", "HTTP://example.invalid/log.key"),
+        ("--stage-registry", "file:///tmp/remote_reg"),
+    ] {
+        let remote = Command::new(slime_bin())
+            .args(["publish"])
+            .arg(&undoc_pkg)
+            .args(["--rehearse", "--offline", flag, url])
+            .output()
+            .expect("publish remote rejection");
+        assert!(!remote.status.success(), "publish {flag} remote URL must be rejected");
+        let stderr = String::from_utf8_lossy(&remote.stderr);
+        assert!(
+            stderr.contains("must be a local path"),
+            "publish {flag} remote URL must fail offline check, got: {stderr}"
+        );
+    }
 
     let baseline_pkg = tmp.join("greeter_v0");
     write_file(

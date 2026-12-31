@@ -55,8 +55,18 @@ struct PublishArgs {
     json: bool,
 }
 
+fn has_url_scheme(val: &str) -> bool {
+    let s = val.trim_start();
+    let Some(colon) = s.find("://") else {
+        return false;
+    };
+    let mut chars = s[..colon].chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 fn reject_remote(val: &str, flag: &str) -> Result<(), String> {
-    if val.starts_with("http://") || val.starts_with("https://") {
+    if has_url_scheme(val) {
         return Err(format!("`{flag}` must be a local path in offline mode (got `{val}`)"));
     }
     Ok(())
@@ -117,11 +127,15 @@ fn parse_publish(args: &[String]) -> Result<PublishArgs, String> {
                 rehearse = true;
             }
             "--owner-key-file" => {
-                owner_key_file = Some(PathBuf::from(next_arg(args, &mut i, "--owner-key-file")?));
+                let v = next_arg(args, &mut i, "--owner-key-file")?;
+                reject_remote(&v, "--owner-key-file")?;
+                owner_key_file = Some(PathBuf::from(v));
                 rehearse = true;
             }
             "--log-key-file" => {
-                log_key_file = Some(PathBuf::from(next_arg(args, &mut i, "--log-key-file")?));
+                let v = next_arg(args, &mut i, "--log-key-file")?;
+                reject_remote(&v, "--log-key-file")?;
+                log_key_file = Some(PathBuf::from(v));
                 rehearse = true;
             }
             "--target" => {
