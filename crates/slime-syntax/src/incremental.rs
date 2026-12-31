@@ -30,12 +30,12 @@ fn boundary(item: &Item, bytes: &[u8]) -> bool {
     }
 }
 
-/// Fast lexical scan confirming `slice` neither ends inside a comment/string
-/// nor has unbalanced braces (`{` / `}`), so item recovery cannot cascade past `end`.
+/// A missing call or index terminator can consume the next declaration even
+/// when every brace is paired. Match delimiters in nesting order outside literals.
 fn is_fence_balanced(slice: &str) -> bool {
     let bytes = slice.as_bytes();
     let mut i = 0usize;
-    let mut brace_depth = 0usize;
+    let mut expected = Vec::new();
     while i < bytes.len() {
         match bytes[i] {
             b'/' if bytes.get(i + 1) == Some(&b'/') => {
@@ -131,21 +131,24 @@ fn is_fence_balanced(slice: &str) -> bool {
                     return false;
                 }
             }
-            b'{' => {
-                brace_depth += 1;
+            b'{' | b'(' | b'[' => {
+                expected.push(match bytes[i] {
+                    b'{' => b'}',
+                    b'(' => b')',
+                    _ => b']',
+                });
                 i += 1;
             }
-            b'}' => {
-                let Some(next) = brace_depth.checked_sub(1) else {
+            b'}' | b')' | b']' => {
+                if expected.pop() != Some(bytes[i]) {
                     return false;
-                };
-                brace_depth = next;
+                }
                 i += 1;
             }
             _ => i += 1,
         }
     }
-    brace_depth == 0
+    expected.is_empty()
 }
 
 fn is_pure_trivia_gap(slice: &str, before_item: bool) -> bool {
@@ -261,7 +264,7 @@ pub fn reparse_module_range(
 }
 
 /// Like [`reparse_module_range`], but also splices recovered item-local syntax
-/// errors when the affected item range is lexically balanced at brace depth 0.
+/// errors when all delimiters in the affected item range are balanced.
 /// Falls back (`None`) whenever delimiters/strings/comments cross the fence.
 pub fn reparse_module_recovering(
     module: &mut Module,
