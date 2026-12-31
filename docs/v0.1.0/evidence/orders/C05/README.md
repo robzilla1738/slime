@@ -356,3 +356,19 @@ The Closure Wave 1 lines above (`:194` `map.erase_index timeout`, `:227` `19/20`
 | `control_fail.sql_parse_param_pos_overflow` | true | `counterexample` | 0 | — | — | true |
 
 *(All 5 original Prove targets — binary search, map, ring buffer, Shop, parser — prove non-vacuously with termination in `<= 6,242 ms` on `Z3 4.8.12`; `control_fail.ring_head_plus_count_overflow` remains `rcf=false` because the witness requires `cap >= 2^63 + 1`, exceeding 64-bit RAM.)*
+
+## Wave 1B Addendum — `slime check --verify-contracts` CLI Wiring
+
+- **What changed:** Added `--verify-contracts` to `crates/slime-cli/src/commands/check/mod.rs` (synced into `crates/slime-cli/tests/golden/commands/check/help.txt`, `commands/completions/output.txt`, and `docs/spec/generated/*`). After type-checking succeeds, both single-file and package checks call `slime_verify::{list_functions, verify_function_source}` with `LadderConfig::default()`, emitting `Diagnostic::error(...)` and failing closed on `Verdict::Counterexample` or any non-`Proved` verdict without introducing unregistered error codes or misusing `E0501`.
+- **Focused verification:**
+  ```sh
+  cargo test --locked -p slime-cli --test w1b_cli_wiring
+  cargo test --locked -p slime-cli --test cli_command_goldens
+  cargo clippy --locked --no-deps -p slime-cli --bin slime --test w1b_cli_wiring -- -D warnings
+  python3 -B tools/spec_facts.py --check
+  ```
+  - `w1b_cli_wiring`: **3/3 PASS** (includes `check_gpu_target_and_verify_contracts_wire_properly`).
+  - `cli_command_goldens`: **2/2 PASS** (`26.73s`, run before the final `check/mod.rs:461` `--gpu-target` branch tweak; no help/golden text changed after it).
+  - `clippy`: **0 warnings, 0 errors**.
+  - `spec_facts.py --check`: **OK** (`diagnostics=274`, `cli=51`).
+- **Still open:** Full workspace CI (`tools/ci.sh`) and Linux/Windows reruns were not executed in this focused branch.

@@ -102,3 +102,22 @@ Round 2 verification results:
 - `slime-gpu` emits `SLMDEVR1` from Rust API calls; automatic CLI recording of arbitrary `@gpu` programs directly into `SLMDEVR1` files and automatic `apps/dispatch/compute/verify.mjs` integration remain follow-on work (`X06` / `X09` / `F03`).
 - `cancelled_submission_replay_and_leaked_output_rejection` exercises `GpuExecutionSession::cancel_submission` against an in-flight async mock driver so cancellation happens deterministically before retirement; hardware cancellation timing on a real long-running GPU queue remains unmeasured.
 - Full workspace CI (`tools/ci.sh`) and Linux/Windows hosted CI runs were not executed in this focused submission.
+
+## Wave 1B Addendum — `--record-gpu PATH` CLI Wiring (`SLMDEVR1` + M01 Math Mode)
+
+- **What changed:** Added `write_gpu_replay_envelope` in `crates/slime-cli/src/commands/shared.rs` and wired `--record-gpu PATH` into both `crates/slime-cli/src/commands/run/mod.rs` (listed in `COMMAND.help`, examples, and options) and `crates/slime-cli/src/commands/dev/mod.rs`.
+  - Calls `try_compile_shaders` directly and fails closed on non-GPU modules.
+  - Validates a matching M01 `GpuMathModeRecord` via `SlimerunArchive::record_gpu_math_mode` (`"cpu_oracle"`, `"exact"`, `max_ulps: 0`, real FIPS SHA-256 `shader_sha256` and `device_fingerprint`).
+  - Emits an honest SHA-256-sealed `SLMDEVR1` `DeviceReplayRecord` (`GpuBackendKind::CpuOracle`, `GpuDeviceClass::SoftwareCpu`, inline `bytes_hex` source, `proof_sha256: None`, `no_readback_restored: true`) via `encode_json()` to `PATH`.
+- **Focused verification:**
+  ```sh
+  cargo test --locked -p slime-cli --test w1b_cli_wiring
+  cargo test --locked -p slime-cli --test cli_command_goldens
+  cargo test --locked -p slime-cli --bin slime run_help_lists_and_demonstrates_every_parsed_option
+  cargo clippy --locked --no-deps -p slime-cli --bin slime --test w1b_cli_wiring -- -D warnings
+  ```
+  - `w1b_cli_wiring`: **3/3 PASS** (includes `run_and_dev_record_gpu_emit_valid_slmdevr1_and_repair_accepts_it`, validating `slime open` via `.slimecase` and `slime repair --recording`).
+  - `cli_command_goldens`: **2/2 PASS** (`26.73s`).
+  - `run_help_lists_and_demonstrates_every_parsed_option`: **1/1 PASS** (`0.00s`).
+  - `clippy`: **0 warnings, 0 errors**.
+- **Scope notes:** `slime open` routes `*.slimecase` files to `portable_case::inspect` (which detects `SLMDEVR1`), while other extensions route to `v05_cli::cmd_open` (expecting `.slimerun`). GPU replay envelopes emitted by `--record-gpu` label execution honestly as `CpuOracle` / `SoftwareCpu` rather than claiming hardware GPU execution. Full workspace CI (`tools/ci.sh`) and Linux/Windows reruns remain open.

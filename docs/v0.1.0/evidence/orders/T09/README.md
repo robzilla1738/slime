@@ -104,3 +104,27 @@ These items remain **open** and are **never** counted as passed:
 3. **Synthetic repair corpus note:** The 70 T09 repair tasks are deterministic parameterized checks covering the 7 families; an independent operator must still freeze private unseen tasks and Rust equivalents outside candidate sandboxes before running the live provider study (per `STUDY-PROTOCOL.md`).
 4. **Full recording minimization demo:** `bench/v05/tasks/B03_stale_state_reset/crash.slimerun` carries trap metadata without provider input/output replay logs, so `slime prove` returned `inconclusive` (expected fail-closed behavior). Re-run `repair_loop.py repair` against a full input-complete `.slimerun` capture once available.
 5. **Platforms not rerun:** Linux x86-64 and Windows CI were not rerun here because changes are pure Python/data/docs under `bench/v008/agents/` (no Rust/platform build changes).
+
+## Wave 1B Addendum — First-Class `slime repair` CLI Command
+
+- **What changed:** Added `crates/slime-cli/src/commands/repair/mod.rs` (auto-registered via `build.rs`, `cli=50 -> 51`) implementing `slime repair <file|pkg> [--dry-run] [--edition 0.4|0.5] [--recording PATH] [--max-steps N] [--json]`.
+  - Runs `check_initial` (`file_diagnostics` / `slime_pkg::check_package_with_target_and_features` using `AbiExports::ExplicitOnly` and `d.code.map(|c| c.0)`).
+  - Optional `inspect_recording` validates non-empty `SLMDEVR1` / `SLMRUN` / `SLMTAPE` / `SLMRNG` headers and fails closed on empty, missing, or unrecognized files.
+  - Plans and applies edits through `crate::fix::FixArgs::parse` (`--plan` and apply loop up to `--max-steps`, default `2`, rejecting `0`, skipped under `--dry-run`) followed by `verify_final`.
+  - Emits per-step cost accounting (`step,status,elapsed_ms,bytes_read,est_tokens,detail`, `total_elapsed_ms`, `total_est_tokens`, `next_step`) and exits `0` iff `final_errors == 0`.
+- **Synced goldens and docs:** `crates/slime-cli/tests/golden/help.txt`, `commands/completions/output.txt`, `commands/repair/{help.txt,args,json.txt,fixtures/ok.slime}`, `docs/spec/00-overview.md`, `docs/spec/generated/{cli-and-mcp.md,facts.json}`, and `docs/book/offline-help.html` (`172,579 B`, 20 sections).
+- **Focused verification (macOS arm64, `rustc 1.100.1`, LLVM/Clang `23.1.8`, Python `3.15.3`, Node `v26.15.1`):**
+  ```sh
+  cargo test --locked -p slime-cli --test w1b_cli_wiring
+  cargo test --locked -p slime-cli --test cli_command_goldens
+  cargo clippy --locked --no-deps -p slime-cli --bin slime --test w1b_cli_wiring -- -D warnings
+  python3 -B tools/spec_facts.py --check
+  python3 -B tools/test_spec_facts.py
+  python3 -B tools/build_offline_help.py --check
+  bash tools/check_docs_codeblocks.sh
+  ```
+  - `w1b_cli_wiring`: **3/3 PASS** (`repair_command_reports_step_costs_and_fails_closed`, `check_gpu_target_and_verify_contracts_wire_properly`, `run_and_dev_record_gpu_emit_valid_slmdevr1_and_repair_accepts_it`).
+  - `cli_command_goldens`: **2/2 PASS** (`26.73s`, run before the final `check/mod.rs:461` branch-condition adjustment; no help/golden text changed after it).
+  - `clippy`: **0 warnings, 0 errors**.
+  - `spec_facts.py --check`: **OK** (`compiler=0.0.10, keywords=36, stdlib=57, packages=58, cli=51, mcp=16, targets=29, diagnostics=274`); `test_spec_facts.py`: **9/9 OK**; `build_offline_help.py --check`: **OK** (`172,579 B`); `check_docs_codeblocks.sh`: **OK** (`106` blocks).
+- **Still open:** Full workspace CI (`tools/ci.sh`) and Linux/Windows reruns were not executed in this focused branch; `slime repair --recording` validates recording headers/envelopes and reports them in the step plan without performing automated trace minimization inside the CLI command.
