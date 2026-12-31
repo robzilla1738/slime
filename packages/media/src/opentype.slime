@@ -4,9 +4,9 @@
 //! (format 0), and basic `GSUB`/`GPOS` table validation with strict bounds checks.
 
 use super.common.{
-    MediaError, MediaLimits, media_err,
-    checked_add_usize, checked_mul_u64,
-    read_u16_be, read_i16_be, read_u32_be, match_fourcc,
+    MediaError, MediaLimits, ImageRgba, media_err,
+    checked_add_usize, checked_mul_u64, validate_image_rgba_bytes,
+    alloc_zeroed_bytes, read_u16_be, read_i16_be, read_u32_be, match_fourcc,
 }
 
 @copy
@@ -389,6 +389,7 @@ pub fn shape_text(data: [u8], text: str, limits: MediaLimits) -> Result<Vec<Shap
         return Err(media_err(.InvalidHeader, 0usize, 951u32))
     }
     let kern_opt = find_table(tables.as_slice(), tag4(107u8, 101u8, 114u8, 110u8))
+    let gpos_opt = find_table(tables.as_slice(), tag4(71u8, 80u8, 79u8, 83u8))
     let (sub_off, fmt) = find_cmap_subtable(data, cmap)?
     let tb = text.as_bytes()
     let mut out: Vec<ShapedGlyph> = Vec.new()
@@ -418,8 +419,13 @@ pub fn shape_text(data: [u8], text: str, limits: MediaLimits) -> Result<Vec<Shap
         let gid = cmap_lookup(data, cmap.offset, cmap.length, sub_off, fmt, cp, metrics.num_glyphs)?
         let adv = glyph_advance(data, hmtx, metrics.num_hmetrics, gid)?
         if has_prev {
+            let mut k = 0i32
             if let Some(kt) = kern_opt {
-                let k = kern_pair_fmt0(data, kt, prev_gid, gid)?
+                k = kern_pair_fmt0(data, kt, prev_gid, gid)?
+            } else if let Some(gt) = gpos_opt {
+                k = gpos_pair_adjust_table(data, gt, prev_gid, gid, limits)?
+            }
+            if k != 0i32 {
                 let last_idx = out.len() - 1usize
                 let mut prev_g = out[last_idx]
                 prev_g.x_advance = prev_g.x_advance.wrapping_add(k)
@@ -701,4 +707,460 @@ pub fn read_glyph_outline(data: [u8], gid: u16, limits: MediaLimits) -> Result<G
     budget.push(1024usize)
     budget.push(65535usize)
     read_glyph_outline_rec(data, loca, glyf, metrics.index_to_loc_format, metrics.num_glyphs, gid, 0usize, limits, mut budget)
+}
+
+@copy
+struct GlyphEdge {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+fn push_glyph_edge(mut edges: Vec<GlyphEdge>, x0: f32, y0: f32, x1: f32, y1: f32, max_edges: usize) -> Result<(), MediaError> {
+    if (y1 - y0).abs() <= 0.00001f32 {
+        return Ok(())
+    }
+    if edges.len() >= max_edges {
+        return Err(media_err(.LimitExceeded, 0usize, 990u32))
+    }
+    edges.push(GlyphEdge { x0: x0, y0: y0, x1: x1, y1: y1 })
+    Ok(())
+}
+
+fn flatten_glyph_quad(
+    mut edges: Vec<GlyphEdge>,
+    x0: f32, y0: f32,
+    cx: f32, cy: f32,
+    x1: f32, y1: f32,
+    max_edges: usize,
+) -> Result<(), MediaError> {
+    let steps = 8usize
+    let mut px = x0
+    let mut py = y0
+    let mut s = 1usize
+    while s <= steps {
+        let t = s.to_f32() / steps.to_f32()
+        let u = 1.0f32 - t
+        let nx = u * u * x0 + 2.0f32 * u * t * cx + t * t * x1
+        let ny = u * u * y0 + 2.0f32 * u * t * cy + t * t * y1
+        push_glyph_edge(mut edges, px, py, nx, ny, max_edges)?
+        px = nx
+        py = ny
+        s += 1usize
+    }
+    Ok(())
+}
+
+/// Rasterizes a TrueType `GlyphOutline` (simple or compound) into straight RGBA8 with
+/// exact implicit quadratic midpoint expansion and 4x4 supersampled anti-aliasing.
+pub fn rasterize_glyph_outline(
+    outline: GlyphOutline,
+    ppem: u32,
+    units_per_em: u16,
+    limits: MediaLimits,
+) -> Result<ImageRgba, MediaError> {
+    if units_per_em == 0u16 || ppem == 0u32 {
+        return Err(media_err(.InvalidDimensions, 0usize, 991u32))
+    }
+    let scale = ppem.to_f32() / units_per_em.to_f32()
+    let x_lo = (outline.x_min.to_f32() * scale).floor() - 1.0f32
+    let x_hi = (outline.x_max.to_f32() * scale).ceil() + 1.0f32
+    let y_lo = (outline.y_min.to_f32() * scale).floor() - 1.0f32
+    let y_hi = (outline.y_max.to_f32() * scale).ceil() + 1.0f32
+    let wf = if x_hi > x_lo { x_hi - x_lo } else { 1.0f32 }
+    let hf = if y_hi > y_lo { y_hi - y_lo } else { 1.0f32 }
+    if wf > limits.max_width.to_f32() || hf > limits.max_height.to_f32() {
+        return Err(media_err(.InvalidDimensions, 0usize, 992u32))
+    }
+    let width = wf.ceil().trunc_i32().to_u32()
+    let height = hf.ceil().trunc_i32().to_u32()
+    let out_bytes = validate_image_rgba_bytes(width, height, limits, 0usize)?
+    let mut rgba = alloc_zeroed_bytes(out_bytes)
+    let mut edges: Vec<GlyphEdge> = Vec.new()
+    let max_edges = limits.max_svg_segments
+    let mut start = 0usize
+    let mut ci = 0usize
+    while ci < outline.contour_ends.len() {
+        let end_idx = outline.contour_ends[ci].to_usize()
+        if end_idx >= outline.points.len() || end_idx < start {
+            return Err(media_err(.InvalidData, ci, 993u32))
+        }
+        let cnt = end_idx - start + 1usize
+        if cnt >= 2usize {
+            let p_first = outline.points[start]
+            let p_last = outline.points[end_idx]
+            let mut sx = if p_first.on_curve {
+                p_first.x.to_f32()
+            } else if p_last.on_curve {
+                p_last.x.to_f32()
+            } else {
+                (p_first.x.to_f32() + p_last.x.to_f32()) * 0.5f32
+            }
+            let mut sy = if p_first.on_curve {
+                p_first.y.to_f32()
+            } else if p_last.on_curve {
+                p_last.y.to_f32()
+            } else {
+                (p_first.y.to_f32() + p_last.y.to_f32()) * 0.5f32
+            }
+            let first_on_x = sx * scale - x_lo
+            let first_on_y = y_hi - sy * scale
+            let mut cur_x = first_on_x
+            let mut cur_y = first_on_y
+            let mut pending_ctrl = false
+            let mut cx = 0.0f32
+            let mut cy = 0.0f32
+            let mut k = if p_first.on_curve { 1usize } else { 0usize }
+            while k < cnt {
+                let pt = outline.points[start + k]
+                let px = pt.x.to_f32() * scale - x_lo
+                let py = y_hi - pt.y.to_f32() * scale
+                if pt.on_curve {
+                    if pending_ctrl {
+                        flatten_glyph_quad(mut edges, cur_x, cur_y, cx, cy, px, py, max_edges)?
+                        pending_ctrl = false
+                    } else {
+                        push_glyph_edge(mut edges, cur_x, cur_y, px, py, max_edges)?
+                    }
+                    cur_x = px
+                    cur_y = py
+                } else {
+                    if pending_ctrl {
+                        let mx = (cx + px) * 0.5f32
+                        let my = (cy + py) * 0.5f32
+                        flatten_glyph_quad(mut edges, cur_x, cur_y, cx, cy, mx, my, max_edges)?
+                        cur_x = mx
+                        cur_y = my
+                    }
+                    cx = px
+                    cy = py
+                    pending_ctrl = true
+                }
+                k += 1usize
+            }
+            if pending_ctrl {
+                flatten_glyph_quad(mut edges, cur_x, cur_y, cx, cy, first_on_x, first_on_y, max_edges)?
+            } else {
+                push_glyph_edge(mut edges, cur_x, cur_y, first_on_x, first_on_y, max_edges)?
+            }
+        }
+        start = end_idx + 1usize
+        ci += 1usize
+    }
+    let w = width.to_usize()
+    let h = height.to_usize()
+    let mut y = 0usize
+    while y < h {
+        let mut cov: Vec<u8> = alloc_zeroed_bytes(w)
+        let mut sub = 0usize
+        while sub < 4usize {
+            let sy = y.to_f32() + (sub.to_f32() + 0.5f32) * 0.25f32
+            let mut xs: Vec<f32> = Vec.new()
+            let mut ws: Vec<i32> = Vec.new()
+            let mut ei = 0usize
+            while ei < edges.len() {
+                let e = edges[ei]
+                let up = e.y0 <= sy && e.y1 > sy
+                let dn = e.y1 <= sy && e.y0 > sy
+                if up || dn {
+                    let t = (sy - e.y0) / (e.y1 - e.y0)
+                    xs.push(e.x0 + t * (e.x1 - e.x0))
+                    ws.push(if up { 1i32 } else { -1i32 })
+                }
+                ei += 1usize
+            }
+            let mut si = 1usize
+            while si < xs.len() {
+                let kx = xs[si]
+                let kw = ws[si]
+                let mut j = si
+                while j > 0usize && xs[j - 1usize] > kx {
+                    xs[j] = xs[j - 1usize]
+                    ws[j] = ws[j - 1usize]
+                    j -= 1usize
+                }
+                xs[j] = kx
+                ws[j] = kw
+                si += 1usize
+            }
+            let mut wind = 0i32
+            let mut p = 0usize
+            while p + 1usize < xs.len() {
+                wind += ws[p]
+                if wind != 0i32 {
+                    let xa = xs[p]
+                    let xb = xs[p + 1usize]
+                    let mut x = if xa > 0.0f32 { xa.floor().trunc_i32().to_usize() } else { 0usize }
+                    let x_lim = if xb > 0.0f32 { xb.ceil().trunc_i32().to_usize() } else { 0usize }
+                    let xe = if x_lim < w { x_lim } else { w }
+                    while x < xe {
+                        let mut sx = 0usize
+                        while sx < 4usize {
+                            let sample_x = x.to_f32() + (sx.to_f32() + 0.5f32) * 0.25f32
+                            if sample_x >= xa && sample_x < xb {
+                                cov[x] = cov[x].saturating_add(1u8)
+                            }
+                            sx += 1usize
+                        }
+                        x += 1usize
+                    }
+                }
+                p += 1usize
+            }
+            sub += 1usize
+        }
+        let mut x = 0usize
+        while x < w {
+            if cov[x] > 0u8 {
+                let a = ((cov[x].to_u32() * 255u32 + 8u32) / 16u32).to_u8()
+                let dst = (y * w + x) * 4usize
+                rgba[dst] = 255u8
+                rgba[dst + 1usize] = 255u8
+                rgba[dst + 2usize] = 255u8
+                rgba[dst + 3usize] = a
+            }
+            x += 1usize
+        }
+        y += 1usize
+    }
+    Ok(ImageRgba { width: width, height: height, pixels: rgba })
+}
+
+fn ot_coverage_index(data: [u8], cov_off: usize, tbl_end: usize, gid: u16) -> Result<i32, MediaError> {
+    if tbl_end.saturating_sub(cov_off) < 4usize {
+        return Err(media_err(.Truncated, cov_off, 994u32))
+    }
+    let fmt = read_u16_be(data, cov_off)?
+    let cnt = read_u16_be(data, cov_off + 2usize)?.to_usize()
+    if fmt == 1u16 {
+        let need = checked_add_usize(4usize, cnt * 2usize, cov_off)?
+        if tbl_end.saturating_sub(cov_off) < need {
+            return Err(media_err(.Truncated, cov_off + 4usize, 995u32))
+        }
+        let mut i = 0usize
+        while i < cnt {
+            if read_u16_be(data, cov_off + 4usize + i * 2usize)? == gid {
+                return Ok(i.to_i32())
+            }
+            i += 1usize
+        }
+        return Ok(-1i32)
+    }
+    if fmt == 2u16 {
+        let need = checked_add_usize(4usize, cnt * 6usize, cov_off)?
+        if tbl_end.saturating_sub(cov_off) < need {
+            return Err(media_err(.Truncated, cov_off + 4usize, 996u32))
+        }
+        let mut i = 0usize
+        while i < cnt {
+            let rec = cov_off + 4usize + i * 6usize
+            let g0 = read_u16_be(data, rec)?
+            let g1 = read_u16_be(data, rec + 2usize)?
+            let base = read_u16_be(data, rec + 4usize)?
+            if gid >= g0 && gid <= g1 {
+                return Ok(base.to_i32() + (gid - g0).to_i32())
+            }
+            i += 1usize
+        }
+        return Ok(-1i32)
+    }
+    Err(media_err(.UnsupportedFeature, cov_off, 997u32))
+}
+
+fn ot_lookup_list_offset(data: [u8], tbl: SfntTable) -> Result<(usize, usize), MediaError> {
+    let end = checked_add_usize(tbl.offset, tbl.length, tbl.offset)?
+    if tbl.length < 10usize {
+        return Err(media_err(.Truncated, tbl.offset, 998u32))
+    }
+    let maj = read_u16_be(data, tbl.offset)?
+    if maj != 1u16 {
+        return Err(media_err(.UnsupportedFeature, tbl.offset, 999u32))
+    }
+    let list_rel = read_u16_be(data, tbl.offset + 8usize)?.to_usize()
+    let list_off = checked_add_usize(tbl.offset, list_rel, tbl.offset)?
+    if end.saturating_sub(list_off) < 2usize {
+        return Err(media_err(.Truncated, list_off, 1000u32))
+    }
+    Ok((list_off, end))
+}
+
+/// Applies all OpenType `GSUB` LookupType 1 (`SingleSubst` Formats 1 & 2) substitutions
+/// to a glyph ID slice with strict offset and count bounds checks.
+pub fn apply_gsub_single(data: [u8], gids: [u16], limits: MediaLimits) -> Result<Vec<u16>, MediaError> {
+    let mut out: Vec<u16> = Vec.with_capacity(gids.len())
+    let mut gi = 0usize
+    while gi < gids.len() {
+        out.push(gids[gi])
+        gi += 1usize
+    }
+    let tables = parse_sfnt_tables(data, limits)?
+    let Some(gsub) = find_table(tables.as_slice(), tag4(71u8, 83u8, 85u8, 66u8)) else {
+        return Ok(out)
+    }
+    let (list_off, end) = ot_lookup_list_offset(data, gsub)?
+    let lcount = read_u16_be(data, list_off)?.to_usize()
+    if end.saturating_sub(list_off + 2usize) < lcount * 2usize {
+        return Err(media_err(.Truncated, list_off + 2usize, 1001u32))
+    }
+    let mut li = 0usize
+    while li < lcount && li < limits.max_chunks {
+        let lrel = read_u16_be(data, list_off + 2usize + li * 2usize)?.to_usize()
+        let loff = checked_add_usize(list_off, lrel, list_off)?
+        if end.saturating_sub(loff) < 6usize {
+            return Err(media_err(.Truncated, loff, 1002u32))
+        }
+        let ltype = read_u16_be(data, loff)?
+        let scount = read_u16_be(data, loff + 4usize)?.to_usize()
+        if ltype == 1u16 {
+            if end.saturating_sub(loff + 6usize) < scount * 2usize {
+                return Err(media_err(.Truncated, loff + 6usize, 1003u32))
+            }
+            let mut idx = 0usize
+            while idx < out.len() {
+                let mut cur = out[idx]
+                let mut si = 0usize
+                while si < scount && si < limits.max_chunks {
+                    let srel = read_u16_be(data, loff + 6usize + si * 2usize)?.to_usize()
+                    let soff = checked_add_usize(loff, srel, loff)?
+                    if end.saturating_sub(soff) < 6usize {
+                        return Err(media_err(.Truncated, soff, 1004u32))
+                    }
+                    let sfmt = read_u16_be(data, soff)?
+                    let cov_off = checked_add_usize(soff, read_u16_be(data, soff + 2usize)?.to_usize(), soff)?
+                    let cidx = ot_coverage_index(data, cov_off, end, cur)?
+                    if cidx >= 0i32 {
+                        if sfmt == 1u16 {
+                            let delta = read_i16_be(data, soff + 4usize)?.to_i32()
+                            cur = ((cur.to_i32() + delta) & 0xffffi32).to_u16()
+                        } else if sfmt == 2u16 {
+                            let gcnt = read_u16_be(data, soff + 4usize)?.to_usize()
+                            let ci = cidx.to_usize()
+                            if ci >= gcnt {
+                                return Err(media_err(.InvalidData, soff + 4usize, 1005u32))
+                            }
+                            let gpos = checked_add_usize(soff + 6usize, ci * 2usize, soff)?
+                            if end.saturating_sub(gpos) < 2usize {
+                                return Err(media_err(.Truncated, gpos, 1005u32))
+                            }
+                            cur = read_u16_be(data, gpos)?
+                        }
+                        break
+                    }
+                    si += 1usize
+                }
+                out[idx] = cur
+                idx += 1usize
+            }
+        }
+        li += 1usize
+    }
+    Ok(out)
+}
+
+fn ot_value_record_size(fmt: u16) -> usize {
+    let mut bytes = 0usize
+    let mut bit = 0u32
+    while bit < 8u32 {
+        if (fmt & (1u16 << bit)) != 0u16 {
+            bytes += 2usize
+        }
+        bit += 1u32
+    }
+    bytes
+}
+
+fn ot_value_x_advance(data: [u8], pos: usize, fmt: u16, end: usize) -> Result<i32, MediaError> {
+    if (fmt & 0x0004u16) == 0u16 {
+        return Ok(0i32)
+    }
+    let mut off = pos
+    if (fmt & 0x0001u16) != 0u16 { off += 2usize }
+    if (fmt & 0x0002u16) != 0u16 { off += 2usize }
+    if end.saturating_sub(off) < 2usize {
+        return Err(media_err(.Truncated, off, 1006u32))
+    }
+    Ok(read_i16_be(data, off)?.to_i32())
+}
+
+fn gpos_pair_adjust_table(data: [u8], gpos: SfntTable, first_gid: u16, second_gid: u16, limits: MediaLimits) -> Result<i32, MediaError> {
+    let (list_off, end) = ot_lookup_list_offset(data, gpos)?
+    let lcount = read_u16_be(data, list_off)?.to_usize()
+    if end.saturating_sub(list_off + 2usize) < lcount * 2usize {
+        return Err(media_err(.Truncated, list_off + 2usize, 1007u32))
+    }
+    let mut total_dx = 0i32
+    let mut li = 0usize
+    while li < lcount && li < limits.max_chunks {
+        let lrel = read_u16_be(data, list_off + 2usize + li * 2usize)?.to_usize()
+        let loff = checked_add_usize(list_off, lrel, list_off)?
+        if end.saturating_sub(loff) < 6usize {
+            return Err(media_err(.Truncated, loff, 1008u32))
+        }
+        let ltype = read_u16_be(data, loff)?
+        let scount = read_u16_be(data, loff + 4usize)?.to_usize()
+        if ltype == 2u16 {
+            if end.saturating_sub(loff + 6usize) < scount * 2usize {
+                return Err(media_err(.Truncated, loff + 6usize, 1009u32))
+            }
+            let mut si = 0usize
+            while si < scount && si < limits.max_chunks {
+                let srel = read_u16_be(data, loff + 6usize + si * 2usize)?.to_usize()
+                let soff = checked_add_usize(loff, srel, loff)?
+                if end.saturating_sub(soff) < 10usize {
+                    return Err(media_err(.Truncated, soff, 1010u32))
+                }
+                let sfmt = read_u16_be(data, soff)?
+                if sfmt == 1u16 {
+                    let cov_off = checked_add_usize(soff, read_u16_be(data, soff + 2usize)?.to_usize(), soff)?
+                    let cidx = ot_coverage_index(data, cov_off, end, first_gid)?
+                    if cidx >= 0i32 {
+                        let vf1 = read_u16_be(data, soff + 4usize)?
+                        let vf2 = read_u16_be(data, soff + 6usize)?
+                        let pscnt = read_u16_be(data, soff + 8usize)?.to_usize()
+                        let ci = cidx.to_usize()
+                        if ci < pscnt {
+                            let ps_ptr = checked_add_usize(soff + 10usize, ci * 2usize, soff)?
+                            if end.saturating_sub(ps_ptr) < 2usize {
+                                return Err(media_err(.Truncated, ps_ptr, 1011u32))
+                            }
+                            let ps_off = checked_add_usize(soff, read_u16_be(data, ps_ptr)?.to_usize(), soff)?
+                            if end.saturating_sub(ps_off) < 2usize {
+                                return Err(media_err(.Truncated, ps_off, 1012u32))
+                            }
+                            let pv_cnt = read_u16_be(data, ps_off)?.to_usize()
+                            let rec_sz = 2usize + ot_value_record_size(vf1) + ot_value_record_size(vf2)
+                            if end.saturating_sub(ps_off + 2usize) < pv_cnt * rec_sz {
+                                return Err(media_err(.Truncated, ps_off + 2usize, 1013u32))
+                            }
+                            let mut pi = 0usize
+                            while pi < pv_cnt && pi < limits.max_chunks {
+                                let pv_off = checked_add_usize(ps_off + 2usize, pi * rec_sz, ps_off)?
+                                if end.saturating_sub(pv_off) < rec_sz {
+                                    return Err(media_err(.Truncated, pv_off, 1013u32))
+                                }
+                                if read_u16_be(data, pv_off)? == second_gid {
+                                    total_dx = total_dx.wrapping_add(ot_value_x_advance(data, pv_off + 2usize, vf1, end)?)
+                                    break
+                                }
+                                pi += 1usize
+                            }
+                        }
+                    }
+                }
+                si += 1usize
+            }
+        }
+        li += 1usize
+    }
+    Ok(total_dx)
+}
+
+/// Evaluates OpenType `GPOS` LookupType 2 Format 1 (`PairPos`) XAdvance adjustment for a glyph pair.
+pub fn gpos_pair_adjust(data: [u8], first_gid: u16, second_gid: u16, limits: MediaLimits) -> Result<i32, MediaError> {
+    let tables = parse_sfnt_tables(data, limits)?
+    let Some(gpos) = find_table(tables.as_slice(), tag4(71u8, 80u8, 79u8, 83u8)) else {
+        return Ok(0i32)
+    }
+    gpos_pair_adjust_table(data, gpos, first_gid, second_gid, limits)
 }

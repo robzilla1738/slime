@@ -182,7 +182,7 @@ static uint32_t apply_os_confinement(uint32_t flags, int *out_ok) {
 #endif
 #if defined(__x86_64__) || defined(__aarch64__)
     {
-        struct sock_filter f[160];
+        struct sock_filter f[200];
         size_t n = 0u;
 #if defined(__x86_64__)
         const uint32_t arch = AUDIT_ARCH_X86_64;
@@ -197,7 +197,7 @@ static uint32_t apply_os_confinement(uint32_t flags, int *out_ok) {
         f[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 0, 1);
         f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
 #endif
-#define DENY_NR(sysnr, errv) do { if (n + 2u < 160u) { f[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(sysnr), 0, 1); f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)(errv)); } } while (0)
+#define DENY_NR(sysnr, errv) do { if (n + 2u < 200u) { f[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(sysnr), 0, 1); f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)(errv)); } } while (0)
         DENY_NR(SYS_execve, EPERM); DENY_NR(SYS_ptrace, EPERM);
 #ifdef SYS_execveat
         DENY_NR(SYS_execveat, EPERM);
@@ -282,6 +282,18 @@ static uint32_t apply_os_confinement(uint32_t flags, int *out_ok) {
 #ifdef SYS_name_to_handle_at
             DENY_NR(SYS_name_to_handle_at, EACCES);
 #endif
+            DENY_NR(SYS_newfstatat, EACCES); DENY_NR(SYS_faccessat, EACCES); DENY_NR(SYS_readlinkat, EACCES); DENY_NR(SYS_getdents64, EACCES);
+            DENY_NR(SYS_getxattr, EACCES); DENY_NR(SYS_lgetxattr, EACCES); DENY_NR(SYS_listxattr, EACCES); DENY_NR(SYS_llistxattr, EACCES);
+#if defined(__x86_64__)
+            DENY_NR(SYS_stat, EACCES); DENY_NR(SYS_lstat, EACCES); DENY_NR(SYS_access, EACCES);
+            DENY_NR(SYS_readlink, EACCES); DENY_NR(SYS_getdents, EACCES);
+#endif
+#ifdef SYS_statx
+            DENY_NR(SYS_statx, EACCES);
+#endif
+#ifdef SYS_faccessat2
+            DENY_NR(SYS_faccessat2, EACCES);
+#endif
         }
 #undef DENY_NR
         f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
@@ -298,9 +310,9 @@ static uint32_t apply_os_confinement(uint32_t flags, int *out_ok) {
 #elif defined(__APPLE__)
     const char *profile =
         (need == (SLIME_SANDBOX_CONFINE_FS | SLIME_SANDBOX_CONFINE_NET))
-            ? "(version 1)(allow default)(deny file-read-data (subpath \"/\"))(deny file-write*)(deny process-exec)(deny network*)"
+            ? "(version 1)(allow default)(deny file-read-data (subpath \"/\"))(deny file-read-metadata (subpath \"/\"))(deny file-read-xattr (subpath \"/\"))(deny file-write*)(deny process-exec)(deny network*)"
             : (need & SLIME_SANDBOX_CONFINE_FS)
-                ? "(version 1)(allow default)(deny file-read-data (subpath \"/\"))(deny file-write*)(deny process-exec)"
+                ? "(version 1)(allow default)(deny file-read-data (subpath \"/\"))(deny file-read-metadata (subpath \"/\"))(deny file-read-xattr (subpath \"/\"))(deny file-write*)(deny process-exec)"
                 : "(version 1)(allow default)(deny network*)";
     char *errbuf = NULL;
 #pragma clang diagnostic push

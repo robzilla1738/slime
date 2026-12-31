@@ -468,8 +468,9 @@ async function activate(context) {
       },
       async provideRenameEdits(doc, pos, newName) {
         const res = await client.request("textDocument/rename", {
-          textDocument: { uri: doc.uri.toString() },
+          textDocument: { uri: doc.uri.toString(), version: doc.version },
           position: toLspPos(pos),
+          expectedVersion: doc.version,
           newName,
         });
         return toWorkspaceEdit(res);
@@ -521,7 +522,12 @@ async function activate(context) {
           },
         });
         return (res || []).map((a) => {
-          const action = new vscode.CodeAction(a.title, vscode.CodeActionKind.QuickFix);
+          const kind = a.kind === "source.organizeImports"
+            ? vscode.CodeActionKind.SourceOrganizeImports
+            : a.kind && a.kind.startsWith("refactor")
+              ? vscode.CodeActionKind.Refactor
+              : vscode.CodeActionKind.QuickFix;
+          const action = new vscode.CodeAction(a.title, kind);
           action.isPreferred = Boolean(a.isPreferred);
           if (a.edit) action.edit = toWorkspaceEdit(a.edit);
           return action;
@@ -535,6 +541,85 @@ async function activate(context) {
         });
         return (res || []).map((l) => new vscode.CodeLens(toVsRange(l.range), l.command));
       },
+    }),
+    vscode.commands.registerCommand("slime.explainType", async () => {
+      const ed = vscode.window.activeTextEditor;
+      if (!ed) return;
+      const res = await client.request("slime/explainType", {
+        textDocument: { uri: ed.document.uri.toString() },
+        position: toLspPos(ed.selection.active),
+      });
+      if (res) output.appendLine(JSON.stringify(res, null, 2));
+    }),
+    vscode.commands.registerCommand("slime.organizeImports", async () => {
+      const ed = vscode.window.activeTextEditor;
+      if (!ed) return;
+      const res = await client.request("slime/refactorPreview", {
+        textDocument: { uri: ed.document.uri.toString() },
+        kind: "organize-imports",
+        expectedVersions: { [ed.document.uri.toString()]: ed.document.version },
+      });
+      if (res?.edit) await vscode.workspace.applyEdit(toWorkspaceEdit(res.edit));
+    }),
+    vscode.commands.registerCommand("slime.extractFunction", async () => {
+      const ed = vscode.window.activeTextEditor;
+      if (!ed) return;
+      const name = await vscode.window.showInputBox({ prompt: "New function name", value: "extracted_fn" });
+      if (!name) return;
+      const res = await client.request("slime/refactorPreview", {
+        textDocument: { uri: ed.document.uri.toString() },
+        kind: "extract-fn",
+        name,
+        range: { start: toLspPos(ed.selection.start), end: toLspPos(ed.selection.end) },
+        expectedVersions: { [ed.document.uri.toString()]: ed.document.version },
+      });
+      if (res?.edit) await vscode.workspace.applyEdit(toWorkspaceEdit(res.edit));
+    }),
+    vscode.commands.registerCommand("slime.inline", async () => {
+      const ed = vscode.window.activeTextEditor;
+      if (!ed) return;
+      const res = await client.request("slime/refactorPreview", {
+        textDocument: { uri: ed.document.uri.toString() },
+        kind: "inline",
+        position: toLspPos(ed.selection.active),
+        expectedVersions: { [ed.document.uri.toString()]: ed.document.version },
+      });
+      if (res?.edit) await vscode.workspace.applyEdit(toWorkspaceEdit(res.edit));
+    }),
+    vscode.commands.registerCommand("slime.addMatchArms", async () => {
+      const ed = vscode.window.activeTextEditor;
+      if (!ed) return;
+      const res = await client.request("slime/refactorPreview", {
+        textDocument: { uri: ed.document.uri.toString() },
+        kind: "add-match-arms",
+        position: toLspPos(ed.selection.active),
+        expectedVersions: { [ed.document.uri.toString()]: ed.document.version },
+      });
+      if (res?.edit) await vscode.workspace.applyEdit(toWorkspaceEdit(res.edit));
+    }),
+    vscode.commands.registerCommand("slime.lint", async () => {
+      const ed = vscode.window.activeTextEditor;
+      if (!ed) return;
+      const res = await client.request("slime/lint", { textDocument: { uri: ed.document.uri.toString() } });
+      if (res) output.appendLine(JSON.stringify(res, null, 2));
+    }),
+    vscode.commands.registerCommand("slime.testExplorer", async () => {
+      const ed = vscode.window.activeTextEditor;
+      if (!ed) return;
+      const res = await client.request("slime/testExplorer", { textDocument: { uri: ed.document.uri.toString() } });
+      if (res) output.appendLine(JSON.stringify(res, null, 2));
+    }),
+    vscode.commands.registerCommand("slime.profile", async () => {
+      const ed = vscode.window.activeTextEditor;
+      if (!ed) return;
+      const res = await client.request("slime/profile", { textDocument: { uri: ed.document.uri.toString() } });
+      if (res) output.appendLine(JSON.stringify(res, null, 2));
+    }),
+    vscode.commands.registerCommand("slime.debug", async () => {
+      const ed = vscode.window.activeTextEditor;
+      if (!ed) return;
+      const cfg = await client.request("slime/debugConfig", { textDocument: { uri: ed.document.uri.toString() } });
+      if (cfg) output.appendLine(JSON.stringify(cfg, null, 2));
     }),
     { dispose: () => { client.stop(); } }
   );

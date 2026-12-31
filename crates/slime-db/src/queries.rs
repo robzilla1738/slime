@@ -410,6 +410,9 @@ impl SlimeDb {
                         } else {
                             continue;
                         };
+                        if !pkg_src.contains(local_name) && !pkg_src.contains(&sym_name) {
+                            continue;
+                        }
                         if let Some(pkg_idx) = self.file_index(pkg_fid) {
                             for occ in &pkg_idx.occurrences {
                                 if pkg_src.get(occ.span.start as usize..occ.span.end as usize)
@@ -523,6 +526,24 @@ impl SlimeDb {
     pub fn prepare_rename(&self, file: FileId, offset: u32) -> Option<RenameTarget> {
         let src = self.source(file)?;
         let hir = self.hir(file)?;
+        if let Some(ast) = self.syntax_ast(file) {
+            if let Some((_s, field, sp)) = crate::refactor::field_decl_at(ast, offset) {
+                return Some(RenameTarget {
+                    file,
+                    span: sp,
+                    placeholder: field,
+                    is_local: false,
+                });
+            }
+            if let Some((_e, variant, sp)) = crate::refactor::variant_decl_at(ast, offset) {
+                return Some(RenameTarget {
+                    file,
+                    span: sp,
+                    placeholder: variant,
+                    is_local: false,
+                });
+            }
+        }
         let idx = self.file_index(file)?;
         let occ = occurrence_at_in_index(idx, offset)?;
         if occ.span.file != file || occ.span.file.is_dummy() || std_source_map().get(occ.span.file).is_some() {
@@ -560,6 +581,46 @@ impl SlimeDb {
         let idx = self.file_index(file).ok_or_else(|| "file index missing".to_owned())?;
         if !is_single_ident(new_name, hir.edition) {
             return Err(format!("`{new_name}` is not a valid non-keyword Slime identifier"));
+        }
+        if let Some(ast) = self.syntax_ast(file) {
+            if let Some((struct_name, old_field, _)) = crate::refactor::field_decl_at(ast, offset) {
+                let rp = self.plan_rename_field(file, &struct_name, &old_field, new_name)?;
+                return Ok(RenamePlan {
+                    old_name: old_field,
+                    new_name: new_name.to_owned(),
+                    file_sha256: rp.file_sha256,
+                    edits: rp
+                        .edits
+                        .into_iter()
+                        .map(|e| PlannedEdit {
+                            file: e.file,
+                            path: e.path,
+                            span: e.span,
+                            expected_old_text: e.expected_old_text,
+                            new_text: e.new_text,
+                        })
+                        .collect(),
+                });
+            }
+            if let Some((enum_name, old_variant, _)) = crate::refactor::variant_decl_at(ast, offset) {
+                let rp = self.plan_rename_enum_variant(file, &enum_name, &old_variant, new_name)?;
+                return Ok(RenamePlan {
+                    old_name: old_variant,
+                    new_name: new_name.to_owned(),
+                    file_sha256: rp.file_sha256,
+                    edits: rp
+                        .edits
+                        .into_iter()
+                        .map(|e| PlannedEdit {
+                            file: e.file,
+                            path: e.path,
+                            span: e.span,
+                            expected_old_text: e.expected_old_text,
+                            new_text: e.new_text,
+                        })
+                        .collect(),
+                });
+            }
         }
         let target = self
             .prepare_rename(file, offset)
@@ -621,6 +682,10 @@ impl SlimeDb {
                     ));
                 }
             }
+            let shorthands = self
+                .syntax_ast(file)
+                .map(|ast| crate::refactor::shorthand_field_spans(ast, &target.placeholder))
+                .unwrap_or_default();
             for o in local_occs {
                 let edit_span = if o.is_def {
                     narrow_item_span_to_ident(src, hir.edition, o.span, &target.placeholder, true)
@@ -637,13 +702,18 @@ impl SlimeDb {
                         target.placeholder
                     ));
                 }
+                let new_text = if !o.is_def && shorthands.contains(&(edit_span.start, edit_span.end)) {
+                    format!("{}: {new_name}", target.placeholder)
+                } else {
+                    new_name.to_owned()
+                };
                 if seen_spans.insert((file.0, edit_span.start, edit_span.end)) {
                     edits.push(PlannedEdit {
                         file,
                         path: path.clone(),
                         span: edit_span,
                         expected_old_text: target.placeholder.clone(),
-                        new_text: new_name.to_owned(),
+                        new_text,
                     });
                 }
             }
@@ -765,6 +835,45 @@ impl SlimeDb {
                         expected_old_text: target.placeholder.clone(),
                         new_text: new_name.to_owned(),
                     });
+                }
+            }
+        }
+        if !target.is_local {
+            // Update backticked doc links referencing the renamed symbol across touched files.
+            let mut doc_files = BTreeSet::new();
+            doc_files.insert(file);
+            for e in &edits {
+                doc_files.insert(e.file);
+            }
+            for dfid in doc_files {
+                let Some(dsrc) = self.source(dfid) else {
+                    continue;
+                };
+                if !dsrc.contains(&target.placeholder) {
+                    continue;
+                }
+                let ded = self.hir(dfid).map_or(hir.edition, |h| h.edition);
+                let dpath = self.file_path(dfid).unwrap_or("").to_owned();
+                for (sp, repl) in crate::refactor::doc_link_edits(
+                    dsrc,
+                    dfid,
+                    ded,
+                    &target.placeholder,
+                    new_name,
+                    None,
+                ) {
+                    if seen_spans.insert((dfid.0, sp.start, sp.end)) {
+                        touched
+                            .entry(dpath.clone())
+                            .or_insert_with(|| slime_pkg::sha256_hex(dsrc.as_bytes()));
+                        edits.push(PlannedEdit {
+                            file: dfid,
+                            path: dpath.clone(),
+                            span: sp,
+                            expected_old_text: target.placeholder.clone(),
+                            new_text: repl,
+                        });
+                    }
                 }
             }
         }
@@ -932,8 +1041,29 @@ impl SlimeDb {
         let is_no_alloc = enclosing.is_some_and(|f| f.attrs.is_no_alloc);
         let is_gpu = enclosing.is_some_and(|f| f.attrs.gpu_stage.is_some());
 
-        let mut calls: Vec<NextCallInfo> = self
-            .completions_cross_pkg(file, offset)
+        let prefix_needle = self.source(file).and_then(|s| {
+            let end = (offset as usize).min(s.len());
+            let mut start = end;
+            while start > 0 {
+                let b = s.as_bytes()[start - 1];
+                if b.is_ascii_alphanumeric() || b == b'_' {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            (start < end).then(|| s[start..end].to_ascii_lowercase())
+        });
+        let mut raw_items = self.completions_cross_pkg(file, offset);
+        if raw_items.len() > 256 {
+            if let Some(ref pre) = prefix_needle {
+                raw_items.retain(|it| it.label.to_ascii_lowercase().starts_with(pre));
+            }
+            if raw_items.len() > 256 {
+                raw_items.truncate(256);
+            }
+        }
+        let mut calls: Vec<NextCallInfo> = raw_items
             .into_iter()
             .map(|item| {
                 let mut requires_caps = Vec::new();
@@ -1288,18 +1418,16 @@ impl SlimeDb {
     /// Returns inline borrow and cost inlay hints overlapping `range`.
     pub fn inlay_hints(&self, file: FileId, range: Span) -> Vec<InlayHintInfo> {
         let mut hints = Vec::new();
-        for lens in self.code_lenses(file) {
-            if lens.span.start <= range.end && lens.span.end >= range.start {
-                hints.push(InlayHintInfo {
-                    offset: lens.span.start,
-                    label: lens.title,
-                    kind: InlayHintKind::Cost,
-                });
-            }
+        for lens in self.code_lenses_in_range(file, range) {
+            hints.push(InlayHintInfo {
+                offset: lens.span.start,
+                label: lens.title,
+                kind: InlayHintKind::Cost,
+            });
         }
         if let Some(hir) = self.hir(file) {
             for f in hir.fns.values() {
-                if hir.is_std_def(f.def_id) {
+                if hir.is_std_def(f.def_id) || f.span.end < range.start || f.span.start > range.end {
                     continue;
                 }
                 if let Some(body) = &f.body {
@@ -1415,27 +1543,7 @@ fn span_contains(span: Span, offset: u32) -> bool {
 }
 
 fn occurrence_at_in_index(idx: &FileIndex, offset: u32) -> Option<&SymbolOccurrence> {
-    let occs = &idx.occurrences;
-    let upper = occs.partition_point(|o| o.span.start <= offset);
-    let mut best: Option<&SymbolOccurrence> = None;
-    for i in (0..upper).rev() {
-        let o = &occs[i];
-        if span_contains(o.span, offset) {
-            let better = match best {
-                None => true,
-                Some(cur) => {
-                    (o.span.len(), o.span.start, !o.is_def)
-                        < (cur.span.len(), cur.span.start, !cur.is_def)
-                }
-            };
-            if better {
-                best = Some(o);
-            }
-        } else if offset >= o.span.end.saturating_add(4096) {
-            break;
-        }
-    }
-    best
+    idx.occurrence_at_fast(offset)
 }
 
 fn collect_ws_symbols(

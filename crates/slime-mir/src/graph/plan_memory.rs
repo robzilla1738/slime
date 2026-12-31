@@ -352,13 +352,14 @@ pub(super) fn compute_unfused_transient_bytes(
     sb_dsts: &BTreeSet<BufferHandle>,
     direct_render_bufs: &BTreeSet<BufferHandle>,
     buffer_bytes: &BTreeMap<BufferHandle, u64>,
+    alignment: u64,
 ) -> u64 {
     buffer_bytes
         .iter()
         .filter(|(&h, _)| {
             is_scratch_candidate(graph, h, sb_sources, sb_dsts, direct_render_bufs)
         })
-        .map(|(_, &b)| b)
+        .map(|(_, &b)| align_up_u64(b, alignment))
         .fold(0u64, u64::saturating_add)
 }
 
