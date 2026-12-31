@@ -214,6 +214,10 @@ fn drain_wake(wake_rd: &mut UnixStream) {
 }
 
 fn main() {
+    if let Err(err) = slime_policy::init() {
+        eprintln!("rust_order: {}", err);
+        std::process::exit(2);
+    }
     let cfg = match parse_args() {
         Ok(c) => c,
         Err(err) => {

@@ -435,9 +435,8 @@ fn apply_import(
         if is_cancelled(cancel, job.job_slot) || Instant::now() >= job.deadline {
             return JobOutcome::Problem(reply(job, 504, encode_error("deadline")));
         }
-        let dcode = if *cents < 0 {
-            let (code, _) = crate::slime_policy::decide_row(*cents, None, total);
-            code
+        let existing = if *cents < 0 {
+            None
         } else {
             stmts.get_ord.reset();
             if let Err(rc) = stmts.get_ord.bind_text(1, id) {
@@ -445,7 +444,7 @@ fn apply_import(
                 return map_import_err(job, rc);
             }
             let orc = unsafe { sqlite3_step(stmts.get_ord.raw) };
-            let existing = if orc == SQLITE_ROW {
+            let found = if orc == SQLITE_ROW {
                 Some(unsafe { sqlite3_column_int64(stmts.get_ord.raw, 0) })
             } else if orc == SQLITE_DONE {
                 None
@@ -455,24 +454,25 @@ fn apply_import(
                 return map_import_err(job, if ext != 0 { ext } else { orc });
             };
             stmts.get_ord.reset();
-            let (code, next_total) = crate::slime_policy::decide_row(*cents, existing, total);
-            match code {
-                5 => return JobOutcome::Problem(reply(job, 422, encode_error("total_overflow"))),
-                1 => {
+            found
+        };
+        let (code, next_total) = crate::slime_policy::decide_row(*cents, existing, total);
+        let dcode = match code {
+            5 => return JobOutcome::Problem(reply(job, 422, encode_error("total_overflow"))),
+            1 => {
+                stmts.ins_ord.reset();
+                if let Err(rc) = stmts.ins_ord.bind_text(1, id).and_then(|_| stmts.ins_ord.bind_i64(2, *cents)) {
                     stmts.ins_ord.reset();
-                    if let Err(rc) = stmts.ins_ord.bind_text(1, id).and_then(|_| stmts.ins_ord.bind_i64(2, *cents)) {
-                        stmts.ins_ord.reset();
-                        return map_import_err(job, rc);
-                    }
-                    if let Err(rc) = exec_stmt_rc(db, &stmts.ins_ord) {
-                        return map_import_err(job, rc);
-                    }
-                    total = next_total;
-                    inserted += 1;
-                    1u8
+                    return map_import_err(job, rc);
                 }
-                other => other,
+                if let Err(rc) = exec_stmt_rc(db, &stmts.ins_ord) {
+                    return map_import_err(job, rc);
+                }
+                total = next_total;
+                inserted += 1;
+                1u8
             }
+            other => other,
         };
         if idx > 0 {
             decisions.push(',');

@@ -48,6 +48,7 @@ bash apps/order_service/slime_native/build.sh "$OUT/s3"
 
 # 6. Check ABI compatibility & size delta before upgrading v1 -> v2
 "$SLIME" build migrations/rust_order_to_slime/policy_slime --lib --target web --release --offline --out "$OUT/wasm_v1"
+rm -f migrations/rust_order_to_slime/policy_slime/slime.lock
 "$SLIME" upgrade-diff migrations/rust_order_to_slime/policy_slime_v2 \
   --baseline "$OUT/wasm_v1/z05_policy.wasm" --json
 ```

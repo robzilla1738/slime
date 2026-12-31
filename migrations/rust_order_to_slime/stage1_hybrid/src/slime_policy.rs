@@ -4,6 +4,7 @@
 //! Runtime cutover & instant rollback knob: `Z05_POLICY=rust|shadow|slime` (default `slime`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 #[repr(C)]
 struct SlimeSliceU8 {
@@ -48,15 +49,35 @@ pub enum PolicyMode {
     Slime,
 }
 
+static POLICY_MODE: OnceLock<PolicyMode> = OnceLock::new();
 static SHADOW_MISMATCHES: AtomicU64 = AtomicU64::new(0);
 static SHADOW_CHECKS: AtomicU64 = AtomicU64::new(0);
 
-pub fn mode() -> PolicyMode {
-    match std::env::var("Z05_POLICY").as_deref() {
-        Ok("rust") => PolicyMode::Rust,
-        Ok("shadow") => PolicyMode::Shadow,
-        _ => PolicyMode::Slime,
+fn parse_mode(val: Result<String, std::env::VarError>) -> Result<PolicyMode, String> {
+    match val {
+        Err(std::env::VarError::NotPresent) => Ok(PolicyMode::Slime),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("invalid Z05_POLICY: value is not valid UTF-8".to_string())
+        }
+        Ok(s) => match s.as_str() {
+            "" | "slime" => Ok(PolicyMode::Slime),
+            "rust" => Ok(PolicyMode::Rust),
+            "shadow" => Ok(PolicyMode::Shadow),
+            other => Err(format!(
+                "invalid Z05_POLICY={other:?}: expected rust, shadow, or slime"
+            )),
+        },
     }
+}
+
+pub fn init() -> Result<(), String> {
+    let parsed = parse_mode(std::env::var("Z05_POLICY"))?;
+    let _ = POLICY_MODE.set(parsed);
+    Ok(())
+}
+
+pub fn mode() -> PolicyMode {
+    *POLICY_MODE.get().expect("slime_policy::init must run at startup")
 }
 
 pub fn mode_name() -> &'static str {

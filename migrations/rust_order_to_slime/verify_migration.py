@@ -12,6 +12,7 @@ from contextlib import closing
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import re
 import signal
@@ -290,16 +291,34 @@ def main() -> None:
             stop_backend(p3)
             replay_all("rollback_rust")
             commit("rb_rust", "82,250\n80,500\n", [1, 2], "4750")
-            stop_backend(prb)
             report["stages"]["rollback_to_stage0_rust"] = "PASS"
         finally:
             traffic_stop.set()
             bg.join(timeout=5)
             proxy.close()
+            if "prb" in locals():
+                stop_backend(prb)
 
         assert not traffic_errors, f"dropped or non-200 live health checks during cutover: {traffic_errors[:5]}"
         report["live_health_checks_ok"] = traffic_ok
         report["live_traffic_errors"] = 0
+
+        # Negative control: invalid Z05_POLICY values must fail closed at startup
+        for bad_mode in ("shdow", "RUST", "rust "):
+            env = os.environ.copy()
+            env["Z05_POLICY"] = bad_mode
+            res = subprocess.run(
+                [str(args.hybrid_bad), "--db", str(tmp / "invalid_mode.sqlite"), "--port", "0"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=5,
+                check=False,
+            )
+            assert res.returncode == 2 and "Z05_POLICY" in res.stderr, (
+                f"expected fail-closed exit 2 for Z05_POLICY={bad_mode!r}, got rc={res.returncode} stderr={res.stderr!r}"
+            )
+        report["invalid_policy_mode_rejected"] = True
 
         # Negative control: deliberately broken policy_slime_bad in shadow mode (separate DB)
         bad_db = tmp / "bad.sqlite"

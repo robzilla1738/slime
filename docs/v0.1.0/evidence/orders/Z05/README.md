@@ -100,3 +100,9 @@ node bench/v007/paired_bench/run_w5_paired.mjs --slime-bin "$OUT/s3/slime_order"
 3. **`slime upgrade-diff` scope:** Verifies ABI compatibility and size deltas, not semantic equivalence; always pair with `shadow` mode and behavioral contract suites.
 4. **Platforms not rerun:** Linux x86-64 and Windows x86-64 were not rerun in this session.
 5. **Independent second-team repeat (`Z05.md` Prove):** Ready for an independent reviewer to execute `RUNBOOK.md` from a clean clone.
+
+## Round 2 review fixes
+
+- **`stage1_hybrid/src/slime_policy.rs` + `src/main.rs`:** Replaced per-call fail-open `Z05_POLICY` matching (`_ => PolicyMode::Slime`) with `OnceLock` startup validation via `slime_policy::init()`. Unset/`""` defaults to `slime`; `"rust"`, `"shadow"`, and `"slime"` are accepted; any other value (including `"shdow"`, `"RUST"`, `"rust "`, or non-UTF-8) exits `2` with `Z05_POLICY` in stderr.
+- **`stage1_hybrid/src/db.rs`:** Routed `*cents < 0` through the same `match code` block (still skipping `stmts.get_ord` for negative cents) so a buggy policy returning `1` or `5` cannot bypass insert/overflow handling (`policy_slime_bad` under `Z05_POLICY=slime` now visibly writes `[("1", 1)]` / `ledger=1` instead of silently returning `decisions=[1]` with an empty table).
+- **`RUNBOOK.md` & `verify_migration.py`:** Step 6 removes generated `policy_slime/slime.lock`; `verify_migration.py` stops the rollback backend `prb` only after `traffic_stop.set()` and `bg.join()`, and asserts fail-closed exit `2` for `"shdow"`, `"RUST"`, and `"rust "` (`invalid_policy_mode_rejected: true`, `live_health_checks_ok: 42`, `live_traffic_errors: 0`, `all_passed: true`).
