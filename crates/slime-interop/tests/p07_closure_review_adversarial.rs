@@ -78,40 +78,13 @@ fn dylib_name(stem: &str) -> String {
     }
 }
 
-fn find_jdk_bin() -> Option<PathBuf> {
-    let path_javac = Command::new("which")
-        .arg("javac")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            let p = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
-            let resolved = fs::canonicalize(&p).unwrap_or(p);
-            resolved.parent().map(Path::to_path_buf)
-        });
-    let mut cands = Vec::new();
-    if let Some(jh) = env::var_os("JAVA_HOME") {
-        cands.push(PathBuf::from(jh).join("bin"));
-    }
-    cands.push(PathBuf::from("/opt/homebrew/opt/openjdk@21/bin"));
-    cands.push(PathBuf::from("/usr/lib/jvm/java-21-openjdk-amd64/bin"));
-    cands.push(PathBuf::from("/usr/lib/jvm/default-java/bin"));
-    if let Some(p) = path_javac {
-        cands.push(p);
-    }
-    cands
-        .into_iter()
-        .find(|p| p.join("javac").exists() && p.join("java").exists())
-}
+#[path = "support/p07_jvm.rs"]
+mod jvm;
 
 fn jni_include_args(jbin: &Path) -> Option<Vec<String>> {
     let home = jbin.parent()?;
     let inc1 = home.join("include");
-    let inc2 = if cfg!(target_os = "macos") {
-        inc1.join("darwin")
-    } else {
-        inc1.join("linux")
-    };
+    let inc2 = inc1.join(jvm::jni_platform());
     if !inc1.join("jni.h").exists() || !(inc2.exists() || inc1.join("jni_md.h").exists()) {
         return None;
     }
@@ -205,7 +178,7 @@ fn nested_kotlin_module() -> ExportModule {
 
 #[test]
 fn adv_kotlin_nested_struct_live_jni_and_xcheck() {
-    let Some(jbin) = find_jdk_bin() else {
+    let Some(jbin) = jvm::jdk_bin() else {
         eprintln!("SKIP adv_kotlin_nested_struct_live_jni_and_xcheck: JDK not found");
         return;
     };
@@ -439,7 +412,7 @@ fun main(args: Array<String>) {
         let kt_jar = dir.0.join("kt_adv.jar");
         fs::write(&kt_main_path, kt_main).expect("write AdvMain.kt");
         run_ok(
-            Command::new("kotlinc")
+            Command::new(jvm::kotlin_launcher())
                 .arg("-cp")
                 .arg(&classes)
                 .arg(pkg_dir.join("KtAdv.kt"))
@@ -449,7 +422,7 @@ fun main(args: Array<String>) {
                 .arg(&kt_jar),
             "kotlinc AdvMain.kt",
         );
-        let cp = format!("{}:{}", kt_jar.display(), classes.display());
+        let cp = env::join_paths([&kt_jar, &classes]).expect("JVM class path");
         let kt_out = run_raw(
             Command::new(jbin.join("java"))
                 .arg("-Xcheck:jni")

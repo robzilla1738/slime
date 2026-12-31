@@ -152,29 +152,9 @@ fn has_tool(name: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-fn jdk_bin() -> Option<PathBuf> {
-    let java_home = env::var_os("JAVA_HOME").map(|home| PathBuf::from(home).join("bin"));
-    let java_path = env::var_os("PATH").unwrap_or_default();
-    let javac = format!("javac{}", env::consts::EXE_SUFFIX);
-    let java = format!("java{}", env::consts::EXE_SUFFIX);
-    let mut dirs = java_home.into_iter().chain([
-        PathBuf::from("/opt/homebrew/opt/openjdk@21/bin"),
-        PathBuf::from("/usr/lib/jvm/java-21-openjdk-amd64/bin"),
-        PathBuf::from("/usr/lib/jvm/default-java/bin"),
-    ]).chain(env::split_paths(&java_path));
-    dirs.find_map(|dir| {
-        let compiler = dir.join(&javac);
-        if !compiler.is_file() { return None; }
-        let resolved = fs::canonicalize(&compiler).unwrap_or(compiler);
-        let bin = resolved.parent()?;
-        (bin.join(&java).is_file() && bin.parent()?.join("include/jni.h").is_file())
-            .then(|| bin.to_owned())
-    })
-}
-
-fn jni_platform() -> &'static str {
-    if cfg!(windows) { "win32" } else if cfg!(target_os = "macos") { "darwin" } else { "linux" }
-}
+#[path = "support/p07_jvm.rs"]
+mod jvm;
+use jvm::{jdk_bin, jni_platform};
 
 fn host_command(program: impl AsRef<std::ffi::OsStr>, lib_dir: &Path) -> Command {
     let mut cmd = Command::new(program);
@@ -970,7 +950,7 @@ fun main(args: Array<String>) {{
                 let kt_jar = dir.0.join("p07_kotlin.jar");
                 fs::write(&kt_main_path, kt_main).expect("write Main.kt");
                 run_cmd(
-                    Command::new("kotlinc")
+                    Command::new(jvm::kotlin_launcher())
                         .arg("-cp")
                         .arg(&out_classes)
                         .arg(kt_dir.join("src/main/kotlin/slime/generated/P07core.kt"))
