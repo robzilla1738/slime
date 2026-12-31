@@ -409,21 +409,29 @@ impl TransferTotals {
         m
     }
 
-    fn from_json(j: &Json) -> Self {
-        Self {
-            initial_upload_bytes: j_u64(j, "initial_upload_bytes"),
-            per_frame_upload_bytes: j_u64(j, "per_frame_upload_bytes"),
-            explicit_readback_bytes: j_u64(j, "explicit_readback_bytes"),
-            implicit_full_readback_bytes: j_u64(j, "implicit_full_readback_bytes"),
-            host_copy_bytes: j_u64(j, "host_copy_bytes"),
-            device_copy_bytes: j_u64(j, "device_copy_bytes"),
-            scratch_peak_bytes: j_u64(j, "scratch_peak_bytes"),
-            resident_peak_bytes: j_u64(j, "resident_peak_bytes"),
-            total_allocations: j_u64(j, "total_allocations"),
-            loop_allocations: j_u64(j, "loop_allocations"),
-            barriers_executed: j_u64(j, "barriers_executed"),
-            dispatches_executed: j_u64(j, "dispatches_executed"),
-        }
+    fn from_json(j: &Json) -> Result<Self, String> {
+        let req_u64 = |key: &str| -> Result<u64, String> {
+            match j.get(key) {
+                None | Some(Json::Null) => Ok(0),
+                Some(v) => v.as_u64().ok_or_else(|| {
+                    format!("transfer counter `{key}` must be a non-negative integer")
+                }),
+            }
+        };
+        Ok(Self {
+            initial_upload_bytes: req_u64("initial_upload_bytes")?,
+            per_frame_upload_bytes: req_u64("per_frame_upload_bytes")?,
+            explicit_readback_bytes: req_u64("explicit_readback_bytes")?,
+            implicit_full_readback_bytes: req_u64("implicit_full_readback_bytes")?,
+            host_copy_bytes: req_u64("host_copy_bytes")?,
+            device_copy_bytes: req_u64("device_copy_bytes")?,
+            scratch_peak_bytes: req_u64("scratch_peak_bytes")?,
+            resident_peak_bytes: req_u64("resident_peak_bytes")?,
+            total_allocations: req_u64("total_allocations")?,
+            loop_allocations: req_u64("loop_allocations")?,
+            barriers_executed: req_u64("barriers_executed")?,
+            dispatches_executed: req_u64("dispatches_executed")?,
+        })
     }
 
     fn to_json(&self) -> String {
@@ -1212,17 +1220,19 @@ fn scan_wasm_device_selectors(bytes: &[u8]) -> Result<DeviceSelectorReport, Stri
             .ok_or("truncated WebAssembly section")?;
         let payload = &bytes[next..end];
         if id == 2 || id == 7 {
-            extract_wasm_names(payload, id == 2, &mut texts);
+            extract_wasm_names(payload, id == 2, &mut texts)?;
         } else if id == 0 {
-            if let Ok((nlen, npos)) = read_leb_u32(payload, 0) {
-                let nend = npos.saturating_add(nlen as usize).min(payload.len());
-                if let Ok(name) = std::str::from_utf8(&payload[npos..nend]) {
-                    texts.push(name.to_owned());
-                }
-                if &payload[npos..nend] == b"name" {
-                    let body = String::from_utf8_lossy(&payload[nend..]);
-                    texts.push(body.into_owned());
-                }
+            let (nlen, npos) = read_leb_u32(payload, 0)?;
+            let nend = npos
+                .checked_add(nlen as usize)
+                .filter(|&e| e <= payload.len())
+                .ok_or("truncated WebAssembly custom section name")?;
+            let name = std::str::from_utf8(&payload[npos..nend])
+                .map_err(|_| "invalid UTF-8 in WebAssembly custom section name")?;
+            texts.push(name.to_owned());
+            if &payload[npos..nend] == b"name" {
+                let body = String::from_utf8_lossy(&payload[nend..]);
+                texts.push(body.into_owned());
             }
         }
         pos = end;
@@ -1245,75 +1255,91 @@ fn read_leb_u32(bytes: &[u8], mut pos: usize) -> Result<(u32, usize), String> {
     Err("invalid LEB128".to_owned())
 }
 
-fn extract_wasm_names(payload: &[u8], is_import: bool, out: &mut Vec<String>) {
-    let Ok((count, mut pos)) = read_leb_u32(payload, 0) else {
-        return;
-    };
+fn extract_wasm_names(
+    payload: &[u8],
+    is_import: bool,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    let (count, mut pos) = read_leb_u32(payload, 0)?;
+    let kind_label = if is_import { "import" } else { "export" };
     for _ in 0..count {
-        let Ok((l1, p1)) = read_leb_u32(payload, pos) else {
-            break;
-        };
-        let Some(e1) = p1.checked_add(l1 as usize).filter(|&e| e <= payload.len()) else {
-            break;
-        };
-        if let Ok(s) = std::str::from_utf8(&payload[p1..e1]) {
-            out.push(s.to_owned());
-        }
+        let (l1, p1) = read_leb_u32(payload, pos)?;
+        let e1 = p1
+            .checked_add(l1 as usize)
+            .filter(|&e| e <= payload.len())
+            .ok_or_else(|| format!("truncated WebAssembly {kind_label} name"))?;
+        let s1 = std::str::from_utf8(&payload[p1..e1])
+            .map_err(|_| format!("invalid UTF-8 in WebAssembly {kind_label} name"))?;
+        out.push(s1.to_owned());
         pos = e1;
         if is_import {
-            let Ok((l2, p2)) = read_leb_u32(payload, pos) else {
-                break;
-            };
-            let Some(e2) = p2.checked_add(l2 as usize).filter(|&e| e <= payload.len()) else {
-                break;
-            };
-            if let Ok(s) = std::str::from_utf8(&payload[p2..e2]) {
-                out.push(s.to_owned());
-            }
+            let (l2, p2) = read_leb_u32(payload, pos)?;
+            let e2 = p2
+                .checked_add(l2 as usize)
+                .filter(|&e| e <= payload.len())
+                .ok_or("truncated WebAssembly import field name")?;
+            let s2 = std::str::from_utf8(&payload[p2..e2])
+                .map_err(|_| "invalid UTF-8 in WebAssembly import field name")?;
+            out.push(s2.to_owned());
             pos = e2;
-            let Some(&kind) = payload.get(pos) else { break };
+            let &kind = payload
+                .get(pos)
+                .ok_or("truncated WebAssembly import descriptor")?;
             pos += 1;
             match kind {
                 0x00 => {
-                    let Ok((_, np)) = read_leb_u32(payload, pos) else { break };
+                    let (_, np) = read_leb_u32(payload, pos)?;
                     pos = np;
                 }
                 0x01 => {
-                    if pos + 1 > payload.len() { break; }
+                    if pos + 1 > payload.len() {
+                        return Err("truncated WebAssembly table import".to_owned());
+                    }
                     pos += 1;
-                    let Some(&fl) = payload.get(pos) else { break };
+                    let &fl = payload
+                        .get(pos)
+                        .ok_or("truncated WebAssembly table import limits")?;
                     pos += 1;
-                    let Ok((_, np)) = read_leb_u32(payload, pos) else { break };
+                    let (_, np) = read_leb_u32(payload, pos)?;
                     pos = np;
                     if fl & 1 != 0 {
-                        let Ok((_, np2)) = read_leb_u32(payload, pos) else { break };
+                        let (_, np2) = read_leb_u32(payload, pos)?;
                         pos = np2;
                     }
                 }
                 0x02 => {
-                    let Some(&fl) = payload.get(pos) else { break };
+                    let &fl = payload
+                        .get(pos)
+                        .ok_or("truncated WebAssembly memory import limits")?;
                     pos += 1;
-                    let Ok((_, np)) = read_leb_u32(payload, pos) else { break };
+                    let (_, np) = read_leb_u32(payload, pos)?;
                     pos = np;
                     if fl & 1 != 0 {
-                        let Ok((_, np2)) = read_leb_u32(payload, pos) else { break };
+                        let (_, np2) = read_leb_u32(payload, pos)?;
                         pos = np2;
                     }
                 }
                 0x03 => {
-                    if pos + 2 > payload.len() { break; }
+                    if pos + 2 > payload.len() {
+                        return Err("truncated WebAssembly global import".to_owned());
+                    }
                     pos += 2;
                 }
-                _ => break,
+                other => {
+                    return Err(format!("invalid WebAssembly import kind 0x{other:02x}"));
+                }
             }
         } else {
             // Export entry: kind byte + LEB128 index.
-            if pos + 1 > payload.len() { break; }
+            if pos + 1 > payload.len() {
+                return Err("truncated WebAssembly export descriptor".to_owned());
+            }
             pos += 1;
-            let Ok((_, np)) = read_leb_u32(payload, pos) else { break };
+            let (_, np) = read_leb_u32(payload, pos)?;
             pos = np;
         }
     }
+    Ok(())
 }
 
 /// Scan post-opt LLVM IR function body lines for synchronization instructions.
@@ -1491,12 +1517,17 @@ fn lookup_budget_evidence(
             ),
         },
         "max_allocs" => {
-            if let Some(t) = m.transfers {
-                return (Some(t.total_allocations as f64), "measured", String::new());
-            }
-            if let Some(p) = m.profile.filter(|p| p.alloc_available) {
-                let sum: u64 = p.trace.alloc.iter().map(|a| a.alloc_count).sum();
-                return (Some(sum as f64), "measured", String::new());
+            let xfer_allocs = m.transfers.map(|t| t.total_allocations);
+            let prof_allocs = m
+                .profile
+                .filter(|p| p.alloc_available)
+                .map(|p| p.trace.alloc.iter().map(|a| a.alloc_count).sum::<u64>());
+            match (xfer_allocs, prof_allocs) {
+                (Some(0), Some(pa)) => return (Some(pa as f64), "measured", String::new()),
+                (Some(ta), Some(pa)) => return (Some(ta.max(pa) as f64), "measured", String::new()),
+                (Some(ta), None) => return (Some(ta as f64), "measured", String::new()),
+                (None, Some(pa)) => return (Some(pa as f64), "measured", String::new()),
+                (None, None) => {}
             }
             (
                 None,
@@ -1585,21 +1616,15 @@ fn lookup_budget_evidence(
         },
         "max_gpu_ns" => match m.profile.filter(|p| p.gpu_available) {
             Some(p) => {
-                let only_estimates = p.trace.gpu.iter().all(|g| g.estimated);
-                if only_estimates {
+                let has_estimates = p.trace.gpu.is_empty() || p.trace.gpu.iter().any(|g| g.estimated);
+                if has_estimates {
                     (
                         None,
                         "predicted_rejected",
-                        format!("hard budget `{key}` rejects static GPU estimates; supply hardware timestamp counters"),
+                        format!("hard budget `{key}` rejects static or mixed GPU estimates; supply hardware timestamp counters for every pass"),
                     )
                 } else {
-                    let ns: u64 = p
-                        .trace
-                        .gpu
-                        .iter()
-                        .filter(|g| !g.estimated)
-                        .map(|g| g.total_ns())
-                        .sum();
+                    let ns: u64 = p.trace.gpu.iter().map(|g| g.total_ns()).sum();
                     (Some(ns as f64), "measured", String::new())
                 }
             }
@@ -1947,14 +1972,26 @@ fn parse_counter_map(raw: &str) -> Result<BTreeMap<String, u64>, String> {
 fn parse_capture_json(raw: &str) -> Result<CaptureData, String> {
     let j = parse_json(raw)?;
     let trace = ProfileTrace::from_json(raw)?;
-    let transfers = j.get("transfers").map(TransferTotals::from_json);
-    let independent_counters = j.get("independent_counters").and_then(|ic| {
-        ic.as_obj().map(|obj| {
-            obj.iter()
-                .filter_map(|(k, v)| v.as_u64().map(|n| (k.clone(), n)))
-                .collect()
-        })
-    });
+    let transfers = match j.get("transfers") {
+        None | Some(Json::Null) => None,
+        Some(v) => Some(TransferTotals::from_json(v)?),
+    };
+    let independent_counters = match j.get("independent_counters") {
+        None | Some(Json::Null) => None,
+        Some(ic) => {
+            let obj = ic
+                .as_obj()
+                .ok_or("embedded `independent_counters` must be a JSON object")?;
+            let mut map = BTreeMap::new();
+            for (k, v) in obj {
+                let n = v.as_u64().ok_or_else(|| {
+                    format!("embedded independent counter `{k}` must be a non-negative integer")
+                })?;
+                map.insert(k.clone(), n);
+            }
+            Some(map)
+        }
+    };
     let mut events = Vec::new();
     if let Some(arr) = j.get("events").and_then(Json::as_arr) {
         for item in arr {
@@ -2062,18 +2099,29 @@ fn parse_capture_json(raw: &str) -> Result<CaptureData, String> {
         }
     }
     let mut embedded_budgets = Vec::new();
-    if let Some(arr) = j.get("budgets").and_then(Json::as_arr) {
-        for b in arr {
-            if let (Some(k), Some(lim)) = (
-                b.get("key").and_then(Json::as_str),
-                b.get("limit").and_then(Json::as_f64),
-            ) {
-                if lim.is_finite() && lim >= 0.0 {
-                    embedded_budgets.push(BudgetSpec {
-                        key: k.to_owned(),
-                        limit: lim,
-                    });
-                }
+    if let Some(arr_val) = j.get("budgets") {
+        if !matches!(arr_val, Json::Null) {
+            let arr = arr_val
+                .as_arr()
+                .ok_or("embedded `budgets` must be a JSON array")?;
+            for b in arr {
+                let key = b
+                    .get("key")
+                    .and_then(Json::as_str)
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .ok_or("embedded budget entry missing non-empty string `key`")?;
+                let lim = b
+                    .get("limit")
+                    .and_then(Json::as_f64)
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .ok_or_else(|| {
+                        format!("embedded budget `{key}` requires a finite non-negative numeric `limit`")
+                    })?;
+                embedded_budgets.push(BudgetSpec {
+                    key: key.to_owned(),
+                    limit: lim,
+                });
             }
         }
     }
@@ -2790,7 +2838,7 @@ fn find_clone_helper_chains(mir: &MirModule) -> BTreeMap<usize, Vec<String>> {
         if matches!(
             f.intrinsic,
             Some(MirIntrinsic::SharedClone { .. } | MirIntrinsic::WeakClone { .. })
-        ) || f.name.contains("clone")
+        ) || ident_has_word(&f.name, "clone")
         {
             direct.insert(idx);
         }
@@ -3054,24 +3102,16 @@ fn classify_gpu_call(
     transfers: &mut Vec<TransferSite>,
 ) {
     let m = method.to_ascii_lowercase();
-    let snippet_narrow = loc.snippet.as_deref().is_some_and(|s| {
-        s.contains("read_explicit")
-            || s.contains("prefix")
-            || s.contains("summary")
-    });
     match m.as_str() {
         "readback" | "map_read" | "copy_to_host" | "download" => {
-            let full = !snippet_narrow;
+            // Never infer narrow/bounded readbacks from variable names or comments in source text.
+            let full = true;
             transfers.push(TransferSite {
                 loc: loc.clone(),
                 block_id,
                 in_loop,
                 direction: "device_to_host",
-                kind: if full {
-                    "full_readback"
-                } else {
-                    "explicit_readback"
-                },
+                kind: "full_readback",
                 full_readback: full,
                 detail: format!("{cap}.{method}"),
                 estimated_bytes: None,
@@ -3145,17 +3185,51 @@ fn place_type(mir: &MirModule, func: &Function, place: &Place) -> Option<Type> {
 }
 
 fn snippet_has_explicit_clone(snippet: &str) -> bool {
-    let code = strip_line_comment_and_strings(snippet);
-    code.contains(".clone(") || code.contains("clone(")
+    let code = strip_comments_and_strings(snippet);
+    let bytes = code.as_bytes();
+    let needle = b"clone";
+    let mut pos = 0;
+    while let Some(rel) = code[pos..].find("clone") {
+        let start = pos + rel;
+        let end = start + needle.len();
+        let before_ok = start == 0
+            || !bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_';
+        let rest = code[end..].trim_start();
+        if before_ok && rest.starts_with('(') {
+            return true;
+        }
+        pos = end;
+    }
+    false
 }
 
-fn strip_line_comment_and_strings(line: &str) -> String {
+fn ident_has_word(name: &str, word: &str) -> bool {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part.eq_ignore_ascii_case(word))
+}
+
+fn strip_comments_and_strings(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
     let mut in_str = false;
+    let mut block_depth = 0usize;
     while i < chars.len() {
         let ch = chars[i];
+        if block_depth > 0 {
+            if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
+            if ch == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                block_depth -= 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         if in_str {
             if ch == '\\' && i + 1 < chars.len() {
                 i += 2;
@@ -3169,6 +3243,11 @@ fn strip_line_comment_and_strings(line: &str) -> String {
         }
         if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
             break;
+        }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            block_depth = 1;
+            i += 2;
+            continue;
         }
         if ch == '"' {
             in_str = true;
@@ -3290,7 +3369,131 @@ mod tests {
     #[test]
     fn explicit_clone_ignores_comments_and_strings() {
         assert!(!snippet_has_explicit_clone("let y = x // x.clone()"));
+        assert!(!snippet_has_explicit_clone("let y = x /* x.clone() */"));
         assert!(!snippet_has_explicit_clone("let s = \"a.clone()\""));
+        assert!(!snippet_has_explicit_clone("let y = my_clone(x)"));
+        assert!(!snippet_has_explicit_clone("let y = cyclone(x)"));
         assert!(snippet_has_explicit_clone("let y = x.clone()"));
+        assert!(!ident_has_word("cyclone", "clone"));
+        assert!(ident_has_word("dup_clone_helper", "clone"));
+    }
+
+    #[test]
+    fn round2_review_regressions_fail_closed() {
+        // 1. Mixed measured + estimated GPU passes must reject max_gpu_ns.
+        let mixed = profile_report(&ProfileTrace {
+            workload: "mixed".to_owned(),
+            source: "mixed".to_owned(),
+            total_wall_ns: 1_000,
+            request_count: 1,
+            gpu: vec![
+                slime_replay::profiler::GpuEntry {
+                    pass: "tiny".to_owned(),
+                    stage: "compute".to_owned(),
+                    invocations: 1,
+                    memory_ns: 100,
+                    compute_ns: 0,
+                    texture_ns: 0,
+                    transfer_ns: 0,
+                    occupancy: 1.0,
+                    estimated: false,
+                },
+                slime_replay::profiler::GpuEntry {
+                    pass: "huge".to_owned(),
+                    stage: "compute".to_owned(),
+                    invocations: 1024,
+                    memory_ns: 100_000_000,
+                    compute_ns: 0,
+                    texture_ns: 0,
+                    transfer_ns: 0,
+                    occupancy: 1.0,
+                    estimated: true,
+                },
+            ],
+            ..Default::default()
+        });
+        let (evals, verdict) = evaluate_budgets(
+            &[BudgetSpec::parse("max_gpu_ns=1000").expect("spec")],
+            None,
+            None,
+            None,
+            &MeasuredView {
+                profile: Some(&mixed),
+                transfers: None,
+                p99_ns: None,
+                energy_nj: None,
+                clones: None,
+                hidden_clones: None,
+            },
+        );
+        assert_eq!(verdict, "rejected_unavailable_evidence");
+        assert_eq!(evals[0].evidence_kind, "predicted_rejected");
+
+        // 2. Corrupted embedded independent_counters, budgets, and TransferTotals fail closed.
+        assert!(parse_capture_json(r#"{"independent_counters":{"total_readback_bytes":"bad"}}"#).is_err());
+        assert!(parse_capture_json(r#"{"budgets":[{"key":"max_readback_bytes","limit":-10}]}"#).is_err());
+        assert!(parse_capture_json(r#"{"budgets":[{"key":"","limit":10}]}"#).is_err());
+        assert!(parse_capture_json(r#"{"transfers":{"implicit_full_readback_bytes":"4096"}}"#).is_err());
+        assert!(parse_capture_json(r#"{"transfers":{"implicit_full_readback_bytes":-1}}"#).is_err());
+
+        // 3. Readback classification ignores variable/comment words like `summary`.
+        let mut sync = Vec::new();
+        let mut xfers = Vec::new();
+        classify_gpu_call(
+            "Gpu",
+            "readback",
+            &SpanLoc {
+                file: Some("t.slime".to_owned()),
+                line: Some(10),
+                col: Some(5),
+                snippet: Some("let summary = gpu_readback(buf) // prefix".to_owned()),
+            },
+            0,
+            false,
+            &mut sync,
+            &mut xfers,
+        );
+        assert_eq!(xfers.len(), 1);
+        assert!(xfers[0].full_readback);
+        assert_eq!(xfers[0].kind, "full_readback");
+
+        // 4. Truncated Wasm import count and custom section name length fail closed.
+        let huge_import = b"\0asm\x01\x00\x00\x00\x02\x05\xff\xff\xff\xff\x0f";
+        assert!(scan_wasm_device_selectors(huge_import).is_err());
+        let bad_custom = b"\0asm\x01\x00\x00\x00\x00\x02\x09a";
+        assert!(scan_wasm_device_selectors(bad_custom).is_err());
+
+        // 5. max_allocs falls back to profile.alloc when transfers.total_allocations == 0.
+        let prof_alloc = profile_report(&ProfileTrace {
+            workload: "alloc".to_owned(),
+            source: "vm".to_owned(),
+            total_wall_ns: 10,
+            request_count: 1,
+            alloc: vec![slime_replay::profiler::AllocEntry {
+                site: "f".to_owned(),
+                alloc_count: 7,
+                bytes_allocated: 128,
+                bytes_freed: 0,
+                peak_live_bytes: 128,
+            }],
+            ..Default::default()
+        });
+        let zero_xfer = TransferTotals::default();
+        let (a_evals, a_verdict) = evaluate_budgets(
+            &[BudgetSpec::parse("max_allocs=3").expect("spec")],
+            None,
+            None,
+            None,
+            &MeasuredView {
+                profile: Some(&prof_alloc),
+                transfers: Some(&zero_xfer),
+                p99_ns: None,
+                energy_nj: None,
+                clones: None,
+                hidden_clones: None,
+            },
+        );
+        assert_eq!(a_verdict, "violated");
+        assert_eq!(a_evals[0].observed, Some(7.0));
     }
 }

@@ -112,6 +112,18 @@ python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 - Compiler codegen / emitted guest artifact changes: **none** (`slime-llvm`, `slime-gpu`, `slime-mir`, `slime-vm` untouched; 0% runtime slowdown and 0 B growth on compiled programs and Wasm/native outputs).
 - Dependency / lockfile changes: **none** (`Cargo.toml` and `Cargo.lock` untouched).
 
+## Round 2 Review Fixes (`#176` by `helium-spruce`)
+
+All 4 blocking fail-open defects and both non-blocking notes in `crates/slime-cli/src/perf_explain.rs` are fixed and covered by `perf_explain::tests::round2_review_regressions_fail_closed`:
+
+1. **`max_gpu_ns` partial-estimate bypass:** rejects `max_gpu_ns` (`predicted_rejected`) whenever `gpu.is_empty() || gpu.iter().any(|g| g.estimated)` (previously checked `.all(...)`).
+2. **Invalid embedded capture fields:** `TransferTotals::from_json`, embedded `independent_counters`, and embedded `budgets` now fail closed with `Err(...)` on non-integer strings, negative values, empty keys, or non-finite limits (no silent `filter_map` drops or `j_u64` coercion to `0`).
+3. **`classify_gpu_call` snippet spoof:** removed substring sniffing for `"summary"`/`"prefix"`/`"read_explicit"` so variable names or comments can never downgrade a readback from `full_readback: true`.
+4. **Wasm scanner fail-closed:** `extract_wasm_names` returns `Result<(), String>` and `scan_wasm_device_selectors` rejects truncated import/export counts, invalid import kinds, invalid UTF-8, and custom-section name lengths exceeding `payload.len()`.
+5. **Non-blocking notes:** `snippet_has_explicit_clone` now strips `/* ... */` block comments (nested) and checks identifier boundaries around `clone(`; `find_clone_helper_chains` uses `ident_has_word(&f.name, "clone")` (avoiding false matches like `cyclone`); `max_allocs` falls back to `profile.alloc` when `transfers.total_allocations == 0` (and uses `max(transfers, profile)` otherwise).
+
+Verified on merged `origin/v0.1.0/integration`: `cargo clippy --locked --offline --no-deps -p slime-cli --bin slime --test g10_explain_perf -- -D warnings` **0w/0e**; `perf_explain::tests` **5/5 passed**; `g10_explain_perf` **4/4 passed** (Metal 4 + **20/20** slow spots + **3/3** `--compare`); `cli_command_goldens` **2/2 passed**; `explain_codegen_e2e` **5/5 passed**; `swarm.py verify --against origin/v0.1.0/integration` clean.
+
 ## Honest Open Items
 
 - **`slime --help` golden update:** `crates/slime-cli/tests/golden/help.txt` is locked by active order `Y09` (PR #507). `slime explain perf` is dispatched in `explain.rs` and reported in `slime explain` usage output; adding its line to `crates/slime-cli/src/commands/explain/mod.rs` and `help.txt` is deferred to a tiny follow-up after `Y09` lands.
