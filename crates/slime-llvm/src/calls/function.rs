@@ -128,11 +128,7 @@ pub(crate) fn emit_function(
         } else {
             ""
         };
-        let pa = if worker.is_none() {
-            pgo.entry_prof_attr(&f.name)
-        } else {
-            String::new()
-        };
+        let pa = pgo.entry_prof_attr(&f.name);
         (ia, sa, pa)
     } else if default_small {
         (" inlinehint", "", String::new())
@@ -189,8 +185,8 @@ pub(crate) fn emit_function(
     em.worker = cleanup.as_ref();
     em.fault_inject = fault_inject;
     em.record_files = record_files;
-    em.pgo_gen = if worker.is_none() { pgo_gen } else { None };
-    em.pgo_use = if worker.is_none() { pgo_use } else { None };
+    em.pgo_gen = pgo_gen;
+    em.pgo_use = pgo_use;
     let loop_plans = if worker.is_none()
         && debug.is_none()
         && em.pgo_gen.is_none()

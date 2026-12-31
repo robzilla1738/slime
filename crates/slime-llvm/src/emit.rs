@@ -119,6 +119,8 @@ pub struct CodegenOptions {
     pub result_main: Option<bool>,
     /// Profile-guided optimization mode (`Off`, `Generate`, or `Use(ProfileData)`).
     pub pgo: profile::PgoMode,
+    /// Optional Clang `.profdata` file applied to C runtime objects during `PgoMode::Use`.
+    pub pgo_c_profile: Option<std::path::PathBuf>,
 }
 
 /// Canonical default LLVM triple for the current host platform.
@@ -150,6 +152,7 @@ impl Default for CodegenOptions {
             app_adapter: None,
             result_main: None,
             pgo: profile::PgoMode::Off,
+            pgo_c_profile: None,
         }
     }
 }

@@ -427,6 +427,8 @@ pub struct RequestHeader {
     pub omitted_inputs: Vec<String>,
     /// Capture tier label (`"counters"`, `"flight_history"`, or `"complete"`).
     pub capture_tier: String,
+    /// Optional target triple that produced this recording (omitted when empty for v2 compatibility).
+    pub target_triple: String,
 }
 
 impl Default for RequestHeader {
@@ -458,6 +460,7 @@ impl Default for RequestHeader {
             uncovered_tail: None,
             omitted_inputs: Vec::new(),
             capture_tier: "complete".to_owned(),
+            target_triple: String::new(),
         }
     }
 }
@@ -518,6 +521,9 @@ impl RequestHeader {
         }
         if !self.capture_tier.is_empty() && self.capture_tier != "complete" {
             fields.push(("capture_tier", Json::s(&self.capture_tier)));
+        }
+        if !self.target_triple.is_empty() {
+            fields.push(("target_triple", Json::s(&self.target_triple)));
         }
         Json::obj(fields)
     }
@@ -597,6 +603,7 @@ impl RequestHeader {
             uncovered_tail,
             omitted_inputs: str_list(j, "omitted_inputs"),
             capture_tier,
+            target_triple: str_or(j, "target_triple", ""),
         })
     }
 }

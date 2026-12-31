@@ -60,8 +60,8 @@ impl ProfileSummary {
             max_fn_hits,
             hot_fn_threshold,
             cold_fn_threshold,
-            inline_hot_blocks: 40,
-            inline_hot_stmts: 160,
+            inline_hot_blocks: 8,
+            inline_hot_stmts: 32,
         }
     }
 }
