@@ -61,12 +61,12 @@ struct SlmdEvent<'a> {
 impl SlmdBuilder {
     fn new() -> Self {
         let mut data = Vec::from(*b"SLMD");
-        data.extend(1u32.to_ne_bytes());
+        data.extend(2u32.to_ne_bytes());
         Self(data)
     }
 
     fn push(&mut self, ev: SlmdEvent<'_>) {
-        let mut rec = [0u8; 224];
+        let mut rec = [0u8; 1120];
         rec[..4].copy_from_slice(&ev.kind.to_ne_bytes());
         rec[4..8].copy_from_slice(&ev.mods.to_ne_bytes());
         rec[8..12].copy_from_slice(&ev.key.to_ne_bytes());
@@ -159,6 +159,20 @@ fn notes_reference_burst_graphemes_selection_undo_and_crash_recovery() {
         .output()
         .expect("run sel");
     assert!(r.status.success(), "selection/a11y undo replay failed:\n{}", String::from_utf8_lossy(&r.stdout));
+
+    // 2b. a11y SET_VALUE accepts >127 B payloads (500 B) and preserves undo.
+    let long_val = "L".repeat(500);
+    let mut long_sel = SlmdBuilder::new();
+    long_sel.push(SlmdEvent { kind: 5, text: "seed", ..Default::default() });
+    long_sel.push(SlmdEvent { kind: 18, button: 3, node_id: 20, text: &long_val, ..Default::default() });
+    let long_path = tmp.0.join("long_set.slmd");
+    fs::write(&long_path, long_sel.finish()).expect("write long_set");
+    let r = Command::new(&bin)
+        .args(["--window-test", "--expect-note", &long_val])
+        .env("SLIME_DESKTOP_REPLAY", &long_path)
+        .output()
+        .expect("run long set_value");
+    assert!(r.status.success(), "long SET_VALUE replay failed:\n{}", String::from_utf8_lossy(&r.stdout));
 
     // 3. Crash recovery persists across separate processes (checkpoint -> restart -> Recover -> Discard).
     let mut dirty = SlmdBuilder::new();

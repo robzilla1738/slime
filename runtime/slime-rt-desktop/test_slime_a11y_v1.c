@@ -62,7 +62,7 @@ int main(void) {
 
     /* 2. Reject invalid role, duplicate id, missing parent, cycle, dangling focus, bad UTF-8. */
     slime_desktop_a11y_node_t bad_role[] = {
-        make_node(1, 0, 99, 0, "Bad", NULL, 0, 0, 10, 10),
+        make_node(1, 0, SLIME_DESKTOP_ROLE_SCROLL_VIEW + 1u, 0, "Bad", NULL, 0, 0, 10, 10),
     };
     assert(slime_a11y_commit(a11y, bad_role, 1, 0) == SLIME_IO_ERR_INVALID_INPUT);
 
@@ -96,28 +96,32 @@ int main(void) {
         make_node(4, 1, SLIME_DESKTOP_ROLE_CHECKBOX, SLIME_DESKTOP_A11Y_CHECKED, "Word wrap", NULL, 16, 470, 140, 28),
         make_node(5, 1, SLIME_DESKTOP_ROLE_BUTTON, 0, "Save", NULL, 16, 520, 96, 36),
         make_node(6, 1, SLIME_DESKTOP_ROLE_BUTTON, SLIME_DESKTOP_A11Y_DISABLED, "Delete", NULL, 128, 520, 96, 36),
+        make_node(7, 1, SLIME_DESKTOP_ROLE_SCROLL_VIEW, 0, "Viewport", NULL, 16, 56, 768, 400),
     };
     valid[2].text_sel_start = 0;
     valid[2].text_sel_end = 3;
 
     /* Bad focus_id rejected before mutating tree. */
-    assert(slime_a11y_commit(a11y, valid, 6, 999) == SLIME_IO_ERR_INVALID_INPUT);
+    assert(slime_a11y_commit(a11y, valid, 7, 999) == SLIME_IO_ERR_INVALID_INPUT);
     size_t cnt = 99;
     assert(slime_a11y_count(a11y, &cnt) == SLIME_IO_OK && cnt == 0);
 
     /* 3. Valid commit succeeds atomically. */
-    assert(slime_a11y_commit(a11y, valid, 6, 3) == SLIME_IO_OK);
-    assert(slime_a11y_count(a11y, &cnt) == SLIME_IO_OK && cnt == 6);
+    assert(slime_a11y_commit(a11y, valid, 7, 3) == SLIME_IO_OK);
+    assert(slime_a11y_count(a11y, &cnt) == SLIME_IO_OK && cnt == 7);
 
     /* Failed follow-up commit preserves the valid snapshot. */
     assert(slime_a11y_commit(a11y, unnamed_empty, 2, 2) == SLIME_IO_ERR_INVALID_INPUT);
-    assert(slime_a11y_count(a11y, &cnt) == SLIME_IO_OK && cnt == 6);
+    assert(slime_a11y_count(a11y, &cnt) == SLIME_IO_OK && cnt == 7);
 
     /* 4. Programmatic name-based lookup & actions (zero screenshots, zero positions). */
-    uint64_t save_id = 0;
+    uint64_t save_id = 0, scroll_id = 0;
     assert(slime_a11y_find_by_name(a11y, "Save", SLIME_DESKTOP_ROLE_BUTTON, &save_id) == SLIME_IO_OK);
     assert(save_id == 5);
     assert(slime_a11y_find_by_name(a11y, "Save", SLIME_DESKTOP_ROLE_LABEL, &save_id) == SLIME_IO_ERR_NOT_FOUND);
+    assert(slime_a11y_find_by_name(a11y, "Viewport", SLIME_DESKTOP_ROLE_SCROLL_VIEW, &scroll_id) == SLIME_IO_OK);
+    assert(scroll_id == 7);
+    assert(slime_a11y_find_by_name(a11y, "Viewport", SLIME_DESKTOP_ROLE_LIST, &scroll_id) == SLIME_IO_ERR_NOT_FOUND);
 
     slime_desktop_a11y_node_t got;
     char name_buf[64], val_buf[64];
@@ -152,12 +156,31 @@ int main(void) {
 
     assert(slime_a11y_pop_action(a11y, &ev) == 0);
 
+    /* SET_VALUE supports >127 B payloads and backs off on UTF-8 boundary past TEXT_MAX-1. */
+    char long_val[501];
+    memset(long_val, 'x', 500);
+    long_val[500] = '\0';
+    assert(slime_a11y_find_and_action(a11y, "Note", SLIME_DESKTOP_ROLE_TEXT_BOX, SLIME_DESKTOP_A11Y_ACT_SET_VALUE, long_val) == SLIME_IO_OK);
+    assert(slime_a11y_pop_action(a11y, &ev) == 1);
+    assert(ev.text_len == 500u && strcmp(ev.text, long_val) == 0);
+
+    char over_utf8[SLIME_DESKTOP_TEXT_MAX + 1u];
+    over_utf8[0] = 'a';
+    for (size_t i = 1u; i + 3u <= SLIME_DESKTOP_TEXT_MAX; i += 3u) {
+        memcpy(over_utf8 + i, "\xE6\x9D\xB1", 3u);
+    }
+    over_utf8[SLIME_DESKTOP_TEXT_MAX] = '\0';
+    assert(slime_a11y_find_and_action(a11y, "Note", SLIME_DESKTOP_ROLE_TEXT_BOX, SLIME_DESKTOP_A11Y_ACT_SET_VALUE, over_utf8) == SLIME_IO_OK);
+    assert(slime_a11y_pop_action(a11y, &ev) == 1);
+    assert(ev.text_len == SLIME_DESKTOP_TEXT_MAX - 3u);
+    assert(ev.text[ev.text_len] == '\0' && memcmp(ev.text, over_utf8, ev.text_len) == 0);
+
     /* 5. Real AccessKit Unix adapter attach + update when built with AccessKit on Linux. */
 #if defined(SLIME_HAS_ACCESSKIT) && defined(__linux__)
     assert(slime_a11y_attach_linux(a11y) == SLIME_IO_OK);
     assert(slime_a11y_has_platform_adapter(a11y) == 1);
     assert(slime_a11y_set_focus_state(a11y, 1) == SLIME_IO_OK);
-    assert(slime_a11y_commit(a11y, valid, 6, 5) == SLIME_IO_OK);
+    assert(slime_a11y_commit(a11y, valid, 7, 5) == SLIME_IO_OK);
     assert(slime_a11y_set_focus_state(a11y, 0) == SLIME_IO_OK);
 #endif
 
