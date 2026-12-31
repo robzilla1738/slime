@@ -26,7 +26,7 @@ fn repo_std_dir() -> PathBuf {
 
 #[test]
 fn all_std_modules_parse_format_roundtrip_and_type_check() {
-    assert_eq!(ALL_MODULES.len(), 55, "expected 55 std modules");
+    assert_eq!(ALL_MODULES.len(), 56, "expected 56 std modules");
     assert!(get_module("math").is_some());
     assert!(get_module("utf8").is_some());
     assert!(get_module("io").is_some());
@@ -48,7 +48,7 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
     assert!(get_module("graph").is_some());
     assert!(get_module("nonexistent").is_none());
 
-    assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 11);
+    assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 12);
     assert_eq!(modules_in_layer(StdLayer::Collections).count(), 24);
     assert_eq!(modules_in_layer(StdLayer::TextData).count(), 7);
     assert_eq!(modules_in_layer(StdLayer::Domain).count(), 4);
@@ -84,6 +84,7 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
             "color.slime",
             "compress.slime",
             "csv.slime",
+            "grad.slime",
             "graph.slime",
             "hash.slime",
             "http.slime",
