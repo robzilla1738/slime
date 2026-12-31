@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use slime_mir::{Module, Type};
 
-use crate::emit::{abi, llvm_type, CodegenError, CodegenOptions, Target};
+use crate::emit::{abi, llvm_type, llvm_type_size_align, CodegenError, CodegenOptions, Target};
 
 /// One zero-arg observer exported by the generated single-owner app host adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,14 +68,34 @@ impl AppAdapterSpec {
     }
 }
 
-fn world_pass_arg(m: &Module, param_ty: &Type, world_ty: &Type, options: &CodegenOptions) -> (String, bool) {
+fn emit_world_arg(
+    out: &mut String,
+    m: &Module,
+    param_ty: &Type,
+    world_ty: &Type,
+    world_lty: &str,
+    options: &CodegenOptions,
+) -> String {
     if matches!(param_ty, Type::Ref { .. }) {
-        ("ptr @__slime_app_world".to_string(), false)
-    } else if let Some(prefix) = abi::indirect(m, world_ty, options) {
-        (format!("{prefix} @__slime_app_world"), false)
-    } else {
-        (llvm_type(m, world_ty), true)
+        return "ptr @__slime_app_world".to_string();
     }
+    if let Some(prefix) = abi::indirect(m, world_ty, options) {
+        return format!("{prefix} @__slime_app_world");
+    }
+    if let Some(cty) = abi::coerced_param(m, world_ty, options) {
+        // Stage through a zero-initialized slot so wider coerced types (e.g. SysV
+        // `{ <2 x float>, float }`) never over-read the narrower `@__slime_app_world` global.
+        let (_, al) = llvm_type_size_align(m, world_ty, options.target);
+        let cal = abi::coerced_align(cty, al);
+        let _ = writeln!(out, "  %wraw = load {world_lty}, ptr @__slime_app_world, align {al}");
+        let _ = writeln!(out, "  %wslot = alloca {cty}, align {cal}");
+        let _ = writeln!(out, "  store {cty} zeroinitializer, ptr %wslot, align {cal}");
+        let _ = writeln!(out, "  store {world_lty} %wraw, ptr %wslot, align {al}");
+        let _ = writeln!(out, "  %wv = load {cty}, ptr %wslot, align {cal}");
+        return format!("{cty} %wv");
+    }
+    let _ = writeln!(out, "  %wv = load {world_lty}, ptr @__slime_app_world");
+    format!("{world_lty} %wv")
 }
 
 /// Emits the static single-owner app state globals and flat host adapter functions.
@@ -146,7 +166,7 @@ pub(crate) fn emit_app_adapter(
             Target::Native => "{ ptr, i64 }",
             Target::Wasm32 => "{ ptr, i32 }",
         };
-        let _ = writeln!(out, "define internal void @__slime_app_pack_now() nounwind #0 {{");
+        let _ = writeln!(out, "define internal void @__slime_app_pack_now() nounwind {{");
         let _ = writeln!(out, "entry:");
         let _ = writeln!(out, "  %sl = alloca {}, align 8", slice_lty);
         let _ = writeln!(out, "  %sp0 = getelementptr {}, ptr %sl, i32 0, i32 0", slice_lty);
@@ -157,14 +177,11 @@ pub(crate) fn emit_app_adapter(
             "  store {} {}, ptr %sp1",
             slice_len_ty, spec.render_capacity
         );
-        let (w_arg, need_load) = world_pass_arg(m, &rp_params[0].ty, &world_ty, options);
-        let w_expr = if need_load {
-            let _ = writeln!(out, "  %wv = load {}, ptr @__slime_app_world", world_lty);
-            format!("{} %wv", w_arg)
-        } else {
-            w_arg
-        };
-        let out_arg = if matches!(rp_params[1].ty, Type::Ref { .. }) && !crate::emit::native_slice_ref(&rp_params[1].ty, target) {
+        let w_expr = emit_world_arg(out, m, &rp_params[0].ty, &world_ty, &world_lty, options);
+        let out_arg = if (matches!(rp_params[1].ty, Type::Ref { .. })
+            && !crate::emit::native_slice_ref(&rp_params[1].ty, target))
+            || abi::indirect(m, &rp_params[1].ty, options).is_some()
+        {
             "ptr %sl".to_string()
         } else {
             let _ = writeln!(out, "  %slv = load {}, ptr %sl", slice_lty);
@@ -210,13 +227,7 @@ pub(crate) fn emit_app_adapter(
                 disp_name
             )));
         }
-        let (w_arg, need_load) = world_pass_arg(m, &dp[0].ty, &world_ty, options);
-        let w_expr = if need_load {
-            let _ = writeln!(out, "  %wv = load {}, ptr @__slime_app_world", world_lty);
-            format!("{} %wv", w_arg)
-        } else {
-            w_arg
-        };
+        let w_expr = emit_world_arg(out, m, &dp[0].ty, &world_ty, &world_lty, options);
         let _ = writeln!(out, "  call void @{}({})", disp_name, w_expr);
     }
     let _ = writeln!(
@@ -289,13 +300,7 @@ pub(crate) fn emit_app_adapter(
     let _ = writeln!(out, "not_init:");
     let _ = writeln!(out, "  ret i32 -1");
     let _ = writeln!(out, "do_step:");
-    let (w_arg, need_load) = world_pass_arg(m, &step_params[0].ty, &world_ty, options);
-    let w_expr = if need_load {
-        let _ = writeln!(out, "  %wv = load {}, ptr @__slime_app_world", world_lty);
-        format!("{} %wv", w_arg)
-    } else {
-        w_arg
-    };
+    let w_expr = emit_world_arg(out, m, &step_params[0].ty, &world_ty, &world_lty, options);
     let step_ret = llvm_type(m, &step_f.ret_ty);
     if step_ret == "{}" {
         let _ = writeln!(
@@ -351,13 +356,7 @@ pub(crate) fn emit_app_adapter(
             ret_hdr, obs.export_name
         );
         let _ = writeln!(out, "entry:");
-        let (w_arg, need_load) = world_pass_arg(m, &op[0].ty, &world_ty, options);
-        let w_expr = if need_load {
-            let _ = writeln!(out, "  %wv = load {}, ptr @__slime_app_world", world_lty);
-            format!("{} %wv", w_arg)
-        } else {
-            w_arg
-        };
+        let w_expr = emit_world_arg(out, m, &op[0].ty, &world_ty, &world_lty, options);
         if ret_lty == "{}" {
             let _ = writeln!(out, "  call void @{}({})", obs.mir_fn, w_expr);
             let _ = writeln!(out, "  ret void");

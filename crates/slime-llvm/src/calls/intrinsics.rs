@@ -126,6 +126,12 @@ pub(crate) fn emit_intrinsic_function(
                 if abi::indirect(m, inner_ty, options).is_some() {
                     let _ = writeln!(out, "  %val = load {lty}, ptr %p0, align {al}");
                     let _ = writeln!(out, "  store {lty} %val, ptr %pay, align {al}");
+                } else if let Some(cty) = abi::coerced_param(m, inner_ty, options) {
+                    let cal = abi::coerced_align(cty, al);
+                    let _ = writeln!(out, "  %cs = alloca {cty}, align {cal}");
+                    let _ = writeln!(out, "  store {cty} %p0, ptr %cs, align {cal}");
+                    let _ = writeln!(out, "  %val = load {lty}, ptr %cs, align {al}");
+                    let _ = writeln!(out, "  store {lty} %val, ptr %pay, align {al}");
                 } else {
                     let _ = writeln!(out, "  store {lty} %p0, ptr %pay, align {al}");
                 }
@@ -197,6 +203,14 @@ pub(crate) fn emit_intrinsic_function(
                     || abi::indirect(m, inner_ty, options).is_some()
                 {
                     let _ = writeln!(out, "  call void @{}(ptr %pay)", df_fn.name);
+                } else if let Some(cty) = abi::coerced_param(m, inner_ty, options) {
+                    let cal = abi::coerced_align(cty, al);
+                    let _ = writeln!(out, "  %dcs = alloca {cty}, align {cal}");
+                    let _ = writeln!(out, "  store {cty} zeroinitializer, ptr %dcs, align {cal}");
+                    let _ = writeln!(out, "  %pval = load {lty}, ptr %pay, align {al}");
+                    let _ = writeln!(out, "  store {lty} %pval, ptr %dcs, align {al}");
+                    let _ = writeln!(out, "  %pcv = load {cty}, ptr %dcs, align {cal}");
+                    let _ = writeln!(out, "  call void @{}({cty} %pcv)", df_fn.name);
                 } else {
                     let _ = writeln!(out, "  %pval = load {lty}, ptr %pay, align {al}");
                     let _ = writeln!(out, "  call void @{}({lty} %pval)", df_fn.name);
@@ -329,6 +343,12 @@ pub(crate) fn emit_intrinsic_function(
                     if abi::indirect(m, data_ty, options).is_some() {
                         let _ = writeln!(out, "  %val = load {lty}, ptr %p0, align {al}");
                         let _ = writeln!(out, "  store {lty} %val, ptr %blk, align {al}");
+                    } else if let Some(cty) = abi::coerced_param(m, data_ty, options) {
+                        let cal = abi::coerced_align(cty, al);
+                        let _ = writeln!(out, "  %cs = alloca {cty}, align {cal}");
+                        let _ = writeln!(out, "  store {cty} %p0, ptr %cs, align {cal}");
+                        let _ = writeln!(out, "  %val = load {lty}, ptr %cs, align {al}");
+                        let _ = writeln!(out, "  store {lty} %val, ptr %blk, align {al}");
                     } else {
                         let _ = writeln!(out, "  store {lty} %p0, ptr %blk, align {al}");
                     }
@@ -369,6 +389,14 @@ pub(crate) fn emit_intrinsic_function(
                 let mut call_args = Vec::with_capacity(f.param_count);
                 if wants_ref || abi::indirect(m, &vt.concrete_ty, options).is_some() {
                     call_args.push("ptr %dptr".to_owned());
+                } else if let Some(cty) = abi::coerced_param(m, &vt.concrete_ty, options) {
+                    let cal = abi::coerced_align(cty, c_al);
+                    let _ = writeln!(out, "  %dcs_{} = alloca {cty}, align {cal}", vt.id.0);
+                    let _ = writeln!(out, "  store {cty} zeroinitializer, ptr %dcs_{}, align {cal}", vt.id.0);
+                    let _ = writeln!(out, "  %dv_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
+                    let _ = writeln!(out, "  store {c_lty} %dv_{}, ptr %dcs_{}, align {c_al}", vt.id.0, vt.id.0);
+                    let _ = writeln!(out, "  %dc_{} = load {cty}, ptr %dcs_{}, align {cal}", vt.id.0, vt.id.0);
+                    call_args.push(format!("{cty} %dc_{}", vt.id.0));
                 } else {
                     let _ = writeln!(out, "  %dv_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
                     call_args.push(format!("{c_lty} %dv_{}", vt.id.0));
@@ -402,6 +430,14 @@ pub(crate) fn emit_intrinsic_function(
                         let df_ref = matches!(df_fn.locals.first().map(|l| &l.ty), Some(Type::Ref { .. }));
                         if df_ref || abi::indirect(m, &vt.concrete_ty, options).is_some() {
                             let _ = writeln!(out, "  call void @{}(ptr %dptr)", df_fn.name);
+                        } else if let Some(cty) = abi::coerced_param(m, &vt.concrete_ty, options) {
+                            let cal = abi::coerced_align(cty, c_al);
+                            let _ = writeln!(out, "  %ddcs_{} = alloca {cty}, align {cal}", vt.id.0);
+                            let _ = writeln!(out, "  store {cty} zeroinitializer, ptr %ddcs_{}, align {cal}", vt.id.0);
+                            let _ = writeln!(out, "  %dd_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
+                            let _ = writeln!(out, "  store {c_lty} %dd_{}, ptr %ddcs_{}, align {c_al}", vt.id.0, vt.id.0);
+                            let _ = writeln!(out, "  %ddc_{} = load {cty}, ptr %ddcs_{}, align {cal}", vt.id.0, vt.id.0);
+                            let _ = writeln!(out, "  call void @{}({cty} %ddc_{})", df_fn.name, vt.id.0);
                         } else {
                             let _ = writeln!(out, "  %dd_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
                             let _ = writeln!(out, "  call void @{}({c_lty} %dd_{})", df_fn.name, vt.id.0);
@@ -457,6 +493,14 @@ pub(crate) fn emit_intrinsic_function(
                     let df_ref = matches!(df_fn.locals.first().map(|l| &l.ty), Some(Type::Ref { .. }));
                     if df_ref || abi::indirect(m, &vt.concrete_ty, options).is_some() {
                         let _ = writeln!(out, "  call void @{}(ptr %dptr)", df_fn.name);
+                    } else if let Some(cty) = abi::coerced_param(m, &vt.concrete_ty, options) {
+                        let cal = abi::coerced_align(cty, c_al);
+                        let _ = writeln!(out, "  %dcs_{} = alloca {cty}, align {cal}", vt.id.0);
+                        let _ = writeln!(out, "  store {cty} zeroinitializer, ptr %dcs_{}, align {cal}", vt.id.0);
+                        let _ = writeln!(out, "  %dv_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
+                        let _ = writeln!(out, "  store {c_lty} %dv_{}, ptr %dcs_{}, align {c_al}", vt.id.0, vt.id.0);
+                        let _ = writeln!(out, "  %dc_{} = load {cty}, ptr %dcs_{}, align {cal}", vt.id.0, vt.id.0);
+                        let _ = writeln!(out, "  call void @{}({cty} %dc_{})", df_fn.name, vt.id.0);
                     } else {
                         let _ = writeln!(out, "  %dv_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
                         let _ = writeln!(out, "  call void @{}({c_lty} %dv_{})", df_fn.name, vt.id.0);

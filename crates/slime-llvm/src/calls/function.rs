@@ -221,30 +221,53 @@ pub(crate) fn emit_function(
     let mut params = abi::Parameters::new(m, options, &f.ret_ty);
     for (i, local) in f.param_locals().iter().enumerate() {
         let lty = llvm_type(m, &local.ty);
-        let stack_slice = params.stack_slice(m, &local.ty);
+        let mode = params.next(m, &local.ty, options);
         if lty != "{}" {
-            if stack_slice && native_slice_ref(&local.ty, options.target) {
-                let _ = writeln!(em.out, "  store ptr %p{i}, ptr %l{i}");
-            } else if stack_slice {
-                let _ = writeln!(em.out, "  %slice{i} = load %slime.Slice, ptr %p{i}");
-                let _ = writeln!(em.out, "  store %slime.Slice %slice{i}, ptr %l{i}");
-            } else if native_slice_ref(&local.ty, options.target) {
-                let descriptor = view::header(m, &local.ty);
-                let _ = writeln!(em.out, "  %slice{i} = alloca {descriptor}");
-                let _ = writeln!(em.out, "  store {descriptor} %p{i}, ptr %slice{i}");
-                let _ = writeln!(em.out, "  store ptr %slice{i}, ptr %l{i}");
-            } else if abi::indirect(m, &local.ty, options).is_some() {
-                if is_large_copy_type(m, &local.ty, options.target)
-                    && em.place_narrow_shape(&Place::local(local.id)).is_none()
-                {
-                    em.emit_copy_type(&format!("%l{i}"), &format!("%p{i}"), &local.ty, None, false);
-                } else {
-                    let loaded = em.next_tmp();
-                    let _ = writeln!(em.out, "  {} = load {}, ptr %p{}", loaded, lty, i);
+            match mode {
+                abi::ParamAbi::StackSlice if native_slice_ref(&local.ty, options.target) => {
+                    let _ = writeln!(em.out, "  store ptr %p{i}, ptr %l{i}");
+                }
+                abi::ParamAbi::StackSlice => {
+                    let _ = writeln!(em.out, "  %slice{i} = load %slime.Slice, ptr %p{i}");
+                    let _ = writeln!(em.out, "  store %slime.Slice %slice{i}, ptr %l{i}");
+                }
+                abi::ParamAbi::Indirect(_) => {
+                    if is_large_copy_type(m, &local.ty, options.target)
+                        && em.place_narrow_shape(&Place::local(local.id)).is_none()
+                    {
+                        em.emit_copy_type(&format!("%l{i}"), &format!("%p{i}"), &local.ty, None, false);
+                    } else {
+                        let loaded = em.next_tmp();
+                        let _ = writeln!(em.out, "  {} = load {}, ptr %p{}", loaded, lty, i);
+                        em.store_place(&Place::local(local.id), &format!("%l{i}"), &local.ty, &loaded);
+                    }
+                }
+                abi::ParamAbi::Coerced(cty) => {
+                    let (_, al) = llvm_type_size_align(m, &local.ty, options.target);
+                    let cal = abi::coerced_align(cty, al);
+                    let loaded = abi::emit_coerce_from_abi(
+                        &mut em.out,
+                        &mut || {
+                            let id = em.tmp;
+                            em.tmp += 1;
+                            format!("%t{id}")
+                        },
+                        cty,
+                        &format!("%p{i}"),
+                        &lty,
+                        cal,
+                    );
                     em.store_place(&Place::local(local.id), &format!("%l{i}"), &local.ty, &loaded);
                 }
-            } else {
-                em.store_place(&Place::local(local.id), &format!("%l{i}"), &local.ty, &format!("%p{i}"));
+                abi::ParamAbi::Direct if native_slice_ref(&local.ty, options.target) => {
+                    let descriptor = view::header(m, &local.ty);
+                    let _ = writeln!(em.out, "  %slice{i} = alloca {descriptor}");
+                    let _ = writeln!(em.out, "  store {descriptor} %p{i}, ptr %slice{i}");
+                    let _ = writeln!(em.out, "  store ptr %slice{i}, ptr %l{i}");
+                }
+                abi::ParamAbi::Direct => {
+                    em.store_place(&Place::local(local.id), &format!("%l{i}"), &local.ty, &format!("%p{i}"));
+                }
             }
         }
     }

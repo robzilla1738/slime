@@ -139,7 +139,8 @@ impl<'a> FnEmitter<'a> {
                 let mut params = abi::Parameters::new(self.m, self.opts, ret_ty);
                 let mut writebacks = Vec::new();
                 for (index, (a, ty)) in args.iter().zip(param_tys).enumerate() {
-                    if params.stack_slice(self.m, ty) {
+                    let mode = params.next(self.m, ty, self.opts);
+                    if mode == abi::ParamAbi::StackSlice {
                         let ptr = match a {
                             Operand::Copy(p) | Operand::Move(p) if ty.is_slice() => self.emit_place_ptr(p)?.0,
                             _ => self.eval_operand(a)?.0,
@@ -147,11 +148,20 @@ impl<'a> FnEmitter<'a> {
                         arg_strs.push(format!("ptr byval(%slime.Slice) align 8 {ptr}"));
                         continue;
                     }
-                    let indirect = abi::indirect(self.m, ty, self.opts);
-                    // The callee receives a copy. Reuse the source address
-                    // when no storage conversion or move cleanup is required.
+                    let indirect = match &mode {
+                        abi::ParamAbi::Indirect(prefix) => Some(prefix.clone()),
+                        _ => None,
+                    };
+                    // The callee receives a copy. Reuse the source address when
+                    // no storage conversion, move cleanup, or Win64 extern_c
+                    // caller-owned temp copy (`dead_on_return`) is required.
+                    let is_win64_extern = abi::is_win64(self.opts)
+                        && direct_fid.is_some_and(|fid| self.m.functions[fid.index()].extern_c.is_some());
                     if let (Some(prefix), Operand::Copy(p) | Operand::Move(p)) = (&indirect, a) {
-                        if self.place_narrow_shape(p).is_none() && !self.m.type_needs_drop(ty) {
+                        if !is_win64_extern
+                            && self.place_narrow_shape(p).is_none()
+                            && !self.m.type_needs_drop(ty)
+                        {
                             let (ptr, _) = self.emit_place_ptr(p)?;
                             arg_strs.push(format!("{prefix} {ptr}"));
                             continue;
@@ -186,6 +196,23 @@ impl<'a> FnEmitter<'a> {
                         let _ = writeln!(self.scratch, "  {} = alloca {}, align {}", slot, lty, al);
                         let _ = writeln!(self.out, "  store {} {}, ptr {}", lty, v, slot);
                         arg_strs.push(format!("{prefix} {slot}"));
+                    } else if let abi::ParamAbi::Coerced(cty) = mode {
+                        let (_, al) = llvm_type_size_align(self.m, &t, self.opts.target);
+                        let cal = abi::coerced_align(cty, al);
+                        let coerced = abi::emit_coerce_to_abi(
+                            &mut self.scratch,
+                            &mut self.out,
+                            &mut || {
+                                let id = self.tmp;
+                                self.tmp += 1;
+                                format!("%t{id}")
+                            },
+                            &lty,
+                            &v,
+                            cty,
+                            cal,
+                        );
+                        arg_strs.push(format!("{cty} {coerced}"));
                     } else {
                         arg_strs.push(format!("{} {}", lty, v));
                     }

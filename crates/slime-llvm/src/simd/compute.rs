@@ -143,6 +143,7 @@ pub(crate) fn append_batch(
         .chain([&func.ret_ty]);
     let mut body = String::new();
     let mut args = Vec::new();
+    let mut params = abi::Parameters::new(module, opts, &func.ret_ty);
     for (i, (buffer, ty)) in buffers.iter().zip(types).enumerate() {
         let (size, align) = llvm_type_size_align(module, ty, opts.target);
         let bytes: u32 = buffer.fields.iter().map(|f| f.end - f.start).sum();
@@ -187,11 +188,26 @@ pub(crate) fn append_batch(
             if buffer.needs_pack() {
                 buffer.transfer(&mut body, i, true);
             }
-        } else if let Some(prefix) = abi::indirect(module, ty, opts) {
-            args.push(format!("{prefix} {ptr}"));
         } else {
-            let _ = writeln!(body, "  %arg{i} = load {lty}, ptr {ptr}, align {align}");
-            args.push(format!("{lty} %arg{i}"));
+            match params.next(module, ty, opts) {
+                abi::ParamAbi::Indirect(prefix) => args.push(format!("{prefix} {ptr}")),
+                abi::ParamAbi::Coerced(cty) => {
+                    let cal = abi::coerced_align(cty, align);
+                    let _ = writeln!(ir, "  %argcs{i} = alloca {cty}, align {cal}");
+                    let _ = writeln!(body, "  store {cty} zeroinitializer, ptr %argcs{i}, align {cal}");
+                    let _ = writeln!(body, "  %argraw{i} = load {lty}, ptr {ptr}, align {align}");
+                    let _ = writeln!(body, "  store {lty} %argraw{i}, ptr %argcs{i}, align {align}");
+                    let _ = writeln!(body, "  %arg{i} = load {cty}, ptr %argcs{i}, align {cal}");
+                    args.push(format!("{cty} %arg{i}"));
+                }
+                abi::ParamAbi::StackSlice => {
+                    args.push(format!("ptr byval(%slime.Slice) align 8 {ptr}"));
+                }
+                abi::ParamAbi::Direct => {
+                    let _ = writeln!(body, "  %arg{i} = load {lty}, ptr {ptr}, align {align}");
+                    args.push(format!("{lty} %arg{i}"));
+                }
+            }
         }
     }
     let hint = scalar_loop.map_or_else(String::new, |id| format!(", !llvm.loop !{id}"));
