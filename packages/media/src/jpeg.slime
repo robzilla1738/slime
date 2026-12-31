@@ -10,6 +10,7 @@ use super.common.{
     checked_mul_u64, validate_image_rgba_bytes,
     read_u16_be, alloc_zeroed_bytes,
 }
+use super.gpu.{jpeg_ycbcr_u8_to_rgba_u8}
 
 @copy
 pub struct JpegInfo {
@@ -1119,20 +1120,25 @@ fn convert_gray_to_rgba(p0: [u8], w: usize, h: usize, cw0: usize, out_bytes: usi
     rgba
 }
 
-fn convert_444_to_rgba(p0: [u8], p1: [u8], p2: [u8], w: usize, h: usize, cw0: usize, out_bytes: usize) -> Vec<u8> {
+fn convert_444_to_rgba(p0: [u8], p1: [u8], p2: [u8], w: usize, h: usize, cw0: usize, out_bytes: usize, use_gpu: bool) -> Vec<u8> {
     let mut rgba: Vec<u8> = Vec.with_capacity(out_bytes)
     let mut y = 0usize
     while y < h {
         let r0 = y * cw0
         let mut x = 0usize
         while x < w {
-            let y_v = p0[r0 + x].to_i32()
-            let cb = p1[r0 + x].to_i32() - 128i32
-            let cr = p2[r0 + x].to_i32() - 128i32
-            rgba.push(clamp_u8_i32(y_v + ((91881i32 * cr + 32768i32) >> 16u32)))
-            rgba.push(clamp_u8_i32(y_v + ((-22554i32 * cb - 46802i32 * cr + 32768i32) >> 16u32)))
-            rgba.push(clamp_u8_i32(y_v + ((116130i32 * cb + 32768i32) >> 16u32)))
-            rgba.push(255u8)
+            if use_gpu {
+                let (r, g, b, a) = jpeg_ycbcr_u8_to_rgba_u8(p0[r0 + x], p1[r0 + x], p2[r0 + x], 255u8)
+                rgba.push(r); rgba.push(g); rgba.push(b); rgba.push(a)
+            } else {
+                let y_v = p0[r0 + x].to_i32()
+                let cb = p1[r0 + x].to_i32() - 128i32
+                let cr = p2[r0 + x].to_i32() - 128i32
+                rgba.push(clamp_u8_i32(y_v + ((91881i32 * cr + 32768i32) >> 16u32)))
+                rgba.push(clamp_u8_i32(y_v + ((-22554i32 * cb - 46802i32 * cr + 32768i32) >> 16u32)))
+                rgba.push(clamp_u8_i32(y_v + ((116130i32 * cb + 32768i32) >> 16u32)))
+                rgba.push(255u8)
+            }
             x += 1usize
         }
         y += 1usize
@@ -1151,6 +1157,7 @@ fn convert_42x_to_rgba(
     cw2: usize,
     is_420: bool,
     out_bytes: usize,
+    use_gpu: bool,
 ) -> Vec<u8> {
     let mut rgba: Vec<u8> = Vec.with_capacity(out_bytes)
     let mut y = 0usize
@@ -1162,32 +1169,46 @@ fn convert_42x_to_rgba(
         let mut x = 0usize
         let mut cx = 0usize
         while x + 1usize < w {
-            let cb = p1[r1 + cx].to_i32() - 128i32
-            let cr = p2[r2 + cx].to_i32() - 128i32
-            let dr = (91881i32 * cr + 32768i32) >> 16u32
-            let dg = (-22554i32 * cb - 46802i32 * cr + 32768i32) >> 16u32
-            let db = (116130i32 * cb + 32768i32) >> 16u32
-            let y0 = p0[r0 + x].to_i32()
-            rgba.push(clamp_u8_i32(y0 + dr))
-            rgba.push(clamp_u8_i32(y0 + dg))
-            rgba.push(clamp_u8_i32(y0 + db))
-            rgba.push(255u8)
-            let y1 = p0[r0 + x + 1usize].to_i32()
-            rgba.push(clamp_u8_i32(y1 + dr))
-            rgba.push(clamp_u8_i32(y1 + dg))
-            rgba.push(clamp_u8_i32(y1 + db))
-            rgba.push(255u8)
+            if use_gpu {
+                let cb_u8 = p1[r1 + cx]
+                let cr_u8 = p2[r2 + cx]
+                let (r0c, g0c, b0c, a0c) = jpeg_ycbcr_u8_to_rgba_u8(p0[r0 + x], cb_u8, cr_u8, 255u8)
+                rgba.push(r0c); rgba.push(g0c); rgba.push(b0c); rgba.push(a0c)
+                let (r1c, g1c, b1c, a1c) = jpeg_ycbcr_u8_to_rgba_u8(p0[r0 + x + 1usize], cb_u8, cr_u8, 255u8)
+                rgba.push(r1c); rgba.push(g1c); rgba.push(b1c); rgba.push(a1c)
+            } else {
+                let cb = p1[r1 + cx].to_i32() - 128i32
+                let cr = p2[r2 + cx].to_i32() - 128i32
+                let dr = (91881i32 * cr + 32768i32) >> 16u32
+                let dg = (-22554i32 * cb - 46802i32 * cr + 32768i32) >> 16u32
+                let db = (116130i32 * cb + 32768i32) >> 16u32
+                let y0 = p0[r0 + x].to_i32()
+                rgba.push(clamp_u8_i32(y0 + dr))
+                rgba.push(clamp_u8_i32(y0 + dg))
+                rgba.push(clamp_u8_i32(y0 + db))
+                rgba.push(255u8)
+                let y1 = p0[r0 + x + 1usize].to_i32()
+                rgba.push(clamp_u8_i32(y1 + dr))
+                rgba.push(clamp_u8_i32(y1 + dg))
+                rgba.push(clamp_u8_i32(y1 + db))
+                rgba.push(255u8)
+            }
             x += 2usize
             cx += 1usize
         }
         if x < w {
-            let cb = p1[r1 + cx].to_i32() - 128i32
-            let cr = p2[r2 + cx].to_i32() - 128i32
-            let y0 = p0[r0 + x].to_i32()
-            rgba.push(clamp_u8_i32(y0 + ((91881i32 * cr + 32768i32) >> 16u32)))
-            rgba.push(clamp_u8_i32(y0 + ((-22554i32 * cb - 46802i32 * cr + 32768i32) >> 16u32)))
-            rgba.push(clamp_u8_i32(y0 + ((116130i32 * cb + 32768i32) >> 16u32)))
-            rgba.push(255u8)
+            if use_gpu {
+                let (r0c, g0c, b0c, a0c) = jpeg_ycbcr_u8_to_rgba_u8(p0[r0 + x], p1[r1 + cx], p2[r2 + cx], 255u8)
+                rgba.push(r0c); rgba.push(g0c); rgba.push(b0c); rgba.push(a0c)
+            } else {
+                let cb = p1[r1 + cx].to_i32() - 128i32
+                let cr = p2[r2 + cx].to_i32() - 128i32
+                let y0 = p0[r0 + x].to_i32()
+                rgba.push(clamp_u8_i32(y0 + ((91881i32 * cr + 32768i32) >> 16u32)))
+                rgba.push(clamp_u8_i32(y0 + ((-22554i32 * cb - 46802i32 * cr + 32768i32) >> 16u32)))
+                rgba.push(clamp_u8_i32(y0 + ((116130i32 * cb + 32768i32) >> 16u32)))
+                rgba.push(255u8)
+            }
         }
         y += 1usize
     }
@@ -1205,6 +1226,7 @@ fn convert_planes_to_rgba(
     max_v: usize,
     is_adobe_rgb: bool,
     out_bytes: usize,
+    use_gpu: bool,
 ) -> Vec<u8> {
     if nf == 1usize {
         return convert_gray_to_rgba(planes[0usize].as_slice(), w, h, mcus_x * comps[0usize].h_samp.to_usize() * 8usize, out_bytes)
@@ -1223,10 +1245,10 @@ fn convert_planes_to_rgba(
         let is_420 = !is_adobe_rgb && h0 == 2usize && v0 == 2usize && h1 == 1usize && v1 == 1usize && h2 == 1usize && v2 == 1usize
         let is_422 = !is_adobe_rgb && h0 == 2usize && v0 == 1usize && h1 == 1usize && v1 == 1usize && h2 == 1usize && v2 == 1usize
         if is_444 {
-            return convert_444_to_rgba(planes[0usize].as_slice(), planes[1usize].as_slice(), planes[2usize].as_slice(), w, h, cw0, out_bytes)
+            return convert_444_to_rgba(planes[0usize].as_slice(), planes[1usize].as_slice(), planes[2usize].as_slice(), w, h, cw0, out_bytes, use_gpu)
         }
         if is_420 || is_422 {
-            return convert_42x_to_rgba(planes[0usize].as_slice(), planes[1usize].as_slice(), planes[2usize].as_slice(), w, h, cw0, cw1, cw2, is_420, out_bytes)
+            return convert_42x_to_rgba(planes[0usize].as_slice(), planes[1usize].as_slice(), planes[2usize].as_slice(), w, h, cw0, cw1, cw2, is_420, out_bytes, use_gpu)
         }
         let mut rgba = alloc_zeroed_bytes(out_bytes)
         let mut y = 0usize
@@ -1246,6 +1268,9 @@ fn convert_planes_to_rgba(
                 let dst = dst_row + x * 4usize
                 if is_adobe_rgb {
                     rgba[dst] = c0; rgba[dst + 1usize] = c1; rgba[dst + 2usize] = c2
+                } else if use_gpu {
+                    let (r, g, b, _a) = jpeg_ycbcr_u8_to_rgba_u8(c0, c1, c2, 255u8)
+                    rgba[dst] = r; rgba[dst + 1usize] = g; rgba[dst + 2usize] = b
                 } else {
                     let y_v = c0.to_i32()
                     let cb = c1.to_i32() - 128i32
@@ -1294,6 +1319,15 @@ fn convert_planes_to_rgba(
 
 /// Decodes a baseline (`SOF0`), extended sequential (`SOF1`), or progressive (`SOF2`) JPEG image to RGBA8.
 pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
+    decode_jpeg_inner(data, limits, false)
+}
+
+/// Decodes a JPEG image to RGBA8 routing YCbCr-to-RGBA conversion through `media.gpu`'s `@cpu_gpu` kernel.
+pub fn decode_jpeg_with_gpu(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
+    decode_jpeg_inner(data, limits, true)
+}
+
+fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool) -> Result<ImageRgba, MediaError> {
     if data.len() == 0usize {
         return Err(media_err(.Empty, 0usize, 550u32))
     }
@@ -1627,7 +1661,7 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
             }
             c += 1usize
         }
-        let rgba = convert_planes_to_rgba(planes.as_slice(), comps.as_slice(), nf, w, h, mcus_x, max_h, max_v, is_adobe_rgb, out_bytes)
+        let rgba = convert_planes_to_rgba(planes.as_slice(), comps.as_slice(), nf, w, h, mcus_x, max_h, max_v, is_adobe_rgb, out_bytes, use_gpu)
         return Ok(ImageRgba { width: width, height: height, pixels: rgba })
     }
     if !baseline_ready {
@@ -1776,6 +1810,6 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
     if end_m != 0xd9u8 {
         return Err(media_err(.Truncated, br.pos, 580u32))
     }
-    let rgba = convert_planes_to_rgba(planes.as_slice(), comps.as_slice(), nf, w, h, mcus_x, max_h, max_v, is_adobe_rgb, out_bytes)
+    let rgba = convert_planes_to_rgba(planes.as_slice(), comps.as_slice(), nf, w, h, mcus_x, max_h, max_v, is_adobe_rgb, out_bytes, use_gpu)
     Ok(ImageRgba { width: width, height: height, pixels: rgba })
 }

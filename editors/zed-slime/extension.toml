@@ -1,0 +1,11 @@
+id = "slime"
+name = "Slime"
+description = "Slime language support, Tree-sitter grammar hooks, and LSP 3.17 integration (`slime lsp`)."
+version = "0.1.0"
+schema_version = 1
+authors = ["Slime Contributors"]
+repository = "https://github.com/robzilla1738/slime"
+
+[language_servers.slime-lsp]
+name = "slime-lsp"
+languages = ["Slime"]

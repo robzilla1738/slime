@@ -877,6 +877,13 @@ name = "slime-diagnostics"
 version = "0.0.10"
 
 [[package]]
+name = "slime-forks"
+version = "0.0.10"
+dependencies = [
+ "slime-gpu",
+]
+
+[[package]]
 name = "slime-fuzz"
 version = "0.0.10"
 

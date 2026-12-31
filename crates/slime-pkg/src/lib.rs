@@ -6,6 +6,7 @@ mod add;
 mod advisory;
 mod compile;
 mod buffer_leaf;
+mod catalog;
 mod ed25519;
 pub mod features;
 mod graph;
@@ -15,6 +16,7 @@ mod linked_source;
 mod lockfile;
 mod manifest;
 mod registry;
+mod rehearse;
 mod toml;
 mod trust;
 mod trusted_policy;
@@ -31,6 +33,13 @@ pub use advisory::{
     AdvisoryMatch, AdvisoryReport, AdvisorySeverity, AdvisorySignature, SecurityAdvisory,
     ADVISORY_SCHEMA_VERSION, ADVISORY_SIG_DOMAIN,
 };
+pub use catalog::{
+    build_local_catalog, check_install_eligibility, search_catalog, CatalogEntry, CatalogExample,
+    CatalogFailure, CatalogMaintenance, CatalogOptions, CatalogQuery, CatalogRegistryInfo,
+    CatalogRegistryStatus, CatalogSearchHit, CatalogSize, CatalogSymbol, CatalogVersion,
+    ExampleKind, InstallPreflight, PackageCatalog, SymbolKind, CATALOG_SCHEMA_VERSION,
+};
+pub use rehearse::{rehearse_publish, DocCheck, RehearseOptions, RehearseReport};
 pub use ed25519::{
     decode_hex_exact, ed25519_verify, encode_hex, package_signature_message, sha512,
     verify_package_signature, Ed25519Keypair,

@@ -2360,10 +2360,11 @@ print("I06_PY_OK")
         fs::write(gdir.join("i06rich/i06rich.h"), &c_hdr).expect("go h");
         fs::write(gdir.join("i06rich/i06rich.go"), &pkg.go_src).expect("go src");
         fs::copy(&lib, gdir.join("i06rich").join(dylib_name("i06rich"))).expect("cp lib");
-        // Validation regressions: Kotlin rejects Callback/AsyncCompletion return; Go accepts Str/scalar-Slice/Array
-        // in composites and returns while still rejecting non-scalar Slice<Str>.
-        let mut kt_bad_cb = m.clone();
-        kt_bad_cb.functions.push(AbiFunc {
+        // Validation regressions: Kotlin now supports returning Callback/AsyncCompletion (and still rejects
+        // non-scalar Callback signatures); Go accepts Str/scalar-Slice/Array in composites and returns while
+        // still rejecting non-scalar Slice<Str>.
+        let mut kt_ret_cb = m.clone();
+        kt_ret_cb.functions.push(AbiFunc {
             name: "ret_cb".to_owned(),
             export_symbol: "i06_ret_cb".to_owned(),
             doc: None,
@@ -2371,9 +2372,9 @@ print("I06_PY_OK")
             ret: AbiType::Callback { params: vec![AbiType::I32], ret: Box::new(AbiType::I32), thread_safe: false, reentrant: false },
             no_alloc: true,
         });
-        assert!(emit_kotlin_package(&kt_bad_cb, &KotlinEmitOptions::default()).is_err());
-        let mut kt_bad_ac = m.clone();
-        kt_bad_ac.functions.push(AbiFunc {
+        assert!(emit_kotlin_package(&kt_ret_cb, &KotlinEmitOptions::default()).is_ok());
+        let mut kt_ret_ac = m.clone();
+        kt_ret_ac.functions.push(AbiFunc {
             name: "ret_ac".to_owned(),
             export_symbol: "i06_ret_ac".to_owned(),
             doc: None,
@@ -2381,7 +2382,17 @@ print("I06_PY_OK")
             ret: AbiType::AsyncCompletion { result: Box::new(AbiType::U64) },
             no_alloc: true,
         });
-        assert!(emit_kotlin_package(&kt_bad_ac, &KotlinEmitOptions::default()).is_err());
+        assert!(emit_kotlin_package(&kt_ret_ac, &KotlinEmitOptions::default()).is_ok());
+        let mut kt_bad_cb = m.clone();
+        kt_bad_cb.functions.push(AbiFunc {
+            name: "ret_bad_cb".to_owned(),
+            export_symbol: "i06_ret_bad_cb".to_owned(),
+            doc: None,
+            params: vec![],
+            ret: AbiType::Callback { params: vec![AbiType::Str], ret: Box::new(AbiType::I32), thread_safe: false, reentrant: false },
+            no_alloc: true,
+        });
+        assert!(emit_kotlin_package(&kt_bad_cb, &KotlinEmitOptions::default()).is_err());
         for bad_ty in [AbiType::Str, AbiType::Slice { elem: Box::new(AbiType::I32), mutable: false }, AbiType::Array(Box::new(AbiType::I32), 4)] {
             let mut gm = ExportModule {
                 name: "gobad".to_owned(),

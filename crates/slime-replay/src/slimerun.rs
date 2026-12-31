@@ -368,6 +368,13 @@ impl SlimerunArchive {
         }
     }
 
+    /// Validates and appends a GPU numeric precision mode record for `.slimerun` `GPUM` emission.
+    pub fn record_gpu_math_mode(&mut self, rec: GpuMathModeRecord) -> Result<(), ReplayError> {
+        validate_gpu_math_mode(&rec, self.header.portable)?;
+        self.gpu_math_modes.push(rec);
+        Ok(())
+    }
+
     /// Appends a snapshot after scrubbing all registered secret byte spans in-place.
     pub fn push_snapshot_scrubbed(
         &mut self,
@@ -748,6 +755,75 @@ fn validate_gpu_math_mode(rec: &GpuMathModeRecord, portable: bool) -> Result<(),
                 None => {
                     return Err(bad(format!("unknown GPU math mode `{other}`")));
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verifies that GPU math modes observed during replay match the recorded `GPUM` trailer.
+///
+/// Exact portable modes may replay across distinct chips as long as kernel, mode, `max_ulps`,
+/// and shader digest match. Chip-native and `@within(k)` modes also require matching backend,
+/// device fingerprint, and proof certificate digest.
+pub fn check_gpu_math_mode_replay(
+    recorded: &[GpuMathModeRecord],
+    actual: &[GpuMathModeRecord],
+) -> Result<(), ReplayError> {
+    if recorded.len() != actual.len() {
+        return Err(ReplayError::InvalidTape {
+            reason: format!(
+                "GPU math mode count mismatch: recorded {}, replay observed {}",
+                recorded.len(),
+                actual.len()
+            ),
+        });
+    }
+    for (idx, (rec, act)) in recorded.iter().zip(actual.iter()).enumerate() {
+        validate_gpu_math_mode(rec, false)?;
+        validate_gpu_math_mode(act, false)?;
+        let mismatch = |field: &str, want: &str, got: &str| {
+            ReplayError::InvalidTape {
+                reason: format!(
+                    "GPU math mode mismatch at index {idx} (`{}`): {field} recorded `{want}`, replay observed `{got}`",
+                    rec.kernel_name
+                ),
+            }
+        };
+        if rec.kernel_name != act.kernel_name {
+            return Err(mismatch("kernel_name", &rec.kernel_name, &act.kernel_name));
+        }
+        if rec.mode != act.mode {
+            return Err(mismatch("mode", &rec.mode, &act.mode));
+        }
+        if rec.max_ulps != act.max_ulps {
+            return Err(mismatch(
+                "max_ulps",
+                &rec.max_ulps.to_string(),
+                &act.max_ulps.to_string(),
+            ));
+        }
+        if rec.shader_sha256 != act.shader_sha256 {
+            return Err(mismatch("shader_sha256", &rec.shader_sha256, &act.shader_sha256));
+        }
+        let exact_portable = matches!(rec.mode.as_str(), "exact" | "exact_portable");
+        if !exact_portable {
+            if rec.backend != act.backend {
+                return Err(mismatch("backend", &rec.backend, &act.backend));
+            }
+            if rec.device_fingerprint != act.device_fingerprint {
+                return Err(mismatch(
+                    "device_fingerprint",
+                    &rec.device_fingerprint,
+                    &act.device_fingerprint,
+                ));
+            }
+            if rec.proof_sha256 != act.proof_sha256 {
+                return Err(mismatch(
+                    "proof_sha256",
+                    rec.proof_sha256.as_deref().unwrap_or("<none>"),
+                    act.proof_sha256.as_deref().unwrap_or("<none>"),
+                ));
             }
         }
     }

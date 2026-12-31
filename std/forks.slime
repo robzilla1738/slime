@@ -1,0 +1,97 @@
+//! Pure `@no_alloc` Slime standard library helpers for deterministic `forks(...)`.
+//!
+//! Matches `std/sim.slime` and `std/physics2d.slime`. Note: the language-level
+//! `forks(start, n) |mut world, i| { ... }` sugar is proposed syntax in W03;
+//! these plain-data types and functions execute in Slime today.
+
+@copy
+pub struct ForkSpec {
+    pub count: u32 where self > 0u32,
+    pub ticks: u32,
+    pub seed: u64,
+    pub effect_mask: u32,
+}
+
+@copy
+pub struct ForkSummary {
+    pub best_index: u32,
+    pub best_score: i64,
+    pub checksum: u64,
+    pub verified_pullouts: u32,
+}
+
+@no_alloc
+pub fn fork_purity_ok(spec: ForkSpec) -> bool {
+    // Only zero-effect bodies may be forked without repeating external side effects.
+    spec.effect_mask == 0u32
+}
+
+@no_alloc
+pub fn fork_bucket_key(value: f32) -> u32 {
+    let bits = value.to_bits()
+    if (bits & 0x80000000u32) != 0u32 {
+        bits ^ 0xffffffffu32
+    } else {
+        bits ^ 0x80000000u32
+    }
+}
+
+@no_alloc
+pub fn fork_hash_u32(h0: u64, v: u32) -> u64 {
+    let mut h = h0
+    h = (h ^ (v & 255u32).to_u64()).wrapping_mul(0x00000100000001b3u64)
+    h = (h ^ ((v >> 8u32) & 255u32).to_u64()).wrapping_mul(0x00000100000001b3u64)
+    h = (h ^ ((v >> 16u32) & 255u32).to_u64()).wrapping_mul(0x00000100000001b3u64)
+    (h ^ ((v >> 24u32) & 255u32).to_u64()).wrapping_mul(0x00000100000001b3u64)
+}
+
+@no_alloc
+pub fn fork_select_best(scores: [i64]) -> u32 {
+    if scores.len() == 0usize { return 0u32 }
+    let mut best_i = 0u32
+    let mut best_s = scores[0]
+    let mut i = 1usize
+    while i < scores.len() {
+        if scores[i] > best_s {
+            best_s = scores[i]
+            best_i = i.to_u32()
+        }
+        i = i + 1usize
+    }
+    best_i
+}
+
+@no_alloc
+pub fn fork_shop_profit(price_cents: i64, unit_cost_cents: i64, stock: i64, base_demand: i64, elasticity: i64, fixed_cents: i64, ticks: u32) -> i64 {
+    let mut rem = stock
+    let mut profit = 0i64
+    let mut t = 0u32
+    while t < ticks {
+        let drop = (price_cents / 100i64) * elasticity
+        let raw = if base_demand > drop { base_demand - drop } else { 0i64 }
+        let sold = if raw < rem { raw } else { rem }
+        rem = rem - sold
+        profit = profit + sold * (price_cents - unit_cost_cents) - fixed_cents
+        t = t + 1u32
+    }
+    profit
+}
+
+test "forks purity gate, sortable bucket key, and deterministic best selection" {
+    let pure_spec = ForkSpec { count: 1000u32, ticks: 240u32, seed: 7u64, effect_mask: 0u32 }
+    let impure_spec = ForkSpec { count: 1000u32, ticks: 240u32, seed: 7u64, effect_mask: 1u32 }
+    assert fork_purity_ok(pure_spec)
+    assert !fork_purity_ok(impure_spec)
+    assert fork_bucket_key(-3.0f32) < fork_bucket_key(0.0f32)
+    assert fork_bucket_key(0.0f32) < fork_bucket_key(3.0f32)
+    let scores = [10i64, 42i64, 42i64, -5i64]
+    assert fork_select_best(scores) == 1u32
+    let neg_scores = [-10i64, -2i64, -5i64]
+    assert fork_select_best(neg_scores) == 1u32
+    let empty_scores: [i64; 0] = []
+    assert fork_select_best(empty_scores) == 0u32
+    assert fork_shop_profit(1400i64, 600i64, 0i64, 60i64, 3i64, 5000i64, 2u32) == -10000i64
+    let p_low = fork_shop_profit(1000i64, 600i64, 500i64, 60i64, 3i64, 5000i64, 5u32)
+    let p_mid = fork_shop_profit(1400i64, 600i64, 500i64, 60i64, 3i64, 5000i64, 5u32)
+    assert p_mid > p_low
+}

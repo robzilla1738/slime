@@ -292,6 +292,75 @@ pub(crate) fn run_code_query_json(
                 .build()
                 .to_json_string())
         }
+        "explain-type" => match db.explain_inferred_type(file, offset.unwrap_or(0)) {
+            Some(ex) => Ok(ObjBuilder::new()
+                .n("schema_version", 2.0)
+                .str("label", ex.label)
+                .str("type", ex.type_str)
+                .val("span", span_val(ex.span))
+                .str("rule", ex.rule)
+                .strs("reasons", ex.reasons)
+                .strs("declared_uses", ex.declared_uses)
+                .strs("inferred_uses", ex.inferred_uses)
+                .str("borrow_mode", ex.borrow_mode)
+                .b("is_copy", ex.is_copy)
+                .b("is_linear", ex.is_linear)
+                .b("is_no_alloc", ex.is_no_alloc)
+                .n("traps", ex.traps as f64)
+                .n("allocs", ex.allocs as f64)
+                .build()
+                .to_json_string()),
+            None => Ok("null".to_owned()),
+        },
+        "test-explorer" => {
+            let items = db
+                .test_explorer(Some(file))
+                .into_iter()
+                .map(|t| {
+                    ObjBuilder::new()
+                        .str("name", t.name)
+                        .str("path", t.path)
+                        .n("line", t.line as f64)
+                        .strs("needs", t.needs)
+                        .b("is_property", t.is_property)
+                        .b("has_replay", t.has_replay)
+                        .build()
+                })
+                .collect();
+            Ok(ObjBuilder::new()
+                .n("schema_version", 2.0)
+                .opt("snapshot_digest", digest)
+                .val("tests", J::Array(items))
+                .build()
+                .to_json_string())
+        }
+        "profile" => {
+            let items = db
+                .profile_summary(file)
+                .into_iter()
+                .map(|p| {
+                    ObjBuilder::new()
+                        .str("function", p.fn_name)
+                        .str("path", p.path)
+                        .n("line", p.line as f64)
+                        .n("traps", p.traps as f64)
+                        .n("allocs", p.allocs as f64)
+                        .b("no_alloc", p.is_no_alloc)
+                        .opt("gpu_stage", p.gpu_stage.map(str::to_owned))
+                        .s("growth", p.growth)
+                        .strs("needs", p.needs)
+                        .n("line_count", p.line_count as f64)
+                        .n("max_nesting", p.max_nesting as f64)
+                        .build()
+                })
+                .collect();
+            Ok(ObjBuilder::new()
+                .n("schema_version", 2.0)
+                .opt("snapshot_digest", digest)
+                .val("functions", J::Array(items))
+                .build()
+                .to_json_string())
+        }
         _ => db
             .query_json(query, file, offset)
             .map_err(|e| format!("query failed: {e:?}")),

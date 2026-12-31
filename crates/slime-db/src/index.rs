@@ -839,17 +839,24 @@ impl FileIndex {
         if occ.target_local.is_none() && occ.key.is_empty() {
             return Vec::new();
         }
-        self.occurrences
-            .iter()
-            .filter(|o| match occ.target_local {
-                Some(local) => o.target_local == Some(local),
-                None => o.key == occ.key,
-            })
-            .map(|o| Location {
-                file: o.span.file,
-                span: o.span,
-            })
-            .collect()
+        if let Some(local) = occ.target_local {
+            return self
+                .navigation
+                .at(offset)
+                .flat_map(|rows| rows.occurrences.iter())
+                .filter(|o| o.target_local == Some(local))
+                .map(|o| Location {
+                    file: o.span.file,
+                    span: o.span,
+                })
+                .collect();
+        }
+        self.navigation.find_by_key(&occ.key)
+    }
+
+    /// Looks up the innermost occurrence at `offset` via the interval index (avoids `all()`).
+    pub(crate) fn occurrence_at_fast(&self, offset: u32) -> Option<&SymbolOccurrence> {
+        self.occurrence_at(offset)
     }
 
     /// Returns all locations referencing a given [`DefId`] inside this file.

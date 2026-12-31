@@ -1,0 +1,1 @@
+slime lint <file|dir|slime.toml> [--rules FILE] [--deny-warnings] [--json]  Run Slime lint rules

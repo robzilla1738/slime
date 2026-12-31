@@ -23,6 +23,10 @@ pub fn cmd_lsp() -> Result<i32, String> {
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
     let mut server = LspServer::new();
+    server.set_lint_hook(|path| {
+        let rep = crate::lint::lint_path(path, None)?;
+        slime_lsp::json::parse_json(&rep.to_json()).map_err(|e| e.to_string())
+    });
     server
         .serve(&mut reader, &mut writer)
         .map_err(|e| format!("slime lsp error: {e}"))

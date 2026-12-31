@@ -1,0 +1,22 @@
+<idea-plugin>
+    <id>dev.slime.lsp</id>
+    <name>Slime</name>
+    <vendor>Slime Contributors</vendor>
+    <description><![CDATA[
+        Slime language support backed by <code>slime lsp</code>: type- and effect-aware
+        completion, semantic rename with stale-edit guards, signature help, borrow/cost
+        inlay hints, safe refactors, formatting, linting, test explorer, profiler, and
+        DAP debugging via <code>slime dap --live</code>.
+    ]]></description>
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.lsp</depends>
+    <extensions defaultExtensionNs="com.intellij">
+        <platform.lsp.serverSupportProvider
+            implementation="dev.slime.lsp.SlimeLspServerSupportProvider"/>
+        <fileType
+            name="Slime"
+            language="Slime"
+            extensions="slime"
+            implementationClass="dev.slime.lsp.SlimeFileType"/>
+    </extensions>
+</idea-plugin>
