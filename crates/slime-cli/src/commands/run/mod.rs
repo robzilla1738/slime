@@ -468,8 +468,14 @@ pub fn cmd_run(
                 module_stem(file),
                 std::process::id()
             ));
-            let _ = slime_llvm::driver::compile_native_with_links(&ir_owned, &bin, &opts, Some(&harness), false, &native_links)
-                .map_err(|e| e.to_string())?;
+            if mir.extern_fns.is_empty() && native_links.is_empty() {
+                slime_llvm::driver::compile_native_run(&ir_owned, &bin, &opts, &harness)
+            } else {
+                slime_llvm::driver::compile_native_with_links(
+                    &ir_owned, &bin, &opts, Some(&harness), false, &native_links,
+                )
+            }
+            .map_err(|e| e.to_string())?;
             let mut proc = ProcessCommand::new(&bin);
             proc.stdin(std::process::Stdio::inherit());
             if binary_stdout {

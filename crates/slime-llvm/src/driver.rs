@@ -2,8 +2,12 @@
 mod discovery;
 #[path = "runtime/driver/ir_scan.rs"]
 mod ir_scan;
+#[path = "runtime/driver/linkage.rs"]
+mod linkage;
 #[path = "runtime/driver/runtime_objects.rs"]
 mod runtime_objects;
+#[path = "runtime/driver/task_header.rs"]
+mod task_header;
 #[path = "runtime/driver/wasm.rs"]
 mod wasm;
 
@@ -33,6 +37,7 @@ pub use discovery::{
     find_native_accesskit, find_openssl_libs, find_openssl_prefix, find_sqlite_dir,
     is_cross_triple, is_windows_triple,
 };
+pub use linkage::{compile_native_run, compile_native_with_link_mode, compile_native_with_units};
 pub use ir_scan::{ir_referenced_symbols, ir_uses_recordable_effect, should_enable_recording};
 pub use wasm::{
     compile_wasm, compile_wasm_for_inspection, compile_wasm_with_map, compile_wasm_with_simd,
@@ -170,47 +175,27 @@ pub trait NativeUnits {
     fn compile(&self, clang: &Command, ir: &Path, dir: &Path) -> Result<Vec<PathBuf>, CodegenError>;
 }
 
-/// Like [`compile_native_staged`], with optional parallel LLVM code generation.
-#[allow(clippy::too_many_arguments)]
-pub fn compile_native_with_units(
-    llvm_ir: &str,
-    out_path: &Path,
-    options: &CodegenOptions,
-    harness_c: Option<&str>,
-    record_enabled: bool,
-    extra_link_libs: &[String],
-    published_path: &Path,
-    units: Option<&dyn NativeUnits>,
-) -> Result<CompileArtifact, CodegenError> {
-    let default_link_mode = lookup_target(&options.native_triple)
-        .map_or(LinkMode::Dynamic, |desc| desc.default_link_mode);
-    compile_native_with_link_mode(
-        llvm_ir,
-        out_path,
-        options,
-        harness_c,
-        record_enabled,
-        extra_link_libs,
-        published_path,
-        units,
-        default_link_mode,
-    )
+enum Harness<'a> {
+    Host(Option<&'a str>),
+    Run(&'a str),
 }
 
-/// Like [`compile_native_with_units`], explicitly selecting static or dynamic linking
-/// and validating against Slime's target descriptor matrix.
 #[allow(clippy::too_many_arguments)]
-pub fn compile_native_with_link_mode(
+fn compile_native_inner(
     llvm_ir: &str,
     out_path: &Path,
     options: &CodegenOptions,
-    harness_c: Option<&str>,
+    harness: Harness<'_>,
     record_enabled: bool,
     extra_link_libs: &[String],
     published_path: &Path,
     units: Option<&dyn NativeUnits>,
     link_mode: LinkMode,
 ) -> Result<CompileArtifact, CodegenError> {
+    let (harness_c, standalone) = match harness {
+        Harness::Host(source) => (source, false),
+        Harness::Run(source) => (Some(source), true),
+    };
     if options.target != Target::Native {
         return Err(CodegenError::new("compile_native requires Target::Native"));
     }
@@ -369,7 +354,7 @@ pub fn compile_native_with_link_mode(
             )
             .map_err(|e| CodegenError::new(format!("failed to stage slime_rt.c: {e}")))?;
         }
-        fs::write(&shim_path, shim).map_err(|e| {
+        fs::write(&shim_path, &shim).map_err(|e| {
             CodegenError::new(format!("failed to write {}: {}", shim_path.display(), e))
         })?;
     }
@@ -836,11 +821,22 @@ pub fn compile_native_with_link_mode(
         .map_err(|e| CodegenError::new(format!("failed to stage slime_checkpoint.c: {e}")))?;
     }
     if uses_tasks {
-        fs::write(
-            tmp.join("slime_tasks.h"),
-            gunzip_bytes(blobs::SLIME_TASKS_H_GZ),
-        )
-        .map_err(|e| CodegenError::new(format!("failed to stage slime_tasks.h: {e}")))?;
+        let mut header = gunzip_bytes(blobs::SLIME_TASKS_H_GZ);
+        // No other C translation unit, dynamic code or foreign library may
+        // consume the private task API. Preserve all other linkage contracts.
+        if standalone
+            && !debug
+            && !uses_trap_site
+            && cap_c_srcs.is_empty()
+            && cap_objc_srcs.is_empty()
+            && cap_cflags.is_empty()
+            && cap_link_args.is_empty()
+            && task_header::closed_run(options, link_mode, llvm_ir, &shim)
+        {
+            header = task_header::for_run(header, &ir_syms, &shim);
+        }
+        fs::write(tmp.join("slime_tasks.h"), header)
+            .map_err(|e| CodegenError::new(format!("failed to stage slime_tasks.h: {e}")))?;
         fs::write(
             &tasks_c_path,
             gunzip_bytes(blobs::SLIME_TASKS_C_GZ),
