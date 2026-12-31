@@ -813,3 +813,85 @@ fn round2_cli_release_dwarf_filters_runtime_and_handles_inlined_origins() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn t07_package_release_debug_registers_std_sources() {
+    let dir = std::env::temp_dir().join(format!("slime_t07_pkg_std_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
+    std::fs::write(
+        dir.join("slime.toml"),
+        "[package]\nname = \"t07_std_dbg\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write slime.toml");
+    std::fs::write(
+        dir.join("src/main.slime"),
+        "fn main() -> i64 {\n    let s = 42u64.to_string()\n    s.len().to_i64()\n}\n",
+    )
+    .expect("write main.slime");
+
+    let out_dir = dir.join("dist");
+    let build = Command::new(slime_bin())
+        .args([
+            "build",
+            dir.to_str().expect("utf8"),
+            "--release",
+            "--debug",
+            "--out",
+            out_dir.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("build pkg release --debug");
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    assert!(build.status.success(), "package --release --debug failed: {stderr}");
+    assert!(
+        !stderr.contains("missing debug source"),
+        "unexpected missing debug source error: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t07_native_dwarf_emits_composite_types() {
+    let dir = std::env::temp_dir().join(format!("slime_t07_comp_dw_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let file = dir.join("comp.slime");
+    std::fs::write(
+        &file,
+        "struct Point { x: i32, y: i64 }\nenum Kind { Alpha, Beta(i32) }\nfn inspect(p: Point, k: Kind, xs: [i32; 3]) -> i64 {\n    match k {\n        Kind.Alpha => p.y + p.x.to_i64() + xs[0].to_i64(),\n        Kind.Beta(v) => p.y + v.to_i64() + xs[2].to_i64(),\n    }\n}\nfn main() -> i64 {\n    let pt = Point { x: 3i32, y: 10i64 }\n    let kd = Kind.Beta(7i32)\n    let arr = [1i32, 2i32, 3i32]\n    inspect(pt, kd, arr)\n}\n",
+    )
+    .expect("write comp.slime");
+    let out_dir = dir.join("out");
+    let build = Command::new(slime_bin())
+        .args([
+            "build",
+            file.to_str().expect("utf8"),
+            "--debug",
+            "--emit-llvm",
+            "--out",
+            out_dir.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("build comp --debug");
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let ir = std::fs::read_to_string(out_dir.join("comp.ll")).expect("read comp.ll");
+    assert!(ir.contains("DW_TAG_structure_type") && ir.contains("\"Point\""), "missing Point DI struct");
+    assert!(ir.contains("DW_TAG_enumeration_type") && ir.contains("\"KindTag\""), "missing KindTag DI enum");
+    assert!(ir.contains("DW_TAG_union_type") && ir.contains("\"KindPayload\""), "missing KindPayload DI union");
+    assert!(ir.contains("DW_TAG_array_type"), "missing array DI type");
+    let obj = if cfg!(target_os = "macos") {
+        out_dir.join("comp.dSYM/Contents/Resources/DWARF/comp")
+    } else {
+        out_dir.join("comp")
+    };
+    if let Ok(dd) = Command::new("llvm-dwarfdump").arg("--debug-info").arg(&obj).output() {
+        assert!(dd.status.success(), "llvm-dwarfdump failed: {}", String::from_utf8_lossy(&dd.stderr));
+        let dump = String::from_utf8_lossy(&dd.stdout);
+        assert!(dump.contains("DW_TAG_structure_type") && dump.contains("\"Point\""), "DWARF missing Point:\n{dump}");
+        assert!(dump.contains("DW_TAG_enumeration_type") && dump.contains("\"KindTag\""), "DWARF missing KindTag");
+        assert!(dump.contains("DW_TAG_union_type") && dump.contains("\"KindPayload\""), "DWARF missing KindPayload");
+        assert!(dump.contains("DW_TAG_array_type"), "DWARF missing array type");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

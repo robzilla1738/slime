@@ -169,7 +169,10 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
             if !pkg.graph.warnings.is_empty() {
                 eprint!("{}", render_mapped_diags(&sources, &pkg.graph.warnings, false));
             }
-            if req.debug { sources = crate::debugging::package_sources(&sources, &pkg.graph); }
+            if req.debug {
+                sources = crate::debugging::package_sources(&sources, &pkg.graph);
+                slime_hir::register_std_sources(&mut sources);
+            }
             let pkg_links = if target_kind == TargetKind::Native {
                 crate::ffi_links::collect_trusted_links(&pkg.graph)?
             } else {
