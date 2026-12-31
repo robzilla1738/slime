@@ -115,8 +115,8 @@ pub fn verify_with_smt(program: &VProgram, cfg: &SmtConfig) -> SmtOutcome {
         }
     }
 
-    // Multi-loop quantified functions with slice-mutating `if` branches explode when merged into
-    // one monolithic `(ite ...)` array query; split into `ite`-free straight-line paths directly.
+    // Separate loop paths before solving a large quantified function.
+    // Guarded stores can still share the proof of the following loops.
     if has_quantified_multi_loop(&program.target) {
         let budget = rem_ms();
         if budget > 0 {
@@ -2698,6 +2698,7 @@ struct Encoder<'a> {
     all_loops_terminate: bool,
     inline_stack: Vec<String>,
     split_choices: Option<Vec<bool>>,
+    share_guarded_stores: bool,
     split_in_loop: bool,
     branch_idx: usize,
     first_unsplit_branch: Option<usize>,
@@ -2718,6 +2719,7 @@ impl<'a> Encoder<'a> {
             all_loops_terminate: true,
             inline_stack: Vec::new(),
             split_choices: None,
+            share_guarded_stores: false,
             split_in_loop: false,
             branch_idx: 0,
             first_unsplit_branch: None,
@@ -2727,6 +2729,12 @@ impl<'a> Encoder<'a> {
     fn new_split(prog: &'a VProgram, choices: Vec<bool>) -> Self {
         let mut s = Self::new(prog);
         s.split_choices = Some(choices);
+        // Only share if a loop-bearing conditional independently requires
+        // a split. Keep the original branch fallback on all other programs.
+        s.share_guarded_stores = prog.target.body.iter().any(|stmt| {
+            matches!(stmt, VStmt::If { then_body, else_body, .. }
+                if stmts_have_loop(then_body) || stmts_have_loop(else_body))
+        });
         s
     }
 
@@ -3204,7 +3212,15 @@ impl<'a> Encoder<'a> {
                 let c = self.bind_bool(c_raw, "cond");
                 let pre_active = self.bind_bool(state.active.clone(), "act");
 
+                // A straight-line store before a loop should not double
+                // every subsequent loop obligation. Encode both guards
+                // and join the written values using the exact ITE below.
+                let share = self.share_guarded_stores && !in_loop
+                    && then_body.iter().chain(else_body).all(|stmt| {
+                        matches!(stmt, VStmt::Let { .. } | VStmt::Assign { .. })
+                    });
                 let should_split = self.split_choices.is_some()
+                    && !share
                     && (!in_loop || self.split_in_loop)
                     && (stmts_mutate_slice(then_body, &state.var_tys)
                         || stmts_mutate_slice(else_body, &state.var_tys)
@@ -5204,13 +5220,21 @@ fn peel_forall_guards(
     (binders, guards, tail)
 }
 
-fn store_root_array(s: &Sexp) -> Option<&str> {
+// Find a common base for choosing universal instantiations. This does not
+// equate the arrays or replace their contents. Preserve the original
+// select/store equations even when both arms have the same underlying array.
+fn store_root_array<'a>(s: &'a Sexp, aliases: &'a BTreeMap<String, String>) -> Option<&'a str> {
     match s {
-        Sexp::Atom(name) => Some(name.as_str()),
-        Sexp::List(parts) if parts.len() == 4 && matches!(&parts[0], Sexp::Atom(op) if op == "store") => {
-            store_root_array(&parts[1])
-        }
-        _ => None,
+        Sexp::Atom(name) => Some(aliases.get(name).unwrap_or(name)),
+        Sexp::List(parts) => match parts.as_slice() {
+            [Sexp::Atom(op), array, _, _] if op == "store" => store_root_array(array, aliases),
+            [Sexp::Atom(op), _, yes, no] if op == "ite" => {
+                let left = store_root_array(yes, aliases)?;
+                let right = store_root_array(no, aliases)?;
+                (left == right).then_some(left)
+            }
+            _ => None,
+        },
     }
 }
 
@@ -5228,13 +5252,9 @@ fn collect_array_index_terms(
         for s in parse_sexps(a) {
             if let Sexp::List(parts) = &s {
                 if parts.len() == 3 && matches!(&parts[0], Sexp::Atom(op) if op == "=") {
-                    if let (Sexp::Atom(sym), Some(root)) = (&parts[1], store_root_array(&parts[2])) {
-                        if matches!(&parts[2], Sexp::List(_)) {
-                            let mut canon = root.to_owned();
-                            while let Some(next) = alias.get(&canon) {
-                                canon = next.clone();
-                            }
-                            alias.insert(sym.clone(), canon);
+                    if let (Sexp::Atom(sym), Sexp::List(_)) = (&parts[1], &parts[2]) {
+                        if let Some(root) = store_root_array(&parts[2], &alias) {
+                            alias.insert(sym.clone(), root.to_owned());
                         }
                     }
                 }
@@ -5242,26 +5262,16 @@ fn collect_array_index_terms(
             qf_sexps.push(s);
         }
     }
-    let canon = |name: &str| -> String {
-        let mut cur = name.to_owned();
-        for _ in 0..8 {
-            match alias.get(&cur) {
-                Some(next) => cur = next.clone(),
-                None => break,
-            }
-        }
-        cur
-    };
     let mut indices: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    fn walk(s: &Sexp, canon: &dyn Fn(&str) -> String, indices: &mut BTreeMap<String, Vec<String>>) {
+    fn walk(s: &Sexp, alias: &BTreeMap<String, String>, indices: &mut BTreeMap<String, Vec<String>>) {
         if let Sexp::List(parts) = s {
             if (parts.len() == 3 && matches!(&parts[0], Sexp::Atom(op) if op == "select"))
                 || (parts.len() == 4 && matches!(&parts[0], Sexp::Atom(op) if op == "store"))
             {
-                if let Some(root) = store_root_array(&parts[1]) {
+                if let Some(root) = store_root_array(&parts[1], alias) {
                     let idx_s = parts[2].to_smt();
                     if !idx_s.contains("q_") && !needs_logic_all(&idx_s) {
-                        let list = indices.entry(canon(root)).or_default();
+                        let list = indices.entry(root.to_owned()).or_default();
                         if list.len() < 4 && !list.contains(&idx_s) {
                             list.push(idx_s);
                         }
@@ -5269,7 +5279,7 @@ fn collect_array_index_terms(
                 }
             }
             for p in parts {
-                walk(p, canon, indices);
+                walk(p, alias, indices);
             }
         }
     }
@@ -5278,10 +5288,10 @@ fn collect_array_index_terms(
         sk_tail = sexp_subst(&sk_tail, v, sk);
     }
     if !needs_logic_all(&sk_tail.to_smt()) {
-        walk(&sk_tail, &canon, &mut indices);
+        walk(&sk_tail, &alias, &mut indices);
     }
     for s in qf_sexps.iter().rev() {
-        walk(s, &canon, &mut indices);
+        walk(s, &alias, &mut indices);
     }
     (alias, indices)
 }
@@ -5339,15 +5349,8 @@ fn collect_selected_base_arrays(
             && matches!(&parts[0], Sexp::Atom(op) if op == "select")
             && matches!(&parts[2], Sexp::Atom(v) if v == bound_var)
         {
-            if let Some(root) = store_root_array(&parts[1]) {
-                let mut key = root.to_owned();
-                for _ in 0..8 {
-                    match alias.get(&key) {
-                        Some(next) => key = next.clone(),
-                        None => break,
-                    }
-                }
-                if let Some(list) = indices.get(&key) {
+            if let Some(root) = store_root_array(&parts[1], alias) {
+                if let Some(list) = indices.get(root) {
                     for t in list {
                         if out.len() >= 4 {
                             break;
