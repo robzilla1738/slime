@@ -58,7 +58,7 @@ pub(super) fn insert_checkpoint(
         let capacity = Operand::Const(ConstValue::U32(slots as u32));
         let full = c.binop(BinOp::Ge, Type::Bool, Operand::copy_local(len), capacity.clone());
         let compact = |c: &mut EmitCtx<'_>| compact_buffer(c, buffer, len, stride, capacity);
-        if slots % 2 == 0 {
+        if slots & 1 == 0 {
             c.branch_if(Operand::copy_local(full), compact, |_| {});
             append(c);
         } else {
