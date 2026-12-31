@@ -63,6 +63,8 @@ impl<'a> FnEmitter<'a> {
             tmp: 0,
             lbl: 0,
             alloc_locals: vec![false; f.locals.len()],
+            alloc_bytes: vec![None; f.locals.len()],
+            last_alloc_bytes: None,
             view_shapes: view_shapes(f, opts.target),
             direct_writes: Vec::new(),
             borrow_writes: Vec::new(),
