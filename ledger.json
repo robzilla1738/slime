@@ -631,7 +631,14 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {},
+ "active": {
+  "P06": {
+   "agent": "codex-root",
+   "branch": "v0.1.0/work/P06-give-blood-users-a-verified-migration-pa",
+   "since": "2026-12-31T18:53:42Z",
+   "until": "2027-01-01T06:53:42Z"
+  }
+ },
  "held": {},
  "provisional": {
   "B05": {
