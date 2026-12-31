@@ -5,8 +5,8 @@
 //! while remaining strictly backwards compatible with legacy archives.
 
 use slime_replay::{
-    decode_slimerun_bin, encode_slimerun_bin, encode_slimerun_json, GpuMathModeRecord,
-    SlimerunArchive, SlimerunHeader,
+    check_gpu_math_mode_replay, decode_slimerun_bin, encode_slimerun_bin, encode_slimerun_json,
+    GpuMathModeRecord, SlimerunArchive, SlimerunHeader,
 };
 
 #[test]
@@ -107,4 +107,71 @@ fn slimerun_records_gpu_math_modes_losslessly_and_rejects_bad_trailer() {
     let tail = bad_decode.len() - 8;
     bad_decode[tail..].copy_from_slice(&h.to_le_bytes());
     assert!(decode_slimerun_bin(&bad_decode).is_err(), "decode must reject mismatched max_ulps");
+}
+
+#[test]
+fn record_gpu_math_mode_and_replay_mismatch_detection() {
+    let exact = GpuMathModeRecord {
+        kernel_name: "m01_startup_probe".into(),
+        backend: "metal".into(),
+        mode: "exact".into(),
+        max_ulps: 0,
+        device_fingerprint: "1".repeat(64),
+        shader_sha256: "2".repeat(64),
+        proof_sha256: None,
+    };
+    let mut exact_other_chip = exact.clone();
+    exact_other_chip.backend = "vulkan".into();
+    exact_other_chip.device_fingerprint = "9".repeat(64);
+    assert!(check_gpu_math_mode_replay(std::slice::from_ref(&exact), &[exact_other_chip]).is_ok());
+
+    let mut archive = SlimerunArchive::new(SlimerunHeader::default());
+    archive.record_gpu_math_mode(exact.clone()).unwrap();
+    let encoded = encode_slimerun_bin(&archive).unwrap();
+    let decoded = decode_slimerun_bin(&encoded).unwrap();
+    assert!(check_gpu_math_mode_replay(&decoded.gpu_math_modes, std::slice::from_ref(&exact)).is_ok());
+
+    // Eager validation rejects invalid mode/ulps and portable inexact records before encode.
+    let mut bad = exact.clone();
+    bad.max_ulps = 2;
+    assert!(archive.record_gpu_math_mode(bad).is_err());
+    let mut portable_archive = SlimerunArchive::new(SlimerunHeader {
+        portable: true,
+        ..SlimerunHeader::default()
+    });
+    let within4 = GpuMathModeRecord {
+        mode: "within_4_ulps".into(),
+        max_ulps: 4,
+        ..exact.clone()
+    };
+    assert!(portable_archive.record_gpu_math_mode(within4.clone()).is_err());
+
+    // Mode, shader digest, and empty-vs-nonempty mismatches fail replay verification.
+    let err = check_gpu_math_mode_replay(std::slice::from_ref(&exact), std::slice::from_ref(&within4)).unwrap_err();
+    assert!(format!("{err}").contains("mode"), "{err}");
+    let mut bad_shader = exact.clone();
+    bad_shader.shader_sha256 = "f".repeat(64);
+    let err = check_gpu_math_mode_replay(std::slice::from_ref(&exact), &[bad_shader]).unwrap_err();
+    assert!(format!("{err}").contains("shader_sha256"), "{err}");
+    assert!(check_gpu_math_mode_replay(&[exact], &[]).is_err());
+
+    // Chip-native and within(k) modes require matching device fingerprint and proof digest.
+    let native = GpuMathModeRecord {
+        kernel_name: "k04_div".into(),
+        backend: "metal".into(),
+        mode: "exact_chip_native_guarded".into(),
+        max_ulps: 0,
+        device_fingerprint: "a".repeat(64),
+        shader_sha256: "b".repeat(64),
+        proof_sha256: Some("c".repeat(64)),
+    };
+    let mut diff_dev = native.clone();
+    diff_dev.device_fingerprint = "d".repeat(64);
+    assert!(check_gpu_math_mode_replay(std::slice::from_ref(&native), &[diff_dev]).is_err());
+    let mut diff_proof = native.clone();
+    diff_proof.proof_sha256 = Some("e".repeat(64));
+    assert!(check_gpu_math_mode_replay(&[native], &[diff_proof]).is_err());
+    let mut diff_within_dev = within4.clone();
+    diff_within_dev.device_fingerprint = "8".repeat(64);
+    assert!(check_gpu_math_mode_replay(&[within4], &[diff_within_dev]).is_err());
 }
