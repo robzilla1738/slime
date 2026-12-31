@@ -226,23 +226,27 @@ fn blank_host_create_change_debug_test_and_standalone_package() {
     let out_arg = out_dir.to_str().expect("utf8 dist path");
     let built = env.slime(&["build", "calc", "--release", "--target", "native", "--out", out_arg]);
     assert!(built.status.success(), "{}", out_text(&built));
-    let bin = if out_dir.join("calc").is_file() {
-        out_dir.join("calc")
+    let ext = std::env::consts::EXE_SUFFIX;
+    let bin = if out_dir.join(format!("calc{ext}")).is_file() {
+        out_dir.join(format!("calc{ext}"))
     } else {
-        out_dir.join("main")
+        out_dir.join(format!("main{ext}"))
     };
     assert!(bin.is_file(), "expected native binary in {}", out_dir.display());
 
     let deploy = TempDir::new("deploy");
-    let deployed = deploy.path.join("calc-standalone");
+    let deployed = deploy.path.join(format!("calc-standalone{ext}"));
     fs::copy(&bin, &deployed).expect("copy standalone binary");
-    let ran_standalone = Command::new(&deployed)
-        .current_dir(&deploy.path)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", &deploy.home)
-        .output()
-        .expect("run deployed binary without slime installed");
+    let mut cmd = Command::new(&deployed);
+    cmd.current_dir(&deploy.path).env_clear();
+    if cfg!(windows) {
+        if let Some(sysroot) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", sysroot);
+        }
+    } else {
+        cmd.env("PATH", "/usr/bin:/bin").env("HOME", &deploy.home);
+    }
+    let ran_standalone = cmd.output().expect("run deployed binary without slime installed");
     assert_eq!(
         ran_standalone.status.code(),
         Some(0),

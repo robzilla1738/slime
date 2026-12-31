@@ -168,8 +168,9 @@ pub fn main() -> i32 {{ answer(41) }}
     let n_full = dir.join("n_full");
     run_build(&min, &n_min, &["--target", "native"]);
     run_build(&full, &n_full, &["--target", "native"]);
-    let b_min = fs::read(n_min.join("pure")).expect("n_min");
-    let b_full = fs::read(n_full.join("pure")).expect("n_full");
+    let exe = format!("pure{}", std::env::consts::EXE_SUFFIX);
+    let b_min = fs::read(n_min.join(&exe)).expect("n_min");
+    let b_full = fs::read(n_full.join(&exe)).expect("n_full");
     assert_eq!(
         b_min.len(),
         b_full.len(),

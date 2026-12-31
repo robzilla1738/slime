@@ -305,7 +305,7 @@ fn concurrent_native_and_lib_publishers_leave_valid_outputs() {
     for h in handles {
         h.join().expect("worker panic");
     }
-    let bin = out_bin.join("prog");
+    let bin = out_bin.join(format!("prog{}", std::env::consts::EXE_SUFFIX));
     assert!(bin.is_file());
     let run = Command::new(&bin).output().expect("exec prog");
     assert!(run.status.success(), "published executable failed: {}", String::from_utf8_lossy(&run.stderr));

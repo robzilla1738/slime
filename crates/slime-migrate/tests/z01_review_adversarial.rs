@@ -714,11 +714,12 @@ fn main() {
         String::from_utf8_lossy(&build_res.stderr),
         slime_src
     );
+    let want_ext = if cfg!(windows) { Some("exe") } else { None };
     let slime_out_bin = fs::read_dir(&slime_out_dir)
         .expect("read sl_out")
         .flatten()
         .map(|e| e.path())
-        .find(|p| p.is_file() && p.extension().is_none())
+        .find(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == want_ext)
         .expect("slime native binary");
     let cmp = compare_executables(&rust_bin, &slime_out_bin, &[vec![]], 5).expect("compare");
     let _ = fs::remove_dir_all(&dir);
