@@ -636,7 +636,7 @@
    "agent": "hirfix",
    "branch": "v0.1.0/work/P03-offer-compatibility-checks-before-an-upg",
    "since": "2026-12-31T18:53:49Z",
-   "until": "2027-01-01T06:59:45Z",
+   "until": "2027-01-01T07:00:23Z",
    "writes": [
     "bench/v008/upgrade",
     "bench/v010/upgrade",
@@ -645,6 +645,7 @@
     "crates/slime-cli/src/upgrade.rs",
     "crates/slime-cli/tests/golden/commands/completions/output.txt",
     "crates/slime-cli/tests/golden/help.txt",
+    "crates/slime-pkg/src/compile.rs",
     "crates/slime-pkg/src/iface.rs",
     "crates/slime-pkg/src/upgrade",
     "crates/slime-pkg/src/upgrade.rs"
