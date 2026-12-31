@@ -1,0 +1,59 @@
+//! Streaming Welford mean/variance/min/max accumulator (`@no_alloc`, zero grants).
+
+@copy
+pub struct OnlineStats {
+    pub count: u64,
+    pub mean: f64,
+    pub m2: f64,
+    pub min_val: f64,
+    pub max_val: f64,
+}
+
+impl OnlineStats {
+    @no_alloc
+    pub fn new() -> OnlineStats {
+        OnlineStats { count: 0u64, mean: 0.0f64, m2: 0.0f64, min_val: 0.0f64, max_val: 0.0f64 }
+    }
+
+    @no_alloc
+    pub fn push(mut self, x: f64) {
+        if self.count == 0u64 {
+            self.count = 1u64
+            self.mean = x
+            self.m2 = 0.0f64
+            self.min_val = x
+            self.max_val = x
+            return
+        }
+        self.count = self.count + 1u64
+        let delta = x - self.mean
+        self.mean = self.mean + delta / self.count.to_f64()
+        let delta2 = x - self.mean
+        self.m2 = self.m2 + delta * delta2
+        if x < self.min_val { self.min_val = x }
+        if x > self.max_val { self.max_val = x }
+    }
+
+    @no_alloc
+    pub fn variance_sample(self) -> Option<f64> {
+        if self.count < 2u64 { return None }
+        Some(self.m2 / (self.count - 1u64).to_f64())
+    }
+
+    @no_alloc
+    pub fn variance_pop(self) -> Option<f64> {
+        if self.count == 0u64 { return None }
+        Some(self.m2 / self.count.to_f64())
+    }
+}
+
+test "welford stats match exact textbook variance" {
+    let mut s = OnlineStats.new()
+    assert match s.variance_sample() { None => true, Some(_) => false }
+    s.push(2.0f64); s.push(4.0f64); s.push(4.0f64); s.push(4.0f64)
+    s.push(5.0f64); s.push(5.0f64); s.push(7.0f64); s.push(9.0f64)
+    assert s.count == 8u64
+    assert s.mean == 5.0f64
+    assert s.min_val == 2.0f64 && s.max_val == 9.0f64
+    assert match s.variance_pop() { Some(v) => v == 4.0f64, None => false }
+}

@@ -1,0 +1,105 @@
+//! Deterministic SplitMix64-seeded Xoshiro256** PRNG (`@no_alloc`, zero grants, no `trusted`).
+
+@copy
+pub struct Rng {
+    pub s0: u64,
+    pub s1: u64,
+    pub s2: u64,
+    pub s3: u64,
+}
+
+@no_alloc
+fn rotl64(x: u64, k: u32) -> u64 {
+    (x << k) | (x >> (64u32 - k))
+}
+
+@no_alloc
+fn splitmix64(state: u64) -> (u64, u64) {
+    let next = state.wrapping_add(0x9e3779b97f4a7c15u64)
+    let mut z = next
+    z = (z ^ (z >> 30u32)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    z = (z ^ (z >> 27u32)).wrapping_mul(0x94d049bb133111ebu64)
+    (next, z ^ (z >> 31u32))
+}
+
+impl Rng {
+    @no_alloc
+    pub fn seed(seed_val: u64) -> Rng {
+        let (st1, s0) = splitmix64(seed_val)
+        let (st2, s1) = splitmix64(st1)
+        let (st3, s2) = splitmix64(st2)
+        let (_, s3) = splitmix64(st3)
+        if s0 == 0u64 && s1 == 0u64 && s2 == 0u64 && s3 == 0u64 {
+            Rng { s0: 1u64, s1: 0u64, s2: 0u64, s3: 0u64 }
+        } else {
+            Rng { s0: s0, s1: s1, s2: s2, s3: s3 }
+        }
+    }
+
+    @no_alloc
+    pub fn next_u64(mut self) -> u64 {
+        let result = rotl64(self.s1.wrapping_mul(5u64), 7u32).wrapping_mul(9u64)
+        let t = self.s1 << 17u32
+        self.s2 = self.s2 ^ self.s0
+        self.s3 = self.s3 ^ self.s1
+        self.s1 = self.s1 ^ self.s2
+        self.s0 = self.s0 ^ self.s3
+        self.s2 = self.s2 ^ t
+        self.s3 = rotl64(self.s3, 45u32)
+        result
+    }
+
+    @no_alloc
+    pub fn next_bounded(mut self, bound: u64) -> u64 {
+        if bound <= 1u64 {
+            return 0u64
+        }
+        // Rejection sampling for modulo-bias-free draws in 0..bound.
+        let limit = (0u64.wrapping_sub(bound)) % bound
+        loop {
+            let v = self.next_u64()
+            if v >= limit {
+                return v % bound
+            }
+        }
+    }
+
+    @no_alloc
+    pub fn split(mut self) -> Rng {
+        let child_seed = self.next_u64() ^ 0xd1b54a32d192ed03u64
+        Rng.seed(child_seed)
+    }
+
+    @no_alloc
+    pub fn next_bool(mut self) -> bool {
+        (self.next_u64() >> 63u32) != 0u64
+    }
+}
+
+test "xoshiro256ss replays identically and samples unbiased bounds" {
+    let mut a = Rng.seed(42u64)
+    let mut b = Rng.seed(42u64)
+    let mut c = Rng.seed(43u64)
+    let mut differ = false
+    for _ in 0u32..32u32 {
+        let va = a.next_u64()
+        let vb = b.next_u64()
+        let vc = c.next_u64()
+        assert va == vb
+        if va != vc { differ = true }
+    }
+    assert differ
+
+    let mut buckets = 0u64
+    let mut r = Rng.seed(7u64)
+    for _ in 0u32..200u32 {
+        let k = r.next_bounded(8u64)
+        assert k < 8u64
+        buckets = buckets | (1u64 << k.to_u32())
+    }
+    assert buckets == 0xffu64
+    assert r.next_bounded(1u64) == 0u64
+
+    let mut child = r.split()
+    assert child.next_u64() != r.next_u64()
+}
