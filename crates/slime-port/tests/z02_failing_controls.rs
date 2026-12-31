@@ -143,3 +143,73 @@ fn parse_error_package_reports_zero_clean_pct() {
     assert_eq!(rep.clean_prod_pct(), 0.0);
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn c_union_consumers_and_local_anon_unions_are_flagged() {
+    let src = r#"
+union Bits { int i; float f; };
+typedef union Bits BitsAlias;
+typedef union { int i; float f; } AnonU;
+struct Wrap { union Bits b; };
+union Bits g_bits;
+
+int sneaky_local(int x) {
+    union Bits u;
+    u.i = x;
+    return u.i;
+}
+
+int sneaky_typedef_param(BitsAlias b) {
+    return b.i;
+}
+
+AnonU sneaky_ret(int x) {
+    AnonU u;
+    u.i = x;
+    return u;
+}
+
+int sneaky_wrap(struct Wrap w) {
+    return w.b.i;
+}
+
+int sneaky_global(void) {
+    return g_bits.i;
+}
+
+int local_anon(int x) {
+    union { int i; float f; } u;
+    u.i = x;
+    return u.i;
+}
+
+struct Plain { int a; int b; };
+int clean_plain(struct Plain p) {
+    return p.a + p.b;
+}
+"#;
+    let m = port_source(SourceLang::C, src, "unions.c", false).expect("parse unions.c");
+    assert_eq!(m.clean_prod_fn_count(), 1, "only clean_plain may be clean: {:?}", m.functions);
+    for fn_name in [
+        "sneaky_local",
+        "sneaky_typedef_param",
+        "sneaky_ret",
+        "sneaky_wrap",
+        "sneaky_global",
+        "local_anon",
+    ] {
+        let rec = m
+            .functions
+            .iter()
+            .find(|r| r.name == fn_name)
+            .unwrap_or_else(|| panic!("missing function record for `{fn_name}`"));
+        assert!(!rec.clean, "`{fn_name}` must not be marked clean");
+        assert!(
+            rec.diag_codes.iter().any(|c| c == "M_C_UNION"),
+            "`{fn_name}` missing M_C_UNION: {:?}",
+            rec.diag_codes
+        );
+    }
+    let clean = m.functions.iter().find(|r| r.name == "clean_plain").expect("clean_plain");
+    assert!(clean.clean, "clean_plain should remain clean: {:?}", clean.diag_codes);
+}

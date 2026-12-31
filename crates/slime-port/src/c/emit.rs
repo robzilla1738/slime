@@ -17,6 +17,10 @@ struct CCtx {
     fn_ret_types: BTreeMap<String, String>,
     /// Struct field names for lowering C brace initializers `{ a, b }` cleanly.
     struct_fields: BTreeMap<String, Vec<(String, String)>>,
+    /// Union tag names, typedef aliases, and structs containing unions transitively.
+    union_types: BTreeSet<String>,
+    /// Global variable names whose type touches a union.
+    union_globals: BTreeSet<String>,
     /// Active function return type.
     cur_ret_ty: String,
     /// True when translating inside a test file.
@@ -40,6 +44,8 @@ pub fn emit_unit(
         fn_param_types: BTreeMap::new(),
         fn_ret_types: BTreeMap::new(),
         struct_fields: BTreeMap::new(),
+        union_types: BTreeSet::new(),
+        union_globals: BTreeSet::new(),
         cur_ret_ty: "()".to_owned(),
         in_test_file: is_test_file,
         for_steps: Vec::new(),
@@ -47,9 +53,18 @@ pub fn emit_unit(
 
     for item in &unit.items {
         match item {
-            Item::Struct { name, fields, .. } if !name.is_empty() => {
+            Item::Struct {
+                is_union,
+                name,
+                fields,
+                ..
+            } if !name.is_empty() => {
+                let sname = safe_ident(name);
+                if *is_union {
+                    ctx.union_types.insert(sname.clone());
+                }
                 ctx.struct_fields.insert(
-                    safe_ident(name),
+                    sname,
                     fields
                         .iter()
                         .map(|(fnm, fty)| (safe_ident(fnm), map_c_type(fty)))
@@ -63,6 +78,36 @@ pub fn emit_unit(
                     .insert(fname, f.params.iter().map(|p| map_c_type(&p.ty)).collect());
             }
             _ => {}
+        }
+    }
+
+    // Propagate union taint through typedef aliases and enclosing structs.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for item in &unit.items {
+            match item {
+                Item::Typedef { name, ty, .. } => {
+                    if ctx.is_union_ctype(ty) {
+                        changed |= ctx.union_types.insert(safe_ident(name));
+                    }
+                }
+                Item::Struct {
+                    name, fields, ..
+                } if !name.is_empty()
+                    && fields.iter().any(|(_, fty)| ctx.is_union_ctype(fty)) =>
+                {
+                    changed |= ctx.union_types.insert(safe_ident(name));
+                }
+                _ => {}
+            }
+        }
+    }
+    for item in &unit.items {
+        if let Item::Global { name, ty, .. } = item {
+            if ctx.is_union_ctype(ty) {
+                ctx.union_globals.insert(safe_ident(name));
+            }
         }
     }
 
@@ -181,7 +226,19 @@ fn is_int_type(t: &str) -> bool {
     )
 }
 
+fn ctype_base_ident(ty: &CType) -> String {
+    safe_ident(ty.base.split_whitespace().last().unwrap_or(&ty.base))
+}
+
 impl CCtx {
+    fn is_union_ctype(&self, ty: &CType) -> bool {
+        ty.is_union || self.union_types.contains(&ctype_base_ident(ty))
+    }
+
+    fn flag_union_use(&mut self, line: usize, detail: impl Into<String>) {
+        self.em.diag("M_C_UNION", line, detail.into());
+    }
+
     fn emit_item(&mut self, item: &Item) {
         match item {
             Item::Struct {
@@ -305,6 +362,12 @@ impl CCtx {
             self.em
                 .diag("M_C_VARIADIC", f.line, format!("variadic C function `{fname}` requires explicit slice params"));
         }
+        if self.is_union_ctype(&f.ret_ty) {
+            self.flag_union_use(
+                f.line,
+                format!("function `{fname}` returns union-backed type `{}`", f.ret_ty.base),
+            );
+        }
 
         let mut scope = BTreeMap::new();
         let mut params_out = Vec::new();
@@ -319,6 +382,12 @@ impl CCtx {
                 safe_ident(&p.name)
             };
             let ty = map_c_type(&p.ty);
+            if self.is_union_ctype(&p.ty) {
+                self.flag_union_use(
+                    f.line,
+                    format!("parameter `{pname}` uses union-backed type `{}`", p.ty.base),
+                );
+            }
             // Pointer/array parameters written inside the body become `mut` slice params;
             // scalar parameters are pass-by-value in C, so shadow them with `let mut` locally.
             let is_slice_ptr = p.ty.ptr_depth > 0 || !p.ty.array_dims.is_empty();
@@ -407,6 +476,12 @@ impl CCtx {
                 self.em.flush_comments_before(*line);
                 let sname = safe_ident(name);
                 let sty = map_c_type(ty);
+                if self.is_union_ctype(ty) {
+                    self.flag_union_use(
+                        *line,
+                        format!("local `{name}` uses union-backed type `{}`", ty.base),
+                    );
+                }
                 if ty.ptr_depth > 0 && ty.array_dims.is_empty() && !matches!(sty.as_str(), "str") {
                     self.em.diag(
                         "M_C_RAW_PTR",
@@ -785,16 +860,25 @@ impl CCtx {
             }
             Expr::Str(s, _) => escape_slime_string(s),
             Expr::Char(c, _) => c_char_to_u8(c),
-            Expr::Ident(n, _) => match n.as_str() {
+            Expr::Ident(n, line) => match n.as_str() {
                 "NULL" => "0".to_owned(),
                 "true" | "false" => n.clone(),
-                other => safe_ident(other),
+                other => {
+                    let s = safe_ident(other);
+                    if self.union_globals.contains(&s) && self.lookup_type(&s).is_none() {
+                        self.flag_union_use(*line, format!("accesses union-backed global `{other}`"));
+                    }
+                    s
+                }
             },
             Expr::InitList(elems, _) => {
                 let parts: Vec<String> = elems.iter().map(|e| self.render_expr(e, None)).collect();
                 format!("[{}]", parts.join(", "))
             }
-            Expr::Cast(ty, inner, _) => {
+            Expr::Cast(ty, inner, line) => {
+                if self.is_union_ctype(ty) {
+                    self.flag_union_use(*line, format!("cast to union-backed type `{}`", ty.base));
+                }
                 let dst = map_c_type(ty);
                 let src_ty = self.infer_expr_type(inner);
                 let s = self.render_expr(inner, None);

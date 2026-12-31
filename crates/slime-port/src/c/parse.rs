@@ -485,7 +485,9 @@ impl<'a> Parser<'a> {
             }
         }
         let base = if parts.is_empty() {
-            if is_unsigned {
+            if is_struct || is_union || is_enum {
+                String::new()
+            } else if is_unsigned {
                 "unsigned int".to_owned()
             } else {
                 "int".to_owned()
@@ -798,7 +800,29 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_local_decl(&mut self, line: usize) -> Result<Stmt, (usize, String)> {
-        let (base_ty, _, _) = self.parse_decl_specs()?;
+        let (mut base_ty, _, _) = self.parse_decl_specs()?;
+        if (base_ty.is_struct || base_ty.is_union) && self.check_sym("{") {
+            let _fields = self.parse_struct_body()?;
+            if base_ty.base.is_empty() {
+                base_ty.base = if base_ty.is_union {
+                    format!("AnonUnion{line}")
+                } else {
+                    format!("AnonStruct{line}")
+                };
+            }
+            if self.eat_sym(";") {
+                return if base_ty.is_union {
+                    Ok(Stmt::VarDecl {
+                        ty: base_ty,
+                        name: "_anon_union".to_owned(),
+                        init: None,
+                        line,
+                    })
+                } else {
+                    Ok(Stmt::Empty(line))
+                };
+            }
+        }
         let mut decls = Vec::new();
         loop {
             let mut ty = base_ty.clone();
