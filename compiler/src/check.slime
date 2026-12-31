@@ -1,0 +1,953 @@
+//! Static type checker for Slime.
+//! Typechecks resolved modules across primitives, structs, enums (including
+//! `.Variant` shorthand), slices, arrays, tuples, `Vec<T>`, `Option<T>`,
+//! `Result<T, E>`, `Map<K, V>`, `Set<T>`, `String`/`str`, `impl` methods,
+//! and capability calls (`Fs`, `Process`, `Console`, `Stdio`).
+
+use crate.token.{Diag, diag_new}
+use crate.ast.{
+    Ast, ExprKind, ItemKind, NO_NODE, PatKind, StmtKind, TyKind,
+}
+use crate.resolve.{ResolvedProgram, SymKind}
+
+pub struct VarBinding {
+    pub name: String,
+    pub ty: String,
+    pub is_mut: bool,
+    pub scope_depth: u32,
+}
+
+pub struct CheckResult {
+    pub diags: Vec<Diag>,
+    pub expr_types: Vec<String>,
+    pub mod_type_offsets: Vec<u32>,
+}
+
+struct CheckCtx {
+    vars: Vec<VarBinding>,
+    scope_depth: u32,
+    cur_ret_ty: String,
+    cur_self_ty: String,
+    cur_mod: String,
+    diags: Vec<Diag>,
+    expr_tys: Vec<String>,
+}
+
+pub fn ty_to_str(ast: Ast, tid: u32) -> String {
+    if tid == NO_NODE || tid.to_usize() >= ast.tys.len() {
+        return String.from("()")
+    }
+    let tu = tid.to_usize()
+    match ast.tys[tu].kind {
+        .Named => {
+            let mut out = ast.tys[tu].name.clone()
+            let al = ast.tys[tu].args_len
+            let as0 = ast.tys[tu].args_start
+            if al > 0u32 {
+                out.push_str("<")
+                let mut i = 0u32
+                while i < al {
+                    if i > 0u32 { out.push_str(",") }
+                    let child = ast.ty_ids[(as0 + i).to_usize()]
+                    out.push_str(ty_to_str(ast, child).as_str())
+                    i += 1u32
+                }
+                out.push_str(">")
+            }
+            out
+        }
+        .Slice => {
+            let mut out = String.from("[")
+            out.push_str(ty_to_str(ast, ast.tys[tu].inner).as_str())
+            out.push_str("]")
+            out
+        }
+        .Array => {
+            let mut out = String.from("[")
+            out.push_str(ty_to_str(ast, ast.tys[tu].inner).as_str())
+            out.push_str(";")
+            out.push_str(ast.tys[tu].array_len.as_str())
+            out.push_str("]")
+            out
+        }
+        .Tuple => {
+            let al = ast.tys[tu].args_len
+            let as0 = ast.tys[tu].args_start
+            if al == 0u32 { return String.from("()") }
+            let mut out = String.from("(")
+            let mut i = 0u32
+            while i < al {
+                if i > 0u32 { out.push_str(",") }
+                let child = ast.ty_ids[(as0 + i).to_usize()]
+                out.push_str(ty_to_str(ast, child).as_str())
+                i += 1u32
+            }
+            out.push_str(")")
+            out
+        }
+        .View => ty_to_str(ast, ast.tys[tu].inner),
+        .MutView => ty_to_str(ast, ast.tys[tu].inner),
+        .FnTy => String.from("fn"),
+        .Infer => String.from("unknown"),
+        .Error => String.from("unknown"),
+    }
+}
+
+pub fn is_int_ty(t: str) -> bool {
+    t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "i128" || t == "isize" ||
+    t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "u128" || t == "usize"
+}
+
+pub fn is_float_ty(t: str) -> bool {
+    t == "f16" || t == "bf16" || t == "f32" || t == "f64"
+}
+
+pub fn is_num_ty(t: str) -> bool {
+    is_int_ty(t) || is_float_ty(t)
+}
+
+pub fn is_copy_primitive(t: str) -> bool {
+    is_num_ty(t) || t == "bool" || t == "char" || t == "str" || t == "()" ||
+    t == "IoError" || t.starts_with("[")
+}
+
+fn unwrap_generic_arg(t: str, prefix: str) -> String {
+    let b = t.as_bytes()
+    let pb = prefix.as_bytes()
+    if b.len() <= pb.len() + 1usize { return String.from("unknown") }
+    if !t.starts_with(prefix) { return String.from("unknown") }
+    if b[b.len() - 1usize] != 62u8 { return String.from("unknown") }
+    String.from(t[pb.len()..b.len() - 1usize])
+}
+
+fn split_top_comma(s: str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec.new()
+    let b = s.as_bytes()
+    let mut depth = 0u32
+    let mut start = 0usize
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c == 60u8 || c == 40u8 || c == 91u8 { depth += 1u32 }
+        else if c == 62u8 || c == 41u8 || c == 93u8 { if depth > 0u32 { depth -= 1u32 } }
+        else if c == 44u8 && depth == 0u32 {
+            parts.push(String.from(s[start..i]))
+            start = i + 1usize
+        }
+        i += 1usize
+    }
+    if start < b.len() { parts.push(String.from(s[start..b.len()])) }
+    parts
+}
+
+fn tys_compatible(expected: str, got: str) -> bool {
+    if expected == got { return true }
+    if expected == "unknown" || got == "unknown" || got == "never" || expected == "never" { return true }
+    if expected == "str" && got == "String" { return true }
+    if expected.starts_with("[") && !expected.contains(";") && got.starts_with("Vec<") {
+        let elem_e = expected[1usize..expected.len() - 1usize]
+        let elem_g = unwrap_generic_arg(got, "Vec<")
+        return tys_compatible(elem_e, elem_g.as_str())
+    }
+    if expected.starts_with("Option<") && got.starts_with("Option<") {
+        return tys_compatible(unwrap_generic_arg(expected, "Option<").as_str(), unwrap_generic_arg(got, "Option<").as_str())
+    }
+    if expected.starts_with("Vec<") && got.starts_with("Vec<") {
+        return tys_compatible(unwrap_generic_arg(expected, "Vec<").as_str(), unwrap_generic_arg(got, "Vec<").as_str())
+    }
+    if is_int_ty(expected) && got == "int" { return true }
+    false
+}
+
+fn push_scope(mut ctx: CheckCtx) { ctx.scope_depth += 1u32 }
+
+fn pop_scope(mut ctx: CheckCtx) {
+    while ctx.vars.len() > 0usize {
+        let last = ctx.vars.len() - 1usize
+        if ctx.vars[last].scope_depth >= ctx.scope_depth {
+            let _ = ctx.vars.pop()
+        } else {
+            break
+        }
+    }
+    if ctx.scope_depth > 0u32 { ctx.scope_depth -= 1u32 }
+}
+
+fn bind_var(mut ctx: CheckCtx, name: str, ty: str, is_mut: bool) {
+    if name == "_" || name.len() == 0usize { return }
+    ctx.vars.push(VarBinding {
+        name: String.from(name), ty: String.from(ty), is_mut: is_mut, scope_depth: ctx.scope_depth,
+    })
+}
+
+fn lookup_var(ctx: CheckCtx, name: str) -> Option<String> {
+    let mut i = ctx.vars.len()
+    while i > 0usize {
+        i -= 1usize
+        if ctx.vars[i].name.as_str() == name { return Some(ctx.vars[i].ty.clone()) }
+    }
+    None
+}
+
+fn find_mod_idx(prog: ResolvedProgram, mname: str) -> Option<usize> {
+    let mut i = 0usize
+    while i < prog.mods.len() {
+        if prog.mods[i].name.as_str() == mname { return Some(i) }
+        i += 1usize
+    }
+    None
+}
+
+fn strip_generics(t: str) -> String {
+    let b = t.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] == 60u8 { return String.from(t[0usize..i]) }
+        i += 1usize
+    }
+    String.from(t)
+}
+
+fn lookup_fn_sig(prog: ResolvedProgram, name: str, cur_mod: str) -> Option<(String, u32)> {
+    let mut i = 0usize
+    while i < prog.syms.len() {
+        let is_fn = match prog.syms[i].kind { .Fn => true, .ExternFn => true, _ => false }
+        if is_fn && prog.syms[i].name.as_str() == name && prog.syms[i].mod_name.as_str() == cur_mod {
+            match find_mod_idx(prog, prog.syms[i].mod_name.as_str()) {
+                Some(mi) => {
+                    let iu = prog.syms[i].item_id.to_usize()
+                    let rt = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iu].ret_ty)
+                    let pl = prog.mods[mi].ast.items[iu].params_len
+                    return Some((rt, pl))
+                }
+                None => {}
+            }
+        }
+        i += 1usize
+    }
+    i = 0usize
+    while i < prog.syms.len() {
+        let is_fn = match prog.syms[i].kind { .Fn => true, .ExternFn => true, _ => false }
+        if is_fn && prog.syms[i].name.as_str() == name {
+            match find_mod_idx(prog, prog.syms[i].mod_name.as_str()) {
+                Some(mi) => {
+                    let iu = prog.syms[i].item_id.to_usize()
+                    let rt = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iu].ret_ty)
+                    let pl = prog.mods[mi].ast.items[iu].params_len
+                    return Some((rt, pl))
+                }
+                None => {}
+            }
+        }
+        i += 1usize
+    }
+    None
+}
+
+fn lookup_method_sig(prog: ResolvedProgram, owner: str, method: str) -> Option<String> {
+    let base = strip_generics(owner)
+    let mut i = 0usize
+    while i < prog.syms.len() {
+        let is_m = match prog.syms[i].kind { .Method => true, _ => false }
+        if is_m && prog.syms[i].owner.as_str() == base.as_str() && prog.syms[i].name.as_str() == method {
+            match find_mod_idx(prog, prog.syms[i].mod_name.as_str()) {
+                Some(mi) => {
+                    let iu = prog.syms[i].item_id.to_usize()
+                    let r = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iu].ret_ty)
+                    if r.as_str() == "Self" { return Some(String.from(owner)) }
+                    return Some(r)
+                }
+                None => {}
+            }
+        }
+        i += 1usize
+    }
+    None
+}
+
+fn lookup_struct_field(prog: ResolvedProgram, owner: str, field: str) -> Option<String> {
+    let base = strip_generics(owner)
+    let mut i = 0usize
+    while i < prog.syms.len() {
+        let is_st = match prog.syms[i].kind { .Struct => true, _ => false }
+        if is_st && prog.syms[i].name.as_str() == base.as_str() {
+            match find_mod_idx(prog, prog.syms[i].mod_name.as_str()) {
+                Some(mi) => {
+                    let iu = prog.syms[i].item_id.to_usize()
+                    let mut fi = prog.mods[mi].ast.items[iu].fields_start.to_usize()
+                    let fe = fi + prog.mods[mi].ast.items[iu].fields_len.to_usize()
+                    while fi < fe {
+                        if prog.mods[mi].ast.fields[fi].name.as_str() == field {
+                            return Some(ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.fields[fi].ty))
+                        }
+                        fi += 1usize
+                    }
+                }
+                None => {}
+            }
+        }
+        i += 1usize
+    }
+    None
+}
+
+fn is_enum_name(prog: ResolvedProgram, name: str) -> bool {
+    let mut i = 0usize
+    while i < prog.syms.len() {
+        let is_en = match prog.syms[i].kind { .Enum => true, _ => false }
+        if is_en && prog.syms[i].name.as_str() == name { return true }
+        i += 1usize
+    }
+    false
+}
+
+fn is_const_name(prog: ResolvedProgram, name: str) -> Option<String> {
+    let mut i = 0usize
+    while i < prog.syms.len() {
+        let is_c = match prog.syms[i].kind { .Const => true, _ => false }
+        if is_c && prog.syms[i].name.as_str() == name {
+            match find_mod_idx(prog, prog.syms[i].mod_name.as_str()) {
+                Some(mi) => {
+                    let iu = prog.syms[i].item_id.to_usize()
+                    return Some(ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iu].ret_ty))
+                }
+                None => {}
+            }
+        }
+        i += 1usize
+    }
+    None
+}
+
+fn builtin_method_ret(recv: str, method: str) -> Option<String> {
+    if method == "to_u8" { return Some(String.from("u8")) }
+    if method == "to_u16" { return Some(String.from("u16")) }
+    if method == "to_u32" { return Some(String.from("u32")) }
+    if method == "to_u64" { return Some(String.from("u64")) }
+    if method == "to_usize" { return Some(String.from("usize")) }
+    if method == "to_i8" { return Some(String.from("i8")) }
+    if method == "to_i16" { return Some(String.from("i16")) }
+    if method == "to_i32" { return Some(String.from("i32")) }
+    if method == "to_i64" { return Some(String.from("i64")) }
+    if method == "to_isize" { return Some(String.from("isize")) }
+    if method == "to_f32" { return Some(String.from("f32")) }
+    if method == "to_f64" { return Some(String.from("f64")) }
+    if method.starts_with("wrapping_to_") { return Some(String.from(method[12usize..method.len()])) }
+    if method.starts_with("saturating_") || method.starts_with("wrapping_") { return Some(String.from(recv)) }
+    if method == "clone" { return Some(String.from(recv)) }
+    if recv == "String" {
+        if method == "as_str" { return Some(String.from("str")) }
+        if method == "as_bytes" { return Some(String.from("[u8]")) }
+        if method == "len" { return Some(String.from("usize")) }
+        if method == "is_empty" || method == "push_scalar" || method == "contains" || method == "starts_with" || method == "ends_with" {
+            return Some(String.from("bool"))
+        }
+        return Some(String.from("()"))
+    }
+    if recv == "str" {
+        if method == "as_bytes" { return Some(String.from("[u8]")) }
+        if method == "len" { return Some(String.from("usize")) }
+        if method == "is_empty" || method == "contains" || method == "starts_with" || method == "ends_with" {
+            return Some(String.from("bool"))
+        }
+        if method == "to_string" { return Some(String.from("String")) }
+    }
+    if recv.starts_with("Vec<") {
+        let elem = unwrap_generic_arg(recv, "Vec<")
+        if method == "len" { return Some(String.from("usize")) }
+        if method == "is_empty" { return Some(String.from("bool")) }
+        if method == "pop" || method == "first" || method == "last" || method == "get" {
+            let mut o = String.from("Option<"); o.push_str(elem.as_str()); o.push_str(">"); return Some(o)
+        }
+        if method == "as_slice" {
+            let mut s = String.from("["); s.push_str(elem.as_str()); s.push_str("]"); return Some(s)
+        }
+        return Some(String.from("()"))
+    }
+    if recv.starts_with("[") {
+        if method == "len" { return Some(String.from("usize")) }
+        if method == "is_empty" { return Some(String.from("bool")) }
+    }
+    if recv.starts_with("Option<") {
+        if method == "is_some" || method == "is_none" { return Some(String.from("bool")) }
+        if method == "unwrap" || method == "expect" || method == "unwrap_or" {
+            return Some(unwrap_generic_arg(recv, "Option<"))
+        }
+    }
+    if recv.starts_with("Result<") {
+        let kv = split_top_comma(unwrap_generic_arg(recv, "Result<").as_str())
+        if method == "is_ok" || method == "is_err" { return Some(String.from("bool")) }
+        if kv.len() == 2usize && (method == "unwrap" || method == "expect" || method == "unwrap_or") {
+            return Some(kv[0usize].clone())
+        }
+    }
+    None
+}
+
+fn cap_call_ret(cap: str, method: str) -> Option<String> {
+    if cap == "Fs" {
+        if method == "read_bytes" { return Some(String.from("Result<Vec<u8>,IoError>")) }
+        if method == "exists" { return Some(String.from("Result<bool,IoError>")) }
+        if method == "read_dir" { return Some(String.from("Result<Vec<String>,IoError>")) }
+        return Some(String.from("Result<(),IoError>"))
+    }
+    if cap == "Process" {
+        if method == "arg_count" { return Some(String.from("u32")) }
+        if method == "arg" || method == "child_pipe_stdout" || method == "child_pipe_stderr" { return Some(String.from("String")) }
+        if method == "env" || method == "current_dir" || method == "stdin_readline" { return Some(String.from("Option<String>")) }
+        if method == "child_scope_open" || method == "child_run_piped" { return Some(String.from("Result<u64,IoError>")) }
+        if method == "child_pipe_exit_code" { return Some(String.from("i32")) }
+        if method == "exit" { return Some(String.from("never")) }
+        return Some(String.from("Result<(),IoError>"))
+    }
+    if cap == "Console" { return Some(String.from("()")) }
+    if cap == "String" && (method == "new" || method == "with_capacity" || method == "from") {
+        return Some(String.from("String"))
+    }
+    if cap == "Vec" && (method == "new" || method == "with_capacity") {
+        return Some(String.from("Vec<unknown>"))
+    }
+    if cap == "Map" && method == "new" { return Some(String.from("Map<unknown,unknown>")) }
+    if cap == "Set" && method == "new" { return Some(String.from("Set<unknown>")) }
+    None
+}
+
+fn bind_pat(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, pid: u32, ty: str, is_mut: bool) {
+    if pid == NO_NODE || pid.to_usize() >= ast.pats.len() { return }
+    let pu = pid.to_usize()
+    let ks = ast.pats[pu].kids_start
+    let kl = ast.pats[pu].kids_len
+    let fns0 = ast.pats[pu].field_names_start
+    match ast.pats[pu].kind {
+        .Ident => {
+            let nm = ast.pats[pu].name.clone()
+            let pm = is_mut || ast.pats[pu].is_mut
+            bind_var(mut ctx, nm.as_str(), ty, pm)
+        }
+        .Variant => {
+            if kl > 0u32 {
+                let pnm = ast.pats[pu].name.clone()
+                let mut inner_ty = String.from("unknown")
+                if (pnm.as_str() == "Some" || pnm.as_str() == ".Some") && ty.starts_with("Option<") {
+                    inner_ty = unwrap_generic_arg(ty, "Option<")
+                } else if (pnm.as_str() == "Ok" || pnm.as_str() == ".Ok") && ty.starts_with("Result<") {
+                    let kv = split_top_comma(unwrap_generic_arg(ty, "Result<").as_str())
+                    if kv.len() == 2usize { inner_ty = kv[0usize].clone() }
+                } else if (pnm.as_str() == "Err" || pnm.as_str() == ".Err") && ty.starts_with("Result<") {
+                    let kv = split_top_comma(unwrap_generic_arg(ty, "Result<").as_str())
+                    if kv.len() == 2usize { inner_ty = kv[1usize].clone() }
+                }
+                let mut i = 0u32
+                while i < kl {
+                    let kp = ast.pat_ids[(ks + i).to_usize()]
+                    bind_pat(prog, ast, mut ctx, kp, if i == 0u32 { inner_ty.as_str() } else { "unknown" }, is_mut)
+                    i += 1u32
+                }
+            }
+        }
+        .Tuple => {
+            let elems = if ty.starts_with("(") && ty.ends_with(")") {
+                split_top_comma(ty[1usize..ty.len() - 1usize])
+            } else { Vec.new() }
+            let mut i = 0u32
+            while i < kl {
+                let kp = ast.pat_ids[(ks + i).to_usize()]
+                let ety = if i.to_usize() < elems.len() { elems[i.to_usize()].as_str() } else { "unknown" }
+                bind_pat(prog, ast, mut ctx, kp, ety, is_mut)
+                i += 1u32
+            }
+        }
+        .StructPat => {
+            let mut i = 0u32
+            while i < kl {
+                let kp = ast.pat_ids[(ks + i).to_usize()]
+                let fn_s = ast.strs[(fns0 + i).to_usize()].clone()
+                let fty = match lookup_struct_field(prog, ty, fn_s.as_str()) {
+                    Some(t) => t,
+                    None => String.from("unknown"),
+                }
+                bind_pat(prog, ast, mut ctx, kp, fty.as_str(), is_mut)
+                i += 1u32
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_block(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, bid: u32, expected: str) -> String {
+    if bid == NO_NODE || bid.to_usize() >= ast.blocks.len() { return String.from("()") }
+    push_scope(mut ctx)
+    let bu = bid.to_usize()
+    let mut si = ast.blocks[bu].stmts_start.to_usize()
+    let se = si + ast.blocks[bu].stmts_len.to_usize()
+    let tail = ast.blocks[bu].tail
+    while si < se {
+        let su = ast.stmt_ids[si].to_usize()
+        let sk = ast.stmts[su].kind
+        let s_mut = ast.stmts[su].is_mut
+        let s_pat = ast.stmts[su].pat
+        let s_ty = ast.stmts[su].ty
+        let s_ex = ast.stmts[su].expr
+        let s_val = ast.stmts[su].value
+        let s_else = ast.stmts[su].else_blk
+        let s_st = ast.stmts[su].start
+        let s_en = ast.stmts[su].end
+        match sk {
+            .Let => {
+                let ann = if s_ty != NO_NODE { ty_to_str(ast, s_ty) } else { String.from("unknown") }
+                let got = check_expr(prog, ast, mut ctx, s_ex, ann.as_str())
+                let bound = if s_ty != NO_NODE {
+                    if !tys_compatible(ann.as_str(), got.as_str()) {
+                        let mut msg = String.from("type mismatch in `let`: expected `")
+                        msg.push_str(ann.as_str()); msg.push_str("`, found `"); msg.push_str(got.as_str()); msg.push_str("`")
+                        ctx.diags.push(diag_new("E0301", msg.as_str(), s_st, s_en))
+                    }
+                    ann
+                } else { got }
+                if s_else != NO_NODE { let _ = check_block(prog, ast, mut ctx, s_else, "never") }
+                bind_pat(prog, ast, mut ctx, s_pat, bound.as_str(), s_mut)
+            }
+            .Assign => {
+                let lt = check_expr(prog, ast, mut ctx, s_ex, "unknown")
+                let rt = check_expr(prog, ast, mut ctx, s_val, lt.as_str())
+                if !tys_compatible(lt.as_str(), rt.as_str()) {
+                    let mut msg = String.from("type mismatch in assignment: expected `")
+                    msg.push_str(lt.as_str()); msg.push_str("`, found `"); msg.push_str(rt.as_str()); msg.push_str("`")
+                    ctx.diags.push(diag_new("E0301", msg.as_str(), s_st, s_en))
+                }
+            }
+            .Expr => { let _ = check_expr(prog, ast, mut ctx, s_ex, "unknown") }
+            .Defer => { let _ = check_expr(prog, ast, mut ctx, s_ex, "unknown") }
+            .ErrDefer => { let _ = check_expr(prog, ast, mut ctx, s_ex, "unknown") }
+            _ => {}
+        }
+        si += 1usize
+    }
+    let tail_ty = if tail != NO_NODE { check_expr(prog, ast, mut ctx, tail, expected) } else { String.from("()") }
+    pop_scope(mut ctx)
+    tail_ty
+}
+
+fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expected: str) -> String {
+    if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.from("unknown") }
+    let eu = eid.to_usize()
+    let ek = ast.exprs[eu].kind
+    let etext = ast.exprs[eu].text.clone()
+    let esuf = ast.exprs[eu].suffix.clone()
+    let ebool = ast.exprs[eu].bool_val
+    let eu32 = ast.exprs[eu].u32_val
+    let ea = ast.exprs[eu].a
+    let eb = ast.exprs[eu].b
+    let ec = ast.exprs[eu].c
+    let els = ast.exprs[eu].list_start
+    let ell = ast.exprs[eu].list_len
+    let est = ast.exprs[eu].start
+    let een = ast.exprs[eu].end
+    let mut ty = String.from("unknown")
+    match ek {
+        .Int => {
+            ty = if esuf.len() > 0usize { esuf } else if is_int_ty(expected) { String.from(expected) } else { String.from("i32") }
+        }
+        .Float => {
+            ty = if esuf.len() > 0usize { esuf } else if is_float_ty(expected) { String.from(expected) } else { String.from("f64") }
+        }
+        .Str => { ty = String.from("str") }
+        .RawStr => { ty = String.from("str") }
+        .Char => { ty = String.from("char") }
+        .Bool => { ty = String.from("bool") }
+        .Path => {
+            let ns = etext.as_str()
+            if ns == "self" { ty = ctx.cur_self_ty.clone() }
+            else if ns == "None" {
+                ty = if expected.starts_with("Option<") { String.from(expected) } else { String.from("Option<unknown>") }
+            } else {
+                match lookup_var(ctx, ns) {
+                    Some(vt) => { ty = vt }
+                    None => match is_const_name(prog, ns) {
+                        Some(ct) => { ty = ct }
+                        None => {
+                            if is_enum_name(prog, ns) || ns == "Fs" || ns == "Process" || ns == "Console" || ns == "Stdio" || ns == "Vec" || ns == "Map" || ns == "Set" || ns == "String" || ns == "Some" || ns == "Ok" || ns == "Err" || ns == "IoError" {
+                                ty = etext.clone()
+                            } else {
+                                match lookup_fn_sig(prog, ns, ctx.cur_mod.as_str()) {
+                                    Some(_) => { ty = String.from("fn") }
+                                    None => {
+                                        if prog.imports.len() == 0usize {
+                                            let mut msg = String.from("undefined name `")
+                                            msg.push_str(ns); msg.push_str("`")
+                                            ctx.diags.push(diag_new("E0302", msg.as_str(), est, een))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .EnumShort => {
+            let mut ai = els.to_usize()
+            let ae = ai + ell.to_usize()
+            while ai < ae { let _ = check_expr(prog, ast, mut ctx, ast.call_args[ai].value, "unknown"); ai += 1usize }
+            ty = if expected != "unknown" { String.from(expected) } else { String.from("unknown") }
+        }
+        .Unary => {
+            let it = check_expr(prog, ast, mut ctx, ea, expected)
+            ty = if eu32 == 1u32 { String.from("bool") } else { it }
+        }
+        .Binary => {
+            let lt = check_expr(prog, ast, mut ctx, ea, expected)
+            let rt = check_expr(prog, ast, mut ctx, eb, lt.as_str())
+            if eu32 <= 7u32 { ty = String.from("bool") }
+            else if eu32 == 11u32 || eu32 == 12u32 {
+                if !is_int_ty(lt.as_str()) && lt.as_str() != "unknown" {
+                    ctx.diags.push(diag_new("E0301", "shift left-hand side must be an integer", est, een))
+                }
+                if !is_int_ty(rt.as_str()) && rt.as_str() != "unknown" {
+                    ctx.diags.push(diag_new("E0301", "shift count must be an integer", est, een))
+                }
+                ty = if lt.as_str() != "unknown" { lt } else { rt }
+            }
+            else {
+                if !tys_compatible(lt.as_str(), rt.as_str()) && lt.as_str() != "unknown" && rt.as_str() != "unknown" {
+                    let mut msg = String.from("incompatible operand types `")
+                    msg.push_str(lt.as_str()); msg.push_str("` and `"); msg.push_str(rt.as_str()); msg.push_str("`")
+                    ctx.diags.push(diag_new("E0301", msg.as_str(), est, een))
+                }
+                ty = if lt.as_str() != "unknown" { lt } else { rt }
+            }
+        }
+        .Range => {
+            if ea != NO_NODE { let _ = check_expr(prog, ast, mut ctx, ea, "usize") }
+            if eb != NO_NODE { let _ = check_expr(prog, ast, mut ctx, eb, "usize") }
+            ty = String.from("Range")
+        }
+        .Call => {
+            let ce = ea.to_usize()
+            let ck = ast.exprs[ce].kind
+            let ct = ast.exprs[ce].text.clone()
+            let ca = ast.exprs[ce].a
+            let mut ai = els.to_usize()
+            let ae = ai + ell.to_usize()
+            let mut arg_tys: Vec<String> = Vec.new()
+            while ai < ae {
+                arg_tys.push(check_expr(prog, ast, mut ctx, ast.call_args[ai].value, "unknown"))
+                ai += 1usize
+            }
+            match ck {
+                .Path => {
+                    let fn_name = ct.as_str()
+                    if fn_name == "println" || fn_name == "print" || fn_name == "eprintln" { ty = String.from("()") }
+                    else if fn_name == "Some" {
+                        let inner = if arg_tys.len() > 0usize { arg_tys[0usize].clone() } else { String.from("unknown") }
+                        let mut o = String.from("Option<"); o.push_str(inner.as_str()); o.push_str(">"); ty = o
+                    } else if fn_name == "Ok" || fn_name == "Err" {
+                        ty = String.from(expected)
+                    } else {
+                        match lookup_fn_sig(prog, fn_name, ctx.cur_mod.as_str()) {
+                            Some((ret, arity)) => {
+                                if ell != arity {
+                                    let mut msg = String.from("function `")
+                                    msg.push_str(fn_name); msg.push_str("` expects different argument count")
+                                    ctx.diags.push(diag_new("E0309", msg.as_str(), est, een))
+                                }
+                                ty = ret
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                .Field => {
+                    let bu = ca.to_usize()
+                    match ast.exprs[bu].kind {
+                        .Path => {
+                            let ns = ast.exprs[bu].text.clone()
+                            let m = ct.as_str()
+                            match cap_call_ret(ns.as_str(), m) {
+                                Some(rt) => { ty = rt }
+                                None => match lookup_method_sig(prog, ns.as_str(), m) {
+                                    Some(rt) => { ty = rt }
+                                    None => { if is_enum_name(prog, ns.as_str()) { ty = ns } }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        .MethodCall => {
+            let base_ty = check_expr(prog, ast, mut ctx, ea, "unknown")
+            let mut ai = els.to_usize()
+            let ae = ai + ell.to_usize()
+            while ai < ae { let _ = check_expr(prog, ast, mut ctx, ast.call_args[ai].value, "unknown"); ai += 1usize }
+            let m = etext.as_str()
+            match cap_call_ret(base_ty.as_str(), m) {
+                Some(rt) => { ty = rt }
+                None => match builtin_method_ret(base_ty.as_str(), m) {
+                    Some(rt) => { ty = rt }
+                    None => match lookup_method_sig(prog, base_ty.as_str(), m) {
+                        Some(rt) => { ty = rt }
+                        None => { if is_enum_name(prog, base_ty.as_str()) { ty = base_ty } }
+                    }
+                }
+            }
+        }
+        .Field => {
+            let bt = check_expr(prog, ast, mut ctx, ea, "unknown")
+            let fnm = etext.as_str()
+            match lookup_struct_field(prog, bt.as_str(), fnm) {
+                Some(ft) => { ty = ft }
+                None => {
+                    if is_enum_name(prog, bt.as_str()) { ty = bt }
+                    else if bt.starts_with("(") && bt.ends_with(")") {
+                        let parts = split_top_comma(bt[1usize..bt.len() - 1usize])
+                        if fnm == "0" && parts.len() > 0usize { ty = parts[0usize].clone() }
+                        else if fnm == "1" && parts.len() > 1usize { ty = parts[1usize].clone() }
+                        else if fnm == "2" && parts.len() > 2usize { ty = parts[2usize].clone() }
+                    }
+                }
+            }
+        }
+        .Index => {
+            let bt = check_expr(prog, ast, mut ctx, ea, "unknown")
+            let it = check_expr(prog, ast, mut ctx, eb, "usize")
+            if it.as_str() == "Range" { ty = bt }
+            else if bt.starts_with("Vec<") { ty = unwrap_generic_arg(bt.as_str(), "Vec<") }
+            else if bt.starts_with("[") {
+                let inner = bt[1usize..bt.len() - 1usize]
+                let bs = inner.as_bytes()
+                let mut semi = bs.len()
+                let mut k = 0usize
+                while k < bs.len() { if bs[k] == 59u8 { semi = k; break }; k += 1usize }
+                ty = String.from(inner[0usize..semi])
+            } else if bt.as_str() == "str" || bt.as_str() == "String" { ty = String.from("str") }
+        }
+        .Try => {
+            let it = check_expr(prog, ast, mut ctx, ea, "unknown")
+            if it.starts_with("Result<") {
+                let kv = split_top_comma(unwrap_generic_arg(it.as_str(), "Result<").as_str())
+                if kv.len() == 2usize { ty = kv[0usize].clone() }
+            } else if it.starts_with("Option<") {
+                ty = unwrap_generic_arg(it.as_str(), "Option<")
+            }
+        }
+        .Block => { ty = check_block(prog, ast, mut ctx, ea, expected) }
+        .If => {
+            push_scope(mut ctx)
+            if ebool {
+                let st = check_expr(prog, ast, mut ctx, ea, "unknown")
+                bind_pat(prog, ast, mut ctx, eu32, st.as_str(), false)
+            } else {
+                let ct = check_expr(prog, ast, mut ctx, ea, "bool")
+                if ct.as_str() != "bool" && ct.as_str() != "unknown" {
+                    ctx.diags.push(diag_new("E0301", "`if` condition must be `bool`", est, een))
+                }
+            }
+            let tt = check_expr(prog, ast, mut ctx, eb, expected)
+            pop_scope(mut ctx)
+            if ec != NO_NODE {
+                let et = check_expr(prog, ast, mut ctx, ec, expected)
+                ty = if tt.as_str() != "never" { tt } else { et }
+            } else { ty = String.from("()") }
+        }
+        .Match => {
+            let st = check_expr(prog, ast, mut ctx, ea, "unknown")
+            let mut ai = els.to_usize()
+            let ae = ai + ell.to_usize()
+            let mut arm_ty = String.from(expected)
+            while ai < ae {
+                let ap = ast.match_arms[ai].pat
+                let ag = ast.match_arms[ai].guard
+                let ab = ast.match_arms[ai].body
+                push_scope(mut ctx)
+                bind_pat(prog, ast, mut ctx, ap, st.as_str(), false)
+                if ag != NO_NODE { let _ = check_expr(prog, ast, mut ctx, ag, "bool") }
+                let bt = check_expr(prog, ast, mut ctx, ab, arm_ty.as_str())
+                if arm_ty.as_str() == "unknown" && bt.as_str() != "never" { arm_ty = bt }
+                pop_scope(mut ctx)
+                ai += 1usize
+            }
+            ty = arm_ty
+        }
+        .Loop => { let _ = check_block(prog, ast, mut ctx, ea, "()"); ty = String.from("never") }
+        .While => {
+            push_scope(mut ctx)
+            if ebool {
+                let st = check_expr(prog, ast, mut ctx, ea, "unknown")
+                bind_pat(prog, ast, mut ctx, eu32, st.as_str(), false)
+            } else {
+                let ct = check_expr(prog, ast, mut ctx, ea, "bool")
+                if ct.as_str() != "bool" && ct.as_str() != "unknown" {
+                    ctx.diags.push(diag_new("E0301", "`while` condition must be `bool`", est, een))
+                }
+            }
+            let _ = check_block(prog, ast, mut ctx, eb, "()")
+            pop_scope(mut ctx)
+            ty = String.from("()")
+        }
+        .For => {
+            push_scope(mut ctx)
+            let _ = check_expr(prog, ast, mut ctx, ea, "unknown")
+            bind_pat(prog, ast, mut ctx, eu32, "unknown", false)
+            let _ = check_block(prog, ast, mut ctx, eb, "()")
+            pop_scope(mut ctx)
+            ty = String.from("()")
+        }
+        .Return => {
+            let crt = ctx.cur_ret_ty.clone()
+            if ea != NO_NODE {
+                let rt = check_expr(prog, ast, mut ctx, ea, crt.as_str())
+                if !tys_compatible(crt.as_str(), rt.as_str()) {
+                    let mut msg = String.from("return type mismatch: expected `")
+                    msg.push_str(crt.as_str()); msg.push_str("`, found `"); msg.push_str(rt.as_str()); msg.push_str("`")
+                    ctx.diags.push(diag_new("E0301", msg.as_str(), est, een))
+                }
+            } else if crt.as_str() != "()" && crt.as_str() != "unknown" {
+                ctx.diags.push(diag_new("E0311", "missing return value", est, een))
+            }
+            ty = String.from("never")
+        }
+        .Break => { if ea != NO_NODE { let _ = check_expr(prog, ast, mut ctx, ea, "unknown") }; ty = String.from("never") }
+        .Continue => { ty = String.from("never") }
+        .Assert => {
+            let ct = check_expr(prog, ast, mut ctx, ea, "bool")
+            if ct.as_str() != "bool" && ct.as_str() != "unknown" {
+                ctx.diags.push(diag_new("E0301", "`assert` condition must be `bool`", est, een))
+            }
+            if eb != NO_NODE { let _ = check_expr(prog, ast, mut ctx, eb, "str") }
+            ty = String.from("()")
+        }
+        .Tuple => {
+            if ell == 0u32 { ty = String.from("()") }
+            else {
+                let mut out = String.from("(")
+                let mut i = 0u32
+                while i < ell {
+                    if i > 0u32 { out.push_str(",") }
+                    let child = ast.expr_ids[(els + i).to_usize()]
+                    out.push_str(check_expr(prog, ast, mut ctx, child, "unknown").as_str())
+                    i += 1u32
+                }
+                out.push_str(")")
+                ty = out
+            }
+        }
+        .Array => {
+            if ebool {
+                let et = check_expr(prog, ast, mut ctx, ea, "unknown")
+                let _ = check_expr(prog, ast, mut ctx, eb, "usize")
+                let mut out = String.from("["); out.push_str(et.as_str()); out.push_str("]"); ty = out
+            } else {
+                let mut elem_ty = String.from("unknown")
+                let mut i = 0u32
+                while i < ell {
+                    let child = ast.expr_ids[(els + i).to_usize()]
+                    let ct = check_expr(prog, ast, mut ctx, child, elem_ty.as_str())
+                    if elem_ty.as_str() == "unknown" { elem_ty = ct }
+                    i += 1u32
+                }
+                let mut out = String.from("["); out.push_str(elem_ty.as_str()); out.push_str("]"); ty = out
+            }
+        }
+        .StructLit => {
+            let mut fi = els.to_usize()
+            let fe = fi + ell.to_usize()
+            while fi < fe {
+                let fnm = ast.field_inits[fi].name.clone()
+                let fval = ast.field_inits[fi].value
+                let want = match lookup_struct_field(prog, etext.as_str(), fnm.as_str()) {
+                    Some(ft) => ft,
+                    None => String.from("unknown"),
+                }
+                let _ = check_expr(prog, ast, mut ctx, fval, want.as_str())
+                fi += 1usize
+            }
+            ty = etext
+        }
+        .Closure => { let _ = check_expr(prog, ast, mut ctx, ea, "unknown"); ty = String.from("fn") }
+        .TypeApply => { ty = check_expr(prog, ast, mut ctx, ea, expected) }
+        .Error => { ty = String.from("unknown") }
+    }
+    if eu < ctx.expr_tys.len() { ctx.expr_tys[eu] = ty.clone() }
+    ty
+}
+
+fn check_fn(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, iu: usize, self_ty: str) {
+    let body = ast.items[iu].body
+    if body == NO_NODE { return }
+    push_scope(mut ctx)
+    ctx.cur_self_ty = String.from(self_ty)
+    let ret = ty_to_str(ast, ast.items[iu].ret_ty)
+    ctx.cur_ret_ty = ret.clone()
+    let mut pi = ast.items[iu].params_start.to_usize()
+    let pe = pi + ast.items[iu].params_len.to_usize()
+    while pi < pe {
+        let pty = if ast.params[pi].is_self && ast.params[pi].ty == NO_NODE {
+            String.from(self_ty)
+        } else { ty_to_str(ast, ast.params[pi].ty) }
+        let is_mut = match ast.params[pi].mode { .Mut => true, _ => false }
+        let pnm = ast.params[pi].name.clone()
+        bind_var(mut ctx, pnm.as_str(), pty.as_str(), is_mut)
+        pi += 1usize
+    }
+    let body_ty = check_block(prog, ast, mut ctx, body, ret.as_str())
+    if ret.as_str() != "()" && !tys_compatible(ret.as_str(), body_ty.as_str()) {
+        let mut msg = String.from("function `")
+        msg.push_str(ast.items[iu].name.as_str())
+        msg.push_str("` return mismatch: expected `")
+        msg.push_str(ret.as_str()); msg.push_str("`, found `"); msg.push_str(body_ty.as_str()); msg.push_str("`")
+        ctx.diags.push(diag_new("E0301", msg.as_str(), ast.items[iu].start, ast.items[iu].end))
+    }
+    pop_scope(mut ctx)
+}
+
+pub fn check_program(prog: ResolvedProgram) -> CheckResult {
+    let mut ctx = CheckCtx {
+        vars: Vec.new(), scope_depth: 0u32,
+        cur_ret_ty: String.from("()"), cur_self_ty: String.new(), cur_mod: String.new(),
+        diags: Vec.new(), expr_tys: Vec.new(),
+    }
+    let mut offsets: Vec<u32> = Vec.new()
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        ctx.cur_mod = prog.mods[mi].name.clone()
+        offsets.push(ctx.expr_tys.len().to_u32())
+        let mut ei = 0usize
+        while ei < prog.mods[mi].ast.exprs.len() {
+            ctx.expr_tys.push(String.from("unknown"))
+            ei += 1usize
+        }
+        let mut ti = 0usize
+        while ti < prog.mods[mi].ast.top_items.len() {
+            let iu = prog.mods[mi].ast.top_items[ti].to_usize()
+            match prog.mods[mi].ast.items[iu].kind {
+                .Fn => { check_fn(prog, prog.mods[mi].ast, mut ctx, iu, "") }
+                .Test => {
+                    push_scope(mut ctx)
+                    ctx.cur_ret_ty = String.from("()")
+                    let _ = check_block(prog, prog.mods[mi].ast, mut ctx, prog.mods[mi].ast.items[iu].body, "()")
+                    pop_scope(mut ctx)
+                }
+                .Impl => {
+                    let owner = prog.mods[mi].ast.items[iu].name.clone()
+                    let mut ii = prog.mods[mi].ast.items[iu].items_start.to_usize()
+                    let ie = ii + prog.mods[mi].ast.items[iu].items_len.to_usize()
+                    while ii < ie {
+                        let mu = prog.mods[mi].ast.item_ids[ii].to_usize()
+                        match prog.mods[mi].ast.items[mu].kind {
+                            .Fn => { check_fn(prog, prog.mods[mi].ast, mut ctx, mu, owner.as_str()) }
+                            _ => {}
+                        }
+                        ii += 1usize
+                    }
+                }
+                _ => {}
+            }
+            ti += 1usize
+        }
+        mi += 1usize
+    }
+    CheckResult { diags: ctx.diags, expr_types: ctx.expr_tys, mod_type_offsets: offsets }
+}
