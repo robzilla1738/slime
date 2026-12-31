@@ -86,6 +86,18 @@ fn backend_key(ir: &str, opts: &CodegenOptions) -> io::Result<blake3::Hash> {
         .args(["-###", "/dev/null", "-o", "check.wasm"])
         .output()?;
     let raw = std::str::from_utf8(&plan.stderr).map_err(io::Error::other)?;
+    let selected = planned_linker(raw)?;
+    if !plan.status.success() || !Path::new(&selected).is_absolute() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    raw.hash(&mut key);
+    key.tool(&selected)?;
+    format!("{opts:?}").hash(&mut key);
+    ir.hash(&mut key);
+    Ok(key.0.finalize())
+}
+
+fn planned_linker(raw: &str) -> io::Result<String> {
     let mut commands = raw.lines().filter(|l| l.starts_with(' '));
     let selected = commands
         .next()
@@ -93,18 +105,10 @@ fn backend_key(ir: &str, opts: &CodegenOptions) -> io::Result<blake3::Hash> {
         .and_then(|line| line.split_once(r#"" "-m" "wasm32" "#))
         .map(|(path, _)| path)
         .ok_or(io::ErrorKind::Unsupported)?;
-    if !plan.status.success()
-        || commands.next().is_some()
-        || !Path::new(selected).is_absolute()
-        || selected.contains(['"', '\\'])
-    {
+    if commands.next().is_some() || selected.contains(['"', '\\']) {
         return Err(io::ErrorKind::Unsupported.into());
     }
-    raw.hash(&mut key);
-    key.tool(selected)?;
-    format!("{opts:?}").hash(&mut key);
-    ir.hash(&mut key);
-    Ok(key.0.finalize())
+    Ok(selected.to_owned())
 }
 
 fn save(
@@ -205,4 +209,29 @@ fn restore(
     }
     result?;
     Ok(Some(symbols))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::planned_linker;
+
+    #[test]
+    fn clang_plan_preserves_windows_linker_path() {
+        let plan =
+            r#" "C:\\Program Files\\LLVM\\bin\\wasm-ld.exe" "-m" "wasm32" "-o" "check.wasm""#;
+        assert_eq!(
+            planned_linker(plan).unwrap(),
+            r"C:\Program Files\LLVM\bin\wasm-ld.exe"
+        );
+    }
+
+    #[test]
+    fn clang_plan_requires_one_unambiguous_wasm_link() {
+        let plan = r#" "/llvm/bin/wasm-ld-23" "-m" "wasm32" "-o" "check.wasm""#;
+        assert_eq!(planned_linker(plan).unwrap(), "/llvm/bin/wasm-ld-23");
+        assert!(planned_linker(&format!("{plan}\n{plan}")).is_err());
+        assert!(planned_linker(&plan.replace("wasm32", "wasm64")).is_err());
+        assert!(planned_linker(&plan.replace("/llvm", r"/a\b")).is_err());
+        assert!(planned_linker(&plan.replace("/llvm", "/a\"b")).is_err());
+    }
 }
