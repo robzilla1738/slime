@@ -436,9 +436,7 @@ fn gpu_oracle_mode_preserved_under_jit_and_reuse_flags() {
     let file = dir.join("oracle.slime");
     let p = file.to_str().expect("utf8");
 
-    fs::write(
-        &file,
-        r#"
+    let source = r#"
 @gpu(compute)
 @workgroup_size(1)
 fn bad_kernel(
@@ -451,9 +449,21 @@ fn bad_kernel(
 test "cpu_ok" {
     assert 2 + 2 == 4, "math"
 }
-"#,
-    )
-    .expect("write oracle src");
+"#;
+    // A constant output index races across invocations. The checker must
+    // reject it before execution, even with the oracle and cache enabled.
+    fs::write(&file, source).expect("write racing kernel");
+    let out = slime_cmd(&cache, &["test", p, "--gpu-oracle", "--reuse", "--no-record", "--json"]);
+    assert!(!out.status.success());
+    let JsonValue::Array(diags) = parse_report(&out) else {
+        panic!("expected compile diagnostics");
+    };
+    assert!(diags.iter().any(|d| matches!(d.get("code"), Some(JsonValue::String(code)) if code == "E_GPU_DATA_RACE")));
+
+    // Keep the same invalid address at lane zero, but give each invocation
+    // its own slot so the oracle must actually execute the bad write.
+    fs::write(&file, source.replace("out[99999u32]", "out[gid.x + 99999u32]"))
+        .expect("write disjoint kernel");
 
     for extra in [
         &["test", p, "--backend", "vm", "--gpu-oracle", "--reuse", "--no-record", "--json"][..],
@@ -468,7 +478,11 @@ test "cpu_ok" {
         );
         let has_oracle = get_tests(&j)
             .iter()
-            .any(|t| test_name(t).starts_with("gpu_oracle::") && !test_passed(t));
+            .any(|t| {
+                test_name(t) == "gpu_oracle::bad_kernel"
+                    && !test_passed(t)
+                    && matches!(t.get("error"), Some(JsonValue::String(msg)) if msg.contains("bounds error") && msg.contains("99999"))
+            });
         assert!(
             has_oracle,
             "expected failing gpu_oracle entry under {extra:?}: {j:?}"

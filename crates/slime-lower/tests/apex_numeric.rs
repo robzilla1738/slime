@@ -38,13 +38,18 @@ fn shader_log2_and_broadcast() {
         "\n@gpu(fragment) pub fn lift2(@location(0) v: vec4) -> @location(0) vec4 { 2.0 - log2(v) }"
     );
     let module = compile_to_gpu("apex", src).expect("lower typed shader");
-    let shader = compile_gpu_module(
-        &module,
-        &BackendLimits::default(),
-        &CompileOptions::default(),
-    )
-    .expect("validate all shader backends");
-    assert_eq!(shader.shaders.wgsl.matches("log2(").count(), 2);
+    let compile = |options| {
+        compile_gpu_module(&module, &BackendLimits::default(), &options)
+            .expect("validate all shader backends")
+            .shaders
+            .wgsl
+    };
+    // Exact log2 uses the portable helper once per scalar or vector lane.
+    let exact = compile(CompileOptions::default());
+    assert_eq!(exact.matches("slime_exact_log2_(").count(), 6); // definition + 1 + 4 calls
+    assert!(!exact.contains("log2("));
+    let native = compile(CompileOptions::default().with_within_ulps(4));
+    assert_eq!(native.matches("log2(").count(), 2);
     for expr in [
         "vec2u(1u32) + 2i32",
         "1.0f64 + vec3(1.0)",
