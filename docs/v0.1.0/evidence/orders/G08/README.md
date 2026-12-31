@@ -1,6 +1,6 @@
 # G08 evidence — Choose the cheapest correct execution plan
 
-**Status:** submitted for independent review on `v0.1.0/work/G08-choose-the-cheapest-correct-execution-pl` (base `v0.1.0/integration` at `706a95cc`). [Brief](../../../work/G08.md) · [Scorecard](../../../SCORECARD.md) · [E08 evidence](../E08/README.md)
+**Status:** submitted for independent review on `v0.1.0/work/G08-choose-the-cheapest-correct-execution-pl` (base `v0.1.0/integration` `70719960`, updated with `6e054402` after review return fixes). [Brief](../../../work/G08.md) · [Scorecard](../../../SCORECARD.md) · [E08 evidence](../E08/README.md)
 
 ## Summary
 
@@ -108,4 +108,10 @@ Latest committed run (Run 3):
 - **Metal stdio RPC sync overhead.** `slime_gpu_metal` runs over stdio pipes, so `sync_ns` (`~200–680 µs`) dominates small/medium resident calls even when Metal hardware timestamps are `8–40 µs`; memory-bound 8M calls favor `AllCores` (`0.46–0.53 ms`) over resident Metal RPC (`0.93–1.02 ms`). Direct in-process Metal/Vulkan/D3D12 submission belongs outside G08's claimed files (`runtime/` is reserved by P09).
 - **LLVM `eval_heavy_chain` SIMD quirk.** In `g08_hardware_matrix.rs`, indexing `terms[(j + 1) % 3]` inside `simd_map_loop` auto-vectorized slower than `scalar_step` on `heavy_chain40` (`133.5 ms` vs `28.1 ms` at 8M). Kept un-altered so the benchmark does not mask unfavorable compiler behavior; resident Metal wins both by >28× at 8M.
 - **Energy meter hardware.** Calibrated energy domain matching and resolution tie-breaking are implemented and unit-tested; no physical calibrated joule counter was attached during the M5 Max matrix run.
-- **Scope note.** `runtime/slime-rt-web` and `bench/v008/compute` were left untouched to respect active/review ledger reservations (P09, G09); browser adaptive dispatch and cross-engine graph lowering remain unchanged.
+- **Scope note.** `runtime/slime-rt-web` and `bench/v008/compute` were left untouched to respect active/review ledger reservations (P09, G09); browser adaptive dispatch and cross-engine graph lowering remain unchanged. `CpuWorkerPool::parallel_for_chunks` uses `std::thread::scope` for zero-`unsafe` borrowed slices; `CpuWorkerPool::execute_all` reuses persistent worker threads.
+- **Review return fixes applied (PR #495):**
+  1. `Mode::Offline` now evaluates `entry.initial.energy_nj` inside `energy_comparable` instead of mutated `entry.history.cost.energy_nj`.
+  2. `Entry::record` now tracks `drift_dir` (`+1`/`-1`) so alternating spikes/dips restart `drift_streak` at `1` instead of triggering a false reset.
+  3. `Calibration::parse_line` strictly rejects unknown keys (`InvalidToken`).
+  4. `Route::parse_label` requires canonical ASCII digits without leading `+` or redundant leading zeros (`gpu:+0`, `gpu:00` return `None`).
+  5. Also fixed non-blocking notes: `ensure_pipeline` keys on `(entry_name, workgroup_size, fnv1a_64(shader_src))`, `ensure_input`/`ensure_output` propagate `release_buffer` errors and release newly created handles if `write_buffer` fails, and `energy_comparable` takes the max `resolution_nj` across comparable meters.

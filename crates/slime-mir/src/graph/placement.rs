@@ -37,10 +37,15 @@ impl Route {
             "scalar" => Some(Self::Scalar),
             "simd" => Some(Self::Simd),
             "all_cores" => Some(Self::AllCores),
-            _ => label
-                .strip_prefix("gpu:")
-                .and_then(|s| s.parse::<u32>().ok())
-                .map(Self::Gpu),
+            _ => label.strip_prefix("gpu:").and_then(|s| {
+                if s.is_empty()
+                    || !s.bytes().all(|b| b.is_ascii_digit())
+                    || (s.len() > 1 && s.starts_with('0'))
+                {
+                    return None;
+                }
+                s.parse::<u32>().ok().map(Self::Gpu)
+            }),
         }
     }
 

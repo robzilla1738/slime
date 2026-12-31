@@ -630,6 +630,46 @@ fn replay_tokens_calibration_cache_noise_resistance_drift_and_hysteresis() {
     assert_eq!(cpu_cal_after_drift.samples, 1);
     assert!(cpu_cal_after_drift.cost.compute_ns >= 4_000_000);
 
+    // Unknown keys in Calibration::parse_line must be rejected strictly.
+    let sample_line = p2.history().next().expect("cal").format_line();
+    assert!(matches!(
+        Calibration::parse_line(&format!("{sample_line};extra=42")),
+        Err(PlacementError::InvalidToken(_))
+    ));
+    // Non-canonical GPU route labels must be rejected.
+    assert_eq!(Route::parse_label("gpu:0"), Some(Route::Gpu(0)));
+    assert_eq!(Route::parse_label("gpu:12"), Some(Route::Gpu(12)));
+    assert_eq!(Route::parse_label("gpu:+0"), None);
+    assert_eq!(Route::parse_label("gpu:00"), None);
+    assert_eq!(Route::parse_label("gpu:01"), None);
+    assert_eq!(Route::parse_label("gpu:-1"), None);
+
+    // Alternating spike (+4x then -5x) must NOT confirm directional drift.
+    let _ = p2
+        .run(burst, Mode::Force(CPU), |_, _| {
+            Ok::<_, ()>((
+                (),
+                Cost {
+                    compute_ns: 20_000_000,
+                    ..Cost::default()
+                },
+            ))
+        })
+        .expect("upward spike");
+    let _ = p2
+        .run(burst, Mode::Force(CPU), |_, _| {
+            Ok::<_, ()>((
+                (),
+                Cost {
+                    compute_ns: 1_000_000,
+                    ..Cost::default()
+                },
+            ))
+        })
+        .expect("opposite dip");
+    let cpu_after_osc = p2.history().find(|c| c.route == CPU).expect("cpu cal");
+    assert_eq!(cpu_after_osc.resets, 1);
+
     // CalibrationCache serialization, stale-key refusal, and selective invalidation.
     let mut cache = CalibrationCache::new();
     p2.save_into_cache(&mut cache);
@@ -746,6 +786,51 @@ fn calibrated_energy_breaks_time_ties_and_rejects_mismatched_domains() {
     )
     .expect("mismatch meta");
     assert_eq!(p.choose(burst, Mode::Auto).expect("fallback order").route, CPU);
+
+    // Mode::Offline must read initial energy_nj, never mutated history energy_nj.
+    let mut p_off = Placement::new(
+        &g,
+        &mir,
+        KEY,
+        vec![
+            Candidate {
+                route: CPU,
+                device: DeviceCapabilities::scalar(),
+                estimate: Cost {
+                    compute_ns: 1_000,
+                    energy_nj: Some(900),
+                    ..Cost::default()
+                },
+            },
+            Candidate {
+                route: SIMD,
+                device: simd_device("simd"),
+                estimate: Cost {
+                    compute_ns: 1_000,
+                    energy_nj: Some(100),
+                    ..Cost::default()
+                },
+            },
+        ],
+    )
+    .expect("p_off");
+    assert_eq!(p_off.choose(burst, Mode::Offline).expect("offline simd").route, SIMD);
+    let _ = p_off
+        .run(burst, Mode::Force(SIMD), |_, _| {
+            Ok::<_, ()>((
+                (),
+                Cost {
+                    compute_ns: 1_000,
+                    energy_nj: None,
+                    ..Cost::default()
+                },
+            ))
+        })
+        .expect("force simd without energy");
+    assert_eq!(
+        p_off.choose(burst, Mode::Offline).expect("offline still reads initial").route,
+        SIMD
+    );
 }
 
 #[test]
@@ -892,6 +977,12 @@ kernel void vec_axpy(
         let exp = (i as f32 * 0.5) * 2.0 + (i as f32 + 3.0);
         assert_eq!(got.to_bits(), exp.to_bits(), "v2 lane {i}");
     }
+
+    // Changed shader source under the same entry_name must recompile instead of reusing stale PSO.
+    let (_, recompile_ns) = gpu
+        .ensure_pipeline("vec_axpy", [32, 1, 1], msl)
+        .expect("recompile on workgroup change");
+    assert!(recompile_ns > 0);
 
     // Invalid MSL fails explicitly with zero CPU fallback.
     let err = gpu

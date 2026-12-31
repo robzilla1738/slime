@@ -323,6 +323,28 @@ impl Calibration {
             let (k, v) = part
                 .split_once('=')
                 .ok_or_else(|| PlacementError::InvalidToken(format!("bad calibration `{part}`")))?;
+            if !matches!(
+                k,
+                "s" | "c"
+                    | "k"
+                    | "m"
+                    | "n"
+                    | "r"
+                    | "su"
+                    | "co"
+                    | "pk"
+                    | "up"
+                    | "cp"
+                    | "dn"
+                    | "sy"
+                    | "en"
+                    | "sm"
+                    | "rs"
+            ) {
+                return Err(PlacementError::InvalidToken(format!(
+                    "unknown calibration field `{k}`"
+                )));
+            }
             if map.insert(k, v).is_some() {
                 return Err(PlacementError::InvalidToken(format!("duplicate key `{k}`")));
             }
@@ -463,6 +485,7 @@ struct Entry {
     live: Live,
     energy_meta: Option<EnergyMeta>,
     drift_streak: u8,
+    drift_dir: i8,
 }
 
 impl Entry {
@@ -486,26 +509,40 @@ impl Entry {
             self.history.cost = sample;
             self.history.samples = 1;
             self.drift_streak = 0;
+            self.drift_dir = 0;
             return;
         }
         let prior = old.steady_ns();
         let next = sample.steady_ns();
         let immediate_zero_jump = prior == 0 && next > 0;
-        let shifted = prior > next.saturating_mul(2) || next > prior.saturating_mul(2);
+        let dir = if next > prior.saturating_mul(2) {
+            1
+        } else if prior > next.saturating_mul(2) {
+            -1
+        } else {
+            0
+        };
         if immediate_zero_jump {
             self.history.resets = self.history.resets.saturating_add(1);
             self.history.cost = sample;
             self.history.samples = 1;
             self.drift_streak = 0;
+            self.drift_dir = 0;
             return;
         }
-        if shifted {
-            self.drift_streak = self.drift_streak.saturating_add(1);
+        if dir != 0 {
+            if self.drift_dir == dir {
+                self.drift_streak = self.drift_streak.saturating_add(1);
+            } else {
+                self.drift_dir = dir;
+                self.drift_streak = 1;
+            }
             if self.drift_streak >= DRIFT_CONFIRM_STREAK {
                 self.history.resets = self.history.resets.saturating_add(1);
                 self.history.cost = sample;
                 self.history.samples = 1;
                 self.drift_streak = 0;
+                self.drift_dir = 0;
                 return;
             }
             // Hold the existing estimate on a single outlier spike so shared-host
@@ -513,6 +550,7 @@ impl Entry {
             return;
         }
         self.drift_streak = 0;
+        self.drift_dir = 0;
         // An integer EWMA makes selection stable across hosts. One quarter
         // of each fresh measurement enters the next prediction.
         let blend = |a: u64, b: u64| ((3 * u128::from(a) + u128::from(b) + 2) / 4) as u64;
@@ -567,6 +605,7 @@ impl Placement {
                 live: Live::default(),
                 energy_meta: None,
                 drift_streak: 0,
+                drift_dir: 0,
             };
             if entries.insert(route, entry).is_some() {
                 return Err(PlacementError::Duplicate(route));
@@ -642,6 +681,7 @@ impl Placement {
         let entry = self.entry(history.route)?;
         entry.history = history;
         entry.drift_streak = 0;
+        entry.drift_dir = 0;
         Ok(())
     }
 
@@ -667,14 +707,20 @@ impl Placement {
         entry.plan(route)
     }
 
-    fn energy_comparable(&self, legal_routes: &[Route]) -> Option<u128> {
+    fn energy_comparable(&self, legal_routes: &[Route], offline: bool) -> Option<u128> {
         if legal_routes.is_empty() {
             return None;
         }
         let mut common_meta: Option<&EnergyMeta> = None;
+        let mut max_res = 0u128;
         for &r in legal_routes {
             let entry = self.entries.get(&r)?;
-            entry.history.cost.energy_nj?;
+            let cost = if offline {
+                entry.initial
+            } else {
+                entry.history.cost
+            };
+            cost.energy_nj?;
             if let Some(meta) = entry.energy_meta.as_ref() {
                 if let Some(first) = common_meta {
                     if first.calibration_id != meta.calibration_id || first.domain != meta.domain {
@@ -683,6 +729,7 @@ impl Placement {
                 } else {
                     common_meta = Some(meta);
                 }
+                max_res = max_res.max(u128::from(meta.resolution_nj));
             }
         }
         if common_meta.is_some()
@@ -694,7 +741,7 @@ impl Placement {
         {
             return None;
         }
-        Some(common_meta.map_or(0, |m| u128::from(m.resolution_nj)))
+        Some(max_res)
     }
 
     pub fn choose(&self, burst: Burst, mode: Mode) -> Result<Decision, PlacementError> {
@@ -742,7 +789,7 @@ impl Placement {
                             .collect(),
                     ));
                 }
-                let energy_res = self.energy_comparable(&legal_routes);
+                let energy_res = self.energy_comparable(&legal_routes, mode == Mode::Offline);
                 let legal = alternatives
                     .iter()
                     .filter_map(|(&route, result)| result.as_ref().ok().map(|p| (route, p)));
@@ -1023,6 +1070,15 @@ impl Drop for CpuWorkerPool {
     }
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 /// Real resident GPU session backed by `slime_gpu::NativeGpuDriver` (Metal/Vulkan/D3D12).
 /// Pipelines are compiled once and input buffers remain resident on the device across calls
 /// until their caller-supplied version changes or the device epoch advances.
@@ -1030,7 +1086,7 @@ pub struct ResidentGpuBackend {
     session: slime_gpu::GpuExecutionSession<slime_gpu::NativeGpuDriver>,
     setup_ns: u64,
     epoch: slime_gpu::DeviceEpoch,
-    pipelines: BTreeMap<String, (u32, u64)>,
+    pipelines: BTreeMap<String, (u32, u64, [u32; 3], u64)>,
     resident_inputs: BTreeMap<u32, (u64, u64, slime_gpu::DeviceBufferHandle)>,
     outputs: BTreeMap<u32, (u64, slime_gpu::DeviceBufferHandle)>,
     last_upload_bytes: u64,
@@ -1125,6 +1181,7 @@ impl ResidentGpuBackend {
     }
 
     /// Compile an MSL/shader compute pipeline once; returns `(pipeline_id, compile_ns)`.
+    /// Recompiles if `workgroup_size` or `shader_src` changes for the same `entry_name`.
     pub fn ensure_pipeline(
         &mut self,
         entry_name: &str,
@@ -1132,13 +1189,17 @@ impl ResidentGpuBackend {
         shader_src: &[u8],
     ) -> Result<(u32, u64), slime_gpu::GpuError> {
         self.sync_epoch();
-        if let Some(&(pid, _)) = self.pipelines.get(entry_name) {
-            return Ok((pid, 0));
+        let src_hash = fnv1a_64(shader_src);
+        if let Some(&(pid, _, wg, h)) = self.pipelines.get(entry_name) {
+            if wg == workgroup_size && h == src_hash {
+                return Ok((pid, 0));
+            }
         }
         let t0 = Instant::now();
         let pid = self.session.compile_pipeline(entry_name, workgroup_size, shader_src)?;
         let compile_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        self.pipelines.insert(entry_name.to_string(), (pid, compile_ns));
+        self.pipelines
+            .insert(entry_name.to_string(), (pid, compile_ns, workgroup_size, src_hash));
         Ok((pid, compile_ns))
     }
 
@@ -1158,24 +1219,30 @@ impl ResidentGpuBackend {
             }
         }
         let t0 = Instant::now();
-        let handle = match self.resident_inputs.get(&slot) {
-            Some(&(_, b, h)) if b == bytes => h,
+        let (handle, created_new) = match self.resident_inputs.get(&slot) {
+            Some(&(_, b, h)) if b == bytes => (h, false),
             _ => {
                 if let Some((_, _, old)) = self.resident_inputs.remove(&slot) {
-                    let _ = self.session.release_buffer(old);
+                    self.session.release_buffer(old)?;
                 }
-                self.session.create_buffer(slime_gpu::BufferDesc {
+                let h = self.session.create_buffer(slime_gpu::BufferDesc {
                     label: format!("g08_in_{slot}"),
                     byte_size: bytes.max(4),
                     usage: slime_gpu::BufferUsage::STORAGE
                         .union(slime_gpu::BufferUsage::HOST_WRITE)
                         .union(slime_gpu::BufferUsage::COPY_DST),
                     memory: slime_gpu::MemoryKind::DeviceLocal,
-                })?
+                })?;
+                (h, true)
             }
         };
         if !data.is_empty() {
-            self.session.write_buffer(handle, 0, data)?;
+            if let Err(err) = self.session.write_buffer(handle, 0, data) {
+                if created_new {
+                    let _ = self.session.release_buffer(handle);
+                }
+                return Err(err);
+            }
         }
         let upload_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.resident_inputs.insert(slot, (version, bytes, handle));
@@ -1196,7 +1263,7 @@ impl ResidentGpuBackend {
             }
         }
         if let Some((_, old)) = self.outputs.remove(&slot) {
-            let _ = self.session.release_buffer(old);
+            self.session.release_buffer(old)?;
         }
         let h = self.session.create_buffer(slime_gpu::BufferDesc {
             label: format!("g08_out_{slot}"),
