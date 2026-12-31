@@ -5,9 +5,10 @@
  *   2. Verifies contributed file paths exist and entry JS passes `node --check`.
  *   3. Compiles EVERY regex in `slime.tmLanguage.json` (`match`, `begin`, `end`, `while`,
  *      plus `language-configuration.json` patterns) with `new RegExp(...)`.
- *   4. Extracts the exact 34 reserved keywords from `docs/spec/01-grammar-and-types.md`
- *      and verifies 100% coverage (and zero banned keywords like `null`/`unsafe`/`as`)
- *      in `slime.tmLanguage.json`.
+ *   4. Extracts the exact reserved keywords from `docs/spec/01-grammar-and-types.md`
+ *      and `crates/slime-syntax/src/token.rs`, verifies they match, and verifies
+ *      100% coverage (and zero banned keywords like `null`/`unsafe`/`as`) in
+ *      `slime.tmLanguage.json`.
  *   5. Spot-checks regex matches for attributes (`@!`, `@gpu`), raw strings (`r#"..."#`),
  *      numeric suffixes (`10u32`, `1.5f32`), `.Variant` shorthand, and nested block comments.
  */
@@ -22,6 +23,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
 const EXT_DIR = join(ROOT, "editors/vscode-slime");
 const SPEC_01 = join(ROOT, "docs/spec/01-grammar-and-types.md");
+const TOKEN_RS = join(ROOT, "crates/slime-syntax/src/token.rs");
 
 function readJson(path) {
   return JSON.parse(readFileSync(path, "utf8"));
@@ -44,10 +46,19 @@ function collectRegexes(node, path, out) {
 
 function extractSpecKeywords() {
   const md = readFileSync(SPEC_01, "utf8");
-  const m = md.match(/reserved keywords\*\*:\s*```text\s*([\s\S]*?)```/i);
-  assert.ok(m, "could not find reserved keywords block in docs/spec/01-grammar-and-types.md");
+  const m = md.match(/<!-- BEGIN GENERATED: spec_keywords -->\s*```text\s*([\s\S]*?)```/i);
+  assert.ok(m, "could not find generated spec_keywords block in docs/spec/01-grammar-and-types.md");
   const kws = m[1].trim().split(/\s+/).filter(Boolean);
-  assert.equal(kws.length, 34, `expected 34 spec keywords, got ${kws.length}`);
+  assert.ok(kws.length > 0, "spec_keywords block is empty");
+  return kws;
+}
+
+function extractTokenKeywords() {
+  const src = readFileSync(TOKEN_RS, "utf8");
+  const fnMatch = src.match(/pub fn keyword\(word: &str\) -> Option<Self> \{([\s\S]*?)\n    \}/);
+  assert.ok(fnMatch, "could not find TokenKind::keyword in crates/slime-syntax/src/token.rs");
+  const kws = [...fnMatch[1].matchAll(/"([A-Za-z_][A-Za-z0-9_]*)"\s*=>\s*Self::/g)].map((m) => m[1]);
+  assert.ok(kws.length > 0, "TokenKind::keyword matched zero keywords");
   return kws;
 }
 
@@ -100,8 +111,14 @@ function main() {
     }
   }
 
-  // Verify 100% coverage of the exact 34 spec keywords (and zero banned keywords across keyword rules).
+  // Verify spec keywords match token.rs and 100% coverage (and zero banned keywords).
   const specKeywords = extractSpecKeywords();
+  const tokenKeywords = extractTokenKeywords();
+  assert.deepEqual(
+    [...specKeywords].sort(),
+    [...tokenKeywords].sort(),
+    "docs/spec/01-grammar-and-types.md keywords do not match crates/slime-syntax/src/token.rs"
+  );
   const kwPatterns = tm.repository.keywords.patterns.map((p) => new RegExp(p.match));
   const v05KwPatterns = tm.repository["v05-keywords"].patterns.map((p) => new RegExp(p.match));
   const allKwPatterns = [...kwPatterns, ...v05KwPatterns];
@@ -176,7 +193,7 @@ function main() {
   assert.equal(firstOpScope("="), "keyword.operator.assignment.slime");
 
   console.log(
-    `All vscode-slime checks passed (${regexes.length} regexes, ${specKeywords.length}/34 keywords, extension.js syntax OK).`
+    `All vscode-slime checks passed (${regexes.length} regexes, ${specKeywords.length}/${tokenKeywords.length} keywords, extension.js syntax OK).`
   );
 }
 

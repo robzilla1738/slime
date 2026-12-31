@@ -128,7 +128,7 @@
       "patterns": [
         {
           "name": "keyword.control.slime",
-          "match": "\\b(?:assert|break|continue|else|for|if|in|loop|match|return|where|while)\\b"
+          "match": "\\b(?:assert|break|continue|defer|else|errdefer|for|if|in|loop|match|return|where|while)\\b"
         },
         {
           "name": "keyword.declaration.slime",
