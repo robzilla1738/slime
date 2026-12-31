@@ -677,6 +677,16 @@
     "bench/v03/run_3way.mjs",
     "docs/v0.1.0/evidence/orders/Q03"
    ]
+  },
+  "Q08": {
+   "agent": "helium-k01",
+   "branch": "v0.1.0/work/Q08-run-change-to-result-trials",
+   "since": "2026-12-31T22:00:49Z",
+   "until": "2027-01-01T10:00:49Z",
+   "writes": [
+    "bench/v010/q08",
+    "docs/v0.1.0/evidence/orders/Q08"
+   ]
   }
  },
  "held": {},
