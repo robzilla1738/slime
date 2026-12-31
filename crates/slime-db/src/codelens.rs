@@ -195,6 +195,16 @@ impl SlimeDb {
     /// Computes lightweight code-lens summaries for top-level functions and `@gpu`
     /// entry points in `file` using the cached HIR, type check, and verified MIR.
     pub fn code_lenses(&self, file: FileId) -> Vec<CodeLensInfo> {
+        self.code_lenses_filtered(file, None)
+    }
+
+    /// Computes code-lens summaries restricted to functions overlapping `range`
+    /// so viewport queries on large files stay O(visible items).
+    pub fn code_lenses_in_range(&self, file: FileId, range: Span) -> Vec<CodeLensInfo> {
+        self.code_lenses_filtered(file, Some(range))
+    }
+
+    fn code_lenses_filtered(&self, file: FileId, range: Option<Span>) -> Vec<CodeLensInfo> {
         let Some(hir) = self.hir(file) else {
             return Vec::new();
         };
@@ -214,7 +224,11 @@ impl SlimeDb {
         let mut fns: Vec<_> = hir
             .fns
             .values()
-            .filter(|f| f.owner.is_none() && !hir.is_std_def(f.def_id))
+            .filter(|f| {
+                f.owner.is_none()
+                    && !hir.is_std_def(f.def_id)
+                    && range.is_none_or(|r| f.span.start <= r.end && f.span.end >= r.start)
+            })
             .collect();
         fns.sort_by_key(|f| (f.span.start, f.def_id.0));
 

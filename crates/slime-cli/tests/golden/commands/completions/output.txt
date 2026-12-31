@@ -2,7 +2,7 @@ _slime_completions() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   local cmd="${COMP_WORDS[1]}"
   if [[ $COMP_CWORD -eq 1 ]]; then
-    COMPREPLY=( $(compgen -W "add audit bind branch build check ci compare completions context dap dev diff expand explain fix fmt gpu guide inspect keep lsp map mcp new notebook observe open package prove publish query repl replay restore rewind run script size test upgrade upgrade-diff vendor verify yank --help --version" -- "$cur") )
+    COMPREPLY=( $(compgen -W "add audit bind branch build check ci compare completions context dap dev diff doc expand explain fix fmt gpu guide inspect keep lint lsp map mcp new notebook observe open package prove publish query refactor repl replay restore rewind run script size test upgrade upgrade-diff vendor verify yank --help --version" -- "$cur") )
     return 0
   fi
   case "$cmd" in
@@ -45,6 +45,9 @@ _slime_completions() {
     diff)
       COMPREPLY=( $(compgen -W "--case --prefix --reduce --keep-baseline --json" -- "$cur") )
       ;;
+    doc)
+      COMPREPLY=( $(compgen -W "--out --check-examples --json" -- "$cur") )
+      ;;
     expand)
       COMPREPLY=( $(compgen -W "--target --origins --sizes --json --out" -- "$cur") )
       ;;
@@ -68,6 +71,9 @@ _slime_completions() {
       ;;
     keep)
       COMPREPLY=( $(compgen -W "--bundle --fixture --max-opens --expect --out -o --reduce-with --replay --file --name --stdout --tape --candidate --after --init --step --params --candidate-params --observe --sims --source --original --json" -- "$cur") )
+      ;;
+    lint)
+      COMPREPLY=( $(compgen -W "--rules --deny-warnings --json" -- "$cur") )
       ;;
     map)
       COMPREPLY=( $(compgen -W "--sig --path --json" -- "$cur") )
@@ -95,6 +101,9 @@ _slime_completions() {
       ;;
     query)
       COMPREPLY=( $(compgen -W "--fn --explain-allocation --offset --name --query --expect-sha256 --apply --at --target --json" -- "$cur") )
+      ;;
+    refactor)
+      COMPREPLY=( $(compgen -W "--offset --end --name --to --type --spec --expect-sha256 --remove-def --apply --json" -- "$cur") )
       ;;
     repl)
       COMPREPLY=( $(compgen -W "--use --io-mode --grant-fs --grant-fs-ro --grant-net --grant-db --record-io --replay-io --strict --json" -- "$cur") )

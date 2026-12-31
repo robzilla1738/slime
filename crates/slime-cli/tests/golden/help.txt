@@ -38,6 +38,7 @@ Commands:
   expand <file> [--target native|web] [--origins] [--sizes] [--json] [--out FILE]
                                                  Expand @derive_fn derivations into standalone source
   fmt <file|dir|slime.toml> [--check] [--json]   Format file or package canonically (or verify)
+  lint <file|dir|slime.toml> [--rules FILE] [--deny-warnings] [--json]  Run Slime lint rules
   run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|tiered|native] [--jit-verify] [--json]
                  [--record off|failed|all] [--record-policy TOML] [--record-out PATH]
                  [--record-clock] [--save-run [PATH]] [--no-record]
@@ -62,6 +63,7 @@ Commands:
       slime run demo.slime --no-record
     For built executables set SLIME_GRANT_FS_ROOT, SLIME_GRANT_FS_RO=1,
     SLIME_GRANT_NET or SLIME_GRANT_DB in the process environment.
+  doc <file|dir|slime.toml> [--out DIR] [--check-examples] [--json]  Generate API docs and verify examples
   test TEST.slimecase --offline --candidate PATH [--json]
   test TEST.slime --offline --candidate PATH [--json]
   keep TEST.slimecase --out TEST.slime [--max-opens N]
@@ -106,6 +108,7 @@ Commands:
   query <file> <kind> [--offset N] [--json]      Incremental DB query for IDE/agent tooling
   dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--allow-reset] [--json]
                                                  Live Cranelift hot-swap + Naga shader reload
+  refactor <kind> <file|pkg> [--offset N] [--end N] [--name NEW] [--to DEST] [--type T] [--spec JSON] [--expect-sha256 HEX] [--apply] [--json]
   replay <file> --tape T [--tick N] [--init F] [--step F] [--params F] [--json]
                                                  Replay a recorded `.tape` and inspect tick N
   branch <orig> --tape T --after N --candidate C [--observe F] [--json]
