@@ -235,6 +235,7 @@ pub(super) fn is_windows_system_dll(name: &str) -> bool {
             | "shell32.dll"
             | "ole32.dll"
             | "oleaut32.dll"
+            | "combase.dll"
             | "comdlg32.dll"
             | "comctl32.dll"
             | "winmm.dll"
@@ -861,6 +862,24 @@ Dynamic Section:
         let sys_idx = runpath_dirs.iter().position(|p| p == &PathBuf::from("/usr/lib/x86_64-linux-gnu")).expect("sys dir present");
         assert!(rp_idx < sys_idx, "DT_RUNPATH must precede system base_dirs");
         assert!(!runpath_dirs.contains(&PathBuf::from("/app/ignored-root-rpath")));
+    }
+
+    #[test]
+    fn windows_system_dll_accepts_accesskit_inbox_imports() {
+        for dll in [
+            "combase.dll",
+            "COMBASE.dll",
+            "kernel32.dll",
+            "ntdll.dll",
+            "oleaut32.dll",
+            "uiautomationcore.dll",
+            "user32.dll",
+            "msvcrt.dll",
+            "api-ms-win-core-synch-l1-2-0.dll",
+        ] {
+            assert!(is_windows_system_dll(dll), "expected inbox system DLL: {dll}");
+        }
+        assert!(!is_windows_system_dll("accesskit.dll"));
     }
 
     #[test]
