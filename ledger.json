@@ -1012,6 +1012,16 @@
    "reviewer": "y05-reviewer",
    "second": "y05-second-reviewer"
   },
+  "Y08": {
+   "at": "2026-12-31T03:33:17Z",
+   "author": "y08-builder",
+   "commit": "566077e63e4bc1edfb5210c0b2b30c2d2c2f40e8",
+   "evidence": "docs/v0.1.0/evidence/orders/Y08/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Windows native Process.child_run_piped returns NotSupported (10) (documented in contracts/v007_ops.toml) and Windows native script runs do not override argv[0]; Windows, macOS, and Linux ARM64 execution unrun in Linux x86-64 E2B; distinct-host/cross-arch notebook replay unrun (clean-directory same-host replay only); full runtime/contracts/check_contracts.py clang check unrun (requires sdl3.pc; _budget_errors and c01_trusted_inventory passed); pre-existing aefd1c00 failures untouched (explain catalog, builtins_table_verify, expand golden); FULL_RUNTIME_RATCHET_LINES bumped 46_350->46_609 (+274L vs 46_335, core=4_151 unchanged); scorecard A23/A24/A25 open and A01/A26 partial.",
+   "reviewer": "y08-reviewer",
+   "second": "y08-second-reviewer"
+  },
   "Z01": {
    "at": "2026-12-30T16:11:08Z",
    "author": "z01-builder",
@@ -1048,38 +1058,6 @@
     "tools/ci.sh",
     "tools/spec_facts.py",
     "tools/tests/test_spec_facts.py"
-   ]
-  },
-  "Y08": {
-   "agent": "y08-builder",
-   "branch": "v0.1.0/work/Y08-bring-scripting-and-automation-into-the",
-   "commit": "fba6eb039d47f0927a0c4e96da5cbf6480d840f2",
-   "evidence": "docs/v0.1.0/evidence/orders/Y08/README.md",
-   "since": "2026-12-31T00:28:07Z",
-   "submitted": "2026-12-31T00:40:04Z",
-   "writes": [
-    "contracts/v007_ops.toml",
-    "crates/slime-cli/src/cap_providers.rs",
-    "crates/slime-cli/src/child_scope.rs",
-    "crates/slime-cli/src/commands/completions",
-    "crates/slime-cli/src/commands/notebook",
-    "crates/slime-cli/src/commands/repl",
-    "crates/slime-cli/src/commands/script",
-    "crates/slime-cli/src/main.rs",
-    "crates/slime-cli/src/scripting",
-    "crates/slime-cli/tests/golden/commands/completions",
-    "crates/slime-cli/tests/golden/commands/notebook",
-    "crates/slime-cli/tests/golden/commands/repl",
-    "crates/slime-cli/tests/golden/commands/script",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-cli/tests/y08_scripting_e2e.rs",
-    "crates/slime-io/src/os.rs",
-    "crates/slime-llvm/src/calls/cap_call.rs",
-    "crates/slime-llvm/src/calls/cap_symbols.rs",
-    "crates/slime-mir/src/trusted/mod.rs",
-    "docs/v0.1.0/evidence/orders/Y08",
-    "runtime/contracts/check_contracts.py",
-    "runtime/slime-rt-io/slime_cap_process.c"
    ]
   }
  }
