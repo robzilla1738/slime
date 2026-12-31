@@ -88,6 +88,23 @@ fn check(edit: &str, limit: &str, budget: usize) -> usize {
     }
     let window = bounded.stats.window_iters;
     eprintln!("{edit}, {limit}, {budget} B, {bytes} retained, {window} frames, {cost} steps");
+    if window == 10 {
+        // All ten frames fit. Neither direction needs a ring index.
+        assert!(!m.functions[bounded.func_id.index()]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .any(|stmt| matches!(
+                stmt,
+                slime_mir::Statement::Assign {
+                    rvalue: slime_mir::Rvalue::BinaryOp {
+                        op: slime_mir::BinOp::CheckedRem,
+                        ..
+                    },
+                    ..
+                }
+            )));
+    }
     window
 }
 
@@ -95,12 +112,15 @@ fn check(edit: &str, limit: &str, budget: usize) -> usize {
 fn full_fixed_window_recomputes_only_the_original_scale() {
     for edit in ["let g=r*0.25f64", "let g=0.25f64*r"] {
         assert_eq!(check(edit, "10i32", 256), 10);
+        assert_eq!(check(edit, "10i32", 224), 10);
+        assert!(check(edit, "10i32", 223) < 10);
     }
 }
 
 #[test]
 fn dynamic_trip_and_overwrites_keep_their_snapshots() {
     assert!(check("let g=r*0.25f64", "n", 256) < 10);
+    assert!(check("let g=if i<5i32 {r*0.25f64} else {r*0.5f64}", "10i32", 256) < 10);
     assert!(check("r=y+1.0f64\nlet g=r*0.25f64", "10i32", 256) < 10);
     assert!(check("let mut g=r*0.25f64\ng=y+0.75f64", "10i32", 256) < 10);
 }
