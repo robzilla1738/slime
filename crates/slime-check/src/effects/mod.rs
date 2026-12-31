@@ -159,7 +159,7 @@ impl Checker<'_> {
                         }
                     }
                 }
-                return sig.ret;
+                return sig.ret.clone();
             }
             let mut ops: Vec<&str> = cdef.ops.keys().map(String::as_str).collect();
             ops.sort_unstable();

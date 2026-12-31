@@ -1159,7 +1159,7 @@ pub(crate) fn check_return_view_expr(
     ret_ty: &Ty,
     expr_types: &crate::checker::HirIdMap<Ty>,
     local_types: &HashMap<LocalId, Ty>,
-    fn_sigs: &HashMap<DefId, FnSigInfo>,
+    fn_sigs: &HashMap<DefId, SharedSignature>,
     call_trait_ids: &crate::checker::HirIdMap<DefId>,
     borrowed_views: &HashMap<LocalId, BorrowedViewInfo>,
     diags: &mut Vec<Diagnostic>,

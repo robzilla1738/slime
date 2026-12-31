@@ -146,8 +146,8 @@ impl Checker<'_> {
                         let r = self.tctx.resolve(&inner_ty);
                         if let Some((tid, mid)) = t10::find_op_trait_method(self.hir, &r, "Neg", "neg") {
                             self.call_trait_ids.insert(expr.id, tid);
-                            if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
-                                return sig.ret;
+                            if let Some(sig) = self.fn_sigs.get(&mid) {
+                                return sig.ret.clone();
                             }
                         }
                         match r {
@@ -196,7 +196,7 @@ impl Checker<'_> {
                                 }
                             }
                             self.call_trait_ids.insert(expr.id, tid);
-                            return sig.ret;
+                            return sig.ret.clone();
                         }
                     }
                 }
@@ -804,7 +804,7 @@ impl Checker<'_> {
                     }
                 }
                 self.call_trait_ids.insert(expr.id, tid);
-                return sig.ret;
+                return sig.ret.clone();
             }
         }
         if let Ty::Map(k, v) = bty_unwrapped {
