@@ -1437,6 +1437,20 @@ struct Vc {
     axiom_len: usize,
 }
 
+impl Vc {
+    // An unconditional invariant has no outer path predicate. Its universal
+    // conclusion can use the same instantiation as (=> true (forall ...)).
+    fn guarded_goal(&self) -> Option<(Sexp, Sexp)> {
+        let [form]: [Sexp; 1] = parse_sexps(&self.formula).try_into().ok()?;
+        let Sexp::List(parts) = form else { return None };
+        if matches!(parts.first(), Some(Sexp::Atom(op)) if op == "forall") {
+            return Some((Sexp::Atom("true".to_owned()), Sexp::List(parts)));
+        }
+        let [head, guard, goal]: [Sexp; 3] = parts.try_into().ok()?;
+        matches!(head, Sexp::Atom(op) if op == "=>").then_some((guard, goal))
+    }
+}
+
 #[derive(Clone)]
 struct ParamSym {
     name: String,
@@ -1509,13 +1523,10 @@ impl<'a> EncodedQuery<'a> {
         if self.decls.iter().take(decl_len).any(|d| d.contains("__slime_sk_") || d.contains("__slime_esk_")) {
             return false;
         }
-        let Some(Sexp::List(imp)) = parse_sexps(&vc.formula).into_iter().next() else {
+        let Some((_, goal)) = vc.guarded_goal() else {
             return false;
         };
-        if imp.len() != 3 || !matches!(&imp[0], Sexp::Atom(op) if op == "=>") {
-            return false;
-        }
-        let (binders, _, _) = peel_forall_guards(&imp[2], 2);
+        let (binders, _, _) = peel_forall_guards(&goal, 2);
         !binders.is_empty()
     }
 
@@ -1671,15 +1682,8 @@ impl<'a> EncodedQuery<'a> {
         axiom_len: usize,
         cache: &ParsedLeafCache,
     ) -> Option<String> {
-        let vc_sexp = parse_sexps(&vc.formula).into_iter().next()?;
-        let Sexp::List(imp_parts) = vc_sexp else {
-            return None;
-        };
-        if imp_parts.len() != 3 || !matches!(&imp_parts[0], Sexp::Atom(op) if op == "=>") {
-            return None;
-        }
-        let hyp = &imp_parts[1];
-        let (sk_binders, sk_guards, cur) = peel_forall_guards(&imp_parts[2], 2);
+        let (hyp, goal) = vc.guarded_goal()?;
+        let (sk_binders, sk_guards, cur) = peel_forall_guards(&goal, 2);
         if sk_binders.is_empty() {
             return None;
         }
@@ -1955,15 +1959,8 @@ impl<'a> EncodedQuery<'a> {
         // `forall x. G1(x) => forall y. G2(x, y) => R` and `forall x. G(x) => exists y. B(x, y)`):
         // Skolemize outer `forall` binder(s) to `__slime_sk_0`, `__slime_sk_1`, assert their guards,
         // and apply universal instantiation (`∀x. P(x) ⊢ P(c)`) to matching antecedent `forall`s.
-        let vc_sexp = parse_sexps(&vc.formula).into_iter().next()?;
-        let Sexp::List(imp_parts) = vc_sexp else {
-            return None;
-        };
-        if imp_parts.len() != 3 || !matches!(&imp_parts[0], Sexp::Atom(op) if op == "=>") {
-            return None;
-        }
-        let hyp = &imp_parts[1];
-        let (sk_binders, sk_guards, cur) = peel_forall_guards(&imp_parts[2], 2);
+        let (hyp, goal) = vc.guarded_goal()?;
+        let (sk_binders, sk_guards, cur) = peel_forall_guards(&goal, 2);
         if sk_binders.is_empty() {
             return None;
         }
@@ -5932,6 +5929,29 @@ fn fmt_bvand_bound(uf: &str, a: &str, b: &str, pow2_cap: Option<&str>) -> String
     )
 }
 
+// Expose the assumptions of a negated implication to the solver before it
+// searches the consequent. Every term belongs to the goal. If conversion of
+// any guard fails, the entire query must stay in the original BV logic.
+fn append_auflia_goal(ctx: &mut AufliaCtx, goal: &Sexp, out: &mut String) -> Option<()> {
+    let Some([inner]) = goal.arguments("not") else {
+        let (term, AufliaSort::Bool) = ctx.conv_expr(goal)? else { return None };
+        out.push_str(&format!("(assert {term})\n"));
+        return Some(());
+    };
+    let mut tail = inner;
+    while let Some([guard, next]) = tail.arguments("=>") {
+        let guards = guard.arguments("and").unwrap_or_else(|| std::slice::from_ref(guard));
+        for condition in guards {
+            let (term, AufliaSort::Bool) = ctx.conv_expr(condition)? else { return None };
+            out.push_str(&format!("(assert {term})\n"));
+        }
+        tail = next;
+    }
+    let (term, AufliaSort::Bool) = ctx.conv_expr(tail)? else { return None };
+    out.push_str(&format!("(assert (not {term}))\n"));
+    Some(())
+}
+
 /// Exact integer translation of `QF_AUFBV` arithmetic and array queries into `QF_AUFLIA`
 /// (with `[0, 2^w)` bounds on every scalar BV variable and `select` term).
 /// Unsupported positive top-level conjuncts (e.g. `bvand`) are soundly dropped and flagged via
@@ -5994,10 +6014,7 @@ fn qf_aufbv_to_auflia(script: &str) -> Option<(String, bool)> {
     let mut body = String::new();
     for (idx, &a) in asserts.iter().enumerate() {
         if idx == last_idx {
-            let (s, AufliaSort::Bool) = ctx.conv_expr(a)? else {
-                return None;
-            };
-            body.push_str(&format!("(assert {s})\n"));
+            append_auflia_goal(&mut ctx, a, &mut body)?;
             continue;
         }
         let conj_parts: Vec<&Sexp> = match a {
@@ -6681,6 +6698,14 @@ enum Sexp {
 }
 
 impl Sexp {
+    fn arguments(&self, operator: &str) -> Option<&[Sexp]> {
+        let Self::List(items) = self else { return None };
+        match items.as_slice() {
+            [Self::Atom(op), args @ ..] if op == operator => Some(args),
+            _ => None,
+        }
+    }
+
     fn to_smt(&self) -> String {
         match self {
             Self::Atom(s) => s.clone(),
@@ -7228,3 +7253,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod quantifier_tests;
