@@ -359,7 +359,7 @@ impl<'a> LowerCtx<'a> {
         }
         let implicit = BTreeSet::new();
         let roots = requested.unwrap_or(&implicit);
-        let Some(parsed) = crate::std_imports::resolve_std_import(mod_name, roots, None) else {
+        let Some(parsed) = crate::std_imports::resolve_std_bindings(mod_name, roots, None) else {
             if requested.is_some() {
                 self.diagnostics.push(
                     Diagnostic::error(format!(
@@ -405,7 +405,7 @@ impl<'a> LowerCtx<'a> {
         }
 
         // Phase 1: parse explicit `use std.<m>...` once and validate against
-        // unpruned public exports so missing/private diagnostics remain exact.
+        // its public exports before pruning any requested names.
         for (target, span) in pending {
             let mod_name = match &target {
                 crate::std_imports::StdUseTarget::Glob { module }

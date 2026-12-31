@@ -1,6 +1,7 @@
 //! Embedded `std.<module>` resolution and unresolved `use` diagnostics.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use slime_diagnostics::{Diagnostic, FileId, SourceMap};
@@ -114,22 +115,70 @@ pub fn resolve_std_import(
     roots: &BTreeSet<String>,
     sources: Option<&mut SourceMap>,
 ) -> Option<slime_syntax::ParseResult> {
+    parse_import(name, roots, sources, ImportMode::Signatures)
+}
+
+/// Parse only declarations needed to bind the supplied roots. All requested
+/// names (including private names) remain available for visibility checks.
+/// Pass the entire union of requests, or `*` to expose all declarations.
+pub fn resolve_std_bindings(
+    name: &str,
+    roots: &BTreeSet<String>,
+    sources: Option<&mut SourceMap>,
+) -> Option<slime_syntax::ParseResult> {
+    parse_import(name, roots, sources, ImportMode::Bindings)
+}
+
+enum ImportMode {
+    Signatures,
+    Bindings,
+}
+
+struct ImportBody {
+    range: Range<usize>,
+    callers: &'static str,
+    declaration: Option<&'static ImportDecl>,
+}
+
+struct ImportDecl {
+    range: Range<usize>,
+    ident: Range<usize>,
+}
+
+fn parse_import(
+    name: &str,
+    roots: &BTreeSet<String>,
+    sources: Option<&mut SourceMap>,
+    mode: ImportMode,
+) -> Option<slime_syntax::ParseResult> {
     let (index, module) = std_module(name)?;
     let file = std_file_id(index)?;
     if let Some(map) = sources {
         map.add_file_with_id(file, module.path, module.source())?;
     }
-    let bodies: &[(usize, usize, &str)] = include!(concat!(env!("OUT_DIR"), "/std_bodies.rs"));
+    let bodies: &[ImportBody] = include!(concat!(env!("OUT_DIR"), "/std_bodies.rs"));
     if roots.contains("*") || bodies.is_empty() {
         return Some(parse_std_module(file, module));
     }
+    let source = module.source();
     let mut bytes = module.source_no_tests().into_owned().into_bytes();
     let helpers = all_helpers(name);
     let mut omitted = Vec::new();
-    for &(start, end, callers) in bodies {
-        if !callers.split_ascii_whitespace().any(|symbol| roots.contains(symbol) || helpers.contains(&symbol)) {
-            omitted.push(start);
-            bytes[start..end].fill(b' ');
+    let mut names = Vec::new();
+    for body in bodies {
+        if body
+            .callers
+            .split_ascii_whitespace()
+            .any(|s| roots.contains(s) || helpers.contains(&s))
+        {
+            continue;
+        }
+        if let (ImportMode::Bindings, Some(decl)) = (&mode, body.declaration) {
+            names.push(&source[decl.ident.clone()]);
+            bytes[decl.range.clone()].fill(b' ');
+        } else {
+            omitted.push(body.range.start);
+            bytes[body.range.clone()].fill(b' ');
         }
     }
     let text = String::from_utf8(bytes).expect("body boundaries are complete syntax spans");
@@ -138,7 +187,9 @@ pub fn resolve_std_import(
         return Some(parse_std_module(file, module));
     }
     parsed.module.items.retain(|item| !matches!(item.kind, ItemKind::Test(_)));
-    if !omitted.is_empty() && !omissions_are_dead(&parsed.module.items, roots, helpers, &omitted) {
+    if (!omitted.is_empty() || !names.is_empty())
+        && !omissions_are_dead(&parsed.module.items, roots, helpers, &omitted, &names)
+    {
         return Some(parse_std_module(file, module));
     }
     Some(parsed)
@@ -153,10 +204,18 @@ fn omissions_are_dead(
     seeds: &BTreeSet<String>,
     helpers: &[&str],
     omitted: &[usize],
+    names: &[&str],
 ) -> bool {
     let mut methods = BTreeSet::new();
     for item in items {
         if let ItemKind::Impl(imp) = &item.kind {
+            // Do not turn a local target into an extension impl by dropping
+            // the last declaration under its name.
+            if let TypeKind::Path(path) = &imp.target.kind {
+                if path.segments.last().is_some_and(|s| names.contains(&s.ident.name.as_str())) {
+                    return false;
+                }
+            }
             for member in &imp.items {
                 if let ItemKind::Fn(f) = &member.kind {
                     methods.insert(f.name.name.clone());
@@ -165,11 +224,18 @@ fn omissions_are_dead(
         }
     }
     let helpers = helpers.iter().map(|&name| name.to_owned()).collect();
-    let reach = compute_reachability(items, StdItemFilter::Reachable {
-        seeds,
-        referenced_methods: &methods,
-        required_helpers: &helpers,
-    });
+    let reach = indexed_reachability(
+        items,
+        StdItemFilter::Reachable {
+            seeds,
+            referenced_methods: &methods,
+            required_helpers: &helpers,
+        },
+        names,
+    );
+    if names.iter().any(|name| reach.live_decls.contains(*name)) {
+        return false;
+    }
     items.iter().zip(reach.live_items).all(|(item, live)| {
         if !live {
             return true;
@@ -212,13 +278,14 @@ pub fn required_std_helpers(
     mod_name: &str,
     referenced_methods: &BTreeSet<String>,
 ) -> &'static [&'static str] {
-    let needed = referenced_methods.iter().any(|method| {
+    let helpers = all_helpers(mod_name);
+    let needed = !helpers.is_empty() && referenced_methods.iter().any(|method| {
         slime_diagnostics::builtins::std_helper_modules_for_method(method).contains(&mod_name)
     });
     if !needed {
         return &[];
     }
-    all_helpers(mod_name)
+    helpers
 }
 
 fn all_helpers(mod_name: &str) -> &'static [&'static str] {
@@ -229,8 +296,7 @@ fn all_helpers(mod_name: &str) -> &'static [&'static str] {
     }
 }
 
-/// Collects the unpruned public top-level export names of a `std` module so
-/// missing/private import diagnostics stay exact even when items are pruned.
+/// Check visibility of requested names before pruning the remaining syntax.
 pub(crate) fn collect_pub_exports(items: &[Item]) -> BTreeSet<String> {
     let mut seen = BTreeSet::new();
     let mut exports = BTreeSet::new();
@@ -354,6 +420,10 @@ pub fn prune_std_items(
 }
 
 fn compute_reachability(items: &[Item], filter: StdItemFilter<'_>) -> Reachability {
+    indexed_reachability(items, filter, &[])
+}
+
+fn indexed_reachability(items: &[Item], filter: StdItemFilter<'_>, omitted: &[&str]) -> Reachability {
     let StdItemFilter::Reachable {
         seeds,
         referenced_methods,
@@ -386,25 +456,30 @@ fn compute_reachability(items: &[Item], filter: StdItemFilter<'_>) -> Reachabili
         };
     };
 
-    let mut decl_indices: HashMap<String, Vec<usize>> = HashMap::new();
+    // Keep omitted names as empty buckets. A reference from any live
+    // declaration then marks the name live and forces a complete reparse.
+    let mut decl_indices = HashMap::<&str, Vec<usize>>::with_capacity(items.len() + omitted.len());
+    for &name in omitted {
+        decl_indices.entry(name).or_default();
+    }
     for (idx, item) in items.iter().enumerate() {
         match &item.kind {
-            ItemKind::Mod(m) => decl_indices.entry(m.name.name.clone()).or_default().push(idx),
-            ItemKind::Fn(f) => decl_indices.entry(f.name.name.clone()).or_default().push(idx),
-            ItemKind::Struct(s) => decl_indices.entry(s.name.name.clone()).or_default().push(idx),
-            ItemKind::Enum(e) => decl_indices.entry(e.name.name.clone()).or_default().push(idx),
-            ItemKind::Trait(t) => decl_indices.entry(t.name.name.clone()).or_default().push(idx),
+            ItemKind::Mod(m) => decl_indices.entry(m.name.name.as_str()).or_default().push(idx),
+            ItemKind::Fn(f) => decl_indices.entry(f.name.name.as_str()).or_default().push(idx),
+            ItemKind::Struct(s) => decl_indices.entry(s.name.name.as_str()).or_default().push(idx),
+            ItemKind::Enum(e) => decl_indices.entry(e.name.name.as_str()).or_default().push(idx),
+            ItemKind::Trait(t) => decl_indices.entry(t.name.name.as_str()).or_default().push(idx),
             ItemKind::Capability(c) => {
-                decl_indices.entry(c.name.name.clone()).or_default().push(idx);
+                decl_indices.entry(c.name.name.as_str()).or_default().push(idx);
             }
             ItemKind::TypeAlias(t) => {
-                decl_indices.entry(t.name.name.clone()).or_default().push(idx);
+                decl_indices.entry(t.name.name.as_str()).or_default().push(idx);
             }
-            ItemKind::Const(c) => decl_indices.entry(c.name.name.clone()).or_default().push(idx),
+            ItemKind::Const(c) => decl_indices.entry(c.name.name.as_str()).or_default().push(idx),
             ItemKind::Extern(ext) => {
                 for sub in &ext.items {
                     if let ItemKind::Fn(f) = &sub.kind {
-                        decl_indices.entry(f.name.name.clone()).or_default().push(idx);
+                        decl_indices.entry(f.name.name.as_str()).or_default().push(idx);
                     }
                 }
             }
@@ -461,7 +536,7 @@ fn compute_reachability(items: &[Item], filter: StdItemFilter<'_>) -> Reachabili
         .map(|info| vec![false; info.methods.len()])
         .collect();
     let mut impl_header_visited = vec![false; impls.len()];
-    let mut live_methods: BTreeSet<String> = referenced_methods.clone();
+    let mut live_methods = BTreeSet::new();
     let mut discovered_methods = BTreeSet::new();
     let mut worklist = Vec::new();
 
@@ -549,7 +624,9 @@ fn compute_reachability(items: &[Item], filter: StdItemFilter<'_>) -> Reachabili
             }
 
             for (m_pos, (sub_idx, mname)) in info.methods.iter().enumerate() {
-                if live_impl_methods[k][m_pos] || !walker.live_methods.contains(mname) {
+                if live_impl_methods[k][m_pos]
+                    || !(referenced_methods.contains(mname) || walker.live_methods.contains(mname))
+                {
                     continue;
                 }
                 live_impl_methods[k][m_pos] = true;
@@ -583,7 +660,7 @@ fn compute_reachability(items: &[Item], filter: StdItemFilter<'_>) -> Reachabili
 
 fn enqueue_decl(
     name: &str,
-    decl_indices: &HashMap<String, Vec<usize>>,
+    decl_indices: &HashMap<&str, Vec<usize>>,
     live_decls: &mut BTreeSet<String>,
     live_items: &mut [bool],
     worklist: &mut Vec<usize>,
@@ -601,7 +678,7 @@ fn enqueue_decl(
 }
 
 struct ReachWalker<'a> {
-    decl_indices: &'a HashMap<String, Vec<usize>>,
+    decl_indices: &'a HashMap<&'a str, Vec<usize>>,
     live_decls: &'a mut BTreeSet<String>,
     live_items: &'a mut [bool],
     worklist: &'a mut Vec<usize>,
@@ -1001,7 +1078,7 @@ impl ReachWalker<'_> {
                 if let ExprKind::Path(p) = &base.kind {
                     if p.segments
                         .iter()
-                        .any(|s| self.decl_indices.contains_key(&s.ident.name))
+                        .any(|s| self.decl_indices.contains_key(s.ident.name.as_str()))
                     {
                         self.live_methods.insert(field.name.clone());
                     }
@@ -1219,5 +1296,26 @@ fn collect_group_entries(trees: &[UseTree], out: &mut Vec<(String, String)>) {
                 .map_or_else(|| item.clone(), |a| a.name.clone());
             out.push((item, alias));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_index_cannot_hide_requested_or_transitive_functions() {
+        let parsed = slime_syntax::parse_with_edition(
+            FileId(0),
+            "pub fn entry() -> u8 { helper() }\nfn helper() -> u8 { missing() }\n",
+            slime_syntax::Edition::V04,
+        );
+        assert!(parsed.diagnostics.is_empty());
+        let items = &parsed.module.items;
+        let roots = BTreeSet::from(["entry".to_owned()]);
+        assert!(omissions_are_dead(items, &roots, &[], &[], &["unused"]));
+        assert!(!omissions_are_dead(items, &roots, &[], &[], &["missing"]));
+        assert!(!omissions_are_dead(items, &roots, &[], &[], &["entry"]));
+        assert!(!omissions_are_dead(items, &roots, &["intrinsic"], &[], &["intrinsic"]));
     }
 }

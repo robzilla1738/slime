@@ -16,7 +16,7 @@ use crate::{graph::collect_imports, mangle_sym, ImportDecl, PackageGraph, Resolv
 type Names = BTreeMap<String, String>;
 
 struct ParsedStd {
-    first_root: Option<String>,
+    roots: BTreeSet<String>,
     file_id: FileId,
     span: Span,
     items: Vec<Item>,
@@ -212,6 +212,7 @@ impl Resolver {
             root,
             sources,
             linker: self,
+            std_roots: BTreeMap::new(),
         };
         let mut scopes = BTreeMap::new();
         unit.collect(
@@ -250,6 +251,7 @@ struct Unit<'a> {
     root: bool,
     sources: &'a mut SourceMap,
     linker: &'a mut Resolver,
+    std_roots: BTreeMap<String, BTreeSet<String>>,
 }
 
 fn declaration(item: &mut Item) -> Option<&mut Ident> {
@@ -529,6 +531,13 @@ impl Unit<'_> {
                     Ok(target) => {
                         if let Some(dep) = &target {
                             deps.insert(dep.clone());
+                        } else if let [prefix, name] = import.decl.path.as_slice() {
+                            if prefix == "std" && !self.pkg.deps.contains_key(prefix) {
+                                self.std_roots
+                                    .entry(name.clone())
+                                    .or_default()
+                                    .insert(import.decl.item.clone());
+                            }
                         }
                         import.local = target;
                         true
@@ -627,9 +636,22 @@ impl Unit<'_> {
             (exports, rest.join("."))
         } else if first == "std" && rest.len() == 1 {
             let std_name = &rest[0];
-            if !self.linker.std_exports.contains_key(std_name) {
-                let roots = BTreeSet::from([imp.item.clone()]);
-                let Some(parsed) = slime_hir::resolve_std_import(std_name, &roots, Some(self.sources))
+            // Bind the entire unit's imports in one parse. If a later package
+            // adds a new root, load all declarations and refresh the export
+            // table once, preserving names already bound by other packages.
+            let cached = self.linker.std_parsed.get(std_name);
+            if !cached.is_some_and(|module| {
+                module.roots.contains("*") || module.roots.contains(&imp.item)
+            }) {
+                let (roots, sources) = if cached.is_some() {
+                    (BTreeSet::from(["*".to_owned()]), None)
+                } else {
+                    // Keep the union available if the module is missing or
+                    // malformed and a second import needs its own diagnostic.
+                    let roots = self.std_roots[std_name].clone();
+                    (roots, Some(&mut *self.sources))
+                };
+                let Some(parsed) = slime_hir::resolve_std_bindings(std_name, &roots, sources)
                 else {
                     return self.error(
                         span,
@@ -660,7 +682,7 @@ impl Unit<'_> {
                 self.linker.std_parsed.insert(
                     std_name.clone(),
                     ParsedStd {
-                        first_root: (imp.item != "*").then(|| imp.item.clone()),
+                        roots,
                         file_id: std_id,
                         span: std_span,
                         items,
@@ -668,17 +690,9 @@ impl Unit<'_> {
                 );
                 self.linker.std_exports.insert(std_name.clone(), exports);
             }
-            if let Some(parsed) = self.linker.std_parsed.get_mut(std_name) {
-                // Imports arrive from independently resolved packages. A second
-                // distinct root or a later glob needs the complete module.
-                if parsed.first_root.as_ref().is_some_and(|root| root != &imp.item) {
-                    let full = slime_hir::resolve_std_module(std_name, parsed.file_id)
-                        .expect("registered standard module");
-                    parsed.items = full.module.items;
-                    parsed.first_root = None;
-                }
-                self.linker.cur_std_files.insert(parsed.file_id);
-            }
+            self.linker
+                .cur_std_files
+                .insert(self.linker.std_parsed[std_name].file_id);
             let req = self.linker.std_requests.entry(std_name.clone()).or_default();
             if imp.item == "*" {
                 req.all = true;
