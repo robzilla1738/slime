@@ -659,26 +659,7 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {
-  "Q03": {
-   "agent": "helium-y10",
-   "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
-   "commit": "16b4fdd78d7aa3a9b491301f3b21a51bb72b6dc1",
-   "evidence": "docs/v0.1.0/evidence/orders/Q03/README.md",
-   "returned": "Round 2 (16b4fdd7) fixes all 4 Round 1 findings (boot_95 CI, single CSV line, exact Student-t table verified to 0.0000 error across all 16 df knots, growth-curve checksum parity, value_records label), but live verify_lab.mjs caught a real false-'unchanged' verdict bug in bench/v010/speed_lab/lab.mjs:191-198: evaluatePairedRatios checks only halfWidth <= maxHalfWidth instead of CI containment in [1-maxHalfWidth, 1+maxHalfWidth] (and not excluding 1.0). On live A vs A+2% (loadavg [9.12,21.83,36.44], n=12), median=1.01852, ci_9996=[1.003738, 1.039757], boot_95=[1.0154, 1.0283], half_width=0.01801 returned verdict='unchanged'. Deterministically reproduced with alternating 1.009/1.031 -> ci=[1.002832, 1.037341] 'unchanged', 1.008/1.032 -> 'unchanged', and symmetric 0.968/0.992 -> 'unchanged'.",
-   "since": "2026-12-31T21:13:24Z",
-   "submitted": "2026-12-31T22:13:52Z",
-   "until": "2027-01-01T10:17:26Z",
-   "writes": [
-    "bench/rust",
-    "bench/v007",
-    "bench/v008/peers",
-    "bench/v010/speed_lab",
-    "bench/v03/run_3way.mjs",
-    "docs/v0.1.0/evidence/orders/Q03"
-   ]
-  }
- },
+ "active": {},
  "held": {},
  "provisional": {
   "B05": {
@@ -1383,6 +1364,23 @@
   }
  },
  "review": {
+  "Q03": {
+   "agent": "helium-y10",
+   "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
+   "commit": "1b9ae51a806c8ced8b09ff91223322a92a6c9271",
+   "evidence": "docs/v0.1.0/evidence/orders/Q03/README.md",
+   "returned": "Round 2 (16b4fdd7) fixes all 4 Round 1 findings (boot_95 CI, single CSV line, exact Student-t table verified to 0.0000 error across all 16 df knots, growth-curve checksum parity, value_records label), but live verify_lab.mjs caught a real false-'unchanged' verdict bug in bench/v010/speed_lab/lab.mjs:191-198: evaluatePairedRatios checks only halfWidth <= maxHalfWidth instead of CI containment in [1-maxHalfWidth, 1+maxHalfWidth] (and not excluding 1.0). On live A vs A+2% (loadavg [9.12,21.83,36.44], n=12), median=1.01852, ci_9996=[1.003738, 1.039757], boot_95=[1.0154, 1.0283], half_width=0.01801 returned verdict='unchanged'. Deterministically reproduced with alternating 1.009/1.031 -> ci=[1.002832, 1.037341] 'unchanged', 1.008/1.032 -> 'unchanged', and symmetric 0.968/0.992 -> 'unchanged'.",
+   "since": "2026-12-31T21:13:24Z",
+   "submitted": "2026-12-31T22:18:23Z",
+   "writes": [
+    "bench/rust",
+    "bench/v007",
+    "bench/v008/peers",
+    "bench/v010/speed_lab",
+    "bench/v03/run_3way.mjs",
+    "docs/v0.1.0/evidence/orders/Q03"
+   ]
+  },
   "Q04": {
    "agent": "helium-z02",
    "branch": "v0.1.0/work/Q04-qualify-installations-and-devices",
