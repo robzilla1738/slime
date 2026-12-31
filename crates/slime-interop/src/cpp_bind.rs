@@ -510,18 +510,22 @@ pub fn parse_cpp_ast_summary(
     }
     slime.push_str("}\n");
 
+    let sh_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let shim_cpp = sh_quote(&format!("{package_name}_shim.cpp"));
+    let shim_obj = sh_quote(&format!("{package_name}_shim.o"));
+    let lib_out = sh_quote(&format!("lib{package_name}."));
     let build_script_sh = format!(
         "#!/usr/bin/env bash\n\
          set -euo pipefail\n\
-         # One-step dual-side C++ + Slime ABI v1 build for `{package_name}`.\n\
+         # One-step dual-side C++ + Slime ABI v1 build for `{pkg}`.\n\
          case \"$(uname -s)\" in\n\
            Darwin) EXT=dylib ;;\n\
            MINGW*|MSYS*|CYGWIN*) EXT=dll ;;\n\
            *) EXT=so ;;\n\
          esac\n\
-         clang++ -std={std_ver} -O2 -Wall -Wextra -Werror -fPIC -c {package_name}_shim.cpp -o {package_name}_shim.o\n\
+         clang++ -std={std_ver} -O2 -Wall -Wextra -Werror -fPIC -c {shim_cpp} -o {shim_obj}\n\
          clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC -c slime_abi_v1.c -o slime_abi_v1.o\n\
-         clang++ -std={std_ver} -O2 -shared {package_name}_shim.o slime_abi_v1.o -o lib{package_name}.$EXT\n"
+         clang++ -std={std_ver} -O2 -shared {shim_obj} slime_abi_v1.o -o {lib_out}\"$EXT\"\n"
     );
 
     Ok(CppBoundHeader {
