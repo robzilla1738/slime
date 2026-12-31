@@ -56,6 +56,14 @@ fn root_selection_and_nested_tls_match_full_shake() {
         let (shaken, _) = tree_shake(&m, &roots);
         let actual: Vec<_> = shaken.functions.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(actual, names);
+        let live = slime_mir::shake::reachable_functions(&m, &roots);
+        let borrowed = live
+            .map(|f| {
+                assert!(std::ptr::eq(f, &m.functions[f.id.index()]));
+                f.name.as_str()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(borrowed, names);
         let uses_tls = shaken
             .functions
             .iter()

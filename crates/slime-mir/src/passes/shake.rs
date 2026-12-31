@@ -25,6 +25,54 @@ pub struct ShakeStats {
 /// Eliminates unreachable functions, globals, structs, enums, tables, and
 /// function signatures while densely remapping all IDs.
 pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeStats) {
+    let marks = mark_reachable(module, explicit_roots);
+    remap::rebuild_module(
+        module,
+        &marks.roots,
+        marks.live_funcs,
+        marks.live_globals,
+        marks.live_structs,
+        marks.live_enums,
+        marks.live_table_types,
+        marks.live_tables,
+        marks.live_sigs,
+        marks.live_vtables,
+        marks.live_externs,
+        marks.live_spans,
+        marks.live_asset_spans,
+        marks.live_slice_elems,
+    )
+}
+
+/// Iterate the same live functions as [`tree_shake`] without rebuilding a
+/// module or renumbering its IDs. These are references to the input MIR.
+pub fn reachable_functions<'a>(
+    module: &'a Module,
+    explicit_roots: &[FuncId],
+) -> impl Iterator<Item = &'a crate::Function> {
+    mark_reachable(module, explicit_roots)
+        .live_funcs
+        .into_iter()
+        .map(|id| &module.functions[id.index()])
+}
+
+struct Marks {
+    roots: Vec<FuncId>,
+    live_funcs: BTreeSet<FuncId>,
+    live_globals: BTreeSet<GlobalId>,
+    live_structs: BTreeSet<StructId>,
+    live_enums: BTreeSet<EnumId>,
+    live_table_types: BTreeSet<ElemTypeId>,
+    live_tables: BTreeSet<TableId>,
+    live_sigs: BTreeSet<FuncSigId>,
+    live_vtables: BTreeSet<VtableId>,
+    live_externs: BTreeSet<ExternFnId>,
+    live_spans: BTreeSet<crate::Span>,
+    live_asset_spans: BTreeSet<crate::Span>,
+    live_slice_elems: HashSet<Type>,
+}
+
+fn mark_reachable(module: &Module, explicit_roots: &[FuncId]) -> Marks {
     let mut roots: Vec<FuncId> = if !explicit_roots.is_empty() {
         explicit_roots.to_vec()
     } else if !module.entry_points.is_empty() {
@@ -630,10 +678,8 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
         break;
     }
 
-
-    remap::rebuild_module(
-        module,
-        &roots,
+    Marks {
+        roots,
         live_funcs,
         live_globals,
         live_structs,
@@ -646,7 +692,7 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
         live_spans,
         live_asset_spans,
         live_slice_elems,
-    )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

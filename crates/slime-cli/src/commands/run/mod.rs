@@ -1,5 +1,7 @@
 //! `slime run` command declaration and implementation.
 
+use std::sync::Arc;
+
 use crate::cli::*;
 use super::shared::*;
 
@@ -176,11 +178,11 @@ pub fn cmd_run(
             .iter()
             .any(|b| b.stmts.iter().any(|s| matches!(s, slime_mir::Statement::Print { .. })))
     });
+    let report_denied = !json && matches!(ret_ty, MirType::Enum(id)
+        if mir.enums[id.0 as usize].variants.get(1).is_some_and(|v| v.name == "Err"));
     let finish_run = |caps: &crate::cap_providers::HostCapabilities, value: &Value| -> Result<(), String> {
         caps.flush_io_log(io_cfg)?;
-        if !json && matches!(ret_ty, MirType::Enum(id)
-            if mir.enums[id.0 as usize].variants.get(1).is_some_and(|v| v.name == "Err"))
-        {
+        if report_denied {
             caps.report_denied_grants(value);
         }
         Ok(())
@@ -193,7 +195,7 @@ pub fn cmd_run(
     let result_ok_is_unit = result_eid
         .map(|eid| slime_llvm::result_main::result_ok_type(&mir, eid) == MirType::Unit)
         .unwrap_or(false);
-    let handle_main_result = |v: &Value, printed: &str| -> Result<Option<i32>, String> {
+    let handle_main_result = |mir: &MirModule, v: &Value, printed: &str| -> Result<Option<i32>, String> {
         let Some(eid) = result_eid else { return Ok(None) };
         if json || binary_stdout {
             return Ok(None);
@@ -203,19 +205,19 @@ pub fn cmd_run(
             print!("{printed}");
         }
         if *variant == 1 {
-            let err_ty = slime_llvm::result_main::result_err_type(&mir, eid);
+            let err_ty = slime_llvm::result_main::result_err_type(mir, eid);
             let msg = if let Some(pv) = payload.first() {
-                format_mir_value_for_main(&mir, &err_ty, pv, 0)
+                format_mir_value_for_main(mir, &err_ty, pv, 0)
             } else {
                 "()".to_owned()
             };
             eprintln!("error: {msg}");
             return Ok(Some(1));
         }
-        let ok_ty = slime_llvm::result_main::result_ok_type(&mir, eid);
+        let ok_ty = slime_llvm::result_main::result_ok_type(mir, eid);
         if ok_ty != MirType::Unit {
             if let Some(pv) = payload.first() {
-                println!("{}", format_mir_value_for_main(&mir, &ok_ty, pv, 0));
+                println!("{}", format_mir_value_for_main(mir, &ok_ty, pv, 0));
             }
         }
         Ok(Some(0))
@@ -225,17 +227,34 @@ pub fn cmd_run(
     // client helpers carrying `Tls` calls into the MIR module; scanning every
     // function would route server-only sockets through the sidecar and lose
     // direct host descriptors for readiness parking.
-    let (live_for_tls, _) = slime_mir::tree_shake(&mir, &[func.id]);
-    let uses_tls = live_for_tls.functions.iter().any(|f| {
-        f.blocks.iter().any(|b| {
-            b.stmts.iter().any(|s| {
-                matches!(s, slime_mir::Statement::CapabilityCall { cap, .. } if cap == "Tls")
-            })
-        })
-    });
     let mut run_io_cfg = io_cfg.clone();
-    run_io_cfg.use_native_net_tls = uses_tls && io_cfg.mode == crate::cap_providers::IoMode::Os;
+    run_io_cfg.use_native_net_tls = io_cfg.mode == crate::cap_providers::IoMode::Os
+        && slime_mir::shake::reachable_functions(&mir, &[func.id]).any(|f| {
+            f.blocks.iter().any(|b| {
+                b.stmts.iter().any(|s| {
+                    matches!(s, slime_mir::Statement::CapabilityCall { cap, .. } if cap == "Tls")
+                })
+            })
+        });
+
     let start = Instant::now();
+    // A recorder needs the original MIR, before link resolution or JIT
+    // verification. In the ordinary case the session takes sole ownership.
+    let mir = Arc::new(mir);
+    let recording = explicit_record_mode
+        .filter(|mode| *mode != slime_replay::policy::RecordMode::Off)
+        .map(|mode| (mode, Arc::clone(&mir)));
+    let session_input = |source: Arc<MirModule>| {
+        let module = Arc::unwrap_or_clone(source);
+        #[cfg(any(unix, windows))]
+        {
+            let mut module = module;
+            crate::ffi_links::assign_mir_extern_libs(&mut module, &_loaded_libs);
+            module
+        }
+        #[cfg(not(any(unix, windows)))]
+        module
+    };
     let (backend_name, val_str, val_json, printed) = match backend {
         RunBackend::Vm => {
             let mut vm = Vm::new(&mir);
@@ -253,7 +272,7 @@ pub fn cmd_run(
                 Ok(v) => {
                     finish_run(&host_caps, &v)?;
                     let stdout = vm.take_stdout();
-                    if let Some(code) = handle_main_result(&v, &stdout)? {
+                    if let Some(code) = handle_main_result(&mir, &v, &stdout)? {
                         return Ok(code);
                     }
                     if legacy_trace_enabled {
@@ -359,12 +378,7 @@ pub fn cmd_run(
             if jit_verify {
                 jit_options = jit_options.with_verify(true);
             }
-            #[cfg(any(unix, windows))]
-            let mut mir_tiered = mir.clone();
-            #[cfg(not(any(unix, windows)))]
-            let mir_tiered = mir.clone();
-            #[cfg(any(unix, windows))]
-            crate::ffi_links::assign_mir_extern_libs(&mut mir_tiered, &_loaded_libs);
+            let mir_tiered = session_input(mir);
             let mut host_caps = crate::cap_providers::HostCapabilities::from_config(&run_io_cfg)?;
             let mut session = TieredSession::new_verified(
                 mir_tiered,
@@ -378,7 +392,7 @@ pub fn cmd_run(
                 Ok(v) => {
                     finish_run(&host_caps, &v)?;
                     let stdout = session.take_stdout();
-                    if let Some(code) = handle_main_result(&v, &stdout)? {
+                    if let Some(code) = handle_main_result(session.module(), &v, &stdout)? {
                         return Ok(code);
                     }
                     ("tiered", format_value(&v), value_to_json(&v), stdout)
@@ -400,19 +414,14 @@ pub fn cmd_run(
             if jit_verify {
                 jit_opts = jit_opts.with_verify(true);
             }
-            #[cfg(any(unix, windows))]
-            let mut mir_jit = mir.clone();
-            #[cfg(not(any(unix, windows)))]
-            let mir_jit = mir.clone();
-            #[cfg(any(unix, windows))]
-            crate::ffi_links::assign_mir_extern_libs(&mut mir_jit, &_loaded_libs);
+            let mir_jit = session_input(mir);
             let mut host_caps = crate::cap_providers::HostCapabilities::from_config(&run_io_cfg)?;
             let mut session = LiveSession::new(mir_jit, jit_opts).map_err(|e| e.to_string())?;
             match session.call_by_name_with_caps(&target_name, vals, &mut host_caps) {
                 Ok(v) => {
                     finish_run(&host_caps, &v)?;
                     let stdout = session.take_stdout();
-                    if let Some(code) = handle_main_result(&v, &stdout)? {
+                    if let Some(code) = handle_main_result(session.module(), &v, &stdout)? {
                         return Ok(code);
                     }
                     ("jit", format_value(&v), value_to_json(&v), stdout)
@@ -550,7 +559,7 @@ pub fn cmd_run(
         }
     };
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let recorded_path = if let Some(mode) = explicit_record_mode {
+    let recorded_path = if let Some((mode, mir)) = recording {
         let handler_fn = if mir.func_by_name("handle_request").is_some() {
             "handle_request"
         } else {
