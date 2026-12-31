@@ -29,6 +29,7 @@ test('the promotion gate requires every platform full-suite receipt', () => {
     'macos-arm64': ['workspace-tests', 'wasm-tests'],
     'macos-intel': ['workspace-tests', 'wasm-tests'],
     'windows-msvc': ['workspace-clippy', 'workspace-tests', 'wasm-tests', 'coff-tests'],
+    'p05-rustdoc': ['p05-rustdoc-tests'],
   });
   assert.ok(baseline.ci.minimum_counts['windows-msvc'].tests_passed >= 1000);
 });
