@@ -947,11 +947,11 @@ impl Ty {
 
     /// Returns `true` if `self` is `@linear` or transitively contains a `@linear` value.
     pub fn is_linear(&self, hir: &HirModule) -> bool {
-        let mut visiting = HashSet::new();
+        let mut visiting = TypePath::default();
         self.is_linear_inner(hir, &mut visiting)
     }
 
-    fn is_linear_inner(&self, hir: &HirModule, visiting: &mut HashSet<DefId>) -> bool {
+    fn is_linear_inner(&self, hir: &HirModule, visiting: &mut TypePath) -> bool {
         match self {
             Self::BuiltinHandle(_) | Self::WaitEvent(_) => true,
             Self::Option(t)
@@ -983,7 +983,7 @@ impl Ty {
                 if args.iter().any(|a| a.is_linear_inner(hir, visiting)) {
                     return true;
                 }
-                if !visiting.insert(*id) {
+                if !visiting.enter(*id) {
                     return false;
                 }
                 let found = if let Some(s) = hir.structs.get(id) {
@@ -1006,11 +1006,43 @@ impl Ty {
                 } else {
                     false
                 };
-                visiting.remove(id);
+                visiting.leave(*id);
                 found
             }
             _ => false,
         }
+    }
+}
+
+/// Named definitions on one branch of a recursive type walk. Small paths
+/// avoid hashing and allocation. Deeper paths keep constant-time membership
+/// checks without imposing a recursion limit.
+#[derive(Default)]
+pub(crate) struct TypePath {
+    inline: [u32; 4],
+    len: usize,
+    deeper: Option<HashSet<DefId>>,
+}
+
+impl TypePath {
+    pub(crate) fn enter(&mut self, id: DefId) -> bool {
+        if self.inline[..self.len].contains(&id.0) {
+            return false;
+        }
+        if self.len == self.inline.len() {
+            return self.deeper.get_or_insert_with(HashSet::new).insert(id);
+        }
+        self.inline[self.len] = id.0;
+        self.len += 1;
+        true
+    }
+
+    pub(crate) fn leave(&mut self, id: DefId) {
+        if self.deeper.as_mut().is_some_and(|ids| ids.remove(&id)) {
+            return;
+        }
+        self.len -= 1;
+        debug_assert_eq!(self.inline[self.len], id.0);
     }
 }
 
