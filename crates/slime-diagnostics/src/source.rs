@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 /// Compact identifier for a source file registered in a [`SourceMap`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -336,7 +337,7 @@ fn compute_line_starts(source: &str) -> Vec<u32> {
 /// Registry of all source files loaded during a compilation or tooling session.
 #[derive(Clone, Debug, Default)]
 pub struct SourceMap {
-    files: BTreeMap<FileId, SourceFile>,
+    files: BTreeMap<FileId, Arc<SourceFile>>,
     next_id: u32,
 }
 
@@ -355,7 +356,7 @@ impl SourceMap {
                 break candidate;
             }
         };
-        self.files.insert(id, SourceFile::new(id, name, source));
+        self.files.insert(id, Arc::new(SourceFile::new(id, name, source)));
         id
     }
 
@@ -370,14 +371,21 @@ impl SourceMap {
         if id.is_dummy() {
             return None;
         }
-        self.files.insert(id, SourceFile::new(id, name, source));
+        self.files.insert(id, Arc::new(SourceFile::new(id, name, source)));
         Some(())
+    }
+
+    /// Register already indexed files under their existing identities.
+    /// Incoming files replace matching IDs. Later replacements stay local
+    /// to the map that makes them, even when the maps share an index.
+    pub fn extend_files(&mut self, indexed: &Self) {
+        self.files.extend(indexed.files.iter().map(|(&id, file)| (id, Arc::clone(file))));
     }
 
     /// Update a registered source without changing its file identity.
     pub fn replace_source(&mut self, id: FileId, source: String) -> Option<()> {
         let file = self.files.get_mut(&id)?;
-        *file = SourceFile::new(id, file.name().to_owned(), source);
+        *file = Arc::new(SourceFile::new(id, file.name().to_owned(), source));
         Some(())
     }
 
@@ -387,12 +395,12 @@ impl SourceMap {
         if id.is_dummy() {
             return None;
         }
-        self.files.get(&id)
+        self.files.get(&id).map(Arc::as_ref)
     }
 
     /// Iterates over all registered files in ascending [`FileId`] order.
     pub fn files(&self) -> impl Iterator<Item = &SourceFile> {
-        self.files.values()
+        self.files.values().map(Arc::as_ref)
     }
 
     /// Returns the number of registered files.
