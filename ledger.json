@@ -763,6 +763,16 @@
    "open": "one machine with a real GPU for the second E08 host (two-machine run; only one Apple M1 Pro integrated-Metal host was measured; second host and discrete/non-Apple GPU class remain unrun)",
    "reviewer": "wren"
   },
+  "F03": {
+   "at": "2026-12-31T21:59:26Z",
+   "author": "helium-y03",
+   "commit": "306b8359675a1e37b0e25a18f7d0af970ce7ab32",
+   "evidence": "docs/v0.1.0/evidence/orders/F03/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: live_metal_and_parallel.m runs matched Metal/NEON/pthreads kernels rather than emitting them from packages/dispatch_live @gpu via slime-gpu; stage_top8_groups uses serial lid==0 scan and stage_tick_noop omits GPU-event delta mutation; WebGPU browser path unrun on reference GPUs; f02_proof_first.py and tools/ci.sh not re-run (dispatch_live untouched). Also open: hardware: the reference graphics chips for the million point run",
+   "reviewer": "helium-birch",
+   "second": "helium-aspen"
+  },
   "G01": {
    "at": "2026-12-30T11:55:09Z",
    "author": "g01-builder",
@@ -1337,21 +1347,6 @@
   }
  },
  "review": {
-  "F03": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/F03-execute-one-source-everywhere",
-   "commit": "1c8ad699e9b41c0f2c0dd14fef0d9481205b02ea",
-   "evidence": "docs/v0.1.0/evidence/orders/F03/README.md",
-   "returned": "PR #542 (8e2eaa37): (1) Live Metal 4 GPU race condition in bench/v010/f03/live_metal_and_parallel.m:288-301 (stage_render_resident): dispatched across 2 threadgroups (256 threads) with NO barrier between all threads clearing rgb[off]=12 and gid==0 writing top-8 pixels (24,192,255) \u2014 reproduced rgb_exact=0 all_exact=0 live on Apple M5 Max during verify_f03.mjs; (2) Blind adversarial test review_birch_f03_adversarial.mjs (10/13 passed, 3 failed) caught 3 fail-closed bugs in apps/dispatch/compute/live-graph.mjs: (a) limits.maxGpuBufferBytes=NaN bypasses budget check (est > NaN is false); (b) forced mode='browser_wasm' without wasmDispatch silently falls back to JS loop; (c) inspectFirstDivergence accepts workgroupSize<=0 producing Infinity/NaN.",
-   "since": "2026-12-31T21:37:21Z",
-   "submitted": "2026-12-31T21:57:11Z",
-   "writes": [
-    "apps/dispatch/compute",
-    "apps/dispatch/web",
-    "bench/v010/f03",
-    "docs/v0.1.0/evidence/orders/F03"
-   ]
-  },
   "M04": {
    "agent": "helium-g08",
    "branch": "v0.1.0/work/M04-spread-one-program-across-many-machines",
