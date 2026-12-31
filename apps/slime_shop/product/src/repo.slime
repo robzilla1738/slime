@@ -1,0 +1,927 @@
+//! Typed SQLite repository, versioned transactional migrations, idempotency,
+//! transactional outbox, pending-work recovery, and request-to-task trace store
+//! for the X08 end-to-end Slime Shop product.
+
+use db.{MigrationEntry, ProviderSemantics, fnv1a_32, validate_migration_plan}
+use db_sqlite.{exec_sql, read_schema_version}
+use shop_catalog.{opening_stock}
+use crypto.{sha256, ct_eq_bytes}
+use web.{bytes_to_hex}
+
+pub const MIG_V1_CANON: str = "v1:meta+balance+receipts+sessions+events+principals"
+pub const MIG_V2_CANON: str = "v2:receipts_tenant_idemp_trace+events_outbox+pending_work+request_traces"
+pub const SCHEMA_MAX_DL: u64 = 18446744073709551615u64
+
+@copy
+pub struct BalanceRow {
+    pub stock: i64,
+    pub reserved: i64,
+    pub ledger: i64,
+}
+
+@copy
+pub struct MigrationStatus {
+    pub schema_version: i64,
+    pub boot_seq: u64,
+    pub recovered_pending: u64,
+    pub transactional_ddl: bool,
+}
+
+pub struct PrincipalRow {
+    pub principal_id: String,
+    pub tenant_id: String,
+    pub role: String,
+    pub token_hash: String,
+}
+
+pub struct OrderRow {
+    pub id: i64,
+    pub sku: i64,
+    pub qty: i64,
+    pub amount: i64,
+    pub tenant_id: String,
+    pub idemp_key: String,
+    pub request_id: i64,
+    pub task_id: i64,
+    pub traceparent: String,
+    pub raw_json: Vec<u8>,
+}
+
+pub struct SessionRow {
+    pub sid: String,
+    pub csrf: String,
+    pub tenant_id: String,
+    pub role: String,
+    pub is_new: bool,
+    pub flash_code: i64,
+    pub flash_id: String,
+    pub flash_sku: String,
+    pub flash_qty: String,
+}
+
+pub struct EventRow {
+    pub seq: u64,
+    pub event_kind: String,
+    pub tenant_id: String,
+    pub request_id: i64,
+    pub task_id: i64,
+    pub payload: String,
+}
+
+pub struct TraceRow {
+    pub request_id: i64,
+    pub task_id: i64,
+    pub tx_id: i64,
+    pub traceparent: String,
+    pub method: String,
+    pub path: String,
+    pub tenant_id: String,
+    pub status: i64,
+    pub latency_us: i64,
+    pub outcome: String,
+    pub event_seq: i64,
+    pub schema_version: i64,
+}
+
+pub fn token_sha256_hex(raw: str) -> String {
+    let d = sha256(raw.as_bytes())
+    bytes_to_hex(d.bytes[0usize..32usize])
+}
+
+pub fn hash_order_payload(sku: u32, qty: u32) -> String {
+    let mut s = String.new()
+    s.push_u64_dec(sku.to_u64())
+    s.push_str(":")
+    s.push_u64_dec(qty.to_u64())
+    let d = sha256(s.as_bytes())
+    bytes_to_hex(d.bytes[0usize..32usize])
+}
+
+pub fn push_i64_dec(mut out: String, val: i64) {
+    if val < 0i64 {
+        out.push_str("-")
+        let mag = (0i64 - (val + 1i64)).to_u64() + 1u64
+        out.push_u64_dec(mag)
+        return
+    }
+    out.push_u64_dec(val.to_u64())
+}
+
+pub fn read_cell_str(rr: DbRows, row: u32, col: u32, fallback: str) -> String uses { Db } {
+    match rr.cell_bytes(row, col) {
+        Ok(bs) => match str.from_utf8(bs.as_slice()) {
+            Ok(s) => s,
+            Err(_) => String.from(fallback),
+        },
+        Err(_) => String.from(fallback),
+    }
+}
+
+fn migration_checksum(version: u32) -> u32 {
+    if version == 1u32 {
+        fnv1a_32(MIG_V1_CANON.as_bytes())
+    } else {
+        fnv1a_32(MIG_V2_CANON.as_bytes())
+    }
+}
+
+fn check_plan(target: i64) -> bool {
+    let c1 = MigrationEntry { version: 1u32, checksum: migration_checksum(1u32) }
+    if target <= 1i64 {
+        return validate_migration_plan(1u32, [c1])
+    }
+    let c2 = MigrationEntry { version: 2u32, checksum: migration_checksum(2u32) }
+    validate_migration_plan(2u32, [c1, c2])
+}
+
+fn exec_ok(conn: DbConn, sql: str, dl: u64) -> bool uses { Db } {
+    exec_sql(conn, sql, dl).is_ok()
+}
+
+fn record_migration(conn: DbConn, version: i64, checksum: u32, dl: u64) -> bool uses { Db } {
+    if !exec_ok(conn, "CREATE TABLE IF NOT EXISTS _slime_schema_version (id INTEGER PRIMARY KEY, version INTEGER NOT NULL)", dl) {
+        return false
+    }
+    if !exec_ok(conn, "CREATE TABLE IF NOT EXISTS _slime_migrations (version INTEGER PRIMARY KEY, checksum INTEGER NOT NULL)", dl) {
+        return false
+    }
+    let mut ok_ver = false
+    match conn.prepare("INSERT INTO _slime_schema_version (id, version) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version") {
+        Ok(st) => {
+            if st.bind_i64(1i32, version).is_ok() {
+                ok_ver = st.exec(dl).is_ok()
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    if !ok_ver { return false }
+    let mut ok_mig = false
+    match conn.prepare("INSERT INTO _slime_migrations (version, checksum) VALUES (?, ?) ON CONFLICT(version) DO UPDATE SET checksum = excluded.checksum") {
+        Ok(st) => {
+            if st.bind_i64(1i32, version).is_ok() && st.bind_i64(2i32, checksum.to_u64().to_i64()).is_ok() {
+                ok_mig = st.exec(dl).is_ok()
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    ok_mig
+}
+
+fn verify_stored_checksums(conn: DbConn, current: i64, dl: u64) -> bool uses { Db } {
+    if current <= 0i64 { return true }
+    let mut ok = true
+    let mut seen = 0i64
+    match conn.prepare("SELECT version, checksum FROM _slime_migrations ORDER BY version ASC") {
+        Ok(st) => {
+            match st.query(dl) {
+                Ok(rr) => {
+                    let n = rr.row_count()
+                    let mut i = 0u32
+                    while i < n {
+                        let v = match rr.cell_i64(i, 0u32) { Ok(x) => x, Err(_) => { ok = false; 0i64 } }
+                        let c = match rr.cell_i64(i, 1u32) { Ok(x) => x, Err(_) => { ok = false; 0i64 } }
+                        if v == 1i64 || v == 2i64 {
+                            let expected = migration_checksum(v.to_u64().to_u32()).to_u64().to_i64()
+                            if c != expected { ok = false }
+                            seen = seen + 1i64
+                        }
+                        i = i + 1u32
+                    }
+                    let _ = rr.free()
+                }
+                Err(_) => { ok = false }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => { ok = false }
+    }
+    ok && seen >= 1i64
+}
+
+fn apply_v1_in_tx(conn: DbConn, dl: u64) -> bool uses { Db } {
+    let mut init_bal_ok = false
+    let ok = exec_ok(conn, "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, val INTEGER NOT NULL)", dl)
+        && exec_ok(conn, "INSERT OR IGNORE INTO meta(key, val) VALUES ('boot_seq', 0)", dl)
+        && exec_ok(conn, "INSERT OR IGNORE INTO meta(key, val) VALUES ('sid_seq', 0)", dl)
+        && exec_ok(conn, "CREATE TABLE IF NOT EXISTS balance(singleton INTEGER PRIMARY KEY CHECK(singleton=1), stock INTEGER NOT NULL CHECK(stock>=0), reserved INTEGER NOT NULL CHECK(reserved>=0), ledger INTEGER NOT NULL CHECK(ledger>=0))", dl)
+        && exec_ok(conn, "CREATE TABLE IF NOT EXISTS receipts(id INTEGER PRIMARY KEY CHECK(id>0), sku INTEGER NOT NULL, qty INTEGER NOT NULL CHECK(qty>0), amount INTEGER NOT NULL, response BLOB NOT NULL)", dl)
+        && exec_ok(conn, "CREATE TABLE IF NOT EXISTS sessions(sid TEXT PRIMARY KEY, csrf TEXT NOT NULL, tenant_id TEXT NOT NULL, role TEXT NOT NULL, flash_code INTEGER NOT NULL, flash_id TEXT NOT NULL, flash_sku TEXT NOT NULL, flash_qty TEXT NOT NULL, created_ns INTEGER NOT NULL)", dl)
+        && exec_ok(conn, "CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL, payload TEXT NOT NULL)", dl)
+        && exec_ok(conn, "CREATE TABLE IF NOT EXISTS principals(principal_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, role TEXT NOT NULL, token_hash TEXT NOT NULL)", dl)
+    if !ok { return false }
+    match conn.prepare("INSERT OR IGNORE INTO balance(singleton, stock, reserved, ledger) VALUES (1, ?, 0, 0)") {
+        Ok(st) => {
+            if st.bind_i64(1i32, opening_stock().to_u64().to_i64()).is_ok() {
+                init_bal_ok = st.exec(dl).is_ok()
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    if !init_bal_ok { return false }
+    record_migration(conn, 1i64, migration_checksum(1u32), dl)
+}
+
+fn apply_v2_in_tx(conn: DbConn, fail_migration: bool, dl: u64) -> bool uses { Db } {
+    let ok = exec_ok(conn, "ALTER TABLE receipts ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'tenant-a'", dl)
+        && exec_ok(conn, "ALTER TABLE receipts ADD COLUMN idemp_key TEXT NOT NULL DEFAULT ''", dl)
+        && exec_ok(conn, "ALTER TABLE receipts ADD COLUMN req_hash TEXT NOT NULL DEFAULT ''", dl)
+        && exec_ok(conn, "ALTER TABLE receipts ADD COLUMN request_id INTEGER NOT NULL DEFAULT 0", dl)
+        && exec_ok(conn, "ALTER TABLE receipts ADD COLUMN task_id INTEGER NOT NULL DEFAULT 0", dl)
+        && exec_ok(conn, "ALTER TABLE receipts ADD COLUMN traceparent TEXT NOT NULL DEFAULT ''", dl)
+        && exec_ok(conn, "CREATE UNIQUE INDEX IF NOT EXISTS idx_receipts_tenant_idemp ON receipts(tenant_id, idemp_key) WHERE idemp_key != ''", dl)
+        && exec_ok(conn, "ALTER TABLE events ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'tenant-a'", dl)
+        && exec_ok(conn, "ALTER TABLE events ADD COLUMN request_id INTEGER NOT NULL DEFAULT 0", dl)
+        && exec_ok(conn, "ALTER TABLE events ADD COLUMN task_id INTEGER NOT NULL DEFAULT 0", dl)
+        && exec_ok(conn, "ALTER TABLE events ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0", dl)
+        && exec_ok(conn, "CREATE TABLE IF NOT EXISTS pending_work(id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT NOT NULL, order_id INTEGER NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, request_id INTEGER NOT NULL, task_id INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, payload TEXT NOT NULL, UNIQUE(order_id, kind))", dl)
+        && exec_ok(conn, "CREATE TABLE IF NOT EXISTS request_traces(request_id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, tx_id INTEGER NOT NULL, traceparent TEXT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, tenant_id TEXT NOT NULL, status INTEGER NOT NULL, latency_us INTEGER NOT NULL, outcome TEXT NOT NULL, event_seq INTEGER NOT NULL, schema_version INTEGER NOT NULL)", dl)
+    if !ok { return false }
+    if fail_migration {
+        // Deliberately invalid DDL AFTER ALTER TABLE/CREATE TABLE to prove full atomic rollback.
+        if !exec_ok(conn, "CREATE TABLE __broken_upgrade (id INTEGER PRIMARY KEY; INVALID SQL", dl) {
+            return false
+        }
+    }
+    record_migration(conn, 2i64, migration_checksum(2u32), dl)
+}
+
+fn upsert_principal(conn: DbConn, pid: str, tenant_id: str, role: str, raw_token: str, dl: u64) -> bool uses { Db } {
+    if raw_token.len() == 0usize { return true }
+    let digest = token_sha256_hex(raw_token)
+    let mut ok = false
+    match conn.prepare("INSERT INTO principals(principal_id, tenant_id, role, token_hash) VALUES (?, ?, ?, ?) ON CONFLICT(principal_id) DO UPDATE SET tenant_id = excluded.tenant_id, role = excluded.role, token_hash = excluded.token_hash") {
+        Ok(st) => {
+            if st.bind_text(1i32, pid).is_ok()
+                && st.bind_text(2i32, tenant_id).is_ok()
+                && st.bind_text(3i32, role).is_ok()
+                && st.bind_text(4i32, digest.as_str()).is_ok()
+            {
+                ok = st.exec(dl).is_ok()
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    ok
+}
+
+fn bump_boot_seq(conn: DbConn, dl: u64) -> Option<u64> uses { Db } {
+    if !exec_ok(conn, "UPDATE meta SET val = val + 1 WHERE key = 'boot_seq'", dl) {
+        return None
+    }
+    let mut out: Option<u64> = None
+    match conn.prepare("SELECT val FROM meta WHERE key = 'boot_seq'") {
+        Ok(st) => {
+            match st.query(dl) {
+                Ok(rr) => {
+                    if rr.row_count() == 1u32 {
+                        if let Ok(v) = rr.cell_i64(0u32, 0u32) {
+                            if v >= 0i64 { out = Some(v.to_u64()) }
+                        }
+                    }
+                    let _ = rr.free()
+                }
+                Err(_) => {}
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    out
+}
+
+pub fn recover_pending_work(conn: DbConn, dl: u64) -> u64 uses { Db } {
+    let mut ids: Vec<i64> = Vec.new()
+    let mut tenants: Vec<String> = Vec.new()
+    let mut orders: Vec<i64> = Vec.new()
+    let mut reqs: Vec<i64> = Vec.new()
+    let mut tasks_v: Vec<i64> = Vec.new()
+    let mut payloads: Vec<String> = Vec.new()
+    match conn.prepare("SELECT id, tenant_id, order_id, request_id, task_id, payload FROM pending_work WHERE status = 'pending' ORDER BY id ASC") {
+        Ok(st) => {
+            match st.query(dl) {
+                Ok(rr) => {
+                    let n = rr.row_count()
+                    let mut i = 0u32
+                    while i < n {
+                        let id = match rr.cell_i64(i, 0u32) { Ok(v) => v, Err(_) => 0i64 }
+                        let tid = read_cell_str(rr, i, 1u32, "tenant-a")
+                        let oid = match rr.cell_i64(i, 2u32) { Ok(v) => v, Err(_) => 0i64 }
+                        let rid = match rr.cell_i64(i, 3u32) { Ok(v) => v, Err(_) => 0i64 }
+                        let tk = match rr.cell_i64(i, 4u32) { Ok(v) => v, Err(_) => 0i64 }
+                        let pay = read_cell_str(rr, i, 5u32, "{}")
+                        if id > 0i64 {
+                            ids.push(id)
+                            tenants.push(tid)
+                            orders.push(oid)
+                            reqs.push(rid)
+                            tasks_v.push(tk)
+                            payloads.push(pay)
+                        }
+                        i = i + 1u32
+                    }
+                    let _ = rr.free()
+                }
+                Err(_) => {}
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => { return 0u64 }
+    }
+    let mut recovered = 0u64
+    let mut k = 0usize
+    while k < ids.len() {
+        let _ = orders[k]
+        let ok = complete_pending_item(
+            conn,
+            ids[k],
+            tenants[k].as_str(),
+            reqs[k],
+            tasks_v[k],
+            payloads[k].as_str(),
+            dl,
+        )
+        if ok { recovered = recovered + 1u64 }
+        k = k + 1usize
+    }
+    recovered
+}
+
+pub fn complete_pending_item(
+    conn: DbConn,
+    work_id: i64,
+    tenant_id: str,
+    request_id: i64,
+    task_id: i64,
+    payload: str,
+    dl: u64,
+) -> bool uses { Db } {
+    let tx = match conn.begin_tx(dl) { Ok(t) => t, Err(_) => { return false } }
+    let mut updated = 0u64
+    match conn.prepare("UPDATE pending_work SET status = 'done', attempts = attempts + 1 WHERE id = ? AND status = 'pending'") {
+        Ok(st) => {
+            if st.bind_i64(1i32, work_id).is_ok() {
+                if let Ok(n) = st.exec(dl) { updated = n }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    if updated != 1u64 {
+        let _ = tx.rollback()
+        return false
+    }
+    let mut ev_ok = false
+    match conn.prepare("INSERT INTO events(event, payload, tenant_id, request_id, task_id, delivered) VALUES ('order_fulfilled', ?, ?, ?, ?, 1)") {
+        Ok(st) => {
+            if st.bind_text(1i32, payload).is_ok()
+                && st.bind_text(2i32, tenant_id).is_ok()
+                && st.bind_i64(3i32, request_id).is_ok()
+                && st.bind_i64(4i32, task_id).is_ok()
+            {
+                if let Ok(n) = st.exec(dl) { ev_ok = n == 1u64 }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    if !ev_ok {
+        let _ = tx.rollback()
+        return false
+    }
+    tx.commit().is_ok()
+}
+
+pub fn complete_pending_for_order(conn: DbConn, order_id: i64, dl: u64) -> bool uses { Db } {
+    let mut work_id = 0i64
+    let mut tenant_id = String.new()
+    let mut req_id = 0i64
+    let mut task_id = 0i64
+    let mut payload = String.new()
+    match conn.prepare("SELECT id, tenant_id, request_id, task_id, payload FROM pending_work WHERE order_id = ? AND kind = 'fulfill' AND status = 'pending'") {
+        Ok(st) => {
+            if st.bind_i64(1i32, order_id).is_ok() {
+                match st.query(dl) {
+                    Ok(rr) => {
+                        if rr.row_count() == 1u32 {
+                            if let Ok(v) = rr.cell_i64(0u32, 0u32) { work_id = v }
+                            tenant_id = read_cell_str(rr, 0u32, 1u32, "tenant-a")
+                            if let Ok(v) = rr.cell_i64(0u32, 2u32) { req_id = v }
+                            if let Ok(v) = rr.cell_i64(0u32, 3u32) { task_id = v }
+                            payload = read_cell_str(rr, 0u32, 4u32, "{}")
+                        }
+                        let _ = rr.free()
+                    }
+                    Err(_) => {}
+                }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => { return false }
+    }
+    if work_id == 0i64 { return false }
+    complete_pending_item(conn, work_id, tenant_id.as_str(), req_id, task_id, payload.as_str(), dl)
+}
+
+pub fn init_and_migrate(
+    db_path: str,
+    schema_target: i64,
+    fail_migration: bool,
+    admin_token: str,
+    tenant_a_token: str,
+    tenant_b_token: str,
+    viewer_token: str,
+) -> Result<MigrationStatus, String> uses { Db } {
+    if schema_target < 1i64 || schema_target > 2i64 {
+        return Err(String.from("invalid_schema_target"))
+    }
+    if !check_plan(schema_target) {
+        return Err(String.from("invalid_migration_plan"))
+    }
+    let sem = ProviderSemantics.for_dialect(.Sqlite)
+    if !sem.transactional_ddl {
+        return Err(String.from("non_transactional_ddl"))
+    }
+    let dl = SCHEMA_MAX_DL
+    let conn = match Db.open(db_path, dl) {
+        Ok(c) => c,
+        Err(_) => { return Err(String.from("db_open_failed")) }
+    }
+    let _ = conn.set_busy_deadline(dl)
+
+    let current = match read_schema_version(conn, dl) {
+        Ok(v) => v,
+        Err(_) => 0i64,
+    }
+    if current > 0i64 && !verify_stored_checksums(conn, current, dl) {
+        let _ = conn.close()
+        return Err(String.from("migration_checksum_mismatch"))
+    }
+    if current > schema_target {
+        let _ = conn.close()
+        return Err(String.from("schema_newer_than_binary"))
+    }
+
+    let mut effective_ver = current
+    if current == 0i64 {
+        let tx = match conn.begin_tx(dl) {
+            Ok(t) => t,
+            Err(_) => { let _ = conn.close(); return Err(String.from("begin_tx_v1_failed")) }
+        }
+        if !apply_v1_in_tx(conn, dl) {
+            let _ = tx.rollback()
+            let _ = conn.close()
+            return Err(String.from("migration_v1_failed_rolled_back"))
+        }
+        if tx.commit().is_err() {
+            let _ = conn.close()
+            return Err(String.from("commit_v1_failed"))
+        }
+        effective_ver = 1i64
+    }
+
+    if schema_target >= 2i64 && effective_ver < 2i64 {
+        let tx2 = match conn.begin_tx(dl) {
+            Ok(t) => t,
+            Err(_) => { let _ = conn.close(); return Err(String.from("begin_tx_v2_failed")) }
+        }
+        if !apply_v2_in_tx(conn, fail_migration, dl) {
+            let _ = tx2.rollback()
+            let _ = conn.close()
+            return Err(String.from("migration_v2_failed_rolled_back"))
+        }
+        if tx2.commit().is_err() {
+            let _ = conn.close()
+            return Err(String.from("commit_v2_failed"))
+        }
+        effective_ver = 2i64
+    } else if fail_migration {
+        // Explicit fail-migration requested even at target version: run a failing DDL tx and roll back.
+        let txf = match conn.begin_tx(dl) {
+            Ok(t) => t,
+            Err(_) => { let _ = conn.close(); return Err(String.from("begin_tx_fail_probe")) }
+        }
+        let ok_probe = exec_ok(conn, "CREATE TABLE __broken_v3 (id INTEGER PRIMARY KEY)", dl)
+            && exec_ok(conn, "CREATE TABLE __broken_v3_bad (id INTEGER; INVALID SQL", dl)
+        if !ok_probe {
+            let _ = txf.rollback()
+            let _ = conn.close()
+            return Err(String.from("migration_v3_failed_rolled_back"))
+        }
+        let _ = txf.rollback()
+        let _ = conn.close()
+        return Err(String.from("migration_v3_failed_rolled_back"))
+    }
+
+    let seed_tx = match conn.begin_tx(dl) {
+        Ok(t) => t,
+        Err(_) => { let _ = conn.close(); return Err(String.from("begin_seed_failed")) }
+    }
+    let seed_ok = upsert_principal(conn, "operator", "*", "operator", admin_token, dl)
+        && upsert_principal(conn, "tenant-a-user", "tenant-a", "customer", tenant_a_token, dl)
+        && upsert_principal(conn, "tenant-b-user", "tenant-b", "customer", tenant_b_token, dl)
+        && upsert_principal(conn, "tenant-a-viewer", "tenant-a", "readonly", viewer_token, dl)
+    if !seed_ok {
+        let _ = seed_tx.rollback()
+        let _ = conn.close()
+        return Err(String.from("principal_seed_failed"))
+    }
+    let boot_seq = match bump_boot_seq(conn, dl) {
+        Some(v) => v,
+        None => {
+            let _ = seed_tx.rollback()
+            let _ = conn.close()
+            return Err(String.from("boot_seq_failed"))
+        }
+    }
+    if seed_tx.commit().is_err() {
+        let _ = conn.close()
+        return Err(String.from("commit_seed_failed"))
+    }
+
+    let recovered = if effective_ver >= 2i64 { recover_pending_work(conn, dl) } else { 0u64 }
+    let _ = conn.close()
+    Ok(MigrationStatus {
+        schema_version: effective_ver,
+        boot_seq,
+        recovered_pending: recovered,
+        transactional_ddl: sem.transactional_ddl,
+    })
+}
+
+pub fn lookup_principal_by_token(conn: DbConn, raw_token: str, dl: u64) -> Option<PrincipalRow> uses { Db } {
+    if raw_token.len() == 0usize { return None }
+    let cand_hex = token_sha256_hex(raw_token)
+    let cand_bytes = cand_hex.as_bytes()
+    let mut found: Option<PrincipalRow> = None
+    match conn.prepare("SELECT principal_id, tenant_id, role, token_hash FROM principals") {
+        Ok(st) => {
+            match st.query(dl) {
+                Ok(rr) => {
+                    let n = rr.row_count()
+                    let mut i = 0u32
+                    while i < n {
+                        let pid = read_cell_str(rr, i, 0u32, "")
+                        let tid = read_cell_str(rr, i, 1u32, "")
+                        let role = read_cell_str(rr, i, 2u32, "")
+                        let th = read_cell_str(rr, i, 3u32, "")
+                        if ct_eq_bytes(th.as_bytes(), cand_bytes) {
+                            found = Some(PrincipalRow { principal_id: pid, tenant_id: tid, role, token_hash: th })
+                        }
+                        i = i + 1u32
+                    }
+                    let _ = rr.free()
+                }
+                Err(_) => {}
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    found
+}
+
+pub fn load_balance(conn: DbConn, dl: u64) -> Option<BalanceRow> uses { Db } {
+    let mut out: Option<BalanceRow> = None
+    match conn.prepare("SELECT stock, reserved, ledger FROM balance WHERE singleton = 1") {
+        Ok(st) => {
+            match st.query(dl) {
+                Ok(rr) => {
+                    if rr.row_count() == 1u32 {
+                        let c0 = rr.cell_i64(0u32, 0u32)
+                        let c1 = rr.cell_i64(0u32, 1u32)
+                        let c2 = rr.cell_i64(0u32, 2u32)
+                        match c0 {
+                            Ok(stock) => match c1 {
+                                Ok(reserved) => match c2 {
+                                    Ok(ledger) => { out = Some(BalanceRow { stock, reserved, ledger }) }
+                                    Err(_) => {}
+                                }
+                                Err(_) => {}
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    let _ = rr.free()
+                }
+                Err(_) => {}
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    out
+}
+
+pub fn load_order(conn: DbConn, schema_ver: i64, order_id: u32, dl: u64) -> Option<OrderRow> uses { Db } {
+    let sql = if schema_ver >= 2i64 {
+        "SELECT id, sku, qty, amount, tenant_id, idemp_key, request_id, task_id, traceparent, response FROM receipts WHERE id = ?"
+    } else {
+        "SELECT id, sku, qty, amount, response FROM receipts WHERE id = ?"
+    }
+    let mut out: Option<OrderRow> = None
+    match conn.prepare(sql) {
+        Ok(st) => {
+            if st.bind_i64(1i32, order_id.to_u64().to_i64()).is_ok() {
+                match st.query(dl) {
+                    Ok(rr) => {
+                        if rr.row_count() == 1u32 {
+                            let id = match rr.cell_i64(0u32, 0u32) { Ok(v) => v, Err(_) => 0i64 }
+                            let sku = match rr.cell_i64(0u32, 1u32) { Ok(v) => v, Err(_) => 0i64 }
+                            let qty = match rr.cell_i64(0u32, 2u32) { Ok(v) => v, Err(_) => 0i64 }
+                            let amount = match rr.cell_i64(0u32, 3u32) { Ok(v) => v, Err(_) => 0i64 }
+                            if schema_ver >= 2i64 {
+                                let tid = read_cell_str(rr, 0u32, 4u32, "tenant-a")
+                                let ik = read_cell_str(rr, 0u32, 5u32, "")
+                                let rid = match rr.cell_i64(0u32, 6u32) { Ok(v) => v, Err(_) => 0i64 }
+                                let tk = match rr.cell_i64(0u32, 7u32) { Ok(v) => v, Err(_) => 0i64 }
+                                let tp = read_cell_str(rr, 0u32, 8u32, "")
+                                if let Ok(raw_json) = rr.cell_bytes(0u32, 9u32) {
+                                    out = Some(OrderRow { id, sku, qty, amount, tenant_id: tid, idemp_key: ik, request_id: rid, task_id: tk, traceparent: tp, raw_json })
+                                }
+                            } else {
+                                if let Ok(raw_json) = rr.cell_bytes(0u32, 4u32) {
+                                    out = Some(OrderRow { id, sku, qty, amount, tenant_id: String.from("tenant-a"), idemp_key: String.new(), request_id: 0i64, task_id: 0i64, traceparent: String.new(), raw_json })
+                                }
+                            }
+                        }
+                        let _ = rr.free()
+                    }
+                    Err(_) => {}
+                }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    out
+}
+
+pub fn list_recent_orders_for_tenant(conn: DbConn, schema_ver: i64, tenant_id: str, dl: u64) -> Vec<OrderRow> uses { Db } {
+    let mut rows: Vec<OrderRow> = Vec.new()
+    let is_all = tenant_id == "*"
+    let sql = if schema_ver >= 2i64 {
+        if is_all {
+            "SELECT id, sku, qty, amount, tenant_id FROM receipts ORDER BY id DESC LIMIT 20"
+        } else {
+            "SELECT id, sku, qty, amount, tenant_id FROM receipts WHERE tenant_id = ? ORDER BY id DESC LIMIT 20"
+        }
+    } else {
+        "SELECT id, sku, qty, amount FROM receipts ORDER BY id DESC LIMIT 20"
+    }
+    match conn.prepare(sql) {
+        Ok(st) => {
+            let bind_ok = if schema_ver >= 2i64 && !is_all { st.bind_text(1i32, tenant_id).is_ok() } else { true }
+            if bind_ok {
+                match st.query(dl) {
+                    Ok(rr) => {
+                        let n = rr.row_count()
+                        let mut i = 0u32
+                        while i < n {
+                            let id = match rr.cell_i64(i, 0u32) { Ok(v) => v, Err(_) => 0i64 }
+                            let sku = match rr.cell_i64(i, 1u32) { Ok(v) => v, Err(_) => 0i64 }
+                            let qty = match rr.cell_i64(i, 2u32) { Ok(v) => v, Err(_) => 0i64 }
+                            let amount = match rr.cell_i64(i, 3u32) { Ok(v) => v, Err(_) => 0i64 }
+                            let tid = if schema_ver >= 2i64 { read_cell_str(rr, i, 4u32, "tenant-a") } else { String.from("tenant-a") }
+                            rows.push(OrderRow { id, sku, qty, amount, tenant_id: tid, idemp_key: String.new(), request_id: 0i64, task_id: 0i64, traceparent: String.new(), raw_json: Vec.new() })
+                            i = i + 1u32
+                        }
+                        let _ = rr.free()
+                    }
+                    Err(_) => {}
+                }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    rows
+}
+
+pub fn count_table(conn: DbConn, sql: str, dl: u64) -> i64 uses { Db } {
+    let mut count = -1i64
+    match conn.prepare(sql) {
+        Ok(st) => {
+            match st.query(dl) {
+                Ok(rr) => {
+                    if rr.row_count() == 1u32 {
+                        if let Ok(v) = rr.cell_i64(0u32, 0u32) { count = v }
+                    }
+                    let _ = rr.free()
+                }
+                Err(_) => {}
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    count
+}
+
+pub fn record_request_trace(conn: DbConn, schema_ver: i64, row: TraceRow, dl: u64) uses { Db } {
+    if schema_ver < 2i64 { return }
+    match conn.prepare("INSERT INTO request_traces(request_id, task_id, tx_id, traceparent, method, path, tenant_id, status, latency_us, outcome, event_seq, schema_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(request_id) DO UPDATE SET status=excluded.status, latency_us=excluded.latency_us, outcome=excluded.outcome, event_seq=excluded.event_seq") {
+        Ok(st) => {
+            if st.bind_i64(1i32, row.request_id).is_ok()
+                && st.bind_i64(2i32, row.task_id).is_ok()
+                && st.bind_i64(3i32, row.tx_id).is_ok()
+                && st.bind_text(4i32, row.traceparent.as_str()).is_ok()
+                && st.bind_text(5i32, row.method.as_str()).is_ok()
+                && st.bind_text(6i32, row.path.as_str()).is_ok()
+                && st.bind_text(7i32, row.tenant_id.as_str()).is_ok()
+                && st.bind_i64(8i32, row.status).is_ok()
+                && st.bind_i64(9i32, row.latency_us).is_ok()
+                && st.bind_text(10i32, row.outcome.as_str()).is_ok()
+                && st.bind_i64(11i32, row.event_seq).is_ok()
+                && st.bind_i64(12i32, row.schema_version).is_ok()
+            {
+                let _ = st.exec(dl)
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+}
+
+pub fn load_trace_by_request(conn: DbConn, schema_ver: i64, req_id: u64, dl: u64) -> Option<TraceRow> uses { Db } {
+    if schema_ver < 2i64 || req_id > 9223372036854775807u64 { return None }
+    let mut out: Option<TraceRow> = None
+    match conn.prepare("SELECT request_id, task_id, tx_id, traceparent, method, path, tenant_id, status, latency_us, outcome, event_seq, schema_version FROM request_traces WHERE request_id = ?") {
+        Ok(st) => {
+            if st.bind_i64(1i32, req_id.to_i64()).is_ok() {
+                match st.query(dl) {
+                    Ok(rr) => {
+                        if rr.row_count() == 1u32 {
+                            out = Some(read_trace_row(rr, 0u32))
+                        }
+                        let _ = rr.free()
+                    }
+                    Err(_) => {}
+                }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    out
+}
+
+pub fn list_recent_traces(conn: DbConn, schema_ver: i64, dl: u64) -> Vec<TraceRow> uses { Db } {
+    let mut out: Vec<TraceRow> = Vec.new()
+    if schema_ver < 2i64 { return out }
+    match conn.prepare("SELECT request_id, task_id, tx_id, traceparent, method, path, tenant_id, status, latency_us, outcome, event_seq, schema_version FROM request_traces ORDER BY request_id DESC LIMIT 32") {
+        Ok(st) => {
+            match st.query(dl) {
+                Ok(rr) => {
+                    let n = rr.row_count()
+                    let mut i = 0u32
+                    while i < n {
+                        out.push(read_trace_row(rr, i))
+                        i = i + 1u32
+                    }
+                    let _ = rr.free()
+                }
+                Err(_) => {}
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    out
+}
+
+fn read_trace_row(rr: DbRows, i: u32) -> TraceRow uses { Db } {
+    TraceRow {
+        request_id: match rr.cell_i64(i, 0u32) { Ok(v) => v, Err(_) => 0i64 },
+        task_id: match rr.cell_i64(i, 1u32) { Ok(v) => v, Err(_) => 0i64 },
+        tx_id: match rr.cell_i64(i, 2u32) { Ok(v) => v, Err(_) => 0i64 },
+        traceparent: read_cell_str(rr, i, 3u32, ""),
+        method: read_cell_str(rr, i, 4u32, ""),
+        path: read_cell_str(rr, i, 5u32, ""),
+        tenant_id: read_cell_str(rr, i, 6u32, ""),
+        status: match rr.cell_i64(i, 7u32) { Ok(v) => v, Err(_) => 0i64 },
+        latency_us: match rr.cell_i64(i, 8u32) { Ok(v) => v, Err(_) => 0i64 },
+        outcome: read_cell_str(rr, i, 9u32, ""),
+        event_seq: match rr.cell_i64(i, 10u32) { Ok(v) => v, Err(_) => 0i64 },
+        schema_version: match rr.cell_i64(i, 11u32) { Ok(v) => v, Err(_) => 0i64 },
+    }
+}
+
+pub fn list_events_since(conn: DbConn, schema_ver: i64, tenant_id: str, since_seq: u64, dl: u64) -> Vec<EventRow> uses { Db } {
+    let mut out: Vec<EventRow> = Vec.new()
+    let clamped = if since_seq > 9223372036854775807u64 { 9223372036854775807u64 } else { since_seq }
+    let is_all = tenant_id == "*"
+    let sql = if schema_ver >= 2i64 {
+        if is_all {
+            "SELECT seq, event, payload, tenant_id, request_id, task_id FROM events WHERE seq > ? ORDER BY seq ASC LIMIT 32"
+        } else {
+            "SELECT seq, event, payload, tenant_id, request_id, task_id FROM events WHERE seq > ? AND tenant_id = ? ORDER BY seq ASC LIMIT 32"
+        }
+    } else {
+        "SELECT seq, event, payload FROM events WHERE seq > ? ORDER BY seq ASC LIMIT 32"
+    }
+    match conn.prepare(sql) {
+        Ok(st) => {
+            let bind_ok = if schema_ver >= 2i64 && !is_all {
+                st.bind_i64(1i32, clamped.to_i64()).is_ok() && st.bind_text(2i32, tenant_id).is_ok()
+            } else {
+                st.bind_i64(1i32, clamped.to_i64()).is_ok()
+            }
+            if bind_ok {
+                match st.query(dl) {
+                    Ok(rr) => {
+                        let n = rr.row_count()
+                        let mut i = 0u32
+                        while i < n {
+                            let seq = match rr.cell_i64(i, 0u32) { Ok(v) => if v >= 0i64 { v.to_u64() } else { clamped }, Err(_) => clamped }
+                            let ek = read_cell_str(rr, i, 1u32, "order")
+                            let pay = read_cell_str(rr, i, 2u32, "{}")
+                            let tid = if schema_ver >= 2i64 { read_cell_str(rr, i, 3u32, "tenant-a") } else { String.from("tenant-a") }
+                            let rid = if schema_ver >= 2i64 { match rr.cell_i64(i, 4u32) { Ok(v) => v, Err(_) => 0i64 } } else { 0i64 }
+                            let tk = if schema_ver >= 2i64 { match rr.cell_i64(i, 5u32) { Ok(v) => v, Err(_) => 0i64 } } else { 0i64 }
+                            out.push(EventRow { seq, event_kind: ek, tenant_id: tid, request_id: rid, task_id: tk, payload: pay })
+                            i = i + 1u32
+                        }
+                        let _ = rr.free()
+                    }
+                    Err(_) => {}
+                }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    out
+}
+
+pub fn lookup_session(conn: DbConn, sid: str, dl: u64) -> Option<SessionRow> uses { Db } {
+    if sid.len() != 64usize { return None }
+    let mut out: Option<SessionRow> = None
+    match conn.prepare("SELECT sid, csrf, tenant_id, role, flash_code, flash_id, flash_sku, flash_qty FROM sessions WHERE sid = ?") {
+        Ok(st) => {
+            if st.bind_text(1i32, sid).is_ok() {
+                match st.query(dl) {
+                    Ok(rr) => {
+                        if rr.row_count() == 1u32 {
+                            let s = read_cell_str(rr, 0u32, 0u32, "")
+                            let c = read_cell_str(rr, 0u32, 1u32, "")
+                            let tid = read_cell_str(rr, 0u32, 2u32, "tenant-a")
+                            let role = read_cell_str(rr, 0u32, 3u32, "customer")
+                            let fc = match rr.cell_i64(0u32, 4u32) { Ok(v) => v, Err(_) => 0i64 }
+                            let fi = read_cell_str(rr, 0u32, 5u32, "")
+                            let fs = read_cell_str(rr, 0u32, 6u32, "")
+                            let fq = read_cell_str(rr, 0u32, 7u32, "")
+                            if s.len() == 64usize && c.len() == 64usize {
+                                out = Some(SessionRow { sid: s, csrf: c, tenant_id: tid, role, is_new: false, flash_code: fc, flash_id: fi, flash_sku: fs, flash_qty: fq })
+                            }
+                        }
+                        let _ = rr.free()
+                    }
+                    Err(_) => {}
+                }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    out
+}
+
+pub fn set_session_flash(conn: DbConn, sid: str, code: u32, id_raw: str, sku_raw: str, qty_raw: str, dl: u64) -> bool uses { Db } {
+    let tx = match conn.begin_tx(dl) { Ok(t) => t, Err(_) => { return false } }
+    let mut ok = false
+    match conn.prepare("UPDATE sessions SET flash_code = ?, flash_id = ?, flash_sku = ?, flash_qty = ? WHERE sid = ?") {
+        Ok(st) => {
+            if st.bind_i64(1i32, code.to_u64().to_i64()).is_ok()
+                && st.bind_text(2i32, id_raw).is_ok()
+                && st.bind_text(3i32, sku_raw).is_ok()
+                && st.bind_text(4i32, qty_raw).is_ok()
+                && st.bind_text(5i32, sid).is_ok()
+            {
+                if let Ok(n) = st.exec(dl) { ok = n == 1u64 }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    if !ok { let _ = tx.rollback(); return false }
+    tx.commit().is_ok()
+}
+
+pub fn delete_session(conn: DbConn, sid: str, dl: u64) uses { Db } {
+    match conn.prepare("DELETE FROM sessions WHERE sid = ?") {
+        Ok(st) => {
+            if st.bind_text(1i32, sid).is_ok() { let _ = st.exec(dl) }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+}
+
+pub fn last_event_seq(conn: DbConn, dl: u64) -> i64 uses { Db } {
+    let c = count_table(conn, "SELECT COALESCE(MAX(seq), 0) FROM events", dl)
+    if c < 0i64 { 0i64 } else { c }
+}
