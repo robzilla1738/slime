@@ -38,7 +38,9 @@ pub use discovery::{
     is_cross_triple, is_windows_triple,
 };
 pub use linkage::{compile_native_run, compile_native_with_link_mode, compile_native_with_units};
-pub use ir_scan::{ir_referenced_symbols, ir_uses_recordable_effect, should_enable_recording};
+pub use ir_scan::{
+    ir_referenced_symbols, ir_uses_recordable_effect, ir_uses_tasks, should_enable_recording,
+};
 pub use wasm::{
     compile_wasm, compile_wasm_for_inspection, compile_wasm_with_map, compile_wasm_with_simd,
     compile_wasm_with_symbols, WasmLinkSymbol,
@@ -283,10 +285,20 @@ fn compile_native_inner(
                 || h.contains("slime_cap_")
         });
     let record_enabled = record_enabled && uses_recordable_effect;
-    let staged_ir = if record_enabled {
-        crate::emit::recording_ir(llvm_ir)?
+    let (staged_ir, uses_mcr_bridge) = if record_enabled {
+        let ir = crate::emit::recording_ir(llvm_ir)?;
+        if uses_tasks {
+            let (patched, changed) = crate::emit::instrument_default_pool(&ir)?;
+            if changed {
+                (std::borrow::Cow::Owned(patched.into_owned()), true)
+            } else {
+                (ir, false)
+            }
+        } else {
+            (ir, false)
+        }
     } else {
-        llvm_ir.into()
+        (llvm_ir.into(), false)
     };
     fs::write(&ll_path, staged_ir.as_bytes())
         .map_err(|e| CodegenError::new(format!("failed to write {}: {}", ll_path.display(), e)))?;
@@ -384,6 +396,8 @@ fn compile_native_inner(
     let rec_c_path = tmp.join("slime_record.c");
     let ckpt_c_path = tmp.join("slime_checkpoint.c");
     let tasks_c_path = tmp.join("slime_tasks.c");
+    let mcr_rec_c_path = tmp.join("slime_mcr_rec.c");
+    let mcr_c_path = tmp.join("slime_mcr_bridge.c");
     let mut cap_c_srcs: Vec<PathBuf> = Vec::new();
     let mut cap_objc_srcs: Vec<PathBuf> = Vec::new();
     let mut cap_cflags: Vec<String> = Vec::new();
@@ -885,6 +899,12 @@ fn compile_native_inner(
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_tasks.c: {e}")))?;
     }
+    if uses_mcr_bridge {
+        fs::write(&mcr_rec_c_path, crate::emit::mcr_record_shim_c().as_bytes())
+            .map_err(|e| CodegenError::new(format!("failed to stage slime_mcr_rec.c: {e}")))?;
+        fs::write(&mcr_c_path, crate::emit::mcr_bridge_c().as_bytes())
+            .map_err(|e| CodegenError::new(format!("failed to stage slime_mcr_bridge.c: {e}")))?;
+    }
 
     let cr_cc = cross_gcc.map_or("clang", |(gcc, _)| gcc);
     let cr_objs = match compile_cr_math_objects_with_cc(
@@ -1033,6 +1053,9 @@ fn compile_native_inner(
             if uses_tasks {
                 cmd.arg(&tasks_c_path);
             }
+            if uses_mcr_bridge {
+                cmd.arg(&mcr_rec_c_path).arg(&mcr_c_path);
+            }
             for src in &cap_c_srcs {
                 cmd.arg(src);
             }
@@ -1110,6 +1133,10 @@ fn compile_native_inner(
             }
             if uses_tasks {
                 srcs.push(tasks_c_path.clone());
+            }
+            if uses_mcr_bridge {
+                srcs.push(mcr_rec_c_path.clone());
+                srcs.push(mcr_c_path.clone());
             }
             srcs.extend(cap_c_srcs.iter().cloned());
             if has_shim {
@@ -1224,6 +1251,9 @@ fn compile_native_inner(
             }
             if uses_tasks {
                 cmd.arg(&tasks_c_path);
+            }
+            if uses_mcr_bridge {
+                cmd.arg(&mcr_rec_c_path).arg(&mcr_c_path);
             }
             if let Some(objects) = bridges {
                 cmd.args(["-x", "none"]).args(objects).args(["-x", "c"]);
