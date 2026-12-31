@@ -215,19 +215,13 @@ pub(super) fn collect_indirectly_mutated_locals(work: &Function) -> BTreeSet<Loc
                     match rvalue {
                         Rvalue::Borrow { mutable: true, place: src }
                         | Rvalue::Subslice { mutable: true, place: src, .. } => {
-                            if borrowed.insert(src.local) {
-                                changed = true;
-                            }
-                            if mut_refs.insert(place.local) {
-                                changed = true;
-                            }
+                            changed |= borrowed.insert(src.local);
+                            changed |= mut_refs.insert(place.local);
                         }
                         Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
                             if mut_refs.contains(&src.local) =>
                         {
-                            if mut_refs.insert(place.local) {
-                                changed = true;
-                            }
+                            changed |= mut_refs.insert(place.local);
                         }
                         _ => {}
                     }
