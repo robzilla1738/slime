@@ -632,6 +632,19 @@
   }
  },
  "active": {
+  "G09": {
+   "agent": "codex-root",
+   "branch": "v0.1.0/work/G09-recover-without-repeating-effects",
+   "since": "2026-12-31T19:03:20Z",
+   "until": "2027-01-01T07:03:20Z",
+   "writes": [
+    "bench/v008/compute",
+    "crates/slime-gpu/src/backend.rs",
+    "crates/slime-gpu/src/lib.rs",
+    "crates/slime-gpu/src/recovery",
+    "crates/slime-gpu/src/recovery.rs"
+   ]
+  },
   "P03": {
    "agent": "hirfix",
    "branch": "v0.1.0/work/P03-offer-compatibility-checks-before-an-upg",
