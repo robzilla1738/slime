@@ -92,6 +92,43 @@ fn type_contains_borrow(module: &Module, ty: &Type, seen: &mut HashSet<u32>) -> 
     }
 }
 
+/// `slime-llvm` defers writebacks for mutable borrows of adapted foreign slice
+/// elements until the block's `Terminator::Call`, so inlining must preserve
+/// that call boundary.
+fn block_has_adapted_mut_borrow(module: &Module, func: &Function, bb: &BasicBlock) -> bool {
+    if module.adapted_slice_elements.is_empty() {
+        return false;
+    }
+    bb.stmts.iter().any(|stmt| {
+        let Statement::Assign {
+            rvalue: Rvalue::Borrow { place, mutable: true },
+            ..
+        } = stmt
+        else {
+            return false;
+        };
+        let mut prefix = Place {
+            local: place.local,
+            projections: Vec::with_capacity(place.projections.len()),
+        };
+        for proj in &place.projections {
+            if matches!(proj, Projection::Index(_)) {
+                match crate::verify::place_type(module, func, &prefix) {
+                    Ok((Type::Slice { elem, .. }, _))
+                        if module.adapted_slice_elements.contains(&*elem) =>
+                    {
+                        return true;
+                    }
+                    Err(_) => return true,
+                    Ok(_) => {}
+                }
+            }
+            prefix.projections.push(proj.clone());
+        }
+        false
+    })
+}
+
 fn is_inlineable_callee(module: &Module, callee: &Function, cfg: &ProvedOptConfig) -> bool {
     if callee.intrinsic.is_some()
         || callee.extern_c.is_some()
@@ -449,18 +486,23 @@ fn run_one_round(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
 
     // Clone only eligible callees that are actually targeted by an eligible caller.
     let mut need_snapshot = vec![false; n];
+    let mut skip_adapted_blocks: HashSet<(usize, usize)> = HashSet::new();
     let mut any_candidate = false;
-    for f in &module.functions {
+    for (fi, f) in module.functions.iter().enumerate() {
         if !caller_is_eligible(f) {
             continue;
         }
-        for bb in &f.blocks {
+        for (bi, bb) in f.blocks.iter().enumerate() {
             if let Terminator::Call {
                 callee: Operand::FuncRef(cid),
                 args,
                 ..
             } = &bb.terminator
             {
+                if block_has_adapted_mut_borrow(module, f, bb) {
+                    skip_adapted_blocks.insert((fi, bi));
+                    continue;
+                }
                 let ci = cid.index();
                 if ci < n
                     && callee_ok[ci]
@@ -485,13 +527,16 @@ fn run_one_round(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
         .collect();
     let mut inlined_calls = 0usize;
 
-    for caller in &mut module.functions {
+    for (fi, caller) in module.functions.iter_mut().enumerate() {
         if !caller_is_eligible(caller) {
             continue;
         }
         let mut caller_stmts = func_stmt_count(caller);
         let orig_blocks = caller.blocks.len();
         for bi in 0..orig_blocks {
+            if skip_adapted_blocks.contains(&(fi, bi)) {
+                continue;
+            }
             let term = caller.blocks[bi].terminator.clone();
             let Terminator::Call {
                 callee: Operand::FuncRef(callee_id),
@@ -628,4 +673,112 @@ fn run_one_round(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
         }
     }
     inlined_calls
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::ConstValue;
+
+    fn make_module(adapted: bool) -> Module {
+        let sp = crate::Span::synthetic();
+        let mut m = Module::new("adapted_inline");
+        if adapted {
+            m.adapted_slice_elements.push(Type::I32);
+        }
+
+        let mut callee = Function::new("touch", Type::Unit, sp);
+        let p = callee.add_param(
+            "x",
+            Type::Ref {
+                inner: Box::new(Type::I32),
+                mutable: true,
+            },
+            false,
+            sp,
+        );
+        let cb = callee.add_block();
+        callee.entry_block = cb;
+        callee.block_mut(cb).push(Statement::Assign {
+            place: Place {
+                local: p,
+                projections: vec![Projection::Deref],
+            },
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(1))),
+            span: sp,
+        });
+        callee.block_mut(cb).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::Unit),
+            span: sp,
+        });
+        let callee_id = m.add_function(callee);
+
+        let mut caller = Function::new("caller", Type::Unit, sp);
+        caller.is_pub = true;
+        let s = caller.add_param(
+            "s",
+            Type::Slice {
+                elem: Box::new(Type::I32),
+                mutable: true,
+            },
+            false,
+            sp,
+        );
+        let idx = caller.add_param("i", Type::U64, false, sp);
+        let r = caller.add_local(
+            "r",
+            Type::Ref {
+                inner: Box::new(Type::I32),
+                mutable: true,
+            },
+            false,
+            sp,
+        );
+        let b0 = caller.add_block();
+        let b1 = caller.add_block();
+        caller.entry_block = b0;
+        caller.block_mut(b0).push(Statement::Assign {
+            place: Place::local(r),
+            rvalue: Rvalue::Borrow {
+                place: Place {
+                    local: s,
+                    projections: vec![Projection::Index(idx)],
+                },
+                mutable: true,
+            },
+            span: sp,
+        });
+        caller.block_mut(b0).set_term(Terminator::Call {
+            callee: Operand::FuncRef(callee_id),
+            args: vec![Operand::copy_local(r)],
+            dst: None,
+            next: b1,
+            span: sp,
+        });
+        caller.block_mut(b1).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::Unit),
+            span: sp,
+        });
+        m.add_function(caller);
+        m
+    }
+
+    #[test]
+    fn preserves_call_boundary_for_adapted_foreign_mut_borrow() {
+        let cfg = ProvedOptConfig::default();
+
+        let mut adapted = make_module(true);
+        assert_eq!(run(&mut adapted, &cfg), 0);
+        assert!(matches!(
+            adapted.functions[1].blocks[0].terminator,
+            Terminator::Call { .. }
+        ));
+
+        let mut ordinary = make_module(false);
+        assert_eq!(run(&mut ordinary, &cfg), 1);
+        assert!(matches!(
+            ordinary.functions[1].blocks[0].terminator,
+            Terminator::Goto(_)
+        ));
+    }
 }
