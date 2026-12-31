@@ -681,7 +681,14 @@
    "agent": "helium-y03",
    "branch": "v0.1.0/work/T05-replay-accelerated-work-honestly",
    "since": "2026-12-31T21:13:31Z",
-   "until": "2027-01-01T09:13:31Z"
+   "until": "2027-01-01T09:16:00Z",
+   "writes": [
+    "apps/dispatch/compute",
+    "crates/slime-cli/src/portable_case",
+    "crates/slime-cli/src/portable_case.rs",
+    "crates/slime-gpu",
+    "docs/v0.1.0/evidence/orders/T05"
+   ]
   }
  },
  "held": {},
