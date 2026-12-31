@@ -123,6 +123,21 @@ static void test_store_v1_and_cap_db_exports(void) {
     uint64_t changes = 0;
     assert(slime_cap_db_dbstmt_exec(stmt, UINT64_MAX, &changes) == SLIME_DB_OK);
     assert(slime_cap_db_dbstmt_finalize(stmt) == SLIME_DB_OK);
+    uint64_t ver_after = 0;
+    assert(slime_cap_db_dbconn_schema_version(conn, &ver_after) == SLIME_DB_OK && ver_after > ver);
+
+    /* slime_store_v1_active_tx: NULL guard, idle (0), active tx after begin_immediate, 0 after commit & rollback. */
+    slime_store_handle_t cur_tx = 999u, tx = 0;
+    assert(slime_store_v1_active_tx(conn, NULL) == SLIME_DB_ERR_RANGE);
+    assert(slime_store_v1_active_tx(conn, &cur_tx) == SLIME_DB_OK && cur_tx == 0u);
+    assert(slime_store_v1_begin_immediate(conn, UINT64_MAX, &tx) == SLIME_DB_OK && tx != 0u);
+    assert(slime_store_v1_active_tx(conn, &cur_tx) == SLIME_DB_OK && cur_tx == tx);
+    assert(slime_store_v1_commit(tx) == SLIME_DB_OK);
+    assert(slime_store_v1_active_tx(conn, &cur_tx) == SLIME_DB_OK && cur_tx == 0u);
+    assert(slime_store_v1_begin_immediate(conn, UINT64_MAX, &tx) == SLIME_DB_OK && tx != 0u);
+    assert(slime_store_v1_active_tx(conn, &cur_tx) == SLIME_DB_OK && cur_tx == tx);
+    assert(slime_store_v1_rollback(tx) == SLIME_DB_OK);
+    assert(slime_store_v1_active_tx(conn, &cur_tx) == SLIME_DB_OK && cur_tx == 0u);
 
     const char *ins_sql = "INSERT INTO items VALUES(?,?,?,?,?)";
     assert(slime_cap_db_dbconn_prepare(conn, (const uint8_t *)ins_sql, strlen(ins_sql), &stmt) == SLIME_DB_OK);
@@ -181,6 +196,9 @@ static void test_store_v1_and_cap_db_exports(void) {
 
     assert(slime_cap_db_dbrows_free(rows) == SLIME_DB_OK);
     assert(slime_cap_db_dbstmt_finalize(stmt) == SLIME_DB_OK);
+    assert(slime_cap_db_dbconn_set_busy_deadline(conn, 1u) == SLIME_DB_OK);
+    assert(slime_cap_db_dbconn_prepare(conn, (const uint8_t *)sel_sql, strlen(sel_sql), &stmt) == SLIME_DB_ERR_TIMED_OUT);
+    assert(slime_cap_db_dbconn_set_busy_deadline(conn, 0u) == SLIME_DB_OK);
     assert(slime_cap_db_dbconn_close(conn) == SLIME_DB_OK);
 
     /* canon_json + free_buf: nominal reorder, dup-key rejection, NULL/overflow guards. */

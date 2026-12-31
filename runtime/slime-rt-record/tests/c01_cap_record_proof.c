@@ -117,12 +117,37 @@ static void test_attach_db(void) {
     slime_store_handle_t conn = 0;
     assert(slime_store_v1_open(":memory:", UINT64_MAX, &conn) == SLIME_DB_OK);
     slime_runtime_record_attach_db(conn);
+    /* Run a real SQL tx after attach_db so archive proves on_store_event actually fired. */
+    slime_store_handle_t tx = 0;
+    assert(slime_store_v1_begin_immediate(conn, UINT64_MAX, &tx) == SLIME_DB_OK);
+    uint64_t ch = 0;
+    assert(slime_store_v1_exec_sql(conn, "CREATE TABLE rec_chk(x INTEGER);", UINT64_MAX, &ch) == SLIME_DB_OK);
+    assert(slime_store_v1_exec_sql(conn, "INSERT INTO rec_chk VALUES(7);", UINT64_MAX, &ch) == SLIME_DB_OK);
+    assert(slime_store_v1_commit(tx) == SLIME_DB_OK);
     /* Invalid handle must fail gracefully without crashing or leaking. */
     slime_runtime_record_attach_db(0xDEADBEEFULL);
     assert(slime_store_v1_close(conn) == SLIME_DB_OK);
 
     slime_runtime_record_finish(0);
-    assert(access(out_path, F_OK) == 0);
+    FILE *af = fopen(out_path, "rb");
+    assert(af);
+    assert(fseek(af, 0, SEEK_END) == 0);
+    long alen = ftell(af);
+    assert(alen > 0 && fseek(af, 0, SEEK_SET) == 0);
+    char *abuf = (char *)malloc((size_t)alen + 1u);
+    assert(abuf && fread(abuf, 1u, (size_t)alen, af) == (size_t)alen);
+    abuf[alen] = '\0';
+    fclose(af);
+    /* Binary/JSON archive contains attached DB tx events only if attach_db wired on_store_event. */
+    int saw_tx = 0;
+    for (long i = 0; i + 14 <= alen; i++) {
+        if (memcmp(abuf + i, "TxCommitIntent", 14) == 0 || memcmp(abuf + i, "TxOutcome", 9) == 0) {
+            saw_tx = 1;
+            break;
+        }
+    }
+    assert(saw_tx);
+    free(abuf);
     unlink(out_path);
     unlink(pol_path);
     unsetenv("SLIME_RECORD_OUT");

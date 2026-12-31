@@ -45,6 +45,8 @@ extern int32_t slime_cap_tls_tlsclientctx_connect(
     uint64_t ctx_h, uint64_t net_stream, const uint8_t *server_name, uint64_t sni_len,
     uint32_t timeout_ms, uint64_t *out_h);
 extern int32_t slime_cap_tls_tlsclientctx_free(uint64_t h);
+extern int32_t slime_cap_tls_tlsstream_read(uint64_t h, uint8_t *buf, uint64_t cap, uint64_t *out_n);
+extern int32_t slime_cap_tls_tlsstream_write(uint64_t h, const uint8_t *buf, uint64_t len, uint64_t *out_n);
 extern int32_t slime_cap_tls_tlsstream_shutdown(uint64_t h);
 extern int32_t slime_cap_tls_tlsstream_close(uint64_t h);
 
@@ -127,6 +129,8 @@ static void *cap_accept_fn(void *arg) {
 int main(void) {
     /* Invalid-handle / NULL-arg guards work with or without OpenSSL. */
     assert(slime_cap_tls_tlsserverctx_rotate(0, NULL, 0, NULL, 0) == SLIME_TLS_ERR_INVAL);
+    assert(slime_cap_tls_tlsstream_write(0, (const uint8_t *)"x", 1, NULL) == SLIME_TLS_ERR_INVAL);
+    assert(slime_cap_tls_tlsstream_read(0, NULL, 0, NULL) == SLIME_TLS_ERR_INVAL);
     assert(slime_cap_tls_tlsstream_shutdown(0) == SLIME_TLS_ERR_INVAL);
     char abuf[8];
     assert(slime_tls_conn_alpn(NULL, abuf, sizeof(abuf)) != SLIME_TLS_OK);
@@ -155,7 +159,7 @@ int main(void) {
     assert(slime_cap_tls_tlsserverctx_rotate(srv, (const uint8_t *)c2, strlen(c2), (const uint8_t *)k2, strlen(k2)) == SLIME_TLS_OK);
     assert(slime_cap_tls_tlsserverctx_epoch(srv) == ep0 + 1u);
 
-    /* 2. slime_cap_tls_tlsstream_shutdown on real TLS 1.3 pair + double-close guard. */
+    /* 2. slime_cap_tls_tlsstream_{write,read,shutdown} on real TLS 1.3 pair + post-close guards. */
     assert(slime_cap_tls_client_ctx((const uint8_t *)c2, strlen(c2), 0, 0x0304u, (const uint8_t *)"h2", 2, &cli) == SLIME_TLS_OK);
     int sv[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -165,9 +169,19 @@ int main(void) {
     uint64_t cstm = 0;
     assert(slime_cap_tls_tlsclientctx_connect(cli, (uint64_t)(sv[1] + 1000), (const uint8_t *)"localhost", 9, 2000u, &cstm) == SLIME_TLS_OK);
     assert(pthread_join(th, NULL) == 0 && ca.rc == SLIME_TLS_OK);
+
+    const uint8_t msg[] = "c01-tls-roundtrip!";
+    uint64_t wn = 0, rn = 0;
+    uint8_t buf[32];
+    assert(slime_cap_tls_tlsstream_write(cstm, msg, sizeof(msg) - 1, &wn) == SLIME_TLS_OK && wn == sizeof(msg) - 1);
+    assert(slime_cap_tls_tlsstream_read(ca.stm_h, buf, sizeof(buf), &rn) == SLIME_TLS_OK);
+    assert(rn == sizeof(msg) - 1 && memcmp(buf, msg, sizeof(msg) - 1) == 0);
+
     assert(slime_cap_tls_tlsstream_shutdown(cstm) == SLIME_TLS_OK);
     assert(slime_cap_tls_tlsstream_close(cstm) == SLIME_TLS_OK);
     assert(slime_cap_tls_tlsstream_close(ca.stm_h) == SLIME_TLS_OK);
+    assert(slime_cap_tls_tlsstream_write(cstm, msg, sizeof(msg) - 1, &wn) == SLIME_TLS_ERR_INVAL);
+    assert(slime_cap_tls_tlsstream_read(cstm, buf, sizeof(buf), &rn) == SLIME_TLS_ERR_INVAL);
     assert(slime_cap_tls_tlsstream_shutdown(cstm) == SLIME_TLS_ERR_INVAL);
     assert(slime_cap_tls_tlsclientctx_free(cli) == SLIME_TLS_OK);
     assert(slime_cap_tls_tlsserverctx_free(srv) == SLIME_TLS_OK);
