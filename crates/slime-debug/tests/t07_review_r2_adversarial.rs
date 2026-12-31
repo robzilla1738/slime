@@ -60,6 +60,7 @@ fn mk_func(id: u32, name: &str, locals: Vec<LocalDecl>, blocks: Vec<BasicBlock>)
         trap_cleanup: Default::default(),
         narrow_views: Default::default(),
         narrow_local_shapes: Default::default(),
+        secret_locals: Default::default(),
         locals,
         ret_ty: Type::I64,
         blocks,

@@ -1063,4 +1063,86 @@ mod same_bindings_tests {
         };
         assert_eq!(current.diagnostics, cold.diagnostics);
     }
+
+    #[test]
+    fn zero_delta_incremental_recheck_dedups_and_clears_secret_diagnostics() {
+        let leaky = "fn helper() -> u64 { 0u64 }\npub fn check_key(a: Secret<u64>, b: Secret<u64>) -> bool { a == b }\n";
+        let fixed = "fn helper() -> u64 { 0u64 }\npub fn check_key(a: Secret<u64>, b: Secret<u64>) -> bool { let _ = a\nlet _ = b\ntrue }\n";
+
+        let p0 = parse(FileId(0), leaky);
+        let h0 = lower_module(ModuleId(0), &p0.module);
+        let c0 = check_module_for_target(&h0, PointerWidth::W64);
+        assert_eq!(
+            c0.diagnostics
+                .as_slice()
+                .iter()
+                .filter(|d| d.code.map(|c| c.as_str()) == Some("E0335"))
+                .count(),
+            1
+        );
+        let mut sigs = build_sig_cache(&h0, PointerWidth::W64);
+        let helper = h0.fns.values().find(|f| f.name == "helper").expect("helper");
+        let check_fn = h0.fns.values().find(|f| f.name == "check_key").expect("check_key");
+        let reuse = vec![(check_fn.def_id, check_fn.node_ids.clone(), check_fn.node_ids.clone())];
+        let old_range = vec![(helper.node_ids.start, helper.node_ids.end)];
+
+        // Restoring previous.diagnostics before re-running check_module_secrets must keep count == 1.
+        let OwnedCheckOutcome::Clean(rechecked) = check_module_same_bindings_owned(
+            &h0,
+            c0.clone(),
+            &mut sigs,
+            &[helper.def_id],
+            &[helper.def_id],
+            false,
+            &reuse,
+            &old_range,
+            0,
+        ) else {
+            panic!("expected Clean outcome with restored E0335");
+        };
+        assert_eq!(
+            rechecked
+                .diagnostics
+                .as_slice()
+                .iter()
+                .filter(|d| d.code.map(|c| c.as_str()) == Some("E0335"))
+                .count(),
+            1,
+            "duplicate E0335 emitted: {:?}",
+            rechecked.diagnostics
+        );
+
+        // Fixing check_key on the zero-delta path must clear prior E0335.
+        let p1 = parse(FileId(0), fixed);
+        let h1 = lower_module(ModuleId(0), &p1.module);
+        let helper1 = h1.fns.values().find(|f| f.name == "helper").expect("helper1");
+        let check1 = h1.fns.values().find(|f| f.name == "check_key").expect("check_key1");
+        assert_eq!(helper1.node_ids, helper.node_ids);
+        let reuse1 = vec![(helper1.def_id, helper.node_ids.clone(), helper1.node_ids.clone())];
+        let old_range1 = vec![(check_fn.node_ids.start, check_fn.node_ids.end)];
+        let OwnedCheckOutcome::Clean(cleared) = check_module_same_bindings_owned(
+            &h1,
+            c0,
+            &mut sigs,
+            &[check1.def_id],
+            &[check1.def_id],
+            false,
+            &reuse1,
+            &old_range1,
+            0,
+        ) else {
+            panic!("expected Clean outcome after fix");
+        };
+        assert_eq!(
+            cleared
+                .diagnostics
+                .as_slice()
+                .iter()
+                .filter(|d| d.code.map(|c| c.as_str()) == Some("E0335"))
+                .count(),
+            0,
+            "stale E0335 remained after fix: {:?}",
+            cleared.diagnostics
+        );
+    }
 }

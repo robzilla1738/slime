@@ -100,6 +100,7 @@ fn is_inlineable_callee(module: &Module, callee: &Function, cfg: &ProvedOptConfi
         || !callee.trap_cleanup.is_empty()
         || !callee.narrow_views.is_empty()
         || !callee.narrow_local_shapes.is_empty()
+        || !callee.secret_locals.is_empty()
         || callee.param_takes.iter().any(|&t| t)
         || module.unpacked_linear_temps.contains_key(&callee.id)
         || callee.blocks.is_empty()

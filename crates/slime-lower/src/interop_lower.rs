@@ -236,6 +236,19 @@ impl<'a> InteropLowerer<'a> {
                             err: Box::new(err),
                         }
                     }
+                    BuiltinSym::Secret => {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "type `{name}` cannot cross the public ABI boundary"
+                            ))
+                            .with_code("E0611")
+                            .with_primary(
+                                span,
+                                "secret material must stay internal and cannot be exported across C/Wasm boundaries",
+                            ),
+                        );
+                        AbiType::Void
+                    }
                     _ => {
                         self.diagnostics.push(
                             Diagnostic::error(format!(

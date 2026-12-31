@@ -57,6 +57,7 @@ fn empty_func(id: u32, name: &str, locals: Vec<LocalDecl>, blocks: Vec<BasicBloc
         trap_cleanup: Default::default(),
         narrow_views: Default::default(),
         narrow_local_shapes: Default::default(),
+        secret_locals: Default::default(),
         locals,
         ret_ty: Type::I64,
         blocks,

@@ -223,6 +223,7 @@ fn fn_fingerprint(func: &Function, self_id: FuncId, remap: &HashMap<FuncId, Func
     func.gpu_io.hash(&mut h);
     func.narrow_views.hash(&mut h);
     func.narrow_local_shapes.hash(&mut h);
+    func.secret_locals.hash(&mut h);
     func.return_loan_shared_mask.hash(&mut h);
     func.return_loan_mut_mask.hash(&mut h);
     func.is_fast_math.hash(&mut h);

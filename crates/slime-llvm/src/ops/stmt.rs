@@ -27,6 +27,14 @@ impl<'a> FnEmitter<'a> {
         );
     }
 
+    pub(crate) fn emit_zero_type_volatile(&mut self, ptr: &str, ty: &Type, shape: Option<&NarrowShape>) {
+        let sz = self.emit_type_size_i64(ty, shape);
+        let _ = writeln!(
+            self.out,
+            "  call void @llvm.memset.p0.p0.i64(ptr {ptr}, i8 0, i64 {sz}, i1 true)"
+        );
+    }
+
     // Only follow owned fields. References always leave destruction to the owner.
     // Delegate Table/Columns drops to named helper functions so recursive
     // heap-backed types (Vec<Rec<T>>, table<Rec<T>>, columns<Rec<T>>) emit
@@ -1039,6 +1047,15 @@ impl<'a> FnEmitter<'a> {
                     self.emit_trap(*code);
                 }
                 let _ = writeln!(self.out, "{}:", ok);
+            }
+            Statement::StorageDead { local, .. } if self.f.secret_locals.contains(local) => {
+                let ty = self.f.locals[local.index()].ty.clone();
+                if !matches!(ty, Type::Ref { .. }) {
+                    let shape = self.view_shapes[local.index()].clone();
+                    if shaped_storage_type(self.m, &ty, shape.as_ref()) != "{}" {
+                        self.emit_zero_type_volatile(&format!("%l{}", local.0), &ty, shape.as_ref());
+                    }
+                }
             }
             Statement::StorageLive { .. } | Statement::StorageDead { .. } | Statement::Nop { .. } => {}
         }

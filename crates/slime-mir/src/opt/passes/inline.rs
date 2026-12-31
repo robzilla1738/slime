@@ -47,6 +47,7 @@ fn is_inlineable_callee(module: &Module, caller: &Function, callee: &Function) -
         || !callee.trap_cleanup.is_empty()
         || !callee.narrow_views.is_empty()
         || !callee.narrow_local_shapes.is_empty()
+        || !callee.secret_locals.is_empty()
         || callee.param_takes.iter().any(|&t| t)
         || callee.blocks.len() != 1
         || module.unpacked_linear_temps.contains_key(&callee.id)

@@ -1181,6 +1181,7 @@ fn registered_function_contract_matches(previous: &Function, registered: &Functi
             .all(|(a, b)| (&a.value, a.certainty, a.origin) == (&b.value, b.certainty, b.origin))
         && previous.narrow_views == registered.narrow_views
         && previous.narrow_local_shapes == registered.narrow_local_shapes
+        && previous.secret_locals == registered.secret_locals
         && previous.ret_ty == registered.ret_ty
         && previous.gpu_io == registered.gpu_io
         && previous.return_loan_shared_mask == registered.return_loan_shared_mask
@@ -1287,6 +1288,7 @@ pub(crate) struct BodyCtx {
     owned_scopes: Vec<Vec<LocalId>>,
     scope_drop_locals: Vec<(usize, Vec<LocalId>)>,
     moved_owned: std::collections::HashSet<LocalId>,
+    secret_hir_locals: std::collections::HashSet<HirLocalId>,
     conc_locals: HashMap<LocalId, conc::ConcKind>,
     yield_stub: Option<FuncId>,
     yield_defers: Vec<(BlockId, Vec<HirExpr>)>,
@@ -1313,6 +1315,7 @@ impl BodyCtx {
             owned_scopes: Vec::new(),
             scope_drop_locals: Vec::new(),
             moved_owned: std::collections::HashSet::new(),
+            secret_hir_locals: std::collections::HashSet::new(),
             conc_locals: HashMap::new(),
             yield_stub: None,
             yield_defers: Vec::new(),

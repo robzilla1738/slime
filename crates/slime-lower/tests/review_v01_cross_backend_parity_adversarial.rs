@@ -67,6 +67,7 @@ fn mk_fn(id: u32, name: &str, locals: Vec<LocalDecl>, param_count: usize, ret_ty
         needs: Default::default(),
         narrow_views: Default::default(),
         narrow_local_shapes: Default::default(),
+        secret_locals: Default::default(),
         call_cleanup: Default::default(),
         trap_cleanup: Default::default(),
         gpu_io: Vec::new(),

@@ -163,6 +163,7 @@ fn is_eligible(
         || !f.trap_cleanup.is_empty()
         || !f.narrow_views.is_empty()
         || !f.narrow_local_shapes.is_empty()
+        || !f.secret_locals.is_empty()
         || f.param_takes.iter().any(|&t| t)
         || param_idx >= f.param_count
         || f.blocks.is_empty()

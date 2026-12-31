@@ -807,6 +807,9 @@ impl<'a> MirLowerCtx<'a> {
             }
             self.emit_all_owned_drops(bc, span);
             let ret_val = self.read_place_op(&bc.func, Place::local(ret_tmp));
+            let ret_val = self
+                .emit_secret_exit_zeroes(bc, Some(ret_val), true, span)
+                .unwrap_or(Operand::Const(ConstValue::Unit));
             bc.func.block_mut(bc.cur_block).set_term(Terminator::Return {
                 value: ret_val,
                 span,

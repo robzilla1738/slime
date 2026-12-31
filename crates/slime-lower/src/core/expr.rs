@@ -401,6 +401,8 @@ impl<'a> MirLowerCtx<'a> {
                         if let Some(shape) = crate::mir_lower::core::types::ty_view_shape(&concrete) {
                             crate::mir_lower::core::types::insert_local_shape(&mut bc.func, tmp, shape);
                         }
+                        self.track_secret_local(bc, tmp, ty);
+                        self.collect_secret_pattern_locals(bc, ty, pattern);
                     }
                     if self.module.is_type_linear(&init_ty) {
                         self.module
@@ -438,6 +440,9 @@ impl<'a> MirLowerCtx<'a> {
                         } else {
                             t10::mark_moved_expr(bc, init);
                             t10::track_owned_local(&self.module, bc, ml);
+                            if let Some(ty) = self.check.expr_types.get(&init.id) {
+                                self.track_secret_local(bc, ml, ty);
+                            }
                             self.track_conc_local(bc, self.check.expr_types.get(&init.id), ml);
                         }
                         bc.emit(Statement::Assign {
@@ -446,6 +451,9 @@ impl<'a> MirLowerCtx<'a> {
                             span,
                         });
                         if let Some(inner) = subpattern {
+                            if let Some(ty) = self.check.expr_types.get(&init.id) {
+                                self.collect_secret_pattern_locals(bc, ty, inner);
+                            }
                             let ty = bc.func.locals[ml.index()].ty.clone();
                             self.bind_pattern_mir(bc, Place::local(ml), &ty, inner, span);
                         }
@@ -454,23 +462,31 @@ impl<'a> MirLowerCtx<'a> {
                         // An anonymous binding owns the initializer until scope
                         // exit just like a named let. Reuse its result slot.
                         if let Operand::Move(place) = init_op {
+                            let is_secret = place.projections.is_empty()
+                                && bc.func.locals[place.local.index()].is_temporary
+                                && self.check.expr_types.get(&init.id).is_some_and(|ty| {
+                                    self.mark_secret_local(bc, place.local, ty)
+                                });
                             let tracked = {
                                 let result = &mut bc.func.locals[place.local.index()];
-                                if place.projections.is_empty() && result.is_temporary && self.module.type_needs_drop(&result.ty) {
+                                if place.projections.is_empty() && result.is_temporary && (self.module.type_needs_drop(&result.ty) || is_secret) {
                                     result.name = "_".to_owned();
                                     result.is_temporary = false;
-                                    slime_mir::cleanup::type_has_user_drop(
-                                        &self.module,
-                                        &self.module.user_drops,
-                                        &result.ty,
-                                    )
+                                    is_secret
+                                        || slime_mir::cleanup::type_has_user_drop(
+                                            &self.module,
+                                            &self.module.user_drops,
+                                            &result.ty,
+                                        )
                                 } else {
                                     false
                                 }
                             };
                             if tracked {
                                 if let Some((_, drops)) = bc.scope_drop_locals.last_mut() {
-                                    drops.push(place.local);
+                                    if !drops.contains(&place.local) {
+                                        drops.push(place.local);
+                                    }
                                 }
                             }
                         }
@@ -483,6 +499,8 @@ impl<'a> MirLowerCtx<'a> {
                             if let Some(shape) = crate::mir_lower::core::types::ty_view_shape(&concrete) {
                                 crate::mir_lower::core::types::insert_local_shape(&mut bc.func, tmp, shape);
                             }
+                            self.track_secret_local(bc, tmp, ty);
+                            self.collect_secret_pattern_locals(bc, ty, pattern);
                         }
                         if self.module.is_type_linear(&init_ty) {
                             self.module

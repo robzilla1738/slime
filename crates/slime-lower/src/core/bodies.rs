@@ -378,6 +378,7 @@ impl<'a> MirLowerCtx<'a> {
                 owned_scopes: vec![Vec::new()],
                 scope_drop_locals: Vec::new(),
                 moved_owned: std::collections::HashSet::new(),
+                secret_hir_locals: std::collections::HashSet::new(),
                 conc_locals: HashMap::new(),
                 yield_stub: None,
             yield_defers: Vec::new(),
@@ -436,6 +437,7 @@ impl<'a> MirLowerCtx<'a> {
             owned_scopes: vec![Vec::new()],
             scope_drop_locals: Vec::new(),
             moved_owned: std::collections::HashSet::new(),
+            secret_hir_locals: std::collections::HashSet::new(),
             conc_locals: HashMap::new(),
             yield_stub: None,
             yield_defers: Vec::new(),
@@ -460,6 +462,9 @@ impl<'a> MirLowerCtx<'a> {
             bc.locals.insert(p.local, ml);
             if matches!(bc.func.locals[i].ty, Type::Ref { .. }) {
                 bc.is_ref_param.insert(ml, true);
+            } else if let Some(pty) = p.ty.as_ref() {
+                let chk_ty = slime_check::resolve_hir_type(self.hir, pty);
+                self.mark_secret_local(&mut bc, ml, &chk_ty);
             }
         }
 
@@ -476,7 +481,9 @@ impl<'a> MirLowerCtx<'a> {
                     t10::mark_moved_local(&mut bc, p.local);
                 }
             }
-            self.emit_all_owned_drops(&mut bc, Self::mir_span(body.span));
+            let exit_span = Self::mir_span(body.span);
+            self.emit_all_owned_drops(&mut bc, exit_span);
+            let tail_op = self.emit_secret_exit_zeroes(&mut bc, tail_op, false, exit_span);
             let val = if let Some(op) = tail_op {
                 if ret_ty == Type::Unit {
                     Operand::Const(ConstValue::Unit)
@@ -488,7 +495,7 @@ impl<'a> MirLowerCtx<'a> {
             };
             bc.func.block_mut(bc.cur_block).set_term(Terminator::Return {
                 value: val,
-                span: Self::mir_span(body.span),
+                span: exit_span,
             });
         }
 
