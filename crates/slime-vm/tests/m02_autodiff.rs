@@ -2653,4 +2653,81 @@ fn immutable_overlapping_aliases_and_reassigned_borrow_adjoints() {
         assert_close("dead_merge_dx", as_f64(&gs[0]), 2.0, 1e-12, 1e-12);
         assert_close("dead_merge_dw", as_f64(&gs[1]), 0.0, 1e-12, 1e-12);
     }
+
+    // 10. Out-of-order CFG blocks (`[b0=entry, b1=use, b2=def]`, `b0 -> b2 -> b1`):
+    //     direct read and reborrow must resolve `def` in RPO instead of dropping to `dx = 0`.
+    verify_scalar_1d_f64(
+        "ooo_cfg_borrow_read",
+        |m| {
+            let (fid, b0) = new_fn(m, "ooo_read", &[("x", Type::F64)], Type::F64);
+            let r = local(m, fid, "r", Type::Ref { mutable: true, inner: Box::new(Type::F64) });
+            let out = local(m, fid, "out", Type::F64);
+            let b1 = m.functions[fid.index()].add_block();
+            let b2 = m.functions[fid.index()].add_block();
+            m.functions[fid.index()].blocks[b0.index()].set_term(Terminator::Goto(b2));
+            push_assign(m, fid, b2, r, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(0)) });
+            m.functions[fid.index()].blocks[b2.index()].set_term(Terminator::Goto(b1));
+            push_assign(m, fid, b1, out, Rvalue::BinaryOp {
+                op: BinOp::FMul,
+                lhs: Operand::Copy(Place::local(r).deref()),
+                rhs: Operand::Const(ConstValue::F64(5.0)),
+            });
+            set_ret(m, fid, b1, Operand::copy_local(out));
+            fid
+        },
+        2.0,
+        1e-9,
+        1e-9,
+    );
+    verify_scalar_1d_f64(
+        "ooo_cfg_borrow_reborrow",
+        |m| {
+            let (fid, b0) = new_fn(m, "ooo_reborrow", &[("x", Type::F64)], Type::F64);
+            let r1 = local(m, fid, "r1", Type::Ref { mutable: true, inner: Box::new(Type::F64) });
+            let r2 = local(m, fid, "r2", Type::Ref { mutable: false, inner: Box::new(Type::F64) });
+            let out = local(m, fid, "out", Type::F64);
+            let b1 = m.functions[fid.index()].add_block();
+            let b2 = m.functions[fid.index()].add_block();
+            m.functions[fid.index()].blocks[b0.index()].set_term(Terminator::Goto(b2));
+            push_assign(m, fid, b2, r1, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(0)) });
+            m.functions[fid.index()].blocks[b2.index()].set_term(Terminator::Goto(b1));
+            push_assign(m, fid, b1, r2, Rvalue::Borrow { mutable: false, place: Place::local(r1).deref() });
+            push_assign(m, fid, b1, out, Rvalue::BinaryOp {
+                op: BinOp::FMul,
+                lhs: Operand::Copy(Place::local(r2).deref()),
+                rhs: Operand::Const(ConstValue::F64(7.0)),
+            });
+            set_ret(m, fid, b1, Operand::copy_local(out));
+            fid
+        },
+        2.0,
+        1e-9,
+        1e-9,
+    );
+    verify_scalar_1d_f64(
+        "ooo_cfg_imm_two_aliases",
+        |m| {
+            let (fid, b0) = new_fn(m, "ooo_imm", &[("x", Type::F64)], Type::F64);
+            let rty = Type::Ref { mutable: false, inner: Box::new(Type::F64) };
+            let r1 = local(m, fid, "r1", rty.clone());
+            let r2 = local(m, fid, "r2", rty);
+            let out = local(m, fid, "out", Type::F64);
+            let b1 = m.functions[fid.index()].add_block();
+            let b2 = m.functions[fid.index()].add_block();
+            m.functions[fid.index()].blocks[b0.index()].set_term(Terminator::Goto(b2));
+            push_assign(m, fid, b2, r1, Rvalue::Borrow { mutable: false, place: Place::local(LocalId(0)) });
+            push_assign(m, fid, b2, r2, Rvalue::Borrow { mutable: false, place: Place::local(LocalId(0)) });
+            m.functions[fid.index()].blocks[b2.index()].set_term(Terminator::Goto(b1));
+            push_assign(m, fid, b1, out, Rvalue::BinaryOp {
+                op: BinOp::FMul,
+                lhs: Operand::Copy(Place::local(r1).deref()),
+                rhs: Operand::Copy(Place::local(r2).deref()),
+            });
+            set_ret(m, fid, b1, Operand::copy_local(out));
+            fid
+        },
+        3.0,
+        1e-9,
+        1e-9,
+    );
 }

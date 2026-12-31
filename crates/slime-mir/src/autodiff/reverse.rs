@@ -1509,22 +1509,59 @@ fn check_ambiguous_borrow_use(
     Ok(())
 }
 
+fn reachable_rpo(work: &Function, cfg: &CfgInfo) -> Vec<BlockId> {
+    let mut visited = vec![false; work.blocks.len()];
+    let mut post = Vec::new();
+    let entry = work.entry_block;
+    if entry.index() >= work.blocks.len() || !cfg.reachable[entry.index()] {
+        return post;
+    }
+    visited[entry.index()] = true;
+    let mut stack = vec![(entry, 0usize)];
+    while let Some((bid, next_i)) = stack.pop() {
+        let succs = work.blocks[bid.index()].terminator.successors();
+        if let Some(&succ) = succs.get(next_i) {
+            stack.push((bid, next_i + 1));
+            if succ.index() < work.blocks.len()
+                && cfg.reachable[succ.index()]
+                && !visited[succ.index()]
+            {
+                visited[succ.index()] = true;
+                stack.push((succ, 0));
+            }
+        } else {
+            post.push(bid);
+        }
+    }
+    post.reverse();
+    post
+}
+
 fn resolve_src_adj(
     local: LocalId,
     env: &BTreeMap<LocalId, SlotTarget>,
     resolved_sites: &BTreeMap<(BlockId, usize), BorrowAdj>,
     adj_local: &BTreeMap<LocalId, LocalId>,
-) -> Option<BorrowAdj> {
+    orig_name: &str,
+    span: Span,
+) -> Result<Option<BorrowAdj>, AutodiffError> {
     match env.get(&local).copied() {
         Some(SlotTarget::Param(aid) | SlotTarget::ColView(aid)) => {
-            Some(BorrowAdj { local: aid, is_owned_value: false })
+            Ok(Some(BorrowAdj { local: aid, is_owned_value: false }))
         }
-        Some(SlotTarget::Site(db, dsi)) => resolved_sites.get(&(db, dsi)).copied(),
-        Some(SlotTarget::Ambiguous) => None,
-        None => adj_local.get(&local).copied().map(|local| BorrowAdj {
+        Some(SlotTarget::Site(db, dsi)) => resolved_sites.get(&(db, dsi)).copied().map(Some).ok_or_else(|| {
+            AutodiffError::new(
+                "E_AD_ALIASED_VIEW",
+                "borrow binding could not be resolved before use",
+                orig_name,
+                span,
+            )
+        }),
+        Some(SlotTarget::Ambiguous) => Ok(None),
+        None => Ok(adj_local.get(&local).copied().map(|local| BorrowAdj {
             local,
             is_owned_value: false,
-        }),
+        })),
     }
 }
 
@@ -1532,7 +1569,9 @@ fn snapshot_borrow_env(
     locals: &[LocalId],
     env: &BTreeMap<LocalId, SlotTarget>,
     resolved_sites: &BTreeMap<(BlockId, usize), BorrowAdj>,
-) -> BTreeMap<LocalId, BorrowAdj> {
+    orig_name: &str,
+    span: Span,
+) -> Result<BTreeMap<LocalId, BorrowAdj>, AutodiffError> {
     let mut snap = BTreeMap::new();
     for l in locals {
         if let Some(slot) = env.get(l) {
@@ -1540,7 +1579,14 @@ fn snapshot_borrow_env(
                 SlotTarget::Param(aid) | SlotTarget::ColView(aid) => {
                     Some(BorrowAdj { local: aid, is_owned_value: false })
                 }
-                SlotTarget::Site(db, dsi) => resolved_sites.get(&(db, dsi)).copied(),
+                SlotTarget::Site(db, dsi) => Some(resolved_sites.get(&(db, dsi)).copied().ok_or_else(|| {
+                    AutodiffError::new(
+                        "E_AD_ALIASED_VIEW",
+                        "borrow binding could not be resolved before use",
+                        orig_name,
+                        span,
+                    )
+                })?),
                 SlotTarget::Ambiguous => None,
             };
             if let Some(ba) = ba {
@@ -1548,7 +1594,7 @@ fn snapshot_borrow_env(
             }
         }
     }
-    snap
+    Ok(snap)
 }
 
 fn add_columns_type(module: &mut Module, name: &str, elem_ty: Type) -> ElemTypeId {
@@ -1756,15 +1802,13 @@ fn build_general_reverse(
     let mut shadow_captures: BTreeMap<(BlockId, usize), Vec<(LocalId, Operand)>> = BTreeMap::new();
     let mut shadow_capture_locals: Vec<LocalId> = Vec::new();
 
-    for bb in &work.blocks {
-        if !cfg.reachable[bb.id.index()] {
-            continue;
-        }
+    for bid in reachable_rpo(work, cfg) {
+        let bb = &work.blocks[bid.index()];
         let mut env = borrow_block_ins.get(&bb.id).cloned().unwrap_or_default();
         for (si, stmt) in bb.stmts.iter().enumerate() {
             let uses = collect_stmt_borrow_uses(stmt);
             check_ambiguous_borrow_use(&uses, active_locals, &env, &orig.name, stmt.span())?;
-            let snap = snapshot_borrow_env(&uses, &env, &resolved_sites);
+            let snap = snapshot_borrow_env(&uses, &env, &resolved_sites, &orig.name, stmt.span())?;
             if !snap.is_empty() {
                 stmt_borrow_env.insert((bb.id, si), snap);
             }
@@ -1785,7 +1829,7 @@ fn build_general_reverse(
                                         stmt.span(),
                                     ));
                                 }
-                                let src_adj = resolve_src_adj(src.local, &env, &resolved_sites, &adj_local);
+                                let src_adj = resolve_src_adj(src.local, &env, &resolved_sites, &adj_local, &orig.name, stmt.span())?;
                                 if let Some(d_src) = src_adj {
                                     let projs = project_borrow_place(
                                         module,
@@ -1876,7 +1920,7 @@ fn build_general_reverse(
                                         stmt.span(),
                                     ));
                                 }
-                                let src_adj = resolve_src_adj(src.local, &env, &resolved_sites, &adj_local);
+                                let src_adj = resolve_src_adj(src.local, &env, &resolved_sites, &adj_local, &orig.name, stmt.span())?;
                                 if let Some(d_src) = src_adj {
                                     let target_ty = tmap.value_tangent_type(module, &pty).unwrap_or(pty.clone());
                                     let target_ty = match target_ty {
@@ -1936,7 +1980,7 @@ fn build_general_reverse(
         let mut t_reads = Vec::new();
         record_term_reads(&bb.terminator, &mut t_reads);
         check_ambiguous_borrow_use(&t_reads, active_locals, &env, &orig.name, bb.terminator.span())?;
-        let tsnap = snapshot_borrow_env(&t_reads, &env, &resolved_sites);
+        let tsnap = snapshot_borrow_env(&t_reads, &env, &resolved_sites, &orig.name, bb.terminator.span())?;
         if !tsnap.is_empty() {
             term_borrow_env.insert(bb.id, tsnap);
         }
