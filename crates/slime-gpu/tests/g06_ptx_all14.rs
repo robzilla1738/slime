@@ -274,6 +274,19 @@ fn ptx_emits_matrix_unit_mul_add_for_global_and_shared_f32_tiles() {
         *dst = GpuPlace::local(0);
     }
     assert_eq!(emit_ptx(&bad_root, "sm_80").unwrap_err().kind, GpuErrorKind::Unsupported);
+
+    // Read-only dst, Uniform (std140) operand, and undersized fixed array must be rejected.
+    let mut ro_dst = matrix_unit_module("ro_dst", GpuType::f32(), 4, 4, 4, false);
+    ro_dst.globals[3].space = GpuAddressSpace::StorageRead;
+    assert_eq!(emit_ptx(&ro_dst, "sm_80").unwrap_err().kind, GpuErrorKind::Unsupported);
+
+    let mut uniform_op = matrix_unit_module("uniform_op", GpuType::f32(), 4, 4, 4, false);
+    uniform_op.globals[0].space = GpuAddressSpace::Uniform;
+    assert_eq!(emit_ptx(&uniform_op, "sm_80").unwrap_err().kind, GpuErrorKind::Unsupported);
+
+    let mut short_arr = matrix_unit_module("short_arr", GpuType::f32(), 4, 4, 4, true);
+    short_arr.globals[0].ty = GpuType::array(GpuType::f32(), 4);
+    assert_eq!(emit_ptx(&short_arr, "sm_80").unwrap_err().kind, GpuErrorKind::Validation);
 }
 
 #[test]
@@ -298,6 +311,22 @@ BB_end_0:
 }
 ";
     validate_ptx_text(valid, &["ok_k"]).unwrap();
+
+    let parameterized = valid
+        .replace(".reg .u32 %r1;", ".reg .u32 %r<4>;")
+        .replace("mov.u32 %r1, %tid.x;", "mov.u32 %r3, %tid.x;");
+    validate_ptx_text(&parameterized, &["ok_k"]).unwrap();
+
+    let commented_entry = valid.replace(".visible .entry ok_k(", "// .visible .entry ok_k(");
+    assert_eq!(validate_ptx_text(&commented_entry, &["ok_k"]).unwrap_err().kind, GpuErrorKind::ShaderInvalid);
+
+    let bad_bra_uni = valid.replace("bra BB_end_0;", "bra.uni BB_missing_9;");
+    assert_eq!(validate_ptx_text(&bad_bra_uni, &["ok_k"]).unwrap_err().kind, GpuErrorKind::ShaderInvalid);
+
+    let param_oob = valid
+        .replace(".reg .u32 %r1;", ".reg .u32 %r<2>;")
+        .replace("mov.u32 %r1, %tid.x;", "mov.u32 %r2, %tid.x;");
+    assert_eq!(validate_ptx_text(&param_oob, &["ok_k"]).unwrap_err().kind, GpuErrorKind::ShaderInvalid);
 
     for (label, mutated) in [
         ("missing_header", valid.replace(".address_size 64", "")),

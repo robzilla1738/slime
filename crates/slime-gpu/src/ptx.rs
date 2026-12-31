@@ -1063,31 +1063,59 @@ impl<'a> PtxFnEmitter<'a> {
                 "PTX matrix unit tile dimensions must be in 1..=32",
             ));
         }
-        let mut resolve_f32_slice = |place: &GpuPlace, label: &str| -> Result<(String, &'static str), GpuError> {
+        let mut resolve_f32_slice = |place: &GpuPlace, label: &str, is_dst: bool, min_elems: u32| -> Result<(String, &'static str), GpuError> {
             let GpuPlaceRoot::Global(gid) = place.root else {
                 return Err(ptx_err(
                     GpuErrorKind::Unsupported,
                     format!("PTX MatrixUnitMulAdd operand `{label}` requires a global or workgroup buffer"),
                 ));
             };
-            let (ptr, is_smem, ty) = self.compute_place_addr(gid, &place.projections)?;
-            let is_f32_slice = matches!(
-                ty,
-                GpuType::RuntimeArray { ref elem } | GpuType::Array { ref elem, .. }
-                    if matches!(elem.as_ref(), GpuType::Scalar(GpuScalar::F32))
-            );
-            if !is_f32_slice {
+            let global = self.module.globals.get(gid.0 as usize).ok_or_else(|| {
+                ptx_err(GpuErrorKind::BackendEmit, format!("unknown global id {}", gid.0))
+            })?;
+            let space_ok = if is_dst {
+                matches!(global.space, GpuAddressSpace::StorageReadWrite | GpuAddressSpace::WorkGroup)
+            } else {
+                matches!(
+                    global.space,
+                    GpuAddressSpace::StorageRead
+                        | GpuAddressSpace::StorageReadWrite
+                        | GpuAddressSpace::WorkGroup
+                )
+            };
+            if !space_ok {
                 return Err(ptx_err(
                     GpuErrorKind::Unsupported,
-                    format!("PTX MatrixUnitMulAdd operand `{label}` requires an f32 array, got {ty:?}"),
+                    format!("PTX MatrixUnitMulAdd operand `{label}` has unsupported address space {:?}", global.space),
                 ));
+            }
+            let (ptr, is_smem, ty) = self.compute_place_addr(gid, &place.projections)?;
+            match ty {
+                GpuType::RuntimeArray { ref elem }
+                    if matches!(elem.as_ref(), GpuType::Scalar(GpuScalar::F32)) => {}
+                GpuType::Array { ref elem, len }
+                    if matches!(elem.as_ref(), GpuType::Scalar(GpuScalar::F32)) =>
+                {
+                    if len < min_elems {
+                        return Err(ptx_err(
+                            GpuErrorKind::Validation,
+                            format!("PTX MatrixUnitMulAdd operand `{label}` array length {len} is smaller than required {min_elems}"),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(ptx_err(
+                        GpuErrorKind::Unsupported,
+                        format!("PTX MatrixUnitMulAdd operand `{label}` requires an f32 array, got {ty:?}"),
+                    ));
+                }
             }
             Ok((ptr, if is_smem { "shared" } else { "global" }))
         };
-        let (a_ptr, a_space) = resolve_f32_slice(a, "a")?;
-        let (b_ptr, b_space) = resolve_f32_slice(b, "b")?;
-        let (c_ptr, c_space) = resolve_f32_slice(c, "c")?;
-        let (d_ptr, d_space) = resolve_f32_slice(dst, "dst")?;
+        let (a_ptr, a_space) = resolve_f32_slice(a, "a", false, m * k)?;
+        let (b_ptr, b_space) = resolve_f32_slice(b, "b", false, k * n)?;
+        let (c_ptr, c_space) = resolve_f32_slice(c, "c", false, m * n)?;
+        let (d_ptr, d_space) = resolve_f32_slice(dst, "dst", true, m * n)?;
 
         let row = self.alloc_reg("mmr", "u32");
         let col = self.alloc_reg("mmc", "u32");

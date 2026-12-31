@@ -279,18 +279,18 @@ pub fn validate_spirv_words(
 /// declarations, branch targets, and forbidden non-PTX-8.0 encodings.
 pub fn validate_ptx_text(ptx: &str, expected_entries: &[&str]) -> Result<(), GpuError> {
     let invalid = |msg: String| GpuError::with_context(GpuErrorKind::ShaderInvalid, "ptx", msg);
-    if !ptx.contains(".version ") || !ptx.contains(".target sm_") || !ptx.contains(".address_size 64") {
+    let code = strip_c_comments(ptx);
+    if !code.contains(".version ") || !code.contains(".target sm_") || !code.contains(".address_size 64") {
         return Err(invalid(
             "PTX missing required .version / .target sm_* / .address_size 64 header".into(),
         ));
     }
     for entry in expected_entries {
         let marker = format!(".visible .entry {entry}(");
-        if !ptx.contains(&marker) {
+        if !code.contains(&marker) {
             return Err(invalid(format!("PTX missing entry point `{entry}`")));
         }
     }
-    let code = strip_c_comments(ptx);
     for bad in [".global.f16", ".shared.f16", "selp.f16"] {
         if code.contains(bad) {
             return Err(invalid(format!("PTX contains invalid f16 opcode token `{bad}`")));
@@ -351,7 +351,22 @@ fn validate_ptx_body(body: &str) -> Result<(), GpuError> {
                 for decl in after_ty.1.trim_end_matches(';').split(',') {
                     let name = decl.trim();
                     if let Some(r) = name.strip_prefix('%') {
-                        declared.insert(r.split(['<', '.']).next().unwrap_or(r).to_owned());
+                        if let Some((base, count_part)) = r.split_once('<') {
+                            let Some(num_str) = count_part.strip_suffix('>') else {
+                                return Err(invalid(format!("malformed parameterized register declaration `{name}`")));
+                            };
+                            let count: usize = num_str.parse().map_err(|_| {
+                                invalid(format!("invalid parameterized register count in `{name}`"))
+                            })?;
+                            if count == 0 || count > 65_536 {
+                                return Err(invalid(format!("parameterized register count out of range in `{name}`")));
+                            }
+                            for idx in 0..count {
+                                declared.insert(format!("{base}{idx}"));
+                            }
+                        } else {
+                            declared.insert(r.split('.').next().unwrap_or(r).to_owned());
+                        }
                     }
                 }
             }
@@ -368,7 +383,7 @@ fn validate_ptx_body(body: &str) -> Result<(), GpuError> {
         }
         let tokens: Vec<&str> = line.split_whitespace().collect();
         for (i, tok) in tokens.iter().enumerate() {
-            if *tok == "bra" {
+            if *tok == "bra" || tok.starts_with("bra.") {
                 if let Some(next) = tokens.get(i + 1) {
                     let target = next.trim_end_matches(';');
                     if !target.is_empty() {
