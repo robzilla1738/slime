@@ -667,7 +667,7 @@
    "agent": "y08-builder",
    "branch": "v0.1.0/work/Y08-bring-scripting-and-automation-into-the",
    "since": "2026-12-31T00:28:07Z",
-   "until": "2026-12-31T12:28:07Z",
+   "until": "2026-12-31T12:31:47Z",
    "writes": [
     "contracts/v007_ops.toml",
     "crates/slime-cli/src/cap_providers.rs",
@@ -687,6 +687,7 @@
     "crates/slime-io/src/os.rs",
     "crates/slime-llvm/src/calls/cap_call.rs",
     "crates/slime-llvm/src/calls/cap_symbols.rs",
+    "crates/slime-mir/src/trusted/mod.rs",
     "docs/v0.1.0/evidence/orders/Y08",
     "runtime/contracts/check_contracts.py",
     "runtime/slime-rt-io/slime_cap_process.c"
