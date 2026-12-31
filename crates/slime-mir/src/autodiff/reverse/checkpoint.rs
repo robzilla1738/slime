@@ -337,6 +337,7 @@ pub(super) fn build_checkpointed_reverse(
     // variable. A complete tape never wraps and needs no replay path.
     let complete = trips.is_some_and(|n| n > 0 && n <= window_iters);
     let cp_arr_ty = Type::Array(Box::new(cp_ty), checkpoint_slots as u32);
+    let single_snapshot = complete && straight && checkpoint_slots == 1;
     let win_arr_ty = Type::Array(Box::new(iter_fr_ty.clone()), window_iters as u32);
     let buffers = tape_bytes(module, orig, [&cp_arr_ty, &win_arr_ty, &iter_fr_ty, &iter_fr_ty])?;
     let actual_peak_bytes = fixed.checked_add(buffers).ok_or_else(|| {
@@ -370,16 +371,18 @@ pub(super) fn build_checkpointed_reverse(
     out.entry_block = init_bb;
     {
         let mut ctx = EmitCtx::new(&mut out, init_bb, span);
-        let z_cp = emit_zero_struct(module, ctx.func, ctx.cur_bb, cp_sid, span);
-        let cp_init: Vec<Operand> = (0..checkpoint_slots).map(|_| z_cp.clone()).collect();
-        ctx.assign(Place::local(cp_buf), Rvalue::Aggregate { kind: AggregateKind::Array(Type::Struct(cp_sid)), operands: cp_init });
+        if !single_snapshot {
+            let z_cp = emit_zero_struct(module, ctx.func, ctx.cur_bb, cp_sid, span);
+            let cp_init: Vec<Operand> = (0..checkpoint_slots).map(|_| z_cp.clone()).collect();
+            ctx.assign(Place::local(cp_buf), Rvalue::Aggregate { kind: AggregateKind::Array(Type::Struct(cp_sid)), operands: cp_init });
+            ctx.assign(Place::local(cp_len), Rvalue::Use(Operand::Const(ConstValue::U32(0))));
+            ctx.assign(Place::local(cp_stride), Rvalue::Use(Operand::Const(ConstValue::U32(1))));
+        }
         let z_fr = emit_zero_struct(module, ctx.func, ctx.cur_bb, iter_sid, span);
         let win_init: Vec<Operand> = (0..window_iters).map(|_| z_fr.clone()).collect();
         ctx.assign(Place::local(win_buf), Rvalue::Aggregate { kind: AggregateKind::Array(Type::Struct(iter_sid)), operands: win_init });
         ctx.assign(Place::local(exit_frame), Rvalue::Use(z_fr.clone()));
         ctx.assign(Place::local(iter_frame), Rvalue::Use(z_fr));
-        ctx.assign(Place::local(cp_len), Rvalue::Use(Operand::Const(ConstValue::U32(0))));
-        ctx.assign(Place::local(cp_stride), Rvalue::Use(Operand::Const(ConstValue::U32(1))));
         ctx.assign(Place::local(cur_iter), Rvalue::Use(Operand::Const(ConstValue::U32(0))));
         ctx.assign(Place::local(total_iters), Rvalue::Use(Operand::Const(ConstValue::U32(0))));
         ctx.assign(Place::local(win_start), Rvalue::Use(Operand::Const(ConstValue::U32(0))));
@@ -445,13 +448,18 @@ pub(super) fn build_checkpointed_reverse(
         let mut ctx = EmitCtx::new(&mut out, fwd_loop_hdr, span);
         let mut operands = vec![Operand::copy_local(cur_iter)];
         operands.extend(live_state.iter().map(|&ll| Operand::copy_local(map_local(ll))));
-        insert_checkpoint(
-            &mut ctx, cur_iter, cp_buf, cp_len, cp_stride, checkpoint_slots,
-            Rvalue::Aggregate { kind: AggregateKind::Struct(cp_sid), operands },
-        );
-        // A single slot holds the initial state for the entire loop.
-        // The next iteration can bypass the checkpoint insertion.
-        let repeat = if checkpoint_slots == 1 { ctx.cur_bb } else { fwd_loop_hdr };
+        let snapshot = Rvalue::Aggregate { kind: AggregateKind::Struct(cp_sid), operands };
+        if single_snapshot {
+            // The fixed loop enters exactly once and never refills. Build
+            // its sole slot from the actual entry state instead of zeroes.
+            let first = ctx.assign_new("__ad_initial", Type::Struct(cp_sid), snapshot);
+            ctx.assign(Place::local(cp_buf), Rvalue::Aggregate {
+                kind: AggregateKind::Array(Type::Struct(cp_sid)),
+                operands: vec![Operand::copy_local(first)],
+            });
+        } else {
+            insert_checkpoint(&mut ctx, cur_iter, cp_buf, cp_len, cp_stride, checkpoint_slots, snapshot);
+        }
         if !straight {
             let z_fr = emit_zero_struct(module, ctx.func, ctx.cur_bb, iter_sid, span);
             ctx.assign(Place::local(iter_frame), Rvalue::Use(z_fr));
@@ -459,6 +467,13 @@ pub(super) fn build_checkpointed_reverse(
 
         let next_win_start = ctx.cur_bb;
         let body_bbs: BTreeMap<BlockId, BlockId> = topo_body.iter().map(|&b| (b, ctx.func.add_block())).collect();
+        let repeat = if single_snapshot {
+            body_bbs[&lp.header]
+        } else if checkpoint_slots == 1 {
+            next_win_start
+        } else {
+            fwd_loop_hdr
+        };
         ctx.func.blocks[next_win_start.index()].set_term(Terminator::Goto(body_bbs[&lp.header]));
 
         // Emit forward iteration body (records into `iter_frame`; on latch writes `win_buf[iter % W]`; on exit writes `exit_frame`).
