@@ -583,9 +583,7 @@ fn verify_with_branch_splits(
                                     Some((lia, _)) => lia,
                                     None => sc.clone(),
                                 };
-                                combined.push_str("(set-option :timeout 450)\n");
-                                combined.push_str(&q);
-                                combined.push_str(&format!("\n(echo \"__SLIME_QEND_{idx}__\")\n(reset)\n"));
+                                append_isolated_check(&mut combined, idx, &q, 450);
                                 metas.push(Meta::Qfg(*li, *dl, *al, vcs));
                             }
                             P1Item::Qfi((li, dl, al, prefix, cases)) => {
@@ -694,10 +692,41 @@ fn verify_with_branch_splits(
             cap_ms: u64,
         },
         QfBatch(Vec<QfBatchJob>),
+        AllBatch(Vec<ScopeJob>),
         All {
             script: String,
             meta: Option<ScopeMeta>,
         },
+    }
+    fn all_budget(meta: &Option<ScopeMeta>, remaining: u64) -> u64 {
+        match meta {
+            Some((_, _, _, g)) if g.len() >= 10 => remaining.min(100),
+            Some((_, _, _, g)) if g.len() > 1 => remaining.min(1_200),
+            Some((_, _, _, g))
+                if g[0].formula.contains("probe_dist0") || g[0].formula.contains("(exists ") =>
+            {
+                remaining.min(600)
+            }
+            _ => remaining,
+        }
+    }
+    // Singleton checks do not need models. Share process startup across a
+    // handful of them, with independent solver contexts and unchanged caps.
+    fn singleton_jobs(jobs: Vec<ScopeJob>, workers: usize) -> Vec<WorkItem> {
+        let size = jobs.len().div_ceil(workers).clamp(1, 6);
+        let mut items = Vec::new();
+        let mut jobs = jobs.into_iter();
+        while let Some((script, meta)) = jobs.next() {
+            if size == 1 || jobs.len() == 0 {
+                items.push(WorkItem::All { script, meta });
+            } else {
+                let mut chunk = Vec::with_capacity(size);
+                chunk.push((script, meta));
+                chunk.extend(jobs.by_ref().take(size - 1));
+                items.push(WorkItem::AllBatch(chunk));
+            }
+        }
+        items
     }
     struct QueueState {
         items: std::collections::VecDeque<WorkItem>,
@@ -740,13 +769,17 @@ fn verify_with_branch_splits(
             }
         }
     }
+    let mut singles = Vec::new();
     for (script, meta) in job_scripts {
         if meta.is_none() {
             initial_items.push_front(WorkItem::All { script, meta });
+        } else if matches!(&meta, Some((_, _, _, g)) if g.len() == 1) {
+            singles.push((script, meta));
         } else {
             initial_items.push_back(WorkItem::All { script, meta });
         }
     }
+    initial_items.extend(singleton_jobs(singles, max_workers));
     let total_init = initial_items.len();
     let qstate = std::sync::Mutex::new(QueueState {
         items: initial_items,
@@ -801,9 +834,7 @@ fn verify_with_branch_splits(
                                     Some((lia, _)) => lia,
                                     None => job.0.clone(),
                                 };
-                                combined.push_str("(set-option :timeout 700)\n");
-                                combined.push_str(&q);
-                                combined.push_str(&format!("\n(echo \"__SLIME_QEND_{idx}__\")\n(reset)\n"));
+                                append_isolated_check(&mut combined, idx, &q, 700);
                             }
                             let verdicts = run_z3_sentinel_script(z3_path, &combined, bucket.len(), b);
                             for ((script, li, dl, al, vcs), v) in bucket.into_iter().zip(verdicts) {
@@ -868,18 +899,27 @@ fn verify_with_branch_splits(
                                 }
                             }
                         },
-                        WorkItem::All { script, meta } => {
-                            let batch_b = match &meta {
-                                Some((_, _, _, g)) if g.len() >= 10 => b.min(100),
-                                Some((_, _, _, g)) if g.len() > 1 => b.min(1_200),
-                                Some((_, _, _, g))
-                                    if g[0].formula.contains("probe_dist0")
-                                        || g[0].formula.contains("(exists ") =>
-                                {
-                                    b.min(600)
+                        WorkItem::AllBatch(jobs) => {
+                            let mut combined = String::new();
+                            for (idx, (script, meta)) in jobs.iter().enumerate() {
+                                append_isolated_check(&mut combined, idx, script, all_budget(meta, b));
+                            }
+                            let results = run_z3_sentinel_script(z3_path, &combined, jobs.len(), b);
+                            // These items have already passed exact script deduplication.
+                            // All inconclusive results use the original standalone path.
+                            if let Ok(mut st) = qstate.lock() {
+                                st.inflight = st.inflight.saturating_sub(1);
+                                for ((script, meta), v) in jobs.into_iter().zip(results).rev() {
+                                    if v != ResetVerdict::Unsat {
+                                        st.items.push_front(WorkItem::All { script, meta });
+                                    }
                                 }
-                                _ => b,
-                            };
+                            }
+                            qcv.notify_all();
+                            continue;
+                        }
+                        WorkItem::All { script, meta } => {
+                            let batch_b = all_budget(&meta, b);
                             match run_z3(z3_path, &script, batch_b) {
                                 Z3Run::Unsat => {}
                                 Z3Run::Timeout | Z3Run::Unknown(_) => {
@@ -888,6 +928,7 @@ fn verify_with_branch_splits(
                                             // Fan out timed-out multi-VC `ALL` batches onto the
                                             // work-stealing queue so all workers share the load.
                                             let leaf = &leaves[*li];
+                                            let mut singles = Vec::with_capacity(group.len());
                                             let has_pd0_ax = leaf.axioms.iter().take(*al).any(|a| a.contains("probe_dist0"));
                                             for vc in group {
                                                 let s_vc = if has_pd0_ax
@@ -899,19 +940,13 @@ fn verify_with_branch_splits(
                                                 } else {
                                                     leaf.render_check_prefix(std::slice::from_ref(vc), false, *dl, *al)
                                                 };
-                                                spawned.push(WorkItem::All {
-                                                    script: s_vc,
-                                                    meta: Some((*li, *dl, *al, vec![vc.clone()])),
-                                                });
+                                                singles.push((s_vc, Some((*li, *dl, *al, vec![vc.clone()]))));
                                             }
                                             if let Ok(mut st) = qstate.lock() {
                                                 st.inflight = st.inflight.saturating_sub(1);
-                                                for next in spawned.into_iter().rev() {
-                                                    if let WorkItem::All { script, .. } = &next {
-                                                        if st.seen.insert(script.clone()) {
-                                                            st.items.push_front(next);
-                                                        }
-                                                    }
+                                                singles.retain(|(script, _)| st.seen.insert(script.clone()));
+                                                for next in singleton_jobs(singles, workers).into_iter().rev() {
+                                                    st.items.push_front(next);
                                                 }
                                             }
                                             qcv.notify_all();
@@ -970,7 +1005,7 @@ fn verify_with_branch_splits(
                                         st.items.push_front(next);
                                     }
                                 }
-                                WorkItem::Qf { .. } | WorkItem::QfBatch(_) => st.items.push_front(next),
+                                _ => st.items.push_front(next),
                             }
                         }
                     }
@@ -1197,11 +1232,25 @@ enum Z3Run {
     Timeout,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+fn append_isolated_check(stream: &mut String, idx: usize, script: &str, cap_ms: u64) {
+    stream.push_str(&format!("(set-option :timeout {cap_ms})\n"));
+    stream.push_str(script);
+    stream.push_str(&format!("\n(echo \"__SLIME_QEND_{idx}__\")\n(reset)\n"));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResetVerdict {
     Unsat,
     Sat,
     Other,
+}
+
+fn read_solver_output(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<std::io::Result<String>> {
+    thread::spawn(move || {
+        let mut buf = String::new();
+        pipe.read_to_string(&mut buf)?;
+        Ok(buf)
+    })
 }
 
 fn run_z3_sentinel_script(
@@ -1210,7 +1259,7 @@ fn run_z3_sentinel_script(
     count: usize,
     total_budget_ms: u64,
 ) -> Vec<ResetVerdict> {
-    let mut results = vec![ResetVerdict::Other; count];
+    let results = vec![ResetVerdict::Other; count];
     if count == 0 {
         return results;
     }
@@ -1224,36 +1273,22 @@ fn run_z3_sentinel_script(
         Ok(c) => c,
         Err(_) => return results,
     };
-    if let Some(mut stdin) = child.stdin.take() {
+    let input = child.stdin.take().map(|mut stdin| {
         let payload = combined.as_bytes().to_vec();
-        thread::spawn(move || {
-            let _ = stdin.write_all(&payload);
-        });
-    }
-    let out_handle = child.stdout.take().map(|mut out| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = out.read_to_string(&mut buf);
-            buf
-        })
+        thread::spawn(move || stdin.write_all(&payload))
     });
-    let err_handle = child.stderr.take().map(|mut err| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = err.read_to_string(&mut buf);
-            buf
-        })
-    });
+    let out_handle = child.stdout.take().map(read_solver_output);
+    let err_handle = child.stderr.take().map(read_solver_output);
     let deadline = Instant::now() + Duration::from_millis(total_budget_ms.max(1));
     let mut polls = 0u32;
-    loop {
+    let succeeded = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break;
+                    break false;
                 }
                 thread::sleep(Duration::from_millis(if polls < 25 { 1 } else { 5 }));
                 polls = polls.saturating_add(1);
@@ -1261,37 +1296,43 @@ fn run_z3_sentinel_script(
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break;
+                break false;
             }
         }
+    };
+    let sent = input.and_then(|h| h.join().ok());
+    let received = out_handle.and_then(|h| h.join().ok());
+    let diagnostics = err_handle.and_then(|h| h.join().ok());
+    let (Some(Ok(())), Some(Ok(stdout)), Some(Ok(stderr))) = (sent, received, diagnostics) else {
+        return results;
+    };
+    // Require a clean process and an exact stream of answer/marker pairs.
+    // A diagnostic can belong to a shared scope, so discard the entire
+    // stream on any framing or process failure. Retry jobs independently.
+    if !succeeded || !stderr.is_empty() {
+        return results;
     }
-    let stdout = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let _ = err_handle.and_then(|h| h.join().ok());
-    let mut last_verdict: Option<&str> = None;
-    let mut saw_error = false;
-    for raw in stdout.lines() {
-        let line = raw.trim();
-        if let Some(rest) = line.strip_prefix("\"__SLIME_QEND_").and_then(|s| s.strip_suffix("__\""))
-            .or_else(|| line.strip_prefix("__SLIME_QEND_").and_then(|s| s.strip_suffix("__")))
-        {
-            if let Ok(idx) = rest.parse::<usize>() {
-                if idx < results.len() && !saw_error {
-                    results[idx] = match last_verdict {
-                        Some("unsat") => ResetVerdict::Unsat,
-                        Some("sat") => ResetVerdict::Sat,
-                        _ => ResetVerdict::Other,
-                    };
-                }
-            }
-            last_verdict = None;
-            saw_error = false;
-        } else if line.starts_with("(error") {
-            saw_error = true;
-        } else if matches!(line, "unsat" | "sat" | "unknown") {
-            last_verdict = Some(line);
+    let mut lines = stdout.lines().map(str::trim).filter(|s| !s.is_empty());
+    let mut answers = Vec::with_capacity(count);
+    for idx in 0..count {
+        answers.push(match lines.next() {
+            Some("unsat") => ResetVerdict::Unsat,
+            Some("sat") => ResetVerdict::Sat,
+            Some("unknown") => ResetVerdict::Other,
+            _ => return results,
+        });
+        let Some(line) = lines.next() else {
+            return results;
+        };
+        let marker = line.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(line);
+        if marker != format!("__SLIME_QEND_{idx}__") {
+            return results;
         }
     }
-    results
+    if lines.next().is_some() {
+        return results;
+    }
+    answers
 }
 
 fn run_z3(z3_path: &str, script: &str, timeout_ms: u64) -> Z3Run {
@@ -1311,40 +1352,30 @@ fn run_z3_with_deadline(z3_path: &str, script: &str, timeout_ms: u64, deadline: 
         Err(e) => return Z3Run::Unknown(format!("failed to spawn z3: {e}")),
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let timeout_hdr = format!("(set-option :timeout {timeout_ms})\n");
-        if stdin.write_all(timeout_hdr.as_bytes()).is_err()
-            || stdin.write_all(script.as_bytes()).is_err()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Z3Run::Unknown("failed writing query to z3 stdin".to_owned());
-        }
+    // Drain both pipes before sending the query. A malformed script can
+    // emit diagnostics before the solver finishes reading stdin.
+    let out_handle = child.stdout.take().map(read_solver_output);
+    let err_handle = child.stderr.take().map(read_solver_output);
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Z3Run::Unknown("missing z3 stdin".to_owned());
+    };
+    let timeout_hdr = format!("(set-option :timeout {timeout_ms})\n");
+    if stdin.write_all(timeout_hdr.as_bytes()).is_err() || stdin.write_all(script.as_bytes()).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Z3Run::Unknown("failed writing query to z3 stdin".to_owned());
     }
-
-    // Drain stdout and stderr concurrently so large Z3 models (>64 KiB) never deadlock the pipe.
-    let out_handle = child.stdout.take().map(|mut out| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = out.read_to_string(&mut buf);
-            buf
-        })
-    });
-    let err_handle = child.stderr.take().map(|mut err| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = err.read_to_string(&mut buf);
-            buf
-        })
-    });
+    drop(stdin);
 
     let deadline = deadline.unwrap_or_else(|| {
         Instant::now() + Duration::from_millis(timeout_ms.saturating_add(250))
     });
     let mut polls = 0u32;
-    loop {
+    let succeeded = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
@@ -1366,10 +1397,25 @@ fn run_z3_with_deadline(z3_path: &str, script: &str, timeout_ms: u64, deadline: 
                 return Z3Run::Unknown(format!("error waiting for z3: {e}"));
             }
         }
-    }
+    };
 
-    let stdout = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let out = out_handle.and_then(|h| h.join().ok());
+    let err = err_handle.and_then(|h| h.join().ok());
+    let (Some(Ok(stdout)), Some(Ok(stderr))) = (out, err) else {
+        return Z3Run::Unknown("failed reading z3 output".to_owned());
+    };
+    // A model-free standalone retry must meet the same standard as a batch.
+    // Model requests have a distinct protocol below: Z3 can report an
+    // unavailable model after UNSAT when a script ends in (get-model).
+    if !script.trim_end().ends_with("(get-model)") {
+        return match stdout.trim() {
+            "unsat" if succeeded && stderr.is_empty() => Z3Run::Unsat,
+            "sat" if succeeded && stderr.is_empty() => Z3Run::Sat(stdout),
+            "timeout" => Z3Run::Timeout,
+            "unknown" => Z3Run::Unknown("z3 returned unknown".to_owned()),
+            _ => Z3Run::Unknown(format!("invalid z3 reply: {} {}", stdout.trim(), stderr.trim())),
+        };
+    }
     let first = stdout.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     match first {
         "unsat" => Z3Run::Unsat,
@@ -7337,3 +7383,6 @@ mod quantifier_tests;
 
 #[cfg(test)]
 mod render_tests;
+
+#[cfg(test)]
+mod batch_tests;
