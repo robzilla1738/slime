@@ -1,0 +1,40 @@
+//! Deterministic SplitMix64 PRNG and Xavier/He parameter initialization.
+
+@copy
+pub struct MlRng {
+    pub state: u64,
+}
+
+impl MlRng {
+    @no_alloc
+    pub fn seed(s: u64) -> MlRng {
+        MlRng { state: if s == 0u64 { 0x9e3779b97f4a7c15u64 } else { s } }
+    }
+
+    @no_alloc
+    pub fn next_u64(mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e3779b97f4a7c15u64)
+        let mut z = self.state
+        z = (z ^ (z >> 30u32)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+        z = (z ^ (z >> 27u32)).wrapping_mul(0x94d049bb133111ebu64)
+        z ^ (z >> 31u32)
+    }
+
+    /// Deterministic uniform in `[0, 1)` from top 53 bits.
+    @no_alloc
+    pub fn next_f64_unit(mut self) -> f64 {
+        let bits = self.next_u64() >> 11u32
+        bits.to_f64() / 9007199254740992.0f64
+    }
+
+    /// Deterministic symmetric uniform in `[-limit, +limit)`.
+    @no_alloc
+    pub fn next_f64_sym(mut self, limit: f64) -> f64 {
+        (self.next_f64_unit() * 2.0f64 - 1.0f64) * limit
+    }
+
+    @no_alloc
+    pub fn next_f32_sym(mut self, limit: f32) -> f32 {
+        self.next_f64_sym(limit.to_f64()).to_f32()
+    }
+}

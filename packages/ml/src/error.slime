@@ -1,0 +1,123 @@
+//! ML errors, precision contracts, and tolerance-gated AI-chip routing.
+
+@copy
+pub enum MlErrorKind {
+    EmptyInput,
+    InvalidConfig,
+    ShapeMismatch,
+    IndexOutOfBounds,
+    NonFiniteValue,
+    QuantOverflow,
+    InvalidVocab,
+    RouteUnavailable,
+    ToleranceExceeded,
+    ReplayHashMismatch,
+}
+
+@copy
+pub struct MlError {
+    pub kind: MlErrorKind,
+    pub index: usize,
+    pub code: u32,
+}
+
+@no_alloc
+pub fn ml_err(kind: MlErrorKind, index: usize, code: u32) -> MlError {
+    MlError { kind: kind, index: index, code: code }
+}
+
+@copy
+pub enum MlPrecision {
+    /// Bit-for-bit identical IEEE-754 weights across chips/runs.
+    ExactBits,
+    /// Strict f32 deterministic ordering.
+    StrictF32,
+    /// Bounded max-abs error tolerance (enables NPU/FP16 when probe passes).
+    WithinTol,
+}
+
+@copy
+pub enum ChipKind {
+    CpuScalar,
+    CpuSimd,
+    GpuMetal,
+    AppleNeuralEngine,
+    ExternalGpu,
+}
+
+impl ChipKind {
+    @no_alloc
+    pub fn label(self) -> str {
+        match self {
+            .CpuScalar => "cpu_scalar",
+            .CpuSimd => "cpu_simd",
+            .GpuMetal => "gpu_metal",
+            .AppleNeuralEngine => "apple_ane",
+            .ExternalGpu => "external_gpu",
+        }
+    }
+}
+
+@copy
+pub struct ChipDecision {
+    pub chip: ChipKind,
+    pub used_ai_chip: bool,
+    pub measured_probe_err: f64,
+    pub tolerance: f64,
+}
+
+/// Selects an accelerator chip only when available AND its measured probe error
+/// satisfies the stated tolerance. Explicit requests fail closed.
+@no_alloc
+pub fn select_chip_route(
+    requested: Option<ChipKind>,
+    precision: MlPrecision,
+    max_abs_tol: f64,
+    has_ane: bool,
+    ane_probe_err: f64,
+    has_metal: bool,
+    metal_probe_err: f64,
+    has_external_gpu: bool,
+    ext_probe_err: f64,
+) -> Result<ChipDecision, MlError> {
+    if !(max_abs_tol >= 0.0f64) {
+        return Err(ml_err(.InvalidConfig, 0usize, 1u32))
+    }
+    let effective_tol = match precision {
+        .ExactBits => 0.0f64,
+        _ => max_abs_tol,
+    }
+    match requested {
+        Some(chip) => match chip {
+            .CpuScalar => Ok(ChipDecision { chip: .CpuScalar, used_ai_chip: false, measured_probe_err: 0.0f64, tolerance: effective_tol }),
+            .CpuSimd => Ok(ChipDecision { chip: .CpuSimd, used_ai_chip: false, measured_probe_err: 0.0f64, tolerance: effective_tol }),
+            .AppleNeuralEngine => {
+                if !has_ane { return Err(ml_err(.RouteUnavailable, 0usize, 2u32)) }
+                if !(ane_probe_err <= effective_tol) { return Err(ml_err(.ToleranceExceeded, 0usize, 3u32)) }
+                Ok(ChipDecision { chip: .AppleNeuralEngine, used_ai_chip: true, measured_probe_err: ane_probe_err, tolerance: effective_tol })
+            }
+            .GpuMetal => {
+                if !has_metal { return Err(ml_err(.RouteUnavailable, 0usize, 4u32)) }
+                if !(metal_probe_err <= effective_tol) { return Err(ml_err(.ToleranceExceeded, 0usize, 5u32)) }
+                Ok(ChipDecision { chip: .GpuMetal, used_ai_chip: false, measured_probe_err: metal_probe_err, tolerance: effective_tol })
+            }
+            .ExternalGpu => {
+                if !has_external_gpu { return Err(ml_err(.RouteUnavailable, 0usize, 6u32)) }
+                if !(ext_probe_err <= effective_tol) { return Err(ml_err(.ToleranceExceeded, 0usize, 7u32)) }
+                Ok(ChipDecision { chip: .ExternalGpu, used_ai_chip: false, measured_probe_err: ext_probe_err, tolerance: effective_tol })
+            }
+        },
+        None => {
+            if has_ane && ane_probe_err <= effective_tol {
+                return Ok(ChipDecision { chip: .AppleNeuralEngine, used_ai_chip: true, measured_probe_err: ane_probe_err, tolerance: effective_tol })
+            }
+            if has_metal && metal_probe_err <= effective_tol {
+                return Ok(ChipDecision { chip: .GpuMetal, used_ai_chip: false, measured_probe_err: metal_probe_err, tolerance: effective_tol })
+            }
+            if has_external_gpu && ext_probe_err <= effective_tol {
+                return Ok(ChipDecision { chip: .ExternalGpu, used_ai_chip: false, measured_probe_err: ext_probe_err, tolerance: effective_tol })
+            }
+            Ok(ChipDecision { chip: .CpuScalar, used_ai_chip: false, measured_probe_err: 0.0f64, tolerance: effective_tol })
+        }
+    }
+}

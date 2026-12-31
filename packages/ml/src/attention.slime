@@ -1,0 +1,162 @@
+//! Shape-checked Multi-Head Scaled Dot-Product Attention (optional causal mask).
+
+use super.error.{MlError, ml_err}
+
+pub struct MultiHeadAttention {
+    pub d_model: usize,
+    pub num_heads: usize,
+    pub head_dim: usize,
+    pub causal: bool,
+}
+
+impl MultiHeadAttention {
+    pub fn new(d_model: usize, num_heads: usize, causal: bool) -> Result<MultiHeadAttention, MlError> {
+        if d_model == 0usize || num_heads == 0usize || (d_model % num_heads) != 0usize {
+            return Err(ml_err(.ShapeMismatch, d_model, 1u32))
+        }
+        Ok(MultiHeadAttention {
+            d_model: d_model,
+            num_heads: num_heads,
+            head_dim: d_model / num_heads,
+            causal: causal,
+        })
+    }
+
+    pub fn forward(self, q: [f64], k: [f64], v: [f64], seq: usize) -> Result<Vec<f64>, MlError> {
+        let expect = seq * self.d_model
+        if seq == 0usize || q.len() != expect || k.len() != expect || v.len() != expect {
+            return Err(ml_err(.ShapeMismatch, q.len(), 2u32))
+        }
+        let scale = 1.0f64 / sqrt(self.head_dim.to_f64())
+        let mut out = Vec.with_capacity(expect)
+        let mut z = 0usize
+        while z < expect { out.push(0.0f64); z += 1usize }
+        let mut h = 0usize
+        while h < self.num_heads {
+            let h_off = h * self.head_dim
+            let mut i = 0usize
+            while i < seq {
+                let last_j = if self.causal { i + 1usize } else { seq }
+                let mut scores = Vec.with_capacity(last_j)
+                let mut max_s = -1.0e300f64
+                let mut j = 0usize
+                while j < last_j {
+                    let mut dot = 0.0f64
+                    let mut d = 0usize
+                    while d < self.head_dim {
+                        dot = dot + q[i * self.d_model + h_off + d] * k[j * self.d_model + h_off + d]
+                        d += 1usize
+                    }
+                    let s = dot * scale
+                    if s > max_s { max_s = s }
+                    scores.push(s)
+                    j += 1usize
+                }
+                let mut sum_e = 0.0f64
+                let mut j2 = 0usize
+                while j2 < last_j {
+                    let e = exp(scores[j2] - max_s)
+                    scores[j2] = e
+                    sum_e = sum_e + e
+                    j2 += 1usize
+                }
+                let inv = 1.0f64 / sum_e
+                let mut d2 = 0usize
+                while d2 < self.head_dim {
+                    let mut acc = 0.0f64
+                    let mut j3 = 0usize
+                    while j3 < last_j {
+                        acc = acc + (scores[j3] * inv) * v[j3 * self.d_model + h_off + d2]
+                        j3 += 1usize
+                    }
+                    out[i * self.d_model + h_off + d2] = acc
+                    d2 += 1usize
+                }
+                i += 1usize
+            }
+            h += 1usize
+        }
+        Ok(out)
+    }
+
+    pub fn backward(
+        self,
+        q: [f64],
+        k: [f64],
+        v: [f64],
+        dy: [f64],
+        seq: usize,
+        mut dq: Vec<f64>,
+        mut dk: Vec<f64>,
+        mut dv: Vec<f64>,
+    ) -> Result<(), MlError> {
+        let expect = seq * self.d_model
+        if dy.len() != expect || dq.len() != expect || dk.len() != expect || dv.len() != expect {
+            return Err(ml_err(.ShapeMismatch, dy.len(), 3u32))
+        }
+        let scale = 1.0f64 / sqrt(self.head_dim.to_f64())
+        let mut h = 0usize
+        while h < self.num_heads {
+            let h_off = h * self.head_dim
+            let mut i = 0usize
+            while i < seq {
+                let last_j = if self.causal { i + 1usize } else { seq }
+                let mut probs = Vec.with_capacity(last_j)
+                let mut max_s = -1.0e300f64
+                let mut j = 0usize
+                while j < last_j {
+                    let mut dot = 0.0f64
+                    let mut d = 0usize
+                    while d < self.head_dim {
+                        dot = dot + q[i * self.d_model + h_off + d] * k[j * self.d_model + h_off + d]
+                        d += 1usize
+                    }
+                    let s = dot * scale
+                    if s > max_s { max_s = s }
+                    probs.push(s)
+                    j += 1usize
+                }
+                let mut sum_e = 0.0f64
+                let mut j2 = 0usize
+                while j2 < last_j {
+                    let e = exp(probs[j2] - max_s)
+                    probs[j2] = e
+                    sum_e = sum_e + e
+                    j2 += 1usize
+                }
+                let mut dp = Vec.with_capacity(last_j)
+                let mut dot_p_dp = 0.0f64
+                let mut j3 = 0usize
+                while j3 < last_j {
+                    let p = probs[j3] / sum_e
+                    probs[j3] = p
+                    let mut g = 0.0f64
+                    let mut d = 0usize
+                    while d < self.head_dim {
+                        let dy_id = dy[i * self.d_model + h_off + d]
+                        dv[j3 * self.d_model + h_off + d] = dv[j3 * self.d_model + h_off + d] + p * dy_id
+                        g = g + dy_id * v[j3 * self.d_model + h_off + d]
+                        d += 1usize
+                    }
+                    dp.push(g)
+                    dot_p_dp = dot_p_dp + p * g
+                    j3 += 1usize
+                }
+                let mut j4 = 0usize
+                while j4 < last_j {
+                    let ds = probs[j4] * (dp[j4] - dot_p_dp) * scale
+                    let mut d = 0usize
+                    while d < self.head_dim {
+                        dq[i * self.d_model + h_off + d] = dq[i * self.d_model + h_off + d] + ds * k[j4 * self.d_model + h_off + d]
+                        dk[j4 * self.d_model + h_off + d] = dk[j4 * self.d_model + h_off + d] + ds * q[i * self.d_model + h_off + d]
+                        d += 1usize
+                    }
+                    j4 += 1usize
+                }
+                i += 1usize
+            }
+            h += 1usize
+        }
+        Ok(())
+    }
+}

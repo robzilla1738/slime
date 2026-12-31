@@ -1,0 +1,417 @@
+//! Shape-checked differentiable neural layers (Linear, Conv2d, LayerNorm,
+//! Embedding) and numerically stable Softmax Cross-Entropy loss.
+
+use super.error.{MlError, ml_err}
+use super.rng.MlRng
+
+pub struct Linear {
+    pub in_dim: usize,
+    pub out_dim: usize,
+    pub weight: Vec<f64>,
+    pub bias: Vec<f64>,
+}
+
+impl Linear {
+    pub fn init(in_dim: usize, out_dim: usize, mut rng: MlRng) -> Result<Linear, MlError> {
+        if in_dim == 0usize || out_dim == 0usize {
+            return Err(ml_err(.EmptyInput, 0usize, 1u32))
+        }
+        let lim = sqrt(6.0f64 / (in_dim + out_dim).to_f64())
+        let mut w = Vec.with_capacity(out_dim * in_dim)
+        let mut i = 0usize
+        while i < out_dim * in_dim {
+            w.push(rng.next_f64_sym(lim))
+            i += 1usize
+        }
+        let mut b = Vec.with_capacity(out_dim)
+        let mut j = 0usize
+        while j < out_dim { b.push(0.0f64); j += 1usize }
+        Ok(Linear { in_dim: in_dim, out_dim: out_dim, weight: w, bias: b })
+    }
+
+    pub fn forward(self, x: [f64], batch: usize) -> Result<Vec<f64>, MlError> {
+        if batch == 0usize || x.len() != batch * self.in_dim {
+            return Err(ml_err(.ShapeMismatch, x.len(), 2u32))
+        }
+        let mut y = Vec.with_capacity(batch * self.out_dim)
+        let mut bi = 0usize
+        while bi < batch {
+            let mut o = 0usize
+            while o < self.out_dim {
+                let mut sum = self.bias[o]
+                let mut k = 0usize
+                while k < self.in_dim {
+                    sum = sum + x[bi * self.in_dim + k] * self.weight[o * self.in_dim + k]
+                    k += 1usize
+                }
+                y.push(sum)
+                o += 1usize
+            }
+            bi += 1usize
+        }
+        Ok(y)
+    }
+
+    pub fn backward(
+        self,
+        x: [f64],
+        dy: [f64],
+        batch: usize,
+        mut dw: Vec<f64>,
+        mut db: Vec<f64>,
+    ) -> Result<Vec<f64>, MlError> {
+        if x.len() != batch * self.in_dim || dy.len() != batch * self.out_dim ||
+            dw.len() != self.out_dim * self.in_dim || db.len() != self.out_dim
+        {
+            return Err(ml_err(.ShapeMismatch, x.len(), 3u32))
+        }
+        let mut dx = Vec.with_capacity(batch * self.in_dim)
+        let mut z = 0usize
+        while z < batch * self.in_dim { dx.push(0.0f64); z += 1usize }
+        let mut bi = 0usize
+        while bi < batch {
+            let mut o = 0usize
+            while o < self.out_dim {
+                let g = dy[bi * self.out_dim + o]
+                db[o] = db[o] + g
+                let mut k = 0usize
+                while k < self.in_dim {
+                    dw[o * self.in_dim + k] = dw[o * self.in_dim + k] + g * x[bi * self.in_dim + k]
+                    dx[bi * self.in_dim + k] = dx[bi * self.in_dim + k] + g * self.weight[o * self.in_dim + k]
+                    k += 1usize
+                }
+                o += 1usize
+            }
+            bi += 1usize
+        }
+        Ok(dx)
+    }
+}
+
+pub struct Conv2d {
+    pub cin: usize,
+    pub cout: usize,
+    pub kh: usize,
+    pub kw: usize,
+    pub weight: Vec<f64>,
+    pub bias: Vec<f64>,
+}
+
+impl Conv2d {
+    pub fn init(cin: usize, cout: usize, kh: usize, kw: usize, mut rng: MlRng) -> Result<Conv2d, MlError> {
+        if cin == 0usize || cout == 0usize || kh == 0usize || kw == 0usize {
+            return Err(ml_err(.EmptyInput, 0usize, 10u32))
+        }
+        let fan_in = (cin * kh * kw).to_f64()
+        let lim = sqrt(2.0f64 / fan_in)
+        let n = cout * cin * kh * kw
+        let mut w = Vec.with_capacity(n)
+        let mut i = 0usize
+        while i < n { w.push(rng.next_f64_sym(lim)); i += 1usize }
+        let mut b = Vec.with_capacity(cout)
+        let mut j = 0usize
+        while j < cout { b.push(0.0f64); j += 1usize }
+        Ok(Conv2d { cin: cin, cout: cout, kh: kh, kw: kw, weight: w, bias: b })
+    }
+
+    pub fn forward(self, x: [f64], batch: usize, h: usize, w_in: usize) -> Result<Vec<f64>, MlError> {
+        if h < self.kh || w_in < self.kw || x.len() != batch * self.cin * h * w_in {
+            return Err(ml_err(.ShapeMismatch, x.len(), 11u32))
+        }
+        let ho = h - self.kh + 1usize
+        let wo = w_in - self.kw + 1usize
+        let mut y = Vec.with_capacity(batch * self.cout * ho * wo)
+        let mut bi = 0usize
+        while bi < batch {
+            let mut co = 0usize
+            while co < self.cout {
+                let mut oy = 0usize
+                while oy < ho {
+                    let mut ox = 0usize
+                    while ox < wo {
+                        let mut sum = self.bias[co]
+                        let mut ci = 0usize
+                        while ci < self.cin {
+                            let mut ry = 0usize
+                            while ry < self.kh {
+                                let mut rx = 0usize
+                                while rx < self.kw {
+                                    let xi = ((bi * self.cin + ci) * h + (oy + ry)) * w_in + (ox + rx)
+                                    let wi = ((co * self.cin + ci) * self.kh + ry) * self.kw + rx
+                                    sum = sum + x[xi] * self.weight[wi]
+                                    rx += 1usize
+                                }
+                                ry += 1usize
+                            }
+                            ci += 1usize
+                        }
+                        y.push(sum)
+                        ox += 1usize
+                    }
+                    oy += 1usize
+                }
+                co += 1usize
+            }
+            bi += 1usize
+        }
+        Ok(y)
+    }
+
+    pub fn backward(
+        self,
+        x: [f64],
+        dy: [f64],
+        batch: usize,
+        h: usize,
+        w_in: usize,
+        mut dw: Vec<f64>,
+        mut db: Vec<f64>,
+    ) -> Result<Vec<f64>, MlError> {
+        let ho = h - self.kh + 1usize
+        let wo = w_in - self.kw + 1usize
+        if x.len() != batch * self.cin * h * w_in || dy.len() != batch * self.cout * ho * wo {
+            return Err(ml_err(.ShapeMismatch, dy.len(), 12u32))
+        }
+        let mut dx = Vec.with_capacity(x.len())
+        let mut z = 0usize
+        while z < x.len() { dx.push(0.0f64); z += 1usize }
+        let mut bi = 0usize
+        while bi < batch {
+            let mut co = 0usize
+            while co < self.cout {
+                let mut oy = 0usize
+                while oy < ho {
+                    let mut ox = 0usize
+                    while ox < wo {
+                        let yi = ((bi * self.cout + co) * ho + oy) * wo + ox
+                        let g = dy[yi]
+                        db[co] = db[co] + g
+                        let mut ci = 0usize
+                        while ci < self.cin {
+                            let mut ry = 0usize
+                            while ry < self.kh {
+                                let mut rx = 0usize
+                                while rx < self.kw {
+                                    let xi = ((bi * self.cin + ci) * h + (oy + ry)) * w_in + (ox + rx)
+                                    let wi = ((co * self.cin + ci) * self.kh + ry) * self.kw + rx
+                                    dw[wi] = dw[wi] + g * x[xi]
+                                    dx[xi] = dx[xi] + g * self.weight[wi]
+                                    rx += 1usize
+                                }
+                                ry += 1usize
+                            }
+                            ci += 1usize
+                        }
+                        ox += 1usize
+                    }
+                    oy += 1usize
+                }
+                co += 1usize
+            }
+            bi += 1usize
+        }
+        Ok(dx)
+    }
+}
+
+pub struct LayerNorm {
+    pub dim: usize,
+    pub gamma: Vec<f64>,
+    pub beta: Vec<f64>,
+    pub eps: f64,
+}
+
+impl LayerNorm {
+    pub fn init(dim: usize, eps: f64) -> Result<LayerNorm, MlError> {
+        if dim == 0usize || !(eps > 0.0f64) {
+            return Err(ml_err(.InvalidConfig, dim, 20u32))
+        }
+        let mut g = Vec.with_capacity(dim)
+        let mut b = Vec.with_capacity(dim)
+        let mut i = 0usize
+        while i < dim { g.push(1.0f64); b.push(0.0f64); i += 1usize }
+        Ok(LayerNorm { dim: dim, gamma: g, beta: b, eps: eps })
+    }
+
+    pub fn forward(self, x: [f64], rows: usize) -> Result<Vec<f64>, MlError> {
+        if x.len() != rows * self.dim {
+            return Err(ml_err(.ShapeMismatch, x.len(), 21u32))
+        }
+        let mut out = Vec.with_capacity(x.len())
+        let mut r = 0usize
+        while r < rows {
+            let base = r * self.dim
+            let mut mean = 0.0f64
+            let mut m2 = 0.0f64
+            let mut c = 0usize
+            while c < self.dim {
+                let v = x[base + c]
+                let d1 = v - mean
+                mean = mean + d1 / (c + 1usize).to_f64()
+                m2 = m2 + d1 * (v - mean)
+                c += 1usize
+            }
+            let inv_std = 1.0f64 / sqrt(m2 / self.dim.to_f64() + self.eps)
+            let mut c2 = 0usize
+            while c2 < self.dim {
+                out.push((x[base + c2] - mean) * inv_std * self.gamma[c2] + self.beta[c2])
+                c2 += 1usize
+            }
+            r += 1usize
+        }
+        Ok(out)
+    }
+
+    pub fn backward(
+        self,
+        x: [f64],
+        dy: [f64],
+        rows: usize,
+        mut dgamma: Vec<f64>,
+        mut dbeta: Vec<f64>,
+    ) -> Result<Vec<f64>, MlError> {
+        let d = self.dim
+        if x.len() != rows * d || dy.len() != rows * d {
+            return Err(ml_err(.ShapeMismatch, dy.len(), 22u32))
+        }
+        let mut dx = Vec.with_capacity(rows * d)
+        let mut z = 0usize
+        while z < rows * d { dx.push(0.0f64); z += 1usize }
+        let df = d.to_f64()
+        let mut r = 0usize
+        while r < rows {
+            let base = r * d
+            let mut mean = 0.0f64
+            let mut m2 = 0.0f64
+            let mut c = 0usize
+            while c < d {
+                let v = x[base + c]
+                let d1 = v - mean
+                mean = mean + d1 / (c + 1usize).to_f64()
+                m2 = m2 + d1 * (v - mean)
+                c += 1usize
+            }
+            let inv_std = 1.0f64 / sqrt(m2 / df + self.eps)
+            let mut sum_g = 0.0f64
+            let mut sum_gxhat = 0.0f64
+            let mut c2 = 0usize
+            while c2 < d {
+                let xhat = (x[base + c2] - mean) * inv_std
+                let g = dy[base + c2]
+                dgamma[c2] = dgamma[c2] + g * xhat
+                dbeta[c2] = dbeta[c2] + g
+                let gx = g * self.gamma[c2]
+                sum_g = sum_g + gx
+                sum_gxhat = sum_gxhat + gx * xhat
+                c2 += 1usize
+            }
+            let mut c3 = 0usize
+            while c3 < d {
+                let xhat = (x[base + c3] - mean) * inv_std
+                let gx = dy[base + c3] * self.gamma[c3]
+                dx[base + c3] = inv_std * (gx - (sum_g + xhat * sum_gxhat) / df)
+                c3 += 1usize
+            }
+            r += 1usize
+        }
+        Ok(dx)
+    }
+}
+
+pub struct Embedding {
+    pub vocab_size: usize,
+    pub dim: usize,
+    pub table: Vec<f64>,
+}
+
+impl Embedding {
+    pub fn init(vocab_size: usize, dim: usize, mut rng: MlRng) -> Result<Embedding, MlError> {
+        if vocab_size == 0usize || dim == 0usize {
+            return Err(ml_err(.EmptyInput, 0usize, 30u32))
+        }
+        let mut t = Vec.with_capacity(vocab_size * dim)
+        let mut i = 0usize
+        while i < vocab_size * dim {
+            t.push(rng.next_f64_sym(0.25f64))
+            i += 1usize
+        }
+        Ok(Embedding { vocab_size: vocab_size, dim: dim, table: t })
+    }
+
+    pub fn forward(self, ids: [u32]) -> Result<Vec<f64>, MlError> {
+        let mut out = Vec.with_capacity(ids.len() * self.dim)
+        let mut i = 0usize
+        while i < ids.len() {
+            let id = ids[i].to_usize()
+            if id >= self.vocab_size { return Err(ml_err(.IndexOutOfBounds, id, 31u32)) }
+            let base = id * self.dim
+            let mut j = 0usize
+            while j < self.dim { out.push(self.table[base + j]); j += 1usize }
+            i += 1usize
+        }
+        Ok(out)
+    }
+
+    pub fn backward(self, ids: [u32], dy: [f64], mut dtable: Vec<f64>) -> Result<(), MlError> {
+        if dy.len() != ids.len() * self.dim {
+            return Err(ml_err(.ShapeMismatch, dy.len(), 32u32))
+        }
+        let mut i = 0usize
+        while i < ids.len() {
+            let id = ids[i].to_usize()
+            if id >= self.vocab_size { return Err(ml_err(.IndexOutOfBounds, id, 33u32)) }
+            let mut j = 0usize
+            while j < self.dim {
+                dtable[id * self.dim + j] = dtable[id * self.dim + j] + dy[i * self.dim + j]
+                j += 1usize
+            }
+            i += 1usize
+        }
+        Ok(())
+    }
+}
+
+pub struct LossAndGrad {
+    pub loss: f64,
+    pub d_logits: Vec<f64>,
+}
+
+/// Numerically stable mean Softmax Cross-Entropy over `(rows, classes)`.
+pub fn softmax_cross_entropy(logits: [f64], targets: [u32], classes: usize) -> Result<LossAndGrad, MlError> {
+    let rows = targets.len()
+    if rows == 0usize || classes == 0usize || logits.len() != rows * classes {
+        return Err(ml_err(.ShapeMismatch, logits.len(), 40u32))
+    }
+    let mut d_logits = Vec.with_capacity(logits.len())
+    let mut total_loss = 0.0f64
+    let inv_n = 1.0f64 / rows.to_f64()
+    let mut r = 0usize
+    while r < rows {
+        let tgt = targets[r].to_usize()
+        if tgt >= classes { return Err(ml_err(.IndexOutOfBounds, tgt, 41u32)) }
+        let base = r * classes
+        let mut max_v = logits[base]
+        let mut c = 1usize
+        while c < classes {
+            if logits[base + c] > max_v { max_v = logits[base + c] }
+            c += 1usize
+        }
+        let mut sum_e = 0.0f64
+        let mut c2 = 0usize
+        while c2 < classes {
+            sum_e = sum_e + exp(logits[base + c2] - max_v)
+            c2 += 1usize
+        }
+        let lse = max_v + log(sum_e)
+        total_loss = total_loss + (lse - logits[base + tgt])
+        let mut c3 = 0usize
+        while c3 < classes {
+            let prob = exp(logits[base + c3] - lse)
+            let g = if c3 == tgt { (prob - 1.0f64) * inv_n } else { prob * inv_n }
+            d_logits.push(g)
+            c3 += 1usize
+        }
+        r += 1usize
+    }
+    Ok(LossAndGrad { loss: total_loss * inv_n, d_logits: d_logits })
+}

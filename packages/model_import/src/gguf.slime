@@ -1,0 +1,119 @@
+//! Bounds-checked GGUF v2/v3 binary model header & tensor-table parser.
+
+use super.error.{ImportError, import_err, read_u32_le, read_u64_le}
+
+pub struct GgufTensorInfo {
+    pub name: Vec<u8>,
+    pub dims: Vec<u64>,
+    pub ggml_type: u32,
+    pub offset: u64,
+}
+
+pub struct GgufModel {
+    pub version: u32,
+    pub kv_count: u64,
+    pub tensors: Vec<GgufTensorInfo>,
+    pub data_offset: usize,
+}
+
+fn read_gguf_str(data: [u8], pos: usize) -> Result<(Vec<u8>, usize), ImportError> {
+    let n64 = read_u64_le(data, pos)?
+    if n64 > 16777216u64 { return Err(import_err(.InvalidHeader, pos, 1u32)) }
+    let n = n64.to_usize()
+    let start = pos + 8usize
+    if n > data.len() - start { return Err(import_err(.Truncated, start, 2u32)) }
+    let mut out = Vec.with_capacity(n)
+    let mut i = 0usize
+    while i < n { out.push(data[start + i]); i += 1usize }
+    Ok((out, start + n))
+}
+
+fn skip_gguf_val(data: [u8], pos: usize, vtype: u32) -> Result<usize, ImportError> {
+    match vtype {
+        0u32 => if pos + 1usize > data.len() { Err(import_err(.Truncated, pos, 10u32)) } else { Ok(pos + 1usize) },
+        1u32 => if pos + 1usize > data.len() { Err(import_err(.Truncated, pos, 11u32)) } else { Ok(pos + 1usize) },
+        2u32 => if pos + 2usize > data.len() { Err(import_err(.Truncated, pos, 12u32)) } else { Ok(pos + 2usize) },
+        3u32 => if pos + 2usize > data.len() { Err(import_err(.Truncated, pos, 13u32)) } else { Ok(pos + 2usize) },
+        4u32 => if pos + 4usize > data.len() { Err(import_err(.Truncated, pos, 14u32)) } else { Ok(pos + 4usize) },
+        5u32 => if pos + 4usize > data.len() { Err(import_err(.Truncated, pos, 15u32)) } else { Ok(pos + 4usize) },
+        6u32 => if pos + 4usize > data.len() { Err(import_err(.Truncated, pos, 16u32)) } else { Ok(pos + 4usize) },
+        7u32 => if pos + 1usize > data.len() { Err(import_err(.Truncated, pos, 17u32)) } else { Ok(pos + 1usize) },
+        8u32 => {
+            let (_s, next) = read_gguf_str(data, pos)?
+            Ok(next)
+        }
+        9u32 => {
+            let elem_ty = read_u32_le(data, pos)?
+            let cnt64 = read_u64_le(data, pos + 4usize)?
+            if cnt64 > 1048576u64 { return Err(import_err(.InvalidHeader, pos, 18u32)) }
+            let mut p = pos + 12usize
+            let mut i = 0u64
+            while i < cnt64 {
+                p = skip_gguf_val(data, p, elem_ty)?
+                i += 1u64
+            }
+            Ok(p)
+        }
+        10u32 => if pos + 8usize > data.len() { Err(import_err(.Truncated, pos, 19u32)) } else { Ok(pos + 8usize) },
+        11u32 => if pos + 8usize > data.len() { Err(import_err(.Truncated, pos, 20u32)) } else { Ok(pos + 8usize) },
+        12u32 => if pos + 8usize > data.len() { Err(import_err(.Truncated, pos, 21u32)) } else { Ok(pos + 8usize) },
+        _ => Err(import_err(.InvalidDtype, pos, 22u32)),
+    }
+}
+
+pub fn parse_gguf(data: [u8]) -> Result<GgufModel, ImportError> {
+    if data.len() < 24usize {
+        return Err(import_err(.Truncated, 0usize, 30u32))
+    }
+    if data[0usize] != 71u8 || data[1usize] != 71u8 || data[2usize] != 85u8 || data[3usize] != 70u8 {
+        return Err(import_err(.InvalidMagic, 0usize, 31u32))
+    }
+    let version = read_u32_le(data, 4usize)?
+    if version != 2u32 && version != 3u32 {
+        return Err(import_err(.UnsupportedVersion, 4usize, 32u32))
+    }
+    let tensor_count = read_u64_le(data, 8usize)?
+    let kv_count = read_u64_le(data, 16usize)?
+    if tensor_count > 100000u64 || kv_count > 100000u64 {
+        return Err(import_err(.InvalidHeader, 8usize, 33u32))
+    }
+    let mut p = 24usize
+    let mut k = 0u64
+    while k < kv_count {
+        let (_key, p1) = read_gguf_str(data, p)?
+        let vty = read_u32_le(data, p1)?
+        p = skip_gguf_val(data, p1 + 4usize, vty)?
+        k += 1u64
+    }
+    let mut tensors = Vec.new()
+    let mut ti = 0u64
+    while ti < tensor_count {
+        let (name, p1) = read_gguf_str(data, p)?
+        let n_dims = read_u32_le(data, p1)?
+        if n_dims == 0u32 || n_dims > 8u32 {
+            return Err(import_err(.InvalidHeader, p1, 34u32))
+        }
+        p = p1 + 4usize
+        let mut dims = Vec.new()
+        let mut d = 0u32
+        while d < n_dims {
+            dims.push(read_u64_le(data, p)?)
+            p += 8usize
+            d += 1u32
+        }
+        let ggml_type = read_u32_le(data, p)?
+        let offset = read_u64_le(data, p + 4usize)?
+        p += 12usize
+        tensors.push(GgufTensorInfo {
+            name: name, dims: dims, ggml_type: ggml_type, offset: offset,
+        })
+        ti += 1u64
+    }
+    let aligned = ((p + 31usize) / 32usize) * 32usize
+    if aligned > data.len() {
+        return Err(import_err(.Truncated, aligned, 35u32))
+    }
+    Ok(GgufModel {
+        version: version, kv_count: kv_count, tensors: tensors, data_offset: aligned,
+    })
+}

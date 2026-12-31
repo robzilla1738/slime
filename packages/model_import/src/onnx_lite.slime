@@ -1,0 +1,166 @@
+//! Minimal bounds-checked ONNX protobuf (`ModelProto` / `GraphProto` /
+//! `TensorProto`) wire parser extracting IR version, graph name, op types,
+//! and initializer tensor names/shapes/data types.
+
+use super.error.{ImportError, import_err}
+
+pub struct OnnxTensorInfo {
+    pub name: Vec<u8>,
+    pub dims: Vec<u64>,
+    pub data_type: u32,
+}
+
+pub struct OnnxGraphInfo {
+    pub ir_version: u64,
+    pub graph_name: Vec<u8>,
+    pub node_count: usize,
+    pub initializers: Vec<OnnxTensorInfo>,
+}
+
+@no_alloc
+fn read_varint(data: [u8], pos_in: usize, end: usize) -> Result<(u64, usize), ImportError> {
+    let mut pos = pos_in
+    let mut val = 0u64
+    let mut shift = 0u32
+    while shift < 64u32 {
+        if pos >= end { return Err(import_err(.Truncated, pos, 1u32)) }
+        let b = data[pos]
+        pos += 1usize
+        val = val | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return Ok((val, pos))
+        }
+        shift += 7u32
+    }
+    Err(import_err(.InvalidWireType, pos, 2u32))
+}
+
+@no_alloc
+fn skip_field(data: [u8], pos: usize, end: usize, wire: u64) -> Result<usize, ImportError> {
+    match wire {
+        0u64 => {
+            let (_v, next) = read_varint(data, pos, end)?
+            Ok(next)
+        }
+        1u64 => if pos + 8usize > end { Err(import_err(.Truncated, pos, 3u32)) } else { Ok(pos + 8usize) },
+        2u64 => {
+            let (len, p1) = read_varint(data, pos, end)?
+            if len > (end - p1).to_u64() { return Err(import_err(.Truncated, p1, 4u32)) }
+            Ok(p1 + len.to_usize())
+        }
+        5u64 => if pos + 4usize > end { Err(import_err(.Truncated, pos, 5u32)) } else { Ok(pos + 4usize) },
+        _ => Err(import_err(.InvalidWireType, pos, 6u32)),
+    }
+}
+
+fn copy_slice(data: [u8], start: usize, end: usize) -> Vec<u8> {
+    let mut out = Vec.with_capacity(end - start)
+    let mut i = start
+    while i < end { out.push(data[i]); i += 1usize }
+    out
+}
+
+fn parse_tensor_proto(data: [u8], p_in: usize, end: usize) -> Result<OnnxTensorInfo, ImportError> {
+    let mut p = p_in
+    let mut dims = Vec.new()
+    let mut data_type = 0u32
+    let mut name = Vec.new()
+    while p < end {
+        let (tag, p1) = read_varint(data, p, end)?
+        let field = tag >> 3u32
+        let wire = tag & 7u64
+        if field == 1u64 && wire == 0u64 {
+            let (d, p2) = read_varint(data, p1, end)?
+            dims.push(d)
+            p = p2
+        } else if field == 1u64 && wire == 2u64 {
+            let (len, p2) = read_varint(data, p1, end)?
+            if len > (end - p2).to_u64() { return Err(import_err(.Truncated, p2, 10u32)) }
+            let pe = p2 + len.to_usize()
+            let mut q = p2
+            while q < pe {
+                let (d, q2) = read_varint(data, q, pe)?
+                dims.push(d)
+                q = q2
+            }
+            p = pe
+        } else if field == 2u64 && wire == 0u64 {
+            let (dt, p2) = read_varint(data, p1, end)?
+            data_type = dt.to_u32()
+            p = p2
+        } else if field == 8u64 && wire == 2u64 {
+            let (len, p2) = read_varint(data, p1, end)?
+            if len > (end - p2).to_u64() { return Err(import_err(.Truncated, p2, 11u32)) }
+            let pe = p2 + len.to_usize()
+            name = copy_slice(data, p2, pe)
+            p = pe
+        } else {
+            p = skip_field(data, p1, end, wire)?
+        }
+    }
+    Ok(OnnxTensorInfo { name: name, dims: dims, data_type: data_type })
+}
+
+pub fn parse_onnx_model(data: [u8]) -> Result<OnnxGraphInfo, ImportError> {
+    if data.len() == 0usize {
+        return Err(import_err(.Empty, 0usize, 20u32))
+    }
+    let mut p = 0usize
+    let end = data.len()
+    let mut ir_version = 0u64
+    let mut graph_name = Vec.new()
+    let mut node_count = 0usize
+    let mut initializers = Vec.new()
+    let mut saw_graph = false
+
+    while p < end {
+        let (tag, p1) = read_varint(data, p, end)?
+        let field = tag >> 3u32
+        let wire = tag & 7u64
+        if field == 1u64 && wire == 0u64 {
+            let (v, p2) = read_varint(data, p1, end)?
+            ir_version = v
+            p = p2
+        } else if field == 7u64 && wire == 2u64 {
+            saw_graph = true
+            let (glen, gp) = read_varint(data, p1, end)?
+            if glen > (end - gp).to_u64() { return Err(import_err(.Truncated, gp, 21u32)) }
+            let ge = gp + glen.to_usize()
+            let mut g = gp
+            while g < ge {
+                let (gtag, gp1) = read_varint(data, g, ge)?
+                let gf = gtag >> 3u32
+                let gw = gtag & 7u64
+                if gf == 1u64 && gw == 2u64 {
+                    node_count += 1usize
+                    g = skip_field(data, gp1, ge, gw)?
+                } else if gf == 2u64 && gw == 2u64 {
+                    let (nlen, np) = read_varint(data, gp1, ge)?
+                    if nlen > (ge - np).to_u64() { return Err(import_err(.Truncated, np, 22u32)) }
+                    graph_name = copy_slice(data, np, np + nlen.to_usize())
+                    g = np + nlen.to_usize()
+                } else if gf == 5u64 && gw == 2u64 {
+                    let (tlen, tp) = read_varint(data, gp1, ge)?
+                    if tlen > (ge - tp).to_u64() { return Err(import_err(.Truncated, tp, 23u32)) }
+                    let info = parse_tensor_proto(data, tp, tp + tlen.to_usize())?
+                    initializers.push(info)
+                    g = tp + tlen.to_usize()
+                } else {
+                    g = skip_field(data, gp1, ge, gw)?
+                }
+            }
+            p = ge
+        } else {
+            p = skip_field(data, p1, end, wire)?
+        }
+    }
+    if !saw_graph || ir_version == 0u64 {
+        return Err(import_err(.InvalidHeader, 0usize, 24u32))
+    }
+    Ok(OnnxGraphInfo {
+        ir_version: ir_version,
+        graph_name: graph_name,
+        node_count: node_count,
+        initializers: initializers,
+    })
+}

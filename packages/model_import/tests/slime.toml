@@ -1,0 +1,10 @@
+[package]
+name = "model_import_tests"
+version = "0.1.0"
+edition = "2026"
+
+[lib]
+path = "import_suite.slime"
+
+[dependencies]
+model_import = { path = "..", capabilities = [] }
