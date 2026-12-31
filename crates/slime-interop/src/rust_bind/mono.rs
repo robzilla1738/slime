@@ -93,17 +93,26 @@ impl MonoContext {
     }
 }
 
-pub(super) fn validate_cargo_features(features: &[&str]) -> Result<(), RustBindError> {
+/// Validates Cargo feature names against whitespace, duplicates, injection, and invalid CLI syntax.
+pub fn validate_cargo_features(features: &[&str]) -> Result<(), RustBindError> {
     let mut seen = BTreeSet::new();
     for feat in features {
-        let valid_chars = !feat.is_empty()
-            && feat.as_bytes()[0].is_ascii_alphanumeric()
-            && !feat.contains("..")
-            && !feat.split('/').any(|s| s.is_empty())
-            && !feat.split(':').any(|s| s.is_empty())
-            && feat
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b':' | b'.'));
+        let mut parts = feat.split('/');
+        let first = parts.next().unwrap_or("");
+        let second = parts.next();
+        let has_extra_slash = parts.next().is_some();
+        let segment_ok = |seg: &str| {
+            !seg.is_empty()
+                && seg.as_bytes()[0].is_ascii_alphanumeric()
+                && !seg.ends_with('.')
+                && !seg.contains("..")
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        };
+        let valid_chars = !has_extra_slash
+            && segment_ok(first)
+            && second.map_or(true, segment_ok);
         if !valid_chars {
             return Err(RustBindError {
                 message: format!("invalid Cargo feature name `{feat}`"),

@@ -28,7 +28,8 @@ use crate::audit::{
 
 mod mono;
 mod traits;
-use mono::{collect_trait_ext_dep_crates, validate_cargo_features, MonoContext, MonoStructSpec};
+pub use mono::validate_cargo_features;
+use mono::{collect_trait_ext_dep_crates, MonoContext, MonoStructSpec};
 use traits::{
     async_type_contains_handle, try_monomorphize_generics, try_resolve_impl_trait_param,
 };

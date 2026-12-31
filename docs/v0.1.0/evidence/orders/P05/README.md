@@ -398,3 +398,45 @@ Follow-up PR resolving all engineering gaps exposed by `p05-auditor` (`#908`) on
 | `dep_warnings` surfaced explicitly | swallowed | **`2`** (`typenum` JSON depth `>256` on `sha2`/`digest`) | honest |
 
 Top callable crates (all `slime check` + `cargo +nightly check --offline` OK, `0` stubs): `time` (`309`), `chrono` (`174`), `clap` (`173` + `27` drop, deps `anstyle`, `clap_builder`), `regex-syntax` (`165`), `reqwest` (`92`, deps `form_urlencoded`, `http`, `url`), `memchr` (`77`), `aho-corasick` (`67`), `proc-macro2` (`59`), `hyper` (`49`), `regex` (`41` + `4` iter), `http` (`41`), `uuid` (`38`), `tracing` (`37`), `bytes` (`30`), `futures` (`19`, 7 deps), `url` (`15`), `base64` (`15`), `libc` (`15`), `rayon` (`14`), `serde_json` (`14`), `rand` (`12`, dep `rand_core`). `serde@1.0.230` resolves `serde_core` cleanly (`warns=0`, `2` drop shims, `0` fake traits). Round 2 honestly skipped open/stripped-variant enums across `syn`, `rand`, `regex-syntax`, `aho-corasick`, `memchr`, `uuid`, `chrono`, `time`, `url`, and `clap`, and reclassified `#[non_exhaustive]`/`Drop` structs in `syn` (`207->209`) and `clap` (`20->27`) as `@linear` handles.
+
+
+## Closure 4: CLI `--features`, S04 `ForeignWakeHook`, DWARF proof, Linux LSan, and derive-only audit (`v0.1.0/fix/p05-close`)
+
+Independent post-merge audit and closure PR branched from frozen `origin/v0.1.0/integration` (`aefd1c005f5229a96f7e0a4e490e9ee014c87a7c`) under Owner Decision `2026-12-30T18:24:19-06:00` (zero waiving, zero weakening, zero merges during freeze):
+
+1. **Public CLI `--features LIST` (`crates/slime-cli/src/commands/bind/mod.rs`, `crates/slime-interop/src/rust_bind{,/mono}.rs`):**
+   - Re-exported `validate_cargo_features` from `slime_interop::rust_bind` (single validation path, no duplicated rules).
+   - Added `--features LIST` to `slime bind --rust` (rejects empty tokens, duplicates, and Cargo feature injection before invoking `cargo +nightly rustdoc`; forwards `--features` to `cargo +nightly rustdoc` and calls `bind_rust_crate_from_json_with_features`).
+   - Updated `crates/slime-cli/tests/golden/commands/bind/help.txt` and line 137 of `crates/slime-cli/tests/golden/help.txt` (non-overlapping single-line edit vs `Y08`).
+
+2. **Safe S04 `TaskPool` foreign-wake adapter (`crates/slime-tasks/src/foreign_wake.rs`, `lib.rs`, `scheduler.rs`):**
+   - Added `#![forbid(unsafe_code)]`, MSRV 1.80-clean `ForeignWakeHook` + `foreign_wake_trampoline` matching `rust_bind`'s `slime_<crate>_set_wake_hook(Some(cb), ctx)` signature (`extern "C" fn(*mut c_void, u64)`).
+   - Token-indexed `LazyLock<Mutex<BTreeMap<usize, WakeFn>>>` registry clones `WakeFn` and releases the lock before invoking `wake(TaskId(task_id))` (no lock-ordering deadlocks, no use-after-free on late calls after `Drop`, null/bogus contexts ignored).
+   - Exposed `TaskPool::foreign_wake_hook(&self)` and `TaskCtx::foreign_wake_hook(&self)` without altering `ParkedWaitKind` or `slime-vm`/`slime-replay` snapshot wire formats.
+   - New integration test `crates/slime-tasks/tests/p05_foreign_wake.rs` (**2/2 PASS**): 1-worker pool non-blocking parked-task wake from an OS thread while sibling task makes forward progress, lost-wake guard before `Poll::Pending`, late wake after drop, null/unknown contexts, and re-entrant hook creation.
+
+3. **Real DWARF verification & scheduler test race fix:**
+   - Upgraded `crates/slime-cli/tests/p05_service_bridge_e2e.rs` from `nm`-only check to real DWARF inspection (`llvm-dwarfdump-23 --debug-info` verifying `DW_TAG_subprogram` + `count_events` in `libscan.o.debug` / `libscan.o`), plus positive/injection/empty-token CLI `--features` tests.
+   - Fixed a real queue-drain race in `crates/slime-interop/tests/p05_review_rust_emit_adversarial.rs` (`defect_slime_bridge_scheduler_respects_cancel_and_backpressure_and_never_blocks_async`): waited for queued `h2` (`Ok(8u32)`) to drain from the 1-slot queue before submitting the panic probe (previously failed intermittently with `QueueFull`).
+
+4. **Independent Linux x86-64 ASan+LSan(`detect_leaks=1`)+UBSan verification (E2B `slime-linux-x64-v2`, `rustc 1.101.0`, `rustdoc 1.103.0-nightly (86e1353db 2026-12-29)`, `clang 23.1.8`; all sandboxes auto-killed):**
+   - **Live real-crate C11 ASan+LSan+UBSan drivers:** **`REAL_SMALLVEC_LSAN_OK`** (`smallvec@1.16.7`, default features, 70 syms), **`REAL_QUOTE_LSAN_OK`** (`quote@1.0.47`, default features, 55 syms), **`REAL_TOKIO_LSAN_OK`** (`tokio@1.55.0`, `features=["rt","sync","time"]`, 180 syms, `sync::Semaphore` + async `task::yield_now` + `task::coop::consume_budget`).
+   - **`slime-tasks`:** `p05_foreign_wake` **2/2 PASS** (`0.00s`).
+   - **`slime-interop`:** `p04_foreign_boundary` **4/4**, `p05_closure2_review_adversarial` **2/2**, `p05_closure2_traits_async` **3/3**, `p05_closure3_hit45` **4/4**, `p05_closure3_review_adversarial` **5/5**, `p05_reexports` **7/7**, `p05_reexport_review_adversarial` **9/9** (skipped `serde`/`clap`/`futures` — not pre-cached on E2B image), `p05_proof_first` **7/7**, `p05_review_rust_emit_adversarial` **19/19** (post-`h2` fix).
+   - **`slime-cli`:** `p05_service_bridge_e2e` **3/3** (incl. DWARF + `--features`), `p05_review_rust_bridge_e2e` **2/2**, `rust_reuse` **1/1**.
+   - **`cargo clippy --locked -p slime-tasks -p slime-interop -p slime-cli --all-targets -- -D warnings`:** **0 warnings, 0 errors**.
+   - **`cli_command_goldens`:** `bind` lines match byte-for-byte in both `golden/commands/bind/help.txt` and `golden/help.txt` (pre-existing mismatches only on `size` from `D06` PR #179 and `expand` `25192 vs 10084`).
+
+5. **Honest symbol-level audit of the 5 thin `trait_method_shims`-only crates (critical finding):**
+   Inspecting live emitted `extern "C" fn` symbols on `aefd1c00` revealed that 5 of the 45 crates counted in `top50_crates.json` expose **only** std derive/error trait methods with zero core crate API:
+
+| Crate | Emitted symbols (incl. `abi_version`, `set_wake_hook`, `bytes_free`) | Core API? | Main skip bucket |
+| --- | --- | --- | --- |
+| `itertools@0.14.0` | `position_{clone,debug,eq}` | No (enum derives only) | `R_BIND_GENERIC_TYPE: 50`, `R_BIND_GENERIC_FN: 15` |
+| `hashbrown@0.17.2` | `defaulthashbuilder_{drop,clone,debug,default}`, `defaulthasher_{drop,clone}` | No (hasher derives only) | `R_BIND_LIFETIME_RETURN: 41`, `R_BIND_GENERIC_TYPE: 9` |
+| `zerocopy@0.8.66` | `allocerror_{drop,clone,eq,debug}`, `order_{clone,debug,eq,cmp}` | No (error/enum derives only) | `R_BIND_EXTERN_TYPE: 48`, `R_BIND_TRAIT_FEATURE: 33`, `R_BIND_GENERIC_TYPE: 19` |
+| `bytemuck@1.25.2` | `podcasterror_{debug,clone,eq,display}`, `checked_checkedcasterror_{debug,clone,eq,display}` | No (error derives only) | `R_BIND_GENERIC_FN: 38`, `R_BIND_TRAIT_FEATURE: 10` |
+| `indexmap@2.15.0` | `tryreserveerror_{drop,clone,eq,debug,display}`, `getdisjointmuterror_{debug,clone,eq,display}` | No (error derives only) | `R_BIND_LIFETIME_RETURN: 26`, `R_BIND_GENERIC_TYPE: 10` |
+
+   - **Honest breakdown of the 50-crate bar:** `45/50` emit `>0` non-drop shims (`43/50` default features `features=[]`), `40/50` expose substantive crate-specific APIs (`37/50` with `real_callable_fn_shims > 0` + `quote`, `num-traits`, `serde`), and `5/50` are derive/error-only above. Reaching **true `45/50` substantive APIs** requires follow-up PR-2 adding general-purpose generic monomorphization for `Map`/`Set` containers (`hashbrown`, `indexmap`) and concrete scalar/slice trait-bounded functions (`bytemuck`, `zerocopy`, `itertools`).
+   - **Remaining open items (P05 stays provisional):** CI nightly `rustdoc` lane (`@ci-platform-team`), quiet-host `ci_perf_guard.py`, cross-OS matrix (`Windows MSVC`, `Linux ARM64`, macOS `reqwest` `system-configuration v0.8.0` default features), scorecard campaigns (`A01`–`A03`, `A15`, `A16`, `A19`, `A21`, `A24`–`A26`, `A42`), and `PR-2` substantive-API closure for the 5 derive-only crates.

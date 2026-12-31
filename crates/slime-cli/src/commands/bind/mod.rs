@@ -12,7 +12,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     about: r##"Generate safe Slime FFI bindings from a C11 header or Rust crate"##,
     help: &[
         HelpBlock { order: 121, text: r##"  bind <header.h> --out DIR [--name N] [--lib L] [--umbrella] [--json]
-    [--rust <crate|rustdoc.json> [--max-workers W] [--max-queue Q] [--allow-unsafe] [--no-default-features]]
+    [--rust <crate|rustdoc.json> [--max-workers W] [--max-queue Q] [--allow-unsafe] [--no-default-features] [--features LIST]]
                                                  Generate safe Slime FFI bindings from C11 header or Rust crate"## },
     ],
     options: &[
@@ -27,6 +27,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--max-queue"##], value: Some(r##"Q"##), help: r##"Rust async bridge ready-queue capacity (>= 1)"## },
         OptionSpec { flags: &[r##"--allow-unsafe"##], value: None, help: r##"Include unsafe Rust functions behind catch_unwind shims"## },
         OptionSpec { flags: &[r##"--no-default-features"##], value: None, help: r##"Disable default features in generated Rust shim Cargo.toml"## },
+        OptionSpec { flags: &[r##"--features"##], value: Some(r##"LIST"##), help: r##"Comma-separated Cargo features to enable for --rust"## },
         OptionSpec { flags: &[r##"--json"##], value: None, help: r##"Emit JSON report"## },
     ],
     json: JsonSpec::Flag { flag: "--json", schema: "schema_version,package,out_dir,functions,structs,enums,linear_handles,audit" },
@@ -45,6 +46,7 @@ struct BindArgs {
     max_queue: usize,
     allow_unsafe: bool,
     default_features: bool,
+    features: Vec<String>,
     json: bool,
 }
 
@@ -59,6 +61,7 @@ fn parse_bind(args: &[String]) -> Result<BindArgs, String> {
     let mut max_queue = 64usize;
     let mut allow_unsafe = false;
     let mut default_features = true;
+    let mut features = Vec::new();
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
@@ -78,6 +81,13 @@ fn parse_bind(args: &[String]) -> Result<BindArgs, String> {
             }
             "--allow-unsafe" => allow_unsafe = true,
             "--no-default-features" => default_features = false,
+            "--features" => {
+                let raw = next_arg(args, &mut i, "--features")?;
+                // Preserve whitespace and duplicates so validate_cargo_features rejects them uniformly.
+                for part in raw.split(',') {
+                    features.push(part.to_owned());
+                }
+            }
             "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime bind`")),
             p => {
@@ -100,6 +110,7 @@ fn parse_bind(args: &[String]) -> Result<BindArgs, String> {
         max_queue,
         allow_unsafe,
         default_features,
+        features,
         json,
     })
 }
@@ -109,6 +120,9 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
     if a.rust {
         return run_rust(&a).map_err(CliError::runtime);
     }
+    if !a.features.is_empty() {
+        return Err(CliError::usage("`--features` requires `--rust`".to_owned()));
+    }
     if a.umbrella {
         return run_umbrella(&a).map_err(CliError::runtime);
     }
@@ -117,8 +131,11 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
 
 fn run_rust(a: &BindArgs) -> Result<i32, String> {
     use slime_interop::rust_bind::{
-        bind_rust_crate_from_json, discover_dep_rustdoc_jsons_detailed, RustBindOptions,
+        bind_rust_crate_from_json_with_features, discover_dep_rustdoc_jsons_detailed,
+        validate_cargo_features, RustBindOptions,
     };
+    let feat_refs: Vec<&str> = a.features.iter().map(String::as_str).collect();
+    validate_cargo_features(&feat_refs).map_err(|e| e.to_string())?;
     let input = Path::new(&a.target);
     let out_dir = Path::new(&a.out_dir);
     let mut dep_jsons = std::collections::BTreeMap::new();
@@ -145,6 +162,9 @@ fn run_rust(a: &BindArgs) -> Result<i32, String> {
             .arg(&target_dir);
         if !a.default_features {
             rd_cmd.arg("--no-default-features");
+        }
+        if !a.features.is_empty() {
+            rd_cmd.arg("--features").arg(a.features.join(","));
         }
         let cmd_out = rd_cmd
             .args(["--lib", "--", "-Z", "unstable-options", "--output-format", "json"])
@@ -211,7 +231,8 @@ fn run_rust(a: &BindArgs) -> Result<i32, String> {
         default_features: a.default_features,
         dep_jsons,
     };
-    let mut bound = bind_rust_crate_from_json(&root_json, &opts).map_err(|e| e.to_string())?;
+    let mut bound = bind_rust_crate_from_json_with_features(&root_json, &opts, &feat_refs)
+        .map_err(|e| e.to_string())?;
     for warn in &dep_warnings {
         *bound
             .report

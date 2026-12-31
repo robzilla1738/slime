@@ -13,7 +13,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use slime_interop::{bind_rust_crate_from_json, RustBindOptions};
 
@@ -503,13 +503,64 @@ fn main() {
     );
     assert!(zc.contains("ZERO_COPY_ALLOCS=0"), "{zc}");
 
-    // Confirm debug sidecar / profiling symbol preservation (`libscan.o` / `libscan.o.debug` or nm).
+    // Confirm real DWARF debug info preservation (libscan.o.debug sidecar or libscan.o),
+    // not just symbol-table presence via nm.
     let nm_out = run_ok(
         Command::new("nm").arg(artifact.join("libscan.a")),
         "inspect symbols in libscan.a",
     );
     assert!(nm_out.contains("count_events"), "count_events symbol missing from archive:\n{nm_out}");
-    let _ = (Path::new(""), Duration::ZERO);
+    let sidecar = artifact.join("libscan.o.debug");
+    let debug_target = if sidecar.is_file() {
+        sidecar.clone()
+    } else {
+        artifact.join("libscan.o")
+    };
+    let dwarf_tool = [
+        ("llvm-dwarfdump-23", &["--debug-info"][..]),
+        ("llvm-dwarfdump", &["--debug-info"][..]),
+        ("objdump", &["--dwarf=info"][..]),
+        ("dwarfdump", &["--debug-info"][..]),
+    ]
+    .into_iter()
+    .find(|(bin, _)| {
+        Command::new(bin)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    });
+    if let Some((bin, flags)) = dwarf_tool {
+        let dwarf_out = run_ok(
+            Command::new(bin).args(flags).arg(&debug_target),
+            "inspect DWARF debug info in prepared rust artifact",
+        );
+        assert!(
+            dwarf_has_subprogram_named(&dwarf_out, "count_events"),
+            "missing DW_TAG_subprogram DIE with DW_AT_name/DW_AT_linkage_name for count_events in {}:\n{}",
+            debug_target.display(),
+            &dwarf_out[..dwarf_out.len().min(2000)]
+        );
+    } else {
+        eprintln!("SKIP: no DWARF dumper installed to inspect {}", debug_target.display());
+    }
+}
+
+fn dwarf_has_subprogram_named(dump: &str, needle: &str) -> bool {
+    let mut in_subprogram = false;
+    for line in dump.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("DW_TAG_") {
+            in_subprogram = trimmed.contains("DW_TAG_subprogram");
+            continue;
+        }
+        if in_subprogram
+            && (trimmed.contains("DW_AT_name") || trimmed.contains("DW_AT_linkage_name"))
+            && trimmed.contains(needle)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[test]
@@ -872,4 +923,80 @@ fn slime_bind_rust_cli_generates_checkable_package_and_honest_report() {
             .expect("read shim Cargo.toml")
             .contains("default-features = false")
     );
+
+    // P05 closure: --features must forward to cargo +nightly rustdoc and shim/Cargo.toml,
+    // while rejecting empty tokens and Cargo feature injection.
+    let feat_crate = tmp.0.join("feat_crate");
+    let feat_out = tmp.0.join("feat_bound");
+    fs::create_dir_all(feat_crate.join("src")).expect("mkdir feat_crate");
+    fs::write(
+        feat_crate.join("Cargo.toml"),
+        "[package]\nname = \"feat_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\ndefault = []\nextra = []\n",
+    )
+    .expect("write feat_crate Cargo.toml");
+    fs::write(
+        feat_crate.join("src/lib.rs"),
+        "#[cfg(feature = \"extra\")]\npub fn feat_mul(a: i32, b: i32) -> i32 { a * b }\n",
+    )
+    .expect("write feat_crate lib.rs");
+    let feat_json = run_ok(
+        Command::new(slime_bin())
+            .args(["bind", "--rust"])
+            .arg(&feat_crate)
+            .args(["--features", "extra", "--out"])
+            .arg(&feat_out)
+            .args(["--json"]),
+        "slime bind --rust --features extra",
+    );
+    assert!(feat_json.contains("\"wrapped_functions\":1"), "{feat_json}");
+    let feat_toml = fs::read_to_string(feat_out.join("shim/Cargo.toml")).expect("read feat shim");
+    assert!(feat_toml.contains("features = [\"extra\"]"), "{feat_toml}");
+    run_ok(
+        Command::new(slime_bin()).args(["check"]).arg(&feat_out),
+        "slime check feat_bound",
+    );
+    let bad_inj = Command::new(slime_bin())
+        .args(["bind", "--rust"])
+        .arg(&feat_crate)
+        .args(["--features", "extra\", evil = \"1", "--out"])
+        .arg(tmp.0.join("feat_bad_inj"))
+        .output()
+        .expect("run bad injection");
+    assert!(!bad_inj.status.success(), "expected injection rejection");
+    assert!(
+        String::from_utf8_lossy(&bad_inj.stderr).contains("invalid Cargo feature name"),
+        "{}",
+        String::from_utf8_lossy(&bad_inj.stderr)
+    );
+    for (label, args) in [
+        ("empty_trailing_comma", vec!["--features", "extra,"]),
+        ("dup_csv", vec!["--features", "extra,extra"]),
+        ("dup_flags", vec!["--features", "extra", "--features", "extra"]),
+        ("leading_ws", vec!["--features", " extra"]),
+        ("trailing_ws", vec!["--features", "extra "]),
+        ("trailing_nl", vec!["--features", "extra\n"]),
+        ("trailing_tab", vec!["--features", "extra\t"]),
+        ("dep_prefix", vec!["--features", "dep:extra"]),
+        ("trailing_dot", vec!["--features", "extra."]),
+        ("extra_slash", vec!["--features", "a/b/c"]),
+    ] {
+        let out = Command::new(slime_bin())
+            .args(["bind", "--rust"])
+            .arg(&feat_crate)
+            .args(&args)
+            .args(["--out"])
+            .arg(tmp.0.join(format!("feat_bad_{label}")))
+            .output()
+            .expect("run invalid feature case");
+        assert!(
+            !out.status.success(),
+            "expected invalid feature rejection for {label} ({args:?})"
+        );
+    }
+    let no_rust = Command::new(slime_bin())
+        .args(["bind", "dummy.h", "--features", "extra", "--out"])
+        .arg(tmp.0.join("feat_no_rust"))
+        .output()
+        .expect("run --features without --rust");
+    assert!(!no_rust.status.success(), "expected --features without --rust rejection");
 }
