@@ -660,20 +660,6 @@
   }
  },
  "active": {
-  "Q02": {
-   "agent": "helium-q07",
-   "branch": "v0.1.0/work/Q02-prove-cross-engine-correctness",
-   "since": "2026-12-31T20:04:13Z",
-   "until": "2027-01-01T08:28:24Z",
-   "writes": [
-    "bench/v008/conformance",
-    "bench/v008/semantics",
-    "crates/slime-mir/src/borrow/drops.rs",
-    "crates/slime-mir/src/borrow/liveness.rs",
-    "crates/slime-mir/tests",
-    "tools/check_jit_asan.sh"
-   ]
-  },
   "W03": {
    "agent": "helium-y03",
    "branch": "v0.1.0/work/W03-try-ten-thousand-futures-at-once",
@@ -1256,6 +1242,22 @@
     "crates/slime-cli/src/main.rs",
     "crates/slime-cli/src/perf_explain.rs",
     "docs/v0.1.0/evidence/orders/G10"
+   ]
+  },
+  "Q02": {
+   "agent": "helium-q07",
+   "branch": "v0.1.0/work/Q02-prove-cross-engine-correctness",
+   "commit": "9f5cb796dbd0b4e173470afdcdc6bd117ac98ed0",
+   "evidence": "docs/v0.1.0/evidence/orders/Q02/README.md",
+   "since": "2026-12-31T20:04:13Z",
+   "submitted": "2026-12-31T20:44:10Z",
+   "writes": [
+    "bench/v008/conformance",
+    "bench/v008/semantics",
+    "crates/slime-mir/src/borrow/drops.rs",
+    "crates/slime-mir/src/borrow/liveness.rs",
+    "crates/slime-mir/tests",
+    "tools/check_jit_asan.sh"
    ]
   },
   "Q06": {
