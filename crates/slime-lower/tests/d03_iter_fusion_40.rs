@@ -393,7 +393,13 @@ fn d03_40_chains_parity_zero_alloc_and_2pct_codegen() {
         .expect("clang -O3 -c");
     assert!(b.status.success(), "clang failed: {}", String::from_utf8_lossy(&b.stderr));
 
-    let dump = Command::new("llvm-objdump").args(["-d"]).arg(&obj).output().expect("llvm-objdump");
+    // Mach-O section labels can share the first function's address. Show
+    // both names so a temporary label cannot hide the exported function.
+    let dump = Command::new("llvm-objdump")
+        .args(["-d", "--show-all-symbols"])
+        .arg(&obj)
+        .output()
+        .expect("llvm-objdump");
     let _ = fs::remove_dir_all(&dir);
     assert!(dump.status.success(), "llvm-objdump failed");
     let dis = String::from_utf8_lossy(&dump.stdout);
