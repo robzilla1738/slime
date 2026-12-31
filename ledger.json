@@ -651,20 +651,6 @@
     "crates/slime-pkg/src/upgrade.rs"
    ]
   },
-  "P06": {
-   "agent": "codex-root",
-   "branch": "v0.1.0/work/P06-give-blood-users-a-verified-migration-pa",
-   "since": "2026-12-31T18:53:42Z",
-   "until": "2027-01-01T06:54:26Z",
-   "writes": [
-    "apps/order_service",
-    "bench/v03",
-    "docs/book/from-blood.md",
-    "docs/v0.4-blood-status.md",
-    "examples/blood_bridge",
-    "tools/blood"
-   ]
-  },
   "P09": {
    "agent": "vmfix",
    "branch": "v0.1.0/work/P09-make-the-runtime-optional-on-bare-metal",
@@ -1107,5 +1093,22 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "P06": {
+   "agent": "codex-root",
+   "branch": "v0.1.0/work/P06-give-blood-users-a-verified-migration-pa",
+   "commit": "dfa39b5ba4fe1b8ebce883461be00cf61c8e4e47",
+   "evidence": "docs/v0.1.0/evidence/orders/P06/README.md",
+   "since": "2026-12-31T18:53:42Z",
+   "submitted": "2026-12-31T19:02:45Z",
+   "writes": [
+    "apps/order_service",
+    "bench/v03",
+    "docs/book/from-blood.md",
+    "docs/v0.4-blood-status.md",
+    "examples/blood_bridge",
+    "tools/blood"
+   ]
+  }
+ }
 }
