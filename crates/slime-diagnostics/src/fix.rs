@@ -33,16 +33,16 @@ pub struct FixContext {
     pub importable_symbols: BTreeMap<String, String>,
     /// Function/test declaration spans `(name, full_span)`.
     pub fn_spans: Vec<(String, Span)>,
-    /// Function name -> `(existing_uses_closing_brace_span, body_lbrace_span)`.
-    pub fn_uses_spans: BTreeMap<String, (Option<Span>, Span)>,
+    /// Function declaration span -> `(existing_uses_closing_brace_span, body_lbrace_span)`.
+    pub fn_uses_spans: BTreeMap<Span, (Option<Span>, Span)>,
     /// Struct/enum name -> `@copy` attribute span (when present).
     pub copy_attr_spans: BTreeMap<String, Span>,
     /// Struct field `(struct_name, field_name) -> default type literal hint`.
     pub field_types: BTreeMap<(String, String), String>,
     /// Local/param declarations `(name, decl_span, fn_span, is_param)` for inserting `mut`.
     pub binding_spans: Vec<(String, Span, Span, bool)>,
-    /// Known local/param/return type per file/function when available (function name -> return type).
-    pub fn_return_types: BTreeMap<String, String>,
+    /// Return types by declaration, including same-named methods and pasted declarations.
+    pub fn_return_types: BTreeMap<Span, String>,
 }
 
 const KNOWN_ATTRS: &[&str] = &[
@@ -1495,8 +1495,8 @@ fn fix_e0313(span: Span, file: &SourceFile, msg: &str, ctx: &FixContext) -> Vec<
         } else {
             "Option"
         };
-        if let Some((fn_name, _)) = find_enclosing_fn(span, ctx) {
-            if let Some(ret) = ctx.fn_return_types.get(fn_name) {
+        if let Some((fn_name, declaration)) = find_enclosing_fn(span, ctx) {
+            if let Some(ret) = ctx.fn_return_types.get(&declaration) {
                 return vec![Suggestion::needs_review(
                     format!("handle with `.unwrap_or(...)` or change `{fn_name}` return type to `{wrapper}<{ret}, ...>`"),
                     Span::new(span.file, span.end.saturating_sub(1), span.end),
@@ -1560,8 +1560,8 @@ fn fix_missing_cap(span: Span, file: &SourceFile, msg: &str, ctx: &FixContext) -
         )];
     }
     // Prefer exact HIR-derived header positions when available.
-    if let Some((fn_name, _)) = find_enclosing_fn(span, ctx) {
-        if let Some((existing_uses_close, lbrace)) = ctx.fn_uses_spans.get(fn_name) {
+    if let Some((fn_name, declaration)) = find_enclosing_fn(span, ctx) {
+        if let Some((existing_uses_close, lbrace)) = ctx.fn_uses_spans.get(&declaration) {
             if let Some(close_span) = existing_uses_close {
                 return vec![Suggestion::safe(
                     format!("add `{cap}` to `uses {{ ... }}` on `{fn_name}`"),
