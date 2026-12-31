@@ -56,12 +56,14 @@ fn y04_sqlite_native_app_runs_migrations_tx_rollback_and_cancel() {
     fs::create_dir_all(work.join("src")).expect("mkdir");
     let db_path = root.join("packages/db");
     let sq_path = root.join("packages/db_sqlite");
+    let db_raw = db_path.display().to_string();
+    let db_toml = db_raw.strip_prefix(r"\\?\").unwrap_or(&db_raw).replace('\\', "/");
+    let sq_raw = sq_path.display().to_string();
+    let sq_toml = sq_raw.strip_prefix(r"\\?\").unwrap_or(&sq_raw).replace('\\', "/");
     fs::write(
         work.join("slime.toml"),
         format!(
-            "[package]\nname = \"y04_app\"\nedition = \"2026\"\n\n[dependencies]\ndb = {{ path = \"{}\", capabilities = [] }}\ndb_sqlite = {{ path = \"{}\", capabilities = [\"Db\"] }}\n",
-            db_path.display(),
-            sq_path.display(),
+            "[package]\nname = \"y04_app\"\nedition = \"2026\"\n\n[dependencies]\ndb = {{ path = \"{db_toml}\", capabilities = [] }}\ndb_sqlite = {{ path = \"{sq_toml}\", capabilities = [\"Db\"] }}\n"
         ),
     )
     .expect("write toml");

@@ -57,10 +57,12 @@ fn adv_audio_graph_compiler_and_dsp_edge_cases() {
     let root = repo_root();
     let tmp = TempDir::new("graph");
     let pkg = tmp.0.join("adv_graph");
+    let biquad_raw = root.join("packages/audio_biquad").display().to_string();
+    let biquad_toml = biquad_raw.strip_prefix(r"\\?\").unwrap_or(&biquad_raw).replace('\\', "/");
+    let graph_raw = root.join("packages/audio_graph").display().to_string();
+    let graph_toml = graph_raw.strip_prefix(r"\\?\").unwrap_or(&graph_raw).replace('\\', "/");
     let deps = format!(
-        "audio_biquad = {{ path = \"{}\", capabilities = [] }}\naudio_graph = {{ path = \"{}\", capabilities = [] }}",
-        root.join("packages/audio_biquad").display(),
-        root.join("packages/audio_graph").display()
+        "audio_biquad = {{ path = \"{biquad_toml}\", capabilities = [] }}\naudio_graph = {{ path = \"{graph_toml}\", capabilities = [] }}"
     );
     let src = r#"
 use audio_graph.*

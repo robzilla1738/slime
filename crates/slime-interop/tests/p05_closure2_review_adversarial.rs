@@ -214,11 +214,23 @@ pub fn use_nested_alias(x: i32) -> OuterVecRes<i32> { Ok(vec![x]) }
     );
     let shim_rs = tmp.0.join("shim.rs");
     fs::write(&shim_rs, &bound.shim_lib_rs).expect("write shim");
-    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
-    let dylib = tmp.0.join(format!("libadv_tr_slime_shim.{ext}"));
-    let shim_out = Command::new(&rc)
+    let (pre, ext) = if cfg!(target_os = "macos") {
+        ("lib", "dylib")
+    } else if cfg!(windows) {
+        ("", "dll")
+    } else {
+        ("lib", "so")
+    };
+    let dylib = tmp.0.join(format!("{pre}adv_tr_slime_shim.{ext}"));
+    let implib = tmp.0.join("adv_tr_slime_shim.lib");
+    let mut shim_cmd = Command::new(&rc);
+    shim_cmd
         .args(["--edition=2021", "--crate-type=cdylib", "--crate-name=adv_tr_slime_shim", "--extern"])
-        .arg(format!("adv_tr={}", rlib.display()))
+        .arg(format!("adv_tr={}", rlib.display()));
+    if cfg!(windows) {
+        shim_cmd.arg(format!("-Clink-arg=/IMPLIB:{}", implib.display()));
+    }
+    let shim_out = shim_cmd
         .arg("-o")
         .arg(&dylib)
         .arg(&shim_rs)
@@ -374,25 +386,33 @@ int main(void) {
     )
     .expect("write driver_tr.c");
 
-    let exe = tmp.0.join("driver_tr_asan");
-    let cc_out = Command::new("clang")
-        .args([
-            "-std=c11",
-            "-O1",
-            "-g",
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-            "-fno-sanitize-recover=all",
-            "-o",
-        ])
+    let exe = tmp.0.join(if cfg!(windows) { "driver_tr_asan.exe" } else { "driver_tr_asan" });
+    let mut cc_cmd = Command::new("clang");
+    // Windows MSVC CI's clang has no linkable/runnable ASan+UBSan runtime
+    // (LNK1181 / STATUS_ENTRYPOINT_NOT_FOUND); run the same harness
+    // uninstrumented on Windows so the trait-bridge assertions still execute.
+    cc_cmd.args(["-std=c11", "-O1", "-g"]);
+    #[cfg(not(target_os = "windows"))]
+    cc_cmd.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all"]);
+    cc_cmd
+        .arg("-o")
         .arg(&exe)
         .arg(&driver)
-        .arg(&dylib)
-        .arg(format!("-Wl,-rpath,{}", tmp.0.display()))
-        .output()
-        .expect("clang driver_tr");
+        .arg(if cfg!(windows) { &implib } else { &dylib });
+    if !cfg!(windows) {
+        cc_cmd.arg(format!("-Wl,-rpath,{}", tmp.0.display()));
+    }
+    let cc_out = cc_cmd.output().expect("clang driver_tr");
     assert!(cc_out.status.success(), "clang failed:\n{}", String::from_utf8_lossy(&cc_out.stderr));
-    let run = Command::new(&exe)
+    let mut run_cmd = Command::new(&exe);
+    if cfg!(windows) {
+        let cur = std::env::var_os("PATH").unwrap_or_default();
+        let mut p = std::ffi::OsString::from(tmp.0.as_os_str());
+        p.push(";");
+        p.push(cur);
+        run_cmd.env("PATH", p);
+    }
+    let run = run_cmd
         .env("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")
         .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
         .output()

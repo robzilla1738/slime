@@ -170,7 +170,10 @@ fn build_shared_core(dir: &Path, module: &ExportModule) -> PathBuf {
     let lib = dir.join(dylib_name("p07core"));
     let mut cc = Command::new("clang");
     cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"]);
-    if !cfg!(windows) {
+    if cfg!(windows) {
+        let implib = dir.join("p07core.lib");
+        cc.arg(format!("-Wl,/implib:{}", implib.display()));
+    } else {
         cc.arg("-fPIC");
     }
     let out = cc
@@ -268,19 +271,35 @@ int main() {
 }
 "#;
     fs::write(cpp_dir.join("driver.cpp"), cpp_driver).expect("p07 test");
+    let link_lib = if cfg!(windows) {
+        core_dir.join("p07core.lib")
+    } else {
+        shared_lib.clone()
+    };
     for std_flag in ["-std=c++17", "-std=c++20"] {
-        let bin = cpp_dir.join(format!("driver_{}", &std_flag[5..]));
-        run_cmd(
-            Command::new("clang++")
-                .args([std_flag, "-O2", "-Wall", "-Wextra", "-Werror", "-pedantic"])
-                .arg(cpp_dir.join("driver.cpp"))
-                .arg(&shared_lib)
-                .arg(format!("-Wl,-rpath,{}", core_dir.display()))
-                .arg("-o")
-                .arg(&bin),
-            &format!("compile {std_flag}"),
-        );
-        let out = run_cmd(&mut Command::new(&bin), &format!("run {std_flag}"));
+        let bin = cpp_dir.join(format!(
+            "driver_{}{}",
+            &std_flag[5..],
+            if cfg!(windows) { ".exe" } else { "" }
+        ));
+        let mut cc_cpp = Command::new("clang++");
+        cc_cpp
+            .args([std_flag, "-O2", "-Wall", "-Wextra", "-Werror", "-pedantic"])
+            .arg(cpp_dir.join("driver.cpp"))
+            .arg(&link_lib);
+        if !cfg!(windows) {
+            cc_cpp.arg(format!("-Wl,-rpath,{}", core_dir.display()));
+        }
+        run_cmd(cc_cpp.arg("-o").arg(&bin), &format!("compile {std_flag}"));
+        let mut run_cpp = Command::new(&bin);
+        if cfg!(windows) {
+            let cur = std::env::var_os("PATH").unwrap_or_default();
+            let mut p = std::ffi::OsString::from(core_dir.as_os_str());
+            p.push(";");
+            p.push(cur);
+            run_cpp.env("PATH", p);
+        }
+        let out = run_cmd(&mut run_cpp, &format!("run {std_flag}"));
         assert!(out.contains("CPP_OK"));
     }
 
@@ -793,16 +812,14 @@ class Program {{
             if inc2.exists() {
                 jni_cc.arg(format!("-I{}", inc2.display()));
             }
-            run_cmd(
-                jni_cc
-                    .arg(format!("-I{}", jni_dir.display()))
-                    .arg(jni_dir.join("p07core_jni.c"))
-                    .arg(&shared_lib)
-                    .arg(format!("-Wl,-rpath,{}", core_dir.display()))
-                    .arg("-o")
-                    .arg(&jni_lib),
-                "compile JNI bridge",
-            );
+            jni_cc
+                .arg(format!("-I{}", jni_dir.display()))
+                .arg(jni_dir.join("p07core_jni.c"))
+                .arg(&link_lib);
+            if !cfg!(windows) {
+                jni_cc.arg(format!("-Wl,-rpath,{}", core_dir.display()));
+            }
+            run_cmd(jni_cc.arg("-o").arg(&jni_lib), "compile JNI bridge");
             let out_classes = dir.0.join("jvm_classes");
             fs::create_dir_all(&out_classes).expect("p07 test");
             run_cmd(

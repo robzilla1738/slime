@@ -22,7 +22,7 @@ fn review_native_cleanup_pushing_cleanup_or_lock_has_zero_lsan_leaks() {
     let shim = native_containment_shim_c(false, true);
     let dir = temp_dir("cleanup_leak");
     let src = dir.join("cleanup_leak.c");
-    let exe = dir.join("cleanup_leak");
+    let exe = dir.join(if cfg!(windows) { "cleanup_leak.exe" } else { "cleanup_leak" });
     fs::write(
         &src,
         format!(
@@ -60,8 +60,14 @@ int main(void) {{
     )
     .expect("write");
 
-    let cc = Command::new("clang")
-        .args(["-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined"])
+    let mut cc_cmd = Command::new("clang");
+    // Windows MSVC CI's clang has no linkable/runnable ASan+UBSan runtime
+    // (LNK1181 / STATUS_ENTRYPOINT_NOT_FOUND); run the same harness
+    // uninstrumented on Windows so the cleanup assertions still execute.
+    cc_cmd.args(["-O2", "-g", "-Wall", "-Wextra", "-Werror"]);
+    #[cfg(not(target_os = "windows"))]
+    cc_cmd.arg("-fsanitize=address,undefined");
+    let cc = cc_cmd
         .arg(&src)
         .arg("-o")
         .arg(&exe)
