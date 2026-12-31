@@ -133,10 +133,12 @@ fn call_dst_disables_deferred_return_canon_nan_and_preserves_snan_bits() {
     let start = ir.find("define float @pure_arith(").expect("pure_arith IR");
     let body_end = ir[start..].find("\n}\n").expect("pure_arith body end");
     let pure_body = &ir[start..start + body_end];
-    let canon_checks = pure_body.matches("2139095040").count();
+    // V02 PR A (#205) emits FP-domain `fcmp uno` + quiet NaN `2143289344` (0x7fc00000).
+    let canon_checks = pure_body.matches("2143289344").count();
+    let uno_checks = pure_body.matches("fcmp uno float").count();
     assert_eq!(
-        canon_checks, 1,
-        "expected single deferred return canonicalization in pure_arith, got {canon_checks}:\n{pure_body}"
+        (canon_checks, uno_checks), (1, 1),
+        "expected single deferred return canonicalization in pure_arith, got canon={canon_checks} uno={uno_checks}:\n{pure_body}"
     );
 
     let dir = std::env::temp_dir().join(format!(
