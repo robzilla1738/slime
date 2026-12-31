@@ -685,6 +685,21 @@
    "since": "2026-12-31T20:11:41Z",
    "until": "2027-01-01T08:11:41Z"
   },
+  "Y03": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/Y03-give-application-authors-a-shared-ui-cor",
+   "commit": "eb4d19f7e97886ccc6dd09a20decaf1c091f6e6e",
+   "evidence": "docs/v0.1.0/evidence/orders/Y03/README.md",
+   "returned": "Independent review of eb4d19f7 (PR #494) reproduced 5 blind adversarial failures in packages/ui_kit + 3 functional/a11y bugs in apps/ledger_ui: (1) richtext.slime:273-278,672-674 max_undo=1 redo corrupts state back to '' instead of 'A' (1 < 1 skips saving live state, slot % 1 loads pre-edit slot 0); (2) richtext.slime:613-618 + core.mjs:459,469,475 commitPreedit wipes active preeditLen (7->0) when rt_insert_impl fails on capacity overflow (and core.mjs mutates preeditString before checking return codes); (3) layout.slime:47 virtual_window_impl lets NaN row_h/viewport_h bypass <= 0 guard and returns count=5 instead of 0; (4) widgets.slime:104-106 closing an open modal via widgets_set_impl(value=0) clears H_MODAL without restoring H_PREV_FOCUS (focus stranded at 11 instead of 1); also core.mjs:397 widgets.restore lacks snapshot length check; (5) richtext.slime:115-178 prev_cluster/next_cluster splits skin-tone modifiers (U+1F3FB..U+1F3FF) and regional indicator flag pairs (U+1F1E6..U+1F1FF), landing at byte 4 of 8-byte wave+skin-tone; (6) apps/ledger_ui/tasks.mjs:74-76,113 modal focus trap omits #td-close (tasks.html:58), skipping it on Tab/Shift+Tab; (7) apps/ledger_ui/reader.mjs:20,87-96 severity filter maps INFO/WARN/ERROR to single category 1/2/3 even though SEV has 6 slots (drops half of matching rows); (8) apps/ledger_ui/apple/Fieldwork.swift:34-35 + Ledger.swift:47-49 validateInt accepts Arabic-Indic digits while UInt32(text) rejects them.",
+   "since": "2026-12-31T19:50:35Z",
+   "submitted": "2026-12-31T20:06:43Z",
+   "until": "2027-01-01T08:11:58Z",
+   "writes": [
+    "apps/ledger_ui",
+    "bench/ui_kit",
+    "packages/ui_kit"
+   ]
+  },
   "Y07": {
    "agent": "helium-y03",
    "branch": "v0.1.0/work/Y07-make-games-and-tools-extensible",
@@ -1212,19 +1227,6 @@
    "evidence": "docs/v0.1.0/evidence/orders/X08/README.md",
    "since": "2026-12-31T19:57:25Z",
    "submitted": "2026-12-31T20:10:39Z"
-  },
-  "Y03": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/Y03-give-application-authors-a-shared-ui-cor",
-   "commit": "eb4d19f7e97886ccc6dd09a20decaf1c091f6e6e",
-   "evidence": "docs/v0.1.0/evidence/orders/Y03/README.md",
-   "since": "2026-12-31T19:50:35Z",
-   "submitted": "2026-12-31T20:06:43Z",
-   "writes": [
-    "apps/ledger_ui",
-    "bench/ui_kit",
-    "packages/ui_kit"
-   ]
   }
  }
 }
