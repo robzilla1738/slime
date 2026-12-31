@@ -15,12 +15,14 @@ function record(value) {
 }
 
 const tools = await openTools(process.argv[2]);
+let last;
 for await (const line of createInterface({ input: process.stdin })) {
   const [op, arg, data] = line.split("\t");
   try {
     if (op === "cfg") {
       const result = tools.analyze(JSON.parse(data), Number(arg));
-      console.log(JSON.stringify(result));
+      console.log((last === result ? "hit " : "miss ") + JSON.stringify(result));
+      last = result;
     } else if (op === "manifest") {
       console.log(record(tools.manifest(Buffer.from(data,"hex").toString())));
     } else if (op === "format") {

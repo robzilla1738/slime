@@ -1,5 +1,7 @@
 //! Independent Slime-in-Slime acceptance. Keep the reference parser and
 //! natural-loop pass on the Rust side of a binary-safe process boundary.
+#[path = "p10_bootstrap/analysis.rs"]
+mod analysis;
 use slime_diagnostics::FileId;
 use slime_pkg::{parse_toml, Manifest, TomlValue};
 use slime_syntax::{format_module, parse_with_edition, Edition, ParseResult};
@@ -189,6 +191,7 @@ fn independently_verify_bootstrap_tools() {
         .stack_size(32 * 1024 * 1024)
         .spawn(move || {
             let mut tools = Bridge::build(root);
+            analysis::exercise(&mut tools);
             corpus(&mut tools, root);
             tools.close();
         })
