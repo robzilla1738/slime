@@ -35,6 +35,7 @@ fn emit_sub_str(bc: &mut BodyCtx, src: &Place, start: Operand, end: Operand, spa
         inclusive: false,
         mutable: false,
         is_utf8: false,
+        check_range: true,
         span,
     }
     .emit(bc, src.clone());

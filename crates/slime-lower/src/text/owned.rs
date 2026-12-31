@@ -316,6 +316,8 @@ impl MirLowerCtx<'_> {
                     inclusive: false,
                     mutable: false,
                     is_utf8,
+                    // A byte span can outlive a temporary string just like a str.
+                    check_range: true,
                     span: s,
                 }
                 .emit(b, base_view);
