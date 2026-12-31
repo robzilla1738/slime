@@ -275,6 +275,11 @@ impl<'a> Parser<'a> {
             }
             TokenKind::String(s) => {
                 let _ = self.bump();
+                let s = if self.edition == crate::Edition::V05 {
+                    crate::lexer::unescape_v05_braces(s)
+                } else {
+                    s
+                };
                 Literal::String(s)
             }
             TokenKind::RawString { hashes, value } => {
