@@ -1,0 +1,50 @@
+{
+  "P03": {
+    "state": "Building",
+    "note": "Compare upgrades and replay downstream users"
+  },
+  "P06": {
+    "state": "Building",
+    "note": "Pin Blood and run paired ports"
+  },
+  "P09": {
+    "state": "Building",
+    "note": "Separate core runtime and hosted services"
+  },
+  "P10": {
+    "state": "Building",
+    "note": "Build native Slime tooling and verify parity"
+  },
+  "D09": {
+    "state": "Scope check pending",
+    "note": "Check compressed codec support"
+  },
+  "G07": {
+    "state": "Scope check pending",
+    "note": "Check graph construction from ordinary calls"
+  },
+  "M02": {
+    "state": "Scope check pending",
+    "note": "Check public gradients for structured inputs"
+  },
+  "P05": {
+    "state": "Scope check pending",
+    "note": "Check automatic Rust crate bindings"
+  },
+  "S04": {
+    "state": "Scope check pending",
+    "note": "Check growable task frames in native and JIT paths"
+  },
+  "S07": {
+    "state": "Scope check pending",
+    "note": "Check source-level channel and task-scope composition"
+  },
+  "Y08": {
+    "state": "Scope check pending",
+    "note": "Check piped child processes on Windows"
+  },
+  "Z01": {
+    "state": "Scope check pending",
+    "note": "Check unedited translation and test parity"
+  }
+}

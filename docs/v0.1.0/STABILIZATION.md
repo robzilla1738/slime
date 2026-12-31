@@ -1,4 +1,8 @@
-# Slime v0.1.0 Stabilization Dashboard — Candidate 16 verification
+# Slime v0.1.0 stabilization history
+
+**Feature implementation resumed on December 31, 2026.** Follow [feature progress](FEATURES.md) and the [qualification backlog](QUALIFICATION-BACKLOG.md). Use one [development branch](https://github.com/robzilla1738/slime/tree/v0.1.0/development). The snapshot below records the previous stabilization phase.
+
+## Historical snapshot through Candidate 16
 
 > **Hard merge freeze active on `v0.1.0/integration` at Candidate #6 `6788a5b27a52cc5809d277e7c8baacfcb5461771`.**
 > Candidate #6 fast-forwarded `ed61c669 -> 6788a5b2` with **10 `--no-ff` merges (`#303–#312`) — zero conflicts, zero glue needed, zero C lines changed** (**`126` total stabilization PRs** across Cand #2 `26` + Cand #3 `46` + Cand #4 `27` + Cand #5 `17` + Cand #6 `10`!). Do **not** merge to `v0.1.0/integration`, push to `v0.1.0/integration`, or cancel any Candidate #6 run until the coordinator lifts the freeze.
