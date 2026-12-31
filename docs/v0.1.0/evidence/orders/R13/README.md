@@ -478,3 +478,65 @@ This was an ARM64 macOS host with Rust 1.100.1, LLVM 23.1.8 and two Cargo jobs.
 | Previous failure | 3f40a39d1f3c00e0c4705852946d7f4b6b133f8c1638c63a55324783c92cbe8b |
 | New seed | 712130e9365999d548264cc4ec6416a3a8e397244020d9c43b49bafb1400cee8 |
 | Database and LSP | a986ca27470f3cf05ec72d39dd0056fc1c7a6c34be278c9b0022a5c11375d7dc |
+
+## Repository replay after diagnostic and parser repairs (31 December 2026)
+
+The previous 930-file run predates the larger corpus. At `7e9a20e1` the
+incremental and clean diagnostics still diverged on step 3 of
+`tools/slimefall/cases/00_method_mut.slime` (edit 93,430, zero-based index 93,429). An
+unfinished call could consume the next declaration. The diagnostic ended
+at byte 286 in one result and 322 in the other. The minimized regression
+compares diagnostics, definition and hover before damage, after the edit
+and after repair.
+
+[The repair](https://github.com/robzilla1738/slime/pull/386) uses the
+parser's tokens to check recovery boundaries. Independent controls cover
+carriage returns, comments, interpolation and inserting a declaration.
+The replay uses one random stream over sorted files. Adding
+`crates/slime-cli/tests/fixtures/borrowed_extend.slime` changes the edit
+sequence, so the original corpus and the combined tree both matter.
+
+| Revision and Git tree | Files | Edits | Result on macOS arm64 |
+| --- | ---: | ---: | --- |
+| `7e9a20e1` · `aa64ea5ca084ea361b4979fd393ff687a2fe3f63` | 2,630 | 93,430 | Debug failed on the diagnostic comparison |
+| `7e9a20e1` merged with `c78e2f3a` · `a4d052187bec39449f991d2736daa14171488d84` | 2,630 | 100,000 | Release passed all three tests in 380.41 s |
+| `3487965b` · `17aa7e014e3c399b748e0775ec00696a41a8c9ac` | 2,631 | 100,000 | Release passed all three tests in 356.16 s |
+
+The corpus comparison concerns correctness. The profiles differ, so these
+times cannot establish a speedup. All runs used the default seed
+`0x123456789abcdef0` without a file limit. The replay source has SHA-256
+`ed5c24f224f370c4f286ad45016d86db83110ad0bbfc3b6ea11311cd432b9040`.
+
+### Reproduce in separate checkouts
+
+Use the first checkout for the failing control. The second builds the
+exact two-parent source tree and checks that no Slime fixture changed.
+The third uses the combined revision from the Candidate 10 history.
+
+```sh
+git worktree add --detach ../r13-before 7e9a20e1
+cd ../r13-before
+cargo test --offline --locked -p slime-db --test r13_repo_attack -- --nocapture --test-threads=1
+```
+
+```sh
+git worktree add --detach ../r13-same 7e9a20e1
+cd ../r13-same
+git merge --no-ff --no-commit c78e2f3a
+git write-tree
+git diff --exit-code 7e9a20e1 -- '*.slime'
+cargo test --release --offline --locked -p slime-db --test r13_repo_attack -- --nocapture --test-threads=1
+```
+
+```sh
+git worktree add --detach ../r13-combined 3487965b
+cd ../r13-combined
+git rev-parse 'HEAD^{tree}'
+cargo test --release --offline --locked -p slime-db --test r13_repo_attack -- --nocapture --test-threads=1
+```
+
+| Captured log | SHA-256 |
+| --- | --- |
+| Failing control | `7bee5412dd3a52c2148340f9447ae8f2b5683524c1a7b85960be53e6d4c684aa` |
+| Original corpus after repair | `d1716fcf0c02ff8151d6c98ec847db09ce1c0bfa2f6d344cf5939222b428588b` |
+| Combined corpus | `6d59ce4b1b4fc4f020f71bf5ef024de60df8527e11695e6d2b694dd4fb18ccc8` |
