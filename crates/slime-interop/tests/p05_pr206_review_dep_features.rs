@@ -84,6 +84,46 @@ pub fn opt_enabled() -> i32 { 2 }
     ws.clone()
 }
 
+fn nightly_rustdoc() -> Option<String> {
+    let list = Command::new("rustup")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["toolchain", "list"])
+        .output()
+        .ok()?;
+    if !list.status.success()
+        || !String::from_utf8_lossy(&list.stdout).lines().any(|l| {
+            l.split_whitespace()
+                .next()
+                .is_some_and(|t| t == "nightly" || t.starts_with("nightly-"))
+        })
+    {
+        return None;
+    }
+    let out = Command::new("rustup")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["which", "--toolchain", "nightly", "rustdoc"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let p = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !PathBuf::from(&p).is_file() {
+        return None;
+    }
+    let ok_rustdoc = Command::new("rustdoc")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["+nightly", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let ok_cargo = Command::new("cargo")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["+nightly", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    (ok_rustdoc && ok_cargo).then_some(p)
+}
+
 fn run_root_rustdoc(ws: &Path, target_dir: &Path, default_features: bool, features: &[&str]) -> String {
     let mut cmd = Command::new("cargo");
     cmd.args(["+nightly", "rustdoc", "--offline", "--manifest-path"])
@@ -126,6 +166,10 @@ fn rejects_bad_features_before_cargo() {
 
 #[test]
 fn switching_features_reusing_target_dir_must_not_serve_stale_dep_json() {
+    if nightly_rustdoc().is_none() {
+        eprintln!("SKIP: nightly rustdoc not installed");
+        return;
+    }
     let tmp = TmpDir::new("stale_dep");
     let ws = setup_workspace(&tmp);
     let target_dir = ws.join("target");

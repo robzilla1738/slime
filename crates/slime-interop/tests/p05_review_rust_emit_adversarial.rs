@@ -82,14 +82,31 @@ fn rustc_run_bin(src: &str, tag: &str) -> Result<String, String> {
 }
 
 fn rustdoc_nightly_bin() -> Option<String> {
-    let probe = Command::new("rustdoc")
-        .args(["+nightly", "--version"])
+    let list = Command::new("rustup")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["toolchain", "list"])
         .output()
         .ok()?;
-    if probe.status.success() {
-        return Some("+nightly".to_owned());
+    if !list.status.success()
+        || !String::from_utf8_lossy(&list.stdout).lines().any(|l| {
+            l.split_whitespace()
+                .next()
+                .is_some_and(|t| t == "nightly" || t.starts_with("nightly-"))
+        })
+    {
+        return None;
     }
-    None
+    let ok_rustdoc = Command::new("rustdoc")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["+nightly", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let ok_cargo = Command::new("cargo")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["+nightly", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    (ok_rustdoc && ok_cargo).then(|| "+nightly".to_owned())
 }
 
 fn extract_rustdoc_json(crate_dir: &std::path::Path, crate_name: &str) -> Option<String> {
