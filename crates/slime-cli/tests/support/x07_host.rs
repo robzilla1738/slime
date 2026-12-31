@@ -13,9 +13,11 @@ pub fn build_clap_host(root: &Path, src: &Path, dir: &Path) -> PathBuf {
         .arg("-I")
         .arg(root.join("runtime/slime-rt-clap/include"));
     if cfg!(windows) {
-        cc.args(["-D_CRT_SECURE_NO_WARNINGS", "-DCLAP_EXPORT="])
-            .arg("-I")
-            .arg(root.join("runtime/win32-compat"));
+        // clap_entry belongs to the DLL. The host only looks up its address.
+        cc.args(["-D_CRT_SECURE_NO_WARNINGS", "-DCLAP_EXPORT="]);
+        if cfg!(target_env = "msvc") {
+            cc.arg("-I").arg(root.join("runtime/win32-compat"));
+        }
     }
     cc.arg(src);
     if !cfg!(windows) {

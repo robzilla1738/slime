@@ -1,6 +1,11 @@
 //! Independent blind adversarial runtime tests for X07 (`audio_graph`,
 //! `slime_audio_synth`, `slime_audio_fx`, CLAP 1.2 shim, AudioWorklet, and standalone C).
 
+#[path = "support/x07_host.rs"]
+mod x07_host;
+#[path = "support/x07_standalone.rs"]
+mod x07_standalone;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -248,9 +253,9 @@ fn adv_clap_worklet_standalone_adversarial_suite() {
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <clap/clap.h>
-#include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
+#include "x07_clap_loader.h"
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -370,10 +375,9 @@ int main(int argc, char **argv) {
     const char *path = argv[2];
     int fails = 0;
 
-    void *h = dlopen(path, RTLD_LOCAL | RTLD_NOW);
-    if (!h) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 1; }
-    const clap_plugin_entry_t *en = (const clap_plugin_entry_t *)dlsym(h, "clap_entry");
-    if (!en || !en->init(path)) return 1;
+    x07_library h;
+    const clap_plugin_entry_t *en = x07_open(path, &h);
+    if (!en) return 1;
     const clap_plugin_factory_t *fa = (const clap_plugin_factory_t *)en->get_factory(CLAP_PLUGIN_FACTORY_ID);
     const clap_plugin_descriptor_t *de = fa->get_plugin_descriptor(fa, 0);
     const clap_plugin_t *pl = fa->create_plugin(fa, &g_host, de->id);
@@ -558,34 +562,25 @@ int main(int argc, char **argv) {
         }
     }
 
-    pl->stop_processing(pl); pl->deactivate(pl); pl->destroy(pl); en->deinit(); dlclose(h);
+    pl->stop_processing(pl); pl->deactivate(pl); pl->destroy(pl); en->deinit(); x07_close(h);
     printf("[adv_clap:%s] fails=%d\n", argv[1], fails);
     return fails ? 1 : 0;
 }
 "#;
     let c_path = tmp.0.join("adv_clap_host.c");
     fs::write(&c_path, clap_adv_c).expect("write adv_clap_host.c");
-    let adv_clap_bin = tmp.0.join("adv_clap_host");
-    let cc = Command::new("clang")
-        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread"])
-        .arg(format!("-I{}", root.join("runtime/slime-rt-clap").display()))
-        .arg(format!("-I{}", root.join("runtime/slime-rt-clap/include").display()))
-        .arg(&c_path)
-        .args(["-ldl", "-lm", "-o"])
-        .arg(&adv_clap_bin)
-        .output()
-        .expect("compile adv_clap_host");
-    assert!(cc.status.success(), "adv_clap_host compile failed:\n{}", String::from_utf8_lossy(&cc.stderr));
+    let adv_clap_bin = x07_host::build_clap_host(&root, &c_path, &tmp.0);
 
     // Blind Node AudioWorklet adversarial verifier
     let wkl_adv_mjs = r#"
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 const [kind, dir, stem] = process.argv.slice(2);
 const isFx = kind === "effect";
-const { SlimeSpscRing } = await import(path.join(dir, "slime_worklet.mjs"));
-const mod = await import(path.join(dir, `${stem}.worklet.mjs`));
+const { SlimeSpscRing } = await import(pathToFileURL(path.join(dir, "slime_worklet.mjs")));
+const mod = await import(pathToFileURL(path.join(dir, `${stem}.worklet.mjs`)));
 const wasm = new WebAssembly.Module(fs.readFileSync(path.join(dir, `${stem}.wasm`)));
 const Proc = mod[Object.keys(mod).find((k) => k.startsWith("Slime") && k.endsWith("Processor"))];
 assert.equal(mod.HAS_AUDIO_INPUTS, isFx);
@@ -829,7 +824,7 @@ int main(void) {
         fs::copy(src_pkg.join("src/main.slime"), pkg.join("src/main.slime"))
             .expect("copy staged main.slime");
         let clap_dir = tmp.0.join(format!("{stem}_clap"));
-        let wkl_dir = tmp.0.join(format!("{stem}_wkl"));
+        let wkl_dir = tmp.0.join(format!("{stem} worklet #1"));
         let c_dir = tmp.0.join(format!("{stem}_c"));
         for (target, dir, extra) in [
             ("clap", &clap_dir, &["--lib", "--release"][..]),
@@ -882,24 +877,7 @@ int main(void) {
             report.push(format!("FAIL adv_worklet {kind}: {} {}", String::from_utf8_lossy(&rc_wkl.stdout), String::from_utf8_lossy(&rc_wkl.stderr)));
         }
 
-        let mode_flag = if is_fx { "-DX07_HOST_EFFECT" } else { "-DX07_HOST_SYNTH" };
-        let sa_bin = tmp.0.join(format!("adv_sa_{kind}"));
-        let cr_dir = root.join("crates/slime-llvm/src/wasm_math/cr");
-        let cc_sa = Command::new("clang")
-            .args(["-std=c11", "-O2", "-Wno-override-module", mode_flag])
-            .arg(format!("-I{}", c_dir.display()))
-            .arg(format!("-I{}", cr_dir.display()))
-            .arg(&sa_adv_path)
-            .arg(c_dir.join(format!("{stem}.ll")))
-            .arg(cr_dir.join("slime_math_f32.c"))
-            .arg(cr_dir.join("slime_math_f64.c"))
-            .arg(cr_dir.join("slime_math_bf.c"))
-            .arg(cr_dir.join("slime_math_fma.c"))
-            .arg(cr_dir.join("slime_math_fmod.c"))
-            .arg(cr_dir.join("slime_math_half.c"))
-            .args(["-lm", "-o"]).arg(&sa_bin)
-            .output().expect("compile adv_sa");
-        assert!(cc_sa.status.success(), "adv_sa compile {kind} failed:\n{}", String::from_utf8_lossy(&cc_sa.stderr));
+        let sa_bin = x07_standalone::build_standalone(&root, &sa_adv_path, &c_dir, stem, is_fx);
         let rc_sa = Command::new(&sa_bin).output().expect("run adv_sa");
         println!("SA_ADV[{kind}] rc={}:\n{}\n{}", rc_sa.status, String::from_utf8_lossy(&rc_sa.stdout), String::from_utf8_lossy(&rc_sa.stderr));
         if !rc_sa.status.success() {
