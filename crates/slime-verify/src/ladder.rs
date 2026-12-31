@@ -11,7 +11,7 @@ use crate::eval::{
     EvalOutcome, Rng,
 };
 use crate::ir::{lower_source, ContractOverride, VProgram};
-use crate::smt::{verify_with_smt, SmtConfig, SmtOutcome};
+use crate::smt::{verify_with_step_limit, SmtConfig, SmtOutcome};
 use crate::types::{
     FailureKind, LadderStep, PointerBits, StepRecord, StepStatus, Value, Verdict,
     VerificationReport,
@@ -262,7 +262,7 @@ pub fn run_ladder(
 
     let reached = LadderStep::Solver;
     let t4 = Instant::now();
-    match verify_with_smt(program, &cfg.smt) {
+    match verify_with_step_limit(program, &cfg.smt, cfg.max_eval_steps) {
         SmtOutcome::Proved {
             vacuous_precondition,
             termination_proved,

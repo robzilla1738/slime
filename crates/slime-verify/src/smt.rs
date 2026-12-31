@@ -11,6 +11,11 @@ use crate::ir::{AssignTarget, VBinOp, VExpr, VExprKind, VFunction, VPattern, VPr
 use crate::smt_int::verify_with_smt_int;
 use crate::types::{FailureKind, PointerBits, Ty, Value};
 
+mod entry;
+
+#[cfg(test)]
+mod entry_tests;
+
 /// Configuration for the SMT solver rung (rung 4).
 #[derive(Clone, Debug)]
 pub struct SmtConfig {
@@ -41,7 +46,7 @@ pub enum SmtOutcome {
         /// Exact SMT-LIB2 query emitted.
         query: String,
     },
-    /// Solver found a satisfying counterexample assignment for a failing VC.
+    /// Solver found a failing VC or checked every input of a concrete failure.
     Counterexample {
         /// Exact failure category of the violated VC.
         kind: FailureKind,
@@ -80,6 +85,10 @@ pub enum SmtOutcome {
 
 /// Verifies `program.target` across all inputs using Z3 over exact bit-vectors and arrays.
 pub fn verify_with_smt(program: &VProgram, cfg: &SmtConfig) -> SmtOutcome {
+    verify_with_step_limit(program, cfg, crate::LadderConfig::default().max_eval_steps)
+}
+
+pub(crate) fn verify_with_step_limit(program: &VProgram, cfg: &SmtConfig, max_steps: usize) -> SmtOutcome {
     let z3 = resolve_z3_bin(cfg.z3_bin.as_deref());
     let Some(z3_path) = z3 else {
         return SmtOutcome::Unavailable {
@@ -121,11 +130,9 @@ pub fn verify_with_smt(program: &VProgram, cfg: &SmtConfig) -> SmtOutcome {
         let budget = rem_ms();
         if budget > 0 {
             if let Some(outcome) =
-                verify_with_branch_splits(program, &z3_path, budget, cfg.timeout_ms)
+                verify_with_branch_splits(program, &z3_path, budget, cfg.timeout_ms, max_steps)
             {
-                if matches!(outcome, SmtOutcome::Proved { .. } | SmtOutcome::Timeout { .. }) {
-                    return outcome;
-                }
+                return outcome;
             }
         }
     }
@@ -247,7 +254,7 @@ pub fn verify_with_smt(program: &VProgram, cfg: &SmtConfig) -> SmtOutcome {
         Z3Run::Timeout => {
             let fb_budget = rem_ms();
             if fb_budget > 0 {
-                if let Some(outcome) = verify_with_branch_splits(program, &z3_path, fb_budget, cfg.timeout_ms) {
+                if let Some(outcome) = verify_with_branch_splits(program, &z3_path, fb_budget, cfg.timeout_ms, max_steps) {
                     return outcome;
                 }
             }
@@ -295,6 +302,7 @@ fn verify_with_branch_splits(
     z3_path: &str,
     budget_ms: u64,
     limit_ms: u64,
+    max_steps: usize,
 ) -> Option<SmtOutcome> {
     let deadline = Instant::now() + Duration::from_millis(budget_ms);
     let rem_ms = || deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
@@ -504,6 +512,7 @@ fn verify_with_branch_splits(
     // threads stall at tier barriers.
     let qfi_fallback: std::sync::Mutex<Vec<ScopeJob>> = std::sync::Mutex::new(Vec::new());
     let qfi_retry_t1: std::sync::Mutex<Vec<QfBatchJob>> = std::sync::Mutex::new(Vec::new());
+    let saw_sat = std::sync::atomic::AtomicBool::new(false);
     if !qf_group_jobs.is_empty() || !qfi_scopes.is_empty() {
         enum P1Item<'a> {
             Qfg(&'a QfBatchJob),
@@ -550,6 +559,7 @@ fn verify_with_branch_splits(
         );
         thread::scope(|s| {
             for bucket in buckets {
+                let saw_sat = &saw_sat;
                 s.spawn(move || {
                     let b = rem_ms_ref();
                     if b == 0 {
@@ -631,6 +641,9 @@ fn verify_with_branch_splits(
                         if v == ResetVerdict::Unsat {
                             continue;
                         }
+                        if v == ResetVerdict::Sat {
+                            saw_sat.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         match meta {
                             Meta::Qfg(li, dl, al, vcs) => {
                                 if let Some(inst_qfg) = leaves_ref[li].render_check_qf_group_inst(vcs, dl, al, &caches_ref[li]) {
@@ -662,6 +675,13 @@ fn verify_with_branch_splits(
                 });
             }
         });
+    }
+    // A relaxed SAT result can be spurious. Before issuing the expensive
+    // retries, check whether a reachable input violates the original contract.
+    if saw_sat.into_inner() {
+        if let Some(witness) = entry::search(&leaves[0], z3_path, rem_ms(), max_steps) {
+            return Some(witness);
+        }
     }
     enum WorkItem {
         Qf {
@@ -2544,14 +2564,12 @@ impl<'a> EncodedQuery<'a> {
         out
     }
 
-    /// Soundly witnesses satisfiability of `self.preconds` when the full vacuity query returns
-    /// `unknown` (e.g. quantified slice preconditions). Includes all axioms emitted while encoding
+    /// Entry conditions for both vacuity checks and witness generation.
+    /// Includes all axioms emitted while encoding
     /// `requires` (`..self.pre_axiom_len`), any transitive `(= sym rhs)` / `(=> sym rhs)` axiom
     /// definitions referenced by `self.preconds`, and any referenced `probe_dist0` / `dec_val`
-    /// axioms. Only returns `true` on an explicit `sat` result from Z3 with `mbqi=true`; pinning
-    /// `*_len_*` to a small size only strengthens the query, so `sat` still proves non-vacuity
-    /// while `unsat`/`unknown` never falsely flag vacuity.
-    fn try_prove_preconds_sat(&self, z3_path: &str, rem_ms: &dyn Fn() -> u64) -> bool {
+    /// axioms. A witness must also bind inputs unused by the preconditions.
+    fn precondition_query(&self, bind_inputs: bool) -> (String, Vec<String>) {
         let pre_len = self.pre_axiom_len.min(self.axioms.len());
         let mut need: BTreeSet<&str> = BTreeSet::new();
         let mut stack: Vec<&str> = Vec::new();
@@ -2611,6 +2629,18 @@ impl<'a> EncodedQuery<'a> {
                 }
             }
         }
+        if bind_inputs {
+            for param in &self.params {
+                match &param.sym {
+                    SymVal::Scalar(name) => { need.insert(name); }
+                    SymVal::Slice { arrays, len } => {
+                        need.insert(len);
+                        need.extend(arrays.iter().map(String::as_str));
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut base = String::from("(set-option :smt.mbqi true)\n(set-logic ALL)\n");
         let mut len_consts: Vec<String> = Vec::new();
         for d in &self.decls {
@@ -2644,6 +2674,13 @@ impl<'a> EncodedQuery<'a> {
             base.push_str(p);
             base.push_str(")\n");
         }
+        (base, len_consts)
+    }
+
+    /// Pinning lengths can witness non-vacuity only on explicit SAT.
+    /// UNSAT or unknown on these stronger queries says nothing about vacuity.
+    fn try_prove_preconds_sat(&self, z3_path: &str, rem_ms: &dyn Fn() -> u64) -> bool {
+        let (base, len_consts) = self.precondition_query(false);
         let pin_sizes: &[u64] = if len_consts.is_empty() { &[0] } else { &[2, 4] };
         let b = rem_ms().min(600);
         if b == 0 {
