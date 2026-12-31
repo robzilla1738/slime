@@ -78,3 +78,29 @@ fn entry_insert_move_after_last_view_use_runs_on_jit() {
 fn plain_move_after_last_view_use_control_runs_on_jit() {
     assert_engines_agree("move_last_use", MOVE_LAST_USE, "alpha alpha alpha alpha alpha\n0\n20\n");
 }
+
+#[test]
+fn user_drop_impl_reverification_and_jit_full_verify_pass() {
+    let src = r#"trait Drop { fn drop(mut self); }
+struct Inner { id: i32 }
+impl Drop for Inner {
+    fn drop(mut self) uses { Console } {
+        println(self.id)
+    }
+}
+struct Outer { first: Inner, second: Inner }
+impl Drop for Outer {
+    fn drop(mut self) uses { Console } {
+        println(self.first.id + self.second.id + 100)
+    }
+}
+pub fn main() uses { Console } {
+    let o = Outer { first: Inner { id: 1 }, second: Inner { id: 2 } }
+    println(o.first.id)
+}"#;
+    let mut module = verified("user_drop_reverify", src);
+    if let Err(diags) = slime_mir::verify_all(&mut module) {
+        panic!("second verify_all rejected impl Drop module: {diags:#?}");
+    }
+    assert_engines_agree("user_drop_reverify", src, "1\n103\n2\n1\n");
+}

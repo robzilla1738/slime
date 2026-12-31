@@ -341,6 +341,11 @@ const t2 = performance.now();
 runCmd(bin, ["build", appEntry, "--lib", "--release", "--target", "c", "--out", natRelDir], appDir);
 const tNatRelCached = Math.round(performance.now() - t2);
 const relObjSha2 = sha256(readFileSync(relObj));
+assert.equal(
+  relObjSha1,
+  relObjSha2,
+  `Q02 MISMATCH seed=${seed}: cached build ${relObj} differed from fresh build`,
+);
 
 runCmd(bin, ["build", singleEntry, "--lib", "--release", "--target", "c", "--out", natSingleDir], singleDir);
 runCmd(bin, ["build", appEntry, "--lib", "--dev", "--debug", "--target", "web", "--out", wasmDbgDir], appDir);
