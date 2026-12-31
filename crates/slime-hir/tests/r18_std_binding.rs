@@ -2,8 +2,7 @@
 //! argument defaults and source spans on every live item.
 use slime_diagnostics::{FileId, SourceMap};
 use slime_hir::{
-    prune_std_items, required_std_helpers, resolve_std_import as resolve_std_bindings,
-    resolve_std_module, StdItemFilter,
+    prune_std_items, required_std_helpers, resolve_std_bindings, resolve_std_module, StdItemFilter,
 };
 use slime_syntax::ast::ItemKind;
 use std::collections::BTreeSet;

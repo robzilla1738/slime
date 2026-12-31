@@ -1,6 +1,6 @@
 //! Index immutable library sources with the same parser used at runtime.
-//! Named imports may leave unreferenced bodies unparsed. Keep declarations,
-//! impl headers and signatures, including all target and feature branches.
+//! Named imports can skip dead bodies. Binding can also skip a whole free
+//! function if its name remains indexed for the runtime reachability check.
 use slime_diagnostics::FileId;
 use slime_stdlib::StdModule;
 use slime_syntax::ast::{Item, ItemKind, TypeKind};
@@ -119,7 +119,34 @@ fn index(module: &StdModule, out: &mut String) {
             };
             let Some(body) = &f.body else { continue };
             let span = body.span;
-            writeln!(out, "({}, {}, {:?}),", span.start + 1, span.end - 1, roots).expect("body");
+            // First and last items anchor the module span and its inner docs.
+            // For an interior free function include its outer docs and attributes
+            // so removing it can never attach them to the following item.
+            let ident = f.name.span.start as usize..f.name.span.end as usize;
+            let declaration = if i > 0
+                && i + 1 < items.len()
+                && matches!(item.kind, ItemKind::Fn(_))
+                && text.get(ident.clone()) == Some(f.name.name.as_str())
+            {
+                let first = parsed
+                    .tokens
+                    .partition_point(|t| t.span.start < item.span.start);
+                let start = parsed.tokens[first]
+                    .leading_trivia
+                    .iter()
+                    .find(|t| t.is_comment())
+                    .map_or(item.span.start, |t| t.span.start);
+                let range = start..item.span.end;
+                format!("Some(&ImportDecl {{ range: {range:?}, ident: {ident:?} }})")
+            } else {
+                "None".to_owned()
+            };
+            let range = span.start + 1..span.end - 1;
+            writeln!(
+                out,
+                "ImportBody {{ range: {range:?}, callers: {roots:?}, declaration: {declaration} }},"
+            )
+            .expect("body");
         }
     }
     writeln!(out, "],").expect("module end");
