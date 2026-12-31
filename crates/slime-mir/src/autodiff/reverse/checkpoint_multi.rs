@@ -2,6 +2,8 @@
 //! branched, and arbitrarily nested loops (plus immutable `ColumnsView` and non-escaping
 //! single-block local `Borrow` aliases), strictly within [`MemoryBudget::Bytes`].
 
+mod schedule;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
@@ -236,17 +238,10 @@ fn emit_block_stmts_fwd(
     }
 }
 
-fn snapshot_live_state(mctx: &MultiCtx<'_>, lp: &LoopPlan, dst_place: Place, ctx: &mut EmitCtx<'_>) {
-    let mut ops = vec![Operand::Const(ConstValue::U32(0))];
-    for &ll in &lp.live_state {
-        ops.push(Operand::copy_local(mctx.map_local(ll)));
-    }
-    let snap = ctx.assign_new(
-        "__ad_snap",
-        Type::Struct(lp.cp_sid),
-        Rvalue::Aggregate { kind: AggregateKind::Struct(lp.cp_sid), operands: ops },
-    );
-    ctx.assign(dst_place, Rvalue::Use(Operand::copy_local(snap)));
+fn snapshot_live_state(mctx: &MultiCtx<'_>, lp: &LoopPlan, iteration: Operand) -> Rvalue {
+    let mut operands = vec![iteration];
+    operands.extend(lp.live_state.iter().map(|&ll| Operand::copy_local(mctx.map_local(ll))));
+    Rvalue::Aggregate { kind: AggregateKind::Struct(lp.cp_sid), operands }
 }
 
 fn restore_live_state(mctx: &MultiCtx<'_>, lp: &LoopPlan, src_place: Place, ctx: &mut EmitCtx<'_>) {
@@ -410,11 +405,9 @@ fn emit_loop_iter_record(
             Place::local(lp.iter_frame).field(lp.took_child_field[&ci]),
             Rvalue::Use(Operand::Const(ConstValue::Bool(true))),
         );
-        snapshot_live_state(
-            mctx,
-            &mctx.loops[ci],
+        tc.assign(
             Place::local(lp.iter_frame).field(lp.child_snap_field[&ci]),
-            &mut tc,
+            snapshot_live_state(mctx, &mctx.loops[ci], Operand::Const(ConstValue::U32(0))),
         );
         let cur = tc.cur_bb;
         let ce = emit_loop_primal(mctx, ci, &|f, s| route(f, s), tc.func);
@@ -516,12 +509,10 @@ fn emit_loop_checkpointed_forward(
             c.branch_if(
                 Operand::copy_local(still_aligned),
                 |wc| {
-                    let mut ops = vec![Operand::copy_local(lp.cur_iter)];
-                    for &ll in &lp.live_state {
-                        ops.push(Operand::copy_local(mctx.map_local(ll)));
-                    }
-                    let snap = wc.assign_new("__ad_snap", Type::Struct(lp.cp_sid), Rvalue::Aggregate { kind: AggregateKind::Struct(lp.cp_sid), operands: ops });
-                    wc.assign(Place::local(lp.cp_buf).index(lp.cp_len), Rvalue::Use(Operand::copy_local(snap)));
+                    wc.assign(
+                        Place::local(lp.cp_buf).index(lp.cp_len),
+                        snapshot_live_state(mctx, lp, Operand::copy_local(lp.cur_iter)),
+                    );
                     let nl = wc.binop(BinOp::CheckedAdd, Type::U32, Operand::copy_local(lp.cp_len), Operand::Const(ConstValue::U32(1)));
                     wc.assign(Place::local(lp.cp_len), Rvalue::Use(Operand::copy_local(nl)));
                 },
@@ -1133,7 +1124,10 @@ pub(super) fn build_multi_checkpointed_reverse(
     for &li in &top_loops {
         let mut tc = EmitCtx::new(&mut out, top_loop_entries[&li], span);
         tc.assign(Place::local(top_took_loop[&li]), Rvalue::Use(Operand::Const(ConstValue::Bool(true))));
-        snapshot_live_state(&mctx, &loop_plans[li], Place::local(loop_plans[li].entry_snap.expect("top snap")), &mut tc);
+        tc.assign(
+            Place::local(loop_plans[li].entry_snap.expect("top snap")),
+            snapshot_live_state(&mctx, &loop_plans[li], Operand::Const(ConstValue::U32(0))),
+        );
         let cur = tc.cur_bb;
         let entry = emit_loop_primal(&mctx, li, &|_, s| route_top(s), tc.func);
         tc.func.blocks[cur.index()].set_term(Terminator::Goto(entry));
@@ -1210,6 +1204,9 @@ pub(super) fn build_multi_checkpointed_reverse(
         span,
     });
 
+    // Specialize only after planning, ABI storage checks and replay
+    // emission. Dynamic decisions keep this entire program unchanged.
+    schedule::specialize(&mut out);
     let func_id = module.add_function(out);
     Ok(AutodiffReport {
         func_id,
