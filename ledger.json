@@ -665,6 +665,12 @@
    "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
    "since": "2026-12-31T21:13:24Z",
    "until": "2027-01-01T09:13:24Z"
+  },
+  "T05": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/T05-replay-accelerated-work-honestly",
+   "since": "2026-12-31T21:13:31Z",
+   "until": "2027-01-01T09:13:31Z"
   }
  },
  "held": {},
