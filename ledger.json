@@ -679,7 +679,15 @@
    "agent": "helium-q07",
    "branch": "v0.1.0/work/Q02-prove-cross-engine-correctness",
    "since": "2026-12-31T20:04:13Z",
-   "until": "2027-01-01T08:04:13Z"
+   "until": "2027-01-01T08:28:24Z",
+   "writes": [
+    "bench/v008/conformance",
+    "bench/v008/semantics",
+    "crates/slime-mir/src/borrow/drops.rs",
+    "crates/slime-mir/src/borrow/liveness.rs",
+    "crates/slime-mir/tests",
+    "tools/check_jit_asan.sh"
+   ]
   },
   "T09": {
    "agent": "helium-x08",
