@@ -69,16 +69,30 @@ const errors = [
   "", "short buffer", "empty key", "duplicate key", "conflicting table",
   "unterminated string", "invalid escape", "invalid value",
   "expected comma or closing delimiter", "expected '='", "unclosed header",
-  "trailing characters",
+  "trailing characters", "package must be a table", "invalid package name",
+  "version must be a string", "invalid edition", "invalid or duplicate targets",
+  "trusted must be boolean",
 ];
 
-function manifest(api, source) {
+function manifest(api, source, profile = false) {
   const bytes = new TextEncoder().encode(source);
   const pool = new Uint8Array(bytes.length);
   const cells = new Uint32Array(11 + bytes.length * 9);
-  const status = api.read_manifest(bytes, cells, pool);
+  const info = new Uint32Array(5);
+  const status = profile ? api.package_profile(bytes, cells, pool, info) : api.read_manifest(bytes, cells, pool);
+  if (status >= 12) throw Error("[package] " + errors[status]);
   if (status) throw Error("line " + cells[1] + ": " + errors[status]);
   const text = i => utf8.decode(pool.subarray(cells[i], cells[i] + cells[i+1]));
+  if (profile) {
+    if (!info[0]) return null;
+    return {
+      name: text(info[0] + 4),
+      version: info[1] ? text(info[1] + 4) : "0.1.0",
+      edition: "0." + info[2],
+      targets: ["native", "web"].filter((_, i) => info[3] & (1 << i)),
+      trusted: Boolean(info[4]),
+    };
+  }
   const nodes = new Map();
   for (let i = 2; i < cells[0]; i += 9) {
     let val;
@@ -111,6 +125,7 @@ export async function openTools(directory = process.env.P10_ARTIFACTS ?? "target
   const cache = {};
   return {
     manifest: source => manifest(api, source),
+    profile: source => manifest(api, source, true),
     format: (source, edition) => layout(api, source, edition, false),
     lint: (source, edition) => layout(api, source, edition, true),
     analyze: (graph, entry) => analyze(api, graph, entry, cache),

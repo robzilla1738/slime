@@ -23,6 +23,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       const result = tools.analyze(JSON.parse(data), Number(arg));
       console.log((last === result ? "hit " : "miss ") + JSON.stringify(result));
       last = result;
+    } else if (op === "profile") {
+      const pkg = tools.profile(Buffer.from(data, "hex").toString());
+      console.log(pkg ? [pkg.name, pkg.version, pkg.edition, pkg.targets.join(","), pkg.trusted].join("|") : "-");
     } else if (op === "manifest") {
       console.log(record(tools.manifest(Buffer.from(data,"hex").toString())));
     } else if (op === "format") {

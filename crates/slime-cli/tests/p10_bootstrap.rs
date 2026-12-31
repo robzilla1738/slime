@@ -149,6 +149,27 @@ fn manifest(bridge: &mut Bridge, file: &str, text: &str) {
     }
 }
 
+fn package(bridge: &mut Bridge, file: &str, source: &str) {
+    let reply = bridge.query(&format!("profile\t-\t{}", hex(source)));
+    let policy = Manifest::parse(source).unwrap_or_else(|e| panic!("{file}: {e}"));
+    let expected = policy.package.map_or_else(
+        || "-".to_owned(),
+        |p| {
+            let targets = p
+                .targets
+                .iter()
+                .map(|t| t.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "{}|{}|{}|{}|{}",
+                p.name, p.version, p.edition, targets, p.trusted
+            )
+        },
+    );
+    assert_eq!(reply, expected, "{file}");
+}
+
 fn corpus(bridge: &mut Bridge, root: &Path) {
     let tracked = Command::new("git")
         .current_dir(root)
@@ -168,6 +189,7 @@ fn corpus(bridge: &mut Bridge, root: &Path) {
         let source = std::fs::read_to_string(&path).expect("source file");
         if name.ends_with(".toml") {
             manifest(bridge, name, &source);
+            package(bridge, name, &source);
             manifests += 1;
         } else {
             let edition = Manifest::source_edition(&path).expect("source edition");
@@ -181,6 +203,56 @@ fn corpus(bridge: &mut Bridge, root: &Path) {
     assert!(sources > 2600 && manifests > 390 && changed > 0);
 }
 
+fn generated_programs(bridge: &mut Bridge) {
+    use slime_vm::{Value, Vm};
+
+    let mut seed = 0xf19283c4u32;
+    let mut sample = |n: u32| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((seed >> 8) % n) as i32
+    };
+    for j in 0..128 {
+        let a = sample(27) + 1;
+        let b = sample(19);
+        let c = sample(23) + 1;
+        let gap = ["", " ", "\t", "   "][sample(4) as usize];
+        let inside = if sample(2) == 0 { "\t" } else { "  " };
+        let expr = match j % 4 {
+            0 => format!("(v*{a}i32) + {b}i32"),
+            1 => format!("if v<{c}i32 {{ v+{a}i32 }} else {{ v- {b}i32 }}"),
+            2 => format!("v+{a}i32\n        /* subtract */ - {b}i32"),
+            _ => format!("(v + {b}i32) * {c}i32"),
+        };
+        let code=format!("pub fn f(v:{gap}i32)->i32 {{\n{inside}let t{gap}={gap}{expr} // case {j}\n{inside}t\n}}");
+        let rendered = format(bridge, &code, Edition::V05, "generated");
+        assert!(same_syntax("generated", &code, &rendered, Edition::V05));
+        for text in [&code, &rendered] {
+            let module =
+                slime_lower::compile_to_mir("case", text).expect("generated program lowers");
+            let mut vm = Vm::new(&module);
+            for v in [-11, 0, c - 1, c, 73] {
+                let expected = match j % 4 {
+                    0 => v * a + b,
+                    1 => {
+                        if v < c {
+                            v + a
+                        } else {
+                            v - b
+                        }
+                    }
+                    2 => v + a - b,
+                    _ => (v + b) * c,
+                };
+                let out = vm
+                    .call_by_name("f", vec![Value::I32(v)])
+                    .expect("execution");
+                assert!(out.bit_eq(&Value::I32(expected)), "{text} at {v}");
+            }
+        }
+    }
+    eprintln!("P10 randomized: 128 source pairs, 1,280 executions against independent answers");
+}
+
 #[test]
 fn independently_verify_bootstrap_tools() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -192,6 +264,7 @@ fn independently_verify_bootstrap_tools() {
         .spawn(move || {
             let mut tools = Bridge::build(root);
             analysis::exercise(&mut tools);
+            generated_programs(&mut tools);
             corpus(&mut tools, root);
             tools.close();
         })

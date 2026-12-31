@@ -75,3 +75,19 @@ test("reject broken nested manifests without losing large integer fidelity", asy
   }
 });
 
+
+test("package selection applies the edition, identity and target rules", async () => {
+  const tools = await load();
+  const prefix = '[package]\nname="demo"\n';
+  assert.deepEqual(tools.profile(prefix), {
+    name: "demo", version: "0.1.0", edition: "0.4", targets: ["native", "web"], trusted: false,
+  });
+  assert.equal(tools.profile("[workspace]\nmembers=[]"), null);
+  const modern = tools.profile(prefix + 'edition="0.5"\ntrusted=true\ntargets=["web"]');
+  assert.equal(modern.edition, "0.5");
+  assert.equal(modern.trusted, true);
+  assert.deepEqual(modern.targets, ["web"]);
+  for (const bad of ['edition=4', 'edition="latest"', 'trusted=1', 'targets=[]', 'targets=["web","web"]']) {
+    assert.throws(() => tools.profile(prefix + bad), /package/);
+  }
+});
