@@ -1,86 +1,48 @@
 # Slime 0.1.0 handoff · December 31, 2026
 
-**Paused at the owner's request. No active claims.** See the [coordinator prompt](PROMPT.md) and [start page](START-HERE.md). Start with the [feature tracker](FEATURES.md), [qualification backlog](QUALIFICATION-BACKLOG.md), [briefs](INDEX.md) and [review rules](../../AGENTS.md). The [original roadmap](ROADMAP.md) and [scorecard](SCORECARD.md) still apply.
+Active swarm execution on `v0.1.0/integration` (`4f53d7fa530b`), fast-forwarded onto `v0.1.0/development`. See the [feature tracker](FEATURES.md), [qualification backlog](QUALIFICATION-BACKLOG.md), [briefs](INDEX.md), [start page](START-HERE.md), and [review rules](../../AGENTS.md). The [original roadmap](ROADMAP.md) and [scorecard](SCORECARD.md) still apply.
 
-## Where to resume
+## Current status
 
-Use [development](https://github.com/robzilla1738/slime/tree/v0.1.0/development) for the combined source, including the original 167 proposals at `5893eab7` and all seven subsequent reviewed merges through `722391af`. The [ledger](https://github.com/robzilla1738/slime/tree/v0.1.0/ledger) is authoritative. At `a937b1fb` it lists 90 accepted, 44 provisional, six in review, 37 unclaimed and zero active or held. Three of the 37 have checkpoints below. The six are reviewed on development only. None has new ledger acceptance. The combined source has **no release sign-off**.
+Authoritative ledger [`51efb92ab54e`](https://github.com/robzilla1738/slime/commit/51efb92ab54e9ecfef27b6a6225148d8f07c2f28) (`origin/v0.1.0/ledger`):
 
-Do not start another stabilization candidate or replay the 167 merges. Use focused tests while finishing features in parallel. Repair correctness, memory safety, data loss and architecture issues before work that depends on them. Audit provisional functionality separately. Keep hardware, cleanup and performance gaps on the backlog. Run full CI and performance qualification on major integration milestones and at final stabilization. Preserve every original gate. No release, tag, publication, main-branch changes or history rewriting.
+- **94 accepted**
+- **67 provisional** (`43` marked **Implemented** awaiting hardware/people/money/signing/cross-OS/perf qualification; `24` kept honestly **Missing functionality** in [FEATURES.md](FEATURES.md) and [QUALIFICATION-BACKLOG.md](QUALIFICATION-BACKLOG.md))
+- **4 building** (`F03`, `Q03`, `X06`, `X09`)
+- **2 in review** (`M03` PR [#537](https://github.com/robzilla1738/slime/pull/537), `Y06` PR [#538](https://github.com/robzilla1738/slime/pull/538))
+- **0 held**, **10 unclaimed**
+- **137 of 177 orders** have confirmed implementations (`94` accepted + `43` implemented provisional; no release sign-off).
 
-From a clean checkout, fetch the order branches before using an existing checkpoint. A local worktree under an ignored directory is sufficient. Avoid creating sibling clones.
+## Recent milestone merges on `v0.1.0/integration`
 
-```fish
+All 21 Tier-A/B provisional fix PRs (`B05` #532, `C05` #505, `D05` #496, `D09` #527, `G06` #529, `G07` #516, `L12` #513, `M01` #524, `M02` #503, `P07` #519, `S04` #531, `S05` #528, `S06` #520, `S07` #523, `T07` #518, `V02` #530, `W01` #509, `X02` #517, `X03` #522, `X04` #525, `Y05` #533) plus roadmap orders `G08` (#495), `G10` (#512), `G12` (#535), `K01` (#498), `K02` (#499), `K03` (#506), `P03` (#489), `P06` (#485), `P09` (#486 + #490), `P10` (#487), `Q02` (#514), `Q06` (#511), `Q07` (#493), `T05` (#534), `T09` (#502), `W03` (#508), `X05` (#491), `X08` (#497), `Y03` (#494), `Y07` (#500), `Y09` (#507), `Y10` (#526), `Z02` (#501), `Z03` (#504), `Z04` (#521), `Z05` (#510), and companion fixes `#492` (`borrow64`) and `#515` (`E_BOUND_*`) are merged on `v0.1.0/integration`.
+
+## Active wave
+
+| Work | Branch / PR | Scope |
+| --- | --- | --- |
+| Y06 review | PR [#538](https://github.com/robzilla1738/slime/pull/538) | `packages/dataframe` (typed columnar frame, pushdown plans, Arrow/Parquet/CSV/NDJSON, streaming, SVG charts, notebook, Python `ctypes`) |
+| M03 Round 2 | PR [#537](https://github.com/robzilla1738/slime/pull/537) | `packages/ml` + `packages/model_import` |
+| Q03 Round 2 | PR [#536](https://github.com/robzilla1738/slime/pull/536) | `bench/v010/speed_lab` |
+| G01 fix | PR [#539](https://github.com/robzilla1738/slime/pull/539) | `check_gpu_for_target` wiring + 57/57 `std` GPU sweep |
+| Z01 Wave 5 | PR [#540](https://github.com/robzilla1738/slime/pull/540) | `crates/slime-migrate` (`72.61%`/`67.77%` M-clean) |
+| F03 / X06 / X09 | Active roadmap orders | One-source execution, offline browser apps, on-device inference & science |
+| Y10+G10 / P08+D06 / Z04+clippy | Active missing-functionality PRs | `slime catalog` + `Gpu.readback`, `slime.graph.json` execution + solver `>12` + `linked_bytes`, `--target c` `E0611` + `slime-stdlib` `FORKS_*` clippy |
+
+## Check commands
+
+```sh
 git fetch origin
 git switch v0.1.0/development
 git pull --ff-only
 python3 -B docs/v0.1.0/swarm.py status
 python3 -B docs/v0.1.0/feature_progress.py --check
-git log --first-parent --oneline -9
+python3 -B runtime/contracts/check_contracts.py
 ```
 
-### Local startup check
+## Rules & continuity
 
-The workspace version still reads `0.0.10` while 0.1.0 is in development. On the arm64 macOS handoff checkout at `6d841b4b`, the locked offline build succeeded, all three introductory tests passed and the example ran successfully. Use the configured Rust and LLVM toolchain and a populated dependency cache for the offline build.
-
-```fish
-env CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo build --locked --offline -p slime-cli
-target/debug/slime --version
-target/debug/slime test examples/01_hello_math.slime
-target/debug/slime run examples/01_hello_math.slime
-```
-
-### Resume these three in parallel
-
-Claim each under a new worker's fixed identity using the existing order branch. Check the existing tip before editing. The original authors released the claims. Do not overwrite their checkpoints.
-
-| Order | Branch and proof | Remaining implementation |
-| --- | --- | --- |
-| G08 | [e4be547d](https://github.com/robzilla1738/slime/blob/e4be547d/docs/v0.1.0/evidence/orders/G08/README.md) · `v0.1.0/work/G08-choose-the-cheapest-correct-execution-pl` | Synthetic placement and once-only dispatch passed. Wire real backends, memory, adaptation and replay. Measure resident Metal, held-out matrix and CPU. |
-| Q07 | [e0ff2450](https://github.com/robzilla1738/slime/blob/e0ff2450/docs/v0.1.0/traceability/README.md) · `v0.1.0/work/Q07-reconcile-every-inherited-promise` | 2,015 inherited records. Bind evidence to a candidate and complete validation and tests. |
-| Y03 | [070a28a9](https://github.com/robzilla1738/slime/blob/070a28a9/docs/v0.1.0/evidence/orders/Y03/README.md) · `v0.1.0/work/Y03-give-application-authors-a-shared-ui-cor` | Slime reducer, browser inventory, native Apple hosts and simulator launch. Finish reusable widgets, rich text, complete state replay, Android, seven apps and assistive checks. |
-
-The six orders in review still reserve paths. At ledger `a937b1fb`, the default batch is empty because G08 overlaps G09 on compute benchmarks, Q07 overlaps P03 on upgrade benchmarks, and Y03 overlaps P09 under runtime. Releasing an order clears its specific write list. The narrower lists below were checked together against that ledger in memory and cover the checkpoint diffs under the normal submission rules.
-
-**Only run a claim when its worker is ready.** Check the live ledger first and assign one fixed identity per worker. Run just the matching line for each worker. The commands change the shared ledger. If a claim conflicts, check current ownership before editing.
-
-```fish
-python3 -B docs/v0.1.0/swarm.py claim G08 --agent resume-g08 --writes crates/slime-mir/src/graph/placement.rs,crates/slime-vm/src/compute_placement.rs,docs/v0.1.0/evidence/orders/G08
-python3 -B docs/v0.1.0/swarm.py claim Q07 --agent resume-q07 --writes docs/v0.1.0/traceability,tools/traceability
-python3 -B docs/v0.1.0/swarm.py claim Y03 --agent resume-y03 --writes apps/ledger_ui,bench/ui_kit,packages/ui_kit
-```
-
-Use one worktree per claimed order. The following example assumes the existing local G08 branch and an ignored `.slime-local/` directory. Change the order and branch together for Q07 or Y03. If a worktree already exists, reuse its path. Check for local edits before pulling. On a fresh clone, track the existing remote work branch. Starting again from integration would omit the checkpoint.
-
-```fish
-set order G08
-set branch v0.1.0/work/G08-choose-the-cheapest-correct-execution-pl
-set workdir .slime-local/worktrees/$order
-git worktree list
-git check-ignore -q "$workdir" && git worktree add "$workdir" "$branch"
-git -C "$workdir" status --short --branch
-git -C "$workdir" pull --ff-only origin "$branch"
-git -C "$workdir" rev-parse HEAD
-```
-
-After finishing, commit all changes and evidence, fetch and merge the latest assigned base into the work branch, check the combined change and push. Use `renew --writes` before expanding scope. Keep private recovery files out of commits and build directories. Never clean the entire working directory to discard compiler output.
-
-### Native correctness issue
-
-A separate correctness investigation is parked at [f25dbe29](https://github.com/robzilla1738/slime/commit/f25dbe29), branch `v0.1.0/fix/p09-borrow64`. The generated direct 64-bit native wrapper for a borrowed string result from multiple inputs reports E_BORROW_ESCAPE. Reproduced with both compiler revisions. The new regression has not been run and no repair is included. Inspect shared and mutable return loan masks and projected arguments. Preserve negative borrow checks. Also confirm M02 public struct gradient handling and D09 codec coverage against the combined source before scheduling more provisional work.
-
-### Reviewed changes awaiting integration
-
-| Order | PR | Development merge | Focused evidence |
-| --- | --- | --- | --- |
-| P06 | [485](https://github.com/robzilla1738/slime/pull/485) | `8c9922c3` | [Blood migration](https://github.com/robzilla1738/slime/blob/722391af/docs/v0.1.0/evidence/orders/P06/README.md), pinned v0.0.22 oracle |
-| P03 | [489](https://github.com/robzilla1738/slime/pull/489) | `6129c3f7` | [Upgrade and restore](https://github.com/robzilla1738/slime/blob/722391af/docs/v0.1.0/evidence/orders/P03/README.md), reviewer `d3f501e1` verified per-record authorization |
-| P10 | [487](https://github.com/robzilla1738/slime/pull/487) | `e31bdb24` | [Bootstrap tools](https://github.com/robzilla1738/slime/blob/722391af/docs/v0.1.0/evidence/orders/P10/README.md), reviewer `582ccae4` |
-| P09 | [486](https://github.com/robzilla1738/slime/pull/486) | `fa90153a` | [Firmware](https://github.com/robzilla1738/slime/blob/722391af/docs/v0.1.0/evidence/orders/P09/README.md), reviewer `0698cd6f`. Carry the companion fix below with this work. |
-| P09 companion | [490](https://github.com/robzilla1738/slime/pull/490) | `c6235cbd` | 32-bit slice descriptors and projected layouts, independent Cortex M4 and FE310 emulation `e17ad316` |
-| G09 | [488](https://github.com/robzilla1738/slime/pull/488) | `4d474e6c` | [Recovery](https://github.com/robzilla1738/slime/blob/722391af/docs/v0.1.0/evidence/orders/G09/README.md), dynamic shape and device extent fixes re-reviewed, 12 checks |
-| X05 | [491](https://github.com/robzilla1738/slime/pull/491) | `722391af` | [Scene pipeline](https://github.com/robzilla1738/slime/blob/722391af/docs/v0.1.0/evidence/orders/X05/README.md), opposite winding per shell fixed, nine checks, five GPU images, 260 replay ticks |
-
-The official base is still `v0.1.0/integration` at `6788a5b2`. The earlier `next` line is at `c009ebe9`. Pull before review. Builders commit, fetch and merge the newest assigned base before submitting and include fenced evidence commands. Reviewers add only new files inside tests directories and return other changes to the author. At the next combined milestone, check ancestry and preserve the actual merge commits. Only accept after the work has reached the assigned base, using its own merge commit, with honest evidence for open checks or misses and the required independent review. Never count development merges as release qualification.
-
-The [historical stabilization log](STABILIZATION.md) records older decisions and candidate-specific failures. The current working instructions are above. Future updates should refresh the feature and qualification pages together.
+- Never merge to `main`, tag, publish, release, force-push, or weaken `plan.json` / `SCORECARD.md` / `FULL_RUNTIME_RATCHET_LINES = 46_397`.
+- Keep one isolated worktree and `CARGO_TARGET_DIR` per order under `.slime-local/`; set `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2`.
+- Always update `feature-evidence.json`, `FEATURES.md` (via `feature_progress.py`), `QUALIFICATION-BACKLOG.md`, and `HANDOFF.md` together.
+- Historical stabilization notes remain in [STABILIZATION.md](STABILIZATION.md).
