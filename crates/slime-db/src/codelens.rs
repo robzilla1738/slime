@@ -227,7 +227,7 @@ impl SlimeDb {
             .filter(|f| {
                 f.owner.is_none()
                     && !hir.is_std_def(f.def_id)
-                    && range.is_none_or(|r| f.span.start <= r.end && f.span.end >= r.start)
+                    && range.map_or(true, |r| f.span.start <= r.end && f.span.end >= r.start)
             })
             .collect();
         fns.sort_by_key(|f| (f.span.start, f.def_id.0));

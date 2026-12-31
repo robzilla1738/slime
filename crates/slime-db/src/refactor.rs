@@ -915,7 +915,7 @@ impl SlimeDb {
             || (matching_stmts.len() == 1
                 && matches!(matching_stmts[0].kind, StmtKind::Expr { has_semi: false, .. }));
         let (replace_span, return_ty_str, extracted_body, trailing_indent) = if !is_expr_selection
-            && matching_stmts.len() > 0
+            && !matching_stmts.is_empty()
         {
             let first = matching_stmts[0].span.start;
             let last = matching_stmts[matching_stmts.len() - 1].span.end;
@@ -1378,10 +1378,8 @@ impl SlimeDb {
         let mut extra_between_comments = Vec::new();
         for line in between_slice.lines() {
             let t = line.trim();
-            if t.starts_with("//") && !t.starts_with("///") && !t.starts_with("//!") {
-                if !replacement.contains(t) {
-                    extra_between_comments.push(t.to_owned());
-                }
+            if t.starts_with("//") && !t.starts_with("///") && !t.starts_with("//!") && !replacement.contains(t) {
+                extra_between_comments.push(t.to_owned());
             }
         }
         if !extra_between_comments.is_empty() {
@@ -1423,7 +1421,7 @@ impl SlimeDb {
         let (scrutinee, arms, match_span) =
             find_match_at(ast, offset).ok_or("no `match` expression at offset")?;
 
-        let has_wildcard = arms.iter().any(|a| arm_is_catch_all(a));
+        let has_wildcard = arms.iter().any(arm_is_catch_all);
         if has_wildcard {
             return Ok(self.finalize_plan(
                 "add-match-arms",
@@ -3485,10 +3483,10 @@ fn find_call_in_expr(expr: &Expr, offset: u32) -> Option<(Span, String, &[CallAr
     }
 }
 
-fn find_method_or_fn_at<'a>(
-    ast: &'a ast::Module,
+fn find_method_or_fn_at(
+    ast: &ast::Module,
     offset: u32,
-) -> Option<(Option<String>, &'a ast::FnItem, Span, Option<&'a ast::ImplItem>)> {
+) -> Option<(Option<String>, &ast::FnItem, Span, Option<&ast::ImplItem>)> {
     for item in &ast.items {
         if !span_contains(item.span, offset) {
             continue;
