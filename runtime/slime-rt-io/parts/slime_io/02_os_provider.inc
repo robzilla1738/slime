@@ -3,13 +3,95 @@
 /* Real OS provider (kqueue / io_uring+epoll / IOCP)                         */
 /* ========================================================================= */
 
-#if !defined(_WIN32)
-
 typedef struct {
     uint64_t id;
     uint64_t deadline_ns;
 } os_timer_t;
 
+#if defined(_WIN32)
+#include <direct.h>
+#include <io.h>
+#include <sys/stat.h>
+#pragma comment(lib, "ws2_32.lib")
+
+typedef struct os_iocp_watch_t {
+    OVERLAPPED ov;
+    SOCKET sock;
+    uint64_t user_tag;
+    uint32_t events;
+    int iocp_bound;
+    int pending_iocp;
+    int cancelled;
+    struct os_iocp_watch_t *next;
+} os_iocp_watch_t;
+
+typedef struct {
+    HANDLE iocp;
+    const char *reactor_name;
+    uint64_t origin_ns;
+    os_timer_t timers[64];
+    size_t timer_count;
+    uint64_t next_timer_id;
+    os_iocp_watch_t *watches;
+    slime_rng_t fallback_rng;
+} os_ctx_t;
+
+typedef SOCKET slime_sock_t;
+typedef int slime_socklen_t;
+#define SLIME_INVALID_SOCK INVALID_SOCKET
+
+static INIT_ONCE g_os_wsa_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK os_wsa_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    WSADATA data;
+    (void)WSAStartup(MAKEWORD(2, 2), &data);
+    return TRUE;
+}
+static void os_sock_ensure(void) {
+    InitOnceExecuteOnce(&g_os_wsa_once, os_wsa_init_cb, NULL, NULL);
+}
+
+static uint64_t os_monotonic_raw_ns(void) {
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER counter;
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&counter);
+    if (freq.QuadPart <= 0) return 0;
+    uint64_t q = (uint64_t)counter.QuadPart;
+    uint64_t f = (uint64_t)freq.QuadPart;
+    return (q / f) * 1000000000ULL + ((q % f) * 1000000000ULL) / f;
+}
+
+static slime_io_err_t map_win_err(DWORD e) {
+    switch (e) {
+        case ERROR_FILE_NOT_FOUND:
+        case ERROR_PATH_NOT_FOUND: return SLIME_IO_ERR_NOT_FOUND;
+        case ERROR_ALREADY_EXISTS:
+        case ERROR_FILE_EXISTS: return SLIME_IO_ERR_ALREADY_EXISTS;
+        case ERROR_ACCESS_DENIED:
+        case WSAEACCES: return SLIME_IO_ERR_PERMISSION_DENIED;
+        case WSAEWOULDBLOCK: return SLIME_IO_ERR_WOULD_BLOCK;
+        case WSAECONNREFUSED: return SLIME_IO_ERR_CONN_REFUSED;
+        case WSAECONNRESET:
+        case WSAESHUTDOWN: return SLIME_IO_ERR_CONN_RESET;
+        case ERROR_DISK_FULL: return SLIME_IO_ERR_NO_SPACE;
+        case ERROR_INVALID_PARAMETER:
+        case WSAEINVAL: return SLIME_IO_ERR_INVALID_INPUT;
+        case WAIT_TIMEOUT:
+        case WSAETIMEDOUT: return SLIME_IO_ERR_TIMED_OUT;
+        default: return SLIME_IO_ERR_IO;
+    }
+}
+
+static int os_sock_raw_err(void) { return WSAGetLastError(); }
+static slime_io_err_t os_sock_map_err(int e) { return map_win_err((DWORD)e); }
+static int os_sock_in_progress(int e) { return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS; }
+static void os_sock_close(slime_sock_t s) { closesocket(s); }
+static int os_sock_set_nonblock(slime_sock_t s) {
+    u_long nb = 1;
+    return ioctlsocket(s, FIONBIO, &nb);
+}
+#else
 typedef struct {
     int reactor_fd;
     const char *reactor_name;
@@ -20,11 +102,18 @@ typedef struct {
     slime_rng_t fallback_rng;
 } os_ctx_t;
 
+typedef int slime_sock_t;
+typedef socklen_t slime_socklen_t;
+#define SLIME_INVALID_SOCK (-1)
+
+static void os_sock_ensure(void) {}
+
 static uint64_t os_monotonic_raw_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
+#endif
 
 static slime_io_err_t map_errno(int e) {
     switch (e) {
@@ -33,19 +122,35 @@ static slime_io_err_t map_errno(int e) {
         case EACCES:
         case EPERM: return SLIME_IO_ERR_PERMISSION_DENIED;
         case EAGAIN:
-#if EWOULDBLOCK != EAGAIN
+#if !defined(_WIN32) && EWOULDBLOCK != EAGAIN
         case EWOULDBLOCK:
 #endif
             return SLIME_IO_ERR_WOULD_BLOCK;
+#if !defined(_WIN32)
         case ECONNREFUSED: return SLIME_IO_ERR_CONN_REFUSED;
         case ECONNRESET:
         case EPIPE: return SLIME_IO_ERR_CONN_RESET;
+        case ETIMEDOUT: return SLIME_IO_ERR_TIMED_OUT;
+#endif
         case ENOSPC: return SLIME_IO_ERR_NO_SPACE;
         case EINVAL: return SLIME_IO_ERR_INVALID_INPUT;
-        case ETIMEDOUT: return SLIME_IO_ERR_TIMED_OUT;
         default: return SLIME_IO_ERR_IO;
     }
 }
+
+#if !defined(_WIN32)
+static int os_sock_raw_err(void) { return errno; }
+static slime_io_err_t os_sock_map_err(int e) { return map_errno(e); }
+static int os_sock_in_progress(int e) { return e == EINPROGRESS; }
+static void os_sock_close(slime_sock_t s) { close(s); }
+static int os_sock_set_nonblock(slime_sock_t s) {
+    int flags = fcntl(s, F_GETFL, 0);
+    if (flags < 0) return -1;
+    return fcntl(s, F_SETFL, flags | O_NONBLOCK);
+}
+#endif
+
+/* --- Shared portable OS provider callbacks --- */
 
 static slime_io_err_t os_console_write(void *ctx, int is_stderr, const uint8_t *data, size_t len) {
     (void)ctx;
@@ -63,7 +168,7 @@ static slime_io_err_t os_fs_read(void *ctx, const char *path, uint8_t **out_buf,
     long sz = ftell(f);
     if (sz < 0) { fclose(f); return SLIME_IO_ERR_IO; }
     if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return SLIME_IO_ERR_IO; }
-    uint8_t *buf = (uint8_t *)malloc((size_t)sz + 1);
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz + 1u);
     if (!buf) { fclose(f); return SLIME_IO_ERR_OTHER; }
     size_t got = (sz > 0) ? fread(buf, 1, (size_t)sz, f) : 0;
     fclose(f);
@@ -96,6 +201,234 @@ static slime_io_err_t os_fs_append(void *ctx, const char *path, const uint8_t *d
     return os_fs_write_mode(path, data, len, "ab");
 }
 
+static slime_io_err_t os_fs_mkdir_all(void *ctx, const char *path) {
+    (void)ctx;
+    char *copy = dup_str(path);
+    if (!copy) return SLIME_IO_ERR_OTHER;
+    size_t n = strlen(copy);
+    for (size_t i = 1; i <= n; i++) {
+#if defined(_WIN32)
+        int is_sep = (copy[i] == '/' || copy[i] == '\\' || copy[i] == '\0');
+#else
+        int is_sep = (copy[i] == '/' || copy[i] == '\0');
+#endif
+        if (is_sep) {
+            char saved = copy[i];
+            copy[i] = '\0';
+#if defined(_WIN32)
+            if (copy[0] != '\0' && !(i == 2 && copy[1] == ':') && _mkdir(copy) != 0 && errno != EEXIST) {
+#else
+            if (copy[0] != '\0' && mkdir(copy, 0755) != 0 && errno != EEXIST) {
+#endif
+                int e = errno;
+                free(copy);
+                return map_errno(e);
+            }
+            copy[i] = saved;
+        }
+    }
+    free(copy);
+    return SLIME_IO_OK;
+}
+
+static slime_io_err_t os_fs_stat(void *ctx, const char *path, slime_fs_meta_t *out_meta) {
+    (void)ctx;
+#if defined(_WIN32)
+    struct _stat64 st;
+    if (_stat64(path, &st) != 0) return map_errno(errno);
+    out_meta->mtime_ns = (uint64_t)st.st_mtime * 1000000000ULL;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return map_errno(errno);
+#if defined(__APPLE__)
+    out_meta->mtime_ns = (uint64_t)st.st_mtimespec.tv_sec * 1000000000ULL + (uint64_t)st.st_mtimespec.tv_nsec;
+#else
+    out_meta->mtime_ns = (uint64_t)st.st_mtim.tv_sec * 1000000000ULL + (uint64_t)st.st_mtim.tv_nsec;
+#endif
+#endif
+    out_meta->path_hash = slime_fnv1a64(path, strlen(path));
+    uint64_t dev = (uint64_t)st.st_dev;
+    out_meta->dev_inode = ((dev << 32) | (dev >> 32)) ^ (uint64_t)st.st_ino;
+    out_meta->size = (uint64_t)st.st_size;
+    return SLIME_IO_OK;
+}
+
+static void to_in_addr(slime_sockaddr_t a, struct sockaddr_in *sin) {
+    memset(sin, 0, sizeof(*sin));
+    sin->sin_family = AF_INET;
+    sin->sin_port = htons(a.port);
+    memcpy(&sin->sin_addr.s_addr, a.ip, 4);
+}
+
+static slime_sockaddr_t from_in_addr(const struct sockaddr_in *sin) {
+    slime_sockaddr_t a;
+    memcpy(a.ip, &sin->sin_addr.s_addr, 4);
+    a.port = ntohs(sin->sin_port);
+    return a;
+}
+
+static slime_io_err_t os_net_tcp_listen(void *ctx, slime_sockaddr_t addr, uint64_t *out_listener, slime_sockaddr_t *out_bound) {
+    (void)ctx;
+    os_sock_ensure();
+    slime_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == SLIME_INVALID_SOCK) return os_sock_map_err(os_sock_raw_err());
+    int yes = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, (slime_socklen_t)sizeof(yes));
+    struct sockaddr_in sin;
+    to_in_addr(addr, &sin);
+    if (bind(s, (struct sockaddr *)&sin, (slime_socklen_t)sizeof(sin)) != 0 ||
+        listen(s, 256) != 0 ||
+        os_sock_set_nonblock(s) != 0) {
+        int e = os_sock_raw_err();
+        os_sock_close(s);
+        return os_sock_map_err(e);
+    }
+    slime_socklen_t slen = (slime_socklen_t)sizeof(sin);
+    if (getsockname(s, (struct sockaddr *)&sin, &slen) == 0 && out_bound) {
+        *out_bound = from_in_addr(&sin);
+    }
+    *out_listener = (uint64_t)(uintptr_t)s;
+    return SLIME_IO_OK;
+}
+
+static slime_io_err_t os_net_tcp_accept(void *ctx, uint64_t listener, uint64_t *out_stream, slime_sockaddr_t *out_peer) {
+    (void)ctx;
+    struct sockaddr_in sin;
+    slime_socklen_t slen = (slime_socklen_t)sizeof(sin);
+    slime_sock_t s = accept((slime_sock_t)(uintptr_t)listener, (struct sockaddr *)&sin, &slen);
+    if (s == SLIME_INVALID_SOCK) return os_sock_map_err(os_sock_raw_err());
+    if (os_sock_set_nonblock(s) != 0) {
+        int e = os_sock_raw_err();
+        os_sock_close(s);
+        return os_sock_map_err(e);
+    }
+    *out_stream = (uint64_t)(uintptr_t)s;
+    if (out_peer) *out_peer = from_in_addr(&sin);
+    return SLIME_IO_OK;
+}
+
+static slime_io_err_t os_net_tcp_connect(void *ctx, slime_sockaddr_t addr, uint64_t *out_stream) {
+    (void)ctx;
+    os_sock_ensure();
+    slime_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == SLIME_INVALID_SOCK) return os_sock_map_err(os_sock_raw_err());
+    if (os_sock_set_nonblock(s) != 0) {
+        int e = os_sock_raw_err();
+        os_sock_close(s);
+        return os_sock_map_err(e);
+    }
+    struct sockaddr_in sin;
+    to_in_addr(addr, &sin);
+    if (connect(s, (struct sockaddr *)&sin, (slime_socklen_t)sizeof(sin)) != 0) {
+        int e = os_sock_raw_err();
+        if (!os_sock_in_progress(e)) {
+            os_sock_close(s);
+            return os_sock_map_err(e);
+        }
+    }
+    *out_stream = (uint64_t)(uintptr_t)s;
+    return SLIME_IO_OK;
+}
+
+static slime_io_err_t os_net_tcp_read(void *ctx, uint64_t stream, uint8_t *buf, size_t cap, size_t *out_read) {
+    (void)ctx;
+#if defined(_WIN32)
+    int chunk = cap > (size_t)INT_MAX ? INT_MAX : (int)cap;
+    int n = recv((slime_sock_t)(uintptr_t)stream, (char *)buf, chunk, 0);
+    if (n == SOCKET_ERROR) return os_sock_map_err(os_sock_raw_err());
+#else
+    ssize_t n = recv((slime_sock_t)(uintptr_t)stream, buf, cap, 0);
+    if (n < 0) return os_sock_map_err(os_sock_raw_err());
+#endif
+    *out_read = (size_t)n;
+    return SLIME_IO_OK;
+}
+
+static slime_io_err_t os_net_tcp_write(void *ctx, uint64_t stream, const uint8_t *buf, size_t len, size_t *out_written) {
+    (void)ctx;
+#if defined(_WIN32)
+    int chunk = len > (size_t)INT_MAX ? INT_MAX : (int)len;
+    int n = send((slime_sock_t)(uintptr_t)stream, (const char *)buf, chunk, 0);
+    if (n == SOCKET_ERROR) return os_sock_map_err(os_sock_raw_err());
+#else
+    ssize_t n = send((slime_sock_t)(uintptr_t)stream, buf, len, 0);
+    if (n < 0) return os_sock_map_err(os_sock_raw_err());
+#endif
+    *out_written = (size_t)n;
+    return SLIME_IO_OK;
+}
+
+static slime_io_err_t os_net_dns_resolve(void *ctx, const char *host, uint8_t out_ip[4]) {
+    (void)ctx;
+    os_sock_ensure();
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return SLIME_IO_ERR_NOT_FOUND;
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)res->ai_addr;
+    memcpy(out_ip, &sin->sin_addr.s_addr, 4);
+    freeaddrinfo(res);
+    return SLIME_IO_OK;
+}
+
+static uint64_t os_clock_now_ns(void *ctx) {
+    os_ctx_t *o = (os_ctx_t *)ctx;
+    uint64_t now = os_monotonic_raw_ns();
+    return (now >= o->origin_ns) ? (now - o->origin_ns) : 0;
+}
+
+static uint64_t os_clock_timer_add(void *ctx, uint64_t deadline_ns) {
+    os_ctx_t *o = (os_ctx_t *)ctx;
+    if (o->timer_count >= 64) return 0;
+    uint64_t id = o->next_timer_id++;
+    o->timers[o->timer_count].id = id;
+    o->timers[o->timer_count].deadline_ns = deadline_ns;
+    o->timer_count++;
+#if defined(SLIME_USE_KQUEUE)
+    uint64_t now = os_clock_now_ns(ctx);
+    uint64_t d = (deadline_ns > now) ? (deadline_ns - now) : 0;
+    intptr_t ms = (d == 0) ? 1 : (d > (uint64_t)INT_MAX * 1000000ULL ? (intptr_t)INT_MAX : (intptr_t)((d + 999999ULL) / 1000000ULL));
+    struct kevent kev;
+    EV_SET(&kev, (uintptr_t)id, EVFILT_TIMER, EV_ADD | EV_ONESHOT, 0, ms, (void *)(uintptr_t)id);
+    (void)kevent(o->reactor_fd, &kev, 1, NULL, 0, NULL);
+#endif
+    return id;
+}
+
+static size_t os_clock_timer_poll(void *ctx, uint64_t *out_ids, size_t max_ids) {
+    os_ctx_t *o = (os_ctx_t *)ctx;
+    uint64_t now = os_clock_now_ns(ctx);
+    size_t out = 0, keep = 0;
+    for (size_t i = 0; i < o->timer_count; i++) {
+        if (o->timers[i].deadline_ns <= now && out < max_ids) {
+            out_ids[out++] = o->timers[i].id;
+        } else {
+            o->timers[keep++] = o->timers[i];
+        }
+    }
+    o->timer_count = keep;
+    return out;
+}
+
+static uint64_t os_rand_next_u64(void *ctx) {
+    os_ctx_t *o = (os_ctx_t *)ctx;
+#if !defined(_WIN32)
+    uint64_t val = 0;
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        ssize_t got = read(fd, &val, sizeof(val));
+        close(fd);
+        if (got == (ssize_t)sizeof(val)) return val;
+    }
+#endif
+    return slime_rng_next_u64(&o->fallback_rng);
+}
+
+/* --- Platform-specific filesystem, reactor, clock, and teardown --- */
+
+#if !defined(_WIN32)
+
 static slime_io_err_t os_fs_rename(void *ctx, const char *from, const char *to) {
     (void)ctx;
     return (rename(from, to) == 0) ? SLIME_IO_OK : map_errno(errno);
@@ -117,27 +450,6 @@ static slime_io_err_t os_fs_remove(void *ctx, const char *path) {
     if (stat(path, &st) != 0) return map_errno(errno);
     int rc = S_ISDIR(st.st_mode) ? rmdir(path) : unlink(path);
     return (rc == 0) ? SLIME_IO_OK : map_errno(errno);
-}
-
-static slime_io_err_t os_fs_mkdir_all(void *ctx, const char *path) {
-    (void)ctx;
-    char *copy = dup_str(path);
-    if (!copy) return SLIME_IO_ERR_OTHER;
-    size_t n = strlen(copy);
-    for (size_t i = 1; i <= n; i++) {
-        if (copy[i] == '/' || copy[i] == '\0') {
-            char saved = copy[i];
-            copy[i] = '\0';
-            if (copy[0] != '\0' && mkdir(copy, 0755) != 0 && errno != EEXIST) {
-                int e = errno;
-                free(copy);
-                return map_errno(e);
-            }
-            copy[i] = saved;
-        }
-    }
-    free(copy);
-    return SLIME_IO_OK;
 }
 
 static slime_io_err_t os_fs_read_dir(void *ctx, const char *path, char ***out_names, size_t *out_count) {
@@ -167,131 +479,9 @@ static slime_io_err_t os_fs_read_dir(void *ctx, const char *path, char ***out_na
     return SLIME_IO_OK;
 }
 
-static slime_io_err_t os_fs_stat(void *ctx, const char *path, slime_fs_meta_t *out_meta) {
-    (void)ctx;
-    struct stat st;
-    if (stat(path, &st) != 0) return map_errno(errno);
-    out_meta->path_hash = slime_fnv1a64(path, strlen(path));
-    uint64_t dev = (uint64_t)st.st_dev;
-    out_meta->dev_inode = ((dev << 32) | (dev >> 32)) ^ (uint64_t)st.st_ino;
-    out_meta->size = (uint64_t)st.st_size;
-#if defined(__APPLE__)
-    out_meta->mtime_ns = (uint64_t)st.st_mtimespec.tv_sec * 1000000000ULL + (uint64_t)st.st_mtimespec.tv_nsec;
-#else
-    out_meta->mtime_ns = (uint64_t)st.st_mtim.tv_sec * 1000000000ULL + (uint64_t)st.st_mtim.tv_nsec;
-#endif
-    return SLIME_IO_OK;
-}
-
-static int set_nonblock(int fd) {
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0) return -1;
-    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-}
-
-static void to_in_addr(slime_sockaddr_t a, struct sockaddr_in *sin) {
-    memset(sin, 0, sizeof(*sin));
-    sin->sin_family = AF_INET;
-    sin->sin_port = htons(a.port);
-    memcpy(&sin->sin_addr.s_addr, a.ip, 4);
-}
-
-static slime_sockaddr_t from_in_addr(const struct sockaddr_in *sin) {
-    slime_sockaddr_t a;
-    memcpy(a.ip, &sin->sin_addr.s_addr, 4);
-    a.port = ntohs(sin->sin_port);
-    return a;
-}
-
-static slime_io_err_t os_net_tcp_listen(void *ctx, slime_sockaddr_t addr, uint64_t *out_listener, slime_sockaddr_t *out_bound) {
-    (void)ctx;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return map_errno(errno);
-    int yes = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    struct sockaddr_in sin;
-    to_in_addr(addr, &sin);
-    if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0 || listen(fd, 256) != 0 || set_nonblock(fd) != 0) {
-        int e = errno;
-        close(fd);
-        return map_errno(e);
-    }
-    socklen_t slen = sizeof(sin);
-    if (getsockname(fd, (struct sockaddr *)&sin, &slen) == 0 && out_bound) {
-        *out_bound = from_in_addr(&sin);
-    }
-    *out_listener = (uint64_t)fd;
-    return SLIME_IO_OK;
-}
-
-static slime_io_err_t os_net_tcp_accept(void *ctx, uint64_t listener, uint64_t *out_stream, slime_sockaddr_t *out_peer) {
-    (void)ctx;
-    struct sockaddr_in sin;
-    socklen_t slen = sizeof(sin);
-    int fd = accept((int)listener, (struct sockaddr *)&sin, &slen);
-    if (fd < 0) return map_errno(errno);
-    if (set_nonblock(fd) != 0) {
-        int e = errno;
-        close(fd);
-        return map_errno(e);
-    }
-    *out_stream = (uint64_t)fd;
-    if (out_peer) *out_peer = from_in_addr(&sin);
-    return SLIME_IO_OK;
-}
-
-static slime_io_err_t os_net_tcp_connect(void *ctx, slime_sockaddr_t addr, uint64_t *out_stream) {
-    (void)ctx;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return map_errno(errno);
-    struct sockaddr_in sin;
-    to_in_addr(addr, &sin);
-    if (connect(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0 && errno != EINPROGRESS) {
-        int e = errno;
-        close(fd);
-        return map_errno(e);
-    }
-    if (set_nonblock(fd) != 0) {
-        int e = errno;
-        close(fd);
-        return map_errno(e);
-    }
-    *out_stream = (uint64_t)fd;
-    return SLIME_IO_OK;
-}
-
-static slime_io_err_t os_net_tcp_read(void *ctx, uint64_t stream, uint8_t *buf, size_t cap, size_t *out_read) {
-    (void)ctx;
-    ssize_t n = recv((int)stream, buf, cap, 0);
-    if (n < 0) return map_errno(errno);
-    *out_read = (size_t)n;
-    return SLIME_IO_OK;
-}
-
-static slime_io_err_t os_net_tcp_write(void *ctx, uint64_t stream, const uint8_t *buf, size_t len, size_t *out_written) {
-    (void)ctx;
-    ssize_t n = send((int)stream, buf, len, 0);
-    if (n < 0) return map_errno(errno);
-    *out_written = (size_t)n;
-    return SLIME_IO_OK;
-}
-
 static void os_net_close_fd(void *ctx, uint64_t fd) {
     (void)ctx;
     close((int)fd);
-}
-
-static slime_io_err_t os_net_dns_resolve(void *ctx, const char *host, uint8_t out_ip[4]) {
-    (void)ctx;
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return SLIME_IO_ERR_NOT_FOUND;
-    const struct sockaddr_in *sin = (const struct sockaddr_in *)res->ai_addr;
-    memcpy(out_ip, &sin->sin_addr.s_addr, 4);
-    freeaddrinfo(res);
-    return SLIME_IO_OK;
 }
 
 static slime_io_err_t os_reactor_watch_fd(void *ctx, uint64_t handle, uint32_t events, uint64_t user_tag) {
@@ -322,11 +512,6 @@ static slime_io_err_t os_reactor_watch_fd(void *ctx, uint64_t handle, uint32_t e
     return SLIME_IO_ERR_NOT_SUPPORTED;
 #endif
 }
-
-#if defined(SLIME_USE_EPOLL)
-static uint64_t os_clock_now_ns(void *ctx);
-static size_t os_clock_timer_poll(void *ctx, uint64_t *out_ids, size_t max_ids);
-#endif
 
 static slime_io_err_t os_reactor_poll(void *ctx, uint64_t timeout_ms, slime_reactor_event_t *out_events, size_t max_events, size_t *out_count) {
     os_ctx_t *o = (os_ctx_t *)ctx;
@@ -389,62 +574,11 @@ static slime_io_err_t os_reactor_poll(void *ctx, uint64_t timeout_ms, slime_reac
 #endif
 }
 
-static uint64_t os_clock_now_ns(void *ctx) {
-    os_ctx_t *o = (os_ctx_t *)ctx;
-    uint64_t now = os_monotonic_raw_ns();
-    return (now >= o->origin_ns) ? (now - o->origin_ns) : 0;
-}
-
 static uint64_t os_clock_unix_ms(void *ctx) {
     (void)ctx;
     struct timeval tv;
     if (gettimeofday(&tv, NULL) != 0) return 0;
     return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000);
-}
-
-static uint64_t os_clock_timer_add(void *ctx, uint64_t deadline_ns) {
-    os_ctx_t *o = (os_ctx_t *)ctx;
-    if (o->timer_count >= 64) return 0;
-    uint64_t id = o->next_timer_id++;
-    o->timers[o->timer_count].id = id;
-    o->timers[o->timer_count].deadline_ns = deadline_ns;
-    o->timer_count++;
-#if defined(SLIME_USE_KQUEUE)
-    uint64_t now = os_clock_now_ns(ctx);
-    uint64_t d = (deadline_ns > now) ? (deadline_ns - now) : 0;
-    intptr_t ms = (d == 0) ? 1 : (d > (uint64_t)INT_MAX * 1000000ULL ? (intptr_t)INT_MAX : (intptr_t)((d + 999999ULL) / 1000000ULL));
-    struct kevent kev;
-    EV_SET(&kev, (uintptr_t)id, EVFILT_TIMER, EV_ADD | EV_ONESHOT, 0, ms, (void *)(uintptr_t)id);
-    (void)kevent(o->reactor_fd, &kev, 1, NULL, 0, NULL);
-#endif
-    return id;
-}
-
-static size_t os_clock_timer_poll(void *ctx, uint64_t *out_ids, size_t max_ids) {
-    os_ctx_t *o = (os_ctx_t *)ctx;
-    uint64_t now = os_clock_now_ns(ctx);
-    size_t out = 0, keep = 0;
-    for (size_t i = 0; i < o->timer_count; i++) {
-        if (o->timers[i].deadline_ns <= now && out < max_ids) {
-            out_ids[out++] = o->timers[i].id;
-        } else {
-            o->timers[keep++] = o->timers[i];
-        }
-    }
-    o->timer_count = keep;
-    return out;
-}
-
-static uint64_t os_rand_next_u64(void *ctx) {
-    os_ctx_t *o = (os_ctx_t *)ctx;
-    uint64_t val = 0;
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        ssize_t got = read(fd, &val, sizeof(val));
-        close(fd);
-        if (got == (ssize_t)sizeof(val)) return val;
-    }
-    return slime_rng_next_u64(&o->fallback_rng);
 }
 
 static void os_destroy(void *ctx) {
@@ -453,59 +587,17 @@ static void os_destroy(void *ctx) {
     free(o);
 }
 
-static const slime_io_vtable_t OS_VT = {
-    os_console_write,
-    os_fs_read,
-    os_fs_write,
-    os_fs_append,
-    os_fs_rename,
-    os_fs_sync,
-    os_fs_remove,
-    os_fs_mkdir_all,
-    os_fs_read_dir,
-    os_fs_stat,
-    os_net_tcp_listen,
-    os_net_tcp_accept,
-    os_net_tcp_connect,
-    os_net_tcp_read,
-    os_net_tcp_write,
-    os_net_close_fd,
-    os_net_close_fd,
-    os_net_dns_resolve,
-    os_reactor_watch_fd,
-    os_reactor_poll,
-    os_clock_now_ns,
-    os_clock_unix_ms,
-    os_clock_timer_add,
-    os_clock_timer_poll,
-    os_rand_next_u64,
-    os_destroy
-};
-
-slime_io_err_t slime_io_os_init(slime_io_t *io) {
-    os_ctx_t *o = (os_ctx_t *)calloc(1, sizeof(os_ctx_t));
-    if (!o) return SLIME_IO_ERR_OTHER;
+static slime_io_err_t os_platform_init(os_ctx_t *o) {
     o->reactor_fd = -1;
     o->reactor_name = "none";
-    o->origin_ns = os_monotonic_raw_ns();
-    o->next_timer_id = 1;
-    slime_rng_seed(&o->fallback_rng, o->origin_ns ^ 0x517cc1b727220a95ULL);
 #if defined(SLIME_USE_KQUEUE)
     o->reactor_fd = kqueue();
-    if (o->reactor_fd < 0) {
-        int e = errno;
-        free(o);
-        return map_errno(e);
-    }
+    if (o->reactor_fd < 0) return map_errno(errno);
     o->reactor_name = "kqueue";
 #elif defined(SLIME_USE_EPOLL)
     /* Probe io_uring availability; fall back seamlessly to epoll on restricted kernels. */
     o->reactor_fd = epoll_create1(EPOLL_CLOEXEC);
-    if (o->reactor_fd < 0) {
-        int e = errno;
-        free(o);
-        return map_errno(e);
-    }
+    if (o->reactor_fd < 0) return map_errno(errno);
 #ifdef __NR_io_uring_setup
     {
         unsigned params[30];
@@ -522,166 +614,10 @@ slime_io_err_t slime_io_os_init(slime_io_t *io) {
     o->reactor_name = "epoll";
 #endif
 #endif
-    io->vt = &OS_VT;
-    io->ctx = o;
-    io->sink = NULL;
-    io->sink_ctx = NULL;
     return SLIME_IO_OK;
 }
 
-const char *slime_io_os_reactor_name(const slime_io_t *io) {
-    if (!io || !io->ctx) return "none";
-    const os_ctx_t *o = (const os_ctx_t *)io->ctx;
-    return o->reactor_name;
-}
-
-#else /* _WIN32: IOCP / Winsock2 real OS provider */
-
-#ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0600
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
-#include <direct.h>
-#include <io.h>
-#include <sys/stat.h>
-#pragma comment(lib, "ws2_32.lib")
-
-typedef struct {
-    uint64_t id;
-    uint64_t deadline_ns;
-} os_timer_t;
-
-typedef struct os_iocp_watch_t {
-    OVERLAPPED ov;
-    SOCKET sock;
-    uint64_t user_tag;
-    uint32_t events;
-    int iocp_bound;
-    int pending_iocp;
-    int cancelled;
-    struct os_iocp_watch_t *next;
-} os_iocp_watch_t;
-
-typedef struct {
-    HANDLE iocp;
-    const char *reactor_name;
-    uint64_t origin_ns;
-    os_timer_t timers[64];
-    size_t timer_count;
-    uint64_t next_timer_id;
-    os_iocp_watch_t *watches;
-    slime_rng_t fallback_rng;
-} os_ctx_t;
-
-static INIT_ONCE g_os_wsa_once = INIT_ONCE_STATIC_INIT;
-static BOOL CALLBACK os_wsa_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
-    (void)once; (void)param; (void)ctx;
-    WSADATA data;
-    (void)WSAStartup(MAKEWORD(2, 2), &data);
-    return TRUE;
-}
-static void os_wsa_ensure(void) {
-    InitOnceExecuteOnce(&g_os_wsa_once, os_wsa_init_cb, NULL, NULL);
-}
-
-static uint64_t os_monotonic_raw_ns(void) {
-    static LARGE_INTEGER freq = {0};
-    LARGE_INTEGER counter;
-    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&counter);
-    if (freq.QuadPart <= 0) return 0;
-    uint64_t q = (uint64_t)counter.QuadPart;
-    uint64_t f = (uint64_t)freq.QuadPart;
-    return (q / f) * 1000000000ULL + ((q % f) * 1000000000ULL) / f;
-}
-
-static slime_io_err_t map_win_err(DWORD e) {
-    switch (e) {
-        case ERROR_FILE_NOT_FOUND:
-        case ERROR_PATH_NOT_FOUND: return SLIME_IO_ERR_NOT_FOUND;
-        case ERROR_ALREADY_EXISTS:
-        case ERROR_FILE_EXISTS: return SLIME_IO_ERR_ALREADY_EXISTS;
-        case ERROR_ACCESS_DENIED:
-        case WSAEACCES: return SLIME_IO_ERR_PERMISSION_DENIED;
-        case WSAEWOULDBLOCK: return SLIME_IO_ERR_WOULD_BLOCK;
-        case WSAECONNREFUSED: return SLIME_IO_ERR_CONN_REFUSED;
-        case WSAECONNRESET:
-        case WSAESHUTDOWN: return SLIME_IO_ERR_CONN_RESET;
-        case ERROR_DISK_FULL: return SLIME_IO_ERR_NO_SPACE;
-        case ERROR_INVALID_PARAMETER:
-        case WSAEINVAL: return SLIME_IO_ERR_INVALID_INPUT;
-        case WAIT_TIMEOUT:
-        case WSAETIMEDOUT: return SLIME_IO_ERR_TIMED_OUT;
-        default: return SLIME_IO_ERR_IO;
-    }
-}
-
-static slime_io_err_t map_errno_win(int e) {
-    switch (e) {
-        case ENOENT: return SLIME_IO_ERR_NOT_FOUND;
-        case EEXIST: return SLIME_IO_ERR_ALREADY_EXISTS;
-        case EACCES:
-        case EPERM: return SLIME_IO_ERR_PERMISSION_DENIED;
-        case EAGAIN: return SLIME_IO_ERR_WOULD_BLOCK;
-        case ENOSPC: return SLIME_IO_ERR_NO_SPACE;
-        case EINVAL: return SLIME_IO_ERR_INVALID_INPUT;
-        default: return SLIME_IO_ERR_IO;
-    }
-}
-
-static slime_io_err_t os_console_write(void *ctx, int is_stderr, const uint8_t *data, size_t len) {
-    (void)ctx;
-    FILE *f = is_stderr ? stderr : stdout;
-    if (len > 0 && fwrite(data, 1, len, f) != len) return SLIME_IO_ERR_IO;
-    fflush(f);
-    return SLIME_IO_OK;
-}
-
-static slime_io_err_t os_fs_read(void *ctx, const char *path, uint8_t **out_buf, size_t *out_len) {
-    (void)ctx;
-    FILE *f = fopen(path, "rb");
-    if (!f) return map_errno_win(errno);
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return SLIME_IO_ERR_IO; }
-    long sz = ftell(f);
-    if (sz < 0) { fclose(f); return SLIME_IO_ERR_IO; }
-    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return SLIME_IO_ERR_IO; }
-    uint8_t *buf = (uint8_t *)malloc((size_t)sz + 1u);
-    if (!buf) { fclose(f); return SLIME_IO_ERR_OTHER; }
-    size_t got = (sz > 0) ? fread(buf, 1, (size_t)sz, f) : 0;
-    fclose(f);
-    if (got != (size_t)sz) { free(buf); return SLIME_IO_ERR_IO; }
-    buf[got] = 0;
-    *out_buf = buf;
-    *out_len = got;
-    return SLIME_IO_OK;
-}
-
-static slime_io_err_t os_fs_write_mode(const char *path, const uint8_t *data, size_t len, const char *mode) {
-    FILE *f = fopen(path, mode);
-    if (!f) return map_errno_win(errno);
-    if (len > 0 && fwrite(data, 1, len, f) != len) {
-        int e = errno;
-        fclose(f);
-        return map_errno_win(e);
-    }
-    if (fclose(f) != 0) return map_errno_win(errno);
-    return SLIME_IO_OK;
-}
-
-static slime_io_err_t os_fs_write(void *ctx, const char *path, const uint8_t *data, size_t len) {
-    (void)ctx;
-    return os_fs_write_mode(path, data, len, "wb");
-}
-
-static slime_io_err_t os_fs_append(void *ctx, const char *path, const uint8_t *data, size_t len) {
-    (void)ctx;
-    return os_fs_write_mode(path, data, len, "ab");
-}
+#else /* _WIN32: IOCP / Winsock2 platform-specific callbacks */
 
 static slime_io_err_t os_fs_rename(void *ctx, const char *from, const char *to) {
     (void)ctx;
@@ -714,29 +650,6 @@ static slime_io_err_t os_fs_remove(void *ctx, const char *path) {
     if (attr == INVALID_FILE_ATTRIBUTES) return map_win_err(GetLastError());
     BOOL ok = (attr & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryA(path) : DeleteFileA(path);
     return ok ? SLIME_IO_OK : map_win_err(GetLastError());
-}
-
-static slime_io_err_t os_fs_mkdir_all(void *ctx, const char *path) {
-    (void)ctx;
-    char *copy = dup_str(path);
-    if (!copy) return SLIME_IO_ERR_OTHER;
-    size_t n = strlen(copy);
-    for (size_t i = 1; i <= n; i++) {
-        if (copy[i] == '/' || copy[i] == '\\' || copy[i] == '\0') {
-            char saved = copy[i];
-            copy[i] = '\0';
-            if (copy[0] != '\0' && !(i == 2 && copy[1] == ':')) {
-                if (_mkdir(copy) != 0 && errno != EEXIST) {
-                    int e = errno;
-                    free(copy);
-                    return map_errno_win(e);
-                }
-            }
-            copy[i] = saved;
-        }
-    }
-    free(copy);
-    return SLIME_IO_OK;
 }
 
 static slime_io_err_t os_fs_read_dir(void *ctx, const char *path, char ***out_names, size_t *out_count) {
@@ -774,118 +687,6 @@ static slime_io_err_t os_fs_read_dir(void *ctx, const char *path, char ***out_na
     return SLIME_IO_OK;
 }
 
-static slime_io_err_t os_fs_stat(void *ctx, const char *path, slime_fs_meta_t *out_meta) {
-    (void)ctx;
-    struct _stat64 st;
-    if (_stat64(path, &st) != 0) return map_errno_win(errno);
-    out_meta->path_hash = slime_fnv1a64(path, strlen(path));
-    uint64_t dev = (uint64_t)st.st_dev;
-    out_meta->dev_inode = ((dev << 32) | (dev >> 32)) ^ (uint64_t)st.st_ino;
-    out_meta->size = (uint64_t)st.st_size;
-    out_meta->mtime_ns = (uint64_t)st.st_mtime * 1000000000ULL;
-    return SLIME_IO_OK;
-}
-
-static int set_sock_nonblock(SOCKET s) {
-    u_long nb = 1;
-    return ioctlsocket(s, FIONBIO, &nb);
-}
-
-static void to_in_addr(slime_sockaddr_t a, struct sockaddr_in *sin) {
-    memset(sin, 0, sizeof(*sin));
-    sin->sin_family = AF_INET;
-    sin->sin_port = htons(a.port);
-    memcpy(&sin->sin_addr.s_addr, a.ip, 4);
-}
-
-static slime_sockaddr_t from_in_addr(const struct sockaddr_in *sin) {
-    slime_sockaddr_t a;
-    memcpy(a.ip, &sin->sin_addr.s_addr, 4);
-    a.port = ntohs(sin->sin_port);
-    return a;
-}
-
-static slime_io_err_t os_net_tcp_listen(void *ctx, slime_sockaddr_t addr, uint64_t *out_listener, slime_sockaddr_t *out_bound) {
-    (void)ctx;
-    os_wsa_ensure();
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET) return map_win_err((DWORD)WSAGetLastError());
-    int yes = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, (int)sizeof(yes));
-    struct sockaddr_in sin;
-    to_in_addr(addr, &sin);
-    if (bind(s, (struct sockaddr *)&sin, (int)sizeof(sin)) != 0 ||
-        listen(s, 256) != 0 ||
-        set_sock_nonblock(s) != 0) {
-        DWORD e = (DWORD)WSAGetLastError();
-        closesocket(s);
-        return map_win_err(e);
-    }
-    int slen = (int)sizeof(sin);
-    if (getsockname(s, (struct sockaddr *)&sin, &slen) == 0 && out_bound) {
-        *out_bound = from_in_addr(&sin);
-    }
-    *out_listener = (uint64_t)(uintptr_t)s;
-    return SLIME_IO_OK;
-}
-
-static slime_io_err_t os_net_tcp_accept(void *ctx, uint64_t listener, uint64_t *out_stream, slime_sockaddr_t *out_peer) {
-    (void)ctx;
-    struct sockaddr_in sin;
-    int slen = (int)sizeof(sin);
-    SOCKET s = accept((SOCKET)(uintptr_t)listener, (struct sockaddr *)&sin, &slen);
-    if (s == INVALID_SOCKET) return map_win_err((DWORD)WSAGetLastError());
-    if (set_sock_nonblock(s) != 0) {
-        DWORD e = (DWORD)WSAGetLastError();
-        closesocket(s);
-        return map_win_err(e);
-    }
-    *out_stream = (uint64_t)(uintptr_t)s;
-    if (out_peer) *out_peer = from_in_addr(&sin);
-    return SLIME_IO_OK;
-}
-
-static slime_io_err_t os_net_tcp_connect(void *ctx, slime_sockaddr_t addr, uint64_t *out_stream) {
-    (void)ctx;
-    os_wsa_ensure();
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET) return map_win_err((DWORD)WSAGetLastError());
-    struct sockaddr_in sin;
-    to_in_addr(addr, &sin);
-    if (set_sock_nonblock(s) != 0) {
-        DWORD e = (DWORD)WSAGetLastError();
-        closesocket(s);
-        return map_win_err(e);
-    }
-    if (connect(s, (struct sockaddr *)&sin, (int)sizeof(sin)) != 0) {
-        int e = WSAGetLastError();
-        if (e != WSAEWOULDBLOCK && e != WSAEINPROGRESS) {
-            closesocket(s);
-            return map_win_err((DWORD)e);
-        }
-    }
-    *out_stream = (uint64_t)(uintptr_t)s;
-    return SLIME_IO_OK;
-}
-
-static slime_io_err_t os_net_tcp_read(void *ctx, uint64_t stream, uint8_t *buf, size_t cap, size_t *out_read) {
-    (void)ctx;
-    int chunk = cap > (size_t)INT_MAX ? INT_MAX : (int)cap;
-    int n = recv((SOCKET)(uintptr_t)stream, (char *)buf, chunk, 0);
-    if (n == SOCKET_ERROR) return map_win_err((DWORD)WSAGetLastError());
-    *out_read = (size_t)n;
-    return SLIME_IO_OK;
-}
-
-static slime_io_err_t os_net_tcp_write(void *ctx, uint64_t stream, const uint8_t *buf, size_t len, size_t *out_written) {
-    (void)ctx;
-    int chunk = len > (size_t)INT_MAX ? INT_MAX : (int)len;
-    int n = send((SOCKET)(uintptr_t)stream, (const char *)buf, chunk, 0);
-    if (n == SOCKET_ERROR) return map_win_err((DWORD)WSAGetLastError());
-    *out_written = (size_t)n;
-    return SLIME_IO_OK;
-}
-
 static void os_net_close_fd(void *ctx, uint64_t fd) {
     os_ctx_t *o = (os_ctx_t *)ctx;
     SOCKET s = (SOCKET)(uintptr_t)fd;
@@ -909,20 +710,6 @@ static void os_net_close_fd(void *ctx, uint64_t fd) {
         }
     }
     closesocket(s);
-}
-
-static slime_io_err_t os_net_dns_resolve(void *ctx, const char *host, uint8_t out_ip[4]) {
-    (void)ctx;
-    os_wsa_ensure();
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return SLIME_IO_ERR_NOT_FOUND;
-    const struct sockaddr_in *sin = (const struct sockaddr_in *)res->ai_addr;
-    memcpy(out_ip, &sin->sin_addr.s_addr, 4);
-    freeaddrinfo(res);
-    return SLIME_IO_OK;
 }
 
 static slime_io_err_t os_reactor_watch_fd(void *ctx, uint64_t handle, uint32_t events, uint64_t user_tag) {
@@ -968,12 +755,6 @@ static slime_io_err_t os_reactor_watch_fd(void *ctx, uint64_t handle, uint32_t e
         w->pending_iocp = 1;
     }
     return SLIME_IO_OK;
-}
-
-static uint64_t os_clock_now_ns(void *ctx) {
-    os_ctx_t *o = (os_ctx_t *)ctx;
-    uint64_t now = os_monotonic_raw_ns();
-    return (now >= o->origin_ns) ? (now - o->origin_ns) : 0;
 }
 
 static uint64_t os_clock_unix_ms(void *ctx) {
@@ -1101,36 +882,6 @@ static slime_io_err_t os_reactor_poll(void *ctx, uint64_t timeout_ms, slime_reac
     }
 }
 
-static uint64_t os_clock_timer_add(void *ctx, uint64_t deadline_ns) {
-    os_ctx_t *o = (os_ctx_t *)ctx;
-    if (o->timer_count >= 64) return 0;
-    uint64_t id = o->next_timer_id++;
-    o->timers[o->timer_count].id = id;
-    o->timers[o->timer_count].deadline_ns = deadline_ns;
-    o->timer_count++;
-    return id;
-}
-
-static size_t os_clock_timer_poll(void *ctx, uint64_t *out_ids, size_t max_ids) {
-    os_ctx_t *o = (os_ctx_t *)ctx;
-    uint64_t now = os_clock_now_ns(ctx);
-    size_t out = 0, keep = 0;
-    for (size_t i = 0; i < o->timer_count; i++) {
-        if (o->timers[i].deadline_ns <= now && out < max_ids) {
-            out_ids[out++] = o->timers[i].id;
-        } else {
-            o->timers[keep++] = o->timers[i];
-        }
-    }
-    o->timer_count = keep;
-    return out;
-}
-
-static uint64_t os_rand_next_u64(void *ctx) {
-    os_ctx_t *o = (os_ctx_t *)ctx;
-    return slime_rng_next_u64(&o->fallback_rng);
-}
-
 static void os_destroy(void *ctx) {
     os_ctx_t *o = (os_ctx_t *)ctx;
     if (!o) return;
@@ -1167,6 +918,16 @@ static void os_destroy(void *ctx) {
     free(o);
 }
 
+static slime_io_err_t os_platform_init(os_ctx_t *o) {
+    os_sock_ensure();
+    o->iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    if (!o->iocp) return map_win_err(GetLastError());
+    o->reactor_name = "iocp";
+    return SLIME_IO_OK;
+}
+
+#endif
+
 static const slime_io_vtable_t OS_VT = {
     os_console_write,
     os_fs_read,
@@ -1197,19 +958,16 @@ static const slime_io_vtable_t OS_VT = {
 };
 
 slime_io_err_t slime_io_os_init(slime_io_t *io) {
-    os_wsa_ensure();
     os_ctx_t *o = (os_ctx_t *)calloc(1, sizeof(os_ctx_t));
     if (!o) return SLIME_IO_ERR_OTHER;
-    o->iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
-    if (!o->iocp) {
-        DWORD e = GetLastError();
-        free(o);
-        return map_win_err(e);
-    }
-    o->reactor_name = "iocp";
     o->origin_ns = os_monotonic_raw_ns();
     o->next_timer_id = 1;
     slime_rng_seed(&o->fallback_rng, o->origin_ns ^ 0x517cc1b727220a95ULL);
+    slime_io_err_t rc = os_platform_init(o);
+    if (rc != SLIME_IO_OK) {
+        free(o);
+        return rc;
+    }
     io->vt = &OS_VT;
     io->ctx = o;
     io->sink = NULL;
@@ -1222,5 +980,3 @@ const char *slime_io_os_reactor_name(const slime_io_t *io) {
     const os_ctx_t *o = (const os_ctx_t *)io->ctx;
     return o->reactor_name;
 }
-
-#endif
