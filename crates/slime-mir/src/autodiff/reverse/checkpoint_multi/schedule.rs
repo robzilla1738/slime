@@ -160,6 +160,7 @@ fn control(op: BinOp, a: ConstValue, b: ConstValue) -> Option<ConstValue> {
         (BinOp::CheckedAdd, U32(a), U32(b)) => a.checked_add(b).map(U32),
         (BinOp::CheckedSub, U32(a), U32(b)) => a.checked_sub(b).map(U32),
         (BinOp::CheckedMul, U32(a), U32(b)) => a.checked_mul(b).map(U32),
+        (BinOp::CheckedDiv, U32(a), U32(b)) => a.checked_div(b).map(U32),
         (BinOp::CheckedRem, U32(a), U32(b)) => a.checked_rem(b).map(U32),
         (BinOp::Lt, U32(a), U32(b)) => Some(Bool(a < b)),
         (BinOp::Le, U32(a), U32(b)) => Some(Bool(a <= b)),
