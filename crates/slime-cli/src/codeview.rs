@@ -1,7 +1,7 @@
 //! Pure-Rust CodeView/PDB variable visibility reader for Windows MSVC COFF
 //! objects (`.o.debug`) and linked MSF v7 `.pdb` files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use slime_debug::{DwarfLocationKind, DwarfVarRecord, VisibilityReport};
 
@@ -46,6 +46,7 @@ const S_INLINESITE_END: u16 = 0x114E;
 const S_PROC_ID_END: u16 = 0x114F;
 
 const LOCAL_FLAG_IS_PARAM: u16 = 0x0001;
+const LOCAL_FLAG_IS_OPTIMIZED_OUT: u16 = 0x0100;
 const NIL_STREAM_SIZE: u32 = u32::MAX;
 const NIL_STREAM_INDEX: u16 = u16::MAX;
 
@@ -235,11 +236,15 @@ impl<'a> MsfFile<'a> {
         })
     }
 
-    fn read_stream(&self, idx: usize) -> Result<Vec<u8>, String> {
+    fn read_stream_capped(&self, idx: usize, budget: &mut usize) -> Result<Vec<u8>, String> {
         let spec = self
             .streams
             .get(idx)
             .ok_or_else(|| format!("PDB stream index out of bounds: {idx}"))?;
+        if spec.size > *budget {
+            return Err("PDB cumulative stream read exceeds budget".to_owned());
+        }
+        *budget -= spec.size;
         let num_blocks = rd_u32(self.data, 40).ok_or("missing PDB num_blocks")?;
         read_msf_stream_bytes(
             self.data,
@@ -300,21 +305,26 @@ fn read_msf_stream_bytes(
 
 fn parse_pdb_records(data: &[u8]) -> Result<Vec<DwarfVarRecord>, String> {
     let msf = MsfFile::parse(data)?;
+    let mut read_budget = data.len().saturating_mul(4);
     let func_ids = if msf.streams.len() > IPI_STREAM_INDEX {
-        let ipi = msf.read_stream(IPI_STREAM_INDEX)?;
+        let ipi = msf.read_stream_capped(IPI_STREAM_INDEX, &mut read_budget)?;
         parse_tpi_or_ipi_func_ids(&ipi)?
     } else {
         BTreeMap::new()
     };
-    let dbi = msf.read_stream(DBI_STREAM_INDEX)?;
+    let dbi = msf.read_stream_capped(DBI_STREAM_INDEX, &mut read_budget)?;
     let modules = parse_dbi_modules(&dbi)?;
+    let mut seen_streams = BTreeSet::new();
     let mut records = Vec::new();
     for (mod_stream, sym_byte_size) in modules {
+        if !seen_streams.insert(mod_stream) {
+            continue;
+        }
         let idx = usize::from(mod_stream);
         if idx >= msf.streams.len() {
             return Err(format!("PDB module symbol stream {idx} out of bounds"));
         }
-        let sym_stream = msf.read_stream(idx)?;
+        let sym_stream = msf.read_stream_capped(idx, &mut read_budget)?;
         let sym_limit = sym_byte_size.min(sym_stream.len());
         if sym_limit < 4 {
             continue;
@@ -536,6 +546,7 @@ struct PendingLocal {
     func_name: String,
     var_name: String,
     is_param: bool,
+    is_optimized_out: bool,
     location_kind: DwarfLocationKind,
 }
 
@@ -543,21 +554,36 @@ struct PendingLocal {
 struct ModuleCvState {
     is_slime_cu: Option<bool>,
     scopes: Vec<FrameScope>,
+    active_frame_indices: Vec<usize>,
     pending_local: Option<PendingLocal>,
 }
 
 impl ModuleCvState {
-    fn active_frame(&self) -> Option<(&str, bool)> {
-        for scope in self.scopes.iter().rev() {
-            match scope {
-                FrameScope::Proc { name, skip_runtime }
-                | FrameScope::Inline { name, skip_runtime } => {
-                    return Some((name.as_str(), *skip_runtime));
-                }
-                FrameScope::Block => {}
-            }
+    fn push_scope(&mut self, scope: FrameScope) {
+        let idx = self.scopes.len();
+        if !matches!(scope, FrameScope::Block) {
+            self.active_frame_indices.push(idx);
         }
-        None
+        self.scopes.push(scope);
+    }
+
+    fn pop_scope(&mut self) {
+        let popped_idx = self.scopes.len().checked_sub(1);
+        let _ = self.scopes.pop();
+        if popped_idx.is_some() && self.active_frame_indices.last().copied() == popped_idx {
+            let _ = self.active_frame_indices.pop();
+        }
+    }
+
+    fn active_frame(&self) -> Option<(&str, bool)> {
+        let idx = *self.active_frame_indices.last()?;
+        match self.scopes.get(idx)? {
+            FrameScope::Proc { name, skip_runtime }
+            | FrameScope::Inline { name, skip_runtime } => {
+                Some((name.as_str(), *skip_runtime))
+            }
+            FrameScope::Block => None,
+        }
     }
 
     fn flush_pending(&mut self, records: &mut Vec<DwarfVarRecord>) {
@@ -578,7 +604,7 @@ impl ModuleCvState {
 
     fn attach_location(&mut self, kind: DwarfLocationKind) {
         if let Some(local) = self.pending_local.as_mut() {
-            if local.location_kind == DwarfLocationKind::Missing {
+            if !local.is_optimized_out && local.location_kind == DwarfLocationKind::Missing {
                 local.location_kind = kind;
             }
         }
@@ -587,6 +613,10 @@ impl ModuleCvState {
     fn finish(&mut self, records: &mut Vec<DwarfVarRecord>) {
         self.flush_pending(records);
     }
+}
+
+fn has_nonempty_range(payload: &[u8], range_off: usize) -> bool {
+    rd_u16(payload, range_off).is_some_and(|n| n > 0)
 }
 
 fn parse_cv_symbol_records(
@@ -619,41 +649,40 @@ fn parse_cv_symbol_records(
         match kind {
             S_COMPILE3 => {
                 state.flush_pending(records);
-                if let Some((version, _)) = read_cstr(payload, 22) {
-                    state.is_slime_cu = Some(version.starts_with("Slime"));
-                }
+                state.is_slime_cu =
+                    Some(read_cstr(payload, 22).is_some_and(|(version, _)| version.starts_with("Slime")));
             }
             S_GPROC32 | S_LPROC32 | S_GPROC32_ID | S_LPROC32_ID => {
                 state.flush_pending(records);
                 if let Some((name, _)) = read_cstr(payload, 35) {
                     let skip_runtime = is_runtime_helper_name(name);
-                    state.scopes.push(FrameScope::Proc {
+                    state.push_scope(FrameScope::Proc {
                         name: name.to_owned(),
                         skip_runtime,
                     });
                 } else {
-                    state.scopes.push(FrameScope::Block);
+                    state.push_scope(FrameScope::Block);
                 }
             }
             S_INLINESITE => {
                 state.flush_pending(records);
                 let inlinee = rd_u32(payload, 8);
                 if let Some(name) = inlinee.and_then(|id| func_ids.get(&id)) {
-                    state.scopes.push(FrameScope::Inline {
+                    state.push_scope(FrameScope::Inline {
                         name: name.clone(),
                         skip_runtime: is_runtime_helper_name(name),
                     });
                 } else {
-                    state.scopes.push(FrameScope::Block);
+                    state.push_scope(FrameScope::Block);
                 }
             }
             S_BLOCK32 | S_THUNK32 | S_WITH32 | S_SEPCODE => {
                 state.flush_pending(records);
-                state.scopes.push(FrameScope::Block);
+                state.push_scope(FrameScope::Block);
             }
             S_END | S_PROC_ID_END | S_INLINESITE_END => {
                 state.flush_pending(records);
-                let _ = state.scopes.pop();
+                state.pop_scope();
             }
             S_LOCAL => {
                 state.flush_pending(records);
@@ -676,29 +705,55 @@ fn parse_cv_symbol_records(
                     func_name: func_name.to_owned(),
                     var_name: var_name.to_owned(),
                     is_param: (flags & LOCAL_FLAG_IS_PARAM) != 0,
+                    is_optimized_out: (flags & LOCAL_FLAG_IS_OPTIMIZED_OUT) != 0,
                     location_kind: DwarfLocationKind::Missing,
                 });
             }
-            S_DEFRANGE_REGISTER | S_DEFRANGE_SUBFIELD_REGISTER => {
-                if let Some(reg) = rd_u16(payload, 0) {
-                    state.attach_location(DwarfLocationKind::Register(cv_reg_name(reg)));
+            S_DEFRANGE_REGISTER => {
+                if has_nonempty_range(payload, 10) {
+                    if let Some(reg) = rd_u16(payload, 0) {
+                        state.attach_location(DwarfLocationKind::Register(cv_reg_name(reg)));
+                    }
                 }
             }
-            S_DEFRANGE_FRAMEPOINTER_REL | S_DEFRANGE_FRAMEPOINTER_REL_FULL_SCOPE => {
+            S_DEFRANGE_SUBFIELD_REGISTER => {
+                if has_nonempty_range(payload, 14) {
+                    if let Some(reg) = rd_u16(payload, 0) {
+                        state.attach_location(DwarfLocationKind::Register(cv_reg_name(reg)));
+                    }
+                }
+            }
+            S_DEFRANGE_FRAMEPOINTER_REL => {
+                if has_nonempty_range(payload, 10) {
+                    if let Some(offset) = rd_i32(payload, 0) {
+                        state.attach_location(DwarfLocationKind::StackSlot(format!("fp{offset:+}")));
+                    }
+                }
+            }
+            S_DEFRANGE_FRAMEPOINTER_REL_FULL_SCOPE => {
                 if let Some(offset) = rd_i32(payload, 0) {
                     state.attach_location(DwarfLocationKind::StackSlot(format!("fp{offset:+}")));
                 }
             }
             S_DEFRANGE_REGISTER_REL => {
-                if let (Some(base_reg), Some(offset)) = (rd_u16(payload, 0), rd_i32(payload, 4)) {
-                    state.attach_location(DwarfLocationKind::StackSlot(format!(
-                        "{}{offset:+}",
-                        cv_reg_name(base_reg)
-                    )));
+                if has_nonempty_range(payload, 14) {
+                    if let (Some(base_reg), Some(offset)) = (rd_u16(payload, 0), rd_i32(payload, 4)) {
+                        state.attach_location(DwarfLocationKind::StackSlot(format!(
+                            "{}{offset:+}",
+                            cv_reg_name(base_reg)
+                        )));
+                    }
                 }
             }
-            S_DEFRANGE | S_DEFRANGE_SUBFIELD => {
-                state.attach_location(DwarfLocationKind::LiveExpr("codeview".to_owned()));
+            S_DEFRANGE => {
+                if has_nonempty_range(payload, 10) {
+                    state.attach_location(DwarfLocationKind::LiveExpr("codeview".to_owned()));
+                }
+            }
+            S_DEFRANGE_SUBFIELD => {
+                if has_nonempty_range(payload, 14) {
+                    state.attach_location(DwarfLocationKind::LiveExpr("codeview".to_owned()));
+                }
             }
             S_CONSTANT => {
                 state.flush_pending(records);
@@ -975,23 +1030,41 @@ mod tests {
         func_id.extend_from_slice(b"calc\0");
         push_rec(&mut types, LF_FUNC_ID, &func_id);
 
+        fn defrange_reg(reg: u16, range_len: u16) -> Vec<u8> {
+            let mut p = vec![0u8; 12];
+            p[0..2].copy_from_slice(&reg.to_le_bytes());
+            p[10..12].copy_from_slice(&range_len.to_le_bytes());
+            p
+        }
+
+        fn defrange_fp_rel(offset: i32, range_len: u16) -> Vec<u8> {
+            let mut p = vec![0u8; 12];
+            p[0..4].copy_from_slice(&offset.to_le_bytes());
+            p[10..12].copy_from_slice(&range_len.to_le_bytes());
+            p
+        }
+
+        fn defrange_reg_rel(base_reg: u16, offset: i32, range_len: u16) -> Vec<u8> {
+            let mut p = vec![0u8; 16];
+            p[0..2].copy_from_slice(&base_reg.to_le_bytes());
+            p[4..8].copy_from_slice(&offset.to_le_bytes());
+            p[14..16].copy_from_slice(&range_len.to_le_bytes());
+            p
+        }
+
         let mut syms = Vec::new();
         push_rec(&mut syms, S_COMPILE3, &make_compile3("Slime"));
         push_rec(&mut syms, S_GPROC32_ID, &make_proc("eval_prog"));
         push_rec(&mut syms, S_LOCAL, &make_local("seed", LOCAL_FLAG_IS_PARAM));
-        push_rec(&mut syms, S_DEFRANGE_REGISTER, &0x14Au16.to_le_bytes()); // rcx
+        push_rec(&mut syms, S_DEFRANGE_REGISTER, &defrange_reg(0x14A, 4)); // rcx
         push_rec(&mut syms, S_LOCAL, &make_local("spilled", 0));
-        push_rec(&mut syms, S_DEFRANGE_FRAMEPOINTER_REL, &(-16i32).to_le_bytes());
+        push_rec(&mut syms, S_DEFRANGE_FRAMEPOINTER_REL, &defrange_fp_rel(-16, 4));
         push_rec(&mut syms, S_LOCAL, &make_local("lost", 0));
         let mut inline_p = vec![0u8; 8];
         inline_p.extend_from_slice(&0x1000u32.to_le_bytes());
         push_rec(&mut syms, S_INLINESITE, &inline_p);
         push_rec(&mut syms, S_LOCAL, &make_local("n", LOCAL_FLAG_IS_PARAM));
-        let mut rr = Vec::new();
-        rr.extend_from_slice(&0x14Fu16.to_le_bytes()); // rsp
-        rr.extend_from_slice(&0u16.to_le_bytes());
-        rr.extend_from_slice(&32i32.to_le_bytes());
-        push_rec(&mut syms, S_DEFRANGE_REGISTER_REL, &rr);
+        push_rec(&mut syms, S_DEFRANGE_REGISTER_REL, &defrange_reg_rel(0x14F, 32, 4)); // rsp+32
         let mut c = Vec::new();
         c.extend_from_slice(&0x13u32.to_le_bytes());
         c.extend_from_slice(&42u16.to_le_bytes());
@@ -1001,7 +1074,7 @@ mod tests {
         push_rec(&mut syms, S_PROC_ID_END, &[]);
         push_rec(&mut syms, S_GPROC32_ID, &make_proc("__slime_trap"));
         push_rec(&mut syms, S_LOCAL, &make_local("code", LOCAL_FLAG_IS_PARAM));
-        push_rec(&mut syms, S_DEFRANGE_REGISTER, &0x14Au16.to_le_bytes());
+        push_rec(&mut syms, S_DEFRANGE_REGISTER, &defrange_reg(0x14A, 4));
         push_rec(&mut syms, S_PROC_ID_END, &[]);
 
         let coff = make_coff_with_symbols(&types, &syms);
@@ -1046,7 +1119,10 @@ mod tests {
         inl.extend_from_slice(&0x1000u32.to_le_bytes());
         push_rec(&mut slime_mod, S_INLINESITE, &inl);
         push_rec(&mut slime_mod, S_LOCAL, &make_local("v", 0));
-        push_rec(&mut slime_mod, S_DEFRANGE_REGISTER, &0x148u16.to_le_bytes()); // rax
+        let mut def_rax = vec![0u8; 12];
+        def_rax[0..2].copy_from_slice(&0x148u16.to_le_bytes()); // rax
+        def_rax[10..12].copy_from_slice(&4u16.to_le_bytes());
+        push_rec(&mut slime_mod, S_DEFRANGE_REGISTER, &def_rax);
         push_rec(&mut slime_mod, S_INLINESITE_END, &[]);
         push_rec(&mut slime_mod, S_END, &[]);
 
@@ -1054,7 +1130,10 @@ mod tests {
         push_rec(&mut c_mod, S_COMPILE3, &make_compile3("clang 23"));
         push_rec(&mut c_mod, S_GPROC32, &make_proc("shim"));
         push_rec(&mut c_mod, S_LOCAL, &make_local("ignored", LOCAL_FLAG_IS_PARAM));
-        push_rec(&mut c_mod, S_DEFRANGE_REGISTER, &0x14Au16.to_le_bytes());
+        let mut def_rcx = vec![0u8; 12];
+        def_rcx[0..2].copy_from_slice(&0x14Au16.to_le_bytes());
+        def_rcx[10..12].copy_from_slice(&4u16.to_le_bytes());
+        push_rec(&mut c_mod, S_DEFRANGE_REGISTER, &def_rcx);
         push_rec(&mut c_mod, S_END, &[]);
 
         let mut mod_info = Vec::new();
@@ -1127,5 +1206,150 @@ mod tests {
         push_rec(&mut fid_rec, LF_FUNC_ID, &p);
         let fids = parse_cv_func_ids(&fid_rec, u32::MAX).expect("no overflow");
         assert_eq!(fids.get(&u32::MAX).map(String::as_str), Some("edge"));
+    }
+
+    #[test]
+    fn r2_fixes_dedup_budget_o1_scopes_fail_closed_compile3_and_empty_ranges() {
+        // 1. Duplicate ModInfo targeting the same stream is parsed once, and cumulative
+        // reads across distinct streams aliasing one block fail past 4x file size.
+        let mut mod_sym = CV_SIGNATURE_C13.to_le_bytes().to_vec();
+        push_rec(&mut mod_sym, S_COMPILE3, &make_compile3("Slime"));
+        push_rec(&mut mod_sym, S_GPROC32, &make_proc("f"));
+        push_rec(&mut mod_sym, S_LOCAL, &make_local("x", LOCAL_FLAG_IS_PARAM));
+        let mut reg_ok = vec![0u8; 12];
+        reg_ok[0..2].copy_from_slice(&0x14Au16.to_le_bytes());
+        reg_ok[10..12].copy_from_slice(&4u16.to_le_bytes());
+        push_rec(&mut mod_sym, S_DEFRANGE_REGISTER, &reg_ok);
+        push_rec(&mut mod_sym, S_END, &[]);
+        let mut dup_mi = Vec::new();
+        for _ in 0..2 {
+            let start = dup_mi.len();
+            dup_mi.extend_from_slice(&[0u8; 64]);
+            dup_mi[start + 34..start + 36].copy_from_slice(&5u16.to_le_bytes());
+            dup_mi[start + 36..start + 40].copy_from_slice(&(mod_sym.len() as u32).to_le_bytes());
+            dup_mi.extend_from_slice(b"a.obj\0a.obj\0");
+        }
+        let mut dbi = vec![0u8; 64];
+        dbi[24..28].copy_from_slice(&(dup_mi.len() as i32).to_le_bytes());
+        dbi.extend_from_slice(&dup_mi);
+        let dup_pdb = make_msf7_pdb(&[Vec::new(), Vec::new(), Vec::new(), dbi, Vec::new(), mod_sym]);
+        let dup_rep = inspect_codeview_bytes(&dup_pdb, "release", true).expect("dup mod_stream");
+        assert_eq!(dup_rep.entries.len(), 1);
+
+        // 11 distinct streams each claiming file-sized length aliasing block 0 must trip budget.
+        let file_bytes = 512usize * 6;
+        let mut budget_mi = Vec::new();
+        for idx in 5u16..16u16 {
+            let start = budget_mi.len();
+            budget_mi.extend_from_slice(&[0u8; 64]);
+            budget_mi[start + 34..start + 36].copy_from_slice(&idx.to_le_bytes());
+            budget_mi[start + 36..start + 40].copy_from_slice(&(file_bytes as u32).to_le_bytes());
+            budget_mi.extend_from_slice(b"x\0x\0");
+        }
+        let mut b_dbi = vec![0u8; 64];
+        b_dbi[24..28].copy_from_slice(&(budget_mi.len() as i32).to_le_bytes());
+        b_dbi.extend_from_slice(&budget_mi);
+        let dbi_blocks = b_dbi.len().div_ceil(512);
+        let stream_blocks = file_bytes.div_ceil(512);
+        let mut real_dir = Vec::new();
+        let n_streams = 16u32;
+        real_dir.extend_from_slice(&n_streams.to_le_bytes());
+        for i in 0..n_streams {
+            let sz = match i {
+                3 => b_dbi.len() as u32,
+                5..=15 => file_bytes as u32,
+                _ => 0,
+            };
+            real_dir.extend_from_slice(&sz.to_le_bytes());
+        }
+        for i in 0..n_streams {
+            match i {
+                3 => {
+                    for b in 0..dbi_blocks {
+                        real_dir.extend_from_slice(&(3u32 + b as u32).to_le_bytes());
+                    }
+                }
+                5..=15 => {
+                    for _ in 0..stream_blocks {
+                        real_dir.extend_from_slice(&0u32.to_le_bytes());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut amp = vec![0u8; file_bytes];
+        amp[0..32].copy_from_slice(MSF_MAGIC);
+        amp[32..36].copy_from_slice(&512u32.to_le_bytes());
+        amp[40..44].copy_from_slice(&((file_bytes / 512) as u32).to_le_bytes());
+        amp[44..48].copy_from_slice(&(real_dir.len() as u32).to_le_bytes());
+        amp[52..56].copy_from_slice(&1u32.to_le_bytes());
+        amp[512..516].copy_from_slice(&2u32.to_le_bytes());
+        amp[1024..1024 + real_dir.len()].copy_from_slice(&real_dir);
+        amp[1536..1536 + b_dbi.len()].copy_from_slice(&b_dbi);
+        let amp_err = inspect_codeview_bytes(&amp, "release", true)
+            .expect_err("aliased streams must trip cumulative budget");
+        assert!(amp_err.contains("budget"), "unexpected error: {amp_err}");
+
+        // 2. Deep S_BLOCK32 nesting must stay O(1) per S_LOCAL.
+        let mut deep = Vec::new();
+        push_rec(&mut deep, S_COMPILE3, &make_compile3("Slime"));
+        push_rec(&mut deep, S_GPROC32_ID, &make_proc("deep"));
+        for _ in 0..40_000 {
+            push_rec(&mut deep, S_BLOCK32, &[]);
+        }
+        for _ in 0..5_000 {
+            push_rec(&mut deep, S_LOCAL, &make_local("v", 0));
+        }
+        for _ in 0..40_000 {
+            push_rec(&mut deep, S_END, &[]);
+        }
+        push_rec(&mut deep, S_PROC_ID_END, &[]);
+        let deep_rep = inspect_codeview_bytes(&make_coff_with_symbols(&[], &deep), "release", true)
+            .expect("deep blocks");
+        assert_eq!(deep_rep.entries.len(), 5_000);
+
+        // 3. Non-UTF8 S_COMPILE3 after Slime must fail closed.
+        let mut bad_c3 = vec![0u8; 22];
+        bad_c3.extend_from_slice(b"clang\xff\0");
+        let mut fc = Vec::new();
+        push_rec(&mut fc, S_COMPILE3, &make_compile3("Slime"));
+        push_rec(&mut fc, S_COMPILE3, &bad_c3);
+        push_rec(&mut fc, S_GPROC32_ID, &make_proc("shim"));
+        push_rec(&mut fc, S_LOCAL, &make_local("secret", 0));
+        push_rec(&mut fc, S_DEFRANGE_REGISTER, &reg_ok);
+        push_rec(&mut fc, S_PROC_ID_END, &[]);
+        let fc_rep = inspect_codeview_bytes(&make_coff_with_symbols(&[], &fc), "release", true)
+            .expect("non-utf8 compile3");
+        assert_eq!(fc_rep.entries.len(), 0);
+
+        // 4. cbRange == 0 defranges and LOCAL_FLAG_IS_OPTIMIZED_OUT stay optimized_out.
+        let mut er = Vec::new();
+        push_rec(&mut er, S_COMPILE3, &make_compile3("Slime"));
+        push_rec(&mut er, S_GPROC32_ID, &make_proc("ranges"));
+        push_rec(&mut er, S_LOCAL, &make_local("r0", 0));
+        let mut z_reg = vec![0u8; 12];
+        z_reg[0..2].copy_from_slice(&0x14Au16.to_le_bytes());
+        push_rec(&mut er, S_DEFRANGE_REGISTER, &z_reg);
+        push_rec(&mut er, S_LOCAL, &make_local("sf0", 0));
+        let mut z_sf = vec![0u8; 16];
+        z_sf[0..2].copy_from_slice(&0x14Au16.to_le_bytes());
+        push_rec(&mut er, S_DEFRANGE_SUBFIELD_REGISTER, &z_sf);
+        push_rec(&mut er, S_LOCAL, &make_local("fp0", 0));
+        let mut z_fp = vec![0u8; 12];
+        z_fp[0..4].copy_from_slice(&(-8i32).to_le_bytes());
+        push_rec(&mut er, S_DEFRANGE_FRAMEPOINTER_REL, &z_fp);
+        push_rec(&mut er, S_LOCAL, &make_local("rr0", 0));
+        let mut z_rr = vec![0u8; 16];
+        z_rr[0..2].copy_from_slice(&0x14Fu16.to_le_bytes());
+        z_rr[4..8].copy_from_slice(&16i32.to_le_bytes());
+        push_rec(&mut er, S_DEFRANGE_REGISTER_REL, &z_rr);
+        push_rec(&mut er, S_LOCAL, &make_local("opt_flag", LOCAL_FLAG_IS_OPTIMIZED_OUT));
+        push_rec(&mut er, S_DEFRANGE_REGISTER, &reg_ok);
+        push_rec(&mut er, S_PROC_ID_END, &[]);
+        let er_rep = inspect_codeview_bytes(&make_coff_with_symbols(&[], &er), "release", true)
+            .expect("empty ranges");
+        assert_eq!(er_rep.entries.len(), 5);
+        assert_eq!(er_rep.recoverable_count(), 0);
+        assert_eq!(er_rep.explained_optimized_out_count(), 5);
     }
 }

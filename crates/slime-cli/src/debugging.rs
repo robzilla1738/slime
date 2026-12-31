@@ -621,7 +621,7 @@ fn extract_dwarf_sections(data: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, Stri
     if data.len() >= 4 && &data[..4] == b"\xcf\xfa\xed\xfe" {
         return parse_macho64_dwarf_sections(data);
     }
-    Err("unsupported object format for DWARF inspection (expected ELF64 or Mach-O 64-bit LE)".to_owned())
+    Err("unsupported debug format (expected ELF64, Mach-O 64-bit LE, MSF v7 PDB, or COFF object)".to_owned())
 }
 
 fn rd_u16(b: &[u8], off: usize) -> Option<u16> {
