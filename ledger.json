@@ -758,6 +758,16 @@
    "open": "hardware: an audio interface for the million block run",
    "reviewer": "g11-reviewer"
   },
+  "L12": {
+   "at": "2026-12-31T03:33:20Z",
+   "author": "l12-builder",
+   "commit": "ed8c8a7620c27d130333ead062432ab7992bddf9",
+   "evidence": "docs/v0.1.0/evidence/orders/L12/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Raised bar (\"every upgrade is automatic, with zero hand edits and zero changes in behaviour\") and spec/CI completeness not yet fully closed: (1) slime fix --edition 0.5 does not auto-bump slime.toml's edition line (requires manual bump before re-running to confirm idempotency), refuses 0.4 strings combining consecutive braces ({{/}}) with backslash escapes atomically (and re-running --edition 0.5 before bumping slime.toml on a file rewritten once with \\\" plus {{ refuses until bumped), skips pub fn inside inline mod/@when blocks, and skips standalone tests/*.slime outside src/ unless invoked directly (non-blocking edge case: fix.rs:629 does not guard zero-whitespace ident-adjacent opening quotes like return\"{{x}}\", 0 hits in packages/ and apps/ .slime files); (2) runtime test suites and recordings across all 77 migrated 0.4/\"2026\" repo manifests were not executed before/after upgrade (only slime check in R2, packages/web temp-copy check + idempotency in R3, examples/*.slime, and VM tests in l12_edition_migration.rs; the 77-manifest sweep was not re-run after R3); (3) pre-existing crates/slime-syntax/src/lexer.rs:622-625 decodes \\u{7b} before Edition 0.5 interpolation parsing, rejecting \"\\u{7b}\" under 0.5; (4) docs/spec/reference/08..11.md remain under reference/ awaiting PR #186 merge before top-level promotion (which also clears 22 pre-existing missing headings in conformance/ at 8a1a7627); (5) macOS/Windows runs of check_docs_codeblocks.sh and l12_edition_migration.rs remain pending PR CI; (6) slime-db/tests/db_suite.rs has 1 pre-existing unrelated E_GPU_DATA_RACE failure (editing_a_transitive_gpu_helper_invalidates_cached_shader_checks).",
+   "reviewer": "l12-reviewer",
+   "second": "l12-second-reviewer"
+  },
   "M01": {
    "at": "2026-12-30T15:17:56Z",
    "author": "m01-builder",
@@ -1033,32 +1043,5 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {
-  "L12": {
-   "agent": "l12-builder",
-   "branch": "v0.1.0/work/L12-freeze-the-language-users-actually-learn",
-   "commit": "bdbc8da2b7d451485664156a737d14c49937e2ba",
-   "evidence": "docs/v0.1.0/evidence/orders/L12/README.md",
-   "since": "2026-12-31T00:20:41Z",
-   "submitted": "2026-12-31T01:40:25Z",
-   "writes": [
-    "crates/slime-cli/src/fix.rs",
-    "crates/slime-cli/tests/l12_edition_migration.rs",
-    "crates/slime-db/src/workspace.rs",
-    "crates/slime-diagnostics/src/diagnostic.rs",
-    "crates/slime-diagnostics/src/explain.rs",
-    "crates/slime-diagnostics/src/fix.rs",
-    "crates/slime-mir/src/passes/verify/mod.rs",
-    "crates/slime-mir/src/passes/verify/statement.rs",
-    "crates/slime-mir/src/passes/verify/terminator.rs",
-    "docs/spec",
-    "docs/v0.1.0/evidence/orders/L12",
-    "skills/slime/SKILL.md",
-    "tools/check_docs_codeblocks.sh",
-    "tools/ci.sh",
-    "tools/spec_facts.py",
-    "tools/tests/test_spec_facts.py"
-   ]
-  }
- }
+ "review": {}
 }
