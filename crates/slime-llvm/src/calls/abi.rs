@@ -341,10 +341,17 @@ pub(crate) fn method_arguments(
                     slot
                 }
                 (ParamAbi::Indirect(_), ParamAbi::Coerced(cty)) => {
+                    let lty = llvm_type(m, &param.ty);
                     let (_, al) = llvm_type_size_align(m, &param.ty, opts.target);
                     let cal = coerced_align(cty, al);
+                    let raw = format!("%vec_{table}_{i}_raw");
+                    let slot = format!("%vec_{table}_{i}_slot");
                     let val = format!("%vec_{table}_{i}");
-                    let _ = writeln!(out, "  {val} = load {cty}, ptr %p{i}, align {cal}");
+                    let _ = writeln!(out, "  {raw} = load {lty}, ptr %p{i}, align {al}");
+                    let _ = writeln!(out, "  {slot} = alloca {cty}, align {cal}");
+                    let _ = writeln!(out, "  store {cty} zeroinitializer, ptr {slot}, align {cal}");
+                    let _ = writeln!(out, "  store {lty} {raw}, ptr {slot}, align {al}");
+                    let _ = writeln!(out, "  {val} = load {cty}, ptr {slot}, align {cal}");
                     val
                 }
                 _ => format!("%p{i}"),

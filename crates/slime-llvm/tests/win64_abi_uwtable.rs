@@ -6,7 +6,10 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use slime_diagnostics::SourceMap;
-use slime_llvm::{compile_native, emit_module, emit_module_with_sources, CodegenOptions, OptLevel, Target};
+use slime_llvm::{
+    compile_native, emit_module, emit_module_with_sources, AppAdapterObserver, AppAdapterSpec,
+    CodegenOptions, OptLevel, Target,
+};
 use slime_mir::{
     BinOp, ConstValue, FieldDef, Function, MirIntrinsic, Module, Operand, Place, Projection,
     Rvalue, Span, Statement, StructDef, Terminator, Type,
@@ -495,5 +498,254 @@ fn win64_extern_c_caller_allocates_temp_copy() {
     assert!(
         ext_call.contains("call void @ext_take_vec3(ptr ") && !ext_call.contains("ptr %l0"),
         "Win64 extern_c caller must pass a fresh temp copy, not %l0: {ext_call}"
+    );
+}
+
+fn build_vec3_world_app_module() -> (Module, AppAdapterSpec) {
+    let mut m = Module::new("vec3_world_app");
+
+    let mut init = Function::new("w_init", Type::Vec3, sp());
+    let ib = init.add_block();
+    init.entry_block = ib;
+    init.block_mut(ib).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::Vec3([3.0, 4.0, 12.0])),
+        span: sp(),
+    });
+    m.add_function(init);
+
+    let mut step = Function::new("w_step", Type::Vec3, sp());
+    let sw = step.add_param("w", Type::Vec3, false, sp());
+    step.add_param("input_bits", Type::I32, false, sp());
+    step.add_param("dt", Type::F32, false, sp());
+    let sb = step.add_block();
+    step.entry_block = sb;
+    step.block_mut(sb).set_term(Terminator::Return {
+        value: Operand::Copy(Place::local(sw)),
+        span: sp(),
+    });
+    m.add_function(step);
+
+    let mut dispose = Function::new("w_dispose", Type::Unit, sp());
+    dispose.add_param("w", Type::Vec3, false, sp());
+    let db = dispose.add_block();
+    dispose.entry_block = db;
+    dispose.block_mut(db).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::Unit),
+        span: sp(),
+    });
+    m.add_function(dispose);
+
+    let mut pack = Function::new("w_pack", Type::I32, sp());
+    pack.add_param("w", Type::Vec3, false, sp());
+    pack.add_param(
+        "out",
+        Type::Slice {
+            mutable: true,
+            elem: Box::new(Type::I32),
+        },
+        false,
+        sp(),
+    );
+    let pb = pack.add_block();
+    pack.entry_block = pb;
+    pack.block_mut(pb).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::I32(1)),
+        span: sp(),
+    });
+    m.add_function(pack);
+
+    let mut obs = Function::new("w_yz_sum", Type::F32, sp());
+    let ow = obs.add_param("w", Type::Vec3, false, sp());
+    let oy = obs.add_local("y", Type::F32, false, sp());
+    let oz = obs.add_local("z", Type::F32, false, sp());
+    let os = obs.add_local("s", Type::F32, false, sp());
+    let ob = obs.add_block();
+    obs.entry_block = ob;
+    obs.block_mut(ob).push(Statement::Assign {
+        place: Place::local(oy),
+        rvalue: Rvalue::Use(Operand::Copy(Place {
+            local: ow,
+            projections: vec![Projection::Field(1)],
+        })),
+        span: sp(),
+    });
+    obs.block_mut(ob).push(Statement::Assign {
+        place: Place::local(oz),
+        rvalue: Rvalue::Use(Operand::Copy(Place {
+            local: ow,
+            projections: vec![Projection::Field(2)],
+        })),
+        span: sp(),
+    });
+    obs.block_mut(ob).push(Statement::Assign {
+        place: Place::local(os),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::FAdd,
+            lhs: Operand::Copy(Place::local(oy)),
+            rhs: Operand::Copy(Place::local(oz)),
+        },
+        span: sp(),
+    });
+    obs.block_mut(ob).set_term(Terminator::Return {
+        value: Operand::Copy(Place::local(os)),
+        span: sp(),
+    });
+    m.add_function(obs);
+
+    let spec = AppAdapterSpec {
+        init_fn: "w_init".to_owned(),
+        step_fn: "w_step".to_owned(),
+        dispose_fn: Some("w_dispose".to_owned()),
+        render_pack_fn: Some("w_pack".to_owned()),
+        render_elem_bytes: 4,
+        render_capacity: 4,
+        observers: vec![AppAdapterObserver {
+            mir_fn: "w_yz_sum".to_owned(),
+            export_name: "slime_app_yz_sum".to_owned(),
+        }],
+    };
+    (m, spec)
+}
+
+#[test]
+fn app_adapter_win64_slice_and_sysv_vec3_world_safe() {
+    let (m, spec) = build_vec3_world_app_module();
+
+    // Win64: render_pack_fn by-value Slice must be passed as indirect `ptr %sl`.
+    let win_opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O0,
+        native_triple: "x86_64-pc-windows-msvc".to_owned(),
+        tree_shake: false,
+        app_adapter: Some(spec.clone()),
+        ..CodegenOptions::default()
+    };
+    let win_ir = emit_module(&m, &win_opts).expect("emit win64 app_adapter ir").llvm_ir;
+    opt_verify(&win_ir, "win64 app_adapter");
+    assert!(
+        def_line(&win_ir, "w_pack").contains(", ptr %p1)"),
+        "Win64 w_pack must receive Slice indirectly:\n{}",
+        def_line(&win_ir, "w_pack")
+    );
+    assert!(
+        win_ir.contains("call i32 @w_pack(ptr @__slime_app_world, ptr %sl)"),
+        "Win64 __slime_app_pack_now must pass Slice as ptr %sl:\n{win_ir}"
+    );
+    assert!(
+        !win_ir.contains("load { ptr, i64 }, ptr %sl"),
+        "Win64 __slime_app_pack_now must not pass Slice by value:\n{win_ir}"
+    );
+
+    // SysV x86-64: Vec3 World must stage through a zero-init slot instead of a 16B load from 12B global.
+    let sysv_opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O0,
+        native_triple: "x86_64-unknown-linux-gnu".to_owned(),
+        tree_shake: false,
+        app_adapter: Some(spec.clone()),
+        ..CodegenOptions::default()
+    };
+    let sysv_ir = emit_module(&m, &sysv_opts).expect("emit sysv app_adapter ir").llvm_ir;
+    opt_verify(&sysv_ir, "sysv app_adapter");
+    assert!(
+        !sysv_ir.contains("load { <2 x float>, float }, ptr @__slime_app_world"),
+        "SysV app_adapter must not over-read 12B @__slime_app_world as 16B:\n{sysv_ir}"
+    );
+    assert_eq!(
+        sysv_ir
+            .matches("load [3 x float], ptr @__slime_app_world, align 4")
+            .count(),
+        4,
+        "expected all 4 adapter call sites to load [3 x float]:\n{sysv_ir}"
+    );
+    assert_eq!(
+        sysv_ir
+            .matches("store { <2 x float>, float } zeroinitializer, ptr %wslot, align 8")
+            .count(),
+        4,
+        "expected all 4 adapter call sites to zero-init %wslot:\n{sysv_ir}"
+    );
+
+    // Live native execution: verify y+z = 16.0 across init, step, observer, and dispose.
+    let live_opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O0,
+        tree_shake: false,
+        app_adapter: Some(spec),
+        ..CodegenOptions::default()
+    };
+    let live_ir = emit_module(&m, &live_opts).expect("emit native app_adapter ir").llvm_ir;
+    let harness = r#"
+#include <stdio.h>
+extern int slime_app_init(int);
+extern int slime_app_step(int, float);
+extern float slime_app_yz_sum(void);
+extern int slime_app_render_count(void);
+extern void slime_app_dispose(void);
+int main(void) {
+    if (slime_app_init(0) != 0) return 1;
+    if (slime_app_step(0, 0.016f) != 0) return 2;
+    float s = slime_app_yz_sum();
+    if (s != 16.0f) {
+        fprintf(stderr, "FAIL yz_sum: got=%f exp=16.0\n", s);
+        return 3;
+    }
+    if (slime_app_render_count() != 1) return 4;
+    slime_app_dispose();
+    return 0;
+}
+"#;
+    let dir = std::env::temp_dir().join(format!("slime_app_vec3_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let exe = dir.join("app_vec3_live");
+    compile_native(&live_ir, &exe, &live_opts, Some(harness)).expect("compile native app_adapter");
+    let out = Command::new(&exe).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "vec3 app_adapter failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn win64_small_struct_call_verifies_zero_init() {
+    let mut m = Module::new("win64_small_call");
+    let s2 = add_struct(&mut m, "S2", vec![Type::Bool, Type::Bool]);
+    let take_s2 = add_take_fn(&mut m, "take_s2", s2.clone());
+    let mut caller = Function::new("call_s2", Type::Unit, sp());
+    caller.is_pub = true;
+    let out = caller.add_param("out", Type::Ref { inner: Box::new(Type::I32), mutable: true }, false, sp());
+    let v = caller.add_param("v", s2, false, sp());
+    let b0 = caller.add_block();
+    let b1 = caller.add_block();
+    caller.entry_block = b0;
+    caller.block_mut(b0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(take_s2),
+        args: vec![Operand::Copy(Place::local(out)), Operand::Copy(Place::local(v))],
+        dst: None,
+        next: b1,
+        span: sp(),
+    });
+    caller.block_mut(b1).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::Unit),
+        span: sp(),
+    });
+    m.add_function(caller);
+
+    let opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O0,
+        native_triple: "x86_64-pc-windows-msvc".to_owned(),
+        tree_shake: false,
+        ..CodegenOptions::default()
+    };
+    let ir = emit_module(&m, &opts).expect("emit win64 s2 ir").llvm_ir;
+    opt_verify(&ir, "win64 small struct call");
+    assert!(
+        ir.contains("call void @take_s2(ptr ") && ir.contains(", i16 "),
+        "Win64 call_s2 must coerce S2 to i16:\n{ir}"
     );
 }
