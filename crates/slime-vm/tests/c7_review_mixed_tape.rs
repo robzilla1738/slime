@@ -98,7 +98,36 @@ fn exercise(n: u32, signed: bool) -> (u64, u64) {
     assert_eq!(y.to_bits(), original.to_bits());
     assert_eq!(y.to_bits(), (sum * sum).to_bits());
     assert_eq!(d.to_bits(), (2.0 * sum * dx).to_bits());
-    assert_eq!(grad.stats.tape_is_stack_only, (1..=256).contains(&n));
+    if n == 0 {
+        // The statically empty body has no history. The general scalar
+        // emitter copies s before squaring it, while SSA reuses its value.
+        let generated = &m.functions[grad.func_id.index()];
+        assert!(grad.stats.tape_is_stack_only);
+        assert_eq!(grad.stats.taped_loops, 0);
+        assert!(!generated
+            .locals
+            .iter()
+            .any(|local| { matches!(local.ty, Type::Columns(_) | Type::Array(..)) }));
+        let snapshots = generated
+            .blocks
+            .iter()
+            .flat_map(|bb| &bb.stmts)
+            .filter(|stmt| {
+                matches!(stmt, Statement::Assign {
+                rvalue: Rvalue::Use(Operand::Copy(src)), ..
+            } if src.local == s)
+            })
+            .count();
+        assert_eq!(
+            grad.stats.estimated_tape_bytes,
+            snapshots * size_of::<f64>()
+        );
+    } else {
+        assert_eq!(grad.stats.tape_is_stack_only, (1..=256).contains(&n));
+    }
+    if n <= 1 {
+        assert!(r <= 3 * p, "short series primal {p} reverse {r}");
+    }
     eprintln!(
         "signed={signed} n={n} steps={p}->{r} tape={}B",
         grad.stats.estimated_tape_bytes
