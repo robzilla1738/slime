@@ -1,0 +1,193 @@
+//! Strict RFC 4648 Base32 encoder/decoder (`@no_alloc`, zero grants, no `trusted`).
+
+@copy
+pub struct Quantum8 {
+    pub c0: u8,
+    pub c1: u8,
+    pub c2: u8,
+    pub c3: u8,
+    pub c4: u8,
+    pub c5: u8,
+    pub c6: u8,
+    pub c7: u8,
+}
+
+@copy
+pub struct Decoded5 {
+    pub b0: u8,
+    pub b1: u8,
+    pub b2: u8,
+    pub b3: u8,
+    pub b4: u8,
+    pub len: u32,
+}
+
+@copy
+pub enum Base32Error {
+    InvalidLength,
+    InvalidChar,
+    InvalidPadding,
+    NonCanonicalPadBits,
+}
+
+@no_alloc
+pub fn encode_sextet(v: u8) -> u8 {
+    let idx = v & 31u8
+    if idx < 26u8 {
+        (65u32 + idx.to_u32()).to_u8()
+    } else {
+        (50u32 + (idx.to_u32() - 26u32)).to_u8()
+    }
+}
+
+@no_alloc
+pub fn decode_symbol(ch: u8) -> Result<u8, Base32Error> {
+    let c = ch.to_u32()
+    if c >= 65u32 && c <= 90u32 {
+        Ok((c - 65u32).to_u8())
+    } else if c >= 50u32 && c <= 55u32 {
+        Ok((c - 50u32 + 26u32).to_u8())
+    } else {
+        Err(Base32Error.InvalidChar)
+    }
+}
+
+@no_alloc
+pub fn encoded_len(raw_len: u64) -> u64 {
+    if raw_len == 0u64 {
+        0u64
+    } else {
+        ((raw_len + 4u64) / 5u64) * 8u64
+    }
+}
+
+@no_alloc
+pub fn encode_quantum(b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, len: u32) -> Result<Quantum8, Base32Error> {
+    if len > 5u32 {
+        return Err(Base32Error.InvalidLength)
+    }
+    let a = if len >= 1u32 { b0.to_u32() } else { 0u32 }
+    let b = if len >= 2u32 { b1.to_u32() } else { 0u32 }
+    let c = if len >= 3u32 { b2.to_u32() } else { 0u32 }
+    let d = if len >= 4u32 { b3.to_u32() } else { 0u32 }
+    let e = if len >= 5u32 { b4.to_u32() } else { 0u32 }
+    let pad = 61u8
+    let c0 = if len >= 1u32 { encode_sextet((a >> 3u32).to_u8()) } else { pad }
+    let c1 = if len >= 1u32 { encode_sextet((((a & 7u32) << 2u32) | (b >> 6u32)).to_u8()) } else { pad }
+    let c2 = if len >= 2u32 { encode_sextet(((b >> 1u32) & 31u32).to_u8()) } else { pad }
+    let c3 = if len >= 2u32 { encode_sextet((((b & 1u32) << 4u32) | (c >> 4u32)).to_u8()) } else { pad }
+    let c4 = if len >= 3u32 { encode_sextet((((c & 15u32) << 1u32) | (d >> 7u32)).to_u8()) } else { pad }
+    let c5 = if len >= 4u32 { encode_sextet(((d >> 2u32) & 31u32).to_u8()) } else { pad }
+    let c6 = if len >= 4u32 { encode_sextet((((d & 3u32) << 3u32) | (e >> 5u32)).to_u8()) } else { pad }
+    let c7 = if len >= 5u32 { encode_sextet((e & 31u32).to_u8()) } else { pad }
+    Ok(Quantum8 { c0: c0, c1: c1, c2: c2, c3: c3, c4: c4, c5: c5, c6: c6, c7: c7 })
+}
+
+@no_alloc
+pub fn decode_quantum(q: Quantum8) -> Result<Decoded5, Base32Error> {
+    let pad = 61u8
+    let mut pad_count = 0u32
+    if q.c7 == pad {
+        pad_count = pad_count + 1u32
+    }
+    if q.c6 == pad {
+        if pad_count != 1u32 { return Err(Base32Error.InvalidPadding) }
+        pad_count = pad_count + 1u32
+    }
+    if q.c5 == pad {
+        if pad_count != 2u32 { return Err(Base32Error.InvalidPadding) }
+        pad_count = pad_count + 1u32
+    }
+    if q.c4 == pad {
+        if pad_count != 3u32 { return Err(Base32Error.InvalidPadding) }
+        pad_count = pad_count + 1u32
+    }
+    if q.c3 == pad {
+        if pad_count != 4u32 { return Err(Base32Error.InvalidPadding) }
+        pad_count = pad_count + 1u32
+    }
+    if q.c2 == pad {
+        if pad_count != 5u32 { return Err(Base32Error.InvalidPadding) }
+        pad_count = pad_count + 1u32
+    }
+    if q.c1 == pad || q.c0 == pad { return Err(Base32Error.InvalidPadding) }
+
+    if !(pad_count == 0u32 || pad_count == 1u32 || pad_count == 3u32 || pad_count == 4u32 || pad_count == 6u32) {
+        return Err(Base32Error.InvalidPadding)
+    }
+
+    let v0 = decode_symbol(q.c0)?.to_u32()
+    let v1 = decode_symbol(q.c1)?.to_u32()
+    let v2 = if pad_count <= 4u32 { decode_symbol(q.c2)?.to_u32() } else { 0u32 }
+    let v3 = if pad_count <= 4u32 { decode_symbol(q.c3)?.to_u32() } else { 0u32 }
+    let v4 = if pad_count <= 3u32 { decode_symbol(q.c4)?.to_u32() } else { 0u32 }
+    let v5 = if pad_count <= 1u32 { decode_symbol(q.c5)?.to_u32() } else { 0u32 }
+    let v6 = if pad_count <= 1u32 { decode_symbol(q.c6)?.to_u32() } else { 0u32 }
+    let v7 = if pad_count == 0u32 { decode_symbol(q.c7)?.to_u32() } else { 0u32 }
+
+    // Reject non-zero trailing pad bits (RFC 4648 Section 3.5 canonical encoding).
+    if pad_count == 6u32 && (v1 & 3u32) != 0u32 { return Err(Base32Error.NonCanonicalPadBits) }
+    if pad_count == 4u32 && (v3 & 15u32) != 0u32 { return Err(Base32Error.NonCanonicalPadBits) }
+    if pad_count == 3u32 && (v4 & 1u32) != 0u32 { return Err(Base32Error.NonCanonicalPadBits) }
+    if pad_count == 1u32 && (v6 & 7u32) != 0u32 { return Err(Base32Error.NonCanonicalPadBits) }
+
+    let out_len = if pad_count == 6u32 { 1u32 }
+        else if pad_count == 4u32 { 2u32 }
+        else if pad_count == 3u32 { 3u32 }
+        else if pad_count == 1u32 { 4u32 }
+        else { 5u32 }
+
+    let b0 = ((v0 << 3u32) | (v1 >> 2u32)).to_u8()
+    let b1 = (((v1 & 3u32) << 6u32) | (v2 << 1u32) | (v3 >> 4u32)).to_u8()
+    let b2 = (((v3 & 15u32) << 4u32) | (v4 >> 1u32)).to_u8()
+    let b3 = (((v4 & 1u32) << 7u32) | (v5 << 2u32) | (v6 >> 3u32)).to_u8()
+    let b4 = (((v6 & 7u32) << 5u32) | v7).to_u8()
+    Ok(Decoded5 { b0: b0, b1: b1, b2: b2, b3: b3, b4: b4, len: out_len })
+}
+
+test "rfc4648 base32 vectors and canonical rejection" {
+    // "f" (0x66) -> "MY======"
+    let q1 = encode_quantum(0x66u8, 0u8, 0u8, 0u8, 0u8, 1u32)?
+    assert q1.c0 == 77u8 && q1.c1 == 89u8 && q1.c2 == 61u8 && q1.c7 == 61u8
+    let d1 = decode_quantum(q1)?
+    assert d1.len == 1u32 && d1.b0 == 0x66u8
+
+    // "fo" -> "MZXQ===="
+    let q2 = encode_quantum(0x66u8, 0x6fu8, 0u8, 0u8, 0u8, 2u32)?
+    assert q2.c0 == 77u8 && q2.c1 == 90u8 && q2.c2 == 88u8 && q2.c3 == 81u8 && q2.c4 == 61u8
+    let d2 = decode_quantum(q2)?
+    assert d2.len == 2u32 && d2.b0 == 0x66u8 && d2.b1 == 0x6fu8
+
+    // "foo" -> "MZXW6==="
+    let q3 = encode_quantum(0x66u8, 0x6fu8, 0x6fu8, 0u8, 0u8, 3u32)?
+    assert q3.c4 == 54u8 && q3.c5 == 61u8
+    let d3 = decode_quantum(q3)?
+    assert d3.len == 3u32 && d3.b2 == 0x6fu8
+
+    // "foob" -> "MZXW6YQ="
+    let q4 = encode_quantum(0x66u8, 0x6fu8, 0x6fu8, 0x62u8, 0u8, 4u32)?
+    assert q4.c5 == 89u8 && q4.c6 == 81u8 && q4.c7 == 61u8
+    let d4 = decode_quantum(q4)?
+    assert d4.len == 4u32 && d4.b3 == 0x62u8
+
+    // "fooba" -> "MZXW6YTB"
+    let q5 = encode_quantum(0x66u8, 0x6fu8, 0x6fu8, 0x62u8, 0x61u8, 5u32)?
+    assert q5.c6 == 84u8 && q5.c7 == 66u8
+    let d5 = decode_quantum(q5)?
+    assert d5.len == 5u32 && d5.b4 == 0x61u8
+
+    assert encoded_len(0u64) == 0u64
+    assert encoded_len(6u64) == 16u64
+
+    // Reject non-zero trailing pad bit ("MZ======" has v1=25, low 2 bits = 1)
+    let bad_pad = Quantum8 { c0: 77u8, c1: 90u8, c2: 61u8, c3: 61u8, c4: 61u8, c5: 61u8, c6: 61u8, c7: 61u8 }
+    assert decode_quantum(bad_pad).is_err()
+
+    // Reject invalid padding count (2 '=' chars)
+    let two_pad = Quantum8 { c0: 65u8, c1: 65u8, c2: 65u8, c3: 65u8, c4: 65u8, c5: 65u8, c6: 61u8, c7: 61u8 }
+    assert decode_quantum(two_pad).is_err()
+
+    // Reject non-alphabet digit '0' and '8'
+    assert decode_symbol(48u8).is_err()
+    assert decode_symbol(56u8).is_err()
+}
