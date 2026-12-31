@@ -13,12 +13,12 @@ fn check_coff(bytes: &[u8]) {
 fn check_archive(triple: &str, check_object: fn(&[u8])) {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .expect("clock after Unix epoch")
         .as_nanos();
     let root = std::env::temp_dir().join(format!("coff-{}-{nonce}", std::process::id()));
-    fs::create_dir(&root).unwrap();
+    fs::create_dir(&root).expect("create source directory");
     let src = root.join("math.slime");
-    fs::write(&src, "pub fn rem(x: f32, y: f32) -> f32 { x % y }\n").unwrap();
+    fs::write(&src, "pub fn rem(x: f32, y: f32) -> f32 { x % y }\n").expect("write math fixture");
     let out = root.join("out");
     let result = Command::new(env!("CARGO_BIN_EXE_slime"))
         .arg("build")
@@ -40,7 +40,7 @@ fn check_archive(triple: &str, check_object: fn(&[u8])) {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    let object = fs::read(out.join("libmath.o")).unwrap();
+    let object = fs::read(out.join("libmath.o")).expect("read standalone object");
     check_object(&object);
     let status = Command::new("llvm-ar")
         .current_dir(&root)
@@ -48,9 +48,12 @@ fn check_archive(triple: &str, check_object: fn(&[u8])) {
         .status()
         .expect("extract native archive");
     assert!(status.success());
-    assert_eq!(fs::read(root.join("libmath.o")).unwrap(), object);
-    check_object(&fs::read(root.join("slime_math_fmod.o")).unwrap());
-    fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        fs::read(root.join("libmath.o")).expect("read archived object"),
+        object
+    );
+    check_object(&fs::read(root.join("slime_math_fmod.o")).expect("read archived math helper"));
+    fs::remove_dir_all(root).expect("clean up test outputs");
 }
 
 #[test]
