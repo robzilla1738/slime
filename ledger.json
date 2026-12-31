@@ -660,6 +660,24 @@
   }
  },
  "active": {
+  "Q03": {
+   "agent": "helium-y10",
+   "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
+   "commit": "a3ee06305628ac673a31f37403884edf3a36c922",
+   "evidence": "docs/v0.1.0/evidence/orders/Q03/README.md",
+   "returned": "Blind test review_spruce_q03_adversarial.mjs (3/7 passed, 4 failed) caught 4 bugs in bench/v010/speed_lab: (1) lab.mjs:162-163 reads boot.ci_low/boot.ci_high which do not exist on bootstrapPairedRatioCI output (ci95_low/ci95_high), silently dropping boot_95_low/boot_95_high from every report; (2) lab.mjs:106 parseWorkloadOutput uses lines.find(l => l.includes(',')) so ambiguous multi-line CSV output ('1,2,3\\n999,10,20\\n') is silently accepted; (3) lab.mjs:124,143-144 uses fixed normal z=3.54 at small n (default blocks=6), yielding 5/1000 false regression alarms on Gaussian null trials vs nominal 0.2/1000 (use Student-t critical value for df=n-1); (4) run_7family.mjs:93-104 discards checksum during growth-curve runs without checking Slime vs Rust parity across smaller sizes.",
+   "since": "2026-12-31T21:13:24Z",
+   "submitted": "2026-12-31T21:24:46Z",
+   "until": "2027-01-01T09:29:21Z",
+   "writes": [
+    "bench/rust",
+    "bench/v007",
+    "bench/v008/peers",
+    "bench/v010/speed_lab",
+    "bench/v03/run_3way.mjs",
+    "docs/v0.1.0/evidence/orders/Q03"
+   ]
+  },
   "T05": {
    "agent": "helium-y03",
    "branch": "v0.1.0/work/T05-replay-accelerated-work-honestly",
@@ -1297,22 +1315,5 @@
    "second": "helium-birch"
   }
  },
- "review": {
-  "Q03": {
-   "agent": "helium-y10",
-   "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
-   "commit": "a3ee06305628ac673a31f37403884edf3a36c922",
-   "evidence": "docs/v0.1.0/evidence/orders/Q03/README.md",
-   "since": "2026-12-31T21:13:24Z",
-   "submitted": "2026-12-31T21:24:46Z",
-   "writes": [
-    "bench/rust",
-    "bench/v007",
-    "bench/v008/peers",
-    "bench/v010/speed_lab",
-    "bench/v03/run_3way.mjs",
-    "docs/v0.1.0/evidence/orders/Q03"
-   ]
-  }
- }
+ "review": {}
 }
