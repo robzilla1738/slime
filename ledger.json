@@ -938,6 +938,16 @@
    "reviewer": "x02-reviewer",
    "second": "x02-second-reviewer"
   },
+  "X03": {
+   "at": "2026-12-31T03:31:53Z",
+   "author": "x03-builder",
+   "commit": "56d7b8a7d40c1eeb36f067fa22244e5a8c8c4a47",
+   "evidence": "docs/v0.1.0/evidence/orders/X03/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: macOS ARM64 installed size exceeds < 5 MB raised bar due to 7,443,216 B Homebrew transitive dylibs (Notes.app R1 8,508,038 B / R2 #1702 8,508,439 B, .dmg 3,566,971 / 3,570,984 B; Dispatch.app R1 8,456,606 B / R2 #1702 8,456,911 B, .dmg 3,538,392 / 3,542,753 B); cold-start < 150 ms missed on first uncached sample (R2 #1702 Notes 268.209 ms, Dispatch 507.159 ms; R1 212.604 / 231.152 ms) and Dispatch R2 sample #5 (151.116 ms, median 149.042 ms vs R1 90.481 ms; Notes median 43.747 ms vs R1 37.141 ms); Windows runtime/ 08_picker_files.inc does not yet read HKCU\\Software\\Slime\\Apps\\{id}\\StateId and NSIS execution was not run on Windows in this PR (.lnk kept exact per ci.yml:1389); Linux .AppImage binary not built (only .AppDir) and _rehearse_linux_deb does not unpack/run a second 0.1.1 .deb; ad-hoc signing only (spctl: rejected-adhoc-or-unsigned, no Developer ID/Authenticode/GPG keys); pre-existing --debug bug (missing debug source for std__str__fmt_u64_owned) forced --no-strip .sym archive + strip -x for Notes/Dispatch instead of DWARF .dSYM (.dSYM split separately verified on DsymApp.app with uuid_match=true); pre-existing unrelated failures (cli_command_goldens expand 25192 vs 10084, reproducible_locks.rs:52 stream_parser E0221); upstream libaccesskit.a /Users/runner/ strings (globally replaced in ensure_no_host_paths_bytes); minor nits (desktop_installers.py:1138,1149 hardcoded amd64, .so symbol tarballs omitted from produced_files, verify_deb missing SLIME_DESKTOP_APP_ID launcher check, narrower check_linux_dep_closure system-lib prefix tuple, dev.slime.notes vs dev-slime-notes colliding on dev-slime-notes). Also open: clean physical Mac, Windows, and Linux (Debian + AppImage, X11 + Wayland) desktops to install on, drive by real input (multiple windows, HiDPI, drag and drop, menus, offline restart, permission revocation, upgrade, rollback, uninstall), and wipe",
+   "reviewer": "x03-reviewer",
+   "second": "x03-second-reviewer"
+  },
   "X07": {
    "at": "2026-12-30T21:28:25Z",
    "author": "x07-builder",
@@ -1040,25 +1050,6 @@
     "tools/ci.sh",
     "tools/spec_facts.py",
     "tools/tests/test_spec_facts.py"
-   ]
-  },
-  "X03": {
-   "agent": "x03-builder",
-   "branch": "v0.1.0/work/X03-deliver-complete-desktop-installers",
-   "commit": "27609fc79dc9b08ed39096ef6eeaf12c6fea7ec6",
-   "evidence": "docs/v0.1.0/evidence/orders/X03/README.md",
-   "since": "2026-12-31T00:15:28Z",
-   "submitted": "2026-12-31T00:18:55Z",
-   "writes": [
-    "crates/slime-cli/src/package.rs",
-    "crates/slime-cli/src/package/dependencies.rs",
-    "crates/slime-cli/src/package/macos.rs",
-    "crates/slime-cli/src/package/symbols.rs",
-    "crates/slime-cli/tests/golden/commands/package/json.txt",
-    "crates/slime-cli/tests/x03_desktop_installers.rs",
-    "docs/v0.1.0/evidence/orders/X03",
-    "tools/dist/desktop_installers.py",
-    "tools/dist/test_x03_desktop_installers.py"
    ]
   },
   "X04": {
