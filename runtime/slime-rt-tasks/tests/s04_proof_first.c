@@ -103,8 +103,16 @@ static double bench_single_chan_park_ms(int n, bool timed) {
 }
 
 /* ASan/TSan intercept guard-page SIGSEGV before slime_tasks's handler runs. */
-#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
-    !(defined(__has_feature) && (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer)))
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#define S04_TEST_GUARD_STACKS 1
+#endif
+#else
+#define S04_TEST_GUARD_STACKS 1
+#endif
+#endif
+#if defined(S04_TEST_GUARD_STACKS)
 static volatile int g_sink = 0;
 static volatile const void *g_escape = NULL;
 static void recurse_into_guard(int depth) {
@@ -142,7 +150,16 @@ static void control_single_worker_switch(void) {
     slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
     slime_task_scope_t *scope = slime_task_scope_create(pool);
     slime_task_scope_spawn(scope, 0, "ctl_yield", yield_step, &limit);
-#if !defined(__SANITIZE_THREAD__) && !(defined(__has_feature) && __has_feature(thread_sanitizer))
+#if !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if !__has_feature(thread_sanitizer)
+#define S04_TEST_SWITCH_TIMING 1
+#endif
+#else
+#define S04_TEST_SWITCH_TIMING 1
+#endif
+#endif
+#if defined(S04_TEST_SWITCH_TIMING)
     uint64_t t0 = slime_monotonic_now_ns();
     assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
     uint64_t t1 = slime_monotonic_now_ns();
@@ -172,8 +189,7 @@ static void proof_timed_waiters_linear_scaling(void) {
                "t5k=%.2fms t20k=%.2fms ratio=%.2fx (expect < 8.0x)", t5, t20, ratio);
 }
 
-#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
-    !(defined(__has_feature) && (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer)))
+#if defined(S04_TEST_GUARD_STACKS)
 static void proof_guard_page_source_trace(void) {
     int fds[2];
     assert(pipe(fds) == 0);
@@ -237,8 +253,7 @@ int main(void) {
     control_single_worker_switch();
     proof_single_channel_linear_scaling();
     proof_timed_waiters_linear_scaling();
-#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
-    !(defined(__has_feature) && (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer)))
+#if defined(S04_TEST_GUARD_STACKS)
     proof_guard_page_source_trace();
 #endif
     proof_stack_exhaustion_trap_msg();

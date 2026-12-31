@@ -25,9 +25,14 @@
 #include "slime_tasks.c"
 
 /* ASan/TSan pre-commit full 8 MiB fiber stacks and intercept guard-page SIGSEGV. */
-#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
-    !(defined(__has_feature) && (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer)))
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
 #define C03_TEST_GUARD_STACKS 1
+#endif
+#else
+#define C03_TEST_GUARD_STACKS 1
+#endif
 #endif
 
 #if defined(C03_TEST_GUARD_STACKS)

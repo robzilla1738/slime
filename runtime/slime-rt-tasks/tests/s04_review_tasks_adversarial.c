@@ -611,8 +611,16 @@ static bool test_t6_chan_map_and_heap_torture(void) {
 /* ---------------------------------------------------------------------------
  * T7: Guard page source trace (child process) + discard-vs-step ownership.
  * --------------------------------------------------------------------------- */
-#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
-    !(defined(__has_feature) && (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer)))
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#define S04_T7_GUARD_STACKS 1
+#endif
+#else
+#define S04_T7_GUARD_STACKS 1
+#endif
+#endif
+#if defined(S04_T7_GUARD_STACKS)
 static _Atomic int g_t7_sink;
 static void __attribute__((noinline)) t7_touch(volatile uint8_t *p, size_t n) {
     for (size_t i = 0; i < n; i += 256) p[i] = (uint8_t)i;
