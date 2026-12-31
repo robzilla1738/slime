@@ -495,10 +495,10 @@ int slime_tls_conn_set_timeouts(slime_tls_conn_t *conn, uint32_t read_timeout_ms
 
 int slime_tls_conn_poll_ready(slime_tls_conn_t *conn, uint32_t interest, uint64_t deadline_ns, uint32_t *out_events) {
 #if !defined(_WIN32)
-    if (!conn || !out_events || conn->fd < 0 || interest == 0u) return SLIME_TLS_ERR_INVAL;
+    if (!conn || !conn->ssl || !out_events || conn->fd < 0 || interest == 0u || (interest & ~15u) != 0u) return SLIME_TLS_ERR_INVAL;
     *out_events = 0u;
     int want_r = (interest & (1u | 4u | 8u)) != 0u, want_w = (interest & 2u) != 0u;
-    for (;;) {
+    for (unsigned spins = 0u;;) {
         uint32_t ev = 0u;
         int wait_err = SSL_ERROR_WANT_READ;
         if (want_r) {
@@ -532,7 +532,9 @@ int slime_tls_conn_poll_ready(slime_tls_conn_t *conn, uint32_t interest, uint64_
         }
         if (want_w) {
             struct pollfd pfd = { .fd = conn->fd, .events = POLLOUT, .revents = 0 };
-            if (poll(&pfd, 1, 0) > 0) {
+            int pr = poll(&pfd, 1, 0);
+            if (pr < 0 && errno != EINTR) return SLIME_TLS_ERR_IO;
+            if (pr > 0) {
                 if (pfd.revents & POLLOUT) ev |= 2u;
                 if (pfd.revents & (POLLERR | POLLNVAL)) ev |= 4u;
                 if (pfd.revents & POLLHUP) ev |= 8u;
@@ -544,6 +546,7 @@ int slime_tls_conn_poll_ready(slime_tls_conn_t *conn, uint32_t interest, uint64_
         int w = tls_wait_events(conn->fd, wait_events, deadline_ns);
         if (w == -2) return SLIME_TLS_ERR_TIMEOUT;
         if (w < 0) return SLIME_TLS_ERR_IO;
+        if (++spins >= 64u) return SLIME_TLS_ERR_IO;
     }
 #else
     (void)conn; (void)interest; (void)deadline_ns; (void)out_events;

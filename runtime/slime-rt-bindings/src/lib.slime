@@ -868,14 +868,14 @@ extern "c" {
     // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
     pub fn slime_cap_net_tcplistener_local_addr(h: u64, arg1: MutPtr<u32>) -> u32
-    // ownership: no pointer parameters or return; all values passed by value
-    // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
-    // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
-    pub fn slime_cap_net_tcpstream_close(h: u64) -> u32
     // ownership: out_addr=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
     // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
     pub fn slime_cap_net_tcpstream_peer_addr(h: u64, arg1: MutPtr<u32>) -> u32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
+    // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
+    pub fn slime_cap_net_tcpstream_close(h: u64) -> u32
     // ownership: out_events=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)

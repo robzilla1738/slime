@@ -11,6 +11,7 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -114,6 +115,14 @@ static void *closer_thread(void *p) {
     return NULL;
 }
 
+static _Atomic uint32_t g_test_hook_calls;
+static int test_spin_wait_hook(int fd, short events, uint64_t deadline_ns, short *out_revents) {
+    (void)fd; (void)deadline_ns;
+    g_test_hook_calls++;
+    if (out_revents) *out_revents = events;
+    return 0;
+}
+
 static void test_alpn_stability_and_concurrent_close(void) {
     char cert_p[] = "/tmp/s05_tls_cert_XXXXXX.pem";
     char key_p[] = "/tmp/s05_tls_key_XXXXXX.pem";
@@ -160,6 +169,14 @@ static void test_alpn_stability_and_concurrent_close(void) {
     assert(slime_cap_tls_tlsstream_poll_ready(0u, 1u, 0u, &pev) == SLIME_TLS_ERR_INVAL);
     assert(slime_cap_tls_tlsstream_poll_ready(c_hs[1], 0u, 0u, &pev) == SLIME_TLS_ERR_INVAL);
     assert(slime_cap_tls_tlsstream_poll_ready(c_hs[1], 1u, 0u, NULL) == SLIME_TLS_ERR_INVAL);
+    assert(slime_cap_tls_tlsstream_poll_ready(c_hs[1], 0x10u, 0u, &pev) == SLIME_TLS_ERR_INVAL);
+    g_test_hook_calls = 0u;
+    slime_tls_set_wait_hook(test_spin_wait_hook);
+    assert(slime_cap_tls_tlsstream_poll_ready(c_hs[1], 0x10u, UINT64_MAX, &pev) == SLIME_TLS_ERR_INVAL);
+    assert(g_test_hook_calls == 0u);
+    assert(slime_cap_tls_tlsstream_poll_ready(c_hs[1], 1u, UINT64_MAX, &pev) == SLIME_TLS_ERR_IO);
+    assert(g_test_hook_calls == 64u);
+    slime_tls_set_wait_hook(NULL);
     /* Wait briefly so OpenSSL 3.x server post-handshake NewSessionTicket reaches client. */
     usleep(20000);
     assert(slime_cap_tls_tlsstream_poll_ready(c_hs[1], 1u, 0u, &pev) == SLIME_TLS_ERR_TIMEOUT);
@@ -227,7 +244,11 @@ int main(void) {
     /* Control: invalid handle returns 0/NULL safely, and no-trust-roots rejected. */
     uint64_t h = 0;
     uint32_t ev = 0;
+#ifdef SLIME_USE_OPENSSL
     assert(slime_tls_conn_poll_ready(NULL, 1u, 0u, &ev) == SLIME_TLS_ERR_INVAL);
+#else
+    assert(slime_tls_conn_poll_ready(NULL, 1u, 0u, &ev) == SLIME_TLS_ERR_UNSUPPORTED);
+#endif
     assert(slime_cap_tls_tlsserverctx_epoch(0) == 0);
     const uint8_t *ap = (const uint8_t *)0x1;
     uint64_t al = 99;
