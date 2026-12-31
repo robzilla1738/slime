@@ -114,9 +114,15 @@ pub fn run() -> u32 {
     assert!(!compiled.hir.fns.values().any(|f| f.name == drop_parse));
     assert!(!compiled.hir.structs.values().any(|s| s.name.ends_with("Reply")));
 
-    // std.utf8 keeps to_lower_ascii, prunes Utf8Decoder; std.str keeps push_u64_dec, prunes to_uppercase.
-    let drop_dec = mangle_sym("std.utf8", "Utf8Decoder");
-    assert!(!compiled.hir.structs.values().any(|s| s.name == drop_dec));
+    // std.ui::TextBoxState.insert_text now clamps extended grapheme clusters via
+    // std.utf8::{GraphemeSegmenter, Utf8Policy} (which embeds Utf8Decoder), while
+    // unused std.utf8::Utf8SliceIter stays pruned; std.str keeps push_u64_dec, prunes to_uppercase.
+    let keep_seg = mangle_sym("std.utf8", "GraphemeSegmenter");
+    let keep_dec = mangle_sym("std.utf8", "Utf8Decoder");
+    let drop_iter = mangle_sym("std.utf8", "Utf8SliceIter");
+    assert!(compiled.hir.structs.values().any(|s| s.name == keep_seg));
+    assert!(compiled.hir.structs.values().any(|s| s.name == keep_dec));
+    assert!(!compiled.hir.structs.values().any(|s| s.name == drop_iter));
     assert!(compiled
         .hir
         .fns
@@ -127,6 +133,21 @@ pub fn run() -> u32 {
         .fns
         .values()
         .any(|f| f.from_std && f.name == "to_uppercase"));
+
+    // Confirm std.utf8::Utf8Decoder is still pruned when only std.ui::Rect and
+    // std.utf8::to_lower_ascii are used (no TextBoxState grapheme operations).
+    let rect_only_base = temp_workspace("rect_only_pruning");
+    write_pkg(
+        &rect_only_base,
+        "rect_only",
+        "",
+        "use std.ui.{Rect}\nuse std.utf8.{to_lower_ascii}\npub fn run() -> u8 {\n    let _ = Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }\n    to_lower_ascii(65u8)\n}\n",
+    );
+    let rect_only =
+        compile_package(&rect_only_base, &CompilePkgOptions::default()).expect("compile rect_only");
+    let _ = fs::remove_dir_all(&rect_only_base);
+    assert!(!rect_only.hir.structs.values().any(|s| s.name == keep_seg));
+    assert!(!rect_only.hir.structs.values().any(|s| s.name == keep_dec));
 
     // Confirm L01 interfaces were generated for all three packages.
     for name in ["base", "mid", "app"] {

@@ -8,6 +8,11 @@ impl<'a> Parser<'a> {
         let (name, name_span) = match self.cur_kind().clone() {
             TokenKind::String(s) => {
                 let tok = self.bump();
+                let s = if self.edition == crate::Edition::V05 {
+                    crate::lexer::unescape_v05_braces(s)
+                } else {
+                    s
+                };
                 (s, tok.span)
             }
             TokenKind::RawString { value, .. } => {
@@ -63,7 +68,16 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn parse_test_fixture(&mut self, clause: &str) -> Option<String> {
         match self.cur_kind().clone() {
-            TokenKind::String(value) | TokenKind::RawString { value, .. } => {
+            TokenKind::String(value) => {
+                self.bump();
+                let value = if self.edition == crate::Edition::V05 {
+                    crate::lexer::unescape_v05_braces(value)
+                } else {
+                    value
+                };
+                Some(value)
+            }
+            TokenKind::RawString { value, .. } => {
                 self.bump();
                 Some(value)
             }

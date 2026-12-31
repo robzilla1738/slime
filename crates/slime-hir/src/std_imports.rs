@@ -521,7 +521,12 @@ fn indexed_reachability(items: &[Item], filter: StdItemFilter<'_>, omitted: &[&s
                     }
                 }
             }
-            ItemKind::Use(_) | ItemKind::Impl(_) | ItemKind::Test(_) | ItemKind::Error(_) => {}
+            ItemKind::Use(u) => {
+                for alias in std_use_item_aliases(u) {
+                    decl_indices.entry(alias).or_default().push(idx);
+                }
+            }
+            ItemKind::Impl(_) | ItemKind::Test(_) | ItemKind::Error(_) => {}
         }
     }
 
@@ -1293,13 +1298,44 @@ pub fn check_unresolved_imports(hir: &HirModule, diagnostics: &mut Vec<Diagnosti
     }
 }
 
-pub(crate) enum StdUseTarget {
-    Glob { module: String },
-    Items { module: String, entries: Vec<(String, String)> },
+/// Parsed target of a `use std.<module>...` import item.
+pub enum StdUseTarget {
+    /// Wildcard import (`use std.<module>.*`).
+    Glob {
+        /// Standard-library module name.
+        module: String,
+    },
+    /// Named import (`use std.<module>.{...}` or `use std.<module>.item`).
+    Items {
+        /// Standard-library module name.
+        module: String,
+        /// `(exported_name, local_alias)` pairs requested by the import.
+        entries: Vec<(String, String)>,
+    },
+}
+
+fn std_use_item_aliases(u: &UseItem) -> Vec<&str> {
+    let segs: Vec<&str> = u.path.segments.iter().map(|s| s.ident.name.as_str()).collect();
+    if segs.first() != Some(&"std") || segs.len() < 2 {
+        return Vec::new();
+    }
+    match (&u.suffix, segs.len()) {
+        (Some(UseSuffix::Group(trees)), 2) => trees
+            .iter()
+            .filter_map(|tree| {
+                tree.alias
+                    .as_ref()
+                    .map(|a| a.name.as_str())
+                    .or_else(|| tree.segments.last().map(|s| s.name.as_str()))
+            })
+            .collect(),
+        (None, 3) => vec![u.alias.as_ref().map_or(segs[2], |a| a.name.as_str())],
+        _ => Vec::new(),
+    }
 }
 
 /// Extracts an embedded `std.<module>` import specification from a `use` item, if targeted.
-pub(crate) fn parse_std_use(u: &UseItem) -> Option<StdUseTarget> {
+pub fn parse_std_use(u: &UseItem) -> Option<StdUseTarget> {
     let segs: Vec<&str> = u.path.segments.iter().map(|s| s.ident.name.as_str()).collect();
     if segs.first() != Some(&"std") || segs.len() < 2 {
         return None;

@@ -2,6 +2,7 @@ use super::*;
 
 pub(crate) mod apply;
 pub(crate) mod instrument;
+pub(crate) mod mcr;
 pub mod pgo;
 pub mod recording;
 pub(crate) mod record_sites;

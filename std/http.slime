@@ -2509,11 +2509,17 @@ pub fn write_response_to_stream(
 }
 
 pub fn write_error_to_stream(mut stream: TcpStream, status: u32, write_timeout_ms: u64) uses { Net, Http, Clock } {
+    let mut text = String.from(status_reason_str(status))
+    text.push_str("\n")
+    let tb = text.as_bytes()
+    let mut body: Vec<u8> = Vec.with_capacity(tb.len())
+    let mut i = 0usize
+    while i < tb.len() { body.push(tb[i]); i = i + 1usize }
     let resp = HttpServerResp {
         status,
-        content_type: String.from("text/plain"),
+        content_type: String.from("text/plain; charset=utf-8"),
         extra_headers: String.new(),
-        body: Vec.new(),
+        body,
     }
     let _ = write_response_to_stream(mut stream, resp, false, write_timeout_ms)
 }

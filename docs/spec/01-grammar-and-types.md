@@ -196,7 +196,7 @@ Disambiguation rules:
 - `assert cond, "msg"` and `assert(cond, "msg")` are equivalent.
 - `[T]` is a non-escaping contiguous slice view (accepting `[T; N]`, `Vec<T>`, and conditional `if` arms of differing array lengths whose owners stay live).
 - Top-level item recovery fences (`fn`, `struct`, `enum`, `capability`, `test`) isolate parse errors to the active item during incremental editing.
-- Additional accepted forms beyond the core EBNF above (documented in their normative chapters): `defer Expr` / `errdefer Expr` scoped cleanup statements ([08](reference/08-concurrency-model.md)), typed `@when(<cond>)` item attributes and `when <cond> { ... }` conditional expressions (`E0218`/`E0219`), structured `tasks { spawn { ... } }` and `par for` blocks ([08](reference/08-concurrency-model.md)), `comptime for` reflection loops (§3.4), and `requires`/`ensures`/`invariant`/`decreases` contract clauses (`E0217`).
+- Additional accepted forms beyond the core EBNF above (documented in their normative chapters): `defer Expr` / `errdefer Expr` scoped cleanup statements ([08](08-concurrency-model.md)), typed `@when(<cond>)` item attributes and `when <cond> { ... }` conditional expressions (`E0218`/`E0219`), structured `tasks { spawn { ... } }` and `par for` blocks ([08](08-concurrency-model.md)), `comptime for` reflection loops (§3.4), and `requires`/`ensures`/`invariant`/`decreases` contract clauses (`E0217`).
 - Embedded standard-library modules (generated full table in [`docs/spec/generated/stdlib-and-packages.md`](generated/stdlib-and-packages.md)) resolve via standalone `use std.<mod>.*` or `use std.<mod>.{...}` across CLI, package, and `slime-wasm` builds (embedded `test` blocks are stripped). Unresolved `use` declarations fail with `E0211`.
 
 ---
