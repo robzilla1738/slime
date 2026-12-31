@@ -632,6 +632,16 @@
   }
  },
  "active": {
+  "Q07": {
+   "agent": "hirfix",
+   "branch": "v0.1.0/work/Q07-reconcile-every-inherited-promise",
+   "since": "2026-12-31T19:13:26Z",
+   "until": "2027-01-01T07:13:26Z",
+   "writes": [
+    "docs/v0.1.0/traceability",
+    "tools/traceability"
+   ]
+  },
   "X05": {
    "agent": "vmfix",
    "branch": "v0.1.0/work/X05-build-a-real-asset-and-game-pipeline",
