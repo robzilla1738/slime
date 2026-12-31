@@ -682,6 +682,20 @@
    "since": "2026-12-31T20:04:13Z",
    "until": "2027-01-01T08:04:13Z"
   },
+  "Q07": {
+   "agent": "helium-q07",
+   "branch": "v0.1.0/work/Q07-reconcile-every-inherited-promise",
+   "commit": "6659559c1be712551cbb425124bb4d2413a40d11",
+   "evidence": "docs/v0.1.0/evidence/orders/Q07/README.md",
+   "returned": "Independent blind adversarial review (helium-cedar) found 5 real validation bypasses in tools/traceability/reconcile.py plus 1 offline digest reproducibility issue: (1) exit_code type bug (lines 543, 570): rec.get('exit_code') != 0 accepts boolean False (on both passed and verified-unsupported) and float 0.0 because False == 0 and 0.0 == 0 in Python; require type(val) is int and val == 0. (2) Blanket log reuse bypass (lines 529-536): seen_suite_digests keys on (command.strip(), log_sha256), allowing identical log_sha256 across multiple passed obligations (e.g., ticket/01 and ticket/02) simply by changing command label (e.g. 'cargo test --workspace # ticket/01' vs '# ticket/02'); enforce distinct log_sha256 per passed obligation. (3) Missing-author bypass (lines 514, 523-524, 566-567): 'author' is not required and both self-review and external_closed_by self-closure checks are skipped when author is omitted or blank; require non-empty author on non-declined receipts (and enforce author != reviewer and external_closed_by != author). (4) verify_against_snapshot contract gaps (lines 790, 804-810): docstring promises failing if any obligation or supplemental record is dropped, renamed, or altered, yet supplemental mutation (e.g., changing owners/required/initial/source/source_oid on supp/import/http) passes silently, added supplemental IDs are unchecked, missing/everyday/01 -> passed passes with forged receipt {'forged': True}, and ticket/01 -> declined passes with no receipt; enforce full supplemental key+field immutability and reject forged/unreceipted status transitions. (5) Source drift blind spot (lines 582-598): validate_receipts checks control_oid drift but ignores source_oid drift/deletion (e.g., ci/01 has no control and its pinned source tools/ci.sh is modified at 706a95cc, yet passes without drift attestation); verify non-external source exists at candidate and matches source_oid or carries explicit attestation. Also note: canonical_report_sha256 in summary-706a95cc.json (42074e25...) differs from offline build_report (41fe29e8...) solely because issues_audit.live_checked/live is hashed into canonical_report_sha256; either exclude live-fetch metadata from the canonical digest or record both offline and live-checked digests in evidence.",
+   "since": "2026-12-31T19:50:48Z",
+   "submitted": "2026-12-31T20:03:07Z",
+   "until": "2027-01-01T08:08:42Z",
+   "writes": [
+    "docs/v0.1.0/traceability",
+    "tools/traceability"
+   ]
+  },
   "X08": {
    "agent": "helium-x08",
    "branch": "v0.1.0/work/X08-serve-an-end-to-end-product",
@@ -1187,18 +1201,6 @@
   }
  },
  "review": {
-  "Q07": {
-   "agent": "helium-q07",
-   "branch": "v0.1.0/work/Q07-reconcile-every-inherited-promise",
-   "commit": "6659559c1be712551cbb425124bb4d2413a40d11",
-   "evidence": "docs/v0.1.0/evidence/orders/Q07/README.md",
-   "since": "2026-12-31T19:50:48Z",
-   "submitted": "2026-12-31T20:03:07Z",
-   "writes": [
-    "docs/v0.1.0/traceability",
-    "tools/traceability"
-   ]
-  },
   "Y03": {
    "agent": "helium-y03",
    "branch": "v0.1.0/work/Y03-give-application-authors-a-shared-ui-cor",
