@@ -1,0 +1,88 @@
+{
+  "D09": {
+    "note": "Check compressed codec support",
+    "state": "Scope check pending"
+  },
+  "G07": {
+    "note": "Check graph construction from ordinary calls",
+    "state": "Scope check pending"
+  },
+  "G08": {
+    "commit": "e4be547d2c7c0eb103a01deb22b0e514a6836a99",
+    "note": "Placement checkpoint only. Real dispatch, adaptation and measurement remain open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/e4be547d2c7c0eb103a01deb22b0e514a6836a99/docs/v0.1.0/evidence/orders/G08/README.md",
+    "state": "Paused"
+  },
+  "G09": {
+    "commit": "4d474e6c62b216c8ee03993e16ab0e7d0d656836",
+    "note": "12 focused checks including dynamic shapes and capacity, stale completion and real Metal dispatch. Physical failure tests remain open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/4d474e6c62b216c8ee03993e16ab0e7d0d656836/docs/v0.1.0/evidence/orders/G09/README.md",
+    "state": "Implemented"
+  },
+  "M02": {
+    "note": "Check public gradients for structured inputs",
+    "state": "Scope check pending"
+  },
+  "P03": {
+    "commit": "6129c3f7e1e921112be89a8d1b595fa6b8590e65",
+    "note": "Package upgrades, exact case replay, reversible apply and independent per-customer regression passed. Staged transition realism remains a qualification check.",
+    "proof": "https://github.com/robzilla1738/slime/blob/6129c3f7e1e921112be89a8d1b595fa6b8590e65/docs/v0.1.0/evidence/orders/P03/README.md",
+    "state": "Implemented"
+  },
+  "P05": {
+    "note": "Check automatic Rust crate bindings",
+    "state": "Scope check pending"
+  },
+  "P06": {
+    "commit": "a98b9d1697746c74320df3258455e749603d7562",
+    "note": "7,125 paired fixtures plus 4,225 reviewer cases. Re-review passed. Combined on development.",
+    "proof": "https://github.com/robzilla1738/slime/blob/a98b9d1697746c74320df3258455e749603d7562/docs/v0.1.0/evidence/orders/P06/README.md",
+    "state": "Implemented"
+  },
+  "P09": {
+    "commit": "fa90153a9939333aab23a723b72c72ec2a2b1f6d",
+    "note": "Emulator proof plus two independent reviews. Companion 32-bit slice layout repair c6235cbd is required. Physical hardware remains open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/fa90153a9939333aab23a723b72c72ec2a2b1f6d/docs/v0.1.0/evidence/orders/P09/README.md",
+    "state": "Implemented"
+  },
+  "P10": {
+    "commit": "e31bdb24a10c182d8ea2616ba1ae37399182e1c9",
+    "note": "Slime formatter, lint, manifest reader and compiler analysis passed corpus and independent graph checks. Clean bootstrap and final qualification remain open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/e31bdb24a10c182d8ea2616ba1ae37399182e1c9/docs/v0.1.0/evidence/orders/P10/README.md",
+    "state": "Implemented"
+  },
+  "Q07": {
+    "commit": "e0ff245041860524a6ca8317f7190471fb8db4ae",
+    "note": "2,015 inherited records. Candidate binding, validation and tests remain open.",
+    "proof": "https://github.com/robzilla1738/slime/commit/e0ff245041860524a6ca8317f7190471fb8db4ae",
+    "state": "Paused"
+  },
+  "S04": {
+    "note": "Check growable task frames in native and JIT paths",
+    "state": "Scope check pending"
+  },
+  "S07": {
+    "note": "Check source-level channel and task-scope composition",
+    "state": "Scope check pending"
+  },
+  "X05": {
+    "commit": "722391af7e417e3e586b758de127a7f2a9599934",
+    "note": "Nine checks, five GPU references and 260 replay ticks after correcting winding per connected shell. Midrange device proof remains open.",
+    "proof": "https://github.com/robzilla1738/slime/blob/722391af7e417e3e586b758de127a7f2a9599934/docs/v0.1.0/evidence/orders/X05/README.md",
+    "state": "Implemented"
+  },
+  "Y03": {
+    "commit": "070a28a9afc14da74cf5ae747357e0e5c5a30cee",
+    "note": "Slime model, browser and SwiftUI hosts. See the evidence for open functionality and hardware.",
+    "proof": "https://github.com/robzilla1738/slime/blob/070a28a9afc14da74cf5ae747357e0e5c5a30cee/docs/v0.1.0/evidence/orders/Y03/README.md",
+    "state": "Paused"
+  },
+  "Y08": {
+    "note": "Check piped child processes on Windows",
+    "state": "Scope check pending"
+  },
+  "Z01": {
+    "note": "Check unedited translation and test parity",
+    "state": "Scope check pending"
+  }
+}

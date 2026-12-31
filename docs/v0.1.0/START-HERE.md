@@ -1,13 +1,13 @@
-# Start the Slime v0.1.0 swarm
+# Resume the Slime v0.1.0 swarm
+
+Read [AGENTS.md](../../AGENTS.md) and the [current handoff](HANDOFF.md) on `v0.1.0/development`. The [feature tracker](FEATURES.md) and [qualification backlog](QUALIFICATION-BACKLOG.md) answer different questions. Check the live ledger before taking work.
 
 **One plan, one line of work.** v0.1.0 starts from [cdc18ee3](https://github.com/robzilla1738/slime/commit/cdc18ee3c36aed33e01f7665327025b71faa9d04), the head of `v0.0.10/integration`. Everything planned as 0.0.10 is stage 1 here, and there is no separate 0.0.10 release. No release, tag, distribution or outside message is authorized by this plan.
 
 - **The plan:** [roadmap](ROADMAP.md), [all 177 orders](INDEX.md) and [scorecard](SCORECARD.md)
 - **Why it looks this way:** [product brief](VISION.md), [coverage check](COVERAGE.md) and [what changed in the merge](CHANGES.md)
 - **For the project owner:** [prompt for the swarm](PROMPT.md) and [what needs people, hardware or money](OWNER-LIST.md)
-- **What is broken today:** [the audit](evidence/0.0.10/README.md)
-
-Read [AGENTS.md](../../AGENTS.md) before anything else. It holds the rules on nerfs, branches, tests and review.
+- **Original baseline** · [the audit](evidence/0.0.10/README.md)
 
 ## The coordinator's loop
 
@@ -15,22 +15,21 @@ Run these from the repository root. Python 3.11 and Git 2.38 or newer are enough
 
 ```sh
 python3 docs/v0.1.0/swarm.py verify
-python3 docs/v0.1.0/swarm.py init      # once, creates the shared branches and the ledger
 python3 docs/v0.1.0/swarm.py status
 python3 docs/v0.1.0/swarm.py batch     # orders that can run side by side now
 ```
 
-1. **Fill every free seat.** Start one agent for each order in `batch`, up to about one builder for every four processor cores and 15 GB of free disk for each. About 30 orders can run together at the start, so more agents than that would only wait. Give reviewers seats too, about one for every two builders. A queue of unreviewed work blocks everything behind it.
-2. **Give each agent** a fixed name, its own clone and this line: "Clone with `git clone -b v0.1.0/integration https://github.com/robzilla1738/slime`. Read AGENTS.md, then claim an order with `python3 docs/v0.1.0/swarm.py claim next`, finish it and submit it."
+1. **Check paused work first.** The default batch uses broad reservations and can be empty while explicit claims fit. Use the [verified scopes](HANDOFF.md#resume-these-three-in-parallel) to resume existing orders. Run independent work in parallel with about one builder per four cores and 15 GB free per builder. Reserve reviewer capacity.
+2. **Keep one repository.** Give each worker a fixed name and one isolated worktree with a separate build directory. Keep the coordinator on development. Claim through `swarm.py`, use the assigned branch and base, and preserve existing checkpoint commits.
 3. **Send each submitted order to a reviewer** with a different name. The best reviewer has never seen the author's reasoning.
 4. **Merge one accepted change at a time** into the branch the tool names. Wait for its checks before the next.
 5. **Look at `status` after each merge.** Free claims that expired, reuse their branch, and hand out what just opened.
 6. **Never wait on one order.** If something is stuck, record why with `release --reason`, move the agent on and come back with a fresh one.
 7. **Keep going** until `status` prints `FINISHED` or `AGENTS FINISHED`.
 
-**Resuming after an interruption** needs nothing special. The ledger and the branches hold everything. Run `status`, then go back to step 1.
+**After an interruption**, fetch the branch tips, check the live ledger and read the latest checkpoint evidence. Preserve every acceptance gate. Use focused checks for intermediate changes and reserve exhaustive verification for major integrations and final stabilization.
 
-### First hour
+### Historical first-hour sequence
 
 - **Freeze and judge.** [R01](work/R01.md) records the baseline and checks. [R02](work/R02.md) owns the failure corpus. [Q01](work/Q01.md) registers comparisons and [F01](work/F01.md) the product's expected answers. Give these to agents that won't build.
 - **Protect data.** [R03](work/R03.md) follows views through writes and moves. [R04](work/R04.md) fixes valid reborrows. [R05](work/R05.md) keeps temporary text alive. [R07](work/R07.md) handles rejected database rows. [R12](work/R12.md) protects documents.
@@ -42,12 +41,15 @@ python3 docs/v0.1.0/swarm.py batch     # orders that can run side by side now
 
 ## One order
 
-```sh
-python3 docs/v0.1.0/swarm.py claim next --agent maple
-python3 docs/v0.1.0/swarm.py show R05
-git fetch origin && git switch -c v0.1.0/work/R05-keep-temporary-text-alive origin/v0.1.0/integration
-# build it, prove it, write docs/v0.1.0/evidence/orders/R05/README.md, push, open the pull request
-python3 docs/v0.1.0/swarm.py submit R05 --agent maple --commit HEAD --evidence docs/v0.1.0/evidence/orders/R05/README.md
+For a paused order, use the [scoped claim and worktree instructions](HANDOFF.md#resume-these-three-in-parallel). For a fresh order, claim it first, then read the printed branch and base. Continue an existing branch whenever one is available. Run the following submission steps in that order's worktree after committing the implementation and fenced evidence. This example uses G08 and its assigned integration base.
+
+```fish
+git fetch origin
+git merge origin/v0.1.0/integration
+# Check the combined change and resolve any conflicts before pushing.
+git push -u origin HEAD
+# Open or update the order PR into the assigned base before submission.
+python3 -B docs/v0.1.0/swarm.py submit G08 --agent resume-g08 --commit HEAD --evidence docs/v0.1.0/evidence/orders/G08/README.md
 ```
 
 `claim` prints the exact branch name and where to start from. `submit` checks that the commit is pushed, that the evidence file is in it and that every changed file belongs to the claim. A claim lasts 12 hours. `renew` extends it, and an expired one can be taken over.
@@ -56,11 +58,14 @@ python3 docs/v0.1.0/swarm.py submit R05 --agent maple --commit HEAD --evidence d
 
 ## One review
 
+Pull the submitted branch in a clean worktree. Add cases only as new files in a `tests` directory. Return any other changes to the author. The following commands illustrate the two alternative decisions. Use only the one that applies.
+
 ```sh
-git fetch origin
-# in a clean clone: rerun the proof, read the change, attack it, merge it, push the base branch
-python3 docs/v0.1.0/swarm.py accept R05 --reviewer cedar --commit MERGED-COMMIT --evidence docs/v0.1.0/evidence/orders/R05/README.md
-python3 docs/v0.1.0/swarm.py return R05 --reviewer cedar --reason "native split() still traps on an empty string"
+git pull --ff-only
+# Verify independently. Accept only after the actual merge reaches the assigned base.
+python3 docs/v0.1.0/swarm.py accept G08 --reviewer cedar --commit MERGED-COMMIT --evidence docs/v0.1.0/evidence/orders/G08/README.md
+# Or return the order instead of merging it.
+python3 docs/v0.1.0/swarm.py return G08 --reviewer cedar --reason "Describe the failing case and include the evidence revision"
 ```
 
 `accept` refuses an author who reviews their own work, a commit that isn't in the base branch and a merge that holds anything beyond the submitted work and the reviewer's new test files.
