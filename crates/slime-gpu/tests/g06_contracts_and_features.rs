@@ -957,3 +957,327 @@ fn round2_probe_spoof_ptx_reflection_naga_and_f16() {
     let f16_ptx = emit_ptx(&f16_mod, "sm_80").unwrap();
     assert!(f16_ptx.contains(", 2;"), "native PTX .f16 must retain 2-byte stride:\n{f16_ptx}");
 }
+
+#[test]
+fn g06_d3d12_probe_is_honest_and_ptx_lowers_fields_vectors_and_valid_opcodes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let d3d_src = std::fs::read_to_string(root.join("runtime/slime-rt-gpu/slime_gpu_d3d12.c")).unwrap();
+    assert!(d3d_src.contains(".features_json = \"\","), "D3D12 PROBE must advertise zero features");
+    assert!(d3d_src.contains(".max_queues = 0,"), "D3D12 PROBE must advertise zero queues");
+    assert!(d3d_src.contains(".subgroup_size = 0,"), "D3D12 PROBE must advertise subgroup_size=0");
+    for fake in [
+        "storage_atomics_u32",
+        "storage_atomics_i32",
+        "storage_textures",
+        "indirect_dispatch",
+        "async_readback",
+        "timestamp_query",
+        "multi_queue",
+    ] {
+        assert!(!d3d_src.contains(fake), "D3D12 source must not advertise unimplemented feature `{fake}`");
+    }
+
+    // 1. Struct Field under Std140 (padded offsets: 0, 16, 32, 40) + Std430 Array<Struct> Assign/Read.
+    let mut mf = GpuModule::new("ptx_fields_vecs");
+    let cfg_s = mf.add_struct(GpuStructDef {
+        name: "Cfg".into(),
+        is_copy: true,
+        fields: vec![
+            GpuStructField { name: "count".into(), ty: GpuType::u32(), binding: None },
+            GpuStructField { name: "scale".into(), ty: GpuType::vec4(), binding: None },
+            GpuStructField { name: "bias".into(), ty: GpuType::f32(), binding: None },
+            GpuStructField { name: "pair".into(), ty: GpuType::vec2u(), binding: None },
+        ],
+    });
+    let cfg = mf.add_global(GpuGlobalVar {
+        name: "cfg".into(),
+        group: 0,
+        binding: 0,
+        space: GpuAddressSpace::Uniform,
+        ty: GpuType::Struct(cfg_s),
+        source_table: None,
+        source_column: None,
+    });
+    let out4 = mf.add_global(r2_rw_buf("out4", 1, GpuType::runtime_array(GpuType::vec4u())));
+    let out3 = mf.add_global(r2_rw_buf("out3", 2, GpuType::runtime_array(GpuType::vec3())));
+    let out_s = mf.add_global(r2_rw_buf("out_s", 3, GpuType::runtime_array(GpuType::Struct(cfg_s))));
+    let out_u = mf.add_global(r2_rw_buf("out_u", 4, GpuType::runtime_array(GpuType::u32())));
+    let smem = mf.add_workgroup_var("sm", GpuType::array(GpuType::atomic_u32(), 4));
+    mf.add_function(GpuFunction {
+        name: "ptx_fields_vecs".into(),
+        params: vec![
+            GpuParam {
+                mutable: false,
+                name: "gid".into(),
+                ty: GpuType::vec3u(),
+                binding: Some(GpuIoBinding::Builtin(GpuBuiltin::GlobalInvocationId)),
+            },
+            GpuParam {
+                mutable: false,
+                name: "lid".into(),
+                ty: GpuType::vec3u(),
+                binding: Some(GpuIoBinding::Builtin(GpuBuiltin::LocalInvocationId)),
+            },
+        ],
+        ret: GpuReturn { ty: GpuType::Unit, binding: None },
+        stage: Some(GpuStage::Compute),
+        workgroup_size: Some([32, 1, 1]),
+        body: vec![
+            GpuStmt::Let {
+                id: 0,
+                name: "gi".into(),
+                ty: GpuType::u32(),
+                init: r2_swz(0, 0),
+                mutable: false,
+            },
+            GpuStmt::Let {
+                id: 1,
+                name: "cnt".into(),
+                ty: GpuType::u32(),
+                init: GpuExpr::Field { base: Box::new(GpuExpr::Global(cfg)), index: 0 },
+                mutable: false,
+            },
+            GpuStmt::Let {
+                id: 2,
+                name: "ok".into(),
+                ty: GpuType::bool(),
+                init: GpuExpr::Binary {
+                    op: GpuBinaryOp::Lt,
+                    lhs: Box::new(GpuExpr::Local(0)),
+                    rhs: Box::new(GpuExpr::Local(1)),
+                },
+                mutable: false,
+            },
+            GpuStmt::Let {
+                id: 3,
+                name: "sc".into(),
+                ty: GpuType::vec4(),
+                init: GpuExpr::Field { base: Box::new(GpuExpr::Global(cfg)), index: 1 },
+                mutable: false,
+            },
+            GpuStmt::Let {
+                id: 4,
+                name: "bias".into(),
+                ty: GpuType::f32(),
+                init: GpuExpr::Field { base: Box::new(GpuExpr::Global(cfg)), index: 2 },
+                mutable: false,
+            },
+            GpuStmt::Let {
+                id: 5,
+                name: "pr".into(),
+                ty: GpuType::vec2u(),
+                init: GpuExpr::Field { base: Box::new(GpuExpr::Global(cfg)), index: 3 },
+                mutable: false,
+            },
+            GpuStmt::Let {
+                id: 6,
+                name: "bal".into(),
+                ty: GpuType::vec4u(),
+                init: GpuExpr::VectorCompose {
+                    size: GpuVecSize::Quad,
+                    scalar: GpuScalar::U32,
+                    args: vec![r2_u32(0)],
+                },
+                mutable: true,
+            },
+            GpuStmt::SubgroupBallot { predicate: Some(GpuExpr::Local(2)), result_local: 6 },
+            GpuStmt::If {
+                cond: GpuExpr::Unary { op: GpuUnaryOp::Not, expr: Box::new(GpuExpr::Local(2)) },
+                then_body: vec![GpuStmt::Assign {
+                    target: GpuPlace::global(out_u).index(GpuExpr::Local(0)),
+                    value: GpuExpr::Select {
+                        cond: Box::new(GpuExpr::Local(2)),
+                        then_val: Box::new(GpuExpr::Swizzle { base: Box::new(GpuExpr::Local(6)), components: vec![0] }),
+                        else_val: Box::new(GpuExpr::Swizzle { base: Box::new(GpuExpr::Local(6)), components: vec![1] }),
+                    },
+                }],
+                else_body: Vec::new(),
+            },
+            GpuStmt::Assign {
+                target: GpuPlace::global(out4).index(GpuExpr::Local(0)),
+                value: GpuExpr::Binary {
+                    op: GpuBinaryOp::Add,
+                    lhs: Box::new(GpuExpr::Index {
+                        base: Box::new(GpuExpr::Global(out4)),
+                        index: Box::new(GpuExpr::Local(0)),
+                    }),
+                    rhs: Box::new(GpuExpr::VectorCompose {
+                        size: GpuVecSize::Quad,
+                        scalar: GpuScalar::U32,
+                        args: vec![
+                            GpuExpr::Swizzle { base: Box::new(GpuExpr::Local(5)), components: vec![1] },
+                            GpuExpr::Local(1),
+                            GpuExpr::Swizzle { base: Box::new(GpuExpr::Local(6)), components: vec![0] },
+                            GpuExpr::Cast { expr: Box::new(GpuExpr::Local(4)), to: GpuScalar::U32 },
+                        ],
+                    }),
+                },
+            },
+            GpuStmt::Assign {
+                target: GpuPlace::global(out3).index(GpuExpr::Local(0)),
+                value: GpuExpr::VectorCompose {
+                    size: GpuVecSize::Tri,
+                    scalar: GpuScalar::F32,
+                    args: vec![
+                        GpuExpr::Swizzle { base: Box::new(GpuExpr::Local(3)), components: vec![2] },
+                        GpuExpr::Local(4),
+                        GpuExpr::Cast { expr: Box::new(GpuExpr::Local(0)), to: GpuScalar::F32 },
+                    ],
+                },
+            },
+            GpuStmt::Assign {
+                target: GpuPlace::global(out_s).index(GpuExpr::Local(0)).field(2),
+                value: GpuExpr::Local(4),
+            },
+            GpuStmt::Let {
+                id: 7,
+                name: "sh_v".into(),
+                ty: GpuType::u32(),
+                init: r2_u32(0),
+                mutable: true,
+            },
+            GpuStmt::Atomic {
+                target: GpuPlace::global(smem).index(r2_u32(0)),
+                op: GpuAtomicOp::Store,
+                value: r2_u32(7),
+                compare: None,
+                result_local: None,
+            },
+            GpuStmt::Atomic {
+                target: GpuPlace::global(smem).index(r2_u32(0)),
+                op: GpuAtomicOp::Load,
+                value: r2_u32(0),
+                compare: None,
+                result_local: Some(7),
+            },
+            GpuStmt::Atomic {
+                target: GpuPlace::global(smem).index(r2_u32(0)),
+                op: GpuAtomicOp::Or,
+                value: r2_u32(1),
+                compare: None,
+                result_local: None,
+            },
+            GpuStmt::Atomic {
+                target: GpuPlace::global(smem).index(r2_u32(0)),
+                op: GpuAtomicOp::Xor,
+                value: r2_u32(2),
+                compare: None,
+                result_local: None,
+            },
+            GpuStmt::Atomic {
+                target: GpuPlace::global(out_u).index(GpuExpr::Local(0)),
+                op: GpuAtomicOp::Exchange,
+                value: GpuExpr::Local(7),
+                compare: None,
+                result_local: None,
+            },
+            GpuStmt::Let {
+                id: 8,
+                name: "sg_v".into(),
+                ty: GpuType::u32(),
+                init: r2_u32(0),
+                mutable: true,
+            },
+            GpuStmt::If {
+                cond: GpuExpr::Local(2),
+                then_body: vec![GpuStmt::SubgroupShuffle {
+                    mode: GpuShuffleMode::ShuffleUp,
+                    value: GpuExpr::Local(0),
+                    lane_or_mask: Some(r2_u32(1)),
+                    result_local: 8,
+                }],
+                else_body: Vec::new(),
+            },
+            GpuStmt::Assign {
+                target: GpuPlace::global(out_u).index(GpuExpr::Local(0)),
+                value: GpuExpr::Binary {
+                    op: GpuBinaryOp::Add,
+                    lhs: Box::new(GpuExpr::Local(8)),
+                    rhs: Box::new(GpuExpr::Cast {
+                        expr: Box::new(GpuExpr::Cast {
+                            expr: Box::new(GpuExpr::Cast {
+                                expr: Box::new(GpuExpr::Literal(GpuLiteral::F16(0x3c00))),
+                                to: GpuScalar::F32,
+                            }),
+                            to: GpuScalar::I32,
+                        }),
+                        to: GpuScalar::U32,
+                    }),
+                },
+            },
+        ],
+    });
+    let ptx = emit_ptx(&mf, "sm_80").unwrap();
+    validate_ptx_text(&ptx, &["ptx_fields_vecs"]).unwrap();
+    assert!(ptx.contains(", 16;"), "Std140 vec4 offset 16 / vec3 stride 16 missing:\n{ptx}");
+    assert!(ptx.contains(", 32;"), "Std140 bias offset 32 missing:\n{ptx}");
+    assert!(ptx.contains(", 40;"), "Std140 vec2u offset 40 missing:\n{ptx}");
+    assert!(ptx.contains("ld.global.v4.f32"), "{ptx}");
+    assert!(ptx.contains("ld.global.v2.u32"), "{ptx}");
+    assert!(ptx.contains("ld.global.v4.u32"), "{ptx}");
+    assert!(ptx.contains("st.global.v4.u32"), "{ptx}");
+    assert!(ptx.contains("+4]") && ptx.contains("+8]"), "vec3 scalar stores missing:\n{ptx}");
+    assert!(ptx.contains("st.shared.release.cta.u32"), "{ptx}");
+    assert!(ptx.contains("ld.shared.acquire.cta.u32"), "{ptx}");
+    assert!(!ptx.contains(".shared.acquire.gpu"), "{ptx}");
+    assert!(!ptx.contains(".shared.release.gpu"), "{ptx}");
+    assert!(ptx.contains("atom.shared.or.b32"), "{ptx}");
+    assert!(ptx.contains("atom.shared.xor.b32"), "{ptx}");
+    assert!(ptx.contains("atom.global.exch.b32"), "{ptx}");
+    assert!(ptx.contains("cvt.rzi.sat.u32.f32"), "{ptx}");
+    assert!(ptx.contains("cvt.rzi.sat.s32.f32"), "{ptx}");
+    assert!(ptx.contains("cvt.f32.f16"), "{ptx}");
+    assert!(!ptx.contains("cvt.rn.f32.f16"), "{ptx}");
+    assert!(!ptx.contains("cvt.rn.u32.s32"), "{ptx}");
+    assert!(ptx.contains("shfl.sync.up.b32"), "{ptx}");
+    assert!(!ptx.contains(".reg .pred %p<32>;"), "{ptx}");
+    // Verify no `.pred` register is ever passed to integer/memory instructions or setp source operands.
+    for line in ptx.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("setp.ne.u32 ") {
+            for src in rest.split(',').skip(1) {
+                assert!(!src.contains("%p"), "predicate reg used as setp src: {t}\n{ptx}");
+            }
+        } else if t.starts_with("and.b32 ") || t.starts_with("or.b32 ") || t.starts_with("xor.b32 ") || t.starts_with("st.") {
+            assert!(!t.contains("%p"), "predicate reg used in non-pred op: {t}\n{ptx}");
+        }
+    }
+
+    // 2. Honest E_GPU_UNSUPPORTED on unimplemented PTX struct f16 field & vec f16 buffers.
+    let mut bad_f16_s = GpuModule::new("ptx_bad_f16_s");
+    let hs = bad_f16_s.add_struct(GpuStructDef {
+        name: "H".into(),
+        is_copy: true,
+        fields: vec![GpuStructField { name: "h".into(), ty: GpuType::f16(), binding: None }],
+    });
+    let hg = bad_f16_s.add_global(GpuGlobalVar {
+        name: "h".into(),
+        group: 0,
+        binding: 0,
+        space: GpuAddressSpace::Uniform,
+        ty: GpuType::Struct(hs),
+        source_table: None,
+        source_column: None,
+    });
+    let ho = bad_f16_s.add_global(r2_rw_buf("o", 1, GpuType::runtime_array(GpuType::f16())));
+    bad_f16_s.add_function(GpuFunction {
+        name: "k".into(),
+        params: vec![GpuParam {
+            mutable: false,
+            name: "gid".into(),
+            ty: GpuType::vec3u(),
+            binding: Some(GpuIoBinding::Builtin(GpuBuiltin::GlobalInvocationId)),
+        }],
+        ret: GpuReturn { ty: GpuType::Unit, binding: None },
+        stage: Some(GpuStage::Compute),
+        workgroup_size: Some([1, 1, 1]),
+        body: vec![GpuStmt::Assign {
+            target: GpuPlace::global(ho).index(r2_swz(0, 0)),
+            value: GpuExpr::Field { base: Box::new(GpuExpr::Global(hg)), index: 0 },
+        }],
+    });
+    assert_eq!(emit_ptx(&bad_f16_s, "sm_80").unwrap_err().kind, GpuErrorKind::Unsupported);
+}

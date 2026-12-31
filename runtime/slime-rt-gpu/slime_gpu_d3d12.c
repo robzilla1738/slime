@@ -2,10 +2,10 @@
  * Direct3D 12 native runtime for Slime (`slime-gpu` G06).
  *
  * On Windows x86-64/ARM64 with the Windows SDK (`d3d12.lib`, `dxgi.lib`, `d3dcompiler.lib`):
- *   - Enumerates DXGI hardware adapters (distinguishing discrete, integrated, and WARP software).
- *   - Creates ID3D12Device + multiple ID3D12CommandQueues (direct/compute) + ID3D12Fence.
- *   - Compiles HLSL via D3DCompile with strict error propagation (zero CPU fallback).
- *   - Reports DXGI_ERROR_DEVICE_REMOVED / E_GPU_DEVICE_LOST and supports RECOVER.
+ *   - Enumerates DXGI hardware adapters (distinguishing discrete and integrated).
+ *   - Creates ID3D12Device + ID3D12CommandQueues (compute) + ID3D12Fence.
+ *   - Implements PROBE (zero advertised features/queues until dispatch lands), FAULT, RECOVER.
+ *   - Returns E_GPU_UNSUPPORTED for buffer/texture/shader/dispatch/wait commands (no CPU fallback).
  *
  * On non-Windows hosts this compiles cleanly and reports `E_GPU_UNSUPPORTED` on every command.
  */
@@ -80,10 +80,9 @@ static void probe_d3d12(void) {
         .max_workgroup_x = 1024,
         .max_workgroup_y = 1024,
         .max_workgroup_z = 64,
-        .max_queues = SLIME_GPU_MAX_QUEUES,
-        .subgroup_size = 32,
-        .features_json = "\"storage_atomics_u32\",\"storage_atomics_i32\",\"storage_textures\","
-                         "\"indirect_dispatch\",\"async_readback\",\"timestamp_query\",\"multi_queue\"",
+        .max_queues = 0,
+        .subgroup_size = 0,
+        .features_json = "",
     };
     slime_gpu_print_probe_json(&p);
 }
@@ -110,7 +109,7 @@ int main(void) {
             continue;
         }
         slime_gpu_reply_err(SLIME_GPU_ERR_UNSUPPORTED,
-                            "full D3D12 dispatch requires a verified Windows D3D12 physical host run");
+                            "D3D12 implements PROBE/FAULT/RECOVER only; buffer/shader/dispatch not implemented");
     }
     return 0;
 }
