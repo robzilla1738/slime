@@ -240,18 +240,91 @@ To close the remaining raised-bar gap (same compiled program parking at `< 1,070
   - `slime-cli`: `contracts_v007_sync` **4/4**, `review_v01_check_vs_build_adversarial` **6/6**, `s02_loopback_and_cli` **2/2**, `s02_review_cli_blind` **3/3**.
 - **Remaining PR-3 Scope (Honest Disclosure):** Native LLVM and Cranelift JIT still lower suspending functions onto fiber/task runtimes (`slime-rt-tasks` / `slime-tasks`, already `224.4 B/task` C and `96.0 B/task` approx / `425.5 B/task` isolated RSS / `~693 B/task` full-suite RSS Rust at `1M` parked tasks) rather than shared `slime-lower` heap-frame state machines; moving `wasm_coro`-style heap-frame lowering up into `slime-lower` for native/JIT zero-fiber mode remains PR-3.
 
-## Cand #6 / #7 Refresh (`v0.1.0/fix/s04-1m-and-readme` off `6788a5b2`)
+## Cand #6 / #7 Refresh
 
-- **Scope:** Zero C lines added (`runtime/slime-rt-tasks` untouched; `FULL_RUNTIME_RATCHET_LINES` = `46,397` on Cand #6 `6788a5b2`).
-- **Merged updates since Closure PR-2 draft above:**
-  1. **PR #268 R2 (`e3097115`):** added 3 regression tests (`poisoned_lock_parked_waiters_never_enter_critical_section`, `non_plain_dst_dead_after_suspend_spills_at_o0_and_o2`, `cancelled_scope_set_deadline_then_advance_clock_terminates`), bringing `crates/slime-llvm/tests/s04_wasm_heap_frames.rs` from `4` to **`7/7`**.
-  2. **PR #290 (`ebec74c3`):** updated `conformance/table.toml` and `conformance/TABLE.md` cells `library.op.408` (`ChanRecvWait`) and `library.op.409` (`ChanSendWait`) on `wasm` from `refused:E0426` to `works`.
-  3. **PR #294 (`3d766101`):** pure mechanical split (`h10_split_layout`) of `crates/slime-llvm/src/calls/wasm_coro.rs` (`-> wasm_coro.rs + wasm_coro/plan.rs`) and `crates/slime-llvm/src/runtime/conc.rs` (`-> conc.rs + conc/scope.rs`).
-  4. **PR #298 (`051c9f98`):** removed stale `E0426` expectations from `bench/v008/conformance/{channels.py,channels_audit.py,README.md}`, `bench/v008/semantics/run.mjs`, and `bench/v008/verify/semantic_evidence.py`, executing `web_parked.wasm` (`64/64` probes / `512` observations), `pass/delayed` (`{ result: 13 }`), and `trap/cancel` (`{ trap: "unreachable" }`).
-- **Rust `1M` parked-task hardening (`crates/slime-tasks/tests/s04_scale_and_fairness.rs`):**
-  - Baseline Cand #6 `6788a5b2` (E2B `ix9hpvul09eiplag5yidq`, `slime-linux-x64-v2`, auto-killed): isolated `one_million_parked_tasks_under_1gb` measured `approx=91.55 MiB (96.0 B/task)`, `committed=91.55 MiB`, **`rss_delta=405.79 MiB` (`425.5 B/task`)**, **`hwm=406.90 MiB`** (`park=1288.9ms`, `drain=1237.1ms`); full `s04_scale_and_fairness` (`8/8`, `3.07s`) measured `approx=91.55 MiB (96.0 B/task)`, `committed=91.55 MiB`, **`rss_delta=661.15 MiB`**, **`hwm=662.26 MiB`** (`park=1494.3ms`, `drain=1151.9ms`).
-  - Strengthened `one_million_parked_tasks_under_1gb` on Linux to fail closed if `VmRSS` cannot be read, if `VmRSS` delta `>= 1 GiB`, or if `VmHWM >= 1 GiB` (previously asserted only `approx < 1 GiB`). Verified on E2B `i7fj4vhcoktyt1aicvgob` (`slime-linux-x64-v2`, auto-killed): `clippy -p slime-tasks --all-targets -- -D warnings` 0w/0e, isolated `1M` `rss_delta=405.79 MiB` / `hwm=406.90 MiB` (`park=1181.1ms`, `drain=1124.1ms`), full `s04_scale_and_fairness` **8/8** (`rss_delta=406.08 MiB` / `hwm=661.41 MiB`).
-- **Remaining unmet bullets in `docs/v0.1.0/work/S04.md` (honestly open):**
-  - Shared `slime-lower` heap-frame state-machine lowering for native LLVM and Cranelift JIT.
-  - `100,000` live sockets on multi-host hardware (`s04_stream_scaling` covers `4,400` loopback slots past the old `4,096` cap).
-  - Sanitizer runs of `s04_concurrency_scorecard` executed at `100k` tasks / `256` fibers, not `1M`.
+The one-million-task test at `6788a5b2` checked the pool's allocation estimate.
+[PR #314](https://github.com/robzilla1738/slime/pull/314) added two Linux process measurements at `109df1ab`.
+Review found that a missing or invalid `VmHWM` value could pass as zero.
+The regression at `82e00221` reproduced the zero-reading error.
+
+At `3de09376`, Linux must report a positive `VmRSS` before and after parking and a
+positive `VmHWM` after parking. Missing fields, duplicate readings, invalid numbers,
+zero, overflow, unexpected units and trailing tokens fail the test. The estimate,
+RSS increase and process high-water mark must each stay strictly below 1 GiB.
+The test still requires one million live parked tasks and an empty pool after draining.
+
+### Linux measurements recorded before the review fix
+
+The original E2B runs used `slime-linux-x64-v2`. The isolated run executes only
+the one-million-task test. The full suite shares a process with other tests,
+so its peak includes allocations from those tests. Each run estimated 91.55 MiB
+and committed 91.55 MiB for the pool, or 96.0 B per task.
+
+| Revision | E2B sandbox | Run | RSS increase (MiB) | Peak RSS (MiB) | Park (ms) | Drain (ms) |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `6788a5b2` | `ix9hpvul09eiplag5yidq` | Isolated | 405.79 | 406.90 | 1288.9 | 1237.1 |
+| `6788a5b2` | `ix9hpvul09eiplag5yidq` | Full, 8/8 | 661.15 | 662.26 | 1494.3 | 1151.9 |
+| `109df1ab` | `i7fj4vhcoktyt1aicvgob` | Isolated | 405.79 | 406.90 | 1181.1 | 1124.1 |
+| `109df1ab` | `i7fj4vhcoktyt1aicvgob` | Full, 8/8 | 406.08 | 661.41 | — | — |
+
+The isolated baseline RSS increase was 425.5 B per task. The full baseline suite
+ran in 3.07 s. The second sandbox also passed strict Clippy.
+
+### Candidate 7 verification
+
+On macOS arm64, the parser test passed for both memory fields. The isolated
+one-million-task run parked in 2693.9 ms and drained in 2160.8 ms. The complete
+suite passed 9/9 in 5.59 s, including the 500,000-task control. The million-task
+estimate and commitment were both 91.55 MiB. Strict Clippy passed. Fresh Linux
+CI is still required to verify the live process measurements after the fix.
+
+Run the same commands in each checkout to compare the isolated case and full suite.
+Only Linux reads `/proc/self/status`.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=3
+cargo test --locked -p slime-tasks --test s04_scale_and_fairness one_million_parked_tasks_under_1gb -- --exact --nocapture
+cargo test --locked -p slime-tasks --test s04_scale_and_fairness -- --nocapture
+cargo clippy --locked -p slime-tasks --all-targets -- -D warnings
+```
+
+### Wasm and runtime history
+
+- PR #268 R2 (`e3097115`) added regression coverage for poisoned lock waiters,
+  non-plain destinations after suspension, and cancellation with deadlines.
+  All seven heap-frame tests passed again on macOS arm64.
+- PR #290 (`ebec74c3`) marked `library.op.408` and `library.op.409` as working
+  on Wasm for channel receive and send waits.
+- PR #294 (`3d766101`) split Wasm coroutine planning and concurrency scopes
+  into separate modules.
+- PR #298 (`051c9f98`) replaced the stale `E0426` expectation with parked Wasm
+  execution. The recorded result was 64 channel probes, 512 observations,
+  a result of 13 for `pass/delayed` and an unreachable trap for `trap/cancel`.
+
+The task runtime C sources are unchanged from Candidate 6. The full-runtime
+limit at that revision was 46,397 lines. To inspect the history and run
+the Wasm suite, use the repository root.
+
+```sh
+git diff --exit-code 6788a5b2 -- runtime/slime-rt-tasks
+git grep TRUSTED_C_FULL_RUNTIME_RATCHET_LINES 6788a5b2 -- crates/slime-mir/src/trusted/mod.rs
+git show --stat e3097115 ebec74c3 3d766101 051c9f98
+grep -A 18 -E 'id = "library.op.40[89]"' conformance/table.toml
+cargo test --locked -p slime-llvm --test s04_wasm_heap_frames
+```
+
+Reproduce the historical channel and semantics probes separately.
+
+```sh
+scratch=$(mktemp -d)
+cargo build --locked -p slime-cli
+python3 -B bench/v008/conformance/channels.py --slime target/debug/slime --out "$scratch/channels"
+python3 -B bench/v008/conformance/channels_audit.py --slime target/debug/slime --out "$scratch/channels" --self-test
+node bench/v008/semantics/run.mjs target/debug/slime "$scratch/semantics"
+```
+
+### Remaining S04 work
+
+- Shared heap-frame state-machine lowering in `slime-lower` for native LLVM and Cranelift JIT.
+- A 100,000-socket run on multiple hosts. `s04_stream_scaling` covers 4,400 loopback slots past the previous 4,096 cap.
+- Sanitizer evidence at one million tasks. Earlier `s04_concurrency_scorecard` runs used 100,000 tasks and 256 fibers.
