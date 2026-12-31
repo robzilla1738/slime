@@ -659,7 +659,22 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {},
+ "active": {
+  "Z06": {
+   "agent": "helium-g08",
+   "branch": "v0.1.0/work/Z06-drive-every-stretch-target",
+   "commit": "470bd5569d03f69949513a0a0828be0c416066ba",
+   "evidence": "docs/v0.1.0/evidence/orders/Z06/README.md",
+   "returned": "Blind adversarial tests (bench/v010/tests/test_review_maple_z06_adversarial.py) caught 4 fail-closed defects in Z06's validator/verifier: (1) protocol.py HEX40_RE/HEX64_RE use '$' instead of '\\Z'/fullmatch, accepting trailing '\\n' (e.g. 'a'*40+'\\n'); (2) protocol.py SECRET_OR_PII_RE is case-sensitive on paths, letting 'c:\\users\\alice\\work' bypass PII rejection; (3) verify_moonshot.py only checks '| {gid} |' presence in OWNER-DECISION-DOSSIER.md, accepting a spoofed dossier flipping A25 from not_met to met (with refreshed manifest); (4) verify_moonshot.py skips '*.pyc' before symlink checking, accepting symlinked 'evil.pyc'. Minor accuracy note: A15 attributes orbit.wasm (739 B/431 B) under X09 when that measurement is X06.",
+   "since": "2026-12-31T22:45:22Z",
+   "submitted": "2026-12-31T22:50:21Z",
+   "until": "2027-01-01T10:53:41Z",
+   "writes": [
+    "bench/v010/moonshot",
+    "docs/v0.1.0/evidence/orders/Z06"
+   ]
+  }
+ },
  "held": {},
  "provisional": {
   "B05": {
@@ -1411,18 +1426,5 @@
    "second": "helium-birch"
   }
  },
- "review": {
-  "Z06": {
-   "agent": "helium-g08",
-   "branch": "v0.1.0/work/Z06-drive-every-stretch-target",
-   "commit": "470bd5569d03f69949513a0a0828be0c416066ba",
-   "evidence": "docs/v0.1.0/evidence/orders/Z06/README.md",
-   "since": "2026-12-31T22:45:22Z",
-   "submitted": "2026-12-31T22:50:21Z",
-   "writes": [
-    "bench/v010/moonshot",
-    "docs/v0.1.0/evidence/orders/Z06"
-   ]
-  }
- }
+ "review": {}
 }
