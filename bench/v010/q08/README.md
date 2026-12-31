@@ -25,6 +25,6 @@ Run the repository's incremental DB and live Cranelift swap harnesses in `--rele
 
 ```sh
 cargo test --locked --offline --release -p slime-cranelift --test b04_dev_engine -- --nocapture
-cargo test --locked --offline --release -p slime-db --test v05_proof_first v05_stage_breakdown_100k -- --nocapture
+cargo test --locked --offline --release -p slime-db --test v05_proof_first v05_stage_breakdown_100k -- --ignored --nocapture
 cargo test --locked --offline --release -p slime-db --test v05_proof_first v05_cold_scaling_and_4m_benchmark -- --ignored --nocapture
 ```

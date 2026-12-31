@@ -11,7 +11,7 @@
 - **Host:** `Darwin 27.3.0 arm64` (Apple M5 Max, 18 CPUs, `quiet_host: false` — active multi-agent swarm host)
 - **Slime:** `slime 0.0.10` built in `--release` from `874cd870` (`sha256: a89b5ac22280ad3155f3b27e6bd94b77e7e4868693daacc05551a3f29947675e`)
 - **Rust:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`
-- **Blood:** `blood 0.0.19 (#54f5e63e, store vintage #c0ae8ad1)` *(note: differs from Q01 register's pinned `0.0.22`)*
+- **Blood:** `blood 0.0.19 (#54f5e63e, store vintage #c0ae8ad1)` *(note: differs from Q01 register's pinned `0.0.22`; both `0.0.19` and `0.0.27` are present locally)*
 - **Python:** `3.15.3`
 
 ## Deliverables
@@ -33,11 +33,11 @@ cargo test --locked --offline --release -p slime-db --test v05_proof_first v05_c
 
 Observed results:
 - `run_q08.py`: **`Q08_TRIALS_OK count=90 withheld=True out=results.json`** (exit `0`, 100% `clean_parity_exact: true`, all negative controls rejected before repair).
-- `verify_q08.py --controls`: **`Q08_VERIFY_AND_CONTROLS_OK (5/5 tamper controls rejected)`** (exit `0`, zero personal paths).
+- `verify_q08.py --controls`: **`Q08_VERIFY_AND_CONTROLS_OK (14/14 tamper controls rejected)`** (exit `0`, duplicate JSON keys, cross-language/expected stdout SHA, `total_ms` phase sum, finiteness/positivity, `summary` recomputation, `(language, scenario, mode, round)` uniqueness/bijection, extra `source_hashes` keys, `manifest_sha256`, and Unix/Windows personal paths enforced).
 
 ### 5-Scenario Matched Trials (`results-macos-arm64.json`, exploratory, `withheld=True`)
 
-*Note: `max_rss_bytes` uses `resource.getrusage(RUSAGE_CHILDREN).ru_maxrss`, which is a cumulative process-lifetime high-water mark (`227.5 MB` -> `289.0 MB` across all 90 trials), not isolated per-language RSS.*
+*Note: `max_rss_bytes` uses `resource.getrusage(RUSAGE_CHILDREN).ru_maxrss`, which is a cumulative process-lifetime high-water mark: raw `trials` start at `71.8 MB` on trial 0 and `115.0 MB` on trial 1, and `summary` cells span `227.5–289.0 MB` in decimal MB across all 90 trials — not isolated per-language RSS.*
 
 | Scenario | Mode | Slime p50/p95 ms | Rust p50/p95 ms | Blood p50/p95 ms |
 | --- | --- | ---: | ---: | ---: |

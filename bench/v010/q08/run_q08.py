@@ -557,6 +557,16 @@ def main() -> int:
                     "all_clean_parity_exact": all(r["clean_parity_exact"] for r in rows),
                 }
 
+    tools_info: dict[str, str] = {"python_version": platform.python_version()}
+    if "slime" in langs:
+        tools_info["slime_sha256"] = sha256_file(Path(slime_bin))
+        tools_info["slime_version"] = tool_version([slime_bin, "--version"])
+    if "rust" in langs:
+        tools_info["rustc_version"] = tool_version(["rustc", "--version"])
+        tools_info["cargo_version"] = tool_version(["cargo", "--version"])
+    if "blood" in langs:
+        tools_info["blood_version"] = tool_version(["blood", "--version"])
+
     report = {
         "schema": "slime.q08.change_to_result.v1",
         "git_commit": git_sha,
@@ -567,14 +577,7 @@ def main() -> int:
             "cpu_count": os.cpu_count(),
             "quiet_host": bool(args.quiet_host),
         },
-        "tools": {
-            "slime_sha256": sha256_file(Path(slime_bin)),
-            "slime_version": tool_version([slime_bin, "--version"]),
-            "rustc_version": tool_version(["rustc", "--version"]),
-            "cargo_version": tool_version(["cargo", "--version"]),
-            "blood_version": tool_version(["blood", "--version"]),
-            "python_version": platform.python_version(),
-        },
+        "tools": tools_info,
         "source_hashes": {
             f"{lang}/{p.relative_to(base_dir / f'{lang}_svc').as_posix()}": sha256_file(p)
             for lang in langs
