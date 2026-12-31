@@ -8,7 +8,7 @@ type_projection_version = 1
 [[package]]
 name = "bootstrap"
 version = "0.1.0"
-source = "sha256:57047fe0f6cc8450336f063f7befe33c68e565fbeaae7fbe263c0c55c64f3a12"
-sha256 = "57047fe0f6cc8450336f063f7befe33c68e565fbeaae7fbe263c0c55c64f3a12"
+source = "sha256:6b132a2b70679095edc3d5b1d30910cd1849a2370eecfebdcdab34b886b440eb"
+sha256 = "6b132a2b70679095edc3d5b1d30910cd1849a2370eecfebdcdab34b886b440eb"
 dependencies = []
 origin = "path"
