@@ -615,7 +615,7 @@ struct SnapshotView<'a> {
 
 impl SnapshotView<'_> {
     fn intervals(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.ranges.chunks_exact(16).filter_map(|record| {
+        self.ranges.as_chunks::<16>().0.iter().filter_map(|record| {
             let lo = read_u64_le(record);
             let hi = read_u64_le(&record[8..]);
             (lo <= hi).then_some((lo, hi))
@@ -1508,12 +1508,12 @@ impl ReplicatedStoreNode {
                 if let Some(snap) = decode_snapshot(&sbytes, check_snap_crc) {
                     self.base_index = snap.base_index;
                     self.base_term = snap.base_term;
-                    for (slot, bytes) in self.kv.iter_mut().zip(snap.kv.chunks_exact(8)) {
+                    for (slot, bytes) in self.kv.iter_mut().zip(snap.kv.as_chunks::<8>().0) {
                         *slot = read_u64_le(bytes);
                     }
                     self.dedup_max = snap.dedup_max;
                     self.dedup_ranges.extend(snap.intervals());
-                    for record in snap.replies.chunks_exact(32) {
+                    for record in snap.replies.as_chunks::<32>().0 {
                         let req_id = read_u64_le(record);
                         let index = read_u64_le(&record[8..]);
                         let term = read_u64_le(&record[16..]);
