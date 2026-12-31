@@ -40,7 +40,7 @@ Provisional acceptances with open checks or missed targets are **never** counted
 
 | Workflow | Run | Status (`06:49Z`) | Key Watches |
 | --- | --- | --- | --- |
-| **CI** (`ci.yml`) | [52918612778](https://github.com/robzilla1738/slime/actions/runs/52918612778) | `queued` | Watch all 4 OSes (`WinMSVC` after `#218/#246/#248/#251/#257`, `macOS ARM64` offline kit, `Linux x86-64`, `macOS Intel`), `p05-rustdoc` (`+4` tests from `#225`!), `Desktop packaging` (valid PE fixture `#248`), `Cross-OS deterministic .wasm`. |
+| **CI** (`ci.yml`) | [52918612778](https://github.com/robzilla1738/slime/actions/runs/52918612778) | `queued` | Watch all 4 OSes (`WinMSVC` `163 -> ?` after `#218/#246/#248/#251/#257`, `macOS ARM64` `11.40 MB` & `linux` `13.62 MB` kits, `Linux x86-64`, `macOS Intel`), `p05-rustdoc` (`73/73` target from `#225`!), `Desktop packaging` (valid PE fixture `#248`), `Cross-OS deterministic .wasm`. |
 | **Linux performance comparison** (`r18-performance.yml`) | [52918612767](https://github.com/robzilla1738/slime/actions/runs/52918612767) | `queued` | Watch GHA `compiler_bytes` (E2B `36.98 MB`), `order_service.release_build_ms` (`#230` `-9.9%`), `order_service.check_ms` (`#240` skipped `PackageInterface::from_graph`), frozen + paired verdicts! |
 | **Linux candidate qualification** (`qualify-linux.yml`) | [52918615247](https://github.com/robzilla1738/slime/actions/runs/52918615247) | `queued` | Dispatched with `-f candidate=f5646d35facf6738202c7e4f43ab40d6a540588f` — watch Step 14 -> **`controls-0..7`**. |
 | **v0.1.0 plan** (`v010-plan.yml`) | [52918612679](https://github.com/robzilla1738/slime/actions/runs/52918612679) | `queued` | `Plan, no nerfs and claims`. |
@@ -48,7 +48,7 @@ Provisional acceptances with open checks or missed targets are **never** counted
 ### Candidate #2 Final Reference Outcomes (`dcf92ece`, Superseded by Cand #3)
 - `v0.1.0 plan` [52894363297](https://github.com/robzilla1738/slime/actions/runs/52894363297): **SUCCESS**; `E06 Windows` [52894363279](https://github.com/robzilla1738/slime/actions/runs/52894363279): **SUCCESS**.
 - `R18` [52894363316](https://github.com/robzilla1738/slime/actions/runs/52894363316): **`frozen reference verdict: []` (17/17 PASS!)**, `compiler_bytes=36,618,744 B` (`-10.08%` vs `40,722,312 B`); only 2 paired misses remained (`order_service.check_ms +3.5%`, `order_service.release_build_ms +7.3%`) — both targeted by Cand #3 PRs `#240` & `#230`!
-- `CI` [52894363294](https://github.com/robzilla1738/slime/actions/runs/52894363294): **SUCCESS** on `P05 nightly rustdoc JSON (58/58)`, `Cross-compile`, and all 4 `CI self-check`s; failures on `WinMSVC`/`Linux`/`macOS ARM64`/`Desktop pkg` (`ticket28_package` dummy DLL)/`Win clean-install` were targeted by Cand #3 `#218/#246/#248/#250/#251/#255/#257/#258`. `macOS Intel` cancelled.
+- `CI` [52894363294](https://github.com/robzilla1738/slime/actions/runs/52894363294): **SUCCESS** on `P05 nightly rustdoc JSON (58/58)`, `Cross-compile`, all 4 `CI self-check`s, and **`MacARM64` 7 apps + `release perf gate` + byte-identical `order_policy.wasm`**; test-count trends improved to **`WinMSVC 197 -> 163`** and **`Linux 74 -> 62`** (remaining failures, `Desktop pkg` dummy DLL, and `Win clean-install` targeted by Cand #3 `#218/#246/#248/#250/#251/#255/#257/#258`). `macOS Intel` timed out/cancelled (`180m`).
 - `QL` [52894455518](https://github.com/robzilla1738/slime/actions/runs/52894455518): `completed/failure` (`controls-0..7` skipped).
 
 ---
@@ -76,15 +76,16 @@ Merged sequentially `--no-ff` onto `dcf92ece` -> **`f5646d35facf6738202c7e4f43ab
 
 ---
 
-## 4. Exact Owner Escalations (Decisions Needed — Zero Waivers Assumed)
+## 4. Exact 6 Owner Escalations (Decisions Needed — Zero Waivers Assumed)
 
 | # | Topic | Exact Evidence / Numbers | Decision Required |
 | --- | --- | --- | --- |
 | 1 | **`boat.dev` ban vs E2B conflict** | `#1347` hard `boat.dev` ban remains active; all Swarm runs use E2B `slime-linux-x64-v2` (`MAX_CONCURRENT=6`, auto-kill). | Clarify whether `boat.dev` stays banned permanently or may resume for extra Linux capacity. |
 | 2 | **`C01` `< 8,000` whole-runtime C vs `4,151L` core** | Core `runtime/slime-rt-c/` = **`4,151L` (`< 8,000` PASS)**; full counted `runtime/` = **`<= 46,181L`** after **`-948L`** Cand #3 PR-3a..3e cuts (OS/3P drivers alone ~35k–40kL). | Rule whether `< 8,000` applies strictly to core `slime-rt-c/` or requires rewriting all OS/subsystem drivers in Slime/Rust. |
-| 3 | **`R18` `macos-arm64` offline kit `10.83 MB` vs `10 MB`** | Check live Cand #3 `CI 52918612778` `macOS ARM64` step size after PRs `#230/#240` (`10.83 MB` on Cand #2, `~829 KB` over decimal `10,000,000 B`). | Either cut another `~850 KB` gz (font/binary) or explicitly approve a revised kit budget (none assumed). |
+| 3 | **`R18` offline kits `macos-arm64` `11.40 MB` & `linux` `13.62 MB` vs `10 MB`** | Cand #2 measured **`macos-arm64` `11.40 MB`** and **`linux` `13.62 MB`** vs the decimal **`10,000,000 B`** cap (recheck live Cand #3 `CI 52918612778` after `#230/#240`). | Either cut another `1.40–3.62 MB` gz (font/binary/payload) or explicitly approve a revised offline-kit budget (none assumed). |
 | 4 | **`R18` `8684357a` baseline provenance** | Cand #2 `R18 52894363316` already hit **`frozen reference verdict: []` (17/17 PASS!)**; `8684357a` source-blob mismatch remains documented in `R18/README.md`. | Confirm whether to keep `8684357a` as hard cap (now beaten on frozen!) or re-baseline against current equivalent source blobs. |
 | 5 | **`M01` `k19–k30` pure-`u32` GPU `< 1.3x` floor** | PR #199 R2 (`5d362dcb`) verified `0` diffs/`0` ULPs on M5 Max Metal 4 (`6B`+`4.29B`+`14.68M`), `-15.8%..-42.9%` on 7/12; `17/30` (`18/30` w/ `k13`) meet `< 1.3x`. | Authorize/supply 6-vendor GPU hardware runs for `ChipProofCertificate` native fast paths, or keep `k19–k30` honestly open as hardware-gated. |
+| 6 | **`C06` `0.0.10 -> 0.1.0` version bump, signing key & security contact** | `Cargo.toml:35` stays `0.0.10` while `docs/security/advisories/index.json` marks `affected: "<0.0.11"` (`slime upgrade --check` exits 1); `SECURITY.md:12-15` is `OPEN`; `SLIME_RELEASE_SIGNING_KEY` absent (`.github/workflows/release.yml:147,182-201`). | Authorize `0.0.10 -> 0.1.0` release bump, designate private security contact + address, and provision `SLIME_RELEASE_SIGNING_KEY` + pinned pubkey. |
 
 ---
 
@@ -108,7 +109,7 @@ All entries cite **Owner Decision `2026-12-30T18:24:19-06:00`**. All 44 ledger l
 | **P05** | `#225` | **`p05-rustdoc` PASSED `58/58` on Cand #2 + `+4` tests wired in `#225`!** Left: confirm Cand #3 `p05-rustdoc` green, `quote` offline dev-dep `trybuild`, quiet `ci_perf_guard.py`, Win/ARM64/macOS `reqwest` `system-configuration`, scorecards `A01–A03/A15/A16/A19/A21/A24–A26/A42`. *(Closest `MISSED TARGET` candidate to owner-reviewed closure once Cand #3 CI greens!)* | `VER/LED/EXT` |
 | **P07** | `#228` | `bind --cpp` CLI, Kotlin rich struct fields, Go `Array/Str/Slice` returns & composites merged! Left: `tinyxml2` zero-copy `string_view`/`vector`, thread affinity default, Mac Seatbelt + R5b, vendored C compiler approval, Win x64, Linux `swiftc`, scorecards. | `ENG/VER/LED/EXT` |
 | **P08** | `#222` | `--link`, `canonical_datalayout` delegation, trimmed reuse key, compiler content digest merged! Left: bundled cross-sysroots (`P08_MISSING_TOOLCHAIN`), `slime.graph.json` multi-node execution, metadata-only profiler, `package_toolchain.sh --verify`, real target machines + Mac/Win signing IDs. | `ENG/VER/LED/EXT` |
-| **R18** | `#230,#240` | **Cand #2 already beat frozen (17/17)!** `#230` (`-9.9%` `order_service` release) & `#240` (skip `PackageInterface::from_graph` in `check`) target the last 2 paired misses. Watch Cand #3 `R18 52918612767` + `macos-arm64` kit (`10.83 MB` vs `10 MB`, owner #3) + `8684357a` provenance (owner #4). | `VER/LED/EXT` |
+| **R18** | `#230,#240` | **Cand #2 already beat frozen (17/17)!** `#230` (`-9.9%` `order_service` release) & `#240` (skip `PackageInterface::from_graph` in `check`) target the last 2 paired misses. Watch Cand #3 `R18 52918612767` + `macos-arm64` (`11.40 MB`) & `linux` (`13.62 MB`) offline kits (vs `10 MB`, owner #3) + `8684357a` provenance (owner #4). | `VER/LED/EXT` |
 | **S04** | `#232` | Wasm VM task parking/seeded parity, 1M Rust parked test, README fixes merged! Left: compiler growable heap-frame lowering (`slime-lower`/LLVM/Cranelift), post-C03/C04 1M/`parked_readers`/perf, 100k live sockets multi-host, Win MSVC, scorecards. | `ENG/VER/LED/EXT` |
 | **S05** | `#229` | `TlsStream.poll_ready`, `TcpStream.peer_addr`, phased DNS connect + 3 conformance rows merged! Left: HTTP/3 & QUIC, bulk slice I/O (`/plaintext 0.88x`, `/json 0.87x`), C05 parser proofs, W05 fault matrix, `live_https_sites`, cross-OS/Wasm. | `ENG/VER/LED` |
 | **S07** | `#213,#216` | `tasks(deadline:)`, `race`, owned `Chan`, and contextual `select { ... }` all 4 backends merged! Left: handle-bearing `par for`, Wasm32 task parking, native C `par_for` pool, formal C `>= 3.60x`, Mac/Win/ARM64 runs, scorecards. | `ENG/VER/LED` |
@@ -148,8 +149,14 @@ All entries cite **Owner Decision `2026-12-30T18:24:19-06:00`**. All 44 ledger l
 
 ---
 
-## 6. Post-Cand #3 Immediate Follow-Up Actions
-1. **Monitor Cand #3 CI to completion (`52918612778`, `52918612767`, `52918615247`, `52918612679`)** — verify `R18` paired misses (`order_service.check_ms`, `order_service.release_build_ms`), `p05-rustdoc` (`62` tests), `WinMSVC` drop, `macOS ARM64` kit size, `Desktop packaging`, and `QL` **`controls-0..7`**.
-2. **Close stale GitHub PR stubs** already merged by exact SHA in Cand #3 (`#213, #214, #216, #242, #243, #249, #251`) after confirming merge provenance.
-3. **Refresh stale ledger notes** (only with verified Cand #3 CI facts — zero premature closures!) across all 44 provisional orders, prioritizing **`P05`, `C01`, `C05`, `R18`, `S05`, `S07`, `T07`, `X10`, `Y02`, `Z01`, `D05`, `G04`, `G01`, `R12`, `V03`, `X07`, `Y01`**.
-4. **Resolve the 5 Owner Escalations (Section 4)** to unblock final closure rulings on `C01`, `R18`, `M01`, and compute policy.
+## 6. Post-Cand #3 Active Candidate #4 Tracks & Immediate Actions
+1. **Monitor Cand #3 CI to completion (`52918612778`, `52918612767`, `52918615247`, `52918612679`)** — verify `R18` paired misses (`order_service.check_ms`, `order_service.release_build_ms`), `p05-rustdoc` (`73/73` target), `WinMSVC` drop (`163 -> ?`), `macOS ARM64` (`11.40 MB`) & `linux` (`13.62 MB`) offline kits, `Desktop packaging`, and `QL` **`controls-0..7`**.
+2. **Active Candidate #4 branches off `f5646d35` (`#2128`):**
+   - `p08-close-builder`: `v0.1.0/fix/bsd-ar-deterministic` (`MacIntel` BSD `ar` non-zero `uid=501`/`gid=20` in `bench/v06/selection/native-publication.py:42`).
+   - `c01-closure-lead`: `v0.1.0/fix/sanitizer-manifest-40` (audit & wire 40 unlisted runtime test files in `runtime/contracts/run_sanitizers.py`; keep ratchet `46,181`).
+   - `win64-abi-fixer`: `v0.1.0/fix/abi-pr3-extern-decl-and-win64` (`ops/module.rs:276-281` `extern_fns`, Win64 `vec2_t`/`ret_vec3`/`&[T]`, `uwtable(sync)` on 7 `emit_app_adapter` defs).
+   - `t07-s04-s05-lead`: `S04` PR-2 (growable heap-frame lowering slice for freestanding Wasm32 removing `E0426`).
+   - `ci-platform-team`: `MacIntel` `180m` timeout (`cargo-nextest` / sharding) + `7` `MacIntel`-only & `8` `MacARM64` failures.
+3. **Close stale GitHub PR stubs** already merged by exact SHA in Cand #3 (`#213, #214, #216, #242, #243, #249, #251`) after confirming merge provenance.
+4. **Refresh stale ledger notes** (only with verified Cand #3 CI facts — zero premature closures!) across all 44 provisional orders, prioritizing **`P05`, `C01`, `C05`, `R18`, `S05`, `S07`, `T07`, `X10`, `Y02`, `Z01`, `D05`, `G04`, `G01`, `R12`, `V03`, `X07`, `Y01`**.
+5. **Resolve the 6 Owner Escalations (Section 4)** to unblock final closure rulings on `C01`, `R18`, `M01`, `C06`, and compute policy.
