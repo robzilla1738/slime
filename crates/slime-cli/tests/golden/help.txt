@@ -42,6 +42,8 @@ Commands:
   run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|tiered|native] [--jit-verify] [--json]
                  [--record off|failed|all] [--record-policy TOML] [--record-out PATH]
                  [--record-clock] [--save-run [PATH]] [--no-record]
+                 [--device list|ios-sim|ios|android] [--app DIR] [--udid ID] [--serial ID]
+                 [--replay-pull PATH] [--dry-run]
     Execute a function (default main on the VM). Recording is off by default.
     Host files, TCP and SQLite need explicit grants, even with uses { Fs, Net, Db }.
       --grant-fs DIR              Read and write beneath an existing directory
@@ -51,6 +53,12 @@ Commands:
       --io-mode os|memory|recorded|failing  OS by default. Non-OS modes require VM or JIT.
       --record-io PATH            Save provider responses for offline replay (VM or JIT)
       --replay-io PATH            Supply the transcript for --io-mode recorded
+      --device TARGET             Deploy/list mobile host (list|ios-sim|ios|android)
+      --app DIR                   Mobile host directory (default apps/mobile_host)
+      --udid ID                   Target iOS Simulator or physical device UDID
+      --serial ID                 Target Android adb serial
+      --replay-pull PATH          Pull SLMRUN02 crash replay and open with slime open
+      --dry-run                   Validate store rules and print device plan only
     Examples
       slime run write.slime --io-mode os --grant-fs ./data
       slime run read.slime --grant-fs ./data --grant-fs-ro
@@ -61,6 +69,7 @@ Commands:
       slime run demo.slime --record all --record-policy record.toml --record-out demo.slimerun
       slime run demo.slime --record-clock --save-run clock.slimerun
       slime run demo.slime --no-record
+      slime run --device ios-sim --app ./mobile --udid booted --serial dev --replay-pull crash.slimerun --dry-run
     For built executables set SLIME_GRANT_FS_ROOT, SLIME_GRANT_FS_RO=1,
     SLIME_GRANT_NET or SLIME_GRANT_DB in the process environment.
   doc <file|dir|slime.toml> [--out DIR] [--check-examples] [--json]  Generate API docs and verify examples

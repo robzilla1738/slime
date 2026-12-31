@@ -31,7 +31,7 @@ pub enum BisimResult {
 }
 
 mod analysis;
-use analysis::{compute_entry_intervals, compute_live_in};
+use analysis::{compute_entry_intervals, compute_entry_lt_facts, compute_live_in};
 
 #[derive(Clone)]
 struct BlockState {
@@ -46,6 +46,8 @@ struct BlockState {
     global_epoch: u32,
     /// Block-entry `SymId -> Interval` snapshot so copies (`l8 = l5`) keep `l5`'s interval.
     entry_sym_intervals: std::collections::HashMap<SymId, Interval>,
+    /// Sound block-local `lhs < rhs` facts (same-width integer locals) proving `lhs + 1` safe.
+    lt_facts: BTreeSet<(LocalId, LocalId)>,
 }
 
 impl BlockState {
@@ -399,8 +401,10 @@ fn step_block_stmts(
                     .unwrap_or_else(|| "unit".into());
                 st.events.push(SymEvent::Drop { ty_key: tk, value: v });
                 st.asserted.clear();
+                st.lt_facts.retain(|&(a, b)| a != place.local && b != place.local);
             }
             Statement::Swap { a, b, .. } => {
+                st.lt_facts.clear();
                 let (Some(va), Some(vb)) = (
                     st.read_place(arena, f, a),
                     st.read_place(arena, f, b),
@@ -449,6 +453,7 @@ fn step_block_stmts(
                     elems: vec![st.heap_state],
                 });
                 st.asserted.clear();
+                st.lt_facts.clear();
             }
             Statement::Assign { place, rvalue, .. } => {
                 let dst_is_ref = place.is_plain_local()
@@ -552,7 +557,18 @@ fn step_block_stmts(
                                     },
                                     _ => false,
                                 };
-                                if !proved_safe {
+                                let rel_safe = !proved_safe
+                                    && *op == BinOp::CheckedAdd
+                                    && matches!(
+                                        rhs,
+                                        Operand::Const(ConstValue::I32(1) | ConstValue::U32(1) | ConstValue::I64(1) | ConstValue::U64(1))
+                                    )
+                                    && matches!(
+                                        lhs,
+                                        Operand::Copy(p) | Operand::Move(p)
+                                            if p.is_plain_local() && st.lt_facts.iter().any(|&(a, _)| a == p.local)
+                                    );
+                                if !proved_safe && !rel_safe {
                                     let ov = arena.make_overflow(*op, &tk, lv, rv);
                                     st.traps.push((TrapCode::IntegerOverflow, ov, st.events.clone()));
                                 }
@@ -721,9 +737,13 @@ fn step_block_stmts(
                 if !place.is_plain_local() {
                     // Indirect/projected write could alias a previously asserted local.
                     st.asserted.clear();
+                    st.lt_facts.clear();
+                } else {
+                    st.lt_facts.retain(|&(a, b)| a != place.local && b != place.local);
                 }
             }
             other => {
+                st.lt_facts.clear();
                 st.effect_epoch += 1;
                 let epoch = st.effect_epoch;
                 let encoded = {
@@ -787,6 +807,172 @@ fn step_block_stmts(
 }
 
 /// Checks lockstep CFG bisimulation across every reachable block of `(before_fn, after_fn)`.
+/// Independently verifies leading loop-invariant `Assert`s hoisted from a
+/// closed single-preheader loop header into the end of its sole `Goto(header)`
+/// preheader, returning `(before_header_skip_prefix, after_pre_keep_len)`.
+fn find_verified_hoisted_asserts(
+    before_fn: &Function,
+    after_fn: &Function,
+) -> (BTreeMap<BlockId, usize>, BTreeMap<BlockId, usize>) {
+    let mut skip_before_hdr = BTreeMap::new();
+    let mut trim_after_pre = BTreeMap::new();
+    if !before_fn.call_cleanup.is_empty()
+        || !before_fn.trap_cleanup.is_empty()
+        || !after_fn.call_cleanup.is_empty()
+        || !after_fn.trap_cleanup.is_empty()
+        || before_fn.blocks.len() != after_fn.blocks.len()
+        || before_fn.entry_block != after_fn.entry_block
+    {
+        return (skip_before_hdr, trim_after_pre);
+    }
+    let nblocks = before_fn.blocks.len();
+    let mut preds: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
+    for bb in &before_fn.blocks {
+        for s in bb.terminator.successors() {
+            preds.entry(s).or_default().push(bb.id);
+        }
+    }
+    let mut reachable = vec![false; nblocks];
+    let mut stack = vec![before_fn.entry_block];
+    while let Some(b) = stack.pop() {
+        if b.index() < nblocks && !reachable[b.index()] {
+            reachable[b.index()] = true;
+            stack.extend(before_fn.blocks[b.index()].terminator.successors());
+        }
+    }
+    let mut borrowed = BTreeSet::new();
+    for bb in &before_fn.blocks {
+        for s in &bb.stmts {
+            if let Statement::Assign {
+                rvalue: Rvalue::Borrow { place, .. } | Rvalue::Subslice { place, .. },
+                ..
+            } = s
+            {
+                borrowed.insert(place.local);
+            }
+        }
+    }
+    let assert_eq = |a: &Statement, b: &Statement| match (a, b) {
+        (
+            Statement::Assert { cond: ca, code: cda, .. },
+            Statement::Assert { cond: cb, code: cdb, .. },
+        ) => ca == cb && cda == cdb,
+        _ => false,
+    };
+
+    for hi in 0..nblocks {
+        let header = before_fn.blocks[hi].id;
+        if header == before_fn.entry_block || !reachable[hi] {
+            continue;
+        }
+        let Some(hpreds) = preds.get(&header) else { continue };
+        if hpreds.len() != 2 {
+            continue;
+        }
+        let (pre, latch) = if hpreds[0].index() < hi && hpreds[1].index() >= hi {
+            (hpreds[0], hpreds[1])
+        } else if hpreds[1].index() < hi && hpreds[0].index() >= hi {
+            (hpreds[1], hpreds[0])
+        } else {
+            continue;
+        };
+        if !reachable[pre.index()]
+            || !reachable[latch.index()]
+            || latch.index() >= nblocks
+            || !matches!(before_fn.blocks[pre.index()].terminator, Terminator::Goto(t) if t == header)
+            || !matches!(after_fn.blocks[pre.index()].terminator, Terminator::Goto(t) if t == header)
+            || trim_after_pre.contains_key(&pre)
+        {
+            continue;
+        }
+        let mut loop_closed = true;
+        for (bi, bb) in before_fn.blocks.iter().enumerate().take(latch.index() + 1).skip(hi) {
+            for s in bb.terminator.successors() {
+                let bad_latch = bi == latch.index() && s != header;
+                let bad_mid =
+                    bi != hi && bi != latch.index() && (s.index() < hi || s.index() > latch.index());
+                if bad_latch || bad_mid {
+                    loop_closed = false;
+                }
+            }
+        }
+        if !loop_closed {
+            continue;
+        }
+        let mut written = BTreeSet::new();
+        for bb in before_fn.blocks.iter().take(latch.index() + 1).skip(hi) {
+            for stmt in &bb.stmts {
+                match stmt {
+                    Statement::Assign { place, .. } => {
+                        written.insert(place.local);
+                    }
+                    Statement::Swap { a, b, .. } => {
+                        written.insert(a.local);
+                        written.insert(b.local);
+                    }
+                    Statement::CapabilityCall { dst: Some(p), .. }
+                    | Statement::TableRemove { dst: Some(p), .. }
+                    | Statement::TableSwapRemove { dst: Some(p), .. }
+                    | Statement::TableTake { dst: p, .. }
+                    | Statement::ColumnsPop { dst: Some(p), .. }
+                    | Statement::ColumnsRemove { dst: Some(p), .. }
+                    | Statement::ColumnsSwapRemove { dst: Some(p), .. }
+                    | Statement::ColumnsWithAt { dst: Some(p), .. } => {
+                        written.insert(p.local);
+                    }
+                    _ => {}
+                }
+            }
+            if let Terminator::Call { dst: Some(p), .. } = &bb.terminator {
+                written.insert(p.local);
+            }
+        }
+
+        let b_hdr = &before_fn.blocks[hi].stmts;
+        let a_pre = &after_fn.blocks[pre.index()].stmts;
+        let b_pre = &before_fn.blocks[pre.index()].stmts;
+        if a_pre.len() <= b_pre.len() {
+            continue;
+        }
+        let extra = a_pre.len() - b_pre.len();
+        let tail = &a_pre[b_pre.len()..];
+        let mut matched_indices = Vec::with_capacity(extra);
+        let mut ok = true;
+        let mut scan = 0usize;
+        for t_stmt in tail {
+            let Statement::Assert { cond, .. } = t_stmt else {
+                ok = false;
+                break;
+            };
+            let inv = match cond {
+                Operand::Const(_) => true,
+                Operand::Copy(p) | Operand::Move(p) if p.is_plain_local() => {
+                    !written.contains(&p.local) && !borrowed.contains(&p.local)
+                }
+                _ => false,
+            };
+            if !inv {
+                ok = false;
+                break;
+            }
+            while scan < b_hdr.len() && matches!(b_hdr[scan], Statement::Nop { .. }) {
+                scan += 1;
+            }
+            if scan >= b_hdr.len() || !assert_eq(&b_hdr[scan], t_stmt) {
+                ok = false;
+                break;
+            }
+            matched_indices.push(scan);
+            scan += 1;
+        }
+        if ok && matched_indices.len() == extra {
+            skip_before_hdr.insert(header, scan);
+            trim_after_pre.insert(pre, b_pre.len());
+        }
+    }
+    (skip_before_hdr, trim_after_pre)
+}
+
 pub fn check_cfg_bisimulation(
     before_mod: &Module,
     before_fn: &Function,
@@ -798,7 +984,10 @@ pub fn check_cfg_bisimulation(
     }
     let before_ivs = compute_entry_intervals(before_fn);
     let after_ivs = compute_entry_intervals(after_fn);
+    let before_lts = compute_entry_lt_facts(before_fn);
+    let after_lts = compute_entry_lt_facts(after_fn);
     let live_in = compute_live_in(before_fn);
+    let (skip_before_hdr, trim_after_pre) = find_verified_hoisted_asserts(before_fn, after_fn);
 
     let mut arena = SymArena::new();
     let mut visited: BTreeSet<(u32, u32)> = BTreeSet::new();
@@ -878,6 +1067,10 @@ pub fn check_cfg_bisimulation(
             effect_epoch: 0,
             global_epoch: 0,
             entry_sym_intervals: b_sym_ivs,
+            lt_facts: before_lts
+                .get(b_id.index())
+                .and_then(|v| v.clone())
+                .unwrap_or_default(),
         };
         let mut a_state = BlockState {
             locals: init_locals,
@@ -890,10 +1083,20 @@ pub fn check_cfg_bisimulation(
             effect_epoch: 0,
             global_epoch: 0,
             entry_sym_intervals: a_sym_ivs,
+            lt_facts: after_lts
+                .get(a_id.index())
+                .and_then(|v| v.clone())
+                .unwrap_or_default(),
         };
 
-        if !step_block_stmts(before_mod, before_fn, &b_bb.stmts, &mut b_state, &mut arena)
-            || !step_block_stmts(after_mod, after_fn, &a_bb.stmts, &mut a_state, &mut arena)
+        let b_stmts = skip_before_hdr
+            .get(&b_id)
+            .map_or(b_bb.stmts.as_slice(), |&skip| &b_bb.stmts[skip..]);
+        let a_stmts = trim_after_pre
+            .get(&a_id)
+            .map_or(a_bb.stmts.as_slice(), |&keep| &a_bb.stmts[..keep]);
+        if !step_block_stmts(before_mod, before_fn, b_stmts, &mut b_state, &mut arena)
+            || !step_block_stmts(after_mod, after_fn, a_stmts, &mut a_state, &mut arena)
         {
             return BisimResult::Unknown("unsupported statement in block bisimulation".into());
         }
