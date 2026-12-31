@@ -1,0 +1,113 @@
+//! Versioned save format (v1 -> v2) migration with strict magic/version/length/checksum validation.
+//! v1 header (8 words): [magic=0x47535631, version=1, cap, tick, score, seed, rng, csum_lo]
+//! v1 entity stride (8 words): [alive, gen, kind, flags, x_mm, y_mm, vx_mm, vy_mm]
+use super.ecs.{
+    fnv_word, world_init_impl, world_valid, world_words_impl, world_checksum_u64,
+    update_checksum, ent_base, valid_bounds, word_to_i32,
+    H_TICK, H_SCORE, H_RNG, H_CAP, H_CSUM_LO, H_CSUM_HI,
+}
+
+pub const MAGIC_V1: u32 = 0x47535631u32
+pub const V1_HDR: usize = 8usize
+pub const V1_STRIDE: usize = 8usize
+
+pub fn save_v1_words_impl(cap: u32) -> u32 {
+    if cap == 0u32 || cap > 65536u32 { return 0u32 }
+    V1_HDR.to_u32() + cap * V1_STRIDE.to_u32()
+}
+
+pub fn save_v1_hash(buf: [u32], cap: u32) -> u32 {
+    let lim = V1_HDR + cap.to_usize() * V1_STRIDE
+    let mut h = 0xcbf29ce484222325u64
+    let mut i = 0usize
+    while i < 7usize {
+        h = fnv_word(h, buf[i])
+        i = i + 1usize
+    }
+    i = V1_HDR
+    while i < lim {
+        h = fnv_word(h, buf[i])
+        i = i + 1usize
+    }
+    (h & 0xffffffffu64).to_u32()
+}
+
+pub fn save_upgrade_v1_to_v2_impl(v1: [u32], mut v2: [u32], mode: u32) -> u32 {
+    if v1.len() < V1_HDR || v1[0] != MAGIC_V1 || v1[1] != 1u32 { return 0u32 }
+    let cap = v1[2]
+    let need_v1 = save_v1_words_impl(cap)
+    if need_v1 == 0u32 || v1.len() < need_v1.to_usize() { return 0u32 }
+    if save_v1_hash(v1, cap) != v1[7] { return 0u32 }
+    let mut k = 0u32
+    while k < cap {
+        let s1 = V1_HDR + k.to_usize() * V1_STRIDE
+        if v1[s1] != 0u32 {
+            if !valid_bounds(word_to_i32(v1[s1 + 4usize]), word_to_i32(v1[s1 + 5usize]), 0, 400u32, 400u32, 400u32) {
+                return 0u32
+            }
+        }
+        k = k + 1u32
+    }
+    if world_init_impl(mut v2, cap, mode, v1[5]) == 0u32 { return 0u32 }
+    v2[H_TICK] = v1[3]
+    v2[H_SCORE] = v1[4]
+    v2[H_RNG] = v1[6]
+    let mut i = 0u32
+    while i < cap {
+        let s1 = V1_HDR + i.to_usize() * V1_STRIDE
+        if v1[s1] != 0u32 {
+            let b = ent_base(i)
+            v2[b] = 1u32
+            v2[b + 1usize] = v1[s1 + 1usize]
+            v2[b + 2usize] = v1[s1 + 2usize]
+            v2[b + 3usize] = v1[s1 + 3usize]
+            v2[b + 4usize] = v1[s1 + 4usize]
+            v2[b + 5usize] = v1[s1 + 5usize]
+            v2[b + 6usize] = 0u32
+            v2[b + 7usize] = v1[s1 + 6usize]
+            v2[b + 8usize] = v1[s1 + 7usize]
+            v2[b + 9usize] = 0u32
+            v2[b + 10usize] = 400u32
+            v2[b + 11usize] = 400u32
+            v2[b + 12usize] = 400u32
+        }
+        i = i + 1u32
+    }
+    update_checksum(mut v2)
+    1u32
+}
+
+pub fn save_validate_v2_impl(buf: [u32]) -> u32 {
+    if !world_valid(buf) { return 0u32 }
+    let h = world_checksum_u64(buf)
+    let lo = (h & 0xffffffffu64).to_u32()
+    let hi = ((h >> 32u32) & 0xffffffffu64).to_u32()
+    if buf[H_CSUM_LO] != lo || buf[H_CSUM_HI] != hi { return 0u32 }
+    let cap = buf[H_CAP]
+    let mut i = 0u32
+    while i < cap {
+        let b = ent_base(i)
+        if buf[b] != 0u32 {
+            if !valid_bounds(
+                word_to_i32(buf[b + 4usize]), word_to_i32(buf[b + 5usize]), word_to_i32(buf[b + 6usize]),
+                buf[b + 10usize], buf[b + 11usize], buf[b + 12usize],
+            ) {
+                return 0u32
+            }
+        }
+        i = i + 1u32
+    }
+    1u32
+}
+
+pub fn save_restore_v2_impl(mut live: [u32], incoming: [u32]) -> u32 {
+    if save_validate_v2_impl(incoming) == 0u32 || !world_valid(live) { return 0u32 }
+    if live[H_CAP] != incoming[H_CAP] { return 0u32 }
+    let n = world_words_impl(live[H_CAP]).to_usize()
+    let mut i = 0usize
+    while i < n {
+        live[i] = incoming[i]
+        i = i + 1usize
+    }
+    1u32
+}

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Slime UI Kit · Charts</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%2307684d' d='M1 9 16 1l15 8-15 8zM1 14l15 8 15-8v5l-15 8-15-8z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="kit.css">
+<body>
+<main id="main" class="uk-main">
+  <div class="uk-title-row">
+    <h1>Telemetry Charts</h1>
+    <div class="uk-row">
+      <select id="timeframe" aria-label="Timeframe">
+        <option value="24h">Last 24 hours</option>
+        <option value="7d">Last 7 days</option>
+        <option value="30d">Last 30 days</option>
+      </select>
+      <button type="button" id="toggle-table" aria-pressed="false">Show data table</button>
+    </div>
+  </div>
+  <div class="uk-grid-even">
+    <figure class="uk-card uk-pad uk-stack">
+      <figcaption class="uk-row" style="justify-content:space-between">
+        <strong>Throughput (bars · Slime geometry)</strong>
+        <span class="uk-muted uk-num" id="bar-selected"></span>
+      </figcaption>
+      <div class="uk-canvas-wrap" tabindex="0" id="bar-focus" aria-label="Bar chart, use Left and Right arrows to inspect buckets"><canvas id="c-bars"></canvas></div>
+    </figure>
+    <figure class="uk-card uk-pad uk-stack">
+      <figcaption><strong>Latency p95 trend (line/area)</strong></figcaption>
+      <div class="uk-canvas-wrap"><canvas id="c-line"></canvas></div>
+    </figure>
+    <figure class="uk-card uk-pad uk-stack">
+      <figcaption><strong>Traffic mix (donut arcs)</strong></figcaption>
+      <div class="uk-canvas-wrap"><canvas id="c-arcs"></canvas></div>
+    </figure>
+  </div>
+  <section class="uk-card uk-pad uk-stack" style="margin-top:1rem" id="hist-card">
+    <div class="uk-row" style="justify-content:space-between">
+      <h2>Latency distribution histogram (Slime buckets)</h2>
+      <span class="uk-muted uk-num" id="hist-summary"></span>
+    </div>
+    <div class="uk-canvas-wrap"><canvas id="c-hist"></canvas></div>
+  </section>
+  <section class="uk-card uk-pad" style="margin-top:1rem" id="table-wrap" hidden>
+    <h2>Accessible data table</h2>
+    <table style="width:100%;border-collapse:collapse;margin-top:0.5rem">
+      <thead><tr><th style="text-align:start;padding:0.4rem;border-bottom:1px solid var(--line)">Bucket</th><th style="text-align:end;padding:0.4rem;border-bottom:1px solid var(--line)">Throughput</th><th style="text-align:end;padding:0.4rem;border-bottom:1px solid var(--line)">Latency (ms)</th></tr></thead>
+      <tbody id="data-rows" class="uk-num"></tbody>
+    </table>
+  </section>
+</main>
+<script type="module" src="charts.mjs"></script>
+</body>
+</html>

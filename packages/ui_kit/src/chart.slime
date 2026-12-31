@@ -1,0 +1,153 @@
+//! Pure-Slime chart geometry builders for bar, line/area, histogram, and arc charts.
+
+fn max_f(a: f32, b: f32) -> f32 { if a >= b { a } else { b } }
+fn min_f(a: f32, b: f32) -> f32 { if a <= b { a } else { b } }
+
+pub fn chart_bars_impl(
+    values: [f32],
+    width: f32,
+    height: f32,
+    pad: f32,
+    rtl: u32,
+    active_idx: u32,
+    mut out_rects: [f32],
+    mut out_stats: [f32],
+) -> u32 {
+    let n = values.len()
+    if out_stats.len() < 4usize || out_rects.len() < n * 6usize { return 0u32 }
+    if n == 0usize {
+        out_stats[0] = 0.0f32
+        out_stats[1] = 0.0f32
+        out_stats[2] = 0.0f32
+        out_stats[3] = 0.0f32
+        return 0u32
+    }
+    let mut vmin = values[0]
+    let mut vmax = values[0]
+    let mut sum = 0.0f32
+    let mut i = 0usize
+    while i < n {
+        let v = values[i]
+        vmin = min_f(vmin, v)
+        vmax = max_f(vmax, v)
+        sum = sum + v
+        i = i + 1usize
+    }
+    out_stats[0] = vmin
+    out_stats[1] = vmax
+    out_stats[2] = sum
+    out_stats[3] = sum / n.to_f32()
+
+    let p = max_f(0.0f32, pad)
+    let plot_w = max_f(1.0f32, width - p * 2.0f32)
+    let plot_h = max_f(1.0f32, height - p * 2.0f32)
+    let slot = plot_w / n.to_f32()
+    let bar_w = max_f(1.0f32, slot * 0.72f32)
+    let inset = (slot - bar_w) * 0.5f32
+    let scale_max = max_f(1.0f32, vmax)
+
+    i = 0usize
+    while i < n {
+        let draw_i = if rtl != 0u32 { n - 1usize - i } else { i }
+        let v = max_f(0.0f32, values[i])
+        let bh = (v / scale_max) * plot_h
+        let base = i * 6usize
+        out_rects[base] = p + draw_i.to_f32() * slot + inset
+        out_rects[base + 1usize] = p + plot_h - bh
+        out_rects[base + 2usize] = bar_w
+        out_rects[base + 3usize] = bh
+        out_rects[base + 4usize] = values[i]
+        out_rects[base + 5usize] = if i.to_u32() == active_idx { 1.0f32 } else { 0.0f32 }
+        i = i + 1usize
+    }
+    n.to_u32()
+}
+
+pub fn chart_line_impl(
+    values: [f32],
+    width: f32,
+    height: f32,
+    pad: f32,
+    mut out_pts: [f32],
+) -> u32 {
+    let n = values.len()
+    if n == 0usize || out_pts.len() < n * 2usize { return 0u32 }
+    let mut vmin = values[0]
+    let mut vmax = values[0]
+    let mut i = 1usize
+    while i < n {
+        vmin = min_f(vmin, values[i])
+        vmax = max_f(vmax, values[i])
+        i = i + 1usize
+    }
+    let span = max_f(0.0001f32, vmax - vmin)
+    let p = max_f(0.0f32, pad)
+    let plot_w = max_f(1.0f32, width - p * 2.0f32)
+    let plot_h = max_f(1.0f32, height - p * 2.0f32)
+    i = 0usize
+    while i < n {
+        let tx = if n > 1usize { i.to_f32() / (n - 1usize).to_f32() } else { 0.5f32 }
+        let ty = (values[i] - vmin) / span
+        out_pts[i * 2usize] = p + tx * plot_w
+        out_pts[i * 2usize + 1usize] = p + plot_h - ty * plot_h
+        i = i + 1usize
+    }
+    n.to_u32()
+}
+
+pub fn chart_histogram_impl(
+    values: [f32],
+    bins: u32,
+    min_val: f32,
+    max_val: f32,
+    mut out_counts: [u32],
+) -> u32 {
+    if bins == 0u32 || out_counts.len() < bins.to_usize() { return 0u32 }
+    let mut b = 0usize
+    let bn = bins.to_usize()
+    while b < bn {
+        out_counts[b] = 0u32
+        b = b + 1usize
+    }
+    let span = max_f(0.0001f32, max_val - min_val)
+    let mut i = 0usize
+    while i < values.len() {
+        let norm = (values[i] - min_val) / span
+        let mut idx = 0i32
+        if norm >= 1.0f32 {
+            idx = (bins - 1u32).to_i32()
+        } else if norm > 0.0f32 {
+            idx = (norm * bins.to_f32()).trunc_i32()
+            if idx >= bins.to_i32() { idx = (bins - 1u32).to_i32() }
+        }
+        out_counts[idx.to_usize()] = out_counts[idx.to_usize()] + 1u32
+        i = i + 1usize
+    }
+    bins
+}
+
+pub fn chart_arcs_impl(values: [f32], mut out_arcs: [f32]) -> u32 {
+    let n = values.len()
+    if n == 0usize || out_arcs.len() < n * 2usize { return 0u32 }
+    let mut sum = 0.0f32
+    let mut i = 0usize
+    while i < n {
+        if values[i] > 0.0f32 { sum = sum + values[i] }
+        i = i + 1usize
+    }
+    let tau = 6.2831853f32
+    let mut angle = 0.0f32
+    i = 0usize
+    while i < n {
+        let sweep = if sum > 0.0f32 && values[i] > 0.0f32 {
+            (values[i] / sum) * tau
+        } else {
+            0.0f32
+        }
+        out_arcs[i * 2usize] = angle
+        out_arcs[i * 2usize + 1usize] = sweep
+        angle = angle + sweep
+        i = i + 1usize
+    }
+    n.to_u32()
+}

@@ -1,0 +1,250 @@
+//! Shared pure-Slime game SDK (`packages/game_sdk`):
+//! - SoA entity table with generation handles, fixed simulation clock, scheduler & plugin sandbox
+//! - Bit-exact 2D/3D integer-mm physics + AABB MTV collisions (Platformer, Racer, 4-player Arena)
+//! - Versioned save persistence (v1 -> v2 upgrade + checksum validation)
+//! - Rollback netcode snapshot ring & multi-tick deterministic re-simulation
+//! - Shared CPU/GPU Slime material evaluation + instanced PBR/shadow/grade WebGPU shaders
+
+pub mod ecs
+pub mod physics
+pub mod save
+pub mod rollback
+
+// ---------------------------------------------------------------------------
+// CPU/Wasm exports for simulation, physics, saves, migration & rollback
+// ---------------------------------------------------------------------------
+@export
+pub fn game_world_words(cap: u32) -> u32 { ecs.world_words_impl(cap) }
+
+@export
+pub fn game_world_init(mut s: [u32], cap: u32, mode: u32, seed: u32) -> u32 {
+    ecs.world_init_impl(mut s, cap, mode, seed)
+}
+
+@export
+pub fn game_spawn(
+    mut s: [u32], idx: u32, kind: u32, flags: u32,
+    x_mm: i32, y_mm: i32, z_mm: i32,
+    hw_mm: u32, hh_mm: u32, hd_mm: u32, mat_slot: u32,
+) -> u32 {
+    ecs.spawn_impl(mut s, idx, kind, flags, x_mm, y_mm, z_mm, hw_mm, hh_mm, hd_mm, mat_slot)
+}
+
+@export
+pub fn game_despawn(mut s: [u32], idx: u32, gen: u32) -> u32 {
+    ecs.despawn_impl(mut s, idx, gen)
+}
+
+@export
+pub fn game_hot_edit(
+    mut s: [u32], idx: u32, gen: u32,
+    x_mm: i32, y_mm: i32, z_mm: i32,
+    hw_mm: u32, hh_mm: u32, hd_mm: u32, mat_slot: u32,
+) -> u32 {
+    ecs.hot_edit_entity_impl(mut s, idx, gen, x_mm, y_mm, z_mm, hw_mm, hh_mm, hd_mm, mat_slot)
+}
+
+@export
+pub fn game_attach_plugin(mut s: [u32], plugin_id: u32, api_version: u32, requested_caps: u32) -> u32 {
+    ecs.attach_plugin_impl(mut s, plugin_id, api_version, requested_caps)
+}
+
+@export
+pub fn game_clock_accumulate(mut s: [u32], dt_us: u32) -> u32 {
+    ecs.clock_accumulate_impl(mut s, dt_us)
+}
+
+@export
+pub fn game_step(mut s: [u32], p0: u32, p1: u32, p2: u32, p3: u32) -> u32 {
+    physics.step_world_impl(mut s, p0, p1, p2, p3)
+}
+
+@export
+pub fn game_header_get(s: [u32], field: u32) -> u32 { ecs.world_header_get(s, field) }
+
+@export
+pub fn game_ent_get(s: [u32], idx: u32, gen: u32, field: u32) -> u32 {
+    ecs.world_ent_get(s, idx, gen, field)
+}
+
+@export
+pub fn game_save_v1_words(cap: u32) -> u32 { save.save_v1_words_impl(cap) }
+
+@export
+pub fn game_save_v1_hash(v1: [u32], cap: u32) -> u32 { save.save_v1_hash(v1, cap) }
+
+@export
+pub fn game_save_upgrade_v1_to_v2(v1: [u32], mut v2: [u32], mode: u32) -> u32 {
+    save.save_upgrade_v1_to_v2_impl(v1, mut v2, mode)
+}
+
+@export
+pub fn game_save_validate_v2(buf: [u32]) -> u32 { save.save_validate_v2_impl(buf) }
+
+@export
+pub fn game_save_restore_v2(mut live: [u32], incoming: [u32]) -> u32 {
+    save.save_restore_v2_impl(mut live, incoming)
+}
+
+@export
+pub fn game_rollback_ring_words(world_words: u32, depth: u32) -> u32 {
+    rollback.rollback_ring_words_impl(world_words, depth)
+}
+
+@export
+pub fn game_rollback_save(world: [u32], mut ring: [u32], depth: u32, tick: u32) -> u32 {
+    rollback.rollback_save_impl(world, mut ring, depth, tick)
+}
+
+@export
+pub fn game_rollback_resim(
+    mut world: [u32], mut ring: [u32], depth: u32,
+    rewind_tick: u32, target_tick: u32, base_tick: u32, inputs: [u32],
+) -> u32 {
+    rollback.rollback_resim_impl(mut world, mut ring, depth, rewind_tick, target_tick, base_tick, inputs)
+}
+
+// ---------------------------------------------------------------------------
+// Shared CPU/GPU instanced 3D renderer shaders (Slime -> Wasm + WGSL)
+// ---------------------------------------------------------------------------
+@copy
+struct FrameCam {
+    view: mat4,
+    sun_view: mat4,
+    sun: vec4,
+    lamp: vec4,
+}
+
+@copy
+struct LitVarying {
+    @builtin(position) clip: vec4,
+    @location(0) world: vec3,
+    @location(1) normal: vec3,
+    @location(2) coat: vec4,
+}
+
+@copy
+struct PostVarying {
+    @builtin(position) clip: vec4,
+    @location(0) uv: vec2,
+}
+
+// Shared material function: RGB albedo + emissive fraction. Both CPU Wasm and GPU WGSL call this exact function.
+@within(4)
+fn pbr_finish(coat: vec4, light: f32) -> vec3 {
+    let sky = vec3(0.26, 0.33, 0.44)
+    let sun = vec3(0.94, 0.85, 0.68) * light
+    let lit_col = coat.xyz * (sky + sun)
+    lit_col * (1.0 - coat.w) + coat.xyz * coat.w
+}
+
+@within(4)
+@export("game_material_eval")
+pub fn game_material_eval(r: f32, g: f32, b: f32, emit: f32, light: f32, channel: u32) -> f32 {
+    let c = pbr_finish(vec4(r, g, b, emit), light)
+    if channel == 0u32 { c.x } else if channel == 1u32 { c.y } else { c.z }
+}
+
+@gpu(vertex)
+@within(4)
+pub fn game_shadow_vert(
+    @location(0) pos: vec3,
+    @location(2) tr: vec3,
+    @location(3) sc: vec3,
+    @binding(0, 0) @uniform cam: FrameCam,
+) -> @builtin(position) vec4 {
+    cam.sun_view * vec4(pos * sc + tr, 1.0)
+}
+
+@gpu(vertex)
+@within(4)
+pub fn game_geom_vert(
+    @location(0) pos: vec3,
+    @location(1) nrm: vec3,
+    @location(2) tr: vec3,
+    @location(3) sc: vec3,
+    @location(4) coat: vec4,
+    @binding(0, 0) @uniform cam: FrameCam,
+) -> LitVarying {
+    let w = pos * sc + tr
+    LitVarying {
+        clip: cam.view * vec4(w, 1.0),
+        world: w,
+        normal: (nrm / sc).normalize(),
+        coat: coat,
+    }
+}
+
+@gpu(fragment)
+@within(4)
+pub fn game_lit_frag(
+    i: LitVarying,
+    @binding(0, 0) @uniform cam: FrameCam,
+    @binding(1, 0) shadow_tex: depth_texture2d,
+    @binding(2, 0) shadow_smp: comparison_sampler,
+) -> @location(0) vec4 {
+    let n = i.normal.normalize()
+    let q = cam.sun_view * vec4(i.world + n * 0.015, 1.0)
+    let uv = vec2(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5)
+    let vis = shadow_tex.compare(shadow_smp, uv, q.z - 0.0004)
+    let d = cam.lamp.xyz - i.world
+    let d2 = dot(d, d) + 0.05
+    let local = max(dot(d, n), 0.0) / sqrt(d2) * cam.lamp.w / (1.0 + d2)
+    let light = vis * max(dot(n, cam.sun.xyz), 0.0) * cam.sun.w + local
+    vec4(pbr_finish(i.coat, light), 1.0)
+}
+
+// Fast instanced pass vertex shader for large instance counts (100k+ visible instances)
+@gpu(vertex)
+@within(4)
+pub fn game_inst_vert(
+    @location(0) pos: vec3,
+    @location(1) nrm: vec3,
+    @location(2) tr: vec3,
+    @location(3) sc: vec3,
+    @location(4) coat: vec4,
+    @binding(0, 0) @uniform cam: FrameCam,
+) -> LitVarying {
+    let w = pos * sc + tr
+    LitVarying {
+        clip: cam.view * vec4(w, 1.0),
+        world: w,
+        normal: nrm,
+        coat: coat,
+    }
+}
+
+@gpu(fragment)
+@within(4)
+pub fn game_inst_frag(i: LitVarying, @binding(0, 0) @uniform cam: FrameCam) -> @location(0) vec4 {
+    let n = i.normal.normalize()
+    let light = max(dot(n, cam.sun.xyz), 0.0) * cam.sun.w
+    vec4(pbr_finish(i.coat, light), 1.0)
+}
+
+@gpu(vertex)
+@within(4)
+pub fn game_post_vert(@builtin(vertex_index) idx: u32) -> PostVarying {
+    let x = if idx == 1u32 { 3.0 } else { -1.0 }
+    let y = if idx == 2u32 { -3.0 } else { 1.0 }
+    PostVarying { clip: vec4(x, y, 0.0, 1.0), uv: vec2(x * 0.5 + 0.5, 0.5 - y * 0.5) }
+}
+
+@gpu(fragment)
+@within(4)
+pub fn game_post_frag(
+    i: PostVarying,
+    @binding(1, 0) image: texture2d<f32>,
+    @binding(2, 0) smp: sampler,
+) -> @location(0) vec4 {
+    let c = image.sample_level(smp, i.uv, 0.0).xyz
+    let p = i.uv - vec2(0.5, 0.5)
+    let film = c * 1.15 / (vec3(1.0, 1.0, 1.0) + c * 0.35)
+    vec4(sqrt(film) * (1.0 - dot(p, p) * 0.25), 1.0)
+}
+
+@gpu(fragment)
+@within(4)
+pub fn game_probe_frag(i: LitVarying) -> @location(0) vec4 {
+    vec4(pbr_finish(i.coat, i.world.z), 1.0)
+}
