@@ -632,6 +632,12 @@
   }
  },
  "active": {
+  "P03": {
+   "agent": "hirfix",
+   "branch": "v0.1.0/work/P03-offer-compatibility-checks-before-an-upg",
+   "since": "2026-12-31T18:53:49Z",
+   "until": "2027-01-01T06:53:49Z"
+  },
   "P06": {
    "agent": "codex-root",
    "branch": "v0.1.0/work/P06-give-blood-users-a-verified-migration-pa",
