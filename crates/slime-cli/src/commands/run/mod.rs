@@ -1,5 +1,7 @@
 //! `slime run` command declaration and implementation.
 
+mod device;
+
 use std::sync::Arc;
 
 use crate::cli::*;
@@ -12,6 +14,8 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         HelpBlock { order: 36, text: r##"  run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|tiered|native] [--jit-verify] [--json]
                  [--record off|failed|all] [--record-policy TOML] [--record-out PATH]
                  [--record-clock] [--save-run [PATH]] [--no-record]
+                 [--device list|ios-sim|ios|android] [--app DIR] [--udid ID] [--serial ID]
+                 [--replay-pull PATH] [--dry-run]
     Execute a function (default main on the VM). Recording is off by default.
     Host files, TCP and SQLite need explicit grants, even with uses { Fs, Net, Db }.
       --grant-fs DIR              Read and write beneath an existing directory
@@ -21,6 +25,12 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
       --io-mode os|memory|recorded|failing  OS by default. Non-OS modes require VM or JIT.
       --record-io PATH            Save provider responses for offline replay (VM or JIT)
       --replay-io PATH            Supply the transcript for --io-mode recorded
+      --device TARGET             Deploy/list mobile host (list|ios-sim|ios|android)
+      --app DIR                   Mobile host directory (default apps/mobile_host)
+      --udid ID                   Target iOS Simulator or physical device UDID
+      --serial ID                 Target Android adb serial
+      --replay-pull PATH          Pull SLMRUN02 crash replay and open with slime open
+      --dry-run                   Validate store rules and print device plan only
     Examples
       slime run write.slime --io-mode os --grant-fs ./data
       slime run read.slime --grant-fs ./data --grant-fs-ro
@@ -31,6 +41,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
       slime run demo.slime --record all --record-policy record.toml --record-out demo.slimerun
       slime run demo.slime --record-clock --save-run clock.slimerun
       slime run demo.slime --no-record
+      slime run --device ios-sim --app ./mobile --udid booted --serial dev --replay-pull crash.slimerun --dry-run
     For built executables set SLIME_GRANT_FS_ROOT, SLIME_GRANT_FS_RO=1,
     SLIME_GRANT_NET or SLIME_GRANT_DB in the process environment."## },
     ],
@@ -52,6 +63,12 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--grant-db"##], value: Some(r##"PATH"##), help: r##"Database grant"## },
         OptionSpec { flags: &[r##"--record-io"##], value: Some(r##"PATH"##), help: r##"Record provider I/O transcript"## },
         OptionSpec { flags: &[r##"--replay-io"##], value: Some(r##"PATH"##), help: r##"Replay provider I/O transcript"## },
+        OptionSpec { flags: &[r##"--device"##], value: Some(r##"list|ios-sim|ios|android"##), help: r##"Deploy/list mobile host target"## },
+        OptionSpec { flags: &[r##"--app"##], value: Some(r##"DIR"##), help: r##"Mobile host directory"## },
+        OptionSpec { flags: &[r##"--udid"##], value: Some(r##"ID"##), help: r##"iOS device or simulator UDID"## },
+        OptionSpec { flags: &[r##"--serial"##], value: Some(r##"ID"##), help: r##"Android adb serial"## },
+        OptionSpec { flags: &[r##"--replay-pull"##], value: Some(r##"PATH"##), help: r##"Pull SLMRUN02 crash replay and open it"## },
+        OptionSpec { flags: &[r##"--dry-run"##], value: None, help: r##"Print device deployment plan without running"## },
         OptionSpec { flags: &[r##"--json"##], value: None, help: r##"Emit JSON result"## },
     ],
     json: JsonSpec::Flag { flag: "--json", schema: "backend,fn,result,stdout,elapsed_ms" },
@@ -668,6 +685,12 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     let mut record_clock = false;
     let mut no_record = false;
     let mut io_cfg = crate::cap_providers::RunIoConfig::default();
+    let mut device_target: Option<String> = None;
+    let mut device_app: Option<String> = None;
+    let mut device_udid: Option<String> = None;
+    let mut device_serial: Option<String> = None;
+    let mut device_replay_pull: Option<String> = None;
+    let mut device_dry_run = false;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
@@ -732,6 +755,20 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             "--grant-db" => io_cfg.db_grant = Some(next_arg(args, &mut i, "--grant-db")?),
             "--record-io" => io_cfg.record_io = Some(std::path::PathBuf::from(next_arg(args, &mut i, "--record-io")?)),
             "--replay-io" => io_cfg.replay_io = Some(std::path::PathBuf::from(next_arg(args, &mut i, "--replay-io")?)),
+            "--device" => {
+                let t = next_arg(args, &mut i, "--device")?;
+                if !matches!(t.as_str(), "list" | "ios-sim" | "ios" | "android") {
+                    return Err(format!(
+                        "unsupported `--device` target `{t}` (expected list|ios-sim|ios|android)"
+                    ));
+                }
+                device_target = Some(t);
+            }
+            "--app" => device_app = Some(next_arg(args, &mut i, "--app")?),
+            "--udid" => device_udid = Some(next_arg(args, &mut i, "--udid")?),
+            "--serial" => device_serial = Some(next_arg(args, &mut i, "--serial")?),
+            "--replay-pull" => device_replay_pull = Some(next_arg(args, &mut i, "--replay-pull")?),
+            "--dry-run" => device_dry_run = true,
             "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime run`")),
             pos => {
@@ -774,19 +811,39 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     if record_mode.as_deref() == Some("off") && (save_run.is_some() || record_clock) {
         return Err("--record off cannot be combined with --save-run or --record-clock".into());
     }
+    if device_target.is_none()
+        && (device_app.is_some()
+            || device_udid.is_some()
+            || device_serial.is_some()
+            || device_replay_pull.is_some()
+            || device_dry_run)
+    {
+        return Err("--app, --udid, --serial, --replay-pull, and --dry-run require --device".into());
+    }
+    let resolved_file = if device_target.is_some() {
+        file.unwrap_or_default()
+    } else {
+        file.ok_or_else(|| "missing <file> for `slime run`".to_owned())?
+    };
     Ok(RunArgs {
         record_clock,
         record_mode,
         record_policy,
         record_out,
         io_cfg,
-        file: file.ok_or_else(|| "missing <file> for `slime run`".to_owned())?,
+        file: resolved_file,
         func,
         args: fn_args,
         backend,
         jit_verify,
         save_run,
         no_record,
+        device_target,
+        device_app,
+        device_udid,
+        device_serial,
+        device_replay_pull,
+        device_dry_run,
         json,
     })
 }
@@ -804,11 +861,33 @@ struct RunArgs {
     jit_verify: bool,
     save_run: Option<String>,
     no_record: bool,
+    device_target: Option<String>,
+    device_app: Option<String>,
+    device_udid: Option<String>,
+    device_serial: Option<String>,
+    device_replay_pull: Option<String>,
+    device_dry_run: bool,
     json: bool,
 }
 
 pub(crate) fn run(raw: &[String]) -> Result<i32, CliError> {
     let a = parse_run(raw).map_err(CliError::usage)?;
+    if let Some(target) = a.device_target.as_deref() {
+        let app = a
+            .device_app
+            .as_deref()
+            .or_else(|| (!a.file.is_empty()).then_some(a.file.as_str()));
+        return device::run_device(
+            target,
+            app,
+            a.device_udid.as_deref(),
+            a.device_serial.as_deref(),
+            a.device_replay_pull.as_deref(),
+            a.device_dry_run,
+            a.json,
+        )
+        .map_err(CliError::runtime);
+    }
     if let Some(result) = crate::entry_contract::run_precheck(&a.file, a.func.as_deref()) {
         return result.map_err(CliError::runtime);
     }

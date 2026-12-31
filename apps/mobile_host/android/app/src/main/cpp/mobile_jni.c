@@ -1,8 +1,68 @@
 #include <jni.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "mobile_bridge.h"
+
+#define MOBILE_LAYOUT_FLOATS 51
+
+static jint float_to_jint_bits(float v) {
+    uint32_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    return (jint)bits;
+}
+
+static void pack_box(jfloat *dst, MobileLayoutBox b) {
+    dst[0] = b.x;
+    dst[1] = b.y;
+    dst[2] = b.w;
+    dst[3] = b.h;
+}
+
+static MobileLayoutBox unpack_box(const jfloat *src) {
+    MobileLayoutBox b = { src[0], src[1], src[2], src[3] };
+    return b;
+}
+
+static void pack_layout(jfloat out[MOBILE_LAYOUT_FLOATS], const MobileHostLayout *l) {
+    pack_box(out + 0, l->header);
+    pack_box(out + 4, l->tab_notes);
+    pack_box(out + 8, l->tab_compute);
+    pack_box(out + 12, l->tab_game);
+    pack_box(out + 16, l->editor);
+    pack_box(out + 20, l->save_btn);
+    pack_box(out + 24, l->undo_btn);
+    pack_box(out + 28, l->redo_btn);
+    pack_box(out + 32, l->compute_canvas);
+    pack_box(out + 36, l->run_job_btn);
+    pack_box(out + 40, l->cancel_job_btn);
+    pack_box(out + 44, l->cap_btn);
+    out[48] = l->content_bottom;
+    out[49] = l->min_target_pt;
+    out[50] = (jfloat)l->orientation;
+}
+
+static MobileHostLayout unpack_layout(const jfloat in[MOBILE_LAYOUT_FLOATS]) {
+    MobileHostLayout l = {
+        .header = unpack_box(in + 0),
+        .tab_notes = unpack_box(in + 4),
+        .tab_compute = unpack_box(in + 8),
+        .tab_game = unpack_box(in + 12),
+        .editor = unpack_box(in + 16),
+        .save_btn = unpack_box(in + 20),
+        .undo_btn = unpack_box(in + 24),
+        .redo_btn = unpack_box(in + 28),
+        .compute_canvas = unpack_box(in + 32),
+        .run_job_btn = unpack_box(in + 36),
+        .cancel_job_btn = unpack_box(in + 40),
+        .cap_btn = unpack_box(in + 44),
+        .content_bottom = in[48],
+        .min_target_pt = in[49],
+        .orientation = in[50] >= 0.5f ? 1u : 0u,
+    };
+    return l;
+}
 
 /*
  * Checked JNI bridge for `com.slime.mobilehost.SlimeNative`.
@@ -258,6 +318,111 @@ JNIEXPORT jint JNICALL
 Java_com_slime_mobilehost_SlimeNative_gameStep(JNIEnv *env, jclass cls, jlong handle, jfloat tx, jint dt_ms) {
     (void)env; (void)cls;
     return (jint)mobile_host_game_step(unwrap(handle), tx, (uint32_t)dt_ms);
+}
+
+JNIEXPORT jintArray JNICALL
+Java_com_slime_mobilehost_SlimeNative_gameSummary(JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls;
+    MobileHost *h = unwrap(handle);
+    if (!h) return NULL;
+    MobileHostGameSummary s = mobile_host_game_summary(h);
+    jint vals[10] = {
+        float_to_jint_bits(s.paddle_x),
+        float_to_jint_bits(s.ball_x),
+        float_to_jint_bits(s.ball_y),
+        float_to_jint_bits(s.ball_vx),
+        float_to_jint_bits(s.ball_vy),
+        (jint)s.score,
+        (jint)s.lives,
+        (jint)s.ticks,
+        (jint)s.paused,
+        (jint)s.game_over,
+    };
+    jintArray out = (*env)->NewIntArray(env, 10);
+    if (out) (*env)->SetIntArrayRegion(env, out, 0, 10, vals);
+    return out;
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_com_slime_mobilehost_SlimeNative_computeLayout(
+    JNIEnv *env,
+    jclass cls,
+    jfloat width,
+    jfloat height,
+    jfloat safe_top,
+    jfloat safe_bottom,
+    jfloat safe_left,
+    jfloat safe_right,
+    jfloat keyboard_inset,
+    jfloat font_scale,
+    jint orientation) {
+    (void)cls;
+    uint32_t orient = orientation > 0 ? 1u : 0u;
+    MobileHostLayout l = mobile_host_compute_layout(
+        width, height, safe_top, safe_bottom, safe_left, safe_right,
+        keyboard_inset, font_scale, orient);
+    jfloat vals[MOBILE_LAYOUT_FLOATS];
+    pack_layout(vals, &l);
+    jfloatArray out = (*env)->NewFloatArray(env, MOBILE_LAYOUT_FLOATS);
+    if (out) (*env)->SetFloatArrayRegion(env, out, 0, MOBILE_LAYOUT_FLOATS, vals);
+    return out;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_slime_mobilehost_SlimeNative_hitTest(
+    JNIEnv *env,
+    jclass cls,
+    jfloatArray layout_j,
+    jint active_tab,
+    jfloat x,
+    jfloat y) {
+    (void)cls;
+    if (!layout_j || active_tab < 0) return 0;
+    if ((*env)->GetArrayLength(env, layout_j) != MOBILE_LAYOUT_FLOATS) return 0;
+    jfloat vals[MOBILE_LAYOUT_FLOATS];
+    (*env)->GetFloatArrayRegion(env, layout_j, 0, MOBILE_LAYOUT_FLOATS, vals);
+    MobileHostLayout l = unpack_layout(vals);
+    return (jint)mobile_host_hit_test(&l, (uint32_t)active_tab, x, y);
+}
+
+JNIEXPORT jintArray JNICALL
+Java_com_slime_mobilehost_SlimeNative_a11yRole(
+    JNIEnv *env,
+    jclass cls,
+    jlong handle,
+    jfloatArray layout_j,
+    jint control_id) {
+    (void)cls;
+    MobileHost *h = unwrap(handle);
+    if (!h || !layout_j || control_id < 0) return NULL;
+    if ((*env)->GetArrayLength(env, layout_j) != MOBILE_LAYOUT_FLOATS) return NULL;
+    jfloat vals[MOBILE_LAYOUT_FLOATS];
+    (*env)->GetFloatArrayRegion(env, layout_j, 0, MOBILE_LAYOUT_FLOATS, vals);
+    MobileHostLayout l = unpack_layout(vals);
+    uint32_t focused = 0;
+    uint32_t enabled = 0;
+    MobileLayoutBox box = { 0 };
+    uint32_t role = mobile_host_a11y_role(h, &l, (uint32_t)control_id, &focused, &enabled, &box);
+    jint out_vals[7] = {
+        (jint)role,
+        (jint)focused,
+        (jint)enabled,
+        float_to_jint_bits(box.x),
+        float_to_jint_bits(box.y),
+        float_to_jint_bits(box.w),
+        float_to_jint_bits(box.h),
+    };
+    jintArray out = (*env)->NewIntArray(env, 7);
+    if (out) (*env)->SetIntArrayRegion(env, out, 0, 7, out_vals);
+    return out;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_slime_mobilehost_SlimeNative_capRequest(JNIEnv *env, jclass cls, jlong handle, jint cap_id) {
+    (void)env; (void)cls;
+    MobileHost *h = unwrap(handle);
+    if (!h || cap_id < 0 || cap_id >= 6) return (jint)MOBILE_CAP_UNAVAILABLE;
+    return (jint)mobile_host_cap_request(h, (uint32_t)cap_id);
 }
 
 JNIEXPORT jint JNICALL
