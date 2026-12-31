@@ -93,6 +93,7 @@ pub fn main() -> i32 {
     let pgo_file = dir.join("day1.pgo");
     let gen_run = Command::new(gen_out.join("prog"))
         .env("SLIME_PGO_OUT", &pgo_file)
+        .env("LLVM_PROFILE_FILE", dir.join("%p-%m.profraw"))
         .output()
         .expect("run gen");
     assert!(gen_run.status.success());
