@@ -1105,12 +1105,122 @@ impl SlimeDb {
                 .filter(|o| o.target_local == Some(lid) && !o.is_def)
                 .map(|o| o.span)
                 .collect();
+            if uses.is_empty() && !is_side_effect_free_expr(init_expr) {
+                return Err(format!(
+                    "cannot inline unused local `{}` because its initializer may have side effects",
+                    info.name
+                ));
+            }
+            if !uses.is_empty() && !is_side_effect_free_expr(init_expr) {
+                return Err(format!(
+                    "cannot inline `{}` because its initializer may have side effects",
+                    info.name
+                ));
+            }
             if uses.len() > 1 && !is_pure_repeatable_expr(init_expr) {
                 return Err(format!(
                     "cannot inline `{}` used {} times because its initializer may have side effects",
                     info.name,
                     uses.len()
                 ));
+            }
+            if let Some(last_use_end) = uses.iter().map(|s| s.end).max() {
+                let mut free_locals: BTreeSet<slime_hir::LocalId> = BTreeSet::new();
+                let mut free_names: BTreeSet<String> = BTreeSet::new();
+                for o in &idx.occurrences {
+                    if init_expr.span.start <= o.span.start && o.span.end <= init_expr.span.end {
+                        if let Some(dep_id) = o.target_local {
+                            free_locals.insert(dep_id);
+                            if let Some(dep_info) = hir.local(dep_id) {
+                                free_names.insert(dep_info.name.clone());
+                            }
+                        }
+                    }
+                }
+                let init_lex = lex_with_edition(file, init_text, hir.edition).tokens;
+                for (ti, tok) in init_lex.iter().enumerate() {
+                    if ti > 0 && init_lex[ti - 1].kind == TokenKind::Dot {
+                        continue;
+                    }
+                    if let TokenKind::Ident(n) = &tok.kind {
+                        free_names.insert(n.clone());
+                    }
+                }
+                // Refuse if any free variable is shadowed between `let_stmt` and any use.
+                for o in &idx.occurrences {
+                    if o.is_def
+                        && o.target_local != Some(lid)
+                        && o.span.start >= let_stmt.span.end
+                        && o.span.start < last_use_end
+                    {
+                        let def_name = src
+                            .get(o.span.start as usize..o.span.end as usize)
+                            .unwrap_or("");
+                        if free_names.contains(def_name) {
+                            return Err(format!(
+                                "cannot inline `{}` because `{def_name}` is shadowed before use",
+                                info.name
+                            ));
+                        }
+                    }
+                }
+                // Refuse if any free variable may be mutated or reassigned between `let_stmt` and last use.
+                if let Some(between) = src.get(let_stmt.span.end as usize..last_use_end as usize) {
+                    let toks = lex_with_edition(file, between, hir.edition).tokens;
+                    for (ti, tok) in toks.iter().enumerate() {
+                        let TokenKind::Ident(name) = &tok.kind else {
+                            continue;
+                        };
+                        if !free_names.contains(name) {
+                            continue;
+                        }
+                        if ti > 0 && toks[ti - 1].kind == TokenKind::Dot {
+                            continue;
+                        }
+                        if ti > 0 && toks[ti - 1].kind == TokenKind::Mut {
+                            return Err(format!(
+                                "cannot inline `{}` because `{name}` is mutably borrowed or passed before use",
+                                info.name
+                            ));
+                        }
+                        let mut k = ti + 1;
+                        while k < toks.len() {
+                            match &toks[k].kind {
+                                TokenKind::Dot => {
+                                    k += 2;
+                                    if k < toks.len() && toks[k].kind == TokenKind::LParen {
+                                        return Err(format!(
+                                            "cannot inline `{}` because `{name}` has a method call before use",
+                                            info.name
+                                        ));
+                                    }
+                                }
+                                TokenKind::LBracket => {
+                                    let mut depth = 1usize;
+                                    k += 1;
+                                    while k < toks.len() && depth > 0 {
+                                        match toks[k].kind {
+                                            TokenKind::LBracket => depth += 1,
+                                            TokenKind::RBracket => depth -= 1,
+                                            _ => {}
+                                        }
+                                        k += 1;
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        if let Some(next_tok) = toks.get(k) {
+                            if is_assign_token(&next_tok.kind) {
+                                return Err(format!(
+                                    "cannot inline `{}` because `{name}` is mutated before use",
+                                    info.name
+                                ));
+                            }
+                        }
+                    }
+                }
+                let _ = free_locals;
             }
             let mut edits = Vec::new();
             for sp in uses {
@@ -1186,7 +1296,10 @@ impl SlimeDb {
                 .get(a.value.span.start as usize..a.value.span.end as usize)
                 .ok_or("bad arg span")?
                 .trim();
-            let wrapped = if matches!(a.value.kind, ExprKind::Binary { .. }) {
+            let wrapped = if matches!(
+                a.value.kind,
+                ExprKind::Binary { .. } | ExprKind::Range { .. } | ExprKind::If { .. }
+            ) {
                 format!("({a_src})")
             } else {
                 a_src.to_owned()
@@ -1201,9 +1314,14 @@ impl SlimeDb {
         };
         let mut edits = Vec::new();
         self.push_raw_edit(&mut edits, file, call_span, expr_text);
-        if remove_def {
+        if remove_def && !target_item.vis.is_pub() {
             let remaining = self.references_cross_pkg(file, callee_fn.name.span.start);
-            if remaining.len() <= 2 {
+            let only_this_file = remaining.iter().all(|r| r.file == file);
+            let non_def_refs = remaining
+                .iter()
+                .filter(|r| !(r.file == file && r.span == callee_fn.name.span))
+                .count();
+            if only_this_file && non_def_refs <= 1 {
                 let del_span = expand_line_deletion_span(src, file, target_item.span);
                 self.push_raw_edit(&mut edits, file, del_span, String::new());
             }
@@ -2421,6 +2539,46 @@ fn is_pure_repeatable_expr(expr: &Expr) -> bool {
     matches!(
         expr.kind,
         ExprKind::Literal(_) | ExprKind::Path(_) | ExprKind::EnumShorthand { args: None, .. }
+    )
+}
+
+fn is_side_effect_free_expr(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Literal(_) | ExprKind::Path(_) => true,
+        ExprKind::EnumShorthand { args, .. } => args
+            .as_deref()
+            .map_or(true, |list| list.iter().all(|a| is_side_effect_free_expr(&a.value))),
+        ExprKind::Tuple(es) | ExprKind::Array(es) => es.iter().all(is_side_effect_free_expr),
+        ExprKind::StructLit { fields, rest, .. } => {
+            fields
+                .iter()
+                .all(|f| f.value.as_ref().map_or(true, is_side_effect_free_expr))
+                && rest.as_deref().map_or(true, is_side_effect_free_expr)
+        }
+        ExprKind::Field { base, .. } | ExprKind::Unary { expr: base, .. } => {
+            is_side_effect_free_expr(base)
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            is_side_effect_free_expr(lhs) && is_side_effect_free_expr(rhs)
+        }
+        _ => false,
+    }
+}
+
+fn is_assign_token(kind: &TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Eq
+            | TokenKind::PlusEq
+            | TokenKind::MinusEq
+            | TokenKind::StarEq
+            | TokenKind::SlashEq
+            | TokenKind::PercentEq
+            | TokenKind::AmpEq
+            | TokenKind::PipeEq
+            | TokenKind::CaretEq
+            | TokenKind::ShlEq
+            | TokenKind::ShrEq
     )
 }
 

@@ -417,3 +417,46 @@ fn test_explorer_and_profile_summary_report_real_metadata() {
     assert_eq!(h.growth, "O(n^2)");
     assert_eq!(h.max_nesting, 2);
 }
+
+#[test]
+fn inline_local_refuses_mutation_shadowing_and_side_effects_and_pub_fn_delete() {
+    // 1. Free variable mutated between `let t = v + 1` and use of `t` (2 -> 11 bug).
+    let mut_src = "fn g() -> i32 {\n    let mut v = 1\n    let t = v + 1\n    v = 10\n    t\n}\n";
+    let mut db = SlimeDb::new();
+    let r = db.set_file("mut_dep.slime", mut_src);
+    let t_off = mut_src.rfind('t').expect("use of t") as u32;
+    assert!(
+        db.plan_inline(r.file, t_off, false).is_err(),
+        "must refuse inlining `t` across mutation of `v`"
+    );
+
+    // 2. Free variable shadowed between declaration and use.
+    let sh_src = "fn g() -> i32 {\n    let v = 1\n    let t = v + 1\n    let v = 10\n    t\n}\n";
+    let mut db2 = SlimeDb::new();
+    let r2 = db2.set_file("sh_dep.slime", sh_src);
+    let t2_off = sh_src.rfind('t').expect("use of t") as u32;
+    assert!(
+        db2.plan_inline(r2.file, t2_off, false).is_err(),
+        "must refuse inlining `t` across shadowing of `v`"
+    );
+
+    // 3. Single-use side-effectful initializer.
+    let fx_src = "fn side() -> i32 { 7 }\nfn g() -> i32 {\n    let t = side()\n    let y = 3\n    y + t\n}\n";
+    let mut db3 = SlimeDb::new();
+    let r3 = db3.set_file("fx.slime", fx_src);
+    let t3_off = fx_src.rfind('t').expect("use of t") as u32;
+    assert!(
+        db3.plan_inline(r3.file, t3_off, false).is_err(),
+        "must refuse inlining side-effectful call even when used once"
+    );
+
+    // 4. `inline-fn` wraps `if` argument and refuses `remove_def` on `pub fn`.
+    let pub_src = "pub fn dbl(x: i32) -> i32 { x * 2 }\npub fn main() -> i32 { dbl(if true { 3 } else { 4 }) }\n";
+    let mut db4 = SlimeDb::new();
+    let r4 = db4.set_file("pub_inl.slime", pub_src);
+    let c_off = pub_src.find("dbl(if").expect("call") as u32;
+    let plan = db4.plan_inline(r4.file, c_off, true).expect("inline pub fn call");
+    let out = apply_plan_in_mem(pub_src, &plan);
+    assert!(out.contains("pub fn dbl("), "must not remove pub fn def:\n{out}");
+    assert_eq!(eval_main(&out, Edition::V04).expect("eval"), Value::I32(6));
+}

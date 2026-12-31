@@ -104,8 +104,13 @@ pub(crate) fn fmt_path(raw: &str, check: bool) -> Result<FmtReport, String> {
                 .collect();
             let mut merged = Vec::with_capacity(jobs.len());
             for h in handles {
-                if let Ok(part) = h.join() {
-                    merged.extend(part);
+                match h.join() {
+                    Ok(part) => merged.extend(part),
+                    Err(_) => merged.push((
+                        "fmt-worker".to_owned(),
+                        None,
+                        Some("formatter worker thread panicked".to_owned()),
+                    )),
                 }
             }
             merged
