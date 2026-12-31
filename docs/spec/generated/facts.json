@@ -610,6 +610,7 @@
       "crates/slime-port",
       "crates/slime-live",
       "crates/slime-bind-registers",
+      "crates/slime-forks",
       "tools/test-allocator"
     ]
   },
@@ -703,6 +704,12 @@
       "name": "diff"
     },
     {
+      "about": "Generate docs with effects, growth, allocation, and runnable examples",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "doc"
+    },
+    {
       "about": "Expand @derive_fn derivations into standalone formatted Slime source",
       "json_mode": "Flag",
       "mcp_tool": null,
@@ -749,6 +756,12 @@
       "json_mode": "Flag",
       "mcp_tool": "slime_keep",
       "name": "keep"
+    },
+    {
+      "about": "Run Slime lint rules written in Slime on a file or package",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "lint"
     },
     {
       "about": "Run Slime LSP 3.17 server over stdio",
@@ -815,6 +828,12 @@
       "json_mode": "Always",
       "mcp_tool": "slime_query",
       "name": "query"
+    },
+    {
+      "about": "Preview or apply semantic refactors and project-wide API migrations",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "refactor"
     },
     {
       "about": "Run a checked interactive Slime prompt with explicit effects and snapshots",
@@ -3253,6 +3272,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/edge_science/slime.toml",
+      "name": "edge_science",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.5",
       "links": [],
       "manifest": "packages/fixed_q16/slime.toml",
@@ -3372,8 +3404,34 @@
     {
       "effective_edition": "0.4",
       "links": [],
+      "manifest": "packages/ml/slime.toml",
+      "name": "ml",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
       "manifest": "packages/mobile_core/slime.toml",
       "name": "mobile_core",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/model_import/slime.toml",
+      "name": "model_import",
       "raw_edition": "2026",
       "targets": [
         "native",
@@ -3552,6 +3610,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/slime_lints/slime.toml",
+      "name": "slime_lints",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.5",
       "links": [],
       "manifest": "packages/stats_online/slime.toml",
@@ -3570,6 +3641,19 @@
       "manifest": "packages/stream_parser/slime.toml",
       "name": "scan",
       "raw_edition": "<omitted>",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/tensor/slime.toml",
+      "name": "tensor",
+      "raw_edition": "2026",
       "targets": [
         "native",
         "web"
@@ -4006,6 +4090,12 @@
       "layer": "Freestanding",
       "name": "grad",
       "path": "std/grad.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Freestanding",
+      "name": "forks",
+      "path": "std/forks.slime"
     }
   ],
   "syntax_target_ids": [
@@ -4662,6 +4752,7 @@
       "release.yml"
     ],
     "ubuntu-24.04": [
+      "b05-size-diff.yml",
       "ci.yml",
       "linux-control-shard.yml",
       "offline-kits.yml",
