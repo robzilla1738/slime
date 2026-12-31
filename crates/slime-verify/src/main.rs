@@ -203,7 +203,12 @@ fn cmd_targets(args: &[String]) -> Result<ExitCode, String> {
                 let p = Path::new(dir).join(format!("{}.slime", spec.id.replace('.', "_")));
                 std::fs::create_dir_all(dir)
                     .map_err(|e| format!("failed creating `{dir}`: {e}"))?;
-                std::fs::write(&p, emitted_test)
+                // An inline control has no module a user could append the test to.
+                let snippet = match spec.inline_source {
+                    Some(source) => format!("{source}\n{emitted_test}"),
+                    None => emitted_test.clone(),
+                };
+                std::fs::write(&p, snippet)
                     .map_err(|e| format!("failed writing `{}`: {e}", p.display()))?;
             }
         }
