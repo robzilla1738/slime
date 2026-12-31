@@ -72,19 +72,45 @@ fn target_matrix_covers_all_required_machines_and_tiers() {
 }
 
 #[test]
-fn canonical_datalayout_matches_facts_target_for_primary_triples() {
-    for triple in [
-        "arm64-apple-darwin",
-        "aarch64-unknown-linux-gnu",
-        "x86_64-apple-darwin",
-        "x86_64-pc-windows-msvc",
-        "x86_64-unknown-linux-gnu",
-        "riscv64gc-unknown-linux-gnu",
+fn canonical_datalayout_matches_facts_target_for_all_enabled_targets() {
+    let mut enabled = 0usize;
+    for desc in TARGETS {
+        let actual = slime_llvm::target::canonical_datalayout(Target::Native, desc.triple);
+        if desc.tier.is_enabled() {
+            assert_eq!(actual, Some(desc.data_layout), "datalayout drift on {}", desc.triple);
+            enabled += 1;
+        } else {
+            assert_eq!(actual, None, "planned target {} should not return a datalayout", desc.triple);
+        }
+    }
+    assert_eq!(enabled, 27);
+    assert_eq!(
+        slime_llvm::target::canonical_datalayout(Target::Native, "riscv64gc-unknown-linux-gnu"),
+        lookup_target("riscv64-unknown-linux-gnu").map(|d| d.data_layout),
+    );
+    assert_eq!(
+        slime_llvm::target::canonical_datalayout(Target::Native, "arm64-apple-macosx14.0"),
+        lookup_target("arm64-apple-darwin").map(|d| d.data_layout),
+    );
+    assert_eq!(
+        slime_llvm::target::canonical_datalayout(Target::Native, "x86_64-redhat-linux-gnu"),
+        lookup_target("x86_64-unknown-linux-gnu").map(|d| d.data_layout),
+    );
+    for unsupported in [
+        "",
+        "sparc64-unknown-solaris",
+        "armv7-apple-ios",
+        "armv7-pc-windows-msvc",
+        "wasm32-unknown-emscripten",
+        "x86_64-unknown-linux-gnux32",
+        "aarch64-unknown-linux-gnu_ilp32",
+        "riscv64-apple-darwin",
     ] {
-        let desc = lookup_target(triple).expect("descriptor exists");
-        let expected = slime_llvm::target::canonical_datalayout(Target::Native, triple)
-            .expect("facts datalayout exists");
-        assert_eq!(desc.data_layout, expected, "datalayout drift on {triple}");
+        assert_eq!(
+            slime_llvm::target::canonical_datalayout(Target::Native, unsupported),
+            None,
+            "unsupported triple {unsupported:?} must return None",
+        );
     }
     let wasm = lookup_target("wasm32-unknown-unknown").expect("wasm32");
     assert_eq!(

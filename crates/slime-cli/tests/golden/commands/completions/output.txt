@@ -19,7 +19,7 @@ _slime_completions() {
       COMPREPLY=( $(compgen -W "--tape --candidate --after --init --step --params --candidate-params --observe --json" -- "$cur") )
       ;;
     build)
-      COMPREPLY=( $(compgen -W "--target --backend --lib --window --release --dev --debug --no-strip --opt --codegen-units --target-cpu --target-triple --features --simd128 --no-simd128 --host-allocator --record-runtime --record --fault-inject --pgo-generate --pgo-use --locked --offline --emit-iface --reuse --out -o --emit-llvm --emit-shaders --emit-glsl-es --emit-compute --bundle-html --budget-bytes --gzip-budget-bytes --budget-kib --budget-kb --gzip-budget-kib --gzip-budget-kb --spirv-y-up --spirv-y-down --spirv-combined-samplers --json" -- "$cur") )
+      COMPREPLY=( $(compgen -W "--target --backend --lib --window --release --dev --debug --no-strip --opt --codegen-units --target-cpu --target-triple --link --features --simd128 --no-simd128 --host-allocator --record-runtime --record --fault-inject --pgo-generate --pgo-use --locked --offline --emit-iface --reuse --out -o --emit-llvm --emit-shaders --emit-glsl-es --emit-compute --bundle-html --budget-bytes --gzip-budget-bytes --budget-kib --budget-kb --gzip-budget-kib --gzip-budget-kb --spirv-y-up --spirv-y-down --spirv-combined-samplers --json" -- "$cur") )
       ;;
     check)
       COMPREPLY=( $(compgen -W "--locked --offline --watch --stdin --json --grouped --target --target-triple --features --release" -- "$cur") )
