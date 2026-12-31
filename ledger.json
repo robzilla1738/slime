@@ -659,7 +659,22 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {},
+ "active": {
+  "Y12": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/Y12-earn-the-switch-from-blood-and-rust",
+   "commit": "40a87f65c3af901539313365dd06c5965014bef8",
+   "evidence": "docs/v0.1.0/evidence/orders/Y12/README.md",
+   "returned": "PR #556 (40a87f65): Blind adversarial test test_review_birch_y12_adversarial.py caught 3 fail-closed bugs: (1) verify_y12.py:29-35 never checks expected_stdout == stdouts['slime'], peers[k].stdout_sha256, peer timing/size finiteness/positivity (-1/0/NaN/Inf accepted), or ratios_slime_over_peer; (2) verify_y12.py:44-59 checks len==18/12 instead of exact PREREQ_ORDERS/JOURNEY_PATHS keysets (replacing Y01 with FAKE_ORDER passes) and does not reject symlinks, .., or absolute paths on info['path']; (3) protocol.py:242 checks ext_switch==0 but omits ext_upgrade==0 (external_switch_teams_completed=1, external_upgrade_teams_completed=0, per_peer_gates.rust.gate_passed=true passes evaluate_report) and protocol.py:169 does not reject bool for team counts.",
+   "since": "2026-12-31T22:25:17Z",
+   "submitted": "2026-12-31T22:33:14Z",
+   "until": "2027-01-01T10:35:11Z",
+   "writes": [
+    "bench/v010/y12",
+    "docs/v0.1.0/evidence/orders/Y12"
+   ]
+  }
+ },
  "held": {},
  "provisional": {
   "B05": {
@@ -1401,18 +1416,5 @@
    "second": "helium-birch"
   }
  },
- "review": {
-  "Y12": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/Y12-earn-the-switch-from-blood-and-rust",
-   "commit": "40a87f65c3af901539313365dd06c5965014bef8",
-   "evidence": "docs/v0.1.0/evidence/orders/Y12/README.md",
-   "since": "2026-12-31T22:25:17Z",
-   "submitted": "2026-12-31T22:33:14Z",
-   "writes": [
-    "bench/v010/y12",
-    "docs/v0.1.0/evidence/orders/Y12"
-   ]
-  }
- }
+ "review": {}
 }
