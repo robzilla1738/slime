@@ -1804,6 +1804,8 @@ pub(crate) fn build_host_isa(options: &JitOptions) -> Result<OwnedTargetIsa, Cra
     flag_builder
         .set("is_pic", "false")
         .map_err(|e| CraneliftError::Compile(format!("setting failed: {}", e)))?;
+    #[cfg(windows)]
+    crate::trampoline::enable_stack_probes(&mut flag_builder).map_err(CraneliftError::Compile)?;
     let isa_builder = cranelift_native::builder()
         .map_err(|e| CraneliftError::Compile(format!("host ISA unavailable: {}", e)))?;
     isa_builder
