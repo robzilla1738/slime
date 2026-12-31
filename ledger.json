@@ -669,6 +669,16 @@
    "since": "2026-12-31T20:04:13Z",
    "until": "2027-01-01T08:04:13Z"
   },
+  "T09": {
+   "agent": "helium-x08",
+   "branch": "v0.1.0/work/T09-measure-changes-by-agents-and-new-users",
+   "commit": "cd5f6d94d6eefd865e93fea31c40aae46981fffa",
+   "evidence": "docs/v0.1.0/evidence/orders/T09/README.md",
+   "returned": "Blind adversarial test (bench/v008/agents/tests/test_review_maple_adversarial.py on submitted cd5f6d94d6eefd865e93fea31c40aae46981fffa, 3/9 passed, 6/9 failed) caught 6 concrete bugs in bench/v008/agents/repair_loop.py: (1) check_tamper (lines 71-74) counts 'assert' inside comments and string literals, letting '// assert' and '\"assert\"' bypass weakened_asserts; (2) grade_patch (lines 61-63,339-340) fails open when task.json omits oracle_sha256; (3) grade_patch (line 375) ignores skipped count and expected oracle test count, accepting {'executed':1,'failed':0,'skipped':1} against a 2-test oracle; (4) grade_patch (lines 356-357) allows path traversal via meta['id'] (e.g. '../escaped_t09') writing outside TemporaryDirectory; (5) audit_family_results (lines 400-438) accepts negative tokens and contradictory accepted=True+harmful_edit=True rows (and pools distinct providers instead of reporting per provider per STUDY-PROTOCOL.md); (6) audit_family_results (lines 435-438) certifies raised_bar_95_and_fewer_tokens=True against unpaired/failed rust_rows.",
+   "since": "2026-12-31T20:11:41Z",
+   "submitted": "2026-12-31T20:21:29Z",
+   "until": "2027-01-01T08:25:47Z"
+  },
   "X08": {
    "agent": "helium-x08",
    "branch": "v0.1.0/work/X08-serve-an-end-to-end-product",
@@ -1195,14 +1205,6 @@
     "docs/v0.1.0/traceability",
     "tools/traceability"
    ]
-  },
-  "T09": {
-   "agent": "helium-x08",
-   "branch": "v0.1.0/work/T09-measure-changes-by-agents-and-new-users",
-   "commit": "cd5f6d94d6eefd865e93fea31c40aae46981fffa",
-   "evidence": "docs/v0.1.0/evidence/orders/T09/README.md",
-   "since": "2026-12-31T20:11:41Z",
-   "submitted": "2026-12-31T20:21:29Z"
   },
   "Y03": {
    "agent": "helium-y03",
