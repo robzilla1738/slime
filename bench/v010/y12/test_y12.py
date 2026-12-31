@@ -165,6 +165,63 @@ class Y12ProtocolControls(unittest.TestCase):
                 protocol.verify_manifest(base)
             self.assertEqual(c3.exception.code, "E_INVALID_PATH")
 
+    def test_round2_verifier_and_protocol_hardening(self) -> None:
+        # Reject bare NaN/Infinity JSON constants.
+        for raw in ('{"x": NaN}', '{"x": Infinity}', '{"x": -Infinity}'):
+            with self.assertRaises(protocol.ProtocolError) as ctx:
+                protocol.loads_strict_json(raw)
+            self.assertEqual(ctx.exception.code, "E_INVALID_JSON")
+        # Reject boolean counts in evaluate_peer_gate.
+        with self.assertRaises(protocol.ProtocolError) as ctx:
+            protocol.evaluate_peer_gate("rust", [_good_sub("rust")], external_teams_completed=True, upgrade_teams_completed=1)
+        self.assertEqual(ctx.exception.code, "E_INVALID_INT")
+
+        res_path = Path(__file__).resolve().parent / "results-macos-arm64.json"
+        if not res_path.is_file():
+            self.skipTest("results-macos-arm64.json not generated yet")
+        base = json.loads(res_path.read_text(encoding="utf-8"))
+
+        # Reject fake per-peer pass when ext_upgrade == 0.
+        bad_up = copy.deepcopy(base)
+        bad_up["external_switch_teams_completed"] = 1
+        bad_up["external_upgrade_teams_completed"] = 0
+        bad_up["per_peer_gates"]["rust"]["gate_passed"] = True
+        with self.assertRaises(protocol.ProtocolError) as ctx:
+            protocol.evaluate_report(bad_up)
+        self.assertEqual(ctx.exception.code, "E_FAKE_EXTERNAL_CLAIM")
+
+        with tempfile.TemporaryDirectory() as td:
+            def check_bad(mut, expected_code: str) -> None:
+                cand = copy.deepcopy(base)
+                mut(cand)
+                p = Path(td) / "cand.json"
+                p.write_text(json.dumps(cand), encoding="utf-8")
+                with self.assertRaises(protocol.ProtocolError) as c:
+                    verify_y12.verify_report_file(p, check_manifest=False)
+                self.assertEqual(c.exception.code, expected_code)
+
+            # All 3 peers FAKE stdout != expected_stdout.
+            def all_fake(c):
+                for k in ("slime", "rust", "blood"):
+                    c["switching_experiment"]["peers"][k]["stdout"] = "FAKE"
+            check_bad(all_fake, "E_PARITY_MISMATCH")
+
+            # Tampered peer stdout_sha256.
+            check_bad(lambda c: c["switching_experiment"]["peers"]["rust"].__setitem__("stdout_sha256", "0" * 64), "E_BAD_SHA256")
+            # Negative / zero timing.
+            check_bad(lambda c: c["switching_experiment"]["peers"]["slime"].__setitem__("compile_ms", -1.0), "E_INVALID_FLOAT")
+            check_bad(lambda c: c["switching_experiment"]["peers"]["slime"].__setitem__("binary_bytes", 0), "E_INVALID_INT")
+            # Tampered ratio.
+            check_bad(lambda c: c["switching_experiment"]["ratios_slime_over_peer"]["rust"].__setitem__("compile_ms", 0.5), "E_RATIO_MISMATCH")
+            # Substituted prerequisite keyset.
+            def bad_prereq(c):
+                c["audit"]["prerequisites"]["FAKE_ORDER"] = c["audit"]["prerequisites"].pop("Y01")
+            check_bad(bad_prereq, "E_PREREQ_KEYSET")
+            # Traversal audit path.
+            check_bad(lambda c: c["audit"]["prerequisites"]["Y01"].__setitem__("path", "../README.md"), "E_INVALID_PATH")
+            # Truthy non-bool rollback_exact_bytes.
+            check_bad(lambda c: c["upgrade_survival"].__setitem__("rollback_exact_bytes", 1), "E_UPGRADE_SURVIVAL")
+
 
 if __name__ == "__main__":
     unittest.main()

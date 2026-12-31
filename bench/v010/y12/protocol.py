@@ -47,9 +47,13 @@ def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ProtocolError("E_INVALID_JSON", f"non-standard JSON constant {token!r} rejected")
+
+
 def loads_strict_json(text: str) -> Any:
     try:
-        return json.loads(text, object_pairs_hook=_no_dup_pairs)
+        return json.loads(text, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_json_constant)
     except ProtocolError:
         raise
     except Exception as exc:
@@ -166,8 +170,15 @@ def evaluate_peer_gate(
 ) -> dict[str, Any]:
     if peer not in REQUIRED_PEERS:
         raise ProtocolError("E_POOLED_OR_UNKNOWN_PEER", f"peer must be in {REQUIRED_PEERS}, got {peer!r}")
-    if external_teams_completed < 0 or upgrade_teams_completed < 0:
-        raise ProtocolError("E_INVALID_INT", "external team counts must be non-negative")
+    if (
+        isinstance(external_teams_completed, bool)
+        or not isinstance(external_teams_completed, int)
+        or external_teams_completed < 0
+        or isinstance(upgrade_teams_completed, bool)
+        or not isinstance(upgrade_teams_completed, int)
+        or upgrade_teams_completed < 0
+    ):
+        raise ProtocolError("E_INVALID_INT", "external team counts must be non-negative integers")
     peer_subs = [validate_team_submission(s, i) for i, s in enumerate(submissions) if isinstance(s, dict) and s.get("peer") == peer]
     blockers: list[str] = []
     if external_teams_completed == 0 or not peer_subs:
@@ -239,8 +250,8 @@ def evaluate_report(report: dict[str, Any]) -> dict[str, Any]:
         pg = peer_gates[p]
         if not isinstance(pg, dict):
             raise ProtocolError("E_INVALID_PEER_GATE", f"per_peer_gates.{p} must be an object")
-        if ext_switch == 0 and pg.get("gate_passed") is True:
-            raise ProtocolError("E_FAKE_EXTERNAL_CLAIM", f"cannot pass {p} gate with 0 external teams")
+        if (ext_switch == 0 or ext_upgrade == 0) and pg.get("gate_passed") is True:
+            raise ProtocolError("E_FAKE_EXTERNAL_CLAIM", f"cannot pass {p} gate with missing external switch/upgrade teams")
     return {
         "blood_passed": bool(peer_gates["blood"].get("gate_passed")),
         "rust_passed": bool(peer_gates["rust"].get("gate_passed")),

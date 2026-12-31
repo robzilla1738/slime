@@ -22,10 +22,10 @@ Built and executed a reproducible Blood-and-Rust switching rehearsal, upgrade-su
 - `bench/v010/y12/protocol.py` — strict per-peer gate evaluator (`blood` and `rust` separate), duplicate-JSON-key rejection, anonymization/PII/host-path scanner, anti-aggregation checks, loss ownership & `case_id` enforcement, fake-external-claim rejection, and `lstat`-based bijective manifest verifier (rejects symlinks, non-regular files, stray files, and traversal paths)
 - `bench/v010/y12/run_y12.py` — live 3-compiler switching & recovery rehearsal (reusing `bench/v010/q08/projects/{slime_svc,rust_svc,blood_svc}` in isolated temp copies), live `slime upgrade-diff` upgrade+rollback rehearsal (`apps/slime_importer` + `packages/order_policy 0.1.0 -> 0.1.1`), 18-prerequisite & 12-journey SHA-256 audit, owned loss ledger, stay-reasons preservation, and manifest sealing
 - `bench/v010/y12/verify_y12.py` — independent verifier validating `results-macos-arm64.json`, manifest integrity, exact 3-way stdout parity, recovery/upgrade checks, Blood skew flag, and all 30 referenced repo artifact digests
-- `bench/v010/y12/test_y12.py` — `unittest` suite (`11/11 OK`) covering passing controls and fail-closed adversarial negative controls
+- `bench/v010/y12/test_y12.py` — `unittest` suite (`12/12 OK`) covering passing controls and fail-closed adversarial negative controls
 - `bench/v010/y12/SWITCHING-PROTOCOL.md` — anonymized submission protocol & JSON schema for the external switching and upgrade teams
 - `bench/v010/y12/results-macos-arm64.json` — recorded live rehearsal output (`sha256: d13e1fd04215941d62194920bc2615945a4b11bdcc11912a9e4a06dfd9f1f9f7`)
-- `bench/v010/y12/manifest.json` — bijective SHA-256 manifest sealing all 6 files (`sha256: 19d614d2dfbb6b97beb31a37d86e51b08aef3a64f6f6565dc663d3d3bc4a376a`)
+- `bench/v010/y12/manifest.json` — bijective SHA-256 manifest sealing all 6 files (`sha256: f20df0270fa2907443e0821124ca2b92e5ddf9406ce3189179ff709784c37dd3`)
 - `docs/v0.1.0/evidence/orders/Y12/README.md` — this evidence record
 
 ## Commands run
@@ -82,6 +82,12 @@ All three peers executed the identical pricing mutation (`else { 100 } -> else {
 Every known loss recorded in `results-macos-arm64.json` carries an explicit `owner` and `case_id`:
 - **Stay with Rust:** faster `rustc` compile time (`Q03` `126–227 ms` vs `351–435 ms`, `1.2456x` here), faster steady-state runtime on `f7_biquad_dsp` (`2.703x`, owner `slime-llvm-codegen`), `f2_stable_filter_handles` (`1.102x`, owner `slime-mir-layout`), `f5_dijkstra_pq` (`1.074x`, owner `slime-stdlib-heap`), checked-arith `collatz` (`+33.31%` macOS / `+75.70%` Linux, owner `slime-opt-checked-arith`), unedited whole-crate migration `0/26` `SLIME-26` and `0/100` `OPEN-100` (owner `slime-migrate-lang`), and mature crates.io / `async` / proc-macro / `unsafe` ecosystem.
 - **Stay with Blood:** content-addressed DB verdict cache hits make rollback checks faster (`ownership_repair` warm `38.5 ms` vs `371.9 ms`, `incident_repair` warm `139.0 ms` vs `407.5 ms` in `Q08`, owner `slime-cli-verdict-cache`), algebraic-effect handler ergonomics, and unresolved local Blood version skew (`0.0.19`/`0.0.27` installed vs `0.0.22` register pin, owner `slime-bench-pins`).
+
+## Round 2 review fixes (`#491` by `helium-birch`)
+
+- **`bench/v010/y12/verify_y12.py`:** cross-checks `expected_stdout == peers["slime"]["stdout"]` and every peer's `stdout_sha256`; validates finite positive floats (`runtime_min_ms <= runtime_p50_ms <= runtime_max_ms`, `check_ms`, `test_ms`, `compile_ms`) and positive ints (`binary_bytes`, `binary_gzip_bytes`, `runtime_runs`); recomputes and checks `ratios_slime_over_peer`; enforces strict `is True` / exact `int` checks on `upgrade_survival` (`baseline_tests_passed == 4`, `post_upgrade_tests_passed == 4`, `replay_tests > 0`); enforces exact keysets and exact non-symlink non-traversal repo paths against `EXPECTED_PREREQS` (18) and `EXPECTED_JOURNEYS` (12).
+- **`bench/v010/y12/protocol.py`:** `loads_strict_json` rejects bare `NaN`/`Infinity`/`-Infinity` via `parse_constant`; `evaluate_peer_gate` rejects `bool` for external team counts; `evaluate_report` rejects `per_peer_gates[peer].gate_passed=true` when either `ext_switch == 0` OR `ext_upgrade == 0`.
+- **`bench/v010/y12/test_y12.py`:** added `test_round2_verifier_and_protocol_hardening` (**12/12 OK**, 0 skipped). Re-sealed `bench/v010/y12/manifest.json` (`verify_y12.py` `Y12_VERIFIED`, `files_verified: 6`).
 
 ## Open External Checks & Honest Limits
 
