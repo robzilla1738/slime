@@ -1,0 +1,1426 @@
+//! Typed CFG Middle Intermediate Representation (MIR), AST->MIR lowering,
+//! CFG verifier, constant folding, and canonical deterministic printer.
+
+use crate.token.{Diag, diag_new}
+use crate.ast.{
+    AssignOp, Ast, BlockNode, ExprKind, ItemKind, ItemNode, NO_NODE,
+    ParamMode, PatKind, StmtKind,
+}
+use crate.resolve.{ResolvedProgram}
+use crate.check.{CheckResult, ty_to_str}
+
+@copy
+pub enum OpKind {
+    IntLit,
+    FloatLit,
+    BoolLit,
+    StrLit,
+    CharLit,
+    Local,
+    Unit,
+}
+
+pub struct MirOp {
+    pub kind: OpKind,
+    pub text: String,
+    pub suffix: String,
+    pub bool_val: bool,
+    pub u32_val: u32, // char_code or local id
+}
+
+@copy
+pub enum RvalKind {
+    Use,
+    Binary,
+    Unary,
+    Field,
+    Index,
+    StructLit,
+    EnumLit,
+    TupleLit,
+    ArrayLit,
+    Call,
+    MethodCall,
+}
+
+pub struct MirRval {
+    pub kind: RvalKind,
+    pub op_code: u32,       // BinaryOp / UnaryOp / is_repeat(0/1)
+    pub name: String,       // field / struct / enum.variant / callee / method
+    pub ops_start: u32,     // indices into MirFunc.ops
+    pub ops_len: u32,
+    pub modes_start: u32,   // indices into MirFunc.arg_modes (for calls)
+    pub names_start: u32,   // field names into MirFunc.strs (for StructLit)
+}
+
+@copy
+pub enum MStmtKind {
+    Assign,
+    StoreField,
+    StoreIndex,
+    CallVoid,
+    Assert,
+    Drop,
+}
+
+pub struct MirStmt {
+    pub kind: MStmtKind,
+    pub dst: u32,      // local id or NO_NODE
+    pub idx_op: u32,   // op id for StoreIndex or assert msg
+    pub field: String, // for StoreField
+    pub rval: u32,     // rval id in MirFunc.rvals
+}
+
+@copy
+pub enum TermKind {
+    NoneTerm,
+    Goto,
+    Branch,
+    Return,
+    Trap,
+}
+
+pub struct MirTerm {
+    pub kind: TermKind,
+    pub cond_op: u32,  // op id for Branch or Return value
+    pub target_a: u32, // Goto / then bb
+    pub target_b: u32, // else bb
+    pub msg: String,
+}
+
+pub struct MirBlock {
+    pub stmts_start: u32,
+    pub stmts_len: u32,
+    pub term: MirTerm,
+}
+
+pub struct MirLocal {
+    pub name: String,
+    pub ty: String,
+    pub mode: ParamMode,
+    pub is_mut: bool,
+    pub is_param: bool,
+}
+
+pub struct MirFunc {
+    pub name: String,       // mangled: `fn` or `Owner__method`
+    pub orig_name: String,
+    pub owner: String,      // struct/enum name if method
+    pub mod_name: String,
+    pub ret_ty: String,
+    pub param_count: u32,
+    pub locals: Vec<MirLocal>,
+    pub blocks: Vec<MirBlock>,
+    pub stmts: Vec<MirStmt>,
+    pub rvals: Vec<MirRval>,
+    pub ops: Vec<MirOp>,
+    pub arg_modes: Vec<ParamMode>,
+    pub strs: Vec<String>,
+}
+
+pub struct MirStruct {
+    pub name: String,
+    pub is_copy: bool,
+    pub field_names: Vec<String>,
+    pub field_tys: Vec<String>,
+}
+
+pub struct MirEnum {
+    pub name: String,
+    pub is_copy: bool,
+    pub variant_names: Vec<String>,
+    pub variant_field_starts: Vec<u32>,
+    pub variant_field_lens: Vec<u32>,
+    pub variant_is_struct: Vec<bool>,
+    pub field_names: Vec<String>,
+    pub field_tys: Vec<String>,
+}
+
+pub struct MirConst {
+    pub name: String,
+    pub ty: String,
+    pub val_text: String,
+    pub suffix: String,
+    pub is_str: bool,
+    pub is_bool: bool,
+    pub is_char: bool,
+}
+
+pub struct MirModule {
+    pub structs: Vec<MirStruct>,
+    pub enums: Vec<MirEnum>,
+    pub consts: Vec<MirConst>,
+    pub funcs: Vec<MirFunc>,
+}
+
+struct LowerCtx {
+    f: MirFunc,
+    cur_bb: u32,
+    loop_breaks: Vec<u32>,
+    loop_conts: Vec<u32>,
+    loop_labels: Vec<String>,
+    tmp_count: u32,
+    scope_marks: Vec<usize>,
+    var_names: Vec<String>,
+    var_locals: Vec<u32>,
+    var_tys: Vec<String>,
+}
+
+fn new_func(name: str, orig: str, owner: str, mod_name: str, ret_ty: str) -> MirFunc {
+    MirFunc {
+        name: String.from(name),
+        orig_name: String.from(orig),
+        owner: String.from(owner),
+        mod_name: String.from(mod_name),
+        ret_ty: String.from(ret_ty),
+        param_count: 0u32,
+        locals: Vec.new(),
+        blocks: Vec.new(),
+        stmts: Vec.new(),
+        rvals: Vec.new(),
+        ops: Vec.new(),
+        arg_modes: Vec.new(),
+        strs: Vec.new(),
+    }
+}
+
+fn new_block(mut c: LowerCtx) -> u32 {
+    let id = c.f.blocks.len().to_u32()
+    c.f.blocks.push(MirBlock {
+        stmts_start: 0u32,
+        stmts_len: 0u32,
+        term: MirTerm { kind: .NoneTerm, cond_op: NO_NODE, target_a: 0u32, target_b: 0u32, msg: String.new() },
+    })
+    id
+}
+
+fn push_stmt(mut c: LowerCtx, bb: u32, take st: MirStmt) {
+    let bbi = bb.to_usize()
+    let is_none = match c.f.blocks[bbi].term.kind { .NoneTerm => true, _ => false }
+    if !is_none { return }
+    let sid = c.f.stmts.len().to_u32()
+    c.f.stmts.push(st)
+    if c.f.blocks[bbi].stmts_len == 0u32 {
+        c.f.blocks[bbi].stmts_start = sid
+    }
+    c.f.blocks[bbi].stmts_len = c.f.blocks[bbi].stmts_len + 1u32
+}
+
+fn set_term(mut c: LowerCtx, bb: u32, take term: MirTerm) {
+    let bbi = bb.to_usize()
+    let is_none = match c.f.blocks[bbi].term.kind { .NoneTerm => true, _ => false }
+    if is_none {
+        c.f.blocks[bbi].term = term
+    }
+}
+
+fn bb_terminated(c: LowerCtx, bb: u32) -> bool {
+    match c.f.blocks[bb.to_usize()].term.kind {
+        .NoneTerm => false,
+        _ => true,
+    }
+}
+
+fn push_op(mut c: LowerCtx, take op: MirOp) -> u32 {
+    let id = c.f.ops.len().to_u32()
+    c.f.ops.push(op)
+    id
+}
+
+fn op_unit(mut c: LowerCtx) -> u32 {
+    push_op(mut c, MirOp { kind: .Unit, text: String.new(), suffix: String.new(), bool_val: false, u32_val: 0u32 })
+}
+
+fn op_local(mut c: LowerCtx, lid: u32) -> u32 {
+    push_op(mut c, MirOp { kind: .Local, text: String.new(), suffix: String.new(), bool_val: false, u32_val: lid })
+}
+
+fn op_bool(mut c: LowerCtx, b: bool) -> u32 {
+    push_op(mut c, MirOp { kind: .BoolLit, text: String.new(), suffix: String.new(), bool_val: b, u32_val: 0u32 })
+}
+
+fn push_rval(mut c: LowerCtx, take rv: MirRval) -> u32 {
+    let id = c.f.rvals.len().to_u32()
+    c.f.rvals.push(rv)
+    id
+}
+
+fn new_temp(mut c: LowerCtx, ty: str) -> u32 {
+    let mut name = String.from("_t")
+    name.push_u64_dec(c.tmp_count.to_u64())
+    c.tmp_count += 1u32
+    let id = c.f.locals.len().to_u32()
+    c.f.locals.push(MirLocal {
+        name: name,
+        ty: String.from(ty),
+        mode: .Read,
+        is_mut: true,
+        is_param: false,
+    })
+    id
+}
+
+fn bind_local(mut c: LowerCtx, name: str, ty: str, is_mut: bool) -> u32 {
+    let id = c.f.locals.len().to_u32()
+    c.f.locals.push(MirLocal {
+        name: String.from(name),
+        ty: String.from(ty),
+        mode: .Read,
+        is_mut: is_mut,
+        is_param: false,
+    })
+    c.var_names.push(String.from(name))
+    c.var_locals.push(id)
+    c.var_tys.push(String.from(ty))
+    id
+}
+
+fn lookup_local(c: LowerCtx, name: str) -> Option<u32> {
+    let mut i = c.var_names.len()
+    while i > 0usize {
+        i -= 1usize
+        if c.var_names[i].as_str() == name {
+            return Some(c.var_locals[i])
+        }
+    }
+    None
+}
+
+fn push_scope(mut c: LowerCtx) {
+    c.scope_marks.push(c.var_names.len())
+}
+
+fn pop_scope(mut c: LowerCtx) {
+    match c.scope_marks.pop() {
+        Some(mark) => {
+            while c.var_names.len() > mark {
+                let _ = c.var_names.pop()
+                let _ = c.var_locals.pop()
+                let _ = c.var_tys.pop()
+            }
+        }
+        None => {}
+    }
+}
+
+fn find_loop_target(c: LowerCtx, label: str, is_break: bool) -> Option<u32> {
+    if c.loop_breaks.len() == 0usize { return None }
+    if label.len() == 0usize {
+        let idx = c.loop_breaks.len() - 1usize
+        return Some(if is_break { c.loop_breaks[idx] } else { c.loop_conts[idx] })
+    }
+    let mut i = c.loop_labels.len()
+    while i > 0usize {
+        i -= 1usize
+        if c.loop_labels[i].as_str() == label {
+            return Some(if is_break { c.loop_breaks[i] } else { c.loop_conts[i] })
+        }
+    }
+    None
+}
+
+fn emit_assign_rval(mut c: LowerCtx, ty: str, take rv: MirRval) -> u32 {
+    let dst = new_temp(mut c, ty)
+    let rvid = push_rval(mut c, take rv)
+    let bb = c.cur_bb
+    push_stmt(mut c, bb, MirStmt {
+        kind: .Assign, dst: dst, idx_op: NO_NODE, field: String.new(), rval: rvid,
+    })
+    op_local(mut c, dst)
+}
+
+fn expr_ty(checked: CheckResult, off: usize, eid: u32) -> String {
+    let idx = off + eid.to_usize()
+    if eid != NO_NODE && idx < checked.expr_types.len() {
+        return checked.expr_types[idx].clone()
+    }
+    String.from("unknown")
+}
+
+fn lower_assign_op_to_bin(op: AssignOp) -> u32 {
+    match op {
+        .AddAssign => 13u32,
+        .SubAssign => 14u32,
+        .MulAssign => 15u32,
+        .DivAssign => 16u32,
+        .RemAssign => 17u32,
+        .BitAndAssign => 10u32,
+        .BitOrAssign => 8u32,
+        .BitXorAssign => 9u32,
+        .ShlAssign => 11u32,
+        .ShrAssign => 12u32,
+        .Assign => 0xffffffffu32,
+    }
+}
+
+fn copy_op(mut c: LowerCtx, op_id: u32) -> u32 {
+    let i = op_id.to_usize()
+    let k = c.f.ops[i].kind
+    let t = c.f.ops[i].text.clone()
+    let s = c.f.ops[i].suffix.clone()
+    let bv = c.f.ops[i].bool_val
+    let uv = c.f.ops[i].u32_val
+    push_op(mut c, MirOp { kind: k, text: t, suffix: s, bool_val: bv, u32_val: uv })
+}
+
+fn lower_block(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, bid: u32) -> u32 {
+    if bid == NO_NODE || bid.to_usize() >= ast.blocks.len() {
+        return op_unit(mut c)
+    }
+    push_scope(mut c)
+    let st_s = ast.blocks[bid.to_usize()].stmts_start.to_usize()
+    let st_e = st_s + ast.blocks[bid.to_usize()].stmts_len.to_usize()
+    let tail = ast.blocks[bid.to_usize()].tail
+    let mut si = st_s
+    while si < st_e {
+        let sid = ast.stmt_ids[si].to_usize()
+        let sk = ast.stmts[sid].kind
+        let st_is_mut = ast.stmts[sid].is_mut
+        let st_pat = ast.stmts[sid].pat
+        let st_ty = ast.stmts[sid].ty
+        let st_expr = ast.stmts[sid].expr
+        let st_val = ast.stmts[sid].value
+        let st_op = ast.stmts[sid].op
+        let st_else = ast.stmts[sid].else_blk
+        match sk {
+            .Let => {
+                let val_op = lower_expr(ast, checked, off, mut c, st_expr)
+                let lty = if st_ty != NO_NODE { ty_to_str(ast, st_ty) } else { expr_ty(checked, off, st_expr) }
+                let pk = ast.pats[st_pat.to_usize()].kind
+                match pk {
+                    .Ident => {
+                        let pname = ast.pats[st_pat.to_usize()].name.clone()
+                        let lid = bind_local(mut c, pname.as_str(), lty.as_str(), st_is_mut)
+                        let rv_id = push_rval(mut c, MirRval {
+                            kind: .Use, op_code: 0u32, name: String.new(),
+                            ops_start: val_op, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+                        })
+                        let bb = c.cur_bb
+                        push_stmt(mut c, bb, MirStmt {
+                            kind: .Assign, dst: lid, idx_op: NO_NODE, field: String.new(), rval: rv_id,
+                        })
+                    }
+                    .Wild => {}
+                    .Tuple => {
+                        let ks = ast.pats[st_pat.to_usize()].kids_start.to_usize()
+                        let kl = ast.pats[st_pat.to_usize()].kids_len.to_usize()
+                        let mut ki = 0usize
+                        while ki < kl {
+                            let kp = ast.pat_ids[ks + ki].to_usize()
+                            match ast.pats[kp].kind {
+                                .Ident => {
+                                    let kn = ast.pats[kp].name.clone()
+                                    let lid = bind_local(mut c, kn.as_str(), "unknown", st_is_mut)
+                                    let base_c = copy_op(mut c, val_op)
+                                    let mut fn_idx = String.new()
+                                    fn_idx.push_u64_dec(ki.to_u64())
+                                    let rv_id = push_rval(mut c, MirRval {
+                                        kind: .Field, op_code: 0u32, name: fn_idx,
+                                        ops_start: base_c, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+                                    })
+                                    let bb = c.cur_bb
+                                    push_stmt(mut c, bb, MirStmt {
+                                        kind: .Assign, dst: lid, idx_op: NO_NODE, field: String.new(), rval: rv_id,
+                                    })
+                                }
+                                _ => {}
+                            }
+                            ki += 1usize
+                        }
+                    }
+                    .Variant => {
+                        if st_else != NO_NODE {
+                            let ok_bb = new_block(mut c)
+                            let else_bb = new_block(mut c)
+                            let cont_bb = new_block(mut c)
+                            let tag_s = ast.pats[st_pat.to_usize()].name.clone()
+                            let cond_op = emit_tag_check(mut c, val_op, tag_s.as_str())
+                            let cur = c.cur_bb
+                            set_term(mut c, cur, MirTerm {
+                                kind: .Branch, cond_op: cond_op, target_a: ok_bb, target_b: else_bb, msg: String.new(),
+                            })
+                            c.cur_bb = else_bb
+                            let _ = lower_block(ast, checked, off, mut c, st_else)
+                            let ebb = c.cur_bb
+                            set_term(mut c, ebb, MirTerm {
+                                kind: .Goto, cond_op: NO_NODE, target_a: cont_bb, target_b: 0u32, msg: String.new(),
+                            })
+                            c.cur_bb = ok_bb
+                            bind_variant_payloads(ast, mut c, st_pat, val_op, st_is_mut)
+                            let obb = c.cur_bb
+                            set_term(mut c, obb, MirTerm {
+                                kind: .Goto, cond_op: NO_NODE, target_a: cont_bb, target_b: 0u32, msg: String.new(),
+                            })
+                            c.cur_bb = cont_bb
+                        } else {
+                            bind_variant_payloads(ast, mut c, st_pat, val_op, st_is_mut)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Assign => {
+                let rhs_op = lower_expr(ast, checked, off, mut c, st_val)
+                let bin_opt = lower_assign_op_to_bin(st_op)
+                let tk = ast.exprs[st_expr.to_usize()].kind
+                match tk {
+                    .Path => {
+                        let tname = ast.exprs[st_expr.to_usize()].text.clone()
+                        match lookup_local(c, tname.as_str()) {
+                            Some(lid) => {
+                                if bin_opt == 0xffffffffu32 {
+                                    let rv_id = push_rval(mut c, MirRval {
+                                        kind: .Use, op_code: 0u32, name: String.new(),
+                                        ops_start: rhs_op, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+                                    })
+                                    let bb = c.cur_bb
+                                    push_stmt(mut c, bb, MirStmt {
+                                        kind: .Assign, dst: lid, idx_op: NO_NODE, field: String.new(), rval: rv_id,
+                                    })
+                                } else {
+                                    let lo = op_local(mut c, lid)
+                                    let ro = copy_op(mut c, rhs_op)
+                                    let rv_id = push_rval(mut c, MirRval {
+                                        kind: .Binary, op_code: bin_opt, name: String.new(),
+                                        ops_start: lo, ops_len: 2u32, modes_start: 0u32, names_start: 0u32,
+                                    })
+                                    let bb = c.cur_bb
+                                    push_stmt(mut c, bb, MirStmt {
+                                        kind: .Assign, dst: lid, idx_op: NO_NODE, field: String.new(), rval: rv_id,
+                                    })
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    .Field => {
+                        let base_id = ast.exprs[st_expr.to_usize()].a
+                        let fname = ast.exprs[st_expr.to_usize()].text.clone()
+                        let base_op = lower_expr(ast, checked, off, mut c, base_id)
+                        let base_lid = c.f.ops[base_op.to_usize()].u32_val
+                        let val_to_store = if bin_opt == 0xffffffffu32 {
+                            rhs_op
+                        } else {
+                            let bo = copy_op(mut c, base_op)
+                            let cur_f = emit_assign_rval(mut c, "unknown", MirRval {
+                                kind: .Field, op_code: 0u32, name: fname.clone(),
+                                ops_start: bo, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+                            })
+                            let lo = copy_op(mut c, cur_f)
+                            let ro = copy_op(mut c, rhs_op)
+                            emit_assign_rval(mut c, "unknown", MirRval {
+                                kind: .Binary, op_code: bin_opt, name: String.new(),
+                                ops_start: lo, ops_len: 2u32, modes_start: 0u32, names_start: 0u32,
+                            })
+                        }
+                        let rv_id = push_rval(mut c, MirRval {
+                            kind: .Use, op_code: 0u32, name: String.new(),
+                            ops_start: val_to_store, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+                        })
+                        let bb = c.cur_bb
+                        push_stmt(mut c, bb, MirStmt {
+                            kind: .StoreField, dst: base_lid, idx_op: NO_NODE, field: fname, rval: rv_id,
+                        })
+                    }
+                    .Index => {
+                        let base_id = ast.exprs[st_expr.to_usize()].a
+                        let idx_id = ast.exprs[st_expr.to_usize()].b
+                        let base_op = lower_expr(ast, checked, off, mut c, base_id)
+                        let idx_op = lower_expr(ast, checked, off, mut c, idx_id)
+                        let base_lid = c.f.ops[base_op.to_usize()].u32_val
+                        let rv_id = push_rval(mut c, MirRval {
+                            kind: .Use, op_code: 0u32, name: String.new(),
+                            ops_start: rhs_op, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+                        })
+                        let bb = c.cur_bb
+                        push_stmt(mut c, bb, MirStmt {
+                            kind: .StoreIndex, dst: base_lid, idx_op: idx_op, field: String.new(), rval: rv_id,
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            .Expr => {
+                let _ = lower_expr(ast, checked, off, mut c, st_expr)
+            }
+            _ => {}
+        }
+        si += 1usize
+    }
+    let out_op = if tail != NO_NODE {
+        lower_expr(ast, checked, off, mut c, tail)
+    } else {
+        op_unit(mut c)
+    }
+    pop_scope(mut c)
+    out_op
+}
+
+fn emit_tag_check(mut c: LowerCtx, val_op: u32, pat_name: str) -> u32 {
+    let op_s = c.f.ops.len().to_u32()
+    let _ = copy_op(mut c, val_op)
+    let _ = push_op(mut c, MirOp {
+        kind: .StrLit, text: String.from(pat_name), suffix: String.new(), bool_val: false, u32_val: 0u32,
+    })
+    emit_assign_rval(mut c, "bool", MirRval {
+        kind: .MethodCall, op_code: 0u32, name: String.from("__tag_is"),
+        ops_start: op_s, ops_len: 2u32, modes_start: 0u32, names_start: 0u32,
+    })
+}
+
+fn bind_variant_payloads(ast: Ast, mut c: LowerCtx, pat_id: u32, val_op: u32, is_mut: bool) {
+    let pu = pat_id.to_usize()
+    let ks = ast.pats[pu].kids_start.to_usize()
+    let kl = ast.pats[pu].kids_len.to_usize()
+    let mut i = 0usize
+    while i < kl {
+        let kp = ast.pat_ids[ks + i].to_usize()
+        match ast.pats[kp].kind {
+            .Ident => {
+                let nm = ast.pats[kp].name.clone()
+                let lid = bind_local(mut c, nm.as_str(), "unknown", is_mut)
+                let bo = copy_op(mut c, val_op)
+                let mut fn_s = String.from("__payload")
+                fn_s.push_u64_dec(i.to_u64())
+                let rv_id = push_rval(mut c, MirRval {
+                    kind: .Field, op_code: 0u32, name: fn_s,
+                    ops_start: bo, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+                })
+                let bb = c.cur_bb
+                push_stmt(mut c, bb, MirStmt {
+                    kind: .Assign, dst: lid, idx_op: NO_NODE, field: String.new(), rval: rv_id,
+                })
+            }
+            _ => {}
+        }
+        i += 1usize
+    }
+}
+
+fn lower_pat_cond(ast: Ast, mut c: LowerCtx, pat_id: u32, scrut_op: u32) -> u32 {
+    let pu = pat_id.to_usize()
+    let pk = ast.pats[pu].kind
+    match pk {
+        .Wild => op_bool(mut c, true),
+        .Ident => op_bool(mut c, true),
+        .Bool => {
+            let bval = ast.pats[pu].name.as_str() == "true"
+            let op_s = c.f.ops.len().to_u32()
+            let _ = copy_op(mut c, scrut_op)
+            let _ = push_op(mut c, MirOp { kind: .BoolLit, text: String.new(), suffix: String.new(), bool_val: bval, u32_val: 0u32 })
+            emit_assign_rval(mut c, "bool", MirRval {
+                kind: .Binary, op_code: 2u32, name: String.new(), // Eq
+                ops_start: op_s, ops_len: 2u32, modes_start: 0u32, names_start: 0u32,
+            })
+        }
+        .Int => {
+            let itxt = ast.pats[pu].name.clone()
+            let op_s = c.f.ops.len().to_u32()
+            let _ = copy_op(mut c, scrut_op)
+            let _ = push_op(mut c, MirOp { kind: .IntLit, text: itxt, suffix: String.new(), bool_val: false, u32_val: 0u32 })
+            emit_assign_rval(mut c, "bool", MirRval {
+                kind: .Binary, op_code: 2u32, name: String.new(),
+                ops_start: op_s, ops_len: 2u32, modes_start: 0u32, names_start: 0u32,
+            })
+        }
+        .Str => {
+            let stxt = ast.pats[pu].name.clone()
+            let op_s = c.f.ops.len().to_u32()
+            let _ = copy_op(mut c, scrut_op)
+            let _ = push_op(mut c, MirOp { kind: .StrLit, text: stxt, suffix: String.new(), bool_val: false, u32_val: 0u32 })
+            emit_assign_rval(mut c, "bool", MirRval {
+                kind: .Binary, op_code: 2u32, name: String.new(),
+                ops_start: op_s, ops_len: 2u32, modes_start: 0u32, names_start: 0u32,
+            })
+        }
+        .Variant => {
+            let nm = ast.pats[pu].name.clone()
+            emit_tag_check(mut c, scrut_op, nm.as_str())
+        }
+        .Path => {
+            let nm = ast.pats[pu].name.clone()
+            emit_tag_check(mut c, scrut_op, nm.as_str())
+        }
+        _ => op_bool(mut c, true),
+    }
+}
+
+fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u32) -> u32 {
+    if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() {
+        return op_unit(mut c)
+    }
+    let eu = eid.to_usize()
+    let ek = ast.exprs[eu].kind
+    let etext = ast.exprs[eu].text.clone()
+    let esuf = ast.exprs[eu].suffix.clone()
+    let ebase = ast.exprs[eu].base
+    let ebool = ast.exprs[eu].bool_val
+    let eu32 = ast.exprs[eu].u32_val
+    let ea = ast.exprs[eu].a
+    let eb = ast.exprs[eu].b
+    let ec = ast.exprs[eu].c
+    let els = ast.exprs[eu].list_start
+    let ell = ast.exprs[eu].list_len
+    let ety = expr_ty(checked, off, eid)
+
+    match ek {
+        .Int => {
+            let mut full = String.from(ebase.prefix())
+            full.push_str(etext.as_str())
+            push_op(mut c, MirOp { kind: .IntLit, text: full, suffix: esuf, bool_val: false, u32_val: 0u32 })
+        }
+        .Float => push_op(mut c, MirOp { kind: .FloatLit, text: etext, suffix: esuf, bool_val: false, u32_val: 0u32 }),
+        .Bool => push_op(mut c, MirOp { kind: .BoolLit, text: String.new(), suffix: String.new(), bool_val: ebool, u32_val: 0u32 }),
+        .Str => push_op(mut c, MirOp { kind: .StrLit, text: etext, suffix: String.new(), bool_val: false, u32_val: 0u32 }),
+        .RawStr => push_op(mut c, MirOp { kind: .StrLit, text: etext, suffix: String.new(), bool_val: false, u32_val: 0u32 }),
+        .Char => push_op(mut c, MirOp { kind: .CharLit, text: String.new(), suffix: String.new(), bool_val: false, u32_val: eu32 }),
+        .Path => {
+            match lookup_local(c, etext.as_str()) {
+                Some(lid) => op_local(mut c, lid),
+                None => emit_assign_rval(mut c, ety.as_str(), MirRval {
+                    kind: .EnumLit, op_code: 0u32, name: etext,
+                    ops_start: 0u32, ops_len: 0u32, modes_start: 0u32, names_start: 0u32,
+                }),
+            }
+        }
+        .EnumShort => {
+            let mut arg_ops: Vec<u32> = Vec.new()
+            let mut i = els.to_usize()
+            let ie = i + ell.to_usize()
+            while i < ie {
+                arg_ops.push(lower_expr(ast, checked, off, mut c, ast.call_args[i].value))
+                i += 1usize
+            }
+            let os = c.f.ops.len().to_u32()
+            let mut k = 0usize
+            while k < arg_ops.len() { let _ = copy_op(mut c, arg_ops[k]); k += 1usize }
+            let mut nm = String.from(".")
+            nm.push_str(etext.as_str())
+            emit_assign_rval(mut c, ety.as_str(), MirRval {
+                kind: .EnumLit, op_code: 0u32, name: nm,
+                ops_start: os, ops_len: arg_ops.len().to_u32(), modes_start: 0u32, names_start: 0u32,
+            })
+        }
+        .Unary => {
+            let inner = lower_expr(ast, checked, off, mut c, ea)
+            // Constant fold unary negation/not on literals.
+            let ik = c.f.ops[inner.to_usize()].kind
+            match ik {
+                .BoolLit => {
+                    if eu32 == 1u32 {
+                        let bv = !c.f.ops[inner.to_usize()].bool_val
+                        return op_bool(mut c, bv)
+                    }
+                }
+                _ => {}
+            }
+            let os = c.f.ops.len().to_u32()
+            let _ = copy_op(mut c, inner)
+            emit_assign_rval(mut c, ety.as_str(), MirRval {
+                kind: .Unary, op_code: eu32, name: String.new(),
+                ops_start: os, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+            })
+        }
+        .Binary => {
+            let lhs = lower_expr(ast, checked, off, mut c, ea)
+            let rhs = lower_expr(ast, checked, off, mut c, eb)
+            let os = c.f.ops.len().to_u32()
+            let _ = copy_op(mut c, lhs)
+            let _ = copy_op(mut c, rhs)
+            emit_assign_rval(mut c, ety.as_str(), MirRval {
+                kind: .Binary, op_code: eu32, name: String.new(),
+                ops_start: os, ops_len: 2u32, modes_start: 0u32, names_start: 0u32,
+            })
+        }
+        .Range => {
+            let lo = if ea != NO_NODE { lower_expr(ast, checked, off, mut c, ea) } else { op_unit(mut c) }
+            let hi = if eb != NO_NODE { lower_expr(ast, checked, off, mut c, eb) } else { op_unit(mut c) }
+            let os = c.f.ops.len().to_u32()
+            let _ = copy_op(mut c, lo)
+            let _ = copy_op(mut c, hi)
+            emit_assign_rval(mut c, "Range", MirRval {
+                kind: .StructLit, op_code: if ebool { 1u32 } else { 0u32 }, name: String.from("Range"),
+                ops_start: os, ops_len: 2u32, modes_start: 0u32, names_start: 0u32,
+            })
+        }
+        .Call => {
+            let mut arg_ops: Vec<u32> = Vec.new()
+            let mut arg_modes_l: Vec<ParamMode> = Vec.new()
+            let mut i = els.to_usize()
+            let ie = i + ell.to_usize()
+            while i < ie {
+                let am = ast.call_args[i].mode
+                let av = ast.call_args[i].value
+                arg_ops.push(lower_expr(ast, checked, off, mut c, av))
+                arg_modes_l.push(am)
+                i += 1usize
+            }
+            let callee_name = callee_to_name(ast, ea)
+            let os = c.f.ops.len().to_u32()
+            let ms = c.f.arg_modes.len().to_u32()
+            let mut k = 0usize
+            while k < arg_ops.len() {
+                let _ = copy_op(mut c, arg_ops[k])
+                c.f.arg_modes.push(arg_modes_l[k])
+                k += 1usize
+            }
+            emit_assign_rval(mut c, ety.as_str(), MirRval {
+                kind: .Call, op_code: 0u32, name: callee_name,
+                ops_start: os, ops_len: arg_ops.len().to_u32(), modes_start: ms, names_start: 0u32,
+            })
+        }
+        .MethodCall => {
+            let base_op = lower_expr(ast, checked, off, mut c, ea)
+            let mut arg_ops: Vec<u32> = Vec.new()
+            let mut arg_modes_l: Vec<ParamMode> = Vec.new()
+            arg_ops.push(base_op)
+            arg_modes_l.push(.Read)
+            let mut i = els.to_usize()
+            let ie = i + ell.to_usize()
+            while i < ie {
+                let am = ast.call_args[i].mode
+                let av = ast.call_args[i].value
+                arg_ops.push(lower_expr(ast, checked, off, mut c, av))
+                arg_modes_l.push(am)
+                i += 1usize
+            }
+            let os = c.f.ops.len().to_u32()
+            let ms = c.f.arg_modes.len().to_u32()
+            let mut k = 0usize
+            while k < arg_ops.len() {
+                let _ = copy_op(mut c, arg_ops[k])
+                c.f.arg_modes.push(arg_modes_l[k])
+                k += 1usize
+            }
+            emit_assign_rval(mut c, ety.as_str(), MirRval {
+                kind: .MethodCall, op_code: 0u32, name: etext,
+                ops_start: os, ops_len: arg_ops.len().to_u32(), modes_start: ms, names_start: 0u32,
+            })
+        }
+        .Field => {
+            let base_op = lower_expr(ast, checked, off, mut c, ea)
+            let os = c.f.ops.len().to_u32()
+            let _ = copy_op(mut c, base_op)
+            emit_assign_rval(mut c, ety.as_str(), MirRval {
+                kind: .Field, op_code: 0u32, name: etext,
+                ops_start: os, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+            })
+        }
+        .Index => {
+            let base_op = lower_expr(ast, checked, off, mut c, ea)
+            let idx_op = lower_expr(ast, checked, off, mut c, eb)
+            let os = c.f.ops.len().to_u32()
+            let _ = copy_op(mut c, base_op)
+            let _ = copy_op(mut c, idx_op)
+            emit_assign_rval(mut c, ety.as_str(), MirRval {
+                kind: .Index, op_code: 0u32, name: String.new(),
+                ops_start: os, ops_len: 2u32, modes_start: 0u32, names_start: 0u32,
+            })
+        }
+        .Block => lower_block(ast, checked, off, mut c, ea),
+        .If => {
+            let res_lid = new_temp(mut c, ety.as_str())
+            let then_bb = new_block(mut c)
+            let else_bb = new_block(mut c)
+            let join_bb = new_block(mut c)
+            let cond_op = if ebool {
+                let s_op = lower_expr(ast, checked, off, mut c, ea)
+                let p_nm = ast.pats[eu32.to_usize()].name.clone()
+                emit_tag_check(mut c, s_op, p_nm.as_str())
+            } else {
+                lower_expr(ast, checked, off, mut c, ea)
+            }
+            let cur = c.cur_bb
+            set_term(mut c, cur, MirTerm {
+                kind: .Branch, cond_op: cond_op, target_a: then_bb, target_b: else_bb, msg: String.new(),
+            })
+            c.cur_bb = then_bb
+            let tv = lower_expr(ast, checked, off, mut c, eb)
+            let trv = push_rval(mut c, MirRval {
+                kind: .Use, op_code: 0u32, name: String.new(),
+                ops_start: tv, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+            })
+            let tbb = c.cur_bb
+            push_stmt(mut c, tbb, MirStmt { kind: .Assign, dst: res_lid, idx_op: NO_NODE, field: String.new(), rval: trv })
+            set_term(mut c, tbb, MirTerm { kind: .Goto, cond_op: NO_NODE, target_a: join_bb, target_b: 0u32, msg: String.new() })
+            c.cur_bb = else_bb
+            if ec != NO_NODE {
+                let ev = lower_expr(ast, checked, off, mut c, ec)
+                let erv = push_rval(mut c, MirRval {
+                    kind: .Use, op_code: 0u32, name: String.new(),
+                    ops_start: ev, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+                })
+                let ebb = c.cur_bb
+                push_stmt(mut c, ebb, MirStmt { kind: .Assign, dst: res_lid, idx_op: NO_NODE, field: String.new(), rval: erv })
+            }
+            let ebb2 = c.cur_bb
+            set_term(mut c, ebb2, MirTerm { kind: .Goto, cond_op: NO_NODE, target_a: join_bb, target_b: 0u32, msg: String.new() })
+            c.cur_bb = join_bb
+            op_local(mut c, res_lid)
+        }
+        .Match => {
+            let scrut_op = lower_expr(ast, checked, off, mut c, ea)
+            let res_lid = new_temp(mut c, ety.as_str())
+            let join_bb = new_block(mut c)
+            let mut ai = els.to_usize()
+            let ae = ai + ell.to_usize()
+            while ai < ae {
+                let arm_pat = ast.match_arms[ai].pat
+                let arm_body = ast.match_arms[ai].body
+                let arm_bb = new_block(mut c)
+                let next_bb = new_block(mut c)
+                let cond_op = lower_pat_cond(ast, mut c, arm_pat, scrut_op)
+                let cur = c.cur_bb
+                set_term(mut c, cur, MirTerm {
+                    kind: .Branch, cond_op: cond_op, target_a: arm_bb, target_b: next_bb, msg: String.new(),
+                })
+                c.cur_bb = arm_bb
+                push_scope(mut c)
+                let apk = ast.pats[arm_pat.to_usize()].kind
+                match apk {
+                    .Ident => {
+                        let anm = ast.pats[arm_pat.to_usize()].name.clone()
+                        let alid = bind_local(mut c, anm.as_str(), "unknown", false)
+                        let sc = copy_op(mut c, scrut_op)
+                        let srv = push_rval(mut c, MirRval {
+                            kind: .Use, op_code: 0u32, name: String.new(),
+                            ops_start: sc, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+                        })
+                        let abb = c.cur_bb
+                        push_stmt(mut c, abb, MirStmt { kind: .Assign, dst: alid, idx_op: NO_NODE, field: String.new(), rval: srv })
+                    }
+                    .Variant => {
+                        bind_variant_payloads(ast, mut c, arm_pat, scrut_op, false)
+                    }
+                    _ => {}
+                }
+                let bv = lower_expr(ast, checked, off, mut c, arm_body)
+                let brv = push_rval(mut c, MirRval {
+                    kind: .Use, op_code: 0u32, name: String.new(),
+                    ops_start: bv, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+                })
+                let abb2 = c.cur_bb
+                push_stmt(mut c, abb2, MirStmt { kind: .Assign, dst: res_lid, idx_op: NO_NODE, field: String.new(), rval: brv })
+                set_term(mut c, abb2, MirTerm { kind: .Goto, cond_op: NO_NODE, target_a: join_bb, target_b: 0u32, msg: String.new() })
+                pop_scope(mut c)
+                c.cur_bb = next_bb
+                ai += 1usize
+            }
+            let fall = c.cur_bb
+            set_term(mut c, fall, MirTerm {
+                kind: .Trap, cond_op: NO_NODE, target_a: 0u32, target_b: 0u32, msg: String.from("non-exhaustive match"),
+            })
+            c.cur_bb = join_bb
+            op_local(mut c, res_lid)
+        }
+        .Loop => {
+            let hdr_bb = new_block(mut c)
+            let exit_bb = new_block(mut c)
+            let cur = c.cur_bb
+            set_term(mut c, cur, MirTerm { kind: .Goto, cond_op: NO_NODE, target_a: hdr_bb, target_b: 0u32, msg: String.new() })
+            c.loop_breaks.push(exit_bb)
+            c.loop_conts.push(hdr_bb)
+            c.loop_labels.push(etext)
+            c.cur_bb = hdr_bb
+            let _ = lower_block(ast, checked, off, mut c, ea)
+            let tail_bb = c.cur_bb
+            set_term(mut c, tail_bb, MirTerm { kind: .Goto, cond_op: NO_NODE, target_a: hdr_bb, target_b: 0u32, msg: String.new() })
+            let _ = c.loop_breaks.pop()
+            let _ = c.loop_conts.pop()
+            let _ = c.loop_labels.pop()
+            c.cur_bb = exit_bb
+            op_unit(mut c)
+        }
+        .While => {
+            let hdr_bb = new_block(mut c)
+            let body_bb = new_block(mut c)
+            let exit_bb = new_block(mut c)
+            let cur = c.cur_bb
+            set_term(mut c, cur, MirTerm { kind: .Goto, cond_op: NO_NODE, target_a: hdr_bb, target_b: 0u32, msg: String.new() })
+            c.cur_bb = hdr_bb
+            let cond_op = if ebool {
+                let s_op = lower_expr(ast, checked, off, mut c, ea)
+                let p_nm = ast.pats[eu32.to_usize()].name.clone()
+                emit_tag_check(mut c, s_op, p_nm.as_str())
+            } else {
+                lower_expr(ast, checked, off, mut c, ea)
+            }
+            let hbb = c.cur_bb
+            set_term(mut c, hbb, MirTerm { kind: .Branch, cond_op: cond_op, target_a: body_bb, target_b: exit_bb, msg: String.new() })
+            c.loop_breaks.push(exit_bb)
+            c.loop_conts.push(hdr_bb)
+            c.loop_labels.push(etext)
+            c.cur_bb = body_bb
+            let _ = lower_block(ast, checked, off, mut c, eb)
+            let bbb = c.cur_bb
+            set_term(mut c, bbb, MirTerm { kind: .Goto, cond_op: NO_NODE, target_a: hdr_bb, target_b: 0u32, msg: String.new() })
+            let _ = c.loop_breaks.pop()
+            let _ = c.loop_conts.pop()
+            let _ = c.loop_labels.pop()
+            c.cur_bb = exit_bb
+            op_unit(mut c)
+        }
+        .Return => {
+            let rv = if ea != NO_NODE { lower_expr(ast, checked, off, mut c, ea) } else { op_unit(mut c) }
+            let cur = c.cur_bb
+            set_term(mut c, cur, MirTerm { kind: .Return, cond_op: rv, target_a: 0u32, target_b: 0u32, msg: String.new() })
+            let dead = new_block(mut c)
+            c.cur_bb = dead
+            op_unit(mut c)
+        }
+        .Break => {
+            match find_loop_target(c, etext.as_str(), true) {
+                Some(tgt) => {
+                    let cur = c.cur_bb
+                    set_term(mut c, cur, MirTerm { kind: .Goto, cond_op: NO_NODE, target_a: tgt, target_b: 0u32, msg: String.new() })
+                    let dead = new_block(mut c)
+                    c.cur_bb = dead
+                }
+                None => {}
+            }
+            op_unit(mut c)
+        }
+        .Continue => {
+            match find_loop_target(c, etext.as_str(), false) {
+                Some(tgt) => {
+                    let cur = c.cur_bb
+                    set_term(mut c, cur, MirTerm { kind: .Goto, cond_op: NO_NODE, target_a: tgt, target_b: 0u32, msg: String.new() })
+                    let dead = new_block(mut c)
+                    c.cur_bb = dead
+                }
+                None => {}
+            }
+            op_unit(mut c)
+        }
+        .Assert => {
+            let cond_op = lower_expr(ast, checked, off, mut c, ea)
+            let msg_op = if eb != NO_NODE { lower_expr(ast, checked, off, mut c, eb) } else { NO_NODE }
+            let bb = c.cur_bb
+            push_stmt(mut c, bb, MirStmt {
+                kind: .Assert, dst: cond_op, idx_op: msg_op, field: String.new(), rval: NO_NODE,
+            })
+            op_unit(mut c)
+        }
+        .Tuple => {
+            let mut ops_l: Vec<u32> = Vec.new()
+            let mut i = 0u32
+            while i < ell {
+                ops_l.push(lower_expr(ast, checked, off, mut c, ast.expr_ids[(els + i).to_usize()]))
+                i += 1u32
+            }
+            let os = c.f.ops.len().to_u32()
+            let mut k = 0usize
+            while k < ops_l.len() { let _ = copy_op(mut c, ops_l[k]); k += 1usize }
+            emit_assign_rval(mut c, ety.as_str(), MirRval {
+                kind: .TupleLit, op_code: 0u32, name: String.new(),
+                ops_start: os, ops_len: ops_l.len().to_u32(), modes_start: 0u32, names_start: 0u32,
+            })
+        }
+        .Array => {
+            if ebool {
+                let v = lower_expr(ast, checked, off, mut c, ea)
+                let cnt = lower_expr(ast, checked, off, mut c, eb)
+                let os = c.f.ops.len().to_u32()
+                let _ = copy_op(mut c, v)
+                let _ = copy_op(mut c, cnt)
+                emit_assign_rval(mut c, ety.as_str(), MirRval {
+                    kind: .ArrayLit, op_code: 1u32, name: String.new(),
+                    ops_start: os, ops_len: 2u32, modes_start: 0u32, names_start: 0u32,
+                })
+            } else {
+                let mut ops_l: Vec<u32> = Vec.new()
+                let mut i = 0u32
+                while i < ell {
+                    ops_l.push(lower_expr(ast, checked, off, mut c, ast.expr_ids[(els + i).to_usize()]))
+                    i += 1u32
+                }
+                let os = c.f.ops.len().to_u32()
+                let mut k = 0usize
+                while k < ops_l.len() { let _ = copy_op(mut c, ops_l[k]); k += 1usize }
+                emit_assign_rval(mut c, ety.as_str(), MirRval {
+                    kind: .ArrayLit, op_code: 0u32, name: String.new(),
+                    ops_start: os, ops_len: ops_l.len().to_u32(), modes_start: 0u32, names_start: 0u32,
+                })
+            }
+        }
+        .StructLit => {
+            let mut ops_l: Vec<u32> = Vec.new()
+            let mut fns_l: Vec<String> = Vec.new()
+            let mut i = els.to_usize()
+            let ie = i + ell.to_usize()
+            while i < ie {
+                let fv = ast.field_inits[i].value
+                let fnm = ast.field_inits[i].name.clone()
+                ops_l.push(lower_expr(ast, checked, off, mut c, fv))
+                fns_l.push(fnm)
+                i += 1usize
+            }
+            let os = c.f.ops.len().to_u32()
+            let ns = c.f.strs.len().to_u32()
+            let mut k = 0usize
+            while k < ops_l.len() {
+                let _ = copy_op(mut c, ops_l[k])
+                c.f.strs.push(fns_l[k].clone())
+                k += 1usize
+            }
+            emit_assign_rval(mut c, etext.as_str(), MirRval {
+                kind: .StructLit, op_code: 0u32, name: etext.clone(),
+                ops_start: os, ops_len: ops_l.len().to_u32(), modes_start: 0u32, names_start: ns,
+            })
+        }
+        _ => op_unit(mut c),
+    }
+}
+
+fn callee_to_name(ast: Ast, eid: u32) -> String {
+    let eu = eid.to_usize()
+    match ast.exprs[eu].kind {
+        .Path => ast.exprs[eu].text.clone(),
+        .Field => {
+            let mut base = callee_to_name(ast, ast.exprs[eu].a)
+            base.push_str(".")
+            base.push_str(ast.exprs[eu].text.as_str())
+            base
+        }
+        _ => String.from("<expr>"),
+    }
+}
+
+fn lower_fn(ast: Ast, checked: CheckResult, off: usize, mod_name: str, it_idx: usize, owner: str) -> MirFunc {
+    let orig = ast.items[it_idx].name.clone()
+    let mut mangled = if owner.len() > 0usize {
+        let mut s = String.from(owner)
+        s.push_str("__")
+        s.push_str(orig.as_str())
+        s
+    } else {
+        orig.clone()
+    }
+    let ret_ty = ty_to_str(ast, ast.items[it_idx].ret_ty)
+    let mut c = LowerCtx {
+        f: new_func(mangled.as_str(), orig.as_str(), owner, mod_name, ret_ty.as_str()),
+        cur_bb: 0u32,
+        loop_breaks: Vec.new(),
+        loop_conts: Vec.new(),
+        loop_labels: Vec.new(),
+        tmp_count: 0u32,
+        scope_marks: Vec.new(),
+        var_names: Vec.new(),
+        var_locals: Vec.new(),
+        var_tys: Vec.new(),
+    }
+    c.cur_bb = new_block(mut c)
+    let ps = ast.items[it_idx].params_start.to_usize()
+    let pl = ast.items[it_idx].params_len.to_usize()
+    c.f.param_count = pl.to_u32()
+    let mut pi = 0usize
+    while pi < pl {
+        let pm_name = ast.params[ps + pi].name.clone()
+        let pm_mode = ast.params[ps + pi].mode
+        let pm_ty = if ast.params[ps + pi].is_self && ast.params[ps + pi].ty == NO_NODE {
+            String.from(owner)
+        } else {
+            ty_to_str(ast, ast.params[ps + pi].ty)
+        }
+        let lid = c.f.locals.len().to_u32()
+        let is_mut = match pm_mode { .Mut => true, _ => false }
+        c.f.locals.push(MirLocal {
+            name: pm_name.clone(),
+            ty: pm_ty.clone(),
+            mode: pm_mode,
+            is_mut: is_mut,
+            is_param: true,
+        })
+        c.var_names.push(pm_name)
+        c.var_locals.push(lid)
+        c.var_tys.push(pm_ty)
+        pi += 1usize
+    }
+    let body_id = ast.items[it_idx].body
+    let tail_op = lower_block(ast, checked, off, mut c, body_id)
+    let end_bb = c.cur_bb
+    if !bb_terminated(c, end_bb) {
+        set_term(mut c, end_bb, MirTerm {
+            kind: .Return, cond_op: tail_op, target_a: 0u32, target_b: 0u32, msg: String.new(),
+        })
+    }
+    c.f
+}
+
+pub fn lower_to_mir(prog: ResolvedProgram, checked: CheckResult) -> MirModule {
+    let mut structs: Vec<MirStruct> = Vec.new()
+    let mut enums: Vec<MirEnum> = Vec.new()
+    let mut consts: Vec<MirConst> = Vec.new()
+    let mut funcs: Vec<MirFunc> = Vec.new()
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        let off = if mi < checked.mod_type_offsets.len() { checked.mod_type_offsets[mi].to_usize() } else { 0usize }
+        let mname = prog.mods[mi].name.clone()
+        let mut ti = 0usize
+        while ti < prog.mods[mi].ast.top_items.len() {
+            let iid = prog.mods[mi].ast.top_items[ti].to_usize()
+            let ik = prog.mods[mi].ast.items[iid].kind
+            match ik {
+                .Struct => {
+                    let mut fns: Vec<String> = Vec.new()
+                    let mut fts: Vec<String> = Vec.new()
+                    let fs = prog.mods[mi].ast.items[iid].fields_start.to_usize()
+                    let fl = prog.mods[mi].ast.items[iid].fields_len.to_usize()
+                    let mut fi = 0usize
+                    while fi < fl {
+                        fns.push(prog.mods[mi].ast.fields[fs + fi].name.clone())
+                        fts.push(ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.fields[fs + fi].ty))
+                        fi += 1usize
+                    }
+                    structs.push(MirStruct {
+                        name: prog.mods[mi].ast.items[iid].name.clone(),
+                        is_copy: prog.mods[mi].ast.items[iid].is_copy,
+                        field_names: fns,
+                        field_tys: fts,
+                    })
+                }
+                .Enum => {
+                    let mut vns: Vec<String> = Vec.new()
+                    let mut vfs: Vec<u32> = Vec.new()
+                    let mut vfl: Vec<u32> = Vec.new()
+                    let mut vis: Vec<bool> = Vec.new()
+                    let mut fns: Vec<String> = Vec.new()
+                    let mut fts: Vec<String> = Vec.new()
+                    let vs = prog.mods[mi].ast.items[iid].fields_start.to_usize()
+                    let vl = prog.mods[mi].ast.items[iid].fields_len.to_usize()
+                    let mut vi = 0usize
+                    while vi < vl {
+                        vns.push(prog.mods[mi].ast.variants[vs + vi].name.clone())
+                        vfs.push(fns.len().to_u32())
+                        let vfl_n = prog.mods[mi].ast.variants[vs + vi].fields_len.to_usize()
+                        let vfs_0 = prog.mods[mi].ast.variants[vs + vi].fields_start.to_usize()
+                        vfl.push(vfl_n.to_u32())
+                        vis.push(prog.mods[mi].ast.variants[vs + vi].is_struct)
+                        let mut j = 0usize
+                        while j < vfl_n {
+                            fns.push(prog.mods[mi].ast.fields[vfs_0 + j].name.clone())
+                            fts.push(ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.fields[vfs_0 + j].ty))
+                            j += 1usize
+                        }
+                        vi += 1usize
+                    }
+                    enums.push(MirEnum {
+                        name: prog.mods[mi].ast.items[iid].name.clone(),
+                        is_copy: prog.mods[mi].ast.items[iid].is_copy,
+                        variant_names: vns,
+                        variant_field_starts: vfs,
+                        variant_field_lens: vfl,
+                        variant_is_struct: vis,
+                        field_names: fns,
+                        field_tys: fts,
+                    })
+                }
+                .Const => {
+                    let cname = prog.mods[mi].ast.items[iid].name.clone()
+                    let cty = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iid].ret_ty)
+                    let bid = prog.mods[mi].ast.items[iid].body
+                    let mut vt = String.from("0")
+                    let mut suf = String.new()
+                    let mut is_s = false
+                    let mut is_b = false
+                    let mut is_c = false
+                    if bid != NO_NODE && bid.to_usize() < prog.mods[mi].ast.exprs.len() {
+                        let bek = prog.mods[mi].ast.exprs[bid.to_usize()].kind
+                        match bek {
+                            .Int => {
+                                let mut full = String.from(prog.mods[mi].ast.exprs[bid.to_usize()].base.prefix())
+                                full.push_str(prog.mods[mi].ast.exprs[bid.to_usize()].text.as_str())
+                                vt = full
+                                suf = prog.mods[mi].ast.exprs[bid.to_usize()].suffix.clone()
+                            }
+                            .Str => {
+                                vt = prog.mods[mi].ast.exprs[bid.to_usize()].text.clone()
+                                is_s = true
+                            }
+                            .Bool => {
+                                vt = if prog.mods[mi].ast.exprs[bid.to_usize()].bool_val { String.from("true") } else { String.from("false") }
+                                is_b = true
+                            }
+                            .Char => {
+                                let mut cs = String.new()
+                                cs.push_u64_dec(prog.mods[mi].ast.exprs[bid.to_usize()].u32_val.to_u64())
+                                vt = cs
+                                is_c = true
+                            }
+                            _ => {}
+                        }
+                    }
+                    consts.push(MirConst {
+                        name: cname, ty: cty, val_text: vt, suffix: suf,
+                        is_str: is_s, is_bool: is_b, is_char: is_c,
+                    })
+                }
+                .Fn => {
+                    funcs.push(lower_fn(prog.mods[mi].ast, checked, off, mname.as_str(), iid, ""))
+                }
+                .Impl => {
+                    let owner = prog.mods[mi].ast.items[iid].name.clone()
+                    let is = prog.mods[mi].ast.items[iid].items_start.to_usize()
+                    let il = prog.mods[mi].ast.items[iid].items_len.to_usize()
+                    let mut k = 0usize
+                    while k < il {
+                        let mid = prog.mods[mi].ast.item_ids[is + k].to_usize()
+                        match prog.mods[mi].ast.items[mid].kind {
+                            .Fn => {
+                                funcs.push(lower_fn(prog.mods[mi].ast, checked, off, mname.as_str(), mid, owner.as_str()))
+                            }
+                            _ => {}
+                        }
+                        k += 1usize
+                    }
+                }
+                _ => {}
+            }
+            ti += 1usize
+        }
+        mi += 1usize
+    }
+    MirModule { structs: structs, enums: enums, consts: consts, funcs: funcs }
+}
+
+/// Independent CFG verifier over lowered MIR (`E0501`..`E0503`).
+pub fn verify_mir(m: MirModule) -> Vec<Diag> {
+    let mut diags: Vec<Diag> = Vec.new()
+    let mut fi = 0usize
+    while fi < m.funcs.len() {
+        let nb = m.funcs[fi].blocks.len().to_u32()
+        if nb == 0u32 {
+            let mut msg = String.from("MIR function `")
+            msg.push_str(m.funcs[fi].name.as_str())
+            msg.push_str("` has zero basic blocks")
+            diags.push(diag_new("E0501", msg.as_str(), 0u32, 0u32))
+            fi += 1usize
+            continue
+        }
+        let mut bi = 0usize
+        while bi < m.funcs[fi].blocks.len() {
+            let tk = m.funcs[fi].blocks[bi].term.kind
+            let ta = m.funcs[fi].blocks[bi].term.target_a
+            let tb = m.funcs[fi].blocks[bi].term.target_b
+            match tk {
+                .NoneTerm => {
+                    diags.push(diag_new("E0502", "unterminated MIR basic block", 0u32, 0u32))
+                }
+                .Goto => {
+                    if ta >= nb {
+                        diags.push(diag_new("E0503", "MIR goto target out of bounds", 0u32, 0u32))
+                    }
+                }
+                .Branch => {
+                    if ta >= nb || tb >= nb {
+                        diags.push(diag_new("E0503", "MIR branch target out of bounds", 0u32, 0u32))
+                    }
+                }
+                _ => {}
+            }
+            bi += 1usize
+        }
+        fi += 1usize
+    }
+    diags
+}
+
+/// Canonical deterministic MIR printer for stage-by-stage verification.
+pub fn format_mir(m: MirModule) -> String {
+    let mut out = String.new()
+    let mut fi = 0usize
+    while fi < m.funcs.len() {
+        out.push_str("fn ")
+        out.push_str(m.funcs[fi].name.as_str())
+        out.push_str("(")
+        let mut pi = 0u32
+        while pi < m.funcs[fi].param_count {
+            if pi > 0u32 { out.push_str(", ") }
+            out.push_str(m.funcs[fi].locals[pi.to_usize()].name.as_str())
+            out.push_str(": ")
+            out.push_str(m.funcs[fi].locals[pi.to_usize()].ty.as_str())
+            pi += 1u32
+        }
+        out.push_str(") -> ")
+        out.push_str(m.funcs[fi].ret_ty.as_str())
+        out.push_str(" {\n")
+        let mut bi = 0usize
+        while bi < m.funcs[fi].blocks.len() {
+            out.push_str("  bb")
+            out.push_u64_dec(bi.to_u64())
+            out.push_str(":\n")
+            let s0 = m.funcs[fi].blocks[bi].stmts_start.to_usize()
+            let sl = m.funcs[fi].blocks[bi].stmts_len.to_usize()
+            let mut si = 0usize
+            while si < sl {
+                let st_i = s0 + si
+                out.push_str("    ")
+                match m.funcs[fi].stmts[st_i].kind {
+                    .Assign => {
+                        out.push_str("%")
+                        out.push_u64_dec(m.funcs[fi].stmts[st_i].dst.to_u64())
+                        out.push_str(" = ")
+                        let rvi = m.funcs[fi].stmts[st_i].rval.to_usize()
+                        push_rval_fmt(mut out, m.funcs[fi].rvals[rvi].kind, m.funcs[fi].rvals[rvi].name.as_str())
+                    }
+                    .StoreField => {
+                        out.push_str("%")
+                        out.push_u64_dec(m.funcs[fi].stmts[st_i].dst.to_u64())
+                        out.push_str(".")
+                        out.push_str(m.funcs[fi].stmts[st_i].field.as_str())
+                        out.push_str(" = ...")
+                    }
+                    .StoreIndex => {
+                        out.push_str("%")
+                        out.push_u64_dec(m.funcs[fi].stmts[st_i].dst.to_u64())
+                        out.push_str("[...] = ...")
+                    }
+                    .Assert => {
+                        out.push_str("assert %op")
+                        out.push_u64_dec(m.funcs[fi].stmts[st_i].dst.to_u64())
+                    }
+                    _ => { out.push_str("nop") }
+                }
+                out.push_str("\n")
+                si += 1usize
+            }
+            out.push_str("    ")
+            match m.funcs[fi].blocks[bi].term.kind {
+                .Goto => {
+                    out.push_str("goto bb")
+                    out.push_u64_dec(m.funcs[fi].blocks[bi].term.target_a.to_u64())
+                }
+                .Branch => {
+                    out.push_str("branch bb")
+                    out.push_u64_dec(m.funcs[fi].blocks[bi].term.target_a.to_u64())
+                    out.push_str(" else bb")
+                    out.push_u64_dec(m.funcs[fi].blocks[bi].term.target_b.to_u64())
+                }
+                .Return => { out.push_str("return") }
+                .Trap => { out.push_str("trap") }
+                .NoneTerm => { out.push_str("none") }
+            }
+            out.push_str("\n")
+            bi += 1usize
+        }
+        out.push_str("}\n")
+        fi += 1usize
+    }
+    out
+}
+
+fn push_rval_fmt(mut out: String, k: RvalKind, name: str) {
+    match k {
+        .Use => { out.push_str("use") }
+        .Binary => { out.push_str("bin") }
+        .Unary => { out.push_str("unary") }
+        .Field => { out.push_str("field "); out.push_str(name) }
+        .Index => { out.push_str("index") }
+        .StructLit => { out.push_str("struct "); out.push_str(name) }
+        .EnumLit => { out.push_str("enum "); out.push_str(name) }
+        .TupleLit => { out.push_str("tuple") }
+        .ArrayLit => { out.push_str("array") }
+        .Call => { out.push_str("call "); out.push_str(name) }
+        .MethodCall => { out.push_str("method "); out.push_str(name) }
+    }
+}

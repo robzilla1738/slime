@@ -1,0 +1,333 @@
+//! Self-hosted Slime compiler driver (`slimec`).
+//! Pure Slime implementation covering every compiler stage:
+//!   lex     - Lossless UTF-8 tokenization with exact spans and trivia
+//!   parse   - Recursive-descent + Pratt parser producing flat-arena AST
+//!   resolve - Multi-file module loading, cycle detection, symbol table
+//!   check   - Static type checking + ownership/borrow checking
+//!   mir     - Typed CFG MIR lowering, verification, and canonical print
+//!   run     - Direct MIR execution on the pure-Slime VM interpreter
+//!   emit-c  - Deterministic standalone ISO C11 emission
+//!   build   - Full pipeline -> C11 -> clang native executable
+
+mod token
+mod lexer
+mod ast
+mod parser
+mod resolve
+mod check
+mod borrow
+mod mir
+mod backend_vm
+mod backend_c
+
+use token.{Diag, Edition, push_json_str}
+use lexer.{lex_bytes, format_lex_json}
+use parser.{parse_bytes}
+use ast.{format_ast_json}
+use resolve.{resolve_entry}
+use check.{check_program}
+use borrow.{borrow_check_program}
+use mir.{lower_to_mir, verify_mir, format_mir}
+use backend_vm.{run_mir_main}
+use backend_c.{emit_c_program}
+
+fn print_diags_json(diags: [Diag]) -> String {
+    let mut out = String.from("[")
+    let mut i = 0usize
+    while i < diags.len() {
+        if i > 0usize { out.push_str(",") }
+        out.push_str("{\"code\":")
+        push_json_str(mut out, diags[i].code.as_str())
+        out.push_str(",\"msg\":")
+        push_json_str(mut out, diags[i].message.as_str())
+        out.push_str(",\"s\":")
+        out.push_u64_dec(diags[i].start.to_u64())
+        out.push_str(",\"e\":")
+        out.push_u64_dec(diags[i].end.to_u64())
+        out.push_str("}")
+        i += 1usize
+    }
+    out.push_str("]")
+    out
+}
+
+fn push_arg_nul(mut buf: Vec<u8>, s: str) {
+    let b = s.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        buf.push(b[i])
+        i += 1usize
+    }
+    buf.push(0u8)
+}
+
+fn bytes_to_str_lossy(src: [u8]) -> String {
+    let mut out = String.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() {
+        let b = src[i]
+        if b < 128u8 {
+            let _ = out.push_scalar(b.to_u32())
+            i += 1usize
+        } else {
+            let _ = out.push_scalar(0xfffdu32)
+            i += 1usize
+        }
+    }
+    out
+}
+
+pub fn main() uses { Process, Fs, Console } {
+    let argc = Process.arg_count()
+    if argc < 3u32 {
+        Console.eprintln("usage: slimec <lex|parse|resolve|check|mir|run|emit-c|build> [--edition 0.4|0.5] [-o <out>] [--rt <path>] <file>")
+        Process.exit(2)
+        return
+    }
+    let cmd = Process.arg(1u32)
+    let mut edition = Edition.V04
+    let mut file_path = String.new()
+    let mut out_path = String.new()
+    let mut rt_path = String.from("compiler/rt/slime_selfhost_rt.c")
+    let mut idx = 2u32
+    while idx < argc {
+        let a = Process.arg(idx)
+        if a.as_str() == "--edition" && idx + 1u32 < argc {
+            idx += 1u32
+            let ev = Process.arg(idx)
+            edition = if ev.as_str() == "0.5" { Edition.V05 } else { Edition.V04 }
+        } else if a.as_str() == "-o" && idx + 1u32 < argc {
+            idx += 1u32
+            out_path = Process.arg(idx)
+        } else if a.as_str() == "--rt" && idx + 1u32 < argc {
+            idx += 1u32
+            rt_path = Process.arg(idx)
+        } else {
+            file_path = a
+        }
+        idx += 1u32
+    }
+    if file_path.len() == 0usize {
+        Console.eprintln("missing input file")
+        Process.exit(2)
+        return
+    }
+    let cs = cmd.as_str()
+    if cs == "lex" {
+        let bytes = match Fs.read_bytes(file_path.as_str()) {
+            Ok(b) => b,
+            Err(_) => {
+                Console.eprintln("failed to read input file")
+                Process.exit(1)
+                return
+            }
+        }
+        let res = lex_bytes(bytes.as_slice(), edition, false)
+        println(format_lex_json(res).as_str())
+        return
+    }
+    if cs == "parse" {
+        let bytes = match Fs.read_bytes(file_path.as_str()) {
+            Ok(b) => b,
+            Err(_) => {
+                Console.eprintln("failed to read input file")
+                Process.exit(1)
+                return
+            }
+        }
+        let res = parse_bytes(bytes.as_slice(), edition)
+        let mut out = String.from("{\"ast\":")
+        out.push_str(format_ast_json(res.ast).as_str())
+        out.push_str(",\"diags\":")
+        out.push_str(print_diags_json(res.diags.as_slice()).as_str())
+        out.push_str("}")
+        println(out.as_str())
+        if res.diags.len() > 0usize { Process.exit(1) }
+        return
+    }
+    if cs == "resolve" {
+        let res = resolve_entry(file_path.as_str(), edition)
+        let mut out = String.from("{\"modules\":")
+        out.push_u64_dec(res.mods.len().to_u64())
+        out.push_str(",\"symbols\":")
+        out.push_u64_dec(res.syms.len().to_u64())
+        out.push_str(",\"diags\":")
+        out.push_str(print_diags_json(res.diags.as_slice()).as_str())
+        out.push_str("}")
+        println(out.as_str())
+        if res.diags.len() > 0usize { Process.exit(1) }
+        return
+    }
+    if cs == "check" {
+        let res = resolve_entry(file_path.as_str(), edition)
+        let checked = check_program(res)
+        let bdiags = borrow_check_program(res, checked)
+        let mut all: Vec<Diag> = Vec.new()
+        let mut i = 0usize
+        while i < res.diags.len() {
+            all.push(Diag { code: res.diags[i].code.clone(), message: res.diags[i].message.clone(), start: res.diags[i].start, end: res.diags[i].end })
+            i += 1usize
+        }
+        i = 0usize
+        while i < checked.diags.len() {
+            all.push(Diag { code: checked.diags[i].code.clone(), message: checked.diags[i].message.clone(), start: checked.diags[i].start, end: checked.diags[i].end })
+            i += 1usize
+        }
+        i = 0usize
+        while i < bdiags.len() {
+            all.push(Diag { code: bdiags[i].code.clone(), message: bdiags[i].message.clone(), start: bdiags[i].start, end: bdiags[i].end })
+            i += 1usize
+        }
+        let mut out = String.from("{\"modules\":")
+        out.push_u64_dec(res.mods.len().to_u64())
+        out.push_str(",\"diags\":")
+        out.push_str(print_diags_json(all.as_slice()).as_str())
+        out.push_str("}")
+        println(out.as_str())
+        if all.len() > 0usize { Process.exit(1) }
+        return
+    }
+    if cs == "mir" {
+        let res = resolve_entry(file_path.as_str(), edition)
+        let checked = check_program(res)
+        let mm = lower_to_mir(res, checked)
+        let vdiags = verify_mir(mm)
+        println(format_mir(mm).as_str())
+        if vdiags.len() > 0usize {
+            Console.eprintln(print_diags_json(vdiags.as_slice()).as_str())
+            Process.exit(1)
+        }
+        return
+    }
+    if cs == "run" {
+        let res = resolve_entry(file_path.as_str(), edition)
+        if res.diags.len() > 0usize {
+            Console.eprintln(print_diags_json(res.diags.as_slice()).as_str())
+            Process.exit(1)
+            return
+        }
+        let checked = check_program(res)
+        let bdiags = borrow_check_program(res, checked)
+        if checked.diags.len() > 0usize || bdiags.len() > 0usize {
+            Console.eprintln("type or ownership errors prevent execution")
+            Process.exit(1)
+            return
+        }
+        let mm = lower_to_mir(res, checked)
+        let vdiags = verify_mir(mm)
+        if vdiags.len() > 0usize {
+            Console.eprintln("MIR verification failed")
+            Process.exit(1)
+            return
+        }
+        let vr = run_mir_main(mm)
+        print(vr.stdout.as_str())
+        if !vr.ok {
+            Console.eprintln(vr.error.as_str())
+            Process.exit(1)
+        }
+        return
+    }
+    if cs == "emit-c" || cs == "build" {
+        let res = resolve_entry(file_path.as_str(), edition)
+        if res.diags.len() > 0usize {
+            Console.eprintln(print_diags_json(res.diags.as_slice()).as_str())
+            Process.exit(1)
+            return
+        }
+        let checked = check_program(res)
+        let mm = lower_to_mir(res, checked)
+        let vdiags = verify_mir(mm)
+        if vdiags.len() > 0usize {
+            Console.eprintln("MIR verification failed")
+            Process.exit(1)
+            return
+        }
+        let rt_bytes = match Fs.read_bytes(rt_path.as_str()) {
+            Ok(b) => b,
+            Err(_) => {
+                Console.eprintln("failed to read runtime C source")
+                Process.exit(1)
+                return
+            }
+        }
+        let rt_src = bytes_to_str_lossy(rt_bytes.as_slice())
+        let c_src = emit_c_program(res, rt_src.as_str())
+        if cs == "emit-c" {
+            if out_path.len() > 0usize {
+                match Fs.write_atomic(out_path.as_str(), c_src.as_bytes()) {
+                    Ok(_) => {}
+                    Err(_) => {
+                        Console.eprintln("failed to write C output")
+                        Process.exit(1)
+                    }
+                }
+            } else {
+                print(c_src.as_str())
+            }
+            return
+        }
+        if out_path.len() == 0usize {
+            Console.eprintln("build requires -o <output>")
+            Process.exit(2)
+            return
+        }
+        let mut c_path = out_path.clone()
+        c_path.push_str(".c")
+        match Fs.write_atomic(c_path.as_str(), c_src.as_bytes()) {
+            Ok(_) => {}
+            Err(_) => {
+                Console.eprintln("failed to write intermediate C file")
+                Process.exit(1)
+                return
+            }
+        }
+        let scope = match Process.child_scope_open() {
+            Ok(s) => s,
+            Err(_) => {
+                Console.eprintln("failed to open child process scope")
+                Process.exit(1)
+                return
+            }
+        }
+        let mut args_nul: Vec<u8> = Vec.new()
+        push_arg_nul(mut args_nul, "-O2")
+        push_arg_nul(mut args_nul, "-std=c11")
+        push_arg_nul(mut args_nul, "-Wno-unused-function")
+        push_arg_nul(mut args_nul, "-Wno-unused-variable")
+        push_arg_nul(mut args_nul, "-Wno-unused-parameter")
+        push_arg_nul(mut args_nul, "-Wno-parentheses-equality")
+        push_arg_nul(mut args_nul, "-x")
+        push_arg_nul(mut args_nul, "c")
+        push_arg_nul(mut args_nul, c_path.as_str())
+        push_arg_nul(mut args_nul, "-o")
+        push_arg_nul(mut args_nul, out_path.as_str())
+        let cc = match Process.env("SLIMEC_CC") {
+            Some(c) => c,
+            None => String.from("clang"),
+        }
+        let pipe_h = match Process.child_run_piped(scope, cc.as_str(), args_nul.as_slice(), "".as_bytes(), 120000u64, 1048576u64) {
+            Ok(h) => h,
+            Err(_) => {
+                Console.eprintln("failed to invoke C compiler")
+                let _ = Process.child_scope_close(scope, 1000u64)
+                Process.exit(1)
+                return
+            }
+        }
+        let ec = Process.child_pipe_exit_code(pipe_h)
+        if ec != 0 {
+            let err_txt = Process.child_pipe_stderr(pipe_h)
+            Console.eprintln(err_txt.as_str())
+            let _ = Process.child_pipe_free(pipe_h)
+            let _ = Process.child_scope_close(scope, 1000u64)
+            Process.exit(1)
+            return
+        }
+        let _ = Process.child_pipe_free(pipe_h)
+        let _ = Process.child_scope_close(scope, 1000u64)
+        return
+    }
+    Console.eprintln("unknown command")
+    Process.exit(2)
+}
