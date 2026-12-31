@@ -20,6 +20,7 @@
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
+#include "../../runtime/slime-rt-gpu/slime_metal_readback.h"
 
 // Libsystem malloc hook used to measure host-thread allocations inside the frame loop.
 typedef void (*MallocLoggerFn)(uint32_t type, uintptr_t arg1, uintptr_t arg2,
@@ -263,6 +264,12 @@ static BOOL verify_readbacks(Harness *h, double *reduce_err_out, uint32_t *matmu
                              double *matmul_err_out, uint8_t *center_px_out) {
     id<MTLCommandBuffer> cb = [h->queue commandBuffer];
     encode_frame_work(h, cb, h->offscreen_tex, 0.0f, 0, NO);
+    __attribute__((objc_precise_lifetime)) id<MTLBuffer> pixels =
+        slime_encode_readback(cb, h->offscreen_tex);
+    if (!pixels) {
+        fprintf(stderr, "Failed to encode particle texture readback on %s\n", h->device.name.UTF8String);
+        return NO;
+    }
     [cb commit];
     [cb waitUntilCompleted];
     if (cb.error || cb.status != MTLCommandBufferStatusCompleted) {
@@ -334,9 +341,7 @@ static BOOL verify_readbacks(Harness *h, double *reduce_err_out, uint32_t *matmu
     // Check instanced render produced pixels above clear color.
     uint32_t w = (uint32_t)h->offscreen_tex.width;
     uint32_t ht = (uint32_t)h->offscreen_tex.height;
-    uint8_t *px = malloc((size_t)w * ht * 4);
-    if (!px) return NO;
-    [h->offscreen_tex getBytes:px bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(0, 0, w, ht) mipmapLevel:0];
+    const uint8_t *px = pixels.contents;
     uint32_t lit = 0;
     BOOL is_bgra = (h->render_format == MTLPixelFormatBGRA8Unorm);
     size_t r_off = is_bgra ? 2 : 0;
@@ -351,7 +356,6 @@ static BOOL verify_readbacks(Harness *h, double *reduce_err_out, uint32_t *matmu
     center_px_out[1] = center[1];
     center_px_out[2] = center[b_off];
     center_px_out[3] = center[3];
-    free(px);
     if (lit < 1000) {
         fprintf(stderr, "particles_draw lit only %u pixels (expected >= 1000)\n", lit);
         return NO;
@@ -673,8 +677,12 @@ int main(int argc, const char **argv) {
                                                                                      height:720
                                                                                   mipmapped:NO];
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-        td.storageMode = MTLStorageModeShared;
+        td.storageMode = MTLStorageModePrivate;
         h.offscreen_tex = [dev newTextureWithDescriptor:td];
+        if (!h.offscreen_tex) {
+            fprintf(stderr, "Failed to create particle render target on %s\n", dev.name.UTF8String);
+            return 1;
+        }
 
         // Configure MTLCounterSampleBuffer timestamp sampling when supported by the GPU.
         // Apple Silicon limits the timestamp sample buffer to 32768 B (4096 samples = 1024 frames x 4 boundaries).
