@@ -501,6 +501,7 @@ int main(void) {
     let pgo_path = dir.join("day1.pgo");
     let status = Command::new(&gen_bin)
         .env("SLIME_PGO_OUT", &pgo_path)
+        .env("LLVM_PROFILE_FILE", dir.join("%p-%m.profraw"))
         .status()
         .expect("run training binary");
     assert!(status.success());
