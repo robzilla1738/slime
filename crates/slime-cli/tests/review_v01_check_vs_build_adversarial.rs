@@ -79,7 +79,7 @@ fn h04_v01_cases_never_pass_check_then_fail_build() {
     let jrun = slime(&["run", ext_src, "--backend", "jit", "--no-record", "--io-mode", "memory"]);
     assert!(jrun.status.success(), "tooling_extern_c jit run failed:\n{}", out_text(&jrun));
 
-    // 3. library.op.408 / 409 on vm (must pass post-S02) and wasm (must fail at check time with E0426).
+    // 3. library.op.408 / 409 on vm (post-S02) and web release (post-S04 PR-2 heap-frame coroutines).
     for src in [
         "conformance/cases/op/408_chan_recv_wait.slime",
         "conformance/cases/op/409_chan_send_wait.slime",
@@ -90,12 +90,7 @@ fn h04_v01_cases_never_pass_check_then_fail_build() {
         assert!(vm_run.status.success(), "{src} vm run failed:\n{}", out_text(&vm_run));
 
         let w_chk = slime(&["check", src, "--target", "web", "--release"]);
-        assert!(!w_chk.status.success(), "{src} unexpectedly passed web release check");
-        assert!(
-            out_text(&w_chk).contains("E0426"),
-            "{src} web release check missing E0426:\n{}",
-            out_text(&w_chk)
-        );
+        assert!(w_chk.status.success(), "{src} web release check failed:\n{}", out_text(&w_chk));
     }
 
     // 4. library.builtin.builtin.dbg.free on wasm release fails at check with E_RELEASE_DEV_CAP,

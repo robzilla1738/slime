@@ -33,6 +33,7 @@ pub(crate) fn emit_function(
     trap_msgs: Option<&mut TrapMsgs>,
     worker: Option<&task_failure::Workers>,
     all_workers: &task_failure::Workers,
+    coro_plan: Option<&wasm_coro::CoroPlan>,
     fault_inject: bool,
     record_files: Option<&slime_diagnostics::SourceMap>,
     depth_plan: &slime_mir::CallDepthPlan,
@@ -99,7 +100,7 @@ pub(crate) fn emit_function(
     };
     if let Some(intr) = &f.intrinsic {
         let _ = writeln!(out, "define internal {ret_hdr} @{name}({}) nounwind{uwtable} #0 {{", params.join(", "));
-        let workers = IntrinsicWorkers { current: worker, all: all_workers };
+        let workers = IntrinsicWorkers { current: worker, all: all_workers, coro: coro_plan };
         emit_intrinsic_function(out, m, f, options, intr, ret_hdr, workers);
         return Ok(());
     }

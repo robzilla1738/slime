@@ -34,6 +34,16 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
+    pub(crate) fn emit_coro_trap(&mut self, code: TrapCode) {
+        let tc = self.next_tmp();
+        let _ = writeln!(self.out, "  {tc} = getelementptr i8, ptr %__slime_task, i32 {}", wasm_sched::TASK_OFF_TRAP_CODE);
+        let _ = writeln!(self.out, "  store i32 {}, ptr {tc}, align 4", code as u32);
+        if self.opts.trap_mode == TrapMode::TrapCode {
+            let _ = writeln!(self.out, "  store i32 {}, ptr @__slime_trap_code, align 4", code as u32);
+        }
+        let _ = writeln!(self.out, "  ret i32 0");
+    }
+
     pub(crate) fn emit_trap_ops(
         &mut self,
         code: TrapCode,
@@ -45,6 +55,10 @@ impl<'a> FnEmitter<'a> {
     ) {
         if self.worker.is_some() {
             self.worker_failure(code);
+            return;
+        }
+        if self.in_coro {
+            self.emit_coro_trap(code);
             return;
         }
         if self.opts.trap_mode == TrapMode::TrapSite {
@@ -63,6 +77,10 @@ impl<'a> FnEmitter<'a> {
     pub(crate) fn emit_trap(&mut self, code: TrapCode) {
         if self.worker.is_some() {
             self.worker_failure(code);
+            return;
+        }
+        if self.in_coro {
+            self.emit_coro_trap(code);
             return;
         }
         if self.opts.trap_mode == TrapMode::TrapSite {

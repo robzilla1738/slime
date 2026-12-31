@@ -299,7 +299,18 @@ impl<'a> FnEmitter<'a> {
             Terminator::Return { value, .. } => {
                 let ret_lty = llvm_type(self.m, &self.f.ret_ty);
                 let (v, _) = self.eval_operand(value)?;
-                if let Some((out_ty, exit_len, need_tag, fi_ret, ctx_ret_lty)) =
+                if self.in_coro {
+                    if ret_lty != "{}" {
+                        let (_, al) = llvm_type_size_align(self.m, &self.f.ret_ty, self.opts.target);
+                        let out_v = if self.tbaa.defer_canon_nan() && matches!(self.f.ret_ty, Type::F32 | Type::F64) {
+                            self.emit_canon_nan_arith(&ret_lty, self.f.ret_ty == Type::F32, &v)
+                        } else {
+                            v
+                        };
+                        let _ = writeln!(self.out, "  store {ret_lty} {out_v}, ptr %__slime_ret_out, align {}", al.max(1));
+                    }
+                    let _ = writeln!(self.out, "  ret i32 0");
+                } else if let Some((out_ty, exit_len, need_tag, fi_ret, ctx_ret_lty)) =
                     self.outline_ctx.as_ref().map(|ctx| {
                         let nt = ctx.exit_blocks.len() + usize::from(ctx.has_return) > 1;
                         (
@@ -359,6 +370,10 @@ impl<'a> FnEmitter<'a> {
                 self.worker_failure(*code);
             }
             Terminator::Trap { code, span } => {
+                if self.in_coro {
+                    self.emit_coro_trap(*code);
+                    return Ok(());
+                }
                 if self.opts.trap_mode == TrapMode::TrapSite && *code == TrapCode::Panic {
                     if let Some(op) = slime_mir::trap::task_status_for_trap(self.m, self.f, *span) {
                         let (value, _) = self.eval_operand(&op)?;

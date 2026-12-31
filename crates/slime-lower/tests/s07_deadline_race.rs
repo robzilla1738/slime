@@ -458,12 +458,52 @@ fn double_deadline_traps_across_vm_jit_native() {
     let _ = std::fs::remove_file(&bin.path);
     assert!(!run.status.success(), "native double deadline must fail");
 
-    let wasm_err = emit_module(
-        &m,
-        &CodegenOptions { target: Target::Wasm32, opt_level: OptLevel::O0, ..Default::default() },
-    )
-    .expect_err("wasm deadline must be rejected with E0426");
-    assert!(wasm_err.message.contains("E0426"), "expected E0426, got {wasm_err:?}");
+    let wasm_opts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::O0,
+        wasm_exports: vec!["double_dl".into()],
+        ..Default::default()
+    };
+    let wasm_em = emit_module(&m, &wasm_opts).expect("wasm deadline must emit cooperative scheduler IR");
+    assert!(
+        wasm_em.llvm_ir.contains("@__slime_ws_scope_set_deadline("),
+        "expected cooperative scope deadline helper in wasm32 IR"
+    );
+    let w_dir = std::env::temp_dir().join(format!("s07_double_dl_wasm_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&w_dir);
+    let w_ll = w_dir.join("double_dl.ll");
+    let w_obj = w_dir.join("double_dl.o");
+    let w_wasm = w_dir.join("double_dl.wasm");
+    std::fs::write(&w_ll, &wasm_em.llvm_ir).expect("write wasm ll");
+    let obj_ok = std::process::Command::new("clang")
+        .args(["--target=wasm32-unknown-unknown", "-O0", "-c", "-x", "ir"])
+        .arg(&w_ll)
+        .arg("-o")
+        .arg(&w_obj)
+        .output()
+        .expect("clang wasm32 obj");
+    assert!(obj_ok.status.success(), "clang wasm obj failed: {}", String::from_utf8_lossy(&obj_ok.stderr));
+    let link_ok = std::process::Command::new("clang")
+        .args([
+            "--target=wasm32-unknown-unknown",
+            "-nostdlib",
+            "-Wl,--no-entry",
+            "-Wl,--export=double_dl",
+            "-Wl,--strip-all",
+        ])
+        .arg(&w_obj)
+        .arg("-o")
+        .arg(&w_wasm)
+        .output()
+        .expect("clang wasm32 link");
+    assert!(link_ok.status.success(), "clang wasm link failed: {}", String::from_utf8_lossy(&link_ok.stderr));
+    let js = format!(
+        "const fs=require('fs');WebAssembly.instantiate(fs.readFileSync({:?}),{{}}).then(({{instance}})=>{{let trapped=false;try{{instance.exports.double_dl();}}catch(e){{trapped=true;}}if(!trapped)process.exit(1);}}).catch(()=>process.exit(2));",
+        w_wasm.display().to_string()
+    );
+    let node = std::process::Command::new("node").args(["-e", &js]).output().expect("node double dl");
+    let _ = std::fs::remove_dir_all(&w_dir);
+    assert!(node.status.success(), "wasm double deadline must trap in Node: {}", String::from_utf8_lossy(&node.stderr));
 }
 
 #[test]

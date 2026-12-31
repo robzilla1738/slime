@@ -4,6 +4,7 @@ use super::super::*;
 pub(crate) struct IntrinsicWorkers<'a> {
     pub(crate) current: Option<&'a task_failure::Workers>,
     pub(crate) all: &'a task_failure::Workers,
+    pub(crate) coro: Option<&'a wasm_coro::CoroPlan>,
 }
 
 pub(crate) fn emit_intrinsic_function(

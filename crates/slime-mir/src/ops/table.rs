@@ -379,16 +379,6 @@ const PARTIAL_LLVM_CAP: BackendSupportMatrix = BackendSupportMatrix {
     llvm_wasm32: BackendSupport::Partial("unresolved capability traps MissingCapability (14); Replay rejected in release"),
 };
 
-const NO_WASM_PARKED_WAIT: BackendSupportMatrix = BackendSupportMatrix {
-    vm: BackendSupport::Supported,
-    cranelift: BackendSupport::Supported,
-    llvm_native: BackendSupport::Supported,
-    llvm_wasm32: BackendSupport::Unsupported {
-        code: "E0426",
-        reason: "Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on freestanding wasm32 (use Chan.recv_state / Chan.try_send_owned instead)",
-    },
-};
-
 const PARTIAL_WASM_NET_WAIT: BackendSupportMatrix = BackendSupportMatrix {
     vm: BackendSupport::Supported,
     cranelift: BackendSupport::Supported,
@@ -539,8 +529,8 @@ complex_ops!(
         (23, MirIntrinsic::ChanRecv { .. }, "intrinsic.chan_recv", "(U64, &mut T) -> Bool", &[TrapCode::StaleHandle], EFF_WRITE, "Non-blocking channel receive.", BackendSupportMatrix::ALL, "conformance::library.op.405"),
         (24, MirIntrinsic::ChanTryRecv { .. }, "intrinsic.chan_try_recv", "(U64, &mut T) -> I32", &[TrapCode::StaleHandle], EFF_WRITE, "Non-blocking channel try_recv (1/0/-1).", BackendSupportMatrix::ALL, "conformance::library.op.406"),
         (25, MirIntrinsic::ChanRecvState { .. }, "intrinsic.chan_recv_state", "(U64, &mut T) -> I32", &[TrapCode::StaleHandle], EFF_WRITE, "Atomic channel receive state (1/0/-1).", BackendSupportMatrix::ALL, "conformance::library.op.407"),
-        (26, MirIntrinsic::ChanRecvWait { .. }, "intrinsic.chan_recv_wait", "(U64, U64, &mut T) -> I32", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_SUSPEND, "Deadline-bounded parked channel receive (unavailable on freestanding wasm32).", NO_WASM_PARKED_WAIT, "conformance::library.op.408"),
-        (27, MirIntrinsic::ChanSendWait { .. }, "intrinsic.chan_send_wait", "(U64, T, U64, &mut T) -> I32", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_SUSPEND, "Deadline-bounded parked channel send (unavailable on freestanding wasm32).", NO_WASM_PARKED_WAIT, "conformance::library.op.409"),
+        (26, MirIntrinsic::ChanRecvWait { .. }, "intrinsic.chan_recv_wait", "(U64, U64, &mut T) -> I32", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_SUSPEND, "Deadline-bounded parked channel receive.", BackendSupportMatrix::ALL, "conformance::library.op.408"),
+        (27, MirIntrinsic::ChanSendWait { .. }, "intrinsic.chan_send_wait", "(U64, T, U64, &mut T) -> I32", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_SUSPEND, "Deadline-bounded parked channel send.", BackendSupportMatrix::ALL, "conformance::library.op.409"),
         (28, MirIntrinsic::NetWait { .. }, "intrinsic.net_wait", "(U64, &Vec<U64>, U64, U64, &mut U64, &mut Vec<usize>, &mut T) -> U32", &[TrapCode::MissingCapability, TrapCode::StaleHandle, TrapCode::Panic], EFF_SUSPEND, "Multiplexed reactor wait across listener, streams, channel, and deadline.", PARTIAL_WASM_NET_WAIT, "conformance::library.builtin.Net.wait.cap"),
         (29, MirIntrinsic::ChanClose, "intrinsic.chan_close", "(U64) -> ()", &[TrapCode::StaleHandle], EFF_WRITE, "Close channel and wake waiters.", BackendSupportMatrix::ALL, "conformance::library.op.410"),
         (30, MirIntrinsic::ChanDrop, "intrinsic.chan_drop", "(U64) -> ()", &[TrapCode::StaleHandle], EFF_WRITE, "Free channel storage.", BackendSupportMatrix::ALL, "conformance::library.op.401"),
@@ -567,7 +557,7 @@ complex_ops!(
         (51, MirIntrinsic::WeakWeakCount { .. }, "intrinsic.weak_weak_count", "(Weak<T>) -> U64", &[TrapCode::StaleHandle], EFF_TRAP, "Acquire load of live weak refcount excluding implicit strong ref.", BackendSupportMatrix::ALL, "l03_recursive_structures"),
         (52, MirIntrinsic::WeakDrop { .. }, "intrinsic.weak_drop", "(Weak<T>) -> ()", &[TrapCode::StaleHandle], EFF_WRITE, "Decrement weak refcount; frees control block at 0.", BackendSupportMatrix::ALL, "l03_recursive_structures"),
         (53, MirIntrinsic::ChanStat, "intrinsic.chan_stat", "(U64, U64) -> U64", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_TRAP, "Read channel snapshot field (len/cap/closed/send_waiters/recv_waiters).", BackendSupportMatrix::ALL, "s07_chan_inspect"),
-        (54, MirIntrinsic::TaskScopeSetDeadline, "intrinsic.task_scope_set_deadline", "(U64, U64) -> ()", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_WRITE, "Attach absolute monotonic deadline (ns) to dynamic task scope (unavailable on freestanding wasm32).", NO_WASM_PARKED_WAIT, "s07_deadline_race"),
+        (54, MirIntrinsic::TaskScopeSetDeadline, "intrinsic.task_scope_set_deadline", "(U64, U64) -> ()", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_WRITE, "Attach absolute monotonic deadline (ns) to dynamic task scope.", BackendSupportMatrix::ALL, "s07_deadline_race"),
         (55, MirIntrinsic::TaskScopeCancel, "intrinsic.task_scope_cancel", "(U64) -> ()", &[TrapCode::StaleHandle], EFF_WRITE, "Cancel all child tasks in a dynamic task scope.", BackendSupportMatrix::ALL, "s07_deadline_race"),
         (56, MirIntrinsic::ChanSelectWait, "intrinsic.chan_select_wait", "(&U64, U64, U64) -> I32", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_SUSPEND, "Wait across channels for readiness, close, deadline, or cancellation (non-blocking single probe on wasm32).", BackendSupportMatrix::ALL, "s07_select"),
     ]
