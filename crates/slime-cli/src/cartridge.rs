@@ -947,6 +947,7 @@ pub(crate) fn build_clap_cartridge(
         };
         let cr_objs = slime_llvm::compile_cr_math_objects(&tmp, &lib_ir, None, pic_flags)
             .map_err(|e| e.to_string())?;
+        let needs_libm = slime_llvm::llvm_ir_needs_libm(&lib_ir, &cr_objs, None);
         let clap_bundle = out_dir.join(format!("{stem}.clap"));
         let primary_bin = if cfg!(target_os = "macos") {
             if clap_bundle.exists() {
@@ -969,8 +970,11 @@ pub(crate) fn build_clap_cartridge(
             for cr in &cr_objs {
                 link_cmd.arg(cr);
             }
+            if needs_libm {
+                link_cmd.arg("-lm");
+            }
             let link = link_cmd
-                .args(["-lm", "-o"])
+                .arg("-o")
                 .arg(&bin)
                 .output()
                 .map_err(|e| format!("failed to link macOS CLAP bundle: {e}"))?;
@@ -1042,8 +1046,11 @@ pub(crate) fn build_clap_cartridge(
             for cr in &cr_objs {
                 link_cmd.arg(cr);
             }
+            if needs_libm {
+                link_cmd.arg("-lm");
+            }
             let link = link_cmd
-                .args(["-lm", "-o"])
+                .arg("-o")
                 .arg(&clap_bundle)
                 .output()
                 .map_err(|e| format!("failed to link ELF CLAP plugin: {e}"))?;

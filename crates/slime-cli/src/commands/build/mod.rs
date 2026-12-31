@@ -1197,6 +1197,7 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                         .arg("-laccesskit");
                 }
             }
+            // `slime_desktop_v1.c` and `slime_app_x11_main.c` call `<math.h>` (floorf/ceilf/fabsf/sin/cos).
             if cfg!(target_os = "macos") {
                 cmd.args([
                     "-framework", "AppKit",
@@ -1376,7 +1377,10 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 if host_windows {
                     cmd.args(["-lpsapi", "-lws2_32"]);
                 } else {
-                    cmd.arg("-lm");
+                    let cli_main_src = fs::read_to_string(&cli_main_path).ok();
+                    if slime_llvm::llvm_ir_needs_libm(&ir_final, &cr_objs, cli_main_src.as_deref()) {
+                        cmd.arg("-lm");
+                    }
                 }
                 if let Some(desc) = slime_llvm::lookup_target(&opts.native_triple) {
                     cmd.args(slime_llvm::targets::repro_link_flags(
