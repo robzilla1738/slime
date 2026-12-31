@@ -42,7 +42,8 @@ try {
     New-Item -ItemType Directory -Path 'include','lib' | Out-Null
     Copy-Item -Path 'zlib.h','zconf.h' -Destination 'include'
     $sources = (Get-ChildItem -File -Filter '*.c').Name
-    cl.exe /nologo /c /MD /O2 /D_CRT_SECURE_NO_WARNINGS @sources
+    # Match the CRT selected by the generated Slime and direct Clang clients.
+    cl.exe /nologo /c /MT /O2 /D_CRT_SECURE_NO_WARNINGS @sources
     if ($LASTEXITCODE -ne 0) { throw 'zlib compilation failed' }
     $objects = (Get-ChildItem -File -Filter '*.obj').Name
     lib.exe /nologo /out:lib/zlib.lib @objects
@@ -50,7 +51,7 @@ try {
     ' #include <zlib.h>
 int main(void) { return crc32(0, (const Bytef*)"123456789", 9) != 0xcbf43926UL; }' |
         Set-Content -Encoding ascii 'verify.c'
-    cl.exe /nologo /MD /Iinclude verify.c lib/zlib.lib
+    cl.exe /nologo /MT /Iinclude verify.c lib/zlib.lib
     if ($LASTEXITCODE -ne 0) { throw 'zlib consumer link failed' }
     .\verify.exe
     if ($LASTEXITCODE -ne 0) { throw 'zlib CRC32 control failed' }
