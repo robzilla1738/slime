@@ -24,7 +24,7 @@
 
 1. **Security policy & explicit promise coverage:**
    - `SECURITY.md` (linked from `README.md`): private reporting path honestly marked **OPEN** awaiting project owner assignment (zero fake/placeholder emails or domains), supported versions, strict rules of engagement, offline advisory verification commands, and SBOM/signature verification instructions.
-   - `docs/security/{README.md,promises.md,threat-model.md,sbom-schema.md}`: explicit table separating enforced invariants from explicit non-guarantees across memory safety, capabilities, trusted core (`slime-rt-c` `4,126 / 8,000`; full-runtime ratchet `45,089` at `f2e20845`, `45,113` at `376ced7f` after PR #123), supply chain (`P02`), `Secret<T>` cryptography (`D05`), replay/redaction, TLS, advisory verification, and parser resilience.
+   - `docs/security/{README.md,promises.md,threat-model.md,sbom-schema.md}`: explicit table separating enforced invariants from explicit non-guarantees across memory safety, capabilities, trusted core (`slime-rt-c` `4,151 / 8,000` on `dcf92ece`; full-runtime ratchet `46,609` on `dcf92ece`, historically `4,126` / `45,089`–`45,113` at original acceptance), supply chain (`P02`), `Secret<T>` cryptography (`D05`), replay/redaction, TLS, advisory verification, and parser resilience.
 2. **Machine-readable advisory feed & `slime upgrade`:**
    - `docs/security/advisories/index.json` (schema v1, `seq: 1`, 6 advisories `SLIME-SA-2026-0001..0006` referencing real findings from `C06`, `P02`, and `D05`, with `affected: "<0.0.11"` so `0.0.10` accurately triggers blocking status until `0.1.0` ships).
    - `crates/slime-pkg/src/advisory.rs` (exported via `crates/slime-pkg/src/lib.rs`) and `crates/slime-cli/src/commands/upgrade/mod.rs` (+ `crates/slime-cli/tests/golden/commands/upgrade/` and 2-line addition in `crates/slime-cli/tests/golden/help.txt`): offline-first advisory checker verifying exact SHA-256, duplicate-key & depth-limit JSON parsing, RFC 8032 Ed25519 signatures (`slime-advisory-feed-v1\n<seq>\n<feed_sha256>`), `--min-seq` anti-rollback, and exit `1` on matching `high`/`critical` advisories with `--check`.
@@ -129,7 +129,26 @@ python3 -B tools/redteam/sbom.py --repo . --out /tmp/c06-sbom.json --artifact ta
 1. **External `people` requirement (`--open` on accept):** `a person to receive private security reports, and the address to publish`. `SECURITY.md` deliberately avoids publishing any fake or placeholder address.
 2. **macOS ARM64 Round 2 compiler/test rerun paused under `#840`:** Round 2 (`a33d21ca`) was verified on Linux x86-64 `boat.dev` (plus macOS Python unit tests `5/5`, `git diff --check`, and `swarm.py verify`), and merged zero-overlap `origin/v0.1.0/integration` @ `376ced7f` (`66e62558`, which also fixes the pre-existing `expand` golden from `L08` via PR #123). Re-running `cargo` tests on macOS ARM64 can proceed once `#840` lifts if desired.
 3. **Production Ed25519 release/advisory signing key:** `.github/workflows/release.yml` emits unsigned draft checksums/SBOMs until the project owner configures `SLIME_RELEASE_SIGNING_KEY` and publishes the pinned public key in `SECURITY.md`.
-4. **Inherited `D05`/`C01` items:** outside cryptography audit (`D05`, `money`), whole-runtime C line count ratchet (`45,113` on `376ced7f` vs `8,000` target), standalone `slime_safe_core.slime` / `slime_trusted_wrappers.h`, and zero-on-drop lowering for pure-Slime `Secret<T>` in MIR/LLVM.
-5. **Shipped advisory feed behavior on `0.0.10`:** `docs/security/advisories/index.json` accurately flags `0.0.10` (`affected: "<0.0.11"`) as blocking (`exit 1`) until the workspace version bumps to `0.1.0`.
-6. **Follow-up items outside C06 scope:** `apps/package_registry/server.slime` remains single-connection sequential loopback HTTP (`import_registry` clears tables outside an explicit transaction; `DbConn.begin_tx` integration is left for a follow-up).
+4. **Inherited `D05`/`C01` items:** outside cryptography audit (`D05`, `money`), whole-runtime C line count ratchet (`46,609` on `dcf92ece` vs `8,000` target), standalone `slime_safe_core.slime` / `slime_trusted_wrappers.h`, and zero-on-drop lowering for pure-Slime `Secret<T>` in MIR/LLVM (tracked separately in `D05` PR #231).
+5. **Shipped advisory feed behavior on `0.0.10` (confirmed intentional):** `docs/security/advisories/index.json` accurately flags `0.0.10` (`affected: "<0.0.11"`, `fixed: "0.1.0"`, `status: "fixed"`) as blocking (`exit 1`) until the project owner bumps the workspace version in `Cargo.toml` to `0.1.0` at release time.
+6. **Follow-up items outside C06 scope:** `import_registry` transaction atomicity is **CLOSED** below (Section 8). `apps/package_registry/server.slime` intentionally remains single-connection sequential loopback HTTP with bounded timeouts, headers (`MAX_HEADERS=32`, `MAX_HEADER_BYTES=8192`), and bodies (`MAX_BODY_BYTES=65536`).
 7. **Untested environments:** Windows x86-64, Linux ARM64, macOS x86-64, and full `A01`/`A26` release-candidate campaigns.
+
+## 8. Agent-Addressable Closure Follow-Up (off `dcf92ece`)
+
+- **Branch:** `v0.1.0/fix/c06-closure` (zero C lines added; zero `Cargo.toml` version bump; `check_contracts.py --trusted-only` OK: `4151 / 8000`).
+- **Changes:**
+  - `apps/package_registry/server.slime`: wrapped `DELETE FROM registry_files` / `log_entries` / `content_blobs` + `import_dir` inside `conn.begin_tx(dl)` -> `tx.commit()` on success, `tx.rollback()` on failure (matching `apps/slime_shop/server/main_tls.slime:202-207`).
+  - `apps/package_registry/smoke.sh`: added atomic rollback regression (poisoned `bad_registry` with `registry.json` = `{"poisoned":true}\n` + invalid UTF-8 `log/entries.jsonl` = `\xff\xfe\n`, asserts exit `12`, restarts offline, and verifies byte-exact preservation of `/registry.json`, `/log/entries.jsonl`, `/index/math.json`, and `/content/sha256/<digest>/src/lib.slime`).
+  - `apps/package_registry/slime.lock`: updated `package_registry` `source` / `sha256` from `cb63ee72...` to `257e6b23...` emitted by `slime check apps/package_registry`.
+  - `docs/security/promises.md:11` and this README: refreshed stale `4,126` / `42,009` counts to `4,151` core / `46,609` full-runtime ratchet on `dcf92ece` and documented the confirmed `0.0.10` advisory feed behavior and intentional sequential loopback HTTP server design.
+- **Verification on E2B `slime-linux-x64-v2` (`i41frevc53hfknjbr6w2g`, `E2B_EXIT=0`, auto-killed; zero Mac Cargo / `boat.dev`):**
+  - `python3 runtime/contracts/check_contracts.py --trusted-only`: `4151 / 8000` OK
+  - `python3 -B -m unittest discover -s tools/redteam/tests -v`: **10/10 OK** (`1.483s`, incl. `test_c06_review_adversarial` and `test_redteam`)
+  - `slime check apps/package_registry`: `ok: package package_registry (1 package(s) checked, 0 errors)` (updated `slime.lock` to `257e6b23...`)
+  - `SLIME=target/debug/slime bash apps/package_registry/smoke.sh`: `package_registry smoke: signed registry served from Slime SQLite tables offline OK (rollback verified)`
+  - `slime-pkg::c06_security_proof`: **7/7 PASS** (`0.04s`)
+  - `slime-cli::c06_security_hardening`: **3/3 PASS** (`0.32s`)
+  - `attack_runner.attack_server`: `{'surface': 'server', 'cases': 16, 'status': 'pass'}`
+  - `slime upgrade --check --advisories docs/security/advisories/index.json`: `ADVISORY_0_0_10_RC=1` (flags `SLIME-SA-2026-0001..0006`, `compiler=0.0.10`, `affected=<0.0.11`, `fixed=0.1.0`, `status=fixed`)
+- **Genuine external / release-owner items still open:** private security reporting contact (`people` in `SECURITY.md`), `SLIME_RELEASE_SIGNING_KEY` GitHub Actions secret + pinned public key, and the `0.1.0` workspace version bump in `Cargo.toml`.

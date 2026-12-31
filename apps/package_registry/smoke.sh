@@ -47,7 +47,9 @@ p.send_signal(signal.SIGTERM)
 p.wait(timeout=5)
 shutil.rmtree(reg)
 p, port = start(["--port", "0"])
-assert get(port, "/log/entries.jsonl")[1]
+orig_registry = get(port, "/registry.json")[1]
+orig_log = get(port, "/log/entries.jsonl")[1]
+assert orig_log
 assert json.loads(get(port, "/index/math.json")[1])["name"] == "math"
 assert b"42" in get(port, f"/content/sha256/{digest}/src/lib.slime")[1]
 try:
@@ -57,5 +59,23 @@ except urllib.error.HTTPError as e:
     assert e.code == 404
 p.send_signal(signal.SIGTERM)
 p.wait(timeout=5)
-print("package_registry smoke: signed registry served from Slime SQLite tables offline OK")
+# Verify a partial/failing import rolls back atomically instead of wiping or corrupting tables.
+bad_reg = os.path.join(work, "bad_registry")
+os.makedirs(os.path.join(bad_reg, "log"), exist_ok=True)
+with open(os.path.join(bad_reg, "registry.json"), "wb") as f:
+    f.write(b'{"poisoned":true}\n')
+with open(os.path.join(bad_reg, "log", "entries.jsonl"), "wb") as f:
+    f.write(b"\xff\xfe\n")
+bad = subprocess.run([binary, "--db", db, "--registry", "bad_registry", "--port", "0"],
+                     cwd=work, env=env, capture_output=True, text=True, timeout=10)
+if bad.returncode != 12:
+    raise SystemExit(f"expected exit 12 on failed import, got {bad.returncode}: {bad.stderr}")
+p, port = start(["--port", "0"])
+assert get(port, "/registry.json")[1] == orig_registry, "registry.json changed on failed import"
+assert get(port, "/log/entries.jsonl")[1] == orig_log, "log/entries.jsonl changed on failed import"
+assert json.loads(get(port, "/index/math.json")[1])["name"] == "math", "index/math.json lost on failed import"
+assert b"42" in get(port, f"/content/sha256/{digest}/src/lib.slime")[1], "content blob lost on failed import"
+p.send_signal(signal.SIGTERM)
+p.wait(timeout=5)
+print("package_registry smoke: signed registry served from Slime SQLite tables offline OK (rollback verified)")
 PY

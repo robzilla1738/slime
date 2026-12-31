@@ -8,8 +8,8 @@ type_projection_version = 1
 [[package]]
 name = "package_registry"
 version = "0.1.0"
-source = "sha256:cb63ee72cf481c01fcaa086e5d9105ae033ad38ac208ebeaf9139979663104cc"
-sha256 = "cb63ee72cf481c01fcaa086e5d9105ae033ad38ac208ebeaf9139979663104cc"
+source = "sha256:257e6b23bdb446bd6b5da0014a4569a068cec0cd8d59f84e314f80b4324f4857"
+sha256 = "257e6b23bdb446bd6b5da0014a4569a068cec0cd8d59f84e314f80b4324f4857"
 dependencies = []
 capabilities = ["Clock", "Console", "Db", "Fs", "Http", "Net", "Process"]
 origin = "path"
