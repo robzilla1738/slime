@@ -53,9 +53,9 @@ impl MirLowerCtx<'_> {
             .or_else(|| self.resolve_method_def_id(did, method, call_hir_id))
             .copied();
         if let Some(mid) = resolved_mid {
-            if let Some(hfn) = self.hir.fns.get(&mid).cloned() {
+            if let Some(hfn) = self.hir.fns.get(&mid) {
                 if self.lookup_func(&mid).is_some()
-                    || (callbacks::is_template(&hfn) && hfn.body.is_some())
+                    || (callbacks::is_template(hfn) && hfn.body.is_some())
                 {
                     let mut actual = Vec::with_capacity(args.len() + 1);
                     actual.push(HirCallArg {
@@ -67,7 +67,7 @@ impl MirLowerCtx<'_> {
                     actual.extend_from_slice(args);
                     return Some(self.lower_known_call_with_recv(
                         bc,
-                        &hfn,
+                        hfn,
                         &actual,
                         call_hir_id,
                         Some(recv_args),

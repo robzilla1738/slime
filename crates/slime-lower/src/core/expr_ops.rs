@@ -700,7 +700,7 @@ impl<'a> MirLowerCtx<'a> {
                                 .collect::<Vec<_>>()
                         })
                     {
-                        self.hir.fns.get(&from_did).cloned().map(|hfn| {
+                        self.hir.fns.get(&from_did).map(|hfn| {
                             let raw_err_ty = self.module.enums[eid.index()].variants
                                 [err_tag as usize]
                                 .payload
@@ -737,7 +737,7 @@ impl<'a> MirLowerCtx<'a> {
                                 .first()
                                 .cloned()
                                 .unwrap_or(Type::Unit);
-                            self.monomorphize_fn(&hfn, &[param_ty], dst_ty, &[], type_args, false)
+                            self.monomorphize_fn(hfn, &[param_ty], dst_ty, &[], type_args, false)
                         })
                     } else {
                         self.lookup_func(&from_did)
