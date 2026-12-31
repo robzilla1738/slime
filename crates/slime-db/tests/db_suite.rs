@@ -572,7 +572,9 @@ fn editing_a_transitive_gpu_helper_invalidates_cached_shader_checks() {
 fn helper(x: u32) -> u32 { leaf(x) }
 @gpu(compute)
 @workgroup_size(1)
-fn on_gpu(@storage(read_write) out: [u32]) { out[0u32] = helper(3u32) }
+fn on_gpu(@builtin(global_invocation_id) gid: vec3u, @storage(read_write) out: [u32]) {
+    if gid.x == 0u32 && gid.y == 0u32 && gid.z == 0u32 { out[0u32] = helper(3u32) }
+}
 fn cpu() -> u32 { 7u32 }
 "#;
     let mut db = SlimeDb::new();

@@ -197,7 +197,9 @@ fn compute_only_and_ambiguous_samplers_do_not_publish_webgl_metadata() {
     let compute = r#"
 @gpu(compute)
 @workgroup_size(1)
-fn fill(@binding(0, 6) @storage(read_write) out: [u32]) { out[0u32] = 1u32 }
+fn fill(@builtin(global_invocation_id) gid: vec3u, @binding(0, 6) @storage(read_write) out: [u32]) {
+    if gid.x == 0u32 && gid.y == 0u32 && gid.z == 0u32 { out[0u32] = 1u32 }
+}
 "#;
     let mut bundle = compile(compute);
     let error = bundle.emit_glsl_es("compute").expect_err("compute-only");
