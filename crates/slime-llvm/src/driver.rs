@@ -383,6 +383,18 @@ pub fn compile_native_with_link_mode(
     if record_enabled || uses_cap_desktop {
         cap_cflags.push(concat!("-DSLIME_COMPILER_VERSION=\"", env!("CARGO_PKG_VERSION"), "\"").to_owned());
     }
+    if record_enabled {
+        let rt_triple = options.native_triple.trim();
+        if !rt_triple.is_empty() {
+            if !rt_triple.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(CodegenError::new(format!(
+                    "unsafe character in target triple `{rt_triple}`"
+                )));
+            }
+            cap_cflags.push(format!("-DSLIME_TARGET_TRIPLE=\"{rt_triple}\""));
+        }
+    }
     let mut cap_link_args: Vec<String> = Vec::new();
     let mut stage_c = |name: &str, content: &[u8]| -> Result<PathBuf, CodegenError> {
         let p = tmp.join(name);

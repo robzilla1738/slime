@@ -2386,14 +2386,14 @@ static char *build_slmrun02_header(int live, size_t *out_len) {
         if (i > 0u) json_char(hmem, ',');
         json_escape_append(hmem, s_redacted_fields[i], strlen(s_redacted_fields[i]));
     }
-    json_format(hmem, "],\"reload_count\":%u,\"schema_id\":\"%s\",\"schema_version\":1,\"seed\":0,"
-        "\"shutdown_elapsed_ms\":%llu,\"shutdown_limit_ms\":%llu,\"shutdown_reason\":",
-        (unsigned)sh.reload_count, (!live && s_saw_http) ? "native_http_sql_v1" : "native_v1",
-        (unsigned long long)sh.elapsed_ms, (unsigned long long)sh.limit_ms);
-    json_escape_append(hmem, sh.reason, strlen(sh.reason));
-    json_kv_s(hmem, ",\"shutdown_signal\":", sh.signal, strlen(sh.signal));
-    json_format(hmem, ",\"shutdown_timed_out\":%s,\"signal_count\":%u,\"source_sha256\":\"\"}",
-        sh.timed_out ? "true" : "false", (unsigned)sh.signal_count);
+    json_format(hmem, "],\"reload_count\":%u,\"schema_id\":\"%s\",\"schema_version\":1,\"seed\":0,\"shutdown_elapsed_ms\":%llu,\"shutdown_limit_ms\":%llu,\"shutdown_reason\":",
+        (unsigned)sh.reload_count, (!live && s_saw_http) ? "native_http_sql_v1" : "native_v1", (unsigned long long)sh.elapsed_ms, (unsigned long long)sh.limit_ms);
+    json_escape_append(hmem, sh.reason, strlen(sh.reason)); json_kv_s(hmem, ",\"shutdown_signal\":", sh.signal, strlen(sh.signal));
+    json_format(hmem, ",\"shutdown_timed_out\":%s,\"signal_count\":%u,\"source_sha256\":\"\"", sh.timed_out ? "true" : "false", (unsigned)sh.signal_count);
+#ifdef SLIME_TARGET_TRIPLE
+    if (SLIME_TARGET_TRIPLE[0]) json_kv_s(hmem, ",\"target_triple\":", SLIME_TARGET_TRIPLE, strlen(SLIME_TARGET_TRIPLE));
+#endif
+    json_char(hmem, '}');
     char *hdr = json_finish(hmem); *out_len = hmem->len;
     if (!hdr || hmem->len > UINT32_MAX) { free(hdr); return NULL; }
     return hdr;

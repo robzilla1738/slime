@@ -142,5 +142,44 @@ pub fn main() -> i32 {
         .expect("build tampered");
     assert!(!bad_build.status.success());
 
+    // Foreign-target SLMRUN02 recording rejected cleanly by --pgo-use.
+    let foreign_triple = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        "x86_64-unknown-linux-gnu"
+    } else {
+        "arm64-apple-darwin"
+    };
+    let foreign_hdr = format!(
+        r#"{{"format_version":2,"target_triple":"{foreign_triple}","complete":true,"dropped_events":0}}"#
+    );
+    let mut foreign_csum = 0xcbf2_9ce4_8422_2325u64;
+    for b in foreign_hdr.bytes() {
+        foreign_csum ^= u64::from(b);
+        foreign_csum = foreign_csum.wrapping_mul(0x0000_0100_0000_01b3u64);
+    }
+    let mut foreign_bytes = Vec::from(*b"SLMRUN02");
+    foreign_bytes.extend_from_slice(&(foreign_hdr.len() as u32).to_le_bytes());
+    foreign_bytes.extend_from_slice(&foreign_csum.to_le_bytes());
+    foreign_bytes.extend_from_slice(foreign_hdr.as_bytes());
+    let foreign_file = dir.join("foreign.slimerun");
+    fs::write(&foreign_file, foreign_bytes).expect("write foreign SLMRUN02");
+    let foreign_build = Command::new(slime)
+        .args([
+            "build",
+            src.to_str().expect("utf8"),
+            "--release",
+            "--pgo-use",
+            foreign_file.to_str().expect("utf8"),
+            "--out",
+            dir.join("foreign_out").to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("build foreign SLMRUN02");
+    assert!(!foreign_build.status.success(), "foreign-target SLMRUN02 must fail closed");
+    let foreign_err = String::from_utf8_lossy(&foreign_build.stderr);
+    assert!(
+        foreign_err.contains("incompatible"),
+        "expected incompatible-target error, got: {foreign_err}"
+    );
+
     fs::remove_dir_all(&dir).expect("cleanup temp dir");
 }
