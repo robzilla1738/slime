@@ -680,7 +680,24 @@ fn target_cpu_datalayout_and_matching_attributes() {
     assert!(wasm_ir.contains("source_filename = \"slime_module\""));
     assert!(wasm_ir.contains("target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\""));
     assert!(wasm_ir.contains("+simd128"));
-    assert!(wasm_ir.contains("define i32 @id_i32(i32 %p0) nounwind #0 {"));
+    let sig_prefix = "define i32 @id_i32(i32 %p0) nounwind #";
+    let gid = wasm_ir
+        .lines()
+        .find_map(|line| line.strip_prefix(sig_prefix)?.strip_suffix(" {"))
+        .unwrap_or_else(|| panic!("missing @id_i32 signature with attr group:\n{wasm_ir}"));
+    assert_ne!(gid, "0", "#0 must remain effect-free for runtime/trap helpers:\n{wasm_ir}");
+    let attr0 = wasm_ir
+        .lines()
+        .find(|line| line.starts_with("attributes #0 = {"))
+        .unwrap_or_else(|| panic!("missing attributes #0:\n{wasm_ir}"));
+    assert!(attr0.contains("\"target-cpu\"=\"generic\"") && attr0.contains("+simd128"), "{attr0}");
+    assert!(!attr0.contains("memory(none)"), "#0 leaked memory(none): {attr0}");
+    let fn_attr_prefix = format!("attributes #{gid} = {{");
+    let fn_attr = wasm_ir
+        .lines()
+        .find(|line| line.starts_with(&fn_attr_prefix))
+        .unwrap_or_else(|| panic!("missing attributes #{gid}:\n{wasm_ir}"));
+    assert!(fn_attr.contains("+simd128") && fn_attr.contains("memory(none)"), "{fn_attr}");
 }
 
 #[test]

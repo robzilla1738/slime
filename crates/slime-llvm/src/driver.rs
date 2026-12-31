@@ -1530,6 +1530,9 @@ pub fn strip_native_binary(path: &Path, triple: &str) -> Result<(), CodegenError
             stderr.trim()
         )));
     }
+    if cfg!(target_os = "macos") && !is_cross_triple(triple) && is_apple {
+        crate::targets::repro::strip_unused_macos_rpaths(path).map_err(CodegenError::new)?;
+    }
     Ok(())
 }
 
