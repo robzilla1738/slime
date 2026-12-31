@@ -242,3 +242,199 @@ int main(void) {
     assert!(wasm.path.exists());
     let _ = fs::remove_dir_all(&w_dir);
 }
+
+#[test]
+fn secret_try_pattern_let_else_guard_and_generic_mono_zero_on_exit() {
+    let src = r#"
+pub struct KeyWrap {
+    raw: Secret<[u8; 32]>,
+    tag: u8,
+}
+
+@no_alloc
+fn maybe_fail(flag: bool) -> Result<u8, u8> {
+    if flag { Err(7u8) } else { Ok(1u8) }
+}
+
+@no_alloc
+pub fn try_early_return(k: Secret<[u8; 32]>, flag: bool) -> Result<u8, u8> {
+    let local_k = Secret.new([9u8; 32])
+    let _ = maybe_fail(flag)?
+    let out = k.expose_secret()[0usize] ^ local_k.expose_secret()[0usize]
+    Ok(out)
+}
+
+@no_alloc
+pub fn destructure_tuple(b: u8) -> u8 {
+    let pair = (Secret.new([b; 32]), 1u8)
+    let (k, _) = pair
+    k.expose_secret()[0usize]
+}
+
+@no_alloc
+pub fn destructure_struct(b: u8) -> u8 {
+    let w = KeyWrap { raw: Secret.new([b; 32]), tag: 2u8 }
+    let KeyWrap { raw, tag } = w
+    raw.expose_secret()[0usize] ^ tag
+}
+
+@no_alloc
+pub fn match_option_secret(b: u8) -> u8 {
+    let opt: Option<Secret<[u8; 32]>> = Some(Secret.new([b; 32]))
+    match opt {
+        Some(k) => k.expose_secret()[0usize],
+        None => 0u8,
+    }
+}
+
+@no_alloc
+pub fn match_guard_secret(b: u8) -> u8 {
+    let w = KeyWrap { raw: Secret.new([b; 32]), tag: 1u8 }
+    match w {
+        KeyWrap { raw, tag } if tag == 99u8 => raw.expose_secret()[0usize],
+        KeyWrap { raw, tag } => raw.expose_secret()[0usize] ^ tag,
+    }
+}
+
+@no_alloc
+pub fn let_else_secret(b: u8, present: bool) -> u8 {
+    let opt: Option<Secret<[u8; 32]>> = if present { Some(Secret.new([b; 32])) } else { None }
+    let Some(k) = opt else { return 0u8 }
+    k.expose_secret()[0usize]
+}
+
+@no_alloc
+fn id_generic<T>(x: T) -> T { x }
+
+@no_alloc
+fn consume_generic<T>(x: T) -> u8 {
+    let _ = x
+    3u8
+}
+
+@no_alloc
+pub fn call_generics(b: u8) -> u8 {
+    let a = id_generic(Secret.new([b; 32]))
+    let _ = consume_generic(Secret.new([b; 32]))
+    a.expose_secret()[0usize]
+}
+"#;
+    let (hir, check) =
+        compile_source_for_target_with_edition(src, PointerWidth::W64, Edition::V05)
+            .expect("source must type-check");
+    let mir = lower_to_mir("d05_r2", &hir, &check).expect("MIR lowering must succeed");
+
+    // 1. Both normal and `?` Err return blocks must zero owned param `k` and local `local_k`.
+    let try_fn = mir.func_by_name("try_early_return").expect("try_early_return");
+    assert!(try_fn.secret_locals.contains(&slime_mir::LocalId(0)));
+    assert!(try_fn.secret_locals.len() >= 2, "expected param0 and local_k in {:?}", try_fn.secret_locals);
+    let ret_blocks: Vec<_> = try_fn
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.terminator, Terminator::Return { .. }))
+        .collect();
+    assert!(ret_blocks.len() >= 2, "expected Ok and `?` Err return blocks, got {}", ret_blocks.len());
+    for rb in ret_blocks {
+        assert!(
+            try_fn
+                .secret_locals
+                .iter()
+                .all(|sl| rb.stmts.iter().any(|s| matches!(s, Statement::StorageDead { local, .. } if local == sl))),
+            "try_early_return return block bb{} must zero every secret local ({:?}): {:?}",
+            rb.id.0,
+            try_fn.secret_locals,
+            rb.stmts
+        );
+    }
+
+    // 2. Pattern-bound locals (`k`, `raw`) must be tracked and receive StorageDead.
+    for (fn_name, local_name) in [
+        ("destructure_tuple", "k"),
+        ("destructure_struct", "raw"),
+        ("match_option_secret", "k"),
+        ("let_else_secret", "k"),
+    ] {
+        let f = mir.func_by_name(fn_name).expect(fn_name);
+        let lid = f
+            .locals
+            .iter()
+            .find(|l| l.name == local_name)
+            .unwrap_or_else(|| panic!("{fn_name}: missing local `{local_name}`"))
+            .id;
+        assert!(
+            f.secret_locals.contains(&lid),
+            "{fn_name}::{local_name} ({lid:?}) missing from secret_locals={:?}",
+            f.secret_locals
+        );
+        let dead = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .any(|s| matches!(s, Statement::StorageDead { local, .. } if *local == lid));
+        assert!(dead, "{fn_name}::{local_name} missing StorageDead");
+    }
+
+    // Failing match guard must emit StorageDead on the guard-fail path too.
+    let guard_fn = mir.func_by_name("match_guard_secret").expect("match_guard_secret");
+    let guard_dead = guard_fn
+        .blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .filter(|s| matches!(s, Statement::StorageDead { local, .. } if guard_fn.secret_locals.contains(local)))
+        .count();
+    assert!(guard_dead >= 2, "match_guard_secret expected StorageDead across guard-fail & arm exit, got {guard_dead}");
+
+    // 3. Generic specializations must mark param0 in secret_locals and zero it before return.
+    let mut saw_mono = 0usize;
+    for f in &mir.functions {
+        if f.name.contains("id_generic") || f.name.contains("consume_generic") {
+            saw_mono += 1;
+            assert!(
+                f.secret_locals.contains(&slime_mir::LocalId(0)),
+                "{}: param0 missing from secret_locals={:?}",
+                f.name,
+                f.secret_locals
+            );
+            let dead = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.stmts)
+                .any(|s| matches!(s, Statement::StorageDead { local, .. } if local.0 == 0));
+            assert!(dead, "{}: param0 missing StorageDead", f.name);
+        }
+    }
+    assert!(saw_mono >= 2, "expected specialized generic functions, saw {saw_mono}");
+
+    // Verify LLVM IR + execution parity across VM and Cranelift JIT.
+    let emitted = emit_module(
+        &mir,
+        &CodegenOptions {
+            target: Target::Native,
+            opt_level: OptLevel::O3,
+            ..CodegenOptions::default()
+        },
+    )
+    .expect("emit LLVM IR");
+    assert!(!emitted.uses_allocator, "@no_alloc must hold");
+    assert!(emitted.llvm_ir.contains(", i1 true)"));
+
+    let cases = [
+        ("destructure_tuple", vec![Value::U32(0x42)], Value::U32(0x42)),
+        ("destructure_struct", vec![Value::U32(0x42)], Value::U32(0x40)),
+        ("match_option_secret", vec![Value::U32(0x42)], Value::U32(0x42)),
+        ("match_guard_secret", vec![Value::U32(0x42)], Value::U32(0x43)),
+        ("let_else_secret", vec![Value::U32(0x42), Value::Bool(true)], Value::U32(0x42)),
+        ("let_else_secret", vec![Value::U32(0x42), Value::Bool(false)], Value::U32(0)),
+        ("call_generics", vec![Value::U32(0x42)], Value::U32(0x42)),
+    ];
+    {
+        let mut vm = Vm::new(&mir);
+        for (name, args, want) in &cases {
+            assert_eq!(vm.call_by_name(name, args.clone()).expect("vm"), *want, "vm {name}");
+        }
+    }
+    let mut jit = LiveSession::new(mir, JitOptions::default()).expect("jit init");
+    for (name, args, want) in cases {
+        assert_eq!(jit.call_by_name(name, args).expect("jit"), want, "jit {name}");
+    }
+}
