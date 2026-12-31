@@ -113,6 +113,46 @@ impl BackingStore {
         }
         out
     }
+
+    fn live_bytes(&self, graph: &ComputeGraph, mir: &Module) -> u64 {
+        let elem_bytes = |h: BufferHandle, fallback: Option<&Value>| -> u64 {
+            if let Some(decl) = graph.buffer(h.id) {
+                if let Some((sz, _)) = slime_mir::layout::type_size_align(
+                    mir,
+                    &decl.elem_ty,
+                    slime_mir::LayoutRule::Std430,
+                ) {
+                    return u64::from(sz.max(1));
+                }
+            }
+            match fallback {
+                Some(Value::Bool(_)) => 1,
+                Some(Value::I64(_) | Value::U64(_) | Value::F64(_)) => 8,
+                Some(Value::Vec2(_)) => 8,
+                Some(Value::Vec3(_)) => 12,
+                Some(Value::Vec4(_)) => 16,
+                _ => 4,
+            }
+        };
+        let mut total = 0u64;
+        for (&h, data) in &self.resident {
+            let eb = elem_bytes(h, data.values.first());
+            total = total.saturating_add((data.values.len() as u64).saturating_mul(eb));
+        }
+        for (slot_id, data) in &self.scratch_slots {
+            if data.values.is_empty() {
+                continue;
+            }
+            let eb = self
+                .slot_owner
+                .get(slot_id)
+                .map_or_else(|| elem_bytes(BufferHandle::new(slime_mir::graph::BufferId(0), 0), data.values.first()), |&h| {
+                    elem_bytes(h, data.values.first())
+                });
+            total = total.saturating_add((data.values.len() as u64).saturating_mul(eb));
+        }
+        total
+    }
 }
 
 /// Execute an already-validated [`ExecutionPlan`] deterministically using reusable scratch
@@ -170,6 +210,15 @@ pub fn execute_planned_graph(
                 if sb.to_step == stage.step {
                     for &(src, dst) in &sb.carried {
                         let data = store.read(plan, src)?;
+                        if src != dst {
+                            let bytes = plan
+                                .buffer_bytes
+                                .get(&src)
+                                .copied()
+                                .unwrap_or(data.values.len() as u64 * 4);
+                            metrics.device_copy_bytes =
+                                metrics.device_copy_bytes.saturating_add(bytes);
+                        }
                         store.write(plan, dst, data);
                     }
                 }
@@ -302,6 +351,16 @@ impl<'a> ResidentLoopSession<'a> {
                     if sb.to_step == stage.step {
                         for &(src, dst) in &sb.carried {
                             let data = self.store.read(self.plan, src)?;
+                            if src != dst {
+                                let bytes = self
+                                    .plan
+                                    .buffer_bytes
+                                    .get(&src)
+                                    .copied()
+                                    .unwrap_or(data.values.len() as u64 * 4);
+                                self.metrics.device_copy_bytes =
+                                    self.metrics.device_copy_bytes.saturating_add(bytes);
+                            }
                             self.store.write(self.plan, dst, data);
                         }
                     }
@@ -325,11 +384,8 @@ impl<'a> ResidentLoopSession<'a> {
                 self.metrics.loop_allocations.saturating_add(alloc_delta);
         }
         self.frame_allocations.push(alloc_delta);
-        self.frame_live_bytes.push(
-            self.metrics
-                .resident_peak_bytes
-                .saturating_add(self.metrics.scratch_peak_bytes),
-        );
+        self.frame_live_bytes
+            .push(self.store.live_bytes(self.graph, self.mir));
         self.frame_implicit_readbacks.push(rb_delta);
         self.frame_index += 1;
         Ok(())
@@ -1125,7 +1181,8 @@ fn run_stage(
             render_node,
             resident_vertex_buffer,
             direct_from_stage,
-            ..
+            host_copy,
+            implicit_readback,
         } => {
             let rnode = &graph.nodes[render_node.index()];
             let GraphOp::RenderConsumer {
@@ -1142,11 +1199,25 @@ fn run_stage(
                     message: "expected RenderConsumer op".into(),
                 });
             };
-            // Direct resident buffer access: zero host copy, zero implicit full readback.
+            // Direct resident buffer access charges zero host copy / implicit readback.
             let _ = direct_from_stage;
             let data = ext
                 .get(resident_vertex_buffer)
                 .ok_or(GraphExecError::MissingInput(*resident_vertex_buffer))?;
+            if *implicit_readback || *host_copy {
+                let vertex_bytes = plan
+                    .buffer_bytes
+                    .get(resident_vertex_buffer)
+                    .copied()
+                    .unwrap_or(data.values.len() as u64 * 4);
+                if *implicit_readback {
+                    metrics.implicit_full_readback_bytes =
+                        metrics.implicit_full_readback_bytes.saturating_add(vertex_bytes);
+                }
+                if *host_copy {
+                    metrics.host_copy_bytes = metrics.host_copy_bytes.saturating_add(vertex_bytes);
+                }
+            }
             let uvals: Vec<Value> = uniforms.iter().map(buffer_val_to_vm).collect();
             let w = *width as usize;
             let h = *height as usize;
