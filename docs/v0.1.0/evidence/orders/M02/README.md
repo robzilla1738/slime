@@ -1,5 +1,137 @@
 # M02 · Gradients of any function
 
+## M02 fixed-window replay on candidate 14
+
+**45 of 50 programs meet the 3× VM step limit.** The four projectile programs now pass this check. Five scalar cases still miss. All 50 passed the VM, JIT and native O3 correctness checks. The performance gate remains open.
+
+| Case | Primal | #448 | C14 | Square root | Fixed window | Final ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `u11_abs` | 2 | 7 | 7 | 7 | 7 | 3.500× |
+| `u12_asin` | 2 | 8 | 8 | 8 | 8 | 4.000× |
+| `u13_acos` | 2 | 8 | 8 | 8 | 8 | 4.000× |
+| `b05_pow` | 2 | 11 | 11 | 11 | 11 | 5.500× |
+| `b06_atan2` | 2 | 14 | 13 | 13 | 13 | 6.500× |
+| `lp01_proj5_unlim` | 119 | 345 | 345 | 335 | 335 | 2.815× |
+| `lp02_proj15_cp512` | 329 | 1,264 | 1,264 | 1,234 | 957 | 2.909× |
+| `lp03_proj30_cp1024` | 644 | 2,286 | 2,286 | 2,226 | 1,827 | 2.837× |
+| `lp04_proj50_unlim` | 1,064 | 2,865 | 2,865 | 2,765 | 2,765 | 2.599× |
+
+The four reverse columns give VM steps. No primal counts changed. The other 41 programs kept their [earlier counts](#m02-checkpoint-execution-through-448). Each tiny case allows six steps. The [operation counts](#m02-checkpoint-execution-through-448) still apply except that candidate 14 removes one literal absolute value from the scaled atan2 derivative. The remaining atan2 absolute value, scaling, accumulation and ordered operations keep its measured cost at 13 steps.
+
+- Candidate 14 `cb9873ae` includes #447 and #454. The latter folds proven finite literal magnitudes. Reviewer `6e3f7ea6` checked 84 seeded f32 cases including negative zero, subnormal, maximum finite value, infinity and signaling NaN.
+- #464 (`b1646dc2`) saves two reverse steps per nonzero square-root derivative by reading a saved struct field in the multiply and assigning the division directly to the result. Both zero seed signs still produce positive zero, and an invalid array index still traps before the branch. The new 17-trip test drops from 354 to 337 JVP steps and 1,000 to 966 VJP steps at 184/192 bytes. Reviewer `f4a5029a` checked 108 seeded f32 results.
+- #467 (`c84b3352`) reconstructs one literal multiplication from its original saved value when doing so lets a proven counted loop fit in the replay window. The product keeps its original operand order and precision. A complete window no longer needs wraparound or a refill check. Dynamic bounds, branches and intervening overwrites retain their saved state. The 10-trip test went from 546 to 383 steps and from 256 to 224 bytes. At a 223-byte limit it falls back to three frames and 216 retained bytes.
+- [Hosted Windows proof for #459](https://github.com/robzilla1738/slime/actions/runs/53012798380/job/164146558718) at `d9e6de27` passed all 50 programs and the original 2,114→5,665 VM step check. Its VM, JIT and native ratios were 2.83×, 1.65× and 1.945×. This run covers the Windows counter correction before the square-root and fixed-window changes.
+
+Both fixed windows contain a single checkpoint. LP02 now stores 15 complete rows at 464/512 B, up from nine at 496 B. LP03 stores 30 rows at 824/1,024 B, up from 22 at 1,016 B. The measured sizes include the two scalar frames, array storage and fixed tape. Both loops now have 12 blocks and 83 locals. Reviewer `da275319` confirmed 105 f32 comparisons for 17 and 18 unsigned trips, including copies followed by overwrites, signed zero, subnormal and signaling NaN. Its two windows used 92/128 B and 96/128 B.
+
+### Candidate 14 elapsed measurements
+
+The three trees are C14 (`5c8ef6675e13286f3a5b7c0d7ad37cd55d657ccd`), Roots (`77b1c1d0e4f13d2f4368dd486c861cf1042cf12d`) and Window (`00cac5ec65c7d367e1b6f0a6b7d04f9e7a84e4fd`). The broader debug comparison passed 82 checks in 42 suites at `53b45ca91a889923bf5d3ab514ee81c507452ca7` before tightening the new square-root bound. Both new tests then passed again with the tighter bound. Window passed 84 checks across 43 suites. Both passed strict focused Clippy. Each release tree passed ten baseline tests and five repeated runs of the two timing tests.
+
+Measurements use elapsed reverse/primal ratios on a shared Apple Silicon host. The first Roots release build reused a stale library and still reported 5,665 steps. Its measurements are excluded. Recompiling slime-mir gave the expected 5,465 steps, matching debug. The following timing figures include misses and run-to-run variation.
+
+| Build and workload | Debug | Release | Warm median | Warm maximum |
+| --- | ---: | ---: | ---: | ---: |
+| C14 poly | 2.37× | 2.28× | 2.29× | 2.51× |
+| C14 50 trips | 3.05× | 2.92× | 3.03× | 3.37× |
+| C14 100 trips | 2.93× | 3.10× | 3.07× | 3.23× |
+| C14 backend VM | 2.85× | 3.08× | 2.98× | 3.23× |
+| C14 backend JIT | 1.77× | 2.16× | 2.18× | 2.36× |
+| C14 native O3 | 2.020× | 1.913× | 2.097× | 2.297× |
+| Roots poly | 2.15× | 2.09× | 2.34× | 2.44× |
+| Roots 50 trips | 2.87× | 3.03× | 2.73× | 3.13× |
+| Roots 100 trips | 2.83× | 2.71× | 3.11× | 3.15× |
+| Roots backend VM | 2.74× | 2.92× | 3.00× | 3.32× |
+| Roots backend JIT | 1.86× | 2.32× | 2.26× | 2.35× |
+| Roots native O3 | 2.194× | 2.206× | 2.115× | 2.231× |
+| Window poly | 2.59× | 3.63× | 2.39× | 3.67× |
+| Window 50 trips | 3.14× | 3.89× | 3.00× | 3.06× |
+| Window 100 trips | 2.87× | 2.71× | 2.90× | 3.33× |
+| Window backend VM | 2.83× | 2.89× | 3.20× | 3.65× |
+| Window backend JIT | 1.89× | 2.11× | 2.27× | 4.14× |
+| Window native O3 | 2.238× | 2.216× | 2.053× | 2.409× |
+
+The paired release probes alternate primal and reverse execution order, using 200 calls per sample across five rounds. Each column reports its own median. The elapsed ratios show which step gains carried through to wall time.
+
+| Build and case | Primal ns | Reverse ns | Ratio median | Ratio maximum |
+| --- | ---: | ---: | ---: | ---: |
+| C14 LP02 | 27,329.0 | 141,863.1 | 4.846× | 5.689× |
+| C14 LP03 | 54,702.7 | 270,249.4 | 5.224× | 5.356× |
+| Roots LP02 | 27,345.0 | 118,544.2 | 4.429× | 4.583× |
+| Roots LP03 | 57,327.1 | 219,640.2 | 3.916× | 4.095× |
+| Window LP02 | 23,864.2 | 79,304.0 | 3.305× | 3.371× |
+| Window LP03 | 41,680.0 | 136,407.5 | 3.255× | 3.433× |
+
+### Reproducing the fixed-window comparison
+
+Use the pinned LLVM toolchain and a separate Cargo target directory in each worktree. C14 uses the two baseline suites. The other two trees add the remaining focused suites and strict Clippy. Check that both debug and release runs report 5,665 reverse steps for C14 and 5,465 in both later trees.
+
+```sh
+set -e
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=1
+for stage in base roots scaled
+do
+  git worktree add --detach "../m02-c14-$stage" cb9873ae
+  (
+    cd "../m02-c14-$stage"
+    case "$stage" in
+      roots) git merge --no-edit b1646dc2 ;;
+      scaled) git merge --no-edit c84b3352 ;;
+    esac
+    git rev-parse 'HEAD^{tree}'
+    if [ "$stage" = base ]; then
+      cargo test --locked --offline -p slime-lower -p slime-vm --test m02_fifty_backend_parity --test m02_autodiff -- --nocapture --test-threads=1
+    else
+      set -- --test m02_sqrt_frame
+      if [ "$stage" = scaled ]; then set -- "$@" --test m02_scale_replay; fi
+      cargo clippy --locked --offline -p slime-mir -p slime-vm -p slime-lower --lib "$@" --test m02_literal_abs --test c7_vm_place_read --test m02_checkpoint_latch --test m02_checkpoint_pinned --test c7_review_loop_join --test m02_checkpoint_jumps --test m02_checkpoint_invariant --test c7_review_post_loop_branch --test c7_review_entry_scalar --test c7_review_two_gains --test m02_replay_multi_overwrite --test c7_review_descending_checkpoint --test c7_review_frame_fields --test m02_checkpoint_compaction --test m02_checkpoint_frames --test m02_checkpoint_lookup --test m02_borrow_schedule --test m02_checkpoint_schedule --test m02_scalar_intrinsics --test m02_scalar_guards --test m02_scalar_math --test m02_scalar_fields --test m02_constant_extrema --test m02_scalar_paths --test m02_static_series --test m02_short_loop --test m02_scalar_storage --test c7_review_compact_tape --test c7_review_mixed_tape --test c7_review_scalar_seed --test c7_review_trip_boundaries --no-deps -- -D warnings
+      cargo test --locked --offline -p slime-lower -p slime-mir -p slime-vm --test c7_review_m02_tape --test c7_review_m02_cost --test c7_m02_budget --test c7_m02_triangular --test m02_saved_tape --test m02_counted_tape "$@" --test m02_literal_abs --test c7_vm_place_read --test m02_checkpoint_latch --test m02_checkpoint_pinned --test c7_review_loop_join --test m02_checkpoint_jumps --test m02_checkpoint_invariant --test c7_review_post_loop_branch --test c7_review_entry_scalar --test c7_review_two_gains --test m02_replay_multi_overwrite --test c7_review_descending_checkpoint --test c7_review_frame_fields --test m02_checkpoint_compaction --test m02_checkpoint_frames --test m02_checkpoint_lookup --test m02_borrow_schedule --test m02_checkpoint_schedule --test m02_scalar_intrinsics --test m02_scalar_guards --test m02_scalar_math --test m02_scalar_fields --test m02_scalar_paths --test m02_constant_extrema --test m02_static_series --test m02_short_loop --test m02_scalar_storage --test c7_review_compact_tape --test c7_review_mixed_tape --test c7_review_scalar_seed --test c7_review_trip_boundaries --test m02_autodiff --test m02_review_adversarial --test m02_fifty_backend_parity --test m02_ad_alias_and_adj --no-fail-fast -- --test-threads=1 --nocapture
+    fi
+    cargo test --locked --offline --release -p slime-lower -p slime-vm --test m02_fifty_backend_parity --test m02_autodiff -- --nocapture --test-threads=1
+    for trial in 1 2 3 4 5
+    do
+      cargo test --locked --offline --release -p slime-lower -p slime-vm --test m02_fifty_backend_parity --test m02_autodiff -- --nocapture --test-threads=1 fifty_programs_match_richardson_fd reverse_pass_cost_ratio_report_and_budget
+    done
+  )
+done
+```
+
+Run the [50-case step probe](#reproduction) and [paired loop probe](#reproduction-through-448) in each worktree. In the fixed-window tree, this additional probe sums the ABI sizes of the actual retained locals and compares them with the planner.
+
+```sh
+python3 - <<'PY'
+from pathlib import Path
+import subprocess
+p=Path('target')
+src=Path("target/step_audit.rs").read_text().replace('    let fwd = build_forward_jvp(','''
+    if name.starts_with("lp02") || name.starts_with("lp03") {
+        let f=&m.functions[rev.func_id.index()];
+        let kept:usize=f.locals.iter().filter(|l|
+            ["__ad_sv_","__ad_pr_","__ad_cp_buf","__ad_win_buf","__ad_exit_fr","__ad_cur_fr","__ad_ret_sv"].iter().any(|n|l.name.starts_with(n))
+        ).map(|l|slime_mir::layout::type_size_align(m,&l.ty,slime_mir::LayoutRule::Abi).expect("ABI").0 as usize).sum();
+        assert_eq!(kept,rev.stats.estimated_tape_bytes);
+        println!("{name} {} slots {} frames {} bytes {} blocks {} locals",rev.stats.checkpoint_slots,rev.stats.window_iters,kept,f.blocks.len(),f.locals.len());
+    }
+    let fwd = build_forward_jvp(''',1)
+Path("target/check_abi.rs").write_text(src)
+cmd=['rustc','--edition=2021','-A','unused-imports','-A','dead-code','target/check_abi.rs','-o','target/check_abi']
+for out in (p/'debug/build').glob('*/*/out'):
+    cmd += ['-L', f'dependency={out}']
+for name in ['slime_mir','slime_vm','slime_cranelift','slime_llvm']:
+    lib=max((p/'debug/build').glob(f'*/*/out/lib{name}-*.rlib'), key=lambda f:f.stat().st_mtime)
+    cmd+=['--extern',f'{name}={lib}']
+subprocess.run(cmd,check=True)
+subprocess.run(['target/check_abi'],check=True)
+PY
+```
+
+The Windows diagnostic used this command at the linked revision.
+
+```sh
+cargo test --locked --no-fail-fast -p slime-lower --test s07_pool_shutdown --test s07_shutdown_phases --test s07_early_pool_exit --test c7_pool_object --test m02_fifty_backend_parity -- --nocapture --test-threads=1
+```
+
 ## M02 checkpoint execution through #448
 
 **M02 remains open.** All 50 cases pass the VM, JIT and native O3 correctness comparisons. The combined VM step check passes for **43 of 50**. Every primal count matches [#427](#m02-cost-update-through-427). Only two reverse counts changed.
