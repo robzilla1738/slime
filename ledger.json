@@ -679,6 +679,12 @@
     "tools/traceability"
    ]
   },
+  "T09": {
+   "agent": "helium-x08",
+   "branch": "v0.1.0/work/T09-measure-changes-by-agents-and-new-users",
+   "since": "2026-12-31T20:11:41Z",
+   "until": "2027-01-01T08:11:41Z"
+  },
   "Y07": {
    "agent": "helium-y03",
    "branch": "v0.1.0/work/Y07-make-games-and-tools-extensible",
