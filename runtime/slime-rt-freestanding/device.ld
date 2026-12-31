@@ -24,7 +24,7 @@ SECTIONS
   } > RAM
   _stack_top = ORIGIN(RAM) + LENGTH(RAM);
   _stack_low = _stack_top - STACK_BYTES;
-  ASSERT(_stack_low >= _ebss, "RAM overflow into fixed stack")
+  ASSERT(STACK_BYTES <= LENGTH(RAM) && _stack_low >= _ebss, "RAM overflow into fixed stack")
   ASSERT((STACK_BYTES & 15) == 0, "stack must be aligned")
   /DISCARD/ : { *(.comment .ARM.exidx* .ARM.extab* .eh_frame*) }
 }

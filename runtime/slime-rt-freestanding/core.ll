@@ -10,12 +10,12 @@ declare void @led(i32)
 declare void @uart_put(i32)
 declare i32 @device_sample()
 declare i32 @step(i32, i32)
-declare void @halt() noreturn
+declare void @panic_halt() noreturn
 declare i32 @stack_watermark()
 
 define void @__slime_trap(i32 %code) noreturn nounwind {
   store volatile i32 %code, ptr @panic_code, align 4
-  call void @halt()
+  call void @panic_halt()
   unreachable
 }
 

@@ -1,6 +1,7 @@
 """Compare an already-built set of board images with byte-level host oracles."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -50,36 +51,57 @@ def read_exact(stream, size):
     return bytes(result)
 
 
-def exercise(board, folder, name, payload, expected):
+@contextmanager
+def transport(board, image, port):
+    if port:
+        import termios
+        import tty
+        with open(port, "r+b", buffering=0) as uart:
+            saved = termios.tcgetattr(uart)
+            try:
+                tty.setraw(uart)
+                opts = termios.tcgetattr(uart)
+                opts[4] = opts[5] = termios.B115200
+                termios.tcsetattr(uart, termios.TCSANOW, opts)
+                print("Reset the board now.", flush=True)
+                yield uart, uart
+            finally:
+                termios.tcsetattr(uart, termios.TCSANOW, saved)
+        return
+    command = [QEMU[board], "-M", board, "-display", "none", "-serial", "stdio",
+               "-monitor", "none", "-nic", "none", "-kernel", image]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as vm:
+        try:
+            yield vm.stdin, vm.stdout
+        finally:
+            vm.terminate()
+            vm.wait(timeout=5)
+
+
+def exercise(board, folder, name, payload, expected, port=None):
     report = json.loads((folder / "device.json").read_text())
     image = folder / "device.elf"
     digest = hashlib.sha256(image.read_bytes()).hexdigest()
     if digest != report["sha256"][image.name] or report["board"] != board:
         raise ValueError("firmware and report do not match")
-    command = [QEMU[board], "-M", board, "-display", "none", "-serial", "stdio",
-               "-monitor", "none", "-nic", "none", "-kernel", image]
     peak = missed = 0
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as vm:
-        try:
-            if read_exact(vm.stdout, 1) != b">":
-                raise ValueError("missing board startup marker")
-            for i, want in enumerate(expected):
-                if payload is not None:
-                    vm.stdin.write(payload[i:i+1])
-                    vm.stdin.flush()
-                line = read_exact(vm.stdout, 27)
-                if not re.fullmatch(rb"[0-9A-F]{8} [0-9A-F]{8} [0-9A-F]{8}\n", line):
-                    raise ValueError(f"invalid output: {line!r}")
-                value, used, missed = [int(word, 16) for word in line.split()]
-                if value != want:
-                    raise ValueError(f"{board} {name} step {i}: expected {want}, got {value}")
-                if not 0 < used <= report["stack_bound"] <= report["stack_reserved"]:
-                    raise ValueError(f"invalid stack measurement {used}")
-                peak = max(peak, used)
-        finally:
-            vm.terminate()
-            vm.wait(timeout=5)
-    print(json.dumps(dict(board=board, app=name, sha256=digest, samples=len(expected),
+    with transport(board, image, port) as (writer, reader):
+        if read_exact(reader, 1) != b">":
+            raise ValueError("missing board startup marker")
+        for i, want in enumerate(expected):
+            if payload is not None:
+                writer.write(payload[i:i+1])
+                writer.flush()
+            line = read_exact(reader, 27)
+            if not re.fullmatch(rb"[0-9A-F]{8} [0-9A-F]{8} [0-9A-F]{8}\n", line):
+                raise ValueError(f"invalid output: {line!r}")
+            value, used, missed = [int(word, 16) for word in line.split()]
+            if value != want:
+                raise ValueError(f"{board} {name} step {i}: expected {want}, got {value}")
+            if not 0 < used <= report["stack_bound"] <= report["stack_reserved"]:
+                raise ValueError(f"invalid stack measurement {used}")
+            peak = max(peak, used)
+    print(json.dumps(dict(transport="uart" if port else "qemu", board=board, app=name, sha256=digest, samples=len(expected),
                           high_water=peak, missed=missed, flash_bytes=report["flash_bytes"])))
     if missed:
         raise ValueError(f"{board} {name} missed {missed} sample deadlines")
@@ -88,7 +110,13 @@ def exercise(board, folder, name, payload, expected):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("images", type=Path)
+    parser.add_argument("--uart", help="POSIX serial port for an already programmed board")
+    parser.add_argument("--board", choices=BOARDS)
+    parser.add_argument("--app", choices=[app for app, *_ in vectors()])
     args = parser.parse_args()
-    for target in BOARDS:
+    if args.uart and not (args.board and args.app):
+        parser.error("--uart requires both --board and --app")
+    for target in ([args.board] if args.board else BOARDS):
         for app, samples, outputs in vectors():
-            exercise(target, args.images / target / app, app, samples, outputs)
+            if not args.app or app == args.app:
+                exercise(target, args.images / target / app, app, samples, outputs, args.uart)

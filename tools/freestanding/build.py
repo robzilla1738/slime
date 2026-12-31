@@ -68,14 +68,16 @@ def build(args, work):
     check_interface(ir.with_suffix(".h").read_text())
     # Guard against an older compiler or a malformed ABI. The only external
     # service allowed by this core is a nonreturning device panic.
-    exports = run("llvm-nm", "--undefined-only", "--just-symbol-name", *app.glob("*.o"))
-    imports = set(exports.split())
+    symbols = run("llvm-nm", "--undefined-only", "--just-symbol-name", *app.glob("*.o"))
+    imports = set(symbols.split())
     if imports - {"__slime_trap"}:
         raise ValueError(f"unsupported device runtime requirements: {sorted(imports)}")
     startup = work / "start.o"
     core = work / "core.o"
     program = work / "program.o"
     mode = ["-DSAMPLE_TICK"] if args.input == "tick" else []
+    if args.panic == "break":
+        mode.append("-DPANIC_BREAK")
     run("clang", "-target", board.triple, *board.cpu, *mode, "-c",
         DEVICE / f"{args.board}.S", "-o", startup)
     core_frames = compile_ir(board, DEVICE / "core.ll", core)
@@ -104,7 +106,7 @@ def build(args, work):
         "stack_reserved": args.stack, "stack_bound": bound,
         "frames": {"core": core_frames, "application": app_frames},
         "requires": sorted(imports), "undefined": unresolved, "flash_bytes": flash,
-        "panic": "record code and halt", "allocator": False, "scheduler": False,
+        "panic": args.panic, "allocator": False, "scheduler": False,
         "sha256": {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in (image, binary)},
     }
     # Do not publish a partial image after a compiler, linker or budget failure.
@@ -122,9 +124,10 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--stack", type=int, default=1024)
     parser.add_argument("--input", choices=["uart", "tick"], default="uart")
+    parser.add_argument("--panic", choices=["halt", "break"], default="halt")
     parser.add_argument("--max-flash", type=int)
     args = parser.parse_args()
-    if args.stack <= 0 or args.stack % 16:
+    if not 0 < args.stack < 2**32 or args.stack % 16:
         parser.error("--stack requires a positive multiple of 16")
     try:
         with tempfile.TemporaryDirectory(prefix="slime-device-") as temp:

@@ -150,6 +150,10 @@ fn led
     sw a0, 12(t0)
     ret
 
+fn panic_halt
+#ifdef PANIC_BREAK
+    ebreak
+#endif
 fn halt
     csrci mstatus, 8
 1:  wfi

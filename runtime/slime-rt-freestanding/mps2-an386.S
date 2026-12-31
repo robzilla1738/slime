@@ -105,6 +105,10 @@ fn led
     str r0, [r1]
     bx lr
 
+fn panic_halt
+#ifdef PANIC_BREAK
+    bkpt #0
+#endif
 fn halt
     cpsid i
 1:  wfi
