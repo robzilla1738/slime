@@ -23,6 +23,7 @@
   <symbol id="reset" viewBox="0 0 24 24"><path d="M4 5v6h6M4.5 11a8 8 0 1 1 2 7"/></symbol>
   <symbol id="cube" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zm0 20V12m-9-5 9 5 9-5"/></symbol>
   <symbol id="code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></symbol>
+  <symbol id="bug" viewBox="0 0 24 24"><rect x="8" y="8" width="8" height="11" rx="4"/><path d="M10 8V6a2 2 0 1 1 4 0v2M8 12H5m14 0h-3M8 16l-3 2m11-2 3 2M8 9 5 7m11 2 3-2"/></symbol>
 </svg>
 <header>
   <div class="brand" aria-label="Slime editor">
@@ -37,6 +38,7 @@
     <button id="undo" aria-label="Undo" aria-keyshortcuts="Control+Z Meta+Z" title="Undo" disabled><svg><use href="#back"/></svg></button>
     <button id="redo" aria-label="Redo" aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z" title="Redo" disabled><svg><use href="#again"/></svg></button>
     <button id="check" aria-label="Check" aria-keyshortcuts="Control+Enter Meta+Enter" title="Check this file" disabled><svg><use href="#pass"/></svg><span>Check</span></button>
+    <button id="dbg-toggle" aria-controls="debug" aria-expanded="false" aria-label="Debug" title="Debug this file" disabled><svg><use href="#bug"/></svg><span>Debug</span></button>
     <button id="save" class="primary" aria-keyshortcuts="Control+S Meta+S" disabled><svg><use href="#disk"/></svg>Save</button>
   </nav>
 </header>
@@ -62,6 +64,7 @@
         <textarea id="source" aria-label="Slime source" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" wrap="off" disabled></textarea>
       </div>
     </div>
+    <section id="debug" aria-label="Debugger" hidden></section>
     <section id="problems" aria-label="Diagnostics">
       <div class="bar"><h2 id="diagnostics">Diagnostics</h2><span id="elapsed"></span></div>
       <div id="results" role="status"></div>
