@@ -64,7 +64,7 @@ function sanitizeSubtree(root) {
 
 function nodeKey(node) {
   if (node.nodeType !== 1) return null;
-  return node.getAttribute("data-key") || node.id || null;
+  return node.getAttribute("data-key") || node.getAttribute("id") || null;
 }
 
 function syncAttrs(dst, src) {
@@ -282,15 +282,16 @@ export function enhance(opts = {}) {
   let ctrl = null;
   let navSeq = 0;
 
-  const swapFromResponse = async (resp, url, push, mySeq) => {
+  const swapFromResponse = async (resp, url, push, mySeq, beforeMorph) => {
     if (mySeq !== navSeq) return false;
     const redir = resp.headers.get("x-slime-redirect");
     if (redir) {
       if (!isSafeRelativeUrl(redir)) throw new Error("Unsafe redirect blocked");
-      return navigate(redir, push);
+      return runNavigate(redir, push, beforeMorph);
     }
     const html = await resp.text();
     if (mySeq !== navSeq) return false;
+    if (resp.ok) beforeMorph?.();
     const target = getTarget();
     morph(target, html);
     if (push && isSafeRelativeUrl(url)) {
@@ -308,7 +309,7 @@ export function enhance(opts = {}) {
     return true;
   };
 
-  const navigate = async (rawUrl, push = true) => {
+  const runNavigate = async (rawUrl, push = true, beforeMorph) => {
     let parsed;
     try { parsed = new URL(rawUrl, location.href); } catch { return false; }
     if (parsed.origin !== location.origin || !["http:", "https:"].includes(parsed.protocol)) return false;
@@ -326,11 +327,13 @@ export function enhance(opts = {}) {
         signal: myCtrl.signal,
       });
       if (mySeq !== navSeq) return false;
-      return await swapFromResponse(resp, rel, push, mySeq);
+      return await swapFromResponse(resp, rel, push, mySeq, beforeMorph);
     } finally {
       if (mySeq === navSeq) getTarget().removeAttribute("aria-busy");
     }
   };
+
+  const navigate = (rawUrl, push = true) => runNavigate(rawUrl, push);
 
   const onInput = (e) => {
     const t = e.target;
@@ -388,14 +391,14 @@ export function enhance(opts = {}) {
       reqInit.headers["Content-Type"] = "application/x-www-form-urlencoded";
       reqInit.body = sp.toString();
     }
+    const clearDirty = () => {
+      for (const inp of form.querySelectorAll("[data-slime-dirty]")) delete inp.dataset.slimeDirty;
+    };
     fetch(reqUrl, reqInit)
       .then(async (resp) => {
         if (mySeq !== navSeq) return;
         const finalUrl = resp.redirected ? new URL(resp.url).pathname + new URL(resp.url).search : reqUrl;
-        const swapped = await swapFromResponse(resp, finalUrl, method === "GET" || resp.redirected, mySeq);
-        if (swapped && resp.ok) {
-          for (const inp of form.querySelectorAll("[data-slime-dirty]")) delete inp.dataset.slimeDirty;
-        }
+        await swapFromResponse(resp, finalUrl, method === "GET" || resp.redirected, mySeq, clearDirty);
       })
       .catch((err) => {
         if (err?.name !== "AbortError") opts.onError?.(err);
