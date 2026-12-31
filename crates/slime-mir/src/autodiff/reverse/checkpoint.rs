@@ -4,7 +4,7 @@ mod scale;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{AggregateKind, BinOp, ConstValue, Function, Module, Operand, Place, Rvalue, Terminator};
+use crate::ir::{AggregateKind, BinOp, ConstValue, Function, Module, Operand, Place, Rvalue, Statement, Terminator};
 use crate::types::{BlockId, LocalId, Type};
 
 use super::super::budget::{plan_loop_budget_with_trips, tape_bytes};
@@ -20,6 +20,31 @@ use super::emit::{
     emit_zero_struct, topo_sort_subset,
 };
 use super::{add_frame_struct, build_return_type, setup_reverse_params_and_adjoints, RevSetup};
+
+// A complete counted window is indexed by the current trip, which is
+// unchanged throughout the body. Retarget the coalesced save in place:
+// the same operands are read at the same span before any later writes.
+// Partial packs still need the previous contents of the temporary.
+fn pack_window_row(out: &mut Function, body: BlockId, frame: LocalId, row: Place) -> bool {
+    let stmts = &mut out.blocks[body.index()].stmts;
+    let save = stmts.iter_mut().rfind(|s| matches!(s,
+        Statement::Assign { place, .. } if place.local == frame
+    ));
+    let Some(Statement::Assign {
+        place, rvalue: Rvalue::Aggregate { kind: AggregateKind::Struct(_), operands }, ..
+    }) = save else {
+        return false;
+    };
+    if !place.is_plain_local() || !operands.iter().all(|op| match op {
+        Operand::Const(_) => true,
+        Operand::Copy(src) => src.is_plain_local() && src.local != frame,
+        _ => false,
+    }) {
+        return false;
+    }
+    *place = row;
+    true
+}
 
 // Write checked arithmetic straight into the counter. The old value is
 // read before the assignment and a failed operation still traps.
@@ -440,13 +465,18 @@ pub(super) fn build_checkpointed_reverse(
         emit_loop_body_forward(
             module, work, lp, &topo_body, &body_bbs, &needs, &took_field, &slot_field, iter_frame,
             &map_local,
-            &mut |c, _from| {
+            &mut |c, from| {
                 let slot = if complete {
                     cur_iter
                 } else {
                     c.binop(BinOp::CheckedRem, Type::U32, Operand::copy_local(cur_iter), Operand::Const(ConstValue::U32(window_iters as u32)))
                 };
-                c.assign(Place::local(win_buf).index(slot), Rvalue::Use(Operand::copy_local(iter_frame)));
+                let row = Place::local(win_buf).index(slot);
+                let packed = complete && scaled.is_some()
+                    && pack_window_row(c.func, body_bbs[&from], iter_frame, row.clone());
+                if !packed {
+                    c.assign(row, Rvalue::Use(Operand::copy_local(iter_frame)));
+                }
                 update_counter(c, cur_iter, BinOp::CheckedAdd, 1);
                 repeat
             },
