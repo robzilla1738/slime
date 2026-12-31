@@ -511,6 +511,19 @@
     {
       "effective_edition": "0.4",
       "links": [],
+      "manifest": "apps/slime_shop/product/slime.toml",
+      "name": "shop_product",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
       "manifest": "apps/slime_shop/slime.toml",
       "name": "slime_shop",
       "raw_edition": "2026",
@@ -594,7 +607,9 @@
       "crates/slime-cli",
       "crates/slime-fuzz",
       "crates/slime-migrate",
+      "crates/slime-port",
       "crates/slime-live",
+      "crates/slime-bind-registers",
       "tools/test-allocator"
     ]
   },
@@ -872,6 +887,12 @@
       "json_mode": "Flag",
       "mcp_tool": null,
       "name": "verify"
+    },
+    {
+      "about": "Run the C05 contract proof ladder (example, random, bounded, SMT solver)",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "verify-contracts"
     },
     {
       "about": "Withdraw a local registry version from new adds",
@@ -3070,6 +3091,19 @@
     {
       "effective_edition": "0.4",
       "links": [],
+      "manifest": "packages/game_sdk/slime.toml",
+      "name": "game_sdk",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
       "manifest": "packages/geom_3d/slime.toml",
       "name": "geom_3d",
       "raw_edition": "2026",
@@ -3345,6 +3379,19 @@
       "links": [],
       "manifest": "packages/text_fuzzy/slime.toml",
       "name": "text_fuzzy",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/ui_kit/slime.toml",
+      "name": "ui_kit",
       "raw_edition": "2026",
       "targets": [
         "native",
