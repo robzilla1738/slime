@@ -143,5 +143,14 @@ fn slime_open_inspects_device_replay_and_rejects_tamper() {
         .expect("run slime open bad");
     assert!(!out_bad.status.success(), "tampered SLMDEVR1 must be rejected");
 
+    let unrelated_path = dir.join("unrelated.json");
+    fs::write(&unrelated_path, "{\"note\":\"mentions SLMDEVR1\"}").expect("write unrelated");
+    let out_unrelated = Command::new(slime)
+        .args(["open", unrelated_path.to_str().expect("utf8"), "--json"])
+        .output()
+        .expect("run slime open unrelated");
+    assert!(!out_unrelated.status.success());
+    assert!(!String::from_utf8_lossy(&out_unrelated.stderr).contains("expected magic"));
+
     let _ = fs::remove_dir_all(&dir);
 }

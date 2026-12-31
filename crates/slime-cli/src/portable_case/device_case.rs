@@ -6,7 +6,7 @@
 //! executing a GPU kernel or trusting CPU-only timing/fault claims.
 
 use slime_gpu::device_replay::{
-    DeviceReplayRecord, FenceOutcome, DEVICE_REPLAY_MAGIC,
+    DeviceReplayRecord, FenceOutcome, PrecisionMode, DEVICE_REPLAY_MAGIC,
 };
 use slime_replay::mini_json::Json;
 
@@ -15,7 +15,11 @@ pub(crate) fn is_device_replay(bytes: &[u8]) -> bool {
         return false;
     };
     let trimmed = text.trim_start();
-    trimmed.starts_with('{') && trimmed.contains(DEVICE_REPLAY_MAGIC)
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let after_brace = trimmed[1..].trim_start();
+    after_brace.starts_with("\"magic\"") && trimmed.contains(&format!("\"{DEVICE_REPLAY_MAGIC}\""))
 }
 
 pub(crate) fn inspect_device_replay(bytes: &[u8], json: bool) -> Result<i32, String> {
@@ -74,6 +78,7 @@ pub(crate) fn inspect_device_replay_json(bytes: &[u8]) -> Result<String, String>
             "can_certify_device_timing",
             Json::Bool(
                 rec.backend.is_real_gpu()
+                    && rec.precision.mode != PrecisionMode::WithinUlps
                     && rec
                         .fence_outcomes
                         .iter()
@@ -82,7 +87,9 @@ pub(crate) fn inspect_device_replay_json(bytes: &[u8]) -> Result<String, String>
         ),
         (
             "can_certify_driver_fault",
-            Json::Bool(rec.backend.is_real_gpu()),
+            Json::Bool(
+                rec.backend.is_real_gpu() && rec.precision.mode != PrecisionMode::WithinUlps,
+            ),
         ),
         ("precision_mode", Json::s(rec.precision.mode.as_str())),
         ("max_ulps", Json::Uint(u64::from(rec.precision.max_ulps))),

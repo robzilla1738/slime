@@ -535,6 +535,89 @@ fn tamper_and_strict_decode_negative_controls() {
     assert_eq!(ulp_distance_f32(f32::from_bits(0x8000_0001), f32::from_bits(1)), Some(2));
 }
 
+#[test]
+fn round2_fail_closed_keys_paths_timing_nan_and_truncated_odd_tile() {
+    let gpu = physical_gpu_info_stub();
+    let exp_vals = expected_s1();
+    let rec = sample_record(&gpu, &exp_vals);
+    let json = rec.encode_json().unwrap();
+
+    // 1. Unauthenticated extra keys rejected on envelope and record.
+    let extra_env = json.replace(
+        "\"magic\":\"SLMDEVR1\"",
+        "\"extra_note\":\"/Users/alice/secret\",\"magic\":\"SLMDEVR1\"",
+    );
+    assert!(DeviceReplayRecord::decode_json(&extra_env).is_err());
+    let extra_rec = json.replace(
+        "\"graph_name\":\"odd_tile_two_stage\"",
+        "\"spoofed_field\":\"tampered\",\"graph_name\":\"odd_tile_two_stage\"",
+    );
+    assert!(DeviceReplayRecord::decode_json(&extra_rec).is_err());
+
+    // 2. Host paths rejected across all free-text fields.
+    let leak = "err at /Users/alice/secret.slime:42";
+    let mut p = rec.clone(); p.fence_outcomes[0].detail = leak.into(); assert!(p.validate_structural().is_err());
+    let mut p = rec.clone(); p.backend.device_name = leak.into(); assert!(p.validate_structural().is_err());
+    let mut p = rec.clone(); p.backend.driver_version = leak.into(); assert!(p.validate_structural().is_err());
+    let mut p = rec.clone(); p.backend.vendor = leak.into(); assert!(p.validate_structural().is_err());
+    let mut p = rec.clone(); p.backend.architecture = leak.into(); assert!(p.validate_structural().is_err());
+    let mut p = rec.clone(); p.backend.device_fingerprint = leak.into(); assert!(p.validate_structural().is_err());
+    let mut p = rec.clone(); p.precision.math_mode = leak.into(); assert!(p.validate_structural().is_err());
+    let mut p = rec.clone(); p.plan.stages[0].entry_name = leak.into(); assert!(p.validate_structural().is_err());
+    let mut p = rec.clone(); p.plan.stages[0].buffer_bindings[0] = leak.into(); assert!(p.validate_structural().is_err());
+    let mut p = rec.clone(); p.plan.resident_buffers[0].label = leak.into(); assert!(p.validate_structural().is_err());
+
+    // 3. DeviceTiming with zero hardware timestamps MUST return Inconclusive.
+    let mut no_ts = rec.clone();
+    for f in &mut no_ts.fence_outcomes {
+        f.gpu_ns = None;
+    }
+    let rep_no_ts = verify_device_replay(
+        &no_ts,
+        &no_ts,
+        ReplayMode::ExactDeviceReplay,
+        CertificationTarget::DeviceTiming,
+    )
+    .unwrap();
+    assert_eq!(rep_no_ts.verdict, ReplayVerdict::Inconclusive);
+    assert!(!rep_no_ts.certifies_device_timing);
+
+    // 4. ToleranceBased fails closed on NaN, negative, and infinite max_abs_err.
+    let mut drifted_vals = exp_vals.clone();
+    drifted_vals[0] = f32::from_bits(drifted_vals[0].to_bits() + 1);
+    let drifted = sample_record(&gpu, &drifted_vals);
+    for bad_err in [f64::NAN, -1.0, f64::INFINITY] {
+        assert!(verify_device_replay(
+            &rec,
+            &drifted,
+            ReplayMode::ToleranceBased { max_ulps: 4, max_abs_err: bad_err },
+            CertificationTarget::LaneValues,
+        )
+        .is_err());
+    }
+
+    // 5. Truncated checkpoint at odd-tile boundary reports is_odd_tile_tail == true.
+    let mut trunc = rec.clone();
+    let full_bytes = trunc.checkpoints[1].decode_bytes().unwrap().unwrap();
+    trunc.checkpoints[1] = DiagnosticCheckpoint::completed_with_bytes(
+        1,
+        "stage1_out",
+        "out",
+        0,
+        LaneElemKind::F32,
+        &full_bytes[..16 * 4],
+        true,
+        2,
+    )
+    .unwrap();
+    let slice = slice_first_divergence(&rec, &trunc).unwrap().unwrap();
+    assert_eq!(slice.global_lane, 16);
+    assert_eq!(slice.tile_index, 2);
+    assert_eq!(slice.lane_in_tile, 0);
+    assert!(slice.is_odd_tile_tail);
+    assert_eq!(slice.repro_window_lanes, [16, 19]);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn real_metal_odd_tile_capture_and_restore_no_readback() {

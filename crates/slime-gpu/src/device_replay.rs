@@ -808,6 +808,12 @@ impl DeviceReplayRecord {
     pub fn validate_structural(&self) -> Result<(), GpuError> {
         reject_host_path(&self.graph_name, "graph_name")?;
         reject_host_path(&self.build_id, "build_id")?;
+        reject_host_path(&self.backend.device_name, "backend.device_name")?;
+        reject_host_path(&self.backend.vendor, "backend.vendor")?;
+        reject_host_path(&self.backend.architecture, "backend.architecture")?;
+        reject_host_path(&self.backend.driver_version, "backend.driver_version")?;
+        reject_host_path(&self.backend.device_fingerprint, "backend.device_fingerprint")?;
+        reject_host_path(&self.precision.math_mode, "precision.math_mode")?;
         validate_sha256(&self.graph_sha256, "graph_sha256")?;
         validate_sha256(&self.precision.shader_sha256, "precision.shader_sha256")?;
         if let Some(ref p) = self.precision.proof_sha256 {
@@ -819,10 +825,17 @@ impl DeviceReplayRecord {
         self.shape.validate()?;
         for stage in &self.plan.stages {
             reject_host_path(&stage.name, "plan.stage.name")?;
+            reject_host_path(&stage.entry_name, "plan.stage.entry_name")?;
+            for b in &stage.buffer_bindings {
+                reject_host_path(b, "plan.stage.buffer_bindings")?;
+            }
             validate_sha256(&stage.shader_sha256, "plan.stage.shader_sha256")?;
             if stage.workgroup_size.contains(&0) {
                 return Err(invalid("plan stage workgroup_size must be non-zero"));
             }
+        }
+        for buf in &self.plan.resident_buffers {
+            reject_host_path(&buf.label, "plan.resident_buffer.label")?;
         }
         let mut seen_inputs = std::collections::BTreeSet::new();
         for input in &self.inputs {
@@ -859,6 +872,7 @@ impl DeviceReplayRecord {
         }
         let mut seen_fences = std::collections::BTreeSet::new();
         for f in &self.fence_outcomes {
+            reject_host_path(&f.detail, "fence_outcome.detail")?;
             if !seen_fences.insert((f.queue_id, f.fence_value)) {
                 return Err(invalid(format!(
                     "duplicate fence outcome for queue {} fence {}",
@@ -903,6 +917,11 @@ impl DeviceReplayRecord {
     pub fn decode_json(input: &str) -> Result<Self, GpuError> {
         let root = parse_json_strict(input)?;
         let map = root.as_obj("envelope")?;
+        ensure_only_keys(
+            map,
+            &["magic", "schema_version", "payload_sha256", "record"],
+            "envelope",
+        )?;
         let magic = req_str(map, "magic")?;
         if magic != DEVICE_REPLAY_MAGIC {
             return Err(invalid(format!("expected magic `{DEVICE_REPLAY_MAGIC}`, got `{magic}`")));
@@ -1153,15 +1172,23 @@ pub fn slice_first_divergence(
                 }
             }
         }
+        let g = exp_cp.lane_count.min(act_cp.lane_count);
+        let tile_index = g / tile_lanes;
+        let lane_in_tile = g % tile_lanes;
+        let is_odd_tile_tail = expected.shape.odd_tile_tail > 0 && tile_index == full_tiles;
+        let win_start = tile_index * tile_lanes;
+        let win_end = win_start
+            .saturating_add(tile_lanes)
+            .min(expected.shape.total_lanes.max(g + 1));
         return Ok(Some(DivergenceSlice {
             stage_index: exp_cp.stage_index,
             checkpoint_label: exp_cp.label.clone(),
             buffer_label: exp_cp.buffer_label.clone(),
-            global_lane: exp_cp.lane_count.min(act_cp.lane_count),
-            tile_index: exp_cp.lane_count.min(act_cp.lane_count) / tile_lanes,
-            lane_in_tile: exp_cp.lane_count.min(act_cp.lane_count) % tile_lanes,
-            is_odd_tile_tail: false,
-            repro_window_lanes: [0, tile_lanes.min(expected.shape.total_lanes)],
+            global_lane: g,
+            tile_index,
+            lane_in_tile,
+            is_odd_tile_tail,
+            repro_window_lanes: [win_start, win_end],
             elem_kind: exp_cp.elem_kind,
             expected_bits_hex: exp_cp.data_sha256.clone(),
             actual_bits_hex: act_cp.data_sha256.clone(),
@@ -1187,6 +1214,13 @@ pub fn verify_device_replay(
 ) -> Result<ReplayReport, GpuError> {
     expected.validate_structural()?;
     actual.validate_structural()?;
+    if let ReplayMode::ToleranceBased { max_abs_err, .. } = mode {
+        if !max_abs_err.is_finite() || max_abs_err < 0.0 {
+            return Err(invalid(format!(
+                "tolerance max_abs_err must be finite and non-negative, got {max_abs_err}"
+            )));
+        }
+    }
 
     let mut reasons = Vec::new();
     let real_gpu_pair = expected.backend.is_real_gpu() && actual.backend.is_real_gpu();
@@ -1238,6 +1272,34 @@ pub fn verify_device_replay(
                 first_divergence: slice_first_divergence(expected, actual)?,
                 reasons,
             });
+        }
+        if target == CertificationTarget::DeviceTiming {
+            let exp_has_ts = expected
+                .fence_outcomes
+                .iter()
+                .any(|f| f.outcome == FenceOutcome::Completed && f.gpu_ns.is_some());
+            let act_has_ts = actual
+                .fence_outcomes
+                .iter()
+                .any(|f| f.outcome == FenceOutcome::Completed && f.gpu_ns.is_some());
+            if !exp_has_ts || !act_has_ts {
+                reasons.push(
+                    "cannot certify device timing without completed hardware gpu_ns timestamps on both expected and actual records"
+                        .into(),
+                );
+                return Ok(ReplayReport {
+                    mode,
+                    target,
+                    verdict: ReplayVerdict::Inconclusive,
+                    certifies_device_timing: false,
+                    certifies_driver_fault: false,
+                    cancelled_submissions_verified: 0,
+                    max_observed_ulps: 0,
+                    max_observed_abs_err: 0.0,
+                    first_divergence: slice_first_divergence(expected, actual)?,
+                    reasons,
+                });
+            }
         }
     }
 
@@ -1448,8 +1510,8 @@ pub fn verify_device_replay(
     })
 }
 
-/// Ordered IEEE-754 binary32 ULP distance (`None` if either is NaN or opposite-sign Inf,
-/// `Some(0)` for `-0.0` vs `+0.0`).
+/// Ordered IEEE-754 binary32 ULP distance (`None` if either is NaN, only one is Inf,
+/// or opposite-sign Inf; `Some(0)` for `-0.0` vs `+0.0`).
 pub fn ulp_distance_f32(a: f32, b: f32) -> Option<u32> {
     if a.is_nan() || b.is_nan() {
         return None;
@@ -2180,9 +2242,54 @@ fn parse_device_class(s: &str) -> Result<GpuDeviceClass, GpuError> {
     }
 }
 
+fn ensure_only_keys(
+    m: &BTreeMap<String, JsonVal>,
+    allowed: &[&str],
+    ctx: &str,
+) -> Result<(), GpuError> {
+    for k in m.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(invalid(format!("unexpected key `{k}` in {ctx}")));
+        }
+    }
+    Ok(())
+}
+
 fn decode_record_json(val: &JsonVal) -> Result<DeviceReplayRecord, GpuError> {
     let m = val.as_obj("record")?;
+    ensure_only_keys(
+        m,
+        &[
+            "graph_name",
+            "graph_sha256",
+            "build_id",
+            "backend",
+            "precision",
+            "shape",
+            "plan",
+            "inputs",
+            "fence_outcomes",
+            "checkpoints",
+            "capture_overhead",
+        ],
+        "record",
+    )?;
     let bm = m.get("backend").ok_or_else(|| invalid("missing `backend`"))?.as_obj("backend")?;
+    ensure_only_keys(
+        bm,
+        &[
+            "kind",
+            "device_name",
+            "vendor",
+            "vendor_id",
+            "device_id",
+            "architecture",
+            "driver_version",
+            "device_class",
+            "device_fingerprint",
+        ],
+        "backend",
+    )?;
     let backend = ReplayBackend {
         kind: parse_backend_kind(req_str(bm, "kind")?)?,
         device_name: req_str(bm, "device_name")?.into(),
@@ -2195,6 +2302,19 @@ fn decode_record_json(val: &JsonVal) -> Result<DeviceReplayRecord, GpuError> {
         device_fingerprint: req_str(bm, "device_fingerprint")?.into(),
     };
     let pm = m.get("precision").ok_or_else(|| invalid("missing `precision`"))?.as_obj("precision")?;
+    ensure_only_keys(
+        pm,
+        &[
+            "mode",
+            "max_ulps",
+            "math_mode",
+            "shader_sha256",
+            "fma_contract",
+            "ftz_risk",
+            "proof_sha256",
+        ],
+        "precision",
+    )?;
     let precision = ReplayPrecision {
         mode: PrecisionMode::parse(req_str(pm, "mode")?)?,
         max_ulps: req_u32(pm, "max_ulps")?,
@@ -2205,16 +2325,37 @@ fn decode_record_json(val: &JsonVal) -> Result<DeviceReplayRecord, GpuError> {
         proof_sha256: opt_str(pm, "proof_sha256")?,
     };
     let sm = m.get("shape").ok_or_else(|| invalid("missing `shape`"))?.as_obj("shape")?;
+    ensure_only_keys(
+        sm,
+        &[
+            "dispatch_mode",
+            "workgroup_size",
+            "logical_dims",
+            "total_lanes",
+            "odd_tile_tail",
+        ],
+        "shape",
+    )?;
     let dm = sm
         .get("dispatch_mode")
         .ok_or_else(|| invalid("missing `shape.dispatch_mode`"))?
         .as_obj("shape.dispatch_mode")?;
     let dispatch_mode = match req_str(dm, "kind")? {
-        "direct" => RecordedDispatchMode::Direct(req_u32_3(dm, "workgroups")?),
-        "indirect" => RecordedDispatchMode::Indirect {
-            args_offset: req_u64(dm, "args_offset")?,
-            resolved_workgroups: req_u32_3(dm, "resolved_workgroups")?,
-        },
+        "direct" => {
+            ensure_only_keys(dm, &["kind", "workgroups"], "shape.dispatch_mode")?;
+            RecordedDispatchMode::Direct(req_u32_3(dm, "workgroups")?)
+        }
+        "indirect" => {
+            ensure_only_keys(
+                dm,
+                &["kind", "args_offset", "resolved_workgroups"],
+                "shape.dispatch_mode",
+            )?;
+            RecordedDispatchMode::Indirect {
+                args_offset: req_u64(dm, "args_offset")?,
+                resolved_workgroups: req_u32_3(dm, "resolved_workgroups")?,
+            }
+        }
         other => return Err(invalid(format!("unknown dispatch_mode `{other}`"))),
     };
     let shape = DispatchShape {
@@ -2225,9 +2366,31 @@ fn decode_record_json(val: &JsonVal) -> Result<DeviceReplayRecord, GpuError> {
         odd_tile_tail: req_u64(sm, "odd_tile_tail")?,
     };
     let plm = m.get("plan").ok_or_else(|| invalid("missing `plan`"))?.as_obj("plan")?;
+    ensure_only_keys(
+        plm,
+        &[
+            "stages",
+            "resident_buffers",
+            "normal_readback_bytes",
+            "normal_sync_points",
+        ],
+        "plan",
+    )?;
     let mut stages = Vec::new();
     for s in req_arr(plm, "stages")? {
         let so = s.as_obj("plan.stage")?;
+        ensure_only_keys(
+            so,
+            &[
+                "index",
+                "name",
+                "entry_name",
+                "shader_sha256",
+                "workgroup_size",
+                "buffer_bindings",
+            ],
+            "plan.stage",
+        )?;
         let mut buffer_bindings = Vec::new();
         for b in req_arr(so, "buffer_bindings")? {
             let JsonVal::Str(name) = b else {
@@ -2247,6 +2410,7 @@ fn decode_record_json(val: &JsonVal) -> Result<DeviceReplayRecord, GpuError> {
     let mut resident_buffers = Vec::new();
     for b in req_arr(plm, "resident_buffers")? {
         let bo = b.as_obj("plan.resident_buffer")?;
+        ensure_only_keys(bo, &["label", "byte_size", "resident_only"], "plan.resident_buffer")?;
         resident_buffers.push(PlannedBuffer {
             label: req_str(bo, "label")?.into(),
             byte_size: req_u64(bo, "byte_size")?,
@@ -2263,26 +2427,62 @@ fn decode_record_json(val: &JsonVal) -> Result<DeviceReplayRecord, GpuError> {
     for i in req_arr(m, "inputs")? {
         let io = i.as_obj("input")?;
         match req_str(io, "kind")? {
-            "inline" => inputs.push(RecordedInput::Inline {
-                name: req_str(io, "name")?.into(),
-                byte_len: req_u64(io, "byte_len")?,
-                sha256: req_str(io, "sha256")?.into(),
-                bytes_hex: req_str(io, "bytes_hex")?.into(),
-            }),
-            "regenerator" => inputs.push(RecordedInput::Regenerator {
-                name: req_str(io, "name")?.into(),
-                generator_id: req_str(io, "generator_id")?.into(),
-                seed: req_u64(io, "seed")?,
-                params: req_str(io, "params")?.into(),
-                byte_len: req_u64(io, "byte_len")?,
-                sha256: req_str(io, "sha256")?.into(),
-            }),
+            "inline" => {
+                ensure_only_keys(
+                    io,
+                    &["kind", "name", "byte_len", "sha256", "bytes_hex"],
+                    "input.inline",
+                )?;
+                inputs.push(RecordedInput::Inline {
+                    name: req_str(io, "name")?.into(),
+                    byte_len: req_u64(io, "byte_len")?,
+                    sha256: req_str(io, "sha256")?.into(),
+                    bytes_hex: req_str(io, "bytes_hex")?.into(),
+                });
+            }
+            "regenerator" => {
+                ensure_only_keys(
+                    io,
+                    &[
+                        "kind",
+                        "name",
+                        "generator_id",
+                        "seed",
+                        "params",
+                        "byte_len",
+                        "sha256",
+                    ],
+                    "input.regenerator",
+                )?;
+                inputs.push(RecordedInput::Regenerator {
+                    name: req_str(io, "name")?.into(),
+                    generator_id: req_str(io, "generator_id")?.into(),
+                    seed: req_u64(io, "seed")?,
+                    params: req_str(io, "params")?.into(),
+                    byte_len: req_u64(io, "byte_len")?,
+                    sha256: req_str(io, "sha256")?.into(),
+                });
+            }
             other => return Err(invalid(format!("unknown input kind `{other}`"))),
         }
     }
     let mut fence_outcomes = Vec::new();
     for f in req_arr(m, "fence_outcomes")? {
         let fo = f.as_obj("fence_outcome")?;
+        ensure_only_keys(
+            fo,
+            &[
+                "submission_id",
+                "queue_id",
+                "epoch",
+                "fence_value",
+                "outcome",
+                "gpu_ns",
+                "sync_barrier_inserted",
+                "detail",
+            ],
+            "fence_outcome",
+        )?;
         fence_outcomes.push(FenceOutcomeRecord {
             submission_id: req_u64(fo, "submission_id")?,
             queue_id: req_u32(fo, "queue_id")?,
@@ -2297,6 +2497,25 @@ fn decode_record_json(val: &JsonVal) -> Result<DeviceReplayRecord, GpuError> {
     let mut checkpoints = Vec::new();
     for c in req_arr(m, "checkpoints")? {
         let co = c.as_obj("checkpoint")?;
+        ensure_only_keys(
+            co,
+            &[
+                "stage_index",
+                "label",
+                "buffer_label",
+                "byte_offset",
+                "byte_len",
+                "lane_count",
+                "elem_kind",
+                "data_sha256",
+                "bytes_hex",
+                "capture_sync_inserted",
+                "capture_extra_bytes",
+                "fence_outcome",
+                "submission_id",
+            ],
+            "checkpoint",
+        )?;
         checkpoints.push(DiagnosticCheckpoint {
             stage_index: req_u32(co, "stage_index")?,
             label: req_str(co, "label")?.into(),
@@ -2317,6 +2536,24 @@ fn decode_record_json(val: &JsonVal) -> Result<DeviceReplayRecord, GpuError> {
         .get("capture_overhead")
         .ok_or_else(|| invalid("missing `capture_overhead`"))?
         .as_obj("capture_overhead")?;
+    ensure_only_keys(
+        om,
+        &[
+            "capture_enabled",
+            "normal_readback_bytes",
+            "normal_sync_points",
+            "capture_readback_bytes",
+            "capture_staging_bytes",
+            "capture_sync_barriers",
+            "extra_readback_bytes",
+            "extra_staging_bytes",
+            "extra_sync_barriers",
+            "restored_readback_bytes",
+            "restored_sync_points",
+            "no_readback_restored",
+        ],
+        "capture_overhead",
+    )?;
     let capture_overhead = CaptureOverhead {
         capture_enabled: req_bool(om, "capture_enabled")?,
         normal_readback_bytes: req_u64(om, "normal_readback_bytes")?,

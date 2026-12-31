@@ -77,6 +77,24 @@ Observed output:
 - **New third-party crates:** `0`.
 - **Modified `runtime/` C/Obj-C lines:** `0`.
 
+## Round 2 Review Fixes
+
+Addressed all 6 fail-closed/honesty findings (plus non-blocking polish) from independent review (`helium-maple`):
+1. Reject unexpected/unauthenticated keys in every decoded JSON object (`ensure_only_keys` in `device_replay.rs` and `device-replay-check.mjs`).
+2. Enforce `reject_host_path` across all free-text fields (`backend.{device_name,vendor,architecture,driver_version,device_fingerprint}`, `precision.math_mode`, `plan.stage.{entry_name,buffer_bindings}`, `plan.resident_buffer.label`, `fence_outcome.detail`).
+3. Return `ReplayVerdict::Inconclusive` for `CertificationTarget::DeviceTiming` when either record lacks completed hardware `gpu_ns` timestamps.
+4. Fail closed with `Err(Validation)` in `ToleranceBased` when `max_abs_err` is `NaN`, negative, or non-finite.
+5. Compute `is_odd_tile_tail` and `repro_window_lanes` consistently on truncated checkpoint mismatches inside `slice_first_divergence`.
+6. Harden `apps/dispatch/compute/device-replay-check.mjs` with exact allowlists (`backend.kind`, `device_class`, `elem_kind`, `fence_outcome`), `extra_* === 0` when `!capture_enabled`, strict lowercase even hex validation, host-path checks, and 6 resigned negative controls.
+7. Tighten `device_case.rs::is_device_replay` to check leading `"magic"` key, gate `can_certify_*` on non-`WithinUlps` precision, and clarify `ulp_distance_f32` doc comment.
+
+Round 2 verification results:
+- `g06_contracts_and_features`: **8 passed; 0 failed** (`0.07s`).
+- `t05_device_replay`: **6 passed; 0 failed** (`0.08s`, live Apple M5 Max Metal 4: `normal_rb=0`, `capture_rb=152`, `extra_rb=152`, `extra_staging=152`, `extra_syncs=2`, `restored_rb=Some(0)`, `restored_syncs=Some(0)`, `no_readback_restored=true`, `gpu_ns=[Some(9500), Some(9250)]`).
+- `device-replay-check.mjs`: PASS (`negativeControlsRejected: 6`).
+- `slime-gpu` `clippy --all-targets -- -D warnings`: **0 warnings / 0 errors** (`5.84s`).
+- `t04_portable_case`: **3 passed; 0 failed** (`4.91s`); `t05_device_case`: **1 passed; 0 failed** (`0.03s`); `slime-cli` `clippy --no-deps --bin slime --test t05_device_case -- -D warnings`: **0 warnings / 0 errors** (`1m 05s`).
+
 ## Open / Still Not True (Honest Status)
 
 - **External hardware item (`plan.json` / `OWNER-LIST.md`):** `hardware: a real GPU for the timing half`. While this machine executed the real Apple M5 Max integrated Metal 4 path (including hardware timestamps `7,249 ns` / `7,291 ns`), timing qualification on discrete NVIDIA (PTX/Vulkan), AMD (Vulkan/ROCm), Intel (Vulkan/D3D12), Windows D3D12, Linux Vulkan, and browser WebGPU hardware remains open and unrun.
