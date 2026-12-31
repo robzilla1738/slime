@@ -1373,28 +1373,26 @@ pub fn link_c_entries_for_cpu(
     let result = (|| {
         fs::write(&ll, ir).and_then(|_| fs::write(&c, source))
             .map_err(|e| CodegenError::new(format!("cannot stage C exports: {e}")))?;
-        let mut bc_cmd = Command::new("clang");
-        bc_cmd
-            .envs(sanitize_env_for_repro())
-            .args(repro_c_flags(&tmp, false));
-        if let Some(flag) = &cpu_flag {
-            bc_cmd.arg(flag);
-        }
-        if !is_windows_triple(triple) {
-            bc_cmd.arg("-fPIC");
-        }
-        run(bc_cmd.args(["-x", "ir", "-emit-llvm", "-c"]).arg(&ll).arg("-o").arg(&bc))?;
-        let mut c_cmd = Command::new("clang");
-        c_cmd
-            .current_dir(&tmp)
-            .envs(sanitize_env_for_repro())
-            .args(repro_c_flags(&tmp, false));
-        if let Some(flag) = &cpu_flag {
-            c_cmd.arg(flag);
-        }
-        if !is_windows_triple(triple) {
-            c_cmd.arg("-fPIC");
-        }
+        // Clang chooses the aggregate calling convention when it lowers the C
+        // wrapper. Changing only the final object's target is already too late.
+        let compiler = || {
+            let mut cmd = Command::new("clang");
+            cmd.envs(sanitize_env_for_repro())
+                .args(repro_c_flags(&tmp, false));
+            if is_cross_triple(triple) {
+                cmd.args(["-target", triple]);
+            }
+            if let Some(flag) = &cpu_flag {
+                cmd.arg(flag);
+            }
+            if !is_windows_triple(triple) {
+                cmd.arg("-fPIC");
+            }
+            cmd
+        };
+        run(compiler().args(["-x", "ir", "-emit-llvm", "-c"]).arg(&ll).arg("-o").arg(&bc))?;
+        let mut c_cmd = compiler();
+        c_cmd.current_dir(&tmp);
         let linked = run(c_cmd.args([
             "-std=c11", "-S", "-emit-llvm", "-O1", "-Xclang", "-disable-llvm-passes",
             "-Xclang", "-mlink-bitcode-file", "-Xclang", "module.bc", "exports.c", "-o", "-",
