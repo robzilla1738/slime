@@ -631,32 +631,7 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {
-  "L12": {
-   "agent": "l12-builder",
-   "branch": "v0.1.0/work/L12-freeze-the-language-users-actually-learn",
-   "since": "2026-12-31T00:20:41Z",
-   "until": "2026-12-31T13:33:17Z",
-   "writes": [
-    "crates/slime-cli/src/fix.rs",
-    "crates/slime-cli/tests/l12_edition_migration.rs",
-    "crates/slime-db/src/workspace.rs",
-    "crates/slime-diagnostics/src/diagnostic.rs",
-    "crates/slime-diagnostics/src/explain.rs",
-    "crates/slime-diagnostics/src/fix.rs",
-    "crates/slime-mir/src/passes/verify/mod.rs",
-    "crates/slime-mir/src/passes/verify/statement.rs",
-    "crates/slime-mir/src/passes/verify/terminator.rs",
-    "docs/spec",
-    "docs/v0.1.0/evidence/orders/L12",
-    "skills/slime/SKILL.md",
-    "tools/check_docs_codeblocks.sh",
-    "tools/ci.sh",
-    "tools/spec_facts.py",
-    "tools/tests/test_spec_facts.py"
-   ]
-  }
- },
+ "active": {},
  "held": {},
  "provisional": {
   "B05": {
@@ -1039,6 +1014,32 @@
     "crates/slime-vm/src/compute_graph.rs",
     "crates/slime-vm/src/compute_graph_plan.rs",
     "crates/slime-vm/src/lib.rs"
+   ]
+  },
+  "L12": {
+   "agent": "l12-builder",
+   "branch": "v0.1.0/work/L12-freeze-the-language-users-actually-learn",
+   "commit": "eab1a63e2cfeddaa252535bdc49ccec86d26fac9",
+   "evidence": "docs/v0.1.0/evidence/orders/L12/README.md",
+   "since": "2026-12-31T00:20:41Z",
+   "submitted": "2026-12-31T01:40:25Z",
+   "writes": [
+    "crates/slime-cli/src/fix.rs",
+    "crates/slime-cli/tests/l12_edition_migration.rs",
+    "crates/slime-db/src/workspace.rs",
+    "crates/slime-diagnostics/src/diagnostic.rs",
+    "crates/slime-diagnostics/src/explain.rs",
+    "crates/slime-diagnostics/src/fix.rs",
+    "crates/slime-mir/src/passes/verify/mod.rs",
+    "crates/slime-mir/src/passes/verify/statement.rs",
+    "crates/slime-mir/src/passes/verify/terminator.rs",
+    "docs/spec",
+    "docs/v0.1.0/evidence/orders/L12",
+    "skills/slime/SKILL.md",
+    "tools/check_docs_codeblocks.sh",
+    "tools/ci.sh",
+    "tools/spec_facts.py",
+    "tools/tests/test_spec_facts.py"
    ]
   },
   "X03": {
