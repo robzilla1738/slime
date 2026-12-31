@@ -189,7 +189,29 @@ fn run_native_i32_arg(mir: &slime_mir::Module, opt: OptLevel, arg: i32, iters: u
     let emitted = emit_module(mir, &opts).expect("emit native");
     let ir_len = emitted.llvm_ir.len();
     let harness = format!(
-        "#include <stdio.h>\n#include <stdint.h>\n#include <time.h>\nextern int run(int);\nint main(void) {{ int acc = 0; for (uint32_t i = 0; i < 200u; i++) {{ acc ^= run({arg} + (int)(i & 7u)); }} struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0); acc = 0; for (uint32_t i = 0; i < {iters}u; i++) {{ acc ^= run({arg} + (int)(i & 7u)); }} clock_gettime(CLOCK_MONOTONIC, &t1); double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) * 1e-6; printf(\"%d %.3f\", acc, ms); return 0; }}\n"
+        r#"
+#if defined(_WIN32) && defined(_MSC_VER)
+#include "slime_win32.h"
+#else
+#include <time.h>
+#endif
+#include <stdio.h>
+#include <stdint.h>
+
+extern int run(int);
+int main(void) {{
+    int acc = 0;
+    for (uint32_t i = 0; i < 200u; i++) {{ acc ^= run({arg} + (int)(i & 7u)); }}
+    struct timespec t0, t1;
+    if (clock_gettime(CLOCK_MONOTONIC, &t0) != 0) return 1;
+    acc = 0;
+    for (uint32_t i = 0; i < {iters}u; i++) {{ acc ^= run({arg} + (int)(i & 7u)); }}
+    if (clock_gettime(CLOCK_MONOTONIC, &t1) != 0) return 1;
+    double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) * 1e-6;
+    printf("%d %.3f", acc, ms);
+    return 0;
+}}
+"#
     );
     let dir = unique_tmp("native_arg");
     let bin = dir.join("t");
