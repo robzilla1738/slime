@@ -56,7 +56,7 @@ fn sweep_all_56_std_modules_gpu_compatibility() {
     let mut total_naga_errs = 0usize;
 
     for path in &files {
-        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let stem = path.file_stem().expect("file stem").to_string_lossy().into_owned();
         eprintln!("... scanning std/{stem}.slime");
         let src = std::fs::read_to_string(path).expect("read std file");
         let mut rep = ModuleReport {

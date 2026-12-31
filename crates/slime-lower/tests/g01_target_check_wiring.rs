@@ -291,8 +291,13 @@ fn mut_self_kernel_builds_all_backends_and_writes_back_mutation() {
     assert!(bundle.shaders.wgsl.contains("Oscillator_next_sample"));
     assert!(
         bundle.shaders.wgsl.contains("storage, read_write")
-            && bundle.shaders.wgsl.contains("Oscillator_next_sample_input_0["),
+            && bundle.shaders.wgsl.contains("Oscillator_next_sample_input_0"),
         "expected read_write storage binding and writeback in WGSL:\n{}",
+        bundle.shaders.wgsl
+    );
+    assert!(
+        bundle.shaders.wgsl.contains("&_mut_arg_0_"),
+        "expected mutable pointer argument passed to element fn in WGSL:\n{}",
         bundle.shaders.wgsl
     );
     assert!(bundle.shaders.msl.contains("kernel void"));
