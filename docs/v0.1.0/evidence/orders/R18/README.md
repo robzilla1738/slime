@@ -317,3 +317,73 @@ cargo test --release --locked --offline -p slime-hir --test r18_import_bodies --
 The hosted end-to-end comparison remains open. The local trial excludes
 process launch and other compiler stages. The original workloads, release
 profile and limits still apply.
+
+## Hosted end-to-end results after named import pruning
+
+The [Candidate 9 run](https://github.com/robzilla1738/slime/actions/runs/52990782268/job/164072585681)
+tested `1e5fb730cfd88acf96289f1d13180010ce933bad` against
+`8a355dd6a4b15ddf00e624c189879a71a59dd175`. The workflow alternates
+the first compiler in ten pairs with networking disabled during the
+measurements. Compare times within one host. The size and cache columns
+use the largest observed byte count, while timings use medians.
+
+### Candidate 9 failed on Hello build time
+
+Shop checked in 20.68 ms against the frozen 21.01 ms reference and the
+paired 43.08 ms reference. All frozen release comparisons passed. Hello
+built in 110.165 ms against the paired 107.26 ms (+2.7%, above 2%).
+Pair index 5 also took 275.62 ms against the 138.39 ms reference, breaking
+the separate per-run 15% guard. All ten ownership checks passed, with a
+median ratio of 4.397 and maximum of 4.493 for 4× the input.
+
+| Workload | Paired check (ms) | Candidate check (ms) | Paired build (ms) | Candidate build (ms) | Cache (B) | Binary (B) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hello | 1.625 | 1.63 | 107.26 | 110.165 | 0 | 4,600 |
+| Dispatch | 21.565 | 14.215 | 1,512.95 | 1,005.405 | 35,789 | 122,696 |
+| Shop | 43.08 | 20.68 | 1,659.365 | 1,109.445 | 56,927 | 153,240 |
+| Order service | 43.15 | 42.115 | 4,352.005 | 3,905.84 | 139,452 | 350,672 |
+
+The compiler was 38,936,416 B against the frozen 40,722,312 B reference.
+The [single-unit repair](https://github.com/robzilla1738/slime/pull/395)
+defers compiler hashing and toolchain resolution until a native build
+actually partitions the IR. The new test failed at `acfcea62` and passed
+at `c12f71d1`. An independent test at `7d8d1bc0` checked a split build,
+warm hits, an edit followed by a single-unit build, selective reuse and a
+second warm repeat. The combined cache and package checks passed at
+`0650ce9a`.
+
+```sh
+cargo test --locked --offline --no-fail-fast -p slime-cli \
+  --test b02_reuse_soundness --test c7_review_units_lazy \
+  --test b04_test_cache --test b04_compile_identity \
+  --test c7_review_package_planning -- --test-threads=1
+```
+
+
+### Candidate 10 passed paired checks and missed two frozen targets
+
+The [Candidate 10 run](https://github.com/robzilla1738/slime/actions/runs/52995161633/job/164087371755)
+tested `64e8f34b7e6faf6ec5c0c06581b2a7fdfec4dad1` against the same
+reference on an AMD EPYC 7763. Candidate 9 ran on an EPYC 9V74. All ten
+pair comparisons passed, as did the paired aggregate and ten ownership
+checks (median ratio 4.391381, maximum 4.471416). The compiler was
+38,970,864 B.
+
+| Workload | Paired check (ms) | Candidate check (ms) | Paired build (ms) | Candidate build (ms) | Cache (B) | Binary (B) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hello | 1.975 | 1.985 | 122.05 | 110.98 | 0 | 4,600 |
+| Dispatch | 27.3 | 18.29 | 2,000.54 | 1,348.17 | 35,789 | 122,696 |
+| Shop | 52.815 | 26.125 | 2,190.56 | 1,493.605 | 56,927 | 153,240 |
+| Order service | 53.715 | 52.71 | 5,846.25 | 5,215.175 | 139,452 | 350,672 |
+
+The frozen Dispatch check was 15.34 ms (+19.2%) and Shop was 21.01 ms
+(+24.3%). Both exceed the 2% allowance, so the workflow failed and R18
+remains open. Both comparisons must pass on the same candidate.
+
+The first two commands inspect the logs. The last starts a new measurement on the candidate branch.
+
+```sh
+gh run view 52990782268 --job 164072585681 --log
+gh run view 52995161633 --job 164087371755 --log
+gh workflow run r18-performance.yml --ref v0.1.0/candidate/10-check
+```
