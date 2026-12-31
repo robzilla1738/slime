@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -124,10 +125,21 @@ def validate_receipt(
         if allowed_hardware_ids is not None and pid not in allowed_hardware_ids:
             raise ValueError(f"{pid}: passed_on_hardware claimed for non-host platform (allowed={sorted(allowed_hardware_ids)})")
     if status == "passed_in_emulator":
-        if not receipt.get("emulator"):
+        emu = receipt.get("emulator")
+        if not isinstance(emu, str) or not emu.strip():
             raise ValueError(f"{pid}: passed_in_emulator requires non-empty emulator field")
         if not receipt["evidence_commands"]:
             raise ValueError(f"{pid}: passed_in_emulator requires non-empty evidence_commands")
+
+
+def _read_regular_json(path: Path, label: str) -> dict[str, Any]:
+    try:
+        st = path.lstat()
+    except OSError as exc:
+        raise ValueError(f"missing {label}: {path}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{label} must be a regular non-symlink file: {path}")
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
 
 
 def verify_receipt_bundle(
@@ -137,32 +149,48 @@ def verify_receipt_bundle(
     allowed_hardware_ids: frozenset[str],
 ) -> dict[str, int]:
     receipts_dir = bundle_dir / "receipts"
-    if not receipts_dir.is_dir():
-        raise ValueError(f"missing receipts directory: {receipts_dir}")
-    actual_files = sorted(p.name for p in receipts_dir.iterdir() if p.is_file() and p.suffix == ".json")
+    try:
+        dir_st = receipts_dir.lstat()
+    except OSError as exc:
+        raise ValueError(f"missing receipts directory: {receipts_dir}") from exc
+    if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+        raise ValueError(f"receipts directory must be a non-symlink directory: {receipts_dir}")
+
+    entries = sorted(receipts_dir.iterdir(), key=lambda p: p.name)
+    for entry in entries:
+        st = entry.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"receipt entry must be a regular non-symlink file: {entry.name}")
+    actual_files = [p.name for p in entries]
     expected_files = sorted(f"{tid}.json" for tid in expected_target_ids)
     if actual_files != expected_files:
         missing = sorted(set(expected_files) - set(actual_files))
         extra = sorted(set(actual_files) - set(expected_files))
         raise ValueError(f"receipt file bijection failed: missing={missing} extra={extra}")
 
-    summary_path = bundle_dir / "summary.json"
-    summary = json.loads(summary_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+    summary = _read_regular_json(bundle_dir / "summary.json", "summary.json")
     summary_leaks = scan_for_leaks(summary)
     if summary_leaks:
         raise ValueError(f"summary.json leaks personal paths: {summary_leaks}")
-    inv_path = bundle_dir / "inventory.json"
-    inv = json.loads(inv_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+    inv = _read_regular_json(bundle_dir / "inventory.json", "inventory.json")
     inv_leaks = scan_for_leaks(inv)
     if inv_leaks:
         raise ValueError(f"inventory.json leaks personal paths: {inv_leaks}")
 
+    inv_sha = canonical_sha256(inv)
+    if summary.get("inventory_sha256") != inv_sha:
+        raise ValueError(f"summary.json inventory_sha256 mismatch (got {summary.get('inventory_sha256')}, want {inv_sha})")
+    summary_receipts = summary.get("receipt_sha256")
+    if not isinstance(summary_receipts, dict) or sorted(summary_receipts.keys()) != sorted(expected_target_ids):
+        raise ValueError("summary.json receipt_sha256 keys do not match expected target IDs")
+
     counts: dict[str, int] = {}
     for tid in expected_target_ids:
-        rpath = receipts_dir / f"{tid}.json"
-        rec = json.loads(rpath.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+        rec = _read_regular_json(receipts_dir / f"{tid}.json", f"receipt {tid}.json")
         validate_receipt(rec, expected_platform_id=tid, allowed_hardware_ids=allowed_hardware_ids)
-        if summary.get("receipt_sha256", {}).get(tid) != rec["receipt_sha256"]:
+        if rec["inventory_sha256"] != inv_sha:
+            raise ValueError(f"{tid}: receipt inventory_sha256 mismatch (got {rec['inventory_sha256']}, want {inv_sha})")
+        if summary_receipts[tid] != rec["receipt_sha256"]:
             raise ValueError(f"summary.json SHA mismatch for {tid}")
         counts[rec["status"]] = counts.get(rec["status"], 0) + 1
     return counts

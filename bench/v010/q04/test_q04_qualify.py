@@ -93,22 +93,23 @@ class Q04QualificationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rec_mod.validate_receipt(leaked)
 
-        # 5. passed_in_emulator without emulator field must fail closed.
-        no_emu = rec_mod.make_receipt(
-            target=_sample_target("linux-arm64-gnu"),
-            status="passed_in_emulator",
-            selected_path="container",
-            fallback_semantics="none",
-            feature_constraints=[],
-            git_commit="abc",
-            slime_sha256="0" * 64,
-            inventory_sha256="1" * 64,
-            evidence_commands=["docker run ..."],
-            observed_summary="ok",
-            emulator=None,
-        )
-        with self.assertRaises(ValueError):
-            rec_mod.validate_receipt(no_emu)
+        # 5. passed_in_emulator without emulator field or whitespace-only must fail closed.
+        for bad_emu in (None, "", "   "):
+            no_emu = rec_mod.make_receipt(
+                target=_sample_target("linux-arm64-gnu"),
+                status="passed_in_emulator",
+                selected_path="container",
+                fallback_semantics="none",
+                feature_constraints=[],
+                git_commit="abc",
+                slime_sha256="0" * 64,
+                inventory_sha256="1" * 64,
+                evidence_commands=["docker run ..."],
+                observed_summary="ok",
+                emulator=bad_emu,
+            )
+            with self.assertRaises(ValueError):
+                rec_mod.validate_receipt(no_emu)
 
     def test_bundle_rejects_missing_receipt_and_duplicate_keys(self) -> None:
         desc = td.load_descriptors_from_rust(REPO / "crates/slime-llvm/src/targets/mod.rs")
@@ -122,23 +123,62 @@ class Q04QualificationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rec_mod.verify_receipt_bundle(bdir, expected_target_ids=tids, allowed_hardware_ids=frozenset({"macos-arm64"}))
 
-            # Duplicate JSON key detection
+            # Duplicate JSON key, inventory tamper, symlink, and stray-file detection
+            inv_obj = {"os": {"system": "Darwin"}}
+            inv_sha = inv_mod.canonical_sha256(inv_obj)
+            (bdir / "inventory.json").write_text(json.dumps(inv_obj), encoding="utf-8")
             for t in desc["targets"]:
                 r = rec_mod.make_receipt(
                     target=t, status="not_run_on_host", selected_path="none", fallback_semantics="none",
                     feature_constraints=[], git_commit="a", slime_sha256="0" * 64,
-                    inventory_sha256="1" * 64, evidence_commands=[], observed_summary="not run",
+                    inventory_sha256=inv_sha, evidence_commands=[], observed_summary="not run",
                 )
                 (bdir / "receipts" / f"{t['id']}.json").write_text(json.dumps(r), encoding="utf-8")
-            summary = {"receipt_sha256": {t["id"]: json.loads((bdir / "receipts" / f"{t['id']}.json").read_text())["receipt_sha256"] for t in desc["targets"]}}
+            summary = {
+                "inventory_sha256": inv_sha,
+                "receipt_sha256": {t["id"]: json.loads((bdir / "receipts" / f"{t['id']}.json").read_text())["receipt_sha256"] for t in desc["targets"]},
+            }
             (bdir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
             counts = rec_mod.verify_receipt_bundle(bdir, expected_target_ids=tids, allowed_hardware_ids=frozenset({"macos-arm64"}))
             self.assertEqual(counts, {"not_run_on_host": 29})
 
-            # Inject duplicate key into one receipt file
+            # Tampered inventory.json must fail closed.
+            (bdir / "inventory.json").write_text(json.dumps({"os": {"system": "TamperedOS"}}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                rec_mod.verify_receipt_bundle(bdir, expected_target_ids=tids, allowed_hardware_ids=frozenset({"macos-arm64"}))
+            (bdir / "inventory.json").write_text(json.dumps(inv_obj), encoding="utf-8")
+
+            # Unexpected stray non-.json file in receipts/ must fail closed.
+            stray = bdir / "receipts" / "stray.txt"
+            stray.write_text("junk", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                rec_mod.verify_receipt_bundle(bdir, expected_target_ids=tids, allowed_hardware_ids=frozenset({"macos-arm64"}))
+            stray.unlink()
+
+            # Symlinked receipt pointing outside receipts/ must fail closed.
             bad_path = bdir / "receipts" / f"{tids[0]}.json"
-            raw = bad_path.read_text(encoding="utf-8")
-            bad_path.write_text(raw[:-1] + ', "status": "not_run_on_host"}', encoding="utf-8")
+            orig_raw = bad_path.read_text(encoding="utf-8")
+            outside = bdir / "outside.json"
+            outside.write_text(orig_raw, encoding="utf-8")
+            bad_path.unlink()
+            bad_path.symlink_to(outside)
+            with self.assertRaises(ValueError):
+                rec_mod.verify_receipt_bundle(bdir, expected_target_ids=tids, allowed_hardware_ids=frozenset({"macos-arm64"}))
+            bad_path.unlink()
+            bad_path.write_text(orig_raw, encoding="utf-8")
+
+            # Symlinked summary.json must fail closed.
+            s_out = bdir / "summary_out.json"
+            s_out.write_text(json.dumps(summary), encoding="utf-8")
+            (bdir / "summary.json").unlink()
+            (bdir / "summary.json").symlink_to(s_out)
+            with self.assertRaises(ValueError):
+                rec_mod.verify_receipt_bundle(bdir, expected_target_ids=tids, allowed_hardware_ids=frozenset({"macos-arm64"}))
+            (bdir / "summary.json").unlink()
+            (bdir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+            # Inject duplicate key into one receipt file.
+            bad_path.write_text(orig_raw[:-1] + ', "status": "not_run_on_host"}', encoding="utf-8")
             with self.assertRaises(ValueError):
                 rec_mod.verify_receipt_bundle(bdir, expected_target_ids=tids, allowed_hardware_ids=frozenset({"macos-arm64"}))
 
