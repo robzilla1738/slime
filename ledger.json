@@ -670,6 +670,12 @@
    "since": "2026-12-31T19:57:19Z",
    "until": "2027-01-01T07:57:19Z"
   },
+  "K02": {
+   "agent": "helium-k02",
+   "branch": "v0.1.0/work/K02-prove-time-and-memory-limits",
+   "since": "2026-12-31T19:58:17Z",
+   "until": "2027-01-01T07:58:17Z"
+  },
   "Q07": {
    "agent": "helium-q07",
    "branch": "v0.1.0/work/Q07-reconcile-every-inherited-promise",
