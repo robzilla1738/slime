@@ -26,7 +26,7 @@ pub use facts::layout::{storage_layout, llvm_type_size_align, uses_byval};
 pub use simd::compute;
 pub(crate) use calls::function::emit_function;
 pub(crate) use calls::intrinsics::{emit_intrinsic_function, IntrinsicWorkers};
-pub(crate) use calls::{abi, cap_symbols, native_memory, task_failure};
+pub(crate) use calls::{abi, cap_symbols, native_memory, task_failure, wasm_coro};
 pub(crate) use facts::layout::{
     enum_max_payload_bytes, field_narrow_shape, fmt_f32, fmt_f64, is_large_copy_type, is_zst,
     llvm_const, llvm_type, math_symbol, native_slice_ref, shaped_storage_layout,
@@ -54,7 +54,7 @@ pub(crate) use runtime::tables::{
     emit_drop_helpers, emit_helper_trap, emit_table_helpers_for_type, emit_table_runtime_common,
     table_storage_cols, SoaLayouts, TableCol,
 };
-pub(crate) use runtime::{buffer, columns, conc, print, table_retain};
+pub(crate) use runtime::{buffer, columns, conc, print, table_retain, wasm_sched};
 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,6 +385,7 @@ pub(crate) struct FnEmitter<'a> {
     record_files: Option<&'a slime_diagnostics::SourceMap>,
     pub(crate) pgo_gen: Option<&'a profile::instrument::PgoGenPlan>,
     pub(crate) pgo_use: Option<&'a profile::apply::PgoApply>,
+    pub(crate) in_coro: bool,
 }
 
 struct OutlineCtx {

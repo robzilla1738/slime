@@ -158,29 +158,17 @@ fn backend_check_rejects_chan_wait_on_wasm_and_allows_other_backends() {
     m.entry_points.push(slime_mir::FuncId(1));
     verify_module(&m).expect("verify module");
 
-    for ok_backend in [BackendKind::Vm, BackendKind::Cranelift, BackendKind::LlvmNative] {
-        check_backend_support(&m, ok_backend, BuildProfile::Dev)
+    for ok_backend in [
+        BackendKind::Vm,
+        BackendKind::Cranelift,
+        BackendKind::LlvmNative,
+        BackendKind::LlvmWasm32,
+    ] {
+        check_backend_support(&m, ok_backend, BuildProfile::Release)
             .unwrap_or_else(|e| panic!("{ok_backend:?} unexpectedly rejected ChanRecvWait: {e:?}"));
     }
-    let errs = check_backend_support(&m, BackendKind::LlvmWasm32, BuildProfile::Release)
-        .expect_err("wasm32 must reject ChanRecvWait at check time");
-    assert!(
-        errs.iter().any(|d| d.code == "E0426"),
-        "expected E0426, got {errs:?}"
-    );
-    // Uncalled ChanRecvWait in release build shakes cleanly.
-    let mut dead_wait = m.clone();
-    dead_wait.functions[1].blocks[0].terminator = Terminator::Return {
-        value: Operand::Const(ConstValue::I32(0)),
-        span,
-    };
-    check_backend_support(&dead_wait, BackendKind::LlvmWasm32, BuildProfile::Release)
-        .expect("unreachable ChanRecvWait must be shaken in release");
-    // Unshaken Dev check flags it immediately via check_module_backend_ops.
-    assert!(check_module_backend_ops(&dead_wait, BackendKind::LlvmWasm32)
-        .expect_err("unshaken check must report E0426")
-        .iter()
-        .any(|d| d.code == "E0426"));
+    check_module_backend_ops(&m, BackendKind::LlvmWasm32)
+        .expect("wasm32 supports ChanRecvWait via cooperative heap-frame scheduler");
 }
 
 #[test]

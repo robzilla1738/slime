@@ -430,10 +430,10 @@ fn contract_examples_positive_negative_and_wasm_diagnostics() {
         "expected W0401 warning on unchecked sends, got:\n{warn_err}"
     );
 
-    // Wasm rejects parked recv_wait/send_wait with explicit E0426 diagnostic.
+    // Wasm lowers parked recv_wait/send_wait onto cooperative heap-frame coroutines.
     let dir = std::env::temp_dir().join(format!("slime-v007-wasm-{}", std::process::id()));
     let _ = fs::create_dir_all(&dir);
-    let wasm_fail = Command::new(env!("CARGO_BIN_EXE_slime"))
+    let wasm_ok = Command::new(env!("CARGO_BIN_EXE_slime"))
         .current_dir(repo_root())
         .args([
             "build",
@@ -445,11 +445,30 @@ fn contract_examples_positive_negative_and_wasm_diagnostics() {
         ])
         .arg(&dir)
         .output()
-        .expect("build wasm negative");
+        .expect("build wasm recv_wait");
+    assert!(
+        wasm_ok.status.success(),
+        "wasm failed to compile recv_wait:\n{}\n{}",
+        String::from_utf8_lossy(&wasm_ok.stdout),
+        String::from_utf8_lossy(&wasm_ok.stderr)
+    );
+    let wasm_path = fs::read_dir(&dir)
+        .expect("read wasm out dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("wasm"))
+        .expect("built .wasm artifact");
+    let js = format!(
+        "const fs=require('fs');WebAssembly.instantiate(fs.readFileSync({:?}),{{}}).then(({{instance}})=>{{const v=instance.exports.wait_once();if(v!==0){{console.error('got',v);process.exit(1);}}}}).catch(e=>{{console.error(e);process.exit(2);}});",
+        wasm_path.display().to_string()
+    );
+    let node = Command::new("node").args(["-e", &js]).output().expect("run wasm wait_once");
     let _ = fs::remove_dir_all(&dir);
-    assert!(!wasm_fail.status.success(), "wasm unexpectedly accepted recv_wait");
-    let werr = String::from_utf8_lossy(&wasm_fail.stderr);
-    assert!(werr.contains("E0426"), "expected E0426 for wasm recv_wait, got:\n{werr}");
+    assert!(
+        node.status.success(),
+        "wasm wait_once failed in Node:\n{}\n{}",
+        String::from_utf8_lossy(&node.stdout),
+        String::from_utf8_lossy(&node.stderr)
+    );
 }
 
 #[test]
