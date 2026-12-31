@@ -128,6 +128,10 @@ done:
 "#,
         );
     }
+    let msvc = options.native_triple.contains("windows-msvc");
+    if msvc {
+        out.push_str("declare i32 @atexit(ptr) nounwind\n");
+    }
     out.push_str(
         r#"
 declare ptr @slime_task_pool_create_default()
@@ -208,7 +212,28 @@ init:
   %won = extractvalue { ptr, i1 } %res, 1
   br i1 %won, label %won_blk, label %lost_blk
 won_blk:
-  ret ptr %np
+"#,
+    );
+    if msvc {
+        // MSVC runs .CRT$XTX after closing the C streams. Register just the
+        // published pool for earlier cleanup, while callbacks can still use
+        // stdio. The atomic exchange makes the module finalizer idempotent.
+        out.push_str(
+            r#"  %created = icmp ne ptr %np, null
+  br i1 %created, label %register, label %ready
+register:
+  %rc = call i32 @atexit(ptr @__slime_destroy_default_pool)
+  %registered = icmp eq i32 %rc, 0
+  br i1 %registered, label %ready, label %failed
+failed:
+  call void @__slime_trap(i32 5)
+  unreachable
+ready:
+"#,
+        );
+    }
+    out.push_str(
+        r#"  ret ptr %np
 lost_blk:
   %old = extractvalue { ptr, i1 } %res, 0
   call void @slime_task_pool_destroy(ptr %np)
