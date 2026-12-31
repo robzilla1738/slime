@@ -72,4 +72,4 @@ pub use incremental::{
     reparse_module, reparse_module_range, reparse_module_recovering, ReparseEdit,
 };
 pub use lexer::{lex, lex_with_edition, LexResult};
-pub use parser::{parse, parse_with_edition, ParseResult};
+pub use parser::{parse, parse_ast_with_edition, parse_with_edition, AstResult, ParseResult};
