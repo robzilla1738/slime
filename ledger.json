@@ -692,7 +692,16 @@
    "agent": "helium-y03",
    "branch": "v0.1.0/work/Y07-make-games-and-tools-extensible",
    "since": "2026-12-31T20:07:50Z",
-   "until": "2027-01-01T08:07:50Z"
+   "until": "2027-01-01T08:08:34Z",
+   "writes": [
+    "apps/apex_vela",
+    "apps/game_starters",
+    "apps/slime_editor",
+    "apps/slime_studio",
+    "bench/game_sdk",
+    "packages/game_sdk",
+    "packages/geom_3d"
+   ]
   },
   "Y09": {
    "agent": "helium-y09",
