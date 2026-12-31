@@ -270,6 +270,7 @@ pub fn verify_pure_closure(
                 | MirIntrinsic::TaskScopeSetLimit
                 | MirIntrinsic::TaskScopeSetDeadline
                 | MirIntrinsic::TaskScopeCancel
+                | MirIntrinsic::ChanSelectWait
                 | MirIntrinsic::TaskSpawn { .. }
                 | MirIntrinsic::TaskScopeJoin
                 | MirIntrinsic::ParForReduce { .. } => Some("concurrency/task operation"),

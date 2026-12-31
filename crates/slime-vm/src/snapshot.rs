@@ -874,6 +874,7 @@ pub enum VmWaitPayloadSnapshot {
     NetWait(VmNetWaitArgsSnapshot),
     Slot(VmSlotArgsSnapshot),
     Join,
+    Select(Vec<u64>),
 }
 
 #[derive(Clone, Debug)]
@@ -904,6 +905,7 @@ pub enum VmWaitOutcomeSnapshot {
     SocketDone(Result<Value, TrapCode>),
     NetWaitDone(u32),
     TimerFired,
+    ChanSelectReady(i32),
 }
 
 #[derive(Clone, Debug)]
@@ -1094,6 +1096,7 @@ fn snap_wait_state(w: &crate::conc::parked::WaitState) -> VmWaitStateSnapshot {
             context: s.context,
         }),
         WaitPayload::Join => VmWaitPayloadSnapshot::Join,
+        WaitPayload::Select(chans) => VmWaitPayloadSnapshot::Select(chans.clone()),
     };
     VmWaitStateSnapshot {
         kind: w.kind,
@@ -1145,6 +1148,7 @@ fn restore_wait_state(w: VmWaitStateSnapshot) -> crate::conc::parked::WaitState 
             context: s.context,
         })),
         VmWaitPayloadSnapshot::Join => WaitPayload::Join,
+        VmWaitPayloadSnapshot::Select(chans) => WaitPayload::Select(chans),
     };
     WaitState {
         kind: w.kind,
@@ -1175,6 +1179,7 @@ fn snap_wait_outcome(o: &crate::conc::parked::WaitOutcome) -> VmWaitOutcomeSnaps
         WaitOutcome::SocketDone(res) => VmWaitOutcomeSnapshot::SocketDone(res.clone()),
         WaitOutcome::NetWaitDone(c) => VmWaitOutcomeSnapshot::NetWaitDone(*c),
         WaitOutcome::TimerFired => VmWaitOutcomeSnapshot::TimerFired,
+        WaitOutcome::ChanSelectReady(idx) => VmWaitOutcomeSnapshot::ChanSelectReady(*idx),
     }
 }
 
@@ -1195,6 +1200,7 @@ fn restore_wait_outcome(o: VmWaitOutcomeSnapshot) -> crate::conc::parked::WaitOu
         VmWaitOutcomeSnapshot::SocketDone(res) => WaitOutcome::SocketDone(res),
         VmWaitOutcomeSnapshot::NetWaitDone(c) => WaitOutcome::NetWaitDone(c),
         VmWaitOutcomeSnapshot::TimerFired => WaitOutcome::TimerFired,
+        VmWaitOutcomeSnapshot::ChanSelectReady(idx) => WaitOutcome::ChanSelectReady(idx),
     }
 }
 

@@ -781,6 +781,7 @@ pub(crate) extern "C" fn rt_chan_send_wait(
         SendWaitState::TimedOut(v) => (-2i32, Some(v)),
         SendWaitState::Cancelled(v) => (-3i32, Some(v)),
         SendWaitState::Pending => {
+            notify.notify();
             let mut last_seen = seen0;
             loop {
                 if is_cancelled() {
@@ -834,6 +835,157 @@ pub(crate) extern "C" fn rt_chan_send_wait(
             return rc;
         }
     }
+    if write_raw_u32(out, code as u32) { 0 } else { TrapCode::Panic as u32 }
+}
+
+pub(crate) extern "C" fn rt_chan_select_wait(
+    ctx: *mut JitContext,
+    chans_ptr: *const u8,
+    count: u64,
+    deadline_ns: u64,
+    out: *mut u8,
+) -> u32 {
+    static NEXT_START: AtomicU64 = AtomicU64::new(0);
+    let n = count as usize;
+    let Some(handles) = with_bytes(chans_ptr, n.saturating_mul(8), |b| {
+        b.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&arr| u64::from_ne_bytes(arr))
+            .collect::<Vec<_>>()
+    }) else {
+        return TrapCode::Panic as u32;
+    };
+    let (entries, fiber, tid, scope_failure, wait_slot, pool_wake, timer_hooks) =
+        match with_host_mut(ctx, |host| {
+            let map = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner());
+            let mut entries = Vec::with_capacity(n);
+            for &h in &handles {
+                if h == 0 {
+                    entries.push(None);
+                } else {
+                    match map.get(&h) {
+                        Some(entry) => entries.push(Some(entry.clone())),
+                        None => return Err(TrapCode::StaleHandle as u32),
+                    }
+                }
+            }
+            drop(map);
+            let fiber = host.parking_fiber().cloned();
+            let tid = host.task_id();
+            let wait_slot = host.wait_slot_for(tid);
+            let pool = host.sync.pool();
+            Ok((
+                entries,
+                fiber,
+                tid,
+                host.scope_failure.clone(),
+                wait_slot,
+                pool.wake_callback(),
+                pool.timer_hooks(),
+            ))
+        }) {
+            Some(Ok(v)) => v,
+            Some(Err(code)) => return code,
+            None => return TrapCode::Panic as u32,
+        };
+    let is_cancelled = || {
+        scope_failure.as_ref().is_some_and(|s| s.load(Ordering::Acquire) != 0)
+            || fiber.as_ref().is_some_and(|f| f.is_cancelled())
+    };
+    let start = if n == 0 {
+        0
+    } else {
+        (NEXT_START.fetch_add(1, Ordering::Relaxed) as usize) % n
+    };
+    let token = NEXT_START.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let sel_notify = if fiber.is_none() {
+        Some(slime_tasks::SelectNotify::new())
+    } else {
+        None
+    };
+    struct SelectDetachGuard<'a> {
+        entries: &'a [Option<ChanEntry>],
+        token: u64,
+        has_sel: bool,
+        timer: Option<(u64, slime_tasks::sync::TimerCancelFn)>,
+    }
+    impl Drop for SelectDetachGuard<'_> {
+        fn drop(&mut self) {
+            if let Some((tid, cancel)) = self.timer.take() {
+                cancel(tid);
+            }
+            if self.has_sel {
+                for (ch, _) in self.entries.iter().flatten() {
+                    ch.detach_select_waiter(self.token);
+                }
+            }
+        }
+    }
+    let mut _net_guards = Vec::new();
+    let timer = if let Some(ref _f) = fiber {
+        for (_, notify) in entries.iter().flatten() {
+            notify.watch_net(tid);
+            _net_guards.push(NetWatchGuard { notify: Arc::clone(notify), task: tid });
+        }
+        if deadline_ns != u64::MAX {
+            let wake = Arc::clone(&pool_wake);
+            let timer_id = (timer_hooks.register)(
+                deadline_ns,
+                Arc::new(move |_| wake(tid)),
+            );
+            Some((timer_id, Arc::clone(&timer_hooks.cancel)))
+        } else {
+            None
+        }
+    } else if let Some(ref sn) = sel_notify {
+        for (ch, _) in entries.iter().flatten() {
+            ch.attach_select_waiter(token, Arc::clone(sn));
+        }
+        None
+    } else {
+        None
+    };
+    let _guard = SelectDetachGuard {
+        entries: &entries,
+        token,
+        has_sel: sel_notify.is_some(),
+        timer,
+    };
+    let label = format!("select({n} chans)");
+    let code = loop {
+        let seen = sel_notify.as_ref().map_or(0, |s| s.version());
+        let mut open = 0usize;
+        let mut ready = None;
+        for off in 0..n {
+            let idx = (start + off) % n;
+            let Some((ref ch, _)) = entries[idx] else { continue };
+            let st = ch.stats();
+            if st.len > 0 || st.send_waiters > 0 || st.closed {
+                ready = Some(idx as i32);
+                break;
+            }
+            open += 1;
+        }
+        if let Some(idx) = ready {
+            break idx;
+        }
+        if open == 0 {
+            break -1i32;
+        }
+        if is_cancelled() {
+            break -3i32;
+        }
+        let dl = (deadline_ns != u64::MAX).then_some(deadline_ns);
+        if dl.is_some_and(|d| monotonic_now_ns() >= d) {
+            break -2i32;
+        }
+        if let Some(ref f) = fiber {
+            yield_slot_wait(f, wait_slot.as_deref(), &label, dl.is_some(), false);
+        } else if let Some(ref sn) = sel_notify {
+            let _ = sn.wait_since(seen, dl);
+        }
+    };
     if write_raw_u32(out, code as u32) { 0 } else { TrapCode::Panic as u32 }
 }
 

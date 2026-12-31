@@ -61,6 +61,7 @@ impl Checker<'_> {
                 BuiltinSym::FnSqlCheck => return self.check_sql_check_call(type_args, args, call_span),
                 BuiltinSym::FnTasks => return self.check_tasks_call(args),
                 BuiltinSym::FnRace => return self.check_race_call(args, expected, call_span),
+                BuiltinSym::FnSelect => return self.check_select_call(args, expected, call_span),
                 BuiltinSym::FnSpawn => {
                     let allowed = self.in_tasks_scope || self.tasks_allowed_spawns.contains(&call_id);
                     if !allowed {

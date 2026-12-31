@@ -26,6 +26,7 @@ pub(crate) fn module_uses_tasks(m: &Module) -> bool {
                     | MirIntrinsic::ChanTryRecv { .. }
                     | MirIntrinsic::ChanRecvState { .. }
                     | MirIntrinsic::ChanRecvWait { .. }
+                    | MirIntrinsic::ChanSelectWait
                     | MirIntrinsic::ChanSendWait { .. }
                     | MirIntrinsic::NetWait { .. }
                     | MirIntrinsic::ChanClose
@@ -77,13 +78,43 @@ pub(crate) fn emit_task_decls(out: &mut String, m: &Module, target: Target) {
     if !module_uses_tasks(m) || target != Target::Native {
         return;
     }
-    if m.functions.iter().any(|f| matches!(f.intrinsic, Some(MirIntrinsic::NetWait { .. }))) {
+    let uses_net_wait = m.functions.iter().any(|f| matches!(f.intrinsic, Some(MirIntrinsic::NetWait { .. })));
+    let uses_select = m.functions.iter().any(|f| matches!(f.intrinsic, Some(MirIntrinsic::ChanSelectWait)));
+    if uses_net_wait || uses_select {
         out.push_str(
             r#"
 declare i32 @slime_chan_wake_fd(ptr)
 declare void @slime_chan_wake_arm(ptr)
 declare void @slime_chan_wake_disarm(ptr)
-declare i32 @slime_cap_net_wait(i64, ptr, i64, ptr, ptr, ptr, ptr, ptr, i64, ptr, ptr, ptr, i64, ptr, ptr) nounwind
+"#,
+        );
+    }
+    if uses_net_wait {
+        out.push_str("declare i32 @slime_cap_net_wait(i64, ptr, i64, ptr, ptr, ptr, ptr, ptr, i64, ptr, ptr, ptr, i64, ptr, ptr) nounwind\n");
+    }
+    if uses_select || module_uses_task_deadlines(m) {
+        out.push_str("declare i64 @slime_monotonic_now_ns()\n");
+    }
+    if uses_select {
+        out.push_str(
+            r#"
+declare i32 @slime_task_wait_fds(ptr, ptr, ptr, i64, i64)
+declare i32 @poll(ptr, i64, i32)
+define internal void @__slime_select_disarm(ptr %armed, i64 %k) nounwind {
+entry:
+  %empty = icmp eq i64 %k, 0
+  br i1 %empty, label %done, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %loop ]
+  %p = getelementptr ptr, ptr %armed, i64 %i
+  %ch = load ptr, ptr %p, align 8
+  call void @slime_chan_wake_disarm(ptr %ch)
+  %ni = add i64 %i, 1
+  %more = icmp ult i64 %ni, %k
+  br i1 %more, label %loop, label %done
+done:
+  ret void
+}
 "#,
         );
     }
@@ -166,8 +197,7 @@ pub(crate) fn emit_conc_helpers(out: &mut String, m: &Module, options: &CodegenO
     let is_wasm = target == Target::Wasm32;
     if !is_wasm && module_uses_task_deadlines(m) {
         out.push_str(
-            r#"declare i64 @slime_monotonic_now_ns()
-define internal i32 @__slime_scope_dl_watch(ptr %frame, ptr %ctx_p) nounwind #0 {
+            r#"define internal i32 @__slime_scope_dl_watch(ptr %frame, ptr %ctx_p) nounwind #0 {
   %wrap = load ptr, ptr %ctx_p, align 8
   %dl_p = getelementptr i8, ptr %ctx_p, i64 8
   %dl = load i64, ptr %dl_p, align 8
@@ -726,6 +756,219 @@ pub(crate) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  %ch = inttoptr i64 %p0 to ptr");
                 let _ = writeln!(out, "  %rc = call i32 @slime_chan_recv_wait_blocking(ptr %ch, i64 %p1, ptr %p2)");
                 let _ = writeln!(out, "  ret i32 %rc");
+            }
+        }
+        MirIntrinsic::ChanSelectWait => {
+            if is_wasm {
+                let _ = writeln!(out, "  %empty = icmp eq i64 %p1, 0");
+                let _ = writeln!(out, "  br i1 %empty, label %all_closed, label %probe");
+                let _ = writeln!(out, "probe:");
+                let _ = writeln!(out, "  %i = phi i64 [ 0, %entry ], [ %ni, %next ]");
+                let _ = writeln!(out, "  %open = phi i64 [ 0, %entry ], [ %nopen, %next ]");
+                let _ = writeln!(out, "  %cp = getelementptr i64, ptr %p0, i64 %i");
+                let _ = writeln!(out, "  %chv = load i64, ptr %cp, align 8");
+                let _ = writeln!(out, "  %skip = icmp eq i64 %chv, 0");
+                let _ = writeln!(out, "  br i1 %skip, label %next, label %chk");
+                let _ = writeln!(out, "chk:");
+                let _ = writeln!(out, "  %ch = inttoptr i64 %chv to ptr");
+                let _ = writeln!(out, "  %lp = getelementptr i8, ptr %ch, i64 24");
+                let _ = writeln!(out, "  %len = load i64, ptr %lp, align 8");
+                let _ = writeln!(out, "  %clp = getelementptr i8, ptr %ch, i64 32");
+                let _ = writeln!(out, "  %cl = load i64, ptr %clp, align 8");
+                let _ = writeln!(out, "  %r1 = icmp ne i64 %len, 0");
+                let _ = writeln!(out, "  %r2 = icmp ne i64 %cl, 0");
+                let _ = writeln!(out, "  %rdy = or i1 %r1, %r2");
+                let _ = writeln!(out, "  br i1 %rdy, label %hit, label %inc_open");
+                let _ = writeln!(out, "inc_open:");
+                let _ = writeln!(out, "  %op1 = add i64 %open, 1");
+                let _ = writeln!(out, "  br label %next");
+                let _ = writeln!(out, "next:");
+                let _ = writeln!(out, "  %nopen = phi i64 [ %open, %probe ], [ %op1, %inc_open ]");
+                let _ = writeln!(out, "  %ni = add i64 %i, 1");
+                let _ = writeln!(out, "  %more = icmp ult i64 %ni, %p1");
+                let _ = writeln!(out, "  br i1 %more, label %probe, label %fin");
+                let _ = writeln!(out, "hit:");
+                let _ = writeln!(out, "  %idx = trunc i64 %i to i32");
+                let _ = writeln!(out, "  ret i32 %idx");
+                let _ = writeln!(out, "fin:");
+                let _ = writeln!(out, "  %none = icmp eq i64 %nopen, 0");
+                let _ = writeln!(out, "  br i1 %none, label %all_closed, label %to");
+                let _ = writeln!(out, "all_closed:");
+                let _ = writeln!(out, "  ret i32 -1");
+                let _ = writeln!(out, "to:");
+                let _ = writeln!(out, "  ret i32 -2");
+            } else {
+                let _ = writeln!(out, "  %empty = icmp eq i64 %p1, 0");
+                let _ = writeln!(out, "  br i1 %empty, label %ret_all_closed, label %alloc");
+                let _ = writeln!(out, "alloc:");
+                let _ = writeln!(out, "  %st = alloca [128 x i8], align 8");
+                let _ = writeln!(out, "  %fds = alloca i32, i64 %p1, align 4");
+                let _ = writeln!(out, "  %evs = alloca i16, i64 %p1, align 2");
+                let _ = writeln!(out, "  %revs = alloca i16, i64 %p1, align 2");
+                let _ = writeln!(out, "  %orig = alloca i32, i64 %p1, align 4");
+                let _ = writeln!(out, "  %armed = alloca ptr, i64 %p1, align 8");
+                let _ = writeln!(out, "  %pfds = alloca [2 x i32], i64 %p1, align 4");
+                let _ = writeln!(out, "  %has_dl = icmp ne i64 %p2, -1");
+                let _ = writeln!(out, "  br label %sel_loop");
+                let _ = writeln!(out, "sel_loop:");
+                let _ = writeln!(out, "  br label %arm_loop");
+                let _ = writeln!(out, "arm_loop:");
+                let _ = writeln!(out, "  %i = phi i64 [ 0, %sel_loop ], [ %ni, %arm_next ]");
+                let _ = writeln!(out, "  %k = phi i64 [ 0, %sel_loop ], [ %nk, %arm_next ]");
+                let _ = writeln!(out, "  %cp = getelementptr i64, ptr %p0, i64 %i");
+                let _ = writeln!(out, "  %chv = load i64, ptr %cp, align 8");
+                let _ = writeln!(out, "  %skip = icmp eq i64 %chv, 0");
+                let _ = writeln!(out, "  br i1 %skip, label %arm_next, label %do_arm");
+                let _ = writeln!(out, "do_arm:");
+                let _ = writeln!(out, "  %ch = inttoptr i64 %chv to ptr");
+                let _ = writeln!(out, "  %wfd = call i32 @slime_chan_wake_fd(ptr %ch)");
+                let _ = writeln!(out, "  %bad_fd = icmp slt i32 %wfd, 0");
+                let _ = writeln!(out, "  br i1 %bad_fd, label %ret_cancel_disarm, label %arm_ok");
+                let _ = writeln!(out, "arm_ok:");
+                let _ = writeln!(out, "  call void @slime_chan_wake_arm(ptr %ch)");
+                let _ = writeln!(out, "  %ap = getelementptr ptr, ptr %armed, i64 %k");
+                let _ = writeln!(out, "  store ptr %ch, ptr %ap, align 8");
+                let _ = writeln!(out, "  %nk1 = add i64 %k, 1");
+                let _ = writeln!(out, "  %fp = getelementptr i32, ptr %fds, i64 %k");
+                let _ = writeln!(out, "  store i32 %wfd, ptr %fp, align 4");
+                let _ = writeln!(out, "  %ep = getelementptr i16, ptr %evs, i64 %k");
+                let _ = writeln!(out, "  store i16 1, ptr %ep, align 2");
+                let _ = writeln!(out, "  %rp = getelementptr i16, ptr %revs, i64 %k");
+                let _ = writeln!(out, "  store i16 0, ptr %rp, align 2");
+                let _ = writeln!(out, "  %op = getelementptr i32, ptr %orig, i64 %k");
+                let _ = writeln!(out, "  %i32v = trunc i64 %i to i32");
+                let _ = writeln!(out, "  store i32 %i32v, ptr %op, align 4");
+                for off in [0, 8, 16, 24, 32] {
+                    let _ = writeln!(out, "  %z{off} = getelementptr i8, ptr %st, i64 {off}");
+                    let _ = writeln!(out, "  store i64 0, ptr %z{off}, align 8");
+                }
+                let _ = writeln!(out, "  call void @slime_chan_get_stats(ptr %ch, ptr %st)");
+                let _ = writeln!(out, "  %len = load i64, ptr %st, align 8");
+                let _ = writeln!(out, "  %clp = getelementptr i8, ptr %st, i64 16");
+                let _ = writeln!(out, "  %cl = load i8, ptr %clp, align 1");
+                let _ = writeln!(out, "  %swp = getelementptr i8, ptr %st, i64 24");
+                let _ = writeln!(out, "  %sw = load i64, ptr %swp, align 8");
+                let _ = writeln!(out, "  %hl = icmp ne i64 %len, 0");
+                let _ = writeln!(out, "  %hs = icmp ne i64 %sw, 0");
+                let _ = writeln!(out, "  %hc = icmp ne i8 %cl, 0");
+                let _ = writeln!(out, "  %r1 = or i1 %hl, %hs");
+                let _ = writeln!(out, "  %rdy = or i1 %r1, %hc");
+                let _ = writeln!(out, "  br i1 %rdy, label %ret_hit_disarm, label %arm_next");
+                let _ = writeln!(out, "arm_next:");
+                let _ = writeln!(out, "  %nk = phi i64 [ %k, %arm_loop ], [ %nk1, %arm_ok ]");
+                let _ = writeln!(out, "  %ni = add i64 %i, 1");
+                let _ = writeln!(out, "  %more = icmp ult i64 %ni, %p1");
+                let _ = writeln!(out, "  br i1 %more, label %arm_loop, label %after_arm");
+                let _ = writeln!(out, "after_arm:");
+                let _ = writeln!(out, "  %none = icmp eq i64 %nk, 0");
+                let _ = writeln!(out, "  br i1 %none, label %ret_all_closed, label %chk_dl");
+                let _ = writeln!(out, "chk_dl:");
+                let _ = writeln!(out, "  br i1 %has_dl, label %chk_dl_now, label %do_wait");
+                let _ = writeln!(out, "chk_dl_now:");
+                let _ = writeln!(out, "  %now0 = call i64 @slime_monotonic_now_ns()");
+                let _ = writeln!(out, "  %exp0 = icmp uge i64 %now0, %p2");
+                let _ = writeln!(out, "  br i1 %exp0, label %ret_to_disarm, label %do_wait");
+                let _ = writeln!(out, "do_wait:");
+                let _ = writeln!(out, "  %wrc = call i32 @slime_task_wait_fds(ptr %fds, ptr %evs, ptr %revs, i64 %nk, i64 %p2)");
+                let _ = writeln!(out, "  %not_fib = icmp eq i32 %wrc, 1");
+                let _ = writeln!(out, "  br i1 %not_fib, label %poll_prep, label %fib_done");
+                let _ = writeln!(out, "poll_prep:");
+                let _ = writeln!(out, "  br label %poll_fill");
+                let _ = writeln!(out, "poll_fill:");
+                let _ = writeln!(out, "  %pi = phi i64 [ 0, %poll_prep ], [ %pi1, %poll_fill ]");
+                let _ = writeln!(out, "  %sfp = getelementptr i32, ptr %fds, i64 %pi");
+                let _ = writeln!(out, "  %sfd = load i32, ptr %sfp, align 4");
+                let _ = writeln!(out, "  %poff = mul i64 %pi, 8");
+                let _ = writeln!(out, "  %pp = getelementptr i8, ptr %pfds, i64 %poff");
+                let _ = writeln!(out, "  store i32 %sfd, ptr %pp, align 4");
+                let _ = writeln!(out, "  %evp = getelementptr i8, ptr %pp, i64 4");
+                let _ = writeln!(out, "  store i16 1, ptr %evp, align 2");
+                let _ = writeln!(out, "  %rvp = getelementptr i8, ptr %pp, i64 6");
+                let _ = writeln!(out, "  store i16 0, ptr %rvp, align 2");
+                let _ = writeln!(out, "  %pi1 = add i64 %pi, 1");
+                let _ = writeln!(out, "  %pmore = icmp ult i64 %pi1, %nk");
+                let _ = writeln!(out, "  br i1 %pmore, label %poll_fill, label %poll_to");
+                let _ = writeln!(out, "poll_to:");
+                let _ = writeln!(out, "  br i1 %has_dl, label %poll_to_calc, label %poll_call");
+                let _ = writeln!(out, "poll_to_calc:");
+                let _ = writeln!(out, "  %nowp = call i64 @slime_monotonic_now_ns()");
+                let _ = writeln!(out, "  %expp = icmp uge i64 %nowp, %p2");
+                let _ = writeln!(out, "  br i1 %expp, label %ret_to_disarm, label %poll_ms");
+                let _ = writeln!(out, "poll_ms:");
+                let _ = writeln!(out, "  %rem = sub i64 %p2, %nowp");
+                let _ = writeln!(out, "  %rem_r = add i64 %rem, 999999");
+                let _ = writeln!(out, "  %ms64 = udiv i64 %rem_r, 1000000");
+                let _ = writeln!(out, "  %big = icmp ugt i64 %ms64, 2147483647");
+                let _ = writeln!(out, "  %ms_cl = select i1 %big, i64 2147483647, i64 %ms64");
+                let _ = writeln!(out, "  %ms_fin = trunc i64 %ms_cl to i32");
+                let _ = writeln!(out, "  br label %poll_call");
+                let _ = writeln!(out, "poll_call:");
+                let _ = writeln!(out, "  %tmo = phi i32 [ -1, %poll_to ], [ %ms_fin, %poll_ms ]");
+                let _ = writeln!(out, "  %prc = call i32 @poll(ptr %pfds, i64 %nk, i32 %tmo)");
+                let _ = writeln!(out, "  call void @__slime_select_disarm(ptr %armed, i64 %nk)");
+                let _ = writeln!(out, "  %pt0 = icmp eq i32 %prc, 0");
+                let _ = writeln!(out, "  br i1 %pt0, label %ret_to, label %poll_chk");
+                let _ = writeln!(out, "poll_chk:");
+                let _ = writeln!(out, "  %perr = icmp slt i32 %prc, 0");
+                let _ = writeln!(out, "  br i1 %perr, label %sel_loop, label %poll_scan");
+                let _ = writeln!(out, "poll_scan:");
+                let _ = writeln!(out, "  %si = phi i64 [ 0, %poll_chk ], [ %si1, %poll_scan_next ]");
+                let _ = writeln!(out, "  %soff = mul i64 %si, 8");
+                let _ = writeln!(out, "  %spp = getelementptr i8, ptr %pfds, i64 %soff");
+                let _ = writeln!(out, "  %srvp = getelementptr i8, ptr %spp, i64 6");
+                let _ = writeln!(out, "  %srv = load i16, ptr %srvp, align 2");
+                let _ = writeln!(out, "  %srdy = icmp ne i16 %srv, 0");
+                let _ = writeln!(out, "  br i1 %srdy, label %ret_orig_si, label %poll_scan_next");
+                let _ = writeln!(out, "poll_scan_next:");
+                let _ = writeln!(out, "  %si1 = add i64 %si, 1");
+                let _ = writeln!(out, "  %smore = icmp ult i64 %si1, %nk");
+                let _ = writeln!(out, "  br i1 %smore, label %poll_scan, label %sel_loop");
+                let _ = writeln!(out, "ret_orig_si:");
+                let _ = writeln!(out, "  %so = getelementptr i32, ptr %orig, i64 %si");
+                let _ = writeln!(out, "  %sres = load i32, ptr %so, align 4");
+                let _ = writeln!(out, "  ret i32 %sres");
+                let _ = writeln!(out, "fib_done:");
+                let _ = writeln!(out, "  call void @__slime_select_disarm(ptr %armed, i64 %nk)");
+                let _ = writeln!(out, "  %fto = icmp eq i32 %wrc, -2");
+                let _ = writeln!(out, "  br i1 %fto, label %fib_to_or_cancel, label %fib_ok_or_err");
+                let _ = writeln!(out, "fib_to_or_cancel:");
+                let _ = writeln!(out, "  br i1 %has_dl, label %fib_chk_now, label %ret_cancel");
+                let _ = writeln!(out, "fib_chk_now:");
+                let _ = writeln!(out, "  %nowf = call i64 @slime_monotonic_now_ns()");
+                let _ = writeln!(out, "  %expf = icmp uge i64 %nowf, %p2");
+                let _ = writeln!(out, "  br i1 %expf, label %ret_to, label %ret_cancel");
+                let _ = writeln!(out, "fib_ok_or_err:");
+                let _ = writeln!(out, "  %ferr = icmp slt i32 %wrc, 0");
+                let _ = writeln!(out, "  br i1 %ferr, label %ret_cancel, label %fib_scan");
+                let _ = writeln!(out, "fib_scan:");
+                let _ = writeln!(out, "  %fi = phi i64 [ 0, %fib_ok_or_err ], [ %fi1, %fib_scan_next ]");
+                let _ = writeln!(out, "  %frp = getelementptr i16, ptr %revs, i64 %fi");
+                let _ = writeln!(out, "  %frv = load i16, ptr %frp, align 2");
+                let _ = writeln!(out, "  %frdy = icmp ne i16 %frv, 0");
+                let _ = writeln!(out, "  br i1 %frdy, label %ret_orig_fi, label %fib_scan_next");
+                let _ = writeln!(out, "fib_scan_next:");
+                let _ = writeln!(out, "  %fi1 = add i64 %fi, 1");
+                let _ = writeln!(out, "  %fmore = icmp ult i64 %fi1, %nk");
+                let _ = writeln!(out, "  br i1 %fmore, label %fib_scan, label %sel_loop");
+                let _ = writeln!(out, "ret_orig_fi:");
+                let _ = writeln!(out, "  %fo = getelementptr i32, ptr %orig, i64 %fi");
+                let _ = writeln!(out, "  %fres = load i32, ptr %fo, align 4");
+                let _ = writeln!(out, "  ret i32 %fres");
+                let _ = writeln!(out, "ret_hit_disarm:");
+                let _ = writeln!(out, "  call void @__slime_select_disarm(ptr %armed, i64 %nk1)");
+                let _ = writeln!(out, "  ret i32 %i32v");
+                let _ = writeln!(out, "ret_to_disarm:");
+                let _ = writeln!(out, "  call void @__slime_select_disarm(ptr %armed, i64 %nk)");
+                let _ = writeln!(out, "  ret i32 -2");
+                let _ = writeln!(out, "ret_cancel_disarm:");
+                let _ = writeln!(out, "  call void @__slime_select_disarm(ptr %armed, i64 %k)");
+                let _ = writeln!(out, "  ret i32 -3");
+                let _ = writeln!(out, "ret_all_closed:");
+                let _ = writeln!(out, "  ret i32 -1");
+                let _ = writeln!(out, "ret_to:");
+                let _ = writeln!(out, "  ret i32 -2");
+                let _ = writeln!(out, "ret_cancel:");
+                let _ = writeln!(out, "  ret i32 -3");
             }
         }
         MirIntrinsic::ChanSendWait { elem_ty } => {

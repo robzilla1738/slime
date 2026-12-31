@@ -635,6 +635,157 @@ impl Checker<'_> {
             .unwrap_or(Ty::Unit)
     }
 
+    fn unify_select_arm_ty(&mut self, result_ty: &mut Option<Ty>, body_ty: Ty, span: Span) {
+        let ty = self.tctx.zonk(&body_ty, true);
+        if let Some(ref want) = *result_ty {
+            if !matches!(ty, Ty::Error) && !matches!(want, Ty::Error) && !self.tctx.unify(&ty, want) {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "`select` arm type mismatch: expected `{}`, found `{}`",
+                        want.display(self.hir),
+                        ty.display(self.hir)
+                    ))
+                    .with_code("E0308")
+                    .with_primary(span, "all `select` arms must return the same type"),
+                );
+            }
+        } else {
+            *result_ty = Some(ty);
+        }
+    }
+
+    pub(super) fn check_select_call(
+        &mut self,
+        args: &[HirCallArg],
+        expected: Option<&Ty>,
+        call_span: Span,
+    ) -> Ty {
+        let mut recv_count = 0usize;
+        let mut has_timeout = false;
+        let mut has_default = false;
+        let mut result_ty = expected.cloned();
+        for arg in args {
+            match arg.label.as_deref() {
+                Some("recv") => {
+                    let HirExprKind::Tuple(items) = &arg.value.kind else {
+                        return Ty::Error;
+                    };
+                    if items.len() != 2 {
+                        return Ty::Error;
+                    }
+                    let elem_ty = match &items[0].kind {
+                        HirExprKind::MethodCall { base, method, args: margs, .. }
+                            if method == "recv" && margs.is_empty() =>
+                        {
+                            let rty = self.check_expr(base, None);
+                            let rty = self.tctx.zonk(&rty, true);
+                            match rty {
+                                Ty::Chan(elem) => *elem,
+                                Ty::Error => Ty::Error,
+                                other => {
+                                    self.diagnostics.push(
+                                        Diagnostic::error(format!(
+                                            "`select` arm requires `Chan<T>.recv()`, found `{}`",
+                                            other.display(self.hir)
+                                        ))
+                                        .with_code("E0424")
+                                        .with_primary(items[0].span, "expected `Chan<T>.recv()`"),
+                                    );
+                                    Ty::Error
+                                }
+                            }
+                        }
+                        _ => {
+                            self.diagnostics.push(
+                                Diagnostic::error("`select` receive arm must have the form `ch.recv() => |v| ...`")
+                                    .with_code("E0424")
+                                    .with_primary(items[0].span, "expected `ch.recv()`"),
+                            );
+                            Ty::Error
+                        }
+                    };
+                    recv_count += 1;
+                    if let HirExprKind::Closure { params, body, .. } = &items[1].kind {
+                        let saved_scope = self.in_scope_locals.len();
+                        if let Some((_, pat, _)) = params.first() {
+                            self.bind_pattern(pat, &elem_ty);
+                        }
+                        let ty = self.check_expr(body, result_ty.as_ref());
+                        self.in_scope_locals.truncate(saved_scope);
+                        self.unify_select_arm_ty(&mut result_ty, ty, body.span);
+                    }
+                }
+                Some("timeout") => {
+                    if has_timeout {
+                        self.diagnostics.push(
+                            Diagnostic::error("`select { ... }` allows at most one `timeout(...)` arm")
+                                .with_code("E0424")
+                                .with_primary(arg.span, "duplicate `timeout` arm"),
+                        );
+                    }
+                    has_timeout = true;
+                    let HirExprKind::Tuple(items) = &arg.value.kind else {
+                        return Ty::Error;
+                    };
+                    if items.len() != 2 {
+                        return Ty::Error;
+                    }
+                    let dl_ty = self.check_expr(&items[0], Some(&Ty::Int(IntTy::U64)));
+                    let dl_ty = self.tctx.zonk(&dl_ty, true);
+                    if !matches!(dl_ty, Ty::Int(_) | Ty::Error) {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`select` `timeout(...)` deadline (ns) must be an integer, found `{}`",
+                                dl_ty.display(self.hir)
+                            ))
+                            .with_code("E0424")
+                            .with_primary(items[0].span, "expected integer deadline (ns)"),
+                        );
+                    }
+                    let ty = self.check_expr(&items[1], result_ty.as_ref());
+                    self.unify_select_arm_ty(&mut result_ty, ty, items[1].span);
+                }
+                Some("default") => {
+                    if has_default {
+                        self.diagnostics.push(
+                            Diagnostic::error("`select { ... }` allows at most one `default` arm")
+                                .with_code("E0424")
+                                .with_primary(arg.span, "duplicate `default` arm"),
+                        );
+                    }
+                    has_default = true;
+                    let ty = self.check_expr(&arg.value, result_ty.as_ref());
+                    self.unify_select_arm_ty(&mut result_ty, ty, arg.value.span);
+                }
+                _ => {
+                    self.diagnostics.push(
+                        Diagnostic::error("invalid `select` arm")
+                            .with_code("E0424")
+                            .with_primary(arg.span, "expected `ch.recv() => ...`, `timeout(ns) => ...`, or `default => ...`"),
+                    );
+                }
+            }
+        }
+        if recv_count == 0 {
+            self.diagnostics.push(
+                Diagnostic::error("`select { ... }` requires at least one `ch.recv()` arm")
+                    .with_code("E0424")
+                    .with_primary(call_span, "add at least one `ch.recv() => |v| ...` arm"),
+            );
+            return Ty::Error;
+        }
+        if has_timeout && has_default {
+            self.diagnostics.push(
+                Diagnostic::error("`select { ... }` cannot combine `timeout(...)` and `default`")
+                    .with_code("E0424")
+                    .with_primary(call_span, "remove either `timeout(...)` or `default`"),
+            );
+        }
+        result_ty
+            .map(|t| self.tctx.zonk(&t, true))
+            .unwrap_or(Ty::Unit)
+    }
+
     pub(super) fn check_tasks_scope(&mut self, block: &HirBlock, bounded: bool) -> Ty {
         let prev_in_tasks = self.in_tasks_scope;
         let prev_bounded = self.in_bounded_tasks_scope;

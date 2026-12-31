@@ -235,6 +235,117 @@ impl<'a> Parser<'a> {
         self.parse_scoped_task_expr("__slime_race", false)
     }
 
+    pub(crate) fn parse_select_expr(&mut self) -> Expr {
+        let kw = self.bump().span; // `select`
+        let _ = self.expect(&TokenKind::LBrace, " to open `select` body");
+        let saved_delim = self.delim_depth;
+        self.delim_depth = 0;
+        let mut args = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.at_eof() {
+            let before = self.pos;
+            let arm_start = self.cur_span();
+            let is_default = matches!(self.cur_kind(), TokenKind::Ident(s) if s == "default")
+                && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::FatArrow);
+            let is_timeout = matches!(self.cur_kind(), TokenKind::Ident(s) if s == "timeout")
+                && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LParen);
+            if is_default {
+                self.bump();
+                let _ = self.expect(&TokenKind::FatArrow, " after `default`");
+                let body = self.parse_expr(true);
+                let arm_span = arm_start.merge(body.span);
+                args.push(CallArg {
+                    label: Some(Ident { name: "default".into(), span: arm_start }),
+                    mode: ArgMode::Normal,
+                    value: body,
+                    span: arm_span,
+                });
+            } else if is_timeout {
+                self.bump();
+                let call_args = self.parse_call_args();
+                let _ = self.expect(&TokenKind::FatArrow, " after `timeout(...)`");
+                let body = self.parse_expr(true);
+                let arm_span = arm_start.merge(body.span);
+                let dl_expr = call_args.into_iter().next().map(|a| a.value).unwrap_or_else(|| {
+                    self.error_msg("E0101", "`timeout(...)` expects a deadline (ns)", arm_start);
+                    Expr {
+                        kind: ExprKind::Block(Block { stmts: Vec::new(), tail: None, span: arm_start }),
+                        span: arm_start,
+                    }
+                });
+                args.push(CallArg {
+                    label: Some(Ident { name: "timeout".into(), span: arm_start }),
+                    mode: ArgMode::Normal,
+                    value: Expr { kind: ExprKind::Tuple(vec![dl_expr, body]), span: arm_span },
+                    span: arm_span,
+                });
+            } else {
+                let lhs = self.parse_expr(false);
+                let _ = self.expect(&TokenKind::FatArrow, " after `select` arm");
+                let p_start = self.cur_span();
+                let pattern = if self.eat(&TokenKind::Pipe).is_some() {
+                    let pat = self.parse_single_pattern();
+                    let _ = self.expect(&TokenKind::Pipe, " after `select` binding");
+                    pat
+                } else {
+                    Pattern { kind: PatternKind::Wildcard, span: p_start }
+                };
+                let body = self.parse_expr(true);
+                let arm_span = arm_start.merge(body.span);
+                let pat_span = pattern.span;
+                let closure = Expr {
+                    kind: ExprKind::Closure {
+                        params: vec![ClosureParam {
+                            mode: ParamMode::Read,
+                            pattern,
+                            ty: None,
+                            span: pat_span,
+                        }],
+                        ret: None,
+                        body: Box::new(body),
+                    },
+                    span: pat_span.merge(arm_span),
+                };
+                args.push(CallArg {
+                    label: Some(Ident { name: "recv".into(), span: arm_start }),
+                    mode: ArgMode::Normal,
+                    value: Expr { kind: ExprKind::Tuple(vec![lhs, closure]), span: arm_span },
+                    span: arm_span,
+                });
+            }
+            if self.pos == before && !self.at_eof() {
+                let _ = self.bump();
+                continue;
+            }
+            if !self.eat_field_sep() && !self.check(&TokenKind::RBrace) {
+                self.error_expected("`,` or newline between `select` arms");
+                break;
+            }
+        }
+        self.delim_depth = saved_delim;
+        let end = self
+            .expect(&TokenKind::RBrace, " to close `select` body")
+            .map_or_else(|| self.prev_span(), |t| t.span);
+        let span = kw.merge(end);
+        Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Path(Path {
+                        segments: vec![PathSegment {
+                            ident: Ident { name: "__slime_select".into(), span: kw },
+                            generics: Vec::new(),
+                            span: kw,
+                        }],
+                        span: kw,
+                    }),
+                    span: kw,
+                }),
+                turbofish: Vec::new(),
+                args,
+            },
+            span,
+        }
+    }
+
     fn parse_scoped_task_expr(&mut self, sentinel: &str, allow_bounds: bool) -> Expr {
         let kw = self.bump().span;
         let mut limits = Vec::new();

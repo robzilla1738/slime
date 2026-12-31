@@ -27,10 +27,11 @@ pub enum ParkedWaitKind {
     NetWait = 6,
     Slot = 7,
     Join = 8,
+    Select = 9,
 }
 
 impl ParkedWaitKind {
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 10;
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -43,6 +44,7 @@ impl ParkedWaitKind {
             Self::NetWait => "net_wait",
             Self::Slot => "slot",
             Self::Join => "join",
+            Self::Select => "select",
         }
     }
 }
@@ -852,6 +854,13 @@ pub(crate) enum ParkRequest {
         next: BlockId,
         span: Span,
     },
+    ChanSelectWait {
+        chans: Vec<u64>,
+        deadline_ns: u64,
+        dst: Option<Place>,
+        next: BlockId,
+        span: Span,
+    },
     LockAcquire {
         lock: u64,
         dst: Option<Place>,
@@ -932,6 +941,7 @@ pub(crate) enum WaitOutcome {
     SocketDone(Result<Value, slime_mir::TrapCode>),
     NetWaitDone(u32),
     TimerFired,
+    ChanSelectReady(i32),
 }
 
 /// Compact representation of a `RefTarget` avoiding `Arc`/empty `Vec` overhead
@@ -1074,6 +1084,7 @@ impl WaitState {
                     + args.out_msg.approx_heap_bytes()
             }
             WaitPayload::Slot(s) => std::mem::size_of_val(s.as_ref()),
+            WaitPayload::Select(chans) => chans.capacity() * std::mem::size_of::<u64>(),
             _ => 0,
         };
         place_extra + payload_extra
@@ -1104,6 +1115,7 @@ pub(crate) enum WaitPayload {
     NetWait(Box<NetWaitArgs>),
     Slot(Box<SlotArgs>),
     Join,
+    Select(Vec<u64>),
 }
 
 /// Measurement snapshot reported by `Vm::parked_wait_bytes_by_kind`.

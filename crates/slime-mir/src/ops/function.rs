@@ -170,6 +170,8 @@ pub enum MirIntrinsic {
     TaskScopeSetDeadline,
     /// S07: Cancel all tasks in a dynamic task scope (`(scope: u64) -> ()`).
     TaskScopeCancel,
+    /// S07: Wait across multiple channels until one is ready/closed, all close, deadline expires, or cancelled (`(chans: &u64, count: u64, deadline_ns: u64) -> i32`: >=0 index, -1 all closed, -2 timeout, -3 cancelled).
+    ChanSelectWait,
     /// T12b: Spawn a task closure into a dynamic scope (`(scope: u64, ctx: u64) -> u64`).
     TaskSpawn {
         task_fn: FuncId,
@@ -302,6 +304,7 @@ fn visit_intrinsic_func_ids(intr: &MirIntrinsic, visit: &mut impl FnMut(FuncId))
         | MirIntrinsic::TaskScopeSetLimit
         | MirIntrinsic::TaskScopeSetDeadline
         | MirIntrinsic::TaskScopeCancel
+        | MirIntrinsic::ChanSelectWait
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32
         | MirIntrinsic::FAcosF32
@@ -388,6 +391,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::TaskScopeSetLimit
         | MirIntrinsic::TaskScopeSetDeadline
         | MirIntrinsic::TaskScopeCancel
+        | MirIntrinsic::ChanSelectWait
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32
         | MirIntrinsic::FAcosF32

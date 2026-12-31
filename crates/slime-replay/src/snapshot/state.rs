@@ -420,6 +420,7 @@ pub enum PortableWaitPayload {
     NetWait(PortableNetWaitArgs),
     Slot(PortableSlotArgs),
     Join,
+    Select(Vec<u64>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -453,6 +454,7 @@ pub enum PortableWaitOutcome {
     SocketDoneTrap(u32),
     NetWaitDone(u32),
     TimerFired,
+    ChanSelectReady(i32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1025,7 +1027,7 @@ impl ProgramSnapshot {
                                 )));
                             }
                         }
-                        PortableWaitPayload::Slot(_) | PortableWaitPayload::Join => {
+                        PortableWaitPayload::Slot(_) | PortableWaitPayload::Join | PortableWaitPayload::Select(_) => {
                             if !sched.scopes.contains_key(&w.target) {
                                 return Err(SnapshotError::DanglingReference(format!(
                                     "task {tid} wait references missing scope {}",
@@ -1763,7 +1765,7 @@ fn rewrite_wait_state(w: &mut PortableWaitState, remap: &IdRemap) {
             rewrite_compact_ref(&mut args.out_ready, remap);
             rewrite_compact_ref(&mut args.out_msg, remap);
         }
-        PortableWaitPayload::Slot(_) | PortableWaitPayload::Join => {
+        PortableWaitPayload::Slot(_) | PortableWaitPayload::Join | PortableWaitPayload::Select(_) => {
             w.target = *remap.scopes.get(&w.target).unwrap_or(&w.target);
         }
     }
