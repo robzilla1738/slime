@@ -2,19 +2,23 @@
 lock_version = 1
 toolchain = "slime-0.0.10"
 targets = ["native", "web"]
+interface_version = 1
+type_projection_version = 1
 
 [[package]]
 name = "app"
 version = "0.1.0"
-source = "path:app"
-sha256 = "0a8b6266f163161e8ed54a840505b9e3f98eb35875edd0149849e6d5da8658db"
+source = "sha256:6a7492b67d79e1b6348b29ff94a0f30d14d31cca9b04e27b5dbb0815240c32d3"
+sha256 = "6a7492b67d79e1b6348b29ff94a0f30d14d31cca9b04e27b5dbb0815240c32d3"
 dependencies = ["helper_pkg"]
+origin = "path"
 
 [[package]]
 name = "helper_pkg"
 version = "1.0.0"
-source = "path:1.0.0"
+source = "sha256:25c33f6fd4b6e2936ef5f360abdb5c33905cf2c61153571f8bf42079d689949e"
 sha256 = "25c33f6fd4b6e2936ef5f360abdb5c33905cf2c61153571f8bf42079d689949e"
 dependencies = []
 ed25519_pubkey = "6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1"
 ed25519_sig = "4ce5fa4db6c02c0551e3e31b31744eeb23cfee5ad84d8aec03e524c6bbd399a68dd0d4d3544059646d239dea8c27da2cc548a8a603d21824d43fb91e6e6fe100"
+origin = "registry"
