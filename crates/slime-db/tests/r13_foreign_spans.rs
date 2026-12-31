@@ -12,7 +12,10 @@ fn changing_a_caller_does_not_relocate_diagnostics_in_vec() {
         let updated = warm.set_file(path, &edited);
         let mut clean = SlimeDb::new();
         let fresh = clean.set_file(path, &edited);
-        assert_eq!(warm.diagnostics_json(updated.file), clean.diagnostics_json(fresh.file));
+        assert_eq!(
+            warm.diagnostics_json(updated.file),
+            clean.diagnostics_json(fresh.file)
+        );
         assert_eq!(
             warm.file_index(updated.file).expect("updated").symbols,
             clean.file_index(fresh.file).expect("fresh").symbols
