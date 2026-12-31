@@ -264,3 +264,25 @@ cargo test --locked -p slime-cli --test t02_recording_e2e
 4. **Opt-in flag vs default-on:** Explicit `--record`/`--record-runtime` is still required on effectful programs; `ir_uses_recordable_effect()` guarantees pure programs link zero recorder bytes even when `--record` is supplied.
 5. **Platforms & scorecard:** Phase 2/3/erasure macOS ARM64 rerun deferred per `#840`; Windows x86-64 and Linux ARM64 unrun; full `A01, A03, A04, A07, A09, A17, A18, A20, A22, A23, A26, A30, A36` campaigns remain outside this PR.
 6. **Hygiene:** Zero `SLIME_PERF_OVERRIDE` env use, `tools/ci_perf_baseline.json` untouched, zero `/Users/` paths.
+
+## Addendum — Default-On Flight Recording for Effectful Native Builds (`v0.1.0/fix/y07-t02-y08-missing-functionality`)
+
+- **Change (`crates/slime-cli/src/commands/build/mod.rs`, `crates/slime-cli/tests/t14b_cli_record_e2e.rs`):**
+  - Defaulted `record = record_opt.unwrap_or(target == BuildTarget::Native)` while keeping explicit opt-out via `--no-record` and `--record=off|0|false` (and explicit opt-in aliases `--record`, `--record-runtime`, `--record=on|1|true|flight|auto`).
+  - Rejected explicit `--record` on non-native targets while allowing default builds on web/c/etc. without error.
+  - Gated release binary stripping and JSON `"record":true` reporting on `req.record && should_enable_recording(&ir_for_link, Some(&harness))`, preserving strict `+0 B` erasure and stripping on pure programs (`fn main() -> i32 { 42 }`).
+  - Kept `crates/slime-cli/tests/golden/help.txt` and `native_output/build_graph.rs` untouched.
+- **Verification (`Darwin arm64`, `rustc 1.100.1`, LLVM/Clang `23.1.8`, Node `v26.15.1`):**
+
+```sh
+cargo test --locked --offline --release -p slime-cli --test t14b_cli_record_e2e --test t02_recording_e2e --test b05_libm_and_sweep -- --test-threads=1
+SLIME="$CARGO_TARGET_DIR/release/slime" node tools/release_size.mjs
+cargo clippy --locked --offline --no-deps -p slime-cli --bin slime --test t14b_cli_record_e2e -- -D warnings
+```
+
+  - `t14b_cli_record_e2e`: **11/11 ok** (`3.10s`, effectful native default links recorder; `--no-record` and `--record=off` omit it; pure `--release` stays `+0 B`).
+  - `t02_recording_e2e`: **4/4 ok** (`4.71s`).
+  - `b05_libm_and_sweep`: **1/1 ok** (`0.06s`).
+  - `release_size.mjs`: `size web minimum 83 / 59551 / 15666`, `size native minimum 33528 == unused 33528 == used 33528` (no growth on pure minimal native/web binaries).
+  - `clippy --no-deps -p slime-cli --bin slime --test t14b_cli_record_e2e -- -D warnings`: **0 warnings, 0 errors**.
+- **Still open:** quiet-host 30-pair `>= 98%` throughput qualification across services, game binary, and compute loop; Windows/Linux ARM64 reruns.

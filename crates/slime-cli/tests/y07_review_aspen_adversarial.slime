@@ -1,0 +1,125 @@
+//! Independent blind adversarial test suite for Y07 `text3d` & `rayquery`.
+//! Written strictly from source inspection before reading author tests.
+
+use game_sdk.text3d.{
+    median3, msdf_coverage, sdf_coverage,
+    msdf_generate_impl, sdf_generate_impl, msdf_sample_impl,
+    billboard_corner_3d, billboard_project_impl,
+}
+use game_sdk.rayquery.{
+    ray_aabb_slab, ray_triangle_mt,
+    bvh_build_impl, bvh_trace_impl, bvh_brute_closest_impl,
+}
+
+test "y07 blind text3d edge cases and nan guards" {
+    let nan = 0.0 / 0.0
+    // Valid control: median3 picks middle value regardless of permutation
+    assert median3(0.2, 0.5, 0.9) == 0.5
+    assert median3(0.9, 0.2, 0.5) == 0.5
+    assert median3(0.5, 0.9, 0.2) == 0.5
+    // Coverage clamps cleanly at 0/1 and handles zero/negative/NaN screen_px_range
+    assert msdf_coverage(0.5, 0.5, 0.5, 0.0) == 0.5
+    assert sdf_coverage(0.5, -4.0) == 0.5
+    assert sdf_coverage(0.5, nan) == 0.5
+    assert msdf_coverage(1.0, 1.0, 1.0, 4.0) == 1.0
+    assert msdf_coverage(0.0, 0.0, 0.0, 4.0) == 0.0
+
+    // Invalid dims, zero edge count, non-positive px_range, short buffers return 0
+    let edges: [f32] = [0.2, 0.2, 0.8, 0.2, 7.0]
+    let mut rgb = [0.0; 12]
+    let mut sdf = [0.0; 4]
+    assert msdf_generate_impl(edges, 1u32, 0u32, 2u32, 0.25, mut rgb) == 0u32
+    assert msdf_generate_impl(edges, 0u32, 2u32, 2u32, 0.25, mut rgb) == 0u32
+    assert msdf_generate_impl(edges, 1u32, 2u32, 2u32, 0.0, mut rgb) == 0u32
+    assert msdf_generate_impl(edges, 1u32, 2u32, 2u32, -1.0, mut rgb) == 0u32
+    assert msdf_generate_impl(edges, 1u32, 2u32, 2u32, nan, mut rgb) == 0u32
+    assert sdf_generate_impl(edges, 1u32, 2u32, 2u32, nan, mut sdf) == 0u32
+    // Short output buffer
+    let mut tiny = [0.0; 3]
+    assert msdf_generate_impl(edges, 1u32, 2u32, 2u32, 0.25, mut tiny) == 0u32
+    assert sdf_generate_impl(edges, 1u32, 2u32, 2u32, 0.25, mut tiny) == 0u32
+
+    // 1x1 atlas bilinear sample does not divide by zero
+    let atlas1: [f32] = [0.5, 0.5, 0.5]
+    let s1 = msdf_sample_impl(atlas1, 1u32, 1u32, 0.5, 0.5, 4.0)
+    assert s1 == 0.5
+    assert msdf_sample_impl(atlas1, 2u32, 2u32, 0.5, 0.5, 4.0) == 0.0
+
+    // Zero-size billboard quad & behind-camera projection produce finite clip coords
+    let anchor = vec3(0.0, 0.0, -5.0)
+    let right = vec3(1.0, 0.0, 0.0)
+    let up = vec3(0.0, 1.0, 0.0)
+    let c0 = billboard_corner_3d(anchor, right, up, 0.0, 0.0, 0.0)
+    assert c0.x == 0.0 && c0.y == 0.0 && c0.z == -5.0
+    let id = mat4.identity()
+    let clip = billboard_project_impl(id, vec3(0.0, 0.0, 2.0), right, up, 1.0, -1.0, 0.5)
+    assert clip.w == 1.0 && clip.x == 0.5 && clip.y == -0.5 && clip.z == 2.0
+}
+
+test "y07 blind rayquery edge cases, tie-breaking, and nan safety" {
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+
+    // NaN / Inf / zero-dir / tmin > tmax ray-AABB safety
+    let (h_nan, _) = ray_aabb_slab(nan, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 10.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0)
+    assert !h_nan
+    let (h_dnan, _) = ray_aabb_slab(0.0, 0.0, 5.0, nan, 0.0, -1.0, 0.0, 10.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0)
+    assert !h_dnan
+    let (h_inv, _) = ray_aabb_slab(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 5.0, 1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0)
+    assert !h_inv
+    let (h_inf, _) = ray_aabb_slab(inf, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 10.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0)
+    assert !h_inf
+    // Zero-dir inside vs outside AABB
+    let (h_in, _) = ray_aabb_slab(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0)
+    assert h_in
+    let (h_out, _) = ray_aabb_slab(5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0)
+    assert !h_out
+
+    // Degenerate zero-area triangle & parallel ray & zero-length dir
+    let (ht_deg, _, _, _) = ray_triangle_mt(0.0, 0.0, 5.0, 0.0, 0.0, -1.0, 0.0, 10.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0, false)
+    assert !ht_deg
+    let (ht_par, _, _, _) = ray_triangle_mt(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 10.0, -1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0, false)
+    assert !ht_par
+    let (ht_zero, _, _, _) = ray_triangle_mt(0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 10.0, -1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0, false)
+    assert !ht_zero
+
+    // Empty BVH / zero max_nodes / short output
+    let tris_empty: [f32] = []
+    let mut aabb = [0.0; 12]
+    let mut meta = [0u32; 4]
+    let mut order = [0u32; 2]
+    let mut out_hit = [0u32; 5]
+    assert bvh_build_impl(tris_empty, 0u32, mut aabb, mut meta, 2u32, mut order) == 0u32
+    assert bvh_trace_impl(tris_empty, aabb, meta, 0u32, order, 0.0, 0.0, 5.0, 0.0, 0.0, -1.0, 0.0, 10.0, false, false, mut out_hit) == 0u32
+
+    // Order-independent (t, prim_id) tie-breaking within eps=1e-6 at t=1.0:
+    // pid 0 sits at z = -5e-7 (t = 1.0000005), pid 1 at z = 0.0 (t = 1.0).
+    // |t0 - t1| = 5e-7 <= 1e-6, so smaller pid (0) MUST win in BOTH [0,1] and [1,0] order!
+    let tris_tie: [f32] = [
+        -1.0, -1.0, -0.0000005,  1.0, -1.0, -0.0000005,  0.0, 1.0, -0.0000005,
+        -1.0, -1.0,  0.0,        1.0, -1.0,  0.0,        0.0, 1.0,  0.0,
+    ]
+    let mut out_bvh = [0u32; 5]
+    let mut out_rev = [0u32; 5]
+    let mut out_bru = [0u32; 5]
+    let nc = bvh_build_impl(tris_tie, 2u32, mut aabb, mut meta, 2u32, mut order)
+    assert nc >= 1u32
+    let o_fwd: [u32] = [0u32, 1u32]
+    let o_rev: [u32] = [1u32, 0u32]
+    let hb = bvh_trace_impl(tris_tie, aabb, meta, nc, o_fwd, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 20.0, false, false, mut out_bvh)
+    let hrev = bvh_trace_impl(tris_tie, aabb, meta, nc, o_rev, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 20.0, false, false, mut out_rev)
+    let hr = bvh_brute_closest_impl(tris_tie, 2u32, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 20.0, false, mut out_bru)
+    assert hb == 1u32 && hrev == 1u32 && hr == 1u32
+    assert out_bvh[1] == 0u32 && out_rev[1] == 0u32 && out_bru[1] == 0u32
+
+    // Also verify reversed prim placement: pid 0 at z=0.0, pid 1 at z=5e-7
+    let tris_tie_rev: [f32] = [
+        -1.0, -1.0,  0.0,        1.0, -1.0,  0.0,        0.0, 1.0,  0.0,
+        -1.0, -1.0,  0.0000005,  1.0, -1.0,  0.0000005,  0.0, 1.0,  0.0000005,
+    ]
+    let nc2 = bvh_build_impl(tris_tie_rev, 2u32, mut aabb, mut meta, 2u32, mut order)
+    assert nc2 >= 1u32
+    let hb2 = bvh_trace_impl(tris_tie_rev, aabb, meta, nc2, o_fwd, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 20.0, false, false, mut out_bvh)
+    let hr2 = bvh_brute_closest_impl(tris_tie_rev, 2u32, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 20.0, false, mut out_bru)
+    assert hb2 == 1u32 && hr2 == 1u32 && out_bvh[1] == 0u32 && out_bru[1] == 0u32
+}

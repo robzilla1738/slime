@@ -6655,7 +6655,7 @@ params = ["U64", "Str", "[u8]", "[u8]", "U64", "U64"]
 returns = "Result<U64, IoError>"
 example = "pub fn main() uses { Process } { if false { let _ = Process.child_run_piped(0u64, \"/bin/true\", \"\".as_bytes(), \"\".as_bytes(), 1000u64, 4096u64) } }"
 targets = ["vm", "jit", "native"]
-doc = "Runs a scoped child process with concurrent deadlock-free stdin/stdout/stderr pipes, timeout, and output cap (POSIX native; Windows native returns NotSupported (10))."
+doc = "Runs a scoped child process with concurrent deadlock-free stdin/stdout/stderr pipes, timeout, and output cap (POSIX and Windows native)."
 
 [[builtins]]
 receiver = "Process"
