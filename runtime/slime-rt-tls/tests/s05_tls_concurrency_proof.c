@@ -55,6 +55,15 @@ extern uint64_t slime_cap_tls_tlsserverctx_epoch(uint64_t h);
 extern uint32_t slime_cap_tls_tlsstream_version(uint64_t h);
 extern void slime_cap_tls_tlsstream_alpn(uint64_t h, const uint8_t **out_ptr, uint64_t *out_len);
 
+/* Standalone socketpair handle stub (handles are encoded as fd + 1000). */
+int slime_cap_net_internal_stream_fd(uint64_t h) {
+    return h >= 1000u ? (int)(h - 1000u) : -1;
+}
+uint32_t slime_cap_net_tcpstream_close(uint64_t h) {
+    if (h >= 1000u) close((int)(h - 1000u));
+    return 0u;
+}
+
 #ifdef SLIME_USE_OPENSSL
 static void write_test_cert(const char *cert_path, const char *key_path) {
     EVP_PKEY *pkey = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");

@@ -609,6 +609,8 @@ static bool test_t6_chan_map_and_heap_torture(void) {
 /* ---------------------------------------------------------------------------
  * T7: Guard page source trace (child process) + discard-vs-step ownership.
  * --------------------------------------------------------------------------- */
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
+    !(defined(__has_feature) && (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer)))
 static _Atomic int g_t7_sink;
 static void __attribute__((noinline)) t7_touch(volatile uint8_t *p, size_t n) {
     for (size_t i = 0; i < n; i += 256) p[i] = (uint8_t)i;
@@ -627,6 +629,7 @@ static slime_task_poll_t t7_overflow_step(slime_task_frame_t *frame, void *ctx) 
     t7_recurse(1);
     return SLIME_POLL_COMPLETED;
 }
+#endif
 
 typedef struct {
     _Atomic int ran_step;

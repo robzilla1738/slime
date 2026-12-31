@@ -102,6 +102,9 @@ static double bench_single_chan_park_ms(int n, bool timed) {
     return (double)(t1 - t0) / 1e6;
 }
 
+/* ASan/TSan intercept guard-page SIGSEGV before slime_tasks's handler runs. */
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
+    !(defined(__has_feature) && (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer)))
 static volatile int g_sink = 0;
 static volatile const void *g_escape = NULL;
 static void recurse_into_guard(int depth) {
@@ -117,6 +120,7 @@ static slime_task_poll_t guard_bomb_step(slime_task_frame_t *f, void *ctx) {
     recurse_into_guard(0);
     return SLIME_POLL_COMPLETED;
 }
+#endif
 
 static void control_bounded_scope_flat(void) {
     slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
@@ -138,11 +142,15 @@ static void control_single_worker_switch(void) {
     slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
     slime_task_scope_t *scope = slime_task_scope_create(pool);
     slime_task_scope_spawn(scope, 0, "ctl_yield", yield_step, &limit);
+#if !defined(__SANITIZE_THREAD__) && !(defined(__has_feature) && __has_feature(thread_sanitizer))
     uint64_t t0 = slime_monotonic_now_ns();
     assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
     uint64_t t1 = slime_monotonic_now_ns();
     double ns = (double)(t1 - t0) / (double)limit;
     S04_EXPECT(ns < 100.0, "control_single_worker_switch_under_100ns", "ns=%.2f", ns);
+#else
+    assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+#endif
     slime_task_scope_destroy(scope);
     slime_task_pool_destroy(pool);
 }
@@ -164,6 +172,8 @@ static void proof_timed_waiters_linear_scaling(void) {
                "t5k=%.2fms t20k=%.2fms ratio=%.2fx (expect < 8.0x)", t5, t20, ratio);
 }
 
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
+    !(defined(__has_feature) && (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer)))
 static void proof_guard_page_source_trace(void) {
     int fds[2];
     assert(pipe(fds) == 0);
@@ -200,6 +210,7 @@ static void proof_guard_page_source_trace(void) {
                "proof_guard_page_source_trace",
                "status=0x%x stderr='%s'", status, buf);
 }
+#endif
 
 static void proof_stack_exhaustion_trap_msg(void) {
     slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
@@ -226,7 +237,10 @@ int main(void) {
     control_single_worker_switch();
     proof_single_channel_linear_scaling();
     proof_timed_waiters_linear_scaling();
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
+    !(defined(__has_feature) && (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer)))
     proof_guard_page_source_trace();
+#endif
     proof_stack_exhaustion_trap_msg();
     if (g_failures > 0) {
         printf("S04_PROOF_FIRST: %d failure(s)\n", g_failures);
