@@ -1050,6 +1050,14 @@
    "reviewer": "t07-reviewer",
    "second": "t07-second-reviewer"
   },
+  "T09": {
+   "at": "2026-12-31T20:32:15Z",
+   "author": "helium-x08",
+   "commit": "79632376eddd84d759c1ede64cafe3cfe28ff383",
+   "evidence": "docs/v0.1.0/evidence/orders/T09/README.md",
+   "open": "people: developers for the new user half of the study; money: paid agent trials with two providers. The cost is approved before the first run",
+   "reviewer": "helium-maple"
+  },
   "V02": {
    "at": "2026-12-30T22:48:03Z",
    "author": "v02-builder",
@@ -1229,15 +1237,6 @@
    "evidence": "docs/v0.1.0/evidence/orders/K03/README.md",
    "since": "2026-12-31T20:26:36Z",
    "submitted": "2026-12-31T20:32:05Z"
-  },
-  "T09": {
-   "agent": "helium-x08",
-   "branch": "v0.1.0/work/T09-measure-changes-by-agents-and-new-users",
-   "commit": "ed0c5ad4913d214cd7f6eb62940d4990d564f701",
-   "evidence": "docs/v0.1.0/evidence/orders/T09/README.md",
-   "returned": "Blind adversarial test (bench/v008/agents/tests/test_review_maple_adversarial.py on submitted cd5f6d94d6eefd865e93fea31c40aae46981fffa, 3/9 passed, 6/9 failed) caught 6 concrete bugs in bench/v008/agents/repair_loop.py: (1) check_tamper (lines 71-74) counts 'assert' inside comments and string literals, letting '// assert' and '\"assert\"' bypass weakened_asserts; (2) grade_patch (lines 61-63,339-340) fails open when task.json omits oracle_sha256; (3) grade_patch (line 375) ignores skipped count and expected oracle test count, accepting {'executed':1,'failed':0,'skipped':1} against a 2-test oracle; (4) grade_patch (lines 356-357) allows path traversal via meta['id'] (e.g. '../escaped_t09') writing outside TemporaryDirectory; (5) audit_family_results (lines 400-438) accepts negative tokens and contradictory accepted=True+harmful_edit=True rows (and pools distinct providers instead of reporting per provider per STUDY-PROTOCOL.md); (6) audit_family_results (lines 435-438) certifies raised_bar_95_and_fewer_tokens=True against unpaired/failed rust_rows.",
-   "since": "2026-12-31T20:11:41Z",
-   "submitted": "2026-12-31T20:29:13Z"
   },
   "Z02": {
    "agent": "helium-z02",
