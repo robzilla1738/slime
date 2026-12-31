@@ -1,0 +1,33 @@
+//! Portable `@cpu_gpu` kernels for on-device preprocessing, activation, and
+//! 9-point isotropic stencil updates (emits WGSL, MSL, HLSL, SPIR-V, and Wasm32).
+
+@cpu_gpu
+pub fn edge_rgb_normalize(
+    px: f32,
+    @uniform mean: f32,
+    @uniform inv_std: f32,
+) -> f32 {
+    (px * (1.0f32 / 255.0f32) - mean) * inv_std
+}
+
+@cpu_gpu
+pub fn edge_relu_bias_scale(
+    x: f32,
+    @uniform bias: f32,
+    @uniform scale: f32,
+) -> f32 {
+    let v = (x + bias) * scale
+    if v > 0.0f32 { v } else { 0.0f32 }
+}
+
+@cpu_gpu
+pub fn edge_stencil9_step(
+    c: f32,
+    axial_sum: f32,
+    corner_sum: f32,
+    @uniform center_w: f32,
+    @uniform axial_w: f32,
+    @uniform corner_w: f32,
+) -> f32 {
+    center_w * c + axial_w * axial_sum + corner_w * corner_sum
+}

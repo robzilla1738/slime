@@ -1,0 +1,13 @@
+//! On-device image inference and scientific stencil pipeline built on `tensor`.
+//! Zero unsafe code, zero implicit capabilities, explicit route enforcement.
+
+pub mod fixture
+pub mod layout_conv
+pub mod metrics
+pub mod pipeline
+pub mod gpu
+
+pub use fixture.{FixtureSpec, sha256_bytes, sha256_hex, verify_fixture_sha256}
+pub use layout_conv.{NormParams, nhwc_u8_to_nchw_f32, nchw_to_nhwc_f32, strided_to_contiguous_f32, contiguous_to_strided_f32, f32_to_f64_tensor, f64_to_f32_tensor}
+pub use metrics.{ErrorDistribution, MismatchRecord, MemoryLedger, f32_to_ieee_bits, encode_f32_le_bytes, compute_error_distribution, first_mismatch_f32, compute_eigenmode_decay}
+pub use pipeline.{ExecConfig, ExecReceipt, CnnWeights, ImageInferenceOutput, StencilBatchOutput, check_cpu_route, run_image_inference_f32, run_image_inference_ref_f64, run_stencil_batch_f32, run_stencil_batch_ref_f64}
