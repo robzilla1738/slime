@@ -29,7 +29,12 @@ impl Emitter {
             }
         }
         if self.extra_root_mod {
-            self.out.push_str("mod _crate_root\n");
+            let root_kw = if self.extra_root_mod_pub {
+                "pub mod"
+            } else {
+                "mod"
+            };
+            self.out.push_str(&format!("{root_kw} _crate_root\n"));
             if !self.extra_root_reexports.is_empty() {
                 self.out.push_str(&format!(
                     "pub use _crate_root.{{{}}}\n",
@@ -52,6 +57,19 @@ impl Emitter {
                 self.out.push_str(&format!(
                     "{kw} {m} {{\n    pub use {root_p}.{m}.*\n}}\n"
                 ));
+            }
+            self.out.push('\n');
+        }
+        if !self.extra_sibling_mods.is_empty() {
+            for (is_pub, m) in &self.extra_sibling_mods {
+                let kw = if *is_pub { "pub mod" } else { "mod" };
+                self.out.push_str(&format!("{kw} {m}\n"));
+            }
+            self.out.push('\n');
+        }
+        if !self.extra_header_uses.is_empty() {
+            for u in &self.extra_header_uses {
+                self.out.push_str(&format!("{u}\n"));
             }
             self.out.push('\n');
         }
@@ -392,6 +410,12 @@ impl Emitter {
                     rem = next;
                 }
                 (out_pfx, segs.join("."), rem)
+            } else if self.is_root_file
+                && !self
+                    .dep_names
+                    .contains(line.split(['.', ' ']).next().unwrap_or(line))
+            {
+                (String::new(), String::new(), line)
             } else {
                 return vec![line.to_owned()];
             };
@@ -434,12 +458,19 @@ impl Emitter {
             }
             let mut out = Vec::new();
             if !unchanged.is_empty() {
-                let base = if prefix.is_empty() {
-                    out_root
-                } else {
-                    format!("{out_root}.{prefix}")
+                let base = match (out_root.is_empty(), prefix.is_empty()) {
+                    (true, true) => String::new(),
+                    (true, false) => prefix.to_owned(),
+                    (false, true) => out_root,
+                    (false, false) => format!("{out_root}.{prefix}"),
                 };
-                if unchanged.len() == 1 {
+                if base.is_empty() {
+                    if unchanged.len() == 1 {
+                        out.push(unchanged[0].clone());
+                    } else {
+                        out.push(format!("{{{}}}", unchanged.join(", ")));
+                    }
+                } else if unchanged.len() == 1 {
                     out.push(format!("{base}.{}", unchanged[0]));
                 } else {
                     out.push(format!("{base}.{{{}}}", unchanged.join(", ")));
