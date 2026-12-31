@@ -1,4 +1,4 @@
-# Slime v0.1.0 Stabilization Dashboard — Candidate 10 verification
+# Slime v0.1.0 Stabilization Dashboard — Candidate 11 preparation
 
 > **Hard merge freeze active on `v0.1.0/integration` at Candidate #6 `6788a5b27a52cc5809d277e7c8baacfcb5461771`.**
 > Candidate #6 fast-forwarded `ed61c669 -> 6788a5b2` with **10 `--no-ff` merges (`#303–#312`) — zero conflicts, zero glue needed, zero C lines changed** (**`126` total stabilization PRs** across Cand #2 `26` + Cand #3 `46` + Cand #4 `27` + Cand #5 `17` + Cand #6 `10`!). Do **not** merge to `v0.1.0/integration`, push to `v0.1.0/integration`, or cancel any Candidate #6 run until the coordinator lifts the freeze.
@@ -12,7 +12,7 @@
 | Frozen candidate SHA (`origin/v0.1.0/integration`) | `6788a5b27a52cc5809d277e7c8baacfcb5461771` (**Candidate #6**: 10 PRs `#303–#312`, 0 glue, atop Cand #5 `ed61c669`) |
 | Ledger tip (`origin/v0.1.0/ledger`) | `25ee7605f7ac` (unchanged pending a green revision and evidence review) |
 | Dashboard branch | `v0.1.0/stabilization-dashboard` (draft [PR #190](https://github.com/robzilla1738/slime/pull/190); worktree `slime-v100-stab-dash`; **not merged during freeze**) |
-| Audit timestamp | `2026-12-31T16:02Z` (`2026-12-31T10:02-06:00`) |
+| Audit timestamp | `2026-12-31T16:22Z` (`2026-12-31T10:22-06:00`) |
 | Candidate #6 verified invariants | `CORE=4,151 / 8,000`, `FULL=46,397 / 46,397`, `703` bound exports (`gen_slime_binding` fresh), `unlisted_tests: []`, `REVIEWED_WORKFLOW=4d5aaefb53e0f5487010955ba8d97449ee578b3ac0e97286514c70dc0235e919`, `PROFRAW_LEAKS=0`, workspace `clippy --all-targets -- -D warnings` **0w/0e**, `spec_facts.py --check` **OK**, `amalgamate` **10 fresh**, `gen_trusted_wrappers` fresh, `check-snapshots` **PASS**, `conformance --validate-only` **0 error(s)**, `test_verdicts` **8/8**, `docs_codeblocks` **99/99**, `validate_editor` **PASS**, `node --test` **44/44**, `test_audit` **8/8**, `h09_split_guard` **3/3**, `h10_split_layout` **1/1**, **`p05_*` `91/91` (18 suites, `RUSTUP_AUTO_INSTALL=0`)** |
 | Safety / compute policy | Zero `boat.dev` calls (ban active), zero ungranted Mac Cargo builds, zero edits to `tools/ci_perf_baseline.json`, zero `SLIME_PERF_OVERRIDE`, zero `strip = "symbols"` / sidecars |
 
@@ -68,8 +68,15 @@ Integration remains frozen at `6788a5b2`. [Candidate 7](https://github.com/robzi
 - [C05](https://github.com/robzilla1738/slime/pull/398) exposes quantified goals to the solver. The combined proof took 3,696 ms at `54302776`. A new independent control proves the guarded bound at 10 and replays a counterexample at 9. [The integer solver](https://github.com/robzilla1738/slime/pull/392) now shares a proof clock across retries. A delayed solver that previously returned a proof after exceeding its budget now returns a timeout.
 - The hosted Intel [first shard](https://github.com/robzilla1738/slime/actions/runs/52983421106/job/164047921246) on Candidate 7 reported seven failures. B04, R09 and C05 have targeted repairs. Four G06 tests require subgroup operations absent from the Apple Paravirtual device. The physical Mac result is separate. Keep the full hardware checks required.
 
-- [Candidate 10](https://github.com/robzilla1738/slime/commit/64e8f34b7e6faf6ec5c0c06581b2a7fdfec4dad1) combines 84 proposals. Strict workspace Clippy, spec facts, 705 runtime contracts, 53 CI self-tests and the [hosted plan](https://github.com/robzilla1738/slime/actions/runs/52995166079) passed. The workflow hash matches the reviewed digest. [Full CI](https://github.com/robzilla1738/slime/actions/runs/52995336146) and [performance](https://github.com/robzilla1738/slime/actions/runs/52995161633) are running.
+- [Candidate 10](https://github.com/robzilla1738/slime/commit/64e8f34b7e6faf6ec5c0c06581b2a7fdfec4dad1) combines 84 proposals. Strict workspace Clippy, spec facts, 705 runtime contracts, 53 CI self-tests and the [hosted plan](https://github.com/robzilla1738/slime/actions/runs/52995166079) passed. The workflow hash matches the reviewed digest. [Full CI](https://github.com/robzilla1738/slime/actions/runs/52995336146) is running.
 - [R09](https://github.com/robzilla1738/slime/pull/399) compiles generated IR alongside the task runtime. The unmodified 48-case sweep passed locally. On emulated x86-64 Linux, a cold build took 4.725 seconds compared with 8.157 previously, with byte-identical ELF output. Building two jobs simultaneously on the same two emulated CPUs still exceeded five seconds.
+
+- [Candidate 10 performance](https://github.com/robzilla1738/slime/actions/runs/52995161633) passed all ten pairs, the paired aggregate and the ownership checks. Frozen check times failed for Dispatch at 18.29 ms against 15.34 ms and Shop at 26.125 ms against 21.01 ms. [Both workloads and the preceding Hello failure](https://github.com/robzilla1738/slime/pull/410) remain visible for comparison.
+- [Candidate 7 Windows](https://github.com/robzilla1738/slime/actions/runs/52983421106/job/164047921363) has 11 assertion failures, down from 53. Eight repeated and three were new. Two more Cranelift suites aborted during large-frame tests. [The Intel application build](https://github.com/robzilla1738/slime/actions/runs/52983421106/job/164047921306) hit an obsolete compiler invocation count. [PR #405](https://github.com/robzilla1738/slime/pull/405) covers both scheduling modes and preserves the invalid-input control.
+- Candidate 11 is under construction. Local verification at `8baf0d8c` contains 96 distinct proposals. At `3afb223e` the strict workspace lint, plan, spec facts, 705 runtime contracts and 53 CI self-tests passed. The standard Linux installer weighed 15,730,225 bytes at `0650ce9a`, 1,585 above its 15 MiB limit. The separate development kit passed on hosted Linux.
+- [P05](https://github.com/robzilla1738/slime/pull/406) now cleans up Rust worker thread state. All 88 Mac bridge tests ran successfully, including Serde, Clap and Futures. The [hosted nightly results](https://github.com/robzilla1738/slime/pull/408) each cover 73 tests. [M02](https://github.com/robzilla1738/slime/pull/411) has 50 of 50 numerical matches and 42 of 50 within the 3× step limit. Three warm VM projectile medians exceed 3×.
+- [Physical Metal evidence](https://github.com/robzilla1738/slime/pull/409) for `64e8f34b` reproduced byte-for-byte in an independent checkout on the M5 Max. Five live tests passed, with 15 matching shader and reflection hashes. This leaves hosted virtual GPU coverage open.
+- [R13](https://github.com/robzilla1738/slime/pull/404) shares embedded source indexes between diagnostic maps. At `1a6c1461` all 71 focused checks and the full debug replay of 100,000 edits across 2,631 files passed in separate invocations. The replay took 517.79 s.
 
 - Promotion requires green checks on the combined revision, performance and size evidence, and individual independent acceptance. Keep the 10,000,000-byte kit limit and the existing runtime ceiling.
 
@@ -166,6 +173,20 @@ cargo test --offline --locked --no-fail-fast \
   -p slime-llvm --test c7_review_task_link --test r09_native_task_units \
   -p slime-cli --test r09_task_graphs --test r09_task_admission \
   -p slime-gpu --test g06_metal_execution -- --test-threads=1
+```
+
+### Candidate 11 checks
+
+Three serial repeats of the original R09 suites on Candidate 10 passed all 16 tests each time. The first failures above remain part of the record. At `b74e5e33`, all seven checkpoint and worker tests passed.
+
+```sh
+cargo test --offline --locked --no-fail-fast -p slime-cli --test r09_task_graphs --test r09_task_admission -- --test-threads=1
+export ASAN_SYMBOLIZER_PATH="$(command -v llvm-symbolizer)"
+export UBSAN_SYMBOLIZER_PATH="$ASAN_SYMBOLIZER_PATH"
+export LSAN_SYMBOLIZER_PATH="$ASAN_SYMBOLIZER_PATH"
+export TSAN_OPTIONS="external_symbolizer_path=$ASAN_SYMBOLIZER_PATH"
+cargo test --locked --offline --no-fail-fast -p slime-vm -p slime-lower --test c7_review_checkpoint_schedule --test m02_checkpoint_schedule -p slime-interop --test c7_review_worker_tls --test p05_worker_shutdown -- --test-threads=1
+cargo test --locked --offline -p slime-db --test r13_repo_attack -- --nocapture --test-threads=1
 ```
 
 ### Candidate #5 Final Scorecard (`ed61c669`, Superseded by Cand #6)
