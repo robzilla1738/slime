@@ -203,6 +203,9 @@ impl<'a> MirLowerCtx<'a> {
             // capability set. Keep that boundary through synthetic functions.
             tf.needs = bc.func.needs.clone();
             let ctx_ml = tf.add_param("ctx", Type::U64, false, span);
+            if single_u64.is_none() {
+                tf.locals[ctx_ml.index()].is_temporary = true;
+            }
             let entry = tf.add_block();
             tf.entry_block = entry;
             let mut tbc = BodyCtx::empty(tf, entry);
@@ -226,7 +229,8 @@ impl<'a> MirLowerCtx<'a> {
             let mut sf = Function::new(format!("__task_scope_{}", self.synth_counter), Type::I32, span);
             self.synth_counter += 1;
             sf.needs = bc.func.needs.clone();
-            sf.add_param("ctx", Type::U64, false, span);
+            let ctx = sf.add_param("ctx", Type::U64, false, span);
+            sf.locals[ctx.index()].is_temporary = true;
             sf.intrinsic = Some(MirIntrinsic::TaskScopeRun {
                 tasks: task_fids,
                 on_cancel: Vec::new(),
@@ -318,6 +322,9 @@ impl<'a> MirLowerCtx<'a> {
         let mut tf = Function::new(tname, Type::I32, span);
         tf.needs = bc.func.needs.clone();
         let ctx_ml = tf.add_param("ctx", Type::U64, false, span);
+        if single_u64.is_none() {
+            tf.locals[ctx_ml.index()].is_temporary = true;
+        }
         let entry = tf.add_block();
         tf.entry_block = entry;
         let mut tbc = BodyCtx::empty(tf, entry);
@@ -343,6 +350,7 @@ impl<'a> MirLowerCtx<'a> {
         let discard = env.as_ref().map(|e| {
             let mut f = Function::new(format!("__task_discard_{}", task_fid.0), Type::Unit, span);
             let ctx = f.add_param("ctx", Type::U64, false, span);
+            f.locals[ctx.index()].is_temporary = true;
             let entry = f.add_block();
             f.entry_block = entry;
             let mut cleanup = BodyCtx::empty(f, entry);
@@ -357,8 +365,10 @@ impl<'a> MirLowerCtx<'a> {
             let mut sf = Function::new(format!("__conc_tspawn_{}", self.synth_counter), Type::U64, span);
             self.synth_counter += 1;
             sf.needs = bc.func.needs.clone();
-            sf.add_param("scope", Type::U64, false, span);
-            sf.add_param("ctx", Type::U64, false, span);
+            let scope = sf.add_param("scope", Type::U64, false, span);
+            let ctx = sf.add_param("ctx", Type::U64, false, span);
+            sf.locals[scope.index()].is_temporary = true;
+            sf.locals[ctx.index()].is_temporary = true;
             sf.intrinsic = Some(MirIntrinsic::TaskSpawn {
                 task_fn: task_fid,
                 on_cancel: None,

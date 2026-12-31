@@ -353,6 +353,12 @@ impl<'a> MirLowerCtx<'a> {
         let l_end = lf.add_param("end", Type::U64, false, span);
         let l_out = lf.add_param("out", ref_mut_ty.clone(), true, span);
         let l_ctx = lf.add_param("ctx", Type::U64, false, span);
+        lf.locals[l_start.index()].is_temporary = true;
+        lf.locals[l_end.index()].is_temporary = true;
+        lf.locals[l_out.index()].is_temporary = true;
+        if single_u64.is_none() {
+            lf.locals[l_ctx.index()].is_temporary = true;
+        }
         let l_entry = lf.add_block();
         lf.entry_block = l_entry;
         let mut lbc = BodyCtx::empty(lf, l_entry);
@@ -479,7 +485,11 @@ impl<'a> MirLowerCtx<'a> {
         let m_l = mf.add_param("left", ref_ty.clone(), true, span);
         let m_r = mf.add_param("right", ref_ty, true, span);
         let m_out = mf.add_param("out", ref_mut_ty, true, span);
-        let _m_ctx = mf.add_param("ctx", Type::U64, false, span);
+        let m_ctx = mf.add_param("ctx", Type::U64, false, span);
+        mf.locals[m_l.index()].is_temporary = true;
+        mf.locals[m_r.index()].is_temporary = true;
+        mf.locals[m_out.index()].is_temporary = true;
+        mf.locals[m_ctx.index()].is_temporary = true;
         let m_entry = mf.add_block();
         mf.entry_block = m_entry;
         let mut mbc = BodyCtx::empty(mf, m_entry);
@@ -497,11 +507,15 @@ impl<'a> MirLowerCtx<'a> {
         let par_stub = {
             let mut pf = Function::new(format!("__par_reduce_{}", self.synth_counter), elem_ty.clone(), span);
             self.synth_counter += 1;
-            pf.add_param("threads", Type::U64, false, span);
-            pf.add_param("len", Type::U64, false, span);
-            pf.add_param("leaf", Type::U64, false, span);
+            let threads = pf.add_param("threads", Type::U64, false, span);
+            let len = pf.add_param("len", Type::U64, false, span);
+            let leaf = pf.add_param("leaf", Type::U64, false, span);
             pf.add_param("identity", elem_ty.clone(), false, span);
-            pf.add_param("ctx", Type::U64, false, span);
+            let ctx = pf.add_param("ctx", Type::U64, false, span);
+            pf.locals[threads.index()].is_temporary = true;
+            pf.locals[len.index()].is_temporary = true;
+            pf.locals[leaf.index()].is_temporary = true;
+            pf.locals[ctx.index()].is_temporary = true;
             pf.intrinsic = Some(MirIntrinsic::ParForReduce {
                 elem_ty: elem_ty.clone(),
                 map_leaf: leaf_fid,
