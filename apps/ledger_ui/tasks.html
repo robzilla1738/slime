@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Slime UI Kit · Tasks</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%2307684d' d='M1 9 16 1l15 8-15 8zM1 14l15 8 15-8v5l-15 8-15-8z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="kit.css">
+<body>
+<main id="main" class="uk-main">
+  <div class="uk-title-row">
+    <h1>Task Tracker</h1>
+    <output id="task-total" class="uk-muted uk-num"></output>
+  </div>
+  <div class="uk-grid-2">
+    <section class="uk-card" aria-label="Task list">
+      <div class="uk-pad uk-row">
+        <select id="lane-filter" aria-label="Lane filter">
+          <option value="0">All lanes</option>
+          <option value="1">Backlog</option>
+          <option value="2">In Progress</option>
+          <option value="3">Review</option>
+          <option value="4">Done</option>
+        </select>
+        <button type="button" id="task-open-modal">Inspect task</button>
+        <button type="button" id="task-undo">Undo</button>
+        <button type="button" id="task-redo">Redo</button>
+      </div>
+      <div id="list" class="uk-listbox" tabindex="0" role="listbox" aria-label="Tasks">
+        <div id="track" class="uk-track"><div id="window" class="uk-window"></div></div>
+      </div>
+      <div class="uk-row uk-muted" style="justify-content:space-between;padding:0.55rem 0.9rem">
+        <span>↑ ↓ select · Enter inspect · ← → change lane</span>
+        <span id="task-pos" class="uk-num"></span>
+      </div>
+    </section>
+
+    <aside class="uk-card uk-pad uk-stack" aria-label="Selected task">
+      <span class="uk-muted">Selected task</span>
+      <h2 id="task-title"></h2>
+      <div class="uk-row">
+        <span id="task-lane-badge" class="uk-badge"></span>
+        <span id="task-id-label" class="uk-muted uk-num"></span>
+      </div>
+      <div class="uk-row">
+        <button type="button" id="lane-prev">← Move back</button>
+        <button type="button" id="lane-next" class="primary">Move forward →</button>
+      </div>
+      <output id="task-status" class="uk-status" role="status"></output>
+    </aside>
+  </div>
+</main>
+
+<div class="uk-backdrop" id="task-backdrop" hidden>
+  <div class="uk-dialog" role="dialog" aria-modal="true" aria-labelledby="td-title" id="task-dialog">
+    <div class="uk-stack">
+      <div class="uk-row" style="justify-content:space-between">
+        <h2 id="td-title">Task details</h2>
+        <button type="button" id="td-close" class="ghost">Close</button>
+      </div>
+      <p id="td-body" class="uk-muted"></p>
+      <div class="uk-row">
+        <button type="button" id="td-advance" class="primary">Advance lane</button>
+        <button type="button" id="td-cancel">Cancel</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script type="module" src="tasks.mjs"></script>
+</body>
+</html>
