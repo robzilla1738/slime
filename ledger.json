@@ -812,6 +812,16 @@
    "reviewer": "m01-reviewer",
    "second": "m01-second-reviewer"
   },
+  "M02": {
+   "at": "2026-12-31T00:02:35Z",
+   "author": "m02-builder",
+   "commit": "f6591a3c700abdee43e877df3e24d12b889654ad",
+   "evidence": "docs/v0.1.0/evidence/orders/M02/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Proposed surface syntax let (loss, slope) = grad(simulate)(launch_angle) is unwired in slime-syntax/slime-check/slime-lower (outside M02 writes; README.md:89 misattributes ownership to D06, whose plan.json scope is multi-target builds); MemoryBudget::Bytes checkpointing covers single-loop value-state functions only (nested/multi-loop/aliased loops return E_AD_BUDGET_EXCEEDED, and actual_peak_bytes checks cp_buf+win_buf ABI bytes excluding scalar iter_frame/exit_frame); projectile_50 debug VM wall_ratio hit 2.99x..3.11x on E2B Linux x86-64 (deterministic step_ratio 2.88x, poly_deg6 3.00x; cost ratio asserted only on those two programs); PR #183 cross-OS CI and Linux perf comparison still pending (1 success, 1 in_progress, 10 queued, 0 failing); check_docs_codeblocks.sh ran in R1 only (95/95; R2 touched zero .slime doc blocks); rev_stmt_shadows (reverse.rs:1710-1737) scans bb.stmts only (not bb.terminator) for last_use_si on single-block non-loop local borrows; m02_autodiff.rs p40_ref_param/p41_columns_view call verify_all without VM execution; pre-existing unrelated v05_stdlib failure on untouched std/http.slime W32 (E0319).",
+   "reviewer": "m02-reviewer",
+   "second": "m02-second-reviewer"
+  },
   "P05": {
    "at": "2026-12-30T14:55:53Z",
    "author": "p05-builder",
@@ -1027,27 +1037,5 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {
-  "M02": {
-   "agent": "m02-builder",
-   "branch": "v0.1.0/work/M02-gradients-of-any-function",
-   "commit": "110c3348795dd8fd8b7b6a3f7b700cb9bfc0fb13",
-   "evidence": "docs/v0.1.0/evidence/orders/M02/README.md",
-   "returned": "Static adversarial review found 9 concrete P0/P1 defects (saved-needs/Call-dst/mut-borrow/reused-intrinsic-slot silent wrong gradients, checkpointed ret_local corruption/bypass-skip/partial-def/missing-ColumnsView/ABI-padding budget overrun, mixed-tuple borrow & loop Subslice, forward ColumnsView callee arity & inactive Ref, activity propagation Subslice/Use-Ref & TableGetMut/inactive mut ColumnsView effect gaps, Dual min/max NaN & signed-zero bugs in std/grad.slime)",
-   "since": "2026-12-30T22:48:57Z",
-   "submitted": "2026-12-30T23:57:23Z",
-   "writes": [
-    "crates/slime-mir/src/autodiff",
-    "crates/slime-mir/src/lib.rs",
-    "crates/slime-stdlib/src/lib.rs",
-    "crates/slime-stdlib/tests/m02_grad_runtime.rs",
-    "crates/slime-stdlib/tests/source_no_tests.rs",
-    "crates/slime-stdlib/tests/stdlib_check.rs",
-    "crates/slime-stdlib/tests/stdlib_dedup_review.rs",
-    "crates/slime-vm/tests/m02_autodiff.rs",
-    "docs/v0.1.0/evidence/orders/M02/README.md",
-    "std/grad.slime"
-   ]
-  }
- }
+ "review": {}
 }
