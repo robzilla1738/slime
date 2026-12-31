@@ -12,6 +12,28 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
+HOST_PATH_PATTERNS = ("/Users/", "/home/")
+
+
+def _scan_host_paths(root: Path, platform: str, globs: tuple[str, ...]) -> list[dict]:
+    findings: list[dict] = []
+    seen: set[Path] = set()
+    for pat in globs:
+        for path in root.rglob(pat):
+            if not path.is_file() or path in seen or ".build" in path.parts or "build" in path.parts:
+                continue
+            seen.add(path)
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if any(p in text for p in HOST_PATH_PATTERNS):
+                findings.append(
+                    {
+                        "platform": platform,
+                        "severity": "error",
+                        "rule": "host_path_leak",
+                        "msg": f"Host path leaked in {path.relative_to(root)}",
+                    }
+                )
+    return findings
 
 
 def check_ios(app_root: Path) -> list[dict]:
@@ -34,7 +56,7 @@ def check_ios(app_root: Path) -> list[dict]:
         "BGTaskSchedulerPermittedIdentifiers",
         "UISupportedInterfaceOrientations",
     ]:
-        if key not in info or not info[key] and key != "UILaunchScreen":
+        if key not in info or (not info[key] and key != "UILaunchScreen"):
             findings.append({"platform": "ios", "severity": "error", "rule": f"missing_{key}", "msg": f"Info.plist missing {key}"})
 
     orientations = info.get("UISupportedInterfaceOrientations", [])
@@ -55,11 +77,16 @@ def check_ios(app_root: Path) -> list[dict]:
         if not priv.get("NSPrivacyAccessedAPITypes"):
             findings.append({"platform": "ios", "severity": "error", "rule": "missing_required_reason_api", "msg": "PrivacyInfo.xcprivacy missing NSPrivacyAccessedAPITypes"})
 
-    # Reject hardcoded local user paths in bundled sources/plists.
-    for path in list(ios_dir.rglob("*.swift")) + [plist_path, privacy_path]:
-        text = path.read_text(encoding="utf-8", errors="replace")
-        if "/Users/" in text or "/home/" in text:
-            findings.append({"platform": "ios", "severity": "error", "rule": "host_path_leak", "msg": f"Host path leaked in {path.name}"})
+    findings.extend(
+        _scan_host_paths(
+            ios_dir,
+            "ios",
+            ("*.swift", "*.c", "*.h", "*.yml", "*.sh", "*.plist", "*.xcprivacy"),
+        )
+    )
+    shared_dir = app_root / "shared"
+    if shared_dir.is_dir():
+        findings.extend(_scan_host_paths(shared_dir, "ios", ("*.c", "*.h")))
     return findings
 
 
@@ -72,13 +99,17 @@ def check_android(app_root: Path) -> list[dict]:
         return [{"platform": "android", "severity": "error", "rule": "missing_manifest", "msg": str(manifest)}]
     root = ET.parse(manifest).getroot()
 
-    perms = [el.attrib.get(f"{ANDROID_NS}name", "") for el in root.findall("uses-permission")]
+    perm_tags = root.findall("uses-permission") + root.findall("uses-permission-sdk-23")
+    perms = [el.attrib.get(f"{ANDROID_NS}name", "") for el in perm_tags]
     if "android.permission.INTERNET" in perms:
         findings.append({"platform": "android", "severity": "error", "rule": "unexpected_internet", "msg": "Offline-first core must not declare android.permission.INTERNET"})
 
     app_el = root.find("application")
     if app_el is None:
         return [{"platform": "android", "severity": "error", "rule": "missing_application", "msg": "Manifest missing <application>"}]
+
+    if app_el.attrib.get(f"{ANDROID_NS}usesCleartextTraffic") == "true":
+        findings.append({"platform": "android", "severity": "error", "rule": "insecure_cleartext", "msg": "android:usesCleartextTraffic must not be true"})
 
     for tag in ("activity", "service", "receiver", "provider"):
         for el in app_el.findall(tag):
@@ -100,10 +131,16 @@ def check_android(app_root: Path) -> list[dict]:
         if not m_tgt or int(m_tgt.group(1)) < 35:
             findings.append({"platform": "android", "severity": "error", "rule": "target_sdk_outdated", "msg": "targetSdk must be >= 35 for Play Store readiness"})
 
-    for path in list(android_dir.rglob("*.kt")) + [manifest, gradle]:
-        text = path.read_text(encoding="utf-8", errors="replace")
-        if "/Users/" in text or "/home/" in text:
-            findings.append({"platform": "android", "severity": "error", "rule": "host_path_leak", "msg": f"Host path leaked in {path.name}"})
+    findings.extend(
+        _scan_host_paths(
+            android_dir,
+            "android",
+            ("*.kt", "*.kts", "*.java", "*.c", "*.h", "*.xml", "*.sh", "CMakeLists.txt"),
+        )
+    )
+    shared_dir = app_root / "shared"
+    if shared_dir.is_dir():
+        findings.extend(_scan_host_paths(shared_dir, "android", ("*.c", "*.h")))
     return findings
 
 

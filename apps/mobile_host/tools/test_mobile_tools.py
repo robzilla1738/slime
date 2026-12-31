@@ -66,8 +66,31 @@ class MobileToolsTests(unittest.TestCase):
             plan = slime_run_device.build_plan(target, APP_ROOT, None, "crash.slimerun")
             self.assertTrue(plan["store_check_ok"])
             self.assertTrue(any("slime" in c for c in plan["commands"]))
+            if target == "android":
+                self.assertEqual(plan.get("stdout_redirects"), {"3": "crash.slimerun"})
         with self.assertRaises(ValueError):
             slime_run_device.build_plan("blackberry", APP_ROOT, None, None)
+
+    def test_store_check_rejects_sdk23_internet_cleartext_and_non_swift_host_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            copy = Path(td) / "mobile_host"
+            shutil.copytree(APP_ROOT / "android", copy / "android")
+            shutil.copytree(APP_ROOT / "ios", copy / "ios")
+            manifest = copy / "android" / "app" / "src" / "main" / "AndroidManifest.xml"
+            text = manifest.read_text(encoding="utf-8")
+            text = text.replace(
+                "<uses-permission android:name=\"android.permission.CAMERA\" />",
+                "<uses-permission-sdk-23 android:name=\"android.permission.INTERNET\" />\n    <uses-permission android:name=\"android.permission.CAMERA\" />",
+            )
+            text = text.replace('android:allowBackup="true"', 'android:allowBackup="true"\n        android:usesCleartextTraffic="true"')
+            manifest.write_text(text, encoding="utf-8")
+            fake_host = "/" + "Users/leak/foo.h"
+            (copy / "ios" / "Bridge.h").write_text(f'// "{fake_host}"\n', encoding="utf-8")
+            arules = {f["rule"] for f in store_check.check_android(copy)}
+            irules = {f["rule"] for f in store_check.check_ios(copy)}
+            self.assertIn("unexpected_internet", arules)
+            self.assertIn("insecure_cleartext", arules)
+            self.assertIn("host_path_leak", irules)
 
     def test_slimerun02_codec_round_trip(self) -> None:
         hdr = json.dumps(

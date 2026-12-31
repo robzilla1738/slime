@@ -4,6 +4,7 @@ struct ContentView: View {
     @ObservedObject var model: MobileHostModel
     @State private var showCaps = false
     @AccessibilityFocusState private var a11yFocus: UInt32?
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         GeometryReader { geo in
@@ -22,17 +23,19 @@ struct ContentView: View {
                         computePane
                     }
                 }
-                actionBar
+                actionBar(width: geo.size.width)
             }
             .padding(8)
             .onAppear {
-                model.updateViewport(size: geo.size, safeArea: geo.safeAreaInsets, keyboardInset: 0)
+                model.updateViewport(size: geo.size, safeArea: geo.safeAreaInsets, keyboardInset: model.keyboardInset)
                 a11yFocus = model.focusId
             }
             .onChange(of: geo.size) { _, next in
-                model.updateViewport(size: next, safeArea: geo.safeAreaInsets, keyboardInset: 0)
-                // Restore accessible focus explicitly after rotation/layout change.
+                model.updateViewport(size: next, safeArea: geo.safeAreaInsets, keyboardInset: model.keyboardInset)
                 a11yFocus = model.focusId
+            }
+            .onChange(of: model.keyboardInset) { _, nextInset in
+                model.updateViewport(size: geo.size, safeArea: geo.safeAreaInsets, keyboardInset: nextInset)
             }
             .onChange(of: a11yFocus) { _, next in
                 if let next { model.setFocus(next) }
@@ -94,27 +97,64 @@ struct ContentView: View {
             .accessibilityFocused($a11yFocus, equals: 8)
     }
 
-    private var actionBar: some View {
-        HStack(spacing: 6) {
-            Button("Save") { model.saveDocument() }
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .accessibilityFocused($a11yFocus, equals: 5)
-            Button("Undo") { model.undo() }
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .accessibilityFocused($a11yFocus, equals: 6)
-            Button("Redo") { model.redo() }
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .accessibilityFocused($a11yFocus, equals: 7)
-            Button("Run") { model.runComputeJob() }
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .accessibilityFocused($a11yFocus, equals: 9)
-            Button("Stop") { model.cancelJob() }
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .accessibilityFocused($a11yFocus, equals: 10)
-            Button("Caps") { showCaps = true }
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .accessibilityFocused($a11yFocus, equals: 11)
+    @ViewBuilder
+    private func actionBar(width: CGFloat) -> some View {
+        let wrap = width < 420 || dynamicTypeSize.isAccessibilitySize
+        if wrap {
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    saveButton
+                    undoButton
+                    redoButton
+                }
+                HStack(spacing: 6) {
+                    runButton
+                    stopButton
+                    capsButton
+                }
+            }
+            .buttonStyle(.bordered)
+        } else {
+            HStack(spacing: 6) {
+                saveButton
+                undoButton
+                redoButton
+                runButton
+                stopButton
+                capsButton
+            }
+            .buttonStyle(.bordered)
         }
-        .buttonStyle(.bordered)
+    }
+
+    private var saveButton: some View {
+        Button("Save") { model.saveDocument() }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .accessibilityFocused($a11yFocus, equals: 5)
+    }
+    private var undoButton: some View {
+        Button("Undo") { model.undo() }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .accessibilityFocused($a11yFocus, equals: 6)
+    }
+    private var redoButton: some View {
+        Button("Redo") { model.redo() }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .accessibilityFocused($a11yFocus, equals: 7)
+    }
+    private var runButton: some View {
+        Button("Run") { model.runComputeJob() }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .accessibilityFocused($a11yFocus, equals: 9)
+    }
+    private var stopButton: some View {
+        Button("Stop") { model.cancelJob() }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .accessibilityFocused($a11yFocus, equals: 10)
+    }
+    private var capsButton: some View {
+        Button("Caps") { showCaps = true }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .accessibilityFocused($a11yFocus, equals: 11)
     }
 }

@@ -16,7 +16,7 @@ origin = "path"
 [[package]]
 name = "mobile_core"
 version = "0.1.0"
-source = "sha256:6ec2c83710a518b6cbc3acb6a958697211e639741fb852ae9a4223aa6613829b"
-sha256 = "6ec2c83710a518b6cbc3acb6a958697211e639741fb852ae9a4223aa6613829b"
+source = "sha256:0c031c0bde4653115eaaa91413196ad158f4f553277bfc9bc1a5d0c97e980e6b"
+sha256 = "0c031c0bde4653115eaaa91413196ad158f4f553277bfc9bc1a5d0c97e980e6b"
 dependencies = ["dispatch_score"]
 origin = "path"

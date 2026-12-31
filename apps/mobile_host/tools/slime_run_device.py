@@ -107,13 +107,16 @@ def build_plan(target: str, app_root: Path, udid: str | None, replay_pull: str |
             commands.append(["adb", "-s", dev, "exec-out", "run-as", bundle_id, "cat", "files/slime_mobile/crash_latest.slimerun"])
             commands.append(["slime", "open", replay_pull, "--json"])
 
-    return {
+    plan: dict = {
         "target": target,
         "platform": platform,
         "bundle_id": bundle_id,
         "store_check_ok": True,
         "commands": commands,
     }
+    if replay_pull and target == "android":
+        plan["stdout_redirects"] = {"3": replay_pull}
+    return plan
 
 
 def main(argv: list[str] | None = None) -> int:

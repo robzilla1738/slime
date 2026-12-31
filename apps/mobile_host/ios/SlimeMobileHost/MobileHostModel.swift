@@ -1,25 +1,28 @@
 import AVFoundation
+import BackgroundTasks
 import CoreLocation
 import Darwin
 import Foundation
 import SwiftUI
 import UIKit
 import UserNotifications
-import BackgroundTasks
 
 /// Thin Swift host adapter over `mobile_bridge.c` + pure-Slime `libmobile_core.a`.
-/// Owns all OS capability brokers, lifecycle notifications, atomic file access,
-/// and crash-to-replay (`SLMRUN02`) export without embedding core logic in Swift.
+/// Guards all core access with `hostLock`, preserves online/offline state across
+/// snapshot restore, tracks keyboard height and location auth callbacks, and uses
+/// pre-allocated C buffers for signal-safe `SLMRUN02` crash export.
 @MainActor
 final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelegate {
-    nonisolated(unsafe) static var activeCrashPath: String?
     nonisolated(unsafe) static var sharedForCrash: OpaquePointer?
+    nonisolated(unsafe) static var crashPathC: UnsafeMutablePointer<CChar>?
+    nonisolated(unsafe) static var crashReasonC: UnsafeMutablePointer<CChar>?
 
     @Published var docText: String = ""
     @Published var dirty: Bool = false
     @Published var offline: Bool = false
     @Published var activeTab: Int = 0
     @Published var focusId: UInt32 = 4
+    @Published var keyboardInset: CGFloat = 0
     @Published var statusMessage: String = "Ready"
     @Published var jobSummary: MobileHostJobSummary = MobileHostJobSummary()
     @Published var gameSummary: MobileHostGameSummary = MobileHostGameSummary()
@@ -47,9 +50,7 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
         locationManager.delegate = self
         var cbs = MobileHostCallbacks(
             ctx: Unmanaged.passUnretained(self).toOpaque(),
-            monotonic_ns: { _ in
-                UInt64(DispatchTime.now().uptimeNanoseconds)
-            },
+            monotonic_ns: { _ in UInt64(DispatchTime.now().uptimeNanoseconds) },
             request_capability: { ctx, capId in
                 guard let ctx else { return MOBILE_CAP_DENIED }
                 let me = Unmanaged<MobileHostModel>.fromOpaque(ctx).takeUnretainedValue()
@@ -79,8 +80,9 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
             set_keyboard_visible: nil,
             capture_camera: { _, outRef, outCap in
                 guard let outRef, outCap > 0 else { return -1 }
-                let status = AVCaptureDevice.authorizationStatus(for: .video)
-                guard status == .authorized else { return -Int32(EACCES) }
+                guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+                    return -Int32(EACCES)
+                }
                 let msg = "avcapture://authorized-ready"
                 _ = msg.withCString { strncpy(outRef, $0, outCap - 1) }
                 return 0
@@ -95,8 +97,7 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
             },
             on_crash_exported: { _, pathPtr, events in
                 if let pathPtr {
-                    let path = String(cString: pathPtr)
-                    NSLog("SlimeMobileHost exported crash replay (%llu events) to %@", events, path)
+                    NSLog("SlimeMobileHost exported crash replay (%llu events) to %@", events, String(cString: pathPtr))
                 }
             }
         )
@@ -106,10 +107,11 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
                 mobile_host_create(dirPtr, platPtr, &cbs)
             }
         }
+        let crashPath = storageURL.appendingPathComponent("crash_latest.slimerun").path
+        Self.crashPathC = strdup(crashPath)
+        Self.crashReasonC = strdup("fatal_signal")
         Self.sharedForCrash = self.host
-        Self.activeCrashPath = storageURL.appendingPathComponent("crash_latest.slimerun").path
 
-        // Generate deterministic 10,000-point dataset for interactive compute view.
         var pts: [MobileHostPoint] = []
         pts.reserveCapacity(10_000)
         for i: UInt32 in 0..<10_000 {
@@ -125,9 +127,10 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
         pts[800] = MobileHostPoint(id: 5555, x: 100, y: 100, capacity: 1, closed: 0)
         self.points = pts
 
-        if let host {
-            _ = mobile_host_reopen_offline(host)
-            _ = mobile_host_recover_write(host)
+        withHost { h in
+            // Restore saved online/offline flag instead of forcing offline mode.
+            _ = mobile_host_restore_snapshot(h)
+            _ = mobile_host_recover_write(h)
         }
         refreshFromCore()
         registerSystemObservers()
@@ -137,70 +140,98 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
     deinit {
         gameTimer?.invalidate()
         for obs in observers { NotificationCenter.default.removeObserver(obs) }
-        if let host {
-            if Self.sharedForCrash == host { Self.sharedForCrash = nil }
-            mobile_host_destroy(host)
+        hostLock.lock()
+        if let h = host {
+            if Self.sharedForCrash == h { Self.sharedForCrash = nil }
+            host = nil
+            mobile_host_destroy(h)
         }
+        hostLock.unlock()
+        if let p = Self.crashPathC { free(p); Self.crashPathC = nil }
+        if let r = Self.crashReasonC { free(r); Self.crashReasonC = nil }
+    }
+
+    private func withHost<T>(_ body: (OpaquePointer) -> T) -> T? {
+        hostLock.lock()
+        defer { hostLock.unlock() }
+        guard let h = host else { return nil }
+        return body(h)
     }
 
     nonisolated static func installCrashReplayHandlers() {
-        NSSetUncaughtExceptionHandler { exc in
-            guard let host = MobileHostModel.sharedForCrash,
-                  let path = MobileHostModel.activeCrashPath else { return }
-            let reason = "objc_exception:\(exc.name.rawValue)"
-            reason.withCString { rPtr in
-                path.withCString { pPtr in
-                    _ = mobile_host_export_crash_replay(host, rPtr, pPtr)
-                }
+        NSSetUncaughtExceptionHandler { _ in
+            if let h = MobileHostModel.sharedForCrash,
+               let r = MobileHostModel.crashReasonC,
+               let p = MobileHostModel.crashPathC {
+                _ = mobile_host_export_crash_replay_signal_safe(h, r, p)
             }
         }
         for sig in [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP] {
             signal(sig) { code in
-                if let host = MobileHostModel.sharedForCrash,
-                   let path = MobileHostModel.activeCrashPath {
-                    let msg = "signal_\(code)"
-                    msg.withCString { rPtr in
-                        path.withCString { pPtr in
-                            _ = mobile_host_export_crash_replay(host, rPtr, pPtr)
-                        }
-                    }
+                if let h = MobileHostModel.sharedForCrash,
+                   let r = MobileHostModel.crashReasonC,
+                   let p = MobileHostModel.crashPathC {
+                    _ = mobile_host_export_crash_replay_signal_safe(h, r, p)
                 }
-                _exit(128 + code)
+                signal(code, SIG_DFL)
+                raise(code)
             }
         }
     }
 
     nonisolated static func performBackgroundCheckpoint() -> Bool {
-        guard let host = sharedForCrash else { return false }
-        return mobile_host_save_snapshot(host) == 0
+        guard let h = sharedForCrash else { return false }
+        return mobile_host_save_snapshot(h) == 0
     }
 
     private func registerSystemObservers() {
         let nc = NotificationCenter.default
         observers.append(nc.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                guard let self, let host = self.host else { return }
-                mobile_host_set_lifecycle(host, 4) // LIFE_LOW_MEMORY
-                mobile_host_set_battery_pressure(host, 3) // CRITICAL
-                _ = mobile_host_save_snapshot(host)
+                guard let self else { return }
+                self.withHost { h in
+                    mobile_host_set_lifecycle(h, 4)
+                    mobile_host_set_battery_pressure(h, 3)
+                    _ = mobile_host_save_snapshot(h)
+                }
                 self.statusMessage = "Paused job due to low memory"
                 self.refreshFromCore()
             }
         })
         observers.append(nc.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.syncThermalPressure()
-            }
+            Task { @MainActor in self?.syncThermalPressure() }
         })
         observers.append(nc.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.syncThermalPressure()
-            }
+            Task { @MainActor in self?.syncThermalPressure() }
+        })
+        observers.append(nc.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) { [weak self] note in
+            let endFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue ?? .zero
+            let screenH = UIScreen.main.bounds.height
+            let inset = max(0, screenH - endFrame.origin.y)
+            Task { @MainActor in self?.keyboardInset = inset }
+        })
+        observers.append(nc.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.keyboardInset = 0 }
         })
     }
 
+    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let status: UInt32
+        switch manager.authorizationStatus {
+        case .authorizedWhenInUse, .authorizedAlways: status = MOBILE_CAP_GRANTED
+        case .denied: status = MOBILE_CAP_DENIED
+        case .restricted: status = MOBILE_CAP_RESTRICTED
+        case .notDetermined: status = MOBILE_CAP_UNKNOWN
+        @unknown default: status = MOBILE_CAP_UNAVAILABLE
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.withHost { h in _ = mobile_host_cap_set(h, MOBILE_CAP_LOCATION, status) }
+            self.refreshFromCore()
+        }
+    }
+
     private func syncThermalPressure() {
-        guard let host else { return }
         let level: UInt32
         switch ProcessInfo.processInfo.thermalState {
         case .nominal: level = ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 0
@@ -209,27 +240,33 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
         case .critical: level = 3
         @unknown default: level = 1
         }
-        mobile_host_set_battery_pressure(host, level)
+        withHost { h in mobile_host_set_battery_pressure(h, level) }
         refreshFromCore()
     }
 
     func handleScenePhase(_ phase: ScenePhase) {
-        guard let host else { return }
         switch phase {
         case .active:
-            mobile_host_set_lifecycle(host, 0)
-            _ = mobile_host_recover_write(host)
+            withHost { h in
+                mobile_host_set_lifecycle(h, 0)
+                _ = mobile_host_recover_write(h)
+            }
             syncThermalPressure()
             statusMessage = offline ? "Offline — local state preserved" : "Active"
         case .inactive:
-            mobile_host_set_lifecycle(host, 1)
-            _ = mobile_host_save_snapshot(host)
+            withHost { h in
+                mobile_host_set_lifecycle(h, 1)
+                _ = mobile_host_save_snapshot(h)
+            }
         case .background:
-            mobile_host_set_lifecycle(host, 2)
-            _ = mobile_host_save_snapshot(host)
-            var csum: UInt64 = 0
-            if mobile_host_doc_dirty(host) != 0 {
-                _ = mobile_host_save_atomic(host, MOBILE_FAULT_NONE, &csum)
+            withHost { h in
+                mobile_host_set_lifecycle(h, 2)
+                var csum: UInt64 = 0
+                if mobile_host_doc_dirty(h) != 0 {
+                    _ = mobile_host_save_atomic(h, MOBILE_FAULT_NONE, &csum)
+                }
+                // Save snapshot AFTER atomic flush so dirty=0 is persisted accurately.
+                _ = mobile_host_save_snapshot(h)
             }
         @unknown default:
             break
@@ -238,129 +275,150 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
     }
 
     func updateViewport(size: CGSize, safeArea: EdgeInsets, keyboardInset: CGFloat) {
-        guard let host else { return }
         let orient: UInt32 = size.width > size.height ? 1 : 0
-        mobile_host_on_rotation(host, Float(size.width), Float(size.height), orient)
         let fscale = Float(UIFontMetrics.default.scaledValue(for: 16.0) / 16.0)
+        withHost { h in
+            mobile_host_on_rotation(h, Float(size.width), Float(size.height), orient)
+            focusId = mobile_host_focus_get(h)
+        }
         layoutBox = mobile_host_compute_layout(
             Float(size.width), Float(size.height),
             Float(safeArea.top), Float(safeArea.bottom),
             Float(safeArea.leading), Float(safeArea.trailing),
             Float(keyboardInset), fscale, orient
         )
-        focusId = mobile_host_focus_get(host)
     }
 
     func insertText(_ text: String) {
-        guard let host else { return }
         let bytes = Array(text.utf8)
-        let rc = bytes.withUnsafeBufferPointer { buf in
-            mobile_host_doc_insert(host, buf.baseAddress, buf.count)
-        }
+        let rc = withHost { h in
+            bytes.withUnsafeBufferPointer { buf in
+                mobile_host_doc_insert(h, buf.baseAddress, buf.count)
+            }
+        } ?? 2
         statusMessage = rc == 0 ? "Edited" : "Edit rejected (code \(rc))"
         refreshFromCore()
     }
 
     func replaceFromEditor(_ next: String) {
-        guard next != docText, let host else { return }
-        if next.hasPrefix(docText) {
-            let suffix = String(next.dropFirst(docText.count))
-            insertText(suffix)
-        } else if docText.hasPrefix(next) && docText.count - next.count == 1 {
-            _ = mobile_host_doc_backspace(host)
-            refreshFromCore()
-        } else {
-            // Reset document deterministically by backing out existing scalars.
-            var scratch = [UInt8](repeating: 0, count: Int(MOBILE_DOC_CAP))
-            while true {
-                let remaining = scratch.withUnsafeMutableBufferPointer { ptr in
-                    mobile_host_doc_read(host, ptr.baseAddress, ptr.count)
-                }
-                if remaining == 0 { break }
-                _ = mobile_host_doc_backspace(host)
-            }
-            insertText(next)
+        guard next != docText else { return }
+        let oldBytes = Array(docText.utf8)
+        let newBytes = Array(next.utf8)
+        // Compute longest UTF-8 scalar-aligned common prefix & suffix.
+        var prefix = 0
+        while prefix < oldBytes.count && prefix < newBytes.count && oldBytes[prefix] == newBytes[prefix] {
+            prefix += 1
         }
+        while prefix > 0 && (oldBytes[prefix] & 0xc0) == 0x80 { prefix -= 1 }
+        var suffix = 0
+        while suffix < (oldBytes.count - prefix) && suffix < (newBytes.count - prefix) &&
+                oldBytes[oldBytes.count - 1 - suffix] == newBytes[newBytes.count - 1 - suffix] {
+            suffix += 1
+        }
+        while suffix > 0 && (newBytes[newBytes.count - suffix] & 0xc0) == 0x80 { suffix -= 1 }
+
+        let oldTailEnd = oldBytes.count - suffix
+        let insertSlice = Array(newBytes[prefix..<(newBytes.count - suffix)])
+        let rc: UInt32 = withHost { h in
+            _ = mobile_host_doc_set_cursor(h, UInt32(oldTailEnd))
+            var pos = oldTailEnd
+            while pos > prefix {
+                let brc = mobile_host_doc_backspace(h)
+                if brc != 0 { return brc }
+                pos -= 1
+                while pos > prefix && (oldBytes[pos] & 0xc0) == 0x80 { pos -= 1 }
+            }
+            if insertSlice.isEmpty { return 0 }
+            return insertSlice.withUnsafeBufferPointer { buf in
+                mobile_host_doc_insert(h, buf.baseAddress, buf.count)
+            }
+        } ?? 2
+        statusMessage = rc == 0 ? "Edited" : "Edit rejected (code \(rc))"
+        refreshFromCore()
     }
 
     func saveDocument() {
-        guard let host else { return }
-        var csum: UInt64 = 0
-        let rc = mobile_host_save_atomic(host, MOBILE_FAULT_NONE, &csum)
-        _ = mobile_host_save_snapshot(host)
+        let rc = withHost { h -> Int32 in
+            var csum: UInt64 = 0
+            let s = mobile_host_save_atomic(h, MOBILE_FAULT_NONE, &csum)
+            _ = mobile_host_save_snapshot(h)
+            return s
+        } ?? -1
         statusMessage = rc == 0 ? "Saved atomically" : "Save error \(rc)"
         refreshFromCore()
     }
 
     func undo() {
-        guard let host else { return }
-        statusMessage = mobile_host_doc_undo(host) == 0 ? "Undid edit" : "Nothing to undo"
+        let rc = withHost { h in mobile_host_doc_undo(h) } ?? 4
+        statusMessage = rc == 0 ? "Undid edit" : "Nothing to undo"
         refreshFromCore()
     }
 
     func redo() {
-        guard let host else { return }
-        statusMessage = mobile_host_doc_redo(host) == 0 ? "Redid edit" : "Nothing to redo"
+        let rc = withHost { h in mobile_host_doc_redo(h) } ?? 5
+        statusMessage = rc == 0 ? "Redid edit" : "Nothing to redo"
         refreshFromCore()
     }
 
     func setFocus(_ id: UInt32) {
-        guard let host else { return }
-        focusId = mobile_host_focus_set(host, id)
+        if let f = withHost({ h in mobile_host_focus_set(h, id) }) { focusId = f }
     }
 
     func setTab(_ tab: Int) {
-        guard let host else { return }
+        withHost { h in mobile_host_set_tab(h, UInt32(tab)) }
         activeTab = tab
-        mobile_host_set_tab(host, UInt32(tab))
         if tab == 2 { startGameLoop() } else { stopGameLoop() }
     }
 
     func runComputeJob() {
-        guard let host else { return }
-        _ = mobile_host_job_start(host, UInt32(points.count), 500, 100, 100, 50)
+        guard let h = host else { return }
+        let snapshotPoints = points
+        let lock = hostLock
+        withHost { ptr in _ = mobile_host_job_start(ptr, UInt32(snapshotPoints.count), 500, 100, 100, 50) }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.stepJobLoop()
+            Self.runJobWorker(host: h, lock: lock, points: snapshotPoints)
+            DispatchQueue.main.async { [weak self] in
+                self?.statusMessage = "Compute job finished"
+                self?.refreshFromCore()
+            }
         }
         refreshFromCore()
     }
 
-    private func stepJobLoop() {
-        guard let host else { return }
+    nonisolated private static func runJobWorker(host: OpaquePointer, lock: NSLock, points: [MobileHostPoint]) {
         points.withUnsafeBufferPointer { buf in
             while true {
-                hostLock.lock()
+                lock.lock()
                 let running = mobile_host_job_summary(host).phase == 1
                 let stepped = running ? mobile_host_job_step(host, buf.baseAddress, buf.count) : 0
-                hostLock.unlock()
+                lock.unlock()
                 if !running || stepped == 0 { break }
             }
-        }
-        DispatchQueue.main.async { [weak self] in
-            self?.statusMessage = "Compute job finished"
-            self?.refreshFromCore()
         }
     }
 
     func simulateDeviceLoss() {
-        guard let host else { return }
-        mobile_host_on_device_loss(host)
-        _ = mobile_host_resume_job_fallback(host)
+        withHost { h in
+            mobile_host_on_device_loss(h)
+            _ = mobile_host_resume_job_fallback(h)
+        }
         statusMessage = "Switched to CPU fallback after device loss"
         refreshFromCore()
     }
 
     func cancelJob() {
-        guard let host else { return }
-        mobile_host_job_cancel(host)
+        withHost { h in mobile_host_job_cancel(h) }
         statusMessage = "Job cancelled"
         refreshFromCore()
     }
 
     func stepGame(touchXNorm: Float) {
-        guard let host else { return }
-        _ = mobile_host_game_step(host, touchXNorm, 16)
-        gameSummary = mobile_host_game_summary(host)
+        if let gs = withHost({ h -> MobileHostGameSummary in
+            _ = mobile_host_game_step(h, touchXNorm, 16)
+            return mobile_host_game_summary(h)
+        }) {
+            gameSummary = gs
+        }
     }
 
     private func startGameLoop() {
@@ -379,40 +437,41 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
     }
 
     func requestCapability(_ capId: UInt32) {
-        guard let host else { return }
         switch capId {
         case MOBILE_CAP_CAMERA:
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 Task { @MainActor in
-                    guard let self, let host = self.host else { return }
-                    mobile_host_cap_set(host, capId, granted ? MOBILE_CAP_GRANTED : MOBILE_CAP_DENIED)
-                    self.refreshFromCore()
+                    self?.withHost { h in
+                        _ = mobile_host_cap_set(h, capId, granted ? MOBILE_CAP_GRANTED : MOBILE_CAP_DENIED)
+                    }
+                    self?.refreshFromCore()
                 }
             }
         case MOBILE_CAP_LOCATION:
+            // Actual grant arrives asynchronously in locationManagerDidChangeAuthorization.
             locationManager.requestWhenInUseAuthorization()
-            _ = mobile_host_cap_request(host, capId)
         case MOBILE_CAP_NOTIFICATIONS:
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { [weak self] ok, _ in
                 Task { @MainActor in
-                    guard let self, let host = self.host else { return }
-                    mobile_host_cap_set(host, capId, ok ? MOBILE_CAP_GRANTED : MOBILE_CAP_DENIED)
-                    self.refreshFromCore()
+                    self?.withHost { h in
+                        _ = mobile_host_cap_set(h, capId, ok ? MOBILE_CAP_GRANTED : MOBILE_CAP_DENIED)
+                    }
+                    self?.refreshFromCore()
                 }
             }
         default:
-            _ = mobile_host_cap_request(host, capId)
+            withHost { h in _ = mobile_host_cap_request(h, capId) }
         }
         refreshFromCore()
     }
 
     func exportCrashReplaySample() {
-        guard let host, let path = Self.activeCrashPath else { return }
-        let rc = "user_diag_export".withCString { rPtr in
-            path.withCString { pPtr in
-                mobile_host_export_crash_replay(host, rPtr, pPtr)
+        guard let p = Self.crashPathC else { return }
+        let rc = withHost { h in
+            "user_diag_export".withCString { rPtr in
+                mobile_host_export_crash_replay(h, rPtr, p)
             }
-        }
+        } ?? -1
         statusMessage = rc == 0 ? "Exported crash_latest.slimerun" : "Replay export error \(rc)"
     }
 
@@ -442,22 +501,21 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
     }
 
     func refreshFromCore() {
-        guard let host else { return }
-        hostLock.lock()
-        defer { hostLock.unlock() }
-        var buf = [UInt8](repeating: 0, count: Int(MOBILE_DOC_CAP))
-        let n = buf.withUnsafeMutableBufferPointer { ptr in
-            mobile_host_doc_read(host, ptr.baseAddress, ptr.count)
-        }
-        docText = String(decoding: buf.prefix(n), as: UTF8.self)
-        dirty = mobile_host_doc_dirty(host) != 0
-        offline = mobile_host_get_offline(host) != 0
-        activeTab = Int(mobile_host_get_tab(host))
-        focusId = mobile_host_focus_get(host)
-        jobSummary = mobile_host_job_summary(host)
-        gameSummary = mobile_host_game_summary(host)
-        for cap: UInt32 in 0..<6 {
-            capabilityStates[cap] = mobile_host_cap_get(host, cap)
+        withHost { h in
+            var buf = [UInt8](repeating: 0, count: Int(MOBILE_DOC_CAP))
+            let n = buf.withUnsafeMutableBufferPointer { ptr in
+                mobile_host_doc_read(h, ptr.baseAddress, ptr.count)
+            }
+            docText = String(decoding: buf.prefix(n), as: UTF8.self)
+            dirty = mobile_host_doc_dirty(h) != 0
+            offline = mobile_host_get_offline(h) != 0
+            activeTab = Int(mobile_host_get_tab(h))
+            focusId = mobile_host_focus_get(h)
+            jobSummary = mobile_host_job_summary(h)
+            gameSummary = mobile_host_game_summary(h)
+            for cap: UInt32 in 0..<6 {
+                capabilityStates[cap] = mobile_host_cap_get(h, cap)
+            }
         }
     }
 }

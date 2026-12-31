@@ -9,4 +9,9 @@
     <string name="btn_undo">Undo</string>
     <string name="btn_redo">Redo</string>
     <string name="btn_caps">Caps</string>
+    <string name="tab_notes">Notes</string>
+    <string name="tab_compute">Compute</string>
+    <string name="tab_game">Game</string>
+    <string name="btn_run_job">Run</string>
+    <string name="btn_cancel_job">Stop</string>
 </resources>

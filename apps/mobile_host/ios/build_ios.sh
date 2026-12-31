@@ -9,12 +9,13 @@ slime_bin="${SLIME_BIN:-$root/target/release/slime}"
 mode="${1:---host-checks}"
 
 echo "Building pure-Slime mobile_core C library..."
-lock_flag=""
 if [ -f "$root/packages/mobile_core/slime.lock" ]; then
-    lock_flag="--locked"
+    "$slime_bin" build "$root/packages/mobile_core" \
+        --lib --release --target c --locked --out "$out"
+else
+    "$slime_bin" build "$root/packages/mobile_core" \
+        --lib --release --target c --out "$out"
 fi
-"$slime_bin" build "$root/packages/mobile_core" \
-    --lib --release --target c $lock_flag --out "$out"
 
 case "$mode" in
 --host-checks)

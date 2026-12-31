@@ -13,16 +13,19 @@ extern "C" {
  * Portable C11 mobile host boundary shared by the iOS SwiftUI/UIKit host and
  * the Android Kotlin/JNI host.
  *
- * Wraps the pure-Slime `libmobile_core.a` archive (`packages/mobile_core`,
- * `capabilities = []`) with explicit platform callbacks, crash-safe atomic
- * writes (with deterministic fault-injection stages for suspend-during-write
- * verification), and a genuine `SLMRUN02` crash-to-replay writer readable by
- * `slime open <crash.slimerun>` on the desk.
+ * Error contract:
+ * - Functions returning `uint32_t` return Slime core status codes (`0` = OK,
+ *   `1` = ERR_FULL, `2` = ERR_BOUNDS, `3` = ERR_INVALID_UTF8, `4` = ERR_NO_UNDO,
+ *   `5` = ERR_NO_REDO, `6` = ERR_BAD_SNAPSHOT, `7` = ERR_CHECKSUM,
+ *   `8` = ERR_CAP_DENIED, `9` = ERR_WRITE_CONFLICT, `10` = ERR_JOB_NOT_RUNNING).
+ * - Functions returning `int` return `0` on success or negative POSIX errno
+ *   (`-EINVAL`, `-EACCES`, `-ENOENT`, `-EIO`, `-EFBIG`, `-EBADMSG`,
+ *   `-ECANCELED`, `-ENAMETOOLONG`, `-EBUSY`, `-ENOSYS`).
  */
 
 #define MOBILE_RING_CAP 64u
 #define MOBILE_DOC_CAP 1024u
-#define MOBILE_SNAP_MAX 2048u
+#define MOBILE_SNAP_MAX 12288u
 #define MOBILE_PATH_MAX 512u
 
 /* Atomic write fault-injection stages (0 = normal). */
@@ -80,17 +83,17 @@ typedef struct MobileHostCallbacks {
     void (*on_crash_exported)(void *ctx, const char *slimerun_path, uint64_t event_count);
 } MobileHostCallbacks;
 
-/* Opaque handle holding the embedded Slime MobileState plus ring recorder. */
 typedef struct MobileHost MobileHost;
 
 MobileHost *mobile_host_create(const char *storage_dir, const char *platform_name, const MobileHostCallbacks *cbs);
 void mobile_host_destroy(MobileHost *host);
 
-/* Document operations. */
+/* Document operations (return Slime status codes). */
 uint32_t mobile_host_doc_insert(MobileHost *host, const uint8_t *utf8, size_t len);
 uint32_t mobile_host_doc_backspace(MobileHost *host);
 uint32_t mobile_host_doc_undo(MobileHost *host);
 uint32_t mobile_host_doc_redo(MobileHost *host);
+uint32_t mobile_host_doc_set_cursor(MobileHost *host, uint32_t pos);
 size_t mobile_host_doc_read(const MobileHost *host, uint8_t *out, size_t cap);
 uint64_t mobile_host_doc_checksum(const MobileHost *host);
 uint32_t mobile_host_doc_dirty(const MobileHost *host);
@@ -99,15 +102,16 @@ uint32_t mobile_host_doc_saved_revision(const MobileHost *host);
 uint32_t mobile_host_doc_line_count(const MobileHost *host);
 uint32_t mobile_host_doc_search_count(const MobileHost *host, const uint8_t *needle, size_t len);
 
-/* Crash-safe atomic persistence + suspend-during-write recovery. */
+/* Crash-safe atomic persistence + suspend-during-write recovery (negative POSIX errnos). */
 int mobile_host_save_atomic(MobileHost *host, int fault_stage, uint64_t *out_disk_checksum);
 int mobile_host_load_saved_doc(MobileHost *host, uint8_t *out, size_t cap, size_t *out_len);
 uint32_t mobile_host_recover_write(MobileHost *host);
 
-/* Snapshot save/restore (exact SLMMOB01 bytes shared across iOS & Android). */
+/* Snapshot save/restore (exact SLMMOB01 v2 bytes shared across iOS & Android). */
 size_t mobile_host_snapshot_encode(const MobileHost *host, uint8_t *out, size_t cap);
 uint32_t mobile_host_snapshot_decode(MobileHost *host, const uint8_t *data, size_t len);
 int mobile_host_save_snapshot(MobileHost *host);
+int mobile_host_restore_snapshot(MobileHost *host);
 int mobile_host_reopen_offline(MobileHost *host);
 
 /* Lifecycle, rotation, battery pressure, device loss & offline mode. */
@@ -199,10 +203,11 @@ int mobile_host_location_read(MobileHost *host, double *out_lat, double *out_lon
 /* Crash-to-replay SLMRUN02 flight recorder. */
 void mobile_host_record_event(MobileHost *host, uint16_t kind, const char *request_id, const char *label, uint64_t code);
 int mobile_host_export_crash_replay(MobileHost *host, const char *reason, const char *out_path);
+int mobile_host_export_crash_replay_signal_safe(MobileHost *host, const char *reason, const char *out_path);
 uint64_t mobile_host_trace_count(const MobileHost *host);
 uint64_t mobile_host_fnv1a64(const uint8_t *data, size_t len);
 
-/* Standalone SLMRUN02 encoding helper used by both crash handler & tests. */
+/* Atomic SLMRUN02 encoding helper used by both crash handler & tests. */
 int mobile_slimerun_write_file(
     const char *out_path,
     const char *platform_name,

@@ -270,14 +270,94 @@ int main(int argc, char **argv) {
     snap[sn / 2] ^= 0x01u;
     assert(mobile_host_snapshot_decode(re, snap, sn) == 7u); /* ERR_CHECKSUM */
 
-    /* 8. Crash-to-replay SLMRUN02 export */
+    /* 8. Crash-to-replay SLMRUN02 export + R2 ring-wrap uncovered_head check */
+    for (int i = 0; i < 80; i++) {
+        mobile_host_record_event(h, MOBILE_EV_CAP_CALL, "wrap", "tick", (uint64_t)i);
+    }
     assert(mobile_host_export_crash_replay(h, "simulated_sigabrt_low_mem", crash_path) == 0);
-    assert(fp.crash_cb_count == 1 && fp.crash_events > 0);
+    assert(fp.crash_cb_count == 1 && fp.crash_events == MOBILE_RING_CAP);
     FILE *cf = fopen(crash_path, "rb");
     assert(cf != NULL);
     uint8_t magic[8] = { 0 };
     assert(fread(magic, 1, 8, cf) == 8 && memcmp(magic, "SLMRUN02", 8) == 0);
+    char hdr_probe[1280] = { 0 };
+    (void)fseek(cf, 20, SEEK_SET);
+    size_t hr = fread(hdr_probe, 1, sizeof(hdr_probe) - 1, cf);
+    hdr_probe[hr] = '\0';
+    assert(strstr(hdr_probe, "\"uncovered_head\"") != NULL);
     fclose(cf);
+
+    /* R2 regressions: long path -ENAMETOOLONG, empty-doc orphan tmp, v2 full snapshot,
+     * restore_snapshot preserving online mode, null guards, and tight safe area. */
+    char long_dir[MOBILE_PATH_MAX];
+    memset(long_dir, 'a', sizeof(long_dir) - 1);
+    long_dir[sizeof(long_dir) - 1] = '\0';
+    assert(mobile_host_create(long_dir, "too-long", &cbs) == NULL);
+    assert(mobile_host_save_atomic(NULL, 0, NULL) == -EINVAL);
+    assert(mobile_host_doc_insert(NULL, NULL, 0) == 2u);
+
+    /* Empty-doc orphan tmp file must NOT be falsely promoted on recovery. */
+    char empty_dir[MOBILE_PATH_MAX];
+    snprintf(empty_dir, sizeof(empty_dir), "%s/empty_case", dir);
+    mkdir(empty_dir, 0700);
+    MobileHost *eh = mobile_host_create(empty_dir, "empty", &cbs);
+    assert(eh != NULL);
+    assert(mobile_host_save_atomic(eh, MOBILE_FAULT_MID_TEMP, &disk_csum) == -ECANCELED);
+    assert(mobile_host_recover_write(eh) == 0u);
+    assert(mobile_host_doc_dirty(eh) == 1u);
+    mobile_host_destroy(eh);
+
+    /* Full SLMMOB01 v2 round-trip preserves job query, caps, undo ring, game state, and online flag. */
+    char rt_dir[MOBILE_PATH_MAX];
+    snprintf(rt_dir, sizeof(rt_dir), "%s/rt_v2", dir);
+    mkdir(rt_dir, 0700);
+    MobileHost *src = mobile_host_create(rt_dir, "v2", &cbs);
+    assert(mobile_host_doc_insert(src, (const uint8_t *)"one", 3) == 0u);
+    assert(mobile_host_doc_insert(src, (const uint8_t *)"two", 3) == 0u);
+    assert(mobile_host_job_start(src, 1000, 100, 123, 456, 78) == 0u);
+    assert(mobile_host_cap_set(src, MOBILE_CAP_CAMERA, MOBILE_CAP_GRANTED) == 0u);
+    assert(mobile_host_cap_set(src, MOBILE_CAP_FILES, MOBILE_CAP_DENIED) == 0u);
+    assert(mobile_host_game_step(src, 0.3f, 16u) == 1u);
+    mobile_host_set_offline(src, 0);
+    assert(mobile_host_save_snapshot(src) == 0);
+    MobileHost *dst = mobile_host_create(rt_dir, "v2-dst", &cbs);
+    assert(mobile_host_restore_snapshot(dst) == 0);
+    assert(mobile_host_get_offline(dst) == 0u);
+    assert(mobile_host_cap_get(dst, MOBILE_CAP_CAMERA) == MOBILE_CAP_GRANTED);
+    assert(mobile_host_cap_get(dst, MOBILE_CAP_FILES) == MOBILE_CAP_DENIED);
+    assert(mobile_host_doc_undo(dst) == 0u);
+    assert_doc_eq(dst, "one");
+    assert(mobile_host_game_summary(dst).ticks == 1u);
+    /* Verify job query (123, 456, r=78) and chunk size survived SLMMOB01 v2 round-trip. */
+    MobileHostPoint qpts[1000];
+    memset(qpts, 0, sizeof(qpts));
+    qpts[10] = (MobileHostPoint){ .id = 999, .x = 123, .y = 456, .capacity = 1, .closed = 0 };
+    assert(mobile_host_job_step(dst, qpts, 1000) == 100u);
+    MobileHostJobSummary djs = mobile_host_job_summary(dst);
+    assert(djs.best_id == 999u && djs.best_distance == 0u && djs.eligible_count == 1u);
+    mobile_host_destroy(dst);
+    mobile_host_destroy(src);
+
+    /* Oversize saved document must return -EFBIG rather than silently truncating. */
+    char big_dir[MOBILE_PATH_MAX];
+    snprintf(big_dir, sizeof(big_dir), "%s/big_case", dir);
+    mkdir(big_dir, 0700);
+    char big_note[MOBILE_PATH_MAX];
+    snprintf(big_note, sizeof(big_note), "%s/note.txt", big_dir);
+    FILE *bf = fopen(big_note, "wb");
+    assert(bf != NULL);
+    uint8_t pad[MOBILE_DOC_CAP + 1];
+    memset(pad, 'x', sizeof(pad));
+    assert(fwrite(pad, 1, sizeof(pad), bf) == sizeof(pad));
+    fclose(bf);
+    MobileHost *bh = mobile_host_create(big_dir, "big", &cbs);
+    assert(mobile_host_load_saved_doc(bh, saved_buf, MOBILE_DOC_CAP, &saved_len) == -EFBIG);
+    mobile_host_destroy(bh);
+
+    /* Tight safe area never overflows right margin. */
+    MobileHostLayout tight = mobile_host_compute_layout(280, 480, 0, 0, 70, 70, 0, 2.5f, 0);
+    assert(tight.header.x + tight.header.w <= 210.01f);
+    assert(tight.cap_btn.x + tight.cap_btn.w <= 210.01f);
 
     /* 9. Cold-start latency probe (100 create+init+first-layout+destroy cycles) */
     double samples_ms[100];
