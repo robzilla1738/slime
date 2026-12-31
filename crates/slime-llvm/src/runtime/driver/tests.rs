@@ -195,3 +195,24 @@ fn find_windows_accesskit_prefers_flat_prefix_and_handles_release_layout() -> st
     );
     fs::remove_dir_all(&base)
 }
+
+#[test]
+fn ir_needs_libm_skips_pure_integer_programs_and_detects_math_refs() {
+    let empty_cr: Vec<std::path::PathBuf> = Vec::new();
+    let pure_ir = "define i32 @main() { ret i32 0 }\n";
+    let pure_syms = super::ir_referenced_symbols(pure_ir);
+    assert!(!super::ir_needs_libm(&pure_syms, &empty_cr, None));
+    assert!(!super::ir_needs_libm(&pure_syms, &empty_cr, Some("int main(void) { return 0; }")));
+
+    let pow_ir = "declare double @llvm.pow.f64(double, double)\ndefine double @f(double %x) { %r = call double @llvm.pow.f64(double %x, double 2.0) ret double %r }\n";
+    assert!(super::ir_needs_libm(&super::ir_referenced_symbols(pow_ir), &empty_cr, None));
+
+    let sin_ir = "declare double @sin(double)\ndefine double @f(double %x) { %r = call double @sin(double %x) ret double %r }\n";
+    assert!(super::ir_needs_libm(&super::ir_referenced_symbols(sin_ir), &empty_cr, None));
+
+    let cr_ir = "declare double @__slime_cr_sin(double)\ndefine double @f(double %x) { %r = call double @__slime_cr_sin(double %x) ret double %r }\n";
+    assert!(super::ir_needs_libm(&super::ir_referenced_symbols(cr_ir), &empty_cr, None));
+
+    assert!(super::ir_needs_libm(&pure_syms, &[std::path::PathBuf::from("cr.o")], None));
+    assert!(super::ir_needs_libm(&pure_syms, &empty_cr, Some("#include <math.h>\n")));
+}

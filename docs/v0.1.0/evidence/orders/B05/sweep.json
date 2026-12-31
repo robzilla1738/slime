@@ -3,8 +3,8 @@
     {
       "class_totals": {
         "application": 0,
-        "asset": 7119,
-        "container_overhead": 25694,
+        "asset": 6863,
+        "container_overhead": 25998,
         "debug_payload": 0,
         "dynamic_library": 0,
         "font": 0,
@@ -12,7 +12,7 @@
         "private_dependency": 0,
         "release_runtime": 0,
         "shader": 0,
-        "unassigned": 70071
+        "unassigned": 69687
       },
       "dynamic_libs": [
         "libm.so.6",
@@ -20,20 +20,22 @@
         "libc.so.6",
         "ld-linux-x86-64.so.2"
       ],
-      "gzip_bytes": 51743,
+      "gzip_bytes": 51815,
       "loader": "/lib64/ld-linux-x86-64.so.2",
       "name": "dispatch",
       "ok": true,
       "path": "apps/dispatch/server/dispatch.slime",
-      "raw_bytes": 102912,
+      "raw_bytes": 102576,
+      "shipped_sidecar_bytes": 0,
+      "shipped_total_bytes": 102576,
       "target": "native",
-      "unassigned_bytes": 70071
+      "unassigned_bytes": 69687
     },
     {
       "class_totals": {
         "application": 0,
-        "asset": 11620,
-        "container_overhead": 26232,
+        "asset": 9108,
+        "container_overhead": 26648,
         "debug_payload": 0,
         "dynamic_library": 0,
         "font": 0,
@@ -41,7 +43,7 @@
         "private_dependency": 0,
         "release_runtime": 0,
         "shader": 0,
-        "unassigned": 93592
+        "unassigned": 92808
       },
       "dynamic_libs": [
         "libm.so.6",
@@ -49,20 +51,22 @@
         "libc.so.6",
         "ld-linux-x86-64.so.2"
       ],
-      "gzip_bytes": 62905,
+      "gzip_bytes": 62527,
       "loader": "/lib64/ld-linux-x86-64.so.2",
       "name": "shop",
       "ok": true,
       "path": "apps/slime_shop/server/main.slime",
-      "raw_bytes": 131472,
+      "raw_bytes": 128592,
+      "shipped_sidecar_bytes": 0,
+      "shipped_total_bytes": 128592,
       "target": "native",
-      "unassigned_bytes": 93592
+      "unassigned_bytes": 92808
     },
     {
       "class_totals": {
         "application": 0,
-        "asset": 7919,
-        "container_overhead": 42147,
+        "asset": 7467,
+        "container_overhead": 42527,
         "debug_payload": 0,
         "dynamic_library": 0,
         "font": 0,
@@ -70,7 +74,7 @@
         "private_dependency": 0,
         "release_runtime": 0,
         "shader": 0,
-        "unassigned": 240498
+        "unassigned": 239698
       },
       "dynamic_libs": [
         "libm.so.6",
@@ -78,18 +82,20 @@
         "libc.so.6",
         "ld-linux-x86-64.so.2"
       ],
-      "gzip_bytes": 135687,
+      "gzip_bytes": 135651,
       "loader": "/lib64/ld-linux-x86-64.so.2",
       "name": "order_service",
       "ok": true,
       "path": "apps/order_service/slime_native/src/main.slime",
-      "raw_bytes": 290592,
+      "raw_bytes": 289720,
+      "shipped_sidecar_bytes": 0,
+      "shipped_total_bytes": 289720,
       "target": "native",
-      "unassigned_bytes": 240498
+      "unassigned_bytes": 239698
     },
     {
       "class_totals": {
-        "application": 27276,
+        "application": 27273,
         "asset": 34,
         "container_overhead": 738,
         "debug_payload": 0,
@@ -102,12 +108,14 @@
         "unassigned": 0
       },
       "dynamic_libs": [],
-      "gzip_bytes": 10800,
+      "gzip_bytes": 10801,
       "loader": null,
       "name": "lens_core",
       "ok": true,
       "path": "packages/lens_core/src/lib.slime",
-      "raw_bytes": 28428,
+      "raw_bytes": 28425,
+      "shipped_sidecar_bytes": 0,
+      "shipped_total_bytes": 28425,
       "target": "web",
       "unassigned_bytes": 0
     },
@@ -132,36 +140,40 @@
       "ok": true,
       "path": "packages/order_policy/src/lib.slime",
       "raw_bytes": 734,
+      "shipped_sidecar_bytes": 0,
+      "shipped_total_bytes": 734,
       "target": "web",
       "unassigned_bytes": 0
     },
     {
       "class_totals": {
-        "application": 17504,
+        "application": 17822,
         "asset": 4273,
-        "container_overhead": 725,
+        "container_overhead": 705,
         "debug_payload": 0,
         "dynamic_library": 0,
         "font": 0,
         "host_glue": 0,
         "private_dependency": 0,
-        "release_runtime": 9279,
+        "release_runtime": 9245,
         "shader": 14583,
         "unassigned": 0
       },
       "dynamic_libs": [],
-      "gzip_bytes": 17053,
+      "gzip_bytes": 16835,
       "loader": null,
       "name": "slime_asteroids",
       "ok": true,
       "path": "apps/slime_asteroids/main.slime",
-      "raw_bytes": 29432,
+      "raw_bytes": 29696,
+      "shipped_sidecar_bytes": 16932,
+      "shipped_total_bytes": 46628,
       "target": "web",
       "unassigned_bytes": 0
     },
     {
       "class_totals": {
-        "application": 5706,
+        "application": 4892,
         "asset": 6601,
         "container_overhead": 343,
         "debug_payload": 0,
@@ -174,12 +186,14 @@
         "unassigned": 0
       },
       "dynamic_libs": [],
-      "gzip_bytes": 13634,
+      "gzip_bytes": 13493,
       "loader": null,
       "name": "slime_synth",
       "ok": true,
       "path": "apps/slime_synth/main.slime",
-      "raw_bytes": 22019,
+      "raw_bytes": 21205,
+      "shipped_sidecar_bytes": 0,
+      "shipped_total_bytes": 21205,
       "target": "web",
       "unassigned_bytes": 0
     }
@@ -188,45 +202,55 @@
     {
       "path": "examples/01_hello_math.slime",
       "web": {
-        "gzip_bytes": 743,
+        "gzip_bytes": 732,
         "ok": true,
-        "raw_bytes": 1290,
+        "raw_bytes": 1219,
+        "shipped_sidecar_bytes": 0,
+        "shipped_total_bytes": 1219,
         "unassigned_bytes": 0
       }
     },
     {
       "path": "examples/02_particle_arena.slime",
       "web": {
-        "gzip_bytes": 2903,
+        "gzip_bytes": 2802,
         "ok": true,
-        "raw_bytes": 7219,
+        "raw_bytes": 6789,
+        "shipped_sidecar_bytes": 0,
+        "shipped_total_bytes": 6789,
         "unassigned_bytes": 0
       }
     },
     {
       "path": "examples/03_audio_synth.slime",
       "web": {
-        "gzip_bytes": 7561,
+        "gzip_bytes": 7580,
         "ok": true,
-        "raw_bytes": 13403,
+        "raw_bytes": 13593,
+        "shipped_sidecar_bytes": 0,
+        "shipped_total_bytes": 13593,
         "unassigned_bytes": 0
       }
     },
     {
       "path": "examples/05_web_physics_lib.slime",
       "web": {
-        "gzip_bytes": 1020,
+        "gzip_bytes": 1015,
         "ok": true,
-        "raw_bytes": 1774,
+        "raw_bytes": 1664,
+        "shipped_sidecar_bytes": 0,
+        "shipped_total_bytes": 1664,
         "unassigned_bytes": 0
       }
     },
     {
       "path": "examples/06_indexed_mesh.slime",
       "web": {
-        "gzip_bytes": 680,
+        "gzip_bytes": 735,
         "ok": true,
-        "raw_bytes": 1626,
+        "raw_bytes": 1417,
+        "shipped_sidecar_bytes": 0,
+        "shipped_total_bytes": 1417,
         "unassigned_bytes": 0
       }
     },
@@ -236,6 +260,8 @@
         "gzip_bytes": 150,
         "ok": true,
         "raw_bytes": 149,
+        "shipped_sidecar_bytes": 0,
+        "shipped_total_bytes": 149,
         "unassigned_bytes": 0
       }
     },
@@ -245,6 +271,8 @@
         "gzip_bytes": 113,
         "ok": true,
         "raw_bytes": 101,
+        "shipped_sidecar_bytes": 0,
+        "shipped_total_bytes": 101,
         "unassigned_bytes": 0
       }
     }
@@ -255,7 +283,7 @@
       "class_totals": {
         "application": 0,
         "asset": 12,
-        "container_overhead": 4498,
+        "container_overhead": 4282,
         "debug_payload": 0,
         "dynamic_library": 0,
         "font": 0,
@@ -266,13 +294,12 @@
         "unassigned": 278
       },
       "dynamic_libs": [
-        "libm.so.6",
         "libc.so.6"
       ],
-      "gzip_bytes": 1633,
+      "gzip_bytes": 1511,
       "loader": "/lib64/ld-linux-x86-64.so.2",
       "passed": true,
-      "raw_bytes": 4816
+      "raw_bytes": 4600
     },
     "web": {
       "cap_bytes": 181,
@@ -298,12 +325,12 @@
   },
   "metadata": {
     "clang": "Ubuntu clang version 23.1.8 (++20261215074230+8bd1f7f0e771-1~exp1~20261215074251.108)",
-    "compiler_bytes": 44132136,
-    "compiler_path": "/tmp/b05/target/release/slime",
-    "compiler_sha256": "d4447837d77c9deecd910d9e468c43e826ff27383ab4dc91cd1565f382f4f412",
-    "git_commit": "6194d74f724949665f67fe3d9f611d8c4ead8ce6",
+    "compiler_bytes": 146326528,
+    "compiler_path": "/workspace/target/debug/slime",
+    "compiler_sha256": "972d7497919ee7dc99c2ef9525368b7eedfe0931ba89376415448a767b572e6d",
+    "git_commit": "unknown",
     "machine": "x86_64",
-    "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
+    "platform": "Linux-6.1.190+-x86_64-with-glibc2.39",
     "python": "3.12.3",
     "wasm_ld": "Ubuntu LLD 23.1.8"
   },
@@ -311,9 +338,9 @@
     {
       "name": "s01_hello",
       "native": {
-        "gzip_bytes": 1636,
+        "gzip_bytes": 1511,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 278
       },
       "web": {
@@ -326,9 +353,9 @@
     {
       "name": "s02_const_i32",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -341,9 +368,9 @@
     {
       "name": "s03_add_param",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -356,9 +383,9 @@
     {
       "name": "s04_mul_sub",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -371,9 +398,9 @@
     {
       "name": "s05_i64_arith",
       "native": {
-        "gzip_bytes": 1635,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -386,9 +413,9 @@
     {
       "name": "s06_u32_hash",
       "native": {
-        "gzip_bytes": 1636,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -401,9 +428,9 @@
     {
       "name": "s07_u64_mix",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -416,9 +443,9 @@
     {
       "name": "s08_bool_logic",
       "native": {
-        "gzip_bytes": 1639,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -431,9 +458,9 @@
     {
       "name": "s09_if_chain",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -446,9 +473,9 @@
     {
       "name": "s10_while_sum",
       "native": {
-        "gzip_bytes": 1638,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -461,9 +488,9 @@
     {
       "name": "s11_for_range",
       "native": {
-        "gzip_bytes": 1638,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -476,9 +503,9 @@
     {
       "name": "s12_nested_loop",
       "native": {
-        "gzip_bytes": 1636,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -491,9 +518,9 @@
     {
       "name": "s13_bit_ops",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -506,9 +533,9 @@
     {
       "name": "s14_abs_i32",
       "native": {
-        "gzip_bytes": 1636,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -521,9 +548,9 @@
     {
       "name": "s15_min_max",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -536,9 +563,9 @@
     {
       "name": "s16_fib_iter",
       "native": {
-        "gzip_bytes": 1636,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -551,9 +578,9 @@
     {
       "name": "s17_fib_rec",
       "native": {
-        "gzip_bytes": 2027,
+        "gzip_bytes": 1873,
         "ok": true,
-        "raw_bytes": 5576,
+        "raw_bytes": 5328,
         "unassigned_bytes": 529
       },
       "web": {
@@ -566,9 +593,9 @@
     {
       "name": "s18_gcd",
       "native": {
-        "gzip_bytes": 1653,
+        "gzip_bytes": 1531,
         "ok": true,
-        "raw_bytes": 4848,
+        "raw_bytes": 4632,
         "unassigned_bytes": 310
       },
       "web": {
@@ -581,9 +608,9 @@
     {
       "name": "s19_collatz_steps",
       "native": {
-        "gzip_bytes": 1872,
+        "gzip_bytes": 1715,
         "ok": true,
-        "raw_bytes": 5312,
+        "raw_bytes": 5000,
         "unassigned_bytes": 397
       },
       "web": {
@@ -596,39 +623,39 @@
     {
       "name": "s20_f32_lerp",
       "native": {
-        "gzip_bytes": 1635,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
-        "gzip_bytes": 145,
+        "gzip_bytes": 126,
         "ok": true,
-        "raw_bytes": 165,
+        "raw_bytes": 103,
         "unassigned_bytes": 0
       }
     },
     {
       "name": "s21_f64_poly",
       "native": {
-        "gzip_bytes": 1640,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
-        "gzip_bytes": 181,
+        "gzip_bytes": 138,
         "ok": true,
-        "raw_bytes": 322,
+        "raw_bytes": 132,
         "unassigned_bytes": 0
       }
     },
     {
       "name": "s22_f32_clamp",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -641,9 +668,9 @@
     {
       "name": "s23_struct_pair",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -656,24 +683,24 @@
     {
       "name": "s24_struct_vec3",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
-        "gzip_bytes": 152,
+        "gzip_bytes": 119,
         "ok": true,
-        "raw_bytes": 193,
+        "raw_bytes": 104,
         "unassigned_bytes": 0
       }
     },
     {
       "name": "s25_struct_nested",
       "native": {
-        "gzip_bytes": 1636,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -686,9 +713,9 @@
     {
       "name": "s26_enum_unit",
       "native": {
-        "gzip_bytes": 1636,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -701,9 +728,9 @@
     {
       "name": "s27_enum_payload",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -716,9 +743,9 @@
     {
       "name": "s28_option_match",
       "native": {
-        "gzip_bytes": 1636,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -731,9 +758,9 @@
     {
       "name": "s29_result_ok_err",
       "native": {
-        "gzip_bytes": 1638,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -746,9 +773,9 @@
     {
       "name": "s30_result_try",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -761,9 +788,9 @@
     {
       "name": "s31_tuple_swap",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -776,9 +803,9 @@
     {
       "name": "s32_tuple_triple",
       "native": {
-        "gzip_bytes": 1638,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -791,9 +818,9 @@
     {
       "name": "s33_generic_id",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -806,9 +833,9 @@
     {
       "name": "s34_generic_phantom",
       "native": {
-        "gzip_bytes": 1636,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -821,9 +848,9 @@
     {
       "name": "s35_generic_ord",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -836,9 +863,9 @@
     {
       "name": "s36_generic_pair",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -851,9 +878,9 @@
     {
       "name": "s37_trait_impl",
       "native": {
-        "gzip_bytes": 1636,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -866,9 +893,9 @@
     {
       "name": "s38_closure_local",
       "native": {
-        "gzip_bytes": 1638,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -881,9 +908,9 @@
     {
       "name": "s39_match_guard",
       "native": {
-        "gzip_bytes": 1638,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -896,9 +923,9 @@
     {
       "name": "s40_array_sum",
       "native": {
-        "gzip_bytes": 1638,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -911,9 +938,9 @@
     {
       "name": "s41_array_mut",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -926,9 +953,9 @@
     {
       "name": "s42_helper_chain",
       "native": {
-        "gzip_bytes": 1636,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -941,9 +968,9 @@
     {
       "name": "s43_wrapping_add",
       "native": {
-        "gzip_bytes": 1635,
+        "gzip_bytes": 1514,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -956,9 +983,9 @@
     {
       "name": "s44_checked_div",
       "native": {
-        "gzip_bytes": 1635,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -971,9 +998,9 @@
     {
       "name": "s45_assert_live",
       "native": {
-        "gzip_bytes": 1636,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -986,9 +1013,9 @@
     {
       "name": "s46_dead_helper",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -1001,9 +1028,9 @@
     {
       "name": "s47_dead_generic",
       "native": {
-        "gzip_bytes": 1639,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -1016,9 +1043,9 @@
     {
       "name": "s48_multi_export",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -1031,9 +1058,9 @@
     {
       "name": "s49_switch_heavy",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {
@@ -1046,9 +1073,9 @@
     {
       "name": "s50_const_fold_guard",
       "native": {
-        "gzip_bytes": 1637,
+        "gzip_bytes": 1515,
         "ok": true,
-        "raw_bytes": 4816,
+        "raw_bytes": 4600,
         "unassigned_bytes": 285
       },
       "web": {

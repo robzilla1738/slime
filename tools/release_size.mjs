@@ -59,8 +59,13 @@ function role(name, app) {
 
 function ledger(paths, out, app) {
   // A fresh directory also catches artifacts missing from the CLI's JSON list.
+  // `.slime-native/` holds internal staging, reuse, and provenance metadata.
   const files = paths.filter(p => dirname(p) === out).map(path => basename(path));
-  assert.deepEqual(files.sort(), readdirSync(out).sort(), "unreported output");
+  const disk = readdirSync(out, { withFileTypes: true })
+    .filter(entry => !(entry.name === ".slime-native" && entry.isDirectory()))
+    .map(entry => entry.name)
+    .sort();
+  assert.deepEqual(files.sort(), disk, "unreported output");
   const entries = paths.map(path => {
     const bytes = readFileSync(path);
     const name = basename(path);
@@ -148,7 +153,7 @@ async function measure(profile, name, target = "web") {
   assert.equal(build.profile, "release");
   assert.equal(build.optimization, profile === "speed" ? "-O3" : "-Oz");
   assert.equal(build.debug_bytes, 0);
-  assert.equal(build.simd128, false);
+  assert.equal(build.simd128, target === "web" && profile === "speed");
   if (!workloads[name]) {
     const lock = readFileSync(join(source, "slime.lock"), "utf8");
     assert.equal(lock.includes('name = "lens_core"'), name !== "minimum", "dependency resolution");
