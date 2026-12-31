@@ -115,6 +115,19 @@ int main(void) {
     free(v7_evs);
     slime_task_ring_destroy(&v7);
 
+    /* slime_mcr_encode_raw must reject total > SIZE_MAX - 16u without underflowing. */
+    slime_mcr_core_t fake_cores[3];
+    memset(fake_cores, 0, sizeof(fake_cores));
+    fake_cores[0].len = (SIZE_MAX - 22u - 16u) / 64u;
+    slime_mcr_t fake_mcr;
+    memset(&fake_mcr, 0, sizeof(fake_mcr));
+    fake_mcr.core_count = 3u;
+    fake_mcr.cores = fake_cores;
+    uint8_t *ovf_buf = NULL;
+    size_t ovf_len = 0;
+    assert(slime_mcr_encode_raw(&fake_mcr, &ovf_buf, &ovf_len) == 0);
+    assert(ovf_buf == NULL && ovf_len == 0);
+
     printf("ALL runtime/slime-rt-record tests passed.\n");
     return 0;
 }

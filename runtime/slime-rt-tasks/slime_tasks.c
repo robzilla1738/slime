@@ -4541,11 +4541,10 @@ void slime_chan_get_stats(slime_chan_t *chan, slime_chan_stats_t *out_stats) {
 }
 
 int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void *out_item) {
-    if (!chan || !out_item) {
-        return -1;
-    }
+    if (!chan || !out_item) return -1;
 #if ST_HAS_FIBERS
     st_fiber_t *fib = st_get_cur_fiber();
+    if (fib && fib->pool != chan->pool) fib = NULL;
 #endif
     for (;;) {
     recv_retry: ;
@@ -4737,11 +4736,10 @@ int slime_chan_send_wait_blocking(
     const void *item,
     uint64_t deadline_ns,
     void *out_rejected) {
-    if (!chan || !item) {
-        return -1;
-    }
+    if (!chan || !item) return -1;
 #if ST_HAS_FIBERS
     st_fiber_t *fib = st_get_cur_fiber();
+    if (fib && fib->pool != chan->pool) fib = NULL;
 #endif
     for (;;) {
         slime_task_id_t wake_recv = 0;

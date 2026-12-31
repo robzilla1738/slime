@@ -288,7 +288,7 @@ int slime_mcr_encode_raw(const slime_mcr_t *m, uint8_t **out_buf, size_t *out_le
     size_t total = 8u + 2u + 4u + 8u;
     for (uint32_t i = 0; i < m->core_count; i++) {
         size_t n = m->cores[i].len;
-        if (n > (SIZE_MAX - total - 16u) / 64u) return 0;
+        if (total > SIZE_MAX - 16u || n > (SIZE_MAX - total - 16u) / 64u) return 0;
         total += 16u + n * 64u;
     }
     uint8_t *buf = (uint8_t *)malloc(total);
