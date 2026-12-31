@@ -13,6 +13,7 @@
 
 pub mod bisim;
 pub mod fuzz;
+pub mod layout;
 pub mod llvm_slice;
 pub mod smt;
 pub mod sym;
@@ -22,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ir::{Function, Module, Operand, Statement, Terminator};
 use crate::opt::PassId;
 
+pub use layout::verify_private_layout_equivalence;
 pub use llvm_slice::{check_llvm_slice_pair, summarize_llvm_slices, LlvmSliceReport, LlvmSliceSummary, LlvmSliceViolation};
 
 /// Configuration for independent optimization equivalence verification.
