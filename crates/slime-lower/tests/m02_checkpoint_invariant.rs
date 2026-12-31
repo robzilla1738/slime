@@ -100,7 +100,11 @@ pub fn series(x: f64, n: i32) -> f64 {{
             }
         }
     }
-    if overwrite {
+    if !overwrite {
+        // A scalar computed once at entry should consume no repeated frame field.
+        assert_eq!(bytes(&frame.ty), 16);
+        assert!(report.stats.window_iters > 12);
+    } else {
         assert_eq!(bytes(&frame.ty), 24);
         // Three 24-byte frames, 32 bytes of state (including gain), 8 bytes for the return value.
         let bounded = |limit| {
