@@ -700,6 +700,12 @@
     "docs/v0.1.0/evidence/orders/X04",
     "packages/mobile_core"
    ]
+  },
+  "Y08": {
+   "agent": "y08-builder",
+   "branch": "v0.1.0/work/Y08-bring-scripting-and-automation-into-the",
+   "since": "2026-12-31T00:03:33Z",
+   "until": "2026-12-31T12:03:33Z"
   }
  },
  "held": {},
