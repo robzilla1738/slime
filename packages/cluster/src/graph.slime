@@ -1,0 +1,101 @@
+//! Typed multi-node / multi-device cluster graph and exact link-byte accounting.
+
+@copy
+pub enum ClusterErrorKind {
+    Empty,
+    ShapeMismatch,
+    InvalidEdge,
+    Overflow,
+    BadMagic,
+    UnsupportedVersion,
+    Truncated,
+    StaleEpoch,
+    RankOutOfBounds,
+    DuplicateSequence,
+    NonFiniteValue,
+}
+
+@copy
+pub struct ClusterError {
+    pub kind: ClusterErrorKind,
+    pub index: usize,
+    pub code: u32,
+}
+
+@no_alloc
+pub fn cluster_err(kind: ClusterErrorKind, index: usize, code: u32) -> ClusterError {
+    ClusterError { kind: kind, index: index, code: code }
+}
+
+@copy
+pub enum DeviceKind {
+    Cpu,
+    Gpu,
+}
+
+@copy
+pub struct StageRef {
+    pub node_id: u32,
+    pub device: DeviceKind,
+    pub device_index: u32,
+}
+
+@copy
+pub struct TensorEdge {
+    pub src: StageRef,
+    pub dst: StageRef,
+    pub numel: u64,
+    pub elem_bytes: u64,
+}
+
+@copy
+pub struct LinkTraffic {
+    pub intra_device_bytes: u64,
+    pub intra_node_bytes: u64,
+    pub inter_machine_bytes: u64,
+}
+
+@no_alloc
+fn same_device(a: StageRef, b: StageRef) -> bool {
+    if a.device_index != b.device_index { return false }
+    match a.device {
+        .Cpu => match b.device { .Cpu => true, .Gpu => false },
+        .Gpu => match b.device { .Cpu => false, .Gpu => true },
+    }
+}
+
+/// Validates all edges and separates intra-device, intra-node, and inter-machine bytes.
+@no_alloc
+pub fn validate_edges(edges: [TensorEdge]) -> Result<LinkTraffic, ClusterError> {
+    let mut intra_dev = 0u64
+    let mut intra_node = 0u64
+    let mut inter = 0u64
+    let max_u64 = 0xffffffffffffffffu64
+    let mut i = 0usize
+    while i < edges.len() {
+        let e = edges[i]
+        if e.numel == 0u64 || (e.elem_bytes != 4u64 && e.elem_bytes != 8u64) {
+            return Err(cluster_err(.InvalidEdge, i, 1u32))
+        }
+        if e.numel > max_u64 / e.elem_bytes {
+            return Err(cluster_err(.Overflow, i, 2u32))
+        }
+        let b = e.numel * e.elem_bytes
+        if e.src.node_id != e.dst.node_id {
+            if inter > max_u64 - b { return Err(cluster_err(.Overflow, i, 3u32)) }
+            inter = inter + b
+        } else if !same_device(e.src, e.dst) {
+            if intra_node > max_u64 - b { return Err(cluster_err(.Overflow, i, 4u32)) }
+            intra_node = intra_node + b
+        } else {
+            if intra_dev > max_u64 - b { return Err(cluster_err(.Overflow, i, 5u32)) }
+            intra_dev = intra_dev + b
+        }
+        i += 1usize
+    }
+    Ok(LinkTraffic {
+        intra_device_bytes: intra_dev,
+        intra_node_bytes: intra_node,
+        inter_machine_bytes: inter,
+    })
+}

@@ -1,0 +1,14 @@
+//! Pure-Slime typed cluster graph, `SLMCLST1` framing, epoch fencing,
+//! idempotent effect tracking, and deterministic collectives (M04).
+//! Zero unsafe code, zero native inputs, zero implicit capabilities.
+
+pub mod graph
+pub mod protocol
+pub mod collectives
+
+pub use graph.{
+    ClusterErrorKind, ClusterError, cluster_err, DeviceKind, StageRef, TensorEdge,
+    LinkTraffic, validate_edges,
+}
+pub use protocol.{FrameHeader, EffectEntry, EffectLog, encode_header, decode_header}
+pub use collectives.{all_reduce_sum_f64, all_gather_f64, broadcast_f64}
