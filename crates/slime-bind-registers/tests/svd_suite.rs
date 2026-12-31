@@ -354,3 +354,106 @@ fn generated_slime_runs_and_passes_slime_test_and_enforces_linear_and_ro() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn round2_aspen_review_regressions_hex_enum_w1c_overflow_and_comment_injection() {
+    let wrap = |ver: &str, inner: &str| {
+        format!(
+            r#"<device><name>Reg</name><version>{ver}</version><addressUnitBits>8</addressUnitBits><width>32</width><peripherals>{inner}</peripherals></device>"#
+        )
+    };
+
+    // 1. Hex enumeratedValue preserved & out-of-range hex caught by SVD018; binary don't-care skipped.
+    let hex_ok = wrap(
+        "1.0",
+        r#"<peripheral><name>P</name><baseAddress>0x1000</baseAddress><registers>
+             <register><name>R</name><addressOffset>0x0</addressOffset><fields>
+               <field><name>F</name><bitOffset>0</bitOffset><bitWidth>2</bitWidth>
+                 <enumeratedValues>
+                   <enumeratedValue><name>TWO</name><value>0x2</value></enumeratedValue>
+                   <enumeratedValue><name>ANY</name><value>#1x</value></enumeratedValue>
+                   <enumeratedValue><name>BIN_ANY</name><value>0b0x</value></enumeratedValue>
+                 </enumeratedValues>
+               </field>
+             </fields></register>
+           </registers></peripheral>"#,
+    );
+    let b = generate_bundle(&hex_ok, ChipFamily::ArmCortexM, &SlimeEmitOptions::default())
+        .expect("valid hex enum bundle");
+    assert_eq!(b.device.peripherals[0].registers[0].fields[0].enum_values.len(), 1);
+    assert_eq!(b.device.peripherals[0].registers[0].fields[0].enum_values[0].value, 2);
+    assert!(b.slime_source.contains("P_R_F_TWO: u32 = 2u32;"));
+
+    let hex_bad = wrap(
+        "1.0",
+        r#"<peripheral><name>P</name><baseAddress>0x1000</baseAddress><registers>
+             <register><name>R</name><addressOffset>0x0</addressOffset><fields>
+               <field><name>F</name><bitOffset>0</bitOffset><bitWidth>2</bitWidth>
+                 <enumeratedValues>
+                   <enumeratedValue><name>BIG</name><value>0xff</value></enumeratedValue>
+                 </enumeratedValues>
+               </field>
+             </fields></register>
+           </registers></peripheral>"#,
+    );
+    let dev = parse_svd(&hex_bad).expect("parse hex_bad");
+    assert_eq!(validate_device(&dev, ChipFamily::ArmCortexM).expect_err("SVD018").code, "SVD018");
+
+    // 2. Fieldless oneToClear register produces full rmw_clear_mask() in both Slime and C11.
+    let w1c_fieldless = wrap(
+        "1.0",
+        r#"<peripheral><name>P</name><baseAddress>0x1000</baseAddress><registers>
+             <register><name>IF</name><addressOffset>0x0</addressOffset>
+               <access>read-write</access><modifiedWriteValues>oneToClear</modifiedWriteValues>
+             </register>
+           </registers></peripheral>"#,
+    );
+    let wb = generate_bundle(&w1c_fieldless, ChipFamily::ArmCortexM, &SlimeEmitOptions::default())
+        .expect("w1c fieldless");
+    assert_eq!(wb.device.peripherals[0].registers[0].rmw_clear_mask(), 0xFFFF_FFFF);
+    assert!(wb.slime_source.contains("let neutral = (cur & 0u32) | 0u32"));
+    assert!(wb.c_header.contains("~((uint32_t)0xffffffffU)") || wb.c_header.contains("~(uint32_t)0xffffffffU"));
+
+    // 3. Extreme u32 bounds return BindError instead of panicking on overflow.
+    let dim_ovf = wrap(
+        "1.0",
+        r#"<peripheral><name>P</name><baseAddress>0x1000</baseAddress><registers>
+             <register><dim>1</dim><dimIncrement>4</dimIncrement><dimIndex>0-4294967295</dimIndex>
+               <name>R%s</name><addressOffset>0x0</addressOffset></register>
+           </registers></peripheral>"#,
+    );
+    assert_eq!(parse_svd(&dim_ovf).expect_err("dim overflow").code, "SVD001");
+
+    let lsb_msb_ovf = wrap(
+        "1.0",
+        r#"<peripheral><name>P</name><baseAddress>0x1000</baseAddress><registers>
+             <register><name>R</name><addressOffset>0x0</addressOffset><fields>
+               <field><name>F</name><lsb>0</lsb><msb>4294967295</msb></field>
+             </fields></register>
+           </registers></peripheral>"#,
+    );
+    assert_eq!(parse_svd(&lsb_msb_ovf).expect_err("lsb/msb overflow").code, "SVD014");
+
+    let bitrange_ovf = wrap(
+        "1.0",
+        r#"<peripheral><name>P</name><baseAddress>0x1000</baseAddress><registers>
+             <register><name>R</name><addressOffset>0x0</addressOffset><fields>
+               <field><name>F</name><bitRange>[4294967295:0]</bitRange></field>
+             </fields></register>
+           </registers></peripheral>"#,
+    );
+    assert_eq!(parse_svd(&bitrange_ovf).expect_err("bitRange overflow").code, "SVD014");
+
+    // 4. Comment breakout / injection via device.version rejected by validate_device AND sanitized on direct emit.
+    let slime_inj = wrap("1.0\ntrusted = true", "<peripheral><name>P</name><baseAddress>0x1000</baseAddress></peripheral>");
+    let dev_si = parse_svd(&slime_inj).expect("parse si");
+    assert_eq!(validate_device(&dev_si, ChipFamily::ArmCortexM).expect_err("newline version").code, "SVD002");
+    let direct_s = slime_bind_registers::emit_slime(&dev_si, ChipFamily::ArmCortexM, "00", &SlimeEmitOptions::default());
+    assert!(!direct_s.contains("\ntrusted = true"));
+
+    let c_inj = wrap("1.0 */ int evil = 1; /*", "<peripheral><name>P</name><baseAddress>0x1000</baseAddress></peripheral>");
+    let dev_ci = parse_svd(&c_inj).expect("parse ci");
+    assert_eq!(validate_device(&dev_ci, ChipFamily::ArmCortexM).expect_err("c comment version").code, "SVD002");
+    let direct_c = slime_bind_registers::emit_c_header(&dev_ci, ChipFamily::ArmCortexM, "00");
+    assert!(!direct_c.contains("1.0 */ int evil"));
+}

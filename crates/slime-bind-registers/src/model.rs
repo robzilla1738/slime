@@ -383,13 +383,23 @@ impl Register {
 
     /// Mask of all bits with modified-write side effects cleared to zero on RMW.
     pub fn rmw_clear_mask(&self) -> u64 {
-        self.fields
-            .iter()
-            .filter(|f| {
-                f.modified_write_values.is_side_effect_on_rmw()
-                    && !f.modified_write_values.rmw_neutral_one()
-            })
-            .fold(0u64, |acc, f| acc | f.mask())
+        if self.fields.is_empty() {
+            if self.modified_write_values.is_side_effect_on_rmw()
+                && !self.modified_write_values.rmw_neutral_one()
+            {
+                self.full_mask()
+            } else {
+                0
+            }
+        } else {
+            self.fields
+                .iter()
+                .filter(|f| {
+                    f.modified_write_values.is_side_effect_on_rmw()
+                        && !f.modified_write_values.rmw_neutral_one()
+                })
+                .fold(0u64, |acc, f| acc | f.mask())
+        }
     }
 }
 
@@ -548,6 +558,15 @@ fn escape_keyword(s: String) -> String {
     }
 }
 
+/// Sanitize metadata text so it can never break out of single-line Slime or block C comments.
+pub fn sanitize_comment(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .replace("*/", "* /")
+        .replace("/*", "/ *")
+}
+
 /// Validate a normalized [`Device`] against structural, safety, and chip-family rules.
 pub fn validate_device(device: &Device, family: ChipFamily) -> Result<(), BindError> {
     if !is_valid_ident(&device.name) {
@@ -555,6 +574,16 @@ pub fn validate_device(device: &Device, family: ChipFamily) -> Result<(), BindEr
             "SVD002",
             "device",
             format!("invalid device identifier `{}`", device.name),
+        ));
+    }
+    if device.version.chars().any(char::is_control)
+        || device.version.contains("*/")
+        || device.version.contains("/*")
+    {
+        return Err(BindError::new(
+            "SVD002",
+            "device.version",
+            "device version must not contain control characters, newlines, or comment delimiters",
         ));
     }
     if device.address_unit_bits != 8 {

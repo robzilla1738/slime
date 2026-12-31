@@ -147,7 +147,13 @@ fn expand_dim_names(elem: &Element, pattern: &str, context: &str) -> Result<(u32
             let end = end_s.trim().parse::<u32>().map_err(|_| {
                 BindError::new("SVD001", context, format!("invalid dimIndex range `{idx_spec}`"))
             })?;
-            if end < start || end - start + 1 != dim {
+            let span = end
+                .checked_sub(start)
+                .and_then(|d| d.checked_add(1))
+                .ok_or_else(|| {
+                    BindError::new("SVD001", context, format!("dimIndex range `{idx_spec}` overflows u32"))
+                })?;
+            if span != dim {
                 return Err(BindError::new(
                     "SVD001",
                     context,
@@ -190,14 +196,13 @@ fn parse_bit_range(elem: &Element, context: &str) -> Result<(u32, u32), BindErro
     if let (Some(lsb_s), Some(msb_s)) = (elem.child_text("lsb"), elem.child_text("msb")) {
         let lsb = parse_u32(lsb_s, &format!("{context}.lsb"))?;
         let msb = parse_u32(msb_s, &format!("{context}.msb"))?;
-        if msb < lsb {
-            return Err(BindError::new(
-                "SVD014",
-                context,
-                format!("msb ({msb}) < lsb ({lsb})"),
-            ));
-        }
-        return Ok((lsb, msb - lsb + 1));
+        let width = msb
+            .checked_sub(lsb)
+            .and_then(|d| d.checked_add(1))
+            .ok_or_else(|| {
+                BindError::new("SVD014", context, format!("msb ({msb}) / lsb ({lsb}) bit width invalid or overflows u32"))
+            })?;
+        return Ok((lsb, width));
     }
     if let Some(range) = elem.child_text("bitRange") {
         let inner = range
@@ -212,14 +217,13 @@ fn parse_bit_range(elem: &Element, context: &str) -> Result<(u32, u32), BindErro
         })?;
         let msb = parse_u32(msb_s, &format!("{context}.bitRange"))?;
         let lsb = parse_u32(lsb_s, &format!("{context}.bitRange"))?;
-        if msb < lsb {
-            return Err(BindError::new(
-                "SVD014",
-                context,
-                format!("bitRange msb ({msb}) < lsb ({lsb})"),
-            ));
-        }
-        return Ok((lsb, msb - lsb + 1));
+        let width = msb
+            .checked_sub(lsb)
+            .and_then(|d| d.checked_add(1))
+            .ok_or_else(|| {
+                BindError::new("SVD014", context, format!("bitRange `{range}` width invalid or overflows u32"))
+            })?;
+        return Ok((lsb, width));
     }
     Err(BindError::new(
         "SVD014",
@@ -246,8 +250,16 @@ fn parse_field(elem: &Element, reg_defaults: Defaults, reg_ctx: &str) -> Result<
             let Some(val_raw) = ev.child_text("value") else {
                 continue;
             };
-            if val_raw.contains('x') || val_raw.contains('X') {
-                // Don't-care bit patterns are documentation entries, not single constants.
+            let is_binary_pattern = val_raw
+                .strip_prefix('#')
+                .or_else(|| val_raw.strip_prefix("0b"))
+                .or_else(|| val_raw.strip_prefix("0B"))
+                .is_some_and(|bits| {
+                    (bits.contains('x') || bits.contains('X'))
+                        && bits.chars().all(|c| matches!(c, '0' | '1' | 'x' | 'X' | '_'))
+                });
+            if is_binary_pattern {
+                // Binary don't-care bit patterns are documentation entries, not single constants.
                 continue;
             }
             let value = parse_svd_u64(val_raw, &format!("{ctx}.{ev_name}.value"))?;
@@ -355,9 +367,9 @@ fn parse_registers_container(
                 let (dim, inc, names) = expand_dim_names(child, raw_name, &ctx)?;
                 for i in 0..dim {
                     let full_name = format!("{prefix}{}", names[i as usize]);
-                    let off = base_offset
-                        .checked_add(rel_offset)
-                        .and_then(|o| o.checked_add(inc.saturating_mul(u64::from(i))))
+                    let off = inc
+                        .checked_mul(u64::from(i))
+                        .and_then(|delta| base_offset.checked_add(rel_offset)?.checked_add(delta))
                         .ok_or_else(|| {
                             BindError::new("SVD008", &ctx, "register offset overflow")
                         })?;
@@ -393,9 +405,9 @@ fn parse_registers_container(
                 let (dim, inc, names) = expand_dim_names(child, raw_name, &ctx)?;
                 for i in 0..dim {
                     let cluster_prefix = format!("{prefix}{}_", names[i as usize]);
-                    let off = base_offset
-                        .checked_add(rel_offset)
-                        .and_then(|o| o.checked_add(inc.saturating_mul(u64::from(i))))
+                    let off = inc
+                        .checked_mul(u64::from(i))
+                        .and_then(|delta| base_offset.checked_add(rel_offset)?.checked_add(delta))
                         .ok_or_else(|| {
                             BindError::new("SVD008", &ctx, "cluster offset overflow")
                         })?;

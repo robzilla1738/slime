@@ -337,8 +337,8 @@ pub fn emit_slime(
     let _ = writeln!(
         out,
         "//! Device: {} v{} | Family: {} | Target: {} | usize: {} | Status: {}",
-        device.name,
-        device.version,
+        crate::model::sanitize_comment(&device.name),
+        crate::model::sanitize_comment(&device.version),
         family.as_str(),
         family.target_triple(),
         family.usize_rule(),

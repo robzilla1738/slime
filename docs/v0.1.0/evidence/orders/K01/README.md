@@ -73,7 +73,7 @@ python3 -B packages/hal/tools/qemu_proof.py
   - Law of Exclusivity (`E0404`) caught passing the same `mut bus` twice in `ds18b20` and `st7735` harness calls, enforcing distinct bus/pin arguments.
   - Fault injection in `hal_sim`: bad chip ID (`BadId`), Sensirion/Dallas/LoRa bad CRC (`BadCrc` / `crc_ok == false`), I2C NACK (`Nack`), SX1276 TX timeout and nRF24 `MAX_RT` (`Timeout`).
 - **Passing controls:**
-  - `cargo test -p slime-bind-registers`: **3/3 ok** (includes strict `clang -std=c11 -ffreestanding -Wall -Wextra -Werror -pedantic` header check and generated Slime `slime test` + `w1c`/`w0c` safe `modify_*` check).
+  - `cargo test -p slime-bind-registers`: **4/4 ok** (includes strict `clang -std=c11 -ffreestanding -Wall -Wextra -Werror -pedantic` header check, generated Slime `slime test` + `w1c`/`w0c` safe `modify_*` check, and Round 2 regressions for hex `enumeratedValue` + `SVD018`, fieldless `oneToClear` `rmw_clear_mask()`, checked `u32` overflow bounds in `dimIndex`/`lsb`/`msb`/`bitRange`, `checked_mul` offset calculation, and `device.version` comment-injection rejection + direct-emit sanitization).
   - `cargo clippy -p slime-bind-registers --all-targets -- -D warnings`: **0 warnings**.
   - `hal_core`: **3/3 ok** (Sensirion/Dallas CRC-8 datasheet vectors, two's-complement `be_i16`/`le_i16`/`rgb565`, `@linear` DMA handoff `submit -> complete_irq -> reclaim`).
   - `hal_mmio`: `slime check` **0 errors** (single `trusted = true` shim).
@@ -107,3 +107,11 @@ Zero unresolved symbols after `ld.lld --no-undefined --gc-sections`, zero alloca
 - **Open external check (`OWNER-LIST.md`):** `hardware: boards from three chip families, ten sensors, two radios and two displays`. Physical ARM Cortex-M, RISC-V, and Xtensa boards, physical I2C/SPI/1-Wire sensors, RF radio transmission/reception, and physical OLED/TFT displays remain unverified.
 - **Xtensa codegen & QEMU:** `xtensa-esp32-none-elf` and `xtensa-esp32s3-none-elf` remain `planned` (`P08_PLANNED_TARGET`). Upstream Clang/LLVM 23.1.8 lacks the Espressif Xtensa backend and upstream QEMU 11.2.0 lacks `esp32`/`esp32s3` machine models.
 - **Broader scorecard scope:** `A01`, `A14` (audio callback campaign), and `A21` (full platform matrix, Linux/Windows CI, clean installs) remain open at the campaign level.
+
+## Round 2 Review Fixes (`#59`, `reviewer-aspen`)
+
+1. **`src/svd.rs` hex `<enumeratedValue>` fix:** replaced `val_raw.contains('x') || val_raw.contains('X')` with a strict binary-pattern check (`#`/`0b`/`0B` prefix with only `[01xX_]`), so hex literals (`0x2`, `0xff`) are preserved and validated against `SVD018`.
+2. **`src/model.rs` fieldless `rmw_clear_mask()` fix:** added the `if self.fields.is_empty()` branch matching `w1c_mask()` and `rmw_preserve_one_mask()`, so fieldless `oneToClear`/side-effect registers zero side-effect bits in both Slime and C11 `modify_*`.
+3. **`src/svd.rs` overflow hardening:** replaced unguarded `end - start + 1` / `msb - lsb + 1` with `checked_sub` + `checked_add(1)` (returning `SVD001`/`SVD014` instead of panicking) and replaced `saturating_mul` offset scaling with `checked_mul` (`SVD008`).
+4. **`src/model.rs`, `src/emit_slime.rs`, `src/emit_c.rs` comment-injection fix:** rejected control characters, newlines, and `/*`/`*/` in `device.version` (`SVD002`) and added `sanitize_comment()` on emitted Slime and C11 headers.
+5. **Regression test:** `round2_aspen_review_regressions_hex_enum_w1c_overflow_and_comment_injection` in `crates/slime-bind-registers/tests/svd_suite.rs` (`4/4` passing, `clippy -D warnings` clean, `qemu_proof.py` bit-identical `47da4459...` / `d9d2714e...`).
