@@ -37,7 +37,9 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 fn make_slmrun02(target_triple: &str, funcs: &[&str]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"SLMRUN02");
-    let hdr = format!(r#"{{"target_triple":"{target_triple}","complete":true}}"#);
+    let hdr = format!(
+        r#"{{"format_version":2,"target_triple":"{target_triple}","complete":true,"dropped_events":0}}"#
+    );
     out.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
     out.extend_from_slice(&fnv1a64(hdr.as_bytes()).to_le_bytes());
     out.extend_from_slice(hdr.as_bytes());
@@ -410,13 +412,42 @@ fn recording_parser_validates_and_rejects_corruption() {
         .expect_err("SLMRNG01 must fail closed in slime-llvm");
     assert!(ring_err.contains("SLMRNG01"));
 
-    // Merging combines counts deterministically and rejects mismatched triples.
+    // Arbitrary checksummed JSON headers/payloads, incomplete recordings, and
+    // dropped_events > 0 must all fail closed.
+    let make_custom = |hdr: &str, kind: u16, body: &str| {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"SLMRUN02");
+        buf.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&fnv1a64(hdr.as_bytes()).to_le_bytes());
+        buf.extend_from_slice(hdr.as_bytes());
+        let seq = 1u64;
+        let mut cb = Vec::new();
+        cb.extend_from_slice(&seq.to_le_bytes());
+        cb.extend_from_slice(&kind.to_le_bytes());
+        cb.extend_from_slice(body.as_bytes());
+        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&seq.to_le_bytes());
+        buf.extend_from_slice(&kind.to_le_bytes());
+        buf.extend_from_slice(&fnv1a64(&cb).to_le_bytes());
+        buf.extend_from_slice(body.as_bytes());
+        buf
+    };
+    assert!(parse_profile_or_recording(&make_custom(r#"{"a":1}"#, 6, "{}"), "arm64-apple-darwin", "0.1.0").is_err());
+    assert!(parse_profile_or_recording(&make_custom(r#"{"format_version":2,"complete":false}"#, 6, "{}"), "arm64-apple-darwin", "0.1.0").is_err());
+    assert!(parse_profile_or_recording(&make_custom(r#"{"format_version":2,"complete":true,"dropped_events":1}"#, 6, "{}"), "arm64-apple-darwin", "0.1.0").is_err());
+    assert!(parse_profile_or_recording(&make_custom(r#"{"format_version":2,"complete":true}"#, 6, "not-json-at-all"), "arm64-apple-darwin", "0.1.0").is_err());
+    assert!(parse_profile_or_recording(&make_custom(r#"{"format_version":2,"complete":true}"#, 99, "{}"), "arm64-apple-darwin", "0.1.0").is_err());
+
+    // Merging combines counts deterministically and rejects mismatched triples
+    // even when bridged by "local".
     let mut other = ProfileData::new("arm64-apple-darwin", "0.1.0");
     other.record_func("execute_checkout", 5);
     let merged = merge_profiles(&[prof.clone(), other]).expect("merge compatible");
     assert_eq!(merged.func_count("execute_checkout"), 7);
+    let local_prof = ProfileData::new("local", "0.1.0");
     let wrong = ProfileData::new("x86_64-pc-linux-gnu", "0.1.0");
-    assert!(merge_profiles(&[prof, wrong]).is_err());
+    assert!(merge_profiles(&[prof.clone(), wrong.clone()]).is_err());
+    assert!(merge_profiles(&[local_prof, prof, wrong]).is_err());
 
     // Tampered text profile fails SHA-256 verification.
     let text = merged.encode_text();
@@ -495,10 +526,19 @@ int main(void) {
     assert!(use_em.llvm_ir.contains("branch_weights"));
     assert!(use_em.llvm_ir.contains("__pgo_val_"));
     assert!(use_em.llvm_ir.contains("cold noinline"));
-    // Hot function must appear before cold function in emission order.
+    // Hot function and its specialized clone must both be emitted before cold functions,
+    // and the clone must inherit hot/function_entry_count metadata.
     let hot_pos = use_em.llvm_ir.find("define internal i64 @dispatch(").expect("dispatch defined");
+    let spec_pos = use_em.llvm_ir.find("@dispatch__pgo_val_").expect("dispatch clone defined");
     let cold_pos = use_em.llvm_ir.find("define internal i64 @never_called(").expect("never_called defined");
     assert!(hot_pos < cold_pos, "hot function must be emitted before cold function");
+    assert!(spec_pos < cold_pos, "hot specialized clone must be emitted before cold function");
+    let spec_line = use_em
+        .llvm_ir
+        .lines()
+        .find(|l| l.starts_with("define internal i64 @dispatch__pgo_val_"))
+        .expect("dispatch clone header");
+    assert!(spec_line.contains(" hot") && spec_line.contains("!prof !"), "clone header missing hot/prof: {spec_line}");
     // Strict IEEE-754: zero fast-math flags.
     for bad_flag in [" nnan ", " ninf ", " nsz ", " reassoc ", " contract ", " arcp ", " afn ", " fast "] {
         assert!(!use_em.llvm_ir.contains(bad_flag), "forbidden fast-math flag {bad_flag}");
@@ -537,4 +577,204 @@ int main(void) {
     assert!(v_status.success(), "tuned binary verification failed: {v_status}");
 
     fs::remove_dir_all(&dir).expect("cleanup temp dir");
+}
+
+#[test]
+fn r2_snan_f32_borrow_invalidation_and_entry_count_clamp() {
+    let s = Span::synthetic();
+    let mut m = Module::new("v04_r2_mod");
+
+    // `borrow_mutate(flag: i32) -> i32`: copies `flag` into `x`, borrows `&mut x`,
+    // mutates through `*r = 99`, and branches on `x == 0`.
+    // Must NEVER fold `x == 0` using stale `flag == 0`.
+    let mut bm = Function::new("borrow_mutate", Type::I32, s);
+    bm.is_pub = false;
+    bm.param_count = 1;
+    bm.locals = vec![
+        local(0, "flag", Type::I32, false, s),
+        local(1, "x", Type::I32, true, s),
+        local(2, "r", Type::Ref { inner: Box::new(Type::I32), mutable: true }, false, s),
+        local(3, "eq0", Type::Bool, false, s),
+        local(4, "out", Type::I32, true, s),
+    ];
+    bm.blocks = vec![
+        BasicBlock {
+            id: BlockId(0),
+            stmts: vec![
+                Statement::Assign {
+                    place: Place::local(LocalId(1)),
+                    rvalue: Rvalue::Use(Operand::Copy(Place::local(LocalId(0)))),
+                    span: s,
+                },
+                Statement::Assign {
+                    place: Place::local(LocalId(2)),
+                    rvalue: Rvalue::Borrow { place: Place::local(LocalId(1)), mutable: true },
+                    span: s,
+                },
+                Statement::Assign {
+                    place: Place { local: LocalId(2), projections: vec![slime_mir::Projection::Deref] },
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(99))),
+                    span: s,
+                },
+                Statement::Assign {
+                    place: Place::local(LocalId(3)),
+                    rvalue: Rvalue::BinaryOp {
+                        op: BinOp::Eq,
+                        lhs: Operand::Copy(Place::local(LocalId(1))),
+                        rhs: Operand::Const(ConstValue::I32(0)),
+                    },
+                    span: s,
+                },
+            ],
+            terminator: Terminator::Branch {
+                cond: Operand::Copy(Place::local(LocalId(3))),
+                then_block: BlockId(1),
+                else_block: BlockId(2),
+                span: s,
+            },
+        },
+        BasicBlock {
+            id: BlockId(1),
+            stmts: vec![Statement::Assign {
+                place: Place::local(LocalId(4)),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(1))),
+                span: s,
+            }],
+            terminator: Terminator::Return { value: Operand::Copy(Place::local(LocalId(4))), span: s },
+        },
+        BasicBlock {
+            id: BlockId(2),
+            stmts: vec![Statement::Assign {
+                place: Place::local(LocalId(4)),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(2))),
+                span: s,
+            }],
+            terminator: Terminator::Return { value: Operand::Copy(Place::local(LocalId(4))), span: s },
+        },
+    ];
+    m.add_function(bm);
+
+    // `snan_bits(v: f32) -> u32`: must preserve signaling NaN bit 22 (`0x7f800001`).
+    let mut sn = Function::new("snan_bits", Type::U32, s);
+    sn.is_pub = false;
+    sn.param_count = 1;
+    sn.locals = vec![
+        local(0, "v", Type::F32, false, s),
+        local(1, "b", Type::U32, false, s),
+    ];
+    sn.blocks = vec![BasicBlock {
+        id: BlockId(0),
+        stmts: vec![Statement::Assign {
+            place: Place::local(LocalId(1)),
+            rvalue: Rvalue::Cast {
+                kind: CastKind::F32ToBits,
+                operand: Operand::Copy(Place::local(LocalId(0))),
+            },
+            span: s,
+        }],
+        terminator: Terminator::Return { value: Operand::Copy(Place::local(LocalId(1))), span: s },
+    }];
+    m.add_function(sn);
+
+    // `pure_use(v: i32) -> i32`: no binop/cast/branch to fold — must NOT be cloned.
+    let mut pu = Function::new("pure_use", Type::I32, s);
+    pu.is_pub = false;
+    pu.param_count = 1;
+    pu.locals = vec![local(0, "v", Type::I32, false, s)];
+    pu.blocks = vec![BasicBlock {
+        id: BlockId(0),
+        stmts: Vec::new(),
+        terminator: Terminator::Return { value: Operand::Copy(Place::local(LocalId(0))), span: s },
+    }];
+    m.add_function(pu);
+
+    let mut pub_bm = Function::new("run_bm", Type::I32, s);
+    pub_bm.is_pub = true;
+    pub_bm.param_count = 1;
+    pub_bm.locals = vec![local(0, "f", Type::I32, false, s), local(1, "r", Type::I32, true, s)];
+    pub_bm.blocks = vec![
+        BasicBlock {
+            id: BlockId(0),
+            stmts: Vec::new(),
+            terminator: Terminator::Call {
+                callee: Operand::FuncRef(FuncId(0)),
+                args: vec![Operand::Copy(Place::local(LocalId(0)))],
+                dst: Some(Place::local(LocalId(1))),
+                next: BlockId(1),
+                span: s,
+            },
+        },
+        BasicBlock { id: BlockId(1), stmts: Vec::new(), terminator: Terminator::Return { value: Operand::Copy(Place::local(LocalId(1))), span: s } },
+    ];
+    m.add_function(pub_bm);
+
+    let mut pub_sn = Function::new("run_snan", Type::U32, s);
+    pub_sn.is_pub = true;
+    pub_sn.param_count = 1;
+    pub_sn.locals = vec![local(0, "v", Type::F32, false, s), local(1, "r", Type::U32, true, s)];
+    pub_sn.blocks = vec![
+        BasicBlock {
+            id: BlockId(0),
+            stmts: Vec::new(),
+            terminator: Terminator::Call {
+                callee: Operand::FuncRef(FuncId(1)),
+                args: vec![Operand::Copy(Place::local(LocalId(0)))],
+                dst: Some(Place::local(LocalId(1))),
+                next: BlockId(1),
+                span: s,
+            },
+        },
+        BasicBlock { id: BlockId(1), stmts: Vec::new(), terminator: Terminator::Return { value: Operand::Copy(Place::local(LocalId(1))), span: s } },
+    ];
+    m.add_function(pub_sn);
+
+    m.entry_points = vec![FuncId(3), FuncId(4)];
+
+    let mut prof = ProfileData::new(slime_llvm::emit::host_triple(), env!("CARGO_PKG_VERSION"));
+    prof.record_func("borrow_mutate", u64::MAX);
+    prof.record_const_arg("borrow_mutate", 0, "i32:0", 100);
+    prof.record_func("snan_bits", 100);
+    prof.record_const_arg("snan_bits", 0, "f32:0x7f800001", 100);
+    prof.record_func("pure_use", 100);
+    prof.record_const_arg("pure_use", 0, "i32:7", 100);
+
+    let opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O3,
+        trap_mode: TrapMode::TrapCode,
+        profile: BuildProfile::Release,
+        tree_shake: false,
+        pgo: PgoMode::Use(prof),
+        ..CodegenOptions::default()
+    };
+    let em = emit_module(&m, &opts).expect("emit r2 module");
+    // Entry count must be clamped to i64::MAX, never negative/u64::MAX.
+    assert!(em.llvm_ir.contains(&format!("function_entry_count\", i64 {}", i64::MAX)));
+    assert!(!em.llvm_ir.contains(&format!("i64 {}", u64::MAX)));
+    // Non-folding pure_use must not create a clone.
+    assert!(!em.llvm_ir.contains("pure_use__pgo_val_"));
+
+    let dir = temp_dir("r2_sound");
+    let harness = r#"
+#include <stdint.h>
+#include <string.h>
+extern int32_t run_bm(int32_t);
+extern uint32_t run_snan(float);
+int main(void) {
+    if (run_bm(0) != 2) return 1;
+    uint32_t snan_in = 0x7f800001u;
+    float f;
+    memcpy(&f, &snan_in, sizeof(f));
+    if (run_snan(f) != 0x7f800001u) return 2;
+    uint32_t qnan_in = 0x7fc00001u;
+    memcpy(&f, &qnan_in, sizeof(f));
+    if (run_snan(f) != 0x7fc00001u) return 3;
+    return 0;
+}
+"#;
+    let bin = dir.join("r2_bin");
+    compile_native(&em.llvm_ir, &bin, &opts, Some(harness)).expect("compile r2_bin");
+    let status = Command::new(&bin).status().expect("run r2_bin");
+    assert!(status.success(), "r2 soundness check failed: {status}");
+    fs::remove_dir_all(&dir).expect("cleanup r2 dir");
 }

@@ -64,32 +64,17 @@ impl ProfileSummary {
             inline_hot_stmts: 160,
         }
     }
-
-    pub(crate) fn fn_temp(&self, profile: &ProfileData, name: &str) -> FnTemp {
-        if self.max_fn_hits == 0 {
-            return FnTemp::Unknown;
-        }
-        let Some(&hits) = profile.func_hits.get(name) else {
-            return FnTemp::Unknown;
-        };
-        if hits >= self.hot_fn_threshold {
-            FnTemp::Hot
-        } else if hits <= self.cold_fn_threshold {
-            FnTemp::Cold
-        } else {
-            FnTemp::Warm
-        }
-    }
 }
 
 /// Returns `true` iff `profile_triple` and `target_triple` denote the same `(arch, os, env)`.
+fn is_wildcard_triple(s: &str) -> bool {
+    matches!(s.trim(), "" | "local")
+}
+
 fn triples_compatible(profile_triple: &str, target_triple: &str) -> bool {
     let p = profile_triple.trim();
     let t = target_triple.trim();
-    if p.is_empty() || t.is_empty() || p == t {
-        return true;
-    }
-    if p == "local" || t == "local" {
+    if is_wildcard_triple(p) || is_wildcard_triple(t) || p == t {
         return true;
     }
     let pa = canonical_arch_os_env(p);
@@ -120,11 +105,16 @@ pub fn validate_profile_for_target(
 }
 
 /// Merges multiple compatible profiles deterministically via saturating addition.
+///
+/// Tracks the first concrete (non-`"local"`, non-empty) target triple across all
+/// inputs so `"local"` can never act as a transitive wildcard bridging incompatible
+/// targets such as `arm64-apple-darwin` and `x86_64-pc-linux-gnu`.
 pub fn merge_profiles(profiles: &[ProfileData]) -> Result<ProfileData, String> {
     let Some(first) = profiles.first() else {
         return Err("cannot merge an empty list of profiles".to_owned());
     };
-    let mut merged = ProfileData::new(&first.target_triple, &first.compiler_version);
+    let mut concrete_triple: Option<&str> = (!is_wildcard_triple(&first.target_triple))
+        .then_some(first.target_triple.as_str());
     for p in profiles {
         if p.schema_version != PROFILE_SCHEMA_VERSION {
             return Err(format!(
@@ -132,12 +122,22 @@ pub fn merge_profiles(profiles: &[ProfileData]) -> Result<ProfileData, String> {
                 p.schema_version
             ));
         }
-        if !triples_compatible(&merged.target_triple, &p.target_triple) {
-            return Err(format!(
-                "cannot merge incompatible profile targets `{}` and `{}`",
-                merged.target_triple, p.target_triple
-            ));
+        if !is_wildcard_triple(&p.target_triple) {
+            if let Some(existing) = concrete_triple {
+                if !triples_compatible(existing, &p.target_triple) {
+                    return Err(format!(
+                        "cannot merge incompatible profile targets `{existing}` and `{}`",
+                        p.target_triple
+                    ));
+                }
+            } else {
+                concrete_triple = Some(p.target_triple.as_str());
+            }
         }
+    }
+    let resolved_triple = concrete_triple.unwrap_or(first.target_triple.as_str());
+    let mut merged = ProfileData::new(resolved_triple, &first.compiler_version);
+    for p in profiles {
         for (name, &hits) in &p.func_hits {
             merged.record_func(name, hits);
         }
@@ -186,22 +186,34 @@ pub(crate) fn scale_branch_weights(counts: &[u64]) -> Option<Vec<i32>> {
 
 /// Returns function indices sorted hot-descending, warm/unknown, then cold
 /// without mutating `module.functions` (preserving all `FuncId`s).
-pub(crate) fn sorted_fn_indices(module: &Module, profile: &ProfileData) -> Vec<usize> {
+/// Specialized clones (`<orig>__pgo_val_<tag>`) inherit the guard's hot hits.
+pub(crate) fn sorted_fn_indices(
+    module: &Module,
+    profile: &ProfileData,
+    extra_hits: &BTreeMap<String, u64>,
+) -> Vec<usize> {
     let summary = ProfileSummary::from_profile(profile);
+    let lookup_hits = |name: &str| -> Option<u64> {
+        profile
+            .func_hits
+            .get(name)
+            .copied()
+            .or_else(|| extra_hits.get(name).copied())
+    };
     let mut indices: Vec<usize> = (0..module.functions.len()).collect();
     indices.sort_by(|&a, &b| {
         let fa = &module.functions[a];
         let fb = &module.functions[b];
-        let bucket = |name: &str| match summary.fn_temp(profile, name) {
-            FnTemp::Hot => 0u8,
-            FnTemp::Warm => 1u8,
-            FnTemp::Unknown => 2u8,
-            FnTemp::Cold => 3u8,
+        let bucket = |name: &str| match lookup_hits(name) {
+            None => 2u8,
+            Some(hits) if summary.max_fn_hits > 0 && hits >= summary.hot_fn_threshold => 0u8,
+            Some(hits) if summary.max_fn_hits > 0 && hits <= summary.cold_fn_threshold => 3u8,
+            Some(_) => 1u8,
         };
         let ba = bucket(&fa.name);
         let bb = bucket(&fb.name);
-        let ha = profile.func_count(&fa.name);
-        let hb = profile.func_count(&fb.name);
+        let ha = lookup_hits(&fa.name).unwrap_or(0);
+        let hb = lookup_hits(&fb.name).unwrap_or(0);
         ba.cmp(&bb)
             .then_with(|| hb.cmp(&ha))
             .then_with(|| fa.name.cmp(&fb.name))
@@ -238,7 +250,10 @@ pub(crate) fn linker_order_symbols(
     let mut ranked: Vec<(&str, u64)> = defined
         .into_iter()
         .filter_map(|sym| {
-            let hits = profile.func_hits.get(sym).copied()?;
+            let hits = profile.func_hits.get(sym).copied().or_else(|| {
+                let (orig, _) = sym.split_once("__pgo_val_")?;
+                profile.func_hits.get(orig).copied()
+            })?;
             (hits > 0).then_some((sym, hits))
         })
         .collect();

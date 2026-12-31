@@ -481,7 +481,7 @@ void __slime_pgo_record_val(int32_t site, uint64_t bits) {
         _Atomic uint64_t *s = &base[i * 3];
         uint64_t exp = 0u;
         if (atomic_compare_exchange_strong_explicit(
-                &s[0], &exp, 1u, memory_order_acq_rel, memory_order_relaxed)) {
+                &s[0], &exp, 1u, memory_order_acq_rel, memory_order_acquire)) {
             atomic_store_explicit(&s[1], bits, memory_order_relaxed);
             atomic_store_explicit(&s[2], 1u, memory_order_relaxed);
             atomic_store_explicit(&s[0], 2u, memory_order_release);
@@ -656,6 +656,10 @@ static void __slime_pgo_dump_impl(void) {
 
     size_t max_cargs = (size_t)(__slime_pgo_val_len > 0 ? __slime_pgo_val_len : 0) * 4u;
     pgo_carg_t *cargs = max_cargs ? (pgo_carg_t *)malloc(max_cargs * sizeof(pgo_carg_t)) : NULL;
+    if (max_cargs && !cargs) {
+        free(snap_fn); free(snap_bb); free(snap_ed);
+        return;
+    }
     size_t n_cargs = 0;
     if (cargs) {
         for (int32_t si = 0; si < __slime_pgo_val_len; ++si) {
@@ -756,11 +760,15 @@ static void __slime_pgo_dump_impl(void) {
         fprintf(fp, " %" PRIu64 "\n", cargs[i].hits);
     }
 
-    int ok = (fflush(fp) == 0);
+    int ok = !ferror(fp) && (fflush(fp) == 0);
     if (fclose(fp) != 0) ok = 0;
     if (ok) {
+#ifdef _WIN32
         remove(out_path);
-        rename(tmp, out_path);
+#endif
+        if (rename(tmp, out_path) != 0) {
+            remove(tmp);
+        }
     } else {
         remove(tmp);
     }

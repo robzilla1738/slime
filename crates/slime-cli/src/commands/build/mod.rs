@@ -482,6 +482,12 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
         let prof_bytes = if raw.starts_with(slime_replay::SLMRNG01_MAGIC) {
             let rec = slime_replay::recover_ring(&raw)
                 .map_err(|e| format!("failed to recover SLMRNG01 ring `{pgo_path}`: {e}"))?;
+            if !rec.complete || rec.corrupt_tail_bytes > 0 {
+                return Err(format!(
+                    "incomplete or corrupted SLMRNG01 ring `{pgo_path}` (complete={}, corrupt_tail_bytes={}); refusing PGO profile",
+                    rec.complete, rec.corrupt_tail_bytes
+                ).into());
+            }
             rec.to_request_archive()
                 .encode()
                 .map_err(|e| format!("failed to encode recovered ring `{pgo_path}`: {e}"))?

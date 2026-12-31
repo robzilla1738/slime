@@ -23,9 +23,15 @@ const MIN_SHARE_PCT: u64 = 80;
 const MAX_GUARDED_SPECS: usize = 16;
 const MAX_SPEC_BLOCKS: usize = 40;
 
-/// Entry guard branch-weight hints returned for `PgoApply`:
-/// `(function_name, guard_block_id, hot_hits, slow_hits)`.
-pub(crate) type GuardHint = (String, u32, u64, u64);
+/// Entry guard branch-weight and hot-clone metadata returned for `PgoApply`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GuardHint {
+    pub(crate) orig_name: String,
+    pub(crate) spec_name: String,
+    pub(crate) guard_bb: u32,
+    pub(crate) hot_hits: u64,
+    pub(crate) slow_hits: u64,
+}
 
 /// Applies guarded runtime-value specializations from `profile` to `module`.
 /// Returns `(specialized_count, guard_hints)`.
@@ -110,7 +116,7 @@ pub(crate) fn specialize_hot_values(
         if module.func_by_name(&spec_name).is_some() {
             continue;
         }
-        spec.name = spec_name;
+        spec.name = spec_name.clone();
         spec.is_pub = false;
         let spec_id = module.add_function(spec);
 
@@ -121,7 +127,13 @@ pub(crate) fn specialize_hot_values(
             &const_val,
             spec_id,
         );
-        guard_hints.push((orig.name, guard_bb.0, hot_hits, slow_hits));
+        guard_hints.push(GuardHint {
+            orig_name: orig.name,
+            spec_name,
+            guard_bb: guard_bb.0,
+            hot_hits,
+            slow_hits,
+        });
         specialized_fns.insert(fid);
         created += 1;
     }
@@ -272,13 +284,24 @@ fn const_matches_type(c: &ConstValue, ty: &Type) -> bool {
 }
 
 /// Propagates `value` strictly through entry-block non-trapping integer/bool copies
-/// and folds any branch or switch whose condition becomes constant. Returns `true`
-/// only when at least one operation or branch simplified.
+/// and folds any operation, cast, branch, or switch whose inputs become constant.
+/// Float constants are never substituted into operands (avoiding `f32` sNaN quietening
+/// via `fmt_f32`); only exact `F32ToBits`/`F64ToBits` casts fold to integer bit patterns.
+/// Returns `true` only when at least one `BinaryOp`, `Cast`, `Branch`, or `SwitchInt`
+/// actually folds or collapses (preventing bloat from pure copy clones).
 fn propagate_and_fold(f: &mut Function, param_idx: usize, value: &ConstValue) -> bool {
     let target = LocalId(param_idx as u32);
+    let float_bits = match value {
+        ConstValue::F32(v) => Some(ConstValue::U32(v.to_bits())),
+        ConstValue::F64(v) => Some(ConstValue::U64(v.to_bits())),
+        _ => None,
+    };
     let mut consts: HashMap<LocalId, ConstValue> = HashMap::new();
-    consts.insert(target, value.clone());
-    let mut simplified = false;
+    let mut borrowed: std::collections::HashSet<LocalId> = std::collections::HashSet::new();
+    if float_bits.is_none() {
+        consts.insert(target, value.clone());
+    }
+    let mut folded_any = false;
 
     let entry_id = f.entry_block;
     let Some(entry) = f.blocks.iter_mut().find(|b| b.id == entry_id) else {
@@ -286,61 +309,151 @@ fn propagate_and_fold(f: &mut Function, param_idx: usize, value: &ConstValue) ->
     };
 
     for stmt in &mut entry.stmts {
-        let Statement::Assign { place, rvalue, .. } = stmt else {
-            if let Statement::Assert { cond, .. } = stmt {
-                if subst_operand(cond, &consts) {
-                    simplified = true;
+        match stmt {
+            Statement::Assign { place, rvalue, .. } => {
+                // Any borrow invalidates cached constants on the borrowed local (and
+                // prevents subsequent writes through the ref from poisoning `consts`).
+                if let Rvalue::Borrow { place: src, .. } = rvalue {
+                    borrowed.insert(src.local);
+                    consts.remove(&src.local);
                 }
-            }
-            continue;
-        };
-        if !place.is_plain_local() {
-            continue;
-        }
-        match rvalue {
-            Rvalue::Use(op) => {
-                if subst_operand(op, &consts) {
-                    simplified = true;
-                }
-                if let Operand::Const(c) = op {
-                    consts.insert(place.local, c.clone());
-                } else {
+                if place.projections.iter().any(|p| matches!(p, slime_mir::Projection::Deref)) {
+                    for b in &borrowed {
+                        consts.remove(b);
+                    }
                     consts.remove(&place.local);
+                    continue;
                 }
-            }
-            Rvalue::BinaryOp { op, lhs, rhs } => {
-                let l_sub = subst_operand(lhs, &consts);
-                let r_sub = subst_operand(rhs, &consts);
-                if l_sub || r_sub {
-                    simplified = true;
+                if !place.is_plain_local() {
+                    consts.remove(&place.local);
+                    continue;
                 }
-                if let (Operand::Const(a), Operand::Const(b)) = (&*lhs, &*rhs) {
-                    if let Some(folded) = fold_exact_binop(*op, a, b) {
-                        *rvalue = Rvalue::Use(Operand::Const(folded.clone()));
-                        consts.insert(place.local, folded);
-                        simplified = true;
-                        continue;
+                match rvalue {
+                    Rvalue::Use(op) => {
+                        let _ = subst_operand(op, &consts);
+                        if let Operand::Const(c) = op {
+                            if !matches!(c, ConstValue::F32(_) | ConstValue::F64(_)) {
+                                consts.insert(place.local, c.clone());
+                            } else {
+                                consts.remove(&place.local);
+                            }
+                        } else {
+                            consts.remove(&place.local);
+                        }
+                    }
+                    Rvalue::BinaryOp { op, lhs, rhs } => {
+                        let _ = subst_operand(lhs, &consts);
+                        let _ = subst_operand(rhs, &consts);
+                        if let (Operand::Const(a), Operand::Const(b)) = (&*lhs, &*rhs) {
+                            if let Some(folded) = fold_exact_binop(*op, a, b) {
+                                *rvalue = Rvalue::Use(Operand::Const(folded.clone()));
+                                consts.insert(place.local, folded);
+                                folded_any = true;
+                                continue;
+                            }
+                        }
+                        consts.remove(&place.local);
+                    }
+                    Rvalue::Cast { kind, operand } => {
+                        // Fold exact float->bits directly from the guarded parameter bits
+                        // without ever materializing an `f32` sNaN constant literal.
+                        let direct_float_bits = match (*kind, operand.clone(), &float_bits) {
+                            (
+                                CastKind::F32ToBits,
+                                Operand::Copy(p) | Operand::Move(p),
+                                Some(bits_const @ ConstValue::U32(_)),
+                            ) if p.is_plain_local() && p.local == target => {
+                                Some(bits_const.clone())
+                            }
+                            (
+                                CastKind::F64ToBits,
+                                Operand::Copy(p) | Operand::Move(p),
+                                Some(bits_const @ ConstValue::U64(_)),
+                            ) if p.is_plain_local() && p.local == target => {
+                                Some(bits_const.clone())
+                            }
+                            _ => None,
+                        };
+                        if let Some(folded) = direct_float_bits {
+                            *rvalue = Rvalue::Use(Operand::Const(folded.clone()));
+                            consts.insert(place.local, folded);
+                            folded_any = true;
+                            continue;
+                        }
+                        let _ = subst_operand(operand, &consts);
+                        if let Operand::Const(a) = operand {
+                            if let Some(folded) = fold_exact_cast(*kind, a) {
+                                *rvalue = Rvalue::Use(Operand::Const(folded.clone()));
+                                consts.insert(place.local, folded);
+                                folded_any = true;
+                                continue;
+                            }
+                        }
+                        consts.remove(&place.local);
+                    }
+                    _ => {
+                        consts.remove(&place.local);
                     }
                 }
-                consts.remove(&place.local);
             }
-            Rvalue::Cast { kind, operand } => {
-                if subst_operand(operand, &consts) {
-                    simplified = true;
+            Statement::Assert { cond, .. } => {
+                let _ = subst_operand(cond, &consts);
+            }
+            Statement::Swap { a, b, .. } => {
+                consts.remove(&a.local);
+                consts.remove(&b.local);
+            }
+            Statement::CapabilityCall { dst, .. } => {
+                if let Some(p) = dst {
+                    consts.remove(&p.local);
                 }
-                if let Operand::Const(a) = operand {
-                    if let Some(folded) = fold_exact_cast(*kind, a) {
-                        *rvalue = Rvalue::Use(Operand::Const(folded.clone()));
-                        consts.insert(place.local, folded);
-                        simplified = true;
-                        continue;
-                    }
+                for b in &borrowed {
+                    consts.remove(b);
                 }
+            }
+            Statement::TableRemove { table, dst, .. }
+            | Statement::TableSwapRemove { table, dst, .. } => {
+                consts.remove(&table.local);
+                if let Some(p) = dst {
+                    consts.remove(&p.local);
+                }
+            }
+            Statement::TableTake { table, dst, .. } => {
+                consts.remove(&table.local);
+                consts.remove(&dst.local);
+            }
+            Statement::TableReserve { table, .. }
+            | Statement::TableSet { table, .. }
+            | Statement::TableSetAt { table, .. }
+            | Statement::TableRetainMut { table, .. }
+            | Statement::TablePairMut { table, .. }
+            | Statement::TableForEachPairMut { table, .. } => {
+                consts.remove(&table.local);
+            }
+            Statement::ColumnsPop { columns, dst, .. }
+            | Statement::ColumnsRemove { columns, dst, .. }
+            | Statement::ColumnsSwapRemove { columns, dst, .. }
+            | Statement::ColumnsWithAt { columns, dst, .. } => {
+                consts.remove(&columns.local);
+                if let Some(p) = dst {
+                    consts.remove(&p.local);
+                }
+            }
+            Statement::ColumnsReserve { columns, .. }
+            | Statement::ColumnsClear { columns, .. }
+            | Statement::ColumnsPush { columns, .. }
+            | Statement::ColumnsSetAt { columns, .. }
+            | Statement::ColumnsRetainMut { columns, .. } => {
+                consts.remove(&columns.local);
+            }
+            Statement::StorageLive { local, .. } | Statement::StorageDead { local, .. } => {
+                consts.remove(local);
+                borrowed.remove(local);
+            }
+            Statement::Drop { place, .. } => {
                 consts.remove(&place.local);
             }
-            _ => {
-                consts.remove(&place.local);
-            }
+            Statement::WriteGlobal { .. } | Statement::Print { .. } | Statement::Nop { .. } => {}
         }
     }
 
@@ -351,13 +464,11 @@ fn propagate_and_fold(f: &mut Function, param_idx: usize, value: &ConstValue) ->
             else_block,
             ..
         } => {
-            if subst_operand(cond, &consts) {
-                simplified = true;
-            }
+            let _ = subst_operand(cond, &consts);
             if let Operand::Const(ConstValue::Bool(b)) = *cond {
                 let target_bb = if b { *then_block } else { *else_block };
                 entry.terminator = Terminator::Goto(target_bb);
-                simplified = true;
+                folded_any = true;
             }
         }
         Terminator::SwitchInt {
@@ -366,9 +477,7 @@ fn propagate_and_fold(f: &mut Function, param_idx: usize, value: &ConstValue) ->
             otherwise,
             ..
         } => {
-            if subst_operand(discr, &consts) {
-                simplified = true;
-            }
+            let _ = subst_operand(discr, &consts);
             if let Operand::Const(c) = discr {
                 if let Some(bits) = const_switch_bits(c) {
                     let chosen = targets
@@ -376,26 +485,22 @@ fn propagate_and_fold(f: &mut Function, param_idx: usize, value: &ConstValue) ->
                         .find(|(k, _)| *k == bits)
                         .map_or(*otherwise, |(_, bb)| *bb);
                     entry.terminator = Terminator::Goto(chosen);
-                    simplified = true;
+                    folded_any = true;
                 }
             }
         }
         Terminator::Call { args, .. } => {
             for arg in args {
-                if subst_operand(arg, &consts) {
-                    simplified = true;
-                }
+                let _ = subst_operand(arg, &consts);
             }
         }
         Terminator::Return { value, .. } => {
-            if subst_operand(value, &consts) {
-                simplified = true;
-            }
+            let _ = subst_operand(value, &consts);
         }
         Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
     }
 
-    simplified
+    folded_any
 }
 
 fn subst_operand(op: &mut Operand, consts: &HashMap<LocalId, ConstValue>) -> bool {

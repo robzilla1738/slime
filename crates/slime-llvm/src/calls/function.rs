@@ -141,7 +141,7 @@ pub(crate) fn emit_function(
     };
     let _ = writeln!(
         out,
-        "define {}{} @{}({}) nounwind{inline_attr}{section_attr} #{attr_group}{annotation}{prof_attr} {{",
+        "define {}{} @{}({}) nounwind{inline_attr} #{attr_group}{section_attr}{annotation}{prof_attr} {{",
         linkage,
         ret_hdr,
         name,
@@ -191,7 +191,11 @@ pub(crate) fn emit_function(
     em.record_files = record_files;
     em.pgo_gen = if worker.is_none() { pgo_gen } else { None };
     em.pgo_use = if worker.is_none() { pgo_use } else { None };
-    let loop_plans = if worker.is_none() && debug.is_none() && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3) {
+    let loop_plans = if worker.is_none()
+        && debug.is_none()
+        && em.pgo_gen.is_none()
+        && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3)
+    {
         em.slice_dom.loop_plans.clone()
     } else {
         Vec::new()

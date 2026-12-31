@@ -80,7 +80,36 @@ fn extract_slmrun02(
     }
     let hdr_text =
         std::str::from_utf8(hdr_slice).map_err(|_| "SLMRUN02 header is not UTF-8".to_owned())?;
-    let target = extract_json_str_field(hdr_text, "target_triple")
+    let hdr_trimmed = hdr_text.trim();
+    if !hdr_trimmed.starts_with('{') || !hdr_trimmed.ends_with('}') {
+        return Err("SLMRUN02 header is not a JSON object".to_owned());
+    }
+    if let Some(fv) = extract_json_u64_field(hdr_trimmed, "format_version") {
+        if fv != 2 {
+            return Err(format!("unsupported SLMRUN02 format_version {fv} (expected 2)"));
+        }
+    } else {
+        return Err("SLMRUN02 header missing `format_version`".to_owned());
+    }
+    match extract_json_bool_field(hdr_trimmed, "complete") {
+        Some(true) => {}
+        Some(false) => {
+            return Err("incomplete SLMRUN02 recording cannot drive PGO tuning".to_owned());
+        }
+        None => {
+            return Err("SLMRUN02 header missing `complete`".to_owned());
+        }
+    }
+    if let Some(dropped) = extract_json_u64_field(hdr_trimmed, "dropped_events") {
+        if dropped > 0 {
+            return Err(format!(
+                "SLMRUN02 recording has {dropped} dropped event(s); refusing incomplete profile"
+            ));
+        }
+    }
+    // Note: SLMRUN02 `RequestHeader` currently omits `target_triple`, so real
+    // recordings fall back to `default_target_triple` unless explicitly supplied.
+    let target = extract_json_str_field(hdr_trimmed, "target_triple")
         .filter(|s| !s.is_empty() && s != "local")
         .unwrap_or_else(|| default_target_triple.to_owned());
     let mut profile = ProfileData::new(target, compiler_version);
@@ -100,6 +129,9 @@ fn extract_slmrun02(
         if len > MAX_SLMRUN02_FRAME || pos + len > bytes.len() {
             return Err(format!("truncated or oversized SLMRUN02 frame at seq {seq}"));
         }
+        if !matches!(kind_raw, 1..=12 | 16..=29) {
+            return Err(format!("unknown SLMRUN02 event kind {kind_raw} at seq {seq}"));
+        }
         let payload = &bytes[pos..pos + len];
         let mut csum_buf = Vec::with_capacity(10 + len);
         csum_buf.extend_from_slice(&seq.to_le_bytes());
@@ -118,7 +150,11 @@ fn extract_slmrun02(
 
         let text =
             std::str::from_utf8(payload).map_err(|_| format!("SLMRUN02 frame {seq} not UTF-8"))?;
-        if let Some(span_obj) = extract_json_object_field(text, "span") {
+        let trimmed = text.trim();
+        if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+            return Err(format!("SLMRUN02 frame {seq} payload is not a JSON object"));
+        }
+        if let Some(span_obj) = extract_json_object_field(trimmed, "span") {
             if let Some(func) = extract_json_str_field(span_obj, "func") {
                 if !func.is_empty() && is_safe_ident(&func) {
                     profile.record_func(func, 1);
@@ -174,6 +210,12 @@ fn extract_slmrun01(
 /// Counts recorded HTTP responses and DB sites inside a `SLMRUN02` archive for
 /// diagnostic reporting and verification summaries.
 pub fn summarize_slmrun02(bytes: &[u8]) -> Result<BTreeMap<String, u64>, String> {
+    if bytes.len() > MAX_SLMRUN02_BYTES {
+        return Err(format!(
+            "SLMRUN02 archive ({} bytes) exceeds limit {MAX_SLMRUN02_BYTES}",
+            bytes.len()
+        ));
+    }
     if !bytes.starts_with(SLMRUN02_MAGIC) || bytes.len() < 20 {
         return Err("invalid SLMRUN02 archive".to_owned());
     }
@@ -190,6 +232,8 @@ pub fn summarize_slmrun02(bytes: &[u8]) -> Result<BTreeMap<String, u64>, String>
     }
     pos += hdr_len;
     let mut counts = BTreeMap::new();
+    let mut last_seq = 0u64;
+    let mut saw_any = false;
     while pos < bytes.len() {
         if pos + 22 > bytes.len() {
             return Err(format!("truncated SLMRUN02 frame header at byte {pos}"));
@@ -210,6 +254,13 @@ pub fn summarize_slmrun02(bytes: &[u8]) -> Result<BTreeMap<String, u64>, String>
         if fnv1a64(&csum_buf) != csum {
             return Err(format!("SLMRUN02 frame checksum mismatch at seq {seq}"));
         }
+        if saw_any && seq <= last_seq {
+            return Err(format!(
+                "SLMRUN02 non-monotonic sequence {seq} after {last_seq}"
+            ));
+        }
+        saw_any = true;
+        last_seq = seq;
         let key = format!("kind_{kind_raw}");
         *counts.entry(key).or_insert(0) += 1;
         pos += len;
@@ -297,6 +348,26 @@ fn find_json_key_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+fn extract_json_u64_field(json: &str, key: &str) -> Option<u64> {
+    let rest = find_json_key_value(json, key)?;
+    let end = rest
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    (end > 0).then(|| rest[..end].parse::<u64>().ok()).flatten()
+}
+
+fn extract_json_bool_field(json: &str, key: &str) -> Option<bool> {
+    let rest = find_json_key_value(json, key)?;
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn extract_json_str_field(json: &str, key: &str) -> Option<String> {
     let rest = find_json_key_value(json, key)?;
     let rest = rest.strip_prefix('"')?;
@@ -318,6 +389,13 @@ fn extract_json_str_field(json: &str, key: &str) -> Option<String> {
                 b'n' => out.push('\n'),
                 b'r' => out.push('\r'),
                 b't' => out.push('\t'),
+                b'u' => {
+                    let hex = rest.get(i + 1..i + 5)?;
+                    let code = u32::from_str_radix(hex, 16).ok()?;
+                    let ch = char::from_u32(code)?;
+                    out.push(ch);
+                    i += 4;
+                }
                 _ => return None,
             }
             i += 1;

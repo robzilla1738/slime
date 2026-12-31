@@ -10,13 +10,13 @@ throughput, and CPU time per request linked to exact SHA-256 digests.
 """
 
 import argparse
+import ctypes
 import hashlib
 import http.client
 import json
 import math
 import os
 import platform
-import resource
 import shutil
 import signal
 import socket
@@ -164,32 +164,86 @@ def launch_service(service: str, binary: Path, db: Path, port: int, work: Path, 
     return subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def process_cpu_ns(pid: int) -> int | None:
+    """Samples user+system CPU time in nanoseconds strictly for `pid` without spawning subprocesses."""
+    if sys.platform == "linux":
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            rest = stat.rsplit(")", 1)[1].split()
+            ticks = int(rest[11]) + int(rest[12])
+            hz = os.sysconf("SC_CLK_TCK")
+            return int(ticks * 1_000_000_000 // hz)
+        except Exception:
+            return None
+    if sys.platform == "darwin":
+        try:
+            class ProcTaskInfo(ctypes.Structure):
+                _fields_ = [
+                    ("pti_virtual_size", ctypes.c_uint64),
+                    ("pti_resident_size", ctypes.c_uint64),
+                    ("pti_total_user", ctypes.c_uint64),
+                    ("pti_total_system", ctypes.c_uint64),
+                    ("pti_threads_user", ctypes.c_uint64),
+                    ("pti_threads_system", ctypes.c_uint64),
+                    ("pti_policy", ctypes.c_int32),
+                    ("pti_faults", ctypes.c_int32),
+                    ("pti_pageins", ctypes.c_int32),
+                    ("pti_cow_faults", ctypes.c_int32),
+                    ("pti_messages_sent", ctypes.c_int32),
+                    ("pti_messages_received", ctypes.c_int32),
+                    ("pti_syscalls_mach", ctypes.c_int32),
+                    ("pti_syscalls_unix", ctypes.c_int32),
+                    ("pti_csw", ctypes.c_int32),
+                    ("pti_threadnum", ctypes.c_int32),
+                    ("pti_numrunning", ctypes.c_int32),
+                    ("pti_priority", ctypes.c_int32),
+                ]
+            libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+            info = ProcTaskInfo()
+            ret = libproc.proc_pidinfo(pid, 4, 0, ctypes.byref(info), ctypes.sizeof(info))
+            if ret != ctypes.sizeof(info):
+                return None
+            class MachTimebaseInfo(ctypes.Structure):
+                _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            tb = MachTimebaseInfo()
+            libc.mach_timebase_info(ctypes.byref(tb))
+            raw = int(info.pti_total_user) + int(info.pti_total_system)
+            return raw * tb.numer // tb.denom
+        except Exception:
+            return None
+    return None
+
+
 def run_sequence(service: str, binary: Path, work: Path, reqs: list[tuple[str, str, bytes]], tag: str, extra_env: dict[str, str] | None = None) -> dict:
     port = pick_port()
     db = work / f"{service}_{tag}.sqlite"
     proc = launch_service(service, binary, db, port, work, extra_env or {})
     latencies = []
     responses = []
+    cpu_before = None
+    cpu_after = None
     try:
         wait_port(port, proc)
-        # Warm 5 health/state probes excluded from timed sequence.
+        # Warm 3 health probes excluded from both wall and CPU request windows.
         for _ in range(3):
             http_req(port, "GET", "/health")
+        cpu_before = process_cpu_ns(proc.pid)
         t_start = time.perf_counter_ns()
-        ru_before = resource.getrusage(resource.RUSAGE_CHILDREN)
         for method, path, body in reqs:
             r0 = time.perf_counter_ns()
             st, data = http_req(port, method, path, body)
             latencies.append(time.perf_counter_ns() - r0)
             responses.append((st, data.decode("utf-8", errors="replace")))
         elapsed_ns = time.perf_counter_ns() - t_start
+        cpu_after = process_cpu_ns(proc.pid)
     finally:
         stop_server(proc)
-    ru_after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    # Note: wait() reaps proc, so RUSAGE_CHILDREN delta captures this run's CPU time.
     cpu_us = (
-        (ru_after.ru_utime - ru_before.ru_utime) + (ru_after.ru_stime - ru_before.ru_stime)
-    ) * 1_000_000.0
+        (cpu_after - cpu_before) / 1000.0
+        if cpu_before is not None and cpu_after is not None and cpu_after >= cpu_before
+        else 0.0
+    )
     db_snap = dump_sqlite(db)
     s_lat = sorted(latencies)
     p50_ms = s_lat[math.ceil(len(s_lat) * 0.50) - 1] / 1_000_000.0

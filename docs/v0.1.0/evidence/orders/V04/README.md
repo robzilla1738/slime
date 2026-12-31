@@ -105,15 +105,81 @@ Full SHA-256 hashes from Run A:
 
 ## Honest Disclosures & Remaining Open Gaps
 
-- **Target `>= 10%` speedup on BOTH Order service and Shop NOT YET MET on macOS ARM64 (`--missed`):**
-  - Day-2 equivalence is **100% PASS** (every HTTP status, body, and final SQLite table dump identical).
-  - `order_service` improved `+1.89%..+4.49%` wall (`+2.51%..+6.67%` CPU); `shop` measured `-3.73%..-4.65%` wall (`+1.47%..-9.35%` CPU) with `+16,416 B` (`+9.5%`) binary growth from expanded `inlinehint` / `specialize_hot_values` / `B03 Inline`.
+- **Target `>= 10%` speedup on BOTH Order service and Shop NOT YET MET (`--missed`):**
+  - Day-2 equivalence is **100% PASS** on both macOS ARM64 (R1) and Linux x86-64 (R2) — every HTTP status, body, and final SQLite table dump identical.
+  - macOS ARM64 (R1, `20cfed04`): `order_service` improved `+1.89%..+4.49%` wall (`+2.51%..+6.67%` CPU); `shop` measured `-3.73%..-4.65%` wall (`+1.47%..-9.35%` CPU) with `+16,416 B` (`+9.5%`) binary growth.
+  - Linux x86-64 (R2, E2B `slime-linux-x64-v2`, `20cfed04+r2`): `shop` measured `-0.48%` wall (`p50` `0.220 -> 0.215 ms`, CPU `62.7 -> 62.7 us/req` at `SC_CLK_TCK=100` 10 ms tick granularity) with `+26,832 B` (`+17.5%`) ELF binary growth; `order_service` measured `-1.74%` wall (`p50` `1.529 -> 1.547 ms`, CPU `1200.0 -> 1200.0 us/req`) with `+23,440 B` (`+7.0%`) ELF binary growth.
   - Root causes for follow-up:
     1. Kernel SQLite FULL `fsync` durability and unprofiled C runtime objects (`slime_store.c`, `slime_cap_db.c`, `slime_cap_http.c`, `slime_net_v1.c`, `libsqlite3`) dominate request wall-clock time; Clang `-fprofile-instr-generate`/`-fprofile-instr-use` on the C runtime objects is not yet wired.
-    2. `shop` `+16 KiB` code-size growth suggests `inline_hot_blocks=40`/`inline_hot_stmts=160` + unconditional `B03 Inline` should be tuned tighter (and measured with CPU-only / `warm_receipt` isolation on Linux x86-64 quiet hosts).
+    2. Binary size growth (`+16 KiB` Mach-O on `shop`, `+23..27 KiB` ELF on Linux from `.text.hot`/`.text.unlikely` section alignment, `inlinehint`, `specialize_hot_values`, and `B03 Inline`) exceeds `A16`'s `<= 2%` Shop cap and suggests tighter inline budgets / linker packing before claiming release-size parity.
 - **Controls:**
-  - Failing controls verified: corrupted/truncated/non-monotonic `SLMRUN02`, `SLMRNG01` in `slime-llvm`, wrong target triple, tampered `.pgo` SHA-256, mutually exclusive/non-native/non-release CLI flags.
-  - Passing controls verified: `PgoMode::Off` emits zero `__slime_pgo_` / `function_entry_count`; `v04_pgo` bit-exact IEEE-754 verification on `+0.0`, `-0.0`, and distinct NaN payloads; `shop` & `order_service` Day-2 HTTP + SQLite equivalence.
-- **Unrun environments:** Linux x86-64 (ELF `.text.hot`/`.text.unlikely` + `ld.lld --symbol-ordering-file`) and Windows verification remain pending CI.
+  - Failing controls verified: corrupted/truncated/non-monotonic `SLMRUN02`, `SLMRNG01` in `slime-llvm` (and incomplete/corrupt-tail `SLMRNG01` in `slime-cli`), wrong target triple, transitive `"local"` merge rejection, tampered `.pgo` SHA-256, mutually exclusive/non-native/non-release CLI flags.
+  - Passing controls verified: `PgoMode::Off` emits zero `__slime_pgo_` / `function_entry_count`; `v04_pgo` bit-exact IEEE-754 verification on `+0.0`, `-0.0`, `f32` sNaN `0x7f800001`, `f32` qNaN `0x7fc00001`, and distinct `f64` NaN payloads; `borrow_mutate` invalidation and `i64::MAX` entry-count clamp; `shop` & `order_service` Day-2 HTTP + SQLite equivalence on macOS ARM64 and Linux x86-64.
+- **Unrun environments:** macOS ARM64 R2 re-run (R1 ran on macOS ARM64 Slot #32; R2 verified on Linux x86-64 E2B `slime-linux-x64-v2`), Windows x86-64, and Linux ARM64 remain pending CI / future host runs.
 - **Pre-existing unrelated test failure:** `cli_command_goldens::every_command_has_golden_help_and_output` fails on `expand` (`memory_bytes` `25192 vs 10084`, matching `#1525`); `global_help_and_version_match_goldens` and `build` goldens pass.
 - **Reproducible evidence path:** `python3 bench/v04_pgo/run_v04_proof.py --slime <slime-bin> --day1-count 200 --day2-count 200 --rounds 7`
+
+## Round 2 Verification Results (Linux x86-64, E2B `slime-linux-x64-v2`)
+
+- **Host:** `Linux-6.1.190+-x86_64-with-glibc2.39`, `rustc 1.101.0`, `cargo 1.101.0`, `Ubuntu clang 23.1.8`, `Ubuntu LLD 23.1.8`, Python `3.12.3`, SQLite `3.45.1`
+- **Source state:** `20cfed04d7e1a461854a10cd4f0d4d41a303659a+r2` (exact R2 diff, committed immediately after this README update)
+- **Compiler binary SHA-256 (`target/release/slime`):** `d458066f7583efd0f78a55bea2bebcf6b9cacf9a241663bf55a8e5ced4af91f0`
+
+```text
+cargo test --locked -p slime-llvm --test v04_pgo --test h10_public_api_surface --test codegen_opt --test v02_proved_facts -- --nocapture
+  codegen_opt:            12 passed; 0 failed (1.04s, incl. ASan dropping_table_with_owned_nested_tables_releases_every_allocation)
+  h10_public_api_surface:  3 passed; 0 failed (0.03s)
+  v02_proved_facts:        3 passed; 0 failed (0.13s)
+  v04_pgo:                 3 passed; 0 failed (0.44s)
+
+cargo clippy --locked -p slime-llvm --no-deps --all-targets -- -D warnings
+  0 warnings, 0 errors (13.00s)
+
+cargo test --locked -p slime-cli --test v04_pgo_cli -- --nocapture
+  v04_pgo_cli:             1 passed; 0 failed (0.88s)
+
+cargo clippy --locked -p slime-cli --no-deps --test v04_pgo_cli --bin slime -- -D warnings -A clippy::collapsible_match
+  0 warnings, 0 errors (25.29s)
+
+cargo build --locked --release -p slime-cli --bin slime
+  Finished release profile in 8m 00s (sha256: d458066f7583efd0f78a55bea2bebcf6b9cacf9a241663bf55a8e5ced4af91f0)
+
+SLIME_BIN="$PWD/target/release/slime" SLIME_BIN_PREBUILT=1 bash tools/check_docs_codeblocks.sh
+  OK: verified 95 slime code blocks (check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0)
+```
+
+### Linux Run C: `--day1-count 200 --day2-count 200 --rounds 7` (AB/BA, per-PID `/proc/<pid>/stat` CPU)
+
+| Service | Base / Tuned Bytes | Base / Tuned SHA-256 (prefix) | Profile SHA-256 (prefix) | Day-2 Reqs | Answers Identical | Base -> Tuned Elapsed (ms) | Wall Delta | Base -> Tuned p50 (ms) | Base -> Tuned CPU (us/req) | CPU Delta |
+| --- | ---: | --- | --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| `shop` | `153,648` / `180,480` (`+17.5%`) | `08080210...` / `b92a5248...` | `250aad3f...` | 319 | **YES (HTTP + SQLite)** | `82.065` -> `82.460` | `-0.48%` | `0.220` -> `0.215` | `62.7` -> `62.7` | `0.0%` |
+| `order_service` | `333,664` / `357,104` (`+7.0%`) | `ce5850b6...` / `0cea099c...` | `9a0a1448...` | 200 | **YES (HTTP + SQLite)** | `306.382` -> `311.720` | `-1.74%` | `1.529` -> `1.547` | `1200.0` -> `1200.0` | `0.0%` |
+
+Full SHA-256 hashes from Linux Run C:
+- `shop` base: `08080210e49e96a5fc87ae24f8d32763dc2255e8c38f53e1fb102a13b1ffa8e5`
+- `shop` tuned: `b92a5248e6c99f0751bea8cbf7e74d368c5d367f456d88de64917d9f5fbec436`
+- `shop` profile: `250aad3fc491e513ae14a45742922d5179494c6b9197f2f22b4c62d7b19f01ba`
+- `order_service` base: `ce5850b66dd7a02f7fbb280573fe2c806dc967cfc3850f21e810e31edd0340ec`
+- `order_service` tuned: `0cea099c2dd4fafe3c3a0a6e71db1aa95bf48c6ee3e978d20fdc645077c9af73`
+- `order_service` profile: `9a0a1448418b2e17f607caba461c1bcfec9aa98101f4e29c93b59c105797cd98`
+
+*Note:* Linux Run C exercises ELF `.text.hot`/`.text.unlikely` emission and `ld.lld --symbol-ordering-file`; fixing attribute order to `#{attr_group}{section_attr}` in `calls/function.rs` resolved an LLVM IR parse error caught on Linux `clang` (`expected '{' in function body`).
+
+## Applicable Scorecard Rows (`A01`, `A07`, `A33`)
+
+| Row | Criterion | V04 Status | Evidence / Remaining Gap |
+| --- | --- | :---: | --- |
+| `A01` | Correctness (zero wrong results, unexpected traps, data loss, leaks, or fast-math drift) | **PASS (tested scope)** | Zero fast-math flags; `v04_pgo` bit-exact IEEE-754 checks (`+0.0`, `-0.0`, `f32` sNaN `0x7f800001`, distinct NaN payloads); `borrow_mutate` invalidation regression; 100% Day-2 HTTP + SQLite dump equivalence on Shop and Order service (macOS R1 + Linux R2); fail-closed `SLMRUN02`/`SLMRNG01`/SHA-256/triple checks. |
+| `A07` | Durable service W5 (SQLite FULL durability, zero incorrect responses, no tail/CPU regression) | **PARTIAL / OPEN** | Order service Day-2 SQLite FULL durability preserved with zero incorrect responses (`+1.89%..+4.49%` wall macOS R1, `-1.74%` wall Linux R2); full 1/4/16/32-client 1/4-core Rust comparison and `>= 10%` V04 speedup target remain open. |
+| `A33` | Kernels against Rust (strict overflow checks & strict IEEE-754) | **OPEN (inherited)** | Not re-run in V04 (covered by `V02` `bench/v02_kernels`); V04 introduces zero fast-math and zero overflow-check removals. |
+
+## Round 2 Fixes (`#1573` / `#1574`)
+
+1. **`specialize.rs` (`A01` stale consts & `f32` sNaN):** invalidate `consts` on `Rvalue::Borrow` (tracking `borrowed` locals across `Deref` writes and `CapabilityCall`), `Swap`, all `Table*`/`Columns*` mutating/destination ops, `StorageLive`/`StorageDead`, and `Drop`; never materialize `ConstValue::F32`/`F64` literals in `propagate_and_fold` (only fold `F32ToBits`/`F64ToBits` directly to integer bit patterns, preventing `fmt_f32` sNaN quietening).
+2. **`instrument.rs` (ARM64 ordering & durability):** CAS failure order changed from `memory_order_relaxed` to `memory_order_acquire` before reading `s[1]` when `exp == 2u`; POSIX `rename(tmp, out_path)` now replaces atomically without `remove(out_path)` (`#ifdef _WIN32` guard), checks `ferror(fp)` and `rename()` return value, and aborts dump instead of omitting `carg` if `malloc` fails.
+3. **`specialize.rs` + `apply.rs` + `pgo.rs` + `ops/module.rs` (clone hotness & bloat):** `GuardHint` propagates `hot_hits` into `PgoApply::extra_hits`, `fn_temp`, `function_entry_count`, `sorted_fn_indices`, and `linker_order_symbols`; pure copy/call/return substitutions without an actual `BinaryOp`/`Cast`/`Branch`/`SwitchInt` fold no longer trigger cloning.
+4. **`recording.rs` + `pgo.rs` + `apply.rs` + `commands/build/mod.rs`:** `extract_slmrun02` enforces JSON-object framing, `format_version == 2`, `complete == true`, `dropped_events == 0`, and valid `RunEventKind` (plus `\uXXXX` decoding); `summarize_slmrun02` enforces `MAX_SLMRUN02_BYTES` and monotonic `seq`; `commands/build/mod.rs` rejects recovered `SLMRNG01` rings with `!complete || corrupt_tail_bytes > 0`; `merge_profiles` tracks the first concrete triple so `"local"`/`""` cannot transitively mix incompatible targets; `apply.rs` clamps `function_entry_count` to `i64::MAX` and splits shared `SwitchInt` target counts across arms.
+5. **`calls/function.rs` (counter bias & Linux LLVM IR syntax):** skips `loop_plans` cloning/outlining during `PgoMode::Generate` so hot loops never bypass block/edge counters, and emits `#{attr_group}{section_attr}` (fixing Linux `clang` parse failure on ELF `section ".text.hot"`/`".text.unlikely"`).
+6. **`bench/v04_pgo/run_v04_proof.py`:** samples per-PID CPU time (`libproc` `PROC_PIDTASKINFO` on macOS, `/proc/<pid>/stat` on Linux) strictly across the timed request window (excluding startup, 3 warmup `/health` probes, and shutdown).
+
+*Additional honest notes:* `SLMRUN02` `RequestHeader` currently omits a `target_triple` field, so real `SLMRUN02`/recovered `SLMRNG01` recordings inherit `default_target_triple` unless a `target_triple` field is supplied. In Run A/B above (measured on R1 `20cfed04` before R2's clone-suppression fix), `shop` grew `+16,416 B` (`+9.5%`, exceeding `A16`'s `<= 2%` cap) and in Run C (Linux R2) `shop` grew `+26,832 B` (`+17.5%`). `shop_workload` sends 10 fresh orders followed by `count - 10` idempotent replays (`GET /orders/<id>`, `GET /state`, `GET /health`).

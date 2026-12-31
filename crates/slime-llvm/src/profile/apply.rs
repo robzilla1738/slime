@@ -8,6 +8,7 @@ use slime_mir::opt::ProfileData;
 use slime_mir::{Module, Terminator};
 
 use super::pgo::{scale_branch_weights, FnTemp, ProfileSummary};
+use super::specialize::GuardHint;
 use crate::debug::DebugInfo;
 use crate::tbaa::Tbaa;
 
@@ -16,6 +17,7 @@ use crate::tbaa::Tbaa;
 pub(crate) struct PgoApply {
     pub(crate) profile: ProfileData,
     pub(crate) summary: ProfileSummary,
+    extra_hits: BTreeMap<String, u64>,
     entry_meta: BTreeMap<String, usize>,
     branch_meta: BTreeMap<(String, u32), usize>,
     guard_weights: BTreeMap<(String, u32), usize>,
@@ -25,15 +27,25 @@ impl PgoApply {
     pub(crate) fn new(
         module: &Module,
         profile: ProfileData,
-        guard_hints: &[(String, u32, u64, u64)],
+        guard_hints: &[GuardHint],
         tbaa: &mut Tbaa,
         mut debug: Option<&mut DebugInfo<'_>>,
     ) -> Self {
         let summary = ProfileSummary::from_profile(&profile);
+        let mut extra_hits = BTreeMap::new();
+        for h in guard_hints {
+            extra_hits.insert(h.spec_name.clone(), h.hot_hits);
+        }
         let mut entry_meta = BTreeMap::new();
         for f in &module.functions {
-            if let Some(&hits) = profile.func_hits.get(&f.name) {
-                let text = format!("!{{!\"function_entry_count\", i64 {hits}}}");
+            let hits_opt = profile
+                .func_hits
+                .get(&f.name)
+                .copied()
+                .or_else(|| extra_hits.get(&f.name).copied());
+            if let Some(hits) = hits_opt {
+                let clamped = hits.min(i64::MAX as u64);
+                let text = format!("!{{!\"function_entry_count\", i64 {clamped}}}");
                 let id = tbaa.alloc_raw_node(text, debug.as_deref_mut());
                 entry_meta.insert(f.name.clone(), id);
             }
@@ -54,10 +66,26 @@ impl PgoApply {
                     Terminator::SwitchInt {
                         targets, otherwise, ..
                     } => {
-                        let mut cs = Vec::with_capacity(targets.len() + 1);
-                        cs.push(profile.edge_count(&f.name, bb.id.0, otherwise.0));
+                        // Divide recorded `(from -> to)` hits evenly across arms sharing
+                        // the same destination block so total branch weight is not inflated.
+                        let mut arm_counts: BTreeMap<u32, u64> = BTreeMap::new();
+                        *arm_counts.entry(otherwise.0).or_insert(0) += 1;
                         for (_, tb) in targets {
-                            cs.push(profile.edge_count(&f.name, bb.id.0, tb.0));
+                            *arm_counts.entry(tb.0).or_insert(0) += 1;
+                        }
+                        let share = |dest: u32| -> u64 {
+                            let raw = profile.edge_count(&f.name, bb.id.0, dest);
+                            if raw == 0 {
+                                0
+                            } else {
+                                let n = arm_counts.get(&dest).copied().unwrap_or(1).max(1);
+                                (raw / n).max(1)
+                            }
+                        };
+                        let mut cs = Vec::with_capacity(targets.len() + 1);
+                        cs.push(share(otherwise.0));
+                        for (_, tb) in targets {
+                            cs.push(share(tb.0));
                         }
                         cs
                     }
@@ -73,19 +101,20 @@ impl PgoApply {
             }
         }
         let mut guard_weights = BTreeMap::new();
-        for (fname, bb_id, hot_hits, slow_hits) in guard_hints {
-            if let Some(weights) = scale_branch_weights(&[*hot_hits, *slow_hits]) {
+        for h in guard_hints {
+            if let Some(weights) = scale_branch_weights(&[h.hot_hits, h.slow_hits]) {
                 let text = format!(
                     "!{{!\"branch_weights\", i32 {}, i32 {}}}",
                     weights[0], weights[1]
                 );
                 let id = tbaa.alloc_raw_node(text, debug.as_deref_mut());
-                guard_weights.insert((fname.clone(), *bb_id), id);
+                guard_weights.insert((h.orig_name.clone(), h.guard_bb), id);
             }
         }
         Self {
             profile,
             summary,
+            extra_hits,
             entry_meta,
             branch_meta,
             guard_weights,
@@ -93,7 +122,25 @@ impl PgoApply {
     }
 
     pub(crate) fn fn_temp(&self, name: &str) -> FnTemp {
-        self.summary.fn_temp(&self.profile, name)
+        if self.summary.max_fn_hits == 0 {
+            return FnTemp::Unknown;
+        }
+        let hits_opt = self
+            .profile
+            .func_hits
+            .get(name)
+            .copied()
+            .or_else(|| self.extra_hits.get(name).copied());
+        let Some(hits) = hits_opt else {
+            return FnTemp::Unknown;
+        };
+        if hits >= self.summary.hot_fn_threshold {
+            FnTemp::Hot
+        } else if hits <= self.summary.cold_fn_threshold {
+            FnTemp::Cold
+        } else {
+            FnTemp::Warm
+        }
     }
 
     pub(crate) fn entry_prof_attr(&self, name: &str) -> String {

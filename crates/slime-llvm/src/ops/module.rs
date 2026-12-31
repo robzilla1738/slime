@@ -754,8 +754,12 @@ pub(crate) fn emit_module_inner(
     let pgo_use = pgo_profile_opt.map(|prof| {
         profile::apply::PgoApply::new(m, prof.clone(), &guard_hints, &mut tbaa, debug.as_mut())
     });
+    let extra_hits: std::collections::BTreeMap<String, u64> = guard_hints
+        .iter()
+        .map(|h| (h.spec_name.clone(), h.hot_hits))
+        .collect();
     let emit_order: Vec<usize> = match pgo_profile_opt {
-        Some(prof) => profile::pgo::sorted_fn_indices(m, prof),
+        Some(prof) => profile::pgo::sorted_fn_indices(m, prof, &extra_hits),
         None => (0..m.functions.len()).collect(),
     };
 
