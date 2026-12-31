@@ -171,11 +171,11 @@ fn is_equivalent_trait(doc: &CrateDoc, tr: &Json) -> bool {
     let path = tr.get("path").and_then(Json::as_str).unwrap_or("");
     if path == "Equivalent" || path.ends_with("::Equivalent") {
         if let Some(id) = tr.get("id").and_then(Json::as_id) {
-            if let Some(entry) = doc.paths.get(&id) {
+            if let Some(entry) = doc.paths.as_ref().and_then(|pm| pm.get(&id)) {
                 let is_eq_crate = entry
                     .get("crate_id")
                     .and_then(Json::as_u64)
-                    .and_then(|cid| doc.external_crates.get(&cid))
+                    .and_then(|cid| doc.external_crates.get(&cid.to_string()))
                     .is_some_and(|n| n == "equivalent");
                 if is_eq_crate {
                     return true;
