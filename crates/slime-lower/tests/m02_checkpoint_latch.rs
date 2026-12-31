@@ -42,11 +42,20 @@ fn check(name: &str, conditional: bool) {
     let f = &module.functions[report.func_id.index()];
     for n in [-1, 0, 1, 3, 4, 5, 19, 65] {
         for x in [-0.5_f64, 0., 0.25, 0.5, 1.] {
-            let (mut y, mut dx) = if n < 0 { (x + x, 2.) } else { (x, 1.) };
+            let mut y = if n < 0 { x + x } else { x };
+            let mut history = Vec::new();
             for _ in 0..if conditional { n.min(4) } else { n } {
-                dx = dx * x + y;
+                history.push(y);
                 y = y * x + 0.25;
             }
+            // Accumulate in reverse order, including when a long run rounds.
+            let mut seed = 1.;
+            let mut dx = if n < 0 { 1. } else { 0. };
+            for old in history.into_iter().rev() {
+                dx += seed * old;
+                seed *= x;
+            }
+            dx += seed;
             let mut vm = Vm::new(&module);
             let got = vm
                 .call_by_name(&report.func_name, vec![Value::F64(x), Value::I32(n)])
