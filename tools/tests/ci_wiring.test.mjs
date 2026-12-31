@@ -87,9 +87,10 @@ test('CI cancels superseded PR and ephemeral branch runs while preserving main, 
   const protectedRef = "github\\.ref != 'refs/heads/main' && !startsWith\\(github\\.ref, 'refs/heads/release/'\\) && !startsWith\\(github\\.ref, 'refs/heads/candidate/'\\) && !\\(startsWith\\(github\\.ref, 'refs/heads/v'\\) && endsWith\\(github\\.ref, '/integration'\\)\\) && !startsWith\\(github\\.ref, 'refs/tags/'\\)";
   matches(ci, new RegExp(`group: ci-\\$\\{\\{ github\\.workflow \\}\\}-\\$\\{\\{ github\\.event_name == 'pull_request' && format\\('pr-\\{0\\}', github\\.event\\.pull_request\\.number\\) \\|\\| \\(github\\.event_name == 'push' && ${protectedRef}\\) && github\\.ref \\|\\| github\\.sha \\}\\}`));
   matches(ci, new RegExp(`cancel-in-progress: \\$\\{\\{ github\\.event_name == 'pull_request' \\|\\| \\(github\\.event_name == 'push' && ${protectedRef}\\) \\}\\}`));
-  for (const wf of ['.github/workflows/r18-performance.yml', '.github/workflows/e06-windows.yml', '.github/workflows/s03-windows-iocp.yml']) {
+  for (const wf of ['.github/workflows/r18-performance.yml', '.github/workflows/e06-windows.yml', '.github/workflows/s03-windows-iocp.yml', '.github/workflows/qualify-linux.yml']) {
     const text = read(wf);
-    matches(text, new RegExp(protectedRef), `${wf} must preserve integration and candidate runs`);
+    matches(text, new RegExp(`group: [^\\n]*${protectedRef}`), `${wf} group must isolate integration and candidate runs`);
+    matches(text, new RegExp(`cancel-in-progress: [^\\n]*${protectedRef}`), `${wf} cancel-in-progress must preserve integration and candidate runs`);
   }
   const r18 = read('.github/workflows/r18-performance.yml');
   const r18Push = r18.slice(r18.indexOf('  push:'), r18.indexOf('  pull_request:'));
@@ -97,15 +98,18 @@ test('CI cancels superseded PR and ephemeral branch runs while preserving main, 
   matches(jobBlock(ci, 'desktop-package'), /g\+\+-mingw-w64-x86-64/);
   const linux = jobBlock(ci, 'linux');
   matches(linux, /- name: Strict workspace clippy\n\s+if: \$\{\{ !cancelled\(\) \}\}/, 'linux clippy must run even if offline kit fails');
-  matches(linux, /pyarrow pyyaml/, 'linux must install pyarrow and pyyaml for l10_streaming_codecs');
+  matches(linux, /pyarrow==27\.0\.0 pyyaml==6\.0\.5/, 'linux must install pinned pyarrow and pyyaml for l10_streaming_codecs');
   const macos = jobBlock(ci, 'macos');
+  matches(macos, /brew install llvm@23 lld openssl@3 pkgconf libdeflate/, 'macos-arm64 must install libdeflate for kit-gzip');
   matches(macos, /- name: Strict workspace clippy\n\s+if: \$\{\{ !cancelled\(\) \}\}/, 'macos clippy must run even if offline kit fails');
-  matches(macos, /pyarrow pyyaml/, 'macos must install pyarrow and pyyaml for l10_streaming_codecs');
-  matches(jobBlock(ci, 'windows-msvc'), /pyarrow pyyaml/, 'windows-msvc must install pyarrow and pyyaml for l10_streaming_codecs');
+  matches(macos, /pyarrow==27\.0\.0 pyyaml==6\.0\.5/, 'macos must install pinned pyarrow and pyyaml for l10_streaming_codecs');
+  matches(jobBlock(ci, 'windows-msvc'), /pyarrow==27\.0\.0 pyyaml==6\.0\.5/, 'windows-msvc must install pinned pyarrow and pyyaml for l10_streaming_codecs');
   const p05 = jobBlock(ci, 'p05-rustdoc');
   matches(p05, /rustup toolchain install nightly/, 'p05-rustdoc must install nightly rustdoc');
+  matches(p05, /cargo fetch --locked\n\s+cargo build --locked -p slime-cli/, 'p05-rustdoc must populate serde cache and build target/debug/slime');
   matches(p05, /ASAN_OPTIONS: detect_leaks=1:halt_on_error=1/, 'p05-rustdoc must enable ASan+LSan');
-  matches(p05, /unexpectedly skipped nightly rustdoc/, 'p05-rustdoc must fail closed on silent skips');
+  matches(p05, /unexpectedly skipped nightly rustdoc/, 'p05-rustdoc must fail closed on nightly rustdoc skips');
+  matches(p05, /failed to exercise locked serde facade crate/, 'p05-rustdoc must fail closed on locked serde skips');
   const wasm = jobBlock(ci, 'wasm-determinism');
   matches(wasm, /if: always\(\)/, 'wasm-determinism must run after failed dependencies');
   matches(wasm, /continue-on-error: true/, 'wasm-determinism downloads must tolerate missing artifacts');

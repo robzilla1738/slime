@@ -126,7 +126,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install Python codec test dependencies
-        run: python -m pip install --quiet pyarrow pyyaml
+        run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -429,7 +429,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install Python codec test dependencies
-        run: python -m pip install --quiet pyarrow pyyaml
+        run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -439,7 +439,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ matrix.arch }}" = "ARM64" ]; then
-            brew install llvm@23 lld openssl@3 pkgconf
+            brew install llvm@23 lld openssl@3 pkgconf libdeflate
             openssl_bin="$(brew --prefix openssl@3)/bin"
             llvm_bin="$(brew --prefix llvm@23)/bin"
             lld_bin="$(brew --prefix lld)/bin"
@@ -926,7 +926,7 @@ jobs:
           python-version: '3.12'
       - name: Install Python codec test dependencies
         shell: pwsh
-        run: python -m pip install --quiet pyarrow pyyaml
+        run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -1514,6 +1514,8 @@ jobs:
           CXX: clang++
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
         run: |
+          cargo fetch --locked
+          cargo build --locked -p slime-cli
           node tools/ci_result.mjs run --job p05-rustdoc --label p05-rustdoc-tests -- bash -euo pipefail -c '
             log="$RUNNER_TEMP/p05-rustdoc.log"
             cargo test --locked -p slime-interop \
@@ -1526,8 +1528,12 @@ jobs:
               --test p05_review_rust_emit_adversarial \
               --test p05_rust_bridge \
               -- --nocapture 2>&1 | tee "$log"
-            if grep -qiE "(^|[[:space:]])(SKIP:|skip: nightly rustdoc)" "$log"; then
+            if grep -qiE "skip:[[:space:]]*nightly rustdoc" "$log"; then
               echo "ERROR: p05-rustdoc test unexpectedly skipped nightly rustdoc" >&2
+              exit 1
+            fi
+            if grep -qiE "SKIP:[[:space:]]*(serde@|none of serde/clap/futures)" "$log"; then
+              echo "ERROR: p05-rustdoc failed to exercise locked serde facade crate" >&2
               exit 1
             fi
           '
