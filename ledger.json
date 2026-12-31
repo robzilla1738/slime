@@ -689,16 +689,6 @@
     "crates/slime-pkg/src",
     "docs/v0.1.0/evidence/orders/Y10"
    ]
-  },
-  "Z05": {
-   "agent": "helium-x08",
-   "branch": "v0.1.0/work/Z05-move-a-whole-real-product",
-   "commit": "7873511bc19a8b3f4ba9e1c766d2edda30497e26",
-   "evidence": "docs/v0.1.0/evidence/orders/Z05/README.md",
-   "returned": "stage1_hybrid/src/slime_policy.rs:54-60 matches Z05_POLICY with _ => PolicyMode::Slime on every call; invalid/typo values like Z05_POLICY=shdow or RUST silently promote an unverified Slime cartridge (policy_slime_bad) to authoritative mode instead of failing closed (exit 2), accepting 10,-50 as HTTP 200 decisions:[1] total_cents:1 with z05_mode=slime z05_shadow_checks=0 z05_shadow_mismatches=0 (reproduced by review_maple_adversarial.py). Fix by validating Z05_POLICY once at startup (allowing unset/empty->slime, rust, shadow, slime; exit non-zero mentioning Z05_POLICY otherwise).",
-   "since": "2026-12-31T20:32:35Z",
-   "submitted": "2026-12-31T20:38:29Z",
-   "until": "2027-01-01T08:44:23Z"
   }
  },
  "held": {},
@@ -1310,6 +1300,15 @@
    "evidence": "docs/v0.1.0/evidence/orders/Z04/README.md",
    "since": "2026-12-31T20:47:40Z",
    "submitted": "2026-12-31T20:54:43Z"
+  },
+  "Z05": {
+   "agent": "helium-x08",
+   "branch": "v0.1.0/work/Z05-move-a-whole-real-product",
+   "commit": "d4e7df19511320709a5a662c52bfee042da28fd5",
+   "evidence": "docs/v0.1.0/evidence/orders/Z05/README.md",
+   "returned": "stage1_hybrid/src/slime_policy.rs:54-60 matches Z05_POLICY with _ => PolicyMode::Slime on every call; invalid/typo values like Z05_POLICY=shdow or RUST silently promote an unverified Slime cartridge (policy_slime_bad) to authoritative mode instead of failing closed (exit 2), accepting 10,-50 as HTTP 200 decisions:[1] total_cents:1 with z05_mode=slime z05_shadow_checks=0 z05_shadow_mismatches=0 (reproduced by review_maple_adversarial.py). Fix by validating Z05_POLICY once at startup (allowing unset/empty->slime, rust, shadow, slime; exit non-zero mentioning Z05_POLICY otherwise).",
+   "since": "2026-12-31T20:32:35Z",
+   "submitted": "2026-12-31T20:57:28Z"
   }
  }
 }
