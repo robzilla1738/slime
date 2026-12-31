@@ -644,36 +644,6 @@
    "since": "2026-12-31T00:03:30Z",
    "until": "2026-12-31T12:03:30Z"
   },
-  "V04": {
-   "agent": "v04-builder",
-   "branch": "v0.1.0/work/V04-tune-releases-with-real-runs",
-   "commit": "20cfed04d7e1a461854a10cd4f0d4d41a303659a",
-   "evidence": "docs/v0.1.0/evidence/orders/V04/README.md",
-   "returned": "R1 static adversarial review (20cfed04): P0 miscompilation in specialize.rs::propagate_and_fold (stale consts across Borrow/Swap/CapabilityCall/Table*/Columns* writes); P0 f32 signaling NaN quietening via fmt_f32 (v as f64) on specialized const; P0 ARM64 memory_order_relaxed CAS failure order in SLIME_PGO_RT_C::__slime_pgo_record_val; P1 hot __pgo_val_ clones demoted to FnTemp::Unknown + non-folding copy bloat; P1 non-atomic remove+rename and unchecked rename/OOM drop in slime_pgo_rt.c; P1 unvalidated SLMRUN02/SLMRNG01 headers/completeness/cross-target fallback + summarize_slmrun02 missing seq/size checks + transitive wildcard merge_profiles([local,arm64,x86_64]); P1 i64 overflow in function_entry_count; P1 versioned fast loops skip PGO block/edge increments; P1 run_v04_proof.py ru_before/ru_after skew and missing A01/A07/A33 table in README.",
-   "since": "2026-12-30T22:52:12Z",
-   "submitted": "2026-12-30T23:27:26Z",
-   "until": "2026-12-31T11:32:01Z",
-   "writes": [
-    "bench/v04_pgo",
-    "crates/slime-cli/src/commands/build/mod.rs",
-    "crates/slime-cli/src/commands/shared.rs",
-    "crates/slime-cli/src/native_reuse/units.rs",
-    "crates/slime-cli/src/package.rs",
-    "crates/slime-cli/tests/golden/commands/build/help.txt",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-cli/tests/v04_pgo_cli.rs",
-    "crates/slime-llvm/src/calls/function.rs",
-    "crates/slime-llvm/src/driver.rs",
-    "crates/slime-llvm/src/emit.rs",
-    "crates/slime-llvm/src/facts/tbaa.rs",
-    "crates/slime-llvm/src/ops/emitter.rs",
-    "crates/slime-llvm/src/ops/module.rs",
-    "crates/slime-llvm/src/ops/term.rs",
-    "crates/slime-llvm/src/profile",
-    "crates/slime-llvm/tests/v04_pgo.rs",
-    "docs/v0.1.0/evidence/orders/V04"
-   ]
-  },
   "X03": {
    "agent": "x03-builder",
    "branch": "v0.1.0/work/X03-deliver-complete-desktop-installers",
@@ -1049,5 +1019,35 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "V04": {
+   "agent": "v04-builder",
+   "branch": "v0.1.0/work/V04-tune-releases-with-real-runs",
+   "commit": "34716231b2ae570219ec3608d07669406d422dc2",
+   "evidence": "docs/v0.1.0/evidence/orders/V04/README.md",
+   "returned": "R1 static adversarial review (20cfed04): P0 miscompilation in specialize.rs::propagate_and_fold (stale consts across Borrow/Swap/CapabilityCall/Table*/Columns* writes); P0 f32 signaling NaN quietening via fmt_f32 (v as f64) on specialized const; P0 ARM64 memory_order_relaxed CAS failure order in SLIME_PGO_RT_C::__slime_pgo_record_val; P1 hot __pgo_val_ clones demoted to FnTemp::Unknown + non-folding copy bloat; P1 non-atomic remove+rename and unchecked rename/OOM drop in slime_pgo_rt.c; P1 unvalidated SLMRUN02/SLMRNG01 headers/completeness/cross-target fallback + summarize_slmrun02 missing seq/size checks + transitive wildcard merge_profiles([local,arm64,x86_64]); P1 i64 overflow in function_entry_count; P1 versioned fast loops skip PGO block/edge increments; P1 run_v04_proof.py ru_before/ru_after skew and missing A01/A07/A33 table in README.",
+   "since": "2026-12-30T22:52:12Z",
+   "submitted": "2026-12-31T00:05:56Z",
+   "writes": [
+    "bench/v04_pgo",
+    "crates/slime-cli/src/commands/build/mod.rs",
+    "crates/slime-cli/src/commands/shared.rs",
+    "crates/slime-cli/src/native_reuse/units.rs",
+    "crates/slime-cli/src/package.rs",
+    "crates/slime-cli/tests/golden/commands/build/help.txt",
+    "crates/slime-cli/tests/golden/help.txt",
+    "crates/slime-cli/tests/v04_pgo_cli.rs",
+    "crates/slime-llvm/src/calls/function.rs",
+    "crates/slime-llvm/src/driver.rs",
+    "crates/slime-llvm/src/emit.rs",
+    "crates/slime-llvm/src/facts/tbaa.rs",
+    "crates/slime-llvm/src/ops/emitter.rs",
+    "crates/slime-llvm/src/ops/module.rs",
+    "crates/slime-llvm/src/ops/term.rs",
+    "crates/slime-llvm/src/profile",
+    "crates/slime-llvm/tests/v04_pgo.rs",
+    "docs/v0.1.0/evidence/orders/V04"
+   ]
+  }
+ }
 }
