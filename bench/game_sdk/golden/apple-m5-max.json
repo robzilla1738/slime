@@ -1,0 +1,71 @@
+{
+  "device": {
+    "vendor": "apple",
+    "architecture": "metal-3",
+    "device": "apple-m5-max",
+    "description": "Metal driver on macOS Version 27.3.1 (Build 26C91)"
+  },
+  "materialParityMaxDiffByte": 0,
+  "scenes": {
+    "platformer": {
+      "instances": 6,
+      "medianMs": 0.278,
+      "p95Ms": 0.643,
+      "sha256": "7d4c633f4b1ec64e5e10f5e10694183f130b45807084590b8459c53df05b897a"
+    },
+    "racer": {
+      "instances": 6,
+      "medianMs": 0.34,
+      "p95Ms": 0.701,
+      "sha256": "75fd860755b5a97a75edbae924e1bf3da7d83a0cdfe01e8a05e52c48dde15cee"
+    },
+    "arena": {
+      "instances": 6,
+      "medianMs": 0.258,
+      "p95Ms": 0.306,
+      "sha256": "e6550a904935bf8ab1d6d698316c751fd1a992ee804a7f9d0283aa865f538c6c"
+    },
+    "harbor_mix": {
+      "instances": 15,
+      "medianMs": 0.265,
+      "p95Ms": 0.312,
+      "sha256": "eb9bdd0659410c52d3fccc62597e64250b38b77b2bdb4215ef5e33a956f16b78"
+    },
+    "instanced_field": {
+      "instances": 500,
+      "medianMs": 0.374,
+      "p95Ms": 0.431,
+      "sha256": "31a196456fe9f889a849cea03c8dc5b6eeac76ebed7a0476002063b277bd819a"
+    }
+  },
+  "scaling": [
+    {
+      "instances": 1000,
+      "vertexBufferBytes": 40000,
+      "medianMs": 0.238,
+      "maxMs": 0.293,
+      "fpsAtMedian": 4200.2
+    },
+    {
+      "instances": 10000,
+      "vertexBufferBytes": 400000,
+      "medianMs": 0.497,
+      "maxMs": 0.904,
+      "fpsAtMedian": 2010.1
+    },
+    {
+      "instances": 100000,
+      "vertexBufferBytes": 4000000,
+      "medianMs": 0.867,
+      "maxMs": 1.121,
+      "fpsAtMedian": 1153.2
+    },
+    {
+      "instances": 1000000,
+      "vertexBufferBytes": 40000000,
+      "medianMs": 2.522,
+      "maxMs": 8.443,
+      "fpsAtMedian": 396.5
+    }
+  ]
+}

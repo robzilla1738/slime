@@ -26,6 +26,7 @@ fn normalize(raw: &str, temp: &Path, plain: bool) -> String {
         text = text.replace("\\\\", "/");
     }
     text = replace_timing(&text, "\"elapsed_ms\":");
+    text = replace_timing(&text, "\"total_elapsed_ms\":");
     text = replace_timing(&text, "\"init_ms\":");
     if !temp.as_os_str().is_empty() {
         let temp = temp.to_string_lossy();

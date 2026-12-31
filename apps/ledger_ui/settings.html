@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Slime UI Kit · Settings</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%2307684d' d='M1 9 16 1l15 8-15 8zM1 14l15 8 15-8v5l-15 8-15-8z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="kit.css">
+<body>
+<main id="main" class="uk-main">
+  <div class="uk-title-row">
+    <h1>Settings & Themes</h1>
+    <span id="contrast-badge" class="uk-badge uk-num"></span>
+  </div>
+  <section class="uk-card uk-pad uk-stack">
+    <div role="tablist" aria-label="Settings sections" id="settings-tabs">
+      <button type="button" role="tab" id="tab-appearance" aria-selected="true" aria-controls="panel-appearance">Appearance</button>
+      <button type="button" role="tab" id="tab-motion" aria-selected="false" aria-controls="panel-motion" tabindex="-1">Motion & A11y</button>
+      <button type="button" role="tab" id="tab-language" aria-selected="false" aria-controls="panel-language" tabindex="-1">Language & RTL</button>
+    </div>
+
+    <div role="tabpanel" id="panel-appearance" aria-labelledby="tab-appearance" class="uk-stack">
+      <label for="s-theme">Color theme (WCAG contrast verified from Slime tokens)</label>
+      <select id="s-theme">
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+        <option value="hc-light">High contrast (light)</option>
+        <option value="hc-dark">High contrast (dark)</option>
+      </select>
+      <div id="swatches" class="uk-row"></div>
+    </div>
+
+    <div role="tabpanel" id="panel-motion" aria-labelledby="tab-motion" class="uk-stack" hidden>
+      <label class="uk-row"><input type="checkbox" id="s-reduce" style="min-height:1.2rem;width:1.2rem"><span>Reduce motion (snaps deterministic Slime spring to target)</span></label>
+      <label for="s-scale">Font scale: <output id="s-scale-out" class="uk-num">100%</output></label>
+      <input type="range" id="s-scale" min="100" max="175" step="5" value="100">
+      <div class="uk-row">
+        <button type="button" id="s-spring-run" class="primary">Run spring step preview</button>
+        <span id="s-spring-out" class="uk-muted uk-num" role="status"></span>
+      </div>
+      <div class="uk-canvas-wrap" style="height:5rem"><canvas id="s-spring-canvas"></canvas></div>
+    </div>
+
+    <div role="tabpanel" id="panel-language" aria-labelledby="tab-language" class="uk-stack" hidden>
+      <p class="uk-muted">Switching language updates logical CSS layout direction (<code>dir="rtl"</code> for Arabic), digit normalization, and localized controls without reloading.</p>
+      <div class="uk-row">
+        <button type="button" data-lang="en">English (LTR)</button>
+        <button type="button" data-lang="ar">العربية (RTL)</button>
+        <button type="button" data-lang="ja">日本語 (LTR)</button>
+      </div>
+    </div>
+  </section>
+</main>
+<script type="module" src="settings.mjs"></script>
+</body>
+</html>

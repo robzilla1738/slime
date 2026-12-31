@@ -1,0 +1,8 @@
+00000284 <step>:
+     284: f001 0107    	and	r1, r1, #0x7
+     288: 232d         	movs	r3, #0x2d
+     28a: fb11 0003    	smlabb	r0, r1, r3, r0
+     28e: 1cca         	adds	r2, r1, #0x3
+     290: 3087         	adds	r0, #0x87
+     292: fbb0 f0f2    	udiv	r0, r0, r2
+     296: 4770         	bx	lr

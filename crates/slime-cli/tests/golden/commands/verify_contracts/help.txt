@@ -1,0 +1,4 @@
+slime verify-contracts check <file.slime> [--fn NAME] [--emit-test PATH] [--timeout-ms N]
+                                       [--max-random N] [--small-bound N] [--no-solver]
+                                       [--allow-bounded] [--json]
+                                                 Prove or refute function contracts across all ladder steps

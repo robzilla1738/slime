@@ -1,0 +1,1216 @@
+//! Recursive-descent + Pratt parser for Blood source files.
+
+use crate::blood::ast::{
+    Attr, BloodFile, ConstDecl, EnumDecl, Expr, FieldDecl, FnDecl, ImplDecl, Item, MatchArm, Param,
+    Pattern, Stmt, StructDecl, TestDecl, TypeExpr, VariantDecl,
+};
+use crate::blood::lex::{TokKind, Token};
+
+type ParseErr = (usize, String);
+type CallArg = (bool, bool, Expr);
+
+struct Parser<'a> {
+    toks: &'a [Token],
+    pos: usize,
+}
+
+/// Parses a Blood token stream into a `BloodFile`.
+pub fn parse(toks: &[Token]) -> Result<BloodFile, (usize, String)> {
+    let mut p = Parser { toks, pos: 0 };
+    let mut file = BloodFile::default();
+    while !p.is_eof() {
+        if p.eat_sym(";") {
+            continue;
+        }
+        if p.eat_kw("namespace") {
+            let mut segs = vec![p.expect_ident()?];
+            while p.eat_sym(".") {
+                segs.push(p.expect_ident()?);
+            }
+            p.eat_sym(";");
+            file.namespace = Some(segs);
+            continue;
+        }
+        file.items.push(p.parse_item()?);
+    }
+    Ok(file)
+}
+
+impl<'a> Parser<'a> {
+    fn cur(&self) -> &'a Token {
+        self.toks.get(self.pos).unwrap_or(&self.toks[self.toks.len() - 1])
+    }
+
+    fn peek(&self, offset: usize) -> Option<&'a Token> {
+        self.toks.get(self.pos + offset)
+    }
+
+    fn line(&self) -> usize {
+        self.cur().line
+    }
+
+    fn is_eof(&self) -> bool {
+        matches!(self.cur().kind, TokKind::Eof)
+    }
+
+    fn check_sym(&self, s: &str) -> bool {
+        matches!(&self.cur().kind, TokKind::Sym(k) if *k == s)
+    }
+
+    fn eat_sym(&mut self, s: &str) -> bool {
+        if self.check_sym(s) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_sym(&mut self, s: &str) -> Result<(), (usize, String)> {
+        if self.eat_sym(s) {
+            Ok(())
+        } else {
+            Err((self.line(), format!("expected `{s}`, got {:?}", self.cur().kind)))
+        }
+    }
+
+    fn check_kw(&self, kw: &str) -> bool {
+        matches!(&self.cur().kind, TokKind::Ident(k) if k == kw)
+    }
+
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        if self.check_kw(kw) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_ident(&mut self) -> Result<String, (usize, String)> {
+        match &self.cur().kind {
+            TokKind::Ident(s) => {
+                let s = s.clone();
+                self.pos += 1;
+                Ok(s)
+            }
+            other => Err((self.line(), format!("expected identifier, got {other:?}"))),
+        }
+    }
+
+    fn parse_attrs(&mut self) -> Result<Vec<Attr>, (usize, String)> {
+        let mut attrs = Vec::new();
+        while self.eat_sym("@") {
+            let name = self.expect_ident()?;
+            let mut args = Vec::new();
+            if self.eat_sym("(") {
+                let mut depth = 1usize;
+                let mut cur_arg = String::new();
+                while !self.is_eof() && depth > 0 {
+                    if self.check_sym("(") {
+                        depth += 1;
+                        cur_arg.push('(');
+                        self.pos += 1;
+                    } else if self.check_sym(")") {
+                        depth -= 1;
+                        self.pos += 1;
+                        if depth == 0 {
+                            let t = cur_arg.trim();
+                            if !t.is_empty() {
+                                args.push(t.to_owned());
+                            }
+                            break;
+                        }
+                        cur_arg.push(')');
+                    } else if depth == 1 && self.eat_sym(",") {
+                        let t = cur_arg.trim();
+                        if !t.is_empty() {
+                            args.push(t.to_owned());
+                        }
+                        cur_arg.clear();
+                    } else {
+                        match &self.cur().kind {
+                            TokKind::Ident(s) | TokKind::Int(s) | TokKind::Float(s) | TokKind::Char(s) => {
+                                cur_arg.push_str(s);
+                            }
+                            TokKind::Str(s) => cur_arg.push_str(s),
+                            TokKind::Sym(s) => cur_arg.push_str(s),
+                            TokKind::Eof => break,
+                        }
+                        self.pos += 1;
+                    }
+                }
+            }
+            attrs.push(Attr { name, args });
+        }
+        Ok(attrs)
+    }
+
+    fn parse_item(&mut self) -> Result<Item, (usize, String)> {
+        let attrs = self.parse_attrs()?;
+        let line = self.line();
+        let is_pub = if self.eat_kw("pub") {
+            true
+        } else {
+            self.eat_kw("priv");
+            false
+        };
+
+        if self.eat_kw("struct") {
+            return Ok(Item::Struct(self.parse_struct(attrs, is_pub, line)?));
+        }
+        if self.eat_kw("enum") {
+            return Ok(Item::Enum(self.parse_enum(attrs, is_pub, line)?));
+        }
+        if self.eat_kw("fn") {
+            return Ok(Item::Fn(self.parse_fn(attrs, is_pub, line)?));
+        }
+        if self.eat_kw("const") {
+            let name = self.expect_ident()?;
+            self.expect_sym(":")?;
+            let ty = self.parse_type()?;
+            self.expect_sym("=")?;
+            let value = self.parse_expr(false)?;
+            self.eat_sym(";");
+            return Ok(Item::Const(ConstDecl {
+                is_pub,
+                name,
+                ty,
+                value,
+                line,
+            }));
+        }
+        if self.eat_kw("use") || self.eat_kw("import") {
+            let mut path = vec![self.expect_ident()?];
+            while self.eat_sym(".") || self.eat_sym("::") {
+                if self.eat_sym("*") {
+                    path.push("*".to_owned());
+                    break;
+                }
+                path.push(self.expect_ident()?);
+            }
+            self.eat_sym(";");
+            return Ok(Item::Use(path, line));
+        }
+        if self.eat_kw("test") {
+            let name = self.parse_test_name()?;
+            let needs = self.parse_cap_clause("needs")?;
+            let body = self.parse_block()?;
+            return Ok(Item::Test(TestDecl {
+                name,
+                needs,
+                body,
+                line,
+            }));
+        }
+        if self.eat_kw("property") {
+            let name = self.parse_test_name()?;
+            let needs = self.parse_cap_clause("needs")?;
+            let body = self.parse_block()?;
+            return Ok(Item::Property(TestDecl {
+                name,
+                needs,
+                body,
+                line,
+            }));
+        }
+        if self.eat_kw("impl") {
+            let first = self.parse_type()?;
+            let (trait_name, target) = if self.eat_kw("for") {
+                let t = self.parse_type()?;
+                let tn = match first {
+                    TypeExpr::Path { segments, .. } => Some(segments.join(".")),
+                    _ => None,
+                };
+                (tn, t)
+            } else {
+                (None, first)
+            };
+            self.expect_sym("{")?;
+            let mut methods = Vec::new();
+            while !self.is_eof() && !self.check_sym("}") {
+                if self.eat_sym(";") {
+                    continue;
+                }
+                let mattrs = self.parse_attrs()?;
+                let mline = self.line();
+                let mpub = if self.eat_kw("pub") {
+                    true
+                } else {
+                    self.eat_kw("priv");
+                    false
+                };
+                if self.eat_kw("fn") {
+                    methods.push(self.parse_fn(mattrs, mpub, mline)?);
+                } else {
+                    self.skip_item_tail();
+                }
+            }
+            self.expect_sym("}")?;
+            return Ok(Item::Impl(ImplDecl {
+                trait_name,
+                target,
+                methods,
+                line,
+            }));
+        }
+
+        // Preserve unsupported items (`extern`, `handler`, `unsafe`, `comptime`, `type`) honestly.
+        let kind = match &self.cur().kind {
+            TokKind::Ident(s) => {
+                let s = s.clone();
+                self.pos += 1;
+                s
+            }
+            other => {
+                return Err((
+                    line,
+                    format!("expected top-level item, got {other:?}"),
+                ));
+            }
+        };
+        let is_trusted = matches!(kind.as_str(), "extern" | "unsafe");
+        let name = if let TokKind::Ident(s) = &self.cur().kind {
+            s.clone()
+        } else {
+            String::new()
+        };
+        let raw = self.skip_item_tail();
+        Ok(Item::Unsupported {
+            kind,
+            name,
+            raw,
+            line,
+            is_trusted,
+        })
+    }
+
+    fn parse_test_name(&mut self) -> Result<String, (usize, String)> {
+        match &self.cur().kind {
+            TokKind::Str(s) | TokKind::Ident(s) => {
+                let s = s.clone();
+                self.pos += 1;
+                Ok(s)
+            }
+            other => Err((self.line(), format!("expected test name, got {other:?}"))),
+        }
+    }
+
+    fn skip_item_tail(&mut self) -> String {
+        let mut out = String::new();
+        let mut depth = 0usize;
+        while !self.is_eof() {
+            if self.check_sym("{") {
+                depth += 1;
+                out.push('{');
+                self.pos += 1;
+                continue;
+            }
+            if self.check_sym("}") {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                out.push('}');
+                self.pos += 1;
+                if depth == 0 {
+                    break;
+                }
+                continue;
+            }
+            if depth == 0 && self.eat_sym(";") {
+                break;
+            }
+            match &self.cur().kind {
+                TokKind::Ident(s) | TokKind::Int(s) | TokKind::Float(s) | TokKind::Char(s) => {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(s);
+                }
+                TokKind::Str(s) => {
+                    out.push_str(&format!(" \"{s}\""));
+                }
+                TokKind::Sym(s) => out.push_str(s),
+                TokKind::Eof => break,
+            }
+            self.pos += 1;
+        }
+        out
+    }
+
+    fn parse_generics(&mut self) -> Result<Vec<String>, (usize, String)> {
+        let mut out = Vec::new();
+        if !self.eat_sym("<") {
+            return Ok(out);
+        }
+        while !self.is_eof() && !self.check_sym(">") {
+            out.push(self.expect_ident()?);
+            if self.eat_sym(":") {
+                let _ = self.parse_type()?;
+            }
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym(">")?;
+        Ok(out)
+    }
+
+    fn parse_struct(
+        &mut self,
+        attrs: Vec<Attr>,
+        is_pub: bool,
+        line: usize,
+    ) -> Result<StructDecl, (usize, String)> {
+        let name = self.expect_ident()?;
+        let generics = self.parse_generics()?;
+        self.expect_sym("{")?;
+        let mut fields = Vec::new();
+        while !self.is_eof() && !self.check_sym("}") {
+            let fpub = if self.eat_kw("pub") {
+                true
+            } else {
+                self.eat_kw("priv");
+                false
+            };
+            let fname = self.expect_ident()?;
+            self.expect_sym(":")?;
+            let ty = self.parse_type()?;
+            fields.push(FieldDecl {
+                is_pub: fpub,
+                name: fname,
+                ty,
+            });
+            self.eat_sym(",");
+            self.eat_sym(";");
+        }
+        self.expect_sym("}")?;
+        Ok(StructDecl {
+            attrs,
+            is_pub,
+            name,
+            generics,
+            fields,
+            line,
+        })
+    }
+
+    fn parse_enum(
+        &mut self,
+        attrs: Vec<Attr>,
+        is_pub: bool,
+        line: usize,
+    ) -> Result<EnumDecl, (usize, String)> {
+        let name = self.expect_ident()?;
+        let generics = self.parse_generics()?;
+        self.expect_sym("{")?;
+        let mut variants = Vec::new();
+        while !self.is_eof() && !self.check_sym("}") {
+            let vname = self.expect_ident()?;
+            let mut tuple_fields = Vec::new();
+            let mut struct_fields = Vec::new();
+            if self.eat_sym("(") {
+                while !self.is_eof() && !self.check_sym(")") {
+                    tuple_fields.push(self.parse_type()?);
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                self.expect_sym(")")?;
+            } else if self.eat_sym("{") {
+                while !self.is_eof() && !self.check_sym("}") {
+                    let fpub = self.eat_kw("pub");
+                    let fname = self.expect_ident()?;
+                    self.expect_sym(":")?;
+                    let ty = self.parse_type()?;
+                    struct_fields.push(FieldDecl {
+                        is_pub: fpub,
+                        name: fname,
+                        ty,
+                    });
+                    self.eat_sym(",");
+                }
+                self.expect_sym("}")?;
+            }
+            variants.push(VariantDecl {
+                name: vname,
+                tuple_fields,
+                struct_fields,
+            });
+            self.eat_sym(",");
+            self.eat_sym(";");
+        }
+        self.expect_sym("}")?;
+        Ok(EnumDecl {
+            attrs,
+            is_pub,
+            name,
+            generics,
+            variants,
+            line,
+        })
+    }
+
+    fn parse_fn(
+        &mut self,
+        attrs: Vec<Attr>,
+        is_pub: bool,
+        line: usize,
+    ) -> Result<FnDecl, (usize, String)> {
+        let mut name = self.expect_ident()?;
+        while self.eat_sym(".") {
+            name.push('.');
+            name.push_str(&self.expect_ident()?);
+        }
+        let generics = self.parse_generics()?;
+        self.expect_sym("(")?;
+        let mut params = Vec::new();
+        while !self.is_eof() && !self.check_sym(")") {
+            let is_mut = self.eat_kw("mut");
+            let is_take = self.eat_kw("take");
+            let pname = self.expect_ident()?;
+            let ty = if self.eat_sym(":") {
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
+            params.push(Param {
+                is_mut,
+                is_take,
+                name: pname,
+                ty,
+            });
+            self.eat_sym(",");
+        }
+        self.expect_sym(")")?;
+        let ret_ty = if self.eat_sym("->") {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        let mut needs = Vec::new();
+        let mut fails = Vec::new();
+        loop {
+            if self.check_kw("needs") {
+                needs.extend(self.parse_cap_clause("needs")?);
+            } else if self.check_kw("fails") {
+                fails.extend(self.parse_cap_clause("fails")?);
+            } else {
+                break;
+            }
+        }
+        let body = if self.check_sym("{") {
+            Some(self.parse_block()?)
+        } else {
+            self.eat_sym(";");
+            None
+        };
+        Ok(FnDecl {
+            attrs,
+            is_pub,
+            name,
+            generics,
+            params,
+            ret_ty,
+            needs,
+            fails,
+            body,
+            line,
+        })
+    }
+
+    fn parse_cap_clause(&mut self, kw: &str) -> Result<Vec<String>, (usize, String)> {
+        if !self.eat_kw(kw) {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        if self.eat_sym("{") {
+            while !self.is_eof() && !self.check_sym("}") {
+                out.push(self.parse_dotted_name()?);
+                self.eat_sym(",");
+            }
+            self.expect_sym("}")?;
+        } else {
+            out.push(self.parse_dotted_name()?);
+        }
+        Ok(out)
+    }
+
+    fn parse_dotted_name(&mut self) -> Result<String, (usize, String)> {
+        let mut s = self.expect_ident()?;
+        while self.eat_sym(".") {
+            s.push('.');
+            s.push_str(&self.expect_ident()?);
+        }
+        Ok(s)
+    }
+
+    fn parse_type(&mut self) -> Result<TypeExpr, (usize, String)> {
+        if self.eat_sym("[") {
+            let elem = self.parse_type()?;
+            if self.eat_sym(";") {
+                // Skip fixed length literal/const expr inside `[T; N]`.
+                while !self.is_eof() && !self.check_sym("]") {
+                    self.pos += 1;
+                }
+            }
+            self.expect_sym("]")?;
+            return Ok(TypeExpr::Slice(Box::new(elem)));
+        }
+        if self.eat_sym("(") {
+            if self.eat_sym(")") {
+                return Ok(TypeExpr::Unit);
+            }
+            let mut elems = Vec::new();
+            while !self.is_eof() && !self.check_sym(")") {
+                elems.push(self.parse_type()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+            return Ok(if elems.len() == 1 {
+                elems.into_iter().next().unwrap_or(TypeExpr::Unit)
+            } else {
+                TypeExpr::Tuple(elems)
+            });
+        }
+        let mut segments = vec![self.expect_ident()?];
+        while self.eat_sym(".") {
+            segments.push(self.expect_ident()?);
+        }
+        let mut args = Vec::new();
+        if self.eat_sym("<") {
+            while !self.is_eof() && !self.check_sym(">") {
+                args.push(self.parse_type()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(">")?;
+        }
+        Ok(TypeExpr::Path { segments, args })
+    }
+
+    fn parse_block(&mut self) -> Result<Vec<Stmt>, (usize, String)> {
+        self.expect_sym("{")?;
+        let mut stmts = Vec::new();
+        while !self.is_eof() && !self.check_sym("}") {
+            if self.eat_sym(";") {
+                continue;
+            }
+            stmts.push(self.parse_stmt()?);
+        }
+        self.expect_sym("}")?;
+        Ok(stmts)
+    }
+
+    fn parse_stmt(&mut self) -> Result<Stmt, (usize, String)> {
+        let line = self.line();
+        if self.eat_kw("let") {
+            self.eat_kw("mut");
+            let pat = self.parse_pattern()?;
+            let ty = if self.eat_sym(":") {
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
+            self.expect_sym("=")?;
+            let init = self.parse_expr(true)?;
+            self.eat_sym(";");
+            return Ok(Stmt::Let {
+                pat,
+                ty,
+                init,
+                line,
+            });
+        }
+        if self.eat_kw("return") {
+            let expr = if self.check_sym("}") || self.check_sym(";") || self.cur().line > line {
+                None
+            } else {
+                Some(self.parse_expr(true)?)
+            };
+            self.eat_sym(";");
+            return Ok(Stmt::Return(expr, line));
+        }
+        if self.eat_kw("fail") {
+            let expr = self.parse_expr(true)?;
+            self.eat_sym(";");
+            return Ok(Stmt::Fail(expr, line));
+        }
+        if self.eat_kw("break") {
+            self.eat_sym(";");
+            return Ok(Stmt::Break(line));
+        }
+        if self.eat_kw("continue") {
+            self.eat_sym(";");
+            return Ok(Stmt::Continue(line));
+        }
+        if self.eat_kw("defer") {
+            let expr = self.parse_expr(true)?;
+            self.eat_sym(";");
+            return Ok(Stmt::Defer(Box::new(expr), line));
+        }
+        if self.eat_kw("assert") {
+            let cond = self.parse_expr(true)?;
+            let msg = if self.eat_sym(",") {
+                Some(self.parse_expr(true)?)
+            } else {
+                None
+            };
+            self.eat_sym(";");
+            return Ok(Stmt::Assert(cond, msg, line));
+        }
+        if self.eat_kw("for") {
+            let pat = self.parse_pattern()?;
+            let var = match pat {
+                Pattern::Ident(s) => s,
+                Pattern::Wild => "_".to_owned(),
+                Pattern::Tuple(elems) => elems
+                    .into_iter()
+                    .map(|p| match p {
+                        Pattern::Ident(s) => s,
+                        _ => "_".to_owned(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                _ => "_".to_owned(),
+            };
+            if !self.eat_kw("in") {
+                return Err((self.line(), "expected `in` after `for` variable".to_owned()));
+            }
+            let is_mut = self.eat_kw("mut");
+            let iter = self.parse_expr(false)?;
+            let body = self.parse_block()?;
+            return Ok(Stmt::For {
+                is_mut,
+                var,
+                iter,
+                body,
+                line,
+            });
+        }
+        if self.eat_kw("while") {
+            let cond = self.parse_expr(false)?;
+            let body = self.parse_block()?;
+            return Ok(Stmt::While { cond, body, line });
+        }
+
+        let expr = self.parse_expr(true)?;
+        if let Some(op) = self.eat_assign_op() {
+            let rhs = self.parse_expr(true)?;
+            self.eat_sym(";");
+            return Ok(Stmt::Assign {
+                target: expr,
+                op,
+                value: rhs,
+                line,
+            });
+        }
+        self.eat_sym(";");
+        Ok(Stmt::Expr(expr))
+    }
+
+    fn eat_assign_op(&mut self) -> Option<&'static str> {
+        let TokKind::Sym(s) = self.cur().kind else {
+            return None;
+        };
+        if matches!(s, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=") {
+            self.pos += 1;
+            Some(s)
+        } else {
+            None
+        }
+    }
+
+    fn parse_pattern(&mut self) -> Result<Pattern, (usize, String)> {
+        if self.eat_sym(".") {
+            let name = self.expect_ident()?;
+            let args = if self.eat_sym("(") {
+                let mut list = Vec::new();
+                while !self.is_eof() && !self.check_sym(")") {
+                    list.push(self.parse_pattern()?);
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                self.expect_sym(")")?;
+                list
+            } else {
+                Vec::new()
+            };
+            return Ok(Pattern::Variant {
+                prefix: None,
+                name,
+                args,
+            });
+        }
+        if self.eat_sym("(") {
+            let mut elems = Vec::new();
+            while !self.is_eof() && !self.check_sym(")") {
+                elems.push(self.parse_pattern()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+            return Ok(Pattern::Tuple(elems));
+        }
+        match &self.cur().kind {
+            TokKind::Ident(s) if s == "_" => {
+                self.pos += 1;
+                Ok(Pattern::Wild)
+            }
+            TokKind::Ident(s) => {
+                let mut segs = vec![s.clone()];
+                self.pos += 1;
+                while self.eat_sym(".") {
+                    segs.push(self.expect_ident()?);
+                }
+                if self.eat_sym("(") {
+                    let mut args = Vec::new();
+                    while !self.is_eof() && !self.check_sym(")") {
+                        args.push(self.parse_pattern()?);
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
+                    self.expect_sym(")")?;
+                    let name = segs.pop().unwrap_or_default();
+                    let prefix = if segs.is_empty() {
+                        None
+                    } else {
+                        Some(segs.join("."))
+                    };
+                    Ok(Pattern::Variant { prefix, name, args })
+                } else if segs.len() > 1 {
+                    let name = segs.pop().unwrap_or_default();
+                    Ok(Pattern::Variant {
+                        prefix: Some(segs.join(".")),
+                        name,
+                        args: Vec::new(),
+                    })
+                } else {
+                    Ok(Pattern::Ident(segs.into_iter().next().unwrap_or_default()))
+                }
+            }
+            TokKind::Int(s) => {
+                let l = self.line();
+                let s = s.clone();
+                self.pos += 1;
+                Ok(Pattern::Lit(Expr::Int(s, l)))
+            }
+            TokKind::Char(s) => {
+                let l = self.line();
+                let s = s.clone();
+                self.pos += 1;
+                Ok(Pattern::Lit(Expr::Char(s, l)))
+            }
+            TokKind::Str(s) => {
+                let l = self.line();
+                let s = s.clone();
+                self.pos += 1;
+                Ok(Pattern::Lit(Expr::Str(s, l)))
+            }
+            other => Err((self.line(), format!("expected pattern, got {other:?}"))),
+        }
+    }
+
+    fn parse_expr(&mut self, allow_struct: bool) -> Result<Expr, (usize, String)> {
+        self.parse_binop(0, allow_struct)
+    }
+
+    fn parse_binop(&mut self, min_prec: u8, allow_struct: bool) -> Result<Expr, (usize, String)> {
+        let mut lhs = self.parse_unary(allow_struct)?;
+        loop {
+            if min_prec <= 1 && self.eat_kw("catch") {
+                let line = self.line();
+                let arms = self.parse_match_arms()?;
+                lhs = Expr::Catch(Box::new(lhs), arms, line);
+                continue;
+            }
+            if min_prec <= 3 && self.eat_kw("is") {
+                let line = self.line();
+                let pat = self.parse_pattern()?;
+                lhs = Expr::Is(Box::new(lhs), Box::new(pat), line);
+                continue;
+            }
+            let Some((op, prec)) = self.peek_binop() else {
+                break;
+            };
+            if prec < min_prec {
+                break;
+            }
+            let line = self.line();
+            self.pos += 1;
+            let rhs = self.parse_binop(prec + 1, allow_struct)?;
+            lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs), line);
+        }
+        Ok(lhs)
+    }
+
+    fn peek_binop(&self) -> Option<(&'static str, u8)> {
+        let TokKind::Sym(s) = self.cur().kind else {
+            return None;
+        };
+        let prec = match s {
+            "||" => 2,
+            "&&" => 3,
+            "|" => 4,
+            "^" => 5,
+            "&" => 6,
+            "==" | "!=" => 7,
+            "<" | "<=" | ">" | ">=" => 8,
+            ".." | "..=" => 9,
+            "<<" | ">>" => 10,
+            "+" | "-" => 11,
+            "*" | "/" | "%" => 12,
+            _ => return None,
+        };
+        Some((s, prec))
+    }
+
+    fn parse_unary(&mut self, allow_struct: bool) -> Result<Expr, (usize, String)> {
+        let line = self.line();
+        if self.eat_sym("-") {
+            return Ok(Expr::Unary("-", Box::new(self.parse_unary(allow_struct)?), line));
+        }
+        if self.eat_sym("!") {
+            return Ok(Expr::Unary("!", Box::new(self.parse_unary(allow_struct)?), line));
+        }
+        if self.eat_sym("~") {
+            return Ok(Expr::Unary("~", Box::new(self.parse_unary(allow_struct)?), line));
+        }
+        if self.eat_kw("try") {
+            if self.check_sym("{") {
+                return Ok(Expr::Unary("try", Box::new(Expr::Block(self.parse_block()?, line)), line));
+            }
+            return Ok(Expr::Unary("try", Box::new(self.parse_unary(allow_struct)?), line));
+        }
+        if self.eat_kw("spawn") {
+            return Ok(Expr::Unary("spawn", Box::new(self.parse_unary(allow_struct)?), line));
+        }
+        self.parse_postfix(allow_struct)
+    }
+
+    fn parse_postfix(&mut self, allow_struct: bool) -> Result<Expr, (usize, String)> {
+        let mut expr = self.parse_primary(allow_struct)?;
+        loop {
+            let line = self.line();
+            if self.check_sym(".") {
+                // Do not glue a leading-dot enum variant arm on the next line (e.g. `.Err(_) =>`)
+                // onto the previous expression as a field access.
+                if self.cur().line > expr.line()
+                    && self.peek(1).is_some_and(|t| {
+                        matches!(&t.kind, TokKind::Ident(s) if s.bytes().next().is_some_and(|b| b.is_ascii_uppercase()))
+                    })
+                {
+                    break;
+                }
+                self.pos += 1;
+                let field = self.expect_ident()?;
+                expr = Expr::Field(Box::new(expr), field, line);
+                // Check generic call `foo.bar<T>(...)` conservatively via lookahead.
+                if self.check_sym("<") && self.looks_like_turbo_call() {
+                    let type_args = self.parse_call_type_args()?;
+                    let args = self.parse_call_args()?;
+                    expr = Expr::Call {
+                        callee: Box::new(expr),
+                        type_args,
+                        args,
+                        line,
+                    };
+                }
+                continue;
+            }
+            if self.check_sym("<") && self.looks_like_turbo_call() {
+                let type_args = self.parse_call_type_args()?;
+                let args = self.parse_call_args()?;
+                expr = Expr::Call {
+                    callee: Box::new(expr),
+                    type_args,
+                    args,
+                    line,
+                };
+                continue;
+            }
+            if self.check_sym("(") && self.cur().line == expr.line() {
+                let args = self.parse_call_args()?;
+                expr = Expr::Call {
+                    callee: Box::new(expr),
+                    type_args: Vec::new(),
+                    args,
+                    line,
+                };
+                continue;
+            }
+            if self.eat_sym("[") {
+                let idx = self.parse_expr(true)?;
+                self.expect_sym("]")?;
+                expr = Expr::Index(Box::new(expr), Box::new(idx), line);
+                continue;
+            }
+            if self.eat_sym("?") {
+                expr = Expr::TryQ(Box::new(expr), line);
+                continue;
+            }
+            break;
+        }
+        Ok(expr)
+    }
+
+    fn looks_like_turbo_call(&self) -> bool {
+        let mut depth = 0usize;
+        let mut i = self.pos;
+        while i < self.toks.len() {
+            match &self.toks[i].kind {
+                TokKind::Sym("<") => depth += 1,
+                TokKind::Sym(">") => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                    if depth == 0 {
+                        return matches!(
+                            self.toks.get(i + 1).map(|t| &t.kind),
+                            Some(TokKind::Sym("("))
+                        );
+                    }
+                }
+                TokKind::Sym(";") | TokKind::Sym("{") | TokKind::Sym("}") | TokKind::Eof => {
+                    return false;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn parse_call_type_args(&mut self) -> Result<Vec<TypeExpr>, (usize, String)> {
+        self.expect_sym("<")?;
+        let mut args = Vec::new();
+        while !self.is_eof() && !self.check_sym(">") {
+            args.push(self.parse_type()?);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym(">")?;
+        Ok(args)
+    }
+
+    fn parse_call_args(&mut self) -> Result<Vec<CallArg>, ParseErr> {
+        self.expect_sym("(")?;
+        let mut args = Vec::new();
+        while !self.is_eof() && !self.check_sym(")") {
+            let is_mut = self.eat_kw("mut");
+            let is_take = self.eat_kw("take") || self.eat_kw("move");
+            let arg = self.parse_expr(true)?;
+            args.push((is_mut, is_take, arg));
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym(")")?;
+        Ok(args)
+    }
+
+    fn parse_primary(&mut self, allow_struct: bool) -> Result<Expr, (usize, String)> {
+        let line = self.line();
+        if self.eat_kw("if") {
+            let cond = self.parse_expr(false)?;
+            let then_body = self.parse_block()?;
+            let else_body = if self.eat_kw("else") {
+                if self.check_kw("if") {
+                    Some(Box::new(self.parse_primary(allow_struct)?))
+                } else {
+                    Some(Box::new(Expr::Block(self.parse_block()?, self.line())))
+                }
+            } else {
+                None
+            };
+            return Ok(Expr::If {
+                cond: Box::new(cond),
+                then_body,
+                else_body,
+                line,
+            });
+        }
+        if self.eat_kw("match") {
+            let scrutinee = self.parse_expr(false)?;
+            let arms = self.parse_match_arms()?;
+            return Ok(Expr::Match {
+                scrutinee: Box::new(scrutinee),
+                arms,
+                line,
+            });
+        }
+        for kw in ["handler", "resume", "unsafe", "comptime"] {
+            if self.eat_kw(kw) {
+                let body = if self.check_sym("{") {
+                    self.parse_block()?
+                } else {
+                    Vec::new()
+                };
+                return Ok(Expr::SpecialBlock {
+                    kind: kw.to_owned(),
+                    body,
+                    line,
+                });
+            }
+        }
+        if self.check_sym("{") {
+            return Ok(Expr::Block(self.parse_block()?, line));
+        }
+        if self.eat_sym(".") {
+            let name = self.expect_ident()?;
+            let args = if self.check_sym("(") {
+                let raw_args = self.parse_call_args()?;
+                Some(raw_args.into_iter().map(|(_, _, e)| e).collect())
+            } else {
+                None
+            };
+            return Ok(Expr::DotVariant { name, args, line });
+        }
+        if self.eat_sym("(") {
+            if self.eat_sym(")") {
+                return Ok(Expr::Tuple(Vec::new(), line));
+            }
+            let first = self.parse_expr(true)?;
+            if self.eat_sym(",") {
+                let mut elems = vec![first];
+                while !self.is_eof() && !self.check_sym(")") {
+                    elems.push(self.parse_expr(true)?);
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                self.expect_sym(")")?;
+                return Ok(Expr::Tuple(elems, line));
+            }
+            self.expect_sym(")")?;
+            return Ok(Expr::Paren(Box::new(first), line));
+        }
+        if self.eat_sym("[") {
+            let mut elems = Vec::new();
+            while !self.is_eof() && !self.check_sym("]") {
+                elems.push(self.parse_expr(true)?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym("]")?;
+            return Ok(Expr::Array(elems, line));
+        }
+        match self.cur().kind.clone() {
+            TokKind::Int(s) => {
+                self.pos += 1;
+                Ok(Expr::Int(s, line))
+            }
+            TokKind::Float(s) => {
+                self.pos += 1;
+                Ok(Expr::Float(s, line))
+            }
+            TokKind::Str(s) => {
+                self.pos += 1;
+                Ok(Expr::Str(s, line))
+            }
+            TokKind::Char(s) => {
+                self.pos += 1;
+                Ok(Expr::Char(s, line))
+            }
+            TokKind::Ident(ref s) if s == "true" => {
+                self.pos += 1;
+                Ok(Expr::Bool(true, line))
+            }
+            TokKind::Ident(ref s) if s == "false" => {
+                self.pos += 1;
+                Ok(Expr::Bool(false, line))
+            }
+            TokKind::Ident(s) => {
+                self.pos += 1;
+                if allow_struct
+                    && s.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+                    && self.check_sym("{")
+                    && self.looks_like_struct_lit()
+                {
+                    let fields = self.parse_struct_lit_fields()?;
+                    return Ok(Expr::StructLit {
+                        path: vec![s],
+                        fields,
+                        line,
+                    });
+                }
+                Ok(Expr::Ident(s, line))
+            }
+            other => Err((line, format!("expected expression, got {other:?}"))),
+        }
+    }
+
+    fn looks_like_struct_lit(&self) -> bool {
+        matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("}")))
+            || (matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(_)))
+                && matches!(
+                    self.peek(2).map(|t| &t.kind),
+                    Some(TokKind::Sym(":") | TokKind::Sym(",") | TokKind::Sym("}"))
+                ))
+    }
+
+    fn parse_struct_lit_fields(&mut self) -> Result<Vec<(String, Expr)>, (usize, String)> {
+        self.expect_sym("{")?;
+        let mut fields = Vec::new();
+        while !self.is_eof() && !self.check_sym("}") {
+            let fname = self.expect_ident()?;
+            let val = if self.eat_sym(":") {
+                self.parse_expr(true)?
+            } else {
+                Expr::Ident(fname.clone(), self.line())
+            };
+            fields.push((fname, val));
+            self.eat_sym(",");
+        }
+        self.expect_sym("}")?;
+        Ok(fields)
+    }
+
+    fn parse_match_arms(&mut self) -> Result<Vec<MatchArm>, (usize, String)> {
+        self.expect_sym("{")?;
+        let mut arms = Vec::new();
+        while !self.is_eof() && !self.check_sym("}") {
+            let pat = self.parse_pattern()?;
+            // Consume Blood or-pattern alternatives (`'P' | 'X' | '^' => ...`).
+            while self.eat_sym("|") {
+                let _ = self.parse_pattern()?;
+            }
+            self.expect_sym("=>")?;
+            let line = self.line();
+            let body = if self.check_sym("{") {
+                Expr::Block(self.parse_block()?, line)
+            } else {
+                let first = self.parse_expr(true)?;
+                if let Some(op) = self.eat_assign_op() {
+                    let rhs = self.parse_expr(true)?;
+                    Expr::Block(
+                        vec![Stmt::Assign {
+                            target: first,
+                            op,
+                            value: rhs,
+                            line,
+                        }],
+                        line,
+                    )
+                } else {
+                    first
+                }
+            };
+            arms.push(MatchArm { pat, body });
+            self.eat_sym(",");
+            self.eat_sym(";");
+        }
+        self.expect_sym("}")?;
+        Ok(arms)
+    }
+}

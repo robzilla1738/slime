@@ -1,0 +1,510 @@
+{
+  "c": [
+    {
+      "repo": "DaveGamble/cJSON",
+      "slug": "cJSON",
+      "license": "MIT",
+      "commit": "6d9f2443ab071f86e5d9b43025a40929ec41c46c"
+    },
+    {
+      "repo": "zserge/jsmn",
+      "slug": "jsmn",
+      "license": "MIT",
+      "commit": "25647e692c7906b96ffd2b05ca54c097948e879c"
+    },
+    {
+      "repo": "antirez/sds",
+      "slug": "sds",
+      "license": "BSD-2-Clause",
+      "commit": "5347739b1581fcba74fd5cab1fc21d2aef317d71"
+    },
+    {
+      "repo": "kokke/tiny-regex-c",
+      "slug": "tiny-regex-c",
+      "license": "Unlicense",
+      "commit": "f2632c6d9ed25272987471cdb8b70395c2460bdb"
+    },
+    {
+      "repo": "kokke/tiny-AES-c",
+      "slug": "tiny-AES-c",
+      "license": "Unlicense",
+      "commit": "23856752fbd139da0b8ca6e471a13d5bcc99a08d"
+    },
+    {
+      "repo": "imneme/pcg-c-basic",
+      "slug": "pcg-c-basic",
+      "license": "Apache-2.0",
+      "commit": "bc39cd76ac3d541e618606bcc6e1e5ba5e5e6aa3"
+    },
+    {
+      "repo": "veorq/SipHash",
+      "slug": "SipHash",
+      "license": "Apache-2.0",
+      "commit": "32d067603b93b47828700880649198e0bfbbcffa"
+    },
+    {
+      "repo": "nodejs/llhttp",
+      "slug": "llhttp",
+      "license": "MIT",
+      "commit": "f462cc2245c9fa812c552adaad2380b0db58e3aa"
+    },
+    {
+      "repo": "skeeto/pdjson",
+      "slug": "pdjson",
+      "license": "Unlicense",
+      "commit": "57eb2c440bed243665e35caf418100de0a2c1b3d"
+    },
+    {
+      "repo": "cesanta/mjson",
+      "slug": "mjson",
+      "license": "MIT",
+      "commit": "696969cd0d35399cc66075f5ec7a96e23ba4a89b"
+    },
+    {
+      "repo": "kgabis/parson",
+      "slug": "parson",
+      "license": "MIT",
+      "commit": "ec53fb6528b45811df9db0db22cab96a94a96a11"
+    },
+    {
+      "repo": "camgunz/cmp",
+      "slug": "cmp",
+      "license": "MIT",
+      "commit": "e564b7a06bd39e7ab2f19f9a616a3d268638a88d"
+    },
+    {
+      "repo": "rxi/vec",
+      "slug": "vec",
+      "license": "MIT",
+      "commit": "20e84224ceb29a8f76d2b9d0ccfc547258a14ec5"
+    },
+    {
+      "repo": "rxi/map",
+      "slug": "map",
+      "license": "MIT",
+      "commit": "d6c355fcfb35e5bf71905c0c28ccee34694b4a95"
+    },
+    {
+      "repo": "rxi/log.c",
+      "slug": "log.c",
+      "license": "MIT",
+      "commit": "f9ea34994bd58ed342d2245cd4110bb5c6790153"
+    },
+    {
+      "repo": "richgel999/miniz",
+      "slug": "miniz",
+      "license": "MIT",
+      "commit": "347653fb1b4dec254f71cebe3b6ca40fdaeab458"
+    },
+    {
+      "repo": "rxi/ini",
+      "slug": "ini",
+      "license": "MIT",
+      "commit": "13a254c9e38def8924a83badfea5eda5a01b9295"
+    },
+    {
+      "repo": "rxi/microtar",
+      "slug": "microtar",
+      "license": "MIT",
+      "commit": "27076e1b9290e9c7842bb7890a54fcf172406c84"
+    },
+    {
+      "repo": "rxi/dmt",
+      "slug": "dmt",
+      "license": "MIT",
+      "commit": "d62bd4b14a71abd32e3d654ad0034265f47e419a"
+    },
+    {
+      "repo": "tidwall/hashmap.c",
+      "slug": "hashmap.c",
+      "license": "MIT",
+      "commit": "ad4dfbc9e13ba3beb8863b9cbd511f0f7e517723"
+    }
+  ],
+  "go": [
+    {
+      "repo": "pkg/errors",
+      "slug": "errors",
+      "license": "BSD-2-Clause",
+      "commit": "87f8819acf6dc28bf5d3c14b334268236d686f48"
+    },
+    {
+      "repo": "cespare/xxhash",
+      "slug": "xxhash",
+      "license": "MIT",
+      "commit": "ab37246c889f9db16b606fda1c232d659df9271d"
+    },
+    {
+      "repo": "tidwall/match",
+      "slug": "match",
+      "license": "MIT",
+      "commit": "999f273fdfa572bdedcba9fad4590c63b58c5263"
+    },
+    {
+      "repo": "tidwall/pretty",
+      "slug": "pretty",
+      "license": "MIT",
+      "commit": "a34c41679a6d4704f4085bdf2513e063471c9d07"
+    },
+    {
+      "repo": "tidwall/gjson",
+      "slug": "gjson",
+      "license": "MIT",
+      "commit": "f928f1b086e22a52d8c4f516f070e7eecb332e8e"
+    },
+    {
+      "repo": "rs/xid",
+      "slug": "xid",
+      "license": "MIT",
+      "commit": "34d39051ca0d70f40a8cd8c5491ef835e624b71d"
+    },
+    {
+      "repo": "joho/godotenv",
+      "slug": "godotenv",
+      "license": "MIT",
+      "commit": "97a2850142438b3c357c1d3439e325181afdcc1d"
+    },
+    {
+      "repo": "kelseyhightower/envconfig",
+      "slug": "envconfig",
+      "license": "MIT",
+      "commit": "7834011875d613aec60c606b52c2b0fe8949fe91"
+    },
+    {
+      "repo": "google/uuid",
+      "slug": "uuid",
+      "license": "BSD-3-Clause",
+      "commit": "2d3c2a9cc518326daf99a383f07c4d3c44317e4d"
+    },
+    {
+      "repo": "fatih/color",
+      "slug": "color",
+      "license": "MIT",
+      "commit": "820c6ebc21b06a3a5328297d556a87f91556e577"
+    },
+    {
+      "repo": "mitchellh/mapstructure",
+      "slug": "mapstructure",
+      "license": "MIT",
+      "commit": "8508981c8b6c964e6986dd8aa85490e70ce3c2e2"
+    },
+    {
+      "repo": "davecgh/go-spew",
+      "slug": "go-spew",
+      "license": "ISC",
+      "commit": "d8f796af33cc11cb798c1aaeb27a4ebc5099927d"
+    },
+    {
+      "repo": "stretchr/objx",
+      "slug": "objx",
+      "license": "MIT",
+      "commit": "d1d70eb81817f5e620d0ddc31b7b305fc212bfaf"
+    },
+    {
+      "repo": "spf13/cast",
+      "slug": "cast",
+      "license": "MIT",
+      "commit": "cf50f91a5363030896c001046adcbb3808ed36e8"
+    },
+    {
+      "repo": "alecthomas/participle",
+      "slug": "participle",
+      "license": "MIT",
+      "commit": "45edeaf37058c854eb1c78ab5a10db5f0fab70bf"
+    },
+    {
+      "repo": "mattn/go-isatty",
+      "slug": "go-isatty",
+      "license": "MIT",
+      "commit": "963af6d050cf7719258ff86d70fb6baf2dddb9ea"
+    },
+    {
+      "repo": "oklog/ulid",
+      "slug": "ulid",
+      "license": "Apache-2.0",
+      "commit": "75921a7395850ea47ed4dfd832184a5a294c8fde"
+    },
+    {
+      "repo": "tidwall/buntdb",
+      "slug": "buntdb",
+      "license": "MIT",
+      "commit": "417eb7c4c8b654adf2b56784d18c6a80136d445a"
+    },
+    {
+      "repo": "tidwall/sjson",
+      "slug": "sjson",
+      "license": "MIT",
+      "commit": "d42f2069c1db9b380d561ba1cf36df912d4becf2"
+    },
+    {
+      "repo": "tidwall/btree",
+      "slug": "btree",
+      "license": "MIT",
+      "commit": "58eb5f5d674059a18310b0a5b62b754efb23e572"
+    }
+  ],
+  "ts": [
+    {
+      "repo": "lukeed/clsx",
+      "slug": "clsx",
+      "license": "MIT",
+      "commit": "925494cf31bcd97d3337aacd34e659e80cae7fe2"
+    },
+    {
+      "repo": "lukeed/kleur",
+      "slug": "kleur",
+      "license": "MIT",
+      "commit": "fa3454483899ddab550d08c18c028e6db1aab0e5"
+    },
+    {
+      "repo": "lukeed/dequal",
+      "slug": "dequal",
+      "license": "MIT",
+      "commit": "37c21f675c1f538f2d4b63ebf19a161411e7a5fd"
+    },
+    {
+      "repo": "lukeed/mri",
+      "slug": "mri",
+      "license": "MIT",
+      "commit": "62b9ce4f25e1f7b476c99858c20882d86c010085"
+    },
+    {
+      "repo": "developit/mitt",
+      "slug": "mitt",
+      "license": "MIT",
+      "commit": "6b41670516ed8e8b738612f60491995470aa63b3"
+    },
+    {
+      "repo": "unjs/ufo",
+      "slug": "ufo",
+      "license": "MIT",
+      "commit": "f06c800d0c59f2a4a1b9ba65eb6cb61a84419be6"
+    },
+    {
+      "repo": "unjs/defu",
+      "slug": "defu",
+      "license": "MIT",
+      "commit": "82632b66f5914e9946edce300e10633a3d5c0cb7"
+    },
+    {
+      "repo": "sindresorhus/escape-string-regexp",
+      "slug": "escape-string-regexp",
+      "license": "MIT",
+      "commit": "a7f7dabaf336bda98d2166848af15d9168b10bcf"
+    },
+    {
+      "repo": "sindresorhus/p-limit",
+      "slug": "p-limit",
+      "license": "MIT",
+      "commit": "a8a6fbec4e0e866d6d779b10889bb4f5567e70eb"
+    },
+    {
+      "repo": "sindresorhus/camelcase",
+      "slug": "camelcase",
+      "license": "MIT",
+      "commit": "78cb275991c513b7fc824a4ba8f6a99de021df57"
+    },
+    {
+      "repo": "sindresorhus/slugify",
+      "slug": "slugify",
+      "license": "MIT",
+      "commit": "99b35c2b0d6ccfad2b96ba9ce6997c6365b9a4b7"
+    },
+    {
+      "repo": "ai/nanoid",
+      "slug": "nanoid",
+      "license": "MIT",
+      "commit": "194748e3074ecf4252bde95afabf28141b83aade"
+    },
+    {
+      "repo": "vercel/ms",
+      "slug": "ms",
+      "license": "MIT",
+      "commit": "4ff48cec099f0514c3e9bbca18706c9c21122bfb"
+    },
+    {
+      "repo": "epoberezkin/fast-deep-equal",
+      "slug": "fast-deep-equal",
+      "license": "MIT",
+      "commit": "0c93b73b9be70880db4013748ed47c381b55b520"
+    },
+    {
+      "repo": "jridgewell/sourcemap-codec",
+      "slug": "sourcemap-codec",
+      "license": "MIT",
+      "commit": "363fb9bea57909bd49748d522478bd42b20fd57e"
+    },
+    {
+      "repo": "honojs/hono",
+      "slug": "hono",
+      "license": "MIT",
+      "commit": "62afa2ad9d617db720ba97a1bec20aa75116f615"
+    },
+    {
+      "repo": "colinhacks/zod",
+      "slug": "zod",
+      "license": "MIT",
+      "commit": "43ef1883df72bf73116cd49c5f9e5be057a6ced1"
+    },
+    {
+      "repo": "fabian-hiller/valibot",
+      "slug": "valibot",
+      "license": "MIT",
+      "commit": "80bf019bae6d60ddf3325678ea5278cfc3fe002c"
+    },
+    {
+      "repo": "tinylibs/tinybench",
+      "slug": "tinybench",
+      "license": "MIT",
+      "commit": "c0cd42799cb70c08850597473e8e70df7824fc5b"
+    },
+    {
+      "repo": "pmndrs/zustand",
+      "slug": "zustand",
+      "license": "MIT",
+      "commit": "6fd8b3920fcfeab8d3b977db40e548ff66e5264b"
+    }
+  ],
+  "blood": [
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/ansi",
+      "slug": "ansi",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/bitmap",
+      "slug": "bitmap",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/cbor",
+      "slug": "cbor",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/color",
+      "slug": "color",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/csv",
+      "slug": "csv",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/decimal",
+      "slug": "decimal",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/diff",
+      "slug": "diff",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/fuzzy",
+      "slug": "fuzzy",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/graph",
+      "slug": "graph",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/jsonrpc",
+      "slug": "jsonrpc",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/jwt",
+      "slug": "jwt",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/kmeans",
+      "slug": "kmeans",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/kv",
+      "slug": "kv",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/log",
+      "slug": "log",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/lz4",
+      "slug": "lz4",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/math",
+      "slug": "math",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/merkle",
+      "slug": "merkle",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/msgpack",
+      "slug": "msgpack",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/rational",
+      "slug": "rational",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    },
+    {
+      "repo": "anomalyco/blood",
+      "path": "pkg/semver",
+      "slug": "semver",
+      "license": "MIT",
+      "commit": "b3b3ac58df3326d9992321c99a4e23195970d8d3"
+    }
+  ]
+}

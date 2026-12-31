@@ -1,0 +1,14 @@
+00000284 <step>:
+     284: 4048         	eors	r0, r1
+     286: ea80 1110    	eor.w	r1, r0, r0, lsr #4
+     28a: ea81 2110    	eor.w	r1, r1, r0, lsr #8
+     28e: ea81 3110    	eor.w	r1, r1, r0, lsr #12
+     292: ea81 4110    	eor.w	r1, r1, r0, lsr #16
+     296: ea81 5110    	eor.w	r1, r1, r0, lsr #20
+     29a: ea81 6110    	eor.w	r1, r1, r0, lsr #24
+     29e: f001 010f    	and	r1, r1, #0xf
+     2a2: 088a         	lsrs	r2, r1, #0x2
+     2a4: ea82 7290    	eor.w	r2, r2, r0, lsr #30
+     2a8: ea82 7010    	eor.w	r0, r2, r0, lsr #28
+     2ac: 4048         	eors	r0, r1
+     2ae: 4770         	bx	lr

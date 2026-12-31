@@ -1,0 +1,534 @@
+//! Shared pure-Slime UI kit (`packages/ui_kit`):
+//! - Backward-compatible O(1) retained 100k–1M row ledger reducer (`ui_*`).
+//! - Reusable flexible layout, safe-area/RTL/DPI snapping, hit-testing & virtual windowing.
+//! - Retained widget tree, accessibility semantics, modal focus trap & WCAG theme tokens.
+//! - UTF-8/grapheme-safe rich text editor, RTL detection, IME preedit, spans & undo/redo.
+//! - Form validation with Arabic-Indic & Persian digit normalization.
+//! - Deterministic chart geometry (bars, lines, histograms, arcs) & damped spring animation.
+//! - Broad case-insensitive substring/fuzzy search over packed UTF-8 records.
+//! - Plain-data SLU1 deterministic recording & replay journal with FNV-1a64 checksums.
+//! All buffers are caller-owned; zero allocations, clocks, or host pointers inside Slime.
+
+pub mod layout
+pub mod widgets
+pub mod richtext
+pub mod form
+pub mod chart
+pub mod animation
+pub mod search
+pub mod replay
+
+// ---------------------------------------------------------------------------
+// Retained 100k / 1M row ledger reducer (preserved verbatim from 070a28a9)
+// ---------------------------------------------------------------------------
+const MAGIC: u32 = 0x55493031u32
+const SIZE: usize = 1usize
+const CURRENT: usize = 2usize
+const QUERY: usize = 3usize
+const GROUP: usize = 4usize
+const START: usize = 5usize
+const CURSOR: usize = 6usize
+const LENGTH: usize = 7usize
+const VALUES: usize = 392usize
+const HISTORY: u32 = 128u32
+const CATEGORIES: u32 = 6u32
+
+@export
+pub fn ui_words(size: u32) -> u32 {
+    if size == 0u32 || size > 1000000u32 { return 0u32 }
+    VALUES.to_u32() + size
+}
+
+@export
+pub fn ui_init(mut state: [u32], size: u32) -> u32 {
+    let words = ui_words(size)
+    if words == 0u32 || state.len() != words.to_usize() { return 0u32 }
+    let mut i = 0usize
+    while i < VALUES {
+        state[i] = 0u32
+        i = i + 1usize
+    }
+    state[0] = MAGIC
+    state[SIZE] = size
+    state[CURRENT] = 1u32
+    while i < state.len() {
+        state[i] = (i.to_u32() * 37u32 + 53u32) % 211u32
+        i = i + 1usize
+    }
+    1u32
+}
+
+fn valid(s: [u32]) -> bool {
+    s.len() > VALUES && s[0] == MAGIC && s.len() == ui_words(s[SIZE]).to_usize() &&
+    s[CURRENT] > 0u32 && s[CURRENT] <= s[SIZE] && s[GROUP] <= CATEGORIES &&
+    s[START] < HISTORY && s[CURSOR] <= s[LENGTH] && s[LENGTH] <= HISTORY
+}
+
+fn slot(s: [u32], offset: u32) -> usize {
+    8usize + ((s[START] + offset) % HISTORY).to_usize() * 3usize
+}
+
+fn row(s: [u32], index: u32) -> u32 {
+    let group = s[GROUP]
+    let id = s[QUERY]
+    if index >= s[SIZE] { return 0u32 }
+    if id > 0u32 {
+        if index > 0u32 || id > s[SIZE] { return 0u32 }
+        if group != 0u32 && (id - 1u32) % CATEGORIES + 1u32 != group { return 0u32 }
+        return id
+    }
+    if group == 0u32 { return index + 1u32 }
+    let item = index * CATEGORIES + group
+    if item > s[SIZE] { return 0u32 }
+    item
+}
+
+fn count(s: [u32]) -> u32 {
+    if row(s, 0u32) == 0u32 { return 0u32 }
+    if s[QUERY] != 0u32 { return 1u32 }
+    if s[GROUP] == 0u32 { return s[SIZE] }
+    (s[SIZE] - s[GROUP]) / CATEGORIES + 1u32
+}
+
+@export
+pub fn ui_validate(s: [u32]) -> u32 {
+    if !valid(s) { return 0u32 }
+    let mut i = 0u32
+    while i < s[LENGTH] {
+        let p = slot(s, i)
+        if s[p] == 0u32 || s[p] > s[SIZE] || s[p + 1usize] > 9999u32 ||
+           s[p + 2usize] > 9999u32 { return 0u32 }
+        i = i + 1u32
+    }
+    let mut j = VALUES
+    while j < s.len() {
+        if s[j] > 9999u32 { return 0u32 }
+        j = j + 1usize
+    }
+    1u32
+}
+
+@export
+pub fn ui_get(s: [u32], field: u32, arg: u32) -> u32 {
+    if !valid(s) { return 0u32 }
+    if field == 1u32 { return count(s) }
+    if field == 2u32 { return s[CURRENT] }
+    if field == 3u32 { return row(s, arg) }
+    if field == 4u32 && arg > 0u32 && arg <= s[SIZE] {
+        return s[VALUES + arg.to_usize() - 1usize]
+    }
+    if field == 5u32 { return s[CURSOR] }
+    if field == 6u32 { return s[LENGTH] - s[CURSOR] }
+    if field == 7u32 { return s[QUERY] }
+    if field == 8u32 { return s[GROUP] }
+    if field == 9u32 && arg < count(s) { return count(s) - arg }
+    0u32
+}
+
+fn edit(mut s: [u32], value: u32) -> u32 {
+    if value > 9999u32 { return 0u32 }
+    let id = s[CURRENT]
+    let index = VALUES + id.to_usize() - 1usize
+    if s[index] == value { return 1u32 }
+    if s[CURSOR] == HISTORY {
+        s[START] = (s[START] + 1u32) % HISTORY
+        s[CURSOR] = HISTORY - 1u32
+    }
+    let p = slot(s, s[CURSOR])
+    s[p] = id
+    s[p + 1usize] = s[index]
+    s[p + 2usize] = value
+    s[CURSOR] = s[CURSOR] + 1u32
+    s[LENGTH] = s[CURSOR]
+    s[index] = value
+    1u32
+}
+
+fn replay_step(mut s: [u32], redo: bool) -> u32 {
+    if redo && s[CURSOR] == s[LENGTH] { return 0u32 }
+    if !redo && s[CURSOR] == 0u32 { return 0u32 }
+    let offset = if redo { s[CURSOR] } else { s[CURSOR] - 1u32 }
+    let p = slot(s, offset)
+    let id = s[p]
+    if id == 0u32 || id > s[SIZE] { return 0u32 }
+    let index = VALUES + id.to_usize() - 1usize
+    let before = s[p + 1usize]
+    let after = s[p + 2usize]
+    if before > 9999u32 || after > 9999u32 { return 0u32 }
+    if redo {
+        if s[index] != before { return 0u32 }
+        s[index] = after
+        s[CURSOR] = offset + 1u32
+    } else {
+        if s[index] != after { return 0u32 }
+        s[index] = before
+        s[CURSOR] = offset
+    }
+    1u32
+}
+
+@export
+pub fn ui_send(mut s: [u32], message: u32, a: u32, b: u32) -> u32 {
+    if !valid(s) { return 0u32 }
+    if message == 1u32 && b <= CATEGORIES {
+        s[QUERY] = a
+        s[GROUP] = b
+        return 1u32
+    }
+    if message == 2u32 {
+        let id = row(s, a)
+        if id == 0u32 { return 0u32 }
+        s[CURRENT] = id
+        return 1u32
+    }
+    if message == 3u32 { return edit(mut s, a) }
+    if message == 4u32 || message == 5u32 { return replay_step(mut s, message == 5u32) }
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// Reusable UI kit ABI exports (shared across Wasm, Swift XCFramework, C/JNI)
+// ---------------------------------------------------------------------------
+
+// Checksums (FNV-1a64 split into lo/hi u32)
+@export
+pub fn uikit_fnv_u32_lo(data: [u32]) -> u32 {
+    (replay.fnv_u32_hash(data) & 0xffffffffu64).to_u32()
+}
+
+@export
+pub fn uikit_fnv_u32_hi(data: [u32]) -> u32 {
+    ((replay.fnv_u32_hash(data) >> 32u32) & 0xffffffffu64).to_u32()
+}
+
+@export
+pub fn uikit_fnv_u8_lo(data: [u8]) -> u32 {
+    (replay.fnv_u8_hash(data) & 0xffffffffu64).to_u32()
+}
+
+@export
+pub fn uikit_fnv_u8_hi(data: [u8]) -> u32 {
+    ((replay.fnv_u8_hash(data) >> 32u32) & 0xffffffffu64).to_u32()
+}
+
+// Layout & virtual windowing
+@export
+pub fn uikit_virtual_window(
+    total: u32,
+    row_h: f32,
+    scroll_y: f32,
+    viewport_h: f32,
+    overscan: u32,
+    mut out_pair: [u32],
+) -> u32 {
+    layout.virtual_window_impl(total, row_h, scroll_y, viewport_h, overscan, mut out_pair)
+}
+
+@export
+pub fn uikit_layout_box(
+    mut out: [f32],
+    x: f32, y: f32, w: f32, h: f32,
+    pad_t: f32, pad_r: f32, pad_b: f32, pad_l: f32,
+    safe_t: f32, safe_r: f32, safe_b: f32, safe_l: f32,
+    dpi_scale: f32, rtl: u32,
+) -> u32 {
+    layout.layout_box_impl(mut out, x, y, w, h, pad_t, pad_r, pad_b, pad_l, safe_t, safe_r, safe_b, safe_l, dpi_scale, rtl)
+}
+
+@export
+pub fn uikit_layout_flex(
+    sizes: [f32], grows: [f32], mins: [f32], maxs: [f32],
+    mut out_rects: [f32],
+    cx: f32, cy: f32, cw: f32, ch: f32,
+    gap: f32, dir: u32, align: u32, justify: u32, rtl: u32, dpi_scale: f32,
+) -> u32 {
+    layout.layout_flex_impl(sizes, grows, mins, maxs, mut out_rects, cx, cy, cw, ch, gap, dir, align, justify, rtl, dpi_scale)
+}
+
+@export
+pub fn uikit_layout_grid(
+    mut out_rects: [f32],
+    count: u32, cols: u32,
+    cx: f32, cy: f32, cw: f32, row_h: f32,
+    col_gap: f32, row_gap: f32, rtl: u32, dpi_scale: f32,
+) -> u32 {
+    layout.layout_grid_impl(mut out_rects, count, cols, cx, cy, cw, row_h, col_gap, row_gap, rtl, dpi_scale)
+}
+
+@export
+pub fn uikit_hit_test(rects: [f32], count: u32, px: f32, py: f32) -> u32 {
+    layout.hit_test_impl(rects, count, px, py)
+}
+
+// Widgets, focus trap, theme tokens
+@export
+pub fn uikit_widgets_words(cap: u32) -> u32 { widgets.widgets_words_impl(cap) }
+
+@export
+pub fn uikit_widgets_init(mut buf: [u32], cap: u32) -> u32 { widgets.widgets_init_impl(mut buf, cap) }
+
+@export
+pub fn uikit_widgets_set(
+    mut buf: [u32], index: u32, id: u32, parent_id: u32, role: u32,
+    flags: u32, value: u32, min_val: u32, max_val: u32, tab_index: u32,
+) -> u32 {
+    widgets.widgets_set_impl(mut buf, index, id, parent_id, role, flags, value, min_val, max_val, tab_index)
+}
+
+@export
+pub fn uikit_widgets_set_pos(
+    mut buf: [u32], index: u32, posinset: u32, setsize: u32, error_code: u32,
+) -> u32 {
+    widgets.widgets_set_pos_impl(mut buf, index, posinset, setsize, error_code)
+}
+
+@export
+pub fn uikit_widgets_get(buf: [u32], index: u32, field: u32) -> u32 {
+    widgets.widgets_get_impl(buf, index, field)
+}
+
+@export
+pub fn uikit_widgets_set_focus(mut buf: [u32], id: u32) -> u32 {
+    widgets.widgets_set_focus_impl(mut buf, id)
+}
+
+@export
+pub fn uikit_widgets_tab(mut buf: [u32], reverse: u32) -> u32 {
+    widgets.widgets_tab_impl(mut buf, reverse)
+}
+
+@export
+pub fn uikit_widgets_escape_modal(mut buf: [u32]) -> u32 {
+    widgets.widgets_escape_modal_impl(mut buf)
+}
+
+@export
+pub fn uikit_widgets_validate(buf: [u32]) -> u32 {
+    widgets.widgets_validate_impl(buf)
+}
+
+@export
+pub fn uikit_theme_rgba(theme_id: u32, token_id: u32) -> u32 {
+    widgets.theme_rgba_impl(theme_id, token_id)
+}
+
+// Rich text
+@export
+pub fn uikit_rt_meta_words(text_cap: u32, max_spans: u32, max_undo: u32) -> u32 {
+    richtext.rt_meta_words_impl(text_cap, max_spans, max_undo)
+}
+
+@export
+pub fn uikit_rt_init(mut text: [u8], mut meta: [u32], max_spans: u32, max_undo: u32) -> u32 {
+    richtext.rt_init_impl(mut text, mut meta, max_spans, max_undo)
+}
+
+@export
+pub fn uikit_rt_validate(text: [u8], meta: [u32]) -> u32 {
+    richtext.rt_validate_impl(text, meta)
+}
+
+@export
+pub fn uikit_rt_get(meta: [u32], field: u32) -> u32 {
+    richtext.rt_get_impl(meta, field)
+}
+
+@export
+pub fn uikit_rt_word_count(text: [u8], meta: [u32]) -> u32 {
+    richtext.rt_word_count_impl(text, meta)
+}
+
+@export
+pub fn uikit_rt_dir(text: [u8], meta: [u32]) -> u32 {
+    richtext.rt_dir_impl(text, meta)
+}
+
+@export
+pub fn uikit_rt_insert(mut text: [u8], mut meta: [u32], incoming: [u8]) -> u32 {
+    richtext.rt_insert_impl(mut text, mut meta, incoming)
+}
+
+@export
+pub fn uikit_rt_delete_selection(mut text: [u8], mut meta: [u32]) -> u32 {
+    richtext.rt_delete_selection_impl(mut text, mut meta)
+}
+
+@export
+pub fn uikit_rt_backspace(mut text: [u8], mut meta: [u32]) -> u32 {
+    richtext.rt_backspace_impl(mut text, mut meta)
+}
+
+@export
+pub fn uikit_rt_delete_forward(mut text: [u8], mut meta: [u32]) -> u32 {
+    richtext.rt_delete_forward_impl(mut text, mut meta)
+}
+
+@export
+pub fn uikit_rt_move(text: [u8], mut meta: [u32], op: u32, extend: u32) -> u32 {
+    richtext.rt_move_impl(text, mut meta, op, extend)
+}
+
+@export
+pub fn uikit_rt_set_cursor(text: [u8], mut meta: [u32], pos: u32, extend: u32) -> u32 {
+    richtext.rt_set_cursor_impl(text, mut meta, pos, extend)
+}
+
+@export
+pub fn uikit_rt_set_preedit(mut meta: [u32], preedit_byte_len: u32, preedit_cursor: u32) -> u32 {
+    richtext.rt_set_preedit_impl(mut meta, preedit_byte_len, preedit_cursor)
+}
+
+@export
+pub fn uikit_rt_cancel_preedit(mut meta: [u32]) -> u32 {
+    richtext.rt_cancel_preedit_impl(mut meta)
+}
+
+@export
+pub fn uikit_rt_commit_preedit(mut text: [u8], mut meta: [u32], committed: [u8]) -> u32 {
+    richtext.rt_commit_preedit_impl(mut text, mut meta, committed)
+}
+
+@export
+pub fn uikit_rt_toggle_style(mut meta: [u32], start: u32, end: u32, flag: u32, link_id: u32) -> u32 {
+    richtext.rt_toggle_style_impl(mut meta, start, end, flag, link_id)
+}
+
+@export
+pub fn uikit_rt_span_get(meta: [u32], index: u32, field: u32) -> u32 {
+    richtext.rt_span_get_impl(meta, index, field)
+}
+
+@export
+pub fn uikit_rt_undo(mut text: [u8], mut meta: [u32]) -> u32 {
+    richtext.rt_undo_impl(mut text, mut meta)
+}
+
+@export
+pub fn uikit_rt_redo(mut text: [u8], mut meta: [u32]) -> u32 {
+    richtext.rt_redo_impl(mut text, mut meta)
+}
+
+@export
+pub fn uikit_rt_find(text: [u8], meta: [u32], needle: [u8], from_pos: u32) -> u32 {
+    richtext.rt_find_impl(text, meta, needle, from_pos)
+}
+
+// Form validation
+@export
+pub fn uikit_validate_int(input: [u8], min_val: i32, max_val: i32, required: u32) -> u32 {
+    form.validate_int_impl(input, min_val, max_val, required)
+}
+
+@export
+pub fn uikit_validate_length(input: [u8], min_chars: u32, max_chars: u32) -> u32 {
+    form.validate_length_impl(input, min_chars, max_chars)
+}
+
+@export
+pub fn uikit_validate_email(input: [u8], required: u32) -> u32 {
+    form.validate_email_impl(input, required)
+}
+
+@export
+pub fn uikit_validate_slug(input: [u8], required: u32) -> u32 {
+    form.validate_slug_impl(input, required)
+}
+
+@export
+pub fn uikit_validate_hex_color(input: [u8], required: u32) -> u32 {
+    form.validate_hex_color_impl(input, required)
+}
+
+@export
+pub fn uikit_validate_url(input: [u8], required: u32) -> u32 {
+    form.validate_url_impl(input, required)
+}
+
+@export
+pub fn uikit_validate_match(a: [u8], b: [u8]) -> u32 {
+    form.validate_match_impl(a, b)
+}
+
+// Charts
+@export
+pub fn uikit_chart_bars(
+    values: [f32], width: f32, height: f32, pad: f32, rtl: u32, active_idx: u32,
+    mut out_rects: [f32], mut out_stats: [f32],
+) -> u32 {
+    chart.chart_bars_impl(values, width, height, pad, rtl, active_idx, mut out_rects, mut out_stats)
+}
+
+@export
+pub fn uikit_chart_line(
+    values: [f32], width: f32, height: f32, pad: f32, mut out_pts: [f32],
+) -> u32 {
+    chart.chart_line_impl(values, width, height, pad, mut out_pts)
+}
+
+@export
+pub fn uikit_chart_histogram(
+    values: [f32], bins: u32, min_val: f32, max_val: f32, mut out_counts: [u32],
+) -> u32 {
+    chart.chart_histogram_impl(values, bins, min_val, max_val, mut out_counts)
+}
+
+@export
+pub fn uikit_chart_arcs(values: [f32], mut out_arcs: [f32]) -> u32 {
+    chart.chart_arcs_impl(values, mut out_arcs)
+}
+
+// Animation
+@export
+pub fn uikit_spring_step(
+    pos: f32, vel: f32, target: f32, stiffness: f32, damping: f32,
+    dt_us: u32, reduced_motion: u32, mut out: [f32],
+) -> u32 {
+    animation.spring_step_impl(pos, vel, target, stiffness, damping, dt_us, reduced_motion, mut out)
+}
+
+@export
+pub fn uikit_ease_out_cubic(t: f32) -> f32 { animation.ease_out_cubic_impl(t) }
+
+@export
+pub fn uikit_ease_in_out_cubic(t: f32) -> f32 { animation.ease_in_out_cubic_impl(t) }
+
+// Search
+@export
+pub fn uikit_search_packed(
+    haystack: [u8], offsets: [u32], count: u32, needle: [u8], fuzzy: u32, mut out_indices: [u32],
+) -> u32 {
+    search.search_packed_impl(haystack, offsets, count, needle, fuzzy, mut out_indices)
+}
+
+// Replay journal
+@export
+pub fn uikit_replay_words(max_events: u32) -> u32 { replay.replay_words_impl(max_events) }
+
+@export
+pub fn uikit_replay_init(
+    mut buf: [u32], app_id: u32, max_events: u32, init_lo: u32, init_hi: u32,
+) -> u32 {
+    replay.replay_init_impl(mut buf, app_id, max_events, init_lo, init_hi)
+}
+
+@export
+pub fn uikit_replay_push(
+    mut buf: [u32], tick_ms: u32, kind: u32, target_id: u32,
+    a: u32, b: u32, c: u32, aux_flags: u32,
+) -> u32 {
+    replay.replay_push_impl(mut buf, tick_ms, kind, target_id, a, b, c, aux_flags)
+}
+
+@export
+pub fn uikit_replay_validate(buf: [u32]) -> u32 { replay.replay_validate_impl(buf) }
+
+@export
+pub fn uikit_replay_get(buf: [u32], field: u32) -> u32 { replay.replay_get_impl(buf, field) }
+
+@export
+pub fn uikit_replay_event(buf: [u32], index: u32, field: u32) -> u32 {
+    replay.replay_event_impl(buf, index, field)
+}
+
+@export
+pub fn uikit_replay_compare(a: [u32], b: [u32]) -> u32 { replay.replay_compare_impl(a, b) }

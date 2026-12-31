@@ -1,0 +1,6 @@
+test "t09_prf_03" {
+    assert bounded_sum_3([]) == 0u64
+    assert bounded_sum_3([10u64, 20u64]) == 30u64
+    assert bounded_sum_3([2995u64, 10u64, 99u64]) == 3000u64
+    assert bounded_sum_3([1u64, 18446744073709551615u64]) == 3000u64
+}
