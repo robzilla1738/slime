@@ -308,9 +308,11 @@ impl Scale for Gain {
 fn inner<T: Scale>(x: T, v: f32) -> f32 { v * x.doubled_factor() }
 fn outer<U: Scale>(x: U, v: f32) -> f32 { inner(x, v) + 1.0 }
 @gpu(compute) @workgroup_size(1)
-fn main_cs(@storage(read_write) out: gpu_buf<f32>) {
+fn main_cs(@builtin(global_invocation_id) gid: vec3u, @storage(read_write) out: gpu_buf<f32>) {
     let g = Gain { k: 3.0 }
-    out[0u32] = outer(g, 5.0)
+    if gid.x == 0u32 && gid.y == 0u32 && gid.z == 0u32 {
+        out[0u32] = outer(g, 5.0)
+    }
 }
 "#;
     let parsed = parse(FileId(0), src);
