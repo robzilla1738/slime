@@ -9,6 +9,8 @@ pub mod ecs
 pub mod physics
 pub mod save
 pub mod rollback
+pub mod text3d
+pub mod rayquery
 
 // ---------------------------------------------------------------------------
 // CPU/Wasm exports for simulation, physics, saves, migration & rollback
@@ -102,6 +104,61 @@ pub fn game_rollback_resim(
     rewind_tick: u32, target_tick: u32, base_tick: u32, inputs: [u32],
 ) -> u32 {
     rollback.rollback_resim_impl(mut world, mut ring, depth, rewind_tick, target_tick, base_tick, inputs)
+}
+
+// ---------------------------------------------------------------------------
+// 3D SDF/MSDF text rendering & BVH ray queries (CPU/Wasm + shared shader math)
+// ---------------------------------------------------------------------------
+@export
+pub fn game_msdf_generate(
+    edges: [f32], edge_count: u32, w: u32, h: u32, px_range: f32, mut out_rgb: [f32],
+) -> u32 {
+    text3d.msdf_generate_impl(edges, edge_count, w, h, px_range, mut out_rgb)
+}
+
+@export
+pub fn game_sdf_generate(
+    edges: [f32], edge_count: u32, w: u32, h: u32, px_range: f32, mut out_d: [f32],
+) -> u32 {
+    text3d.sdf_generate_impl(edges, edge_count, w, h, px_range, mut out_d)
+}
+
+@export
+pub fn game_msdf_sample(
+    atlas: [f32], w: u32, h: u32, u: f32, v: f32, screen_px_range: f32,
+) -> f32 {
+    text3d.msdf_sample_impl(atlas, w, h, u, v, screen_px_range)
+}
+
+@export
+pub fn game_bvh_build(
+    tris: [f32], tri_count: u32,
+    mut node_aabb: [f32], mut node_meta: [u32], max_nodes: u32, mut prim_order: [u32],
+) -> u32 {
+    rayquery.bvh_build_impl(tris, tri_count, mut node_aabb, mut node_meta, max_nodes, mut prim_order)
+}
+
+@export
+pub fn game_bvh_trace(
+    tris: [f32], node_aabb: [f32], node_meta: [u32], node_count: u32, prim_order: [u32],
+    ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
+    tmin: f32, tmax: f32, cull_back: bool, any_hit: bool, mut out_hit: [u32],
+) -> u32 {
+    rayquery.bvh_trace_impl(
+        tris, node_aabb, node_meta, node_count, prim_order,
+        ox, oy, oz, dx, dy, dz, tmin, tmax, cull_back, any_hit, mut out_hit,
+    )
+}
+
+@export
+pub fn game_bvh_brute_closest(
+    tris: [f32], tri_count: u32,
+    ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
+    tmin: f32, tmax: f32, cull_back: bool, mut out_hit: [u32],
+) -> u32 {
+    rayquery.bvh_brute_closest_impl(
+        tris, tri_count, ox, oy, oz, dx, dy, dz, tmin, tmax, cull_back, mut out_hit,
+    )
 }
 
 // ---------------------------------------------------------------------------

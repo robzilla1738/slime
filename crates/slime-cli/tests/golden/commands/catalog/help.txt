@@ -1,0 +1,4 @@
+slime catalog <list|search|info|trust|audit> [QUERY|PKG] [--root DIR]... [--registry DIR]
+          [--advisories FILE] [--target native|web] [--grant CAP]... [--allow-trusted]
+          [--grant-free] [--exclude-trusted] [--exclude-yanked] [--offline] [--json]
+                                                 Search, inspect, trust-check & audit offline packages

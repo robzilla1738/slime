@@ -1,0 +1,141 @@
+//! Pure-Slime tests for Y07 3D SDF/MSDF text rendering and BVH ray queries.
+use game_sdk.text3d.{
+    median3, msdf_coverage, sdf_coverage,
+    msdf_generate_impl, sdf_generate_impl, msdf_sample_impl,
+    billboard_corner_3d, billboard_project_impl,
+}
+use game_sdk.rayquery.{
+    ray_aabb_slab, ray_triangle_mt,
+    bvh_build_impl, bvh_trace_impl, bvh_brute_closest_impl,
+}
+
+fn abs_f(v: f32) -> f32 { if v < 0.0 { -v } else { v } }
+
+test "msdf median3, generation, corner fidelity, sampling, and negative controls" {
+    assert(median3(0.2, 0.8, 0.5) == 0.5)
+    assert(median3(0.9, 0.1, 0.7) == 0.7)
+    // Outlier spike on one channel must not break the sharp-corner median.
+    assert(median3(0.75, 0.75, 0.05) == 0.75)
+    assert(msdf_coverage(0.75, 0.75, 0.05, 4.0) > 0.9)
+    assert(msdf_coverage(0.25, 0.25, 0.95, 4.0) < 0.1)
+    assert(abs_f(sdf_coverage(0.5, 6.0) - 0.5) < 1e-5)
+
+    // CCW unit square inset [0.25, 0.75] with R/G/B alternating edge channels.
+    let edges: [f32; 20] = [
+        0.25, 0.25, 0.75, 0.25, 3.0,
+        0.75, 0.25, 0.75, 0.75, 6.0,
+        0.75, 0.75, 0.25, 0.75, 5.0,
+        0.25, 0.75, 0.25, 0.25, 3.0,
+    ]
+    let mut atlas = [0.0; 192] // 8x8x3
+    let mut sdf = [0.0; 64]    // 8x8
+    // Negative controls: zero dimensions and short output buffers fail cleanly.
+    assert(msdf_generate_impl(edges, 4u32, 0u32, 8u32, 0.5, mut atlas) == 0u32)
+    assert(msdf_generate_impl(edges, 4u32, 8u32, 8u32, 0.0, mut atlas) == 0u32)
+    let nan = 0.0 / 0.0
+    assert(msdf_generate_impl(edges, 4u32, 8u32, 8u32, nan, mut atlas) == 0u32)
+    assert(sdf_generate_impl(edges, 4u32, 8u32, 8u32, nan, mut sdf) == 0u32)
+    assert(msdf_generate_impl(edges, 4u32, 8u32, 8u32, 1.0 / 0.0, mut atlas) == 0u32)
+    let mut tiny = [0.0; 4]
+    assert(msdf_generate_impl(edges, 4u32, 8u32, 8u32, 0.5, mut tiny) == 0u32)
+    assert(sdf_generate_impl(edges, 4u32, 8u32, 8u32, 0.5, mut tiny) == 0u32)
+
+    assert(msdf_generate_impl(edges, 4u32, 8u32, 8u32, 0.5, mut atlas) == 1u32)
+    assert(sdf_generate_impl(edges, 4u32, 8u32, 8u32, 0.5, mut sdf) == 1u32)
+    // Interior center must have high coverage; outside corner must have low coverage.
+    assert(msdf_sample_impl(atlas, 8u32, 8u32, 0.5, 0.5, 8.0) > 0.9)
+    assert(msdf_sample_impl(atlas, 8u32, 8u32, 0.0, 0.0, 8.0) < 0.1)
+    assert(sdf[3usize * 8usize + 3usize] > 0.5)
+    assert(sdf[0usize] < 0.5)
+
+    // 3D billboard projection sanity with identity matrix.
+    let corner = billboard_corner_3d(vec3(1.0, 2.0, 3.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), 0.5, -0.5, 2.0)
+    assert(abs_f(corner.x - 2.0) < 1e-5)
+    assert(abs_f(corner.y - 1.0) < 1e-5)
+    assert(abs_f(corner.z - 3.0) < 1e-5)
+    let id = mat4.identity()
+    let clip = billboard_project_impl(id, vec3(1.0, 2.0, 3.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), 0.5, -0.5, 2.0)
+    assert(abs_f(clip.x - 2.0) < 1e-5 && abs_f(clip.y - 1.0) < 1e-5 && abs_f(clip.w - 1.0) < 1e-5)
+}
+
+test "ray_aabb_slab handles parallel rays and misses without NaN" {
+    let (h1, t1) = ray_aabb_slab(0.5, 0.5, -2.0, 0.0, 0.0, 1.0, 0.0, 10.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    assert(h1 && abs_f(t1 - 2.0) < 1e-5)
+    let (h2, _t2) = ray_aabb_slab(1.5, 0.5, -2.0, 0.0, 0.0, 1.0, 0.0, 10.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    assert(!h2)
+    let (h3, _t3) = ray_aabb_slab(0.5, 0.5, -2.0, 0.0, 0.0, -1.0, 0.0, 10.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    assert(!h3)
+    // NaN origin with zero axis direction must miss (regression for R1 review bug #1).
+    let nan = 0.0 / 0.0
+    let (h4, _t4) = ray_aabb_slab(nan, 0.5, -2.0, 0.0, 0.0, 1.0, 0.0, 10.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    assert(!h4)
+}
+
+test "ray_triangle_mt, bvh parity vs brute oracle, tie-break, shadow any_hit, and negative controls" {
+    // 4 triangles: tri0 & tri1 face -Z (front-facing to +Z ray) and overlap at z=2 (tie -> smaller prim_id=0 wins),
+    // tri2 faces -Z in front at z=1 (offset in x), tri3 is reversed winding (+Z normal, backface culled) at z=3.
+    let tris: [f32; 36] = [
+        -1.0, -1.0, 2.0,   0.0,  1.0, 2.0,   1.0, -1.0, 2.0,
+        -1.0, -1.0, 2.0,   0.0,  1.0, 2.0,   1.0, -1.0, 2.0,
+         2.0, -1.0, 1.0,   3.0,  1.0, 1.0,   4.0, -1.0, 1.0,
+        -1.0, -1.0, 3.0,   1.0, -1.0, 3.0,   0.0,  1.0, 3.0,
+    ]
+    let (hc, _tc, _uc, _vc) = ray_triangle_mt(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, -1.0, -1.0, 3.0, 1.0, -1.0, 3.0, 0.0, 1.0, 3.0, true)
+    assert(!hc)
+    let (hd, td, _ud, _vd) = ray_triangle_mt(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, -1.0, -1.0, 3.0, 1.0, -1.0, 3.0, 0.0, 1.0, 3.0, false)
+    assert(hd && abs_f(td - 3.0) < 1e-5)
+
+    let mut aabb = [0.0; 96]
+    let mut meta = [0u32; 32]
+    let mut order = [0u32; 4]
+    let mut tiny_m = [0u32; 1]
+    assert(bvh_build_impl(tris, 0u32, mut aabb, mut meta, 16u32, mut order) == 0u32)
+    assert(bvh_build_impl(tris, 4u32, mut aabb, mut tiny_m, 16u32, mut order) == 0u32)
+
+    let n = bvh_build_impl(tris, 4u32, mut aabb, mut meta, 16u32, mut order)
+    assert(n >= 1u32)
+
+    let mut bh = [0u32; 5]
+    let mut oh = [0u32; 5]
+    // Ray 1: hits tri0 & tri1 identically at z=2 -> deterministic prim_id 0 wins.
+    assert(bvh_trace_impl(tris, aabb, meta, n, order, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 20.0, false, false, mut bh) == 1u32)
+    assert(bvh_brute_closest_impl(tris, 4u32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 20.0, false, mut oh) == 1u32)
+    assert(bh[0] == oh[0])
+    assert(bh[1] == 0u32)
+    assert(bh[1] == oh[1])
+    assert(bh[2] == oh[2])
+
+    // Ray 2: hits tri2 at x=3, z=1.
+    assert(bvh_trace_impl(tris, aabb, meta, n, order, 3.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 20.0, false, false, mut bh) == 1u32)
+    assert(bvh_brute_closest_impl(tris, 4u32, 3.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 20.0, false, mut oh) == 1u32)
+    assert(bh[1] == 2u32)
+    assert(bh[2] == oh[2])
+
+    // Ray 3: any_hit shadow query hits within [0, 1.5] on tri2, misses on tri0.
+    assert(bvh_trace_impl(tris, aabb, meta, n, order, 3.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.5, false, true, mut bh) == 1u32)
+    assert(bvh_trace_impl(tris, aabb, meta, n, order, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.5, false, true, mut bh) == 0u32)
+    // Ray 4: miss off to the side.
+    assert(bvh_trace_impl(tris, aabb, meta, n, order, 10.0, 10.0, 0.0, 0.0, 0.0, 1.0, 0.0, 20.0, false, false, mut bh) == 0u32)
+
+    // Order-independent (t, prim_id) tie-breaking within eps=1e-6 (regression for R1 review bug #2):
+    // pid 0 sits at z=1.0, pid 1 sits at z=0.9999995 (5e-7 closer, within tie eps) -> pid 0 must win in both orders.
+    let tie_tris: [f32; 18] = [
+        -1.0, -1.0, 1.0,        0.0, 1.0, 1.0,        1.0, -1.0, 1.0,
+        -1.0, -1.0, 0.9999995,  0.0, 1.0, 0.9999995,  1.0, -1.0, 0.9999995,
+    ]
+    let mut tie_aabb = [0.0; 48]
+    let mut tie_meta = [0u32; 16]
+    let mut tie_ord = [0u32; 2]
+    let tn = bvh_build_impl(tie_tris, 2u32, mut tie_aabb, mut tie_meta, 8u32, mut tie_ord)
+    assert(tn >= 1u32)
+    let mut out_fwd = [0u32; 5]
+    let mut out_rev = [0u32; 5]
+    let mut out_bru = [0u32; 5]
+    let ord_fwd: [u32; 2] = [0u32, 1u32]
+    let ord_rev: [u32; 2] = [1u32, 0u32]
+    assert(bvh_trace_impl(tie_tris, tie_aabb, tie_meta, tn, ord_fwd, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, false, false, mut out_fwd) == 1u32)
+    assert(bvh_trace_impl(tie_tris, tie_aabb, tie_meta, tn, ord_rev, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, false, false, mut out_rev) == 1u32)
+    assert(bvh_brute_closest_impl(tie_tris, 2u32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, false, mut out_bru) == 1u32)
+    assert(out_fwd[1] == 0u32 && out_rev[1] == 0u32 && out_bru[1] == 0u32)
+    assert(out_fwd[2] == out_rev[2] && out_fwd[2] == out_bru[2])
+}

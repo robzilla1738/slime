@@ -610,6 +610,7 @@
       "crates/slime-port",
       "crates/slime-live",
       "crates/slime-bind-registers",
+      "crates/slime-forks",
       "tools/test-allocator"
     ]
   },
@@ -653,6 +654,12 @@
       "json_mode": "Flag",
       "mcp_tool": null,
       "name": "build"
+    },
+    {
+      "about": "Search, inspect, trust-check, and audit the local package catalog",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "catalog"
     },
     {
       "about": "Parse, resolve, and type-check source or package",
@@ -703,6 +710,12 @@
       "name": "diff"
     },
     {
+      "about": "Generate docs with effects, growth, allocation, and runnable examples",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "doc"
+    },
+    {
       "about": "Expand @derive_fn derivations into standalone formatted Slime source",
       "json_mode": "Flag",
       "mcp_tool": null,
@@ -749,6 +762,12 @@
       "json_mode": "Flag",
       "mcp_tool": "slime_keep",
       "name": "keep"
+    },
+    {
+      "about": "Run Slime lint rules written in Slime on a file or package",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "lint"
     },
     {
       "about": "Run Slime LSP 3.17 server over stdio",
@@ -805,7 +824,7 @@
       "name": "prove"
     },
     {
-      "about": "Run pre-publish check, Trust Card & semver diff",
+      "about": "Run pre-publish check, Trust Card, semver diff, or local staged rehearsal",
       "json_mode": "Flag",
       "mcp_tool": null,
       "name": "publish"
@@ -815,6 +834,12 @@
       "json_mode": "Always",
       "mcp_tool": "slime_query",
       "name": "query"
+    },
+    {
+      "about": "Preview or apply semantic refactors and project-wide API migrations",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "refactor"
     },
     {
       "about": "Run a checked interactive Slime prompt with explicit effects and snapshots",
@@ -1758,6 +1783,20 @@
       "summary": "MIR instruction references an invalid global slot."
     },
     {
+      "code": "E_BAD_GRAD_RESP",
+      "fix": "Send a complete little-endian loss float64 followed by `TOTAL_PARAMS` `i128` gradient elements.",
+      "kind": "Internal",
+      "phase": "cluster/rpc",
+      "summary": "Distributed gradient response payload length does not match `8 + TOTAL_PARAMS * 16` bytes."
+    },
+    {
+      "code": "E_BAD_SHARD_REQ",
+      "fix": "Encode header `(step, start, end, extra_iters)` with `start < end`, `extra_iters > 0`, and `TOTAL_PARAMS` float64 weights.",
+      "kind": "Internal",
+      "phase": "cluster/rpc",
+      "summary": "Distributed shard request has invalid byte length, empty slice (`start >= end`), or zero `extra_iters`."
+    },
+    {
       "code": "E_BAD_LOCAL_ID",
       "fix": "Internal compiler invariant violation; minimize the input and file a compiler bug.",
       "kind": "Internal",
@@ -2057,6 +2096,13 @@
       "kind": "Internal",
       "phase": "debug/timeline",
       "summary": "Timeline query requested an event index outside `0..events.len()`."
+    },
+    {
+      "code": "E_EMPTY_RANKS",
+      "fix": "Pass at least one rank vector when invoking collective reductions.",
+      "kind": "Internal",
+      "phase": "cluster/collectives",
+      "summary": "Collective AllReduce received zero participating ranks."
     },
     {
       "code": "E_GPU_ABANDONED_GENERATION",
@@ -2519,6 +2565,20 @@
       "kind": "Internal",
       "phase": "mir/verify",
       "summary": "Attempted write to an immutable MIR place or binding."
+    },
+    {
+      "code": "E_NON_FINITE_LOSS",
+      "fix": "Reject diverging steps and check learning rate/input scaling before encoding responses.",
+      "kind": "Internal",
+      "phase": "cluster/rpc",
+      "summary": "Distributed shard gradient response contained a `NaN` or infinite loss value."
+    },
+    {
+      "code": "E_NON_FINITE_PARAM",
+      "fix": "Validate all model weights are finite before dispatching a shard step.",
+      "kind": "Internal",
+      "phase": "cluster/rpc",
+      "summary": "Distributed shard request contained a `NaN` or infinite model parameter."
     },
     {
       "code": "E_PARK_IN_REAL_TIME",
@@ -3125,6 +3185,19 @@
     {
       "effective_edition": "0.4",
       "links": [],
+      "manifest": "packages/cluster/slime.toml",
+      "name": "cluster",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
       "manifest": "packages/color_oklab/slime.toml",
       "name": "color_oklab",
       "raw_edition": "2026",
@@ -3166,6 +3239,19 @@
       "links": [],
       "manifest": "packages/csv_table/slime.toml",
       "name": "csv_table",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/dataframe/slime.toml",
+      "name": "dataframe",
       "raw_edition": "2026",
       "targets": [
         "native",
@@ -3244,6 +3330,19 @@
       "links": [],
       "manifest": "packages/dsp_ring/slime.toml",
       "name": "dsp_ring",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/edge_science/slime.toml",
+      "name": "edge_science",
       "raw_edition": "2026",
       "targets": [
         "native",
@@ -3372,8 +3471,34 @@
     {
       "effective_edition": "0.4",
       "links": [],
+      "manifest": "packages/ml/slime.toml",
+      "name": "ml",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
       "manifest": "packages/mobile_core/slime.toml",
       "name": "mobile_core",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/model_import/slime.toml",
+      "name": "model_import",
       "raw_edition": "2026",
       "targets": [
         "native",
@@ -3552,6 +3677,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/slime_lints/slime.toml",
+      "name": "slime_lints",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.5",
       "links": [],
       "manifest": "packages/stats_online/slime.toml",
@@ -3570,6 +3708,19 @@
       "manifest": "packages/stream_parser/slime.toml",
       "name": "scan",
       "raw_edition": "<omitted>",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/tensor/slime.toml",
+      "name": "tensor",
+      "raw_edition": "2026",
       "targets": [
         "native",
         "web"
@@ -4006,6 +4157,12 @@
       "layer": "Freestanding",
       "name": "grad",
       "path": "std/grad.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Freestanding",
+      "name": "forks",
+      "path": "std/forks.slime"
     }
   ],
   "syntax_target_ids": [
@@ -4662,6 +4819,7 @@
       "release.yml"
     ],
     "ubuntu-24.04": [
+      "b05-size-diff.yml",
       "ci.yml",
       "linux-control-shard.yml",
       "offline-kits.yml",

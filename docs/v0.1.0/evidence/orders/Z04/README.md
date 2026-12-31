@@ -4,7 +4,7 @@
 - **Branch:** `v0.1.0/work/Z04-prove-the-compiler-built-itself-honestly`
 - **Assigned base:** `v0.1.0/integration` (`fd0e36d4f9e2bbd13a3142cd0eb1a85f9e4eb623`)
 - **Agent / Ledger identity:** `helium-z03`
-- **Status:** Verified **3-stage self-hosting fixed point** (`stage2 == stage3 == stage4`), **diverse Rust seed DDC** (`--release` vs `--dev` producing distinct Stage-1 binaries and identical Stage-2/3 outputs), **diverse host C compiler DDC** (`Homebrew clang 23.1.8` vs `Apple clang 21.0.0` with bidirectional cross-compiler checks), **environment/path perturbation reproducibility**, and a **real self-reproducing Thompson trusting-trust negative control** where naive `stage2 == stage3` is fooled and DDC catches it. **Cross-OS (Linux/Windows), third-party independent host rebuilds, and Rust `--target c` export (`E0611`) remain honestly open** (see *Gaps and Open Items*).
+- **Status:** Verified **3-stage self-hosting fixed point** (`stage2 == stage3 == stage4`), **diverse Rust seed DDC** (`--release`, `--dev`, and `--target c --release` producing three distinct Stage-1 seeds and bit-identical Stage-2/3 outputs `9d45f319...` / `552011f6...`), **diverse host C compiler DDC** (`Homebrew clang 23.1.8` vs `Apple clang 21.0.0` with bidirectional cross-compiler checks), **environment/path perturbation reproducibility**, and a **real self-reproducing Thompson trusting-trust negative control** where naive `stage2 == stage3` is fooled and DDC catches it. **Cross-OS (Linux/Windows) and third-party independent host rebuilds remain honestly open** (see *Gaps and Open Items*).
 
 ## Machine and Tool Versions
 
@@ -79,9 +79,20 @@ SLIME="$SLIME" python3 -m unittest tools/bootstrap/tests/test_z04_ddc.py -v
 
 - Shared `resolve_work_dir` and `resolve_inputs` helpers in `tools/bootstrap/ddc_verify.py` so both `verify` and `trojan-test` reject empty/absolute/symlink/`..`/`.` `--work` paths and missing or duplicate `--cc` flags with exit code `2` before any `rmtree` or build step.
 
+### 5. Addendum — Independent `--target c` Seed Path (`E0611` Root-Cause Fix)
+
+- **Root cause:** `crates/slime-cli/src/commands/build/mod.rs` unconditionally passed `AbiExports::PublicFallback` for `BuildTarget::C`, causing internal `pub fn` helpers (returning `String`/`Vec`) in binary-only `[[bin]]` packages such as `compiler/slime.toml` to fail with `E0611`.
+- **Fix:** Only binary-only `[[bin]]` packages (`!m.bins.is_empty() && m.lib.is_none()`) built with `--target c` without `--lib` use `AbiExports::ExplicitOnly`. Explicit `@export` boundaries, `--lib` builds, and `[lib]` packages keep strict `E0611` enforcement (verified by `ticket17_multifile_abi` **5/5**).
+- **Verified independent `--target c` seed (`slime build compiler/src/main.slime --target c --release`):**
+  - `libmain.o`: `1,936,416 B` (`sha256: d5619596a2d5e3cd8c0405659d16639daad26491accc70c9856fd932b6626471`)
+  - `libmain.a`: `1,938,920 B` (`sha256: ed9aa86b498908a3f205d0ba0403d5dfadb7fc2b1d57911f21ef7e1b6710c2c1`)
+  - Linked with `slime_rt.c` + `slime_io.c` + `slime_io_v1.c` + `slime_cap_fs.c` + `slime_cap_process.c` + `slime_lifecycle.c` + `slime_child_scope.c` (`-DSLIME_HAS_CHILD_SCOPE`) and a 4-line `slime_cap_process_init(argc, argv)` driver (`llvm-objcopy --redefine-sym _main=_slime_c_seed_main`) -> `slimec_c_seed` (`sha256: bc9c38cd6e8c82b4f8101ecb52d4a1d087a70ea144dbc74179a499cb0be491f1`).
+  - `slimec_c_seed check compiler/src/main.slime` -> `{"modules":11,"diags":[]}` (`rc=0`).
+  - `cs2/slimec.c` == `cs3/slimec.c`: **`9d45f31925b5f90870dc61bee33e082a3c922c04cf2750724c9b56792befd4be`** (exact match to all 13 `ddc_verify.py` emissions).
+  - `cs2/slimec` == `cs3/slimec`: **`552011f643c61e53ef3460d9c4bfde844335dad14116a3ee7909bbfbbaae6fff`** (exact match to `primary_s2`, `primary_s3`, `primary_s4`, `diverse_r2`, `diverse_r3`, `cross_alt_to_primary`, `env_alpha`, and `env_beta`).
+
 ## Gaps and Open Items (Honest Accounting — No Nerfs)
 
 1. **Three-system cross-OS bootstrap (`Z04.md`):** Verified on **macOS arm64 (`Darwin 27.3.0`)** only. Linux (`x86_64` / `arm64`) and Windows (`x86_64`) independent bootstrap runs and receipts remain open.
-2. **Rust `--target c` alternate seed path:** `slime build compiler/src/main.slime --target c --release` currently exits `E0611` (`type String is not directly ABI-exportable`). The second independent build path uses Rust `--dev` vs `--release` seeds plus two distinct host C compilers (`Homebrew clang 23.1.8` and `Apple clang 21.0.0`).
-3. **Independent third-party host rebuild & GCC comparison:** Only Clang-family C compilers (`23.1.8` and `21.0.0`) were installed on this host; GCC/third-party-host rebuilds remain open.
-4. **Full Rust compiler retirement (`A41` / `A01` / `A26`):** Depends on closing the `Z03` scope gaps (full 285k-line Rust parity, non-C backends, LSP, incremental DB, full corpus/package check parity).
+2. **Independent third-party host rebuild & GCC comparison:** Only Clang-family C compilers (`23.1.8` and `21.0.0`) were installed on this host; GCC/third-party-host rebuilds remain open.
+3. **Full Rust compiler retirement (`A41` / `A01` / `A26`):** Depends on closing the `Z03` scope gaps (full 285k-line Rust parity, non-C backends, LSP, incremental DB, full corpus/package check parity).

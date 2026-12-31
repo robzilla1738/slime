@@ -131,3 +131,17 @@ Verified on merged `origin/v0.1.0/integration`: `cargo clippy --locked --offline
 - **Surface `Gpu.readback` method:** Slime's built-in surface `Gpu` capability currently exposes `draw_instanced, dispatch, workgroup_barrier, storage_barrier`; once `Gpu.readback` / `Gpu.map_read` land as surface ops, `perf_explain.rs` already handles them directly via `Statement::CapabilityCall`.
 - **Hardware PMU cache-miss & energy counters:** unprivileged macOS user space lacks raw L1/L2 PMU miss counters and calibrated per-kernel joule meters; `slime explain perf` honestly reports `available: false` and rejects hard budgets lacking real measured evidence instead of fabricating counters.
 - **Cross-platform & release gates:** Linux x86-64, Windows x86-64, discrete non-Apple GPUs, and full scorecard gates (`A01`, `A03`, `A10`, `A11`, `A12`, `A13`, `A14`, `A15`, `A19`) remain reserved for downstream integration/qualification milestones.
+
+## Addendum · Surface `Gpu.readback` / `Gpu.map_read` and `slime --help`
+
+Closed the surface `Gpu.readback`/`Gpu.map_read` and `slime --help` gaps on branch `v0.1.0/fix/y10-g10-catalog-cli-and-gpu-readback` (zero `runtime/` C edits):
+
+- **Surface builtins (`contracts/v007_ops.toml`, `crates/slime-check/src/effects/mod.rs`):** added `Gpu.readback` and `Gpu.map_read` (`kind = "cap"`, `cap = "Gpu"`, `min_args = 0`, `max_args = 4`, `returns = "Unit"`, `targets = ["gpu"]`) so source programs using `Gpu.readback(buf)` / `Gpu.map_read(buf)` type-check cleanly with `uses { Gpu }`, fail closed without `uses { Gpu }`, and are detected directly via `Statement::CapabilityCall` in `perf_explain.rs`.
+- **CLI help & completions (`crates/slime-cli/src/commands/explain/mod.rs`, `tests/golden/help.txt`, `commands/completions/output.txt`):** documented `slime explain perf` and all of its flags (`--view`, `--trace`, `--compare`, `--expect-cause`, `--budget`, `--independent-counters`, `--artifact`, `--run`).
+- **Verification (macOS ARM64, Apple M5 Max, `rustc 1.100.1`, Clang `23.1.8`):**
+  - `bash runtime/slime-rt-gpu/build.sh "$CARGO_TARGET_DIR/slime-rt-gpu"` + `cargo test --locked --offline -p slime-cli --test g10_explain_perf`: **4/4 passed** (`5.48s`, including Metal 4 byte reconciliation, CPU-only device-selector verification, 20/20 slow spots, and counterfactual `--compare`).
+  - `cargo test --locked --offline -p slime-cli --test y10_g10_cli_e2e`: **3/3 passed** (`surface_gpu_readback_and_map_read_check_and_explain_perf` verifies check pass with `uses { Gpu }`, check failure without `uses { Gpu }`, and `explain perf --json` reporting `full_readback: true`, `line: 3`, and `implicit_full_readback`).
+  - `cargo test --locked --offline -p slime-cli --test cli_command_goldens`: **2/2 passed** (`14.53s`).
+  - `contracts_v007_sync`: `contract_ids_handles_matrix_and_compiler_signatures_are_synced` **passed** (`3/4`; `chan_v007_wait_progress_and_non_scalar_payloads` hung >3m unrelated to this change).
+  - `python3 -B runtime/contracts/check_contracts.py`: **OK** (`707` exported functions; `slime-rt-c 4151 / 8000 lines`).
+  - `cargo clippy --locked --offline --no-deps -p slime-pkg -p slime-check --lib -- -D warnings` & `slime-cli --bin slime --test y10_g10_cli_e2e`: **0 warnings, 0 errors**.

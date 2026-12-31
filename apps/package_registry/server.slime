@@ -77,7 +77,24 @@ fn init_schema(conn: DbConn, dl: u64) -> bool uses { Db } {
     } else {
         false
     }
-    ok3
+    let ok4 = if ok3 {
+        exec_sql(
+            conn,
+            "CREATE TABLE IF NOT EXISTS catalog_packages(name TEXT PRIMARY KEY, version TEXT NOT NULL, summary TEXT NOT NULL, yanked INTEGER NOT NULL, index_json TEXT NOT NULL)",
+            dl,
+        )
+    } else {
+        false
+    }
+    if ok4 {
+        exec_sql(
+            conn,
+            "CREATE INDEX IF NOT EXISTS idx_catalog_packages_name ON catalog_packages(name)",
+            dl,
+        )
+    } else {
+        false
+    }
 }
 
 fn insert_file(conn: DbConn, path: str, body: [u8], dl: u64) -> bool uses { Db } {
@@ -158,6 +175,154 @@ fn insert_log_line(conn: DbConn, seq: u64, line: str, dl: u64) -> bool uses { Db
     }
 }
 
+fn is_json_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+fn is_json_key_boundary(b: u8) -> bool {
+    b == 123u8 || b == 44u8 || is_json_ws(b)
+}
+
+fn json_extract_value(text: str, key: str, pick_last: bool) -> String {
+    let mut pat = String.new()
+    pat.push_str("\"")
+    pat.push_str(key)
+    pat.push_str("\"")
+    let pb = pat.as_bytes()
+    let tb = text.as_bytes()
+    let mut found = String.new()
+    if tb.len() < pb.len() + 3usize {
+        return found
+    }
+    let mut i = 0usize
+    while i + pb.len() <= tb.len() {
+        let mut matched = i == 0usize || is_json_key_boundary(tb[i - 1usize])
+        let mut k = 0usize
+        while matched && k < pb.len() {
+            if tb[i + k] != pb[k] {
+                matched = false
+            } else {
+                k = k + 1usize
+            }
+        }
+        if matched {
+            let mut j = i + pb.len()
+            while j < tb.len() && is_json_ws(tb[j]) { j = j + 1usize }
+            if j < tb.len() && tb[j] == 58u8 {
+                j = j + 1usize
+                while j < tb.len() && is_json_ws(tb[j]) { j = j + 1usize }
+                if j < tb.len() && tb[j] == 34u8 {
+                    j = j + 1usize
+                    let mut out: Vec<u8> = Vec.new()
+                    while j < tb.len() && tb[j] != 34u8 {
+                        if tb[j] == 92u8 && j + 1usize < tb.len() {
+                            let esc = tb[j + 1usize]
+                            if esc == 110u8 { out.push(10u8) }
+                            else if esc == 114u8 { out.push(13u8) }
+                            else if esc == 116u8 { out.push(9u8) }
+                            else if esc == 98u8 { out.push(8u8) }
+                            else if esc == 102u8 { out.push(12u8) }
+                            else { out.push(esc) }
+                            j = j + 2usize
+                        } else {
+                            out.push(tb[j])
+                            j = j + 1usize
+                        }
+                    }
+                    let decoded = match str.from_utf8(out.as_slice()) {
+                        Ok(s) => s,
+                        Err(_) => String.new(),
+                    }
+                    if !pick_last {
+                        return decoded
+                    }
+                    found = decoded
+                    i = j + 1usize
+                } else {
+                    i = j + 1usize
+                }
+            } else {
+                i = j + 1usize
+            }
+        } else {
+            i = i + 1usize
+        }
+    }
+    found
+}
+
+fn json_extract_str(text: str, key: str) -> String {
+    json_extract_value(text, key, false)
+}
+
+fn json_extract_last_str(text: str, key: str) -> String {
+    json_extract_value(text, key, true)
+}
+
+fn contains_bytes(text: str, needle: str) -> bool {
+    let tb = text.as_bytes()
+    let nb = needle.as_bytes()
+    if nb.len() == 0usize || tb.len() < nb.len() {
+        return false
+    }
+    let mut i = 0usize
+    while i + nb.len() <= tb.len() {
+        let mut ok = true
+        let mut k = 0usize
+        while k < nb.len() {
+            if tb[i + k] != nb[k] {
+                ok = false
+                k = nb.len()
+            } else {
+                k = k + 1usize
+            }
+        }
+        if ok {
+            return true
+        }
+        i = i + 1usize
+    }
+    false
+}
+
+fn insert_catalog_pkg(conn: DbConn, rel: str, body: [u8], dl: u64) -> bool uses { Db } {
+    let text = match str.from_utf8(body) {
+        Ok(t) => t,
+        Err(_) => { return false },
+    }
+    let mut name = json_extract_str(text.as_str(), "name")
+    if name.len() == 0usize {
+        match rel.strip_prefix("index/") {
+            Some(rest) => {
+                match rest.strip_suffix(".json") {
+                    Some(stem) => { name = String.from(stem) },
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+    if name.len() == 0usize {
+        return true
+    }
+    let version = json_extract_last_str(text.as_str(), "version")
+    let summary = json_extract_str(text.as_str(), "summary")
+    let yanked = if contains_bytes(text.as_str(), "\"yanked\":true") { 1i64 } else { 0i64 }
+    match conn.prepare("INSERT OR REPLACE INTO catalog_packages (name, version, summary, yanked, index_json) VALUES (?, ?, ?, ?, ?)") {
+        Ok(stmt) => {
+            let mut ok = match stmt.bind_text(1i32, name.as_str()) { Ok(_) => true, Err(_) => false }
+            if ok { ok = match stmt.bind_text(2i32, version.as_str()) { Ok(_) => true, Err(_) => false } }
+            if ok { ok = match stmt.bind_text(3i32, summary.as_str()) { Ok(_) => true, Err(_) => false } }
+            if ok { ok = match stmt.bind_i64(4i32, yanked) { Ok(_) => true, Err(_) => false } }
+            if ok { ok = match stmt.bind_text(5i32, text.as_str()) { Ok(_) => true, Err(_) => false } }
+            if ok { ok = match stmt.exec(dl) { Ok(_) => true, Err(_) => false } }
+            let _ = stmt.finalize()
+            ok
+        }
+        Err(_) => false,
+    }
+}
+
 fn import_file(conn: DbConn, rel: str, body: [u8], dl: u64) -> bool uses { Db } {
     let mut ok = insert_file(conn, rel, body, dl)
     if rel == "log/entries.jsonl" {
@@ -176,6 +341,9 @@ fn import_file(conn: DbConn, rel: str, body: [u8], dl: u64) -> bool uses { Db } 
     }
     if rel.strip_prefix("content/sha256/") != None {
         ok = insert_content(conn, rel, body, dl) && ok
+    }
+    if rel.strip_prefix("index/") != None && rel.strip_suffix(".json") != None {
+        ok = insert_catalog_pkg(conn, rel, body, dl) && ok
     }
     ok
 }
@@ -322,6 +490,7 @@ fn import_registry(conn: DbConn, registry_dir: str, dl: u64) -> bool uses { Db, 
     let cleared = exec_sql(conn, "DELETE FROM registry_files", dl)
         && exec_sql(conn, "DELETE FROM log_entries", dl)
         && exec_sql(conn, "DELETE FROM content_blobs", dl)
+        && exec_sql(conn, "DELETE FROM catalog_packages", dl)
     let ok = if cleared {
         let empty = String.new()
         import_dir(conn, registry_dir, empty, dl)
@@ -422,14 +591,262 @@ fn reply_error(status: u32) -> Reply {
     }
 }
 
+fn hex_val(ch: u8) -> i32 {
+    if ch >= 48u8 && ch <= 57u8 { return (ch - 48u8).to_i32() }
+    if ch >= 65u8 && ch <= 70u8 { return (ch - 55u8).to_i32() }
+    if ch >= 97u8 && ch <= 102u8 { return (ch - 87u8).to_i32() }
+    -1i32
+}
+
+fn split_path_query(raw: str) -> (String, String, bool) {
+    let b = raw.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] == 63u8 {
+            let mut p_bytes: Vec<u8> = Vec.new()
+            let mut j = 0usize
+            while j < i { p_bytes.push(b[j]); j = j + 1usize }
+            let mut q_bytes: Vec<u8> = Vec.new()
+            let mut k = i + 1usize
+            while k < b.len() { q_bytes.push(b[k]); k = k + 1usize }
+            let p = match str.from_utf8(p_bytes.as_slice()) { Ok(s) => s, Err(_) => String.new() }
+            let q = match str.from_utf8(q_bytes.as_slice()) { Ok(s) => s, Err(_) => String.new() }
+            return (p, q, true)
+        }
+        i = i + 1usize
+    }
+    (String.from(raw), String.new(), false)
+}
+
+fn decode_query_param(query: str, key: str) -> (String, bool) {
+    let b = query.as_bytes()
+    if b.len() == 0usize {
+        return (String.new(), true)
+    }
+    // Reject controls and fragment '#'
+    let mut ci = 0usize
+    while ci < b.len() {
+        if b[ci] < 32u8 || b[ci] == 127u8 || b[ci] == 35u8 {
+            return (String.new(), false)
+        }
+        ci = ci + 1usize
+    }
+    let kb = key.as_bytes()
+    let mut start = 0usize
+    let mut i = 0usize
+    while i <= b.len() {
+        if i == b.len() || b[i] == 38u8 {
+            let seg_len = i - start
+            if seg_len > kb.len() && b[start + kb.len()] == 61u8 {
+                let mut key_ok = true
+                let mut kk = 0usize
+                while kk < kb.len() {
+                    if b[start + kk] != kb[kk] { key_ok = false; kk = kb.len() } else { kk = kk + 1usize }
+                }
+                if key_ok {
+                    let mut out: Vec<u8> = Vec.new()
+                    let mut j = start + kb.len() + 1usize
+                    while j < i {
+                        let ch = b[j]
+                        if ch == 43u8 {
+                            out.push(32u8)
+                            j = j + 1usize
+                        } else if ch == 37u8 {
+                            if j + 2usize >= i { return (String.new(), false) }
+                            let hi = hex_val(b[j + 1usize])
+                            let lo = hex_val(b[j + 2usize])
+                            if hi < 0i32 || lo < 0i32 { return (String.new(), false) }
+                            let byte_val = (hi * 16i32 + lo).to_u8()
+                            if byte_val < 32u8 || byte_val == 127u8 { return (String.new(), false) }
+                            out.push(byte_val)
+                            j = j + 3usize
+                        } else {
+                            out.push(ch)
+                            j = j + 1usize
+                        }
+                    }
+                    return match str.from_utf8(out.as_slice()) {
+                        Ok(s) => (s, true),
+                        Err(_) => (String.new(), false),
+                    }
+                }
+            }
+            start = i + 1usize
+        }
+        i = i + 1usize
+    }
+    (String.new(), true)
+}
+
+fn push_str_bytes(mut buf: Vec<u8>, s: str) {
+    let b = s.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        buf.push(b[i])
+        i = i + 1usize
+    }
+}
+
+fn push_hex_digit(mut buf: Vec<u8>, v: u8) {
+    let d = if v < 10u8 { 48u8 + v } else { 87u8 + v }
+    buf.push(d)
+}
+
+fn push_json_escaped_bytes(mut buf: Vec<u8>, s: str) {
+    let b = s.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 34u8 {
+            buf.push(92u8)
+            buf.push(34u8)
+        } else if ch == 92u8 {
+            buf.push(92u8)
+            buf.push(92u8)
+        } else if ch == 10u8 {
+            buf.push(92u8)
+            buf.push(110u8)
+        } else if ch == 13u8 {
+            buf.push(92u8)
+            buf.push(114u8)
+        } else if ch == 9u8 {
+            buf.push(92u8)
+            buf.push(116u8)
+        } else if ch < 32u8 {
+            buf.push(92u8)
+            buf.push(117u8)
+            buf.push(48u8)
+            buf.push(48u8)
+            push_hex_digit(mut buf, ch / 16u8)
+            push_hex_digit(mut buf, ch % 16u8)
+        } else {
+            buf.push(ch)
+        }
+        i = i + 1usize
+    }
+}
+
+fn append_catalog_entry_json(
+    mut out: Vec<u8>,
+    pname: str,
+    pver: str,
+    psum: str,
+    pyank: bool,
+    pidx: str,
+) {
+    out.push(123u8)
+    push_str_bytes(mut out, "\"name\":\"")
+    push_json_escaped_bytes(mut out, pname)
+    push_str_bytes(mut out, "\",\"version\":\"")
+    push_json_escaped_bytes(mut out, pver)
+    push_str_bytes(mut out, "\",\"summary\":\"")
+    push_json_escaped_bytes(mut out, psum)
+    if pyank {
+        push_str_bytes(mut out, "\",\"yanked\":true,\"index\":")
+    } else {
+        push_str_bytes(mut out, "\",\"yanked\":false,\"index\":")
+    }
+    push_str_bytes(mut out, pidx)
+    out.push(125u8)
+}
+
+fn empty_json_obj() -> String {
+    let b: [u8; 2] = [123u8, 125u8]
+    match str.from_utf8(b.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+fn query_catalog_json(conn: DbConn, term: str, has_term: bool, dl: u64) -> Vec<u8> uses { Db } {
+    let sql = if has_term {
+        "SELECT name, version, summary, yanked, index_json FROM catalog_packages WHERE instr(lower(name), lower(?)) > 0 OR instr(lower(summary), lower(?)) > 0 OR instr(lower(index_json), lower(?)) > 0 ORDER BY name"
+    } else {
+        "SELECT name, version, summary, yanked, index_json FROM catalog_packages ORDER BY name"
+    }
+    let mut out: Vec<u8> = Vec.new()
+    out.push(123u8)
+    push_str_bytes(mut out, "\"packages\":[")
+    match conn.prepare(sql) {
+        Ok(stmt) => {
+            let mut ok = true
+            if has_term {
+                ok = match stmt.bind_text(1i32, term) { Ok(_) => true, Err(_) => false }
+                if ok { ok = match stmt.bind_text(2i32, term) { Ok(_) => true, Err(_) => false } }
+                if ok { ok = match stmt.bind_text(3i32, term) { Ok(_) => true, Err(_) => false } }
+            }
+            if ok {
+                match stmt.query(dl) {
+                    Ok(rows) => {
+                        let count = rows.row_count()
+                        let mut r = 0u32
+                        while r < count {
+                            if r > 0u32 { out.push(44u8) }
+                            let pname = match rows.cell_bytes(r, 0u32) { Ok(v) => match str.from_utf8(v.as_slice()) { Ok(s) => s, Err(_) => String.new() }, Err(_) => String.new() }
+                            let pver = match rows.cell_bytes(r, 1u32) { Ok(v) => match str.from_utf8(v.as_slice()) { Ok(s) => s, Err(_) => String.new() }, Err(_) => String.new() }
+                            let psum = match rows.cell_bytes(r, 2u32) { Ok(v) => match str.from_utf8(v.as_slice()) { Ok(s) => s, Err(_) => String.new() }, Err(_) => String.new() }
+                            let pyank = match rows.cell_i64(r, 3u32) { Ok(v) => v != 0i64, Err(_) => false }
+                            let pidx = match rows.cell_bytes(r, 4u32) { Ok(v) => match str.from_utf8(v.as_slice()) { Ok(s) => s, Err(_) => empty_json_obj() }, Err(_) => empty_json_obj() }
+                            append_catalog_entry_json(mut out, pname.as_str(), pver.as_str(), psum.as_str(), pyank, pidx.as_str())
+                            r = r + 1u32
+                        }
+                        let _ = rows.free()
+                    }
+                    Err(_) => {}
+                }
+            }
+            let _ = stmt.finalize()
+        }
+        Err(_) => {}
+    }
+    out.push(93u8)
+    out.push(125u8)
+    out
+}
+
+fn query_catalog_one(conn: DbConn, name: str, dl: u64) -> Option<Vec<u8>> uses { Db } {
+    match conn.prepare("SELECT name, version, summary, yanked, index_json FROM catalog_packages WHERE name = ?") {
+        Ok(stmt) => {
+            let mut found: Option<Vec<u8>> = None
+            let bound = match stmt.bind_text(1i32, name) { Ok(_) => true, Err(_) => false }
+            if bound {
+                match stmt.query(dl) {
+                    Ok(rows) => {
+                        if rows.row_count() == 1u32 {
+                            let pname = match rows.cell_bytes(0u32, 0u32) { Ok(v) => match str.from_utf8(v.as_slice()) { Ok(s) => s, Err(_) => String.new() }, Err(_) => String.new() }
+                            let pver = match rows.cell_bytes(0u32, 1u32) { Ok(v) => match str.from_utf8(v.as_slice()) { Ok(s) => s, Err(_) => String.new() }, Err(_) => String.new() }
+                            let psum = match rows.cell_bytes(0u32, 2u32) { Ok(v) => match str.from_utf8(v.as_slice()) { Ok(s) => s, Err(_) => String.new() }, Err(_) => String.new() }
+                            let pyank = match rows.cell_i64(0u32, 3u32) { Ok(v) => v != 0i64, Err(_) => false }
+                            let pidx = match rows.cell_bytes(0u32, 4u32) { Ok(v) => match str.from_utf8(v.as_slice()) { Ok(s) => s, Err(_) => empty_json_obj() }, Err(_) => empty_json_obj() }
+                            let mut entry_buf: Vec<u8> = Vec.new()
+                            append_catalog_entry_json(mut entry_buf, pname.as_str(), pver.as_str(), psum.as_str(), pyank, pidx.as_str())
+                            found = Some(entry_buf)
+                        }
+                        let _ = rows.free()
+                    }
+                    Err(_) => {}
+                }
+            }
+            let _ = stmt.finalize()
+            found
+        }
+        Err(_) => None,
+    }
+}
+
 fn route(conn: DbConn, method: str, raw_path: str, dl: u64) -> Reply uses { Db } {
     if method != "GET" {
         return reply_error(405u32)
     }
-    if !is_valid_request_path(raw_path) {
+    let (clean_path, query, has_query) = split_path_query(raw_path)
+    if !is_valid_request_path(clean_path.as_str()) {
         return reply_error(400u32)
     }
-    if raw_path == "/healthz" {
+    let (q_term, q_ok) = decode_query_param(query.as_str(), "q")
+    if !q_ok {
+        return reply_error(400u32)
+    }
+    if clean_path.as_str() == "/healthz" {
         return Reply {
             status: 200u32,
             content_type: String.from("application/json"),
@@ -437,8 +854,39 @@ fn route(conn: DbConn, method: str, raw_path: str, dl: u64) -> Reply uses { Db }
             body: str_to_bytes("{\"ok\":true}"),
         }
     }
+    if clean_path.as_str() == "/catalog" || clean_path.as_str() == "/catalog/packages" {
+        return Reply {
+            status: 200u32,
+            content_type: String.from("application/json"),
+            extra_headers: String.from("X-Content-Type-Options: nosniff\r\nCache-Control: no-store"),
+            body: query_catalog_json(conn, "", false, dl),
+        }
+    }
+    if clean_path.as_str() == "/catalog/search" {
+        return Reply {
+            status: 200u32,
+            content_type: String.from("application/json"),
+            extra_headers: String.from("X-Content-Type-Options: nosniff\r\nCache-Control: no-store"),
+            body: query_catalog_json(conn, q_term.as_str(), has_query && q_term.len() > 0usize, dl),
+        }
+    }
+    match clean_path.as_str().strip_prefix("/catalog/packages/") {
+        Some(pkg_name) => {
+            if pkg_name.len() == 0usize { return reply_error(404u32) }
+            return match query_catalog_one(conn, pkg_name, dl) {
+                Some(body) => Reply {
+                    status: 200u32,
+                    content_type: String.from("application/json"),
+                    extra_headers: String.from("X-Content-Type-Options: nosniff\r\nCache-Control: no-store"),
+                    body,
+                },
+                None => reply_error(404u32),
+            }
+        }
+        None => {}
+    }
     let mut path = String.new()
-    let stripped = raw_path.strip_prefix("/")
+    let stripped = clean_path.as_str().strip_prefix("/")
     match stripped {
         Some(rest) => { path.push_str(rest) },
         None => { path.push_str(raw_path) }

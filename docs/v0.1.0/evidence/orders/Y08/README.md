@@ -140,3 +140,23 @@ cargo test -p slime-cli --bin slime -- --skip explain::tests::catalog_covers_all
   - `explain::tests::catalog_covers_all_compiler_error_codes_and_examples_compile` (91 missing codes, none from Y08).
   - `builtins_table_verify` (`sort_by_key` `E0310` x3, `expose_secret` `E0335` x2 — zero Y08 failures).
   - `cli_command_goldens::every_command_has_golden_help_and_output` (halts alphabetically at `expand` `memory_bytes` `25192` vs `10084`, before `notebook`/`repl`/`script`; all 4 new Y08 command goldens were verified directly via Python script and passed).
+
+## Addendum — Windows Native `child_run_piped` & `argv[0]` (`v0.1.0/fix/y07-t02-y08-missing-functionality`)
+
+- **Changes (`runtime/slime-rt-io/slime_cap_process.c`, `contracts/v007_ops.toml`, `crates/slime-cli/src/scripting/mod.rs`):**
+  - Replaced the Win32 `return 10u;` (`NotSupported`) stub in `slime_cap_process_child_run_piped` with a full Win32 implementation using `CreatePipe`, non-inheritable parent handles via `SetHandleInformation`, a kill-on-close Job Object, `CreateProcessW` with quoted UTF-16 command line (`win_wch` / `win_build_cmdline`), and a deadlock-free `PIPE_NOWAIT` / `PeekNamedPipe` / `ReadFile` / `WriteFile` loop (R2: handles `WriteFile == TRUE && wr == 0` without checking stale `GetLastError()`, and clamps `DWORD wms` to `0xFFFFFFFEu`) enforcing `timeout_ms`, `max_bytes`, EOF, and cleanup. Net `runtime/` change: `-1` line (under the `46,397` ratchet).
+  - Shared `append_pipe_bytes` across POSIX and Windows.
+  - Updated `contracts/v007_ops.toml` doc for `child_run_piped` to `(POSIX and Windows native).`.
+  - Passed Windows script `argv[0]` via `SLIME_SCRIPT_ARGV0` in `crates/slime-cli/src/scripting/mod.rs` (`#[cfg(windows)]`), read and immediately cleared in `win_parse_utf8_args()` via `SetEnvironmentVariableW(L"SLIME_SCRIPT_ARGV0", NULL)` so child subprocesses do not inherit it.
+- **Verification (`Darwin arm64`, `rustc 1.100.1`, LLVM/Clang `23.1.8`):**
+
+```sh
+python3 runtime/contracts/check_contracts.py
+clang -std=c11 -Wall -Wextra -Werror -DSLIME_HAS_CHILD_SCOPE -fsyntax-only runtime/slime-rt-io/slime_cap_process.c
+cargo test --locked --offline --release -p slime-cli --test y08_scripting_e2e -- --test-threads=1
+```
+
+  - `check_contracts.py`: `contracts OK: 707 exported functions across 11 services; slime-rt-c 4151 / 8000 lines; ownership/errors/threads complete; C declarations compile; amalgamations, Slime binding, inventory and wrappers fresh`.
+  - POSIX `clang -std=c11 -Wall -Wextra -Werror -DSLIME_HAS_CHILD_SCOPE -fsyntax-only`: **OK** (0 warnings).
+  - `y08_scripting_e2e`: **7/7 ok** (`7.35s`).
+- **Honest platform disclosure:** The `#ifdef _WIN32` `child_run_piped` loop and `#[cfg(windows)]` `SLIME_SCRIPT_ARGV0` env path could not be compiled or executed on this macOS ARM64 host (no Windows toolchain/runner locally); Windows CI / hardware execution remains open.
