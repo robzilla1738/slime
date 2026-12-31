@@ -662,36 +662,6 @@
     "docs/v0.1.0/evidence/orders/X04",
     "packages/mobile_core"
    ]
-  },
-  "Y08": {
-   "agent": "y08-builder",
-   "branch": "v0.1.0/work/Y08-bring-scripting-and-automation-into-the",
-   "since": "2026-12-31T00:28:07Z",
-   "until": "2026-12-31T12:31:47Z",
-   "writes": [
-    "contracts/v007_ops.toml",
-    "crates/slime-cli/src/cap_providers.rs",
-    "crates/slime-cli/src/child_scope.rs",
-    "crates/slime-cli/src/commands/completions",
-    "crates/slime-cli/src/commands/notebook",
-    "crates/slime-cli/src/commands/repl",
-    "crates/slime-cli/src/commands/script",
-    "crates/slime-cli/src/main.rs",
-    "crates/slime-cli/src/scripting",
-    "crates/slime-cli/tests/golden/commands/completions",
-    "crates/slime-cli/tests/golden/commands/notebook",
-    "crates/slime-cli/tests/golden/commands/repl",
-    "crates/slime-cli/tests/golden/commands/script",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-cli/tests/y08_scripting_e2e.rs",
-    "crates/slime-io/src/os.rs",
-    "crates/slime-llvm/src/calls/cap_call.rs",
-    "crates/slime-llvm/src/calls/cap_symbols.rs",
-    "crates/slime-mir/src/trusted/mod.rs",
-    "docs/v0.1.0/evidence/orders/Y08",
-    "runtime/contracts/check_contracts.py",
-    "runtime/slime-rt-io/slime_cap_process.c"
-   ]
   }
  },
  "held": {},
@@ -1095,6 +1065,38 @@
     "docs/v0.1.0/evidence/orders/X03",
     "tools/dist/desktop_installers.py",
     "tools/dist/test_x03_desktop_installers.py"
+   ]
+  },
+  "Y08": {
+   "agent": "y08-builder",
+   "branch": "v0.1.0/work/Y08-bring-scripting-and-automation-into-the",
+   "commit": "678788500a812a08bfac03265cd53dcba8751add",
+   "evidence": "docs/v0.1.0/evidence/orders/Y08/README.md",
+   "since": "2026-12-31T00:28:07Z",
+   "submitted": "2026-12-31T00:40:04Z",
+   "writes": [
+    "contracts/v007_ops.toml",
+    "crates/slime-cli/src/cap_providers.rs",
+    "crates/slime-cli/src/child_scope.rs",
+    "crates/slime-cli/src/commands/completions",
+    "crates/slime-cli/src/commands/notebook",
+    "crates/slime-cli/src/commands/repl",
+    "crates/slime-cli/src/commands/script",
+    "crates/slime-cli/src/main.rs",
+    "crates/slime-cli/src/scripting",
+    "crates/slime-cli/tests/golden/commands/completions",
+    "crates/slime-cli/tests/golden/commands/notebook",
+    "crates/slime-cli/tests/golden/commands/repl",
+    "crates/slime-cli/tests/golden/commands/script",
+    "crates/slime-cli/tests/golden/help.txt",
+    "crates/slime-cli/tests/y08_scripting_e2e.rs",
+    "crates/slime-io/src/os.rs",
+    "crates/slime-llvm/src/calls/cap_call.rs",
+    "crates/slime-llvm/src/calls/cap_symbols.rs",
+    "crates/slime-mir/src/trusted/mod.rs",
+    "docs/v0.1.0/evidence/orders/Y08",
+    "runtime/contracts/check_contracts.py",
+    "runtime/slime-rt-io/slime_cap_process.c"
    ]
   }
  }
