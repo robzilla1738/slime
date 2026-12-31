@@ -660,18 +660,6 @@
   }
  },
  "active": {
-  "F03": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/F03-execute-one-source-everywhere",
-   "since": "2026-12-31T21:37:21Z",
-   "until": "2027-01-01T09:37:21Z",
-   "writes": [
-    "apps/dispatch/compute",
-    "apps/dispatch/web",
-    "bench/v010/f03",
-    "docs/v0.1.0/evidence/orders/F03"
-   ]
-  },
   "M04": {
    "agent": "helium-g08",
    "branch": "v0.1.0/work/M04-spread-one-program-across-many-machines",
@@ -1376,5 +1364,20 @@
    "second": "helium-birch"
   }
  },
- "review": {}
+ "review": {
+  "F03": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/F03-execute-one-source-everywhere",
+   "commit": "8e2eaa378d90e388aa780525536da059080dbd2d",
+   "evidence": "docs/v0.1.0/evidence/orders/F03/README.md",
+   "since": "2026-12-31T21:37:21Z",
+   "submitted": "2026-12-31T21:51:01Z",
+   "writes": [
+    "apps/dispatch/compute",
+    "apps/dispatch/web",
+    "bench/v010/f03",
+    "docs/v0.1.0/evidence/orders/F03"
+   ]
+  }
+ }
 }
