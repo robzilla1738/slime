@@ -101,11 +101,8 @@ def execute(out, name, command, runs, expected):
     with stdout.open("xb") as output, stderr.open("xb") as errors:
         proc = subprocess.run(command, cwd=out, timeout=120, stdout=output, stderr=errors)
     runs[name] = dict(exit_code=proc.returncode, stdout_sha256=digest(stdout), stderr_sha256=digest(stderr))
-    refusal = name == "parked-web-build"
-    assert proc.returncode == int(refusal), (name, proc.returncode, stderr.read_text()[-2000:])
-    if refusal:
-        assert not stdout.read_bytes() and re.search(r"\[E0426\].*parked-task", stderr.read_text()), stderr
-    elif expected is not None:
+    assert proc.returncode == 0, (name, proc.returncode, stderr.read_text()[-2000:])
+    if expected is not None:
         assert stdout.read_bytes() == expected, (name, stdout, stdout.read_bytes()[:100])
 
 
@@ -145,16 +142,13 @@ def run(slime, out, smoke):
                                             "--release", "--out", web], runs, None)
         assert digest(library) == report[key + "web_source_sha256"]
         wasm = web / (library.stem.replace("-", "_") + ".wasm")
-        if parked:
-            assert not wasm.exists()
-        else:
-            report["wasm_sha256"] = digest(wasm)
-            runner = Path(__file__).with_name("channels.mjs").resolve()
-            execute(out, "wasm", ["node", runner, wasm, str(len(cases))], runs, expected)
-            assert digest(wasm) == report["wasm_sha256"]
+        report[key + "wasm_sha256"] = digest(wasm)
+        runner = Path(__file__).with_name("channels.mjs").resolve()
+        execute(out, prefix + "wasm", ["node", runner, wasm, str(len(cases))], runs, expected)
+        assert digest(wasm) == report[key + "wasm_sha256"]
     assert report["compiler_sha256"] == digest(slime)
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-    print(f"Passed {len(cases)} channel cases across seven executions and explicit Wasm refusal.")
+    print(f"Passed {len(cases)} channel cases across eight executions (including parked Wasm).")
 
 
 if __name__ == "__main__":
