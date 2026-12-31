@@ -143,7 +143,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
         if !a.features.is_empty() {
             return Err(CliError::usage("`--features` requires `--rust`".to_owned()));
         }
-        return run_cpp(&a).map_err(CliError::runtime);
+        return run_cpp(&a);
     }
     if a.cpp_std.is_some() {
         return Err(CliError::usage("`--std` requires `--cpp`".to_owned()));
@@ -163,33 +163,51 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
     crate::v05_cli::cmd_bind(&a.target, &a.out_dir, a.name.as_deref(), a.lib.as_deref(), a.json).map_err(CliError::runtime)
 }
 
-fn run_cpp(a: &BindArgs) -> Result<i32, String> {
+fn validate_cpp_package_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || name.starts_with('-')
+    {
+        return Err(format!(
+            "invalid --name `{name}` (expected non-empty ASCII [A-Za-z0-9_-], not starting with `-`)"
+        ));
+    }
+    Ok(())
+}
+
+fn run_cpp(a: &BindArgs) -> Result<i32, CliError> {
     use slime_interop::cpp_bind::{bind_cpp_header, CppBindOptions};
     let std_ver = a.cpp_std.as_deref().unwrap_or("c++17");
     if !matches!(std_ver, "c++17" | "c++20" | "c++23") {
-        return Err(format!("unsupported --std `{std_ver}` (expected c++17, c++20, or c++23)"));
+        return Err(CliError::runtime(format!(
+            "unsupported --std `{std_ver}` (expected c++17, c++20, or c++23)"
+        )));
     }
     let pkg_name = a.name.clone().unwrap_or_else(|| module_stem(&a.target));
+    validate_cpp_package_name(&pkg_name).map_err(CliError::usage)?;
     let mut opts = CppBindOptions::new(&a.target, &pkg_name);
     opts.std = std_ver.to_owned();
     opts.include_dirs = a.include_dirs.iter().map(std::path::PathBuf::from).collect();
-    let bound = bind_cpp_header(&opts).map_err(|e| e.to_string())?;
+    let bound = bind_cpp_header(&opts).map_err(|e| CliError::runtime(e.to_string()))?;
 
     let out_dir = Path::new(&a.out_dir);
-    fs::create_dir_all(out_dir).map_err(|e| format!("mkdir `{}`: {e}", out_dir.display()))?;
+    fs::create_dir_all(out_dir)
+        .map_err(|e| CliError::runtime(format!("mkdir `{}`: {e}", out_dir.display())))?;
     let toml = format!(
         "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"0.4\"\n",
         bound.package_name.replace('\\', "\\\\").replace('"', "\\\"")
     );
     fs::write(out_dir.join("slime.toml"), toml)
-        .map_err(|e| format!("write slime.toml: {e}"))?;
+        .map_err(|e| CliError::runtime(format!("write slime.toml: {e}")))?;
     fs::write(out_dir.join("lib.slime"), &bound.slime_source)
-        .map_err(|e| format!("write lib.slime: {e}"))?;
+        .map_err(|e| CliError::runtime(format!("write lib.slime: {e}")))?;
     let shim_name = format!("{}_shim.cpp", bound.package_name);
     fs::write(out_dir.join(&shim_name), &bound.c_shim_cpp)
-        .map_err(|e| format!("write {shim_name}: {e}"))?;
+        .map_err(|e| CliError::runtime(format!("write {shim_name}: {e}")))?;
     fs::write(out_dir.join("build.sh"), &bound.build_script_sh)
-        .map_err(|e| format!("write build.sh: {e}"))?;
+        .map_err(|e| CliError::runtime(format!("write build.sh: {e}")))?;
 
     let template_insts = bound.classes.iter().filter(|c| c.is_template_inst).count();
     let ctors: usize = bound.classes.iter().map(|c| c.ctors.len()).sum();

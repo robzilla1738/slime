@@ -71,6 +71,19 @@ int free_sv_len(std::string_view s) noexcept { return static_cast<int>(s.size())
         assert!(out.stdout.is_empty());
     }
 
+    // Invalid --name (path traversal / shell metacharacters) must exit 2 without writing outside out/.
+    for bad_name in ["../escaped_shim", "foo/bar", "a;touch pwn", "-bad", ""] {
+        let out_dir = dir.join("b_bad_name");
+        let bad_n = Command::new(slime_bin())
+            .args(["bind", hdr_s, "--cpp", "--name", bad_name, "--out"])
+            .arg(&out_dir)
+            .output()
+            .expect("run bad --name");
+        assert_eq!(bad_n.status.code(), Some(2), "expected exit 2 for --name `{bad_name}`: stderr={}", String::from_utf8_lossy(&bad_n.stderr));
+        assert!(bad_n.stdout.is_empty());
+    }
+    assert!(!dir.join("escaped_shim_shim.cpp").exists());
+
     // Invalid --std fails cleanly at runtime.
     let bad_std = Command::new(slime_bin())
         .args(["bind", hdr_s, "--cpp", "--std", "c++99", "--out"])

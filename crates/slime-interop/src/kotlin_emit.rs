@@ -799,7 +799,8 @@ pub fn emit_kotlin_package(
     if needs_cb_ctx || needs_str_ret {
         jni_c.push_str(
             "static jstring slime_jni_utf8_from_bytes(JNIEnv *env, const uint8_t *ptr, size_t len) {\n\
-             \x20   if (!ptr || len == 0u || len > (size_t)0x7fffffffu) return NULL;\n\
+             \x20   if (!ptr || len == 0u) return NULL;\n\
+             \x20   if (len > (size_t)0x7fffffffu) { slime_jni_throw_iae(env, \"UTF-8 string exceeds JNI limit\"); return NULL; }\n\
              \x20   jbyteArray bytes = (*env)->NewByteArray(env, (jsize)len);\n\
              \x20   if (!bytes) return NULL;\n\
              \x20   (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)len, (const jbyte *)ptr);\n\
@@ -1202,6 +1203,7 @@ pub fn emit_kotlin_package(
                     call_args.push(format!("(SlimeStr){{ (const char *)_s_{}, _slen_{} }}", p.name, p.name));
                     str_cleanups.push(p.name.clone());
                 }
+                AbiType::Handle(hid) => call_args.push(format!("({}){{ (uint32_t){} }}", module.handles[hid.0].name, p.name)),
                 _ => call_args.push(p.name.clone()),
             }
         }
@@ -1229,6 +1231,17 @@ pub fn emit_kotlin_package(
                     jni_c.push_str("    slime_jni_tmp_free(&_tmp);\n");
                 }
                 jni_c.push_str("    return _ret_obj;\n");
+            }
+            AbiType::Handle(_) => {
+                let _ = writeln!(jni_c, "    {jret} _ret = ({jret})(uint64_t)({call}).id;");
+                for name in &str_cleanups {
+                    let _ = writeln!(jni_c, "    if (_sarr_{name} && _s_{name}) (*env)->ReleaseByteArrayElements(env, _sarr_{name}, _s_{name}, JNI_ABORT);");
+                    let _ = writeln!(jni_c, "    if (_sarr_{name}) (*env)->DeleteLocalRef(env, _sarr_{name});");
+                }
+                if needs_tmp {
+                    jni_c.push_str("    slime_jni_tmp_free(&_tmp);\n");
+                }
+                jni_c.push_str("    return _ret;\n");
             }
             _ => {
                 let _ = writeln!(jni_c, "    {jret} _ret = ({jret})({call});");
@@ -1584,7 +1597,8 @@ fn emit_jni_array_from_c(
                     let _ = writeln!(out, "{ind}    _abuf[_ai] = ({je_ty}){cbase}[_ai];");
                 }
             }
-            let _ = writeln!(out, "{ind}  }} (*env)->Set{reg}ArrayRegion(env, {jvar}, 0, (jsize){len}u, _abuf); free(_abuf); }}");
+            let _ = writeln!(out, "{ind}  }} (*env)->Set{reg}ArrayRegion(env, {jvar}, 0, (jsize){len}u, _abuf); free(_abuf);");
+            let _ = writeln!(out, "{ind}  if ((*env)->ExceptionCheck(env)) {{ (*env)->DeleteLocalRef(env, {jvar}); {on_err} }} }}");
         }
         return;
     }

@@ -244,6 +244,7 @@ fn p07_kotlin_rich_struct_fields_codegen_and_live_jni() {
     assert!(kt.jni_c_src.contains("SlimeJniTmpList"));
     assert!(kt.jni_c_src.contains("slime_jni_slice_to_c"));
     assert!(kt.jni_c_src.contains("slime_jni_slice_from_c"));
+    assert!(kt.jni_c_src.contains("p07kt_ctx_destroy((Ctx){ (uint32_t)h })"), "top-level Handle must box C struct");
 
     let Some((jinc, jplat)) = find_java_include_dirs() else {
         eprintln!("P07_KT_RICH=SKIP (no JNI headers)");
@@ -432,6 +433,9 @@ fn p07_go_array_str_slice_returns_and_composites() {
     assert!(go.go_src.contains("Nums [3]int32"));
     assert!(go.go_src.contains("Tags [2]string"));
     assert!(go.go_src.contains("Mat [2][2]int32"));
+    assert!(go.go_src.contains("toC_SlimeArray_4_I32(a)"), "plain array helper must not take _tmps/_wbs");
+    assert!(go.go_src.contains("toC_SlimeOption_Array_2_I32(o)"), "plain option(array) helper must not take _tmps/_wbs");
+    assert!(go.go_src.contains("toC_GoRec(rec, _tmps, _wbs)"), "Str/Slice struct helper must take _tmps/_wbs");
 
     if !has_tool("go") {
         eprintln!("P07_GO_RICH=SKIP (missing go)");
@@ -482,15 +486,15 @@ GoRec p07go_echo_rec(GoRec rec) {
 }
 
 SlimeStr p07go_echo_str(SlimeStr s) { return copy_str(s, g_label, sizeof(g_label)); }
-SlimeSliceI32 p07go_echo_slice(SlimeSliceI32 xs) { return xs; }
+SlimeSlice_I32 p07go_echo_slice(SlimeSlice_I32 xs) { return xs; }
 
-SlimeArr4I32 p07go_sum_arr4(SlimeArr4I32 a) {
-    SlimeArr4I32 out;
+SlimeArray_4_I32 p07go_sum_arr4(SlimeArray_4_I32 a) {
+    SlimeArray_4_I32 out;
     for (int i = 0; i < 4; i++) out.data[i] = a.data[i] * 3;
     return out;
 }
 
-SlimeOptArr2I32 p07go_opt_arr(SlimeOptArr2I32 o) {
+SlimeOption_Array_2_I32 p07go_opt_arr(SlimeOption_Array_2_I32 o) {
     if (o.is_some) {
         o.value.data[0] += 7;
         o.value.data[1] += 9;
@@ -537,11 +541,11 @@ func TestRichTypes(t *testing.T) {
 	if out.Nums != ([3]int32{6, 7, 8}) || out.Tags != ([2]string{"", "z"}) || out.Mat != ([2][2]int32{{2, 3}, {4, 5}}) {
 		t.Fatalf("EchoRec arrays mismatch: %+v", out)
 	}
-	some := OptArr(SlimeOptArr2I32{IsSome: true, Value: [2]int32{1, 2}})
+	some := OptArr(SlimeOption_Array_2_I32{IsSome: true, Value: [2]int32{1, 2}})
 	if !some.IsSome || some.Value != ([2]int32{8, 11}) {
 		t.Fatalf("OptArr Some mismatch: %+v", some)
 	}
-	none := OptArr(SlimeOptArr2I32{IsSome: false})
+	none := OptArr(SlimeOption_Array_2_I32{IsSome: false})
 	if none.IsSome {
 		t.Fatalf("OptArr None mismatch: %+v", none)
 	}
