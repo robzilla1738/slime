@@ -211,3 +211,98 @@ pub fn plan_loop_budget(
         }
     }
 }
+
+/// Allocates a strict shared [`MemoryBudget::Bytes`] limit across multiple loops
+/// given `(frame_bytes, state_bytes, entry_snap_bytes)` per loop.
+///
+/// Guarantees the sum of all per-loop checkpoint buffers, replay windows,
+/// scalar `iter_frame`/`exit_frame` locals, and top-level `entry_snap` locals
+/// stays `<= limit`, failing closed with `E_AD_BUDGET_EXCEEDED` otherwise.
+pub fn plan_multi_loop_budget(
+    budget: MemoryBudget,
+    loops: &[(usize, usize, usize)],
+    func_name: &str,
+    span: Span,
+) -> Result<Vec<CheckpointPlan>, AutodiffError> {
+    let min_err = |msg: String| AutodiffError::new("E_AD_BUDGET_EXCEEDED", msg, func_name, span);
+    let MemoryBudget::Bytes(limit) = budget else {
+        return Ok(loops
+            .iter()
+            .map(|&(fb, sb, _)| CheckpointPlan {
+                budget,
+                frame_bytes: fb,
+                checkpoint_state_bytes: sb,
+                strategy: LoopStrategy::FullTape,
+                peak_bytes: fb,
+                checkpoint_slots: 0,
+                window_iters: 0,
+            })
+            .collect());
+    };
+    if loops.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut total_frame = 0usize;
+    let mut total_state = 0usize;
+    let mut total_min = 0usize;
+    let mut mins = Vec::with_capacity(loops.len());
+    for &(fb, sb, es) in loops {
+        let eff_frame = fb.max(4);
+        let eff_state = sb.max(4);
+        let scalar_frames = eff_frame
+            .checked_mul(2)
+            .ok_or_else(|| min_err(format!("scalar frame bytes overflow usize for frame={eff_frame} B")))?;
+        let min_i = eff_state
+            .checked_add(eff_frame)
+            .and_then(|v| v.checked_add(scalar_frames))
+            .and_then(|v| v.checked_add(es))
+            .ok_or_else(|| {
+                min_err(format!(
+                    "minimum multi-loop checkpoint + window + scalar frames overflows usize (state={eff_state} B, frame={eff_frame} B, entry_snap={es} B)"
+                ))
+            })?;
+        total_frame = total_frame.saturating_add(eff_frame);
+        total_state = total_state.saturating_add(eff_state);
+        total_min = total_min
+            .checked_add(min_i)
+            .ok_or_else(|| min_err("combined multi-loop minimum budget overflows usize".to_owned()))?;
+        mins.push((eff_frame, eff_state, es, min_i));
+    }
+
+    if limit < total_min {
+        return Err(min_err(format!(
+            "multi-loop budget {limit} B is smaller than minimum checkpointed requirement ({total_min} B across {} loops; per-iter frames={total_frame} B, state={total_state} B incl. scalar iter_frame/exit_frame)",
+            loops.len()
+        )));
+    }
+
+    let extra = limit - total_min;
+    let mut allocs = Vec::with_capacity(loops.len());
+    let mut distributed = 0usize;
+    let mut heaviest_idx = 0usize;
+    for (i, &(_, _, _, min_i)) in mins.iter().enumerate() {
+        if min_i > mins[heaviest_idx].3 {
+            heaviest_idx = i;
+        }
+        let share = ((extra as u128) * (min_i as u128) / (total_min as u128)) as usize;
+        distributed += share;
+        allocs.push(min_i + share);
+    }
+    allocs[heaviest_idx] += extra - distributed;
+
+    let mut plans = Vec::with_capacity(loops.len());
+    for (&(eff_frame, eff_state, es, _), alloc_i) in mins.iter().zip(allocs) {
+        let mut p = plan_loop_budget(
+            MemoryBudget::Bytes(alloc_i - es),
+            eff_frame,
+            eff_state,
+            true,
+            func_name,
+            span,
+        )?;
+        p.peak_bytes = p.peak_bytes.saturating_add(es);
+        plans.push(p);
+    }
+    Ok(plans)
+}

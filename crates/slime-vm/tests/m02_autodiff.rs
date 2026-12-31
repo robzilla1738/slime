@@ -2150,7 +2150,7 @@ fn closure_regressions_terminator_shadow_and_budget_frames() {
     assert_eq!(ok.window_iters, 1);
     assert_eq!(ok.peak_bytes, 10 + 16 * 3);
 
-    // 4. Multi-loop CFG under `MemoryBudget::Bytes` reports honest per-loop ABI frame/state bytes.
+    // 4. Multi-loop CFG under `MemoryBudget::Bytes` succeeds when feasible and fails honestly when tiny.
     {
         let mut m = Module::new("multi_loop_budget");
         let (fid, entry) = new_fn(&mut m, "two_loops", &[("x", Type::F64)], Type::F64);
@@ -2177,16 +2177,119 @@ fn closure_regressions_terminator_shadow_and_budget_frames() {
         m.functions[fid.index()].blocks[b2.index()].set_term(Terminator::Goto(h2));
         set_ret(&mut m, fid, exit, Operand::copy_local(acc));
 
+        let unlim = build_reverse_grad(&mut m, fid, &AutodiffOptions { generated_name: Some("tl_unlim".into()), ..Default::default() }).expect("unlim");
+        let bounded = build_reverse_grad(
+            &mut m,
+            fid,
+            &AutodiffOptions {
+                memory_budget: MemoryBudget::Bytes(1024),
+                generated_name: Some("tl_bounded".into()),
+                ..Default::default()
+            },
+        )
+        .expect("multi-loop checkpointed");
+        verify_all(&mut m).expect("verify multi-loop");
+        assert_eq!(bounded.stats.checkpointed_loops, 2);
+        assert!(bounded.stats.tape_is_stack_only);
+        assert!(bounded.stats.estimated_tape_bytes <= 1024);
+        let (uy, ud) = as_pair(run_vm(&m, &unlim.func_name, vec![Value::F64(1.15)]).0);
+        let (by, bd) = as_pair(run_vm(&m, &bounded.func_name, vec![Value::F64(1.15)]).0);
+        assert_eq!(as_f64(&by).to_bits(), as_f64(&uy).to_bits());
+        assert_close("two_loops_bounded", as_f64(&bd), as_f64(&ud), 1e-12, 1e-12);
+
         let err = build_reverse_grad(
             &mut m,
             fid,
-            &AutodiffOptions { memory_budget: MemoryBudget::Bytes(1024), ..Default::default() },
+            &AutodiffOptions { memory_budget: MemoryBudget::Bytes(64), ..Default::default() },
         )
-        .expect_err("multi-loop budget exceeded");
+        .expect_err("tiny multi-loop budget exceeded");
         assert_eq!(err.code, "E_AD_BUDGET_EXCEEDED");
         assert!(err.message.contains("2 loops"), "unexpected message: {}", err.message);
         assert!(err.message.contains("iter_frame/exit_frame"), "unexpected message: {}", err.message);
         assert!(!err.message.contains("state=0 B"), "state bytes must be nonzero: {}", err.message);
+    }
+
+    // 4b. Nested 2-loop, branched loop, immutable ColumnsView loop, and block-local borrow loop
+    //     all succeed strictly within `MemoryBudget::Bytes` and match `Unlimited`.
+    {
+        // Nested 2-loop: `acc = x; for i in 0..4 { for j in 0..3 { acc = acc * x + 0.1 * (i+1); } }`
+        let mut m = Module::new("nested_loop_budget");
+        let (fid, entry) = new_fn(&mut m, "nested", &[("x", Type::F64)], Type::F64);
+        let acc = local(&mut m, fid, "acc", Type::F64);
+        let i = local(&mut m, fid, "i", Type::I32);
+        let j = local(&mut m, fid, "j", Type::I32);
+        let ci = local(&mut m, fid, "ci", Type::Bool);
+        let cj = local(&mut m, fid, "cj", Type::Bool);
+        let p = local(&mut m, fid, "p", Type::F64);
+        let oh = m.functions[fid.index()].add_block();
+        let ob = m.functions[fid.index()].add_block();
+        let ih = m.functions[fid.index()].add_block();
+        let ib = m.functions[fid.index()].add_block();
+        let ol = m.functions[fid.index()].add_block();
+        let exit = m.functions[fid.index()].add_block();
+        push_assign(&mut m, fid, entry, acc, Rvalue::Use(Operand::copy_local(LocalId(0))));
+        push_assign(&mut m, fid, entry, i, Rvalue::Use(Operand::Const(ConstValue::I32(0))));
+        m.functions[fid.index()].blocks[entry.index()].set_term(Terminator::Goto(oh));
+        push_assign(&mut m, fid, oh, ci, Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::I32(4)) });
+        m.functions[fid.index()].blocks[oh.index()].set_term(Terminator::Branch { cond: Operand::copy_local(ci), then_block: ob, else_block: exit, span: sp() });
+        push_assign(&mut m, fid, ob, j, Rvalue::Use(Operand::Const(ConstValue::I32(0))));
+        m.functions[fid.index()].blocks[ob.index()].set_term(Terminator::Goto(ih));
+        push_assign(&mut m, fid, ih, cj, Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(j), rhs: Operand::Const(ConstValue::I32(3)) });
+        m.functions[fid.index()].blocks[ih.index()].set_term(Terminator::Branch { cond: Operand::copy_local(cj), then_block: ib, else_block: ol, span: sp() });
+        push_assign(&mut m, fid, ib, p, Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::copy_local(acc), rhs: Operand::copy_local(LocalId(0)) });
+        push_assign(&mut m, fid, ib, acc, Rvalue::BinaryOp { op: BinOp::FAdd, lhs: Operand::copy_local(p), rhs: Operand::Const(ConstValue::F64(0.25)) });
+        push_assign(&mut m, fid, ib, j, Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(j), rhs: Operand::Const(ConstValue::I32(1)) });
+        m.functions[fid.index()].blocks[ib.index()].set_term(Terminator::Goto(ih));
+        push_assign(&mut m, fid, ol, i, Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::I32(1)) });
+        m.functions[fid.index()].blocks[ol.index()].set_term(Terminator::Goto(oh));
+        set_ret(&mut m, fid, exit, Operand::copy_local(acc));
+
+        let unlim = build_reverse_grad(&mut m, fid, &AutodiffOptions { generated_name: Some("nest_u".into()), ..Default::default() }).expect("unlim nested");
+        let bounded = build_reverse_grad(&mut m, fid, &AutodiffOptions { memory_budget: MemoryBudget::Bytes(1536), generated_name: Some("nest_b".into()), ..Default::default() }).expect("bounded nested");
+        verify_all(&mut m).expect("verify nested");
+        assert_eq!(bounded.stats.checkpointed_loops, 2);
+        assert!(bounded.stats.tape_is_stack_only);
+        assert!(bounded.stats.estimated_tape_bytes <= 1536);
+        let (uy, ud) = as_pair(run_vm(&m, &unlim.func_name, vec![Value::F64(1.08)]).0);
+        let (by, bd) = as_pair(run_vm(&m, &bounded.func_name, vec![Value::F64(1.08)]).0);
+        assert_eq!(as_f64(&by).to_bits(), as_f64(&uy).to_bits());
+        assert_close("nested_bounded", as_f64(&bd), as_f64(&ud), 1e-12, 1e-12);
+    }
+    {
+        // Loop with non-escaping block-local `&mut` + `&` borrows under `MemoryBudget::Bytes`.
+        let mut m = Module::new("borrow_loop_budget");
+        let (fid, entry) = new_fn(&mut m, "bloop", &[("x", Type::F64)], Type::F64);
+        let acc = local(&mut m, fid, "acc", Type::F64);
+        let i = local(&mut m, fid, "i", Type::I32);
+        let c = local(&mut m, fid, "c", Type::Bool);
+        let rm = local(&mut m, fid, "rm", Type::Ref { mutable: true, inner: Box::new(Type::F64) });
+        let ri = local(&mut m, fid, "ri", Type::Ref { mutable: false, inner: Box::new(Type::F64) });
+        let t = local(&mut m, fid, "t", Type::F64);
+        let hdr = m.functions[fid.index()].add_block();
+        let body = m.functions[fid.index()].add_block();
+        let exit = m.functions[fid.index()].add_block();
+        push_assign(&mut m, fid, entry, acc, Rvalue::Use(Operand::copy_local(LocalId(0))));
+        push_assign(&mut m, fid, entry, i, Rvalue::Use(Operand::Const(ConstValue::I32(0))));
+        m.functions[fid.index()].blocks[entry.index()].set_term(Terminator::Goto(hdr));
+        push_assign(&mut m, fid, hdr, c, Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::I32(5)) });
+        m.functions[fid.index()].blocks[hdr.index()].set_term(Terminator::Branch { cond: Operand::copy_local(c), then_block: body, else_block: exit, span: sp() });
+        push_assign(&mut m, fid, body, rm, Rvalue::Borrow { mutable: true, place: Place::local(acc) });
+        push_assign(&mut m, fid, body, ri, Rvalue::Borrow { mutable: false, place: Place::local(LocalId(0)) });
+        push_assign(&mut m, fid, body, t, Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::Copy(Place::local(rm).deref()), rhs: Operand::Copy(Place::local(ri).deref()) });
+        m.functions[fid.index()].blocks[body.index()].push(Statement::Assign { place: Place::local(rm).deref(), rvalue: Rvalue::Use(Operand::copy_local(t)), span: sp() });
+        push_assign(&mut m, fid, body, i, Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::I32(1)) });
+        m.functions[fid.index()].blocks[body.index()].set_term(Terminator::Goto(hdr));
+        set_ret(&mut m, fid, exit, Operand::copy_local(acc));
+
+        let unlim = build_reverse_grad(&mut m, fid, &AutodiffOptions { generated_name: Some("bl_u".into()), ..Default::default() }).expect("unlim bloop");
+        let bounded = build_reverse_grad(&mut m, fid, &AutodiffOptions { memory_budget: MemoryBudget::Bytes(1024), generated_name: Some("bl_b".into()), ..Default::default() }).expect("bounded bloop");
+        verify_all(&mut m).expect("verify bloop");
+        assert_eq!(bounded.stats.checkpointed_loops, 1);
+        assert!(bounded.stats.estimated_tape_bytes <= 1024);
+        let (uy, ud) = as_pair(run_vm(&m, &unlim.func_name, vec![Value::F64(1.2)]).0);
+        let (by, bd) = as_pair(run_vm(&m, &bounded.func_name, vec![Value::F64(1.2)]).0);
+        assert_eq!(as_f64(&by).to_bits(), as_f64(&uy).to_bits());
+        assert_close("borrow_loop_bounded", as_f64(&bd), as_f64(&ud), 1e-12, 1e-12);
     }
 
     // 5. Overwritten borrow index before terminator use: `arr=[x,0.2]; i=0; r=&mut arr[i]; i=1; y=asin(*r)`.

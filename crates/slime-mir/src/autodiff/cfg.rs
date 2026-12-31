@@ -178,9 +178,9 @@ pub fn analyze_cfg(func: &Function) -> CfgInfo {
 }
 
 /// Checks if a natural loop is a clean single-header, single-latch loop where
-/// `header` is the only entry from outside and we can cleanly snapshot loop-carried locals.
-pub fn is_checkpointable_loop(cfg: &CfgInfo, lp: &NaturalLoop) -> bool {
-    if lp.latches.len() != 1 || lp.depth != 0 {
+/// `header` is the only entry from outside (at any nesting depth).
+pub fn is_structured_loop(cfg: &CfgInfo, lp: &NaturalLoop) -> bool {
+    if lp.latches.len() != 1 {
         return false;
     }
     // Single external entry into `header` (no jumps into the middle of the loop).
@@ -196,6 +196,12 @@ pub fn is_checkpointable_loop(cfg: &CfgInfo, lp: &NaturalLoop) -> bool {
         }
     }
     true
+}
+
+/// Checks if a natural loop is a clean top-level single-header, single-latch loop where
+/// `header` is the only entry from outside and we can cleanly snapshot loop-carried locals.
+pub fn is_checkpointable_loop(cfg: &CfgInfo, lp: &NaturalLoop) -> bool {
+    lp.depth == 0 && is_structured_loop(cfg, lp)
 }
 
 /// Computes the minimal set of upward-exposed loop-carried locals read before being
