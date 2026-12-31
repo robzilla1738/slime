@@ -404,7 +404,7 @@ fn sanitize_state_id(app_id: &str) -> String {
             out.push(ch);
             prev_dash = false;
         } else {
-            if ch != '.' {
+            if ch != '.' || out.is_empty() || prev_dash {
                 collapsed_non_dot = true;
             }
             if !out.is_empty() && !prev_dash {
@@ -412,6 +412,9 @@ fn sanitize_state_id(app_id: &str) -> String {
                 prev_dash = true;
             }
         }
+    }
+    if out.ends_with('-') {
+        collapsed_non_dot = true;
     }
     while out.ends_with('-') {
         out.pop();
@@ -1502,6 +1505,9 @@ mod tests {
         assert_eq!(sanitize_state_id("dev.slime.notes"), "dev-slime-notes");
         assert_ne!(sanitize_state_id("dev.slime.notes"), sanitize_state_id("dev-slime-notes"));
         assert_ne!(sanitize_state_id("dev.slime.notes"), sanitize_state_id("dev.slime-notes"));
+        assert_ne!(sanitize_state_id("dev.slime.notes"), sanitize_state_id(".dev.slime.notes"));
+        assert_ne!(sanitize_state_id("dev.slime.notes"), sanitize_state_id("dev..slime.notes"));
+        assert_ne!(sanitize_state_id("dev.slime.notes"), sanitize_state_id("dev.slime.notes."));
         assert_ne!(sanitize_state_id("dev.slime.notes"), sanitize_state_id("dev.slime.dispatch"));
         let long_a = format!("dev.slime.{}.notes", "a".repeat(40));
         let long_b = format!("dev.slime.{}.dispatch", "a".repeat(40));

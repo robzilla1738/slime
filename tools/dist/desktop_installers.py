@@ -87,11 +87,13 @@ def sanitize_state_id(app_id: str) -> str:
             out.append(ch)
             prev_dash = False
         else:
-            if ch != ".":
+            if ch != "." or not out or prev_dash:
                 collapsed_non_dot = True
             if out and not prev_dash:
                 out.append("-")
                 prev_dash = True
+    if out and out[-1] == "-":
+        collapsed_non_dot = True
     cleaned = "".join(out).rstrip("-")
     if not cleaned:
         raise ValueError(f"cannot sanitize app id: {app_id!r}")
@@ -376,6 +378,19 @@ def check_linux_dep_closure(lib_names: set[str], needed_by_lib: dict[str, list[s
     return issues
 
 
+def _has_exact_env_assignment(text: str, key: str, value: str) -> bool:
+    pat = re.compile(
+        rf"""(?:^|[\s;&])(?:export\s+)?{re.escape(key)}=(?:{re.escape(value)}|"{re.escape(value)}"|'{re.escape(value)}')(?=$|[\s;&])"""
+    )
+    for raw_line in text.splitlines():
+        line = raw_line.lstrip()
+        if not line or line.startswith("#"):
+            continue
+        if pat.search(line):
+            return True
+    return False
+
+
 def verify_deb(deb_path: Path, expected_id: str, expected_slug: str, expected_version: str) -> dict[str, Any]:
     """Validates a Debian `.deb` package structurally, checking ELF closure, permissions, and identity."""
     errors: list[str] = []
@@ -457,13 +472,10 @@ def verify_deb(deb_path: Path, expected_id: str, expected_slug: str, expected_ve
     if not desktop_text:
         errors.append(f"missing desktop entry usr/share/applications/{expected_id}.desktop")
     else:
-        if "SLIME_DESKTOP_PROMPT=1" not in desktop_text:
+        if not _has_exact_env_assignment(desktop_text, "SLIME_DESKTOP_PROMPT", "1"):
             errors.append("desktop entry missing SLIME_DESKTOP_PROMPT=1")
         id_source = f"{desktop_text}\n{launcher_text}"
-        if (
-            f"SLIME_DESKTOP_APP_ID={expected_state_id}" not in id_source
-            and f'SLIME_DESKTOP_APP_ID="{expected_state_id}"' not in id_source
-        ):
+        if not _has_exact_env_assignment(id_source, "SLIME_DESKTOP_APP_ID", expected_state_id):
             errors.append(f"desktop entry/launcher missing SLIME_DESKTOP_APP_ID={expected_state_id}")
     if not copyright_bytes.strip():
         errors.append(f"missing or empty copyright notice usr/share/doc/{expected_slug}/copyright")

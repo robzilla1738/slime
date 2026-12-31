@@ -358,6 +358,57 @@ class X03DesktopInstallersTests(unittest.TestCase):
             ):
                 self.assertTrue(res[key], (key, res))
 
+    def test_sanitize_state_id_and_verify_deb_exact_env(self) -> None:
+        base = di.sanitize_state_id("dev.slime.notes")
+        self.assertEqual(base, "dev-slime-notes")
+        for variant in (".dev.slime.notes", "dev..slime.notes", "dev.slime.notes.", "dev-slime.notes"):
+            s = di.sanitize_state_id(variant)
+            self.assertNotEqual(s, base, (variant, s))
+            self.assertRegex(s, r"^dev-slime-notes-[0-9a-f]{8}$")
+        self.assertEqual(di.sanitize_state_id("dev..slime.notes"), di.sanitize_state_id("dev..slime.notes"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            evil_deb = root / "evil.deb"
+            comment_deb = root / "comment.deb"
+            good_launcher_deb = root / "launcher.deb"
+            slug = "notes"
+            app_id = "dev.slime.notes"
+            ctrl = f"Package: {slug}\nVersion: 0.1.0\nX-Slime-App-Id: {app_id}\nArchitecture: amd64\n".encode("utf-8")
+            base_entries = [
+                (f"./usr/share/doc/{slug}/copyright", b"License\n", 0o644),
+                (f"./usr/share/icons/hicolor/256x256/apps/{slug}.png", b"\x89PNG", 0o644),
+            ]
+            for path, desktop_body, launcher_body, want_ok in [
+                (
+                    evil_deb,
+                    f"[Desktop Entry]\nExec=env SLIME_DESKTOP_PROMPT=1 SLIME_DESKTOP_APP_ID={base}-evil /usr/bin/{slug}\n",
+                    "#!/bin/sh\n",
+                    False,
+                ),
+                (
+                    comment_deb,
+                    f"[Desktop Entry]\nExec=env SLIME_DESKTOP_PROMPT=1 /usr/bin/{slug}\n# SLIME_DESKTOP_APP_ID={base}\n",
+                    f"#!/bin/sh\n# SLIME_DESKTOP_APP_ID={base}\n",
+                    False,
+                ),
+                (
+                    good_launcher_deb,
+                    f"[Desktop Entry]\nExec=env SLIME_DESKTOP_PROMPT=1 /usr/bin/{slug}\n",
+                    f'#!/bin/sh\nexport SLIME_DESKTOP_APP_ID="{base}"\n',
+                    True,
+                ),
+            ]:
+                entries = [
+                    (f"./usr/share/applications/{app_id}.desktop", desktop_body.encode("utf-8"), 0o644),
+                    (f"./usr/bin/{slug}", launcher_body.encode("utf-8"), 0o755),
+                    *base_entries,
+                ]
+                ar = b"!<arch>\n" + _ar_member("debian-binary", b"2.0\n") + _ar_member("control.tar.gz", _tar_gz([("./control", ctrl, 0o644)])) + _ar_member("data.tar.gz", _tar_gz(entries))
+                path.write_bytes(ar)
+                res = di.verify_deb(path, app_id, slug, "0.1.0")
+                self.assertEqual(res["ok"], want_ok, (path.name, res))
+
 
 if __name__ == "__main__":
     unittest.main()
