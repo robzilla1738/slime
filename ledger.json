@@ -667,25 +667,6 @@
     "crates/slime-pkg/src/upgrade.rs"
    ]
   },
-  "P09": {
-   "agent": "vmfix",
-   "branch": "v0.1.0/work/P09-make-the-runtime-optional-on-bare-metal",
-   "since": "2026-12-31T18:53:59Z",
-   "until": "2027-01-01T06:56:22Z",
-   "writes": [
-    "crates/slime-cli/src/commands/build/mod.rs",
-    "crates/slime-llvm/src",
-    "crates/slime-llvm/src/freestanding.rs",
-    "crates/slime-llvm/src/lib.rs",
-    "crates/slime-llvm/src/ops/module.rs",
-    "crates/slime-mir/src/no_alloc.rs",
-    "docs/v0.1.0/evidence/orders/P09",
-    "examples/freestanding",
-    "runtime",
-    "runtime/slime-rt-freestanding",
-    "tools/freestanding"
-   ]
-  },
   "P10": {
    "agent": "review_vm",
    "branch": "v0.1.0/work/P10-let-slime-build-its-own-tools",
@@ -1124,6 +1105,27 @@
     "docs/v0.4-blood-status.md",
     "examples/blood_bridge",
     "tools/blood"
+   ]
+  },
+  "P09": {
+   "agent": "vmfix",
+   "branch": "v0.1.0/work/P09-make-the-runtime-optional-on-bare-metal",
+   "commit": "a4e741465487c3bd20d6dd5a86b4c04adb598f94",
+   "evidence": "docs/v0.1.0/evidence/orders/P09/README.md",
+   "since": "2026-12-31T18:53:59Z",
+   "submitted": "2026-12-31T19:04:15Z",
+   "writes": [
+    "crates/slime-cli/src/commands/build/mod.rs",
+    "crates/slime-llvm/src",
+    "crates/slime-llvm/src/freestanding.rs",
+    "crates/slime-llvm/src/lib.rs",
+    "crates/slime-llvm/src/ops/module.rs",
+    "crates/slime-mir/src/no_alloc.rs",
+    "docs/v0.1.0/evidence/orders/P09",
+    "examples/freestanding",
+    "runtime",
+    "runtime/slime-rt-freestanding",
+    "tools/freestanding"
    ]
   }
  }
