@@ -228,37 +228,57 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_tasks_expr(&mut self) -> Expr {
+        self.parse_scoped_task_expr("__slime_tasks", true)
+    }
+
+    pub(crate) fn parse_race_expr(&mut self) -> Expr {
+        self.parse_scoped_task_expr("__slime_race", false)
+    }
+
+    fn parse_scoped_task_expr(&mut self, sentinel: &str, allow_bounds: bool) -> Expr {
         let kw = self.bump().span;
         let mut limits = Vec::new();
         if self.check(&TokenKind::LParen) {
             limits = self.parse_call_args();
             if limits.is_empty() {
-                self.error_msg("E0101", "expected a named task limit", kw);
+                let msg = if allow_bounds {
+                    "expected a named task limit or deadline"
+                } else {
+                    "expected `deadline:`"
+                };
+                self.error_msg("E0101", msg, kw);
             }
             let mut max = false;
             let mut running = false;
+            let mut deadline = false;
             for arg in &limits {
                 let seen = match arg.label.as_ref().map(|label| label.name.as_str()) {
-                    Some("max") => &mut max,
-                    Some("running") => &mut running,
+                    Some("max") if allow_bounds => &mut max,
+                    Some("running") if allow_bounds => &mut running,
+                    Some("deadline") => &mut deadline,
                     _ => {
-                        self.error_msg("E0101", "expected `max:` or `running:`", arg.span);
+                        let msg = if allow_bounds {
+                            "expected `max:`, `running:`, or `deadline:`"
+                        } else {
+                            "expected `deadline:`"
+                        };
+                        self.error_msg("E0101", msg, arg.span);
                         continue;
                     }
                 };
                 if *seen {
-                    self.error_msg("E0101", "duplicate task limit", arg.span);
+                    self.error_msg("E0101", "duplicate task option", arg.span);
                 }
                 *seen = true;
                 if arg.mode != ArgMode::Normal {
-                    self.error_msg("E0101", "task limits take integer values", arg.span);
+                    self.error_msg("E0101", "task options take integer values", arg.span);
                 }
             }
         }
         let block = self.parse_block();
         let span = kw.merge(block.span);
         let mut call = Self::make_sentinel_call(
-            "__slime_tasks",
+            sentinel,
             kw,
             None,
             Expr { kind: ExprKind::Block(block), span },

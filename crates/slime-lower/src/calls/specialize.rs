@@ -784,6 +784,8 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::LockDrop
         | MirIntrinsic::TaskScopeNew
         | MirIntrinsic::TaskScopeSetLimit
+        | MirIntrinsic::TaskScopeSetDeadline
+        | MirIntrinsic::TaskScopeCancel
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32
         | MirIntrinsic::FAcosF32

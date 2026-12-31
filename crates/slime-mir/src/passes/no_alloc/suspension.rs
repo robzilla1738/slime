@@ -100,6 +100,12 @@ fn classify_intrinsic(func: &Function) -> Option<(ExecutionClass, &'static str)>
         MirIntrinsic::NetWait { .. } => Some((ExecutionClass::MayPark, "NetWait")),
         MirIntrinsic::TaskScopeRun { .. } => Some((ExecutionClass::MayPark, "TaskScopeRun")),
         MirIntrinsic::TaskScopeJoin => Some((ExecutionClass::MayPark, "TaskScopeJoin")),
+        MirIntrinsic::TaskScopeSetDeadline => {
+            Some((ExecutionClass::WorkerBlocking, "TaskScopeSetDeadline"))
+        }
+        MirIntrinsic::TaskScopeCancel => {
+            Some((ExecutionClass::WorkerBlocking, "TaskScopeCancel"))
+        }
         MirIntrinsic::TaskSpawn { .. } => Some((ExecutionClass::MayPark, "TaskSpawn")),
         MirIntrinsic::ParForReduce { .. } => Some((ExecutionClass::MayPark, "ParForReduce")),
         MirIntrinsic::LockAcquire => Some((ExecutionClass::WorkerBlocking, "LockAcquire")),

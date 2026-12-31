@@ -491,19 +491,22 @@ impl Checker<'_> {
             let ty = self.check_expr(&limit.value, None);
             let ty = self.tctx.zonk(&ty, true);
             if !matches!(ty, Ty::Int(_) | Ty::Error) {
+                let kind = if label == "deadline" { "deadline (ns)" } else { "limit" };
                 self.diagnostics.push(
                     Diagnostic::error(format!(
-                        "`tasks({label}: ...)` limit must be an integer, found `{}`",
+                        "`tasks({label}: ...)` {kind} must be an integer, found `{}`",
                         ty.display(self.hir)
                     ))
                     .with_code("E0424")
-                    .with_primary(limit.span, "expected positive integer limit"),
+                    .with_primary(limit.span, format!("expected integer {kind}")),
                 );
-            } else if matches!(
-                &limit.value.kind,
-                HirExprKind::Literal(Literal::Int { text, .. })
-                    if text.bytes().all(|b| b == b'0' || b == b'_')
-            ) || matches!(&limit.value.kind, HirExprKind::Unary { op: UnaryOp::Neg, .. }) {
+            } else if label != "deadline"
+                && (matches!(
+                    &limit.value.kind,
+                    HirExprKind::Literal(Literal::Int { text, .. })
+                        if text.bytes().all(|b| b == b'0' || b == b'_')
+                ) || matches!(&limit.value.kind, HirExprKind::Unary { op: UnaryOp::Neg, .. }))
+            {
                 self.diagnostics.push(
                     Diagnostic::error(format!("`tasks({label}: ...)` limit must be at least 1"))
                         .with_code("E0424")
@@ -515,6 +518,121 @@ impl Checker<'_> {
             HirExprKind::Block(block) => self.check_tasks_scope(block, !limits.is_empty()),
             _ => Ty::Unit,
         }
+    }
+
+    pub(super) fn check_race_call(
+        &mut self,
+        args: &[HirCallArg],
+        expected: Option<&Ty>,
+        call_span: Span,
+    ) -> Ty {
+        let Some((body, opts)) = args.split_first() else {
+            return Ty::Error;
+        };
+        self.reject_tasks_with_gpu_state(body.span);
+        for opt in opts {
+            let ty = self.check_expr(&opt.value, None);
+            let ty = self.tctx.zonk(&ty, true);
+            if !matches!(ty, Ty::Int(_) | Ty::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "`race(deadline: ...)` deadline (ns) must be an integer, found `{}`",
+                        ty.display(self.hir)
+                    ))
+                    .with_code("E0424")
+                    .with_primary(opt.span, "expected integer deadline (ns)"),
+                );
+            }
+        }
+        let HirExprKind::Block(block) = &body.value.kind else {
+            return Ty::Error;
+        };
+        let mut arm_closures: Vec<(&HirExpr, &HirExpr)> = Vec::new();
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                HirStmtKind::Expr { expr, .. } => {
+                    if let Some(c) = unwrap_spawn(expr) {
+                        if let HirExprKind::Closure { body: cb, .. } = &c.kind {
+                            arm_closures.push((c, cb.as_ref()));
+                            continue;
+                        }
+                    }
+                    self.diagnostics.push(
+                        Diagnostic::error("`race { ... }` arms must be `spawn { ... }` blocks")
+                            .with_code("E0424")
+                            .with_primary(stmt.span, "expected `spawn { ... }`"),
+                    );
+                }
+                _ => {
+                    self.diagnostics.push(
+                        Diagnostic::error("`race { ... }` arms must be `spawn { ... }` blocks")
+                            .with_code("E0424")
+                            .with_primary(stmt.span, "expected `spawn { ... }`"),
+                    );
+                }
+            }
+        }
+        if let Some(tail) = &block.tail {
+            if let Some(c) = unwrap_spawn(tail) {
+                if let HirExprKind::Closure { body: cb, .. } = &c.kind {
+                    arm_closures.push((c, cb.as_ref()));
+                }
+            } else {
+                self.diagnostics.push(
+                    Diagnostic::error("`race { ... }` arms must be `spawn { ... }` blocks")
+                        .with_code("E0424")
+                        .with_primary(tail.span, "expected `spawn { ... }`"),
+                );
+            }
+        }
+        if arm_closures.is_empty() {
+            self.diagnostics.push(
+                Diagnostic::error("`race { ... }` requires at least one `spawn { ... }` arm")
+                    .with_code("E0424")
+                    .with_primary(call_span, "add at least one `spawn { ... }` arm"),
+            );
+            return Ty::Error;
+        }
+        let mut result_ty = expected.cloned();
+        let saved_scope = self.in_scope_locals.len();
+        let saved_captures = self.task_captures.len();
+        for (closure, arm_body) in arm_closures {
+            let prev_in_tasks = self.in_tasks_scope;
+            let prev_bounded = self.in_bounded_tasks_scope;
+            let prev_allowed = std::mem::take(&mut self.tasks_allowed_spawns);
+            let deferred = self.capture_task_inputs(closure);
+            self.in_tasks_scope = false;
+            self.in_bounded_tasks_scope = false;
+            let outer_body = self.task_body;
+            self.task_body = Some(arm_body.id);
+            let ty = self.check_expr(arm_body, result_ty.as_ref());
+            let ty = self.tctx.zonk(&ty, true);
+            if let Some(ref want) = result_ty {
+                if !matches!(ty, Ty::Error) && !matches!(want, Ty::Error) && !self.tctx.unify(&ty, want) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "`race` arm type mismatch: expected `{}`, found `{}`",
+                            want.display(self.hir),
+                            ty.display(self.hir)
+                        ))
+                        .with_code("E0308")
+                        .with_primary(arm_body.span, "all `race` arms must return the same type"),
+                    );
+                }
+            } else {
+                result_ty = Some(ty);
+            }
+            self.task_captures.extend(deferred);
+            self.task_body = outer_body;
+            self.in_tasks_scope = prev_in_tasks;
+            self.in_bounded_tasks_scope = prev_bounded;
+            self.tasks_allowed_spawns = prev_allowed;
+        }
+        self.task_captures.truncate(saved_captures);
+        self.in_scope_locals.truncate(saved_scope);
+        result_ty
+            .map(|t| self.tctx.zonk(&t, true))
+            .unwrap_or(Ty::Unit)
     }
 
     pub(super) fn check_tasks_scope(&mut self, block: &HirBlock, bounded: bool) -> Ty {

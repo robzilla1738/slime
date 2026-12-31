@@ -939,6 +939,8 @@ pub struct VmSchedScopeSnapshot {
     pub owner_task: u32,
     pub limit: Option<usize>,
     pub running_limit: Option<usize>,
+    pub deadline_ns: Option<u64>,
+    pub timed_out: bool,
     pub live: usize,
     pub admitted: u64,
     pub cancelled: bool,
@@ -989,6 +991,7 @@ pub struct VmLockSnapshot {
 pub struct VmTaskScopeSnapshot {
     pub limit: Option<usize>,
     pub running_limit: Option<usize>,
+    pub deadline_ns: Option<u64>,
     pub failed: i32,
 }
 
@@ -1287,6 +1290,8 @@ impl<'m> crate::vm::Vm<'m> {
                             owner_task: sc.owner_task,
                             limit: sc.limit,
                             running_limit: sc.running_limit,
+                            deadline_ns: sc.deadline_ns,
+                            timed_out: sc.timed_out,
                             live: sc.live,
                             admitted: sc.admitted,
                             cancelled: sc.cancelled,
@@ -1391,6 +1396,7 @@ impl<'m> crate::vm::Vm<'m> {
                         VmTaskScopeSnapshot {
                             limit: sc.limit,
                             running_limit: sc.running_limit,
+                            deadline_ns: sc.deadline_ns,
                             failed: sc.failed,
                         },
                     )
@@ -1599,6 +1605,7 @@ impl<'m> crate::vm::Vm<'m> {
                     VmTaskScope {
                         limit: sc.limit,
                         running_limit: sc.running_limit,
+                        deadline_ns: sc.deadline_ns,
                         failed: sc.failed,
                     },
                 )
@@ -1664,6 +1671,8 @@ impl<'m> crate::vm::Vm<'m> {
                             owner_task: sc.owner_task,
                             limit: sc.limit,
                             running_limit: sc.running_limit,
+                            deadline_ns: sc.deadline_ns,
+                            timed_out: sc.timed_out,
                             live: sc.live,
                             admitted: sc.admitted,
                             cancelled: sc.cancelled,

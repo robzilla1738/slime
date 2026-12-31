@@ -244,9 +244,14 @@ impl Formatter {
                     if let ExprKind::Path(p) = &callee.kind {
                         if p.segments.len() == 1 {
                             match p.segments[0].ident.name.as_str() {
-                                "__slime_tasks" => {
+                                "__slime_tasks" | "__slime_race" => {
                                     if let ExprKind::Block(b) = &args[0].value.kind {
-                                        self.out.push_str("tasks");
+                                        let kw = if p.segments[0].ident.name == "__slime_race" {
+                                            "race"
+                                        } else {
+                                            "tasks"
+                                        };
+                                        self.out.push_str(kw);
                                         if args.len() > 1 {
                                             self.fmt_call_args(&args[1..]);
                                         }

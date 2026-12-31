@@ -15,11 +15,16 @@ impl<'a> MirLowerCtx<'a> {
         if !limits.is_empty() {
             // Check all arguments in source order before acquiring a scope.
             let mut bounds = Vec::with_capacity(limits.len());
+            let mut deadlines = Vec::new();
             for arg in limits {
                 // Validation precedes the join. Its failure must never read
                 // an uninitialized child status at the outer scope span.
                 let span = Self::mir_span(arg.span);
                 let raw = self.lower_expr(bc, &arg.value);
+                if arg.label.as_deref() == Some("deadline") {
+                    deadlines.push((self.coerce_u64(bc, raw, span), span));
+                    continue;
+                }
                 let zero = match self.operand_ty(&bc.func, &raw) {
                     Type::I64 => ConstValue::I64(0),
                     Type::I32 => ConstValue::I32(0),
@@ -79,6 +84,24 @@ impl<'a> MirLowerCtx<'a> {
                     Type::Unit,
                     span,
                 );
+            }
+            if !deadlines.is_empty() {
+                let dl_fid = self.get_or_add_conc_stub(
+                    "__conc_tscope_deadline".into(),
+                    vec![("scope", Type::U64, false), ("deadline", Type::U64, false)],
+                    Type::Unit,
+                    MirIntrinsic::TaskScopeSetDeadline,
+                    span,
+                );
+                for (dl, dl_span) in deadlines {
+                    let _ = self.call_stub(
+                        bc,
+                        dl_fid,
+                        vec![Operand::copy_local(scope_ml), dl],
+                        Type::Unit,
+                        dl_span,
+                    );
+                }
             }
             let prev_scope = bc.active_task_scope;
             bc.active_task_scope = Some(scope_ml);
@@ -368,6 +391,341 @@ impl<'a> MirLowerCtx<'a> {
             self.drop_env(bc, &e, span);
             bc.jumps(cont_bb);
             bc.cur_block = cont_bb;
+        }
+    }
+
+    /// Lowers contextual `race { spawn { ... } ... }` / `race(deadline: ns) { ... }`
+    /// onto `TaskScopeNew` + optional `TaskScopeSetDeadline` + `AtomicBool` winner flag
+    /// + `Chan<T>` slot (when `T != Unit`) + `TaskScopeCancel` + `TaskScopeJoin`.
+    pub(crate) fn lower_race_expr(
+        &mut self,
+        bc: &mut BodyCtx,
+        block: &HirBlock,
+        opts: &[HirCallArg],
+        call_hir_id: slime_hir::HirId,
+        span: MirSpan,
+    ) -> Operand {
+        let mut arm_bodies: Vec<&HirExpr> = Vec::new();
+        for stmt in &block.stmts {
+            if let HirStmtKind::Expr { expr, .. } = &stmt.kind {
+                if let Some(body) = unwrap_spawn_expr(expr) {
+                    arm_bodies.push(body);
+                }
+            }
+        }
+        if let Some(tail) = &block.tail {
+            if let Some(body) = unwrap_spawn_expr(tail) {
+                arm_bodies.push(body);
+            }
+        }
+        if arm_bodies.is_empty() {
+            return Operand::Const(ConstValue::Unit);
+        }
+        let mut deadlines = Vec::new();
+        for opt in opts {
+            let opt_sp = Self::mir_span(opt.span);
+            let raw = self.lower_expr(bc, &opt.value);
+            if opt.label.as_deref() == Some("deadline") {
+                deadlines.push((self.coerce_u64(bc, raw, opt_sp), opt_sp));
+            }
+        }
+        let elem_chk = self
+            .check
+            .expr_types
+            .get(&call_hir_id)
+            .cloned()
+            .or_else(|| self.check.expr_types.get(&arm_bodies[0].id).cloned())
+            .map(|t| slime_check::ty::subst_ty(&t, &self.type_args))
+            .unwrap_or(Ty::Unit);
+        let elem_ty = self.lower_checked_ty(&elem_chk);
+        let has_val = elem_ty != Type::Unit;
+
+        let new_fid = self.get_or_add_conc_stub(
+            "__conc_tscope_new".into(),
+            Vec::new(),
+            Type::U64,
+            MirIntrinsic::TaskScopeNew,
+            span,
+        );
+        let cancel_fid = self.get_or_add_conc_stub(
+            "__conc_tscope_cancel".into(),
+            vec![("scope", Type::U64, false)],
+            Type::Unit,
+            MirIntrinsic::TaskScopeCancel,
+            span,
+        );
+        let join_fid = self.get_or_add_conc_stub(
+            "__conc_tscope_join".into(),
+            vec![("scope", Type::U64, false)],
+            Type::I32,
+            MirIntrinsic::TaskScopeJoin,
+            span,
+        );
+        let ab_new_fid = self.get_or_add_conc_stub(
+            "__conc_abool_new".into(),
+            vec![("i", Type::Bool, false)],
+            Type::U64,
+            MirIntrinsic::AtomicBoolNew,
+            span,
+        );
+        let ab_load_fid = self.get_or_add_conc_stub(
+            "__conc_abool_load".into(),
+            vec![("h", Type::U64, false)],
+            Type::Bool,
+            MirIntrinsic::AtomicBoolLoad,
+            span,
+        );
+        let ab_swap_fid = self.get_or_add_conc_stub(
+            "__conc_abool_swap".into(),
+            vec![("h", Type::U64, false), ("v", Type::Bool, false)],
+            Type::Bool,
+            MirIntrinsic::AtomicBoolSwap,
+            span,
+        );
+        let ab_drop_fid = self.get_or_add_conc_stub(
+            "__conc_abool_drop".into(),
+            vec![("h", Type::U64, false)],
+            Type::Unit,
+            MirIntrinsic::AtomicBoolDrop,
+            span,
+        );
+
+        let scope_op = self.call_stub(bc, new_fid, Vec::new(), Type::U64, span);
+        let scope_ml = bc.value_local(scope_op, Type::U64, span);
+        if !deadlines.is_empty() {
+            let dl_fid = self.get_or_add_conc_stub(
+                "__conc_tscope_deadline".into(),
+                vec![("scope", Type::U64, false), ("deadline", Type::U64, false)],
+                Type::Unit,
+                MirIntrinsic::TaskScopeSetDeadline,
+                span,
+            );
+            for (dl, dl_sp) in deadlines {
+                let _ = self.call_stub(bc, dl_fid, vec![Operand::copy_local(scope_ml), dl], Type::Unit, dl_sp);
+            }
+        }
+        let won_op = self.call_stub(bc, ab_new_fid, vec![Operand::Const(ConstValue::Bool(false))], Type::U64, span);
+        let won_ml = bc.value_local(won_op, Type::U64, span);
+
+        let (out_ml, chan_send_fid, chan_recv_fid, chan_drop_fid) = if has_val {
+            let suf = Self::chan_stub_suffix(&elem_ty);
+            let ch_new = self.get_or_add_conc_stub(
+                format!("__conc_chan_new_{suf}"),
+                vec![("cap", Type::U64, false)],
+                Type::U64,
+                MirIntrinsic::ChanNew { elem_ty: elem_ty.clone() },
+                span,
+            );
+            let ch_send = self.get_or_add_conc_stub(
+                format!("__conc_chan_send_{suf}"),
+                vec![("h", Type::U64, false), ("v", elem_ty.clone(), false)],
+                Type::Bool,
+                MirIntrinsic::ChanSend { elem_ty: elem_ty.clone() },
+                span,
+            );
+            let ref_ty = Type::Ref { mutable: true, inner: Box::new(elem_ty.clone()) };
+            let ch_recv = self.get_or_add_conc_stub(
+                format!("__conc_chan_recv_{suf}"),
+                vec![("h", Type::U64, false), ("o", ref_ty, true)],
+                Type::Bool,
+                MirIntrinsic::ChanRecv { elem_ty: elem_ty.clone() },
+                span,
+            );
+            let ch_drop = self.get_or_add_conc_stub(
+                "__conc_chan_drop".into(),
+                vec![("h", Type::U64, false)],
+                Type::Unit,
+                MirIntrinsic::ChanDrop,
+                span,
+            );
+            let op = self.call_stub(bc, ch_new, vec![Operand::Const(ConstValue::U64(1))], Type::U64, span);
+            (Some(bc.value_local(op, Type::U64, span)), Some(ch_send), Some(ch_recv), Some(ch_drop))
+        } else {
+            (None, None, None, None)
+        };
+
+        let meta_ty = Type::Tuple(vec![Type::U64, Type::U64, Type::U64]);
+        let out_op = out_ml.map_or(Operand::Const(ConstValue::U64(0)), Operand::copy_local);
+        let meta_op = bc.value(
+            meta_ty.clone(),
+            Rvalue::Aggregate {
+                kind: AggregateKind::Tuple,
+                operands: vec![Operand::copy_local(scope_ml), Operand::copy_local(won_ml), out_op],
+            },
+            span,
+        );
+        let meta_local = bc.value_local(meta_op, meta_ty.clone(), span);
+        let elem_needs_drop = has_val && !elem_chk.is_copy(self.hir);
+
+        for arm_body in arm_bodies {
+            let mut free_all: Vec<HirLocal> = Vec::new();
+            collect_free_locals_expr(arm_body, &[], &mut free_all);
+            let captured = dedup_outer_locals(bc, free_all);
+            let mut extras = vec![EnvCap {
+                hl: None,
+                ty: meta_ty.clone(),
+                op: Operand::copy_local(meta_local),
+            }];
+            if let Some(delta) = bc.fixed_clock {
+                extras.push(EnvCap { hl: None, ty: Type::F32, op: Operand::copy_local(delta) });
+            }
+            let Some(mut env) = self.pack_locals_env(bc, &captured, extras, true, span) else {
+                continue;
+            };
+            env.clock_field = bc.fixed_clock.map(|_| env.fields.len() - 1);
+            let ctx_op = env.ctx_u64.clone();
+
+            let tname = format!("__race_arm_{}", self.synth_counter);
+            self.synth_counter += 1;
+            let mut tf = Function::new(tname, Type::I32, span);
+            tf.needs = bc.func.needs.clone();
+            let ctx_ml = tf.add_param("ctx", Type::U64, false, span);
+            let entry = tf.add_block();
+            tf.entry_block = entry;
+            let mut tbc = BodyCtx::empty(tf, entry);
+            tbc.task_worker = true;
+            let unpacked_meta = self.unpack_env(&mut tbc, &env, ctx_ml, span).expect("race meta");
+            self.release_task_capture(&mut tbc, &env, ctx_ml, span);
+
+            let w_scope = tbc.value_local(self.read_place_op(&tbc.func, Place::local(unpacked_meta).field(0)), Type::U64, span);
+            let w_won = tbc.value_local(self.read_place_op(&tbc.func, Place::local(unpacked_meta).field(1)), Type::U64, span);
+            let w_out = tbc.value_local(self.read_place_op(&tbc.func, Place::local(unpacked_meta).field(2)), Type::U64, span);
+
+            let already_before = self.call_stub(&mut tbc, ab_load_fid, vec![Operand::copy_local(w_won)], Type::Bool, span);
+            let skip_bb = tbc.func.add_block();
+            let run_bb = tbc.func.add_block();
+            tbc.fork(already_before, skip_bb, run_bb, span);
+            tbc.cur_block = skip_bb;
+            tbc.func.block_mut(tbc.cur_block).set_term(Terminator::Return {
+                value: Operand::Const(ConstValue::I32(0)),
+                span,
+            });
+            tbc.cur_block = run_bb;
+
+            let val_ml = if has_val {
+                let v = self.lower_expr_coerced(&mut tbc, arm_body, &elem_ty, span);
+                Some(tbc.value_local(v, elem_ty.clone(), span))
+            } else {
+                let _ = self.lower_expr(&mut tbc, arm_body);
+                None
+            };
+            if !tbc.terminated {
+                let lost = self.call_stub(
+                    &mut tbc,
+                    ab_swap_fid,
+                    vec![Operand::copy_local(w_won), Operand::Const(ConstValue::Bool(true))],
+                    Type::Bool,
+                    span,
+                );
+                let lose_bb = tbc.func.add_block();
+                let win_bb = tbc.func.add_block();
+                tbc.fork(lost, lose_bb, win_bb, span);
+                tbc.cur_block = lose_bb;
+                if elem_needs_drop {
+                    if let Some(vm) = val_ml {
+                        tbc.emit(Statement::Drop { place: Place::local(vm), span });
+                    }
+                }
+                tbc.func.block_mut(tbc.cur_block).set_term(Terminator::Return {
+                    value: Operand::Const(ConstValue::I32(0)),
+                    span,
+                });
+                tbc.cur_block = win_bb;
+                if let (Some(send_fid), Some(vm)) = (chan_send_fid, val_ml) {
+                    let _ = self.call_stub(
+                        &mut tbc,
+                        send_fid,
+                        vec![Operand::copy_local(w_out), Operand::Move(Place::local(vm))],
+                        Type::Bool,
+                        span,
+                    );
+                }
+                let _ = self.call_stub(&mut tbc, cancel_fid, vec![Operand::copy_local(w_scope)], Type::Unit, span);
+                tbc.func.block_mut(tbc.cur_block).set_term(Terminator::Return {
+                    value: Operand::Const(ConstValue::I32(0)),
+                    span,
+                });
+            }
+            let task_fid = self.module.add_function(tbc.func);
+            let discard = {
+                let mut df = Function::new(format!("__race_discard_{}", task_fid.0), Type::Unit, span);
+                let dctx = df.add_param("ctx", Type::U64, false, span);
+                let dentry = df.add_block();
+                df.entry_block = dentry;
+                let mut dbc = BodyCtx::empty(df, dentry);
+                self.release_task_capture(&mut dbc, &env, dctx, span);
+                dbc.func.block_mut(dbc.cur_block).set_term(Terminator::Return {
+                    value: Operand::Const(ConstValue::Unit),
+                    span,
+                });
+                self.module.add_function(dbc.func)
+            };
+            let spawn_stub = {
+                let mut sf = Function::new(format!("__conc_tspawn_{}", self.synth_counter), Type::U64, span);
+                self.synth_counter += 1;
+                sf.needs = bc.func.needs.clone();
+                sf.add_param("scope", Type::U64, false, span);
+                sf.add_param("ctx", Type::U64, false, span);
+                sf.intrinsic = Some(MirIntrinsic::TaskSpawn {
+                    task_fn: task_fid,
+                    on_cancel: None,
+                    discard: Some(discard),
+                });
+                self.module.add_function(sf)
+            };
+            let tid = self.call_stub(bc, spawn_stub, vec![Operand::copy_local(scope_ml), ctx_op], Type::U64, span);
+            let skipped = bc.value(
+                Type::Bool,
+                Rvalue::BinaryOp { op: BinOp::Eq, lhs: tid, rhs: Operand::Const(ConstValue::U64(0)) },
+                span,
+            );
+            let drop_bb = bc.func.add_block();
+            let cont_bb = bc.func.add_block();
+            bc.fork(skipped, drop_bb, cont_bb, span);
+            bc.cur_block = drop_bb;
+            self.drop_env(bc, &env, span);
+            bc.jumps(cont_bb);
+            bc.cur_block = cont_bb;
+        }
+
+        let status = self.call_stub(bc, join_fid, vec![Operand::copy_local(scope_ml)], Type::I32, span);
+        let ok = bc.value(
+            Type::Bool,
+            Rvalue::BinaryOp { op: BinOp::Eq, lhs: status.clone(), rhs: Operand::Const(ConstValue::I32(0)) },
+            span,
+        );
+        let joined = bc.func.add_block();
+        let failed = bc.func.add_block();
+        bc.fork(ok, joined, failed, span);
+        bc.cur_block = failed;
+        let _ = self.call_stub(bc, ab_drop_fid, vec![Operand::copy_local(won_ml)], Type::Unit, span);
+        if let (Some(drop_fid), Some(om)) = (chan_drop_fid, out_ml) {
+            let _ = self.call_stub(bc, drop_fid, vec![Operand::copy_local(om)], Type::Unit, span);
+        }
+        self.emit_all_owned_drops(bc, span);
+        let failure = if bc.task_worker {
+            Terminator::Return { value: status, span }
+        } else {
+            Terminator::Trap { code: slime_mir::TrapCode::Panic, span }
+        };
+        bc.func.block_mut(bc.cur_block).set_term(failure);
+
+        bc.cur_block = joined;
+        let _ = self.call_stub(bc, ab_drop_fid, vec![Operand::copy_local(won_ml)], Type::Unit, span);
+        if let (Some(recv_fid), Some(drop_fid), Some(om)) = (chan_recv_fid, chan_drop_fid, out_ml) {
+            let slot = self.alloc_chan_slot(bc, &elem_chk, &elem_ty, span);
+            let ref_ty = Type::Ref { mutable: true, inner: Box::new(elem_ty) };
+            let rp = bc.new_temp(ref_ty, span);
+            bc.emit(Statement::Assign {
+                place: Place::local(rp),
+                rvalue: Rvalue::Borrow { mutable: true, place: Place::local(slot) },
+                span,
+            });
+            let _ = self.call_stub(bc, recv_fid, vec![Operand::copy_local(om), Operand::Move(Place::local(rp))], Type::Bool, span);
+            let _ = self.call_stub(bc, drop_fid, vec![Operand::copy_local(om)], Type::Unit, span);
+            self.read_place_op(&bc.func, Place::local(slot))
+        } else {
+            Operand::Const(ConstValue::Unit)
         }
     }
 }

@@ -324,6 +324,8 @@ fn record_intrinsic(
         MirIntrinsic::TaskScopeRun { .. }
         | MirIntrinsic::TaskScopeNew
         | MirIntrinsic::TaskScopeSetLimit
+        | MirIntrinsic::TaskScopeSetDeadline
+        | MirIntrinsic::TaskScopeCancel
         | MirIntrinsic::TaskSpawn { .. }
         | MirIntrinsic::TaskScopeJoin => {
             add("slime_task_pool_create", format!("fn:{fn_name} -> tasks"));

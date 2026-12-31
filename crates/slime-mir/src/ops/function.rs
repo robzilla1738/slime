@@ -166,6 +166,10 @@ pub enum MirIntrinsic {
     TaskScopeNew,
     /// Set a scope’s live or running bound (`(scope: u64, limit: u64, running: bool) -> ()`).
     TaskScopeSetLimit,
+    /// S07: Attach an absolute monotonic deadline (ns) to a dynamic task scope (`(scope: u64, deadline_ns: u64) -> ()`).
+    TaskScopeSetDeadline,
+    /// S07: Cancel all tasks in a dynamic task scope (`(scope: u64) -> ()`).
+    TaskScopeCancel,
     /// T12b: Spawn a task closure into a dynamic scope (`(scope: u64, ctx: u64) -> u64`).
     TaskSpawn {
         task_fn: FuncId,
@@ -296,6 +300,8 @@ fn visit_intrinsic_func_ids(intr: &MirIntrinsic, visit: &mut impl FnMut(FuncId))
         | MirIntrinsic::LockDrop
         | MirIntrinsic::TaskScopeNew
         | MirIntrinsic::TaskScopeSetLimit
+        | MirIntrinsic::TaskScopeSetDeadline
+        | MirIntrinsic::TaskScopeCancel
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32
         | MirIntrinsic::FAcosF32
@@ -380,6 +386,8 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::LockDrop
         | MirIntrinsic::TaskScopeNew
         | MirIntrinsic::TaskScopeSetLimit
+        | MirIntrinsic::TaskScopeSetDeadline
+        | MirIntrinsic::TaskScopeCancel
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32
         | MirIntrinsic::FAcosF32

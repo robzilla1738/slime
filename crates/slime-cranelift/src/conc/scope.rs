@@ -74,6 +74,49 @@ pub(crate) extern "C" fn rt_task_scope_set_limit(ctx: *mut JitContext, scope_id:
     .unwrap_or(TrapCode::Panic as u32)
 }
 
+pub(crate) extern "C" fn rt_task_scope_set_deadline(ctx: *mut JitContext, scope_id: u64, deadline_ns: u64) -> u32 {
+    with_host_mut(ctx, |host| {
+        let scope = host
+            .sync
+            .scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&scope_id)
+            .cloned();
+        let Some(scope) = scope else {
+            return TrapCode::StaleHandle as u32;
+        };
+        let inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(task_scope) = inner.scope.as_ref() else {
+            return TrapCode::StaleHandle as u32;
+        };
+        if inner.joining {
+            return TrapCode::StaleHandle as u32;
+        }
+        task_scope.set_deadline(deadline_ns);
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(crate) extern "C" fn rt_task_scope_cancel(ctx: *mut JitContext, scope_id: u64) -> u32 {
+    with_host_mut(ctx, |host| {
+        let scope = host
+            .sync
+            .scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&scope_id)
+            .cloned();
+        let Some(scope) = scope else {
+            return TrapCode::StaleHandle as u32;
+        };
+        (scope.cancel)();
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
 fn snapshot_scopes(sync: &JitSyncState, current: &Arc<ScopeRuntime>) -> Vec<Arc<ScopeRuntime>> {
     let mut by_id = HashMap::new();
     {
@@ -401,8 +444,10 @@ fn close_scope_and_finalize(
         let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.scope.take()
     };
+    let mut timed_out = false;
     if let Some(mut task_scope) = task_scope {
         let _ = task_scope.join_all();
+        timed_out = task_scope.timed_out();
     }
     let removed = sync
         .scopes
@@ -425,7 +470,13 @@ fn close_scope_and_finalize(
             }
         });
     }
-    status
+    if status != 0 {
+        status
+    } else if timed_out {
+        3
+    } else {
+        0
+    }
 }
 
 pub(crate) extern "C" fn rt_task_spawn(

@@ -110,7 +110,7 @@ impl<'a> MirLowerCtx<'a> {
                 return Operand::Const(ConstValue::Unit);
             }
             if matches!(sym,
-                BuiltinSym::FnEmbed | BuiltinSym::FnSqlCheck | BuiltinSym::FnTasks | BuiltinSym::FnParFor | BuiltinSym::FnSpawn
+                BuiltinSym::FnEmbed | BuiltinSym::FnSqlCheck | BuiltinSym::FnTasks | BuiltinSym::FnRace | BuiltinSym::FnParFor | BuiltinSym::FnSpawn
             ) {
                 return match sym {
                     BuiltinSym::FnEmbed => self.lower_embed_call(bc, args, span),
@@ -119,6 +119,14 @@ impl<'a> MirLowerCtx<'a> {
                         if let Some(a0) = args.first() {
                             if let HirExprKind::Block(b) = &a0.value.kind {
                                 return self.lower_tasks_scope(bc, b, &args[1..], span);
+                            }
+                        }
+                        Operand::Const(ConstValue::Unit)
+                    }
+                    BuiltinSym::FnRace => {
+                        if let Some(a0) = args.first() {
+                            if let HirExprKind::Block(b) = &a0.value.kind {
+                                return self.lower_race_expr(bc, b, &args[1..], call_hir_id, span);
                             }
                         }
                         Operand::Const(ConstValue::Unit)

@@ -869,7 +869,7 @@ impl<'h> WalkCtx<'_, 'h> {
                                 expr.span,
                             );
                         }
-                        BuiltinSym::FnTasks | BuiltinSym::FnSpawn | BuiltinSym::FnParFor => {
+                        BuiltinSym::FnTasks | BuiltinSym::FnRace | BuiltinSym::FnSpawn | BuiltinSym::FnParFor => {
                             row.note_suspend(
                                 ExecutionClass::MayPark,
                                 "tasks",

@@ -131,6 +131,8 @@ pub(crate) struct VmSchedScope {
     pub(crate) owner_task: u32,
     pub(crate) limit: Option<usize>,
     pub(crate) running_limit: Option<usize>,
+    pub(crate) deadline_ns: Option<u64>,
+    pub(crate) timed_out: bool,
     pub(crate) live: usize,
     pub(crate) admitted: u64,
     pub(crate) cancelled: bool,
@@ -149,6 +151,8 @@ impl VmSchedScope {
             owner_task,
             limit,
             running_limit: None,
+            deadline_ns: None,
+            timed_out: false,
             live: 0,
             admitted: 0,
             cancelled: false,
@@ -414,6 +418,7 @@ impl<'m> Vm<'m> {
         let owner = self.task_id;
         let limit = self.task_scopes.get(&sid).and_then(|s| s.limit);
         let rlim = self.task_scopes.get(&sid).and_then(|s| s.running_limit);
+        let dl = self.task_scopes.get(&sid).and_then(|s| s.deadline_ns);
         if let Some(sched) = self.scheduler.as_mut() {
             let entry = sched
                 .scopes
@@ -421,6 +426,7 @@ impl<'m> Vm<'m> {
                 .or_insert_with(|| VmSchedScope::new(owner, limit));
             entry.limit = limit;
             entry.running_limit = rlim;
+            entry.deadline_ns = dl;
         }
     }
 
@@ -717,7 +723,7 @@ impl<'m> Vm<'m> {
         self.task_id = target;
     }
 
-    fn cancel_scope_recursive(&mut self, scope_id: u64) {
+    pub(crate) fn cancel_scope_recursive(&mut self, scope_id: u64) {
         let mut stack = vec![scope_id];
         let mut wake_chan_recv = Vec::new();
         let mut wake_chan_send = Vec::new();
@@ -1096,7 +1102,11 @@ impl<'m> Vm<'m> {
                 return Ok(());
             }
             let joiners: Vec<u32> = std::mem::take(&mut scope.join_waiters);
-            let trap_rc = scope.traps.first_key_value().map(|(_, &rc)| rc).unwrap_or(0);
+            let trap_rc = scope
+                .traps
+                .first_key_value()
+                .map(|(_, &rc)| rc)
+                .unwrap_or(if scope.timed_out { 3 } else { 0 });
             let cleanups = if (trap_rc != 0 || scope.cancelled) && !scope.cleanups_run {
                 scope.cleanups_run = true;
                 scope.cleanups.drain(..).rev().collect()
@@ -1551,16 +1561,26 @@ impl<'m> Vm<'m> {
             }
             ParkRequest::TaskScopeJoin { scope: sid, dst, next, span } => {
                 self.ensure_sched_scope(sid);
-                let immediate = {
+                let (now, _) = self.current_now_ns(caps);
+                let (expired_now, dl_ns, immediate) = {
                     let sched = self.scheduler.as_mut().expect("sched");
                     let sc = sched.scopes.get_mut(&sid).expect("scope");
-                    if sc.live == 0 && sc.pending_admission.is_empty() {
-                        Some(sc.traps.first_key_value().map(|(_, &rc)| rc).unwrap_or(0))
+                    let dl = sc.deadline_ns;
+                    let expired = dl.is_some_and(|d| now >= d);
+                    if expired && (sc.live > 0 || !sc.pending_admission.is_empty()) {
+                        sc.timed_out = true;
+                    }
+                    let imm = if sc.live == 0 && sc.pending_admission.is_empty() {
+                        Some(sc.traps.first_key_value().map(|(_, &rc)| rc).unwrap_or(if sc.timed_out { 3 } else { 0 }))
                     } else {
                         sc.join_waiters.push(tid);
                         None
-                    }
+                    };
+                    (expired, dl.unwrap_or(u64::MAX), imm)
                 };
+                if expired_now && immediate.is_none() {
+                    self.cancel_scope_recursive(sid);
+                }
                 if let Some(rc) = immediate {
                     self.free_count += 1;
                     self.task_scopes.remove(&sid);
@@ -1574,7 +1594,7 @@ impl<'m> Vm<'m> {
                     self.suspend_current(WaitState::from_dst(
                         ParkedWaitKind::Join,
                         sid,
-                        u64::MAX,
+                        if expired_now { u64::MAX } else { dl_ns },
                         dst,
                         next,
                         span,
@@ -2526,6 +2546,26 @@ impl<'m> Vm<'m> {
                 ParkedWaitKind::Timer => {
                     if let Some(sched) = self.scheduler.as_mut() {
                         sched.commit_outcome(tid, WaitOutcome::TimerFired);
+                    }
+                }
+                ParkedWaitKind::Join => {
+                    let (should_cancel, ready_rc) = if let Some(sc) =
+                        self.scheduler.as_mut().and_then(|s| s.scopes.get_mut(&target))
+                    {
+                        sc.timed_out = true;
+                        let rc = (sc.live == 0 && sc.pending_admission.is_empty()).then(|| {
+                            sc.traps.first_key_value().map(|(_, &rc)| rc).unwrap_or(3)
+                        });
+                        (rc.is_none(), rc)
+                    } else {
+                        (false, Some(0))
+                    };
+                    if let Some(rc) = ready_rc {
+                        if let Some(sched) = self.scheduler.as_mut() {
+                            sched.commit_outcome(tid, WaitOutcome::ScopeJoined(rc));
+                        }
+                    } else if should_cancel {
+                        self.cancel_scope_recursive(target);
                     }
                 }
                 _ => {}

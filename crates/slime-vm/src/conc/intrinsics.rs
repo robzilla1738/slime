@@ -520,6 +520,30 @@ impl<'m> Vm<'m> {
                 Ok(Ok(Value::Unit))
             }
 
+            MirIntrinsic::TaskScopeSetDeadline => {
+                let sid = arg_u64(&args, 0, "TaskScopeSetDeadline")?;
+                let dl = arg_u64(&args, 1, "TaskScopeSetDeadline")?;
+                let Some(entry) = self.task_scopes.get_mut(&sid) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, sid, 0, "TaskScope closed", span));
+                };
+                entry.deadline_ns = Some(entry.deadline_ns.map_or(dl, |cur| cur.min(dl)));
+                if let Some(sc) = self.scheduler.as_mut().and_then(|s| s.scopes.get_mut(&sid)) {
+                    sc.deadline_ns = entry.deadline_ns;
+                }
+                Ok(Ok(Value::Unit))
+            }
+
+            MirIntrinsic::TaskScopeCancel => {
+                let sid = arg_u64(&args, 0, "TaskScopeCancel")?;
+                if !self.task_scopes.contains_key(&sid) {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, sid, 0, "TaskScope closed", span));
+                }
+                if self.scheduler.is_some() {
+                    self.cancel_scope_recursive(sid);
+                }
+                Ok(Ok(Value::Unit))
+            }
+
             MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
                 let sid = arg_u64(&args, 0, "TaskSpawn")?;
                 let ctx_arg = arg_u64(&args, 1, "TaskSpawn")?;
