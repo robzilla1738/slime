@@ -8,7 +8,7 @@ type_projection_version = 1
 [[package]]
 name = "ui_kit"
 version = "0.1.0"
-source = "sha256:fdb844c599511b4f684e7ff9b6c87d181e8dacfbae9b61adc0da549f47cd176d"
-sha256 = "fdb844c599511b4f684e7ff9b6c87d181e8dacfbae9b61adc0da549f47cd176d"
+source = "sha256:9104c789a874082f3abcb5edd3b88f9c83e7b0521409a2b2b0225e33caff0ff6"
+sha256 = "9104c789a874082f3abcb5edd3b88f9c83e7b0521409a2b2b0225e33caff0ff6"
 dependencies = []
 origin = "path"

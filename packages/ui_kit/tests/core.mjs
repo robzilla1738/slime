@@ -237,9 +237,12 @@ assert.equal(rtSmall.displayText, 'ab日本語');
 assert.equal(rtSmall.insert('toolong'), false);
 assert.equal(rtSmall.displayText, 'ab日本語');
 
-// (c) NaN row_h/viewport_h rejected in virtualWindow.
+// (c) NaN row_h/viewport_h rejected and huge overscan clamped without u32 overflow.
 assert.deepEqual(core.virtualWindow(100, NaN, 0, 500, 2), {first: 0, count: 0});
 assert.deepEqual(core.virtualWindow(100, 40, 0, NaN, 2), {first: 0, count: 0});
+assert.deepEqual(core.virtualWindow(100, 40, 0, 500, 0x80000000), {first: 0, count: 100});
+assert.deepEqual(core.virtualWindow(100, 40, 0, 500, 0xffffffff), {first: 0, count: 100});
+assert.deepEqual(core.virtualWindow(100, 40, 0, 500, 0x7fffffff), {first: 0, count: 100});
 
 // (d) Closing modal via setNode restores focus, nested modal restores outer modal/focus,
 //     and widgets.restore rejects wrong-length snapshots.

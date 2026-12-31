@@ -110,8 +110,8 @@ xcrun simctl shutdown "$SIM"
 
 | Artifact | Before (`070a28a9`) | After (Y03) | Note |
 | --- | --- | --- | --- |
-| `ui_kit.wasm` | 4,233 B raw / 1,768 B gzip | 54,242 B raw / 18,623 B gzip-9 (`sha256: 106cded39c0faaa8...`) | Full widget, layout, rich text, form, chart, spring, search & replay kit; < 50 KB gzip A15 combined JS+Wasm target |
-| `libui_kit.a` | 6,520 B raw / 3,051 B gzip | 99,296 B raw (`sha256: 7c990c887b4bb69a...`) | Static arm64 C ABI archive linked directly by Swift & JNI |
+| `ui_kit.wasm` | 4,233 B raw / 1,768 B gzip | 54,225 B raw / 18,628 B gzip-9 (`sha256: 8d716a29ecc0cc51...`) | Full widget, layout, rich text, form, chart, spring, search & replay kit; < 50 KB gzip A15 combined JS+Wasm target |
+| `libui_kit.a` | 6,520 B raw / 3,051 B gzip | 99,120 B raw (`sha256: 0a63b0fca025c4f3...`) | Static arm64 C ABI archive linked directly by Swift & JNI |
 | Ledger storage (100k / 1M rows) | 401,568 B / 4,001,568 B | 401,568 B / 4,001,568 B | Unchanged (0% growth) |
 
 Browser viewport-bounded scroll & edit probes (60 steps, Chrome 159.0.8154.113 headless, DPR=2):
@@ -128,11 +128,11 @@ Browser viewport-bounded scroll & edit probes (60 steps, Chrome 159.0.8154.113 h
 - **Open external check (`OWNER-LIST.md`):** `hardware: one iPhone and one Android phone`. Physical iPhone signing/execution and physical Android device execution (plus Android SDK/NDK/Gradle APK packaging, absent on this host) remain open.
 - **Open external check (`OWNER-LIST.md`):** `hardware: screen readers on each system`. Automated ARIA snapshots, roles, labels, live regions, forced-colors, WCAG contrast, modal focus traps, SwiftUI accessibility traits, and Android `AccessibilityNodeInfo` / live regions are verified; physical VoiceOver, TalkBack, NVDA, and Orca listening sessions remain open.
 - **120 fps qualification:** Synchronous Slime+DOM scroll updates measure `0.3–1.2 ms` p95 and edit-to-paint measures `6.9–7.8 ms`, but headless Chrome clamps `requestAnimationFrame` to `16.7 ms` (60 Hz). Sustained 120 fps scrolling on a physical 120 Hz display is **unverified**.
-- **Wasm raw size note:** `ui_kit.wasm` is `54,242 B` raw (`18,623 B` gzip-9) because it bundles all eight reusable UI subsystems (`layout`, `widgets`, `richtext`, `form`, `chart`, `animation`, `search`, `replay`) alongside the 100k/1M ledger; splitting per-subsystem builds is optional follow-up if a `< 35 KB` raw single-widget target is needed.
+- **Wasm raw size note:** `ui_kit.wasm` is `54,225 B` raw (`18,628 B` gzip-9) because it bundles all eight reusable UI subsystems (`layout`, `widgets`, `richtext`, `form`, `chart`, `animation`, `search`, `replay`) alongside the 100k/1M ledger; splitting per-subsystem builds is optional follow-up if a `< 35 KB` raw single-widget target is needed.
 - **Review findings fixed (`PR #494` return):**
   1. `richtext.slime`: undo ring now allocates `max_undo + 1` slots (`undo_ring_slots`) so `max_undo=1` preserves live state across undo/redo (`'' <-> 'A' <-> 'AB'`).
   2. `richtext.slime` + `core.mjs`: `commitPreedit` clears preedit only after `rt_insert_impl` succeeds; `core.mjs` updates `preeditString` only on successful Slime return values.
-  3. `layout.slime`: `virtual_window_impl` rejects `NaN` `row_h`/`viewport_h` explicitly (`!=`).
+  3. `layout.slime`: `virtual_window_impl` rejects `NaN` `row_h`/`viewport_h` explicitly (`!=`) and clamps `overscan` before multiplying/adding (preventing `u32` overflow traps at `0x7fffffff`, `0x80000000`, `0xffffffff`).
   4. `widgets.slime` + `core.mjs`: closing a modal via `widgets_set_impl` restores focus and handles nested modals using per-dialog saved focus slot `b + 11`; `widgets.restore` validates snapshot length.
   5. `richtext.slime`: `prev_cluster`/`next_cluster` keep skin-tone modifiers (`U+1F3FB..U+1F3FF`) and regional indicator flag pairs (`U+1F1E6..U+1F1FF`, GB12/GB13 parity) intact.
   6. `apps/ledger_ui/tasks.mjs` + `seven_apps.cjs`: `#td-close` included in the Slime modal Tab trap (`#td-advance` -> `#td-cancel` -> `#td-close` -> `#td-advance`).

@@ -56,9 +56,12 @@ pub fn virtual_window_impl(
     let first_u = floor_u32(raw_first)
     let start = if first_u > overscan { first_u - overscan } else { 0u32 }
     let visible = ceil_u32(viewport_h / row_h) + 1u32
-    let want = visible + overscan * 2u32
     let avail = total - start
-    let count = if want < avail { want } else { avail }
+    let count = if visible >= avail || overscan > (avail - visible) / 2u32 {
+        avail
+    } else {
+        visible + overscan * 2u32
+    }
     out_pair[0] = start
     out_pair[1] = count
     count
