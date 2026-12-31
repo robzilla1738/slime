@@ -127,6 +127,7 @@ jobs:
           python-version: '3.12'
       - name: Install Python codec test dependencies
         run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
+      - uses: ./.github/actions/workspace-tools
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -159,7 +160,7 @@ jobs:
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/llvm-23.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm-23.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
           sudo apt-get update
-          sudo apt-get install -y llvm-23 clang-23 lld-23 libclang-rt-23-dev libdeflate-dev
+          sudo apt-get install -y llvm-23 clang-23 lld-23 libclang-rt-23-dev libdeflate-dev xz-utils
           echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
           llvm_version="$(/usr/lib/llvm-23/bin/llc --version)"
           lld_version="$(/usr/lib/llvm-23/bin/wasm-ld --version)"
@@ -377,7 +378,7 @@ jobs:
         with:
           name: distributions-linux-x86-64
           path: |
-            dist/slime-*.tar.gz*
+            dist/slime-*.tar.xz*
             dist/toolchain/slime-*.tar.gz*
           if-no-files-found: error
       - name: Record job result
@@ -430,6 +431,7 @@ jobs:
           python-version: '3.12'
       - name: Install Python codec test dependencies
         run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
+      - uses: ./.github/actions/workspace-tools
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -731,7 +733,7 @@ jobs:
           name: distributions-${{ matrix.dist_artifact }}
           path: |
             dist/Slime-offline-demos.zip
-            dist/slime-*.tar.gz*
+            dist/slime-*.tar.xz*
             dist/toolchain/slime-*.tar.gz*
           if-no-files-found: error
       - name: Record job result
@@ -785,6 +787,7 @@ jobs:
           python-version: '3.12'
       - name: Install Python codec test dependencies
         run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
+      - uses: ./.github/actions/workspace-tools
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -1164,6 +1167,7 @@ jobs:
       - name: Install Python codec test dependencies
         shell: pwsh
         run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
+      - uses: ./.github/actions/workspace-tools
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -1204,10 +1208,43 @@ jobs:
             if ($_.Exception.Message -notlike "*Refusing to overwrite*") { throw }
           }
           if ((Get-Content "$destination/bin/slime.exe") -ne "fixture") { throw "Install changed" }
-      - name: Install LLVM
+      - name: Install locked Windows interop dependencies
+        shell: pwsh
+        run: ./.github/actions/workspace-tools/windows-interop.ps1
+      - name: Check Windows Swift compiler and SDK
+        shell: pwsh
         run: |
-          choco install -y llvm --version=23.1.3
-          Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
+          swiftc --version
+          if ($LASTEXITCODE -ne 0) { throw "Swift compiler missing" }
+          'import Foundation' | swiftc -typecheck -
+          if ($LASTEXITCODE -ne 0) { throw "Windows Swift SDK unavailable" }
+      - name: Install full LLVM 23.1.3 with the machine verifier
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # The Windows installer omits llc, required by the SIMD backend probes.
+          $archive = Join-Path $env:RUNNER_TEMP "llvm.tar.xz"
+          Invoke-WebRequest -Uri "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.3/clang%2Bllvm-23.1.3-x86_64-pc-windows-msvc.tar.xz" -OutFile $archive
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($digest -ne "9ee6a2192fbb30c776415af529927f76ca6b5d1d55699bb1315f9878e610b5b8") {
+            throw "LLVM archive checksum mismatch: $digest"
+          }
+          $root = Join-Path $env:RUNNER_TEMP "llvm23"
+          New-Item -ItemType Directory -Path $root | Out-Null
+          tar.exe -xf $archive -C $root --strip-components 1
+          if ($LASTEXITCODE -ne 0) { throw "LLVM extraction failed" }
+          $bin = Join-Path $root "bin"
+          $runtime = Join-Path $root "lib/clang/23/lib/windows"
+          foreach ($tool in @("clang", "llc", "opt", "llvm-ar", "llvm-lib", "lld-link", "wasm-ld")) {
+            if (-not (Test-Path -LiteralPath (Join-Path $bin "$tool.exe"))) { throw "Missing LLVM tool: $tool" }
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $runtime "clang_rt.asan_dynamic-x86_64.dll"))) {
+            throw "Missing x64 AddressSanitizer runtime"
+          }
+          & (Join-Path $bin "llc.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "Cannot run LLVM machine verifier" }
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          Add-Content -Path $env:GITHUB_PATH -Value $runtime
       - name: Install SQLite 3.55.0, OpenSSL, and NSIS tools
         shell: pwsh
         run: |
@@ -1393,11 +1430,17 @@ jobs:
           target/release/slime build "$work/app.slime" --target native --target-triple x86_64-unknown-linux-gnu --release --out "$work/x64"
           "$work/x64/app"
           target/release/slime build "$work/app.slime" --target native --target-triple aarch64-unknown-linux-gnu --release --emit-llvm --out "$work/arm64"
-          file "$work/arm64/app" | grep -q "ARM aarch64"
-          ! grep -q "llvm\.x86\." "$work/arm64/app.ll"
+          file "$work/arm64/app" | grep "ARM aarch64"
+          if grep -F 'llvm.x86.' "$work/arm64/app.ll"; then
+            echo "Unexpected x86 intrinsic in AArch64 IR" >&2
+            exit 1
+          else
+            # Only grep status 1 means no match. Propagate read errors.
+            test "$?" -eq 1
+          fi
           grep -q "llvm\.fptosi\.sat\." "$work/arm64/app.ll"
           target/release/slime build "$work/app.slime" --target native --target-triple x86_64-pc-windows-gnu --release --out "$work/win"
-          file "$work/win/app.exe" | grep -q "PE32+"
+          file "$work/win/app.exe" | grep "PE32+"
       - name: Record job result
         if: always()
         env:
@@ -1755,7 +1798,7 @@ jobs:
         run: |
           cargo fetch --locked
           cargo build --locked -p slime-cli
-          node tools/ci_result.mjs run --job p05-rustdoc --label p05-rustdoc-tests -- bash -euo pipefail -c '
+          node tools/ci_result.mjs run --job p05-rustdoc --label p05-rustdoc-tests -- bash -euo pipefail -s <<'P05_TESTS'
             log="$RUNNER_TEMP/p05-rustdoc.log"
             cargo test --locked -p slime-interop \
               --test p05_closure2_traits_async \
@@ -1779,7 +1822,7 @@ jobs:
               echo "ERROR: p05-rustdoc failed to exercise locked serde facade crate" >&2
               exit 1
             fi
-          '
+          P05_TESTS
       - name: Record job result
         if: always()
         env:
