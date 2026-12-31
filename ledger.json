@@ -659,7 +659,14 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {},
+ "active": {
+  "Q03": {
+   "agent": "helium-y10",
+   "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
+   "since": "2026-12-31T21:13:24Z",
+   "until": "2027-01-01T09:13:24Z"
+  }
+ },
  "held": {},
  "provisional": {
   "B05": {
