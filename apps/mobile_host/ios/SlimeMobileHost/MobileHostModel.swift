@@ -7,13 +7,28 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
+/// Thread-safe owner box preventing UAF between `runJobWorker`,
+/// `performBackgroundCheckpoint`, and `deinit`.
+fileprivate final class HostBox: @unchecked Sendable {
+    let lock = NSLock()
+    var ptr: OpaquePointer?
+
+    func withHost<T>(_ body: (OpaquePointer) -> T) -> T? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let h = ptr else { return nil }
+        return body(h)
+    }
+}
+
 /// Thin Swift host adapter over `mobile_bridge.c` + pure-Slime `libmobile_core.a`.
-/// Guards all core access with `hostLock`, preserves online/offline state across
+/// Guards all core access with `HostBox` (`NSLock`), preserves online/offline state across
 /// snapshot restore, tracks keyboard height and location auth callbacks, and uses
-/// pre-allocated C buffers for signal-safe `SLMRUN02` crash export.
+/// pre-allocated C buffers for lock-free signal-safe `SLMRUN02` crash export.
 @MainActor
 final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelegate {
     nonisolated(unsafe) static var sharedForCrash: OpaquePointer?
+    fileprivate nonisolated(unsafe) static var sharedBox: HostBox?
     nonisolated(unsafe) static var crashPathC: UnsafeMutablePointer<CChar>?
     nonisolated(unsafe) static var crashReasonC: UnsafeMutablePointer<CChar>?
 
@@ -30,8 +45,7 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
     @Published var lastLaunchMs: Double = 0
     @Published var layoutBox: MobileHostLayout?
 
-    private var host: OpaquePointer?
-    private let hostLock = NSLock()
+    private let hostBox = HostBox()
     private let storageURL: URL
     private let locationManager = CLLocationManager()
     private var gameTimer: Timer?
@@ -102,15 +116,19 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
             }
         )
 
-        self.host = storageURL.path.withCString { dirPtr in
+        let created = storageURL.path.withCString { dirPtr in
             "ios".withCString { platPtr in
                 mobile_host_create(dirPtr, platPtr, &cbs)
             }
         }
+        hostBox.lock.lock()
+        hostBox.ptr = created
+        Self.sharedBox = hostBox
+        Self.sharedForCrash = created
+        hostBox.lock.unlock()
         let crashPath = storageURL.appendingPathComponent("crash_latest.slimerun").path
         Self.crashPathC = strdup(crashPath)
         Self.crashReasonC = strdup("fatal_signal")
-        Self.sharedForCrash = self.host
 
         var pts: [MobileHostPoint] = []
         pts.reserveCapacity(10_000)
@@ -140,22 +158,19 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
     deinit {
         gameTimer?.invalidate()
         for obs in observers { NotificationCenter.default.removeObserver(obs) }
-        hostLock.lock()
-        if let h = host {
-            if Self.sharedForCrash == h { Self.sharedForCrash = nil }
-            host = nil
-            mobile_host_destroy(h)
-        }
-        hostLock.unlock()
+        hostBox.lock.lock()
+        let h = hostBox.ptr
+        hostBox.ptr = nil
+        if Self.sharedBox === hostBox { Self.sharedBox = nil }
+        if let h, Self.sharedForCrash == h { Self.sharedForCrash = nil }
+        hostBox.lock.unlock()
+        if let h { mobile_host_destroy(h) }
         if let p = Self.crashPathC { free(p); Self.crashPathC = nil }
         if let r = Self.crashReasonC { free(r); Self.crashReasonC = nil }
     }
 
     private func withHost<T>(_ body: (OpaquePointer) -> T) -> T? {
-        hostLock.lock()
-        defer { hostLock.unlock() }
-        guard let h = host else { return nil }
-        return body(h)
+        hostBox.withHost(body)
     }
 
     nonisolated static func installCrashReplayHandlers() {
@@ -180,8 +195,8 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
     }
 
     nonisolated static func performBackgroundCheckpoint() -> Bool {
-        guard let h = sharedForCrash else { return false }
-        return mobile_host_save_snapshot(h) == 0
+        guard let box = sharedBox else { return false }
+        return box.withHost { h in mobile_host_save_snapshot(h) == 0 } ?? false
     }
 
     private func registerSystemObservers() {
@@ -371,12 +386,13 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
     }
 
     func runComputeJob() {
-        guard let h = host else { return }
+        let box = hostBox
         let snapshotPoints = points
-        let lock = hostLock
-        withHost { ptr in _ = mobile_host_job_start(ptr, UInt32(snapshotPoints.count), 500, 100, 100, 50) }
+        guard box.withHost({ ptr in
+            _ = mobile_host_job_start(ptr, UInt32(snapshotPoints.count), 500, 100, 100, 50)
+        }) != nil else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            Self.runJobWorker(host: h, lock: lock, points: snapshotPoints)
+            Self.runJobWorker(box: box, points: snapshotPoints)
             DispatchQueue.main.async { [weak self] in
                 self?.statusMessage = "Compute job finished"
                 self?.refreshFromCore()
@@ -385,14 +401,14 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
         refreshFromCore()
     }
 
-    nonisolated private static func runJobWorker(host: OpaquePointer, lock: NSLock, points: [MobileHostPoint]) {
+    nonisolated private static func runJobWorker(box: HostBox, points: [MobileHostPoint]) {
         points.withUnsafeBufferPointer { buf in
             while true {
-                lock.lock()
-                let running = mobile_host_job_summary(host).phase == 1
-                let stepped = running ? mobile_host_job_step(host, buf.baseAddress, buf.count) : 0
-                lock.unlock()
-                if !running || stepped == 0 { break }
+                let stepped = box.withHost { h -> UInt32 in
+                    let running = mobile_host_job_summary(h).phase == 1
+                    return running ? mobile_host_job_step(h, buf.baseAddress, buf.count) : 0
+                } ?? 0
+                if stepped == 0 { break }
             }
         }
     }
