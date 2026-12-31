@@ -300,3 +300,64 @@ fn exact_spirv_emits_no_contraction_and_hlsl_emits_precise() {
     .expect("within_ulps(4) poly4 compiles");
     assert_eq!(count_spirv_no_contraction(&fast_b.shaders.spirv_words), 0);
 }
+
+#[test]
+fn transcendentals_use_division_free_log_single_div_atan_and_split_bsearch() {
+    for func in [GpuMathFn::Log, GpuMathFn::Log2] {
+        let m = compute_unary_f32(&format!("m01_{func:?}"), |x| GpuExpr::Math {
+            func,
+            args: vec![x],
+        });
+        let b = compile_gpu_module(&m, &BackendLimits::default(), &CompileOptions::default())
+            .expect("log compiles");
+        assert!(b.shaders.wgsl.contains("slime_fx_ln_m_frac"));
+        assert!(!b.shaders.wgsl.contains("slime_fx_div_checked"));
+        assert!(!b.shaders.spirv_words.is_empty());
+    }
+    for func in [GpuMathFn::Atan, GpuMathFn::Asin, GpuMathFn::Acos] {
+        let m = compute_unary_f32(&format!("m01_{func:?}"), |x| GpuExpr::Math {
+            func,
+            args: vec![x],
+        });
+        let b = compile_gpu_module(&m, &BackendLimits::default(), &CompileOptions::default())
+            .expect("inverse trig compiles");
+        assert!(b.shaders.wgsl.contains("slime_fx_atan_ratio"));
+        assert!(!b.shaders.wgsl.contains("slime_fx_atan_unit"));
+        assert!(!b.shaders.spirv_words.is_empty());
+    }
+    let atan2_m = compute_unary_f32("m01_atan2", |x| GpuExpr::Math {
+        func: GpuMathFn::Atan2,
+        args: vec![x.clone(), x],
+    });
+    let ab = compile_gpu_module(&atan2_m, &BackendLimits::default(), &CompileOptions::default())
+        .expect("atan2 compiles");
+    assert!(ab.shaders.wgsl.contains("slime_fx_atan_ratio"));
+    assert!(!ab.shaders.wgsl.contains("slime_fx_atan_unit"));
+    assert!(!ab.shaders.spirv_words.is_empty());
+
+    let tan_m = compute_unary_f32("m01_tan", |x| GpuExpr::Math {
+        func: GpuMathFn::Tan,
+        args: vec![x],
+    });
+    let tb = compile_gpu_module(&tan_m, &BackendLimits::default(), &CompileOptions::default())
+        .expect("tan compiles");
+    assert!(!tb.shaders.wgsl.contains("slime_fx_shr_s(num, 10u)"));
+    assert!(!tb.shaders.spirv_words.is_empty());
+
+    let rsqrt_m = compute_unary_f32("m01_rsqrt", |x| GpuExpr::Math {
+        func: GpuMathFn::InverseSqrt,
+        args: vec![x],
+    });
+    let rb = compile_gpu_module(&rsqrt_m, &BackendLimits::default(), &CompileOptions::default())
+        .expect("rsqrt compiles");
+    assert!(rb.shaders.wgsl.contains("slime_tr_rsqrt_bsearch"));
+
+    let hypot_m = compute_unary_f32("m01_hypot", |x| GpuExpr::Math {
+        func: GpuMathFn::Hypot,
+        args: vec![x.clone(), x],
+    });
+    let hb = compile_gpu_module(&hypot_m, &BackendLimits::default(), &CompileOptions::default())
+        .expect("hypot compiles");
+    assert!(hb.shaders.wgsl.contains("slime_tr_hypot_bsearch"));
+    assert!(hb.shaders.wgsl.contains("slime_tr_hypot_subnormal"));
+}
