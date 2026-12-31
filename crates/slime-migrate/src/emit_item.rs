@@ -44,8 +44,13 @@ impl Emitter {
             }
             for (is_pub, m) in &self.extra_root_mods {
                 let kw = if *is_pub { "pub mod" } else { "mod" };
+                let root_p = if self.extra_root_mod_path.is_empty() {
+                    "crate._crate_root"
+                } else {
+                    self.extra_root_mod_path.as_str()
+                };
                 self.out.push_str(&format!(
-                    "{kw} {m} {{\n    pub use crate._crate_root.{m}.*\n}}\n"
+                    "{kw} {m} {{\n    pub use {root_p}.{m}.*\n}}\n"
                 ));
             }
             self.out.push('\n');
@@ -362,20 +367,62 @@ impl Emitter {
     }
 
     fn rewrite_crate_use(&self, line: &str) -> Vec<String> {
-        if self.crate_use_rewrites.is_empty() || !line.starts_with("crate.") {
+        if self.crate_use_rewrites.is_empty() {
             return vec![line.to_owned()];
         }
-        let rest = &line["crate.".len()..];
-        if let Some(inner) = rest.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        let (out_root, lookup_root, rest): (String, String, &str) =
+            if let Some(r) = line.strip_prefix("crate.") {
+                ("crate".to_owned(), String::new(), r)
+            } else if let Some(mut rem) = line.strip_prefix("super.") {
+                let cur = self.module_path.split_once("::").map_or("", |(_, tail)| tail);
+                let mut segs: Vec<&str> = if cur.is_empty() {
+                    Vec::new()
+                } else {
+                    cur.split("::").collect()
+                };
+                if segs.pop().is_none() {
+                    return vec![line.to_owned()];
+                }
+                let mut out_pfx = String::from("super");
+                while let Some(next) = rem.strip_prefix("super.") {
+                    if segs.pop().is_none() {
+                        return vec![line.to_owned()];
+                    }
+                    out_pfx.push_str(".super");
+                    rem = next;
+                }
+                (out_pfx, segs.join("."), rem)
+            } else {
+                return vec![line.to_owned()];
+            };
+        let group = if let Some(inner) = rest.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            Some(("", inner))
+        } else if let Some((pfx, inner)) = rest.split_once(".{") {
+            inner.strip_suffix('}').map(|g| (pfx, g))
+        } else {
+            None
+        };
+        if let Some((prefix, group_tail)) = group {
             let mut unchanged = Vec::new();
             let mut rewritten = Vec::new();
-            for part in inner.split(',') {
+            let full_lookup_pfx = match (lookup_root.is_empty(), prefix.is_empty()) {
+                (true, true) => String::new(),
+                (true, false) => prefix.to_owned(),
+                (false, true) => lookup_root.clone(),
+                (false, false) => format!("{lookup_root}.{prefix}"),
+            };
+            for part in group_tail.split(',') {
                 let p = part.trim();
                 let (sym, alias) = match p.split_once(" as ") {
                     Some((s, a)) => (s.trim(), Some(a.trim())),
                     None => (p, None),
                 };
-                if let Some(target) = self.crate_use_rewrites.get(sym) {
+                let lookup_key = if full_lookup_pfx.is_empty() {
+                    sym.to_owned()
+                } else {
+                    format!("{full_lookup_pfx}.{sym}")
+                };
+                if let Some(target) = self.crate_use_rewrites.get(&lookup_key) {
                     if let Some(a) = alias {
                         rewritten.push(format!("{target} as {a}"));
                     } else {
@@ -387,28 +434,46 @@ impl Emitter {
             }
             let mut out = Vec::new();
             if !unchanged.is_empty() {
-                if unchanged.len() == 1 {
-                    out.push(format!("crate.{}", unchanged[0]));
+                let base = if prefix.is_empty() {
+                    out_root
                 } else {
-                    out.push(format!("crate.{{{}}}", unchanged.join(", ")));
+                    format!("{out_root}.{prefix}")
+                };
+                if unchanged.len() == 1 {
+                    out.push(format!("{base}.{}", unchanged[0]));
+                } else {
+                    out.push(format!("{base}.{{{}}}", unchanged.join(", ")));
                 }
             }
             out.extend(rewritten);
             return out;
         }
-        let (first_seg, tail) = match rest.split_once('.') {
-            Some((f, t)) => (f, Some(t)),
-            None => (rest, None),
-        };
-        let (sym, alias) = match first_seg.split_once(" as ") {
+        let (path_part, alias) = match rest.split_once(" as ") {
             Some((s, a)) => (s.trim(), Some(a.trim())),
-            None => (first_seg.trim(), None),
+            None => (rest.trim(), None),
         };
-        if let Some(target) = self.crate_use_rewrites.get(sym) {
+        let lookup_path = if lookup_root.is_empty() {
+            path_part.to_owned()
+        } else {
+            format!("{lookup_root}.{path_part}")
+        };
+        let mut best_match: Option<(&str, &str)> = None;
+        for (k, v) in &self.crate_use_rewrites {
+            let matched = lookup_path == k.as_str()
+                || lookup_path
+                    .strip_prefix(k.as_str())
+                    .is_some_and(|t| t.starts_with('.'));
+            if matched && !matches!(best_match, Some((bk, _)) if k.len() <= bk.len()) {
+                best_match = Some((k.as_str(), v.as_str()));
+            }
+        }
+        if let Some((key, target)) = best_match {
+            let tail = lookup_path.strip_prefix(key).and_then(|t| t.strip_prefix('.'));
             return match (tail, alias) {
-                (Some(t), _) => vec![format!("{target}.{t}")],
+                (Some(t), Some(a)) => vec![format!("{target}.{t} as {a}")],
+                (Some(t), None) => vec![format!("{target}.{t}")],
                 (None, Some(a)) => vec![format!("{target} as {a}")],
-                (None, None) => vec![target.clone()],
+                (None, None) => vec![target.to_owned()],
             };
         }
         vec![line.to_owned()]

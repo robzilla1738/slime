@@ -82,6 +82,8 @@ pub struct Emitter {
     pub in_unsafe: bool,
     /// Set to `true` when `emit_file` emits a `pub mod _crate_root` stub header.
     pub extra_root_mod: bool,
+    /// Full Slime module path of the extracted `_crate_root` module (defaults to `crate._crate_root`).
+    pub extra_root_mod_path: String,
     /// Items re-exported from `_crate_root` when extracted from `lib.rs`.
     pub extra_root_reexports: Vec<String>,
     /// Private items re-exported from `_crate_root` when extracted from `lib.rs`.
@@ -129,6 +131,7 @@ impl Emitter {
             only_items: None,
             in_unsafe: false,
             extra_root_mod: false,
+            extra_root_mod_path: "crate._crate_root".to_owned(),
             extra_root_reexports: Vec::new(),
             extra_root_priv_reexports: Vec::new(),
             extra_root_mods: Vec::new(),

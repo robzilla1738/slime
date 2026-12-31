@@ -11,12 +11,26 @@ use syn::{Fields, File, ImplItem, Item, ReturnType};
 pub struct CrateIndex {
     /// Free function name -> simplified Slime return type (only when unambiguous).
     pub fn_rets: BTreeMap<String, Option<String>>,
+    /// Free function name -> unambiguous safe Rust `&`/`&mut` return depth.
+    pub fn_ret_ref_depths: BTreeMap<String, Option<usize>>,
     /// `(TypeName, method_name)` -> simplified Slime return type (only when unambiguous).
     pub method_rets: BTreeMap<(String, String), Option<String>>,
+    /// `(TypeName, method_name)` -> unambiguous safe Rust `&`/`&mut` return depth.
+    pub method_ret_ref_depths: BTreeMap<(String, String), Option<usize>>,
     /// `const` / `static` name -> simplified Slime type (only when unambiguous).
     pub const_types: BTreeMap<String, Option<String>>,
+    /// `const` / `static` name -> unambiguous safe Rust `&`/`&mut` depth.
+    pub const_ref_depths: BTreeMap<String, Option<usize>>,
     /// `(TypeName, CONST_NAME)` -> simplified Slime type (only when unambiguous).
     pub assoc_const_types: BTreeMap<(String, String), Option<String>>,
+    /// `(TypeName, CONST_NAME)` -> unambiguous safe Rust `&`/`&mut` depth.
+    pub assoc_const_ref_depths: BTreeMap<(String, String), Option<usize>>,
+    /// `(StructName, field_name)` -> unambiguous safe Rust `&`/`&mut` depth.
+    pub field_ref_depths: BTreeMap<(String, String), Option<usize>>,
+    /// `(EnumName, VariantName)` -> unambiguous tuple-variant payload Slime types.
+    pub enum_variant_fields: BTreeMap<(String, String), Option<Vec<String>>>,
+    /// `(EnumName, VariantName)` -> unambiguous struct-variant `(field -> Slime type)`.
+    pub enum_struct_fields: BTreeMap<(String, String), Option<BTreeMap<String, String>>>,
     /// Struct name -> ordered named fields `(escaped_name, slime_ty)`.
     pub struct_fields: BTreeMap<String, Vec<(String, String)>>,
     /// Named structs that exist unambiguously in this crate.
@@ -49,19 +63,34 @@ impl CrateIndex {
                 Item::Fn(func) => {
                     let name = escape_ident(&func.sig.ident.to_string());
                     let ret = return_type_name(&func.sig.output, None);
-                    insert_unambiguous(&mut self.fn_rets, name, ret);
+                    insert_unambiguous(&mut self.fn_rets, name.clone(), ret);
+                    insert_unambiguous_val(
+                        &mut self.fn_ret_ref_depths,
+                        name,
+                        return_safe_ref_depth(&func.sig.output),
+                    );
                 }
                 Item::Const(ic) => {
                     let name = escape_ident(&ic.ident.to_string());
                     if name != "_" {
                         let ty = translate_type(&ic.ty, None).text;
-                        insert_unambiguous(&mut self.const_types, name, ty);
+                        insert_unambiguous(&mut self.const_types, name.clone(), ty);
+                        insert_unambiguous_val(
+                            &mut self.const_ref_depths,
+                            name,
+                            crate::emit_expr::safe_ref_depth_of_type(&ic.ty),
+                        );
                     }
                 }
                 Item::Static(ist) => {
                     let name = escape_ident(&ist.ident.to_string());
                     let ty = translate_type(&ist.ty, None).text;
-                    insert_unambiguous(&mut self.const_types, name, ty);
+                    insert_unambiguous(&mut self.const_types, name.clone(), ty);
+                    insert_unambiguous_val(
+                        &mut self.const_ref_depths,
+                        name,
+                        crate::emit_expr::safe_ref_depth_of_type(&ist.ty),
+                    );
                 }
                 Item::Struct(is) => {
                     let sname = escape_ident(&is.ident.to_string());
@@ -77,6 +106,11 @@ impl CrateIndex {
                             .filter_map(|f| {
                                 let fname = escape_ident(&f.ident.as_ref()?.to_string());
                                 let fty = translate_type(&f.ty, Some(&sname)).text;
+                                insert_unambiguous_val(
+                                    &mut self.field_ref_depths,
+                                    (sname.clone(), fname.clone()),
+                                    crate::emit_expr::safe_ref_depth_of_type(&f.ty),
+                                );
                                 Some((fname, fty))
                             })
                             .collect();
@@ -93,6 +127,43 @@ impl CrateIndex {
                         }
                     }
                 }
+                Item::Enum(ie) => {
+                    let ename = escape_ident(&ie.ident.to_string());
+                    for v in &ie.variants {
+                        let vname = escape_ident(&v.ident.to_string());
+                        match &v.fields {
+                            Fields::Unnamed(u) => {
+                                let tys: Vec<String> = u
+                                    .unnamed
+                                    .iter()
+                                    .map(|f| translate_type(&f.ty, Some(&ename)).text)
+                                    .collect();
+                                insert_unambiguous_val(
+                                    &mut self.enum_variant_fields,
+                                    (ename.clone(), vname),
+                                    tys,
+                                );
+                            }
+                            Fields::Named(n) => {
+                                let mut flds = BTreeMap::new();
+                                for f in &n.named {
+                                    if let Some(id) = &f.ident {
+                                        flds.insert(
+                                            escape_ident(&id.to_string()),
+                                            translate_type(&f.ty, Some(&ename)).text,
+                                        );
+                                    }
+                                }
+                                insert_unambiguous_val(
+                                    &mut self.enum_struct_fields,
+                                    (ename.clone(), vname),
+                                    flds,
+                                );
+                            }
+                            Fields::Unit => {}
+                        }
+                    }
+                }
                 Item::Impl(imp) => {
                     let raw_target = translate_type(&imp.self_ty, None).text;
                     let target = crate::types::strip_generic_args(&raw_target).to_owned();
@@ -101,19 +172,23 @@ impl CrateIndex {
                             ImplItem::Fn(mf) => {
                                 let mname = escape_ident(&mf.sig.ident.to_string());
                                 let ret = return_type_name(&mf.sig.output, Some(&target));
-                                insert_unambiguous(
-                                    &mut self.method_rets,
-                                    (target.clone(), mname),
-                                    ret,
+                                let key = (target.clone(), mname);
+                                insert_unambiguous(&mut self.method_rets, key.clone(), ret);
+                                insert_unambiguous_val(
+                                    &mut self.method_ret_ref_depths,
+                                    key,
+                                    return_safe_ref_depth(&mf.sig.output),
                                 );
                             }
                             ImplItem::Const(mc) => {
                                 let cname = escape_ident(&mc.ident.to_string());
                                 let cty = translate_type(&mc.ty, Some(&target)).text;
-                                insert_unambiguous(
-                                    &mut self.assoc_const_types,
-                                    (target.clone(), cname),
-                                    cty,
+                                let key = (target.clone(), cname);
+                                insert_unambiguous(&mut self.assoc_const_types, key.clone(), cty);
+                                insert_unambiguous_val(
+                                    &mut self.assoc_const_ref_depths,
+                                    key,
+                                    crate::emit_expr::safe_ref_depth_of_type(&mc.ty),
                                 );
                             }
                             _ => {}
@@ -130,6 +205,11 @@ impl CrateIndex {
         self.fn_rets.get(name)?.as_deref()
     }
 
+    /// Looks up a free function's unambiguous safe-ref return depth (`0` when ambiguous/unknown).
+    pub fn fn_ret_ref_depth(&self, name: &str) -> usize {
+        self.fn_ret_ref_depths.get(name).and_then(|v| *v).unwrap_or(0)
+    }
+
     /// Looks up an impl method or associated function's unambiguous return type.
     pub fn method_ret(&self, ty: &str, method: &str) -> Option<&str> {
         let bare = crate::types::strip_generic_args(ty);
@@ -138,9 +218,23 @@ impl CrateIndex {
             .as_deref()
     }
 
+    /// Looks up a method/assoc-fn's unambiguous safe-ref return depth (`0` when ambiguous/unknown).
+    pub fn method_ret_ref_depth(&self, ty: &str, method: &str) -> usize {
+        let bare = crate::types::strip_generic_args(ty);
+        self.method_ret_ref_depths
+            .get(&(bare.to_owned(), method.to_owned()))
+            .and_then(|v| *v)
+            .unwrap_or(0)
+    }
+
     /// Looks up a `const`/`static` item's unambiguous type.
     pub fn const_type(&self, name: &str) -> Option<&str> {
         self.const_types.get(name)?.as_deref()
+    }
+
+    /// Looks up a `const`/`static` item's unambiguous safe-ref depth (`0` when ambiguous/unknown).
+    pub fn const_ref_depth(&self, name: &str) -> usize {
+        self.const_ref_depths.get(name).and_then(|v| *v).unwrap_or(0)
     }
 
     /// Looks up a `Type::CONST` associated constant's unambiguous type.
@@ -151,6 +245,15 @@ impl CrateIndex {
             .as_deref()
     }
 
+    /// Looks up a `Type::CONST` associated constant's unambiguous safe-ref depth.
+    pub fn assoc_const_ref_depth(&self, ty: &str, name: &str) -> usize {
+        let bare = crate::types::strip_generic_args(ty);
+        self.assoc_const_ref_depths
+            .get(&(bare.to_owned(), name.to_owned()))
+            .and_then(|v| *v)
+            .unwrap_or(0)
+    }
+
     /// Looks up a named struct field's Slime type.
     pub fn field_type(&self, struct_ty: &str, field: &str) -> Option<&str> {
         let bare = crate::types::strip_generic_args(struct_ty);
@@ -159,6 +262,35 @@ impl CrateIndex {
             .iter()
             .find(|(f, _)| f == field)
             .map(|(_, t)| t.as_str())
+    }
+
+    /// Looks up a named struct field's unambiguous safe-ref depth (`0` when ambiguous/unknown).
+    pub fn field_ref_depth(&self, struct_ty: &str, field: &str) -> usize {
+        let bare = crate::types::strip_generic_args(struct_ty);
+        self.field_ref_depths
+            .get(&(bare.to_owned(), field.to_owned()))
+            .and_then(|v| *v)
+            .unwrap_or(0)
+    }
+
+    /// Looks up an unambiguous tuple enum variant payload type by index.
+    pub fn enum_variant_field(&self, enum_ty: &str, variant: &str, idx: usize) -> Option<&str> {
+        let bare = crate::types::strip_generic_args(enum_ty);
+        self.enum_variant_fields
+            .get(&(bare.to_owned(), variant.to_owned()))?
+            .as_ref()?
+            .get(idx)
+            .map(String::as_str)
+    }
+
+    /// Looks up an unambiguous struct enum variant field's Slime type.
+    pub fn enum_struct_field(&self, enum_ty: &str, variant: &str, field: &str) -> Option<&str> {
+        let bare = crate::types::strip_generic_args(enum_ty);
+        self.enum_struct_fields
+            .get(&(bare.to_owned(), variant.to_owned()))?
+            .as_ref()?
+            .get(field)
+            .map(String::as_str)
     }
 
     /// Returns the ordered field names of an unambiguous named struct.
@@ -172,15 +304,75 @@ impl CrateIndex {
                 .collect(),
         )
     }
+
+    /// Conservatively merges declarations from a dependency `CrateIndex`.
+    /// Any cross-crate collision with differing signatures degrades to `None` (ambiguous).
+    pub fn merge_from(&mut self, other: &Self) {
+        merge_opt_map(&mut self.fn_rets, &other.fn_rets);
+        merge_opt_map(&mut self.fn_ret_ref_depths, &other.fn_ret_ref_depths);
+        merge_opt_map(&mut self.method_rets, &other.method_rets);
+        merge_opt_map(&mut self.method_ret_ref_depths, &other.method_ret_ref_depths);
+        merge_opt_map(&mut self.const_types, &other.const_types);
+        merge_opt_map(&mut self.const_ref_depths, &other.const_ref_depths);
+        merge_opt_map(&mut self.assoc_const_types, &other.assoc_const_types);
+        merge_opt_map(&mut self.assoc_const_ref_depths, &other.assoc_const_ref_depths);
+        merge_opt_map(&mut self.field_ref_depths, &other.field_ref_depths);
+        merge_opt_map(&mut self.enum_variant_fields, &other.enum_variant_fields);
+        merge_opt_map(&mut self.enum_struct_fields, &other.enum_struct_fields);
+        for s in &other.ambiguous_structs {
+            self.struct_fields.remove(s);
+            self.ambiguous_structs.insert(s.clone());
+        }
+        for (sname, fields) in &other.struct_fields {
+            if self.ambiguous_structs.contains(sname) {
+                continue;
+            }
+            if let Some(prev) = self.struct_fields.get(sname) {
+                if prev != fields {
+                    self.struct_fields.remove(sname);
+                    self.ambiguous_structs.insert(sname.clone());
+                }
+            } else {
+                self.struct_fields.insert(sname.clone(), fields.clone());
+            }
+        }
+    }
+}
+
+fn merge_opt_map<K: Ord + Clone, V: PartialEq + Clone>(
+    dst: &mut BTreeMap<K, Option<V>>,
+    src: &BTreeMap<K, Option<V>>,
+) {
+    for (k, v) in src {
+        match v {
+            None => {
+                dst.insert(k.clone(), None);
+            }
+            Some(val) => match dst.get_mut(k) {
+                None => {
+                    dst.insert(k.clone(), Some(val.clone()));
+                }
+                Some(existing) => {
+                    if existing.as_ref() != Some(val) {
+                        *existing = None;
+                    }
+                }
+            },
+        }
+    }
 }
 
 fn insert_unambiguous<K: Ord>(map: &mut BTreeMap<K, Option<String>>, key: K, val: String) {
+    insert_unambiguous_val(map, key, val);
+}
+
+fn insert_unambiguous_val<K: Ord, V: PartialEq>(map: &mut BTreeMap<K, Option<V>>, key: K, val: V) {
     match map.get_mut(&key) {
         None => {
             map.insert(key, Some(val));
         }
         Some(existing) => {
-            if existing.as_deref() != Some(val.as_str()) {
+            if existing.as_ref() != Some(&val) {
                 *existing = None;
             }
         }
@@ -191,5 +383,12 @@ fn return_type_name(output: &ReturnType, self_ty: Option<&str>) -> String {
     match output {
         ReturnType::Default => "()".to_owned(),
         ReturnType::Type(_, ty) => translate_type(ty, self_ty).text,
+    }
+}
+
+fn return_safe_ref_depth(output: &ReturnType) -> usize {
+    match output {
+        ReturnType::Default => 0,
+        ReturnType::Type(_, ty) => crate::emit_expr::safe_ref_depth_of_type(ty),
     }
 }

@@ -175,8 +175,12 @@ pub struct CrateReport {
     pub uses_trusted: bool,
     /// Total `@slime-obligation(...)` entries emitted.
     pub obligations_count: usize,
-    /// Histogram of `M_*` diagnostic codes across the crate.
+    /// Production functions whose ONLY diagnostic(s) are trust-boundary annotations (reported separately, never folded into `prod_fns_clean`).
+    pub trusted_only_dirty_prod: usize,
+    /// Histogram of `M_*` diagnostic codes across the crate (total occurrences).
     pub diag_counts: BTreeMap<String, usize>,
+    /// Unique production functions dirtied by each `M_*` diagnostic code.
+    pub dirty_prod_by_diag: BTreeMap<String, usize>,
     /// Optional `slime check` / `slime test` outcome.
     pub slime_check: Option<SlimeCheckOutcome>,
     /// True when `cargo check --offline` was requested and passed.
@@ -218,6 +222,7 @@ impl CrateReport {
         field!("slime_loc", self.slime_loc.to_string());
         field!("prod_fns_total", self.prod_fns_total.to_string());
         field!("prod_fns_clean", self.prod_fns_clean.to_string());
+        field!("trusted_only_dirty_prod", self.trusted_only_dirty_prod.to_string());
         field!("clean_prod_pct", format!("{:.2}", self.clean_prod_pct()));
         field!("test_fns_total", self.test_fns_total.to_string());
         field!("test_fns_clean", self.test_fns_clean.to_string());
@@ -236,22 +241,11 @@ impl CrateReport {
 
         json::write_sep(&mut out, &mut first);
         json::write_key(&mut out, 2, "diag_counts");
-        if self.diag_counts.is_empty() {
-            out.push_str("{}");
-        } else {
-            out.push('{');
-            let mut df = true;
-            for (k, v) in &self.diag_counts {
-                if !df {
-                    out.push(',');
-                }
-                df = false;
-                out.push(' ');
-                json::write_str(&mut out, k);
-                out.push_str(&format!(": {v}"));
-            }
-            out.push_str(" }");
-        }
+        write_usize_map(&mut out, &self.diag_counts);
+
+        json::write_sep(&mut out, &mut first);
+        json::write_key(&mut out, 2, "dirty_prod_by_diag");
+        write_usize_map(&mut out, &self.dirty_prod_by_diag);
 
         if let Some(sc) = &self.slime_check {
             json::write_sep(&mut out, &mut first);
@@ -397,6 +391,11 @@ fn emit_parsed_file(
         collect_implicit_dep_mods(file, dep_names, &emitter.file_local_names);
     if !skip_root_items.is_empty() {
         emitter.extra_root_mod = true;
+        emitter.extra_root_mod_path = if module_path.contains("::") {
+            format!("crate.{}._crate_root", module_path.split_once("::").map_or("", |(_, r)| r).replace("::", "."))
+        } else {
+            "crate._crate_root".to_owned()
+        };
         emitter.extra_root_reexports = extra_root_reexports.to_vec();
         emitter.extra_root_priv_reexports = extra_root_priv_reexports.to_vec();
         emitter.extra_root_mods = extra_root_mods.to_vec();
@@ -552,10 +551,32 @@ fn translate_crate_with_active(
         }
     }
 
-    // Break `crate -> submod -> crate` cycles via direct re-export forwarding and root-item extraction.
-    let cycle_plan = plan_cycle_breaks(&expanded_files, &crate_index, &final_name);
+    // Break `crate -> submod -> crate` AND `mod.rs -> child -> mod` cycles via direct re-export
+    // forwarding and extracted `_crate_root.slime` sibling modules.
+    let mut cycle_plan = plan_cycle_breaks(&expanded_files, &crate_index, &final_name);
+    let submod_plans = plan_submod_cycle_breaks(&expanded_files, &crate_index, &final_name);
     for (_, m) in &cycle_plan.extracted_mod_names {
         known_modules.insert(format!("_crate_root.{m}"));
+    }
+    for (mod_rel, prefix_dot, sp) in &submod_plans {
+        let _ = mod_rel;
+        for (_, m) in &sp.extracted_mod_names {
+            known_modules.insert(format!("{prefix_dot}._crate_root.{m}"));
+        }
+        for (k, v) in &sp.rewrites {
+            cycle_plan.rewrites.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    let mut submod_by_rel: BTreeMap<String, (&str, &CyclePlan)> = BTreeMap::new();
+    for (mod_rel, prefix_dot, sp) in &submod_plans {
+        submod_by_rel.insert(mod_rel.clone(), (prefix_dot.as_str(), sp));
+    }
+    // Enrich `crate_index` conservatively with local Cargo path dependency signatures so
+    // cross-crate field/method/ref types resolve without guessing (conflicts degrade to `None`).
+    let mut emit_index = crate_index.clone();
+    if opts.emit_slime_toml && depth < 3 {
+        let mut dep_seen = visited.clone();
+        collect_local_dep_indices(&manifest, crate_dir, &mut emit_index, depth, &mut dep_seen);
     }
     let dep_names: BTreeSet<String> = if opts.emit_slime_toml && depth < 3 {
         parse_local_path_deps(&manifest, crate_dir)
@@ -590,7 +611,9 @@ fn translate_crate_with_active(
         comments_total: 0,
         uses_trusted: false,
         obligations_count: 0,
+        trusted_only_dirty_prod: 0,
         diag_counts: BTreeMap::new(),
+        dirty_prod_by_diag: BTreeMap::new(),
         slime_check: None,
         rust_check_ok,
     };
@@ -605,32 +628,21 @@ fn translate_crate_with_active(
         let is_lib_rs = rel == "src/lib.rs";
         let is_root_file = is_lib_rs || rel == "src/main.rs";
         let mod_path = module_path_for_rel(&final_name, rel);
-        let skip_set = if is_lib_rs {
-            &cycle_plan.skip_lib_items
+        let active_plan: Option<(&str, &CyclePlan)> = if is_lib_rs {
+            Some(("", &cycle_plan))
         } else {
-            &cycle_plan.empty_skip
+            submod_by_rel.get(rel).copied()
         };
-        let extra_reexports = if is_lib_rs {
-            cycle_plan.extracted_names.as_slice()
-        } else {
-            &[]
-        };
-        let extra_priv_reexports = if is_lib_rs {
-            cycle_plan.extracted_priv_names.as_slice()
-        } else {
-            &[]
-        };
-        let extra_mods = if is_lib_rs {
-            cycle_plan.extracted_mod_names.as_slice()
-        } else {
-            &[]
-        };
+        let skip_set = active_plan.map_or(&cycle_plan.empty_skip, |(_, p)| &p.skip_lib_items);
+        let extra_reexports = active_plan.map_or(&[][..], |(_, p)| p.extracted_names.as_slice());
+        let extra_priv_reexports = active_plan.map_or(&[][..], |(_, p)| p.extracted_priv_names.as_slice());
+        let extra_mods = active_plan.map_or(&[][..], |(_, p)| p.extracted_mod_names.as_slice());
         let Ok(module) = emit_parsed_file(
             src,
             rel,
             pf,
             *macros_expanded,
-            Some(&crate_index),
+            Some(&emit_index),
             &mod_path,
             &cycle_plan.rewrites,
             skip_set,
@@ -651,19 +663,7 @@ fn translate_crate_with_active(
         report.comments_total += module.comments_total;
         report.uses_trusted |= module.uses_trusted;
         report.obligations_count += module.obligations.len();
-        for f in &module.functions {
-            if f.is_test {
-                report.test_fns_total += 1;
-                if f.clean {
-                    report.test_fns_clean += 1;
-                }
-            } else {
-                report.prod_fns_total += 1;
-                if f.clean {
-                    report.prod_fns_clean += 1;
-                }
-            }
-        }
+        record_module_fns(&mut report, &module.functions);
         for d in &module.diagnostics {
             *report.diag_counts.entry(d.code.clone()).or_insert(0) += 1;
         }
@@ -696,21 +696,34 @@ fn translate_crate_with_active(
             (report.comments_emitted + root_mod.comments_emitted).min(report.comments_total);
         report.uses_trusted |= root_mod.uses_trusted;
         report.obligations_count += root_mod.obligations.len();
-        for f in &root_mod.functions {
-            if f.is_test {
-                report.test_fns_total += 1;
-                if f.clean {
-                    report.test_fns_clean += 1;
-                }
-            } else {
-                report.prod_fns_total += 1;
-                if f.clean {
-                    report.prod_fns_clean += 1;
-                }
-            }
-        }
+        record_module_fns(&mut report, &root_mod.functions);
         for d in &root_mod.diagnostics {
             *report.diag_counts.entry(d.code.clone()).or_insert(0) += 1;
+        }
+    }
+    for (mod_rel, _prefix_dot, sp) in submod_plans {
+        if let Some(root_mod) = sp.extracted_module {
+            let parent_rel = mod_rel.strip_suffix("/mod.rs").unwrap_or("src");
+            let segs: Vec<&str> = parent_rel.split('/').collect();
+            let escaped_parent: Vec<String> = segs
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| if i == 0 { s.to_owned() } else { crate::keywords::escape_ident(s) })
+                .collect();
+            let root_path = out_dir.join(format!("{}/_crate_root.slime", escaped_parent.join("/")));
+            if let Some(parent) = root_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&root_path, &root_mod.slime_source)?;
+            report.slime_loc += root_mod.slime_source.lines().count();
+            report.comments_emitted =
+                (report.comments_emitted + root_mod.comments_emitted).min(report.comments_total);
+            report.uses_trusted |= root_mod.uses_trusted;
+            report.obligations_count += root_mod.obligations.len();
+            record_module_fns(&mut report, &root_mod.functions);
+            for d in &root_mod.diagnostics {
+                *report.diag_counts.entry(d.code.clone()).or_insert(0) += 1;
+            }
         }
     }
 
@@ -824,8 +837,47 @@ struct ExtractedRoot {
     obligations: Vec<SafetyObligation>,
 }
 
+fn plan_submod_cycle_breaks(
+    files: &[(String, String, Option<syn::File>, usize)],
+    crate_index: &CrateIndex,
+    pkg_name: &str,
+) -> Vec<(String, String, CyclePlan)> {
+    let mut out = Vec::new();
+    for (rel, _, parsed, _) in files {
+        if parsed.is_none() || !rel.starts_with("src/") || !rel.ends_with("/mod.rs") {
+            continue;
+        }
+        let Some(dir_part) = rel.strip_prefix("src/").and_then(|s| s.strip_suffix("/mod.rs")) else {
+            continue;
+        };
+        if dir_part.is_empty() {
+            continue;
+        }
+        let prefix_segs: Vec<String> = dir_part
+            .split('/')
+            .map(crate::keywords::escape_path_seg)
+            .collect();
+        let prefix_dot = prefix_segs.join(".");
+        let plan = plan_module_cycle_break(files, rel, &prefix_segs, crate_index, pkg_name);
+        if plan.extracted_module.is_some() || !plan.rewrites.is_empty() {
+            out.push((rel.clone(), prefix_dot, plan));
+        }
+    }
+    out
+}
+
 fn plan_cycle_breaks(
     files: &[(String, String, Option<syn::File>, usize)],
+    crate_index: &CrateIndex,
+    pkg_name: &str,
+) -> CyclePlan {
+    plan_module_cycle_break(files, "src/lib.rs", &[], crate_index, pkg_name)
+}
+
+fn plan_module_cycle_break(
+    files: &[(String, String, Option<syn::File>, usize)],
+    root_rel: &str,
+    prefix_segs: &[String],
     crate_index: &CrateIndex,
     pkg_name: &str,
 ) -> CyclePlan {
@@ -838,25 +890,52 @@ fn plan_cycle_breaks(
         extracted_mod_names: Vec::new(),
         extracted_module: None,
     };
-    let Some((_, lib_src, Some(lib_file), _)) = files.iter().find(|(rel, _, _, _)| rel == "src/lib.rs") else {
+    let Some((_, lib_src, Some(lib_file), _)) = files.iter().find(|(rel, _, _, _)| rel == root_rel) else {
         return plan;
     };
+    let prefix_dot = prefix_segs.join(".");
+    let dir_prefix = if prefix_segs.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", root_rel.strip_suffix("/mod.rs").unwrap_or("src"))
+    };
+    let target_base = if prefix_dot.is_empty() {
+        "crate".to_owned()
+    } else {
+        format!("crate.{prefix_dot}")
+    };
 
-    // 1. Collect all `use crate::<Name>` items referenced from non-`lib.rs` files.
+    // 1. Collect all `use crate::<prefix>::<Name>` (and `super::<Name>` for direct children)
+    //    referenced from descendant files.
     let mut needed_from_root = BTreeSet::new();
     for (rel, _, parsed, _) in files {
-        if rel == "src/lib.rs" {
+        if rel == root_rel {
             continue;
         }
+        if !dir_prefix.is_empty() && !rel.starts_with(&dir_prefix) {
+            continue;
+        }
+        let is_direct_child = !dir_prefix.is_empty()
+            && rel
+                .strip_prefix(&dir_prefix)
+                .is_some_and(|rest| !rest.contains('/'));
         if let Some(pf) = parsed {
-            collect_crate_root_refs(&pf.items, &mut needed_from_root);
+            collect_module_root_refs(&pf.items, prefix_segs, is_direct_child, &mut needed_from_root);
         }
     }
     if needed_from_root.is_empty() {
         return plan;
     }
 
-    // 2. Collect `pub use submod::{Item, ...};` re-exports in `src/lib.rs` for direct forwarding.
+    let rewrite_key = |nm: &str| {
+        if prefix_dot.is_empty() {
+            nm.to_owned()
+        } else {
+            format!("{prefix_dot}.{nm}")
+        }
+    };
+
+    // 2. Collect `pub use submod::{Item, ...};` re-exports in `root_rel` for direct forwarding.
     let mut reexports = BTreeMap::new();
     for item in &lib_file.items {
         if let syn::Item::Use(iu) = item {
@@ -867,13 +946,14 @@ fn plan_cycle_breaks(
     }
     for name in &needed_from_root {
         if let Some(target) = reexports.get(name) {
-            plan.rewrites.insert(name.clone(), format!("crate.{target}"));
+            plan.rewrites
+                .insert(rewrite_key(name), format!("{target_base}.{target}"));
         }
     }
 
     // 3. Collect root-defined items (`struct`, `enum`, `type`, `const`, `fn`, `trait`) imported
     //    by submodules (along with their inherent/trait impl blocks and local root dependencies)
-    //    and extract into `src/_crate_root.slime`.
+    //    and extract into `<dir>/_crate_root.slime`.
     let mut extracted_names_set = BTreeSet::new();
     let mut root_item_names = BTreeSet::new();
     let root_decls: Vec<(usize, String, String)> = lib_file
@@ -896,7 +976,7 @@ fn plan_cycle_breaks(
         })
         .collect();
     for (idx, raw_nm, nm) in &root_decls {
-        if needed_from_root.contains(nm) && !plan.rewrites.contains_key(nm) {
+        if needed_from_root.contains(nm) && !plan.rewrites.contains_key(&rewrite_key(nm)) {
             plan.skip_lib_items.insert(*idx);
             extracted_names_set.insert(raw_nm.clone());
             root_item_names.insert(nm.clone());
@@ -904,7 +984,7 @@ fn plan_cycle_breaks(
     }
     if !extracted_names_set.is_empty() {
         // Pull in any root-level declarations referenced by extracted items/impls so
-        // `_crate_root.slime` remains self-contained without importing `crate`.
+        // `_crate_root.slime` remains self-contained without importing its parent module.
         let mut changed = true;
         while changed {
             changed = false;
@@ -920,7 +1000,7 @@ fn plan_cycle_breaks(
                 let refs = collect_item_ident_tokens(item);
                 for (dep_idx, dep_raw, dep_nm) in &root_decls {
                     if !plan.skip_lib_items.contains(dep_idx)
-                        && !plan.rewrites.contains_key(dep_nm)
+                        && !plan.rewrites.contains_key(&rewrite_key(dep_nm))
                         && refs.contains(dep_raw)
                     {
                         plan.skip_lib_items.insert(*dep_idx);
@@ -933,9 +1013,13 @@ fn plan_cycle_breaks(
         }
         let mut em = Emitter::new(lib_src, false);
         em.index = crate_index.clone();
-        em.module_path = format!("{pkg_name}::_crate_root");
+        em.module_path = if prefix_dot.is_empty() {
+            format!("{pkg_name}::_crate_root")
+        } else {
+            format!("{pkg_name}::{}::_crate_root", prefix_dot.replace('.', "::"))
+        };
         em.only_items = Some(plan.skip_lib_items.clone());
-        em.out.push_str("//! Items extracted from crate root to break `crate -> mod -> crate` import cycles.\n\n");
+        em.out.push_str("//! Items extracted from module root to break `mod -> child -> mod` import cycles.\n\n");
         em.emit_file(lib_file);
         let item_is_pub: BTreeMap<String, bool> = lib_file
             .items
@@ -974,11 +1058,10 @@ fn plan_cycle_breaks(
             })
             .collect();
         for nm in &root_item_names {
-            plan.rewrites.insert(nm.clone(), format!("crate._crate_root.{nm}"));
+            plan.rewrites
+                .insert(rewrite_key(nm), format!("{target_base}._crate_root.{nm}"));
         }
         let emitted_comments = em.comments.emitted();
-        // Do not emit `use _crate_root.<mod>` for extracted inline modules; emit forwarding
-        // shim modules in `lib.slime` preserving the original module visibility.
         for nm in root_item_names {
             if inline_extracted_mods.contains_key(&nm) {
                 continue;
@@ -1004,6 +1087,76 @@ fn plan_cycle_breaks(
     }
 
     plan
+}
+
+fn collect_module_root_refs(
+    items: &[syn::Item],
+    prefix_segs: &[String],
+    include_super: bool,
+    out: &mut BTreeSet<String>,
+) {
+    for item in items {
+        match item {
+            syn::Item::Use(iu) => {
+                collect_use_tree_after_prefix(&iu.tree, "crate", prefix_segs, out);
+                if include_super {
+                    collect_use_tree_after_prefix(&iu.tree, "super", &[], out);
+                }
+            }
+            syn::Item::Mod(im) => {
+                if let Some((_, sub)) = &im.content {
+                    collect_module_root_refs(sub, prefix_segs, false, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_use_tree_after_prefix(
+    tree: &syn::UseTree,
+    root_kw: &str,
+    prefix_segs: &[String],
+    out: &mut BTreeSet<String>,
+) {
+    let syn::UseTree::Path(p) = tree else {
+        return;
+    };
+    if p.ident != root_kw {
+        return;
+    }
+    let mut cur = p.tree.as_ref();
+    for seg in prefix_segs {
+        match cur {
+            syn::UseTree::Path(next)
+                if crate::keywords::escape_path_seg(&next.ident.to_string()) == *seg =>
+            {
+                cur = next.tree.as_ref();
+            }
+            _ => return,
+        }
+    }
+    collect_immediate_use_names(cur, out);
+}
+
+fn collect_immediate_use_names(tree: &syn::UseTree, out: &mut BTreeSet<String>) {
+    match tree {
+        syn::UseTree::Name(n) => {
+            out.insert(crate::keywords::escape_path_seg(&n.ident.to_string()));
+        }
+        syn::UseTree::Rename(r) => {
+            out.insert(crate::keywords::escape_path_seg(&r.ident.to_string()));
+        }
+        syn::UseTree::Path(sub) => {
+            out.insert(crate::keywords::escape_path_seg(&sub.ident.to_string()));
+        }
+        syn::UseTree::Group(g) => {
+            for it in &g.items {
+                collect_immediate_use_names(it, out);
+            }
+        }
+        syn::UseTree::Glob(_) => {}
+    }
 }
 
 fn collect_implicit_dep_mods(
@@ -1057,51 +1210,7 @@ fn collect_implicit_dep_mods(
         .collect()
 }
 
-fn collect_crate_root_refs(items: &[syn::Item], out: &mut BTreeSet<String>) {
-    for item in items {
-        match item {
-            syn::Item::Use(iu) => collect_crate_use_tree(&iu.tree, out),
-            syn::Item::Mod(im) => {
-                if let Some((_, sub)) = &im.content {
-                    collect_crate_root_refs(sub, out);
-                }
-            }
-            _ => {}
-        }
-    }
-}
 
-fn collect_crate_use_tree(tree: &syn::UseTree, out: &mut BTreeSet<String>) {
-    if let syn::UseTree::Path(p) = tree {
-        if p.ident == "crate" {
-            match p.tree.as_ref() {
-                syn::UseTree::Name(n) => {
-                    out.insert(crate::keywords::escape_path_seg(&n.ident.to_string()));
-                }
-                syn::UseTree::Rename(r) => {
-                    out.insert(crate::keywords::escape_path_seg(&r.ident.to_string()));
-                }
-                syn::UseTree::Group(g) => {
-                    for it in &g.items {
-                        match it {
-                            syn::UseTree::Name(n) => {
-                                out.insert(crate::keywords::escape_path_seg(&n.ident.to_string()));
-                            }
-                            syn::UseTree::Rename(r) => {
-                                out.insert(crate::keywords::escape_path_seg(&r.ident.to_string()));
-                            }
-                            syn::UseTree::Path(sub) => {
-                                out.insert(crate::keywords::escape_path_seg(&sub.ident.to_string()));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-}
 
 fn collect_reexport_targets(
     tree: &syn::UseTree,
@@ -1139,6 +1248,100 @@ fn collect_reexport_targets(
             }
         }
         syn::UseTree::Glob(_) => {}
+    }
+}
+
+fn write_usize_map(out: &mut String, map: &BTreeMap<String, usize>) {
+    if map.is_empty() {
+        out.push_str("{}");
+        return;
+    }
+    out.push('{');
+    for (idx, (k, v)) in map.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push(' ');
+        json::write_str(out, k);
+        out.push_str(&format!(": {v}"));
+    }
+    out.push_str(" }");
+}
+
+fn is_trust_boundary_diag(code: &str) -> bool {
+    matches!(
+        code,
+        "M_UNSAFE"
+            | "M_RAW_PTR"
+            | "M_EXTERN_FN"
+            | "M_EXTERN_STATIC"
+            | "M_EXTERN_ITEM"
+            | "M_STATIC_MUT"
+            | "M_INLINE_ASM"
+    )
+}
+
+fn record_module_fns(report: &mut CrateReport, functions: &[FnRecord]) {
+    for f in functions {
+        if f.is_test {
+            report.test_fns_total += 1;
+            if f.clean {
+                report.test_fns_clean += 1;
+            }
+        } else {
+            report.prod_fns_total += 1;
+            if f.clean {
+                report.prod_fns_clean += 1;
+            } else {
+                if !f.diag_codes.is_empty()
+                    && f.diag_codes.iter().all(|c| is_trust_boundary_diag(c))
+                {
+                    report.trusted_only_dirty_prod += 1;
+                }
+                for code in &f.diag_codes {
+                    *report.dirty_prod_by_diag.entry(code.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+}
+
+fn collect_local_dep_indices(
+    manifest: &str,
+    crate_dir: &Path,
+    out: &mut CrateIndex,
+    depth: usize,
+    seen: &mut BTreeSet<PathBuf>,
+) {
+    if depth >= 3 {
+        return;
+    }
+    for (_dep_name, dep_dir) in parse_local_path_deps(manifest, crate_dir) {
+        let dep_manifest_path = dep_dir.join("Cargo.toml");
+        if !dep_manifest_path.is_file() {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(&dep_dir) else {
+            continue;
+        };
+        if !seen.insert(canon) {
+            continue;
+        }
+        let mut dep_rs = Vec::new();
+        collect_rs_files(&dep_dir.join("src"), &mut dep_rs);
+        dep_rs.sort();
+        let mut dep_idx = CrateIndex::default();
+        for p in &dep_rs {
+            if let Ok(src) = fs::read_to_string(p) {
+                if let Ok(pf) = syn::parse_file(&src) {
+                    dep_idx.collect_file(&pf);
+                }
+            }
+        }
+        out.merge_from(&dep_idx);
+        if let Ok(dep_manifest) = fs::read_to_string(&dep_manifest_path) {
+            collect_local_dep_indices(&dep_manifest, &dep_dir, out, depth + 1, seen);
+        }
     }
 }
 
