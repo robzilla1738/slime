@@ -27,9 +27,11 @@ use crate::audit::{
 };
 
 mod mono;
+mod mono_ext;
 mod traits;
 pub use mono::validate_cargo_features;
 use mono::{collect_trait_ext_dep_crates, MonoContext, MonoStructSpec};
+use mono_ext::{MapSetMonoContext, MapSetMonoSpec};
 use traits::{
     async_type_contains_handle, try_monomorphize_generics, try_resolve_impl_trait_param,
 };
@@ -922,6 +924,8 @@ pub fn bind_rust_crate_from_json_with_features(
         item_rust_paths: BTreeMap::new(),
         mono_structs: Vec::new(),
         mono_active: None,
+        map_set_mono_structs: Vec::new(),
+        map_set_active: None,
         used_ext_deps: BTreeMap::new(),
         ext_handle_items: Vec::new(),
         struct_layouts: BTreeMap::new(),
@@ -980,6 +984,7 @@ pub fn bind_rust_crate_from_json_with_features(
     // Pass 1.8: register concrete monomorphizations of array-backed generic structs and
     // dependency handle types referenced directly by concrete primitive trait impls.
     ctx.discover_mono_structs(&top_items);
+    ctx.discover_map_set_mono_structs(&top_items);
     ctx.discover_ext_dep_handles(&top_items);
 
     // Pass 2: emit structs, enums, traits, methods, free functions.
@@ -992,6 +997,7 @@ pub fn bind_rust_crate_from_json_with_features(
         }
     }
     ctx.emit_mono_structs();
+    ctx.emit_map_set_mono_structs();
     ctx.emit_ext_dep_handles();
 
     // Emit shared owned-buffer free helpers only when actually referenced by String/Vec returns.
@@ -1558,6 +1564,8 @@ struct BindCtx<'a> {
     item_rust_paths: BTreeMap<ItemKey, String>,
     mono_structs: Vec<MonoStructSpec>,
     mono_active: Option<MonoContext>,
+    map_set_mono_structs: Vec<MapSetMonoSpec>,
+    map_set_active: Option<MapSetMonoContext>,
     used_ext_deps: BTreeMap<String, (String, String)>,
     ext_handle_items: Vec<ItemKey>,
     struct_layouts: BTreeMap<ItemKey, StructLayout>,
@@ -2890,6 +2898,7 @@ impl BindCtx<'_> {
 
     fn process_trait(&mut self, key: &ItemKey, name: &str, t: &Json, mod_path: &[String]) {
         if t.get("is_unsafe").and_then(Json::as_bool).unwrap_or(false) && !self.options.allow_unsafe {
+            let _ = self.emit_safe_scalar_bytes_trait_methods(key, name, t, mod_path);
             self.skip(
                 name,
                 "trait",
@@ -3021,6 +3030,7 @@ impl BindCtx<'_> {
             return;
         }
         let _ = self.emit_primitive_trait_impl_shims(key, name, t, mod_path);
+        let _ = self.emit_safe_scalar_bytes_trait_methods(key, name, t, mod_path);
         self.skip(
             name,
             "trait",
@@ -3317,6 +3327,13 @@ impl BindCtx<'_> {
                 generic_subst = Some(subst);
                 turbofish = tf;
             } else {
+                if !is_trait_method
+                    && !is_async
+                    && owner.is_none()
+                    && self.try_emit_generic_free_fn_shims(crate_idx, name, f, mod_path) > 0
+                {
+                    return true;
+                }
                 if !is_trait_method {
                     self.skip(
                         &qual,
@@ -3708,6 +3725,11 @@ impl BindCtx<'_> {
         }
         if let Some(rp) = ty.get("resolved_path") {
             if let Some(mc) = &self.mono_active {
+                if let Some(mt) = mc.resolve_self_struct(crate_idx, rp) {
+                    return Ok(mt);
+                }
+            }
+            if let Some(mc) = &self.map_set_active {
                 if let Some(mt) = mc.resolve_self_struct(crate_idx, rp) {
                     return Ok(mt);
                 }
