@@ -253,13 +253,22 @@ size_t pyslice_sum_i32(SlimeSlice_I32 xs) { return xs.len; }
     fs::write(dir.join("pyslice.c"), c_src).expect("write");
     let mut cc_cmd = Command::new("clang");
     cc_cmd.args(["-std=c11", "-O2", "-shared"]);
-    if !cfg!(windows) {
+    if cfg!(windows) {
+        cc_cmd.arg("-Wl,/EXPORT:pyslice_sum_i32");
+    } else {
         cc_cmd.arg("-fPIC");
     }
+    let pyslice_lib = dir.join(if cfg!(target_os = "macos") {
+        "libpyslice.dylib"
+    } else if cfg!(windows) {
+        "pyslice.dll"
+    } else {
+        "libpyslice.so"
+    });
     let cc = cc_cmd
         .arg(dir.join("pyslice.c"))
         .arg("-o")
-        .arg(dir.join("libpyslice.dylib"))
+        .arg(&pyslice_lib)
         .output()
         .expect("clang");
     assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
@@ -289,7 +298,7 @@ if got != 10:
         .arg("-c")
         .arg(driver)
         .arg(&dir)
-        .arg(dir.join("libpyslice.dylib"))
+        .arg(&pyslice_lib)
         .output()
         .expect("python3");
     let stdout = String::from_utf8_lossy(&run.stdout);

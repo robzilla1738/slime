@@ -72,7 +72,7 @@ fn bind_and_check(label: &str, lib_rs: &str) -> (slime_interop::RustBoundCrate, 
     fs::create_dir_all(shim_dir.join("src")).expect("mkdir shim");
     let cargo_toml = bound.shim_cargo_toml.replace(
         &format!("{label} = \"=0.1.0\""),
-        &format!("{label} = {{ path = \"{}\" }}", crate_dir.display()),
+        &format!("{label} = {{ path = \"{}\" }}", crate_dir.display().to_string().replace('\\', "/")),
     );
     fs::write(shim_dir.join("Cargo.toml"), cargo_toml).expect("write shim Cargo.toml");
     fs::write(shim_dir.join("src/lib.rs"), &bound.shim_lib_rs).expect("write shim lib.rs");
@@ -271,7 +271,7 @@ pub async fn async_gen<T: ScalarOnly>(x: T) -> T { x }
     fs::create_dir_all(shim_dir.join("src")).expect("mkdir shim");
     let cargo_toml = bound.shim_cargo_toml.replace(
         &format!("{label} = \"=0.1.0\""),
-        &format!("{label} = {{ path = \"{}\" }}", crate_dir.display()),
+        &format!("{label} = {{ path = \"{}\" }}", crate_dir.display().to_string().replace('\\', "/")),
     );
     fs::write(shim_dir.join("Cargo.toml"), cargo_toml).expect("write shim Cargo.toml");
     fs::write(shim_dir.join("src/lib.rs"), &bound.shim_lib_rs).expect("write shim lib.rs");

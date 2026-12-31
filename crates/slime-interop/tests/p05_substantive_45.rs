@@ -184,7 +184,7 @@ unsafe impl AsLeBytes for u64 {
     fs::create_dir_all(shim_dir.join("src")).expect("mkdir shim");
     let cargo_toml = bound.shim_cargo_toml.replace(
         "ext_demo = \"=0.1.0\"",
-        &format!("ext_demo = {{ path = \"{}\" }}", crate_dir.display()),
+        &format!("ext_demo = {{ path = \"{}\" }}", crate_dir.display().to_string().replace('\\', "/")),
     );
     fs::write(shim_dir.join("Cargo.toml"), cargo_toml).expect("write shim Cargo.toml");
     fs::write(shim_dir.join("src/lib.rs"), &bound.shim_lib_rs).expect("write shim lib.rs");
@@ -407,7 +407,7 @@ pub fn keep_compile<S: BuildHasher>(_s: &S) {}
     fs::create_dir_all(shim_dir.join("src")).expect("mkdir shim");
     let cargo_toml = bound.shim_cargo_toml.replace(
         "neg_demo = \"=0.1.0\"",
-        &format!("neg_demo = {{ path = \"{}\" }}", crate_dir.display()),
+        &format!("neg_demo = {{ path = \"{}\" }}", crate_dir.display().to_string().replace('\\', "/")),
     );
     fs::write(shim_dir.join("Cargo.toml"), cargo_toml).expect("write shim Cargo.toml");
     fs::write(shim_dir.join("src/lib.rs"), s).expect("write shim lib.rs");

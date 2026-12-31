@@ -384,7 +384,7 @@ where
     fs::create_dir_all(shim_dir.join("src")).expect("mkdir shim");
     let mut cargo_toml = bound.shim_cargo_toml.replace(
         "small_demo = \"=0.1.0\"",
-        &format!("small_demo = {{ path = \"{}\" }}", pkg_dir.display()),
+        &format!("small_demo = {{ path = \"{}\" }}", pkg_dir.display().to_string().replace('\\', "/")),
     );
     cargo_toml.push('\n');
     fs::write(shim_dir.join("Cargo.toml"), cargo_toml).expect("write shim Cargo.toml");
@@ -597,11 +597,11 @@ impl EmitTokens for String {
         .shim_cargo_toml
         .replace(
             "tok_quote = \"=0.1.0\"",
-            &format!("tok_quote = {{ path = \"{}\" }}", root_dir.display()),
+            &format!("tok_quote = {{ path = \"{}\" }}", root_dir.display().to_string().replace('\\', "/")),
         )
         .replace(
             "tok-dep = \"=0.1.0\"",
-            &format!("tok-dep = {{ path = \"{}\" }}", dep_dir.display()),
+            &format!("tok-dep = {{ path = \"{}\" }}", dep_dir.display().to_string().replace('\\', "/")),
         );
     fs::write(shim_dir.join("Cargo.toml"), cargo_toml).expect("write shim Cargo.toml");
     fs::write(shim_dir.join("src/lib.rs"), &bound.shim_lib_rs).expect("write shim lib.rs");

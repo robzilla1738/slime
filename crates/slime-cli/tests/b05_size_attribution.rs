@@ -301,7 +301,9 @@ fn isolation_trials_cause_diff_and_python_tool_agree() {
         let out = dir.join(format!("out_{name}"));
         fs::create_dir_all(pkg.join("src")).expect("mkdir src");
         let dep_toml = if dep {
-            format!("[dependencies]\nlens_core = {{ path = \"{}\" }}\n", lens.display())
+            let lens_raw = lens.display().to_string();
+            let lens_toml = lens_raw.strip_prefix(r"\\?\").unwrap_or(&lens_raw).replace('\\', "/");
+            format!("[dependencies]\nlens_core = {{ path = \"{lens_toml}\" }}\n")
         } else {
             String::new()
         };

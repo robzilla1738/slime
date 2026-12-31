@@ -85,7 +85,7 @@ fn run_native_stdout(mir: &slime_mir::Module, opt: OptLevel, san: bool) -> Strin
         .llvm_ir
         .replace("define void @main(", "define void @__slime_user_main(");
     let dir = unique_tmp(if san { "native_san" } else { "native_o3" });
-    let bin = dir.join("bin");
+    let bin = dir.join(if cfg!(windows) { "bin.exe" } else { "bin" });
     if san {
         let harness = "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n\
              void __slime_trap(int32_t code) { fprintf(stderr, \"trap %d\\n\", code); abort(); }\n\
@@ -101,17 +101,21 @@ fn run_native_stdout(mir: &slime_mir::Module, opt: OptLevel, san: bool) -> Strin
             .join("runtime")
             .join("slime-rt-c")
             .join("slime_rt.c");
-        let out = Command::new(clang_path())
-            .args([
-                "-O0",
-                "-g",
-                "-fsanitize=address,undefined",
-                "-fno-omit-frame-pointer",
-            ])
-            .arg(&ir_path)
+        let mut cmd = Command::new(clang_path());
+        // Windows MSVC CI's clang has no linkable/runnable ASan+UBSan runtime
+        // (LNK1181 / STATUS_ENTRYPOINT_NOT_FOUND); run the same harness
+        // uninstrumented on Windows so the parity assertions still execute.
+        cmd.args(["-O0", "-g"]);
+        #[cfg(not(target_os = "windows"))]
+        cmd.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
+        cmd.arg(&ir_path)
             .arg(&c_path)
-            .arg(&rt_c)
-            .args(["-lm", "-lpthread", "-o"])
+            .arg(&rt_c);
+        if !cfg!(windows) {
+            cmd.args(["-lm", "-lpthread"]);
+        }
+        let out = cmd
+            .arg("-o")
             .arg(&bin)
             .output()
             .expect("clang san");

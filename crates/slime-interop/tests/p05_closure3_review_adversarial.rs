@@ -262,7 +262,7 @@ impl<A: Arr, const K: usize> WithConst<A, K> { pub fn new() -> Self { Self { _m:
         sdir.join("Cargo.toml"),
         bound.shim_cargo_toml.replace(
             "mono_adv = \"=0.1.0\"",
-            &format!("mono_adv = {{ path = \"{}\" }}", pkg.display()),
+            &format!("mono_adv = {{ path = \"{}\" }}", pkg.display().to_string().replace('\\', "/")),
         ),
     )
     .expect("shim Cargo.toml");
@@ -357,7 +357,7 @@ impl<A: RestrictedArr> RestrictedBuf<A> {
             sdir2.join("Cargo.toml"),
             bound2.shim_cargo_toml.replace(
                 "mono_where_bug = \"=0.1.0\"",
-                &format!("mono_where_bug = {{ path = \"{}\" }}", pkg2.display()),
+                &format!("mono_where_bug = {{ path = \"{}\" }}", pkg2.display().to_string().replace('\\', "/")),
             ),
         )
         .expect("shim2 Cargo.toml");
