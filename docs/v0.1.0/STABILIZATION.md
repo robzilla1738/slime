@@ -1,4 +1,4 @@
-# Slime v0.1.0 Stabilization Dashboard — Candidate 7 verification
+# Slime v0.1.0 Stabilization Dashboard — Candidate 8 verification
 
 > **Hard merge freeze active on `v0.1.0/integration` at Candidate #6 `6788a5b27a52cc5809d277e7c8baacfcb5461771`.**
 > Candidate #6 fast-forwarded `ed61c669 -> 6788a5b2` with **10 `--no-ff` merges (`#303–#312`) — zero conflicts, zero glue needed, zero C lines changed** (**`126` total stabilization PRs** across Cand #2 `26` + Cand #3 `46` + Cand #4 `27` + Cand #5 `17` + Cand #6 `10`!). Do **not** merge to `v0.1.0/integration`, push to `v0.1.0/integration`, or cancel any Candidate #6 run until the coordinator lifts the freeze.
@@ -12,7 +12,7 @@
 | Frozen candidate SHA (`origin/v0.1.0/integration`) | `6788a5b27a52cc5809d277e7c8baacfcb5461771` (**Candidate #6**: 10 PRs `#303–#312`, 0 glue, atop Cand #5 `ed61c669`) |
 | Ledger tip (`origin/v0.1.0/ledger`) | `25ee7605f7ac` (unchanged pending a green revision and evidence review) |
 | Dashboard branch | `v0.1.0/stabilization-dashboard` (draft [PR #190](https://github.com/robzilla1738/slime/pull/190); worktree `slime-v100-stab-dash`; **not merged during freeze**) |
-| Audit timestamp | `2026-12-31T14:51Z` (`2026-12-31T08:51-06:00`) |
+| Audit timestamp | `2026-12-31T15:07Z` (`2026-12-31T09:07-06:00`) |
 | Candidate #6 verified invariants | `CORE=4,151 / 8,000`, `FULL=46,397 / 46,397`, `703` bound exports (`gen_slime_binding` fresh), `unlisted_tests: []`, `REVIEWED_WORKFLOW=4d5aaefb53e0f5487010955ba8d97449ee578b3ac0e97286514c70dc0235e919`, `PROFRAW_LEAKS=0`, workspace `clippy --all-targets -- -D warnings` **0w/0e**, `spec_facts.py --check` **OK**, `amalgamate` **10 fresh**, `gen_trusted_wrappers` fresh, `check-snapshots` **PASS**, `conformance --validate-only` **0 error(s)**, `test_verdicts` **8/8**, `docs_codeblocks` **99/99**, `validate_editor` **PASS**, `node --test` **44/44**, `test_audit` **8/8**, `h09_split_guard` **3/3**, `h10_split_layout` **1/1**, **`p05_*` `91/91` (18 suites, `RUSTUP_AUTO_INSTALL=0`)** |
 | Safety / compute policy | Zero `boat.dev` calls (ban active), zero ungranted Mac Cargo builds, zero edits to `tools/ci_perf_baseline.json`, zero `SLIME_PERF_OVERRIDE`, zero `strip = "symbols"` / sidecars |
 
@@ -34,7 +34,7 @@ All 44 provisional orders remain open pending evidence against their original re
 
 ---
 
-## 2. Candidate 6 results and candidate 7 verification
+## 2. Candidate 6 results and verification branches
 
 Integration remains frozen at `6788a5b2`. [Candidate 7](https://github.com/robzilla1738/slime/tree/v0.1.0/candidate/7-check) at [505e61a0](https://github.com/robzilla1738/slime/commit/505e61a07aa4ad8b0563323b126a8a2ae8771973) combines 37 proposed changes for testing. No provisional orders have closed.
 
@@ -49,10 +49,16 @@ Integration remains frozen at `6788a5b2`. [Candidate 7](https://github.com/robzi
 
 - At `2884ef5e`, strict workspace Clippy passed. A focused rerun passed 76 tests in 19 binaries, including checks for archive recovery, Win64 slice layout, duplicate wakeups and replicated state.
 - At `931cf8e0`, 52 CI self-tests passed but the runtime exceeded its ceiling by 42 lines. At `505e61a0`, strict workspace Clippy, the plan check, spec facts and full runtime contracts passed locally. The runtime now measures **4,151 core and 46,387 total lines** against ceilings of 8,000 and 46,397. All 705 functions, 11 services and 10 generated amalgamations passed.
-- [Candidate 7 CI](https://github.com/robzilla1738/slime/actions/runs/52983421106) is running. Cross-target compilation, rustdoc and Windows Clippy passed. The Linux offline kit failed. A [separate kit run](https://github.com/robzilla1738/slime/actions/runs/52984972704) tests xz compression at `c8148e5e` on Linux and macOS with the original byte limit.
-- Independent reviews of #354 through #359 are complete. Their changes are combined locally at `c0020e51` for the next verification round. The full 100,000-edit replay is still running.
-- [S04](https://github.com/robzilla1738/slime/pull/345) supersedes #314. Missing or invalid peak memory readings now fail the check. Fresh Linux execution is pending.
-- [V04](https://github.com/robzilla1738/slime/pull/353) supersedes #316 to include the default host in target identity. Hold [S07](https://github.com/robzilla1738/slime/pull/315) for the proposed ceiling increase. [M02](https://github.com/robzilla1738/slime/pull/317) still needs independent review.
+- [Candidate 7 CI](https://github.com/robzilla1738/slime/actions/runs/52983421106) is running. Cross-target compilation, desktop packaging, clean Windows installation and removal, rustdoc and Windows Clippy passed. Linux failed the kit and conformance steps.
+- [Candidate 8](https://github.com/robzilla1738/slime/tree/v0.1.0/candidate/8-combined) at [8cecbca3](https://github.com/robzilla1738/slime/commit/8cecbca38288065645d00e22ec1e40e3cb26321c) combines 51 proposed changes. [Linux performance](https://github.com/robzilla1738/slime/actions/runs/52987505981) is running on this revision. Integration and ledger remain unchanged.
+- Contract validation, the plan and generated spec facts passed at this revision. The runtime measures 4,151 core and **46,386 total C lines**. Five Metal tests passed on physical Apple Silicon. The hosted virtual GPU lacks required features, so the hosted hardware check remains open.
+- [Conformance](https://github.com/robzilla1738/slime/pull/366) now requires eight previously refused array and slice sorting cells to execute successfully. All 30 conformance unit tests and 20 focused cells passed locally. The full 4,360 cells still need a fresh run.
+- [S07](https://github.com/robzilla1738/slime/pull/368) replaces #315 without increasing the C ceiling. Linux x86-64 under emulation passed 22 sanitizer checks during development. The final atomic PID change passed the fork and nested reduction controls under ASan and UBSan. macOS LeakSanitizer still hangs in a standalone fork control. No alarm was extended.
+- [S04](https://github.com/robzilla1738/slime/pull/345) supersedes #314. [V04](https://github.com/robzilla1738/slime/pull/353) supersedes #316. The full 100,000-edit replay has passed 53,260 edits so far.
+- [Offline SDK](https://github.com/robzilla1738/slime/actions/runs/52984972704) at `c8148e5e` produced a 10,975,876-byte Linux archive. Apple Silicon produced 8,946,748 bytes locally. The Linux kit still needs to shrink by at least 975,877 bytes. #363 is outside Candidate 8.
+- [M02](https://github.com/robzilla1738/slime/pull/370) fixes uncounted tape allocations found in #317. The 3× reverse-mode cost requirement still fails independent cases. Both changes remain outside Candidate 8.
+- [Build tracking](https://github.com/robzilla1738/slime/pull/369) was returned after a new dependency build script produced a stale incremental compiler digest. The independent reproducer is at `980ab276`.
+
 - Promotion requires green checks on the combined revision, performance and size evidence, and individual independent acceptance. Keep the 10,000,000-byte kit limit and the existing runtime ceiling.
 
 ### Reproduce the local checks
@@ -74,6 +80,19 @@ cargo test --locked --offline --no-fail-fast \
   -p slime-lower --test c7_lock_cb_siblings \
   -p slime-replay --test c7_review_store_retention --test c7_snapshot_oracle --test w05_world_sim -- --test-threads=1
 python3 -B runtime/contracts/check_contracts.py
+cargo test --locked --offline -p slime-gpu --test g06_metal_execution -- --test-threads=1
+cargo test --locked --offline -p slime-cli --test ticket21_http twenty_line_http_server_holds_1000_open_conns_with_slow_client_isolation -- --exact --nocapture
+python3 -B -m unittest discover -s conformance -p 'test_*.py'
+cargo build --locked --offline -p slime-cli --bin slime
+python3 -B conformance/verify.py --slime target/debug/slime --report-gates --jobs 2 --row sort_by_key --row builtin.Secret.
+```
+
+On Linux x86-64 with Clang 23, run the task runtime checks from the same verification branch.
+
+```sh
+python3 -B runtime/contracts/run_sanitizers.py --test slime-rt-tasks/test_slime_tasks --test slime-rt-tasks/tests/s07_worker_lifetime --test slime-rt-tasks/tests/s07_reduce_bench --sanitizers address,undefined
+clang -std=c11 -Wall -Wextra -Werror -pedantic -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -pthread runtime/slime-rt-tasks/tests/c8_nested_reduce.c runtime/slime-rt-tasks/slime_tasks.c -lm -o target/c8_nested
+timeout 25 target/c8_nested
 ```
 
 
