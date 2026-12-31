@@ -666,24 +666,6 @@
     "crates/slime-pkg/src/upgrade",
     "crates/slime-pkg/src/upgrade.rs"
    ]
-  },
-  "P06": {
-   "agent": "codex-root",
-   "branch": "v0.1.0/work/P06-give-blood-users-a-verified-migration-pa",
-   "commit": "dfa39b5ba4fe1b8ebce883461be00cf61c8e4e47",
-   "evidence": "docs/v0.1.0/evidence/orders/P06/README.md",
-   "returned": "Real W1 write_bytes failure set treated as function body. Editing broken_pipe cleanup still reports 8 unchanged rather than 7. Independent red c49c0b79.",
-   "since": "2026-12-31T18:53:42Z",
-   "submitted": "2026-12-31T19:02:45Z",
-   "until": "2027-01-01T07:06:02Z",
-   "writes": [
-    "apps/order_service",
-    "bench/v03",
-    "docs/book/from-blood.md",
-    "docs/v0.4-blood-status.md",
-    "examples/blood_bridge",
-    "tools/blood"
-   ]
   }
  },
  "held": {},
@@ -1098,6 +1080,23 @@
   }
  },
  "review": {
+  "P06": {
+   "agent": "codex-root",
+   "branch": "v0.1.0/work/P06-give-blood-users-a-verified-migration-pa",
+   "commit": "a98b9d1697746c74320df3258455e749603d7562",
+   "evidence": "docs/v0.1.0/evidence/orders/P06/README.md",
+   "returned": "Real W1 write_bytes failure set treated as function body. Editing broken_pipe cleanup still reports 8 unchanged rather than 7. Independent red c49c0b79.",
+   "since": "2026-12-31T18:53:42Z",
+   "submitted": "2026-12-31T19:06:57Z",
+   "writes": [
+    "apps/order_service",
+    "bench/v03",
+    "docs/book/from-blood.md",
+    "docs/v0.4-blood-status.md",
+    "examples/blood_bridge",
+    "tools/blood"
+   ]
+  },
   "P09": {
    "agent": "vmfix",
    "branch": "v0.1.0/work/P09-make-the-runtime-optional-on-bare-metal",
