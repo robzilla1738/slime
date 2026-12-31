@@ -156,3 +156,22 @@ Round 2 verification results (exit `0`):
 - `cargo test --locked --offline --release -p slime-cli --test cli_registry_contract`: `3 passed; 0 failed`
 - `cargo test --locked --offline --release -p slime-cli --test cli_command_goldens global_help_and_version_match_goldens`: `1 passed; 0 failed`
 - `python3 -B tools/size_attribution.py trials`: `TRIALS_OK`
+
+## Candidate #3 Verification (`f5646d35facf6738202c7e4f43ab40d6a540588f`)
+
+Re-measured on exact Candidate #3 `f5646d35` (E2B `slime-linux-x64-v2`, `ig7h7g1kxn85dv67903c2`, auto-killed; `E2B_EXIT=1` was only a `NoneType` format bug in the inline summary printer *after* every test and sweep printed cleanly).
+
+- `cargo test --locked --release -p slime-cli --test b05_size_attribution`: **6/6 passed** (`3.46s`).
+- `python3 -B tools/size_attribution.py sweep --slime target/release/slime`: **50/50 native** and **50/50 web** samples passed.
+
+| Target | `0.0.10` Baseline | Cand #3 Default Opt | Delta | Cand #3 `--opt size` | Delta | Cap / Status |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `hello` (native Linux) | `14,568 B` | `4,600 B` (`1,511` gz) | `-68.4%` | `4,600 B` (`1,511` gz) | `-68.4%` | `<= 14,504 B` **PASS** |
+| `hello` (web Wasm) | — | `93 B` | — | `93 B` (`100` gz) | — | `<= 181 B` **PASS** |
+| `dispatch` (native Linux) | `394,776 B` | `122,696 B` | `-68.9%` | `102,824 B` (`51,988` gz) | `-74.0%` | Smaller **PASS** |
+| `shop` (native Linux) | `411,168 B` | `153,240 B` | `-62.7%` | `128,824 B` (`62,779` gz) | `-68.7%` | Smaller **PASS** |
+| `order_service` (native Linux) | `792,432 B` | `333,328 B` | `-57.9%` | `289,416 B` (`135,793` gz) | `-63.5%` | Smaller **PASS** |
+
+- **4/4 web apps (`--opt size`, `0 B` unassigned):** `lens_core` `28,425 B` (`10,801` gz), `order_policy` `734 B` (`448` gz), `slime_asteroids` `29,696 B` (`16,835` gz), `slime_synth` `21,205 B` (`13,493` gz).
+- **7/7 web examples (`0 B` unassigned):** `01_hello_math` `1,219 B`, `02_particle_arena` `6,789 B`, `03_audio_synth` `13,593 B`, `05_web_physics_lib` `1,664 B`, `06_indexed_mesh` `1,417 B`, `07_cpu_gpu` `149 B`, `v007_single_file_server` `101 B`.
+- Showcase HTML apps and `examples/04_landing_flight.slime` were not rebuilt in this sweep (matching gap #7 above). Compiler-level raised-bar items (gap #5) remain open.

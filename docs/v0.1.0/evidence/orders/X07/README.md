@@ -183,3 +183,12 @@ Every glitch (`dt >= period`) is reported verbatim. During the 1M-block Round 2 
   - `slime-llvm --lib`: **27/27 PASS**; `b02_cgu_soundness`: **6/6 PASS**; `c04_wasm_containment`: **1/1 PASS**; `x07_zero_array_codegen`: **2/2 PASS**
   - `cargo test --locked --release -p slime-cli --test x07_audio_hosts_e2e`: **2/2 PASS** (`82.47s`)
   - Remaining external requirement (`--open`): physical audio interface (DAC/ADC) and real DAW host with OS real-time thread priority.
+
+## Candidate #3 Verification (`f5646d35facf6738202c7e4f43ab40d6a540588f`)
+
+Re-ran `x07_audio_hosts_e2e` on exact Candidate #3 `f5646d35` (including the final 1-line `tools/audio/x07_worklet_verify.mjs` `inR[i] = inL[i] * 0.75` edit that had only been syntax-checked prior to merge) on E2B `slime-linux-x64-v2` (`ig7h7g1kxn85dv67903c2`, auto-killed):
+
+- `cargo test --locked --release -p slime-cli --test x07_audio_hosts_e2e -- --nocapture`: **2/2 passed** (`71.19s`)
+  - `audio_abi_rejects_malformed_effect_signatures`: ok
+  - `synth_and_effect_build_and_match_across_three_hosts`: ok
+- Remaining external requirement (`--open`): physical audio interface (DAC/ADC) and real DAW host with OS real-time thread priority.
