@@ -15,7 +15,7 @@
 ## Deliverables
 
 1. **Speed lab (`bench/v010/speed_lab/`):**
-   - `lab.mjs` — reuses `bench/lib/stats.mjs` (`balancedBlockOrder`, `bootstrapPairedRatioCI`, `extractPairedBlockRatios`, `quantileType7`, `summarizeSeries`); tracks compile time, setup/cold/steady runtime separately, `/usr/bin/time -l` peak RSS, binary bytes, honest energy availability (`available: false`), log-log growth-curve fitting (`fitGrowthCurve`), and high-confidence paired `AB/BA` regression verdicts (`REGRESSION_Z = 3.54`, fail-closed `inconclusive` when host noise exceeds resolution).
+   - `lab.mjs` — reuses `bench/lib/stats.mjs` (`balancedBlockOrder`, `bootstrapPairedRatioCI`, `extractPairedBlockRatios`, `quantileType7`, `summarizeSeries`); tracks compile time, setup/cold/steady runtime separately, `/usr/bin/time -l` peak RSS, binary bytes, honest energy availability (`available: false`), log-log growth-curve fitting (`fitGrowthCurve`), and high-confidence paired `AB/BA` regression verdicts (`studentTCrit9996(df)`, `REGRESSION_Z = 3.5401` for `df > 120`, fail-closed `inconclusive` unless the CI excludes `1.0` past `±minEffect` or sits within `[1 - maxHalfWidth, 1 + maxHalfWidth]` containing `1.0`).
    - `verify_lab.mjs` — raised-bar attack proof (`20/20` planted 2% slowdown calibration, `0/100` unchanged false alarms, `20/20` compiled native quadratic loop attack with `0/20` linear false alarms, plus honest live host `A vs A` and `A vs A+2%` probes).
    - `run_7family.mjs` + `workloads/f1..f7.{slime,rs}` — 7 complete whole-loop paired Slime vs Rust programs with zero per-element FFI, matched overflow checking (`-C overflow-checks=on`), exact bit-for-bit checksum parity on every invocation, plain arrays explicitly separated from handle/record/heap layouts, and every losing family reported.
    - `test_speed_lab.mjs` — `node --test` unit suite (`4/4`).
@@ -53,7 +53,7 @@ All 7 workloads produced **identical exact checksums** across Slime and Rust on 
 | Family | Layout class | N | Exact checksum | Ratio median (99.96% CI) | Verdict | Steady ms (S / R) | Cold wall ms (S / R) | Setup ms (S / R) | Compile ms (S / R) | Binary B (S / R) | Peak RSS KiB (S / R) | Growth slope α (S / R) |
 | --- | --- | ---: | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `f1_sum_plain_array` | `plain_array` | 80000 | `4129195989040034848` | `0.941x` (`[0.820, 1.037]`) | inconclusive | 0.319 / 0.337 | 38.19 / 47.47 | 0.145 / 0.152 | 366 / 137 | 33888 / 492232 | 2336 / 2528 | 1.024 / 1.016 |
-| `f2_stable_filter_handles` | `handles_and_records` | 32000 | `-311315006609562400` | **`1.102x`** (`[1.016, 1.210]`) | regression | 0.962 / 0.868 | 29.83 / 50.06 | 0.091 / 0.075 | 363 / 149 | 33896 / 492288 | 2832 / 2656 | 1.206 / 1.088 |
+| `f2_stable_filter_handles` | `value_records` | 32000 | `-311315006609562400` | **`1.102x`** (`[1.016, 1.210]`) | regression | 0.962 / 0.868 | 29.83 / 50.06 | 0.091 / 0.075 | 363 / 149 | 33896 / 492288 | 2832 / 2656 | 1.206 / 1.088 |
 | `f3_particles_soa` | `plain_array` | 64000 | `6701005223448790002` | **`0.290x`** (`[0.251, 0.376]`) | improved | 0.309 / 1.070 | 35.02 / 51.04 | 0.420 / 0.431 | 354 / 158 | 33888 / 492216 | 2720 / 2896 | 1.106 / 1.045 |
 | `f4_order_policy` | `records` | 32000 | `-2859376202187278048` | `0.925x` (`[0.713, 1.352]`) | inconclusive | 2.219 / 2.425 | 28.88 / 67.30 | 0.096 / 0.100 | 400 / 155 | 33888 / 492600 | 2704 / 2896 | 1.041 / 1.085 |
 | `f5_dijkstra_pq` | `handles_and_heap` | 8000 | `1586805442243006495` | **`1.074x`** (`[0.965, 1.176]`) | inconclusive | 1.206 / 1.108 | 37.98 / 44.14 | 0.078 / 0.070 | 435 / 227 | 33904 / 492192 | 2080 / 2224 | 1.029 / 0.942 |
@@ -61,7 +61,7 @@ All 7 workloads produced **identical exact checksums** across Slime and Rust on 
 | `f7_biquad_dsp` | `plain_array` | 128000 | `-7876869203130145280` | **`2.698x`** (`[2.645, 2.772]`) | regression | 10.303 / 3.788 | 42.63 / 45.62 | 0.233 / 0.238 | 354 / 139 | 33888 / 492176 | 2688 / 2880 | 1.000 / 1.014 |
 
 **Losing families (steady median > 1.0, printed honestly):**
-- `f2_stable_filter_handles` (`1.102x`, `handles_and_records`)
+- `f2_stable_filter_handles` (`1.102x`, `value_records`)
 - `f5_dijkstra_pq` (`1.074x`, `handles_and_heap`)
 - `f7_biquad_dsp` (`2.698x`, `plain_array` — real codegen gap worth filing for follow-up optimization)
 - **Compile time:** Slime is `1.9x–2.8x` slower to compile than `rustc` (`351–435 ms` vs `126–227 ms`).
@@ -115,3 +115,13 @@ Round 2 verification results:
 - `node bench/v010/speed_lab/verify_lab.mjs` (`loadavg [23.78, 32.3, 43.04]`): `calibration_sigma_0_4pct_30pairs` `20/20` caught / `0/100` null false alarms; `compiled_growth_attack` `20/20` quadratic caught (`slope = 1.9809, r2 = 1.0`) / `0/20` linear false alarms; live host probes (`crit_t = 5.2022`, `n = 12`): `same` `0.992978` (`boot95 [0.9778, 0.9987]`, `inconclusive`), `slow` `1.01884` (`boot95 [1.0069, 1.0275]`, `inconclusive`).
 - `run_7family.mjs --blocks 6 --warmup 1` (release `slime` `sha256: 41c08d9e6fca74aa3471432dc1a9f1aebda9223165b201998f4a68d127d23170`, `7fam sha256: 8a5b3364188e2e0daf77d7f19570df22b5853f86b771f088e105b6233738098b`, `crit_t = 8.3634`, all 7 growth-curve checksums matched at every size): `f1` `0.964x` (`inconclusive`), `f2` `1.047x` (`inconclusive`), `f3` `0.286x` (`improved`), `f4` `1.152x` (`inconclusive`), `f5` `1.067x` (`inconclusive`), `f6` `1.046x` (`inconclusive`), `f7` `2.703x` (`regression`); `losing_families_steady`: `f2`, `f4`, `f5`, `f6`, `f7` (honestly reported under busy swarm load).
 - `dispatch.py` + `--verify` + `controls.py`: PASS (`109` queries matched, `9` metadata + `2` link tampers rejected).
+
+## Round 3 review fix (`#459` by `helium-spruce`)
+
+1. **`bench/v010/speed_lab/lab.mjs` (`evaluatePairedRatios`):** default verdict changed from `"unchanged"` to `"inconclusive"`; `"unchanged"` is now emitted only when the CI lies within `[1 - maxHalfWidth, 1 + maxHalfWidth]` and contains `1.0` (`ciLow <= 1.0 && ciHigh >= 1.0`). Prevents shifted or asymmetric CIs with `halfWidth <= maxHalfWidth` from being reported `"unchanged"`.
+2. **`bench/v010/speed_lab/test_speed_lab.mjs`:** added regression checks for `1.009/1.031`, `1.008/1.032`, `0.968/0.992`, `1.001/1.004`, and `0.995/1.022` all returning `"inconclusive"`.
+3. **Doc sync:** updated `studentTCrit9996(df)` / `REGRESSION_Z = 3.5401` and `f2_stable_filter_handles` `value_records` labels above.
+
+Round 3 verification results:
+- `node --test bench/v010/speed_lab/test_speed_lab.mjs`: **4/4 pass** (`75.0 ms`).
+- `node bench/v010/speed_lab/verify_lab.mjs` (`loadavg [6.1, 17.07, 32.89]`): `calibration_sigma_0_4pct_30pairs` `20/20` caught / `0/100` null false alarms; `compiled_growth_attack` `20/20` quadratic caught (`slope = 1.9791, r2 = 1.0`) / `0/20` linear false alarms; live host probes (`crit_t = 5.2022`, `n = 12`): `same` `0.999309` (`ci9996 [0.919104, 1.091497]`, `boot95 [0.9672, 1.0299]`, `inconclusive`), `slow` `1.017984` (`ci9996 [0.983912, 1.041421]`, `boot95 [1.0009, 1.0216]`, `inconclusive`).

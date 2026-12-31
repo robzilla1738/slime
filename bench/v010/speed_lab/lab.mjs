@@ -188,13 +188,18 @@ export function evaluatePairedRatios(ratios, { resamples = 2000, z = null, minEf
   const boot = bootstrapPairedRatioCI(ratios, { resamples, margin: 0.02 });
   const median = quantileType7(ratios, 0.5);
 
-  let verdict = "unchanged";
+  let verdict = "inconclusive";
   if (ciLow > 1.0 + minEffect) {
     verdict = "regression";
   } else if (ciHigh < 1.0 - minEffect) {
     verdict = "improved";
-  } else if (halfWidth > maxHalfWidth) {
-    verdict = "inconclusive";
+  } else if (
+    ciLow >= 1.0 - maxHalfWidth &&
+    ciHigh <= 1.0 + maxHalfWidth &&
+    ciLow <= 1.0 &&
+    ciHigh >= 1.0
+  ) {
+    verdict = "unchanged";
   }
   return {
     n_pairs: ratios.length,

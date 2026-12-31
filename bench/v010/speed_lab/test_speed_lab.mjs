@@ -56,6 +56,19 @@ test("evaluatePairedRatios catches 2% slowdown, populates bootstrap CI, stays qu
 
   const noisy = [0.85, 1.18, 0.88, 1.15, 0.84, 1.2];
   assert.equal(evaluatePairedRatios(noisy, { resamples: 200 }).verdict, "inconclusive");
+
+  // CI excluding 1.0 or extending past +/-maxHalfWidth must never be reported unchanged,
+  // even when halfWidth <= maxHalfWidth.
+  for (const ratios of [
+    Array.from({ length: 12 }, (_, i) => (i % 2 === 0 ? 1.009 : 1.031)),
+    Array.from({ length: 12 }, (_, i) => (i % 2 === 0 ? 1.008 : 1.032)),
+    Array.from({ length: 12 }, (_, i) => (i % 2 === 0 ? 0.968 : 0.992)),
+    Array.from({ length: 12 }, (_, i) => (i % 2 === 0 ? 1.001 : 1.004)),
+    Array.from({ length: 12 }, (_, i) => (i % 2 === 0 ? 0.995 : 1.022)),
+  ]) {
+    const res = evaluatePairedRatios(ratios, { resamples: 200 });
+    assert.equal(res.verdict, "inconclusive", `expected inconclusive for ${JSON.stringify(res)}`);
+  }
 });
 
 test("fitGrowthCurve distinguishes linear from quadratic growth", () => {
