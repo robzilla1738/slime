@@ -15,18 +15,24 @@ use slime_hir::{
     Resolution,
 };
 use slime_syntax::targets::{
-    disjoint, first_counterexample, first_overlap, is_semantically_monotone, TargetCond,
+    disjoint_with_enables, first_counterexample_with_enables, first_overlap_with_enables,
+    is_semantically_monotone_with_enables, TargetCond,
 };
 
 use crate::checker::{resolve_hir_type, Checker};
 
-/// Per-file declared feature set and conflict pairs.
-type FileFeatureRules = (Option<BTreeSet<String>>, Vec<(String, String)>);
+/// Per-file declared feature set, conflict pairs, and transitive enablement edges.
+type FileFeatureRules = (
+    Option<BTreeSet<String>>,
+    Vec<(String, String)>,
+    Vec<(String, String)>,
+);
 
 /// Precomputed group and per-file manifest lookup table built once per checked module.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TargetGuardIndex {
     pub(crate) conflicts: Vec<(String, String)>,
+    pub(crate) enables: Vec<(String, String)>,
     pub(crate) declared_features: Option<BTreeSet<String>>,
     pub(crate) file_rules: HashMap<FileId, FileFeatureRules>,
     /// Maps every conditional sibling `DefId` to its group's union condition.
@@ -37,18 +43,32 @@ pub(crate) struct TargetGuardIndex {
 
 impl TargetGuardIndex {
     pub(crate) fn build(hir: &HirModule) -> Self {
-        let (conflicts, declared_features) = match &hir.target_context {
-            Some(ctx) => (ctx.feature_conflicts.clone(), ctx.declared_features.clone()),
-            None => (Vec::new(), None),
+        let (conflicts, enables, declared_features) = match &hir.target_context {
+            Some(ctx) => (
+                ctx.feature_conflicts.clone(),
+                ctx.feature_enables.clone(),
+                ctx.declared_features.clone(),
+            ),
+            None => (Vec::new(), Vec::new(), None),
         };
         let file_rules: HashMap<FileId, FileFeatureRules> = hir
             .file_target_contexts
             .iter()
-            .map(|(&fid, ctx)| (fid, (ctx.declared_features.clone(), ctx.feature_conflicts.clone())))
+            .map(|(&fid, ctx)| {
+                (
+                    fid,
+                    (
+                        ctx.declared_features.clone(),
+                        ctx.feature_conflicts.clone(),
+                        ctx.feature_enables.clone(),
+                    ),
+                )
+            })
             .collect();
         if hir.cond_groups.is_empty() {
             return Self {
                 conflicts,
+                enables,
                 declared_features,
                 file_rules,
                 group_union: HashMap::new(),
@@ -69,6 +89,7 @@ impl TargetGuardIndex {
         }
         Self {
             conflicts,
+            enables,
             declared_features,
             file_rules,
             group_union,
@@ -78,15 +99,22 @@ impl TargetGuardIndex {
 
     pub(crate) fn declared_for_file(&self, file: FileId) -> Option<&BTreeSet<String>> {
         match self.file_rules.get(&file) {
-            Some((declared, _)) => declared.as_ref(),
+            Some((declared, _, _)) => declared.as_ref(),
             None => self.declared_features.as_ref(),
         }
     }
 
     pub(crate) fn conflicts_for_file(&self, file: FileId) -> &[(String, String)] {
         match self.file_rules.get(&file) {
-            Some((_, conflicts)) => conflicts.as_slice(),
+            Some((_, conflicts, _)) => conflicts.as_slice(),
             None => self.conflicts.as_slice(),
+        }
+    }
+
+    pub(crate) fn enables_for_file(&self, file: FileId) -> &[(String, String)] {
+        match self.file_rules.get(&file) {
+            Some((_, _, enables)) => enables.as_slice(),
+            None => self.enables.as_slice(),
         }
     }
 
@@ -158,14 +186,15 @@ pub(crate) fn check_module_targets(checker: &mut Checker<'_>) {
     let index = &checker.target_guards;
 
     if let Some(cond) = &hir.attrs.when_cond {
-        validate_declared_features(index, cond, Span::DUMMY, &mut checker.diagnostics);
+        let mod_when_span = hir.attrs.when_span.unwrap_or(Span::DUMMY);
+        validate_declared_features(index, cond, mod_when_span, &mut checker.diagnostics);
         if !cond.is_feature_monotone() {
             push_non_additive_error(
                 &mut checker.diagnostics,
                 "module",
                 "<module>",
                 cond,
-                Span::DUMMY,
+                mod_when_span,
             );
         }
     }
@@ -395,6 +424,7 @@ fn check_cond_group(
         return;
     };
     let conflicts = index.conflicts_for_file(first_def.span.file);
+    let enables = index.enables_for_file(first_def.span.file);
 
     // Disjointness across every pair of variants sharing the same name.
     for i in 0..members.len() {
@@ -405,8 +435,8 @@ fn check_cond_group(
             let (Some(ca), Some(cb)) = (&a.attrs.when_cond, &b.attrs.when_cond) else {
                 continue;
             };
-            if !disjoint(ca, cb, conflicts) {
-                let witness = first_overlap(ca, cb, conflicts)
+            if !disjoint_with_enables(ca, cb, conflicts, enables) {
+                let witness = first_overlap_with_enables(ca, cb, conflicts, enables)
                     .unwrap_or_else(|| "overlapping target/feature".to_owned());
                 diagnostics.push(
                     Diagnostic::error(format!(
@@ -426,7 +456,7 @@ fn check_cond_group(
 
     // Additive-only monotonicity check for the group's union.
     if let Some(union) = index.group_union.get(&first_id) {
-        if !is_semantically_monotone(union, conflicts) {
+        if !is_semantically_monotone_with_enables(union, conflicts, enables) {
             diagnostics.push(
                 Diagnostic::error(format!(
                     "non-additive feature condition group for `{}`: enabling a feature removes all matching variants",
@@ -595,12 +625,16 @@ pub(crate) fn check_def_guard(checker: &mut Checker<'_>, def_id: DefId, span: Sp
     let Some(available) = checker.target_guards.available_cond(checker.hir, def_id) else {
         return;
     };
-    let conflicts = checker
+    let owner_file = checker
         .hir
         .def(def_id)
-        .map(|d| checker.target_guards.conflicts_for_file(d.span.file))
-        .unwrap_or_else(|| checker.target_guards.conflicts_for_file(span.file));
-    if let Some(witness) = first_counterexample(&checker.active_when_cond, available, conflicts) {
+        .map(|d| d.span.file)
+        .unwrap_or(span.file);
+    let conflicts = checker.target_guards.conflicts_for_file(owner_file);
+    let enables = checker.target_guards.enables_for_file(owner_file);
+    if let Some(witness) =
+        first_counterexample_with_enables(&checker.active_when_cond, available, conflicts, enables)
+    {
         let name = checker
             .hir
             .def(def_id)
