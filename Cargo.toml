@@ -31,6 +31,7 @@ members = [
     "crates/slime-port",
     "crates/slime-live",
     "crates/slime-bind-registers",
+    "crates/slime-forks",
     "tools/test-allocator",
 ]
 
