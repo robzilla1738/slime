@@ -849,10 +849,18 @@ fn lock_fifo_reentrancy_and_abba_deadlock() {
     let re_res = vm_re.call_by_name("main", vec![]);
     assert!(matches!(re_res, Err(VmError::Trap { code: TrapCode::Panic, .. })), "expected reentrant Panic, got {re_res:?}");
 
-    // 2. AB-BA lock cycle reports dependency deadlock without hanging.
+    // 2. Exercise the same lock cycle with either task arriving first.
+    assert_abba_deadlock(true);
+    assert_abba_deadlock(false);
+}
+
+fn assert_abba_deadlock(sender_first: bool) {
+    let sp = Span::synthetic();
     let mut m_dl = Module::new("abba_deadlock");
     let (lnew, lacq, lrel) = add_lock_stubs(&mut m_dl);
-    let (cnew, _, csend, crecv, _, _) = add_chan_stubs(&mut m_dl);
+    // A buffered send can complete before the receiver has even started.
+    // Rendezvous requires both first locks to be held before either task proceeds.
+    let (_, rendezvous, csend, crecv, _, _) = add_chan_stubs(&mut m_dl);
     let make_abba = |m: &mut Module, name: &str, first: u64, second: u64| {
         let mut f = Function::new(name, Type::I32, sp);
         let ch = f.add_param("ch", Type::U64, false, sp);
@@ -880,7 +888,8 @@ fn lock_fifo_reentrancy_and_abba_deadlock() {
     };
     let ta = make_abba(&mut m_dl, "ta", 2, 3);
     let tb = make_abba(&mut m_dl, "tb", 3, 2);
-    let fsc = add_scope_run(&mut m_dl, "scope", vec![ta, tb], vec![]);
+    let tasks = if sender_first { vec![ta, tb] } else { vec![tb, ta] };
+    let fsc = add_scope_run(&mut m_dl, "scope", tasks, vec![]);
     let mut main_dl = Function::new("main", Type::I32, sp);
     let ch = main_dl.add_local("ch", Type::U64, false, sp);
     let l1 = main_dl.add_local("l1", Type::U64, false, sp);
@@ -891,7 +900,7 @@ fn lock_fifo_reentrancy_and_abba_deadlock() {
     let b2 = main_dl.add_block();
     let b3 = main_dl.add_block();
     let b4 = main_dl.add_block();
-    main_dl.block_mut(b0).set_term(Terminator::Call { callee: Operand::FuncRef(cnew), args: vec![Operand::Const(ConstValue::U64(1))], dst: Some(Place::local(ch)), next: b1, span: sp });
+    main_dl.block_mut(b0).set_term(Terminator::Call { callee: Operand::FuncRef(rendezvous), args: vec![], dst: Some(Place::local(ch)), next: b1, span: sp });
     main_dl.block_mut(b1).set_term(Terminator::Call { callee: Operand::FuncRef(lnew), args: vec![Operand::Const(ConstValue::U64(0))], dst: Some(Place::local(l1)), next: b2, span: sp });
     main_dl.block_mut(b2).set_term(Terminator::Call { callee: Operand::FuncRef(lnew), args: vec![Operand::Const(ConstValue::U64(0))], dst: Some(Place::local(l2)), next: b3, span: sp });
     main_dl.block_mut(b3).set_term(Terminator::Call { callee: Operand::FuncRef(fsc), args: vec![Operand::copy_local(ch)], dst: Some(Place::local(st)), next: b4, span: sp });
@@ -901,8 +910,11 @@ fn lock_fifo_reentrancy_and_abba_deadlock() {
     let mut vm_dl = Vm::new(&m_dl);
     let dl_res = vm_dl.call_by_name("main", vec![]);
     assert!(
-        matches!(&dl_res, Err(VmError::Trap { code: TrapCode::Panic, message, .. }) if message.contains("deadlock")),
-        "expected deadlock trap on AB-BA cycle, got {dl_res:?}"
+        matches!(&dl_res, Err(VmError::Trap { code: TrapCode::Panic, message, .. })
+            if message.contains("deadlock")
+                && message.contains("waiting on lock(2)")
+                && message.contains("waiting on lock(3)")),
+        "expected both lock waits in AB-BA trap (sender_first={sender_first}), got {dl_res:?}"
     );
 }
 
