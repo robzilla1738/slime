@@ -179,6 +179,17 @@ fn sleep_ms(ms: u64) uses { Clock } {
     }
 }
 
+// Checkout is only meaningful once the server finished the delayed write.
+// Keep the idle interval and require independent confirmation from the peer.
+fn wait_for_delayed_write() uses { Clock, Process } {
+    sleep_ms(120u64)
+    let ready = match Process.stdin_readline() {
+        Some(line) => line.as_str() == "sent",
+        None => false,
+    }
+    if !ready { Process.exit(3i32) }
+}
+
 fn main() uses { Net, Http, Tls, Clock, Console, Process } {
     if Process.arg_count() < 3u32 {
         Console.eprintln("usage: <mode> <port> [arg2]")
@@ -309,7 +320,7 @@ fn main() uses { Net, Http, Tls, Clock, Console, Process } {
         opts.read_timeout_ms = 1000u64
         let mut pool = HttpConnPool.new()
         let r1 = pool.get(url.as_str(), opts)
-        sleep_ms(120u64)
+        wait_for_delayed_write()
         let mut opts2 = default_client_options()
         opts2.read_timeout_ms = 1000u64
         let r2 = pool.get(url.as_str(), opts2)
@@ -374,7 +385,7 @@ fn main() uses { Net, Http, Tls, Clock, Console, Process } {
         opts.ca_pem_path = String.from(ca)
         let mut pool = HttpConnPool.new()
         let r1 = pool.get(url.as_str(), opts)
-        sleep_ms(120u64)
+        wait_for_delayed_write()
         let mut opts2 = default_client_options()
         opts2.read_timeout_ms = 1000u64
         opts2.ca_pem_path = String.from(ca)
