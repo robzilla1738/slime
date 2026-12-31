@@ -74,96 +74,103 @@ fn pid_alive(pid: u32) -> bool {
 fn adv_pipes_early_exit_dual_burst_limit_empty_args_and_jit_orphan() {
     let dir = unique_dir("pipes");
     let script = dir.join("adv_pipes.slime");
+    let true_bin = if cfg!(target_os = "macos") {
+        "/usr/bin/true"
+    } else {
+        "/bin/true"
+    };
     fs::write(
         &script,
-        r#"pub fn main() -> i32 uses { Process, Console } {
-    let sc = match Process.child_scope_open() {
+        format!(
+            r#"pub fn main() -> i32 uses {{ Process, Console }} {{
+    let sc = match Process.child_scope_open() {{
         Ok(h) => h,
         Err(_) => return 10,
-    }
+    }}
 
     // 1. Early-exit child ignoring 256 KiB stdin must not SIGPIPE and must preserve exit 42 + stderr.
     let mut big = String.new()
-    for _ in 0..4096 {
+    for _ in 0..4096 {{
         big.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
-    }
-    let early_args = "-c\u{0}echo EARLY_OUT; echo EARLY_ERR >&2; exit 42".as_bytes()
-    let p_early = match Process.child_run_piped(sc, "/bin/sh", early_args, big.as_bytes(), 5000u64, 65536u64) {
+    }}
+    let early_args = "-c\u{{0}}echo EARLY_OUT; echo EARLY_ERR >&2; exit 42".as_bytes()
+    let p_early = match Process.child_run_piped(sc, "/bin/sh", early_args, big.as_bytes(), 5000u64, 65536u64) {{
         Ok(h) => h,
-        Err(_) => { let _ = Process.child_scope_close(sc, 50u64); return 11 },
-    }
+        Err(_) => {{ let _ = Process.child_scope_close(sc, 50u64); return 11 }},
+    }}
     let ec_early = Process.child_pipe_exit_code(p_early)
     let out_early = Process.child_pipe_stdout(p_early)
     let err_early = Process.child_pipe_stderr(p_early)
     let _ = Process.child_pipe_free(p_early)
-    if ec_early != 42 || !out_early.as_str().contains("EARLY_OUT") || !err_early.as_str().contains("EARLY_ERR") {
+    if ec_early != 42 || !out_early.as_str().contains("EARLY_OUT") || !err_early.as_str().contains("EARLY_ERR") {{
         let _ = Process.child_scope_close(sc, 50u64)
         return 12
-    }
+    }}
 
     // 2. Dual concurrent stdout + stderr bursts (> 128 KiB each, exceeding 64 KiB pipe buffers).
-    let burst_args = "-c\u{0}i=0; while [ $i -lt 2048 ]; do printf 'OOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO\n'; printf 'EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE\n' >&2; i=$((i+1)); done".as_bytes()
-    let p_burst = match Process.child_run_piped(sc, "/bin/sh", burst_args, "".as_bytes(), 10000u64, 1048576u64) {
+    let burst_args = "-c\u{{0}}i=0; while [ $i -lt 2048 ]; do printf 'OOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO\n'; printf 'EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE\n' >&2; i=$((i+1)); done".as_bytes()
+    let p_burst = match Process.child_run_piped(sc, "/bin/sh", burst_args, "".as_bytes(), 10000u64, 1048576u64) {{
         Ok(h) => h,
-        Err(_) => { let _ = Process.child_scope_close(sc, 50u64); return 13 },
-    }
+        Err(_) => {{ let _ = Process.child_scope_close(sc, 50u64); return 13 }},
+    }}
     let ec_burst = Process.child_pipe_exit_code(p_burst)
     let bo = Process.child_pipe_stdout(p_burst)
     let be = Process.child_pipe_stderr(p_burst)
     let _ = Process.child_pipe_free(p_burst)
-    if ec_burst != 0 || bo.len() != 133120 || be.len() != 133120 {
+    if ec_burst != 0 || bo.len() != 133120 || be.len() != 133120 {{
         let _ = Process.child_scope_close(sc, 50u64)
         return 14
-    }
+    }}
 
     // 3. Fast-exiting child overflowing max_bytes on stderr must return Err (LimitExceeded).
-    let ov_args = "-c\u{0}printf '0123456789012345678901234567890123456789' >&2".as_bytes()
-    match Process.child_run_piped(sc, "/bin/sh", ov_args, "".as_bytes(), 5000u64, 16u64) {
-        Ok(h) => { let _ = Process.child_pipe_free(h); let _ = Process.child_scope_close(sc, 50u64); return 15 },
-        Err(_) => {},
-    }
+    let ov_args = "-c\u{{0}}printf '0123456789012345678901234567890123456789' >&2".as_bytes()
+    match Process.child_run_piped(sc, "/bin/sh", ov_args, "".as_bytes(), 5000u64, 16u64) {{
+        Ok(h) => {{ let _ = Process.child_pipe_free(h); let _ = Process.child_scope_close(sc, 50u64); return 15 }},
+        Err(_) => {{}},
+    }}
 
     // 4. Trailing empty arg preservation: "a\0\0" -> $1="a", $2="", $#=2.
-    let empty_args = "-c\u{0}printf '%s:%s:%s' \"$#\" \"$1\" \"$2\"\u{0}sh\u{0}a\u{0}\u{0}".as_bytes()
-    let p_empty = match Process.child_run_piped(sc, "/bin/sh", empty_args, "".as_bytes(), 5000u64, 4096u64) {
+    let empty_args = "-c\u{{0}}printf '%s:%s:%s' \"$#\" \"$1\" \"$2\"\u{{0}}sh\u{{0}}a\u{{0}}\u{{0}}".as_bytes()
+    let p_empty = match Process.child_run_piped(sc, "/bin/sh", empty_args, "".as_bytes(), 5000u64, 4096u64) {{
         Ok(h) => h,
-        Err(_) => { let _ = Process.child_scope_close(sc, 50u64); return 16 },
-    }
+        Err(_) => {{ let _ = Process.child_scope_close(sc, 50u64); return 16 }},
+    }}
     let eo = Process.child_pipe_stdout(p_empty)
     let _ = Process.child_pipe_free(p_empty)
-    if eo.as_str() != "2:a:" {
-        println("BAD_EMPTY:{eo}")
+    if eo.as_str() != "2:a:" {{
+        println("BAD_EMPTY:{{eo}}")
         let _ = Process.child_scope_close(sc, 50u64)
         return 17
-    }
+    }}
 
     // 5. Single empty arg preservation: "\0" -> argc=2 (prog + "").
-    let one_empty = "\u{0}".as_bytes()
-    let p_one = match Process.child_run_piped(sc, "/bin/echo", one_empty, "".as_bytes(), 5000u64, 4096u64) {
+    let one_empty = "\u{{0}}".as_bytes()
+    let p_one = match Process.child_run_piped(sc, "/bin/echo", one_empty, "".as_bytes(), 5000u64, 4096u64) {{
         Ok(h) => h,
-        Err(_) => { let _ = Process.child_scope_close(sc, 50u64); return 18 },
-    }
+        Err(_) => {{ let _ = Process.child_scope_close(sc, 50u64); return 18 }},
+    }}
     let _ = Process.child_pipe_free(p_one)
 
     // 6. Double-free of pipe handle must return Err.
-    let p_df = match Process.child_run_piped(sc, "/bin/true", "".as_bytes(), "".as_bytes(), 5000u64, 4096u64) {
+    let p_df = match Process.child_run_piped(sc, "{true_bin}", "".as_bytes(), "".as_bytes(), 5000u64, 4096u64) {{
         Ok(h) => h,
-        Err(_) => { let _ = Process.child_scope_close(sc, 50u64); return 19 },
-    }
-    if match Process.child_pipe_free(p_df) { Ok(_) => false, Err(_) => true } {
+        Err(_) => {{ let _ = Process.child_scope_close(sc, 50u64); return 19 }},
+    }}
+    if match Process.child_pipe_free(p_df) {{ Ok(_) => false, Err(_) => true }} {{
         let _ = Process.child_scope_close(sc, 50u64)
         return 20
-    }
-    if match Process.child_pipe_free(p_df) { Ok(_) => true, Err(_) => false } {
+    }}
+    if match Process.child_pipe_free(p_df) {{ Ok(_) => true, Err(_) => false }} {{
         let _ = Process.child_scope_close(sc, 50u64)
         return 21
-    }
+    }}
 
     let _ = Process.child_scope_close(sc, 50u64)
     println("ADV_PIPES_OK")
     0
-}
-"#,
+}}
+"#
+        ),
     )
     .expect("write adv_pipes");
     let sp = script.to_str().expect("utf8");

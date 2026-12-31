@@ -24,7 +24,12 @@ fn sysv_keeps_slice_descriptors_whole() {
     let mut module = compile_to_mir("slice_abi", SRC).expect("lower");
     verify_all(&mut module).expect("verify");
     let opts = CodegenOptions {
-        native_triple: "x86_64-pc-linux-gnu".into(),
+        native_triple: if cfg!(target_os = "macos") {
+            "x86_64-apple-darwin"
+        } else {
+            "x86_64-pc-linux-gnu"
+        }
+        .into(),
         export_aliases: vec![
             ("relay".into(), "project".into()),
             ("sum".into(), "sum".into()),

@@ -76,11 +76,11 @@ exec {shlex.quote(shutil.which(tool))} "$@"
     src = root / "engine.slime"
     asset = root / "asset.bin"
     asset.write_bytes(b"A")
-    src.write_text('''fn first<T: Ord>(x: T, y: T) -> T { if x < y { x } else { y } }
-pub fn value() -> i32 {
+    src.write_text('''pub fn value() -> i32 {
     let data = embed("asset.bin")
     first(data[0usize].to_i32(), 100i32)
 }
+fn first<T: Ord>(x: T, y: T) -> T { if x < y { x } else { y } }
 ''')
     flags = (src, "--release", "--emit-llvm")
     cold = build("initial", "miss", *flags)
@@ -100,11 +100,13 @@ pub fn value() -> i32 {
     assert cold["specializations"] == warm["specializations"]
     customer(65)
     assert not build("tighter budget", "hit", *flags, "--budget-bytes", "1", status=1)["ok"]
-    # Moving a function changes MIR locations. If the complete LLVM text
-    # still matches, only the CPU probe should run. An immediate repeat must
-    # take the earlier MIR shortcut and report zero emission time.
+    # Moving a trap-free function changes MIR locations while preserving the
+    # complete LLVM text (including trap report line numbers in `value()`), so
+    # only the CPU probe should run. An immediate repeat must take the earlier
+    # MIR shortcut and report zero emission time.
     source = src.read_text()
-    src.write_text("// shift source positions\n" + source)
+    relocated = source.replace("fn first", "// shift source positions\nfn first", 1)
+    src.write_text(relocated)
     shifted = build("relocated code", "hit", *flags, basis="llvm")
     assert snapshot == [(f.read_bytes(), f.stat().st_mtime_ns) for f in tracked]
     assert shifted["specializations"]
@@ -123,10 +125,16 @@ pub fn value() -> i32 {
     build("damaged alternate key", "miss", *flags)
     ir = out / "engine.ll"
     ir.write_bytes(ir.read_bytes() + b"; damaged\n")
-    src.write_text("\n" + source)
+    src.write_text(relocated)
     build("relocated with stale IR", "miss", *flags)
     src.write_text(source)
     build("relocated back", "hit", *flags, basis="llvm")
+    # Shifting a trapping line changes the embedded `file:line:col` report
+    # string in LLVM IR, so reuse must refuse the old archive.
+    src.write_text("// shift trap line\n" + source)
+    build("shifted trap line", "miss", *flags)
+    src.write_text(source)
+    build("restored trap line", "miss", *flags)
     stamp = asset.stat()
     asset.write_bytes(b"B")
     os.utime(asset, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))

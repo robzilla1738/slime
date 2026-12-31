@@ -157,12 +157,21 @@ fn cli_stream_parser_dwarf_has_real_count_events_subprogram_die() {
         obj.is_file()
     );
     let target = if sidecar.is_file() { sidecar } else { obj };
-    let dump = Command::new("llvm-dwarfdump-23")
+    let dwarf_tool = ["llvm-dwarfdump-23", "llvm-dwarfdump"]
+        .into_iter()
+        .find(|bin| {
+            Command::new(bin)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
+        .expect("llvm-dwarfdump-23 or llvm-dwarfdump must be installed");
+    let dump = Command::new(dwarf_tool)
         .args(["--debug-info"])
         .arg(&target)
         .output()
-        .expect("llvm-dwarfdump-23 must exist on E2B");
-    assert!(dump.status.success(), "llvm-dwarfdump-23 failed");
+        .unwrap_or_else(|e| panic!("failed to run {dwarf_tool}: {e}"));
+    assert!(dump.status.success(), "{dwarf_tool} failed");
     let text = String::from_utf8_lossy(&dump.stdout);
 
     // Parse DIE blocks individually: require a DW_TAG_subprogram DIE whose own

@@ -71,6 +71,7 @@ const SEMANTIC_ENV_VARS: &[&str] = &[
     "DYLD_FRAMEWORK_PATH",
     "DYLD_FALLBACK_LIBRARY_PATH",
     "TOOLCHAINS",
+    "SLIME_TOOLCHAIN_ID",
 ];
 
 impl Key {
