@@ -705,6 +705,25 @@
     "packages/ui_kit"
    ]
   },
+  "Y07": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/Y07-make-games-and-tools-extensible",
+   "commit": "fb4874ef5d468cb9a8477ee17bce73ec3963eb62",
+   "evidence": "docs/v0.1.0/evidence/orders/Y07/README.md",
+   "returned": "PR #500 (fb4874ef) failed 3 blind adversarial tests: (1) ecs.slime spawn_impl/hot_edit_entity_impl allow unbounded hw_mm/hh_mm/hd_mm (e.g. 0x80000000, 1500000000) causing Wasm unreachable traps in physics.slime step(); (2) rollback.slime rollback_resim_impl overwrites live world before checking ring[slot+H_TICK]==rewind_tick and allows target_tick-rewind_tick==depth, mutating live tick 10->8 on a rejected call (return 0); (3) apps/slime_editor/inspector.mjs validateInspectorSnapshot accepts tick:NaN/Infinity and throws TypeError on entities:[null].",
+   "since": "2026-12-31T20:07:50Z",
+   "submitted": "2026-12-31T20:16:46Z",
+   "until": "2027-01-01T08:19:47Z",
+   "writes": [
+    "apps/apex_vela",
+    "apps/game_starters",
+    "apps/slime_editor",
+    "apps/slime_studio",
+    "bench/game_sdk",
+    "packages/game_sdk",
+    "packages/geom_3d"
+   ]
+  },
   "Y09": {
    "agent": "helium-y09",
    "branch": "v0.1.0/work/Y09-make-a-large-codebase-pleasant-to-change",
@@ -1217,23 +1236,6 @@
    "evidence": "docs/v0.1.0/evidence/orders/X08/README.md",
    "since": "2026-12-31T19:57:25Z",
    "submitted": "2026-12-31T20:10:39Z"
-  },
-  "Y07": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/Y07-make-games-and-tools-extensible",
-   "commit": "fb4874ef5d468cb9a8477ee17bce73ec3963eb62",
-   "evidence": "docs/v0.1.0/evidence/orders/Y07/README.md",
-   "since": "2026-12-31T20:07:50Z",
-   "submitted": "2026-12-31T20:16:46Z",
-   "writes": [
-    "apps/apex_vela",
-    "apps/game_starters",
-    "apps/slime_editor",
-    "apps/slime_studio",
-    "bench/game_sdk",
-    "packages/game_sdk",
-    "packages/geom_3d"
-   ]
   }
  }
 }
