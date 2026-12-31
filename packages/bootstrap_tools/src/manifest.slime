@@ -1,0 +1,295 @@
+//! Typed, caller-owned representation of the line-oriented Slime manifest
+//! language. Parsing stops at the first malformed construct. Strings and
+//! key components are decoded exactly once into the caller's byte pool.
+//!
+//! words[0..2] = extent and current line. The root table starts at word 2.
+//! Each nine-word node is [type, parent, key, key_len, value, value_len,
+//! previous_sibling, last_child, enclosing_value]. Offsets are absolute.
+//! The final three words support duplicate checks and iterative nesting.
+
+struct Reader {
+    at: usize,
+    used: usize,
+    bytes: usize,
+    error: u32,
+}
+
+@no_alloc
+fn blank(c: u8) -> bool { c == 32u8 || c == 9u8 || c == 13u8 }
+
+@no_alloc
+fn skip(s: [u8], mut r: Reader) {
+    while r.at < s.len() && blank(s[r.at]) { r.at += 1usize }
+}
+
+@no_alloc
+fn eat(s: [u8], mut r: Reader, byte: u8) -> bool {
+    if r.at == s.len() || s[r.at] != byte { return false }
+    r.at += 1usize
+    true
+}
+
+@no_alloc
+fn add(mut nodes: [u32], mut r: Reader, parent: usize, key: usize, tag: u32) -> usize {
+    let item = r.used
+    r.used += 9usize
+    nodes[item] = tag
+    nodes[item + 1usize] = parent.to_u32()
+    nodes[item + 2usize] = key.to_u32()
+    nodes[item + 3usize] = (r.bytes - key).to_u32()
+    nodes[item + 4usize] = 0u32
+    nodes[item + 5usize] = 0u32
+    nodes[item + 6usize] = 0u32
+    nodes[item + 7usize] = 0u32
+    nodes[item + 8usize] = 0u32
+    if parent != 0usize {
+        nodes[item + 6usize] = nodes[parent + 7usize]
+        nodes[parent + 7usize] = item.to_u32()
+    }
+    item
+}
+
+@no_alloc
+fn find(nodes: [u32], pool: [u8], parent: usize, key: usize, len: usize) -> usize {
+    let mut item = nodes[parent + 7usize].to_usize()
+    while item != 0usize {
+        if nodes[item + 3usize].to_usize() == len {
+            let other = nodes[item + 2usize].to_usize()
+            let mut j = 0usize
+            while j < len && pool[other + j] == pool[key + j] { j += 1usize }
+            if j == len { return item }
+        }
+        item = nodes[item + 6usize].to_usize()
+    }
+    0usize
+}
+
+@no_alloc
+fn string_value(s: [u8], mut r: Reader, mut pool: [u8], key: bool) {
+    while r.at < s.len() {
+        let mut c = s[r.at]
+        r.at += 1usize
+        if c == 34u8 { return }
+        if c == 10u8 { break }
+        if c == 92u8 {
+            if r.at == s.len() { break }
+            c = s[r.at]
+            r.at += 1usize
+            if !key {
+                if c == 110u8 { c = 10u8 }
+                else if c == 114u8 { c = 13u8 }
+                else if c == 116u8 { c = 9u8 }
+                else if c != 34u8 && c != 92u8 {
+                    r.error = 6u32
+                    return
+                }
+            }
+        }
+        pool[r.bytes] = c
+        r.bytes += 1usize
+    }
+    r.error = 5u32
+}
+
+// wanted = 0 for a fresh value, 1 for a section and 2 for [[table]].
+@no_alloc
+fn path(s: [u8], mut r: Reader, mut nodes: [u32], mut pool: [u8], parent: usize, wanted: u32) -> usize {
+    let mut table = parent
+    while r.error == 0u32 {
+        skip(s, mut r)
+        let first = r.bytes
+        while r.at < s.len() {
+            let b = s[r.at]
+            if b == 46u8 || b == 61u8 || b == 93u8 || b == 10u8 || b == 35u8 || b == 44u8 || b == 125u8 { break }
+            r.at += 1usize
+            if b == 34u8 {
+                string_value(s, mut r, mut pool, true)
+                if r.error != 0u32 { return 0usize }
+            } else {
+                pool[r.bytes] = b
+                r.bytes += 1usize
+            }
+        }
+        while r.bytes > first && blank(pool[r.bytes - 1usize]) { r.bytes -= 1usize }
+        let mut start = first
+        while start < r.bytes && blank(pool[start]) { start += 1usize }
+        if start == r.bytes { r.error = 2u32; return 0usize }
+        let more = eat(s, mut r, 46u8)
+        let tag = if more { 1u32 } else { wanted }
+        let mut item = find(nodes, pool, table, start, r.bytes - start)
+        if item == 0usize {
+            item = add(mut nodes, mut r, table, start, tag)
+        } else if tag == 0u32 {
+            r.error = 3u32
+            return 0usize
+        } else if tag == 1u32 && nodes[item] == 2u32 {
+            item = nodes[item + 7usize].to_usize()
+            if item == 0usize || nodes[item] != 1u32 { r.error = 4u32; return 0usize }
+        } else if nodes[item] != tag {
+            r.error = 4u32
+            return 0usize
+        }
+        if !more {
+            if wanted == 2u32 {
+                let end = r.bytes
+                return add(mut nodes, mut r, item, end, 1u32)
+            }
+            return item
+        }
+        table = item
+    }
+    0usize
+}
+
+@no_alloc
+fn boolean(s: [u8], start: usize, end: usize) -> u32 {
+    if end - start == 4usize && s[start] == 116u8 && s[start + 1usize] == 114u8 &&
+        s[start + 2usize] == 117u8 && s[start + 3usize] == 101u8 { return 6u32 }
+    if end - start == 5usize && s[start] == 102u8 && s[start + 1usize] == 97u8 &&
+        s[start + 2usize] == 108u8 && s[start + 3usize] == 115u8 &&
+        s[start + 4usize] == 101u8 { return 5u32 }
+    0u32
+}
+
+// Check the i64 magnitude before multiplication. Retain decimal digits
+// without separators so a host need not round large integers to doubles.
+@no_alloc
+fn integer(s: [u8], start: usize, mut r: Reader, mut pool: [u8]) {
+    let mut value = 0u64
+    let mut limit = 9223372036854775807u64
+    let mut digits = false
+    let mut signed = false
+    for i in start..r.at {
+        let c = s[i]
+        if c == 95u8 { continue }
+        if !digits && !signed && (c == 43u8 || c == 45u8) {
+            signed = true
+            if c == 45u8 { limit += 1u64 }
+        } else {
+            if c < 48u8 || c > 57u8 { r.error = 7u32; return }
+            let d = (c - 48u8).to_u64()
+            if value > (limit - d) / 10u64 { r.error = 7u32; return }
+            value = value * 10u64 + d
+            digits = true
+        }
+        pool[r.bytes] = c
+        r.bytes += 1usize
+    }
+    if !digits { r.error = 7u32 }
+}
+
+@no_alloc
+fn scalar(s: [u8], mut r: Reader, mut nodes: [u32], mut pool: [u8], item: usize) {
+    let first = r.bytes
+    if eat(s, mut r, 34u8) {
+        nodes[item] = 3u32
+        string_value(s, mut r, mut pool, false)
+    } else {
+        let start = r.at
+        while r.at < s.len() {
+            let c = s[r.at]
+            if c == 10u8 || c == 44u8 || c == 93u8 || c == 125u8 || c == 35u8 || blank(c) { break }
+            r.at += 1usize
+        }
+        let logical = boolean(s, start, r.at)
+        if logical != 0u32 {
+            nodes[item] = logical
+        } else {
+            integer(s, start, mut r, mut pool)
+            nodes[item] = 4u32
+        }
+    }
+    nodes[item + 4usize] = first.to_u32()
+    nodes[item + 5usize] = (r.bytes - first).to_u32()
+}
+
+// The enclosing-value link permits nested arrays and inline tables without
+// recursive calls. Dotted inline keys can have a different semantic parent.
+@no_alloc
+fn read_value(s: [u8], mut r: Reader, mut nodes: [u32], mut pool: [u8], root: usize) {
+    let mut item = root
+    let mut container = 0usize
+    let mut ready = true
+    while r.error == 0u32 {
+        skip(s, mut r)
+        let mut need_comma = false
+        if ready {
+            if r.at == s.len() { r.error = 7u32; return }
+            if s[r.at] == 91u8 || s[r.at] == 123u8 {
+                nodes[item] = if s[r.at] == 91u8 { 2u32 } else { 1u32 }
+                nodes[item + 8usize] = container.to_u32()
+                container = item
+                r.at += 1usize
+            } else {
+                scalar(s, mut r, mut nodes, mut pool, item)
+                if r.error != 0u32 { return }
+                need_comma = true
+            }
+        } else {
+            need_comma = true
+        }
+        if container == 0usize { return }
+        let array = nodes[container] == 2u32
+        let close = if array { 93u8 } else { 125u8 }
+        skip(s, mut r)
+        if need_comma && !eat(s, mut r, 44u8) {
+            if !eat(s, mut r, close) { r.error = 8u32; return }
+            container = nodes[container + 8usize].to_usize()
+            ready = false
+            continue
+        }
+        skip(s, mut r)
+        if eat(s, mut r, close) {
+            container = nodes[container + 8usize].to_usize()
+            ready = false
+            continue
+        }
+        if array {
+            let end = r.bytes
+            item = add(mut nodes, mut r, container, end, 0u32)
+        } else {
+            item = path(s, mut r, mut nodes, mut pool, container, 0u32)
+            if r.error != 0u32 { return }
+            if !eat(s, mut r, 61u8) { r.error = 9u32; return }
+        }
+        ready = true
+    }
+}
+
+@no_alloc
+pub fn read(s: [u8], mut nodes: [u32], mut pool: [u8]) -> u32 {
+    // Every additional node consumes at least one unique byte of source.
+    if pool.len() < s.len() || nodes.len() < 11usize || (nodes.len() - 11usize) / 9usize < s.len() {
+        return 1u32
+    }
+    let mut r = Reader { at: 0usize, used: 2usize, bytes: 0usize, error: 0u32 }
+    let root = add(mut nodes, mut r, 0usize, 0usize, 1u32)
+    let mut section = root
+    nodes[0] = 0u32
+    nodes[1] = 1u32
+    while r.at < s.len() {
+        skip(s, mut r)
+        if r.at == s.len() { break }
+        if eat(s, mut r, 91u8) {
+            let many = eat(s, mut r, 91u8)
+            let tag = if many { 2u32 } else { 1u32 }
+            section = path(s, mut r, mut nodes, mut pool, root, tag)
+            if r.error != 0u32 { return r.error }
+            if !eat(s, mut r, 93u8) || (many && !eat(s, mut r, 93u8)) { return 10u32 }
+        } else if s[r.at] != 10u8 && s[r.at] != 35u8 {
+            let item = path(s, mut r, mut nodes, mut pool, section, 0u32)
+            if r.error != 0u32 { return r.error }
+            if !eat(s, mut r, 61u8) { return 9u32 }
+            read_value(s, mut r, mut nodes, mut pool, item)
+            if r.error != 0u32 { return r.error }
+        }
+        skip(s, mut r)
+        if eat(s, mut r, 35u8) {
+            while r.at < s.len() && s[r.at] != 10u8 { r.at += 1usize }
+        }
+        if r.at < s.len() && !eat(s, mut r, 10u8) { return 11u32 }
+        nodes[1] += 1u32
+    }
+    nodes[0] = r.used.to_u32()
+    0u32
+}

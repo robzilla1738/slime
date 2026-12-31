@@ -57,11 +57,51 @@ function layout(api, source, edition, diagnose) {
   }
 }
 
+const errors = [
+  "", "short buffer", "empty key", "duplicate key", "conflicting table",
+  "unterminated string", "invalid escape", "invalid value",
+  "expected comma or closing delimiter", "expected '='", "unclosed header",
+  "trailing characters",
+];
+
+function manifest(api, source) {
+  const bytes = new TextEncoder().encode(source);
+  const pool = new Uint8Array(bytes.length);
+  const cells = new Uint32Array(11 + bytes.length * 9);
+  const status = api.read_manifest(bytes, cells, pool);
+  if (status) throw Error("line " + cells[1] + ": " + errors[status]);
+  const text = i => utf8.decode(pool.subarray(cells[i], cells[i] + cells[i+1]));
+  const nodes = new Map();
+  for (let i = 2; i < cells[0]; i += 9) {
+    let val;
+    switch (cells[i]) {
+      case 1: val = Object.create(null); break;
+      case 2: val = []; break;
+      case 3: val = text(i+4); break;
+      case 4: {
+        const integer = BigInt(text(i+4));
+        val = Number.isSafeInteger(Number(integer)) ? Number(integer) : integer;
+        break;
+      }
+      case 5: val = false; break;
+      case 6: val = true; break;
+      default: throw Error("invalid manifest node " + i);
+    }
+    nodes.set(i, val);
+    if (i === 2) continue;
+    const parent = nodes.get(cells[i+1]);
+    if (Array.isArray(parent)) parent.push(val);
+    else parent[text(i+2)] = val;
+  }
+  return nodes.get(2);
+}
+
 export async function openTools(directory = process.env.P10_ARTIFACTS ?? "target/p10") {
   const artifact = suffix => pathToFileURL(resolve(directory, "bootstrap." + suffix));
   const { loadBootstrap } = await import(artifact("mjs"));
   const api = await loadBootstrap(await readFile(artifact("wasm")));
   return {
+    manifest: source => manifest(api, source),
     format: (source, edition) => layout(api, source, edition, false),
     lint: (source, edition) => layout(api, source, edition, true),
     analyze: (graph, entry) => analyze(api, graph, entry),

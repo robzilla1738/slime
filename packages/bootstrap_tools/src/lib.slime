@@ -16,3 +16,12 @@ mod layout
 pub fn format_bytes(src: [u8], interpolate: bool, mut out: [u8], mut stack: [u8], mut lint: [u32]) -> usize {
     layout.layout(src, interpolate, mut out, mut stack, mut lint)
 }
+
+mod manifest
+
+/// Decode a Slime package manifest to typed nodes and a compact byte pool.
+@no_alloc
+@export
+pub fn read_manifest(s: [u8], mut nodes: [u32], mut pool: [u8]) -> u32 {
+    manifest.read(s, mut nodes, mut pool)
+}
