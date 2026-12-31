@@ -631,7 +631,23 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {},
+ "active": {
+  "X04": {
+   "agent": "x04-builder",
+   "branch": "v0.1.0/work/X04-use-the-same-core-on-phones",
+   "commit": "20cc658afe1b3de1e4afdc2b71caea4333514ec7",
+   "evidence": "docs/v0.1.0/evidence/orders/X04/README.md",
+   "returned": "Sync R3 submit to 41028bbd before Cand2 accept",
+   "since": "2026-12-30T21:31:31Z",
+   "submitted": "2026-12-31T00:44:42Z",
+   "until": "2026-12-31T15:32:13Z",
+   "writes": [
+    "apps/mobile_host",
+    "docs/v0.1.0/evidence/orders/X04",
+    "packages/mobile_core"
+   ]
+  }
+ },
  "held": {},
  "provisional": {
   "B05": {
@@ -1050,19 +1066,6 @@
     "tools/ci.sh",
     "tools/spec_facts.py",
     "tools/tests/test_spec_facts.py"
-   ]
-  },
-  "X04": {
-   "agent": "x04-builder",
-   "branch": "v0.1.0/work/X04-use-the-same-core-on-phones",
-   "commit": "20cc658afe1b3de1e4afdc2b71caea4333514ec7",
-   "evidence": "docs/v0.1.0/evidence/orders/X04/README.md",
-   "since": "2026-12-30T21:31:31Z",
-   "submitted": "2026-12-31T00:44:42Z",
-   "writes": [
-    "apps/mobile_host",
-    "docs/v0.1.0/evidence/orders/X04",
-    "packages/mobile_core"
    ]
   },
   "Y08": {
