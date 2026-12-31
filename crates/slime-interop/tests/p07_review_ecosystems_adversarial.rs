@@ -253,7 +253,9 @@ size_t pyslice_sum_i32(SlimeSlice_I32 xs) { return xs.len; }
     fs::write(dir.join("pyslice.c"), c_src).expect("write");
     let mut cc_cmd = Command::new("clang");
     cc_cmd.args(["-std=c11", "-O2", "-shared"]);
-    if !cfg!(windows) {
+    if cfg!(windows) {
+        cc_cmd.arg("-Wl,/EXPORT:pyslice_sum_i32");
+    } else {
         cc_cmd.arg("-fPIC");
     }
     let pyslice_lib = dir.join(if cfg!(target_os = "macos") {

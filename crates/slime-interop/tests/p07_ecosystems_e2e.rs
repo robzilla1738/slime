@@ -173,6 +173,9 @@ fn build_shared_core(dir: &Path, module: &ExportModule) -> PathBuf {
     if cfg!(windows) {
         let implib = dir.join("p07core.lib");
         cc.arg(format!("-Wl,/implib:{}", implib.display()));
+        for sym in ["slime_scale_and_sum", "slime_million_sum", "slime_stream_decode_bytes"] {
+            cc.arg(format!("-Wl,/EXPORT:{sym}"));
+        }
     } else {
         cc.arg("-fPIC");
     }
