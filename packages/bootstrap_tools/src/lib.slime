@@ -1,0 +1,9 @@
+//! Bootstrap tools. All buffers belong to the caller.
+mod loops
+
+/// Analyze a control-flow graph in compressed row form. Returns 0 on success.
+@no_alloc
+@export
+pub fn analyze_cfg(offset: [u32], edge: [u32], entry: usize, mut matrix: [u32], mut stack: [u32]) -> u32 {
+    loops.analyze(offset, edge, entry, mut matrix, mut stack)
+}
