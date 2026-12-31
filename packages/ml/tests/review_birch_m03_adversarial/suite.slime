@@ -1,0 +1,55 @@
+//! Blind adversarial tests for `packages/ml` (Order M03, reviewer helium-birch).
+//! Written strictly before reading `packages/ml/tests/ml_suite.slime`.
+
+use ml.error.{select_chip_route, MlPrecision, ChipKind}
+use ml.quant.{QuantInt8, QuantQ4Block}
+use ml.layers.{LayerNorm, softmax_cross_entropy}
+use ml.attention.MultiHeadAttention
+
+test "birch quant valid zero and nan controls" {
+    let z = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert(QuantInt8.quantize(2usize, 2usize, z.as_slice()).is_ok())
+    let nan = 0.0f32 / 0.0f32
+    assert(QuantInt8.quantize(1usize, 2usize, [nan, 1.0f32].as_slice()).is_err())
+}
+
+test "birch quant int8 rejects infinity" {
+    let inf = 1.0f32 / 0.0f32
+    let ninf = -1.0f32 / 0.0f32
+    assert(QuantInt8.quantize(1usize, 2usize, [inf, 1.0f32].as_slice()).is_err())
+    assert(QuantInt8.quantize(1usize, 2usize, [ninf, 1.0f32].as_slice()).is_err())
+}
+
+test "birch quant q4 rejects infinity" {
+    let inf = 1.0f32 / 0.0f32
+    let mut arr = [0.0f32; 32]
+    arr[0usize] = inf
+    arr[1usize] = 1.0f32
+    assert(QuantQ4Block.quantize(arr).is_err())
+}
+
+test "birch attention backward checks qkv lengths" {
+    let attn = MultiHeadAttention.new(4usize, 2usize, true).unwrap()
+    let short_q = [0.0f64, 0.0f64]
+    let ok_kv = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    let ok_dy = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    let mut dq = Vec.new(); dq.push(0.0f64); dq.push(0.0f64); dq.push(0.0f64); dq.push(0.0f64)
+    let mut dk = Vec.new(); dk.push(0.0f64); dk.push(0.0f64); dk.push(0.0f64); dk.push(0.0f64)
+    let mut dv = Vec.new(); dv.push(0.0f64); dv.push(0.0f64); dv.push(0.0f64); dv.push(0.0f64)
+    let r = attn.backward(short_q.as_slice(), ok_kv.as_slice(), ok_kv.as_slice(), ok_dy.as_slice(), 1usize, mut dq, mut dk, mut dv)
+    assert(r.is_err())
+}
+
+test "birch layernorm rejects infinite eps" {
+    let inf = 1.0f64 / 0.0f64
+    assert(LayerNorm.init(4usize, inf).is_err())
+}
+
+test "birch softmax ce and chip route controls" {
+    let lg_extreme = softmax_cross_entropy([1.0e30f64, -1.0e30f64].as_slice(), [0u32].as_slice(), 2usize)
+    assert(lg_extreme.is_ok())
+    assert(lg_extreme.unwrap().loss == 0.0f64)
+    assert(softmax_cross_entropy([0.0f64, 0.0f64].as_slice(), [2u32].as_slice(), 2usize).is_err())
+    assert(select_chip_route(None, .WithinTol, -0.1f64, true, 0.0f64, false, 0.0f64, false, 0.0f64).is_err())
+    assert(select_chip_route(Some(.AppleNeuralEngine), .WithinTol, 0.1f64, true, 0.0f64 / 0.0f64, false, 0.0f64, false, 0.0f64).is_err())
+}

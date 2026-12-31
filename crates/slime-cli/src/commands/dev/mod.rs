@@ -33,6 +33,8 @@ fn dev_revision(
         return Ok((compile_verified_mir(file, source)?, try_compile_shaders(file, source, &CompileOptions::default(), false).map_err(CompileError::into_message)?));
     };
     let gpu = if hir.fns.values().any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu) {
+        slime_lower::check_gpu_mir_for_target(mir, slime_mir::GpuTargetProfile::portable_emulated_64())
+            .map_err(|diags| render_diags(file, source, &diags, false))?;
         let module = slime_lower::lower_to_gpu(&module_stem(file), hir, check)
             .map_err(|diags| render_diags(file, source, &diags, false))?;
         Some(compile_gpu_module(&module, &BackendLimits::default(), &CompileOptions::default())

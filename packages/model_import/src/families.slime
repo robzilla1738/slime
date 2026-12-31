@@ -1,0 +1,126 @@
+//! Schema validators for three open model families across the three binary formats:
+//! 1. Llama (SafeTensors)
+//! 2. GPT-2 (GGUF v2/v3)
+//! 3. Vision Transformer / ViT (ONNX protobuf)
+
+use super.error.{ImportError, import_err, bytes_eq_ascii}
+use super.safetensors.SafeTensorsHeader
+use super.gguf.GgufModel
+use super.onnx_lite.OnnxGraphInfo
+
+@copy
+pub enum ModelFamily {
+    Llama,
+    Gpt2,
+    Vit,
+}
+
+@copy
+pub struct LlamaSpec {
+    pub vocab_size: u64,
+    pub hidden_size: u64,
+    pub num_heads: u64,
+    pub num_kv_heads: u64,
+    pub intermediate_size: u64,
+}
+
+@copy
+pub struct Gpt2Spec {
+    pub vocab_size: u64,
+    pub n_embd: u64,
+    pub n_positions: u64,
+}
+
+@copy
+pub struct VitSpec {
+    pub hidden_size: u64,
+    pub patch_size: u64,
+    pub in_channels: u64,
+    pub num_classes: u64,
+}
+
+fn require_st_shape(hdr: SafeTensorsHeader, name: [u8], expect_d0: u64, expect_d1: u64, rank: usize) -> Result<(), ImportError> {
+    let mut i = 0usize
+    while i < hdr.tensors.len() {
+        if bytes_eq_ascii(hdr.tensors[i].name.as_slice(), 0usize, hdr.tensors[i].name.len(), name) {
+            if hdr.tensors[i].shape.len() != rank { return Err(import_err(.ShapeMismatch, i, 1u32)) }
+            if rank >= 1usize && hdr.tensors[i].shape[0usize] != expect_d0 { return Err(import_err(.ShapeMismatch, i, 2u32)) }
+            if rank >= 2usize && hdr.tensors[i].shape[1usize] != expect_d1 { return Err(import_err(.ShapeMismatch, i, 3u32)) }
+            return Ok(())
+        }
+        i += 1usize
+    }
+    Err(import_err(.MissingTensor, 0usize, 4u32))
+}
+
+/// Validates a Llama SafeTensors checkpoint (token embeddings, RMSNorm, QKV/O, SwiGLU MLP).
+pub fn validate_llama_safetensors(hdr: SafeTensorsHeader, spec: LlamaSpec) -> Result<ModelFamily, ImportError> {
+    if spec.num_heads == 0u64 || spec.num_kv_heads == 0u64 ||
+        (spec.hidden_size % spec.num_heads) != 0u64 || (spec.num_heads % spec.num_kv_heads) != 0u64
+    {
+        return Err(import_err(.ShapeMismatch, 0usize, 10u32))
+    }
+    let kv_dim = (spec.hidden_size / spec.num_heads) * spec.num_kv_heads
+    require_st_shape(hdr, "model.embed_tokens.weight".as_bytes(), spec.vocab_size, spec.hidden_size, 2usize)?
+    require_st_shape(hdr, "model.layers.0.self_attn.q_proj.weight".as_bytes(), spec.hidden_size, spec.hidden_size, 2usize)?
+    require_st_shape(hdr, "model.layers.0.self_attn.k_proj.weight".as_bytes(), kv_dim, spec.hidden_size, 2usize)?
+    require_st_shape(hdr, "model.layers.0.self_attn.v_proj.weight".as_bytes(), kv_dim, spec.hidden_size, 2usize)?
+    require_st_shape(hdr, "model.layers.0.mlp.gate_proj.weight".as_bytes(), spec.intermediate_size, spec.hidden_size, 2usize)?
+    require_st_shape(hdr, "model.norm.weight".as_bytes(), spec.hidden_size, 0u64, 1usize)?
+    Ok(.Llama)
+}
+
+fn require_gguf_shape(m: GgufModel, name: [u8], expect_d0: u64, expect_d1: u64, rank: usize) -> Result<(), ImportError> {
+    let mut i = 0usize
+    while i < m.tensors.len() {
+        if bytes_eq_ascii(m.tensors[i].name.as_slice(), 0usize, m.tensors[i].name.len(), name) {
+            if m.tensors[i].dims.len() != rank { return Err(import_err(.ShapeMismatch, i, 20u32)) }
+            if rank >= 1usize && m.tensors[i].dims[0usize] != expect_d0 { return Err(import_err(.ShapeMismatch, i, 21u32)) }
+            if rank >= 2usize && m.tensors[i].dims[1usize] != expect_d1 { return Err(import_err(.ShapeMismatch, i, 22u32)) }
+            return Ok(())
+        }
+        i += 1usize
+    }
+    Err(import_err(.MissingTensor, 0usize, 23u32))
+}
+
+/// Validates a GPT-2 GGUF v2/v3 model (`token_embd`, `position_embd`, `ln_f`, `attn_qkv`).
+pub fn validate_gpt2_gguf(m: GgufModel, spec: Gpt2Spec) -> Result<ModelFamily, ImportError> {
+    require_gguf_shape(m, "token_embd.weight".as_bytes(), spec.n_embd, spec.vocab_size, 2usize)?
+    require_gguf_shape(m, "position_embd.weight".as_bytes(), spec.n_embd, spec.n_positions, 2usize)?
+    require_gguf_shape(m, "blk.0.attn_qkv.weight".as_bytes(), spec.n_embd, spec.n_embd * 3u64, 2usize)?
+    require_gguf_shape(m, "output_norm.weight".as_bytes(), spec.n_embd, 0u64, 1usize)?
+    Ok(.Gpt2)
+}
+
+fn require_onnx_shape(g: OnnxGraphInfo, name: [u8], expect_d0: u64, expect_d1: u64, rank: usize) -> Result<(), ImportError> {
+    let mut i = 0usize
+    while i < g.initializers.len() {
+        if bytes_eq_ascii(g.initializers[i].name.as_slice(), 0usize, g.initializers[i].name.len(), name) {
+            if g.initializers[i].dims.len() != rank { return Err(import_err(.ShapeMismatch, i, 30u32)) }
+            if rank >= 1usize && g.initializers[i].dims[0usize] != expect_d0 { return Err(import_err(.ShapeMismatch, i, 31u32)) }
+            if rank >= 2usize && g.initializers[i].dims[1usize] != expect_d1 { return Err(import_err(.ShapeMismatch, i, 32u32)) }
+            return Ok(())
+        }
+        i += 1usize
+    }
+    Err(import_err(.MissingTensor, 0usize, 33u32))
+}
+
+/// Validates a Vision Transformer (ViT) ONNX protobuf graph (`patch_embed.weight`, `head.weight`, `head.bias`).
+pub fn validate_vit_onnx(g: OnnxGraphInfo, spec: VitSpec) -> Result<ModelFamily, ImportError> {
+    if spec.patch_size == 0u64 { return Err(import_err(.ShapeMismatch, 0usize, 34u32)) }
+    require_onnx_shape(g, "patch_embed.weight".as_bytes(), spec.hidden_size, spec.in_channels, 4usize)?
+    let mut i = 0usize
+    while i < g.initializers.len() {
+        if bytes_eq_ascii(g.initializers[i].name.as_slice(), 0usize, g.initializers[i].name.len(), "patch_embed.weight".as_bytes()) {
+            if g.initializers[i].dims[2usize] != spec.patch_size || g.initializers[i].dims[3usize] != spec.patch_size {
+                return Err(import_err(.ShapeMismatch, i, 35u32))
+            }
+        }
+        i += 1usize
+    }
+    require_onnx_shape(g, "head.weight".as_bytes(), spec.num_classes, spec.hidden_size, 2usize)?
+    require_onnx_shape(g, "head.bias".as_bytes(), spec.num_classes, 0u64, 1usize)?
+    Ok(.Vit)
+}
