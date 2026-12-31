@@ -439,7 +439,8 @@ pub(crate) fn build_swift_cartridge(
             )
             .map_err(|e| e.to_string())?;
             let lib_path = sdir.join(format!("lib{stem}.a"));
-            let ar = crate::native_output::archive(&lib_path, &obj, &cr_objs)
+            let archiver = crate::native_output::archiver(slice.triple);
+            let ar = crate::native_output::archive(&lib_path, &obj, &cr_objs, archiver)
                 .map_err(|e| format!("failed to invoke ar for {}: {e}", slice.name))?;
             if !ar.status.success() {
                 return Err(format!(
