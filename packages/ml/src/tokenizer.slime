@@ -1,0 +1,161 @@
+//! Deterministic byte-level BPE tokenizer with exact UTF-8 byte round-trip.
+//! Token IDs: 0=PAD, 1=BOS, 2=EOS, 3=UNK, 4..259=raw bytes, 260+=learned merges.
+
+use super.error.{MlError, ml_err}
+
+pub const TOK_PAD: u32 = 0u32
+pub const TOK_BOS: u32 = 1u32
+pub const TOK_EOS: u32 = 2u32
+pub const TOK_UNK: u32 = 3u32
+pub const TOK_BYTE_BASE: u32 = 4u32
+pub const TOK_MERGE_BASE: u32 = 260u32
+
+@copy
+pub struct BpeMerge {
+    pub left: u32,
+    pub right: u32,
+    pub merged: u32,
+}
+
+pub struct BpeTokenizer {
+    pub merges: Vec<BpeMerge>,
+    pub vocab_size: usize,
+}
+
+impl BpeTokenizer {
+    pub fn byte_only() -> BpeTokenizer {
+        BpeTokenizer { merges: Vec.new(), vocab_size: TOK_MERGE_BASE.to_usize() }
+    }
+
+    /// Deterministically trains up to `max_merges` byte-pair merges (lowest pair wins ties).
+    pub fn train(corpus: [u8], max_merges: usize) -> BpeTokenizer {
+        let mut seq = Vec.with_capacity(corpus.len())
+        let mut i = 0usize
+        while i < corpus.len() {
+            seq.push(TOK_BYTE_BASE + corpus[i].to_u32())
+            i += 1usize
+        }
+        let mut merges = Vec.with_capacity(max_merges)
+        let mut step = 0usize
+        while step < max_merges && seq.len() >= 2usize {
+            let mut best_l = 0u32
+            let mut best_r = 0u32
+            let mut best_cnt = 1usize
+            let mut p = 0usize
+            while p + 1usize < seq.len() {
+                let l = seq[p]
+                let r = seq[p + 1usize]
+                let mut cnt = 0usize
+                let mut q = p
+                while q + 1usize < seq.len() {
+                    if seq[q] == l && seq[q + 1usize] == r {
+                        cnt += 1usize
+                    }
+                    q += 1usize
+                }
+                let better = cnt > best_cnt ||
+                    (cnt == best_cnt && cnt >= 2usize && (l < best_l || (l == best_l && r < best_r)))
+                if better {
+                    best_cnt = cnt
+                    best_l = l
+                    best_r = r
+                }
+                p += 1usize
+            }
+            if best_cnt < 2usize {
+                break
+            }
+            let next_id = TOK_MERGE_BASE + step.to_u32()
+            merges.push(BpeMerge { left: best_l, right: best_r, merged: next_id })
+            let mut next_seq = Vec.with_capacity(seq.len())
+            let mut j = 0usize
+            while j < seq.len() {
+                if j + 1usize < seq.len() && seq[j] == best_l && seq[j + 1usize] == best_r {
+                    next_seq.push(next_id)
+                    j += 2usize
+                } else {
+                    next_seq.push(seq[j])
+                    j += 1usize
+                }
+            }
+            seq = next_seq
+            step += 1usize
+        }
+        let vs = TOK_MERGE_BASE.to_usize() + merges.len()
+        BpeTokenizer { merges: merges, vocab_size: vs }
+    }
+
+    pub fn encode(self, data: [u8], add_bos_eos: bool) -> Vec<u32> {
+        let mut seq = Vec.with_capacity(data.len() + 2usize)
+        if add_bos_eos { seq.push(TOK_BOS) }
+        let mut i = 0usize
+        while i < data.len() {
+            seq.push(TOK_BYTE_BASE + data[i].to_u32())
+            i += 1usize
+        }
+        let mut m = 0usize
+        while m < self.merges.len() {
+            let rule = self.merges[m]
+            let mut out = Vec.with_capacity(seq.len())
+            let mut j = 0usize
+            while j < seq.len() {
+                if j + 1usize < seq.len() && seq[j] == rule.left && seq[j + 1usize] == rule.right {
+                    out.push(rule.merged)
+                    j += 2usize
+                } else {
+                    out.push(seq[j])
+                    j += 1usize
+                }
+            }
+            seq = out
+            m += 1usize
+        }
+        if add_bos_eos { seq.push(TOK_EOS) }
+        seq
+    }
+
+    /// Expands token IDs back to exact UTF-8 byte sequence (skipping PAD/BOS/EOS).
+    pub fn decode(self, ids: [u32]) -> Result<Vec<u8>, MlError> {
+        let mut cur = Vec.with_capacity(ids.len())
+        let mut i = 0usize
+        while i < ids.len() {
+            let id = ids[i]
+            if id.to_usize() >= self.vocab_size {
+                return Err(ml_err(.InvalidVocab, i, 1u32))
+            }
+            if id != TOK_PAD && id != TOK_BOS && id != TOK_EOS {
+                cur.push(id)
+            }
+            i += 1usize
+        }
+        // Reverse merges from newest to oldest to guarantee exact expansion.
+        let mut m = self.merges.len()
+        while m > 0usize {
+            m -= 1usize
+            let rule = self.merges[m]
+            let mut next = Vec.with_capacity(cur.len() * 2usize)
+            let mut j = 0usize
+            while j < cur.len() {
+                if cur[j] == rule.merged {
+                    next.push(rule.left)
+                    next.push(rule.right)
+                } else {
+                    next.push(cur[j])
+                }
+                j += 1usize
+            }
+            cur = next
+        }
+        let mut out = Vec.with_capacity(cur.len())
+        let mut k = 0usize
+        while k < cur.len() {
+            let t = cur[k]
+            if t < TOK_BYTE_BASE || t >= TOK_MERGE_BASE {
+                return Err(ml_err(.InvalidVocab, k, 2u32))
+            }
+            out.push((t - TOK_BYTE_BASE).to_u8())
+            k += 1usize
+        }
+        Ok(out)
+    }
+}

@@ -1,0 +1,41 @@
+//! Compact `@cpu_gpu` inference activation & normalization kernels compiling
+//! to a tiny `< 1 MB` web/Wasm + WGSL/MSL/HLSL/SPIR-V artifact before weights.
+
+@no_alloc
+fn sigmoid_f32(x: f32) -> f32 {
+    if x >= 0.0f32 {
+        1.0f32 / (1.0f32 + exp(-x))
+    } else {
+        let e = exp(x)
+        e / (1.0f32 + e)
+    }
+}
+
+@cpu_gpu
+pub fn ml_silu_scale(x: f32, @uniform scale: f32) -> f32 {
+    let s = x * sigmoid_f32(x)
+    s * scale
+}
+
+@cpu_gpu
+pub fn ml_gelu_affine(x: f32, @uniform scale: f32, @uniform bias: f32) -> f32 {
+    let z = x * scale + bias
+    let inner = 0.7978845608f32 * (z + 0.044715f32 * z * z * z)
+    let e2 = exp(-2.0f32 * abs(inner))
+    let t = if inner >= 0.0f32 {
+        (1.0f32 - e2) / (1.0f32 + e2)
+    } else {
+        (e2 - 1.0f32) / (1.0f32 + e2)
+    }
+    0.5f32 * z * (1.0f32 + t)
+}
+
+@cpu_gpu
+pub fn ml_rmsnorm_elem(x: f32, weight: f32, @uniform inv_rms: f32) -> f32 {
+    x * inv_rms * weight
+}
+
+@cpu_gpu
+pub fn ml_swiglu(value: f32, gate: f32) -> f32 {
+    value * (gate * sigmoid_f32(gate))
+}
