@@ -363,8 +363,7 @@ done:
                         let _ = writeln!(out, "  %uctx = load i64, ptr %uctx_p, align 8");
                         if workers.contains(*map_leaf) {
                             let _ = writeln!(out, "  %err_p = getelementptr i8, ptr %uctx_p, i64 8");
-                            let _ = writeln!(out, "  %lerr = alloca i32, align 4");
-                            let _ = writeln!(out, "  store i32 0, ptr %lerr, align 4");
+                            crate::limits::emit_worker_state(out, "%lerr");
                             let _ = writeln!(out, "  call void @__slime.worker.{}(i64 %lo, i64 %hi, ptr %acc, i64 %uctx, ptr %lerr)", map_leaf.0);
                             let _ = writeln!(out, "  %ec = load i32, ptr %lerr, align 4");
                             let _ = writeln!(out, "  %bad = icmp ne i32 %ec, 0");
@@ -393,8 +392,7 @@ done:
                         let _ = writeln!(out, "  %uctx = load i64, ptr %uctx_p, align 8");
                         if workers.contains(*merge) {
                             let _ = writeln!(out, "  %err_p = getelementptr i8, ptr %uctx_p, i64 8");
-                            let _ = writeln!(out, "  %lerr = alloca i32, align 4");
-                            let _ = writeln!(out, "  store i32 0, ptr %lerr, align 4");
+                            crate::limits::emit_worker_state(out, "%lerr");
                             let _ = writeln!(out, "  call void @__slime.worker.{}(ptr %lp, ptr %rp, ptr %op, i64 %uctx, ptr %lerr)", merge.0);
                             let _ = writeln!(out, "  %ec = load i32, ptr %lerr, align 4");
                             let _ = writeln!(out, "  %bad = icmp ne i32 %ec, 0");

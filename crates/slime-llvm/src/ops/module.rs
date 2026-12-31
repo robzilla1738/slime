@@ -763,7 +763,15 @@ entry:
         wasm_sched::emit_scheduler_ir(&mut out, m, options.target);
     }
     let coro_plan = uses_wasm_sched.then(|| wasm_coro::CoroPlan::analyze(m, &addr_taken_fns));
-    let workers = task_failure::Workers::emit(&mut out, m, options, &addr_taken_fns, &extra_exports);
+    let workers = task_failure::Workers::emit(
+        &mut out,
+        m,
+        options,
+        &addr_taken_fns,
+        &extra_exports,
+        &depth_plan,
+        &func_track_stack,
+    );
     conc::emit_conc_helpers(&mut out, m, options, &workers);
     let mut module_facts = crate::facts::proved::analyze_module(
         m,

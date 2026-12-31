@@ -45,6 +45,8 @@ impl Workers {
         options: &CodegenOptions,
         address_taken: &HashSet<FuncId>,
         extra_exports: &[FuncId],
+        depth_plan: &slime_mir::CallDepthPlan,
+        track_stack: &[bool],
     ) -> Self {
         if options.target != Target::Native {
             return Self::default();
@@ -90,8 +92,12 @@ impl Workers {
                         visit(Node::Function(map_leaf));
                         visit(Node::Function(merge));
                     }
+                    // Prologue guards can trap even when every MIR operation
+                    // succeeds. They must receive this task's limit counters.
+                    let guarded = f.intrinsic.is_none()
+                        && (depth_plan.needs_check(id) || track_stack[id.index()]);
                     // A waiting worker can be cancelled before it owns the lock.
-                    let mut func_may_trap = matches!(
+                    let mut func_may_trap = guarded || matches!(
                         f.intrinsic,
                         Some(MirIntrinsic::LockAcquire | MirIntrinsic::LockWith { .. })
                     );
@@ -211,8 +217,7 @@ impl Workers {
 
     pub(crate) fn invoke(&self, out: &mut String, f: &Function, arg: &str) {
         if self.contains(f.id) {
-            let _ = writeln!(out, "  %failed = alloca i32");
-            let _ = writeln!(out, "  store i32 0, ptr %failed");
+            crate::limits::emit_worker_state(out, "%failed");
             let _ = writeln!(
                 out,
                 "  %value = call i32 @__slime.worker.{}(i64 {arg}, ptr %failed)",
@@ -352,6 +357,7 @@ impl FnEmitter<'_> {
         crate::limits::emit_return_restore(
             &mut self.out,
             self.opts.trap_mode,
+            self.worker.is_some(),
             self.saved_depth.as_deref(),
             self.tracked_stack_bytes,
         );
