@@ -642,10 +642,11 @@
    "agent": "l12-builder",
    "branch": "v0.1.0/work/L12-freeze-the-language-users-actually-learn",
    "since": "2026-12-31T00:20:41Z",
-   "until": "2026-12-31T12:20:41Z",
+   "until": "2026-12-31T12:21:32Z",
    "writes": [
     "crates/slime-cli/src/fix.rs",
     "crates/slime-cli/tests/l12_edition_migration.rs",
+    "crates/slime-diagnostics/src/explain.rs",
     "docs/spec",
     "docs/v0.1.0/evidence/orders/L12",
     "skills/slime/SKILL.md",
