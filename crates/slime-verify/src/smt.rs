@@ -1156,7 +1156,13 @@ pub(crate) enum Z3RawStatus {
 }
 
 pub(crate) fn run_z3_raw(z3_path: &str, script: &str, timeout_ms: u64) -> Z3RawStatus {
-    match run_z3(z3_path, script, timeout_ms) {
+    // Integer queries share a single proof deadline. Do not add the normal
+    // process-exit grace period to their remaining time.
+    if timeout_ms == 0 {
+        return Z3RawStatus::Timeout;
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    match run_z3_with_deadline(z3_path, script, timeout_ms, Some(deadline)) {
         Z3Run::Unsat => Z3RawStatus::Unsat,
         Z3Run::Sat(_) => Z3RawStatus::Sat,
         Z3Run::Unknown(s) => Z3RawStatus::Unknown(s),
@@ -1269,6 +1275,10 @@ fn run_z3_sentinel_script(
 }
 
 fn run_z3(z3_path: &str, script: &str, timeout_ms: u64) -> Z3Run {
+    run_z3_with_deadline(z3_path, script, timeout_ms, None)
+}
+
+fn run_z3_with_deadline(z3_path: &str, script: &str, timeout_ms: u64, deadline: Option<Instant>) -> Z3Run {
     let z3_secs = timeout_ms.div_ceil(1000).max(1);
     let mut child = match Command::new(z3_path)
         .args(["-in", "-smt2", &format!("-T:{z3_secs}")])
@@ -1308,7 +1318,9 @@ fn run_z3(z3_path: &str, script: &str, timeout_ms: u64) -> Z3Run {
         })
     });
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.saturating_add(250));
+    let deadline = deadline.unwrap_or_else(|| {
+        Instant::now() + Duration::from_millis(timeout_ms.saturating_add(250))
+    });
     let mut polls = 0u32;
     loop {
         match child.try_wait() {
