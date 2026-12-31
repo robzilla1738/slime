@@ -116,7 +116,9 @@ int main(void) {
             { 3, 1, SLIME_DESKTOP_ROLE_BUTTON, 0, "Save", NULL, 16, 512, 96, 36, -1, -1 },
         };
         assert(slime_a11y_commit(a11y, nodes, 3, 2) == SLIME_IO_OK);
-        assert(slime_a11y_attach_macos_window(a11y, (__bridge void *)win, NULL) == SLIME_IO_OK);
+        assert(slime_macos_window_class_if_needs_forwarder(NULL) == NULL);
+        const char *fwd_cls = slime_macos_window_class_if_needs_forwarder((__bridge void *)win);
+        assert(slime_a11y_attach_macos_window(a11y, (__bridge void *)win, fwd_cls) == SLIME_IO_OK);
         assert(slime_a11y_has_platform_adapter(a11y) == 1);
         assert(slime_a11y_set_focus_state(a11y, 1) == SLIME_IO_OK);
         assert(slime_a11y_commit(a11y, nodes, 3, 3) == SLIME_IO_OK);
