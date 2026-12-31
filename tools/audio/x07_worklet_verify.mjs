@@ -111,7 +111,7 @@ function renderGolden(bs) {
         const idx = off + i;
         const x = idx === 0 ? 1.0 : 0.4 * Math.sin((2 * Math.PI * 440 * idx) / 48000);
         inL[i] = x;
-        inR[i] = x * 0.75;
+        inR[i] = inL[i] * 0.75;
       }
     }
     assert.ok(proc.process(isFx ? [[inL, inR]] : [], [[blkL, blkR]], {}));

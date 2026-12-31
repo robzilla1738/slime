@@ -64,6 +64,11 @@ impl<'a> FnEmitter<'a> {
                 self.emit_cast(*kind, &v)
             }
             Rvalue::Aggregate { kind, operands } => {
+                if matches!(kind, AggregateKind::Array(_))
+                    && operands.iter().all(super::stmt::is_zero_const_operand)
+                {
+                    return Ok("zeroinitializer".into());
+                }
                 let mut vals = Vec::with_capacity(operands.len());
                 for op in operands {
                     vals.push(self.eval_operand(op)?);

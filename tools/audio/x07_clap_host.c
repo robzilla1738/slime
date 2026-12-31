@@ -402,7 +402,7 @@ int main(int argc, char **argv) {
             if (is_fx) {
                 for (uint32_t i = 0; i < bs; i++) {
                     uint32_t idx = off + i;
-                    float x = (idx == 0) ? 1.0f : 0.4f * sinf((float)(TWO_PI * 440.0 * (double)idx / 48000.0));
+                    float x = (idx == 0) ? 1.0f : (float)(0.4 * sin(TWO_PI * 440.0 * (double)idx / 48000.0));
                     in_l[i] = x;
                     in_r[i] = x * 0.75f;
                 }
