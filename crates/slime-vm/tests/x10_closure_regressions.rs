@@ -421,6 +421,7 @@ fn build_trapping_neighbor(name: &str) -> Module {
 struct NeighborCallingInitHandler {
     good_neighbor: InstanceId,
     bad_neighbor: InstanceId,
+    expected_count: i64,
 }
 
 impl HostHandler for NeighborCallingInitHandler {
@@ -432,8 +433,9 @@ impl HostHandler for NeighborCallingInitHandler {
         ctx: &mut HostCallCtx<'_, '_, '_>,
     ) -> Result<Value, EmbedError> {
         if cap == "Host" && method == "call_neighbors_and_abort" {
+            self.expected_count += 5;
             let bumped = ctx.call_instance(self.good_neighbor, "bump", vec![Value::I64(5)], self)?;
-            assert_eq!(bumped, Value::I64(15));
+            assert_eq!(bumped, Value::I64(self.expected_count));
             let boom_res = ctx.call_instance(self.bad_neighbor, "boom", vec![], self);
             assert!(matches!(boom_res, Err(EmbedError::GuestTrap { .. })));
             return Err(EmbedError::Cancelled {
@@ -470,6 +472,7 @@ fn hot_replace_rollback_preserves_neighbor_records_without_leaking_candidate_gen
     let mut handler = NeighborCallingInitHandler {
         good_neighbor: good_id,
         bad_neighbor: bad_id,
+        expected_count: 10,
     };
     let err = host
         .hot_replace(
@@ -510,5 +513,74 @@ fn hot_replace_rollback_preserves_neighbor_records_without_leaking_candidate_gen
     assert!(
         bad_recs.iter().any(|r| r.kind == CallRecordKind::Fault && r.name == "boom"),
         "neighbor Fault record was dropped on rollback: {bad_recs:?}"
+    );
+}
+
+#[test]
+fn hot_replace_rollback_preserves_dropped_count_when_staged_recording_overflows() {
+    let mut host = EmbedHost::new(256);
+    let mut v1_spec = InstanceSpec::sandboxed("policy_tiny_ring");
+    v1_spec.limits.max_record_events = 2;
+    v1_spec.grants = vec![CapabilityGrant::methods("Host", ["call_neighbors_and_abort"])];
+    let policy_id = host
+        .load_instance(build_policy_with_opt_init("policy_tiny_ring", 2, false), v1_spec)
+        .expect("load policy v1");
+
+    let good_id = host
+        .load_instance(build_neighbor_counter("good_neighbor", 10), InstanceSpec::sandboxed("good_neighbor"))
+        .expect("load good neighbor");
+    let bad_id = host
+        .load_instance(build_trapping_neighbor("bad_neighbor"), InstanceSpec::sandboxed("bad_neighbor"))
+        .expect("load bad neighbor");
+
+    let mut handler = NeighborCallingInitHandler {
+        good_neighbor: good_id,
+        bad_neighbor: bad_id,
+        expected_count: 10,
+    };
+    let err = host
+        .hot_replace(
+            policy_id,
+            build_policy_with_opt_init("policy_tiny_ring", 9, true),
+            StateMigration::FreshInit,
+            None,
+            Some(("init", vec![])),
+            &mut handler,
+        )
+        .expect_err("aborting init must roll back");
+    assert!(matches!(err, EmbedError::HotReplaceFailed { .. }));
+    assert!(
+        host.recording()
+            .records_for(policy_id)
+            .iter()
+            .all(|r| r.generation == 1),
+        "rolled-back candidate leaked generation 2 records"
+    );
+    assert!(
+        host.recording().dropped() > 0,
+        "evicted neighbor records during staging overflow must increment host dropped count"
+    );
+
+    // Zero-capacity staging ring must also count non-excluded neighbor drops.
+    let mut zero_spec = InstanceSpec::sandboxed("policy_zero_ring");
+    zero_spec.limits.max_record_events = 0;
+    zero_spec.grants = vec![CapabilityGrant::methods("Host", ["call_neighbors_and_abort"])];
+    let zero_id = host
+        .load_instance(build_policy_with_opt_init("policy_zero_ring", 3, false), zero_spec)
+        .expect("load zero policy");
+    let before_dropped = host.recording().dropped();
+    let _ = host
+        .hot_replace(
+            zero_id,
+            build_policy_with_opt_init("policy_zero_ring", 7, true),
+            StateMigration::FreshInit,
+            None,
+            Some(("init", vec![])),
+            &mut handler,
+        )
+        .expect_err("aborting init must roll back");
+    assert!(
+        host.recording().dropped() > before_dropped,
+        "zero-cap staging ring must report dropped neighbor events"
     );
 }

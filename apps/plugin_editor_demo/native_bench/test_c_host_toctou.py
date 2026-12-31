@@ -157,6 +157,70 @@ def main():
             racer.terminate()
             racer.wait(timeout=5)
         assert not marker.exists(), "TOCTOU race executed evil constructor!"
+
+        # 7. Oversized (> 64 MiB) sparse regular file must fail closed before reading.
+        huge = td / f"huge{ext}"
+        with huge.open("wb") as f:
+            f.truncate(65 * 1024 * 1024)
+        huge_res = subprocess.run([str(host_bin), str(huge), good_sha], capture_output=True, text=True, timeout=5)
+        assert huge_res.returncode != 0, "oversized plugin file must be rejected"
+
+        # 8. Concurrent size-race (shrink/grow) during copy_and_sha256_fd must fail closed.
+        size_harness = td / "size_harness.c"
+        size_harness.write_text(r"""
+#define main x10_host_main
+#include "c_policy_host.c"
+#undef main
+#include <pthread.h>
+static const char *g_path;
+static volatile int g_stop = 0;
+static void *mutator(void *arg) {
+    (void)arg;
+    while (!g_stop) {
+        int fd = open(g_path, O_WRONLY | O_TRUNC);
+        if (fd >= 0) {
+            uint8_t buf[8192];
+            memset(buf, 0x41, sizeof(buf));
+            if (write(fd, buf, 1024) < 0) {}
+            if (write(fd, buf, sizeof(buf)) < 0) {}
+            close(fd);
+        }
+    }
+    return NULL;
+}
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    g_path = argv[1];
+    int init_fd = open(g_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (init_fd < 0) return 3;
+    uint8_t z[1024] = {0};
+    if (write(init_fd, z, sizeof(z)) != (ssize_t)sizeof(z)) { close(init_fd); return 4; }
+    close(init_fd);
+    pthread_t th;
+    pthread_create(&th, NULL, mutator, NULL);
+    int rc_nonzero = 0;
+    for (int i = 0; i < 2000; ++i) {
+        int sfd = open(g_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        int dfd = open("/dev/null", O_WRONLY);
+        char hex[65];
+        if (sfd >= 0 && dfd >= 0) {
+            if (copy_and_sha256_fd(sfd, dfd, hex) != 0) rc_nonzero++;
+        }
+        if (sfd >= 0) close(sfd);
+        if (dfd >= 0) close(dfd);
+    }
+    g_stop = 1;
+    pthread_join(th, NULL);
+    printf("SIZE_RACE_REJECTED=%d\n", rc_nonzero);
+    return rc_nonzero > 0 ? 0 : 1;
+}
+""")
+        sh_bin = td / "size_harness"
+        subprocess.run(
+            [cc, "-std=c11", "-O2", "-pthread", f"-I{td}", f"-I{c_host_src.parent}", str(size_harness), str(td / "stub.c"), "-ldl", "-o", str(sh_bin)],
+            check=True,
+        )
+        subprocess.run([str(sh_bin), str(td / "raced.bin")], check=True, timeout=15)
     print("X10_C_HOST_TOCTOU_OK")
 
 

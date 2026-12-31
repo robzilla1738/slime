@@ -964,7 +964,7 @@ impl EmbedHost {
         }
 
         let mut init_fuel = 0u64;
-        let mut staged_recording = PluginRecording::new(limits.max_record_events);
+        let mut staged_recording = PluginRecording::new_staged(limits.max_record_events, id);
         if let Some((init_name, init_args)) = init_fn {
             let Some(fid) = new_arc.func_by_name(init_name).map(|f| f.id) else {
                 return Err(record_rollback(

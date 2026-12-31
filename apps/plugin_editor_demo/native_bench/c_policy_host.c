@@ -88,12 +88,14 @@ static void sha256_transform(Sha256Ctx *ctx, const uint8_t block[64]) {
     ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
 }
 
+#define X10_MAX_PLUGIN_BYTES (64ULL * 1024ULL * 1024ULL)
+
 static int write_all(int fd, const uint8_t *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
         ssize_t w = write(fd, buf + off, len - off);
-        if (w < 0) {
-            if (errno == EINTR) continue;
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
             return -1;
         }
         off += (size_t)w;
@@ -104,6 +106,8 @@ static int write_all(int fd, const uint8_t *buf, size_t len) {
 static int copy_and_sha256_fd(int src_fd, int dst_fd, char out_hex[65]) {
     struct stat st;
     if (fstat(src_fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return -1;
+    uint64_t expected_size = (uint64_t)st.st_size;
+    if (expected_size > X10_MAX_PLUGIN_BYTES) return -1;
     Sha256Ctx ctx = {
         { 0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u },
         0, {0}, 0
@@ -117,6 +121,7 @@ static int copy_and_sha256_fd(int src_fd, int dst_fd, char out_hex[65]) {
             return -1;
         }
         if (n == 0) break;
+        if ((uint64_t)n > expected_size - total) return -1;
         if (write_all(dst_fd, chunk, (size_t)n) != 0) return -1;
         total += (uint64_t)n;
         ctx.bitlen += (uint64_t)n * 8ULL;
@@ -128,7 +133,11 @@ static int copy_and_sha256_fd(int src_fd, int dst_fd, char out_hex[65]) {
             }
         }
     }
-    if (total == 0) return -1;
+    struct stat st_after;
+    if (fstat(src_fd, &st_after) != 0 || !S_ISREG(st_after.st_mode)
+        || st_after.st_size != st.st_size || total != expected_size) {
+        return -1;
+    }
     ctx.buf[ctx.buflen++] = 0x80;
     if (ctx.buflen > 56) {
         while (ctx.buflen < 64) ctx.buf[ctx.buflen++] = 0;

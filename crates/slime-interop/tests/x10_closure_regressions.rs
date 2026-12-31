@@ -148,6 +148,101 @@ const instTight = await createPluginInstance(okTightImport);
 assert.equal(instTight.exports.score(), 23);
 assert.throws(() => instTight.memory.grow(1), RangeError);
 
+const expectErrCode = async (label, bytes, expectedCode) => {
+  let caught = null;
+  try {
+    await createPluginInstance(bytes);
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught, `${label}: must reject`);
+  assert.equal(caught.code, expectedCode, `${label}: expected ${expectedCode}, got ${caught.code}: ${caught.message}`);
+};
+
+const rawWasm = ({ imports = [], mems = [] } = {}) => {
+  const types = sec(1, vec([[0x60, 0x00, 0x01, 0x7f]]));
+  const impSec = imports.length ? sec(2, vec(imports)) : [];
+  const funcs = sec(3, vec([[0x00]]));
+  const memSec = mems.length ? sec(5, vec(mems)) : [];
+  const exps = sec(7, vec([[...str("score"), 0x00, 0x00]]));
+  const code = sec(10, vec([[...uleb(4), 0x00, 0x41, 0x01, 0x0b]]));
+  return new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, ...types, ...impSec, ...funcs, ...memSec, ...exps, ...code]);
+};
+
+// 10. Non-canonical LEB128 upper-bit overflow on memory flags (0x1_0000_0001).
+// V8 rejects during compile; also assert inspectWasmMemories independently rejects it.
+const lebOverflowWasm = rawWasm({ mems: [[0x81, 0x80, 0x80, 0x80, 0x10, 0x01, 0x02]] });
+let lebCaught = null;
+try {
+  await createPluginInstance(lebOverflowWasm);
+} catch (err) {
+  lebCaught = err;
+}
+assert.ok(lebCaught instanceof WebAssembly.CompileError || lebCaught?.code === "INCOMPATIBLE_MODULE");
+const fsMod = await import("node:fs");
+const hostSrc = fsMod.readFileSync(new URL("./host.mjs", import.meta.url), "utf8");
+const m = hostSrc.match(/const inspectWasmMemories = [\s\S]*?\n\s*\};\n\s*const instantiate/);
+assert.ok(m, "missing inspectWasmMemories helper");
+const helperSrc = m[0].replace(/\n\s*const instantiate$/, "");
+const runInspect = new Function(
+  "PluginHostError",
+  "record",
+  `${helperSrc}\nreturn inspectWasmMemories;`,
+);
+class TestHostErr extends Error {
+  constructor(code, message) { super(message); this.code = code; }
+}
+const inspectFn = runInspect(TestHostErr, () => {});
+assert.throws(
+  () => inspectFn(lebOverflowWasm, 2),
+  (err) => err?.code === "INCOMPATIBLE_MODULE",
+  "inspectWasmMemories must independently reject LEB128 upper-bit overflow",
+);
+// 11. Internal shared memory (flags 0x03) rejected without exposing SharedArrayBuffer.
+await expectErrCode(
+  "internal shared memory",
+  rawWasm({ mems: [[0x03, 0x01, 0x02]] }),
+  "MEMORY_LIMIT_EXCEEDED",
+);
+// 12. Imported shared memory (flags 0x03) rejected with PluginHostError.
+await expectErrCode(
+  "imported shared memory",
+  rawWasm({ imports: [[...str("env"), ...str("memory"), 0x02, 0x03, 0x01, 0x02]] }),
+  "MEMORY_LIMIT_EXCEEDED",
+);
+// 13. Imported memory64 (flags 0x05) rejected with PluginHostError.
+await expectErrCode(
+  "imported memory64",
+  rawWasm({ imports: [[...str("env"), ...str("memory"), 0x02, 0x05, 0x01, 0x02]] }),
+  "MEMORY_LIMIT_EXCEEDED",
+);
+// 14. Duplicate env.memory imports (2,2) and (0,1) rejected cleanly.
+await expectErrCode(
+  "duplicate env.memory imports",
+  rawWasm({
+    imports: [
+      [...str("env"), ...str("memory"), 0x02, 0x01, 0x02, 0x02],
+      [...str("env"), ...str("memory"), 0x02, 0x01, 0x00, 0x01],
+    ],
+  }),
+  "INCOMPATIBLE_MODULE",
+);
+// 15. env.memory imported as a function rejected with MISSING_CAPABILITY.
+await expectErrCode(
+  "env.memory imported as function",
+  rawWasm({ imports: [[...str("env"), ...str("memory"), 0x00, 0x00]] }),
+  "MISSING_CAPABILITY",
+);
+// 16. Imported memory + internal (0,0) memory rejected.
+await expectErrCode(
+  "imported plus internal zero-max",
+  rawWasm({
+    imports: [[...str("env"), ...str("memory"), 0x02, 0x00, 0x01]],
+    mems: [[0x01, 0x00, 0x00]],
+  }),
+  "MEMORY_LIMIT_EXCEEDED",
+);
+
 console.log("X10_MJS_INTERNAL_MEMORY_OK");
 "#;
     std::fs::write(&driver_path, driver).expect("write driver.mjs");
