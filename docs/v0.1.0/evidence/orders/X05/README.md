@@ -79,3 +79,15 @@ box colliders, indexed or triangle-list frame animation and one-axis driving.
 Picking is exact CPU geometry. This WebGPU API exposes no hardware ray query.
 The midrange graphics card, hardware loss on it, other chip references,
 second host and Y07's million visible instances at 60 fps remain open.
+
+## Review correction
+
+At 004bccba a larger upright shell could hide a disconnected inverted shell.
+Revision 36e5804c verifies each shell independently and includes the reviewer
+case. All nine tests passed including rollback. The offscreen rerun preserved
+all five exact image digests, material checks and 260 states.
+
+```sh
+node --test packages/scene_3d/tests/*.mjs
+env WEBGPU="$WEBGPU" node bench/asset_3d/harbor/preview.mjs
+```
