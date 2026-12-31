@@ -84,9 +84,6 @@ pub(crate) fn emit_module_inner(
     } else {
         None
     };
-    if device {
-        crate::freestanding::validate(m_owned.as_ref().unwrap_or(module))?;
-    }
     let pgo_profile_opt = match &options.pgo {
         profile::PgoMode::Use(p) if options.target == Target::Native => {
             profile::validate_profile_for_target(p, &options.native_triple)
@@ -95,6 +92,9 @@ pub(crate) fn emit_module_inner(
         }
         _ => None,
     };
+    if device {
+        crate::freestanding::validate(m_owned.as_ref().unwrap_or(module))?;
+    }
     let mut guard_hints: Vec<profile::specialize::GuardHint> = Vec::new();
     let run_proved = sources.is_none()
         && options.trap_mode != TrapMode::TrapSite
