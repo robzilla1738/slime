@@ -1233,6 +1233,16 @@
    "open": "MISSED TARGET: Proof bar (90% unedited fns, all translated tests pass, speed <= 5%) not yet met: SLIME-26 (1,298 files) has 1,218/1,298 (93.84%) zero E01xx, 5,432/9,665 (56.20%) honest M-clean prod fns, 22,420/22,453 (99.85%) comments, 0/26 whole-pkg slime check/tests; OPEN-100 (1,253 files) has 1,081/1,253 (86.27%) zero E01xx, 10,372/17,553 (59.09%) honest M-clean prod fns, 8,434 macros expanded, 84,930/87,139 (97.46%) comments, 0/100 whole-pkg slime check/tests; slime-syntax (53 files) has 241/329 (73.25%) M-clean, 984/984 comments, 3 resolve/name diags (2x E0202, 1x E0212); 3-kernel native parity matches outputs 6/6, meeting <= 5% on fib_iter (-15.78% macOS, -2.20% Linux) and macOS wrap_mix (+0.31%), missing on Linux wrap_mix (+10.43%) and checked collatz (+33.30% macOS, +75.69% Linux). For owner decision.",
    "reviewer": "z01-reviewer",
    "second": "z01-second-reviewer"
+  },
+  "Z02": {
+   "at": "2026-12-31T20:32:40Z",
+   "author": "helium-z02",
+   "commit": "f0a2cbfcf00cbd67d758c7b678b6b995a7c9da64",
+   "evidence": "docs/v0.1.0/evidence/orders/Z02/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: 85% unedited translation target missed across the 80 external open packages (met on repo Blood trio 60/60=100.00%): Blood parsed 23/247 files (267/267 clean among parsed; 224 newer Blood syntax errors), C parsed 116/147 (186/725=25.66% clean; open20_c_summary.json predates per-function union tainting), Go parsed 224/259 (971/1559=62.28% clean), TS parsed 1088/3582 (231/318=72.64% clean); whole-package slime check and execution of every translated test in the 80 open packages not achieved (slime_check_ok=0); sizeof still emits 0usize with M_C_SIZEOF; Linux/Windows runs not yet executed",
+   "reviewer": "helium-birch",
+   "second": "helium-aspen"
   }
  },
  "review": {
@@ -1243,15 +1253,6 @@
    "evidence": "docs/v0.1.0/evidence/orders/K03/README.md",
    "since": "2026-12-31T20:26:36Z",
    "submitted": "2026-12-31T20:32:05Z"
-  },
-  "Z02": {
-   "agent": "helium-z02",
-   "branch": "v0.1.0/work/Z02-move-over-from-blood-c-go-and-typescript",
-   "commit": "d155717ad4cd54cf363f1ef099c6c599021c1d38",
-   "evidence": "docs/v0.1.0/evidence/orders/Z02/README.md",
-   "returned": "PR #501 (afbc235a) failed blind adversarial test: (1) c/emit.rs:196 records M_C_UNION only at module scope and lowers union Bits to @copy pub struct Bits, falsely marking functions that declare/use union Bits (e.g. sneaky_union) as clean=true with diag_codes=[] (inflating C clean_prod_pct); (2) c/parse.rs fails on valid C11 function-local anonymous union { int i; float f; } u; (expected identifier, got Sym(\"{\")).",
-   "since": "2026-12-31T19:57:46Z",
-   "submitted": "2026-12-31T20:28:49Z"
   },
   "Z03": {
    "agent": "helium-z03",
