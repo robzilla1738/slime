@@ -1,0 +1,11 @@
+{
+  "files": {
+    "OWNER-DECISION-DOSSIER.md": "90baf3cbc94cf202eaf82765c0e6c191e1b988c38577dce7076bf573da9c2006",
+    "build_moonshot_report.py": "c4253d71fcfbc5b2d830721cd6255ef94ea2d264b1991602510c293aa79ee1eb",
+    "protocol.py": "33062362e5f31518bb6a8661478ce0aaa98ed978da04175153b8706808b135fa",
+    "results-macos-arm64.json": "b1c52c77db73d0bd0bcd57e486a8a511449c71784d9b0c2541f00296e6239f91",
+    "test_moonshot.py": "66daa8cc93526039b5f43200168f6f460b6c57ac981ac4722dfb4f9d32ac0272",
+    "verify_moonshot.py": "1dea0ad6d4820d3c0b22b41c7a0ad56ddec901b24232165f2012a303f239dd59"
+  },
+  "schema": "slime.moonshot.manifest.v1"
+}
