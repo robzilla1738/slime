@@ -1842,6 +1842,118 @@
       "summary": "Borrowed view or reference tried to escape its scope via return or storage."
     },
     {
+      "code": "E_BOUND_ALLOCATION",
+      "fix": "Remove heap allocations and `Print` calls from the bounded function (or pre-allocate storage outside it).",
+      "kind": "Internal",
+      "phase": "mir/bounds",
+      "summary": "Allocation or I/O print reached inside a function checked under a no-alloc worst-case bounds policy."
+    },
+    {
+      "code": "E_BOUND_DYNAMIC_STACK",
+      "fix": "Replace variable-length stack allocations with fixed-size buffers so static stack bounds remain finite.",
+      "kind": "Internal",
+      "phase": "mir/bounds",
+      "summary": "Compiler stack-usage record reports dynamic or unbounded frame allocation."
+    },
+    {
+      "code": "E_BOUND_INDIRECT_CALL",
+      "fix": "Call concrete statically known functions and avoid indirect jumps inside bounded code.",
+      "kind": "Internal",
+      "phase": "mir/bounds",
+      "summary": "Indirect call or computed branch (`mov pc`, `jalr`, `ldm pc`) lacks a static worst-case bound."
+    },
+    {
+      "code": "E_BOUND_INVALID_CFG",
+      "fix": "Ensure the MIR function defines a valid `entry_block` before invoking worst-case bounds analysis.",
+      "kind": "Internal",
+      "phase": "mir/bounds",
+      "summary": "Function entry block is missing from the MIR control-flow graph during bounds analysis."
+    },
+    {
+      "code": "E_BOUND_INVALID_SU",
+      "fix": "Recompile all reachable units with `-fstack-usage` and supply complete unique records.",
+      "kind": "Internal",
+      "phase": "mir/bounds",
+      "summary": "Malformed, duplicate, or missing compiler `.su` stack-usage record for a reachable function."
+    },
+    {
+      "code": "E_BOUND_INVALID_TYPE",
+      "fix": "Use concrete fixed-size types with known ABI layout for statically bounded functions.",
+      "kind": "Internal",
+      "phase": "mir/bounds",
+      "summary": "Local or allocation element type has unsized, recursive, or unknown layout during bounds analysis."
+    },
+    {
+      "code": "E_BOUND_IRREDUCIBLE_LOOP",
+      "fix": "Refactor multi-entry jumps into structured single-entry loops.",
+      "kind": "Internal",
+      "phase": "mir/bounds",
+      "summary": "Control-flow cycle has multiple entry headers (irreducible loop), so no sound loop bound can be derived."
+    },
+    {
+      "code": "E_BOUND_LIMIT_EXCEEDED",
+      "fix": "Reduce loop trips, local frame size, or allocations, or raise the verified budget limit.",
+      "kind": "Internal",
+      "phase": "mir/bounds",
+      "summary": "Computed worst-case stack, allocation, step count, or execution time exceeds the configured limit."
+    },
+    {
+      "code": "E_BOUND_MISSING_FUNCTION",
+      "fix": "Pass an existing function ID/symbol present in the module and disassembly output.",
+      "kind": "Internal",
+      "phase": "mir/bounds",
+      "summary": "Root function, callee `FuncId`, or objdump symbol requested by bounds analysis does not exist."
+    },
+    {
+      "code": "E_BOUND_OVERFLOW",
+      "fix": "Lower loop bounds or call-graph depth so worst-case totals fit within `u64` without saturating.",
+      "kind": "Internal",
+      "phase": "mir/bounds",
+      "summary": "Arithmetic overflow occurred while combining worst-case stack, cycle, loop, or nanosecond bounds."
+    },
+    {
+      "code": "E_BOUND_RECURSION",
+      "fix": "Replace recursion with a bounded loop with a statically provable iteration limit.",
+      "kind": "Internal",
+      "phase": "mir/bounds",
+      "summary": "Direct or mutual recursion cycle is reachable from a statically bounded entry point."
+    },
+    {
+      "code": "E_BOUND_UNBOUNDED_ALLOC",
+      "fix": "Use a compile-time constant capacity or pre-allocate storage outside the bounded path.",
+      "kind": "Internal",
+      "phase": "mir/bounds",
+      "summary": "Allocation size or capacity is dynamic and cannot be bounded statically."
+    },
+    {
+      "code": "E_BOUND_UNBOUNDED_LOOP",
+      "fix": "Use a monotonic constant-step induction variable with a fixed bound (or supply a verified machine-loop bound).",
+      "kind": "Internal",
+      "phase": "mir/bounds",
+      "summary": "Loop lacks a provable upper iteration bound, reachable exit, or machine-loop annotation."
+    },
+    {
+      "code": "E_BOUND_UNKNOWN_CALL",
+      "fix": "Provide an explicit worst-case summary for the callee or move unbounded calls outside the bounded entry point.",
+      "kind": "Internal",
+      "phase": "mir/bounds",
+      "summary": "Foreign function, runtime intrinsic, capability call, collection callback, or I/O print lacks a static worst-case summary."
+    },
+    {
+      "code": "E_BOUND_UNKNOWN_INSN",
+      "fix": "Restrict bounded code to modeled Cortex-M4/RV32IMAC instructions or extend the target cycle model.",
+      "kind": "Internal",
+      "phase": "mir/bounds",
+      "summary": "Machine WCET analyzer encountered an unmodeled instruction or malformed register-list operand."
+    },
+    {
+      "code": "E_BOUND_UNSOUND_LOOP_BOUND",
+      "fix": "Raise the stated loop bound to cover the real worst-case trip count or tighten the loop condition.",
+      "kind": "Internal",
+      "phase": "mir/bounds",
+      "summary": "Stated or inferred loop bound is smaller than the proven loop iteration requirement."
+    },
+    {
       "code": "E_BUFFER_LAYOUT",
       "fix": "Use a non-zero `@copy` element type (8/16-bit narrowing applies only to `i32`/`u32`).",
       "kind": "Internal",
@@ -2933,6 +3045,45 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/base32_rfc4648/slime.toml",
+      "name": "base32_rfc4648",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/bit_set/slime.toml",
+      "name": "bit_set",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/bloom_filter/slime.toml",
+      "name": "bloom_filter",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/bootstrap_tools/slime.toml",
@@ -2990,6 +3141,19 @@
       "manifest": "packages/crc_hash/slime.toml",
       "name": "crc_hash",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/cron_field/slime.toml",
+      "name": "cron_field",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -3089,6 +3253,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/fixed_q16/slime.toml",
+      "name": "fixed_q16",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/game_sdk/slime.toml",
@@ -3146,6 +3323,19 @@
       "manifest": "packages/ini_env/slime.toml",
       "name": "ini_env",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/ip_cidr/slime.toml",
+      "name": "ip_cidr",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -3362,11 +3552,37 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/stats_online/slime.toml",
+      "name": "stats_online",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/stream_parser/slime.toml",
       "name": "scan",
       "raw_edition": "<omitted>",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/test_prng/slime.toml",
+      "name": "test_prng",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
