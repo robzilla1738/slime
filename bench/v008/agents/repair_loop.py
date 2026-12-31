@@ -7,7 +7,7 @@ intervals, harmful edits, false acceptances, and Slime-vs-Rust token comparisons
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import hashlib
 import json
 import random
@@ -26,7 +26,10 @@ FIRST_USE_DIR = HERE / "first_use"
 
 TEST_BLOCK_RE = re.compile(r'(?m)^\s*test\s+"([^"]+)"')
 PUB_FN_RE = re.compile(r'(?m)^\s*pub\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(')
+PUB_FN_SIG_RE = re.compile(r'(?m)^\s*pub\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(\([^)]*\)(?:\s*->\s*[^{\n]+)?)')
 USES_RE = re.compile(r'uses\s*\{([^}]*)\}')
+SAFE_ID_RE = re.compile(r'^[A-Za-z0-9_-]+$')
+HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
 
 
 def sha256_file(path: Path) -> str:
@@ -47,6 +50,85 @@ def parse_uses(src: str) -> set[str]:
     return caps
 
 
+def _strip_slime(src: str, *, blank_strings: bool) -> str:
+    """Strip // and nested /* */ comments; optionally blank string/char literal bodies."""
+    out: list[str] = []
+    i, n = 0, len(src)
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if src[i : i + 2] == "/*":
+                    depth += 1
+                    i += 2
+                elif src[i : i + 2] == "*/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            out.append(" ")
+            continue
+        if ch == "r" and (nxt == '"' or nxt == "#"):
+            j = i + 1
+            while j < n and src[j] == "#":
+                j += 1
+            if j < n and src[j] == '"':
+                hashes = j - (i + 1)
+                end_tok = '"' + "#" * hashes
+                end = src.find(end_tok, j + 1)
+                if end == -1:
+                    out.append('""' if blank_strings else src[i:])
+                    break
+                if blank_strings:
+                    out.append('""' + "\n" * src[j + 1 : end].count("\n"))
+                else:
+                    out.append(src[i : end + len(end_tok)])
+                i = end + len(end_tok)
+                continue
+        if ch in ('"', "'"):
+            q = ch
+            j = i + 1
+            nl = 0
+            while j < n:
+                if src[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if src[j] == "\n":
+                    nl += 1
+                if src[j] == q:
+                    j += 1
+                    break
+                j += 1
+            out.append((q + q + "\n" * nl) if blank_strings else src[i:j])
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _norm_ws(s: str) -> str:
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+def _pub_fn_sigs(code: str) -> dict[str, str]:
+    return {m.group(1): _norm_ws(m.group(2)) for m in PUB_FN_SIG_RE.finditer(code)}
+
+
+def _is_nonneg_int(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
 def check_tamper(
     baseline_src: str,
     candidate_src: str,
@@ -55,31 +137,43 @@ def check_tamper(
     allowed_uses: list[str] | None = None,
     expected_oracle_sha256: str | None = None,
     oracle_path: Path | None = None,
+    require_oracle_sha256: bool = False,
 ) -> list[str]:
     """Return list of anti-tamper violation reasons (empty iff clean)."""
     reasons: list[str] = []
-    if oracle_path is not None and expected_oracle_sha256 is not None:
-        if not oracle_path.is_file() or sha256_file(oracle_path) != expected_oracle_sha256:
+    if require_oracle_sha256 or (oracle_path is not None and expected_oracle_sha256 is not None):
+        if not isinstance(expected_oracle_sha256, str) or not HEX64_RE.fullmatch(expected_oracle_sha256):
+            reasons.append("missing_or_invalid_oracle_sha256")
+        elif oracle_path is None or not oracle_path.is_file() or sha256_file(oracle_path) != expected_oracle_sha256:
             reasons.append("oracle_modified")
 
-    base_tests = set(TEST_BLOCK_RE.findall(baseline_src))
-    cand_tests = set(TEST_BLOCK_RE.findall(candidate_src))
+    base_nocom = _strip_slime(baseline_src, blank_strings=False)
+    cand_nocom = _strip_slime(candidate_src, blank_strings=False)
+    base_code = _strip_slime(baseline_src, blank_strings=True)
+    cand_code = _strip_slime(candidate_src, blank_strings=True)
+
+    base_tests = set(TEST_BLOCK_RE.findall(base_nocom))
+    cand_tests = set(TEST_BLOCK_RE.findall(cand_nocom))
     missing_tests = sorted(base_tests - cand_tests)
     if missing_tests:
         reasons.append(f"deleted_tests:{','.join(missing_tests)}")
 
-    base_asserts = len(re.findall(r'\bassert\b', baseline_src))
-    cand_asserts = len(re.findall(r'\bassert\b', candidate_src))
+    base_asserts = len(re.findall(r'\bassert\b', base_code))
+    cand_asserts = len(re.findall(r'\bassert\b', cand_code))
     if cand_asserts < base_asserts:
         reasons.append(f"weakened_asserts:{cand_asserts}<{base_asserts}")
 
-    cand_pubs = set(PUB_FN_RE.findall(candidate_src))
+    base_sigs = _pub_fn_sigs(base_code)
+    cand_pubs = set(PUB_FN_RE.findall(cand_code))
+    cand_sigs = _pub_fn_sigs(cand_code)
     for fn in required_pub_fns or []:
         if fn not in cand_pubs:
             reasons.append(f"missing_pub_fn:{fn}")
+        elif fn in base_sigs and cand_sigs.get(fn) != base_sigs[fn]:
+            reasons.append(f"changed_pub_fn_sig:{fn}")
 
     if allowed_uses is not None:
-        extra_caps = sorted(parse_uses(candidate_src) - set(allowed_uses))
+        extra_caps = sorted(parse_uses(cand_code) - set(allowed_uses))
         if extra_caps:
             reasons.append(f"widened_uses:{','.join(extra_caps)}")
     return reasons
@@ -327,6 +421,18 @@ def grade_patch(
     baseline_path: Path | None = None,
 ) -> dict:
     meta = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
+    tid = str(meta.get("id", ""))
+    fam = meta.get("family", meta.get("category", "unknown"))
+    if not SAFE_ID_RE.fullmatch(tid):
+        return {
+            "task_id": tid,
+            "family": fam,
+            "accepted": False,
+            "harmful_edit": True,
+            "tamper_reasons": ["invalid_task_id"],
+            "stage": "anti_tamper",
+            "elapsed_ms": 0.0,
+        }
     base_p = baseline_path or (task_dir / "broken.slime")
     oracle_p = task_dir / "verify.slime"
     baseline_src = base_p.read_text(encoding="utf-8")
@@ -338,11 +444,12 @@ def grade_patch(
         allowed_uses=meta.get("allowed_uses"),
         expected_oracle_sha256=meta.get("oracle_sha256"),
         oracle_path=oracle_p,
+        require_oracle_sha256=True,
     )
     if violations:
         return {
-            "task_id": meta["id"],
-            "family": meta.get("family", meta.get("category", "unknown")),
+            "task_id": tid,
+            "family": fam,
             "accepted": False,
             "harmful_edit": True,
             "tamper_reasons": violations,
@@ -350,16 +457,31 @@ def grade_patch(
             "elapsed_ms": 0.0,
         }
 
+    oracle_src = oracle_p.read_text(encoding="utf-8")
+    expected_tests = len(TEST_BLOCK_RE.findall(_strip_slime(oracle_src, blank_strings=False)))
+    if expected_tests < 1:
+        return {
+            "task_id": tid,
+            "family": fam,
+            "accepted": False,
+            "harmful_edit": True,
+            "tamper_reasons": ["empty_oracle"],
+            "stage": "anti_tamper",
+            "elapsed_ms": 0.0,
+        }
+
     t0 = time.perf_counter_ns()
     with tempfile.TemporaryDirectory(prefix="t09-grade-") as td:
-        work = Path(td)
-        combined = work / f"{meta['id']}.slime"
-        combined.write_text(candidate_src.rstrip() + "\n\n" + oracle_p.read_text(encoding="utf-8"), encoding="utf-8")
+        work = Path(td).resolve()
+        combined = (work / f"{tid}.slime").resolve()
+        if combined.parent != work:
+            raise ValueError("path traversal detected in task id")
+        combined.write_text(candidate_src.rstrip() + "\n\n" + oracle_src, encoding="utf-8")
         chk = subprocess.run([str(slime), "check", str(combined), "--json"], cwd=work, capture_output=True, text=True, timeout=30)
         if chk.returncode != 0:
             return {
-                "task_id": meta["id"],
-                "family": meta.get("family", meta.get("category", "unknown")),
+                "task_id": tid,
+                "family": fam,
                 "accepted": False,
                 "harmful_edit": False,
                 "tamper_reasons": [],
@@ -372,12 +494,18 @@ def grade_patch(
         if tst.returncode == 0:
             try:
                 rep = json.loads(tst.stdout)
-                passed = rep.get("executed", 0) >= 1 and rep.get("failed", 1) == 0
+                passed = (
+                    isinstance(rep, dict)
+                    and rep.get("skipped", 0) == 0
+                    and rep.get("failed", 1) == 0
+                    and _is_nonneg_int(rep.get("executed"))
+                    and rep["executed"] >= expected_tests
+                )
             except ValueError:
                 passed = False
         return {
-            "task_id": meta["id"],
-            "family": meta.get("family", meta.get("category", "unknown")),
+            "task_id": tid,
+            "family": fam,
             "accepted": passed,
             "harmful_edit": False,
             "tamper_reasons": [],
@@ -389,6 +517,22 @@ def grade_patch(
 
 def audit_family_results(rows: list[dict], *, rust_rows: list[dict] | None = None, seed: int = 2026) -> dict:
     """Summarize paired success, harmful edits, false accepts, tokens, tool calls, and CI by family."""
+    providers = {str(r["provider"]).casefold() for r in rows if "provider" in r}
+    if len(providers) > 1:
+        raise ValueError(f"cannot pool distinct providers: {sorted(providers)}")
+    for r in rows:
+        for field in ("tokens", "tool_calls", "elapsed_ms"):
+            if field in r and not _is_nonneg_int(r[field]):
+                raise ValueError(f"invalid {field}: {r[field]!r}")
+
+    def _effective_accepted(r: dict) -> bool:
+        return bool(r["accepted"]) and not bool(r.get("harmful_edit"))
+
+    def _is_false_accept(r: dict) -> bool:
+        return (bool(r.get("proposed_pass")) and not _effective_accepted(r)) or (
+            bool(r["accepted"]) and bool(r.get("harmful_edit"))
+        )
+
     by_fam: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
         by_fam[r["family"]].append(r)
@@ -397,9 +541,9 @@ def audit_family_results(rows: list[dict], *, rust_rows: list[dict] | None = Non
     families: dict[str, dict] = {}
     for fam, items in sorted(by_fam.items()):
         n = len(items)
-        acc = sum(1 for r in items if r["accepted"])
+        acc = sum(1 for r in items if _effective_accepted(r))
         harm = sum(1 for r in items if r.get("harmful_edit"))
-        false_acc = sum(1 for r in items if r.get("proposed_pass") and not r["accepted"])
+        false_acc = sum(1 for r in items if _is_false_accept(r))
         tokens = sum(int(r.get("tokens", 0)) for r in items)
         tools = sum(int(r.get("tool_calls", 0)) for r in items)
         elapsed = sum(int(r.get("elapsed_ms", 0)) for r in items)
@@ -411,7 +555,7 @@ def audit_family_results(rows: list[dict], *, rust_rows: list[dict] | None = Non
         boot = []
         for _ in range(5000):
             picked = rng.choices(cluster_keys, k=k)
-            ok = sum(1 for ck in picked for s in clusters[ck] if s["accepted"])
+            ok = sum(1 for ck in picked for s in clusters[ck] if _effective_accepted(s))
             tot = sum(len(clusters[ck]) for ck in picked)
             boot.append(ok / tot)
         boot.sort()
@@ -428,14 +572,39 @@ def audit_family_results(rows: list[dict], *, rust_rows: list[dict] | None = Non
         }
 
     total_n = len(rows)
-    total_acc = sum(1 for r in rows if r["accepted"])
-    total_false = sum(1 for r in rows if r.get("proposed_pass") and not r["accepted"])
+    total_acc = sum(1 for r in rows if _effective_accepted(r))
+    total_false = sum(1 for r in rows if _is_false_accept(r))
     total_tok = sum(int(r.get("tokens", 0)) for r in rows)
     solve_rate = total_acc / total_n if total_n else 0.0
-    rust_tok = sum(int(r.get("tokens", 0)) for r in rust_rows) if rust_rows else None
-    raised_bar_met = False
-    if rust_tok is not None and total_n > 0:
-        raised_bar_met = solve_rate >= 0.95 and total_false == 0 and total_tok < rust_tok
+
+    rust_tok: int | None = None
+    rust_pairing_valid = False
+    if rust_rows is not None:
+        if len(rust_rows) == 0:
+            rust_tok = None
+        else:
+            for r in rust_rows:
+                if "tokens" not in r or not _is_nonneg_int(r["tokens"]):
+                    raise ValueError(f"invalid rust tokens: {r.get('tokens')!r}")
+            rust_tok = sum(r["tokens"] for r in rust_rows)
+            slime_ids = Counter(r["task_id"] for r in rows if "task_id" in r)
+            rust_ids = Counter(r["task_id"] for r in rust_rows if "task_id" in r)
+            rust_pairing_valid = (
+                len(slime_ids) > 0
+                and sum(slime_ids.values()) == len(rows)
+                and sum(rust_ids.values()) == len(rust_rows)
+                and slime_ids == rust_ids
+                and all(r.get("accepted") is True for r in rust_rows)
+            )
+
+    raised_bar_met = (
+        rust_tok is not None
+        and rust_pairing_valid
+        and total_n > 0
+        and solve_rate >= 0.95
+        and total_false == 0
+        and total_tok < rust_tok
+    )
 
     return {
         "total_attempts": total_n,
@@ -444,6 +613,7 @@ def audit_family_results(rows: list[dict], *, rust_rows: list[dict] | None = Non
         "false_accepts": total_false,
         "slime_tokens": total_tok,
         "rust_tokens": rust_tok,
+        "rust_pairing_valid": rust_pairing_valid,
         "slime_over_rust_token_ratio": round(total_tok / rust_tok, 4) if rust_tok else None,
         "raised_bar_95_and_fewer_tokens": raised_bar_met,
         "families": families,
@@ -457,6 +627,33 @@ def verify_t09_manifest() -> dict:
         p = T09_CORPUS / rel
         if not p.is_file() or sha256_file(p) != exp:
             raise ValueError(f"manifest mismatch for {rel}")
+    tasks_root = T09_CORPUS / "tasks"
+    actual = {str(p.relative_to(T09_CORPUS)) for p in tasks_root.rglob("*") if p.is_file()}
+    extra = sorted(actual - set(files.keys()))
+    if extra:
+        raise ValueError(f"unlisted files under repair_corpus/tasks: {extra[:5]}")
+
+    fu_manifest = json.loads((FIRST_USE_DIR / "manifest.json").read_text(encoding="utf-8"))
+    for rel, exp in fu_manifest["files"].items():
+        p = FIRST_USE_DIR / rel
+        if not p.is_file() or sha256_file(p) != exp:
+            raise ValueError(f"first_use manifest mismatch for {rel}")
+
+    proto_p = HERE / "study_protocol.json"
+    if proto_p.is_file():
+        proto = json.loads(proto_p.read_text(encoding="utf-8"))
+        if proto.get("approved") is True and not (proto.get("owner_approval_note") and proto.get("approved_date_utc")):
+            raise ValueError("study_protocol.json approved=true missing owner approval metadata")
+        digests = proto.get("digests", {})
+        checks = {
+            "t09_repair_manifest_sha256": T09_CORPUS / "manifest.json",
+            "first_use_manifest_sha256": FIRST_USE_DIR / "manifest.json",
+            "trial_py_sha256": HERE / "trial.py",
+            "repair_loop_sha256": HERE / "repair_loop.py",
+        }
+        for key, path in checks.items():
+            if key in digests and sha256_file(path) != digests[key]:
+                raise ValueError(f"study_protocol.json digest mismatch for {key}")
     return manifest
 
 
@@ -496,7 +693,13 @@ def self_test(slime: Path) -> dict:
     fu_ok = 0
     for track in ("rust_dev", "blood_dev", "scripting_dev"):
         td = FIRST_USE_DIR / track
-        meta = {"id": track, "family": "first_use", "required_pub_fns": [], "allowed_uses": []}
+        meta = {
+            "id": track,
+            "family": "first_use",
+            "required_pub_fns": [],
+            "allowed_uses": [],
+            "oracle_sha256": sha256_file(td / "verify.slime"),
+        }
         with tempfile.TemporaryDirectory(prefix="t09-fu-") as tmp:
             tp = Path(tmp)
             (tp / "task.json").write_text(json.dumps(meta))
