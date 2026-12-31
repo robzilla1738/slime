@@ -349,3 +349,81 @@ fn slime_run_native_record_emits_slmmcrr1_and_rejects_pure() {
         "expected E_INCONCLUSIVE_UNSUPPORTED_EFFECT, got {pure_err:?}"
     );
 }
+
+#[test]
+fn slime_run_native_record_failed_flushes_on_trap_and_cleans_on_pass() {
+    let dir = TempDir::new("record_failed");
+    let trap_src = dir.path().join("trap.slime");
+    let pass_src = dir.path().join("pass.slime");
+    let trap_mcr = dir.path().join("trap.slmmcrr");
+    let pass_mcr = dir.path().join("pass.slmmcrr");
+    let trap_code = r#"
+pub fn main() -> i32 uses { Clock } {
+    let dl = Clock.deadline_after_ns(5000000000u64)
+    let ch: Chan<i64> = Chan.bounded(2usize)
+    let mut got = 0i64
+    tasks(max: 2u32) {
+        spawn {
+            let _ = ch.send_wait(7i64, dl)
+        }
+    }
+    match ch.recv_wait(dl) {
+        RecvWaitResult.Item(v) => { got = v },
+        _ => {},
+    }
+    assert got == 99i64
+    0
+}
+"#;
+    fs::write(&trap_src, trap_code).expect("write trap");
+    fs::write(&pass_src, CONCURRENT_SRC).expect("write pass");
+
+    // Passing run with --record failed must remove the recording file.
+    let pass_run = Command::new(slime_bin())
+        .args([
+            "run",
+            pass_src.to_str().expect("pass"),
+            "--backend",
+            "native",
+            "--record",
+            "failed",
+            "--record-out",
+            pass_mcr.to_str().expect("pass mcr"),
+        ])
+        .env("SLIME_TASK_WORKERS", "2")
+        .output()
+        .expect("run pass --record failed");
+    assert!(pass_run.status.success(), "{}", String::from_utf8_lossy(&pass_run.stderr));
+    assert!(!pass_mcr.exists(), "passing --record failed must not retain a recording");
+
+    // Trapped run with --record failed must flush a valid SLMMCRR1 before _Exit.
+    let trap_run = Command::new(slime_bin())
+        .args([
+            "run",
+            trap_src.to_str().expect("trap"),
+            "--backend",
+            "native",
+            "--record",
+            "failed",
+            "--record-out",
+            trap_mcr.to_str().expect("trap mcr"),
+        ])
+        .env("SLIME_TASK_WORKERS", "2")
+        .output()
+        .expect("run trap --record failed");
+    assert!(!trap_run.status.success(), "trapped run unexpectedly succeeded");
+    let raw = fs::read(&trap_mcr).expect("trapped --record failed must flush SLMMCRR1");
+    assert!(raw.starts_with(SLMMCRR1_MAGIC), "expected SLMMCRR1 magic on trap dump");
+    let outcome = RunOutcome::new(vec![], trap_run.stdout.clone(), None);
+    let archive = decode_native_mcr_raw(&raw, make_header(), outcome)
+        .expect("decode trapped SLMMCRR1");
+    assert!(archive.is_complete(), "expected complete trapped archive");
+    let kinds: BTreeSet<SyncKind> = archive
+        .core_streams
+        .iter()
+        .flat_map(|s| s.events.iter().map(|e| e.kind))
+        .collect();
+    assert!(kinds.contains(&SyncKind::TaskSpawn), "missing TaskSpawn in {kinds:?}");
+    assert!(kinds.contains(&SyncKind::ChanSend), "missing ChanSend in {kinds:?}");
+    assert!(kinds.contains(&SyncKind::ChanRecv), "missing ChanRecv in {kinds:?}");
+}

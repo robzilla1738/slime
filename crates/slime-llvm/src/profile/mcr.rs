@@ -196,6 +196,7 @@ typedef struct slime_mcr_node_t {
 
 static slime_mcr_node_t *s_mcr_nodes = NULL;
 static _Atomic uint64_t s_mcr_tmp_seq = 0u;
+static _Atomic int s_mcr_trap_flushed = 0;
 
 #ifdef _WIN32
 static INIT_ONCE s_mcr_once = INIT_ONCE_STATIC_INIT;
@@ -306,17 +307,33 @@ static void slime_mcr_free_node(slime_mcr_node_t *node) {
 
 static void slime_mcr_write_file(const char *path, const uint8_t *buf, size_t len) {
 #ifdef _WIN32
-    FILE *fp = fopen(path, "wb");
+    uint64_t seq = atomic_fetch_add_explicit(&s_mcr_tmp_seq, 1u, memory_order_relaxed);
+    size_t tmp_cap = strlen(path) + 64u;
+    char *tmp = (char *)malloc(tmp_cap);
+    if (!tmp) {
+        fprintf(stderr, "slime: mcr out of memory writing %s\n", path);
+        return;
+    }
+    int n = snprintf(tmp, tmp_cap, "%s.tmp.%lu.%llu",
+                     path, (unsigned long)GetCurrentProcessId(), (unsigned long long)seq);
+    if (n < 0 || (size_t)n >= tmp_cap) {
+        free(tmp);
+        fprintf(stderr, "slime: mcr temp path overflow for %s\n", path);
+        return;
+    }
+    FILE *fp = fopen(tmp, "wbx");
     if (!fp) {
+        free(tmp);
         fprintf(stderr, "slime: mcr open failed for %s\n", path);
         return;
     }
     int ok = (fwrite(buf, 1u, len, fp) == len) && (fflush(fp) == 0) && !ferror(fp);
     if (fclose(fp) != 0) ok = 0;
-    if (!ok) {
-        remove(path);
+    if (!ok || !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+        remove(tmp);
         fprintf(stderr, "slime: mcr write failed for %s\n", path);
     }
+    free(tmp);
 #else
     uint64_t seq = atomic_fetch_add_explicit(&s_mcr_tmp_seq, 1u, memory_order_relaxed);
     size_t tmp_cap = strlen(path) + 64u;
@@ -413,6 +430,29 @@ void __slime_mcr_pool_destroy(slime_task_pool_t *pool) {
         fprintf(stderr, "slime: mcr encode failed for %s\n", node->out_path);
     }
     slime_mcr_free_node(node);
+}
+
+void __slime_mcr_flush_all(void) {
+    if (atomic_exchange_explicit(&s_mcr_trap_flushed, 1, memory_order_acq_rel) != 0) return;
+    slime_mcr_lock();
+    slime_mcr_node_t *head = s_mcr_nodes;
+    s_mcr_nodes = NULL;
+    slime_mcr_unlock();
+    while (head) {
+        slime_mcr_node_t *next = head->next;
+        slime_task_pool_destroy(head->pool);
+        uint8_t *raw = NULL;
+        size_t raw_len = 0u;
+        if (__slime_mcr_encode(head->mcr, &raw, &raw_len) == 1) {
+            slime_mcr_write_file(head->out_path, raw, raw_len);
+            free(raw);
+        } else {
+            fprintf(stderr, "slime: mcr encode failed for %s\n", head->out_path);
+        }
+        /* Intentionally retain node storage during fatal trap exit in case
+         * a worker thread is still winding down before _Exit terminates us. */
+        head = next;
+    }
 }
 "#
 }

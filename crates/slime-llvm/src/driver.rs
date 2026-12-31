@@ -353,10 +353,23 @@ fn compile_native_inner(
         || has_sym("__slime_task_run_isolated")
         || harness_c.is_some_and(|h| h.contains("__slime_task_"));
     if uses_trap_site || options.trap_mode == TrapMode::TrapCode {
-        shim.push_str(&crate::containment::native_containment_shim_c(
+        let mut containment = crate::containment::native_containment_shim_c(
             uses_trap_site,
             include_containment,
-        ));
+        );
+        if uses_mcr_bridge {
+            containment = containment
+                .replace(
+                    "    slime_wrap_trap_site(",
+                    "    __slime_mcr_flush_all();\n    slime_wrap_trap_site(",
+                )
+                .replace(
+                    "    _Exit(100 + code);",
+                    "    __slime_mcr_flush_all();\n    _Exit(100 + code);",
+                );
+            shim.push_str("extern void __slime_mcr_flush_all(void);\n");
+        }
+        shim.push_str(&containment);
     }
     if let Some(h) = harness_c {
         shim.push('\n');
