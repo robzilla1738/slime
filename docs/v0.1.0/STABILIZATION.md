@@ -12,7 +12,7 @@
 | Frozen candidate SHA (`origin/v0.1.0/integration`) | `ed61c669f344f792676081c2c57663fd9ce88ae2` (**Candidate #5**: 17 PRs `#286–#302` + glue `ed61c669` atop Cand #4 `d8143ce3`) |
 | Ledger tip (`origin/v0.1.0/ledger`) | `25ee7605f7ac` (unchanged pending Cand #5 CI & owner-authorized reconciliation) |
 | Dashboard branch | `v0.1.0/stabilization-dashboard` (draft [PR #190](https://github.com/robzilla1738/slime/pull/190); worktree `slime-v100-stab-dash`; **not merged during freeze**) |
-| Audit timestamp | `2026-12-31T11:14Z` (`2026-12-31T05:14-06:00`) |
+| Audit timestamp | `2026-12-31T11:24Z` (`2026-12-31T05:24-06:00`) |
 | Candidate #5 verified invariants | `CORE=4,151 / 8,000`, `FULL=46,397 / 46,397` (`-2L` tightened!), `703` bound exports (`gen_slime_binding.py --check` fresh), `unlisted_tests: []`, `REVIEWED_WORKFLOW=4d5aaefb53e0f5487010955ba8d97449ee578b3ac0e97286514c70dc0235e919`, `PROFRAW_LEAKS=0`, workspace `clippy --all-targets -- -D warnings` **0w/0e**, `docs_codeblocks` **99/99**, `conformance` **0 errors**, `test_verdicts` **8/8**, `w7/host-check` **14/14**, `node --test` **44/44**, `test_audit` **8/8**, `validate_editor` **PASS** |
 | Safety / compute policy | Zero `boat.dev` calls (ban active), zero ungranted Mac Cargo builds, zero edits to `tools/ci_perf_baseline.json`, zero `SLIME_PERF_OVERRIDE`, zero `strip = "symbols"` / sidecars |
 
@@ -38,11 +38,11 @@ Provisional acceptances with open checks or missed targets are **never** counted
 
 15 leftover PR-branch runs cancelled (`#2376`). **Do NOT cancel any of the 4 live Candidate #5 runs below:**
 
-| Workflow | Run | Status (`11:13Z`) | Key Watches |
+| Workflow | Run | Status (`11:24Z`) | Key Watches |
 | --- | --- | --- | --- |
-| **CI** (`ci.yml`) | [52954168349](https://github.com/robzilla1738/slime/actions/runs/52954168349) | `queued` (`11:12Z`) | `WinMSVC` (PRs `#288,#291,#299,#300,#302` + glue), `MacARM64` (`#295,#301`, watch `15+` `p05`/rustdoc + `lib.d.mts:160` `Symbol.dispose`), `MacIntel` **2-runner shard** (`52m` on Cand #4!), `Linux`, `Desktop pkg`, `Win clean-machine`, `P05 nightly rustdoc JSON`. |
-| **Linux performance comparison** (`r18-performance.yml`) | [52954168395](https://github.com/robzilla1738/slime/actions/runs/52954168395) | **`in_progress`** (`11:13Z`) | Re-confirm **`frozen []` (17/17) + `paired []` (0 misses)** (already green on Cand #4 `d8143ce3`!). |
-| **Linux candidate qualification** (`qualify-linux.yml`) | [52954166438](https://github.com/robzilla1738/slime/actions/runs/52954166438) | **`in_progress`** (`11:12Z`) | Dispatched `-f candidate=ed61c669f344f792676081c2c57663fd9ce88ae2` — PRs `#290/#298` clear stale `E0426` Step 14 failure! Watch `qualify 14/14` + `controls-0..7`. |
+| **CI** (`ci.yml`) | [52954168349](https://github.com/robzilla1738/slime/actions/runs/52954168349) | `in_progress` (GH rollup `queued`) | **`P05 nightly rustdoc JSON` + `Cross-compile` + `3/4 CI self-check`s (`linux`, `windows`, `macos-intel`): `SUCCESS`!** `in_progress`: `WinMSVC` (Step 15, `#2395`), `Linux` (Step 14), `MacIntel` (Step 12 + shard 2/2), `Desktop pkg`. `queued`: `MacARM64`, `MacIntel` shard 1/2, `CI self-check (macos-arm64)`. |
+| **Linux performance comparison** (`r18-performance.yml`) | [52954168395](https://github.com/robzilla1738/slime/actions/runs/52954168395) | **`in_progress`** (`11:13Z`) | `compare` running — re-confirm **`frozen []` (17/17) + `paired []` (0 misses)** (already green on Cand #4 `d8143ce3`!). |
+| **Linux candidate qualification** (`qualify-linux.yml`) | [52954166438](https://github.com/robzilla1738/slime/actions/runs/52954166438) | **`in_progress`** (`11:12Z`) | `qualify` at **Step 11** (`#2395`), dispatched `-f candidate=ed61c669f344f792676081c2c57663fd9ce88ae2` — PRs `#290/#298` clear stale `E0426` Step 14 failure! Watch `qualify 14/14` (controls remain blocked by owner #7!). |
 | **v0.1.0 plan** (`v010-plan.yml`) | [52954168381](https://github.com/robzilla1738/slime/actions/runs/52954168381) | **`completed/success`** (`11:13Z`) | `Plan, no nerfs and claims` — GREEN. |
 
 ### Candidate #4 Final Scorecard (`d8143ce3`, Superseded by Cand #5)
@@ -85,7 +85,7 @@ All `17/17` PRs merged `--no-ff` and already show **`MERGED`** on GitHub (`0` op
 
 ---
 
-## 4. Exact 6 Owner Escalations (Decisions Needed — Zero Waivers Assumed)
+## 4. Exact 7 Owner Escalations (Decisions Needed — Zero Waivers Assumed)
 
 | # | Topic | Exact Evidence / Numbers | Decision Required |
 | --- | --- | --- | --- |
@@ -95,6 +95,7 @@ All `17/17` PRs merged `--no-ff` and already show **`MERGED`** on GitHub (`0` op
 | 4 | **`R18` `8684357a` baseline provenance** | Cand #4 **`R18 52939973523`** (plus `#259`/`#261`) ALL passed **`frozen []` (17/17) + `paired []` (0 misses)** (`shop.check_ms 20.495 < 21.01`!); `8684357a` source-blob mismatch remains documented. | Confirm whether to keep `8684357a` as hard cap (now cleanly beaten!) or re-baseline against current equivalent source blobs. |
 | 5 | **`M01` `k19–k30` pure-`u32` GPU `< 1.3x` floor** | PR #199 R2 (`5d362dcb`) verified `0` diffs/`0` ULPs on M5 Max Metal 4 (`6B`+`4.29B`+`14.68M`), `-15.8%..-42.9%` on 7/12; `17/30` (`18/30` w/ `k13`) meet `< 1.3x`. | Authorize/supply 6-vendor GPU hardware runs for `ChipProofCertificate` native fast paths, or keep `k19–k30` honestly open as hardware-gated. |
 | 6 | **`C06` `0.0.10 -> 0.1.0` version bump, signing key & security contact** | `Cargo.toml:35` stays `0.0.10` while `docs/security/advisories/index.json` marks `affected: "<0.0.11"`; `SECURITY.md:12-15` is `OPEN`; `SLIME_RELEASE_SIGNING_KEY` absent. | Authorize `0.0.10 -> 0.1.0` release bump, designate private security contact + address, and provision `SLIME_RELEASE_SIGNING_KEY`. |
+| 7 | **`QL` `Control shard 0/8..7/8` homogeneous Linux runner pool** (`#2380`) | `40` rounds (`RUNS=20 × 2 controls`) = **`19,200` arms** @ `2.78 s/arm` (`Step 12` = `26.00m`, `qualify` excl. controls `57.55m`/`69.72m`) = **`~961m` (`~16.0h`) sequentially (`2.67×` GH's `360m` cap; `~111m`/shard)**. Mixed Xeon `6975P-C`/EPYC `9V74` on `ubuntu-24.04` yields **`0.39%`** (`1/256`) match chance at 50/50 (`13.4%` at 80/20); `0` historical completed runs. | **Recommended:** Provision a **dedicated homogeneous Linux runner pool** (`qualify-linux.yml:28,203`) keeping `RUNS=20`, `PAIRS=30`, and strict `cpu_identity()`. *(Alternative only if GH-hosted is mandatory: explicitly authorize shrinking `RUNS`/`PAIRS`, altering statistical power — zero weakening assumed.)* |
 
 ---
 
@@ -115,7 +116,7 @@ All entries cite **Owner Decision `2026-12-30T18:24:19-06:00`**. Ledger (`25ee76
 | **L12** | `#202` | Left: `slime fix --edition 0.5` auto-bump `slime.toml`, `{{`+`\` strings, inline `mod`/`@when` `pub fn`, standalone `tests/*.slime`, 77-manifest sweep, `lexer.rs:622-625` `\u{7b}`, `docs/spec/reference/08..11.md` promotion, cross-OS CI. | `ENG/VER/LED` |
 | **M01** | `#186,#199` | Left: `k19–k30` pure-`u32` GPU floor (`17/30` / `18/30` `< 1.3x`, owner #5), M5 Max R2 re-check of `5d362dcb`, runtime `GPUM` probe, `MinMax`/`Rounding`, `2^32` 14-transcendental sweeps, 5 non-Apple GPU families. | `ENG/VER/LED/EXT` |
 | **M02** | `#219,#274,#293` | **`grad(f)(args...)` syntax + overlapping immutable aliases/reassigned borrows merged!** Left: multi-loop `MemoryBudget::Bytes`, `projectile_50` ratio, `M02/README.md:89`, Cand #5 CI. | `VER/LED` |
-| **P05** | `#195,#200,#206,#225,#278` | **`READY_AFTER_CAND5_CI`** — `p05-rustdoc` **`73/73` GREEN** on Cand #3 & Cand #4, `45/50` substantive crates, unmarked wrappers (`#278`). **Active Cand #6:** `@p05-closure-lead` diagnosing `15+` `MacARM64` + `MacIntel` nightly rustdoc env failures. | `VER/LED` |
+| **P05** | `#195,#200,#206,#225,#278` | **`READY_AFTER_CAND5_CI`** — `p05-rustdoc` **`73/73` GREEN** on Cand #3, Cand #4, **AND Cand #5 (`52954168349`)!** **Cand #6 PR #306 R2 (`ead228c6`) `APPROVED` (`#2394`):** guards all 13 `p05_*` nightly probes with `RUSTUP_AUTO_INSTALL=0` (`ci.yml:1774` still fails closed!). | `VER/LED` |
 | **P07** | `#228,#282,#291,#299` | `bind --cpp`, Kotlin rich structs + JNI hardening (`#291`), Go `cgocheck2` (`#282`), Win clang/DLL/JNI ASan (`#299`) + glue! Left: vendored C compiler approval, `tinyxml2` zero-copy, Mac Seatbelt + R5b, `go`/`swiftc` on E2B, scorecards. | `ENG/VER/LED/EXT` |
 | **P08** | `#222,#259,#263,#273,#295` | `--link`, `canonical_datalayout`, trimmed reuse key, compiler digest, BSD `ar`, unused macOS `LC_RPATH` stripped (`#295`). Left: **`<= 10 MB` kit impossible** (`bin/slime` `12.09 MB` gz9, owner #3), bundled sysroots, `slime.graph.json` exec, real targets + signing IDs. | `ENG/VER/LED/EXT` |
 | **R18** | `#209,#230,#240,#259,#261` | **Cand #4 `R18 52939973523` `SUCCESS`: `frozen []` (17/17) + `paired []` (0 misses)!** Left: confirm Cand #5 `52954168395`, `10 MB` kit cap (owner #3), `8684357a` provenance (owner #4). | `VER/LED/EXT` |
@@ -144,12 +145,12 @@ All entries cite **Owner Decision `2026-12-30T18:24:19-06:00`**. Ledger (`25ee76
 | **E01** | — | `run_experiment.sh` Metal+WebGPU only, M01 `k19–k30`, quiet thermal rerun, `A32`, reviewer note. | Physical NVIDIA/AMD/Intel/Qualcomm/ARM GPUs. |
 | **E08** | — | `harness.m` Metal-only, no resident GPU, 9/30 stencils, `A11` negative result, quiet rerun, `plan.json` wording. | 2nd physical host & discrete/non-Apple GPU. |
 | **G01** | `#252,#253` | `@gpu`/`@cpu_gpu` caps/IO/FFI/recursion + 4 storage guards merged. Left: `compile_to_mir` `@gpu`, full 55 `std` sweep, quiet perf, `A10–A14, A19`. | Non-Apple physical GPUs (Metal 4 already ran). |
-| **G04** | `#233` | Safari WebDriver, `slime_host.d.mts` parity, `web_compute` 4/4 merged. Left: `lib.d.mts:160` `Symbol.dispose` (`#2374`), FF Nightly headless `null`, optional npm `webgpu`, Safari/FF WebGPU, `maps.wasm`. | Real macOS Safari + iPhone Safari. |
+| **G04** | `#233` | Safari WebDriver, `slime_host.d.mts` parity, `web_compute` 4/4 merged. **Cand #6 PR #304 (`8c8bdb5c`) `APPROVED` (`#2387`):** `ts_emit.rs` `/// <reference lib="esnext.disposable" />` fixes `TS2550`. Left: FF Nightly headless `null`, optional npm `webgpu`, Safari/FF WebGPU, `maps.wasm`. | Real macOS Safari + iPhone Safari. |
 | **G06** | `#194` | Honest D3D12 `PROBE` + PTX `12/14`. Left: Win D3D12 `DISPATCH`/buffer/HLSL, Vulkan `storage_textures` & 16-slot cap, `v007_ops.toml` `Gpu.*`, FF Playwright, `radix_*`, `dxc` SM 6.0, quiet perf, Safari UI. | Discrete Metal, hardware Vulkan, Win D3D12, CUDA `sm_80`. |
 | **G11** | — | OS RT scheduling unwired, `clap-validator`, Win/ARM64, `l06_*` R2, stale README `44,062`. | Hardware-clocked DAC/ADC 1M-block run. |
 | **R02** | — | Dup analysis blocked on originals, Linux corpus run, `README:264` vs `"garnet"`. | Original 1,167 + 16 cases; move `holdout/` out of Git. |
 | **R12** | `#234` | Headless clipboard/save parity + dead-PID orphan temp cleanup merged. Left: `PickedFile` name accessor, Linux/Win exec, `tools/ci.sh`. | Physical Mac kbd + 2nd IME + OS pickers + power-loss test. |
-| **R19** | — | **Watch Cand #5 `QL 52954166438` (`#290/#298` fixed stale `E0426`!) + `CI 52954168349`.** Active Cand #6: `@c01-closure-lead` `Control shard` Xeon-vs-EPYC check (`#2377`). Left: 9-run same-SHA bar, Win ASan/UBSan, stale `3d0dca12` ledger. | Owner R18 ruling + hosted Mac same-SHA runs. |
+| **R19** | — | **Watch Cand #5 `QL 52954166438` (Step 11; `#290/#298` fixed stale `E0426`!) + `CI 52954168349`.** `c01-closure-lead` (`#2380`) proved `Control shard` needs homogeneous runner pool (**owner #7** — `~16.0h` seq, `0.39%` Xeon/EPYC match!). Left: 9-run same-SHA bar, Win ASan/UBSan, stale `3d0dca12` ledger. | Owner R18 + #7 runner pool rulings + hosted Mac same-SHA runs. |
 | **S06** | — | W5 paired perf FAIL vs `rust_order`, `std/http.slime:2508` empty body, Shop serial accept, `live_postgres_*`, `A07/A08/A09/A19/A22`. | Physical switched-PDU DUT, 1,000 power cuts. |
 | **V03** | `#239` | `tables.rs` & `v03_simd_matrix.rs` split under 1,500L + README refreshed. Left: `--strict-nan >=80%` miss (`znver5` `19/20`, M5 Max `13/20`), R2 M5 Max NEON, Win/ARM64. | Physical **SVE** & **RVV** silicon (`znver5` AVX-512F ran). |
 | **X07** | `#247,#273` | `fx` golden parity, Wasm/f32 zero-array `memset`, `x07_audio_hosts_e2e 2/2`. Left: `SCHED_OTHER` glitches, `slime_audio_synth` size, `clap-validator`, Mac/Win/ARM64, real WebGPU, wrong ledger commit `9ca44dc8`. | Physical DAC/ADC + real DAW @ 64 samples. |
@@ -158,13 +159,13 @@ All entries cite **Owner Decision `2026-12-30T18:24:19-06:00`**. Ledger (`25ee76
 
 ---
 
-## 6. Active Candidate #6 Dispatches (Off `ed61c669`, `#2374`/`#2377`)
+## 6. Candidate #6 Queue (`4/4` APPROVED Off `ed61c669`, `0` Open Reviews)
 
-| Agent | Scope | Target Gap |
-| --- | --- | --- |
-| `win64-abi-fixer` | `v0.1.0/fix/h09-split-reverse` | Split `crates/slime-mir/src/autodiff/reverse.rs` (~4,200L — **LAST** `>1,500L` file in workspace!) -> `h09_split_guard` `3/3`! |
-| `p05-closure-lead` | Read-only log triage -> PR off `ed61c669` | Root-cause **`15+` `p05`/rustdoc `NEW` failures** on `MacARM64` (`163903492462`) + `MacIntel` (`163903492410`). |
-| `c01-closure-lead` | Read-only `QL` analysis | Measure `Control shard` duration vs `360m` `qualify` job cap (`ubuntu-24.04` Xeon vs EPYC mismatch, `#2237`/`#2377`). |
-| `ci-platform-team` | 1-line PR off `ed61c669` | Fix `bench/v03/w8/consumer.mjs:15` `lib.d.mts:160` `TS2550: Property 'dispose' does not exist on type 'SymbolConstructor'` (`#2374`). |
-| `r18-r19-qual-agent` | Monitor | Track Cand #5 `CI 52954168349`, `R18 52954168395`, `QL 52954166438`, `plan 52954168381` (Cand #4 `Linux` partial log harvested in `#2378`). |
-| `t07-s04-s05-lead` | `v0.1.0/fix/cand6-spec-facts` | Regen `python3 tools/spec_facts.py --write` + verify `--check` `0` errors (`#2378`/`#2379`). |
+| PR / Task | Head SHA / Owner | Status | Summary / Verified Checks |
+| --- | --- | --- | --- |
+| **#303** (`v0.1.0/fix/cand6-spec-facts`) | `6660bdcd` (`t07-s04-s05-lead`) | **`APPROVED`** (`#2384`, `s07-close-reviewer`) | `python3 tools/spec_facts.py --write` (`00-overview.md` `1087->1090`, `cli-and-mcp.md`, `facts.json`); `--check` OK, `test_spec_facts` **9/9**, `merge-tree` `3643f7ad`. |
+| **#304** (`v0.1.0/fix/cand6-ts-disposable`) | `8c8bdb5c` (`ci-platform-team`) | **`APPROVED`** (`#2387`, `p08-close-reviewer`) | `ts_emit.rs:46` `/// <reference lib="esnext.disposable" />` in `.d.ts`/`.d.mts` only (fixes `TS2550`); `clippy` 0w/0e, `tsc 5.9.3` pos+neg, `merge-tree` `dae35fa7`. |
+| **#305** (`v0.1.0/fix/h09-split-reverse`) | `0a6b29b9` (`win64-abi-fixer`) | **`APPROVED`** (`#2391`, `m02-close-reviewer`) | Pure 6-way split of `crates/slime-mir/src/autodiff/reverse.rs` (`4,387L -> <= 1,123L`, **0 files > 1,500L** left in `slime-lower`/`slime-mir`); `72/72` chunks exact, `h09_split_guard` **3/3**, `m02_*` PASS, `merge-tree` `01401b44`. |
+| **#306 R2** (`v0.1.0/fix/p05-nightly-probe`) | `ead228c6` (`p05-closure-lead`) | **`APPROVED`** (`#2394`, `p08-close-reviewer`) | All **13** `p05_*` nightly probes check `rustup toolchain list` + `RUSTUP_AUTO_INSTALL=0` (`p05_reexports.rs:460` cargo check); `ci.yml:1774` still fails closed; `clippy` 0w/0e, `73/73` + R2 `9/9`, `merge-tree` `c6c81597`. |
+| **`QL` control-shard analysis** | `c01-closure-lead` | **`DONE`** (`#2380`) | Escalated as **Owner Escalation #7** (`~16.0h` seq / `2.67×` `360m` cap, `0.39%` Xeon/EPYC match — homogeneous Linux runner pool required). |
+| **Cand #5 CI monitor** | `r18-r19-qual-agent` | **Monitoring** | Tracking `CI 52954168349`, `R18 52954168395`, `QL 52954166438`, `plan 52954168381` (Cand #4 `Linux` partial log harvested in `#2378`). |
