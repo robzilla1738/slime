@@ -632,25 +632,6 @@
   }
  },
  "active": {
-  "P03": {
-   "agent": "hirfix",
-   "branch": "v0.1.0/work/P03-offer-compatibility-checks-before-an-upg",
-   "since": "2026-12-31T18:53:49Z",
-   "until": "2027-01-01T07:00:23Z",
-   "writes": [
-    "bench/v008/upgrade",
-    "bench/v010/upgrade",
-    "crates/slime-cli/src/commands/upgrade_diff",
-    "crates/slime-cli/src/upgrade",
-    "crates/slime-cli/src/upgrade.rs",
-    "crates/slime-cli/tests/golden/commands/completions/output.txt",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-pkg/src/compile.rs",
-    "crates/slime-pkg/src/iface.rs",
-    "crates/slime-pkg/src/upgrade",
-    "crates/slime-pkg/src/upgrade.rs"
-   ]
-  },
   "X05": {
    "agent": "vmfix",
    "branch": "v0.1.0/work/X05-build-a-real-asset-and-game-pipeline",
@@ -1106,6 +1087,27 @@
     "crates/slime-vm/src/compute_graph_plan.rs",
     "crates/slime-vm/src/compute_recovery.rs",
     "crates/slime-vm/src/lib.rs"
+   ]
+  },
+  "P03": {
+   "agent": "hirfix",
+   "branch": "v0.1.0/work/P03-offer-compatibility-checks-before-an-upg",
+   "commit": "5bf8414681c746926595199e8be53ef43a26e9a4",
+   "evidence": "docs/v0.1.0/evidence/orders/P03/README.md",
+   "since": "2026-12-31T18:53:49Z",
+   "submitted": "2026-12-31T19:10:56Z",
+   "writes": [
+    "bench/v008/upgrade",
+    "bench/v010/upgrade",
+    "crates/slime-cli/src/commands/upgrade_diff",
+    "crates/slime-cli/src/upgrade",
+    "crates/slime-cli/src/upgrade.rs",
+    "crates/slime-cli/tests/golden/commands/completions/output.txt",
+    "crates/slime-cli/tests/golden/help.txt",
+    "crates/slime-pkg/src/compile.rs",
+    "crates/slime-pkg/src/iface.rs",
+    "crates/slime-pkg/src/upgrade",
+    "crates/slime-pkg/src/upgrade.rs"
    ]
   },
   "P06": {
