@@ -12,34 +12,25 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub(crate) struct Units {
+pub(crate) struct Units<'a> {
     requested: Option<usize>,
-    parallelism: usize,
     effective: AtomicUsize,
-    cache: Option<(PathBuf, Key)>,
+    cache_request: Option<&'a BuildRequest<'a>>,
     hits: AtomicUsize,
     is_windows: bool,
 }
 
-impl Units {
-    pub(crate) fn new(req: &BuildRequest, mir: &Module, is_windows: bool) -> Self {
-        let parallelism = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(16);
-        let cache = if !mir.contains_secrets
+impl<'a> Units<'a> {
+    pub(crate) fn new(req: &'a BuildRequest<'a>, mir: &Module, is_windows: bool) -> Self {
+        let cache_request = (!mir.contains_secrets
             && !req.debug
-            && req.target_cpu != TargetCpu::Native
-        {
-            Self::cache(req, is_windows).ok()
-        } else {
-            None
-        };
+            && req.target_cpu != TargetCpu::Native)
+            .then_some(req);
         let initial = req.codegen_units.unwrap_or(1);
         Self {
             requested: req.codegen_units,
-            parallelism,
             effective: AtomicUsize::new(initial),
-            cache,
+            cache_request,
             hits: AtomicUsize::new(0),
             is_windows,
         }
@@ -89,10 +80,17 @@ impl Units {
         self.effective.load(Ordering::Relaxed)
     }
 
-    fn object(&self, index: usize, input: &Path, clang: &Command, dir: &Path) -> Result<PathBuf, CodegenError> {
+    fn object(
+        &self,
+        index: usize,
+        input: &Path,
+        clang: &Command,
+        dir: &Path,
+        cache: Option<&(PathBuf, Key)>,
+    ) -> Result<PathBuf, CodegenError> {
         let base = format!("unit{index}");
         let object = dir.join(format!("{base}.o"));
-        let entry = self.cache.as_ref().and_then(|(root, key)| {
+        let entry = cache.and_then(|(root, key)| {
             let mut hash = Key(key.0.clone());
             // `driver.rs` attaches `-ffile-prefix-map=<tmp>=/slime-build` using a
             // fresh staging directory per build; hash only the mapped destination
@@ -129,8 +127,15 @@ impl Units {
 
     fn compile_inputs(&self, inputs: &[PathBuf], clang: &Command, dir: &Path) -> Result<Vec<PathBuf>, CodegenError> {
         self.effective.store(inputs.len(), Ordering::Relaxed);
+        // Only a real partition uses object slots. Hash the compiler and
+        // toolchain once here, before any worker looks up an object.
+        let cache = self.cache_request.and_then(|req| Self::cache(req, self.is_windows).ok());
+        let cache = cache.as_ref();
         std::thread::scope(|scope| {
-            let workers = self.parallelism.min(inputs.len());
+            let workers = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(16)
+                .min(inputs.len());
             let mut jobs = Vec::with_capacity(workers);
             for worker in 0..workers {
                 jobs.push(
@@ -138,7 +143,7 @@ impl Units {
                         .spawn_scoped(scope, move || {
                             (worker..inputs.len())
                                 .step_by(workers)
-                                .map(|index| (index, self.object(index, &inputs[index], clang, dir)))
+                                .map(|index| (index, self.object(index, &inputs[index], clang, dir, cache)))
                                 .collect::<Vec<_>>()
                         })
                         .map_err(|e| {
@@ -156,7 +161,7 @@ impl Units {
     }
 }
 
-impl NativeUnits for Units {
+impl NativeUnits for Units<'_> {
     fn compile(
         &self,
         clang: &Command,
