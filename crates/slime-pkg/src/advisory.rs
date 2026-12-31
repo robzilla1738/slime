@@ -383,6 +383,31 @@ fn sanitize_terminal(s: &str) -> String {
     out
 }
 
+pub(crate) fn match_package_advisories(
+    feed: &AdvisoryFeed,
+    name: &str,
+    version: &str,
+) -> Result<Vec<AdvisoryMatch>, String> {
+    let ver = Version::parse(version)
+        .map_err(|e| format!("package `{name}` has invalid semver version `{version}`: {e}"))?;
+    let mut matches = Vec::new();
+    for adv in &feed.advisories {
+        if adv.package == name {
+            let req = VersionReq::parse(&adv.affected)
+                .map_err(|e| format!("invalid affected range for {}: {e}", adv.id))?;
+            if matches_version_conservative(&req, &ver) {
+                matches.push(AdvisoryMatch {
+                    target_kind: "package".to_owned(),
+                    package: name.to_owned(),
+                    installed_version: version.to_owned(),
+                    advisory: adv.clone(),
+                });
+            }
+        }
+    }
+    Ok(matches)
+}
+
 /// Evaluates `compiler_version` and every package in `lockfile` against `feed`.
 pub fn check_advisories(
     feed: &AdvisoryFeed,

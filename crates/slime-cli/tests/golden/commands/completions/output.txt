@@ -115,7 +115,7 @@ _slime_completions() {
       COMPREPLY=( $(compgen -W "--request --at --step-back --json" -- "$cur") )
       ;;
     run)
-      COMPREPLY=( $(compgen -W "--fn --arg --backend --jit-verify --save-run --record --record-policy --record-out --record-clock --no-record --io-mode --grant-fs --grant-fs-ro --grant-net --grant-db --record-io --replay-io --json" -- "$cur") )
+      COMPREPLY=( $(compgen -W "--fn --arg --backend --jit-verify --save-run --record --record-policy --record-out --record-clock --no-record --io-mode --grant-fs --grant-fs-ro --grant-net --grant-db --record-io --replay-io --device --app --udid --serial --replay-pull --dry-run --json" -- "$cur") )
       ;;
     script)
       COMPREPLY=( $(compgen -W "--backend --locked --offline --release --dev --opt -o --out --io-mode --grant-fs --grant-fs-ro --grant-net --grant-db --record-io --replay-io --json run check compile lock effects" -- "$cur") )

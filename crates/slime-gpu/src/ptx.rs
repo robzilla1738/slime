@@ -9,9 +9,9 @@ use std::fmt::Write as _;
 use crate::error::{GpuError, GpuErrorKind};
 use crate::ir::{
     GpuAddressSpace, GpuAtomicOp, GpuBarrier, GpuBinaryOp, GpuBuiltin, GpuCollectiveOp, GpuExpr,
-    GpuGlobalId, GpuIoBinding, GpuLiteral, GpuMathFn, GpuModule, GpuPlaceProj, GpuPlaceRoot,
-    GpuScalar, GpuShuffleMode, GpuStage, GpuStmt, GpuStructId, GpuSubgroupOp, GpuType, GpuUnaryOp,
-    GpuVecSize,
+    GpuGlobalId, GpuIoBinding, GpuLiteral, GpuMathFn, GpuModule, GpuPlace, GpuPlaceProj,
+    GpuPlaceRoot, GpuScalar, GpuShuffleMode, GpuStage, GpuStmt, GpuStorageFormat, GpuStructId,
+    GpuSubgroupOp, GpuTextureKind, GpuType, GpuUnaryOp, GpuVecSize,
 };
 use crate::layout::{compute_struct_layout, compute_type_layout, LayoutRule};
 
@@ -922,19 +922,11 @@ impl<'a> PtxFnEmitter<'a> {
                     let _ = writeln!(self.body, "    shfl.sync.{m}.b32 {dst}, {val}, {lane}, {clamp}, {mask};");
                     self.store_local_scalar(*result_local, dst, &val_v.ty);
                 }
-                GpuStmt::TextureStore { .. } => {
-                    return Err(GpuError::with_context(
-                        GpuErrorKind::Unsupported,
-                        "ptx",
-                        "direct PTX surface writes (TextureStore) are not yet implemented",
-                    ));
+                GpuStmt::TextureStore { texture, coord, value } => {
+                    self.emit_texture_store(texture, coord, value)?;
                 }
-                GpuStmt::MatrixUnitMulAdd { .. } => {
-                    return Err(GpuError::with_context(
-                        GpuErrorKind::Unsupported,
-                        "ptx",
-                        "direct PTX WMMA lowering (MatrixUnitMulAdd) is not yet implemented",
-                    ));
+                GpuStmt::MatrixUnitMulAdd { dst, a, b, c, m, n, k } => {
+                    self.emit_matrix_unit_mul_add(dst, a, b, c, *m, *n, *k)?;
                 }
                 GpuStmt::Return(_) => self.body.push_str("    ret;\n"),
                 GpuStmt::Break => {
@@ -961,6 +953,235 @@ impl<'a> PtxFnEmitter<'a> {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn emit_texture_store(
+        &mut self,
+        texture: &GpuExpr,
+        coord: &GpuExpr,
+        value: &GpuExpr,
+    ) -> Result<(), GpuError> {
+        let GpuExpr::Global(gid) = unwrap_located(texture) else {
+            return Err(ptx_err(
+                GpuErrorKind::Unsupported,
+                "PTX TextureStore requires a global storage texture handle",
+            ));
+        };
+        let global = self.module.globals.get(gid.0 as usize).ok_or_else(|| {
+            ptx_err(GpuErrorKind::BackendEmit, format!("unknown global id {}", gid.0))
+        })?;
+        let GpuType::Texture(GpuTextureKind::Storage2d { format, write: true, .. }) = global.ty
+        else {
+            return Err(ptx_err(
+                GpuErrorKind::Unsupported,
+                format!("PTX TextureStore requires a writable 2D storage texture, got {:?}", global.ty),
+            ));
+        };
+        let surf = self.global_ptrs.get(&gid.0).cloned().ok_or_else(|| {
+            ptx_err(
+                GpuErrorKind::BackendEmit,
+                format!("missing surface handle param for texture `{}`", global.name),
+            )
+        })?;
+        let coord_v = self.emit_expr(coord)?;
+        if coord_v.regs.len() != 2 {
+            return Err(ptx_err(
+                GpuErrorKind::BackendEmit,
+                format!("PTX TextureStore coord must be vec2, got {}-lane value", coord_v.regs.len()),
+            ));
+        }
+        if !matches!(coord_v.ty.as_str(), "u32" | "s32") {
+            return Err(ptx_err(
+                GpuErrorKind::Unsupported,
+                format!("PTX TextureStore coord must be u32 or s32, got `{}`", coord_v.ty),
+            ));
+        }
+        let val_v = self.emit_expr(value)?;
+        if val_v.ty == "f16" {
+            return Err(ptx_err(
+                GpuErrorKind::Unsupported,
+                "PTX TextureStore does not support f16 texels",
+            ));
+        }
+        if val_v.regs.len() != 4 {
+            return Err(ptx_err(
+                GpuErrorKind::BackendEmit,
+                format!("PTX TextureStore value must be vec4, got {}-lane value", val_v.regs.len()),
+            ));
+        }
+        let cx = self.materialize_typed_32(&coord_v.regs[0], &coord_v.ty, "s32");
+        let cy = self.materialize_typed_32(&coord_v.regs[1], &coord_v.ty, "s32");
+        match format {
+            GpuStorageFormat::R32Uint
+            | GpuStorageFormat::R32Sint
+            | GpuStorageFormat::R32Float => {
+                let r0 = self.materialize_typed_32(&val_v.regs[0], &val_v.ty, "b32");
+                let _ = writeln!(self.body, "    sust.p.2d.b32.zero [{surf}, {{{cx}, {cy}}}], {r0};");
+            }
+            GpuStorageFormat::Rgba8Unorm | GpuStorageFormat::Rgba32Float => {
+                let r0 = self.materialize_typed_32(&val_v.regs[0], &val_v.ty, "b32");
+                let r1 = self.materialize_typed_32(&val_v.regs[1], &val_v.ty, "b32");
+                let r2 = self.materialize_typed_32(&val_v.regs[2], &val_v.ty, "b32");
+                let r3 = self.materialize_typed_32(&val_v.regs[3], &val_v.ty, "b32");
+                let _ = writeln!(
+                    self.body,
+                    "    sust.p.2d.v4.b32.zero [{surf}, {{{cx}, {cy}}}], {{{r0}, {r1}, {r2}, {r3}}};"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn materialize_typed_32(&mut self, op: &str, src_ty: &str, dst_ty: &str) -> String {
+        if src_ty == dst_ty && op.starts_with('%') {
+            return op.to_string();
+        }
+        let src = self.materialize_reg(op, src_ty);
+        if src_ty == dst_ty {
+            return src;
+        }
+        let dst = self.alloc_reg("rtx", dst_ty);
+        let _ = writeln!(self.body, "    mov.b32 {dst}, {src};");
+        dst
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_matrix_unit_mul_add(
+        &mut self,
+        dst: &GpuPlace,
+        a: &GpuPlace,
+        b: &GpuPlace,
+        c: &GpuPlace,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<(), GpuError> {
+        if m == 0 || n == 0 || k == 0 || m > 32 || n > 32 || k > 32 {
+            return Err(ptx_err(
+                GpuErrorKind::Validation,
+                "PTX matrix unit tile dimensions must be in 1..=32",
+            ));
+        }
+        let mut resolve_f32_slice = |place: &GpuPlace, label: &str, is_dst: bool, min_elems: u32| -> Result<(String, &'static str), GpuError> {
+            let GpuPlaceRoot::Global(gid) = place.root else {
+                return Err(ptx_err(
+                    GpuErrorKind::Unsupported,
+                    format!("PTX MatrixUnitMulAdd operand `{label}` requires a global or workgroup buffer"),
+                ));
+            };
+            let global = self.module.globals.get(gid.0 as usize).ok_or_else(|| {
+                ptx_err(GpuErrorKind::BackendEmit, format!("unknown global id {}", gid.0))
+            })?;
+            let space_ok = if is_dst {
+                matches!(global.space, GpuAddressSpace::StorageReadWrite | GpuAddressSpace::WorkGroup)
+            } else {
+                matches!(
+                    global.space,
+                    GpuAddressSpace::StorageRead
+                        | GpuAddressSpace::StorageReadWrite
+                        | GpuAddressSpace::WorkGroup
+                )
+            };
+            if !space_ok {
+                return Err(ptx_err(
+                    GpuErrorKind::Unsupported,
+                    format!("PTX MatrixUnitMulAdd operand `{label}` has unsupported address space {:?}", global.space),
+                ));
+            }
+            let (ptr, is_smem, ty) = self.compute_place_addr(gid, &place.projections)?;
+            match ty {
+                GpuType::RuntimeArray { ref elem }
+                    if matches!(elem.as_ref(), GpuType::Scalar(GpuScalar::F32)) => {}
+                GpuType::Array { ref elem, len }
+                    if matches!(elem.as_ref(), GpuType::Scalar(GpuScalar::F32)) =>
+                {
+                    if len < min_elems {
+                        return Err(ptx_err(
+                            GpuErrorKind::Validation,
+                            format!("PTX MatrixUnitMulAdd operand `{label}` array length {len} is smaller than required {min_elems}"),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(ptx_err(
+                        GpuErrorKind::Unsupported,
+                        format!("PTX MatrixUnitMulAdd operand `{label}` requires an f32 array, got {ty:?}"),
+                    ));
+                }
+            }
+            Ok((ptr, if is_smem { "shared" } else { "global" }))
+        };
+        let (a_ptr, a_space) = resolve_f32_slice(a, "a", false, m * k)?;
+        let (b_ptr, b_space) = resolve_f32_slice(b, "b", false, k * n)?;
+        let (c_ptr, c_space) = resolve_f32_slice(c, "c", false, m * n)?;
+        let (d_ptr, d_space) = resolve_f32_slice(dst, "dst", true, m * n)?;
+
+        let row = self.alloc_reg("mmr", "u32");
+        let col = self.alloc_reg("mmc", "u32");
+        let kk = self.alloc_reg("mmk", "u32");
+        let pr = self.alloc_reg("pmr", "pred");
+        let pc = self.alloc_reg("pmc", "pred");
+        let pk = self.alloc_reg("pmk", "pred");
+        let idx_c = self.alloc_reg("mic", "u32");
+        let idx_a = self.alloc_reg("mia", "u32");
+        let idx_b = self.alloc_reg("mib", "u32");
+        let off_c = self.alloc_reg("moc", "u64");
+        let off_a = self.alloc_reg("moa", "u64");
+        let off_b = self.alloc_reg("mob", "u64");
+        let addr_c = self.alloc_reg("mac", "u64");
+        let addr_a = self.alloc_reg("maa", "u64");
+        let addr_b = self.alloc_reg("mab", "u64");
+        let addr_d = self.alloc_reg("mad", "u64");
+        let acc = self.alloc_reg("mva", "f32");
+        let av = self.alloc_reg("mvx", "f32");
+        let bv = self.alloc_reg("mvy", "f32");
+        let prod = self.alloc_reg("mvp", "f32");
+
+        let row_cond = self.alloc_label("mm_row_cond");
+        let row_end = self.alloc_label("mm_row_end");
+        let col_cond = self.alloc_label("mm_col_cond");
+        let col_end = self.alloc_label("mm_col_end");
+        let k_cond = self.alloc_label("mm_k_cond");
+        let k_end = self.alloc_label("mm_k_end");
+
+        let _ = writeln!(self.body, "    mov.u32 {row}, 0;");
+        let _ = writeln!(self.body, "{row_cond}:");
+        let _ = writeln!(self.body, "    setp.lt.u32 {pr}, {row}, {m};");
+        let _ = writeln!(self.body, "    @!{pr} bra {row_end};");
+        let _ = writeln!(self.body, "    mov.u32 {col}, 0;");
+        let _ = writeln!(self.body, "{col_cond}:");
+        let _ = writeln!(self.body, "    setp.lt.u32 {pc}, {col}, {n};");
+        let _ = writeln!(self.body, "    @!{pc} bra {col_end};");
+        let _ = writeln!(self.body, "    mad.lo.u32 {idx_c}, {row}, {n}, {col};");
+        let _ = writeln!(self.body, "    mul.wide.u32 {off_c}, {idx_c}, 4;");
+        let _ = writeln!(self.body, "    add.u64 {addr_c}, {c_ptr}, {off_c};");
+        let _ = writeln!(self.body, "    ld.{c_space}.f32 {acc}, [{addr_c}];");
+        let _ = writeln!(self.body, "    mov.u32 {kk}, 0;");
+        let _ = writeln!(self.body, "{k_cond}:");
+        let _ = writeln!(self.body, "    setp.lt.u32 {pk}, {kk}, {k};");
+        let _ = writeln!(self.body, "    @!{pk} bra {k_end};");
+        let _ = writeln!(self.body, "    mad.lo.u32 {idx_a}, {row}, {k}, {kk};");
+        let _ = writeln!(self.body, "    mul.wide.u32 {off_a}, {idx_a}, 4;");
+        let _ = writeln!(self.body, "    add.u64 {addr_a}, {a_ptr}, {off_a};");
+        let _ = writeln!(self.body, "    ld.{a_space}.f32 {av}, [{addr_a}];");
+        let _ = writeln!(self.body, "    mad.lo.u32 {idx_b}, {kk}, {n}, {col};");
+        let _ = writeln!(self.body, "    mul.wide.u32 {off_b}, {idx_b}, 4;");
+        let _ = writeln!(self.body, "    add.u64 {addr_b}, {b_ptr}, {off_b};");
+        let _ = writeln!(self.body, "    ld.{b_space}.f32 {bv}, [{addr_b}];");
+        let _ = writeln!(self.body, "    mul.f32 {prod}, {av}, {bv};");
+        let _ = writeln!(self.body, "    add.f32 {acc}, {acc}, {prod};");
+        let _ = writeln!(self.body, "    add.u32 {kk}, {kk}, 1;");
+        let _ = writeln!(self.body, "    bra {k_cond};");
+        let _ = writeln!(self.body, "{k_end}:");
+        let _ = writeln!(self.body, "    add.u64 {addr_d}, {d_ptr}, {off_c};");
+        let _ = writeln!(self.body, "    st.{d_space}.f32 [{addr_d}], {acc};");
+        let _ = writeln!(self.body, "    add.u32 {col}, {col}, 1;");
+        let _ = writeln!(self.body, "    bra {col_cond};");
+        let _ = writeln!(self.body, "{col_end}:");
+        let _ = writeln!(self.body, "    add.u32 {row}, {row}, 1;");
+        let _ = writeln!(self.body, "    bra {row_cond};");
+        let _ = writeln!(self.body, "{row_end}:");
         Ok(())
     }
 
