@@ -498,6 +498,20 @@ impl Formatter {
                     self.fmt_block(body);
                 }
             }
+            ExprKind::When {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.out.push_str("when ");
+                self.fmt_expr(cond, ExprCtx::NoStruct);
+                self.out.push(' ');
+                self.fmt_block(then_branch);
+                if let Some(other) = else_branch {
+                    self.out.push_str(" else ");
+                    self.fmt_expr(other, ExprCtx::Normal);
+                }
+            }
             ExprKind::Error => self.out.push_str("/* error */"),
         }
         if wrap {

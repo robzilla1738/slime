@@ -773,6 +773,7 @@ impl Checker<'_> {
                     if let Some(edef) = self.hir.enums.get(&def_id).cloned() {
                         if let Some(v) = edef.variants.iter().find(|v| v.name == m) {
                             if let HirVariantKind::Tuple(ts) = &v.kind {
+                                crate::checker::targets::check_def_guard(self, def_id, call_span);
                                 let vars: Vec<_> = edef.generics.iter()
                                     .map(|_| self.tctx.fresh(InferKind::General)).collect();
                                 self.check_variant_args(ts, &vars, args, call_span);
@@ -799,6 +800,7 @@ impl Checker<'_> {
                         None
                     };
                     if let Some(mid) = resolved_mid {
+                        crate::checker::targets::check_def_guard(self, mid, call_span);
                         if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
                             self.record_call_edge(mid);
                             self.require_callee_caps(mid, &sig.needs, call_span);
@@ -983,6 +985,7 @@ impl Checker<'_> {
                 self.call_trait_ids.insert(call_id, tid);
             }
             if let Some(mid) = resolved_mid {
+                crate::checker::targets::check_def_guard(self, mid, call_span);
                 if let Some(ret) = self.check_resolved_inherent_method(
                     base,
                     &resolved,
@@ -1020,6 +1023,7 @@ impl Checker<'_> {
                 }
                 if found.len() == 1 {
                     let (tid, mid, _impl_args) = found.pop().expect("len 1");
+                    crate::checker::targets::check_def_guard(self, mid, call_span);
                     if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
                         self.record_call_edge(mid);
                         self.require_callee_caps(mid, &sig.needs, call_span);

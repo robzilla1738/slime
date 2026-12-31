@@ -348,6 +348,37 @@ impl Unit<'_> {
             match item.kind {
                 ItemKind::Mod(m) => {
                     let child = m.name.name;
+                    for attr in item.attrs.iter().filter(|a| a.name.name == "when") {
+                        match slime_syntax::targets::parse_when_attr(attr) {
+                            Ok(cond) => {
+                                let mut used = std::collections::BTreeSet::new();
+                                cond.collect_features(&mut used);
+                                for feat in used {
+                                    if !self.pkg.manifest.features.contains_key(&feat) {
+                                        self.error(
+                                            attr.span,
+                                            "E0218",
+                                            format!(
+                                                "undeclared feature `{feat}` in target condition"
+                                            ),
+                                        );
+                                    }
+                                }
+                                if !cond.is_feature_monotone() {
+                                    self.error(
+                                        item.span,
+                                        "E0219",
+                                        format!(
+                                            "non-additive feature condition on module `{child}`: enabling a feature would remove it"
+                                        ),
+                                    );
+                                }
+                            }
+                            Err(diag) => {
+                                self.error(attr.span, "E0218", diag.message);
+                            }
+                        }
+                    }
                     if names.contains_key(&child) || modules.contains_key(&child) {
                         self.error(item.span, "E0211", format!("duplicate module `{child}`"));
                         continue;

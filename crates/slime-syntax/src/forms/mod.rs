@@ -12,6 +12,7 @@ pub(crate) mod expression;
 pub mod cleanup;
 pub mod contracts;
 pub mod lanes;
+pub mod targets;
 
 #[allow(unused_imports)]
 pub(crate) mod prelude {

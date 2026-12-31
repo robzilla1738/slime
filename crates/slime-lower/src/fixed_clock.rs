@@ -274,6 +274,12 @@ fn collect_provided_caps_expr_full(expr: &HirExpr, caps: &mut CapabilitySet) {
         HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } | HirExprKind::ComptimeFor { body: b, .. } => {
             collect_provided_caps_block_full(b, caps);
         }
+        HirExprKind::When { then_branch, else_branch, .. } => {
+            collect_provided_caps_block_full(then_branch, caps);
+            if let Some(eb) = else_branch {
+                collect_provided_caps_expr_full(eb, caps);
+            }
+        }
         HirExprKind::If {
             cond,
             then_branch,

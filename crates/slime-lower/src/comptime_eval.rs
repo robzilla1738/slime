@@ -694,6 +694,16 @@ pub fn collect_declared_resource_hashes_from_source(
             }
             ExprKind::Block(b) | ExprKind::Loop { body: b, .. } => walk_block(b, out),
             ExprKind::ComptimeFor { body, .. } => walk_block(body, out),
+            ExprKind::When {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                walk_block(then_branch, out);
+                if let Some(other) = else_branch {
+                    walk_expr(other, out);
+                }
+            }
             ExprKind::For { iter, body, .. } => {
                 walk_expr(iter, out);
                 walk_block(body, out);

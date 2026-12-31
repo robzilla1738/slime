@@ -849,6 +849,16 @@ impl<'a> Analyzer<'a> {
                 t
             }
             HirExprKind::ComptimeFor { body, .. } => self.eval_block(body),
+            HirExprKind::When { then_branch, else_branch, .. } => {
+                let a = self.eval_block(then_branch);
+                match else_branch {
+                    Some(other) => {
+                        let b = self.eval_expr(other);
+                        a.join(b)
+                    }
+                    None => a,
+                }
+            }
             HirExprKind::Call { callee, args, .. } => self.eval_call(expr.span, callee, args),
             HirExprKind::MethodCall {
                 base, method, args, ..

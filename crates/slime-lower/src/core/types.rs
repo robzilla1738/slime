@@ -5,6 +5,32 @@ impl<'a> MirLowerCtx<'a> {
     pub(crate) fn new(name: &str, hir: &'a HirModule, check: &'a CheckResult) -> Self {
         let mut module = Module::new(name);
         module.contains_secrets = hir.has_secrets;
+        let target_ctx = hir.target_context.clone().unwrap_or_else(|| {
+            slime_syntax::targets::TargetContext::for_pointer_width(matches!(
+                check.pointer_width,
+                PointerWidth::W32
+            ))
+        });
+        let mut cond_redirects = HashMap::new();
+        for (&canonical, members) in &hir.cond_groups {
+            if let Some(&active) = members.iter().find(|&&mid| {
+                let Some(def) = hir.def(mid) else {
+                    return false;
+                };
+                let ctx = hir
+                    .target_context_for_file(def.span.file)
+                    .unwrap_or(&target_ctx);
+                match def.attrs.when_cond.as_ref() {
+                    Some(c) => c.eval(ctx),
+                    None => true,
+                }
+            }) {
+                cond_redirects.insert(canonical, active);
+                for &m in members {
+                    cond_redirects.insert(m, active);
+                }
+            }
+        }
         for b in &hir.attrs.budgets {
             match b.metric.as_str() {
                 "binary_kb" => module.budget_binary_kb = Some(b.limit.round() as u32),
@@ -50,7 +76,37 @@ impl<'a> MirLowerCtx<'a> {
             embed_root: None,
             embed_sites: HashMap::new(),
             in_std_fn: false,
+            target_ctx,
+            cond_redirects,
         }
+    }
+
+    #[inline]
+    pub(crate) fn target_ctx_for_file(
+        &self,
+        file: slime_diagnostics::FileId,
+    ) -> &slime_syntax::targets::TargetContext {
+        self.hir
+            .file_target_contexts
+            .get(&file)
+            .unwrap_or(&self.target_ctx)
+    }
+
+    #[inline]
+    pub(crate) fn is_def_active(&self, did: DefId) -> bool {
+        let Some(def) = self.hir.def(did) else {
+            return false;
+        };
+        let ctx = self.target_ctx_for_file(def.span.file);
+        match def.attrs.when_cond.as_ref() {
+            Some(c) => c.eval(ctx),
+            None => true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resolve_active_def(&self, did: DefId) -> DefId {
+        self.cond_redirects.get(&did).copied().unwrap_or(did)
     }
 
     pub(crate) fn mir_span(s: SrcSpan) -> MirSpan {
@@ -59,7 +115,7 @@ impl<'a> MirLowerCtx<'a> {
 
     pub(crate) fn register_types(&mut self) {
         let mut struct_ids: Vec<DefId> = self.hir.structs.keys().copied().collect();
-        struct_ids.retain(|did| self.hir.structs[did].generics.is_empty());
+        struct_ids.retain(|did| self.hir.structs[did].generics.is_empty() && self.is_def_active(*did));
         struct_ids.sort();
         for did in &struct_ids {
             let s = &self.hir.structs[did];
@@ -84,7 +140,7 @@ impl<'a> MirLowerCtx<'a> {
         }
 
         let mut enum_ids: Vec<DefId> = self.hir.enums.keys().copied().collect();
-        enum_ids.retain(|did| self.hir.enums[did].generics.is_empty());
+        enum_ids.retain(|did| self.hir.enums[did].generics.is_empty() && self.is_def_active(*did));
         enum_ids.sort();
         for did in &enum_ids {
             let e = &self.hir.enums[did];
@@ -166,6 +222,13 @@ impl<'a> MirLowerCtx<'a> {
 
     pub(crate) fn register_drop_impls(&mut self) {
         for imp in &self.hir.impls {
+            if imp
+                .when_cond
+                .as_ref()
+                .is_some_and(|c| !c.eval(self.target_ctx_for_file(imp.span.file)))
+            {
+                continue;
+            }
             let Some(tid) = imp.trait_id else { continue };
             let Some(tr) = self.hir.traits.get(&tid) else { continue };
             if !slime_syntax::cleanup::is_drop_trait_name(&tr.name) {
@@ -174,14 +237,13 @@ impl<'a> MirLowerCtx<'a> {
             let Some(target_did) = Self::drop_impl_target_def(self.hir, imp) else {
                 continue;
             };
-            let Some(&drop_did) = imp
-                .methods
-                .iter()
-                .find(|&&mid| self.hir.fns.get(&mid).is_some_and(|f| f.name == "drop"))
-            else {
+            let Some(&drop_did) = imp.methods.iter().find(|&&mid| {
+                self.is_def_active(mid)
+                    && self.hir.fns.get(&mid).is_some_and(|f| f.name == "drop")
+            }) else {
                 continue;
             };
-            let Some(&fid) = self.func_map.get(&drop_did) else {
+            let Some(fid) = self.lookup_func(&drop_did) else {
                 continue;
             };
             if let Some(&sid) = self.struct_map.get(&target_did) {
@@ -1133,8 +1195,9 @@ impl<'a> MirLowerCtx<'a> {
 
     #[inline]
     pub(crate) fn lookup_func(&self, did: &DefId) -> Option<FuncId> {
+        let active = self.resolve_active_def(*did);
         self.external_func_map
-            .map_or_else(|| self.func_map.get(did).copied(), |m| m.get(did).copied())
+            .map_or_else(|| self.func_map.get(&active).copied(), |m| m.get(&active).copied())
     }
 
     pub(crate) fn build_fn_header(&mut self, hir: &HirModule, f: &HirFn, id: FuncId) -> Function {
@@ -1264,6 +1327,9 @@ impl<'a> MirLowerCtx<'a> {
         let mut fn_ids: Vec<DefId> = hir.fns.keys().copied().collect();
         fn_ids.sort();
         for did in fn_ids {
+            if !self.is_def_active(did) {
+                continue;
+            }
             let f = &hir.fns[&did];
             if hir.def(did).is_some_and(|d| d.kind == slime_hir::DefKind::ExternFn) {
                 let _ = self.register_extern_fn(did);

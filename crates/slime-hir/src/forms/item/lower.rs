@@ -78,10 +78,23 @@ impl<'a> LowerCtx<'a> {
                             .or_default()
                             .push(item.span);
                     }
+                    let impl_attrs = validate_attrs(&item.attrs, false, &mut self.diagnostics);
+                    let impl_when = match (&self.mod_attrs.when_cond, &impl_attrs.when_cond) {
+                        (Some(m), Some(o)) => Some(slime_syntax::targets::TargetCond::conjoin(m.clone(), o.clone())),
+                        (Some(m), None) => Some(m.clone()),
+                        (None, Some(o)) => Some(o.clone()),
+                        (None, None) => None,
+                    };
                     let mut mids = Vec::new();
                     for ii in &imp.items {
                         if let ItemKind::Fn(f) = &ii.kind {
-                            let mattrs = validate_attrs(&ii.attrs, false, &mut self.diagnostics);
+                            let mut mattrs = validate_attrs(&ii.attrs, false, &mut self.diagnostics);
+                            if let Some(iw) = &impl_when {
+                                mattrs.when_cond = Some(match mattrs.when_cond.take() {
+                                    Some(own) => slime_syntax::targets::TargetCond::conjoin(iw.clone(), own),
+                                    None => iw.clone(),
+                                });
+                            }
                             let mid = self.alloc_def(
                                 f.name.name.clone(),
                                 DefKind::Fn,
@@ -120,31 +133,67 @@ impl<'a> LowerCtx<'a> {
                                     None
                                 };
                                 if let Some(tid) = trait_id {
-                                    self.all_trait_impl_methods
-                                        .entry((tdef, f.name.name.clone()))
-                                        .or_default()
-                                        .push(TraitMethodCandidate {
-                                            trait_id: tid,
-                                            fn_id: mid,
-                                            span: ii.span,
+                                    let prev_cond_mid = self
+                                        .all_trait_impl_methods
+                                        .get(&(tdef, f.name.name.clone()))
+                                        .and_then(|cands| {
+                                            cands.iter().find_map(|c| {
+                                                if c.trait_id != tid {
+                                                    return None;
+                                                }
+                                                let both_cond = self
+                                                    .defs
+                                                    .get(c.fn_id.0 as usize)
+                                                    .zip(self.defs.get(mid.0 as usize))
+                                                    .is_some_and(|(a, b)| {
+                                                        a.attrs.when_cond.is_some()
+                                                            && b.attrs.when_cond.is_some()
+                                                    });
+                                                both_cond.then_some(c.fn_id)
+                                            })
                                         });
-                                    self.trait_impl_methods
-                                        .entry((tdef, f.name.name.clone()))
-                                        .or_insert((tid, mid));
+                                    if let Some(prev_mid) = prev_cond_mid {
+                                        self.cond_groups
+                                            .entry(prev_mid)
+                                            .or_insert_with(|| vec![prev_mid])
+                                            .push(mid);
+                                    } else {
+                                        self.all_trait_impl_methods
+                                            .entry((tdef, f.name.name.clone()))
+                                            .or_default()
+                                            .push(TraitMethodCandidate {
+                                                trait_id: tid,
+                                                fn_id: mid,
+                                                span: ii.span,
+                                            });
+                                        self.trait_impl_methods
+                                            .entry((tdef, f.name.name.clone()))
+                                            .or_insert((tid, mid));
+                                    }
                                 } else if let Some(prev_mid) = prior.or_else(||
                                     self.inherent_methods.get(&(tdef, f.name.name.clone())).copied())
                                 {
-                                    let prev_span = self
-                                        .defs
-                                        .get(prev_mid.0 as usize)
-                                        .map(|d| d.span)
-                                        .unwrap_or(ii.span);
-                                    self.duplicate_inherent_methods.push((
-                                        tdef,
-                                        f.name.name.clone(),
-                                        prev_span,
-                                        ii.span,
-                                    ));
+                                    let both_cond = self.defs.get(prev_mid.0 as usize)
+                                        .zip(self.defs.get(mid.0 as usize))
+                                        .is_some_and(|(a, b)| a.attrs.when_cond.is_some() && b.attrs.when_cond.is_some());
+                                    if both_cond {
+                                        self.cond_groups
+                                            .entry(prev_mid)
+                                            .or_insert_with(|| vec![prev_mid])
+                                            .push(mid);
+                                    } else {
+                                        let prev_span = self
+                                            .defs
+                                            .get(prev_mid.0 as usize)
+                                            .map(|d| d.span)
+                                            .unwrap_or(ii.span);
+                                        self.duplicate_inherent_methods.push((
+                                            tdef,
+                                            f.name.name.clone(),
+                                            prev_span,
+                                            ii.span,
+                                        ));
+                                    }
                                 } else {
                                     self.inherent_methods
                                         .insert((tdef, f.name.name.clone()), mid);
@@ -273,7 +322,7 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 ItemKind::Fn(f) => {
-                    if let Some(&def_id) = self.symbols.get(&f.name.name) {
+                    if let Some(def_id) = self.item_def_id(item.span, &f.name.name) {
                         let attrs = self.def_attrs(def_id);
                         let hir_fn =
                             self.lower_fn(def_id, f, item.vis, attrs, None, None, None, &[], item.span);
@@ -520,6 +569,13 @@ impl<'a> LowerCtx<'a> {
                     self.self_builtin_target.pop();
                     self.self_type_stack.pop();
                     self.type_param_scopes.pop();
+                    let impl_attrs = validate_attrs(&item.attrs, false, &mut DiagnosticBag::new());
+                    let impl_when = match (&self.mod_attrs.when_cond, &impl_attrs.when_cond) {
+                        (Some(m), Some(o)) => Some(slime_syntax::targets::TargetCond::conjoin(m.clone(), o.clone())),
+                        (Some(m), None) => Some(m.clone()),
+                        (None, Some(o)) => Some(o.clone()),
+                        (None, None) => None,
+                    };
                     let impl_idx = self.impls.len();
                     self.impls.push(HirImpl {
                         generics: impl_generics,
@@ -530,6 +586,7 @@ impl<'a> LowerCtx<'a> {
                         methods: mids,
                         assoc_types,
                         assoc_consts,
+                        when_cond: impl_when,
                         span: item.span,
                     });
                     self.items.push(HirItem::Impl(impl_idx));
@@ -576,19 +633,19 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 ItemKind::TypeAlias(t) => {
-                    if let Some(&def_id) = self.symbols.get(&t.name.name) {
+                    if let Some(def_id) = self.item_def_id(item.span, &t.name.name) {
                         self.items.push(HirItem::TypeAlias(def_id));
                     }
                 }
                 ItemKind::Const(c) => {
-                    if let Some(&def_id) = self.symbols.get(&c.name.name) {
+                    if let Some(def_id) = self.item_def_id(item.span, &c.name.name) {
                         self.lower_constant(def_id, c, item.span);
                     }
                 }
                 ItemKind::Extern(ext) => {
                     for sub in &ext.items {
                         if let ItemKind::Fn(f) = &sub.kind {
-                            if let Some(&def_id) = self.symbols.get(&f.name.name) {
+                            if let Some(def_id) = self.item_def_id(sub.span, &f.name.name) {
                                 let attrs = self.def_attrs(def_id);
                                 let hir_fn = self.lower_fn(
                                     def_id,
@@ -608,7 +665,14 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 ItemKind::Test(t) => {
-                    let attrs = crate::attrs::validate_test_attrs(&item.attrs, &mut self.diagnostics);
+                    let mut attrs = crate::attrs::validate_test_attrs(&item.attrs, &mut self.diagnostics);
+                    if let Some(mod_cond) = &self.mod_attrs.when_cond {
+                        attrs.when_cond = Some(match attrs.when_cond.take() {
+                            Some(own) => slime_syntax::targets::TargetCond::conjoin(mod_cond.clone(), own),
+                            None => mod_cond.clone(),
+                        });
+                    }
+                    let test_when = attrs.when_cond.clone();
                     let def_id = self.alloc_def(
                         t.name.clone(),
                         DefKind::Test,
@@ -651,6 +715,7 @@ impl<'a> LowerCtx<'a> {
                         needs,
                         replay: t.replay.clone(),
                         releases: t.releases.clone(),
+                        when_cond: test_when,
                         body,
                         span: item.span,
                     });

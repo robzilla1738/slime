@@ -74,6 +74,10 @@ impl<'a> Parser<'a> {
         if !self.cur_has_newline() && self.eat(&TokenKind::LParen).is_some() {
             has_parens = true;
             self.delim_depth += 1;
+            let saved_in_cond = self.in_target_cond;
+            if name.name == "when" {
+                self.in_target_cond = true;
+            }
             while !self.check(&TokenKind::RParen) && !self.at_eof() {
                 let before = self.pos;
                 if let Some(arg) = self.parse_attr_arg() {
@@ -88,6 +92,7 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            self.in_target_cond = saved_in_cond;
             self.delim_depth = self.delim_depth.saturating_sub(1);
             if let Some(rp) = self.expect(&TokenKind::RParen, " to close attribute arguments") {
                 end_span = rp.span;

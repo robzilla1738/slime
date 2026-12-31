@@ -416,6 +416,12 @@ impl<'a> DispatchChecker<'a> {
                 }
             }
             HirExprKind::ComptimeFor { body, .. } => self.visit_block(body),
+            HirExprKind::When { then_branch, else_branch, .. } => {
+                self.visit_block(then_branch);
+                if let Some(other) = else_branch {
+                    self.visit_expr(other);
+                }
+            }
             HirExprKind::Array(xs) | HirExprKind::Tuple(xs) => {
                 for x in xs {
                     self.visit_expr(x);

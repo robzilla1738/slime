@@ -164,6 +164,8 @@ pub fn check_module_same_bindings_owned(
         || !hir.impls.is_empty()
         || !hir.trait_impls_by_pair.is_empty()
         || !hir.duplicate_inherent_methods.is_empty()
+        || !hir.cond_groups.is_empty()
+        || hir.defs.iter().any(|d| d.attrs.when_cond.is_some())
     {
         return OwnedCheckOutcome::Fallback(previous);
     }

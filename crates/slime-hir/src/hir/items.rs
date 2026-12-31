@@ -345,6 +345,8 @@ pub struct HirImpl {
     pub assoc_types: Vec<HirAssocType>,
     /// Associated constants provided by this impl block.
     pub assoc_consts: Vec<HirAssocConst>,
+    /// Optional `@when(...)` guard on this impl block.
+    pub when_cond: Option<slime_syntax::targets::TargetCond>,
     /// Span.
     pub span: Span,
 }
@@ -426,6 +428,8 @@ pub struct HirTest {
     pub replay: Option<String>,
     /// Expected automatic collection releases for this test.
     pub releases: Option<String>,
+    /// Optional `@when(...)` guard on this test.
+    pub when_cond: Option<slime_syntax::targets::TargetCond>,
     /// Test body block.
     pub body: HirBlock,
     /// Span.

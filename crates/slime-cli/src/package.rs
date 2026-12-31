@@ -467,6 +467,7 @@ fn build_binary_for_package(args: &PackageArgs, slug: &str) -> Result<PathBuf, S
         codegen_units: None,
         target_cpu: slime_llvm::TargetCpu::Generic,
         target_triple: args.triple.as_deref(),
+        features: &[],
         simd128: None,
         host_allocator: false,
         debug: false,

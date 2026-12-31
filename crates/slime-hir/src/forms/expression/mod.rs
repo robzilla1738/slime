@@ -461,6 +461,28 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
             }
+            ExprKind::When {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let parsed_cond = match slime_syntax::targets::parse_cond_expr(cond) {
+                    Ok(c) => c,
+                    Err(diag) => {
+                        self.diagnostics.push(*diag);
+                        slime_syntax::targets::TargetCond::Bool(true)
+                    }
+                };
+                // Lower both branches so inactive targets are always name- and type-checked.
+                let hthen = self.lower_block(then_branch);
+                let helse = else_branch.as_deref().map(|e| Box::new(self.lower_expr(e)));
+                HirExprKind::When {
+                    cond: parsed_cond,
+                    cond_span: cond.span,
+                    then_branch: hthen,
+                    else_branch: helse,
+                }
+            }
             ExprKind::Error => HirExprKind::Error,
         };
 

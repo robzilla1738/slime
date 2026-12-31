@@ -2148,6 +2148,22 @@ fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
             });
             hash_block(h, hir, body);
         }
+        HirExprKind::When {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            h.write_u64(33);
+            h.write_str(&cond.format_cond());
+            hash_block(h, hir, then_branch);
+            if let Some(other) = else_branch {
+                h.write_bool(true);
+                hash_expr(h, hir, other);
+            } else {
+                h.write_bool(false);
+            }
+        }
         HirExprKind::Error => h.write_u64(29),
     }
 }

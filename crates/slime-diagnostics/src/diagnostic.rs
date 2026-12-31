@@ -479,6 +479,8 @@ pub fn diagnostic_rule(code: Option<ErrorCode>) -> &'static str {
         }
         "E0210" => "resolve/duplicate-or-visibility",
         "E0211" => "resolve/unknown-name",
+        "E0218" => "targets/invalid-condition",
+        "E0219" => "targets/condition-mismatch",
         c if c.starts_with("E02") => "resolve/name",
         "E0301" => "types/mismatch",
         "E0302" => "types/operator",

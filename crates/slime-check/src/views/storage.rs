@@ -322,6 +322,14 @@ pub(crate) fn collect_storage_place_paths(
                 collect_storage_place_paths(ctx, tail, &projections, out);
             }
         }
+        HirExprKind::When { then_branch, else_branch, .. } => {
+            if let Some(tail) = &then_branch.tail {
+                collect_storage_place_paths(ctx, tail, &projections, out);
+            }
+            if let Some(other) = else_branch {
+                collect_storage_place_paths(ctx, other, &projections, out);
+            }
+        }
         HirExprKind::Provide { body, .. } => {
             if let Some(tail) = &body.tail {
                 collect_storage_place_paths(ctx, tail, &projections, out);
@@ -524,6 +532,21 @@ fn for_each_loop_break_expr_for<'a>(
             }
             if let Some(t) = &b.tail {
                 for_each_loop_break_expr_for(t, target_label, nested, visit);
+            }
+        }
+        HirExprKind::When { then_branch, else_branch, .. } => {
+            for stmt in &then_branch.stmts {
+                if let HirStmtKind::Expr { expr, .. } | HirStmtKind::Assign { value: expr, .. } = &stmt.kind {
+                    for_each_loop_break_expr_for(expr, target_label, nested, visit);
+                } else if let HirStmtKind::Let { init, .. } = &stmt.kind {
+                    for_each_loop_break_expr_for(init, target_label, nested, visit);
+                }
+            }
+            if let Some(t) = &then_branch.tail {
+                for_each_loop_break_expr_for(t, target_label, nested, visit);
+            }
+            if let Some(other) = else_branch {
+                for_each_loop_break_expr_for(other, target_label, nested, visit);
             }
         }
         // Closures cannot break across calls. Nested loops still scan for matching outer label.

@@ -1790,6 +1790,16 @@ impl<'a> IndexBuilder<'a> {
                     }
                 }
             }
+            HirExprKind::When {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.visit_block(then_branch);
+                if let Some(other) = else_branch {
+                    self.visit_expr(other);
+                }
+            }
             HirExprKind::ComptimeFor {
                 target,
                 kind,

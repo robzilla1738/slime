@@ -8,6 +8,12 @@ impl<'a> LoanAnalyzer<'a> {
             | HirExprKind::ComptimeFor { body: b, .. } => {
                 self.collect_block(b);
             }
+            HirExprKind::When { then_branch, else_branch, .. } => {
+                self.collect_block(then_branch);
+                if let Some(other) = else_branch {
+                    self.collect_inner(other);
+                }
+            }
             HirExprKind::If {
                 cond,
                 then_branch,
@@ -589,6 +595,12 @@ impl<'a> LoanAnalyzer<'a> {
             }
             HirExprKind::Block(b) | HirExprKind::ComptimeFor { body: b, .. } => {
                 self.walk_block(b, live, emit);
+            }
+            HirExprKind::When { then_branch, else_branch, .. } => {
+                self.walk_block(then_branch, live, emit);
+                if let Some(other) = else_branch {
+                    self.walk_expr(other, live, emit);
+                }
             }
             HirExprKind::If {
                 cond,

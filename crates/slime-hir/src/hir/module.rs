@@ -71,6 +71,15 @@ pub struct HirModule {
     pub array_const_exprs: HashMap<HirId, ConstLenExpr>,
     /// Evaluated const generic arguments placed inside `Named.args` / `type_args`, keyed by argument `HirType.id`.
     pub const_generic_args: HashMap<HirId, HirConstArg>,
+    /// Conditional sibling groups keyed by the canonical `DefId` registered in `symbols`
+    /// (or the first inherent method `DefId`). Contains all variants including the key.
+    pub cond_groups: HashMap<DefId, Vec<DefId>>,
+    /// Active target/capability/feature context populated by `slime-pkg` or the CLI.
+    /// When `None`, defaults to the profile inferred from `pointer_width`.
+    pub target_context: Option<slime_syntax::targets::TargetContext>,
+    /// Per-file target/feature contexts for multi-package graphs so dependencies
+    /// validate and evaluate `@when(feature(...))` against their own manifest.
+    pub file_target_contexts: HashMap<slime_diagnostics::FileId, slime_syntax::targets::TargetContext>,
     /// Lowering and attribute validation diagnostics.
     pub diagnostics: DiagnosticBag,
 }
@@ -102,6 +111,17 @@ impl HirModule {
         self.constant_scopes.symbol(span, name)
             .and_then(|symbol| self.symbols.get(symbol))
             .is_some_and(|id| self.consts.contains_key(id))
+    }
+
+    /// Returns the target/feature context governing `file`, falling back to `target_context`.
+    #[inline]
+    pub fn target_context_for_file(
+        &self,
+        file: slime_diagnostics::FileId,
+    ) -> Option<&slime_syntax::targets::TargetContext> {
+        self.file_target_contexts
+            .get(&file)
+            .or(self.target_context.as_ref())
     }
 
     /// Retrieves definition metadata for a [`DefId`].

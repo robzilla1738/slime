@@ -55,7 +55,7 @@ pub fn check_linked_entry<'a>(
     };
     let mut sources = SourceMap::new();
     let result = LinkedSource::resolve(&mut graph, &mut sources)
-        .and_then(|linked| check_graph(&graph, linked, None));
+        .and_then(|linked| check_graph(&graph, linked, None, None));
     let active = sources.files().find(|source| source.name() == label)?.id();
     let mut report = LinkedEntry::default();
     let diagnostics = match result {

@@ -96,6 +96,7 @@ impl Checker<'_> {
                 self.local_types.get(lid).cloned().unwrap_or(Ty::Error)
             }
             Resolution::Def(def_id) => {
+                targets::check_def_guard(self, *def_id, span);
                 if let Some(sig) = self.fn_sigs.get(def_id) {
                     if let Some(index) = &mut self.calls {
                         index.escaped.insert(*def_id);
@@ -138,6 +139,7 @@ impl Checker<'_> {
                 Ty::Error
             }
             Resolution::Variant(enum_id, vidx) => {
+                targets::check_def_guard(self, *enum_id, span);
                 if let Some(e) = self.hir.enums.get(enum_id) {
                     if let Some(v) = e.variants.get(*vidx) {
                         let args: Vec<_> = e.generics.iter().map(|_| self.tctx.fresh(InferKind::General)).collect();
@@ -325,6 +327,7 @@ impl Checker<'_> {
         }
         match res {
             Resolution::Def(def_id) => {
+                targets::check_def_guard(self, *def_id, span);
                 let Some(sdef) = self.hir.structs.get(def_id).cloned() else {
                     for (_, e, _) in fields {
                         let _ = self.check_expr(e, None);
@@ -345,6 +348,7 @@ impl Checker<'_> {
                 Ty::Named(*def_id, g_vars)
             }
             Resolution::Variant(enum_id, vidx) => {
+                targets::check_def_guard(self, *enum_id, span);
                 let mut g_vars = Vec::new();
                 if let Some(edef) = self.hir.enums.get(enum_id).cloned() {
                     g_vars = (0..edef.generics.len())

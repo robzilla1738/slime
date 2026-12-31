@@ -262,6 +262,12 @@ impl<'a> ConsoleScan<'a> {
             HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } | HirExprKind::ComptimeFor { body: b, .. } => {
                 self.block(b, provided_console);
             }
+            HirExprKind::When { then_branch, else_branch, .. } => {
+                self.block(then_branch, provided_console);
+                if let Some(other) = else_branch {
+                    self.expr(other, provided_console);
+                }
+            }
             HirExprKind::If {
                 cond,
                 then_branch,

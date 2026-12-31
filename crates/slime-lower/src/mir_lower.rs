@@ -662,6 +662,9 @@ pub fn lower_to_mir_reusing_owned(
         let mut fn_ids: Vec<DefId> = hir.fns.keys().copied().collect();
         fn_ids.sort();
         for did in fn_ids {
+            if !ctx.is_def_active(did) {
+                continue;
+            }
             let f = &hir.fns[&did];
             if f.body.as_ref().is_some_and(block_uses_host_replay) {
                 ctx.diagnostics.push(
@@ -905,6 +908,9 @@ fn lower_to_mir_reusing_inner(
         let mut fn_ids: Vec<DefId> = hir.fns.keys().copied().collect();
         fn_ids.sort();
         for did in fn_ids {
+            if !ctx.is_def_active(did) {
+                continue;
+            }
             let f = &hir.fns[&did];
             if f.body.as_ref().is_some_and(block_uses_host_replay) {
                 ctx.diagnostics.push(
@@ -1223,6 +1229,8 @@ pub(crate) struct MirLowerCtx<'a> {
     embed_root: Option<std::path::PathBuf>,
     embed_sites: HashMap<MirSpan, (String, SrcSpan)>,
     in_std_fn: bool,
+    target_ctx: slime_syntax::targets::TargetContext,
+    cond_redirects: HashMap<DefId, DefId>,
 }
 
 #[derive(Clone)]

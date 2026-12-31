@@ -581,6 +581,16 @@ fn record_expr(pkg: &mut ResolvedPackage, expr: &Expr) {
             record_type(pkg, target);
             record_block(pkg, body);
         }
+        ExprKind::When {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            record_block(pkg, then_branch);
+            if let Some(other) = else_branch {
+                record_expr(pkg, other);
+            }
+        }
     }
 }
 

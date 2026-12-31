@@ -211,6 +211,16 @@ impl Receivers<'_> {
                     }
                 }
             }
+            E::When {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.block(then_branch);
+                if let Some(other) = else_branch {
+                    self.expr(other);
+                }
+            }
             E::Literal(_) | E::Path { .. } | E::Continue { .. } | E::Error => {}
         }
     }

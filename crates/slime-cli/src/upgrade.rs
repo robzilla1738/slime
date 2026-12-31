@@ -900,6 +900,17 @@ fn visit_expr(expr: &Expr, state: &mut AstAuditState) {
             let mut ignored = Vec::new();
             visit_block(body, state, &mut ignored);
         }
+        ExprKind::When {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            let mut ignored = Vec::new();
+            visit_block(then_branch, state, &mut ignored);
+            if let Some(other) = else_branch {
+                visit_expr(other, state);
+            }
+        }
         ExprKind::Literal(_) | ExprKind::EnumShorthand { args: None, .. } | ExprKind::Continue { .. } | ExprKind::Error => {}
     }
 }

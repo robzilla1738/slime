@@ -1147,6 +1147,12 @@ impl ParDisjointAnalysis {
                 nb.insert(*binder);
                 self.visit_block(body, &nb, idx_shadowed || self.idx_local == Some(*binder));
             }
+            HirExprKind::When { then_branch, else_branch, .. } => {
+                self.visit_block(then_branch, bound, idx_shadowed);
+                if let Some(other) = else_branch {
+                    self.visit_expr(other, bound, idx_shadowed);
+                }
+            }
             _ => {}
         }
     }
@@ -1305,6 +1311,12 @@ impl ParDisjointAnalysis {
                 let mut nb = bound.clone();
                 nb.insert(*binder);
                 self.verify_uses_in_block(body, &nb, idx_shadowed || self.idx_local == Some(*binder));
+            }
+            HirExprKind::When { then_branch, else_branch, .. } => {
+                self.verify_uses_in_block(then_branch, bound, idx_shadowed);
+                if let Some(other) = else_branch {
+                    self.verify_uses_in_expr(other, bound, idx_shadowed);
+                }
             }
             _ => {}
         }
@@ -1482,6 +1494,10 @@ fn expr_contains_spawn(expr: &HirExpr) -> bool {
             slime_hir::HirFormatPart::Expr { expr, .. } => expr_contains_spawn(expr),
         }),
         HirExprKind::ComptimeFor { body, .. } => block_contains_spawn(body),
+        HirExprKind::When { then_branch, else_branch, .. } => {
+            block_contains_spawn(then_branch)
+                || else_branch.as_deref().is_some_and(expr_contains_spawn)
+        }
         HirExprKind::Binary { lhs, rhs, .. } => expr_contains_spawn(lhs) || expr_contains_spawn(rhs),
         HirExprKind::Index { base, index } => {
             expr_contains_spawn(base) || expr_contains_spawn(index)

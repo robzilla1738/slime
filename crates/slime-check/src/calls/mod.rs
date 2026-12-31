@@ -117,6 +117,7 @@ impl Checker<'_> {
             segments,
         } = &callee.kind
         {
+            targets::check_def_guard(self, *def_id, call_span);
             self.check_extern_def(*def_id, call_span);
             if let Some(sig) = self.fn_sigs.get(def_id).cloned() {
                 self.record_call_edge(*def_id);

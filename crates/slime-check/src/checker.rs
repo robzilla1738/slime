@@ -70,6 +70,8 @@ pub use transfer::TransferFacts;
 #[path = "t13_t14_t20_t21.rs"]
 mod t13_t14_t20_t21;
 pub use t13_t14_t20_t21::validate_embed_path;
+#[path = "targets/mod.rs"]
+mod targets;
 #[path = "view_fields.rs"]
 mod view_fields;
 #[path = "views/mod.rs"]
@@ -440,6 +442,10 @@ struct Checker<'a> {
     opaque_returns: HashMap<DefId, Ty>,
     opaque_exprs: HashMap<HirId, Vec<(Option<DefId>, String, Span)>>,
     opaque_locals: HashMap<LocalId, Vec<(Option<DefId>, String, Span)>>,
+    /// Index of conditional sibling groups and package feature rules.
+    target_guards: targets::TargetGuardIndex,
+    /// Effective condition assumed true at the current point in the body being checked.
+    active_when_cond: slime_syntax::targets::TargetCond,
 }
 
 
@@ -526,6 +532,8 @@ impl<'a> Checker<'a> {
             opaque_returns: HashMap::new(),
             opaque_exprs: HashMap::new(),
             opaque_locals: HashMap::new(),
+            target_guards: targets::TargetGuardIndex::build(hir),
+            active_when_cond: slime_syntax::targets::TargetCond::Bool(true),
         }
     }
     pub(crate) fn finish(self) -> CheckResult {

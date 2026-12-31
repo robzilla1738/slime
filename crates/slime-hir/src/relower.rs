@@ -452,6 +452,8 @@ pub fn relower_module(
         has_secrets: false,
         defs: new_defs_vec.unwrap_or_else(|| std::mem::take(&mut hir.defs)),
         symbols: new_symbols.unwrap_or_else(|| std::mem::take(&mut hir.symbols)),
+        cond_groups: std::mem::take(&mut hir.cond_groups),
+        item_def_ids: HashMap::new(),
         imports: Vec::new(),
         items: Vec::new(),
         structs: HashMap::new(),
@@ -569,6 +571,7 @@ pub fn relower_module(
                     needs,
                     replay: t.replay.clone(),
                     releases: t.releases.clone(),
+                    when_cond: attrs.when_cond.clone(),
                     body,
                     span: item.span,
                 });
@@ -885,7 +888,10 @@ fn expr_has_locals(expr: &HirExpr) -> bool {
         HirExprKind::Match { scrutinee, arms } => {
             expr_has_locals(scrutinee) || !arms.is_empty()
         }
-        HirExprKind::For { .. } | HirExprKind::ComptimeFor { .. } | HirExprKind::Closure { .. } => true,
+        HirExprKind::For { .. }
+        | HirExprKind::ComptimeFor { .. }
+        | HirExprKind::When { .. }
+        | HirExprKind::Closure { .. } => true,
         HirExprKind::While { cond, body, .. } => expr_has_locals(cond) || test_has_locals(body),
         HirExprKind::Provide { providers, body } => {
             providers.iter().any(expr_has_locals) || test_has_locals(body)

@@ -246,6 +246,12 @@ fn collect_default_omitted_edges(
             }
         }
         HirExprKind::ComptimeFor { body, .. } => walk_block(body, out),
+        HirExprKind::When { then_branch, else_branch, .. } => {
+            walk_block(then_branch, out);
+            if let Some(other) = else_branch {
+                collect_default_omitted_edges(hir, local_types, other, out);
+            }
+        }
         _ => {}
     }
 }

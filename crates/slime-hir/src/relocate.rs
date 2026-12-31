@@ -200,6 +200,7 @@ impl Relocator<'_> {
             needs: _,
             replay: _,
             releases: _,
+            when_cond: _,
             body,
             span,
         } = t;
@@ -433,6 +434,19 @@ impl Relocator<'_> {
             }),
             HirExprKind::ComptimeFor { binder: _, binder_name: _, target, kind: _, body } => {
                 self.relocate_type(target) && self.relocate_block(body)
+            }
+            HirExprKind::When {
+                cond: _,
+                cond_span,
+                then_branch,
+                else_branch,
+            } => {
+                self.shift_span(cond_span);
+                self.relocate_block(then_branch)
+                    && match else_branch.as_deref_mut() {
+                        Some(e) => self.relocate_expr(e),
+                        None => true,
+                    }
             }
         }
     }

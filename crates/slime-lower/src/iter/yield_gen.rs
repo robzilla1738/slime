@@ -1025,6 +1025,10 @@ fn hir_expr_contains_yield(expr: &HirExpr) -> bool {
                 || hir_block_contains_yield(then_branch)
                 || else_branch.as_deref().is_some_and(hir_expr_contains_yield)
         }
+        HirExprKind::When { then_branch, else_branch, .. } => {
+            hir_block_contains_yield(then_branch)
+                || else_branch.as_deref().is_some_and(hir_expr_contains_yield)
+        }
         HirExprKind::While { cond, body, .. } => {
             hir_expr_contains_yield(cond) || hir_block_contains_yield(body)
         }

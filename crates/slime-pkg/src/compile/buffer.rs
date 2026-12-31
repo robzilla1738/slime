@@ -391,7 +391,7 @@ impl BufferSession {
         }
         let mut sources = SourceMap::new();
         let result = LinkedSource::resolve(&mut graph, &mut sources)
-            .and_then(|linked| check_graph(&graph, linked, None));
+            .and_then(|linked| check_graph(&graph, linked, None, None));
         let active = sources
             .files()
             .find(|file| file.name() == label)

@@ -1148,6 +1148,15 @@ pub enum ExprKind {
         /// Loop body unrolled once per field or variant.
         body: Block,
     },
+    /// Typed conditional expression `when <cond> { ... } [else when ... | else { ... }]`.
+    When {
+        /// Condition expression validated into a typed `targets::TargetCond`.
+        cond: Box<Expr>,
+        /// Branch compiled when `cond` holds (still parsed and type-checked otherwise).
+        then_branch: Block,
+        /// Optional `else { ... }` or chained `else when ...` branch.
+        else_branch: Option<Box<Expr>>,
+    },
     /// Recovered placeholder for malformed expression syntax.
     Error,
 }

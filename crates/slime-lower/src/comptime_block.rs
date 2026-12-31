@@ -290,6 +290,12 @@ impl MirLowerCtx<'_> {
             | HirExprKind::ComptimeFor { body: b, .. } => {
                 self.validate_comptime_block_hir(b, outer_locals)?;
             }
+            HirExprKind::When { then_branch, else_branch, .. } => {
+                self.validate_comptime_block_hir(then_branch, outer_locals)?;
+                if let Some(eb) = else_branch {
+                    self.validate_comptime_expr_hir(eb, outer_locals)?;
+                }
+            }
             HirExprKind::If { cond, then_branch, else_branch, .. } => {
                 self.validate_comptime_expr_hir(cond, outer_locals)?;
                 self.validate_comptime_block_hir(then_branch, outer_locals)?;

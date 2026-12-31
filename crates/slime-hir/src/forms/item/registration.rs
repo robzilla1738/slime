@@ -35,7 +35,13 @@ impl<'a> LowerCtx<'a> {
     pub(crate) fn register_top_level(&mut self, module: &Module) {
         for item in &module.items {
             if matches!(item.kind, ItemKind::Test(_)) { continue; }
-            let attrs = validate_attrs(&item.attrs, false, &mut self.diagnostics);
+            let mut attrs = validate_attrs(&item.attrs, false, &mut self.diagnostics);
+            if let Some(mod_cond) = &self.mod_attrs.when_cond {
+                attrs.when_cond = Some(match attrs.when_cond.take() {
+                    Some(own) => slime_syntax::targets::TargetCond::conjoin(mod_cond.clone(), own),
+                    None => mod_cond.clone(),
+                });
+            }
             let hash = hash_item(item);
             match &item.kind {
                 ItemKind::Mod(m) => {
@@ -84,6 +90,7 @@ impl<'a> LowerCtx<'a> {
                         item.span,
                         hash,
                     );
+                    self.record_item_def_id(item.span, id);
                     self.register_symbol(&f.name.name, id, f.name.span);
                 }
                 ItemKind::Struct(s) => {
@@ -153,6 +160,7 @@ impl<'a> LowerCtx<'a> {
                         item.span,
                         hash,
                     );
+                    self.record_item_def_id(item.span, id);
                     self.register_symbol(&t.name.name, id, t.name.span);
                 }
                 ItemKind::Const(c) => {
@@ -164,16 +172,29 @@ impl<'a> LowerCtx<'a> {
                         item.span,
                         hash,
                     );
+                    self.record_item_def_id(item.span, id);
                     self.register_symbol(&c.name.name, id, c.name.span);
                 }
                 ItemKind::Extern(ext) => {
                     for sub in &ext.items {
                         if let ItemKind::Fn(f) = &sub.kind {
-                            let sub_attrs = if sub.attrs.is_empty() {
+                            let mut sub_attrs = if sub.attrs.is_empty() {
                                 attrs.clone()
                             } else {
-                                validate_attrs(&sub.attrs, false, &mut self.diagnostics)
+                                let mut inner = validate_attrs(&sub.attrs, false, &mut self.diagnostics);
+                                if let Some(outer) = &attrs.when_cond {
+                                    inner.when_cond = Some(match inner.when_cond.take() {
+                                        Some(own) => slime_syntax::targets::TargetCond::conjoin(outer.clone(), own),
+                                        None => outer.clone(),
+                                    });
+                                }
+                                inner
                             };
+                            if let Some(mod_cond) = &self.mod_attrs.when_cond {
+                                if sub_attrs.when_cond.is_none() {
+                                    sub_attrs.when_cond = Some(mod_cond.clone());
+                                }
+                            }
                             let id = self.alloc_def(
                                 f.name.name.clone(),
                                 DefKind::ExternFn,
@@ -182,6 +203,7 @@ impl<'a> LowerCtx<'a> {
                                 sub.span,
                                 hash_item(sub),
                             );
+                            self.record_item_def_id(sub.span, id);
                             self.register_symbol(&f.name.name, id, f.name.span);
                         }
                     }
@@ -545,7 +567,7 @@ impl<'a> LowerCtx<'a> {
     pub(crate) fn lower_aliases(&mut self, module: &Module) {
         for item in &module.items {
             let ItemKind::TypeAlias(t) = &item.kind else { continue };
-            let Some(&def_id) = self.symbols.get(&t.name.name) else { continue };
+            let Some(def_id) = self.item_def_id(item.span, &t.name.name) else { continue };
             let (mut generics, tp_map) = self.lower_generic_params(&t.generics, 0);
             apply_where_clause(&mut generics, t.where_clause.as_ref());
             self.type_param_scopes.push(tp_map);
