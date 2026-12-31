@@ -1182,6 +1182,16 @@
    "reviewer": "y05-reviewer",
    "second": "y05-second-reviewer"
   },
+  "Y07": {
+   "at": "2026-12-31T20:30:28Z",
+   "author": "helium-y03",
+   "commit": "9fe93e67d2a984adfeed72e14e660f29de2c2fe8",
+   "evidence": "docs/v0.1.0/evidence/orders/Y07/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Y07 raised bar items unbuilt in game_sdk (3D SDF/MSDF text rendering, hardware ray queries); A23-A26 multi-team/20-dev adoption studies and peer workflow benchmarks not yet run; live headless browser load of slime_editor inspector against live LSP session not re-run. Also open: hardware: a mid range graphics card for the million instances, and a second host",
+   "reviewer": "helium-birch",
+   "second": "helium-aspen"
+  },
   "Y08": {
    "at": "2026-12-31T03:33:17Z",
    "author": "y08-builder",
@@ -1234,24 +1244,6 @@
     "apps/ledger_ui",
     "bench/ui_kit",
     "packages/ui_kit"
-   ]
-  },
-  "Y07": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/Y07-make-games-and-tools-extensible",
-   "commit": "7f47683efdb99d2e6058f16c3946949558f39482",
-   "evidence": "docs/v0.1.0/evidence/orders/Y07/README.md",
-   "returned": "PR #500 (fb4874ef) failed 3 blind adversarial tests: (1) ecs.slime spawn_impl/hot_edit_entity_impl allow unbounded hw_mm/hh_mm/hd_mm (e.g. 0x80000000, 1500000000) causing Wasm unreachable traps in physics.slime step(); (2) rollback.slime rollback_resim_impl overwrites live world before checking ring[slot+H_TICK]==rewind_tick and allows target_tick-rewind_tick==depth, mutating live tick 10->8 on a rejected call (return 0); (3) apps/slime_editor/inspector.mjs validateInspectorSnapshot accepts tick:NaN/Infinity and throws TypeError on entities:[null].",
-   "since": "2026-12-31T20:07:50Z",
-   "submitted": "2026-12-31T20:22:18Z",
-   "writes": [
-    "apps/apex_vela",
-    "apps/game_starters",
-    "apps/slime_editor",
-    "apps/slime_studio",
-    "bench/game_sdk",
-    "packages/game_sdk",
-    "packages/geom_3d"
    ]
   },
   "Z02": {
