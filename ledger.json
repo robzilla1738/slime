@@ -720,6 +720,12 @@
     "packages/slime_lints"
    ]
   },
+  "Z04": {
+   "agent": "helium-z03",
+   "branch": "v0.1.0/work/Z04-prove-the-compiler-built-itself-honestly",
+   "since": "2026-12-31T20:47:40Z",
+   "until": "2027-01-01T08:47:40Z"
+  },
   "Z05": {
    "agent": "helium-x08",
    "branch": "v0.1.0/work/Z05-move-a-whole-real-product",
