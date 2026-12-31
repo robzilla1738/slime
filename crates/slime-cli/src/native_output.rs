@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Do not let the archive index or its members inherit the build clock,
-/// uid or gid. Apple ar uses ZERO_AR_DATE and rejects the GNU D modifier.
+/// uid or gid. Apple ar rejects the GNU D modifier, and older releases still
+/// write the caller's uid/gid under ZERO_AR_DATE, so normalize `ar rcs` output.
 pub(crate) fn archive(
     output: &Path,
     object: &Path,
@@ -34,13 +35,80 @@ pub(crate) fn archive(
     } else {
         ("ar", "rcs")
     };
-    std::process::Command::new(tool)
+    let res = std::process::Command::new(tool)
         .envs(slime_llvm::targets::sanitize_env_for_repro())
         .arg(mode)
         .arg(output)
         .arg(object)
         .args(math)
-        .output()
+        .output()?;
+    if res.status.success() && mode == "rcs" {
+        let mut data = fs::read(output)?;
+        if normalize_archive_metadata(&mut data)? {
+            fs::write(output, &data)?;
+        }
+    }
+    Ok(res)
+}
+
+fn normalize_archive_metadata(data: &mut [u8]) -> io::Result<bool> {
+    const MAGIC: &[u8] = b"!<arch>\n";
+    const HEADER_LEN: usize = 60;
+    const FIELDS: [(usize, &[u8]); 3] = [
+        (16, b"0           "), // mtime (12 bytes)
+        (28, b"0     "),       // uid (6 bytes)
+        (34, b"0     "),       // gid (6 bytes)
+    ];
+    if !data.starts_with(MAGIC) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected standard Unix archive header",
+        ));
+    }
+    let mut pos = MAGIC.len();
+    let mut changed = false;
+    while pos < data.len() {
+        let header_end = pos.checked_add(HEADER_LEN).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "archive header offset overflow")
+        })?;
+        let header = data.get(pos..header_end).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "truncated archive member header")
+        })?;
+        if &header[58..60] != b"`\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid archive member header terminator",
+            ));
+        }
+        let size_str = std::str::from_utf8(&header[48..58]).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 archive member size")
+        })?;
+        let size = size_str.trim().parse::<usize>().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid archive member size")
+        })?;
+        let next_pos = header_end
+            .checked_add(size)
+            .and_then(|end| end.checked_add(size & 1))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "archive member size overflow")
+            })?;
+        if next_pos > data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated archive member payload",
+            ));
+        }
+        let header = &mut data[pos..header_end];
+        for (start, zeroed) in FIELDS {
+            let field = &mut header[start..start + zeroed.len()];
+            if field.iter().any(|&b| b != b' ') && field != zeroed {
+                field.copy_from_slice(zeroed);
+                changed = true;
+            }
+        }
+        pos = next_pos;
+    }
+    Ok(changed)
 }
 
 const OWNER: &[u8] = b"slime native staging v1";
@@ -663,4 +731,45 @@ fn library_artifact(root: &Path, stem: &str, name: &str) -> io::Result<(u64, Str
         return Err(io::Error::other(format!("empty native artifact {name}")));
     }
     Ok((bytes, digest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_archive_metadata;
+
+    fn member(name: &str, mtime: &str, uid: &str, gid: &str, mode: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = format!("{name:<16}{mtime:<12}{uid:<6}{gid:<6}{mode:<8}{:<10}`\n", body.len())
+            .into_bytes();
+        assert_eq!(out.len(), 60);
+        out.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            out.push(b'\n');
+        }
+        out
+    }
+
+    #[test]
+    fn normalize_archive_metadata_zeroes_bsd_uid_gid_and_mtime() {
+        let mut bytes = b"!<arch>\n".to_vec();
+        bytes.extend_from_slice(&member("#1/20", "0", "501", "20", "100644", b"symdef_payload_bytes"));
+        bytes.extend_from_slice(&member("#1/12", "1700000000", "501", "20", "644", b"odd"));
+        bytes.extend_from_slice(&member("//", "", "", "", "0", b"longname"));
+
+        assert!(normalize_archive_metadata(&mut bytes).expect("normalize"));
+        let mut expected = b"!<arch>\n".to_vec();
+        expected.extend_from_slice(&member("#1/20", "0", "0", "0", "100644", b"symdef_payload_bytes"));
+        expected.extend_from_slice(&member("#1/12", "0", "0", "0", "644", b"odd"));
+        expected.extend_from_slice(&member("//", "", "", "", "0", b"longname"));
+        assert_eq!(bytes, expected);
+        assert!(!normalize_archive_metadata(&mut bytes).expect("idempotent"));
+    }
+
+    #[test]
+    fn normalize_archive_metadata_rejects_bad_magic_and_truncation() {
+        assert!(normalize_archive_metadata(&mut b"not-an-ar".to_vec()).is_err());
+        let mut truncated = b"!<arch>\n".to_vec();
+        truncated.extend_from_slice(&member("a.o", "0", "501", "20", "644", b"abcd"));
+        truncated.pop();
+        assert!(normalize_archive_metadata(&mut truncated).is_err());
+    }
 }
