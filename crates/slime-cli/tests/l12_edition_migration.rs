@@ -959,6 +959,40 @@ fn edition_05_rewrites_inline_mod_and_when_pub_fn_console_uses() {
 }
 
 #[test]
+fn edition_05_pkg_with_sibling_error_refuses_partial_brace_writes() {
+    let root = temp_dir("atomic_sibling_err");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    let manifest_in = "[package]\nname = \"sib_err\"\nversion = \"0.1.0\"\nedition = \"0.4\"\n\n[lib]\npath = \"src/lib.slime\"\n";
+    let good_in = "pub fn msg() -> str { \"line\\n{{hi}}\" }\n";
+    fs::write(root.join("slime.toml"), manifest_in).expect("write manifest");
+    fs::write(root.join("src/lib.slime"), "pub mod good\npub mod broken\n").expect("write lib");
+    fs::write(root.join("src/good.slime"), good_in).expect("write good");
+    fs::write(root.join("src/broken.slime"), "pub fn oops( { }\n").expect("write broken");
+
+    let run1 = Command::new(slime_bin())
+        .args(["fix", root.to_str().expect("utf8"), "--edition", "0.5"])
+        .output()
+        .expect("run1");
+    assert!(!run1.status.success(), "expected refusal on sibling error");
+    assert_eq!(fs::read_to_string(root.join("src/good.slime")).expect("read good"), good_in);
+    assert_eq!(fs::read_to_string(root.join("slime.toml")).expect("read m"), manifest_in);
+
+    // Fix the sibling error and rerun: good.slime must be doubled exactly once and manifest bumped.
+    fs::write(root.join("src/broken.slime"), "pub fn fixed() -> i32 { 1 }\n").expect("fix broken");
+    let run2 = Command::new(slime_bin())
+        .args(["fix", root.to_str().expect("utf8"), "--edition", "0.5"])
+        .output()
+        .expect("run2");
+    assert!(run2.status.success(), "stderr: {}", String::from_utf8_lossy(&run2.stderr));
+    assert_eq!(
+        fs::read_to_string(root.join("src/good.slime")).expect("read good2"),
+        "pub fn msg() -> str { \"line\\n{{{{hi}}}}\" }\n"
+    );
+    assert!(fs::read_to_string(root.join("slime.toml")).expect("read m2").contains("edition = \"0.5\""));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn edition_05_pkg_migrates_escaped_double_braces_and_runs_unicode_escapes() {
     let root = temp_dir("esc_dbl_and_unicode");
     fs::create_dir_all(root.join("esc_pkg/src")).expect("mkdir esc_pkg");

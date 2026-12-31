@@ -331,8 +331,10 @@ pub(crate) fn fix_path_checked(
     }
 
     // Append manifest edition bump report only when every source file ended clean.
+    let all_clean = reports.iter().all(|r| r.errors_after == 0);
+    let wants_manifest_bump = matches!(&manifest_snapshot, Some((_, _, _, Some(_))));
     if let Some((mpath, mlabel, mtext, Some((start, end, replacement)))) = manifest_snapshot {
-        if reports.iter().all(|r| r.errors_after == 0) {
+        if all_clean {
             let mut rewritten = mtext.clone();
             rewritten.replace_range(start..end, &replacement);
             let msg = format!(
@@ -362,7 +364,15 @@ pub(crate) fn fix_path_checked(
     }
 
     // Phase 3: verify no file changed on disk during planning, then commit all writes.
+    // Never write edition 0.5 brace migrations to package files when sibling errors
+    // withhold the `slime.toml` bump, or a subsequent rerun will double-escape them.
     if !plan {
+        if edition == Some(Edition::V05) && wants_manifest_bump && !all_clean {
+            let remaining: usize = reports.iter().map(|r| r.errors_after).sum();
+            return Err(format!(
+                "refusing partial edition `0.5` migration: {remaining} error(s) remain so `slime.toml` was not bumped and no files were written"
+            ));
+        }
         for report in &reports {
             if report.rewritten != report.original {
                 let current_disk = read_source(&report.file)?;
