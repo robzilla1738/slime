@@ -16,6 +16,24 @@ fn repo_root() -> std::path::PathBuf {
 }
 
 fn map_full_override() -> ContractOverride {
+    let cyc_lt = |a: &str, b: &str, c: &str| {
+        format!("(({a} <= {b} && {b} < {c}) || ({b} < {c} && {c} < {a}) || ({c} < {a} && {a} <= {b}))")
+    };
+    let home_fn = "(slots[slots.len() - slots[b].0.to_usize()].2.to_usize() & (slots.len() - 1usize))";
+    let home_loop = "(slots[cap - slots[b].0.to_usize()].2.to_usize() & mask)";
+    let reach_fn = format!(
+        "forall(e, 0usize, slots.len(), forall(b, 0usize, slots.len(), implies(slots[e].0 == 0u32 && slots[b].0 != 0u32, {})))",
+        cyc_lt(home_fn, "b", "e")
+    );
+    let reach_loop = format!(
+        "forall(e, 0usize, cap, forall(b, 0usize, cap, implies(slots[e].0 == 0u32 && slots[b].0 != 0u32, {})))",
+        cyc_lt(home_loop, "b", "e")
+    );
+    let arc_loop = format!(
+        "forall(b, 0usize, cap, implies(slots[b].0 != 0u32 && b != hole && {}, {}))",
+        cyc_lt("hole", "b", "scan"),
+        cyc_lt(home_loop, "b", "hole")
+    );
     let mut ov = ContractOverride {
         requires: vec![
             "slots.len() >= 2usize && (slots.len() & (slots.len() - 1usize)) == 0usize".to_owned(),
@@ -32,6 +50,7 @@ fn map_full_override() -> ContractOverride {
             "forall(i, 1usize, slots[0usize].1.to_usize() + 1usize, slots[i].1 <= count)".to_owned(),
             "forall(r, 0usize, count.to_usize(), slots[r].2 >= 1u32 && slots[r].2 <= slots[0usize].1 && slots[slots[r].2.to_usize()].1 == r.to_u32() + 1u32)".to_owned(),
             "forall(i, 1usize, slots[0usize].1.to_usize() + 1usize, implies(slots[i].1 != 0u32, slots[slots[i].1.to_usize() - 1usize].2 == i.to_u32()))".to_owned(),
+            reach_fn.clone(),
         ],
         ensures_binder: Some("out".to_owned()),
         ensures: vec![
@@ -44,6 +63,7 @@ fn map_full_override() -> ContractOverride {
             "forall(r, 0usize, count.to_usize() - 1usize, slots[r].2 >= 1u32 && slots[r].2 <= slots[0usize].1 && slots[slots[r].2.to_usize()].1 == r.to_u32() + 1u32)".to_owned(),
             "forall(i, 1usize, slots[0usize].1.to_usize() + 1usize, implies(slots[i].1 != 0u32, slots[slots[i].1.to_usize() - 1usize].2 == i.to_u32()))".to_owned(),
             "implies(slots[0usize].1 > 0u32, slots[slots[0usize].1.to_usize()].1 != 0u32)".to_owned(),
+            reach_fn,
         ],
         replace: true,
         ..ContractOverride::default()
@@ -59,10 +79,13 @@ fn map_full_override() -> ContractOverride {
                 "exists(e, 0usize, cap, slots[e].0 == 0u32)".to_owned(),
                 "probe_dist0(slots, scan, 0u32) <= probe_dist0(slots, (hole + 1usize) & mask, 0u32)".to_owned(),
                 "probe_dist0(slots, (hole + 1usize) & mask, 0u32) < probe_dist0(slots, hole, 0u32)".to_owned(),
+                "hole != scan".to_owned(),
                 "forall(b, 0usize, cap, slots[b].0 <= count)".to_owned(),
                 "forall(b, 0usize, cap, implies(b != hole, slots[b].0 != row))".to_owned(),
                 "forall(i, 0usize, cap, forall(j, i + 1usize, cap, implies(i != hole && j != hole && slots[i].0 != 0u32, slots[i].0 != slots[j].0)))".to_owned(),
                 "forall(r, 1usize, count.to_usize() + 1usize, implies(r.to_u32() != row, exists(b, 0usize, cap, b != hole && slots[b].0 == r.to_u32())))".to_owned(),
+                reach_loop.clone(),
+                arc_loop,
             ],
             decreases: Some("probe_dist0(slots, scan, 0u32)".to_owned()),
         },
@@ -83,6 +106,7 @@ fn map_full_override() -> ContractOverride {
             invariants: vec![
                 "bucket < cap".to_owned(),
                 "exists(b, 0usize, cap, slots[b].0 == count)".to_owned(),
+                reach_loop.clone(),
             ],
             decreases: Some("probe_dist0(slots, bucket, count)".to_owned()),
         },
@@ -100,6 +124,7 @@ fn map_full_override() -> ContractOverride {
                 "forall(j, 1usize, next.to_usize() + 1usize, slots[j].1 >= 1u32 && slots[j].1 <= count - 1u32 && slots[slots[j].1.to_usize() - 1usize].2 == j.to_u32())".to_owned(),
                 "forall(j, i, tail.to_usize() + 1usize, slots[j].1 <= count - 1u32 && implies(slots[j].1 != 0u32, slots[slots[j].1.to_usize() - 1usize].2 == j.to_u32()))".to_owned(),
                 "forall(r, 0usize, count.to_usize() - 1usize, ((slots[r].2 >= 1u32 && slots[r].2 <= next) || (slots[r].2.to_usize() >= i && slots[r].2 <= tail)) && slots[slots[r].2.to_usize()].1 == r.to_u32() + 1u32)".to_owned(),
+                reach_loop,
             ],
             decreases: None,
         },
@@ -566,6 +591,9 @@ fn attack_map_erase_index_mutations_and_honest_timeout() {
         ("wrong_bucket_retarget", "slots[bucket].0 = row", "slots[bucket].0 = count"),
         ("drop_tail_store", "slots[0usize].1 = tail", "// dropped"),
         ("break_compact_next", "slots[next.to_usize()].1 = entry", "slots[i].1 = entry"),
+        ("drop_shift_mask", "((hole + cap - home) & mask) < ((scan + cap - home) & mask)", "(hole + cap - home) < (scan + cap - home)"),
+        ("shift_always_true", "((hole + cap - home) & mask) < ((scan + cap - home) & mask)", "true"),
+        ("shift_always_false", "((hole + cap - home) & mask) < ((scan + cap - home) & mask)", "false"),
     ];
     for (label, from, to) in mutations {
         let mutated = map_src.replacen(from, to, 1);
@@ -585,13 +613,11 @@ fn attack_map_erase_index_mutations_and_honest_timeout() {
         );
     }
 
-    // Mutations to the linear-probing shift predicate preserve every invariant in
-    // `map_full_override()` (which verifies bijection + `probe_dist0` termination, not home-distance
-    // ordering; and `probe_dist0` invariants force `hole != scan`, making `<=` identical to `<`).
-    // Assert they never produce a bogus counterexample.
+    // Changing `<` to `<=` on the shift predicate preserves every invariant in
+    // `map_full_override()` because `probe_dist0` invariants force `hole != scan`,
+    // making `<=` identical to `<`. Assert it never produces a bogus counterexample.
     let contract_preserving_mutations = [
         ("break_shift_lt_to_le", "((hole + cap - home) & mask) < ((scan + cap - home) & mask)", "((hole + cap - home) & mask) <= ((scan + cap - home) & mask)"),
-        ("drop_shift_mask", "((hole + cap - home) & mask) < ((scan + cap - home) & mask)", "(hole + cap - home) < (scan + cap - home)"),
     ];
     for (label, from, to) in contract_preserving_mutations {
         let mutated = map_src.replacen(from, to, 1);

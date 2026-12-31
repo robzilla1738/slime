@@ -2156,10 +2156,10 @@ pub fn render_slime_test(
             out.push_str(&post_checks);
         } else if has_symbolic {
             out.push_str("    // Postcondition failed on this witness (symbolic slice exceeds concrete RAM; cannot evaluate assertion concretely).\n");
-            out.push_str("    assert false\n");
+            out.push_str("    assert(false, \"slime-verify: postcondition violated on symbolic slice witness (exceeds concrete RAM)\")\n");
         } else {
             out.push_str("    // Postcondition failed on this witness (contract expression not yet renderable as runnable Slime assertion).\n");
-            out.push_str("    assert false\n");
+            out.push_str("    assert(false, \"slime-verify: postcondition violated (contract expression not yet renderable as runnable Slime)\")\n");
         }
     } else {
         out.push_str("    // Runtime trap occurred on this witness under the stated requires:\n");
@@ -2216,6 +2216,23 @@ impl<'a> ContractRenderCtx<'a> {
         self.pre_stmts.push_str(&pre_body);
         self.pre_stmts.push_str(&format!("    let {snap} = {val_expr}\n"));
         Ok(snap)
+    }
+
+    fn render_guarded(&mut self, expr: &VExpr, in_old: bool) -> Result<(String, String), ()> {
+        let mut inner_stmts = String::new();
+        let val = {
+            let mut sub = ContractRenderCtx {
+                param_exprs: self.param_exprs,
+                binder: self.binder,
+                locals: self.locals.clone(),
+                pre_stmts: self.pre_stmts,
+                post_stmts: &mut inner_stmts,
+                next_id: self.next_id,
+                ptr_bits: self.ptr_bits,
+            };
+            sub.render_expr(expr, in_old)?
+        };
+        Ok((inner_stmts, val))
     }
 
     fn render_expr(&mut self, expr: &VExpr, in_old: bool) -> Result<String, ()> {
@@ -2282,10 +2299,34 @@ impl<'a> ContractRenderCtx<'a> {
                 Ok(format!("({b})[{i}]"))
             }
             VExprKind::Binary { op, lhs, rhs } => {
+                if matches!(op, VBinOp::Implies | VBinOp::And | VBinOp::Or) {
+                    let l = self.render_expr(lhs, in_old)?;
+                    let (rstmts, r) = self.render_guarded(rhs, in_old)?;
+                    if !rstmts.is_empty() {
+                        let res = self.fresh("__sc");
+                        let (init, guard) = match op {
+                            VBinOp::Implies => ("true", format!("({l})")),
+                            VBinOp::And => ("false", format!("({l})")),
+                            _ => ("true", format!("!({l})")),
+                        };
+                        let stmts = if in_old { &mut *self.pre_stmts } else { &mut *self.post_stmts };
+                        stmts.push_str(&format!("    let mut {res} = {init}\n    if {guard} {{\n"));
+                        for line in rstmts.lines() {
+                            stmts.push_str(&format!("    {line}\n"));
+                        }
+                        stmts.push_str(&format!("        {res} = ({r})\n    }}\n"));
+                        return Ok(res);
+                    }
+                    return Ok(match op {
+                        VBinOp::Implies => format!("(!({l}) || ({r}))"),
+                        VBinOp::And => format!("(({l}) && ({r}))"),
+                        _ => format!("(({l}) || ({r}))"),
+                    });
+                }
                 let l = self.render_expr(lhs, in_old)?;
                 let r = self.render_expr(rhs, in_old)?;
                 Ok(match op {
-                    VBinOp::Implies => format!("(!({l}) || ({r}))"),
+                    VBinOp::Implies | VBinOp::And | VBinOp::Or => unreachable!(),
                     VBinOp::Add => format!("(({l}) + ({r}))"),
                     VBinOp::Sub => format!("(({l}) - ({r}))"),
                     VBinOp::Mul => format!("(({l}) * ({r}))"),
@@ -2305,8 +2346,6 @@ impl<'a> ContractRenderCtx<'a> {
                     VBinOp::Le => format!("(({l}) <= ({r}))"),
                     VBinOp::Gt => format!("(({l}) > ({r}))"),
                     VBinOp::Ge => format!("(({l}) >= ({r}))"),
-                    VBinOp::And => format!("(({l}) && ({r}))"),
-                    VBinOp::Or => format!("(({l}) || ({r}))"),
                     VBinOp::SaturatingAdd => format!("({l}).saturating_add({r})"),
                     VBinOp::SaturatingSub => format!("({l}).saturating_sub({r})"),
                 })
@@ -2376,9 +2415,19 @@ impl<'a> ContractRenderCtx<'a> {
                 else_expr,
             } => {
                 let c = self.render_expr(cond, in_old)?;
-                let t = self.render_expr(then_expr, in_old)?;
-                let e = self.render_expr(else_expr, in_old)?;
-                Ok(format!("if {c} {{ {t} }} else {{ {e} }}"))
+                let (ts, t) = self.render_guarded(then_expr, in_old)?;
+                let (es, e) = self.render_guarded(else_expr, in_old)?;
+                let t_block = if ts.is_empty() {
+                    t
+                } else {
+                    format!("\n{ts}    {t}\n    ")
+                };
+                let e_block = if es.is_empty() {
+                    e
+                } else {
+                    format!("\n{es}    {e}\n    ")
+                };
+                Ok(format!("if {c} {{ {t_block} }} else {{ {e_block} }}"))
             }
             VExprKind::Sum(base) => {
                 let s = self.render_expr(base, in_old)?;
