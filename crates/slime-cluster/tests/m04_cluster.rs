@@ -269,6 +269,38 @@ fn typed_multi_machine_gpu_graph_placement_link_bytes_and_collectives() {
     assert_eq!(reduce_scatter_f64(&r).unwrap(), vec![vec![4.0], vec![6.0]]);
     assert_eq!(broadcast_f64(1, &r).unwrap(), vec![vec![3.0, 4.0], vec![3.0, 4.0]]);
     assert!(broadcast_f64(5, &r).is_err());
+    // Round 2 regressions: empty reduce_scatter must not panic; finite Neumaier overflow must Err.
+    assert!(reduce_scatter_f64(&[vec![], vec![]])
+        .unwrap_err()
+        .contains("E_EMPTY_PAYLOAD"));
+    assert!(all_reduce_rank_ordered_f64(&[vec![1.0e308], vec![1.0e308]])
+        .unwrap_err()
+        .contains("E_NON_FINITE"));
+    assert!(reduce_scatter_f64(&[vec![1.0e308], vec![1.0e308]]).is_err());
+    // Unpinned Checkpoint must not silently fall back to GPU on a GPU-only node.
+    let gpu_only = ClusterGraph {
+        nodes: vec![ClusterNode {
+            id: NodeId(0),
+            host: "gpu-only".into(),
+            devices: vec![DeviceKind::Gpu(0)],
+            mem_bytes: 1024 * 1024,
+            link_bw_bps: 10_000_000_000,
+        }],
+        stages: vec![StageSpec {
+            id: StageId(0),
+            name: "ckpt".into(),
+            op: StageOp::Checkpoint,
+            mem_required_bytes: 1024,
+            prefers_gpu: false,
+            pinned_node: None,
+            pinned_device: None,
+        }],
+        edges: vec![],
+    };
+    assert!(gpu_only
+        .place_stages()
+        .unwrap_err()
+        .contains("E_PLACEMENT_CAPACITY"));
 }
 
 #[test]

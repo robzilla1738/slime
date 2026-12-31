@@ -46,5 +46,6 @@ test "deterministic collectives reject non-finite values and shape mismatches" {
     assert(broadcast_f64([2.0f64, 3.0f64].as_slice(), 2usize).unwrap().len() == 4usize)
     let inf64 = 1.0f64 / 0.0f64
     assert(all_reduce_sum_f64([inf64, 1.0f64].as_slice(), 1usize, 2usize).is_err())
+    assert(all_reduce_sum_f64([1.0e308f64, 1.0e308f64].as_slice(), 2usize, 1usize).is_err())
     assert(all_reduce_sum_f64([1.0f64, 2.0f64].as_slice(), 3usize, 2usize).is_err())
 }

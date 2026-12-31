@@ -67,15 +67,29 @@ pub fn all_reduce_rank_ordered_f64(ranks: &[Vec<f64>]) -> Result<Vec<f64>, Strin
                 return Err(format!("E_NON_FINITE: rank {r} idx {i}"));
             }
             let t = sum[i] + x;
+            if !t.is_finite() {
+                return Err(format!("E_NON_FINITE: overflow at rank {r} idx {i}"));
+            }
             if sum[i].abs() >= x.abs() {
                 comp[i] += (sum[i] - t) + x;
             } else {
                 comp[i] += (x - t) + sum[i];
             }
+            if !comp[i].is_finite() {
+                return Err(format!("E_NON_FINITE: compensation overflow at rank {r} idx {i}"));
+            }
             sum[i] = t;
         }
     }
-    Ok(sum.into_iter().zip(comp).map(|(s, c)| s + c).collect())
+    let mut out = Vec::with_capacity(len);
+    for (i, (s, c)) in sum.into_iter().zip(comp).enumerate() {
+        let res = s + c;
+        if !res.is_finite() {
+            return Err(format!("E_NON_FINITE: final overflow at idx {i}"));
+        }
+        out.push(res);
+    }
+    Ok(out)
 }
 
 pub fn all_gather_f64(ranks: &[Vec<f64>]) -> Result<Vec<f64>, String> {
@@ -98,6 +112,9 @@ pub fn all_gather_f64(ranks: &[Vec<f64>]) -> Result<Vec<f64>, String> {
 
 pub fn reduce_scatter_f64(ranks: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, String> {
     let reduced = all_reduce_rank_ordered_f64(ranks)?;
+    if reduced.is_empty() {
+        return Err("E_EMPTY_PAYLOAD: cannot reduce_scatter empty tensors".to_string());
+    }
     let w = ranks.len();
     if reduced.len() % w != 0 {
         return Err(format!(

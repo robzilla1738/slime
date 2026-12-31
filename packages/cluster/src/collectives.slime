@@ -22,11 +22,15 @@ pub fn all_reduce_sum_f64(flat: [f64], world: usize, elem_len: usize) -> Result<
             let x = flat[r * elem_len + i]
             if !is_finite_f64(x) { return Err(cluster_err(.NonFiniteValue, r * elem_len + i, 2u32)) }
             let t = sum + x
+            if !is_finite_f64(t) { return Err(cluster_err(.NonFiniteValue, r * elem_len + i, 2u32)) }
             if abs(sum) >= abs(x) { comp = comp + ((sum - t) + x) } else { comp = comp + ((x - t) + sum) }
+            if !is_finite_f64(comp) { return Err(cluster_err(.NonFiniteValue, r * elem_len + i, 2u32)) }
             sum = t
             r += 1usize
         }
-        out.push(sum + comp)
+        let res = sum + comp
+        if !is_finite_f64(res) { return Err(cluster_err(.NonFiniteValue, i, 2u32)) }
+        out.push(res)
         i += 1usize
     }
     Ok(out)

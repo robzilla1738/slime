@@ -151,20 +151,22 @@ impl LinkAccounting {
         let b = bytes as u64;
         self.bytes_tx = self.bytes_tx.saturating_add(b);
         self.frames_tx = self.frames_tx.saturating_add(1);
-        *self
+        let entry = self
             .per_link_bytes
             .entry((from.to_string(), to.to_string()))
-            .or_insert(0) += b;
+            .or_insert(0);
+        *entry = entry.saturating_add(b);
     }
 
     pub fn record_rx(&mut self, from: &str, to: &str, bytes: usize) {
         let b = bytes as u64;
         self.bytes_rx = self.bytes_rx.saturating_add(b);
         self.frames_rx = self.frames_rx.saturating_add(1);
-        *self
+        let entry = self
             .per_link_bytes
             .entry((from.to_string(), to.to_string()))
-            .or_insert(0) += b;
+            .or_insert(0);
+        *entry = entry.saturating_add(b);
     }
 
     /// Rejects stale epochs (split-brain), out-of-bounds ranks, and duplicate `(epoch, rank, seq)`.

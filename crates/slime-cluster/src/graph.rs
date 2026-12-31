@@ -189,11 +189,13 @@ impl ClusterGraph {
                         .find(|d| matches!(d, DeviceKind::Gpu(_)))
                         .unwrap_or(node.devices[0])
                 } else {
-                    node.devices
-                        .iter()
-                        .copied()
-                        .find(|d| matches!(d, DeviceKind::Cpu))
-                        .unwrap_or(node.devices[0])
+                    match node.devices.iter().copied().find(|d| matches!(d, DeviceKind::Cpu)) {
+                        Some(cpu) => cpu,
+                        None if matches!(st.op, StageOp::Checkpoint | StageOp::EffectCommit) => {
+                            continue;
+                        }
+                        None => node.devices[0],
+                    }
                 };
                 *used_mem.entry(node.id).or_insert(0) += st.mem_required_bytes;
                 chosen = Some(DevicePlacement {
