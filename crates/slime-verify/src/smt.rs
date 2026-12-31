@@ -7244,3 +7244,6 @@ mod tests {
 
 #[cfg(test)]
 mod quantifier_tests;
+
+#[cfg(test)]
+mod render_tests;
