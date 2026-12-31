@@ -726,12 +726,6 @@
    "since": "2026-12-31T19:57:14Z",
    "submitted": "2026-12-31T20:30:59Z",
    "until": "2027-01-01T08:35:57Z"
-  },
-  "Z05": {
-   "agent": "helium-x08",
-   "branch": "v0.1.0/work/Z05-move-a-whole-real-product",
-   "since": "2026-12-31T20:32:35Z",
-   "until": "2027-01-01T08:32:35Z"
   }
  },
  "held": {},
@@ -1286,6 +1280,14 @@
     "editors",
     "packages/slime_lints"
    ]
+  },
+  "Z05": {
+   "agent": "helium-x08",
+   "branch": "v0.1.0/work/Z05-move-a-whole-real-product",
+   "commit": "7873511bc19a8b3f4ba9e1c766d2edda30497e26",
+   "evidence": "docs/v0.1.0/evidence/orders/Z05/README.md",
+   "since": "2026-12-31T20:32:35Z",
+   "submitted": "2026-12-31T20:38:29Z"
   }
  }
 }
