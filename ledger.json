@@ -660,6 +660,17 @@
   }
  },
  "active": {
+  "M03": {
+   "agent": "helium-g08",
+   "branch": "v0.1.0/work/M03-train-and-run-models-in-slime",
+   "since": "2026-12-31T21:29:46Z",
+   "until": "2027-01-01T09:29:46Z",
+   "writes": [
+    "docs/v0.1.0/evidence/orders/M03",
+    "packages/ml",
+    "packages/model_import"
+   ]
+  },
   "Q03": {
    "agent": "helium-y10",
    "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
