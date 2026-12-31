@@ -363,18 +363,19 @@ pub struct GpuMathModeProvenance {
 impl GpuMathModeProvenance {
     /// Emit deterministic JSON matching `.slimerun`'s `gpu_math_modes` entry schema.
     pub fn to_json(&self) -> String {
+        use crate::exact::precision::json_esc;
         let proof = match &self.proof_sha256 {
-            Some(p) => format!("\"{p}\""),
+            Some(p) => format!("\"{}\"", json_esc(p)),
             None => "null".to_owned(),
         };
         format!(
             "{{\"kernel\":\"{}\",\"backend\":\"{}\",\"mode\":\"{}\",\"max_ulps\":{},\"device_fingerprint\":\"{}\",\"shader_sha256\":\"{}\",\"proof_sha256\":{proof}}}",
-            self.kernel_name,
-            self.backend,
-            self.mode,
+            json_esc(&self.kernel_name),
+            json_esc(&self.backend),
+            json_esc(&self.mode),
             self.max_ulps,
-            self.device_fingerprint,
-            self.shader_sha256,
+            json_esc(&self.device_fingerprint),
+            json_esc(&self.shader_sha256),
         )
     }
 }
@@ -544,8 +545,11 @@ pub fn run_live_startup_probe<D: crate::backend::GpuBackendDriver>(
     use crate::resources::{BufferDesc, BufferUsage, MemoryKind, QueueId};
     use crate::validate::BackendLimits;
 
-    const BUF_BASE: u32 = 0x4d30_3100;
-    const PIPELINE_ID: u32 = 0x4d30_3100;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT_PROBE_CALL: AtomicU32 = AtomicU32::new(0);
+    let call_idx = NEXT_PROBE_CALL.fetch_add(1, Ordering::Relaxed);
+    let buf_base = 0x4d30_0000u32.wrapping_add(call_idx.wrapping_mul(8));
+    let pipeline_id = 0x4d30_0000u32.wrapping_add(call_idx);
 
     let device = driver.device_info().clone();
     let module = build_startup_probe_module();
@@ -599,7 +603,7 @@ pub fn run_live_startup_probe<D: crate::backend::GpuBackendDriver>(
     let mut allocated = Vec::with_capacity(descs.len());
     let run = (|| -> Result<Vec<u8>, GpuError> {
         for (i, &(label, byte_size, usage)) in descs.iter().enumerate() {
-            let id = BUF_BASE + i as u32;
+            let id = buf_base + i as u32;
             driver.alloc_buffer(
                 id,
                 &BufferDesc {
@@ -611,22 +615,22 @@ pub fn run_live_startup_probe<D: crate::backend::GpuBackendDriver>(
             )?;
             allocated.push(id);
         }
-        driver.write_buffer(BUF_BASE, 0, &in_a)?;
-        driver.write_buffer(BUF_BASE + 1, 0, &in_b)?;
-        driver.write_buffer(BUF_BASE + 2, 0, &in_c)?;
-        driver.write_buffer(BUF_BASE + 3, 0, &len_bytes)?;
-        driver.compile_pipeline(PIPELINE_ID, entry_name, [64, 1, 1], shader_bytes)?;
+        driver.write_buffer(buf_base, 0, &in_a)?;
+        driver.write_buffer(buf_base + 1, 0, &in_b)?;
+        driver.write_buffer(buf_base + 2, 0, &in_c)?;
+        driver.write_buffer(buf_base + 3, 0, &len_bytes)?;
+        driver.compile_pipeline(pipeline_id, entry_name, [64, 1, 1], shader_bytes)?;
         let wg_x = (n as u32).div_ceil(64);
         let bindings = [
-            (BUF_BASE, 0),
-            (BUF_BASE + 1, 0),
-            (BUF_BASE + 2, 0),
-            (BUF_BASE + 3, 0),
-            (BUF_BASE + 4, 0),
+            (buf_base, 0),
+            (buf_base + 1, 0),
+            (buf_base + 2, 0),
+            (buf_base + 3, 0),
+            (buf_base + 4, 0),
         ];
         let (fence, _) = driver.submit_dispatch(
             QueueId(0),
-            PIPELINE_ID,
+            pipeline_id,
             DispatchMode::Direct([wg_x, 1, 1]),
             &bindings,
             &[],
@@ -634,7 +638,7 @@ pub fn run_live_startup_probe<D: crate::backend::GpuBackendDriver>(
             false,
         )?;
         let _ = driver.wait_fence(fence)?;
-        driver.read_buffer(BUF_BASE + 4, 0, out_len)
+        driver.read_buffer(buf_base + 4, 0, out_len)
     })();
 
     for id in allocated {

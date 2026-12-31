@@ -170,3 +170,74 @@ fn live_startup_probe_refuses_unsupported_backend_without_cpu_fallback() {
         .expect_err("WebGpu stub must be refused without CPU fallback");
     assert_eq!(err.kind, GpuErrorKind::Unsupported);
 }
+
+#[test]
+fn live_metal_reused_driver_runs_distinct_exact_and_within_ulps_pipelines() {
+    let rt = ensure_metal_runtime();
+    let mut driver = NativeGpuDriver::spawn(&rt).expect("spawn shared slime_gpu_metal");
+
+    let exact = run_live_startup_probe(&mut driver, &CompileOptions::default())
+        .expect("first exact probe");
+    assert!(exact.report.all_full_domain_passed(), "{:?}", exact.report.results);
+    assert_eq!(exact.provenance.mode, "exact");
+
+    let fast = run_live_startup_probe(
+        &mut driver,
+        &CompileOptions::default().with_within_ulps(4),
+    )
+    .expect("second within_4_ulps probe on same driver");
+    assert_eq!(fast.provenance.mode, "within_4_ulps");
+    assert_ne!(fast.provenance.shader_sha256, exact.provenance.shader_sha256);
+    let fma = fast.report.result_for(ExactnessOp::Fma).expect("FMA result");
+    assert!(
+        !fma.normal_scope_passed(),
+        "reused driver must execute the second raw shader, not the cached exact one: {fma:?}"
+    );
+}
+
+#[test]
+fn math_mode_summary_and_json_escape_handle_mixed_guarded_and_quotes() {
+    use slime_gpu::exact::{
+        ChipExactnessProfile, FloatPrecision, GpuMathModeProvenance, OpStrategy,
+    };
+
+    let mut prof = ChipExactnessProfile::portable_exact();
+    prof.strategies = vec![
+        (
+            ExactnessOp::Add,
+            OpStrategy::ChipNative {
+                subnormal_guarded: true,
+                proof_sha256: "a".repeat(64),
+            },
+        ),
+        (
+            ExactnessOp::Mul,
+            OpStrategy::ChipNative {
+                subnormal_guarded: false,
+                proof_sha256: "a".repeat(64),
+            },
+        ),
+    ];
+    let (mode, max_ulps, proof) = prof.math_mode_summary();
+    assert_eq!(mode, "exact_chip_native", "mixed profile must not over-claim all ops guarded");
+    assert_eq!(max_ulps, 0);
+    assert_eq!(proof, Some("a".repeat(64)));
+
+    prof.strategies[1].1 = OpStrategy::ChipNative {
+        subnormal_guarded: true,
+        proof_sha256: "a".repeat(64),
+    };
+    assert_eq!(prof.math_mode_summary().0, "exact_chip_native_guarded");
+    assert_eq!(FloatPrecision::Exact.max_ulps(), 0);
+
+    let prov = GpuMathModeProvenance {
+        kernel_name: "k\"a\\b".into(),
+        backend: "metal".into(),
+        mode: "exact".into(),
+        max_ulps: 0,
+        device_fingerprint: "1".repeat(64),
+        shader_sha256: "2".repeat(64),
+        proof_sha256: None,
+    };
+    assert!(prov.to_json().contains("\"kernel\":\"k\\\"a\\\\b\""), "{}", prov.to_json());
+}

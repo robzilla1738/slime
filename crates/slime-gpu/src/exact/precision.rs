@@ -478,7 +478,7 @@ impl ChipExactnessProfile {
         if self.precision.max_ulps() > 0 {
             return (self.precision.mode_label(), self.precision.max_ulps(), None);
         }
-        let mut any_guarded = false;
+        let mut all_guarded = true;
         let mut proofs = Vec::new();
         for (_, strat) in &self.strategies {
             if let OpStrategy::ChipNative {
@@ -486,7 +486,7 @@ impl ChipExactnessProfile {
                 proof_sha256,
             } = strat
             {
-                any_guarded |= *subnormal_guarded;
+                all_guarded &= *subnormal_guarded;
                 if !proofs.contains(proof_sha256) {
                     proofs.push(proof_sha256.clone());
                 }
@@ -505,7 +505,7 @@ impl ChipExactnessProfile {
             }
             sha256_hex(&buf)
         };
-        let label = if any_guarded {
+        let label = if all_guarded {
             "exact_chip_native_guarded"
         } else {
             "exact_chip_native"
@@ -553,7 +553,7 @@ impl ChipExactnessProfile {
     }
 }
 
-fn json_esc(s: &str) -> String {
+pub(super) fn json_esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
