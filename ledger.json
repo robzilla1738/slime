@@ -679,21 +679,6 @@
    "submitted": "2026-12-31T20:10:39Z",
    "until": "2027-01-01T08:20:17Z"
   },
-  "Y03": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/Y03-give-application-authors-a-shared-ui-cor",
-   "commit": "e48b6c3835099a925630066534a11beacbb4021c",
-   "evidence": "docs/v0.1.0/evidence/orders/Y03/README.md",
-   "returned": "Round 2 review of e48b6c38 (PR #494) verified ALL 8 prior fixes + all 4 non-blocking notes (nanRow/nanVp={first:0,count:0}, nestedModal {20->10->0, focus 11->1}, adjacent flags {8,16,8}, max_undo=1 roundtrip, failed commitPreedit preserves preedit, setNode close restores focus, tasks #td-close in Tab trap, reader full 1/3 severity filter, notes aria-pressed, Fieldwork/Ledger Arabic-Indic+seedDigest, 7/7 seven_apps, 10/10 golden 0.0000%, browser.cjs, Android JNI & Apple Host all fdb702125159c6ba). One remaining blind-test trap (previously masked by NaN bug above it): packages/ui_kit/src/layout.slime:59 'let want = visible + overscan * 2u32' overflows u32 and traps Wasm RuntimeError: unreachable for overscan=0x80000000 or 0xffffffff (and visible + overscan*2 can overflow for 0x7fffffff). Use overflow-free clamping against avail = total - start before multiplying/adding.",
-   "since": "2026-12-31T19:50:35Z",
-   "submitted": "2026-12-31T20:20:53Z",
-   "until": "2027-01-01T08:24:16Z",
-   "writes": [
-    "apps/ledger_ui",
-    "bench/ui_kit",
-    "packages/ui_kit"
-   ]
-  },
   "Y09": {
    "agent": "helium-y09",
    "branch": "v0.1.0/work/Y09-make-a-large-codebase-pleasant-to-change",
@@ -1219,6 +1204,20 @@
    "evidence": "docs/v0.1.0/evidence/orders/T09/README.md",
    "since": "2026-12-31T20:11:41Z",
    "submitted": "2026-12-31T20:21:29Z"
+  },
+  "Y03": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/Y03-give-application-authors-a-shared-ui-cor",
+   "commit": "e1dcaac8d39bf64b0b93a07c6b6cfb37b0f52a09",
+   "evidence": "docs/v0.1.0/evidence/orders/Y03/README.md",
+   "returned": "Round 2 review of e48b6c38 (PR #494) verified ALL 8 prior fixes + all 4 non-blocking notes (nanRow/nanVp={first:0,count:0}, nestedModal {20->10->0, focus 11->1}, adjacent flags {8,16,8}, max_undo=1 roundtrip, failed commitPreedit preserves preedit, setNode close restores focus, tasks #td-close in Tab trap, reader full 1/3 severity filter, notes aria-pressed, Fieldwork/Ledger Arabic-Indic+seedDigest, 7/7 seven_apps, 10/10 golden 0.0000%, browser.cjs, Android JNI & Apple Host all fdb702125159c6ba). One remaining blind-test trap (previously masked by NaN bug above it): packages/ui_kit/src/layout.slime:59 'let want = visible + overscan * 2u32' overflows u32 and traps Wasm RuntimeError: unreachable for overscan=0x80000000 or 0xffffffff (and visible + overscan*2 can overflow for 0x7fffffff). Use overflow-free clamping against avail = total - start before multiplying/adding.",
+   "since": "2026-12-31T19:50:35Z",
+   "submitted": "2026-12-31T20:25:14Z",
+   "writes": [
+    "apps/ledger_ui",
+    "bench/ui_kit",
+    "packages/ui_kit"
+   ]
   },
   "Y07": {
    "agent": "helium-y03",
