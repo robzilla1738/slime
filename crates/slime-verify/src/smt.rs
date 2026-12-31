@@ -1219,13 +1219,21 @@ enum ResetVerdict {
     Other,
 }
 
+fn read_solver_output(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<std::io::Result<String>> {
+    thread::spawn(move || {
+        let mut buf = String::new();
+        pipe.read_to_string(&mut buf)?;
+        Ok(buf)
+    })
+}
+
 fn run_z3_sentinel_script(
     z3_path: &str,
     combined: &str,
     count: usize,
     total_budget_ms: u64,
 ) -> Vec<ResetVerdict> {
-    let mut results = vec![ResetVerdict::Other; count];
+    let results = vec![ResetVerdict::Other; count];
     if count == 0 {
         return results;
     }
@@ -1243,29 +1251,18 @@ fn run_z3_sentinel_script(
         let payload = combined.as_bytes().to_vec();
         thread::spawn(move || stdin.write_all(&payload))
     });
-    let out_handle = child.stdout.take().map(|mut out| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            out.read_to_string(&mut buf).map(|_| buf)
-        })
-    });
-    let err_handle = child.stderr.take().map(|mut err| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = err.read_to_string(&mut buf);
-            buf
-        })
-    });
+    let out_handle = child.stdout.take().map(read_solver_output);
+    let err_handle = child.stderr.take().map(read_solver_output);
     let deadline = Instant::now() + Duration::from_millis(total_budget_ms.max(1));
     let mut polls = 0u32;
-    loop {
+    let succeeded = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break;
+                    break false;
                 }
                 thread::sleep(Duration::from_millis(if polls < 25 { 1 } else { 5 }));
                 polls = polls.saturating_add(1);
@@ -1273,40 +1270,43 @@ fn run_z3_sentinel_script(
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break;
+                break false;
             }
         }
-    }
+    };
     let sent = input.and_then(|h| h.join().ok());
     let received = out_handle.and_then(|h| h.join().ok());
-    let _ = err_handle.and_then(|h| h.join().ok());
-    let (Some(Ok(())), Some(Ok(stdout))) = (sent, received) else {
+    let diagnostics = err_handle.and_then(|h| h.join().ok());
+    let (Some(Ok(())), Some(Ok(stdout)), Some(Ok(stderr))) = (sent, received, diagnostics) else {
         return results;
     };
-    // Each script has one check and one numbered marker. A second answer,
-    // diagnostic, or unsupported command invalidates that whole frame.
-    let mut next = 0;
-    let mut verdict = None;
-    for line in stdout.lines().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(rest) = line.strip_prefix("\"__SLIME_QEND_").and_then(|s| s.strip_suffix("__\""))
-            .or_else(|| line.strip_prefix("__SLIME_QEND_").and_then(|s| s.strip_suffix("__")))
-        {
-            if next >= count || rest != next.to_string() {
-                // Lost framing. No subsequent index can be trusted.
-                results.fill(ResetVerdict::Other);
-                return results;
-            }
-            results[next] = verdict.take().unwrap_or(ResetVerdict::Other);
-            next += 1;
-        } else {
-            verdict = Some(match (verdict, line) {
-                (None, "unsat") => ResetVerdict::Unsat,
-                (None, "sat") => ResetVerdict::Sat,
-                _ => ResetVerdict::Other,
-            });
+    // Require a clean process and an exact stream of answer/marker pairs.
+    // A diagnostic can belong to a shared scope, so discard the entire
+    // stream on any framing or process failure. Retry jobs independently.
+    if !succeeded || !stderr.is_empty() {
+        return results;
+    }
+    let mut lines = stdout.lines().map(str::trim).filter(|s| !s.is_empty());
+    let mut answers = Vec::with_capacity(count);
+    for idx in 0..count {
+        answers.push(match lines.next() {
+            Some("unsat") => ResetVerdict::Unsat,
+            Some("sat") => ResetVerdict::Sat,
+            Some("unknown") => ResetVerdict::Other,
+            _ => return results,
+        });
+        let Some(line) = lines.next() else {
+            return results;
+        };
+        let marker = line.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(line);
+        if marker != format!("__SLIME_QEND_{idx}__") {
+            return results;
         }
     }
-    results
+    if lines.next().is_some() {
+        return results;
+    }
+    answers
 }
 
 fn run_z3(z3_path: &str, script: &str, timeout_ms: u64) -> Z3Run {
@@ -1322,38 +1322,28 @@ fn run_z3(z3_path: &str, script: &str, timeout_ms: u64) -> Z3Run {
         Err(e) => return Z3Run::Unknown(format!("failed to spawn z3: {e}")),
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let timeout_hdr = format!("(set-option :timeout {timeout_ms})\n");
-        if stdin.write_all(timeout_hdr.as_bytes()).is_err()
-            || stdin.write_all(script.as_bytes()).is_err()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Z3Run::Unknown("failed writing query to z3 stdin".to_owned());
-        }
+    // Drain both pipes before sending the query. A malformed script can
+    // emit diagnostics before the solver finishes reading stdin.
+    let out_handle = child.stdout.take().map(read_solver_output);
+    let err_handle = child.stderr.take().map(read_solver_output);
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Z3Run::Unknown("missing z3 stdin".to_owned());
+    };
+    let timeout_hdr = format!("(set-option :timeout {timeout_ms})\n");
+    if stdin.write_all(timeout_hdr.as_bytes()).is_err() || stdin.write_all(script.as_bytes()).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Z3Run::Unknown("failed writing query to z3 stdin".to_owned());
     }
-
-    // Drain stdout and stderr concurrently so large Z3 models (>64 KiB) never deadlock the pipe.
-    let out_handle = child.stdout.take().map(|mut out| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = out.read_to_string(&mut buf);
-            buf
-        })
-    });
-    let err_handle = child.stderr.take().map(|mut err| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = err.read_to_string(&mut buf);
-            buf
-        })
-    });
+    drop(stdin);
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.saturating_add(250));
     let mut polls = 0u32;
-    loop {
+    let succeeded = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
@@ -1375,10 +1365,25 @@ fn run_z3(z3_path: &str, script: &str, timeout_ms: u64) -> Z3Run {
                 return Z3Run::Unknown(format!("error waiting for z3: {e}"));
             }
         }
-    }
+    };
 
-    let stdout = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let out = out_handle.and_then(|h| h.join().ok());
+    let err = err_handle.and_then(|h| h.join().ok());
+    let (Some(Ok(stdout)), Some(Ok(stderr))) = (out, err) else {
+        return Z3Run::Unknown("failed reading z3 output".to_owned());
+    };
+    // A model-free standalone retry must meet the same standard as a batch.
+    // Model requests have a distinct protocol below: Z3 can report an
+    // unavailable model after UNSAT when a script ends in (get-model).
+    if !script.trim_end().ends_with("(get-model)") {
+        return match stdout.trim() {
+            "unsat" if succeeded && stderr.is_empty() => Z3Run::Unsat,
+            "sat" if succeeded && stderr.is_empty() => Z3Run::Sat(stdout),
+            "timeout" => Z3Run::Timeout,
+            "unknown" => Z3Run::Unknown("z3 returned unknown".to_owned()),
+            _ => Z3Run::Unknown(format!("invalid z3 reply: {} {}", stdout.trim(), stderr.trim())),
+        };
+    }
     let first = stdout.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     match first {
         "unsat" => Z3Run::Unsat,

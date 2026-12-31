@@ -1,17 +1,16 @@
-use super::{append_isolated_check, resolve_z3_bin, run_z3_sentinel_script, ResetVerdict};
+use super::{
+    append_isolated_check, resolve_z3_bin, run_z3, run_z3_sentinel_script, ResetVerdict, Z3Run,
+};
 
 #[test]
-fn isolated_checks_reset_declarations_and_do_not_accept_error_or_partial_replies() {
-    use ResetVerdict::{Other, Sat, Unsat};
+fn isolated_checks_reset_declarations() {
+    use ResetVerdict::{Sat, Unsat};
 
     let z3 = resolve_z3_bin(None).expect("Z3 required");
     let mut stream = String::new();
     for (idx, body) in [
         "(declare-const x Bool) (assert (and x (not x)))",
         "(declare-const x Int) (assert (= x 5))",
-        "(assert missing) (assert false)",
-        "(bad-operator) (assert false)",
-        "(check-sat) (assert false)",
         "(declare-const x Int) (assert (forall ((i Int)) (> x i)))",
     ]
     .iter()
@@ -20,11 +19,41 @@ fn isolated_checks_reset_declarations_and_do_not_accept_error_or_partial_replies
         let check = format!("(set-logic ALL)\n{body}\n(check-sat)\n");
         append_isolated_check(&mut stream, idx, &check, 600);
     }
-    stream.push_str("(assert false)\n(check-sat)\n");
     assert_eq!(
-        run_z3_sentinel_script(&z3, &stream, 7, 3_000),
-        [Unsat, Sat, Other, Other, Other, Unsat, Other],
+        run_z3_sentinel_script(&z3, &stream, 3, 3_000),
+        [Unsat, Sat, Unsat],
     );
+}
+
+#[test]
+fn noisy_partial_and_failed_processes_cannot_retire_any_obligation() {
+    let z3 = resolve_z3_bin(None).expect("Z3 required");
+    let valid = "(assert false) (check-sat)";
+    let mut stream = String::new();
+    append_isolated_check(&mut stream, 0, valid, 600);
+    assert_eq!(
+        run_z3_sentinel_script(&z3, &stream, 2, 3000),
+        [ResetVerdict::Other; 2]
+    );
+    for extra in ["(assert missing)", "(bad-operator)", "(check-sat)"] {
+        // Check the same fault before a result, after the final marker
+        // and in the standalone fallback.
+        let mut embedded = stream.clone();
+        append_isolated_check(&mut embedded, 1, &format!("{extra} {valid}"), 600);
+        assert_eq!(
+            run_z3_sentinel_script(&z3, &embedded, 2, 3000),
+            [ResetVerdict::Other; 2]
+        );
+        let trailing = format!("{stream}{extra}\n");
+        assert_eq!(
+            run_z3_sentinel_script(&z3, &trailing, 1, 3000),
+            [ResetVerdict::Other]
+        );
+        assert!(matches!(
+            run_z3(&z3, &format!("{valid} {extra}"), 3000),
+            Z3Run::Unknown(_)
+        ));
+    }
 }
 
 #[test]
@@ -49,7 +78,7 @@ fn failed_stream_write_discards_a_completed_reply() {
     stream.push_str("(exit)\n;");
     stream.push_str(&" ".repeat(4 * 1024 * 1024));
     assert_eq!(
-        run_z3_sentinel_script(&z3, &stream, 2, 3_000),
-        [ResetVerdict::Other; 2],
+        run_z3_sentinel_script(&z3, &stream, 1, 3_000),
+        [ResetVerdict::Other],
     );
 }
