@@ -377,7 +377,10 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
             )
         {
             let native = !matches!(req.target, BuildTarget::Web | BuildTarget::WebWorklet);
-            c_entries = crate::handles::bind(&mut mir, em, &mut wasm_exports, &mut export_aliases, native)?;
+            c_entries = crate::handles::bind(
+                &mut mir, em, &mut wasm_exports, &mut export_aliases,
+                native.then_some(effective_triple),
+            )?;
         }
     } else if matches!(req.target, BuildTarget::Web | BuildTarget::WebWorklet) {
         for f in &mir.functions {

@@ -32,6 +32,9 @@ pub fn alias(s: str) -> str from s { s }
 pub fn read_pair(data: [(u32,[u8])]) -> u8 { data[0].1[1] }
 
 @no_alloc
+pub fn read_text(data: [(u32,str)]) -> usize { data[0].1.len() }
+
+@no_alloc
 pub fn word(v: usize) -> usize { v }
 """
 
@@ -53,6 +56,8 @@ uint32_t step(uint32_t state, uint32_t sample) {
     if (text.ptr != (const char *)bytes || text.len != 3) return 7;
     SlimeTuple_U32_Slice_U8 pair = {13, {bytes, 3}};
     if (read_pair((SlimeSlice_Tuple_U32_Slice_U8){&pair, 1}) != sample) return 8;
+    SlimeTuple_U32_Str named = {17, text};
+    if (read_text((SlimeSlice_Tuple_U32_Str){&named, 1}) != 3) return 9;
     set_word((SlimeMutSlice_U32){values, 3}, 1, sample);
     if (values[0] != 91 || values[2] != 93) return 5;
     return state + values[1];

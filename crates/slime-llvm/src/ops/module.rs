@@ -242,14 +242,14 @@ pub(crate) fn emit_module_inner(
     let _ = writeln!(out);
 
     // Emit target-specific slice ABI type:
-    // - Native 64-bit: `{ ptr, i64 }` (16 B, align 8 — matches Cranelift & C11/C++17 `size_t`)
+    // - Native: `{ ptr, i64 }` (16 B, align 8). C adapters widen 32-bit lengths.
     // - Wasm32:        `{ ptr, i32 }` (8 B, align 4  — matches slime-interop WASM32 & slime_host.mjs)
     if uses_slices {
         match options.target {
             Target::Native => {
                 let _ = writeln!(out, "%slime.Slice = type {{ ptr, i64 }}");
                 if !m.adapted_slice_elements.is_empty() {
-                    let _ = writeln!(out, "%slime.View = type {{ ptr, i64, i64, i64, ptr, ptr, ptr }}");
+                    let _ = writeln!(out, "{}", view::declaration(options));
                 }
             }
             Target::Wasm32 => {
