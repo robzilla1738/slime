@@ -2236,13 +2236,77 @@ fn emit_guard(prog: ResolvedProgram, ast: Ast, mut cg: Cg, body: u32, on_error: 
 
 // A transfer leaves an empty handle. The guard releases the remaining
 // owner on every lexical exit, including early return and unwind.
+/// Before dropping a mixed aggregate, clear just its non-owning fields.
+/// This leaves the canonical type walker responsible for every owned field.
+fn mask_views(mut body: String, shape: str, value: str, depth: usize) {
+    if shape == "own" || shape.len() == 0usize { return }
+    if shape == "view" {
+        body.push_str("  memset(&("); body.push_str(value)
+        body.push_str("), 0, sizeof("); body.push_str(value); body.push_str("));\n")
+        return
+    }
+    let inner = shape[1usize..shape.len() - 1usize]
+    if shape.starts_with("(") {
+        let parts = split_top_comma(inner)
+        for i in 0usize..parts.len() {
+            let mut field = String.from(value)
+            field.push_str(".f"); field.push_u64_dec(i.to_u64())
+            mask_views(mut body, parts[i].as_str(), field.as_str(), depth + 1usize)
+        }
+    } else if shape.starts_with("[") {
+        let mut i = String.from("i"); i.push_u64_dec(depth.to_u64())
+        body.push_str("  for (size_t "); body.push_str(i.as_str()); body.push_str(" = 0; ")
+        body.push_str(i.as_str()); body.push_str(" < "); body.push_str(value); body.push_str(".len; ++")
+        body.push_str(i.as_str()); body.push_str(") {\n")
+        let mut element = String.from(value)
+        element.push_str(".ptr["); element.push_str(i.as_str()); element.push_str("]")
+        mask_views(mut body, inner, element.as_str(), depth + 1usize)
+        body.push_str("  }\n")
+    } else {
+        body.push_str("  if ("); body.push_str(value); body.push_str(".tag) {\n")
+        let mut child = String.from(value); child.push_str(".val")
+        mask_views(mut body, inner, child.as_str(), depth + 1usize)
+        body.push_str("  }\n")
+    }
+}
+
+fn cleanup_helper(mut cg: Cg, ty: str, slot: usize, replacing: bool) -> String {
+    let op = if replacing { "_replace" } else { "_drop" }
+    let regular = owner_helper(ty, op)
+    if slot >= cg.checked.payload_views.len() || cg.checked.payload_views[slot].len() == 0usize {
+        return regular
+    }
+    let shape = cg.checked.payload_views[slot].clone()
+    let mut name = String.from("sl_fields")
+    name.push_str(fresh_tmp(mut cg).as_str())
+    let mut body = String.from("static void ")
+    body.push_str(name.as_str())
+    let ct = c_ty(ty)
+    if replacing {
+        body.push_str("("); body.push_str(ct.as_str()); body.push_str(" *item, ")
+        body.push_str(ct.as_str()); body.push_str(" next) {\n")
+    } else {
+        body.push_str("(void **args) {\n  "); body.push_str(ct.as_str()); body.push_str(" *item = args[0];\n")
+    }
+    mask_views(mut body, shape.as_str(), "(*item)", 0usize)
+    body.push_str("  "); body.push_str(regular.as_str())
+    body.push_str(if replacing { "(item, next);\n}\n" } else { "(args);\n}\n" })
+    cg.handlers.push_str(body.as_str())
+    name
+}
+
 fn emit_owner_guard(mut cg: Cg, binding: str, ty: str) {
+    let slot = cg.checked.payload_views.len()
+    emit_payload_guard(mut cg, binding, ty, slot)
+}
+
+fn emit_payload_guard(mut cg: Cg, binding: str, ty: str, slot: usize) {
     let id = fresh_tmp(mut cg)
     let mut line = String.from("  void *table_env")
     line.push_str(id.as_str()); line.push_str("[] = { &"); line.push_str(binding)
     line.push_str(" };\n  slime_guard table_guard"); line.push_str(id.as_str())
     line.push_str(";\n  slime_push_guard(&table_guard"); line.push_str(id.as_str())
-    line.push_str(", "); line.push_str(owner_helper(ty, "_drop").as_str()); line.push_str(", table_env"); line.push_str(id.as_str()); line.push_str(", false);\n")
+    line.push_str(", "); line.push_str(cleanup_helper(mut cg, ty, slot, false).as_str()); line.push_str(", table_env"); line.push_str(id.as_str()); line.push_str(", false);\n")
     emit_stmt(mut cg, line.as_str())
     cg.cleanup_count += 1u32
 }
@@ -2358,6 +2422,7 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
                         }
                     }
                 }
+                let slot = cg.mod_off + st_ex.to_usize()
                 let loan = projection_loan(ast, cg, st_ex)
                 let own = !loan && requires_drop(cg.owners.as_slice(), inf.as_str())
                 if st_else != NO_NODE {
@@ -2370,7 +2435,7 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
                     d.push_str(rhs.as_str())
                     d.push_str(";\n")
                     emit_stmt(mut cg, d.as_str())
-                    if own { emit_owner_guard(mut cg, tmp.as_str(), inf.as_str()) }
+                    if own { emit_payload_guard(mut cg, tmp.as_str(), inf.as_str(), slot) }
                     let cond = emit_pat_cond(prog, ast, mut cg, st_pat, tmp.as_str(), inf.as_str())
                     let mut br = String.from("  if (!(")
                     br.push_str(cond.as_str())
@@ -2385,7 +2450,7 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
                             if own {
                                 let discarded = save_value(mut cg, inf.as_str(), rhs.as_str())
                                 let mut drop = String.from("  ")
-                                drop.push_str(owner_helper(inf.as_str(), "_drop").as_str())
+                                drop.push_str(cleanup_helper(mut cg, inf.as_str(), slot, false).as_str())
                                 drop.push_str("((void *[]){ &"); drop.push_str(discarded.as_str()); drop.push_str(" });\n")
                                 emit_stmt(mut cg, drop.as_str())
                             } else {
@@ -2406,7 +2471,7 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
                             d.push_str(rhs.as_str())
                             d.push_str(";\n")
                             emit_stmt(mut cg, d.as_str())
-                            if own { emit_owner_guard(mut cg, cn.as_str(), inf.as_str()) }
+                            if own { emit_payload_guard(mut cg, cn.as_str(), inf.as_str(), slot) }
                         }
                         _ => {
                             let tmp = fresh_tmp(mut cg)
@@ -2418,6 +2483,7 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
                             d.push_str(rhs.as_str())
                             d.push_str(";\n")
                             emit_stmt(mut cg, d.as_str())
+                            if own { emit_payload_guard(mut cg, tmp.as_str(), inf.as_str(), slot) }
                             emit_pat_binds(prog, ast, mut cg, st_pat, tmp.as_str(), inf.as_str())
                         }
                     }
@@ -2428,9 +2494,10 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
                 let rv = emit_expr(prog, ast, mut cg, st_val, lt.as_str())
                 let op = lower_assign_op_to_bin(st_op)
                 let mut line = String.from("  ")
-                if op == NO_NODE && requires_drop(cg.owners.as_slice(), lt.as_str()) && !cg.checked.payload_views[cg.mod_off + st_ex.to_usize()] {
+                if op == NO_NODE && requires_drop(cg.owners.as_slice(), lt.as_str()) && cg.checked.payload_views[cg.mod_off + st_ex.to_usize()] != "view" {
                     let saved = save_value(mut cg, lt.as_str(), rv.as_str())
-                    line.push_str(owner_helper(lt.as_str(), "_replace").as_str()); line.push_str("(&(")
+                    let slot = cg.mod_off + st_ex.to_usize()
+                    line.push_str(cleanup_helper(mut cg, lt.as_str(), slot, true).as_str()); line.push_str("(&(")
                     line.push_str(emit_borrowed(prog, ast, mut cg, st_ex, lt.as_str()).as_str())
                     line.push_str("), "); line.push_str(saved.as_str()); line.push_str(")")
                 } else if op == NO_NODE {
@@ -2949,7 +3016,16 @@ fn emit_callable(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, si: usi
 
 fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: str) -> String {
     let mark = cg.cleanup_count
-    let value = emit_borrowed(prog, ast, mut cg, eid, expected)
+    let mut value = emit_borrowed(prog, ast, mut cg, eid, expected)
+    // Move the projected field before a temporary parent is unwound. The
+    // remaining fields are still protected by the parent's cleanup guard.
+    if eid != NO_NODE && eid.to_usize() < ast.exprs.len() &&
+       match ast.exprs[eid.to_usize()].kind { .Path => true, .Field => true, _ => false } {
+        let binding = infer_ty(prog, ast, cg, eid, expected)
+        if requires_drop(cg.owners.as_slice(), binding.as_str()) && !projection_loan(ast, cg, eid) {
+            value = moved_slot(binding.as_str(), value.as_str())
+        }
+    }
     // Receiver temporaries belong to this expression. In particular, a
     // short-circuited operand may never register its guards at runtime.
     if cg.cleanup_count > mark {
@@ -2963,15 +3039,6 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
         let result = finish_scope(mut cg, mark, ty.as_str(), value.as_str())
         cg.cleanup_count = mark
         return result
-    }
-    if eid != NO_NODE && eid.to_usize() < ast.exprs.len() &&
-       match ast.exprs[eid.to_usize()].kind { .Path => true, .Field => true, _ => false } {
-        let binding = infer_ty(prog, ast, cg, eid, expected)
-        if !requires_drop(cg.owners.as_slice(), binding.as_str()) || projection_loan(ast, cg, eid) { return value }
-        let mut transfer = owner_helper(binding.as_str(), "_take")
-        transfer.push_str("(&(")
-        transfer.push_str(value.as_str()); transfer.push_str("))")
-        return transfer
     }
     value
 }
@@ -3095,7 +3162,8 @@ fn emit_value(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: s
                         if !cg.checked.receivers[site].has_self {
                             return emit_fn_call(prog, ast, mut cg, id, ast.exprs[eu].list_start, ast.exprs[eu].list_len)
                         }
-                        let base = emit_borrowed(prog, ast, mut cg, ast.exprs[eu].a, "unknown")
+                        let ty = cg.fns[id].param_tys[0usize].clone()
+                        let base = read_operand(prog, ast, mut cg, ast.exprs[eu].a, ty.as_str())
                         return emit_receiver(prog, ast, mut cg, id, base.as_str(), ast.exprs[eu].list_start, ast.exprs[eu].list_len)
                     }
                     None => return emit_fn_call(prog, ast, mut cg, id, ast.exprs[eu].list_start, ast.exprs[eu].list_len),
@@ -3358,7 +3426,7 @@ fn emit_value(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: s
             if bt.starts_with("Map<") {
                 return emit_ordered_call(prog, ast, mut cg, eu, bt.as_str(), expected)
             }
-            let base = emit_borrowed(prog, ast, mut cg, ea, "unknown")
+            let base = read_operand(prog, ast, mut cg, ea, bt.as_str())
             let view = slice_type(bt.as_str())
             register_ty(mut cg.reg, view.as_str())
             let receiver = borrow_view(bt.as_str(), base.as_str(), view.as_str())
@@ -3498,7 +3566,8 @@ fn emit_value(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: s
                             if !cg.checked.receivers[site].has_self {
                                 return emit_fn_call(prog, ast, mut cg, si, els, ell)
                             }
-                            let base = emit_borrowed(prog, ast, mut cg, ea, "unknown")
+                            let ty = cg.fns[si].param_tys[0usize].clone()
+                            let base = read_operand(prog, ast, mut cg, ea, ty.as_str())
                             return emit_receiver(prog, ast, mut cg, si, base.as_str(), els, ell)
                         }
                         None => return String.from("SLIME_UNRESOLVED_METHOD"),
@@ -3593,6 +3662,10 @@ fn emit_value(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: s
                 s.push_str(k.as_str()); s.push_str("++) "); s.push_str(tmp.as_str()); s.push_str(".ptr["); s.push_str(k.as_str()); s.push_str("] = ")
                 s.push_str(vt.as_str()); s.push_str(";\n")
                 emit_stmt(mut cg, s.as_str())
+                // Zero-length repetition still evaluates its initializer.
+                if al == "0" && requires_drop(cg.owners.as_slice(), et.as_str()) {
+                    emit_owner_guard(mut cg, vt.as_str(), et.as_str())
+                }
                 return tmp
             }
             let mut o = String.from("((")
@@ -4427,10 +4500,18 @@ fn emit_vector_access(prog: ResolvedProgram, ast: Ast, mut cg: Cg, base: str, ty
 // Plain buffers, tables and ordered collections own storage. Records
 // contain owners transitively through their declared fields.
 fn requires_drop(owners: [String], ty: str) -> bool {
+    if ty.starts_with("[") {
+        let (element, width) = split_array_ty(ty)
+        return width.len() > 0usize && requires_drop(owners, element.as_str())
+    }
     if ty.starts_with("Option<") { return requires_drop(owners, generic_inner(ty)) }
-    if ty.starts_with("Result<") {
-        let pair = split_top_comma(generic_inner(ty))
-        return pair.len() == 2usize && (requires_drop(owners, pair[0usize].as_str()) || requires_drop(owners, pair[1usize].as_str()))
+    let tuple = ty.starts_with("(") && ty.ends_with(")") && ty != "()"
+    if tuple || ty.starts_with("Result<") {
+        let fields = split_top_comma(if tuple { ty[1usize..ty.len() - 1usize] } else { generic_inner(ty) })
+        for i in 0usize..fields.len() {
+            if requires_drop(owners, fields[i].as_str()) { return true }
+        }
+        return false
     }
     ty == "String" || ty.starts_with("Vec<") || ty.starts_with("table<") || is_ordered(ty) || has_str(owners, ty)
 }
@@ -4607,7 +4688,7 @@ fn table_arg(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, pos: usize)
 fn projection_loan(ast: Ast, cg: Cg, eid: u32) -> bool {
     if eid == NO_NODE { return false }
     let eu = eid.to_usize()
-    if cg.checked.payload_views[cg.mod_off + eu] { return true }
+    if cg.checked.payload_views[cg.mod_off + eu] == "view" { return true }
     match ast.exprs[eu].kind {
         .Index => true,
         .Field => projection_loan(ast, cg, ast.exprs[eu].a),
@@ -4631,7 +4712,8 @@ fn read_operand(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, ty: str) 
         return temp
     }
     let saved = save_value(mut cg, ty, base.as_str())
-    emit_owner_guard(mut cg, saved.as_str(), ty)
+    let slot = cg.mod_off + eid.to_usize()
+    emit_payload_guard(mut cg, saved.as_str(), ty, slot)
     saved
 }
 
@@ -5298,7 +5380,12 @@ fn emit_receiver(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, base: s
         owner_reference(cg.owners.as_slice(), cg.fns[si].param_tys[0usize].as_str(), cg.fns[si].param_modes[0usize]) || match cg.fns[si].param_modes[0usize] { .Mut => true, _ => false }
     } else { false }
     if self_mut { o.push_str("&("); o.push_str(base); o.push_str(")") }
-    else { o.push_str(base) }
+    else if cg.fns[si].param_modes.len() > 0usize &&
+        match cg.fns[si].param_modes[0usize] { .Take => true, _ => false } &&
+        requires_drop(cg.owners.as_slice(), cg.fns[si].param_tys[0usize].as_str()) {
+        // The caller retains the guard but the callee now owns the value.
+        o.push_str(moved_slot(cg.fns[si].param_tys[0usize].as_str(), base).as_str())
+    } else { o.push_str(base) }
     let mut i = 0u32
     while i < ell {
         o.push_str(", ")
@@ -5758,7 +5845,7 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
     payload_owner(mut cg, mut buffers, "Option<String>")
     payload_owner(mut cg, mut buffers, "Result<Vec<u8>,IoError>")
     for index in 0usize..d_key.len() {
-        if d_kind[index] == 0u32 || d_kind[index] == 1u32 || d_kind[index] == 4u32 || d_kind[index] == 5u32 {
+        if d_kind[index] != 6u32 {
             payload_owner(mut cg, mut buffers, d_key[index].as_str())
         }
     }
