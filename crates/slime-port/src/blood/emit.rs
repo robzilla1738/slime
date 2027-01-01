@@ -390,9 +390,8 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
                     .collect();
                 match (base.as_str(), a.as_slice()) {
                     ("Vec",[elem]) if elem=="str" => "Vec<String>".into(),
-                    ("simd", [elem, lanes]) if elem == "i16" && lanes == "16" => "_Blood_i16x16".into(),
-                    ("simd", [elem, lanes]) if matches!(elem.as_str(), "u8" | "bool")
-                        && matches!(lanes.as_str(), "16" | "32") => format!("_Blood_{elem}x{lanes}"),
+                    ("simd", [elem, width]) if elem=="bool" && matches!(width.as_str(),"4" | "8" | "16" | "32" | "64") => format!("_Blood_{elem}x{width}"),
+                    ("simd", [elem, width]) if intrinsics::lanes(&format!("_Blood_{elem}x{width}")).is_some() => format!("_Blood_{elem}x{width}"),
                     _ => format!("{base}<{}>", a.join(", ")),
                 }
             }
@@ -2124,7 +2123,7 @@ impl BloodCtx<'_> {
             }
             Expr::Unary("try", inner, _) => self.infer_expr_type(inner),
             Expr::Unary("!", _, _) => Some("bool".to_owned()),
-            Expr::Unary("-", inner, _) | Expr::Paren(inner, _) => self.infer_expr_type(inner),
+            Expr::Unary("-" | "~", inner, _) | Expr::Paren(inner, _) => self.infer_expr_type(inner),
             Expr::Binary(op, lhs, rhs, _) => {
                 if let Some(t) = self.lane_result(op, lhs, rhs) { return Some(t); }
                 if matches!(*op, "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") {
@@ -2706,7 +2705,7 @@ impl BloodCtx<'_> {
                 }
                 "-" => format!("-{}", self.render_atom_if_bin(inner)),
                 "!" => format!("!{}", self.render_atom_if_bin(inner)),
-                "~" => format!("~{}", self.render_atom_if_bin(inner)),
+                "~" => self.not_lanes(inner).unwrap_or_else(||format!("~{}", self.render_atom_if_bin(inner))),
                 _ => self.render_expr(inner, None),
             },
             Expr::Binary(op, lhs, rhs, _) => self.render_binary(op, lhs, rhs, expected_ty),

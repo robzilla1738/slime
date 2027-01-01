@@ -10,10 +10,15 @@ pub(super) fn path(expr: &Expr) -> Option<String> {
     }
 }
 
-fn lanes(t: &str) -> Option<(usize, &'static str)> {
+pub(super) fn lanes(t: &str) -> Option<(usize, &'static str)> {
     match t {
         "_Blood_u8x16" => Some((16, "u8")),
         "_Blood_u8x32" => Some((32, "u8")),
+        "_Blood_u8x64" => Some((64, "u8")),
+        "_Blood_i8x32" => Some((32, "i8")),
+        "_Blood_i32x8" => Some((8, "i32")),
+        "_Blood_u32x4" => Some((4, "u32")),
+        "_Blood_u16x16" => Some((16, "u16")),
         "_Blood_i16x16" => Some((16, "i16")),
         "_Blood_f32x4" => Some((4, "f32")),
         "_Blood_f64x4" => Some((4, "f64")),
@@ -45,7 +50,12 @@ impl BloodCtx<'_> {
         }
         if let Some((n, elem)) = lanes(name) {
             self.declare(name, &format!("type {name} = [{elem}; {n}]"));
-        } else if matches!(name, "_Blood_boolx4" | "_Blood_boolx16" | "_Blood_boolx32") {
+        } else if name == "_Blood_boolx64" {
+            self.declare(name, &format!("type {name} = u64"));
+        } else if matches!(
+            name,
+            "_Blood_boolx8" | "_Blood_boolx4" | "_Blood_boolx16" | "_Blood_boolx32"
+        ) {
             self.declare(name, &format!("type {name} = u32"));
         } else if name == "_BloodRng" {
             self.declare(name, "struct _BloodRng { state: u64 }");
@@ -129,11 +139,18 @@ impl BloodCtx<'_> {
             ("std.bytes.Bytes", "with_capacity" | "zeroed" | "new" | "from_vec") => {
                 Some("Vec<u8>".into())
             }
+            ("std.simd.u8x16", "udot") => Some("_Blood_u32x4".into()),
+            ("std.simd.u8x32", "usdot") => Some("_Blood_i32x8".into()),
+            ("std.simd.boolx16", "splat") => Some("_Blood_boolx16".into()),
+            (class, "reduce_add") if class.starts_with("std.simd.") => {
+                lanes(&format!("_Blood_{}", &class[9..])).map(|(_, ty)| ty.into())
+            }
             ("std.simd.i16x16", "lane") => Some("i16".into()),
             (
-                "std.simd.u8x16" | "std.simd.u8x32" | "std.simd.i16x16",
-                "load" | "splat" | "swizzle" | "load_slice" | "widen_u8" | "max" | "select"
-                | "from_array",
+                "std.simd.u8x16" | "std.simd.u8x32" | "std.simd.u8x64" | "std.simd.i16x16"
+                | "std.simd.u16x16" | "std.simd.i8x32" | "std.simd.u32x4" | "std.simd.i32x8",
+                "popcount" | "alignr" | "load" | "splat" | "swizzle" | "load_slice" | "widen_u8"
+                | "max" | "select" | "from_array",
             ) => Some(format!("_Blood_{}", class.strip_prefix("std.simd.")?)),
             ("std.rand", "stream_bytes") => Some("Vec<u8>".into()),
             ("std.rand", "seeded") => Some("_BloodRng".into()),
@@ -169,7 +186,15 @@ impl BloodCtx<'_> {
                 Some("u64".into())
             }
             (_, "trailing_zeros" | "leading_zeros" | "count_ones") => self.infer_expr_type(owner),
-            (_, "bitmask") => Some("u32".into()),
+            (_, "bitmask") => Some(
+                if self.infer_expr_type(owner).as_deref() == Some("_Blood_boolx64") {
+                    "u64"
+                } else {
+                    "u32"
+                }
+                .into(),
+            ),
+            (_, "popcount" | "clear_lowest") => Some("u64".into()),
             _ => None,
         }
     }
@@ -184,6 +209,24 @@ impl BloodCtx<'_> {
             .and_then(lanes)
             .or_else(|| self.infer_expr_type(rhs).as_deref().and_then(lanes))?;
         Some(format!("_Blood_boolx{n}"))
+    }
+
+    pub(super) fn not_lanes(&mut self, value: &Expr) -> Option<String> {
+        let ty = self.infer_expr_type(value)?;
+        let (n, elem) = lanes(&ty)?;
+        let name = format!("_blood_not_{elem}x{n}");
+        self.declare_type(&ty);
+        self.declare(
+            &name,
+            &format!(
+                "fn {name}(input: {ty}) -> {ty} {{
+    let mut out = [0{elem}; {n}]
+    for i in 0usize..{n}usize {{ out[i] = ~input[i] }}
+    out
+}}"
+            ),
+        );
+        Some(format!("{name}({})", self.render_expr(value, None)))
     }
 
     pub(super) fn render_lanes(
@@ -209,9 +252,13 @@ impl BloodCtx<'_> {
             "&" => "and",
             "|" => "or",
             "^" => "xor",
+            "<<" => "shl",
+            ">>" => "shr",
             _ => return None,
         };
-        let expr = if !elem.starts_with('f') && matches!(op, "+" | "-" | "*") {
+        let expr = if matches!(op, "<<" | ">>") {
+            format!("a[i].wrapping_{name}(b[i].to_u32())")
+        } else if !elem.starts_with('f') && matches!(op, "+" | "-" | "*") {
             format!("a[i].wrapping_{name}(b[i])")
         } else {
             format!("a[i] {op} b[i]")
@@ -219,7 +266,8 @@ impl BloodCtx<'_> {
         let name = format!("_blood_{elem}_{name}{n}");
         let ty = format!("_Blood_{elem}x{n}");
         self.declare_type(&ty);
-        let body = if matches!(op, "&" | "|" | "^" | "+" | "-" | "*" | "/") {
+        let mask = if n > 32 { "u64" } else { "u32" };
+        let body = if matches!(op, "<<" | ">>" | "&" | "|" | "^" | "+" | "-" | "*" | "/") {
             let zero = if !elem.starts_with('f') { "0" } else { "0.0" };
             format!(
                 "fn {name}(a: {ty}, b: {ty}) -> {ty} {{
@@ -230,10 +278,10 @@ impl BloodCtx<'_> {
             )
         } else {
             format!(
-                "fn {name}(a: {ty}, b: {ty}) -> u32 {{
-    let mut bits = 0u32
+                "fn {name}(a: {ty}, b: {ty}) -> {mask} {{
+    let mut bits = 0{mask}
     for i in 0usize..{n}usize {{
-        if a[i] {op} b[i] {{ bits = bits | 1u32.wrapping_shl(i.to_u32()) }}
+        if a[i] {op} b[i] {{ bits = bits | 1{mask}.wrapping_shl(i.to_u32()) }}
     }}
     bits
 }}"
@@ -459,9 +507,22 @@ impl BloodCtx<'_> {
             );
             return Some(format!("{name}({})", self.render_expr(arg, Some(input))));
         }
+        if let ("std.simd.boolx16", "splat", [v]) = (class, method, args) {
+            return Some(format!(
+                "(if {} {{ 65535u32 }} else {{ 0u32 }})",
+                self.render_expr(&v.2, Some("bool"))
+            ));
+        }
         if matches!(
             class,
-            "std.simd.u8x16" | "std.simd.u8x32" | "std.simd.i16x16"
+            "std.simd.u8x16"
+                | "std.simd.u8x32"
+                | "std.simd.u8x64"
+                | "std.simd.i16x16"
+                | "std.simd.u16x16"
+                | "std.simd.i8x32"
+                | "std.simd.i32x8"
+                | "std.simd.u32x4"
         ) {
             let ty = format!("_Blood_{}", class.strip_prefix("std.simd.")?);
             let (n, elem) = lanes(&ty)?;
@@ -469,6 +530,116 @@ impl BloodCtx<'_> {
             let name = format!("_blood_{elem}_{method}{n}");
             let slice = format!("[{elem}]");
             return match (method, args) {
+                ("reduce_add", [v]) => {
+                    self.declare(
+                        &name,
+                        &format!(
+                            "fn {name}(v: {ty}) -> {elem} {{
+    let mut sum = 0{elem}
+    for i in 0usize..{n}usize {{ sum = sum.wrapping_add(v[i]) }}
+    sum
+}}"
+                        ),
+                    );
+                    Some(format!("{name}({})", self.render_expr(&v.2, None)))
+                }
+                ("popcount", [v]) if elem == "u8" => {
+                    self.declare(
+                        &name,
+                        &format!(
+                            "fn {name}(v: {ty}) -> {ty} {{
+    let mut out = [0u8; {n}]
+    for i in 0usize..{n}usize {{ out[i] = v[i].to_u32().count_ones().to_u8() }}
+    out
+}}"
+                        ),
+                    );
+                    Some(format!("{name}({})", self.render_expr(&v.2, None)))
+                }
+                ("alignr", [prev, curr, at]) if n == 16 && elem == "u8" => {
+                    self.declare(
+                        &name,
+                        &format!(
+                            "fn {name}(prev: {ty}, curr: {ty}, k: usize) -> {ty} {{
+    assert k <= 16usize
+    let mut out = [0u8; 16]
+    for i in 0usize..16usize {{
+        let j = i+k
+        out[i] = if j < 16usize {{ prev[j] }} else {{ curr[j-16usize] }}
+    }}
+    out
+}}"
+                        ),
+                    );
+                    Some(format!(
+                        "{name}({}, {}, {})",
+                        self.render_expr(&prev.2, None),
+                        self.render_expr(&curr.2, None),
+                        self.render_as_usize(&at.2)
+                    ))
+                }
+                ("udot" | "usdot", [acc, a, b]) if elem == "u8" => {
+                    let signed = method == "usdot";
+                    let wide = if signed { "i32" } else { "u32" };
+                    let small = if signed { "i8" } else { "u8" };
+                    let m = n / 4;
+                    self.declare(&name,&format!("fn {name}(acc: [{wide}; {m}], a:{ty}, b:[{small}; {n}]) -> [{wide}; {m}] {{
+    let mut sums = acc
+    for i in 0usize..{n}usize {{
+        let slot = i / 4usize
+        let product = a[i].to_{wide}() * b[i].to_{wide}()
+        sums[slot] = sums[slot].wrapping_add(product)
+    }}
+    sums
+}}"));
+                    Some(format!(
+                        "{name}({}, {}, {})",
+                        self.render_expr(&acc.2, None),
+                        self.render_expr(&a.2, None),
+                        self.render_expr(&b.2, None)
+                    ))
+                }
+                ("load", [b, at]) if elem == "u16" => {
+                    self.declare(
+                        &name,
+                        &format!(
+                            "fn {name}(b: [u8], at: usize) -> {ty} {{
+    let mut out = [0u16; {n}]
+    for i in 0usize..{n}usize {{
+        let pos = at + 2usize * i
+        out[i] = b[pos].to_u16() | (b[pos+1usize].to_u16() << 8u32)
+    }}
+    out
+}}"
+                        ),
+                    );
+                    Some(format!(
+                        "{name}({}, {})",
+                        self.render_expr(&b.2, Some("[u8]")),
+                        self.render_as_usize(&at.2)
+                    ))
+                }
+                ("store", [v, b, at]) if elem == "u16" => {
+                    self.declare(
+                        &name,
+                        &format!(
+                            "fn {name}(v:{ty}, mut dst:[u8], at:usize) {{
+    assert at <= dst.len() && dst.len()-at >= 32usize
+    for i in 0usize..{n}usize {{
+        let pos = at + 2usize * i
+        dst[pos] = (v[i] & 255u16).to_u8()
+        dst[pos+1usize] = (v[i] >> 8u32).to_u8()
+    }}
+}}"
+                        ),
+                    );
+                    Some(format!(
+                        "{name}({}, mut {}, {})",
+                        self.render_expr(&v.2, None),
+                        self.render_expr(&b.2, Some("[u8]")),
+                        self.render_as_usize(&at.2)
+                    ))
+                }
                 ("from_array" | "to_array", [v]) => {
                     Some(self.render_expr(&v.2, Some(&format!("[{elem}; {n}]"))))
                 }
@@ -900,9 +1071,26 @@ impl BloodCtx<'_> {
                 "{}.{method}().to_u64()",
                 self.render_expr(owner, None)
             )),
-            ("_Blood_boolx4" | "_Blood_boolx16" | "_Blood_boolx32", "bitmask", []) => {
-                Some(self.render_expr(owner, None))
+            ("u64", "popcount", []) => Some(format!(
+                "{}.count_ones().to_u64()",
+                self.render_expr(owner, None)
+            )),
+            ("u64", "clear_lowest", []) => {
+                self.declare(
+                    "clear_lowest",
+                    "fn _blood_clear_lowest(x:u64) -> u64 { x & x.wrapping_sub(1u64) }",
+                );
+                Some(format!(
+                    "_blood_clear_lowest({})",
+                    self.render_expr(owner, None)
+                ))
             }
+            (
+                "_Blood_boolx4" | "_Blood_boolx8" | "_Blood_boolx16" | "_Blood_boolx32"
+                | "_Blood_boolx64",
+                "bitmask",
+                [],
+            ) => Some(self.render_expr(owner, None)),
             ("_BloodRng", "unit" | "unit_f32", []) => {
                 self.declare("next", NEXT);
                 let (shift, ty, scale) = if method == "unit" {
