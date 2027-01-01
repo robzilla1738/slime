@@ -3,75 +3,7 @@
 
 use super.common.{MediaError, media_err}
 
-struct Range {
-    bytes: Vec<u8>,
-    pos: usize,
-    value: u64,
-    width: u64,
-    carry: u64,
-}
-
-impl Range {
-    fn new(data: [u8]) -> Range {
-        let mut bytes: Vec<u8> = Vec.with_capacity(data.len())
-        for i in 0usize..data.len() { bytes.push(data[i]) }
-        let first = bytes[0usize].to_u64()
-        let mut r = Range {
-            bytes: bytes, pos: 1usize, value: 127u64 - (first >> 1u32),
-            width: 128u64, carry: first & 1u64,
-        }
-        r.normalize()
-        r
-    }
-
-    fn normalize(mut self) {
-        while self.width <= 8388608u64 {
-            // RFC 6716 sections 4.1.2.1 and 5.1.5 allow the encoder to
-            // omit trailing zero bytes. The frame bounds the symbol count.
-            let next = if self.pos < self.bytes.len() { self.bytes[self.pos].to_u64() } else { 0u64 }
-            self.pos += 1usize
-            let byte = (self.carry << 7u32) + (next >> 1u32)
-            self.carry = next & 1u64
-            self.value = (self.value << 8u32) + (255u64 - byte)
-            self.width = self.width << 8u32
-        }
-    }
-
-    fn symbol(mut self, pdf: [u32], start: usize) -> usize {
-        let unit = self.width >> 8u32
-        let mut k = start
-        let mut high = 256u64
-        loop {
-            let low = high - pdf[k].to_u64()
-            if self.value >= unit * low {
-                self.value -= unit * low
-                self.width = if high == 256u64 { self.width - unit * low } else { (high - low) * unit }
-                self.normalize()
-                return k - start
-            }
-            high = low
-            k += 1usize
-        }
-    }
-
-    // SILK tables use a total of 256 even for uniform symbols.
-    // Dividing width by n directly would round the interval differently.
-    fn uniform(mut self, n: u64) -> usize {
-        let unit = (self.width >> 8u32) * (256u64 / n)
-        let reversed = self.value / unit
-        if reversed >= n - 1u64 {
-            let amount = unit * (n - 1u64)
-            self.value -= amount
-            self.width -= amount
-            self.normalize()
-            return 0usize
-        }
-        self.value -= reversed * unit
-        self.width = unit
-        self.normalize()
-        (n - 1u64 - reversed).to_usize()
-    }
-}
+use super.opus_range.{Range}
 
 fn clamp(x: i32, lo: i32, hi: i32) -> i32 {
     if x < lo { lo } else if x > hi { hi } else { x }
@@ -903,7 +835,6 @@ fn read_redundancy(mut r: Range, rate: usize, frames: usize, subframes: usize,
 
 pub struct SilkDecoder {
     pub khz: usize,
-    pub samples: Vec<f32>,
     mid: Channel,
     side: Channel,
     previous: [f64; 2],
@@ -913,13 +844,13 @@ pub struct SilkDecoder {
 
 impl SilkDecoder {
     pub fn new() -> SilkDecoder {
-        SilkDecoder { khz: 0usize, samples: Vec.new(), mid: Channel.new(0usize), side: Channel.new(0usize),
+        SilkDecoder { khz: 0usize, mid: Channel.new(0usize), side: Channel.new(0usize),
                       previous: [0.0f64; 2], mid_delay: [0.0f64; 2], side_delay: 0.0f64 }
     }
 
     // Both mono and stereo have one sample of delay so packet channel
     // transitions preserve alignment. The predictor fades over 8 ms.
-    fn unmix(mut self, weights: [f64; 2], stereo: bool, channels: usize, count: usize) {
+    fn unmix(mut self, weights: [f64; 2], stereo: bool, channels: usize, count: usize, mut pcm: Vec<f32>) {
         let ramp = 8usize * self.khz
         for i in 0usize..count {
             let mid = self.mid_delay[1usize]
@@ -938,17 +869,16 @@ impl SilkDecoder {
                 self.side_delay = 0.0f64
             }
             if channels == 2usize {
-                self.samples.push(saturate(mid + side).to_f32())
-                self.samples.push(saturate(mid - side).to_f32())
+                pcm.push(saturate(mid + side).to_f32())
+                pcm.push(saturate(mid - side).to_f32())
             } else {
-                self.samples.push(mid.to_f32())
+                pcm.push(mid.to_f32())
             }
         }
         self.previous = weights
     }
 
-    pub fn decode(mut self, data: [u8], rate: usize, duration_ms: usize, stereo: bool, channels: usize) -> Result<(), MediaError> {
-        if data.len() < 2usize || data.len() > 1275usize { return Err(media_err(.InvalidData, 0usize, 1050u32)) }
+    pub fn decode(mut self, mut r: Range, rate: usize, duration_ms: usize, stereo: bool, channels: usize, mut pcm: Vec<f32>) -> Result<(), MediaError> {
         if (rate != 8usize && rate != 12usize && rate != 16usize) ||
            (self.khz != 0usize && self.khz != rate) ||
            (duration_ms != 10usize && duration_ms != 20usize && duration_ms != 40usize && duration_ms != 60usize) {
@@ -959,7 +889,6 @@ impl SilkDecoder {
         self.side.khz = rate
         let frames = if duration_ms == 10usize { 1usize } else { duration_ms / 20usize }
         let subframes = if duration_ms == 10usize { 2usize } else { 4usize }
-        let mut r = Range.new(data)
         let mut vad = [false; 3]
         let mut side_vad = [false; 3]
         for i in 0usize..frames { vad[i] = r.uniform(2u64) != 0usize }
@@ -984,8 +913,73 @@ impl SilkDecoder {
             } else if self.side.coded {
                 self.side = Channel.new(rate)
             }
-            self.unmix(weights, stereo, channels, subframes * rate * 5usize)
+            self.unmix(weights, stereo, channels, subframes * rate * 5usize, mut pcm)
         }
         Ok(())
+    }
+}
+
+// Native SILK to the common 48 kHz timeline. Each channel has its own
+// delay, two all-pass branches and a polyphase interpolation filter.
+pub struct Wideband {
+    delay: [f64; 14],
+    state: [f64; 12],
+    taps: [f64; 16],
+    cursor: usize,
+}
+
+impl Wideband {
+    pub fn new() -> Wideband {
+        Wideband { delay: [0.0f64; 14], state: [0.0f64; 12], taps: [0.0f64; 16], cursor: 0usize }
+    }
+
+    pub fn mix(mut self, input: [f32], channels: usize, rate: usize, mut output: Vec<f32>, start: usize) {
+        let poles = [1746i32,14986i32,39083i32,6854i32,25769i32,55542i32]
+        let ratio = 48usize / rate
+        let delay = if rate == 16usize { 7usize } else if rate == 12usize { 4usize } else { 0usize }
+        let coefficients = [189i32,-600i32,617i32,30567i32,117i32,-159i32,-1070i32,29704i32,
+                            52i32,221i32,-2392i32,28276i32,-4i32,529i32,-3350i32,26341i32,
+                            -48i32,758i32,-3956i32,23973i32,-80i32,905i32,-4235i32,21254i32,
+                            -99i32,972i32,-4222i32,18278i32,-107i32,967i32,-3957i32,15143i32,
+                            -103i32,896i32,-3487i32,11950i32,-91i32,773i32,-2865i32,8798i32,
+                            -71i32,611i32,-2143i32,5784i32,-46i32,425i32,-1375i32,2996i32]
+        for i in 0usize..(input.len() / channels) {
+            for c in 0usize..channels {
+                let index = c * 7usize + self.cursor
+                let sample = if delay == 0usize { input[channels * i + c].to_f64() } else { self.delay[index] }
+                self.delay[index] = input[channels * i + c].to_f64()
+                let base = c * 8usize
+                let mut pair = [0.0f64; 2]
+                for phase in 0usize..2usize {
+                    let branch = phase * 3usize
+                    let mut x = sample
+                    for k in branch..(branch + 3usize) {
+                        let j = c * 6usize + k
+                        let diff = (x - self.state[j]) * poles[k].to_f64() / 65536.0f64
+                        let y = self.state[j] + diff
+                        self.state[j] = x + diff
+                        x = y
+                    }
+                    pair[phase] = saturate(x)
+                }
+                for phase in 0usize..ratio {
+                    let index12 = 24usize * phase / ratio
+                    let row = index12 % 12usize
+                    let mut value = 0.0f64
+                    for k in 0usize..8usize {
+                        let off = k + index12 / 12usize
+                        let tap = if off < 8usize { self.taps[base + off] } else { pair[0usize] }
+                        let coeff = if k < 4usize { 4usize * row + k } else { (11usize - row) * 4usize + 7usize - k }
+                        value += tap * coefficients[coeff].to_f64()
+                    }
+                    let dst = start + (i * ratio + phase) * channels + c
+                    output[dst] += saturate(value / 32768.0f64).to_f32()
+                }
+                for j in 0usize..6usize { self.taps[base + j] = self.taps[base + 2usize + j] }
+                self.taps[base + 6usize] = pair[0usize]
+                self.taps[base + 7usize] = pair[1usize]
+            }
+            if delay != 0usize { self.cursor = (self.cursor + 1usize) % delay }
+        }
     }
 }

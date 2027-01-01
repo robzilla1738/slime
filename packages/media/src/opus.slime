@@ -1,8 +1,10 @@
 //! Ogg container parser (with strict Ogg CRC-32 verification) and RFC 7845 /
 //! RFC 6716 Opus header, `OpusTags`, and TOC packet framing parser.
-//! Native-rate SILK synthesis and granule trimming.
+//! SILK, Hybrid and CELT synthesis, mode transitions and granule trimming.
 
-use super.silk.{SilkDecoder}
+use super.silk.{SilkDecoder, Wideband}
+use super.celt.{CeltDecoder, window}
+use super.opus_range.{Range}
 
 use super.common.{
     MediaError, MediaLimits, AudioPcm, media_err,
@@ -221,31 +223,125 @@ fn packet_layout(pkt: [u8], offset: usize, mut layout: Layout) -> Result<OpusPac
 
 /// Parses an Ogg/Opus file verifying every page's Ogg CRC-32, `OpusHead`, `OpusTags`, and packet TOCs.
 pub fn probe_opus_ogg(data: [u8], limits: MediaLimits) -> Result<OpusStreamInfo, MediaError> {
-    let mut decoder = SilkDecoder.new()
+    let mut decoder = Decoder.new()
     walk_ogg(data, limits, false, mut decoder)
 }
 
-fn decode_packet(packet: [u8], head: OpusHead, limits: MediaLimits, offset: usize, mut decoder: SilkDecoder) -> Result<(), MediaError> {
+struct Decoder {
+    silk: SilkDecoder,
+    celt: CeltDecoder,
+    up: Wideband,
+    previous: u8,
+    primed: bool,
+    khz: usize,
+    samples: Vec<f32>,
+}
+
+impl Decoder {
+    fn new() -> Decoder {
+        Decoder { silk: SilkDecoder.new(), celt: CeltDecoder.new(), up: Wideband.new(), previous: 0u8, primed: false, khz: 0usize, samples: Vec.new() }
+    }
+
+    fn decode(mut self, data: [u8], info: OpusPacketInfo, channels: usize) -> Result<(), MediaError> {
+        if data.len() < 2usize { return Err(media_err(.Truncated, 0usize, 1046u32)) }
+        let mut r = Range.new(data)
+        let ms = info.frame_duration_us.to_usize() / 1000usize
+        if self.khz != 48usize {
+            return self.silk.decode(mut r, self.khz, ms, info.stereo, channels, mut self.samples)
+        }
+        let mode = if info.config < 12u8 { 1u8 } else if info.config < 16u8 { 2u8 } else { 3u8 }
+        let end = if info.bandwidth_khz == 4u8 { 13usize } else if info.bandwidth_khz <= 8u8 { 17usize }
+                  else if info.bandwidth_khz == 12u8 { 19usize } else { 21usize }
+        let mut low: Vec<f32> = Vec.new()
+        let rate = if mode == 1u8 { info.bandwidth_khz.to_usize() * 2usize } else { 16usize }
+        let start = self.samples.len()
+        let mut red: Vec<f32> = Vec.new()
+        let mut prefix = false
+        let mut split = data.len()
+        if mode != 3u8 {
+            if self.previous == 3u8 || self.silk.khz != rate {
+                self.silk = SilkDecoder.new()
+                self.up = Wideband.new()
+            }
+            self.silk.decode(mut r, rate, ms, info.stereo, channels, mut low)?
+            // A redundant 5 ms CELT frame may precede or follow the
+            // transition. Only Hybrid signals its length explicitly.
+            if (mode == 1u8 && r.tell() + 17i32 <= r.budget()) ||
+               (mode == 2u8 && r.tell() + 37i32 <= r.budget() && r.flag(12i32)) {
+                prefix = r.flag(1i32)
+                let bytes = if mode == 2u8 { r.index(256u64).to_usize() + 2usize }
+                            else { data.len() - ((r.tell() + 7i32) / 8i32).to_usize() }
+                if bytes < 2usize || bytes + ((r.tell() + 7i32) / 8i32).to_usize() > data.len() {
+                    return Err(media_err(.InvalidData, 0usize, 1048u32))
+                }
+                split -= bytes
+                r.restrict(split)
+                if prefix {
+                    let mut transition = Range.new(data[split..data.len()])
+                    self.celt.decode(mut transition, 1i32, info.stereo, 0usize, end, channels, mut red)?
+                }
+            }
+        }
+        if mode == 1u8 {
+            if self.previous == 2u8 && !(prefix && self.primed) {
+                let silent = [255u8,255u8]
+                let mut fade = Range.new(silent)
+                self.celt.decode(mut fade, 0i32, info.stereo, 0usize, end, channels, mut self.samples)?
+            }
+            while self.samples.len() < start + ms * 48usize * channels { self.samples.push(0.0f32) }
+        } else {
+            if self.previous != 0u8 && self.previous != mode && !self.primed { self.celt = CeltDecoder.new() }
+            let lm = if mode == 3u8 { (info.config & 3u8).to_i32() } else if ms == 10usize { 2i32 } else { 3i32 }
+            let first = if mode == 2u8 { 17usize } else { 0usize }
+            self.celt.decode(mut r, lm, info.stereo, first, end, channels, mut self.samples)?
+        }
+        if mode != 3u8 { self.up.mix(low.as_slice(), channels, rate, mut self.samples, start) }
+        let suffix = split < data.len() && !prefix
+        if suffix {
+            self.celt = CeltDecoder.new()
+            let mut transition = Range.new(data[split..data.len()])
+            self.celt.decode(mut transition, 1i32, info.stereo, 0usize, end, channels, mut red)?
+        }
+        if suffix || (prefix && (self.previous != 1u8 || self.primed)) {
+            self.crossfade(red.as_slice(), start, channels, prefix)
+        }
+        self.previous = mode
+        self.primed = suffix
+        Ok(())
+    }
+
+    fn crossfade(mut self, red: [f32], start: usize, channels: usize, prefix: bool) {
+        let size = 120usize * channels
+        let base = if prefix { start + size } else { self.samples.len() - size }
+        for i in 0usize..size {
+            if prefix { self.samples[start + i] = red[i] }
+            let w = window(i / channels).to_f32()
+            let share = if prefix { 1.0f32 - w * w } else { w * w }
+            self.samples[base + i] = self.samples[base + i] * (1.0f32 - share) + red[size + i] * share
+        }
+    }
+}
+
+fn decode_packet(packet: [u8], head: OpusHead, limits: MediaLimits, offset: usize, mut decoder: Decoder) -> Result<(), MediaError> {
     let mut layout = Layout { start: 0usize, sizes: [0usize; 48] }
     let info = packet_layout(packet, offset, mut layout)?
-    if info.config >= 12u8 { return Err(media_err(.UnsupportedCodec, offset, 1040u32)) }
     if head.mapping_family != 0u8 {
         return Err(media_err(.UnsupportedFeature, offset, 1040u32))
     }
-    let rate = info.bandwidth_khz.to_usize() * 2usize
-    let ms = info.frame_duration_us.to_usize() / 1000usize
-    let count = checked_add_usize(decoder.samples.len() / head.channels.to_usize(), rate * ms * info.frame_count, offset)?
+    let rate = decoder.khz
+    let size = info.frame_duration_us.to_usize() * rate / 1000usize
+    let count = checked_add_usize(decoder.samples.len() / head.channels.to_usize(), size * info.frame_count, offset)?
     let _ = validate_audio_samples(rate.to_u32() * 1000u32, head.channels.to_u32(), count.to_u64(), limits, offset)?
     let mut pos = layout.start
     for i in 0usize..info.frame_count {
         let end = pos + layout.sizes[i]
-        decoder.decode(packet[pos..end], rate, ms, info.stereo, head.channels.to_usize())?
+        decoder.decode(packet[pos..end], info, head.channels.to_usize())?
         pos = end
     }
     Ok(())
 }
 
-fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: SilkDecoder) -> Result<OpusStreamInfo, MediaError> {
+fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder) -> Result<OpusStreamInfo, MediaError> {
     if data.len() == 0usize {
         return Err(media_err(.Empty, 0usize, 1020u32))
     }
@@ -381,7 +477,10 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: SilkDeco
                 } else if decode {
                     decode_packet(pending_pkt.as_slice(), head, limits, bp, mut decoder)?
                 } else {
-                    let _ = parse_opus_packet(pending_pkt.as_slice(), bp)?
+                    let info = parse_opus_packet(pending_pkt.as_slice(), bp)?
+                    let rate = if info.config >= 12u8 { 48usize } else { info.bandwidth_khz.to_usize() * 2usize }
+                    if decoder.khz == 0usize { decoder.khz = rate }
+                    else if decoder.khz != rate { decoder.khz = 48usize }
                 }
                 pending_pkt = Vec.new()
             }
@@ -406,9 +505,12 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: SilkDeco
     })
 }
 
-/// Decodes SILK at 8, 12, or 16 kHz. Ogg positions always count 48 kHz ticks.
+/// Decodes SILK at 8, 12, or 16 kHz, and CELT, Hybrid or mixed modes at 48 kHz. Ogg positions always count 48 kHz ticks.
 pub fn decode_opus_ogg(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaError> {
-    let mut decoder = SilkDecoder.new()
+    let mut decoder = Decoder.new()
+    // Resolve a common output clock before allocating any PCM. A stream
+    // containing only one SILK rate keeps its native-rate representation.
+    let _ = walk_ogg(data, limits, false, mut decoder)?
     let info = walk_ogg(data, limits, true, mut decoder)?
     let channels = info.head.channels.to_usize()
     let rate = decoder.khz.to_u64()
@@ -420,7 +522,7 @@ pub fn decode_opus_ogg(data: [u8], limits: MediaLimits) -> Result<AudioPcm, Medi
     let end = (info.last_granule * rate / 48u64).to_usize()
     let count = (end - start) * channels
     // RFC 6716 section 4.2.9, native-rate delay from the reference resampler.
-    let delay = if rate == 8u64 { 4usize } else if rate == 12u64 { 9usize } else { 12usize }
+    let delay = if rate == 8u64 { 4usize } else if rate == 12u64 { 9usize } else if rate == 16u64 { 12usize } else { 0usize }
     let gain = pow(10.0f64, info.head.output_gain_q8.to_f64() / 5120.0f64).to_f32()
     // Trim in place. If pre-skip is shorter than the decoder delay, copy
     // backwards to preserve the unread samples while inserting silence.

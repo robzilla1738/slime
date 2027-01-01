@@ -16,6 +16,8 @@ pub mod wav
 pub mod flac
 pub mod mp3_tables
 pub mod mp3
+mod opus_range
+mod celt
 mod silk
 pub mod opus
 pub mod video
@@ -274,4 +276,41 @@ test "SILK sample and allocation limits apply before trimming" {
     for i in 0usize..5usize { assert pcm.samples[i] == 0.0f32 }
     assert pcm.samples[64usize] >= -0.2100454f32 && pcm.samples[64usize] <= -0.2080454f32
     assert pcm.samples[101usize] >= 0.0348887f32 && pcm.samples[101usize] <= 0.0368887f32
+}
+
+test "CELT overlap and 48 kHz capacity" {
+    // Two libopus 2.5 ms packets from a 570 Hz sine, with 120 pre-skip samples.
+    let input = [
+        79u8, 103u8, 103u8, 83u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 27u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 132u8, 43u8,
+        65u8, 103u8, 1u8, 19u8, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8,
+        1u8, 1u8, 120u8, 0u8, 128u8, 187u8, 0u8, 0u8, 0u8, 0u8, 0u8, 79u8,
+        103u8, 103u8, 83u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 27u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 141u8, 130u8, 75u8,
+        72u8, 1u8, 16u8, 79u8, 112u8, 117u8, 115u8, 84u8, 97u8, 103u8, 115u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 79u8, 103u8, 103u8, 83u8, 0u8,
+        0u8, 120u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 27u8, 0u8, 0u8,
+        0u8, 2u8, 0u8, 0u8, 0u8, 6u8, 124u8, 162u8, 72u8, 1u8, 45u8, 224u8,
+        115u8, 24u8, 121u8, 65u8, 163u8, 198u8, 245u8, 212u8, 105u8, 221u8, 186u8, 156u8,
+        104u8, 157u8, 168u8, 9u8, 172u8, 30u8, 155u8, 10u8, 193u8, 244u8, 172u8, 252u8,
+        255u8, 194u8, 186u8, 205u8, 228u8, 89u8, 81u8, 151u8, 40u8, 138u8, 185u8, 204u8,
+        55u8, 152u8, 10u8, 230u8, 7u8, 119u8, 254u8, 246u8, 79u8, 103u8, 103u8, 83u8,
+        0u8, 4u8, 240u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 27u8, 0u8,
+        0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 101u8, 199u8, 103u8, 227u8, 1u8, 38u8,
+        224u8, 180u8, 209u8, 162u8, 109u8, 104u8, 243u8, 233u8, 55u8, 15u8, 254u8, 223u8,
+        218u8, 226u8, 141u8, 150u8, 209u8, 123u8, 74u8, 164u8, 18u8, 135u8, 239u8, 128u8,
+        18u8, 209u8, 84u8, 230u8, 182u8, 5u8, 132u8, 123u8, 58u8, 222u8, 126u8, 9u8,
+        151u8, 213u8,
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_sample_rate = 47999u32
+    assert opus.decode_opus_ogg(input, limits).is_err()
+    limits.max_sample_rate = 48000u32
+    limits.max_output_bytes = 959usize
+    assert opus.decode_opus_ogg(input, limits).is_err()
+    limits.max_output_bytes = 960usize
+    let pcm = opus.decode_opus_ogg(input, limits)?
+    assert pcm.sample_rate == 48000u32 && pcm.frames == 120u64 && pcm.samples.len() == 120usize
+    assert pcm.samples[16usize] > 0.1187170f32 && pcm.samples[16usize] < 0.1189170f32
+    assert pcm.samples[96usize] > 0.0970549f32 && pcm.samples[96usize] < 0.0972549f32
 }
