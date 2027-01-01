@@ -10,6 +10,8 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <math.h>
+#include <float.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -487,6 +489,85 @@ static uint64_t slime_fnv1a_bytes(const uint8_t *p, size_t n) {
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+/* Parse only finite decimal input. strtof rounds a decimal directly to f32. */
+#define SLIME_PARSE_FLOAT(name, type, parse)                                     \
+    typedef struct { uint8_t tag; type ok; int32_t err; } slime_res_##name;      \
+    static inline slime_res_##name slime_parse_##name(slime_str s) {             \
+        slime_res_##name result = { .tag = 1 };                                 \
+        if (!s.len || s.len == SIZE_MAX) return result;                          \
+        for (size_t i = 0; i < s.len; ++i) {                                    \
+            uint8_t c = s.ptr[i];                                                \
+            if (!(c >= '0' && c <= '9') && c != '+' && c != '-' && c != '.' &&  \
+                c != 'e' && c != 'E') return result;                             \
+        }                                                                        \
+        char *text = slime_xmalloc(s.len + 1);                                     \
+        memcpy(text, s.ptr, s.len);                                              \
+        text[s.len] = 0;                                                         \
+        char *end;                                                               \
+        type number = parse(text, &end);                                         \
+        if (end == text + s.len && isfinite(number)) {                           \
+            result.tag = 0;                                                      \
+            result.ok = number;                                                  \
+        }                                                                        \
+        free(text);                                                              \
+        return result;                                                           \
+    }
+SLIME_PARSE_FLOAT(f32, float, strtof)
+SLIME_PARSE_FLOAT(f64, double, strtod)
+
+/* Find the shortest decimal precision which round-trips at the source
+ * width, then expand the exponent to Slime's plain decimal spelling.
+ * The longest possible rendering here is a negative f64 subnormal. */
+static size_t slime_format_float(char out[384], double value, bool single) {
+    if (isnan(value)) return (size_t)snprintf(out, 384, "NaN");
+    if (isinf(value)) return (size_t)snprintf(out, 384, "%sInf", signbit(value) ? "-" : "");
+    char digits[32];
+    int limit = single ? FLT_DECIMAL_DIG : DBL_DECIMAL_DIG;
+    for (int precision = 1; precision <= limit; ++precision) {
+        int n = snprintf(digits, sizeof(digits), "%.*g", precision, value);
+        if (n < 0 || (size_t)n >= sizeof(digits)) slime_trap("float formatting failed");
+        double parsed = single ? (double)strtof(digits, NULL) : strtod(digits, NULL);
+        if (parsed == value) break;
+    }
+    const char *exponent = strchr(digits, 'e');
+    if (!exponent) {
+        size_t n = strlen(digits);
+        memcpy(out, digits, n);
+        return n;
+    }
+    int point = 1 + atoi(exponent + 1);
+    char *dest = out;
+    const char *src = digits;
+    if (*src == '-') { *dest++ = '-'; ++src; }
+    if (point <= 0) {
+        *dest++ = '0';
+        *dest++ = '.';
+        for (int i = point; i < 0; ++i) *dest++ = '0';
+    }
+    int pos = 0;
+    for (; src < exponent; ++src) {
+        if (*src == '.') continue;
+        if (pos == point && point > 0) *dest++ = '.';
+        *dest++ = *src;
+        ++pos;
+    }
+    while (pos++ < point) *dest++ = '0';
+    return (size_t)(dest - out);
+}
+
+static inline slime_string slime_float_string(double value, bool single) {
+    char text[384];
+    size_t len = slime_format_float(text, value, single);
+    return slime_string_from(slime_str_lit(text, len));
+}
+
+static inline void slime_print_float(double value, bool single, bool newline) {
+    char text[384];
+    size_t len = slime_format_float(text, value, single);
+    fwrite(text, 1, len, stdout);
+    if (newline) fputc('\n', stdout);
 }
 
 /* Console & printing */

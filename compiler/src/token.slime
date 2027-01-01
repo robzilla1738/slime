@@ -569,3 +569,14 @@ fn push_hex_byte(mut out: String, b: u8) {
     push_hex_digit(mut out, (b >> 4u32) & 0xfu8)
     push_hex_digit(mut out, b & 0xfu8)
 }
+
+pub fn strip_underscores(s: str) -> String {
+    let mut o = String.new()
+    let b = s.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] != 95u8 { let _ = o.push_scalar(b[i].to_u32()) }
+        i += 1usize
+    }
+    o
+}

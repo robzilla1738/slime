@@ -510,6 +510,7 @@ fn builtin_method_ret(recv: str, method: str) -> Option<String> {
     if method == "to_isize" { return Some(String.from("isize")) }
     if method == "to_f32" { return Some(String.from("f32")) }
     if method == "to_f64" { return Some(String.from("f64")) }
+    if method == "to_string" && (is_float_ty(recv) || recv == "float") { return Some(String.from("String")) }
     if method.starts_with("wrapping_to_") { return Some(String.from(method[12usize..method.len()])) }
     if method.starts_with("saturating_") || method.starts_with("wrapping_") { return Some(String.from(recv)) }
     if method == "clone" { return Some(String.from(recv)) }
@@ -925,6 +926,23 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             let ae = ai + ell.to_usize()
             while ai < ae { let _ = check_expr(prog, ast, mut ctx, ast.call_args[ai].value, "unknown"); ai += 1usize }
             let m = etext.as_str()
+            if (base_ty == "f32" || base_ty == "f64" || base_ty == "float") && m.starts_with("to_") {
+                let target = m[3usize..m.len()]
+                if is_int_ty(target) && target != "i32" && target != "i64" && target != "u32" && target != "u64" {
+                    ctx.diags.push(diag_new("E0310", "unsupported floating-point conversion", est, een))
+                }
+            }
+            if base_ty == "str" && m == "parse" && ast.exprs[eu].ty_len == 1u32 {
+                let ty_id = ast.ty_ids[ast.exprs[eu].ty_start.to_usize()]
+                let parsed = ty_to_str(ast, ty_id)
+                if parsed == "f32" || parsed == "f64" {
+                    ty = String.from("Result<")
+                    ty.push_str(parsed.as_str())
+                    ty.push_str(",FmtError>")
+                    set_expr_ty(mut ctx, eid, ty.as_str())
+                    return ty
+                }
+            }
             match cap_call_ret(base_ty.as_str(), m) {
                 Some(rt) => { ty = rt }
                 None => match builtin_method_ret(base_ty.as_str(), m) {

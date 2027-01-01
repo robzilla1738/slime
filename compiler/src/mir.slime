@@ -757,7 +757,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             let suffix = if esuf.len() > 0usize { esuf } else { ety }
             push_op(mut c, MirOp { kind: .IntLit, text: full, suffix: suffix, bool_val: false, u32_val: 0u32 })
         }
-        .Float => push_op(mut c, MirOp { kind: .FloatLit, text: etext, suffix: esuf, bool_val: false, u32_val: 0u32 }),
+        .Float => push_op(mut c, MirOp { kind: .FloatLit, text: etext, suffix: ety, bool_val: false, u32_val: 0u32 }),
         .Bool => push_op(mut c, MirOp { kind: .BoolLit, text: String.new(), suffix: String.new(), bool_val: ebool, u32_val: 0u32 }),
         .Str => push_op(mut c, MirOp { kind: .StrLit, text: etext, suffix: String.new(), bool_val: false, u32_val: 0u32 }),
         .RawStr => push_op(mut c, MirOp { kind: .StrLit, text: etext, suffix: String.new(), bool_val: false, u32_val: 0u32 }),
