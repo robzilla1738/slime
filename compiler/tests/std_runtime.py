@@ -106,6 +106,36 @@ class Runtime(unittest.TestCase):
         ]:
             self.vm_test(Path("std") / (module + ".slime"), count)
 
+    def test_mutable_ranges(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            src = Path(work) / "slices.slime"
+            src.write_text("""
+                fn increment(mut xs: [i32]) {
+                    for i in 0usize..xs.len() { xs[i] += 2 }
+                }
+                fn digits(r: Range<i32>) -> i32 {
+                    let mut out = 0
+                    for i in r { out = 10 * out + i }
+                    out
+                }
+                test "mutable range writes are restricted to the selected rows" {
+                    let mut values = [1i32, 2, 3, 4, 5]
+                    increment(mut values[1usize..4usize])
+                    assert values[0usize] == 1 && values[4usize] == 5
+                    assert values[1usize] == 4 && values[3usize] == 6
+                    let mut v: Vec<i32> = Vec.new()
+                    v.push(7)
+                    increment(mut v.as_mut_slice())
+                    assert v[0usize] == 9
+                }
+                test "ranges retain bounds and traversal direction" {
+                    assert digits(2..5) == 234
+                    assert digits((2..=4).rev()) == 432
+                    assert digits(5..2) == 0
+                }
+            """)
+            self.vm_test(src, 2)
+
     def vm_test(self, file, wanted):
         for key in ("SLIME", "Z03_SLIMEC"):
             with self.subTest(compiler=key, file=file):
