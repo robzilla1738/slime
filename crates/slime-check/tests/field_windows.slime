@@ -1,0 +1,22 @@
+struct TwoRows { left: Vec<i32>, right: Vec<i32> }
+fn touch(mut a: [i32], mut b: [i32]) {
+    a[0usize] = 12i32
+    b[1usize] = 25i32
+}
+fn write(mut rows: TwoRows) {
+    let mut ra = rows.left.as_mut_slice()
+    let mut rb = rows.right.as_mut_slice()
+    let lo=0usize
+    let hi=2usize
+    touch(mut ra[lo..hi], mut rb[lo..hi])
+}
+pub fn main() -> i32 {
+    let mut rows=TwoRows {left: Vec.new(), right: Vec.new()}
+    rows.left.push(0i32)
+    rows.left.push(0i32)
+    rows.right.push(0i32)
+    rows.right.push(0i32)
+    write(mut rows)
+    assert rows.left[0usize] == 12i32 && rows.right[1usize] == 25i32
+    0i32
+}
