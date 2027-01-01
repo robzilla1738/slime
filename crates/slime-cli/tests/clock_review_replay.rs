@@ -41,7 +41,7 @@ fn explicit_grant_keeps_replay_values_and_does_not_leak_across_reuse() {
             "slime-clock-review-{}-{engine}",
             std::process::id()
         ));
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir).expect("create isolated clock test directory");
         fs::write(
             dir.join("clock.slime"),
             r#"
@@ -54,7 +54,7 @@ test "actual" uses { Clock } {
 }
 "#,
         )
-        .unwrap();
+        .expect("write clock replay fixture");
         let live = run(&dir, engine, &["--allow-clock", "--reuse"]);
         let report = log(&live);
         assert!(
