@@ -10,13 +10,18 @@ import unittest
 
 DECLARATIONS = """
 enum Msg { Wait, Ok(i32), Pair { n: i32, flag: bool } }
-enum Other { Wait }
+enum Other { Wait, Count(u8) }
 enum Entry<T> { Value(T), Empty }
 struct Item { id: i32 }
 """
 
 CASES = [
     ("let x: Msg = Msg.Ok(8i32)", []),
+    ("let x: Entry<u8> = .Value(23)", []),
+    ("let x: Entry<u8> = Entry.Value(23)", []),
+    ("let x = Other.Count(123)", []),
+    ("let x = Other.Count(256)", ["E0319"]),
+    ("let x: Entry<i8> = .Value(-128)", []),
     ("let x: Msg = Msg.Pair {n: 2i32, flag: true}", []),
     ("let x: Msg = Msg.Ok(8i32, 2i32)", ["E0309"]),
     ("let x: Msg = Msg.Ok(false)", ["E0301"]),
