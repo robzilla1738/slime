@@ -483,3 +483,34 @@ target/debug/slime-port pkg blood "$OUT/source" -o "$OUT/translated" --json
 "$SLIME_BIN" test "$OUT/translated" --no-record --offline --backend vm
 SLIME_BIN="$SLIME" cargo test --offline --locked -p slime-migrate --test z01_display --test review_display_edges
 ```
+
+## Changes 93 through 98
+
+- a5856be5 and 18c1fe3c add [default Latin layout and AVC reference lists](../D09/README.md). An independent client checked a four-byte scalar, original byte clusters, a 127 versus 128 byte limit and empty text. A second compared 46 cropped frames with two refreshes per stream to FFmpeg.
+- 1b1d9edb fixes [packed swaps](../Z02/packed-swap.md). edadb3ee isolates [returning mismatch paths](../Z02/let-else-moves.md). 38d3c951 preserves [annotated exclusive slices](../Z02/explicit-slice.md). Each had independent checks across VM, JIT, native and Wasm.
+- b866c3f4 adds [borrowed UTF-8 and text parsing](../Z03/README.md). The first version let a view of a local array escape via an if expression. The corrected stage rejects it. Six text checks and two branch suites passed. The standard VM suite reached 121 of 131.
+
+On macOS arm64 with Python 3.15.3, use the rebuilt CLI in SLIME_BIN, the native media test driver in MCLI and the second compiler stage in Z03_SLIMEC. Build commands are in the linked evidence. The font command uses a locally installed system font.
+
+```sh
+python3 -B packages/media/tests/review_font_budget.py "$MCLI" /System/Library/Fonts/Supplemental/Arial.ttf
+python3 -B packages/media/tests/review_avc_refresh.py "$MCLI"
+python3 -B - <<'PY'
+from pathlib import Path
+import runpy
+check=runpy.run_path("crates/slime-cli/tests/vec_capacity.py")["test_capacity"]
+for name in ("review_exchange_views", "review_else_pair", "review_explicit_fields"):
+    check.__globals__["PROGRAM"]=Path(f"crates/slime-cli/tests/{name}.slime").read_text()
+    check()
+PY
+export SLIME="$SLIME_BIN" SLIMEC_CC=clang SLIME_GRANT_FS_ROOT="$PWD"
+input=compiler/tests/review_scalar_edges.slime
+"$SLIME" run "$input" --no-record
+"$Z03_SLIMEC" run "$input"
+"$Z03_SLIMEC" build "$input" --rt compiler/rt/slime_selfhost_rt.c -o target/probe && target/probe
+"$Z03_SLIMEC" check compiler/tests/review_joined_view.slime
+python3 -B compiler/tests/text_views.py
+python3 -B compiler/tests/text_joins.py
+```
+
+The joined-view check must report E_BORROW_ESCAPE. No cross-platform or release qualification is implied.
