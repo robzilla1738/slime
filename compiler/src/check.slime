@@ -3015,12 +3015,16 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
         .Tuple => {
             if ell == 0u32 { ty = String.from("()") }
             else {
+                let hints = if expected.starts_with("(") && expected.ends_with(")") {
+                    split_top_comma(expected[1usize..expected.len() - 1usize])
+                } else { Vec.new() }
                 let mut out = String.from("(")
                 let mut i = 0u32
                 while i < ell {
                     if i > 0u32 { out.push_str(",") }
                     let child = ast.expr_ids[(els + i).to_usize()]
-                    out.push_str(check_expr(prog, ast, mut ctx, child, "unknown").as_str())
+                    let hint = if i.to_usize() < hints.len() { hints[i.to_usize()].as_str() } else { "unknown" }
+                    out.push_str(check_expr(prog, ast, mut ctx, child, hint).as_str())
                     check_lifetime(ast, mut ctx, child)
                     i += 1u32
                 }

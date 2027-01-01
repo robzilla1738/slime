@@ -1433,6 +1433,12 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
         }
         .Tuple => {
             if ast.exprs[eu].list_len == 0u32 { return String.from("()") }
+            if expected.starts_with("(") && expected != "()" && !expected.contains("unknown") {
+                return String.from(expected)
+            }
+            if checked.starts_with("(") && checked != "()" && !checked.contains("unknown") {
+                return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str())
+            }
             let mut o = String.from("(")
             let mut i = 0u32
             while i < ast.exprs[eu].list_len {
@@ -1447,6 +1453,9 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
         .If => {
             if ast.exprs[eu].c != NO_NODE {
                 let inferred = cg.checked.expr_types[cg.mod_off + eu].clone()
+                if inferred.starts_with("(") && !inferred.contains("unknown") {
+                    return concrete_type(ast, cg.checked.instances, cg.active, inferred.as_str())
+                }
                 if is_float_ty(inferred.as_str()) || is_int_ty(inferred.as_str()) { return inferred }
                 if expected != "unknown" && expected != "()" { return String.from(expected) }
                 let tt = infer_ty(prog, ast, cg, ast.exprs[eu].b, expected)
@@ -1457,6 +1466,9 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
         }
         .Match => {
             if expected != "unknown" && expected != "()" { return String.from(expected) }
+            if checked.len() > 0usize && !checked.contains("unknown") && checked != "never" && checked != "()" {
+                return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str())
+            }
             let st = infer_ty(prog, ast, cg, ast.exprs[eu].a, "unknown")
             let mut ai = ast.exprs[eu].list_start.to_usize()
             let ae = ai + ast.exprs[eu].list_len.to_usize()
@@ -3515,6 +3527,15 @@ fn evaluated_call(mut cg: Cg, si: usize, call: str) -> String {
     save_value(mut cg, ty.as_str(), call)
 }
 
+fn string_from(prog: ResolvedProgram, ast: Ast, mut cg: Cg, value: u32) -> String {
+    let source = infer_ty(prog, ast, cg, value, "str")
+    let arg = emit_expr(prog, ast, mut cg, value, source.as_str())
+    let mut call = String.from("slime_string_from(")
+    call.push_str(borrow_view(source.as_str(), arg.as_str(), "str").as_str())
+    call.push_str(")")
+    call
+}
+
 fn emit_fn_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, els: u32, ell: u32) -> String {
     let mut o = cg.fns[si].mangled.clone()
     o.push_str("(")
@@ -3540,20 +3561,13 @@ fn emit_fn_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, els: u32
         let is_mut = match mode { .Mut => true, _ => false }
         let arg_is_mut = match arg_mode { .Mut => true, _ => false }
         if is_mut {
-            if arg_is_mut {
-                o.push_str("&("); o.push_str(av.as_str()); o.push_str(")")
-            } else {
-                let t_arg = fresh_tmp(mut cg)
-                let mut td = String.from("  ")
-                td.push_str(c_ty(pty_s.as_str()).as_str())
-                td.push_str(" ")
-                td.push_str(t_arg.as_str())
-                td.push_str(" = ")
-                td.push_str(av.as_str())
-                td.push_str(";\n")
-                emit_stmt(mut cg, td.as_str())
-                o.push_str("&("); o.push_str(t_arg.as_str()); o.push_str(")")
+            // A range expression is a fresh descriptor. Its elements still
+            // belong to the original storage through the borrowed pointer.
+            if !arg_is_mut || (pty_s.starts_with("[") && slice_type(pty_s.as_str()) == pty_s &&
+                match ast.exprs[av_id.to_usize()].kind { .Index => true, .MethodCall => true, _ => false }) {
+                av = save_value(mut cg, pty_s.as_str(), av.as_str())
             }
+            o.push_str("&("); o.push_str(av.as_str()); o.push_str(")")
         } else {
             o.push_str(av.as_str())
         }
@@ -3794,8 +3808,7 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
                     let mut o = String.from("slime_string_with_capacity("); o.push_str(av.as_str()); o.push_str(")"); return o
                 }
                 if m == "from" {
-                    let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "str")
-                    let mut o = String.from("slime_string_from("); o.push_str(av.as_str()); o.push_str(")"); return o
+                    return string_from(prog, ast, mut cg, ast.call_args[els.to_usize()].value)
                 }
             }
             if ns == "Vec" && expected.starts_with("Vec<") {
@@ -4408,8 +4421,7 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
             let mut o = String.from("slime_string_with_capacity("); o.push_str(av.as_str()); o.push_str(")"); return o
         }
         if m == "from" && ell == 1u32 {
-            let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "str")
-            let mut o = String.from("slime_string_from("); o.push_str(av.as_str()); o.push_str(")"); return o
+            return string_from(prog, ast, mut cg, ast.call_args[els.to_usize()].value)
         }
     }
     if bt == "Vec" && (m == "new" || m == "with_capacity") {
