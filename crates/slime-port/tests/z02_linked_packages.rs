@@ -2210,3 +2210,38 @@ test "reject at first unavailable or illegal byte" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_projected_views_and_asserted_event_payloads_remain_borrowed() {
+    let source = r#"namespace frame
+pub struct Node { pub data: Vec<u8> }
+@derive(Copy)
+pub enum State { Empty, Progress { done: u64, extra:u64 }, Count(u64) }
+pub fn lookup(rows: Vec<Node>, slot:u64) -> Option<view Node> {
+    if slot < rows.len() { return .Some(rows[slot]) }
+    .None
+}
+pub fn measure(s:State) -> u64 {
+    let assert .Progress { done, extra } = s
+    done + extra
+}
+test "buffer generator and checked patterns" {
+    let rows = Vec.new<Node>()
+    let data = Vec.from_fn<u8>(263u64, { i => (i + 11u64).to_u8() })
+    rows.push(Node { data:move data })
+    let assert .Some(first) = lookup(rows,0u64)
+    let state: State = .Count(first.data[260u64].to_u64())
+    let assert .Count(n) = state
+    assert measure(.Progress { extra:n, done:5u64 }) == 20u64
+    assert rows[0].data.len() == 263u64
+}
+"#;
+    let dir = source_tree("frame_borrows", &[
+        ("package.blood", "Package { name: \"frame\", caps: [] }\n"),
+        ("frame.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
