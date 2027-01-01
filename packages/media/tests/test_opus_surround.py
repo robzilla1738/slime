@@ -94,6 +94,10 @@ def check(cli, root):
     prior = out.read_bytes()
     pcm = [v for v, in struct.iter_unpack("<f", prior)]
     assert pcm[0::6] == pcm[1::6] and all(x == 0 for x in pcm[2::6])
+    # Padding belongs to the first elementary stream, before the next TOC.
+    split = 3 + packet[1] + 4 * packet[2]
+    padded = bytes([packet[0] | 3, 0x41, 2]) + packet[1:split] + bytes(2) + packet[split:]
+    assert run(stream(remapped, padded)).returncode == 0 and out.read_bytes() == prior
     bad_heads = [head[:19] + bytes([0]) + head[20:], head[:20] + bytes([5]) + head[21:],
                  head[:-1] + bytes([6]), head[:-1]]
     for header in bad_heads:
