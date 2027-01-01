@@ -1161,3 +1161,17 @@ OUT=$(mktemp -d)
 "$SLIME_BIN" build "$p" --target wasm -o "$OUT"
 node -e 'const api=new WebAssembly.Instance(new WebAssembly.Module(require("fs").readFileSync(process.argv[1]))).exports; if(api.main() || new DataView(api.memory.buffer).getUint32(api.__slime_trap_code.value,true)) process.exit(1)' "$OUT/review_vec_element_dispatch.wasm"
 ```
+
+## Staging merges 243–251
+
+The Rust translator now handles fixed-width constant powers, scoped block imports, Display branches and FromStr adapters. Its full HIR check decreased from 15 errors to 9 through the reviewed FromStr checkpoint. The Blood CSV translation passed 74/74 JIT cases and 127 linked checks. VM aggregate dereferencing and field projection passed independent four-engine tests. Mutable calls on disjoint non-Copy rows passed independent long-array controls. The self-hosted compiler passed its consuming receiver lifetime tests with byte-identical second and third stages. A generic `Copy` bound now keeps the original local available, with an independent unbounded rejection control.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
+cargo test -q --offline --locked -p slime-lower --test aggregate_refs --test aggregate_fields --test par_row_calls --test generic_copy_local
+cargo clippy -q --offline --locked -p slime-check -p slime-lower --lib --no-deps -- -D warnings
+cargo test -q --offline --locked -p slime-migrate --test z01_from_str --test z01_display --test review_display_edges
+SLIME_BIN="$PWD/target/debug/slime" python3 -B crates/slime-migrate/tests/test_review_block_scope.py
+```
+
+The exact worktree, tool versions, measured cost and open limits are in each order's evidence page. These checks target the changed behavior. Qualification and independent package-wide coverage remain open.

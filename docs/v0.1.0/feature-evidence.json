@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "d4ad4cc8cefc7ad2c0a42639e9c6ec5c3cc8efc3",
-    "note": "242 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "85a52097f278ea6a72c4e993984ab64a0ff0e7aa",
+    "note": "251 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -480,20 +480,20 @@
     "state": "Implemented"
   },
   "Z01": {
-    "commit": "2cfa2f9b9dd9819d9a1f7c461862e8b9fcf6f0a2",
-    "note": "Block imports and lexical shadowing pass. The full slime-hir translation still has checker errors.",
+    "commit": "b23505193c7077f2ae0545981ad6f5739355a252",
+    "note": "Rust block imports, constant wrapping, Display branches and FromStr adapters pass focused checks. Full HIR translation has 9 checker errors at this checkpoint.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "d4ad4cc8cefc7ad2c0a42639e9c6ec5c3cc8efc3",
-    "note": "Nested windows and direct vector trait calls pass on four engines. Full package coverage and audit remain open.",
+    "commit": "85a52097f278ea6a72c4e993984ab64a0ff0e7aa",
+    "note": "Blood CSV passed 74/74 JIT cases, disjoint owned row updates and generic Copy bounds passed four engines. K-means and other packages remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "cf98d0658a5ebf64ad9e2c6bcd5f3460606be492",
-    "note": "Tagged payloads and table owners passed focused lifetime checks. Bootstrap stages match. More aggregate ownership work remains.",
+    "commit": "b4d05802ef54dce23d815c0510add8847867924d",
+    "note": "Self-hosted compiler compound ownership and consuming receiver lifetime passed. Two compiler stages matched at 1,358,376 bytes. More functionality and qualification remain.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },

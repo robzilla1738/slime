@@ -23,6 +23,8 @@ now pass the focused lifetime checks. The combined optimized CLI at
 Recheck size against the qualified baseline, including transport archives
 and the installed SDK. These local deltas are for tracking only.
 
+At 49bec038 the self-hosted stage executable was 1,358,376 bytes, 1.29% above the prior 1,341,096 byte checkpoint. This is a local delta and still needs qualified baseline comparison.
+
 The [300-library audit](evidence/orders/Q06/inventory300.md) passed
 locally at 1c001f34, including 296 grant-free libraries. Review older
 packages for independent client coverage and keep per-target growth,
