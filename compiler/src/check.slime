@@ -1406,7 +1406,7 @@ fn builtin_method_ret(recv: str, method: str) -> Option<String> {
         if method == "pop" || method == "first" || method == "last" || method == "get" || method == "remove" || method == "swap_remove" {
             let mut o = String.from("Option<"); o.push_str(elem.as_str()); o.push_str(">"); return Some(o)
         }
-        if method == "as_slice" {
+        if method == "as_slice" || method == "as_mut_slice" {
             let mut s = String.from("["); s.push_str(elem.as_str()); s.push_str("]"); return Some(s)
         }
         return Some(String.from("()"))

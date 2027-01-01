@@ -40,6 +40,7 @@ pub enum RvalKind {
     Field,
     Index,
     Slice,
+    Range,
     StructLit,
     EnumLit,
     TupleLit,
@@ -388,6 +389,11 @@ fn copy_op(mut c: LowerCtx, op_id: u32) -> u32 {
 /// Capture the index before the call, even if the index itself is a local.
 fn lower_place(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u32, mut stores: Vec<MirStmt>) -> u32 {
     let eu = eid.to_usize()
+    if match ast.exprs[eu].kind { .MethodCall => true, _ => false } &&
+       ast.exprs[eu].text == "as_mut_slice" && ast.exprs[eu].list_len == 0u32 &&
+       match receiver_call(checked, off + eu) { None => true, _ => false } {
+        return lower_place(ast, checked, off, mut c, ast.exprs[eu].a, mut stores)
+    }
     let indexed = match ast.exprs[eu].kind {
         .Index => true,
         .Field => false,
@@ -1083,7 +1089,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             let _ = copy_op(mut c, lo)
             let _ = copy_op(mut c, hi)
             emit_assign_rval(mut c, "Range", MirRval {
-                kind: .StructLit, op_code: if ebool { 1u32 } else { 0u32 }, name: String.from("Range"),
+                kind: .Range, op_code: if ebool { 1u32 } else { 0u32 }, name: String.new(),
                 ops_start: os, ops_len: 2u32, modes_start: 0u32, names_start: 0u32,
             })
         }
@@ -2255,6 +2261,7 @@ fn push_rval_fmt(mut out: String, k: RvalKind, name: str) {
         .Field => { out.push_str("field "); out.push_str(name) }
         .Index => { out.push_str("index") }
         .Slice => { out.push_str("slice") }
+        .Range => { out.push_str("range") }
         .StructLit => { out.push_str("struct "); out.push_str(name) }
         .EnumLit => { out.push_str("enum "); out.push_str(name) }
         .TupleLit => { out.push_str("tuple") }
