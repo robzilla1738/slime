@@ -62,6 +62,50 @@ class Runtime(unittest.TestCase):
             """)
             self.vm_test(src, 1)
 
+    def test_split_result(self):
+        self.compare("""
+            pub fn main() {
+                let text = String.from("abc🙂def")
+                match text.split_once("🙂") {
+                    Some((first, second)) => { println(first); println(second) },
+                    None => { println("missing") },
+                }
+            }
+        """, "abc\ndef\n")
+
+    def test_vector_writes_and_lookups(self):
+        self.compare("""
+            struct Buffer { values: Vec<i32> }
+            pub fn main() {
+                let mut buf = Buffer { values: Vec.new() }
+                buf.values.reserve(12usize)
+                buf.values.push(30)
+                buf.values.push(50)
+                buf.values.push(80)
+                buf.values.swap(0usize, 2usize)
+                println(buf.values.get(0usize).unwrap_or(-1))
+                println(buf.values.get(3usize).unwrap_or(-1))
+                println(buf.values.swap_remove(0usize).unwrap_or(-1))
+                println(buf.values.remove(0usize).unwrap_or(-1))
+                println(buf.values.pop().unwrap_or(-1))
+                println(buf.values.pop().unwrap_or(-1))
+                let mut bytes: Vec<u8> = Vec.new()
+                bytes.push(47u8)
+                println(bytes.pop().unwrap_or(0u8).to_u32())
+                bytes.push(19u8)
+                bytes.clear()
+                println(bytes.len())
+            }
+        """, "80\n-1\n80\n30\n50\n-1\n47\n0\n")
+
+    def test_existing_libraries(self):
+        for module, count in [
+            ("a11y", 2), ("arrow", 1), ("bitset", 1), ("compress", 2),
+            ("interner", 1), ("io", 5), ("msgpack", 1), ("parquet", 1),
+            ("protobuf", 1), ("slotmap", 1), ("wire", 2), ("yaml", 1), ("zip", 1),
+        ]:
+            self.vm_test(Path("std") / (module + ".slime"), count)
+
     def vm_test(self, file, wanted):
         for key in ("SLIME", "Z03_SLIMEC"):
             with self.subTest(compiler=key, file=file):
