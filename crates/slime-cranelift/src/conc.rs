@@ -595,6 +595,7 @@ impl JitHostState {
         self.coro_exec = None;
         self.caps_slot = crate::trampoline::ScopedCapsSlot::default();
         self.alloc_count = 0;
+        self.alloc_bytes = 0;
         self.free_count = 0;
         self.drop_count = 0;
         self.stdout.clear();

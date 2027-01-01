@@ -43,6 +43,13 @@ pub(crate) struct HostColumns {
 }
 
 impl HostColumns {
+    fn requested_bytes(&self, module: &Module) -> u64 {
+        self.col_tys.iter()
+            .map(|ty| slime_mir::layout::allocation_width(module, ty))
+            .fold(0, u64::saturating_add)
+            .saturating_mul(u64::from(self.instance.capacity))
+    }
+
     pub(crate) fn new(module: &Module, instance: ColumnsInstance, elem_ty: Type) -> Self {
         let col_tys: Vec<Type> = module
             .soa_columns_for(&elem_ty)
@@ -311,7 +318,7 @@ pub(crate) extern "C" fn rt_columns_new(
         }
         host.next_columns_handle += 1;
         if cap > 0 {
-            host.alloc_count += 1;
+            host.record_alloc(entry.requested_bytes(&host.module));
         }
         host.columns.insert(id, entry);
         if let Some(trace) = &mut host.collection_trace {
@@ -402,17 +409,15 @@ pub(crate) extern "C" fn rt_columns_reserve(
         } else {
             host.memory_budget.release(charged);
         }
+        if can_st == 0 && did_alloc {
+            host.record_alloc(cols.requested_bytes(&module));
+        }
         host.columns.insert(handle, cols);
         if can_st != 0 {
             return can_st;
         }
         match res {
-            Ok(did_alloc) => {
-                if did_alloc {
-                    host.alloc_count += 1;
-                }
-                ok()
-            }
+            Ok(_) => ok(),
             Err(code) => err_code(code),
         }
     })
@@ -496,17 +501,15 @@ pub(crate) extern "C" fn rt_columns_push(
         } else {
             host.memory_budget.release(charged);
         }
+        if can_st == 0 && did_alloc {
+            host.record_alloc(cols.requested_bytes(&module));
+        }
         host.columns.insert(handle, cols);
         if can_st != 0 {
             return can_st;
         }
         match res {
-            Ok(did_alloc) => {
-                if did_alloc {
-                    host.alloc_count += 1;
-                }
-                ok()
-            }
+            Ok(_) => ok(),
             Err(code) => err_code(code),
         }
     })
@@ -1337,7 +1340,8 @@ pub(crate) extern "C" fn rt_columns_into_table(
             tbl.arena_id = id as u32;
         }
         if tbl.capacity.max(tbl.len()) > 0 {
-            host.alloc_count += 1;
+            // Conversion moves the columns and allocates only slot metadata.
+            host.record_alloc(u64::from(tbl.capacity) * 16);
         }
         if !write_raw_u64(out_ptr, id) {
             host.memory_budget.release(cols.charged_bytes);

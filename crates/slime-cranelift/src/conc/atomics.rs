@@ -8,7 +8,7 @@ pub(crate) extern "C" fn rt_atomic_u64_new(ctx: *mut JitContext, init: u64, out:
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, Arc::new(AtomicU64::new(init)));
-        host.alloc_count += 1;
+        host.record_alloc(8);
         if write_raw_u64(out, id) { 0 } else { TrapCode::Panic as u32 }
     })
     .unwrap_or(TrapCode::Panic as u32)
@@ -119,7 +119,7 @@ pub(crate) extern "C" fn rt_atomic_bool_new(ctx: *mut JitContext, init: u32, out
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, Arc::new(AtomicBool::new(init != 0)));
-        host.alloc_count += 1;
+        host.record_alloc(1);
         if write_raw_u64(out, id) { 0 } else { TrapCode::Panic as u32 }
     })
     .unwrap_or(TrapCode::Panic as u32)

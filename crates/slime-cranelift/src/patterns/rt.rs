@@ -100,7 +100,7 @@ pub(crate) extern "C" fn rt_alloc(ctx: *mut JitContext, type_idx: u32, count: u3
         if charged > 0 {
             host.heap_charged.insert(id, charged);
         }
-        host.alloc_count += 1;
+        host.record_alloc(total as u64);
         ok()
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
