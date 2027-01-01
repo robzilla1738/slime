@@ -534,3 +534,44 @@ check.__globals__["PROGRAM"]=Path("crates/slime-cli/tests/review_rejected_guards
 check()
 PY
 ```
+
+## Changes 101 through 110
+
+| Staging commits | Implementation and review |
+| --- | --- |
+| 1dec93e4 and 4c49ea38 | [Self-hosted table support and seed fixes](../Z03/README.md). The reviewer checked 80 cycles of handle reuse. Duplicate live IDs now trap. A reversed mutable pair after stable compaction passed on four engines and old IDs stayed invalid after clearing and reserving. VM standard tests reached 124 of 131. |
+| 16bde91e and 02602cf2 | [Leaf lock callbacks](../S04/lock-leaf.md) and [nested scopes](../S04/nested.md). Independent two-level task admission returned 93 from eight writes with 14 compact roots and no fibers. The mixed scheduler test now covers two compact roots normally and preserves the previous one-root mix under discard. |
+| 95a688a9 and 8779fd76 | [AVC and HEVC](../D09/README.md). Independent display order and crop comparisons against FFmpeg added 46 pictures per codec. |
+| e21625c9 and 519289e6 | [Rational and Decimal](../Z02/README.md). Added large signed reciprocals and negative half-even rounding tests. Blood and Slime JIT passed 25 Rational and 17 Decimal tests including the extra cases. Focused VM cases passed. |
+| b8ff3dd1 | [Shortest binary64 output](../Z02/shortest.md). All 189 oracle inputs matched across four engines. The reviewer exercised exact and one-byte-short windows. |
+| 9b510311 | [Signal processing libraries](../Q06/signal.md). Twenty independent clients passed. 195 top-level packages, 203 manifests with nested packages included. |
+
+Commands from the Darwin arm64 reviews use a debug SLIME_BIN, native media MCLI, self-hosted Z03_SLIMEC and offline pinned BLOOD_BIN as in the linked evidence. SRC points at the pinned Blood package directory and OUT is an empty build directory.
+
+```sh
+cargo test --offline --locked -p slime-cranelift --test s04_review_leaf_chain --test s04_review_nested_chain
+"$Z03_SLIMEC" run compiler/tests/review_table_reuse.slime
+python3 -B packages/media/tests/review_avc_b_order.py "$MCLI"
+python3 -B packages/media/tests/review_hevc_order.py "$MCLI"
+python3 -B bench/v008/packages/tests/test_review_signal_docs.py
+python3 -B bench/v008/packages/tests/test_review_signal_edges.py
+python3 -B - <<'PY'
+from pathlib import Path
+import runpy
+check=runpy.run_path("crates/slime-cli/tests/vec_capacity.py")["test_capacity"]
+for source in ("crates/slime-lower/tests/review_compacted_pair.slime",
+               "crates/slime-cli/tests/review_shortest_window.slime"):
+    check.__globals__["PROGRAM"]=Path(source).read_text()
+    check()
+PY
+cargo build --offline --locked -p slime-port
+for p in rational decimal; do
+    mkdir -p "$OUT/source/$p"
+    cp -R "$SRC/$p/." "$OUT/source/$p/"
+    cp "crates/slime-port/tests/review_$p.blood" "$OUT/source/$p/"
+    (cd "$OUT/source/$p" && "$BLOOD_BIN" test --offline)
+    target/debug/slime-port pkg blood "$OUT/source/$p" -o "$OUT/$p" --json
+    "$SLIME_BIN" test "$OUT/$p" --offline --no-record --backend jit --jobs 2
+    "$SLIME_BIN" test "$OUT/$p" --offline --no-record --backend vm --filter review
+done
+```

@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "18c1fe3cc722db747aea9209f7f111a42a089e96",
-    "note": "Bounded Latin OpenType shaping and AVC P-picture reference lists match focused independent vectors. Complex text, further video features, device, performance and conformance targets stay open.",
+    "commit": "8779fd76cf8550ded2b8550ded3a0d65ef0d0018",
+    "note": "AVC and HEVC reference lists and B pictures match independent decoders on focused streams. Wider profiles, complex shaping, unsupported formats, devices and qualification remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -234,8 +234,8 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "4202e2eb9541dc22cca28447fd2d0f37b7c9a911",
-    "note": "185 top-level packages. 193 audited manifests, 187 grant-free and 392 package tests. Twenty independent clients passed for the ten new compression libraries. The 300 and 200 targets, broader testing and external use remain open.",
+    "commit": "9b5103115c0721bf6c25b374b1f60fa9de6ce200",
+    "note": "195 top-level packages. Audit passed 203 manifests including 197 grant-free, 202 imports and 412 tests. Ten new PCM and sensor libraries passed independent clients. 300 packages, 200 without grants and external use remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "779fee4e5c2c8730f09e599d31e1cd0cfa448b12",
-    "note": "100 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "4c49ea38714f54a6a2b497a889bb4045f61782d4",
+    "note": "110 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -282,8 +282,8 @@
     "state": "Implemented"
   },
   "S04": {
-    "commit": "3c1c260adc00b3ff88903e2d90bdd064dea6b1b3",
-    "note": "JIT array-backed select, direct locks and suspending lock callbacks use heap continuations. Remaining network and scope waits and the million-task proof are open.",
+    "commit": "02602cf20a902768a594ad0b3efe1a6d734016ee",
+    "note": "Compact JIT admission, joins, static task scopes and leaf lock callbacks passed focused checks. Network waits, discard paths, other engines and the million-task proof remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -486,14 +486,14 @@
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "779fee4e5c2c8730f09e599d31e1cd0cfa448b12",
-    "note": "Read arguments preserve owning enums and rejected guards keep payloads alive. Four Blood packages have completed proof. Rational and the other ports remain in progress.",
+    "commit": "519289e603b1465e48b3b1a5e1c84036881e6c7d",
+    "note": "Six of 20 Blood packages completed pinned source suites, with 134/247 files parsed. Rational and Decimal include budget and rounding checks. Other projects and language migrations remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "b866c3f40c731673400ee6098b99db1938b66531",
-    "note": "121/131 standard tests pass on the VM. UTF-8 checks retain borrowed storage across branches. Native collection layouts, remaining tests, compiler execution and qualification stay open.",
+    "commit": "4c49ea38714f54a6a2b497a889bb4045f61782d4",
+    "note": "Self-hosted VM passed 124/131 standard cases. Stable retain, reserve, clear and pair results in the Rust seed pass four engines. Native self-hosted tables, other APIs and remaining standard tests are open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
