@@ -50,6 +50,48 @@ class WideUnsigned(unittest.TestCase):
             }
         """, "1\n9223372036854775808\n1\n2147483648\ntrue\ntrue\n")
 
+    def test_explicit_overflow_policies(self):
+        high = 1 << 127
+        top = (1 << 128) - 1
+        self.compare(f"""
+            pub fn main() {{
+                let high = 1u128 << 127u32
+                let top = {top}u128
+                println(high.wrapping_mul(3u128))
+                println(top.wrapping_add(3u128))
+                println(0u128.wrapping_sub(1u128))
+                println(high.saturating_mul(3u128))
+                println(top.saturating_add(3u128))
+                println(0u128.saturating_sub(1u128))
+                println(high.checked_add(high).is_none())
+                println(high.checked_mul(2u128).is_none())
+                println(high.checked_sub(top).is_none())
+                println(top.checked_div(0u128).is_none())
+                println(top.checked_rem(0u128).is_none())
+                println(top.checked_div(high).unwrap())
+                println(top.checked_rem(high).unwrap())
+            }}
+        """, f"{high}\n2\n{top}\n{top}\n{top}\n0\n" + "true\n" * 5 + f"1\n{high - 1}\n")
+
+    def test_faults_reported_before_truncation(self):
+        stage = os.environ["Z03_SLIMEC"]
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            program = Path(work) / "probe"
+            for expr, error in [
+                ("a + a", "overflow"), ("a * 2u128", "overflow"),
+                ("0u128 - a", "overflow"), ("a.to_u64()", "overflow"),
+                ("a << 128u32", "overflow"), ("a / 0u128", "zero")
+            ]:
+                path.write_text("pub fn main() { let a = 1u128 << 127u32; println(" + expr + ") }")
+                subprocess.run([stage, "build", path, "--rt", "compiler/rt/slime_selfhost_rt.c",
+                                "-o", program], check=True, timeout=15)
+                for cmd in ([stage, "run", path], [program]):
+                    with self.subTest(expr=expr, engine=cmd[0]):
+                        result = subprocess.run(cmd, timeout=10, capture_output=True, text=True)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(error, result.stderr)
+
     def test_out_of_range(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             path = Path(work) / "main.slime"
