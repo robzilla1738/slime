@@ -1,0 +1,19 @@
+enum Input {
+    Left(i32, bool),
+    Right(bool, i32),
+    Empty,
+}
+fn scalar(item: Input) -> i32 {
+    match item {
+        .Left(v, true) | .Right(true, v) => v + 11i32,
+        .Left(v, false) | .Right(false, v) => 0i32 - v,
+        .Empty => 17i32,
+    }
+}
+fn main() {
+    println(scalar(Input.Left(5i32, true)))
+    println(scalar(Input.Right(false, 8i32)))
+    println(scalar(Input.Left(23i32, false)))
+    println(scalar(Input.Right(true, 45i32)))
+    println(scalar(Input.Empty))
+}

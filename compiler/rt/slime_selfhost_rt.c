@@ -83,6 +83,49 @@ typedef struct {
     size_t cap;
 } slime_bytes_vec;
 
+static inline void *slime_vec_reserve(void *ptr, size_t width, size_t *cap,
+                                      size_t len, size_t extra) {
+    if (extra > SIZE_MAX - len || len + extra > SIZE_MAX / width)
+        slime_trap("vector capacity overflow");
+    size_t required = len + extra;
+    if (required <= *cap) return ptr;
+    size_t next = *cap ? *cap : 8;
+    if (next < required && next <= SIZE_MAX / width / 2) next *= 2;
+    if (next < required || next > SIZE_MAX / width) next = required;
+    void *grown = realloc(ptr, next * width);
+    if (!grown) slime_trap("out of memory");
+    *cap = next;
+    return grown;
+}
+
+enum slime_vec_op { SLIME_GET, SLIME_REMOVE, SLIME_SWAP_REMOVE };
+
+static inline bool slime_vec_read(void *data, size_t width, size_t *len,
+                                  size_t index, void *out, enum slime_vec_op op) {
+    if (index >= *len) return false;
+    uint8_t *ptr = data;
+    uint8_t *row = ptr + index * width;
+    memcpy(out, row, width);
+    if (op == SLIME_GET) return true;
+    size_t last = --*len;
+    if (index != last) {
+        if (op == SLIME_SWAP_REMOVE) memcpy(row, ptr + last * width, width);
+        else memmove(row, row + width, (last - index) * width);
+    }
+    return true;
+}
+
+static inline void slime_vec_swap(void *ptr, size_t width, size_t len, size_t i, size_t j) {
+    if (i >= len || j >= len) slime_trap("swap index out of bounds");
+    uint8_t *a = (uint8_t *)ptr + i * width;
+    uint8_t *b = (uint8_t *)ptr + j * width;
+    for (size_t k = 0; k < width; k++) {
+        uint8_t tmp = a[k];
+        a[k] = b[k];
+        b[k] = tmp;
+    }
+}
+
 static inline slime_bytes_vec slime_bytes_vec_new(void) { slime_bytes_vec v = { NULL, 0, 0 }; return v; }
 static inline slime_bytes_vec slime_bytes_vec_with_cap(size_t c) {
     slime_bytes_vec v = { c ? (uint8_t *)malloc(c) : NULL, 0, c };
@@ -90,12 +133,7 @@ static inline slime_bytes_vec slime_bytes_vec_with_cap(size_t c) {
     return v;
 }
 static inline void slime_bytes_vec_push(slime_bytes_vec *v, uint8_t val) {
-    if (v->len == v->cap) {
-        size_t nc = v->cap ? v->cap * 2 : 16;
-        uint8_t *np = (uint8_t *)realloc(v->ptr, nc);
-        if (!np) slime_trap("out of memory");
-        v->ptr = np; v->cap = nc;
-    }
+    v->ptr = slime_vec_reserve(v->ptr, sizeof(*v->ptr), &v->cap, v->len, 1);
     v->ptr[v->len++] = val;
 }
 static inline void slime_bytes_vec_clear(slime_bytes_vec *v) { v->len = 0; }
@@ -517,6 +555,24 @@ SLIME_CASTS(usize, size_t, 0, SIZE_MAX)
     double: slime_cast_##name##_float,                           \
     default: slime_cast_##name##_signed)(x)
 
+/* Byte conversions keep checked casts separate. Bound floats before
+ * truncation and reduce modulo 256 before converting to unsigned. */
+static inline uint8_t slime_wrap_byte_float(double x) {
+    return (uint8_t)slime_cast_i32_float(fmod(x, 256.0));
+}
+
+static inline uint8_t slime_clamp_byte_float(double x) {
+    return slime_cast_u8_float(x < 0.0 ? 0.0 : x > 255.0 ? 255.0 : x);
+}
+
+static inline uint8_t slime_clamp_byte_signed(int64_t x) {
+    return x < 0 ? 0 : x > 255 ? 255 : (uint8_t)x;
+}
+
+static inline uint8_t slime_clamp_byte_unsigned(slime_u128 x) {
+    return x > 255 ? 255 : (uint8_t)x;
+}
+
 /* Negate before narrowing, including the one magnitude above INT64_MAX. */
 static inline int64_t slime_negative_literal(uint64_t magnitude) {
     int64_t value;
@@ -579,6 +635,17 @@ static inline bool slime_str_contains(slime_str s, slime_str needle) {
     size_t limit = s.len - needle.len;
     for (size_t i = 0; i <= limit; i++) {
         if (memcmp(s.ptr + i, needle.ptr, needle.len) == 0) return true;
+    }
+    return false;
+}
+static inline bool slime_str_split_once(slime_str s, slime_str delim, slime_str *left, slime_str *right) {
+    if (delim.len > s.len) return false;
+    for (size_t i = 0; i <= s.len - delim.len; i++) {
+        if (delim.len && memcmp(s.ptr + i, delim.ptr, delim.len)) continue;
+        size_t cut = i + delim.len;
+        *left = (slime_str){s.ptr, i};
+        *right = (slime_str){cut ? s.ptr + cut : s.ptr, s.len - cut};
+        return true;
     }
     return false;
 }

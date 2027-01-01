@@ -1350,8 +1350,19 @@ fn success_type(ty: str) -> String {
     String.from("unknown")
 }
 
+pub fn mutates_receiver(recv: str, method: str) -> bool {
+    if recv == "String" {
+        return method == "push" || method == "clear" || method == "push_str" || method == "push_scalar" || method == "push_u64_dec" || method == "reserve"
+    }
+    (recv.starts_with("Vec<") || recv.starts_with("[")) &&
+        (method == "push" || method == "pop" || method == "swap" || method == "swap_remove" ||
+         method == "clear" || method == "reserve" || method == "insert" || method == "remove")
+}
+
 fn builtin_method_ret(recv: str, method: str) -> Option<String> {
+    if (recv == "String" || recv == "str") && method == "split_once" { return Some(String.from("Option<(str,str)>")) }
     if is_vec_ty(recv) && method == "normalize" { return Some(String.from(recv)) }
+    if method == "to_char" && recv == "u8" { return Some(String.from("char")) }
     if method == "to_u8" { return Some(String.from("u8")) }
     if method == "to_u16" { return Some(String.from("u16")) }
     if method == "to_u32" { return Some(String.from("u32")) }
@@ -1392,10 +1403,10 @@ fn builtin_method_ret(recv: str, method: str) -> Option<String> {
         let elem = unwrap_generic_arg(recv, "Vec<")
         if method == "len" { return Some(String.from("usize")) }
         if method == "is_empty" { return Some(String.from("bool")) }
-        if method == "pop" || method == "first" || method == "last" || method == "get" {
+        if method == "pop" || method == "first" || method == "last" || method == "get" || method == "remove" || method == "swap_remove" {
             let mut o = String.from("Option<"); o.push_str(elem.as_str()); o.push_str(">"); return Some(o)
         }
-        if method == "as_slice" {
+        if method == "as_slice" || method == "as_mut_slice" {
             let mut s = String.from("["); s.push_str(elem.as_str()); s.push_str("]"); return Some(s)
         }
         return Some(String.from("()"))
@@ -1480,6 +1491,28 @@ fn bind_pat(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, pid: u32, ty: st
     let variant = match ast.pats[pu].kind { .Path => true, .StructPat => true, .Variant => true, _ => false }
     if variant { check_variant_pattern(prog, ast, mut ctx, pu, ty) }
     match ast.pats[pu].kind {
+        .OrPat => {
+            let first = ctx.vars.len()
+            let mut i = 0u32
+            while i < kl {
+                let mark = ctx.vars.len()
+                bind_pat(prog, ast, mut ctx, ast.pat_ids[(ks + i).to_usize()], ty, is_mut)
+                if i > 0u32 {
+                    let mut same = ctx.vars.len() - mark == mark - first
+                    let mut j = first
+                    while j < mark && same {
+                        let mut k = mark
+                        while k < ctx.vars.len() && ctx.vars[j].name != ctx.vars[k].name { k += 1usize }
+                        same = k < ctx.vars.len() && ctx.vars[k].is_mut == ctx.vars[j].is_mut &&
+                            tys_compatible(prog, ctx.vars[j].ty.as_str(), ctx.vars[k].ty.as_str())
+                        j += 1usize
+                    }
+                    if !same { ctx.diags.push(diag_new("E0301", "pattern alternatives bind incompatible variables", ast.pats[pu].start, ast.pats[pu].end)) }
+                    while ctx.vars.len() > mark { let _ = ctx.vars.pop() }
+                }
+                i += 1u32
+            }
+        }
         .Int => {
             let suffix = ast.pats[pu].int_suffix.clone()
             let text = ast.pats[pu].name.clone()
@@ -2188,6 +2221,14 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     }
                 } else {
                     set_expr_ty(mut ctx, ea, ns.as_str())
+                    match receiver_symbol(prog, ctx.caller_mod, ns.as_str(), m) {
+                        Some(symbol) => {
+                            ty = check_method(prog, ast, mut ctx, eu, symbol, ns.as_str())
+                            set_expr_ty(mut ctx, eid, ty.as_str())
+                            return ty
+                        }
+                        None => {}
+                    }
                     ty = match lookup_method_sig(prog, ns.as_str(), m) {
                         Some(rt) => rt,
                         None => {
@@ -2221,7 +2262,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             let ae = ai + ell.to_usize()
             let mut first = String.from("unknown")
             let pushing = base_ty.starts_with("Vec<") && etext == "push" && ell == 1u32
-            if pushing || etext == "pop" || etext == "clear" || etext == "insert" || etext == "remove" || etext == "push_str" {
+            if mutates_receiver(base_ty.as_str(), etext.as_str()) {
                 mark_write(ast, mut ctx, ea)
             }
             let fallback = if etext == "unwrap_or" { success_type(base_ty.as_str()) } else { String.from("unknown") }
@@ -2331,6 +2372,14 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 } else if !tys_compatible(prog, hint, first.as_str()) {
                     ctx.diags.push(diag_new("E0301", "pushed value does not match vector element type", est, een))
                 }
+            }
+            if m == "wrap_u8" || m == "clamp_u8" {
+                if ell != 0u32 || !(is_int_ty(base_ty.as_str()) || is_float_ty(base_ty.as_str()) ||
+                    base_ty == "int" || base_ty == "float" || base_ty == "unknown") {
+                    ctx.diags.push(diag_new("E0310", "byte conversion requires a numeric receiver and no arguments", est, een))
+                }
+                set_expr_ty(mut ctx, eid, "u8")
+                return String.from("u8")
             }
             if (base_ty == "f32" || base_ty == "f64" || base_ty == "float") && m.starts_with("to_") {
                 let target = m[3usize..m.len()]
