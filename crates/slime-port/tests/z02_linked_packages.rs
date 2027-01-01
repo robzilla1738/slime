@@ -2916,7 +2916,10 @@ test "callback failure propagates after one successful element" {
     let dir = source_tree(
         "fallible_visitors",
         &[
-            ("package.blood", "Package { name: \"fallible_visitors\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"fallible_visitors\", caps: [] }\n",
+            ),
             ("fallible_visitors.blood", source),
         ],
     );
@@ -2955,7 +2958,10 @@ test "run starts and high mask" {
     let dir = source_tree(
         "bit_vectors",
         &[
-            ("package.blood", "Package { name: \"bit_vectors\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"bit_vectors\", caps: [] }\n",
+            ),
             ("bit_vectors.blood", source),
         ],
     );
@@ -2997,7 +3003,10 @@ test "trimming, upper limits and unequal word counts" {
     let dir = source_tree(
         "canonical_words",
         &[
-            ("package.blood", "Package { name: \"canonical_words\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"canonical_words\", caps: [] }\n",
+            ),
             ("canonical_words.blood", source),
         ],
     );
@@ -3038,7 +3047,10 @@ test "overlapping copies and owned defaults" {
     let dir = source_tree(
         "overlap_words",
         &[
-            ("package.blood", "Package { name: \"overlap_words\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"overlap_words\", caps: [] }\n",
+            ),
             ("overlap_words.blood", source),
         ],
     );
@@ -3075,7 +3087,10 @@ test "typed sorting within windows and writes preserving neighbors" {
     let dir = source_tree(
         "window_sort",
         &[
-            ("package.blood", "Package { name: \"window_sort\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"window_sort\", caps: [] }\n",
+            ),
             ("window_sort.blood", source),
         ],
     );
@@ -3117,7 +3132,10 @@ test "consume a payload once and catch bare block errors" {
     let dir = source_tree(
         "owned_arms",
         &[
-            ("package.blood", "Package { name: \"owned_arms\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"owned_arms\", caps: [] }\n",
+            ),
             ("owned_arms.blood", source),
         ],
     );
@@ -3151,7 +3169,10 @@ test "match arms preserve high vector mask" {
     let dir = source_tree(
         "mask_any",
         &[
-            ("package.blood", "Package { name: \"mask_any\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"mask_any\", caps: [] }\n",
+            ),
             ("mask_any.blood", source),
         ],
     );

@@ -75,13 +75,22 @@ impl BloodCtx<'_> {
         }
     }
 
-    pub(super) fn mutated_bindings<'a>(&self, expr:&Expr, names:impl Iterator<Item=&'a String>) -> Vec<String> {
+    pub(super) fn mutated_bindings<'a>(
+        &self,
+        expr: &Expr,
+        names: impl Iterator<Item = &'a String>,
+    ) -> Vec<String> {
         let mut writes = BTreeSet::new();
-        self.scan_expr_mut(expr,&mut writes);
-        names.filter(|id|writes.contains(*id)).cloned().collect()
+        self.scan_expr_mut(expr, &mut writes);
+        names.filter(|id| writes.contains(*id)).cloned().collect()
     }
 
-    pub(super) fn render_arm(&mut self, body:&Expr, expected:Option<&str>, bindings:&[String]) -> String {
+    pub(super) fn render_arm(
+        &mut self,
+        body: &Expr,
+        expected: Option<&str>,
+        bindings: &[String],
+    ) -> String {
         if bindings.is_empty() {
             return self.render_expr(body, expected);
         }

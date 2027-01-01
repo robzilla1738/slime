@@ -235,7 +235,7 @@ impl BloodCtx<'_> {
     pub(super) fn mutable_argument(&mut self, arg: &Expr, expected: Option<&str>) -> String {
         if let Expr::Index(owner, index, _) = arg {
             if let Expr::Binary(op @ (".." | "..="), lo, hi, _) = index.as_ref() {
-                let base = self.render_expr(owner,None);
+                let base = self.render_expr(owner, None);
                 let lo = self.render_as_usize(lo);
                 let hi = self.render_as_usize(hi);
                 return format!("{base}[{lo}{op}{hi}]");

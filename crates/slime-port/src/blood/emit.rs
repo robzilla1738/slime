@@ -41,7 +41,7 @@ struct BloodCtx<'a> {
     soa_structs: BTreeMap<String, Vec<(String, String)>>,
     /// Functions returning `Result` because they had a Blood `fails { ... }` clause.
     fails_fns: BTreeSet<String>,
-    failures: BTreeMap<String,String>,
+    failures: BTreeMap<String, String>,
     multi_errors: BTreeMap<String, Vec<String>>,
     packed_sizes: BTreeMap<String, u64>,
     /// True when the active function carries `@overflow(wrap)`.
@@ -372,7 +372,7 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
                 "buf" => "Vec".to_owned(),
                 "bytes.SpareWriter" => "_BloodSpareWriter".to_owned(),
                 "rand.Rng" => "_BloodRng".to_owned(),
-                "BitSet" if segments.first().is_some_and(|s|s=="std")=>"_BloodBitSet".into(),
+                "BitSet" if segments.first().is_some_and(|s| s == "std") => "_BloodBitSet".into(),
                 "Bytes" | "bytes.Bytes" => "Vec<u8>".to_owned(),
                 other => other.to_owned(),
             };
@@ -485,7 +485,9 @@ impl BloodCtx<'_> {
                 }
                 if !f.fails.is_empty() {
                     self.fails_fns.insert(fname.clone());
-                    if let [error]=f.fails.as_slice() { self.failures.insert(fname.clone(),leaf_error_type(error)); }
+                    if let [error] = f.fails.as_slice() {
+                        self.failures.insert(fname.clone(), leaf_error_type(error));
+                    }
                 }
                 if let Some(rt) = &f.ret_ty {
                     self.fn_ret_types
@@ -1727,7 +1729,7 @@ impl BloodCtx<'_> {
                     if matches!(&arm.pat,Pattern::Record{..}) {
                         self.read_params.extend(scope.keys().cloned());
                     }
-                    let mut_bindings = self.mutated_bindings(&arm.body,scope.keys());
+                    let mut_bindings = self.mutated_bindings(&arm.body, scope.keys());
                     self.local_types.push(scope);
                     let p = if is_checked_opt {
                         render_option_pat(&self.render_pattern(&arm.pat))
@@ -2123,10 +2125,12 @@ impl BloodCtx<'_> {
                 None
             }
             Expr::Unary("try", inner, _) => self.infer_expr_type(inner),
-            Expr::Match { arms,.. } => {
-                let mut types = arms.iter().filter_map(|arm|self.infer_expr_type(&arm.body));
+            Expr::Match { arms, .. } => {
+                let mut types = arms
+                    .iter()
+                    .filter_map(|arm| self.infer_expr_type(&arm.body));
                 let first = types.next()?;
-                types.all(|ty|ty == first).then_some(first)
+                types.all(|ty| ty == first).then_some(first)
             }
             Expr::Unary("!", _, _) => Some("bool".to_owned()),
             Expr::Unary("-" | "~", inner, _) | Expr::Paren(inner, _) => self.infer_expr_type(inner),
@@ -2221,7 +2225,7 @@ impl BloodCtx<'_> {
         match pat {
             Pattern::Assert(p) => self.render_pattern(p),
             Pattern::Wild => "_".to_owned(),
-            Pattern::Ident(s) if matches!(s.as_str(),"true"|"false") => s.to_owned(),
+            Pattern::Ident(s) if matches!(s.as_str(), "true" | "false") => s.to_owned(),
             Pattern::Ident(s) => safe_ident(s),
             Pattern::Tuple(elems) => {
                 if elems.is_empty()
@@ -2626,12 +2630,19 @@ impl BloodCtx<'_> {
                         return loan.value();
                     }
                 }
-                if field=="BitSet" && matches!(base.as_ref(),Expr::Ident(n,_) if n=="std") {
+                if field == "BitSet" && matches!(base.as_ref(),Expr::Ident(n,_) if n=="std") {
                     self.declare_type("_BloodBitSet");
                     return "_BloodBitSet".into();
                 }
-                if matches!(field.as_str(),"MAX_BITS"|"MAX_WORDS") && intrinsics::path(base).as_deref()==Some("std.BitSet"){
-                    return if field=="MAX_BITS" {"1073741824u64"}else{"16777216u64"}.into();
+                if matches!(field.as_str(), "MAX_BITS" | "MAX_WORDS")
+                    && intrinsics::path(base).as_deref() == Some("std.BitSet")
+                {
+                    return if field == "MAX_BITS" {
+                        "1073741824u64"
+                    } else {
+                        "16777216u64"
+                    }
+                    .into();
                 }
                 if field == "HEX_VALUES" && matches!(&**base, Expr::Field(root, enc, _) if enc == "enc" && matches!(&**root, Expr::Ident(name, _) if name == "std")) {
                     let table = (0u8..=255).map(|byte| {
@@ -2719,7 +2730,9 @@ impl BloodCtx<'_> {
                 }
                 "-" => format!("-{}", self.render_atom_if_bin(inner)),
                 "!" => format!("!{}", self.render_atom_if_bin(inner)),
-                "~" => self.not_lanes(inner).unwrap_or_else(||format!("~{}", self.render_atom_if_bin(inner))),
+                "~" => self
+                    .not_lanes(inner)
+                    .unwrap_or_else(|| format!("~{}", self.render_atom_if_bin(inner))),
                 _ => self.render_expr(inner, None),
             },
             Expr::Binary(op, lhs, rhs, _) => self.render_binary(op, lhs, rhs, expected_ty),
@@ -2866,8 +2879,8 @@ impl BloodCtx<'_> {
                     self.bind_record_fields(&arm.pat,ty.as_deref(),&mut scope);
                     let changed = self.mutated_bindings(&arm.body,scope.keys());
                     self.local_types.push(scope);
-                    let p = self.pattern_at(&arm.pat,ty.as_deref());
-                    let b = self.render_arm(&arm.body,expected_ty,&changed);
+                    let p = self.pattern_at(&arm.pat, ty.as_deref());
+                    let b = self.render_arm(&arm.body, expected_ty, &changed);
                     if let Some(g) = &arm.guard {
                         let gs = self.render_expr(g, Some("bool"));
                         parts.push(format!("{p} if {gs} => {b}"));
@@ -2920,10 +2933,11 @@ impl BloodCtx<'_> {
                     })
                     .collect();
                 self.local_types.push(scope);
-                let visitor=expected_ty.is_some_and(|t|t.starts_with("fn(")&&t.contains(") -> Result<(), "));
-                let rendered=if visitor {
-                    self.visitor_closure(body,&ps,&reads)
-                }else{
+                let visitor = expected_ty
+                    .is_some_and(|t| t.starts_with("fn(") && t.contains(") -> Result<(), "));
+                let rendered = if visitor {
+                    self.visitor_closure(body, &ps, &reads)
+                } else {
                     let bs = self.render_inline_block(body);
                     format!("|{}| {{ {reads}{bs} }}", ps.join(", "))
                 };

@@ -46,7 +46,7 @@ impl BloodCtx<'_> {
 
     pub(super) fn declare_type(&mut self, name: &str) {
         if name.contains("_BloodBitSet") {
-            self.declare("bitset",include_str!("bitset.slime"));
+            self.declare("bitset", include_str!("bitset.slime"));
         }
         if name.contains("BigInt") {
             self.declare_bigint();
@@ -98,8 +98,16 @@ impl BloodCtx<'_> {
                 | "cbrt" | "min" | "max" | "clamp" | "copysign" | "from_bits" | "fma"
                 | "rem_euclid",
             ) => Some(class[4..].into()),
-            ("std.BitSet","new"|"with_capacity"|"union"|"intersection"|"difference"|"symmetric_difference")=>Some("_BloodBitSet".into()),
-            ("std.BitSet","from_words")=>Some("Option<_BloodBitSet>".into()),
+            (
+                "std.BitSet",
+                "new"
+                | "with_capacity"
+                | "union"
+                | "intersection"
+                | "difference"
+                | "symmetric_difference",
+            ) => Some("_BloodBitSet".into()),
+            ("std.BitSet", "from_words") => Some("Option<_BloodBitSet>".into()),
             ("std.perf", "heap_allocs" | "heap_bytes" | "steps") => Some("u64".into()),
             ("std.num", "parse_f64" | "parse_f64_bytes") => {
                 Some("Result<f64, _BloodNumError>".into())
@@ -307,10 +315,13 @@ impl BloodCtx<'_> {
         ))
     }
 
-    fn ascending_sort(&mut self, elem:&str, window:&Expr) -> String {
+    fn ascending_sort(&mut self, elem: &str, window: &Expr) -> String {
         let name = format!("_blood_sort_{elem}_window");
-        self.declare(&name,&format!("fn {name}(mut data: [{elem}]) {{ data.sort_by(|a, b| {{ a < b }}) }}"));
-        format!("{name}(mut {})", self.mutable_argument(window,None))
+        self.declare(
+            &name,
+            &format!("fn {name}(mut data: [{elem}]) {{ data.sort_by(|a, b| {{ a < b }}) }}"),
+        );
+        format!("{name}(mut {})", self.mutable_argument(window, None))
     }
 
     pub(super) fn render_builtin(
@@ -325,12 +336,23 @@ impl BloodCtx<'_> {
         let class = class.as_deref().unwrap_or_default();
         let method = method.as_str();
         match (class, method, args) {
-            ("std.slice", "sort_u32", [(true, _, window)]) => return Some(self.ascending_sort("u32",window)),
-            (_, "sort_u32", []) => return Some(self.ascending_sort("u32",owner)),
-            (_, "rotate_left" | "rotate_right", [n]) if self.infer_expr_type(owner).as_deref().is_some_and(super::is_int_type_name) => {
-                return Some(format!("{}.{method}({})", self.render_expr(owner,None), self.render_shift_count(&n.2)));
+            ("std.slice", "sort_u32", [(true, _, window)]) => {
+                return Some(self.ascending_sort("u32", window))
             }
-            _=>{}
+            (_, "sort_u32", []) => return Some(self.ascending_sort("u32", owner)),
+            (_, "rotate_left" | "rotate_right", [n])
+                if self
+                    .infer_expr_type(owner)
+                    .as_deref()
+                    .is_some_and(super::is_int_type_name) =>
+            {
+                return Some(format!(
+                    "{}.{method}({})",
+                    self.render_expr(owner, None),
+                    self.render_shift_count(&n.2)
+                ));
+            }
+            _ => {}
         }
         if let ("std.mem", "swap", [(true, _, a), (true, _, b)]) = (class, method, args) {
             return Some(format!(
@@ -428,7 +450,10 @@ impl BloodCtx<'_> {
                 if matches!(method, "sort" | "sort_unstable") {
                     if let Some(elem) = ty.strip_prefix("Vec<").and_then(|t| t.strip_suffix('>')) {
                         if elem == "u32" {
-                            return Some(format!("{}.sort_by(|a,b| {{ a < b }})", self.render_expr(owner,None)));
+                            return Some(format!(
+                                "{}.sort_by(|a,b| {{ a < b }})",
+                                self.render_expr(owner, None)
+                            ));
                         }
                         if !super::is_int_type_name(elem) {
                             let sort = self.vector_sort(elem);
@@ -497,7 +522,9 @@ impl BloodCtx<'_> {
                 self.render_expr(&args[0].2, class.strip_prefix("std."))
             ));
         }
-        if class=="std.perf" && method=="steps" && args.is_empty(){return Some("vm_steps()".into());}
+        if class == "std.perf" && method == "steps" && args.is_empty() {
+            return Some("vm_steps()".into());
+        }
         if class == "std.perf" && matches!(method, "heap_allocs" | "heap_bytes") && args.is_empty()
         {
             return Some(format!("{method}()"));
@@ -1099,8 +1126,12 @@ impl BloodCtx<'_> {
                 self.render_expr(owner, None)
             )),
             (mask, "any", []) if mask.starts_with("_Blood_boolx") => {
-                let width = if mask == "_Blood_boolx64" { "u64" } else { "u32" };
-                Some(format!("({} != 0{width})", self.render_expr(owner,None)))
+                let width = if mask == "_Blood_boolx64" {
+                    "u64"
+                } else {
+                    "u32"
+                };
+                Some(format!("({} != 0{width})", self.render_expr(owner, None)))
             }
             ("u64", "clear_lowest", []) => {
                 self.declare(
@@ -1237,7 +1268,9 @@ impl BloodCtx<'_> {
                 };
                 Some(format!("{}.{method}()", self.render_expr(owner, None)))
             }
-            (ty, "copy_within", _) if ty.starts_with("Vec<") => self.bytes_method(owner, method, args),
+            (ty, "copy_within", _) if ty.starts_with("Vec<") => {
+                self.bytes_method(owner, method, args)
+            }
             ("Vec<u8>", _, _) => {
                 let operation = match method {
                     "resize_u8" => "resize",
@@ -1298,11 +1331,18 @@ impl BloodCtx<'_> {
                 ))
             }
             ("put_u64_le", [idx, value]) => {
-                self.declare(method, "fn _blood_put_u64_le(mut out: Vec<u8>, start: usize, value: u64) {
+                self.declare(
+                    method,
+                    "fn _blood_put_u64_le(mut out: Vec<u8>, start: usize, value: u64) {
     assert start <= out.len() && 8usize <= out.len() - start
     for i in 0usize..8usize { out[start+i] = ((value >> (i.to_u32() * 8u32)) & 255u64).to_u8() }
-}");
-                Some(format!("_blood_put_u64_le(mut {recv}, {}, {})",self.render_as_usize(&idx.2), self.render_expr(&value.2,Some("u64"))))
+}",
+                );
+                Some(format!(
+                    "_blood_put_u64_le(mut {recv}, {}, {})",
+                    self.render_as_usize(&idx.2),
+                    self.render_expr(&value.2, Some("u64"))
+                ))
             }
             ("copy_within", [dst, src, n]) => {
                 self.declare(
