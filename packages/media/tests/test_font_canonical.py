@@ -9,6 +9,9 @@ from test_font_shaping import run_cli
 
 def exercise(cli, folder, arial, georgia):
     font = folder / "local.ttf"
+    font.write_bytes(arial.read_bytes())
+    for text in ("أُ", "اأُ", "آَ", "إِذ", "ؤٌ", "ئّ", "أُ", "أُ"):
+        compare(cli, folder, font, text)
     for face in [arial, georgia]:
         font.write_bytes(face.read_bytes())
         compare(cli, folder, font, "A\u030a")
