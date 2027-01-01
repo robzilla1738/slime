@@ -623,7 +623,7 @@ impl<'a> Parser<'a> {
         is_pub: bool,
         line: usize,
     ) -> Result<EnumDecl, (usize, String)> {
-        let name = self.expect_ident()?;
+        let name = self.parse_dotted_name()?;
         let generics = self.parse_generics()?;
         self.skip_where_clause();
         self.expect_sym("{")?;

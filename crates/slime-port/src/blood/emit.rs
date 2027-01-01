@@ -159,6 +159,7 @@ pub(super) fn emit_linked(
         nested: items()
             .filter_map(|item| match item {
                 Item::Struct(s) if s.name.contains('.') => Some(s.name.clone()),
+                Item::Enum(s) if s.name.contains('.') => Some(s.name.clone()),
                 _ => None,
             })
             .collect(),
