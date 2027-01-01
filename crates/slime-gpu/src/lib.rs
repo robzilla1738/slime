@@ -19,6 +19,7 @@ pub mod naga_emit;
 pub mod native_rt;
 pub mod ptx;
 pub mod race_check;
+pub mod ray_query;
 pub mod reflection;
 pub mod resources;
 mod spirv;
@@ -32,9 +33,9 @@ pub use backend::{
     GpuExecutionSession, GpuTransferStats, TimingSample,
 };
 pub use capabilities::{
-    portable_fallback_for, required_features_for_module, resolve_feature_plan, FeatureFallback,
-    FeaturePlan, FeatureRequest, GpuBackendKind, GpuDeviceClass, GpuDeviceInfo, GpuDeviceLimits,
-    GpuFeatureFlags,
+    portable_fallback_for, ray_query_support, required_features_for_module, resolve_feature_plan,
+    FeatureFallback, FeaturePlan, FeatureRequest, GpuBackendKind, GpuDeviceClass, GpuDeviceInfo,
+    GpuDeviceLimits, GpuFeatureFlags, RayQuerySupport,
 };
 pub use cost::{
     analyze_gpu_cost, GpuBottleneckKind, GpuCostConfig, GpuCostReport, GpuPassCost,
@@ -77,6 +78,11 @@ pub use naga_emit::{lower_and_emit, CompileOptions, EmittedShaders};
 pub use native_rt::NativeGpuDriver;
 pub use ptx::emit_ptx;
 pub use race_check::validate_compute_races;
+pub use ray_query::{
+    emit_metal_ray_query_msl, emit_ray_query_shader, emit_vulkan_ray_query_spirv,
+    emit_wgsl_ray_query, trace_ray_cpu, validate_ray_query_spec, RayDesc, RayHit,
+    RayQueryArtifact, RayQueryFlags, RayQueryShaderSpec, RayQueryTarget, Triangle,
+};
 pub use reflection::{
     validate_bundle_reflection, validate_ptx_text, validate_spirv_words, ShaderReflectionRecord,
 };
