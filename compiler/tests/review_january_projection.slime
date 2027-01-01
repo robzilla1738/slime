@@ -1,0 +1,16 @@
+struct Ledger {
+    fees: [i32; 3],
+    total: i32,
+}
+
+fn post(mut fee: i32, mut total: i32) {
+    fee += 3
+    total += fee
+}
+
+pub fn main() -> i32 {
+    let mut book = Ledger { fees: [3, 5, 7], total: 10 }
+    post(mut book.fees[1], mut book.total)
+    post(mut book.fees[2], mut book.total)
+    book.fees[0] + book.fees[1] + book.fees[2] + book.total
+}

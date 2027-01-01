@@ -16,6 +16,7 @@ mod parser
 mod resolve
 mod check
 mod borrow
+mod reflection
 mod mir
 mod backend_vm
 mod backend_c
@@ -24,7 +25,7 @@ use token.{Diag, Edition, push_json_str}
 use lexer.{lex_bytes, format_lex_json}
 use parser.{parse_bytes}
 use ast.{format_ast_json}
-use resolve.{resolve_entry}
+use resolve.{resolve_check, resolve_entry}
 use check.{check_program}
 use borrow.{borrow_check_program}
 use mir.{lower_to_mir, verify_mir, format_mir}
@@ -167,7 +168,7 @@ pub fn main() uses { Process, Fs, Console } {
         return
     }
     if cs == "check" {
-        let res = resolve_entry(file_path.as_str(), edition)
+        let res = resolve_check(file_path.as_str(), edition)
         let checked = check_program(res)
         let bdiags = borrow_check_program(res, checked)
         let mut all: Vec<Diag> = Vec.new()

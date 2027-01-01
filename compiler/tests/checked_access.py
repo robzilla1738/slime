@@ -27,6 +27,12 @@ class CheckedAccess(unittest.TestCase):
                         self.assertEqual(run.returncode, 0, run.stderr)
                         self.assertEqual(run.stdout, stdout)
 
+    def test_main_scalar_results(self):
+        self.check_program("pub fn main() -> i32 { println(8i32); 23i32 + 7i32 }", stdout="8\n30\n")
+        self.check_program("pub fn main() -> u64 { 18446744073709551615u64 }", stdout="18446744073709551615\n")
+        self.check_program("pub fn main() -> bool { true }", stdout="true\n")
+        self.check_program("pub fn main() -> f64 { 2.125f64 }", stdout="2.125\n")
+
     def test_boundaries(self):
         self.check_program("""
             pub fn main() {

@@ -11,8 +11,8 @@ use crate.token.{Diag, diag_new}
 use crate.ast.{
     Ast, ExprKind, ItemKind, NO_NODE, ParamMode, PatKind, StmtKind,
 }
-use crate.resolve.{ResolvedProgram}
-use crate.check.{CheckResult, base_type_head, generic_inner, is_copy_primitive, split_top_comma, ty_to_str}
+use crate.resolve.{ResolvedProgram, resolve_type, expand_use_paths, split_use_leaf}
+use crate.check.{CheckResult, array_elem_ty, base_type_head, generic_inner, is_copy_primitive, split_top_comma, ty_to_str}
 
 struct LocalState {
     name: String,
@@ -57,65 +57,28 @@ fn collect_copy_bounds(ast: Ast, mut ctx: BorrowCtx, item: usize) {
     }
 }
 
-// Return the declaring module and item together. A name shared by a
-// sibling is never a reason to assume its Copy attribute.
-fn declared_type(prog: ResolvedProgram, module_name: str, name: str, requester: str) -> Option<(usize, usize)> {
-    let mut si = 0usize
-    while si < prog.syms.len() {
-        if prog.syms[si].name.as_str() == name && prog.syms[si].mod_name.as_str() == module_name {
-            let nominal = match prog.syms[si].kind { .Struct => true, .Enum => true, _ => false }
-            if nominal && (module_name == requester || prog.syms[si].is_pub) {
-                let mut mi = 0usize
-                while mi < prog.mods.len() {
-                    if prog.mods[mi].name.as_str() == module_name {
-                        return Some((mi, prog.syms[si].item_id.to_usize()))
-                    }
-                    mi += 1usize
-                }
-            }
-        }
-        si += 1usize
+/// A fixed array in an @copy carrier requires a Copy element at every
+/// instantiation. This does not give an unbounded parameter a blanket Copy
+/// bound for unrelated Vec or slice projections.
+fn copy_array_projection(prog: ResolvedProgram, checked: CheckResult, off: usize, ast: Ast, mut ctx: BorrowCtx, eu: usize, element: str) -> bool {
+    if !match ast.exprs[eu].kind { .Index => true, _ => false } { return false }
+    let field = ast.exprs[eu].a.to_usize()
+    if !match ast.exprs[field].kind { .Field => true, _ => false } { return false }
+    let array = checked.expr_types[off + field].clone()
+    if !array.starts_with("[") || !array.contains(";") || array_elem_ty(array.as_str()).as_str() != element { return false }
+    let owner = checked.expr_types[off + ast.exprs[field].a.to_usize()].clone()
+    let (mi, item) = match resolve_type(prog, ctx.mod_index, base_type_head(owner.as_str())) {
+        Some(pair) => pair,
+        None => return false,
     }
-    None
-}
-
-fn resolve_type(prog: ResolvedProgram, ctx: BorrowCtx, name: str) -> Option<(usize, usize)> {
-    let current = ctx.cur_mod.as_str()
-    let (module_name, leaf) = split_use_leaf(prog, name, current)
-    let local = declared_type(prog, module_name.as_str(), leaf.as_str(), current)
-    if name.contains(".") || match local { Some(_) => true, _ => false } { return local }
-    let mut found: Option<(usize, usize)> = None
-    let mut named = false
-    let mut ambiguous = false
-    let mut ti = 0usize
-    while ti < prog.mods[ctx.mod_index].ast.top_items.len() {
-        let iu = prog.mods[ctx.mod_index].ast.top_items[ti].to_usize()
-        if match prog.mods[ctx.mod_index].ast.items[iu].kind { .Use => true, _ => false } {
-            let paths = expand_use_paths(prog.mods[ctx.mod_index].ast.items[iu].name.as_str())
-            let mut pi = 0usize
-            while pi < paths.len() {
-                let (src, imported) = split_use_leaf(prog, paths[pi].as_str(), current)
-                let explicit = imported.as_str() == name
-                if explicit || (!named && imported == "*") {
-                    match declared_type(prog, src.as_str(), name, current) {
-                        Some((mi, item)) => {
-                            if explicit && !named { found = None; ambiguous = false; named = true }
-                            match found {
-                                Some((prev_m, prev_item)) => {
-                                    if mi != prev_m || item != prev_item { ambiguous = true }
-                                }
-                                None => { found = Some((mi, item)) }
-                            }
-                        }
-                        None => {}
-                    }
-                }
-                pi += 1usize
-            }
-        }
-        ti += 1usize
+    if !prog.mods[mi].ast.items[item].is_copy { return false }
+    let mut p = ctx.type_params.len()
+    while p > 0usize {
+        p -= 1usize
+        if ctx.type_params[p].0.as_str() == element { return true }
     }
-    if ambiguous { None } else { found }
+    ctx.diags.push(diag_new("E_COPY_INVALID", "non-Copy element in a Copy array field", ast.exprs[eu].start, ast.exprs[eu].end))
+    false
 }
 
 fn is_copy_type_name(prog: ResolvedProgram, ctx: BorrowCtx, ty: str) -> bool {
@@ -125,7 +88,7 @@ fn is_copy_type_name(prog: ResolvedProgram, ctx: BorrowCtx, ty: str) -> bool {
         if ctx.type_params[p].0.as_str() == ty { return ctx.type_params[p].1 }
     }
     if is_copy_primitive(ty) { return true }
-    let (mi, item) = match resolve_type(prog, ctx, base_type_head(ty)) {
+    let (mi, item) = match resolve_type(prog, ctx.mod_index, base_type_head(ty)) {
         Some(pair) => pair,
         None => return false,
     }
@@ -134,7 +97,8 @@ fn is_copy_type_name(prog: ResolvedProgram, ctx: BorrowCtx, ty: str) -> bool {
     if args.len() != prog.mods[mi].ast.items[item].ty_params_len.to_usize() { return false }
     let mut k = 0usize
     while k < args.len() {
-        if !is_copy_type_name(prog, ctx, args[k].as_str()) { return false }
+        let param = prog.mods[mi].ast.items[item].ty_params_start.to_usize() + k
+        if !prog.mods[mi].ast.strs[param].starts_with("const ") && !is_copy_type_name(prog, ctx, args[k].as_str()) { return false }
         k += 1usize
     }
     true
@@ -479,86 +443,67 @@ fn fn_param_is_mut(prog: ResolvedProgram, mod_nm: str, fname: str, arg_idx: usiz
     false
 }
 
-/// Expands a parsed `use` path such as `crate.a.{b, c.{d}}` into full dotted
-/// paths (`crate.a.b`, `crate.a.c.d`).
-fn expand_use_paths(path: str) -> Vec<String> {
-    let mut out: Vec<String> = Vec.new()
-    let b = path.as_bytes()
-    let mut open = b.len()
-    let mut k = 0usize
-    while k < b.len() { if b[k] == 123u8 { open = k; break }; k += 1usize }
-    if open == b.len() {
-        out.push(String.from(path))
-        return out
+/// Keep paths as AST projections, from the leaf back to the root. Unknown
+/// indices can coincide, but distinct fields beyond an index still cannot.
+fn append_place_path(ast: Ast, eid: u32, mut path: Vec<usize>) {
+    let mut eu = eid.to_usize()
+    loop {
+        path.push(eu)
+        if !match ast.exprs[eu].kind { .Field => true, .Index => true, _ => false } { break }
+        eu = ast.exprs[eu].a.to_usize()
     }
-    let prefix = path[0usize..open]
-    let mut close = b.len()
-    let mut depth = 0u32
-    k = open
-    while k < b.len() {
-        if b[k] == 123u8 { depth += 1u32 }
-        else if b[k] == 125u8 && depth > 0u32 {
-            depth -= 1u32
-            if depth == 0u32 { close = k; break }
-        }
-        k += 1usize
-    }
-    if close == b.len() { return out }
-    let mut part_s = open + 1usize
-    depth = 0u32
-    k = open + 1usize
-    while k <= close {
-        let at_end = k == close
-        let ch = if at_end { 44u8 } else { b[k] }
-        if ch == 123u8 { depth += 1u32 }
-        else if ch == 125u8 && depth > 0u32 { depth -= 1u32 }
-        else if ch == 44u8 && depth == 0u32 {
-            let part = path[part_s..k]
-            if part.len() > 0usize {
-                let mut full = String.from(prefix)
-                full.push_str(part)
-                let sub = expand_use_paths(full.as_str())
-                let mut si = 0usize
-                while si < sub.len() { out.push(sub[si].clone()); si += 1usize }
-            }
-            part_s = k + 1usize
-        }
-        k += 1usize
-    }
-    out
 }
 
-/// Splits `crate.m.leaf` into (`m`, `leaf`); `crate.leaf` and `self.leaf` map to the owning module.
-fn split_use_leaf(prog: ResolvedProgram, path: str, cur_mod: str) -> (String, String) {
-    let b = path.as_bytes()
-    let mut last = b.len()
-    let mut prev = b.len()
-    let mut k = 0usize
-    while k < b.len() {
-        if b[k] == 46u8 { prev = last; last = k }
-        k += 1usize
+fn literal_index(ast: Ast, eid: u32) -> Option<u64> {
+    let eu = eid.to_usize()
+    if !match ast.exprs[eu].kind { .Int => true, _ => false } { return None }
+    let radix = ast.exprs[eu].base.radix().to_u64()
+    let text = ast.exprs[eu].text.clone()
+    let digits = text.as_bytes()
+    let mut n = 0u64
+    let mut i = 0usize
+    while i < digits.len() {
+        let b = digits[i]
+        i += 1usize
+        if b == 95u8 { continue }
+        let d = if b >= 48u8 && b <= 57u8 { b - 48u8 }
+            else if b >= 97u8 && b <= 102u8 { b - 87u8 }
+            else if b >= 65u8 && b <= 70u8 { b - 55u8 }
+            else { return None }
+        if n > (18446744073709551615u64 - d.to_u64()) / radix { return None }
+        n = n * radix + d.to_u64()
     }
-    if last == b.len() { return (String.from(cur_mod), String.from(path)) }
-    let leaf = String.from(path[last + 1usize..b.len()])
-    let ms = if prev == b.len() { 0usize } else { prev + 1usize }
-    let m = path[ms..last]
-    if m == "self" { return (String.from(cur_mod), leaf) }
-    if m == "super" {
-        let mut owner = String.from(cur_mod)
-        let mut start = 0usize
-        while start < last {
-            let mut end = start
-            while end < last && b[end] != 46u8 { end += 1usize }
-            if path[start..end] != "super" { return (String.new(), leaf) }
-            let mut mi = 0usize
-            while mi < prog.mods.len() && prog.mods[mi].name != owner { mi += 1usize }
-            if mi == prog.mods.len() { return (String.new(), leaf) }
-            owner = prog.mods[mi].parent.clone()
-            start = end + 1usize
+    Some(n)
+}
+
+fn places_overlap(ast: Ast, lhs: [usize], rhs: [usize]) -> bool {
+    let mut i = 1usize
+    while i <= lhs.len() && i <= rhs.len() {
+        let a = lhs[lhs.len() - i]
+        let b = rhs[rhs.len() - i]
+        match ast.exprs[a].kind {
+            .Path => { if ast.exprs[a].text != ast.exprs[b].text { return false } }
+            .Field => {
+                if !match ast.exprs[b].kind { .Field => true, _ => false } { return true }
+                if ast.exprs[a].b == NO_NODE && ast.exprs[b].b == NO_NODE &&
+                    ast.exprs[a].text != ast.exprs[b].text { return false }
+            }
+            .Index => {
+                if !match ast.exprs[b].kind { .Index => true, _ => false } { return true }
+                match literal_index(ast, ast.exprs[a].b) {
+                    Some(x) => match literal_index(ast, ast.exprs[b].b) {
+                        Some(y) => { if x != y { return false } }
+                        None => {}
+                    },
+                    None => {}
+                }
+            }
+            _ => return true,
         }
-        return (owner, leaf)
+        i += 1usize
     }
-    (String.from(m), leaf)
+    // Equal places and prefixes overlap.
+    true
 }
 
 fn borrow_call(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, eu: usize, use_pos: [(String, u32)]) {
@@ -566,7 +511,8 @@ fn borrow_call(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
     let els = ast.exprs[eu].list_start
     let ell = ast.exprs[eu].list_len
     if !checked.module_calls[mod_off + eu] { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
-    let mut mut_roots: Vec<String> = Vec.new()
+    let mut projections: Vec<usize> = Vec.new()
+    let mut starts: Vec<usize> = Vec.new()
     let mut ai = els.to_usize()
     let ae = ai + ell.to_usize()
     let mut arg_idx = 0usize
@@ -578,16 +524,18 @@ fn borrow_call(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
         match am {
             .Mut => match root_ident_of_expr(ast, av) {
                 Some(rn) => {
+                    let start = projections.len()
+                    append_place_path(ast, av, mut projections)
+                    starts.push(start)
                     let mut di = 0usize
-                    while di < mut_roots.len() {
-                        if mut_roots[di].as_str() == rn.as_str() {
+                    while di + 1usize < starts.len() {
+                        if places_overlap(ast, projections[start..], projections[starts[di]..starts[di + 1usize]]) {
                             let mut msg = String.from("cannot pass `")
                             msg.push_str(rn.as_str()); msg.push_str("` as `mut` more than once in the same call")
                             ctx.diags.push(diag_new("E0405", msg.as_str(), ast_s, ast_e))
                         }
                         di += 1usize
                     }
-                    mut_roots.push(rn.clone())
                     match find_local(ctx, rn.as_str()) {
                         Some(li) => {
                             if !ctx.locals[li].is_mut {
@@ -862,7 +810,10 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
                                 .Int => true, .Float => true, .Bool => true, .Char => true, .Str => true,
                                 _ => view_owner.len() > 0usize,
                             }
-                        } else { is_copy_type_name(prog, ctx, ty_name.as_str()) }
+                        } else {
+                            is_copy_type_name(prog, ctx, ty_name.as_str()) ||
+                                copy_array_projection(prog, checked, mod_off, ast, mut ctx, init_u, ty_name.as_str())
+                        }
                         let is_idx_copy = match init_k {
                             .Index => copy_flag && ty_name.as_str() != "unknown" && ty_name.as_str() != "str" && !ty_name.starts_with("["),
                             _ => false,

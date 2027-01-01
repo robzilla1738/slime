@@ -99,6 +99,99 @@ class CopyBounds(unittest.TestCase):
                             self.assertGreater(run.returncode, 0)
                             self.assertIn("E0403", [d["code"] for d in diagnostics])
 
+    def test_overlapping_and_disjoint_fields(self):
+        program = """
+            struct Pair { x: i32, y: i32 }
+            fn set(mut x: i32, mut y: i32) {}
+            fn edit(mut x: Pair, mut y: i32) {}
+            fn f(mut p: Pair) { BODY }
+        """
+        self.check(program.replace("BODY", "set(mut p.x, mut p.y)"))
+        self.check(program.replace("BODY", "set(mut p.x, mut p.x)"), "E0405")
+        self.check(program.replace("BODY", "edit(mut p, mut p.y)"), "E0405")
+
+    def test_overlapping_indices(self):
+        program = """
+            struct Row { data: [i32; 3], next: [i32; 3] }
+            fn set(mut x: i32, mut y: i32) {}
+            fn f(mut p: Row, i: usize, j: usize) { set(mut p.data[A], mut p.B) }
+        """
+        for left, right, expected in [
+            ("i", "next[i]", None),
+            ("2usize", "data[0x1usize]", None),
+            ("0b1usize", "data[1usize]", "E0405"),
+            ("1usize", "data[1usize]", "E0405"),
+            ("i", "data[j]", "E0405"),
+            ("i", "data[2usize]", "E0405"),
+        ]:
+            with self.subTest(left=left, right=right):
+                self.check(program.replace("[A]", "[" + left + "]").replace(".B", "." + right), expected)
+
+    def test_distinct_struct_fields(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            root = Path(work)
+            path = root / "main.slime"
+            for order in ("mod first\nmod second", "mod second\nmod first"):
+                path.write_text(order)
+                (root / "first.slime").write_text("struct Motion { x: [i32; 16] }")
+                (root / "second.slime").write_text("""
+                    struct Motion { x: i32 }
+                    fn value(m: Motion) -> i32 { m.x + 2i32 }
+                """)
+                run = subprocess.run([os.environ["Z03_SLIMEC"], "check", path],
+                                     capture_output=True, text=True, timeout=10)
+                self.assertEqual(run.returncode, 0, run.stdout)
+
+    def test_check_child_keeps_declared_parent_context(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            root = Path(work)
+            (root / "lib.slime").write_text("mod common\nmod decoder")
+            (root / "common.slime").write_text("pub fn size() -> usize { 8usize }")
+            path = root / "decoder.slime"
+            source = "use super.common.size\nfn length() -> usize { let n = size(); let m = n; n + m }"
+            for body, ok in ((source, True), (source.replace("n + m", "true"), False)):
+                path.write_text(body)
+                proc = subprocess.run([os.environ["Z03_SLIMEC"], "check", path],
+                                      capture_output=True, text=True, timeout=10)
+                report = json.loads(proc.stdout)
+                self.assertEqual(report["modules"], 3)
+                if ok:
+                    self.assertEqual(proc.returncode, 0, report)
+                else:
+                    self.assertIn("E0301", [e["code"] for e in report["diags"]])
+            stray = root / "other.slime"
+            stray.write_text("use super.common.size\nfn f() -> usize { true }")
+            proc = subprocess.run([os.environ["Z03_SLIMEC"], "check", stray],
+                                  capture_output=True, text=True, timeout=10)
+            self.assertEqual(json.loads(proc.stdout)["modules"], 1)
+            self.assertGreater(proc.returncode, 0)
+
+    def test_generic_array_field(self):
+        template = """
+            ATTR
+            struct Storage<Value, const Count: usize> { cells: [Value; Count] }
+            fn replace<T, const N: usize>(mut xs: Storage<T, N>, value: T) -> T {
+                let old = xs.cells[0usize]
+                xs.cells[0usize] = value
+                old
+            }
+        """
+        self.check(template.replace("ATTR", "@copy"))
+        self.check(template.replace("ATTR", ""), "E0403")
+        self.check("""
+            @copy
+            struct Storage<Value, const Count: usize> { cells: [Value; Count] }
+            fn bad(mut xs: Storage<String, 2>, item: String) -> String {
+                let old = xs.cells[0usize]
+                xs.cells[0usize] = item
+                old
+            }
+        """, "E_COPY_INVALID")
+        self.check("""
+            struct Boxed<T> { value: T }
+            fn bad(x: Boxed<i32>) -> bool { x.value }
+        """, "E0301")
+
     def test_grouped_super_import(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             root = Path(work)
@@ -212,7 +305,7 @@ class CopyBounds(unittest.TestCase):
     def test_library(self):
         for path in ("std/ring.slime", "std/ordered_map.slime", "std/slotmap.slime",
                      "std/smallvec.slime", "packages/media/src/webp.slime",
-                     "packages/dispatch_live/src/lib.slime"):
+                     "packages/dispatch_live/src/lib.slime", "packages/dsp_ring/src/lib.slime"):
             with self.subTest(path=path):
                 subprocess.run([os.environ["Z03_SLIMEC"], "check", path], check=True,
                                capture_output=True, text=True, timeout=10)

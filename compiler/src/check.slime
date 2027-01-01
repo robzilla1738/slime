@@ -8,7 +8,7 @@ use crate.token.{Diag, diag_new}
 use crate.ast.{
     Ast, ExprKind, ItemKind, NO_NODE, PatKind, StmtKind, TyKind,
 }
-use crate.resolve.{ResolvedProgram, SymKind}
+use crate.resolve.{ResolvedProgram, SymKind, resolve_type}
 
 pub struct VarBinding {
     pub name: String,
@@ -148,6 +148,24 @@ fn is_vec_ty(t: str) -> bool {
     t == "vec2" || t == "vec3" || t == "vec4" || t == "vec2u" || t == "vec3u" || t == "vec4u" || t == "vec2i" || t == "vec3i" || t == "vec4i"
 }
 
+fn swizzle_type(receiver: str, key: str) -> Option<String> {
+    let width = if receiver.starts_with("vec2") { 2usize } else if receiver.starts_with("vec3") { 3usize } else { 4usize }
+    if key.len() == 0usize || key.len() > 4usize { return None }
+    let mut i = 0usize
+    let alphabet = if "rgba".contains(key[0usize..1usize]) { "rgba" } else { "xyzw" }
+    while i < key.len() {
+        if !alphabet[0usize..width].contains(key[i..i + 1usize]) { return None }
+        i += 1usize
+    }
+    if key.len() == 1usize {
+        return Some(String.from(if receiver.ends_with("u") { "u32" } else if receiver.ends_with("i") { "i32" } else { "f32" }))
+    }
+    let mut ty = String.from("vec")
+    ty.push_u64_dec(key.len().to_u64())
+    ty.push_str(receiver[4usize..receiver.len()])
+    Some(ty)
+}
+
 pub fn slice_type(t: str) -> String {
     if t == "str" || t == "String" { return String.from("str") }
     let elem = if t.starts_with("Vec<") { unwrap_generic_arg(t, "Vec<") }
@@ -159,7 +177,7 @@ pub fn slice_type(t: str) -> String {
     result
 }
 
-fn array_elem_ty(t: str) -> String {
+pub fn array_elem_ty(t: str) -> String {
     if !t.starts_with("[") || !t.ends_with("]") { return String.from("unknown") }
     let inner = t[1usize..t.len() - 1usize]
     let bs = inner.as_bytes()
@@ -433,28 +451,60 @@ fn lookup_method_sig(prog: ResolvedProgram, owner: str, method: str) -> Option<S
     None
 }
 
-fn lookup_struct_field(prog: ResolvedProgram, owner: str, field: str) -> Option<String> {
-    let base = strip_generics(owner)
-    let mut i = 0usize
-    while i < prog.syms.len() {
-        let is_st = match prog.syms[i].kind { .Struct => true, _ => false }
-        if is_st && prog.syms[i].name.as_str() == base.as_str() {
-            match find_mod_idx(prog, prog.syms[i].mod_name.as_str()) {
-                Some(mi) => {
-                    let iu = prog.syms[i].item_id.to_usize()
-                    let mut fi = prog.mods[mi].ast.items[iu].fields_start.to_usize()
-                    let fe = fi + prog.mods[mi].ast.items[iu].fields_len.to_usize()
-                    while fi < fe {
-                        if prog.mods[mi].ast.fields[fi].name.as_str() == field {
-                            return Some(ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.fields[fi].ty))
-                        }
-                        fi += 1usize
+/// Substitute entire identifiers simultaneously. Replacing substrings or
+/// reprocessing an already substituted name changes types such as Vec<T>.
+pub fn specialize_type(ast: Ast, iu: usize, args: [String], original: str) -> String {
+    if args.len() == 0usize || args.len() != ast.items[iu].ty_params_len.to_usize() {
+        return String.from(original)
+    }
+    let first = ast.items[iu].ty_params_start.to_usize()
+    let bytes = original.as_bytes()
+    let mut start = 0usize
+    let mut end = 0usize
+    let mut result = String.new()
+    while end <= bytes.len() {
+        let ch = if end == bytes.len() { 0u8 } else { bytes[end] }
+        if ch == 0u8 || ch == 60u8 || ch == 62u8 || ch == 91u8 || ch == 93u8 ||
+            ch == 40u8 || ch == 41u8 || ch == 44u8 || ch == 59u8 {
+            if end > start {
+                let ident = original[start..end]
+                let mut i = 0usize
+                while i < args.len() {
+                    let name = ast.strs[first + i].clone()
+                    if name.as_str() == ident { break }
+                    if name.starts_with("const ") {
+                        let mut pos = 6usize
+                        while pos < name.len() && name.as_bytes()[pos] != 58u8 { pos += 1usize }
+                        if name[6usize..pos] == ident { break }
                     }
+                    i += 1usize
                 }
-                None => {}
+                if i < args.len() { result.push_str(args[i].as_str()) } else { result.push_str(ident) }
             }
+            if end < bytes.len() { result.push_str(original[end..end + 1usize]) }
+            start = end + 1usize
         }
-        i += 1usize
+        end += 1usize
+    }
+    result
+}
+
+fn lookup_struct_field(prog: ResolvedProgram, current: str, owner: str, field: str) -> Option<String> {
+    let module = match find_mod_idx(prog, current) { Some(m) => m, None => return None }
+    let (mi, iu) = match resolve_type(prog, module, base_type_head(owner)) {
+        Some(key) => key,
+        None => return None,
+    }
+    if !match prog.mods[mi].ast.items[iu].kind { .Struct => true, _ => false } { return None }
+    let mut fi = prog.mods[mi].ast.items[iu].fields_start.to_usize()
+    let fe = fi + prog.mods[mi].ast.items[iu].fields_len.to_usize()
+    while fi < fe {
+        if prog.mods[mi].ast.fields[fi].name.as_str() == field {
+            let original = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.fields[fi].ty)
+            let args = split_top_comma(generic_inner(owner))
+            return Some(specialize_type(prog.mods[mi].ast, iu, args.as_slice(), original.as_str()))
+        }
+        fi += 1usize
     }
     None
 }
@@ -647,7 +697,7 @@ fn bind_pat(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, pid: u32, ty: st
             while i < kl {
                 let kp = ast.pat_ids[(ks + i).to_usize()]
                 let fn_s = ast.strs[(fns0 + i).to_usize()].clone()
-                let fty = match lookup_struct_field(prog, ty, fn_s.as_str()) {
+                let fty = match lookup_struct_field(prog, ctx.cur_mod.as_str(), ty, fn_s.as_str()) {
                     Some(t) => t,
                     None => String.from("unknown"),
                 }
@@ -713,6 +763,25 @@ fn check_block(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, bid: u32, exp
     tail_ty
 }
 
+fn descriptor_property(variant: bool, key: str) -> Option<String> {
+    if key == "name" { return Some(String.from("str")) }
+    if key == "index" { return Some(String.from(if variant { "u32" } else { "usize" })) }
+    if key == "is_struct" { return Some(String.from("bool")) }
+    if variant {
+        if key == "field_count" { return Some(String.from("usize")) }
+        if key == "is_tuple" { return Some(String.from("bool")) }
+        return None
+    }
+    if key == "ty" || key == "element_ty" || key == "key_ty" { return Some(String.from("str")) }
+    if key == "attrs" { return Some(String.from("[str]")) }
+    if key == "offset" || key == "size" || key == "align" || key == "gpu_offset" || key == "gpu_size" || key == "gpu_align" {
+        return Some(String.from("usize"))
+    }
+    if key == "is_pub" || key == "is_copy" || key == "is_enum" || key == "is_option" ||
+        key == "is_vector" || key == "is_array" || key == "is_map" { return Some(String.from("bool")) }
+    None
+}
+
 fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expected: str) -> String {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.from("unknown") }
     let eu = eid.to_usize()
@@ -747,7 +816,12 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 ty = if expected.starts_with("Option<") { String.from(expected) } else { String.from("Option<unknown>") }
             } else {
                 match lookup_var(ctx, ns) {
-                    Some(vt) => { ty = vt }
+                    Some(vt) => {
+                        if (vt == "ComptimeField" || vt == "ComptimeVariant") && expected != "<descriptor>" {
+                            ctx.diags.push(diag_new("E0313", "reflection descriptor cannot escape its loop", est, een))
+                        }
+                        ty = vt
+                    }
                     None => match is_const_name(prog, ns) {
                         Some(ct) => { ty = ct }
                         None => {
@@ -834,6 +908,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 .Path => {
                     let fn_name = ct.as_str()
                     if fn_name == "println" || fn_name == "print" || fn_name == "eprintln" { ty = String.from("()") }
+                    else if is_vec_ty(fn_name) || fn_name == "mat4" || fn_name == "mat3" || fn_name == "mat2" { ty = ct.clone() }
                     else if fn_name == "Some" {
                         let inner = if arg_tys.len() > 0usize { arg_tys[0usize].clone() } else { String.from("unknown") }
                         let mut o = String.from("Option<"); o.push_str(inner.as_str()); o.push_str(">"); ty = o
@@ -921,11 +996,36 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 set_expr_ty(mut ctx, eid, ty.as_str())
                 return ty
             }
-            let base_ty = check_expr(prog, ast, mut ctx, ea, "unknown")
+            let receiver_hint = if etext == "has_attr" || etext == "matches" || etext == "make_default" || etext == "make_unit" { "<descriptor>" } else { "unknown" }
+            let base_ty = check_expr(prog, ast, mut ctx, ea, receiver_hint)
             let mut ai = els.to_usize()
             let ae = ai + ell.to_usize()
-            while ai < ae { let _ = check_expr(prog, ast, mut ctx, ast.call_args[ai].value, "unknown"); ai += 1usize }
+            let mut first = String.from("unknown")
+            let pushing = base_ty.starts_with("Vec<") && etext == "push" && ell == 1u32
+            let hint = if pushing { generic_inner(base_ty.as_str()) } else { "unknown" }
+            while ai < ae {
+                let actual = check_expr(prog, ast, mut ctx, ast.call_args[ai].value, hint)
+                if ai == els.to_usize() { first = actual }
+                ai += 1usize
+            }
             let m = etext.as_str()
+            if pushing {
+                if hint == "unknown" && first != "unknown" && match ast.exprs[ea.to_usize()].kind { .Path => true, _ => false } {
+                    let mut i = ctx.vars.len()
+                    while i > 0usize {
+                        i -= 1usize
+                        if ctx.vars[i].name == ast.exprs[ea.to_usize()].text {
+                            let mut inferred = String.from("Vec<")
+                            inferred.push_str(first.as_str())
+                            inferred.push_str(">")
+                            ctx.vars[i].ty = inferred
+                            break
+                        }
+                    }
+                } else if !tys_compatible(prog, hint, first.as_str()) {
+                    ctx.diags.push(diag_new("E0301", "pushed value does not match vector element type", est, een))
+                }
+            }
             if (base_ty == "f32" || base_ty == "f64" || base_ty == "float") && m.starts_with("to_") {
                 let target = m[3usize..m.len()]
                 if is_int_ty(target) && target != "i32" && target != "i64" && target != "u32" && target != "u64" {
@@ -955,13 +1055,31 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
         }
         .Field => {
-            let bt = check_expr(prog, ast, mut ctx, ea, "unknown")
+            let bt = check_expr(prog, ast, mut ctx, ea, "<descriptor>")
             let fnm = etext.as_str()
-            if (bt.as_str() == "ComptimeField" && (fnm == "name" || fnm == "ty")) || (bt == "ComptimeVariant" && fnm == "name") {
-                set_expr_ty(mut ctx, eid, "str")
-                return String.from("str")
+            if is_vec_ty(bt.as_str()) {
+                let swizzle = match swizzle_type(bt.as_str(), fnm) {
+                    Some(t) => t,
+                    None => {
+                        ctx.diags.push(diag_new("E0306", "invalid vector component selection", est, een))
+                        String.from("unknown")
+                    }
+                }
+                set_expr_ty(mut ctx, eid, swizzle.as_str())
+                return swizzle
             }
-            match lookup_struct_field(prog, bt.as_str(), fnm) {
+            if bt == "ComptimeField" || bt == "ComptimeVariant" {
+                let prop = match descriptor_property(bt == "ComptimeVariant", fnm) {
+                    Some(t) => t,
+                    None => {
+                        ctx.diags.push(diag_new("E0306", "unknown descriptor property", est, een))
+                        String.from("unknown")
+                    }
+                }
+                set_expr_ty(mut ctx, eid, prop.as_str())
+                return prop
+            }
+            match lookup_struct_field(prog, ctx.cur_mod.as_str(), bt.as_str(), fnm) {
                 Some(ft) => { ty = ft }
                 None => {
                     if is_enum_name(prog, bt.as_str()) { ty = bt }
@@ -1056,9 +1174,13 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 None => check_for_iter(prog, ast, mut ctx, ea),
             }
             bind_pat(prog, ast, mut ctx, eu32, elem_ty.as_str(), false)
-            let _ = check_block(prog, ast, mut ctx, eb, "()")
+            let parallel = esuf == "par"
+            let body = check_block(prog, ast, mut ctx, eb, if parallel { expected } else { "()" })
             pop_scope(mut ctx)
-            ty = String.from("()")
+            if parallel && body != "()" && body != "bool" && body != "unknown" && body != "float" && !is_num_ty(body.as_str()) {
+                ctx.diags.push(diag_new("E0301", "parallel reduction must yield a number or bool", est, een))
+            }
+            ty = if parallel { body } else { String.from("()") }
         }
         .Return => {
             let crt = ctx.cur_ret_ty.clone()
@@ -1129,7 +1251,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             while fi < fe {
                 let fnm = ast.field_inits[fi].name.clone()
                 let fval = ast.field_inits[fi].value
-                let want = match lookup_struct_field(prog, etext.as_str(), fnm.as_str()) {
+                let want = match lookup_struct_field(prog, ctx.cur_mod.as_str(), etext.as_str(), fnm.as_str()) {
                     Some(ft) => ft,
                     None => String.from("unknown"),
                 }
@@ -1251,6 +1373,14 @@ fn reflection_element(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u
             }
         }
         _ => return None,
+    }
+    let mut ti = 0usize
+    while ti < ast.top_items.len() {
+        let iu = ast.top_items[ti].to_usize()
+        if ast.items[iu].name == ast.exprs[bu].text && ast.items[iu].fields_len > 1024u32 {
+            ctx.diags.push(diag_new("E0313", "reflection exceeds the 1024 member fuel limit", ast.exprs[eu].start, ast.exprs[eu].end))
+        }
+        ti += 1usize
     }
     set_expr_ty(mut ctx, eid, if variants { "ComptimeVariants" } else { "ComptimeFields" })
     Some(String.from(if variants { "ComptimeVariant" } else { "ComptimeField" }))
