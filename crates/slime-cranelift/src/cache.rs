@@ -208,6 +208,7 @@ pub fn function_content_hash(
         .hash(&mut w);
 
     // Exact function body including spans (trap locations are embedded in code).
+    module.test_step_limits.is_empty().hash(&mut w);
     func.hash(&mut w);
 
     // Collect every module definition reachable from this function's types and body.

@@ -345,6 +345,9 @@ impl JitHostState {
 pub(crate) type SharedCell = (Arc<AtomicU64>, Arc<AtomicU64>, Option<AlignedBuf>);
 
 pub(crate) struct JitSyncState {
+    // A test and all its workers consume one budget. Separate instances never share it.
+    steps_remaining: AtomicU64,
+    steps_exceeded: AtomicBool,
     next_id: AtomicU64,
     pub(super) release_log: OnceLock<Arc<Mutex<crate::runtime::ReleaseLog>>>,
     pool: OnceLock<TaskPool>,
@@ -366,8 +369,30 @@ pub(crate) struct JitSyncState {
 }
 
 impl JitSyncState {
+    pub(crate) fn start_step_budget(&self, limit: Option<u64>) {
+        self.steps_remaining.store(limit.unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.steps_exceeded.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn charge_step(&self) -> bool {
+        if self.steps_remaining.load(Ordering::Relaxed) == u64::MAX {
+            return true;
+        }
+        if self.steps_remaining.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+            return true;
+        }
+        self.steps_exceeded.store(true, Ordering::Relaxed);
+        false
+    }
+
+    pub(crate) fn step_limit_exceeded(&self) -> bool {
+        self.steps_exceeded.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn new() -> Self {
         Self {
+            steps_remaining: AtomicU64::new(u64::MAX),
+            steps_exceeded: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             release_log: OnceLock::new(),
             pool: OnceLock::new(),

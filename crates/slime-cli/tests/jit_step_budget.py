@@ -31,7 +31,8 @@ class StepBudget(unittest.TestCase):
                 with self.subTest(backend=backend, options=options):
                     result = subprocess.run(
                         [os.environ.get("SLIME_BIN", "slime"), "test", path,
-                         "--backend", backend, "--no-record", "--json", *options],
+                         "--backend", backend, "--no-record", "--plan", "--json", *options],
+                        env={**os.environ, "SLIME_CACHE_DIR": folder},
                         text=True, capture_output=True)
                     self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
                     report = json.loads(result.stdout)
