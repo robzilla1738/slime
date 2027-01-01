@@ -1,0 +1,84 @@
+//! Find articulation vertices with iterative depth-first search and low links. Return the count and read that prefix of out in ascending order. Provide 5n scratch slots. Quadratic time. Use a flat row-major n by n byte matrix with n positive. Zero means no edge. Supply symmetric weights and a zero diagonal. Provide at least n slots per vector and n squared per matrix.
+
+@copy
+pub enum CutVerticesError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn articulations(edges: [u8], n: usize, mut out: [usize], mut work: [usize]) -> Result<usize, CutVerticesError> {
+    if n == 0usize || edges.len() / n != n || edges.len() % n != 0usize { return Err(.InvalidShape) }
+    for i in 0usize..n {
+        if edges[i * n + i] != 0u8 { return Err(.InvalidInput) }
+        for j in 0usize..i {
+            if edges[i * n + j] != edges[j * n + i] { return Err(.InvalidInput) }
+        }
+    }
+    if out.len() < n || work.len() / 5usize < n { return Err(.Capacity) }
+    let low = n
+    let parent = 2usize * n
+    let cursor = 3usize * n
+    let cut = 4usize * n
+    for i in 0usize..(5usize * n) { work[i] = 0usize }
+    let mut time = 0usize
+    for root in 0usize..n {
+        if work[root] != 0usize { continue }
+        time += 1usize
+        work[root] = time
+        work[low + root] = time
+        work[parent + root] = n
+        let mut children = 0usize
+        let mut v = root
+        while v != n {
+            let p = work[parent + v]
+            let j = work[cursor + v]
+            if j == n {
+                if p != n {
+                    if p != root && work[low + v] >= work[p] { work[cut + p] = 1usize }
+                    if work[low + v] < work[low + p] { work[low + p] = work[low + v] }
+                }
+                v = p
+                continue
+            }
+            work[cursor + v] += 1usize
+            if j == p || edges[v * n + j] == 0u8 { continue }
+            if work[j] == 0usize {
+                if v == root { children += 1usize }
+                work[parent + j] = v
+                time += 1usize
+                work[j] = time
+                work[low + j] = time
+                v = j
+            } else if work[j] < work[low + v] {
+                work[low + v] = work[j]
+            }
+        }
+        if children > 1usize { work[cut + root] = 1usize }
+    }
+    let mut count = 0usize
+    for i in 0usize..n {
+        if work[cut + i] != 0usize {
+            out[count] = i
+            count += 1usize
+        }
+    }
+    Ok(count)
+}
+
+test "example" {
+    let graph = [0u8, 1u8, 0u8, 1u8, 0u8, 2u8, 0u8, 2u8, 0u8]
+    let mut out = [0usize; 3]
+    let mut work = [0usize; 15]
+    assert articulations(graph, 3usize, mut out, mut work)? == 1usize
+    assert out[0usize] == 1usize
+}
+
+test "invalid matrix leaves output untouched" {
+    let graph = [0u8, 1u8, 0u8, 1u8, 0u8, 2u8, 0u8, 2u8, 0u8]
+    let mut out = [0usize; 3]
+    let mut work = [0usize; 15]
+    assert articulations(graph, 4usize, mut out, mut work).is_err()
+    assert out[0usize] == 0usize
+}

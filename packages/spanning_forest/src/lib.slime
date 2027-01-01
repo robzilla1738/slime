@@ -1,0 +1,61 @@
+//! Build a minimum spanning forest using Prim's algorithm, with positive byte weights. Return the tree count. Output parents point toward the smallest vertex in each component. Roots point to themselves. Cost is scratch. Quadratic time. Use a flat row-major n by n byte matrix with n positive. Zero means no edge. Supply symmetric weights and a zero diagonal. Provide at least n slots per vector and n squared per matrix.
+
+@copy
+pub enum SpanningForestError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn forest(edges: [u8], n: usize, mut out: [usize], mut cost: [usize]) -> Result<usize, SpanningForestError> {
+    if n == 0usize || edges.len() / n != n || edges.len() % n != 0usize { return Err(.InvalidShape) }
+    for i in 0usize..n {
+        if edges[i * n + i] != 0u8 { return Err(.InvalidInput) }
+        for j in 0usize..i {
+            if edges[i * n + j] != edges[j * n + i] { return Err(.InvalidInput) }
+        }
+    }
+    if out.len() < n || cost.len() < n { return Err(.Capacity) }
+    for i in 0usize..n {
+        cost[i] = 256usize
+        out[i] = i
+    }
+    let mut roots = 0usize
+    for step in 0usize..n {
+        let mut best = 257usize
+        let mut chosen = 0usize
+        for i in 0usize..n {
+            if cost[i] != 0usize && cost[i] < best {
+                best = cost[i]
+                chosen = i
+            }
+        }
+        if best == 256usize { roots += 1usize }
+        cost[chosen] = 0usize
+        for i in 0usize..n {
+            let weight = edges[chosen * n + i].to_usize()
+            if weight != 0usize && cost[i] > weight {
+                cost[i] = weight
+                out[i] = chosen
+            }
+        }
+    }
+    Ok(roots)
+}
+
+test "example" {
+    let graph = [0u8, 1u8, 0u8, 1u8, 0u8, 2u8, 0u8, 2u8, 0u8]
+    let mut out = [0usize; 3]
+    let mut work = [0usize; 3]
+    assert forest(graph, 3usize, mut out, mut work)? == 1usize
+    assert out[2usize] == 1usize
+}
+
+test "invalid matrix leaves output untouched" {
+    let graph = [0u8, 1u8, 0u8, 1u8, 0u8, 2u8, 0u8, 2u8, 0u8]
+    let mut out = [0usize; 3]
+    let mut work = [0usize; 3]
+    assert forest(graph, 4usize, mut out, mut work).is_err()
+    assert out[0usize] == 0usize
+}
