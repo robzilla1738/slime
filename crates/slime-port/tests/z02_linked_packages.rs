@@ -4149,3 +4149,28 @@ test "conditional counts read the receiver before mutation" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_reader_views() {
+    let source = r#"namespace reader_views
+@derive(Copy)
+pub struct Tape { bytes:[u8], offset:u64 }
+pub fn Tape.window(cursor:Tape) -> [u8] { cursor.bytes[cursor.offset..cursor.bytes.len()] }
+test "copied view methods keep receiver lifetime" {
+    let t=Tape { bytes:"xyz", offset:1u64 }
+    assert t.window().len()==2u64
+    assert t.window()[0u64]==121u8
+}
+"#;
+    let dir = source_tree(
+        "reader_views",
+        &[
+            ("package.blood", "Package { name: \"reader_views\", caps: [] }\n"),
+            ("reader_views.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
