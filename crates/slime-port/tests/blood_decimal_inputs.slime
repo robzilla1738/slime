@@ -1,0 +1,22 @@
+use std.io.{parse_f64_slice, parse_signed_decimal_slice}
+
+test "strict decimal input retains its original grammar" {
+    assert parse_f64_slice("+.5".as_bytes(), 0usize, 3usize).is_err()
+    assert parse_f64_slice(".5".as_bytes(), 0usize, 2usize).is_err()
+    assert parse_f64_slice("+3".as_bytes(), 0usize, 2usize).is_err()
+    assert parse_f64_slice("0.5".as_bytes(), 0usize, 3usize)? == 0.5f64
+}
+
+test "signed decimal input accepts complete signed fractions and preserves subrange errors" {
+    assert parse_signed_decimal_slice("x+.5e1y".as_bytes(), 1usize, 6usize)? == 5.0f64
+    assert parse_signed_decimal_slice("+3".as_bytes(), 0usize, 2usize)? == 3.0f64
+    assert parse_signed_decimal_slice("-.0".as_bytes(), 0usize, 3usize)?.to_bits() == 0x8000000000000000u64
+    assert parse_signed_decimal_slice("1.".as_bytes(), 0usize, 2usize).is_err()
+    assert parse_signed_decimal_slice("-.".as_bytes(), 0usize, 2usize).is_err()
+    assert parse_signed_decimal_slice("++1".as_bytes(), 0usize, 3usize).is_err()
+    assert parse_signed_decimal_slice("+".as_bytes(), 0usize, 1usize).is_err()
+    match parse_signed_decimal_slice("x.3e+y".as_bytes(), 1usize, 5usize) {
+        Ok(_) => { assert false },
+        Err(e) => { assert e.offset >= 3usize && e.offset <= 5usize },
+    }
+}
