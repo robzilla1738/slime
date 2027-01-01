@@ -99,6 +99,39 @@ class NativeTesting(unittest.TestCase):
         """)
         self.assertEqual(len(tests), 1)
 
+    def test_distinct_io_codes(self):
+        self.compare("""
+            fn code(e: IoError) -> i32 {
+                match e {
+                    IoError.TimedOut => 11i32,
+                    IoError.LimitExceeded => 14i32,
+                    _ => 0i32,
+                }
+            }
+            test "io" {
+                assert code(IoError.TimedOut) == 11i32
+                assert code(IoError.LimitExceeded) == 14i32
+                assert code(IoError.Cancelled) == 0i32
+            }
+        """)
+
+    def test_local_error_enum(self):
+        self.compare("""
+            @copy
+            enum FmtError { Missing, Invalid }
+            fn fail() -> Result<usize, FmtError> { Err(FmtError.Invalid) }
+            test "nominal" {
+                assert match fail() {
+                    Err(FmtError.Invalid) => true,
+                    _ => false,
+                }
+            }
+        """)
+
+    def test_byte_path(self):
+        report = self.compare(Path("std/path.slime"))
+        self.assertEqual([case[1] for case in report], [True])
+
     def test_std(self):
         tests = self.compare(Path("std/iter.slime"))
         self.assertEqual([r[:2] for r in tests], [("std range and repeat iterators", True)])
