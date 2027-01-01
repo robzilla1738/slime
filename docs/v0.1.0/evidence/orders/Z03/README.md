@@ -2854,3 +2854,45 @@ workspace and lock resolution, alternate dependency names, nonempty
 grants and general package-name disambiguation are outside this proof.
 Native execution of edge_science and parity for remaining consumers
 including dataframe are still open.
+
+## Owned UTF-8, inferred vector elements and slice storage
+
+Proofs 1a7c931c and 4bd17dcd. Repairs 4b570be6 and fa435654.
+Darwin 27.3.1 arm64, Clang 23.1.8, Python 3.15.3, release
+Rust seed 44fc823d as SLIME and current Rust CLI as TABLE_SEED.
+The VM previously could not call String.from_utf8. Native code
+mistook the result for a byte. Unannotated vectors and slice
+bindings of array literals produced incompatible C initializers.
+
+```sh
+"$TABLE_SEED" check compiler/src/main.slime
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/storage/$d; done
+root=target/z03/storage
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/owned_utf8.py
+python3 -B compiler/tests/collection_storage.py
+python3 -B compiler/tests/text_views.py
+```
+
+Five owned conversion checks (including the real cache package),
+three collection storage checks and six borrowed text controls passed.
+Tests distinguish invalid sequences from U+FFFD and confirm that
+mutating the input cannot alter the owned string. Each vector push
+constrains its own lexical initializer. Literal-backed slices have
+separate array storage in the surrounding block.
+
+Seed and stages two and three built in 18.20, 6.77 and 6.06 s. The
+last two stages produced identical binaries and C. Relative to
+b1d39d80 the executable grew from 1,069,928 to 1,070,040 bytes,
+and C grew from 2,842,963 to 2,852,533 bytes. General inference for
+empty collections, duplicate module paths between dependencies,
+parallel reductions in dataframe and guarded qualification remain open.
