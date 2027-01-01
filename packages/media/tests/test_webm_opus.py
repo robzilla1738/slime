@@ -77,9 +77,18 @@ def check(cli, root):
     fixed = page(head, 0, 2) + page(tags, 1, 0)
     for i in range(6):
         fixed += page(audio[0], 2 + i, 4 if i == 5 else 0, 4920 if i == 5 else (i + 1) * 960)
-    compare(block(prefix, 4, count + audio[0] * 6), reference(fixed))
+    # Repetition intentionally drives some libopus float samples outside
+    # [-1,1]. Retain the raw SNR check, then check the driver's PCM contract.
+    unbounded = reference(fixed)
+    compare(block(prefix, 4, count + audio[0] * 6), unbounded)
     before = out.read_bytes()
-    for bad in (plain[:-1], plain.replace(b"OpusHead", b"OpusXead"), plain.replace(b"A_OPUS", b"A_FLAC"),
+    actual = struct.unpack(f"<{len(unbounded)}f", before)
+    assert max(abs(a - max(-1, min(b, 1))) for a, b in zip(actual, unbounded, strict=True)) < 0.0001
+    compare(fixed, unbounded, "opus-decode")
+    assert out.read_bytes() == before
+    bad_delay = plain.replace(bytes.fromhex("56aa832625a0"), bytes.fromhex("56aa83000001"))
+    assert bad_delay != plain
+    for bad in (bad_delay, plain[:-1], plain.replace(b"OpusHead", b"OpusXead"), plain.replace(b"A_OPUS", b"A_FLAC"),
                 block(prefix, 4, count + b"1234567"), block(prefix, 6, count + b"\x81\x80"),
                 block(prefix, 6, count + b"\x81\x81" + bytes(32)), block(prefix, 2, b"\x01\xff"),
                 block(prefix, 2, x, 150000000), block(prefix, 2, x, -20000000)):

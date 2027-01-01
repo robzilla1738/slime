@@ -641,18 +641,76 @@ pub fn decode_opus_ogg(data: [u8], limits: MediaLimits) -> Result<AudioPcm, Medi
     // containing only one SILK rate keeps its native-rate representation.
     let _ = walk_ogg(data, limits, false, mut decoder)?
     let info = walk_ogg(data, limits, true, mut decoder)?
-    let channels = info.head.channels.to_usize()
+    finish(take decoder, info.head, info.last_granule)
+}
+
+@copy
+pub struct OpusPacket {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Decode packet spans from a WebM track on its 48 kHz clock. Pre-skip
+/// and CodecDelay represent the same leading delay. DiscardPadding may
+/// trim only the last block, which can contain several laced packets.
+pub fn decode_opus_packets(data: [u8], private: [u8], packets: [OpusPacket],
+                           channels: u64, delay: Option<u64>, discard: u64,
+                           last_block: usize, limits: MediaLimits) -> Result<AudioPcm, MediaError> {
+    if data.len() > limits.max_input_bytes || private.len() > limits.max_input_bytes ||
+       packets.len() > limits.max_frames || packets.len() > limits.max_chunks {
+        return Err(media_err(.LimitExceeded, 0usize, 1058u32))
+    }
+    let mut head = parse_opus_head(private, 0usize)?
+    if channels != head.channels.to_u64() || last_block >= packets.len() {
+        return Err(media_err(.InvalidHeader, 0usize, 1059u32))
+    }
+    if let Some(ticks) = delay {
+        if ticks > 65535u64 || (head.pre_skip != 0u16 && ticks != head.pre_skip.to_u64()) {
+            return Err(media_err(.InvalidHeader, 0usize, 1060u32))
+        }
+        head.pre_skip = ticks.to_u16()
+    }
+    let mut decoder = Decoder.new()
+    decoder.khz = 48usize
+    let mut streams = Streams { count: 0usize, coupled: 0usize, map: [0u8; 255], states: Vec.new() }
+    streams.configure(private, head, limits, true, decoder.khz, 0usize)?
+    let mut previous = 0usize
+    let mut before_last = 0usize
+    for i in 0usize..packets.len() {
+        let span = packets[i]
+        if span.start < previous || span.end <= span.start || span.end > data.len() {
+            return Err(media_err(.InvalidData, span.start, 1061u32))
+        }
+        if i == last_block { before_last = decoder.samples.len() }
+        let packet = data[span.start..span.end]
+        if streams.count != 0usize {
+            streams.packet(packet, head, limits, span.start, true, mut decoder)?
+        } else {
+            decode_packet(packet, head, limits, span.start, mut decoder)?
+        }
+        previous = span.end
+    }
+    if discard > (decoder.samples.len() - before_last).to_u64() / channels {
+        return Err(media_err(.InvalidData, previous, 1062u32))
+    }
+    let end = decoder.samples.len().to_u64() / channels - discard
+    finish(take decoder, head, end)
+}
+
+fn finish(take source: Decoder, head: OpusHead, granule: u64) -> Result<AudioPcm, MediaError> {
+    let mut decoder = source
+    let channels = head.channels.to_usize()
     let rate = decoder.khz.to_u64()
-    if rate == 0u64 || info.last_granule > (decoder.samples.len() / channels).to_u64() * 48u64 / rate ||
-       info.last_granule < info.head.pre_skip.to_u64() {
+    if rate == 0u64 || granule > (decoder.samples.len() / channels).to_u64() * 48u64 / rate ||
+       granule < head.pre_skip.to_u64() {
         return Err(media_err(.InvalidData, 0usize, 1041u32))
     }
-    let start = (info.head.pre_skip.to_u64() * rate / 48u64).to_usize()
-    let end = (info.last_granule * rate / 48u64).to_usize()
+    let start = (head.pre_skip.to_u64() * rate / 48u64).to_usize()
+    let end = (granule * rate / 48u64).to_usize()
     let count = (end - start) * channels
     // RFC 6716 section 4.2.9, native-rate delay from the reference resampler.
     let delay = if rate == 8u64 { 4usize } else if rate == 12u64 { 9usize } else if rate == 16u64 { 12usize } else { 0usize }
-    let gain = pow(10.0f64, info.head.output_gain_q8.to_f64() / 5120.0f64).to_f32()
+    let gain = pow(10.0f64, head.output_gain_q8.to_f64() / 5120.0f64).to_f32()
     // Trim in place. If pre-skip is shorter than the decoder delay, copy
     // backwards to preserve the unread samples while inserting silence.
     for k in 0usize..count {

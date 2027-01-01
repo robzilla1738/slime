@@ -18,7 +18,7 @@ use media.hevc.{decode_hevc_video}
 use media.h264.{decode_h264_idr, decode_h264_video}
 use media.vp8.{decode_vp8_ivf}
 use media.vp9.{decode_vp9_keyframe, decode_vp9_ivf}
-use media.video.{decode_mp4_hevc, decode_mp4_av1, decode_mp4_h264, probe_mp4, probe_webm, probe_avi, decode_webm_vp8, decode_webm_vp9, decode_webm_av1}
+use media.video.{decode_webm_opus, decode_mp4_hevc, decode_mp4_av1, decode_mp4_h264, probe_mp4, probe_webm, probe_avi, decode_webm_vp8, decode_webm_vp9, decode_webm_av1}
 use media.deflate.{inflate_zlib_limited}
 
 fn err_name(k: MediaErrorKind) -> str {
@@ -826,8 +826,9 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if cmd == "opus-decode" && Process.arg_count() >= 4u32 {
-        match decode_opus_ogg(sl, lim) {
+    if (cmd == "opus-decode" || cmd == "webm-opus") && Process.arg_count() >= 4u32 {
+        let result = if cmd == "webm-opus" { decode_webm_opus(sl, lim) } else { decode_opus_ogg(sl, lim) }
+        match result {
             Ok(pcm) => {
                 if !write_pcm_f32_le(Process.arg(3u32), pcm) { return 2i32 }
                 print_pcm_ok(pcm)

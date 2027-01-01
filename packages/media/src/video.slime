@@ -9,12 +9,13 @@ pub use super.hevc.{decode_mp4_hevc}
 pub use super.h264.{decode_mp4_h264}
 pub use super.av1.{decode_mp4_av1}
 use super.mp4.{mp4_box}
+use super.opus.{OpusPacket, decode_opus_packets}
 use super.av1.{Av1Packet, Av1Still, decode_av1_packets}
 use super.vp9.{Vp9Packet, Vp9Video, decode_vp9_packets}
 use super.vp8.{Vp8Packet, Vp8Video, decode_vp8_packets}
 
 use super.common.{
-    MediaError, MediaLimits, media_err,
+    MediaError, MediaLimits, AudioPcm, media_err,
     checked_add_usize, checked_mul_u64, validate_image_rgba_bytes,
     read_u16_be, read_u16_le, read_u32_be, read_u32_le, read_u64_be, match_fourcc,
 }
@@ -309,7 +310,9 @@ pub fn probe_webm(data: [u8], limits: MediaLimits) -> Result<VideoInfo, MediaErr
 struct WebmTrack {
     private: Option<Av1Packet>,
     number: u64,
-    video: bool,
+    kind: u64,
+    channels: u64,
+    delay: Option<u64>,
     matches: bool,
     encoded: bool,
     width: u32,
@@ -317,7 +320,7 @@ struct WebmTrack {
 }
 
 fn new_track() -> WebmTrack {
-    WebmTrack { private: None, number: 0u64, video: false, matches: false, encoded: false, width: 0u32, height: 0u32 }
+    WebmTrack { private: None, number: 0u64, kind: 0u64, channels: 1u64, delay: None, matches: false, encoded: false, width: 0u32, height: 0u32 }
 }
 
 fn ebml_uint(data: [u8], pos: usize, end: usize) -> Result<u64, MediaError> {
@@ -338,19 +341,92 @@ struct PacketList {
     vp8: Vec<Vp8Packet>,
     vp9: Vec<Vp9Packet>,
     av1: Vec<Av1Packet>,
+    opus: Vec<OpusPacket>,
+    discard: u64,
+    last_block: usize,
 }
 
+const OPUS: u8 = 83u8
 const AV1: u8 = 49u8
 const VP8: u8 = 56u8
 const VP9: u8 = 57u8
 
+// Matroska CodecDelay and DiscardPadding use nanoseconds. Convert to
+// Opus clock ticks, rounding once and without multiplying the full u64.
+fn opus_ticks(ns: u64) -> u64 {
+    (ns / 1000000u64) * 48u64 + ((ns % 1000000u64) * 48u64 + 500000u64) / 1000000u64
+}
+
+// A lace has at most 256 packets. Xiph sizes sum bytes until the last
+// partial 255. EBML stores the first size and signed deltas thereafter.
+fn audio_block(data: [u8], start: usize, end: usize, flags: u8,
+               limits: MediaLimits, mut packets: PacketList) -> Result<(), MediaError> {
+    if packets.discard != 0u64 || flags & 8u8 != 0u8 {
+        return Err(media_err(.UnsupportedFeature, start, 1271u32))
+    }
+    let mode = flags & 6u8
+    let mut count = 1usize
+    let mut pos = start
+    if mode != 0u8 {
+        if pos == end { return Err(media_err(.Truncated, pos, 1272u32)) }
+        count += data[pos].to_usize()
+        pos += 1usize
+        if count == 1usize { return Err(media_err(.InvalidData, pos, 1273u32)) }
+    }
+    if count > limits.max_frames.min(limits.max_chunks).saturating_sub(packets.opus.len()) {
+        return Err(media_err(.LimitExceeded, start, 1274u32))
+    }
+    let mut lengths = [0usize; 256]
+    let mut used = 0usize
+    for i in 0usize..(count - 1usize) {
+        let mut size = 0u64
+        if mode == 2u8 {
+            loop {
+                if pos == end { return Err(media_err(.Truncated, pos, 1275u32)) }
+                let part = data[pos]
+                pos += 1usize
+                size += part.to_u64()
+                if part != 255u8 { break }
+            }
+        } else if mode == 4u8 {
+            if (end - pos) % count != 0usize { return Err(media_err(.InvalidData, start, 1276u32)) }
+            size = ((end - pos) / count).to_u64()
+        } else {
+            let (raw, next) = read_ebml_vint(data, pos, end, true)?
+            if i == 0usize { size = raw }
+            else {
+                let bias = (1u64 << ((next - pos) * 7usize - 1usize).to_u32()) - 1u64
+                let total = lengths[i - 1usize].to_u64() + raw
+                if total <= bias { return Err(media_err(.InvalidData, pos, 1277u32)) }
+                size = total - bias
+            }
+            pos = next
+        }
+        if size == 0u64 || size >= (end - pos).saturating_sub(used).to_u64() {
+            return Err(media_err(.InvalidData, pos, 1278u32))
+        }
+        lengths[i] = size.to_usize()
+        used += size.to_usize()
+    }
+    if used >= end - pos { return Err(media_err(.Truncated, pos, 1279u32)) }
+    lengths[count - 1usize] = end - pos - used
+    packets.last_block = packets.opus.len()
+    for i in 0usize..count {
+        packets.opus.push(OpusPacket { start: pos, end: pos + lengths[i] })
+        pos += lengths[i]
+    }
+    Ok(())
+}
+
 // The parent check limits traversal to the WebM hierarchy. Element payloads
 // such as codec-private data and audio samples are never scanned for IDs.
-fn collect_video(data: [u8], start: usize, end: usize, parent: u64, depth: usize,
+fn collect_track(data: [u8], start: usize, end: usize, parent: u64, depth: usize,
                limits: MediaLimits, mut count: Vec<usize>, mut track: WebmTrack,
                mut packets: PacketList) -> Result<(), MediaError> {
     if depth > limits.max_depth { return Err(media_err(.DepthExceeded, start, 1235u32)) }
     let mut pos = start
+    let mut padding: Option<u64> = None
+    let mut selected_audio = false
     while pos < end {
         count[0usize] += 1usize
         if count[0usize] > limits.max_chunks { return Err(media_err(.LimitExceeded, pos, 1236u32)) }
@@ -361,20 +437,28 @@ fn collect_video(data: [u8], start: usize, end: usize, parent: u64, depth: usize
         }
         if (parent == 0u64 && id == 0x18538067u64) ||
            (parent == 0x18538067u64 && (id == 0x1654ae6bu64 || id == 0x1f43b675u64)) ||
-           (parent == 0xaeu64 && id == 0xe0u64) || (parent == 0x1f43b675u64 && id == 0xa0u64) {
-            collect_video(data, body, finish, id, depth + 1usize, limits, mut count, mut track, mut packets)?
+           (parent == 0xaeu64 && (id == 0xe0u64 || (packets.codec == OPUS && id == 0xe1u64))) || (parent == 0x1f43b675u64 && id == 0xa0u64) {
+            collect_track(data, body, finish, id, depth + 1usize, limits, mut count, mut track, mut packets)?
         } else if parent == 0x1654ae6bu64 && id == 0xaeu64 {
             let mut candidate = new_track()
-            collect_video(data, body, finish, id, depth + 1usize, limits, mut count, mut candidate, mut packets)?
-            if candidate.video && candidate.matches && track.number == 0u64 {
+            collect_track(data, body, finish, id, depth + 1usize, limits, mut count, mut candidate, mut packets)?
+            let wanted = if packets.codec == OPUS { 2u64 } else { 1u64 }
+            if candidate.kind == wanted && candidate.matches && track.number == 0u64 {
                 if candidate.number == 0u64 { return Err(media_err(.InvalidHeader, body, 1261u32)) }
                 if candidate.encoded { return Err(media_err(.UnsupportedFeature, body, 1262u32)) }
                 track = candidate
             }
         } else if parent == 0xaeu64 {
             if id == 0xd7u64 { track.number = ebml_uint(data, body, finish)? }
-            if id == 0x83u64 { track.video = ebml_uint(data, body, finish)? == 1u64 }
-            if id == 0x86u64 {
+            if id == 0x83u64 { track.kind = ebml_uint(data, body, finish)? }
+            if id == 0x56aau64 && packets.codec == OPUS {
+                if track.delay.is_some() { return Err(media_err(.InvalidHeader, body, 1280u32)) }
+                track.delay = Some(opus_ticks(ebml_uint(data, body, finish)?))
+            }
+            if id == 0x86u64 && packets.codec == OPUS {
+                track.matches = finish - body == 6usize && match_fourcc(data, body, 65u8, 95u8, 79u8, 80u8) &&
+                                data[body + 4usize] == 85u8 && data[body + 5usize] == 83u8
+            } else if id == 0x86u64 {
                 track.matches = finish - body == 5usize && data[body + 4usize] == packets.codec
                 if track.matches {
                     track.matches = if packets.codec == AV1 { match_fourcc(data, body, 86u8, 95u8, 65u8, 86u8) }
@@ -385,6 +469,12 @@ fn collect_video(data: [u8], start: usize, end: usize, parent: u64, depth: usize
                 track.private = Some(Av1Packet { start: body, end: finish })
             }
             if id == 0x6d80u64 { track.encoded = true }
+        } else if parent == 0xe1u64 && id == 0x9fu64 {
+            track.channels = ebml_uint(data, body, finish)?
+        } else if parent == 0xa0u64 && id == 0x75a2u64 && packets.codec == OPUS {
+            if padding.is_some() { return Err(media_err(.InvalidHeader, body, 1281u32)) }
+            let value = ebml_uint(data, body, finish)?
+            padding = Some(if data[body] & 128u8 != 0u8 { 0xffffffffffffffffu64 } else { opus_ticks(value) })
         } else if parent == 0xe0u64 && (id == 0xb0u64 || id == 0xbau64) {
             let value = ebml_uint(data, body, finish)?
             if value > 0xffffffffu64 { return Err(media_err(.InvalidDimensions, body, 1263u32)) }
@@ -395,6 +485,13 @@ fn collect_video(data: [u8], start: usize, end: usize, parent: u64, depth: usize
             if number == track.number {
                 if packets.vp8.len() + packets.vp9.len() + packets.av1.len() >= limits.max_frames { return Err(media_err(.LimitExceeded, body, 1265u32)) }
                 let flags = data[ts + 2usize]
+                if packets.codec == OPUS {
+                    if parent == 0xa0u64 && selected_audio { return Err(media_err(.InvalidHeader, body, 1282u32)) }
+                    audio_block(data, ts + 3usize, finish, flags, limits, mut packets)?
+                    selected_audio = true
+                    pos = finish
+                    continue
+                }
                 if flags & 6u8 != 0u8 { return Err(media_err(.UnsupportedFeature, ts + 2usize, 1266u32)) }
                 let invisible = flags & 8u8 != 0u8
                 if packets.codec == VP8 {
@@ -409,6 +506,12 @@ fn collect_video(data: [u8], start: usize, end: usize, parent: u64, depth: usize
         }
         pos = finish
     }
+    if selected_audio {
+        if let Some(ticks) = padding {
+            if ticks == 0xffffffffffffffffu64 { return Err(media_err(.UnsupportedFeature, start, 1283u32)) }
+            packets.discard = ticks
+        }
+    }
     Ok(())
 }
 
@@ -418,12 +521,22 @@ fn webm_packets(data: [u8], limits: MediaLimits, codec: u8) -> Result<(WebmTrack
         return Err(media_err(.InvalidMagic, 0usize, 1242u32))
     }
     let mut track = new_track()
-    let mut packets = PacketList { codec: codec, vp8: Vec.new(), vp9: Vec.new(), av1: Vec.new() }
+    let mut packets = PacketList { codec: codec, vp8: Vec.new(), vp9: Vec.new(), av1: Vec.new(),
+                                   opus: Vec.new(), last_block: 0usize, discard: 0u64 }
     let mut count: Vec<usize> = Vec.new()
     count.push(0usize)
-    collect_video(data, 0usize, data.len(), 0u64, 0usize, limits, mut count, mut track, mut packets)?
+    collect_track(data, 0usize, data.len(), 0u64, 0usize, limits, mut count, mut track, mut packets)?
     if track.number == 0u64 { return Err(media_err(.UnsupportedCodec, 0usize, 1267u32)) }
     Ok((track, packets))
+}
+
+/// Decode the first A_OPUS soundtrack, retaining decoder state across
+/// clusters. Output is interleaved PCM at the WebM Opus clock of 48 kHz.
+pub fn decode_webm_opus(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaError> {
+    let (track, packets) = webm_packets(data, limits, OPUS)?
+    let Some(head) = track.private else { return Err(media_err(.InvalidHeader, 0usize, 1284u32)) }
+    decode_opus_packets(data, data[head.start..head.end], packets.opus.as_slice(), track.channels,
+                        track.delay, packets.discard, packets.last_block, limits)
 }
 
 /// Decode the first VP8 video track in a WebM file, skipping audio and
