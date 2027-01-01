@@ -246,3 +246,122 @@ fn normalization_collisions_fail_before_overwriting_output() {
     );
     assert!(!output.join("src/zip_name.slime").exists());
 }
+
+#[test]
+fn blood_namespaces_link_symbols_across_files_and_reexports() {
+    let dir = source_tree(
+        "scales",
+        &[
+            ("package.blood", r#"Package { name: "scales" src: "src" }"#),
+            (
+                "src/distance.blood",
+                "namespace measures.us; pub fn inches(x:i32) -> i32 { x*12 }",
+            ),
+            (
+                "src/count.blood",
+                "namespace measures.us; pub const DOZEN:i32 = 12;",
+            ),
+            (
+                "src/factors.blood",
+                "namespace measures.metric; pub fn ticks(n:i32) -> i32 { n*10 }",
+            ),
+            (
+                "src/api.blood",
+                r#"namespace measures.public_api;
+pub use measures::{us::{inches as convert, DOZEN}, metric::ticks};
+"#,
+            ),
+            (
+                "tests/scale.blood",
+                r#"namespace scales.check;
+import measures.public_api.*;
+test "lengths" {
+    assert convert(3) == 36;
+    assert DOZEN == 12;
+    assert ticks(4) == 40;
+}
+"#,
+            ),
+        ],
+    );
+    check(SourceLang::Blood, &dir, 5, 2, 1);
+}
+
+#[test]
+fn blood_single_file_control_and_unresolved_dependency() {
+    let dir = source_tree(
+        "local_scale",
+        &[("src/test.blood",
+           "namespace basic; pub fn sum(a:i32,b:i32)->i32 { a+b } test \"control\" { assert sum(3,4) == 7; }")],
+    );
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+    let source = "import foreign::math::scale as adjust; pub fn go(x:i32)->i32 { adjust(x) }";
+    let module = slime_port::blood::translate(source, "go.blood", false).unwrap();
+    assert!(module
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "M_BLOOD_IMPORT"));
+}
+
+#[test]
+fn c_quoted_headers_supply_types_macros_and_shared_prototypes() {
+    let dir = source_tree(
+        "rectangles",
+        &[
+            ("pkg/include/dimensions.h", "#pragma once\n#define HEIGHT 6\nstruct Rect { int w; int h; };\n"),
+            ("pkg/include/shape.h", r#"#ifndef SHAPE_H
+#define SHAPE_H
+#include "dimensions.h"
+int area(struct Rect r);
+int border(struct Rect r);
+#endif
+"#),
+            ("pkg/src/area.c", "#include \"../include/shape.h\"\nint area(struct Rect r) { return r.w*r.h; }\n"),
+            ("pkg/src/border.c", "#include \"../include/shape.h\"\nint border(struct Rect r) { return 2*(r.w+r.h); }\n"),
+            ("pkg/tests/test_shape.c", r#"#include <assert.h>
+#include "../include/shape.h"
+#include "../include/dimensions.h"
+#include "../include/shape.h"
+void test_shape(void) {
+    struct Rect rect = {7, HEIGHT};
+    assert(area(rect) == 42);
+    assert(border(rect) == 26);
+}
+"#),
+            ("runner.c", "void test_shape(void); int main(void) { test_shape(); return 0; }"),
+        ],
+    );
+    run(
+        &dir,
+        "clang",
+        &[
+            "pkg/src/area.c",
+            "pkg/src/border.c",
+            "pkg/tests/test_shape.c",
+            "runner.c",
+            "-o",
+            "shapes",
+        ],
+    );
+    run(&dir, "./shapes", &[]);
+    check(SourceLang::C, &dir.join("pkg"), 3, 2, 1);
+}
+
+#[test]
+fn c_missing_local_header_is_not_silently_ignored() {
+    let dir = source_tree(
+        "missing_header",
+        &[(
+            "main.c",
+            "#include \"missing.h\"\nint main(void) { return 0; }",
+        )],
+    );
+    let report = port_package(
+        SourceLang::C,
+        &dir,
+        &dir.with_extension("out"),
+        &PortOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(report.parse_errors, 1);
+}
