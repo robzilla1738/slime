@@ -89,6 +89,20 @@ class PayloadLifetime(unittest.TestCase):
             }
         """)
 
+    def test_index_and_get_borrow_the_same_map_owner(self):
+        self.check_balance("""
+            pub fn main() {
+                let mut names: Map<i32,String> = Map.new()
+                names.insert(8i32, String.from("item"))
+                let name = names.get(8i32)
+                assert name.unwrap().as_str() == "item"
+                assert names[8i32].len() == 4usize
+                let taken = names.remove(8i32)
+                assert taken.is_some()
+                assert names.is_empty()
+            }
+        """)
+
     def test_while_let_cleanup(self):
         self.check_balance("""
             pub fn main() {
