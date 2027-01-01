@@ -12,6 +12,7 @@ mod checked;
 mod json;
 mod buffers;
 mod budgets;
+mod comprehension;
 mod intrinsics;
 mod text;
 mod scalars;
@@ -1925,6 +1926,7 @@ impl BloodCtx<'_> {
                 Some(format!("({})",fields.join(", ")))
             }
             Expr::Array(values, _) => values.iter().find_map(|v| self.infer_expr_type(v)).map(|ty| format!("[{ty}]")),
+            Expr::Comprehension(value, _, _, _) => self.infer_expr_type(value).map(|ty| format!("Vec<{ty}>")),
             Expr::Repeat(value, _, _) => self.infer_expr_type(value).map(|ty| format!("[{ty}]")),
             Expr::Catch(inner,..) | Expr::TryQ(inner, _) => {
                 let t = self.infer_expr_type(inner)?;
@@ -2509,6 +2511,7 @@ impl BloodCtx<'_> {
                 }
                 format!("({})", out.join(", "))
             }
+            Expr::Comprehension(value, name, input, _) => self.comprehension(value,name,input,expected_ty),
             Expr::Repeat(elem, count, _) => {
                 let value = self.render_expr(elem, None);
                 let size = self.render_expr(count, None);

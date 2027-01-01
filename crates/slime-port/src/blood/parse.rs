@@ -1754,6 +1754,15 @@ impl<'a> Parser<'a> {
             let mut elems = Vec::new();
             while !self.is_eof() && !self.check_sym("]") {
                 let elem = self.parse_expr(true)?;
+                if elems.is_empty() && self.eat_kw("for") {
+                    let name = self.expect_ident()?;
+                    if !self.eat_kw("in") {
+                        return Err((line, "expected in after comprehension variable".into()));
+                    }
+                    let input = self.parse_expr(true)?;
+                    self.expect_sym("]")?;
+                    return Ok(Expr::Comprehension(Box::new(elem), name, Box::new(input), line));
+                }
                 if elems.is_empty() && self.eat_sym(";") {
                     let count = self.parse_expr(true)?;
                     self.expect_sym("]")?;

@@ -208,6 +208,13 @@ impl BloodCtx<'_> {
                     self.scan_stmt_mut(s, out);
                 }
             }
+            Expr::Comprehension(value, name, input, _) => {
+                self.scan_expr_mut(input,out);
+                let mut writes = BTreeSet::new();
+                self.scan_expr_mut(value,&mut writes);
+                writes.remove(&safe_ident(name));
+                out.extend(writes);
+            }
             Expr::Binary(_, l, r, _) | Expr::Index(l, r, _) | Expr::Repeat(l, r, _) => {
                 self.scan_expr_mut(l, out);
                 self.scan_expr_mut(r, out);
