@@ -899,3 +899,84 @@ functions and 598 tests parsed. Four complete Blood packages have source
 parity. Sixteen still need work, including typed multi-error catches,
 more generic protocols and wider map operations. The 85% target and
 cross-platform qualification remain open.
+
+## January 1 · Blood Rational and signed arbitrary precision
+
+At reader `0ec27eed`, 181 of the 183 Rational functions translated cleanly
+but the Slime checker reported 442 errors. Native Blood passed. Proofs
+`e8d4746f`, `20650128`, `0edae57f` and `4fb62f77` cover carries, wide
+division, signed multiword arithmetic and casts, error precedence, plus
+the 23-byte inline text boundary. Implementations `616d8b51` and
+`cc449196` use the Slime engine at `e6e1aea2` for typed mutable slices,
+borrowed UTF-8 and enum moves. Set `ENGINE_TREE` to that checkout,
+`BLOOD_SRC` to a Blood source checkout, `BLOOD_BIN` to its compiler and
+`OUT` to a fresh directory. The local run used macOS 27.3.1 arm64, Rust
+1.100.1, Clang 23.1.8 and Blood 0.0.27.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=2
+(cd "$ENGINE_TREE" && CARGO_TARGET_DIR="$ENGINE_TREE/target" cargo build --locked --offline -p slime-cli)
+export SLIME_BIN="$ENGINE_TREE/target/debug/slime"
+python3 -B crates/slime-port/tests/test_bigint_values.py
+cargo clippy --offline --locked -p slime-port --all-targets -- -D warnings
+cargo build --release --offline --locked -p slime-port
+cargo test --offline --locked -p slime-port --test z02_linked_packages blood_
+export PORT="${CARGO_TARGET_DIR:-$PWD/target}/release/slime-port"
+mkdir -p "$OUT/source" "$OUT/ports"
+paths=$(python3 -c 'import json; print(" ".join(x["path"] for x in json.load(open("docs/v0.1.0/evidence/orders/Z02/open20_manifest.json"))["blood"]))')
+git -C "$BLOOD_SRC" archive b3b3ac58df3326d9992321c99a4e23195970d8d3 LICENSE $paths | tar -x -C "$OUT/source"
+(cd "$OUT/source/pkg/rational" && "$BLOOD_BIN" test --offline) >"$OUT/native.log" 2>&1
+tail -1 "$OUT/native.log"
+for src in "$OUT/source/pkg/"*; do
+    dst="$OUT/ports/$(basename "$src")"
+    "$PORT" pkg blood "$src" -o "$dst" --json >"$dst.json"
+    "$SLIME_BIN" check "$dst" --json >"$dst.check" || echo "incomplete $dst"
+done
+python3 - "$OUT/ports" <<'PY'
+from pathlib import Path
+import json, sys
+root = Path(sys.argv[1])
+reports = [json.loads(p.read_text()) for p in root.glob("*.json")]
+assert len(reports) == 20
+for k in ("files_total", "parse_errors", "prod_fns_total", "test_fns_total"):
+    print(k, sum(r[k] for r in reports))
+r = json.loads((root / "rational.json").read_text())
+assert r["parse_errors"] == r["obligations_count"] == 0 and not r["diag_counts"]
+assert r["prod_fns_clean"] == r["prod_fns_total"] == 183
+assert r["test_fns_clean"] == r["test_fns_total"] == 24
+assert r["comments_total"] == r["comments_emitted"] == 369 and r["result_conversions"] == 32
+PY
+"$SLIME_BIN" test "$OUT/ports/rational" --offline --no-record --backend jit --jobs 2 >"$OUT/jit.log" 2>&1
+"$SLIME_BIN" test "$OUT/ports/rational" --offline --no-record --backend vm --filter 'zero-alloc' --filter 'parse and format' --filter 'zero and non-pow5' --filter 'to_exact_decimal_str and' --filter 'limbs_to_bigint' >"$OUT/vm.log" 2>&1
+tail -1 "$OUT/jit.log"
+tail -1 "$OUT/vm.log"
+"$SLIME_BIN" test "$OUT/ports/semver" --offline --no-record --backend vm
+wc -c "$PORT" "$OUT/ports/rational/src/codec.slime"
+shasum -a 256 "$OUT/native.log" "$OUT/vm.log" "$OUT/jit.log" "$OUT/ports/rational/src/codec.slime"
+```
+
+All six files, 4,797 lines, 183 production functions, 24 tests and 369
+comments translated without edits. All 24 original cases passed in Blood
+and Slime JIT (45.05 seconds including 39.87 seconds compilation). Five
+VM cases passed in 1.41 seconds including the zero-allocation fast path
+and 1,025-limb compile-time round trip within the original step limit.
+The final catch inference repair for SemVer preserved the entire tested
+Rational module byte for byte. All 16 SemVer VM tests, 20 linked Blood
+tests and strict Clippy passed. Python provided 15 signed arithmetic
+vectors checked on VM, JIT, native and Wasm, including 1,023-bit input
+and ties in binary64 rounding.
+
+SHA-256 for the native, VM and JIT logs and the 245,454-byte generated
+module, respectively, are
+`ece35ee7d89cccb437eea29f77cc47934412e345db4dac71cad3ef1b6956cb9b`,
+`a5421f435cf67d187f2e9cbca8180ec67f883ad460753098d71771c8d57ec7a9`,
+`ac116f5d224f3162422dcf45ab7ebaa233d2f99110575b5137ad35048722db81` and
+`8a23c3674db723f725955d477777200405939e5f61a2d40aa6ac6e43e0ae7998`.
+
+The release reader built in 21.28 seconds and grew from 2,115,280 to
+2,184,192 bytes (+3.26%). Track size and multiword division speed on
+the optimization backlog. Five Blood packages have complete source-test
+parity. This scan still parsed 124/247 files, 2,386 functions and 598
+tests. The other 15 packages, the 85% language target and full Rational
+execution on VM, native and Wasm remain open.
