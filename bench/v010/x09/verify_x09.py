@@ -381,6 +381,99 @@ def main() -> int:
         reclaim = bench_data["reclaim"]
         # Note: Metal/MPS driver may hold persistent internal shader cache allocations across first run;
         # we assert per-call steady-state reclaim delta reported by the benchmark strictly.
+        # 6. Compiled native Slime batch=32 9-pt stencil parity & timing probe (exact oracle match)
+        st_cfg = man["scientific_stencil"]
+        native_slime_dir = out_dir / "slime_b32_native"
+        (native_slime_dir / "src").mkdir(parents=True, exist_ok=True)
+        (native_slime_dir / "slime.toml").write_text(
+            '[package]\nname = "x09_native_b32"\nversion = "0.1.0"\nedition = "2026"\n\n'
+            '[[bin]]\nname = "x09_native_b32"\npath = "src/main.slime"\n',
+            encoding="utf-8",
+        )
+        (native_slime_dir / "src" / "main.slime").write_text(
+            'fn main() {\n'
+            '    let batch = 32usize\n'
+            f'    let h = {st_cfg["height"]}usize\n'
+            f'    let w = {st_cfg["width"]}usize\n'
+            f'    let steps = {st_cfg["steps"]}usize\n'
+            '    let hw = h * w\n'
+            f'    let r = {st_cfg["r"]}f32\n'
+            '    let corner = r / 6.0f32\n'
+            '    let axial = 4.0f32 * r / 6.0f32\n'
+            '    let center = 1.0f32 - 20.0f32 * r / 6.0f32\n'
+            '    let pi = 3.141592653589793f32\n'
+            '    let mut total_checksum = 0.0f64\n'
+            '    let mut bi = 0usize\n'
+            '    while bi < batch {\n'
+            '        let my = ((bi % 4usize) + 1usize).to_f32()\n'
+            '        let mx = (((bi / 4usize) % 4usize) + 1usize).to_f32()\n'
+            '        let amp = 0.5f32 + 0.05f32 * (bi / 16usize).to_f32()\n'
+            '        let mut a = Vec.with_capacity(hw)\n'
+            '        let mut b_buf = Vec.with_capacity(hw)\n'
+            '        let mut y = 0usize\n'
+            '        while y < h {\n'
+            '            let sy = amp * sin(my * pi * (y.to_f32() + 1.0f32) / (h + 1usize).to_f32())\n'
+            '            let mut x = 0usize\n'
+            '            while x < w {\n'
+            '                a.push(sy * sin(mx * pi * (x.to_f32() + 1.0f32) / (w + 1usize).to_f32()))\n'
+            '                b_buf.push(0.0f32)\n'
+            '                x += 1usize\n'
+            '            }\n'
+            '            y += 1usize\n'
+            '        }\n'
+            '        let mut st = 0usize\n'
+            '        while st < steps {\n'
+            '            let mut yy = 0usize\n'
+            '            while yy < h {\n'
+            '                let mut xx = 0usize\n'
+            '                while xx < w {\n'
+            '                    let c = a[yy * w + xx]\n'
+            '                    let n_v = if yy > 0usize { a[(yy - 1usize) * w + xx] } else { 0.0f32 }\n'
+            '                    let s_v = if yy + 1usize < h { a[(yy + 1usize) * w + xx] } else { 0.0f32 }\n'
+            '                    let w_v = if xx > 0usize { a[yy * w + (xx - 1usize)] } else { 0.0f32 }\n'
+            '                    let e_v = if xx + 1usize < w { a[yy * w + (xx + 1usize)] } else { 0.0f32 }\n'
+            '                    let nw = if yy > 0usize && xx > 0usize { a[(yy - 1usize) * w + (xx - 1usize)] } else { 0.0f32 }\n'
+            '                    let ne = if yy > 0usize && xx + 1usize < w { a[(yy - 1usize) * w + (xx + 1usize)] } else { 0.0f32 }\n'
+            '                    let sw = if yy + 1usize < h && xx > 0usize { a[(yy + 1usize) * w + (xx - 1usize)] } else { 0.0f32 }\n'
+            '                    let se = if yy + 1usize < h && xx + 1usize < w { a[(yy + 1usize) * w + (xx + 1usize)] } else { 0.0f32 }\n'
+            '                    b_buf[yy * w + xx] = center * c + axial * (n_v + s_v + w_v + e_v) + corner * (nw + ne + sw + se)\n'
+            '                    xx += 1usize\n'
+            '                }\n'
+            '                yy += 1usize\n'
+            '            }\n'
+            '            let t = a; a = b_buf; b_buf = t\n'
+            '            st += 1usize\n'
+            '        }\n'
+            '        total_checksum = total_checksum + a[64usize * w + 64usize].to_f64()\n'
+            '        bi += 1usize\n'
+            '    }\n'
+            '    println(total_checksum)\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        import time as _time
+        slime_native_bin = out_dir / "x09_native_b32"
+        subprocess.run(
+            [str(slime_bin), "build", str(native_slime_dir / "src" / "main.slime"), "--target", "native", "--release", "-o", str(slime_native_bin)],
+            check=True,
+        )
+        t_sn0 = _time.perf_counter()
+        sn_out = subprocess.check_output([str(slime_native_bin / "main")], text=True).strip()
+        sn_ms = (_time.perf_counter() - t_sn0) * 1000.0
+        sn_sum = float(sn_out)
+        ref_sum = float(stencil_ref[:, 64, 64].sum())
+        sn_err = abs(sn_sum - ref_sum)
+        assert sn_err < 1.0e-4, f"native Slime batch=32 stencil mismatch: got={sn_sum} ref={ref_sum} err={sn_err}"
+        slime_native_probe = {
+            "batch": 32,
+            "grid": f"{st_cfg['height']}x{st_cfg['width']}x{st_cfg['steps']}",
+            "binary_bytes": (slime_native_bin / "main").stat().st_size,
+            "wall_ms": round(sn_ms, 3),
+            "sample_sum_64_64": sn_sum,
+            "ref_sum_64_64": ref_sum,
+            "abs_err_center": sn_err,
+        }
+
         summary = {
             "schema": "slime.x09.results.v1",
             "git_commit": rev,
@@ -421,12 +514,14 @@ def main() -> int:
             },
             "web_artifacts": web_artifacts,
             "reclaim": reclaim,
+            "slime_native_b32_stencil": slime_native_probe,
             "runs": bench_data["runs"],
         }
         res_path = SCRIPT_DIR / "results_macos_arm64.json"
         res_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         print(f"X09 verify OK: {len(bench_data['runs'])} runs, {parity_checks} strided/contig pairs, "
               f"f64_cnn={f64_cnn_diff:.3e}, f64_stencil={f64_st_diff:.3e}, "
+              f"slime_b32_ms={slime_native_probe['wall_ms']:.2f}ms slime_b32_err={slime_native_probe['abs_err_center']:.3e}, "
               f"mismatch_lane={raw_mm['first_divergent_lane']}, "
               f"reclaim_metal={reclaim['metal_delta_bytes']}B, reclaim_mps={reclaim['mps_delta_bytes']}B")
         return 0

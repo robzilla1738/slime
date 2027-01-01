@@ -166,6 +166,11 @@ runtime_api! {
     ParForReduce => par_for_reduce(ptr, I64, I64, I64, ptr, I32, I32, I32, I64, ptr) -> I32,
     ExternPackSlice => extern_pack_slice(ptr, ptr, I32, ptr, ptr) -> I32,
     ExternUnpackSlice => extern_unpack_slice(ptr, I64, ptr, I32, I32, I32) -> I32,
+    CoroFramePtr => coro_frame_ptr(ptr) -> ptr,
+    CoroGetState => coro_get_state(ptr) -> I32,
+    CoroPollRecvWait => coro_poll_recv_wait(ptr, I64, I64, ptr, I32, I32, ptr) -> I32,
+    CoroPollSendWait => coro_poll_send_wait(ptr, I64, ptr, I32, I32, I64, ptr, I32, ptr) -> I32,
+    CoroCallChild => coro_call_child(ptr, I32, ptr, ptr, I32) -> I32,
 }
 
 /// Imported runtime helper function IDs owned by a single JIT module.

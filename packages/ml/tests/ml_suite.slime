@@ -217,5 +217,8 @@ test "round2 review regressions: Inf quant, attention backward shape, LayerNorm 
     let mut crng = MlRng.seed(7u64)
     let conv = Conv2d.init(1usize, 1usize, 2usize, 2usize, mut crng).unwrap()
     assert(conv.forward([].as_slice(), 0usize, 2usize, 2usize).is_err())
+    let mut dcw_s = zero_vec(conv.weight.len())
+    let mut dcb_s = zero_vec(conv.bias.len())
+    assert(conv.backward([].as_slice(), [].as_slice(), 1usize, 1usize, 1usize, mut dcw_s, mut dcb_s).is_err())
     assert(select_chip_route(None, .WithinTol, inf64, true, 0.0f64, true, 0.0f64, false, 0.0f64).is_err())
 }

@@ -106,3 +106,31 @@ Z03_SLIMEC="$PWD/.z03_stage_verify/s2/slimec" cargo test --locked --offline --re
 5. **A17 (100k-line edit latency):** Incremental query database is not yet implemented in `compiler/`, so 100k-line interactive edit latency is open.
 6. **Cross-platform bootstrap & A41 reproducibility:** Verified on macOS arm64 (`Darwin 27.3.0`) only. Linux x86_64/arm64 and Windows x86_64 runs remain open.
 7. **Binary reproducibility note:** `stage2` and `stage3` match byte-for-byte when built with the same output basename (`s2/slimec` vs `s3/slimec`). Different basenames on macOS arm64 cause `ld64` to embed the basename in the ad-hoc `LC_CODE_SIGNATURE` and recompute `LC_UUID`.
+
+## Wave 1J Addendum (`v0.1.0/feat/w1j-z01-z02-z03`, base `9d753c4b`)
+
+1. **`compiler/src/parser.slime`:**
+   - Parsed optional default struct field expressions (`= expr`, clearing `examples/02_particle_arena.slime` `@params` structs).
+   - Preserved all comma-separated `for a, b, c in iter` patterns by wrapping multi-pattern headers into a `.Tuple` `PatNode` (fixing `examples/04_landing_flight.slime`).
+   - Captured closure parameter names (`|x, y| ...`) into `p.ast.strs` (`node.list_start`/`node.list_len`).
+   - Parsed `@storage(read_write)` into `AttrFlags.is_storage_rw` and marked those parameters `ParamMode.Mut` (keeping `@storage(read)` and ordinary immutable bindings strictly `E0402`).
+2. **`compiler/src/check.slime`:**
+   - Untyped float literals now type as `"float"` (symmetric with `"int"`), unifying with `f16`/`bf16`/`f32`/`f64`.
+   - Added vector/matrix scalar math (`vec2`/`vec3`/`vec4`/`vec2u`/`vec3u`/`vec4u`/`vec2i`/`vec3i`/`vec4i` with scalars, `mat4 * vec4 -> vec4`).
+   - Added `[T; N]` vs `[T]` element compatibility and element-type inference hints for `.Array` literals.
+   - Bound closure parameter names in `.Closure` scope.
+   - Substituted generic function return type parameters from call arguments (`subst_fn_ret_ty` / `lookup_fn_sig_args`, fixing `clamp_ord<T: Ord>(...) -> T`).
+   - Added `is_struct_name(prog, ns)` and missing built-in capability/stdlib namespaces (`Clock`, `Net`, `SockAddr`, `TcpListener`, `TcpStream`, `Tape`, `Gpu`, `Audio`, `Http`, `Db`, `table`, `columns`, `mat4`, `vec2`, `vec3`, `vec4`, `vec2u`, `vec3u`, `vec4u`).
+3. **`compiler/src/borrow.slime`:**
+   - Avoided treating `.Index` of a known non-slice/non-`str` `@copy` value (e.g. `let b = bodies[i]` for `@copy struct Body2D`) as a borrowed view of the container, while keeping `E0403` strictly active for `as_str`/`as_bytes`/`as_slice`/`as_view`, slice ranges, and non-copy indexed values.
+4. **Verified (exit 0, macOS `arm64`, `clang 23.1.8`, reusable release Rust seed):**
+   - `stage_bootstrap.sh`: **`ALL Z03 BOOTSTRAP CHECKS PASSED`**
+     - `stage2.c` == `stage3.c`: `851643af5ed36824bba156c1819713ea7da9a9bce0fb6981a5f29420f2fd03f5` (`920,112 B`)
+     - `stage2` == `stage3`: `9e4fe76ceab9866e8fc8d65f682a728db7a9604bce5a48e335c8733bc53e2184` (`356,776 B`)
+     - `stage2_self_check`: `{"modules":11,"diags":[]}`
+     - Negative controls: **20/20 pass** (incl. `E0402`, `E0403`, traps); differential tests: **7/7 hand-crafted + 25/25 generated (traps=3)**.
+   - Front-end `slimec check` sweep (before -> after):
+     - `examples/*.slime`: `0/8` -> **`8/8`** (every example `{"modules":1,"diags":[]}`!)
+     - `std/*.slime`: `4/56` -> **`30/57`**
+     - `packages/*/src/*.slime`: `27/64` -> **`99/133`**
+5. **Still open (honest status):** full `z03_stage_oracle` corpus parse sweep across all ~3,000 tracked `*.slime` files (34 pre-existing parse mismatches not re-run in this pass), remaining `std/` (27) & `packages/` (34) files, self-hosted `E0406`/generics/traits/closures codegen, non-C backends (Cranelift/LLVM/Wasm/GPU), LSP, incremental DB (`A17`), and Linux/Windows bootstraps.

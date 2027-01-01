@@ -250,6 +250,7 @@ fn when_expr_bytes(
 
 fn sum_item_bytes(
     items: &[Item],
+    mod_path: &[&str],
     outer_cond: Option<&TargetCond>,
     ctx: &TargetContext,
     ledger: &ByteLedger,
@@ -265,13 +266,22 @@ fn sum_item_bytes(
         match &sub.kind {
             ItemKind::Mod(m) => {
                 if let Some(body) = &m.body {
-                    total =
-                        total.saturating_add(sum_item_bytes(body, combined.as_ref(), ctx, ledger));
+                    let mut child_path = Vec::with_capacity(mod_path.len() + 1);
+                    child_path.extend_from_slice(mod_path);
+                    child_path.push(m.name.name.as_str());
+                    total = total.saturating_add(sum_item_bytes(
+                        body,
+                        &child_path,
+                        combined.as_ref(),
+                        ctx,
+                        ledger,
+                    ));
                 }
             }
             ItemKind::Impl(imp) => {
                 total = total.saturating_add(sum_item_bytes(
                     &imp.items,
+                    mod_path,
                     combined.as_ref(),
                     ctx,
                     ledger,
@@ -280,30 +290,33 @@ fn sum_item_bytes(
             ItemKind::Extern(ext) => {
                 total = total.saturating_add(sum_item_bytes(
                     &ext.items,
+                    mod_path,
                     combined.as_ref(),
                     ctx,
                     ledger,
                 ));
             }
             ItemKind::Fn(f) => {
-                total = total.saturating_add(matched_bytes(ledger, &f.name.name, true))
+                total = total.saturating_add(matched_bytes_scoped(ledger, mod_path, &f.name.name, true))
             }
             ItemKind::Struct(s) => {
-                total = total.saturating_add(matched_bytes(ledger, &s.name.name, true))
+                total = total.saturating_add(matched_bytes_scoped(ledger, mod_path, &s.name.name, true))
             }
             ItemKind::Enum(e) => {
-                total = total.saturating_add(matched_bytes(ledger, &e.name.name, true))
+                total = total.saturating_add(matched_bytes_scoped(ledger, mod_path, &e.name.name, true))
             }
             ItemKind::Trait(t) => {
-                total = total.saturating_add(matched_bytes(ledger, &t.name.name, true))
+                total = total.saturating_add(matched_bytes_scoped(ledger, mod_path, &t.name.name, true))
             }
             ItemKind::Const(cn) => {
-                total = total.saturating_add(matched_bytes(ledger, &cn.name.name, true))
+                total = total.saturating_add(matched_bytes_scoped(ledger, mod_path, &cn.name.name, true))
             }
             ItemKind::TypeAlias(ta) => {
-                total = total.saturating_add(matched_bytes(ledger, &ta.name.name, true))
+                total = total.saturating_add(matched_bytes_scoped(ledger, mod_path, &ta.name.name, true))
             }
-            ItemKind::Test(t) => total = total.saturating_add(matched_bytes(ledger, &t.name, true)),
+            ItemKind::Test(t) => {
+                total = total.saturating_add(matched_bytes_scoped(ledger, mod_path, &t.name, true))
+            }
             ItemKind::Use(_) | ItemKind::Capability(_) | ItemKind::Error(_) => {}
         }
     }
@@ -517,7 +530,7 @@ fn collect_block_conditions(
                 collect_expr_conditions(owner, body, outer_cond, ctx, ledger, out);
             }
             StmtKind::Item(item) => {
-                collect_item_conditions(item, outer_cond, ctx, ledger, out);
+                collect_item_conditions(item, &[], outer_cond, ctx, ledger, out);
             }
             StmtKind::WorkgroupVar { .. } | StmtKind::Empty => {}
         }
@@ -529,6 +542,7 @@ fn collect_block_conditions(
 
 fn collect_item_conditions(
     item: &Item,
+    mod_path: &[&str],
     outer_cond: Option<&TargetCond>,
     ctx: &TargetContext,
     ledger: Option<&ByteLedger>,
@@ -537,13 +551,16 @@ fn collect_item_conditions(
     let combined = conjoin_opt(outer_cond, item_when(&item.attrs));
     match &item.kind {
         ItemKind::Mod(m) => {
+            let mut child_path = Vec::with_capacity(mod_path.len() + 1);
+            child_path.extend_from_slice(mod_path);
+            child_path.push(m.name.name.as_str());
             if let Some(ref c) = combined {
                 let active = c.eval(ctx);
                 let bytes = if active {
                     ledger.map(|bl| {
                         m.body
                             .as_deref()
-                            .map(|items| sum_item_bytes(items, Some(c), ctx, bl))
+                            .map(|items| sum_item_bytes(items, &child_path, Some(c), ctx, bl))
                             .unwrap_or(0)
                     })
                 } else {
@@ -559,13 +576,13 @@ fn collect_item_conditions(
             }
             if let Some(items) = &m.body {
                 for sub in items {
-                    collect_item_conditions(sub, combined.as_ref(), ctx, ledger, out);
+                    collect_item_conditions(sub, &child_path, combined.as_ref(), ctx, ledger, out);
                 }
             }
         }
         ItemKind::Impl(imp) => {
             for sub in &imp.items {
-                collect_item_conditions(sub, combined.as_ref(), ctx, ledger, out);
+                collect_item_conditions(sub, mod_path, combined.as_ref(), ctx, ledger, out);
             }
         }
         ItemKind::Extern(ext) => {
@@ -574,7 +591,7 @@ fn collect_item_conditions(
                     if let Some(c) = conjoin_opt(combined.as_ref(), item_when(&sub.attrs)) {
                         let active = c.eval(ctx);
                         let bytes = if active {
-                            ledger.map(|bl| matched_bytes(bl, &f.name.name, true))
+                            ledger.map(|bl| matched_bytes_scoped(bl, mod_path, &f.name.name, true))
                         } else {
                             Some(0)
                         };
@@ -593,7 +610,7 @@ fn collect_item_conditions(
             if let Some(ref c) = combined {
                 let active = c.eval(ctx);
                 let bytes = if active {
-                    ledger.map(|bl| matched_bytes(bl, &f.name.name, true))
+                    ledger.map(|bl| matched_bytes_scoped(bl, mod_path, &f.name.name, true))
                 } else {
                     Some(0)
                 };
@@ -618,7 +635,7 @@ fn collect_item_conditions(
                     condition: c.format_cond(),
                     active,
                     linked_bytes: if active {
-                        ledger.map(|bl| matched_bytes(bl, &s.name.name, true))
+                        ledger.map(|bl| matched_bytes_scoped(bl, mod_path, &s.name.name, true))
                     } else {
                         Some(0)
                     },
@@ -634,7 +651,7 @@ fn collect_item_conditions(
                     condition: c.format_cond(),
                     active,
                     linked_bytes: if active {
-                        ledger.map(|bl| matched_bytes(bl, &e.name.name, true))
+                        ledger.map(|bl| matched_bytes_scoped(bl, mod_path, &e.name.name, true))
                     } else {
                         Some(0)
                     },
@@ -650,7 +667,7 @@ fn collect_item_conditions(
                     condition: c.format_cond(),
                     active,
                     linked_bytes: if active {
-                        ledger.map(|bl| matched_bytes(bl, &t.name.name, true))
+                        ledger.map(|bl| matched_bytes_scoped(bl, mod_path, &t.name.name, true))
                     } else {
                         Some(0)
                     },
@@ -666,7 +683,7 @@ fn collect_item_conditions(
                     condition: c.format_cond(),
                     active,
                     linked_bytes: if active {
-                        ledger.map(|bl| matched_bytes(bl, &cn.name.name, true))
+                        ledger.map(|bl| matched_bytes_scoped(bl, mod_path, &cn.name.name, true))
                     } else {
                         Some(0)
                     },
@@ -685,7 +702,7 @@ fn collect_item_conditions(
                     condition: c.format_cond(),
                     active,
                     linked_bytes: if active {
-                        ledger.map(|bl| matched_bytes(bl, &ta.name.name, true))
+                        ledger.map(|bl| matched_bytes_scoped(bl, mod_path, &ta.name.name, true))
                     } else {
                         Some(0)
                     },
@@ -701,7 +718,7 @@ fn collect_item_conditions(
                     condition: c.format_cond(),
                     active,
                     linked_bytes: if active {
-                        ledger.map(|bl| matched_bytes(bl, &t.name, true))
+                        ledger.map(|bl| matched_bytes_scoped(bl, mod_path, &t.name, true))
                     } else {
                         Some(0)
                     },
@@ -713,11 +730,11 @@ fn collect_item_conditions(
     }
 }
 
-fn matches_mangled_module_tail(clean: &str, symbol: &str) -> bool {
+fn matches_mangled_module_path(clean: &str, mod_path: &[&str], symbol: &str) -> bool {
     let Some(mut rest) = clean.strip_prefix("module_") else {
         return false;
     };
-    let mut last_seg = None;
+    let mut segs = Vec::new();
     while !rest.is_empty() {
         let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits_len == 0 {
@@ -732,7 +749,7 @@ fn matches_mangled_module_tail(clean: &str, symbol: &str) -> bool {
         if seg_len > after_us.len() || !after_us.is_char_boundary(seg_len) {
             return false;
         }
-        last_seg = Some(&after_us[..seg_len]);
+        segs.push(&after_us[..seg_len]);
         let tail = &after_us[seg_len..];
         if tail.is_empty() {
             break;
@@ -742,13 +759,32 @@ fn matches_mangled_module_tail(clean: &str, symbol: &str) -> bool {
         };
         rest = next;
     }
-    last_seg == Some(symbol)
+    if segs.last().copied() != Some(symbol) {
+        return false;
+    }
+    if mod_path.is_empty() {
+        return true;
+    }
+    let prefix_end = segs.len() - 1;
+    prefix_end >= mod_path.len() && &segs[prefix_end - mod_path.len()..prefix_end] == mod_path
 }
 
 fn matched_bytes(ledger: &ByteLedger, symbol: &str, active: bool) -> u64 {
+    matched_bytes_scoped(ledger, &[], symbol, active)
+}
+
+fn matched_bytes_scoped(ledger: &ByteLedger, mod_path: &[&str], symbol: &str, active: bool) -> u64 {
     if !active {
         return 0;
     }
+    let (joined_under, joined_dot) = if mod_path.is_empty() {
+        (None, None)
+    } else {
+        (
+            Some(format!("{}__{symbol}", mod_path.join("__"))),
+            Some(format!("__mod.{}.{symbol}", mod_path.join("."))),
+        )
+    };
     ledger
         .entries
         .iter()
@@ -758,10 +794,17 @@ fn matched_bytes(ledger: &ByteLedger, symbol: &str, active: bool) -> u64 {
                 .strip_prefix("__slime_cgu_")
                 .unwrap_or(&e.consumer)
                 .trim_start_matches('_');
-            e.consumer == symbol
-                || clean == symbol
-                || clean.ends_with(&format!("__{symbol}"))
-                || matches_mangled_module_tail(clean, symbol)
+            if let (Some(ju), Some(jd)) = (&joined_under, &joined_dot) {
+                e.consumer == *jd
+                    || clean == *ju
+                    || clean.ends_with(&format!("__{ju}"))
+                    || matches_mangled_module_path(clean, mod_path, symbol)
+            } else {
+                e.consumer == symbol
+                    || clean == symbol
+                    || clean.ends_with(&format!("__{symbol}"))
+                    || matches_mangled_module_path(clean, &[], symbol)
+            }
         })
         .map(|e| e.linked_bytes)
         .sum()
@@ -823,7 +866,7 @@ pub(super) fn collect_condition_ledger(
         if let Some(ref c) = mod_cond {
             let active = c.eval(&ctx);
             let bytes = if active {
-                Some(sum_item_bytes(&parsed.module.items, Some(c), &ctx, ledger))
+                Some(sum_item_bytes(&parsed.module.items, &[], Some(c), &ctx, ledger))
             } else {
                 Some(0)
             };
@@ -840,7 +883,7 @@ pub(super) fn collect_condition_ledger(
             });
         }
         for item in &parsed.module.items {
-            collect_item_conditions(item, mod_cond.as_ref(), &ctx, Some(ledger), &mut entries);
+            collect_item_conditions(item, &[], mod_cond.as_ref(), &ctx, Some(ledger), &mut entries);
         }
     }
     Ok(entries)
@@ -910,5 +953,39 @@ mod tests {
         assert!(cond.eval(&TargetContext::from_profile(linux, extra.clone())));
         assert!(!cond.eval(&TargetContext::from_profile(linux, BTreeSet::new())));
         assert!(!cond.eval(&TargetContext::from_profile(mac, extra)));
+    }
+
+    #[test]
+    fn mangled_module_path_rejects_sibling_suffix_aliasing() {
+        let entry = |consumer: &str, linked_bytes: u64| slime_interop::ByteLedgerEntry {
+            target: "wasm32".to_owned(),
+            section: "code".to_owned(),
+            linked_bytes,
+            attribution: "pkg".to_owned(),
+            consumer: consumer.to_owned(),
+            reason: "reachable code body".to_owned(),
+        };
+        let ledger = ByteLedger {
+            artifact: "test.wasm".to_owned(),
+            target: "wasm".to_owned(),
+            raw_bytes: 0,
+            gzip_bytes: None,
+            unassigned_bytes: 0,
+            entries: vec![
+                entry("__slime_cgu_module_5_mod_a_6_helper", 120),
+                entry("__slime_cgu_module_5_mod_b_6_helper", 900),
+                entry("__slime_cgu_module_5_outer_5_mod_a_6_helper", 40),
+                entry("__mod.mod_a.helper", 15),
+                entry("helper", 77),
+            ],
+        };
+        assert_eq!(matched_bytes_scoped(&ledger, &["mod_a"], "helper", true), 175);
+        assert_eq!(matched_bytes_scoped(&ledger, &["mod_b"], "helper", true), 900);
+        assert_eq!(
+            matched_bytes_scoped(&ledger, &["outer", "mod_a"], "helper", true),
+            40
+        );
+        assert_eq!(matched_bytes_scoped(&ledger, &["mod_c"], "helper", true), 0);
+        assert_eq!(matched_bytes_scoped(&ledger, &["mod_a"], "helper", false), 0);
     }
 }

@@ -92,6 +92,31 @@ struct SvgGradient {
     stops: Vec<GradientStop>,
 }
 
+struct SvgClip {
+    id: String,
+    is_circle: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    cx: f32,
+    cy: f32,
+    r: f32,
+}
+
+struct SvgFilter {
+    id: String,
+    blur_std: f32,
+    has_saturate: bool,
+    saturate: f32,
+}
+
+struct CssRule {
+    sel_kind: u8,
+    sel: String,
+    decls: String,
+}
+
 @copy
 struct StyleState {
     transform: Affine2d,
@@ -105,6 +130,8 @@ struct StyleState {
     even_odd: bool,
     font_size: f32,
     text_anchor: u8,
+    clip_idx: i32,
+    filter_idx: i32,
 }
 
 fn default_style() -> StyleState {
@@ -120,6 +147,8 @@ fn default_style() -> StyleState {
         even_odd: false,
         font_size: 16.0f32,
         text_anchor: 0u8,
+        clip_idx: -1i32,
+        filter_idx: -1i32,
     }
 }
 
@@ -737,7 +766,256 @@ fn parse_inline_style(style_str: str, base: StyleState) -> Result<StyleState, Me
     Ok(st)
 }
 
-fn apply_style_attrs(attrs: [(String, String)], base: StyleState, grads: [SvgGradient]) -> Result<StyleState, MediaError> {
+fn find_clip_idx(clips: [SvgClip], id: str) -> i32 {
+    let mut i = 0usize
+    while i < clips.len() {
+        if clips[i].id.as_str() == id { return i.to_i32() }
+        i += 1usize
+    }
+    -2i32
+}
+
+fn find_filter_idx(filters: [SvgFilter], id: str) -> i32 {
+    let mut i = 0usize
+    while i < filters.len() {
+        if filters[i].id.as_str() == id { return i.to_i32() }
+        i += 1usize
+    }
+    -1i32
+}
+
+fn parse_stylesheet_rules(css: str, mut rules: Vec<CssRule>) -> Result<(), MediaError> {
+    if has_forbidden_css(css) {
+        return Err(media_err(.SecurityViolation, 0usize, 833u32))
+    }
+    let b = css.as_bytes()
+    let mut pos = 0usize
+    while pos < b.len() {
+        let mut lb = pos
+        while lb < b.len() && b[lb] != 123u8 { lb += 1usize }
+        let sel_all = trim_ascii_ws(css[pos..lb])
+        if lb >= b.len() {
+            if sel_all.len() > 0usize {
+                return Err(media_err(.InvalidData, pos, 834u32))
+            }
+            break
+        }
+        let mut rb = lb + 1usize
+        while rb < b.len() && b[rb] != 125u8 {
+            if b[rb] == 123u8 { return Err(media_err(.InvalidData, rb, 834u32)) }
+            rb += 1usize
+        }
+        if rb >= b.len() {
+            return Err(media_err(.InvalidData, lb, 834u32))
+        }
+        let decls = trim_ascii_ws(css[(lb + 1usize)..rb])
+        let sb = sel_all.as_bytes()
+        let mut sp = 0usize
+        while sp < sb.len() {
+            let mut se = sp
+            while se < sb.len() && sb[se] != 44u8 { se += 1usize }
+            let one = trim_ascii_ws(sel_all[sp..se])
+            let ob = one.as_bytes()
+            if ob.len() > 0usize {
+                if ob[0usize] == 46u8 && ob.len() > 1usize {
+                    rules.push(CssRule { sel_kind: 1u8, sel: String.from(one[1usize..ob.len()]), decls: String.from(decls) })
+                } else if ob[0usize] == 35u8 && ob.len() > 1usize {
+                    rules.push(CssRule { sel_kind: 2u8, sel: String.from(one[1usize..ob.len()]), decls: String.from(decls) })
+                } else {
+                    rules.push(CssRule { sel_kind: 0u8, sel: normalize_tag_local_lower(one), decls: String.from(decls) })
+                }
+            }
+            sp = se + 1usize
+        }
+        pos = rb + 1usize
+    }
+    Ok(())
+}
+
+fn class_attr_contains(cls: str, want: str) -> bool {
+    let b = cls.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        while i < b.len() && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) { i += 1usize }
+        let start = i
+        while i < b.len() && b[i] != 32u8 && b[i] != 9u8 && b[i] != 10u8 && b[i] != 13u8 { i += 1usize }
+        if i > start && cls[start..i] == want { return true }
+    }
+    false
+}
+
+fn apply_css_rules(rules: [CssRule], tag: str, attrs: [(String, String)], base: StyleState) -> Result<StyleState, MediaError> {
+    let mut st = base
+    let cls_str = match find_attr_ci(attrs, "class") { Some(cs) => cs, None => String.new() }
+    let id_str = match find_attr_ci(attrs, "id") { Some(idv) => idv, None => String.new() }
+    let mut ri = 0usize
+    while ri < rules.len() {
+        let hit = if rules[ri].sel_kind == 0u8 {
+            tag == rules[ri].sel.as_str()
+        } else if rules[ri].sel_kind == 1u8 {
+            cls_str.len() > 0usize && class_attr_contains(cls_str.as_str(), rules[ri].sel.as_str())
+        } else {
+            id_str.len() > 0usize && id_str.as_str() == rules[ri].sel.as_str()
+        }
+        if hit {
+            st = parse_inline_style(rules[ri].decls.as_str(), st)?
+        }
+        ri += 1usize
+    }
+    Ok(st)
+}
+
+fn apply_filter_to_layer(mut buf: Vec<u8>, w: usize, h: usize, blur_std: f32, has_saturate: bool, saturate: f32) {
+    if blur_std > 0.05f32 && w > 0usize && h > 0usize {
+        let rad_f = clamp((blur_std * 1.5f32).ceil(), 1.0f32, 16.0f32)
+        let rad = rad_f.trunc_i32().to_usize()
+        let span = (rad * 2usize + 1usize).to_f32()
+        let mut prem: Vec<f32> = Vec.with_capacity(w * h * 4usize)
+        let mut pi = 0usize
+        while pi < w * h * 4usize {
+            let a = buf[pi + 3usize].to_f32() / 255.0f32
+            prem.push((buf[pi].to_f32() / 255.0f32) * a)
+            prem.push((buf[pi + 1usize].to_f32() / 255.0f32) * a)
+            prem.push((buf[pi + 2usize].to_f32() / 255.0f32) * a)
+            prem.push(a)
+            pi += 4usize
+        }
+        let mut horiz: Vec<f32> = Vec.with_capacity(w * h * 4usize)
+        let mut y = 0usize
+        while y < h {
+            let mut x = 0usize
+            while x < w {
+                let mut sr = 0.0f32; let mut sg = 0.0f32; let mut sb = 0.0f32; let mut sa = 0.0f32
+                let mut k = 0usize
+                while k <= rad * 2usize {
+                    let sx_i = x.to_i32() + k.to_i32() - rad.to_i32()
+                    if sx_i >= 0i32 && sx_i < w.to_i32() {
+                        let o = (y * w + sx_i.to_usize()) * 4usize
+                        sr += prem[o]; sg += prem[o + 1usize]; sb += prem[o + 2usize]; sa += prem[o + 3usize]
+                    }
+                    k += 1usize
+                }
+                horiz.push(sr / span); horiz.push(sg / span); horiz.push(sb / span); horiz.push(sa / span)
+                x += 1usize
+            }
+            y += 1usize
+        }
+        y = 0usize
+        while y < h {
+            let mut x = 0usize
+            while x < w {
+                let mut sr = 0.0f32; let mut sg = 0.0f32; let mut sb = 0.0f32; let mut sa = 0.0f32
+                let mut k = 0usize
+                while k <= rad * 2usize {
+                    let sy_i = y.to_i32() + k.to_i32() - rad.to_i32()
+                    if sy_i >= 0i32 && sy_i < h.to_i32() {
+                        let o = (sy_i.to_usize() * w + x) * 4usize
+                        sr += horiz[o]; sg += horiz[o + 1usize]; sb += horiz[o + 2usize]; sa += horiz[o + 3usize]
+                    }
+                    k += 1usize
+                }
+                let a = sa / span
+                let dst = (y * w + x) * 4usize
+                if a <= 0.00001f32 {
+                    buf[dst] = 0u8; buf[dst + 1usize] = 0u8; buf[dst + 2usize] = 0u8; buf[dst + 3usize] = 0u8
+                } else {
+                    buf[dst] = clamp((sr / span) / a * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+                    buf[dst + 1usize] = clamp((sg / span) / a * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+                    buf[dst + 2usize] = clamp((sb / span) / a * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+                    buf[dst + 3usize] = clamp(a * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+                }
+                x += 1usize
+            }
+            y += 1usize
+        }
+    }
+    if has_saturate {
+        let s = saturate
+        let mut i = 0usize
+        while i < buf.len() {
+            if buf[i + 3usize] > 0u8 {
+                let r = buf[i].to_f32() / 255.0f32
+                let g = buf[i + 1usize].to_f32() / 255.0f32
+                let b = buf[i + 2usize].to_f32() / 255.0f32
+                let nr = (0.213f32 + 0.787f32 * s) * r + (0.715f32 - 0.715f32 * s) * g + (0.072f32 - 0.072f32 * s) * b
+                let ng = (0.213f32 - 0.213f32 * s) * r + (0.715f32 + 0.285f32 * s) * g + (0.072f32 - 0.072f32 * s) * b
+                let nb = (0.213f32 - 0.213f32 * s) * r + (0.715f32 - 0.715f32 * s) * g + (0.072f32 + 0.928f32 * s) * b
+                buf[i] = clamp(nr * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+                buf[i + 1usize] = clamp(ng * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+                buf[i + 2usize] = clamp(nb * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+            }
+            i += 4usize
+        }
+    }
+}
+
+fn flush_layer(
+    mut layer: Vec<u8>,
+    w: usize,
+    h: usize,
+    clip_idx: i32,
+    filter_idx: i32,
+    clips: [SvgClip],
+    filters: [SvgFilter],
+    mut rgba: Vec<u8>,
+) {
+    if filter_idx >= 0i32 && filter_idx.to_usize() < filters.len() {
+        let fi = filter_idx.to_usize()
+        apply_filter_to_layer(mut layer, w, h, filters[fi].blur_std, filters[fi].has_saturate, filters[fi].saturate)
+    }
+    let has_clip = clip_idx >= 0i32 && clip_idx.to_usize() < clips.len()
+    let ci = if has_clip { clip_idx.to_usize() } else { 0usize }
+    let clip_circle = if has_clip { clips[ci].is_circle } else { false }
+    let clip_x = if has_clip { clips[ci].x } else { 0.0f32 }
+    let clip_y = if has_clip { clips[ci].y } else { 0.0f32 }
+    let clip_x2 = if has_clip { clips[ci].x + clips[ci].w } else { 0.0f32 }
+    let clip_y2 = if has_clip { clips[ci].y + clips[ci].h } else { 0.0f32 }
+    let clip_cx = if has_clip { clips[ci].cx } else { 0.0f32 }
+    let clip_cy = if has_clip { clips[ci].cy } else { 0.0f32 }
+    let clip_r = if has_clip { clips[ci].r } else { 0.0f32 }
+    let clip_r2 = clip_r * clip_r
+    let mut y = 0usize
+    while y < h {
+        let py = y.to_f32() + 0.5f32
+        let mut x = 0usize
+        while x < w {
+            let off = (y * w + x) * 4usize
+            let sa = layer[off + 3usize]
+            if sa > 0u8 {
+                let mut inside = true
+                if has_clip {
+                    let px = x.to_f32() + 0.5f32
+                    if clip_circle {
+                        let dx = px - clip_cx
+                        let dy = py - clip_cy
+                        inside = clip_r > 0.0f32 && dx * dx + dy * dy <= clip_r2
+                    } else {
+                        inside = clip_x2 > clip_x && clip_y2 > clip_y && px >= clip_x && px <= clip_x2 && py >= clip_y && py <= clip_y2
+                    }
+                }
+                if inside {
+                    let (nr, ng, nb, na) = composite_over_u8(
+                        rgba[off], rgba[off + 1usize], rgba[off + 2usize], rgba[off + 3usize],
+                        layer[off], layer[off + 1usize], layer[off + 2usize], sa,
+                    )
+                    rgba[off] = nr; rgba[off + 1usize] = ng; rgba[off + 2usize] = nb; rgba[off + 3usize] = na
+                }
+            }
+            x += 1usize
+        }
+        y += 1usize
+    }
+}
+
+fn apply_style_attrs(
+    attrs: [(String, String)],
+    base: StyleState,
+    grads: [SvgGradient],
+    clips: [SvgClip],
+    filters: [SvgFilter],
+    rules: [CssRule],
+    tag: str,
+) -> Result<StyleState, MediaError> {
     let mut st = base
     let mut style_attrs: Vec<String> = Vec.new()
     let mut i = 0usize
@@ -773,11 +1051,28 @@ fn apply_style_attrs(attrs: [(String, String)], base: StyleState, grads: [SvgGra
             } else {
                 st.stroke = parse_svg_color(v)?
             }
+        } else if k == "clip-path" {
+            if v == "none" {
+                st.clip_idx = -1i32
+            } else if let Some(cid) = parse_local_url_id(v)? {
+                st.clip_idx = find_clip_idx(clips, cid.as_str())
+            } else {
+                return Err(media_err(.SecurityViolation, 0usize, 832u32))
+            }
+        } else if k == "filter" {
+            if v == "none" {
+                st.filter_idx = -1i32
+            } else if let Some(fid) = parse_local_url_id(v)? {
+                st.filter_idx = find_filter_idx(filters, fid.as_str())
+            } else {
+                return Err(media_err(.SecurityViolation, 0usize, 832u32))
+            }
         } else {
             st = apply_style_decl(k, v, st)?
         }
         i += 1usize
     }
+    st = apply_css_rules(rules, tag, attrs, st)?
     let mut si = 0usize
     while si < style_attrs.len() {
         st = parse_inline_style(style_attrs[si].as_str(), st)?
@@ -1510,8 +1805,15 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
     let mut stack: Vec<StyleState> = Vec.new()
     let mut tag_stack: Vec<u8> = Vec.new()
     let mut grads: Vec<SvgGradient> = Vec.new()
+    let mut clips: Vec<SvgClip> = Vec.new()
+    let mut filters: Vec<SvgFilter> = Vec.new()
+    let mut rules: Vec<CssRule> = Vec.new()
     let mut defs_depth = 0usize
     let mut cur_grad: i32 = -1i32
+    let mut cur_clip: i32 = -1i32
+    let mut cur_filter: i32 = -1i32
+    let mut style_depth = 0usize
+    let mut style_buf = String.new()
     let mut text_depth = 0usize
     let mut text_x = 0.0f32
     let mut text_y = 0.0f32
@@ -1531,7 +1833,7 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                     return Err(media_err(.SecurityViolation, i, 853u32))
                 }
                 let parent = if stack.len() > 0usize { stack[stack.len() - 1usize] } else { default_style() }
-                let mut st = apply_style_attrs(attrs.as_slice(), parent, grads.as_slice())?
+                let mut st = apply_style_attrs(attrs.as_slice(), parent, grads.as_slice(), clips.as_slice(), filters.as_slice(), rules.as_slice(), tag)?
                 let mut tag_kind: u8 = 0u8
                 if !saw_svg {
                     if tag != "svg" {
@@ -1584,6 +1886,92 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                     if !self_closing {
                         defs_depth += 1usize
                         tag_kind = 1u8
+                    }
+                } else if tag == "style" {
+                    if !self_closing {
+                        style_depth += 1usize
+                        style_buf = String.new()
+                        tag_kind = 4u8
+                    }
+                } else if tag == "clippath" {
+                    let id = match find_attr_ci(attrs.as_slice(), "id") { Some(s) => s, None => String.new() }
+                    if !self_closing {
+                        defs_depth += 1usize
+                        tag_kind = 5u8
+                        if id.as_str().len() > 0usize {
+                            clips.push(SvgClip { id: id, is_circle: false, x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32, cx: 0.0f32, cy: 0.0f32, r: 0.0f32 })
+                            cur_clip = (clips.len() - 1usize).to_i32()
+                        }
+                    }
+                } else if tag == "filter" {
+                    let id = match find_attr_ci(attrs.as_slice(), "id") { Some(s) => s, None => String.new() }
+                    if !self_closing {
+                        defs_depth += 1usize
+                        tag_kind = 6u8
+                        if id.as_str().len() > 0usize {
+                            filters.push(SvgFilter { id: id, blur_std: 0.0f32, has_saturate: false, saturate: 1.0f32 })
+                            cur_filter = (filters.len() - 1usize).to_i32()
+                        }
+                    }
+                } else if cur_filter >= 0i32 && (tag == "fegaussianblur" || tag == "fecolormatrix") {
+                    let fi = cur_filter.to_usize()
+                    if tag == "fegaussianblur" {
+                        if let Some(sd) = find_attr_ci(attrs.as_slice(), "stddeviation") {
+                            let (v0, p1) = parse_float_at(sd.as_str().as_bytes(), 0usize)?
+                            if !(v0 >= 0.0f32 && v0 <= 64.0f32) {
+                                return Err(media_err(.InvalidData, i, 860u32))
+                            }
+                            let mut sv = v0
+                            let rest_i = skip_ws(sd.as_str().as_bytes(), p1)
+                            if rest_i < sd.as_str().as_bytes().len() {
+                                let (v1, _) = parse_float_at(sd.as_str().as_bytes(), rest_i)?
+                                if !(v1 >= 0.0f32 && v1 <= 64.0f32) {
+                                    return Err(media_err(.InvalidData, i, 860u32))
+                                }
+                                if v1 > sv { sv = v1 }
+                            }
+                            filters[fi].blur_std = sv
+                        }
+                    } else {
+                        let ftype = match find_attr_ci(attrs.as_slice(), "type") {
+                            Some(t) => normalize_tag_local_lower(t.as_str()),
+                            None => String.from("matrix"),
+                        }
+                        if ftype.as_str() == "saturate" {
+                            let mut sv = 1.0f32
+                            if let Some(vv) = find_attr_ci(attrs.as_slice(), "values") {
+                                let (v0, _) = parse_float_at(vv.as_str().as_bytes(), 0usize)?
+                                if !(v0 >= 0.0f32) {
+                                    return Err(media_err(.InvalidData, i, 862u32))
+                                }
+                                sv = v0
+                            }
+                            filters[fi].has_saturate = true
+                            filters[fi].saturate = sv
+                        }
+                    }
+                } else if cur_clip >= 0i32 && (tag == "rect" || tag == "circle") {
+                    let ci = cur_clip.to_usize()
+                    if tag == "rect" {
+                        let cw = if let Some(v) = find_attr(attrs.as_slice(), "width") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let ch = if let Some(v) = find_attr(attrs.as_slice(), "height") { parse_length(v.as_str())? } else { 0.0f32 }
+                        if !(cw >= 0.0f32 && ch >= 0.0f32) {
+                            return Err(media_err(.InvalidData, i, 861u32))
+                        }
+                        clips[ci].is_circle = false
+                        clips[ci].x = if let Some(v) = find_attr(attrs.as_slice(), "x") { parse_length(v.as_str())? } else { 0.0f32 }
+                        clips[ci].y = if let Some(v) = find_attr(attrs.as_slice(), "y") { parse_length(v.as_str())? } else { 0.0f32 }
+                        clips[ci].w = cw
+                        clips[ci].h = ch
+                    } else {
+                        let cr = if let Some(v) = find_attr(attrs.as_slice(), "r") { parse_length(v.as_str())? } else { 0.0f32 }
+                        if !(cr >= 0.0f32) {
+                            return Err(media_err(.InvalidData, i, 861u32))
+                        }
+                        clips[ci].is_circle = true
+                        clips[ci].cx = if let Some(v) = find_attr(attrs.as_slice(), "cx") { parse_length(v.as_str())? } else { 0.0f32 }
+                        clips[ci].cy = if let Some(v) = find_attr(attrs.as_slice(), "cy") { parse_length(v.as_str())? } else { 0.0f32 }
+                        clips[ci].r = cr
                     }
                 } else if tag == "lineargradient" || tag == "radialgradient" {
                     let is_radial = tag == "radialgradient"
@@ -1663,9 +2051,15 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                         }
                         grads[cur_grad.to_usize()].stops.push(GradientStop { offset: off, color: sc })
                     }
-                } else if defs_depth == 0usize {
+                } else if defs_depth == 0usize && st.clip_idx != -2i32 {
                     let w = width.to_usize()
                     let h = height.to_usize()
+                    let use_layer = tag != "text" && (st.clip_idx >= 0i32 || st.filter_idx >= 0i32)
+                    let mut saved_rgba: Vec<u8> = Vec.new()
+                    if use_layer {
+                        saved_rgba = rgba
+                        rgba = alloc_zeroed_bytes(saved_rgba.len())
+                    }
                     if tag == "text" {
                         if let Some(v) = find_attr(attrs.as_slice(), "x") { text_x = parse_length(v.as_str())? } else { text_x = 0.0f32 }
                         if let Some(v) = find_attr(attrs.as_slice(), "y") { text_y = parse_length(v.as_str())? } else { text_y = st.font_size }
@@ -1865,6 +2259,11 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                             }
                         }
                     }
+                    if use_layer {
+                        let mut layer = rgba
+                        rgba = saved_rgba
+                        flush_layer(mut layer, w, h, st.clip_idx, st.filter_idx, clips.as_slice(), filters.as_slice(), mut rgba)
+                    }
                 }
                 if !self_closing {
                     stack.push(st)
@@ -1889,14 +2288,42 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                         Some(3u8) => {
                             if text_depth > 0usize { text_depth -= 1usize }
                         }
+                        Some(4u8) => {
+                            if style_depth > 0usize { style_depth -= 1usize }
+                            if style_depth == 0usize {
+                                parse_stylesheet_rules(style_buf.as_str(), mut rules)?
+                                style_buf = String.new()
+                            }
+                        }
+                        Some(5u8) => {
+                            if defs_depth > 0usize { defs_depth -= 1usize }
+                            cur_clip = -1i32
+                        }
+                        Some(6u8) => {
+                            if defs_depth > 0usize { defs_depth -= 1usize }
+                            cur_filter = -1i32
+                        }
                         _ => {}
                     }
                 }
             }
             .Text(t) => {
-                if saw_svg && defs_depth == 0usize && text_depth > 0usize && stack.len() > 0usize {
+                if style_depth > 0usize {
+                    style_buf.push_str(t.as_str())
+                } else if saw_svg && defs_depth == 0usize && text_depth > 0usize && stack.len() > 0usize {
                     let st = stack[stack.len() - 1usize]
-                    text_x = render_svg_text(t.as_str(), text_x, text_y, st, grads.as_slice(), width.to_usize(), height.to_usize(), mut rgba)
+                    if st.clip_idx != -2i32 {
+                        let w = width.to_usize()
+                        let h = height.to_usize()
+                        let use_layer = st.clip_idx >= 0i32 || st.filter_idx >= 0i32
+                        if use_layer {
+                            let mut layer = alloc_zeroed_bytes(rgba.len())
+                            text_x = render_svg_text(t.as_str(), text_x, text_y, st, grads.as_slice(), w, h, mut layer)
+                            flush_layer(mut layer, w, h, st.clip_idx, st.filter_idx, clips.as_slice(), filters.as_slice(), mut rgba)
+                        } else {
+                            text_x = render_svg_text(t.as_str(), text_x, text_y, st, grads.as_slice(), w, h, mut rgba)
+                        }
+                    }
                 }
             }
         }

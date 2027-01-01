@@ -1,33 +1,43 @@
 # Slime 0.1.0 handoff · December 31, 2026
 
-Active swarm execution on `v0.1.0/integration` (`4f53d7fa530b`), fast-forwarded onto `v0.1.0/development`. See the [feature tracker](FEATURES.md), [qualification backlog](QUALIFICATION-BACKLOG.md), [briefs](INDEX.md), [start page](START-HERE.md), and [review rules](../../AGENTS.md). The [original roadmap](ROADMAP.md) and [scorecard](SCORECARD.md) still apply.
+Active swarm execution on `v0.1.0/integration` (`008f06d712e3`), fast-forwarded onto `v0.1.0/development`. See the [feature tracker](FEATURES.md), [qualification backlog](QUALIFICATION-BACKLOG.md), [briefs](INDEX.md), [start page](START-HERE.md), and [review rules](../../AGENTS.md). The [original roadmap](ROADMAP.md) and [scorecard](SCORECARD.md) still apply.
 
 ## Current status
 
-Authoritative ledger [`51efb92ab54e`](https://github.com/robzilla1738/slime/commit/51efb92ab54e9ecfef27b6a6225148d8f07c2f28) (`origin/v0.1.0/ledger`):
+Authoritative ledger [`59bdbfed339a`](https://github.com/robzilla1738/slime/commit/59bdbfed339a) (`origin/v0.1.0/ledger`):
 
 - **94 accepted**
-- **67 provisional** (`43` marked **Implemented** awaiting hardware/people/money/signing/cross-OS/perf qualification; `24` kept honestly **Missing functionality** in [FEATURES.md](FEATURES.md) and [QUALIFICATION-BACKLOG.md](QUALIFICATION-BACKLOG.md))
-- **4 building** (`F03`, `Q03`, `X06`, `X09`)
-- **2 in review** (`M03` PR [#537](https://github.com/robzilla1738/slime/pull/537), `Y06` PR [#538](https://github.com/robzilla1738/slime/pull/538))
-- **0 held**, **10 unclaimed**
-- **137 of 177 orders** have confirmed implementations (`94` accepted + `43` implemented provisional; no release sign-off).
+- **81 provisional** (`41` marked **Implemented** awaiting hardware/people/money/signing/cross-OS/perf qualification; `40` kept honestly **Missing functionality** in [FEATURES.md](FEATURES.md) and [QUALIFICATION-BACKLOG.md](QUALIFICATION-BACKLOG.md))
+- **0 building**, **0 in review**, **0 held**
+- **2 unclaimed** (`Q09`, `Q10` — held until Wave 1 + Wave 2 feature completion lands)
+- **135 of 177 orders** have confirmed implementations (`94` accepted + `41` implemented provisional; no release sign-off).
 
 ## Recent milestone merges on `v0.1.0/integration`
 
-All 21 Tier-A/B provisional fix PRs (`B05` #532, `C05` #505, `D05` #496, `D09` #527, `G06` #529, `G07` #516, `L12` #513, `M01` #524, `M02` #503, `P07` #519, `S04` #531, `S05` #528, `S06` #520, `S07` #523, `T07` #518, `V02` #530, `W01` #509, `X02` #517, `X03` #522, `X04` #525, `Y05` #533) plus roadmap orders `G08` (#495), `G10` (#512), `G12` (#535), `K01` (#498), `K02` (#499), `K03` (#506), `P03` (#489), `P06` (#485), `P09` (#486 + #490), `P10` (#487), `Q02` (#514), `Q06` (#511), `Q07` (#493), `T05` (#534), `T09` (#502), `W03` (#508), `X05` (#491), `X08` (#497), `Y03` (#494), `Y07` (#500), `Y09` (#507), `Y10` (#526), `Z02` (#501), `Z03` (#504), `Z04` (#521), `Z05` (#510), and companion fixes `#492` (`borrow64`) and `#515` (`E_BOUND_*`) are merged on `v0.1.0/integration`.
+- **`Z06`** ([#557](https://github.com/robzilla1738/slime/pull/557), `9d753c4b`): moonshot protocol, macOS ARM64 results, `OWNER-DECISION-DOSSIER.md`.
+- **8 of 10 Wave 1 feature-completion PRs merged:**
+  - **1J** `Z01+Z02+Z03` ([#562](https://github.com/robzilla1738/slime/pull/562), `e51be7f2`)
+  - **1F** `Y06+D09+X05` ([#558](https://github.com/robzilla1738/slime/pull/558), `b4511a93`)
+  - **1D** `M02+V04+T07+V02+B05` ([#559](https://github.com/robzilla1738/slime/pull/559), `893c32c7`)
+  - **1I** `Q06+Q02` ([#563](https://github.com/robzilla1738/slime/pull/563), `da1b269d`)
+  - **1A** `Q03+D06+L12` ([#565](https://github.com/robzilla1738/slime/pull/565), `2942671a`)
+  - **1G** `S05+P05+P07+K03` ([#564](https://github.com/robzilla1738/slime/pull/564), `e6c9c7f6`)
+  - **1E** `M03+G12+M04+X09` ([#560](https://github.com/robzilla1738/slime/pull/560), `c30a8be7`)
+  - **1B** `T09+T02+C05+G01+T05 CLI` ([#566](https://github.com/robzilla1738/slime/pull/566), `008f06d7`, `cli=51`, `Y11 verify OK`)
+- Plus pre-Wave-1 merges (`Y12` #556, precon hygiene #555, `Q08` #554, `Q04` #553, `Y11` #552, `Q05` #551, `F04` #550, `Y10+G10` #549, `Y07+T02+Y08` #548, `P08+D06` #547, `X06` #546, `Q03` #536) and the 21 Tier-A/B fix PRs (`#496`–`#534`).
 
-## Active wave
+## Active waves
 
-| Work | Branch / PR | Scope |
+| Wave | Status | Scope |
 | --- | --- | --- |
-| Y06 review | PR [#538](https://github.com/robzilla1738/slime/pull/538) | `packages/dataframe` (typed columnar frame, pushdown plans, Arrow/Parquet/CSV/NDJSON, streaming, SVG charts, notebook, Python `ctypes`) |
-| M03 Round 2 | PR [#537](https://github.com/robzilla1738/slime/pull/537) | `packages/ml` + `packages/model_import` |
-| Q03 Round 2 | PR [#536](https://github.com/robzilla1738/slime/pull/536) | `bench/v010/speed_lab` |
-| G01 fix | PR [#539](https://github.com/robzilla1738/slime/pull/539) | `check_gpu_for_target` wiring + 57/57 `std` GPU sweep |
-| Z01 Wave 5 | PR [#540](https://github.com/robzilla1738/slime/pull/540) | `crates/slime-migrate` (`72.61%`/`67.77%` M-clean) |
-| F03 / X06 / X09 | Active roadmap orders | One-source execution, offline browser apps, on-device inference & science |
-| Y10+G10 / P08+D06 / Z04+clippy | Active missing-functionality PRs | `slime catalog` + `Gpu.readback`, `slime.graph.json` execution + solver `>12` + `linked_bytes`, `--target c` `E0611` + `slime-stdlib` `FORKS_*` clippy |
+| **1C** | In flight | `G06, G11, X07, E01, E08` (Vulkan storage textures/bindings, RT audio, `@gpu` worklet, portable harnesses) |
+| **1H** | In flight | `X03, X08, X10, Y05, Y07, F04, Q08, Z04, Z05` (+ `Q05` `tools/ci.sh` hook) |
+| **2A** | In flight | `S04, S07, V03, W01` (Cranelift JIT coroutines, non-`@copy` `par for`, CPUID/HWCAP SIMD, auto-MCR) |
+| **2B** | PR [#568](https://github.com/robzilla1738/slime/pull/568) in review | `Y11` (`draft S03` `1,080/1,090`), `G07` (`Filter`/`Reduce`/`PrefixScan`/`Scatter` fusion), `F03` (`@cpu_gpu` `dispatch_live` + parallel Metal top-8 + Chrome WebGPU) |
+| **2C** | PR [#567](https://github.com/robzilla1738/slime/pull/567) Round 2 | `W03` (pure-`u32` WebGPU + Vulkan), `B05` (download manifest), `Q04` (Linux/Windows receipts + `gui_walk.py`); `S05` `peer_addr`/`resolve_host` blocked on Layer 1 `std/io.slime` + runtime symbol |
+| **2D** | In flight | `D09` (lossy WebP `VP8`/`ANMF`, OpenType `GPOS`/raster), `Y06` (`MemoryLimit` edge + parallel chunks), `Q06` (`dataframe`/`media`/`scene_3d`) |
+| **2E** | In flight | `V03` (`@lanes` wiring), `W03` (`forks(...)` syntax), `C01` (`slime_safe_core.slime` wiring) |
+| **2F** | In flight | `Q06` (final 5 packages -> 66/66), `M03` (CoreML/ANE probe), `G12` (compiled native/Metal tensor dispatch) |
 
 ## Check commands
 

@@ -7,7 +7,7 @@ use media.jpeg.{decode_jpeg, decode_jpeg_with_gpu, probe_jpeg}
 use media.webp.{decode_webp, decode_webp_animation, probe_webp}
 use media.avif.{decode_avif, probe_avif}
 use media.svg.{render_svg}
-use media.opentype.{probe_font, shape_text, read_glyph_outline, rasterize_glyph_outline, apply_gsub_single, gpos_pair_adjust}
+use media.opentype.{probe_font, shape_text, read_glyph_outline, rasterize_glyph_outline, apply_gsub_single, apply_gsub_ligature, gpos_pair_adjust}
 use media.gpu.{composite_over_u8, convert_jpeg_ycbcr_packed_to_rgba}
 use media.wav.{decode_wav, probe_wav, encode_wav_pcm16}
 use media.flac.{decode_flac, probe_flac}
@@ -603,6 +603,28 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             ai += 1u32
         }
         match apply_gsub_single(sl, gids.as_slice(), lim) {
+            Ok(res) => {
+                let mut s = String.from("OK")
+                let mut ri = 0usize
+                while ri < res.len() {
+                    s.push_str(" ")
+                    s.push_u64_dec(res[ri].to_u64())
+                    ri += 1usize
+                }
+                println(s.as_str())
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if cmd == "font-gsub-liga" && Process.arg_count() >= 4u32 {
+        let mut gids: Vec<u16> = Vec.new()
+        let mut ai = 3u32
+        while ai < Process.arg_count() {
+            gids.push(parse_u64(Process.arg(ai)).to_u16())
+            ai += 1u32
+        }
+        match apply_gsub_ligature(sl, gids.as_slice(), lim) {
             Ok(res) => {
                 let mut s = String.from("OK")
                 let mut ri = 0usize

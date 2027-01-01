@@ -8,7 +8,9 @@ type_projection_version = 1
 [[package]]
 name = "priority_queue"
 version = "0.1.0"
-source = "sha256:cdd12458bd83c3648bfa0abf4c1610806bb194593bc719645062589f4bc210e8"
-sha256 = "cdd12458bd83c3648bfa0abf4c1610806bb194593bc719645062589f4bc210e8"
+source = "sha256:fbb236d54dde4a2f7537ed1f50fa41ec564207c5fb0b15f7b330b8b7c7bbab89"
+sha256 = "fbb236d54dde4a2f7537ed1f50fa41ec564207c5fb0b15f7b330b8b7c7bbab89"
 dependencies = []
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"

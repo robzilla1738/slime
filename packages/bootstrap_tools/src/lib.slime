@@ -36,3 +36,50 @@ pub fn package_profile(s: [u8], mut nodes: [u32], mut pool: [u8], mut info: [u32
     if code != 0u32 { return code }
     package_info.policy(nodes, pool, mut info)
 }
+
+test "analyze_cfg finds natural loop, dominators, and nesting depth" {
+    let off: [u32; 3] = [0u32, 1u32, 2u32]
+    let edge: [u32; 2] = [1u32, 0u32]
+    let mut matrix: [u32; 4] = [0u32; 4]
+    let mut stack: [u32; 2] = [0u32; 2]
+    assert analyze_cfg(off, edge, 0usize, mut matrix, mut stack) == 0u32
+    assert (matrix[0] & 32u32) != 0u32
+    assert (matrix[0] & 2u32) != 0u32
+    assert (matrix[0] & 8u32) != 0u32
+    assert (matrix[0] & 64u32) != 0u32
+    assert (matrix[0] >> 8u32) == 0u32
+    assert (matrix[1] & 12u32) == 12u32
+    assert (matrix[2] & 2u32) != 0u32
+
+    // Nested loop: 0 -> 1, 1 -> 1 (self-loop), 1 -> 0
+    let off2: [u32; 3] = [0u32, 1u32, 3u32]
+    let edge2: [u32; 3] = [1u32, 1u32, 0u32]
+    let mut m2: [u32; 4] = [0u32; 4]
+    assert analyze_cfg(off2, edge2, 0usize, mut m2, mut stack) == 0u32
+    assert (m2[3] >> 8u32) == 1u32
+    assert (m2[3] & 64u32) == 0u32
+}
+
+test "format_bytes preserves code and emits bytes" {
+    let src = "fn main() { 1 }\n".as_bytes()
+    let mut out: [u8; 64] = [0u8; 64]
+    let mut stack: [u8; 64] = [0u8; 64]
+    let mut lint: [u32; 16] = [0u32; 16]
+    let written = format_bytes(src, false, mut out, mut stack, mut lint)
+    assert written > 0usize
+    assert out[0] == 102u8
+}
+
+test "read_manifest and package_profile decode valid and reject bad edition" {
+    let good = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"0.5\"\n".as_bytes()
+    let mut nodes: [u32; 600] = [0u32; 600]
+    let mut pool: [u8; 256] = [0u8; 256]
+    let mut info: [u32; 8] = [0u32; 8]
+    assert read_manifest(good, mut nodes, mut pool) == 0u32
+    assert package_profile(good, mut nodes, mut pool, mut info) == 0u32
+    assert info[2] == 5u32
+    assert info[3] == 3u32
+
+    let bad = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"9.9\"\n".as_bytes()
+    assert package_profile(bad, mut nodes, mut pool, mut info) == 15u32
+}

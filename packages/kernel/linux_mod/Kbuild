@@ -1,3 +1,21 @@
 obj-m += slime_k03.o
 slime_k03-y := slime_kmod.o kernel_core.o
 ccflags-y := -std=gnu11 -Wall -Wextra -Werror
+
+SLIME ?= slime
+KERNEL_CORE_PKG ?= $(src)/../core
+KERNEL_CORE_SRC ?= $(KERNEL_CORE_PKG)/src/lib.slime
+
+ifeq ($(ARCH),arm64)
+KERNEL_CORE_TARGET := aarch64-unknown-linux-gnu
+else ifeq ($(ARCH),riscv)
+KERNEL_CORE_TARGET := riscv64-unknown-linux-gnu
+else
+KERNEL_CORE_TARGET := x86_64-unknown-linux-gnu
+endif
+
+# Produce target-arch freestanding `kernel_core.o` from Slime core when invoked
+# with `make -C <kdir> M=$(PWD) ARCH=<arch> modules`.
+$(obj)/kernel_core.o: $(KERNEL_CORE_SRC)
+	$(SLIME) build $(KERNEL_CORE_PKG) --lib --target native --target-triple $(KERNEL_CORE_TARGET) --release --out $(obj)/kernel_core_build
+	cp $(obj)/kernel_core_build/libkernel_core.o $(obj)/kernel_core.o

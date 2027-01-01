@@ -300,3 +300,39 @@ Per the no-nerfs policy, D09's full aspirational finish bar is NOT claimed compl
 3. **Speed parity & chroma upsampling:** On the paired Linux x86-64 E2B `512x512` benchmark (`imkphqjfjyuwchh6hdw0e`), pure-Slime decoding improved to **`2.97x` `PIL`/libpng (PNG RGBA), `2.77x` `PIL`/libpng (PNG RGB), `3.41x` `PIL`/libjpeg-turbo (baseline JPEG, `1.24x` faster than `dcf92ece`), and `2.71x` `PIL`/libjpeg-turbo (progressive JPEG, `1.24x` faster than `dcf92ece`)**, still short of the `1.2x` leading-C-decoder bar (follow-ups: SIMD-accelerated unfiltering and YCbCr conversion, Huffman multi-symbol table lookup, compiler bounds-check elimination on hot `Vec`/`slice` loops, fancy triangle `4:2:2`/`4:2:0` chroma upsampling).
 4. **Full official conformance suites:** Tested against `PIL`, `cwebp`/`dwebp`, `ffmpeg`, system TTFs, and synthetic spec edge cases; full official PNGSuite / Opus test vectors / FLAC subset corpus remain open.
 5. **Cross-OS reruns:** Closure PR-1 verified on Linux x86-64 only (macOS ARM64 Round 1 verified previously; macOS/Windows deferred).
+
+## Wave 1F Addendum — GSUB Ligatures, SVG `<style>` / `<clipPath>` / `<filter>`
+
+Added in `packages/media/src/{opentype,svg}.slime`, `packages/media/tests/cli/src/main.slime`, refreshed `packages/media/tests/cli/slime.lock`, and added `packages/media/tests/test_w1f_d09.py` (strictly pure Slime, zero `crates/` or `runtime/` edits, zero personal paths):
+
+- **OpenType `GSUB` LookupType 4 Format 1 (`apply_gsub_ligature` in `opentype.slime`):** multi-glyph ligature substitution (e.g., `[1, 1, 2, 3, 1, 2, 1] -> [12, 3, 11, 1]`) reusing `ot_lookup_list_offset` and `ot_coverage_index`, with strict bounds/overflow checks and `InvalidData` / `Truncated` rejection on `componentCount == 0` and truncated `componentGlyphIDs`.
+- **SVG `<style>`, `<clipPath>`, and `<filter>` (`svg.slime`):**
+  - Safe `<style>` rules supporting tag, `.class`, and `#id` selectors (inline `style="..."` overrides stylesheet rules); reuses `has_forbidden_css` to block `url(`, `@import`, comments, backslash escapes, and `expression(` with `SecurityViolation`, and rejects unclosed `{` with `InvalidData`.
+  - `<clipPath id="...">` (`<rect>` and `<circle>`) + local `clip-path="url(#id)"` (external `url(...)` rejected with `SecurityViolation`; missing `#id` clips to transparent).
+  - `<filter id="...">` (`<feGaussianBlur stdDeviation="...">` premultiplied separable box blur, rejecting negative/`NaN`/`> 64` stdDeviation; `<feColorMatrix type="saturate" values="...">` Rec. 709 matrix) + local `filter="url(#id)"` (external `url(...)` rejected with `SecurityViolation`).
+  - Unified offscreen layer swap + `flush_layer` reusing `@cpu_gpu` `composite_over_u8` across shapes and `<text>`.
+- **Note on prior PR #527 features already on base:** `jpeg_ycbcr_u8_to_rgba_u8` (`jpeg.slime`), `composite_over_u8` (`svg.slime`, `webp.slime`), `rasterize_glyph_outline`/`apply_gsub_single`/`gpos_pair_adjust` (`opentype.slime`), SVG gradients/`<text>`/inline `style="..."` (`svg.slime`), and animated lossless WebP `ANMF`+`VP8L` (`decode_webp_animation`, `webp.slime`) are all retained and re-verified.
+
+### Wave 1F Commands & Observed Output (macOS ARM64, dev unoptimized build)
+
+```sh
+slime check packages/media --offline
+slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+slime check --locked packages/media/tests/cli/src/main.slime
+python3 -B packages/media/tests/round2_regressions.py "$OUT/media_cli/media_cli"
+python3 -B packages/media/tests/closure_d09_tests.py "$OUT/media_cli/media_cli"
+python3 -B packages/media/tests/test_d09_codecs_gpu.py "$OUT/media_cli/media_cli"
+python3 -B packages/media/tests/test_w1f_d09.py "$OUT/media_cli/media_cli"
+```
+
+- `slime check packages/media --offline`: `ok: package media (1 package(s) checked, 0 errors)`
+- `media_cli` (dev unoptimized ARM64 Mach-O): `1,158,616 B` raw (`917,368 B` code); `slime check --locked` passed (`0 errors`, `packages/media/tests/cli/slime.lock` updated)
+- `round2_regressions.py`: **`ALL 21 ROUND-2 REGRESSION CHECKS PASSED`**
+- `closure_d09_tests.py`: **`ALL D09 CLOSURE REGRESSION TESTS PASSED`** (`12/12` progressive JPEG `prog_vs_base_MAE=0.0000`)
+- `test_d09_codecs_gpu.py`: **`ALL D09 CODECS & GPU TESTS PASSED`**
+- `test_w1f_d09.py`: **`ALL WAVE 1F D09 TESTS PASSED`**
+
+### Still Honestly Open
+
+- **Lossy WebP `VP8 ` keyframe decoding** (RFC 6386 boolean arithmetic coder + intra modes + DCT/WHT + loop filter) remains explicit `UnsupportedCodec` — zero fake pixels.
+- AV1/MP3/Opus/video frame synthesis, SVG CSS specificity beyond tag/`.class`/`#id`/inline order, multi-element `<clipPath>` / arbitrary SVG filter graphs, 1B-iteration fuzzing, and official conformance suites remain open.

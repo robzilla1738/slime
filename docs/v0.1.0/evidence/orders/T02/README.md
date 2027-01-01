@@ -286,3 +286,24 @@ cargo clippy --locked --offline --no-deps -p slime-cli --bin slime --test t14b_c
   - `release_size.mjs`: `size web minimum 83 / 59551 / 15666`, `size native minimum 33528 == unused 33528 == used 33528` (no growth on pure minimal native/web binaries).
   - `clippy --no-deps -p slime-cli --bin slime --test t14b_cli_record_e2e -- -D warnings`: **0 warnings, 0 errors**.
 - **Still open:** quiet-host 30-pair `>= 98%` throughput qualification across services, game binary, and compute loop; Windows/Linux ARM64 reruns.
+
+## Wave 1B Addendum — Default `RecordMode::Failed` for Effectful Service Handlers
+
+- **What changed:** Added `mir_has_effects` in `crates/slime-cli/src/commands/shared.rs` (matching `Statement::CapabilityCall { .. } | Statement::Print { .. }`) and updated `crates/slime-cli/src/commands/run/mod.rs` so that when `!no_record && save_run.is_none() && !record_clock && has_service_handler && mir_has_effects(&mir)` (where `has_service_handler` checks `mir.func_by_name("handle_request").is_some_and(|f| f.param_count == 8)`), `explicit_record_mode` defaults to `Some(RecordMode::Failed)`.
+  - Pure programs stay `None` (recording off, `+0 B` overhead).
+  - `--no-record` and `--record off` opt out cleanly.
+  - `show_record_fields = record_mode_opt.is_some()` preserves backwards-compatible JSON output (`crates/slime-cli/tests/golden/commands/run/json.txt` unchanged).
+- **Focused verification:**
+  ```sh
+  cargo test --locked -p slime-cli --test t14b_cli_record_e2e
+  cargo test --locked -p slime-cli --test b04_run_handoff
+  cargo test --locked -p slime-cli --test v007_proof_matrix_e2e
+  cargo test --locked -p slime-cli --bin slime run_help_lists_and_demonstrates_every_parsed_option
+  cargo clippy --locked --no-deps -p slime-cli -- -D warnings
+  ```
+  - `t14b_cli_record_e2e`: **11/11 PASS** (`13.38s`).
+  - `b04_run_handoff`: **2/2 PASS** (`6.89s`).
+  - `v007_proof_matrix_e2e`: **1/1 PASS** (`4.18s`).
+  - `run_help_lists_and_demonstrates_every_parsed_option`: **1/1 PASS** (`0.00s`).
+  - `clippy --no-deps -p slime-cli -- -D warnings`: **0 warnings, 0 errors**.
+- **Scope note:** Default-on `RecordMode::Failed` applies to 8-arg `ServiceOutcome` `handle_request` services (matching `record_service_run_if_enabled` ABI requirements) rather than ordinary `main()` binaries, which would otherwise trigger `E_INCONCLUSIVE_UNSUPPORTED_EFFECT` when `--save-run` is combined with arbitrary CLI programs. Quiet-host 30-pair throughput qualification and Linux/Windows reruns remain open.

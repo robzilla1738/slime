@@ -1,15 +1,18 @@
-/* K03 bootable freestanding RISC-V 32-bit (`virt`) OS kernel.
+/* K03 bootable freestanding OS kernel (`riscv32` `virt` full kernel, plus
+ * `aarch64` `virt` and `x86_64` Multiboot1 bare-metal bring-up entries).
  *
  * Subsystems (all core validation, Sv32 PTE checks, DMA ring state machine,
  * scheduling, checksums, TCP state transitions, and HTTP routing run in Slime
  * `packages/kernel/core`):
- *   - NS16550A UART console
+ *   - NS16550A / PL011 / COM1 UART console
  *   - Real Sv32 hardware MMU paging (W^X enforced, kernel/user separation)
  *   - Real U-mode processes with ecall syscalls & Store Page Fault recovery
  *   - Real VirtIO-MMIO v2 `virtio-blk` storage driver (bounded DMA + reset recovery)
- *   - Real VirtIO-MMIO v2 `virtio-net` driver + ARP/IPv4/ICMP/TCP/HTTP web server
+ *   - Real PLIC IRQ-driven VirtIO-MMIO v2 `virtio-net` driver + ARP/IPv4/ICMP/TCP/HTTP server
  */
 #include "kernel_abi.h"
+
+#if defined(__riscv)
 
 extern void *memset(void *dst, int c, size_t n);
 extern void *memcpy(void *dst, const void *src, size_t n);
@@ -55,9 +58,45 @@ static volatile uint32_t g_ticks = 1;
 static uint32_t g_blk_fnv1 = 0, g_blk_fnv2 = 0, g_dma_recoveries = 0;
 static uint32_t g_net_rx = 0, g_net_tx = 0, g_http_served = 0;
 static uint32_t g_pte_count = 0;
+static volatile uint32_t g_net_irq = 0;
+static volatile uint32_t g_net_irq_pending = 0;
+static volatile uint32_t g_net_irqs_handled = 0;
+static volatile uint32_t g_net_base_irq = 0;
+static void virtio_net_irq_service(void);
+
+/* ===== SiFive PLIC (QEMU `virt` @ 0x0C000000, S-mode context 1) ===== */
+#define PLIC_BASE      0x0C000000U
+#define PLIC_PRIO(irq) (PLIC_BASE + 4U * (irq))
+#define PLIC_SENABLE   (PLIC_BASE + 0x002080U)
+#define PLIC_STHRESH   (PLIC_BASE + 0x201000U)
+#define PLIC_SCLAIM    (PLIC_BASE + 0x201004U)
+
+static inline void plic_init_irq(uint32_t irq) {
+    if (irq == 0U || irq >= 32U) return;
+    *(volatile uint32_t *)PLIC_PRIO(irq) = 1U;
+    volatile uint32_t *en = (volatile uint32_t *)PLIC_SENABLE;
+    *en |= (1U << irq);
+    *(volatile uint32_t *)PLIC_STHRESH = 0U;
+}
+static inline uint32_t plic_claim(void) {
+    return *(const volatile uint32_t *)PLIC_SCLAIM;
+}
+static inline void plic_complete(uint32_t irq) {
+    *(volatile uint32_t *)PLIC_SCLAIM = irq;
+}
 
 /* ===== Trap handler (S-mode) ===== */
 uintptr_t s_trap_handler(uint32_t scause, uintptr_t sepc, uint32_t stval, uint32_t sys_num) {
+    if (scause == 0x80000009U) { /* S-mode external interrupt (PLIC) */
+        uint32_t irq = plic_claim();
+        if (irq != 0U) {
+            if (irq == g_net_irq && g_net_base_irq != 0U) {
+                virtio_net_irq_service();
+            }
+            plic_complete(irq);
+        }
+        return sepc;
+    }
     if (scause == 8U) { /* Environment call from U-mode */
         g_syscalls++;
         int32_t ok = sk_syscall_validate(sys_num, 1U);
@@ -115,6 +154,7 @@ static void setup_sv32_paging(void) {
 
     /* Superpage 4 MiB mappings for MMIO regions (R|W|G). */
     g_root_pt[sk_sv32_vpn1(0x02000000U)] = sk_sv32_pte_make(0x02000000U, PTE_R | PTE_W | PTE_G | PTE_A | PTE_D);
+    g_root_pt[sk_sv32_vpn1(0x0C000000U)] = sk_sv32_pte_make(0x0C000000U, PTE_R | PTE_W | PTE_G | PTE_A | PTE_D);
     g_root_pt[sk_sv32_vpn1(0x10000000U)] = sk_sv32_pte_make(0x10000000U, PTE_R | PTE_W | PTE_G | PTE_A | PTE_D);
 
     /* Fine-grained 4 KiB leaf mappings for kernel (W^X enforced!). */
@@ -348,6 +388,20 @@ static uint32_t g_net_base = 0, g_rx_used = 0, g_tx_used = 0;
 static uint8_t g_mac[6];
 static const uint8_t g_ip[4] = {10, 0, 2, 15};
 
+static void virtio_net_irq_service(void) {
+    uint32_t base = g_net_base_irq;
+    uint32_t istat = mmio_r32(base + VIO_INT_STATUS);
+    if (istat != 0U) {
+        mmio_w32(base + VIO_INT_ACK, istat);
+    }
+    fence_rw();
+    if (g_net_tx_q.used_idx != g_tx_used) {
+        g_tx_used = g_net_tx_q.used_idx;
+    }
+    g_net_irq_pending = 1U;
+    g_net_irqs_handled++;
+}
+
 static uint16_t rd_be16(const uint8_t *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
 static uint32_t rd_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
@@ -389,6 +443,7 @@ static void net_send_frame(const uint8_t *frame, uint32_t len) {
     g_net_tx_q.desc[0].len = 12U + len;
     g_net_tx_q.desc[0].flags = 0U;
     g_net_tx_q.desc[0].next = 0U;
+    uint16_t prev_tx_used = g_net_tx_q.used_idx;
     g_net_tx_q.avail_ring[g_net_tx_q.avail_idx % QSZ] = 0U;
     fence_rw();
     g_net_tx_q.avail_idx++;
@@ -396,9 +451,10 @@ static void net_send_frame(const uint8_t *frame, uint32_t len) {
     mmio_w32(g_net_base + VIO_Q_NOTIFY, 1U);
     for (uint32_t spin = 0; spin < 2000000U; ++spin) {
         fence_rw();
-        if (g_net_tx_q.used_idx != g_tx_used) {
+        if (g_net_tx_q.used_idx != prev_tx_used || g_net_tx_q.used_idx != g_tx_used) {
             g_tx_used = g_net_tx_q.used_idx;
-            mmio_w32(g_net_base + VIO_INT_ACK, mmio_r32(g_net_base + VIO_INT_STATUS));
+            uint32_t istat = mmio_r32(g_net_base + VIO_INT_STATUS);
+            if (istat != 0U) mmio_w32(g_net_base + VIO_INT_ACK, istat);
             break;
         }
     }
@@ -576,6 +632,8 @@ static void handle_frame(const uint8_t *f, uint32_t len) {
             bl = append_u32(body, bl, g_net_rx);
             bl = append_str(body, bl, " tx=");
             bl = append_u32(body, bl, g_net_tx);
+            bl = append_str(body, bl, " irqs=");
+            bl = append_u32(body, bl, g_net_irqs_handled);
             bl = append_str(body, bl, " http_served=");
             bl = append_u32(body, bl, g_http_served);
             bl = append_str(body, bl, "</p></body></html>\n");
@@ -639,6 +697,7 @@ void kmain(void) {
     puts(" syscalls="); put_u32(g_syscalls);
     puts(" priv_denied="); put_u32(g_priv_denied);
     puts(" page_faults_recovered="); put_u32(g_page_faults); puts("\n");
+    __asm__ volatile("csrw sscratch, zero" ::: "memory");
 
     run_virtio_blk_test();
 
@@ -651,7 +710,11 @@ void kmain(void) {
     virtio_setup_queue(g_net_base, 1U, &g_net_tx_q);
     mmio_w32(g_net_base + VIO_STATUS, 3U | 8U | 4U); /* DRIVER_OK */
     for (uint16_t i = 0; i < 4U; ++i) net_post_rx(i);
-    puts("[OK] virtio-net READY ip=10.0.2.15:80\n");
+    g_net_base_irq = g_net_base;
+    g_net_irq = ((g_net_base - 0x10001000U) / 0x1000U) + 1U;
+    plic_init_irq(g_net_irq);
+    __asm__ volatile("csrs sie, %0\ncsrs sstatus, %1" :: "r"(1U << 9), "r"(1U << 1) : "memory");
+    puts("[OK] virtio-net READY ip=10.0.2.15:80 plic_irq="); put_u32(g_net_irq); puts("\n");
 
     for (;;) {
         fence_rw();
@@ -660,13 +723,76 @@ void kmain(void) {
             uint32_t id = g_net_rx_q.used_ring[slot].id;
             uint32_t len = g_net_rx_q.used_ring[slot].len;
             g_rx_used++;
-            mmio_w32(g_net_base + VIO_INT_ACK, mmio_r32(g_net_base + VIO_INT_STATUS));
+            uint32_t istat = mmio_r32(g_net_base + VIO_INT_STATUS);
+            if (istat != 0U) mmio_w32(g_net_base + VIO_INT_ACK, istat);
             if (id < QSZ) {
                 if (len > 12U && len <= 2048U) {
                     handle_frame(g_net_rx_bufs[id] + 12U, len - 12U);
                 }
                 net_post_rx((uint16_t)id);
             }
+            continue;
         }
+        /* Race-free sleep waiting for PLIC external interrupt (`wfi` wakes on pending SEIP). */
+        __asm__ volatile("csrc sstatus, %0" :: "r"(1U << 1) : "memory");
+        fence_rw();
+        if (g_net_rx_q.used_idx == g_rx_used && !g_net_irq_pending) {
+            __asm__ volatile("wfi" ::: "memory");
+        }
+        g_net_irq_pending = 0U;
+        __asm__ volatile("csrs sstatus, %0" :: "r"(1U << 1) : "memory");
     }
 }
+
+#elif defined(__aarch64__)
+
+/* QEMU `virt` PL011 UART0 @ 0x09000000 */
+#define PL011_BASE 0x09000000UL
+static inline void pl011_putc(char c) {
+    volatile uint32_t *fr = (volatile uint32_t *)(PL011_BASE + 0x18UL);
+    volatile uint32_t *dr = (volatile uint32_t *)(PL011_BASE + 0x00UL);
+    while ((*fr & (1U << 5)) != 0U) {}
+    *dr = (uint32_t)(uint8_t)c;
+}
+static void pl011_puts(const char *s) {
+    while (*s) pl011_putc(*s++);
+}
+void kmain_aarch64(void) {
+    pl011_puts("\n[BOOT] Slime K03 aarch64 virt kernel ready\n");
+    for (;;) __asm__ volatile("wfe");
+}
+
+#elif defined(__x86_64__)
+
+#define COM1_PORT 0x3F8U
+static inline void outb(uint16_t port, uint8_t val) {
+    __asm__ volatile("outb %0, %1" :: "a"(val), "Nd"(port));
+}
+static inline uint8_t inb(uint16_t port) {
+    uint8_t val;
+    __asm__ volatile("inb %1, %0" : "=a"(val) : "Nd"(port));
+    return val;
+}
+static void com1_init(void) {
+    outb(COM1_PORT + 1U, 0x00U);
+    outb(COM1_PORT + 3U, 0x80U);
+    outb(COM1_PORT + 0U, 0x03U);
+    outb(COM1_PORT + 1U, 0x00U);
+    outb(COM1_PORT + 3U, 0x03U);
+    outb(COM1_PORT + 2U, 0xC7U);
+}
+static void com1_puts(const char *s) {
+    while (*s) {
+        while ((inb(COM1_PORT + 5U) & 0x20U) == 0U) {}
+        outb(COM1_PORT, (uint8_t)*s++);
+    }
+}
+void kmain_x86_64(void) {
+    com1_init();
+    com1_puts("\n[BOOT] Slime K03 x86_64 Multiboot1 kernel ready\n");
+    for (;;) __asm__ volatile("hlt");
+}
+
+#else
+#error "Unsupported K03 bare-metal architecture"
+#endif

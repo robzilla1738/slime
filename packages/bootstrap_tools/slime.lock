@@ -8,7 +8,9 @@ type_projection_version = 1
 [[package]]
 name = "bootstrap"
 version = "0.1.0"
-source = "sha256:49f829dffc831bea7bd8ec1bda5b37c6f3bb8548ff0486e5ffe0661e85aa1cac"
-sha256 = "49f829dffc831bea7bd8ec1bda5b37c6f3bb8548ff0486e5ffe0661e85aa1cac"
+source = "sha256:2d3582169c644d7e904ad1921f08a7409c7e818f679fd4b9b8ba1667d855ab4a"
+sha256 = "2d3582169c644d7e904ad1921f08a7409c7e818f679fd4b9b8ba1667d855ab4a"
 dependencies = []
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"

@@ -7,7 +7,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     name: r##"check"##,
     about: r##"Parse, resolve, and type-check source or package"##,
     help: &[
-        HelpBlock { order: 21, text: r##"  check <file|pkg> [--locked] [--offline] [--watch [--stdin]] [--json]
+        HelpBlock { order: 21, text: r##"  check <file|pkg> [--locked] [--offline] [--watch [--stdin]] [--verify-contracts] [--gpu-target PROFILE] [--json]
       --watch --json --stdin emits startup, then one report per check line. EOF exits.
                                                  Parse, resolve, and type-check source or package"## },
     ],
@@ -20,6 +20,8 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--grouped"##], value: None, help: r##"Group JSON diagnostics by shared cause"## },
         OptionSpec { flags: &[r##"--target"##], value: Some(r##"native|web|vm|jit"##), help: r##"Check target backend operation support"## },
         OptionSpec { flags: &[r##"--target-triple"##], value: Some(r##"TRIPLE"##), help: r##"Check target conditions against a P08 target id, triple, or alias"## },
+        OptionSpec { flags: &[r##"--gpu-target"##], value: Some(r##"PROFILE"##), help: r##"Check @gpu/@cpu_gpu functions against legacy|portable|metal profile"## },
+        OptionSpec { flags: &[r##"--verify-contracts"##], value: None, help: r##"Run C05 contract proof ladder on functions after type-checking"## },
         OptionSpec { flags: &[r##"--features"##], value: Some(r##"LIST"##), help: r##"Comma-separated additive package features to enable"## },
         OptionSpec { flags: &[r##"--release"##], value: None, help: r##"Enforce release-profile restrictions"## },
     ],
@@ -163,6 +165,29 @@ fn mir_diags_to_diagnostics(diags: Vec<slime_mir::MirDiagnostic>) -> Vec<Diagnos
         .collect()
 }
 
+fn verify_file_contracts(path: &str, source: &str) -> Result<Vec<Diagnostic>, String> {
+    let fns = slime_verify::list_functions(source)?;
+    let cfg = slime_verify::LadderConfig::default();
+    let mut diags = Vec::new();
+    for name in fns {
+        let report = slime_verify::verify_function_source(source, &name, Some(path), None, &cfg)?;
+        match report.verdict {
+            slime_verify::Verdict::Proved { .. } => {}
+            slime_verify::Verdict::Counterexample { ref detail, .. } => {
+                diags.push(Diagnostic::error(format!(
+                    "contract refuted for `{name}`: {detail}"
+                )));
+            }
+            other => {
+                diags.push(Diagnostic::error(format!(
+                    "contract verification incomplete for `{name}`: {other:?}"
+                )));
+            }
+        }
+    }
+    Ok(diags)
+}
+
 fn check_single_file_backend(
     file: &str,
     source: &str,
@@ -170,6 +195,7 @@ fn check_single_file_backend(
     backend: slime_mir::BackendKind,
     profile: BuildProfile,
     target_ctx: Option<slime_syntax::targets::TargetContext>,
+    gpu_target: Option<slime_mir::GpuTargetProfile>,
 ) -> Vec<Diagnostic> {
     let mut sources = SourceMap::new();
     sources.add_file(file, source.to_owned());
@@ -188,10 +214,15 @@ fn check_single_file_backend(
         Err(diags) => return diags,
     };
     let stem = module_stem(file);
-    let mir = match slime_lower::lower_to_mir_with_profile(&stem, &hir, &check, profile) {
+    let mut mir = match slime_lower::lower_to_mir_with_profile(&stem, &hir, &check, profile) {
         Ok(m) => m,
         Err(diags) => return diags,
     };
+    if let Some(gpu_profile) = gpu_target {
+        if let Err(diags) = slime_lower::verify_mir_for_gpu_target(&mut mir, gpu_profile) {
+            return diags;
+        }
+    }
     let mir_profile = match profile {
         BuildProfile::Dev => slime_mir::BuildProfile::Dev,
         BuildProfile::Release => slime_mir::BuildProfile::Release,
@@ -218,14 +249,21 @@ fn cmd_check_with_mode(args: &CheckArgs) -> Result<i32, String> {
         grouped,
         target,
         target_triple,
+        gpu_target,
+        verify_contracts,
         features,
         release,
         ..
     } = args;
     let file = file.as_str();
-    let (locked, offline, json, grouped, release) = (*locked, *offline, *json, *grouped, *release);
+    let (locked, offline, json, grouped, release, verify_contracts) =
+        (*locked, *offline, *json, *grouped, *release, *verify_contracts);
     let target = target.as_deref();
     let target_triple = target_triple.as_deref();
+    let gpu_profile = gpu_target
+        .as_deref()
+        .map(resolve_gpu_target_profile)
+        .transpose()?;
     let features = features.as_slice();
     let (mut target_kind, mut backend_kind) = resolve_check_backend(target)?;
     let mut condition_target_id = target_triple;
@@ -261,8 +299,46 @@ fn cmd_check_with_mode(args: &CheckArgs) -> Result<i32, String> {
             features,
             &mut sources,
         ) {
-            Ok(pkg) => {
+            Ok(mut pkg) => {
                 let mut check = PackageCheck::new(&pkg);
+                if let Some(gp) = gpu_profile {
+                    if let Err(diags) = slime_lower::verify_mir_for_gpu_target(&mut pkg.mir, gp) {
+                        if json && grouped {
+                            let digest = pkg_snapshot_digest(&pkg_dir);
+                            let next = format!("slime fix {file} --plan --json");
+                            println!("{}", slime_diagnostics::render_diagnostics_grouped_json(&diags, &sources, digest.as_deref(), Some(&next)));
+                        } else if json {
+                            println!("{}", render_mapped_diags(&sources, &diags, true));
+                        } else {
+                            eprint!("{}", render_mapped_diags(&sources, &diags, false));
+                        }
+                        return Ok(1);
+                    }
+                }
+                if verify_contracts {
+                    if let Some(entry_path) = pkg
+                        .graph
+                        .packages
+                        .get(&pkg.graph.root_name)
+                        .map(|p| &p.entry_file)
+                    {
+                        let entry_src = std::fs::read_to_string(entry_path)
+                            .map_err(|e| format!("failed to read `{}`: {e}", entry_path.display()))?;
+                        let vdiags = verify_file_contracts(&entry_path.display().to_string(), &entry_src)?;
+                        if !vdiags.is_empty() {
+                            if json && grouped {
+                                let digest = pkg_snapshot_digest(&pkg_dir);
+                                let next = format!("slime verify-contracts check {}", entry_path.display());
+                                println!("{}", slime_diagnostics::render_diagnostics_grouped_json(&vdiags, &sources, digest.as_deref(), Some(&next)));
+                            } else if json {
+                                println!("{}", render_mapped_diags(&sources, &vdiags, true));
+                            } else {
+                                eprint!("{}", render_mapped_diags(&sources, &vdiags, false));
+                            }
+                            return Ok(1);
+                        }
+                    }
+                }
                 if check_backend {
                     let mir_profile = match profile {
                         BuildProfile::Dev => slime_mir::BuildProfile::Dev,
@@ -345,7 +421,7 @@ fn cmd_check_with_mode(args: &CheckArgs) -> Result<i32, String> {
         let mut db = SlimeDb::new();
         let rep = db.set_file_with_edition(file, &source, target_kind, edition);
         let mut diags = db.diagnostics(rep.file);
-        if check_backend && (target_ctx.is_some() || !diags.iter().any(Diagnostic::is_error)) {
+        if (check_backend || gpu_profile.is_some()) && (target_ctx.is_some() || !diags.iter().any(Diagnostic::is_error)) {
             diags = check_single_file_backend(
                 file,
                 &source,
@@ -353,7 +429,11 @@ fn cmd_check_with_mode(args: &CheckArgs) -> Result<i32, String> {
                 backend_kind,
                 profile,
                 target_ctx.clone(),
+                gpu_profile,
             );
+        }
+        if verify_contracts && !diags.iter().any(Diagnostic::is_error) {
+            diags.extend(verify_file_contracts(file, &source)?);
         }
         let has_errors = diags
             .iter()
@@ -378,15 +458,18 @@ fn cmd_check_with_mode(args: &CheckArgs) -> Result<i32, String> {
         );
         return Ok(if has_errors { 1 } else { 0 });
     }
-    let diags = if target_ctx.is_some() {
-        check_single_file_backend(file, &source, edition, backend_kind, profile, target_ctx)
+    let mut diags = if target_ctx.is_some() || gpu_profile.is_some() {
+        check_single_file_backend(file, &source, edition, backend_kind, profile, target_ctx, gpu_profile)
     } else {
         let mut diags = SlimeDb::check_once(file, &source, target_kind, edition);
         if check_backend && !diags.iter().any(Diagnostic::is_error) {
-            diags.extend(check_single_file_backend(file, &source, edition, backend_kind, profile, None));
+            diags.extend(check_single_file_backend(file, &source, edition, backend_kind, profile, None, None));
         }
         diags
     };
+    if verify_contracts && !diags.iter().any(Diagnostic::is_error) {
+        diags.extend(verify_file_contracts(file, &source)?);
+    }
     let has_errors = diags
         .iter()
         .any(|d| d.severity == slime_diagnostics::Severity::Error);
@@ -423,6 +506,8 @@ struct CheckArgs {
     grouped: bool,
     target: Option<String>,
     target_triple: Option<String>,
+    gpu_target: Option<String>,
+    verify_contracts: bool,
     features: Vec<String>,
     release: bool,
 }
@@ -437,6 +522,8 @@ fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
     let mut grouped = false;
     let mut target = None;
     let mut target_triple = None;
+    let mut gpu_target = None;
+    let mut verify_contracts = false;
     let mut features = Vec::new();
     let mut release = false;
     let mut i = 0;
@@ -449,6 +536,13 @@ fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
             "--json" => json = true,
             "--grouped" => grouped = true,
             "--release" => release = true,
+            "--verify-contracts" => verify_contracts = true,
+            "--gpu-target" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| "missing value after `--gpu-target`".to_owned())?;
+                let _ = resolve_gpu_target_profile(val)?;
+                gpu_target = Some(val.clone());
+            }
             "--target" => {
                 i += 1;
                 let val = args.get(i).ok_or_else(|| "missing value after `--target`".to_owned())?;
@@ -483,7 +577,7 @@ fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
     }
     Ok(CheckArgs {
         file: file.ok_or_else(|| "missing <file|pkg> for `slime check`".to_owned())?,
-        watch, stdin, locked, offline, json, grouped, target, target_triple, features, release,
+        watch, stdin, locked, offline, json, grouped, target, target_triple, gpu_target, verify_contracts, features, release,
     })
 }
 

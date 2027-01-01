@@ -52,6 +52,27 @@ fn bits(bytes: u32) -> u64 {
     u64::from(bytes) * 8
 }
 
+/// Extracts `(ty, val, local_id)` from `store <ty> <val>, ptr %l<id>[, align N]`
+/// so `-O2`/`-O3` builds anchor `@llvm.dbg.value` before `mem2reg` eliminates allocas.
+fn parse_local_store(line: &str) -> Option<(&str, &str, u32)> {
+    let rest = line.strip_prefix("store ")?;
+    let (lhs, rhs) = rest.split_once(", ptr %l")?;
+    let id_str: String = rhs.chars().take_while(char::is_ascii_digit).collect();
+    if id_str.is_empty() {
+        return None;
+    }
+    let after = &rhs[id_str.len()..];
+    if !(after.is_empty() || after.starts_with(',')) {
+        return None;
+    }
+    let (ty, val) = lhs.rsplit_once(' ')?;
+    if matches!(ty, "i1" | "i8" | "i16" | "i32" | "i64" | "float" | "double" | "ptr") {
+        Some((ty, val, id_str.parse().ok()?))
+    } else {
+        None
+    }
+}
+
 pub(crate) struct DebugInfo<'a> {
     sources: &'a SourceMap,
     files: HashMap<FileId, usize>,
@@ -66,6 +87,7 @@ pub(crate) struct DebugInfo<'a> {
     function: Span,
     scopes: Vec<(Span, usize)>,
     locations: HashMap<(u32, u32), usize>,
+    local_vars: HashMap<u32, usize>,
 }
 
 impl<'a> DebugInfo<'a> {
@@ -84,6 +106,7 @@ impl<'a> DebugInfo<'a> {
             function: Span::synthetic(),
             scopes: Vec::new(),
             locations: HashMap::new(),
+            local_vars: HashMap::new(),
         };
         let mut first = None;
         for file in sources.files() {
@@ -657,6 +680,7 @@ impl<'a> DebugInfo<'a> {
     pub fn begin_function(&mut self, m: &Module, f: &Function) -> Result<String, CodegenError> {
         self.scopes.clear();
         self.locations.clear();
+        self.local_vars.clear();
         self.function = f.span;
         let source = self
             .sources
@@ -791,6 +815,7 @@ impl<'a> DebugInfo<'a> {
             let scope = self.scope(vspan);
             let line = vsource.line_col(vspan.start).line;
             let var = self.node(format!("!DILocalVariable(name: \"{name}\"{arg}, scope: !{scope}, file: !{vfile}, line: {line}, type: !{ty})"));
+            self.local_vars.insert(local.id.0, var);
             let loc = self.location(vspan);
             let _ = writeln!(
                 out,
@@ -820,12 +845,25 @@ impl<'a> DebugInfo<'a> {
                 let _ = write!(out, ", !dbg !{loc}");
             }
             out.push('\n');
+            if self.native && self.optimized && text.starts_with("store ") {
+                if let Some((ty, val, lid)) = parse_local_store(text) {
+                    if let Some(&var) = self.local_vars.get(&lid) {
+                        let _ = writeln!(
+                            out,
+                            "  call void @llvm.dbg.value(metadata {ty} {val}, metadata !{var}, metadata !DIExpression()), !dbg !{loc}"
+                        );
+                    }
+                }
+            }
         }
     }
 
     pub fn finish(mut self, out: &mut String) {
         if self.native {
             out.push_str("declare void @llvm.dbg.declare(metadata, metadata, metadata)\n");
+            if self.optimized {
+                out.push_str("declare void @llvm.dbg.value(metadata, metadata, metadata)\n");
+            }
         }
         let debug = self.node("!{i32 2, !\"Debug Info Version\", i32 3}".into());
         let format_flag = if self.windows_msvc {

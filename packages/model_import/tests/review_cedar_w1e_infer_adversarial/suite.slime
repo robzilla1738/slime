@@ -1,0 +1,255 @@
+//! Blind adversarial review tests for Wave 1E M03 (`Conv2d.backward`,
+//! `decode_f16_le`, SafeTensors/GGUF/ONNX imported weight extraction, and
+//! `imported_linear_relu_forward`).
+
+use ml.layers.Conv2d
+use ml.rng.MlRng
+use model_import.safetensors.parse_safetensors
+use model_import.gguf.parse_gguf
+use model_import.infer.{
+    decode_f16_le, safetensors_load_f32, gguf_load_tensor_f32,
+    onnx_load_initializer_f32, imported_linear_relu_forward,
+}
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, (v & 0xffffffffu64).to_u32())
+    push_u32_le(mut out, ((v >> 32u32) & 0xffffffffu64).to_u32())
+}
+
+fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    let x = v.to_u32()
+    out.push((x & 0xffu32).to_u8())
+    out.push(((x >> 8u32) & 0xffu32).to_u8())
+}
+
+fn push_bytes(mut out: Vec<u8>, s: [u8]) {
+    let mut i = 0usize
+    while i < s.len() { out.push(s[i]); i += 1usize }
+}
+
+fn push_varint(mut out: Vec<u8>, v_in: u64) {
+    let mut v = v_in
+    while v >= 0x80u64 {
+        out.push(((v & 0x7fu64) | 0x80u64).to_u8())
+        v = v >> 7u32
+    }
+    out.push(v.to_u8())
+}
+
+fn zeros_f64(n: usize) -> Vec<f64> {
+    let mut v = Vec.with_capacity(n)
+    let mut i = 0usize
+    while i < n { v.push(0.0f64); i += 1usize }
+    v
+}
+
+fn build_safetensors(json: [u8], payload: [u8]) -> Vec<u8> {
+    let mut out = Vec.new()
+    push_u64_le(mut out, json.len().to_u64())
+    push_bytes(mut out, json)
+    push_bytes(mut out, payload)
+    out
+}
+
+fn build_gguf_one_tensor(name: [u8], dims: [u64], ggml_type: u32, payload: [u8]) -> Vec<u8> {
+    let mut out = Vec.new()
+    push_bytes(mut out, "GGUF".as_bytes())
+    push_u32_le(mut out, 3u32)
+    push_u64_le(mut out, 1u64)
+    push_u64_le(mut out, 0u64)
+    push_u64_le(mut out, name.len().to_u64())
+    push_bytes(mut out, name)
+    push_u32_le(mut out, dims.len().to_u32())
+    let mut i = 0usize
+    while i < dims.len() { push_u64_le(mut out, dims[i]); i += 1usize }
+    push_u32_le(mut out, ggml_type)
+    push_u64_le(mut out, 0u64)
+    while (out.len() % 32usize) != 0usize { out.push(0u8) }
+    push_bytes(mut out, payload)
+    out
+}
+
+fn wrap_onnx_tensor_in_graph(tensor_body: [u8]) -> Vec<u8> {
+    let mut graph = Vec.new()
+    push_varint(mut graph, (5u64 << 3u32) | 2u64)
+    push_varint(mut graph, tensor_body.len().to_u64())
+    push_bytes(mut graph, tensor_body)
+    let mut model = Vec.new()
+    push_varint(mut model, (7u64 << 3u32) | 2u64)
+    push_varint(mut model, graph.len().to_u64())
+    push_bytes(mut model, graph)
+    model
+}
+
+fn is_err<T, E>(r: Result<T, E>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn is_ok<T, E>(r: Result<T, E>) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+test "cedar: Conv2d backward guards underflow and dw/db lens" {
+    let mut rng = MlRng.seed(7u64)
+    let conv = Conv2d.init(1usize, 1usize, 3usize, 3usize, mut rng).unwrap()
+    let x_small = [1.0f64, 2.0f64, 3.0f64, 4.0f64]
+    let dy_empty: [f64] = []
+    let mut dw1 = zeros_f64(9usize); let mut db1 = zeros_f64(1usize)
+    assert(is_err(conv.backward(x_small, dy_empty, 1usize, 2usize, 3usize, mut dw1, mut db1)))
+    let mut dw2 = zeros_f64(9usize); let mut db2 = zeros_f64(1usize)
+    assert(is_err(conv.backward(x_small, dy_empty, 1usize, 3usize, 2usize, mut dw2, mut db2)))
+    let mut dw3 = zeros_f64(9usize); let mut db3 = zeros_f64(1usize)
+    assert(is_err(conv.backward(x_small, dy_empty, 0usize, 3usize, 3usize, mut dw3, mut db3)))
+    let x_ok = [1.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64]
+    let dy_ok = [2.0f64]
+    let mut dw4 = zeros_f64(9usize); let mut db4 = zeros_f64(1usize)
+    assert(is_ok(conv.backward(x_ok, dy_ok, 1usize, 3usize, 3usize, mut dw4, mut db4)))
+    let mut dw5 = zeros_f64(8usize); let mut db5 = zeros_f64(1usize)
+    assert(is_err(conv.backward(x_ok, dy_ok, 1usize, 3usize, 3usize, mut dw5, mut db5)))
+    let mut dw6 = zeros_f64(10usize); let mut db6 = zeros_f64(1usize)
+    assert(is_err(conv.backward(x_ok, dy_ok, 1usize, 3usize, 3usize, mut dw6, mut db6)))
+    let mut dw7 = zeros_f64(9usize); let mut db7 = zeros_f64(0usize)
+    assert(is_err(conv.backward(x_ok, dy_ok, 1usize, 3usize, 3usize, mut dw7, mut db7)))
+    let mut dw8 = zeros_f64(9usize); let mut db8 = zeros_f64(2usize)
+    assert(is_err(conv.backward(x_ok, dy_ok, 1usize, 3usize, 3usize, mut dw8, mut db8)))
+}
+
+test "cedar: f16 decode, SafeTensors, and GGUF negative controls" {
+    assert(decode_f16_le(0x0000u16).unwrap() == 0.0f32)
+    assert(decode_f16_le(0x8000u16).unwrap().to_bits() == 0x80000000u32)
+    assert(decode_f16_le(0x3c00u16).unwrap() == 1.0f32)
+    assert(decode_f16_le(0x0001u16).unwrap().to_bits() == 0x33800000u32)
+    assert(is_err(decode_f16_le(0x7c00u16)))
+    assert(is_err(decode_f16_le(0xfc00u16)))
+    assert(is_err(decode_f16_le(0x7e00u16)))
+    assert(is_err(decode_f16_le(0x7c01u16)))
+
+    let mut p_ok = Vec.new()
+    push_u32_le(mut p_ok, (1.5f32).to_bits())
+    push_u32_le(mut p_ok, (-2.0f32).to_bits())
+    let st_json = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}".as_bytes()
+    let st_ok = build_safetensors(st_json, p_ok.as_slice())
+    let hdr = parse_safetensors(st_ok.as_slice()).unwrap()
+    let vals = safetensors_load_f32(st_ok.as_slice(), hdr, "w".as_bytes()).unwrap()
+    assert(vals.len() == 2usize && vals[0] == 1.5f32 && vals[1] == -2.0f32)
+    assert(is_err(safetensors_load_f32(st_ok.as_slice(), parse_safetensors(st_ok.as_slice()).unwrap(), "missing".as_bytes())))
+
+    let mut p_nan = Vec.new()
+    push_u32_le(mut p_nan, 0x7fc00000u32)
+    push_u32_le(mut p_nan, 0x3f800000u32)
+    let st_nan = build_safetensors(st_json, p_nan.as_slice())
+    assert(is_err(safetensors_load_f32(st_nan.as_slice(), parse_safetensors(st_nan.as_slice()).unwrap(), "w".as_bytes())))
+
+    let mut p_inf = Vec.new()
+    push_u32_le(mut p_inf, 0x7f800000u32)
+    push_u32_le(mut p_inf, 0x3f800000u32)
+    let st_inf = build_safetensors(st_json, p_inf.as_slice())
+    assert(is_err(safetensors_load_f32(st_inf.as_slice(), parse_safetensors(st_inf.as_slice()).unwrap(), "w".as_bytes())))
+
+    let f16_json = "{\"w\":{\"dtype\":\"F16\",\"shape\":[2],\"data_offsets\":[0,4]}}".as_bytes()
+    let f16_st = build_safetensors(f16_json, [0u8, 0x3cu8, 0u8, 0x40u8])
+    assert(is_err(safetensors_load_f32(f16_st.as_slice(), parse_safetensors(f16_st.as_slice()).unwrap(), "w".as_bytes())))
+
+    let mut st_short = Vec.new()
+    let mut si = 0usize
+    while si + 1usize < st_ok.len() { st_short.push(st_ok[si]); si += 1usize }
+    assert(is_err(safetensors_load_f32(st_short.as_slice(), parse_safetensors(st_ok.as_slice()).unwrap(), "w".as_bytes())))
+
+    let g_f16 = build_gguf_one_tensor("w".as_bytes(), [2u64], 1u32, [0u8, 0x3cu8, 0u8, 0x3cu8])
+    assert(is_err(gguf_load_tensor_f32(g_f16.as_slice(), parse_gguf(g_f16.as_slice()).unwrap(), "w".as_bytes())))
+
+    let mut q4_inf = Vec.new()
+    push_u16_le(mut q4_inf, 0x7c00u16)
+    let mut qi = 0usize
+    while qi < 16usize { q4_inf.push(0x88u8); qi += 1usize }
+    let g_q4 = build_gguf_one_tensor("q".as_bytes(), [32u64], 2u32, q4_inf.as_slice())
+    assert(is_err(gguf_load_tensor_f32(g_q4.as_slice(), parse_gguf(g_q4.as_slice()).unwrap(), "q".as_bytes())))
+
+    let mut q8_nan = Vec.new()
+    push_u16_le(mut q8_nan, 0x7e00u16)
+    let mut qj = 0usize
+    while qj < 32usize { q8_nan.push(1u8); qj += 1usize }
+    let g_q8 = build_gguf_one_tensor("q8".as_bytes(), [32u64], 8u32, q8_nan.as_slice())
+    assert(is_err(gguf_load_tensor_f32(g_q8.as_slice(), parse_gguf(g_q8.as_slice()).unwrap(), "q8".as_bytes())))
+
+    let mut gf_inf = Vec.new()
+    push_u32_le(mut gf_inf, 0xff800000u32)
+    let g_f32 = build_gguf_one_tensor("f".as_bytes(), [1u64], 0u32, gf_inf.as_slice())
+    assert(is_err(gguf_load_tensor_f32(g_f32.as_slice(), parse_gguf(g_f32.as_slice()).unwrap(), "f".as_bytes())))
+    assert(is_err(gguf_load_tensor_f32(g_f32.as_slice(), parse_gguf(g_f32.as_slice()).unwrap(), "nope".as_bytes())))
+    let mut g_short = Vec.new()
+    let mut gi = 0usize
+    while gi + 1usize < g_f32.len() { g_short.push(g_f32[gi]); gi += 1usize }
+    assert(is_err(gguf_load_tensor_f32(g_short.as_slice(), parse_gguf(g_f32.as_slice()).unwrap(), "f".as_bytes())))
+}
+
+test "cedar: ONNX TensorProto submessage overrun fails closed" {
+    let mut t_trunc = Vec.new()
+    push_varint(mut t_trunc, (1u64 << 3u32) | 0u64)
+    push_varint(mut t_trunc, 1u64)
+    push_varint(mut t_trunc, (2u64 << 3u32) | 0u64)
+    push_varint(mut t_trunc, 1u64)
+    push_varint(mut t_trunc, (8u64 << 3u32) | 2u64)
+    push_varint(mut t_trunc, 1u64)
+    t_trunc.push(119u8)
+    // field 4 wire 5 (float_data fixed32), ONLY 2 bytes inside TensorProto!
+    push_varint(mut t_trunc, (4u64 << 3u32) | 5u64)
+    t_trunc.push(0x00u8)
+    t_trunc.push(0x00u8)
+    let mut onnx_oob = wrap_onnx_tensor_in_graph(t_trunc.as_slice())
+    // Outer bytes complete 0x3f000000 = 0.5f32 (finite!) if submessage bound `te` is ignored.
+    push_bytes(mut onnx_oob, [0x00u8, 0x3fu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])
+    assert(is_err(onnx_load_initializer_f32(onnx_oob.as_slice(), "w".as_bytes())))
+}
+
+test "cedar: ONNX bad dtype/NaN and linear_relu f32 overflow fail closed" {
+    let mut t_bad_dt = Vec.new()
+    push_varint(mut t_bad_dt, (1u64 << 3u32) | 0u64)
+    push_varint(mut t_bad_dt, 1u64)
+    push_varint(mut t_bad_dt, (2u64 << 3u32) | 0u64)
+    push_varint(mut t_bad_dt, 6u64)
+    push_varint(mut t_bad_dt, (8u64 << 3u32) | 2u64)
+    push_varint(mut t_bad_dt, 1u64)
+    t_bad_dt.push(119u8)
+    push_varint(mut t_bad_dt, (9u64 << 3u32) | 2u64)
+    push_varint(mut t_bad_dt, 4u64)
+    push_u32_le(mut t_bad_dt, 1u32)
+    assert(is_err(onnx_load_initializer_f32(wrap_onnx_tensor_in_graph(t_bad_dt.as_slice()).as_slice(), "w".as_bytes())))
+
+    let mut t_nan = Vec.new()
+    push_varint(mut t_nan, (1u64 << 3u32) | 0u64)
+    push_varint(mut t_nan, 1u64)
+    push_varint(mut t_nan, (2u64 << 3u32) | 0u64)
+    push_varint(mut t_nan, 1u64)
+    push_varint(mut t_nan, (8u64 << 3u32) | 2u64)
+    push_varint(mut t_nan, 1u64)
+    t_nan.push(119u8)
+    push_varint(mut t_nan, (9u64 << 3u32) | 2u64)
+    push_varint(mut t_nan, 4u64)
+    push_u32_le(mut t_nan, 0x7fc00000u32)
+    assert(is_err(onnx_load_initializer_f32(wrap_onnx_tensor_in_graph(t_nan.as_slice()).as_slice(), "w".as_bytes())))
+
+    assert(is_err(imported_linear_relu_forward([1.0f32], [0.0f32], [1.0f32], 0usize, 1usize, false)))
+    assert(is_err(imported_linear_relu_forward([1.0f32], [0.0f32], [1.0f32, 2.0f32], 1usize, 1usize, false)))
+    assert(is_err(imported_linear_relu_forward([1.0f32, 2.0f32], [0.0f32], [1.0f32], 1usize, 1usize, false)))
+    assert(is_err(imported_linear_relu_forward([f32.from_bits(0x7fc00000u32)], [0.0f32], [1.0f32], 1usize, 1usize, false)))
+    assert(is_err(imported_linear_relu_forward([1.0f32], [f32.from_bits(0x7f800000u32)], [1.0f32], 1usize, 1usize, false)))
+    assert(is_err(imported_linear_relu_forward([1.0f32], [0.0f32], [f32.from_bits(0xff800000u32)], 1usize, 1usize, false)))
+    let y = imported_linear_relu_forward([2.0f32, -3.0f32], [1.0f32], [3.0f32, 2.0f32], 2usize, 1usize, true).unwrap()
+    assert(y.len() == 1usize && y[0] == 1.0f32)
+    // Finite f32 inputs whose dot product overflows f32 to +Inf MUST fail closed!
+    assert(is_err(imported_linear_relu_forward([3.0e38f32], [0.0f32], [2.0f32], 1usize, 1usize, false)))
+}

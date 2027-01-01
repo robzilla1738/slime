@@ -325,6 +325,28 @@ node bench/v008/semantics/run.mjs target/debug/slime "$scratch/semantics"
 
 ### Remaining S04 work
 
-- Shared heap-frame state-machine lowering in `slime-lower` for native LLVM and Cranelift JIT.
+- Shared heap-frame state-machine lowering in `slime-lower` for native LLVM and Cranelift JIT (Cranelift JIT heap-frame lowering landed in Wave 2A below; native LLVM `native_coro.rs` and Wasm32 `wasm_coro.rs` were already present on `893c32c7`).
 - A 100,000-socket run on multiple hosts. `s04_stream_scaling` covers 4,400 loopback slots past the previous 4,096 cap.
 - Sanitizer evidence at one million tasks. Earlier `s04_concurrency_scorecard` runs used 100,000 tasks and 256 fibers.
+
+## Wave 2A Addendum — Cranelift JIT stackless heap-frame coroutines (`v0.1.0/feat/w2a-s04-s07-v03-w01`)
+
+- **Scope:** zero `runtime/` edits, zero `unsafe` added (new `crates/slime-cranelift/src/conc/coro.rs` compiles under `#![deny(unsafe_code)]`; `trampoline/mod.rs` adds `call_coro_child` / `call_coro_with_child` reusing `invoke_code_addr`).
+- **Root-cause change:**
+  - `crates/slime-cranelift/src/conc/coro.rs`: reverse-BFS `CoroPlan` over eligible `TaskSpawn { discard: None }` roots (`param_count <= 1`, direct arg) and transitive callees reaching `ChanRecvWait` / `ChanSendWait` (falling back cleanly to OS `TaskFiber` for `ChanSelectWait`, `NetWait`, `LockAcquire`/`LockWith`, `TaskScopeJoin`/`TaskScopeRun`, `ParForReduce`, `CapabilityCall`, indirect calls, `extern_c`, `--jit-verify`, and hot-swapped epochs).
+  - Compact aligned `CoroFrame` (`AlignedBuf`) stores params, address-taken locals, and backward-liveness-spilled locals across suspension points; nested calls chain via `Option<Box<CoroFrame>>`; `CoroFrame::drop` cancels pending `Chan` waiters and decrements `coro_live_frame_bytes`.
+  - Recycles clean `JitHostState`s into `JitSyncState::idle_hosts` (capped at `64`) on `CORO_PENDING` so parked tasks retain only compact heap frames.
+  - Minimal hooks in `imports.rs`, `runtime.rs`, `conc.rs`, `conc/channels.rs`, `conc/scope.rs`, `lower.rs`, `patterns/places.rs`, `calls/terminator.rs`, `session/{mod,calls}.rs`, and `trampoline/mod.rs`.
+  - Exposed inspection getters on `LiveSession`: `coro_spawned_count()`, `fiber_spawned_count()`, `coro_live_frame_bytes()`.
+- **Verification (macOS `arm64`, `rustc 1.100.1`, LLVM `23.1.8`):**
+  ```sh
+  cargo clippy --locked --offline --no-deps -p slime-cranelift --lib --tests -- -D warnings
+  cargo test --locked --offline -p slime-cranelift --test s04_jit_heap_frames --test t12b_concurrency_jit --test v03_cranelift_simd
+  cargo test --locked --offline -p slime-cranelift --lib conc::tests
+  cargo test --locked --offline -p slime-llvm --test s04_native_heap_frames
+  ```
+  - `clippy --no-deps -p slime-cranelift --lib --tests -- -D warnings`: **0 warnings, 0 errors**.
+  - `slime-cranelift::s04_jit_heap_frames`: **3/3 PASS** (`0.17s`) — nested `recv_worker -> recv_inner -> chan_recv_wait` + `chan_send_wait` over rendezvous `cap == 0` matches `slime-vm` (`coro=2, fiber=0, live=0`); `10,000` simultaneously parked tasks (`coro=10000, fiber=0, live=0`); `ChanSelectWait` and `--jit-verify` fall back cleanly to OS fibers.
+  - `slime-cranelift::t12b_concurrency_jit`: **3/3 PASS** (`0.17s`); `v03_cranelift_simd`: **3/3 PASS** (`0.02s`); `conc::tests`: **4/4 PASS** (`0.00s`).
+  - `slime-llvm::s04_native_heap_frames`: **4/4 PASS** (`4.81s`).
+- **Still open:** `slime-cranelift` heap-frame lowering does not yet handle `ChanSelectWait`, `LockAcquire`/`LockWith`, `TaskScopeJoin`/`TaskScopeRun`, or `NetWait` (these fall back cleanly to OS fibers); `100,000`-socket multi-host test and `1M`-task sanitizer run remain external.

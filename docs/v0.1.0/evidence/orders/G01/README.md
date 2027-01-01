@@ -192,3 +192,17 @@ Landed in companion PR **#539** (`v0.1.0/fix/g01-gpu-target-check-std`, commit `
   - After (56 files, pre-merge): `total_fns=1067 check_ok=479 build_ok=442 lower_err=0 naga_err=37 frontend_err=8`.
   - After (57 files, merged incl. `std/forks.slime` 4/5 & expanded `std/ui.slime` 39/39): `files=57 frontend_err=8 total_fns=1105 check_ok=500 build_ok=463 lower_err=0 naga_err=37` (0 `lower_err`, 0 WGSL/SPIR-V/MSL/validation errors; all 37 remaining are the single upstream Naga 24.0.0 HLSL writer limit `[BackendEmit] hlsl: write_value_type Struct` on fixed-size arrays of structs).
 - Note: `std/forks.slime` is registered in `slime-stdlib` (`ALL_MODULES` = 57, `clippy --no-deps -p slime-stdlib --all-targets -- -D warnings` = 0 warnings) in this PR.
+
+## Wave 1B Addendum — `slime check --gpu-target` CLI Wiring
+
+- **What changed:** Added `resolve_gpu_target_profile` in `crates/slime-cli/src/commands/shared.rs` and `--gpu-target <legacy|portable|metal>` (aliases: `legacy-v0.1`, `portable-emulated-64`, `webgpu`, `vulkan`, `apple-metal`) in `crates/slime-cli/src/commands/check/mod.rs`, rejecting unknown target strings. Wires `slime_lower::verify_mir_for_gpu_target(&mut mir, gpu_profile)` on both single-file (`if target_ctx.is_some() || gpu_profile.is_some()`, bypassing legacy `SlimeDb::check_once` `E0510` checks) and package checks.
+- **Focused verification:**
+  ```sh
+  cargo test --locked -p slime-cli --test w1b_cli_wiring
+  cargo test --locked -p slime-cli --test cli_command_goldens
+  cargo clippy --locked --no-deps -p slime-cli --bin slime --test w1b_cli_wiring -- -D warnings
+  ```
+  - `w1b_cli_wiring`: **3/3 PASS** (includes `check_gpu_target_and_verify_contracts_wire_properly`).
+  - `cli_command_goldens`: **2/2 PASS** (`26.73s`, run before the final `check/mod.rs:461` branch-condition adjustment; no help/golden text changed after it).
+  - `clippy`: **0 warnings, 0 errors**.
+- **Still open:** Full workspace CI (`tools/ci.sh`) and Linux/Windows reruns were not executed in this focused branch.

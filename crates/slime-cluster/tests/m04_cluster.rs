@@ -408,3 +408,144 @@ fn m04_multi_process_scaling_1_2_4_workers() {
         (sp4 / 4.0) * 100.0
     );
 }
+
+#[test]
+fn slmclst2_auth_encryption_tamper_downgrade_and_live_tcp_training() {
+    use slime_cluster::{
+        auth::{hmac_sha256, open_frame_v2, peer_auth_proof, seal_frame_v2, verify_peer_auth_proof, SessionKey},
+        text_model::run_cluster_training_with_auth,
+    };
+
+    // RFC 4231 test case 2 (HMAC-SHA256).
+    let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+    assert_eq!(
+        sha256_hex(&mac),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+
+    let key_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    let key = SessionKey::from_hex(key_hex).unwrap();
+    let bad_key = SessionKey::from_hex("ff112233445566778899aabbccddeeff00112233445566778899aabbccddeeff").unwrap();
+    let f = Frame {
+        frame_type: FrameType::AssignShard,
+        epoch: 1,
+        rank: 0,
+        seq: 7,
+        payload: b"secret-gradients-payload".to_vec(),
+    };
+    let sealed = seal_frame_v2(&f, &key).unwrap();
+    // Ciphertext must differ from plaintext bytes.
+    assert_ne!(&sealed[36..36 + f.payload.len()], f.payload.as_slice());
+    assert_eq!(open_frame_v2(&sealed, &key).unwrap(), f);
+    // Wrong key rejected.
+    assert_eq!(open_frame_v2(&sealed, &bad_key), Err(WireError::ChecksumMismatch));
+    // Tampered ciphertext rejected.
+    let mut bad_ct = sealed.clone();
+    bad_ct[38] ^= 0x01;
+    assert_eq!(open_frame_v2(&bad_ct, &key), Err(WireError::ChecksumMismatch));
+    // Plaintext SLMCLST1 downgrade rejected.
+    let plain = f.encode().unwrap();
+    assert_eq!(open_frame_v2(&plain, &key), Err(WireError::BadMagic));
+    // Mutual peer identity proof check.
+    let ch = [42u8; 16];
+    let proof = peer_auth_proof(&key, "coord->rank-0", &ch);
+    assert!(verify_peer_auth_proof(&key, "coord->rank-0", &ch, &proof).is_ok());
+    assert!(verify_peer_auth_proof(&key, "coord->rank-1", &ch, &proof).is_err());
+    assert!(verify_peer_auth_proof(&bad_key, "coord->rank-0", &ch, &proof).is_err());
+
+    // Live 2-process authenticated SLMCLST2 training matches exact M04 parity digest.
+    let cfg = TrainClusterConfig {
+        seed: 2026,
+        steps: 60,
+        total_batch: 8,
+        world_size: 2,
+        lr: 0.08,
+        extra_iters: 1,
+        kill_steps: vec![],
+    };
+    let res = run_cluster_training_with_auth(&worker_bin(), "127.0.0.1:0", &[], key_hex, &cfg).unwrap();
+    assert_eq!(
+        res.weights_sha256,
+        "c961aa0b454b48b2578183e29c57c1a0a783fddfe91aea00440ec70e31492d0f"
+    );
+    // Live --listen / --peers mode (remote worker binding).
+    let l0 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let a0 = l0.local_addr().unwrap().to_string();
+    drop(l0);
+    let mut w0 = std::process::Command::new(worker_bin())
+        .args(["--listen", &a0, "--rank", "0", "--auth-key-hex", key_hex])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let cfg1 = TrainClusterConfig { world_size: 1, ..cfg };
+    let res1 = run_cluster_training_with_auth(&worker_bin(), "127.0.0.1:0", &[a0], key_hex, &cfg1).unwrap();
+    assert!(w0.wait().unwrap().success());
+    assert_eq!(
+        res1.weights_sha256,
+        "c961aa0b454b48b2578183e29c57c1a0a783fddfe91aea00440ec70e31492d0f"
+    );
+
+    // Round 2 regressions: zero two-time pad across directions/frame types at same (epoch, rank, seq).
+    use slime_cluster::auth::{
+        open_frame_v2_expected_dir, seal_frame_v2_dir, write_frame_v2_dir, DIR_C2W, DIR_W2C,
+    };
+    let pt_a = vec![0x00u8; 48];
+    let pt_b = vec![0xffu8; 48];
+    let f_a = Frame { frame_type: FrameType::Ack, epoch: 1, rank: 0, seq: 0, payload: pt_a.clone() };
+    let f_b = Frame { frame_type: FrameType::Ack, epoch: 1, rank: 0, seq: 0, payload: pt_b.clone() };
+    let ct_a = seal_frame_v2_dir(&f_a, &key, DIR_C2W).unwrap();
+    let ct_b = seal_frame_v2_dir(&f_b, &key, DIR_W2C).unwrap();
+    let xor_ct: Vec<u8> = ct_a[36..84].iter().zip(&ct_b[36..84]).map(|(x, y)| x ^ y).collect();
+    assert_ne!(xor_ct, vec![0xffu8; 48]);
+    assert_eq!(open_frame_v2_expected_dir(&ct_a, &key, Some(DIR_W2C)), Err(WireError::ChecksumMismatch));
+    // Also distinct keystreams when calling seal_frame_v2 on AssignShard vs GradFixedI128 at same seq.
+    let f_s = Frame { frame_type: FrameType::AssignShard, epoch: 1, rank: 0, seq: 5, payload: pt_a };
+    let f_g = Frame { frame_type: FrameType::GradFixedI128, epoch: 1, rank: 0, seq: 5, payload: pt_b };
+    let cs = seal_frame_v2(&f_s, &key).unwrap();
+    let cg = seal_frame_v2(&f_g, &key).unwrap();
+    let xor_sg: Vec<u8> = cs[36..84].iter().zip(&cg[36..84]).map(|(x, y)| x ^ y).collect();
+    assert_ne!(xor_sg, vec![0xffu8; 48]);
+
+    // Round 2 regression: live worker MUST reject replayed raw AssignShard frame.
+    let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let a1 = l1.local_addr().unwrap().to_string();
+    drop(l1);
+    let mut w1 = std::process::Command::new(worker_bin())
+        .args(["--listen", &a1, "--rank", "0", "--auth-key-hex", key_hex])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let mut st = std::net::TcpStream::connect(&a1).unwrap();
+    st.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    let chal = [7u8; 16];
+    let mut hp = Vec::with_capacity(48);
+    hp.extend_from_slice(&chal);
+    hp.extend_from_slice(&peer_auth_proof(&key, "coord->rank-0", &chal));
+    write_frame_v2_dir(&mut st, &Frame { frame_type: FrameType::Ack, epoch: 1, rank: 0, seq: 0, payload: hp }, &key, DIR_C2W).unwrap();
+    let (ack_r, _) = slime_cluster::auth::read_frame_v2_expected_dir(&mut st, &key, Some(DIR_W2C)).unwrap();
+    assert!(verify_peer_auth_proof(&key, "rank-0->coord", &chal, &ack_r.payload).is_ok());
+    let sk = key.derive_session(&chal);
+    let params = slime_cluster::init_m03_text_model(2026).flat;
+    let shard_raw = seal_frame_v2_dir(
+        &Frame {
+            frame_type: FrameType::AssignShard,
+            epoch: 1,
+            rank: 0,
+            seq: 1,
+            payload: slime_cluster::text_model::encode_shard_request(0, 0, 8, 1, &params),
+        },
+        &sk,
+        DIR_C2W,
+    )
+    .unwrap();
+    use std::io::Write;
+    st.write_all(&shard_raw).unwrap();
+    st.flush().unwrap();
+    let (g1, _) = slime_cluster::auth::read_frame_v2_expected_dir(&mut st, &sk, Some(DIR_W2C)).unwrap();
+    assert_eq!(g1.frame_type, FrameType::GradFixedI128);
+    // Replay exact same raw frame — worker MUST reject and NOT send a second gradient.
+    let _ = st.write_all(&shard_raw);
+    let _ = st.flush();
+    assert!(slime_cluster::auth::read_frame_v2_expected_dir(&mut st, &sk, Some(DIR_W2C)).is_err());
+    assert!(!w1.wait().unwrap().success());
+}
