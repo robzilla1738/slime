@@ -61,38 +61,17 @@ impl<'a> MirLowerCtx<'a> {
         call_id: HirId,
         recv_type_args: Option<&[Ty]>,
     ) -> Vec<Ty> {
-        let mut type_args: Vec<Ty> = if let Some(recv) = recv_type_args {
-            if hfn.impl_generics_count > 0 && recv.len() >= hfn.impl_generics_count {
-                let mut combined = recv[..hfn.impl_generics_count].to_vec();
-                if let Some(call_args) = self.check.call_type_args.get(&call_id) {
-                    let start = if self.check.call_trait_ids.contains_key(&call_id) {
-                        0
-                    } else {
-                        hfn.impl_generics_count.min(call_args.len())
-                    };
-                    for t in &call_args[start..] {
-                        combined.push(slime_check::ty::subst_ty(t, &self.type_args));
-                    }
-                }
-                combined
-            } else {
-                self.check
-                    .call_type_args
-                    .get(&call_id)
-                    .into_iter()
-                    .flatten()
-                    .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
-                    .collect()
+        let checked = self.check.call_type_args.get(&call_id).map_or(&[][..], Vec::as_slice);
+        let mut type_args = Vec::with_capacity(hfn.generics.len());
+        // A direct method call records the substitutions in impl parameter
+        // order, even when the receiver stores them in a different order.
+        // A trait call can record only the method-local arguments.
+        if checked.len() < hfn.generics.len() {
+            if let Some(recv) = recv_type_args.and_then(|r| r.get(..hfn.impl_generics_count)) {
+                type_args.extend_from_slice(recv);
             }
-        } else {
-            self.check
-                .call_type_args
-                .get(&call_id)
-                .into_iter()
-                .flatten()
-                .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
-                .collect()
-        };
+        }
+        type_args.extend(checked.iter().map(|t| slime_check::ty::subst_ty(t, &self.type_args)));
         if type_args.len() < hfn.generics.len() {
             type_args.resize(hfn.generics.len(), Ty::Error);
         }
