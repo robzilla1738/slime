@@ -156,6 +156,8 @@ pub struct FnDecl {
     pub params: Vec<Param>,
     /// Optional explicit return type.
     pub ret_ty: Option<TypeExpr>,
+    /// Borrowed return tied to the source receiver or parameter.
+    pub ret_view: bool,
     /// Blood `needs { ... }` capability set.
     pub needs: Vec<String>,
     /// Blood `fails { ... }` error type set.
@@ -318,6 +320,8 @@ pub enum Stmt {
     For {
         /// True for `for x in mut xs`.
         is_mut: bool,
+        /// Iterate over owned elements rather than borrows.
+        consuming: bool,
         /// Loop binding, potentially nested tuple or record pattern.
         var: Pattern,
         /// Optional explicit iteration element type.
@@ -406,6 +410,8 @@ pub enum Expr {
     Binary(&'static str, Box<Expr>, Box<Expr>, usize),
     /// Postfix `?`.
     TryQ(Box<Expr>, usize),
+    /// Extract the payload of an asserted error, trapping on success.
+    CheckedError(Box<Expr>, usize),
     /// `expr is pat`.
     Is(Box<Expr>, Box<Pattern>, usize),
     /// `expr catch { pat => body, ... }`.
@@ -476,6 +482,7 @@ impl Expr {
             | Self::Unary(_, _, l)
             | Self::Binary(_, _, _, l)
             | Self::TryQ(_, l)
+            | Self::CheckedError(_, l)
             | Self::Is(_, _, l)
             | Self::Catch(_, _, l)
             | Self::If { line: l, .. }

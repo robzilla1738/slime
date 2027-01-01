@@ -1,0 +1,16 @@
+namespace semver
+
+test "identifier storage transition keeps metadata outside precedence" {
+    let a = Version.parse("3.2.1-aaaaaaaaaaaaaaaaaaaaaaa+123456789012345678901234")?
+    let b = Version.parse("3.2.1-aaaaaaaaaaaaaaaaaaaaaaa+xyz")?
+    let c = Version.parse("3.2.1-aaaaaaaaaaaaaaaaaaaaaaaa")?
+    assert a.pre.len() == 23
+    assert a.build.len() == 24
+    assert a.build.as_str() == "123456789012345678901234"
+    assert c.pre.as_str() == "aaaaaaaaaaaaaaaaaaaaaaaa"
+    assert a.eq_precedence(b)
+    assert a.cmp_precedence(c) == .Less
+    let req = VersionReq.parse(">=3.2.1-aaaaaaaaaaaaaaaaaaaaaaa, <3.2.1")?
+    assert req.matches(a)
+    assert req.matches(c)
+}

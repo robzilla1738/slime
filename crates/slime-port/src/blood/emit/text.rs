@@ -39,6 +39,20 @@ impl BloodCtx<'_> {
         method: &str,
         args: &[(bool, bool, Expr)],
     ) -> Option<String> {
+        if self.compact_text {
+            match (class,method,args) {
+                ("std.text","from_utf8_slice",[src]) => return Some(format!("_BloodText.from_bytes({})",self.render_expr(&src.2,Some("[u8]")))),
+                ("std.text","push_u64",[s,n]) => return Some(format!("{}.push_u64({})",self.render_expr(&s.2,None),self.render_expr(&n.2,Some("u64")))),
+                ("std.text","reserve",[s,n]) => return Some(format!("{}.reserve({})",self.render_expr(&s.2,None),self.render_as_usize(&n.2))),
+                ("std.text","decimal_len",[n]) => return Some(format!("_blood_decimal_len({})",self.render_expr(&n.2,Some("u64")))),
+                ("std.text","write_decimal",[dst,pos,n]) => return Some(format!("_blood_write_decimal(mut {}, {}, {})",self.render_expr(&dst.2,None),self.render_expr(&pos.2,Some("u64")),self.render_expr(&n.2,Some("u64")))),
+                ("std.text","show",[value]) => return Some(format!("{{ let mut _blood_display = _BloodText.new()\n{}.show(mut _blood_display)\n_blood_display }}",self.render_expr(&value.2,None))),
+                (_,"push",[value]) if self.infer_expr_type(owner).as_deref()==Some("_BloodText") =>
+                    return Some(format!("{}.push_str({})",self.render_expr(owner,None),self.render_expr(&value.2,Some("str")))),
+                (_,"clone",[]) if self.infer_expr_type(owner).as_deref()==Some("str") => return Some(format!("_BloodText.from_str({})",self.render_expr(owner,None))),
+                _ => {}
+            }
+        }
         if class == "std.text" {
             match (method, args) {
                 ("from_utf8_slice", [src]) => {
