@@ -1,7 +1,7 @@
 //! H.264 Baseline, Main and High, progressive 8-bit 4:2:0 I/P/B video in Annex B and MP4.
 //! Fixed-resolution pictures with ordered slices and a sliding short-term reference window. Output is planar I420.
 
-use super.avc_transform.{add8}
+use super.avc_transform.{add8, Scaling}
 use super.avc_tables.{SCAN8}
 use super.avc_cabac.{Reader, SCAN}
 use super.nal.{picture_order, display_order, cabac_end, Bits, rbsp, NalStream}
@@ -29,6 +29,7 @@ fn vlc(mut b: Bits, table: usize) -> usize {
 
 @copy
 struct Sequence {
+    scaling: Scaling,
     profile: u32,
     id: u32,
     cols: usize,
@@ -47,6 +48,7 @@ struct Sequence {
 
 @copy
 struct PictureParams {
+    scaling: Scaling,
     cabac: bool,
     id: u32,
     bottom_poc: bool,
@@ -103,11 +105,13 @@ fn read_sequence(mut b: Bits, limits: MediaLimits) -> Result<Sequence, MediaErro
     let flags = b.read(8u32)
     b.read(8u32)
     let id = b.ue()
+    let mut scaling = Scaling.flat()
     if profile == 100u32 {
-        // Progressive 8-bit 4:2:0 without bypass or custom scaling lists.
-        if b.ue() != 1u32 || b.ue() != 0u32 || b.ue() != 0u32 || b.flag() || b.flag() {
+        // Progressive 8-bit 4:2:0 without transform bypass.
+        if b.ue() != 1u32 || b.ue() != 0u32 || b.ue() != 0u32 || b.flag() {
             return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 2004u32))
         }
+        scaling.read(mut b, true)?
     }
     let frame_bits = b.ue() + 4u32
     let poc_type = b.ue()
@@ -162,7 +166,7 @@ fn read_sequence(mut b: Bits, limits: MediaLimits) -> Result<Sequence, MediaErro
        width.to_u64() * height.to_u64() * 3u64 / 2u64 > limits.max_output_bytes.to_u64() {
         return Err(media_err(.LimitExceeded, 0usize, 1407u32))
     }
-    Ok(Sequence { profile: profile, id: id, cols: cols, rows: rows, left: left, top: top, width: width, height: height,
+    Ok(Sequence { scaling: scaling, profile: profile, id: id, cols: cols, rows: rows, left: left, top: top, width: width, height: height,
                   max_refs: refs.to_usize(), frame_bits: frame_bits, poc_type: poc_type, poc_bits: poc_bits, poc_zero: poc_zero, direct8: direct8 })
 }
 
@@ -183,20 +187,22 @@ fn read_params(mut b: Bits, seq: Sequence) -> Result<PictureParams, MediaError> 
     let filter = b.flag()
     let constrained = b.flag()
     if b.flag() { return Err(media_err(.UnsupportedFeature, 0usize, 1410u32)) }
+    let mut scaling = seq.scaling
     let mut transform8 = false
     let mut cr_offset = offset
     if b.pos < b.data_end() {
         transform8 = b.flag()
-        if seq.profile != 100u32 || b.flag() {
+        if seq.profile != 100u32 {
             return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 2005u32))
         }
+        scaling.read(mut b, transform8)?
         cr_offset = b.se()
     }
     if !b.finish() || cr_offset < -12i32 || cr_offset > 12i32 || id > 255u32 || parent != seq.id || qp < 0i32 || qp > 51i32 ||
        offset < -12i32 || offset > 12i32 || l0 > 31u32 || l1 > 31u32 || weight_b > 2u32 {
         return Err(media_err(.InvalidHeader, b.pos / 8usize, 1411u32))
     }
-    Ok(PictureParams { cabac: cabac, id: id, bottom_poc: bottom_poc, l0: l0, l1: l1, weight_b: weight_b, weighted: weighted, constrained: constrained, qp: qp, chroma_offset: offset,
+    Ok(PictureParams { scaling: scaling, cabac: cabac, id: id, bottom_poc: bottom_poc, l0: l0, l1: l1, weight_b: weight_b, weighted: weighted, constrained: constrained, qp: qp, chroma_offset: offset,
                        cr_offset: cr_offset, transform8: transform8, filter: filter })
 }
 
@@ -395,10 +401,11 @@ fn transform(mut block: [i64; 16], hadamard: bool) {
 }
 
 fn add_block(mut plane: Vec<u8>, stride: usize, x: usize, y: usize, q: i32,
-             mut block: [i64; 16], separate_dc: bool) {
+             mut block: [i64; 16], separate_dc: bool, weights: [u8; 16]) {
     for i in 0usize..16usize {
         if i != 0usize || !separate_dc {
-            block[i] *= scale(q, i % 2usize + (i / 4usize) % 2usize)
+            let factor = scale(q, i % 2usize + (i / 4usize) % 2usize) * weights[i].to_i64()
+            block[i] = (block[i] * factor + 8i64) >> 4u32
         }
     }
     transform(mut block, false)
@@ -624,7 +631,7 @@ fn intra_modes(mut b: Bits, mut reader: Reader, mut modes: Vec<u8>, stride: usiz
 }
 
 fn luma8(mut b: Bits, mut reader: Reader, mut plane: Vec<u8>, mut counts: Vec<u8>, modes: [u8],
-         stride: usize, x: usize, y: usize, pattern: usize, qp: i32, adj: Neighbors, inter: bool) -> Result<(), MediaError> {
+         stride: usize, x: usize, y: usize, pattern: usize, qp: i32, adj: Neighbors, inter: bool, weights: [u8; 64]) -> Result<(), MediaError> {
     let grid = stride / 4usize
     for k in 0usize..4usize {
         let bx = x + k % 2usize * 8usize
@@ -651,13 +658,13 @@ fn luma8(mut b: Bits, mut reader: Reader, mut plane: Vec<u8>, mut counts: Vec<u8
                 for j in 0usize..16usize { block[SCAN8[4usize * j + i]] = list[SCAN[j]] }
             }
         }
-        add8(mut plane, stride, bx, by, qp, mut block)?
+        add8(mut plane, stride, bx, by, qp, mut block, weights)?
     }
     Ok(())
 }
 
 fn luma(mut b: Bits, mut reader: Reader, mut plane: Vec<u8>, mut counts: Vec<u8>, modes: [u8],
-        stride: usize, x: usize, y: usize, kind: usize, pattern: usize, qp: i32, adj: Neighbors, inter: bool) -> Result<(), MediaError> {
+        stride: usize, x: usize, y: usize, kind: usize, pattern: usize, qp: i32, adj: Neighbors, inter: bool, weights: [u8; 16]) -> Result<(), MediaError> {
     let bs = stride / 4usize
     let first = y / 4usize * bs + x / 4usize
     let mut dc = [0i64; 16]
@@ -679,16 +686,16 @@ fn luma(mut b: Bits, mut reader: Reader, mut plane: Vec<u8>, mut counts: Vec<u8>
             let category = if kind == 0usize { 2usize } else { 1usize }
             counts[idx] = block_coefficients(mut b, mut reader, counts.as_slice(), bs, idx, nb, category, !inter, mut block)?
         }
-        if kind != 0usize { block[0usize] = (dc[i] * scale(qp, 0usize) + 2i64) >> 2u32 }
+        if kind != 0usize { block[0usize] = (dc[i] * scale(qp, 0usize) * weights[0usize].to_i64() + 32i64) >> 6u32 }
         if block[0usize] != 0i64 || counts[idx] != 0u8 {
-            add_block(mut plane, stride, bx, by, qp, mut block, kind != 0usize)
+            add_block(mut plane, stride, bx, by, qp, mut block, kind != 0usize, weights)
         }
     }
     Ok(())
 }
 
 fn chroma(mut b: Bits, mut reader: Reader, mut plane: Vec<u8>, mut counts: Vec<u8>, stride: usize, x: usize,
-          y: usize, pattern: usize, qp: i32, mode: usize, dc: [i64; 16], adj: Neighbors) -> Result<(), MediaError> {
+          y: usize, pattern: usize, qp: i32, mode: usize, dc: [i64; 16], adj: Neighbors, weights: [u8; 16]) -> Result<(), MediaError> {
     let modes = [2usize,1usize,0usize,3usize]
     if mode < 4usize { predict_large(mut plane, stride, x, y, 8usize, modes[mode], adj)? }
     if pattern < 16usize { return Ok(()) }
@@ -705,8 +712,8 @@ fn chroma(mut b: Bits, mut reader: Reader, mut plane: Vec<u8>, mut counts: Vec<u
         let sx = if k % 2usize == 0usize { 1i64 } else { -1i64 }
         let sy = if k / 2usize == 0usize { 1i64 } else { -1i64 }
         let value = dc[0usize] + sx * dc[1usize] + sy * dc[2usize] + sx * sy * dc[3usize]
-        block[0usize] = (value * scale(qp, 0usize)) >> 1u32
-        add_block(mut plane, stride, bx, by, qp, mut block, true)
+        block[0usize] = (value * scale(qp, 0usize) * weights[0usize].to_i64()) >> 5u32
+        add_block(mut plane, stride, bx, by, qp, mut block, true, weights)
     }
     Ok(())
 }
@@ -1643,12 +1650,14 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
         frame.q_c[mb] = cq.to_u8()
         let cr = chroma_qp(qp, pps.cr_offset)
         frame.q_cr[mb] = cr.to_u8()
+        let group = if inter { 1usize } else { 0usize }
+        let base = group * 3usize
         if transform8 {
             luma8(mut b, mut reader, mut frame.y_plane, mut frame.y_counts, frame.modes.as_slice(),
-                  stride, x, y, pattern, qp, adj, inter)?
+                  stride, x, y, pattern, qp, adj, inter, pps.scaling.large[group])?
         } else {
             luma(mut b, mut reader, mut frame.y_plane, mut frame.y_counts, frame.modes.as_slice(),
-                 stride, x, y, kind, pattern, qp, adj, inter)?
+                 stride, x, y, kind, pattern, qp, adj, inter, pps.scaling.small[base])?
         }
         let mut u_dc = [0i64; 16]
         let mut v_dc = [0i64; 16]
@@ -1659,8 +1668,8 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
             let _ = residual(mut b, 0usize, 4usize, mut u_dc)?
             let _ = residual(mut b, 0usize, 4usize, mut v_dc)?
         }
-        chroma(mut b, mut reader, mut frame.u_plane, mut frame.u_counts, stride / 2usize, x / 2usize, y / 2usize, pattern, cq, c_mode, u_dc, adj)?
-        chroma(mut b, mut reader, mut frame.v_plane, mut frame.v_counts, stride / 2usize, x / 2usize, y / 2usize, pattern, cr, c_mode, v_dc, adj)?
+        chroma(mut b, mut reader, mut frame.u_plane, mut frame.u_counts, stride / 2usize, x / 2usize, y / 2usize, pattern, cq, c_mode, u_dc, adj, pps.scaling.small[base + 1usize])?
+        chroma(mut b, mut reader, mut frame.v_plane, mut frame.v_counts, stride / 2usize, x / 2usize, y / 2usize, pattern, cr, c_mode, v_dc, adj, pps.scaling.small[base + 2usize])?
         if pps.cabac { done = reader.end(mut b) }
     }
     // CABAC consumes the stop bit as part of the terminating decision.

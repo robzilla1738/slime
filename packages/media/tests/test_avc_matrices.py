@@ -24,7 +24,7 @@ def pack(bits):
     return bytes(out)
 
 
-def relocate(path, invalid=False):
+def relocate(path, invalid=False, flags="0"):
     trace = subprocess.run(["ffmpeg", "-i", path, "-c:v", "copy", "-bsf:v", "trace_headers",
                             "-f", "null", "-"], check=True, text=True, capture_output=True).stderr
 
@@ -51,7 +51,7 @@ def relocate(path, invalid=False):
         if n[0] & 31 == 7:
             n = pack(seq[:sps] + info + seq[sps + 1:])
         elif n[0] & 31 == 8:
-            n = pack(pic[:pps] + "0" + pic[end:])
+            n = pack(pic[:pps] + flags + pic[end:])
         result += b"\x00\x00\x00\x01" + n
     return bytes(result)
 
@@ -75,6 +75,13 @@ def verify(cli, root):
     movie = root / "sequence.mp4"
     ffmpeg("-i", sps, "-c", "copy", movie)
     compare(cli, movie, "mp4-h264", raw)
+    for label, flags in [("inherited", "1" + "0"*8),
+                         ("explicit-default", "1" + ("1" + "000010001")*8)]:
+        alternative = root / f"{label}.h264"
+        alternative.write_bytes(relocate(path, flags=flags))
+        reference = ffmpeg("-i", alternative, "-fps_mode", "passthrough", "-f", "rawvideo", "-")
+        assert len(reference) == len(raw) and reference != raw
+        compare(cli, alternative, "h264-video", reference)
     bad = root / "bad.h264"
     prior = root / "prior.raw"
     prior.write_bytes(b"retained")
