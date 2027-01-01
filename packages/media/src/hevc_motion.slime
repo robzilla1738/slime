@@ -104,7 +104,7 @@ pub fn continuous(a: Motion, b: Motion) -> bool {
 }
 
 fn neighbor(grid: [Cell], seq: Sequence, x: usize, y: usize) -> Motion {
-    if x >= seq.width || y >= seq.height { return zero(false) }
+    if y < seq.slice_top || x >= seq.width || y >= seq.height { return zero(false) }
     grid[y / 4usize * (seq.width / 4usize) + x / 4usize].mv
 }
 
