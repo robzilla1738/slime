@@ -1027,3 +1027,33 @@ void test_init(void) {
     run(&dir, "./init", &[]);
     check(SourceLang::C, &dir.join("pkg"), 1, 0, 1);
 }
+
+#[test]
+fn typescript_nested_suites_preserve_names_and_module_constants() {
+    let dir = source_tree(
+        "nested_suites",
+        &[
+            ("package.json", r#"{"name":"rates","version":"1.0.0","type":"module"}"#),
+            ("rates.ts", r#"
+const base = 1000;
+const hour: number = base * 60 * 60;
+export function hours(count: number): number { return count * hour; }
+"#),
+            ("rates.test.ts", r#"
+import { describe, it } from "node:test";
+import assert from "node:assert";
+import { hours } from "./rates.ts";
+describe("hours", () => {
+    describe("forward", () => {
+        it("half", () => { assert.strictEqual(hours(0.5), 1800000); });
+    });
+    describe("reverse", () => {
+        it("half", () => { assert.strictEqual(hours(-0.5), -1800000); });
+    });
+});
+"#),
+        ],
+    );
+    run(&dir, "node", &["--test", "rates.test.ts"]);
+    check(SourceLang::TypeScript, &dir, 2, 1, 2);
+}
