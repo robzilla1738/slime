@@ -1,0 +1,133 @@
+//! Deterministic mutations of a caller-selected valid file. Run the decoder
+//! itself so accepted inputs exercise reconstruction and normal destruction.
+use super.{xorshift64}
+use media.{MediaLimits}
+use media.png.{decode_png, decode_apng}
+use media.jpeg.{decode_jpeg, decode_jpeg_with_gpu}
+use media.webp.{decode_webp, decode_webp_animation}
+use media.avif.{decode_avif, decode_avif_animation}
+use media.svg.{render_svg}
+use media.opentype.{layout_text}
+use media.wav.{decode_wav}
+use media.flac.{decode_flac}
+use media.mp3.{decode_mp3_gapless}
+use media.opus.{decode_opus_chain}
+use media.h264.{decode_h264_video}
+use media.hevc.{decode_hevc_video}
+use media.vp8.{decode_vp8_ivf}
+use media.vp9.{decode_vp9_ivf}
+use media.av1.{decode_av1_ivf}
+use media.video.{decode_avi_video, decode_webm_opus, decode_webm_vp8, decode_webm_vp9,
+                 decode_webm_av1, decode_mp4_h264_timed, decode_mp4_hevc_timed, decode_mp4_av1_timed}
+
+fn decimal(text: str) -> Option<u64> {
+    if text.len() == 0usize { return None }
+    let mut value = 0u64
+    for i in 0usize..text.len() {
+        let ch = text.as_bytes()[i]
+        if ch < 48u8 || ch > 57u8 { return None }
+        let digit = (ch - 48u8).to_u64()
+        if value > 1844674407370955161u64 || (value == 1844674407370955161u64 && digit > 5u64) {
+            return None
+        }
+        value = value * 10u64 + digit
+    }
+    Some(value)
+}
+
+fn accepts(mode: str, data: [u8], limits: MediaLimits) -> bool {
+    if mode == "png" { return decode_png(data, limits).is_ok() }
+    if mode == "apng" { return decode_apng(data, limits).is_ok() }
+    if mode == "jpeg" { return decode_jpeg(data, limits).is_ok() }
+    if mode == "jpeg-gpu" { return decode_jpeg_with_gpu(data, limits).is_ok() }
+    if mode == "webp" { return decode_webp(data, limits).is_ok() }
+    if mode == "webp-anim" { return decode_webp_animation(data, limits).is_ok() }
+    if mode == "avif" { return decode_avif(data, limits).is_ok() }
+    if mode == "avif-anim" { return decode_avif_animation(data, limits).is_ok() }
+    if mode == "svg" {
+        let Some(text) = str.view_utf8(data) else { return false }
+        return render_svg(text, limits).is_ok()
+    }
+    if mode == "font" { return layout_text(data, "CAB AV é", limits).is_ok() }
+    if mode == "wav" { return decode_wav(data, limits).is_ok() }
+    if mode == "flac" { return decode_flac(data, limits).is_ok() }
+    if mode == "mp3" { return decode_mp3_gapless(data, limits).is_ok() }
+    if mode == "opus" { return decode_opus_chain(data, limits).is_ok() }
+    if mode == "avi" { return decode_avi_video(data, limits).is_ok() }
+    if mode == "h264" { return decode_h264_video(data, limits).is_ok() }
+    if mode == "hevc" { return decode_hevc_video(data, limits).is_ok() }
+    if mode == "vp8" { return decode_vp8_ivf(data, limits).is_ok() }
+    if mode == "vp9" { return decode_vp9_ivf(data, limits).is_ok() }
+    if mode == "av1" { return decode_av1_ivf(data, limits).is_ok() }
+    if mode == "webm-opus" { return decode_webm_opus(data, limits).is_ok() }
+    if mode == "webm-vp8" { return decode_webm_vp8(data, limits).is_ok() }
+    if mode == "webm-vp9" { return decode_webm_vp9(data, limits).is_ok() }
+    if mode == "webm-av1" { return decode_webm_av1(data, limits).is_ok() }
+    if mode == "mp4-h264" { return decode_mp4_h264_timed(data, limits).is_ok() }
+    if mode == "mp4-hevc" { return decode_mp4_hevc_timed(data, limits).is_ok() }
+    if mode == "mp4-av1" { return decode_mp4_av1_timed(data, limits).is_ok() }
+    false
+}
+
+// The caller validates a nonempty corpus entry. Touch up to sixteen bytes,
+// restoring the original data between cases to make a run fully replayable.
+fn mutate(mode: str, mut work: Vec<u8>, limits: MediaLimits, mut rng: u64, kind: u64) -> bool {
+    let start = (xorshift64(mut rng) % work.len().to_u64()).to_usize()
+    if kind == 0u64 { return accepts(mode, work.as_slice()[0usize..start], limits) }
+    let mut n = 1usize
+    if kind == 3u64 {
+        n += (xorshift64(mut rng) % 16u64).to_usize()
+        if n > work.len() - start { n = work.len() - start }
+    }
+    let mut saved = [0u8; 16]
+    for i in 0usize..n {
+        saved[i] = work[start + i]
+        let word = xorshift64(mut rng)
+        let mask = if kind == 1u64 { 1u8 << (word % 8u64).to_u32() }
+                   else if kind == 2u64 { 255u8 }
+                   else { (word % 255u64 + 1u64).to_u8() }
+        work[start + i] = saved[i] ^ mask
+    }
+    let decoded = accepts(mode, work.as_slice(), limits)
+    for i in 0usize..n { work[start + i] = saved[i] }
+    decoded
+}
+
+pub fn exercise(mode: str, take work: Vec<u8>, runs: str, seed_text: str) -> i32 uses { Console } {
+    let Some(count) = decimal(runs) else { return 2i32 }
+    let Some(seed) = decimal(seed_text) else { return 2i32 }
+    if count == 0u64 || seed == 0u64 { return 2i32 }
+    let mut limits = MediaLimits.strict_default()
+    limits.max_width = 1024u32
+    limits.max_height = 1024u32
+    limits.max_pixels = 1048576u64
+    limits.max_output_bytes = 4194304usize
+    limits.max_input_bytes = 4194304usize
+    limits.max_chunks = 4096usize
+    limits.max_frames = 256usize
+    limits.max_samples = 1048576u64
+    if work.len() == 0usize || work.len() > limits.max_input_bytes || !accepts(mode, work.as_slice(), limits) {
+        Console.eprintln("ERR mode or seed file rejected")
+        return 1i32
+    }
+    let mut buffer = work
+    let mut rng = seed
+    let mut decoded = 0u64
+    let mut i = 0u64
+    while i < count {
+        if mutate(mode, mut buffer, limits, mut rng, i % 4u64) { decoded += 1u64 }
+        i += 1u64
+    }
+    let mut result = String.from("DECODE_OK mode=")
+    result.push_str(mode)
+    result.push_str(" seed=")
+    result.push_u64_dec(seed)
+    result.push_str(" iters=")
+    result.push_u64_dec(count)
+    result.push_str(" decoded=")
+    result.push_u64_dec(decoded)
+    result.push_str(" rejected=")
+    result.push_u64_dec(count - decoded)
+    println(result.as_str())
+    0i32
+}

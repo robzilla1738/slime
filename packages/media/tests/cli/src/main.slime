@@ -1,6 +1,7 @@
 //! Real consumer CLI exercising every `media` decoder, encoder, shaper, and
 //! container demuxer for differential testing, adversarial tests, and fuzzing.
 
+mod corpus
 use media.{MediaLimits, MediaError, MediaErrorKind, MediaFormat, ImageRgba, AudioPcm, sniff_format}
 use media.png.{decode_apng, decode_png, probe_png, encode_png_rgba}
 use media.jpeg.{decode_jpeg, decode_jpeg_with_gpu, probe_jpeg}
@@ -107,7 +108,7 @@ fn write_pcm_f32_le(path: str, pcm: AudioPcm) -> bool uses { Fs } {
     write_all_bytes(path, out.as_slice())
 }
 
-fn xorshift64(mut s: u64) -> u64 {
+pub fn xorshift64(mut s: u64) -> u64 {
     let mut x = s
     if x == 0u64 { x = 0x9e3779b97f4a7c15u64 }
     x = x ^ (x << 13u32)
@@ -317,6 +318,10 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Console.eprintln("ERR read_failed")
             return 2i32
         }
+    }
+    if cmd == "fuzz-decode" {
+        if Process.arg_count() != 6u32 { return 2i32 }
+        return corpus.exercise(Process.arg(3u32), take data, Process.arg(4u32), Process.arg(5u32))
     }
     let sl = data.as_slice()
     if cmd == "sniff" {

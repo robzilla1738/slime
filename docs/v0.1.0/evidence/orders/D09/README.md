@@ -1,5 +1,35 @@
 # D09 · Pictures, fonts, sound and video files — Evidence
 
+## Candidate implementation and qualification
+
+The [brief](../../../work/D09.md) now has safe Slime reconstruction or shaping
+paths for each named family. D09 remains provisional. See the
+[package support matrix](../../../../../packages/media/README.md) for the
+specific profiles and limits. Earlier sections record what was true on the
+build under test, including gaps addressed by later commits.
+
+| Implementation as of a7207d52 | Representative comparisons under `packages/media/tests/` |
+| --- | --- |
+| PNG, APNG, JPEG, WebP stills and animation | `differential.py`, `test_apng_frames.py`, `test_webp_playback.py` |
+| AVIF stills, grids, alpha and animation | `test_avif_items.py`, `test_avif_grid.py`, `test_avif_alpha.py`, `test_avif_playback.py` |
+| SVG rendering and OpenType script shaping | `test_d09_codecs_gpu.py`, `test_arabic_layout.py`, `test_script_marks.py`, `test_hebrew_context.py` |
+| WAV, FLAC and MPEG-1/2/2.5 Layer III PCM | `differential.py`, `test_mp3_gapless.py`, `test_mp3_lsf.py` |
+| Opus SILK, CELT, Hybrid, surround and chained streams | `test_opus_switches.py`, `test_opus_surround.py`, `test_opus_chains.py` |
+| AVC and HEVC, including bidirectional prediction | `test_avc_b.py`, `test_avc_matrices.py`, `test_hevc_lists.py`, `test_hevc_sets.py` |
+| VP8, VP9 and AV1 inter prediction | `test_vp8_video.py`, `test_vp9_altref.py`, `test_av1_compound.py`, `test_av1_segments.py` |
+| AVI, MP4 presentation and fragments, WebM video and Opus | `test_avi_playback.py`, `test_mp4_timeline.py`, `test_mp4_fragments.py`, `test_webm_live.py` |
+| GPU colour conversion and compositing kernels | `test_d09_codecs_gpu.py` and shader checks below |
+
+Coverage still excludes some profiles, such as high-bit-depth AV1, HEVC
+tiles, AVC long-term references, variable-resolution VP9 and automatic
+bidirectional itemization of mixed-script paragraphs. The original
+acceptance targets remain open. Complete the official conformance corpora,
+one billion trap-free fuzz cases per format and measurements within 1.2×
+of each leading C decoder. Earlier Linux PNG RGBA and baseline JPEG results
+were 2.97× and 3.41× respectively. They miss that target. GPU oracle and
+shader compilation checks also need physical-device verification. Measure
+performance and size on the qualified candidate, retaining all guards.
+
 ## Summary
 
 - **Order:** `D09` (`v0.1.0/work/D09-pictures-fonts-sound-and-video-files`)
@@ -1673,3 +1703,31 @@ time slime test packages/media --offline --no-record --json
 ```
 
 All-open and mixed recordings matched the finite control for 14 VP9 frames and 48,000 Opus samples. Probe reported all 13 clusters despite a sibling Tags element and embedded Cluster and Segment IDs inside Void. Three invalid streams failed on both audio and video without overwriting the prior output. All eight unknown-length widths were exercised (1.04 s). VP9, Opus and AV1 controls passed in 0.58, 0.64 and 0.65 s. 26 VM tests passed including exact chunk budget boundaries in 3.89 s. Native build 45.73 s, driver 4,351,704 bytes (+128 over 5afbba3c). The input must be available as a complete byte slice. This does not add incremental network I/O, video lacing, encrypted tracks or resolution changes.
+
+## Replayable decoder mutation tests
+
+Proof d9d95c5e and implementation a7207d52. macOS 27.3.1 arm64,
+Slime 0.0.10 with the packed-byte swap repair, Python 3.15.3,
+Pillow 13.0.0 and FFmpeg 9.1. On 1275af5e the 24 short-input control
+cases passed, then the CLI rejected the new command. Several short-input
+paths exercise only probes. The new mode validates a full seed with the
+selected decoder, mutates a reusable input buffer and exercises the same
+decoder again for each mutation.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_decoder_fuzz.py "$MCLI" > "$OUT/counts.log"
+awk -F'[ =]' '/DECODE_OK/ {ok+=$9; rejected+=$11; ++n} END {print n,ok,rejected}' "$OUT/counts.log"
+```
+
+All 27 valid seeds passed. At seed 739 the measured run decoded 96 and
+rejected 228 mutations without a trap. Counts can vary with generated
+container metadata. Each test checked its input file was unchanged.
+Replaying the same PNG produced identical counts. Five invalid controls
+failed without reporting success. Build 47.84 s, native test driver
+4,368,728 bytes (+17,024 over 1275af5e). The first proof took 3.70 s,
+the counted rerun 1.07 s. This covers 12 mutations per selector and
+does not establish the billion-case target or physical GPU execution.
