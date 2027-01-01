@@ -127,6 +127,7 @@ impl BloodCtx<'_> {
                 Some("Result<f32, _BloodNumError>".into())
             }
             ("std.num", "parse_u64") => Some("Result<u64, _BloodNumError>".into()),
+            ("std.text", "cmp") => Some("Ordering".into()),
             ("std.text", "with_capacity") if self.compact_text => Some("_BloodText".into()),
             ("std.text", "with_capacity") => Some("String".into()),
             (_, "to_str" | "into_str")
@@ -527,6 +528,22 @@ impl BloodCtx<'_> {
                     self.render_expr(owner, None),
                     self.render_expr(&other.2, None)
                 ));
+            }
+        }
+        if let ("std.text","cmp", [a,b]) = (class,method,args) {
+            self.declare("ordering","@copy
+pub enum Ordering { Less, Equal, Greater }");
+            self.declare("text_compare","fn _blood_text_compare(a: str,b:str) -> Ordering {
+    let order = a.cmp(b)
+    if order < 0i32 { .Less } else if order > 0i32 { .Greater } else { .Equal }
+}");
+            return Some(format!("_blood_text_compare({}, {})",self.render_expr(&a.2,Some("str")),self.render_expr(&b.2,Some("str"))));
+        }
+        if let ("insert" | "contains_str", [key]) = (method, args) {
+            if self.infer_expr_type(owner).as_deref() == Some("Set<String>") {
+                let op = if method == "insert" { "insert" } else { "contains" };
+                let ty = if op == "insert" { "String" } else { "str" };
+                return Some(format!("{}.{op}({})",self.render_expr(owner,None),self.render_expr(&key.2,Some(ty))));
             }
         }
         if let ("cmp", [other]) = (method, args) {

@@ -397,7 +397,7 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
                     })
                     .collect();
                 match (base.as_str(), a.as_slice()) {
-                    ("Vec",[elem]) if elem=="str" => "Vec<String>".into(),
+                    ("Vec" | "Set",[elem]) if elem=="str" => format!("{base}<String>"),
                     ("simd", [elem, width]) if elem=="bool" && matches!(width.as_str(),"4" | "8" | "16" | "32" | "64") => format!("_Blood_{elem}x{width}"),
                     ("simd", [elem, width]) if intrinsics::lanes(&format!("_Blood_{elem}x{width}")).is_some() => format!("_Blood_{elem}x{width}"),
                     _ => format!("{base}<{}>", a.join(", ")),
