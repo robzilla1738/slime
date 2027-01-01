@@ -4024,3 +4024,39 @@ test "preserve clusters and advance past single malformed bytes" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_sink_dispatch() {
+    let source = r#"namespace sink_dispatch
+priv trait Collect { fn add_item(mut out:Self, item:u32) }
+priv struct Bag { sum:u32 }
+impl Collect for Bag {
+    fn add_item(mut out:Bag, item:u32) { out.sum += item }
+}
+priv fn dispatch<C:Collect>(mut out:C, item:u32) {
+    Collect.add_item(mut out, item)
+}
+priv fn copies<N:Copy>(n:u64, move value:N) -> Vec<N> {
+    Vec.filled(n, move value)
+}
+test "explicit trait name keeps a mutable receiver and fills accept different widths" {
+    let out=Bag {sum:7u32}
+    let narrow=copies(2u64, 5u32)
+    let wide=copies(3u64, 12345678901u64)
+    dispatch(mut out, narrow[1])
+    assert out.sum==12u32
+    assert wide[2]==12345678901u64
+}
+"#;
+    let dir = source_tree(
+        "sink_dispatch",
+        &[
+            ("package.blood", "Package { name: \"sink_dispatch\", caps: [] }\n"),
+            ("sink_dispatch.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
