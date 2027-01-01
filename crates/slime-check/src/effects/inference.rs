@@ -239,7 +239,17 @@ impl<'a> Scan<'a> {
                             ..
                         } = &callee.kind
                         {
-                            if !provided.contains("Console") {
+                            // Edition 0.4 implicitly grants `Console` for `print`/`println`/`dbg`;
+                            // `console_reaching_fns` tracks Console reachability across editions.
+                            let eff_edition = self
+                                .hir
+                                .source_editions
+                                .get(&expr.span.file)
+                                .copied()
+                                .unwrap_or(self.hir.edition);
+                            if eff_edition == slime_syntax::Edition::V05
+                                && !provided.contains("Console")
+                            {
                                 self.direct.insert("Console".to_owned());
                             }
                         }
