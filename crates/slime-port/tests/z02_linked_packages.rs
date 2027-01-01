@@ -766,3 +766,41 @@ test "first and last lane" {
     }
     check(SourceLang::Blood, &dir, 2, 2, 1);
 }
+
+#[test]
+fn blood_internal_byte_tests_keep_private_access_and_text_boundaries() {
+    let dir = source_tree("byte_order", &[
+        ("package.blood", "Package { name: \"byte_order\", src: \"src\" }\n"),
+        ("src/pack.blood", r#"namespace packing
+fn fill(mut out: std.bytes.Bytes) {
+    out.push_u32_le(0x12345678u32)
+    out.push_u16_le(0xCCDDu16)
+    out.resize(9u64, 0xFFu8)
+    out.resize(7u64, 0xEEu8)
+}
+"#),
+        ("src/pack_tests.blood", r#"namespace packing
+test "private byte order" {
+    let out = std.bytes.Bytes.new()
+    fill(mut out)
+    let b: [u8] = out.view_of()
+    assert std.bytes.eq(b, b"\x78\x56\x34\x12\xdd\xcc\xff")
+    assert std.bytes.load_u16_le(b, 4u64) == 0xCCDDu16
+    assert std.bytes.load_u32_le(b, 0u64) == 0x12345678u32
+    assert std.text.from_utf8_lossy(b"\xf0\x9f\x8c\x8d\xff!") == "\u{1F30D}\u{FFFD}!"
+}
+"#),
+    ]);
+    if let Some(exe) = std::env::var_os("BLOOD_BIN") {
+        let native = Command::new(exe)
+            .current_dir(&dir)
+            .args(["test", "--offline"])
+            .env("BLOOD_JOBS", "2")
+            .env("BLOOD_NO_VERDICT_CACHE", "1")
+            .output()
+            .expect("Blood compiler");
+        let log = format!("{}{}", String::from_utf8_lossy(&native.stdout), String::from_utf8_lossy(&native.stderr));
+        assert!(native.status.success() && log.contains("executed=1 passed=1 failed=0"), "{log}");
+    }
+    check(SourceLang::Blood, &dir, 2, 1, 1);
+}

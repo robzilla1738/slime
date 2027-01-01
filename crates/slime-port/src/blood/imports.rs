@@ -43,7 +43,7 @@ impl Module {
         dotted(&module_path(&self.path.with_extension("")))
     }
 
-    pub fn emit(&self, exports: &Exports) -> PortModule {
+    pub fn emit(&self, exports: &Exports, tests: &[&Module]) -> PortModule {
         emit::emit_linked(
             &self.file,
             self.comments.clone(),
@@ -51,6 +51,7 @@ impl Module {
             &self.path.to_string_lossy(),
             self.is_test_file,
             exports,
+            tests,
         )
     }
 }

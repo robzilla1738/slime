@@ -213,7 +213,11 @@ pub enum TypeExpr {
         /// Type arguments inside `<...>`.
         args: Vec<TypeExpr>,
     },
-    /// Slice or array type `[T]` (or `[T; N]`).
+    /// Unsigned const generic argument.
+    Number(String),
+    /// Fixed-length array type.
+    Array(Box<TypeExpr>, String),
+    /// Slice type.
     Slice(Box<TypeExpr>),
     /// Tuple type `(A, B)`.
     Tuple(Vec<TypeExpr>),
@@ -345,6 +349,8 @@ pub enum Expr {
     Tuple(Vec<Expr>, usize),
     /// Array literal `[a, b]`.
     Array(Vec<Expr>, usize),
+    /// Repeated element initialized once.
+    Repeat(Box<Expr>, Box<Expr>, usize),
     /// Struct literal `Name { field: expr, ... }`.
     StructLit {
         /// Type path segments.
@@ -436,6 +442,7 @@ impl Expr {
             | Self::DotVariant { line: l, .. }
             | Self::Tuple(_, l)
             | Self::Array(_, l)
+            | Self::Repeat(_, _, l)
             | Self::StructLit { line: l, .. }
             | Self::Field(_, _, l)
             | Self::Index(_, _, l)

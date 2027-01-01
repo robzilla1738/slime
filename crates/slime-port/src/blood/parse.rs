@@ -158,6 +158,7 @@ impl<'a> Parser<'a> {
                                 }
                                 TokKind::Str(s) => cur_arg.push_str(s),
                                 TokKind::Sym(s) => cur_arg.push_str(s),
+                                TokKind::Bytes(v) => cur_arg.push_str(&format!("{v:?}")),
                                 TokKind::Eof => break,
                             }
                             self.pos += 1;
@@ -413,6 +414,7 @@ impl<'a> Parser<'a> {
                 TokKind::Str(s) => {
                     out.push_str(&format!(" \"{s}\""));
                 }
+                TokKind::Bytes(v) => out.push_str(&format!("{v:?}")),
                 TokKind::Sym(s) => out.push_str(s),
                 TokKind::Eof => break,
             }
@@ -691,10 +693,13 @@ impl<'a> Parser<'a> {
         if self.eat_sym("[") {
             let elem = self.parse_type()?;
             if self.eat_sym(";") {
-                // Skip fixed length literal/const expr inside `[T; N]`.
-                while !self.is_eof() && !self.check_sym("]") {
-                    self.pos += 1;
+                if matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("]"))) {
+                    if let TokKind::Int(n) | TokKind::Ident(n) = self.cur().kind.clone() {
+                        self.pos += 2;
+                        return Ok(TypeExpr::Array(Box::new(elem), n));
+                    }
                 }
+                return Err((self.line(), "unsupported Blood array length expression".into()));
             }
             self.expect_sym("]")?;
             return Ok(TypeExpr::Slice(Box::new(elem)));
@@ -724,7 +729,12 @@ impl<'a> Parser<'a> {
         let mut args = Vec::new();
         if self.eat_sym("<") {
             while !self.is_eof() && !self.check_sym(">") {
-                args.push(self.parse_type()?);
+                if let TokKind::Int(n) = self.cur().kind.clone() {
+                    self.pos += 1;
+                    args.push(TypeExpr::Number(n));
+                } else {
+                    args.push(self.parse_type()?);
+                }
                 if !self.eat_sym(",") {
                     break;
                 }
@@ -1038,7 +1048,7 @@ impl<'a> Parser<'a> {
                 lhs = Expr::Catch(Box::new(lhs), arms, line);
                 continue;
             }
-            if min_prec <= 3 && self.eat_kw("is") {
+            if min_prec <= 7 && self.eat_kw("is") {
                 let line = self.line();
                 let pat = self.parse_pattern()?;
                 lhs = Expr::Is(Box::new(lhs), Box::new(pat), line);
@@ -1409,7 +1419,13 @@ impl<'a> Parser<'a> {
         if self.eat_sym("[") {
             let mut elems = Vec::new();
             while !self.is_eof() && !self.check_sym("]") {
-                elems.push(self.parse_expr(true)?);
+                let elem = self.parse_expr(true)?;
+                if elems.is_empty() && self.eat_sym(";") {
+                    let count = self.parse_expr(true)?;
+                    self.expect_sym("]")?;
+                    return Ok(Expr::Repeat(Box::new(elem), Box::new(count), line));
+                }
+                elems.push(elem);
                 if !self.eat_sym(",") {
                     break;
                 }
@@ -1429,6 +1445,10 @@ impl<'a> Parser<'a> {
             TokKind::Str(s) => {
                 self.pos += 1;
                 Ok(Expr::Str(s, line))
+            }
+            TokKind::Bytes(bytes) => {
+                self.pos += 1;
+                Ok(Expr::Array(bytes.into_iter().map(|b| Expr::Int(format!("{b}u8"), line)).collect(), line))
             }
             TokKind::Char(s) => {
                 self.pos += 1;
@@ -1497,10 +1517,9 @@ impl<'a> Parser<'a> {
         self.expect_sym("{")?;
         let mut arms = Vec::new();
         while !self.is_eof() && !self.check_sym("}") {
-            let pat = self.parse_pattern()?;
-            // Consume Blood or-pattern alternatives (`'P' | 'X' | '^' => ...`).
+            let mut patterns = vec![self.parse_pattern()?];
             while self.eat_sym("|") {
-                let _ = self.parse_pattern()?;
+                patterns.push(self.parse_pattern()?);
             }
             let guard = if self.eat_kw("if") {
                 Some(self.parse_expr(false)?)
@@ -1528,7 +1547,9 @@ impl<'a> Parser<'a> {
                     first
                 }
             };
-            arms.push(MatchArm { pat, guard, body });
+            arms.extend(patterns.into_iter().map(|pat| MatchArm {
+                pat, guard: guard.clone(), body: body.clone(),
+            }));
             self.eat_sym(",");
             self.eat_sym(";");
         }
