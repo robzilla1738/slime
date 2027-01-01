@@ -5369,3 +5369,30 @@ test "equal length comparison accepts non-digest slices" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_fallible_slot() {
+    let source = r#"namespace fallible_slot
+@derive(Copy,Eq)
+struct Row { x:u64 }
+test "indexed stores preserve old values on error" {
+    let rows:Vec<Row> = [Row {x:2u64},Row {x:7u64}]
+    let ok = try { rows.set(1u64,Row {x:3u64})? }
+    assert ok is .Ok(_)
+    let bad = try { rows.set(2u64,Row {x:9u64})? }
+    assert bad is .Err(_)
+    assert rows[1u64].x == 3u64
+}
+"#;
+    let dir = source_tree(
+        "fallible_slot",
+        &[
+            ("package.blood", "Package { name: \"fallible_slot\", caps: [] }\n"),
+            ("fallible_slot.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
