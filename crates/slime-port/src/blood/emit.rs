@@ -50,6 +50,7 @@ struct BloodCtx<'a> {
     packed_sizes: BTreeMap<String, u64>,
     /// True when the active function carries `@overflow(wrap)`.
     wrapping_ops: bool,
+    uses_workers: bool,
     /// True when the active function had a Blood `fails { ... }` clause.
     in_fails_fn: bool,
     current_failure: Option<String>,
@@ -137,6 +138,7 @@ pub(super) fn emit_linked(
         multi_errors: BTreeMap::new(),
         packed_sizes: BTreeMap::new(),
         wrapping_ops: false,
+        uses_workers: file.uses_workers,
         in_fails_fn: false,
         current_failure: None,
         error_union: None,

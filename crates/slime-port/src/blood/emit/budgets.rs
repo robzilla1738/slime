@@ -60,6 +60,16 @@ impl BloodCtx<'_> {
                 }
                 continue;
             }
+            if counter == "vm_steps" {
+                self.em.writeln(&format!("@budget(steps <= {max})"));
+                if self.uses_workers {
+                    self.em.emit_obligation(
+                        "blood", "compiled_step_budget", f.line, arg,
+                        "Verify that this bound includes worker execution and coroutine resumes.",
+                    );
+                }
+                continue;
+            }
             let shadowed =
                 |name: &str| self.own.contains(name) || f.params.iter().any(|p| p.name == name);
             if shadowed(counter) {
@@ -73,10 +83,6 @@ impl BloodCtx<'_> {
             let mut start = format!("_blood_before_{counter}");
             while shadowed(&start) {
                 start.push('_');
-            }
-            if counter == "vm_steps" {
-                self.em.emit_obligation("blood","compiled_step_budget",f.line,arg,
-                    "The VM checks steps at return. Compiled targets require execution-time step enforcement.");
             }
             limits.push(Limit {
                 counter,

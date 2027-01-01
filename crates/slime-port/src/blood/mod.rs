@@ -52,7 +52,13 @@ impl Package {
         Ok(())
     }
 
-    pub(crate) fn emit(self) -> Result<Vec<(PathBuf, PortModule)>, PortError> {
+    pub(crate) fn emit(mut self) -> Result<Vec<(PathBuf, PortModule)>, PortError> {
+        // Linked callees can cross both file and namespace boundaries.
+        if self.0.iter().any(|m| m.file.uses_workers) {
+            for module in &mut self.0 {
+                module.file.uses_workers = true;
+            }
+        }
         // Blood namespaces share all declarations, including private
         // records, methods, constants and helpers in separate source files.
         let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
