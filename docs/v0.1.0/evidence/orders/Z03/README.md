@@ -1735,3 +1735,27 @@ PY
 All six text cases passed, including the three-engine values, invalid scalar boundaries and both negative loan probes. The earlier 12 standard runtime and 8 projected mutation cases passed. Stages two and three matched byte-for-byte in both outputs. Final seed, second and third builds took 14.55, 7.00 and 6.04 seconds on the shared machine. Stage two is 832,552 bytes (previous 815,720), C is 2,304,482 bytes (previous 2,267,105). The 2.06% executable increase over the previous intermediate stage needs qualification against the guarded baseline.
 
 The compiler checked the new str library, and the aggregate check passed 57/57 standard modules, 281/281 package sources and 8/8 examples. VM execution advanced from 119 to 121 of 131 tests with cli and toml. Graph, iter, physics2d, serde, simd and ui still have failures. Native UTF-8 results point into the original storage. The interpreter materializes text in its internal value representation. This does not establish allocation accounting, general provenance through every aggregate or parity for all 128-bit conversions. Release qualification remains open.
+
+#### Branch provenance correction
+
+Review caught a local optional UTF-8 loan returned after an if binding. In `ed710715`, the positive control passed and all eight escape or mutation probes were incorrectly accepted on `64b8e6a1`. In `444fd47e`, the checker records the possible storage bindings while aliases are in scope and combines both branches or all match arms. All eight negative probes, the control and the six previous text cases passed on the same machine with the same seeds.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/joined/$d; done
+root=target/z03/joined
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+SLIME="$UTF8_SEED" python3 -B compiler/tests/text_views.py
+SLIME="$UTF8_SEED" python3 -B compiler/tests/text_joins.py
+git show 1849b80b:std/str.slime > "$root/str.slime"
+"$Z03_SLIMEC" check "$root/str.slime"
+```
+
+Build times were 12.35, 5.10 and 4.65 seconds. Both stage outputs matched exactly, with an 849,176-byte executable and 2,314,193-byte C file. The intermediate binary size increase is still open for qualification. This change addresses joined local text and payload aliases. Comprehensive aggregate lifetime checking is still open.
