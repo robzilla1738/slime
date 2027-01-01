@@ -76,11 +76,19 @@ impl CallSites {
 /// building a second index on each edit.
 #[derive(Default, Debug, Clone)]
 pub struct TransferFacts {
+    // Positions survive edits that renumber locals or shift the body.
+    consumed_params: HashSet<(DefId, usize)>,
     requirements: BTreeMap<DefId, Vec<(u32, Boundary, Location)>>,
     callers: BTreeMap<(DefId, DefId), CallSites>,
 }
 
 impl Checker<'_> {
+    pub(super) fn record_sum_transfer(&mut self, local: slime_hir::LocalId) {
+        let Some(id) = self.current_fn_id else { return };
+        let Some(&index) = self.sum_bindings.get(&local) else { return };
+        self.transfers.consumed_params.insert((id, index));
+    }
+
     pub(super) fn check_boundary(
         &mut self,
         ty: &Ty,
@@ -159,6 +167,11 @@ impl Checker<'_> {
             };
             retained(owner).then_some(owner)
         };
+        for &(id, index) in &old.transfers.consumed_params {
+            if let Some(owner) = retained_owner(id) {
+                self.transfers.consumed_params.insert((owner, index));
+            }
+        }
         for (&id, requirements) in &old.transfers.requirements {
             if let Some(owner) = retained_owner(id) {
                 self.transfers
@@ -213,6 +226,11 @@ impl Checker<'_> {
 }
 
 impl TransferFacts {
+    /// True when a built-in sum parameter passes an owned payload out of its match.
+    pub fn consumes_param(&self, owner: DefId, index: usize) -> bool {
+        self.consumed_params.contains(&(owner, index))
+    }
+
     fn check_specializations(
         &self,
         hir: &HirModule,

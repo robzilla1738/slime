@@ -23,6 +23,16 @@ impl Checker<'_> {
             _ => None,
         };
         let sc_resolved = self.tctx.resolve(&sc_ty);
+        // Only a direct built-in sum parameter can transfer an owned
+        // payload. A projected field, indexed row or view stays borrowed.
+        let source = match (&scrutinee.kind, &sc_resolved) {
+            (HirExprKind::Path { res: Resolution::Local(local), .. }, Ty::Option(_) | Ty::Result(..)) =>
+                self.sum_bindings.get(local).copied().or_else(|| {
+                    let f = self.hir.fns.get(&self.current_fn_id?)?;
+                    f.params.iter().position(|p| p.local == *local && p.mode == ParamMode::Read)
+                }),
+            _ => None,
+        };
         let scrutinee_aliases = self.view_alias_places(scrutinee);
         let indexed = self.non_copy_index_ids.contains(&scrutinee.id)
             || matches!(scrutinee.kind, HirExprKind::Index { .. });
@@ -48,6 +58,11 @@ impl Checker<'_> {
             let prev_match_arm = self.in_match_arm;
             self.in_match_arm = true;
             self.bind_pattern(&arm.pattern, &sc_resolved);
+            if let Some(index) = source {
+                let mut locals = HashSet::new();
+                collect_pat_locals(&arm.pattern, &mut locals);
+                self.sum_bindings.extend(locals.into_iter().map(|local| (local, index)));
+            }
             self.in_match_arm = prev_match_arm;
             let depth = self.split_owners.len();
             if let Some((owner, mutable)) = split {
