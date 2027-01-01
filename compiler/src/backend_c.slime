@@ -1988,6 +1988,7 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
             match ast.exprs[idx].kind {
                 .Range => {
                     let mut o = c_ty(view.as_str())
+                    if view == "str" { o.push_str("_utf8") }
                     o.push_str("_slice(")
                     o.push_str(receiver.as_str())
                     o.push_str(", ")

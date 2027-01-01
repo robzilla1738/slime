@@ -320,6 +320,14 @@ SLIME_CASTS(usize, size_t, 0, SIZE_MAX)
 SLIME_VIEW(slime_str, const uint8_t)
 SLIME_VIEW(slime_bytes_slice, uint8_t)
 
+static inline slime_str slime_str_utf8_slice(slime_str s, size_t lo, size_t hi, bool end) {
+    slime_str part = slime_str_slice(s, lo, hi, end);
+    if ((lo < s.len && (s.ptr[lo] & 0xc0) == 0x80) ||
+        (!end && hi < s.len && (s.ptr[hi] & 0xc0) == 0x80))
+        slime_trap("str slice out of bounds");
+    return part;
+}
+
 /* str & String helpers */
 static inline slime_str slime_str_lit(const char *s, size_t len) {
     slime_str r = { (const uint8_t *)s, len };

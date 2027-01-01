@@ -254,6 +254,19 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, mut locals: Vec<Val>) -> (bo
         if lid < locals.len() { locals[lid] = grown }
         return (true, val_unit(), String.new())
     }
+    if mname == "as_bytes" && match recv.kind { .Str => true, _ => false } {
+        let bytes = recv.s.as_bytes()
+        let mut result = val_agg("")
+        let mut i = 0usize
+        while i < bytes.len() {
+            result.kids.push(val_int(bytes[i].to_i64()))
+            i += 1usize
+        }
+        return (true, result, String.new())
+    }
+    if mname == "as_slice" && match recv.kind { .Agg => true, _ => false } {
+        return (true, recv, String.new())
+    }
     if mname == "clone" || mname == "as_str" || mname == "to_string" || mname == "to_owned" {
         return (true, recv, String.new())
     }
@@ -261,6 +274,37 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, mut locals: Vec<Val>) -> (bo
         return conv_int(mname, recv.i)
     }
     (false, val_unit(), vm_err("unsupported VM method", mname))
+}
+
+fn slice_value(base: Val, lo: Val, hi: Val, inclusive: bool) -> (bool, Val, String) {
+    let n = match base.kind {
+        .Agg => base.kids.len(),
+        .Str => base.s.len(),
+        _ => { return (false, val_unit(), String.from("VM slice on non-indexable value")) }
+    }
+    let start = match lo.kind { .Unit => 0i64, _ => lo.i }
+    let mut end = match hi.kind { .Unit => n.to_i64(), _ => hi.i }
+    if start < 0i64 || end < 0i64 || end > n.to_i64() || (inclusive && end == n.to_i64()) {
+        return (false, val_unit(), String.from("slice out of bounds"))
+    }
+    if inclusive { end += 1i64 }
+    if start > end { return (false, val_unit(), String.from("slice out of bounds")) }
+    let a = start.to_usize()
+    let b = end.to_usize()
+    if match base.kind { .Str => true, _ => false } {
+        let bytes = base.s.as_bytes()
+        if (a < n && (bytes[a] & 192u8) == 128u8) || (b < n && (bytes[b] & 192u8) == 128u8) {
+            return (false, val_unit(), String.from("str slice out of bounds"))
+        }
+        return (true, val_str(base.s.as_str()[a..b]), String.new())
+    }
+    let mut result = val_agg("")
+    let mut i = a
+    while i < b {
+        result.kids.push(clone_val(base.kids[i]))
+        i += 1usize
+    }
+    (true, result, String.new())
 }
 
 fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u32) -> (bool, Val, String) {
@@ -483,6 +527,14 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
                                 }
                                 None => { return (false, val_unit(), vm_err("unknown VM field", fname.as_str())) }
                             }
+                        }
+                        .Slice => {
+                            let base = eval_op(m, fi, os, locals.as_slice())
+                            let lo = eval_op(m, fi, os + 1u32, locals.as_slice())
+                            let hi = eval_op(m, fi, os + 2u32, locals.as_slice())
+                            let (ok, rv, err) = slice_value(base, lo, hi, oc == 1u32)
+                            if !ok { return (false, val_unit(), err) }
+                            out_v = rv
                         }
                         .Index => {
                             let base = eval_op(m, fi, os, locals.as_slice())
