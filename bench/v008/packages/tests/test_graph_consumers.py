@@ -1,6 +1,7 @@
 """Seeded graph clients. Each program imports only documented public symbols."""
 from collections import deque
 from itertools import combinations
+import graphlib
 import json
 import os
 from pathlib import Path
@@ -83,8 +84,19 @@ def oracle(name, n, rng):
         buf("out")
         buf("pending")
         levels = [0]*n
-        for i in order:
+        # order maps each vertex to a rank, so visit the inverse permutation.
+        for i in sorted(range(n), key=order.__getitem__):
             levels[i] = max((levels[j]+1 for j in range(n) if a[j][i]), default=0)
+        graph = graphlib.TopologicalSorter({
+            i: {j for j in range(n) if a[j][i]} for i in range(n)
+        })
+        graph.prepare()
+        round_id = 0
+        while graph.is_active():
+            ready = graph.get_ready()
+            assert all(levels[i] == round_id for i in ready)
+            graph.done(*ready)
+            round_id += 1
         call += f"assert levels(src, n, mut out, mut pending)? == {max(levels)+1}usize\n"
         return check(levels)
     if name == "bipartite_graph":
