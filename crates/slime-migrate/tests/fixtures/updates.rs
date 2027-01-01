@@ -54,3 +54,17 @@ fn defaults_and_calls() {
     assert_eq!(result.stride, 10);
     assert_eq!(count, 5);
 }
+
+#[test]
+fn all_explicit_fields_still_evaluate_the_base() {
+    let mut calls = 0;
+    let result = Config {
+        window: calls,
+        stride: 6,
+        limit: 7,
+        ..next(&mut calls).config
+    };
+    assert_eq!(calls, 1);
+    assert_eq!(result.window, 0);
+    assert_eq!(result.limit, 7);
+}
