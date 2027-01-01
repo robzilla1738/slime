@@ -1,0 +1,107 @@
+//! Encode binary MIME quoted-printable, escaping all whitespace and inserting soft CRLF breaks at most every 75 payload columns. Decode hex escapes, soft breaks and literal CRLFs. Strip trailing transport whitespace and reject bare CR or LF, invalid literals and broken escapes. Both functions return the number of output elements written. An error may leave a partial prefix.
+
+@copy
+pub enum QuotedPrintableError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn hex(n: u8) -> u8 {
+    if n < 10u8 { n + 48u8 } else { n + 55u8 }
+}
+
+@no_alloc
+fn digit(c: u8) -> Result<u8, QuotedPrintableError> {
+    if c >= 48u8 && c <= 57u8 { return Ok(c - 48u8) }
+    if c >= 65u8 && c <= 70u8 { return Ok(c - 55u8) }
+    if c >= 97u8 && c <= 102u8 { return Ok(c - 87u8) }
+    Err(.InvalidInput)
+}
+
+@no_alloc
+pub fn encode(src: [u8], mut dst: [u8]) -> Result<usize, QuotedPrintableError> {
+    let mut pos = 0usize
+    let mut col = 0usize
+    for i in 0usize..src.len() {
+        let c = src[i]
+        let n = if c < 33u8 || c == 61u8 || c > 126u8 { 3usize } else { 1usize }
+        if col + n > 75usize {
+            if dst.len() - pos < 3usize { return Err(.Capacity) }
+            dst[pos] = 61u8
+            dst[pos+1usize] = 13u8
+            dst[pos+2usize] = 10u8
+            pos += 3usize
+            col = 0usize
+        }
+        if dst.len() - pos < n { return Err(.Capacity) }
+        if n == 1usize {
+            dst[pos] = c
+        } else {
+            dst[pos] = 61u8
+            dst[pos+1usize] = hex(c >> 4u32)
+            dst[pos+2usize] = hex(c & 15u8)
+        }
+        col += n
+        pos += n
+    }
+    Ok(pos)
+}
+
+@no_alloc
+pub fn decode(src: [u8], mut dst: [u8]) -> Result<usize, QuotedPrintableError> {
+    let mut i = 0usize
+    let mut pos = 0usize
+    while i < src.len() {
+        let mut end = i
+        while end < src.len() && src[end] != 13u8 { end += 1usize }
+        let line = end
+        if line < src.len() && (src.len()-line < 2usize || src[line+1usize] != 10u8) {
+            return Err(.InvalidInput)
+        }
+        while end > i && (src[end-1usize] == 32u8 || src[end-1usize] == 9u8) { end -= 1usize }
+        let soft = end > i && src[end-1usize] == 61u8
+        if soft {
+            if line == src.len() { return Err(.InvalidInput) }
+            end -= 1usize
+        }
+        while i < end {
+            let mut c = src[i]
+            i += 1usize
+            if c == 61u8 {
+                if end - i < 2usize { return Err(.InvalidInput) }
+                let hi = digit(src[i])?
+                let lo = digit(src[i+1usize])?
+                c = (hi << 4u32) | lo
+                i += 2usize
+            } else if (c < 32u8 && c != 9u8) || c > 126u8 { return Err(.InvalidInput) }
+            if pos == dst.len() { return Err(.Capacity) }
+            dst[pos] = c
+            pos += 1usize
+        }
+        if line == src.len() { break }
+        if !soft {
+            if dst.len() - pos < 2usize { return Err(.Capacity) }
+            dst[pos] = 13u8
+            dst[pos+1usize] = 10u8
+            pos += 2usize
+        }
+        i = line+2usize
+    }
+    Ok(pos)
+}
+
+test "example" {
+    let mut buf = [0u8; 4]
+    assert encode([61u8,65u8], mut buf)? == 4usize
+    let mut out = [0u8; 2]
+    assert decode(buf, mut out)? == 2usize && out[0usize] == 61u8
+}
+
+test "reject malformed or short buffers" {
+    let mut out = [0u8; 4]
+    assert decode([61u8,65u8], mut out).is_err()
+    assert decode([61u8,65u8,10u8], mut out).is_err()
+    assert decode([65u8,32u8,13u8,10u8,66u8], mut out)? == 4usize
+    assert out[1usize] == 13u8 && out[3usize] == 66u8
+}

@@ -1,0 +1,68 @@
+//! Write finite EBML element sizes using the shortest width and decode streams of one- through eight-byte sizes, including padded sizes. Reserve all-ones payloads for the unknown-length marker and reject them here. Both functions return the number of output elements written. An error may leave a partial prefix.
+
+@copy
+pub enum EbmlVintError {
+    Overflow,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn encode(src: [u64], mut dst: [u8]) -> Result<usize, EbmlVintError> {
+    let mut pos = 0usize
+    for i in 0usize..src.len() {
+        let mut width = 1usize
+        let mut marker = 128u64
+        while src[i] >= marker - 1u64 {
+            if width == 8usize { return Err(.Overflow) }
+            marker = marker << 7u32
+            width += 1usize
+        }
+        if dst.len() - pos < width { return Err(.Capacity) }
+        let value = src[i] | marker
+        for j in 0usize..width {
+            dst[pos + width - 1usize - j] = ((value >> (8u32 * j.to_u32())) & 255u64).to_u8()
+        }
+        pos += width
+    }
+    Ok(pos)
+}
+
+@no_alloc
+pub fn decode(src: [u8], mut dst: [u64]) -> Result<usize, EbmlVintError> {
+    let mut pos = 0usize
+    let mut i = 0usize
+    while i < src.len() {
+        if src[i] == 0u8 { return Err(.InvalidInput) }
+        let mut width = 1usize
+        let mut marker = 128u8
+        while src[i] < marker {
+            marker = marker >> 1u32
+            width += 1usize
+        }
+        if width > src.len() - i { return Err(.InvalidInput) }
+        let mut value = (src[i] - marker).to_u64()
+        for j in 1usize..width { value = (value << 8u32) | src[i+j].to_u64() }
+        if value == (1u64 << (width.to_u32() * 7u32)) - 1u64 { return Err(.InvalidInput) }
+        if pos == dst.len() { return Err(.Capacity) }
+        dst[pos] = value
+        pos += 1usize
+        i += width
+    }
+    Ok(pos)
+}
+
+test "example" {
+    let mut buf = [0u8; 3]
+    assert encode([126u64,127u64], mut buf)? == 3usize
+    let mut out = [0u64; 2]
+    assert decode(buf, mut out)? == 2usize && out[1usize] == 127u64
+}
+
+test "reject malformed or short buffers" {
+    let mut out = [0u64; 1]
+    assert decode([64u8,0u8], mut out)? == 1usize && out[0usize] == 0u64
+    assert decode([127u8,255u8], mut out).is_err()
+    assert decode([0u8], mut out).is_err()
+    assert decode([1u8], mut out).is_err()
+}

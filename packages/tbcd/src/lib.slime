@@ -1,0 +1,62 @@
+//! Convert ASCII phone symbols 0–9, *, #, a, b and c to and from telephony BCD. Store the first symbol in the low nibble. Only the final high nibble may be a filler (15). Both functions return the number of output elements written. An error may leave a partial prefix.
+
+@copy
+pub enum TbcdError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn digit(c: u8) -> Result<u8, TbcdError> {
+    if c >= 48u8 && c <= 57u8 { return Ok(c - 48u8) }
+    if c == 42u8 { return Ok(10u8) }
+    if c == 35u8 { return Ok(11u8) }
+    if c >= 97u8 && c <= 99u8 { return Ok(c - 85u8) }
+    Err(.InvalidInput)
+}
+
+@no_alloc
+pub fn encode(src: [u8], mut dst: [u8]) -> Result<usize, TbcdError> {
+    let n = src.len() / 2usize + src.len() % 2usize
+    if dst.len() < n { return Err(.Capacity) }
+    for i in 0usize..n {
+        let low = digit(src[2usize*i])?
+        let j = 2usize*i+1usize
+        let high = if j < src.len() { digit(src[j])? } else { 15u8 }
+        dst[i] = low | (high << 4u32)
+    }
+    Ok(n)
+}
+
+@no_alloc
+pub fn decode(src: [u8], mut dst: [u8]) -> Result<usize, TbcdError> {
+    let alphabet = [48u8,49u8,50u8,51u8,52u8,53u8,54u8,55u8,56u8,57u8,42u8,35u8,97u8,98u8,99u8]
+    let mut pos = 0usize
+    for i in 0usize..src.len() {
+        for part in 0u32..2u32 {
+            let v = (src[i] >> (part*4u32)) & 15u8
+            if v == 15u8 {
+                if part == 1u32 && i+1usize == src.len() { return Ok(pos) }
+                return Err(.InvalidInput)
+            }
+            if pos == dst.len() { return Err(.Capacity) }
+            dst[pos] = alphabet[v.to_usize()]
+            pos += 1usize
+        }
+    }
+    Ok(pos)
+}
+
+test "example" {
+    let mut buf = [0u8; 2]
+    assert encode([49u8,50u8,35u8], mut buf)? == 2usize
+    let mut out = [0u8; 3]
+    assert decode(buf, mut out)? == 3usize && out[2usize] == 35u8
+}
+
+test "reject malformed or short buffers" {
+    let mut out = [0u8; 4]
+    assert decode([15u8], mut out).is_err()
+    assert decode([240u8,0u8], mut out).is_err()
+    assert encode([43u8], mut out).is_err()
+}

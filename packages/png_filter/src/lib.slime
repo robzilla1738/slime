@@ -1,0 +1,70 @@
+//! Filter and reconstruct PNG scanlines. Supply the previous unfiltered row (zero-filled for the first row), bytes per pixel rounded up and the filter number (0 None, 1 Sub, 2 Up, 3 Average, 4 Paeth). Omit the filter tag from the row bytes. Both functions return the number of output elements written. An error may leave a partial prefix.
+
+@copy
+pub enum PngFilterError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn distance(a: i32, b: i32) -> i32 {
+    if a >= b { a - b } else { b - a }
+}
+
+@no_alloc
+fn predict(mode: u8, a: i32, b: i32, c: i32) -> i32 {
+    if mode == 0u8 { return 0i32 }
+    if mode == 1u8 { return a }
+    if mode == 2u8 { return b }
+    if mode == 3u8 { return (a+b) / 2i32 }
+    let p = a + b - c
+    let da = distance(p,a)
+    let db = distance(p,b)
+    let dc = distance(p,c)
+    if da <= db && da <= dc { a } else if db <= dc { b } else { c }
+}
+
+@no_alloc
+fn transform(src: [u8], prev: [u8], step: usize, mode: u8, undo: bool, mut dst: [u8]) -> Result<usize, PngFilterError> {
+    if mode > 4u8 || step == 0usize { return Err(.InvalidInput) }
+    if prev.len() != src.len() { return Err(.InvalidShape) }
+    if dst.len() < src.len() { return Err(.Capacity) }
+    for i in 0usize..src.len() {
+        let mut left = 0i32
+        let mut corner = 0i32
+        if i >= step {
+            left = if undo { dst[i-step].to_i32() } else { src[i-step].to_i32() }
+            corner = prev[i-step].to_i32()
+        }
+        let p = predict(mode, left, prev[i].to_i32(), corner)
+        let offset = if undo { p } else { 256i32 - p }
+        dst[i] = ((src[i].to_i32() + offset) & 255i32).to_u8()
+    }
+    Ok(src.len())
+}
+
+@no_alloc
+pub fn encode(src: [u8], prev: [u8], step: usize, mode: u8, mut dst: [u8]) -> Result<usize, PngFilterError> {
+    transform(src, prev, step, mode, false, mut dst)
+}
+
+@no_alloc
+pub fn decode(src: [u8], prev: [u8], step: usize, mode: u8, mut dst: [u8]) -> Result<usize, PngFilterError> {
+    transform(src, prev, step, mode, true, mut dst)
+}
+
+test "example" {
+    let mut buf = [0u8; 2]
+    let prev = [0u8,0u8]
+    assert encode([255u8,1u8], prev, 1usize, 1u8, mut buf)? == 2usize
+    let mut out = [0u8; 2]
+    assert decode(buf, prev, 1usize, 1u8, mut out)? == 2usize && out[1usize] == 1u8
+}
+
+test "reject malformed or short buffers" {
+    let mut out = [0u8; 2]
+    assert encode([1u8], [2u8], 0usize, 0u8, mut out).is_err()
+    assert decode([1u8], [2u8], 1usize, 5u8, mut out).is_err()
+    assert decode([1u8], [2u8,3u8], 1usize, 1u8, mut out).is_err()
+}

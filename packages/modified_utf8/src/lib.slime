@@ -1,0 +1,103 @@
+//! Convert strict UTF-8 to Java modified UTF-8 payload bytes and back, without a length header. Encode NUL in two bytes and supplementary scalars as surrogate pairs. Reject unpaired surrogates and other overlong forms. Both functions return the number of output elements written. An error may leave a partial prefix.
+
+@copy
+pub enum ModifiedUtf8Error {
+    Capacity,
+    InvalidInput,
+}
+
+use std.utf8.{Utf8Policy, Utf8SliceIter, encode_utf8_scalar}
+
+@no_alloc
+fn put(cp: u32, mut dst: [u8], i: usize) -> Result<usize, ModifiedUtf8Error> {
+    let n = if cp > 0u32 && cp < 128u32 { 1usize } else if cp < 2048u32 { 2usize } else { 3usize }
+    if dst.len() - i < n { return Err(.Capacity) }
+    if n == 1usize {
+        dst[i] = cp.to_u8()
+    } else {
+        if n == 2usize {
+            dst[i] = 192u8 | (cp >> 6u32).to_u8()
+        } else {
+            dst[i] = 224u8 | (cp >> 12u32).to_u8()
+            dst[i+1usize] = 128u8 | ((cp >> 6u32) & 63u32).to_u8()
+        }
+        dst[i+n-1usize] = 128u8 | (cp & 63u32).to_u8()
+    }
+    Ok(i+n)
+}
+
+@no_alloc
+pub fn encode(src: [u8], mut dst: [u8]) -> Result<usize, ModifiedUtf8Error> {
+    let mut iter = Utf8SliceIter.new(0usize, src.len(), Utf8Policy.Strict)
+    let mut pos = 0usize
+    loop {
+        let cp = match iter.next_scalar(src) {
+            .Some(.Ok(value)) => value,
+            .Some(.Err(_)) => return Err(.InvalidInput),
+            .None => return Ok(pos),
+        }
+        if cp < 65536u32 {
+            pos = put(cp, mut dst, pos)?
+        } else {
+            let pair = cp - 65536u32
+            pos = put(55296u32 + (pair >> 10u32), mut dst, pos)?
+            pos = put(56320u32 + (pair & 1023u32), mut dst, pos)?
+        }
+    }
+}
+
+@no_alloc
+pub fn decode(src: [u8], mut dst: [u8]) -> Result<usize, ModifiedUtf8Error> {
+    let mut pos = 0usize
+    let mut i = 0usize
+    let mut lead = 0u32
+    while i < src.len() {
+        let first = src[i]
+        i += 1usize
+        let mut cp = first.to_u32()
+        if first == 0u8 { return Err(.InvalidInput) }
+        if first >= 128u8 {
+            if first < 192u8 || first >= 240u8 { return Err(.InvalidInput) }
+            let n = if first >= 224u8 { 2usize } else { 1usize }
+            cp = if n == 2usize { cp & 15u32 } else { cp & 31u32 }
+            if src.len() - i < n { return Err(.InvalidInput) }
+            for j in 0usize..n {
+                let tail = src[i+j]
+                if tail < 128u8 || tail >= 192u8 { return Err(.InvalidInput) }
+                cp = (cp << 6u32) | (tail & 63u8).to_u32()
+            }
+            i += n
+            if (n == 2usize && cp < 2048u32) || (cp > 0u32 && cp < 128u32) { return Err(.InvalidInput) }
+        }
+        if lead != 0u32 {
+            if cp < 56320u32 || cp >= 57344u32 { return Err(.InvalidInput) }
+            cp = 65536u32 + ((lead - 55296u32) << 10u32) + (cp - 56320u32)
+            lead = 0u32
+        } else if cp >= 55296u32 && cp < 57344u32 {
+            if cp >= 56320u32 || i == src.len() { return Err(.InvalidInput) }
+            lead = cp
+            continue
+        }
+        let written = match encode_utf8_scalar(cp, mut dst, pos) {
+            .Ok(n) => n,
+            .Err(_) => return Err(.Capacity),
+        }
+        pos += written
+    }
+    Ok(pos)
+}
+
+test "example" {
+    let mut buf = [0u8; 3]
+    assert encode([0u8,65u8], mut buf)? == 3usize
+    let mut out = [0u8; 2]
+    assert decode(buf, mut out)? == 2usize && out[0usize] == 0u8
+}
+
+test "reject malformed or short buffers" {
+    let mut out = [0u8; 8]
+    assert decode([0u8], mut out).is_err()
+    assert decode([224u8,128u8,128u8], mut out).is_err()
+    assert decode([237u8,160u8,128u8], mut out).is_err()
+    assert decode([240u8,144u8,128u8,128u8], mut out).is_err()
+}
