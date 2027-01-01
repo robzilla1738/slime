@@ -4,8 +4,10 @@
 use super.av1_restore.{Restoration, Unit, initial_unit}
 use super.mp4.{av1_track}
 use super.ivf.{Ivf}
-use super.av1_motion.{Field, Motion, Sample, blank}
-use super.av1_inter_tables.{VIDEO_CDF, TAPS, INTER_Y_MODE, IS_INTER, COMP_MODE, SINGLE_REF, NEW_MV, ZERO_MV,
+use super.av1_warp.{Warp}
+use super.av1_motion.{Candidates, Field, Motion, Sample, blank}
+use super.av1_inter_tables.{SKIP_MODE, COMP_REF_TYPE, COMP_REF, COMP_BWD_REF, UNI_COMP_REF, COMPOUND_MODE,
+                             USE_OBMC, MOTION_MODE, COMPOUND_CDF, VIDEO_CDF, TAPS, INTER_Y_MODE, IS_INTER, COMP_MODE, SINGLE_REF, NEW_MV, ZERO_MV,
                              REF_MV, DRL_MODE, INTERP_FILTER, MV_CLASS0_FR, MV_FR, MV_CLASS0_HP, MV_HP}
 use super.av1_tables.{
     TX_CDF, setup_coefficients, TXB_SKIP, EOB_PT_16, EOB_PT_32,
@@ -502,7 +504,7 @@ fn sequence(data: [u8], limits: MediaLimits) -> Result<Sequence, MediaError> {
     if !reduced {
         tools = r.read(data, 4usize)
         let order_hint = r.flag(data)
-        if order_hint { let _joint = r.flag(data); use_mvs = r.flag(data) }
+        if order_hint { if r.flag(data) { tools += 16usize }; use_mvs = r.flag(data) }
         if !r.flag(data) { screen = r.read(data, 1usize) }
         if screen > 0usize && !r.flag(data) {
             choose_integer = false
@@ -617,9 +619,10 @@ impl Grid {
     }
 }
 
-// Reference slots point into the bounded displayed frame vector. Only
+// Reference slots point into the bounded decoded picture vector. Only
 // adaptation state and subsampled motion need separate storage.
 struct Slot {
+    showable: bool,
     alt_hint: usize,
     saved: Vec<Sample>,
     index: usize,
@@ -630,6 +633,12 @@ struct Slot {
 
 @copy
 struct Header {
+    shown: bool,
+    showable: bool,
+    switchable: bool,
+    warped: bool,
+    skip_pair: [u8; 2],
+    future: [bool; 8],
     lr_type: [usize; 3],
     lr_size: [usize; 3],
     temporal: bool,
@@ -664,14 +673,37 @@ struct Header {
     reduced: bool,
 }
 
+fn skip_pair(ages: [usize; 7], range: usize) -> [u8; 2] {
+    let mut past = 7usize
+    let mut future = 7usize
+    for i in 0usize..7usize {
+        if ages[i] == 0usize { continue }
+        if ages[i] <= range / 2usize {
+            if past == 7usize || ages[i] < ages[past] { past = i }
+        } else if future == 7usize || ages[i] > ages[future] { future = i }
+    }
+    if past == 7usize { return [0u8; 2] }
+    if future == 7usize {
+        for i in 0usize..7usize {
+            if ages[i] > ages[past] && (future == 7usize || ages[i] < ages[future]) { future = i }
+        }
+    }
+    if future == 7usize { return [0u8; 2] }
+    [min(past, future).to_u8() + 1u8, max(past, future).to_u8() + 1u8]
+}
+
 fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slots: [Slot]) -> Result<Header, MediaError> {
     let mut r = Bits { pos: 0usize, truncated: false }
     let mut inter = false
+    let mut shown = true
+    let mut showable = false
     if !seq.reduced {
         if r.flag(data) { return Err(media_err(.UnsupportedFeature, 0usize, 1744u32)) }
         let kind = r.read(data, 2usize)
         inter = kind == 1usize
-        if kind > 1usize || !r.flag(data) || (inter && (r.flag(data) || seq.id_bits != 0usize || seq.still)) {
+        shown = r.flag(data)
+        showable = if shown { inter } else { r.flag(data) }
+        if kind > 1usize || (!shown && !inter) || (inter && (r.flag(data) || seq.id_bits != 0usize || seq.still)) {
             return Err(media_err(.UnsupportedFeature, 0usize, 1744u32))
         }
     }
@@ -686,7 +718,7 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
     let mut ages = [0usize; 7]
     let mut refs = [0usize; 7]
     let mut refresh = 255usize
-    let mut multiple = false
+    let mut future = [false; 8]
     if inter {
         let index = r.read(data, 3usize)
         refresh = r.read(data, 8usize)
@@ -694,7 +726,6 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
             return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 2020u32))
         }
         let range = 1usize << seq.hint_bits.to_u32()
-        let mut past = 0usize
         for i in 0usize..7usize {
             let slot = r.read(data, 3usize)
             if !slots[slot].valid { return Err(media_err(.InvalidData, r.pos / 8usize, 2021u32)) }
@@ -703,11 +734,7 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
             if i == index { primary = slot }
             let age = (hint + range - slots[slot].hint) % range
             ages[i] = age
-            if age > range / 2usize { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 2022u32)) }
-            if age != 0usize {
-                if past != 0usize && past != age { multiple = true }
-                past = age
-            }
+            future[i + 1usize] = age > range / 2usize
         }
     }
     if override_size {
@@ -722,11 +749,10 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
     let copy = !inter && screen && r.flag(data)
     let high = inter && !integer && r.flag(data)
     let mut filter = 4usize
+    let mut switchable = false
     if inter {
         if !r.flag(data) { filter = r.read(data, 2usize) }
-        if r.flag(data) {
-            return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 2023u32))
-        }
+        switchable = r.flag(data)
     }
     let temporal = inter && seq.use_mvs && r.flag(data)
     let update = !seq.reduced && adapt && !r.flag(data)
@@ -814,7 +840,11 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
     }
     let select = !lossless && r.flag(data)
     let select_ref = inter && r.flag(data)
-    if (select_ref && multiple && r.flag(data)) || (inter && (seq.tools & 2usize) != 0usize && r.flag(data)) {
+    let mut skip = skip_pair(ages, 1usize << seq.hint_bits.to_u32())
+    if !select_ref || skip[0usize] == 0u8 || !r.flag(data) { skip = [0u8; 2] }
+    let warped = inter && (seq.tools & 2usize) != 0usize && r.flag(data)
+    if temporal && (future[1usize] || future[2usize] || future[3usize] || future[4usize] ||
+                    future[5usize] || future[6usize] || future[7usize]) {
         return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 2025u32))
     }
     let reduced = r.flag(data)
@@ -825,7 +855,8 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
     }
     if seq.grain && r.flag(data) { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 1705u32)) }
     r.align(data, split)?
-    Ok(Header { lr_type: lr_type, lr_size: lr_size, inter: inter, integer: integer, high: high, filter: filter, select_ref: select_ref, primary: primary,
+    Ok(Header { shown: shown, showable: showable, switchable: switchable, warped: warped,
+                skip_pair: skip, future: future, lr_type: lr_type, lr_size: lr_size, inter: inter, integer: integer, high: high, filter: filter, select_ref: select_ref, primary: primary,
                 temporal: temporal, refs: refs, ages: ages, indices: indices, hint: hint, refresh: refresh, update: update,
                 adapt: adapt, screen: screen, copy: copy, offset: r.pos / 8usize, lossless: lossless,
                 base: base, delta: delta, dc: dc, ac: ac, qm: qm, levels: levels, sharp: sharp,
@@ -866,6 +897,7 @@ impl Entropy {
             r.initialize(COPY_TX_CDF)
             r.video_base = r.cdf.len()
             r.initialize(VIDEO_CDF)
+            r.initialize(COMPOUND_CDF)
         }
         r.initialize([11570u32, 32768u32, 0u32, 16855u32, 32768u32, 0u32,
                       9413u32, 22581u32, 32768u32, 0u32])
@@ -2049,6 +2081,114 @@ fn inter_context(a: Motion, l: Motion, x: usize, y: usize) -> usize {
     0usize
 }
 
+fn compound_context(a: Motion, l: Motion, x: usize, y: usize) -> usize {
+    if x == 0usize && y == 0usize { return 1usize }
+    if x == 0usize || y == 0usize {
+        let v = if x == 0usize { a } else { l }
+        return if v.second > 0u8 { 3usize } else { flag_value(v.reference >= 5u8) }
+    }
+    if a.second == 0u8 && l.second == 0u8 { return flag_value((a.reference >= 5u8) != (l.reference >= 5u8)) }
+    if a.second > 0u8 && l.second > 0u8 { return 4usize }
+    let single = if a.second == 0u8 { a.reference } else { l.reference }
+    2usize + flag_value(single == 0u8 || single >= 5u8)
+}
+
+fn pair_context(a: Motion, l: Motion, x: usize, y: usize) -> usize {
+    let ac = a.second > 0u8
+    let lc = l.second > 0u8
+    let au = ac && (a.reference >= 5u8) == (a.second >= 5u8)
+    let lu = lc && (l.reference >= 5u8) == (l.second >= 5u8)
+    if a.reference > 0u8 && l.reference > 0u8 {
+        let same = flag_value((a.reference >= 5u8) == (l.reference >= 5u8))
+        if !ac && !lc { return 1usize + 2usize * same }
+        if !ac || !lc { return if au || lu { 3usize + same } else { 1usize } }
+        if !au && !lu { return 0usize }
+        if !au || !lu { return 2usize }
+        return 3usize + same
+    }
+    if !ac && !lc { return 2usize }
+    if x > 0usize && y > 0usize { return 1usize + 2usize * flag_value(au || lu) }
+    4usize * flag_value(au || lu)
+}
+
+fn neighbors(a: Motion, l: Motion) -> [usize; 8] {
+    let mut count = [0usize; 8]
+    count[a.reference.to_usize()] += 1usize
+    count[l.reference.to_usize()] += 1usize
+    count[a.second.to_usize()] += 1usize
+    count[l.second.to_usize()] += 1usize
+    count
+}
+
+impl Entropy {
+    fn pair(mut self, data: [u8], a: Motion, l: Motion, ctx: usize) -> (u8, u8) {
+        let count = neighbors(a, l)
+        let last = count[1usize] + count[2usize]
+        let gold = count[3usize] + count[4usize]
+        let back = count[5usize] + count[6usize]
+        if !self.video_flag(data, COMP_REF_TYPE, ctx) {
+            if self.video_flag(data, UNI_COMP_REF, 3usize * comparable(last + gold, back + count[7usize])) {
+                return (5u8, 7u8)
+            }
+            if !self.video_flag(data, UNI_COMP_REF, 1usize + 3usize * comparable(count[2usize], gold)) {
+                return (1u8, 2u8)
+            }
+            let far = self.video_flag(data, UNI_COMP_REF, 2usize + 3usize * comparable(count[3usize], count[4usize]))
+            return (1u8, if far { 4u8 } else { 3u8 })
+        }
+        let first = if self.video_flag(data, COMP_REF, 3usize * comparable(last, gold)) {
+            if self.video_flag(data, COMP_REF, 2usize + 3usize * comparable(count[3usize], count[4usize])) { 4u8 } else { 3u8 }
+        } else if self.video_flag(data, COMP_REF, 1usize + 3usize * comparable(count[1usize], count[2usize])) { 2u8 } else { 1u8 }
+        let second = if self.video_flag(data, COMP_BWD_REF, 2usize * comparable(back, count[7usize])) { 7u8 }
+                     else if self.video_flag(data, COMP_BWD_REF, 1usize + 2usize * comparable(count[5usize], count[6usize])) { 6u8 } else { 5u8 }
+        (first, second)
+    }
+
+    fn change_mv(mut self, data: [u8], header: Header) -> (i32, i32) {
+        let base = self.mv_base
+        let joint = self.symbol(data, base, 4usize)
+        let y = if joint >= 2usize { self.fractional(data, 0usize, header) } else { 0i32 }
+        let x = if joint % 2usize == 1usize { self.fractional(data, 1usize, header) } else { 0i32 }
+        (x, y)
+    }
+
+    fn compound(mut self, data: [u8], header: Header, stack: Candidates, mut mv: Motion) -> bool {
+        let contexts = [0usize, 1usize, 1usize, 1usize, 1usize,
+                        1usize, 2usize, 3usize, 4usize, 4usize,
+                        4usize, 4usize, 5usize, 6usize, 7usize]
+        let ctx = contexts[(stack.ref_ctx / 2usize) * 5usize + min(stack.new_ctx, 4usize)]
+        let table = self.video_base + COMPOUND_MODE + ctx * 9usize
+        let mode = if mv.skip_mode { 0usize } else { self.symbol(data, table, 8usize) }
+        if mode == 6usize { return true }
+        let near = mode == 1usize || mode == 4usize || mode == 5usize
+        let mut index = flag_value(near)
+        if near || mode == 7usize {
+            for i in 0usize..2usize {
+                if stack.count <= index + 1usize || !self.video_flag(data, DRL_MODE, stack.drl(index)) { break }
+                index += 1usize
+            }
+        }
+        let seed = stack.list[index]
+        mv.dx = seed.dx
+        mv.dy = seed.dy
+        mv.sx = seed.sx
+        mv.sy = seed.sy
+        if mode == 3usize || mode == 5usize || mode == 7usize {
+            let (dx, dy) = self.change_mv(data, header)
+            mv.dx += dx
+            mv.dy += dy
+            mv.fresh = true
+        }
+        if mode == 2usize || mode == 4usize || mode == 7usize {
+            let (dx, dy) = self.change_mv(data, header)
+            mv.sx += dx
+            mv.sy += dy
+            mv.fresh = true
+        }
+        false
+    }
+}
+
 fn comparable(a: usize, b: usize) -> usize {
     if a == b { 1usize } else if a > b { 2usize } else { 0usize }
 }
@@ -2060,9 +2200,7 @@ impl Entropy {
     }
 
     fn single(mut self, data: [u8], a: Motion, l: Motion) -> u8 {
-        let mut count = [0usize; 8]
-        count[a.reference.to_usize()] += 1usize
-        count[l.reference.to_usize()] += 1usize
+        let count = neighbors(a, l)
         let last = count[1usize] + count[2usize]
         let gold = count[3usize] + count[4usize]
         let back = count[5usize] + count[6usize]
@@ -2099,54 +2237,76 @@ impl Entropy {
     }
 
     fn vector(mut self, data: [u8], field: Field, seq: Sequence, header: Header,
-              x: usize, y: usize, bw: usize, bh: usize, a: Motion, l: Motion) -> Result<Motion, MediaError> {
+              x: usize, y: usize, bw: usize, bh: usize, a: Motion, l: Motion, skip: bool) -> Result<(Motion, Warp), MediaError> {
         let large = min(bw, bh) >= 2usize
-        let compound_ctx = if x == 0usize && y == 0usize { 1usize }
-                           else { flag_value((a.reference >= 5u8) != (l.reference >= 5u8)) }
-        if large && header.select_ref && self.video_flag(data, COMP_MODE, compound_ctx) {
-            return Err(media_err(.UnsupportedFeature, self.pos / 8usize, 2030u32))
-        }
         let mut mv = blank(bw, bh)
-        mv.reference = self.single(data, a, l)
+        mv.skip_mode = skip
+        if skip {
+            mv.reference = header.skip_pair[0usize]
+            mv.second = header.skip_pair[1usize]
+        } else if large && header.select_ref && self.video_flag(data, COMP_MODE, compound_context(a, l, x, y)) {
+            let (first, second) = self.pair(data, a, l, pair_context(a, l, x, y))
+            mv.reference = first
+            mv.second = second
+        } else { mv.reference = self.single(data, a, l) }
         let stack = field.stack(x, y, mv)
-        mv.fresh = !self.video_flag(data, NEW_MV, stack.new_ctx)
-        let global = !mv.fresh && !self.video_flag(data, ZERO_MV, stack.zero_ctx)
-        if !global {
-            let near = !mv.fresh && self.video_flag(data, REF_MV, stack.ref_ctx)
-            let mut index = flag_value(near)
-            if mv.fresh || near {
-                for i in 0usize..2usize {
-                    if stack.count <= index + 1usize || !self.video_flag(data, DRL_MODE, stack.drl(index)) { break }
-                    index += 1usize
+        let mut global = false
+        if mv.second != 0u8 {
+            global = self.compound(data, header, stack, mut mv)
+        } else {
+            mv.fresh = !self.video_flag(data, NEW_MV, stack.new_ctx)
+            global = !mv.fresh && !self.video_flag(data, ZERO_MV, stack.zero_ctx)
+            if !global {
+                let near = !mv.fresh && self.video_flag(data, REF_MV, stack.ref_ctx)
+                let mut index = flag_value(near)
+                if mv.fresh || near {
+                    for i in 0usize..2usize {
+                        if stack.count <= index + 1usize || !self.video_flag(data, DRL_MODE, stack.drl(index)) { break }
+                        index += 1usize
+                    }
+                }
+                mv.dx = stack.list[index].dx
+                mv.dy = stack.list[index].dy
+                if mv.fresh {
+                    let (dx, dy) = self.change_mv(data, header)
+                    mv.dx += dx
+                    mv.dy += dy
                 }
             }
-            mv.dx = stack.list[index].dx
-            mv.dy = stack.list[index].dy
-            if mv.fresh {
-                let base = self.mv_base
-                let joint = self.symbol(data, base, 4usize)
-                if joint >= 2usize { mv.dy += self.fractional(data, 0usize, header) }
-                if joint % 2usize == 1usize { mv.dx += self.fractional(data, 1usize, header) }
-            }
         }
-        if self.invalid || abs_i(mv.dx) >= 16384i32 || abs_i(mv.dy) >= 16384i32 {
+        if self.invalid || abs_i(mv.sx) >= 16384i32 || abs_i(mv.sy) >= 16384i32 || abs_i(mv.dx) >= 16384i32 || abs_i(mv.dy) >= 16384i32 {
             return Err(media_err(.InvalidData, self.pos / 8usize, 2031u32))
         }
-        if (seq.tools & 8usize) != 0usize && large && max(bw, bh) <= 8usize {
+        if mv.second == 0u8 && (seq.tools & 8usize) != 0usize && large && max(bw, bh) <= 8usize {
             return Err(media_err(.UnsupportedFeature, self.pos / 8usize, 2032u32))
         }
+        let mut model = Warp.none()
+        let mut warped = false
+        if mv.second == 0u8 && header.switchable && large && field.overlap(x, y, bw, bh) {
+            let id = block_id(bw, bh)
+            let table = self.video_base + MOTION_MODE + id * 4usize
+            let samples = field.warp_samples(x, y, bw, bh, mv)
+            let mode = if header.warped && !header.integer && samples.count > 0usize {
+                self.symbol(data, table, 3usize)
+            } else { flag_value(self.video_flag(data, USE_OBMC, id)) }
+            if mode == 1usize { return Err(media_err(.UnsupportedFeature, self.pos / 8usize, 2035u32)) }
+            if mode == 2usize { warped = true; model = samples.fit() }
+        }
+        if !skip && mv.second != 0u8 && (seq.tools & 20usize) != 0usize {
+            return Err(media_err(.UnsupportedFeature, self.pos / 8usize, 2036u32))
+        }
         if header.filter != 4usize { mv.filters = [header.filter.to_u8(); 2] }
-        else if !global || !large {
+        else if !skip && !warped && (!global || !large) {
             for d in 0usize..2usize {
                 if d == 1usize && seq.tools % 2usize == 0usize { mv.filters[1usize] = mv.filters[0usize]; break }
-                let left = if l.reference == mv.reference { l.filters[d] } else { 3u8 }
-                let top = if a.reference == mv.reference { a.filters[d] } else { 3u8 }
+                let left = if l.reference == mv.reference || l.second == mv.reference { l.filters[d] } else { 3u8 }
+                let top = if a.reference == mv.reference || a.second == mv.reference { a.filters[d] } else { 3u8 }
                 let index = if top == left || left == 3u8 { top } else if top == 3u8 { left } else { 3u8 }
-                let table = self.video_base + INTERP_FILTER + 4usize * (d * 8usize + index.to_usize())
+                let table = self.video_base + INTERP_FILTER + 4usize * (d * 8usize + 4usize * flag_value(mv.second != 0u8) + index.to_usize())
                 mv.filters[d] = self.symbol(data, table, 3usize).to_u8()
             }
         }
-        Ok(mv)
+        Ok((mv, model))
     }
 }
 
@@ -2160,7 +2320,7 @@ fn filter_offset(filter: u8, size: usize, phase: i32) -> usize {
     index * 128usize + (phase & 15i32).to_usize() * 8usize
 }
 
-fn convolve(src: [u8], base: usize, width: usize, height: usize, x: i32, y: i32, fx: usize, fy: usize) -> u8 {
+fn convolve(src: [u8], base: usize, width: usize, height: usize, x: i32, y: i32, fx: usize, fy: usize) -> i32 {
     let mut sum = 0i32
     for j in 0usize..8usize {
         let vertical = TAPS[fy + j]
@@ -2173,10 +2333,76 @@ fn convolve(src: [u8], base: usize, width: usize, height: usize, x: i32, y: i32,
         }
         sum += vertical * ((total + 4i32) >> 3u32)
     }
-    clip((sum + 1024i32) >> 11u32).to_u8()
+    sum
+}
+
+fn predicted(src: Av1Still, p: usize, mv: Motion, second: bool,
+             w: usize, h: usize, x: usize, y: usize) -> i32 {
+    let sub = if p == 0usize { 1usize } else { src.sub }
+    let width = (src.width + sub - 1usize) / sub
+    let height = (src.height + sub - 1usize) / sub
+    let base = if p == 0usize { 0usize } else { src.width * src.height + (p - 1usize) * width * height }
+    let dx = (if second { mv.sx } else { mv.dx }) * (2usize / sub).to_i32()
+    let dy = (if second { mv.sy } else { mv.dy }) * (2usize / sub).to_i32()
+    let sx = x.to_i32() + (dx >> 4u32)
+    let sy = y.to_i32() + (dy >> 4u32)
+    let fx = filter_offset(mv.filters[1usize], w, dx)
+    let fy = filter_offset(mv.filters[0usize], h, dy)
+    convolve(src.pixels.as_slice(), base, width, height, sx, sy, fx, fy)
 }
 
 impl Plane {
+    // Preserve four fractional bits from each predictor before averaging.
+    fn combine(mut self, first: Av1Still, second: Av1Still, mv: Motion, x: usize, y: usize, p: usize) {
+        let sub = if p == 0usize { 1usize } else { first.sub }
+        let w = mv.w.to_usize() * 4usize / sub
+        let h = mv.h.to_usize() * 4usize / sub
+        let x0 = x * 4usize / sub
+        let y0 = y * 4usize / sub
+        let stride = self.width * 4usize
+        for j in y0..min(y0 + h, self.height * 4usize) {
+            for i in x0..min(x0 + w, stride) {
+                let a = (predicted(first, p, mv, false, w, h, i, j) + 64i32) >> 7u32
+                let b = (predicted(second, p, mv, true, w, h, i, j) + 64i32) >> 7u32
+                self.pixels[j * stride + i] = clip((a + b + 16i32) >> 5u32).to_u8()
+            }
+        }
+    }
+}
+
+impl Plane {
+    fn warped(mut self, src: Av1Still, mv: Motion, model: Warp, x: usize, y: usize, p: usize) {
+        let scale = if p == 0usize { 1usize } else { src.sub }
+        let width = (src.width + scale - 1usize) / scale
+        let height = (src.height + scale - 1usize) / scale
+        let base = if p == 0usize { 0usize } else { src.width * src.height + (p - 1usize) * width * height }
+        let w = mv.w.to_usize() * 4usize / scale
+        let h = mv.h.to_usize() * 4usize / scale
+        let x0 = x * 4usize / scale
+        let y0 = y * 4usize / scale
+        // AV1 specifies translational prediction for planes smaller than
+        // 8x8 and for singular or out-of-range local affine models.
+        if min(w, h) < 8usize || !model.valid {
+            self.compensate(src, mv, x0, y0, w, h, p)
+            return
+        }
+        let stride = self.width * 4usize
+        for j in 0usize..(h / 8usize) {
+            let row = y0 + j * 8usize
+            if row >= self.height * 4usize { break }
+            for i in 0usize..(w / 8usize) {
+                let col = x0 + i * 8usize
+                if col >= stride { break }
+                let pixels = model.block(src.pixels.as_slice(), base, width, height, col, row, scale)
+                for v in 0usize..min(8usize, self.height * 4usize - row) {
+                    for u in 0usize..min(8usize, stride - col) {
+                        self.pixels[(row + v) * stride + col + u] = pixels[v * 8usize + u]
+                    }
+                }
+            }
+        }
+    }
+
     fn compensate(mut self, src: Av1Still, mv: Motion, x0: usize, y0: usize,
                   w: usize, h: usize, p: usize) {
         let sub = if p == 0usize { 1usize } else { src.sub }
@@ -2194,7 +2420,7 @@ impl Plane {
                 let sy = j.to_i32() + (dy >> 4u32)
                 self.pixels[j * stride + i] = if (dx & 15i32) == 0i32 && (dy & 15i32) == 0i32 {
                     src.pixels[base + edge_index(sy, height) * width + edge_index(sx, width)]
-                } else { convolve(src.pixels.as_slice(), base, width, height, sx, sy, fx, fy) }
+                } else { clip((convolve(src.pixels.as_slice(), base, width, height, sx, sy, fx, fy) + 1024i32) >> 11u32).to_u8() }
             }
         }
     }
@@ -2370,8 +2596,25 @@ struct Tile {
 }
 
 impl Tile {
-    fn video_prediction(mut self, frames: [Av1Still], mv: Motion, x: usize, y: usize, chroma: bool) {
+    fn video_prediction(mut self, frames: [Av1Still], mv: Motion, model: Warp, x: usize, y: usize, chroma: bool) {
         let index = self.header.indices[mv.reference.to_usize() - 1usize]
+        if model.valid {
+            self.y.warped(frames[index], mv, model, x, y, 0usize)
+            if chroma {
+                self.u.warped(frames[index], mv, model, x, y, 1usize)
+                self.v.warped(frames[index], mv, model, x, y, 2usize)
+            }
+            return
+        }
+        if mv.second > 0u8 {
+            let second = self.header.indices[mv.second.to_usize() - 1usize]
+            self.y.combine(frames[index], frames[second], mv, x, y, 0usize)
+            if chroma {
+                self.u.combine(frames[index], frames[second], mv, x, y, 1usize)
+                self.v.combine(frames[index], frames[second], mv, x, y, 2usize)
+            }
+            return
+        }
         let w = mv.w.to_usize() * 4usize
         let h = mv.h.to_usize() * 4usize
         self.y.compensate(frames[index], mv, x * 4usize, y * 4usize, w, h, 0usize)
@@ -2417,7 +2660,13 @@ impl Tile {
         let top = self.y.top[x]
         let left = self.y.left[y]
         let mut ctx = empty()
-        ctx.skip = self.r.symbol(data, SKIP + 3usize * (top.skip + left.skip), 2usize)
+        let mut skip = false
+        if self.header.skip_pair[0usize] != 0u8 && min(bw, bh) >= 2usize {
+            let above_skip = y > 0usize && self.motion.at(x, y - 1usize).skip_mode
+            let left_skip = x > 0usize && self.motion.at(x - 1usize, y).skip_mode
+            skip = self.r.video_flag(data, SKIP_MODE, flag_value(above_skip) + flag_value(left_skip))
+        }
+        ctx.skip = if skip { 1usize } else { self.r.symbol(data, SKIP + 3usize * (top.skip + left.skip), 2usize) }
         if !self.header.lossless {
             let stride = (self.y.width + 15usize) / 16usize
             let k = (y / 16usize) * stride + x / 16usize
@@ -2450,10 +2699,10 @@ impl Tile {
         if self.header.inter {
             let a = if y > 0usize { self.motion.at(x, y - 1usize) } else { blank(1usize, 1usize) }
             let l = if x > 0usize { self.motion.at(x - 1usize, y) } else { blank(1usize, 1usize) }
-            if self.r.video_flag(data, IS_INTER, inter_context(a, l, x, y)) {
-                let mv = self.r.vector(data, self.motion, self.seq, self.header, x, y, bw, bh, a, l)?
+            if skip || self.r.video_flag(data, IS_INTER, inter_context(a, l, x, y)) {
+                let (mv, model) = self.r.vector(data, self.motion, self.seq, self.header, x, y, bw, bh, a, l, skip)?
                 self.motion.record(x, y, mv)
-                self.video_prediction(frames, mv, x, y, chroma)
+                self.video_prediction(frames, mv, model, x, y, chroma)
                 ctx.copied = true
                 return self.predicted_residual(data, x, y, bw, bh, chroma, ctx)
             }
@@ -2984,6 +3233,7 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span],
             }
         }
     }
+    decoder.motion.set_bias(header.future)
     if header.temporal {
         decoder.motion.prepare(header.ages, header.high, header.integer)
         // The header excludes future references. Of the projection sources in
@@ -3039,7 +3289,7 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span],
             }
             let mut saved: Vec<Sample> = Vec.new()
             if seq.use_mvs && header.inter { saved = decoder.motion.save(header.ages) }
-            slots[i] = Slot { alt_hint: alt, saved: saved, index: frames.len(), hint: header.hint, valid: spans.len() == 1usize, cdf: cdf }
+            slots[i] = Slot { showable: header.showable, alt_hint: alt, saved: saved, index: frames.len(), hint: header.hint, valid: spans.len() == 1usize, cdf: cdf }
         }
     }
     if !header.lossless { decoder.postprocess(restoration) }
@@ -3055,7 +3305,27 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span],
                   full: seq.full, matrix: seq.matrix, pixels: pixels })
 }
 
-/// Decode shown keyframes and low-delay inter pictures in an AV1 low-overhead OBU stream. Fail the
+// References retain their decode-order indices until the last frame. Move
+// the decoded buffers into presentation order with one permutation at EOF.
+fn reorder(mut frames: Vec<Av1Still>, mut order: Vec<usize>, shown: usize) {
+    for i in 0usize..order.len() {
+        while order[i] != i && order[i] < shown {
+            let target = order[i]
+            frames.swap(i, target)
+            order.swap(i, target)
+        }
+    }
+    while frames.len() > shown { let _unused = frames.pop() }
+}
+
+fn repeat_picture(src: Av1Still) -> Av1Still {
+    let mut pixels: Vec<u8> = Vec.with_capacity(src.pixels.len())
+    for i in 0usize..src.pixels.len() { pixels.push(src.pixels[i]) }
+    Av1Still { width: src.width, height: src.height, sub: src.sub, mono: src.mono,
+               full: src.full, matrix: src.matrix, pixels: pixels }
+}
+
+/// Decode keyframes and inter pictures in an AV1 low-overhead OBU stream. Fail the
 /// whole stream on an unsupported frame, a missing tile, or an exceeded limit.
 pub fn decode_av1_video(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
     if limits.max_frames == 0usize { return Err(media_err(.LimitExceeded, 0usize, 1724u32)) }
@@ -3066,8 +3336,10 @@ pub fn decode_av1_video(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>
 fn decode_obus(data: [u8], obus: [Av1Obu], limits: MediaLimits,
                width: u32, height: u32, private: Option<Av1Packet>) -> Result<Vec<Av1Still>, MediaError> {
     let mut frames: Vec<Av1Still> = Vec.new()
+    let mut order: Vec<usize> = Vec.new()
+    let mut shown = 0usize
     let mut slots: Vec<Slot> = Vec.new()
-    for i in 0usize..8usize { slots.push(Slot { alt_hint: 0usize, saved: Vec.new(), index: 0usize, hint: 0usize, valid: false, cdf: Vec.new() }) }
+    for i in 0usize..8usize { slots.push(Slot { showable: false, alt_hint: 0usize, saved: Vec.new(), index: 0usize, hint: 0usize, valid: false, cdf: Vec.new() }) }
     let mut current: Option<Sequence> = None
     let mut remaining = limits.max_output_bytes
     let mut i = 0usize
@@ -3098,11 +3370,35 @@ fn decode_obus(data: [u8], obus: [Av1Obu], limits: MediaLimits,
         let split = f.obu_type == 3u8
         if !split && f.obu_type != 6u8 { return Err(media_err(.UnsupportedFeature, f.offset, 1725u32)) }
         if still && frames.len() != 0usize { return Err(media_err(.InvalidData, f.offset, 1725u32)) }
-        if frames.len() >= limits.max_frames { return Err(media_err(.LimitExceeded, f.offset, 1724u32)) }
+        if shown >= limits.max_frames { return Err(media_err(.LimitExceeded, f.offset, 1724u32)) }
         let mut seq = match current {
             Some(value) => value,
             None => return Err(media_err(.InvalidHeader, f.offset, 1726u32)),
         }
+        if !seq.reduced && f.size > 0usize && data[f.offset] >= 128u8 {
+            if !split || f.size != 1usize || data[f.offset] % 16u8 != 8u8 || seq.id_bits != 0usize {
+                return Err(media_err(.InvalidHeader, f.offset, 2033u32))
+            }
+            let slot = data[f.offset].to_usize() / 16usize % 8usize
+            if !slots[slot].valid || !slots[slot].showable {
+                return Err(media_err(.InvalidData, f.offset, 2034u32))
+            }
+            let source = slots[slot].index
+            if order[source] == limits.max_frames { order[source] = shown }
+            else {
+                let length = frames[source].pixels.len()
+                if length > remaining || frames.len() >= limits.max_frames {
+                    return Err(media_err(.LimitExceeded, f.offset, 1754u32))
+                }
+                remaining -= length
+                let extra = repeat_picture(frames[source])
+                frames.push(take extra)
+                order.push(shown)
+            }
+            shown += 1usize
+            continue
+        }
+        if frames.len() >= limits.max_frames { return Err(media_err(.LimitExceeded, f.offset, 1724u32)) }
         let mut grid = Grid { x: Vec.new(), y: Vec.new(), bits: 0usize, size_bytes: 0usize }
         let header = frame_header(data[f.offset..(f.offset + f.size)], mut seq, split, mut grid, slots.as_slice())?
         let cw = (seq.width + seq.sub - 1usize) / seq.sub
@@ -3127,9 +3423,12 @@ fn decode_obus(data: [u8], obus: [Av1Obu], limits: MediaLimits,
         }
         let frame = picture(data, seq, header, grid, spans.as_slice(), frames.as_slice(), mut slots)?
         frames.push(take frame)
+        order.push(if header.shown { shown } else { limits.max_frames })
+        if header.shown { shown += 1usize }
         pending = false
     }
-    if frames.len() == 0usize || pending { return Err(media_err(.UnsupportedCodec, 0usize, 1726u32)) }
+    if shown == 0usize || pending { return Err(media_err(.UnsupportedCodec, 0usize, 1726u32)) }
+    reorder(mut frames, mut order, shown)
     Ok(frames)
 }
 
@@ -3189,6 +3488,10 @@ pub fn decode_av1_packets(data: [u8], packets: [Av1Packet], width: u32, height: 
         }
     }
     let mut previous = 0usize
+    let mut reduced = false
+    if let Some(config) = first {
+        reduced = config.size > 0usize && (data[config.offset] & 8u8) != 0u8
+    }
     for i in 0usize..packets.len() {
         let packet = packets[i]
         if packet.start < previous || packet.end > data.len() || packet.start >= packet.end {
@@ -3198,6 +3501,7 @@ pub fn decode_av1_packets(data: [u8], packets: [Av1Packet], width: u32, height: 
         let obus = parse_av1_obus(data[packet.start..packet.end], budget)?
         budget.max_chunks -= obus.len()
         let mut seen_frame = false
+        let mut displayed = false
         let mut seen_seq = false
         for j in 0usize..obus.len() {
             let mut entry = obus[j]
@@ -3210,10 +3514,12 @@ pub fn decode_av1_packets(data: [u8], packets: [Av1Packet], width: u32, height: 
                     }
                     first = Some(entry)
                 }
+                reduced = entry.size > 0usize && (data[entry.offset] & 8u8) != 0u8
                 seen_seq = true
             } else if entry.obu_type == 3u8 || entry.obu_type == 6u8 {
-                if seen_frame { return Err(media_err(.UnsupportedFeature, entry.offset, 1768u32)) }
-                if i == 0usize && !seen_seq {
+                if displayed || entry.size == 0usize { return Err(media_err(.InvalidData, entry.offset, 1768u32)) }
+                displayed = reduced || (data[entry.offset] & 144u8) != 0u8
+                if i == 0usize && !seen_seq && !seen_frame {
                     if let Some(prior) = first { units.push(prior) }
                 }
                 seen_frame = true
@@ -3222,12 +3528,12 @@ pub fn decode_av1_packets(data: [u8], packets: [Av1Packet], width: u32, height: 
             }
             units.push(entry)
         }
-        if !seen_frame { return Err(media_err(.Truncated, packet.end, 1770u32)) }
+        if !displayed { return Err(media_err(.Truncated, packet.end, 1770u32)) }
     }
     decode_obus(data, units.as_slice(), limits, width, height, private)
 }
 
-/// Decode an AV01 IVF track containing one displayed keyframe per packet.
+/// Decode an AV01 IVF track containing one displayed picture per packet.
 pub fn decode_av1_ivf(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
     let mut track = Ivf.open(data, [65u8, 86u8, 48u8, 49u8], limits)?
     let mut packets: Vec<Av1Packet> = Vec.new()

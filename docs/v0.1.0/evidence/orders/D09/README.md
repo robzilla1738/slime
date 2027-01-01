@@ -1253,3 +1253,21 @@ time slime test packages/media --offline --no-record --json
 ```
 
 Three 112×104 clipped grids matched the exact independently arranged cell pixels, including 4:2:0, 4:4:4, both field lengths, reversed ID order and a second grid for transparency. Both 4:4:4 outputs agreed with libavif within one code value. All 24 malformed reference, declaration and geometry cases preserved prior output. Locked resolution, prior item, alpha and restoration checks and 19 VM tests passed. Build 21.51 s, driver 3,560,760 bytes (+34,624), new checks 0.71 s, prior controls 4.46 s, VM 3.55 s. Grid cells must be coded AV1 items. Other derivation chains, gain maps, high bit depth and D09 fuzz and speed qualification remain open.
+
+## AV1 alternate references, compound and affine prediction
+
+Proof aaf9e84d, reference and compound implementation 7cde65d6, local warp proof 92446f9c, affine implementation ead7401c. On macOS 27.3.1 arm64 with Slime 0.0.10, Python 3.15.3 and FFmpeg 9.1, the one-picture control passed before implementation and both 17-picture streams stopped at hidden reference headers with code 1744. These passed after compound prediction. The nine-picture case still reached unsupported motion mode 2035. The decoder now estimates and resamples local affine motion per [AV1 §7.10 and §7.11](https://aomediacodec.github.io/av1-spec/). Reference slots keep coded-order indices until an in-place display permutation. Only an explicit repeated display copies a picture and that copy consumes both frame and byte budgets.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_av1_altref.py "$MCLI"
+for t in test_av1_video test_av1_inter test_av1_temporal test_av1_containers; do
+    time python3 -B packages/media/tests/$t.py "$MCLI"
+done
+time slime test packages/media --offline --no-record --json
+```
+
+All 78 displayed pictures across six default random-access SVT-AV1 preset 11 encodes matched libdav1d in both raw OBU and IVF. The five multi-frame cases also repeated the last valid display exactly. All six invalid attempts to display a non-showable key frame preserved previous output. Prior AV1 picture, inter, temporal and container controls passed, including malformed input. Locked resolution and 19 VM tests passed. Build 23.12 s, driver 3,645,976 bytes (+85,216), new proof 12.31 s, earlier controls 4.16 s, VM 3.69 s. Future-reference temporal projection, masked and distance-weighted compounds, OBMC, inter-intra blending, global motion and multiple tiles on predicted pictures remain open along with D09 speed and fuzz qualification.
