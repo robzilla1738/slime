@@ -280,9 +280,19 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("test") {
             let name = self.parse_test_name()?;
+            let seed = if self.eat_sym("(") {
+                let seed = self.expect_ident()?;
+                self.expect_sym(":")?;
+                if !self.eat_kw("u64") {
+                    return Err((line, "expected a u64 test seed".into()));
+                }
+                self.expect_sym(")")?;
+                Some(seed)
+            } else { None };
             let needs = self.parse_cap_clause("needs")?;
             let body = self.parse_block()?;
             return Ok(Item::Test(TestDecl {
+                seed,
                 name,
                 needs,
                 body,
@@ -294,6 +304,7 @@ impl<'a> Parser<'a> {
             let needs = self.parse_cap_clause("needs")?;
             let body = self.parse_block()?;
             return Ok(Item::Property(TestDecl {
+                seed: None,
                 name,
                 needs,
                 body,
@@ -585,7 +596,9 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            let default = if self.eat_sym("=") { Some(self.parse_expr(true)?) } else { None };
             params.push(Param {
+                default,
                 is_mut,
                 is_take,
                 name: pname,
@@ -852,6 +865,11 @@ impl<'a> Parser<'a> {
             self.eat_sym(";");
             return Ok(Stmt::Continue(line));
         }
+        if self.eat_kw("errdefer") {
+            let expr = self.parse_expr(true)?;
+            self.eat_sym(";");
+            return Ok(Stmt::ErrDefer(Box::new(expr), line));
+        }
         if self.eat_kw("defer") {
             let expr = self.parse_expr(true)?;
             self.eat_sym(";");
@@ -869,6 +887,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("for") {
             let var = self.parse_pattern()?;
+            let ty = if self.eat_sym(":") { Some(self.parse_type()?) } else { None };
             if !self.eat_kw("in") {
                 return Err((self.line(), "expected `in` after `for` variable".to_owned()));
             }
@@ -876,6 +895,7 @@ impl<'a> Parser<'a> {
             let iter = self.parse_expr(false)?;
             let body = self.parse_block()?;
             return Ok(Stmt::For {
+                ty,
                 is_mut,
                 var,
                 iter,
@@ -1106,7 +1126,7 @@ impl<'a> Parser<'a> {
             let Some((op, prec)) = self.peek_binop() else {
                 break;
             };
-            if prec < min_prec {
+            if prec < min_prec || (op == ".." && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("]")))) {
                 break;
             }
             let line = self.line();
@@ -1261,8 +1281,33 @@ impl<'a> Parser<'a> {
                 };
                 continue;
             }
+            if self.check_sym("{") && matches!(&expr, Expr::Call { .. }) {
+                let offset = if matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(s)) if s == "mut") { 3 } else { 2 };
+                if matches!(self.peek(offset).map(|t| &t.kind), Some(TokKind::Sym("=>"))) {
+                    self.expect_sym("{")?;
+                    let is_mut = self.eat_kw("mut");
+                    let param = self.parse_pattern()?;
+                    self.expect_sym("=>")?;
+                    let mut body = Vec::new();
+                    while !self.is_eof() && !self.check_sym("}") {
+                        body.push(self.parse_stmt()?);
+                    }
+                    self.expect_sym("}")?;
+                    let closure = Expr::Closure { params: vec![param], body, line };
+                    if let Expr::Call { args, .. } = &mut expr { args.push((is_mut, false, closure)); }
+                    continue;
+                }
+            }
             if self.eat_sym("[") {
-                let idx = self.parse_expr(true)?;
+                let idx = if self.eat_sym("..") {
+                    let hi = if self.check_sym("]") { None } else { Some(Box::new(self.parse_expr(true)?)) };
+                    Expr::OpenRange(None, hi, line)
+                } else {
+                    let lo = self.parse_expr(true)?;
+                    if self.eat_sym("..") {
+                        Expr::OpenRange(Some(Box::new(lo)), None, line)
+                    } else { lo }
+                };
                 self.expect_sym("]")?;
                 expr = Expr::Index(Box::new(expr), Box::new(idx), line);
                 continue;
@@ -1332,9 +1377,20 @@ impl<'a> Parser<'a> {
     fn parse_call_args(&mut self) -> Result<Vec<CallArg>, ParseErr> {
         self.expect_sym("(")?;
         let mut args = Vec::new();
+        let mut fields = Vec::new();
+        let line = self.line();
         while !self.is_eof() && !self.check_sym(")") {
+            if matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym(":"))) {
+                let key = self.expect_ident()?;
+                self.expect_sym(":")?;
+                fields.push((key, self.parse_expr(true)?));
+                if self.eat_sym(",") { continue; }
+                break;
+            }
+            if !fields.is_empty() { return Err((line, "positional argument after record fields".into())); }
             let is_mut = self.eat_kw("mut");
-            let is_take = self.eat_kw("take") || self.eat_kw("move");
+            let modifier = matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(_) | TokKind::Sym("(" | "[")));
+            let is_take = modifier && (self.eat_kw("take") || self.eat_kw("move"));
             let arg = self.parse_expr(true)?;
             args.push((is_mut, is_take, arg));
             if !self.eat_sym(",") {
@@ -1342,6 +1398,9 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_sym(")")?;
+        if !fields.is_empty() {
+            args.push((false, false, Expr::StructLit { path: Vec::new(), fields, base: None, line }));
+        }
         Ok(args)
     }
 
