@@ -3414,3 +3414,35 @@ prop "last draw" (n: u64) {
     assert!(run.check_ok, "{run:?}");
     assert_eq!(run.tests_failed,1,"{run:?}");
 }
+
+#[test]
+fn blood_record_draws() {
+    let source = r#"namespace record_draws
+pub fn draw(mut t: std.Tape) -> u64 {
+    let n = t.uint_span(10, 300)
+    if t.bool() { n } else { n + t.pick(111) }
+}
+test "recorded choices are offsets with advancing cursor" {
+    let t = std.tape.fresh(42u64)
+    let rng: std.rand.Rng = std.rand.seeded(42u64)
+    let first = rng.below(291)
+    let odd = rng.below(2)
+    let expected = 10 + first + if odd != 0 { 0 } else { rng.below(111) }
+    assert draw(mut t) == expected
+    assert t.at == t.draws.len()
+    assert t.draws[0] == first && t.draws[1] == odd
+    assert t.uint_span(0u64, std.u64.MAX) == rng.next()
+}
+"#;
+    let dir = source_tree(
+        "record_draws",
+        &[
+            ("package.blood", "Package { name: \"record_draws\", caps: [] }\n"),
+            ("record_draws.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
