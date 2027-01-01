@@ -1384,3 +1384,52 @@ results for the complete standard math file with the transform probe.
 Open work includes integer vectors, broader vector intrinsics, table
 storage for the physics example, callable values, full corpus and stage
 parity, guarded performance and cross-platform checks.
+
+## Named function values
+
+d37f877f passed its direct control and exposed nine failing cases. These
+included a callback parameter shadowing a local function. The VM called
+the wrong function and returned six instead of ten. e24ec5e4 types
+function values, carries their defining modules and dispatches indirect
+calls. 0f4dd713 adds returned callbacks and generic specialization.
+macOS 27.3.1 arm64, Rust 1.100.1, Slime 0.0.10 seed, Clang 23.1.8 and
+Python 3.15.3.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/named/$d; done
+root=target/z03/named
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/callables.py
+python3 -B compiler/tests/generic_calls.py
+python3 -B compiler/tests/stage_testing.py
+python3 -B compiler/tests/vector_math.py
+# Run from the aggregate worktree with the same absolute Z03_SLIMEC
+python3 -B - <<'PY'
+import subprocess,json,os,glob
+for pattern in ('std/*.slime','packages/*/src/*.slime','examples/*.slime'):
+ files=sorted(glob.glob(pattern));bad=[]
+ for f in files:
+  p=subprocess.run([os.environ['Z03_SLIMEC'],'check',f],capture_output=True,text=True,timeout=8)
+  if p.returncode:
+   bad.append(f)
+   print(f,(p.stdout+p.stderr)[:165])
+ print(len(files)-len(bad),len(files),pattern)
+PY
+```
+
+34 focused methods passed. The builds took 9.350, 4.272 and 3.791
+seconds. Stage two and three C and executables matched byte for byte.
+Stage two grew from 714,952 to 731,512 bytes and generated C grew from
+2,018,294 to 2,037,464 bytes. Track this increase during qualification.
+A preliminary rebuild using the previous stage checked 57/57 standard,
+256/256 package and 8/8 example sources at 1506a7b2. Anonymous closures,
+captures, mutable callback parameters, broader execution, exact stage
+agreement and speed and size qualification remain open.

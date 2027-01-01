@@ -1,0 +1,11 @@
+fn shift(x: i32) -> i32 { x - 5i32 }
+fn triple(x: i32) -> i32 { x * 3i32 }
+fn combine(a: fn(i32) -> i32, b: fn(i32) -> i32, x: i32) -> i32 {
+    a(b(x)) - b(a(x))
+}
+fn main() {
+    assert combine(shift, triple, 5i32) == 10i32
+    assert combine(triple, shift, 5i32) == -10i32
+    assert combine(shift, shift, 5i32) == 0i32
+    print("ok")
+}
