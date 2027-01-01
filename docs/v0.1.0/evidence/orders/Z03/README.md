@@ -2476,3 +2476,42 @@ a successful JSON decode into a new record. Cumulative native coverage
 is 123 of 131 tests in 52 of 57 standard files. Remaining files are
 option, result, vec, HTTP and stream I/O. Imported schemas and the full
 matrix of recursive and owning default layouts remain unqualified.
+
+### Nested callback return inference and optional layouts
+
+Proof `93c07c45`, `915e7400`, `cd36b49f`, `a1ad01dd`.
+Implementation `9965216a`, `81221353`, `1947e01a`. The plain callback
+passed, while optional outputs and slices of optionals failed native
+compilation. A wider Result payload compared equal only because both
+sides truncated. Unpacking and comparing to 4,294,967,303 failed.
+Conflicting branch payloads passed the checker. An intermediate build
+also found duplicate registrations of the runtime string option.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/optional/$d; done
+root=target/z03/optional
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/native_optional_callbacks.py
+python3 -B compiler/tests/native_callback_types.py
+python3 -B compiler/tests/callables.py
+python3 -B compiler/tests/generic_calls.py
+python3 -B compiler/tests/native_optional_storage.py
+```
+
+Same host and tools. Seed, stage two and stage three took 19.24, 9.10
+and 7.50 seconds. Compared to `8daee2f9`, the binary grew from 1,001,576
+to 1,001,672 bytes and C from 2,671,668 to 2,682,283 bytes. The last
+two stages were byte identical. All 30 driver checks passed including
+three E0301 controls. The option and result suites raise cumulative
+standard native coverage to 125 of 131 tests across 54 of 57 files.
+Vector drain, HTTP and stream I/O are still open. Independent review
+of the previous change captured status 126 during child setup.
