@@ -13,7 +13,7 @@ use crate.ast.{
 }
 use crate.resolve.{ResolvedProgram}
 use crate.mir.{lower_assign_op_to_bin}
-use crate.check.{CheckResult, imported_module, is_float_ty, is_int_ty, slice_type, ty_to_str}
+use crate.check.{CheckResult, imported_module, is_float_ty, is_int_ty, math_arity, slice_type, ty_to_str}
 
 struct GenReg {
     vecs: Vec<String>,
@@ -1210,7 +1210,10 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                     if fnm == "println" || fnm == "print" || fnm == "eprintln" { return String.from("()") }
                     match find_fn_sig(cg, fnm, "") {
                         Some(si) => cg.fns[si].ret_ty.clone(),
-                        None => String.from(expected),
+                        None => {
+                            if math_arity(fnm) > 0u32 { return cg.checked.expr_types[cg.mod_off + eu].clone() }
+                            String.from(expected)
+                        }
                     }
                 }
                 .Field => {
@@ -2698,7 +2701,24 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
             }
             match find_fn_sig(cg, fnm, "") {
                 Some(si) => return emit_fn_call(prog, ast, mut cg, si, els, ell),
-                None => return String.from("0"),
+                None => {
+                    if math_arity(fnm) == 0u32 || ell == 0u32 { return String.from("0") }
+                    let first = ast.call_args[els.to_usize()].value
+                    let ty = cg.checked.expr_types[cg.mod_off + first.to_usize()].clone()
+                    let mut call = String.from(fnm)
+                    if ty == "f32" { call.push_str("f") }
+                    call.push_str("(")
+                    let mut i = 0u32
+                    while i < ell {
+                        if i > 0u32 { call.push_str(", ") }
+                        let aid = ast.call_args[(els + i).to_usize()].value
+                        let av = emit_expr(prog, ast, mut cg, aid, ty.as_str())
+                        call.push_str(av.as_str())
+                        i += 1u32
+                    }
+                    call.push_str(")")
+                    return call
+                }
             }
         }
         .Field => {
