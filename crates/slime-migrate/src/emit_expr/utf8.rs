@@ -3,6 +3,7 @@ use super::Emitter;
 
 #[derive(Default)]
 pub(crate) struct TextHelpers {
+    first: bool,
     boundary: bool,
     rfind: bool,
 }
@@ -15,6 +16,50 @@ impl Emitter {
             "String" if !self.custom_string() => Some(format!("{receiver}.as_str()")),
             _ => None,
         }
+    }
+
+    pub(super) fn first_text_item(&mut self, next: &syn::ExprMethodCall) -> Option<String> {
+        if next.method != "next" || !next.args.is_empty() || next.turbofish.is_some() {
+            return None;
+        }
+        let syn::Expr::MethodCall(iter) = super::unwrap_parens(&next.receiver) else {
+            return None;
+        };
+        if iter.turbofish.is_some() {
+            return None;
+        }
+        let method = iter.method.to_string();
+        let kind = match (method.as_str(), iter.args.len()) {
+            ("chars" | "bytes", 0) => None,
+            ("split", 1) => {
+                let ty = self.infer_simple_expr_type(&iter.args[0])?;
+                match self.index.resolve_type_alias(&ty) {
+                    "str" => Some(false),
+                    "char" => Some(true),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let ty = self.infer_simple_expr_type(&iter.receiver)?;
+        let owned = match self.index.resolve_type_alias(&ty) {
+            "str" => false,
+            "String" if !self.custom_string() => true,
+            _ => return None,
+        };
+        let mut recv = self.render_expr(&iter.receiver);
+        if owned {
+            recv = format!("({recv}).as_str()");
+        }
+        let Some(scalar) = kind else {
+            return Some(format!("({recv}).{method}().get(0usize)"));
+        };
+        let mut sep = self.render_expr(&iter.args[0]);
+        if scalar {
+            sep = self.text_pattern("split_once", iter, &sep)?;
+        }
+        self.text_helpers.first = true;
+        Some(format!("Some({}_first({recv}, {sep}))", self.text_prefix))
     }
 
     pub(super) fn text_offset_call(
@@ -48,6 +93,20 @@ impl Emitter {
     pub(crate) fn emit_text_helpers(&mut self) {
         let used = std::mem::take(&mut self.text_helpers);
         let prefix = &self.text_prefix;
+        if used.first {
+            self.out.push_str(&format!(
+                r#"
+@no_alloc
+fn {prefix}_first(text: str, sep: str) -> str from text {{
+    if sep.is_empty() {{ return text[..0usize] }}
+    match text.find(sep) {{
+        Some(at) => text[..at],
+        None => text,
+    }}
+}}
+"#
+            ));
+        }
         if used.boundary {
             self.out.push_str(&format!(
                 r#"

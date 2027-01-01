@@ -2100,6 +2100,9 @@ impl Emitter {
     }
 
     fn render_method_call(&mut self, emc: &syn::ExprMethodCall) -> String {
+        if let Some(first) = self.first_text_item(emc) {
+            return first;
+        }
         if let Some(mapped) = self.map_or(emc) {
             return mapped;
         }
