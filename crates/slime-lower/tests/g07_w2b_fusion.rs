@@ -357,3 +357,102 @@ fn pipe(xs: i32) -> i32 {
     let _ = BTreeMap::<String, String>::new();
     let _ = compile_pipeline_from_source as fn(&str, &str, &str, &BTreeMap<String, String>) -> _;
 }
+
+#[test]
+fn invalid_pipeline_option_literals_fail_closed() {
+    let cases = [
+        (
+            "bad_scan_op",
+            r#"
+fn scan<A, B>(buf: A, op: B) -> A { buf }
+fn pipe(xs: i32) -> i32 { scan(xs, "bogus_op") }
+"#,
+        ),
+        (
+            "bad_scan_bool",
+            r#"
+fn scan<A, B, C>(buf: A, op: B, excl: C) -> A { buf }
+fn pipe(xs: i32) -> i32 { scan(xs, "add", "not_a_bool") }
+"#,
+        ),
+        (
+            "bad_reduce_op",
+            r#"
+fn reduce<A, B>(buf: A, op: B) -> A { buf }
+fn pipe(xs: i32) -> i32 { reduce(xs, "bogus_op") }
+"#,
+        ),
+        (
+            "bad_scatter_conflict",
+            r#"
+fn scatter<A, B, C, D>(vals: A, idx: B, len: C, conflict: D) -> A { vals }
+fn pipe(xs: i32, idx: i32) -> i32 { scatter(xs, idx, 10, "trap_typo") }
+"#,
+        ),
+    ];
+    for (name, src) in cases {
+        let (hir, check) = compile_source(src).expect(name);
+        let mir = lower_to_mir(name, &hir, &check).expect(name);
+        let g = lower_explicit_pipeline(name, &hir, &mir, "pipe").expect(name);
+        assert!(
+            g.nodes.is_empty() && g.final_outputs.is_empty(),
+            "{name} must fail closed (emit no graph node/output) instead of silently defaulting: nodes={:?}",
+            g.nodes
+        );
+    }
+
+    // Alias guard: output BufferId matching external_input BufferId (even with a newer version) must refuse fusion.
+    let src = r#"
+@cpu_gpu
+fn add1(x: i32) -> i32 { x + 1 }
+"#;
+    let (hir, check) = compile_source(src).expect("alias");
+    let mut mir = lower_to_mir("alias_id", &hir, &check).expect("alias");
+    let k = find_fn(&mir, "add1");
+    let s = MirSpan::synthetic();
+    let mut g = ComputeGraph::new("alias_id");
+    let b_in = add_buf(&mut g, "buf", Type::I32, BufferLifetime::Input);
+    let b_out = add_buf(&mut g, "out", Type::I32, BufferLifetime::Output);
+    g.mark_input(b_in);
+    g.mark_output(b_out);
+    let b_t = add_buf(&mut g, "mid", Type::I32, BufferLifetime::Transient);
+    g.add_node(GraphNode {
+        id: NodeId(0),
+        name: "n0".into(),
+        step: StepId(0),
+        op: GraphOp::Map { kernel: k, input: b_in, uniforms: vec![] },
+        inputs: vec![EdgeAccess::read(b_in, s)],
+        outputs: vec![EdgeAccess::write(b_t, s)],
+        after: vec![],
+        shape: BufferShape::Dynamic1D { max_len: None },
+        layout: BufferLayoutKind::Std430,
+        numeric: NumericPolicy::default(),
+        ordering: OrderingPolicy::Elementwise,
+        traps: TrapPolicy::default(),
+        purity: PurityContract::Pure,
+        lifetime: BufferLifetime::Transient,
+        span: s,
+    });
+    g.add_node(GraphNode {
+        id: NodeId(0),
+        name: "n1".into(),
+        step: StepId(0),
+        op: GraphOp::Map { kernel: k, input: b_t, uniforms: vec![] },
+        inputs: vec![EdgeAccess::read(b_t, s)],
+        outputs: vec![EdgeAccess::write(b_out, s)],
+        after: vec![NodeId(0)],
+        shape: BufferShape::Dynamic1D { max_len: None },
+        layout: BufferLayoutKind::Std430,
+        numeric: NumericPolicy::default(),
+        ordering: OrderingPolicy::Elementwise,
+        traps: TrapPolicy::default(),
+        purity: PurityContract::Pure,
+        lifetime: BufferLifetime::Output,
+        span: s,
+    });
+    let mut plan = plan_execution(&g, &mir, &ExecutionLimits::default(), &PlanOptions::default()).expect("alias plan");
+    // Synthetically test `synthesize_fused_mir` guard directly with differing versions of the same BufferId.
+    plan.stages[0].external_inputs = vec![b_in];
+    plan.stages[0].outputs = vec![BufferHandle::new(b_in.id, 1)];
+    assert!(synthesize_fused_mir(&g, &mut mir, &mut plan).is_empty(), "same BufferId alias must refuse fusion");
+}

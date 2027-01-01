@@ -36,11 +36,11 @@ pub fn synthesize_fused_mir(
         if stage.requires_trap_deferral {
             continue;
         }
-        // Alias-conflict guard: never fuse a stage whose output handle also appears in inputs.
+        // Alias-conflict guard: never fuse a stage whose output buffer ID also appears in inputs.
         if stage
             .outputs
             .iter()
-            .any(|o| stage.external_inputs.contains(o))
+            .any(|o| stage.external_inputs.iter().any(|i| i.id == o.id))
         {
             continue;
         }

@@ -138,3 +138,10 @@ cargo clippy --locked --offline --no-deps -p slime-mir -p slime-lower --lib --te
 
 - `crates/slime-vm/src/compute_graph_plan.rs` was outside Wave 2B exclusive ownership and remained untouched; it continues to dispatch `stage.fused_mir_fn` inside `StageKind::Elementwise`, while `Filter`/`Reduce`/`PrefixScan`/`Scatter` synthesized MIR functions are verified directly in `slime_vm` via `g07_w2b_fusion.rs`. Wiring `execute_planned_graph` to call `fused_mir_fn` for `Filter`/`Reduce`/`PrefixScan`/`Scatter` stages is a clean follow-up.
 - Added `#[allow(clippy::too_many_arguments)]` on `inline_cb_call` in `fuse_mir.rs` matching existing style in `plan.rs` and `compute_graph.rs`.
+
+### Round 2 review fixes
+
+- **`crates/slime-lower/src/compute_graph.rs`:** replaced all 8 `.and_then(parse_*).unwrap_or(...)` sites on optional `scan`/`reduce`/`scatter` arguments (both method and free-call forms) with strict `match` returning `None` (`?`) when an argument is present and invalid, eliminating silent fallback to `Add` / `exclusive = false` / `0` / `KeepLast`.
+- **`crates/slime-mir/src/graph/fuse_mir.rs`:** strengthened the alias-conflict guard from `BufferHandle` equality to `BufferId` equality (`o.id == i.id`) across differing versions.
+- **`crates/slime-lower/tests/g07_w2b_fusion.rs`:** added `invalid_pipeline_option_literals_fail_closed` verifying `scan(xs, "bogus_op")`, `scan(xs, "add", "not_a_bool")`, `reduce(xs, "bogus_op")`, and `scatter(xs, idx, 10, "trap_typo")` emit no node/output, and verifying differing-version `BufferId` aliases refuse `synthesize_fused_mir`.
+- Re-verified: `g07_w2b_fusion` **4/4 PASS** (`0.01s`), `g07_fusion_and_memory` **6/6**, `g07_review_adversarial` **6/6**, `g07_review_birch_adversarial` **4/4**, and `cargo clippy --locked --offline --no-deps -p slime-mir -p slime-lower --lib --test g07_w2b_fusion -- -D warnings` **0 warnings, 0 errors**.

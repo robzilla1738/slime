@@ -396,20 +396,35 @@ fn lower_pipeline_expr(
                     return Some(emit_filter_node(graph, mir, predicate, input, uniforms, step, prev_node, span));
                 }
                 "scan" => {
-                    let op = args.first().and_then(|a| parse_scan_reduce_op(&a.value)).unwrap_or(ScanReduceOp::Add);
-                    let exclusive = args.get(1).and_then(|a| parse_bool_literal(&a.value)).unwrap_or(false);
+                    let op = match args.first() {
+                        Some(a) => parse_scan_reduce_op(&a.value)?,
+                        None => ScanReduceOp::Add,
+                    };
+                    let exclusive = match args.get(1) {
+                        Some(a) => parse_bool_literal(&a.value)?,
+                        None => false,
+                    };
                     return Some(emit_scan_node(graph, input, op, exclusive, step, prev_node, span));
                 }
                 "reduce" => {
-                    let op = args.first().and_then(|a| parse_scan_reduce_op(&a.value)).unwrap_or(ScanReduceOp::Add);
+                    let op = match args.first() {
+                        Some(a) => parse_scan_reduce_op(&a.value)?,
+                        None => ScanReduceOp::Add,
+                    };
                     return Some(emit_reduce_node(graph, input, op, step, prev_node, span));
                 }
                 "scatter" if !args.is_empty() => {
                     let indices = resolve_or_lower_buf_expr(
                         hir, mir, &args[0].value, graph, env, step, prev_node, visiting,
                     )?;
-                    let target_len = args.get(1).and_then(|a| parse_u64_literal(&a.value)).unwrap_or(0);
-                    let conflict = args.get(2).and_then(|a| parse_scatter_conflict(&a.value)).unwrap_or(ScatterConflict::KeepLast);
+                    let target_len = match args.get(1) {
+                        Some(a) => parse_u64_literal(&a.value)?,
+                        None => 0,
+                    };
+                    let conflict = match args.get(2) {
+                        Some(a) => parse_scatter_conflict(&a.value)?,
+                        None => ScatterConflict::KeepLast,
+                    };
                     return Some(emit_scatter_node(graph, input, indices, target_len, conflict, step, prev_node, span));
                 }
                 _ => return None,
@@ -476,15 +491,24 @@ fn lower_pipeline_expr(
             let input = resolve_or_lower_buf_expr(
                 hir, mir, &args.first()?.value, graph, env, step, prev_node, visiting,
             )?;
-            let op = args.get(1).and_then(|a| parse_scan_reduce_op(&a.value)).unwrap_or(ScanReduceOp::Add);
-            let exclusive = args.get(2).and_then(|a| parse_bool_literal(&a.value)).unwrap_or(false);
+            let op = match args.get(1) {
+                Some(a) => parse_scan_reduce_op(&a.value)?,
+                None => ScanReduceOp::Add,
+            };
+            let exclusive = match args.get(2) {
+                Some(a) => parse_bool_literal(&a.value)?,
+                None => false,
+            };
             Some(emit_scan_node(graph, input, op, exclusive, step, prev_node, span))
         }
         "reduce" | "pipeline_reduce" => {
             let input = resolve_or_lower_buf_expr(
                 hir, mir, &args.first()?.value, graph, env, step, prev_node, visiting,
             )?;
-            let op = args.get(1).and_then(|a| parse_scan_reduce_op(&a.value)).unwrap_or(ScanReduceOp::Add);
+            let op = match args.get(1) {
+                Some(a) => parse_scan_reduce_op(&a.value)?,
+                None => ScanReduceOp::Add,
+            };
             Some(emit_reduce_node(graph, input, op, step, prev_node, span))
         }
         "scatter" | "pipeline_scatter" => {
@@ -494,14 +518,14 @@ fn lower_pipeline_expr(
             let indices = resolve_or_lower_buf_expr(
                 hir, mir, &args.get(1)?.value, graph, env, step, prev_node, visiting,
             )?;
-            let target_len = args
-                .get(2)
-                .and_then(|a| parse_u64_literal(&a.value))
-                .unwrap_or(0);
-            let conflict = args
-                .get(3)
-                .and_then(|a| parse_scatter_conflict(&a.value))
-                .unwrap_or(ScatterConflict::KeepLast);
+            let target_len = match args.get(2) {
+                Some(a) => parse_u64_literal(&a.value)?,
+                None => 0,
+            };
+            let conflict = match args.get(3) {
+                Some(a) => parse_scatter_conflict(&a.value)?,
+                None => ScatterConflict::KeepLast,
+            };
             Some(emit_scatter_node(graph, values, indices, target_len, conflict, step, prev_node, span))
         }
         "render" | "pipeline_render" => {
