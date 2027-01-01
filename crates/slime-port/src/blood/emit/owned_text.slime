@@ -68,8 +68,7 @@ impl _BloodText {
 
 fn _blood_decode(bytes: [u8]) -> Result<_BloodText, Malformed> {
     if let Some(text) = str.view_utf8(bytes) { return Ok(_BloodText.from_str(text)) }
-    let Err(e) = _blood_validate_utf8(bytes, 0usize, bytes.len()) else { assert false; return Err(Malformed { at: 0u64 }) }
-    Err(Malformed { at: e.byte_offset })
+    Err(_blood_malformed(bytes,0usize))
 }
 
 struct _BloodOptionalText { present: bool, text: _BloodText }

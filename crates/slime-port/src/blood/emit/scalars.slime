@@ -4,7 +4,7 @@ struct _BloodDecoded { c: u32, len: u64 }
 fn _blood_decode_at(bytes: [u8], offset: u64) -> Result<_BloodDecoded, Malformed> {
     if offset >= bytes.len().to_u64() { return Err(Malformed { at: bytes.len().to_u64() }) }
     let mut it = _BloodUtf8Iter.new(offset.to_usize(), bytes.len(), .Strict)
-    let Some(Ok(scalar)) = it.next_scalar(bytes) else { return Err(Malformed { at: offset }) }
+    let Some(Ok(scalar)) = it.next_scalar(bytes) else { return Err(_blood_malformed(bytes,offset.to_usize())) }
     Ok(_BloodDecoded { c: scalar, len: it.pos.to_u64() - offset })
 }
 

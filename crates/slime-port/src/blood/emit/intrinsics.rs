@@ -571,13 +571,12 @@ impl BloodCtx<'_> {
                 ));
             }
             ("std.bytes", "validate_utf8", [x]) => {
-                self.declare_utf8_decode();
+                self.declare_malformed_utf8();
                 self.declare(
                     "checked_utf8",
                     "fn _blood_valid_utf8(bytes:[u8]) -> Result<(), Malformed> {
-    match _blood_validate_utf8(bytes,0usize,bytes.len()) {
-        Ok(_) => Ok(()), Err(e) => Err(Malformed { at:e.byte_offset }),
-    }
+    if let Some(_) = str.view_utf8(bytes) { return Ok(()) }
+    Err(_blood_malformed(bytes,0usize))
 }",
                 );
                 return Some(format!(

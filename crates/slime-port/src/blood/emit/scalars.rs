@@ -84,7 +84,7 @@ impl BloodCtx<'_> {
         self.render_expr(expr, Some("u32"))
     }
     fn declare_scalars(&mut self) {
-        self.standard_error("std.Malformed");
+        self.declare_malformed_utf8();
         self.required
             .insert("std.utf8.Utf8SliceIter".into(), "_BloodUtf8Iter".into());
         self.required.insert(

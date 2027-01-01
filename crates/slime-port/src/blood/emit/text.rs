@@ -53,12 +53,28 @@ impl BloodCtx<'_> {
         format!("Result<{text}, Malformed>")
     }
 
-    pub(super) fn declare_utf8_decode(&mut self) {
+    pub(super) fn declare_malformed_utf8(&mut self) {
         self.standard_error("std.Malformed");
-        self.required.insert(
-            "std.utf8.validate_utf8_slice".into(),
-            "_blood_validate_utf8".into(),
+        self.required
+            .insert("std.utf8.Utf8Decoder".into(), "_BloodUtf8Decoder".into());
+        // Slime tracks the start of a bad sequence. Blood reports the
+        // first rejected continuation byte or the EOF position.
+        self.declare(
+            "malformed_utf8",
+            "fn _blood_malformed(bytes:[u8], start:usize) -> Malformed {
+    let mut decoder = _BloodUtf8Decoder.new(.Strict)
+    for i in start..bytes.len() {
+        if let .Invalid(_) = decoder.feed_byte(bytes[i].to_u32()) {
+            return Malformed { at:i.to_u64() }
+        }
+    }
+    Malformed { at:bytes.len().to_u64() }
+}",
         );
+    }
+
+    pub(super) fn declare_utf8_decode(&mut self) {
+        self.declare_malformed_utf8();
         if self.compact_text {
             return;
         }
@@ -66,8 +82,7 @@ impl BloodCtx<'_> {
             "decode",
             "fn _blood_decode(bytes: [u8]) -> Result<String, Malformed> {
     if let Some(text) = str.view_utf8(bytes) { return Ok(String.from(text)) }
-    let Err(e) = _blood_validate_utf8(bytes, 0usize, bytes.len()) else { assert false; return Err(Malformed { at: 0u64 }) }
-    Err(Malformed { at: e.byte_offset })
+    Err(_blood_malformed(bytes,0usize))
 }",
         );
     }
