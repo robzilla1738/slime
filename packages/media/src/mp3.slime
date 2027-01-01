@@ -1126,7 +1126,11 @@ pub fn decode_mp3(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaErro
     }
     let audio_frames = if info.has_xing && info.frame_count > 0usize { info.frame_count - 1usize } else { info.frame_count }
     let est_samples = checked_mul_u64(audio_frames.to_u64(), 1152u64, info.audio_offset)?
-    let est_bytes = checked_mul_u64(checked_mul_u64(est_samples, info.channels.to_u64(), 0usize)?, 4u64, 0usize)?
+    let est_total_samples = checked_mul_u64(est_samples, info.channels.to_u64(), info.audio_offset)?
+    if est_total_samples > limits.max_samples {
+        return Err(media_err(.LimitExceeded, info.audio_offset, 1146u32))
+    }
+    let est_bytes = checked_mul_u64(est_total_samples, 4u64, info.audio_offset)?
     if est_bytes > limits.max_output_bytes.to_u64() {
         return Err(media_err(.LimitExceeded, info.audio_offset, 1144u32))
     }
@@ -1158,6 +1162,9 @@ pub fn decode_mp3(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaErro
         let hdr = parse_mp3_frame_header(data, pos)?
         if hdr.version != 1u8 || hdr.layer != 3u8 {
             return Err(media_err(.UnsupportedFeature, pos, 1145u32))
+        }
+        if hdr.channels != info.channels || hdr.sample_rate != info.sample_rate {
+            return Err(media_err(.UnsupportedFeature, pos, 1147u32))
         }
         let next_pos = checked_add_usize(pos, hdr.frame_bytes, pos)?
         if next_pos > end {

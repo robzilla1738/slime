@@ -471,3 +471,9 @@ python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 - MPEG-2 / MPEG-2.5 Layer III and MPEG Layer I / II remain explicit `UnsupportedFeature`.
 - AV1, Opus, H.264, HEVC, VP9 frame synthesis, VP8 inter-frames, fancy triangle chroma upsampling, 1B-iteration fuzzing, and official conformance suites remain open.
 - Linux and Windows runs of `test_w4g_d09.py` remain open.
+
+### Round 2 Fixes (`#745` Review Findings)
+
+- `packages/media/src/mp3.slime`: rejected mid-stream channel or sample-rate changes (`hdr.channels != info.channels || hdr.sample_rate != info.sample_rate` -> `UnsupportedFeature` `code=1147`) preventing mono-to-stereo `max_output_bytes` bypass and frame-label corruption, and enforced `limits.max_samples` (`code=1146`) on `est_samples * info.channels`.
+- `packages/media/tests/test_w4g_d09.py`: added `mp3-switch-ch` (44.1 kHz mono + stereo) and `mp3-switch-sr` (44.1 kHz + 48 kHz stereo) negative controls (`9/9` negative controls total).
+- Re-verified (`exit 0`, macOS `arm64`, `slime 0.0.10`, `media_cli` `1,237,352 B` raw / `959,448 B` code, `slime.lock` updated): `slime check packages/media --offline` (`0 errors`), `slime test packages/media` (`1/1`, `100.819 ms`), `test_w4g_d09.py` (`ALL WAVE 4G D09 TESTS PASSED`, `9/9` neg controls), `ecosystem_audit.py --strict-trusted` (`66/66`, `0` failed, `121` tests), `swarm.py verify --against origin/v0.1.0/integration` clean.

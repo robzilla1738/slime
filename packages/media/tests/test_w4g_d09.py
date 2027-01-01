@@ -200,7 +200,24 @@ def test_mp3_decoder(cli: str, tmp: Path) -> None:
     write_wav_s16(wav48, 48000, 1, [0] * 4096)
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(wav48), "-c:a", "mp2", "-b:a", "128k", str(tmp / "l2.mp2")], check=True)
     expect_err(cli, tmp, ["mp3-decode", "l2.mp2", "x.pcm"], "UnsupportedFeature", "mp3-layer2")
-    print("PASS mp3-decoder: 4/4 real MP3s match ffmpeg & CoreAudio afconvert + 7/7 neg controls")
+
+    # Mid-stream channel / sample-rate switches -> UnsupportedFeature
+    def raw_mp3_frame(sr: int, ch: int, br_idx: int) -> bytes:
+        sr_idx = {44100: 0, 48000: 1, 32000: 2}[sr]
+        br_kbps = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320][br_idx]
+        frame_len = (144 * br_kbps * 1000) // sr
+        mode = 3 if ch == 1 else 0
+        hdr = bytes([0xFF, 0xFB, (br_idx << 4) | (sr_idx << 2), mode << 6])
+        return hdr + b"\x00" * (frame_len - 4)
+
+    f_m44 = raw_mp3_frame(44100, 1, 9)
+    f_s44 = raw_mp3_frame(44100, 2, 9)
+    f_s48 = raw_mp3_frame(48000, 2, 9)
+    (tmp / "switch_ch.mp3").write_bytes(f_m44 + f_s44)
+    expect_err(cli, tmp, ["mp3-decode", "switch_ch.mp3", "x.pcm"], "UnsupportedFeature", "mp3-switch-ch")
+    (tmp / "switch_sr.mp3").write_bytes(f_s44 + f_s48)
+    expect_err(cli, tmp, ["mp3-decode", "switch_sr.mp3", "x.pcm"], "UnsupportedFeature", "mp3-switch-sr")
+    print("PASS mp3-decoder: 4/4 real MP3s match ffmpeg & CoreAudio afconvert + 9/9 neg controls")
 
 
 def make_ttf(tables: list[tuple[bytes, bytes]]) -> bytes:
