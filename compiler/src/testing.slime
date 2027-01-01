@@ -1,5 +1,5 @@
 //! VM test discovery, seeded inputs and structured failure reports.
-use crate.backend_vm.{Val, clone_val, run_test, val_int, val_uint, val_bool, val_unit, val_to_string}
+use crate.backend_vm.{VmResult, Val, clone_val, run_test, val_int, val_uint, val_bool, val_unit, val_to_string}
 use crate.integer.{bits, product, wrapping_sum}
 use crate.mir.{MirModule}
 use crate.token.{push_json_str}
@@ -92,7 +92,56 @@ fn describe(m: MirModule, fi: usize, args: [Val]) -> String {
     out
 }
 
-fn shrink(m: MirModule, fi: usize, mut args: Vec<Val>, mut result: Outcome) {
+pub fn push_arg_nul(mut buf: Vec<u8>, s: str) {
+    let b = s.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        buf.push(b[i])
+        i += 1usize
+    }
+    buf.push(0u8)
+}
+
+// One child per test or generated input isolates traps and process state.
+// Numeric ordinals keep display names and user strings out of argv dispatch.
+fn attempt(m: MirModule, fi: usize, mut args: Vec<Val>, binary: str, ordinal: usize) -> VmResult uses { Process } {
+    if binary.len() == 0usize { return run_test(m, fi, mut args) }
+    let mut result = VmResult { ok: false, ret: 0i64, stdout: String.new(), error: String.new() }
+    let mut index = String.new()
+    index.push_u64_dec(ordinal.to_u64())
+    let mut buf: Vec<u8> = Vec.new()
+    push_arg_nul(mut buf, index.as_str())
+    for i in 0usize..args.len() {
+        push_arg_nul(mut buf, val_to_string(clone_val(args[i])).as_str())
+    }
+    let Ok(scope) = Process.child_scope_open() else {
+        result.error = String.from("failed to create test scope")
+        return result
+    }
+    match Process.child_run_piped(scope, binary, buf.as_slice(), "".as_bytes(), 30000u64, 1048576u64) {
+        Ok(pipe) => {
+            let code = Process.child_pipe_exit_code(pipe)
+            result.ok = code == 0
+            result.stdout = Process.child_pipe_stdout(pipe)
+            if !result.ok {
+                result.error = Process.child_pipe_stderr(pipe)
+                if result.error.len() == 0usize {
+                    if code < 0 { result.error.push_str("invalid native test handle") }
+                    else {
+                        result.error.push_str("native test exited with status ")
+                        result.error.push_u64_dec(code.to_u64())
+                    }
+                }
+            }
+            let _ = Process.child_pipe_free(pipe)
+        }
+        Err(_) => { result.error = String.from("failed to execute native test") }
+    }
+    let _ = Process.child_scope_close(scope, 1000u64)
+    result
+}
+
+fn shrink(m: MirModule, fi: usize, mut args: Vec<Val>, mut result: Outcome, binary: str, ordinal: usize) uses { Process } {
     result.original = describe(m, fi, args.as_slice())
     let mut i = 0usize
     while i < args.len() {
@@ -108,7 +157,7 @@ fn shrink(m: MirModule, fi: usize, mut args: Vec<Val>, mut result: Outcome) {
                 let raw = if old.i < 0i64 { ~(~old.i).to_u64() } else { old.i.to_u64() }
                 args[i] = val_uint(if zero { 0u64 } else { raw >> 1u32 })
             } else { args[i] = val_int(n) }
-            let smaller = run_test(m, fi, mut args)
+            let smaller = attempt(m, fi, mut args, binary, ordinal)
             if !smaller.ok && smaller.error == result.error { result.steps += 1u64 }
             else {
                 args[i] = old
@@ -121,7 +170,7 @@ fn shrink(m: MirModule, fi: usize, mut args: Vec<Val>, mut result: Outcome) {
     result.minimal = describe(m, fi, args.as_slice())
 }
 
-fn execute(m: MirModule, fi: usize, cases: u64, seed: u64) -> Outcome {
+fn execute(m: MirModule, fi: usize, cases: u64, seed: u64, binary: str, ordinal: usize) -> Outcome uses { Process } {
     let arity = m.funcs[fi].param_count.to_usize()
     let limit = if arity == 0usize { 1u64 } else { cases }
     let mut result = Outcome {
@@ -147,12 +196,12 @@ fn execute(m: MirModule, fi: usize, cases: u64, seed: u64) -> Outcome {
             i += 1usize
         }
         result.cases += 1u64
-        let run = run_test(m, fi, mut args)
+        let run = attempt(m, fi, mut args, binary, ordinal)
         if arity == 0usize { result.output.push_str(run.stdout.as_str()) }
         if !run.ok {
             result.passed = false
             result.error = run.error.clone()
-            if arity != 0usize { shrink(m, fi, mut args, mut result) }
+            if arity != 0usize { shrink(m, fi, mut args, mut result, binary, ordinal) }
             break
         }
     }
@@ -190,7 +239,7 @@ fn selected(label: str, filters: [String]) -> bool {
     false
 }
 
-pub fn run_suite(m: MirModule, file: str, filters: [String], cases: u64, seed: u64, json: bool) -> Suite {
+pub fn run_suite(m: MirModule, file: str, filters: [String], cases: u64, seed: u64, json: bool, binary: str) -> Suite uses { Process } {
     let mut out = String.new()
     let mut failed = 0usize
     let mut count = 0usize
@@ -200,7 +249,7 @@ pub fn run_suite(m: MirModule, file: str, filters: [String], cases: u64, seed: u
         let label = m.tests[i].name.clone()
         i += 1usize
         if !selected(label.as_str(), filters) { continue }
-        let result = execute(m, fi, cases, seed)
+        let result = execute(m, fi, cases, seed, binary, i - 1usize)
         if json {
             if count > 0usize { out.push_str(",") }
             json_result(mut out, label.as_str(), m.funcs[fi].param_count != 0u32, result)
@@ -220,7 +269,9 @@ pub fn run_suite(m: MirModule, file: str, filters: [String], cases: u64, seed: u
     if json {
         let mut report = String.from("{\"file\":")
         push_json_str(mut report, file)
-        report.push_str(",\"backend\":\"vm\",\"passed\":"); report.push_u64_dec((count - failed).to_u64())
+        report.push_str(",\"backend\":\"")
+        report.push_str(if binary.len() == 0usize { "vm" } else { "native" })
+        report.push_str("\",\"passed\":"); report.push_u64_dec((count - failed).to_u64())
         report.push_str(",\"failed\":"); report.push_u64_dec(failed.to_u64())
         report.push_str(",\"executed\":"); report.push_u64_dec(count.to_u64())
         report.push_str(",\"reused\":0,\"tests\":["); report.push_str(out.as_str()); report.push_str("]}\n")

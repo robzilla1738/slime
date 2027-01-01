@@ -653,6 +653,21 @@ fn callback_hint(ast: Ast, item: usize, index: usize, previous: [String]) -> Str
     specialize_type(ast, item, args.as_slice(), raw.as_str())
 }
 
+fn method_argument_hint(prog: ResolvedProgram, ast: Ast, ctx: CheckCtx, symbol: usize, eu: usize, index: usize, owner: str) -> String {
+    let Some(mi) = find_mod_idx(prog, prog.syms[symbol].mod_name.as_str()) else { return String.from("unknown") }
+    let item = prog.syms[symbol].item_id.to_usize()
+    let first = prog.mods[mi].ast.items[item].params_start.to_usize()
+    let mut previous: Vec<String> = Vec.new()
+    if prog.mods[mi].ast.items[item].params_len > 0u32 && prog.mods[mi].ast.params[first].is_self {
+        previous.push(String.from(owner))
+    }
+    for i in 0usize..index {
+        let arg = ast.call_args[ast.exprs[eu].list_start.to_usize() + i].value
+        previous.push(ctx.expr_tys[ctx.ty_off + arg.to_usize()].clone())
+    }
+    callback_hint(prog.mods[mi].ast, item, previous.len(), previous.as_slice())
+}
+
 fn callable_type(ast: Ast, item: usize) -> String {
     let mut ty = String.from("fn<")
     ty.push_str(ty_to_str(ast, ast.items[item].ret_ty).as_str())
@@ -1077,16 +1092,19 @@ fn receiver_symbol(prog: ResolvedProgram, current: usize, ty: str, method: str) 
         // Built-ins can have a local inherent extension, e.g. Result.trace.
         None => String.from(head),
     }
+    let mut candidate: Option<usize> = None
     let mut i = 0usize
     while i < prog.syms.len() {
         let method_kind = match prog.syms[i].kind { .Method => true, _ => false }
         if method_kind && prog.syms[i].owner == owner &&
             prog.syms[i].mod_name == prog.mods[mi].name && prog.syms[i].name.as_str() == method {
-            return Some(i)
+            let item = prog.syms[i].item_id.to_usize()
+            if prog.mods[mi].ast.items[item].impl_trait == NO_NODE { return Some(i) }
+            if candidate.is_none() { candidate = Some(i) }
         }
         i += 1usize
     }
-    None
+    candidate
 }
 
 /// Multiple source types can convert into the same error. Keep the exact
@@ -1094,7 +1112,7 @@ fn receiver_symbol(prog: ResolvedProgram, current: usize, ty: str, method: str) 
 pub fn method_leaf(ast: Ast, item: usize) -> String {
     let mut name = ast.items[item].name.clone()
     let trait_ty = ast.items[item].impl_trait
-    if trait_ty != NO_NODE && ast.tys[trait_ty.to_usize()].name == "From" && name == "from" {
+    if trait_ty != NO_NODE {
         name.push_str("#")
         name.push_u64_dec(item.to_u64())
     }
@@ -2559,6 +2577,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             let hint = if pushing { generic_inner(base_ty.as_str()) } else if arithmetic || float_method(base_ty.as_str(), etext.as_str()) { base_ty.as_str() } else { fallback.as_str() }
             let keyed = base_ty.starts_with("Map<") || base_ty.starts_with("Set<")
             let mut storage: Vec<String> = Vec.new()
+            let method_site = receiver_symbol(prog, ctx.caller_mod, base_ty.as_str(), etext.as_str())
             let table_result = if base_ty.starts_with("table<") {
                 table_signature(generic_inner(base_ty.as_str()), etext.as_str(), mut storage)
             } else { None }
@@ -2576,9 +2595,16 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
             while ai < ae {
                 let i = ai - els.to_usize()
-                let param = if i < fields.len() { fields[i].as_str() } else if i < storage.len() { storage[i].as_str() } else { hint }
-                let actual = check_expr(prog, ast, mut ctx, ast.call_args[ai].value, param)
                 let arg = ast.call_args[ai].value
+                let mut contextual = String.new()
+                if match ast.exprs[arg.to_usize()].kind { .Closure => true, _ => false } {
+                    if let Some(symbol) = method_site {
+                        contextual = method_argument_hint(prog, ast, ctx, symbol, eu, i, base_ty.as_str())
+                    }
+                }
+                let param = if i < fields.len() { fields[i].as_str() } else if i < storage.len() { storage[i].as_str() }
+                    else if contextual.starts_with("fn<") { contextual.as_str() } else { hint }
+                let actual = check_expr(prog, ast, mut ctx, arg, param)
                 if i < storage.len() {
                     if ((etext == "pair_mut" && i == 2usize) || (etext == "with_mut" && i == 1usize)) && actual.starts_with("fn<") {
                         let signature = split_top_comma(generic_inner(actual.as_str()))
@@ -2610,7 +2636,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 None => {}
             }
             let m = etext.as_str()
-            match receiver_symbol(prog, ctx.caller_mod, base_ty.as_str(), m) {
+            match method_site {
                 Some(symbol) => {
                     ty = check_method(prog, ast, mut ctx, eu, symbol, base_ty.as_str(), expected)
                     set_expr_ty(mut ctx, eid, ty.as_str())
