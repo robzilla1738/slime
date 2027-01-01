@@ -13,6 +13,7 @@ struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
     pending_gt: bool,
+    loop_params: Vec<(String, TypeExpr)>,
 }
 
 /// Parses a Blood token stream into a `BloodFile`.
@@ -21,6 +22,7 @@ pub fn parse(toks: &[Token]) -> Result<BloodFile, (usize, String)> {
         toks,
         pos: 0,
         pending_gt: false,
+        loop_params: Vec::new(),
     };
     let mut file = BloodFile {
         uses_workers: may_start_worker(toks),
@@ -997,6 +999,9 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Break(value.map(Box::new),line));
         }
         if self.eat_kw("continue") {
+            if !self.loop_params.is_empty() && self.line() == line && self.check_sym("(") {
+                return self.parse_loop_step(line);
+            }
             self.eat_sym(";");
             return Ok(Stmt::Continue(line));
         }
@@ -1048,7 +1053,8 @@ impl<'a> Parser<'a> {
                 line,
             });
         }
-        if self.eat_kw("loop") {
+        if self.check_kw("loop") && !self.peek(1).is_some_and(|t|matches!(t.kind,TokKind::Sym("("))) {
+            self.pos += 1;
             let body = self.parse_block()?;
             return Ok(Stmt::While {
                 cond: Expr::Bool(true, line),
@@ -1654,7 +1660,62 @@ impl<'a> Parser<'a> {
         Ok((is_mut, false, Expr::Closure { params, body, line }))
     }
 
+    // Blood's loop parameters are fresh state at each iteration. A
+    // value-returning Slime loop and scoped locals preserve the break
+    // result without introducing a default value or extra allocation.
+    fn parse_state_loop(&mut self, line:usize) -> Result<Expr,ParseErr> {
+        self.expect_sym("(")?;
+        let mut bindings=Vec::new();
+        let mut params=Vec::new();
+        while !self.check_sym(")") {
+            let at=self.line();
+            let name=self.expect_ident()?;
+            self.expect_sym(":")?;
+            let ty=self.parse_type()?;
+            self.expect_sym("=")?;
+            let init=self.parse_expr(true)?;
+            params.push((name.clone(),ty.clone()));
+            bindings.push(Stmt::Let{pat:Pattern::Ident(name),ty:Some(ty),init,fallback:None,line:at});
+            if !self.eat_sym(","){break}
+        }
+        self.expect_sym(")")?;
+        let outer=std::mem::replace(&mut self.loop_params,params);
+        let body=self.parse_block();
+        self.loop_params=outer;
+        bindings.push(Stmt::While{cond:Expr::Bool(true,line),body:body?,line});
+        Ok(Expr::Block(bindings,line))
+    }
+
+    fn parse_loop_step(&mut self,line:usize)->Result<Stmt,ParseErr>{
+        let args=self.parse_call_args()?;
+        self.eat_sym(";");
+        if args.len()!=self.loop_params.len() {
+            return Err((line,"continue expects one value per loop parameter".into()));
+        }
+        // Every next value sees the old state, even in a cycle such as
+        // continue(b,a). Evaluate each once before writing any parameter.
+        let mut prefix=format!("_blood_next_{}_",self.pos);
+        while self.toks.iter().any(|tok|matches!(&tok.kind,TokKind::Ident(name) if name.starts_with(&prefix))){
+            prefix.push('_');
+        }
+        let mut steps=Vec::new();
+        let mut updates=Vec::new();
+        for (i,((name,ty),(_,_,init))) in self.loop_params.iter().zip(args).enumerate(){
+            let tmp=format!("{prefix}{i}");
+            steps.push(Stmt::Let{pat:Pattern::Ident(tmp.clone()),ty:Some(ty.clone()),init,fallback:None,line});
+            updates.push(Stmt::Assign{target:Expr::Ident(name.clone(),line),op:"=",value:Expr::Ident(tmp,line),line});
+        }
+        steps.extend(updates);
+        steps.push(Stmt::Continue(line));
+        Ok(Stmt::Expr(Expr::Block(steps,line)))
+    }
+
     fn parse_primary(&mut self, allow_struct: bool) -> Result<Expr, (usize, String)> {
+        if self.check_kw("loop") && self.peek(1).is_some_and(|t|matches!(t.kind,TokKind::Sym("("))) {
+            let line=self.line();
+            self.pos+=1;
+            return self.parse_state_loop(line);
+        }
         if self.is_brace_callback() {
             return Ok(self.parse_brace_callback()?.2);
         }
@@ -1822,7 +1883,7 @@ impl<'a> Parser<'a> {
                 self.pos+=1;
                 let mut items=Vec::new();
                 for (prefix,tokens) in values {
-                    let mut nested=Parser{toks:&tokens,pos:0,pending_gt:false};
+                    let mut nested=Parser{toks:&tokens,pos:0,pending_gt:false,loop_params:Vec::new()};
                     let expr=nested.parse_expr(true)?;
                     if !nested.is_eof() {return Err((nested.line(),"trailing tokens in interpolation".into()))}
                     items.push((prefix,expr));
@@ -1916,6 +1977,7 @@ impl<'a> Parser<'a> {
             toks: self.toks,
             pos: self.pos + 1,
             pending_gt: false,
+            loop_params: Vec::new(),
         };
         loop {
             if next.parse_pattern().is_err() {
