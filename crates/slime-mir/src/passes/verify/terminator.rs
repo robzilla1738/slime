@@ -60,7 +60,7 @@ pub(crate) fn verify_terminator(
                         diags.push(err("E_BAD_FUNC_ID", format!("invalid callee {:?}", fid), *span));
                         return;
                     };
-                    if !caller_satisfies_caps(&target.needs, func) {
+                    if !caller_satisfies_caps(module, &target.needs, func) {
                         diags.push(err(
                             "E_MISSING_CAPABILITY",
                             format!(

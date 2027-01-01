@@ -292,6 +292,9 @@ pub(super) fn rebuild_module(
         }
         let mut nf = f.clone();
         nf.id = func_map[&old];
+        if module.test_roots.contains(&old) {
+            out.test_roots.insert(nf.id);
+        }
         for (_, drop_fn) in nf.call_cleanup.values_mut().flatten() {
             *drop_fn = func_map[drop_fn];
         }

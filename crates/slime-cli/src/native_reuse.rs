@@ -237,6 +237,7 @@ impl Key {
             forall_tests,
             provider_tests,
             release_tests,
+            test_roots,
             entry_points,
             world_type,
             budget_binary_kb,

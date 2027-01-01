@@ -156,6 +156,9 @@ pub struct Module {
     pub provider_tests: std::collections::BTreeMap<String, String>,
     /// Expected collection release histories keyed by generated test symbol.
     pub release_tests: std::collections::BTreeMap<String, String>,
+    /// Test roots receive the same implicit Console grant as main. Use IDs because
+    /// ordinary public functions can also have names beginning with __test_.
+    pub test_roots: std::collections::BTreeSet<FuncId>,
     pub entry_points: Vec<FuncId>,
     pub world_type: Option<StructId>,
     pub budget_binary_kb: Option<u32>,
@@ -224,6 +227,7 @@ impl Module {
             forall_tests: Default::default(),
             provider_tests: Default::default(),
             release_tests: Default::default(),
+            test_roots: Default::default(),
             entry_points: Vec::new(),
             world_type: None,
             budget_binary_kb: None,
