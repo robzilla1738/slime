@@ -33,7 +33,7 @@ fn struct_updates_evaluate_the_base_once_after_the_explicit_fields() {
         .expect("slime test");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        out.status.success() && stdout.contains("3 passed"),
+        out.status.success() && stdout.contains("4 passed"),
         "{}\n{stdout}\n{}",
         module.slime_source,
         String::from_utf8_lossy(&out.stderr)

@@ -72,3 +72,27 @@ fn all_explicit_fields_still_evaluate_the_base() {
     assert_eq!(result.window, 0);
     assert_eq!(result.limit, 7);
 }
+
+pub struct Batch {
+    pub size: u32,
+    pub retries: u32,
+}
+impl Default for Batch {
+    fn default() -> Self {
+        Self {
+            size: 4096,
+            retries: 3,
+        }
+    }
+}
+#[test]
+fn handwritten_defaults() {
+    let settings = Batch {
+        size: 256,
+        ..std::default::Default::default()
+    };
+    assert_eq!(settings.retries, 3);
+    assert_eq!(settings.size, 256);
+    let defaults = Batch::default();
+    assert_eq!(defaults.size, 4096);
+}
