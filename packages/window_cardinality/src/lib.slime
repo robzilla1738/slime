@@ -1,0 +1,44 @@
+//! Count distinct bytes per complete window with a sliding frequency table. Width must be positive. Oversized windows produce no results. Supply one cell per window. Capacity errors leave output intact. Runs in linear time.
+
+@copy
+pub enum WindowCardinalityError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn distinct(data: [u8], width: usize, mut out: [usize]) -> Result<usize, WindowCardinalityError> {
+    if width == 0usize { return Err(.InvalidInput) }
+    if width > data.len() { return Ok(0usize) }
+    let count = data.len() - width + 1usize
+    if out.len() < count { return Err(.Capacity) }
+    let mut freq = [0usize; 256]
+    let mut live = 0usize
+    for i in 0usize..data.len() {
+        if i >= width {
+            let prev = data[i - width].to_usize()
+            freq[prev] -= 1usize
+            if freq[prev] == 0usize { live -= 1usize }
+        }
+        let next = data[i].to_usize()
+        if freq[next] == 0usize { live += 1usize }
+        freq[next] += 1usize
+        if i + 1usize >= width { out[i + 1usize - width] = live }
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut out = [0usize; 3]
+    assert distinct("aaabc".as_bytes(), 3usize, mut out)? == 3usize
+    assert out[0usize] == 1usize && out[1usize] == 2usize && out[2usize] == 3usize
+}
+
+test "boundaries" {
+    let mut out = [8usize; 1]
+    assert distinct([0u8, 255u8], 0usize, mut out).is_err()
+    assert distinct([0u8, 255u8], 1usize, mut out).is_err()
+    assert out[0usize] == 8usize
+    assert distinct([0u8, 255u8], 2usize, mut out)? == 1usize
+    assert out[0usize] == 2usize
+}

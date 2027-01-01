@@ -1,0 +1,45 @@
+//! Compute the Z array in linear time. Each output counts bytes shared with the start at that offset, including the whole input at offset zero. Output needs one cell per byte and remains untouched on capacity errors.
+
+@copy
+pub enum PrefixMatchError {
+    Capacity,
+}
+
+@no_alloc
+pub fn lengths(data: [u8], mut out: [usize]) -> Result<usize, PrefixMatchError> {
+    let n = data.len()
+    if out.len() < n { return Err(.Capacity) }
+    if n == 0usize { return Ok(n) }
+    out[0usize] = n
+    let mut left = 0usize
+    let mut end = 0usize
+    for i in 1usize..n {
+        let mut count = 0usize
+        if i < end {
+            count = out[i - left]
+            if count > end - i { count = end - i }
+        }
+        while count < n - i && data[count] == data[i + count] { count += 1usize }
+        out[i] = count
+        if i + count > end {
+            left = i
+            end = i + count
+        }
+    }
+    Ok(n)
+}
+
+test "example" {
+    let mut out = [0usize; 5]
+    assert lengths("ababa".as_bytes(), mut out)? == 5usize
+    assert out[2usize] == 3usize && out[4usize] == 1usize
+}
+
+test "boundaries" {
+    let mut out = [9usize; 4]
+    assert lengths("abcde".as_bytes(), mut out).is_err()
+    assert out[0usize] == 9usize
+    assert lengths("".as_bytes(), mut out)? == 0usize
+    assert lengths("aaaa".as_bytes(), mut out)? == 4usize
+    assert out[1usize] == 3usize
+}

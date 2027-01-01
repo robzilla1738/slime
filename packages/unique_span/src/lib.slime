@@ -1,0 +1,32 @@
+//! Find the leftmost longest contiguous range of distinct bytes. Returns start and length, both zero for empty input. One linear pass records the last occurrence of each byte.
+
+@no_alloc
+pub fn longest(data: [u8]) -> (usize, usize) {
+    let mut after = [0usize; 256]
+    let mut start = 0usize
+    let mut best = 0usize
+    let mut length = 0usize
+    for i in 0usize..data.len() {
+        let k = data[i].to_usize()
+        if after[k] > start { start = after[k] }
+        after[k] = i + 1usize
+        let size = i + 1usize - start
+        if size > length {
+            best = start
+            length = size
+        }
+    }
+    (best, length)
+}
+
+test "example" {
+    let found = longest("abccdbef".as_bytes())
+    assert found.0 == 3usize && found.1 == 5usize
+}
+
+test "boundaries" {
+    let empty = longest("".as_bytes())
+    assert empty.0 == 0usize && empty.1 == 0usize
+    let tied = longest([255u8, 0u8, 255u8])
+    assert tied.0 == 0usize && tied.1 == 2usize
+}

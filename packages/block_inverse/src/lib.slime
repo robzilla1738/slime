@@ -1,0 +1,52 @@
+//! Invert a byte Burrows-Wheeler block from its last column and zero-based original row. Uses stable counting and LF mapping in linear time with one scratch index per byte. Row zero represents an empty block. Invalid row or insufficient space leaves output intact. Use a separate checksum to validate the block.
+
+@copy
+pub enum BlockInverseError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn restore(last: [u8], primary: usize, mut link: [usize], mut out: [u8]) -> Result<usize, BlockInverseError> {
+    let n = last.len()
+    if primary > 0usize && primary >= n { return Err(.InvalidInput) }
+    if link.len() < n || out.len() < n { return Err(.Capacity) }
+    let mut counts = [0usize; 256]
+    for i in 0usize..n { counts[last[i].to_usize()] += 1usize }
+    let mut start = 0usize
+    for k in 0usize..256usize {
+        let size = counts[k]
+        counts[k] = start
+        start += size
+    }
+    for i in 0usize..n {
+        let b = last[i].to_usize()
+        link[i] = counts[b]
+        counts[b] += 1usize
+    }
+    let mut row = primary
+    let mut i = n
+    while i > 0usize {
+        i -= 1usize
+        out[i] = last[row]
+        row = link[row]
+    }
+    Ok(n)
+}
+
+test "example" {
+    let mut link = [0usize; 6]
+    let mut out = [0u8; 6]
+    assert restore("nnbaaa".as_bytes(), 3usize, mut link, mut out)? == 6usize
+    for i in 0usize..6usize { assert out[i] == "banana".as_bytes()[i] }
+}
+
+test "boundaries" {
+    let mut links = [1usize; 2]
+    let mut out = [7u8; 2]
+    assert restore("".as_bytes(), 0usize, mut links, mut out)? == 0usize
+    assert restore([0u8], 1usize, mut links, mut out).is_err()
+    assert out[0usize] == 7u8
+    assert restore([255u8, 255u8], 0usize, mut links, mut out)? == 2usize
+    assert out[1usize] == 255u8
+}
