@@ -274,6 +274,29 @@ fn field_index(m: MirModule, agg_name: str, fname: str) -> Option<usize> {
         }
         si += 1usize
     }
+    let variant = last_segment(agg_name)
+    if variant.len() < agg_name.len() {
+        let owner = agg_name[0usize..agg_name.len() - variant.len() - 1usize]
+        let mut ei = 0usize
+        while ei < m.enums.len() {
+            if m.enums[ei].name.as_str() == owner {
+                let mut vi = 0usize
+                while vi < m.enums[ei].variant_names.len() {
+                    if m.enums[ei].variant_names[vi].as_str() == variant {
+                        let start = m.enums[ei].variant_field_starts[vi].to_usize()
+                        let mut fi = 0usize
+                        while fi < m.enums[ei].variant_field_lens[vi].to_usize() {
+                            if m.enums[ei].field_names[start + fi].as_str() == fname { return Some(fi) }
+                            fi += 1usize
+                        }
+                        return None
+                    }
+                    vi += 1usize
+                }
+            }
+            ei += 1usize
+        }
+    }
     None
 }
 

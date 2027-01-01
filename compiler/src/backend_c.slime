@@ -15,7 +15,7 @@ use crate.ast.{
 use crate.resolve.{ResolvedProgram}
 use crate.mir.{lower_assign_op_to_bin}
 use crate.check.{
-    CheckResult, ScalarConstant, base_type_head, constant_at, generic_inner, imported_module, is_float_ty, is_int_ty,
+    CheckResult, ScalarConstant, base_type_head, constant_at, enum_variant_info, field_position, generic_inner, imported_module, is_float_ty, is_int_ty,
     math_arity, receiver_call, slice_type, ty_to_str,
 }
 
@@ -595,43 +595,6 @@ fn payload_field(tag: u32, i: usize) -> String {
     o
 }
 
-/// (tag, payload field types, payload field names) of user enum `en_name`'s variant `var_name`.
-fn enum_variant_info(prog: ResolvedProgram, en_name: str, var_name: str) -> Option<(u32, Vec<String>, Vec<String>)> {
-    let mut mi = 0usize
-    while mi < prog.mods.len() {
-        let mut ti = 0usize
-        while ti < prog.mods[mi].ast.top_items.len() {
-            let iid = prog.mods[mi].ast.top_items[ti].to_usize()
-            let is_en = match prog.mods[mi].ast.items[iid].kind { .Enum => true, _ => false }
-            if is_en && nominal_name(prog.mods[mi].ast, iid).as_str() == base_type_head(en_name) {
-                let vs = prog.mods[mi].ast.items[iid].fields_start.to_usize()
-                let vl = prog.mods[mi].ast.items[iid].fields_len.to_usize()
-                let mut vi = 0usize
-                while vi < vl {
-                    if prog.mods[mi].ast.variants[vs + vi].name.as_str() == var_name {
-                        let mut tys: Vec<String> = Vec.new()
-                        let mut names: Vec<String> = Vec.new()
-                        let f0 = prog.mods[mi].ast.variants[vs + vi].fields_start.to_usize()
-                        let fl = prog.mods[mi].ast.variants[vs + vi].fields_len.to_usize()
-                        let mut fi = 0usize
-                        while fi < fl {
-                            tys.push(concrete_field(prog.mods[mi].ast, iid, f0 + fi, en_name))
-                            names.push(prog.mods[mi].ast.fields[f0 + fi].name.clone())
-                            fi += 1usize
-                        }
-                        return Some((vi.to_u32(), tys, names))
-                    }
-                    vi += 1usize
-                }
-                return None
-            }
-            ti += 1usize
-        }
-        mi += 1usize
-    }
-    None
-}
-
 /// True when some variant of user enum `en_name` carries payload fields.
 fn enum_has_payload(prog: ResolvedProgram, en_name: str) -> bool {
     let mut mi = 0usize
@@ -1173,7 +1136,9 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
         .EnumShort => String.from(expected),
         .StructLit => {
             let checked = cg.checked.expr_types[cg.mod_off + eu].clone()
-            if checked.contains("<") { return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str()) }
+            if checked.contains("<") || is_enum_ty(prog, checked.as_str()) {
+                return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str())
+            }
             type_key(ast, ast.exprs[eu].text.as_str())
         }
         .Unary => {
@@ -1577,9 +1542,38 @@ fn emit_stmt(mut cg: Cg, s: str) {
     cg.stmt_buf.push_str(s)
 }
 
+/// Named variants share the positional tag check and short-circuiting
+/// subpatterns. Field projections use declaration order in both passes.
+fn pattern_kind(prog: ResolvedProgram, ast: Ast, pu: usize, ty: str) -> PatKind {
+    let kind = ast.pats[pu].kind
+    if match kind { .StructPat => true, _ => false } {
+        if is_enum_ty(prog, ty) { return .Variant }
+    }
+    kind
+}
+
+fn pattern_position(ast: Ast, pu: usize, i: usize, fields: [String]) -> usize {
+    if match ast.pats[pu].kind { .StructPat => true, _ => false } {
+        let field = ast.pats[pu].field_names_start.to_usize() + i
+        return match field_position(fields, ast.strs[field].as_str()) {
+            Some(pos) => pos, None => fields.len(),
+        }
+    }
+    i
+}
+
+fn record_projection(prog: ResolvedProgram, ast: Ast, pu: usize, i: usize, value: str, ty: str) -> (String, String) {
+    let field = ast.strs[ast.pats[pu].field_names_start.to_usize() + i].clone()
+    let mut slot = String.from("(")
+    slot.push_str(value)
+    slot.push_str(").f_")
+    slot.push_str(mangle_ty(field.as_str()).as_str())
+    (slot, find_struct_field_ty(prog, ty, field.as_str()))
+}
+
 fn emit_pat_cond(prog: ResolvedProgram, ast: Ast, mut cg: Cg, pid: u32, scrut_c: str, scrut_ty: str) -> String {
     let pu = pid.to_usize()
-    match ast.pats[pu].kind {
+    match pattern_kind(prog, ast, pu, scrut_ty) {
         .Wild => String.from("true"),
         .Ident => {
             if scrut_ty.starts_with("Option<") && ast.pats[pu].name.as_str() == "None" {
@@ -1623,13 +1617,26 @@ fn emit_pat_cond(prog: ResolvedProgram, ast: Ast, mut cg: Cg, pid: u32, scrut_c:
             o.push_str(")")
             o
         }
+        .StructPat => {
+            let mut out = String.from("(true")
+            let mut i = 0usize
+            while i < ast.pats[pu].kids_len.to_usize() {
+                let (field, ty) = record_projection(prog, ast, pu, i, scrut_c, scrut_ty)
+                let kid = ast.pat_ids[ast.pats[pu].kids_start.to_usize() + i]
+                let test = emit_pat_cond(prog, ast, mut cg, kid, field.as_str(), ty.as_str())
+                if test != "true" { out.push_str(" && "); out.push_str(test.as_str()) }
+                i += 1usize
+            }
+            out.push_str(")")
+            out
+        }
         .Variant => {
             let raw_s = ast.pats[pu].name.clone()
             let vn = last_seg(raw_s.as_str())
             let kl_c = ast.pats[pu].kids_len.to_usize()
             if kl_c > 0usize && is_enum_ty(prog, scrut_ty) {
                 match enum_variant_info(prog, scrut_ty, vn) {
-                    Some((vtag, vftys, _)) => {
+                    Some((vtag, vftys, names)) => {
                         // Tag test, then each refutable payload sub-pattern (`&&`
                         // short-circuits, so payloads are read only on a tag match).
                         let mut o = String.from("((")
@@ -1642,8 +1649,9 @@ fn emit_pat_cond(prog: ResolvedProgram, ast: Ast, mut cg: Cg, pid: u32, scrut_c:
                         while i < kl_c {
                             let mut fc = String.from(scrut_c)
                             fc.push_str(".")
-                            fc.push_str(payload_field(vtag, i).as_str())
-                            let fty = if i < vftys.len() { vftys[i].as_str() } else { "unknown" }
+                            let pos = pattern_position(ast, pu, i, names.as_slice())
+                            fc.push_str(payload_field(vtag, pos).as_str())
+                            let fty = if pos < vftys.len() { vftys[pos].as_str() } else { "unknown" }
                             let kc = emit_pat_cond(prog, ast, mut cg, ast.pat_ids[ks_c + i], fc.as_str(), fty)
                             if kc.as_str() != "true" {
                                 o.push_str(" && ")
@@ -1697,7 +1705,7 @@ fn emit_pat_cond(prog: ResolvedProgram, ast: Ast, mut cg: Cg, pid: u32, scrut_c:
 
 fn emit_pat_binds(prog: ResolvedProgram, ast: Ast, mut cg: Cg, pid: u32, val_c: str, val_ty: str) {
     let pu = pid.to_usize()
-    match ast.pats[pu].kind {
+    match pattern_kind(prog, ast, pu, val_ty) {
         .Wild => {}
         .Ident => {
             let nm = ast.pats[pu].name.clone()
@@ -1729,6 +1737,15 @@ fn emit_pat_binds(prog: ResolvedProgram, ast: Ast, mut cg: Cg, pid: u32, val_c: 
                 i += 1usize
             }
         }
+        .StructPat => {
+            let mut i = 0usize
+            while i < ast.pats[pu].kids_len.to_usize() {
+                let (field, ty) = record_projection(prog, ast, pu, i, val_c, val_ty)
+                let kid = ast.pat_ids[ast.pats[pu].kids_start.to_usize() + i]
+                emit_pat_binds(prog, ast, mut cg, kid, field.as_str(), ty.as_str())
+                i += 1usize
+            }
+        }
         .Variant => {
             let raw_s = ast.pats[pu].name.clone()
             let vn = last_seg(raw_s.as_str())
@@ -1751,13 +1768,14 @@ fn emit_pat_binds(prog: ResolvedProgram, ast: Ast, mut cg: Cg, pid: u32, val_c: 
                     }
                 } else if is_enum_ty(prog, val_ty) {
                     match enum_variant_info(prog, val_ty, vn) {
-                        Some((vtag, vftys, _)) => {
+                        Some((vtag, vftys, names)) => {
                             let mut i = 0usize
                             while i < kl {
                                 let mut fc = String.from(val_c)
                                 fc.push_str(".")
-                                fc.push_str(payload_field(vtag, i).as_str())
-                                let fty = if i < vftys.len() { vftys[i].as_str() } else { "unknown" }
+                                let pos = pattern_position(ast, pu, i, names.as_slice())
+                                fc.push_str(payload_field(vtag, pos).as_str())
+                                let fty = if pos < vftys.len() { vftys[pos].as_str() } else { "unknown" }
                                 emit_pat_binds(prog, ast, mut cg, ast.pat_ids[ks + i], fc.as_str(), fty)
                                 i += 1usize
                             }
@@ -2194,26 +2212,7 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
             let base = emit_expr(prog, ast, mut cg, ea, "unknown")
             let view = slice_type(bt.as_str())
             register_ty(mut cg.reg, view.as_str())
-            let mut receiver = String.new()
-            if bt == "String" {
-                receiver.push_str("slime_string_val_as_str(")
-                receiver.push_str(base.as_str())
-                receiver.push_str(")")
-            } else if bt.starts_with("Vec<") {
-                receiver.push_str(c_ty(bt.as_str()).as_str())
-                receiver.push_str("_as_slice(")
-                receiver.push_str(base.as_str())
-                receiver.push_str(")")
-            } else if bt != view {
-                let (_, len) = split_array_ty(bt.as_str())
-                receiver.push_str("((")
-                receiver.push_str(c_ty(view.as_str()).as_str())
-                receiver.push_str("){ (")
-                receiver.push_str(base.as_str())
-                receiver.push_str(").ptr, ")
-                receiver.push_str(len.as_str())
-                receiver.push_str(" })")
-            } else { receiver = base }
+            let receiver = borrow_view(bt.as_str(), base.as_str(), view.as_str())
             let idx = eb.to_usize()
             match ast.exprs[idx].kind {
                 .Range => {
@@ -2253,8 +2252,10 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
             let mut sl_dot = sl_b.len()
             let mut sk = 0usize
             while sk < sl_b.len() { if sl_b[sk] == 46u8 { sl_dot = sk }; sk += 1usize }
-            if sl_dot < sl_b.len() && is_enum_ty(prog, etext[0usize..sl_dot]) {
-                let en = etext[0usize..sl_dot]
+            let record = infer_ty(prog, ast, cg, eid, expected)
+            register_ty(mut cg.reg, record.as_str())
+            if sl_dot < sl_b.len() && is_enum_ty(prog, record.as_str()) {
+                let en = record.as_str()
                 let vn = etext[sl_dot + 1usize..sl_b.len()]
                 match enum_variant_info(prog, en, vn) {
                     Some((tag, ftys, fnames)) => {
@@ -2267,9 +2268,9 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
                         let fe = fi + ell.to_usize()
                         while fi < fe {
                             let fnm = ast.field_inits[fi].name.clone()
-                            let mut pos = fnames.len()
-                            let mut q = 0usize
-                            while q < fnames.len() { if fnames[q].as_str() == fnm.as_str() { pos = q }; q += 1usize }
+                            let pos = match field_position(fnames.as_slice(), fnm.as_str()) {
+                                Some(index) => index, None => fnames.len(),
+                            }
                             let fty = if pos < ftys.len() { ftys[pos].as_str() } else { "unknown" }
                             let fv = emit_expr(prog, ast, mut cg, ast.field_inits[fi].value, fty)
                             o.push_str(", .")
@@ -2284,8 +2285,6 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
                     None => {}
                 }
             }
-            let record = infer_ty(prog, ast, cg, eid, expected)
-            register_ty(mut cg.reg, record.as_str())
             let mut o = String.from("((")
             o.push_str(c_ty(record.as_str()).as_str())
             o.push_str("){ ")
@@ -2650,6 +2649,32 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
     }
 }
 
+/// The owner expression is used exactly once. Array storage stays live
+/// in its original scope for the duration of the borrowed call.
+fn borrow_view(bt: str, base: str, view: str) -> String {
+    let mut receiver = String.new()
+    if bt == "String" {
+        receiver.push_str("slime_string_val_as_str(")
+        receiver.push_str(base)
+        receiver.push_str(")")
+    } else if bt.starts_with("Vec<") {
+        receiver.push_str(c_ty(bt).as_str())
+        receiver.push_str("_as_slice(")
+        receiver.push_str(base)
+        receiver.push_str(")")
+    } else if bt != view {
+        let (_, len) = split_array_ty(bt)
+        receiver.push_str("((")
+        receiver.push_str(c_ty(view).as_str())
+        receiver.push_str("){ (")
+        receiver.push_str(base)
+        receiver.push_str(").ptr, ")
+        receiver.push_str(len.as_str())
+        receiver.push_str(" })")
+    } else { receiver = String.from(base) }
+    receiver
+}
+
 fn emit_fn_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, els: u32, ell: u32) -> String {
     let mut o = cg.fns[si].mangled.clone()
     o.push_str("(")
@@ -2660,7 +2685,13 @@ fn emit_fn_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, els: u32
         let pty_s = if i.to_usize() < cg.fns[si].param_tys.len() { cg.fns[si].param_tys[i.to_usize()].clone() } else { String.from("unknown") }
         let av_id = ast.call_args[(els + i).to_usize()].value
         let arg_mode = ast.call_args[(els + i).to_usize()].mode
-        let av = emit_expr(prog, ast, mut cg, av_id, pty_s.as_str())
+        let mut av = emit_expr(prog, ast, mut cg, av_id, pty_s.as_str())
+        if pty_s.starts_with("[") && pty_s.ends_with("]") {
+            let actual = infer_ty(prog, ast, cg, av_id, pty_s.as_str())
+            if actual != pty_s && slice_type(actual.as_str()) == pty_s {
+                av = borrow_view(actual.as_str(), av.as_str(), pty_s.as_str())
+            }
+        }
         let is_mut = match mode { .Mut => true, _ => false }
         let arg_is_mut = match arg_mode { .Mut => true, _ => false }
         if is_mut {

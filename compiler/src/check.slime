@@ -758,26 +758,63 @@ fn lookup_method_sig(prog: ResolvedProgram, owner: str, method: str) -> Option<S
 }
 
 fn check_record(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, expected: str, mi: usize, item: usize) -> String {
-    let head = type_key(ast, ast.exprs[eu].text.as_str())
+    let head = nominal_name(prog.mods[mi].ast, item)
     let count = prog.mods[mi].ast.items[item].ty_params_len.to_usize()
-    let mut args = if base_type_head(expected) == head.as_str() {
+    let is_enum = match prog.mods[mi].ast.items[item].kind { .Enum => true, _ => false }
+    let mut types: Vec<String> = Vec.new()
+    let mut fields: Vec<String> = Vec.new()
+    if is_enum {
+        match enum_variant_info(prog, head.as_str(), ast.exprs[eu].text.as_str()) {
+            Some((_, ts, fs)) => { types = ts; fields = fs }
+            None => ctx.diags.push(diag_new("E0301", "unknown enum variant", ast.exprs[eu].start, ast.exprs[eu].end)),
+        }
+    }
+    let mut used: Vec<String> = Vec.new()
+    let mut args = if expected.contains("<") && base_type_head(expected) == head.as_str() {
         split_top_comma(generic_inner(expected))
     } else { Vec.new() }
+    if args.len() > count {
+        ctx.diags.push(diag_new("E0301", "wrong record type argument count", ast.exprs[eu].start, ast.exprs[eu].end))
+        return String.from(expected)
+    }
     while args.len() < count { args.push(String.from("unknown")) }
     let mut fi = ast.exprs[eu].list_start.to_usize()
     let end = fi + ast.exprs[eu].list_len.to_usize()
     while fi < end {
         let field = ast.field_inits[fi].name.clone()
-        let formal = match lookup_struct_field(prog, ctx.cur_mod.as_str(), head.as_str(), field.as_str()) {
-            Some(t) => t, None => String.from("unknown"),
+        let formal = if is_enum {
+            if has_str_in(used.as_slice(), field.as_str()) {
+                ctx.diags.push(diag_new("E0301", "duplicate enum payload field", ast.exprs[eu].start, ast.exprs[eu].end))
+            }
+            used.push(field.clone())
+            match field_position(fields.as_slice(), field.as_str()) {
+                Some(pos) => types[pos].clone(),
+                None => {
+                    ctx.diags.push(diag_new("E0301", "unknown enum payload field", ast.exprs[eu].start, ast.exprs[eu].end))
+                    String.from("unknown")
+                }
+            }
+        } else {
+            match lookup_struct_field(prog, ctx.cur_mod.as_str(), head.as_str(), field.as_str()) {
+                Some(t) => t, None => String.from("unknown"),
+            }
         }
         let want = specialize_type(prog.mods[mi].ast, item, args.as_slice(), formal.as_str())
         let actual = check_expr(prog, ast, mut ctx, ast.field_inits[fi].value, want.as_str())
         if !infer_generic(prog.mods[mi].ast, item, formal.as_str(), actual.as_str(), mut args) {
             ctx.diags.push(diag_new("E0301", "conflicting record type arguments", ast.exprs[eu].start, ast.exprs[eu].end))
+        } else if is_enum {
+            let concrete = specialize_type(prog.mods[mi].ast, item, args.as_slice(), formal.as_str())
+            if !tys_compatible(prog, concrete.as_str(), actual.as_str()) {
+                ctx.diags.push(diag_new("E0301", "incorrect enum payload type", ast.exprs[eu].start, ast.exprs[eu].end))
+            }
         }
         fi += 1usize
     }
+    if is_enum {
+        if fields.len() != used.len() { ctx.diags.push(diag_new("E0309", "incomplete enum payload", ast.exprs[eu].start, ast.exprs[eu].end)) }
+    }
+    if count == 0usize { return head }
     applied_type(head.as_str(), args.as_slice())
 }
 
@@ -1064,13 +1101,29 @@ fn bind_pat(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, pid: u32, ty: st
             }
         }
         .StructPat => {
+            let mut types: Vec<String> = Vec.new()
+            let mut fields: Vec<String> = Vec.new()
+            match enum_variant_info(prog, ty, ast.pats[pu].name.as_str()) {
+                Some((_, ts, fs)) => { types = ts; fields = fs }
+                None => {}
+            }
             let mut i = 0u32
             while i < kl {
                 let kp = ast.pat_ids[(ks + i).to_usize()]
                 let fn_s = ast.strs[(fns0 + i).to_usize()].clone()
-                let fty = match lookup_struct_field(prog, ctx.cur_mod.as_str(), ty, fn_s.as_str()) {
-                    Some(t) => t,
-                    None => String.from("unknown"),
+                let fty = if fields.len() > 0usize {
+                    match field_position(fields.as_slice(), fn_s.as_str()) {
+                        Some(pos) => types[pos].clone(),
+                        None => {
+                            ctx.diags.push(diag_new("E0301", "unknown enum payload field", ast.pats[pu].start, ast.pats[pu].end))
+                            String.from("unknown")
+                        }
+                    }
+                } else {
+                    match lookup_struct_field(prog, ctx.cur_mod.as_str(), ty, fn_s.as_str()) {
+                        Some(t) => t,
+                        None => String.from("unknown"),
+                    }
                 }
                 bind_pat(prog, ast, mut ctx, kp, fty.as_str(), is_mut)
                 i += 1u32
@@ -1681,9 +1734,12 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
         }
         .StructLit => {
-            match resolve_type(prog, ctx.caller_mod, etext.as_str()) {
+            let owner = match strip_enum_variant_prefix(prog, etext.as_str()) {
+                Some(key) => key, None => etext.clone(),
+            }
+            match resolve_type(prog, ctx.caller_mod, owner.as_str()) {
                 Some((mi, item)) => {
-                    if prog.mods[mi].ast.items[item].ty_params_len > 0u32 {
+                    if owner != etext || prog.mods[mi].ast.items[item].ty_params_len > 0u32 {
                         ty = check_record(prog, ast, mut ctx, eu, expected, mi, item)
                         set_expr_ty(mut ctx, eid, ty.as_str())
                         return ty
@@ -1874,9 +1930,9 @@ fn check_for_iter(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, ea: u32) -
     String.from("unknown")
 }
 
-/// Declared payload field types of `enum_ty`'s variant `var_path` (the last
-/// `.`-separated segment names the variant). Empty when not a user enum.
-fn variant_field_tys(prog: ResolvedProgram, enum_ty: str, var_path: str) -> Vec<String> {
+/// Resolve both named and positional payloads against the same declaration.
+pub fn enum_variant_info(prog: ResolvedProgram, enum_ty: str, var_path: str) -> Option<(u32, Vec<String>, Vec<String>)> {
+    let mut names: Vec<String> = Vec.new()
     let mut out: Vec<String> = Vec.new()
     let base = strip_generics(enum_ty)
     let vb = var_path.as_bytes()
@@ -1899,14 +1955,15 @@ fn variant_field_tys(prog: ResolvedProgram, enum_ty: str, var_path: str) -> Vec<
                         if prog.mods[mi].ast.variants[v0 + vi].name.as_str() == vname {
                             let f0 = prog.mods[mi].ast.variants[v0 + vi].fields_start.to_usize()
                             let fl = prog.mods[mi].ast.variants[v0 + vi].fields_len.to_usize()
+                            let args = split_top_comma(generic_inner(enum_ty))
                             let mut fi = 0usize
                             while fi < fl {
                                 let raw = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.fields[f0 + fi].ty)
-                                let args = split_top_comma(generic_inner(enum_ty))
+                                names.push(prog.mods[mi].ast.fields[f0 + fi].name.clone())
                                 out.push(specialize_type(prog.mods[mi].ast, iu, args.as_slice(), raw.as_str()))
                                 fi += 1usize
                             }
-                            return out
+                            return Some((vi.to_u32(), out, names))
                         }
                         vi += 1usize
                     }
@@ -1916,7 +1973,23 @@ fn variant_field_tys(prog: ResolvedProgram, enum_ty: str, var_path: str) -> Vec<
         }
         i += 1usize
     }
-    out
+    None
+}
+
+fn variant_field_tys(prog: ResolvedProgram, enum_ty: str, var_path: str) -> Vec<String> {
+    match enum_variant_info(prog, enum_ty, var_path) {
+        Some((_, types, _)) => types,
+        None => Vec.new(),
+    }
+}
+
+pub fn field_position(names: [String], name: str) -> Option<usize> {
+    let mut i = 0usize
+    while i < names.len() {
+        if names[i].as_str() == name { return Some(i) }
+        i += 1usize
+    }
+    None
 }
 
 /// Records the generic parameters of item `iu`: type parameters go to

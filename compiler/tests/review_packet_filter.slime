@@ -1,0 +1,19 @@
+enum Packet<T> {
+    Empty,
+    Pair { left: T, right: T, enabled: bool },
+}
+
+fn unpack(p: Packet<i32>) -> i32 {
+    match p {
+        .Pair { enabled: true, right: r, left: l } => 10i32 * l + r,
+        .Pair { left: l, right: r } => 10i32 * r + l,
+        .Empty => -1i32,
+    }
+}
+
+fn main() {
+    let a: Packet<i32> = Packet.Pair { right: 2i32, enabled: true, left: 7i32 }
+    let b: Packet<i32> = Packet.Pair { left: 7i32, right: 2i32, enabled: false }
+    println(unpack(a))
+    println(unpack(b))
+}

@@ -10,7 +10,7 @@ use crate.ast.{
     ParamMode, PatKind, StmtKind,
 }
 use crate.resolve.{ResolvedProgram}
-use crate.check.{CheckResult, ScalarConstant, constant_at, imported_module, receiver_call, ty_to_str}
+use crate.check.{CheckResult, ScalarConstant, base_type_head, constant_at, imported_module, receiver_call, ty_to_str}
 
 @copy
 pub enum OpKind {
@@ -607,27 +607,28 @@ fn bind_pat_val(ast: Ast, mut c: LowerCtx, pat_id: u32, val_op: u32, is_mut: boo
                 kind: .Assign, dst: lid, idx_op: NO_NODE, field: String.new(), rval: rv_id,
             })
         }
-        .Tuple => {
-            let ks = ast.pats[pu].kids_start.to_usize()
-            let kl = ast.pats[pu].kids_len.to_usize()
-            let mut i = 0usize
-            while i < kl {
-                let fop = field_rval_of(mut c, val_op, payload_name(false, i).as_str())
-                bind_pat_val(ast, mut c, ast.pat_ids[ks + i], fop, is_mut)
-                i += 1usize
-            }
-        }
-        .Variant => {
-            let ks = ast.pats[pu].kids_start.to_usize()
-            let kl = ast.pats[pu].kids_len.to_usize()
-            let mut i = 0usize
-            while i < kl {
-                let fop = field_rval_of(mut c, val_op, payload_name(true, i).as_str())
-                bind_pat_val(ast, mut c, ast.pat_ids[ks + i], fop, is_mut)
-                i += 1usize
-            }
-        }
+        .Tuple => bind_components(ast, mut c, pu, val_op, is_mut, false),
+        .Variant => bind_components(ast, mut c, pu, val_op, is_mut, true),
+        .StructPat => bind_components(ast, mut c, pu, val_op, is_mut, false),
         _ => {}
+    }
+}
+
+fn pattern_field(ast: Ast, pu: usize, variant: bool, i: usize) -> String {
+    match ast.pats[pu].kind {
+        .StructPat => ast.strs[ast.pats[pu].field_names_start.to_usize() + i].clone(),
+        _ => payload_name(variant, i),
+    }
+}
+
+fn bind_components(ast: Ast, mut c: LowerCtx, pu: usize, value: u32, is_mut: bool, variant: bool) {
+    let start = ast.pats[pu].kids_start.to_usize()
+    let mut i = 0usize
+    while i < ast.pats[pu].kids_len.to_usize() {
+        let field = pattern_field(ast, pu, variant, i)
+        let projection = field_rval_of(mut c, value, field.as_str())
+        bind_pat_val(ast, mut c, ast.pat_ids[start + i], projection, is_mut)
+        i += 1usize
     }
 }
 
@@ -672,7 +673,7 @@ fn lower_compound_pat_cond(ast: Ast, mut c: LowerCtx, pat_id: u32, scrut_op: u32
     while i < kl {
         let kp = ast.pat_ids[ks + i]
         if !pat_is_irrefutable(ast, kp) {
-            let pv = field_rval_of(mut c, scrut_op, payload_name(is_variant, i).as_str())
+            let pv = field_rval_of(mut c, scrut_op, pattern_field(ast, pu, is_variant, i).as_str())
             let kc = lower_pat_cond(ast, mut c, kp, pv)
             let nb = new_block(mut c)
             let cur = c.cur_bb
@@ -738,6 +739,7 @@ fn lower_pat_cond(ast: Ast, mut c: LowerCtx, pat_id: u32, scrut_op: u32) -> u32 
                 ops_start: op_s, ops_len: 2u32, modes_start: 0u32, names_start: 0u32,
             })
         }
+        .StructPat => lower_compound_pat_cond(ast, mut c, pat_id, scrut_op, ast.pats[pu].name.contains(".")),
         .Variant => {
             let ks = ast.pats[pu].kids_start.to_usize()
             let kl = ast.pats[pu].kids_len.to_usize()
@@ -1390,8 +1392,15 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                 c.f.strs.push(fns_l[k].clone())
                 k += 1usize
             }
-            emit_assign_rval(mut c, etext.as_str(), MirRval {
-                kind: .StructLit, op_code: 0u32, name: type_key(ast, etext.as_str()),
+            let mut identity = type_key(ast, etext.as_str())
+            if etext.contains(".") {
+                let mut end = etext.len()
+                while end > 0usize && etext.as_bytes()[end - 1usize] != 46u8 { end -= 1usize }
+                identity = String.from(base_type_head(ety.as_str()))
+                identity.push_str(etext[end - 1usize..etext.len()])
+            }
+            emit_assign_rval(mut c, ety.as_str(), MirRval {
+                kind: .StructLit, op_code: 0u32, name: identity,
                 ops_start: os, ops_len: ops_l.len().to_u32(), modes_start: 0u32, names_start: ns,
             })
         }
@@ -1764,7 +1773,7 @@ pub fn lower_to_mir(prog: ResolvedProgram, checked: CheckResult) -> MirModule {
                         vi += 1usize
                     }
                     enums.push(MirEnum {
-                        name: prog.mods[mi].ast.items[iid].name.clone(),
+                        name: nominal_name(prog.mods[mi].ast, iid),
                         is_copy: prog.mods[mi].ast.items[iid].is_copy,
                         variant_names: vns,
                         variant_field_starts: vfs,
