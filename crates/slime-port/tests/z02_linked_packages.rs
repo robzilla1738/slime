@@ -3006,3 +3006,44 @@ test "trimming, upper limits and unequal word counts" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_overlap_words() {
+    let source = r#"namespace overlap_words
+pub enum Item { No, Full { row:Vec<u16> } }
+impl std.Default for Item { fn default() -> Item { .No } }
+pub fn remove(mut items:Vec<Item>, index:u64) -> Item {
+    let old:Item = std.mem.take(mut items[index])
+    old
+}
+pub fn shorter(a:[u16], b:[u16]) -> ([u16],[u16]) {
+    if a.len < b.len { (a,b) } else { (b,a) }
+}
+test "overlapping copies and owned defaults" {
+    let a = Vec.filled(4u64,0u16)
+    a[0]=3u16
+    a[1]=7u16
+    a.copy_within(1u64,0u64,3u64)
+    let buf:[u16;2]=[0u16;2]
+    assert std.slice.copy_from(mut buf, a.view_of()) == 2u64
+    let (short,long) = shorter(a.view_of(),buf)
+    assert std.slice.eq(short,long[0..2])
+    let items:Vec<Item> = Vec.new<Item>()
+    items.push(Item.Full { row: move a })
+    let payload = remove(mut items,0u64)
+    assert items[0] is .No
+    assert payload is .Full { row } && row[2]==7u16
+}
+"#;
+    let dir = source_tree(
+        "overlap_words",
+        &[
+            ("package.blood", "Package { name: \"overlap_words\", caps: [] }\n"),
+            ("overlap_words.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
