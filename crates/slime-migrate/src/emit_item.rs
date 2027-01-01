@@ -207,6 +207,12 @@ impl Emitter {
 
     /// Emits one Rust top-level or nested item as readable Slime.
     pub fn emit_item(&mut self, item: &Item) {
+        self.emit_scoped_item(item, false);
+    }
+
+    // Only module items can be shared through an extracted module. Slime
+    // block items remain lexical even when Rust spells a visibility there.
+    pub(crate) fn emit_scoped_item(&mut self, item: &Item, in_block: bool) {
         match item {
             Item::Use(iu) => self.emit_use(iu),
             Item::Mod(im) => self.emit_mod(im),
@@ -228,7 +234,7 @@ impl Emitter {
                 let val = self.render_expr(&ic.expr);
                 self.flush_pending_obligations();
                 self.write_indent();
-                self.emit_vis(&ic.vis);
+                if !in_block { self.emit_vis(&ic.vis); }
                 self.out.push_str(&format!("const {name}: {} = {val}\n", ty.text));
             }
             Item::Static(ist) => {
@@ -247,7 +253,7 @@ impl Emitter {
                 let val = self.render_expr(&ist.expr);
                 self.flush_pending_obligations();
                 self.write_indent();
-                self.emit_vis(&ist.vis);
+                if !in_block { self.emit_vis(&ist.vis); }
                 self.out.push_str(&format!("const {name}: {ty} = {val}\n"));
             }
             Item::Type(it) => {
@@ -268,7 +274,7 @@ impl Emitter {
             Item::Enum(ie) => self.emit_enum(ie),
             Item::Trait(tr) => self.emit_trait(tr),
             Item::Impl(imp) => self.emit_impl(imp),
-            Item::Fn(func) => self.emit_fn(func, None),
+            Item::Fn(func) => self.emit_fn(func, None, in_block),
             Item::ForeignMod(fm) => {
                 let line = fm.abi.extern_token.span.start().line;
                 let obs = obligations_for_foreign_mod(fm, &mut self.obligation_counter);
@@ -1150,7 +1156,7 @@ impl Emitter {
         self.end_fn(qname.to_owned(), line, is_test);
     }
 
-    fn emit_fn(&mut self, func: &ItemFn, qprefix: Option<&str>) {
+    fn emit_fn(&mut self, func: &ItemFn, qprefix: Option<&str>, in_block: bool) {
         let line = func.sig.fn_token.span.start().line;
         let raw_name = func.sig.ident.to_string();
         let qname = match qprefix {
@@ -1197,7 +1203,7 @@ impl Emitter {
         }
 
         self.write_indent();
-        self.emit_vis(&func.vis);
+        if !in_block { self.emit_vis(&func.vis); }
         let specialized = self.text_bound.specialize(&func.sig);
         let prelude = self.emit_fn_sig(specialized.as_ref().unwrap_or(&func.sig), true);
         self.out.push(' ');

@@ -220,7 +220,7 @@ impl Emitter {
                         self.flag("M_BLOCK_IMPORT", u.use_token.span.start().line, "block import needs name resolution");
                     }
                 }
-                self.emit_item(item);
+                self.emit_scoped_item(item, true);
             }
             Stmt::Macro(sm) => {
                 let line = sm.mac.bang_token.span.start().line;
