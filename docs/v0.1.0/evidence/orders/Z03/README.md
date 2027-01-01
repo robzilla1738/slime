@@ -2896,3 +2896,39 @@ b1d39d80 the executable grew from 1,069,928 to 1,070,040 bytes,
 and C grew from 2,842,963 to 2,852,533 bytes. General inference for
 empty collections, duplicate module paths between dependencies,
 parallel reductions in dataframe and guarded qualification remain open.
+
+### Dependency-local child modules
+
+Proof 0db7f50e and implementation 012eaeb1 on macOS 27.3.1 arm64,
+Rust 1.100.1, LLVM Clang 23.1.8, Python 3.15.3. Use the native Slime
+seed from 44fc823d as SLIME and the table-aware test seed as TABLE_SEED.
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/scopes-final/$d; done
+root=target/z03/scopes-final
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/package_scope.py
+python3 -B compiler/tests/module_calls.py
+python3 -B compiler/tests/path_packages.py
+```
+
+The previous stage rejected two unrelated dependencies with their own
+detail module, and the edge_science and tensor pair with separate gpu
+modules, as E0204. Local calls and imports now use the owning dependency
+through checking, MIR and C. The independent consumer gets 11, 13 and 41
+from distinct modules. Module calls (4), package path controls (8) and
+package scopes (3) passed, including native edge_science and the existing
+denial of transitive imports. Stage two and three C and binaries matched
+byte for byte. Local elapsed times were 18.03, 6.65 and 5.88 seconds.
+Stage two was 1,070,136 bytes (+96 relative to 424261bd), generated C
+2,859,063 (+6,530). These runs qualify local path resolution in the
+tested packages only. Registry transport and release timing remain open.
