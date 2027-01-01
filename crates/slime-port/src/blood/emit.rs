@@ -2309,6 +2309,13 @@ impl BloodCtx<'_> {
                 None
             }
             Expr::Unary("try", inner, _) => {
+                let inner=match inner.as_ref(){
+                    Expr::Block(body,_)=>match body.as_slice(){
+                        [Stmt::Expr(Expr::TryQ(call,_))]=>call,
+                        _=>inner,
+                    },
+                    _=>inner,
+                };
                 let ty = self.infer_expr_type(inner)?;
                 if let Expr::Call { callee, .. } = inner.as_ref() {
                     let target = match callee.as_ref() {
@@ -3025,6 +3032,11 @@ impl BloodCtx<'_> {
             Expr::Unary(op, inner, line) => match *op {
                 "try" => {
                     if let Expr::Block(body,_)=inner.as_ref() {
+                        // A single question-mark call already returns the desired
+                        // Result. In particular there is no test-level unwrap.
+                        if let [Stmt::Expr(Expr::TryQ(call,_))]=body.as_slice(){
+                            return self.fallible_expr(call)
+                        }
                         if let Some(error)=self.current_failure.clone(){
                             return self.attempt(body,&error,expected_ty);
                         }
