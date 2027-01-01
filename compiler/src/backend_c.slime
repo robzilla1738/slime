@@ -18,7 +18,7 @@ use crate.mir.{lower_assign_op_to_bin}
 use crate.check.{is_exchange,
     CheckResult, ScalarConstant, base_type_head, constant_at, enum_variant_info, field_position, generic_inner, imported_module, is_copy_primitive, is_float_ty, is_int_ty,
     is_float_vector, matrix_width, vector_component, vector_method, vector_width,
-    arithmetic_method, float_method, math_arity, method_leaf, instance_receiver, slice_type, ty_to_str, wrapped_method,
+    arithmetic_method, scalar_method, shift_method, float_method, math_arity, method_leaf, instance_receiver, slice_type, ty_to_str, wrapped_method,
 }
 
 struct GenReg {
@@ -1360,6 +1360,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             }
             let recv = cg.checked.expr_types[cg.mod_off + ast.exprs[eu].a.to_usize()].clone()
             if recv == "ComptimeField" || recv == "ComptimeVariant" ||
+               scalar_method(recv.as_str(), ast.exprs[eu].text.as_str()) ||
                arithmetic_method(recv.as_str(), ast.exprs[eu].text.as_str()) ||
                float_method(recv.as_str(), ast.exprs[eu].text.as_str()) ||
                wrapped_method(recv.as_str(), ast.exprs[eu].text.as_str()) {
@@ -2669,7 +2670,7 @@ fn emit_bin_op_c(op: u32, l: str, r: str, lt: str, rt: str) -> String {
         o.push_str("slime_float_rem("); o.push_str(l); o.push_str(", "); o.push_str(r); o.push_str(")")
         return o
     }
-    if ty.starts_with("u") && is_int_ty(ty) && (op == 11u32 || op == 12u32 || op == 16u32 || op == 17u32) {
+    if is_int_ty(ty) && (op == 11u32 || op == 12u32 || (ty.starts_with("u") && (op == 16u32 || op == 17u32))) {
         let mut o = String.from("slime_")
         if op == 11u32 { o.push_str("shl_") }
         else if op == 12u32 { o.push_str("shr_") }
@@ -3940,43 +3941,8 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
                     if math_arity(fnm) == 0u32 || ell == 0u32 { return String.from("0") }
                     let first = ast.call_args[els.to_usize()].value
                     let ty = cg.checked.expr_types[cg.mod_off + first.to_usize()].clone()
-                    if fnm == "clamp" || fnm == "min" || fnm == "max" {
-                        let mut call = String.new()
-                        if is_int_ty(ty.as_str()) {
-                            call.push_str("slime_"); call.push_str(fnm); call.push_str("_int(")
-                        } else if fnm == "clamp" {
-                            call.push_str(if ty == "f32" { "fminf(fmaxf(" } else { "fmin(fmax(" })
-                        } else {
-                            call.push_str("f"); call.push_str(fnm)
-                            call.push_str(if ty == "f32" { "f(" } else { "(" })
-                        }
-                        let mut i = 0u32
-                        while i < ell {
-                            let aid = ast.call_args[(els + i).to_usize()].value
-                            let arg = emit_expr(prog, ast, mut cg, aid, ty.as_str())
-                            let saved = save_value(mut cg, ty.as_str(), arg.as_str())
-                            if i == 2u32 && !is_int_ty(ty.as_str()) { call.push_str(")") }
-                            if i > 0u32 { call.push_str(", ") }
-                            call.push_str(saved.as_str())
-                            i += 1u32
-                        }
-                        call.push_str(")")
-                        return call
-                    }
-                    if fnm == "abs" && is_int_ty(ty.as_str()) {
-                        let arg = emit_expr(prog, ast, mut cg, first, ty.as_str())
-                        if ty.as_str().starts_with("u") { return arg }
-                        let tmp = fresh_tmp(mut cg)
-                        let mut init = c_ty(ty.as_str())
-                        init.push_str(" "); init.push_str(tmp.as_str()); init.push_str(" = ")
-                        init.push_str(arg.as_str()); init.push_str(";\n")
-                        emit_stmt(mut cg, init.as_str())
-                        let mut expression = String.from("(")
-                        expression.push_str(tmp.as_str()); expression.push_str(" < 0 ? slime_neg_")
-                        expression.push_str(if ty == "isize" { "i64" } else { ty.as_str() })
-                        expression.push_str("("); expression.push_str(tmp.as_str())
-                        expression.push_str(") : "); expression.push_str(tmp.as_str()); expression.push_str(")")
-                        return expression
+                    if scalar_method(ty.as_str(), fnm) {
+                        return emit_scalar(prog, ast, mut cg, ty.as_str(), fnm, first, els + 1u32, ell - 1u32)
                     }
                     let mut call = String.from(if fnm == "abs" { "fabs" } else { fnm })
                     if ty == "f32" { call.push_str("f") }
@@ -4657,6 +4623,41 @@ fn emit_table_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, sourc
     out
 }
 
+// Shared by scalar free functions and receiver syntax. Save operands in
+// source order before comparisons, even if a branch does not select one.
+fn emit_scalar(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ty: str, name: str, first: u32, els: u32, ell: u32) -> String {
+    let value = emit_expr(prog, ast, mut cg, first, ty)
+    let lhs = save_value(mut cg, ty, value.as_str())
+    let mut call = String.new()
+    if name == "abs" && is_int_ty(ty) {
+        if ty.starts_with("u") { return lhs }
+        call.push_str("("); call.push_str(lhs.as_str()); call.push_str(" < 0 ? slime_neg_")
+        call.push_str(if ty == "isize" { "i64" } else { ty })
+        call.push_str("("); call.push_str(lhs.as_str()); call.push_str(") : "); call.push_str(lhs.as_str()); call.push_str(")")
+        return call
+    }
+    if is_int_ty(ty) {
+        call.push_str("slime_"); call.push_str(name); call.push_str("_int(")
+    } else if name == "clamp" {
+        call.push_str(if ty == "f32" { "fminf(fmaxf(" } else { "fmin(fmax(" })
+    } else {
+        call.push_str("f"); call.push_str(name)
+        call.push_str(if ty == "f32" { "f(" } else { "(" })
+    }
+    call.push_str(lhs.as_str())
+    let mut i = 0u32
+    while i < ell {
+        let id = ast.call_args[(els + i).to_usize()].value
+        let arg = emit_expr(prog, ast, mut cg, id, ty)
+        let saved = save_value(mut cg, ty, arg.as_str())
+        if i == 1u32 && !is_int_ty(ty) { call.push_str(")") }
+        call.push_str(", "); call.push_str(saved.as_str())
+        i += 1u32
+    }
+    call.push_str(")")
+    call
+}
+
 fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str, els: u32, ell: u32, expected: str) -> String {
     let bt = infer_ty(prog, ast, cg, ea, "unknown")
     if bt.starts_with("Range<") && (m == "rev" || m == "step_by") {
@@ -4721,9 +4722,23 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
         return call
     }
     if is_float_vector(bt.as_str()) && vector_method(m) { return emit_vector_call(prog, ast, mut cg, bt.as_str(), m, ea, els, ell) }
+    if scalar_method(bt.as_str(), m) && ell + 1u32 == math_arity(m) {
+        return emit_scalar(prog, ast, mut cg, bt.as_str(), m, ea, els, ell)
+    }
     if arithmetic_method(bt.as_str(), m) && ell == 1u32 {
         let recv = emit_expr(prog, ast, mut cg, ea, bt.as_str())
         let lhs = save_value(mut cg, bt.as_str(), recv.as_str())
+        if shift_method(m) {
+            let arg = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "u32")
+            let rhs = save_value(mut cg, "u32", arg.as_str())
+            let mut call = String.from("((")
+            call.push_str(c_ty(bt.as_str()).as_str())
+            call.push_str(if bt.starts_with("i") { ")slime_shift_signed(" } else { ")slime_shift_unsigned(" })
+            call.push_str(lhs.as_str()); call.push_str(", "); call.push_str(rhs.as_str())
+            call.push_str(", sizeof("); call.push_str(lhs.as_str()); call.push_str(") * CHAR_BIT, SLIME_")
+            call.push_str(m); call.push_str("))")
+            return call
+        }
         let arg = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, bt.as_str())
         let rhs = save_value(mut cg, bt.as_str(), arg.as_str())
         let optional = m.starts_with("checked_")

@@ -486,6 +486,26 @@ SLIME_MATRIX(slime_mat4, slime_vec4, 4)
  * Keep both limbs through checked casts and shifts. */
 typedef unsigned __int128 slime_u128;
 
+enum slime_shift_kind {
+    SLIME_wrapping_shl, SLIME_wrapping_shr, SLIME_rotate_left, SLIME_rotate_right
+};
+static inline slime_u128 slime_shift_unsigned(slime_u128 x, uint32_t count, unsigned width, enum slime_shift_kind op) {
+    const slime_u128 mask = ~(slime_u128)0 >> (128 - width);
+    const unsigned k = count % width;
+    x &= mask;
+    if (!k) return x;
+    if (op == SLIME_wrapping_shl) return (x << k) & mask;
+    if (op == SLIME_wrapping_shr) return x >> k;
+    unsigned left = op == SLIME_rotate_left ? k : width - k;
+    return ((x << left) & mask) | (x >> (width - left));
+}
+static inline int64_t slime_shift_signed(int64_t x, uint32_t count, unsigned width, enum slime_shift_kind op) {
+    const uint64_t mask = UINT64_MAX >> (64 - width);
+    uint64_t raw = (uint64_t)slime_shift_unsigned((uint64_t)x, count, width, op);
+    if (op == SLIME_wrapping_shr && x < 0) raw |= mask ^ (mask >> (count % width));
+    return raw <= (mask >> 1) ? (int64_t)raw : -1 - (int64_t)(mask - raw);
+}
+
 /* Count advances after the first element. A full inclusive domain still
  * fits in one unsigned word. Traversal wraps only in the unsigned ring. */
 typedef struct {
@@ -730,6 +750,23 @@ static inline double slime_f64_from_bits(uint64_t u) {
 static inline float slime_f32_from_bits(uint32_t u) {
     float x; memcpy(&x, &u, sizeof(x)); return x;
 }
+
+/* Validate the full count before narrowing. Arithmetic right shift and sign
+ * restoration use unsigned limbs, even for a negative left operand. */
+#define SLIME_SIGNED_SHIFTS(name, type)                                      \
+    static inline type slime_shl_##name(type x, slime_u128 y) {               \
+        if (y >= CHAR_BIT * sizeof(type)) slime_trap(#name " shift overflow");\
+        return (type)slime_shift_signed(x, (uint32_t)y, sizeof(type) * CHAR_BIT, SLIME_wrapping_shl); \
+    }                                                                        \
+    static inline type slime_shr_##name(type x, slime_u128 y) {               \
+        if (y >= CHAR_BIT * sizeof(type)) slime_trap(#name " shift overflow");\
+        return (type)slime_shift_signed(x, (uint32_t)y, sizeof(type) * CHAR_BIT, SLIME_wrapping_shr); \
+    }
+SLIME_SIGNED_SHIFTS(i8, int8_t)
+SLIME_SIGNED_SHIFTS(i16, int16_t)
+SLIME_SIGNED_SHIFTS(i32, int32_t)
+SLIME_SIGNED_SHIFTS(i64, int64_t)
+SLIME_SIGNED_SHIFTS(isize, ptrdiff_t)
 
 #define SLIME_UNSIGNED_OPS(name, type)                                        \
     static inline type slime_div_##name(type x, type y) {                    \
