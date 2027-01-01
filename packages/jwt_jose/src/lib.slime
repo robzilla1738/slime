@@ -1,0 +1,359 @@
+//! Pure-Slime RFC 7519 JWT/JWS HS256 using FIPS 180-4 SHA-256 + RFC 2104 HMAC-SHA256 (`@no_alloc`).
+
+@copy
+pub enum JwtError {
+    BadFormat,
+    UnsupportedAlg,
+    BadSignature,
+    Expired,
+    NotYetValid,
+    BadBase64,
+    BufferFull,
+}
+
+@no_alloc
+fn rotr(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+@no_alloc
+fn load_be32(b: [u8], i: usize) -> u32 {
+    (((b[i]).to_u32()) << 24u32) | (((b[i + 1usize]).to_u32()) << 16u32) | (((b[i + 2usize]).to_u32()) << 8u32) | ((b[i + 3usize]).to_u32())
+}
+
+@no_alloc
+fn store_be32(mut out: [u8], i: usize, v: u32) {
+    out[i] = ((v >> 24u32) & 255u32).to_u8()
+    out[i + 1usize] = ((v >> 16u32) & 255u32).to_u8()
+    out[i + 2usize] = ((v >> 8u32) & 255u32).to_u8()
+    out[i + 3usize] = (v & 255u32).to_u8()
+}
+
+@no_alloc
+fn sha256_compress(h_in: [u32; 8], block: [u8]) -> [u32; 8] {
+    let mut h = h_in
+    let k: [u32; 64] = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32, 0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32, 0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32, 0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32, 0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32, 0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32, 0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+    let mut w: [u32; 64] = [0u32; 64]
+    for i in 0usize..16usize { w[i] = load_be32(block, i * 4usize) }
+    for i in 16usize..64usize {
+        let s0 = rotr(w[i - 15usize], 7u32) ^ rotr(w[i - 15usize], 18u32) ^ (w[i - 15usize] >> 3u32)
+        let s1 = rotr(w[i - 2usize], 17u32) ^ rotr(w[i - 2usize], 19u32) ^ (w[i - 2usize] >> 10u32)
+        w[i] = w[i - 16usize].wrapping_add(s0).wrapping_add(w[i - 7usize]).wrapping_add(s1)
+    }
+    let mut a = h[0]; let mut b = h[1]; let mut c = h[2]; let mut d = h[3]
+    let mut e = h[4]; let mut f = h[5]; let mut g = h[6]; let mut hh = h[7]
+    for i in 0usize..64usize {
+        let s1 = rotr(e, 6u32) ^ rotr(e, 11u32) ^ rotr(e, 25u32)
+        let ch = (e & f) ^ ((e ^ 0xFFFFFFFFu32) & g)
+        let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(k[i]).wrapping_add(w[i])
+        let s0 = rotr(a, 2u32) ^ rotr(a, 13u32) ^ rotr(a, 22u32)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let t2 = s0.wrapping_add(maj)
+        hh = g; g = f; f = e; e = d.wrapping_add(t1); d = c; c = b; b = a; a = t1.wrapping_add(t2)
+    }
+    h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b); h[2] = h[2].wrapping_add(c); h[3] = h[3].wrapping_add(d)
+    h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f); h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh)
+    h
+}
+
+@no_alloc
+pub fn sha256(msg: [u8]) -> [u8; 32] {
+    let mut h: [u32; 8] = [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+    ]
+    let mut pos = 0usize
+    while pos + 64usize <= msg.len() {
+        h = sha256_compress(h, msg[pos..pos + 64usize])
+        pos = pos + 64usize
+    }
+    let mut tail: [u8; 128] = [0u8; 128]
+    let rem = msg.len() - pos
+    for i in 0usize..rem { tail[i] = msg[pos + i] }
+    tail[rem] = 0x80u8
+    let total_blocks = if rem + 9usize <= 64usize { 1usize } else { 2usize }
+    let bit_len = ((msg.len()).to_u64()) * 8u64
+    let len_off = total_blocks * 64usize - 8usize
+    for i in 0usize..8usize {
+        tail[len_off + i] = ((bit_len >> ((7usize - i) * 8usize).to_u32()) & 255u64).to_u8()
+    }
+    h = sha256_compress(h, tail[0usize..64usize])
+    if total_blocks == 2usize {
+        h = sha256_compress(h, tail[64usize..128usize])
+    }
+    let mut out: [u8; 32] = [0u8; 32]
+    for i in 0usize..8usize { store_be32(mut out, i * 4usize, h[i]) }
+    out
+}
+
+@no_alloc
+pub fn hmac_sha256(key: [u8], msg: [u8]) -> Result<[u8; 32], JwtError> {
+    if msg.len() > 448usize { return Err(JwtError.BufferFull) }
+    let mut kblk: [u8; 64] = [0u8; 64]
+    if key.len() > 64usize {
+        let kh = sha256(key)
+        for i in 0usize..32usize { kblk[i] = kh[i] }
+    } else {
+        for i in 0usize..key.len() { kblk[i] = key[i] }
+    }
+    let mut inner: [u8; 512] = [0u8; 512]
+    for i in 0usize..64usize { inner[i] = kblk[i] ^ 0x36u8 }
+    for i in 0usize..msg.len() { inner[64usize + i] = msg[i] }
+    let ihash = sha256(inner[0usize..64usize + msg.len()])
+    let mut outer: [u8; 96] = [0u8; 96]
+    for i in 0usize..64usize { outer[i] = kblk[i] ^ 0x5Cu8 }
+    for i in 0usize..32usize { outer[64usize + i] = ihash[i] }
+    Ok(sha256(outer))
+}
+
+@no_alloc
+pub fn ct_eq_32(a: [u8; 32], b: [u8; 32]) -> bool {
+    let mut diff = 0u8
+    for i in 0usize..32usize { diff = diff | (a[i] ^ b[i]) }
+    diff == 0u8
+}
+
+@no_alloc
+fn b64url_char(v: u8) -> u8 {
+    let c = v & 63u8
+    if c < 26u8 { 65u8 + c }
+    else if c < 52u8 { 97u8 + (c - 26u8) }
+    else if c < 62u8 { 48u8 + (c - 52u8) }
+    else if c == 62u8 { 45u8 }
+    else { 95u8 }
+}
+
+@no_alloc
+fn b64url_val(c: u8) -> Result<u8, JwtError> {
+    if c >= 65u8 && c <= 90u8 { Ok(c - 65u8) }
+    else if c >= 97u8 && c <= 122u8 { Ok(c - 97u8 + 26u8) }
+    else if c >= 48u8 && c <= 57u8 { Ok(c - 48u8 + 52u8) }
+    else if c == 45u8 { Ok(62u8) }
+    else if c == 95u8 { Ok(63u8) }
+    else { Err(JwtError.BadBase64) }
+}
+
+@no_alloc
+pub fn b64url_encode(src: [u8], mut out: [u8]) -> Result<usize, JwtError> {
+    let mut i = 0usize
+    let mut p = 0usize
+    while i < src.len() {
+        let b0 = src[i]
+        let has1 = i + 1usize < src.len()
+        let has2 = i + 2usize < src.len()
+        let b1 = if has1 { src[i + 1usize] } else { 0u8 }
+        let b2 = if has2 { src[i + 2usize] } else { 0u8 }
+        let need = if has2 { 4usize } else if has1 { 3usize } else { 2usize }
+        if p + need > out.len() { return Err(JwtError.BufferFull) }
+        out[p] = b64url_char(b0 >> 2u32)
+        out[p + 1usize] = b64url_char(((b0 & 3u8) << 4u32) | (b1 >> 4u32))
+        if has1 { out[p + 2usize] = b64url_char(((b1 & 15u8) << 2u32) | (b2 >> 6u32)) }
+        if has2 { out[p + 3usize] = b64url_char(b2 & 63u8) }
+        p = p + need
+        i = i + 3usize
+    }
+    Ok(p)
+}
+
+@no_alloc
+pub fn b64url_decode(src: [u8], mut out: [u8]) -> Result<usize, JwtError> {
+    let rem = src.len() % 4usize
+    if rem == 1usize { return Err(JwtError.BadBase64) }
+    let mut i = 0usize
+    let mut p = 0usize
+    while i < src.len() {
+        let v0 = b64url_val(src[i])?
+        let v1 = b64url_val(src[i + 1usize])?
+        if p >= out.len() { return Err(JwtError.BufferFull) }
+        out[p] = (v0 << 2u32) | (v1 >> 4u32)
+        p = p + 1usize
+        if i + 2usize < src.len() {
+            let v2 = b64url_val(src[i + 2usize])?
+            if p >= out.len() { return Err(JwtError.BufferFull) }
+            out[p] = ((v1 & 15u8) << 4u32) | (v2 >> 2u32)
+            p = p + 1usize
+            if i + 3usize < src.len() {
+                let v3 = b64url_val(src[i + 3usize])?
+                if p >= out.len() { return Err(JwtError.BufferFull) }
+                out[p] = ((v2 & 3u8) << 6u32) | v3
+                p = p + 1usize
+            }
+        }
+        i = i + 4usize
+    }
+    Ok(p)
+}
+
+@no_alloc
+fn skip_jws(s: [u8], pos_in: usize) -> usize {
+    let mut i = pos_in
+    while i < s.len() && (s[i] == 32u8 || s[i] == 9u8 || s[i] == 10u8 || s[i] == 13u8) {
+        i = i + 1usize
+    }
+    i
+}
+
+@no_alloc
+fn parse_jstr(s: [u8], pos_in: usize) -> Result<(usize, usize, usize), JwtError> {
+    if pos_in >= s.len() || s[pos_in] != 34u8 { return Err(JwtError.BadFormat) }
+    let start = pos_in + 1usize
+    let mut i = start
+    while i < s.len() {
+        if s[i] == 92u8 { i = i + 2usize; continue }
+        if s[i] == 34u8 { return Ok((start, i, i + 1usize)) }
+        i = i + 1usize
+    }
+    Err(JwtError.BadFormat)
+}
+
+@no_alloc
+fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Parses the top-level JWT header JSON object and requires `alg` exactly once == `"HS256"`.
+@no_alloc
+fn verify_header_alg_hs256(hdr: [u8]) -> Result<(), JwtError> {
+    let mut i = skip_jws(hdr, 0usize)
+    if i >= hdr.len() || hdr[i] != 123u8 { return Err(JwtError.BadFormat) }
+    i = skip_jws(hdr, i + 1usize)
+    let mut alg_count = 0usize
+    let mut alg_is_hs256 = false
+    while i < hdr.len() && hdr[i] != 125u8 {
+        let (ks, ke, next_i) = parse_jstr(hdr, i)?
+        i = skip_jws(hdr, next_i)
+        if i >= hdr.len() || hdr[i] != 58u8 { return Err(JwtError.BadFormat) }
+        i = skip_jws(hdr, i + 1usize)
+        let is_alg = eq_bytes(hdr[ks..ke], "alg".as_bytes())
+        if i < hdr.len() && hdr[i] == 34u8 {
+            let (vs, ve, nv) = parse_jstr(hdr, i)?
+            if is_alg {
+                alg_count = alg_count + 1usize
+                alg_is_hs256 = eq_bytes(hdr[vs..ve], "HS256".as_bytes())
+            }
+            i = skip_jws(hdr, nv)
+        } else {
+            if is_alg { return Err(JwtError.UnsupportedAlg) }
+            // Skip primitive, array, or nested object value.
+            let mut depth = 0usize
+            while i < hdr.len() {
+                let c = hdr[i]
+                if c == 34u8 {
+                    let (_, _, nv) = parse_jstr(hdr, i)?
+                    i = nv
+                    continue
+                }
+                if c == 123u8 || c == 91u8 { depth = depth + 1usize }
+                else if c == 125u8 || c == 93u8 {
+                    if depth == 0usize { break }
+                    depth = depth - 1usize
+                } else if c == 44u8 && depth == 0usize {
+                    break
+                }
+                i = i + 1usize
+            }
+            i = skip_jws(hdr, i)
+        }
+        if i < hdr.len() && hdr[i] == 44u8 {
+            i = skip_jws(hdr, i + 1usize)
+        } else if i < hdr.len() && hdr[i] != 125u8 {
+            return Err(JwtError.BadFormat)
+        }
+    }
+    if i >= hdr.len() || hdr[i] != 125u8 { return Err(JwtError.BadFormat) }
+    if skip_jws(hdr, i + 1usize) != hdr.len() { return Err(JwtError.BadFormat) }
+    if alg_count != 1usize || !alg_is_hs256 { return Err(JwtError.UnsupportedAlg) }
+    Ok(())
+}
+
+@no_alloc
+pub fn sign_jwt_hs256(payload_json: [u8], secret: [u8], mut out: [u8]) -> Result<usize, JwtError> {
+    if secret.len() == 0usize { return Err(JwtError.BadSignature) }
+    let hdr = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}".as_bytes()
+    let p1 = b64url_encode(hdr, mut out)?
+    if p1 >= out.len() { return Err(JwtError.BufferFull) }
+    out[p1] = 46u8
+    let p2 = b64url_encode(payload_json, mut out[p1 + 1usize..out.len()])?
+    let signing_end = p1 + 1usize + p2
+    let mac = hmac_sha256(secret, out[0usize..signing_end])?
+    if signing_end >= out.len() { return Err(JwtError.BufferFull) }
+    out[signing_end] = 46u8
+    let p3 = b64url_encode(mac, mut out[signing_end + 1usize..out.len()])?
+    Ok(signing_end + 1usize + p3)
+}
+
+@no_alloc
+pub fn verify_jwt_hs256(token: [u8], secret: [u8], mut out_payload: [u8]) -> Result<usize, JwtError> {
+    if secret.len() == 0usize { return Err(JwtError.BadSignature) }
+    let mut dot1 = token.len()
+    let mut dot2 = token.len()
+    for i in 0usize..token.len() {
+        if token[i] == 46u8 {
+            if dot1 == token.len() { dot1 = i }
+            else if dot2 == token.len() { dot2 = i }
+            else { return Err(JwtError.BadFormat) }
+        }
+    }
+    if dot1 == token.len() || dot2 == token.len() || dot2 <= dot1 + 1usize || dot2 + 1usize >= token.len() {
+        return Err(JwtError.BadFormat)
+    }
+    let mut hdr_buf: [u8; 128] = [0u8; 128]
+    let hdr_len = b64url_decode(token[0usize..dot1], mut hdr_buf)?
+    let hdr = hdr_buf[0usize..hdr_len]
+    verify_header_alg_hs256(hdr)?
+    let mut sig_buf: [u8; 32] = [0u8; 32]
+    let sig_len = b64url_decode(token[dot2 + 1usize..token.len()], mut sig_buf)?
+    if sig_len != 32usize { return Err(JwtError.BadSignature) }
+    let expected = hmac_sha256(secret, token[0usize..dot2])?
+    if !ct_eq_32(sig_buf, expected) { return Err(JwtError.BadSignature) }
+    b64url_decode(token[dot1 + 1usize..dot2], mut out_payload)
+}
+
+@no_alloc
+pub fn validate_time_claims(now_unix: i64, exp: i64, nbf: i64) -> Result<(), JwtError> {
+    if now_unix < nbf { return Err(JwtError.NotYetValid) }
+    if now_unix >= exp { return Err(JwtError.Expired) }
+    Ok(())
+}
+
+test "signs, verifies HS256 JWT, and validates FIPS SHA-256 vector" {
+    // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+    let d = sha256("abc".as_bytes())
+    assert d[0] == 0xBAu8 && d[1] == 0x78u8 && d[31] == 0xADu8
+    let mut tok: [u8; 256] = [0u8; 256]
+    let payload = "{\"sub\":\"u1\",\"exp\":2000}".as_bytes()
+    let n = sign_jwt_hs256(payload, "s3cr3t".as_bytes(), mut tok).unwrap()
+    let mut out: [u8; 128] = [0u8; 128]
+    let m = verify_jwt_hs256(tok[0usize..n], "s3cr3t".as_bytes(), mut out).unwrap()
+    assert m == payload.len()
+    assert validate_time_claims(1500i64, 2000i64, 1000i64).is_ok()
+    assert validate_time_claims(2000i64, 2000i64, 1000i64).is_err()
+}
+
+test "rejects wrong secret and alg none forgery" {
+    let mut tok: [u8; 256] = [0u8; 256]
+    let n = sign_jwt_hs256("{\"sub\":\"u1\"}".as_bytes(), "keyA".as_bytes(), mut tok).unwrap()
+    let mut out: [u8; 128] = [0u8; 128]
+    assert verify_jwt_hs256(tok[0usize..n], "keyB".as_bytes(), mut out).is_err()
+    // Base64url({"alg":"none"}).Base64url({"sub":"admin"}).sig
+    let forged = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhZG1pbiJ9.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".as_bytes()
+    assert verify_jwt_hs256(forged, "keyA".as_bytes(), mut out).is_err()
+    // Duplicate alg header {"alg":"RS256","alg":"HS256"} and empty secret must fail.
+    assert verify_header_alg_hs256("{\"alg\":\"RS256\",\"alg\":\"HS256\"}".as_bytes()).is_err()
+    assert verify_header_alg_hs256("{\"alg\" : \"HS256\"}".as_bytes()).is_ok()
+    assert sign_jwt_hs256("{\"sub\":\"u1\"}".as_bytes(), "".as_bytes(), mut tok).is_err()
+    assert verify_jwt_hs256(tok[0usize..n], "".as_bytes(), mut out).is_err()
+}

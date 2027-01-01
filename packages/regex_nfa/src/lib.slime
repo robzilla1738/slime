@@ -1,0 +1,357 @@
+//! Linear-time Thompson NFA regex compiler and matcher (zero backtracking, zero grants, no `trusted`).
+
+const NONE: u16 = 65535u16
+const MAX_STATES: usize = 128usize
+const MAX_CLASSES: usize = 16usize
+
+@copy
+pub enum RegexError {
+    InvalidPattern,
+    UnmatchedParen,
+    InvalidClass,
+    TooManyStates,
+    TooManyClasses,
+}
+
+@copy
+pub struct CharClass {
+    pub negated: bool,
+    pub lo: [u8; 8],
+    pub hi: [u8; 8],
+    pub count: usize,
+}
+
+@copy
+pub enum StateKind {
+    Match,
+    Literal(u8),
+    Any,
+    Class(usize),
+    Split,
+    AnchorStart,
+    AnchorEnd,
+}
+
+@copy
+pub struct NfaState {
+    pub kind: StateKind,
+    pub out1: u16,
+    pub out2: u16,
+}
+
+@copy
+pub struct Nfa {
+    pub states: [NfaState; 128],
+    pub state_count: usize,
+    pub classes: [CharClass; 16],
+    pub class_count: usize,
+    pub start: u16,
+}
+
+@copy
+struct Frag {
+    pub start: u16,
+    pub end: u16,
+}
+
+@no_alloc
+fn empty_state() -> NfaState {
+    NfaState { kind: StateKind.Match, out1: NONE, out2: NONE }
+}
+
+@no_alloc
+fn empty_class() -> CharClass {
+    CharClass { negated: false, lo: [0u8; 8], hi: [0u8; 8], count: 0usize }
+}
+
+@no_alloc
+fn class_matches(cls: CharClass, ch: u8) -> bool {
+    let mut hit = false
+    for i in 0usize..cls.count {
+        if ch >= cls.lo[i] && ch <= cls.hi[i] {
+            hit = true
+            break
+        }
+    }
+    if cls.negated { !hit } else { hit }
+}
+
+@no_alloc
+fn add_state(mut nfa: Nfa, kind: StateKind, out1: u16, out2: u16) -> Result<(Nfa, u16), RegexError> {
+    if nfa.state_count >= MAX_STATES { return Err(RegexError.TooManyStates) }
+    let idx = nfa.state_count
+    nfa.states[idx] = NfaState { kind: kind, out1: out1, out2: out2 }
+    nfa.state_count = idx + 1usize
+    Ok((nfa, (idx).to_u16()))
+}
+
+@no_alloc
+fn parse_class(pat: [u8], pos_in: usize, mut nfa: Nfa) -> Result<(Nfa, u16, usize), RegexError> {
+    let mut pos = pos_in
+    if nfa.class_count >= MAX_CLASSES { return Err(RegexError.TooManyClasses) }
+    let mut cls = empty_class()
+    pos = pos + 1usize // skip '['
+    if pos < pat.len() && pat[pos] == 94u8 {
+        cls.negated = true
+        pos = pos + 1usize
+    }
+    let mut closed = false
+    while pos < pat.len() {
+        if pat[pos] == 93u8 && cls.count > 0usize {
+            pos = pos + 1usize
+            closed = true
+            break
+        }
+        let lo = pat[pos]
+        pos = pos + 1usize
+        let mut hi = lo
+        if pos + 1usize < pat.len() && pat[pos] == 45u8 && pat[pos + 1usize] != 93u8 {
+            hi = pat[pos + 1usize]
+            if hi < lo { return Err(RegexError.InvalidClass) }
+            pos = pos + 2usize
+        }
+        if cls.count >= 8usize { return Err(RegexError.InvalidClass) }
+        cls.lo[cls.count] = lo
+        cls.hi[cls.count] = hi
+        cls.count = cls.count + 1usize
+    }
+    if !closed { return Err(RegexError.InvalidClass) }
+    let cid = nfa.class_count
+    nfa.classes[cid] = cls
+    nfa.class_count = cid + 1usize
+    let (nfa2, sid) = add_state(mut nfa, StateKind.Class(cid), NONE, NONE)?
+    Ok((nfa2, sid, pos))
+}
+
+@no_alloc
+fn parse_alt(pat: [u8], pos_in: usize, mut nfa: Nfa, depth: usize) -> Result<(Nfa, Frag, usize), RegexError> {
+    let mut pos = pos_in
+    if depth > 16usize { return Err(RegexError.InvalidPattern) }
+    let (mut nfa1, mut lhs, p1) = parse_concat(pat, pos, mut nfa, depth)?
+    pos = p1
+    while pos < pat.len() && pat[pos] == 124u8 {
+        pos = pos + 1usize
+        let (mut nfa2, rhs, p2) = parse_concat(pat, pos, mut nfa1, depth)?
+        pos = p2
+        let (mut nfa3, split_id) = add_state(mut nfa2, StateKind.Split, lhs.start, rhs.start)?
+        let (nfa4, join_id) = add_state(mut nfa3, StateKind.Split, NONE, NONE)?
+        nfa1 = nfa4
+        nfa1.states[(lhs.end).to_usize()].out1 = join_id
+        nfa1.states[(rhs.end).to_usize()].out1 = join_id
+        lhs = Frag { start: split_id, end: join_id }
+    }
+    Ok((nfa1, lhs, pos))
+}
+
+@no_alloc
+fn parse_concat(pat: [u8], pos_in: usize, mut nfa: Nfa, depth: usize) -> Result<(Nfa, Frag, usize), RegexError> {
+    let mut pos = pos_in
+    let mut has_frag = false
+    let mut cur = Frag { start: NONE, end: NONE }
+    while pos < pat.len() && pat[pos] != 124u8 && pat[pos] != 41u8 {
+        let (mut nfa_a, atom, p1) = parse_repeat(pat, pos, mut nfa, depth)?
+        nfa = nfa_a
+        pos = p1
+        if !has_frag {
+            cur = atom
+            has_frag = true
+        } else {
+            nfa.states[(cur.end).to_usize()].out1 = atom.start
+            cur = Frag { start: cur.start, end: atom.end }
+        }
+    }
+    if !has_frag {
+        let (mut nfa_e, eps) = add_state(mut nfa, StateKind.Split, NONE, NONE)?
+        return Ok((nfa_e, Frag { start: eps, end: eps }, pos))
+    }
+    Ok((nfa, cur, pos))
+}
+
+@no_alloc
+fn parse_repeat(pat: [u8], pos_in: usize, mut nfa: Nfa, depth: usize) -> Result<(Nfa, Frag, usize), RegexError> {
+    let mut pos = pos_in
+    let mut frag = Frag { start: NONE, end: NONE }
+    let ch = pat[pos]
+    if ch == 40u8 {
+        let (mut nfa_g, inner, p1) = parse_alt(pat, pos + 1usize, mut nfa, depth + 1usize)?
+        nfa = nfa_g
+        if p1 >= pat.len() || pat[p1] != 41u8 { return Err(RegexError.UnmatchedParen) }
+        frag = inner
+        pos = p1 + 1usize
+    } else if ch == 91u8 {
+        let (mut nfa_c, sid, p1) = parse_class(pat, pos, mut nfa)?
+        nfa = nfa_c
+        frag = Frag { start: sid, end: sid }
+        pos = p1
+    } else if ch == 46u8 {
+        let (mut nfa_s, sid) = add_state(mut nfa, StateKind.Any, NONE, NONE)?
+        nfa = nfa_s
+        frag = Frag { start: sid, end: sid }
+        pos = pos + 1usize
+    } else if ch == 94u8 {
+        let (mut nfa_s, sid) = add_state(mut nfa, StateKind.AnchorStart, NONE, NONE)?
+        nfa = nfa_s
+        frag = Frag { start: sid, end: sid }
+        pos = pos + 1usize
+    } else if ch == 36u8 {
+        let (mut nfa_s, sid) = add_state(mut nfa, StateKind.AnchorEnd, NONE, NONE)?
+        nfa = nfa_s
+        frag = Frag { start: sid, end: sid }
+        pos = pos + 1usize
+    } else if ch == 92u8 {
+        if pos + 1usize >= pat.len() { return Err(RegexError.InvalidPattern) }
+        let (mut nfa_s, sid) = add_state(mut nfa, StateKind.Literal(pat[pos + 1usize]), NONE, NONE)?
+        nfa = nfa_s
+        frag = Frag { start: sid, end: sid }
+        pos = pos + 2usize
+    } else if ch == 42u8 || ch == 43u8 || ch == 63u8 {
+        return Err(RegexError.InvalidPattern)
+    } else {
+        let (mut nfa_s, sid) = add_state(mut nfa, StateKind.Literal(ch), NONE, NONE)?
+        nfa = nfa_s
+        frag = Frag { start: sid, end: sid }
+        pos = pos + 1usize
+    }
+
+    if pos < pat.len() {
+        let q = pat[pos]
+        if q == 42u8 {
+            let (mut nfa_j, join) = add_state(mut nfa, StateKind.Split, NONE, NONE)?
+            let (mut nfa_sp, sp) = add_state(mut nfa_j, StateKind.Split, frag.start, join)?
+            nfa = nfa_sp
+            nfa.states[(frag.end).to_usize()].out1 = sp
+            return Ok((nfa, Frag { start: sp, end: join }, pos + 1usize))
+        } else if q == 43u8 {
+            let (mut nfa_j, join) = add_state(mut nfa, StateKind.Split, NONE, NONE)?
+            let (mut nfa_sp, sp) = add_state(mut nfa_j, StateKind.Split, frag.start, join)?
+            nfa = nfa_sp
+            nfa.states[(frag.end).to_usize()].out1 = sp
+            return Ok((nfa, Frag { start: frag.start, end: join }, pos + 1usize))
+        } else if q == 63u8 {
+            let (mut nfa_j, join) = add_state(mut nfa, StateKind.Split, NONE, NONE)?
+            let (mut nfa_sp, sp) = add_state(mut nfa_j, StateKind.Split, frag.start, join)?
+            nfa = nfa_sp
+            nfa.states[(frag.end).to_usize()].out1 = join
+            return Ok((nfa, Frag { start: sp, end: join }, pos + 1usize))
+        }
+    }
+    Ok((nfa, frag, pos))
+}
+
+@no_alloc
+pub fn compile_regex(pattern: [u8]) -> Result<Nfa, RegexError> {
+    let mut nfa = Nfa {
+        states: [empty_state(); 128],
+        state_count: 0usize,
+        classes: [empty_class(); 16],
+        class_count: 0usize,
+        start: 0u16,
+    }
+    let (mut nfa1, frag, pos) = parse_alt(pattern, 0usize, mut nfa, 0usize)?
+    if pos != pattern.len() { return Err(RegexError.UnmatchedParen) }
+    let (mut nfa2, mid) = add_state(mut nfa1, StateKind.Match, NONE, NONE)?
+    nfa2.states[(frag.end).to_usize()].out1 = mid
+    nfa2.start = frag.start
+    Ok(nfa2)
+}
+
+@no_alloc
+fn add_eps(
+    nfa: Nfa,
+    sid: u16,
+    pos: usize,
+    text_len: usize,
+    mut list: [u16],
+    list_len_in: usize,
+    mut seen: [u32],
+    gen: u32,
+) -> usize {
+    let mut list_len = list_len_in
+    if sid == NONE { return list_len }
+    let mut stk: [u16; 128] = [0u16; 128]
+    let mut sp = 1usize
+    stk[0] = sid
+    while sp > 0usize {
+        sp = sp - 1usize
+        let cur = stk[sp]
+        if cur == NONE || seen[(cur).to_usize()] == gen { continue }
+        seen[(cur).to_usize()] = gen
+        let st = nfa.states[(cur).to_usize()]
+        match st.kind {
+            StateKind.Split => {
+                if st.out1 != NONE && sp < 128usize { stk[sp] = st.out1; sp = sp + 1usize }
+                if st.out2 != NONE && sp < 128usize { stk[sp] = st.out2; sp = sp + 1usize }
+            },
+            StateKind.AnchorStart => {
+                if pos == 0usize && st.out1 != NONE && sp < 128usize { stk[sp] = st.out1; sp = sp + 1usize }
+            },
+            StateKind.AnchorEnd => {
+                if pos == text_len && st.out1 != NONE && sp < 128usize { stk[sp] = st.out1; sp = sp + 1usize }
+            },
+            _ => {
+                list[list_len] = cur
+                list_len = list_len + 1usize
+            },
+        }
+    }
+    list_len
+}
+
+@no_alloc
+fn list_has_match(nfa: Nfa, list: [u16], len: usize) -> bool {
+    for i in 0usize..len {
+        match nfa.states[(list[i]).to_usize()].kind {
+            StateKind.Match => { return true },
+            _ => {},
+        }
+    }
+    false
+}
+
+@no_alloc
+pub fn nfa_is_match(nfa: Nfa, text: [u8]) -> bool {
+    let mut curr: [u16; 128] = [0u16; 128]
+    let mut next: [u16; 128] = [0u16; 128]
+    let mut seen: [u32; 128] = [0u32; 128]
+    let mut gen = 1u32
+    let mut curr_len = 0usize
+
+    for pos in 0usize..text.len() + 1usize {
+        curr_len = add_eps(nfa, nfa.start, pos, text.len(), mut curr, curr_len, mut seen, gen)
+        gen = gen + 1u32
+        if list_has_match(nfa, curr, curr_len) { return true }
+        if pos == text.len() { break }
+        let ch = text[pos]
+        let mut next_len = 0usize
+        for i in 0usize..curr_len {
+            let st = nfa.states[(curr[i]).to_usize()]
+            let matched = match st.kind {
+                StateKind.Literal(b) => ch == b,
+                StateKind.Any => ch != 10u8,
+                StateKind.Class(cid) => class_matches(nfa.classes[cid], ch),
+                _ => false,
+            }
+            if matched {
+                next_len = add_eps(nfa, st.out1, pos + 1usize, text.len(), mut next, next_len, mut seen, gen)
+            }
+        }
+        for i in 0usize..next_len { curr[i] = next[i] }
+        curr_len = next_len
+        gen = gen + 1u32
+    }
+    false
+}
+
+test "matches literals, alternation, classes, anchors, and quantifiers" {
+    let r = compile_regex("^[a-z]+(0|9)?$".as_bytes()).unwrap()
+    assert nfa_is_match(r, "slime9".as_bytes())
+    assert nfa_is_match(r, "abc".as_bytes())
+    assert !nfa_is_match(r, "abc5".as_bytes())
+    assert !nfa_is_match(r, "123".as_bytes())
+}
+
+test "no catastrophic backtracking on (a+)+$" {
+    let r = compile_regex("^(a+)+$".as_bytes()).unwrap()
+    assert nfa_is_match(r, "aaaaaaaaaaaaaaaaaaaaaaaaaaaa".as_bytes())
+    assert !nfa_is_match(r, "aaaaaaaaaaaaaaaaaaaaaaaaaaaa!".as_bytes())
+}

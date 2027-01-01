@@ -1,0 +1,236 @@
+//! CommonMark subset parser & XSS-safe HTML renderer (`@no_alloc`, zero grants, no `trusted`).
+
+@copy
+pub enum MdError {
+    BufferFull,
+}
+
+@no_alloc
+fn write_bytes(src: [u8], mut out: [u8], pos: usize) -> Result<usize, MdError> {
+    if pos + src.len() > out.len() { return Err(MdError.BufferFull) }
+    for i in 0usize..src.len() { out[pos + i] = src[i] }
+    Ok(pos + src.len())
+}
+
+@no_alloc
+fn write_escaped_byte(c: u8, mut out: [u8], pos: usize) -> Result<usize, MdError> {
+    if c == 38u8 { write_bytes("&amp;".as_bytes(), mut out, pos) }
+    else if c == 60u8 { write_bytes("&lt;".as_bytes(), mut out, pos) }
+    else if c == 62u8 { write_bytes("&gt;".as_bytes(), mut out, pos) }
+    else if c == 34u8 { write_bytes("&quot;".as_bytes(), mut out, pos) }
+    else if c == 39u8 { write_bytes("&#39;".as_bytes(), mut out, pos) }
+    else {
+        if pos >= out.len() { return Err(MdError.BufferFull) }
+        out[pos] = c
+        Ok(pos + 1usize)
+    }
+}
+
+@no_alloc
+fn write_escaped(src: [u8], mut out: [u8], pos_in: usize) -> Result<usize, MdError> {
+    let mut pos = pos_in
+    for i in 0usize..src.len() { pos = write_escaped_byte(src[i], mut out, pos)? }
+    Ok(pos)
+}
+
+@no_alloc
+fn starts_ci(s: [u8], prefix: [u8]) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0usize..prefix.len() {
+        let a = if s[i] >= 65u8 && s[i] <= 90u8 { s[i] + 32u8 } else { s[i] }
+        let b = if prefix[i] >= 65u8 && prefix[i] <= 90u8 { prefix[i] + 32u8 } else { prefix[i] }
+        if a != b { return false }
+    }
+    true
+}
+
+/// Rejects dangerous URI schemes even when obfuscated with ASCII controls/whitespace.
+@no_alloc
+pub fn is_safe_url(url: [u8]) -> bool {
+    let mut norm: [u8; 32] = [0u8; 32]
+    let mut nlen = 0usize
+    for i in 0usize..url.len() {
+        let c = url[i]
+        if c <= 32u8 || c == 127u8 { continue }
+        norm[nlen] = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        nlen = nlen + 1usize
+        if nlen >= 32usize { break }
+    }
+    let clean = norm[0usize..nlen]
+    if starts_ci(clean, "javascript:".as_bytes()) { return false }
+    if starts_ci(clean, "vbscript:".as_bytes()) { return false }
+    if starts_ci(clean, "data:".as_bytes()) { return false }
+    true
+}
+
+@no_alloc
+fn render_inline(src: [u8], mut out: [u8], pos_in: usize) -> Result<usize, MdError> {
+    let mut pos = pos_in
+    let mut i = 0usize
+    let n = src.len()
+    while i < n {
+        if src[i] == 96u8 {
+            let mut end = i + 1usize
+            while end < n && src[end] != 96u8 { end = end + 1usize }
+            if end < n {
+                pos = write_bytes("<code>".as_bytes(), mut out, pos)?
+                pos = write_escaped(src[i + 1usize..end], mut out, pos)?
+                pos = write_bytes("</code>".as_bytes(), mut out, pos)?
+                i = end + 1usize
+                continue
+            }
+        }
+        if i + 1usize < n && src[i] == 42u8 && src[i + 1usize] == 42u8 {
+            let mut end = i + 2usize
+            while end + 1usize < n && !(src[end] == 42u8 && src[end + 1usize] == 42u8) { end = end + 1usize }
+            if end + 1usize < n {
+                pos = write_bytes("<strong>".as_bytes(), mut out, pos)?
+                pos = write_escaped(src[i + 2usize..end], mut out, pos)?
+                pos = write_bytes("</strong>".as_bytes(), mut out, pos)?
+                i = end + 2usize
+                continue
+            }
+        }
+        if src[i] == 42u8 {
+            let mut end = i + 1usize
+            while end < n && src[end] != 42u8 { end = end + 1usize }
+            if end < n {
+                pos = write_bytes("<em>".as_bytes(), mut out, pos)?
+                pos = write_escaped(src[i + 1usize..end], mut out, pos)?
+                pos = write_bytes("</em>".as_bytes(), mut out, pos)?
+                i = end + 1usize
+                continue
+            }
+        }
+        if src[i] == 91u8 {
+            let mut rb = i + 1usize
+            while rb < n && src[rb] != 93u8 { rb = rb + 1usize }
+            if rb + 1usize < n && src[rb + 1usize] == 40u8 {
+                let mut rp = rb + 2usize
+                let mut pdepth = 0usize
+                while rp < n {
+                    if src[rp] == 40u8 { pdepth = pdepth + 1usize }
+                    else if src[rp] == 41u8 {
+                        if pdepth == 0usize { break }
+                        pdepth = pdepth - 1usize
+                    }
+                    rp = rp + 1usize
+                }
+                if rp < n {
+                    let label = src[i + 1usize..rb]
+                    let url = src[rb + 2usize..rp]
+                    pos = write_bytes("<a href=\"".as_bytes(), mut out, pos)?
+                    if is_safe_url(url) {
+                        pos = write_escaped(url, mut out, pos)?
+                    } else {
+                        pos = write_bytes("#".as_bytes(), mut out, pos)?
+                    }
+                    pos = write_bytes("\">".as_bytes(), mut out, pos)?
+                    pos = write_escaped(label, mut out, pos)?
+                    pos = write_bytes("</a>".as_bytes(), mut out, pos)?
+                    i = rp + 1usize
+                    continue
+                }
+            }
+        }
+        pos = write_escaped_byte(src[i], mut out, pos)?
+        i = i + 1usize
+    }
+    Ok(pos)
+}
+
+@no_alloc
+pub fn render_markdown_html(src: [u8], mut out: [u8]) -> Result<usize, MdError> {
+    let mut i = 0usize
+    let n = src.len()
+    let mut pos = 0usize
+    let mut in_fence = false
+    let mut in_list = false
+
+    while i < n {
+        let ls = i
+        while i < n && src[i] != 10u8 { i = i + 1usize }
+        let le = i
+        if i < n { i = i + 1usize }
+        let line = src[ls..le]
+
+        if line.len() >= 3usize && line[0] == 96u8 && line[1] == 96u8 && line[2] == 96u8 {
+            if in_list { pos = write_bytes("</ul>".as_bytes(), mut out, pos)?; in_list = false }
+            if !in_fence {
+                pos = write_bytes("<pre><code>".as_bytes(), mut out, pos)?
+                in_fence = true
+            } else {
+                pos = write_bytes("</code></pre>".as_bytes(), mut out, pos)?
+                in_fence = false
+            }
+            continue
+        }
+        if in_fence {
+            pos = write_escaped(line, mut out, pos)?
+            pos = write_bytes("\n".as_bytes(), mut out, pos)?
+            continue
+        }
+        if line.len() == 0usize {
+            if in_list { pos = write_bytes("</ul>".as_bytes(), mut out, pos)?; in_list = false }
+            continue
+        }
+        if line[0] == 35u8 {
+            if in_list { pos = write_bytes("</ul>".as_bytes(), mut out, pos)?; in_list = false }
+            let mut lvl = 0usize
+            while lvl < line.len() && lvl < 6usize && line[lvl] == 35u8 { lvl = lvl + 1usize }
+            let content = if lvl < line.len() && line[lvl] == 32u8 { line[lvl + 1usize..line.len()] } else { line[lvl..line.len()] }
+            pos = write_bytes("<h".as_bytes(), mut out, pos)?
+            pos = write_escaped_byte(48u8 + ((lvl).to_u8()), mut out, pos)?
+            pos = write_bytes(">".as_bytes(), mut out, pos)?
+            pos = render_inline(content, mut out, pos)?
+            pos = write_bytes("</h".as_bytes(), mut out, pos)?
+            pos = write_escaped_byte(48u8 + ((lvl).to_u8()), mut out, pos)?
+            pos = write_bytes(">".as_bytes(), mut out, pos)?
+            continue
+        }
+        if line.len() >= 2usize && line[0] == 45u8 && line[1] == 32u8 {
+            if !in_list { pos = write_bytes("<ul>".as_bytes(), mut out, pos)?; in_list = true }
+            pos = write_bytes("<li>".as_bytes(), mut out, pos)?
+            pos = render_inline(line[2usize..line.len()], mut out, pos)?
+            pos = write_bytes("</li>".as_bytes(), mut out, pos)?
+            continue
+        }
+        if in_list { pos = write_bytes("</ul>".as_bytes(), mut out, pos)?; in_list = false }
+        pos = write_bytes("<p>".as_bytes(), mut out, pos)?
+        pos = render_inline(line, mut out, pos)?
+        pos = write_bytes("</p>".as_bytes(), mut out, pos)?
+    }
+    if in_list { pos = write_bytes("</ul>".as_bytes(), mut out, pos)? }
+    if in_fence { pos = write_bytes("</code></pre>".as_bytes(), mut out, pos)? }
+    Ok(pos)
+}
+
+test "renders headings, lists, emphasis, code spans, and fenced blocks" {
+    let md = "# Title\n- **hi** `x`\n```\n<b>\n```\n"
+    let mut out: [u8; 256] = [0u8; 256]
+    let n = render_markdown_html(md.as_bytes(), mut out).unwrap()
+    let expected = "<h1>Title</h1><ul><li><strong>hi</strong> <code>x</code></li></ul><pre><code>&lt;b&gt;\n</code></pre>".as_bytes()
+    assert n == expected.len()
+    for i in 0usize..n { assert out[i] == expected[i] }
+}
+
+test "sanitizes javascript and data URLs" {
+    assert !is_safe_url("JavaScript:alert(1)".as_bytes())
+    assert !is_safe_url("java\tscript:alert(1)".as_bytes())
+    let ctrl_js: [u8; 20] = [
+        1u8, 106u8, 97u8, 118u8, 97u8, 115u8, 99u8, 114u8, 105u8, 112u8,
+        116u8, 58u8, 97u8, 108u8, 101u8, 114u8, 116u8, 40u8, 49u8, 41u8,
+    ]
+    assert !is_safe_url(ctrl_js)
+    assert !is_safe_url("data:text/html,x".as_bytes())
+    assert is_safe_url("https://example.org".as_bytes())
+    let mut out: [u8; 128] = [0u8; 128]
+    let n = render_markdown_html("[x](javascript:alert(1))".as_bytes(), mut out).unwrap()
+    let expected = "<p><a href=\"#\">x</a></p>".as_bytes()
+    assert n == expected.len()
+    for i in 0usize..n { assert out[i] == expected[i] }
+    let n2 = render_markdown_html("it's".as_bytes(), mut out).unwrap()
+    let exp2 = "<p>it&#39;s</p>".as_bytes()
+    assert n2 == exp2.len()
+    for i in 0usize..n2 { assert out[i] == exp2[i] }
+}

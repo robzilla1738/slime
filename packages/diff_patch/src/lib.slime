@@ -1,0 +1,121 @@
+//! Bounded LCS line diff engine and verified patch applier (`@no_alloc`, zero grants, no `trusted`).
+
+@copy
+pub enum DiffError {
+    TooLarge,
+    OpsFull,
+    OutFull,
+    ContextMismatch,
+}
+
+@copy
+pub enum EditOp {
+    Keep,
+    Delete,
+    Insert,
+}
+
+@no_alloc
+pub fn fnv1a_line(line: [u8]) -> u64 {
+    let mut h = 14695981039346656037u64
+    for i in 0usize..line.len() {
+        h = (h ^ ((line[i]).to_u64())) * 1099511628211u64
+    }
+    h
+}
+
+/// Computes shortest edit script (LCS) between line-hash arrays `a` and `b` (up to 32 lines each).
+@no_alloc
+pub fn diff_ids(a: [u64], b: [u64], mut ops: [EditOp], mut vals: [u64]) -> Result<usize, DiffError> {
+    let m = a.len()
+    let n = b.len()
+    if m > 32usize || n > 32usize { return Err(DiffError.TooLarge) }
+    let stride = n + 1usize
+    let mut dp: [u16; 1089] = [0u16; 1089] // 33 * 33
+    for i_rev in 0usize..m {
+        let i = m - 1usize - i_rev
+        for j_rev in 0usize..n {
+            let j = n - 1usize - j_rev
+            if a[i] == b[j] {
+                dp[i * stride + j] = dp[(i + 1usize) * stride + j + 1usize] + 1u16
+            } else {
+                let d1 = dp[(i + 1usize) * stride + j]
+                let d2 = dp[i * stride + j + 1usize]
+                dp[i * stride + j] = if d1 >= d2 { d1 } else { d2 }
+            }
+        }
+    }
+    let mut i = 0usize
+    let mut j = 0usize
+    let mut k = 0usize
+    while i < m || j < n {
+        if k >= ops.len() || k >= vals.len() { return Err(DiffError.OpsFull) }
+        if i < m && j < n && a[i] == b[j] {
+            ops[k] = EditOp.Keep; vals[k] = a[i]; i = i + 1usize; j = j + 1usize
+        } else if i < m && (j == n || dp[(i + 1usize) * stride + j] >= dp[i * stride + j + 1usize]) {
+            ops[k] = EditOp.Delete; vals[k] = a[i]; i = i + 1usize
+        } else {
+            ops[k] = EditOp.Insert; vals[k] = b[j]; j = j + 1usize
+        }
+        k = k + 1usize
+    }
+    Ok(k)
+}
+
+/// Applies edit script with strict context/delete verification; rejects mismatched base inputs.
+@no_alloc
+pub fn apply_patch_ids(
+    orig: [u64],
+    ops: [EditOp],
+    vals: [u64],
+    mut out: [u64],
+) -> Result<usize, DiffError> {
+    if ops.len() > vals.len() { return Err(DiffError.OpsFull) }
+    let mut oi = 0usize
+    let mut pi = 0usize
+    for k in 0usize..ops.len() {
+        match ops[k] {
+            EditOp.Keep => {
+                if oi >= orig.len() || orig[oi] != vals[k] { return Err(DiffError.ContextMismatch) }
+                if pi >= out.len() { return Err(DiffError.OutFull) }
+                out[pi] = orig[oi]
+                oi = oi + 1usize
+                pi = pi + 1usize
+            },
+            EditOp.Delete => {
+                if oi >= orig.len() || orig[oi] != vals[k] { return Err(DiffError.ContextMismatch) }
+                oi = oi + 1usize
+            },
+            EditOp.Insert => {
+                if pi >= out.len() { return Err(DiffError.OutFull) }
+                out[pi] = vals[k]
+                pi = pi + 1usize
+            },
+        }
+    }
+    if oi != orig.len() { return Err(DiffError.ContextMismatch) }
+    Ok(pi)
+}
+
+test "LCS diff and verified patch round-trip" {
+    let a: [u64; 4] = [1u64, 2u64, 3u64, 4u64]
+    let b: [u64; 4] = [1u64, 9u64, 3u64, 5u64]
+    let mut ops: [EditOp; 16] = [EditOp.Keep; 16]
+    let mut vals: [u64; 16] = [0u64; 16]
+    let n = diff_ids(a, b, mut ops, mut vals).unwrap()
+    let mut out: [u64; 8] = [0u64; 8]
+    let m = apply_patch_ids(a, ops[0usize..n], vals[0usize..n], mut out).unwrap()
+    assert m == 4usize
+    assert out[0] == 1u64 && out[1] == 9u64 && out[2] == 3u64 && out[3] == 5u64
+}
+
+test "rejects mismatched context on stale base" {
+    let a: [u64; 2] = [1u64, 2u64]
+    let stale: [u64; 2] = [1u64, 99u64]
+    let b: [u64; 2] = [1u64, 3u64]
+    let mut ops: [EditOp; 8] = [EditOp.Keep; 8]
+    let mut vals: [u64; 8] = [0u64; 8]
+    let n = diff_ids(a, b, mut ops, mut vals).unwrap()
+    let mut out: [u64; 4] = [0u64; 4]
+    assert apply_patch_ids(stale, ops[0usize..n], vals[0usize..n], mut out).is_err()
+}

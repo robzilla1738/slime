@@ -1,0 +1,251 @@
+//! RFC 9562 UUID v4/v7 and ULID parse/format/validate/compare (zero grants, no `trusted`).
+
+@copy
+pub enum IdError {
+    BadLength,
+    BadFormat,
+    BadHex,
+    BadBase32,
+    Overflow,
+    BufferFull,
+}
+
+@copy
+pub struct IdBytes {
+    pub b: [u8; 16],
+}
+
+@no_alloc
+fn hex_val(ch: u8) -> Result<u8, IdError> {
+    if ch >= 48u8 && ch <= 57u8 { Ok(ch - 48u8) }
+    else if ch >= 97u8 && ch <= 102u8 { Ok(ch - 87u8) }
+    else if ch >= 65u8 && ch <= 70u8 { Ok(ch - 55u8) }
+    else { Err(IdError.BadHex) }
+}
+
+@no_alloc
+fn hex_char(v: u8) -> u8 {
+    let n = v & 15u8
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+@no_alloc
+fn b32_enc(v: u8) -> u8 {
+    let tbl: [u8; 32] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8,
+        65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 74u8, 75u8,
+        77u8, 78u8, 80u8, 81u8, 82u8, 83u8, 84u8, 86u8, 87u8, 88u8,
+        89u8, 90u8,
+    ]
+    tbl[(v & 31u8).to_usize()]
+}
+
+@no_alloc
+fn b32_dec(ch: u8) -> Result<u8, IdError> {
+    let c = if ch >= 97u8 && ch <= 122u8 { ch - 32u8 } else { ch }
+    match c {
+        48u8 | 79u8 => Ok(0u8),
+        49u8 | 73u8 | 76u8 => Ok(1u8),
+        50u8 => Ok(2u8),
+        51u8 => Ok(3u8),
+        52u8 => Ok(4u8),
+        53u8 => Ok(5u8),
+        54u8 => Ok(6u8),
+        55u8 => Ok(7u8),
+        56u8 => Ok(8u8),
+        57u8 => Ok(9u8),
+        65u8 => Ok(10u8),
+        66u8 => Ok(11u8),
+        67u8 => Ok(12u8),
+        68u8 => Ok(13u8),
+        69u8 => Ok(14u8),
+        70u8 => Ok(15u8),
+        71u8 => Ok(16u8),
+        72u8 => Ok(17u8),
+        74u8 => Ok(18u8),
+        75u8 => Ok(19u8),
+        77u8 => Ok(20u8),
+        78u8 => Ok(21u8),
+        80u8 => Ok(22u8),
+        81u8 => Ok(23u8),
+        82u8 => Ok(24u8),
+        83u8 => Ok(25u8),
+        84u8 => Ok(26u8),
+        86u8 => Ok(27u8),
+        87u8 => Ok(28u8),
+        88u8 => Ok(29u8),
+        89u8 => Ok(30u8),
+        90u8 => Ok(31u8),
+        _ => Err(IdError.BadBase32),
+    }
+}
+
+@no_alloc
+pub fn uuid_from_v4_entropy(entropy: [u8; 16]) -> IdBytes {
+    let mut b = entropy
+    b[6] = (b[6] & 0x0Fu8) | 0x40u8
+    b[8] = (b[8] & 0x3Fu8) | 0x80u8
+    IdBytes { b: b }
+}
+
+@no_alloc
+pub fn uuid_from_v7(unix_ms: u64, rand: [u8; 10]) -> IdBytes {
+    let mut b: [u8; 16] = [0u8; 16]
+    b[0] = ((unix_ms >> 40u32) & 255u64).to_u8()
+    b[1] = ((unix_ms >> 32u32) & 255u64).to_u8()
+    b[2] = ((unix_ms >> 24u32) & 255u64).to_u8()
+    b[3] = ((unix_ms >> 16u32) & 255u64).to_u8()
+    b[4] = ((unix_ms >> 8u32) & 255u64).to_u8()
+    b[5] = (unix_ms & 255u64).to_u8()
+    b[6] = (rand[0] & 0x0Fu8) | 0x70u8
+    b[7] = rand[1]
+    b[8] = (rand[2] & 0x3Fu8) | 0x80u8
+    for i in 0usize..7usize { b[9usize + i] = rand[3usize + i] }
+    IdBytes { b: b }
+}
+
+@no_alloc
+pub fn uuid_version(id: IdBytes) -> u8 {
+    id.b[6] >> 4u32
+}
+
+@no_alloc
+pub fn uuid_variant_rfc4122(id: IdBytes) -> bool {
+    (id.b[8] & 0xC0u8) == 0x80u8
+}
+
+@no_alloc
+pub fn uuid_v7_timestamp_ms(id: IdBytes) -> u64 {
+    (id.b[0].to_u64() << 40u32) |
+        (id.b[1].to_u64() << 32u32) |
+        (id.b[2].to_u64() << 24u32) |
+        (id.b[3].to_u64() << 16u32) |
+        (id.b[4].to_u64() << 8u32) |
+        ((id.b[5]).to_u64())
+}
+
+@no_alloc
+pub fn parse_uuid(s: [u8]) -> Result<IdBytes, IdError> {
+    if s.len() != 36usize { return Err(IdError.BadLength) }
+    if s[8] != 45u8 || s[13] != 45u8 || s[18] != 45u8 || s[23] != 45u8 {
+        return Err(IdError.BadFormat)
+    }
+    let mut b: [u8; 16] = [0u8; 16]
+    let mut si = 0usize
+    let mut bi = 0usize
+    while bi < 16usize {
+        if si == 8usize || si == 13usize || si == 18usize || si == 23usize {
+            si = si + 1usize
+        }
+        let hi = hex_val(s[si])?
+        let lo = hex_val(s[si + 1usize])?
+        b[bi] = (hi << 4u32) | lo
+        si = si + 2usize
+        bi = bi + 1usize
+    }
+    Ok(IdBytes { b: b })
+}
+
+@no_alloc
+pub fn format_uuid(id: IdBytes, mut out: [u8]) -> Result<usize, IdError> {
+    if out.len() < 36usize { return Err(IdError.BufferFull) }
+    let mut oi = 0usize
+    for bi in 0usize..16usize {
+        if bi == 4usize || bi == 6usize || bi == 8usize || bi == 10usize {
+            out[oi] = 45u8
+            oi = oi + 1usize
+        }
+        out[oi] = hex_char(id.b[bi] >> 4u32)
+        out[oi + 1usize] = hex_char(id.b[bi])
+        oi = oi + 2usize
+    }
+    Ok(36usize)
+}
+
+@no_alloc
+pub fn compare_id(a: IdBytes, b: IdBytes) -> i32 {
+    for i in 0usize..16usize {
+        if a.b[i] < b.b[i] { return -1i32 }
+        if a.b[i] > b.b[i] { return 1i32 }
+    }
+    0i32
+}
+
+@no_alloc
+pub fn ulid_from_parts(unix_ms: u64, rand: [u8; 10]) -> IdBytes {
+    let mut b: [u8; 16] = [0u8; 16]
+    b[0] = ((unix_ms >> 40u32) & 255u64).to_u8()
+    b[1] = ((unix_ms >> 32u32) & 255u64).to_u8()
+    b[2] = ((unix_ms >> 24u32) & 255u64).to_u8()
+    b[3] = ((unix_ms >> 16u32) & 255u64).to_u8()
+    b[4] = ((unix_ms >> 8u32) & 255u64).to_u8()
+    b[5] = (unix_ms & 255u64).to_u8()
+    for i in 0usize..10usize { b[6usize + i] = rand[i] }
+    IdBytes { b: b }
+}
+
+@no_alloc
+pub fn ulid_timestamp_ms(id: IdBytes) -> u64 {
+    uuid_v7_timestamp_ms(id)
+}
+
+@no_alloc
+pub fn format_ulid(id: IdBytes, mut out: [u8]) -> Result<usize, IdError> {
+    if out.len() < 26usize { return Err(IdError.BufferFull) }
+    // Encode 128 bits right-to-left in 5-bit Crockford Base32 groups.
+    let mut bits: [u8; 16] = id.b
+    for pos in 0usize..26usize {
+        let idx = 25usize - pos
+        let low = bits[15] & 31u8
+        out[idx] = b32_enc(low)
+        let mut carry = 0u8
+        for i in 0usize..16usize {
+            let cur = bits[i]
+            bits[i] = (cur >> 5u32) | (carry << 3u32)
+            carry = cur & 31u8
+        }
+    }
+    Ok(26usize)
+}
+
+@no_alloc
+pub fn parse_ulid(s: [u8]) -> Result<IdBytes, IdError> {
+    if s.len() != 26usize { return Err(IdError.BadLength) }
+    let first = b32_dec(s[0])?
+    if first > 7u8 { return Err(IdError.Overflow) }
+    let mut bits: [u8; 16] = [0u8; 16]
+    for i in 0usize..26usize {
+        let v = b32_dec(s[i])?
+        let mut carry = v
+        for j in 0usize..16usize {
+            let bi = 15usize - j
+            let cur = ((bits[bi].to_u16()) << 5u32) | ((carry).to_u16())
+            bits[bi] = (cur & 0xFFu16).to_u8()
+            carry = (cur >> 8u32).to_u8()
+        }
+    }
+    Ok(IdBytes { b: bits })
+}
+
+test "round-trips RFC 9562 UUID v4/v7 and ULID timestamps" {
+    let rand: [u8; 10] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8]
+    let u7 = uuid_from_v7(1700000000123u64, rand)
+    assert uuid_version(u7) == 7u8
+    assert uuid_variant_rfc4122(u7)
+    assert uuid_v7_timestamp_ms(u7) == 1700000000123u64
+    let mut buf: [u8; 36] = [0u8; 36]
+    assert format_uuid(u7, mut buf).unwrap() == 36usize
+    assert compare_id(u7, parse_uuid(buf).unwrap()) == 0i32
+
+    let ul = ulid_from_parts(1700000000123u64, rand)
+    let mut ubuf: [u8; 26] = [0u8; 26]
+    assert format_ulid(ul, mut ubuf).unwrap() == 26usize
+    let ul2 = parse_ulid(ubuf).unwrap()
+    assert ulid_timestamp_ms(ul2) == 1700000000123u64
+    assert compare_id(ul, ul2) == 0i32
+}
+
+test "rejects malformed UUID and overflowing ULID" {
+    assert parse_uuid("not-a-uuid".as_bytes()).is_err()
+    assert parse_ulid("8ZZZZZZZZZZZZZZZZZZZZZZZZZ".as_bytes()).is_err()
+}

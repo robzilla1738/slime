@@ -1,0 +1,185 @@
+//! Protobuf v3 wire-format encoder/decoder and unknown-field skipper (zero grants, no `trusted`).
+
+pub const WIRE_VARINT: u8 = 0u8
+pub const WIRE_FIXED64: u8 = 1u8
+pub const WIRE_LEN: u8 = 2u8
+pub const WIRE_FIXED32: u8 = 5u8
+
+@copy
+pub enum ProtoError {
+    Truncated,
+    BufferFull,
+    VarintOverflow,
+    InvalidFieldNumber,
+    UnsupportedWireType,
+}
+
+@copy
+pub struct ProtoTag {
+    pub field_number: u32,
+    pub wire_type: u8,
+}
+
+@no_alloc
+pub fn zigzag_encode_i64(v: i64) -> u64 {
+    ((v << 1u32) ^ (v >> 63u32)).to_u64()
+}
+
+@no_alloc
+pub fn zigzag_decode_i64(u: u64) -> i64 {
+    (u >> 1u32).to_i64() ^ (0i64 - ((u & 1u64).to_i64()))
+}
+
+@no_alloc
+pub fn encode_varint(v_in: u64, mut out: [u8], pos_in: usize) -> Result<usize, ProtoError> {
+    let mut v = v_in
+    let mut pos = pos_in
+    while true {
+        if pos >= out.len() { return Err(ProtoError.BufferFull) }
+        if v < 128u64 {
+            out[pos] = (v).to_u8()
+            return Ok(pos + 1usize)
+        }
+        out[pos] = (((v).to_u8()) & 127u8) | 128u8
+        v = v >> 7u32
+        pos = pos + 1usize
+    }
+    Err(ProtoError.VarintOverflow)
+}
+
+@no_alloc
+pub fn decode_varint(src: [u8], pos_in: usize) -> Result<(u64, usize), ProtoError> {
+    let mut pos = pos_in
+    let mut acc = 0u64
+    let mut shift = 0u32
+    for step in 0usize..10usize {
+        if pos >= src.len() { return Err(ProtoError.Truncated) }
+        let b = src[pos]
+        pos = pos + 1usize
+        if step == 9usize && b > 1u8 {
+            return Err(ProtoError.VarintOverflow)
+        }
+        acc = acc | (((b & 127u8).to_u64()) << shift.to_u32())
+        if (b & 128u8) == 0u8 {
+            return Ok((acc, pos))
+        }
+        shift = shift + 7u32
+    }
+    Err(ProtoError.VarintOverflow)
+}
+
+@no_alloc
+pub fn encode_tag(field_number: u32, wire_type: u8, mut out: [u8], pos: usize) -> Result<usize, ProtoError> {
+    if field_number == 0u32 || field_number > 536870911u32 {
+        return Err(ProtoError.InvalidFieldNumber)
+    }
+    if wire_type != WIRE_VARINT && wire_type != WIRE_FIXED64 && wire_type != WIRE_LEN && wire_type != WIRE_FIXED32 {
+        return Err(ProtoError.UnsupportedWireType)
+    }
+    let key = (((field_number).to_u64()) << 3u32) | ((wire_type).to_u64())
+    encode_varint(key, mut out, pos)
+}
+
+@no_alloc
+pub fn decode_tag(src: [u8], pos: usize) -> Result<(ProtoTag, usize), ProtoError> {
+    let (key, next) = decode_varint(src, pos)?
+    let wt = (key & 7u64).to_u8()
+    let fn_u64 = key >> 3u32
+    if fn_u64 == 0u64 || fn_u64 > 536870911u64 {
+        return Err(ProtoError.InvalidFieldNumber)
+    }
+    Ok((ProtoTag { field_number: (fn_u64).to_u32(), wire_type: wt }, next))
+}
+
+@no_alloc
+pub fn encode_fixed32(v: u32, mut out: [u8], pos: usize) -> Result<usize, ProtoError> {
+    if pos + 4usize > out.len() { return Err(ProtoError.BufferFull) }
+    for k in 0usize..4usize { out[pos + k] = ((v >> ((k * 8usize).to_u32())) & 255u32).to_u8() }
+    Ok(pos + 4usize)
+}
+
+@no_alloc
+pub fn decode_fixed32(src: [u8], pos: usize) -> Result<(u32, usize), ProtoError> {
+    if pos + 4usize > src.len() { return Err(ProtoError.Truncated) }
+    let mut v = 0u32
+    for k in 0usize..4usize { v = v | (((src[pos + k]).to_u32()) << ((k * 8usize).to_u32())) }
+    Ok((v, pos + 4usize))
+}
+
+@no_alloc
+pub fn encode_fixed64(v: u64, mut out: [u8], pos: usize) -> Result<usize, ProtoError> {
+    if pos + 8usize > out.len() { return Err(ProtoError.BufferFull) }
+    for k in 0usize..8usize { out[pos + k] = (v >> (k * 8usize).to_u32()).to_u8() }
+    Ok(pos + 8usize)
+}
+
+@no_alloc
+pub fn decode_fixed64(src: [u8], pos: usize) -> Result<(u64, usize), ProtoError> {
+    if pos + 8usize > src.len() { return Err(ProtoError.Truncated) }
+    let mut v = 0u64
+    for k in 0usize..8usize { v = v | (((src[pos + k]).to_u64()) << (k * 8usize).to_u32()) }
+    Ok((v, pos + 8usize))
+}
+
+@no_alloc
+pub fn encode_len_delimited(field_number: u32, payload: [u8], mut out: [u8], pos: usize) -> Result<usize, ProtoError> {
+    let p = encode_tag(field_number, WIRE_LEN, mut out, pos)?
+    let p2 = encode_varint((payload.len()).to_u64(), mut out, p)?
+    if p2 + payload.len() > out.len() { return Err(ProtoError.BufferFull) }
+    for i in 0usize..payload.len() { out[p2 + i] = payload[i] }
+    Ok(p2 + payload.len())
+}
+
+@no_alloc
+pub fn decode_len_delimited(src: [u8], pos: usize) -> Result<(usize, usize, usize), ProtoError> {
+    let (len, start) = decode_varint(src, pos)?
+    if len > (src.len() - start).to_u64() { return Err(ProtoError.Truncated) }
+    let end = start + ((len).to_usize())
+    Ok((start, end, end))
+}
+
+@no_alloc
+pub fn skip_field(src: [u8], pos: usize, wire_type: u8) -> Result<usize, ProtoError> {
+    if wire_type == WIRE_VARINT {
+        let (_, next) = decode_varint(src, pos)?
+        Ok(next)
+    } else if wire_type == WIRE_FIXED64 {
+        if pos + 8usize > src.len() { return Err(ProtoError.Truncated) }
+        Ok(pos + 8usize)
+    } else if wire_type == WIRE_LEN {
+        let (_, _, next) = decode_len_delimited(src, pos)?
+        Ok(next)
+    } else if wire_type == WIRE_FIXED32 {
+        if pos + 4usize > src.len() { return Err(ProtoError.Truncated) }
+        Ok(pos + 4usize)
+    } else {
+        Err(ProtoError.UnsupportedWireType)
+    }
+}
+
+test "round-trips tags, zig-zag sint64, fixed32/64, and skips unknown fields" {
+    let mut buf: [u8; 64] = [0u8; 64]
+    let mut p = 0usize
+    p = encode_tag(1u32, WIRE_VARINT, mut buf, p).unwrap()
+    p = encode_varint(zigzag_encode_i64(-42i64), mut buf, p).unwrap()
+    p = encode_len_delimited(2u32, "slime".as_bytes(), mut buf, p).unwrap()
+    p = encode_tag(3u32, WIRE_FIXED32, mut buf, p).unwrap()
+    p = encode_fixed32(0x12345678u32, mut buf, p).unwrap()
+    let (t1, q1) = decode_tag(buf[0usize..p], 0usize).unwrap()
+    assert t1.field_number == 1u32 && t1.wire_type == WIRE_VARINT
+    let (zz, q2) = decode_varint(buf[0usize..p], q1).unwrap()
+    assert zigzag_decode_i64(zz) == -42i64
+    let (t2, q3) = decode_tag(buf[0usize..p], q2).unwrap()
+    let q4 = skip_field(buf[0usize..p], q3, t2.wire_type).unwrap()
+    let (t3, q5) = decode_tag(buf[0usize..p], q4).unwrap()
+    assert t3.field_number == 3u32
+    let (f32v, _) = decode_fixed32(buf[0usize..p], q5).unwrap()
+    assert f32v == 0x12345678u32
+}
+
+test "rejects field zero and overlong varints" {
+    let mut buf: [u8; 16] = [0u8; 16]
+    assert encode_tag(0u32, WIRE_VARINT, mut buf, 0usize).is_err()
+    let bad: [u8; 10] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x02u8]
+    assert decode_varint(bad, 0usize).is_err()
+}
