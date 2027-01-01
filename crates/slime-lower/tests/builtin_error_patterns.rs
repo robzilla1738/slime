@@ -75,3 +75,91 @@ pub fn probe() -> i32 {
         5210,
     );
 }
+
+const SHORTHAND: &str = r#"
+fn label(pair: (IoError, DbError)) -> i32 {
+    match pair {
+        (.TimedOut, .TimedOut) => 4i32,
+        (.TimedOut, _) => 3i32,
+        (_, .TimedOut) => 2i32,
+        _ => 1i32,
+    }
+}
+pub fn probe() -> i32 {
+    label((IoError.TimedOut, DbError.TimedOut)) * 1000i32 +
+    label((IoError.TimedOut, DbError.InvalidSql)) * 100i32 +
+    label((IoError.PathEscape, DbError.TimedOut)) * 10i32 +
+    label((IoError.PathEscape, DbError.InvalidSql))
+}
+"#;
+
+#[test]
+fn shorthand_uses_the_checked_type_of_each_tuple_field() {
+    check(SHORTHAND, 4321);
+}
+
+#[test]
+fn foreign_variant_cannot_match_the_same_machine_code() {
+    let source = r#"
+fn classify(e: IoError) -> i32 {
+    match e { DbError.TimedOut => 1i32, _ => 0i32 }
+}
+"#;
+    let Err(errors) =
+        compile_to_mir_for_target("invalid", source, BuildProfile::Dev, PointerWidth::W64)
+    else {
+        panic!("foreign constructor accepted");
+    };
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.message.contains("constructor does not belong")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn native_and_wasm_execute_distinct_codes() {
+    use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
+    use std::{fs, process::Command};
+    let dir = std::env::temp_dir().join(format!("slime-error-pattern-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create probe directory");
+    for (target, width) in [
+        (Target::Native, PointerWidth::W64),
+        (Target::Wasm32, PointerWidth::W32),
+    ] {
+        let module = compile_to_mir_for_target("patterns", SHORTHAND, BuildProfile::Dev, width)
+            .unwrap_or_else(|d| panic!("lower shorthand patterns: {d:?}"));
+        let options = CodegenOptions {
+            target,
+            opt_level: OptLevel::O3,
+            wasm_exports: vec!["probe".into()],
+            ..Default::default()
+        };
+        let ir = emit_module(&module, &options)
+            .expect("emit matched result")
+            .llvm_ir;
+        let output = if target == Target::Native {
+            let c = "#include <stdio.h>\nextern int probe(void); int main(void){printf(\"%d\",probe());}";
+            let binary = compile_native(&ir, &dir.join("probe"), &options, Some(c))
+                .expect("link error probe");
+            Command::new(binary.path)
+                .output()
+                .expect("run native error probe")
+        } else {
+            let binary = compile_wasm(&ir, &dir.join("probe.wasm"), &options)
+                .expect("compile Wasm error probe");
+            Command::new("node").arg("-e").arg("const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1])); console.log(new WebAssembly.Instance(m).exports.probe())").arg(binary.path).output().expect("run Wasm error probe")
+        };
+        assert!(
+            output.status.success(),
+            "{target:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "4321",
+            "{target:?}"
+        );
+    }
+}
