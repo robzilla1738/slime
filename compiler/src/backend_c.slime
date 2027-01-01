@@ -769,14 +769,21 @@ fn is_enum_ty(prog: ResolvedProgram, name: str) -> bool {
     false
 }
 
-fn emit_vec_typedef_only(mut out: String, elem_ty: str) {
+fn emit_vec_forward(mut out: String, elem_ty: str) {
     let m = mangle_ty(elem_ty)
-    let ct = c_ty(elem_ty)
-    out.push_str("typedef struct { ")
-    out.push_str(ct.as_str())
-    out.push_str(" *ptr; size_t len; size_t cap; } sl_g_vec_")
+    out.push_str("typedef struct sl_g_vec_")
+    out.push_str(m.as_str())
+    out.push_str(" sl_g_vec_")
     out.push_str(m.as_str())
     out.push_str(";\n")
+}
+
+fn emit_vec_typedef_only(mut out: String, elem_ty: str) {
+    out.push_str("struct sl_g_vec_")
+    out.push_str(mangle_ty(elem_ty).as_str())
+    out.push_str(" { ")
+    out.push_str(c_ty(elem_ty).as_str())
+    out.push_str(" *ptr; size_t len; size_t cap; };\n")
 }
 
 fn emit_vec_fns_only(mut out: String, elem_ty: str) {
@@ -1123,14 +1130,14 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                 None => match const_argument(ast, cg.checked.instances, cg.active, nm) {
                     Some(_) => return cg.checked.expr_types[cg.mod_off + eu].clone(),
                     None => match find_const_info(prog, nm) {
-                    Some((cty, _, _, _)) => cty,
-                    None => {
-                        if nm == "String" || nm == "Vec" || nm == "Fs" || nm == "Process" || nm == "Console" || nm == "IoError" || is_enum_ty(prog, nm) || is_struct_ty(prog, nm) {
-                            String.from(nm)
-                        } else {
-                            String.from(expected)
+                        Some((cty, _, _, _)) => cty,
+                        None => {
+                            if nm == "String" || nm == "Vec" || nm == "Fs" || nm == "Process" || nm == "Console" || nm == "IoError" || is_enum_ty(prog, nm) || is_struct_ty(prog, nm) {
+                                String.from(nm)
+                            } else {
+                                String.from(expected)
+                            }
                         }
-                    }
                     },
                 },
             }
@@ -3261,6 +3268,13 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
     // 1. Forward-declare tuples, then slice & Vec typedefs (only need pointers)
     let mut gi = 0usize
     while gi < cg.reg.tups.len() { emit_tup_fwd(mut out, cg.reg.tups[gi].as_str()); gi += 1usize }
+    // A slice can itself point at Vec<T>. Declare every vector tag
+    // before emitting either container layout.
+    gi = 0usize
+    while gi < cg.reg.vecs.len() {
+        if cg.reg.vecs[gi].as_str() != "u8" { emit_vec_forward(mut out, cg.reg.vecs[gi].as_str()) }
+        gi += 1usize
+    }
     gi = 0usize
     while gi < cg.reg.slices.len() { emit_slice_typedef(mut out, cg.reg.slices[gi].as_str()); gi += 1usize }
     gi = 0usize

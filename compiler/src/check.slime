@@ -41,6 +41,7 @@ struct CheckCtx {
     expr_tys: Vec<String>,
     module_calls: Vec<bool>,
     ty_off: usize,           // offset of the current module's slots in `expr_tys`
+    copy_params: Vec<String>,
     ty_params: Vec<String>,  // generic type parameters of the function being checked
 }
 
@@ -452,6 +453,48 @@ fn infer_generic(ast: Ast, item: usize, formal: str, actual: str, mut args: Vec<
     true
 }
 
+fn needs_copy(ast: Ast, index: usize) -> bool {
+    let mut i = 0usize
+    while i < ast.copy_params.len() {
+        if ast.copy_params[i].to_usize() == index { return true }
+        i += 1usize
+    }
+    false
+}
+
+fn check_copy_argument(prog: ResolvedProgram, ctx: CheckCtx, ty: str) -> bool {
+    if has_str_in(ctx.ty_params.as_slice(), ty) { return has_str_in(ctx.copy_params.as_slice(), ty) }
+    if ty == "unknown" || ty == "never" { return true }
+    if ty == "str" { return false }
+    if ty.starts_with("[") && ty.ends_with("]") {
+        let elem = array_elem_ty(ty)
+        return elem.len() + 2usize < ty.len() && check_copy_argument(prog, ctx, elem.as_str())
+    }
+    if is_copy_primitive(ty) { return true }
+    if ty.starts_with("Option<") { return check_copy_argument(prog, ctx, generic_inner(ty)) }
+    let args = split_top_comma(generic_inner(ty))
+    let mut i = 0usize
+    if ty.starts_with("Result<") {
+        while i < args.len() {
+            if !check_copy_argument(prog, ctx, args[i].as_str()) { return false }
+            i += 1usize
+        }
+        return true
+    }
+    let (mi, item) = match resolve_type(prog, ctx.caller_mod, base_type_head(ty)) {
+        Some(pair) => pair,
+        None => return false,
+    }
+    if !prog.mods[mi].ast.items[item].is_copy { return false }
+    let first = prog.mods[mi].ast.items[item].ty_params_start.to_usize()
+    while i < args.len() {
+        if i >= prog.mods[mi].ast.items[item].ty_params_len.to_usize() { return false }
+        if !prog.mods[mi].ast.strs[first + i].starts_with("const ") && !check_copy_argument(prog, ctx, args[i].as_str()) { return false }
+        i += 1usize
+    }
+    true
+}
+
 fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, symbol: usize, actuals: [String]) -> Option<(String, u32)> {
     let mi = match find_mod_idx(prog, prog.syms[symbol].mod_name.as_str()) {
         Some(m) => m,
@@ -476,6 +519,14 @@ fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usi
         let formal = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.params[pi].ty)
         if !infer_generic(prog.mods[mi].ast, item, formal.as_str(), actuals[i].as_str(), mut args) {
             ctx.diags.push(diag_new("E0301", "conflicting generic arguments", ast.exprs[eu].start, ast.exprs[eu].end))
+        }
+        i += 1usize
+    }
+    let first = prog.mods[mi].ast.items[item].ty_params_start.to_usize()
+    i = 0usize
+    while i < args.len() {
+        if needs_copy(prog.mods[mi].ast, first + i) && !check_copy_argument(prog, ctx, args[i].as_str()) {
+            ctx.diags.push(diag_new("E0318", "type argument does not satisfy Copy bound", ast.exprs[eu].start, ast.exprs[eu].end))
         }
         i += 1usize
     }
@@ -1547,6 +1598,7 @@ fn bind_generic_params(ast: Ast, mut ctx: CheckCtx, iu: usize) {
             let cty = if colon < bb.len() { body[colon + 1usize..bb.len()] } else { "usize" }
             bind_var(mut ctx, cname, cty, false)
         } else {
+            if needs_copy(ast, tpi) { ctx.copy_params.push(tp.clone()) }
             ctx.ty_params.push(tp)
         }
         tpi += 1usize
@@ -1562,6 +1614,7 @@ fn check_fn(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, iu: usize, self_
     let ret = ty_to_str(ast, ast.items[iu].ret_ty)
     ctx.cur_ret_ty = ret.clone()
     ctx.ty_params = Vec.new()
+    ctx.copy_params = Vec.new()
     if impl_iu != NO_NODE { bind_generic_params(ast, mut ctx, impl_iu.to_usize()) }
     bind_generic_params(ast, mut ctx, iu)
     let mut pi = ast.items[iu].params_start.to_usize()
@@ -1584,6 +1637,7 @@ fn check_fn(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, iu: usize, self_
         ctx.diags.push(diag_new("E0301", msg.as_str(), ast.items[iu].start, ast.items[iu].end))
     }
     ctx.ty_params = Vec.new()
+    ctx.copy_params = Vec.new()
     pop_scope(mut ctx)
 }
 
@@ -1592,7 +1646,7 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
         generic_calls: Vec.new(), imported_calls: Vec.new(), caller_mod: 0usize, caller_item: 0usize,
         vars: Vec.new(), scope_depth: 0u32,
         cur_ret_ty: String.from("()"), cur_self_ty: String.new(), cur_mod: String.new(),
-        diags: Vec.new(), expr_tys: Vec.new(), module_calls: Vec.new(), ty_off: 0usize, ty_params: Vec.new(),
+        diags: Vec.new(), expr_tys: Vec.new(), module_calls: Vec.new(), ty_off: 0usize, copy_params: Vec.new(), ty_params: Vec.new(),
     }
     let mut offsets: Vec<u32> = Vec.new()
     let mut mi = 0usize
