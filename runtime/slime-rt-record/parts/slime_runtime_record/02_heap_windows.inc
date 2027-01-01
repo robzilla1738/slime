@@ -36,10 +36,8 @@ typedef struct rec_conn {
     char req_id[128];
 #ifdef SLIME_RECORD_HEAP
     size_t heap_index; /* One-based. Zero means outside a measured interval. */
-    uint64_t heap_start;
-    uint64_t heap_count_start, copy_ops_start_hi, copy_ops_start_lo;
-    uint64_t heap_bytes_start_hi, heap_bytes_start_lo;
-    uint64_t copy_bytes_start_hi, copy_bytes_start_lo;
+    uint64_t heap_start, heap_count_start;
+    rec_u128_t heap_bytes_start, copy_ops_start, copy_bytes_start;
     int heap_overflow;
     int has_retired_snap;
     heap_snap_t retired_snap;

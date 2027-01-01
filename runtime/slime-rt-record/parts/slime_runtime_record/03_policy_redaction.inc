@@ -15,14 +15,14 @@ static heap_snap_t conn_heap_snap_locked(const rec_conn_t *c) {
     if (!c->heap_index) return c->has_retired_snap ? c->retired_snap : (heap_snap_t){0};
     if (c->heap_overflow) return (heap_snap_t){0};
     uint64_t alloc_bytes = 0u;
-    if (!u128_delta_u64(s_global_alloc_bytes, (rec_u128_t){c->heap_bytes_start_hi, c->heap_bytes_start_lo}, &alloc_bytes)) {
+    if (!u128_delta_u64(s_global_alloc_bytes, c->heap_bytes_start, &alloc_bytes)) {
         /* Overflow retires the entire measurement interval (matching prior behavior). */
         return (heap_snap_t){0};
     }
     heap_snap_t s = {0};
     uint64_t copy_ops = 0u, copy_bytes = 0u;
-    if (u128_delta_u64(s_global_copy_ops, (rec_u128_t){c->copy_ops_start_hi, c->copy_ops_start_lo}, &copy_ops) &&
-        u128_delta_u64(s_global_copy_bytes, (rec_u128_t){c->copy_bytes_start_hi, c->copy_bytes_start_lo}, &copy_bytes)) {
+    if (u128_delta_u64(s_global_copy_ops, c->copy_ops_start, &copy_ops) &&
+        u128_delta_u64(s_global_copy_bytes, c->copy_bytes_start, &copy_bytes)) {
         s.has_copy = 1;
         s.copy_ops = copy_ops;
         s.copy_bytes = copy_bytes;
