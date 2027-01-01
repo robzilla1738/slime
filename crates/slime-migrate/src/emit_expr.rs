@@ -2025,6 +2025,25 @@ impl Emitter {
         Some(format!("({{ let {tmp} = {value}; {tmp}.get({tmp}.len().saturating_sub(1usize)) }})"))
     }
 
+    fn typed_text_parse(&self, call: &syn::ExprMethodCall, receiver: &str) -> Option<String> {
+        if call.method != "parse" || !call.args.is_empty() || self.text_parsers.is_empty() {
+            return None;
+        }
+        let args = &call.turbofish.as_ref()?.args;
+        let syn::GenericArgument::Type(ty) = args.first()? else { return None };
+        let target = translate_type(ty, self.self_ty_name.as_deref()).text;
+        if args.len() != 1 || !self.text_parsers.contains_key(&target) {
+            return None;
+        }
+        match self.infer_simple_expr_type(&call.receiver)?.as_str() {
+            "str" => Some(format!("{target}.from_str({receiver})")),
+            "String" if !self.file_local_names.contains("String") => {
+                Some(format!("{target}.from_str({receiver}.as_str())"))
+            }
+            _ => None,
+        }
+    }
+
     fn render_method_call(&mut self, emc: &syn::ExprMethodCall) -> String {
         if let Some(value) = self.copied_lookup(emc) {
             return value;
@@ -2037,6 +2056,9 @@ impl Emitter {
         } else {
             raw_recv
         };
+        if let Some(parsed) = self.typed_text_parse(emc, &recv) {
+            return parsed;
+        }
         let iter_closure_hint = if emc.args.len() == 1
             && matches!(emc.args.first(), Some(Expr::Closure(_)))
             && matches!(
