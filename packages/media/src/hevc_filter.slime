@@ -4,15 +4,7 @@ use super.common.{alloc_zeroed_bytes}
 use super.hevc_intra.{Plane, clip8}
 use super.hevc_cabac.{Cabac, SAO_MERGE, SAO_TYPE}
 
-@copy
-pub struct Cell {
-    pub depth: u8,
-    pub mode: u8,
-    pub qp: u8,
-    pub bypass: bool,
-    pub left: bool,
-    pub top: bool,
-}
+use super.hevc_motion.{Cell}
 
 const TC: [i32; 36] = [1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 2i32, 2i32, 2i32,
                        2i32, 3i32, 3i32, 3i32, 3i32, 4i32, 4i32, 4i32, 5i32, 5i32, 6i32, 6i32,

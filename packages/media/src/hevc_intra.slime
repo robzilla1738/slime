@@ -139,6 +139,10 @@ impl Plane {
                 self.pixels[(y + row) * self.width + x + col] = clip8(values[row * n + col])
             }
         }
+        self.mark(x, y, n)
+    }
+
+    pub fn mark(mut self, x: usize, y: usize, n: usize) {
         for row in 0usize..(n / 4usize) {
             for col in 0usize..(n / 4usize) {
                 self.done[(y / 4usize + row) * (self.width / 4usize) + x / 4usize + col] = 1u8

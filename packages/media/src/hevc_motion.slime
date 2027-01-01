@@ -1,0 +1,256 @@
+//! H.265 §8.5, list 0 with one active short-term reference. Vectors
+//! are in quarter-luma units, including when addressing chroma samples.
+use super.hevc_header.{Sequence, Params, Weight}
+use super.hevc_intra.{Plane, clip8}
+use super.hevc_cabac.{Cabac, MERGE, MERGE_IDX, PART, MVP, MVD, ROOT_CBF}
+use super.common.{MediaError, media_err}
+
+@copy
+pub struct Motion {
+    pub available: bool,
+    pub x: i32,
+    pub y: i32,
+}
+
+pub fn zero(available: bool) -> Motion { Motion { available: available, x: 0i32, y: 0i32 } }
+
+@copy
+pub struct Cell {
+    pub depth: u8,
+    pub mode: u8,
+    pub qp: u8,
+    pub bypass: bool,
+    pub left: bool,
+    pub top: bool,
+    pub skipped: bool,
+    pub mv: Motion,
+    pub coded: bool,
+    pub transform_left: bool,
+    pub transform_top: bool,
+}
+
+@copy
+struct Region {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+}
+
+fn shape(mut r: Cabac, seq: Sequence, log: usize) -> usize {
+    if r.bin(PART) { return 0usize }
+    let horizontal = r.bin(PART + 1usize)
+    if log == seq.min_cu {
+        if !horizontal && log > 3usize && !r.bin(PART + 2usize) { return 3usize }
+    } else if seq.amp && !r.bin(PART + 3usize) {
+        let first = if horizontal { 4usize } else { 6usize }
+        return first + r.raw(1usize)
+    }
+    if horizontal { 1usize } else { 2usize }
+}
+
+fn partition(x: usize, y: usize, n: usize, kind: usize, i: usize) -> Region {
+    if kind == 0usize { return Region { x: x, y: y, w: n, h: n } }
+    let half = n / 2usize
+    if kind == 3usize {
+        return Region { x: x + i % 2usize * half, y: y + i / 2usize * half, w: half, h: half }
+    }
+    let split = if kind < 4usize { half } else if kind % 2usize == 0usize { n / 4usize } else { n - n / 4usize }
+    let size = if i == 0usize { split } else { n - split }
+    if kind == 1usize || kind == 4usize || kind == 5usize {
+        Region { x: x, y: y + i * split, w: n, h: size }
+    } else { Region { x: x + i * split, y: y, w: size, h: n } }
+}
+
+fn same(a: Motion, b: Motion) -> bool {
+    a.available && b.available && a.x == b.x && a.y == b.y
+}
+
+fn neighbor(grid: [Cell], seq: Sequence, x: usize, y: usize) -> Motion {
+    if x >= seq.width || y >= seq.height { return zero(false) }
+    grid[y / 4usize * (seq.width / 4usize) + x / 4usize].mv
+}
+
+fn temporal(ref_grid: [Cell], seq: Sequence, region: Region) -> Motion {
+    let x = region.x + region.w
+    let y = region.y + region.h
+    let ctu = 1usize << seq.ctu.to_u32()
+    // The collocated candidate may cross a CTU column but not a row.
+    // Both picture distances are one, so scaling leaves the MV unchanged.
+    if x < seq.width && y < seq.height && y / ctu == region.y / ctu {
+        let br = neighbor(ref_grid, seq, x / 16usize * 16usize, y / 16usize * 16usize)
+        if br.available { return br }
+    }
+    let cx = (region.x + region.w / 2usize) / 16usize * 16usize
+    let cy = (region.y + region.h / 2usize) / 16usize * 16usize
+    neighbor(ref_grid, seq, cx, cy)
+}
+
+fn predictor(grid: [Cell], ref_grid: [Cell], seq: Sequence, p: Params, region: Region,
+             merge: bool, index: usize, kind: usize, part: usize) -> Motion {
+    let x = region.x
+    let y = region.y
+    let right = x + region.w
+    let bottom = y + region.h
+    let mut a1 = if x > 0usize { neighbor(grid, seq, x - 1usize, bottom - 1usize) } else { zero(false) }
+    let mut b1 = if y > 0usize { neighbor(grid, seq, right - 1usize, y - 1usize) } else { zero(false) }
+    let mut b0 = if y > 0usize { neighbor(grid, seq, right, y - 1usize) } else { zero(false) }
+    let a0 = if x > 0usize { neighbor(grid, seq, x - 1usize, bottom) } else { zero(false) }
+    let b2 = if x > 0usize && y > 0usize { neighbor(grid, seq, x - 1usize, y - 1usize) } else { zero(false) }
+    if kind == 3usize && part == 2usize { b0 = zero(false) }
+    let mut candidates = [zero(false); 5]
+    if merge {
+        if part == 1usize {
+            if kind == 2usize || kind == 6usize || kind == 7usize { a1 = zero(false) }
+            if kind == 1usize || kind == 4usize || kind == 5usize { b1 = zero(false) }
+        }
+        candidates[0usize] = a1
+        if !same(b1, a1) { candidates[1usize] = b1 }
+        if !same(b0, b1) { candidates[2usize] = b0 }
+        if !same(a0, a1) { candidates[3usize] = a0 }
+        if !same(b2, a1) && !same(b2, b1) { candidates[4usize] = b2 }
+    } else {
+        let left = if a0.available { a0 } else { a1 }
+        let top = if b0.available { b0 } else if b1.available { b1 } else { b2 }
+        candidates[0usize] = left
+        if !same(left, top) { candidates[1usize] = top }
+    }
+    let mut count = 0usize
+    for i in 0usize..5usize {
+        if count == 4usize { break }
+        if candidates[i].available {
+            if index == count { return candidates[i] }
+            count += 1usize
+        }
+    }
+    if p.temporal && index == count {
+        let mv = temporal(ref_grid, seq, region)
+        if mv.available { return mv }
+    }
+    zero(true)
+}
+
+fn component(mut r: Cabac, big: bool) -> Result<i32, MediaError> {
+    let mut value = 1i32
+    if big {
+        let mut order = 1usize
+        while r.bypass() {
+            if order == 15usize { return Err(media_err(.InvalidData, r.bits.pos / 8usize, 2017u32)) }
+            order += 1usize
+        }
+        value = (1i32 << order.to_u32()) + r.raw(order).to_i32()
+    }
+    if r.bypass() { value = -value }
+    if value < -32768i32 || value > 32767i32 { return Err(media_err(.InvalidData, r.bits.pos / 8usize, 2018u32)) }
+    Ok(value)
+}
+
+fn wrap(value: i32) -> i32 { ((value + 32768i32) & 65535i32) - 32768i32 }
+
+pub fn motion(mut r: Cabac, mut grid: [Cell], ref_grid: [Cell], seq: Sequence, p: Params,
+              x: usize, y: usize, log: usize, skip: bool, bypass: bool) -> Result<(bool, bool), MediaError> {
+    let kind = if skip { 0usize } else { shape(mut r, seq, log) }
+    let count = if kind == 0usize { 1usize } else if kind == 3usize { 4usize } else { 2usize }
+    let mut merged = false
+    for part in 0usize..count {
+        let region = partition(x, y, 1usize << log.to_u32(), kind, part)
+        merged = skip || r.bin(MERGE)
+        let mut index = 0usize
+        let mut dx = 0i32
+        let mut dy = 0i32
+        if merged {
+            if p.merge_count > 1usize && r.bin(MERGE_IDX) {
+                index = 1usize
+                while index + 1usize < p.merge_count && r.bypass() { index += 1usize }
+            }
+        } else {
+            let has_x = r.bin(MVD)
+            let has_y = r.bin(MVD)
+            let big_x = has_x && r.bin(MVD + 1usize)
+            let big_y = has_y && r.bin(MVD + 1usize)
+            if has_x { dx = component(mut r, big_x)? }
+            if has_y { dy = component(mut r, big_y)? }
+            if r.bin(MVP) { index = 1usize }
+        }
+        let base = predictor(grid, ref_grid, seq, p, region, merged, index, kind, part)
+        let mv = Motion { available: true, x: wrap(base.x + dx), y: wrap(base.y + dy) }
+        for j in 0usize..(region.h / 4usize) {
+            let first = (region.y / 4usize + j) * (seq.width / 4usize) + region.x / 4usize
+            for i in 0usize..(region.w / 4usize) {
+                let at = first + i
+                grid[at].depth = (seq.ctu - log).to_u8()
+                grid[at].bypass = bypass
+                grid[at].skipped = skip
+                grid[at].mv = mv
+                // Even a skipped CU borders a different transform block.
+                // Interior prediction partitions are not transform edges.
+                grid[at].transform_left = region.x == x && i == 0usize
+                grid[at].transform_top = region.y == y && j == 0usize
+                grid[at].left = i == 0usize
+                grid[at].top = j == 0usize
+            }
+        }
+    }
+    let residual = !skip && ((kind == 0usize && merged) || r.bin(ROOT_CBF))
+    Ok((residual, kind != 0usize))
+}
+
+const LUMA: [i32; 32] = [
+     0i32, 0i32, 0i32, 64i32, 0i32, 0i32, 0i32, 0i32,
+    -1i32, 4i32,-10i32,58i32,17i32,-5i32, 1i32, 0i32,
+    -1i32, 4i32,-11i32,40i32,40i32,-11i32,4i32,-1i32,
+     0i32, 1i32,-5i32, 17i32,58i32,-10i32,4i32,-1i32,
+]
+const CHROMA: [i32; 32] = [
+     0i32,64i32, 0i32, 0i32, -2i32,58i32,10i32,-2i32,
+    -4i32,54i32,16i32,-2i32, -6i32,46i32,28i32,-4i32,
+    -4i32,36i32,36i32,-4i32, -4i32,28i32,46i32,-6i32,
+    -2i32,16i32,54i32,-4i32, -2i32,10i32,58i32,-2i32,
+]
+
+fn clamp(value: i32, size: usize) -> usize {
+    if value < 0i32 { 0usize } else if value.to_usize() >= size { size - 1usize } else { value.to_usize() }
+}
+
+fn interpolate(src: Plane, x: i32, y: i32, fx: usize, fy: usize, taps: usize, filter: [i32]) -> i32 {
+    let center = (taps / 2usize - 1usize).to_i32()
+    let mut sum = 0i32
+    for j in 0usize..taps {
+        let v = filter[fy * taps + j]
+        if v == 0i32 { continue }
+        let row = clamp(y + j.to_i32() - center, src.height) * src.width
+        let mut part = 0i32
+        for i in 0usize..taps {
+            let h = filter[fx * taps + i]
+            if h != 0i32 { part += src.pixels[row + clamp(x + i.to_i32() - center, src.width)].to_i32() * h }
+        }
+        sum += part * v
+    }
+    sum >> 6u32
+}
+
+pub fn compensate(mut plane: Plane, src: Plane, grid: [Cell], x: usize, y: usize, size: usize,
+                  color: bool, weight: Weight) {
+    let sub = if color { 2usize } else { 1usize }
+    let bits = if color { 3u32 } else { 2u32 }
+    let mask = (1i32 << bits) - 1i32
+    let n = size / sub
+    let round = 1i32 << (weight.shift + 5u32)
+    for j in 0usize..n {
+        for i in 0usize..n {
+            let px = x / sub + i
+            let py = y / sub + j
+            let mv = grid[py * sub / 4usize * (plane.width * sub / 4usize) + px * sub / 4usize].mv
+            let sx = px.to_i32() + (mv.x >> bits)
+            let sy = py.to_i32() + (mv.y >> bits)
+            let fx = (mv.x & mask).to_usize()
+            let fy = (mv.y & mask).to_usize()
+            let sample = if fx == 0usize && fy == 0usize {
+                src.pixels[clamp(sy, src.height) * src.width + clamp(sx, src.width)].to_i32() * 64i32
+            } else if color { interpolate(src, sx, sy, fx, fy, 4usize, CHROMA) }
+              else { interpolate(src, sx, sy, fx, fy, 8usize, LUMA) }
+            plane.pixels[py * plane.width + px] = clip8(((sample * weight.factor + round) >> (weight.shift + 6u32)) + weight.offset)
+        }
+    }
+    plane.mark(x / sub, y / sub, n)
+}

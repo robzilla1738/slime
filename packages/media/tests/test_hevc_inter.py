@@ -27,6 +27,8 @@ def exercise(cli, root):
         ("motion", "testsrc2=size=96x80", 4, off + ":ctu=32"),
         ("crop", "testsrc2=size=174x94:rate=12", 10, "tu-inter-depth=2"),
         ("scroll", "testsrc=size=148x96,scroll=h=0.017:v=0.013", 6, "rect=1:amp=1"),
+        ("lossless", "testsrc2=size=194x126", 8, "lossless=1"),
+        ("amp", "testsrc2=size=194x126", 8, "amp=1:rect=1:rd=5:merange=32"),
         ("fade", "testsrc2=size=128x96,fade=t=in:s=0:n=12", 14, "weightp=1"),
         ("refresh", "testsrc2=size=258x146", 10, "keyint=5:pools=2:wpp=1"),
     ]:
@@ -35,6 +37,8 @@ def exercise(cli, root):
         trace = subprocess.run(["ffmpeg", "-i", path, "-c:v", "copy", "-bsf:v", "trace_headers",
                                 "-f", "null", "-"], text=True, capture_output=True, check=True).stderr
         assert re.search(r"slice_type\s+010 = 1", trace)
+        if name == "fade":
+            assert re.search(r"luma_weight_l0_flag\[0\]\s+1 = 1", trace)
         if name == "refresh":
             assert re.search(r"entropy_coding_sync_enabled_flag\s+1 = 1", trace)
         compare(cli, path)
@@ -46,9 +50,12 @@ def exercise(cli, root):
     # Missing reference and invalid POC progression must not replace output.
     positions = [m.start() for m in re.finditer(bytes([0, 0, 1, 2, 1]), data)]
     assert len(positions) >= 3
+    idr = re.search(rb"\x00\x00\x01[\x26\x28]\x01", data).start()
+    assert idr < positions[0]
     prior = root / "prior.raw"
     prior.write_bytes(b"prior")
-    for payload in (data[:positions[0]] + data[positions[1]:], data[:-12],
+    for payload in (data[:idr] + data[positions[0]:], data[:-12],
+                    data[:positions[0]] + data[positions[1]:],
                     data[:positions[2]] + data[positions[1]:]):
         path.write_bytes(payload)
         assert decode(cli, path, prior, "hevc-video").returncode == 1
