@@ -59,3 +59,14 @@ The staged layout check used the local CLI, not a release kit.
 Other host SDKs, cross-targets, TCP and UDP admission together,
 worker scheduling, custom deadlines, multi-certificate chains,
 large protocol campaigns and independent throughput remain open.
+
+Independent review identified a diagnostic mismatch at 83346c62.
+The driver correctly required the transport archive, but reported the
+ordinary HTTP archive name when the SDK lacked it. The new negative
+case at 0b5de294 failed on that spelling and passed with discovery
+reporting the same path it checks. No link or runtime path changed.
+
+```sh
+cargo build --offline --locked -q -p slime-cli
+SLIME_BIN="$PWD/target/debug/slime" python3 -B crates/slime-cli/tests/h3/missing_archive.py
+```

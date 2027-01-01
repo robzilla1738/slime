@@ -133,7 +133,7 @@ pub(super) fn ensure_net_archive(staging: &Path, h3: bool) -> Result<PathBuf, Co
             let expected_path = exe
                 .parent()
                 .and_then(Path::parent)
-                .map(|prefix| prefix.join("share/slime/lib").join(lib_name))
+                .map(|prefix| prefix.join("share/slime/lib").join(sdk_name))
                 .map_or_else(|| format!("<sdk>/share/slime/lib/{sdk_name}"), |p| p.display().to_string());
             CodegenError::new(format!(
                 "installed Slime HTTP library is missing (expected `{expected_path}`). Reinstall or re-extract the matching Slime SDK archive (keeping `bin/` and `share/slime/` together), or run pure logic/WASM targets that do not link HTTP."
