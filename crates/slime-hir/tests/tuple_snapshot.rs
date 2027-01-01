@@ -30,3 +30,25 @@ fn tuple_fields_and_constructors_survive_body_edits() {
         }
     }
 }
+
+#[test]
+fn tuple_layout_invalidates_def_hash_but_trivia_does_not() {
+    let key = |src| {
+        let parsed = parse(FileId(0), src);
+        assert!(parsed.diagnostics.is_empty(), "{src}");
+        let hir = lower_module_for_target(ModuleId(0), &parsed.module, PointerWidth::W64);
+        let id = hir.symbols["Pair"];
+        hir.defs[id.0 as usize].hash
+    };
+    let baseline = key("struct Pair(pub i32, bool)");
+    assert_eq!(baseline, key("// comment\nstruct Pair( pub i32, bool )"));
+    for other in [
+        "struct Pair(pub u32, bool)",
+        "struct Pair(pub bool, i32)",
+        "struct Pair(i32, bool)",
+        "struct Pair(pub i32)",
+        "struct Pair { pub value: i32, flag: bool }",
+    ] {
+        assert_ne!(baseline, key(other), "{other}");
+    }
+}
