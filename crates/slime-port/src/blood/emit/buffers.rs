@@ -58,7 +58,10 @@ impl BloodCtx<'_> {
     ) -> String {
         let target = self.render_expr(receiver, None);
         let size = self.render_as_usize(count);
-        if path(receiver).is_some_and(|p| reads_owner(count, p.split('.').next().unwrap_or(&p))) {
+        // A plain receiver path has no observable evaluation effects.
+        // Stage computed sizes unconditionally, including reads hidden in
+        // branch bodies or an alias. Leave effectful receivers in place.
+        if path(receiver).is_some() && !matches!(count, Expr::Int(..) | Expr::Ident(..)) {
             let mut local = "_blood_size".to_owned();
             while self.lookup_type(&local).is_some() {
                 local.push('_');
