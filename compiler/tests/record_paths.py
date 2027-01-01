@@ -41,6 +41,33 @@ class RecordPaths(unittest.TestCase):
             """,
         })
 
+    def test_module_owned_receiver(self):
+        self.compare("""
+            mod left
+            mod right
+            pub fn main() {
+                let a = left.Span { first: 11i32, last: 26i32 }
+                let b = right.Span { value: 4i32 }
+                println(a.size())
+                println(b.size())
+            }
+        """, "15\n28\n", {
+            "left": """
+                @copy
+                pub struct Span { first: i32, last: i32 }
+                impl Span {
+                    pub fn size(self) -> i32 { self.last - self.first }
+                }
+            """,
+            "right": """
+                @copy
+                pub struct Span { value: i32 }
+                impl Span {
+                    pub fn size(self) -> i32 { self.value * 7i32 }
+                }
+            """,
+        })
+
     def test_homonyms(self):
         self.compare("""
             mod black
