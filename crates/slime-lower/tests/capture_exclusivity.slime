@@ -1,0 +1,11 @@
+@copy
+struct State { count: usize }
+impl State {
+    fn bump(mut self) { self.count += 1usize }
+}
+fn bad(mut s: State) -> usize {
+    let mut f = || { s.bump() }
+    s.count = 10usize
+    f()
+    s.count
+}

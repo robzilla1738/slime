@@ -19,7 +19,7 @@ impl Checker<'_> {
                 let mut caps = Vec::new();
                 collect_expr_free_locals(body, &bound, &mut caps);
                 let mut mut_caps = Vec::new();
-                collect_expr_mut_free_locals(body, &bound, &mut mut_caps);
+                collect_expr_mut_free_locals(&|e| self.is_mut_receiver(e), body, &bound, &mut mut_caps);
                 if !caps.is_empty() || !mut_caps.is_empty() {
                     closure_caps.push((i, caps, mut_caps));
                 }

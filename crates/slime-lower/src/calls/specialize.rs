@@ -429,8 +429,7 @@ impl<'a> MirLowerCtx<'a> {
         }
         let mut free_hls: Vec<HirLocalId> = Vec::new();
         collect_free_locals_expr(body, &bound, &mut free_hls);
-        let mut mut_free_hls: Vec<HirLocalId> = Vec::new();
-        collect_mut_free_locals_expr(body, &bound, &mut mut_free_hls);
+        let mut_free_hls = self.check.mutable_captures(self.hir, body, &bound);
 
         let name = format!("__{prefix}_{}", self.synth_counter);
         self.synth_counter += 1;

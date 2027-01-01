@@ -115,6 +115,8 @@ impl<'a> LoanAnalyzer<'a> {
                         }
                         let mut free = Vec::new();
                         crate::checker::collect_expr_mut_free_locals(
+                            &|e| matches!(&e.kind, HirExprKind::MethodCall { base, .. }
+                                if self.mut_access_exprs.contains(&base.id)),
                             callee_body,
                             &bound,
                             &mut free,
