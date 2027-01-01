@@ -64,7 +64,10 @@ impl BloodCtx<'_> {
                 self.em.writeln(&format!("@budget(steps <= {max})"));
                 if self.uses_workers {
                     self.em.emit_obligation(
-                        "blood", "compiled_step_budget", f.line, arg,
+                        "blood",
+                        "compiled_step_budget",
+                        f.line,
+                        arg,
                         "Verify that this bound includes worker execution and coroutine resumes.",
                     );
                 }

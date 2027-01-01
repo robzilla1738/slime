@@ -3727,7 +3727,10 @@ test "search keeps decoded strings owned across inline and spill" {
     let dir = source_tree(
         "owned_search",
         &[
-            ("package.blood", "Package { name: \"owned_search\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"owned_search\", caps: [] }\n",
+            ),
             ("owned_search.blood", source),
         ],
     );
@@ -3763,7 +3766,10 @@ test "qualified tags own their assigned text" {
     let dir = source_tree(
         "qualified_tags",
         &[
-            ("package.blood", "Package { name: \"qualified_tags\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"qualified_tags\", caps: [] }\n",
+            ),
             ("qualified_tags.blood", source),
         ],
     );
@@ -3795,7 +3801,10 @@ test "the borrowed spare writer commits only its written prefix" {
     let dir = source_tree(
         "bytes_window",
         &[
-            ("package.blood", "Package { name: \"bytes_window\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"bytes_window\", caps: [] }\n",
+            ),
             ("bytes_window.blood", source),
         ],
     );
@@ -3828,7 +3837,10 @@ test "owned keys retain their original bytes and support borrowed lookups" {
     let dir = source_tree(
         "key_owners",
         &[
-            ("package.blood", "Package { name: \"key_owners\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"key_owners\", caps: [] }\n",
+            ),
             ("key_owners.blood", source),
         ],
     );
@@ -3872,7 +3884,10 @@ test "shared cache survives deferred release" {
     let dir = source_tree(
         "shared_slot",
         &[
-            ("package.blood", "Package { name: \"shared_slot\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"shared_slot\", caps: [] }\n",
+            ),
             ("shared_slot.blood", source),
         ],
     );
@@ -3915,7 +3930,10 @@ test "restore final owned state on early return and error" {
     let dir = source_tree(
         "return_slot",
         &[
-            ("package.blood", "Package { name: \"return_slot\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"return_slot\", caps: [] }\n",
+            ),
             ("return_slot.blood", source),
         ],
     );
@@ -3946,7 +3964,10 @@ test "borrow either input and preserve integer boundaries" {
     let dir = source_tree(
         "carrier_views",
         &[
-            ("package.blood", "Package { name: \"carrier_views\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"carrier_views\", caps: [] }\n",
+            ),
             ("carrier_views.blood", source),
         ],
     );
@@ -3980,7 +4001,10 @@ test "read inputs before transferring into the result" {
     let dir = source_tree(
         "move_fields",
         &[
-            ("package.blood", "Package { name: \"move_fields\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"move_fields\", caps: [] }\n",
+            ),
             ("move_fields.blood", source),
         ],
     );
@@ -4015,7 +4039,10 @@ test "preserve clusters and advance past single malformed bytes" {
     let dir = source_tree(
         "terminal_cells",
         &[
-            ("package.blood", "Package { name: \"terminal_cells\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"terminal_cells\", caps: [] }\n",
+            ),
             ("terminal_cells.blood", source),
         ],
     );
@@ -4051,7 +4078,10 @@ test "explicit trait name keeps a mutable receiver and fills accept different wi
     let dir = source_tree(
         "sink_dispatch",
         &[
-            ("package.blood", "Package { name: \"sink_dispatch\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"sink_dispatch\", caps: [] }\n",
+            ),
             ("sink_dispatch.blood", source),
         ],
     );
@@ -4079,7 +4109,10 @@ test "truncate observes the original size before opening the mutable loan" {
     let dir = source_tree(
         "truncate_tail",
         &[
-            ("package.blood", "Package { name: \"truncate_tail\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"truncate_tail\", caps: [] }\n",
+            ),
             ("truncate_tail.blood", source),
         ],
     );

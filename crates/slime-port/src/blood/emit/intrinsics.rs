@@ -392,11 +392,15 @@ impl BloodCtx<'_> {
             ));
         }
         let integer_input = match (class, method, args) {
-            ("std.u8" | "std.u16" | "std.u32" | "std.u64", "trailing_zeros" | "isqrt", [(_,_,value)]) =>
-                Some((class[4..].to_string(), value)),
-            (_, "isqrt", []) => self.infer_expr_type(owner)
-                .filter(|ty|matches!(ty.as_str(),"u8" | "u16" | "u32" | "u64"))
-                .map(|ty|(ty,owner.as_ref())),
+            (
+                "std.u8" | "std.u16" | "std.u32" | "std.u64",
+                "trailing_zeros" | "isqrt",
+                [(_, _, value)],
+            ) => Some((class[4..].to_string(), value)),
+            (_, "isqrt", []) => self
+                .infer_expr_type(owner)
+                .filter(|ty| matches!(ty.as_str(), "u8" | "u16" | "u32" | "u64"))
+                .map(|ty| (ty, owner.as_ref())),
             _ => None,
         };
         if let Some((ty, value)) = integer_input {
@@ -538,20 +542,38 @@ impl BloodCtx<'_> {
                 ));
             }
         }
-        if let ("std.text","cmp", [a,b]) = (class,method,args) {
-            self.declare("ordering","@copy
-pub enum Ordering { Less, Equal, Greater }");
-            self.declare("text_compare","fn _blood_text_compare(a: str,b:str) -> Ordering {
+        if let ("std.text", "cmp", [a, b]) = (class, method, args) {
+            self.declare(
+                "ordering",
+                "@copy
+pub enum Ordering { Less, Equal, Greater }",
+            );
+            self.declare(
+                "text_compare",
+                "fn _blood_text_compare(a: str,b:str) -> Ordering {
     let order = a.cmp(b)
     if order < 0i32 { .Less } else if order > 0i32 { .Greater } else { .Equal }
-}");
-            return Some(format!("_blood_text_compare({}, {})",self.render_expr(&a.2,Some("str")),self.render_expr(&b.2,Some("str"))));
+}",
+            );
+            return Some(format!(
+                "_blood_text_compare({}, {})",
+                self.render_expr(&a.2, Some("str")),
+                self.render_expr(&b.2, Some("str"))
+            ));
         }
         if let ("insert" | "contains_str", [key]) = (method, args) {
             if self.infer_expr_type(owner).as_deref() == Some("Set<String>") {
-                let op = if method == "insert" { "insert" } else { "contains" };
+                let op = if method == "insert" {
+                    "insert"
+                } else {
+                    "contains"
+                };
                 let ty = if op == "insert" { "String" } else { "str" };
-                return Some(format!("{}.{op}({})",self.render_expr(owner,None),self.render_expr(&key.2,Some(ty))));
+                return Some(format!(
+                    "{}.{op}({})",
+                    self.render_expr(owner, None),
+                    self.render_expr(&key.2, Some(ty))
+                ));
             }
         }
         if let ("cmp", [other]) = (method, args) {
@@ -924,10 +946,18 @@ pub enum Ordering { Less, Equal, Greater }");
                 return Some(format!("_blood_zeroed({})", self.render_as_usize(&n.2)));
             }
             ("std.test", "assert_eq_str", [label, got, want]) => {
-                self.declare("assert_eq_str","fn _blood_assert_eq_str(label: str, actual: str, expected: str) {
+                self.declare(
+                    "assert_eq_str",
+                    "fn _blood_assert_eq_str(label: str, actual: str, expected: str) {
     assert actual == expected, label
-}");
-                return Some(format!("_blood_assert_eq_str({}, {}, {})", self.render_expr(&label.2,Some("str")), self.render_expr(&got.2,Some("str")),self.render_expr(&want.2,Some("str"))));
+}",
+                );
+                return Some(format!(
+                    "_blood_assert_eq_str({}, {}, {})",
+                    self.render_expr(&label.2, Some("str")),
+                    self.render_expr(&got.2, Some("str")),
+                    self.render_expr(&want.2, Some("str"))
+                ));
             }
             ("std.test", "fail_msg", [msg]) => {
                 return Some(format!(

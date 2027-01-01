@@ -50,7 +50,12 @@ pub(super) fn reads_owner(expr: &Expr, owner: &str) -> bool {
 }
 
 impl BloodCtx<'_> {
-    pub(super) fn buffer_size_call(&mut self, receiver: &Expr, method: &str, count: &Expr) -> String {
+    pub(super) fn buffer_size_call(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        count: &Expr,
+    ) -> String {
         let target = self.render_expr(receiver, None);
         let size = self.render_as_usize(count);
         if path(receiver).is_some_and(|p| reads_owner(count, p.split('.').next().unwrap_or(&p))) {
@@ -502,7 +507,11 @@ impl BloodCtx<'_> {
         let method = method.as_str();
         if let ("byte", [index]) = (method, args) {
             if self.infer_expr_type(receiver).as_deref() == Some("Vec<u8>") {
-                return Some(format!("{}[{}]",self.render_expr(receiver,None),self.render_as_usize(&index.2)));
+                return Some(format!(
+                    "{}[{}]",
+                    self.render_expr(receiver, None),
+                    self.render_as_usize(&index.2)
+                ));
             }
         }
         if let ("push", [arg]) = (method, args) {
@@ -670,9 +679,13 @@ impl BloodCtx<'_> {
                 ));
             }
         }
-        if let ("push_bytes", [src]) = (method,args) {
-            if self.infer_expr_type(receiver).as_deref()==Some("_BloodSpareWriter") {
-                return Some(format!("{}.push_bytes({})",self.render_expr(receiver,None),self.render_expr(&src.2,Some("[u8]"))));
+        if let ("push_bytes", [src]) = (method, args) {
+            if self.infer_expr_type(receiver).as_deref() == Some("_BloodSpareWriter") {
+                return Some(format!(
+                    "{}.push_bytes({})",
+                    self.render_expr(receiver, None),
+                    self.render_expr(&src.2, Some("[u8]"))
+                ));
             }
         }
         if matches!(method, "write_spare" | "write_spare_u8" | "write_zeroed_u8")
@@ -774,12 +787,18 @@ impl BloodCtx<'_> {
                     .get(1)
                     .map_or_else(|| "0u8".to_owned(), |v| self.render_expr(&v.2, Some(elem)));
                 if self.borrowed_methods.has_bound(elem, "Copy") {
-                    self.declare("filled_copy", "fn _blood_filled_copy<T: Copy>(count: usize, value: T) -> Vec<T> {
+                    self.declare(
+                        "filled_copy",
+                        "fn _blood_filled_copy<T: Copy>(count: usize, value: T) -> Vec<T> {
     let mut out: Vec<T> = Vec.with_capacity(count)
     for _ in 0usize..count { out.push(value) }
     out
-}");
-                    return Some(format!("_blood_filled_copy({}, {value})", self.render_as_usize(&n.2)));
+}",
+                    );
+                    return Some(format!(
+                        "_blood_filled_copy({}, {value})",
+                        self.render_as_usize(&n.2)
+                    ));
                 }
                 let name = format!("_blood_filled_{}", safe_ident(elem));
                 if value == ".None" && elem.starts_with("Option<") {
