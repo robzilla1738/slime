@@ -73,7 +73,7 @@ pub fn emit_file(
     }
 
     for item in &file.items {
-        ctx.emit_item(item);
+        ctx.emit_item(item, path_label);
     }
     ctx.em.flush_remaining_comments();
 
@@ -146,11 +146,28 @@ fn ts_type_is_dynamic(raw: Option<&str>) -> bool {
 }
 
 impl TsCtx {
-    fn emit_item(&mut self, item: &Item) {
+    fn emit_item(&mut self, item: &Item, path_label: &str) {
         match item {
             Item::Import(summary, line) => {
                 self.em.flush_comments_before(*line);
                 self.em.writeln(&format!("// ts import {summary}"));
+            }
+            Item::NamedImport { from, names, exported, line } => {
+                self.em.flush_comments_before(*line);
+                if let Some(module) = crate::package::relative_module(path_label, from) {
+                    let vis = if *exported { "pub " } else { "" };
+                    for (original, alias) in names {
+                        let name = safe_ident(original);
+                        let renamed = alias.as_deref().map(|a| format!(" as {}", safe_ident(a))).unwrap_or_default();
+                        self.em.writeln(&format!("{vis}use {module}.{name}{renamed}"));
+                    }
+                } else {
+                    // The test and assertion APIs are lowered by emit_stmt.
+                    if !matches!(from.as_str(), "node:test" | "node:assert" | "node:assert/strict" | "assert") {
+                        self.em.diag("M_TS_IMPORT", *line, format!("unresolved named import from {from:?}"));
+                    }
+                    self.em.writeln(&format!("// ts import {names:?} from {from:?}"));
+                }
             }
             Item::Interface {
                 is_export,

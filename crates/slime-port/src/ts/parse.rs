@@ -185,9 +185,44 @@ impl<'a> Parser<'a> {
         out.trim().to_owned()
     }
 
+    fn parse_named_import(&mut self, exported: bool, line: usize) -> Result<Item, (usize, String)> {
+        self.expect_sym("{")?;
+        let mut names = Vec::new();
+        while !self.check_sym("}") {
+            if self.check_kw("type") && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(id)) if id != "as") {
+                self.pos += 1;
+            }
+            let name = self.expect_ident()?;
+            let alias = if self.eat_kw("as") { Some(self.expect_ident()?) } else { None };
+            names.push((name, alias));
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym("}")?;
+        if exported && !self.check_kw("from") {
+            return Ok(Item::Import("export".to_owned(), line));
+        }
+        if !self.eat_kw("from") {
+            return Err((self.line(), "expected from after import list".to_owned()));
+        }
+        let TokKind::Str(from) = self.cur().kind.clone() else {
+            return Err((self.line(), "expected module specifier".to_owned()));
+        };
+        self.pos += 1;
+        self.eat_sym(";");
+        Ok(Item::NamedImport { from, names, exported, line })
+    }
+
     fn parse_item(&mut self) -> Result<Item, (usize, String)> {
         let line = self.line();
         if self.eat_kw("import") {
+            if self.check_kw("type") && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("{"))) {
+                self.pos += 1;
+            }
+            if self.check_sym("{") {
+                return self.parse_named_import(false, line);
+            }
             let mut summary = String::new();
             while !self.is_eof() && !self.eat_sym(";") {
                 let cur_line = self.line();
@@ -215,7 +250,10 @@ impl<'a> Parser<'a> {
         let is_export = self.eat_kw("export");
         if is_export {
             self.eat_kw("default");
-            if self.check_sym("{") || self.eat_sym("*") {
+            if self.check_sym("{") {
+                return self.parse_named_import(true, line);
+            }
+            if self.eat_sym("*") {
                 while !self.is_eof() && !self.eat_sym(";") {
                     self.pos += 1;
                 }
