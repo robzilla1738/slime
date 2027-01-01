@@ -117,3 +117,51 @@ SLIME_BIN="$PWD/target/debug/slime" sh apps/mobile_host/ios/build_ios.sh --ios-s
 | A09 | Signal-safe `SLMRUN02` crash export opens cleanly on the desk on both Linux x86-64 and macOS ARM64 (`slime open --json`), including `uncovered_head` ring-wrap metadata and mid-frame truncation recovery (`63/64` events intact). |
 | A13 / A15 / A16 | Core stays `@no_alloc` with `capabilities = []`; `libmobile_core.o` is `335,640 B` ELF / `193,800 B` Mach-O raw (`312,588 B` / `173,104 B` code); full mobile payload & memory on physical phones stay `--open`. |
 | A21 / A24 | Shared core verified on Linux x86-64 (E2B `slime-linux-x64-v2`) and macOS ARM64 + `iphonesimulator27.3` SDK typecheck; physical iPhone, physical Android phone, Android SDK/NDK/emulator, and developer accounts remain `--open` / `--missed`. |
+
+## Wave 4F addendum — Live iOS 27.0 Simulator & Android Host JNI Execution
+
+- **Branch:** `v0.1.0/feat/w4f-x04-mobile` (base `origin/v0.1.0/integration` `eb366bff`)
+- **Files modified (4 files, zero edits to `crates/` or `packages/mobile_core/`):**
+  - `apps/mobile_host/ios/build_ios.sh` — expands `$(EXECUTABLE_NAME)` → `SlimeMobileHost` when packaging `SlimeMobileHost.app/Info.plist` (fixes real `xcrun simctl install` failure: `missing its bundle executable "SlimeMobileHost.app/$(EXECUTABLE_NAME)"`)
+  - `apps/mobile_host/ios/SlimeMobileHost/SlimeMobileApp.swift` — adds optional `SLIME_MOBILE_SELF_CHECK=1` `.task` exercising `insertText`, `saveDocument`, `undo`, `redo`, viewport rotation (`844x390`), `stepGame`, `.background` → `.active` lifecycle, and `exportCrashReplaySample`, printing `SLIME_MOBILE_IOS_SIM_SELF_CHECK_OK`
+  - `apps/mobile_host/android/build_android.sh` — adds `--host-jni` mode auto-detecting JDK (`JAVA_HOME`, Homebrew `openjdk@21`, `java_home`), compiling pure-Slime `packages/mobile_core` (`--lib --release --target c --locked`) + `shared/mobile_bridge.c` + `android/app/src/main/cpp/mobile_jni.c` into `libslime_mobile_host.{dylib,so}`, compiling `android/tests/jni_host_check/com/slime/mobilehost/*.java`, and running `com.slime.mobilehost.MobileJniHostCheck` live (keeps Gradle APK mode as default failing closed when `ANDROID_SDK_ROOT` is unset)
+  - `docs/v0.1.0/evidence/orders/X04/README.md` — this addendum
+
+### Live results (macOS `arm64`, OpenJDK `21.0.13.1`, iOS `27.0` Simulator `iPhone 18 Pro`)
+
+```sh
+bash apps/mobile_host/android/build_android.sh --host-jni
+env -u ANDROID_SDK_ROOT -u ANDROID_HOME bash apps/mobile_host/android/build_android.sh
+bash apps/mobile_host/ios/build_ios.sh --host-checks
+bash apps/mobile_host/ios/build_ios.sh --ios-sim
+xcrun simctl boot <IOS27_SIM_UDID> && xcrun simctl bootstatus <IOS27_SIM_UDID> -b
+xcrun simctl install <IOS27_SIM_UDID> apps/mobile_host/ios/.build/SlimeMobileHost.app
+SIMCTL_CHILD_SLIME_MOBILE_SELF_CHECK=1 xcrun simctl launch --console <IOS27_SIM_UDID> com.slime.mobilehost
+xcrun simctl shutdown <IOS27_SIM_UDID>
+python3 -B apps/mobile_host/tools/store_check.py --platform ios
+python3 -B apps/mobile_host/tools/store_check.py --platform android
+python3 -B -m unittest apps/mobile_host/tools/test_mobile_tools.py apps/mobile_host/tools/tests/test_x04_review_adversarial.py
+python3 -B bench/v008/packages/ecosystem_audit.py --slime "$SLIME" --strict-trusted
+```
+
+- **Live iOS 27.0 Simulator (`iPhone 18 Pro`, booted & shut down cleanly):**
+  - `SIM_INSTALL_OK`
+  - `SLIME_MOBILE_IOS_SIM_SELF_CHECK_OK doc=13 status=Exported crash_latest.slimerun`
+  - Exported `crash_latest.slimerun` (`2,872 B`, `11 events`, magic bytes `SLMRUN02`, `SIM_SLMRUN02_OK`)
+- **Live Android Host JNI (`OpenJDK 21.0.13.1`):**
+  - `JNI_HOST_CHECK_OK layout=51 ticks=1 replay_bytes=1209`
+  - `mobile_jni.c` compiles cleanly with `-std=c11 -O2 -Wall -Wextra -Werror` (`JNI_WALL_WERROR_OK`)
+  - Default APK mode fails closed when `ANDROID_SDK_ROOT`/`ANDROID_HOME` unset (`ANDROID_APK_FAIL_CLOSED_OK`)
+- **Host / C / Tool suites:**
+  - `test_mobile_host`: `PASS` (`CORE_INIT_MS n=100 p50=0.0010 p95=0.0010 max=0.0020`, `SLMRUN02` 64 events)
+  - `ios_host_checks`: `PASS` (`SLMRUN02` export `1,465 B`)
+  - `test_x04_review_adversarial.c`: `X04_ADV_C_DONE failures=0`
+  - `store_check.py`: iOS `0 errors`, Android `0 errors`
+  - `test_mobile_tools.py` + `test_x04_review_adversarial.py`: **13/13 OK** (`0.457s`)
+  - `slime check --offline --locked packages/mobile_core`: `ok: package mobile_core (2 package(s) checked, 0 errors)`
+  - `ecosystem_audit.py --strict-trusted`: **66/66** (`verify_passed: 66, trusted_unverified_self: []`)
+
+### Honest remaining open items
+
+- Physical iPhone and Android devices, Android SDK/NDK/Gradle APK assembly, App Store / Play Store developer accounts, and `aarch64-linux-android` NDK sysroot cross-link remain open.
+- `crates/slime-cli/src/commands/run/device.rs` was not modified (uses pre-existing `ios-sim` flow; prebuilt `review-cedar/release/slime` predates `--device`, so `cargo test -p slime-cli --test x04_mobile_device_e2e` was not re-run in this shell-only change).

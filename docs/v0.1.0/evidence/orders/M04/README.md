@@ -98,3 +98,33 @@ All runs keep full `SLMCLST1` SHA-256 framing, TCP loopback transport, exact `i1
   - `m04_cluster` **6/6 passed** (including `slmclst2_auth_encryption_tamper_downgrade_and_live_tcp_training` matching exact `c961aa0b...` SHA-256 on both 2-process `SLMCLST2` and `--listen`/`--peers` remote worker mode; `M04_SCALE w1=1218.27ms w2=647.06ms (94.1% eff) w4=379.15ms (80.3% eff)`).
   - `m04_review_birch_adversarial` **4/4 passed**.
   - External 4-machine physical GPU cluster remains open on the owner list.
+
+## Wave 4D Addendum — End-to-End `slime cluster` CLI & Multi-Process Runtime
+
+- **Files changed:**
+  - `crates/slime-cluster/src/worker.rs` (exported from `lib.rs`): shared authenticated `SLMCLST2` worker server (`serve_worker_stream`, `run_worker_listen` printing `READY <local_addr>` for race-free `:0` binding), checkpointed peer coordinator (`run_on_live_workers`), exact single-node reference (`single_node_exact_sha256`), and self-contained fault-recovery rehearsal (`verify_multi_process_with_faults`).
+  - `crates/slime-cli/Cargo.toml` & `Cargo.lock`: added local path dependency `slime-cluster = { path = "../slime-cluster" }` (`+1` line in `Cargo.lock`, zero external crates).
+  - `crates/slime-cli/src/commands/cluster/mod.rs`: added top-level `slime cluster <plan|worker|run|verify>` (`cli` count `51 -> 52`):
+    - `plan <file.slime> [--pipeline FN] [--elems N] [--topology JSON|PATH] [--json]`: compiles real Slime pipelines via `slime_lower::compute_graph::compile_pipeline_from_source` and places them via `slime_cluster::mir_bridge::place_mir_compute_graph` (failing closed on impure/invalid/empty-topology/unbounded graphs).
+    - `worker --listen ADDR --rank N --secret HEX|env:VAR [--world-size N]`: standalone `SLMCLST2` authenticated TCP worker OS process.
+    - `run --workers ADDRS --secret HEX|env:VAR [--steps N] [--batch N] [--seed N] [--lr F] [--checkpoint-dir DIR] [--json]`: drives live separate worker OS processes with atomic checkpoints and idempotent `EffectLedger` commits.
+    - `verify [--workers N] [--steps N] [--batch N] [--kill-step K] [--seed N] [--lr F] [--json]`: spawns real `slime cluster worker` child OS processes, `SIGKILL`s one worker mid-run, recovers from checkpoint with zero repeated effects, and asserts exact 256-bit SHA-256 weight parity vs single-node exact `i128` execution.
+  - `packages/cluster/src/{graph,lib}.slime`: added pure-Slime `format_topology_json` emitting canonical `slime cluster plan --topology` JSON (verified in inline self-test; `packages/cluster` remains 100% pure Slime, zero capabilities).
+  - `crates/slime-cli/tests/w4d_cluster_e2e.rs`: end-to-end multi-OS-process CLI tests (`plan` positive + bad-topology + impure-GPU controls, `verify` with `SIGKILL` + exact SHA-256 parity + `6/6` effects, and `worker` + `run` over `SLMCLST2` TCP with `env:` secret + checkpoint file).
+  - CLI goldens & generated facts synced (`51 -> 52`): `crates/slime-cli/tests/golden/{help.txt,commands/completions/output.txt,commands/cluster/*}`, `docs/contributing/{architecture,governance}.md`, `docs/spec/00-overview.md`, `docs/spec/generated/*`, `docs/book/offline-help.html`.
+- **Exact commands & results (macOS ARM64, LLVM 23):**
+```sh
+cargo test --locked --offline -p slime-cluster
+cargo test --locked --offline -p slime-cli --test w4d_cluster_e2e --test cli_command_goldens
+cargo clippy --locked --offline --no-deps -p slime-cluster -p slime-cli --all-targets -- -D warnings
+slime check packages/cluster --offline && slime test packages/cluster --offline --no-record && slime test packages/cluster/tests --offline --no-record --backend vm
+python3 -B tools/spec_facts.py --check && python3 -B -m unittest tools/tests/test_spec_facts.py
+python3 -B tools/q05/build_offline_help.py --check
+```
+  - `slime-cluster`: all suites passed (`m04_cluster` **6/6**, `m04_review_birch_adversarial` **4/4**, `m04_review_cedar_auth_adversarial` **3/3**, `w3e_*` all green).
+  - `cli_command_goldens`: **2/2 PASS** (`28.14s`).
+  - `w4d_cluster_e2e`: **3/3 PASS** (`0.24s`).
+  - `clippy --no-deps -p slime-cluster -p slime-cli --all-targets -- -D warnings`: **0 warnings, 0 errors**.
+  - `packages/cluster`: `check` **0 errors**, self-test **1/1**, `tests/` **3/3**.
+  - `spec_facts.py --check` (`cli=52`), `test_spec_facts.py` **9/9**, `build_offline_help.py --check` (`172,682 B`, `20` sections).
+- **Still open (honest):** external 4-machine physical GPU cluster (`OWNER-LIST.md`) and `slime cluster plan` arbitrary multi-machine heuristic sharding across GPUs (currently prefers GPU0 on pure pipelines and pins impure effects to CPU).

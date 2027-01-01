@@ -69,7 +69,7 @@ case "$mode" in
         "$here/SlimeMobileHost/"*.swift \
         "$out/mobile_bridge_sim.o" "$out/libmobile_core_sim.a" \
         -o "$app/SlimeMobileHost"
-    cp "$here/Info.plist" "$app/Info.plist"
+    sed 's/\$(EXECUTABLE_NAME)/SlimeMobileHost/g' "$here/Info.plist" > "$app/Info.plist"
     cp "$here/PrivacyInfo.xcprivacy" "$app/PrivacyInfo.xcprivacy"
     codesign --force --sign - "$app"
     echo "Built simulator app: $app"

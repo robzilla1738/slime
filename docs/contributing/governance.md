@@ -58,9 +58,9 @@ Derived strictly from `docs/spec/generated/facts.json` (checked by `tools/y11/ve
 | Surface | Current | Stability tier | Compatibility guarantee |
 | --- | --- | --- | --- |
 | Compiler & workspace | `0.0.10` | pre-1.0 preview | Edition-gated migrations; `docs/spec/09-abi-and-stability.md` |
-| CLI subcommands | `51` | preview | JSON schema versioning on `--json` commands |
+| CLI subcommands | `52` | preview | JSON schema versioning on `--json` commands |
 | Standard library (`std.*`) | `57` | preview | Additive changes preferred; deprecation before removal |
-| Workspace packages | `58` | package-scoped | Consumer tests + `slime.toml` semver |
+| Workspace packages | `73` | package-scoped | Consumer tests + `slime.toml` semver |
 | Registered targets | `29` | tiered | See `docs/spec/generated/targets.md` |
 | Diagnostic catalog | `274` | additive | Stable codes (`E0xxx`, `E_*`); `slime explain` offline |
 | Core Slime rules | `11` | normative | `formal/semantics/CORE-SLIME.md` + `docs/spec/rules.toml` |

@@ -1,0 +1,278 @@
+//! Safe bounded `@no_alloc` YAML subset parser and emitter (zero grants, no `trusted`).
+
+@copy
+pub enum YamlError {
+    TabIndent,
+    OddIndent,
+    BadSyntax,
+    UnterminatedQuote,
+    ForbiddenAliasOrTag,
+    BufferFull,
+    TooManyNodes,
+}
+
+@copy
+pub enum YamlKind {
+    Mapping,
+    SequenceItem,
+    Null,
+    Bool,
+    Int,
+    Str,
+}
+
+@copy
+pub struct YamlNode {
+    pub depth: usize,
+    pub key_off: usize,
+    pub key_len: usize,
+    pub val_off: usize,
+    pub val_len: usize,
+    pub kind: YamlKind,
+}
+
+@no_alloc
+fn copy_bytes(src: [u8], start: usize, end: usize, mut out: [u8], pos: usize) -> Result<usize, YamlError> {
+    let n = end - start
+    if pos + n > out.len() { return Err(YamlError.BufferFull) }
+    for i in 0usize..n { out[pos + i] = src[start + i] }
+    Ok(pos + n)
+}
+
+@no_alloc
+fn eq_lit(s: [u8], lit: [u8]) -> bool {
+    if s.len() != lit.len() { return false }
+    for i in 0usize..s.len() {
+        if s[i] != lit[i] { return false }
+    }
+    true
+}
+
+@no_alloc
+fn classify_scalar(s: [u8]) -> YamlKind {
+    if s.len() == 0usize || eq_lit(s, "null".as_bytes()) || eq_lit(s, "~".as_bytes()) {
+        return YamlKind.Null
+    }
+    if eq_lit(s, "true".as_bytes()) || eq_lit(s, "false".as_bytes()) {
+        return YamlKind.Bool
+    }
+    let mut i = 0usize
+    if s[0] == 45u8 { i = 1usize }
+    if i < s.len() {
+        let mut all_d = true
+        while i < s.len() {
+            if s[i] < 48u8 || s[i] > 57u8 { all_d = false; break }
+            i = i + 1usize
+        }
+        if all_d { return YamlKind.Int }
+    }
+    YamlKind.Str
+}
+
+@no_alloc
+fn store_scalar(raw: [u8], mut out: [u8], pos_in: usize) -> Result<(usize, usize, YamlKind), YamlError> {
+    let mut pos = pos_in
+    let mut s = 0usize
+    let mut e = raw.len()
+    while s < e && raw[s] == 32u8 { s = s + 1usize }
+    while e > s && raw[e - 1usize] == 32u8 { e = e - 1usize }
+    if s == e {
+        return Ok((pos, 0usize, YamlKind.Null))
+    }
+    let first = raw[s]
+    // Reject YAML anchors (&), aliases (*), and explicit tags (!) to block expansion bombs.
+    if first == 38u8 || first == 42u8 || first == 33u8 {
+        return Err(YamlError.ForbiddenAliasOrTag)
+    }
+    if first == 34u8 || first == 39u8 {
+        let q = first
+        let mut i = s + 1usize
+        let voff = pos
+        let mut closed = false
+        while i < e {
+            let c = raw[i]
+            if c == q {
+                closed = true
+                i = i + 1usize
+                break
+            }
+            if c == 92u8 && q == 34u8 {
+                i = i + 1usize
+                if i >= e { return Err(YamlError.UnterminatedQuote) }
+                let dec = match raw[i] {
+                    110u8 => 10u8,
+                    116u8 => 9u8,
+                    34u8 => 34u8,
+                    92u8 => 92u8,
+                    _ => raw[i],
+                }
+                if pos >= out.len() { return Err(YamlError.BufferFull) }
+                out[pos] = dec
+                pos = pos + 1usize
+            } else {
+                if pos >= out.len() { return Err(YamlError.BufferFull) }
+                out[pos] = c
+                pos = pos + 1usize
+            }
+            i = i + 1usize
+        }
+        if !closed || i != e { return Err(YamlError.UnterminatedQuote) }
+        return Ok((voff, pos - voff, YamlKind.Str))
+    }
+    let voff = pos
+    let npos = copy_bytes(raw, s, e, mut out, pos)?
+    Ok((voff, npos - voff, classify_scalar(raw[s..e])))
+}
+
+@no_alloc
+pub fn parse_yaml(src: [u8], mut nodes: [YamlNode], mut pool: [u8]) -> Result<usize, YamlError> {
+    let mut i = 0usize
+    let n = src.len()
+    let mut ppos = 0usize
+    let mut count = 0usize
+
+    while i < n {
+        let ls = i
+        while i < n && src[i] != 10u8 { i = i + 1usize }
+        let mut le = i
+        if i < n { i = i + 1usize }
+        if le > ls && src[le - 1usize] == 13u8 { le = le - 1usize }
+
+        // Measure indentation (spaces only; reject tabs and odd spaces).
+        let mut p = ls
+        while p < le && (src[p] == 32u8 || src[p] == 9u8) {
+            if src[p] == 9u8 { return Err(YamlError.TabIndent) }
+            p = p + 1usize
+        }
+        let indent = p - ls
+        if p == le || src[p] == 35u8 { continue }
+        if (indent & 1usize) != 0usize { return Err(YamlError.OddIndent) }
+        let depth = indent >> 1u32
+
+        // Strip trailing unquoted comment (` #`).
+        let mut end = le
+        let mut in_q = 0u8
+        let mut qpos = p
+        while qpos < le {
+            let c = src[qpos]
+            if in_q != 0u8 {
+                if c == 92u8 && in_q == 34u8 { qpos = qpos + 2usize; continue }
+                if c == in_q { in_q = 0u8 }
+            } else if c == 34u8 || c == 39u8 {
+                in_q = c
+            } else if c == 35u8 && qpos > p && src[qpos - 1usize] == 32u8 {
+                end = qpos
+                break
+            }
+            qpos = qpos + 1usize
+        }
+        if in_q != 0u8 { return Err(YamlError.UnterminatedQuote) }
+        while end > p && src[end - 1usize] == 32u8 { end = end - 1usize }
+
+        if count >= nodes.len() { return Err(YamlError.TooManyNodes) }
+
+        if src[p] == 45u8 && (p + 1usize == end || src[p + 1usize] == 32u8) {
+            let vs = if p + 1usize < end { p + 2usize } else { end }
+            let (voff, vlen, _) = store_scalar(src[vs..end], mut pool, ppos)?
+            ppos = voff + vlen
+            nodes[count] = YamlNode {
+                depth: depth,
+                key_off: 0usize,
+                key_len: 0usize,
+                val_off: voff,
+                val_len: vlen,
+                kind: YamlKind.SequenceItem,
+            }
+            count = count + 1usize
+            continue
+        }
+
+        // Find ':' separating mapping key and value.
+        let mut colon = end
+        let mut cpos = p
+        while cpos < end {
+            if src[cpos] == 58u8 && (cpos + 1usize == end || src[cpos + 1usize] == 32u8) {
+                colon = cpos
+                break
+            }
+            cpos = cpos + 1usize
+        }
+        if colon == end || colon == p { return Err(YamlError.BadSyntax) }
+        let koff = ppos
+        ppos = copy_bytes(src, p, colon, mut pool, ppos)?
+        let klen = ppos - koff
+        let vs = if colon + 1usize < end { colon + 1usize } else { end }
+        let (voff, vlen, vkind) = store_scalar(src[vs..end], mut pool, ppos)?
+        ppos = voff + vlen
+        let kind = if vlen == 0usize && vs == end { YamlKind.Mapping } else { vkind }
+        nodes[count] = YamlNode {
+            depth: depth,
+            key_off: koff,
+            key_len: klen,
+            val_off: voff,
+            val_len: vlen,
+            kind: kind,
+        }
+        count = count + 1usize
+    }
+    Ok(count)
+}
+
+@no_alloc
+pub fn emit_yaml_kv(indent: usize, key: [u8], val: [u8], mut out: [u8]) -> Result<usize, YamlError> {
+    let mut pos = 0usize
+    if indent * 2usize + key.len() + val.len() + 3usize > out.len() {
+        return Err(YamlError.BufferFull)
+    }
+    for _ in 0usize..indent * 2usize { out[pos] = 32u8; pos = pos + 1usize }
+    pos = copy_bytes(key, 0usize, key.len(), mut out, pos)?
+    out[pos] = 58u8; pos = pos + 1usize
+    if val.len() > 0usize {
+        out[pos] = 32u8; pos = pos + 1usize
+        pos = copy_bytes(val, 0usize, val.len(), mut out, pos)?
+    }
+    out[pos] = 10u8; pos = pos + 1usize
+    Ok(pos)
+}
+
+@no_alloc
+pub fn emit_yaml_item(indent: usize, val: [u8], mut out: [u8]) -> Result<usize, YamlError> {
+    let mut pos = 0usize
+    if indent * 2usize + val.len() + 3usize > out.len() {
+        return Err(YamlError.BufferFull)
+    }
+    for _ in 0usize..indent * 2usize { out[pos] = 32u8; pos = pos + 1usize }
+    out[pos] = 45u8; pos = pos + 1usize
+    out[pos] = 32u8; pos = pos + 1usize
+    pos = copy_bytes(val, 0usize, val.len(), mut out, pos)?
+    out[pos] = 10u8; pos = pos + 1usize
+    Ok(pos)
+}
+
+test "parses nested mappings, sequences, scalars, and comments" {
+    let doc = "service:\n  port: 8080 # http\n  tls: true\n  hosts:\n    - \"a.local\"\n    - null\n"
+    let empty_n = YamlNode {
+        depth: 0usize, key_off: 0usize, key_len: 0usize,
+        val_off: 0usize, val_len: 0usize, kind: YamlKind.Null,
+    }
+    let mut nodes: [YamlNode; 8] = [empty_n; 8]
+    let mut pool: [u8; 128] = [0u8; 128]
+    let count = parse_yaml(doc.as_bytes(), mut nodes, mut pool).unwrap()
+    assert count == 6usize
+    assert nodes[0].depth == 0usize
+    assert nodes[1].depth == 1usize
+    assert nodes[4].depth == 2usize
+    assert nodes[4].val_len == 7usize
+}
+
+test "rejects tabs, odd indents, and alias bombs" {
+    let empty_n = YamlNode {
+        depth: 0usize, key_off: 0usize, key_len: 0usize,
+        val_off: 0usize, val_len: 0usize, kind: YamlKind.Null,
+    }
+    let mut nodes: [YamlNode; 4] = [empty_n; 4]
+    let mut pool: [u8; 64] = [0u8; 64]
+    assert parse_yaml("\ta: 1\n".as_bytes(), mut nodes, mut pool).is_err()
+    assert parse_yaml(" a: 1\n".as_bytes(), mut nodes, mut pool).is_err()
+    assert parse_yaml("a: *bomb\n".as_bytes(), mut nodes, mut pool).is_err()
+}

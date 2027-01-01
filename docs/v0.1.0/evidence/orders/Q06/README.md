@@ -173,3 +173,51 @@ python3 -B bench/v008/packages/ecosystem_audit.py --repo "$PWD" --slime "$SLIME"
 - `check_passed = 66/66`, `verify_passed = 66/66`, `consumer_passed = 65/65`, `trusted_unverified_self = []`.
 - `with_license = 61`, `with_slime_compat = 61`, `with_readme = 65`, `packages_with_tests = 63`, `tests_passed_packages = 59`, `total_tests_executed = 116`.
 - Remaining `4` test failures (`cluster`, `ml`, `model_import`, `tensor`) and `5` missing-metadata packages (`cluster`, `ml`, `model_import`, `tensor`, `kernel`) are outside Wave 2D ownership (handled separately in Wave 2F).
+
+## Wave 4H Addendum (15 New Zero-Grant Everyday Packages)
+
+- **Branch:** `v0.1.0/feat/w4h-q06-ecosystem-15` (base `eb366bff0c96`, macOS `arm64`, `slime 0.0.10`, zero compiler/runtime changes, zero Cargo deps).
+- **Scope:** 15 new standalone, zero-grant, zero-`trusted`, pure safe Slime `0.5` libraries (`@no_alloc`, caller-owned buffers, `license = "MIT OR Apache-2.0"`, `slime = ">=0.0.10"`, truthful `README.md`, runnable self-tests, and separate consumer probes), plus regenerated `docs/spec/00-overview.md`, `docs/spec/generated/{facts.json,stdlib-and-packages.md}`, and `docs/book/offline-help.html` (`packages: 58 -> 73` top-level manifests; `ecosystem_audit.py`: `66 -> 81` packages).
+
+| Package | LOC | Bytes | Tests | Consumer probe symbol | Grant-free |
+| --- | ---: | ---: | :---: | --- | :---: |
+| `packages/cbor_wire` | `197` | `8,045` | `2/2` | `CborError` | `yes` |
+| `packages/datetime_tz` | `191` | `7,419` | `2/2` | `DateError` | `yes` |
+| `packages/decimal_money` | `159` | `6,139` | `2/2` | `MoneyError` | `yes` |
+| `packages/diff_patch` | `114` | `4,053` | `2/2` | `DiffError` | `yes` |
+| `packages/graph_algo` | `179` | `7,010` | `2/2` | `GraphError` | `yes` |
+| `packages/jwt_jose` | `264` | `11,582` | `2/2` | `JwtError` | `yes` |
+| `packages/markdown_ast` | `206` | `8,930` | `2/2` | `MdError` | `yes` |
+| `packages/proto_wire` | `167` | `6,569` | `2/2` | `WIRE_VARINT` | `yes` |
+| `packages/regex_nfa` | `334` | `11,715` | `2/2` | `RegexError` | `yes` |
+| `packages/tar_zip` | `126` | `4,956` | `2/2` | `TarError` | `yes` |
+| `packages/template_engine` | `163` | `6,643` | `2/2` | `TemplateError` | `yes` |
+| `packages/toml_config` | `319` | `10,900` | `2/2` | `TomlError` | `yes` |
+| `packages/uuid_ulid` | `230` | `7,239` | `2/2` | `IdError` | `yes` |
+| `packages/xml_html` | `192` | `7,948` | `2/2` | `XmlError` | `yes` |
+| `packages/yaml_lite` | `260` | `9,091` | `2/2` | `YamlError` | `yes` |
+
+### Highlights & Negative Controls
+
+- `toml_config`: tables, dotted keys, escapes, `i64` with `_`, bools, inline arrays; rejects unterminated strings, `1__2`, and unclosed `[bad`.
+- `yaml_lite`: nested indentation, sequences, comments, scalar classification; rejects tabs, odd indents, and anchor/alias/tag bombs (`&`, `*`, `!`).
+- `cbor_wire`: RFC 8949 major types 0–7 canonical encoding; rejects overlong lengths, indefinite lengths, truncation, and depth bombs.
+- `proto_wire`: varint, zig-zag `sint64`, fixed32/64, length-delimited, unknown-field skipping; rejects field `0` and 10-byte overflowing varints.
+- `regex_nfa`: linear-time Thompson NFA (`O(|pat| * |text|)`) with classes, alternation, groups, anchors, quantifiers; proven zero backtracking on `^(a+)+$`.
+- `uuid_ulid`: RFC 9562 UUID v4/v7 & Crockford Base32 ULID round-trips and timestamp extraction; rejects malformed UUID and overflowing ULID.
+- `datetime_tz`: Howard Hinnant `days_from_civil`/`civil_from_days`, leap years, day-of-week, RFC 3339 offsets; rejects `2023-02-29` and `+25:00`.
+- `decimal_money`: overflow-checked fixed-scale arithmetic, half-even banker's rounding, penny-preserving allocation; rejects currency mismatch and div-by-zero.
+- `xml_html`: streaming tags, attributes, comments, CDATA, entity decoding (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#dec;`, `&#xhex;`); enforces `max_depth` and rejects unterminated comments.
+- `template_engine`: auto-escaping `{{var}}`, raw `{{{raw}}}`, `{{#if}}`/`{{^if}}` sections; rejects unclosed tags/sections.
+- `jwt_jose`: pure-Slime FIPS 180-4 SHA-256 (`"abc"` vector `ba7816bf...ad`), RFC 2104 HMAC-SHA256, Base64url, constant-time `ct_eq_32`, `exp`/`nbf` validation; rejects wrong secret and `alg: "none"` forgery.
+- `tar_zip`: POSIX ustar `.tar` header writer/reader with checksum verification; rejects `..`, `/etc/passwd`, `\`, symlinks, and corrupted checksums.
+- `graph_algo`: BFS, Kahn topological sort (cycle detection), Dijkstra, iterative Tarjan SCC.
+- `diff_patch`: bounded LCS edit script generator & verified patch applier; rejects mismatched context on stale base.
+- `markdown_ast`: headings, lists, bold/italic, code spans, fenced blocks, paren-balanced `[label](url)` links; escapes HTML and sanitizes `javascript:`/`vbscript:`/`data:` URLs.
+
+### Verification (`ecosystem_audit.py --strict-trusted`)
+
+- **`total_packages = 81`** (`check_passed = 81/81`, `verify_passed = 81/81`, `consumer_passed = 80/80`, `packages_with_tests = 78`, `tests_passed_packages = 78/78`, `tests_failed_packages = 0`, `total_tests_executed = 151`, `grant_free_packages = 75`, `trusted_packages = 1`, `trusted_unverified_self = []`, `with_license = 81/81`, `with_readme = 81/81`, `with_slime_compat = 81/81`, `excluded_fixtures = 13`).
+- `total_source_bytes = 2,026,065`, `total_source_loc = 52,114`.
+- `tools/spec_facts.py --check`: **OK** (`packages=73`); `tools/tests/test_spec_facts.py`: **9/9 OK**; `tools/q05/build_offline_help.py --check`: **OK** (`173,750 bytes, 20 offline sections`).
+- **Honest open items:** raised-bar `300` packages and `5` independently maintained external projects remain open.

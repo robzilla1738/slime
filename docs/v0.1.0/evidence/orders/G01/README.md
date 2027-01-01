@@ -206,3 +206,14 @@ Landed in companion PR **#539** (`v0.1.0/fix/g01-gpu-target-check-std`, commit `
   - `cli_command_goldens`: **2/2 PASS** (`26.73s`, run before the final `check/mod.rs:461` branch-condition adjustment; no help/golden text changed after it).
   - `clippy`: **0 warnings, 0 errors**.
 - **Still open:** Full workspace CI (`tools/ci.sh`) and Linux/Windows reruns were not executed in this focused branch.
+
+## Wave 4E Addendum — HLSL Storage Struct-Array Emission Closure (`naga_err: 37 -> 0`)
+
+- **Root cause:** Naga `24.0.0`'s HLSL writer (`back/hlsl/storage.rs:409`) calls `write_value_type` on the element type of a fixed-size `Array` during `RWByteAddressBuffer` stores, failing with `Unimplemented("write_value_type Struct ...")` whenever a `StorageReadWrite` store targets a fixed-size array of structs (or a struct containing one).
+- **Fix (`crates/slime-gpu/src/naga_emit.rs`):** unified the existing HLSL-only re-lowering path (`hlsl_has_cas || hlsl_has_struct_arr_store`) and added `emit_hlsl_split_storage_store`, recursively decomposing `StorageReadWrite` stores containing fixed-size struct arrays into a temporary `LocalVariable` + structured `Statement::Loop` element stores (for arrays) and per-field `AccessIndex` stores (for structs) without changing WGSL, SPIR-V, or MSL output.
+- **Test added:** `crates/slime-gpu/tests/g01_hlsl_struct_array.rs` (covers both `RuntimeArray<Array<Pair, 4>>` and nested `RuntimeArray<Holder>` with `items: Array<Pair, 4>` across WGSL/SPIR-V/MSL/HLSL).
+- **Verified (macOS `arm64`, Apple M5 Max Metal 4, LLVM 23):**
+  - `cargo test --locked --offline -p slime-gpu --test g01_hlsl_struct_array`: **1/1 PASS** (`0.00s`)
+  - `cargo test --locked --offline -p slime-lower --test g01_std_56_gpu_sweep`: **`files=57 frontend_err=8 total_fns=1108 check_ok=501 build_ok=501 lower_err=0 naga_err=0`** (**1/1 PASS**, `491.22s`, down from `naga_err=37` -> **`0`**)
+  - `cargo clippy --locked --offline --no-deps -p slime-gpu --all-targets -- -D warnings`: **0 warnings, 0 errors**
+- **Still open:** non-Apple physical GPU execution (Vulkan/D3D12/WebGPU) and HLSL `dxc`/`fxc` compilation checks remain open on hosts with those SDKs.

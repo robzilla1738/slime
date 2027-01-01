@@ -23,6 +23,8 @@ pub mod sha256;
 pub mod text_model;
 #[allow(missing_docs)]
 pub mod wire;
+#[warn(missing_docs)]
+pub mod worker;
 
 pub use auth::{
     ct_eq32, fence_frame_v2, hmac_sha256, open_frame_v2, peer_auth_proof, read_frame_v2,
