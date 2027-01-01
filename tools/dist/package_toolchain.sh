@@ -16,13 +16,18 @@ if [[ ${1:-} == --compact ]]; then
   profile=compact
   shift
 fi
+with_clang=0
+if [[ ${1:-} == --with-clang ]]; then
+  with_clang=1
+  shift
+fi
 mode=${1:-}
 if (( $# > 1 )); then echo "Too many packaging arguments" >&2; exit 2; fi
 case "$mode" in
   ""|--verify|--verify-compute|--verify-preview) ;;
-  *) echo "usage: $0 [--compact] [--verify|--verify-compute|--verify-preview]" >&2; exit 2 ;;
+  *) echo "usage: $0 [--compact] [--with-clang] [--verify|--verify-compute|--verify-preview]" >&2; exit 2 ;;
 esac
-if [[ -n "$dist_out" && -z "$mode" ]]; then
+if [[ ( -n "$dist_out" || "$with_clang" == 1 ) && -z "$mode" ]]; then
   mode=--verify
 fi
 
@@ -34,6 +39,11 @@ case "$host" in
   "Linux aarch64"|"Linux arm64") target="linux-arm64" ;;
   *) echo "Unsupported host: $host" >&2; exit 2 ;;
 esac
+
+if (( with_clang )) && [[ "$target" != macos-* ]]; then
+  echo "The Clang companion currently requires a macOS host" >&2
+  exit 2
+fi
 
 # Always let Cargo check freshness. The binary may be under a configured
 # target directory or target triple even if target/release/slime exists.
@@ -90,6 +100,14 @@ if [ "$size" -ge 15728640 ]; then
   exit 1
 fi
 
+if (( with_clang )); then
+  # Keep the optional compiler and its notices outside the size-guarded core.
+  companion="$work/clang/$name"
+  clang_archive="$out_dir/$name-clang.tar.gz"
+  python3 -B tools/toolchain/stage.py "$companion"
+  python3 -B tools/dist/pack_archive.py clang "$companion" "${SOURCE_DATE_EPOCH:-0}" "$clang_archive"
+fi
+
 if [ -n "$mode" ]; then
   iso="$(mktemp -d "${TMPDIR:-/tmp}/slime-iso.XXXXXX")"
   trap 'rm -rf "$work" "$iso"' EXIT
@@ -98,6 +116,11 @@ if [ -n "$mode" ]; then
     (cd "$iso/$name" && sha256sum -c SHA256SUMS >/dev/null)
   else
     (cd "$iso/$name" && shasum -a 256 -c SHA256SUMS >/dev/null)
+  fi
+  if (( with_clang )); then
+    tar -xzf "$clang_archive" -C "$iso"
+    (cd "$iso/$name" && shasum -a 256 -c clang.sha256 >/dev/null && shasum -a 256 -c SHA256SUMS >/dev/null)
+    python3 -B tools/toolchain/tests/installed.py "$iso/$name"
   fi
   mkdir -p "$iso/home" "$iso/tmp" "$iso/pkg/src"
   cat > "$iso/pkg/slime.toml" <<'EOF'
@@ -174,6 +197,10 @@ if [ -n "$dist_out" ]; then
   mkdir -p "$dist_out/symbols"
   cp "$out_dir/symbols/$archive" "$out_dir/symbols/$archive.sha256" "$dist_out/symbols/"
   cp "$tarball" "$tarball.sha256" "$dist_out/"
+  if (( with_clang )); then
+    cp "$clang_archive" "$clang_archive.sha256" "$dist_out/"
+    echo "RETAINED: $dist_out/$name-clang.tar.gz and checksum"
+  fi
   echo "RETAINED: $dist_out/$archive and $archive.sha256"
 fi
 

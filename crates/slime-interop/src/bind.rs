@@ -2074,7 +2074,7 @@ fn emit_safe_wrapper_source(bound: &BoundHeader) -> String {
 }
 
 fn run_clang_ast_json(opts: &BindOptions) -> Result<String, BindError> {
-    let mut cmd = clang_base_cmd(opts);
+    let mut cmd = clang_base_cmd(opts)?;
     cmd.args(["-std=c11", "-Xclang", "-ast-dump=json", "-fsyntax-only"])
         .arg(&opts.header);
     let output = cmd
@@ -2089,7 +2089,7 @@ fn run_clang_ast_json(opts: &BindOptions) -> Result<String, BindError> {
 }
 
 fn run_clang_macros(opts: &BindOptions) -> Result<String, BindError> {
-    let mut cmd = clang_base_cmd(opts);
+    let mut cmd = clang_base_cmd(opts)?;
     cmd.args(["-std=c11", "-dM", "-E"]).arg(&opts.header);
     let output = cmd
         .output()
@@ -2102,14 +2102,14 @@ fn run_clang_macros(opts: &BindOptions) -> Result<String, BindError> {
     String::from_utf8(output.stdout).map_err(|e| BindError::InvalidAstJson(e.to_string()))
 }
 
-fn clang_base_cmd(opts: &BindOptions) -> Command {
-    let mut cmd = Command::new("clang");
+fn clang_base_cmd(opts: &BindOptions) -> Result<Command, BindError> {
+    let mut cmd = crate::compiler::command("clang").map_err(BindError::ToolIo)?;
     if let Some(triple) = &opts.target_triple {
         cmd.arg(format!("--target={triple}"));
     }
     if let Some(sysroot) = &opts.sysroot {
         cmd.arg("-isysroot").arg(sysroot);
-    } else if cfg!(target_os = "macos") {
+    } else if cfg!(target_os = "macos") && Path::new(cmd.get_program()).is_relative() {
         if let Ok(out) = Command::new("xcrun").arg("--show-sdk-path").output() {
             if out.status.success() {
                 let sdk = String::from_utf8_lossy(&out.stdout).trim().to_owned();
@@ -2125,7 +2125,7 @@ fn clang_base_cmd(opts: &BindOptions) -> Command {
     for def in &opts.defines {
         cmd.arg(format!("-D{def}"));
     }
-    cmd
+    Ok(cmd)
 }
 
 fn collect_header_macro_names(text: &str) -> BTreeSet<String> {

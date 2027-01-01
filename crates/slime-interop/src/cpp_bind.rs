@@ -102,9 +102,9 @@ pub struct CppBoundHeader {
 /// Invokes `clang++ -Xclang -ast-dump=json -fsyntax-only` and produces a
 /// C++ ↔ Slime zero-copy view bridge plus one-step build script.
 pub fn bind_cpp_header(opts: &CppBindOptions) -> Result<CppBoundHeader, BindError> {
-    let mut cmd = Command::new("clang++");
+    let mut cmd = crate::compiler::command("clang++").map_err(BindError::ToolIo)?;
     cmd.arg(format!("-std={}", opts.std));
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") && Path::new(cmd.get_program()).is_relative() {
         if let Ok(o) = Command::new("xcrun").arg("--show-sdk-path").output() {
             if o.status.success() {
                 let sdk = String::from_utf8_lossy(&o.stdout).trim().to_owned();
@@ -126,7 +126,12 @@ pub fn bind_cpp_header(opts: &CppBindOptions) -> Result<CppBoundHeader, BindErro
         ));
     }
     let json = String::from_utf8(output.stdout).map_err(|e| BindError::InvalidAstJson(e.to_string()))?;
-    parse_cpp_ast_summary(&json, &opts.header, &opts.package_name, &opts.std)
+    // The build script runs from the generated package, not the caller's cwd.
+    let header = std::path::absolute(&opts.header).map_err(|e| BindError::ToolIo(e.to_string()))?;
+    let includes = opts.include_dirs.iter().map(std::path::absolute)
+        .collect::<Result<Vec<_>, _>>().map_err(|e| BindError::ToolIo(e.to_string()))?;
+    parse_with_compiler(&json, &header, &opts.package_name, &opts.std,
+        Path::new(cmd.get_program()).is_absolute(), &includes)
 }
 
 fn cpp_header_matches(file: &str, target: &Path) -> bool {
@@ -380,6 +385,17 @@ pub fn parse_cpp_ast_summary(
     package_name: &str,
     std_ver: &str,
 ) -> Result<CppBoundHeader, BindError> {
+    parse_with_compiler(ast_json, header_path, package_name, std_ver, false, &[])
+}
+
+fn parse_with_compiler(
+    ast_json: &str,
+    header_path: &Path,
+    package_name: &str,
+    std_ver: &str,
+    bundled: bool,
+    includes: &[PathBuf],
+) -> Result<CppBoundHeader, BindError> {
     let root = parse_json(ast_json).map_err(BindError::InvalidAstJson)?;
     let target_key = fs::canonicalize(header_path).unwrap_or_else(|_| header_path.to_path_buf());
     let mut state = CppWalkState {
@@ -530,18 +546,34 @@ pub fn parse_cpp_ast_summary(
     let shim_cpp = sh_quote(&format!("{package_name}_shim.cpp"));
     let shim_obj = sh_quote(&format!("{package_name}_shim.o"));
     let lib_out = sh_quote(&format!("lib{package_name}."));
+    let compiler = if bundled {
+        r#"driver="${SLIME_CC:-slime-cc}"
+abi="$("$driver" --abi-dir)"
+cc=("$driver" clang)
+cxx=("$driver" clang++)"#
+    } else {
+        "abi=.\ncc=(clang)\ncxx=(clang++)"
+    };
+    let flags = includes.iter().map(|d| format!(" -I {}", sh_quote(&d.to_string_lossy()))).collect::<String>();
+    let std = sh_quote(std_ver);
     let build_script_sh = format!(
-        "#!/usr/bin/env bash\n\
-         set -euo pipefail\n\
-         # One-step dual-side C++ + Slime ABI v1 build for `{pkg}`.\n\
-         case \"$(uname -s)\" in\n\
-           Darwin) EXT=dylib ;;\n\
-           MINGW*|MSYS*|CYGWIN*) EXT=dll ;;\n\
-           *) EXT=so ;;\n\
-         esac\n\
-         clang++ -std={std_ver} -O2 -Wall -Wextra -Werror -fPIC -c {shim_cpp} -o {shim_obj}\n\
-         clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC -c slime_abi_v1.c -o slime_abi_v1.o\n\
-         clang++ -std={std_ver} -O2 -shared {shim_obj} slime_abi_v1.o -o {lib_out}\"$EXT\"\n"
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+# One-step dual-side C++ + Slime ABI v1 build for {pkg}.
+case "$OSTYPE" in
+  darwin*) platform=Darwin ;;
+  *) platform="$(uname -s)" ;;
+esac
+case "$platform" in
+  Darwin) EXT=dylib ;;
+  MINGW*|MSYS*|CYGWIN*) EXT=dll ;;
+  *) EXT=so ;;
+esac
+{compiler}
+"${{cxx[@]}}" -std={std} -O2 -Wall -Wextra -Werror -fPIC -I "$abi"{flags} -c {shim_cpp} -o {shim_obj}
+"${{cc[@]}}" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -c "$abi/slime_abi_v1.c" -o slime_abi_v1.o
+"${{cxx[@]}}" -std={std} -O2 -shared {shim_obj} slime_abi_v1.o -o {lib_out}"$EXT"
+"#
     );
 
     Ok(CppBoundHeader {

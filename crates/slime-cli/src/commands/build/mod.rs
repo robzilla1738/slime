@@ -929,7 +929,7 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     fs::write(&ll, &lib_ir)
                         .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
                     let obj_out = out_dir.join(format!("lib{stem}.o"));
-                    let mut clang_cmd = ProcessCommand::new("clang");
+                    let mut clang_cmd = slime_llvm::compiler::command("clang")?;
                     clang_cmd
                         .envs(slime_llvm::targets::sanitize_env_for_repro())
                         .args(slime_llvm::targets::repro_c_flags(&out_dir, req.debug));
@@ -1065,7 +1065,7 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 stem.clone()
             });
 
-                    let mut cmd = ProcessCommand::new("clang");
+                    let mut cmd = slime_llvm::compiler::command("clang")?;
             cmd.envs(slime_llvm::targets::sanitize_env_for_repro())
                 .args(slime_llvm::targets::repro_c_flags(&out_dir, req.debug));
             if req.debug { cmd.arg("-g"); }
@@ -1353,7 +1353,7 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 let ll = out_dir.join(format!("{stem}.ll"));
                 fs::write(&ll, &ir_final)
                     .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
-                let mut cmd = ProcessCommand::new("clang");
+                let mut cmd = slime_llvm::compiler::command("clang")?;
                 cmd.envs(slime_llvm::targets::sanitize_env_for_repro())
                     .args(slime_llvm::targets::repro_c_flags(&out_dir, req.debug));
                 if is_cross_target {

@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::emit::{CodegenError, CodegenOptions, Target, TrapMode};
 use super::discovery::unique_temp_dir;
@@ -97,7 +96,7 @@ fn link_wasm(
     // `binaryen` is on PATH and `-O1..Oz` is passed at link time, stripping the
     // `name` section and breaking deterministic outputs. Every `.o` is compiled
     // with `options.opt_level.as_flag()` before linking.
-    let mut cmd = Command::new("clang");
+    let mut cmd = crate::compiler::command("clang").map_err(CodegenError::new)?;
     cmd.envs(crate::targets::sanitize_env_for_repro())
         .arg("--target=wasm32-unknown-unknown")
         .arg("-mcpu=generic")
@@ -169,7 +168,7 @@ fn link_wasm(
     // Measure the final machine frames, including LLVM spills and byval
     // copies. The default linker stack can be smaller than a single frame.
     let obj = tmp.join("module.o");
-    let mut compile = Command::new("clang");
+    let mut compile = crate::compiler::command("clang").map_err(CodegenError::new)?;
     compile
         .envs(crate::targets::sanitize_env_for_repro())
         .arg("--target=wasm32-unknown-unknown")
@@ -202,7 +201,7 @@ fn link_wasm(
     let debug_prefix_map = format!("-fdebug-prefix-map={}=/slime-build", tmp.display());
     let compile_c = |src: &Path, extra: &[String]| -> Result<PathBuf, CodegenError> {
         let obj = src.with_extension("o");
-        let mut cc = Command::new("clang");
+        let mut cc = crate::compiler::command("clang").map_err(CodegenError::new)?;
         cc.envs(crate::targets::sanitize_env_for_repro())
             .arg("--target=wasm32-unknown-unknown")
             .arg("-mcpu=generic")

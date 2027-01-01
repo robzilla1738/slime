@@ -163,7 +163,7 @@ pub(crate) fn link_c_entries_for_target(
             .and_then(|_| fs::write(&c, source))
             .map_err(|e| format!("cannot stage C exports: {e}"))?;
 
-        let mut bc_cmd = ProcessCommand::new("clang");
+        let mut bc_cmd = slime_llvm::compiler::command("clang")?;
         if let Some(t) = triple {
             bc_cmd.args(["-target", t, "-Wno-override-module"]);
         }
@@ -183,7 +183,7 @@ pub(crate) fn link_c_entries_for_target(
             .arg(&bc);
         run(&mut bc_cmd)?;
 
-        let mut c_cmd = ProcessCommand::new("clang");
+        let mut c_cmd = slime_llvm::compiler::command("clang")?;
         c_cmd.current_dir(&tmp).arg("-std=c11");
         if let Some(t) = triple {
             c_cmd.args(["-target", t]);
@@ -418,7 +418,7 @@ pub(crate) fn build_swift_cartridge(
                 artifacts.push(out_ll.display().to_string());
             }
             let obj = sdir.join(format!("lib{stem}.o"));
-            let mut cc = ProcessCommand::new("clang");
+            let mut cc = slime_llvm::compiler::command("clang")?;
             if let Some(flag) = slice_cpu.clang_flag(slice.triple) {
                 cc.arg(flag);
             }
@@ -640,7 +640,7 @@ pub(crate) fn build_windows_msvc_cartridge(
     let ll = out_dir.join(format!("{stem}.ll"));
     fs::write(&ll, &lib_ir).map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
     let obj_out = out_dir.join(format!("{stem}.obj"));
-    let mut win_cc = ProcessCommand::new("clang");
+    let mut win_cc = slime_llvm::compiler::command("clang")?;
     if let Some(flag) = win_cpu.clang_flag(TRIPLE) {
         win_cc.arg(flag);
     }
@@ -673,7 +673,7 @@ pub(crate) fn build_windows_msvc_cartridge(
     artifacts.push(obj_out.display().to_string());
 
     let lib_out = out_dir.join(format!("{stem}.lib"));
-    let archived = match ProcessCommand::new("llvm-lib")
+    let archived = match slime_llvm::compiler::command("llvm-lib")?
         .arg("/nologo")
         .arg(format!("/out:{}", lib_out.display()))
         .arg(&obj_out)
@@ -684,7 +684,7 @@ pub(crate) fn build_windows_msvc_cartridge(
             "llvm-lib failed:\n{}",
             String::from_utf8_lossy(&res.stderr)
         )),
-        Err(_) => ProcessCommand::new("llvm-ar")
+        Err(_) => slime_llvm::compiler::command("llvm-ar")?
             .args(["rcs"])
             .arg(&lib_out)
             .arg(&obj_out)
@@ -887,7 +887,7 @@ pub(crate) fn build_clap_cartridge(
             .map_err(|e| format!("failed to stage slime_clap_desc.h: {e}"))?;
 
         let dsp_obj = tmp.join(format!("{stem}_dsp.o"));
-        let mut dsp_cc = ProcessCommand::new("clang");
+        let mut dsp_cc = slime_llvm::compiler::command("clang")?;
         if let Some(flag) = target_cpu.clang_flag(&opts.native_triple) {
             dsp_cc.arg(flag);
         }
@@ -909,7 +909,7 @@ pub(crate) fn build_clap_cartridge(
         }
 
         let shim_obj = tmp.join("slime_clap_shim.o");
-        let mut shim_cc = ProcessCommand::new("clang");
+        let mut shim_cc = slime_llvm::compiler::command("clang")?;
         if !slime_llvm::driver::is_windows_triple(&opts.native_triple) {
             shim_cc.arg("-fPIC");
         }
@@ -958,7 +958,7 @@ pub(crate) fn build_clap_cartridge(
             fs::create_dir_all(&macos_dir)
                 .map_err(|e| format!("failed to create {}: {e}", macos_dir.display()))?;
             let bin = macos_dir.join(stem);
-            let mut link_cmd = ProcessCommand::new("clang");
+            let mut link_cmd = slime_llvm::compiler::command("clang")?;
             link_cmd
                 .args([
                     "-bundle",
@@ -1007,7 +1007,7 @@ pub(crate) fn build_clap_cartridge(
             artifacts.push(clap_bundle.display().to_string());
             bin
         } else if cfg!(target_os = "windows") {
-            let mut link_cmd = ProcessCommand::new("clang");
+            let mut link_cmd = slime_llvm::compiler::command("clang")?;
             link_cmd
                 .args(["-shared", "-Wl,/OPT:REF", "-Wl,/EXPORT:clap_entry"])
                 .arg(&dsp_obj)
@@ -1032,7 +1032,7 @@ pub(crate) fn build_clap_cartridge(
             let map_path = tmp.join("clap.map");
             fs::write(&map_path, "{ global: clap_entry; local: *; };\n")
                 .map_err(|e| format!("failed to write version script: {e}"))?;
-            let mut link_cmd = ProcessCommand::new("clang");
+            let mut link_cmd = slime_llvm::compiler::command("clang")?;
             link_cmd
                 .args([
                     "-shared",
@@ -1090,7 +1090,7 @@ pub(crate) fn build_clap_cartridge(
         fs::write(&win_ll, &win_ir)
             .map_err(|e| format!("failed to write {}: {e}", win_ll.display()))?;
         let win_obj = out_dir.join(format!("{stem}.win64.obj"));
-        let win_cc = ProcessCommand::new("clang")
+        let win_cc = slime_llvm::compiler::command("clang")?
             .args([
                 "-target",
                 WIN_TRIPLE,

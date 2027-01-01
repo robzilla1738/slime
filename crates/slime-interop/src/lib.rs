@@ -8,6 +8,8 @@
 //! - Pure-Rust WebAssembly, ELF and Mach-O binary section analyzers (`slime size`).
 //! - Strict `@budget(binary_kb <= N)` and `@budget(wasm_gz_kb <= N)` enforcement.
 
+#[path = "../../../tools/toolchain/compiler.rs"]
+mod compiler;
 pub mod abi;
 pub mod audio_abi;
 pub mod audit;

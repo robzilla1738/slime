@@ -6,7 +6,6 @@ use std::fs::{self, File};
 use std::hash::Hash;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub(crate) struct WasmBackend {
     slot: Option<PathBuf>,
@@ -72,7 +71,7 @@ fn backend_key(ir: &str, opts: &CodegenOptions) -> io::Result<blake3::Hash> {
     let mut key = Key::compiler("slime-wasm-v1")?;
     // A versioned driver may run wasm-ld-23 even when -print-prog-name
     // reports wasm-ld. Ask the actual driver to plan a link without running it.
-    let mut driver = Command::new("clang");
+    let mut driver = slime_llvm::compiler::command("clang").map_err(io::Error::other)?;
     driver.args([
         "--target=wasm32-unknown-unknown",
         "-mcpu=generic",

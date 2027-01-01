@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -35,6 +36,27 @@ class Compiler(unittest.TestCase):
         result = self.run_cli("bind", self.header, "--out", "bridge", ok=False)
         self.assertIn("incomplete", result.stderr)
         self.assertFalse((self.work / "bridge/src/lib.slime").exists())
+
+    def test_missing_license_prevents_staging(self):
+        incomplete = self.work / "incomplete"
+        (incomplete / "bin").mkdir(parents=True)
+        (incomplete / "bin/clang").symlink_to(shutil.which("clang"))
+        script = Path(__file__).resolve().parents[1] / "stage.py"
+        result = subprocess.run([sys.executable, "-B", script, self.work, "--llvm", incomplete],
+                                text=True, capture_output=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing license notice", result.stderr)
+        self.assertFalse((self.root / "slime-clang-v1").exists())
+
+    def test_missing_root_blocks_native_and_wasm_even_with_host_tools(self):
+        (self.work / "clang.sha256").write_text("incomplete installation")
+        src = self.work / "example.slime"
+        src.write_text("pub fn twice(n: i32) -> i32 { n * 2 }\n")
+        for target in ("native", "web"):
+            with self.subTest(target=target):
+                result = self.run_cli("build", src, "--target", target, "--lib",
+                                      "--out", target, ok=False)
+                self.assertIn("incomplete", result.stderr)
 
     def test_missing_explicit_root_rejects_host_fallback(self):
         self.env["SLIME_CLANG_ROOT"] = str(self.work / "missing")
