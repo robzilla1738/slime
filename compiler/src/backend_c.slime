@@ -10,7 +10,7 @@ use crate.ast.{
     ParamMode, PatKind, StmtKind, TyKind,
 }
 use crate.resolve.{ResolvedProgram}
-use crate.check.{is_float_ty, is_int_ty, ty_to_str}
+use crate.check.{is_float_ty, is_int_ty, slice_type, ty_to_str}
 
 struct GenReg {
     vecs: Vec<String>,
@@ -1093,8 +1093,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             let bk = ast.exprs[ast.exprs[eu].b.to_usize()].kind
             match bk {
                 .Range => {
-                    if bt == "str" || bt == "String" { return String.from("str") }
-                    return bt
+                    return slice_type(bt.as_str())
                 }
                 _ => {}
             }
@@ -1963,40 +1962,57 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
         .Index => {
             let bt = infer_ty(prog, ast, cg, ea, "unknown")
             let base = emit_expr(prog, ast, mut cg, ea, "unknown")
-            let b_kind = ast.exprs[eb.to_usize()].kind
-            match b_kind {
+            let view = slice_type(bt.as_str())
+            register_ty(mut cg.reg, view.as_str())
+            let mut receiver = String.new()
+            if bt == "String" {
+                receiver.push_str("slime_string_val_as_str(")
+                receiver.push_str(base.as_str())
+                receiver.push_str(")")
+            } else if bt.starts_with("Vec<") {
+                receiver.push_str(c_ty(bt.as_str()).as_str())
+                receiver.push_str("_as_slice(")
+                receiver.push_str(base.as_str())
+                receiver.push_str(")")
+            } else if bt != view {
+                let (_, len) = split_array_ty(bt.as_str())
+                receiver.push_str("((")
+                receiver.push_str(c_ty(view.as_str()).as_str())
+                receiver.push_str("){ (")
+                receiver.push_str(base.as_str())
+                receiver.push_str(").ptr, ")
+                receiver.push_str(len.as_str())
+                receiver.push_str(" })")
+            } else { receiver = base }
+            let idx = eb.to_usize()
+            match ast.exprs[idx].kind {
                 .Range => {
-                    let lo = if ast.exprs[eb.to_usize()].a != NO_NODE {
-                        emit_expr(prog, ast, mut cg, ast.exprs[eb.to_usize()].a, "usize")
-                    } else { String.from("0") }
-                    let hi = if ast.exprs[eb.to_usize()].b != NO_NODE {
-                        emit_expr(prog, ast, mut cg, ast.exprs[eb.to_usize()].b, "usize")
-                    } else {
-                        let mut l = String.from("("); l.push_str(base.as_str()); l.push_str(").len"); l
+                    let mut o = c_ty(view.as_str())
+                    o.push_str("_slice(")
+                    o.push_str(receiver.as_str())
+                    o.push_str(", ")
+                    if ast.exprs[idx].a != NO_NODE {
+                        o.push_str(emit_expr(prog, ast, mut cg, ast.exprs[idx].a, "usize").as_str())
+                    } else { o.push_str("0") }
+                    if ast.exprs[idx].b == NO_NODE { o.push_str(", 0, true)") }
+                    else {
+                        o.push_str(", ")
+                        if ast.exprs[idx].bool_val { o.push_str("slime_add_usize(1, ") }
+                        o.push_str(emit_expr(prog, ast, mut cg, ast.exprs[idx].b, "usize").as_str())
+                        if ast.exprs[idx].bool_val { o.push_str(")") }
+                        o.push_str(", false)")
                     }
-                    if bt == "str" || bt == "String" {
-                        let sbase = if bt == "String" {
-                            let mut sb = String.from("slime_string_val_as_str("); sb.push_str(base.as_str()); sb.push_str(")"); sb
-                        } else { base.clone() }
-                        let mut o = String.from("slime_str_slice(")
-                        o.push_str(sbase.as_str()); o.push_str(", "); o.push_str(lo.as_str()); o.push_str(", "); o.push_str(hi.as_str()); o.push_str(")")
-                        return o
-                    }
-                    let mut o = String.from("((")
-                    o.push_str(c_ty(bt.as_str()).as_str())
-                    o.push_str("){ (")
-                    o.push_str(base.as_str()); o.push_str(").ptr + ("); o.push_str(lo.as_str()); o.push_str("), (")
-                    o.push_str(hi.as_str()); o.push_str(") - ("); o.push_str(lo.as_str()); o.push_str(") })")
-                    return o
+                    o
                 }
                 _ => {
-                    let idx_s = emit_expr(prog, ast, mut cg, eb, "usize")
-                    let mut o = String.from("(")
-                    o.push_str(base.as_str())
-                    o.push_str(").ptr[(")
-                    o.push_str(idx_s.as_str())
-                    o.push_str(")]")
-                    return o
+                    let mut o = String.from("(*")
+                    o.push_str(c_ty(view.as_str()).as_str())
+                    o.push_str("_at(")
+                    o.push_str(receiver.as_str())
+                    o.push_str(", ")
+                    o.push_str(emit_expr(prog, ast, mut cg, eb, "usize").as_str())
+                    o.push_str("))")
+                    o
                 }
             }
         }
@@ -2720,16 +2736,14 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
         return String.from("0")
     }
     let base = emit_expr(prog, ast, mut cg, ea, "unknown")
-    if m == "to_u8" { let mut o = String.from("((uint8_t)("); o.push_str(base.as_str()); o.push_str("))"); return o }
-    if m == "to_u16" { let mut o = String.from("((uint16_t)("); o.push_str(base.as_str()); o.push_str("))"); return o }
-    if m == "to_u32" { let mut o = String.from("((uint32_t)("); o.push_str(base.as_str()); o.push_str("))"); return o }
-    if m == "to_u64" { let mut o = String.from("((uint64_t)("); o.push_str(base.as_str()); o.push_str("))"); return o }
-    if m == "to_usize" { let mut o = String.from("((size_t)("); o.push_str(base.as_str()); o.push_str("))"); return o }
-    if m == "to_i8" { let mut o = String.from("((int8_t)("); o.push_str(base.as_str()); o.push_str("))"); return o }
-    if m == "to_i16" { let mut o = String.from("((int16_t)("); o.push_str(base.as_str()); o.push_str("))"); return o }
-    if m == "to_i32" { let mut o = String.from("((int32_t)("); o.push_str(base.as_str()); o.push_str("))"); return o }
-    if m == "to_i64" { let mut o = String.from("((int64_t)("); o.push_str(base.as_str()); o.push_str("))"); return o }
-    if m == "to_isize" { let mut o = String.from("((ptrdiff_t)("); o.push_str(base.as_str()); o.push_str("))"); return o }
+    if m.starts_with("to_") && is_int_ty(m[3usize..m.len()]) {
+        let mut o = String.from("SLIME_CAST(")
+        o.push_str(m[3usize..m.len()])
+        o.push_str(", (")
+        o.push_str(base.as_str())
+        o.push_str("))")
+        return o
+    }
     if m == "to_f32" { let mut o = String.from("((float)("); o.push_str(base.as_str()); o.push_str("))"); return o }
     if m == "to_f64" { let mut o = String.from("((double)("); o.push_str(base.as_str()); o.push_str("))"); return o }
     if m == "clone" {
@@ -2805,9 +2819,6 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
             let mut o = vn; o.push_str("_clear(&("); o.push_str(base.as_str()); o.push_str("))"); return o
         }
         if m == "as_slice" {
-            if bt == "Vec<u8>" {
-                let mut o = String.from("((slime_bytes_slice){ ("); o.push_str(base.as_str()); o.push_str(").ptr, ("); o.push_str(base.as_str()); o.push_str(").len })"); return o
-            }
             let mut o = vn; o.push_str("_as_slice("); o.push_str(base.as_str()); o.push_str(")"); return o
         }
     }
@@ -3136,6 +3147,15 @@ pub fn emit_c_program(prog: ResolvedProgram, rt_source: str) -> String {
     }
 
     // 3. Vec inline helpers (every element type is complete now)
+    gi = 0usize
+    while gi < cg.reg.slices.len() {
+        out.push_str("SLIME_VIEW(sl_g_sl_")
+        out.push_str(mangle_ty(cg.reg.slices[gi].as_str()).as_str())
+        out.push_str(", ")
+        out.push_str(c_ty(cg.reg.slices[gi].as_str()).as_str())
+        out.push_str(")\n")
+        gi += 1usize
+    }
     gi = 0usize
     while gi < cg.reg.vecs.len() {
         if cg.reg.vecs[gi].as_str() != "u8" { emit_vec_fns_only(mut out, cg.reg.vecs[gi].as_str()) }

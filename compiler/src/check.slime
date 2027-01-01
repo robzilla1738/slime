@@ -146,6 +146,17 @@ fn is_vec_ty(t: str) -> bool {
     t == "vec2" || t == "vec3" || t == "vec4" || t == "vec2u" || t == "vec3u" || t == "vec4u" || t == "vec2i" || t == "vec3i" || t == "vec4i"
 }
 
+pub fn slice_type(t: str) -> String {
+    if t == "str" || t == "String" { return String.from("str") }
+    let elem = if t.starts_with("Vec<") { unwrap_generic_arg(t, "Vec<") }
+        else if t.starts_with("[") && t.ends_with("]") { array_elem_ty(t) }
+        else { return String.from("unknown") }
+    let mut result = String.from("[")
+    result.push_str(elem.as_str())
+    result.push_str("]")
+    result
+}
+
 fn array_elem_ty(t: str) -> String {
     if !t.starts_with("[") || !t.ends_with("]") { return String.from("unknown") }
     let inner = t[1usize..t.len() - 1usize]
@@ -941,7 +952,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
         .Index => {
             let bt = check_expr(prog, ast, mut ctx, ea, "unknown")
             let it = check_expr(prog, ast, mut ctx, eb, "usize")
-            if it.as_str() == "Range" { ty = bt }
+            if it.as_str() == "Range" { ty = slice_type(bt.as_str()) }
             else if bt.starts_with("Vec<") { ty = unwrap_generic_arg(bt.as_str(), "Vec<") }
             else if bt.starts_with("[") && bt.ends_with("]") {
                 ty = array_elem_ty(bt.as_str())

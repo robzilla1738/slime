@@ -12,6 +12,7 @@
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -261,9 +262,63 @@ static inline size_t slime_sub_usize(size_t a, size_t b) {
 static inline size_t slime_mul_usize(size_t a, size_t b) {
     size_t r; if (__builtin_mul_overflow(a, b, &r)) slime_trap("usize mul overflow"); return r;
 }
-static inline void slime_bounds_check(size_t idx, size_t len) {
-    if (idx >= len) slime_trap("index out of bounds");
-}
+
+/* Integer overflow builtins check the mathematical value before truncation.
+ * Floating upper bounds are exclusive, including when MAX rounds to 2^64. */
+#define SLIME_CASTS(name, type, min, max)                                      \
+    static inline type slime_cast_##name##_signed(int64_t x) {                 \
+        type out;                                                              \
+        if (__builtin_add_overflow(x, 0, &out)) slime_trap(#name " cast overflow"); \
+        return out;                                                            \
+    }                                                                          \
+    static inline type slime_cast_##name##_unsigned(uint64_t x) {               \
+        type out;                                                              \
+        if (__builtin_add_overflow(x, 0, &out)) slime_trap(#name " cast overflow"); \
+        return out;                                                            \
+    }                                                                          \
+    static inline type slime_cast_##name##_float(double x) {                    \
+        if (!(x >= (double)(min) && x < (double)(max) + 1.0))                  \
+            slime_trap(#name " cast overflow");                                 \
+        return (type)x;                                                        \
+    }
+
+SLIME_CASTS(i8, int8_t, INT8_MIN, INT8_MAX)
+SLIME_CASTS(i16, int16_t, INT16_MIN, INT16_MAX)
+SLIME_CASTS(i32, int32_t, INT32_MIN, INT32_MAX)
+SLIME_CASTS(i64, int64_t, INT64_MIN, INT64_MAX)
+SLIME_CASTS(isize, ptrdiff_t, PTRDIFF_MIN, PTRDIFF_MAX)
+SLIME_CASTS(u8, uint8_t, 0, UINT8_MAX)
+SLIME_CASTS(u16, uint16_t, 0, UINT16_MAX)
+SLIME_CASTS(u32, uint32_t, 0, UINT32_MAX)
+SLIME_CASTS(u64, uint64_t, 0, UINT64_MAX)
+SLIME_CASTS(usize, size_t, 0, SIZE_MAX)
+
+/* _Generic's controlling expression is unevaluated. Unary + promotes smaller
+ * integer types, so no typedef aliases can produce duplicate associations. */
+#define SLIME_CAST(name, x) _Generic(+(x),                      \
+    unsigned int: slime_cast_##name##_unsigned,                  \
+    unsigned long: slime_cast_##name##_unsigned,                 \
+    unsigned long long: slime_cast_##name##_unsigned,            \
+    float: slime_cast_##name##_float,                            \
+    double: slime_cast_##name##_float,                           \
+    default: slime_cast_##name##_signed)(x)
+
+/* A view is passed by value, so the owner and bounds are evaluated once.
+ * Return a pointer so assignment and nested indexing share the same check. */
+#define SLIME_VIEW(view, elem)                                              \
+    static inline elem *view##_at(view v, size_t i) {                       \
+        if (i >= v.len) slime_trap("index out of bounds");                  \
+        return &v.ptr[i];                                                   \
+    }                                                                       \
+    static inline view view##_slice(view v, size_t lo, size_t hi, bool end) { \
+        if (end) hi = v.len;                                                \
+        if (lo > hi || hi > v.len) slime_trap("slice out of bounds");       \
+        if (lo) v.ptr += lo;                                                \
+        v.len = hi - lo;                                                    \
+        return v;                                                           \
+    }
+SLIME_VIEW(slime_str, const uint8_t)
+SLIME_VIEW(slime_bytes_slice, uint8_t)
 
 /* str & String helpers */
 static inline slime_str slime_str_lit(const char *s, size_t len) {
@@ -278,11 +333,6 @@ static inline int slime_str_cmp(slime_str a, slime_str b) {
     int c = m ? memcmp(a.ptr, b.ptr, m) : 0;
     if (c != 0) return c;
     return (a.len < b.len) ? -1 : (a.len > b.len ? 1 : 0);
-}
-static inline slime_str slime_str_slice(slime_str s, size_t a, size_t b) {
-    if (a > b || b > s.len) slime_trap("str slice out of bounds");
-    slime_str r = { s.ptr + a, b - a };
-    return r;
 }
 static inline slime_bytes_slice slime_str_as_bytes(slime_str s) {
     slime_bytes_slice r = { (uint8_t *)s.ptr, s.len };
