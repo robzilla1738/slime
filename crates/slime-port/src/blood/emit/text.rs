@@ -94,6 +94,25 @@ impl BloodCtx<'_> {
         method: &str,
         args: &[(bool, bool, Expr)],
     ) -> Option<String> {
+        if let ("std.bytes", "of_str", [src]) = (class,method,args) {
+            self.declare_bytes_to_vec();
+            return Some(format!("_blood_bytes_to_vec({}.as_bytes())", self.render_expr(&src.2,Some("str"))));
+        }
+        if method == "concat" {
+            let (a,b) = match (class,args) {
+                ("std.text",[a,b])=>(&a.2,&b.2),
+                (_,[b]) if matches!(self.infer_expr_type(owner).as_deref(),Some("str" | "String" | "_BloodText")) => (owner,&b.2),
+                _ => return None
+            };
+            let output = if self.compact_text {"_BloodText"} else {"String"};
+            self.declare("concat", &format!("fn _blood_concat(a: str, b: str) -> {output} {{
+    let mut joined = {output}.with_capacity(a.as_bytes().len() + b.as_bytes().len())
+    joined.push_str(a)
+    joined.push_str(b)
+    joined
+}}"));
+            return Some(format!("_blood_concat({}, {})",self.render_expr(a,Some("str")),self.render_expr(b,Some("str"))));
+        }
         if let ("std.text", "show", [arg]) = (class, method, args) {
             if let Some(ty) = self.infer_expr_type(&arg.2) {
                 if let Some(helper) = self.display_helper(&ty) {
@@ -318,26 +337,6 @@ fn _blood_write_i64(mut buf:[u8], start:u64, n:i64) -> u64 {
                         self.render_expr(&b.2, Some("[u8]")),
                         self.render_expr(&a.2, Some("u8")),
                         self.render_expr(&z.2, Some("u8"))
-                    ));
-                }
-                ("find", [b, start, end, needle]) => {
-                    self.declare_bytes_eq();
-                    self.declare("find_bytes","fn _blood_find_bytes(b: [u8], start:u64, end:u64, needle:[u8]) -> u64 {
-    assert start <= end && end <= b.len().to_u64()
-    if needle.len() == 0usize { return start }
-    let mut i = start.to_usize()
-    while needle.len() <= end.to_usize() - i {
-        if b[i] == needle[0usize] && _blood_bytes_eq(b[i..i + needle.len()], needle) { return i.to_u64() }
-        i += 1usize
-    }
-    end
-}");
-                    return Some(format!(
-                        "_blood_find_bytes({}, {}, {}, {})",
-                        self.render_expr(&b.2, Some("[u8]")),
-                        self.render_expr(&start.2, Some("u64")),
-                        self.render_expr(&end.2, Some("u64")),
-                        self.render_expr(&needle.2, Some("[u8]"))
                     ));
                 }
                 ("find_byte", [b, start, end, val]) | ("find_byte2", [b, start, end, val, _]) => {

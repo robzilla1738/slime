@@ -482,7 +482,7 @@ impl BloodCtx<'_> {
         }
         if !matches!(
             method.as_str(),
-            "slice" | "slice_mut" | "slice_u8" | "slice_u8_mut" | "cap" | "get_view"
+            "slice" | "slice_mut" | "view_range" | "slice_u8" | "slice_u8_mut" | "cap" | "get_view"
         ) {
             return None;
         }
@@ -508,6 +508,11 @@ impl BloodCtx<'_> {
         };
         let class = path(receiver);
         let method = method.as_str();
+        if let ("view_range", [lo,hi]) = (method,args) {
+            if self.infer_expr_type(receiver).as_deref() == Some("Vec<u8>") {
+                return Some(format!("{}[{}..{}]", self.render_expr(receiver,None), self.render_as_usize(&lo.2), self.render_as_usize(&hi.2)));
+            }
+        }
         if let ("byte", [index]) = (method, args) {
             if self.infer_expr_type(receiver).as_deref() == Some("Vec<u8>") {
                 return Some(format!(

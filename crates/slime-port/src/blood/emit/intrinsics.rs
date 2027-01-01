@@ -152,6 +152,8 @@ impl BloodCtx<'_> {
             ("std.text", "from_scalar") => Some("String".into()),
             ("std.text.Char", "check") => Some("Option<u32>".into()),
             ("std.bytes", "decode_utf8_at") => Some("Result<_BloodDecoded, Malformed>".into()),
+            ("std.bytes", "of_str") => Some("Vec<u8>".into()),
+            (_, "concat") if class == "std.text" || matches!(self.infer_expr_type(owner).as_deref(), Some("str" | "String" | "_BloodText")) => Some(if self.compact_text {"_BloodText"} else {"String"}.into()),
             ("std.bytes", "to_str") => Some(self.decoded_result()),
             ("std.bytes", "mask64" | "find" | "find_non_ascii") => Some("u64".into()),
             ("std.text", "repeat" | "from_utf8_lossy") => Some(
@@ -352,6 +354,17 @@ impl BloodCtx<'_> {
             &format!("fn {name}(mut data: [{elem}]) {{ data.sort_by(|a, b| {{ a < b }}) }}"),
         );
         format!("{name}(mut {})", self.mutable_argument(window, None))
+    }
+
+    pub(super) fn declare_bytes_to_vec(&mut self) {
+                self.declare(
+                    "to_vec",
+                    "fn _blood_bytes_to_vec(bytes: [u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0usize..bytes.len() { out.push(bytes[i]) }
+    out
+}",
+                );
     }
 
     pub(super) fn render_builtin(
@@ -1393,14 +1406,7 @@ pub enum Ordering { Less, Equal, Greater }",
                 ))
             }
             (ty, "to_vec", []) if ty.starts_with("[u8") => {
-                self.declare(
-                    "to_vec",
-                    "fn _blood_bytes_to_vec(bytes: [u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec.with_capacity(bytes.len())
-    for i in 0usize..bytes.len() { out.push(bytes[i]) }
-    out
-}",
-                );
+                self.declare_bytes_to_vec();
                 Some(format!(
                     "_blood_bytes_to_vec({})",
                     self.render_expr(owner, None)
