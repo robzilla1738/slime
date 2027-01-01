@@ -1788,6 +1788,14 @@ fn check_package_effect(prog: ResolvedProgram, mut ctx: CheckCtx, cap: str, star
     }
 }
 
+fn check_owned_text(mut ctx: CheckCtx, count: u32, actual: str, start: u32, end: u32) {
+    if count != 1u32 {
+        ctx.diags.push(diag_new("E0309", "String.from_utf8 expects one byte view", start, end))
+    } else if actual != "unknown" && slice_type(actual) != "[u8]" {
+        ctx.diags.push(diag_new("E0304", "String.from_utf8 expects bytes", start, end))
+    }
+}
+
 fn check_console(mut ctx: CheckCtx, method: str, count: u32, first: str, start: u32, end: u32) {
     if method != "eprintln" {
         ctx.diags.push(diag_new("E0310", "unknown Console operation, expected eprintln", start, end))
@@ -2598,8 +2606,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                             let ns = ast.exprs[bu].text.clone()
                             let m = ct.as_str()
                             check_package_effect(prog, mut ctx, ns.as_str(), est, een)
+                            let first = if arg_tys.len() > 0usize { arg_tys[0usize].as_str() } else { "" }
+                            if ns == "String" && m == "from_utf8" { check_owned_text(mut ctx, ell, first, est, een) }
                             if ns == "Console" {
-                                let first = if arg_tys.len() > 0usize { arg_tys[0usize].as_str() } else { "" }
                                 check_console(mut ctx, m, ell, first, est, een)
                             }
                             match cap_call_ret(ns.as_str(), m) {
@@ -2917,8 +2926,13 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                         i -= 1usize
                         if ctx.vars[i].name == ast.exprs[ea.to_usize()].text {
                             let mut inferred = String.from("Vec<")
-                            inferred.push_str(first.as_str())
+                            inferred.push_str(if first == "int" { "i32" } else if first == "float" { "f64" } else { first.as_str() })
                             inferred.push_str(">")
+                            let declaration = ctx.vars[i].initializer
+                            if declaration != NO_NODE {
+                                set_expr_ty(mut ctx, declaration, inferred.as_str())
+                            }
+                            set_expr_ty(mut ctx, ea, inferred.as_str())
                             ctx.vars[i].ty = inferred
                             break
                         }
@@ -2981,6 +2995,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 }
             }
             check_package_effect(prog, mut ctx, base_ty.as_str(), est, een)
+            if base_ty == "String" && m == "from_utf8" { check_owned_text(mut ctx, ell, first.as_str(), est, een) }
             if base_ty == "Console" { check_console(mut ctx, m, ell, first.as_str(), est, een) }
             match cap_call_ret(base_ty.as_str(), m) {
                 Some(rt) => { ty = rt }

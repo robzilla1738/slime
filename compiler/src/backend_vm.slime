@@ -871,7 +871,7 @@ fn collection_method(mut data: Val, name: str, arity: u32, take key: Val, take i
     (true, result, String.new())
 }
 
-fn utf8_value(data: Val) -> Val {
+fn utf8_value(data: Val, owned: bool) -> Val {
     let mut bytes: Vec<u8> = Vec.with_capacity(data.kids.len())
     let mut i = 0usize
     while i < data.kids.len() {
@@ -883,11 +883,16 @@ fn utf8_value(data: Val) -> Val {
     while i < bytes.len() {
         let (scalar, width) = decode_utf8(bytes.as_slice(), i)
         // A real replacement character is encoded in three bytes.
-        if width == 1usize && scalar == 0xfffdu32 { return val_agg("None") }
+        if width == 1usize && scalar == 0xfffdu32 {
+            if !owned { return val_agg("None") }
+            let mut failure = val_agg("Err")
+            failure.kids.push(val_str("invalid UTF-8"))
+            return failure
+        }
         let _ = text.push_scalar(scalar)
         i += width
     }
-    let mut result = val_agg("Some")
+    let mut result = val_agg(if owned { "Ok" } else { "Some" })
     let mut value = val_unit()
     value.kind = .Str
     value.s = text
@@ -1199,7 +1204,7 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
         return (true, recv, String.new())
     }
     if mname == "as_utf8" && target == "Option<str>" {
-        return (true, utf8_value(recv), String.new())
+        return (true, utf8_value(recv, false), String.new())
     }
     if mname == "parse" && target.starts_with("Result<") && target.ends_with(",FmtError>") {
         match parsed_value(recv.s.as_str(), target[7usize..target.len() - 10usize]) {
@@ -2075,8 +2080,8 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                     let line = val_to_string(clone_val(cargs[0usize]))
                                     stdout.push_str(line.as_str())
                                 }
-                            } else if cname == "str.view_utf8" && cargs.len() == 1usize {
-                                out_v = utf8_value(cargs[0usize])
+                            } else if (cname == "str.view_utf8" || cname == "String.from_utf8") && cargs.len() == 1usize {
+                                out_v = utf8_value(cargs[0usize], cname == "String.from_utf8")
                             } else if cname == "f64.from_bits" && cargs.len() == 1usize {
                                 out_v = val_f64(f64.from_bits(unsigned_bits(cargs[0usize].i)))
                             } else if cname == "f32.from_bits" && cargs.len() == 1usize {
