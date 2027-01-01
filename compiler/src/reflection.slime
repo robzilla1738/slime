@@ -3,7 +3,7 @@
 
 use crate.instantiate.{Instances, concrete_type, specialize_type}
 use crate.ast.{Ast, ExprKind, ItemKind, NO_NODE}
-use crate.check.{array_elem_ty, base_type_head, generic_inner, split_top_comma, is_copy_primitive, ty_to_str}
+use crate.check.{schema_type, array_elem_ty, base_type_head, generic_inner, split_top_comma, is_copy_primitive, ty_to_str}
 
 pub struct Descriptor {
     pub source: u32,
@@ -45,6 +45,23 @@ fn binding_index(stack: [Descriptor], name: str) -> Option<usize> {
     None
 }
 
+pub fn split_array_ty(t: str) -> (String, String) {
+    let inner = t[1usize..t.len() - 1usize]
+    let b = inner.as_bytes()
+    let mut depth = 0u32
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c == 60u8 || c == 40u8 || c == 91u8 { depth += 1u32 }
+        else if c == 62u8 || c == 41u8 || c == 93u8 { if depth > 0u32 { depth -= 1u32 } }
+        else if c == 59u8 && depth == 0u32 {
+            return (String.from(inner[0usize..i]), String.from(inner[i + 1usize..b.len()]))
+        }
+        i += 1usize
+    }
+    (String.from(inner), String.new())
+}
+
 fn find_item(ast: Ast, name: str, variant: bool) -> Option<usize> {
     let mut ti = 0usize
     while ti < ast.top_items.len() {
@@ -56,31 +73,14 @@ fn find_item(ast: Ast, name: str, variant: bool) -> Option<usize> {
     None
 }
 
-fn reflected_target(ast: Ast, base: usize, instances: Instances, active: u32) -> String {
-    if !match ast.exprs[base].kind { .TypeApply => true, _ => false } {
-        return concrete_type(ast, instances, active, ast.exprs[base].text.as_str())
-    }
-    let mut target = ast.exprs[ast.exprs[base].a.to_usize()].text.clone()
-    target.push_str("<")
-    let mut i = 0u32
-    while i < ast.exprs[base].ty_len {
-        if i > 0u32 { target.push_str(",") }
-        let tid = ast.ty_ids[(ast.exprs[base].ty_start + i).to_usize()]
-        let ty = ty_to_str(ast, tid)
-        target.push_str(concrete_type(ast, instances, active, ty.as_str()).as_str())
-        i += 1u32
-    }
-    target.push_str(">")
-    target
-}
-
 pub fn expand_schema(ast: Ast, eu: usize, stack: [Descriptor], instances: Instances, active: u32) -> Option<Vec<Descriptor>> {
     let iter = ast.exprs[eu].a.to_usize()
     if iter >= ast.exprs.len() || !match ast.exprs[iter].kind { .Field => true, _ => false } { return None }
     let base = ast.exprs[iter].a.to_usize()
     if base >= ast.exprs.len() { return None }
     let variants = ast.exprs[iter].text == "variants"
-    let base_name = reflected_target(ast, base, instances, active)
+    let target_type = schema_type(ast, base)
+    let base_name = concrete_type(ast, instances, active, target_type.as_str())
     let mut schema = base_name.clone()
     let target = base_name.as_str()
     let (first, count) = match binding_index(stack, target) {
@@ -128,6 +128,134 @@ pub fn expand_schema(ast: Ast, eu: usize, stack: [Descriptor], instances: Instan
         }
     }
     Some(out)
+}
+
+// Plan default construction once, then lower this typed shape through
+// the normal aggregate operations of each backend.
+@copy
+pub enum DefaultKind { Scalar, Collection, Struct, Variant, Tuple, Array }
+
+pub struct DefaultNode {
+    pub kind: DefaultKind,
+    pub ty: String,
+    pub name: String,
+    pub tag: u32,
+    pub labels: Vec<String>,
+    pub children: Vec<DefaultNode>,
+}
+
+fn empty_default(ty: str, kind: DefaultKind, name: str, tag: u32) -> DefaultNode {
+    DefaultNode { kind: kind, ty: String.from(ty), name: String.from(name), tag: tag,
+                  labels: Vec.new(), children: Vec.new() }
+}
+
+fn default_members(ast: Ast, mut stack: Vec<usize>, ty: str, item: usize, index: u32) -> Option<DefaultNode> {
+    let variant = index != NO_NODE
+    let vi = if variant { (ast.items[item].fields_start + index).to_usize() } else { 0usize }
+    let mut node = if variant { empty_default(ty, .Variant, ast.variants[vi].name.as_str(), index) }
+        else { empty_default(ty, .Struct, base_type_head(ty), 0u32) }
+    let start = if variant { ast.variants[vi].fields_start } else { ast.items[item].fields_start }
+    let count = if variant { ast.variants[vi].fields_len } else { ast.items[item].fields_len }
+    let args = split_top_comma(generic_inner(ty))
+    if args.len() != ast.items[item].ty_params_len.to_usize() { return None }
+    let mut i = 0u32
+    while i < count {
+        let slot = (start + i).to_usize()
+        let raw = ty_to_str(ast, ast.fields[slot].ty)
+        let field = specialize_type(ast, item, args.as_slice(), raw.as_str())
+        let child = default_value(ast, mut stack, field.as_str())?
+        node.children.push(take child)
+        node.labels.push(ast.fields[slot].name.clone())
+        i += 1u32
+    }
+    Some(node)
+}
+
+fn default_enum(ast: Ast, mut stack: Vec<usize>, ty: str, item: usize) -> Option<DefaultNode> {
+    let count = ast.items[item].fields_len
+    let mut i = 0u32
+    while i < count {
+        let v = (ast.items[item].fields_start + i).to_usize()
+        if !ast.variants[v].is_struct && !ast.variants[v].is_tuple {
+            return default_members(ast, mut stack, ty, item, i)
+        }
+        i += 1u32
+    }
+    i = 0u32
+    while i < count {
+        if let Some(result) = default_members(ast, mut stack, ty, item, i) { return Some(result) }
+        i += 1u32
+    }
+    None
+}
+
+fn default_value(ast: Ast, mut stack: Vec<usize>, ty: str) -> Option<DefaultNode> {
+    if ty == "()" || ty == "bool" || ty == "str" || ty == "i32" || ty == "u32" ||
+       ty == "i64" || ty == "u64" || ty == "f32" || ty == "f64" {
+        return Some(empty_default(ty, .Scalar, "", 0u32))
+    }
+    if ty == "String" || ty.starts_with("Vec<") || ty.starts_with("Map<") {
+        return Some(empty_default(ty, .Collection, base_type_head(ty), 0u32))
+    }
+    if ty.starts_with("Option<") { return Some(empty_default(ty, .Variant, "None", 0u32)) }
+    if ty.starts_with("[") {
+        let (element, length) = split_array_ty(ty)
+        if length.len() == 0usize { return None }
+        let mut array = empty_default(ty, .Array, length.as_str(), 0u32)
+        let value = default_value(ast, mut stack, element.as_str())?
+        array.children.push(take value)
+        return Some(array)
+    }
+    if ty.starts_with("(") {
+        let fields = split_top_comma(ty[1usize..ty.len() - 1usize])
+        let mut tuple = empty_default(ty, .Tuple, "", 0u32)
+        let mut i = 0usize
+        while i < fields.len() {
+            let child = default_value(ast, mut stack, fields[i].as_str())?
+            tuple.children.push(take child)
+            i += 1usize
+        }
+        return Some(tuple)
+    }
+    let base = base_type_head(ty)
+    let structure = find_item(ast, base, false)
+    let item = match structure { Some(k) => k, None => find_item(ast, base, true)? }
+    let mut i = 0usize
+    while i < stack.len() {
+        if stack[i] == item { return None }
+        i += 1usize
+    }
+    stack.push(item)
+    let result = if structure.is_some() { default_members(ast, mut stack, ty, item, NO_NODE) }
+        else { default_enum(ast, mut stack, ty, item) }
+    let _ = stack.pop()
+    result
+}
+
+pub fn descriptor_default(ast: Ast, eu: usize, descriptors: [Descriptor], result: str) -> Option<DefaultNode> {
+    if !result.starts_with("Option<") { return None }
+    let receiver = ast.exprs[eu].a.to_usize()
+    if receiver >= ast.exprs.len() || !match ast.exprs[receiver].kind { .Path => true, _ => false } { return None }
+    let k = binding_index(descriptors, ast.exprs[receiver].text.as_str())?
+    let target = generic_inner(result)
+    let mut stack: Vec<usize> = Vec.new()
+    let built: Option<DefaultNode> = if descriptors[k].variant {
+        if (ast.exprs[eu].text == "make_unit" && descriptors[k].count != 0u32) || descriptors[k].schema.as_str() != target {
+            None
+        } else {
+            let item = find_item(ast, base_type_head(target), true)?
+            stack.push(item)
+            default_members(ast, mut stack, target, item, descriptors[k].index)
+        }
+    } else if descriptors[k].ty.as_str() == target {
+        default_value(ast, mut stack, target)
+    } else { None }
+    if let Some(value) = built {
+        let mut some = empty_default(result, .Variant, "Some", 1u32)
+        some.children.push(take value)
+        return Some(some)
+    }
+    Some(empty_default(result, .Variant, "None", 0u32))
 }
 
 pub fn projection(ast: Ast, eu: usize, stack: [Descriptor]) -> String {
