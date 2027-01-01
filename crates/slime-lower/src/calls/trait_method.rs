@@ -21,7 +21,7 @@ impl MirLowerCtx<'_> {
         if matches!(concrete, Ty::Named(..)) {
             return None;
         }
-        let (mid, impl_args) = self.check.concrete_bound_method(self.hir, call, &concrete, method)?;
+        let (mid, impl_args) = self.check.concrete_bound_method(self.hir, call, &concrete, method, &self.type_args)?;
         let hfn = self.hir.fns.get(&mid)?;
         let mut actual = Vec::with_capacity(args.len() + 1);
         actual.push(HirCallArg {
@@ -95,7 +95,7 @@ impl MirLowerCtx<'_> {
         // Select using the full instantiated type before considering method
         // arguments (which may be identical or absent).
         let concrete = Ty::Named(did, recv_args.to_vec());
-        let bound = self.check.concrete_bound_method(self.hir, call_hir_id, &concrete, method);
+        let bound = self.check.concrete_bound_method(self.hir, call_hir_id, &concrete, method, &self.type_args);
         let impl_args = bound.as_ref().map_or(recv_args, |(_, args)| args.as_slice());
         let resolved_mid = bound.as_ref().map(|(id, _)| *id).or_else(|| {
             self.resolve_named_overload(call_hir_id, did, method, args)

@@ -838,28 +838,8 @@ fn validate_impl_against_trait(
 }
 
 fn subst_trait_params(ty: &Ty, trait_args: &[Ty], tr_gen_len: usize) -> Ty {
-    if tr_gen_len == 0 || trait_args.is_empty() {
-        return ty.clone();
-    }
-    match ty {
-        Ty::TypeParam(idx, _) if (*idx as usize) < tr_gen_len => {
-            trait_args.get(*idx as usize).cloned().unwrap_or_else(|| ty.clone())
-        }
-        Ty::Option(t) => Ty::Option(Box::new(subst_trait_params(t, trait_args, tr_gen_len))),
-        Ty::Result(a, b) => Ty::Result(
-            Box::new(subst_trait_params(a, trait_args, tr_gen_len)),
-            Box::new(subst_trait_params(b, trait_args, tr_gen_len)),
-        ),
-        Ty::VecList(t) => Ty::VecList(Box::new(subst_trait_params(t, trait_args, tr_gen_len))),
-        Ty::Slice(t) => Ty::Slice(Box::new(subst_trait_params(t, trait_args, tr_gen_len))),
-        Ty::Array(t, n) => Ty::Array(Box::new(subst_trait_params(t, trait_args, tr_gen_len)), n.clone()),
-        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| subst_trait_params(t, trait_args, tr_gen_len)).collect()),
-        Ty::Named(id, args) => Ty::Named(
-            *id,
-            args.iter().map(|a| subst_trait_params(a, trait_args, tr_gen_len)).collect(),
-        ),
-        other => other.clone(),
-    }
+    // Leave the method's own parameters unbound.
+    subst_ty(ty, &trait_args[..trait_args.len().min(tr_gen_len)])
 }
 
 fn resolve_trait_through_aliases(hir: &HirModule, mut tid: DefId) -> Option<DefId> {

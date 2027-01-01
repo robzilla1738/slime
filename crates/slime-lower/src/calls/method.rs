@@ -809,7 +809,7 @@ impl<'a> MirLowerCtx<'a> {
                 .get(*idx as usize)
                 .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
             {
-                let selected = self.check.concrete_bound_method(self.hir, call_hir_id, &concrete, method);
+                let selected = self.check.concrete_bound_method(self.hir, call_hir_id, &concrete, method, &self.type_args);
                 let selected = selected.or_else(|| {
                     let Ty::Named(did, recv_args) = concrete else { return None };
                     let mid = *self.resolve_method_def_id(did, method, call_hir_id)?;
