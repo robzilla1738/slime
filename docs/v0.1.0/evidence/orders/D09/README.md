@@ -1484,3 +1484,21 @@ time slime test packages/media --offline --no-record --json
 ```
 
 The two stereo recordings joined to exactly 9,600 frames, including with a multiplexed stream. The separate-link API retained all three recordings across the channel change. Each link exceeded 30 dB SNR against libopus and chained output matched the separately decoded links byte for byte. Five damaged chains and three cumulative budget failures preserved prior output. The exact coded-sample cap passed. Prior serial filtering, surround, packet framing and 21 VM cases passed with locked resolution. Native build 41.65 s, driver 4,180,008 bytes (+17,264), proof 0.66 s, serial 0.09 s, surround 0.54 s, framing 0.63 s, VM 3.68 s. The probe continues to report the first logical Opus stream. A single PCM cannot express a rate or channel-count change. Packet loss and DTX concealment, hardware verification and D09 throughput and fuzz qualification remain open.
+
+## Animated AVIF
+
+Proof dbb033d1, implementation c48db47c. macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, Pillow 13.0.0, FFmpeg 9.1, SVT-AV1 4.3.0. Previously the primary item worked but the driver lacked a sequence operation. Feeding lossless sequence samples into the video decoder also hit error 2027 when an inter frame inherited entropy state with a different layout. Non-still frames now use consistent probability offsets.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_avif_playback.py "$MCLI"
+time python3 -B packages/media/tests/test_avif_alpha.py "$MCLI"
+time python3 -B packages/media/tests/test_mp4_fragments.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_inter.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+Three six-frame lossy clips matched the FFmpeg reference planes converted to RGBA within one code value. Play counts 0, 1 and 3 and all delays were exact. Four-frame RGB and RGBA lossless recordings at 20, 100, 40 and 80 ms matched Pillow within one RGB step with exact alpha. Eight damaged files and two low limits preserved the prior output. The primary still, alpha, MP4 fragment and AV1 inter controls, locked resolution and 21 VM cases passed. Native build 48.41 s, driver 4,163,928 bytes (−16,080), sequence proof 1.13 s, controls 0.26, 1.16 and 1.35 s, VM 3.50 s. Supports indexed picture tracks with one synchronized auxiliary alpha track. Arbitrary edits, composition offsets, fragmented sequences, unsupported AV1 profiles, hardware verification and D09 throughput and fuzz qualification remain open.
