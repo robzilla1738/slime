@@ -121,6 +121,21 @@ class EarlyReturn(unittest.TestCase):
             pub fn main() { match run() { Ok(n) => println(n), Err(e) => println(e) } }
         """, "8\n19\n")
 
+    def test_distinct_conversions_into_same_error(self):
+        self.compare("""
+            trait From<T> { fn from(take value: T) -> Self }
+            @copy struct A { code: i32 }
+            @copy struct B { id: i32 }
+            @copy struct C { result: i32 }
+            impl From<A> for C { fn from(take value: A) -> C { C { result: value.code + 1i32 } } }
+            impl From<B> for C { fn from(take value: B) -> C { C { result: value.id + 10i32 } } }
+            fn a() -> Result<i32,A> { Err(A { code: 5i32 }) }
+            fn b() -> Result<i32,B> { Err(B { id: 6i32 }) }
+            fn either(first: bool) -> Result<i32,C> { if first { return Ok(a()?) }; Ok(b()?) }
+            fn show(r: Result<i32,C>) { match r { Ok(v) => println(v), Err(e) => println(e.result) } }
+            pub fn main() { show(either(true)); show(either(false)) }
+        """, "6\n16\n")
+
     def test_invalid_propagation(self):
         cases = [
             "fn f(x: Option<i32>) -> Result<i32, i32> { Ok(x?) }",
