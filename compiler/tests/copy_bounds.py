@@ -121,6 +121,57 @@ class CopyBounds(unittest.TestCase):
         """)
         self.check("fn set(mut x: i32) {} fn bad() { let mut x = 1i32; set(x) }", "E0406")
 
+    def test_reinitialize_before_loop_backedge(self):
+        self.check("""
+            fn replace(take old: String) -> String { String.from("again") }
+            fn ok(flag: bool) {
+                let mut x = String.new()
+                while flag { let tmp = replace(take x); x = tmp }
+                println(x)
+            }
+        """)
+        self.check("""
+            fn consume(take old: String) {}
+            fn invalid(flag: bool) {
+                let mut x = String.new()
+                while flag {
+                    consume(take x)
+                    if flag { continue }
+                    x = String.new()
+                }
+            }
+        """, "E0404")
+        self.check("""
+            fn consume(take old: String) {}
+            fn invalid(flag: bool) {
+                let mut x = String.new()
+                while flag {
+                    consume(take x)
+                    if flag { break }
+                    x = String.new()
+                }
+                println(x)
+            }
+        """, "E0401")
+
+    def test_rebinding_a_slice_preserves_its_owner(self):
+        self.check("fn ok(s: str) { let mut r = s; let next = r[1usize..]; r = next; println(next) }")
+        self.check("""
+            fn bad() {
+                let mut text = String.from("word")
+                let first = text.as_str()
+                let next = first[1usize..]
+                text = String.new()
+                println(next)
+            }
+        """, "E0403")
+
+    def test_final_three_standard_sources(self):
+        for path in ("std/ui.slime", "std/serde.slime", "std/http.slime"):
+            with self.subTest(path=path):
+                subprocess.run([os.environ["Z03_SLIMEC"], "check", path], check=True,
+                               capture_output=True, text=True, timeout=10)
+
     def test_library(self):
         for path in ("std/ring.slime", "std/ordered_map.slime", "std/slotmap.slime",
                      "std/smallvec.slime", "packages/media/src/webp.slime"):
