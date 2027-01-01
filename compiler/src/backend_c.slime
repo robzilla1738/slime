@@ -1375,7 +1375,12 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             let m = m_s.as_str()
             if bt == "String" && m == "from_utf8" { return String.from("Result<String,str>") }
             if bt == "String" && (m == "new" || m == "with_capacity" || m == "from") { return String.from("String") }
-            if bt == "Vec" && (m == "new" || m == "with_capacity") { return String.from(expected) }
+            if bt == "Vec" && (m == "new" || m == "with_capacity") {
+                if checked.starts_with("Vec<") && !checked.contains("unknown") {
+                    return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str())
+                }
+                return String.from(expected)
+            }
             if bt == "Fs" {
                 if m == "read_bytes" { return String.from("Result<Vec<u8>,IoError>") }
                 if m == "exists" { return String.from("Result<bool,IoError>") }
@@ -2221,7 +2226,21 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
                 let records = cg.reg.records.len()
                 register_ty(mut cg.reg, inf.as_str())
                 if cg.uses_tables && cg.reg.records.len() > records { collect_table_owners(prog, mut cg) }
-                let rhs = emit_expr(prog, ast, mut cg, st_ex, inf.as_str())
+                let mut rhs = emit_expr(prog, ast, mut cg, st_ex, inf.as_str())
+                if inf.starts_with("[") && inf.ends_with("]") {
+                    let (_, width) = split_array_ty(inf.as_str())
+                    if width.len() == 0usize {
+                        let actual = infer_ty(prog, ast, cg, st_ex, inf.as_str())
+                        if actual.starts_with("[") && actual != inf {
+                            // Array literals need storage for the whole enclosing block.
+                            // An existing array already has that storage and stays borrowed.
+                            if match ast.exprs[st_ex.to_usize()].kind { .Array => true, .Call => true, .MethodCall => true, _ => false } {
+                                rhs = save_value(mut cg, actual.as_str(), rhs.as_str())
+                            }
+                            rhs = borrow_view(actual.as_str(), rhs.as_str(), inf.as_str())
+                        }
+                    }
+                }
                 if st_else != NO_NODE {
                     let tmp = fresh_tmp(mut cg)
                     let mut d = String.from("  ")

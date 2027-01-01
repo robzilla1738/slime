@@ -2926,8 +2926,13 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                         i -= 1usize
                         if ctx.vars[i].name == ast.exprs[ea.to_usize()].text {
                             let mut inferred = String.from("Vec<")
-                            inferred.push_str(first.as_str())
+                            inferred.push_str(if first == "int" { "i32" } else if first == "float" { "f64" } else { first.as_str() })
                             inferred.push_str(">")
+                            let declaration = ctx.vars[i].initializer
+                            if declaration != NO_NODE {
+                                set_expr_ty(mut ctx, declaration, inferred.as_str())
+                            }
+                            set_expr_ty(mut ctx, ea, inferred.as_str())
                             ctx.vars[i].ty = inferred
                             break
                         }
