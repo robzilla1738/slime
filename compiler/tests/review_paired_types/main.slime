@@ -1,0 +1,7 @@
+mod left
+mod right
+fn main() -> i32 {
+    let a = left.Index { value: 4i32 }
+    let b = right.Index { base: 7i32, step: 6i32 }
+    if a.score() == 7i32 && b.score() == 42i32 { 0i32 } else { 1i32 }
+}

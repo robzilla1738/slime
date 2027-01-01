@@ -3100,3 +3100,48 @@ two and three produced identical C and binaries. Build times were
 generated C grew 15,706 bytes to 2,942,832. Peak VM memory remains
 high on mobile workloads. Full temporary cleanup, deeper projections,
 the media package and release qualification remain open.
+
+### Module-qualified records, methods and branch payloads
+
+Proof 8cc45067, 14f00130, 688b4b81 and bb359c75. Implementation
+cb663197, 1044212f, e1e9b45c and f9400a2d. On arm64 macOS 27.3.1
+with Rust 1.100.1, Clang 23.1.8 and Python 3.15.3, use release seed
+44fc823d as SLIME and 0f02d33e as TABLE_SEED.
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/paths/$d; done
+root=target/z03/paths
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/record_paths.py
+python3 -B compiler/tests/generic_receivers.py
+python3 -B compiler/tests/nominal_execution.py
+"$Z03_SLIMEC" test packages/media/src/lib.slime --json --no-record --backend native --rt compiler/rt/slime_selfhost_rt.c -o "$root/media"
+```
+
+A named variant worked. A qualified structure was misread as a variant
+by the VM and C emitted undeclared receiver types for sibling structures
+with the same name. Constructors behind a module qualifier were missed,
+and a None-first branch could emit an integer instead of a payload.
+Lowering now uses the declaration's layout, checks the kind before
+adding the variant name, and uses the inferred branch payload. Explicit
+self arguments no longer receive a second hidden receiver. A local
+shadow still calls the value's method. Unknown associated functions
+and incompatible explicit receivers produce E0310 and E0301.
+
+All nine path cases, twelve generic receiver cases and fourteen nominal
+execution cases passed. Native media ran 23/23 tests with zero reuse.
+A separate VM VP8 probe previously failed on the start field. It passed
+that lookup after the fix but the run stopped at the local memory cap.
+No VM media parity or full qualification is claimed. Stages two and
+three produced identical binaries and C in 20.87, 6.91 and 6.18 s
+including the seed step. Stage two grew by 160 bytes to 1,104,616 bytes.
+Generated C grew by 6,689 bytes to 2,949,521.

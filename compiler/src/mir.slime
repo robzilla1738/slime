@@ -1793,11 +1793,10 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                 c.f.strs.push(fns_l[k].clone())
                 k += 1usize
             }
-            let mut identity = type_key(ast, etext.as_str())
-            if etext.contains(".") {
+            let mut identity = String.from(base_type_head(ety.as_str()))
+            if etext.contains(".") && known_enum(c, identity.as_str()) {
                 let mut end = etext.len()
                 while end > 0usize && etext.as_bytes()[end - 1usize] != 46u8 { end -= 1usize }
-                identity = String.from(base_type_head(ety.as_str()))
                 identity.push_str(etext[end - 1usize..etext.len()])
             }
             emit_assign_rval(mut c, ety.as_str(), MirRval {
@@ -1821,12 +1820,15 @@ fn enum_path_name(c: LowerCtx, ast: Ast, eid: u32) -> Option<String> {
         None => {}
     }
     if nm == "IoError" || nm == "FmtError" { return Some(nm) }
-    let mut i = 0usize
-    while i < c.enum_names.len() {
-        if c.enum_names[i].as_str() == nm.as_str() { return Some(nm) }
-        i += 1usize
+    let key = type_key(ast, nm.as_str())
+    if known_enum(c, key.as_str()) { Some(key) } else { None }
+}
+
+fn known_enum(c: LowerCtx, name: str) -> bool {
+    for i in 0usize..c.enum_names.len() {
+        if c.enum_names[i].as_str() == name { return true }
     }
-    None
+    false
 }
 
 fn assign_to(mut c: LowerCtx, dst: u32, take rv: MirRval) {
@@ -2277,7 +2279,7 @@ pub fn lower_program(prog: ResolvedProgram, checked: CheckResult, tests_enabled:
         while eti < prog.mods[emi].ast.top_items.len() {
             let eiid = prog.mods[emi].ast.top_items[eti].to_usize()
             match prog.mods[emi].ast.items[eiid].kind {
-                .Enum => { enum_names.push(prog.mods[emi].ast.items[eiid].name.clone()) }
+                .Enum => { enum_names.push(nominal_name(prog.mods[emi].ast, eiid)) }
                 _ => {}
             }
             eti += 1usize

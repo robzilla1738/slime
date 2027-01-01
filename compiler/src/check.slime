@@ -1332,13 +1332,23 @@ fn check_conversion(prog: ResolvedProgram, mut ctx: CheckCtx, eu: usize, source:
     if !found { ctx.diags.push(diag_new("E0313", "incompatible propagated error type", start, end)) }
 }
 
-fn check_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, symbol: usize, owner: str, expected: str) -> String {
+fn check_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, symbol: usize, owner: str, expected: str, associated: bool) -> String {
     let mi = match find_mod_idx(prog, prog.syms[symbol].mod_name.as_str()) {
         Some(m) => m, None => return String.from("unknown"),
     }
     let item = prog.syms[symbol].item_id.to_usize()
     let first = prog.mods[mi].ast.items[item].params_start.to_usize()
-    let has_self = prog.mods[mi].ast.items[item].params_len > 0u32 && prog.mods[mi].ast.params[first].is_self
+    let receiver = prog.mods[mi].ast.items[item].params_len > 0u32 && prog.mods[mi].ast.params[first].is_self
+    // Qualified calls supply self as the first argument. Only method syntax
+    // adds a hidden receiver and shifts the remaining parameter indices.
+    let has_self = receiver && !associated
+    if receiver && associated && ast.exprs[eu].list_len > 0u32 {
+        let arg = ast.call_args[ast.exprs[eu].list_start.to_usize()].value.to_usize()
+        let formal = formal_type(prog.mods[mi].ast, item, 0usize)
+        if !tys_compatible(prog, formal.as_str(), ctx.expr_tys[ctx.ty_off + arg].as_str()) {
+            ctx.diags.push(diag_new("E0301", "incompatible explicit receiver", ast.exprs[arg].start, ast.exprs[arg].end))
+        }
+    }
     let mut actuals: Vec<String> = Vec.new()
     if has_self { actuals.push(String.from(owner)) }
     if has_self && !match ast.exprs[eu].kind { .For => true, _ => false } && match prog.mods[mi].ast.params[first].mode { .Mut => true, _ => false } {
@@ -1364,7 +1374,10 @@ fn check_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, s
             if arity.to_usize() != actuals.len() {
                 ctx.diags.push(diag_new("E0309", "wrong method argument count", ast.exprs[eu].start, ast.exprs[eu].end))
             }
-            if ret == "Self" { return String.from(owner) }
+            if ret == "Self" {
+                if associated { return ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].impl_ty) }
+                return String.from(owner)
+            }
             ret
         }
         None => String.from("unknown"),
@@ -2807,11 +2820,16 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     return result
                 }
             }
-            let ns_kind = static_receiver_kind(prog, ast, ctx, ea)
+            let qualified = qualified_type(prog, ast, ctx, ea)
+            let qualified_path = qualified.is_some()
+            let ns_kind = if qualified_path { 1u32 } else { static_receiver_kind(prog, ast, ctx, ea) }
             if ns_kind != 0u32 {
-                let ns = if ns_kind == 2u32 {
-                    module_target(prog, ctx.caller_mod, ast.exprs[ea.to_usize()].text.as_str())
-                } else { ast.exprs[ea.to_usize()].text.clone() }
+                let ns = match qualified {
+                    Some(path) => path,
+                    None => if ns_kind == 2u32 {
+                        module_target(prog, ctx.caller_mod, ast.exprs[ea.to_usize()].text.as_str())
+                    } else { ast.exprs[ea.to_usize()].text.clone() },
+                }
                 let mut arg_tys: Vec<String> = Vec.new()
                 let mut ai = els.to_usize()
                 let ae = ai + ell.to_usize()
@@ -2873,11 +2891,15 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     set_expr_ty(mut ctx, ea, ns.as_str())
                     match receiver_symbol(prog, ctx.caller_mod, ns.as_str(), m) {
                         Some(symbol) => {
-                            ty = check_method(prog, ast, mut ctx, eu, symbol, ns.as_str(), expected)
+                            ty = check_method(prog, ast, mut ctx, eu, symbol, ns.as_str(), expected, true)
                             set_expr_ty(mut ctx, eid, ty.as_str())
                             return ty
                         }
                         None => {}
+                    }
+                    if qualified_path {
+                        ctx.diags.push(diag_new("E0310", "no associated function found", est, een))
+                        return String.from("unknown")
                     }
                     ty = match lookup_method_sig(prog, ns.as_str(), m) {
                         Some(rt) => rt,
@@ -3013,7 +3035,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
             match method_site {
                 Some(symbol) => {
-                    ty = check_method(prog, ast, mut ctx, eu, symbol, base_ty.as_str(), expected)
+                    ty = check_method(prog, ast, mut ctx, eu, symbol, base_ty.as_str(), expected, false)
                     set_expr_ty(mut ctx, eid, ty.as_str())
                     return ty
                 }
@@ -3586,6 +3608,34 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
 
 /// 1 when `ea` is a primitive type used as a namespace (`f32.from_bits`),
 /// 2 when it names a loaded module (`loops.analyze(...)`), else 0.
+/// Only unshadowed module paths can denote a qualified constructor.
+/// A variable at the root keeps ordinary field/receiver semantics.
+fn namespace_path(ast: Ast, ctx: CheckCtx, expr: u32) -> Option<String> {
+    if expr == NO_NODE { return None }
+    let eu = expr.to_usize()
+    match ast.exprs[eu].kind {
+        .Path => {
+            if lookup_var(ctx, ast.exprs[eu].text.as_str()).is_some() { return None }
+            Some(ast.exprs[eu].text.clone())
+        }
+        .Field => {
+            let mut name = namespace_path(ast, ctx, ast.exprs[eu].a)?
+            name.push_str(".")
+            name.push_str(ast.exprs[eu].text.as_str())
+            Some(name)
+        }
+        _ => None,
+    }
+}
+
+fn qualified_type(prog: ResolvedProgram, ast: Ast, ctx: CheckCtx, expr: u32) -> Option<String> {
+    if expr == NO_NODE || !match ast.exprs[expr.to_usize()].kind { .Field => true, _ => false } { return None }
+    let path = namespace_path(ast, ctx, expr)?
+    let (mi, _) = resolve_type(prog, ctx.caller_mod, path.as_str())?
+    if !visible_module(prog, ctx.caller_mod, prog.mods[mi].name.as_str()) { return None }
+    Some(path)
+}
+
 fn static_receiver_kind(prog: ResolvedProgram, ast: Ast, ctx: CheckCtx, ea: u32) -> u32 {
     if ea == NO_NODE || ea.to_usize() >= ast.exprs.len() { return 0u32 }
     let eu = ea.to_usize()
@@ -3773,7 +3823,7 @@ fn check_for_iter(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize,
     if it.starts_with("[") && it.ends_with("]") { return array_elem_ty(it.as_str()) }
     match receiver_symbol(prog, ctx.caller_mod, it.as_str(), "next") {
         Some(symbol) => {
-            let next = check_method(prog, ast, mut ctx, eu, symbol, it.as_str(), "unknown")
+            let next = check_method(prog, ast, mut ctx, eu, symbol, it.as_str(), "unknown", false)
             let i = ctx.receivers.len() - 1usize
             ctx.receivers[i].iterator_result = next.clone()
             if !ctx.receivers[i].has_self || !match ctx.receivers[i].mode { .Mut => true, _ => false } ||
