@@ -1304,3 +1304,20 @@ time slime test packages/media --offline --no-record --json
 ```
 
 All 68 pictures from four encodes matched libdav1d. Each truncated input failed without changing output. The scrolling chart exercised all four smooth blend modes. The VM compares all 16 sign-zero 16×8 wedge masks with dav1d 1.5.5 for luma and 4:2:0 chroma using the sum of each mask value times its one-based row-major position. This checks wedge weights independently of the smooth-blend streams. Four earlier temporal clips, locked resolution and 21 VM tests passed. Build 20.48 s, driver 3,646,472 bytes (+17,008), last incremental build 3.92 s, new proof 4.26 s, earlier clips 0.75 s, VM 3.74 s. Wedge-coded video comparison, other two-reference blend types, overlapped motion, high bit depth and D09 qualification remain open.
+
+## Multistream Ogg Opus
+
+Proof d19ff2cf, implementation ef51b57b. macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 and libopus. Stereo passed before this change. A 5.1 packet failed with invalid single-stream frame size 1019. The new reader handles [RFC 6716 Appendix B](https://www.rfc-editor.org/rfc/rfc6716#appendix-B) length fields, enforces equal packet duration, keeps independent elementary decoder histories and applies [RFC 7845 §5.1.1](https://www.rfc-editor.org/rfc/rfc7845#section-5.1.1) channel mappings under both decoded and output channel limits.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+for t in test_opus_surround test_opus_framing test_opus_celt test_opus_switches; do
+    time python3 -B packages/media/tests/$t.py "$MCLI"
+done
+time slime test packages/media --offline --no-record --json
+```
+
+Stereo, 3.0, quad, 5.1 and 7.1 returned the exact 4,800 frames per channel with minimum channel SNR 98.05 dB against libopus multistream at 48 kHz. Verified explicit duplicate and silent outputs, padded self-delimited streams, four invalid headers and three malformed elementary packets with valid Ogg checksums. The malformed inputs preserved prior PCM. Previous framing, CELT, Hybrid and mode transitions, locked resolution and 21 VM tests passed. Build 41.07 s, test driver 4,026,824 bytes (+380,352, a size optimization opportunity), new proof 0.71 s, prior controls 1.80 s, VM 3.70 s. Chained streams, ambisonics, concealment, hardware testing and D09 fuzz and speed qualification remain open.
