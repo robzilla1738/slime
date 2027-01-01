@@ -73,7 +73,7 @@ pub(crate) fn emit_intrinsic_function(
             let _ = writeln!(out, "  ret {ty} %r");
         }
         MirIntrinsic::SecretMarkBuf => {
-            let _ = writeln!(out, "  %sp = getelementptr %slime.Table, ptr %p0, i32 0, i32 11");
+            let _ = writeln!(out, "  %sp = getelementptr %slime.Buffer, ptr %p0, i32 0, i32 4");
             let _ = writeln!(out, "  store i32 1, ptr %sp");
             let _ = writeln!(out, "  ret void");
         }

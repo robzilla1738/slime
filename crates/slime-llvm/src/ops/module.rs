@@ -291,6 +291,7 @@ pub(crate) fn emit_module_inner(
 
     if uses_tables || module_mentions_table_types(m) {
         let _ = writeln!(out, "%slime.Handle = type {{ i32, i32, i32 }}");
+        let _ = writeln!(out, "%slime.Buffer = type {{ ptr, i32, i32, i32, i32 }}");
         let _ = writeln!(out, "%slime.Slot = type {{ i32, i32, i32 }}");
         let _ = writeln!(
             out,
@@ -649,7 +650,7 @@ pub(crate) fn emit_module_inner(
             out,
             r#"define internal void @__slime_secret_buf_wipe(ptr %t, ptr %data, i32 %cap, i64 %elem_sz) nounwind #0 {{
 entry:
-  %sp = getelementptr %slime.Table, ptr %t, i32 0, i32 11
+  %sp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 4
   %sec = load i32, ptr %sp
   %is_sec = icmp ne i32 %sec, 0
   %nz = icmp ne ptr %data, null
@@ -668,7 +669,7 @@ done:
 define internal void @__slime_secret_free_buf(ptr %t, i64 %elem_sz) nounwind #0 {{
 entry:
   %data = load ptr, ptr %t
-  %cp = getelementptr %slime.Table, ptr %t, i32 0, i32 2
+  %cp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 2
   %cap = load i32, ptr %cp
   call void @__slime_secret_buf_wipe(ptr %t, ptr %data, i32 %cap, i64 %elem_sz)
   call void @__slime_free(ptr %data)

@@ -461,6 +461,12 @@ pub(crate) fn check_handle_matches(
     func: &Function,
     etid: crate::types::ElemTypeId,
 ) -> Result<(), String> {
+    // TableGet, TableGetMut and TableContains resolve generations through
+    // a slot map. Dense removal uses the row index instead and is checked
+    // separately by the statement verifier.
+    if module.table_types[etid.index()].buffer.is_some() {
+        return Err("handle lookup requires a generational table".into());
+    }
     let ht = operand_type(module, func, handle)?;
     match ht {
         Type::Handle(tid) => {

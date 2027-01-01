@@ -355,7 +355,7 @@ fn mir_type_bytes_est(module: &Module, ty: &crate::Type, depth: u8) -> Option<u3
         Type::Vec3 | Type::Handle(_) => 12,
         Type::Vec4 | Type::Slice { .. } | Type::Columns(_) => 16,
         Type::Mat4 => 64,
-        Type::Table(_) => 72,
+        Type::Table(_) => crate::type_size_align(module, ty, crate::LayoutRule::Abi)?.0,
         Type::Ref { .. } | Type::Func(_) => 8,
         Type::ColumnsView { fields, .. } => (fields.len() as u32).saturating_mul(8).saturating_add(8),
         Type::Array(elem, len) => mir_type_bytes_est(module, elem, depth + 1)?.saturating_mul(*len),

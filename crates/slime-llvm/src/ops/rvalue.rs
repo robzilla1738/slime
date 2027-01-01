@@ -362,8 +362,8 @@ impl<'a> FnEmitter<'a> {
                         let lv = self.next_tmp();
                         let _ = writeln!(
                             self.out,
-                            "  {} = getelementptr %slime.Table, ptr {}, i32 0, i32 1",
-                            lp, ptr
+                            "  {} = getelementptr {}, ptr {}, i32 0, i32 1",
+                            lp, llvm_type(self.m, &ty), ptr
                         );
                         let _ = writeln!(self.out, "  {} = load i32, ptr {}{}", lv, lp, self.tbaa.hdr_suffix());
                         Ok(lv)
@@ -414,8 +414,8 @@ impl<'a> FnEmitter<'a> {
                 let t = self.next_tmp();
                 let _ = writeln!(
                     self.out,
-                    "  {} = call %slime.Table @__slime_tbl{}_new(i32 {}, i32 {})",
-                    t, td.elem_type.0, tid_arg, cap
+                    "  {} = call {} @__slime_tbl{}_new(i32 {}, i32 {})",
+                    t, llvm_type(self.m, &Type::Table(td.elem_type)), td.elem_type.0, tid_arg, cap
                 );
                 Ok(t)
             }
@@ -503,7 +503,7 @@ impl<'a> FnEmitter<'a> {
                 let lp = self.next_tmp();
                 let len = self.next_tmp();
                 let _ = writeln!(self.out, "  {data} = load ptr, ptr {tptr}");
-                let _ = writeln!(self.out, "  {lp} = getelementptr %slime.Table, ptr {tptr}, i32 0, i32 1");
+                let _ = writeln!(self.out, "  {lp} = getelementptr %slime.Buffer, ptr {tptr}, i32 0, i32 1");
                 let _ = writeln!(self.out, "  {len} = load i32, ptr {lp}");
                 let length = if self.opts.target == Target::Native {
                     let wide = self.next_tmp();
@@ -563,13 +563,13 @@ impl<'a> FnEmitter<'a> {
             }
             Rvalue::TableLen { table } | Rvalue::BufferCapacity { table } => {
                 let field = if matches!(rv, Rvalue::BufferCapacity { .. }) { 2 } else { 1 };
-                let (tptr, _) = self.emit_place_ptr(table)?;
+                let (tptr, ty) = self.emit_place_ptr(table)?;
                 let lp = self.next_tmp();
                 let lv = self.next_tmp();
                 let _ = writeln!(
                     self.out,
-                    "  {} = getelementptr %slime.Table, ptr {}, i32 0, i32 {field}",
-                    lp, tptr
+                    "  {} = getelementptr {}, ptr {}, i32 0, i32 {field}",
+                    lp, llvm_type(self.m, &ty), tptr
                 );
                 let _ = writeln!(self.out, "  {} = load i32, ptr {}{}", lv, lp, self.tbaa.hdr_suffix());
                 Ok(lv)
