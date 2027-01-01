@@ -1438,6 +1438,23 @@ fn table_signature(row: str, name: str, mut params: Vec<String>) -> Option<Strin
         }
         return Some(table_type("Option<", row, ">"))
     }
+    if name == "for_each_pair_mut" || name == "pair_mut" {
+        if name == "pair_mut" {
+            params.push(table_type("Id<", row, ">"))
+            params.push(table_type("Id<", row, ">"))
+        }
+        let mut callback = table_type(if name == "pair_mut" { "fn<unknown,mut " } else { "fn<(),mut " }, row, ",mut ")
+        callback.push_str(row); callback.push_str(">")
+        params.push(callback)
+        return Some(String.from(if name == "pair_mut" { "Option<unknown>" } else { "()" }))
+    }
+    if name == "retain_mut" || name == "retain_id_mut" {
+        let mut callback = String.from("fn<bool,")
+        if name == "retain_id_mut" { callback.push_str(table_type("Id<", row, ">,").as_str()) }
+        callback.push_str("mut "); callback.push_str(row); callback.push_str(">")
+        params.push(callback)
+        return Some(String.from("()"))
+    }
     if name == "reserve" { params.push(String.from("usize")) }
     if name == "reserve" || name == "clear" { return Some(String.from("()")) }
     None
@@ -2444,6 +2461,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 let actual = check_expr(prog, ast, mut ctx, ast.call_args[ai].value, param)
                 let arg = ast.call_args[ai].value
                 if i < storage.len() {
+                    if etext == "pair_mut" && i == 2usize && actual.starts_with("fn<") {
+                        let signature = split_top_comma(generic_inner(actual.as_str()))
+                        if signature.len() > 0usize { first = table_type("Option<", signature[0usize].as_str(), ">") }
+                    }
                     let view = i == 0usize && etext != "insert" && param == "String" && actual == "str"
                     if !view && !tys_compatible(prog, param, actual.as_str()) {
                         ctx.diags.push(diag_new("E0301", "collection argument type mismatch", ast.call_args[ai].start, ast.call_args[ai].end))
@@ -2459,6 +2480,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             match table_result {
                 Some(result) => {
                     if storage.len() != ell.to_usize() { ctx.diags.push(diag_new("E0309", "wrong table method arity", est, een)) }
+                    if etext == "pair_mut" && first.starts_with("Option<") {
+                        set_expr_ty(mut ctx, eid, first.as_str())
+                        return first
+                    }
                     set_expr_ty(mut ctx, eid, result.as_str())
                     return result
                 }

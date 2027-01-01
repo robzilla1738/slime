@@ -1540,6 +1540,79 @@ fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, de
     (true, rv, String.new())
 }
 
+fn invoke(m: MirModule, tfi: usize, handle: u32, mut cargs: Vec<Val>, mut stdout: String, depth: u32, mut runtime: Runtime) -> (bool, Val, String) {
+    let explicit = cargs.len()
+    if handle != 0u32 {
+        let id = (handle - 1u32).to_usize()
+        if id >= runtime.env.len() { return (false, val_unit(), String.from("expired capture")) }
+        let mut i = 0usize
+        while i < runtime.env[id].values.len() {
+            cargs.push(clone_val(runtime.env[id].values[i]))
+            i += 1usize
+        }
+    }
+    let (ok, rv, err) = exec_func(m, tfi, mut cargs, mut stdout, depth + 1u32, mut runtime)
+    if handle != 0u32 {
+        let id = (handle - 1u32).to_usize()
+        let mut i = 0usize
+        while i < runtime.env[id].values.len() {
+            if m.funcs[tfi].locals[explicit + i].is_mut {
+                runtime.env[id].values[i] = clone_val(cargs[explicit + i])
+                runtime.env[id].changed[i] = true
+            }
+            i += 1usize
+        }
+    }
+    (ok, rv, err)
+}
+
+fn visit_table(m: MirModule, fi: usize, os: u32, ol: u32, name: str, mut locals: Vec<Val>, mut stdout: String,
+               depth: u32, mut runtime: Runtime) -> (bool, Val, String) {
+    let lid = m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()
+    let callback = eval_op(m, fi, os + ol - 1u32, locals.as_slice())
+    let Some(tfi) = find_func(m, callback.s.as_str(), m.funcs[fi].mod_name.as_str()) else {
+        return (false, val_unit(), String.from("table callback not found"))
+    }
+    let retain = name == "retain_mut" || name == "retain_id_mut"
+    let mut i = 0usize
+    let mut j = 1usize
+    if name == "pair_mut" {
+        let left = eval_op(m, fi, os + 1u32, locals.as_slice())
+        let right = eval_op(m, fi, os + 2u32, locals.as_slice())
+        let Some(a) = resolve_row(locals[lid], left) else { return (true, val_agg("None"), String.new()) }
+        let Some(b) = resolve_row(locals[lid], right) else { return (true, val_agg("None"), String.new()) }
+        if a == b { return (true, val_agg("None"), String.new()) }
+        i = a
+        j = b
+    }
+    while i < locals[lid].kids.len() {
+        if !retain && j >= locals[lid].kids.len() {
+            i += 1usize
+            j = i + 1usize
+            continue
+        }
+        let mut args: Vec<Val> = Vec.new()
+        if name == "retain_id_mut" { args.push(row_handle(locals[lid], i)) }
+        let first = args.len()
+        args.push(clone_val(locals[lid].kids[i]))
+        if !retain { args.push(clone_val(locals[lid].kids[j])) }
+        let (ok, result, error) = invoke(m, tfi, callback.c, mut args, mut stdout, depth, mut runtime)
+        locals[lid].kids[i] = clone_val(args[first])
+        if !retain { locals[lid].kids[j] = clone_val(args[first + 1usize]) }
+        if !ok { return (false, val_unit(), error) }
+        if name == "pair_mut" {
+            let mut value = val_agg("Some")
+            value.kids.push(result)
+            return (true, value, String.new())
+        }
+        if retain {
+            if result.b { i += 1usize }
+            else { remove_row(mut locals[lid], i, false) }
+        } else { j += 1usize }
+    }
+    (true, val_unit(), String.new())
+}
+
 fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, depth: u32, mut runtime: Runtime,
              mut stack: CleanupStack, entry: usize) -> (bool, Val, String) {
     let mut bb = entry
@@ -1837,7 +1910,16 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                             out_v = value
                         }
                         .MethodCall => {
-                            let (ok, rv, err) = exec_method(m, fi, rvi, m.funcs[fi].locals[dst].ty.as_str(), mut locals)
+                            let method = m.funcs[fi].rvals[rvi].name.clone()
+                            let callback = method == "for_each_pair_mut" || method == "pair_mut" ||
+                                method == "retain_mut" || method == "retain_id_mut"
+                            let (ok, rv, err) = if callback && ol > 1u32 &&
+                                match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } &&
+                                locals[m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()].table.arena != 0u32 {
+                                let result = visit_table(m, fi, os, ol, method.as_str(), mut locals, mut stdout, depth, mut runtime)
+                                sync_environments(depth, mut locals, mut runtime.env)
+                                result
+                            } else { exec_method(m, fi, rvi, m.funcs[fi].locals[dst].ty.as_str(), mut locals) }
                             if !ok { return (false, val_unit(), err) }
                             out_v = rv
                         }
@@ -1900,27 +1982,7 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                     Some(tfi) => {
                                         let handle = if oc == 0u32 { 0u32 } else { locals[(oc - 1u32).to_usize()].c }
                                         let explicit = cargs.len()
-                                        if handle != 0u32 {
-                                            let id = (handle - 1u32).to_usize()
-                                            if id >= runtime.env.len() { return (false, val_unit(), String.from("expired capture")) }
-                                            let mut i = 0usize
-                                            while i < runtime.env[id].values.len() {
-                                                cargs.push(clone_val(runtime.env[id].values[i]))
-                                                i += 1usize
-                                            }
-                                        }
-                                        let (ok, rv, err) = exec_func(m, tfi, mut cargs, mut stdout, depth + 1u32, mut runtime)
-                                        if handle != 0u32 {
-                                            let id = (handle - 1u32).to_usize()
-                                            let mut i = 0usize
-                                            while i < runtime.env[id].values.len() {
-                                                if m.funcs[tfi].locals[explicit + i].is_mut {
-                                                    runtime.env[id].values[i] = clone_val(cargs[explicit + i])
-                                                    runtime.env[id].changed[i] = true
-                                                }
-                                                i += 1usize
-                                            }
-                                        }
+                                        let (ok, rv, err) = invoke(m, tfi, handle, mut cargs, mut stdout, depth, mut runtime)
                                         if runtime.env.len() > 0usize { sync_environments(depth, mut locals, mut runtime.env) }
                                         let modes = m.funcs[fi].rvals[rvi].modes_start.to_usize()
                                         let mut arg = 0usize
