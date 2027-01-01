@@ -1095,7 +1095,7 @@ fn collect_fn_sigs(prog: ResolvedProgram, mut cg: Cg, testing: bool) {
                     }
                 }
                 .Impl => {
-                    let owner = prog.mods[mi].ast.items[iid].name.clone()
+                    let owner = nominal_name(prog.mods[mi].ast, iid)
                     let mn = prog.mods[mi].name.clone()
                     let is = prog.mods[mi].ast.items[iid].items_start.to_usize()
                     let il = prog.mods[mi].ast.items[iid].items_len.to_usize()
