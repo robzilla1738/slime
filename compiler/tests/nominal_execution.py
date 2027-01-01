@@ -89,6 +89,42 @@ class NominalExecution(unittest.TestCase):
             """,
         })
 
+    def test_imported_and_local_constant_spelling(self):
+        self.compare("""
+            mod red
+            mod blue
+            use red.LEVEL
+            pub fn main() { println(LEVEL); println(blue.read()) }
+        """, "-31\n12\n", {
+            "red": "pub const LEVEL: i32 = -31i32",
+            "blue": """
+                const LEVEL: i32 = 12i32
+                pub fn read() -> i32 { LEVEL }
+            """,
+        })
+
+    def test_private_generic_enums(self):
+        self.compare("""
+            mod red
+            mod blue
+            pub fn main() { println(red.read()); println(blue.read()) }
+        """, "11\nfalse\n", {
+            "red": """
+                enum Entry<T> { Empty, Int(T) }
+                pub fn read() -> i32 {
+                    let e = Entry.Int(11i32)
+                    match e { Entry.Empty => 0i32, Entry.Int(n) => n }
+                }
+            """,
+            "blue": """
+                enum Entry<T> { Bool(T), Empty }
+                pub fn read() -> bool {
+                    let e: Entry<bool> = .Bool(false)
+                    match e { Entry.Empty => true, Entry.Bool(b) => b }
+                }
+            """,
+        })
+
     def test_fixed_point_package(self):
         source = Path("packages/fixed_q16/src/lib.slime").read_text()
         self.compare(source + """
