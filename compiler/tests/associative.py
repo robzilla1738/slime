@@ -54,6 +54,44 @@ class Associative(unittest.TestCase):
                         self.assertNotEqual(run.returncode, 0)
                         self.assertIn(code, run.stdout + run.stderr)
 
+    def test_projected_key_update(self):
+        self.compare("""
+            struct Pair { x: i32, y: i32 }
+            test "keys are not offsets" {
+                let mut m: Map<i32, Pair> = Map.new()
+                m.insert(99, Pair { x: 1, y: 2 })
+                m.insert(0, Pair { x: 3, y: 4 })
+                m[99].x += 6
+                m[0].y = 5
+                assert m[99].x == 7 && m[99].y == 2
+                assert m[0].x == 3 && m[0].y == 5
+            }
+        """)
+
+    def test_key_and_value_types(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            for op in ("items.insert(8, true)", "items.insert(true, 9)", "let result=items.get(false)"):
+                path.write_text("pub fn main() { let mut items: Map<i32,i32> = Map.new(); " + op + " }")
+                for env in ("SLIME", "Z03_SLIMEC"):
+                    with self.subTest(compiler=env, op=op):
+                        run = subprocess.run([os.environ[env], "check", path],
+                                             text=True, capture_output=True, timeout=15)
+                        self.assertNotEqual(run.returncode, 0)
+                        self.assertIn("E0301", run.stdout + run.stderr)
+
+    def test_standard_clients(self):
+        for module, count in [
+            ("map", 2), ("set", 1), ("verify", 6), ("collections", 10), ("xml", 1), ("smallvec", 1),
+        ]:
+            with self.subTest(module=module):
+                path = Path("std") / (module + ".slime")
+                result = subprocess.run([os.environ["Z03_SLIMEC"], "test", path, "--json", "--no-record"],
+                                        text=True, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                data = json.loads(result.stdout)
+                self.assertEqual((data["passed"], data["failed"]), (count, 0))
+
     def test_control(self):
         self.compare("""
             test "sequence ordinary order" {
