@@ -166,3 +166,27 @@ python3 -B packages/dataframe/tests/review_aspen_y06_adversarial.py "$SLIME" pac
 - `test_w2d_y06.py`: **`ALL WAVE 2D Y06 TESTS PASSED`** (`ck=2147, cv=1993, total=4140, spoof_cv0 rejected`).
 - `prove_y06.py`: **`ALL Y06 PROOFS PASSED`** (`slime_csv_cli=19.79ms`, `sqlite_mem=4.15ms`, `pyarrow=30.94ms`, `rev=5900, paid=2000, net=2735`).
 - `review_aspen_y06_adversarial.py`: **`controls_ok=9, findings=0`**.
+
+## Wave 3B Addendum (True `par for` Parallel Execution Across All Relational Ops)
+
+- **Branch:** `v0.1.0/feat/w3b-d09-alph-vp8-y06-par` (base `c49bd662`, macOS `arm64`, `slime 0.0.10`, PyArrow 26.0.1, SQLite).
+- **No personal paths or secrets.**
+
+### Changes
+
+1. **Upgraded all 3 remaining `parallel_*` operators (`packages/dataframe/src/ops.slime`) to real Slime `par for` disjoint-index writes** (closing `#610` non-blocking note; all public signatures unchanged):
+   - `parallel_filter_frame`: packs column values (incl. flat UTF-8 `bytes/offs/lens`) into read-only `Sync` slices and evaluates each predicate in `par for ri in 0usize..n { mask[ri] = ... }` (SQL 3-valued NULL handling preserved, row order preserved).
+   - `parallel_group_sum_i64`: builds CSR group buckets (`row_offs`, `bucket_rows`) preserving first-seen key order and aggregates every group in `par for gi in 0usize..ngroups { out_sums[gi] = s; out_cnts[gi] = cnt }` (`O(N)` total work, NULL sum when `cnt == 0`).
+   - `parallel_sort_frame_by_col`: bottom-up parallel stable merge-path sort (`par for k in 0usize..n { dst[k] = ... }`) over flat `Sync` slices for `Int64`/`TimestampMs`/`Float64`/`Bool`/`Utf8` (NULLs last for both ASC and DESC, ties preserve original order).
+2. **Expanded `packages/dataframe/src/lib.slime` self-test** covering `Utf8` filter, ASC duplicate-key stability, empty, 1-row, and all-NULL frames (verified on both VM and Cranelift JIT).
+
+### Observed Output
+
+- `slime check packages/dataframe --offline` & `--locked --offline` (`dataframe_cli`, `orders_service`, `df_pyhost`): `0 errors` (`dataframe_cli`: `524,864 B` raw / `394,160 B` code; `orders_service`: `166,800 B` raw / `90,868 B` code; lockfiles updated).
+- `slime test packages/dataframe --offline --no-record --json`: **`passed: 1, failed: 0`** (`34.384 ms` VM).
+- `slime test packages/dataframe --backend jit --offline --no-record --json`: **`passed: 1, failed: 0`** (`run_ms: 1.530 ms` JIT).
+- `test_w2d_y06.py`: **`ALL WAVE 2D Y06 TESTS PASSED`** (`ck=2147, cv=1993, total=4140, spoof_cv0 rejected`).
+- `prove_y06.py`: **`ALL Y06 PROOFS PASSED`** (`slime_csv_cli=11.35ms`, `sqlite_mem=3.87ms`, `pyarrow=6.04ms`).
+- `review_aspen_y06_adversarial.py`: **`controls_ok=9, findings=0`**.
+- `ecosystem_audit.py --strict-trusted`: **`check=66/66, verify=66/66, consumer=65/65, with_license=66/66, with_slime_compat=66/66, with_readme=66/66, tests_passed=63/63, tests_failed=0, total_tests_executed=121, trusted_unverified_self=[]`**.
+- `check_docs_codeblocks.sh`: **`OK: verified 106 slime code blocks`**.

@@ -28,8 +28,8 @@ license = "MIT OR Apache-2.0"
 [[package]]
 name = "dataframe"
 version = "0.1.0"
-source = "sha256:7c5c48a64d6ca6c46523e2fcf1225f8229c700f3099c67cb642c98e2b9de74b5"
-sha256 = "7c5c48a64d6ca6c46523e2fcf1225f8229c700f3099c67cb642c98e2b9de74b5"
+source = "sha256:6db7bd4b65536598c59a01f87d0892168d656f7a7c824e227962ab17fa043864"
+sha256 = "6db7bd4b65536598c59a01f87d0892168d656f7a7c824e227962ab17fa043864"
 dependencies = ["csv_table", "ring_stats"]
 origin = "path"
 slime = ">=0.0.10"
