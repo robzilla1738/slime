@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "a4d79c18321436be0fc3ea60494e9f02b4e45dca",
-    "note": "254 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "218bf46783c5398fde25709438e1db673fbeb798",
+    "note": "256 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -480,14 +480,14 @@
     "state": "Implemented"
   },
   "Z01": {
-    "commit": "b23505193c7077f2ae0545981ad6f5739355a252",
-    "note": "Rust block imports, constant wrapping, Display branches and FromStr adapters pass focused checks. Full HIR translation has 9 checker errors at this checkpoint.",
+    "commit": "218bf46783c5398fde25709438e1db673fbeb798",
+    "note": "Owning iteration, Hasher dispatch, nested visibility and checked Cargo-generated includes pass focused Rust/Slime review. Checked HIR translation has three remaining errors at this checkpoint.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "a4d79c18321436be0fc3ea60494e9f02b4e45dca",
-    "note": "Blood CSV and Merkle interoperability pass. Streaming BLAKE3, disjoint owned rows and package task providers are implemented with focused proof. K-means static dispatch and broader packages remain open.",
+    "commit": "473b5a082b3106ff4f2863f5b94852a7b44266de",
+    "note": "Package-qualified task providers and streaming BLAKE3 pass independent proof. K-means static trait dispatch and broader package coverage remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
