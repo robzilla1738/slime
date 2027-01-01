@@ -664,14 +664,28 @@
    "agent": "codex-candidate",
    "branch": "v0.1.0/work/Q10-decide-v0-1-0-on-one-immutable-candidate",
    "since": "2027-01-01T12:00:52Z",
-   "until": "2027-01-02T00:00:52Z",
+   "until": "2027-01-02T01:02:24Z",
    "writes": [
+    "bench/v008/packages",
+    "bench/v010/q09/tests",
     "bench/v010/q10",
+    "compiler",
+    "crates/slime-migrate",
+    "crates/slime-port",
+    "docs/learn",
+    "docs/spec/generated",
     "docs/v0.1.0/FEATURES.md",
     "docs/v0.1.0/HANDOFF.md",
     "docs/v0.1.0/QUALIFICATION-BACKLOG.md",
+    "docs/v0.1.0/evidence/orders/D09",
+    "docs/v0.1.0/evidence/orders/Q06",
     "docs/v0.1.0/evidence/orders/Q10",
-    "docs/v0.1.0/feature-evidence.json"
+    "docs/v0.1.0/evidence/orders/Z01",
+    "docs/v0.1.0/evidence/orders/Z02",
+    "docs/v0.1.0/evidence/orders/Z03",
+    "docs/v0.1.0/feature-evidence.json",
+    "packages",
+    "tools/spec_facts.py"
    ]
   }
  },
