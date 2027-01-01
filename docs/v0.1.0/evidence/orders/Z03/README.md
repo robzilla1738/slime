@@ -3012,3 +3012,45 @@ assignment tests and eleven cleanup tests passed. Stages two and
 three produced identical binaries and C (19.04, 6.66 and 5.88 s).
 Binary size stayed at 1,087,416 bytes. Generated C grew 2,086 bytes
 to 2,910,389. Other parser forms and release qualification remain open.
+
+### Fixed arrays in constants
+
+Proof ad1543ab and 7ca4cc2d, implementation ad593a3e and fbdc41f3,
+on arm64 macOS 27.3.1, Rust 1.100.1, Clang 23.1.8 and Python 3.15.3.
+Use release seed 44fc823d as SLIME and 0f02d33e as TABLE_SEED.
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/constants-final/$d; done
+root=target/z03/constants-final
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/constant_arrays.py
+python3 -B compiler/tests/constant_expressions.py
+python3 -B compiler/tests/constant_widths.py
+"$Z03_SLIMEC" check packages/media/src/lib.slime
+"$Z03_SLIMEC" check packages/mobile_core/src/lib.slime
+```
+
+Scalar constants already worked. Imported literal arrays previously read
+as empty values on the VM and failed C compilation. Incorrect lengths
+and element types in declarations escaped checks. The checker now
+validates declarations, including unused ones, and reuses the same
+typed literal tree for each reference. Both engines executed nested
+arrays and the web, object_store and dispatch_live package tests.
+Seven array cases, eight expression cases and three width cases passed.
+Stage two checked 68 media modules and two mobile_core modules.
+Earlier VM probes of those two packages stopped near 30 seconds due
+to high memory use. Their full execution remains open.
+
+Stages two and three produced identical binaries and generated C.
+Builds took 18.65, 8.20 and 8.23 seconds. Stage two grew from 1,087,416
+to 1,104,088 bytes (+1.53%), with C growing from 2,910,389 to 2,927,126
+bytes. Binary size remains a qualification issue.

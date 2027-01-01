@@ -11,7 +11,7 @@ use crate.ast.{
     ParamMode, PatKind, StmtKind,
 }
 use crate.resolve.{ResolvedProgram}
-use crate.check.{generic_inner, CheckResult, ScalarConstant, base_type_head, constant_at, imported_module, is_exchange, matrix_width, method_leaf, mutates_receiver, receiver_call, instance_receiver, ty_to_str, wrapped_method}
+use crate.check.{array_elem_ty, generic_inner, CheckResult, LiteralConstant, base_type_head, constant_at, imported_module, is_exchange, matrix_width, method_leaf, mutates_receiver, receiver_call, instance_receiver, ty_to_str, wrapped_method}
 
 @copy
 pub enum OpKind {
@@ -904,7 +904,21 @@ fn lower_pat_cond(ast: Ast, mut c: LowerCtx, pat_id: u32, scrut_op: u32) -> u32 
     }
 }
 
-fn lower_constant(mut c: LowerCtx, literal: ScalarConstant, ty: str) -> u32 {
+fn lower_constant(mut c: LowerCtx, literal: LiteralConstant, ty: str) -> u32 {
+    if match literal.kind { .Array => true, _ => false } {
+        let elem = array_elem_ty(ty)
+        let mut values: Vec<u32> = Vec.new()
+        for i in 0usize..literal.elements.len() {
+            values.push(lower_constant(mut c, literal.elements[i], elem.as_str()))
+        }
+        if literal.flag { values.push(op_int(mut c, literal.text.as_str())) }
+        let start = c.f.ops.len().to_u32()
+        for i in 0usize..values.len() { let _ = copy_op(mut c, values[i]) }
+        return emit_assign_rval(mut c, ty, MirRval {
+            kind: .ArrayLit, op_code: if literal.flag { 1u32 } else { 0u32 }, name: String.new(),
+            ops_start: start, ops_len: values.len().to_u32(), modes_start: 0u32, names_start: 0u32,
+        })
+    }
     let kind = match literal.kind {
         .Int => OpKind.IntLit, .Float => OpKind.FloatLit, .Bool => OpKind.BoolLit,
         .Char => OpKind.CharLit, _ => OpKind.StrLit,

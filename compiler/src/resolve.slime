@@ -502,7 +502,7 @@ pub fn integer_type(prog: ResolvedProgram, mi: usize, e: usize, fallback: str) -
     String.from(fallback)
 }
 
-fn evaluate(prog: ResolvedProgram, mi: usize, eid: u32, ty: str) -> Number {
+pub fn evaluate(prog: ResolvedProgram, mi: usize, eid: u32, ty: str) -> Number {
     let e = eid.to_usize()
     if e >= prog.mods[mi].ast.exprs.len() || bits(ty) == 0u32 { return failed(.Invalid) }
     let op = prog.mods[mi].ast.exprs[e].u32_val
