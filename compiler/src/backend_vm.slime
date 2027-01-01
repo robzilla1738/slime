@@ -1695,7 +1695,9 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                     let cop = m.funcs[fi].stmts[st_i].dst
                     let cv = eval_op(m, fi, cop, locals.as_slice())
                     if !cv.b {
-                        return (false, val_unit(), String.from("assertion failed"))
+                        let mut message = String.from("assertion failed at byte ")
+                        message.push_u64_dec(m.funcs[fi].stmts[st_i].rval.to_u64())
+                        return (false, val_unit(), message)
                     }
                 }
                 _ => {

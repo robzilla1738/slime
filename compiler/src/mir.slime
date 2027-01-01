@@ -76,7 +76,7 @@ pub struct MirStmt {
     pub dst: u32,      // local id or NO_NODE
     pub idx_op: u32,   // op id for StoreIndex or assert msg
     pub field: String, // for StoreField
-    pub rval: u32,     // rval id in MirFunc.rvals
+    pub rval: u32,     // rval id in MirFunc.rvals, or source byte offset for Assert
 }
 
 @copy
@@ -1552,7 +1552,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             let msg_op = if eb != NO_NODE { lower_expr(ast, checked, off, mut c, eb) } else { NO_NODE }
             let bb = c.cur_bb
             push_stmt(mut c, bb, MirStmt {
-                kind: .Assert, dst: cond_op, idx_op: msg_op, field: String.new(), rval: NO_NODE,
+                kind: .Assert, dst: cond_op, idx_op: msg_op, field: String.new(), rval: ast.exprs[eu].start,
             })
             op_unit(mut c)
         }
