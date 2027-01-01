@@ -119,7 +119,29 @@ def test(cli, folder):
         assert run(cli, split, "av1-video").returncode == 1
     inter = folder / "inter.obu"
     encode(inter, "128x96", 3, intra=False)
-    assert run(cli, inter, "av1-video").returncode == 1
+    # This is a valid hierarchical stream. Keep the original encode
+    # and require all three pictures, then damage the reference chain.
+    compare(cli, inter, "av1-video")
+    before = (folder / "out.raw").read_bytes()
+    assert len(before) == 128 * 96 * 3 // 2 * 3
+    data = inter.read_bytes()
+    assert data.startswith(bytes([18, 0, 10])) and data[3] < 128
+    key = 4 + data[3]
+    assert data[key] == 0x32
+    end = key + 1
+    length = 0
+    for shift in range(0, 56, 7):
+        byte = data[end]
+        end += 1
+        length |= (byte & 127) << shift
+        if byte < 128:
+            break
+    end += length
+    assert data[end:end + 2] == bytes([18, 0])
+    for damaged in (data[:-1], data[:key] + data[end:]):
+        inter.write_bytes(damaged)
+        assert run(cli, inter, "av1-video").returncode == 1
+        assert (folder / "out.raw").read_bytes() == before
 
 
 if __name__ == "__main__":

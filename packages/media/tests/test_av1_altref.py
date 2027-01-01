@@ -8,16 +8,18 @@ import tempfile
 from test_av1_video import compare, run
 
 
-def check(cli, folder, source, count):
+def check(cli, folder, source, count, preset=11):
     path = folder / "clip.ivf"
     sp.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", source, "-frames:v", str(count),
-            "-c:v", "libsvtav1", "-preset", "11", "-g", "64", "-crf", "31",
+            "-c:v", "libsvtav1", "-preset", str(preset), "-g", "64", "-crf", "31",
             "-pix_fmt", "yuv420p", "-y", path], check=True, capture_output=True)
     trace = sp.run(["ffmpeg", "-i", path, "-c:v", "copy", "-bsf:v", "trace_headers", "-f",
                     "null", "-"], text=True, capture_output=True, check=True).stderr
     if count > 1:
         for pattern in (r"show_frame\s+0 = 0", r"show_existing_frame\s+1 = 1", r"skip_mode_present\s+1 = 1"):
             assert re.search(pattern, trace), pattern
+    if preset == 10 and count > 1:
+        assert re.search(r"use_ref_frame_mvs\s+1 = 1", trace)
     raw = path.with_suffix(".obu")
     sp.run(["ffmpeg", "-v", "error", "-i", path, "-c:v", "copy", "-f", "obu", "-y", raw], check=True)
     compare(cli, raw, "av1-video")

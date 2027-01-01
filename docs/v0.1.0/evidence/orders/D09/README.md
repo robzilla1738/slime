@@ -1271,3 +1271,20 @@ time slime test packages/media --offline --no-record --json
 ```
 
 All 78 displayed pictures across six default random-access SVT-AV1 preset 11 encodes matched libdav1d in both raw OBU and IVF. The five multi-frame cases also repeated the last valid display exactly. All six invalid attempts to display a non-showable key frame preserved previous output. Prior AV1 picture, inter, temporal and container controls passed, including malformed input. Locked resolution and 19 VM tests passed. Build 23.12 s, driver 3,645,976 bytes (+85,216), new proof 12.31 s, earlier controls 4.16 s, VM 3.69 s. Future-reference temporal projection, masked and distance-weighted compounds, OBMC, inter-intra blending, global motion and multiple tiles on predicted pictures remain open along with D09 speed and fuzz qualification.
+
+## AV1 bidirectional temporal motion fields
+
+Proof 651c49dc, independent expectation correction d6008cbc, implementation 99e75765. macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1. A single SVT-AV1 preset 10 key frame matched before implementation. A 17-picture sequence stopped at unsupported feature 2025. The decoder now selects the qualifying stored motion list, projects up to two future sources in [AV1 §7.9](https://aomediacodec.github.io/av1-spec/) order and derives both compound vectors at signed frame distances.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_av1_bidirectional.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_temporal.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_video.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+All 69 displayed pictures from five preset 10 clips matched libdav1d through IVF and raw OBU. Four previous low-delay streams matched. The earlier video test expected rejection of a valid three-picture inter sequence. Its original encoding now matches all 55,296 libdav1d bytes, with added truncated and missing-reference negatives preserving the prior file. Prior malformed tile controls remain. The locked check and 20 VM tests passed, including a signed vector calculation independent of libdav1d. Native build 22.50 s, 3,629,464 bytes (16,512 smaller), final test-only rebuild 3.84 s reusing all eight LLVM units. New proof 9.18 s, prior controls 2.44 s, VM 3.44 s. Masked and weighted prediction, advanced motion tools, high bit depth and D09 qualification remain open.

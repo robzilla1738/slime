@@ -31,6 +31,7 @@ fn empty() -> Sample { Sample { dx: 0i16, dy: 0i16, age: 0u8 } }
 
 pub struct Field {
     future: [bool; 8],
+    range: usize,
     temporal: Vec<Sample>,
     ages: [usize; 7],
     high: bool,
@@ -96,7 +97,7 @@ impl Field {
                 cells.push(blank(1usize, 1usize))
             }
         }
-        Field { future: [false; 8], cols: cols, rows: rows, sb: sb, cells: cells, temporal: Vec.new(),
+        Field { range: 256usize, future: [false; 8], cols: cols, rows: rows, sb: sb, cells: cells, temporal: Vec.new(),
                 ages: [0usize; 7], high: false, integer: false }
     }
 
@@ -318,8 +319,7 @@ fn project(value: i16, distance: usize, age: u8) -> i32 {
     if product < 0i32 { -clipped } else { clipped }
 }
 
-// Low-delay streams have only earlier reference pictures. Project their
-// motion backwards. The standard restricts the displaced row to its 64x64
+// The standard restricts the displaced row to its 64x64
 // region and permits an extra 64 samples horizontally on either side.
 fn position(origin: usize, delta: i32, size: usize, margin: i32) -> i32 {
     let dest = origin.to_i32() - delta / 64i32
@@ -337,11 +337,18 @@ impl Field {
             for col in 0usize..(self.cols / 2usize) {
                 let v = self.at(col * 2usize + 1usize, row * 2usize + 1usize)
                 let mut sample = empty()
-                if v.reference > 0u8 && v.dx >= -4095i32 && v.dx <= 4095i32 && v.dy >= -4095i32 && v.dy <= 4095i32 {
-                    let age = ages[v.reference.to_usize() - 1usize]
-                    if age > 0usize && age <= 31usize {
-                        sample = Sample { dx: v.dx.to_i16(), dy: v.dy.to_i16(), age: age.to_u8() }
-                    }
+                // The last qualifying list wins. A vector with an
+                // unusable source distance still replaces the first.
+                for list in 0usize..2usize {
+                    let part = component(v, list == 1usize)
+                    let reference = part.reference.to_usize()
+                    if reference == 0usize || self.future[reference] { continue }
+                    let age = ages[reference - 1usize]
+                    if age == 0usize || part.dx < -4095i32 || part.dx > 4095i32 ||
+                       part.dy < -4095i32 || part.dy > 4095i32 { continue }
+                    sample = if age <= 31usize && age < self.range / 2usize {
+                        Sample { dx: part.dx.to_i16(), dy: part.dy.to_i16(), age: age.to_u8() }
+                    } else { empty() }
                 }
                 out.push(sample)
             }
@@ -361,13 +368,16 @@ impl Field {
     // The position is independent of the destination reference. Store one
     // field, then scale on demand for the selected reference at each block.
     pub fn overlay(mut self, saved: [Sample], distance: usize) {
-        if distance > 31usize || saved.len() != self.temporal.len() { return }
+        let future = distance > self.range / 2usize
+        let magnitude = if future { self.range - distance } else { distance }
+        if magnitude > 31usize || saved.len() != self.temporal.len() { return }
+        let sign = if future { -1i32 } else { 1i32 }
         let width = self.cols / 2usize
         for i in 0usize..saved.len() {
             let v = saved[i]
             if v.age == 0u8 { continue }
-            let x = position(i % width, project(v.dx, distance, v.age), width, 8i32)
-            let y = position(i / width, project(v.dy, distance, v.age), self.rows / 2usize, 0i32)
+            let x = position(i % width, sign * project(v.dx, magnitude, v.age), width, 8i32)
+            let y = position(i / width, sign * project(v.dy, magnitude, v.age), self.rows / 2usize, 0i32)
             if x >= 0i32 && y >= 0i32 { self.temporal[y.to_usize() * width + x.to_usize()] = v }
         }
     }
@@ -383,12 +393,23 @@ impl Field {
         if origin { c.zero_ctx = 1usize }
         let v = self.temporal[(y / 2usize) * (self.cols / 2usize) + x / 2usize]
         if v.age == 0u8 { return }
-        let distance = self.ages[c.reference.to_usize() - 1usize]
         let mut mv = blank(2usize, 2usize)
         mv.reference = c.reference
-        mv.dx = self.lower(project(v.dx, distance, v.age))
-        mv.dy = self.lower(project(v.dy, distance, v.age))
-        if origin && mv.dx > -16i32 && mv.dx < 16i32 && mv.dy > -16i32 && mv.dy < 16i32 {
+        mv.second = c.second
+        for list in 0usize..2usize {
+            let reference = if list == 0usize { c.reference } else { c.second }
+            if reference == 0u8 { continue }
+            let age = self.ages[reference.to_usize() - 1usize]
+            let negative = age >= self.range / 2usize
+            let distance = if negative { self.range - age } else { age }
+            let sign = if negative { -1i32 } else { 1i32 }
+            let dx = self.lower(project(v.dx, distance, v.age) * sign)
+            let dy = self.lower(project(v.dy, distance, v.age) * sign)
+            if list == 0usize { mv.dx = dx; mv.dy = dy }
+            else { mv.sx = dx; mv.sy = dy }
+        }
+        if origin && mv.dx > -16i32 && mv.dx < 16i32 && mv.dy > -16i32 && mv.dy < 16i32 &&
+           mv.sx > -16i32 && mv.sx < 16i32 && mv.sy > -16i32 && mv.sy < 16i32 {
             c.zero_ctx = 0usize
         }
         c.add(mv, 2usize)
@@ -469,7 +490,10 @@ fn same_motion(a: Motion, b: Motion) -> bool {
 }
 
 impl Field {
-    pub fn set_bias(mut self, future: [bool; 8]) { self.future = future }
+    pub fn set_bias(mut self, future: [bool; 8], range: usize) {
+        self.future = future
+        self.range = range
+    }
 
     fn fill(mut c: Candidates, first: Extra, second: Extra) {
         for i in 0usize..2usize {
