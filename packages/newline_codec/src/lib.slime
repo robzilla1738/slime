@@ -1,0 +1,43 @@
+//! Convert mixed CR, LF and CRLF line endings to LF or, when crlf is true, CRLF. Preserve all other bytes and whether the last line was terminated. Return output byte count. The destination stays unchanged if too short.
+
+@copy
+pub enum NewlineCodecError {
+    Capacity,
+}
+
+@no_alloc
+pub fn normalize(src: [u8], crlf: bool, mut dst: [u8]) -> Result<usize, NewlineCodecError> {
+    let mut pos = 0usize
+    for pass in 0usize..2usize {
+        pos = 0usize
+        let mut i = 0usize
+        while i < src.len() {
+            let b = src[i]
+            i += 1usize
+            if b == 13u8 && i < src.len() && src[i] == 10u8 { i += 1usize }
+            let newline = b == 10u8 || b == 13u8
+            let width = if newline && crlf { 2usize } else { 1usize }
+            if width > dst.len() - pos { return Err(.Capacity) }
+            if pass == 1usize {
+                if width == 2usize { dst[pos] = 13u8 }
+                dst[pos + width - 1usize] = if newline { 10u8 } else { b }
+            }
+            pos += width
+        }
+    }
+    Ok(pos)
+}
+
+test "example" {
+    let mut dst = [0u8; 6]
+    assert normalize([97u8, 13u8, 10u8, 98u8, 13u8], false, mut dst)? == 4usize
+    assert dst[1usize] == 10u8 && dst[2usize] == 98u8
+}
+
+test "consecutive breaks and binary tail" {
+    let mut out = [99u8; 5]
+    assert normalize([10u8, 10u8, 10u8], true, mut out).is_err()
+    assert out[0usize] == 99u8
+    assert normalize([10u8, 13u8, 0u8], true, mut out)? == 5usize
+    assert out[0usize] == 13u8 && out[2usize] == 13u8 && out[4usize] == 0u8
+}

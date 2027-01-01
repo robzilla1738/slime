@@ -1,0 +1,56 @@
+//! Find the leftmost longest palindromic byte substring in linear time. The result is (start, length), or (0, 0) on empty input. Supply one usize of scratch per byte. Odd and even centers share the same scratch space.
+
+@copy
+pub enum PalindromeError {
+    Capacity,
+}
+
+@no_alloc
+pub fn longest(src: [u8], mut radii: [usize]) -> Result<(usize, usize), PalindromeError> {
+    if radii.len() < src.len() { return Err(.Capacity) }
+    let mut begin = 0usize
+    let mut best = 0usize
+    // [left, right) is the known palindrome extending furthest right.
+    // A center at i spans one byte on the odd pass and a gap on the even pass.
+    for width in 0usize..2usize {
+        let mut left = 0usize
+        let mut right = 0usize
+        for i in 0usize..src.len() {
+            let mut k = 0usize
+            if i + width < right {
+                let mirror = left + (right - i - width)
+                k = radii[mirror]
+                if k > right - i - width { k = right - i - width }
+            }
+            while k < i && k < src.len() - i - width {
+                if src[i - k - 1usize] != src[i + k + width] { break }
+                k += 1usize
+            }
+            radii[i] = k
+            let end = i + width + k
+            if end > right {
+                left = i - k
+                right = end
+            }
+            let size = width + k + k
+            if size > best || (size == best && i - k < begin) {
+                begin = i - k
+                best = size
+            }
+        }
+    }
+    Ok((begin, best))
+}
+
+test "example" {
+    let mut scratch = [0usize; 7]
+    let (start, size) = longest("zabbaaa".as_bytes(), mut scratch)?
+    assert start == 1usize && size == 4usize
+}
+
+test "odd tie and scratch bound" {
+    let mut r = [0usize; 6]
+    let (pos, n) = longest("abaCDC".as_bytes(), mut r)?
+    assert pos == 0usize && n == 3usize
+    assert longest("1234321".as_bytes(), mut r).is_err()
+}

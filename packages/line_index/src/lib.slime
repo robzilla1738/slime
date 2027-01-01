@@ -1,0 +1,62 @@
+//! Build zero-based line starts in a byte buffer, treating LF, CR and CRLF as one break each. Always include offset zero and keep an empty final line after a trailing break. Pass only the filled prefix to line_at, which uses binary search to find the line containing a byte or EOF. Positions beyond EOF map to the final line. Offsets must have been produced by starts.
+
+@copy
+pub enum LineIndexError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn break_ends_here(src: [u8], i: usize) -> bool {
+    src[i] == 10u8 || (src[i] == 13u8 && (i + 1usize == src.len() || src[i + 1usize] != 10u8))
+}
+
+@no_alloc
+pub fn starts(src: [u8], mut out: [usize]) -> Result<usize, LineIndexError> {
+    if out.len() == 0usize { return Err(.Capacity) }
+    let mut count = 1usize
+    for i in 0usize..src.len() {
+        if break_ends_here(src, i) {
+            if count == out.len() { return Err(.Capacity) }
+            count += 1usize
+        }
+    }
+    out[0usize] = 0usize
+    let mut next = 1usize
+    for i in 0usize..src.len() {
+        if break_ends_here(src, i) {
+            out[next] = i + 1usize
+            next += 1usize
+        }
+    }
+    Ok(count)
+}
+
+@no_alloc
+pub fn line_at(lines: [usize], pos: usize) -> Result<usize, LineIndexError> {
+    if lines.len() == 0usize || lines[0usize] != 0usize { return Err(.InvalidInput) }
+    let mut lo = 0usize
+    let mut hi = lines.len()
+    while hi - lo > 1usize {
+        let mid = lo + (hi - lo) / 2usize
+        if lines[mid] <= pos { lo = mid } else { hi = mid }
+    }
+    Ok(lo)
+}
+
+test "example" {
+    let mut lines = [0usize; 3]
+    assert starts([97u8, 13u8, 10u8, 98u8, 10u8], mut lines)? == 3usize
+    assert line_at(lines, 2usize)? == 0usize
+    assert line_at(lines, 3usize)? == 1usize
+    assert line_at(lines, 5usize)? == 2usize
+}
+
+test "empty input and bare carriage return" {
+    let mut lines = [99usize; 2]
+    assert starts([13u8, 13u8], mut lines).is_err()
+    assert lines[0usize] == 99usize
+    assert starts("".as_bytes(), mut lines)? == 1usize
+    assert starts([13u8], mut lines)? == 2usize
+    assert line_at(lines, 1usize)? == 1usize
+}

@@ -1,0 +1,58 @@
+//! Reflow a paragraph at a positive width in bytes. Collapse runs of ASCII spaces, tabs, CR and LF to one separator, discard leading and trailing whitespace and place LF between lines. Keep overlong words intact on a line of their own. Returns the written byte count. An output buffer as long as the input always suffices.
+
+@copy
+pub enum WordWrapError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+@no_alloc
+pub fn wrap(src: [u8], width: usize, mut out: [u8]) -> Result<usize, WordWrapError> {
+    if width == 0usize { return Err(.InvalidInput) }
+    let mut pos = 0usize
+    for pass in 0usize..2usize {
+        let mut column = 0usize
+        let mut i = 0usize
+        pos = 0usize
+        while i < src.len() {
+            if space(src[i]) { i += 1usize; continue }
+            let start = i
+            while i < src.len() && !space(src[i]) { i += 1usize }
+            let size = i - start
+            if pos > 0usize {
+                if pos == out.len() { return Err(.Capacity) }
+                let fits = column < width && size < width - column
+                if pass == 1usize { out[pos] = if fits { 32u8 } else { 10u8 } }
+                pos += 1usize
+                if fits { column += 1usize } else { column = 0usize }
+            }
+            if size > out.len() - pos { return Err(.Capacity) }
+            if pass == 1usize {
+                for j in 0usize..size { out[pos + j] = src[start + j] }
+            }
+            column += size
+            pos += size
+        }
+    }
+    Ok(pos)
+}
+
+test "example" {
+    let mut out = [0u8; 10]
+    assert wrap(" foo  bar  hi ".as_bytes(), 7usize, mut out)? == 10usize
+    assert out[3usize] == 32u8 && out[7usize] == 10u8
+}
+
+test "overlong word remains intact" {
+    let mut out = [77u8; 6]
+    assert wrap("long abc".as_bytes(), 1usize, mut out).is_err()
+    assert out[0usize] == 77u8
+    assert wrap("long a".as_bytes(), 1usize, mut out)? == 6usize
+    assert out[4usize] == 10u8
+    assert wrap(" ".as_bytes(), 1usize, mut out)? == 0usize
+}

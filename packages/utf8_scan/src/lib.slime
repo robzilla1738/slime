@@ -1,0 +1,65 @@
+//! Index UTF-8 scalar start offsets in bytes. Returns the number of Unicode scalar values and omits the end sentinel. Accepts NUL and noncharacters. Rejects overlong encodings, stray continuation bytes, surrogates and code points above U+10FFFF. Invalid input and short buffers leave the output untouched.
+
+@copy
+pub enum Utf8ScanError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn width(b: u8) -> usize {
+    if b < 128u8 { return 1usize }
+    if b < 194u8 { return 0usize }
+    if b < 224u8 { return 2usize }
+    if b < 240u8 { return 3usize }
+    if b < 245u8 { return 4usize }
+    0usize
+}
+
+@no_alloc
+pub fn offsets(src: [u8], mut out: [usize]) -> Result<usize, Utf8ScanError> {
+    let mut i = 0usize
+    let mut count = 0usize
+    while i < src.len() {
+        let lead = src[i]
+        let n = width(lead)
+        if n == 0usize || n > src.len() - i { return Err(.InvalidInput) }
+        for j in 1usize..n {
+            let b = src[i + j]
+            if b < 128u8 || b > 191u8 { return Err(.InvalidInput) }
+            if j == 1usize {
+                if (lead == 224u8 && b < 160u8) || (lead == 237u8 && b >= 160u8) ||
+                   (lead == 240u8 && b < 144u8) || (lead == 244u8 && b > 143u8) {
+                    return Err(.InvalidInput)
+                }
+            }
+        }
+        i += n
+        count += 1usize
+    }
+    if out.len() < count { return Err(.Capacity) }
+    i = 0usize
+    for j in 0usize..count {
+        out[j] = i
+        i += width(src[i])
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut at = [0usize; 3]
+    assert offsets("a🎯é".as_bytes(), mut at)? == 3usize
+    assert at[2usize] == 5usize
+}
+
+test "strict scalar boundaries and no partial write" {
+    let mut at = [123usize; 1]
+    assert offsets([0u8, 237u8, 160u8, 128u8], mut at).is_err()
+    assert offsets([240u8, 143u8, 191u8, 191u8], mut at).is_err()
+    assert offsets([244u8, 144u8, 128u8, 128u8], mut at).is_err()
+    assert offsets([194u8], mut at).is_err()
+    assert offsets([193u8, 128u8], mut at).is_err()
+    assert offsets([0u8, 1u8], mut at).is_err()
+    assert at[0usize] == 123usize
+    assert offsets([244u8, 143u8, 191u8, 191u8], mut at)? == 1usize
+}
