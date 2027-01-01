@@ -1731,3 +1731,35 @@ failed without reporting success. Build 47.84 s, native test driver
 4,368,728 bytes (+17,024 over 1275af5e). The first proof took 3.70 s,
 the counted rerun 1.07 s. This covers 12 mutations per selector and
 does not establish the billion-case target or physical GPU execution.
+
+## HEVC transform scaling
+
+Proof 40cc4651, implementation 7b01a1e2. macOS 27.3.1 arm64,
+Slime 0.0.10 with the packed-byte swap repair, Python 3.15.3,
+libx265 and FFmpeg 9.1. On 34d7056c all nine flat control pictures
+matched, then the sequence with default scaling failed with code 1946.
+The decoder now retains up to 20 compact grids of 65 bytes each per
+parameter set. It validates prediction distances, DC and delta ranges,
+uses separate luma and chroma entries, and widens weighted products to
+64 bits before rounding and clipping.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_hevc_matrices.py "$MCLI"
+time python3 -B packages/media/tests/test_hevc.py "$MCLI"
+time python3 -B packages/media/tests/test_hevc_lists.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+67 Annex B pictures and a 9-picture MP4 matched FFmpeg byte for byte.
+Custom sequence and picture grids produced distinct images. The combined
+file matched the picture override. Explicit defaults reproduced the
+implicit defaults. Four malformed matrices failed without replacing the
+output (1.08 s total). Intra and reference-list controls passed in 0.99 s
+and 1.94 s, 26 VM tests in 3.65 s. Native build 50.56 s. Test driver
+4,435,432 bytes (+66,704 or 1.53% over 34d7056c). This exceeds 1% in
+the test executable. Guarded program size and speed qualification remain
+open. HEVC still requires one independent slice and 8-bit 4:2:0.
