@@ -68,3 +68,16 @@ test "every prefix matches accumulated inserts" {
         assert prefix_sum(tree, i + 1usize)? == expected
     }
 }
+
+test "a representable interval can follow an overflowing prefix" {
+    let mut tree = [0u64; 13]
+    increment(mut tree, 7usize, 18446744073709551615u64)?
+    increment(mut tree, 8usize, 13u64)?
+    increment(mut tree, 11usize, 21u64)?
+    increment(mut tree, 12usize, 4u64)?
+    assert prefix_sum(tree, 13usize).is_err()
+    assert range_sum(tree, 8usize, 9usize)? == 13u64
+    assert range_sum(tree, 9usize, 9usize)? == 0u64
+    assert range_sum(tree, 9usize, 13usize)? == 25u64
+    assert range_sum(tree, 7usize, 13usize).is_err()
+}
