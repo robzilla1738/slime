@@ -156,33 +156,104 @@ fn array_elem_ty(t: str) -> String {
     String.from(inner)
 }
 
-fn tys_compatible(expected: str, got: str) -> bool {
+fn base_type_head(t: str) -> str {
+    let b = t.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] == 60u8 { return t[0usize..i] }
+        i += 1usize
+    }
+    t
+}
+
+fn generic_inner(t: str) -> str {
+    let b = t.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] == 60u8 && b[b.len() - 1usize] == 62u8 {
+            return t[i + 1usize..b.len() - 1usize]
+        }
+        i += 1usize
+    }
+    ""
+}
+
+fn strip_enum_variant_prefix(prog: ResolvedProgram, path: str) -> Option<String> {
+    let b = path.as_bytes()
+    let mut dot = 0usize
+    let mut found = false
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] == 46u8 { dot = i; found = true }
+        i += 1usize
+    }
+    if found {
+        let head = path[0usize..dot]
+        if is_enum_name(prog, head) { return Some(String.from(head)) }
+    }
+    None
+}
+
+fn is_generic_type_param(t: str) -> bool {
+    let b = t.as_bytes()
+    b.len() == 1usize && b[0] >= 65u8 && b[0] <= 90u8
+}
+
+fn tys_compatible_inner(expected: str, got: str, in_generic: bool) -> bool {
     if expected == got { return true }
     if expected == "unknown" || got == "unknown" || got == "never" || expected == "never" { return true }
+    if in_generic && (is_generic_type_param(expected) || is_generic_type_param(got)) { return true }
     if expected == "str" && got == "String" { return true }
     if expected.starts_with("[") && got.starts_with("[") {
         let e_fixed = expected.contains(";")
         let g_fixed = got.contains(";")
         if !e_fixed || !g_fixed {
-            return tys_compatible(array_elem_ty(expected).as_str(), array_elem_ty(got).as_str())
+            return tys_compatible_inner(array_elem_ty(expected).as_str(), array_elem_ty(got).as_str(), in_generic)
         }
     }
     if expected.starts_with("[") && !expected.contains(";") && got.starts_with("Vec<") {
         let elem_e = expected[1usize..expected.len() - 1usize]
         let elem_g = unwrap_generic_arg(got, "Vec<")
-        return tys_compatible(elem_e, elem_g.as_str())
+        return tys_compatible_inner(elem_e, elem_g.as_str(), true)
     }
-    if expected.starts_with("Option<") && got.starts_with("Option<") {
-        return tys_compatible(unwrap_generic_arg(expected, "Option<").as_str(), unwrap_generic_arg(got, "Option<").as_str())
+    if expected.starts_with("(") && expected.ends_with(")") && got.starts_with("(") && got.ends_with(")") {
+        let ep = split_top_comma(expected[1usize..expected.len() - 1usize])
+        let gp = split_top_comma(got[1usize..got.len() - 1usize])
+        if ep.len() == gp.len() {
+            let mut ti = 0usize
+            while ti < ep.len() {
+                if !tys_compatible_inner(ep[ti].as_str(), gp[ti].as_str(), in_generic) { return false }
+                ti += 1usize
+            }
+            return true
+        }
     }
-    if expected.starts_with("Vec<") && got.starts_with("Vec<") {
-        return tys_compatible(unwrap_generic_arg(expected, "Vec<").as_str(), unwrap_generic_arg(got, "Vec<").as_str())
+    let eh = base_type_head(expected)
+    let gh = base_type_head(got)
+    if eh == gh && eh.len() > 0usize {
+        let ei = generic_inner(expected)
+        let gi = generic_inner(got)
+        if ei.len() == 0usize || gi.len() == 0usize { return true }
+        let ep = split_top_comma(ei)
+        let gp = split_top_comma(gi)
+        if ep.len() == gp.len() {
+            let mut gi_idx = 0usize
+            while gi_idx < ep.len() {
+                if !tys_compatible_inner(ep[gi_idx].as_str(), gp[gi_idx].as_str(), true) { return false }
+                gi_idx += 1usize
+            }
+            return true
+        }
     }
     if is_int_ty(expected) && got == "int" { return true }
     if is_float_ty(expected) && got == "float" { return true }
     if is_int_ty(got) && expected == "int" { return true }
     if is_float_ty(got) && expected == "float" { return true }
     false
+}
+
+fn tys_compatible(expected: str, got: str) -> bool {
+    tys_compatible_inner(expected, got, false)
 }
 
 fn push_scope(mut ctx: CheckCtx) { ctx.scope_depth += 1u32 }
@@ -633,7 +704,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     None => match is_const_name(prog, ns) {
                         Some(ct) => { ty = ct }
                         None => {
-                            if is_enum_name(prog, ns) || is_struct_name(prog, ns) || ns == "Fs" || ns == "Process" || ns == "Console" || ns == "Stdio" || ns == "Clock" || ns == "Net" || ns == "SockAddr" || ns == "TcpListener" || ns == "TcpStream" || ns == "Tape" || ns == "Gpu" || ns == "Audio" || ns == "Http" || ns == "Db" || ns == "Vec" || ns == "Map" || ns == "Set" || ns == "String" || ns == "Some" || ns == "Ok" || ns == "Err" || ns == "IoError" || ns == "table" || ns == "columns" || ns == "mat4" || ns == "vec2" || ns == "vec3" || ns == "vec4" || ns == "vec2u" || ns == "vec3u" || ns == "vec4u" {
+                            if is_enum_name(prog, ns) || is_struct_name(prog, ns) || ns == "Fs" || ns == "Process" || ns == "Console" || ns == "Stdio" || ns == "Clock" || ns == "Net" || ns == "Tls" || ns == "SockAddr" || ns == "TcpListener" || ns == "TcpStream" || ns == "Tape" || ns == "Gpu" || ns == "Audio" || ns == "Http" || ns == "Db" || ns == "Vec" || ns == "Map" || ns == "Set" || ns == "String" || ns == "Some" || ns == "Ok" || ns == "Err" || ns == "IoError" || ns == "table" || ns == "columns" || ns == "mat4" || ns == "vec2" || ns == "vec3" || ns == "vec4" || ns == "vec2u" || ns == "vec3u" || ns == "vec4u" {
                                 ty = etext.clone()
                             } else {
                                 match lookup_fn_sig(prog, ns, ctx.cur_mod.as_str()) {
@@ -949,7 +1020,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 let _ = check_expr(prog, ast, mut ctx, fval, want.as_str())
                 fi += 1usize
             }
-            ty = etext
+            ty = match strip_enum_variant_prefix(prog, etext.as_str()) {
+                Some(enm) => enm,
+                None => etext,
+            }
         }
         .Closure => {
             push_scope(mut ctx)
@@ -977,6 +1051,13 @@ fn check_fn(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, iu: usize, self_
     ctx.cur_self_ty = String.from(self_ty)
     let ret = ty_to_str(ast, ast.items[iu].ret_ty)
     ctx.cur_ret_ty = ret.clone()
+    let mut tpi = ast.items[iu].ty_params_start.to_usize()
+    let tpe = tpi + ast.items[iu].ty_params_len.to_usize()
+    while tpi < tpe {
+        let tpnm = ast.strs[tpi].clone()
+        bind_var(mut ctx, tpnm.as_str(), "usize", false)
+        tpi += 1usize
+    }
     let mut pi = ast.items[iu].params_start.to_usize()
     let pe = pi + ast.items[iu].params_len.to_usize()
     while pi < pe {
@@ -1022,6 +1103,14 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
                 .Fn => { check_fn(prog, prog.mods[mi].ast, mut ctx, iu, "") }
                 .Test => {
                     push_scope(mut ctx)
+                    let mut pi = prog.mods[mi].ast.items[iu].params_start.to_usize()
+                    let pe = pi + prog.mods[mi].ast.items[iu].params_len.to_usize()
+                    while pi < pe {
+                        let pty = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.params[pi].ty)
+                        let pnm = prog.mods[mi].ast.params[pi].name.clone()
+                        bind_var(mut ctx, pnm.as_str(), pty.as_str(), false)
+                        pi += 1usize
+                    }
                     ctx.cur_ret_ty = String.from("()")
                     let _ = check_block(prog, prog.mods[mi].ast, mut ctx, prog.mods[mi].ast.items[iu].body, "()")
                     pop_scope(mut ctx)
