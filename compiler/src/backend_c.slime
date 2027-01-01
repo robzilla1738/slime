@@ -1415,6 +1415,16 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
         .Block => {
             let bid = ast.exprs[eu].a.to_usize()
             if bid < ast.blocks.len() && ast.blocks[bid].tail != NO_NODE {
+                // This pass runs before entering the block. A name in its
+                // tail may refer to a local that has no C variable yet, or
+                // shadows a same-named outer variable of another type.
+                let tail = ast.blocks[bid].tail.to_usize()
+                if match ast.exprs[tail].kind { .Path => true, _ => false } {
+                    let raw = cg.checked.expr_types[cg.mod_off + tail].clone()
+                    if raw.len() > 0usize && !raw.contains("unknown") && raw != "float" {
+                        return concrete_type(ast, cg.checked.instances, cg.active, raw.as_str())
+                    }
+                }
                 return infer_ty(prog, ast, cg, ast.blocks[bid].tail, expected)
             }
             String.from("()")
