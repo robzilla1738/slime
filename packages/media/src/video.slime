@@ -5,6 +5,7 @@
 //! - AVI / RIFF (`avih`, `strl`/`strh`, `movi`, `idx1`)
 //! VP8, VP9 and AV1 video decoding for WebM. AVC, HEVC and AV1 decoding for MP4.
 
+pub use super.avi.{decode_avi_video}
 pub use super.hevc.{decode_mp4_hevc}
 pub use super.h264.{decode_mp4_h264}
 pub use super.av1.{decode_mp4_av1}

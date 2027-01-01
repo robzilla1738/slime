@@ -1319,15 +1319,56 @@ fn convert_planes_to_rgba(
 
 /// Decodes a baseline (`SOF0`), extended sequential (`SOF1`), or progressive (`SOF2`) JPEG image to RGBA8.
 pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
-    decode_jpeg_inner(data, limits, false)
+    decode_jpeg_inner(data, limits, false, false)
 }
 
 /// Decodes a JPEG image to RGBA8 routing YCbCr-to-RGBA conversion through `media.gpu`'s `@cpu_gpu` kernel.
 pub fn decode_jpeg_with_gpu(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
-    decode_jpeg_inner(data, limits, true)
+    decode_jpeg_inner(data, limits, true, false)
 }
 
-fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool) -> Result<ImageRgba, MediaError> {
+// ISO/IEC 10918-1, Annex K. AVI Motion JPEG streams may omit the
+// four standard Huffman tables. Keep their codes in DHT wire order so
+// abbreviated and explicit frames use exactly the same table validator.
+fn mjpeg_tables(mut dc: [HuffTable; 4], mut ac: [HuffTable; 4]) -> Result<(), MediaError> {
+    let tables = [
+        0u8, 0u8, 1u8, 5u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 16u8, 0u8, 2u8,
+        1u8, 3u8, 3u8, 2u8, 4u8, 3u8, 5u8, 5u8, 4u8, 4u8, 0u8, 0u8, 1u8, 125u8, 1u8, 2u8,
+        3u8, 0u8, 4u8, 17u8, 5u8, 18u8, 33u8, 49u8, 65u8, 6u8, 19u8, 81u8, 97u8, 7u8, 34u8, 113u8,
+        20u8, 50u8, 129u8, 145u8, 161u8, 8u8, 35u8, 66u8, 177u8, 193u8, 21u8, 82u8, 209u8, 240u8, 36u8, 51u8,
+        98u8, 114u8, 130u8, 9u8, 10u8, 22u8, 23u8, 24u8, 25u8, 26u8, 37u8, 38u8, 39u8, 40u8, 41u8, 42u8,
+        52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 83u8,
+        84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 105u8, 106u8, 115u8,
+        116u8, 117u8, 118u8, 119u8, 120u8, 121u8, 122u8, 131u8, 132u8, 133u8, 134u8, 135u8, 136u8, 137u8, 138u8, 146u8,
+        147u8, 148u8, 149u8, 150u8, 151u8, 152u8, 153u8, 154u8, 162u8, 163u8, 164u8, 165u8, 166u8, 167u8, 168u8, 169u8,
+        170u8, 178u8, 179u8, 180u8, 181u8, 182u8, 183u8, 184u8, 185u8, 186u8, 194u8, 195u8, 196u8, 197u8, 198u8, 199u8,
+        200u8, 201u8, 202u8, 210u8, 211u8, 212u8, 213u8, 214u8, 215u8, 216u8, 217u8, 218u8, 225u8, 226u8, 227u8, 228u8,
+        229u8, 230u8, 231u8, 232u8, 233u8, 234u8, 241u8, 242u8, 243u8, 244u8, 245u8, 246u8, 247u8, 248u8, 249u8, 250u8,
+        1u8, 0u8, 3u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 17u8, 0u8, 2u8,
+        1u8, 2u8, 4u8, 4u8, 3u8, 4u8, 7u8, 5u8, 4u8, 4u8, 0u8, 1u8, 2u8, 119u8, 0u8, 1u8,
+        2u8, 3u8, 17u8, 4u8, 5u8, 33u8, 49u8, 6u8, 18u8, 65u8, 81u8, 7u8, 97u8, 113u8, 19u8, 34u8,
+        50u8, 129u8, 8u8, 20u8, 66u8, 145u8, 161u8, 177u8, 193u8, 9u8, 35u8, 51u8, 82u8, 240u8, 21u8, 98u8,
+        114u8, 209u8, 10u8, 22u8, 36u8, 52u8, 225u8, 37u8, 241u8, 23u8, 24u8, 25u8, 26u8, 38u8, 39u8, 40u8,
+        41u8, 42u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8,
+        83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 105u8, 106u8,
+        115u8, 116u8, 117u8, 118u8, 119u8, 120u8, 121u8, 122u8, 130u8, 131u8, 132u8, 133u8, 134u8, 135u8, 136u8, 137u8,
+        138u8, 146u8, 147u8, 148u8, 149u8, 150u8, 151u8, 152u8, 153u8, 154u8, 162u8, 163u8, 164u8, 165u8, 166u8, 167u8,
+        168u8, 169u8, 170u8, 178u8, 179u8, 180u8, 181u8, 182u8, 183u8, 184u8, 185u8, 186u8, 194u8, 195u8, 196u8, 197u8,
+        198u8, 199u8, 200u8, 201u8, 202u8, 210u8, 211u8, 212u8, 213u8, 214u8, 215u8, 216u8, 217u8, 218u8, 226u8, 227u8,
+        228u8, 229u8, 230u8, 231u8, 232u8, 233u8, 234u8, 242u8, 243u8, 244u8, 245u8, 246u8, 247u8, 248u8, 249u8, 250u8,
+    ]
+    parse_dht(tables, 0usize, 416usize, mut dc, mut ac)
+}
+
+/// Decode an AVI Motion JPEG frame. Abbreviated baseline streams use
+/// the standard DHT when no explicit tables precede the first scan.
+pub fn decode_mjpeg_frame(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
+    decode_jpeg_inner(data, limits, false, true)
+}
+
+fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool, mjpeg: bool) -> Result<ImageRgba, MediaError> {
     if data.len() == 0usize {
         return Err(media_err(.Empty, 0usize, 550u32))
     }
@@ -1363,6 +1404,7 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool) -> Result<I
     let mut pending_marker = 0u8
     let mut baseline_scan_pos = 0usize
     let mut baseline_ready = false
+    let mut saw_dht = false
     while pos < data.len() || pending_marker != 0u8 {
         chunks += 1usize
         if chunks > limits.max_chunks {
@@ -1403,6 +1445,7 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool) -> Result<I
             parse_dqt(data, body, end, mut dqts)?
         } else if marker == 0xc4u8 {
             parse_dht(data, body, end, mut dc_huff, mut ac_huff)?
+            saw_dht = true
         } else if marker == 0xddu8 {
             if seg_len != 4usize {
                 return Err(media_err(.InvalidHeader, body, 558u32))
@@ -1506,6 +1549,9 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool) -> Result<I
             }
             saw_sof = true
         } else if marker == 0xdau8 {
+            if mjpeg && !saw_dht && !is_progressive {
+                mjpeg_tables(mut dc_huff, mut ac_huff)?
+            }
             if !saw_sof {
                 return Err(media_err(.InvalidHeader, body, 565u32))
             }

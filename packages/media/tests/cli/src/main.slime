@@ -18,7 +18,7 @@ use media.hevc.{decode_hevc_video}
 use media.h264.{decode_h264_idr, decode_h264_video}
 use media.vp8.{decode_vp8_ivf}
 use media.vp9.{decode_vp9_keyframe, decode_vp9_ivf}
-use media.video.{decode_webm_opus, decode_mp4_hevc, decode_mp4_av1, decode_mp4_h264, probe_mp4, probe_webm, probe_avi, decode_webm_vp8, decode_webm_vp9, decode_webm_av1}
+use media.video.{decode_avi_video, decode_webm_opus, decode_mp4_hevc, decode_mp4_av1, decode_mp4_h264, probe_mp4, probe_webm, probe_avi, decode_webm_vp8, decode_webm_vp9, decode_webm_av1}
 use media.deflate.{inflate_zlib_limited}
 
 fn err_name(k: MediaErrorKind) -> str {
@@ -561,6 +561,22 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
         match result {
             Ok(clip) => {
                 if !write_all_bytes(Process.arg(3u32), clip.pixels.as_slice()) { return 2i32 }
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if cmd == "avi-video" && Process.arg_count() >= 4u32 {
+        let mut caps = lim
+        if Process.arg_count() >= 5u32 { caps.max_frames = parse_u64(Process.arg(4u32)).to_usize() }
+        if Process.arg_count() >= 6u32 { caps.max_output_bytes = parse_u64(Process.arg(5u32)).to_usize() }
+        match decode_avi_video(sl, caps) {
+            Ok(frames) => {
+                let mut raw: Vec<u8> = Vec.new()
+                for i in 0usize..frames.len() {
+                    for j in 0usize..frames[i].pixels.len() { raw.push(frames[i].pixels[j]) }
+                }
+                if !write_all_bytes(Process.arg(3u32), raw.as_slice()) { return 2i32 }
                 return 0i32
             }
             Err(e) => { print_err(e); return 1i32 }
