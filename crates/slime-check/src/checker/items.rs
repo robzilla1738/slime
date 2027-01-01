@@ -866,7 +866,7 @@ impl Checker<'_> {
                     if is_through_view || !self.is_shared_binding(root) {
                         self.invalidate_place_views(root, target, None, target.span);
                     } else {
-                        self.check_task_write(&PlacePath::local(root), target.span);
+                        self.check_captured_write(&PlacePath::local(root), target.span);
                     }
                 }
                 self.borrowed_place_exprs.insert(target.id);

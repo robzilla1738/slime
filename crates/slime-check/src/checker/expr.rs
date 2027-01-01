@@ -9,6 +9,17 @@ impl Checker<'_> {
     // Keep large match arms out of this recursive frame. In debug builds their
     // temporaries otherwise consume stack even on a plain chain of operators.
     pub(crate) fn check_expr_inner(&mut self, expr: &HirExpr, expected: Option<&Ty>) -> Ty {
+        // A step is lowered inline. An early exit must never return from the
+        // parent or propagate an error past the other copies.
+        if self.fork_scope.is_some_and(|(_, depth)| depth == self.closure_depth)
+            && matches!(expr.kind, HirExprKind::Return(_) | HirExprKind::Try(_) | HirExprKind::Yield(_))
+        {
+            self.diagnostics.push(
+                Diagnostic::error("control flow cannot escape a `forks` step")
+                    .with_code("E0314")
+                    .with_primary(expr.span, "use a final expression for this copy's result"),
+            );
+        }
         match &expr.kind {
             HirExprKind::Literal(lit) => match lit {
                 Literal::Int { suffix, .. } => match suffix.as_deref() {
@@ -297,12 +308,12 @@ impl Checker<'_> {
                         Ty::AtomicU64 | Ty::AtomicBool | Ty::Chan(_) | Ty::Lock(_) | Ty::Shared(_)
                     )
                 });
-                if !self.task_captures.is_empty()
+                if (self.fork_scope.is_some() || !self.task_captures.is_empty())
                     && !shared_handle
                     && (self.mut_access_exprs.contains(&base.id) || is_builtin_mutating_method(method))
                 {
                     if let Some(place) = self.extract_place_path(base) {
-                        self.check_task_write(&place, expr.span);
+                        self.check_captured_write(&place, expr.span);
                     }
                 }
                 if self.non_copy_index_ids.contains(&base.id)
