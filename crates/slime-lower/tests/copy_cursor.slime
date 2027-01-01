@@ -1,0 +1,36 @@
+@copy
+view struct Cursor { data: [u8], pos: usize }
+
+@copy
+enum Chunk { Empty, Byte([u8]) }
+
+impl Cursor {
+    fn read(mut self) -> Chunk from self {
+        let old = self.pos
+        if old >= self.data.len() { return .Empty }
+        self.pos += 1usize
+        .Byte(self.data[old..self.pos])
+    }
+}
+
+fn start(bytes: [u8]) -> Cursor from bytes {
+    Cursor { data: bytes, pos: 0usize }
+}
+
+pub fn main() -> i32 {
+    let bytes = [0u8, 128u8, 255u8]
+    let mut first = start(bytes)
+    let mut second = first
+    let before = heap_allocs()
+    let x = first.read()
+    let y = x
+    let .Byte(one) = x else { return 1i32 }
+    let .Byte(again) = y else { return 2i32 }
+    if one[0usize] != 0u8 || again[0usize] != 0u8 { return 3i32 }
+    let .Byte(next) = first.read() else { return 4i32 }
+    if next[0usize] != 128u8 { return 5i32 }
+    let .Byte(other) = second.read() else { return 6i32 }
+    if other[0usize] != 0u8 { return 7i32 }
+    if before != heap_allocs() { return 8i32 }
+    0i32
+}

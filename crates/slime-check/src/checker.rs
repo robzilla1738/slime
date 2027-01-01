@@ -355,6 +355,7 @@ type SharedSignature = std::sync::Arc<FnSigInfo>;
 
 #[derive(Clone)]
 struct FnSigInfo {
+    has_receiver: bool,
     params: Vec<(String, ParamMode, Ty, bool /* has_default */, Option<HirExpr>)>,
     ret: Ty,
     return_loans: views::ReturnLoanInfo,

@@ -1,0 +1,29 @@
+enum Blob { Binary(Vec<u8>), Data(String), Empty }
+impl Blob {
+    fn as_bin_view(self) -> Option<[u8]> from self {
+        match self {
+            .Binary(b) => .Some(b.as_slice()),
+            _ => .None,
+        }
+    }
+    fn as_text(self) -> Option<str> from self {
+        match self {
+            .Data(s) => .Some(s.as_str()),
+            _ => .None,
+        }
+    }
+}
+
+pub fn main() -> i32 {
+    let mut bytes: Vec<u8> = Vec.new()
+    bytes.push(242u8)
+    let b = Blob.Binary(bytes)
+    let s = Blob.Data(String.from("slime"))
+    let n = heap_allocs()
+    if b.as_bin_view().unwrap()[0usize] != 242u8 { return 1i32 }
+    if s.as_text().unwrap() != "slime" { return 2i32 }
+    if b.as_bin_view().unwrap().len() != 1usize { return 3i32 }
+    if s.as_text().unwrap().len() != 5usize { return 4i32 }
+    if heap_allocs() != n { return 5i32 }
+    0i32
+}

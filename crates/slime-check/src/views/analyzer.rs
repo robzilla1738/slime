@@ -328,7 +328,11 @@ impl<'a> LoanAnalyzer<'a> {
         if !force_stores && !type_stores_view_loans(self.hir, &root_ty) {
             return;
         }
-        let value_ty = self.expr_types.get(&value.id).cloned().unwrap_or(Ty::Error);
+        // The loan walk runs before final expression zonking. Resolve
+        // inferred scalars before deciding whether a method stores a view.
+        let value_ty = self.expr_types.get(&value.id)
+            .map(|ty| self.tctx.zonk(ty, true))
+            .unwrap_or(Ty::Error);
         let value_has_view = contains_return_view_in(self.hir, &value_ty);
         if !value_has_view && (value_ty.is_copy(self.hir) || matches!(value_ty, Ty::Error | Ty::Never)) {
             return;

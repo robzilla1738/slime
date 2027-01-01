@@ -123,7 +123,9 @@ pub fn verify_module_reusing(
         if !is_synth_option_or_result_enum(e) {
             for v in &e.variants {
                 for p in &v.payload {
-                    if p.is_scoped_borrow() {
+                    let checked_slice = e.is_copy && module.view_enums.contains(&e.id)
+                        && matches!(p, Type::Slice { mutable: false, .. });
+                    if p.is_scoped_borrow() && !checked_slice {
                         diags.push(MirDiagnostic::error(
                             "E_BORROW_ESCAPE",
                             format!(

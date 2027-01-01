@@ -118,6 +118,9 @@ pub struct Module {
     pub linear_structs: std::collections::BTreeSet<StructId>,
     /// Structs declared with `view struct` (allowed to carry shared borrowed views).
     pub view_structs: std::collections::BTreeSet<StructId>,
+    /// Source enums with checked, shared slice payloads. All uses retain
+    /// the source loans and remain subject to storage and return checks.
+    pub view_enums: std::collections::BTreeSet<EnumId>,
     /// Compiler-generated self-owning `Owned<V>` structs (`[value: V, buf: Buffer<u8>]`)
     /// whose internal buffer loans are absorbed inside the struct value.
     pub owned_structs: std::collections::BTreeSet<StructId>,
@@ -209,6 +212,7 @@ impl Module {
             structs: Vec::new(),
             linear_structs: Default::default(),
             view_structs: Default::default(),
+            view_enums: Default::default(),
             owned_structs: Default::default(),
             linear_enums: Default::default(),
             unpacked_linear_temps: Default::default(),

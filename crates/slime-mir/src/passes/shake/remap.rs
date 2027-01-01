@@ -159,6 +159,11 @@ pub(super) fn rebuild_module(
             ret: remap_ty(&ext.ret),
         });
     }
+    for &eid in &module.view_enums {
+        if let Some(&new) = enum_map.get(&eid) {
+            out.view_enums.insert(new);
+        }
+    }
     for &eid in &module.linear_enums {
         if let Some(&new) = enum_map.get(&eid) {
             out.linear_enums.insert(new);

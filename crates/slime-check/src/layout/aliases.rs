@@ -88,6 +88,12 @@ pub(crate) fn ty_may_contain_fn(ty: &Ty) -> bool {
 
 impl Checker<'_> {
     pub(crate) fn collect_view_alias_places(&self, expr: &HirExpr, out: &mut Vec<PlacePath>) {
+        if let Some(args) = views::variant_inputs(self.hir, &self.expr_types, expr) {
+            for arg in args {
+                self.collect_view_alias_places(&arg.value, out);
+            }
+            return;
+        }
         for place in views::storage_place_paths(
             self.hir,
             expr,
@@ -166,7 +172,7 @@ impl Checker<'_> {
                 if let Some(sig) = sig {
                     let slots = views::call_arg_param_indices(sig, true, args);
                     let gen = if sig.return_loans.is_empty() {
-                        let mut arg_exprs = vec![(0, base.as_ref())];
+                        let mut arg_exprs = if sig.has_receiver { vec![(0, base.as_ref())] } else { Vec::new() };
                         arg_exprs.extend(slots.iter().map(|&(ai, pi)| (pi, &args[ai].value)));
                         views::generic_ret_borrowed_params(
                             self.hir,
@@ -179,7 +185,7 @@ impl Checker<'_> {
                     } else {
                         Vec::new()
                     };
-                    if sig.return_loans.borrows_param(0) || gen.contains(&0) {
+                    if sig.has_receiver && (sig.return_loans.borrows_param(0) || gen.contains(&0)) {
                         for place in views::storage_place_paths(
                             self.hir,
                             base,
@@ -330,7 +336,7 @@ impl Checker<'_> {
                     && matches!(
                         &base.kind,
                         HirExprKind::Path {
-                            res: Resolution::Builtin(_) | Resolution::Def(_),
+                            res: Resolution::Builtin(_),
                             ..
                         }
                     )
@@ -480,6 +486,12 @@ impl Checker<'_> {
     }
 
     pub(crate) fn collect_view_sources(&self, expr: &HirExpr, sources: &mut Vec<PlacePath>) {
+        if let Some(args) = views::variant_inputs(self.hir, &self.expr_types, expr) {
+            for arg in args {
+                self.collect_view_sources(&arg.value, sources);
+            }
+            return;
+        }
         let mut add = |path: PlacePath| {
             if !sources.contains(&path) {
                 sources.push(path);
@@ -592,7 +604,7 @@ impl Checker<'_> {
                 if let Some(sig) = sig {
                     let slots = views::call_arg_param_indices(sig, true, args);
                     let gen = if sig.return_loans.is_empty() {
-                        let mut arg_exprs = vec![(0, base.as_ref())];
+                        let mut arg_exprs = if sig.has_receiver { vec![(0, base.as_ref())] } else { Vec::new() };
                         arg_exprs.extend(slots.iter().map(|&(ai, pi)| (pi, &args[ai].value)));
                         views::generic_ret_borrowed_params(
                             self.hir,
@@ -605,7 +617,7 @@ impl Checker<'_> {
                     } else {
                         Vec::new()
                     };
-                    if sig.return_loans.borrows_param(0) || gen.contains(&0) {
+                    if sig.has_receiver && (sig.return_loans.borrows_param(0) || gen.contains(&0)) {
                         self.collect_view_sources(base, sources);
                     }
                     for (arg_index, param_index) in slots {

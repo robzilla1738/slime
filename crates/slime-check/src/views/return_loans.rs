@@ -54,7 +54,7 @@ pub(crate) fn call_arg_param_indices(
     skip_self: bool,
     args: &[HirCallArg],
 ) -> Vec<(usize, usize)> {
-    let offset = usize::from(skip_self && !sig.params.is_empty());
+    let offset = usize::from(skip_self && sig.has_receiver);
     let params = &sig.params[offset..];
     let mut position = 0usize;
     let mut slots = Vec::new();
