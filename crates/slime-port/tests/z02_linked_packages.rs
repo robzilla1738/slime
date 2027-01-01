@@ -894,3 +894,136 @@ func TestVerify(t *testing.T) {
     }
     check(SourceLang::Go, &dir, 2, 3, 1);
 }
+
+#[test]
+fn c_unsigned_state_round_trips_through_borrowed_structs() {
+    let dir = source_tree(
+        "meter",
+        &[
+            (
+                "pkg/meter.h",
+                r#"#ifndef METER_H
+#define METER_H 1
+#include <stdint.h>
+#if __cplusplus
+extern "C" {
+#endif
+struct counter { uint64_t total; uint32_t count; };
+typedef struct counter counter_t;
+uint32_t update(counter_t *c, uint32_t n);
+uint32_t advance(counter_t *c);
+#if __cplusplus
+}
+#endif
+#endif
+"#,
+            ),
+            (
+                "pkg/meter.c",
+                r#"#include "meter.h"
+uint32_t update(counter_t *c, uint32_t n) {
+    c->total += n;
+    c->count += 1u;
+    return c->total >> 2u;
+}
+uint32_t advance(counter_t *c) {
+    uint32_t r = update(c, 4u);
+    return (-r) & 31;
+}
+"#,
+            ),
+            (
+                "pkg/test_meter.c",
+                r#"#include <assert.h>
+#include "meter.h"
+void test_meter(void) {
+    counter_t c = { 0x400000000ULL, 0u };
+    assert(advance(&c) == 31u);
+    assert(update(&c, 5u) == 2u);
+    assert(c.count == 2u);
+    assert(c.total == 0x400000009ULL);
+}
+"#,
+            ),
+            (
+                "runner.c",
+                "void test_meter(void); int main(void) { test_meter(); return 0; }",
+            ),
+        ],
+    );
+    run(
+        &dir,
+        "clang",
+        &[
+            "-std=c11",
+            "pkg/meter.c",
+            "pkg/test_meter.c",
+            "runner.c",
+            "-o",
+            "meter",
+        ],
+    );
+    run(&dir, "./meter", &[]);
+    check(SourceLang::C, &dir.join("pkg"), 2, 2, 1);
+}
+
+#[test]
+fn c_static_struct_state_flows_across_modules_and_repeated_calls() {
+    let dir = source_tree(
+        "state",
+        &[
+            ("pkg/clock.h", "unsigned tick(void); unsigned pair(void);\n"),
+            ("pkg/count.c", r#"#include "clock.h"
+#define START { 7u }
+struct Count { unsigned value; };
+static struct Count state = START;
+static unsigned next(struct Count *c) {
+    c->value += 2u;
+    return c->value;
+}
+unsigned tick(void) { return next(&state); }
+"#),
+            ("pkg/pair.c", r#"#include "clock.h"
+unsigned pair(void) {
+    unsigned a = tick();
+    unsigned b = tick();
+    return a * 100u + b;
+}
+"#),
+            ("pkg/test_clock.c", r#"#include <assert.h>
+#include "clock.h"
+void test_clock(void) {
+    assert(pair() == 911u);
+    assert(tick() == 13u);
+    assert(pair() == 1517u);
+}
+"#),
+            ("runner.c", "void test_clock(void); int main(void) { test_clock(); return 0; }"),
+        ],
+    );
+    run(&dir, "clang", &["-std=c11", "pkg/count.c", "pkg/pair.c", "pkg/test_clock.c", "runner.c", "-o", "clock"]);
+    run(&dir, "./clock", &[]);
+    check(SourceLang::C, &dir.join("pkg"), 3, 3, 1);
+}
+
+#[test]
+fn c_partial_designators_keep_field_identity_and_zero_fill() {
+    let dir = source_tree(
+        "designators",
+        &[
+            ("pkg/test_init.c", r#"#include <assert.h>
+struct Meter { unsigned first; unsigned middle; unsigned last; };
+static struct Meter m = {.last = 12u, .first = 3u };
+void test_init(void) {
+    struct Meter local = {.middle = 81u, 42u};
+    assert(m.first == 3u && m.middle == 0u && m.last == 12u);
+    assert(local.first == 0u && local.middle == 81u && local.last == 42u);
+}
+"#),
+            ("runner.c", "void test_init(void); int main(void) { test_init(); return 0; }"),
+        ],
+    );
+    run(&dir, "clang", &["-std=c11", "pkg/test_init.c", "runner.c", "-o", "init"]);
+    run(&dir, "./init", &[]);
+    check(SourceLang::C, &dir.join("pkg"), 1, 0, 1);
+}
