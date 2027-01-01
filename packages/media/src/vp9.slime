@@ -118,6 +118,8 @@ struct Header {
     independent: bool,
     shown: bool,
     key: bool,
+    intra_frame: bool,
+    reset_context: usize,
     refresh: usize,
     reset: usize,
     context: usize,
@@ -152,6 +154,7 @@ struct Stream {
     width: usize,
     height: usize,
     slots: [usize; 8],
+    valid_slots: usize,
     deltas: [i32; 6],
     contexts: Vec<Model>,
     previous_key: bool,
@@ -163,7 +166,7 @@ struct Stream {
 fn stream(width: usize, height: usize) -> Stream {
     let mut contexts: Vec<Model> = Vec.new()
     for i in 0usize..4usize { contexts.push(Model.defaults()) }
-    Stream { segments: defaults(), map: Vec.new(), width: width, height: height, slots: [0usize; 8], deltas: DEFAULT_DELTA,
+    Stream { segments: defaults(), map: Vec.new(), width: width, height: height, slots: [0usize; 8], valid_slots: 0usize, deltas: DEFAULT_DELTA,
              contexts: contexts, previous_key: true, previous_shown: false,
              previous: Field.new(0usize, 0usize), pixels: Vec.new() }
 }
@@ -176,25 +179,32 @@ fn header(data: [u8], limits: MediaLimits, state: Stream) -> Result<Header, Medi
     let key = !r.flag(data)
     let shown = r.flag(data)
     let resilient = r.flag(data)
-    let mut params = Parameters { hp: false, previous: !key && !resilient && state.previous_shown, filter: 0usize, signs: [false; 4] }
+    let intra_frame = key || (!shown && r.flag(data))
+    let independent = intra_frame || resilient
+    let mut params = Parameters { hp: false, previous: !independent && state.previous_shown,
+                                  filter: 0usize, signs: [false; 4] }
     let mut refs = [0usize; 3]
-    let mut refresh = 255usize
-    let mut reset = 3usize
+    let reset = if key || resilient { 3usize } else { r.read(data, 2usize) }
     let mut width = state.width
     let mut height = state.height
     let mut explicit = true
-    if key {
+    if intra_frame {
         if r.read(data, 24usize) != 0x498342usize { return Err(media_err(.InvalidMagic, 1usize, 1823u32)) }
-        if r.read(data, 3usize) == 7usize { return Err(media_err(.InvalidHeader, 4usize, 1824u32)) }
-        let _full_range = r.flag(data)
-    } else {
-        if state.pixels.len() == 0usize { return Err(media_err(.InvalidHeader, 0usize, 1853u32)) }
-        // Hidden non-key pictures carry an extra intra_only flag.
-        if !shown && r.flag(data) { return Err(media_err(.UnsupportedFeature, 1usize, 1852u32)) }
-        if !resilient { reset = r.read(data, 2usize) }
-        refresh = r.read(data, 8usize)
+        if key {
+            if r.read(data, 3usize) == 7usize { return Err(media_err(.InvalidHeader, 4usize, 1824u32)) }
+            let _full_range = r.flag(data)
+        }
+    }
+    // Hidden intra-only frames refresh selected slots and inherit Profile 0
+    // color defaults. Keyframes always initialize every reference slot.
+    let refresh = if key { 255usize } else { r.read(data, 8usize) }
+    if !intra_frame {
         for i in 0usize..3usize {
-            refs[i] = state.slots[r.read(data, 3usize)]
+            let slot = r.read(data, 3usize)
+            if (state.valid_slots & (1usize << slot.to_u32())) == 0usize {
+                return Err(media_err(.InvalidHeader, 0usize, 1853u32))
+            }
+            refs[i] = state.slots[slot]
             params.signs[i + 1usize] = r.flag(data)
         }
         for i in 0usize..3usize {
@@ -207,7 +217,7 @@ fn header(data: [u8], limits: MediaLimits, state: Stream) -> Result<Header, Medi
     }
     let _ = validate_image_rgba_bytes(width.to_u32(), height.to_u32(), limits, 4usize)?
     if r.flag(data) { return Err(media_err(.UnsupportedFeature, 8usize, 1825u32)) }
-    if !key {
+    if !intra_frame {
         params.hp = r.flag(data)
         params.filter = 4usize
         if !r.flag(data) {
@@ -217,11 +227,11 @@ fn header(data: [u8], limits: MediaLimits, state: Stream) -> Result<Header, Medi
     }
     let save = !resilient && r.flag(data)
     let parallel = resilient || r.flag(data)
-    let mut context = r.read(data, 2usize)
-    if key || resilient { context = 0usize }
+    let reset_context = r.read(data, 2usize)
+    let context = if independent { 0usize } else { reset_context }
     let level = r.read(data, 6usize).to_i32()
     let sharp = r.read(data, 3usize)
-    let mut deltas = if key || resilient { DEFAULT_DELTA } else { state.deltas }
+    let mut deltas = if independent { DEFAULT_DELTA } else { state.deltas }
     let apply_delta = r.flag(data)
     if apply_delta && r.flag(data) {
         for i in 0usize..6usize { deltas[i] = r.delta(data, 6usize, deltas[i]) }
@@ -231,7 +241,6 @@ fn header(data: [u8], limits: MediaLimits, state: Stream) -> Result<Header, Medi
     let udc = r.delta(data, 4usize, 0i32)
     let uac = r.delta(data, 4usize, 0i32)
     let lossless = q == 0i32 && ydc == 0i32 && udc == 0i32 && uac == 0i32
-    let independent = key || resilient
     let segments = r.segments(data, if independent { defaults() } else { state.segments })
     let sb = (width + 63usize) / 64usize
     let mut col_bits = 0usize
@@ -249,7 +258,8 @@ fn header(data: [u8], limits: MediaLimits, state: Stream) -> Result<Header, Medi
     if r.invalid || count == 0usize || count >= data.len() - offset {
         return Err(media_err(.Truncated, offset, 1829u32))
     }
-    Ok(Header { shown: shown, key: key, refresh: refresh, reset: reset, context: context, save: save, parallel: parallel,
+    Ok(Header { intra_frame: intra_frame, reset_context: reset_context,
+                shown: shown, key: key, refresh: refresh, reset: reset, context: context, save: save, parallel: parallel,
                 params: params, refs: refs, deltas: deltas, apply_delta: apply_delta, width: width, height: height, level: level, sharp: sharp, lossless: lossless,
                 q: q, ydc: ydc, udc: udc, uac: uac, segments: segments, independent: independent,
                 cols: cols, rows: rows, offset: offset, end: offset + count })
@@ -492,7 +502,7 @@ impl Picture {
     fn segment(mut self, data: [u8], mut r: Range, previous: [u8], reg: Region, ctx: usize) -> (Feature, usize) {
         let seg = self.hdr.segments
         if !seg.enabled { return (plain(), 0usize) }
-        let predicted = !self.hdr.key && seg.update && seg.temporal && r.read(data, seg.prediction[ctx])
+        let predicted = !self.hdr.intra_frame && seg.update && seg.temporal && r.read(data, seg.prediction[ctx])
         let stride = self.y.width / 2usize
         let right = min(stride, reg.x + reg.w)
         let bottom = min(self.y.height / 2usize, reg.y + reg.h)
@@ -539,7 +549,7 @@ impl Picture {
                            start: start / 2usize, end: self.tile_end, shape: if bw == 16usize && bh == 16usize { 12usize } else { shape } }
         let (feature, predicted) = self.segment(data, mut r, state.map.as_slice(), reg, top.predicted + left.predicted)
         let mut skip = feature.skip || r.skip(data, self.model, ctx)
-        let inter = !self.hdr.key && (if feature.reference == NO_REFERENCE {
+        let inter = !self.hdr.intra_frame && (if feature.reference == NO_REFERENCE {
             self.field.inter(data, mut r, self.model, reg)
         } else { feature.reference != 0usize })
         let tx = if inter && skip { min(self.model.mode, maximum) } else { r.tx_size(data, self.model, maximum, a + b > maximum) }
@@ -555,7 +565,7 @@ impl Picture {
                     let up = if j == 0usize { self.top[x + i].mode } else { modes[i] }
                     let prev = if i > 0usize { modes[2usize * j] }
                                else if x == start { 0usize } else { self.left[y + j].mode }
-                    let mode = if self.hdr.key { r.luma(data, up, prev) } else { r.intra(data, self.model, maximum) }
+                    let mode = if self.hdr.intra_frame { r.luma(data, up, prev) } else { r.intra(data, self.model, maximum) }
                     for yy in 0usize..min(bh, 2usize) {
                         for xx in 0usize..min(bw, 2usize) {
                             modes[2usize * (j + yy) + i + xx] = mode
@@ -563,7 +573,7 @@ impl Picture {
                     }
                 }
             }
-            uv = r.chroma(data, self.model, self.hdr.key, modes[3usize])
+            uv = r.chroma(data, self.model, self.hdr.intra_frame, modes[3usize])
         }
         self.field.store(reg, motion)
         let q = adjusted(self.hdr.q, feature.q, self.hdr.segments.absolute)
@@ -601,7 +611,7 @@ impl Picture {
         let mut ctx = 4usize * log
         if self.top[x].size < size { ctx += 1usize }
         if x > start && self.left[y].size < size { ctx += 2usize }
-        let split = r.split(data, self.model, self.hdr.key, ctx, y + half < self.y.height, x + half < self.y.width)
+        let split = r.split(data, self.model, self.hdr.intra_frame, ctx, y + half < self.y.height, x + half < self.y.width)
         if split == 3usize && log > 0usize {
             for j in 0usize..2usize {
                 for i in 0usize..2usize {
@@ -634,15 +644,15 @@ impl Picture {
 }
 
 fn append(data: [u8], hdr: Header, mut state: Stream) -> Result<(), MediaError> {
-    if hdr.reset == 3usize {
+    if hdr.independent && hdr.reset == 3usize {
         for i in 0usize..4usize { state.contexts[i] = Model.defaults() }
-    } else if hdr.reset == 2usize {
-        state.contexts[hdr.context] = Model.defaults()
+    } else if hdr.independent && hdr.reset == 2usize {
+        state.contexts[hdr.reset_context] = Model.defaults()
     }
     let mut model = state.contexts[hdr.context].snapshot()
     let signs = hdr.params.signs
     let compounds = signs[1usize] != signs[2usize] || signs[1usize] != signs[3usize]
-    probabilities(mut model, data[hdr.offset..hdr.end], hdr.lossless, hdr.key,
+    probabilities(mut model, data[hdr.offset..hdr.end], hdr.lossless, hdr.intra_frame,
                   hdr.params.filter == 4usize, hdr.params.hp, compounds)?
     let mut r = Range.new(hdr.save && !hdr.parallel)
     state.deltas = hdr.deltas
@@ -672,7 +682,7 @@ fn append(data: [u8], hdr: Header, mut state: Stream) -> Result<(), MediaError> 
     }
     if hdr.save {
         if hdr.parallel { state.contexts[hdr.context] = pic.model.snapshot() }
-        else { state.contexts[hdr.context].adapt(r, pic.model, hdr.key, state.previous_key) }
+        else { state.contexts[hdr.context].adapt(r, pic.model, hdr.intra_frame, state.previous_key) }
     }
     state.segments = hdr.segments
     if hdr.segments.update { state.map = pic.map }
@@ -684,6 +694,7 @@ fn append(data: [u8], hdr: Header, mut state: Stream) -> Result<(), MediaError> 
         pic.v.filter(hdr, true)
     }
     state.previous = pic.field
+    state.valid_slots = state.valid_slots | hdr.refresh
     for i in 0usize..8usize {
         if (hdr.refresh & (1usize << i.to_u32())) != 0usize { state.slots[i] = state.pixels.len() }
     }
@@ -770,8 +781,11 @@ pub fn decode_vp9_packets(data: [u8], packets: [Vp9Packet], width: u32, height: 
         let packet = frames[i]
         let frame = data[packet.start..packet.end]
         if frame.len() == 1usize && (frame[0usize] & 248u8) == 136u8 {
-            if i == 0usize { return Err(media_err(.InvalidHeader, packet.start, 1853u32)) }
-            let src = state.slots[(frame[0usize] & 7u8).to_usize()]
+            let slot = (frame[0usize] & 7u8).to_usize()
+            if (state.valid_slots & (1usize << slot.to_u32())) == 0usize {
+                return Err(media_err(.InvalidHeader, packet.start, 1853u32))
+            }
+            let src = state.slots[slot]
             for k in 0usize..stride {
                 let value = state.pixels[src + k]
                 state.pixels.push(value)

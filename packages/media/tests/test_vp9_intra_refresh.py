@@ -47,6 +47,18 @@ def test(cli, root):
     assert run(cli, root, damaged, "vp9-ivf").returncode == 1
     assert (root / "out.raw").read_bytes() == first + first + second
 
+    # With no preceding keyframe, only the refreshed slot can be displayed.
+    for display in [139, 136]:
+        pair = pack([hidden, bytes([display])], 2)
+        packet = blue[:32] + struct.pack("<IQ", len(pair), 0) + pair
+        if display == 139:
+            path.write_bytes(packet)
+            assert reference(path, "vp9") == reference(path, "libvpx-vp9") == second
+            assert run(cli, root, packet, "vp9-ivf").returncode == 0
+        else:
+            assert run(cli, root, packet, "vp9-ivf").returncode == 1
+        assert (root / "out.raw").read_bytes() == second
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
