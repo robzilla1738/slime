@@ -210,3 +210,73 @@ expressions, system header translation and build-system include paths.
 Blood imports are limited to package-local declarations, with unresolved
 dependencies reported for review. These tests do not qualify the 20 open
 packages per language, the 85% threshold or full cross-platform parity.
+
+## January 1 whole Go package and native Blood namespace proof
+
+At `024cbab1` Go 1.27.5 ran both original tests of the BSD-licensed
+`net/http/internal/ascii` distribution package, including 11 subtests.
+At `5dc78351` the translator reported all five production functions
+clean but Slime rejected the package with 14 diagnostics. This distinction
+matters for counting usable packages.
+
+Implementation `cccf0552` lowers anonymous record tables, omitted fields,
+byte indexes, rune comparisons and sequential testing callbacks. It preserves
+UTF-8 and byte escapes, returns owned string results and generates simple
+Unicode lowercase mappings from Rust's Unicode scalar data. At `de60b4c4`
+the Unicode control had failed checking. Its Go and Slime versions now agree
+on dotted I, sigma, Kelvin, supplementary characters and mixed byte escapes.
+The negative control at `ece2012f` had shown how inlining an early return
+could hide an outer assertion. Each callback now has its own return boundary.
+Both failing controls fail at the intended assertions in Go and Slime.
+
+At `f28e3e89` both unedited Go files translated and both original tests
+passed on the VM and JIT. The VM test run took 6.00 ms and the JIT took
+14.16 ms with compilation. This complete external package is supplementary
+to the 20 pinned Go repositories. It does not replace any of them.
+
+Correction to the earlier Blood notes. The existing Blood 0.0.27 installation
+was outside PATH. Its compiler rejected the grouped `::` and `import` forms
+of the earlier parser fixture. That fixture tests compatibility syntax only.
+Native Blood uses full names directly. Control `05adb476` ran one test in
+the original five-file Blood project but Slime rejected four unresolved
+names. At `f28e3e89` both compilers pass the same test. The reader resolves
+public functions and constants by their namespaces, including unqualified
+sibling calls, and imports referenced symbols on demand.
+
+Darwin 27.3 arm64, Rust and Cargo 1.100.1, Go 1.27.5, Blood 0.0.27
+(`fcb6d629`), Clang 23.1.8, Node 26.15.1 and optimized Slime from
+`34fcce2f`. Set BLOOD_BIN and SLIME_BIN to absolute executable paths
+and CARGO_TARGET_DIR to an isolated build directory. For the external
+probes, MATCH and ANSI name the original directories of the pinned
+tidwall/match repository and anomalyco/blood pkg/ansi package from
+`open20_manifest.json`.
+
+```sh
+cargo test --offline --locked -p slime-port --test z02_linked_packages
+cargo test --offline --locked -p slime-port --tests --no-fail-fast
+cargo clippy --offline --locked -p slime-port --all-targets --no-deps -- -D warnings
+cargo build --offline --locked --release -p slime-port
+PORT="$CARGO_TARGET_DIR/release/slime-port"
+wc -c "$PORT"
+GOWORK=off GOPROXY=off go test -count=1 -v net/http/internal/ascii
+"$PORT" pkg go "$(go env GOROOT)/src/net/http/internal/ascii" -o "$CARGO_TARGET_DIR/final_ascii" --check-with "$SLIME_BIN" --json
+"$SLIME_BIN" test "$CARGO_TARGET_DIR/final_ascii" --offline --no-record --backend jit
+GOWORK=off GOPROXY=off GOFLAGS=-mod=readonly go -C "$MATCH" test -count=1 -json .
+"$PORT" pkg go "$MATCH" -o "$CARGO_TARGET_DIR/pinned-match" --check-with "$SLIME_BIN" --json
+(cd "$ANSI" && BLOOD_JOBS=2 "$BLOOD_BIN" test --offline)
+"$PORT" pkg blood "$ANSI" -o "$CARGO_TARGET_DIR/pinned-ansi" --check-with "$SLIME_BIN" --json
+```
+
+All 48 reader tests passed including 17 linked-package cases in 1.38 s.
+Strict Clippy passed. The release build took 14.92 s and grew from 1,544,176
+to 1,582,992 bytes (+2.51%). Size qualification remains open. The Rust test
+log SHA-256 is `38366d81319d4c552e665513ef0bfc7950aafc7d2914d0864818f91f086df5ef`.
+
+Open failures remain. The pinned match package passed 10 native Go tests.
+Its translated syntax errors fell from three to one. General closures,
+runtime imports and further checking still block it. All 14 pinned ANSI
+tests passed on native Blood, but neither source file parsed through the
+reader. SIMD generic widths and array repetition remain open. Non-UTF-8 Go
+strings, parallel subtests, cross-version Unicode differences, unusual array
+initializers and complete Blood type paths require more work. No full
+corpus rate, platform qualification or release acceptance is claimed.

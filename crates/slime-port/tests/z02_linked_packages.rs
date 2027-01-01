@@ -550,3 +550,179 @@ fn invalid_local_includes_and_ambiguous_blood_exports_are_rejected() {
     )
     .is_err());
 }
+
+#[test]
+fn go_distribution_ascii_package_runs_all_original_tables() {
+    let env = Command::new("go")
+        .args(["env", "GOROOT"])
+        .output()
+        .expect("locate Go distribution");
+    assert!(env.status.success());
+    let root = PathBuf::from(String::from_utf8(env.stdout).expect("GOROOT path").trim());
+    let dir = root.join("src/net/http/internal/ascii");
+    run(&dir, "go", &["test", "-count=1", "."]);
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..PortOptions::default()
+    };
+    let out =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("go_ascii_{}", std::process::id()));
+    let report = port_package(SourceLang::Go, &dir, &out, &opts).expect("original Go package");
+    assert_eq!(report.parse_errors, 0);
+    assert_eq!(report.files_total, 2);
+    assert_eq!(report.prod_fns_clean, 5);
+    assert_eq!(report.test_fns_clean, 2);
+    assert!(report.diag_counts.is_empty(), "{report:?}");
+    let run = report.slime_check.expect("check original tests");
+    assert!(run.check_ok, "{run:?}");
+    assert_eq!(run.tests_passed, 2, "{run:?}");
+    assert_eq!(run.tests_failed, 0);
+}
+
+#[test]
+fn go_test_table_must_execute_each_row_and_preserve_escape_sequences() {
+    let dir = source_tree(
+        "ascii_control",
+        &[
+            ("go.mod", "module example.org/controls\ngo 1.21\n"),
+            (
+                "fold_test.go",
+                r#"package controls
+import "testing"
+func TestTable(t *testing.T) {
+    cases := []struct { name, input string; want bool }{
+        {name: "empty"},
+        {name: "byte escape", input: "\x41", want: true},
+        {name: "bad expectation", input: "A", want: false},
+    }
+    for _, tc := range cases {
+        t.Run(tc.name, func(t *testing.T) {
+            if (tc.input == "A") != tc.want { t.Error("table mismatch") }
+        })
+    }
+}
+"#,
+            ),
+        ],
+    );
+    let native = Command::new("go")
+        .args(["test", "-count=1", "."])
+        .current_dir(&dir)
+        .env("GOWORK", "off")
+        .env("GOPROXY", "off")
+        .output()
+        .expect("Go");
+    assert!(!native.status.success());
+    let stdout = String::from_utf8_lossy(&native.stdout);
+    assert!(stdout.contains("bad_expectation"), "{stdout}");
+    assert!(!stdout.contains("byte_escape"), "{stdout}");
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..PortOptions::default()
+    };
+    let report = port_package(SourceLang::Go, &dir, &dir.with_extension("out"), &opts)
+        .expect("table control");
+    let run = report.slime_check.expect("checked failing case");
+    assert!(run.check_ok, "{run:?}");
+    assert_eq!(run.tests_failed, 1, "{run:?}");
+    assert!(run.summary.contains("table mismatch"), "{run:?}");
+}
+
+#[test]
+fn go_owned_simple_case_mapping_preserves_unicode_and_file_local_aliases() {
+    let dir = source_tree(
+        "mapped",
+        &[
+            ("go.mod", "module example.org/mapped\ngo 1.21\n"),
+            (
+                "lower.go",
+                r#"package mapped
+import text "strings"
+func Fold(s string) string { return text.ToLower(s) }
+"#,
+            ),
+            (
+                "lower_test.go",
+                r#"package mapped
+import "testing"
+import text "unicode"
+func TestUnicode(t *testing.T) {
+    if Fold("AİΣKGÖ") != "aiσkgö" { t.Fatal("simple Unicode mapping") }
+    if Fold("\xC3\x89\u00C5\U00010400") != "éå𐐨" { t.Fatal("escaped text") }
+    if text.MaxASCII != 127 { t.Fatal("ASCII boundary") }
+}
+"#,
+            ),
+        ],
+    );
+    run(&dir, "go", &["test", "-count=1", "."]);
+    check(SourceLang::Go, &dir, 2, 1, 1);
+}
+
+#[test]
+fn go_subtest_return_does_not_skip_the_enclosing_test() {
+    let dir = source_tree(
+        "returning",
+        &[
+            ("go.mod", "module example.org/returning\ngo 1.21\n"),
+            (
+                "early_test.go",
+                r#"package returning
+import "testing"
+func TestOuter(t *testing.T) {
+    t.Run("skip work", func(s *testing.T) { return })
+    t.Error("outer test still runs")
+}
+"#,
+            ),
+        ],
+    );
+    let native = Command::new("go")
+        .args(["test", "-count=1", "."])
+        .current_dir(&dir)
+        .env("GOWORK", "off")
+        .env("GOPROXY", "off")
+        .output()
+        .expect("Go");
+    assert!(!native.status.success());
+    assert!(String::from_utf8_lossy(&native.stdout).contains("outer test still runs"));
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..PortOptions::default()
+    };
+    let report = port_package(SourceLang::Go, &dir, &dir.with_extension("out"), &opts)
+        .expect("return control");
+    let run = report.slime_check.expect("checked failing case");
+    assert!(run.check_ok, "{run:?}");
+    assert_eq!(run.tests_failed, 1, "{run:?}");
+    assert!(run.summary.contains("outer test still runs"), "{run:?}");
+}
+
+#[test]
+fn blood_0027_qualified_namespace_values_and_local_calls() {
+    let dir = source_tree("real_scales", &[
+        ("package.blood", "Package { name: \"scales\", src: \"src\" }\n"),
+        ("src/length.blood", "namespace measures.us\npub fn inches(x: i32) -> i32 { x * 12 }\n"),
+        ("src/count.blood", "namespace measures.us\npub const DOZEN: i32 = 12\n"),
+        ("src/metric.blood", "namespace measures.metric\npub fn ticks(n: i32) -> i32 { n * 10 }\n"),
+        ("src/api.blood", "namespace scales\npub fn both(n: i32) -> i32 { measures.us.inches(n) + measures.metric.ticks(n) }\n"),
+        ("src/scale_tests.blood", "namespace scales\ntest \"lengths\" {\n    assert both(4) == 88\n    assert measures.us.DOZEN == 12\n}\n")
+    ]);
+    if let Some(exe) = std::env::var_os("BLOOD_BIN") {
+        let native = Command::new(exe)
+            .current_dir(&dir)
+            .args(["test", "--offline"])
+            .output()
+            .expect("Blood compiler");
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&native.stdout),
+            String::from_utf8_lossy(&native.stderr)
+        );
+        assert!(
+            native.status.success() && log.contains("executed=1 passed=1 failed=0"),
+            "{log}"
+        );
+    }
+    check(SourceLang::Blood, &dir, 5, 3, 1);
+}

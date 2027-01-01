@@ -13,7 +13,11 @@ use crate::common::{
 use crate::{PortModule, SourceLang};
 use std::collections::{BTreeMap, BTreeSet};
 
-struct BloodCtx {
+struct BloodCtx<'a> {
+    exports: &'a Exports<'a>,
+    namespace: &'a [String],
+    own: BTreeSet<String>,
+    required: BTreeMap<String, String>,
     em: PortEmitter,
     /// Structs marked `@derive(..., std.SoA)` mapped to `(field_name, field_type)`.
     soa_structs: BTreeMap<String, Vec<(String, String)>>,
@@ -66,6 +70,14 @@ pub(super) fn emit_linked(
 ) -> PortModule {
     let comments_total = comments.len();
     let mut ctx = BloodCtx {
+        exports,
+        namespace: file.namespace.as_deref().unwrap_or_default(),
+        own: file.items.iter().filter_map(|item| match item {
+            Item::Fn(f) => Some(f.name.clone()),
+            Item::Const(c) => Some(c.name.clone()),
+            _ => None,
+        }).collect(),
+        required: BTreeMap::new(),
         em: PortEmitter::new(comments, capacity_hint),
         soa_structs: BTreeMap::new(),
         fails_fns: BTreeSet::new(),
@@ -105,6 +117,10 @@ pub(super) fn emit_linked(
         ctx.emit_item(item, exports);
     }
     ctx.em.flush_remaining_comments();
+    let imports = ctx.required.into_iter()
+        .map(|(source, local)| format!("use {source} as {local}\n"))
+        .collect::<String>();
+    ctx.em.out.insert_str(0, &imports);
 
     PortModule {
         lang: SourceLang::Blood,
@@ -171,7 +187,7 @@ fn fmt_type_static(ty: &TypeExpr, soa_names: &BTreeSet<String>) -> String {
     }
 }
 
-impl BloodCtx {
+impl BloodCtx<'_> {
     fn index_item(&mut self, item: &Item, alias: Option<&str>) {
         match item {
             Item::Struct(st) => {
@@ -1137,7 +1153,38 @@ impl BloodCtx {
         }
     }
 
+    // Blood 0.0.27 uses full namespace paths or unqualified references to
+    // sibling declarations in the same namespace. Import only real uses so
+    // sharing a namespace does not create cycles between unrelated modules.
+    fn namespace_value(&mut self, expr: &Expr) -> Option<String> {
+        let mut path = Vec::new();
+        let mut cursor = expr;
+        while let Expr::Field(base, field, _) = cursor {
+            path.push(field.clone());
+            cursor = base;
+        }
+        let Expr::Ident(root, _) = cursor else { return None };
+        if self.lookup_type(&safe_ident(root)).is_some() { return None; }
+        path.push(root.clone());
+        path.reverse();
+        let binding = self.exports.value(self.namespace, &path)?;
+        let leaf = path.last()?;
+        let local = path.len() == 1 || &path[..path.len()-1] == self.namespace;
+        if local && self.own.contains(leaf) { return Some(safe_ident(leaf)); }
+        if let Some(alias) = self.required.get(&binding.source) { return Some(alias.clone()); }
+        let mut name = format!("_blood_symbol_{}", self.required.len());
+        while self.own.contains(&name) || self.lookup_type(&name).is_some() {
+            name.push('_');
+        }
+        self.index_item(binding.item, Some(&name));
+        self.required.insert(binding.source.clone(), name.clone());
+        Some(name)
+    }
+
     fn render_expr(&mut self, expr: &Expr, expected_ty: Option<&str>) -> String {
+        if matches!(expr, Expr::Ident(..) | Expr::Field(..)) {
+            if let Some(name) = self.namespace_value(expr) { return name; }
+        }
         match expr {
             Expr::Int(raw, _) => {
                 let has_suf = ["u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8", "usize", "isize"]
@@ -1355,6 +1402,10 @@ impl BloodCtx {
             }
         }
         let mut sub = BloodCtx {
+            exports: self.exports,
+            namespace: self.namespace,
+            own: self.own.clone(),
+            required: self.required.clone(),
             em: PortEmitter::new(Vec::new(), 64),
             soa_structs: self.soa_structs.clone(),
             fails_fns: self.fails_fns.clone(),
@@ -1374,6 +1425,7 @@ impl BloodCtx {
         for st in stmts {
             sub.emit_stmt(st, false);
         }
+        self.required = sub.required;
         self.em.diagnostics.extend(sub.em.diagnostics);
         sub.em
             .out
@@ -1405,6 +1457,8 @@ impl BloodCtx {
         args: &[(bool, bool, Expr)],
         _line: usize,
     ) -> String {
+        let resolved = self.namespace_value(callee).map(|name| Expr::Ident(name, _line));
+        let callee = resolved.as_ref().unwrap_or(callee);
         // Rewrite `Vec.with_capacity<T>(n)` -> `Vec.<T>.with_capacity(n.to_usize())`.
         if let Expr::Field(owner, meth, _) = callee {
             if matches!(owner.as_ref(), Expr::Ident(n, _) if n == "Vec") && meth == "with_capacity" {
