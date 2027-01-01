@@ -1317,10 +1317,11 @@ fn parse_primary_expr(toks: [Token], mut p: Parser, allow_struct_lit: bool) -> u
             let ns = name.as_str()
             if (ns == "par" || ns == "comptime") && check(toks, p, .For) {
                 let fe = parse_primary_expr(toks, mut p, allow_struct_lit)
-                // `bool_val` on a `.For` node marks a `comptime for` (unrolled at
-                // compile time); `par for` keeps ordinary runtime semantics.
+                // Preserve contextual loop kind independently of user labels.
                 if ns == "comptime" && fe.to_usize() < p.ast.exprs.len() {
                     p.ast.exprs[fe.to_usize()].bool_val = true
+                } else if ns == "par" && fe.to_usize() < p.ast.exprs.len() {
+                    p.ast.exprs[fe.to_usize()].suffix = String.from("par")
                 }
                 return fe
             }

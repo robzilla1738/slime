@@ -148,6 +148,24 @@ fn is_vec_ty(t: str) -> bool {
     t == "vec2" || t == "vec3" || t == "vec4" || t == "vec2u" || t == "vec3u" || t == "vec4u" || t == "vec2i" || t == "vec3i" || t == "vec4i"
 }
 
+fn swizzle_type(receiver: str, key: str) -> Option<String> {
+    let width = if receiver.starts_with("vec2") { 2usize } else if receiver.starts_with("vec3") { 3usize } else { 4usize }
+    if key.len() == 0usize || key.len() > 4usize { return None }
+    let mut i = 0usize
+    let alphabet = if "rgba".contains(key[0usize..1usize]) { "rgba" } else { "xyzw" }
+    while i < key.len() {
+        if !alphabet[0usize..width].contains(key[i..i + 1usize]) { return None }
+        i += 1usize
+    }
+    if key.len() == 1usize {
+        return Some(String.from(if receiver.ends_with("u") { "u32" } else if receiver.ends_with("i") { "i32" } else { "f32" }))
+    }
+    let mut ty = String.from("vec")
+    ty.push_u64_dec(key.len().to_u64())
+    ty.push_str(receiver[4usize..receiver.len()])
+    Some(ty)
+}
+
 pub fn slice_type(t: str) -> String {
     if t == "str" || t == "String" { return String.from("str") }
     let elem = if t.starts_with("Vec<") { unwrap_generic_arg(t, "Vec<") }
@@ -850,6 +868,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 .Path => {
                     let fn_name = ct.as_str()
                     if fn_name == "println" || fn_name == "print" || fn_name == "eprintln" { ty = String.from("()") }
+                    else if is_vec_ty(fn_name) || fn_name == "mat4" || fn_name == "mat3" || fn_name == "mat2" { ty = ct.clone() }
                     else if fn_name == "Some" {
                         let inner = if arg_tys.len() > 0usize { arg_tys[0usize].clone() } else { String.from("unknown") }
                         let mut o = String.from("Option<"); o.push_str(inner.as_str()); o.push_str(">"); ty = o
@@ -941,8 +960,32 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             let base_ty = check_expr(prog, ast, mut ctx, ea, receiver_hint)
             let mut ai = els.to_usize()
             let ae = ai + ell.to_usize()
-            while ai < ae { let _ = check_expr(prog, ast, mut ctx, ast.call_args[ai].value, "unknown"); ai += 1usize }
+            let mut first = String.from("unknown")
+            let pushing = base_ty.starts_with("Vec<") && etext == "push" && ell == 1u32
+            let hint = if pushing { generic_inner(base_ty.as_str()) } else { "unknown" }
+            while ai < ae {
+                let actual = check_expr(prog, ast, mut ctx, ast.call_args[ai].value, hint)
+                if ai == els.to_usize() { first = actual }
+                ai += 1usize
+            }
             let m = etext.as_str()
+            if pushing {
+                if hint == "unknown" && first != "unknown" && match ast.exprs[ea.to_usize()].kind { .Path => true, _ => false } {
+                    let mut i = ctx.vars.len()
+                    while i > 0usize {
+                        i -= 1usize
+                        if ctx.vars[i].name == ast.exprs[ea.to_usize()].text {
+                            let mut inferred = String.from("Vec<")
+                            inferred.push_str(first.as_str())
+                            inferred.push_str(">")
+                            ctx.vars[i].ty = inferred
+                            break
+                        }
+                    }
+                } else if !tys_compatible(prog, hint, first.as_str()) {
+                    ctx.diags.push(diag_new("E0301", "pushed value does not match vector element type", est, een))
+                }
+            }
             if (base_ty == "f32" || base_ty == "f64" || base_ty == "float") && m.starts_with("to_") {
                 let target = m[3usize..m.len()]
                 if is_int_ty(target) && target != "i32" && target != "i64" && target != "u32" && target != "u64" {
@@ -974,6 +1017,17 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
         .Field => {
             let bt = check_expr(prog, ast, mut ctx, ea, "<descriptor>")
             let fnm = etext.as_str()
+            if is_vec_ty(bt.as_str()) {
+                let swizzle = match swizzle_type(bt.as_str(), fnm) {
+                    Some(t) => t,
+                    None => {
+                        ctx.diags.push(diag_new("E0306", "invalid vector component selection", est, een))
+                        String.from("unknown")
+                    }
+                }
+                set_expr_ty(mut ctx, eid, swizzle.as_str())
+                return swizzle
+            }
             if bt == "ComptimeField" || bt == "ComptimeVariant" {
                 let prop = match descriptor_property(bt == "ComptimeVariant", fnm) {
                     Some(t) => t,
@@ -1080,9 +1134,13 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 None => check_for_iter(prog, ast, mut ctx, ea),
             }
             bind_pat(prog, ast, mut ctx, eu32, elem_ty.as_str(), false)
-            let _ = check_block(prog, ast, mut ctx, eb, "()")
+            let parallel = esuf == "par"
+            let body = check_block(prog, ast, mut ctx, eb, if parallel { expected } else { "()" })
             pop_scope(mut ctx)
-            ty = String.from("()")
+            if parallel && body != "()" && body != "bool" && body != "unknown" && body != "float" && !is_num_ty(body.as_str()) {
+                ctx.diags.push(diag_new("E0301", "parallel reduction must yield a number or bool", est, een))
+            }
+            ty = if parallel { body } else { String.from("()") }
         }
         .Return => {
             let crt = ctx.cur_ret_ty.clone()
