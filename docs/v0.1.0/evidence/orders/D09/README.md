@@ -1356,3 +1356,20 @@ time slime test packages/media --offline --no-record --json
 ```
 
 All 68 Arabic-script cases and four Latin controls matched glyph IDs, advances, UTF-8 clusters and both offsets. Includes Persian, transparent marks, join controls, component attachments inside ligatures and stacked marks. Invalid active mark coverage offsets failed on every face. The four-scalar ligature run failed at 127 bytes and passed at 128. Previous pair and substitution controls, locked resolution and 21 VM tests passed. Build 46.18 s, driver 4,044,904 bytes (+17,008), new proof 1.25 s, controls 0.25 s, VM 3.51 s. Inputs are single script runs. Full bidirectional itemization, normalization, contextual lookup types, hardware coverage and D09 fuzz and speed qualification remain open.
+
+## WebM Opus soundtracks
+
+Proof 3ba0d351, implementation e2e98585. macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3 and FFmpeg 9.1. The original Ogg control passed against libopus but the same packets in WebM had no decode API or driver command.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+for t in test_webm_opus test_vp9_webm test_av1_containers test_opus_surround test_opus_switches test_opus_silk; do
+    time python3 -B packages/media/tests/$t.py "$MCLI"
+done
+time slime test packages/media --offline --no-record --json
+```
+
+Both audio-only and interleaved stereo decoded 4,800 frames at 109.36 dB SNR against libopus multistream. The interleaved 5.1 case reached 134.00 dB. Xiph and signed EBML laces reached 109.36 dB. Repeated fixed-lace packets produced a reference peak of 1.3767. The raw score was 32.19 dB, with maximum absolute error 0.000031 against the reference clamped to the PCM output range. Fixed-lace PCM matched Ogg byte for byte. Ten malformed or unsupported inputs preserved prior output. Previous WebM, AV1, surround, mode transition and SILK controls, locked resolution and 21 VM tests passed. Build 50.57 s, driver 4,128,056 bytes (+83,152 for size follow-up), new proof 0.57 s, previous comparisons 3.05 s, VM 3.63 s. Negative or midstream discard padding, timestamp discontinuities, encrypted tracks, hardware coverage and D09 fuzz and speed qualification remain open.
