@@ -2726,3 +2726,45 @@ Rust-seeded stages two and three took 6.14 and 5.63 s with matching
 C and binaries. C grew from 2,682,255 to 2,709,787 bytes and binary
 from 1,002,408 to 1,019,016 (+1.66%). Size remains open against the
 guarded qualification baseline.
+
+## Integer package clients
+
+Proofs 42b20a34 and 857b6973, repair eb5c9ae7. Darwin 27.3.1 arm64,
+Clang 23.1.8, Python 3.15.3 and the Rust Slime 0.0.10 release seed.
+Initial VM failures included unknown min and wrapping_shr on package
+code. C produced -130 for a signed byte shift whose result is 126 and
+zero for an excessive count that should trap. The checker now resolves
+integer selection and shift methods with typed operands. Both engines
+operate at receiver width, truncate shifted bits and restore the sign.
+Ordinary excessive counts trap while wrapping and rotation use a count
+modulo the bit width.
+
+```sh
+"$TABLE_SEED" check compiler/src/main.slime
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/clients/$d; done
+root=target/z03/clients
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/package_clients.py
+python3 -B compiler/tests/numeric_methods.py
+python3 -B compiler/tests/math_calls.py
+```
+
+Six client checks including 64 independently calculated rotations and
+wrapping shifts, seven numeric controls and seven math controls passed.
+The five package files midi_vlq, pbm_row, hampel, ip_cidr and lens_core
+pass in the VM and native execution. The final package command was rerun
+after including lens_core. Seed, stage two and stage three builds took
+19.46, 6.70 and 5.82 s. Stages two and three matched byte for byte.
+Relative to c2e39e08, binary grew from 1,019,016 to 1,019,224 bytes,
+C from 2,709,787 to 2,722,564 bytes. Signed 128-bit operations,
+manifest dependency loading, remaining package parity and guarded
+performance qualification remain open.
