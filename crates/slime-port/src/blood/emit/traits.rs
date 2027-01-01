@@ -132,6 +132,30 @@ impl BloodCtx<'_> {
                     self.render_expr(&bytes.2, Some("[u8]"))
                 ))
             }
+            ("std.slice.sort_by" | "std.slice.sort_unstable_by", [data, cmp]) if data.0 => {
+                let Expr::Closure { params, body, .. } = &cmp.2 else {
+                    return None;
+                };
+                let ty = self.infer_expr_type(&data.2)?;
+                let elem = ty.strip_prefix('[')?.strip_suffix(']')?;
+                let mut scope = std::collections::BTreeMap::new();
+                let args = params
+                    .iter()
+                    .map(|p| {
+                        super::bind_match_pat_type(p, Some(elem), &mut scope);
+                        self.render_pattern(p)
+                    })
+                    .collect::<Vec<_>>();
+                self.declare(
+                    "ordering",
+                    "@copy\npub enum Ordering { Less, Equal, Greater }",
+                );
+                self.local_types.push(scope);
+                let comparison = self.render_inline_block(body);
+                self.local_types.pop();
+                let recv = self.render_expr(&data.2, None);
+                Some(format!("{{ let mut _blood_window: mut [{elem}] = {recv}\n_blood_window.sort_by(|{}| {{ ({{ {comparison} }}) == Ordering.Less }}) }}",args.join(", ")))
+            }
             ("std.slice.sort" | "std.slice.sort_unstable", [data]) if types.len() == 1 => {
                 let elem = self.fmt_type(&types[0]);
                 let name = self.vector_sort(&elem);
@@ -180,6 +204,10 @@ impl BloodCtx<'_> {
         if matches!(ty, "_BloodOptionalText" | "_BloodText") {
             return format!("{value}.duplicate()");
         }
+        if let Some(elem) = ty.strip_prefix("Box<").and_then(|s| s.strip_suffix('>')) {
+            let child = self.clone_value(elem, &format!("{value}.get()"));
+            return format!("Box.new({child})");
+        }
         let id = format!("_blood_clone_{}", safe_ident(ty));
         let call = format!("{id}({value})");
         if ty == "String" || ty == "BigInt" {
@@ -191,8 +219,6 @@ impl BloodCtx<'_> {
         let body = if let Some(elem) = ty.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')) {
             let clone = self.clone_value(elem, "input[i]");
             format!("let mut output: {ty} = Vec.with_capacity(input.len())\nfor i in 0usize..input.len() {{ output.push({clone}) }}\noutput")
-        } else if let Some(elem) = ty.strip_prefix("Box<").and_then(|s| s.strip_suffix('>')) {
-            format!("Box.new({})", self.clone_value(elem, "input.get()"))
         } else if self.defaults.contains_key(ty) {
             let fields = self
                 .struct_fields

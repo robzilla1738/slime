@@ -98,7 +98,14 @@ impl BloodCtx<'_> {
                 Some(self.decoded_result())
             }
             ("std.text", "from_utf8_slice") => Some(self.decoded_result()),
-            ("std.text", "show") if self.compact_text => Some("_BloodText".into()),
+            ("std.text", "show") => Some(
+                if self.compact_text {
+                    "_BloodText"
+                } else {
+                    "String"
+                }
+                .into(),
+            ),
             ("std.text", "fold_char" | "lower_char" | "upper_char" | "Char") => Some("u32".into()),
             ("std.text", "from_scalar") => Some("String".into()),
             ("std.text.Char", "check") => Some("Option<u32>".into()),
@@ -127,6 +134,10 @@ impl BloodCtx<'_> {
                 "load_u64_le" | "load_u64_be" | "find_byte3" | "find_byte2" | "find_byte",
             )
             | ("std.slice", "copy_bytes") => Some("u64".into()),
+            (_, "view") => {
+                let value = self.infer_expr_type(owner)?;
+                Some(value.strip_prefix("Box<")?.strip_suffix('>')?.to_owned())
+            }
             (_, "try_pop") => {
                 let value = self.infer_expr_type(owner)?;
                 let elem = value.strip_prefix("Vec<")?.strip_suffix('>')?;

@@ -79,6 +79,13 @@ impl BloodCtx<'_> {
         method: &str,
         args: &[(bool, bool, Expr)],
     ) -> Option<String> {
+        if let ("std.text", "show", [arg]) = (class, method, args) {
+            if let Some(ty) = self.infer_expr_type(&arg.2) {
+                if let Some(helper) = self.display_helper(&ty) {
+                    return Some(format!("{helper}({})", self.render_expr(&arg.2, None)));
+                }
+            }
+        }
         if class == "std.text" && matches!(method, "write_i64" | "i64_len") {
             self.declare("decimal_digits", include_str!("decimal_digits.slime"));
             self.declare("wide", include_str!("wide.slime"));

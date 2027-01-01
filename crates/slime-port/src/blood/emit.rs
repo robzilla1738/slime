@@ -4,6 +4,8 @@
 
 mod branches;
 mod attempts;
+mod display;
+mod receiver;
 mod json;
 mod buffers;
 mod intrinsics;
@@ -47,6 +49,8 @@ struct BloodCtx<'a> {
     mut_locals: BTreeSet<String>,
     mutable_methods: BTreeSet<String>,
     display_types: BTreeSet<String>,
+    projections: BTreeMap<String,receiver::Projection>,
+    derived_show: BTreeMap<String,display::Fields>,
     read_params: BTreeSet<String>,
     /// Local variable simplified types (e.g. `u32`, `u64`, `f32`, `Vec<f32>`, `ParticleSoA`).
     local_types: Vec<BTreeMap<String, String>>,
@@ -122,6 +126,8 @@ pub(super) fn emit_linked(
         error_union: None,
         mut_locals: BTreeSet::new(),
         display_types: BTreeSet::new(),
+        projections: receiver::discover(items()),
+        derived_show: BTreeMap::new(),
         mutable_methods: items().filter_map(|item| {
             let Item::Fn(f)=item else { return None };
             let (owner,method)=f.name.rsplit_once('.')?;
@@ -327,6 +333,9 @@ impl BloodCtx<'_> {
                     self.aggregates.insert(name.clone(),en.clone());
                 }
                 self.unit_hash(en);
+                if display::derives_show(&en.attrs) {
+                    self.derived_show.insert(name.clone(),display::Fields::Enum(en.variants.clone()));
+                }
                 for variant in &en.variants {
                     let id = safe_ident(&variant.name);
                     self.variants.entry(id.clone()).or_default().insert(name.clone());
@@ -340,6 +349,9 @@ impl BloodCtx<'_> {
             }
             Item::Struct(st) => {
                 self.index_layout(st,alias);
+                if display::derives_show(&st.attrs) {
+                    self.derived_show.insert(safe_ident(alias.unwrap_or(&st.name)),display::Fields::Struct(st.fields.clone()));
+                }
                 let defaults = st.fields.iter().filter_map(|field| {
                     field.default.as_ref().map(|expr| (field.name.clone(), expr.clone()))
                 }).collect();
@@ -441,7 +453,11 @@ impl BloodCtx<'_> {
             }
             Item::Fn(f) => {
                 self.em.flush_comments_before(f.line);
-                self.emit_fn(f, false);
+                if let Some(projection)=self.projections.get(&f.name).cloned(){
+                    self.emit_fn(&projection.helper,false);
+                } else {
+                    self.emit_fn(f, false);
+                }
             }
             Item::Const(c) => {
                 self.em.flush_comments_before(c.line);
@@ -977,7 +993,7 @@ impl BloodCtx<'_> {
                 }
                 if let Pattern::Ident(binding) = pat {
                     let id = safe_ident(binding);
-                    if self.bind_index_loan(&id, init, *line) || self.bind_range_choice(&id, init, *line) { return; }
+                    if self.bind_receiver_view(&id,init) || self.bind_index_loan(&id, init, *line) || self.bind_range_choice(&id, init, *line) { return; }
                     if let Expr::Array(values,_) = init {
                         if ty.is_none() && !self.mut_locals.contains(&id) {
                             if let Some((storage,refs))=self.text_row(&id, values) {
@@ -1347,7 +1363,7 @@ impl BloodCtx<'_> {
                     if parts.iter().any(|p|matches!(p,Expr::Is(..))) {
                         for part in &parts {
                             let c=if let Expr::Is(value,pat,_) = part {
-                                format!("let {} = {}",self.render_pattern(pat),self.render_expr(value,None))
+                                format!("let {} = {}",self.pattern_at(pat,self.infer_expr_type(value).as_deref()),self.render_expr(value,None))
                             } else { self.render_expr(part,Some("bool")) };
                             self.em.writeln(&format!("if {c} {{"));
                             self.em.indent+=1;
@@ -1363,7 +1379,7 @@ impl BloodCtx<'_> {
                     }
                 }
                 let c = if let Expr::Is(value, pat, _) = cond.as_ref() {
-                    format!("let {} = {}", self.render_pattern(pat), self.render_expr(value, None))
+                    format!("let {} = {}", self.pattern_at(pat,self.infer_expr_type(value).as_deref()), self.render_expr(value, None))
                 } else {
                     self.render_expr(cond, Some("bool"))
                 };
@@ -1614,6 +1630,10 @@ impl BloodCtx<'_> {
             Expr::Bool(_, _) => Some("bool".to_owned()),
             Expr::Str(_, _) => Some("str".into()),
             Expr::Format(..) => Some("String".into()),
+            Expr::Tuple(values,_) => {
+                let fields=values.iter().map(|v|self.infer_expr_type(v)).collect::<Option<Vec<_>>>()?;
+                Some(format!("({})",fields.join(", ")))
+            }
             Expr::Array(values, _) => values.iter().find_map(|v| self.infer_expr_type(v)).map(|ty| format!("[{ty}]")),
             Expr::Repeat(value, _, _) => self.infer_expr_type(value).map(|ty| format!("[{ty}]")),
             Expr::Catch(inner,..) | Expr::TryQ(inner, _) => {
@@ -2263,6 +2283,9 @@ impl BloodCtx<'_> {
                     }
                     let p = self.catch_pattern(&arm.pat,multi.as_deref());
                     let decoded_ty=if self.compact_text {"_BloodText"} else {"String"};
+                    let mut scope=BTreeMap::new();
+                    self.bind_record_fields(&arm.pat,None,&mut scope);
+                    self.local_types.push(scope);
                     let b = self.render_expr(&arm.body, decoded.then_some(decoded_ty));
                     let kind = match &arm.pat {
                         Pattern::Record { path, fields, rest: true } if (numeric || decoded) && fields.is_empty()
@@ -2270,6 +2293,7 @@ impl BloodCtx<'_> {
                         _ => None,
                     };
                     let guard = arm.guard.as_ref().map(|g| self.render_expr(g, Some("bool")));
+                    self.local_types.pop();
                     match kind {
                         Some("Overflow") => {
                             let and = guard.map(|g| format!(" && ({g})")).unwrap_or_default();
@@ -2291,7 +2315,7 @@ impl BloodCtx<'_> {
                 ..
             } => {
                 let c = if let Expr::Is(value,pat,_) = cond.as_ref() {
-                    format!("let {} = {}", self.render_pattern(pat),self.render_expr(value,None))
+                    format!("let {} = {}", self.pattern_at(pat,self.infer_expr_type(value).as_deref()),self.render_expr(value,None))
                 } else { self.render_expr(cond, Some("bool")) };
                 let mut scope=BTreeMap::new();
                 if let Expr::Is(value,pat,_) = cond.as_ref() {
@@ -2539,7 +2563,7 @@ impl BloodCtx<'_> {
             let ts: Vec<String> = type_args.iter().map(|t| self.fmt_type(t)).collect();
             format!(".<{}>", ts.join(", "))
         };
-        let call = format!("{callee_s}{ta}({})", out_args.join(", "));
+        let call = self.projected_call(callee,&out_args).unwrap_or_else(||format!("{callee_s}{ta}({})", out_args.join(", ")));
         if loans.is_empty() { call } else { format!("{{ {}\n{call} }}", loans.join("\n")) }
     }
 
@@ -2562,11 +2586,21 @@ impl BloodCtx<'_> {
             let mut parts=Vec::new();
             split_and(lhs,&mut parts);
             if parts.iter().any(|e|matches!(e,Expr::Is(..))) {
+                for part in &parts {
+                    let mut scope=BTreeMap::new();
+                    if let Expr::Is(scrut,pat,_)=part {
+                        let ty=self.infer_expr_type(scrut);
+                        bind_match_pat_type(pat,ty.as_deref(),&mut scope);
+                        self.bind_record_fields(pat,ty.as_deref(),&mut scope);
+                    }
+                    self.local_types.push(scope);
+                }
                 let mut cond=self.render_expr(rhs,Some("bool"));
                 for part in parts.into_iter().rev() {
+                    self.local_types.pop();
                     if let Expr::Is(scrut,pat,_)=part {
                         let subject=self.render_expr(scrut,None);
-                        let p=self.render_pattern(pat);
+                        let p=self.pattern_at(pat,self.infer_expr_type(scrut).as_deref());
                         cond=format!("(match {subject} {{ {p} => {cond}, _ => false }})");
                     } else {
                         let test=self.render_expr(part,Some("bool"));
