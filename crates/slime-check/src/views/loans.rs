@@ -947,7 +947,17 @@ impl<'a> LoanAnalyzer<'a> {
                         .expr_types
                         .get(&expr.id)
                         .is_some_and(|t| contains_return_view_in(self.hir, t));
-                self.collect_expr_loans(base, out, keep_self);
+                // A parameter can supply its own backing storage without
+                // a recorded upstream loan. Borrow only the selected field.
+                // Reborrowed records must still follow their original owners.
+                if keep_self
+                    && matches!(self.expr_types.get(&expr.id), Some(Ty::Str | Ty::Slice(_)))
+                    && extract_place_path(expr).is_some_and(|(root, _)| !self.loans_by_local.contains_key(&root))
+                {
+                    self.add_place_loan(expr, false, expr.span, out);
+                } else {
+                    self.collect_expr_loans(base, out, keep_self);
+                }
             }
             HirExprKind::Try(base) | HirExprKind::TypeApply { expr: base, .. } => {
                 self.collect_expr_loans(base, out, include_self_view);
