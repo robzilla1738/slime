@@ -3924,3 +3924,34 @@ test "restore final owned state on early return and error" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_carrier_views() {
+    let source = r#"namespace carrier_views
+@derive(Copy)
+pub struct RangeMark { pub lo:u64, pub hi:u64 }
+pub fn RangeMark.read(r:RangeMark, data:[u8]) -> [u8] { data[r.lo..r.hi] }
+pub fn choose(a:str, b:str, before:bool) -> view str { if before { a } else { b } }
+pub fn floor(n:u32) -> u32 { n.isqrt() }
+test "borrow either input and preserve integer boundaries" {
+    let bytes:[u8;3] = [4u8,9u8,8u8]
+    let r = RangeMark { lo:1u64, hi:3u64 }
+    assert r.read(bytes)[0] == 9u8
+    assert choose("good","bad",true) == "good"
+    assert choose("bad","good",false) == "good"
+    assert floor(81u32) == 9u32
+    assert (std.u64.MAX).isqrt() == 4_294_967_295
+}
+"#;
+    let dir = source_tree(
+        "carrier_views",
+        &[
+            ("package.blood", "Package { name: \"carrier_views\", caps: [] }\n"),
+            ("carrier_views.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
