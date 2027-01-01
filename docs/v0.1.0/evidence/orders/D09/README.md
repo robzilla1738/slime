@@ -2037,3 +2037,39 @@ The original Profile 0 alternative-reference checks matched in both
 containers (2.64 s), the locked check passed and 26 VM tests passed
 in 3.74 s. Driver 4,504,824 bytes (+304), build 47.67 s.
 Profiles 1 and 3 and scaled display dimensions remain open.
+
+## Font-aware canonical shaping and mark attachment
+
+Controls b7a24ac3, 0bf5cee0 and 496ed6fe. Implementation 1c1abd23
+and 5c9d758f. On 870611be the Arial ring composition control passed
+but Å plus a combining dot below yielded glyphs 99 and 1173 instead
+of 1188 and 2120. Georgia lacks positioning tables and also needs
+geometric attachment for the accents left after decomposition.
+
+macOS 27.3.1 arm64, Slime 0.0.10 release seed 44fc823d,
+Python 3.15.3 and HarfBuzz 15.2.0.
+
+```sh
+OUT=$(mktemp -d)
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+fonts=/System/Library/Fonts/Supplemental
+time python3 -B packages/media/tests/test_font_canonical.py "$MCLI" "$fonts/Arial.ttf" "$fonts/Georgia.ttf"
+time python3 -B packages/media/tests/test_script_marks.py "$MCLI" "$fonts/Arial.ttf"
+time python3 -B packages/media/tests/test_arabic_layout.py "$MCLI" "$fonts/Arial.ttf"
+time python3 -B packages/media/tests/test_font_shaping.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+All 44 shaping comparisons matched, including Arabic joining after
+recomposition. Eight exact or short budget checks passed (0.80 s
+combined). Marks, Arabic layout and shaping controls passed in 0.34,
+0.31 and 0.16 s respectively. Locked check and 26 VM tests passed
+(3.80 s VM). Native test driver built in 47.17 s at 4,571,432 bytes
+versus 4,521,272 on 7d7f617a (+1.11%, pending size qualification).
+Geometric attachment covers common above, below and attached marks
+in a left-to-right run with TrueType outlines and no GPOS. CFF
+attachment without GPOS, full bidirectional itemization and remaining
+contextual lookup types are open.
