@@ -3,30 +3,36 @@ use super::*;
 impl<'a> MirLowerCtx<'a> {
     // A value snapshot must reproduce every owned buffer. Never recurse
     // indefinitely or bit-copy a resource with its own destruction rules.
-    fn snapshot_supported(&self, ty: &Type, path: &mut Vec<Type>) -> bool {
+    fn snapshot_supported(&self, ty: &Type, path: &mut Vec<Type>, cycles: &mut Vec<Type>) -> bool {
         if self.module.is_type_copy(ty) {
             return true;
         }
-        if path.contains(ty) || self.module.is_type_linear(ty) {
+        if path.contains(ty) {
+            if !cycles.contains(ty) {
+                cycles.push(ty.clone());
+            }
+            return true;
+        }
+        if self.module.is_type_linear(ty) {
             return false;
         }
         path.push(ty.clone());
         let supported = match ty {
             Type::Table(id) => {
                 let table = &self.module.table_types[id.index()];
-                table.buffer.is_some() && self.snapshot_supported(&table.elem_ty, path)
+                table.buffer.is_some() && self.snapshot_supported(&table.elem_ty, path, cycles)
             }
             Type::Struct(id) => {
                 !self.module.user_drops.struct_drops.contains_key(id)
                     && !self.module.shared_structs.contains_key(id)
                     && !self.module.fat_ptr_structs.contains_key(id)
                     && self.module.structs[id.index()].fields.iter()
-                        .all(|field| self.snapshot_supported(&field.ty, path))
+                        .all(|field| self.snapshot_supported(&field.ty, path, cycles))
             }
-            Type::Tuple(types) => types.iter().all(|t| self.snapshot_supported(t, path)),
+            Type::Tuple(types) => types.iter().all(|t| self.snapshot_supported(t, path, cycles)),
             Type::Enum(id) => !self.module.user_drops.enum_drops.contains_key(id)
                 && self.module.enums[id.index()].variants.iter().flat_map(|v| &v.payload)
-                    .all(|field| self.snapshot_supported(field, path)),
+                    .all(|field| self.snapshot_supported(field, path, cycles)),
             _ => false,
         };
         path.pop();
@@ -269,7 +275,8 @@ impl<'a> MirLowerCtx<'a> {
                         });
                         bc.cur_block = some_bb;
                         let owned = self.module.type_needs_drop(&elem);
-                        if owned && !self.snapshot_supported(&elem, &mut Vec::new()) {
+                        let mut cycles = Vec::new();
+                        if owned && !self.snapshot_supported(&elem, &mut Vec::new(), &mut cycles) {
                             self.diagnostics.push(
                                 Diagnostic::error("this row cannot be independently copied by table.get")
                                     .with_code("E0401")
@@ -292,7 +299,8 @@ impl<'a> MirLowerCtx<'a> {
                             span,
                         });
                         let val_op = if owned {
-                            self.clone_place(bc, Place::local(val_tmp).deref(), &elem, span)
+                            let helpers = self.snapshot_helpers(cycles, span);
+                            self.clone_component(bc, Place::local(val_tmp).deref(), &elem, span, &helpers)
                         } else {
                             self.read_place_op(&bc.func, Place::local(val_tmp))
                         };

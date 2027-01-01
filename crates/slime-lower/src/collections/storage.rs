@@ -58,6 +58,7 @@ impl MirLowerCtx<'_> {
         id: ElemTypeId,
         out: LocalId,
         span: MirSpan,
+        helpers: &[(Type, FuncId)],
     ) {
         let storage = &self.module.table_types[id.index()];
         let elem = storage.elem_ty.clone();
@@ -72,7 +73,7 @@ impl MirLowerCtx<'_> {
         let view = self.buffer_view(b, source, false, span);
         let rows = Rows { at: Place::local(out), elem, table_id };
         b.dense_loop(n, span, |b, i| {
-            let value = self.clone_place(b, Place::local(view).index(i), &rows.elem, span);
+            let value = self.clone_component(b, Place::local(view).index(i), &rows.elem, span, helpers);
             rows.push(b, value, span);
         });
     }
