@@ -1142,3 +1142,53 @@ and 8/8 example paths.
 
 Higher-order combinators, precise projected moves, exact trap wording,
 all-target equivalence and guarded size and performance remain open.
+
+#### Running test declarations on the stage VM
+
+At `f53f21c3` the ordinary main control passed, while all five suite
+scenarios stopped with unknown command. `b91e4269` added package and text
+mode cases. `13e889dc` introduces test-only MIR lowering and an isolated
+frame for each test item, including duplicate names. A failed assertion
+or failed propagation unwinds cleanup and leaves later tests runnable.
+
+The runner accepts repeated substring filters, JSON and text reports,
+integer and boolean property inputs, seed and case count. For seed 17
+both compilers generated I32(-1268323936) and Bool(false) and reduced
+the first failing input to I32(0) and Bool(false). Tests compare the
+individual names, pass/fail and case counts of nine actual tests across
+varint_wire, hex_base64 and semver_ver with eight cases per property.
+
+On the same Darwin arm64 host and tools as the wrapped value proof, run
+from the repository root with SLIME set to the absolute Rust seed.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/runner/$d; done
+root=target/z03/runner
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/early_returns.py
+python3 -B compiler/tests/scoped_cleanup.py
+python3 -B compiler/tests/wrapped_values.py
+python3 -B compiler/tests/stage_testing.py
+```
+
+42 focused methods passed. Builds took 8.668, 3.963 and 3.468 seconds.
+The stage two and three C and binaries matched byte for byte. The stage
+two executable grew from 664,296 to 680,904 bytes and generated C grew
+from 1,860,454 to 1,893,608 bytes. Track the 16,608-byte increase for
+final qualification. The aggregate check at `af039691` passed 57/57
+standard library, 226/226 package and 8/8 example sources.
+
+Open work includes coverage-guided scheduling beyond the initial seeded
+cases, structured and floating inputs, replay recording, full shrinking,
+test attributes, non-VM backends and exact error locations. Unsupported
+property inputs fail explicitly. A broader execution probe also found
+missing checked_div, wrapping arithmetic, clamp, floor and higher-order
+calls. Guarded performance and cross-host size targets remain open.
