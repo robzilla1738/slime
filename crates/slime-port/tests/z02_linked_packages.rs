@@ -2343,3 +2343,40 @@ test "external harness controls the batch" {
         &["test", "driver.slime", "--no-record", "--backend", "jit"],
     );
 }
+
+#[test]
+fn blood_generic_edge_bounds_and_borrowed_visitor() {
+    let source = r#"
+namespace graph_walk
+pub struct Edge<N, E> { pub from: N, pub to: N, pub cost: E }
+pub fn make<N: Copy,E: Copy>(a:N,b:N,w:E) -> Edge<N,E> {
+    Edge<N,E> { from: a, to: b, cost: w }
+}
+pub fn same<N:Copy + Eq,E>(e: Edge<N,E>) -> bool {
+    e.from == e.to
+}
+pub fn walk(e: Edge<u64,u32>, visit: |u64| -> () from { visit }) {
+    visit(e.from)
+    visit(e.to)
+}
+test "generic edge identity and visitor state" {
+    let edge = make(3u64,19u64,5u32)
+    assert !same(edge)
+    assert same(make(71u64,71u64,2u8))
+    let total=0u64
+    walk(edge) { n => total += n }
+    assert total == 22
+}
+"#;
+    let dir = source_tree(
+        "graph_edge",
+        &[
+            ("package.blood", "Package { name: \"graph_walk\", caps: [] }\n"),
+            ("walk.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
