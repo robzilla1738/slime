@@ -1,0 +1,47 @@
+//! Mix interleaved signed PCM frames through a rectangular matrix. Supply the input channel count and a row of signed Q15 coefficients for each output channel. Each dot product truncates toward zero and saturates to i16. Returns scalar samples written. Discard partial output on accumulation overflow.
+
+@copy
+pub enum ChannelMatrixError {
+    Overflow,
+    InvalidShape,
+    Capacity,
+}
+
+@no_alloc
+pub fn mix(src: [i16], channels: usize, weights: [i16], mut dst: [i16]) -> Result<usize, ChannelMatrixError> {
+    if channels == 0usize || weights.len() == 0usize ||
+        src.len()%channels != 0usize || weights.len()%channels != 0usize {
+        return Err(.InvalidShape)
+    }
+    let rows = weights.len()/channels
+    let frames = src.len()/channels
+    if frames > dst.len()/rows { return Err(.Capacity) }
+    for frame in 0usize..frames {
+        for row in 0usize..rows {
+            let mut sum = 0i64
+            for col in 0usize..channels {
+                let term = src[frame*channels+col].to_i64()*weights[row*channels+col].to_i64()
+                let Some(next) = sum.checked_add(term) else { return Err(.Overflow) }
+                sum = next
+            }
+            let x = sum/32768i64
+            dst[frame*rows+row] = if x < -32768i64 { -32768i16 } else if x > 32767i64 { 32767i16 } else { x.to_i16() }
+        }
+    }
+    Ok(frames*rows)
+}
+
+test "example" {
+    let mut mono = [0i16; 2]
+    assert mix([4i16,6i16,-9i16,1i16], 2usize, [16384i16,16384i16], mut mono)? == 2usize
+    assert mono[0usize] == 5i16 && mono[1usize] == -4i16
+}
+
+test "boundaries" {
+    let mut y = [0i16; 1]
+    assert mix([1i16], 0usize, [1i16], mut y).is_err()
+    assert mix([1i16], 2usize, [1i16], mut y).is_err()
+    assert mix([1i16], 1usize, [1i16; 2], mut y).is_err()
+    assert mix([-32768i16; 2], 2usize, [-32768i16; 2], mut y)? == 1usize
+    assert y[0usize] == 32767i16
+}

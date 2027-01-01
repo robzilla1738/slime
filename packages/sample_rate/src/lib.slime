@@ -1,0 +1,45 @@
+//! Linearly interpolate signed PCM between two nonzero u32 sampling rates. Emit only instants up to and including the last sample, truncating fractions toward zero. Returns output samples. Discard partial output on error. Apply a separate low-pass filter before downsampling.
+
+@copy
+pub enum SampleRateError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn resample(src: [i16], input_rate: u32, output_rate: u32, mut dst: [i16]) -> Result<usize, SampleRateError> {
+    if input_rate == 0u32 || output_rate == 0u32 { return Err(.InvalidInput) }
+    let mut index = 0usize
+    let mut phase = 0u64
+    let denom = output_rate.to_u64()
+    let mut count = 0usize
+    while index < src.len() {
+        if index+1usize == src.len() && phase != 0u64 { break }
+        if count == dst.len() { return Err(.Capacity) }
+        let mut sum = src[index].to_i64() * (denom-phase).to_i64()
+        if phase > 0u64 { sum += src[index+1usize].to_i64() * phase.to_i64() }
+        dst[count] = (sum / denom.to_i64()).to_i16()
+        count += 1usize
+        phase += input_rate.to_u64()
+        let step = (phase/denom).to_usize()
+        if step >= src.len()-index { break }
+        index += step
+        phase = phase%denom
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut out = [0i16; 3]
+    assert resample([-11i16,4i16], 1u32, 2u32, mut out)? == 3usize
+    assert out[1usize] == -3i16 && out[2usize] == 4i16
+}
+
+test "boundaries" {
+    let mut y = [0i16; 1]
+    assert resample([0i16; 0], 1u32, 1u32, mut y)? == 0usize
+    assert resample([0i16], 0u32, 1u32, mut y).is_err()
+    assert resample([0i16; 2], 1u32, 2u32, mut y).is_err()
+    assert resample([-32768i16,2i16], 4294967295u32, 1u32, mut y)? == 1usize
+    assert y[0usize] == -32768i16
+}
