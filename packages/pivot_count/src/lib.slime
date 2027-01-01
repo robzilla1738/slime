@@ -1,0 +1,37 @@
+//! Build a row-major contingency table for paired zero-based category codes. Supply dimensions and one output slot per cell. Returns cells written, including zeros for absent pairs. Validates lengths, product, codes and capacity before clearing only the result region. Linear time in observations plus cells.
+
+@copy
+pub enum PivotCountError {
+    Overflow,
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn tabulate(rows: [usize], cols: [usize], height: usize, width: usize, mut out: [usize]) -> Result<usize, PivotCountError> {
+    if rows.len() != cols.len() { return Err(.InvalidShape) }
+    let Some(n) = height.checked_mul(width) else { return Err(.Overflow) }
+    if n > out.len() { return Err(.Capacity) }
+    for i in 0usize..rows.len() {
+        if rows[i] >= height || cols[i] >= width { return Err(.InvalidInput) }
+    }
+    for i in 0usize..n { out[i] = 0usize }
+    for i in 0usize..rows.len() {
+        out[rows[i] * width + cols[i]] += 1usize
+    }
+    Ok(n)
+}
+
+test "example" {
+    let mut cells = [9usize; 4]
+    assert tabulate([0usize, 1usize, 1usize], [1usize, 0usize, 0usize], 2usize, 2usize, mut cells)? == 4usize
+    assert cells[0usize] == 0usize && cells[1usize] == 1usize && cells[2usize] == 2usize
+}
+
+test "boundaries" {
+    let mut out = [5usize; 1]
+    assert tabulate([0usize], [1usize], 1usize, 1usize, mut out).is_err()
+    assert tabulate([0usize], [0usize], 1usize, 2usize, mut out).is_err()
+    assert out[0usize] == 5usize
+}

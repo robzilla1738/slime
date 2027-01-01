@@ -3491,6 +3491,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/column_order/slime.toml",
+      "name": "column_order",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/component_map/slime.toml",
       "name": "component_map",
       "raw_edition": "0.5",
@@ -3545,6 +3558,19 @@
       "links": [],
       "manifest": "packages/csi_filter/slime.toml",
       "name": "csi_filter",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/csr_transpose/slime.toml",
+      "name": "csr_transpose",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -3842,6 +3868,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/fair_share/slime.toml",
+      "name": "fair_share",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/fenwick_tree/slime.toml",
       "name": "fenwick_tree",
       "raw_edition": "0.5",
@@ -3961,6 +4000,19 @@
       "links": [],
       "manifest": "packages/gray_morphology/slime.toml",
       "name": "gray_morphology",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/group_sum/slime.toml",
+      "name": "group_sum",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4104,6 +4156,19 @@
       "links": [],
       "manifest": "packages/intel_hex/slime.toml",
       "name": "intel_hex",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/interval_depth/slime.toml",
+      "name": "interval_depth",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4479,6 +4544,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/nearest_fill/slime.toml",
+      "name": "nearest_fill",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/netstring/slime.toml",
       "name": "netstring",
       "raw_edition": "0.5",
@@ -4555,6 +4633,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/outer_join/slime.toml",
+      "name": "outer_join",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/owned_index/slime.toml",
@@ -4585,6 +4676,19 @@
       "links": [],
       "manifest": "packages/palindrome/slime.toml",
       "name": "palindrome",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/partition_rank/slime.toml",
+      "name": "partition_rank",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4689,6 +4793,19 @@
       "links": [],
       "manifest": "packages/permutation/slime.toml",
       "name": "permutation",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/pivot_count/slime.toml",
+      "name": "pivot_count",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4806,6 +4923,19 @@
       "links": [],
       "manifest": "packages/radix_sort/slime.toml",
       "name": "radix_sort",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/range_join/slime.toml",
+      "name": "range_join",
       "raw_edition": "0.5",
       "targets": [
         "native",

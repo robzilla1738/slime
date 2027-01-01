@@ -1,0 +1,47 @@
+//! Replace missing i32 observations by the nearest valid index. A parallel u8 mask must contain only zero (missing) and one (present). Ties choose the earlier sample. Empty input succeeds, a nonempty all-missing series fails. Returns entries written after validating all inputs. Linear time.
+
+@copy
+pub enum NearestFillError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn fill(values: [i32], valid: [u8], mut out: [i32]) -> Result<usize, NearestFillError> {
+    let n = values.len()
+    if valid.len() != n { return Err(.InvalidShape) }
+    if out.len() < n { return Err(.Capacity) }
+    let mut prev = n
+    for i in 0usize..n {
+        if valid[i] > 1u8 { return Err(.InvalidInput) }
+        if prev == n && valid[i] == 1u8 { prev = i }
+    }
+    if n > 0usize && prev == n { return Err(.InvalidInput) }
+    let mut next = prev
+    for i in 0usize..n {
+        if i == next {
+            prev = next
+            next += 1usize
+            while next < n && valid[next] == 0u8 { next += 1usize }
+        }
+        let earlier = i <= prev || next == n || i - prev <= next - i
+        out[i] = if earlier { values[prev] } else { values[next] }
+    }
+    Ok(n)
+}
+
+test "example" {
+    let mut out = [0i32; 3]
+    assert fill([8i32, 0i32, 3i32], [1u8, 0u8, 1u8], mut out)? == 3usize
+    assert out[1usize] == 8i32
+}
+
+test "boundaries" {
+    let mut out = [6i32; 2]
+    assert fill([1i32, 2i32], [0u8, 0u8], mut out).is_err()
+    assert fill([1i32, 2i32], [1u8, 2u8], mut out).is_err()
+    assert out[0usize] == 6i32
+    assert fill([1i32, 2i32], [0u8, 1u8], mut out)? == 2usize
+    assert out[0usize] == 2i32
+}
