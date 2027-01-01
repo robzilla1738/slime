@@ -4207,3 +4207,31 @@ test "long repeated prefixes stay bounded with no scratch allocation" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_linear_scan() {
+    let source = r#"namespace linear_scan
+@budget(max_steps: 500_000, max_heap_allocs: 0)
+pub fn locate(data:[u8], what:[u8]) -> u64 {
+    std.bytes.find(data,0u64,data.len(),what)
+}
+test "non-periodic suffix cannot trigger repeated scans" {
+    let bytes=Vec.filled(2039u64,0xffu8)
+    let target=Vec.filled(503u64,0xffu8)
+    assert locate(bytes.view_of(),target.view_of()) == 0u64
+    target[502u64] = 0u8
+    assert locate(bytes.view_of(),target.view_of()) == 2039u64
+}
+"#;
+    let dir = source_tree(
+        "linear_scan",
+        &[
+            ("package.blood", "Package { name: \"linear_scan\", caps: [] }\n"),
+            ("linear_scan.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
