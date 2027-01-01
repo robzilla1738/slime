@@ -1,6 +1,6 @@
 //! Recursive-descent + Pratt parser for Go source files.
 
-use crate::go::ast::{Decl, Expr, Field, FuncDecl, GoFile, GoType, Stmt, SwitchCase, TypeDecl};
+use crate::go::ast::{Decl, Expr, Field, FuncDecl, GoFile, GoType, Stmt, SwitchCase, TypeDecl, VarSpec};
 use crate::go::lex::{TokKind, Token};
 
 type ParseErr = (usize, String);
@@ -32,7 +32,13 @@ pub fn parse(toks: &[Token]) -> Result<GoFile, (usize, String)> {
         } else if p.eat_kw("const") {
             p.parse_const_decl(&mut file.decls)?;
         } else if p.eat_kw("var") {
-            p.parse_var_decl(&mut file.decls)?;
+            for spec in p.parse_var_decl()? {
+                for (i, name) in spec.names.into_iter().enumerate() {
+                    file.decls.push(Decl::Var {
+                        name, ty: spec.ty.clone(), init: spec.values.get(i).cloned(), line: spec.line,
+                    });
+                }
+            }
         } else if p.eat_kw("func") {
             file.decls.push(Decl::Func(p.parse_func()?));
         } else {
@@ -281,24 +287,25 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_var_decl(&mut self, out: &mut Vec<Decl>) -> Result<(), (usize, String)> {
+    fn parse_var_decl(&mut self) -> Result<Vec<VarSpec>, ParseErr> {
+        let mut out = Vec::new();
         if self.eat_sym("(") {
             while !self.is_eof() && !self.check_sym(")") {
                 self.skip_semis();
                 if self.check_sym(")") {
                     break;
                 }
-                self.parse_one_var(out)?;
+                out.push(self.parse_one_var()?);
                 self.skip_semis();
             }
             self.expect_sym(")")?;
         } else {
-            self.parse_one_var(out)?;
+            out.push(self.parse_one_var()?);
         }
-        Ok(())
+        Ok(out)
     }
 
-    fn parse_one_var(&mut self, out: &mut Vec<Decl>) -> Result<(), (usize, String)> {
+    fn parse_one_var(&mut self) -> Result<VarSpec, ParseErr> {
         let line = self.line();
         let mut names = vec![self.expect_ident()?];
         while self.eat_sym(",") {
@@ -314,15 +321,13 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
-        for (idx, name) in names.into_iter().enumerate() {
-            out.push(Decl::Var {
-                name,
-                ty: ty.clone(),
-                init: inits.get(idx).cloned(),
-                line,
-            });
+        if ty.is_none() && inits.is_empty() {
+            return Err((line, "expected variable type or initializer".to_owned()));
         }
-        Ok(())
+        if inits.len() > 1 && inits.len() != names.len() {
+            return Err((line, "variable initializer count mismatch".to_owned()));
+        }
+        Ok(VarSpec { names, ty, values: inits, line })
     }
 
     fn parse_func(&mut self) -> Result<FuncDecl, (usize, String)> {
@@ -602,11 +607,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Block(self.parse_block()?, line));
         }
         if self.eat_kw("var") {
-            let mut decls = Vec::new();
-            self.parse_one_var(&mut decls)?;
-            if let Some(Decl::Var { name, ty, init, line }) = decls.into_iter().next() {
-                return Ok(Stmt::Var { name, ty, init, line });
-            }
+            return self.parse_var_decl().map(Stmt::Var);
         }
         if self.eat_kw("if") {
             return self.parse_if(line);

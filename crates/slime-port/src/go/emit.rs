@@ -470,7 +470,7 @@ impl GoCtx {
 
     // Go evaluates all right-hand sides once before writing any destination,
     // including the reused names of a mixed short declaration.
-    fn emit_parallel(&mut self, names: &[String], declared: &[bool], rhs: &[Expr], line: usize) {
+    fn emit_parallel(&mut self, names: &[String], declared: &[bool], rhs: &[Expr], line: usize, explicit: Option<&str>) {
         if rhs.len() != 1 && rhs.len() != names.len() {
             self.em.diag("M_GO_ASSIGN_ARITY", line, "parallel assignment count mismatch");
             return;
@@ -501,7 +501,9 @@ impl GoCtx {
             self.em.writeln(&format!("let ({}) = {value}", temps.join(", ")));
         } else {
             for (i, expr) in rhs.iter().enumerate() {
-                let ty = if declared[i] {
+                let ty = if let Some(t) = explicit {
+                    Some(t.to_owned())
+                } else if declared[i] {
                     self.binding_type(expr)
                 } else {
                     self.lookup_type(&names[i])
@@ -516,10 +518,12 @@ impl GoCtx {
                 continue;
             }
             if declared[i] {
-                if let Some(Some(ty)) = types.get(i) {
-                    self.bind_local(name, ty.clone());
+                if let Some(ty) = explicit.or_else(|| types.get(i).and_then(Option::as_deref)) {
+                    self.bind_local(name, ty.to_owned());
+                    self.em.writeln(&format!("let mut {name}: {ty} = {}", temps[i]));
+                } else {
+                    self.em.writeln(&format!("let mut {name} = {}", temps[i]));
                 }
-                self.em.writeln(&format!("let mut {name} = {}", temps[i]));
             } else {
                 self.em.writeln(&format!("{name} = {}", temps[i]));
             }
@@ -546,28 +550,35 @@ impl GoCtx {
                         .iter()
                         .map(|n| !self.local_types.last().is_some_and(|s| s.contains_key(n)))
                         .collect::<Vec<_>>();
-                    self.emit_parallel(&names, &declared, rhs, *line);
+                    self.emit_parallel(&names, &declared, rhs, *line, None);
                 }
             }
-            Stmt::Var {
-                name,
-                ty,
-                init,
-                line,
-            } => {
-                self.em.flush_comments_before(*line);
-                let sname = safe_ident(name);
-                let ts = ty
-                    .as_ref()
-                    .map(map_go_type)
-                    .or_else(|| init.as_ref().and_then(|e| self.infer_expr_type(e)))
-                    .unwrap_or_else(|| "i64".to_owned());
-                let vs = init
-                    .as_ref()
-                    .map(|e| self.render_expr(e, Some(&ts)))
-                    .unwrap_or_else(|| go_default_value(&ts));
-                self.bind_local(&sname, ts.clone());
-                self.em.writeln(&format!("let mut {sname}: {ts} = {vs}"));
+            Stmt::Var(specs) => {
+                for spec in specs {
+                    self.em.flush_comments_before(spec.line);
+                    let ty = spec.ty.as_ref().map(map_go_type);
+                    let names = spec.names.iter().map(|n| safe_ident(n)).collect::<Vec<_>>();
+                    if names.len() > 1 && !spec.values.is_empty() {
+                        self.emit_parallel(&names, &vec![true; names.len()], &spec.values, spec.line, ty.as_deref());
+                        continue;
+                    }
+                    for name in names {
+                        let init = spec.values.first();
+                        let ty = ty.clone().or_else(|| init.and_then(|expr| self.binding_type(expr)));
+                        let value = match init {
+                            Some(expr) => self.render_expr(expr, ty.as_deref()),
+                            None => go_default_value(ty.as_deref().expect("var without initializer has a type")),
+                        };
+                        if name == "_" {
+                            self.em.writeln(&format!("let _ = {value}"));
+                        } else if let Some(t) = ty {
+                            self.em.writeln(&format!("let mut {name}: {t} = {value}"));
+                            self.bind_local(&name, t);
+                        } else {
+                            self.em.writeln(&format!("let mut {name} = {value}"));
+                        }
+                    }
+                }
             }
             Stmt::Assign { lhs, op, rhs, line } => {
                 self.em.flush_comments_before(*line);
@@ -615,7 +626,7 @@ impl GoCtx {
                         self.em.diag("M_GO_ASSIGN_PLACE", *line, "parallel assignment requires stabilizing indexed or indirect destinations");
                     }
                     let names = lhs.iter().map(|e| self.render_expr(e, None)).collect::<Vec<_>>();
-                    self.emit_parallel(&names, &vec![false; names.len()], rhs, *line);
+                    self.emit_parallel(&names, &vec![false; names.len()], rhs, *line, None);
                 }
             }
             Stmt::IncDec(expr, is_inc, line) => {
