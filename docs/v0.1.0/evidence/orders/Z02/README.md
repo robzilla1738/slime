@@ -1606,3 +1606,79 @@ cargo build --offline --locked -p slime-port
 "${CARGO_TARGET_DIR:-target}/debug/slime-port" file "$REVIEW/crates/slime-port/tests/review_ranges.blood" -o "$OUT/review.slime" --json
 for b in vm jit; do "$SLIME_BIN" test "$OUT/review.slime" --no-record --backend "$b"; done
 ```
+
+## January 1 · Whole Diff package execution
+
+Reader `2c879a23`, optimized Slime `3fc6c340`, Blood 0.0.27, Rust 1.100.1,
+LLVM 23.1.8 and Darwin arm64 27.3. Use the MIT-licensed source tree
+and manifest from the preceding Diff section. The package's own manifest
+does not restate the repository license. Set `ENGINE_TREE` to a clean
+checkout of the indicated Slime revision and `OUT` to a scratch directory.
+
+The previous port had 123 diagnostics. The reader now preserves UTF-8
+ownership and spills, typed shared handles with deferred return on
+success and failure, enum constructors, slice origins, scoped generic
+dispatch and dependent reads before moves or loans. It emits synchronous
+step caps, retaining a review obligation when worker execution may cross
+the limit's scope. The [Unicode 18 data](graphemes.md) supports byte
+boundaries and cell widths. Both local engines of Blood 0.0.27 and the
+tagged source at `635fdfc3` count Thai กำ as one cell. The newer package
+source revision widens Thai and Lao sequences in its standard library.
+The comparison pins the actual executable's behavior.
+
+The first translated run passed 149 of 150. Repeated prefixes exhausted
+the original edit search step allowance. Probe `0e388290` trapped in VM
+and JIT with a 503-byte needle. The two-way search now uses a critical
+factorization and retains the known overlapping prefix. The same budget
+and no-allocation check pass. Every binary 8-byte window against every
+binary pattern of length 0 through 5 matched a direct reference on each
+of VM, JIT, native and Wasm (16,128 comparisons per engine). A corpus
+scan exposed incorrect implicit origins for borrowed methods on Copy
+records. Probe `2bf3572d` and MessagePack pass after `7d1b3569`.
+
+```sh
+export BLOOD_JOBS=2 BLOOD_NO_VERDICT_CACHE=1
+(cd "$ENGINE_TREE" && CARGO_TARGET_DIR="$ENGINE_TREE/target" cargo build --locked --offline --release -p slime-cli)
+export SLIME_BIN="$ENGINE_TREE/target/release/slime"
+cargo build --locked --offline --release -p slime-port
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+cargo test --locked --offline -p slime-port --test z02_linked_packages blood_
+cargo test --locked --offline -p slime-port --test z02_function_caps
+export PORT="${CARGO_TARGET_DIR:-target}/release/slime-port"
+mkdir -p "$OUT/source" "$OUT/ports"
+pin=b3b3ac58df3326d9992321c99a4e23195970d8d3
+paths=$(python3 -c 'import json; print(" ".join(x["path"] for x in json.load(open("docs/v0.1.0/evidence/orders/Z02/open20_manifest.json"))["blood"]))')
+git -C "$BLOOD_SRC" archive "$pin" LICENSE $paths | tar -x -C "$OUT/source"
+for src in "$OUT/source/pkg/"*; do
+    dst="$OUT/ports/$(basename "$src")"
+    "$PORT" pkg blood "$src" -o "$dst" --json >"$dst.json"
+    "$SLIME_BIN" check "$dst" --json >"$dst.check" || echo "incomplete $dst"
+done
+for p in diff msgpack; do
+    "$SLIME_BIN" test "$OUT/ports/$p" --backend jit --no-record --json --jobs 2 >"$OUT/$p.jit"
+done
+cat crates/slime-port/src/blood/emit/scan.slime crates/slime-port/tests/byte_windows.slime >"$OUT/windows.slime"
+for b in vm jit native; do "$SLIME_BIN" run "$OUT/windows.slime" --no-record --backend "$b" --json; done
+"$SLIME_BIN" build "$OUT/windows.slime" --target wasm -o "$OUT/windows-wasm"
+node -e 'const api=new WebAssembly.Instance(new WebAssembly.Module(require("fs").readFileSync(process.argv[1]))).exports; if(api.main() || new DataView(api.memory.buffer).getUint32(api.__slime_trap_code.value,true)) process.exit(1)' "$OUT/windows-wasm/windows.wasm"
+wc -c "$PORT" "$OUT/ports/diff/src/align.slime"
+shasum -a 256 "$OUT/ports/diff/src/align.slime" "$OUT/diff.jit" "$OUT/msgpack.jit"
+```
+
+Diff translated all 23 files, 359 functions, 150 tests and 852 comments
+with zero outstanding reader obligations. All 150 JIT tests passed in
+38.17 s, including both generated property campaigns. The upstream runs
+above produced 149 default and 148 forced-native verdicts. The quadratic
+oracle crossing the sparse trace threshold still lacks a Blood verdict.
+MessagePack passed 92/92 in 4.81 s. The 92 linked Blood checks passed in
+54.30 s, both step-cap checks passed and strict lint passed. The release
+reader built in 21.39 s and grew from 2,620,720 to 2,707,552 bytes
+(+3.31%). Size qualification stays open. The twenty-package comparison
+now has 12 clean package checks. CSV, JSON-RPC, JWT, k-means, KV, log,
+math and Merkle remain incomplete. Full Z02 qualification remains open.
+
+The translated Diff module was 724,140 bytes. SHA-256 values in command
+order (raw JIT reports include run-specific paths and durations) were
+`847ae06d90c94f8db2ac48d00c6fc359f3f8a91fabb2e340b8e5e78b14efa833`,
+`c02af90c9bd348bc1b98486105628c56ef12f4b2a7a74c0ba3e27b2805e73cd5` and
+`82c0c829901c94e1a250d500f9a7a9dc5a24e460cc5423dae4577d14abe5ed43`.

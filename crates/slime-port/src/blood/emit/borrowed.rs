@@ -69,6 +69,14 @@ impl Methods {
         }
     }
 
+    pub(super) fn has_bound(&self, name: &str, bound: &str) -> bool {
+        self.bounds.get(name).is_some_and(|bounds| {
+            bounds
+                .iter()
+                .any(|ty| ty == bound || ty.split_once('<').is_some_and(|(base, _)| base == bound))
+        })
+    }
+
     fn projected(&self, owner: &str, method: &str) -> Option<String> {
         let (name, types) = split_application(owner)?;
         let index = self.projections.get(&(name.into(), method.into()))?;

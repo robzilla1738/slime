@@ -1,0 +1,17 @@
+
+// Search only interior windows of a periodic text with a split UTF-8 tail.
+fn main() -> i32 {
+    let bytes = "λκαλκαλκαλκαλκαλκβλκαλκαλκαλκα".as_bytes()
+    let pattern = "λκαλκαλκβ".as_bytes()
+    let mut windows = 0usize
+    for i in 0usize..(bytes.len() + 1usize) {
+        for j in i..(bytes.len() + 1usize) {
+            let expected = if i <= 18usize && j >= 36usize { 18usize } else { j }
+            let got = _blood_find_bytes(bytes, i.to_u64(), j.to_u64(), pattern)
+            if got != expected.to_u64() { return 1i32 }
+            windows += 1usize
+        }
+    }
+    if windows != 1891usize { return 2i32 }
+    0i32
+}

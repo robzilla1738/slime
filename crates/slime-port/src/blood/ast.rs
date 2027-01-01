@@ -7,6 +7,8 @@ pub struct BloodFile {
     pub namespace: Option<Vec<String>>,
     /// Top-level items in source order.
     pub items: Vec<Item>,
+    /// Package may enter asynchronous code while a step bound is active.
+    pub uses_workers: bool,
 }
 
 /// An attribute attached to a declaration (e.g. `@derive(Copy, std.SoA)`, `@overflow(wrap)`).

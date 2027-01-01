@@ -22,7 +22,10 @@ pub fn parse(toks: &[Token]) -> Result<BloodFile, (usize, String)> {
         pos: 0,
         pending_gt: false,
     };
-    let mut file = BloodFile::default();
+    let mut file = BloodFile {
+        uses_workers: may_start_worker(toks),
+        ..BloodFile::default()
+    };
     while !p.is_eof() {
         if p.eat_sym(";") {
             continue;
@@ -39,6 +42,19 @@ pub fn parse(toks: &[Token]) -> Result<BloodFile, (usize, String)> {
         file.items.push(p.parse_item()?);
     }
     Ok(file)
+}
+
+// Keep the obligation if a callee, callback or interpolated expression
+// may start a worker. String contents and comments are not executable.
+fn may_start_worker(tokens: &[Token]) -> bool {
+    tokens.iter().any(|token| match &token.kind {
+        TokKind::Ident(name) => matches!(name.as_str(),
+            "spawn" | "async" | "await" | "parallel" | "fiber" | "fibers"
+            | "worker" | "workers" | "thread" | "threads" | "task" | "tasks")
+            || name.starts_with("fiber_"),
+        TokKind::Format(parts, _) => parts.iter().any(|(_, expr)| may_start_worker(expr)),
+        _ => false,
+    })
 }
 
 impl<'a> Parser<'a> {

@@ -77,6 +77,9 @@ impl BloodCtx<'_> {
         };
         let class = path(owner);
         let class = class.as_deref().unwrap_or_default();
+        if method == "isqrt" && !class.starts_with("std.") {
+            return self.infer_expr_type(owner);
+        }
         if class == "std.bigint.BigInt" {
             return Some("BigInt".into());
         }
@@ -127,6 +130,8 @@ impl BloodCtx<'_> {
                 Some("Result<f32, _BloodNumError>".into())
             }
             ("std.num", "parse_u64") => Some("Result<u64, _BloodNumError>".into()),
+            ("std.text", "next_grapheme_bytes" | "grapheme_width") => Some("u64".into()),
+            ("std.text", "cmp") => Some("Ordering".into()),
             ("std.text", "with_capacity") if self.compact_text => Some("_BloodText".into()),
             ("std.text", "with_capacity") => Some("String".into()),
             (_, "to_str" | "into_str")
@@ -386,13 +391,21 @@ impl BloodCtx<'_> {
                 self.render_expr(b, None)
             ));
         }
-        if let (
-            "std.u8" | "std.u16" | "std.u32" | "std.u64",
-            operation @ ("trailing_zeros" | "isqrt"),
-            [(_, _, value)],
-        ) = (class, method, args)
-        {
-            let ty = &class[4..];
+        let integer_input = match (class, method, args) {
+            (
+                "std.u8" | "std.u16" | "std.u32" | "std.u64",
+                "trailing_zeros" | "isqrt",
+                [(_, _, value)],
+            ) => Some((class[4..].to_string(), value)),
+            (_, "isqrt", []) => self
+                .infer_expr_type(owner)
+                .filter(|ty| matches!(ty.as_str(), "u8" | "u16" | "u32" | "u64"))
+                .map(|ty| (ty, owner.as_ref())),
+            _ => None,
+        };
+        if let Some((ty, value)) = integer_input {
+            let ty = ty.as_str();
+            let operation = method;
             let input = self.render_expr(value, Some(ty));
             if operation == "trailing_zeros" && ty != "u64" {
                 return Some(format!("({input}).trailing_zeros().to_{ty}()"));
@@ -526,6 +539,40 @@ impl BloodCtx<'_> {
                     "_blood_then({}, {})",
                     self.render_expr(owner, None),
                     self.render_expr(&other.2, None)
+                ));
+            }
+        }
+        if let ("std.text", "cmp", [a, b]) = (class, method, args) {
+            self.declare(
+                "ordering",
+                "@copy
+pub enum Ordering { Less, Equal, Greater }",
+            );
+            self.declare(
+                "text_compare",
+                "fn _blood_text_compare(a: str,b:str) -> Ordering {
+    let order = a.cmp(b)
+    if order < 0i32 { .Less } else if order > 0i32 { .Greater } else { .Equal }
+}",
+            );
+            return Some(format!(
+                "_blood_text_compare({}, {})",
+                self.render_expr(&a.2, Some("str")),
+                self.render_expr(&b.2, Some("str"))
+            ));
+        }
+        if let ("insert" | "contains_str", [key]) = (method, args) {
+            if self.infer_expr_type(owner).as_deref() == Some("Set<String>") {
+                let op = if method == "insert" {
+                    "insert"
+                } else {
+                    "contains"
+                };
+                let ty = if op == "insert" { "String" } else { "str" };
+                return Some(format!(
+                    "{}.{op}({})",
+                    self.render_expr(owner, None),
+                    self.render_expr(&key.2, Some(ty))
                 ));
             }
         }
@@ -897,6 +944,20 @@ impl BloodCtx<'_> {
 }",
                 );
                 return Some(format!("_blood_zeroed({})", self.render_as_usize(&n.2)));
+            }
+            ("std.test", "assert_eq_str", [label, got, want]) => {
+                self.declare(
+                    "assert_eq_str",
+                    "fn _blood_assert_eq_str(label: str, actual: str, expected: str) {
+    assert actual == expected, label
+}",
+                );
+                return Some(format!(
+                    "_blood_assert_eq_str({}, {}, {})",
+                    self.render_expr(&label.2, Some("str")),
+                    self.render_expr(&got.2, Some("str")),
+                    self.render_expr(&want.2, Some("str"))
+                ));
             }
             ("std.test", "fail_msg", [msg]) => {
                 return Some(format!(
@@ -1492,7 +1553,7 @@ impl BloodCtx<'_> {
                 self.render_as_usize(&at.2),
                 self.render_expr(&v.2, Some("u8"))
             )),
-            ("reserve", [n]) => Some(format!("{recv}.reserve({})", self.render_as_usize(&n.2))),
+            ("reserve", [n]) => Some(self.buffer_size_call(owner, method, &n.2)),
             ("push_bytes", [b]) => {
                 self.declare(
                     method,

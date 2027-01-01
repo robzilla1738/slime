@@ -32,7 +32,7 @@ impl View {
 
 // Values may read a receiver that Blood reserves for mutation at call
 // entry. Nested calls must finish in source order before Slime borrows it.
-fn reads_owner(expr: &Expr, owner: &str) -> bool {
+pub(super) fn reads_owner(expr: &Expr, owner: &str) -> bool {
     match expr {
         Expr::Ident(name, _) => name == owner,
         Expr::Field(base, ..) | Expr::Paren(base, _) | Expr::Unary(_, base, _) => {
@@ -50,6 +50,28 @@ fn reads_owner(expr: &Expr, owner: &str) -> bool {
 }
 
 impl BloodCtx<'_> {
+    pub(super) fn buffer_size_call(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        count: &Expr,
+    ) -> String {
+        let target = self.render_expr(receiver, None);
+        let size = self.render_as_usize(count);
+        // A plain receiver path has no observable evaluation effects.
+        // Stage computed sizes unconditionally, including reads hidden in
+        // branch bodies or an alias. Leave effectful receivers in place.
+        if path(receiver).is_some() && !matches!(count, Expr::Int(..) | Expr::Ident(..)) {
+            let mut local = "_blood_size".to_owned();
+            while self.lookup_type(&local).is_some() {
+                local.push('_');
+            }
+            format!("{{ let {local} = {size}\n{target}.{method}({local}) }}")
+        } else {
+            format!("{target}.{method}({size})")
+        }
+    }
+
     /// Keep every interpolated string alive for as long as the row of views.
     /// Existing named text is borrowed in place, never moved into a new array.
     pub(super) fn text_row(&mut self, id: &str, values: &[Expr]) -> Option<(Vec<String>, String)> {
@@ -325,6 +347,7 @@ impl BloodCtx<'_> {
         let holds_record = self.struct_fields.iter().any(|((record, _), field)| {
             record == &ty
                 && (matches!(field.as_str(), "String" | "_BloodText")
+                    || field.starts_with("Vec<")
                     || self.equality.contains(field))
         });
         if !self.equality.contains(&ty) && !holds_record {
@@ -485,6 +508,15 @@ impl BloodCtx<'_> {
         };
         let class = path(receiver);
         let method = method.as_str();
+        if let ("byte", [index]) = (method, args) {
+            if self.infer_expr_type(receiver).as_deref() == Some("Vec<u8>") {
+                return Some(format!(
+                    "{}[{}]",
+                    self.render_expr(receiver, None),
+                    self.render_as_usize(&index.2)
+                ));
+            }
+        }
         if let ("push", [arg]) = (method, args) {
             if self.infer_expr_type(receiver).as_deref() == Some("Vec<String>") {
                 return Some(format!(
@@ -650,10 +682,19 @@ impl BloodCtx<'_> {
                 ));
             }
         }
-        if matches!(method, "write_spare_u8" | "write_zeroed_u8")
+        if let ("push_bytes", [src]) = (method, args) {
+            if self.infer_expr_type(receiver).as_deref() == Some("_BloodSpareWriter") {
+                return Some(format!(
+                    "{}.push_bytes({})",
+                    self.render_expr(receiver, None),
+                    self.render_expr(&src.2, Some("[u8]"))
+                ));
+            }
+        }
+        if matches!(method, "write_spare" | "write_spare_u8" | "write_zeroed_u8")
             && self.infer_expr_type(receiver).as_deref() == Some("Vec<u8>")
         {
-            return if method == "write_spare_u8" {
+            return if matches!(method, "write_spare" | "write_spare_u8") {
                 self.write_spare(receiver, args)
             } else {
                 self.write_zeroed(receiver, args, false)
@@ -748,6 +789,20 @@ impl BloodCtx<'_> {
                 let value = args
                     .get(1)
                     .map_or_else(|| "0u8".to_owned(), |v| self.render_expr(&v.2, Some(elem)));
+                if self.borrowed_methods.has_bound(elem, "Copy") {
+                    self.declare(
+                        "filled_copy",
+                        "fn _blood_filled_copy<T: Copy>(count: usize, value: T) -> Vec<T> {
+    let mut out: Vec<T> = Vec.with_capacity(count)
+    for _ in 0usize..count { out.push(value) }
+    out
+}",
+                    );
+                    return Some(format!(
+                        "_blood_filled_copy({}, {value})",
+                        self.render_as_usize(&n.2)
+                    ));
+                }
                 let name = format!("_blood_filled_{}", safe_ident(elem));
                 if value == ".None" && elem.starts_with("Option<") {
                     let helper = format!("{name}_empty");

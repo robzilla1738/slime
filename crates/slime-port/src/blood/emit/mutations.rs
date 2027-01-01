@@ -120,6 +120,7 @@ impl BloodCtx<'_> {
                                 | "push_str"
                                 | "copy_from_slice"
                                 | "copy_within"
+                                | "write_spare"
                                 | "write_spare_u8"
                                 | "write_zeroed_u8"
                                 | "sort_u32"

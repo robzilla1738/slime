@@ -3704,3 +3704,534 @@ test "narrow signed capacity is the distance across zero" {
     }
     check(SourceLang::Blood, &dir, 1, 0, 1);
 }
+
+#[test]
+fn blood_owned_search() {
+    let source = r#"namespace owned_search
+pub struct Name { pub label: Option<str> }
+pub fn recover(raw: std.bytes.Bytes) -> str { raw.to_str() ?? "broken" }
+test "search keeps decoded strings owned across inline and spill" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("aα β")
+    let x: str = bytes.to_str() ?? ""
+    assert x.contains("α ") && x.starts_with("a") && x.ends_with("β")
+    assert x.contains("") && x.len == 6
+    bytes.push_str("more than the inline storage can hold")
+    let kept = recover(bytes)
+    assert kept.contains("inline") && !kept.ends_with("β")
+    bytes.push_byte(255u8)
+    assert recover(bytes) == "broken"
+    std.r#test.assert_eq_str("snapshot",x,"aα β")
+}
+"#;
+    let dir = source_tree(
+        "owned_search",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"owned_search\", caps: [] }\n",
+            ),
+            ("owned_search.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_qualified_tags() {
+    let source = r#"namespace qualified_tags
+@derive(std.Eq, Copy, std.Show)
+pub enum Status { Ready, Bad { at:u64 } }
+pub fn status(bad:bool) -> Option<Status> {
+    if bad { Option.Some(Status.Bad(31)) } else { Option.None }
+}
+pub fn label(bad:bool) -> Option<str> {
+    let result:Option<str> = Option.None
+    if status(bad) is .Some(e) { result = Option.Some(std.text.show(e)) }
+    result
+}
+test "qualified tags own their assigned text" {
+    let value = match label(true) { .Some(s) => s, .None => "" }
+    assert value.contains("Bad")
+    assert label(false) is .None
+    assert std.text.show(Status.Ready).contains("Ready")
+    assert std.text.show(Status.Bad(17)).contains("17")
+    let shown = match status(false) { .Some(e) => std.text.show(e), .None => "Ok" }
+    assert shown == "Ok"
+}
+"#;
+    let dir = source_tree(
+        "qualified_tags",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"qualified_tags\", caps: [] }\n",
+            ),
+            ("qualified_tags.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_bytes_window() {
+    let source = r#"namespace bytes_window
+pub fn append(mut bytes:std.bytes.Bytes, mut count:u64) -> u64 {
+    bytes.write_spare(6, |mut w: std.bytes.SpareWriter| -> () {
+        w.push('a')
+        w.push_bytes("bc")
+        count = w.written_len() + w.total_len()
+    })
+}
+test "the borrowed spare writer commits only its written prefix" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte('X')
+    let count = 0u64
+    assert append(mut bytes,mut count) == 3
+    assert count == 7
+    assert bytes.view_of().eq("Xabc")
+}
+"#;
+    let dir = source_tree(
+        "bytes_window",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"bytes_window\", caps: [] }\n",
+            ),
+            ("bytes_window.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_key_owners() {
+    let source = r#"namespace key_owners
+pub struct Labels { pub origin: Option<str> }
+pub fn ordered(left: str, right: str) -> bool {
+    std.text.cmp(left,right) is .Less
+}
+test "owned keys retain their original bytes and support borrowed lookups" {
+    let source = "x-ab+z"
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(source[2..4].clone())
+    let _ = seen.insert("β")
+    let _ = seen.insert("ab")
+    assert seen.len() == 2
+    assert seen.contains_str("ab") && !seen.contains_str("AB")
+    assert seen.contains_str("β")
+    assert ordered("ab", "ab1") && ordered("a", "β")
+    assert !ordered("β", "b") && !ordered("abc", "abc")
+}
+"#;
+    let dir = source_tree(
+        "key_owners",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"key_owners\", caps: [] }\n",
+            ),
+            ("key_owners.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_shared_slot() {
+    let source = r#"namespace shared_slot
+struct Cache { data: Vec<u8> }
+
+pub fn open() -> u64 {
+    let data: Vec<u8> = []
+    data.push(98u8)
+    let item = Cache { data: move data }
+    match std.hot.try_box_new_shared<Cache>(move item) {
+        .Ok(key) => key,
+        .Err(_) => 0u64,
+    }
+}
+
+pub fn update(key: u64) -> bool {
+    let .Some(item) = std.hot.try_box_take<Cache>(key) else { return false }
+    defer { std.hot.box_put<Cache>(key, move item) }
+    if std.hot.try_box_drop<Cache>(key) { return false }
+    item.data.push(44u8)
+    item.data.len() == 2u64
+}
+
+test "shared cache survives deferred release" {
+    let key = open()
+    assert key != 0u64
+    assert update(key)
+    assert std.hot.try_box_drop<Cache>(key)
+    assert !std.hot.try_box_drop<Cache>(key)
+}
+"#;
+    let dir = source_tree(
+        "shared_slot",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"shared_slot\", caps: [] }\n",
+            ),
+            ("shared_slot.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_return_slot() {
+    let source = r#"namespace return_slot
+@derive(Copy)
+pub struct Stop { pub at: u64 }
+pub struct Cache { pub data: Vec<u8> }
+
+@budget(max_buffer_copies: 0, max_steps: 100000)
+pub fn change(key: u64, n: u8) fails { Stop } {
+    let .Some(item) = std.hot.try_box_take<Cache>(key) else { fail Stop { at: 0u64 } }
+    defer { std.hot.box_put<Cache>(key, move item) }
+    item.data.push(n)
+    if n == 15u8 { return }
+    fail Stop { at: item.data.len() }
+}
+test "restore final owned state on early return and error" {
+    let data:Vec<u8> = []
+    let item = Cache { data: move data }
+    let .Ok(key) = std.hot.try_box_new_shared<Cache>(move item) else { assert false; return }
+    let before = std.perf.buffer_copies()
+    change(key, 15u8)?
+    let stopped: bool = try { change(key, 16u8)?; false } catch { Stop { at } => at == 2u64 }
+    assert stopped
+    let .Some(saved) = std.hot.try_box_into_inner<Cache>(key) else { assert false; return }
+    assert saved.data.len() == 2u64
+    assert saved.data[0] == 15u8
+    assert saved.data[1] == 16u8
+    assert std.perf.buffer_copies() == before
+}
+"#;
+    let dir = source_tree(
+        "return_slot",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"return_slot\", caps: [] }\n",
+            ),
+            ("return_slot.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_carrier_views() {
+    let source = r#"namespace carrier_views
+@derive(Copy)
+pub struct RangeMark { pub lo:u64, pub hi:u64 }
+pub fn RangeMark.read(r:RangeMark, data:[u8]) -> [u8] { data[r.lo..r.hi] }
+pub fn choose(a:str, b:str, before:bool) -> view str { if before { a } else { b } }
+pub fn floor(n:u32) -> u32 { n.isqrt() }
+test "borrow either input and preserve integer boundaries" {
+    let bytes:[u8;3] = [4u8,9u8,8u8]
+    let r = RangeMark { lo:1u64, hi:3u64 }
+    assert r.read(bytes)[0] == 9u8
+    assert choose("good","bad",true) == "good"
+    assert choose("bad","good",false) == "good"
+    assert floor(81u32) == 9u32
+    assert (std.u64.MAX).isqrt() == 4_294_967_295
+}
+"#;
+    let dir = source_tree(
+        "carrier_views",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"carrier_views\", caps: [] }\n",
+            ),
+            ("carrier_views.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
+
+#[test]
+fn blood_move_fields() {
+    let source = r#"namespace move_fields
+pub struct Summary { pub left:Vec<u8>, pub right:Vec<u8>, pub total:u64 }
+pub fn sum(a:[u8], b:[u8]) -> u64 { a[0].to_u64() + b[0].to_u64() }
+pub fn wrap(x:u8) -> Summary {
+    let left:Vec<u8> = []
+    let right:Vec<u8> = []
+    left.push(x)
+    right.push(45u8)
+    Summary { left, right, total: sum(left,right) }
+}
+test "read inputs before transferring into the result" {
+    let copies = std.perf.buffer_copies()
+    let r = wrap(12u8)
+    assert r.total == 57u64
+    assert r.left[0] == 12u8
+    assert r.right[0] == 45u8
+    assert std.perf.buffer_copies() == copies
+}
+"#;
+    let dir = source_tree(
+        "move_fields",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"move_fields\", caps: [] }\n",
+            ),
+            ("move_fields.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_terminal_cells() {
+    let source = r#"namespace terminal_cells
+pub fn edge(bytes:[u8], offset:u64) -> u64 { std.text.next_grapheme_bytes(bytes,offset) }
+pub fn cells(s:str) -> u64 { std.text.grapheme_width(s) }
+test "preserve clusters and advance past single malformed bytes" {
+    let bad:[u8;5] = [99u8,0xc3u8,0xccu8,0x81u8,0x85u8]
+    assert edge(bad,0u64) == 1u64
+    assert edge(bad,1u64) == 2u64
+    assert edge(bad,2u64) == 4u64
+    assert edge(bad,99u64) == 5u64
+    assert edge("áb",0u64) == 3u64
+    assert edge("🇺🇸A",0u64) == 8u64
+    assert edge("👨‍👩‍👦",0u64) == 18u64
+    assert edge("\r\nx",0u64) == 2u64
+    assert cells("👨‍👩‍👦") == 2u64
+    assert cells("á") == 1u64
+    assert cells("กำ") == 1u64
+    assert cells("́") == 0u64
+    assert cells("界") == 2u64
+}
+"#;
+    let dir = source_tree(
+        "terminal_cells",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"terminal_cells\", caps: [] }\n",
+            ),
+            ("terminal_cells.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_sink_dispatch() {
+    let source = r#"namespace sink_dispatch
+priv trait Collect { fn add_item(mut out:Self, item:u32) }
+priv struct Bag { sum:u32 }
+impl Collect for Bag {
+    fn add_item(mut out:Bag, item:u32) { out.sum += item }
+}
+priv fn dispatch<C:Collect>(mut out:C, item:u32) {
+    Collect.add_item(mut out, item)
+}
+priv fn copies<N:Copy>(n:u64, move value:N) -> Vec<N> {
+    Vec.filled(n, move value)
+}
+test "explicit trait name keeps a mutable receiver and fills accept different widths" {
+    let out=Bag {sum:7u32}
+    let narrow=copies(2u64, 5u32)
+    let wide=copies(3u64, 12345678901u64)
+    dispatch(mut out, narrow[1])
+    assert out.sum==12u32
+    assert wide[2]==12345678901u64
+}
+"#;
+    let dir = source_tree(
+        "sink_dispatch",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"sink_dispatch\", caps: [] }\n",
+            ),
+            ("sink_dispatch.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
+
+#[test]
+fn blood_truncate_tail() {
+    let source = r#"namespace truncate_tail
+@overflow(wrap)
+pub fn discard(mut values:Vec<u64>, n:u64) {
+    values.truncate(values.len()-n)
+}
+test "truncate observes the original size before opening the mutable loan" {
+    let data=Vec.filled(4u64, 7u64)
+    discard(mut data,1u64)
+    assert data.len()==3u64
+    discard(mut data,3u64)
+    assert data.len()==0u64
+}
+"#;
+    let dir = source_tree(
+        "truncate_tail",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"truncate_tail\", caps: [] }\n",
+            ),
+            ("truncate_tail.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_truncate_branches() {
+    let source = r#"namespace truncate_branches
+priv struct Storage { items:Vec<u64> }
+priv fn cap(mut data:Storage, length:u64) {
+    data.items.truncate(if data.items.len()>length {length} else {data.items.len()})
+}
+test "conditional counts read the receiver before mutation" {
+    let store=Storage { items: Vec.filled(4u64, 8u64) }
+    cap(mut store,7u64)
+    assert store.items.len()==4u64
+    cap(mut store,2u64)
+    assert store.items.len()==2u64
+}
+"#;
+    let dir = source_tree(
+        "truncate_branches",
+        &[
+            ("package.blood", "Package { name: \"truncate_branches\", caps: [] }\n"),
+            ("truncate_branches.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_reader_views() {
+    let source = r#"namespace reader_views
+@derive(Copy)
+pub struct Tape { bytes:[u8], offset:u64 }
+pub fn Tape.window(cursor:Tape) -> [u8] { cursor.bytes[cursor.offset..cursor.bytes.len()] }
+test "copied view methods keep receiver lifetime" {
+    let t=Tape { bytes:"xyz", offset:1u64 }
+    assert t.window().len()==2u64
+    assert t.window()[0u64]==121u8
+}
+"#;
+    let dir = source_tree(
+        "reader_views",
+        &[
+            ("package.blood", "Package { name: \"reader_views\", caps: [] }\n"),
+            ("reader_views.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_repeated_search() {
+    let source = r#"namespace repeated_search
+@budget(max_steps: 1_000_000, max_heap_allocs: 0)
+pub fn locate(data:[u8], base:u64, end:u64, what:[u8]) -> u64 {
+    std.bytes.find(data,base,end,what)
+}
+test "long repeated prefixes stay bounded with no scratch allocation" {
+    let bytes=Vec.filled(512u64,82u8)
+    let needle=Vec.filled(190u64,82u8)
+    needle[189u64] = 67u8
+    assert locate(bytes.view_of(),0u64,512u64,needle.view_of()) == 512u64
+    bytes[511u64] = 67u8
+    assert locate(bytes.view_of(),9u64,512u64,needle.view_of()) == 322u64
+    assert locate(bytes.view_of(),9u64,511u64,needle.view_of()) == 511u64
+    assert locate("cbbababbabax",1u64,10u64,"babb") == 4u64
+    assert locate("abbbabababa",0u64,11u64,"abababa") == 4u64
+    assert locate("",0u64,0u64,"") == 0u64
+}
+"#;
+    let dir = source_tree(
+        "repeated_search",
+        &[
+            ("package.blood", "Package { name: \"repeated_search\", caps: [] }\n"),
+            ("repeated_search.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_linear_scan() {
+    let source = r#"namespace linear_scan
+@budget(max_steps: 500_000, max_heap_allocs: 0)
+pub fn locate(data:[u8], what:[u8]) -> u64 {
+    std.bytes.find(data,0u64,data.len(),what)
+}
+test "non-periodic suffix cannot trigger repeated scans" {
+    let bytes=Vec.filled(2039u64,0xffu8)
+    let target=Vec.filled(503u64,0xffu8)
+    assert locate(bytes.view_of(),target.view_of()) == 0u64
+    target[502u64] = 0u8
+    assert locate(bytes.view_of(),target.view_of()) == 2039u64
+}
+"#;
+    let dir = source_tree(
+        "linear_scan",
+        &[
+            ("package.blood", "Package { name: \"linear_scan\", caps: [] }\n"),
+            ("linear_scan.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}

@@ -49,6 +49,8 @@ impl BloodCtx<'_> {
             ("std.text", "from_scalar") => ("from_scalar", &["u32"]),
             ("std.text", "is_char_boundary") => ("boundary", &["str", "u64"]),
             ("std.text", "fold_char" | "lower_char" | "upper_char") => (op, &["u32"]),
+            ("std.text", "next_grapheme_bytes") => (op, &["[u8]", "u64"]),
+            ("std.text", "grapheme_width") => (op, &["str"]),
             ("std.text", "unicode_version") => (op, &[]),
             (_, "push_scalar") if self.infer_expr_type(owner).as_deref() == Some("Vec<u8>") => {
                 self.declare_scalars();
@@ -69,6 +71,12 @@ impl BloodCtx<'_> {
             }
             "fold_char" | "lower_char" | "upper_char" | "unicode_version" => {
                 self.declare("ucd18", include_str!("ucd18.slime"))
+            }
+            "next_grapheme_bytes" | "grapheme_width" => {
+                self.declare("grapheme18", include_str!("grapheme18.slime"));
+                self.declare("grapheme", include_str!("grapheme.slime"));
+                self.required
+                    .insert("std.utf8.Utf8SliceIter".into(), "_BloodUtf8Iter".into());
             }
             _ => self.declare_scalars(),
         }
