@@ -944,7 +944,12 @@ impl BloodCtx<'_> {
                     pmut = true;
                 }
                 self.declare_type(&ts);
-                scope.insert(pname.clone(), ts.clone());
+                let concrete = if ts == "Self" {
+                    receiver_type.unwrap_or(&ts).to_owned()
+                } else {
+                    ts.clone()
+                };
+                scope.insert(pname.clone(), concrete);
                 let kw = if p.is_take {
                     "take "
                 } else if pmut {
