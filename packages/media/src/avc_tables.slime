@@ -95,3 +95,53 @@ pub const INIT: [i32; 1104] = [
     -3509i32, -2481i32, -2221i32, -2980i32, -4500i32, -945i32, -5563i32, -4021i32, -454i32, 314i32, -3250i32, -2221i32,
     -943i32, -3229i32, -3247i32, -1498i32, -3266i32, -1478i32, -453i32, -4023i32, -2484i32, -3242i32, -2221i32, -2473i32,
 ]
+
+// 8x8 transform contexts 399..435 (Tables 9-16 and 9-24), same packing.
+pub const HIGH_INIT: [i32; 148] = [
+    7957i32, 7967i32, 6450i32, -4232i32, -5008i32, -4494i32, -2731i32, -3748i32, -3495i32, -6585i32,
+    -3759i32, -3504i32, 68i32, -3514i32, -6088i32, -5820i32, -6094i32, -2742i32, 5875i32, 6643i32,
+    10225i32, 12530i32, 11267i32, 11526i32, 11298i32, 8502i32, 4946i32, -693i32, -233i32, 290i32,
+    299i32, 54i32, -457i32, 61i32, 320i32, 68i32, -2212i32, 3112i32, 2867i32, 3643i32,
+    -945i32, -1721i32, -1211i32, -2234i32, -1982i32, -2492i32, -4791i32, -3003i32, -4026i32, -3773i32,
+    -5058i32, -4794i32, -4030i32, -5567i32, -5057i32, 2302i32, 6647i32, 8439i32, 9977i32, 10494i32,
+    11523i32, 12553i32, 11547i32, 9275i32, -1470i32, -1757i32, -1750i32, -2003i32, -1232i32, -3016i32,
+    -1476i32, -1218i32, -1982i32, -1972i32, 6432i32, 5425i32, 5430i32, -1195i32, -1455i32, -2483i32,
+    -1711i32, -4272i32, -4535i32, -950i32, -2477i32, -2233i32, -2237i32, -195i32, -1982i32, -3518i32,
+    59i32, 571i32, 4342i32, 8179i32, 10743i32, 12539i32, 13568i32, 16387i32, 17418i32, 16923i32,
+    12089i32, -1209i32, 24i32, -220i32, -470i32, -460i32, -2247i32, -1473i32, -959i32, -957i32,
+    -1710i32, 5409i32, 4914i32, 4413i32, -690i32, -1974i32, -2232i32, -2488i32, -4533i32, -3001i32,
+    -2753i32, -1210i32, -4277i32, -3512i32, -4029i32, -1995i32, -3525i32, -2252i32, -2748i32, 2302i32,
+    7670i32, 7932i32, 8447i32, 8455i32, 7948i32, 9495i32, 7974i32, 5184i32, -2233i32, -1755i32,
+    -2004i32, -2767i32, -2504i32, -3013i32, -1985i32, -2237i32, -1468i32, -2481i32,
+]
+
+// Table 9-43. The last scan position is implied.
+pub const SIGNIFICANT8: [usize; 63] = [
+    0usize, 1usize, 2usize, 3usize, 4usize, 5usize, 5usize, 4usize, 4usize, 3usize,
+    3usize, 4usize, 4usize, 4usize, 5usize, 5usize, 4usize, 4usize, 4usize, 4usize,
+    3usize, 3usize, 6usize, 7usize, 7usize, 7usize, 8usize, 9usize, 10usize, 9usize,
+    8usize, 7usize, 7usize, 6usize, 11usize, 12usize, 13usize, 11usize, 6usize, 7usize,
+    8usize, 9usize, 14usize, 10usize, 9usize, 8usize, 6usize, 11usize, 12usize, 13usize,
+    11usize, 6usize, 9usize, 14usize, 10usize, 9usize, 11usize, 12usize, 13usize, 11usize,
+    14usize, 10usize, 12usize,
+]
+pub const LAST8: [usize; 63] = [
+    0usize, 1usize, 1usize, 1usize, 1usize, 1usize, 1usize, 1usize, 1usize, 1usize,
+    1usize, 1usize, 1usize, 1usize, 1usize, 1usize, 2usize, 2usize, 2usize, 2usize,
+    2usize, 2usize, 2usize, 2usize, 2usize, 2usize, 2usize, 2usize, 2usize, 2usize,
+    2usize, 2usize, 3usize, 3usize, 3usize, 3usize, 3usize, 3usize, 3usize, 3usize,
+    4usize, 4usize, 4usize, 4usize, 4usize, 4usize, 4usize, 4usize, 5usize, 5usize,
+    5usize, 5usize, 6usize, 6usize, 6usize, 6usize, 7usize, 7usize, 7usize, 7usize,
+    8usize, 8usize, 8usize,
+]
+
+// Table 8-14, scan index to row-major coefficient location.
+pub const SCAN8: [usize; 64] = [
+    0usize, 1usize, 8usize, 16usize, 9usize, 2usize, 3usize, 10usize, 17usize, 24usize,
+    32usize, 25usize, 18usize, 11usize, 4usize, 5usize, 12usize, 19usize, 26usize, 33usize,
+    40usize, 48usize, 41usize, 34usize, 27usize, 20usize, 13usize, 6usize, 7usize, 14usize,
+    21usize, 28usize, 35usize, 42usize, 49usize, 56usize, 57usize, 50usize, 43usize, 36usize,
+    29usize, 22usize, 15usize, 23usize, 30usize, 37usize, 44usize, 51usize, 58usize, 59usize,
+    52usize, 45usize, 38usize, 31usize, 39usize, 46usize, 53usize, 60usize, 61usize, 54usize,
+    47usize, 55usize, 62usize, 63usize,
+]

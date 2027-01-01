@@ -18,6 +18,7 @@ pub mod vp9
 mod nal
 mod cabac
 mod avc_tables
+mod avc_transform
 mod avc_cabac
 pub mod h264
 mod hevc_cabac
