@@ -131,10 +131,24 @@ impl Checker<'_> {
         }
         self.require_capabilities(&sig.needs, call_span);
         let sig = subst_trait_self_sig(&sig, trait_id, resolved);
+        // Trait arguments belong to the receiver bound. Explicit arguments
+        // on the call instantiate only the method's own type parameters.
+        let bound_args = match resolved {
+            Ty::TypeParam(index, _) => self.current_fn_id
+                .and_then(|id| self.hir.fns.get(&id))
+                .and_then(|f| f.generics.iter().find(|p| p.index == *index))
+                .and_then(|p| p.bound_ids.iter().position(|id| *id == Some(trait_id))
+                    .and_then(|i| p.bound_args.get(i))),
+            _ => None,
+        };
         let g_vars: Vec<Ty> = (0..sig.num_generics)
             .map(|i| {
-                type_args
-                    .get(i)
+                let arg = if i < sig.impl_generics_count {
+                    bound_args.and_then(|args| args.get(i))
+                } else {
+                    type_args.get(i - sig.impl_generics_count)
+                };
+                arg
                     .map(|t| self.lower_hir_type(t))
                     .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
             })

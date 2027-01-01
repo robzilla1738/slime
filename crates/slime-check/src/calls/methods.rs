@@ -30,6 +30,14 @@ impl Checker<'_> {
         let base_ty = self.check_expr(base, None);
         let resolved = self.tctx.resolve(&base_ty);
 
+        if method == "copied" && args.is_empty() && type_args.is_empty() {
+            if let Ty::View(inner) | Ty::MutView(inner) = &resolved {
+                let target = self.tctx.resolve(inner);
+                if self.copy_proven(&target) {
+                    return target;
+                }
+            }
+        }
         if let Ty::Wrapping(ref inner) | Ty::Saturating(ref inner) = resolved {
             if method == "value" && args.is_empty() && type_args.is_empty() {
                 return inner.as_ref().clone();

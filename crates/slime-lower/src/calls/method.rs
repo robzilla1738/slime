@@ -16,6 +16,15 @@ impl<'a> MirLowerCtx<'a> {
         if let Some(value) = self.lower_builtin_bound(bc, base, method, args, call_hir_id, span) {
             return value;
         }
+        if method == "copied" && args.is_empty() {
+            if let Some(Ty::View(inner) | Ty::MutView(inner)) = self.effective_expr_ty(base) {
+                if inner.is_copy(self.hir) {
+                    if let Some(place) = self.lower_place(bc, base) {
+                        return Operand::Copy(place);
+                    }
+                }
+            }
+        }
         if method == "clone" && args.is_empty() {
             if let Some(value) = self.lower_derived_clone(bc, base, span) {
                 return value;
