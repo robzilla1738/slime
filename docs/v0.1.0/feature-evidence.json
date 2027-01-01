@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "8779fd76cf8550ded2b8550ded3a0d65ef0d0018",
-    "note": "AVC and HEVC reference lists and B pictures match independent decoders on focused streams. Wider profiles, complex shaping, unsupported formats, devices and qualification remain open.",
+    "commit": "8e71951f0537aca12951232f182e6c0a62406a0b",
+    "note": "Low-rate Layer III, AV1 loop restoration and AVIF item transforms and grids passed focused decoder comparisons. Wider video profiles, shaping, devices and qualification remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -234,8 +234,8 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "9b5103115c0721bf6c25b374b1f60fa9de6ce200",
-    "note": "195 top-level packages. Audit passed 203 manifests including 197 grant-free, 202 imports and 412 tests. Ten new PCM and sensor libraries passed independent clients. 300 packages, 200 without grants and external use remain open.",
+    "commit": "f756d8d02bf59f3d964ccf6632e1b5959bdae4e8",
+    "note": "205 top-level packages. Audit passed 213 manifests including 207 grant-free, 212 imports and 432 tests. Ten relational and sparse libraries passed two independent reviews. The 300-package target, fuzzing and external use remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "4c49ea38714f54a6a2b497a889bb4045f61782d4",
-    "note": "110 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "8e71951f0537aca12951232f182e6c0a62406a0b",
+    "note": "120 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -486,14 +486,14 @@
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "519289e603b1465e48b3b1a5e1c84036881e6c7d",
-    "note": "Six of 20 Blood packages completed pinned source suites, with 134/247 files parsed. Rational and Decimal include budget and rounding checks. Other projects and language migrations remain open.",
+    "commit": "0b6f735ba9efeefa5354e9186cf238947d80c152",
+    "note": "Six of 20 Blood packages completed pinned suites. Unicode 18 simple mappings, disjoint input and output fields and borrowed row collection have focused proof. Fuzzy and remaining migrations are open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "4c49ea38714f54a6a2b497a889bb4045f61782d4",
-    "note": "Self-hosted VM passed 124/131 standard cases. Stable retain, reserve, clear and pair results in the Rust seed pass four engines. Native self-hosted tables, other APIs and remaining standard tests are open.",
+    "commit": "6a3f51dbfe8b9e462e79cd68b2f3b51943b2ebfa",
+    "note": "Self-hosted VM passed 124/131 standard cases. Rust seed table callbacks and statistics passed four engines. Self-hosted native tables, remaining VM cases and wider compiler parity remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },

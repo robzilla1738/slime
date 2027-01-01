@@ -90,3 +90,34 @@ python3 -B tools/spec_facts.py --check
 python3 -B tools/q05/build_offline_help.py --check
 cargo clippy --offline --locked --workspace --all-targets --keep-going -- -D warnings
 ```
+
+## 120 changes at 8e71951f
+
+Darwin 27.3 arm64, Rust 1.100.1, LLVM 23, Python 3.15.3. Local milestone
+checks passed. The CLI and reader built in 29.78 seconds. Fifteen MIR and
+VM cases passed, including the unchanged dense-buffer capacity invariant.
+Five statistics clients, reverse indexing, nested fields, conditional
+source aliases and three relational suites passed. The 710 runtime
+contracts, manual, specification and API reference checked cleanly.
+The wasm32 check took 6.03 seconds. Strict workspace Clippy passed in
+54.60 seconds. Hosted platform jobs and final qualification remain open.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export SLIME_BIN="$PWD/target/debug/slime"
+cargo build --offline --locked -p slime-cli -p slime-port
+cargo test --offline --locked -p slime-mir --test buffer_capacity --test table_metrics --test v01_op_table --test shared_header -p slime-vm --test table_stats_snapshot --test reserved_slots
+python3 -B crates/slime-lower/tests/table_stats.py
+python3 -B crates/slime-mir/tests/review_mirror_rows.py
+python3 -B crates/slime-check/tests/review_nested_rows.py
+python3 -B crates/slime-check/tests/review_bound_side.py
+python3 -B bench/v008/packages/tests/test_relations_consumers.py
+python3 -B bench/v008/packages/tests/test_review_relations_docs.py
+python3 -B bench/v008/packages/tests/test_review_relations_edges.py
+python3 -B tools/spec_facts.py --check
+python3 -B tools/q05/build_offline_help.py --check
+python3 -B tools/gen_v007_api_docs.py --check
+python3 -B runtime/contracts/check_contracts.py
+cargo check --locked --offline --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
+cargo clippy --offline --locked --workspace --all-targets --keep-going -- -D warnings
+```

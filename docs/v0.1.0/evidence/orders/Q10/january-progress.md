@@ -575,3 +575,40 @@ for p in rational decimal; do
     "$SLIME_BIN" test "$OUT/$p" --offline --no-record --backend vm --filter review
 done
 ```
+
+## Changes 111 through 120
+
+| Staged merge | Evidence | Independent check |
+| --- | --- | --- |
+| 1ebe2100 | [Unicode 18](../Z02/ucd18.md) | Matched all 12,132 native outputs plus 11 neighbor and boundary cases. |
+| 2c1952b9 | [Low-rate MP3](../D09/README.md) | 8,640 samples per channel at 12 kHz. Both normalized RMS errors below 0.000001. |
+| 0322a04e, 1deebce1, 8e71951f | [AVIF and AV1](../D09/README.md) | Off-center crop and rotation, filter stripe boundaries, 32-bit grid IDs with identical low bits and a clipped final row. |
+| 6d4a472e, 478c9c7a | [Windows](../Z02/field-windows.md) and [outputs](../Z02/field-output.md) | Nested and conditional source fields pass while possible overlapping outputs fail. |
+| f756d8d0 | [Ten data libraries](../Q06/relations.md) | Ten independent documentation clients and ten boundary clients. 205 top-level packages. |
+| 0b6f735b | [Borrowed text](../Z02/text-rows.md) | Reverse indexing with no new allocations and rejection of mutation, truncation and escaping local storage. |
+| 6a3f51db | [Table operations](../Z03/README.md) | Stable IDs, holes, growth accounting and reversed pair callback after removal and reserve on four engines. Dense-buffer capacity remains a separate operation. |
+
+On Darwin 27.3 arm64 with Python 3.15.3, Rust 1.100.1, Node 26 and LLVM 23.
+Each case was reviewed on its submitted revision. Use the corresponding
+Slime CLI for SLIME_BIN and the native media client built per D09 for MCLI.
+The follow-ups do not constitute acceptance of any order.
+
+```sh
+cat crates/slime-port/src/blood/emit/ucd18.slime crates/slime-port/tests/review_ucd_neighbors.slime >target/neighbors.slime
+"$SLIME_BIN" run target/neighbors.slime --backend vm --no-record
+for name in mp3_lsf_noise avif_offset av1_stripes grid_ids; do
+    python3 -B "packages/media/tests/review_$name.py" "$MCLI"
+done
+python3 -B crates/slime-check/tests/review_nested_rows.py
+python3 -B crates/slime-check/tests/review_bound_side.py
+python3 -B crates/slime-mir/tests/review_mirror_rows.py
+python3 -B bench/v008/packages/tests/test_review_relations_docs.py
+python3 -B bench/v008/packages/tests/test_review_relations_edges.py
+python3 -B - <<'PY'
+from pathlib import Path
+import runpy
+check = runpy.run_path("crates/slime-cli/tests/vec_capacity.py")["test_capacity"]
+check.__globals__["PROGRAM"] = Path("crates/slime-lower/tests/review_table_sparse.slime").read_text()
+check()
+PY
+```
