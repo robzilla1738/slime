@@ -1127,3 +1127,37 @@ node -e 'const api=new WebAssembly.Instance(new WebAssembly.Module(require("fs")
 "$SLIME_BIN" build crates/slime-cli/tests/review_window_alias.slime --target wasm -o "$OUT/alias-wasm"
 node -e 'const api=new WebAssembly.Instance(new WebAssembly.Module(require("fs").readFileSync(process.argv[1]))).exports; if(api.main() || new DataView(api.memory.buffer).getUint32(api.__slime_trap_code.value,true)) process.exit(1)' "$OUT/alias-wasm/review_window_alias.wasm"
 ```
+
+## Staging merges 238–242
+
+- 2cfa2f9b handles block-scoped Rust imports before use and within sibling
+  blocks. The slime-hir translation went from 15 checker errors to 12.
+- e6c60487 reborrows nested windows, including empty ranges. Conflicting
+  ancestor writes remain errors.
+- cf98d065 moves tagged payloads and nested owners in the bootstrap
+  compiler. The independent repeated-pop and eager-default test balanced
+  live allocations. Stages two and three matched at 1,341,096 bytes.
+- 7bbf0bc3 links native HTTP/3 through the installed SDK. The independent
+  C output checks passed on macOS arm64. See [native checks](../S05/native-h3.md)
+  for trust, grants, install and archive commands.
+- d4ad4cc8 selects concrete trait methods by element type. Independent
+  u32 and u64 vector implementations gave distinct expected results on
+  VM, JIT, native and Wasm.
+
+These were separate focused checks. See the individual order pages for
+toolchain setup and fixtures. No qualification or acceptance is implied.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+cargo build --offline --locked -p slime-cli -p slime-migrate
+export SLIME_BIN="$PWD/target/debug/slime"
+python3 -B crates/slime-migrate/tests/test_review_block_scope.py
+python3 -B crates/slime-lower/tests/review_reborrow_chain.py
+cargo test --offline --locked -p slime-net --test s05_provider_parallel --test s05_h3_provider --test s05_granted_h3
+python3 -B crates/slime-lower/tests/vec_trait_direct.py
+p=crates/slime-cli/tests/review_vec_element_dispatch.slime
+for engine in vm jit native; do "$SLIME_BIN" run "$p" --backend "$engine" --no-record || exit 1; done
+OUT=$(mktemp -d)
+"$SLIME_BIN" build "$p" --target wasm -o "$OUT"
+node -e 'const api=new WebAssembly.Instance(new WebAssembly.Module(require("fs").readFileSync(process.argv[1]))).exports; if(api.main() || new DataView(api.memory.buffer).getUint32(api.__slime_trap_code.value,true)) process.exit(1)' "$OUT/review_vec_element_dispatch.wasm"
+```

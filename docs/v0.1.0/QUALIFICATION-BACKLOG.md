@@ -16,6 +16,13 @@ The HTTP/3 VM and JIT bridge grew the debug CLI from 167,435,504 to
 179,383,328 bytes across development checkpoints. Measure release
 builds against the last qualified result. All size targets still apply.
 
+After cf98d065 the two bootstrap stages match at 1,341,096 bytes,
+2.67% larger than 1,306,280. Tagged payloads and nested table ownership
+now pass the focused lifetime checks. The combined optimized CLI at
+0f6b9d5d was 39,205,632 bytes, up 11.14% from 35,277,328 at 3fc6c340.
+Recheck size against the qualified baseline, including transport archives
+and the installed SDK. These local deltas are for tracking only.
+
 The [300-library audit](evidence/orders/Q06/inventory300.md) passed
 locally at 1c001f34, including 296 grant-free libraries. Review older
 packages for independent client coverage and keep per-target growth,
