@@ -2558,3 +2558,46 @@ the source from 2,682,283 to 2,683,343 bytes. All 12 process controls
 passed. The interner passed through the native driver and as a direct
 executable. This focused check does not quantify failure frequency
 or qualify other host platforms.
+
+### Console diagnostics and first-class ranges
+
+Proof commits fe8dd048, d94be1e2 and aa0ef5be. Implementation commits
+3b87fcc0, 4c8e24fb and 76f815db. The prior stage silently accepted
+Console.println and Console.print and could not compile Vec.drain in
+std/vec.slime. Invalid Console operations now fail checking. The VM
+keeps eprintln separate from stdout. Both engines use checked integer
+cursors for stored and adapted ranges. They preserve adapter order and
+avoid counting past the maximum integer even for inclusive spans.
+
+Darwin 27.3.1 arm64, Rust 1.100.1, Clang 23.1.8 and Python 3.15.3.
+SLIME is the 0.0.10 release bootstrap and TABLE_SEED the table-aware
+development compiler.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/ranges/$d; done
+root=target/z03/ranges
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/native_console.py
+python3 -B compiler/tests/native_ranges.py
+python3 -B compiler/tests/native_range_values.py
+python3 -B compiler/tests/std_runtime.py Runtime.test_mutable_ranges
+```
+
+All ten focused checks passed including strided drain, signed steps,
+u128 values, invalid stride traps and the original vector library case.
+Generated C and executables matched across stages two and three, built
+in 6.02 and 5.43 seconds. Against 72a2a2a4, C grew from 2,683,343 to
+2,707,892 bytes and the binary from 1,002,248 to 1,018,920 (+1.66%).
+The size increase remains open for qualification against the guarded
+baseline. Cumulative native library coverage is 126/131 in 55/57 files.
+HTTP and io_stream still fail to compile. The Rust seed has a separate
+wide range lowering failure, so the u128 test uses independent values.
