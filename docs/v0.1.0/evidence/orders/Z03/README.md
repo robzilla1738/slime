@@ -2095,6 +2095,31 @@ target is waived. Table metrics, extra callbacks, ownership in arbitrary
 generic containers, descendant row allocations, full stage parity and
 cross-platform qualification remain open.
 
+
+### Rust bootstrap error patterns
+
+Native runner development exposed E0320 on a nested Err pattern for
+IoError.TimedOut in the Rust seed. The checker accepted the pattern but
+MIR discarded the builtin namespace. 690cf5db and 06f33cf1 yielded two
+passing controls and four expected-enum failures. 5d77be90 preserves
+the checked namespace per constructor and compares its public error code.
+The same name TimedOut denotes code 11 for I/O and 17 for databases.
+
+Darwin arm64, macOS 27.3.1, Rust 1.100.1, LLVM/Clang 23.1.8, Node 26.15.1.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+cargo test --locked --offline -p slime-lower --test builtin_error_patterns
+cargo clippy --locked --offline --no-deps -p slime-check -p slime-lower --lib --test builtin_error_patterns -- -D warnings
+```
+
+All six tests passed in 0.59 s, including comparisons in 32/64-bit VM,
+checked JIT, actual native and Wasm execution. Both binaries returned
+4321. The foreign namespace remains rejected. Strict focused Clippy
+passed in 15.69 s. New native and Wasm probes were 33,544 and 83 bytes.
+The old compiler could not produce either probe. No guarded performance
+or platform qualification is inferred.
+
 ### Table callback exclusivity and checked statistics
 
 Proof 13694445 showed that six row callback forms accepted a capture of
