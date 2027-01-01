@@ -1,0 +1,46 @@
+//! Index all occurrences of one DHCPv4 option after the magic cookie. Write payload offset and byte length pairs, returning the number of output elements. Skip pad and stop at the required end marker. Codes 0 and 255 cannot be queried. On error retain only earlier pairs.
+
+@copy
+pub enum DhcpOptionsError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn locate(data: [u8], code: u8, mut dst: [usize]) -> Result<usize, DhcpOptionsError> {
+    if code == 0u8 || code == 255u8 { return Err(.InvalidInput) }
+    let mut i = 0usize
+    let mut used = 0usize
+    while i < data.len() {
+        let tag = data[i]
+        i += 1usize
+        if tag == 255u8 { return Ok(used) }
+        if tag != 0u8 {
+            if i == data.len() { return Err(.InvalidInput) }
+            let n = data[i].to_usize()
+            i += 1usize
+            if n > data.len()-i { return Err(.InvalidInput) }
+            if tag == code {
+                if dst.len()-used < 2usize { return Err(.Capacity) }
+                dst[used] = i
+                dst[used+1usize] = n
+                used += 2usize
+            }
+            i += n
+        }
+    }
+    Err(.InvalidInput)
+}
+
+test "example" {
+    let mut out = [0usize; 2]
+    assert locate([0u8,53u8,1u8,2u8,255u8],53u8,mut out)? == 2usize
+    assert out[0usize] == 3usize && out[1usize] == 1usize
+}
+
+test "boundaries" {
+    let mut out = [0usize; 2]
+    assert locate([0u8],1u8,mut out).is_err()
+    assert locate([7u8,4u8,255u8],1u8,mut out).is_err()
+    assert locate([255u8],255u8,mut out).is_err()
+}

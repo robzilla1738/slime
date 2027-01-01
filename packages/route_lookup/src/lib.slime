@@ -1,0 +1,39 @@
+//! Find the longest matching IPv4 prefix for an unsigned network-order destination. Supply canonical network and prefix length pairs. Validate every pair. Return the first best zero-based pair index, or the number of pairs if unmatched.
+
+@copy
+pub enum RouteLookupError {
+    InvalidShape,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn lookup(address: u32, routes: [u32]) -> Result<usize, RouteLookupError> {
+    if routes.len()%2usize != 0usize { return Err(.InvalidShape) }
+    let n = routes.len()/2usize
+    let mut best = n
+    let mut width = 0u32
+    for i in 0usize..n {
+        let base = routes[i*2usize].to_u64()
+        let prefix = routes[i*2usize+1usize]
+        if prefix > 32u32 { return Err(.InvalidInput) }
+        let size = 1u64 << (32u32-prefix)
+        if base%size != 0u64 { return Err(.InvalidInput) }
+        if (best == n || prefix > width) && address.to_u64()/size == base/size {
+            best = i
+            width = prefix
+        }
+    }
+    Ok(best)
+}
+
+test "example" {
+    let routes = [0u32,0u32,0x0a000000u32,8u32]
+    assert lookup(0x0a010203u32,routes)? == 1usize
+}
+
+test "boundaries" {
+    assert lookup(2u32,[1u32,32u32])? == 1usize
+    assert lookup(2u32,[1u32,31u32]).is_err()
+    assert lookup(2u32,[0u32,33u32]).is_err()
+    assert lookup(2u32,[0u32]).is_err()
+}
