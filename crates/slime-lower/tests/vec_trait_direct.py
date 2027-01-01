@@ -32,5 +32,10 @@ impl Second for Vec<u64> { fn add(mut self, x:u64){self.push(x)} }
 fn call(mut x:Vec<u64>){x.add(7u64)}
 """, "E0317")
 check("fn call(mut x:Vec<u64>){let a=x.as_slice(); x.add(7u64); assert a.len()==3usize}", "E0409")
-check("fn call(mut x:Vec<u64>){x.add({x.push(1u64); 2u64})}", "E0404")
+# A nested statement block reaches MIR, like its existing bounded form.
+check("""
+fn call<T:Append>(mut x:T){x.add({x.add(1u64); 2u64})}
+fn main()->i32 {let mut v:Vec<u64> = Vec.new();call(mut v);0}
+""", "E_ALIAS_CONFLICT")
+check("fn call(mut x:Vec<u64>){x.add({x.push(1u64); 2u64})}", "E_ALIAS_CONFLICT")
 check("fn call(x:view Vec<u64>){x.add(7u64)}", "E0405")
