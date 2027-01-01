@@ -1,0 +1,78 @@
+//! Index a series in a flat segment tree with linear construction, logarithmic replacement and half-open minimum queries. Supply two cells per element. Keep exactly the active tree slice for later calls.
+
+@copy
+pub enum RangeMinError {
+    Capacity,
+    InvalidRange,
+}
+
+@no_alloc
+fn smaller(x: i32, y: i32) -> i32 {
+    if x < y { x } else { y }
+}
+
+@no_alloc
+pub fn build_tree(src: [i32], mut tree: [i32]) -> Result<(), RangeMinError> {
+    if tree.len() % 2usize != 0usize || src.len() != tree.len() / 2usize { return Err(.Capacity) }
+    let mut i = src.len()
+    for j in 0usize..i { tree[i + j] = src[j] }
+    while i > 1usize {
+        i -= 1usize
+        tree[i] = smaller(tree[i * 2usize], tree[i * 2usize + 1usize])
+    }
+    Ok(())
+}
+
+@no_alloc
+pub fn replace_at(mut tree: [i32], index: usize, value: i32) -> Result<(), RangeMinError> {
+    if tree.len() % 2usize != 0usize || index >= tree.len() / 2usize { return Err(.InvalidRange) }
+    let mut i = index + tree.len() / 2usize
+    tree[i] = value
+    while i > 1usize {
+        i /= 2usize
+        tree[i] = smaller(tree[i * 2usize], tree[i * 2usize + 1usize])
+    }
+    Ok(())
+}
+
+@no_alloc
+pub fn minimum(tree: [i32], start: usize, end: usize) -> Result<i32, RangeMinError> {
+    let n = tree.len() / 2usize
+    if tree.len() % 2usize != 0usize || end > n || start >= end { return Err(.InvalidRange) }
+    let mut left = n + start
+    let mut right = n + end
+    let mut result = 2147483647i32
+    while left < right {
+        if left % 2usize != 0usize {
+            result = smaller(result, tree[left])
+            left += 1usize
+        }
+        if right % 2usize != 0usize {
+            right -= 1usize
+            result = smaller(result, tree[right])
+        }
+        left /= 2usize
+        right /= 2usize
+    }
+    Ok(result)
+}
+
+test "public operations and failure boundaries" {
+    let mut tree = [0i32; 10]
+    build_tree([5i32, 3i32, 7i32, -8i32, 9i32], mut tree)?
+    assert minimum(tree, 0usize, 3usize)? == 3i32
+    assert minimum(tree, 2usize, 5usize)? == -8i32
+    replace_at(mut tree, 3usize, 10i32)?
+    assert minimum(tree, 2usize, 5usize)? == 7i32
+    assert minimum(tree, 3usize, 3usize).is_err()
+}
+
+test "all intervals of an odd-sized decreasing series" {
+    let mut data = [0i32; 31]
+    let mut tree = [0i32; 62]
+    for i in 0usize..data.len() { data[i] = 31i32 - i.to_i32() }
+    build_tree(data, mut tree)?
+    for start in 0usize..data.len() {
+        for k in start..data.len() { assert minimum(tree, start, k + 1usize)? == data[k] }
+    }
+}

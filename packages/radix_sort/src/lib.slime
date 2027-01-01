@@ -1,0 +1,68 @@
+//! Stable ascending bytewise radix sort for unsigned 32-bit keys. Sort a matching array of row identifiers alongside the keys. Provide two scratch arrays of at least the input length. Four passes run in linear time.
+
+@copy
+pub enum RadixSortError {
+    Capacity,
+}
+
+@no_alloc
+fn pass(keys: [u32], ids: [usize], mut out: [u32], mut rows: [usize], n: usize, shift: u32) {
+    let mut offsets = [0usize; 256]
+    for i in 0usize..n {
+        let digit = ((keys[i] >> shift) & 255u32).to_usize()
+        offsets[digit] += 1usize
+    }
+    let mut sum = 0usize
+    for i in 0usize..256usize {
+        let count = offsets[i]
+        offsets[i] = sum
+        sum += count
+    }
+    for i in 0usize..n {
+        let digit = ((keys[i] >> shift) & 255u32).to_usize()
+        let pos = offsets[digit]
+        out[pos] = keys[i]
+        rows[pos] = ids[i]
+        offsets[digit] += 1usize
+    }
+}
+
+@no_alloc
+pub fn sort_rows(mut keys: [u32], mut ids: [usize], mut scratch: [u32], mut rows: [usize]) -> Result<(), RadixSortError> {
+    let n = keys.len()
+    if n != ids.len() || n > scratch.len() || n > rows.len() { return Err(.Capacity) }
+    pass(keys, ids, mut scratch, mut rows, n, 0u32)
+    pass(scratch, rows, mut keys, mut ids, n, 8u32)
+    pass(keys, ids, mut scratch, mut rows, n, 16u32)
+    pass(scratch, rows, mut keys, mut ids, n, 24u32)
+    Ok(())
+}
+
+test "public operations and failure boundaries" {
+    let mut keys = [7u32, 0u32, 4294967295u32, 7u32, 65536u32]
+    let mut ids = [0usize, 1usize, 2usize, 3usize, 4usize]
+    let mut a = [0u32; 5]
+    let mut b = [0usize; 5]
+    sort_rows(mut keys, mut ids, mut a, mut b)?
+    assert keys[0usize] == 0u32 && keys[4usize] == 4294967295u32
+    assert ids[1usize] == 0usize && ids[2usize] == 3usize
+    assert ids[3usize] == 4usize
+    let mut short = [0usize; 1]
+    assert sort_rows(mut keys, mut ids, mut a, mut short).is_err()
+}
+
+test "seeded duplicate keys keep input order" {
+    let mut keys = [0u32; 257]
+    let mut rows = [0usize; 257]
+    let mut scratch = [0u32; 257]
+    let mut ids = [0usize; 257]
+    for i in 0usize..257usize {
+        keys[i] = ((i * 37usize) % 29usize).to_u32() * 67305985u32
+        rows[i] = i
+    }
+    sort_rows(mut keys, mut rows, mut scratch, mut ids)?
+    for j in 1usize..257usize {
+        assert keys[j] >= keys[j - 1usize]
+        if keys[j] == keys[j - 1usize] { assert rows[j] > rows[j - 1usize] }
+    }
+}

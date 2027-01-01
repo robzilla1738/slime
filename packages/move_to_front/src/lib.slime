@@ -1,0 +1,82 @@
+//! Reversible byte rank transform for compression pipelines. Encode or decode a buffer in place. Start each side with a fresh alphabet, then carry its own alphabet across chunks. A full alphabet has 256 distinct entries.
+
+@copy
+pub enum MoveToFrontError {
+    InvalidAlphabet,
+}
+
+@no_alloc
+pub fn reset_alphabet(mut alphabet: [u8]) -> Result<(), MoveToFrontError> {
+    if alphabet.len() != 256usize { return Err(.InvalidAlphabet) }
+    for i in 0usize..256usize { alphabet[i] = i.to_u8() }
+    Ok(())
+}
+
+@no_alloc
+fn validate(alphabet: [u8]) -> Result<(), MoveToFrontError> {
+    if alphabet.len() != 256usize { return Err(.InvalidAlphabet) }
+    let mut seen = [false; 256]
+    for i in 0usize..256usize {
+        let x = alphabet[i].to_usize()
+        if seen[x] { return Err(.InvalidAlphabet) }
+        seen[x] = true
+    }
+    Ok(())
+}
+
+@no_alloc
+fn promote(mut alphabet: [u8], index: usize) -> u8 {
+    let value = alphabet[index]
+    let mut n = index
+    while n > 0usize {
+        alphabet[n] = alphabet[n - 1usize]
+        n -= 1usize
+    }
+    alphabet[0usize] = value
+    value
+}
+
+@no_alloc
+pub fn encode_ranks(mut alphabet: [u8], mut data: [u8]) -> Result<(), MoveToFrontError> {
+    validate(alphabet)?
+    for i in 0usize..data.len() {
+        let mut j = 0usize
+        while alphabet[j] != data[i] { j += 1usize }
+        let _ = promote(mut alphabet, j)
+        data[i] = j.to_u8()
+    }
+    Ok(())
+}
+
+@no_alloc
+pub fn decode_ranks(mut alphabet: [u8], mut data: [u8]) -> Result<(), MoveToFrontError> {
+    validate(alphabet)?
+    for i in 0usize..data.len() { data[i] = promote(mut alphabet, data[i].to_usize()) }
+    Ok(())
+}
+
+test "public operations and failure boundaries" {
+    let mut alphabet = [0u8; 256]
+    reset_alphabet(mut alphabet)?
+    let mut input = [98u8, 97u8, 110u8, 97u8, 110u8, 97u8]
+    encode_ranks(mut alphabet, mut input)?
+    assert input[0usize] == 98u8 && input[1usize] == 98u8
+    assert input[3usize] == 1u8 && input[5usize] == 1u8
+    reset_alphabet(mut alphabet)?
+    decode_ranks(mut alphabet, mut input)?
+    assert input[0usize] == 98u8 && input[5usize] == 97u8
+    let mut short = [0u8; 255]
+    assert reset_alphabet(mut short).is_err()
+}
+
+test "all symbols and a malformed alphabet" {
+    let mut book = [0u8; 256]
+    let mut data = [0u8; 256]
+    assert encode_ranks(mut book, mut data).is_err()
+    reset_alphabet(mut book)?
+    for i in 0usize..256usize { data[i] = (255usize - i).to_u8() }
+    encode_ranks(mut book, mut data)?
+    reset_alphabet(mut book)?
+    decode_ranks(mut book, mut data)?
+    for i in 0usize..256usize { assert data[i] == (255usize - i).to_u8() }
+}

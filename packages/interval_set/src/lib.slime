@@ -1,0 +1,87 @@
+//! Keep sorted disjoint half-open time ranges. Insertions coalesce both overlaps and touching endpoints. Use empty paired buffers with a live count of zero. Each successful call returns the new count. Invalid input and insufficient capacity leave storage intact.
+
+@copy
+pub enum IntervalSetError {
+    InvalidRange,
+    InvalidStorage,
+    Full,
+}
+
+@no_alloc
+fn validate(lo: [u64], hi: [u64], count: usize) -> Result<(), IntervalSetError> {
+    if lo.len() != hi.len() || count > lo.len() { return Err(.InvalidStorage) }
+    for i in 0usize..count {
+        if lo[i] >= hi[i] || (i > 0usize && hi[i - 1usize] >= lo[i]) { return Err(.InvalidStorage) }
+    }
+    Ok(())
+}
+
+@no_alloc
+pub fn insert_range(mut lo: [u64], mut hi: [u64], count: usize, start: u64, end: u64) -> Result<usize, IntervalSetError> {
+    validate(lo, hi, count)?
+    if start >= end { return Err(.InvalidRange) }
+    let mut first = 0usize
+    while first < count && hi[first] < start { first += 1usize }
+    let mut last = first
+    let mut a = start
+    let mut b = end
+    while last < count && lo[last] <= b {
+        if lo[last] < a { a = lo[last] }
+        if hi[last] > b { b = hi[last] }
+        last += 1usize
+    }
+    if first == last {
+        if count == lo.len() { return Err(.Full) }
+        let mut i = count
+        while i > first {
+            lo[i] = lo[i - 1usize]
+            hi[i] = hi[i - 1usize]
+            i -= 1usize
+        }
+    } else {
+        for i in last..count {
+            let slot = first + 1usize + (i - last)
+            lo[slot] = lo[i]
+            hi[slot] = hi[i]
+        }
+    }
+    lo[first] = a
+    hi[first] = b
+    Ok(count - (last - first) + 1usize)
+}
+
+@no_alloc
+pub fn contains_time(lo: [u64], hi: [u64], count: usize, value: u64) -> Result<bool, IntervalSetError> {
+    validate(lo, hi, count)?
+    for i in 0usize..count {
+        if value < lo[i] { return Ok(false) }
+        if value < hi[i] { return Ok(true) }
+    }
+    Ok(false)
+}
+
+test "public operations and failure boundaries" {
+    let mut lo = [0u64; 2]
+    let mut hi = [0u64; 2]
+    let n = insert_range(mut lo, mut hi, 0usize, 20u64, 30u64)?
+    let m = insert_range(mut lo, mut hi, n, 5u64, 10u64)?
+    assert insert_range(mut lo, mut hi, m, 40u64, 50u64).is_err()
+    let k = insert_range(mut lo, mut hi, m, 10u64, 20u64)?
+    assert k == 1usize && lo[0usize] == 5u64 && hi[0usize] == 30u64
+    assert contains_time(lo, hi, k, 29u64)?
+    assert !contains_time(lo, hi, k, 30u64)?
+}
+
+test "nonmonotone insertions match a bitmap" {
+    let mut lo = [0u64; 32]
+    let mut hi = [0u64; 32]
+    let mut bits = [false; 32]
+    let mut n = 0usize
+    for i in 0usize..32usize {
+        let x = (i * 13usize) % 32usize
+        bits[x] = true
+        n = insert_range(mut lo, mut hi, n, x.to_u64(), x.to_u64() + 1u64)?
+        for j in 0usize..32usize { assert contains_time(lo, hi, n, j.to_u64())? == bits[j] }
+    }
+    assert n == 1usize
+}
