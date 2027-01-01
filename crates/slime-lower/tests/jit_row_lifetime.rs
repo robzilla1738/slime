@@ -64,3 +64,19 @@ fn nested_rows_survive_compaction() {
         }"#,
     );
 }
+
+#[test]
+fn failed_insert_consumes_only_rejected_row() {
+    exercise(
+        r#"
+        struct Text { tag: String }
+        pub fn run() -> i32 {
+            let mut t = table.<Text>.with_capacity(1usize)
+            let _ = t.insert(Text { tag: String.from("keep") })
+            let rejected = t.try_insert(Text { tag: String.from("discard") })
+            if rejected.is_ok() { return 3 }
+            if t.len() != 1usize { return 5 }
+            27
+        }"#,
+    );
+}
