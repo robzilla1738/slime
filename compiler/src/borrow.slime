@@ -25,6 +25,7 @@ struct LocalState {
     moved: bool,
     move_reason: MoveReason,
     scope_depth: u32,
+    copied_array: bool,
     borrowed_text: bool,
     view_of: String,
     last_use_pos: u32,
@@ -169,6 +170,11 @@ fn view_owner_of_init(ast: Ast, checked: CheckResult, mod_off: usize, ctx: Borro
         }
         return String.new()
     }
+    if match ast.exprs[eu].kind { .Call => true, _ => false } &&
+        ast.exprs[eu].list_len == 1u32 && ast.exprs[ast.exprs[eu].a.to_usize()].text == "Some" {
+        let payload = ast.call_args[ast.exprs[eu].list_start.to_usize()].value
+        return view_owner_of_init(ast, checked, mod_off, ctx, payload)
+    }
     let base = match ast.exprs[eu].kind {
         .MethodCall => {
             let m = ast.exprs[eu].text.clone()
@@ -216,10 +222,33 @@ fn text_view(ast: Ast, checked: CheckResult, off: usize, ctx: BorrowCtx, eid: u3
 }
 
 fn check_text_escape(ast: Ast, checked: CheckResult, off: usize, mut ctx: BorrowCtx, eid: u32, depth: u32) {
+    if eid == NO_NODE { return }
+    let expr = eid.to_usize()
+    match ast.exprs[expr].kind {
+        .If => {
+            check_text_escape(ast, checked, off, mut ctx, ast.exprs[expr].b, depth)
+            check_text_escape(ast, checked, off, mut ctx, ast.exprs[expr].c, depth)
+            return
+        }
+        .Match => {
+            let mut i = ast.exprs[expr].list_start.to_usize()
+            let end = i + ast.exprs[expr].list_len.to_usize()
+            while i < end {
+                check_text_escape(ast, checked, off, mut ctx, ast.match_arms[i].body, depth)
+                i += 1usize
+            }
+            return
+        }
+        .Block => {
+            check_text_escape(ast, checked, off, mut ctx, ast.blocks[ast.exprs[expr].a.to_usize()].tail, depth)
+            return
+        }
+        _ => {}
+    }
     if !text_view(ast, checked, off, ctx, eid) { return }
     let owner = view_owner_of_init(ast, checked, off, ctx, eid)
     let local = match find_local(ctx, owner.as_str()) {
-        Some(i) => ctx.locals[i].scope_depth >= depth,
+        Some(i) => ctx.locals[i].scope_depth >= depth || (depth == 2u32 && ctx.locals[i].copied_array),
         None => owner == "#temporary",
     }
     if local {
@@ -241,6 +270,7 @@ fn bind_text_payload(ast: Ast, checked: CheckResult, off: usize, mut ctx: Borrow
     ctx.locals.push(LocalState {
         name: name.clone(), is_mut: ast.pats[child].is_mut, is_mut_view: false, is_copy: true,
         moved: false, move_reason: .Ordinary, scope_depth: ctx.scope_depth,
+        copied_array: false,
         borrowed_text: true, view_of: owner, last_use_pos: lookup_last_use(use_map, name.as_str()),
     })
 }
@@ -821,6 +851,7 @@ fn borrow_closure(prog: ResolvedProgram, checked: CheckResult, off: usize, ast: 
         ctx.locals.push(LocalState {
             name: name, is_mut: ty.starts_with("mut "), is_mut_view: false, is_copy: copy,
             moved: false, move_reason: .Ordinary, scope_depth: ctx.scope_depth,
+            copied_array: false,
             borrowed_text: false, view_of: String.new(), last_use_pos: end,
         })
         i += 1usize
@@ -1085,6 +1116,7 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
                         ctx.locals.push(LocalState {
                             name: pnm, is_mut: s_mut, is_mut_view: false, is_copy: copy_flag, moved: false, move_reason: .Ordinary,
                             scope_depth: ctx.scope_depth,
+                            copied_array: false,
                             borrowed_text: text_loan,
                             view_of: final_view_of, last_use_pos: lu,
                         })
@@ -1114,6 +1146,13 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
                                     }
                                     ctx.locals[li].moved = false
                                     ctx.locals[li].move_reason = .Ordinary
+                                    if text_view(ast, checked, mod_off, ctx, s_val) {
+                                        let owner = view_owner_of_init(ast, checked, mod_off, ctx, s_val)
+                                        let limit = ctx.locals[li].scope_depth + 1u32
+                                        check_text_escape(ast, checked, mod_off, mut ctx, s_val, limit)
+                                        ctx.locals[li].view_of = owner
+                                        ctx.locals[li].borrowed_text = true
+                                    }
                                 }
                                 _ => { check_move_or_mut(mut ctx, rn.as_str(), false, s_st, s_en) }
                             }
@@ -1182,6 +1221,7 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
         ctx.locals.push(LocalState {
             name: pnm.clone(), is_mut: is_mut, is_mut_view: writable, is_copy: copy,
             moved: false, move_reason: .Ordinary, scope_depth: 1u32,
+            copied_array: !is_mut && ty_name.starts_with("[") && ty_name.contains(";"),
             borrowed_text: false, view_of: String.new(), last_use_pos: lookup_last_use(use_pos.as_slice(), pnm.as_str()),
         })
         pi += 1usize
