@@ -453,3 +453,82 @@ General mutable projections, disambiguation of repeated nested module
 names, generic specialization, actual unrolling of reflection loops, full
 corpus execution, other backend ports, cross-OS proof and retirement of
 Rust remain open. This is partial progress on A01, A17 and A41.
+
+## January 1 follow-up to b3c63e5d
+
+Implementation through `5dc50d30` extends A01, A17 and A41 with mutable
+places, concrete schema expansion and package checking. The independent
+proofs and controls landed first in `12ab4458`, `76c38422`, `b5a674bc`,
+`74867cbe`, `44deb326` and `5f3fadcc`.
+
+The old interpreter returned the changed value from a mutable argument
+but left the containing field or array unchanged. Its compound array
+assignment stored 7 instead of 15. Native emission evaluated the index
+twice. Both self-hosted execution paths trapped on concrete reflection.
+The focused cases now check the Rust VM, self-hosted VM and self-hosted
+C executable against explicit output including side effects. They cover
+nested fields, indices, disjoint writes with a shared projected parent,
+reflected reads and writes, declaration order, nested variant fields and
+the descriptor escape diagnostic.
+
+Struct field lookup and Copy checks share the same nominal resolver.
+Field lookup substitutes generic and const arguments. Inferred Vec
+elements, shader vector types and reduction result types are checked.
+When a checked source uses super, the checker can recover its actual
+declaring mod, lib or main entry. It verifies that entry loaded the
+requested file before adopting its context. A stray source beside the
+package cannot evade checking.
+
+### Reproduction
+
+Darwin 27.3.0 arm64, Homebrew clang 23.1.8, Python 3.15.3, Rust seed
+`34fcce2f` in SLIME. The comparison uses a stage 2 compiler from
+`b3c63e5d` in PREVIOUS and a sibling checkout of the combined source
+tree at `56749910` in CORPUS. Both compilers see the same files.
+
+```sh
+"$SLIME" check compiler/src/main.slime
+mkdir -p target/z03
+export Z03_WORK=target/z03/final
+SLIMEC_CC="$(command -v clang)" bash compiler/tests/stage_bootstrap.sh >target/z03/bootstrap.log 2>&1
+shasum -a 256 target/z03/bootstrap.log
+export Z03_SLIMEC="$PWD/target/z03/final/s2/slimec"
+python3 -B -m unittest compiler/tests/copy_bounds.py compiler/tests/module_calls.py compiler/tests/checked_access.py compiler/tests/reflection_checks.py compiler/tests/mutable_places.py compiler/tests/library_types.py
+bash compiler/tests/w4a2_enums_for_checks.sh
+export CORPUS=../integrator
+git -C "$CORPUS" rev-parse HEAD
+python3 - <<'PY'
+import os, subprocess
+from pathlib import Path
+for exe in (os.environ["PREVIOUS"], os.environ["Z03_SLIMEC"]):
+    for pat in ("std/*.slime", "packages/*/src/*.slime", "examples/*.slime"):
+        files = sorted(Path(os.environ["CORPUS"]).glob(pat))
+        errors = [p for p in files if subprocess.run([exe, "check", p], capture_output=True).returncode]
+        print(pat, len(files) - len(errors), len(files), errors)
+PY
+```
+
+The Rust check, 47 focused tests (8.721 s), 34 enum/loop checks and
+three-stage bootstrap passed. All 25 generated programs matched,
+including 3 traps. The 12 compiler modules self-checked. Bootstrap log
+SHA-256 `0f1a2e1fe0b0cf3f659a54a5945784b4f740d3cccccd2a34bff32fecd4041fee1`.
+
+| Stage 2 artifact | b3c63e5d bytes | 5dc50d30 bytes | Stage 2 and 3 SHA-256 |
+| --- | ---: | ---: | --- |
+| C source | 1,281,466 | 1,360,869 | `946bafcfb01288f35ac4a0c321bdd27a3b240d09b781f51a7d94eda502567cb9` |
+| Binary | 475,352 | 492,456 | `955fdbe7db391d65d23f476bb640c9eb55f2b814ad4a9903e96f193b476ca227` |
+
+The seed build took 6.878 s. Self-builds took 3.156 and 3.235 s. The
+17,104 byte binary increase and time changes remain open for performance
+qualification.
+
+The combined tree improved from 157/172 to 172/172 package source paths,
+including the wire and structure additions and vp8, h264 and wav. All
+57 standard library paths and 8 examples passed on both. These are
+front-end checks. Multiple paths can exercise a shared module tree.
+
+The reflection implementation covers concrete local declarations.
+Generic function specialization, imported schema expansion, attribute
+and layout metadata, full parallel reduction execution, mutable slice
+aliases, full corpus execution, matching each Rust stage and all backend
+and cross-platform proofs remain open. No Z03 completion claim.
