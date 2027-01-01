@@ -2788,3 +2788,35 @@ test "subrange stays live through a generic sink and a cursor" {
     }
     check(SourceLang::Blood, &dir, 1, 4, 1);
 }
+
+#[test]
+fn blood_unit_nodes() {
+    let source = r#"namespace unit_nodes
+pub struct Pool<T> { pub data:Vec<T> }
+pub fn Pool.read<T>(p:Pool<T>, i:u64) -> Option<view T> {
+    p.data.get_view(i)
+}
+pub fn Pool.add<T: std.Copy>(mut p:Pool<T>, value:T) { p.data.push(value) }
+pub fn materialize(count:u64) -> Pool<()> {
+    Pool<()> { data:Vec.filled(count, ()) }
+}
+test "unit payloads occupy slots, void returns remain void" {
+    let p=materialize(3u64)
+    p.add(())
+    assert p.read(3u64) is .Some(())
+    assert p.read(4u64) is .None
+    assert p.data.len()==4u64
+}
+"#;
+    let dir = source_tree(
+        "unit_nodes",
+        &[
+            ("package.blood", "Package { name: \"unit_nodes\", caps: [] }\n"),
+            ("unit_nodes.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
