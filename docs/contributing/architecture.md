@@ -1,6 +1,6 @@
 # Slime Subsystem Architecture
 
-This map reflects the real workspace layout in `Cargo.toml` (`32` workspace crates; compiler `0.0.10`, LLVM `23`, `51` CLI commands, `57` stdlib modules, `274` cataloged diagnostics). It supersedes older snapshots referencing LLVM 18 or 15 CLI commands.
+This map reflects the real workspace layout in `Cargo.toml` (`33` workspace crates; compiler `0.0.10`, LLVM `23`, `51` CLI commands, `57` stdlib modules, `274` cataloged diagnostics). It supersedes older snapshots referencing LLVM 18 or 15 CLI commands.
 
 ## Compilation and execution pipeline
 
@@ -36,7 +36,7 @@ This map reflects the real workspace layout in `Cargo.toml` (`32` workspace crat
 | --- | --- |
 | Diagnostics & tooling | `crates/slime-diagnostics`, `crates/slime-db`, `crates/slime-lsp`, `crates/slime-debug`, `crates/slime-cli` |
 | Replay, verification & fuzzing | `crates/slime-replay`, `crates/slime-verify`, `crates/slime-fuzz` |
-| Runtime services | `crates/slime-io`, `crates/slime-tasks`, `crates/slime-net`, `crates/slime-store`, `crates/slime-app`, `crates/slime-live` |
+| Runtime services | `crates/slime-io`, `crates/slime-tasks`, `crates/slime-net`, `crates/slime-store`, `crates/slime-app`, `crates/slime-live`, `crates/slime-cluster` |
 | Stdlib, math & interop helpers | `crates/slime-stdlib`, `crates/slime-math`, `crates/slime-bind-registers`, `crates/slime-forks` |
 | Migrations & ports | `crates/slime-migrate`, `crates/slime-port` |
 | Independent specification & test tools | `formal/`, `conformance/`, `compiler/`, `tools/test-allocator` |
