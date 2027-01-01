@@ -42,3 +42,32 @@ python3 -B packages/media/tests/test_h264_video.py target/media_cli/media_cli
 ```
 
 All 16 intra and 54 video pictures matched, as did the extra 17. Twelve invalid or unsupported samples were rejected. Native development client size was 1,466,856 bytes, up 35,072 bytes. The author measured 12.17 seconds for an uncached build. See the [backlog](../../../QUALIFICATION-BACKLOG.md) for costs and unqualified targets.
+
+## Combined implementation through bba8245a
+
+The first nine submissions above and the following eleven are staged on [jan-progress](https://github.com/robzilla1738/slime/tree/v0.1.0/fix/jan-progress). A staging merge includes independent reviewer tests. It is separate from an acceptance merge. The public integration line has not been advanced by these changes.
+
+| Staged merge | Follow-up | What the checks established |
+| --- | --- | --- |
+| 56749910 and ba44af31 | [#619](https://github.com/robzilla1738/slime/pull/619) and [#626](https://github.com/robzilla1738/slime/pull/626) | [Z02](../Z02/README.md) links shared types through diamond C includes and keeps nonassociative arithmetic grouping. Go indexes UTF-8 bytes. A real Go HTTP ASCII package passes unedited. Blood 0.0.27 supports the separately checked native fixture. Earlier grouped import syntax is an extension. Pinned match and ANSI sources still fail. |
+| 808a9fda and 00fa3721 | [#620](https://github.com/robzilla1738/slime/pull/620) and [#625](https://github.com/robzilla1738/slime/pull/625) | S04 [array select](../S04/array-select.md) and [direct lock](../S04/ticket-lock.md) use compact JIT continuations. Repeated calls, disabled arms, bounded prefixes, timeouts, parent reacquisition and zero retained frame bytes passed. |
+| 094ea4fb and 59fe06a8 | [#621](https://github.com/robzilla1738/slime/pull/621) and [#627](https://github.com/robzilla1738/slime/pull/627) | [Z03](../Z03/README.md) adds projected writes, concrete reflection and generic free functions. Returned for disjoint fields and missing scalar entry results. On resubmission indexed and sibling field updates returned 49 on all three paths. Repeated nested generic calls also matched the seed, interpreted and native paths. |
+| 63d6feae | [#622](https://github.com/robzilla1738/slime/pull/622) | [Z01](../Z01/fixed-layout.md) preserves fixed array sizes. The reviewer caught late imports and wildcard primitive shadowing. All 15 focused checks passed after repair. |
+| a65d8925 and 4261c322 | [#623](https://github.com/robzilla1738/slime/pull/623) and [#629](https://github.com/robzilla1738/slime/pull/629) | [D09](../D09/README.md) reconstructs SILK, CELT, Hybrid and mixed-mode Opus. Independent 13,761-sample SILK comparison reached 55.51 dB. Short stereo CELT frames retained 23,471 samples per channel at 63.23 and 79.85 dB. |
+| 9f221ad4 | [#624](https://github.com/robzilla1738/slime/pull/624) | [Q06](../Q06/grayscale.md) adds ten caller-buffer imaging packages. Independent boundary checks and documentation-only consumers passed. |
+| bba8245a | [#628](https://github.com/robzilla1738/slime/pull/628) | [S05](../S05/protected-h3.md) adds authenticated HTTP/3 and duplex streams on native Rust hosts. Independent HTTP/3-only curl sent and received 15 MiB byte for byte. Host applications must keep the session alive until their peer consumes the response. |
+
+The stage-two compiler at ed01af7c passed all 183 package source checks on 9f221ad4. On 4261c322, 17 paths through the shared media tree report E0401 on the CELT cosine recurrence. Standard library checks remain 57/57 and examples 8/8. The Rust compiler's package audit on 4261c322 passed all 111 manifests and 110 library consumers, with 214 tests and 105 grant-free packages. Counts include fixtures only as specified by the auditor. Repeat the file sweep above with the corresponding Z03 compiler.
+
+```sh
+cargo fetch --locked
+cargo build --locked --offline -p slime-cli -p slime-port -p slime-migrate
+cargo test --offline --locked -p slime-net --test s05_secure_h3 --test h3_metadata_review
+cargo test --locked --offline -p slime-cranelift --test s04_direct_lock --test s04_array_select --test s04_review_jan_select --test s04_review_january_reacquire
+python3 -B bench/v008/packages/ecosystem_audit.py --slime "$PWD/target/debug/slime" --strict-trusted --json-out target/package-summary.json
+python3 -B tools/spec_facts.py --check
+python3 -B tools/q05/build_offline_help.py --check
+python3 -B -m unittest discover -s bench/v010/q09/tests -p 'test_*py' -k inventory
+```
+
+Both inventory checks passed after fetching the locked cross-target dependencies. The first offline run lacked js-sys in the Cargo cache.

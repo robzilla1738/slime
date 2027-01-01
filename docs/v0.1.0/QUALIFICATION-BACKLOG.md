@@ -6,13 +6,16 @@
 
 [Staging evidence and reproduction](evidence/orders/Q10/january-progress.md) · [Current status](HANDOFF.md)
 
-Keep all five original gaps below open. Three additional provisional orders contain missing functionality. S04 needs compact continuations for the remaining wait shapes. S05 needs a maintained protected QUIC transport and interoperable HTTP/3. P07 requires a bundled C compiler. Assess existing toolchains and get owner approval before adding dependencies outside lock files or vendoring a compiler.
+Keep all five original gaps below open. Three additional provisional orders contain missing functionality. S04 needs compact continuations for the remaining wait shapes. S05 needs a maintained protected QUIC transport and interoperable HTTP/3. P07 requires a bundled C compiler. The owner approved adding locked QUIC/TLS libraries and preparing a local companion Clang bundle with license notices. The native HTTP/3 transport is staged. Safe Slime and cross-engine support remain open.
 
 The following measurements guide optimization. They do not waive the 2% time and 1% size limits for guarded programs. Compare guarded artifacts with the last qualified build on a quiet host.
 
 - Migration batch wall time increased about 3% under concurrent load. The development port tool grew 5.69% versus its preceding change. Repeat on the qualified host.
 - The self-hosted compiler grew from 424,456 through 457,992 to 475,352 bytes. The media development client grew from 1,431,784 to 1,466,856 bytes with predictive AVC.
 - Keep cross-platform CI, hardware, device, external project, maintainer and signing evidence separate from implementation. The owner has authorized no release.
+
+- The development migrator went from 9,770,096 to 10,089,552 bytes. The optimized port tool went from 1,451,088 to 1,544,176 to 1,582,992 bytes.
+- Later self-hosted binaries measured 509,080 then 526,360 bytes. Opus decoding grew the media development client to 2,100,376 bytes. The JIT development archive measured 14,402,272 bytes after direct lock support. The separate debug HTTP/3 echo example was 11,255,440 bytes.
 
 ## December 31 history
 
@@ -37,7 +40,7 @@ Earlier merged batches also on `c0506c6e7800`: `Q09` (#587 `965616a1`), **5/5 Wa
 
 ## Section A · Remaining multi-year moonshot gaps (5 provisional orders)
 
-Only these 5 orders stay honestly marked **Missing functionality** in [FEATURES.md](FEATURES.md).
+These five were the original recorded gaps. The January notes and [tracker](FEATURES.md) supersede the counts and implementation details below.
 
 | Order | Landed | Remaining software or raised-bar gap |
 | --- | --- | --- |
@@ -49,7 +52,7 @@ Only these 5 orders stay honestly marked **Missing functionality** in [FEATURES.
 
 ## Section B · Implemented provisional orders — perf, hardware, people & cross-OS (77)
 
-All 77 orders below are marked **Implemented** in [FEATURES.md](FEATURES.md).
+This was the December classification. January review identified missing functionality in S04, S05 and P07.
 
 ### Performance / scale qualification (quiet-host or cluster load)
 - `B05` (quiet-host size/perf CI), `G07` (discrete GPU perf), `G08` (in-process zero-RPC perf + multi-vendor), `M02` (LP02 `3.044x` vs `3x` checkpoint cost), `M04` (4 physical GPU machines + quiet-host 80% scale), `Q03` (paired quiet-host benchmark campaign), `R18` (quiet-host cold-start 2% time / 1% size), `T02` (arbitrary `main()` ABI + quiet-host 30-pair `>=98%` throughput), `V02` (A33/Linux/AArch64 drift), `V03` (CPUID/HWCAP tuning + cross-OS vector perf), `V04` (cross-OS vector/PGO perf), `W01` (quiet-host perf), `Y05` (quiet-host `<1%` overhead), `Y06` (quiet-host large-dataset perf), `Y09` (`53.63 ms` vs `50 ms` busy-host).
@@ -65,8 +68,8 @@ Anchor summary retained for `#open-orders` links from [FEATURES.md](FEATURES.md)
 
 | Group | Orders |
 | --- | --- |
-| Section A (missing functionality, 5) | `D09`, `Q06`, `Z01`, `Z02`, `Z03` |
-| Section B (qualification only, 77) | `B05`, `C01`, `C05`, `C06`, `D05`, `D06`, `E01`, `E08`, `F03`, `F04`, `G01`, `G04`, `G06`, `G07`, `G08`, `G09`, `G10`, `G11`, `G12`, `K01`, `K02`, `K03`, `L12`, `M01`, `M02`, `M03`, `M04`, `P05`, `P07`, `P08`, `P09`, `Q02`, `Q03`, `Q04`, `Q05`, `Q08`, `Q09`, `R02`, `R12`, `R18`, `R19`, `S04`, `S05`, `S06`, `S07`, `T02`, `T05`, `T07`, `T09`, `V02`, `V03`, `V04`, `W01`, `W03`, `X02`, `X03`, `X04`, `X05`, `X06`, `X07`, `X08`, `X09`, `X10`, `Y01`, `Y02`, `Y03`, `Y05`, `Y06`, `Y07`, `Y08`, `Y09`, `Y10`, `Y11`, `Y12`, `Z04`, `Z05`, `Z06` |
+| Identified implementation gaps (8) | `D09`, `Q06`, `Z01`, `Z02`, `Z03`, `S04`, `S05`, `P07` |
+| Other provisional orders (74) | `B05`, `C01`, `C05`, `C06`, `D05`, `D06`, `E01`, `E08`, `F03`, `F04`, `G01`, `G04`, `G06`, `G07`, `G08`, `G09`, `G10`, `G11`, `G12`, `K01`, `K02`, `K03`, `L12`, `M01`, `M02`, `M03`, `M04`, `P05`, `P08`, `P09`, `Q02`, `Q03`, `Q04`, `Q05`, `Q08`, `Q09`, `R02`, `R12`, `R18`, `R19`, `S06`, `S07`, `T02`, `T05`, `T07`, `T09`, `V02`, `V03`, `V04`, `W01`, `W03`, `X02`, `X03`, `X04`, `X05`, `X06`, `X07`, `X08`, `X09`, `X10`, `Y01`, `Y02`, `Y03`, `Y05`, `Y06`, `Y07`, `Y08`, `Y09`, `Y10`, `Y11`, `Y12`, `Z04`, `Z05`, `Z06` |
 
 ## Earlier baseline observations (retained for audit continuity)
 

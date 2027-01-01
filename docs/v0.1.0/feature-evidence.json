@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "13544accac96acdf209b700afa65a14e78b81104",
-    "note": "VP8 inter frames and baseline H.264 multi-slice I/P decode now match independent fixtures. Other profiles, AV1, HEVC, VP9 and Opus synthesis remain open.",
+    "commit": "4261c3220d4bfee24e853bee83890232ffa0c0d3",
+    "note": "VP8 inter frames, baseline AVC I/P and Opus SILK, CELT and Hybrid now decode. Multistream, packet loss, other video profiles, AV1, HEVC, VP9 and conformance remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -234,8 +234,8 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "b6883c4e39d2ddefc615bde48346269bd48a5b72",
-    "note": "101 manifests verified, 95 grant-free. Still need 300 useful packages, 200 grant-free, independent projects and maintainers.",
+    "commit": "9f221ad46dd4332bcf392234b921bf4b8a31cd85",
+    "note": "111 manifests, 105 grant-free. Still need 300 useful packages, 200 grant-free, five external projects and maintainers.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "13544accac96acdf209b700afa65a14e78b81104",
-    "note": "Implementation follow-ups are staged. Draft #609 is on hold. No final qualification or release decision.",
+    "commit": "bba8245a4427362b169a9d5d3b92f3eacd2c44b0",
+    "note": "20 follow-up submissions staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -282,15 +282,15 @@
     "state": "Implemented"
   },
   "S04": {
-    "commit": "13544accac96acdf209b700afa65a14e78b81104",
-    "note": "JIT compact waits support channel receive and send. Select, locks, scope waits and network waits still require fibers in some cases. Million-task qualification remains open.",
-    "proof": "../../crates/slime-cranelift/src/conc/coro.rs",
+    "commit": "00fa37213118268416e65f27f0842ae86b91f00d",
+    "note": "JIT array-backed select and direct ticket locks park on heap continuations. Lock callbacks, network and scope waits still use fibers. Million-task proof remains open.",
+    "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "S05": {
-    "commit": "13544accac96acdf209b700afa65a14e78b81104",
-    "note": "The QUIC loopback transport uses a cleartext envelope. Protected QUIC and interoperable HTTP/3 still need implementation.",
-    "proof": "../../crates/slime-net/src/quic.rs",
+    "commit": "bba8245a4427362b169a9d5d3b92f3eacd2c44b0",
+    "note": "Native QUIC with TLS 1.3 and streaming HTTP/3 passed an independent 15 MiB curl exchange. Safe Slime access across engines, lifecycle and protocol qualification remain open.",
+    "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "S06": {
@@ -480,20 +480,20 @@
     "state": "Implemented"
   },
   "Z01": {
-    "commit": "92ace377d4e00bd5c3dbf928dfa3f7fa83cc0c24",
-    "note": "Recursive sibling modules now translate. SLIME-26 diagnostic-free production functions reached 75.14%. The 90% unedited target and whole-package proof remain open.",
+    "commit": "63d6feaee2f42edaca7af08c812f59bb448b5120",
+    "note": "Rust sibling cycles and portable size constants improved. SLIME-26 diagnostic-free production functions reached 75.14%. Unedited whole-crate targets remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "2665eaadaa862a50547c226f202eca62862c4f92",
-    "note": "Multi-file C, Go and TypeScript parity plus grouped Go declarations. Unedited coverage across 80 external packages remains open.",
+    "commit": "ba44af3170118b5a2f41ec38fe1cefe99e9acfc8",
+    "note": "C header linking, Go byte operations, Blood qualified calls and TypeScript grouping improved. HTTP ASCII passes, pinned match and ANSI do not. The 80-package target remains open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "366e4e26bab646be72b1ebd5eda1e7707eb92d68",
-    "note": "Stage 2 and 3 agree. File checks pass for 57/57 std, 159/172 packages, 8/8 examples. Remaining language features, backends, tooling and executable parity are open.",
+    "commit": "59fe06a89fb571948ccb866aeb937e995def6fef",
+    "note": "Generic free functions, reflection and disjoint writes execute. The checker passed 183/183 package paths before the new CELT code. A shared math typing defect affects 17 paths. Full backend, language and tooling parity remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
