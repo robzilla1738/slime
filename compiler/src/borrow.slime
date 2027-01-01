@@ -451,6 +451,66 @@ fn split_use_leaf(path: str, cur_mod: str) -> (String, String) {
     (String.from(m), leaf)
 }
 
+fn borrow_call(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, eu: usize, use_pos: [(String, u32)]) {
+    let ea = ast.exprs[eu].a
+    let els = ast.exprs[eu].list_start
+    let ell = ast.exprs[eu].list_len
+    if !checked.module_calls[mod_off + eu] { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
+    let mut mut_roots: Vec<String> = Vec.new()
+    let mut ai = els.to_usize()
+    let ae = ai + ell.to_usize()
+    let mut arg_idx = 0usize
+    while ai < ae {
+        let am = ast.call_args[ai].mode
+        let av = ast.call_args[ai].value
+        let ast_s = ast.call_args[ai].start
+        let ast_e = ast.call_args[ai].end
+        match am {
+            .Mut => match root_ident_of_expr(ast, av) {
+                Some(rn) => {
+                    let mut di = 0usize
+                    while di < mut_roots.len() {
+                        if mut_roots[di].as_str() == rn.as_str() {
+                            let mut msg = String.from("cannot pass `")
+                            msg.push_str(rn.as_str()); msg.push_str("` as `mut` more than once in the same call")
+                            ctx.diags.push(diag_new("E0405", msg.as_str(), ast_s, ast_e))
+                        }
+                        di += 1usize
+                    }
+                    mut_roots.push(rn.clone())
+                    match find_local(ctx, rn.as_str()) {
+                        Some(li) => {
+                            if !ctx.locals[li].is_mut {
+                                let mut msg = String.from("cannot borrow immutable binding `")
+                                msg.push_str(rn.as_str()); msg.push_str("` as `mut`")
+                                ctx.diags.push(diag_new("E0402", msg.as_str(), ast_s, ast_e))
+                            }
+                        }
+                        None => {}
+                    }
+                    check_move_or_mut(mut ctx, rn.as_str(), false, ast_s, ast_e)
+                }
+                None => {}
+            },
+            .Take => match root_ident_of_expr(ast, av) {
+                Some(rn) => { check_move_or_mut(mut ctx, rn.as_str(), true, ast_s, ast_e) }
+                None => {}
+            },
+            .Read => {
+                let requires_mut = if checked.module_calls[mod_off + eu] {
+                    fn_param_is_mut(prog, ast.exprs[ea.to_usize()].text.as_str(), ast.exprs[eu].text.as_str(), arg_idx)
+                } else { callee_requires_mut(prog, ctx.cur_mod.as_str(), ast, ea, arg_idx) }
+                if requires_mut {
+                    ctx.diags.push(diag_new("E0406", "call site must mark argument `mut` for `mut` parameter", ast_s, ast_e))
+                }
+                borrow_expr(prog, checked, mod_off, ast, mut ctx, av, use_pos)
+            }
+        }
+        arg_idx += 1usize
+        ai += 1usize
+    }
+}
+
 fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, eid: u32, use_pos: [(String, u32)]) {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return }
     let eu = eid.to_usize()
@@ -479,60 +539,12 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
         .Unary => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
         .Binary => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos); borrow_expr(prog, checked, mod_off, ast, mut ctx, eb, use_pos) }
         .Range => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos); borrow_expr(prog, checked, mod_off, ast, mut ctx, eb, use_pos) }
-        .Call => {
-            borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
-            let mut mut_roots: Vec<String> = Vec.new()
-            let mut ai = els.to_usize()
-            let ae = ai + ell.to_usize()
-            let mut arg_idx = 0usize
-            while ai < ae {
-                let am = ast.call_args[ai].mode
-                let av = ast.call_args[ai].value
-                let ast_s = ast.call_args[ai].start
-                let ast_e = ast.call_args[ai].end
-                match am {
-                    .Mut => match root_ident_of_expr(ast, av) {
-                        Some(rn) => {
-                            let mut di = 0usize
-                            while di < mut_roots.len() {
-                                if mut_roots[di].as_str() == rn.as_str() {
-                                    let mut msg = String.from("cannot pass `")
-                                    msg.push_str(rn.as_str()); msg.push_str("` as `mut` more than once in the same call")
-                                    ctx.diags.push(diag_new("E0405", msg.as_str(), ast_s, ast_e))
-                                }
-                                di += 1usize
-                            }
-                            mut_roots.push(rn.clone())
-                            match find_local(ctx, rn.as_str()) {
-                                Some(li) => {
-                                    if !ctx.locals[li].is_mut {
-                                        let mut msg = String.from("cannot borrow immutable binding `")
-                                        msg.push_str(rn.as_str()); msg.push_str("` as `mut`")
-                                        ctx.diags.push(diag_new("E0402", msg.as_str(), ast_s, ast_e))
-                                    }
-                                }
-                                None => {}
-                            }
-                            check_move_or_mut(mut ctx, rn.as_str(), false, ast_s, ast_e)
-                        }
-                        None => {}
-                    },
-                    .Take => match root_ident_of_expr(ast, av) {
-                        Some(rn) => { check_move_or_mut(mut ctx, rn.as_str(), true, ast_s, ast_e) }
-                        None => {}
-                    },
-                    .Read => {
-                        if callee_requires_mut(prog, ctx.cur_mod.as_str(), ast, ea, arg_idx) {
-                            ctx.diags.push(diag_new("E0406", "call site must mark argument `mut` for `mut` parameter", ast_s, ast_e))
-                        }
-                        borrow_expr(prog, checked, mod_off, ast, mut ctx, av, use_pos)
-                    }
-                }
-                arg_idx += 1usize
-                ai += 1usize
-            }
-        }
+        .Call => { borrow_call(prog, checked, mod_off, ast, mut ctx, eu, use_pos) }
         .MethodCall => {
+            if checked.module_calls[mod_off + eu] {
+                borrow_call(prog, checked, mod_off, ast, mut ctx, eu, use_pos)
+                return
+            }
             borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
             let mut ai = els.to_usize()
             let ae = ai + ell.to_usize()

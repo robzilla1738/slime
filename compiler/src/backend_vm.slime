@@ -98,13 +98,20 @@ fn eval_op(m: MirModule, fi: usize, oid: u32, locals: [Val]) -> Val {
     }
 }
 
-fn find_func(m: MirModule, name: str) -> Option<usize> {
+fn find_func(m: MirModule, name: str, current: str) -> Option<usize> {
+    let leaf = last_segment(name)
+    let qualified = leaf.len() < name.len()
+    let module_name = if qualified { name[0usize..name.len() - leaf.len() - 1usize] } else { current }
+    let mut other: Option<usize> = None
     let mut i = 0usize
     while i < m.funcs.len() {
-        if m.funcs[i].name.as_str() == name { return Some(i) }
+        if m.funcs[i].name.as_str() == leaf {
+            if m.funcs[i].mod_name.as_str() == module_name { return Some(i) }
+            if !qualified && match other { None => true, Some(_) => false } { other = Some(i) }
+        }
         i += 1usize
     }
-    None
+    other
 }
 
 fn check_int_bounds(ty: str, val: i64, op_name: str) -> Option<String> {
@@ -307,7 +314,7 @@ fn slice_value(base: Val, lo: Val, hi: Val, inclusive: bool) -> (bool, Val, Stri
     (true, result, String.new())
 }
 
-fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u32) -> (bool, Val, String) {
+fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, depth: u32) -> (bool, Val, String) {
     if depth > 256u32 {
         return (false, val_unit(), String.from("stack overflow"))
     }
@@ -586,10 +593,24 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
                             } else if cname == "Vec.new" || cname == "Vec.with_capacity" {
                                 out_v = val_agg("")
                             } else {
-                                match find_func(m, cname) {
+                                match find_func(m, cname, m.funcs[fi].mod_name.as_str()) {
                                     Some(tfi) => {
-                                        let (ok, rv, err) = exec_func(m, tfi, cargs.as_slice(), mut stdout, depth + 1u32)
+                                        let (ok, rv, err) = exec_func(m, tfi, mut cargs, mut stdout, depth + 1u32)
                                         if !ok { return (false, val_unit(), err) }
+                                        let modes = m.funcs[fi].rvals[rvi].modes_start.to_usize()
+                                        let mut arg = 0usize
+                                        while arg < cargs.len() {
+                                            if match m.funcs[fi].arg_modes[modes + arg] { .Mut => true, _ => false } {
+                                                let op = os.to_usize() + arg
+                                                let lid = m.funcs[fi].ops[op].u32_val.to_usize()
+                                                let local = match m.funcs[fi].ops[op].kind { .Local => true, _ => false }
+                                                if !local || lid >= locals.len() {
+                                                    return (false, val_unit(), String.from("VM mut argument needs a local"))
+                                                }
+                                                locals[lid] = clone_val(cargs[arg])
+                                            }
+                                            arg += 1usize
+                                        }
                                         out_v = rv
                                     }
                                     None => {
@@ -657,6 +678,11 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
             }
             .Return => {
                 let rv = eval_op(m, fi, cop, locals.as_slice())
+                let mut i = 0usize
+                while i < args.len() && i < m.funcs[fi].param_count.to_usize() {
+                    if m.funcs[fi].locals[i].is_mut { args[i] = clone_val(locals[i]) }
+                    i += 1usize
+                }
                 return (true, rv, String.new())
             }
             .Trap => {
@@ -670,11 +696,11 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
 }
 
 pub fn run_mir_main(m: MirModule) -> VmResult {
-    match find_func(m, "main") {
+    match find_func(m, "crate.main", "crate") {
         Some(fi) => {
             let mut stdout = String.new()
-            let empty: Vec<Val> = Vec.new()
-            let (ok, rv, err) = exec_func(m, fi, empty.as_slice(), mut stdout, 0u32)
+            let mut empty: Vec<Val> = Vec.new()
+            let (ok, rv, err) = exec_func(m, fi, mut empty, mut stdout, 0u32)
             VmResult {
                 ok: ok,
                 ret: rv.i,

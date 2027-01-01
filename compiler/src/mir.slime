@@ -934,8 +934,8 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             if ns_path {
                 let ns = ast.exprs[ea.to_usize()].text.clone()
                 let shadowed = match lookup_local(c, ns.as_str()) { Some(_) => true, None => false }
-                if !shadowed && (ns.as_str() == "String" || ns.as_str() == "Vec") {
-                    // Static constructor (`String.from(s)`, `Vec.new()`): a call, not a method on a value.
+                if checked.module_calls[off + eu] || (!shadowed && (ns.as_str() == "String" || ns.as_str() == "Vec")) {
+                    // Module functions and static constructors have no receiver argument.
                     let mut arg_ops: Vec<u32> = Vec.new()
                     let mut i = els.to_usize()
                     let ie = i + ell.to_usize()
@@ -948,7 +948,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                     let mut k = 0usize
                     while k < arg_ops.len() {
                         let _ = copy_op(mut c, arg_ops[k])
-                        c.f.arg_modes.push(.Read)
+                        c.f.arg_modes.push(ast.call_args[els.to_usize() + k].mode)
                         k += 1usize
                     }
                     let mut cn = ns

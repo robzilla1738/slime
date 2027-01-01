@@ -10,7 +10,7 @@ use crate.ast.{
     ParamMode, PatKind, StmtKind, TyKind,
 }
 use crate.resolve.{ResolvedProgram}
-use crate.check.{is_float_ty, is_int_ty, slice_type, ty_to_str}
+use crate.check.{CheckResult, is_float_ty, is_int_ty, slice_type, ty_to_str}
 
 struct GenReg {
     vecs: Vec<String>,
@@ -40,6 +40,8 @@ struct FnSig {
 }
 
 struct Cg {
+    checked: CheckResult,
+    mod_off: usize,
     reg: GenReg,
     fns: Vec<FnSig>,
     vars: Vec<LocalVar>,
@@ -413,15 +415,23 @@ fn pop_vars(mut cg: Cg, target_depth: u32) {
     }
 }
 
-fn find_fn_sig(cg: Cg, name: str, owner: str) -> Option<usize> {
+fn find_module_fn(cg: Cg, name: str, owner: str, module_name: str) -> Option<usize> {
     let mut i = 0usize
     while i < cg.fns.len() {
-        if cg.fns[i].orig.as_str() == name && cg.fns[i].owner.as_str() == owner && cg.fns[i].mod_name.as_str() == cg.cur_mod.as_str() {
+        if cg.fns[i].orig.as_str() == name && cg.fns[i].owner.as_str() == owner && cg.fns[i].mod_name.as_str() == module_name {
             return Some(i)
         }
         i += 1usize
     }
-    i = 0usize
+    None
+}
+
+fn find_fn_sig(cg: Cg, name: str, owner: str) -> Option<usize> {
+    match find_module_fn(cg, name, owner, cg.cur_mod.as_str()) {
+        Some(i) => return Some(i),
+        None => {}
+    }
+    let mut i = 0usize
     while i < cg.fns.len() {
         if cg.fns[i].orig.as_str() == name && cg.fns[i].owner.as_str() == owner {
             return Some(i)
@@ -1160,6 +1170,9 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             }
         }
         .MethodCall => {
+            if cg.checked.module_calls[cg.mod_off + eu] {
+                return cg.checked.expr_types[cg.mod_off + eu].clone()
+            }
             let bt = infer_ty(prog, ast, cg, ast.exprs[eu].a, "unknown")
             let m_s = ast.exprs[eu].text.clone()
             let m = m_s.as_str()
@@ -2100,6 +2113,12 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
         .Call => emit_call(prog, ast, mut cg, ea, els, ell, expected),
         .MethodCall => {
             let mc_base = ea.to_usize()
+            if cg.checked.module_calls[cg.mod_off + eu] {
+                match find_module_fn(cg, etext.as_str(), "", ast.exprs[mc_base].text.as_str()) {
+                    Some(si) => return emit_fn_call(prog, ast, mut cg, si, els, ell),
+                    None => return String.from("SLIME_UNRESOLVED_MODULE_FUNCTION"),
+                }
+            }
             let mc_is_path = match ast.exprs[mc_base].kind { .Path => true, _ => false }
             if mc_is_path {
                 let mc_nm = ast.exprs[mc_base].text.clone()
@@ -2384,6 +2403,43 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
     }
 }
 
+fn emit_fn_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, els: u32, ell: u32) -> String {
+    let mut o = cg.fns[si].mangled.clone()
+    o.push_str("(")
+    let mut i = 0u32
+    while i < ell {
+        if i > 0u32 { o.push_str(", ") }
+        let mode = if i.to_usize() < cg.fns[si].param_modes.len() { cg.fns[si].param_modes[i.to_usize()] } else { .Read }
+        let pty_s = if i.to_usize() < cg.fns[si].param_tys.len() { cg.fns[si].param_tys[i.to_usize()].clone() } else { String.from("unknown") }
+        let av_id = ast.call_args[(els + i).to_usize()].value
+        let arg_mode = ast.call_args[(els + i).to_usize()].mode
+        let av = emit_expr(prog, ast, mut cg, av_id, pty_s.as_str())
+        let is_mut = match mode { .Mut => true, _ => false }
+        let arg_is_mut = match arg_mode { .Mut => true, _ => false }
+        if is_mut {
+            if arg_is_mut {
+                o.push_str("&("); o.push_str(av.as_str()); o.push_str(")")
+            } else {
+                let t_arg = fresh_tmp(mut cg)
+                let mut td = String.from("  ")
+                td.push_str(c_ty(pty_s.as_str()).as_str())
+                td.push_str(" ")
+                td.push_str(t_arg.as_str())
+                td.push_str(" = ")
+                td.push_str(av.as_str())
+                td.push_str(";\n")
+                emit_stmt(mut cg, td.as_str())
+                o.push_str("&("); o.push_str(t_arg.as_str()); o.push_str(")")
+            }
+        } else {
+            o.push_str(av.as_str())
+        }
+        i += 1u32
+    }
+    o.push_str(")")
+    o
+}
+
 fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell: u32, expected: str) -> String {
     let ce = ea.to_usize()
     match ast.exprs[ce].kind {
@@ -2465,42 +2521,7 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
                 let mut o = String.from("(("); o.push_str(c_ty(rt.as_str()).as_str()); o.push_str("){ .tag = 1, .err = "); o.push_str(av.as_str()); o.push_str(" })"); return o
             }
             match find_fn_sig(cg, fnm, "") {
-                Some(si) => {
-                    let mut o = cg.fns[si].mangled.clone()
-                    o.push_str("(")
-                    let mut i = 0u32
-                    while i < ell {
-                        if i > 0u32 { o.push_str(", ") }
-                        let mode = if i.to_usize() < cg.fns[si].param_modes.len() { cg.fns[si].param_modes[i.to_usize()] } else { .Read }
-                        let pty_s = if i.to_usize() < cg.fns[si].param_tys.len() { cg.fns[si].param_tys[i.to_usize()].clone() } else { String.from("unknown") }
-                        let av_id = ast.call_args[(els + i).to_usize()].value
-                        let arg_mode = ast.call_args[(els + i).to_usize()].mode
-                        let av = emit_expr(prog, ast, mut cg, av_id, pty_s.as_str())
-                        let is_mut = match mode { .Mut => true, _ => false }
-                        let arg_is_mut = match arg_mode { .Mut => true, _ => false }
-                        if is_mut {
-                            if arg_is_mut {
-                                o.push_str("&("); o.push_str(av.as_str()); o.push_str(")")
-                            } else {
-                                let t_arg = fresh_tmp(mut cg)
-                                let mut td = String.from("  ")
-                                td.push_str(c_ty(pty_s.as_str()).as_str())
-                                td.push_str(" ")
-                                td.push_str(t_arg.as_str())
-                                td.push_str(" = ")
-                                td.push_str(av.as_str())
-                                td.push_str(";\n")
-                                emit_stmt(mut cg, td.as_str())
-                                o.push_str("&("); o.push_str(t_arg.as_str()); o.push_str(")")
-                            }
-                        } else {
-                            o.push_str(av.as_str())
-                        }
-                        i += 1u32
-                    }
-                    o.push_str(")")
-                    return o
-                }
+                Some(si) => return emit_fn_call(prog, ast, mut cg, si, els, ell),
                 None => return String.from("0"),
             }
         }
@@ -2942,8 +2963,9 @@ fn emit_fn_body(prog: ResolvedProgram, ast: Ast, mut cg: Cg, mut out: String, it
 }
 
 /// Emits complete, deterministic, standalone ISO C11 for `prog`.
-pub fn emit_c_program(prog: ResolvedProgram, rt_source: str) -> String {
+pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_source: str) -> String {
     let mut cg = Cg {
+        checked: checked, mod_off: 0usize,
         reg: GenReg {
             vecs: Vec.new(), slices: Vec.new(), opts: Vec.new(),
             ress: Vec.new(), tups: Vec.new(), arrs: Vec.new(),
@@ -2961,6 +2983,7 @@ pub fn emit_c_program(prog: ResolvedProgram, rt_source: str) -> String {
     let mut cur_sig = 0usize
     let mut mi = 0usize
     while mi < prog.mods.len() {
+        cg.mod_off = cg.checked.mod_type_offsets[mi].to_usize()
         let mut ti = 0usize
         while ti < prog.mods[mi].ast.top_items.len() {
             let iid = prog.mods[mi].ast.top_items[ti].to_usize()

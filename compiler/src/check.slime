@@ -20,6 +20,7 @@ pub struct VarBinding {
 pub struct CheckResult {
     pub diags: Vec<Diag>,
     pub expr_types: Vec<String>,
+    pub module_calls: Vec<bool>,  // one slot per expression, indexed like expr_types
     pub mod_type_offsets: Vec<u32>,
 }
 
@@ -31,6 +32,7 @@ struct CheckCtx {
     cur_mod: String,
     diags: Vec<Diag>,
     expr_tys: Vec<String>,
+    module_calls: Vec<bool>,
     ty_off: usize,           // offset of the current module's slots in `expr_tys`
     ty_params: Vec<String>,  // generic type parameters of the function being checked
 }
@@ -371,42 +373,38 @@ fn subst_fn_ret_ty(ast: Ast, iu: usize, ret: str, arg_tys: [String]) -> String {
     String.from("unknown")
 }
 
-fn lookup_fn_sig_args(prog: ResolvedProgram, name: str, cur_mod: str, arg_tys: [String]) -> Option<(String, u32)> {
+fn function_symbol(prog: ResolvedProgram, name: str, module_name: str) -> Option<usize> {
     let mut i = 0usize
     while i < prog.syms.len() {
-        let is_fn = match prog.syms[i].kind { .Fn => true, .ExternFn => true, _ => false }
-        if is_fn && prog.syms[i].name.as_str() == name && prog.syms[i].mod_name.as_str() == cur_mod {
-            match find_mod_idx(prog, prog.syms[i].mod_name.as_str()) {
-                Some(mi) => {
-                    let iu = prog.syms[i].item_id.to_usize()
-                    let rt = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iu].ret_ty)
-                    let sub = subst_fn_ret_ty(prog.mods[mi].ast, iu, rt.as_str(), arg_tys)
-                    let pl = prog.mods[mi].ast.items[iu].params_len
-                    return Some((sub, pl))
-                }
-                None => {}
-            }
-        }
-        i += 1usize
-    }
-    i = 0usize
-    while i < prog.syms.len() {
-        let is_fn = match prog.syms[i].kind { .Fn => true, .ExternFn => true, _ => false }
-        if is_fn && prog.syms[i].name.as_str() == name {
-            match find_mod_idx(prog, prog.syms[i].mod_name.as_str()) {
-                Some(mi) => {
-                    let iu = prog.syms[i].item_id.to_usize()
-                    let rt = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iu].ret_ty)
-                    let sub = subst_fn_ret_ty(prog.mods[mi].ast, iu, rt.as_str(), arg_tys)
-                    let pl = prog.mods[mi].ast.items[iu].params_len
-                    return Some((sub, pl))
-                }
-                None => {}
-            }
+        if prog.syms[i].name.as_str() == name && (module_name.len() == 0usize || prog.syms[i].mod_name.as_str() == module_name) {
+            let is_fn = match prog.syms[i].kind { .Fn => true, .ExternFn => true, _ => false }
+            if is_fn { return Some(i) }
         }
         i += 1usize
     }
     None
+}
+
+fn function_signature(prog: ResolvedProgram, symbol: usize, arg_tys: [String]) -> Option<(String, u32)> {
+    let mi = match find_mod_idx(prog, prog.syms[symbol].mod_name.as_str()) {
+        Some(index) => index,
+        None => return None,
+    }
+    let iu = prog.syms[symbol].item_id.to_usize()
+    let rt = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iu].ret_ty)
+    let sub = subst_fn_ret_ty(prog.mods[mi].ast, iu, rt.as_str(), arg_tys)
+    Some((sub, prog.mods[mi].ast.items[iu].params_len))
+}
+
+fn lookup_fn_sig_args(prog: ResolvedProgram, name: str, cur_mod: str, arg_tys: [String]) -> Option<(String, u32)> {
+    match function_symbol(prog, name, cur_mod) {
+        Some(i) => return function_signature(prog, i, arg_tys),
+        None => {}
+    }
+    match function_symbol(prog, name, "") {
+        Some(i) => function_signature(prog, i, arg_tys),
+        None => None,
+    }
 }
 
 fn lookup_fn_sig(prog: ResolvedProgram, name: str, cur_mod: str) -> Option<(String, u32)> {
@@ -886,8 +884,17 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 while ai < ae { arg_tys.push(check_expr(prog, ast, mut ctx, ast.call_args[ai].value, "unknown")); ai += 1usize }
                 let m = etext.as_str()
                 if ns_kind == 2u32 {
-                    match lookup_fn_sig_args(prog, m, ns.as_str(), arg_tys.as_slice()) {
+                    let signature = match function_symbol(prog, m, ns.as_str()) {
+                        Some(i) => {
+                            if prog.syms[i].is_pub || ns.as_str() == ctx.cur_mod.as_str() {
+                                function_signature(prog, i, arg_tys.as_slice())
+                            } else { None }
+                        }
+                        None => None,
+                    }
+                    match signature {
                         Some((ret, arity)) => {
+                            ctx.module_calls[ctx.ty_off + eu] = true
                             if ell != arity {
                                 let mut msg = String.from("function `")
                                 msg.push_str(ns.as_str()); msg.push_str("."); msg.push_str(m); msg.push_str("` expects different argument count")
@@ -1328,7 +1335,7 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
     let mut ctx = CheckCtx {
         vars: Vec.new(), scope_depth: 0u32,
         cur_ret_ty: String.from("()"), cur_self_ty: String.new(), cur_mod: String.new(),
-        diags: Vec.new(), expr_tys: Vec.new(), ty_off: 0usize, ty_params: Vec.new(),
+        diags: Vec.new(), expr_tys: Vec.new(), module_calls: Vec.new(), ty_off: 0usize, ty_params: Vec.new(),
     }
     let mut offsets: Vec<u32> = Vec.new()
     let mut mi = 0usize
@@ -1339,6 +1346,7 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
         let mut ei = 0usize
         while ei < prog.mods[mi].ast.exprs.len() {
             ctx.expr_tys.push(String.from("unknown"))
+            ctx.module_calls.push(false)
             ei += 1usize
         }
         let mut ti = 0usize
@@ -1379,5 +1387,5 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
         }
         mi += 1usize
     }
-    CheckResult { diags: ctx.diags, expr_types: ctx.expr_tys, mod_type_offsets: offsets }
+    CheckResult { diags: ctx.diags, expr_types: ctx.expr_tys, module_calls: ctx.module_calls, mod_type_offsets: offsets }
 }
