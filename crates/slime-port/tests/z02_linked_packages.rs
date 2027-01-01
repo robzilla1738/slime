@@ -5431,3 +5431,31 @@ test "derived equality uses the user comparator and cloned rows are independent"
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_fixed_concat() {
+    let source = r#"namespace fixed_concat
+fn tail(texts:[str])->u64 { texts[0u64].len()+texts[1u64].len() }
+test "named text rows and indexed appends stay live" {
+    let owned: str = std.text.repeat("X", 3u64)
+    let rows:[str;2]=[owned,"Z"]
+    assert tail(rows)==4u64
+    let items:Vec<str> = ["a","bb"]
+    assert tail(items.view_of())==3u64
+    let nums:Vec<u64>=[4u64]
+    nums.push(nums[0u64])
+    assert nums[1u64]==4u64
+}
+"#;
+    let dir = source_tree(
+        "fixed_concat",
+        &[
+            ("package.blood", "Package { name: \"fixed_concat\", caps: [] }\n"),
+            ("fixed_concat.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
