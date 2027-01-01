@@ -217,6 +217,19 @@ impl BloodCtx<'_> {
         let class = path(owner);
         let class = class.as_deref().unwrap_or_default();
         let method = method.as_str();
+        if let ("swap", [a, b]) = (method, args) {
+            if self
+                .infer_expr_type(owner)
+                .is_some_and(|t| t.starts_with("Vec<") || t.starts_with('['))
+            {
+                return Some(format!(
+                    "{}.swap({}, {})",
+                    self.render_expr(owner, None),
+                    self.render_as_usize(&a.2),
+                    self.render_as_usize(&b.2)
+                ));
+            }
+        }
         if class == "std.bigint.BigInt" {
             self.declare_bigint();
             let values = args

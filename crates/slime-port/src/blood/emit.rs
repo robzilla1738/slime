@@ -157,6 +157,20 @@ pub(super) fn emit_linked(
         }
     }
 
+    // Slime's constant declaration grammar cannot refer to a comptime
+    // accessor. Carry the binding mode to dependent constants, in any order.
+    loop {
+        let count=ctx.enum_tables.len();
+        for item in items() {
+            if let Item::Const(c)=item {
+                if computed_constant(&c.value,&ctx.enum_tables) {
+                    ctx.enum_tables.insert(safe_ident(&c.name));
+                }
+            }
+        }
+        if count==ctx.enum_tables.len() {break}
+    }
+
     if let Some(ns) = &file.namespace {
         ctx.em.flush_comments_before(1);
         ctx.em
@@ -201,6 +215,17 @@ pub(super) fn emit_linked(
 
 fn has_attr(attrs: &[Attr], name: &str) -> bool {
     attrs.iter().any(|a| a.name == name)
+}
+
+fn computed_constant(expr:&Expr,calls:&BTreeSet<String>)->bool {
+    match expr {
+        Expr::Ident(name,_)=> calls.contains(&safe_ident(name)),
+        Expr::Call{..}=>true,
+        Expr::Paren(inner,_)|Expr::Unary(_,inner,_)=>computed_constant(inner,calls),
+        Expr::Binary(_,lhs,rhs,_)=>computed_constant(lhs,calls) || computed_constant(rhs,calls),
+        Expr::Array(values,_)|Expr::Tuple(values,_)=>values.iter().any(|expr|computed_constant(expr,calls)),
+        _=>false
+    }
 }
 
 fn has_soa_derive(attrs: &[Attr]) -> bool {
@@ -400,7 +425,7 @@ impl BloodCtx<'_> {
                 if self.enum_tables.contains(&id) {
                     // The Slime constant evaluator accepts aggregate arrays but
                     // cannot yet resolve inferred enum tags inside them.
-                    let body = if matches!(c.value, Expr::Call { .. }) {
+                    let body = if computed_constant(&c.value,&self.enum_tables) {
                         format!("comptime {{ {val_s} }}")
                     } else { val_s };
                     self.em.writeln(&format!("{vis}fn {id}() -> {ty_s} {{ {body} }}"));
@@ -1487,7 +1512,8 @@ impl BloodCtx<'_> {
                 None
             }
             Expr::Bool(_, _) => Some("bool".to_owned()),
-            Expr::Str(text, _) => Some(if text.contains("${") { "String" } else { "str" }.to_owned()),
+            Expr::Str(_, _) => Some("str".into()),
+            Expr::Format(..) => Some("String".into()),
             Expr::Array(values, _) => values.iter().find_map(|v| self.infer_expr_type(v)).map(|ty| format!("[{ty}]")),
             Expr::Repeat(value, _, _) => self.infer_expr_type(value).map(|ty| format!("[{ty}]")),
             Expr::Catch(inner,..) | Expr::TryQ(inner, _) => {
@@ -1511,7 +1537,7 @@ impl BloodCtx<'_> {
                     if self.enum_tables.contains(&id) {return self.lookup_type(&id)}
                 }
                 if let Some(bt) = self.infer_expr_type(base) {
-                    if field == "len" && (bt.starts_with("Vec<") || bt.starts_with('[')) { return Some("u64".into()); }
+                    if field == "len" && (bt.starts_with("Vec<") || bt.starts_with('[') || matches!(bt.as_str(),"str"|"String")) { return Some("u64".into()); }
                     if let Ok(index) = field.parse::<usize>() {
                         if let Some(types) = bt.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
                             return types.split(',').nth(index).map(|s| s.trim().to_owned());
@@ -1543,7 +1569,9 @@ impl BloodCtx<'_> {
                 None
             }
             Expr::Index(base, idx, _) => {
-                if matches!(idx.as_ref(), Expr::Binary(".." | "..=", ..) | Expr::OpenRange(..)) { return self.infer_expr_type(base); }
+                if matches!(idx.as_ref(), Expr::Binary(".." | "..=", ..) | Expr::OpenRange(..)) {
+                    return self.infer_expr_type(base).map(|t|if matches!(t.as_str(),"String" | "_BloodText"){ "str".into() }else{t});
+                }
                 let bt = self.infer_expr_type(base)?;
                 bt.strip_prefix("Vec<")
                     .and_then(|s| s.strip_suffix('>'))
@@ -1789,6 +1817,9 @@ impl BloodCtx<'_> {
                 return format!("{name}.new()");
             }
         }
+        if expected_ty == Some("String") && !matches!(expr,Expr::Str(..)) && self.infer_expr_type(expr).as_deref()==Some("str") {
+            return format!("String.from({})",self.render_expr(expr,None));
+        }
         if expected_ty==Some("_BloodText") && self.infer_expr_type(expr).as_deref()==Some("String") {
             return format!("_BloodText.from_str({}.as_str())",self.render_expr(expr,None));
         }
@@ -1816,17 +1847,24 @@ impl BloodCtx<'_> {
             }
             Expr::Float(raw, _) => raw.clone(),
             Expr::Bool(b, _) => b.to_string(),
+            Expr::Format(items,tail,_) => self.render_interpolation(items,tail),
             Expr::Str(s, _) => {
-                let value = self.string_literal(s, expr.line());
+                let value = escape_slime_string(s);
                 if expected_ty == Some("_BloodText") { return format!("_BloodText.from_str({value})"); }
                 if s.is_empty() && expected_ty == Some("String") {
                     return "String.with_capacity(0usize)".into();
                 }
-                if expected_ty == Some("String") && !s.contains("${") {
+                if expected_ty == Some("String") {
                     format!("String.from({value})")
                 } else { value }
             }
-            Expr::Char(c, _) => char_to_u8_literal(c),
+            Expr::Char(c, _) => {
+                let byte=char_to_u8_literal(c);
+                if let Some(t)=expected_ty.filter(|t|is_int_type_name(t) && *t!="u8") {
+                    return format!("{}{t}",byte.trim_end_matches("u8"))
+                }
+                byte
+            }
             Expr::Ident(name, _) => {
                 let sn = safe_ident(name);
                 if self.enum_tables.contains(&sn) && !self.local_types.iter().skip(1).any(|scope| scope.contains_key(&sn)) {
@@ -1972,7 +2010,7 @@ impl BloodCtx<'_> {
                 if self.infer_expr_type(expr).as_deref() == Some("_BloodOptionalText") {
                     return format!("{bs}.{}.view()",safe_ident(field));
                 }
-                if field == "len" && self.infer_expr_type(base).is_some_and(|t| t.starts_with("Vec<") || t.starts_with('[')) {
+                if field == "len" && self.infer_expr_type(base).is_some_and(|t| t.starts_with("Vec<") || t.starts_with('[') || matches!(t.as_str(),"str"|"String")) {
                     return format!("{bs}.len().to_u64()");
                 }
                 if field.bytes().all(|b| b.is_ascii_digit()) { return format!("{bs}.{field}"); }
@@ -2313,6 +2351,12 @@ impl BloodCtx<'_> {
                 let ty=intrinsics::path(owner).unwrap_or_default();
                 let name=safe_ident(&format!("{}.{}",ty.rsplit('.').next().unwrap_or(""),method));
                 (self.fn_param_types.get(&name).cloned().unwrap_or_default(),self.fn_param_muts.get(&name).cloned().unwrap_or_default())
+            }
+            Expr::Field(owner,method,_) => {
+                let id = self.infer_expr_type(owner).map(|t|safe_ident(&format!("{t}.{method}"))).unwrap_or_default();
+                let types=self.fn_param_types.get(&id).and_then(|v|v.get(1..)).unwrap_or_default();
+                let modes=self.fn_param_muts.get(&id).and_then(|v|v.get(1..)).unwrap_or_default();
+                (types.to_vec(),modes.to_vec())
             }
             Expr::Ident(n, _) => {
                 let sn = safe_ident(n);
@@ -2700,6 +2744,9 @@ fn scan_expr_mut(expr: &Expr, out: &mut BTreeSet<String>) {
             for e in elems {
                 scan_expr_mut(e, out);
             }
+        }
+        Expr::Format(parts,..) => {
+            for (_,expr) in parts {scan_expr_mut(expr,out)}
         }
         Expr::DotVariant { args: Some(elems), .. } => {
             for e in elems {

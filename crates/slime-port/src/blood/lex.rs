@@ -13,6 +13,8 @@ pub enum TokKind {
     Float(String),
     /// Double-quoted string literal (raw unescaped contents).
     Str(String),
+    /// Literal prefixes and separately lexed interpolation expressions.
+    Format(Vec<(String, Vec<Token>)>, String),
     /// Byte string, including non-UTF8 escapes.
     Bytes(Vec<u8>),
     /// Single-quoted char literal (raw contents, e.g. `0`, `\n`).
@@ -42,14 +44,24 @@ pub struct LexOutput {
 
 /// Tokenizes Blood source text, preserving comments and rejecting unterminated literals/comments.
 pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
+    scan(src, 1, 0).map(|(output,_)| output)
+}
+
+// Interpolation terminates at the matching right brace. Nested literals,
+// comments and braced expressions use the same scanner as the outer file.
+fn scan(src:&str, mut line:usize, depth:usize) -> Result<(LexOutput,usize),(usize,String)> {
+    if depth>128 {return Err((line,"interpolation nesting exceeds the reader stack".into()))}
     let bytes = src.as_bytes();
     let mut i = 0usize;
-    let mut line = 1usize;
-    let mut tokens = Vec::with_capacity(src.len() / 4);
+    let mut braces=0usize;
+    let mut tokens = Vec::with_capacity(if depth==0 {src.len()/4} else {8});
     let mut comments = Vec::new();
 
     while i < bytes.len() {
         let b = bytes[i];
+        if b==b'}' && depth>0 && braces==0 { break; }
+        if b==b'{' {braces+=1}
+        if b==b'}' {braces=braces.saturating_sub(1)}
         if b == b'\n' {
             line += 1;
             i += 1;
@@ -113,9 +125,30 @@ pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
             let width = if triple { 3 } else { 1 };
             i += width + usize::from(is_bytes);
             let mut value = Vec::new();
+            let mut expressions=Vec::new();
             while i < bytes.len() {
                 if bytes[i] == b'"' && (!triple || bytes[i..].starts_with(b"\"\"\"")) {
                     break;
+                }
+                if !is_bytes && bytes[i]==b'$' && bytes.get(i+1).is_some_and(|b|b.is_ascii_alphabetic() || matches!(b,b'_'|b'{')) {
+                    let prefix=String::from_utf8(std::mem::take(&mut value)).map_err(|_|(line,"invalid UTF-8 text literal".to_string()))?;
+                    i+=1;
+                    let expr=if bytes[i]==b'{' {
+                        i+=1;
+                        let (nested,n)=scan(&src[i..],line,depth+1)?;
+                        i+=n;
+                        if bytes.get(i)!=Some(&b'}') {return Err((line,"unterminated string interpolation".into()))}
+                        i+=1;
+                        comments.extend(nested.comments);
+                        line=nested.tokens.last().map(|t|t.line).unwrap_or(line);
+                        nested.tokens
+                    }else{
+                        let start=i;
+                        while i<bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i]==b'_') {i+=1}
+                        vec![Token{kind:TokKind::Ident(src[start..i].into()),line}, Token{kind:TokKind::Eof,line}]
+                    };
+                    expressions.push((prefix,expr));
+                    continue;
                 }
                 let byte = bytes[i];
                 i += 1;
@@ -158,7 +191,8 @@ pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
                 value = dedent(&value);
             }
             let kind = if is_bytes { TokKind::Bytes(value) } else {
-                TokKind::Str(String::from_utf8(value).map_err(|_| (line, "invalid UTF-8 text literal".to_owned()))?)
+                let tail=String::from_utf8(value).map_err(|_| (line, "invalid UTF-8 text literal".to_owned()))?;
+                if expressions.is_empty(){TokKind::Str(tail)} else { TokKind::Format(expressions,tail) }
             };
             tokens.push(Token { kind, line: start_line });
             continue;
@@ -278,7 +312,7 @@ pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
         kind: TokKind::Eof,
         line,
     });
-    Ok(LexOutput { tokens, comments })
+    Ok((LexOutput { tokens, comments },i))
 }
 
 // The first newline and the line containing the closing delimiter

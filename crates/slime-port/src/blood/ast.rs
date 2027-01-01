@@ -357,6 +357,8 @@ pub enum Expr {
     Bool(bool, usize),
     /// String literal (unescaped).
     Str(String, usize),
+    /// Prefixes paired with expressions, followed by a trailing literal.
+    Format(Vec<(String, Expr)>, String, usize),
     /// Char literal (raw contents).
     Char(String, usize),
     /// Identifier.
@@ -470,6 +472,7 @@ impl Expr {
             | Self::Float(_, l)
             | Self::Bool(_, l)
             | Self::Str(_, l)
+            | Self::Format(_,_,l)
             | Self::Char(_, l)
             | Self::Ident(_, l)
             | Self::DotVariant { line: l, .. }

@@ -96,10 +96,13 @@ impl BloodCtx<'_> {
             return None;
         }
         let ty = self.buffer_type(callee, type_args, args, None)?;
-        let [lo, hi] = args.as_slice() else {
-            return None;
+        let (source, lo, hi) = match args.as_slice() {
+            [lo, hi] => (self.render_expr(base, None), lo, hi),
+            [owner, lo, hi] if path(base).as_deref() == Some("std.buf") => {
+                (self.render_expr(&owner.2, None), lo, hi)
+            }
+            _ => return None,
         };
-        let source = self.render_expr(base, None);
         let l = self.render_as_usize(&lo.2);
         let h = self.render_as_usize(&hi.2);
         let prefix = format!("_blood_loan_{name}");
@@ -122,6 +125,9 @@ impl BloodCtx<'_> {
             Some("std.buf" | "Vec" | "std.Vec")
         ) {
             return match method.as_str() {
+                "slice_mut" if args.len() == 3 => {
+                    Some(format!("[{}]", self.fmt_type(types.first()?)))
+                }
                 "zeroed_u8" | "with_capacity_u8" => Some("Vec<u8>".into()),
                 "new" | "from_fn" | "filled" | "with_capacity" => {
                     let elem = types
