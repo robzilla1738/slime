@@ -39,11 +39,16 @@ pub fn slime_tensor_gemm_ref_f64(row: u32, col: u32, n: u32, k: u32) -> f64 {
 }
 
 @no_alloc
+fn is_finite_f64(x: f64) -> bool {
+    x == x && abs(x) <= 1.7976931348623157e308f64
+}
+
+@no_alloc
 @export("slime_tensor_gemm_verify_f32")
 pub fn slime_tensor_gemm_verify_f32(row: u32, col: u32, n: u32, k: u32, got: f32, tol: f64) -> i32 {
     let expected = slime_tensor_gemm_ref_f64(row, col, n, k)
     let got64 = got.to_f64()
-    if !(got64 == got64) || abs(got64 - expected) > tol {
+    if !is_finite_f64(got64) || !is_finite_f64(expected) || !is_finite_f64(tol) || tol < 0.0f64 || !(abs(got64 - expected) <= tol) {
         0i32
     } else {
         1i32

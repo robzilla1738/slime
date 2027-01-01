@@ -13,6 +13,7 @@ Emits valid specVersion 4 `NeuralNetwork` models containing:
 
 from __future__ import annotations
 
+import math
 import os
 import struct
 import sys
@@ -69,8 +70,20 @@ def build_linear_relu_mlmodel(
     weights: list[float],
     bias: list[float],
 ) -> bytes:
-    assert len(weights) == out_dim * in_dim
-    assert len(bias) == out_dim
+    if isinstance(in_dim, bool) or not isinstance(in_dim, int) or in_dim <= 0:
+        raise ValueError(f"in_dim must be a positive int, got {in_dim!r}")
+    if isinstance(out_dim, bool) or not isinstance(out_dim, int) or out_dim <= 0:
+        raise ValueError(f"out_dim must be a positive int, got {out_dim!r}")
+    if len(weights) != out_dim * in_dim:
+        raise ValueError(
+            f"weights length {len(weights)} does not match out_dim * in_dim ({out_dim * in_dim})"
+        )
+    if len(bias) != out_dim:
+        raise ValueError(f"bias length {len(bias)} does not match out_dim ({out_dim})")
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in weights):
+        raise ValueError("weights must contain only finite real numbers")
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in bias):
+        raise ValueError("bias must contain only finite real numbers")
 
     # InnerProductLayerParams: inputChannels=1, outputChannels=2, hasBias=10, weights=20, bias=21
     ip = (
