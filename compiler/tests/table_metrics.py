@@ -17,6 +17,24 @@ class TableMetrics(unittest.TestCase):
             }
         """, "0\n")
 
+    def test_growth_and_layout(self):
+        self.compare("""
+            @copy struct Child { flag: bool, wide: u64 }
+            @copy struct Parent { active: bool, child: Child, narrow: u8 }
+            pub fn main() {
+                let mut t: table<Parent> = table.new()
+                println(t.capacity())
+                let _ = t.insert(Parent { active: true, child: Child { flag: false, wide: 1u64 }, narrow: 0u8 })
+                println(t.stats().bytes_used)
+                let mut u: table<u16> = table.with_capacity(0usize)
+                println(u.capacity())
+                let _ = u.insert(7u16)
+                println(u.capacity())
+                println(u.stats().growth_count)
+                println(u.stats().bytes_used)
+            }
+        """, "8\n21\n0\n4\n1\n4\n")
+
     def test_snapshot(self):
         self.compare("""
             @copy struct Row { id: i32, live: bool }
