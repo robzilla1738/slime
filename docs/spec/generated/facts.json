@@ -842,6 +842,12 @@
       "name": "refactor"
     },
     {
+      "about": "Run check -> fix plan -> apply -> verify loop with per-step cost report",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "repair"
+    },
+    {
       "about": "Run a checked interactive Slime prompt with explicit effects and snapshots",
       "json_mode": "Flag",
       "mcp_tool": null,
@@ -866,7 +872,7 @@
       "name": "rewind"
     },
     {
-      "about": "Execute a function (default main on the VM). Recording is off by default.",
+      "about": "Execute a function (default main on the VM). Effectful runs default to failed-only recording.",
       "json_mode": "Flag",
       "mcp_tool": null,
       "name": "run"
