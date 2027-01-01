@@ -115,3 +115,51 @@ pub fn binary(ty: str, op: u32, left: Number, right: Number) -> Number {
         _ => failed(.Invalid),
     }
 }
+
+// Slime arithmetic is checked. Compute both halves of a 64 by 64 bit
+// product from four smaller products without truncation.
+pub fn product(a: u64, b: u64) -> (u64, u64) {
+    let mask = 4294967295u64
+    let p = (a & mask) * (b & mask)
+    let q = (a >> 32u32) * (b & mask)
+    let r = (a & mask) * (b >> 32u32)
+    let s = (a >> 32u32) * (b >> 32u32)
+    let mid = (p >> 32u32) + (q & mask) + (r & mask)
+    let low = (p & mask) | ((mid & mask) << 32u32)
+    let high = s + (q >> 32u32) + (r >> 32u32) + (mid >> 32u32)
+    (low, high)
+}
+
+pub fn wrapping_sum(a: u64, b: u64) -> u64 {
+    let room = 18446744073709551615u64 - a
+    if b <= room { a + b } else { b - room - 1u64 }
+}
+
+pub fn arithmetic_op(method: str) -> u32 {
+    if method == "checked_add" || method == "wrapping_add" || method == "saturating_add" { return 13u32 }
+    if method == "checked_sub" || method == "wrapping_sub" || method == "saturating_sub" { return 14u32 }
+    if method == "checked_mul" || method == "wrapping_mul" || method == "saturating_mul" { return 15u32 }
+    if method == "checked_div" { return 16u32 }
+    if method == "checked_rem" { return 17u32 }
+    0u32
+}
+
+pub fn arithmetic(ty: str, method: str, lhs: u64, rhs: u64) -> Number {
+    let left = decoded(ty, lhs)
+    let right = decoded(ty, rhs)
+    let op = arithmetic_op(method)
+    let result = binary(ty, op, left, right)
+    if ready(result) || method.starts_with("checked_") { return result }
+    if method.starts_with("wrapping_") {
+        if op == 13u32 { return decoded(ty, wrapping_sum(lhs, rhs)) }
+        if op == 14u32 { return decoded(ty, wrapping_sum(wrapping_sum(lhs, ~rhs), 1u64)) }
+        let (low, _) = product(lhs, rhs)
+        return decoded(ty, low)
+    }
+    if ty.starts_with("u") {
+        return checked(ty, if op == 14u32 { 0u64 } else { mask(ty) }, false)
+    }
+    let negative = if op == 15u32 { left.negative != right.negative } else { left.negative }
+    let high = 1u64 << (bits(ty) - 1u32)
+    checked(ty, if negative { high } else { high - 1u64 }, negative)
+}

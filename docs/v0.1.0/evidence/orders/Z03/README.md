@@ -1192,3 +1192,56 @@ test attributes, non-VM backends and exact error locations. Unsupported
 property inputs fail explicitly. A broader execution probe also found
 missing checked_div, wrapping arithmetic, clamp, floor and higher-order
 calls. Guarded performance and cross-host size targets remain open.
+
+## Numeric methods and scalar bounds
+
+Before 0eccf3a5 the control in 0b57fc5f passed and 12 subcases
+failed. The VM rejected arithmetic calls, generated C returned zero,
+and six invalid calls passed type checking. The physics2d check then
+caught lost precision in nested min and clamp. Probe 5d50ad79 reproduced
+this and b45c1c3a fixed it. macOS 27.3.1 arm64, Rust 1.100.1, Slime
+0.0.10 seed, Clang 23.1.8 and Python 3.15.3.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/methods/$d; done
+root=target/z03/methods
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/early_returns.py
+python3 -B compiler/tests/math_calls.py
+python3 -B compiler/tests/numeric_methods.py
+python3 -B compiler/tests/stage_testing.py
+for f in examples/01_hello_math.slime std/color.slime std/csv.slime packages/{color_oklab,crc_hash}/src/lib.slime; do echo "$f"; "$Z03_SLIMEC" test "$f" --json --fuzz-cases 5 | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["passed"],d["failed"],[x["error"] for x in d["tests"] if not x["passed"]][:5])'; done
+# Run from the aggregate worktree with the same absolute Z03_SLIMEC
+python3 -B - <<'PY'
+import subprocess,json,os,glob
+for pattern in ('std/*.slime','packages/*/src/*.slime','examples/*.slime'):
+ files=sorted(glob.glob(pattern));bad=[]
+ for f in files:
+  p=subprocess.run([os.environ['Z03_SLIMEC'],'check',f],capture_output=True,text=True,timeout=8)
+  if p.returncode:
+   bad.append(f)
+   print(f,(p.stdout+p.stderr)[:165])
+ print(len(files)-len(bad),len(files),pattern)
+PY
+```
+
+32 focused methods passed including 120 integer comparisons with
+independently computed answers across the seed, VM and generated C.
+The three builds took 10.591, 4.402 and 4.469 seconds. The two self-built
+executables and their C matched byte for byte. Stage two grew from 680,904
+to 681,096 bytes and C grew from 1,893,608 to 1,928,106 bytes. Example math
+passed 3/3, CSV 6/6, color_oklab 2/2 and crc_hash 3/3. Standard color
+passed 1/2 with a remaining unsupported vec4 call.
+
+At aggregate b655873e, 243/243 package, 8/8 example and 56/57 standard
+sources checked. The new std/math.slime uses u128 conversion and arithmetic
+still missing from the self-hosted compiler. Vector math, full intrinsic and
+diagnostic parity, performance and platform qualification remain open.

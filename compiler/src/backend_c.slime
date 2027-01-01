@@ -16,7 +16,7 @@ use crate.resolve.{ResolvedProgram}
 use crate.mir.{lower_assign_op_to_bin}
 use crate.check.{
     CheckResult, ScalarConstant, base_type_head, constant_at, enum_variant_info, field_position, generic_inner, imported_module, is_float_ty, is_int_ty,
-    math_arity, method_leaf, receiver_call, slice_type, ty_to_str, wrapped_method,
+    arithmetic_method, float_method, math_arity, method_leaf, receiver_call, slice_type, ty_to_str, wrapped_method,
 }
 
 struct GenReg {
@@ -1259,7 +1259,9 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
         }
         .MethodCall => {
             let recv = cg.checked.expr_types[cg.mod_off + ast.exprs[eu].a.to_usize()].clone()
-            if wrapped_method(recv.as_str(), ast.exprs[eu].text.as_str()) {
+            if arithmetic_method(recv.as_str(), ast.exprs[eu].text.as_str()) ||
+               float_method(recv.as_str(), ast.exprs[eu].text.as_str()) ||
+               wrapped_method(recv.as_str(), ast.exprs[eu].text.as_str()) {
                 return concrete_type(ast, cg.checked.instances, cg.active, cg.checked.expr_types[cg.mod_off + eu].as_str())
             }
             if cg.checked.module_calls[cg.mod_off + eu] || ast.exprs[eu].text.as_str() == "parse" {
@@ -1344,6 +1346,8 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
         }
         .If => {
             if ast.exprs[eu].c != NO_NODE {
+                let inferred = cg.checked.expr_types[cg.mod_off + eu].clone()
+                if is_float_ty(inferred.as_str()) || is_int_ty(inferred.as_str()) { return inferred }
                 if expected != "unknown" && expected != "()" { return String.from(expected) }
                 let tt = infer_ty(prog, ast, cg, ast.exprs[eu].b, expected)
                 if tt.as_str() != "never" && tt.as_str() != "unknown" { return tt }
@@ -3023,6 +3027,29 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
                     if math_arity(fnm) == 0u32 || ell == 0u32 { return String.from("0") }
                     let first = ast.call_args[els.to_usize()].value
                     let ty = cg.checked.expr_types[cg.mod_off + first.to_usize()].clone()
+                    if fnm == "clamp" || fnm == "min" || fnm == "max" {
+                        let mut call = String.new()
+                        if is_int_ty(ty.as_str()) {
+                            call.push_str("slime_"); call.push_str(fnm); call.push_str("_int(")
+                        } else if fnm == "clamp" {
+                            call.push_str(if ty == "f32" { "fminf(fmaxf(" } else { "fmin(fmax(" })
+                        } else {
+                            call.push_str("f"); call.push_str(fnm)
+                            call.push_str(if ty == "f32" { "f(" } else { "(" })
+                        }
+                        let mut i = 0u32
+                        while i < ell {
+                            let aid = ast.call_args[(els + i).to_usize()].value
+                            let arg = emit_expr(prog, ast, mut cg, aid, ty.as_str())
+                            let saved = save_value(mut cg, ty.as_str(), arg.as_str())
+                            if i == 2u32 && !is_int_ty(ty.as_str()) { call.push_str(")") }
+                            if i > 0u32 { call.push_str(", ") }
+                            call.push_str(saved.as_str())
+                            i += 1u32
+                        }
+                        call.push_str(")")
+                        return call
+                    }
                     if fnm == "abs" && is_int_ty(ty.as_str()) {
                         let arg = emit_expr(prog, ast, mut cg, first, ty.as_str())
                         if ty.as_str().starts_with("u") { return arg }
@@ -3237,6 +3264,44 @@ fn emit_wrapped(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, source: 
 
 fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str, els: u32, ell: u32, expected: str) -> String {
     let bt = infer_ty(prog, ast, cg, ea, "unknown")
+    if arithmetic_method(bt.as_str(), m) && ell == 1u32 {
+        let recv = emit_expr(prog, ast, mut cg, ea, bt.as_str())
+        let lhs = save_value(mut cg, bt.as_str(), recv.as_str())
+        let arg = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, bt.as_str())
+        let rhs = save_value(mut cg, bt.as_str(), arg.as_str())
+        let optional = m.starts_with("checked_")
+        let mut ty = String.new()
+        if optional { ty.push_str("Option<") }
+        ty.push_str(bt.as_str())
+        if optional { ty.push_str(">") }
+        let result = save_value(mut cg, ty.as_str(), "{0}")
+        let mut call = String.from("  ")
+        if optional { call.push_str(result.as_str()); call.push_str(".tag = ") }
+        call.push_str("slime_try_"); call.push_str(bt.as_str()); call.push_str("(")
+        call.push_str(lhs.as_str()); call.push_str(", "); call.push_str(rhs.as_str())
+        call.push_str(", SLIME_OP_"); call.push_str(m[m.len() - 3usize..m.len()])
+        call.push_str(if m.starts_with("saturating_") { ", true, &" } else { ", false, &" })
+        call.push_str(result.as_str())
+        if optional { call.push_str(".val") }
+        call.push_str(");\n")
+        emit_stmt(mut cg, call.as_str())
+        return result
+    }
+    if float_method(bt.as_str(), m) && ell + 1u32 == math_arity(m) {
+        let recv = emit_expr(prog, ast, mut cg, ea, bt.as_str())
+        let mut call = String.new()
+        if m == "abs" || m == "min" || m == "max" { call.push_str("f") }
+        call.push_str(m)
+        if bt == "f32" { call.push_str("f") }
+        let saved = save_value(mut cg, bt.as_str(), recv.as_str())
+        call.push_str("("); call.push_str(saved.as_str())
+        if ell == 1u32 {
+            let rhs = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, bt.as_str())
+            call.push_str(", "); call.push_str(rhs.as_str())
+        }
+        call.push_str(")")
+        return call
+    }
     // Static namespace calls (`String.new()`, `Vec.new()`, `Fs.read_bytes()`, `Process.*`, `Console.*`)
     // parse as `MethodCall` on a `Path` receiver in Slime.
     if bt == "String" && (m == "new" || m == "with_capacity" || m == "from") {

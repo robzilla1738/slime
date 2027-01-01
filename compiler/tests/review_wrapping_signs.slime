@@ -1,0 +1,11 @@
+fn main() {
+    let almost = 18446744073709551614u64
+    assert almost.wrapping_mul(almost) == 4u64
+    let x = -101i8
+    assert x.saturating_mul(-2i8) == 127i8
+    assert x.saturating_mul(2i8) == -127i8 - 1i8
+    assert x.wrapping_sub(100i8) == 55i8
+    assert x.checked_rem(0i8).is_none()
+    assert almost.checked_add(2u64).is_none()
+    print("ok")
+}
