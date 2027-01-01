@@ -16,6 +16,8 @@ pub mod wav
 pub mod flac
 pub mod mp3_tables
 pub mod mp3
+mod opus_range
+mod celt
 mod silk
 pub mod opus
 pub mod video

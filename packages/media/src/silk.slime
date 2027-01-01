@@ -3,75 +3,7 @@
 
 use super.common.{MediaError, media_err}
 
-struct Range {
-    bytes: Vec<u8>,
-    pos: usize,
-    value: u64,
-    width: u64,
-    carry: u64,
-}
-
-impl Range {
-    fn new(data: [u8]) -> Range {
-        let mut bytes: Vec<u8> = Vec.with_capacity(data.len())
-        for i in 0usize..data.len() { bytes.push(data[i]) }
-        let first = bytes[0usize].to_u64()
-        let mut r = Range {
-            bytes: bytes, pos: 1usize, value: 127u64 - (first >> 1u32),
-            width: 128u64, carry: first & 1u64,
-        }
-        r.normalize()
-        r
-    }
-
-    fn normalize(mut self) {
-        while self.width <= 8388608u64 {
-            // RFC 6716 sections 4.1.2.1 and 5.1.5 allow the encoder to
-            // omit trailing zero bytes. The frame bounds the symbol count.
-            let next = if self.pos < self.bytes.len() { self.bytes[self.pos].to_u64() } else { 0u64 }
-            self.pos += 1usize
-            let byte = (self.carry << 7u32) + (next >> 1u32)
-            self.carry = next & 1u64
-            self.value = (self.value << 8u32) + (255u64 - byte)
-            self.width = self.width << 8u32
-        }
-    }
-
-    fn symbol(mut self, pdf: [u32], start: usize) -> usize {
-        let unit = self.width >> 8u32
-        let mut k = start
-        let mut high = 256u64
-        loop {
-            let low = high - pdf[k].to_u64()
-            if self.value >= unit * low {
-                self.value -= unit * low
-                self.width = if high == 256u64 { self.width - unit * low } else { (high - low) * unit }
-                self.normalize()
-                return k - start
-            }
-            high = low
-            k += 1usize
-        }
-    }
-
-    // SILK tables use a total of 256 even for uniform symbols.
-    // Dividing width by n directly would round the interval differently.
-    fn uniform(mut self, n: u64) -> usize {
-        let unit = (self.width >> 8u32) * (256u64 / n)
-        let reversed = self.value / unit
-        if reversed >= n - 1u64 {
-            let amount = unit * (n - 1u64)
-            self.value -= amount
-            self.width -= amount
-            self.normalize()
-            return 0usize
-        }
-        self.value -= reversed * unit
-        self.width = unit
-        self.normalize()
-        (n - 1u64 - reversed).to_usize()
-    }
-}
+use super.opus_range.{Range}
 
 fn clamp(x: i32, lo: i32, hi: i32) -> i32 {
     if x < lo { lo } else if x > hi { hi } else { x }
@@ -903,7 +835,6 @@ fn read_redundancy(mut r: Range, rate: usize, frames: usize, subframes: usize,
 
 pub struct SilkDecoder {
     pub khz: usize,
-    pub samples: Vec<f32>,
     mid: Channel,
     side: Channel,
     previous: [f64; 2],
@@ -913,13 +844,13 @@ pub struct SilkDecoder {
 
 impl SilkDecoder {
     pub fn new() -> SilkDecoder {
-        SilkDecoder { khz: 0usize, samples: Vec.new(), mid: Channel.new(0usize), side: Channel.new(0usize),
+        SilkDecoder { khz: 0usize, mid: Channel.new(0usize), side: Channel.new(0usize),
                       previous: [0.0f64; 2], mid_delay: [0.0f64; 2], side_delay: 0.0f64 }
     }
 
     // Both mono and stereo have one sample of delay so packet channel
     // transitions preserve alignment. The predictor fades over 8 ms.
-    fn unmix(mut self, weights: [f64; 2], stereo: bool, channels: usize, count: usize) {
+    fn unmix(mut self, weights: [f64; 2], stereo: bool, channels: usize, count: usize, mut pcm: Vec<f32>) {
         let ramp = 8usize * self.khz
         for i in 0usize..count {
             let mid = self.mid_delay[1usize]
@@ -938,17 +869,16 @@ impl SilkDecoder {
                 self.side_delay = 0.0f64
             }
             if channels == 2usize {
-                self.samples.push(saturate(mid + side).to_f32())
-                self.samples.push(saturate(mid - side).to_f32())
+                pcm.push(saturate(mid + side).to_f32())
+                pcm.push(saturate(mid - side).to_f32())
             } else {
-                self.samples.push(mid.to_f32())
+                pcm.push(mid.to_f32())
             }
         }
         self.previous = weights
     }
 
-    pub fn decode(mut self, data: [u8], rate: usize, duration_ms: usize, stereo: bool, channels: usize) -> Result<(), MediaError> {
-        if data.len() < 2usize || data.len() > 1275usize { return Err(media_err(.InvalidData, 0usize, 1050u32)) }
+    pub fn decode(mut self, mut r: Range, rate: usize, duration_ms: usize, stereo: bool, channels: usize, mut pcm: Vec<f32>) -> Result<(), MediaError> {
         if (rate != 8usize && rate != 12usize && rate != 16usize) ||
            (self.khz != 0usize && self.khz != rate) ||
            (duration_ms != 10usize && duration_ms != 20usize && duration_ms != 40usize && duration_ms != 60usize) {
@@ -959,7 +889,6 @@ impl SilkDecoder {
         self.side.khz = rate
         let frames = if duration_ms == 10usize { 1usize } else { duration_ms / 20usize }
         let subframes = if duration_ms == 10usize { 2usize } else { 4usize }
-        let mut r = Range.new(data)
         let mut vad = [false; 3]
         let mut side_vad = [false; 3]
         for i in 0usize..frames { vad[i] = r.uniform(2u64) != 0usize }
@@ -984,7 +913,7 @@ impl SilkDecoder {
             } else if self.side.coded {
                 self.side = Channel.new(rate)
             }
-            self.unmix(weights, stereo, channels, subframes * rate * 5usize)
+            self.unmix(weights, stereo, channels, subframes * rate * 5usize, mut pcm)
         }
         Ok(())
     }

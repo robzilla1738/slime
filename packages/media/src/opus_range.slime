@@ -1,0 +1,151 @@
+//! RFC 6716 section 4.1 range decoder shared by SILK and CELT.
+
+pub struct Range {
+    bytes: Vec<u8>,
+    pos: usize,
+    value: u64,
+    pub width: u64,
+    tail: i32,
+    pub invalid: bool,
+    carry: u64,
+}
+
+impl Range {
+    pub fn new(data: [u8]) -> Range {
+        let mut bytes: Vec<u8> = Vec.with_capacity(data.len())
+        for i in 0usize..data.len() { bytes.push(data[i]) }
+        let first = bytes[0usize].to_u64()
+        let mut r = Range {
+            bytes: bytes, tail: 0i32, invalid: false, pos: 1usize, value: 127u64 - (first >> 1u32),
+            width: 128u64, carry: first & 1u64,
+        }
+        r.normalize()
+        r
+    }
+
+    fn normalize(mut self) {
+        while self.width <= 8388608u64 {
+            // RFC 6716 sections 4.1.2.1 and 5.1.5 allow the encoder to
+            // omit trailing zero bytes. The frame bounds the symbol count.
+            let next = if self.pos < self.bytes.len() { self.bytes[self.pos].to_u64() } else { 0u64 }
+            self.pos += 1usize
+            let byte = (self.carry << 7u32) + (next >> 1u32)
+            self.carry = next & 1u64
+            self.value = (self.value << 8u32) + (255u64 - byte)
+            self.width = self.width << 8u32
+        }
+    }
+
+    pub fn symbol(mut self, pdf: [u32], start: usize) -> usize {
+        let unit = self.width >> 8u32
+        let mut k = start
+        let mut high = 256u64
+        loop {
+            let low = high - pdf[k].to_u64()
+            if self.value >= unit * low {
+                self.value -= unit * low
+                self.width = if high == 256u64 { self.width - unit * low } else { (high - low) * unit }
+                self.normalize()
+                return k - start
+            }
+            high = low
+            k += 1usize
+        }
+    }
+
+    // SILK tables use a total of 256 even for uniform symbols.
+    // Dividing width by n directly would round the interval differently.
+    pub fn uniform(mut self, n: u64) -> usize {
+        let unit = (self.width >> 8u32) * (256u64 / n)
+        let reversed = self.value / unit
+        if reversed >= n - 1u64 {
+            let amount = unit * (n - 1u64)
+            self.value -= amount
+            self.width -= amount
+            self.normalize()
+            return 0usize
+        }
+        self.value -= reversed * unit
+        self.width = unit
+        self.normalize()
+        (n - 1u64 - reversed).to_usize()
+    }
+    pub fn budget(self) -> i32 { self.bytes.len().to_i32() * 8i32 }
+
+    pub fn tell(self) -> i32 {
+        let mut width = self.width
+        let mut used = self.pos.to_i32() * 8i32 + 1i32 + self.tail
+        while width != 0u64 { width = width >> 1u32; used -= 1i32 }
+        used
+    }
+
+    pub fn frac(self) -> i32 {
+        let mut width = self.width
+        let mut used = self.pos.to_i32() * 8i32 + 1i32 + self.tail - 16i32
+        while width >= 65536u64 { width = width >> 1u32; used -= 1i32 }
+        let cut = [35733u64,38967u64,42495u64,46340u64,50535u64,55109u64,60097u64,65535u64]
+        let mut result = used * 8i32
+        for i in 0usize..8usize { if width > cut[i] { result -= 1i32 } }
+        result
+    }
+
+    pub fn raw(mut self, count: i32) -> i32 {
+        let mut result = 0i32
+        for i in 0usize..count.to_usize() {
+            let offset = self.tail.to_usize() / 8usize
+            if offset >= self.bytes.len() { self.invalid = true; return 0i32 }
+            let v = self.bytes[self.bytes.len() - 1usize - offset].to_i32()
+            let bit = (v >> (self.tail & 7i32).to_u32()) & 1i32
+            result += bit << i.to_u32()
+            self.tail += 1i32
+        }
+        result
+    }
+
+    pub fn flag(mut self, logp: i32) -> bool {
+        let split = self.width >> logp.to_u32()
+        let bit = self.value < split
+        if bit { self.width = split }
+        else { self.value -= split; self.width -= split }
+        self.normalize()
+        bit
+    }
+
+    pub fn peek(self, count: i32) -> i32 {
+        let rev = self.value / (self.width / count.to_u64())
+        if rev >= count.to_u64() { 0i32 } else { count - 1i32 - rev.to_i32() }
+    }
+
+    pub fn consume(mut self, lo: i32, hi: i32, count: i32) {
+        let step = self.width / count.to_u64()
+        let offset = (count - hi).to_u64() * step
+        self.value -= offset
+        self.width = if lo == 0i32 { self.width - offset } else { (hi - lo).to_u64() * step }
+        self.normalize()
+    }
+
+    pub fn icdf(mut self, table: [i32], count: i32) -> i32 {
+        let point = self.peek(count)
+        let mut lo = 0i32
+        for i in 0usize..table.len() {
+            let hi = count - table[i]
+            if point < hi { self.consume(lo, hi, count); return i.to_i32() }
+            lo = hi
+        }
+        self.invalid = true
+        0i32
+    }
+
+    pub fn index(mut self, total: u64) -> u64 {
+        if total <= 1u64 { return 0u64 }
+        let mut top = total - 1u64
+        let mut bits = 0i32
+        while top >= 256u64 { top = top >> 1u32; bits += 1i32 }
+        let count = top.to_i32() + 1i32
+        let high = self.peek(count)
+        self.consume(high, high + 1i32, count)
+        let value = (high.to_u64() << bits.to_u32()) + self.raw(bits).to_u64()
+        if value >= total { self.invalid = true; return total - 1u64 }
+        value
+    }
+}
