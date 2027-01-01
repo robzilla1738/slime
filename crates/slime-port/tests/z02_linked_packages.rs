@@ -2383,3 +2383,61 @@ test "project a borrowed byte stream" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_mutable_integer_result_constrains_later_sign_conversion() {
+    let source = r#"namespace offsets
+priv fn read_signed(mut x:i64) { x = -32768i64 }
+test "keep the signed bits" {
+    let x = 0
+    read_signed(mut x)
+    assert x.to_u64() == 18446744073709518848u64
+}
+"#;
+    let dir = source_tree(
+        "offsets_sign",
+        &[
+            ("package.blood", "Package { name: \"offsets\", caps: [] }\n"),
+            ("offsets.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_inline_callee_preserves_recursive_forwarding_and_failure() {
+    let source = r#"namespace frames
+pub enum Problem { Missing }
+@inline(never)
+priv fn boundary(n:u64, mut seen:u64) -> u64 fails { Problem } {
+    step(n, mut seen)?
+}
+@inline(always)
+priv fn step(n:u64, mut seen:u64) -> u64 fails { Problem } {
+    if n == 0u64 { fail .Missing }
+    if n == 1u64 { return seen }
+    seen += 1u64
+    boundary(n - 1u64, mut seen)?
+}
+test "repeated callbacks" {
+    let count = 0u64
+    assert boundary(270u64, mut count)? == 269u64
+    assert count == 269u64
+    assert (try boundary(0u64, mut count)) is .Err(.Missing)
+}
+"#;
+    let dir = source_tree(
+        "frames_inline",
+        &[
+            ("package.blood", "Package { name: \"frames\", caps: [] }\n"),
+            ("frames.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
