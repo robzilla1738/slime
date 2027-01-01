@@ -74,6 +74,9 @@ impl BloodCtx<'_> {
                 Some("Result<f32, _BloodNumError>".into())
             }
             ("std.num", "parse_u64") => Some("Result<u64, _BloodNumError>".into()),
+            ("std.text", "show" | "from_utf8_slice") if self.compact_text => {
+                Some("_BloodText".into())
+            }
             ("std.text", "repeat" | "from_utf8_slice") => Some("String".into()),
             ("std.simd.f32x4" | "std.simd.f64x4", "splat" | "from_array") => {
                 Some(format!("_Blood_{}", &class[9..]))

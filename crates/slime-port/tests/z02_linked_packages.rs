@@ -1531,3 +1531,46 @@ test "success and error retain their payloads" {
     assert!(run.check_ok);
     assert_eq!(run.tests_failed, 1);
 }
+
+#[test]
+fn blood_move_order_and_record_map_preserve_collisions_and_replacements() {
+    let source = r#"namespace parcels
+pub struct Parcel { pub id: u64 }
+impl std.Eq for Parcel {
+    fn eq(a: Self, b: Self) -> bool { a.id == b.id }
+}
+impl std.Hash for Parcel {
+    fn hash(_key: Self) -> u64 { 0u64 }
+}
+pub fn record(move packets: Vec<Parcel>) -> u64 {
+    let lookup: Map<Parcel, u64> = Map.new()
+    let stamp: u64 = 0
+    for p in move packets {
+        stamp = stamp * 10 + p.id
+        lookup.insert(move p, stamp)
+    }
+    let assert .Some(a) = lookup.get_cloned(Parcel { id: 6 })
+    let assert .Some(b) = lookup.get_cloned(Parcel { id: 8 })
+    a + b
+}
+"#;
+    let tests = r#"namespace parcels.tests
+test "same hash with replacement and order-sensitive payload" {
+    let packets: Vec<parcels.Parcel> = [
+        parcels.Parcel { id: 6 },
+        parcels.Parcel { id: 8 },
+        parcels.Parcel { id: 6 },
+    ]
+    assert parcels.record(move packets) == 754
+}
+"#;
+    let dir = source_tree("parcels", &[
+        ("package.blood", "Package { name: \"parcels\", caps: [] }\n"),
+        ("records.blood", source),
+        ("key_tests.blood", tests),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 2, 3, 1);
+}

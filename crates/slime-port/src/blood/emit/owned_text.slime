@@ -1,0 +1,85 @@
+// A Blood string keeps the first 23 bytes inline until it spills.
+struct _BloodText {
+    short: [u8; 23],
+    count: usize,
+    spill: Vec<u8>,
+}
+impl _BloodText {
+    fn new() -> _BloodText {
+        _BloodText { short: [0u8; 23], count: 0usize, spill: Vec.with_capacity(0usize) }
+    }
+    fn from_str(s: str) -> _BloodText {
+        let mut text = _BloodText.new()
+        text.push_str(s)
+        text
+    }
+    fn from_bytes(bytes: [u8]) -> Result<_BloodText, ()> {
+        let Some(s) = str.view_utf8(bytes) else { return Err(()) }
+        Ok(_BloodText.from_str(s))
+    }
+    fn len(self) -> usize { self.count }
+    fn reserve(mut self, extra: usize) {
+        let need = self.count + extra
+        if need > 23usize && self.spill.capacity() == 0usize {
+            self.spill.reserve(need)
+            for i in 0usize..self.count { self.spill.push(self.short[i]) }
+        } else if self.spill.capacity() != 0usize && need > self.spill.capacity() {
+            self.spill.reserve(extra)
+        }
+    }
+    fn push_byte(mut self, byte: u8) {
+        self.reserve(1usize)
+        if self.spill.capacity() == 0usize { self.short[self.count] = byte }
+        else { self.spill.push(byte) }
+        self.count += 1usize
+    }
+    fn push_str(mut self, text: str) {
+        let bytes = text.as_bytes()
+        self.reserve(bytes.len())
+        for i in 0usize..bytes.len() { self.push_byte(bytes[i]) }
+    }
+    fn push_u64(mut self, n: u64) {
+        let mut bytes = [0u8; 20]
+        let len = _blood_write_decimal(mut bytes, 0u64, n).to_usize()
+        self.reserve(len)
+        for i in 0usize..len { self.push_byte(bytes[i]) }
+    }
+    fn as_str(self) -> str from self {
+        if self.spill.capacity() == 0usize {
+            str.view_utf8(self.short[..self.count]).unwrap()
+        } else {
+            str.view_utf8(self.spill.as_slice()).unwrap()
+        }
+    }
+    fn duplicate(self) -> _BloodText { _BloodText.from_str(self.as_str()) }
+}
+fn _blood_decimal_len(value: u64) -> u64 {
+    let mut n = value
+    let mut size = 1u64
+    while n > 9u64 { n /= 10u64; size += 1u64 }
+    size
+}
+fn _blood_write_decimal(mut buf: [u8], start: u64, value: u64) -> u64 {
+    let mut n = value
+    let end = start + _blood_decimal_len(value)
+    assert end <= buf.len().to_u64()
+    let mut i = end
+    while i > start {
+        i -= 1u64
+        buf[i.to_usize()] = 48u8 + (n % 10u64).to_u8()
+        n /= 10u64
+    }
+    end
+}
+
+struct _BloodOptionalText { present: bool, text: _BloodText }
+impl _BloodOptionalText {
+    fn none() -> _BloodOptionalText { _BloodOptionalText { present: false, text: _BloodText.new() } }
+    fn some(take value: _BloodText) -> _BloodOptionalText { _BloodOptionalText { present: true, text: value } }
+    fn view(self) -> Option<str> from self {
+        if self.present { Some(self.text.as_str()) } else { None }
+    }
+    fn duplicate(self) -> _BloodOptionalText {
+        _BloodOptionalText { present: self.present, text: self.text.duplicate() }
+    }
+}

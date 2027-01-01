@@ -607,7 +607,9 @@ impl<'a> Parser<'a> {
             self.eat_sym(",");
         }
         self.expect_sym(")")?;
+        let mut ret_view = false;
         let ret_ty = if self.eat_sym("->") {
+            ret_view = self.eat_kw("view");
             Some(self.parse_type()?)
         } else {
             None
@@ -635,8 +637,13 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        let mut requirements = Vec::new();
+        while self.eat_kw("requires") {
+            requirements.push(Stmt::Assert(self.parse_expr(false)?,None,line));
+        }
         let body = if self.check_sym("{") {
-            Some(self.parse_block()?)
+            requirements.extend(self.parse_block()?);
+            Some(requirements)
         } else {
             self.eat_sym(";");
             None
@@ -648,6 +655,7 @@ impl<'a> Parser<'a> {
             generics,
             params,
             ret_ty,
+            ret_view,
             needs,
             fails,
             body,
@@ -813,13 +821,15 @@ impl<'a> Parser<'a> {
                 let Pattern::Variant { name, mut args, .. } = pat else {
                     return Err((line, "expected a checked optional binding".into()));
                 };
-                if args.len() != 1 || !matches!(name.as_str(), "Some" | "Ok") {
+                if args.len() != 1 || !matches!(name.as_str(), "Some" | "Ok" | "Err") {
                     return Err((line, "unsupported checked binding".into()));
                 }
-                let unwrap = Expr::Call {
+                let unwrap = if name=="Err" {
+                    Expr::CheckedError(Box::new(init),line)
+                } else { Expr::Call {
                     callee: Box::new(Expr::Field(Box::new(init), "unwrap".into(), line)),
                     args: Vec::new(), type_args: Vec::new(), line,
-                };
+                }};
                 (args.remove(0), unwrap)
             } else { (pat, init) };
             let (pat, fallback) = if self.eat_kw("else") {
@@ -892,9 +902,11 @@ impl<'a> Parser<'a> {
                 return Err((self.line(), "expected `in` after `for` variable".to_owned()));
             }
             let is_mut = self.eat_kw("mut");
+            let consuming = !is_mut && self.eat_kw("move");
             let iter = self.parse_expr(false)?;
             let body = self.parse_block()?;
             return Ok(Stmt::For {
+                consuming,
                 ty,
                 is_mut,
                 var,
