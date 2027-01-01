@@ -207,6 +207,9 @@ pub(crate) fn emit_module_inner(
         && !options.native_triple.starts_with("aarch64_be");
     let uses_wasm_sched =
         options.target == Target::Wasm32 && wasm_sched::module_uses_wasm_parked_waits(m);
+    let count_heap = m.functions.iter().any(|f| matches!(
+        f.intrinsic, Some(slime_mir::MirIntrinsic::HeapAllocs)
+    ));
     let mut uses_alloc = uses_tables
         || uses_columns
         || module_uses_alloc(m)
@@ -504,8 +507,11 @@ pub(crate) fn emit_module_inner(
     let _ = writeln!(out);
 
     // Emit allocator ONLY if actually used (pure compute kernels stay tiny with zero allocator!).
+    if count_heap {
+        out.push_str("@__slime_heap_events = internal global i64 0, align 8\n");
+    }
     if uses_alloc {
-        emit_allocator(&mut out, options.target);
+        emit_allocator(&mut out, options.target, count_heap);
     } else if options.target == Target::Wasm32 && uses_slices {
         let _ = writeln!(out, "declare i32 @llvm.wasm.memory.size.i32(i32)");
     }
@@ -800,7 +806,7 @@ entry:
         let uses_select = m.functions.iter().any(|f| matches!(f.intrinsic, Some(slime_mir::MirIntrinsic::ChanSelectWait)));
         let already_now = uses_select || conc::module_uses_task_deadlines(m);
         if !uses_alloc {
-            emit_allocator(&mut out, Target::Native);
+            emit_allocator(&mut out, Target::Native, count_heap);
             uses_alloc = true;
         }
         native_coro::emit_native_coro_decls(&mut out, plan, already_now);

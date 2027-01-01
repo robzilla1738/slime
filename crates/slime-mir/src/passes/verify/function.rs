@@ -446,6 +446,15 @@ pub(crate) fn verify_function(module: &Module, func: &Function, diags: &mut Vec<
     }
     if let Some(intr) = &func.intrinsic {
         match intr {
+            crate::ir::MirIntrinsic::HeapAllocs => {
+                if func.param_count != 0 || func.ret_ty != Type::U64 {
+                    diags.push(err(
+                        "E_BAD_INTRINSIC",
+                        "heap allocation snapshot requires () -> u64".to_owned(),
+                        func.span,
+                    ));
+                }
+            }
             crate::ir::MirIntrinsic::SharedNew { shared_struct, .. }
             | crate::ir::MirIntrinsic::SharedClone { shared_struct }
             | crate::ir::MirIntrinsic::SharedGet { shared_struct, .. }

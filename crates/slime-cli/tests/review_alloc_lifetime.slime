@@ -1,0 +1,14 @@
+fn allocate(n: u32) -> usize {
+    let mut values: Vec<u32> = Vec.new()
+    for i in 0u32..n { values.push(i) }
+    values.len()
+}
+fn main() {
+    let start = heap_allocs()
+    assert allocate(512u32) == 512usize
+    let first = heap_allocs()
+    assert first > start
+    assert heap_allocs() == first
+    assert allocate(512u32) == 512usize
+    assert heap_allocs() > first
+}

@@ -235,6 +235,12 @@ pub(crate) fn emit_intrinsic_function(
                 }
             }
         }
+        MirIntrinsic::HeapAllocs => {
+            let load = if is_wasm { "load i64, ptr @__slime_heap_events" }
+                       else { "load atomic i64, ptr @__slime_heap_events monotonic" };
+            let _ = writeln!(out, "  %events = {load}, align 8");
+            let _ = writeln!(out, "  ret i64 %events");
+        }
         MirIntrinsic::SharedRefCount { .. } => {
             let h = emit_extract_handle(out, m, &f.locals[0].ty, options);
             let _ = writeln!(out, "  %blk = inttoptr i64 {h} to ptr");

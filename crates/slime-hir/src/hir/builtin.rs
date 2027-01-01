@@ -404,6 +404,8 @@ pub enum BuiltinSym {
     FnLoadTape,
     /// `print(value)`
     FnPrint,
+    /// Read the current runtime's successful Slime heap allocation count.
+    FnHeapAllocs,
     /// `println()` / `println(value)`
     FnPrintln,
     /// `dbg(expr)` (dev/test only; prints file:line expr = value and returns expr)
@@ -603,6 +605,7 @@ impl BuiltinSym {
             "simulate" => Self::FnSimulate,
             "replay" => Self::FnReplay,
             "load_tape" => Self::FnLoadTape,
+            "heap_allocs" => Self::FnHeapAllocs,
             "print" => Self::FnPrint,
             "println" => Self::FnPrintln,
             "dbg" => Self::FnDbg,

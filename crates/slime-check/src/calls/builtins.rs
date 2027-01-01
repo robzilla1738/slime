@@ -363,6 +363,24 @@ impl Checker<'_> {
                 let _ = span;
                 Some(Ty::Run(Box::new(w_ty), Box::new(i_ty)))
             }
+            BuiltinSym::FnHeapAllocs => {
+                if self.current_gpu_stage.is_some() {
+                    self.diagnostics.push(
+                        Diagnostic::error("heap allocation counters are unavailable in shaders")
+                            .with_code("E_GPU_EFFECT")
+                            .with_primary(span, "unsupported inside @gpu"),
+                    );
+                }
+                if !args.is_empty() {
+                    self.diagnostics.push(
+                        Diagnostic::error("heap_allocs() takes no arguments")
+                            .with_code("E0309")
+                            .with_primary(span, "expected no arguments"),
+                    );
+                    return Some(Ty::Error);
+                }
+                Some(Ty::Int(IntTy::U64))
+            }
             BuiltinSym::FnPrint | BuiltinSym::FnPrintln => {
                 if self.current_gpu_stage.is_some() {
                     self.diagnostics.push(
