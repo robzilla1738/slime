@@ -3514,7 +3514,19 @@ impl BloodCtx<'_> {
         // A trait-qualified call on a constrained type parameter carries
         // its receiver explicitly. Slime selects the bound at the receiver.
         let dispatch;
-        let (callee, args) = match (callee, args) {
+        let static_call = if let Expr::Field(owner, method, line) = callee {
+            if let Expr::Ident(name, _) = owner.as_ref() {
+                self.borrowed_methods
+                    .static_receiver(name, method)
+                    .filter(|_| self.lookup_type(name).is_none())
+                    .map(|ty| Expr::Field(Box::new(Expr::Ident(ty, *line)), method.clone(), *line))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (callee, args) = match (static_call.as_ref().unwrap_or(callee), args) {
             (Expr::Field(owner, method, line), [(_, _, receiver), rest @ ..])
                 if matches!(owner.as_ref(), Expr::Ident(name, _)
                     if self.lookup_type(name).is_none() && self.infer_expr_type(receiver)
@@ -3523,7 +3535,7 @@ impl BloodCtx<'_> {
                 dispatch = Expr::Field(Box::new(receiver.clone()), method.clone(), *line);
                 (&dispatch, rest)
             }
-            _ => (callee, args),
+            (resolved, inputs) => (resolved, inputs),
         };
         let callee_s = self.render_expr(callee, None);
         let (ptypes, pmuts) = match callee {

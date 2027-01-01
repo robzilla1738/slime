@@ -5113,16 +5113,88 @@ pub fn broadcast(mut rows:[u64]) needs { std.tasks.Tasks } {
     let dir = source_tree(
         "boundary_rows",
         &[
-            ("package.blood", "Package { name: \"boundary_rows\", caps: [.Scheduler] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"boundary_rows\", caps: [.Scheduler] }\n",
+            ),
             ("edge.blood", source),
         ],
     );
     let report = port_package(
-        SourceLang::Blood, &dir, &dir.with_extension("out"), &PortOptions::default()
-    ).expect("translation report");
+        SourceLang::Blood,
+        &dir,
+        &dir.with_extension("out"),
+        &PortOptions::default(),
+    )
+    .expect("translation report");
     assert_eq!(report.parse_errors, 0);
     assert_eq!(report.prod_fns_clean, 0);
     assert_eq!(report.diag_counts.get("M_BLOOD_WORKER"), Some(&1));
+}
+
+#[test]
+fn blood_associated_projection() {
+    let source = r#"namespace associated_projection
+pub trait Sample<P> {
+   fn at(xs:[Self], index:u64)->P
+}
+impl Sample<u64> for u32 {
+   fn at(xs:[u32], index:u64)->u64 { xs[index].to_u64()+1u64 }
+}
+pub fn second<T:std.Copy + std.Shareable + Sample<P>, P:std.Shareable>(data:[T])->P{
+    Sample.at(data,1u64)
+}
+test "associated operation uses a scalar receiver bound inferred from a slice" {
+    assert second<u32,u64>([3u32,8u32])==9u64
+}
+"#;
+    let dir = source_tree(
+        "associated_projection",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"associated_projection\", caps: [] }\n",
+            ),
+            ("associated_projection.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_read_row() {
+    let source = r#"namespace read_row
+struct Record { numbers:Vec<u32> }
+struct Table { rows:Vec<Record> }
+fn choose(mut next:u64)->u64 { let at=next;next+=1u64;at }
+fn read(mut t:Table)->u64 {
+   let next=0u64
+   let row=t.rows.view_of()[choose(mut next)]
+   next+row.numbers[0u64].to_u64()+row.numbers[1u64].to_u64()
+}
+test "an indexed row borrows its vector field and evaluates its index once" {
+   let t=Table { rows:[Record {numbers:[3u32,5u32]}] }
+   assert read(mut t)==9u64
+   assert t.rows[0u64].numbers[1u64]==5u32
+}
+"#;
+    let dir = source_tree(
+        "read_row",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"read_row\", caps: [] }\n",
+            ),
+            ("read_row.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
 }
 
 #[test]

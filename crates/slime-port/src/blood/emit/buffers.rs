@@ -395,7 +395,13 @@ impl BloodCtx<'_> {
         let Expr::Index(owner, index, _) = init else {
             return false;
         };
-        if !matches!(owner.as_ref(), Expr::Ident(..)) || self.mut_locals.contains(id) {
+        let shared_projection = matches!(owner.as_ref(),
+            Expr::Call { callee, args, .. }
+                if args.is_empty() && matches!(callee.as_ref(), Expr::Field(_, method, _) if method == "view_of")
+        );
+        if self.mut_locals.contains(id)
+            || !(shared_projection || matches!(owner.as_ref(), Expr::Ident(..)))
+        {
             return false;
         }
         let Some(ty) = self.infer_expr_type(init) else {
@@ -411,8 +417,17 @@ impl BloodCtx<'_> {
             return false;
         }
         let base = self.render_expr(owner, None);
-        let at = self.render_as_usize(index);
         let slot = format!("_blood_slot_{id}_{line}");
+        // Borrow before the index expression runs, preserving both the
+        // source order and the original loan of the vector's storage.
+        let base = if shared_projection {
+            let slice = format!("{slot}_source");
+            self.em.writeln(&format!("let {slice} = {base}"));
+            slice
+        } else {
+            base
+        };
+        let at = self.render_as_usize(index);
         self.em.writeln(&format!("let {slot}_index = {at}"));
         self.em.writeln(&format!(
             "let {slot} = {base}[{slot}_index..{slot}_index + 1usize]"
