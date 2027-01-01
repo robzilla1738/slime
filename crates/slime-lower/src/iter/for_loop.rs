@@ -16,6 +16,12 @@ impl<'a> MirLowerCtx<'a> {
         {
             let (s_op, e_op, inclusive) = match &iter.kind {
                 HirExprKind::Range { start: Some(s), end: Some(e), inclusive } => {
+                    // Wide values use the same two-limb cursor for a literal
+                    // and a stored range. Scalar MIR comparison and increment
+                    // are not defined for the wide integer representation.
+                    if numeric::wide128::is_wide128_ty(self.effective_expr_ty(s).as_ref()).is_some() {
+                        return self.stored_range_loop(bc, label, &binders[0].1, iter, body, span);
+                    }
                     let start = self.lower_expr(bc, s);
                     let ty = self.operand_ty(&bc.func, &start);
                     let start = bc.value(ty, Rvalue::Use(start), span);
