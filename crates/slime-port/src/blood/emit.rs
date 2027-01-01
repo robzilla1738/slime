@@ -296,7 +296,7 @@ fn derives_copy(attrs: &[Attr]) -> bool {
 fn computed_constant(expr:&Expr,calls:&BTreeSet<String>)->bool {
     match expr {
         Expr::Ident(name,_)=> calls.contains(&safe_ident(name)),
-        Expr::Call{..}=>true,
+        Expr::Call{..} | Expr::Block(..) => true,
         Expr::Paren(inner,_)|Expr::Unary(_,inner,_)=>computed_constant(inner,calls),
         Expr::Binary(_,lhs,rhs,_)=>computed_constant(lhs,calls) || computed_constant(rhs,calls),
         Expr::Array(values,_)|Expr::Tuple(values,_)=>values.iter().any(|expr|computed_constant(expr,calls)),
@@ -587,7 +587,12 @@ impl BloodCtx<'_> {
                 self.em.flush_comments_before(c.line);
                 let vis = if c.is_pub { "pub " } else { "" };
                 let ty_s = self.fmt_type(&c.ty);
+                let outer_mut = std::mem::take(&mut self.mut_locals);
+                if let Expr::Block(statements, _) = &c.value {
+                    self.mut_locals = self.collect_mut_locals(statements);
+                }
                 let val_s = self.render_expr(&c.value, Some(&ty_s));
+                self.mut_locals = outer_mut;
                 let id = safe_ident(&c.name);
                 if self.enum_tables.contains(&id) {
                     // The Slime constant evaluator accepts aggregate arrays but
