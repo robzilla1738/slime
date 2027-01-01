@@ -431,3 +431,39 @@ pub fn split_use_leaf(prog: ResolvedProgram, path: str, cur_mod: str) -> (String
     }
     (String.from(m), leaf)
 }
+
+/// A check of a child source using super must see the parent declaration.
+/// Only select a tree that actually loaded the requested file. A neighboring
+/// entry must never conceal errors in an unrelated source.
+pub fn resolve_check(entry_path: str, edition: Edition) -> ResolvedProgram uses { Fs } {
+    let direct = resolve_entry(entry_path, edition)
+    if direct.mods.len() == 0usize { return direct }
+    let root = direct.mods.len() - 1usize
+    let mut ti = 0usize
+    let mut needs_parent = false
+    while ti < direct.mods[root].ast.top_items.len() {
+        let iu = direct.mods[root].ast.top_items[ti].to_usize()
+        if match direct.mods[root].ast.items[iu].kind { .Use => true, _ => false } {
+            if direct.mods[root].ast.items[iu].name.starts_with("super.") { needs_parent = true; break }
+        }
+        ti += 1usize
+    }
+    if !needs_parent { return direct }
+    let dir = dir_of(entry_path)
+    let requested = if entry_path.contains("/") { String.from(entry_path) } else { join_path(".", entry_path) }
+    let mut k = 0usize
+    while k < 3usize {
+        let name = if k == 0usize { "mod.slime" } else if k == 1usize { "lib.slime" } else { "main.slime" }
+        let candidate = join_path(dir.as_str(), name)
+        if candidate != requested && match Fs.exists(candidate.as_str()) { Ok(exists) => exists, Err(_) => false } {
+            let tree = resolve_entry(candidate.as_str(), edition)
+            let mut mi = 0usize
+            while mi < tree.mods.len() {
+                if tree.mods[mi].path == requested { return tree }
+                mi += 1usize
+            }
+        }
+        k += 1usize
+    }
+    direct
+}
