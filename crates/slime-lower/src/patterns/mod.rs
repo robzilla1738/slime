@@ -387,30 +387,71 @@ impl MirLowerCtx<'_> {
 }
 
 impl MirLowerCtx<'_> {
-    // Layout validation permits recursion through a Vec. Structural comparison
-    // emits inline loops, so such a back edge needs a diagnostic rather than
-    // another expansion (also for an inferred or generic nested type).
-    pub(super) fn recursive_comparison(&self, ty: &Type, path: &mut Vec<ElemTypeId>) -> bool {
+    // Cut cycles at buffer edges. Register each signature before expanding
+    // its body so mutually recursive payloads can refer to each other.
+    pub(super) fn prepare_comparisons(&mut self, ty: &Type, path: &mut Vec<ElemTypeId>) {
         match ty {
             Type::Table(id) if self.module.table_types[id.index()].buffer.is_some() => {
+                if self.comparison_helpers.contains_key(id) {
+                    return;
+                }
+                let item = self.module.table_types[id.index()].elem_ty.clone();
                 if path.contains(id) {
-                    return true;
+                    self.comparison_helper(*id, item);
+                    return;
                 }
                 path.push(*id);
-                let item = &self.module.table_types[id.index()].elem_ty;
-                let recursive = self.recursive_comparison(item, path);
+                self.prepare_comparisons(&item, path);
                 path.pop();
-                recursive
             }
-            Type::Struct(id) => self.module.structs[id.index()].fields.iter()
-                .any(|f| self.recursive_comparison(&f.ty, path)),
-            Type::Enum(id) => self.module.enums[id.index()].variants.iter()
-                .flat_map(|v| &v.payload)
-                .any(|t| self.recursive_comparison(t, path)),
-            Type::Array(t, _) | Type::Slice { elem: t, .. } => self.recursive_comparison(t, path),
-            Type::Tuple(items) => items.iter().any(|t| self.recursive_comparison(t, path)),
-            _ => false,
+            Type::Struct(id) => {
+                for i in 0..self.module.structs[id.index()].fields.len() {
+                    let field = self.module.structs[id.index()].fields[i].ty.clone();
+                    self.prepare_comparisons(&field, path);
+                }
+            }
+            Type::Enum(id) => {
+                for i in 0..self.module.enums[id.index()].variants.len() {
+                    let fields = self.module.enums[id.index()].variants[i].payload.clone();
+                    for field in fields {
+                        self.prepare_comparisons(&field, path);
+                    }
+                }
+            }
+            Type::Array(t, _) | Type::Slice { elem: t, .. } => self.prepare_comparisons(t, path),
+            Type::Tuple(items) => {
+                for item in items {
+                    self.prepare_comparisons(item, path);
+                }
+            }
+            _ => {}
         }
+    }
+
+    fn comparison_helper(&mut self, id: ElemTypeId, item: Type) {
+        let span = MirSpan::synthetic();
+        let view = Type::Slice { elem: Box::new(item.clone()), mutable: false };
+        let mut func = Function::new(format!("__slime_eq_buffer_{}", id.0), Type::Bool, span);
+        let args = ["left", "right"].map(|name| {
+            let local = func.add_param(name, view.clone(), false, span);
+            if let Some(shape) = self.module.buffer_narrow_shape(id) {
+                let shape = match shape {
+                    slime_mir::NarrowShape::Bits(_) => shape,
+                    other => slime_mir::NarrowShape::Array(Box::new(other)),
+                };
+                core::types::insert_local_shape(&mut func, local, shape);
+            }
+            Operand::copy_local(local)
+        });
+        let start = func.add_block();
+        func.entry_block = start;
+        let fid = self.module.add_function(func);
+        self.comparison_helpers.insert(id, fid);
+        self.prepare_comparisons(&item, &mut Vec::new());
+        let mut body = BodyCtx::empty(self.module.functions[fid.index()].clone(), start);
+        let value = self.aggregate_eq(&mut body, args, &view, None, true, span);
+        body.func.block_mut(body.cur_block).set_term(Terminator::Return { value, span });
+        self.module.functions[fid.index()] = body.func;
     }
 
     pub(super) fn aggregate_eq(
@@ -509,6 +550,20 @@ impl MirLowerCtx<'_> {
             Type::Table(id) if self.module.table_types[id.index()].buffer.is_some() => {
                 let lhs = Place::local(self.buffer_view(bc, l, false, span));
                 let rhs = Place::local(self.buffer_view(bc, r, false, span));
+                if let Some(&fid) = self.comparison_helpers.get(id) {
+                    let result = bc.new_temp(Type::Bool, span);
+                    let next = bc.func.add_block();
+                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+                        callee: Operand::FuncRef(fid),
+                        args: vec![Operand::Copy(lhs), Operand::Copy(rhs)],
+                        dst: Some(Place::local(result)),
+                        next,
+                        span,
+                    });
+                    bc.cur_block = next;
+                    bc.require(Operand::copy_local(result), fail, span);
+                    return;
+                }
                 let view_ty = self.place_ty(&bc.func, &lhs);
                 self.require_equal(bc, [lhs, rhs], &view_ty, chk_ty, fail, span);
             }

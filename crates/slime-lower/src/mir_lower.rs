@@ -1232,6 +1232,7 @@ pub(crate) struct MirLowerCtx<'a> {
     t10: t10::T10State,
     t12: conc::T12State,
     math_stubs: HashMap<(BuiltinSym, bool, bool), FuncId>,
+    comparison_helpers: HashMap<ElemTypeId, FuncId>,
     grad_stubs: HashMap<FuncId, FuncId>,
     pending_grads: Vec<(FuncId, FuncId, MirSpan)>,
     extern_call_stubs: HashMap<(slime_mir::ExternFnId, Vec<slime_mir::ExternArgMode>), FuncId>,

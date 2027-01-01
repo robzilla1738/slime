@@ -571,9 +571,7 @@ impl<'a> MirLowerCtx<'a> {
                     && lty == rty
                     && matches!(lty, Type::Enum(_) | Type::Struct(_) | Type::Tuple(_) | Type::Array(..) | Type::Slice { mutable: false, .. })
                 {
-                    if self.recursive_comparison(&lty, &mut Vec::new()) {
-                        return self.unsupported_value(span, "recursive collection equality needs a comparison function");
-                    }
+                    self.prepare_comparisons(&lty, &mut Vec::new());
                     return self.aggregate_eq(bc, [l, r], &lty, l_chk.as_ref(), *op == BinaryOp::Eq, span);
                 }
                 let b = match op {
