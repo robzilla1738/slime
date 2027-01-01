@@ -4,6 +4,7 @@ pub mod comments;
 mod emit;
 pub mod emit_expr;
 mod emit_item;
+mod forward;
 mod glob_cycles;
 mod layout;
 pub mod index;
@@ -2204,6 +2205,7 @@ fn plan_sibling_cycle_breaks(
         active_rw
     };
 
+    forward::plan(files, &mut res);
     for _round in 0..16 {
         // Build current module import graph after applying active rewrites.
         let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
