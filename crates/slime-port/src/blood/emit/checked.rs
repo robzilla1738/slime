@@ -26,7 +26,11 @@ impl BloodCtx<'_> {
         let input = self.render_expr(value, None);
         if matches!(value, Expr::Ident(..) | Expr::Index(..) | Expr::Field(..)) {
             if let Some(ty) = self.infer_expr_type(value) {
-                if self.aggregates.get(&ty).is_some_and(|en| !super::derives_copy(&en.attrs)) {
+                if self
+                    .aggregates
+                    .get(&ty)
+                    .is_some_and(|en| !super::derives_copy(&en.attrs))
+                {
                     let helper = format!("_blood_inspect_{ty}");
                     self.declare(
                         &helper,
@@ -59,7 +63,29 @@ impl BloodCtx<'_> {
                 format!("({})", names.join(", "))
             }
         };
-        let success = unpack(&vars);
+        // An indexed element belongs to its collection. The intermediate
+        // Option used for asserting the tag must not move out its payload.
+        let mut values = vars.clone();
+        if matches!(value, Expr::Index(..)) {
+            for name in &mut values {
+                let Some(ty) = types.get(name) else { continue };
+                if super::is_int_type_name(ty)
+                    || super::is_float_type_name(ty)
+                    || matches!(ty.as_str(), "bool" | "str")
+                    || ty.starts_with('[')
+                    || ty.starts_with("view ")
+                {
+                    continue;
+                }
+                let helper = format!("_blood_borrow_{}", safe_ident(ty));
+                self.declare(
+                    &helper,
+                    &format!("fn {helper}(value:{ty}) -> view {ty} from value {{ value }}"),
+                );
+                *name = format!("{helper}({name})");
+            }
+        }
+        let success = unpack(&values);
         for var in &mut vars {
             if let Some(t) = types.get(var) {
                 self.bind_local(var, t.clone());

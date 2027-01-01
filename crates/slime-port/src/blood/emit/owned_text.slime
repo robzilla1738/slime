@@ -27,23 +27,31 @@ impl _BloodText {
     fn len(self) -> usize { self.count }
     fn reserve(mut self, extra: usize) {
         let need = self.count + extra
-        if need > 23usize && self.spill.capacity() == 0usize {
-            self.spill.reserve(need)
-            for i in 0usize..self.count { self.spill.push(self.short[i]) }
-        } else if self.spill.capacity() != 0usize && need > self.spill.capacity() {
-            self.spill.reserve(extra)
+        if need > 23usize && need > self.spill.capacity() {
+            self.spill.reserve(need - self.spill.len())
         }
     }
+    // Reserve is capacity-only. Cross to external storage once the logical
+    // length exceeds 23 and clear the former prefix for structural equality.
+    fn prepare_append(mut self, extra: usize) -> bool {
+        if self.count + extra <= 23usize { return false }
+        self.reserve(extra)
+        if self.count <= 23usize {
+            for i in 0usize..self.count {
+                self.spill.push(self.short[i])
+                self.short[i] = 0u8
+            }
+        }
+        true
+    }
     fn push_byte(mut self, byte: u8) {
-        self.reserve(1usize)
-        if self.spill.capacity() == 0usize { self.short[self.count] = byte }
-        else { self.spill.push(byte) }
+        if self.prepare_append(1usize) { self.spill.push(byte) }
+        else { self.short[self.count] = byte }
         self.count += 1usize
     }
     fn push_str(mut self, text: str) {
         let bytes = text.as_bytes()
-        self.reserve(bytes.len())
-        if self.spill.capacity() == 0usize {
+        if !self.prepare_append(bytes.len()) {
             for i in 0usize..bytes.len() { self.short[self.count + i] = bytes[i] }
         } else {
             for i in 0usize..bytes.len() { self.spill.push(bytes[i]) }
@@ -57,7 +65,7 @@ impl _BloodText {
         for i in 0usize..len { self.push_byte(bytes[i]) }
     }
     fn as_str(self) -> str from self {
-        if self.spill.capacity() == 0usize {
+        if self.count <= 23usize {
             str.view_utf8(self.short[..self.count]).unwrap()
         } else {
             str.view_utf8(self.spill.as_slice()).unwrap()

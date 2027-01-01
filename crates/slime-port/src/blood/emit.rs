@@ -6,6 +6,7 @@ mod branches;
 mod attempts;
 mod display;
 mod receiver;
+mod forwarding;
 mod checked;
 mod json;
 mod buffers;
@@ -50,6 +51,7 @@ struct BloodCtx<'a> {
     mut_locals: BTreeSet<String>,
     mutable_methods: BTreeSet<String>,
     display_types: BTreeSet<String>,
+    forwarding: BTreeMap<String, FnDecl>,
     projections: BTreeMap<String,receiver::Projection>,
     derived_show: BTreeMap<String,display::Fields>,
     read_params: BTreeSet<String>,
@@ -129,6 +131,7 @@ pub(super) fn emit_linked(
         mut_locals: BTreeSet::new(),
         display_types: BTreeSet::new(),
         projections: receiver::discover(items()),
+        forwarding: forwarding::discover(items()),
         derived_show: BTreeMap::new(),
         mutable_methods: items().filter_map(|item| {
             let Item::Fn(f)=item else { return None };
@@ -143,7 +146,14 @@ pub(super) fn emit_linked(
         tuple_payloads: BTreeMap::new(),
         struct_fields: BTreeMap::new(),
         compact_text: items().any(|item|matches!(item,Item::Fn(f) if has_attr(&f.attrs,"budget")))
-            && items().any(|item|matches!(item,Item::Struct(s) if s.fields.iter().any(|f|fmt_type_static(&f.ty,&[])=="str")))
+            && items().any(|item| match item {
+                Item::Struct(s) => s.fields.iter().any(|f| fmt_type_static(&f.ty, &[]) == "str"),
+                Item::Enum(e) => e.variants.iter().any(|v| {
+                    v.tuple_fields.iter().chain(v.struct_fields.iter().map(|f| &f.ty))
+                        .any(|ty| fmt_type_static(ty, &[]) == "str")
+                }),
+                _ => false,
+            })
             || items().any(|item|match item {
             Item::Struct(s) => s.fields.iter().any(|f|fmt_type_static(&f.ty, &[])=="Option<str>"),
             Item::Fn(f) if !f.ret_view => f.ret_ty.as_ref().is_some_and(|t|fmt_type_static(t,&[])=="Option<str>"),
@@ -492,7 +502,15 @@ impl BloodCtx<'_> {
                 if let Some(projection) = self.projections.get(&f.name).cloned() {
                     self.emit_fn(&projection.helper, None);
                 } else {
-                    self.emit_fn(f, None);
+                    if let Some(expanded) = self.forwarding.remove(&f.name) {
+                        // The callee retains its own source comments. Its
+                        // inlined body must not consume intervening comments.
+                        let comments = std::mem::take(&mut self.em.comments);
+                        self.emit_fn(&expanded, None);
+                        self.em.comments = comments;
+                    } else {
+                        self.emit_fn(f, None);
+                    }
                 }
             }
             Item::Const(c) => {

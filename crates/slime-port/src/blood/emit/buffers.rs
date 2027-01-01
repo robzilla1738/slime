@@ -132,6 +132,11 @@ impl BloodCtx<'_> {
             if wants_mut {
                 if let Expr::Ident(name, _) = arg_expr {
                     reserved.push(name.as_str());
+                    // An unsuffixed local such as a zero-initialized output
+                    // acquires its exact signed width from a mutable slot.
+                    if let Some(ty) = expected.filter(|ty| super::is_int_type_name(ty)) {
+                        self.bind_local(&safe_ident(name), ty.to_owned());
+                    }
                 }
             } else if matches!(
                 arg_expr,
@@ -197,6 +202,7 @@ impl BloodCtx<'_> {
                 || matches!(
                     expr,
                     Expr::Call { .. }
+                        | Expr::StructLit { .. }
                         | Expr::Unary(..)
                         | Expr::Paren(..)
                         | Expr::Format(..)

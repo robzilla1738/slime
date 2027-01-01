@@ -2345,6 +2345,131 @@ test "external harness controls the batch" {
 }
 
 #[test]
+fn blood_indexed_assert_borrows_payload_and_snapshots_variant_inputs() {
+    let source = r#"namespace packets
+pub enum Packet { Empty, Bytes(Vec<u8>) }
+@derive(Copy)
+pub enum Reason { Missing, Short { needed: u64 } }
+pub struct Tracker { pub limit:u64 }
+pub fn Tracker.record(mut t:Tracker, old:u64, issue:Reason) {
+    let assert .Short { needed } = issue
+    t.limit = old + needed
+}
+pub fn Tracker.update(mut t:Tracker) {
+    t.record(t.limit, Reason.Short { needed:t.limit + 3u64 })
+}
+test "project a borrowed byte stream" {
+    let bytes = Vec.new<u8>()
+    bytes.push(17u8)
+    let rows = Vec.new<Packet>()
+    rows.push(Packet.Bytes(move bytes))
+    let assert .Bytes(data) = rows[0]
+    assert data.view_of()[0] == 17u8
+    assert rows.len() == 1u64
+    let tracker = Tracker { limit:4u64 }
+    tracker.update()
+    assert tracker.limit == 11u64
+}
+"#;
+    let dir = source_tree(
+        "packets_borrow",
+        &[
+            ("package.blood", "Package { name: \"packets\", caps: [] }\n"),
+            ("packets.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_mutable_integer_result_constrains_later_sign_conversion() {
+    let source = r#"namespace offsets
+priv fn read_signed(mut x:i64) { x = -32768i64 }
+test "keep the signed bits" {
+    let x = 0
+    read_signed(mut x)
+    assert x.to_u64() == 18446744073709518848u64
+}
+"#;
+    let dir = source_tree(
+        "offsets_sign",
+        &[
+            ("package.blood", "Package { name: \"offsets\", caps: [] }\n"),
+            ("offsets.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_inline_callee_preserves_recursive_forwarding_and_failure() {
+    let source = r#"namespace frames
+pub enum Problem { Missing }
+@inline(never)
+priv fn boundary(n:u64, mut seen:u64) -> u64 fails { Problem } {
+    step(n, mut seen)?
+}
+@inline(always)
+priv fn step(n:u64, mut seen:u64) -> u64 fails { Problem } {
+    if n == 0u64 { fail .Missing }
+    if n == 1u64 { return seen }
+    seen += 1u64
+    boundary(n - 1u64, mut seen)?
+}
+test "repeated callbacks" {
+    let count = 0u64
+    assert boundary(270u64, mut count)? == 269u64
+    assert count == 269u64
+    assert (try boundary(0u64, mut count)) is .Err(.Missing)
+}
+"#;
+    let dir = source_tree(
+        "frames_inline",
+        &[
+            ("package.blood", "Package { name: \"frames\", caps: [] }\n"),
+            ("frames.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_spilled_text_equality_does_not_depend_on_append_history() {
+    let source = r#"namespace labels
+@derive(Eq)
+pub enum Label { Empty, Text(str) }
+@budget(max_heap_allocs: 0)
+priv fn inline_label() -> Label { .Text("xy") }
+test "constructed in different chunks" {
+    let a:Label = .Text(std.text.repeat("xy", 13u64))
+    assert a == .Text("xyxyxyxyxyxyxyxyxyxyxyxyxy")
+    assert a != .Text("xyxyxyxyxyxyxyxyxyxyxyxyxz")
+    assert inline_label() == .Text("xy")
+}
+"#;
+    let dir = source_tree(
+        "labels_spill",
+        &[
+            ("package.blood", "Package { name: \"labels\", caps: [] }\n"),
+            ("labels.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
 fn blood_generic_edge_bounds_and_borrowed_visitor() {
     let source = r#"
 namespace graph_walk
