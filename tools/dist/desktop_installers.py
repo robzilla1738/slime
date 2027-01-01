@@ -1047,18 +1047,27 @@ def _rehearse_linux_deb(
     if upgrade_root.exists():
         shutil.rmtree(upgrade_root)
     upgrade_root.mkdir(parents=True, exist_ok=True)
-    if upgrade_deb_path is not None and upgrade_deb_path.is_file():
-        up_members = parse_ar_members(upgrade_deb_path)
-        with _open_deb_tar(up_members[2][0], up_members[2][1]) as udt:
-            udt.extractall(upgrade_root)
-        up_exe = upgrade_root / f"usr/lib/{spec.slug}/{spec.slug}"
-        if not up_exe.is_file():
-            up_exe = upgrade_root / f"usr/bin/{spec.slug}"
-        up_run = subprocess.run([str(up_exe), "--window-test"], env=offline_env, capture_output=True, text=True)
-        upgrade_ok = ok_up and up_run.returncode == 0 and user_doc.read_bytes() == user_doc_bytes
+    upgrade_ok: bool | None
+    if upgrade_deb_path is not None:
+        if not upgrade_deb_path.is_file():
+            upgrade_ok = False
+            msg_up = f"{msg_up}; supplied upgrade .deb not found: {upgrade_deb_path}"
+        else:
+            try:
+                up_members = parse_ar_members(upgrade_deb_path)
+                with _open_deb_tar(up_members[2][0], up_members[2][1]) as udt:
+                    udt.extractall(upgrade_root, filter="data")
+                up_exe = upgrade_root / f"usr/lib/{spec.slug}/{spec.slug}"
+                if not up_exe.is_file():
+                    up_exe = upgrade_root / f"usr/bin/{spec.slug}"
+                up_run = subprocess.run([str(up_exe), "--window-test"], env=offline_env, capture_output=True, text=True)
+                upgrade_ok = ok_up and up_run.returncode == 0 and user_doc.read_bytes() == user_doc_bytes
+            except Exception as exc:
+                upgrade_ok = False
+                msg_up = f"{msg_up}; corrupt or invalid upgrade .deb: {exc}"
     else:
-        upgrade_ok = False
-        msg_up = f"{msg_up}; missing real 0.1.1 upgrade .deb"
+        upgrade_ok = None
+        msg_up = f"{msg_up}; real 0.1.1 upgrade .deb not supplied (skipped; pass --upgrade-deb)"
     shutil.rmtree(upgrade_root)
     deny_down, deny_down_msg = check_update_transition(spec.app_id, "0.1.1", spec.app_id, "0.1.0", allow_rollback=False)
     ok_rb, msg_rb = check_update_transition(spec.app_id, "0.1.1", spec.app_id, "0.1.0", allow_rollback=True)
@@ -1235,7 +1244,7 @@ def cmd_package(args: argparse.Namespace) -> int:
                 if not sym_archives:
                     so_syms = sorted(
                         p for p in symbols_dir.rglob("*")
-                        if p.is_file() and (".so" in p.name or p.suffix in DEBUG_SUFFIXES)
+                        if p.is_file() and (p.name.endswith(".so") or ".so." in p.name or p.suffix in DEBUG_SUFFIXES)
                     )
                     if so_syms:
                         tar_out = symbols_dir / f"{spec.slug}-{args.version}-{deb_arch}-symbols.tar.gz"
@@ -1256,7 +1265,16 @@ def cmd_package(args: argparse.Namespace) -> int:
                 byte_report = make_byte_report(parts, comp, debug_bytes)
             rehearsal = None
             if args.rehearse and deb_path.is_file():
-                rehearsal = _rehearse_linux_deb(spec, deb_path, out_dir / "rehearsal" / spec.slug)
+                upgrade_deb: Path | None = None
+                if getattr(args, "upgrade_deb", None):
+                    upgrade_deb = Path(args.upgrade_deb).resolve()
+                else:
+                    sibling = app_out / f"{spec.slug}_0.1.1_{deb_arch}.deb"
+                    if sibling.is_file() and sibling != deb_path:
+                        upgrade_deb = sibling
+                rehearsal = _rehearse_linux_deb(
+                    spec, deb_path, out_dir / "rehearsal" / spec.slug, upgrade_deb_path=upgrade_deb
+                )
             origin_ok = bool(linux_origins) and all(o["ok"] for o in linux_origins)
             report_apps.append({
                 "app": spec.key,
@@ -1292,6 +1310,8 @@ def cmd_package(args: argparse.Namespace) -> int:
                 "uninstall_ok",
                 "user_docs_intact",
             ):
+                if key == "upgrade_ok" and reh.get("upgrade_ok") is None:
+                    continue
                 if not reh.get(key, False):
                     all_ok = False
 
@@ -1346,6 +1366,7 @@ def main(argv: list[str] | None = None) -> int:
     sym_group.add_argument("--debug-symbols", action="store_true", help="Build with --debug and emit companion .dSYM symbols archive")
     sym_group.add_argument("--no-strip", action="store_true", help="Build with --no-strip, preserve unstripped symbol table companion, and strip shipped binary")
     p_pkg.add_argument("--rehearse", action="store_true", help="Run disposable install/offline/revoke/upgrade/rollback/uninstall walk")
+    p_pkg.add_argument("--upgrade-deb", default=None, help="Optional real 0.1.1 upgrade .deb for Linux rehearsal")
     p_pkg.add_argument("--ed25519-key", default=None, help="Optional PEM Ed25519 private key for local manifest signing")
     p_pkg.set_defaults(func=cmd_package)
 

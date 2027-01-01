@@ -238,20 +238,25 @@ def verify_ddc(args: argparse.Namespace) -> int:
         checks["ddc_rust_seed_bin_equal"] = (h_s2 == h_r2 == h_r3)
 
         # 2b. Verify `--target c --release` builds cleanly without E0611 (emits static library libmain.a).
+        # Catch failures here so receipt always includes `verdict` (e.g. under tampered-seed controls).
         c_seed_dir = work / "s1_c_seed"
         c_seed_dir.mkdir(parents=True, exist_ok=True)
-        t_cseed, _ = run_cmd(
-            [slime_bin, "build", ENTRY_REL, "--target", "c", "--release", "-o", str(c_seed_dir.relative_to(ROOT))],
-            cwd=ROOT,
-        )
-        c_seed_archive = c_seed_dir / "libmain.a"
-        c_seed_ok = c_seed_archive.is_file() and c_seed_archive.stat().st_size > 0
-        stages["diverse_s1_c_archive"] = {
-            "build_sec": round(t_cseed, 3),
-            "bytes": c_seed_archive.stat().st_size if c_seed_ok else 0,
-            "sha256": sha256_file(c_seed_archive) if c_seed_ok else None,
-        }
-        checks["target_c_seed_builds"] = c_seed_ok
+        try:
+            t_cseed, _ = run_cmd(
+                [slime_bin, "build", ENTRY_REL, "--target", "c", "--release", "-o", str(c_seed_dir.relative_to(ROOT))],
+                cwd=ROOT,
+            )
+            c_seed_archive = c_seed_dir / "libmain.a"
+            c_seed_ok = c_seed_archive.is_file() and c_seed_archive.stat().st_size > 0
+            stages["diverse_s1_c_archive"] = {
+                "build_sec": round(t_cseed, 3),
+                "bytes": c_seed_archive.stat().st_size if c_seed_ok else 0,
+                "sha256": sha256_file(c_seed_archive) if c_seed_ok else None,
+            }
+            checks["target_c_seed_builds"] = c_seed_ok
+        except Exception as exc:
+            stages["diverse_s1_c_archive"] = {"error": str(exc)}
+            checks["target_c_seed_builds"] = False
 
         # 3. Diverse host C compiler DDC (if 2+ distinct C compilers are available).
         if len(ccs) >= 2:
