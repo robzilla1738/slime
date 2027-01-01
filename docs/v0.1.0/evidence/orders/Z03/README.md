@@ -1924,3 +1924,47 @@ wc -c target/debug/slime
 python3 -B tools/gen_v007_api_docs.py --check
 python3 -B tools/spec_facts.py --check
 ```
+
+### Table statistics and storage invariants
+
+Proof 3af526ec passed the ordinary capacity control but rejected stats with
+E0323. The existing buffer_capacity test caught a separate regression at
+16812ed3. The verifier must reject BufferCapacity applied to a generational
+table. Inventory change 20724123 pins the original operation in position 35
+and adds one distinct operation in position 36. The new counts are exactly
+37 rvalues and 230 operations. No old operation or existing test was removed.
+Proof 5eecb436 checks both sides of the storage distinction and the growth
+counter after restoring a saved world. Proof 5bfc7f9e exposed disagreement
+on the first insert into a zero-capacity table.
+
+Implementation d935c82c gives TableMetric a separate verification rule and
+reads typed counters on the VM, JIT and both LLVM targets. Snapshot values
+use pointer-width integers. The live byte count is the logical sum of the
+MIR columns per row times live rows, excluding indirect payloads and spare
+storage. Native and Wasm reserve four more bytes at the end of the reverse
+index for the growth counter, keeping the table header ABI intact. Saved
+worlds with growth history now use value tag 19. Old tag 17 remains readable
+with a zero counter and still encodes tables that have never grown. Older
+readers cannot load the new tag.
+
+On macOS 27.3.1 arm64 with Rust 1.100.1, Clang 23.1.8, Slime 0.0.10,
+Python 3.15.3 and Node 26.15.1, all five clients passed in 7.275 s on the
+VM, JIT, native and Wasm. Nine MIR checks, two resumed-world checks, two
+reserved-slot cases, the LLVM growth rollback case and strict Clippy passed.
+Debug CLI build took 23.13 s and produced 166,654,688 bytes. API generation
+and spec facts checks passed. Self-hosted statistics and release qualification
+are separate work.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=3 CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked --offline -p slime-cli
+SLIME_BIN="$PWD/target/debug/slime" python3 -B crates/slime-lower/tests/table_stats.py -v
+cargo test --locked --offline -p slime-mir --test buffer_capacity --test table_metrics --test v01_op_table
+cargo clippy --locked --offline --no-deps --lib -p slime-mir -p slime-check -p slime-lower -p slime-vm -p slime-cranelift -p slime-llvm -- -D warnings
+cargo test --locked --offline -p slime-vm --test table_stats_snapshot --test reserved_slots
+cargo test --locked --offline -p slime-llvm --test c03_limits_parity collections_ir_uses_checked_mul_grow_slots_rollback_and_ptrdiff_guard
+cargo clippy --locked --offline --no-deps --lib -p slime-vm -p slime-llvm -- -D warnings
+wc -c target/debug/slime
+python3 -B tools/gen_v007_api_docs.py
+python3 -B tools/spec_facts.py --check
+```
