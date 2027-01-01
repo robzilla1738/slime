@@ -171,7 +171,13 @@ static void init_desktop(void) {
         if (buf && slime_desktop_create_replay(buf, len, &s_desktop) == SLIME_IO_OK) { free(buf); return; }
         free(buf); (void)slime_desktop_create_denied(&s_desktop); return;
     }
-    if (env_truthy("SLIME_DESKTOP_HEADLESS") && slime_desktop_create_headless(0u, &s_desktop) == SLIME_IO_OK) return;
+    if (env_truthy("SLIME_DESKTOP_HEADLESS")) {
+        uint32_t opts = env_truthy("SLIME_DESKTOP_VIRTUAL_PICKER")
+            ? SLIME_DESKTOP_FLAG_VIRTUAL_PICKER : 0u;
+        if (slime_desktop_create_headless(opts, &s_desktop) != SLIME_IO_OK)
+            (void)slime_desktop_create_denied(&s_desktop);
+        return;
+    }
     if (desktop_granted()) {
         uint32_t opts = (env_truthy("SLIME_DESKTOP_PREFER_X11") ? SLIME_DESKTOP_FLAG_PREFER_X11 : 0u)
                       | (env_truthy("SLIME_DESKTOP_PREFER_WL")  ? SLIME_DESKTOP_FLAG_PREFER_WL  : 0u)
