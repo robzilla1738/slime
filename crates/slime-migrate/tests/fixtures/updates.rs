@@ -56,6 +56,10 @@ fn defaults_and_calls() {
 }
 
 #[test]
+#[expect(
+    clippy::needless_update,
+    reason = "the update has an observable side effect even with no inherited fields"
+)]
 fn all_explicit_fields_still_evaluate_the_base() {
     let mut calls = 0;
     let result = Config {

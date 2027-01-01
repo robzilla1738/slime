@@ -926,40 +926,53 @@ impl Emitter {
                     self.flag(code, line, msg);
                 }
                 let mut present = std::collections::BTreeSet::new();
-                let mut fields: Vec<String> = es
-                    .fields
-                    .iter()
-                    .map(|fv| {
-                        let name = match &fv.member {
-                            Member::Named(id) => escape_ident(&id.to_string()),
-                            Member::Unnamed(idx) => format!("_{}", idx.index),
-                        };
-                        present.insert(name.clone());
-                        let val = self.render_expr(&fv.expr);
-                        if fv.colon_token.is_none() {
-                            name
-                        } else {
-                            format!("{name}: {val}")
-                        }
-                    })
-                    .collect();
-                if let Some(rest) = &es.rest {
-                    let rest_s = self.render_expr(rest);
-                    let bare_name = path.rsplit('.').next().unwrap_or(&path);
-                    if is_plain_ident_or_field(rest) {
-                        if let Some(all_fields) = self.index.struct_field_names(bare_name) {
-                            for fname in all_fields {
-                                if !present.contains(fname) {
-                                    fields.push(format!("{fname}: {rest_s}.{fname}"));
-                                }
-                            }
-                        } else {
-                            self.flag("M_STRUCT_UPDATE", line, "struct update syntax `..base` needs explicit field copies in Slime");
-                            fields.push(format!("/* ..{rest_s} */"));
-                        }
+                let mut fields = Vec::new();
+                let mut prelude = String::new();
+                let bare_name = path.rsplit('.').next().unwrap_or(&path);
+                // Slime may elide the base when every field is explicit. Rust
+                // evaluates it last even then. Freeze the inputs if we cannot
+                // prove there is an inherited field, including opaque layouts.
+                let freeze = es.rest.as_ref().is_some_and(|rest| {
+                    !matches!(unwrap_parens(rest), Expr::Path(_))
+                        && !self.index.struct_fields.get(bare_name).is_some_and(|all| all.len() > es.fields.len())
+                });
+                for (i, fv) in es.fields.iter().enumerate() {
+                    let name = match &fv.member {
+                        Member::Named(id) => escape_ident(&id.to_string()),
+                        Member::Unnamed(idx) => format!("_{}", idx.index),
+                    };
+                    present.insert(name.clone());
+                    let value = self.render_expr(&fv.expr);
+                    fields.push(if freeze {
+                        let tmp = self.fresh_slice_tmp(&format!("_update_{i}"), &[]);
+                        prelude.push_str(&format!("let {tmp} = {value}; "));
+                        format!("{name}: {tmp}")
+                    } else if fv.colon_token.is_none() {
+                        name
                     } else {
-                        self.flag("M_STRUCT_UPDATE", line, "struct update syntax `..base` needs explicit field copies in Slime");
-                        fields.push(format!("/* ..{rest_s} */"));
+                        format!("{name}: {value}")
+                    });
+                }
+                if let Some(rest) = &es.rest {
+                    let base = if self.is_default_call(rest) {
+                        format!("{path}.default()")
+                    } else {
+                        self.render_expr(rest)
+                    };
+                    // A field projection can itself contain a call or an index
+                    // with side effects. Only expand a simple variable.
+                    if let (Some(layout), Expr::Path(_)) = (self.index.struct_field_names(bare_name), unwrap_parens(rest)) {
+                        for name in layout {
+                            if !present.contains(name) {
+                                fields.push(format!("{name}: {base}.{name}"));
+                            }
+                        }
+                    } else if freeze {
+                        let tmp = self.fresh_slice_tmp("_update_base", &[]);
+                        fields.push(format!("..{tmp}"));
+                        return format!("{{ {prelude}let {tmp} = {base}; {path} {{ {} }} }}", fields.join(", "));
+                    } else {
+                        fields.push(format!("..{base}"));
                     }
                 }
                 if fields.is_empty() {
@@ -1815,6 +1828,20 @@ impl Emitter {
                 self.render_expr(arg)
             })
             .collect()
+    }
+
+    fn is_default_call(&self, expr: &Expr) -> bool {
+        let Expr::Call(call) = unwrap_parens(expr) else { return false };
+        let Expr::Path(func) = call.func.as_ref() else { return false };
+        if !call.args.is_empty() || func.qself.is_some() {
+            return false;
+        }
+        let path = func.path.segments.iter().map(|s| s.ident.to_string()).collect::<Vec<_>>().join("::");
+        match path.as_str() {
+            "Default::default" => !self.index.method_rets.contains_key(&("Default".to_owned(), "default".to_owned())),
+            "std::default::Default::default" | "core::default::Default::default" => true,
+            _ => false,
+        }
     }
 
     fn render_call(&mut self, ec: &syn::ExprCall) -> String {
