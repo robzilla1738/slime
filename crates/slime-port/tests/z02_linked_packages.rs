@@ -2706,3 +2706,35 @@ test "missing search and checked sums" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_nested_inputs() {
+    let source = r#"namespace nested_inputs
+@derive(Copy, Eq)
+pub enum Fault { Value { slot:u64 } }
+@derive(Copy, Eq)
+pub enum More { Value { bits:u32 } }
+pub struct Wrapper<T> { pub raw:T }
+pub fn Wrapper.fold<T>(w:Wrapper<T>, f:|view T| -> u64) -> u64 { f(w.raw) }
+pub fn read(r:Result<u64,Fault>) -> u64 {
+    if r is .Err(.Value(j)) { return 1u64 << j }
+    0u64
+}
+test "instantiate closure views and nested payload" {
+    let w=Wrapper<u64> { raw:15u64 }
+    assert w.fold({ n => n * 2 }) == 30u64
+    assert read(.Err(Fault.Value { slot:5u64 })) == 32u64
+}
+"#;
+    let dir = source_tree(
+        "nested_inputs",
+        &[
+            ("package.blood", "Package { name: \"nested_inputs\", caps: [] }\n"),
+            ("nested_inputs.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
