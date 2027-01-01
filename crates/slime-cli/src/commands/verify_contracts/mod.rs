@@ -15,7 +15,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     about: "Run the C05 contract proof ladder (example, random, bounded, SMT solver)",
     help: &[
         HelpBlock {
-            order: 126,
+            order: 127,
             text: r#"  verify-contracts check <file.slime> [--fn NAME] [--emit-test PATH] [--timeout-ms N]
                                        [--max-random N] [--small-bound N] [--no-solver]
                                        [--allow-bounded] [--json]

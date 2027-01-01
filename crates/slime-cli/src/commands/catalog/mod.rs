@@ -16,7 +16,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     about: r##"Search, inspect, trust-check, and audit the local package catalog"##,
     help: &[
         HelpBlock {
-            order: 127,
+            order: 128,
             text: r##"  catalog <list|search|info|trust|audit> [QUERY|PKG] [--root DIR]... [--registry DIR]
           [--advisories FILE] [--target native|web] [--grant CAP]... [--allow-trusted]
           [--grant-free] [--exclude-trusted] [--exclude-yanked] [--offline] [--json]

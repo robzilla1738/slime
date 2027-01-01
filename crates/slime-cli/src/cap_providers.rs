@@ -3156,11 +3156,11 @@ mod tests {
             Value::Enum { variant: 0, payload, .. } => payload[0].clone(),
             other => panic!("expected Ok(win), got {other:?}"),
         };
-        let open_fh = match d.call("desktopwindow_open_file_dialog", std::slice::from_ref(&win)).expect("desktopwindow_open_file_dialog host call") {
+        let open_fh = match d.call("desktopwindow_open_file_dialog", &[win.clone(), bytes_to_val(b"open.txt"), bytes_to_val(b"")]).expect("desktopwindow_open_file_dialog host call") {
             Value::Enum { variant: 0, payload, .. } => payload[0].clone(),
             other => panic!("expected Ok(open_fh), got {other:?}"),
         };
-        let save_fh = match d.call("desktopwindow_save_file_dialog", std::slice::from_ref(&win)).expect("desktopwindow_save_file_dialog host call") {
+        let save_fh = match d.call("desktopwindow_save_file_dialog", &[win.clone(), bytes_to_val(b"save.txt"), bytes_to_val(b"")]).expect("desktopwindow_save_file_dialog host call") {
             Value::Enum { variant: 0, payload, .. } => payload[0].clone(),
             other => panic!("expected Ok(save_fh), got {other:?}"),
         };
@@ -3220,7 +3220,7 @@ mod tests {
         assert_eq!(d.windows.get(&win_id).expect("win").2.len(), DESKTOP_CLIPBOARD_MAX_BYTES);
 
         // Multi-chunk save stages and commits atomically on close; closing without write leaves prior save intact.
-        let open_save = |desk: &mut HeadlessDesktop| match desk.call("desktopwindow_save_file_dialog", std::slice::from_ref(&win)).expect("save dialog") {
+        let open_save = |desk: &mut HeadlessDesktop| match desk.call("desktopwindow_save_file_dialog", &[win.clone(), bytes_to_val(b"save.txt"), bytes_to_val(b"")]).expect("save dialog") {
             Value::Enum { variant: 0, payload, .. } => payload[0].clone(),
             other => panic!("expected Ok(fh), got {other:?}"),
         };

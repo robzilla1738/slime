@@ -11,7 +11,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     name: r##"run"##,
     about: r##"Execute a function (default main on the VM). Effectful runs default to failed-only recording."##,
     help: &[
-        HelpBlock { order: 36, text: r##"  run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|tiered|native] [--jit-verify] [--json]
+        HelpBlock { order: 37, text: r##"  run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|tiered|native] [--jit-verify] [--json]
                  [--record off|failed|all] [--record-policy TOML] [--record-out PATH] [--record-gpu PATH]
                  [--record-clock] [--save-run [PATH]] [--no-record]
                  [--device list|ios-sim|ios|android] [--app DIR] [--udid ID] [--serial ID]
