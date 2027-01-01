@@ -80,6 +80,26 @@ class WrappedValues(unittest.TestCase):
             }
         """, "9\n13\n9\n13\n")
 
+    def test_converting_payloads(self):
+        self.compare("""
+            fn fallback() -> str { println("arg"); "no value" }
+            fn show(x: Option<i32>) {
+                let r: Result<i32, str> = x.ok_or(fallback())
+                println(r.ok().unwrap_or(123i32))
+                let s: Result<i32, str> = x.ok_or(fallback())
+                println(s.err().unwrap_or("success"))
+            }
+            pub fn main() { show(Some(9i32)); show(None) }
+        """, "arg\n9\narg\nsuccess\narg\n123\narg\nno value\n")
+
+    def test_direct_constructors(self):
+        self.compare("""
+            pub fn main() {
+                println(Some(71i32).unwrap())
+                println(Ok(18i32).unwrap_or(28i32))
+            }
+        """, "71\n18\n")
+
     def test_failed_unwrap_runs_cleanup(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             root = Path(work)
@@ -111,6 +131,7 @@ class WrappedValues(unittest.TestCase):
                 ("unwrap_or(false)", "E_TYPE_MISMATCH"),
                 ("is_none(9i32)", "E0310"),
                 ("is_ok()", "E0310"),
+                ("ok_or()", "E0309"),
             ]:
                 path.write_text(f"fn f(v: Option<i32>) {{ println(v.{call}) }}\npub fn main() {{}}")
                 for compiler in ("SLIME", "Z03_SLIMEC"):
