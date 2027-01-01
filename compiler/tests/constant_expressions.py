@@ -49,6 +49,21 @@ class ConstantExpressions(unittest.TestCase):
             "sizes": "const N: usize = 2usize\npub const WIDTH: usize = (N * 3usize) / 2usize",
         })
 
+    def test_qualified_constants_and_locals(self):
+        self.compare("""
+            mod dims
+            struct Inner { WIDTH: usize }
+            const COUNT: usize = dims.WIDTH + 2usize
+            pub fn main() {
+                let a: [u8; dims.WIDTH] = [2u8; dims.WIDTH]
+                println(a.len())
+                println(dims.WIDTH)
+                println(COUNT)
+                let dims = Inner { WIDTH: 7usize }
+                println(dims.WIDTH)
+            }
+        """, "3\n3\n5\n7\n", {"dims": "pub const WIDTH: usize = 1usize + 2usize"})
+
     def test_inline_dimension_expression(self):
         self.compare("""
             pub fn main() {
@@ -72,6 +87,7 @@ class ConstantExpressions(unittest.TestCase):
             ("const X: u8 = 1u8 << 8u32", "E0321"),
             ("const X: u64 = 5u8 + 3u64", "E0301"),
             ("fn f() { let n = 2usize; let xs = [0i32; n] }", "E0320"),
+            ("const N: usize = 2usize\nfn f() { let N = 1usize; let xs = [0i32; N + 2usize] }", "E0320"),
             ("fn f() { let xs = [0i32; -1i32] }", "E0320"),
             ("fn f() { let xs = [0i32; true] }", "E0320"),
             ("fn f() { let xs = [0i32; 4294967296u64] }", "E0320"),
