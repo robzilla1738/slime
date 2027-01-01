@@ -47,3 +47,23 @@ fn d(xs: &[*const u8]) -> Option<*const u8> { xs.get(0).copied() }
     );
     assert_eq!(flags, 4, "{out}");
 }
+
+#[test]
+fn local_dispatch_must_be_known_before_eliding_a_conversion() {
+    for declarations in [
+        "use other::Lookup;",
+        "use other::*;",
+        "use other::{Row as Vec};",
+        "trait Special { fn last(&self) -> Option<&i32>; }",
+        "use other::Lookup as _;",
+    ] {
+        let (out, flags) = translate(&format!(
+            "{declarations} fn sample(v: &Vec<i32>) -> Option<i32> {{ v.last().copied() }}"
+        ));
+        assert_eq!(flags, 1, "{declarations}\n{out}");
+    }
+    let (out, flags) = translate(
+        "use std::vec::Vec; fn sample(v: &Vec<i32>) -> Option<i32> { v.last().copied() }",
+    );
+    assert_eq!(flags, 0, "{out}");
+}
