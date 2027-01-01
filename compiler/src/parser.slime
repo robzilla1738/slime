@@ -474,11 +474,22 @@ fn parse_type_params(toks: [Token], mut p: Parser) -> (u32, u32) {
     let mut names: Vec<String> = Vec.new()
     while !check(toks, p, .Gt) && !check(toks, p, .Shr) && !p.pending_gt && !at_eof(toks, p) {
         let before = p.pos
-        let _is_const = eat(toks, mut p, .Const)
+        let is_const = eat(toks, mut p, .Const)
         let tp = expect_ident_str(toks, mut p, " in type parameter")
-        names.push(tp)
+        if is_const {
+            // Encoded as `const N:T` so the checker can bind it as a value.
+            let mut enc = String.from("const ")
+            enc.push_str(tp.as_str())
+            if eat(toks, mut p, .Colon) {
+                enc.push_str(":")
+                enc.push_str(parse_dotted_path(toks, mut p).as_str())
+            }
+            names.push(enc)
+        } else {
+            names.push(tp)
+        }
         // Skip optional trait bounds `: A + B`
-        if eat(toks, mut p, .Colon) {
+        if !is_const && eat(toks, mut p, .Colon) {
             let _ = parse_dotted_path(toks, mut p)
             while eat(toks, mut p, .Plus) {
                 let _ = parse_dotted_path(toks, mut p)
@@ -1299,7 +1310,13 @@ fn parse_primary_expr(toks: [Token], mut p: Parser, allow_struct_lit: bool) -> u
             let name = expect_ident_str(toks, mut p, "")
             let ns = name.as_str()
             if (ns == "par" || ns == "comptime") && check(toks, p, .For) {
-                return parse_primary_expr(toks, mut p, allow_struct_lit)
+                let fe = parse_primary_expr(toks, mut p, allow_struct_lit)
+                // `bool_val` on a `.For` node marks a `comptime for` (unrolled at
+                // compile time); `par for` keeps ordinary runtime semantics.
+                if ns == "comptime" && fe.to_usize() < p.ast.exprs.len() {
+                    p.ast.exprs[fe.to_usize()].bool_val = true
+                }
+                return fe
             }
             if (ns == "tasks" || ns == "spawn" || ns == "scope") && !cur_nl(toks, p) {
                 if check(toks, p, .LParen) {

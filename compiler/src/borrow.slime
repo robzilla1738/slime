@@ -333,41 +333,122 @@ fn callee_requires_mut(prog: ResolvedProgram, cur_mod: str, ast: Ast, callee_eid
         }
         i += 1usize
     }
-    // Otherwise only inspect `.Fn` items explicitly named in `cur_mod`'s `use` statements.
+    // Otherwise only inspect the `.Fn` imported by one of `cur_mod`'s `use`
+    // statements, resolved to the exact module named by the `use` path.
     let mut ti = 0usize
     while ti < ast.top_items.len() {
         let iu = ast.top_items[ti].to_usize()
         let is_use = match ast.items[iu].kind { .Use => true, _ => false }
-        if is_use && ast.items[iu].name.as_str() == cname.as_str() {
-            let mut si = 0usize
-            while si < prog.syms.len() {
-                if prog.syms[si].name.as_str() == cname.as_str() {
-                    let mod_nm = prog.syms[si].mod_name.clone()
-                    let mut mi = 0usize
-                    while mi < prog.mods.len() {
-                        if prog.mods[mi].name.as_str() == mod_nm.as_str() {
-                            let fiu = prog.syms[si].item_id.to_usize()
-                            if fiu < prog.mods[mi].ast.items.len() {
-                                let is_fn = match prog.mods[mi].ast.items[fiu].kind { .Fn => true, _ => false }
-                                if is_fn {
-                                    let plen = prog.mods[mi].ast.items[fiu].params_len.to_usize()
-                                    if arg_idx < plen {
-                                        let p_i = prog.mods[mi].ast.items[fiu].params_start.to_usize() + arg_idx
-                                        return match prog.mods[mi].ast.params[p_i].mode { .Mut => true, _ => false }
-                                    }
-                                    return false
-                                }
-                            }
-                        }
-                        mi += 1usize
-                    }
+        if is_use {
+            let paths = expand_use_paths(ast.items[iu].name.as_str())
+            let mut pi = 0usize
+            while pi < paths.len() {
+                let (src_mod, leaf) = split_use_leaf(paths[pi].as_str(), cur_mod)
+                if leaf.as_str() == cname.as_str() {
+                    return fn_param_is_mut(prog, src_mod.as_str(), cname.as_str(), arg_idx)
                 }
-                si += 1usize
+                pi += 1usize
             }
         }
         ti += 1usize
     }
     false
+}
+
+/// Whether parameter `arg_idx` of the `.Fn` named `fname` declared in module `mod_nm` is `mut`.
+fn fn_param_is_mut(prog: ResolvedProgram, mod_nm: str, fname: str, arg_idx: usize) -> bool {
+    let mut si = 0usize
+    while si < prog.syms.len() {
+        if prog.syms[si].name.as_str() == fname && prog.syms[si].mod_name.as_str() == mod_nm {
+            let mut mi = 0usize
+            while mi < prog.mods.len() {
+                if prog.mods[mi].name.as_str() == mod_nm {
+                    let fiu = prog.syms[si].item_id.to_usize()
+                    if fiu < prog.mods[mi].ast.items.len() {
+                        let is_fn = match prog.mods[mi].ast.items[fiu].kind { .Fn => true, _ => false }
+                        if is_fn {
+                            let plen = prog.mods[mi].ast.items[fiu].params_len.to_usize()
+                            if arg_idx < plen {
+                                let p_i = prog.mods[mi].ast.items[fiu].params_start.to_usize() + arg_idx
+                                return match prog.mods[mi].ast.params[p_i].mode { .Mut => true, _ => false }
+                            }
+                            return false
+                        }
+                    }
+                }
+                mi += 1usize
+            }
+        }
+        si += 1usize
+    }
+    false
+}
+
+/// Expands a parsed `use` path such as `crate.a.{b, c.{d}}` into full dotted
+/// paths (`crate.a.b`, `crate.a.c.d`).
+fn expand_use_paths(path: str) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new()
+    let b = path.as_bytes()
+    let mut open = b.len()
+    let mut k = 0usize
+    while k < b.len() { if b[k] == 123u8 { open = k; break }; k += 1usize }
+    if open == b.len() {
+        out.push(String.from(path))
+        return out
+    }
+    let prefix = path[0usize..open]
+    let mut close = b.len()
+    let mut depth = 0u32
+    k = open
+    while k < b.len() {
+        if b[k] == 123u8 { depth += 1u32 }
+        else if b[k] == 125u8 && depth > 0u32 {
+            depth -= 1u32
+            if depth == 0u32 { close = k; break }
+        }
+        k += 1usize
+    }
+    if close == b.len() { return out }
+    let mut part_s = open + 1usize
+    depth = 0u32
+    k = open + 1usize
+    while k <= close {
+        let at_end = k == close
+        let ch = if at_end { 44u8 } else { b[k] }
+        if ch == 123u8 { depth += 1u32 }
+        else if ch == 125u8 && depth > 0u32 { depth -= 1u32 }
+        else if ch == 44u8 && depth == 0u32 {
+            let part = path[part_s..k]
+            if part.len() > 0usize {
+                let mut full = String.from(prefix)
+                full.push_str(part)
+                let sub = expand_use_paths(full.as_str())
+                let mut si = 0usize
+                while si < sub.len() { out.push(sub[si].clone()); si += 1usize }
+            }
+            part_s = k + 1usize
+        }
+        k += 1usize
+    }
+    out
+}
+
+/// Splits `crate.m.leaf` into (`m`, `leaf`); `crate.leaf` and `self.leaf` map to the owning module.
+fn split_use_leaf(path: str, cur_mod: str) -> (String, String) {
+    let b = path.as_bytes()
+    let mut last = b.len()
+    let mut prev = b.len()
+    let mut k = 0usize
+    while k < b.len() {
+        if b[k] == 46u8 { prev = last; last = k }
+        k += 1usize
+    }
+    if last == b.len() { return (String.from(cur_mod), String.from(path)) }
+    let leaf = String.from(path[last + 1usize..b.len()])
+    let ms = if prev == b.len() { 0usize } else { prev + 1usize }
+    let m = path[ms..last]
+    if m == "self" { return (String.from(cur_mod), leaf) }
+    (String.from(m), leaf)
 }
 
 fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, eid: u32, use_pos: [(String, u32)]) {

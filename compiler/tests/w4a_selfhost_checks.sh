@@ -135,6 +135,10 @@ for f in \
     std/iter.slime \
     std/map.slime \
     std/set.slime \
+    std/cli.slime \
+    std/toml.slime \
+    std/xml.slime \
+    std/yaml.slime \
     packages/color_oklab/src/lib.slime \
     packages/crc_hash/src/lib.slime \
     packages/hex_base64/src/lib.slime \
