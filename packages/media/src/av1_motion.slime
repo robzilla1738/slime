@@ -1,5 +1,7 @@
 //! AV1 spatial and temporal motion-vector prediction and intra block copy constraints.
 //! Displacements are integral for intra copy and eighth-pel for video. Dimensions use 4x4 units.
+use super.av1_warp.{Samples}
+
 @copy
 pub struct Motion {
     pub second: u8,
@@ -497,14 +499,15 @@ impl Field {
         false
     }
 
-    fn matches(self, x: usize, y: usize, reference: u8) -> bool {
+    fn collect(self, mut samples: Samples, x: usize, y: usize, reference: u8) {
         let v = self.at(x, y)
-        v.reference == reference && v.second == 0u8
+        if v.reference == reference && v.second == 0u8 {
+            samples.append(x, y, v.w.to_usize(), v.h.to_usize(), v.dx, v.dy)
+        }
     }
 
-    // At least one matching sample suffices for the motion-mode CDF,
-    // including the first scanned sample when all fail the warp threshold.
-    pub fn warp_samples(self, x: usize, y: usize, w: usize, h: usize, reference: u8) -> bool {
+    pub fn warp_samples(self, x: usize, y: usize, w: usize, h: usize, mv: Motion) -> Samples {
+        let mut samples = Samples.new(x, y, w, h, mv.dx, mv.dy)
         let mut corner = true
         let mut right = true
         if y > 0usize {
@@ -513,19 +516,26 @@ impl Field {
                 if x % span != 0usize { corner = false }
                 if span - x % span > w { right = false }
             }
-            for i in x..min(x + w, self.cols) {
-                if self.matches(i, y - 1usize, reference) { return true }
+            let mut i = x
+            while i < min(x + w, self.cols) {
+                self.collect(mut samples, i, y - 1usize, mv.reference)
+                i += min(w, self.at(i, y - 1usize).w.to_usize())
             }
         }
         if x > 0usize {
             let span = self.at(x - 1usize, y).h.to_usize()
             if h <= span && y % span != 0usize { corner = false }
-            for j in y..min(y + h, self.rows) {
-                if self.matches(x - 1usize, j, reference) { return true }
+            let mut j = y
+            while j < min(y + h, self.rows) {
+                self.collect(mut samples, x - 1usize, j, mv.reference)
+                j += min(h, self.at(x - 1usize, j).h.to_usize())
             }
         }
-        if corner && x > 0usize && y > 0usize && self.matches(x - 1usize, y - 1usize, reference) { return true }
-        right && w <= 16usize && h <= 16usize && y > 0usize && x + w < self.cols && self.matches(x + w, y - 1usize, reference)
+        if corner && x > 0usize && y > 0usize { self.collect(mut samples, x - 1usize, y - 1usize, mv.reference) }
+        if right && w <= 16usize && h <= 16usize && y > 0usize && x + w < self.cols {
+            self.collect(mut samples, x + w, y - 1usize, mv.reference)
+        }
+        samples.finish()
+        samples
     }
 }
-

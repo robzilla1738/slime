@@ -31,6 +31,14 @@ def check(cli, folder, source, count):
     raw.write_bytes(raw.read_bytes() + bytes([0x12, 0, 0x1a, 1, 0x88]))
     assert run(cli, raw, "av1-video").returncode != 0
     assert output.read_bytes() == before
+    if count > 1:
+        # Repeat the final valid show-existing header. Its reference
+        # should still select the same reordered frame.
+        original = raw.read_bytes()[:-5]
+        assert original[-3:-1] == bytes([0x1a, 1]) and original[-1] >= 128
+        raw.write_bytes(original + bytes([0x12, 0]) + original[-3:])
+        assert run(cli, raw, "av1-video").returncode == 0
+        assert output.read_bytes() == before + before[-(len(before) // count):]
     print(source, count, "exact")
 
 

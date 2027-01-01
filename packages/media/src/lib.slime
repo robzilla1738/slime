@@ -32,6 +32,7 @@ mod av1_tables
 mod av1_transform
 mod av1_inter_tables
 mod av1_restore
+mod av1_warp
 mod av1_motion
 pub mod av1
 pub mod avif

@@ -4,6 +4,7 @@
 use super.av1_restore.{Restoration, Unit, initial_unit}
 use super.mp4.{av1_track}
 use super.ivf.{Ivf}
+use super.av1_warp.{Warp}
 use super.av1_motion.{Candidates, Field, Motion, Sample, blank}
 use super.av1_inter_tables.{SKIP_MODE, COMP_REF_TYPE, COMP_REF, COMP_BWD_REF, UNI_COMP_REF, COMPOUND_MODE,
                              USE_OBMC, MOTION_MODE, COMPOUND_CDF, VIDEO_CDF, TAPS, INTER_Y_MODE, IS_INTER, COMP_MODE, SINGLE_REF, NEW_MV, ZERO_MV,
@@ -2236,7 +2237,7 @@ impl Entropy {
     }
 
     fn vector(mut self, data: [u8], field: Field, seq: Sequence, header: Header,
-              x: usize, y: usize, bw: usize, bh: usize, a: Motion, l: Motion, skip: bool) -> Result<Motion, MediaError> {
+              x: usize, y: usize, bw: usize, bh: usize, a: Motion, l: Motion, skip: bool) -> Result<(Motion, Warp), MediaError> {
         let large = min(bw, bh) >= 2usize
         let mut mv = blank(bw, bh)
         mv.skip_mode = skip
@@ -2279,19 +2280,23 @@ impl Entropy {
         if mv.second == 0u8 && (seq.tools & 8usize) != 0usize && large && max(bw, bh) <= 8usize {
             return Err(media_err(.UnsupportedFeature, self.pos / 8usize, 2032u32))
         }
+        let mut model = Warp.none()
+        let mut warped = false
         if mv.second == 0u8 && header.switchable && large && field.overlap(x, y, bw, bh) {
             let id = block_id(bw, bh)
             let table = self.video_base + MOTION_MODE + id * 4usize
-            let special = if header.warped && !header.integer && field.warp_samples(x, y, bw, bh, mv.reference) {
-                self.symbol(data, table, 3usize) != 0usize
-            } else { self.video_flag(data, USE_OBMC, id) }
-            if special { return Err(media_err(.UnsupportedFeature, self.pos / 8usize, 2035u32)) }
+            let samples = field.warp_samples(x, y, bw, bh, mv)
+            let mode = if header.warped && !header.integer && samples.count > 0usize {
+                self.symbol(data, table, 3usize)
+            } else { flag_value(self.video_flag(data, USE_OBMC, id)) }
+            if mode == 1usize { return Err(media_err(.UnsupportedFeature, self.pos / 8usize, 2035u32)) }
+            if mode == 2usize { warped = true; model = samples.fit() }
         }
         if !skip && mv.second != 0u8 && (seq.tools & 20usize) != 0usize {
             return Err(media_err(.UnsupportedFeature, self.pos / 8usize, 2036u32))
         }
         if header.filter != 4usize { mv.filters = [header.filter.to_u8(); 2] }
-        else if !skip && (!global || !large) {
+        else if !skip && !warped && (!global || !large) {
             for d in 0usize..2usize {
                 if d == 1usize && seq.tools % 2usize == 0usize { mv.filters[1usize] = mv.filters[0usize]; break }
                 let left = if l.reference == mv.reference || l.second == mv.reference { l.filters[d] } else { 3u8 }
@@ -2301,7 +2306,7 @@ impl Entropy {
                 mv.filters[d] = self.symbol(data, table, 3usize).to_u8()
             }
         }
-        Ok(mv)
+        Ok((mv, model))
     }
 }
 
@@ -2366,6 +2371,38 @@ impl Plane {
 }
 
 impl Plane {
+    fn warped(mut self, src: Av1Still, mv: Motion, model: Warp, x: usize, y: usize, p: usize) {
+        let scale = if p == 0usize { 1usize } else { src.sub }
+        let width = (src.width + scale - 1usize) / scale
+        let height = (src.height + scale - 1usize) / scale
+        let base = if p == 0usize { 0usize } else { src.width * src.height + (p - 1usize) * width * height }
+        let w = mv.w.to_usize() * 4usize / scale
+        let h = mv.h.to_usize() * 4usize / scale
+        let x0 = x * 4usize / scale
+        let y0 = y * 4usize / scale
+        // AV1 specifies translational prediction for planes smaller than
+        // 8x8 and for singular or out-of-range local affine models.
+        if min(w, h) < 8usize || !model.valid {
+            self.compensate(src, mv, x0, y0, w, h, p)
+            return
+        }
+        let stride = self.width * 4usize
+        for j in 0usize..(h / 8usize) {
+            let row = y0 + j * 8usize
+            if row >= self.height * 4usize { break }
+            for i in 0usize..(w / 8usize) {
+                let col = x0 + i * 8usize
+                if col >= stride { break }
+                let pixels = model.block(src.pixels.as_slice(), base, width, height, col, row, scale)
+                for v in 0usize..min(8usize, self.height * 4usize - row) {
+                    for u in 0usize..min(8usize, stride - col) {
+                        self.pixels[(row + v) * stride + col + u] = pixels[v * 8usize + u]
+                    }
+                }
+            }
+        }
+    }
+
     fn compensate(mut self, src: Av1Still, mv: Motion, x0: usize, y0: usize,
                   w: usize, h: usize, p: usize) {
         let sub = if p == 0usize { 1usize } else { src.sub }
@@ -2559,8 +2596,16 @@ struct Tile {
 }
 
 impl Tile {
-    fn video_prediction(mut self, frames: [Av1Still], mv: Motion, x: usize, y: usize, chroma: bool) {
+    fn video_prediction(mut self, frames: [Av1Still], mv: Motion, model: Warp, x: usize, y: usize, chroma: bool) {
         let index = self.header.indices[mv.reference.to_usize() - 1usize]
+        if model.valid {
+            self.y.warped(frames[index], mv, model, x, y, 0usize)
+            if chroma {
+                self.u.warped(frames[index], mv, model, x, y, 1usize)
+                self.v.warped(frames[index], mv, model, x, y, 2usize)
+            }
+            return
+        }
         if mv.second > 0u8 {
             let second = self.header.indices[mv.second.to_usize() - 1usize]
             self.y.combine(frames[index], frames[second], mv, x, y, 0usize)
@@ -2655,9 +2700,9 @@ impl Tile {
             let a = if y > 0usize { self.motion.at(x, y - 1usize) } else { blank(1usize, 1usize) }
             let l = if x > 0usize { self.motion.at(x - 1usize, y) } else { blank(1usize, 1usize) }
             if skip || self.r.video_flag(data, IS_INTER, inter_context(a, l, x, y)) {
-                let mv = self.r.vector(data, self.motion, self.seq, self.header, x, y, bw, bh, a, l, skip)?
+                let (mv, model) = self.r.vector(data, self.motion, self.seq, self.header, x, y, bw, bh, a, l, skip)?
                 self.motion.record(x, y, mv)
-                self.video_prediction(frames, mv, x, y, chroma)
+                self.video_prediction(frames, mv, model, x, y, chroma)
                 ctx.copied = true
                 return self.predicted_residual(data, x, y, bw, bh, chroma, ctx)
             }
