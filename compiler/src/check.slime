@@ -2779,6 +2779,21 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 set_expr_ty(mut ctx, eid, "Option<str>")
                 return String.from("Option<str>")
             }
+            if (base_ty == "ComptimeField" && m == "make_default") ||
+               (base_ty == "ComptimeVariant" && (m == "make_default" || m == "make_unit")) {
+                let types = if base_ty == "ComptimeVariant" { 0u32 } else { 1u32 }
+                if ast.exprs[eu].ty_len != types || ell != 0u32 {
+                    ctx.diags.push(diag_new("E0309", "wrong descriptor constructor arity", est, een))
+                    return ty
+                }
+                let target = if types == 0u32 { variant_target(ast, ctx, ea) }
+                    else { ty_to_str(ast, ast.ty_ids[ast.exprs[eu].ty_start.to_usize()]) }
+                ty = String.from("Option<")
+                ty.push_str(target.as_str())
+                ty.push_str(">")
+                set_expr_ty(mut ctx, eid, ty.as_str())
+                return ty
+            }
             if (base_ty == "str" || base_ty == "String") && m == "parse" {
                 if ast.exprs[eu].ty_len != 1u32 || ell != 0u32 {
                     ctx.diags.push(diag_new("E0309", "parse requires one type and no arguments", est, een))
@@ -3001,7 +3016,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 None => check_for_iter(prog, ast, mut ctx, eu, ea),
             }
             bind_pat(prog, ast, mut ctx, eu32, elem_ty.as_str(), false)
-            if elem_ty == "ComptimeField" && ctx.vars.len() > 0usize {
+            if (elem_ty == "ComptimeField" || elem_ty == "ComptimeVariant") && ctx.vars.len() > 0usize {
                 let i = ctx.vars.len() - 1usize
                 if ctx.vars[i].name == ast.pats[eu32.to_usize()].name { ctx.vars[i].initializer = eid }
             }
@@ -3253,6 +3268,37 @@ fn known_schema_type(prog: ResolvedProgram, ast: Ast, ctx: CheckCtx, tid: u32) -
         k += 1u32
     }
     true
+}
+
+pub fn schema_type(ast: Ast, base: usize) -> String {
+    if !match ast.exprs[base].kind { .TypeApply => true, _ => false } {
+        return ast.exprs[base].text.clone()
+    }
+    let mut target = ast.exprs[ast.exprs[base].a.to_usize()].text.clone()
+    target.push_str("<")
+    let mut j = 0u32
+    while j < ast.exprs[base].ty_len {
+        if j > 0u32 { target.push_str(",") }
+        let tid = ast.ty_ids[(ast.exprs[base].ty_start + j).to_usize()]
+        target.push_str(ty_to_str(ast, tid).as_str())
+        j += 1u32
+    }
+    target.push_str(">")
+    target
+}
+
+fn variant_target(ast: Ast, ctx: CheckCtx, receiver: u32) -> String {
+    let mut i = ctx.vars.len()
+    while i > 0usize {
+        i -= 1usize
+        if ctx.vars[i].name != ast.exprs[receiver.to_usize()].text { continue }
+        let loop_id = ctx.vars[i].initializer
+        if loop_id == NO_NODE { break }
+        let iter = ast.exprs[loop_id.to_usize()].a.to_usize()
+        let base = ast.exprs[iter].a.to_usize()
+        return schema_type(ast, base)
+    }
+    String.from("unknown")
 }
 
 fn reflection_element(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32) -> Option<String> {

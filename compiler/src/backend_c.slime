@@ -6,7 +6,7 @@
 
 use crate.instantiate.{concrete_type, const_argument, specialize_type}
 use crate.table_layout.{stat_width}
-use crate.reflection.{Descriptor, dispatch, expand_schema, projection, property, metadata_condition}
+use crate.reflection.{split_array_ty, DefaultNode, DefaultKind, descriptor_default, Descriptor, dispatch, expand_schema, projection, property, metadata_condition}
 use crate.token.{IntBase, strip_underscores, wide_magnitude}
 use crate.ast.{
     nominal_name, type_key,
@@ -127,22 +127,6 @@ fn unwrap_gen(t: str, prefix: str) -> String {
     String.from(t[pb.len()..b.len() - 1usize])
 }
 
-fn split_array_ty(t: str) -> (String, String) {
-    let inner = t[1usize..t.len() - 1usize]
-    let b = inner.as_bytes()
-    let mut depth = 0u32
-    let mut i = 0usize
-    while i < b.len() {
-        let c = b[i]
-        if c == 60u8 || c == 40u8 || c == 91u8 { depth += 1u32 }
-        else if c == 62u8 || c == 41u8 || c == 93u8 { if depth > 0u32 { depth -= 1u32 } }
-        else if c == 59u8 && depth == 0u32 {
-            return (String.from(inner[0usize..i]), String.from(inner[i + 1usize..b.len()]))
-        }
-        i += 1usize
-    }
-    (String.from(inner), String.new())
-}
 
 fn norm_ty(t: str) -> String {
     if t.len() == 0usize || t == "()" { return String.from("()") }
@@ -612,6 +596,7 @@ fn find_enum_tag(prog: ResolvedProgram, en_name: str, var_name: str) -> Option<u
         if var_name == "Ok" { return Some(0u32) }
         if var_name == "Err" { return Some(1u32) }
     }
+    if en_name == "FmtError" && var_name == "BufferTooSmall" { return Some(0u32) }
     if en_name == "IoError" {
         if var_name == "NotFound" { return Some(1u32) }
         if var_name == "AlreadyExists" { return Some(2u32) }
@@ -1268,7 +1253,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                     None => match constant_at(cg.checked, cg.mod_off + eu) {
                         Some(_) => cg.checked.expr_types[cg.mod_off + eu].clone(),
                         None => {
-                            if nm == "String" || nm == "Vec" || nm == "Fs" || nm == "Process" || nm == "Console" || nm == "IoError" || is_enum_ty(prog, type_key(ast, nm).as_str()) || is_struct_ty(prog, type_key(ast, nm).as_str()) {
+                            if nm == "String" || nm == "Vec" || nm == "Fs" || nm == "Process" || nm == "Console" || nm == "IoError" || nm == "FmtError" || is_enum_ty(prog, type_key(ast, nm).as_str()) || is_struct_ty(prog, type_key(ast, nm).as_str()) {
                                 type_key(ast, nm)
                             } else {
                                 String.from(expected)
@@ -1407,7 +1392,8 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                 return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str())
             }
             let recv = cg.checked.expr_types[cg.mod_off + ast.exprs[eu].a.to_usize()].clone()
-            if arithmetic_method(recv.as_str(), ast.exprs[eu].text.as_str()) ||
+            if recv == "ComptimeField" || recv == "ComptimeVariant" ||
+               arithmetic_method(recv.as_str(), ast.exprs[eu].text.as_str()) ||
                float_method(recv.as_str(), ast.exprs[eu].text.as_str()) ||
                wrapped_method(recv.as_str(), ast.exprs[eu].text.as_str()) {
                 return concrete_type(ast, cg.checked.instances, cg.active, cg.checked.expr_types[cg.mod_off + eu].as_str())
@@ -1952,7 +1938,7 @@ fn emit_pat_cond(prog: ResolvedProgram, ast: Ast, mut cg: Cg, pid: u32, scrut_c:
             }
             let mut o = String.from("(")
             o.push_str(scrut_c)
-            o.push_str(if scrut_ty == "IoError" { " == " } else { ".tag == " })
+            o.push_str(if scrut_ty == "IoError" || scrut_ty == "FmtError" { " == " } else { ".tag == " })
             o.push_u64_dec(tag.to_u64())
             o.push_str("u)")
             o
@@ -1974,7 +1960,7 @@ fn emit_pat_cond(prog: ResolvedProgram, ast: Ast, mut cg: Cg, pid: u32, scrut_c:
             }
             let mut o = String.from("(")
             o.push_str(scrut_c)
-            o.push_str(if scrut_ty == "IoError" { " == " } else { ".tag == " })
+            o.push_str(if scrut_ty == "IoError" || scrut_ty == "FmtError" { " == " } else { ".tag == " })
             o.push_u64_dec(tag.to_u64())
             o.push_str("u)")
             o
@@ -2836,6 +2822,71 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
     value
 }
 
+fn emit_default(mut cg: Cg, node: DefaultNode) -> String {
+    let ty = node.ty.as_str()
+    register_ty(mut cg.reg, ty)
+    let ct = c_ty(ty)
+    let mut out = String.from("((")
+    out.push_str(ct.as_str())
+    out.push_str("){")
+    match node.kind {
+        .Scalar => {
+            if ty == "str" { return c_str_lit("") }
+            return String.from("0")
+        },
+        .Collection => {
+            if ty.starts_with("Map<") { return order_init(mut cg, ty, "0") }
+            out.push_str("0")
+        },
+        .Array => {
+            let tmp = fresh_tmp(mut cg)
+            let index = fresh_tmp(mut cg)
+            let mut header = String.from("  ")
+            header.push_str(ct.as_str()); header.push_str(" "); header.push_str(tmp.as_str())
+            header.push_str(" = { .len = "); header.push_str(node.name.as_str()); header.push_str(" };\n  for (size_t ")
+            header.push_str(index.as_str()); header.push_str(" = 0; "); header.push_str(index.as_str())
+            header.push_str(" < "); header.push_str(tmp.as_str()); header.push_str(".len; ")
+            header.push_str(index.as_str()); header.push_str("++) {\n")
+            emit_stmt(mut cg, header.as_str())
+            let value = emit_default(mut cg, node.children[0usize])
+            let mut line = String.from("    ")
+            line.push_str(tmp.as_str()); line.push_str(".ptr["); line.push_str(index.as_str())
+            line.push_str("] = "); line.push_str(value.as_str()); line.push_str(";\n  }\n")
+            emit_stmt(mut cg, line.as_str())
+            return tmp
+        },
+        .Variant => {
+            out.push_str(".tag = ")
+            out.push_u64_dec(node.tag.to_u64())
+        },
+        _ => {}
+    }
+    let mut i = 0usize
+    while i < node.children.len() {
+        match node.kind {
+            .Variant => {
+                out.push_str(", .")
+                if ty.starts_with("Option<") { out.push_str("val") }
+                else { out.push_str(payload_field(node.tag, i).as_str()) }
+            },
+            .Tuple => {
+                if i > 0usize { out.push_str(", ") }
+                out.push_str(".f"); out.push_u64_dec(i.to_u64())
+            },
+            _ => {
+                if i > 0usize { out.push_str(", ") }
+                out.push_str(".f_")
+                out.push_str(mangle_ty(node.labels[i].as_str()).as_str())
+            },
+        }
+        out.push_str(" = ")
+        out.push_str(emit_default(mut cg, node.children[i]).as_str())
+        i += 1usize
+    }
+    out.push_str("})")
+    out
+}
+
 fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: str) -> String {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.from("0") }
     let eu = eid.to_usize()
@@ -3061,11 +3112,9 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
                 o.push_str("u })")
                 return o
             }
-            if bt == "IoError" {
-                let mut tag = 8u32
-                match find_enum_tag(prog, "IoError", field.as_str()) {
-                    Some(t) => { tag = t }
-                    None => {}
+            if bt == "IoError" || bt == "FmtError" {
+                let Some(tag) = find_enum_tag(prog, bt.as_str(), field.as_str()) else {
+                    return String.from("SLIME_UNKNOWN_ERROR_VARIANT")
                 }
                 let mut o = String.new()
                 o.push_u64_dec(tag.to_u64())
@@ -3215,6 +3264,14 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
             emit_call(prog, ast, mut cg, ea, els, ell, expected)
         }
         .MethodCall => {
+            if (etext == "make_default" || etext == "make_unit") && cg.descriptors.len() > 0usize &&
+               (cg.checked.expr_types[cg.mod_off + ea.to_usize()] == "ComptimeField" ||
+                cg.checked.expr_types[cg.mod_off + ea.to_usize()] == "ComptimeVariant") {
+                let ty = infer_ty(prog, ast, cg, eid, expected)
+                if let Some(node) = descriptor_default(ast, eu, cg.descriptors.as_slice(), ty.as_str()) {
+                    return emit_default(mut cg, node)
+                }
+            }
             match receiver_call(cg.checked, cg.mod_off + eu) {
                 Some(site) => {
                     let module_id = cg.checked.receivers[site].module_id

@@ -3,7 +3,7 @@
 
 use crate.instantiate.{concrete_type, const_argument}
 use crate.table_layout.{stat_width}
-use crate.reflection.{Descriptor, dispatch, expand_schema, projection, property}
+use crate.reflection.{DefaultNode, DefaultKind, descriptor_default, Descriptor, dispatch, expand_schema, projection, property}
 use crate.token.{Diag, diag_new}
 use crate.ast.{
     nominal_name, type_key,
@@ -977,6 +977,51 @@ fn lower_wrapped(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx,
     op_local(mut c, result)
 }
 
+fn lower_default(mut c: LowerCtx, node: DefaultNode) -> u32 {
+    let ty = node.ty.as_str()
+    let mut name = node.name.clone()
+    let mut repeat = 0u32
+    let kind: RvalKind = match node.kind {
+        .Scalar => {
+            if ty == "()" { return op_unit(mut c) }
+            if ty == "bool" { return op_bool(mut c, false) }
+            let literal = if ty == "str" { OpKind.StrLit }
+                else if ty == "f32" || ty == "f64" { OpKind.FloatLit }
+                else { OpKind.IntLit }
+            return push_op(mut c, MirOp {
+                kind: literal, text: String.from(if ty == "str" { "" } else { "0" }),
+                suffix: node.ty.clone(), bool_val: false, u32_val: 0u32,
+            })
+        },
+        .Collection => { name.push_str(".new"); RvalKind.Call },
+        .Struct => RvalKind.StructLit,
+        .Tuple => RvalKind.TupleLit,
+        .Variant => RvalKind.EnumLit,
+        .Array => { repeat = 1u32; RvalKind.ArrayLit },
+    }
+    let mut args: Vec<u32> = Vec.new()
+    let mut i = 0usize
+    while i < node.children.len() {
+        args.push(lower_default(mut c, node.children[i]))
+        i += 1usize
+    }
+    if repeat == 1u32 {
+        args.push(push_op(mut c, MirOp {
+            kind: .IntLit, text: name.clone(), suffix: String.from("usize"), bool_val: false, u32_val: 0u32,
+        }))
+    }
+    let os = c.f.ops.len().to_u32()
+    i = 0usize
+    while i < args.len() { let _ = copy_op(mut c, args[i]); i += 1usize }
+    let ns = c.f.strs.len().to_u32()
+    i = 0usize
+    while i < node.labels.len() { c.f.strs.push(node.labels[i].clone()); i += 1usize }
+    emit_assign_rval(mut c, ty, MirRval {
+        kind: kind, op_code: repeat, name: name, ops_start: os, ops_len: args.len().to_u32(),
+        modes_start: 0u32, names_start: ns,
+    })
+}
+
 fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u32) -> u32 {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() {
         return op_unit(mut c)
@@ -1224,6 +1269,12 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             result
         }
         .MethodCall => {
+            if (etext == "make_default" || etext == "make_unit") && c.descriptors.len() > 0usize &&
+               (checked.expr_types[off + ea.to_usize()] == "ComptimeField" || checked.expr_types[off + ea.to_usize()] == "ComptimeVariant") {
+                if let Some(node) = descriptor_default(ast, eu, c.descriptors.as_slice(), ety.as_str()) {
+                    return lower_default(mut c, node)
+                }
+            }
             let enum_path: Option<String> = match receiver_call(checked, off + eu) {
                 Some(_) => None, None => enum_path_name(c, ast, ea),
             }
