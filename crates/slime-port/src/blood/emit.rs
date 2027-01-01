@@ -17,6 +17,7 @@ mod scalars;
 mod mutations;
 mod traits;
 mod wide;
+mod writeback;
 use buffers::View;
 use super::imports::{Exports, Module};
 use crate::blood::ast::{
@@ -55,6 +56,8 @@ struct BloodCtx<'a> {
     forwarding: BTreeMap<String, FnDecl>,
     nested: BTreeSet<String>,
     borrowed_methods: borrowed::Methods,
+    writeback: BTreeMap<String,writeback::Writeback>,
+    writing_sink:bool,
     projections: BTreeMap<String,receiver::Projection>,
     derived_show: BTreeMap<String,display::Fields>,
     read_params: BTreeSet<String>,
@@ -139,6 +142,8 @@ pub(super) fn emit_linked(
         }).collect(),
         projections: receiver::discover(items()),
         borrowed_methods: borrowed::Methods::default(),
+        writeback:BTreeMap::new(),
+        writing_sink:false,
         forwarding: forwarding::discover(items()),
         derived_show: BTreeMap::new(),
         mutable_methods: items().filter_map(|item| {
@@ -201,6 +206,7 @@ pub(super) fn emit_linked(
         }
     }
 
+    ctx.index_writeback(items());
     // Slime's constant declaration grammar cannot refer to a comptime
     // accessor. Carry the binding mode to dependent constants, in any order.
     loop {
@@ -635,8 +641,10 @@ impl BloodCtx<'_> {
                 let arguments: Vec<_> = imp.trait_args.iter().map(|ty| self.fmt_type(ty)).collect();
                 let gens = type_args(&imp.generics);
                 let owner = self.fmt_type(&imp.target);
+                let sink=self.writeback.get(&owner).and_then(|plan|plan.sink_type(imp.trait_name.as_deref()?));
+                self.writing_sink=sink.is_some();
                 let header = match &imp.trait_name {
-                    Some(tr) => format!("impl{gens} {tr}{} for {owner} {{", type_args(&arguments)),
+                    Some(tr) => format!("impl{gens} {tr}{} for {} {{", type_args(&arguments),sink.unwrap_or(&owner)),
                     None => format!("impl{gens} {owner} {{"),
                 };
                 self.em.writeln(&header);
@@ -644,6 +652,7 @@ impl BloodCtx<'_> {
                 for m in &imp.methods {
                     self.emit_fn(m, Some(&owner));
                 }
+                self.writing_sink=false;
                 self.em.indent -= 1;
                 self.em.writeln("}");
                 self.em.writeln("");
@@ -689,7 +698,7 @@ impl BloodCtx<'_> {
     fn emit_struct(&mut self, st: &StructDecl) {
         let name = safe_ident(&st.name);
         self.derive_json(st);
-        let view = st.fields.iter().any(|f| matches!(f.ty, TypeExpr::Slice(_)));
+        let view = !self.writeback.get(&name).is_some_and(|p|p.detached()) && st.fields.iter().any(|f| matches!(f.ty, TypeExpr::Slice(_)));
         let table = self.enum_tables.iter().any(|id| self.local_types[0].get(id) == Some(&name))
             && st.fields.iter().all(|f| matches!(f.ty, TypeExpr::Array(..)));
         let owns_text = st.fields.iter().any(|field| self.fmt_type(&field.ty) == "str");
@@ -706,6 +715,7 @@ impl BloodCtx<'_> {
         self.em.writeln(&format!("{vis}{qualifier}struct {name}{gens} {{"));
         self.em.indent += 1;
         for f in &st.fields {
+            if self.writeback.get(&name).is_some_and(|p|p.omits(&f.name)){continue;}
             let fvis = if f.is_pub { "pub " } else { "" };
             self.em
                 .writeln(&format!("{fvis}{}: {},", safe_ident(&f.name), self.owned_type(&f.ty)));
@@ -964,7 +974,7 @@ impl BloodCtx<'_> {
             || self
                 .struct_fields
                 .iter()
-                .any(|((owner, _), t)| owner == &ok_ty && t.starts_with('[') && !t.contains(';'));
+                .any(|((owner,field), t)| owner == &ok_ty && !self.writeback.get(owner).is_some_and(|p|p.omits(field)) && t.starts_with('[') && !t.contains(';'));
         let ret_clause = if !required && (f.ret_view || borrowed) {
             let source = if !f.origins.is_empty() {
                 f.origins.iter().map(|origin|{
@@ -1000,6 +1010,7 @@ impl BloodCtx<'_> {
         };
         let uses_clause = self.map_needs_clause(&f.needs);
 
+        let cursor=self.cursor_arg(owner_ty.as_deref().or(receiver_type),receiver.as_deref(),&mut params_out,&mut forward);
         let signature = format!("{gens}({}){ret_clause}{uses_clause}", params_out.join(", "));
         if required {
             self.em.writeln(&format!("fn {fname}{signature}"));
@@ -1043,6 +1054,7 @@ impl BloodCtx<'_> {
             let prev_ret = self.cur_ret_ty.replace(ok_ty);
             self.borrowed_methods.set_bounds(&f.generics);
             let prev_aliases = std::mem::take(&mut self.view_aliases);
+            if let Some((key,loan))=cursor { self.view_aliases.insert(key,loan); }
             if let Some(name) = receiver { self.view_aliases.insert(name, View::Alias("self".into())); }
             for p in &f.params {
                 let name=safe_ident(&p.name);
@@ -1187,6 +1199,7 @@ impl BloodCtx<'_> {
                 }
                 if let Pattern::Ident(binding) = pat {
                     let id = safe_ident(binding);
+                    if self.cursor_init(&id,init) {return;}
                     if self.bind_receiver_view(&id,init) || self.bind_index_loan(&id, init, *line) || self.bind_range_choice(&id, init, *line) { return; }
                     if let Expr::Array(values,_) = init {
                         if ty.is_none() && !self.mut_locals.contains(&id) {
@@ -2418,6 +2431,7 @@ impl BloodCtx<'_> {
                 let omitted = defaults.iter().filter(|(name, _)| !fields.iter().any(|(n, _)| n == name));
                 let mut out = Vec::with_capacity(fields.len());
                 for (fname, val) in fields.iter().chain(omitted) {
+                    if self.writeback.get(&sname).is_some_and(|p|p.omits(fname)){continue;}
                     let field = (sname.clone(), fname.clone());
                     let is_default = !fields.iter().any(|(n, _)| n == fname);
                     if is_default && !self.expanding.insert(field.clone()) {
@@ -2460,6 +2474,11 @@ impl BloodCtx<'_> {
                 )
             }
             Expr::Field(base, field, _) => {
+                if let Expr::Ident(owner,_)=base.as_ref() {
+                    if let Some(loan)=self.view_aliases.get(&format!("{}.{}",safe_ident(owner),field)){
+                        return loan.value();
+                    }
+                }
                 if field == "HEX_VALUES" && matches!(&**base, Expr::Field(root, enc, _) if enc == "enc" && matches!(&**root, Expr::Ident(name, _) if name == "std")) {
                     let table = (0u8..=255).map(|byte| {
                         char::from(byte).to_digit(16).unwrap_or(255).to_string()
@@ -2930,7 +2949,8 @@ impl BloodCtx<'_> {
             _ => (Vec::new(), Vec::new()),
         };
 
-        let (loans,out_args)=self.call_inputs(callee,args,&ptypes,&pmuts);
+        let (loans,mut out_args)=self.call_inputs(callee,args,&ptypes,&pmuts);
+        self.extend_cursor_call(callee,&mut out_args);
         let ta = if type_args.is_empty() {
             String::new()
         } else {

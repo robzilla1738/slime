@@ -12,6 +12,13 @@ impl BloodCtx<'_> {
     fn scan_stmt_mut(&self, stmt: &Stmt, out: &mut BTreeSet<String>) {
         match stmt {
             Stmt::Assign { target, value, .. } => {
+                if let Expr::Index(base, ..) = target {
+                    if let Expr::Field(owner, field, _) = base.as_ref() {
+                        if let Expr::Ident(name, _) = owner.as_ref() {
+                            out.insert(format!("{}.{}", safe_ident(name), field));
+                        }
+                    }
+                }
                 if let Some(root) = place_root_ident(target) {
                     out.insert(safe_ident(&root));
                 }
