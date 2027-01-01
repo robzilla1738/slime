@@ -51,3 +51,5 @@ for be in vm jit native; do "$SLIME" run target/lookup.slime --backend "$be" --n
 Nineteen focused tests passed in 0.49 seconds of test execution. Strict scoped Clippy passed. Rust, VM, JIT and native each returned 4567, 85 and 140. The development migrator grew from 10,089,552 to 10,106,320 bytes. No qualified timing or size claim.
 
 Nontrivial Clone implementations, arbitrary optional references, pointer collections, ambiguous indexes and last on receivers that might have side effects remain diagnostic. The full external corpus and whole-crate targets remain open.
+
+Review returned the first change because a trait on a vector can override the slice method and a renamed import can rebind Vec. The test at 8119811d reproduced silent conversion. The dispatcher now checks for interfering methods, unresolved imports and qualified vector lookalikes across the parsed file. This conservatively retains diagnostics even for unrelated unresolved imports. Repeating the same commands above passed 20 tests, strict Clippy and all Rust/Slime answers. The development binary measured 10,216,784 bytes.
