@@ -54,12 +54,17 @@ def reference(data, rate, channels=1):
     return pcm[skip * rate // 48000 * channels:end * rate // 48000 * channels]
 
 
-def check(cli, root, name, source, rate, ms, channels=1):
+def check(cli, root, name, source, rate, ms, channels=1, fec=False):
     path = root / f"{name}-{rate}-{ms}.ogg"
     target = path.with_suffix(".f32")
     subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", source + str(rate),
                     "-t", "0.30", "-c:a", "libopus", "-application", "voip",
-                    "-b:a", f"{channels * 12}k", "-frame_duration", str(ms), "-vbr", "on", str(path)], check=True)
+                    "-b:a", f"{channels * (14 if fec else 12)}k", "-frame_duration", str(ms), "-vbr", "on",
+                    *(["-fec", "1", "-packet_loss", "8"] if fec else []), str(path)], check=True)
+    if fec:
+        audio = list(packets(path.read_bytes()))[2:]
+        assert all((p[0] & 3) == 0 for p in audio)
+        assert any(p[1] & (1 << (7 - max(1, ms // 20))) for p in audio)
     expected = reference(path.read_bytes(), rate, channels)
     assert len(expected) == 3 * rate // 10 * channels
     env = {**os.environ, "SLIME_GRANT_FS_ROOT": str(root)}
@@ -86,3 +91,6 @@ if __name__ == "__main__":
                       "sine=frequency=571:sample_rate=", hz, duration)
             check(Path(sys.argv[1]).resolve(), Path(folder), "stereo",
                   "aevalsrc=0.13*sin(2*PI*510*t)|0.11*sin(2*PI*700*t):s=", hz, 20, 2)
+            for duration in (20, 40, 60):
+                check(Path(sys.argv[1]).resolve(), Path(folder), "stereo-fec",
+                      "aevalsrc=0.13*sin(2*PI*510*t)|0.11*sin(2*PI*700*t):s=", hz, duration, 2, True)
