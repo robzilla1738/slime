@@ -28,6 +28,8 @@ class OptionalCallbacks(unittest.TestCase):
             test "typed error" {
                 let got = bind(7i32, |x| if x < 0i32 { Err(-1i32) } else { Ok(x.to_u64() + 4294967296u64) })
                 assert got == Ok(4294967303u64)
+                let Ok(value) = got else { assert false; return }
+                assert value == 4294967303u64
             }
         """)
 
