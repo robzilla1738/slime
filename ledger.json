@@ -659,7 +659,20 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {},
+ "active": {
+  "Q09": {
+   "agent": "helium-z03",
+   "branch": "v0.1.0/work/Q09-rehearse-a-complete-release-locally",
+   "since": "2027-01-01T02:09:54Z",
+   "until": "2027-01-01T14:09:54Z",
+   "writes": [
+    ".github/workflows/release.yml",
+    "bench/v010/q09",
+    "docs/v0.1.0/evidence/orders/Q09",
+    "docs/v0.1.0/release-notes-v0.1.0-draft.md"
+   ]
+  }
+ },
  "held": {},
  "provisional": {
   "B05": {
