@@ -45,6 +45,18 @@ class CheckedAccess(unittest.TestCase):
             }
         """, stdout="6\n7\n255\n-128\n")
 
+    def test_guarded_rhs(self):
+        self.check_program("""
+            pub fn main() {
+                let a = [5i32]
+                let n = 1usize
+                let ok = n < a.len() && match a[n] { 5i32 => true, _ => false }
+                let skip = n >= a.len() || match a[n] { 5i32 => false, _ => true }
+                println(ok)
+                println(skip)
+            }
+        """, stdout="false\ntrue\n")
+
     def test_out_of_bounds(self):
         for init, index in [("let mut v = [1i32, 2i32]", "2usize"),
                             ("let mut v: Vec<i32> = Vec.new(); v.push(1i32)", "1usize")]:

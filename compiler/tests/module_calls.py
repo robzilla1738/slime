@@ -13,6 +13,15 @@ class ModuleCalls(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
         self.compiler = os.environ["Z03_SLIMEC"]
+        (self.root / "slime.toml").write_text("""
+            [package]
+            name = "module_calls"
+            version = "0.1.0"
+            edition = "0.5"
+            [[bin]]
+            name = "calls"
+            path = "main.slime"
+        """)
         (self.root / "first.slime").write_text("""
             fn adjust(x: i32) -> i32 { x + 1i32 }
             pub fn score(x: i32) -> i32 { adjust(x) }
@@ -31,25 +40,25 @@ class ModuleCalls(unittest.TestCase):
         path.write_text(f"mod first\nmod second\npub fn main() {{ {body} }}\n")
         return path
 
-    def run_both(self, body, expected):
+    def run_all(self, body, expected):
         path = self.source(body)
         binary = self.root / "native"
         subprocess.run([self.compiler, "build", path, "--rt", "compiler/rt/slime_selfhost_rt.c",
                         "-o", binary], check=True)
-        for command in ([self.compiler, "run", path], [binary]):
+        for command in ([self.compiler, "run", path], [binary], [os.environ["SLIME"], "run", path]):
             with self.subTest(command=command[0]):
                 result = subprocess.run(command, capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, expected)
 
     def test_shadow(self):
-        self.run_both('let first = "hi"; println(first.len())', "2\n")
+        self.run_all('let first = "hi"; println(first.len())', "2\n")
 
     def test_exact_namespace(self):
-        self.run_both("println(first.score(3i32)); println(second.score(3i32))", "4\n2\n")
+        self.run_all("println(first.score(3i32)); println(second.score(3i32))", "4\n2\n")
 
     def test_mut_argument(self):
-        self.run_both("let mut x = 3i32; first.bump(mut x); println(x)", "8\n")
+        self.run_all("let mut x = 3i32; first.bump(mut x); println(x)", "8\n")
 
     def test_invalid_calls(self):
         for body, code in [
