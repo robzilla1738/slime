@@ -1,1 +1,8 @@
 slime keep TEST.slimecase --out TEST.slime [--max-opens N]
+slime keep RUN.slimerun --expect CONTRACT --out TEST.slimecase [--bundle] [--source FILE]... [--fixture FILE]... [--max-opens N] [--reduce-with BAD]
+slime keep <orig> --tape T --candidate C --after N --out OUT.slime [--observe F]
+                                                 Emit a runnable `.slime` regression test
+slime keep --replay <token> [--file PATH] [--name NAME] [--out OUT.slime | --stdout]
+                                                 Emit a `test "..."` snippet from a `forall` replay token
+slime keep <file.slimerun> [--sims N] --name NAME --source FILE --expect T:V [--original FILE] [--out FILE] [--json]
+                                                 Verify a scalar regression test against both revisions

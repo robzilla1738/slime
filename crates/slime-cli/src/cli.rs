@@ -136,19 +136,21 @@ pub fn help_text() -> String {
     text
 }
 
-/// Renders per-command usage from the generated help text. This preserves the
-/// historical `slime <command> --help` behavior for every command.
+/// Render every declared invocation form in the same order as global help.
+/// Subcommands may have multiple blocks separated by other commands.
 pub fn usage_for(sub: &str) -> Option<String> {
-    let text = help_text();
+    let mut blocks = find(sub)?.help.iter().collect::<Vec<_>>();
+    blocks.sort_by_key(|block| block.order);
     let prefix = format!("  {sub} ");
-    let mut lines = text.lines().skip_while(|line| !line.starts_with(&prefix));
-    let first = lines.next()?;
-    let mut usage = format!("slime {}", first.trim_start());
-    for line in lines.take_while(|line| line.starts_with("    ")) {
-        usage.push('\n');
-        usage.push_str(line);
-    }
-    Some(usage)
+    Some(blocks.into_iter()
+        .flat_map(|block| block.text.lines())
+        .map(|line| if line.starts_with(&prefix) {
+            format!("slime {}", line.trim_start())
+        } else {
+            line.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 /// Looks up a registered command by its top-level token.

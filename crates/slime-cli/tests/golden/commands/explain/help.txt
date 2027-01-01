@@ -1,1 +1,10 @@
 slime explain <E0xxx|E_*|topic> [--json]             Explain a compiler error code or language topic
+slime explain --list [--json]                        List all error codes and documentation topics
+slime explain codegen <file|pkg> --fn NAME [--target native|web|gpu] [--opt speed|size|none]
+                  [--target-cpu generic|x86-64-v3|apple-m1|native]
+                  [--simd128|--no-simd128] [--json]
+                                                 Explain MIR, traps, allocs, SIMD, bytes, and GPU bindings
+slime explain perf <file|pkg|recording.slimerun|trace.json> [--fn NAME] [--view all|time|alloc|cache|lock|gpu]
+               [--trace FILE] [--compare AFTER] [--expect-cause CAUSE] [--budget KEY=LIMIT]...
+               [--independent-counters FILE] [--artifact FILE] [--run] [--json]
+                                                 Explain performance, transfers, readbacks, and slow spots
