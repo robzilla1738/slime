@@ -1003,3 +1003,24 @@ time slime test packages/media --offline --no-record --json
 All 38 low-delay pictures matched libdav1d. Five scrolling pictures also matched after remuxing to IVF, WebM and MP4. Truncation and a missing keyframe both preserved prior output. Locked resolution and keyframe controls passed. Native driver grew from 3,284,280 to 3,352,440 bytes (+68,160). Native build 18.21 s, cached build 3.41 s, final inter comparison 1.33 s and keyframe control 1.31 s. Before the final sub-8×8 chroma and context-storage refinements, container, MP4, quantized, lossless, AVIF alpha and 17 VM checks passed in 0.33, 0.48, 5.16, 3.28, 0.59 and 3.36 seconds.
 
 Inter pictures require low-delay, fixed-size, single-tile, single-reference motion. Compound and warped prediction, temporal motion fields, hidden pictures, segmentation, loop-filter deltas, high bit depth, restoration and broader conformance remain open. No change to fuzz, hardware or performance requirements.
+
+### D09 — VP9 serial frame contexts
+
+Proof `e9fe83fc` passed a five-frame parallel control, then failed at error 1854 on a serial clip from the same source. Implementation `9ac5e864` collects binary decisions in one frame-wide bank across tiles, restores the prior context, then merges bounded probabilities per VP9 v0.7 section 8.4. Intra pictures retain header changes outside the coefficient tables. Motion counts include implicit precision bits. The extra 3,770 u32 counters are allocated only when saving serial contexts.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 and libvpx 1.17.0.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_vp9_contexts.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9_video.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9_webm.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+All 38 serial pictures matched both FFmpeg VP9 and libvpx, including a key restart, lossless transforms, partial blocks and four tiles. Repeated displays matched as well. Missing references and truncation preserved prior output. Locked check passed. Native build 17.79 s, context proof 2.96 s, driver grew from 3,352,440 to 3,369,688 bytes (+17,248). Before the final entropy helper refactor, keyframe, video, WebM and 17 VM checks passed in 2.95, 3.28, 0.51 and 3.33 seconds. Compound prediction, hidden frames, segmentation, scaled display sizes, superframes and higher profiles remain open.
