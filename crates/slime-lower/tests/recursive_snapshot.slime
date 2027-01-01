@@ -1,0 +1,16 @@
+struct Node { children: Vec<Node>, data: u32 }
+fn leaf(n: u32) -> Node { Node { children: Vec.new(), data: n } }
+pub fn main() -> i32 {
+    let mut node = leaf(4u32)
+    node.children.push(leaf(17u32))
+    let mut nodes = table.<Node>.new()
+    let k = nodes.insert(node)
+    let Some(root) = nodes.get(k) else { return 1i32 }
+    let mut copy = root
+    let child = copy.children.pop().unwrap()
+    if child.data != 17u32 { return 2i32 }
+    let Some(original) = nodes.remove(k) else { return 3i32 }
+    if original.children.len() != 1usize { return 4i32 }
+    if original.children[0usize].data != 17u32 { return 5i32 }
+    0i32
+}
