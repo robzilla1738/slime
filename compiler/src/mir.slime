@@ -1324,7 +1324,9 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                         c.f.arg_modes.push(ast.call_args[els.to_usize() + k].mode)
                         k += 1usize
                     }
-                    let mut cn = ns
+                    let mut cn = if checked.module_calls[off + eu] {
+                        checked.expr_types[off + ea.to_usize()].clone()
+                    } else { ns }
                     cn.push_str(".")
                     match dispatch(checked.instances, c.active, off + eu, c.descriptors.as_slice()) {
                         Some(id) => cn.push_str(instance_label(checked, id).as_str()),

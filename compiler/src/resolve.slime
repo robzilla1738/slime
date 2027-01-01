@@ -85,6 +85,36 @@ fn std_path(current_dir: str, module_name: str) -> Option<String> uses { Fs } {
     }
 }
 
+// The entry crate keeps its established short names. Dependencies are
+// prefixed by their origin so two packages can each own a private module.
+fn module_child(package: str, parent: str, child: str) -> String {
+    if package == "crate" || package == "std" { return String.from(child) }
+    let mut result = String.from(parent)
+    result.push_str(".")
+    result.push_str(child)
+    result
+}
+
+fn module_exists(prog: ResolvedProgram, name: str) -> bool {
+    for i in 0usize..prog.mods.len() {
+        if prog.mods[i].name.as_str() == name { return true }
+    }
+    false
+}
+
+pub fn module_target(prog: ResolvedProgram, current: usize, name: str) -> String {
+    let pkg = prog.mods[current].package.clone()
+    if name == "crate" { return pkg }
+    if name == "self" { return prog.mods[current].name.clone() }
+    if name == "super" { return prog.mods[current].parent.clone() }
+    if pkg == "crate" || pkg == "std" { return String.from(name) }
+    let local = module_child(pkg.as_str(), prog.mods[current].name.as_str(), name)
+    if module_exists(prog, local.as_str()) { return local }
+    let top = module_child(pkg.as_str(), pkg.as_str(), name)
+    if module_exists(prog, top.as_str()) { return top }
+    String.from(name)
+}
+
 fn load_module_rec(
     mod_name: str,
     parent: str,
@@ -181,8 +211,9 @@ fn load_module_rec(
                         alt.push_str("/mod.slime")
                         join_path(cur_dir.as_str(), alt.as_str())
                     }
+                    let child = module_child(package, mod_name, parsed.ast.items[iid].name.as_str())
                     load_module_rec(
-                        parsed.ast.items[iid].name.as_str(),
+                        child.as_str(),
                         mod_name,
                         package,
                         chosen.as_str(),
@@ -372,7 +403,8 @@ fn check_dependency_scopes(mut prog: ResolvedProgram) {
             let path = prog.mods[i].ast.items[item].name.clone()
             let mut end = 0usize
             while end < path.len() && path.as_str().as_bytes()[end] != 46u8 { end += 1usize }
-            if !visible_module(prog, i, path.as_str()[0usize..end]) {
+            let first = module_target(prog, i, path.as_str()[0usize..end])
+            if !visible_module(prog, i, first.as_str()) {
                 let start = prog.mods[i].ast.items[item].start
                 let stop = prog.mods[i].ast.items[item].end
                 prog.diags.push(diag_new("E0201", "package is not a direct dependency", start, stop))
@@ -841,6 +873,7 @@ pub fn split_use_leaf(prog: ResolvedProgram, path: str, cur_mod: str) -> (String
     }
     let ms = if prev == b.len() { 0usize } else { prev + 1usize }
     let m = path[ms..last]
+    let owner_path = path[0usize..last]
     if m == "self" { return (String.from(cur_mod), leaf) }
     if m == "super" {
         let mut owner = String.from(cur_mod)
@@ -856,6 +889,16 @@ pub fn split_use_leaf(prog: ResolvedProgram, path: str, cur_mod: str) -> (String
             start = end + 1usize
         }
         return (owner, leaf)
+    }
+    for i in 0usize..prog.mods.len() {
+        if prog.mods[i].name.as_str() != cur_mod { continue }
+        if path.starts_with("super.") && prev != b.len() {
+            let parent = prog.mods[i].parent.clone()
+            let child = module_child(prog.mods[i].package.as_str(), parent.as_str(), m)
+            if module_exists(prog, child.as_str()) { return (child, leaf) }
+        }
+        if module_exists(prog, owner_path) && prev != b.len() { return (String.from(owner_path), leaf) }
+        return (module_target(prog, i, m), leaf)
     }
     (String.from(m), leaf)
 }

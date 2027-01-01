@@ -12,7 +12,7 @@ use crate.ast.{
 use crate.instantiate.{GenericCall, Instances, expands_recursively, specialize_type, type_parameter}
 use crate.parser.{make_item}
 use crate.integer.{arithmetic_op, bits, checked, ready}
-use crate.resolve.{visible_module, ResolvedProgram, SymKind, array_width, constant_reference, generic_dimension, integer_binding, integer_type, resolve_function, resolve_trait, resolve_type}
+use crate.resolve.{module_target, visible_module, ResolvedProgram, SymKind, array_width, constant_reference, generic_dimension, integer_binding, integer_type, resolve_function, resolve_trait, resolve_type}
 
 pub struct VarBinding {
     pub initializer: u32,
@@ -2654,7 +2654,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
             let ns_kind = static_receiver_kind(prog, ast, ctx, ea)
             if ns_kind != 0u32 {
-                let ns = ast.exprs[ea.to_usize()].text.clone()
+                let ns = if ns_kind == 2u32 {
+                    module_target(prog, ctx.caller_mod, ast.exprs[ea.to_usize()].text.as_str())
+                } else { ast.exprs[ea.to_usize()].text.clone() }
                 let mut arg_tys: Vec<String> = Vec.new()
                 let mut ai = els.to_usize()
                 let ae = ai + ell.to_usize()
@@ -2698,6 +2700,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     match signature {
                         Some((ret, arity)) => {
                             ctx.module_calls[ctx.ty_off + eu] = true
+                            set_expr_ty(mut ctx, ea, ns.as_str())
                             if ell != arity {
                                 let mut msg = String.from("function `")
                                 msg.push_str(ns.as_str()); msg.push_str("."); msg.push_str(m); msg.push_str("` expects different argument count")
@@ -3430,9 +3433,10 @@ fn static_receiver_kind(prog: ResolvedProgram, ast: Ast, ctx: CheckCtx, ea: u32)
         Some(_) => { return 0u32 }
         None => {}
     }
+    let target = module_target(prog, ctx.caller_mod, nm)
     let mut mi = 0usize
     while mi < prog.mods.len() {
-        if prog.mods[mi].name.as_str() == nm && nm != "crate" { return 2u32 }
+        if prog.mods[mi].name == target && nm != "crate" { return 2u32 }
         mi += 1usize
     }
     0u32
