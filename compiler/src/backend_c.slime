@@ -1373,6 +1373,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             let bt = infer_ty(prog, ast, cg, ast.exprs[eu].a, "unknown")
             let m_s = ast.exprs[eu].text.clone()
             let m = m_s.as_str()
+            if bt == "String" && m == "from_utf8" { return String.from("Result<String,str>") }
             if bt == "String" && (m == "new" || m == "with_capacity" || m == "from") { return String.from("String") }
             if bt == "Vec" && (m == "new" || m == "with_capacity") { return String.from(expected) }
             if bt == "Fs" {
@@ -3694,6 +3695,23 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
 
 /// The owner expression is used exactly once. Array storage stays live
 /// in its original scope for the duration of the borrowed call.
+fn emit_owned_text(prog: ResolvedProgram, ast: Ast, mut cg: Cg, arg: u32) -> String {
+    let actual = infer_ty(prog, ast, cg, arg, "unknown")
+    let value = emit_expr(prog, ast, mut cg, arg, actual.as_str())
+    let view = borrow_view(actual.as_str(), value.as_str(), "[u8]")
+    let text = save_value(mut cg, "str", "{0}")
+    let result = save_value(mut cg, "Result<String,str>", "{0}")
+    let mut line = String.from("  if (slime_view_utf8(")
+    line.push_str(view.as_str()); line.push_str(", &"); line.push_str(text.as_str())
+    line.push_str(")) {\n    "); line.push_str(result.as_str()); line.push_str(".ok = slime_string_from(")
+    line.push_str(text.as_str()); line.push_str(");\n  } else {\n    ")
+    line.push_str(result.as_str()); line.push_str(".tag = 1;\n    ")
+    line.push_str(result.as_str()); line.push_str(".err = ")
+    line.push_str(c_str_lit("invalid UTF-8").as_str()); line.push_str(";\n  }\n")
+    emit_stmt(mut cg, line.as_str())
+    result
+}
+
 fn borrow_view(bt: str, base: str, view: str) -> String {
     let mut receiver = String.new()
     if bt == "String" {
@@ -3971,6 +3989,9 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
                 if m == "with_capacity" {
                     let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "usize")
                     let mut o = String.from("slime_string_with_capacity("); o.push_str(av.as_str()); o.push_str(")"); return o
+                }
+                if m == "from_utf8" && ell == 1u32 {
+                    return emit_owned_text(prog, ast, mut cg, ast.call_args[els.to_usize()].value)
                 }
                 if m == "from" {
                     return string_from(prog, ast, mut cg, ast.call_args[els.to_usize()].value)
@@ -4776,6 +4797,9 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
     }
     // Static namespace calls (`String.new()`, `Vec.new()`, `Fs.read_bytes()`, `Process.*`, `Console.*`)
     // parse as `MethodCall` on a `Path` receiver in Slime.
+    if bt == "String" && m == "from_utf8" && ell == 1u32 {
+        return emit_owned_text(prog, ast, mut cg, ast.call_args[els.to_usize()].value)
+    }
     if bt == "String" && (m == "new" || m == "with_capacity" || m == "from") {
         if m == "new" { return String.from("slime_string_new()") }
         if m == "with_capacity" && ell == 1u32 {
