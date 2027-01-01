@@ -111,6 +111,46 @@ class Anonymous(unittest.TestCase):
                 path.write_text(f"fn make(n:i32)->{signature} {{ {body} }} pub fn main() {{}}")
                 self.reject(path, "E0409")
 
+    def test_forwarded_capture(self):
+        self.compare("""
+            fn add(mut n: i32, x: i32) { n += x }
+            pub fn main() {
+                let mut n = 8
+                let f = |x:i32| { add(mut n, x); n }
+                let g = |x:i32| f(x)
+                println(g(3))
+                println(n)
+            }
+        """, "11\n11\n")
+
+    def test_indirect_loan_and_escape(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            path.write_text("""
+                pub fn main() {
+                    let mut n = 8
+                    let f = |x:i32| { n += x; n }
+                    let g = |x:i32| f(x)
+                    n += 1
+                    println(g(3))
+                }
+            """)
+            self.reject(path, "E0404")
+            path.write_text("""
+                fn make(n:i32)->fn(i32)->i32 { relay(|x| x+n) }
+                fn relay(f:fn(i32)->i32)->fn(i32)->i32 { f }
+                pub fn main() {}
+            """)
+            self.reject(path, "E0323")
+
+    def test_unused_callback_not_returned(self):
+        self.compare("""
+            fn relay(f:fn(i32)->i32)->fn(i32)->i32 { inc }
+            fn inc(x:i32)->i32 { x + 1 }
+            fn make(n:i32)->fn(i32)->i32 { relay(|x| x+n) }
+            pub fn main() { let f=make(8); println(f(6)) }
+        """, "7\n")
+
     def test_capture_cannot_escape(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             source = Path(work) / "main.slime"
