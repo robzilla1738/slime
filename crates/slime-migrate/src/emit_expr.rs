@@ -4,6 +4,7 @@ pub(crate) mod float_cast;
 pub(crate) mod utf8;
 mod mutable_iteration;
 mod map_or;
+mod ascii;
 
 use crate::emit::Emitter;
 use crate::keywords::escape_ident;
@@ -2174,6 +2175,9 @@ impl Emitter {
 
         // Direct idiomatic method rewrites for everyday Rust -> Slime (only when type-sound!).
         if args.is_empty() && targs.is_empty() {
+            if let Some(test) = self.ascii_test(emc, &method, &recv) {
+                return test;
+            }
             match method.as_str() {
                 "first" | "last" => {
                     if let Some(raw) = self.infer_simple_expr_type(&emc.receiver) {
