@@ -794,3 +794,57 @@ python3 -B compiler/tests/constant_widths.py
 python3 -B compiler/tests/nominal_execution.py
 python3 -B ../jan-z03f-read/compiler/tests/review_series_nominal.py "$SLIME" "$Z03_SLIMEC"
 ```
+
+### Named payloads and borrowing an array at a call
+
+At `f081e0a3`, positional variants and the original decimal money package
+passed. The interpreter printed the names of unbound fields for a named
+variant. C emitted an undeclared type for the same constructor and could
+not pass a fixed-size byte array to the CSV scanner. At `aa9d08d6` a generic
+record match printed two zeros in C instead of 19 and -1. The malformed
+payload control `1b0c6070` also showed an integer accepted for a boolean
+field. The expected values come from source-level calculations alongside
+the Rust seed.
+
+At `65c11365` the checker and C emitter share the same concrete variant
+description. Pattern tests and bindings project by declared name. MIR
+retains the owner and field names for the interpreter. Array arguments
+borrow their storage using the same checked slice representation as
+indexing. These tests load package code unchanged, then append small
+callers. The CSV test includes the actual crc_hash module.
+
+Darwin 27.3 arm64, Slime 0.0.10 Rust seed, Clang 23.1.8, Python 3.15.3.
+Use an absolute seed path in SLIME and a fresh working directory.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/repair/$d; done
+root=target/z03/repair
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/package_execution.py
+python3 -B compiler/tests/nominal_execution.py
+python3 -B compiler/tests/checked_access.py
+```
+
+The 10 package and pattern tests, 14 nominal tests and 11 checked access
+tests passed in 1.873, 2.592 and 6.585 seconds. The quoted CSV row has
+three fields, half-even rounding gives 2, 4 and -2, the envelope gives
+50, 100, 75 and 50 percent before sustain, and the contrast ratios round
+to 21 and 1. The two sibling receivers returned 12 and 18. The negative
+cases reject duplicate, unknown, missing and incorrectly typed fields.
+Stages two and three matched byte-for-byte. Build times were 7.922, 3.822
+and 3.531 seconds. Compared with `169aff20` the self-built binary grew
+from 562,728 to 579,416 bytes and C from 1,570,243 to 1,585,262 bytes.
+
+Using the aggregate source check loop above at `e1e7d199` passed 57/57
+standard library paths, 199/199 package files and 8/8 examples. This is
+a check-only measurement beyond the specific executed cases. Full package
+execution, complete stage equivalence, other hosts and performance and
+size qualification remain open.
