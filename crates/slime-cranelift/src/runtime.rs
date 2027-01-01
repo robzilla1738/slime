@@ -855,6 +855,7 @@ impl JitHostState {
             ("slime_rt_extern_unpack_slice", crate::calls::rt::rt_extern_unpack_slice as *const u8),
             ("slime_rt_coro_frame_ptr", crate::conc::coro::rt_coro_frame_ptr as *const u8),
             ("slime_rt_coro_get_state", crate::conc::coro::rt_coro_get_state as *const u8),
+            ("slime_rt_coro_poll_lock", crate::conc::coro::rt_coro_poll_lock as *const u8),
             ("slime_rt_coro_poll_select_wait", crate::conc::coro::rt_coro_poll_select_wait as *const u8),
             ("slime_rt_coro_poll_recv_wait", crate::conc::coro::rt_coro_poll_recv_wait as *const u8),
             ("slime_rt_coro_poll_send_wait", crate::conc::coro::rt_coro_poll_send_wait as *const u8),
