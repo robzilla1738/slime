@@ -266,9 +266,10 @@ def test_webp_animation(cli: str, tmp: Path) -> None:
     (tmp / "anim_trunc.webp").write_bytes(bad_trunc)
     expect_err(cli, tmp, ["webp-anim", "anim_trunc.webp", "x.raw"], "Truncated", "webp-trunc")
 
-    vp8_lossy = make_anim_webp(4, 4, bg_bgra, [(0, 0, 4, 4, 50, 0x02, make_chunk(b"VP8 ", b"\x00" * 20))])
-    (tmp / "anim_vp8.webp").write_bytes(vp8_lossy)
-    expect_err(cli, tmp, ["webp-anim", "anim_vp8.webp", "x.raw"], "UnsupportedCodec", "webp-vp8")
+    # Wave 2D decodes real VP8 keyframes in ANMF frames; bogus all-zero VP8 payloads must fail magic validation.
+    vp8_bad = make_anim_webp(4, 4, bg_bgra, [(0, 0, 4, 4, 50, 0x02, make_chunk(b"VP8 ", b"\x00" * 20))])
+    (tmp / "anim_vp8.webp").write_bytes(vp8_bad)
+    expect_err(cli, tmp, ["webp-anim", "anim_vp8.webp", "x.raw"], "InvalidMagic", "webp-vp8")
 
 
 def make_simple_glyph(pts: list[tuple[int, int, bool]]) -> bytes:
