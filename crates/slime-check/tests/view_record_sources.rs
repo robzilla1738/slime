@@ -1,3 +1,4 @@
+//! View parameters retain their field paths across shared reborrows.
 use slime_check::{check_module_for_target, PointerWidth};
 use slime_diagnostics::{Diagnostic, FileId};
 use slime_hir::{lower_module_for_target, ModuleId};
@@ -25,11 +26,14 @@ fn check(src: &str) -> Vec<Diagnostic> {
 }
 
 fn codes(errs: &[Diagnostic]) -> Vec<&str> {
-    errs.iter().filter_map(|d| d.code.map(|c| c.as_str())).collect()
+    errs.iter()
+        .filter_map(|d| d.code.map(|c| c.as_str()))
+        .collect()
 }
 
 fn reader(update: &str) -> Vec<Diagnostic> {
-    check(&format!(r#"
+    check(&format!(
+        r#"
 view struct Reader {{ patch: [u8], at: usize }}
 impl Reader {{
     fn next(mut self) -> u8 {{
@@ -38,7 +42,8 @@ impl Reader {{
         {update}
         d[i]
     }}
-}}"#))
+}}"#
+    ))
 }
 
 #[test]
