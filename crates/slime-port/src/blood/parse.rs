@@ -9,6 +9,28 @@ use crate::blood::lex::{TokKind, Token};
 type ParseErr = (usize, String);
 type CallArg = (bool, bool, Expr);
 
+fn standard_container(expr:&Expr)->Option<&str>{
+    let name=match expr{
+        Expr::Ident(name,_)=>name,
+        Expr::Field(base,name,_) if matches!(base.as_ref(),Expr::Ident(root,_) if root=="std")=>name,
+        _=>return None,
+    };
+    matches!(name.as_str(),"Option"|"Result").then_some(name)
+}
+
+fn variant_field(path:&[String])->Option<(&str,&'static str)>{
+    let path=match path {
+        [root,owner,variant] if root=="std" =>(owner,variant),
+        [owner,variant] =>(owner,variant),
+        _=>return None,
+    };
+    match (path.0.as_str(),path.1.as_str()){
+        ("Result","Ok")|("Option","Some")=>Some((path.1,"value")),
+        ("Result","Err")=>Some((path.1,"error")),
+        _=>None
+    }
+}
+
 struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
@@ -93,8 +115,10 @@ impl<'a> Parser<'a> {
     }
 
     fn check_sym(&self, s: &str) -> bool {
-        if s == ">" && self.pending_gt {
-            return true;
+        if self.pending_gt {
+            // The second half of a split >> precedes the next token,
+            // even when that token is the enclosing type's comma.
+            return s == ">";
         }
         if s == ">" && matches!(&self.cur().kind, TokKind::Sym(">>")) {
             return true;
@@ -961,6 +985,10 @@ impl<'a> Parser<'a> {
             };
             self.expect_sym("=")?;
             let init = self.parse_expr(true)?;
+            let ty=ty.or_else(|| match (&pat,&init){
+                (Pattern::Ident(_),Expr::DotVariant{owner,..})=>owner.clone(),
+                _=>None,
+            });
             let (pat, init) = if asserted
                 && !matches!(&pat,Pattern::Variant{name,args,..} if args.len()==1 && matches!(name.as_str(),"Some"|"Ok"|"Err"))
             {
@@ -1170,6 +1198,14 @@ impl<'a> Parser<'a> {
             self.eat_sym(",");
         }
         self.expect_sym("}")?;
+        if let Some((name,field))=variant_field(&path){
+            let payload=match fields.as_slice(){
+                [(key,value)] if key==field=>value.clone(),
+                [] if rest=>Pattern::Wild,
+                _=>return Err((self.line(),format!("expected one {field} field for {name}"))),
+            };
+            return Ok(Pattern::Variant{prefix:None,name:name.into(),args:vec![payload]});
+        }
         Ok(Pattern::Record { path, fields, rest })
     }
 
@@ -1392,15 +1428,24 @@ impl<'a> Parser<'a> {
         loop {
             let line = self.line();
             if self.check_sym("<")
-                && matches!(&expr, Expr::Ident(name, _) if name == "Option" || name == "Result")
+                && standard_container(&expr).is_some()
             {
                 let saved = (self.pos, self.pending_gt);
-                if self.parse_call_type_args().is_ok() && self.eat_sym(".") {
+                let qualified=self.parse_call_type_args();
+                if let Ok(generics)=qualified {
+                    if !self.eat_sym(".") { (self.pos,self.pending_gt)=saved; break; }
+                    let owner=standard_container(&expr).map(|name|TypeExpr::Path{segments:vec![name.into()],args:generics});
                     let name = self.expect_ident()?;
+                    if allow_struct && self.check_sym("{") && self.looks_like_struct_lit(){
+                        let parent=standard_container(&expr).ok_or((line,"missing enum owner".to_owned()))?;
+                        expr=self.parse_struct_lit(vec![parent.to_owned(),name],line)?;
+                        if let Expr::DotVariant{owner:target,..}=&mut expr{*target=owner}
+                        continue;
+                    }
                     let args = if self.check_sym("(") {
                         Some(self.parse_call_args()?.into_iter().map(|(_, _, arg)| arg).collect())
                     } else { None };
-                    expr = Expr::DotVariant { name, args, line };
+                    expr = Expr::DotVariant { owner,name, args, line };
                     continue;
                 }
                 (self.pos, self.pending_gt) = saved;
@@ -1903,7 +1948,7 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            return Ok(Expr::DotVariant { name, args, line });
+            return Ok(Expr::DotVariant { owner:None,name, args, line });
         }
         if self.eat_sym("(") {
             if self.eat_sym(")") {
@@ -2052,6 +2097,14 @@ impl<'a> Parser<'a> {
             self.eat_sym(",");
         }
         self.expect_sym("}")?;
+        if let Some((name,field))=variant_field(&path){
+            if base.is_none() {
+                if let [(key,value)]=fields.as_slice() {
+                    if key==field{return Ok(Expr::DotVariant{owner:None,name:name.into(),args:Some(vec![value.clone()]),line})}
+                }
+            }
+            return Err((line,format!("expected one {field} field for {name}")));
+        }
         Ok(Expr::StructLit {
             path,
             fields,

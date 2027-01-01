@@ -400,6 +400,8 @@ pub enum Expr {
     Ident(String, usize),
     /// Leading-dot variant constructor `.Ok(x)` or `.Insert`.
     DotVariant {
+        /// Explicit built-in enum instantiation at the constructor site.
+        owner: Option<TypeExpr>,
         /// Variant name.
         name: String,
         /// Arguments (if called with `(...)`).

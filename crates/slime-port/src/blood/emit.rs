@@ -2055,6 +2055,7 @@ impl BloodCtx<'_> {
                 Some(name)
             }
             Expr::Ident(n, _) => self.lookup_type(&safe_ident(n)),
+            Expr::DotVariant{owner:Some(ty),..}=>Some(self.fmt_type(ty)),
             Expr::Float(s, _) => {
                 if s.ends_with("f64") {
                     Some("f64".to_owned())
