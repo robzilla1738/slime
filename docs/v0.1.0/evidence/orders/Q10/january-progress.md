@@ -142,9 +142,9 @@ python3 -B compiler/tests/review_series_nominal.py "$SLIME" "$Z03_SLIMEC"
 python3 -B runtime/slime-rt-record/tests/test_ws_review_stream.py
 ```
 
-### W03 isolation defect
+### W03 isolation defect before #644 and #647
 
-The step below should be rejected. The VM and JIT produced 441 because each copy saw the previous copy's counter. The language body lowers to a loop in `crates/slime-lower/src/calls/direct.rs`. Existing standalone parallel dispatch proofs do not establish equivalent execution of that body.
+The step below should be rejected. The VM and JIT produced 441 because each copy saw the previous copy's counter. At e1e7d199 the language body lowered to a loop in `crates/slime-lower/src/calls/direct.rs`. Existing standalone parallel dispatch proofs do not establish equivalent execution of that body.
 
 ```sh
 cat >target/counter.slime <<'SLIME'
@@ -161,4 +161,37 @@ pub fn capture() -> u64 {
 SLIME
 "$SLIME" run target/counter.slime --fn capture --backend vm --no-record
 "$SLIME" run target/counter.slime --fn capture --backend jit --no-record
+```
+
+## Changes 35 through 42
+
+| Staged merge | Work | Focused proof and remaining scope |
+| --- | --- | --- |
+| 68336d5a, bc614c79 | #645, #650 [Z03](../Z03/README.md) | Generic named variants and reordered payload fields agree on 72 and 27 in the seed, self-hosted VM and C engine. Review caught a missed 256u8 pattern. The corrected compiler agrees on E0319 and passes the 42-case diagnostic grid. Stages two and three match at 579,720 bytes. |
+| c66e78b6, f44e9357 | #644, #647 [W03 isolation](../W03/isolation.md) and [workers](../W03/worker-map.md) | Parent writes, moves and projected mutations are rejected. Checked ordered copies, nested arrays and empty vector accounting. The plain parallel path leaves borrowing and owned state serial. |
+| 423ec131, 534b691e | #646, #652 [D09](../D09/README.md) | AV1 keyframe streams include multi-tile groups. Cropped 114×78 images with 130 bytes of padding agreed with libdav1d. VP9 profile 0 matched 33 reference pictures plus nine independent odd-sized inputs. Truncation preserves the previous output. Inter pictures remain open for both formats. |
+| d9f9ad3f | #649 [Z02](../Z02/README.md) | Six C PCG functions matched 73 Clang answers on three engines. Two additional private records and a partial initializer matched after repeated calls. Linked suite passed 24/24. Three demo programs still fail to parse. |
+| 4d6c02e7 | #648 [Q06](../Q06/text.md) | Ten new text libraries, 70 oracle comparisons and two independent sets of clients. The combined audit at 534b691e passed 131 manifests, 130 imports and 259 tests. There are 123 top-level packages and 125 grant-free manifests. Nested examples do not establish the 300-package target. |
+
+These are the commands for independent cases, using the same tools and executable variables as above. Run the package audit and the four lowerer targets together at 534b691e. All eight lowerer tests passed. Run other checks with the corresponding branch and its reviewer test files.
+
+```sh
+cargo build --locked --offline -p slime-cli
+python3 -B bench/v008/packages/ecosystem_audit.py --slime "$PWD/target/debug/slime" --strict-trusted --json-out target/jan42.json
+cargo test --offline --locked -p slime-lower --test w03_review_january_map --test forks_parallel --test empty_collection_accounting --test s04_review_january_callback
+cargo test --locked --offline -p slime-check --test w03_review_january_scope --test fork_isolation --test s01_task_semantics
+export SLIMEC_CC=clang SLIME_GRANT_FS_ROOT="$PWD" Z03_SLIMEC="$PWD/target/stage2/slimec"; input=compiler/tests/review_packet_filter.slime
+"$SLIME" run "$input" --no-record
+"$Z03_SLIMEC" run "$input"
+"$Z03_SLIMEC" build "$input" --rt compiler/rt/slime_selfhost_rt.c -o target/probe && target/probe
+python3 -B compiler/tests/review_enum_bounds.py "$SLIME" "$Z03_SLIMEC"
+python3 -B packages/media/tests/test_av1_review_padding.py "$MCLI"
+python3 -B packages/media/tests/review_vp9_ridges.py "$MCLI"
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_jan_text.py
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_text_docs_only.py
+SLIME_BIN="$SLIME" cargo test --offline --locked -p slime-port --test z02_linked_packages
+cargo build --offline --locked -p slime-port
+clang -std=c11 -Wall -Werror -pedantic crates/slime-port/tests/review_counter/counter.c -o target/counter && target/counter
+target/debug/slime-port pkg c crates/slime-port/tests/review_counter -o target/paired --json
+for be in vm jit native; do "$SLIME" run target/paired --backend "$be" --no-record --json; done
 ```

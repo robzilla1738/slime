@@ -6,12 +6,13 @@
 
 [Staging evidence and reproduction](evidence/orders/Q10/january-progress.md) · [Current status](HANDOFF.md)
 
-Keep all five original gaps below open. Four additional provisional orders contain missing functionality. W03 steps can write to enclosing state and still lower to a serial loop. S04 needs compact continuations for the remaining wait shapes. S05 needs safe Slime access to protected HTTP/3. P07 needs platform coverage for its compiler bundle. The owner approved adding locked QUIC/TLS libraries and preparing a local companion Clang bundle with license notices. The native HTTP/3 transport is staged. Safe Slime and cross-engine support remain open.
+Keep all five original gaps below open. Four additional provisional orders contain missing functionality. W03 rejects enclosing writes and runs plain worlds in parallel. Borrowed and owned state still use serial execution. Column layout and GPU dispatch remain open. S04 needs compact continuations for the remaining wait shapes. S05 needs safe Slime access to protected HTTP/3. P07 needs platform coverage for its compiler bundle. The owner approved adding locked QUIC/TLS libraries and preparing a local companion Clang bundle with license notices. The native HTTP/3 transport is staged. Safe Slime and cross-engine support remain open.
 
 The following measurements guide optimization. They do not waive the 2% time and 1% size limits for guarded programs. Compare guarded artifacts with the last qualified build on a quiet host.
 
 - Migration batch wall time increased about 3% under concurrent load. The development port tool grew 5.69% versus its preceding change. Repeat on the qualified host.
 - The self-hosted compiler grew from 424,456 through 457,992 to 475,352 bytes. The media development client grew from 1,431,784 to 1,466,856 bytes with predictive AVC.
+- The stage-two compiler now measures 579,720 bytes. The VP9 client measures 2,724,472 bytes. The C port reader grew 6.45% to 1,783,808 bytes. These are development observations.
 - Keep cross-platform CI, hardware, device, external project, maintainer and signing evidence separate from implementation. The owner has authorized no release.
 
 - The development migrator went from 9,770,096 to 10,089,552 bytes. The optimized port tool went from 1,451,088 to 1,544,176 to 1,582,992 bytes.

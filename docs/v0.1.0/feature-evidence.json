@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "2b606c328fc3caeb5769b67c7764c4cb66a2c017",
-    "note": "VP8 inter, AVC I/P, Opus, lossless and lossy AV1 stills and AVIF alpha decode. Further AV1 profiles, inter pictures, HEVC, VP9 and conformance remain open.",
+    "commit": "534b691e93c524903b9adf78f42ded3f9baf6f8e",
+    "note": "VP8 inter, AVC I/P, Opus, AV1 and VP9 keyframes and AVIF alpha decode. Inter pictures, more profiles, HEVC and conformance remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -234,8 +234,8 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "4811b08339a66dc14f3f53e32c407ad521c38a27",
-    "note": "121 manifests, 115 grant-free and 120 library clients. Still need 300 useful packages, 200 grant-free, five external projects and maintainers.",
+    "commit": "4d6c02e792f3dd052a17c7ecc85002c4b582f8c6",
+    "note": "123 top-level packages. Audit passes 131 manifests, 125 grant-free and 130 library clients. Still need 300 useful packages, 200 grant-free, five external projects and maintainers.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "e1e7d1993c27dcad3b124ad30ce5ac36d009c75a",
-    "note": "34 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "534b691e93c524903b9adf78f42ded3f9baf6f8e",
+    "note": "42 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -354,8 +354,8 @@
     "state": "Implemented"
   },
   "W03": {
-    "commit": "e1e7d1993c27dcad3b124ad30ce5ac36d009c75a",
-    "note": "Language-level forks use a serial loop and can mutate shared outer state. Isolate each step and connect parallel execution before hardware qualification.",
+    "commit": "f44e9357d82579f6fbd80cb431af7ad3dd19e27b",
+    "note": "Outer writes rejected. Plain worlds and projections execute in parallel. Owned and borrowed state, column layout and GPU dispatch remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -486,14 +486,14 @@
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "6d5ec42b61588adc783541a9699da94fef04bf6d",
-    "note": "Pinned ANSI passes 14/14 on Blood and Slime JIT. Go match passes 10/10 natively and 9/10 on JIT due to the unchanged depth bound. The full 80-package corpus and deterministic generator support remain open.",
+    "commit": "d9f9ad3fcac035d9a3ba714edda5bb23a60e3eb3",
+    "note": "Blood ANSI passes 14/14 and Go match 10/10 natively, 9/10 JIT. Six PCG functions agree with Clang. Demos, the full 80-package corpus and deterministic generators remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "9269d45a191e25b9bd7da63e43b25f0ef8c9d9ab",
-    "note": "Applied receivers, specialized enums, imported constant widths and colliding type names execute. Stages two and three match. Nonliteral constants and full language parity remain open.",
+    "commit": "bc614c79cb8c5b7290c168bcd275d20c4da17124",
+    "note": "Generic named variants, field patterns and literal diagnostics execute. Stages two and three match. Nonliteral constants and full language parity remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
