@@ -1005,3 +1005,25 @@ void test_clock(void) {
     run(&dir, "./clock", &[]);
     check(SourceLang::C, &dir.join("pkg"), 3, 3, 1);
 }
+
+#[test]
+fn c_partial_designators_keep_field_identity_and_zero_fill() {
+    let dir = source_tree(
+        "designators",
+        &[
+            ("pkg/test_init.c", r#"#include <assert.h>
+struct Meter { unsigned first; unsigned middle; unsigned last; };
+static struct Meter m = {.last = 12u, .first = 3u };
+void test_init(void) {
+    struct Meter local = {.middle = 81u, 42u};
+    assert(m.first == 3u && m.middle == 0u && m.last == 12u);
+    assert(local.first == 0u && local.middle == 81u && local.last == 42u);
+}
+"#),
+            ("runner.c", "void test_init(void); int main(void) { test_init(); return 0; }"),
+        ],
+    );
+    run(&dir, "clang", &["-std=c11", "pkg/test_init.c", "runner.c", "-o", "init"]);
+    run(&dir, "./init", &[]);
+    check(SourceLang::C, &dir.join("pkg"), 1, 0, 1);
+}
