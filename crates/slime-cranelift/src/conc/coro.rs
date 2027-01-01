@@ -4,7 +4,7 @@
 //! roots and their transitive suspending callees calling `ChanRecvWait`, `ChanSendWait`, array-backed select or direct lock acquisition
 //! run directly on `slime-tasks`'s poll loop using compact heap-allocated [`CoroFrame`]s
 //! instead of `256 KiB` `mmap` OS fiber stacks. Unsupported shapes (indirect calls,
-//! unbounded select pointers, `NetWait`, non-suspending `LockWith` callbacks, `TaskScopeJoin`/`TaskScopeRun`,
+//! unbounded select pointers, `NetWait`, `TaskScopeJoin`/`TaskScopeRun`,
 //! `ParForReduce`, `CapabilityCall`, `--jit-verify`, hot-swapped epochs) fall back cleanly
 //! to [`crate::trampoline::fiber::TaskFiber`].
 
@@ -233,7 +233,6 @@ impl CoroPlan {
         let mut queue = VecDeque::new();
         let mut coro_fns = BTreeSet::new();
 
-        let mut callbacks = Vec::new();
         for f in &module.functions {
             if f.extern_c.is_some() {
                 disqualified.insert(f.id);
@@ -268,7 +267,7 @@ impl CoroPlan {
                                     let valid_ref = matches!(&value.ty, slime_mir::Type::Ref {
                                         mutable: true, inner
                                     } if inner.as_ref() == elem_ty);
-                                    if !valid_ref || extra.ty != slime_mir::Type::U64
+                                    if body.intrinsic.is_some() || !valid_ref || extra.ty != slime_mir::Type::U64
                                         || body.ret_ty != wrapper.ret_ty
                                         || wrapper.param_count != 2
                                         || wrapper.param_locals().iter().any(|p| p.ty != slime_mir::Type::U64)
@@ -276,7 +275,13 @@ impl CoroPlan {
                                         disqualified.insert(f.id);
                                         continue;
                                     }
-                                    callbacks.push((f.id, *callback));
+                                    // The outer ticket can park even if its body
+                                    // has no suspension points. Give the callback
+                                    // a frame entry so the same acquire, unwind
+                                    // and release path covers both cases.
+                                    if coro_fns.insert(*callback) {
+                                        queue.push_back(*callback);
+                                    }
                                     *callback
                                 }
                                 _ => *cid,
@@ -307,13 +312,6 @@ impl CoroPlan {
             }
         }
 
-        // A non-suspending body has no coroutine entry point. It must
-        // continue to use synchronous dispatch on the existing fiber path.
-        for (caller, callback) in callbacks {
-            if !coro_fns.contains(&callback) {
-                disqualified.insert(caller);
-            }
-        }
         // Propagate disqualification backward along direct call edges.
         let mut bad_q: VecDeque<FuncId> = disqualified.iter().copied().collect();
         while let Some(bad) = bad_q.pop_front() {
