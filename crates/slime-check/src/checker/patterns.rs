@@ -43,8 +43,18 @@ impl Checker<'_> {
                 .and_then(|id| self.hir.fns.get(&id))
                 .is_some_and(|f| f.params.iter().any(|p| p.local == root && p.mode != ParamMode::Take))
         });
-        if !borrowed && matches!(&sc_resolved, Ty::Named(id, _) if self.hir.enums.contains_key(id)) {
-            self.mark_moved_if_non_copy(scrutinee, &sc_resolved);
+        if let Ty::Named(id, _) = &sc_resolved {
+            if !borrowed && self.hir.enums.contains_key(id) {
+                // Discriminant-only matches never bind a payload. The original
+                // storage is still owned on both success and mismatch.
+                let mut bindings = HashSet::new();
+                for arm in arms {
+                    collect_pat_locals(&arm.pattern, &mut bindings);
+                }
+                if !bindings.is_empty() || self.hir.def(*id).is_some_and(|d| d.attrs.is_linear) {
+                    self.mark_moved_if_non_copy(scrutinee, &sc_resolved);
+                }
+            }
         }
         let mut out_ty = expected
             .cloned()
@@ -151,6 +161,8 @@ impl Checker<'_> {
             }
         }
         self.view_branches.end(&mut self.borrowed_views);
+        // Only reachable arm exits contribute a type at the join.
+        let diverges = merged_moved.is_none();
         self.moved_locals = merged_moved.unwrap_or(before_moved);
         let ty = self.tctx.zonk(&sc_resolved, true);
         if let Some(diagnostic) = check_match_exhaustiveness(
@@ -158,7 +170,7 @@ impl Checker<'_> {
         ) {
             self.diagnostics.push(diagnostic);
         }
-        out_ty
+        if diverges { Ty::Never } else { out_ty }
     }
 
     pub(crate) fn bind_positional<'t>(&mut self, span: Span, patterns: &[HirPattern], types: impl ExactSizeIterator<Item = &'t Ty>) {
