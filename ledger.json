@@ -664,7 +664,7 @@
    "agent": "codex-candidate",
    "branch": "v0.1.0/work/Q10-decide-v0-1-0-on-one-immutable-candidate",
    "since": "2027-01-01T12:00:52Z",
-   "until": "2027-01-02T11:13:00Z",
+   "until": "2027-01-02T11:21:35Z",
    "writes": [
     "Cargo.lock",
     "bench/v008/packages",
@@ -682,6 +682,7 @@
     "conformance/verify.py",
     "contracts/v007_ops.toml",
     "crates/slime-check/src",
+    "crates/slime-check/src/effects/providers.rs",
     "crates/slime-cli/src",
     "crates/slime-cli/src/commands/run",
     "crates/slime-cli/src/v05_cli",
