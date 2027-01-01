@@ -1,0 +1,105 @@
+"""Count actual C releases across back edges, moves and nested ownership."""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+import unittest
+
+from native_order_lifetime import TRACE
+
+
+class BufferLifetime(unittest.TestCase):
+    def check_balance(self, source):
+        with tempfile.TemporaryDirectory(dir=".") as td:
+            work = Path(td)
+            path = work / "cache.slime"
+            path.write_text(source)
+            subprocess.run([os.environ["SLIME"], "run", path], check=True, timeout=10)
+            subprocess.run([os.environ["Z03_SLIMEC"], "build", path, "--rt",
+                            "compiler/rt/slime_selfhost_rt.c", "-o", work / "cache"],
+                           check=True, timeout=15)
+            trace = work / "trace.c"
+            trace.write_text(TRACE)
+            binary = work / "trace"
+            subprocess.run([os.environ.get("SLIMEC_CC", "clang"), "-std=c11", trace,
+                            "-o", binary, "-lm"], check=True, timeout=15)
+            result = subprocess.run([binary], capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "0\n")
+
+    def test_empty_buffers(self):
+        self.check_balance("""
+            pub fn main() {
+                let data: Vec<i32> = Vec.new()
+                let text = String.new()
+                assert data.len() + text.len() == 0usize
+            }
+        """)
+
+    def test_early_returns_and_moves(self):
+        self.check_balance("""
+            fn view(text: String) -> usize { text.len() }
+            fn pass(take s: String) -> String { s }
+            fn make(stop: usize) -> String {
+                let mut value = String.from("start")
+                for i in 0usize..5usize {
+                    let note = String.from("note")
+                    if i == stop { return value }
+                    if i == 1usize { continue }
+                    if i == 3usize { break }
+                    assert view(note) == 4usize
+                    value = pass(take note)
+                }
+                value
+            }
+            pub fn main() {
+                let text = make(2usize)
+                let moved = text
+                assert moved.as_str() == "note"
+                let another = make(7usize)
+                assert view(another) == 4usize
+            }
+        """)
+
+    def test_vectors_and_borrowed_reads(self):
+        self.check_balance("""
+            fn sum(data: Vec<i32>) -> i32 { data[0usize] + data[1usize] }
+            fn make() -> Vec<i32> {
+                let mut data: Vec<i32> = Vec.with_capacity(2usize)
+                data.push(13i32)
+                data.push(-3i32)
+                data
+            }
+            pub fn main() {
+                let mut data = make()
+                assert sum(data) == 10i32
+                data = make()
+                assert sum(data) == 10i32
+                assert sum(make()) == 10i32
+            }
+        """)
+
+    def test_nested_record(self):
+        self.check_balance("""
+            struct Rows { names: Vec<String>, title: String }
+            fn make() -> Rows {
+                let mut names: Vec<String> = Vec.new()
+                names.push(String.from("north"))
+                names.push(String.from("east"))
+                let tag = String.from("places")
+                Rows { names: names, title: tag }
+            }
+            pub fn main() {
+                let mut rows = make()
+                assert rows.names[0usize].as_str() == "north"
+                rows.names[0usize] = String.from("west")
+                rows.names.clear()
+                rows = make()
+                let heading = rows.title
+                assert heading.as_str() == "places"
+            }
+        """)
+
+
+if __name__ == "__main__":
+    unittest.main()
