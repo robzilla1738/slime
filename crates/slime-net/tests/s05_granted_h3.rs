@@ -6,7 +6,7 @@ use slime_net::secure_h3::{Limits, Network};
 use std::{io::ErrorKind, net::SocketAddr, time::Duration};
 
 fn local() -> SocketAddr {
-    "127.0.0.1:0".parse().unwrap()
+    "127.0.0.1:0".parse().expect("valid loopback fixture")
 }
 
 fn denied<T>(result: std::io::Result<T>, expected: ErrorKind) {
@@ -16,7 +16,7 @@ fn denied<T>(result: std::io::Result<T>, expected: ErrorKind) {
 #[tokio::test]
 async fn denies_before_socket_setup_or_dns() {
     let net = Network::new(
-        NetGrant::parse("connect:localhost:443", 2).unwrap(),
+        NetGrant::parse("connect:localhost:443", 2).expect("valid loopback fixture"),
         Limits::default(),
     );
     denied(
@@ -25,7 +25,8 @@ async fn denies_before_socket_setup_or_dns() {
     );
     for host in ["127.0.0.1", "[::1]", "localhost:81", "localhost"] {
         denied(
-            net.connect(host.parse().unwrap(), &[]).await,
+            net.connect(host.parse().expect("valid loopback fixture"), &[])
+                .await,
             ErrorKind::PermissionDenied,
         );
     }
@@ -36,7 +37,8 @@ async fn denies_before_socket_setup_or_dns() {
         "localhost:",
     ] {
         denied(
-            net.connect(host.parse().unwrap(), &[]).await,
+            net.connect(host.parse().expect("valid loopback fixture"), &[])
+                .await,
             ErrorKind::InvalidInput,
         );
     }
@@ -44,23 +46,38 @@ async fn denies_before_socket_setup_or_dns() {
 
 #[tokio::test]
 async fn listener_and_detached_streams_hold_the_same_budget() {
-    let id = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let id = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])
+        .expect("valid loopback fixture");
     let cert = [id.cert.der().to_vec()];
     let key = id.signing_key.serialize_der();
     let net = Network::new(NetGrant::loopback(3), Limits::default());
-    let listener = net.listen(local(), &cert, key.clone()).unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
+    let listener = net
+        .listen(local(), &cert, key.clone())
+        .expect("valid loopback fixture");
+    let addr = listener
+        .local_addr()
+        .expect("valid loopback fixture")
+        .to_string();
     let copy = net.clone();
     let (client, peer) = tokio::join!(
-        copy.connect(addr.parse().unwrap(), &cert),
+        copy.connect(addr.parse().expect("valid loopback fixture"), &cert),
         listener.accept()
     );
-    let mut client = client.unwrap();
-    let mut peer = peer.unwrap();
-    let request = Request::post(format!("https://{addr}/")).body(()).unwrap();
-    let (mut writer, response) = client.open(request).await.unwrap();
-    writer.write("body".into()).await.unwrap();
-    let (request, reply) = peer.open().await.unwrap().unwrap();
+    let mut client = client.expect("valid loopback fixture");
+    let mut peer = peer.expect("valid loopback fixture");
+    let request = Request::post(format!("https://{addr}/"))
+        .body(())
+        .expect("valid loopback fixture");
+    let (mut writer, response) = client.open(request).await.expect("valid loopback fixture");
+    writer
+        .write("body".into())
+        .await
+        .expect("valid loopback fixture");
+    let (request, reply) = peer
+        .open()
+        .await
+        .expect("valid loopback fixture")
+        .expect("valid loopback fixture");
     drop((peer, client));
     denied(
         net.listen(local(), &cert, key.clone()),
@@ -72,29 +89,37 @@ async fn listener_and_detached_streams_hold_the_same_budget() {
         ErrorKind::WouldBlock,
     );
     drop(writer);
-    let extra = net.listen(local(), &cert, key.clone()).unwrap();
+    let extra = net
+        .listen(local(), &cert, key.clone())
+        .expect("valid loopback fixture");
     denied(
         net.listen(local(), &cert, key.clone()),
         ErrorKind::WouldBlock,
     );
     drop(reply);
-    net.listen(local(), &cert, key).unwrap();
+    net.listen(local(), &cert, key)
+        .expect("valid loopback fixture");
     drop(extra);
 }
 
 #[tokio::test]
 async fn canceled_accept_and_failed_construction_release_slots() {
-    let id = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let id = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])
+        .expect("valid loopback fixture");
     let cert = [id.cert.der().to_vec()];
     let key = id.signing_key.serialize_der();
     let net = Network::new(NetGrant::loopback(2), Limits::default());
-    let listener = net.listen(local(), &cert, key.clone()).unwrap();
+    let listener = net
+        .listen(local(), &cert, key.clone())
+        .expect("valid loopback fixture");
     assert!(
         tokio::time::timeout(Duration::from_millis(10), listener.accept())
             .await
             .is_err()
     );
     denied(net.listen(local(), &[], vec![]), ErrorKind::InvalidInput);
-    let _other = net.listen(local(), &cert, key).unwrap();
+    let _other = net
+        .listen(local(), &cert, key)
+        .expect("valid loopback fixture");
     denied(listener.accept().await, ErrorKind::WouldBlock);
 }

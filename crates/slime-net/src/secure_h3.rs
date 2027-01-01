@@ -5,6 +5,10 @@
 //! Create and use endpoints inside a Tokio runtime with I/O and time enabled.
 //! Reuse a client session for requests to the same HTTPS authority.
 
+mod grant;
+use grant::Lease;
+pub use grant::{Listener, Network};
+
 use bytes::{Buf, Bytes};
 use http::{uri::Authority, HeaderMap, Request, Response};
 use quinn::{
@@ -148,6 +152,7 @@ impl Client {
                 driver.wait_idle().await;
             });
             Ok(ClientSession {
+                lease: None,
                 sender,
                 authority,
                 limits: self.limits,
@@ -161,6 +166,7 @@ impl Client {
 /// Clone a session to multiplex requests without another handshake.
 #[derive(Clone)]
 pub struct ClientSession {
+    lease: Lease,
     sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     authority: Authority,
     limits: Limits,
@@ -257,6 +263,7 @@ async fn before<T>(
 
 /// A backpressured body. A read error invalidates this stream, never converts to EOF.
 pub struct BodyReader {
+    _lease: Lease,
     stream: Option<Input>,
     budget: Budget,
     deadline: Instant,
@@ -265,8 +272,9 @@ pub struct BodyReader {
 }
 
 impl BodyReader {
-    fn new(stream: Input, budget: Budget, deadline: Instant) -> Self {
+    fn new(stream: Input, budget: Budget, deadline: Instant, lease: Lease) -> Self {
         Self {
+            _lease: lease,
             stream: Some(stream),
             budget,
             deadline,
@@ -335,6 +343,7 @@ impl BodyReader {
 
 /// Send body chunks under QUIC flow control. Call finish to commit end of stream.
 pub struct BodyWriter {
+    _lease: Lease,
     stream: Option<Output>,
     budget: Budget,
     deadline: Instant,
@@ -392,6 +401,7 @@ fn response_budget<T>(r: &Response<T>, head: bool, limit: usize) -> io::Result<B
 
 /// A pending response may be read while the request is still uploading.
 pub struct PendingResponse {
+    lease: Lease,
     stream: h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
     deadline: Instant,
     head: bool,
@@ -415,10 +425,14 @@ impl PendingResponse {
                     .map_err(io::Error::other)?;
             }
             let budget = response_budget(&response, self.head, self.limit)?;
-            Ok(
-                response
-                    .map(|_| BodyReader::new(Input::Client(self.stream), budget, self.deadline)),
-            )
+            Ok(response.map(|_| {
+                BodyReader::new(
+                    Input::Client(self.stream),
+                    budget,
+                    self.deadline,
+                    self.lease,
+                )
+            }))
         })
         .await
     }
@@ -449,11 +463,13 @@ impl ClientSession {
         let (tx, rx) = stream.split();
         Ok((
             BodyWriter {
+                _lease: self.lease.clone(),
                 stream: Some(Output::Client(tx)),
                 budget,
                 deadline,
             },
             PendingResponse {
+                lease: self.lease.clone(),
                 stream: rx,
                 deadline,
                 head,
@@ -532,6 +548,7 @@ impl Server {
                 .await
                 .map_err(io::Error::other)?;
             Ok(ServerSession {
+                lease: None,
                 connection,
                 limits: self.limits,
             })
@@ -543,12 +560,14 @@ impl Server {
 
 /// The accepted peer. Keep polling requests while processing earlier replies.
 pub struct ServerSession {
+    lease: Lease,
     connection: h3::server::Connection<h3_quinn::Connection, Bytes>,
     limits: Limits,
 }
 
 /// The response half of a single HTTP/3 request, with an absolute deadline.
 pub struct Reply {
+    lease: Lease,
     stream: h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
     deadline: Instant,
     head: bool,
@@ -568,13 +587,16 @@ impl ServerSession {
             let budget = Budget::new(request.headers(), self.limits.body, false)?;
             let head = request.method() == http::Method::HEAD;
             let reply = Reply {
+                lease: self.lease.clone(),
                 stream: tx,
                 deadline,
                 head,
                 limit: self.limits.body,
             };
             Ok(Some((
-                request.map(|_| BodyReader::new(Input::Server(rx), budget, deadline)),
+                request.map(|_| {
+                    BodyReader::new(Input::Server(rx), budget, deadline, self.lease.clone())
+                }),
                 reply,
             )))
         })
@@ -609,6 +631,7 @@ impl Reply {
         })
         .await?;
         Ok(BodyWriter {
+            _lease: self.lease,
             stream: Some(Output::Server(self.stream)),
             budget,
             deadline: self.deadline,
