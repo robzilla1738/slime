@@ -96,6 +96,25 @@ class BufferLifetime(unittest.TestCase):
             }
         """)
 
+    def test_selected_view_temporary(self):
+        self.check_balance("""
+            fn own() -> String { String.from("selected owner") }
+            fn verify(s: str) -> bool { s == "selected owner" }
+            fn choose(keep: bool) -> bool {
+                verify(if keep { own().as_str() } else { "constant" })
+            }
+            pub fn main() {
+                assert choose(true)
+                assert !choose(false)
+                let choice = 3i32
+                assert verify(match choice {
+                    1i32 => "unused",
+                    3i32 => { own().as_str() }
+                    _ => "otherwise",
+                })
+            }
+        """)
+
     def test_empty_buffers(self):
         self.check_balance("""
             pub fn main() {
