@@ -1408,3 +1408,85 @@ test "spare room" {
     assert!(run.check_ok);
     assert_eq!(run.tests_failed, 1);
 }
+
+#[test]
+fn blood_byte_views_overlap_and_transactional_errors() {
+    let source = r#"namespace parts
+@derive(Eq, Copy)
+pub enum Problem { Aborted }
+
+priv fn rewrite(mut bytes: [u8]) {
+    std.bytes.store_u32_le_slice(mut bytes, 0, 0x40302010u32)
+    std.bytes.store_u16_le_slice(mut bytes, 1, std.bytes.load_u16_le(bytes, 0))
+}
+
+priv fn emit(mut out: Vec<u8>, reject: bool) -> u64 fails { Problem } {
+    let count = out.write_spare_u8(6) { mut writer =>
+        writer.push_bytes(b"xy")
+        writer.copy_within(2, 4)
+        if reject { fail Problem.Aborted }
+    }
+    count
+}
+
+test "bounded views preserve the unborrowed prefix and suffix" {
+    let out = Vec.from_fn<u8>(6) { i => (250 + i).to_u8() }
+    let snapshot = out.slice(1, 5)
+    rewrite(mut out.slice_mut(1, 5))
+    assert std.bytes.eq(out, [250u8, 16, 16, 32, 64, 255])
+    assert std.bytes.eq(snapshot, [251u8, 252, 253, 254])
+    out.copy_within(2, 0, 4)
+    assert std.bytes.eq(out, [250u8, 16, 250, 16, 16, 32])
+}
+test "spare writers copy forward and roll back on failure" {
+    let out: Vec<u8> = Vec.with_capacity(16)
+    out.push(7)
+    let rejected = try emit(mut out, true)
+    assert rejected is .Err(.Aborted)
+    assert out.len() == 1 && out[0] == 7
+    assert emit(mut out, false)? == 6
+    assert std.bytes.eq(out.view_of()[1..], b"xyxyxy")
+}
+"#;
+    let dir = source_tree("parts", &[
+        ("package.blood", "Package { name: \"parts\", caps: [] }\n"),
+        ("parts.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 2);
+}
+
+#[test]
+fn blood_zeroed_writes_commit_initialized_prefix_and_translated_indices() {
+    let source = r#"namespace writes
+@budget(max_heap_allocs: 0)
+pub fn warm(mut out: Vec<u8>, n: u64) -> u64 needs { std.test.Asserts } {
+    out.write_zeroed_u8(n) { mut dst =>
+        assert dst.len() == n
+        for i in 0..n { assert dst[i] == 0 }
+        dst[0] = 0x11
+        dst[n - 2] = 0x70
+        n - 1
+    }
+}
+test "short write" {
+    let out: Vec<u8> = Vec.with_capacity(8)
+    out.push(4)
+    assert warm(mut out, 4) == 3
+    assert std.bytes.eq(out, [4u8, 17, 0, 112])
+    let middle = out.slice_mut(1, 3)
+    middle[1] = 31
+    assert out[2] == 31
+}
+"#;
+    let dir = source_tree("writes", &[
+        ("package.blood", "Package { name: \"writes\", caps: [] }\n"),
+        ("writes.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
