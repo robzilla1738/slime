@@ -2313,8 +2313,8 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     if ell != count { ctx.diags.push(diag_new("E0309", "wrong table constructor arity", est, een)) }
                     if ell == 1u32 {
                         let capacity = check_expr(prog, ast, mut ctx, ast.call_args[els.to_usize()].value, "usize")
-                        if !tys_compatible(prog, "usize", capacity.as_str()) {
-                            ctx.diags.push(diag_new("E0301", "table capacity must be usize", est, een))
+                        if capacity != "u32" && !tys_compatible(prog, "usize", capacity.as_str()) {
+                            ctx.diags.push(diag_new("E0301", "table capacity must be usize or u32", est, een))
                         }
                     }
                     set_expr_ty(mut ctx, ea, "table")
