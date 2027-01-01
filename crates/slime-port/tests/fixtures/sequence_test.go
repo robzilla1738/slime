@@ -43,3 +43,34 @@ func TestCarry(t *testing.T) {
 		t.Fatal("expected wrapping arithmetic and old right-hand values")
 	}
 }
+
+func Spin(n int32) (out int32) {
+	var a, b, c int32 = 3, 5, 7
+	for n > 0 {
+		a, b, c = c, a+b, b
+		n--
+	}
+	out = 100*a + 10*b + c
+	return
+}
+
+func group(n int32) int32 {
+	var (
+		zero, other int32
+		x, y        = carry(250, 18)
+		_, z        = carry(5, 0)
+	)
+	if zero != 0 || other != 0 || x != 12 || y != 250 || z != 5 {
+		return -1
+	}
+	{
+		var n, prev int32 = 7, n
+		return 100*n + prev
+	}
+}
+
+func TestGrouped(t *testing.T) {
+	if Spin(0) != 357 || Spin(1) != 785 || group(12) != 712 {
+		t.Fatal("incorrect grouped var declaration")
+	}
+}

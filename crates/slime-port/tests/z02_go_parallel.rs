@@ -26,6 +26,13 @@ fn parallel_assignments_and_named_returns_preserve_values_and_types() {
         module.diagnostics,
         module.slime_source
     );
+    for call in ["carry(250u8, 18u8)", "carry(5u8, 0u8)"] {
+        assert_eq!(
+            module.slime_source.matches(call).count(),
+            1,
+            "{call} should run once"
+        );
+    }
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("sequence.slime");
     fs::write(&path, &module.slime_source).expect("write Slime");
     let slime = std::env::var_os("SLIME_BIN")
@@ -49,7 +56,7 @@ fn parallel_assignments_and_named_returns_preserve_values_and_types() {
         .expect("slime test");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        out.status.success() && stdout.contains("2 passed"),
+        out.status.success() && stdout.contains("3 passed"),
         "{}\n{stdout}\n{}",
         module.slime_source,
         String::from_utf8_lossy(&out.stderr)
