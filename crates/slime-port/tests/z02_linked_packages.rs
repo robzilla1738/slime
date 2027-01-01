@@ -5099,3 +5099,28 @@ pub fn transfer<T:std.Portable>(move value:T)->bool {true}
         "{code}"
     );
 }
+
+#[test]
+fn blood_chunk_callbacks_retain_a_review_obligation_for_cross_row_access() {
+    let source = r#"namespace boundary_rows
+pub fn broadcast(mut rows:[u64]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut<u64>(mut rows,2u64,{ g:u64, mut part:[u64] => {
+        let first=part[0u64]
+        for value in mut part {value=first+g}
+    } })
+}
+"#;
+    let dir = source_tree(
+        "boundary_rows",
+        &[
+            ("package.blood", "Package { name: \"boundary_rows\", caps: [.Scheduler] }\n"),
+            ("edge.blood", source),
+        ],
+    );
+    let report = port_package(
+        SourceLang::Blood, &dir, &dir.with_extension("out"), &PortOptions::default()
+    ).expect("translation report");
+    assert_eq!(report.parse_errors, 0);
+    assert_eq!(report.prod_fns_clean, 0);
+    assert_eq!(report.diag_counts.get("M_BLOOD_WORKER"), Some(&1));
+}
