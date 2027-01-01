@@ -46,8 +46,25 @@ impl<'a> MirLowerCtx<'a> {
             }
             _ => return Operand::Const(ConstValue::Unit),
         };
-        let args = args.unwrap_or(&[]);
-        let operands = self.lower_ordered_values(bc, args.iter().map(|arg| &arg.value), None);
+        self.lower_enum_payload(bc, eid, vidx, args.unwrap_or_default(), span)
+    }
+
+    // Shorthand and qualified constructors must coerce to the same
+    // instantiated payload while retaining left-to-right evaluation.
+    pub(crate) fn lower_enum_payload(
+        &mut self,
+        bc: &mut BodyCtx,
+        eid: EnumId,
+        vidx: u32,
+        args: &[HirCallArg],
+        span: MirSpan,
+    ) -> Operand {
+        let types = self.module.enums[eid.index()].variants[vidx as usize].payload.clone();
+        if types.len() != args.len() {
+            return self.unsupported_value(span, "enum constructor payload count mismatch");
+        }
+        let values = args.iter().map(|arg| &arg.value);
+        let operands = self.lower_ordered_values(bc, values, Some(&types));
         let tmp = bc.new_temp(Type::Enum(eid), span);
         bc.emit(Statement::Assign {
             place: Place::local(tmp),
@@ -210,7 +227,7 @@ impl<'a> MirLowerCtx<'a> {
                     return self.unsupported_value(span, "missing concrete struct type");
                 };
                 let declared = self.hir.structs[did].fields.clone();
-                let ops = self.named_operands(bc, &declared, fields, Some(sid), rest);
+                let ops = self.named_operands(bc, &declared, fields, AggregateKind::Struct(sid), rest);
                 if bc.terminated { return Operand::Const(ConstValue::Unit); }
                 let tmp = bc.new_temp(Type::Struct(sid), span);
                 bc.emit(Statement::Assign {
@@ -228,7 +245,9 @@ impl<'a> MirLowerCtx<'a> {
                     return self.unsupported_value(span, "missing concrete enum type");
                 };
                 let ops = match &self.hir.enums[enum_did].variants[*vidx].kind {
-                    HirVariantKind::Struct(declared) => self.named_operands(bc, &declared.clone(), fields, None, rest),
+                    HirVariantKind::Struct(declared) => self.named_operands(
+                        bc, &declared.clone(), fields, AggregateKind::Enum { enum_id: eid, variant: *vidx as u32 }, rest,
+                    ),
                     _ => Vec::new(),
                 };
                 if bc.terminated { return Operand::Const(ConstValue::Unit); }

@@ -775,20 +775,7 @@ impl<'a> MirLowerCtx<'a> {
                 .and_then(|decl| decl.variants.iter().position(|v| v.name == method))
             {
                 if let Some(eid) = self.enum_for_expr(call_hir_id) {
-                    let ops: Vec<Operand> = args.iter().map(|a| self.lower_expr(bc, &a.value)).collect();
-                    let tmp = bc.new_temp(Type::Enum(eid), span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(tmp),
-                        rvalue: Rvalue::Aggregate {
-                            kind: AggregateKind::Enum {
-                                enum_id: eid,
-                                variant: vidx as u32,
-                            },
-                            operands: ops,
-                        },
-                        span,
-                    });
-                    return self.read_place_op(&bc.func, Place::local(tmp));
+                    return self.lower_enum_payload(bc, eid, vidx as u32, args, span);
                 }
             }
             if let Some(&mid) = self.resolve_method_def_id(*did, method, call_hir_id) {

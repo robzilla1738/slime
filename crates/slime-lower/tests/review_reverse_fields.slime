@@ -1,0 +1,16 @@
+@copy
+enum Token { Missing, Row { start: u64, bytes: [u8] } }
+
+fn packed(input: [u8]) -> Token from input {
+    Token.Row { bytes: input, start: 1024u64 }
+}
+
+pub fn main() -> i32 {
+    let bytes = [251u8, 33u8, 9u8]
+    let sample: Token = Token.Row { bytes: bytes, start: 1024u64 }
+    let copy = sample
+    if sample != packed(bytes) { return 1i32 }
+    let Token.Row { start, bytes } = copy else { return 2i32 }
+    if start != 1024u64 || bytes.len() != 3usize || bytes[1usize] != 33u8 { return 3i32 }
+    0i32
+}

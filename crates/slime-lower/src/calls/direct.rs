@@ -272,52 +272,20 @@ impl<'a> MirLowerCtx<'a> {
                     let ty = self.lower_checked_ty(&Ty::from_builtin(*sym, vec![]).expect("vector type"));
                     return self.construct_vector(bc, ty, args, span);
                 }
-                BuiltinSym::Some => {
-                    let [a0] = args else {
-                        return self.unsupported_value(span, "Some expects 1 argument");
+                BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err => {
+                    let (eid, variant) = match self.check.expr_types.get(&call_hir_id).cloned() {
+                        Some(Ty::Option(inner)) if *sym == BuiltinSym::Some => {
+                            let ty = self.lower_checked_ty(&inner);
+                            (self.ensure_option_enum(ty), 1)
+                        }
+                        Some(Ty::Result(ok, err)) if *sym != BuiltinSym::Some => {
+                            let ok = self.lower_checked_ty(&ok);
+                            let err = self.lower_checked_ty(&err);
+                            (self.ensure_result_enum(ok, err), u32::from(*sym == BuiltinSym::Err))
+                        }
+                        _ => return self.unsupported_value(span, "missing option or result type"),
                     };
-                    let v = self.lower_expr(bc, &a0.value);
-                    let vt = self.operand_ty(&bc.func, &v);
-                    let eid = self.ensure_option_enum(vt);
-                    let tmp = bc.new_temp(Type::Enum(eid), span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(tmp),
-                        rvalue: Rvalue::Aggregate {
-                            kind: AggregateKind::Enum { enum_id: eid, variant: 1 },
-                            operands: vec![v],
-                        },
-                        span,
-                    });
-                    return self.read_place_op(&bc.func, Place::local(tmp));
-                }
-                BuiltinSym::Ok | BuiltinSym::Err => {
-                    let is_ok = *sym == BuiltinSym::Ok;
-                    let [a0] = args else {
-                        return self.unsupported_value(
-                            span,
-                            if is_ok { "Ok expects 1 argument" } else { "Err expects 1 argument" },
-                        );
-                    };
-                    let v = self.lower_expr(bc, &a0.value);
-                    let (ok_ty, err_ty) = match self.check.expr_types.get(&call_hir_id) {
-                        Some(Ty::Result(o, e)) => (self.lower_checked_ty(o), self.lower_checked_ty(e)),
-                        _ if is_ok => (self.operand_ty(&bc.func, &v), Type::I32),
-                        _ => (Type::I32, self.operand_ty(&bc.func, &v)),
-                    };
-                    let eid = self.ensure_result_enum(ok_ty, err_ty);
-                    let tmp = bc.new_temp(Type::Enum(eid), span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(tmp),
-                        rvalue: Rvalue::Aggregate {
-                            kind: AggregateKind::Enum {
-                                enum_id: eid,
-                                variant: if is_ok { 0 } else { 1 },
-                            },
-                            operands: vec![v],
-                        },
-                        span,
-                    });
-                    return self.read_place_op(&bc.func, Place::local(tmp));
+                    return self.lower_enum_payload(bc, eid, variant, args, span);
                 }
                 BuiltinSym::FnDot => {
                     let [a0, a1] = args else {
