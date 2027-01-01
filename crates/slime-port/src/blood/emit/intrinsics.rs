@@ -171,6 +171,8 @@ impl BloodCtx<'_> {
                 "popcount" | "alignr" | "load" | "splat" | "swizzle" | "load_slice" | "widen_u8"
                 | "max" | "select" | "from_array",
             ) => Some(format!("_Blood_{}", class.strip_prefix("std.simd.")?)),
+            ("std.bytes", "count_byte") => Some("u64".into()),
+            ("std.bytes", "find_any2" | "rfind_byte") => Some("Option<u64>".into()),
             ("std.tape", "fresh" | "fresh_biased") => Some("_BloodTape".into()),
             (_, "pick" | "uint_span" | "bool") if self.infer_expr_type(owner).as_deref() == Some("_BloodTape") => {
                 Some(if method == "bool" { "bool" } else { "u64" }.into())
@@ -1291,6 +1293,15 @@ impl BloodCtx<'_> {
             }
             (ty, "copy_within", _) if ty.starts_with("Vec<") => {
                 self.bytes_method(owner, method, args)
+            }
+            ("Vec<u8>", "push_u64", [value]) => {
+                self.required.insert("std.io.fmt_u64".into(), "_blood_fmt_u64".into());
+                self.declare("push_u64","fn _blood_push_u64(mut dst: Vec<u8>, value: u64) {
+    let mut buf = [0u8; 20]
+    let length = _blood_fmt_u64(value, mut buf, 0usize).unwrap()
+    for i in 0usize..length { dst.push(buf[i]) }
+}");
+                Some(format!("_blood_push_u64(mut {}, {})", self.render_expr(owner,None), self.render_expr(&value.2,Some("u64"))))
             }
             ("Vec<u8>", _, _) => {
                 let operation = match method {

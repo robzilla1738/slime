@@ -443,13 +443,13 @@ impl BloodCtx<'_> {
         }
         if matches!(
             method.as_str(),
-            "find_index" | "any" | "view_of" | "view_of_mut"
+            "find_index" | "any" | "view_of" | "view_of_mut" | "eq"
         ) {
             let ty = self.infer_expr_type(receiver)?;
             if ty.starts_with('[') || ty.starts_with("Vec<") {
                 return match method.as_str() {
                     "find_index" => Some("Option<u64>".into()),
-                    "any" => Some("bool".into()),
+                    "any" | "eq" => Some("bool".into()),
                     _ => ty
                         .strip_prefix("Vec<")?
                         .strip_suffix('>')
@@ -494,12 +494,59 @@ impl BloodCtx<'_> {
                 ));
             }
         }
-        if matches!(method, "swap_remove" | "find_index" | "any" | "to_vec") {
+        if matches!(method, "swap_remove" | "find_index" | "any" | "to_vec" | "eq" | "remove_copy" | "insert_copy" | "append_copy") {
             let ty = self.infer_expr_type(receiver)?;
             let vector = ty.starts_with("Vec<");
             if vector || ty.starts_with('[') {
                 let base = self.render_expr(receiver, None);
                 match (method, args) {
+                    ("eq", [other]) => {
+                        let element = if vector {
+                            ty.strip_prefix("Vec<")?.strip_suffix('>')?
+                        } else {
+                            ty.strip_prefix('[')?.strip_suffix(']')?.split(';').next()?
+                        };
+                        let slice = format!("[{element}]");
+                        let rhs = self.render_expr(&other.2, Some(&slice));
+                        let lhs = if vector { format!("{base}.as_slice()") } else { base };
+                        if element == "u8" {
+                            self.declare_bytes_eq();
+                            return Some(format!("_blood_bytes_eq({lhs}, {rhs})"));
+                        }
+                        self.declare_slice_eq();
+                        return Some(format!("_blood_eq_slice({lhs}, {rhs})"));
+                    }
+                    ("append_copy", [other]) if vector => {
+                        self.declare("append_copy","fn _blood_append_copy<T: Copy>(mut dst: Vec<T>, src: Vec<T>) {
+    if src.len() == 0usize { return }
+    dst.reserve(src.len())
+    for i in 0usize..src.len() { dst.push(src[i]) }
+}");
+                        return Some(format!("_blood_append_copy(mut {base}, {})",self.render_expr(&other.2, Some(&ty))));
+                    }
+                    ("remove_copy", [at]) if vector => {
+                        self.standard_error("std.NotFound");
+                        self.declare("remove_copy","fn _blood_remove_copy<T: Copy>(mut v: Vec<T>, i: u64) -> Result<T,NotFound> {
+    if i >= v.len().to_u64() { return Err(NotFound {}) }
+    let mut pos = i.to_usize()
+    while pos + 1usize < v.len() {
+        v.swap(pos, pos + 1usize)
+        pos += 1usize
+    }
+    Ok(v.pop().unwrap())
+}");
+                        return Some(format!("_blood_remove_copy(mut {base}, {})",self.render_expr(&at.2, Some("u64"))));
+                    }
+                    ("insert_copy", [at,value]) if vector => {
+                        self.standard_error("std.NotFound");
+                        self.declare("insert_copy","fn _blood_insert_copy<T: Copy>(mut v: Vec<T>, i: u64, x: T) -> Result<(),NotFound> {
+    if i > v.len().to_u64() { return Err(NotFound {}) }
+    v.insert(i.to_usize(), x)
+    Ok(())
+}");
+                        let elem = ty.strip_prefix("Vec<")?.strip_suffix('>')?;
+                        return Some(format!("_blood_insert_copy(mut {base}, {}, {})",self.render_expr(&at.2, Some("u64")),self.render_expr(&value.2, Some(elem))));
+                    }
                     ("swap_remove", [at]) if vector => {
                         self.standard_error("std.NotFound");
                         self.declare("swap_remove","fn _blood_swap_remove<T>(mut v: Vec<T>, i: u64) -> Result<T,NotFound> {
