@@ -786,15 +786,13 @@ impl<'a> FnEmitter<'a> {
                 )?;
             }
             Statement::Swap { a, b, .. } => {
-                let (pa, ta) = self.emit_place_ptr(a)?;
-                let (pb, _) = self.emit_place_ptr(b)?;
-                let lty = llvm_type(self.m, &ta);
-                let va = self.next_tmp();
-                let vb = self.next_tmp();
-                let _ = writeln!(self.out, "  {va} = load {lty}, ptr {pa}");
-                let _ = writeln!(self.out, "  {vb} = load {lty}, ptr {pb}");
-                let _ = writeln!(self.out, "  store {lty} {vb}, ptr {pa}");
-                let _ = writeln!(self.out, "  store {lty} {va}, ptr {pb}");
+                let (pa, ta, sa) = self.resolve_place_shaped(a, view::Access::Exchange, &mut None)?;
+                let (pb, tb, sb) = self.resolve_place_shaped(b, view::Access::Exchange, &mut None)?;
+                let va = self.load_resolved(a, &pa, &ta, sa, false);
+                let vb = self.load_resolved(b, &pb, &tb, sb, false);
+                self.store_place(a, &pa, &ta, &vb);
+                self.store_place(b, &pb, &tb, &va);
+                self.finish_writes(false);
             }
             Statement::TablePairMut {
                 table,

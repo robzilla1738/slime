@@ -1,0 +1,68 @@
+// Exercise storage conversions on both sides of a swap across disjoint
+// slice loans. The other fields must retain their original values.
+@copy
+struct Pixel { red: u8, green: u8, blue: u8, tag: u32 }
+
+fn exchange(mut first: Pixel, mut second: Pixel) {
+    swap(mut first.red, mut second.blue)
+}
+
+fn cross(mut items: [Pixel]) {
+    match items.split_at_mut(2usize) {
+        Some((mut left, mut right)) => {
+            exchange(mut left[1usize], mut right[0usize])
+            left.swap(0usize, 1usize)
+            right.swap(1usize, 0usize)
+        },
+        None => { assert false },
+    }
+}
+
+fn cross_fields() {
+    let mut pixels = [
+        Pixel { red: 1u8, green: 255u8, blue: 3u8, tag: 0x10203040u32 },
+        Pixel { red: 128u8, green: 5u8, blue: 6u8, tag: 0x50607080u32 },
+        Pixel { red: 7u8, green: 8u8, blue: 0u8, tag: 0x90a0b0c0u32 },
+        Pixel { red: 10u8, green: 11u8, blue: 12u8, tag: 0xd0e0f000u32 },
+    ]
+    cross(mut pixels)
+    assert pixels[1usize].green == 255u8 && pixels[2usize].red == 10u8
+    assert pixels[0usize].red == 0u8 && pixels[3usize].blue == 128u8
+    assert pixels[0usize].green == 5u8 && pixels[0usize].blue == 6u8
+    assert pixels[3usize].red == 7u8 && pixels[3usize].green == 8u8
+    assert pixels[0usize].tag == 0x50607080u32 && pixels[1usize].tag == 0x10203040u32
+    assert pixels[2usize].tag == 0xd0e0f000u32 && pixels[3usize].tag == 0x90a0b0c0u32
+}
+
+fn signed_lanes() {
+    let mut v: Vec<i16> = Vec.new()
+    v.push(91i16)
+    v.push(-32767i16)
+    v.push(257i16)
+    v.push(17i16)
+    v.swap(1usize, 2usize)
+    assert v[0usize] == 91i16 && v[3usize] == 17i16
+    assert v[1usize] == 257i16 && v[2usize] == -32767i16
+}
+
+fn move_edges(mut bytes: [u8]) {
+    bytes.swap(0usize, bytes.len() - 1usize)
+    bytes.swap(1usize, 2usize)
+    bytes.swap(2usize, 2usize)
+}
+
+fn interior_slice() {
+    let mut bytes = [55u8, 254u8, 7u8, 13u8, 89u8, 2u8, 66u8]
+    move_edges(mut bytes[1usize..6usize])
+    assert bytes[0usize] == 55u8 && bytes[6usize] == 66u8
+    assert bytes[1usize] == 2u8 && bytes[5usize] == 254u8
+    assert bytes[2usize] == 13u8 && bytes[3usize] == 7u8 && bytes[4usize] == 89u8
+}
+
+
+pub fn main() -> i32 {
+    cross_fields()
+    signed_lanes()
+    interior_slice()
+    0i32
+}

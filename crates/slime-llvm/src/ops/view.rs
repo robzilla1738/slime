@@ -44,6 +44,7 @@ pub(crate) enum Access {
     Read,
     Write,
     BorrowMut,
+    Exchange,
     Array,
 }
 
@@ -181,10 +182,10 @@ impl FnEmitter<'_> {
         ptr: &str,
         ty: &Type,
     ) {
+        if matches!(access, Access::BorrowMut | Access::Exchange) && ty != &write.element {
+            write.projection = Some((ptr.into(), llvm_type(self.m, ty)));
+        }
         if access == Access::BorrowMut {
-            if ty != &write.element {
-                write.projection = Some((ptr.into(), llvm_type(self.m, ty)));
-            }
             self.borrow_writes.push(write);
         } else {
             self.direct_writes.push(write);
