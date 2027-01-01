@@ -99,6 +99,17 @@ class CopyBounds(unittest.TestCase):
                             self.assertGreater(run.returncode, 0)
                             self.assertIn("E0403", [d["code"] for d in diagnostics])
 
+    def test_generic_shadows_nominal(self):
+        self.check("""
+            @copy
+            struct T { x: i32 }
+            fn read<T>(mut data: Vec<T>, x: T) -> T {
+                let old = data[0usize]
+                data[0usize] = x
+                old
+            }
+        """, "E0403")
+
     def test_invalid_float_cast(self):
         self.check("pub fn main() { println((-128.25f64).to_i8()) }", "E0310")
 
