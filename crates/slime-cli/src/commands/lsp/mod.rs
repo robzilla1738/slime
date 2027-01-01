@@ -7,7 +7,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     name: r##"lsp"##,
     about: r##"Run Slime LSP 3.17 server over stdio"##,
     help: &[
-        HelpBlock { order: 128, text: r##"  lsp                                            Run Slime LSP 3.17 server over stdio"## },
+        HelpBlock { order: 130, text: r##"  lsp                                            Run Slime LSP 3.17 server over stdio"## },
     ],
     options: &[
     ],

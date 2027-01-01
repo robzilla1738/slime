@@ -6,7 +6,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     name: r##"doc"##,
     about: r##"Generate docs with effects, growth, allocation, and runnable examples"##,
     help: &[HelpBlock {
-        order: 37,
+        order: 38,
         text: r##"  doc <file|dir|slime.toml> [--out DIR] [--check-examples] [--json]  Generate API docs and verify examples"##,
     }],
     options: &[
