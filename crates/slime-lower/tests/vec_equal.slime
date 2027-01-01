@@ -1,0 +1,16 @@
+fn build(x:u32) -> Vec<u32> {
+    let mut out:Vec<u32> = Vec.new()
+    out.push(x)
+    out
+}
+pub fn main() -> i32 {
+    if build(3u32) != build(3u32) || build(4u32) == build(3u32) { return 1i32 }
+    let mut a = build(7u32)
+    if a != [7u32] || [7u32] != a { return 2i32 }
+    let b: Vec<u8> = [255u8, 1u8, 2u8]
+    let c: Vec<u8> = [255u8, 1u8, 3u8]
+    if b == c || b != [255u8, 1u8, 2u8] { return 3i32 }
+    a.push(42u32)
+    if a == build(7u32) { return 4i32 }
+    0i32
+}
