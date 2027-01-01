@@ -1093,3 +1093,44 @@ describe("label", () => {
     run(&dir, "node", &["--test", "labels.test.ts"]);
     check(SourceLang::TypeScript, &dir, 2, 1, 5);
 }
+
+#[test]
+fn typescript_checked_calls_preserve_strings_special_numbers_and_failures() {
+    let dir = source_tree(
+        "scalar_contracts",
+        &[
+            ("package.json", r#"{"name":"tagged","version":"1.0.0","type":"module"}"#),
+            ("measure.ts", r#"
+export function measure(input: number | string): number | string {
+    if (typeof input === 'string') { return input + ":" + input.length; }
+    if (input < 0) { throw new Error("negative"); }
+    return input;
+}
+"#),
+            ("measure.test.ts", r#"
+import { it } from "node:test";
+import assert from "node:assert";
+import { measure } from "./measure.ts";
+it("scalars", () => {
+    assert.strictEqual(measure("🎯x"), "🎯x:3");
+    assert.strictEqual(measure(-0), -0);
+    assert.strictEqual(measure(NaN), NaN);
+    assert.throws(() => { measure(-2); });
+});
+"#),
+        ],
+    );
+    run(&dir, "node", &["--test", "measure.test.ts"]);
+    check(SourceLang::TypeScript, &dir, 2, 1, 1);
+    fs::write(dir.join("measure.test.ts"), r#"
+import { it } from "node:test";
+import assert from "node:assert";
+import { measure } from "./measure.ts";
+it("wrong sign", () => { assert.strictEqual(measure(-0), 0); });
+it("missing exception", () => { assert.throws(() => { measure(42); }); });
+"#).unwrap();
+    let opts = PortOptions { verify_with_slime: Some(compiler()), ..Default::default() };
+    let report = port_package(SourceLang::TypeScript, &dir, &dir.with_extension("negative"), &opts)
+        .expect("negative package");
+    assert_eq!(report.slime_check.unwrap().tests_failed, 2);
+}
