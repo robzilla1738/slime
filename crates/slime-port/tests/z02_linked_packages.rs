@@ -5124,3 +5124,26 @@ pub fn broadcast(mut rows:[u64]) needs { std.tasks.Tasks } {
     assert_eq!(report.prod_fns_clean, 0);
     assert_eq!(report.diag_counts.get("M_BLOOD_WORKER"), Some(&1));
 }
+
+#[test]
+fn blood_path_literals() {
+    let source = r###"namespace path_literals
+pub fn key()->str {r#"this "quoted" \path\name"#}
+test "hash delimiters and raw paths do not interpolate" {
+    let dir=r"data\root\"
+    assert dir=="data\\root\\"
+    assert key()=="this \"quoted\" \\path\\name"
+}
+"###;
+    let dir = source_tree(
+        "path_literals",
+        &[
+            ("package.blood", "Package { name: \"path_literals\", caps: [] }\n"),
+            ("path_literals.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
