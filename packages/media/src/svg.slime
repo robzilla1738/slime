@@ -949,6 +949,150 @@ fn apply_filter_to_layer(mut buf: Vec<u8>, w: usize, h: usize, blur_std: f32, ha
     }
 }
 
+// Use half-open event ranges instead of copying XML nodes or pixel buffers for
+// each reference. A duplicate ID cannot be chosen as an unambiguous target.
+struct SvgIndex {
+    ids: Map<String, usize>,
+    ends: Vec<usize>,
+}
+
+fn index_svg(events: [XmlEvent], limit: usize) -> Result<SvgIndex, MediaError> {
+    let mut ids: Map<String, usize> = Map.new()
+    let mut ends: Vec<usize> = Vec.new()
+    let mut open: Vec<usize> = Vec.new()
+    let mut count = 0usize
+    let mut i = 0usize
+    while i < events.len() {
+        ends.push(i + 1usize)
+        match events[i] {
+            .StartElem { name: _, attrs, self_closing } => {
+                if count >= limit { return Err(media_err(.LimitExceeded, i, 852u32)) }
+                count += 1usize
+                if let Some(id) = find_attr(attrs.as_slice(), "id") {
+                    let target = if ids.contains_key(id.as_str()) { events.len() } else { i }
+                    ids.insert(id, target)
+                }
+                if !self_closing { open.push(i) }
+            }
+            .EndElem { name: _ } => {
+                match open.pop() {
+                    Some(start) => { ends[start] = i + 1usize }
+                    None => { return Err(media_err(.InvalidData, i, 870u32)) }
+                }
+            }
+            .Text(_) => {}
+        }
+        i += 1usize
+    }
+    Ok(SvgIndex { ids, ends })
+}
+
+@copy
+struct SvgInstance {
+    start: usize,
+    end: usize,
+    resume: usize,
+    self_closing: bool,
+    width: f32,
+    height: f32,
+    viewport: bool,
+    parent_width: f32,
+    parent_height: f32,
+    inverse: Affine2d,
+}
+
+fn use_target(index: SvgIndex, attrs: [(String, String)], at: usize) -> Result<usize, MediaError> {
+    let href = match find_attr(attrs, "href") {
+        Some(v) => v,
+        None => match find_attr(attrs, "xlink:href") {
+            Some(v) => v,
+            None => { return Err(media_err(.InvalidData, at, 871u32)) }
+        }
+    }
+    let fragment = href.as_str()
+    if fragment.len() < 2usize || !fragment.starts_with("#") {
+        return Err(media_err(.InvalidData, at, 871u32))
+    }
+    match index.ids.get(fragment[1usize..fragment.len()]) {
+        Some(target) => {
+            if target >= index.ends.len() { return Err(media_err(.InvalidData, at, 872u32)) }
+            Ok(target)
+        }
+        None => Err(media_err(.InvalidData, at, 872u32))
+    }
+}
+
+fn use_length(attrs: [(String, String)], name: str, extent: f32, fallback: f32) -> Result<f32, MediaError> {
+    if let Some(raw) = find_attr(attrs, name) {
+        let value = parse_length(raw.as_str())?
+        if value < 0.0f32 && (name == "width" || name == "height") {
+            return Err(media_err(.InvalidDimensions, 0usize, 876u32))
+        }
+        if raw.as_str().ends_with("%") { return Ok(extent * (value / 100.0f32)) }
+        return Ok(value)
+    }
+    Ok(fallback)
+}
+
+fn symbol_viewbox(attrs: [(String, String)], width: f32, height: f32, at: usize) -> Result<Affine2d, MediaError> {
+    let box = match find_attr(attrs, "viewBox") {
+        Some(s) => s,
+        None => { return Ok(affine_identity()) }
+    }
+    let bytes = box.as_str().as_bytes()
+    let (x, p1) = parse_float_at(bytes, 0usize)?
+    let (y, p2) = parse_float_at(bytes, p1)?
+    let (w, p3) = parse_float_at(bytes, p2)?
+    let (h, end) = parse_float_at(bytes, p3)?
+    if w <= 0.0f32 || h <= 0.0f32 || skip_ws(bytes, end) != bytes.len() {
+        return Err(media_err(.InvalidDimensions, at, 873u32))
+    }
+    let policy = match find_attr(attrs, "preserveAspectRatio") {
+        Some(s) => s,
+        None => String.from("xMidYMid")
+    }
+    let s = policy.as_str()
+    let mut sx = width / w
+    let mut sy = height / h
+    let mut dx = 0.0f32
+    let mut dy = 0.0f32
+    if s != "none" {
+        if s.len() < 8usize || !(s.starts_with("xMin") || s.starts_with("xMid") || s.starts_with("xMax")) {
+            return Err(media_err(.InvalidData, at, 874u32))
+        }
+        let tail = s[4usize..s.len()]
+        if !(tail.starts_with("YMin") || tail.starts_with("YMid") || tail.starts_with("YMax")) {
+            return Err(media_err(.InvalidData, at, 874u32))
+        }
+        let mode = s[skip_ws(s.as_bytes(), 8usize)..s.len()]
+        let scale = if mode == "slice" { if sx > sy { sx } else { sy } }
+                    else if mode == "" || mode == "meet" { if sx < sy { sx } else { sy } }
+                    else { return Err(media_err(.InvalidData, at, 874u32)) }
+        sx = scale
+        sy = scale
+        if s.starts_with("xMid") { dx = (width - w * scale) * 0.5f32 }
+        if s.starts_with("xMax") { dx = width - w * scale }
+        if tail.starts_with("YMid") { dy = (height - h * scale) * 0.5f32 }
+        if tail.starts_with("YMax") { dy = height - h * scale }
+    }
+    Ok(Affine2d { a: sx, b: 0.0f32, c: 0.0f32, d: sy, e: dx - x * sx, f: dy - y * sy })
+}
+
+fn inside_viewports(instances: [SvgInstance], x: f32, y: f32) -> bool {
+    let mut i = 0usize
+    while i < instances.len() {
+        let vp = instances[i]
+        if vp.viewport {
+            let (px, py) = affine_apply(vp.inverse, x, y)
+            if !(px >= 0.0f32 && px < vp.width && py >= 0.0f32 && py < vp.height) {
+                return false
+            }
+        }
+        i += 1usize
+    }
+    true
+}
+
 fn flush_layer(
     mut layer: Vec<u8>,
     w: usize,
@@ -957,6 +1101,7 @@ fn flush_layer(
     filter_idx: i32,
     clips: [SvgClip],
     filters: [SvgFilter],
+    instances: [SvgInstance],
     mut rgba: Vec<u8>,
 ) {
     if filter_idx >= 0i32 && filter_idx.to_usize() < filters.len() {
@@ -993,7 +1138,7 @@ fn flush_layer(
                         inside = clip_x2 > clip_x && clip_y2 > clip_y && px >= clip_x && px <= clip_x2 && py >= clip_y && py <= clip_y2
                     }
                 }
-                if inside {
+                if inside && inside_viewports(instances, x.to_f32() + 0.5f32, py) {
                     let (nr, ng, nb, na) = composite_over_u8(
                         rgba[off], rgba[off + 1usize], rgba[off + 2usize], rgba[off + 3usize],
                         layer[off], layer[off + 1usize], layer[off + 2usize], sa,
@@ -1024,7 +1169,7 @@ fn apply_style_attrs(
         let k = k_low.as_str()
         let v = attrs[i].1.as_str()
         if k == "href" {
-            if is_forbidden_href(v) {
+            if is_forbidden_href(v) || (tag == "use" && !v.starts_with("#")) {
                 return Err(media_err(.SecurityViolation, 0usize, 830u32))
             }
         } else if k == "style" {
@@ -1819,8 +1964,34 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
     let mut text_y = 0.0f32
     let mut saw_svg = false
     let mut elems = 0usize
+    let index = index_svg(events.as_slice(), limits.max_svg_elements)?
+    let mut instances: Vec<SvgInstance> = Vec.new()
+    let mut viewport_depth = 0usize
+    let mut user_width = 0.0f32
+    let mut user_height = 0.0f32
     let mut i = 0usize
-    while i < events.len() {
+    while i < events.len() || instances.len() > 0usize {
+        // Return to the referring element, unwinding chained self-closing
+        // references together. Actual children of use are inert but still
+        // traverse the normal validation path.
+        while instances.len() > 0usize && i == instances[instances.len() - 1usize].end {
+            if let Some(done) = instances.pop() {
+                if done.viewport {
+                    viewport_depth -= 1usize
+                    user_width = done.parent_width
+                    user_height = done.parent_height
+                }
+                if done.self_closing {
+                    let _ = stack.pop()
+                    let _ = tag_stack.pop()
+                } else {
+                    defs_depth += 1usize
+                }
+                i = done.resume
+            }
+        }
+        if i >= events.len() { break }
+        let instance_root = instances.len() > 0usize && instances[instances.len() - 1usize].start == i
         match events[i] {
             .StartElem { name, attrs, self_closing } => {
                 elems += 1usize
@@ -1831,6 +2002,12 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                 let tag = tag_low.as_str()
                 if tag == "script" || tag == "foreignobject" || tag == "iframe" || tag == "object" || tag == "embed" {
                     return Err(media_err(.SecurityViolation, i, 853u32))
+                }
+                // XML charges open elements, including the synthetic group of
+                // an active reference. A self-closing leaf needs no stack slot.
+                let expand = tag == "use" && defs_depth == 0usize && style_depth == 0usize
+                if (!self_closing || expand) && stack.len() >= limits.max_depth {
+                    return Err(media_err(.DepthExceeded, i, 878u32))
                 }
                 let parent = if stack.len() > 0usize { stack[stack.len() - 1usize] } else { default_style() }
                 let mut st = apply_style_attrs(attrs.as_slice(), parent, grads.as_slice(), clips.as_slice(), filters.as_slice(), rules.as_slice(), tag)?
@@ -1881,8 +2058,66 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                         let t = Affine2d { a: sx, b: 0.0f32, c: 0.0f32, d: sy, e: (0.0f32 - vb_x) * sx, f: (0.0f32 - vb_y) * sy }
                         st.transform = affine_mul(st.transform, t)
                     }
+                    user_width = if has_vb { vb_w } else { w_f }
+                    user_height = if has_vb { vb_h } else { h_f }
                     saw_svg = true
-                } else if tag == "defs" {
+                } else if tag == "use" {
+                    let target = use_target(index, attrs.as_slice(), i)?
+                    if expand {
+                        let mut j = 0usize
+                        while j < instances.len() {
+                            if instances[j].start == target {
+                                return Err(media_err(.InvalidData, i, 875u32))
+                            }
+                            j += 1usize
+                        }
+                        let x = use_length(attrs.as_slice(), "x", user_width, 0.0f32)?
+                        let y = use_length(attrs.as_slice(), "y", user_height, 0.0f32)?
+                        let mut shift = affine_identity()
+                        shift.e = x
+                        shift.f = y
+                        st.transform = affine_mul(st.transform, shift)
+                        // Negative sentinels denote unspecified dimensions. The
+                        // referenced viewport can then supply each default.
+                        let requested_width = use_length(attrs.as_slice(), "width", user_width, -1.0f32)?
+                        let requested_height = use_length(attrs.as_slice(), "height", user_height, -1.0f32)?
+                        instances.push(SvgInstance {
+                            start: target, end: index.ends[target], resume: i + 1usize, self_closing,
+                            width: requested_width, parent_width: user_width,
+                            height: requested_height, parent_height: user_height,
+                            viewport: false, inverse: affine_identity(),
+                        })
+                        stack.push(st)
+                        tag_stack.push(1u8)
+                        i = target
+                        continue
+                    }
+                } else if instance_root && (tag == "symbol" || tag == "svg") {
+                    let last = instances.len() - 1usize
+                    let mut vp = instances[last]
+                    if vp.width < 0.0f32 {
+                        vp.width = use_length(attrs.as_slice(), "width", user_width, user_width)?
+                    }
+                    if vp.height < 0.0f32 {
+                        vp.height = use_length(attrs.as_slice(), "height", user_height, user_height)?
+                    }
+                    let (valid, inverse) = affine_inverse(st.transform)
+                    vp.inverse = inverse
+                    vp.viewport = true
+                    if !valid { vp.width = 0.0f32 }
+                    instances[last] = vp
+                    viewport_depth += 1usize
+                    let view = symbol_viewbox(attrs.as_slice(), vp.width, vp.height, i)?
+                    user_width = if view.a > 0.0f32 { vp.width / view.a } else { 0.0f32 }
+                    user_height = if view.d > 0.0f32 { vp.height / view.d } else { 0.0f32 }
+                    st.transform = affine_mul(st.transform, view)
+                } else if instances.len() > 0usize && (tag == "defs" || tag == "style" || tag == "clippath" ||
+                            tag == "filter" || tag == "lineargradient" || tag == "radialgradient" || tag == "symbol") {
+                    // Definitions and rules are parsed once in document order, never duplicated by a shadow tree.
+                    if instance_root { return Err(media_err(.InvalidData, i, 877u32)) }
+                    i = index.ends[i]
+                    continue
+                } else if tag == "defs" || tag == "symbol" {
                     if !self_closing {
                         defs_depth += 1usize
                         tag_kind = 1u8
@@ -2054,7 +2289,7 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                 } else if defs_depth == 0usize && st.clip_idx != -2i32 {
                     let w = width.to_usize()
                     let h = height.to_usize()
-                    let use_layer = tag != "text" && (st.clip_idx >= 0i32 || st.filter_idx >= 0i32)
+                    let use_layer = tag != "text" && (st.clip_idx >= 0i32 || st.filter_idx >= 0i32 || viewport_depth > 0usize)
                     let mut saved_rgba: Vec<u8> = Vec.new()
                     if use_layer {
                         saved_rgba = rgba
@@ -2262,7 +2497,7 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                     if use_layer {
                         let mut layer = rgba
                         rgba = saved_rgba
-                        flush_layer(mut layer, w, h, st.clip_idx, st.filter_idx, clips.as_slice(), filters.as_slice(), mut rgba)
+                        flush_layer(mut layer, w, h, st.clip_idx, st.filter_idx, clips.as_slice(), filters.as_slice(), instances.as_slice(), mut rgba)
                     }
                 }
                 if !self_closing {
@@ -2315,11 +2550,11 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                     if st.clip_idx != -2i32 {
                         let w = width.to_usize()
                         let h = height.to_usize()
-                        let use_layer = st.clip_idx >= 0i32 || st.filter_idx >= 0i32
+                        let use_layer = st.clip_idx >= 0i32 || st.filter_idx >= 0i32 || viewport_depth > 0usize
                         if use_layer {
                             let mut layer = alloc_zeroed_bytes(rgba.len())
                             text_x = render_svg_text(t.as_str(), text_x, text_y, st, grads.as_slice(), w, h, mut layer)
-                            flush_layer(mut layer, w, h, st.clip_idx, st.filter_idx, clips.as_slice(), filters.as_slice(), mut rgba)
+                            flush_layer(mut layer, w, h, st.clip_idx, st.filter_idx, clips.as_slice(), filters.as_slice(), instances.as_slice(), mut rgba)
                         } else {
                             text_x = render_svg_text(t.as_str(), text_x, text_y, st, grads.as_slice(), w, h, mut rgba)
                         }

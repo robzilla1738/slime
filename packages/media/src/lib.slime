@@ -674,3 +674,20 @@ test "AV1 16x8 wedge signs and subsampled chroma rounding match dav1d" {
         assert chroma == uv[i]
     }
 }
+
+test "SVG reference limits count shadow elements and open groups" {
+    let source = "<svg width='2' height='1'><defs><rect id='tile' width='1' height='1'/></defs><use x='1' href='#tile'/></svg>"
+    let mut limits = MediaLimits.strict_default()
+    limits.max_depth = 2usize
+    limits.max_svg_elements = 5usize
+    let img = svg.render_svg(source, limits)?
+    assert img.pixels[3usize] == 0u8 && img.pixels[7usize] == 255u8
+    limits.max_svg_elements = 4usize
+    assert svg.render_svg(source, limits).is_err()
+    limits.max_svg_elements = 8usize
+    let nested = "<svg width='2' height='1'><defs><g id='g'/><use href='#g' id='link'/></defs><use href='#link'/></svg>"
+    assert svg.render_svg(nested, limits).is_err()
+    limits.max_depth = 3usize
+    let blank = svg.render_svg(nested, limits)?
+    assert blank.pixels[3usize] == 0u8
+}

@@ -2073,3 +2073,46 @@ Geometric attachment covers common above, below and attached marks
 in a left-to-right run with TrueType outlines and no GPOS. CFF
 attachment without GPOS, full bidirectional itemization and remaining
 contextual lookup types are open.
+
+## SVG local graphics and symbol instances
+
+Proof commits 8d3cefc1 and 48bdb7a4. Implementation 6b7dc48a.
+On 26b29233 the plain rectangle and hidden definitions controls
+passed, but both referenced tiles were blank, differing first at byte
+160. The renderer now indexes half-open event ranges for local IDs.
+An explicit stack charges referenced elements and synthetic groups
+against the same budgets as the original XML. Viewport clips are
+tested in local coordinates after inverting the transform.
+
+macOS 27.3.1 arm64, Slime 0.0.10 release seed 44fc823d and Python 3.15.3.
+
+```sh
+OUT=$(mktemp -d)
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+time python3 -B packages/media/tests/test_svg_use.py "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B - "$MCLI" <<'PY'
+import sys, tempfile
+from pathlib import Path
+sys.path.insert(0, 'packages/media/tests')
+from differential import test_svg
+from test_d09_codecs_gpu import test_svg_gradients_and_text
+from test_w1f_d09 import test_svg_style_clip_filter
+for test in (test_svg, test_svg_gradients_and_text, test_svg_style_clip_filter):
+    with tempfile.TemporaryDirectory() as root:
+        test(sys.argv[1], Path(root))
+PY
+time slime test packages/media --offline --no-record --json
+```
+
+15 exact RGBA comparisons passed. 13 malformed, external, cyclic and
+over-budget inputs preserved the previous output (0.31 s together).
+The original SVG controls passed (0.44 s), including styles, gradients,
+text, clipping and filters. Locked check and all 27 VM tests passed
+(3.93 s VM) including boundary tests for open groups versus leaf nodes.
+Native driver built in 43.21 s, 4,621,928 bytes versus 4,571,432 on
+26b29233 (+1.10%, pending size qualification). References are local
+only. Stylesheets and paint servers still resolve in document order,
+and full CSS cascade and external resources are outside this path.
