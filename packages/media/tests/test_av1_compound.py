@@ -40,7 +40,7 @@ def check(cli, root):
     encode(source, "176x120", 1)
     compare(cli, source, "av1-video")
     print("intra control exact", flush=True)
-    for speed, mask in [(8, False), (6, True), (4, True)]:
+    for speed, mask in [(8, False), (6, True), (4, True), (2, True), (1, True)]:
         video = encode_sequence(root, speed, mask)
         compare(cli, video, "av1-ivf")
         print(video.name, "exact", flush=True)

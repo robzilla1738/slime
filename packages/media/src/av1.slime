@@ -3723,3 +3723,17 @@ pub fn decode_av1_track(data: [u8], track: Track, limits: MediaLimits) -> Result
     }
     decode_av1_packets(data, packets.as_slice(), track.width, track.height, Some(config), limits)
 }
+
+test "AV1 temporal weights switch at the specified distance ratios" {
+    assert distance_weight(2usize, 2usize) == 7u8
+    assert distance_weight(3usize, 4usize) == 9u8
+    assert distance_weight(2usize, 3usize) == 11u8
+    assert distance_weight(2usize, 5usize) == 12u8
+    assert distance_weight(2usize, 7usize) == 13u8
+    assert distance_weight(7usize, 2usize) == 3u8
+    assert distance_weight(0usize, 9usize) == 13u8
+    assert distance_weight(28usize, 62usize) == 9u8
+    let weights = [17u8, 34u8, 55u8, 62u8, 59u8, 54u8, 35u8, 37u8]
+    assert subsample_mask(weights, 0usize, 0usize, 2usize, 2usize) == 41i32
+    assert subsample_mask(weights, 1usize, 0usize, 2usize, 2usize) == 47i32
+}
