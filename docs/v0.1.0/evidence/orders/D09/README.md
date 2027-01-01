@@ -419,3 +419,55 @@ python3 -B packages/media/tests/test_w1f_d09.py "$OUT/bins/media_cli/media_cli"
 ### Note on Prior Blind Review Test
 
 - `bench/v010/tests/test_review_birch_w2d_adversarial.py:207` (outside Wave 3B ownership) still expects the pre-Wave-3B `UnsupportedFeature` contract on a 2-byte truncated `ALPH`+`VP8 ` payload (`b"\x00\x00"`). Because `ALPH`+`VP8 ` is now decoded, that 2-byte payload now fails with `Truncated` (`code=687`). Update that assertion in a follow-up test commit.
+
+## Wave 4G Addendum (Pure-Slime ISO/IEC 11172-3 MP3 PCM Decoder & OpenType Shaping Verification)
+
+- **Branch:** `v0.1.0/feat/w4g-d09-mp3-opentype` (base `origin/v0.1.0/integration` `eb366bff`; macOS `27.3.1` `arm64`, `slime 0.0.10`, `ffmpeg 9.1`, CoreAudio `afconvert`, `Python 3.15.3`).
+- **Scope:** `packages/media/` and `docs/v0.1.0/evidence/orders/D09/README.md` only. Zero `crates/`, `runtime/`, `bench/`, or other `packages/` changes. No personal paths or secrets.
+
+### Changes
+
+1. **Normative MP3 tables (`packages/media/src/mp3_tables.slime`, 296 lines):**
+   - Pure-Slime ISO/IEC 11172-3 (MPEG-1 Layer III) static tables: scale-factor bands (`SCF_LONG`, `SCF_SHORT`, `SCF_MIXED`), partition tables, `SCFC_DECODE`, `PREAMP`, `EXPFRAC`, `POW43`, Huffman codebooks 0–31 + count1 A/B (`HUFF_TABS`, `TAB32`, `TAB33`, `TABINDEX`, `LINBITS`), stereo panning (`PAN`), antialiasing butterflies (`AA_COEFFS`), twiddles, IMDCT windows, DCT-II & 32-subband polyphase synthesis windows (`SYNTH_WIN`).
+2. **Pure-Slime ISO/IEC 11172-3 MPEG-1 Layer III decoder (`packages/media/src/mp3.slime`, 1,284 lines; exported `mp3_tables` in `lib.slime`):**
+   - Decodes to `AudioPcm` (`samples: Vec<f32>` in `[-1.0, 1.0]`, `bits_per_sample: 16u32`, `frames`).
+   - Implements ID3v2 skip, ID3v1 strip, Xing/Info VBR skip, main-data bit reservoir (`MAX_RESERV_BYTES = 511`), side info (passing full frame payload limit bits), scale factors (`scfsi` across granules), Huffman tables 0–31 + count1 A/B + `linbits`, dequantization (`POW43` + `ldexp_q2`), MS & intensity stereo, short/mixed reorder, antialias butterflies, IMDCT-36/12 with overlap-add & frequency inversion, DCT-II & 32-subband polyphase synthesis filterbank.
+   - Non-MPEG-1-Layer-III streams (MPEG-2, MPEG-2.5, Layer I/II) return explicit `UnsupportedFeature`.
+3. **CLI & tests (`packages/media/tests/cli/src/main.slime`, `slime.lock`, `packages/media/tests/test_w4g_d09.py`):**
+   - Added `mp3-decode <in.mp3> <out.f32le>` to `media_cli` reusing `write_pcm_f32_le` and `print_pcm_ok`.
+   - `test_w4g_d09.py` tests 4 real `ffmpeg`/`libmp3lame` MP3s against both `ffmpeg` (`mp3float`) and macOS CoreAudio `afconvert -f WAVE -d LEI16`, 7 MP3 negative controls, and verifies existing OpenType shaping paths in `packages/media/src/opentype.slime` (`cmap` Format 12 non-BMP `U+1F600`/`U+1F601` + truncated, `GPOS` LookupType 2 Format 1 pair values, `GSUB` LookupType 1 Formats 1 & 2 + truncated).
+
+### Observed Output
+
+```sh
+python3 -B packages/media/tests/test_w4g_d09.py "$MCLI"
+python3 -B packages/media/tests/test_w2d_d09.py "$MCLI"
+python3 -B packages/media/tests/round2_regressions.py "$MCLI"
+python3 -B packages/media/tests/closure_d09_tests.py "$MCLI"
+python3 -B packages/media/tests/test_d09_codecs_gpu.py "$MCLI"
+python3 -B packages/media/tests/test_w1f_d09.py "$MCLI"
+SLIME_BIN="$SLIME" python3 -B -m unittest bench/v010/tests/test_review_birch_w3b_adversarial.py
+python3 -B bench/v008/packages/ecosystem_audit.py --strict-trusted --slime "$SLIME"
+SLIME_BIN="$SLIME" bash tools/check_docs_codeblocks.sh
+python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+```
+
+- `slime check packages/media --offline` & `slime check --locked --offline packages/media/tests/cli/src/main.slime`: `0 errors`; `slime test packages/media --offline --no-record --json`: **`passed: 1, failed: 0`** (`116.548 ms`).
+- `media_cli` dev ARM64 Mach-O: `1,237,352 B` raw (`+67,456 B` vs Wave 3B `1,169,896 B`, `__TEXT=1,146,880 B`, `__DATA=16,384 B`).
+- `test_w4g_d09.py`: **`ALL WAVE 4G D09 TESTS PASSED`**
+  - `stereo_44k_128`: `corr_ff=0.999984 nrmse_ff=0.00573 lag_ff=704 | corr_ca=0.999984 nrmse_ca=0.00572`
+  - `mono_48k_96`: `corr_ff=0.999991 nrmse_ff=0.00429 lag_ff=1472 | corr_ca=0.999991 nrmse_ca=0.00429`
+  - `jstereo_32k_trans`: `corr_ff=1.000000 nrmse_ff=0.00010 lag_ff=1105 | corr_ca=1.000000 nrmse_ca=0.00005`
+  - `vbr_id3_44k`: `corr_ff=1.000000 nrmse_ff=0.00060 lag_ff=1840 | corr_ca=1.000000 nrmse_ca=0.00060`
+  - Negative controls `7/7`: `Empty`, `InvalidData` (`trunc_hdr`), `Truncated` (`trunc_body`), `InvalidHeader` (`bad_id3`), `UnsupportedFeature` (`mpeg2`, `mpeg25`, `layer2`).
+  - `opentype-w4g`: `cmap` fmt 12 (`OK count=3 1:510 5:550 6:560` + `Truncated`), `GPOS` fmt 1 (`-40`/`0`/`0`), `GSUB` type 1 fmts 1 & 2 (`OK 1 12 15 6`, `OK 1 40 41 6` + `Truncated`).
+- `test_w2d_d09.py` (`17/17` VP8 keyframes `worst_mae=0.3333 worst_max=1`, `ALPH`+`VP8 `, `ANMF`, `GPOS` fmt 2, SVG), `round2_regressions.py` (`21/21`), `closure_d09_tests.py` (`12/12` prog JPEG `MAE=0.0000`), `test_d09_codecs_gpu.py`, `test_w1f_d09.py`, `test_review_birch_w3b_adversarial.py` (`2/2`): **ALL PASSED**.
+- `ecosystem_audit.py --strict-trusted`: `66/66` check/verify/license/readme/compat, `65/65` consumer, `63/63` tests passed, `0` failed, `121` tests executed, `trusted_unverified_self: []`.
+- `check_docs_codeblocks.sh`: `OK: verified 106 slime code blocks (check=11, run=52, pkg=1, compile_fail=42, ignore=0, legacy_spec_fragments=0)`.
+- `swarm.py verify --against origin/v0.1.0/integration`: clean (`94 accepted, 0 in review, 0 active`).
+
+### Still Honestly Open
+
+- MPEG-2 / MPEG-2.5 Layer III and MPEG Layer I / II remain explicit `UnsupportedFeature`.
+- AV1, Opus, H.264, HEVC, VP9 frame synthesis, VP8 inter-frames, fancy triangle chroma upsampling, 1B-iteration fuzzing, and official conformance suites remain open.
+- Linux and Windows runs of `test_w4g_d09.py` remain open.
