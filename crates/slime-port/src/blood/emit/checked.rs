@@ -21,11 +21,14 @@ fn bindings(pat: &Pattern, out: &mut Vec<String>) {
     }
 }
 impl BloodCtx<'_> {
-    // An is-expression tests a place without consuming a non-Copy payload.
-    // Reading a selected payload does not transfer its storage. An
-    // explicit move has a unary node and is lowered by the owned path.
-    pub(super) fn match_subject(&mut self, value: &Expr) -> String {
-        if matches!(value, Expr::Field(..) | Expr::Index(..)) {
+    // A scalar selector can inspect a field repeatedly. Other result
+    // types may transfer a payload into the result (including in a tuple).
+    pub(super) fn match_subject(&mut self, value: &Expr, result: Option<&str>) -> String {
+        if matches!(value, Expr::Field(..) | Expr::Index(..))
+            && result.is_some_and(|ty| {
+                ty == "bool" || super::is_int_type_name(ty) || super::is_float_type_name(ty)
+            })
+        {
             self.inspected(value)
         } else {
             self.render_expr(value, None)

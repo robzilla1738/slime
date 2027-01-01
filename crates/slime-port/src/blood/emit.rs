@@ -991,7 +991,11 @@ impl BloodCtx<'_> {
                 } else {
                     ""
                 };
-                if idx == 0 && (receiver_type.is_some() && ts=="Self" || receiver_type == Some(&ts) || owner_ty.as_ref() == Some(&ts)) {
+                if idx == 0
+                    && (receiver_type.is_some() && ts == "Self"
+                        || receiver_type == Some(&ts)
+                        || owner_ty.as_ref() == Some(&ts))
+                {
                     params_out.push(format!("{kw}self"));
                     receiver = Some(pname);
                 } else {
@@ -1784,7 +1788,7 @@ impl BloodCtx<'_> {
                 }
             }
             Expr::Match { scrutinee, arms, .. } => {
-                let s = self.match_subject(scrutinee);
+                let s = self.match_subject(scrutinee, self.infer_expr_type(expr).as_deref());
                 let is_checked_opt = is_checked_int_expr(scrutinee);
                 let scrut_ty = self.infer_expr_type(scrutinee);
                 self.em.writeln(&format!("match {s} {{"));
@@ -3121,7 +3125,7 @@ impl BloodCtx<'_> {
                 }
             }
             Expr::Match { scrutinee, arms, .. } => {
-                let s = self.match_subject(scrutinee);
+                let s = self.match_subject(scrutinee, expected_ty.or(self.infer_expr_type(expr).as_deref()));
                 let ty = self.infer_expr_type(scrutinee);
                 let mut parts = Vec::with_capacity(arms.len());
                 let owned = if expected_ty.is_none() {
@@ -3388,7 +3392,9 @@ impl BloodCtx<'_> {
         }
 
         if type_args.is_empty() {
-            if let Some(value) = self.qualified_call(callee, args) { return value; }
+            if let Some(value) = self.qualified_call(callee, args) {
+                return value;
+            }
         }
         // A trait-qualified call on a constrained type parameter carries
         // its receiver explicitly. Slime selects the bound at the receiver.
