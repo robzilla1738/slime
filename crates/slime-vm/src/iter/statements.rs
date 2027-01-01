@@ -33,11 +33,15 @@ impl<'m> Vm<'m> {
                     })?;
                     self.charge_memory(grow_bytes, *span)?;
                 }
-                let did_alloc = self.with_table_mut(frame_idx, table, *span, |t| t.reserve(n))?;
+                let (did_alloc, was_backed) = self.with_table_mut(frame_idx, table, *span, |t| {
+                    let was_backed = t.capacity != 0;
+                    Ok((t.reserve(n)?, was_backed))
+                })?;
                 if did_alloc {
                     let bytes = self.with_table(frame_idx, table, *span, |t| {
                         Ok(layout::table_requested_bytes(self.module, t.table_id, t.capacity))
                     })?;
+                    self.free_count += u64::from(was_backed);
                     self.record_alloc(bytes);
                 }
             }
@@ -166,11 +170,15 @@ impl<'m> Vm<'m> {
                     })?;
                     self.charge_memory(grow_bytes, *span)?;
                 }
-                let did_alloc = self.with_columns_mut(frame_idx, columns, *span, |c| c.reserve(n))?;
+                let (did_alloc, was_backed) = self.with_columns_mut(frame_idx, columns, *span, |c| {
+                    let was_backed = c.capacity != 0;
+                    Ok((c.reserve(n)?, was_backed))
+                })?;
                 if did_alloc {
                     let bytes = self.with_columns(frame_idx, columns, *span, |cols| {
                         Ok(Self::columns_requested_bytes(self.module, cols))
                     })?;
+                    self.free_count += u64::from(was_backed);
                     self.record_alloc(bytes);
                 }
             }
@@ -199,11 +207,15 @@ impl<'m> Vm<'m> {
                     })?;
                     self.charge_memory(grow_bytes, *span)?;
                 }
-                let did_alloc = self.with_columns_mut(frame_idx, columns, *span, |c| c.push(val))?;
+                let (did_alloc, was_backed) = self.with_columns_mut(frame_idx, columns, *span, |c| {
+                    let was_backed = c.capacity != 0;
+                    Ok((c.push(val)?, was_backed))
+                })?;
                 if did_alloc {
                     let bytes = self.with_columns(frame_idx, columns, *span, |cols| {
                         Ok(Self::columns_requested_bytes(self.module, cols))
                     })?;
+                    self.free_count += u64::from(was_backed);
                     self.record_alloc(bytes);
                 }
             }

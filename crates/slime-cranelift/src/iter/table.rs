@@ -173,11 +173,13 @@ pub(crate) extern "C" fn rt_table_reserve(ctx: *mut JitContext, tbl_handle: u64,
                     charged = bytes;
                 }
             }
+            let was_backed = buf.capacity != 0;
             return match buf.reserve(additional, &mut host.shadow, &module) {
                 Ok(grew) => {
                     if grew {
                         buf.charged_bytes = buf.charged_bytes.saturating_add(charged);
                         let bytes = table_requested_bytes(&module, buf.table_id, buf.capacity);
+                        host.free_count += u64::from(was_backed);
                         host.record_alloc(bytes);
                     } else {
                         host.memory_budget.release(charged);
@@ -211,11 +213,13 @@ pub(crate) extern "C" fn rt_table_reserve(ctx: *mut JitContext, tbl_handle: u64,
                 charged = bytes;
             }
         }
+        let was_backed = tbl.instance.capacity != 0;
         match tbl.instance.reserve(additional) {
             Ok(grew) => {
                 if grew {
                     tbl.charged_bytes = tbl.charged_bytes.saturating_add(charged);
                     let bytes = table_requested_bytes(&module, tbl.instance.table_id, tbl.instance.capacity);
+                    host.free_count += u64::from(was_backed);
                     host.record_alloc(bytes);
                 } else {
                     host.memory_budget.release(charged);
@@ -292,11 +296,13 @@ pub(crate) extern "C" fn rt_table_insert(
                 }
                 charged = bytes;
             }
+            let was_backed = buf.capacity != 0;
             return match buf.push(val_ptr, val_len, out_h_ptr, &mut host.shadow, &module) {
                 Ok(grew) => {
                     if grew {
                         buf.charged_bytes = buf.charged_bytes.saturating_add(charged);
                         let bytes = table_requested_bytes(&module, buf.table_id, buf.capacity);
+                        host.free_count += u64::from(was_backed);
                         host.record_alloc(bytes);
                     } else {
                         host.memory_budget.release(charged);
@@ -349,11 +355,13 @@ pub(crate) extern "C" fn rt_table_insert(
             }
             charged = bytes;
         }
+        let was_backed = tbl.instance.capacity != 0;
         match tbl.instance.insert(val) {
             Ok((h, did_alloc)) => {
                 if did_alloc {
                     tbl.charged_bytes = tbl.charged_bytes.saturating_add(charged);
                     let bytes = table_requested_bytes(&module, tbl.instance.table_id, tbl.instance.capacity);
+                    host.free_count += u64::from(was_backed);
                     host.record_alloc(bytes);
                 } else {
                     host.memory_budget.release(charged);
