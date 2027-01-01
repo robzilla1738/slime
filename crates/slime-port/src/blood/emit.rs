@@ -991,7 +991,7 @@ impl BloodCtx<'_> {
                 } else {
                     ""
                 };
-                if idx == 0 && (receiver_type == Some(&ts) || owner_ty.as_ref() == Some(&ts)) {
+                if idx == 0 && (receiver_type.is_some() && ts=="Self" || receiver_type == Some(&ts) || owner_ty.as_ref() == Some(&ts)) {
                     params_out.push(format!("{kw}self"));
                     receiver = Some(pname);
                 } else {
@@ -3387,6 +3387,9 @@ impl BloodCtx<'_> {
             }
         }
 
+        if type_args.is_empty() {
+            if let Some(value) = self.qualified_call(callee, args) { return value; }
+        }
         // A trait-qualified call on a constrained type parameter carries
         // its receiver explicitly. Slime selects the bound at the receiver.
         let dispatch;
