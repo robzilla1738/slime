@@ -229,6 +229,107 @@ def test_vp8_anmf_animation(cli: str, tmp: Path) -> None:
     print("PASS vp8-anmf-animation: mixed VP8+VP8L blend/dispose verified")
 
 
+def encode_alph_filtered(alpha: bytes, w: int, h: int, filt: int) -> bytes:
+    out = bytearray([filt << 2])  # comp=0, pre=0
+    for y in range(h):
+        for x in range(w):
+            idx = y * w + x
+            if x == 0 and y == 0:
+                pred = 0
+            elif y == 0:
+                pred = alpha[idx - 1]
+            elif x == 0:
+                pred = alpha[idx - w]
+            elif filt == 1:
+                pred = alpha[idx - 1]
+            elif filt == 2:
+                pred = alpha[idx - w]
+            else:
+                g = alpha[idx - 1] + alpha[idx - w] - alpha[idx - w - 1]
+                pred = 0 if g < 0 else (255 if g > 255 else g)
+            out.append((alpha[idx] - pred) & 0xFF)
+    return bytes(out)
+
+
+def test_vp8_alph_compositing(cli: str, tmp: Path) -> None:
+    # 1. Real cwebp compressed (comp=1) & raw (comp=0) transparent lossy WebP (even + odd dims)
+    for name, w, h, flags in [
+        ("alph16_comp1", 16, 16, ["-q", "80"]),
+        ("alph16_raw0", 16, 16, ["-q", "80", "-alpha_method", "0", "-alpha_filter", "none"]),
+        ("alph37x23_comp1", 37, 23, ["-q", "75"]),
+    ]:
+        im = Image.new("RGBA", (w, h))
+        for y in range(h):
+            for x in range(w):
+                a = (x * 17 + y * 13) & 255
+                im.putpixel((x, y), ((x * 9) & 255, (y * 11) & 255, 200, a))
+        inp = tmp / f"{name}.png"
+        wp = tmp / f"{name}.webp"
+        rawp = tmp / f"{name}.raw"
+        refp = tmp / f"{name}_nf.png"
+        im.save(inp)
+        subprocess.run(["cwebp", *flags, str(inp), "-o", str(wp)], check=True, capture_output=True)
+        r = run_cli(cli, tmp, ["webp-decode", wp.name, rawp.name])
+        assert r.returncode == 0 and r.stdout.decode().strip() == f"OK {w}x{h}", (name, r.stdout, r.stderr)
+        got = rawp.read_bytes()
+        subprocess.run(["dwebp", "-nofancy", str(wp), "-o", str(refp)], check=True, capture_output=True)
+        ref = Image.open(refp).convert("RGBA").tobytes()
+        max_rgb, max_a = 0, 0
+        for i in range(0, len(got), 4):
+            max_rgb = max(max_rgb, *(abs(got[i + c] - ref[i + c]) for c in range(3)))
+            max_a = max(max_a, abs(got[i + 3] - ref[i + 3]))
+        assert max_rgb <= 2 and max_a == 0, (name, max_rgb, max_a)
+
+    # 2. RFC 9649 ALPH comp=0 with horizontal (1), vertical (2), and gradient (3) filters vs dwebp
+    w, h = 16, 16
+    base = Image.new("RGB", (w, h), (180, 90, 40))
+    base.save(tmp / "ab.png")
+    subprocess.run(["cwebp", "-q", "80", str(tmp / "ab.png"), "-o", str(tmp / "ab.webp")], check=True, capture_output=True)
+    vp8_chunk = extract_vp8_chunk((tmp / "ab.webp").read_bytes())
+    alpha_vals = bytes((x * 13 + y * 29 + (x * y)) & 255 for y in range(h) for x in range(w))
+    vp8x = make_chunk(b"VP8X", bytes([0x10, 0, 0, 0]) + (w - 1).to_bytes(3, "little") + (h - 1).to_bytes(3, "little"))
+    for filt in (1, 2, 3):
+        alph_chunk = make_chunk(b"ALPH", encode_alph_filtered(alpha_vals, w, h, filt))
+        wp = tmp / f"alph_f{filt}.webp"
+        wp.write_bytes(make_webp([vp8x, alph_chunk, vp8_chunk]))
+        r = run_cli(cli, tmp, ["webp-decode", wp.name, f"alph_f{filt}.raw"])
+        assert r.returncode == 0, (filt, r.stdout, r.stderr)
+        got = (tmp / f"alph_f{filt}.raw").read_bytes()
+        subprocess.run(["dwebp", "-nofancy", str(wp), "-o", str(tmp / f"alph_f{filt}_nf.png")], check=True, capture_output=True)
+        ref = Image.open(tmp / f"alph_f{filt}_nf.png").convert("RGBA").tobytes()
+        max_a = max(abs(got[i + 3] - ref[i + 3]) for i in range(0, len(got), 4))
+        assert max_a == 0, (filt, max_a)
+
+    # 3. Animated ANMF with ALPH+VP8 alpha-blended (blend=0 -> flags=0x00) over solid blue background
+    alph_half = make_chunk(b"ALPH", b"\x00" + bytes([128] * (w * h)))
+    anim = make_anim_webp(w, h, (255, 0, 0, 255), [(0, 0, w, h, 50, 0x00, alph_half + vp8_chunk)])
+    (tmp / "anim_alph_vp8.webp").write_bytes(anim)
+    ra = run_cli(cli, tmp, ["webp-anim", "anim_alph_vp8.webp", "anim_alph_vp8.raw"])
+    assert ra.returncode == 0, (ra.stdout, ra.stderr)
+    ap = px((tmp / "anim_alph_vp8.raw").read_bytes(), w, 8, 8)
+    # 50% (180,90,40) over blue (0,0,255) -> R~90, G~45, B~148, A=255
+    assert 75 <= ap[0] <= 105 and 30 <= ap[1] <= 60 and 130 <= ap[2] <= 165 and ap[3] == 255, ap
+
+    # 4. Malformed ALPH negative controls
+    for label, alph_body, want in [
+        ("alph-empty", b"", "Truncated"),
+        ("alph-reserved", b"\x40" + b"\x00" * (w * h), "InvalidHeader"),
+        ("alph-pre2", b"\x20" + b"\x00" * (w * h), "InvalidHeader"),
+        ("alph-comp2", b"\x02" + b"\x00" * (w * h), "UnsupportedFeature"),
+        ("alph-short", b"\x00" + b"\xff" * 8, "Truncated"),
+    ]:
+        wp = tmp / f"{label}.webp"
+        wp.write_bytes(make_webp([vp8x, make_chunk(b"ALPH", alph_body), vp8_chunk]))
+        expect_err(cli, tmp, ["webp-decode", wp.name, "x.raw"], want, label)
+
+    # Duplicate ALPH & missing ALPH when VP8X alpha=1
+    (tmp / "alph_dup.webp").write_bytes(make_webp([vp8x, alph_half, alph_half, vp8_chunk]))
+    expect_err(cli, tmp, ["webp-decode", "alph_dup.webp", "x.raw"], "InvalidHeader", "alph-dup")
+    (tmp / "alph_missing.webp").write_bytes(make_webp([vp8x, vp8_chunk]))
+    expect_err(cli, tmp, ["webp-decode", "alph_missing.webp", "x.raw"], "InvalidHeader", "alph-missing")
+    print("PASS vp8-alph-compositing: comp=0/1, filt=0..3, ANMF blend, 7 neg controls verified")
+
+
 def test_vp8_negative_controls(cli: str, tmp: Path) -> None:
     solid = Image.new("RGB", (16, 16), (120, 120, 120))
     solid.save(tmp / "s.png")
@@ -255,13 +356,7 @@ def test_vp8_negative_controls(cli: str, tmp: Path) -> None:
     vp8_payload = extract_vp8_chunk(bytes(raw))[8:]
     (tmp / "vp8_trunc.webp").write_bytes(make_webp([make_chunk(b"VP8 ", vp8_payload[:14])]))
     expect_err(cli, tmp, ["webp-decode", "vp8_trunc.webp", "x.raw"], "Truncated", "vp8-trunc")
-
-    # 5. ALPH + VP8 rejected explicitly rather than silently dropping alpha
-    vp8x = make_chunk(b"VP8X", bytes([0x10, 0, 0, 0]) + (15).to_bytes(3, "little") + (15).to_bytes(3, "little"))
-    alph = make_chunk(b"ALPH", b"\x00" + b"\xff" * 8)
-    (tmp / "vp8_alph.webp").write_bytes(make_webp([vp8x, alph, extract_vp8_chunk(bytes(raw))]))
-    expect_err(cli, tmp, ["webp-decode", "vp8_alph.webp", "x.raw"], "UnsupportedFeature", "vp8-alph")
-    print("PASS vp8-negative-controls: 5/5 rejected cleanly")
+    print("PASS vp8-negative-controls: 4/4 rejected cleanly")
 
 
 def make_ttf(tables: list[tuple[bytes, bytes]]) -> bytes:
@@ -354,6 +449,7 @@ def main() -> int:
         tmp = Path(td)
         test_vp8_keyframes(cli, tmp)
         test_vp8_anmf_animation(cli, tmp)
+        test_vp8_alph_compositing(cli, tmp)
         test_vp8_negative_controls(cli, tmp)
         test_gpos_format2_class_pairpos(cli, tmp)
         test_svg_text_and_gradients(cli, tmp)

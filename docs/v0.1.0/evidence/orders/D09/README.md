@@ -391,3 +391,31 @@ python3 -B packages/media/tests/test_w1f_d09.py "$OUT/bins/media_cli/media_cli"
 - Chroma upsampling uses nearest-neighbor (`px >> 1`) matching `dwebp -nofancy`; libwebp's default fancy triangle chroma filter is not yet implemented.
 - `ALPH`+`VP8 ` (lossy WebP with alpha plane) and VP8 inter-frames remain explicit `UnsupportedFeature`.
 - AV1/MP3/Opus/video frame synthesis, 1B-iteration fuzzing, and official conformance suites remain open.
+
+## Wave 3B Addendum (`ALPH` + `VP8 ` Lossy WebP Alpha Decoding & `ANMF` Alpha Blending)
+
+- **Branch:** `v0.1.0/feat/w3b-d09-alph-vp8-y06-par` (base `c49bd662`, macOS `arm64`, `slime 0.0.10`, `cwebp`/`dwebp`, `PIL`).
+- **No personal paths or secrets.**
+
+### Changes
+
+1. **Factored shared VP8L image stream (`packages/media/src/webp.slime`):**
+   - Extracted `decode_vp8l_image_stream(mut br, width, height, limits)` from `decode_vp8l_payload` (zero duplication).
+2. **RFC 9649 `ALPH` chunk decoder (`decode_alph_plane` + `apply_alpha_plane`):**
+   - Supports raw uncompressed (`compression=0`) and headerless VP8L green-channel (`compression=1`) alpha streams, all 4 unfiltering modes (`0=none`, `1=horizontal`, `2=vertical`, `3=gradient`), and strict validation (empty, reserved header bits `0xC0`, invalid preprocessing `> 1`, unsupported compression `> 1`, truncated raw stream, duplicate `ALPH`, missing `ALPH` when `VP8X` alpha flag set).
+   - Wired into both `decode_webp` and `decode_webp_animation` (`ANMF` `ALPH`+`VP8 ` with `blend=0` compositing over background).
+3. **Tests (`packages/media/tests/test_w2d_d09.py`):**
+   - Replaced the old `ALPH` `UnsupportedFeature` expectation with `test_vp8_alph_compositing`: real `cwebp` `comp=1` (`16x16`, odd `37x23`) and `comp=0` (`16x16`), RFC 9649 `filt=1,2,3` vs `dwebp -nofancy`, animated `ANMF` `ALPH`+`VP8 ` alpha-blending over blue background, and 7 malformed `ALPH` negative controls.
+
+### Observed Output
+
+- `slime check packages/media --offline` & `slime check --locked --offline packages/media/tests/cli/src/main.slime`: `0 errors` (`media_cli` dev ARM64 Mach-O: `1,169,896 B` raw / `906,956 B` code; `packages/media/tests/cli/slime.lock` updated).
+- `slime test packages/media --offline --no-record --json`: **`passed: 1, failed: 0`** (`85.034 ms`).
+- `test_w2d_d09.py`: **`ALL WAVE 2D D09 TESTS PASSED`**
+  - `vp8-alph-compositing`: `comp=0/1`, `filt=0..3` (`max_a == 0`, `max_rgb <= 2` vs `dwebp -nofancy`), `ANMF` blend, `7/7` negative controls rejected cleanly.
+  - `vp8-keyframes`: **17/17** `worst_mae=0.3333 worst_max=1`; `vp8-anmf-animation`; `vp8-negative-controls` **4/4**; `gpos-format2`; `svg-text-gradients` (`54` white glyph px).
+- `round2_regressions.py` (**21/21**), `closure_d09_tests.py` (**12/12** prog JPEG `MAE=0.0000`), `test_d09_codecs_gpu.py`, `test_w1f_d09.py`: **ALL PASSED**.
+
+### Note on Prior Blind Review Test
+
+- `bench/v010/tests/test_review_birch_w2d_adversarial.py:207` (outside Wave 3B ownership) still expects the pre-Wave-3B `UnsupportedFeature` contract on a 2-byte truncated `ALPH`+`VP8 ` payload (`b"\x00\x00"`). Because `ALPH`+`VP8 ` is now decoded, that 2-byte payload now fails with `Truncated` (`code=687`). Update that assertion in a follow-up test commit.
