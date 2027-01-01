@@ -5,10 +5,40 @@ import subprocess
 import sys
 import tempfile
 
+from test_avc_matrices import pack
 from test_h264 import decode, ffmpeg
 from test_hevc import compare
 from test_hevc_inter import stream
 from test_mp4_video import compare as compare_index
+
+
+def row_headers(units, trace, across):
+    """Drop WPP entry counts on one-row slices and optionally enable edge filtering."""
+    def positions(name):
+        return iter(map(int, re.findall(r"(\d+)\s+" + name + r"\s+", trace)))
+
+    entry = positions("num_entry_point_offsets")
+    pps = next(positions("entropy_coding_sync_enabled_flag"))
+    result = bytearray()
+    for unit in units:
+        kind = unit[0] // 2
+        if kind == 34 or kind < 32:
+            raw = "".join(f"{b:08b}" for b in unit.replace(b"\0\0\3", b"\0\0"))
+            if kind == 34:
+                assert raw[pps:pps+2] == "10"
+                raw = raw[:pps] + ("01" if across else "00") + raw[pps+2:]
+            else:
+                i = next(entry)
+                assert raw[i:i+2] == "11"
+                if not across:
+                    # No entry point count. Move alignment to that bit.
+                    payload = raw[(i + 9) // 8 * 8:]
+                    raw = (raw[:i] + "1").ljust((i // 8 + 1) * 8, "0") + payload
+                # With filtering, slice_loop_filter_across_slices_enabled_flag
+                # takes the place of the previous one-bit entry count.
+            unit = pack(raw)
+        result += b"\0\0\0\1" + unit
+    return bytes(result)
 
 
 def exercise(cli, root):
@@ -32,6 +62,11 @@ def exercise(cli, root):
     ffmpeg("-i", path, "-c", "copy", "-tag:v", "hvc1", mp4)
     compare_index(cli, mp4, "mp4-hevc", raw)
     units = re.split(rb"\x00\x00\x00?\x01", path.read_bytes())[1:]
+    for across in [False, True]:
+        changed = root / f"edge-{across}.hevc"
+        changed.write_bytes(row_headers(units, info.stderr, across))
+        compare(cli, changed)
+        assert (changed.with_suffix(".raw").read_bytes() != raw) == across
     start = next(i for i, n in enumerate(units) if n[0] // 2 < 32)
     old = root / "prior.raw"
     old.write_bytes(b"unchanged")
