@@ -1,1 +1,2 @@
 slime open TEST.slimecase [--json]   Inspect recorded order without running code
+slime open <file.slimerun> [--json]                  Inspect a `.slimerun` timeline summary

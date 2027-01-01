@@ -1,2 +1,6 @@
 slime upgrade-diff <path> [--baseline OLD.wasm] [--json]
                                                  Audit v0.2/v0.3 compatibility and v0.4 upgrades
+slime upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--history FILE] [--plan|--apply] [--edition 0.5] [--json]
+                                                 Check package changes and consumers (exit 3 on breakage)
+  upgrade-diff CONSUMER --restore DIGEST [--json]
+                                                 Restore the exact files from a verified upgrade
