@@ -15,7 +15,10 @@ class GenericCalls(unittest.TestCase):
             binary = root / "native"
             path.write_text(source)
             if module:
-                (root / "libops.slime").write_text(module)
+                if isinstance(module, str):
+                    module = {"libops": module}
+                for name, text in module.items():
+                    (root / f"{name}.slime").write_text(text)
                 (root / "slime.toml").write_text("""
                     [package]
                     name = "generic_calls"
@@ -88,6 +91,43 @@ class GenericCalls(unittest.TestCase):
                 println(libops.pick(false))
             }
         """, "9\n8\nfalse\n", "pub fn pick<T>(x: T) -> T { x }")
+
+    def test_import_order(self):
+        self.compare("""
+            mod shadow
+            mod libops
+            use crate.libops.{twice}
+            pub fn main() { println(twice(8i32)) }
+        """, "8\n", {
+            "shadow": "fn twice<T>(x: T) -> i32 { 17i32 }",
+            "libops": "pub fn twice<T>(x: T) -> T { x }",
+        })
+
+    def test_const_argument(self):
+        self.compare("""
+            fn count<T, const N: usize>(a: [T; N]) -> usize { N }
+            pub fn main() {
+                println(count([4u16, 5u16, 6u16]))
+                println(count([9i32, 2i32]))
+            }
+        """, "3\n2\n")
+
+    def test_identifier_collision(self):
+        self.compare("""
+            fn sl_instance_0(x: i32) -> i32 { 93i32 }
+            fn ident<T>(x: T) -> T { x }
+            pub fn main() { println(ident(4i32)); println(sl_instance_0(2i32)) }
+        """, "4\n93\n")
+
+    def test_unrelated_private_function(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            root = Path(work)
+            (root / "hidden.slime").write_text("fn clamp(x: i32, lo: i32, hi: i32) -> i32 { x }")
+            path = root / "main.slime"
+            path.write_text("mod hidden\nfn scale(x: f32) -> f32 { clamp(x, 0.0f32, 1.0f32) }")
+            result = subprocess.run([os.environ["Z03_SLIMEC"], "check", path],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_contradictory_arguments(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
