@@ -6,9 +6,9 @@
 
 use crate.token.{Diag, diag_new}
 use crate.ast.{
-    Ast, ExprKind, ItemKind, NO_NODE, PatKind, StmtKind, TyKind,
+    Ast, ExprKind, ItemKind, NO_NODE, ParamMode, PatKind, StmtKind, TyKind,
 }
-use crate.instantiate.{GenericCall, Instances, build_instances, specialize_type, type_parameter}
+use crate.instantiate.{GenericCall, Instances, build_instances, expands_recursively, specialize_type, type_parameter}
 use crate.resolve.{ResolvedProgram, SymKind, resolve_function, resolve_type}
 
 pub struct VarBinding {
@@ -18,7 +18,18 @@ pub struct VarBinding {
     pub scope_depth: u32,
 }
 
+pub struct ReceiverCall {
+    pub slot: usize,
+    pub module_name: String,
+    pub name: String,
+    pub module_id: usize,
+    pub item: usize,
+    pub has_self: bool,
+    pub mode: ParamMode,
+}
+
 pub struct CheckResult {
+    pub receivers: Vec<ReceiverCall>,
     pub instances: Instances,
     pub imported_calls: Vec<(usize, String)>,
     pub diags: Vec<Diag>,
@@ -28,6 +39,7 @@ pub struct CheckResult {
 }
 
 struct CheckCtx {
+    receivers: Vec<ReceiverCall>,
     generic_calls: Vec<GenericCall>,
     imported_calls: Vec<(usize, String)>,
     caller_mod: usize,
@@ -576,8 +588,9 @@ fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usi
     let mut args: Vec<String> = Vec.new()
     let mut i = 0usize
     while i < n {
-        if i < ast.exprs[eu].ty_len.to_usize() {
-            let tid = ast.ty_ids[ast.exprs[eu].ty_start.to_usize() + i]
+        let implicit = prog.mods[mi].ast.items[item].impl_params.to_usize()
+        if i >= implicit && i - implicit < ast.exprs[eu].ty_len.to_usize() {
+            let tid = ast.ty_ids[ast.exprs[eu].ty_start.to_usize() + (i - implicit)]
             args.push(ty_to_str(ast, tid))
         } else { args.push(String.from("unknown")) }
         i += 1usize
@@ -586,7 +599,9 @@ fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usi
     i = 0usize
     while i < actuals.len() && i < arity.to_usize() {
         let pi = prog.mods[mi].ast.items[item].params_start.to_usize() + i
-        let formal = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.params[pi].ty)
+        let formal = if prog.mods[mi].ast.params[pi].is_self {
+            ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].impl_ty)
+        } else { ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.params[pi].ty) }
         if !infer_generic(prog.mods[mi].ast, item, formal.as_str(), actuals[i].as_str(), mut args) {
             ctx.diags.push(diag_new("E0301", "conflicting generic arguments", ast.exprs[eu].start, ast.exprs[eu].end))
         }
@@ -600,7 +615,8 @@ fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usi
         }
         i += 1usize
     }
-    let original = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].ret_ty)
+    let mut original = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].ret_ty)
+    if original == "Self" { original = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].impl_ty) }
     let ret = specialize_type(prog.mods[mi].ast, item, args.as_slice(), original.as_str())
     ctx.generic_calls.push(GenericCall {
         caller_mod: ctx.caller_mod, caller_item: ctx.caller_item, slot: ctx.ty_off + eu,
@@ -628,6 +644,75 @@ fn lookup_fn_sig(prog: ResolvedProgram, name: str, cur_mod: str) -> Option<(Stri
     }
 }
 
+pub fn receiver_call(checked: CheckResult, slot: usize) -> Option<usize> {
+    let mut i = 0usize
+    while i < checked.receivers.len() {
+        if checked.receivers[i].slot == slot {
+            return Some(i)
+        }
+        i += 1usize
+    }
+    None
+}
+
+fn receiver_symbol(prog: ResolvedProgram, current: usize, ty: str, method: str) -> Option<usize> {
+    let head = base_type_head(ty)
+    let mut mi = current
+    let owner = match resolve_type(prog, current, head) {
+        Some((module_id, item)) => {
+            mi = module_id
+            prog.mods[module_id].ast.items[item].name.clone()
+        }
+        // Built-ins can have a local inherent extension, e.g. Result.trace.
+        None => String.from(head),
+    }
+    let mut i = 0usize
+    while i < prog.syms.len() {
+        let method_kind = match prog.syms[i].kind { .Method => true, _ => false }
+        if method_kind && prog.syms[i].owner == owner &&
+            prog.syms[i].mod_name == prog.mods[mi].name && prog.syms[i].name.as_str() == method {
+            return Some(i)
+        }
+        i += 1usize
+    }
+    None
+}
+
+fn check_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, symbol: usize, owner: str) -> String {
+    let mi = match find_mod_idx(prog, prog.syms[symbol].mod_name.as_str()) {
+        Some(m) => m, None => return String.from("unknown"),
+    }
+    let item = prog.syms[symbol].item_id.to_usize()
+    let first = prog.mods[mi].ast.items[item].params_start.to_usize()
+    let has_self = prog.mods[mi].ast.items[item].params_len > 0u32 && prog.mods[mi].ast.params[first].is_self
+    let mut actuals: Vec<String> = Vec.new()
+    if has_self { actuals.push(String.from(owner)) }
+    let mut label = prog.syms[symbol].owner.clone()
+    label.push_str("__")
+    label.push_str(prog.syms[symbol].name.as_str())
+    ctx.receivers.push(ReceiverCall {
+        slot: ctx.ty_off + eu, name: label, module_id: mi, item: item, has_self: has_self,
+        module_name: prog.mods[mi].name.clone(),
+        mode: if has_self { prog.mods[mi].ast.params[first].mode } else { ParamMode.Read },
+    })
+    let mut ai = ast.exprs[eu].list_start.to_usize()
+    let end = ai + ast.exprs[eu].list_len.to_usize()
+    while ai < end {
+        actuals.push(ctx.expr_tys[ctx.ty_off + ast.call_args[ai].value.to_usize()].clone())
+        ai += 1usize
+    }
+    match checked_signature(prog, ast, mut ctx, eu, symbol, actuals.as_slice()) {
+        Some((ret, arity)) => {
+            if arity.to_usize() != actuals.len() {
+                ctx.diags.push(diag_new("E0309", "wrong method argument count", ast.exprs[eu].start, ast.exprs[eu].end))
+            }
+            if ret == "Self" { return String.from(owner) }
+            ret
+        }
+        None => String.from("unknown"),
+    }
+}
+
 fn lookup_method_sig(prog: ResolvedProgram, owner: str, method: str) -> Option<String> {
     let base = strip_generics(owner)
     let mut i = 0usize
@@ -647,6 +732,39 @@ fn lookup_method_sig(prog: ResolvedProgram, owner: str, method: str) -> Option<S
         i += 1usize
     }
     None
+}
+
+fn check_record(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, expected: str, mi: usize, item: usize) -> String {
+    let head = ast.exprs[eu].text.clone()
+    let count = prog.mods[mi].ast.items[item].ty_params_len.to_usize()
+    let mut args = if base_type_head(expected) == head.as_str() {
+        split_top_comma(generic_inner(expected))
+    } else { Vec.new() }
+    while args.len() < count { args.push(String.from("unknown")) }
+    let mut fi = ast.exprs[eu].list_start.to_usize()
+    let end = fi + ast.exprs[eu].list_len.to_usize()
+    while fi < end {
+        let field = ast.field_inits[fi].name.clone()
+        let formal = match lookup_struct_field(prog, ctx.cur_mod.as_str(), head.as_str(), field.as_str()) {
+            Some(t) => t, None => String.from("unknown"),
+        }
+        let want = specialize_type(prog.mods[mi].ast, item, args.as_slice(), formal.as_str())
+        let actual = check_expr(prog, ast, mut ctx, ast.field_inits[fi].value, want.as_str())
+        if !infer_generic(prog.mods[mi].ast, item, formal.as_str(), actual.as_str(), mut args) {
+            ctx.diags.push(diag_new("E0301", "conflicting record type arguments", ast.exprs[eu].start, ast.exprs[eu].end))
+        }
+        fi += 1usize
+    }
+    let mut result = head
+    result.push_str("<")
+    let mut i = 0usize
+    while i < args.len() {
+        if i > 0usize { result.push_str(",") }
+        result.push_str(args[i].as_str())
+        i += 1usize
+    }
+    result.push_str(">")
+    result
 }
 
 fn lookup_struct_field(prog: ResolvedProgram, current: str, owner: str, field: str) -> Option<String> {
@@ -1195,6 +1313,14 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 ai += 1usize
             }
             let m = etext.as_str()
+            match receiver_symbol(prog, ctx.caller_mod, base_ty.as_str(), m) {
+                Some(symbol) => {
+                    ty = check_method(prog, ast, mut ctx, eu, symbol, base_ty.as_str())
+                    set_expr_ty(mut ctx, eid, ty.as_str())
+                    return ty
+                }
+                None => {}
+            }
             if pushing {
                 if hint == "unknown" && first != "unknown" && match ast.exprs[ea.to_usize()].kind { .Path => true, _ => false } {
                     let mut i = ctx.vars.len()
@@ -1438,6 +1564,16 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
         }
         .StructLit => {
+            match resolve_type(prog, ctx.caller_mod, etext.as_str()) {
+                Some((mi, item)) => {
+                    if prog.mods[mi].ast.items[item].ty_params_len > 0u32 {
+                        ty = check_record(prog, ast, mut ctx, eu, expected, mi, item)
+                        set_expr_ty(mut ctx, eid, ty.as_str())
+                        return ty
+                    }
+                }
+                None => {}
+            }
             let mut fi = els.to_usize()
             let fe = fi + ell.to_usize()
             while fi < fe {
@@ -1688,7 +1824,7 @@ fn bind_generic_params(ast: Ast, mut ctx: CheckCtx, iu: usize) {
     }
 }
 
-fn check_fn(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, iu: usize, self_ty: str, impl_iu: u32) {
+fn check_fn(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, iu: usize, self_ty: str) {
     let body = ast.items[iu].body
     if body == NO_NODE { return }
     push_scope(mut ctx)
@@ -1698,7 +1834,6 @@ fn check_fn(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, iu: usize, self_
     ctx.cur_ret_ty = ret.clone()
     ctx.ty_params = Vec.new()
     ctx.copy_params = Vec.new()
-    if impl_iu != NO_NODE { bind_generic_params(ast, mut ctx, impl_iu.to_usize()) }
     bind_generic_params(ast, mut ctx, iu)
     let mut pi = ast.items[iu].params_start.to_usize()
     let pe = pi + ast.items[iu].params_len.to_usize()
@@ -1724,13 +1859,43 @@ fn check_fn(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, iu: usize, self_
     pop_scope(mut ctx)
 }
 
+/// Even an indirect field needs a finite set of specialization keys.
+fn field_instances(prog: ResolvedProgram, mi: usize, owner: usize, tid: u32, mut links: Vec<GenericCall>) {
+    if tid == NO_NODE { return }
+    let t = tid.to_usize()
+    let mut child = prog.mods[mi].ast.tys[t].args_start.to_usize()
+    let count = prog.mods[mi].ast.tys[t].args_len.to_usize()
+    let end = child + count
+    if count > 0usize && match prog.mods[mi].ast.tys[t].kind { .Named => true, _ => false } {
+        let head = prog.mods[mi].ast.tys[t].name.clone()
+        match resolve_type(prog, mi, head.as_str()) {
+            Some((target_mod, item)) => {
+                if prog.mods[target_mod].ast.items[item].ty_params_len.to_usize() == count {
+                    let text = ty_to_str(prog.mods[mi].ast, tid)
+                    links.push(GenericCall {
+                        caller_mod: mi, caller_item: owner, slot: t, module_id: target_mod,
+                        item_id: item, args: split_top_comma(generic_inner(text.as_str())),
+                    })
+                }
+            }
+            None => {}
+        }
+    }
+    while child < end {
+        field_instances(prog, mi, owner, prog.mods[mi].ast.ty_ids[child], mut links)
+        child += 1usize
+    }
+    field_instances(prog, mi, owner, prog.mods[mi].ast.tys[t].inner, mut links)
+}
+
 pub fn check_program(prog: ResolvedProgram) -> CheckResult {
     let mut ctx = CheckCtx {
-        generic_calls: Vec.new(), imported_calls: Vec.new(), caller_mod: 0usize, caller_item: 0usize,
+        receivers: Vec.new(), generic_calls: Vec.new(), imported_calls: Vec.new(), caller_mod: 0usize, caller_item: 0usize,
         vars: Vec.new(), scope_depth: 0u32,
         cur_ret_ty: String.from("()"), cur_self_ty: String.new(), cur_mod: String.new(),
         diags: Vec.new(), expr_tys: Vec.new(), module_calls: Vec.new(), ty_off: 0usize, copy_params: Vec.new(), ty_params: Vec.new(),
     }
+    let mut links: Vec<GenericCall> = Vec.new()
     let mut offsets: Vec<u32> = Vec.new()
     let mut mi = 0usize
     while mi < prog.mods.len() {
@@ -1748,7 +1913,17 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
         while ti < prog.mods[mi].ast.top_items.len() {
             let iu = prog.mods[mi].ast.top_items[ti].to_usize()
             match prog.mods[mi].ast.items[iu].kind {
-                .Fn => { check_fn(prog, prog.mods[mi].ast, mut ctx, iu, "", NO_NODE) }
+                .Struct => {
+                    if prog.mods[mi].ast.items[iu].ty_params_len > 0u32 {
+                        let mut fi = prog.mods[mi].ast.items[iu].fields_start.to_usize()
+                        let end = fi + prog.mods[mi].ast.items[iu].fields_len.to_usize()
+                        while fi < end {
+                            field_instances(prog, mi, iu, prog.mods[mi].ast.fields[fi].ty, mut links)
+                            fi += 1usize
+                        }
+                    }
+                }
+                .Fn => { check_fn(prog, prog.mods[mi].ast, mut ctx, iu, "") }
                 .Test => {
                     ctx.caller_item = iu
                     push_scope(mut ctx)
@@ -1765,13 +1940,13 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
                     pop_scope(mut ctx)
                 }
                 .Impl => {
-                    let owner = prog.mods[mi].ast.items[iu].name.clone()
+                    let owner = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iu].impl_ty)
                     let mut ii = prog.mods[mi].ast.items[iu].items_start.to_usize()
                     let ie = ii + prog.mods[mi].ast.items[iu].items_len.to_usize()
                     while ii < ie {
                         let mu = prog.mods[mi].ast.item_ids[ii].to_usize()
                         match prog.mods[mi].ast.items[mu].kind {
-                            .Fn => { check_fn(prog, prog.mods[mi].ast, mut ctx, mu, owner.as_str(), iu.to_u32()) }
+                            .Fn => { check_fn(prog, prog.mods[mi].ast, mut ctx, mu, owner.as_str()) }
                             _ => {}
                         }
                         ii += 1usize
@@ -1783,6 +1958,16 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
         }
         mi += 1usize
     }
+    let mut li = 0usize
+    while li < links.len() {
+        if expands_recursively(prog, links.as_slice(), links[li]) {
+            let owner = links[li].caller_mod
+            let slot = links[li].slot
+            ctx.diags.push(diag_new("E0408", "unbounded generic record specialization",
+                prog.mods[owner].ast.tys[slot].start, prog.mods[owner].ast.tys[slot].end))
+        }
+        li += 1usize
+    }
     let instances = build_instances(prog, ctx.generic_calls.as_slice(), mut ctx.diags)
-    CheckResult { instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, module_calls: ctx.module_calls, mod_type_offsets: offsets }
+    CheckResult { receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, module_calls: ctx.module_calls, mod_type_offsets: offsets }
 }

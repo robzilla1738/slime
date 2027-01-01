@@ -368,6 +368,8 @@ pub struct ItemNode {
     pub is_trusted: bool,
     pub name: String,
     pub extra: String,       // trait name for impl Trait for T; abi for extern; use path; test name
+    pub impl_ty: u32,        // concrete receiver template, including impl type arguments
+    pub impl_params: u32,    // prefix of the method generic parameters from impl
     pub ty_params_start: u32,// indices into ast.strs
     pub ty_params_len: u32,
     pub params_start: u32,   // indices into ast.params

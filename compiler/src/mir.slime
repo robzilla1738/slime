@@ -9,7 +9,7 @@ use crate.ast.{
     ParamMode, PatKind, StmtKind,
 }
 use crate.resolve.{ResolvedProgram}
-use crate.check.{CheckResult, imported_module, ty_to_str}
+use crate.check.{CheckResult, imported_module, receiver_call, ty_to_str}
 
 @copy
 pub enum OpKind {
@@ -1013,18 +1013,39 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                     return result
                 }
             }
-            let base_op = lower_expr(ast, checked, off, mut c, ea)
+            let mut stores: Vec<MirStmt> = Vec.new()
+            let mut target = String.new()
+            let mut mode = ParamMode.Read
+            let mut has_self = true
+            match receiver_call(checked, off + eu) {
+                Some(site) => {
+                    target = checked.receivers[site].module_name.clone()
+                    target.push_str(".")
+                    let leaf = match dispatch(checked.instances, c.active, off + eu) {
+                        Some(id) => instance_label(checked, id),
+                        None => checked.receivers[site].name.clone(),
+                    }
+                    target.push_str(leaf.as_str())
+                    mode = checked.receivers[site].mode
+                    has_self = checked.receivers[site].has_self
+                }
+                None => {}
+            }
             let mut arg_ops: Vec<u32> = Vec.new()
             let mut arg_modes_l: Vec<ParamMode> = Vec.new()
-            arg_ops.push(base_op)
-            arg_modes_l.push(.Read)
+            if has_self {
+                let base_op = match mode {
+                    .Mut => lower_place(ast, checked, off, mut c, ea, mut stores),
+                    _ => lower_expr(ast, checked, off, mut c, ea),
+                }
+                arg_ops.push(base_op)
+                arg_modes_l.push(mode)
+            }
             let mut i = els.to_usize()
             let ie = i + ell.to_usize()
             while i < ie {
-                let am = ast.call_args[i].mode
-                let av = ast.call_args[i].value
-                arg_ops.push(lower_expr(ast, checked, off, mut c, av))
-                arg_modes_l.push(am)
+                arg_ops.push(lower_arg(ast, checked, off, mut c, i, mut stores))
+                arg_modes_l.push(ast.call_args[i].mode)
                 i += 1usize
             }
             let os = c.f.ops.len().to_u32()
@@ -1035,10 +1056,14 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                 c.f.arg_modes.push(arg_modes_l[k])
                 k += 1usize
             }
-            emit_assign_rval(mut c, ety.as_str(), MirRval {
-                kind: .MethodCall, op_code: 0u32, name: etext,
+            let direct = target.len() > 0usize
+            let result = emit_assign_rval(mut c, ety.as_str(), MirRval {
+                kind: if direct { RvalKind.Call } else { RvalKind.MethodCall },
+                op_code: 0u32, name: if direct { target } else { etext },
                 ops_start: os, ops_len: arg_ops.len().to_u32(), modes_start: ms, names_start: 0u32,
             })
+            store_places(mut c, mut stores)
+            result
         }
         .Field => {
             if c.descriptors.len() > 0usize {
@@ -1615,7 +1640,7 @@ fn lower_fn(ast: Ast, checked: CheckResult, off: usize, mod_name: str, it_idx: u
         let pm_name = ast.params[ps + pi].name.clone()
         let pm_mode = ast.params[ps + pi].mode
         let pm_ty = if ast.params[ps + pi].is_self && ast.params[ps + pi].ty == NO_NODE {
-            String.from(owner)
+            concrete_type(ast, checked.instances, active, ty_to_str(ast, ast.items[it_idx].impl_ty).as_str())
         } else {
             concrete_type(ast, checked.instances, active, ty_to_str(ast, ast.params[ps + pi].ty).as_str())
         }
@@ -1780,7 +1805,9 @@ pub fn lower_to_mir(prog: ResolvedProgram, checked: CheckResult) -> MirModule {
                         let mid = prog.mods[mi].ast.item_ids[is + k].to_usize()
                         match prog.mods[mi].ast.items[mid].kind {
                             .Fn => {
-                                funcs.push(lower_fn(prog.mods[mi].ast, checked, off, mname.as_str(), mid, owner.as_str(), enum_names.as_slice(), NO_NODE))
+                                if prog.mods[mi].ast.items[mid].ty_params_len == 0u32 {
+                                    funcs.push(lower_fn(prog.mods[mi].ast, checked, off, mname.as_str(), mid, owner.as_str(), enum_names.as_slice(), NO_NODE))
+                                }
                             }
                             _ => {}
                         }

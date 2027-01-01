@@ -1,4 +1,4 @@
-//! Concrete free-function instances shared by the interpreter and C emitter.
+//! Concrete function and method instances shared by the interpreter and C emitter.
 //! A call in a generic body has a separate target for every caller instance.
 
 use crate.ast.{Ast, NO_NODE}
@@ -174,7 +174,7 @@ fn flows_back(prog: ResolvedProgram, calls: [GenericCall], from: TypeParameter, 
     false
 }
 
-fn expands_recursively(prog: ResolvedProgram, calls: [GenericCall], call: GenericCall) -> bool {
+pub fn expands_recursively(prog: ResolvedProgram, calls: [GenericCall], call: GenericCall) -> bool {
     let count = prog.mods[call.caller_mod].ast.items[call.caller_item].ty_params_len.to_usize()
     let mut i = 0usize
     while i < count {
