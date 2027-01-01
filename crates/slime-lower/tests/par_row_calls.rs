@@ -1,4 +1,5 @@
 //! Disjoint calls must update the original row, including its owning fields.
+#[allow(dead_code)]
 #[path = "support/t11_t12_parity.rs"]
 mod support;
 
@@ -26,7 +27,7 @@ pub fn run() -> i32 {
 
 #[test]
 fn non_copy_rows() {
-    support::run_4_backends_i32("par_row_calls", SOURCE, &[("run", 0)], false);
+    support::run_4_backends_i32("par_row_calls", SOURCE, &[("run", 0)], true);
 }
 
 #[test]
