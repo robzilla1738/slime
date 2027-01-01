@@ -795,12 +795,18 @@ impl<'a> MirLowerCtx<'a> {
             ..
         } = &base.kind
         {
-            if let Some(Ty::Named(did, recv_args)) = self
+            if let Some(concrete @ Ty::Named(..)) = self
                 .type_args
                 .get(*idx as usize)
                 .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
             {
-                if let Some(&mid) = self.resolve_method_def_id(did, method, call_hir_id) {
+                let selected = self.check.concrete_bound_method(self.hir, call_hir_id, &concrete, method);
+                let selected = selected.or_else(|| {
+                    let Ty::Named(did, recv_args) = concrete else { return None };
+                    let mid = *self.resolve_method_def_id(did, method, call_hir_id)?;
+                    Some((mid, recv_args))
+                });
+                if let Some((mid, recv_args)) = selected {
                     if let Some(hfn) = self.hir.fns.get(&mid) {
                         if self.lookup_func(&mid).is_some()
                             || (callbacks::is_template(hfn) && hfn.body.is_some())
