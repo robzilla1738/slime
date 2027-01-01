@@ -26,7 +26,7 @@ def packets(data):
     assert not pending
 
 
-def reference(data, rate):
+def reference(data, rate, channels=1):
     # Test oracle only. The package and CLI have no native codec dependencies.
     lib = ct.CDLL(find_library("opus"))
     lib.opus_decoder_create.argtypes = [ct.c_int, ct.c_int, ct.POINTER(ct.c_int)]
@@ -35,7 +35,7 @@ def reference(data, rate):
     lib.opus_decode_float.argtypes = [ct.c_void_p, ct.c_char_p, ct.c_int,
                                       ct.POINTER(ct.c_float), ct.c_int, ct.c_int]
     err = ct.c_int()
-    handle = lib.opus_decoder_create(rate, 1, ct.byref(err))
+    handle = lib.opus_decoder_create(rate, channels, ct.byref(err))
     assert err.value == 0 and handle
     head, tags, *audio = packets(data)
     assert tags.startswith(b"OpusTags")
@@ -45,23 +45,23 @@ def reference(data, rate):
     try:
         for packet in audio:
             assert packet[0] >> 3 < 12
-            output = (ct.c_float * 5760)()
-            n = lib.opus_decode_float(handle, packet, len(packet), output, len(output), 0)
+            output = (ct.c_float * (5760 * channels))()
+            n = lib.opus_decode_float(handle, packet, len(packet), output, 5760, 0)
             assert n > 0
-            pcm.extend(output[:n])
+            pcm.extend(output[:n * channels])
     finally:
         lib.opus_decoder_destroy(handle)
-    return pcm[skip * rate // 48000:end * rate // 48000]
+    return pcm[skip * rate // 48000 * channels:end * rate // 48000 * channels]
 
 
-def check(cli, root, name, source, rate, ms):
+def check(cli, root, name, source, rate, ms, channels=1):
     path = root / f"{name}-{rate}-{ms}.ogg"
     target = path.with_suffix(".f32")
     subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", source + str(rate),
                     "-t", "0.30", "-c:a", "libopus", "-application", "voip",
-                    "-b:a", "12k", "-frame_duration", str(ms), "-vbr", "on", str(path)], check=True)
-    expected = reference(path.read_bytes(), rate)
-    assert len(expected) == 3 * rate // 10
+                    "-b:a", f"{channels * 12}k", "-frame_duration", str(ms), "-vbr", "on", str(path)], check=True)
+    expected = reference(path.read_bytes(), rate, channels)
+    assert len(expected) == 3 * rate // 10 * channels
     env = {**os.environ, "SLIME_GRANT_FS_ROOT": str(root)}
     for command in ("opus-probe", "opus-decode"):
         result = subprocess.run([cli, command, path.name, target.name],
@@ -79,7 +79,10 @@ def check(cli, root, name, source, rate, ms):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         for hz in (8000, 12000, 16000):
-            check(Path(sys.argv[1]).resolve(), Path(folder), "noise",
-                  "anoisesrc=color=pink:seed=12:sample_rate=", hz, 20)
-            check(Path(sys.argv[1]).resolve(), Path(folder), "tone",
-                  "sine=frequency=571:sample_rate=", hz, 20)
+            for duration in (10, 20, 40, 60):
+                check(Path(sys.argv[1]).resolve(), Path(folder), "noise",
+                      "anoisesrc=color=pink:seed=12:sample_rate=", hz, duration)
+                check(Path(sys.argv[1]).resolve(), Path(folder), "tone",
+                      "sine=frequency=571:sample_rate=", hz, duration)
+            check(Path(sys.argv[1]).resolve(), Path(folder), "stereo",
+                  "aevalsrc=0.13*sin(2*PI*510*t)|0.11*sin(2*PI*700*t):s=", hz, 20, 2)
