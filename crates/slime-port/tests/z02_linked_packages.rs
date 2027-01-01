@@ -1699,3 +1699,38 @@ test "inline limit and spill" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_lazy_defaults_and_fallthrough_preserve_exactly_once_evaluation() {
+    let source = r#"namespace defaults
+pub fn step(mut total: u64) -> u64 {
+    total += 1u64
+    total
+}
+pub fn checked(value: u64) -> u64 fails { std.Overflow, std.Malformed } {
+    if value > 90u64 { fail std.Overflow {} }
+    if value == 0u64 { fail std.Malformed { at: value } }
+    value
+}
+pub fn pick(value: u64) -> u64 fails { std.Overflow, std.Malformed } {
+    checked(value) catch { std.Malformed { .. } => 11u64, _ => ? }
+}
+test "one effect and retained error" {
+    let calls = 0u64
+    let a = checked(9u64) ?? step(mut calls)
+    let b = checked(0u64) ?? step(mut calls)
+    assert a == 9u64 && b == 1u64 && calls == 1u64
+    assert pick(0u64)? == 11u64
+    assert pick(8u64)? == 8u64
+    assert try { let _ = pick(100u64)?; false } catch { std.Overflow {} => true, _ => ? }
+}
+"#;
+    let dir = source_tree("defaults", &[
+        ("package.blood", "Package { name: \"defaults\", caps: [] }\n"),
+        ("defaults.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
