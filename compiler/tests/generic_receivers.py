@@ -72,6 +72,67 @@ class GenericReceivers(unittest.TestCase):
             }
         """)
 
+    def test_static_constructor_and_mutable_receiver(self):
+        self.compare("""
+            struct Slot<T> { value: T }
+            impl<T> Slot<T> {
+                fn make(x: T) -> Slot<T> { Slot { value: x } }
+                fn write(mut self, x: T) { self.value = x }
+            }
+            pub fn main() {
+                let mut q = Slot.make(41i32)
+                println(q.value)
+                q.write(77i32)
+                println(q.value)
+            }
+        """, "41\n77\n")
+
+    def test_nested_concrete_fields(self):
+        self.compare("""
+            struct Slot<T> { value: T }
+            struct Pair<T> { left: Slot<T>, right: Slot<bool> }
+            impl<T> Pair<T> { fn get(take self) -> T { self.left.value } }
+            pub fn main() {
+                let p = Pair { left: Slot { value: 19i32 }, right: Slot { value: true } }
+                println(p.get())
+            }
+        """, "19\n")
+
+    def test_receiver_ownership(self):
+        for code, decl, binding, call in [
+            ("E0401", "fn consume(take self) -> T { self.value }", "let",
+             "println(q.consume()); println(q.value)"),
+            ("E0402", "fn write(mut self, v: T) { self.value = v }", "let",
+             "q.write(7i32)"),
+            ("E0405", "fn adjust(mut self, mut v: T) { self.value = v }", "let mut",
+             "q.adjust(mut q.value)"),
+        ]:
+            with self.subTest(code=code), tempfile.TemporaryDirectory(dir=".") as work:
+                path = Path(work) / "main.slime"
+                path.write_text(f"""
+                    struct Slot<T> {{ value: T }}
+                    impl<T> Slot<T> {{ {decl} }}
+                    pub fn main() {{ {binding} q = Slot {{ value: 6i32 }}; {call} }}
+                """)
+                for exe in ["SLIME", "Z03_SLIMEC"]:
+                    result = subprocess.run([os.environ[exe], "check", path], capture_output=True,
+                                            text=True, timeout=10)
+                    self.assertGreater(result.returncode, 0)
+                    if exe == "Z03_SLIMEC":
+                        self.assertIn(code, result.stdout)
+
+    def test_unbounded_nominal_substitution(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            path.write_text("""
+                struct Link<T> { next: Vec<Link<Option<T>>> }
+                pub fn main() {}
+            """)
+            result = subprocess.run([os.environ["Z03_SLIMEC"], "check", path], capture_output=True,
+                                    text=True, timeout=5)
+            self.assertGreater(result.returncode, 0)
+            self.assertIn("E0408", result.stdout)
+
     def test_receiver_argument_conflict(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             path = Path(work) / "main.slime"
