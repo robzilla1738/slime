@@ -4619,7 +4619,10 @@ test "direct qualified calls use the selected concrete receiver type" {
     let dir = source_tree(
         "qualified_slots",
         &[
-            ("package.blood", "Package { name: \"qualified_slots\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"qualified_slots\", caps: [] }\n",
+            ),
             ("qualified_slots.blood", source),
         ],
     );
@@ -4657,8 +4660,41 @@ test "repeat selection while keeping the vector in its owner" {
     let dir = source_tree(
         "repeated_choice",
         &[
-            ("package.blood", "Package { name: \"repeated_choice\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"repeated_choice\", caps: [] }\n",
+            ),
             ("repeated_choice.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_selected_transfer() {
+    let source = r#"namespace selected_transfer
+pub enum Choice { Empty, Full(Vec<u64>) }
+pub struct Store { pub choice:Choice }
+pub fn release(move items:Store)->Vec<u64> {
+    match items.choice {
+        .Empty=>Vec.new<u64>(),
+        .Full(data)=>data,
+    }
+}
+test "return transfers a payload from the consumed field" {
+    let values=Vec.filled(2u64,39u64)
+    let out=release(Store{choice:.Full(move values)})
+    assert out[0u64]==39u64
+}
+"#;
+    let dir = source_tree(
+        "selected_transfer",
+        &[
+            ("package.blood", "Package { name: \"selected_transfer\", caps: [] }\n"),
+            ("selected_transfer.blood", source),
         ],
     );
     if let Ok(bin) = std::env::var("BLOOD_BIN") {
