@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,9 @@ def run(cli, root):
         ("crop", "testsrc2=size=70x50", 29, "no-deblock=1"),
         ("deblock", "testsrc2=size=96x64", 32, "deblock=1,1"),
         ("gradient", "testsrc=size=160x96", 14, "deblock=0,0"),
+        ("stripes", "testsrc2=size=160x96", 28, "slices=3:deblock=1,1"),
+        ("across", "testsrc2=size=130x98", 23, "slice-max-mbs=7"),
+        ("single_mb", "testsrc=size=64x64", 21, "slice-max-mbs=1:no-deblock=1"),
     ]:
         path = root / (name + ".h264")
         out = path.with_suffix(".yuv")
@@ -67,7 +71,12 @@ def run(cli, root):
     other = root / "cabac.h264"
     ffmpeg("-f", "lavfi", "-i", "testsrc2=size=64x64", "-c:v", "libx264", "-threads", "1",
            "-profile:v", "main", "-x264-params", "cabac=1", "-frames:v", "1", str(other))
-    for stream in [data[:15], data[:-9], data[9:], b"\x00\x00\x01\xe5\xff",
+    stripes = (root / "stripes.h264").read_bytes()
+    slices = [m.start() for m in re.finditer(b"\x00\x00\x01\x65", stripes)]
+    assert len(slices) == 3
+    omitted = stripes[:slices[1]] + stripes[slices[2]:]
+    repeated = stripes[:slices[2]] + stripes[slices[1]:]
+    for stream in [omitted, repeated, stripes[:slices[2]], data[:15], data[:-9], data[9:], b"\x00\x00\x01\xe5\xff",
                    other.read_bytes(), data + data]:
         bad.write_bytes(stream)
         result = decode(cli, bad, root / "bad.yuv")
