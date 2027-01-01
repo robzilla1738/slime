@@ -2,10 +2,14 @@
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 root=$(CDPATH='' cd -- "$here/../../.." && pwd)
+if [ "$#" -gt 1 ]; then
+    echo "usage: $0 [--apk|--host-jni]" >&2
+    exit 2
+fi
 mode="${1:-apk}"
 
 if [ "$mode" = "--host-jni" ]; then
-    out="$here/.build-jni"
+    out="$here/.build/jni"
     rm -rf "$out"
     mkdir -p "$out/jni_classes"
     slime_bin="${SLIME_BIN:-$root/target/release/slime}"
@@ -13,8 +17,14 @@ if [ "$mode" = "--host-jni" ]; then
         echo "error: slime binary not found at $slime_bin (set SLIME_BIN)" >&2
         exit 1
     fi
-    jh="${JAVA_HOME:-}"
-    if [ -z "$jh" ] || [ ! -f "$jh/include/jni.h" ]; then
+    if [ -n "${JAVA_HOME:-}" ]; then
+        jh="$JAVA_HOME"
+        if [ ! -f "$jh/include/jni.h" ]; then
+            echo "BLOCKED: JAVA_HOME does not contain include/jni.h: $jh" >&2
+            exit 1
+        fi
+    else
+        jh=""
         if [ -d "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home" ]; then
             jh="/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home"
         elif [ -d "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home" ]; then
