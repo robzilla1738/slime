@@ -665,3 +665,35 @@ All 24 opaque files matched every output plane byte from libdav1d. Cases include
 The VM passed 8/8 in 474 ms and the locked CLI check passed. The development build took 18.01 seconds. Its size grew from 2,100,376 to 2,252,584 bytes (+152,208). macOS leaks reported zero leaked bytes in the alpha run.
 
 This covers single-tile reduced still-picture headers with 8-bit lossless monochrome, 4:2:0 and 4:4:4. The 4:2:0 RGBA conversion uses nearest-neighbor chroma expansion. Other chroma filters, color management, transformed items, premultiplied alpha, multiple extents, AVIF grids and animation remain open. Lossy AV1, intra block copy, multiple tiles, high bit depth, super-resolution, film grain and inter frames remain open. HEVC, VP9, further AVC profiles, official conformance input, billion-run fuzzing, hardware results and the 1.2× speed target still need work.
+
+## Quantized AVIF and intra block copy
+
+Base `065fb12d` probed the generated lossless and lossy items, but returned `UnsupportedCodec` 1710 on the first lossy image in `b8327257`. The extra cases in `b31c9df9` exposed a 12-sample mismatch of one level each on the last chroma row of a 55×33 image. The decoder now retains reconstructed luma beyond the crop for chroma prediction. Commit `85530f45` matched all 46 of the first quantized inputs. The two repeated-label screenshots in `824f8cea` still returned `UnsupportedFeature` 1720.
+
+Implementation `623f812a9c5f52f4ebb5bfa590c5816ca0147cbc` includes intra block copy, integer motion, and variable transform trees. Commit `bc5de482` updates the optional libaom comparison separately. The old valid red image assertion required the unsupported-quantizer error even for correctly decoded pictures. The test now checks the complete decoded planes independently against FFmpeg, and checks the red color and alpha for all 3,072 pixels. The negative sequence-only test remains.
+
+The safe Slime decoder uses [AV1 sections 7.11–7.15 and 9](https://aomediacodec.github.io/av1-spec/) for intra prediction, integer transforms, deblocking, constrained directional enhancement, quantizer weights and probability tables. It decodes WHT, DCT, ADST, flipped ADST and identity transforms. For the coefficient tables, four hexadecimal digits hold one cumulative frequency or update counter. Only the selected probability bank is expanded for the tile. Two digits hold each unsigned weight in the three fundamental quantizer matrices per level and plane type. All smaller matrices use the specified phase and subsampling. The tests generate inputs outside the package using Pillow. Slime receives only AVIF or AV1 bytes.
+
+Machine and tools were macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, Pillow 13.0.0, libavif 1.4.2, FFmpeg 9.1, libdav1d 1.5.5 and macOS leaks.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+slime test packages/media --offline --no-record --json
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+stat -f %z "$MCLI"
+python3 -B packages/media/tests/test_av1_quantized.py "$MCLI"
+python3 -B packages/media/tests/test_av1_lossless.py "$MCLI"
+python3 -B packages/media/tests/test_avif_alpha.py "$MCLI"
+python3 -B -c 'from PIL import Image; import sys; Image.new("RGB",(64,48),"red").save(sys.argv[1],quality=65,speed=6,subsampling="4:2:0")' "$OUT/t.avif"
+PYTHONPATH=packages/media/tests python3 -B -c 'import differential,sys; differential.check_red_avif(sys.argv[1],differential.Path(sys.argv[2]))' "$MCLI" "$OUT"
+(
+  cd "$OUT"
+  SLIME_GRANT_FS_ROOT="$PWD" leaks --atExit -- "$MCLI" avif-decode t.avif leak.rgba
+)
+```
+
+All 52 new comparisons (51 quantized pictures and a quality-100 chart) plus the previous 24 lossless pictures matched every plane byte from libdav1d. Inputs included noise, gradients, solid colors, site artwork, a harbor rendering and chart screenshots, up to 512×384. The 4:4:4 RGB conversions matched Pillow to one level. Three alpha planes matched exactly and 15 malformed cases returned errors. VM tests passed 10/10 in 438 ms, including input truncation, transform samples, vector bounds, decode delay and a subsampled footprint. The locked CLI check passed. The red comparison helper passed with a Pillow-encoded equivalent because this FFmpeg build lacks the libaom encoder. The red image reported zero leaked bytes. The development CLI grew from 2,252,584 to 2,537,416 bytes (+284,832). The native build with motion compensation took 14.12 seconds and the final incremental build took 2.93 seconds.
+
+This remains a single-tile 8-bit reduced-header decoder. Multiple tiles, segmentation, local loop-filter deltas, Wiener and self-guided restoration, film grain, high bit depth, super-resolution, inter frames, animation, grid items and color management remain open. The original hardware, speed, billion-run fuzz and independent conformance targets remain open. No qualification or release is asserted.
