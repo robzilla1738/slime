@@ -16,6 +16,9 @@ mod vp9_motion
 mod vp9_entropy
 pub mod vp9
 mod nal
+mod cabac
+mod avc_tables
+mod avc_cabac
 pub mod h264
 mod hevc_cabac
 mod hevc_transform
@@ -546,4 +549,27 @@ test "HEVC frame, output and NAL limits use the whole IDR sequence" {
         let expected = if at < 256usize { 81u8 } else if at < 320usize { 90u8 } else { 240u8 }
         assert result.pixels[i] == expected
     }
+}
+
+test "Main-profile CABAC stop bit and frame limit" {
+    // x264 Main 16x16 CRF 22. FFmpeg returns red I420 with constant planes.
+    let mut data = [
+        0u8, 0u8, 1u8, 103u8, 77u8, 64u8, 10u8, 218u8, 123u8, 1u8, 16u8, 0u8,
+        0u8, 3u8, 0u8, 16u8, 0u8, 0u8, 3u8, 3u8, 32u8, 241u8, 34u8, 106u8,
+        0u8, 0u8, 1u8, 104u8, 238u8, 4u8, 203u8, 32u8, 0u8, 0u8, 1u8, 101u8,
+        136u8, 132u8, 10u8, 255u8, 254u8, 219u8, 91u8, 243u8, 44u8, 150u8, 10u8, 42u8,
+        176u8, 201u8, 177u8, 194u8, 230u8, 177u8,
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_frames = 0usize
+    assert h264.decode_h264_video(data, limits).is_err()
+    limits.max_frames = 1usize
+    let result = h264.decode_h264_video(data, limits)?
+    assert result.frame_count == 1usize && result.pixels.len() == 384usize
+    for i in 0usize..384usize {
+        let expected = if i < 256usize { 81u8 } else if i < 320usize { 90u8 } else { 240u8 }
+        assert result.pixels[i] == expected
+    }
+    data[53usize] = 0u8
+    assert h264.decode_h264_video(data, limits).is_err()
 }

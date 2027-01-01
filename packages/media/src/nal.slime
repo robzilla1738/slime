@@ -70,6 +70,17 @@ impl Bits {
     }
 }
 
+// A CABAC zero word is two zeros followed by an emulation-prevention
+// byte. Always retain at least one payload byte for the stop bit.
+pub fn cabac_end(data: [u8], start: usize, end: usize) -> usize {
+    let mut pos = end
+    while pos - start > 3usize && data[pos - 1usize] == 3u8 &&
+          data[pos - 2usize] == 0u8 && data[pos - 3usize] == 0u8 {
+        pos -= 3usize
+    }
+    pos
+}
+
 pub fn rbsp(data: [u8], start: usize, end: usize) -> Result<Bits, MediaError> {
     let mut bytes: Vec<u8> = Vec.with_capacity(end - start)
     let mut zeros = 0usize

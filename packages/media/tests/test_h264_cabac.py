@@ -53,6 +53,15 @@ def exercise(cli, root):
     movie = root / "indexed.mp4"
     ffmpeg("-i", path, "-c:v", "copy", movie)
     compare(cli, movie, "mp4-h264", expected)
+    # This remux repeats the parameter sets on refresh. A different level
+    # inside a sample must not replace the configuration from avcC.
+    inconsistent = bytearray(movie.read_bytes())
+    first = int.from_bytes(inconsistent.split(b"stco", 1)[1][8:12], "big")
+    assert inconsistent[first + 4] & 31 == 7
+    inconsistent[first + 7] ^= 1
+    movie.write_bytes(inconsistent)
+    assert decode(cli, movie, root / "indexed.yuv", "mp4-h264").returncode == 1
+    assert (root / "indexed.yuv").read_bytes() == expected
     data = path.read_bytes()
     padded = root / "padding.h264"
     padded.write_bytes(data + bytes([0, 0, 3, 0, 0, 3]))
@@ -60,7 +69,9 @@ def exercise(cli, root):
     bad = root / "bad.h264"
     prior = root / "prior.yuv"
     prior.write_bytes(b"prior")
-    for payload in (data[12:], data[:-22], data[:data.index(b"\x00\x00\x01\x65") + 8]):
+    wrong_profile = data.replace(bytes([103, 77]), bytes([103, 66]), 1)
+    assert wrong_profile != data
+    for payload in (wrong_profile, data + bytes([128]), data[12:], data[:-22], data[:data.index(b"\x00\x00\x01\x65") + 8]):
         bad.write_bytes(payload)
         result = decode(cli, bad, prior, "h264-video")
         assert result.returncode == 1 and b"ERR " in result.stderr, result

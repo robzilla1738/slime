@@ -2,7 +2,7 @@
 //! ITU-T H.265 (08/2021), clauses 7.3.8 and 8.4.
 use super.common.{MediaError, MediaLimits, media_err, read_u16_be}
 use super.mp4.{Span, hevc_track}
-use super.nal.{Bits, NalStream, rbsp}
+use super.nal.{cabac_end, Bits, NalStream, rbsp}
 use super.hevc_header.{Sequence, Params, video_params, sequence, params, slice_header}
 use super.hevc_cabac.{Cabac, SPLIT_CU, PART, BYPASS, PREV, CHROMA, SPLIT_TU, CBF_Y, CBF_C, DELTA_QP}
 use super.hevc_filter.{Cell, Boundary, Offsets, deblock, read_offsets, apply_offsets}
@@ -312,14 +312,7 @@ impl State {
         }
         let kind = data[at] / 2u8
         if kind >= 35u8 && kind <= 40u8 { return Ok(()) }
-        let mut end = span.end
-        if kind == 19u8 || kind == 20u8 {
-            // Each optional cabac_zero_word ends in an emulation-prevention byte.
-            while end - at >= 6usize && data[end - 1usize] == 3u8 &&
-                  data[end - 2usize] == 0u8 && data[end - 3usize] == 0u8 {
-                end -= 3usize
-            }
-        }
+        let end = if kind == 19u8 || kind == 20u8 { cabac_end(data, at + 2usize, span.end) } else { span.end }
         let mut b = rbsp(data, at + 2usize, end)?
         if kind == 32u8 {
             self.video = Some(video_params(mut b)?)
