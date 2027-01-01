@@ -312,9 +312,18 @@ impl Checker<'_> {
                         .with_code("E0304").with_primary(call_span, "wrong number of arguments"));
                     return Ty::Error;
                 }
+                // A direct fill is a scoped exclusive reborrow. Peel only
+                // this range, never an already-bound or nested shared view.
+                let window = match (method, &base.kind) {
+                    ("fill", HirExprKind::Index { base, index })
+                        if matches!(index.kind, HirExprKind::Range { .. }) => Some(base.as_ref()),
+                    _ => None,
+                };
                 if writes {
-                    if let Some(owner) = self.place_root_local(base).filter(|id|
-                        !self.is_shared_view(base) && self.hir.local(*id).is_some_and(|l| l.is_mut)
+                    let storage = window.unwrap_or(base);
+                    if let Some(owner) = self.place_root_local(storage).filter(|id|
+                        !self.is_shared_view(storage) && self.hir.local(*id).is_some_and(|l| l.is_mut)
+                            && (window.is_none() || !matches!(self.local_types.get(id), Some(Ty::View(_))))
                     ) {
                         self.mut_access_exprs.insert(base.id);
                         if method == "copy_from" && self.view_owners(&args[0].value).contains(&owner) {
@@ -345,6 +354,23 @@ impl Checker<'_> {
                     let got = self.check_expr(&arg.value, Some(&expected));
                     if !self.tctx.unify_coerce(&got, &expected) {
                         self.type_mismatch(arg.span, &expected, &got);
+                    }
+                }
+                if let Some(root) = window.and_then(|storage| self.place_root_local(storage)) {
+                    // A block or nested call in the value must not grow or
+                    // otherwise mutate the backing store after range capture.
+                    let mut writes = Vec::new();
+                    collect_expr_mut_free_locals(
+                        &|e| matches!(&e.kind, HirExprKind::MethodCall { base, method, .. }
+                            if self.mut_access_exprs.contains(&base.id) || is_builtin_mutating_method(method)),
+                        &args[0].value,
+                        &HashSet::new(),
+                        &mut writes,
+                    );
+                    if let Some((_, span)) = writes.iter().find(|(id, _)| self.views_alias(root, *id)) {
+                        self.diagnostics.push(Diagnostic::error("fill argument mutates its backing storage")
+                            .with_code("E0404").with_primary(*span, "conflicting mutation")
+                            .with_secondary(base.span, "exclusive range borrowed here"));
                     }
                 }
                 return match method {
