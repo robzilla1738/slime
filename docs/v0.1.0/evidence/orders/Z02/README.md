@@ -1242,3 +1242,87 @@ of fields and side effects. Whole-corpus parsing is now 164/247 files,
 3,473 functions and 843 tests. Eight packages have passed the full
 native and JIT suites. Twelve packages, the corpus target and release
 qualification remain open.
+
+## January 1 · Blood MessagePack, checked borrowed payloads and bounded recursion
+
+At 464d5698, seven of the thirteen source files parsed, 202 functions and
+21 tests translated cleanly, and the compiler reported 235 diagnostics.
+Proofs ebd0100d, dab22597 and 1a091b68 cover borrowed events, slice layout,
+byte decoding, callbacks and the external benchmark driver. The layout
+oracle uses the pinned 64-bit Blood ABI, including the distinction between
+default field alignment ordering and explicit C representation.
+
+8573c769 translates the cursor, wire and event operations. 90cb1938 and
+bfb977a5 address a move from indexed storage and the evaluation order of
+receiver-dependent arguments. 2b9ffa38 and 01534701 preserve signed output
+widths and honor an always-inline callee when a wrapper forwards an identical
+signature and arguments. The 129-container test stays within the original
+VM depth limit. The seeded round trip exposed stale inline string bytes
+after a spill. a079d8f8 and ba257403 cover equality across append histories,
+including allocation-free short labels. All source budgets are intact.
+
+Use the same environment as the CBOR proof, ENGINE_TREE at fdc7c32e and
+JIT_TREE at 0928223d. Both include the aggregate coercion and comparison
+work in [the constructor proof](enum-slices.md). The latter also includes
+bounded Cranelift frame placement for recursive decoders. The host was
+macOS 27.3.1 arm64, Rust 1.100.1, LLVM 23.1.8 and Blood 0.0.27.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=2
+(cd "$JIT_TREE" && CARGO_TARGET_DIR="$JIT_TREE/target" cargo build --offline --locked -p slime-cli)
+(cd "$ENGINE_TREE" && CARGO_TARGET_DIR="$ENGINE_TREE/target" cargo build --offline --locked --release -p slime-cli)
+export SLIME_BIN="$JIT_TREE/target/debug/slime"
+cargo build --offline --locked -p slime-port
+cargo build --offline --locked --release -p slime-port
+cargo clippy --offline --locked -p slime-port --all-targets -- -D warnings
+cargo test --offline --locked -p slime-port --test z02_linked_packages blood_
+export PORT="${CARGO_TARGET_DIR:-target}/release/slime-port"
+mkdir -p "$OUT/source" "$OUT/ports"
+paths=$(python3 -c 'import json; print(" ".join(x["path"] for x in json.load(open("docs/v0.1.0/evidence/orders/Z02/open20_manifest.json"))["blood"]))')
+git -C "$BLOOD_SRC" archive b3b3ac58df3326d9992321c99a4e23195970d8d3 LICENSE $paths | tar -x -C "$OUT/source"
+(cd "$OUT/source/pkg/msgpack" && "$BLOOD_BIN" test --offline) >"$OUT/msgpack.native" 2>&1
+"${CARGO_TARGET_DIR:-target}/debug/slime-port" pkg blood "$OUT/source/pkg/msgpack" -o "$OUT/debug" --json >"$OUT/debug.json"
+for src in "$OUT/source/pkg/"*; do
+    dst="$OUT/ports/$(basename "$src")"
+    "$PORT" pkg blood "$src" -o "$dst" --json >"$dst.json"
+    "$ENGINE_TREE/target/release/slime" check "$dst" --json >"$dst.check" || echo "incomplete $dst"
+done
+cmp "$OUT/debug/src/bench_tests.slime" "$OUT/ports/msgpack/src/bench_tests.slime"
+python3 - "$OUT/ports" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+reports = [json.loads(p.read_text()) for p in root.glob("*.json")]
+assert len(reports) == 20
+for key in ("files_total", "parse_errors", "prod_fns_total", "test_fns_total"):
+    print(key, sum(r[key] for r in reports))
+r = json.loads((root / "msgpack.json").read_text())
+assert r["parse_errors"] == r["obligations_count"] == 0 and not r["diag_counts"]
+assert r["prod_fns_clean"] == 304 and r["test_fns_clean"] == 92
+assert r["comments_emitted"] == r["comments_total"] == 465
+PY
+"$ENGINE_TREE/target/release/slime" test "$OUT/ports/msgpack" --backend vm --offline --no-record >"$OUT/msgpack.vm" 2>&1
+"$JIT_TREE/target/debug/slime" test "$OUT/ports/msgpack" --backend jit --jobs 2 --offline --no-record >"$OUT/msgpack.jit" 2>&1
+wc -c "$PORT" "$OUT/ports/msgpack/src/bench_tests.slime"
+shasum -a 256 "$OUT/msgpack.native" "$OUT/ports/msgpack/src/bench_tests.slime" "$OUT/msgpack.vm" "$OUT/msgpack.jit"
+```
+
+Native Blood, the Slime VM and Slime JIT each passed all 92 original tests
+without exclusions. VM took 2.43 seconds. JIT took 21.93 seconds including
+21.33 seconds compiling. The earlier implementation passed 81 in JIT.
+The linked suite passed 43 cases and strict reader Clippy passed. Both
+reader profiles emitted the same 355,769-byte module. SHA-256 in command
+order was
+`8dc7b04e7f5315c7faf4227bd21199be9454f1b189535b2c9ec6a871704f1410`,
+`b3b8bcde6fd3f8fcd0aecb5ff375eca0b47dda9c1039e7ba9e97411da99e6d02`,
+`923e030e74d4111d541f1d6e7434bf177996e3306d05600e9554a48d4e8ebde5` and
+`305574cd4da49b7938ffe5aefec130da17e4e542e1369b2dc0ca770f978940a8`.
+
+The release reader took 23.63 seconds to build and grew from 2,396,128
+to 2,477,008 bytes (+3.38%). Size qualification remains open. The pinned
+Blood scan now parses 178 of 247 files, finding 3,775 functions and
+1,019 tests. Nine packages have passed their native and JIT suites.
+Eleven remain open. The forwarding optimization requires identical
+parameter bindings, effects and return types. It does not implement
+arbitrary inlining or qualify runtime performance.
