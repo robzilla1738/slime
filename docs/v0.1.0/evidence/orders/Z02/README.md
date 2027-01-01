@@ -133,3 +133,28 @@ wc -c "$CARGO_TARGET_DIR/release/slime-port"
 ```
 
 Z02 remains provisional. Indexed and indirect parallel destinations require address capture, unknown multiple results require signatures, and bare returns involving named errors or blank results require additional lowering. Each of those forms raises a review diagnostic. This change does not establish the 85% unedited rate or test parity across 20 open packages per language.
+
+## January 1 linked packages and grouped declarations
+
+This follows `15a48b98`. Controls at `857aa5f3`, `bf5ab298`, `f28d9a6e` and `8843ee78` precede the corresponding fixes at `e3543b6d`, `8bb4d6bd`, `835624d6` and `7717b437`. Tests ran on macOS 27.3.1 arm64 with Rust and Cargo 1.100.1, Go 1.27.5, Clang 23.1.8, Node 26.15.1 and optimized Slime from `34fcce2f`.
+
+A three-variable rotation lost two declarations. Parenthesized declarations failed to parse. The Go parser now keeps complete specifications and the emitter evaluates their values before introducing names. It handles explicit types, zero initialization, tuple calls, blanks and shadowing. All three native Go tests and their unedited Slime translations passed.
+
+Five additional package checks failed initially. C and Go manifests used an invalid version, private Go functions were isolated from their callers, TypeScript lost declarations after multiline imports, nested tests were unreachable, a malformed package checked successfully against an empty root and two normalized paths silently overwrote one another. The follow-up external Go probes also exposed collisions between test packages and file-scoped aliases.
+
+The translator now builds a module tree before writing. It links C prototypes to unique non-static definitions, keeps Go declaration scope separate from file-local import scope, preserves external Go test packages, and emits Slime imports for relative TypeScript named imports, aliases and re-exports. Unknown source versions stay unknown in the report and use `0.0.0-unversioned` in the generated manifest. Invalid or empty translations cannot pass the shared checker. Colliding paths fail before writing.
+
+The checks ran original Go, TypeScript and C inputs first. Seven Go files passed four tests, four TypeScript files passed two tests, and two C files passed one test. The same seven tests passed after translation without edits. The package suite including the two rejection controls passed in 0.59 s. All 36 reader integration checks passed, including the three matched Blood programs. Strict Clippy passed. Set `SLIME_BIN` to the optimized compiler and use a separate `CARGO_TARGET_DIR`.
+
+```sh
+cargo test --locked --offline -p slime-port --test z02_go_parallel
+cargo test --locked --offline -p slime-port --test z02_linked_packages
+cargo test --locked --offline -p slime-port --tests --no-fail-fast
+cargo clippy --locked --offline -p slime-port --all-targets --no-deps -- -D warnings
+cargo build --locked --offline --release -p slime-port
+wc -c "$CARGO_TARGET_DIR/release/slime-port"
+```
+
+Test log SHA-256 was `0b72e8c21d8a2dbbcf0989d5387a862cfb476fc8bf30aefb9c71dd3e1a19a605`. The standalone release translator grew from 1,372,976 to 1,451,088 bytes (+5.69%). Record this for qualification against the last qualified binary. No override was used.
+
+Z02 remains provisional. These are local fixtures. Full open-package parity and the 85% threshold are unproven. Local imports do not cover general external dependencies, Go build tags and dot imports, C header preprocessing and arbitrary linkage, or TypeScript runtime module resolution and side-effect imports. Platform verification is still open.
