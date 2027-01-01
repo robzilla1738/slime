@@ -1,0 +1,111 @@
+//! Burrows-Wheeler transform for byte blocks. Provide one workspace index and one destination byte per input byte. Encoding returns the primary row (zero for empty input), decoding returns bytes written. Equal rotations sort by source offset. Heap sorting costs at most O(n² log n) byte comparisons, so prefer small blocks. Decoding is linear. Discard partial output on error.
+
+@copy
+pub enum BlockSortError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn earlier(src: [u8], a: usize, b: usize) -> bool {
+    let mut i = a
+    let mut j = b
+    for k in 0usize..src.len() {
+        if src[i] != src[j] { return src[i] < src[j] }
+        i += 1usize
+        j += 1usize
+        if i == src.len() { i = 0usize }
+        if j == src.len() { j = 0usize }
+    }
+    a < b
+}
+
+@no_alloc
+fn sift(src: [u8], mut rows: [usize], start: usize, count: usize) {
+    let mut root = start
+    while root < count/2usize {
+        let mut child = root*2usize+1usize
+        if child+1usize < count && earlier(src, rows[child], rows[child+1usize]) {
+            child += 1usize
+        }
+        if !earlier(src, rows[root], rows[child]) { return }
+        let x = rows[root]
+        rows[root] = rows[child]
+        rows[child] = x
+        root = child
+    }
+}
+
+@no_alloc
+pub fn encode(src: [u8], mut dst: [u8], mut rows: [usize]) -> Result<usize, BlockSortError> {
+    let n = src.len()
+    if dst.len() < n || rows.len() < n { return Err(.Capacity) }
+    for i in 0usize..n { rows[i] = i }
+    let mut parent = n/2usize
+    while parent > 0usize {
+        parent -= 1usize
+        sift(src, mut rows, parent, n)
+    }
+    let mut count = n
+    while count > 1usize {
+        count -= 1usize
+        let x = rows[0usize]
+        rows[0usize] = rows[count]
+        rows[count] = x
+        sift(src, mut rows, 0usize, count)
+    }
+    let mut row = 0usize
+    for i in 0usize..n {
+        let start = rows[i]
+        if start == 0usize { row = i; dst[i] = src[n-1usize] }
+        else { dst[i] = src[start-1usize] }
+    }
+    Ok(row)
+}
+
+@no_alloc
+pub fn decode(src: [u8], primary: usize, mut dst: [u8], mut links: [usize]) -> Result<usize, BlockSortError> {
+    let n = src.len()
+    if dst.len() < n || links.len() < n { return Err(.Capacity) }
+    if primary != 0usize && primary >= n { return Err(.InvalidInput) }
+    let mut cursor = [0usize; 256]
+    for i in 0usize..n { cursor[src[i].to_usize()] += 1usize }
+    let mut total = 0usize
+    for i in 0usize..256usize {
+        let count = cursor[i]
+        cursor[i] = total
+        total += count
+    }
+    for i in 0usize..n {
+        let c = src[i].to_usize()
+        links[i] = cursor[c]
+        cursor[c] += 1usize
+    }
+    let mut row = primary
+    let mut pos = n
+    while pos > 0usize {
+        pos -= 1usize
+        dst[pos] = src[row]
+        row = links[row]
+    }
+    Ok(n)
+}
+
+test "example" {
+    let mut work = [0usize; 3]
+    let mut buf = [0u8; 3]
+    let mut out = [0u8; 3]
+    let row = encode([2u8,1u8,2u8], mut buf, mut work)?
+    assert row == 1usize && buf[2usize] == 1u8
+    assert decode(buf, row, mut out, mut work)? == 3usize
+    assert out[1usize] == 1u8
+}
+
+test "boundaries" {
+    let mut work = [0usize; 4]
+    let mut buf = [0u8; 4]
+    assert encode([0u8; 0], mut buf, mut work)? == 0usize
+    assert encode([7u8; 4], mut buf, mut work)? == 0usize
+    assert encode([1u8; 5], mut buf, mut work).is_err()
+    assert decode([1u8], 1usize, mut buf, mut work).is_err()
+}

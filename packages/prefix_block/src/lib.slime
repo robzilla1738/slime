@@ -1,0 +1,48 @@
+//! Front-code one byte key against the preceding key in a sorted index. Store the common prefix length as two big-endian bytes followed by the literal suffix. Prefixes longer than 65535 bytes leave the excess in the suffix. Both functions return bytes written. Discard partial output on error.
+
+@copy
+pub enum PrefixBlockError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn encode(src: [u8], previous: [u8], mut dst: [u8]) -> Result<usize, PrefixBlockError> {
+    let mut n = 0usize
+    while n < 65535usize && n < src.len() && n < previous.len() && previous[n] == src[n] { n += 1usize }
+    let rest = src.len()-n
+    if dst.len() < 2usize || dst.len()-2usize < rest { return Err(.Capacity) }
+    dst[0usize] = (n/256usize).to_u8()
+    dst[1usize] = (n%256usize).to_u8()
+    for i in 0usize..rest { dst[2usize+i] = src[n+i] }
+    Ok(2usize+rest)
+}
+
+@no_alloc
+pub fn decode(src: [u8], previous: [u8], mut dst: [u8]) -> Result<usize, PrefixBlockError> {
+    if src.len() < 2usize { return Err(.InvalidInput) }
+    let n = src[0usize].to_usize()*256usize + src[1usize].to_usize()
+    if n > previous.len() { return Err(.InvalidInput) }
+    let rest = src.len()-2usize
+    if dst.len() < n || dst.len()-n < rest { return Err(.Capacity) }
+    for i in 0usize..n { dst[i] = previous[i] }
+    for i in 0usize..rest { dst[n+i] = src[2usize+i] }
+    Ok(n+rest)
+}
+
+test "example" {
+    let last = "hello".as_bytes()
+    let mut buf = [0u8; 4]
+    let mut key = [0u8; 5]
+    assert encode("helps".as_bytes(), last, mut buf)? == 4usize
+    assert decode(buf, last, mut key)? == 5usize
+    assert key[3usize] == 112u8
+}
+
+test "boundaries" {
+    let mut dst = [0u8; 3]
+    assert decode([0u8, 2u8], [1u8], mut dst).is_err()
+    assert decode([0u8], [1u8], mut dst).is_err()
+    assert encode([1u8; 2], [2u8], mut dst).is_err()
+    assert encode([0u8; 0], [1u8], mut dst)? == 2usize
+}
