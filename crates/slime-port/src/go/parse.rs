@@ -9,11 +9,12 @@ type CompElem = (Option<Expr>, Expr);
 struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
+    records: Vec<Decl>,
 }
 
 /// Parses a Go token stream (with automatic semicolons already inserted) into a `GoFile`.
 pub fn parse(toks: &[Token]) -> Result<GoFile, (usize, String)> {
-    let mut p = Parser { toks, pos: 0 };
+    let mut p = Parser { toks, pos: 0, records: Vec::new() };
     let mut file = GoFile::default();
     p.skip_semis();
     if p.eat_kw("package") {
@@ -48,6 +49,8 @@ pub fn parse(toks: &[Token]) -> Result<GoFile, (usize, String)> {
             ));
         }
     }
+    p.records.append(&mut file.decls);
+    file.decls = p.records;
     Ok(file)
 }
 
@@ -1066,7 +1069,7 @@ impl<'a> Parser<'a> {
                 elems.push((
                     None,
                     Expr::CompositeLit {
-                        ty: GoType::Named("anon".to_owned()),
+                        ty: GoType::Named(String::new()),
                         elems: nested,
                         line: self.line(),
                     },
@@ -1082,7 +1085,7 @@ impl<'a> Parser<'a> {
                 let val = if self.check_sym("{") {
                     let nested = self.parse_comp_lit_elems()?;
                     Expr::CompositeLit {
-                        ty: GoType::Named("anon".to_owned()),
+                        ty: GoType::Named(String::new()),
                         elems: nested,
                         line: self.line(),
                     }
@@ -1125,8 +1128,17 @@ impl<'a> Parser<'a> {
             });
         }
         if self.check_sym("[") || self.check_kw("map") || self.check_kw("struct") {
-            let ty = self.parse_type()?;
+            let mut ty = self.parse_type()?;
             if self.check_sym("{") {
+                let elem = match &mut ty {
+                    GoType::Array(_, elem) | GoType::Slice(elem) => elem.as_mut(),
+                    other => other,
+                };
+                if matches!(elem, GoType::Struct(_)) {
+                    let name = format!("_GoRecord_{line}_{}", self.records.len());
+                    let ty = std::mem::replace(elem, GoType::Named(name.clone()));
+                    self.records.push(Decl::Type(TypeDecl { name, ty, line }));
+                }
                 let elems = self.parse_comp_lit_elems()?;
                 return Ok(Expr::CompositeLit { ty, elems, line });
             }

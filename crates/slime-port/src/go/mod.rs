@@ -8,6 +8,7 @@ pub mod ast;
 pub mod emit;
 pub mod lex;
 pub mod parse;
+mod strings;
 
 use crate::{PortError, PortModule, SourceLang};
 use std::collections::BTreeMap;
