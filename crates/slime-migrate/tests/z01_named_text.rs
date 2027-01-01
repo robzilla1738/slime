@@ -34,7 +34,19 @@ fn run_generated() {
     assert!(module.diagnostics.is_empty(), "{:?}", module.diagnostics);
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("named_text.slime");
     fs::write(&path, &module.slime_source).expect("write");
-    let cli = std::env::var_os("SLIME_BIN").unwrap_or_else(|| "slime".into());
+    let cli = std::env::var_os("SLIME_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let exe = format!("slime{}", std::env::consts::EXE_SUFFIX);
+            let sibling = PathBuf::from(env!("CARGO_BIN_EXE_slime-migrate")).with_file_name(&exe);
+            if sibling.is_file() {
+                sibling
+            } else {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target/release")
+                    .join(exe)
+            }
+        });
     let out = Command::new(cli)
         .arg("test")
         .arg(path)
