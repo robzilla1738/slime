@@ -1,0 +1,19 @@
+struct Buffers { keys: Vec<i32>, values: Vec<i32>, hits: Vec<i32> }
+fn collect_hits(keys: [i32], values: [i32], mut hits: Vec<i32>) {
+    for i in 0usize..keys.len() {
+        if keys[i] == 5i32 { hits.push(values[i]) }
+    }
+}
+fn select_hits(mut table_data: Buffers, n: usize) {
+    let keys = table_data.keys.as_slice()
+    let values = table_data.values.as_slice()
+    collect_hits(keys[0usize..n], values[0usize..n], mut table_data.hits)
+}
+pub fn main() -> i32 {
+    let mut data = Buffers { keys: Vec.new(), values: Vec.new(), hits: Vec.new() }
+    data.keys.push(5i32)
+    data.values.push(31i32)
+    select_hits(mut data, 1usize)
+    assert data.hits[0usize] == 31i32
+    0i32
+}

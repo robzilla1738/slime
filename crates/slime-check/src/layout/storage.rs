@@ -540,28 +540,19 @@ impl Checker<'_> {
     }
 
     pub(crate) fn views_alias(&self, a: LocalId, b: LocalId) -> bool {
-        if a == b {
-            return true;
+        self.places_alias(&PlacePath::local(a), &PlacePath::local(b))
+    }
+
+    pub(crate) fn places_alias(&self, a: &PlacePath, b: &PlacePath) -> bool {
+        if a.root == b.root {
+            return a.overlaps(b);
         }
-        // Only the owner's leading fields share coordinates across views.
-        // Indices and ranges may be relative to a reborrowed slice.
-        fn same_storage(a: &PlacePath, b: &PlacePath) -> bool {
-            if a.root != b.root {
-                return false;
-            }
-            for (left, right) in a.projs.iter().zip(&b.projs) {
-                match (left, right) {
-                    (PlaceProj::Field(x), PlaceProj::Field(y)) if x == y => {}
-                    (PlaceProj::Field(_), PlaceProj::Field(_)) => return false,
-                    _ => break,
-                }
-            }
-            true
-        }
-        match (self.borrowed_views.get(&a), self.borrowed_views.get(&b)) {
-            (Some(x), Some(y)) => x.sources.iter().any(|p| y.sources.iter().any(|q| same_storage(p, q))),
-            (Some(x), None) => x.sources.iter().any(|p| p.root == b),
-            (None, Some(y)) => y.sources.iter().any(|p| p.root == a),
+        // A bound view can have several origins after a control-flow join.
+        // Never project coordinates relative to that binding onto its origin.
+        match (self.borrowed_views.get(&a.root), self.borrowed_views.get(&b.root)) {
+            (Some(x), Some(y)) => x.sources.iter().any(|p| y.sources.iter().any(|q| p.same_storage(q))),
+            (Some(x), None) => x.sources.iter().any(|p| p.same_storage(b)),
+            (None, Some(y)) => y.sources.iter().any(|p| p.same_storage(a)),
             (None, None) => false,
         }
     }

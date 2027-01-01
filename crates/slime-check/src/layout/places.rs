@@ -39,6 +39,22 @@ pub(crate) struct PlacePath {
 }
 
 impl PlacePath {
+    // Only the owner's leading fields share coordinates across views.
+    // Indices and ranges may be relative to a reborrowed slice.
+    pub(crate) fn same_storage(&self, b: &Self) -> bool {
+        if self.root != b.root {
+            return false;
+        }
+        for (left, right) in self.projs.iter().zip(&b.projs) {
+            match (left, right) {
+                (PlaceProj::Field(x), PlaceProj::Field(y)) if x == y => {}
+                (PlaceProj::Field(_), PlaceProj::Field(_)) => return false,
+                _ => break,
+            }
+        }
+        true
+    }
+
     pub(crate) fn local(root: LocalId) -> Self {
         Self { root, projs: Vec::new() }
     }
