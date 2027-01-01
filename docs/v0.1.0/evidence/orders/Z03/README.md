@@ -2094,3 +2094,55 @@ for qualification against the last qualified build. No performance or size
 target is waived. Table metrics, extra callbacks, ownership in arbitrary
 generic containers, descendant row allocations, full stage parity and
 cross-platform qualification remain open.
+
+### Table callback exclusivity and checked statistics
+
+Proof 13694445 showed that six row callback forms accepted a capture of
+the mutating receiver. The Rust seed rejected each with E0404, while
+independent tables were legal in all six. 606d75be rejects the conflicting
+capture and adds runtime exclusion during native visits. It also implements
+single-row and ID-bearing pair callbacks for both self-hosted execution paths.
+
+Proof 6069c02b exposed missing VM and C methods for callback access and
+statistics. ca400cab pinned defaults and nested row bytes. ed87a41a computes
+the checked logical stride once per concrete row layout, including generic
+instantiations. Independent columns omit padding between fields, while
+nested records use ABI padding and narrow integers use the seed's MIR
+width. Direct construction starts with eight slots. Zero-capacity insertion
+grows to four. Snapshots preserve live length, capacity, holes, retired
+slots, growth count and logical bytes. This also corrects a missed diagnostic
+for a closure without the required explicit mutable row parameter.
+
+macOS arm64 27.3.1, Python 3.15.3, Rust 1.100.1 and Clang 23.1.8.
+Use the Slime 0.0.10 release seed in SLIME and the updated Rust CLI
+from cf814bcf in TABLE_SEED. The three builds took 15.58 s, 5.78 s and
+5.10 s. Stage two and stage three matched in both generated source and
+binary. The focused suites passed 34/34 tests including negative controls.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/table-api/$d; done
+root=target/z03/table-api
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/table_metrics.py
+python3 -B compiler/tests/table_capture.py
+SLIME_BIN="$Z03_SLIMEC" python3 -B crates/slime-lower/tests/table_api.py -k bad
+python3 -B compiler/tests/native_tables.py
+python3 -B compiler/tests/native_table_lifetime.py
+python3 -B compiler/tests/tables.py
+python3 -B compiler/tests/callables.py
+```
+
+The self-hosted binary grew from 916,344 to 933,640 bytes (+1.9%) and
+emitted source from 2,480,193 to 2,524,980 bytes. Keep the original
+qualification targets for comparison against a qualified build. The
+observations here are incremental. Other target ABIs, columns conversion,
+full native library execution and complete stage parity remain open.
