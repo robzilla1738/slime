@@ -363,7 +363,7 @@ impl Checker<'_> {
                 let _ = span;
                 Some(Ty::Run(Box::new(w_ty), Box::new(i_ty)))
             }
-            BuiltinSym::FnHeapAllocs => {
+            BuiltinSym::FnHeapAllocs | BuiltinSym::FnHeapBytes => {
                 if self.current_gpu_stage.is_some() {
                     self.diagnostics.push(
                         Diagnostic::error("heap allocation counters are unavailable in shaders")
@@ -373,7 +373,11 @@ impl Checker<'_> {
                 }
                 if !args.is_empty() {
                     self.diagnostics.push(
-                        Diagnostic::error("heap_allocs() takes no arguments")
+                        Diagnostic::error(if sym == BuiltinSym::FnHeapBytes {
+                            "heap_bytes() takes no arguments"
+                        } else {
+                            "heap_allocs() takes no arguments"
+                        })
                             .with_code("E0309")
                             .with_primary(span, "expected no arguments"),
                     );
