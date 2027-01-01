@@ -597,3 +597,28 @@ test "AV1 temporal projection chooses the right 8x8 cell and rounds quarter-pel 
     let hole = current.stack(0usize, 0usize, target)
     assert hole.count == 0usize && hole.zero_ctx == 1usize
 }
+
+test "VP9 superframe budgets include hidden coded pictures" {
+    // One container packet carries a hidden keyframe followed by two displays.
+    let input: [u8; 49] = [
+        128u8, 73u8, 131u8, 66u8, 0u8, 0u8, 240u8, 0u8, 246u8, 0u8, 56u8, 36u8,
+        28u8, 24u8, 0u8, 0u8, 0u8, 32u8, 0u8, 0u8, 16u8, 191u8, 255u8, 255u8,
+        200u8, 215u8, 128u8, 49u8, 255u8, 255u8, 255u8, 236u8, 252u8, 135u8,
+        15u8, 255u8, 255u8, 255u8, 108u8, 140u8, 0u8, 0u8, 136u8, 143u8,
+        194u8, 42u8, 1u8, 1u8, 194u8,
+    ]
+    let packets = [vp9.Vp9Packet { start: 0usize, end: 49usize, invisible: false }]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_frames = 2usize
+    assert vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits).is_err()
+    limits.max_frames = 3usize
+    limits.max_chunks = 2usize
+    assert vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits).is_err()
+    limits.max_chunks = 3usize
+    limits.max_output_bytes = 1151usize
+    assert vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits).is_err()
+    limits.max_output_bytes = 1152usize
+    let result = vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits)?
+    assert result.frame_count == 2usize && result.pixels.len() == 768usize
+    assert result.pixels[0usize] == 81u8 && result.pixels[767usize] == 240u8
+}

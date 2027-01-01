@@ -1,8 +1,8 @@
-//! Single-reference VP9 motion modes, predictors and subpixel filtering.
+//! Single and compound VP9 motion modes, predictors and subpixel filtering.
 //! Motion vectors use eighths of a luma sample. Field locations are 8x8 cells.
 use super.common.{media_err, MediaError}
 use super.vp9_tables.{SEARCH, SUBPEL}
-use super.vp9_entropy.{Range, Model, INTER_BASE, MV_BASE}
+use super.vp9_entropy.{Range, Model, INTER_BASE, MV_BASE, PAIR_BASE}
 
 @copy
 pub struct MV {
@@ -26,25 +26,28 @@ fn bit(b: bool) -> usize { if b { 1usize } else { 0usize } }
 @copy
 pub struct Motion {
     pub reference: usize,
+    pub second: usize,
     pub filter: usize,
     pub mode: usize,
-    vectors: [MV; 4],
+    vectors: [[MV; 4]; 2],
 }
 
 pub fn intra() -> Motion {
-    Motion { reference: 0usize, filter: 3usize, mode: 0usize, vectors: [zero(); 4] }
+    Motion { reference: 0usize, second: 0usize, filter: 3usize, mode: 0usize, vectors: [[zero(); 4]; 2] }
 }
 
 fn round4(n: i32) -> i32 { if n < 0i32 { (n - 2i32) / 4i32 } else { (n + 2i32) / 4i32 } }
 
 impl Motion {
-    pub fn vector(self, index: usize, chroma: bool) -> MV {
-        if !chroma { return self.vectors[index] }
+    fn has(self, reference: usize) -> bool { self.reference == reference || self.second == reference }
+
+    pub fn vector(self, list: usize, index: usize, chroma: bool) -> MV {
+        if !chroma { return self.vectors[list][index] }
         let mut x = 0i32
         let mut y = 0i32
         for i in 0usize..4usize {
-            x += self.vectors[i].x
-            y += self.vectors[i].y
+            x += self.vectors[list][i].x
+            y += self.vectors[list][i].y
         }
         MV { x: round4(x), y: round4(y) }
     }
@@ -147,10 +150,8 @@ impl Field {
 
     fn search(self, reg: Region, prev: [Motion], params: Parameters, reference: usize, index: usize) -> List {
         let mut list = candidates()
-        let mut found = false
         let mut counter = 0usize
         for pass in 0usize..2usize {
-            if pass == 1usize && !found { break }
             for i in 0usize..9usize {
                 let m = if i < 8usize {
                     match self.at(reg, i) {
@@ -162,16 +163,21 @@ impl Field {
                     prev[reg.y * self.width + reg.x]
                 }
                 if pass == 0usize && i < 2usize { counter += count_mode(m) }
-                if i < 8usize { found = true }
-                if m.reference == 0usize || (pass == 0usize) != (m.reference == reference) { continue }
+                if m.reference == 0usize { continue }
                 let mut sub = 3usize
                 if pass == 0usize && i < 2usize && index < 4usize {
                     let above = SEARCH[reg.shape * 16usize + i * 2usize + 1usize] == 0i32
                     sub = if above { 2usize + index % 2usize } else { 1usize + 2usize * (index / 2usize) }
                 }
-                let v = m.vectors[sub]
-                if params.signs[m.reference] == params.signs[reference] { list.push(v) }
-                else { list.push(MV { x: -v.x, y: -v.y }) }
+                for k in 0usize..2usize {
+                    let source = if k == 0usize { m.reference } else { m.second }
+                    if source == 0usize || (pass == 0usize) != (source == reference) { continue }
+                    let v = m.vectors[k][sub]
+                    let other = m.vectors[0usize][sub]
+                    if pass == 1usize && k == 1usize && other.x == v.x && other.y == v.y { continue }
+                    if params.signs[source] == params.signs[reference] { list.push(v) }
+                    else { list.push(MV { x: -v.x, y: -v.y }) }
+                }
                 if list.count == 2usize { break }
             }
             if list.count == 2usize { break }
@@ -203,10 +209,18 @@ impl Field {
         let pos = reg.y * self.width + reg.x
         let a = if reg.y > 0usize { self.cells[pos - self.width] } else { intra() }
         let b = if reg.x > reg.start { self.cells[pos - 1usize] } else { intra() }
-        let reference = read_reference(data, mut r, model, a.reference, b.reference, reg.x > reg.start && reg.y > 0usize)
-        let list = self.search(reg, prev, params, reference, 4usize)
-        let nearest = precision(list.first, params.hp)
-        let near = precision(list.second, params.hp)
+        let available = bit(reg.x > reg.start) + bit(reg.y > 0usize)
+        let refs = references(data, mut r, model, params.signs, a, b, available)
+        let list = self.search(reg, prev, params, refs[0usize], 4usize)
+        let mut nearest = [zero(); 2]
+        let mut near = [zero(); 2]
+        nearest[0usize] = precision(list.first, params.hp)
+        near[0usize] = precision(list.second, params.hp)
+        if refs[1usize] != 0usize {
+            let other = self.search(reg, prev, params, refs[1usize], 4usize)
+            nearest[1usize] = precision(other.first, params.hp)
+            near[1usize] = precision(other.second, params.hp)
+        }
         let small = reg.shape < 3usize
         let mut mode = if small { 0usize } else { read_mode(data, mut r, model, list.context) }
         let filter = if params.filter < 4usize { params.filter } else {
@@ -214,36 +228,39 @@ impl Field {
                       else if a.filter == 3usize { b.filter } else { 3usize }
             tree(data, mut r, model.inter, INTER_BASE, 21usize + 2usize * ctx, 2usize)
         }
-        let mut out = Motion { reference: reference, mode: mode, filter: filter, vectors: [zero(); 4] }
+        let mut out = Motion { reference: refs[0usize], second: refs[1usize], mode: mode, filter: filter, vectors: [[zero(); 4]; 2] }
         let w = if reg.shape == 0usize || reg.shape == 1usize { 1usize } else { 2usize }
         let h = if reg.shape == 0usize || reg.shape == 2usize { 1usize } else { 2usize }
         for j in 0usize..(2usize / h) {
             for i in 0usize..(2usize / w) {
                 let at = j * h * 2usize + i * w
                 if small { mode = read_mode(data, mut r, model, list.context) }
-                let mut v = zero()
-                if mode == 3usize {
-                    v = new_mv(data, mut r, model, nearest, params.hp)
-                    if v.x <= -16384i32 || v.x >= 16383i32 || v.y <= -16384i32 || v.y >= 16383i32 {
-                        return Err(media_err(.InvalidData, pos, 1851u32))
-                    }
-                } else if mode < 2usize {
-                    if small {
-                        let subset = self.search(reg, prev, params, reference, at)
-                        let mut choices = candidates()
-                        if at == 3usize {
-                            choices.push(out.vectors[2usize])
-                            choices.push(out.vectors[1usize])
-                        }
-                        if at != 0usize { choices.push(out.vectors[0usize]) }
-                        choices.push(subset.first)
-                        choices.push(subset.second)
-                        v = if mode == 0usize { choices.first } else { choices.second }
-                    } else { v = if mode == 0usize { nearest } else { near } }
-                }
                 out.mode = mode
-                for y in 0usize..h {
-                    for x in 0usize..w { out.vectors[at + 2usize * y + x] = v }
+                for k in 0usize..2usize {
+                    if refs[k] == 0usize { break }
+                    let mut v = zero()
+                    if mode == 3usize {
+                        v = new_mv(data, mut r, model, nearest[k], params.hp)
+                        if v.x <= -16384i32 || v.x >= 16383i32 || v.y <= -16384i32 || v.y >= 16383i32 {
+                            return Err(media_err(.InvalidData, pos, 1851u32))
+                        }
+                    } else if mode < 2usize {
+                        if small {
+                            let subset = self.search(reg, prev, params, refs[k], at)
+                            let mut choices = candidates()
+                            if at == 3usize {
+                                choices.push(out.vectors[k][2usize])
+                                choices.push(out.vectors[k][1usize])
+                            }
+                            if at != 0usize { choices.push(out.vectors[k][0usize]) }
+                            choices.push(subset.first)
+                            choices.push(subset.second)
+                            v = if mode == 0usize { choices.first } else { choices.second }
+                        } else { v = if mode == 0usize { nearest[k] } else { near[k] } }
+                    }
+                    for y in 0usize..h {
+                        for x in 0usize..w { out.vectors[k][at + 2usize * y + x] = v }
+                    }
                 }
             }
         }
@@ -251,20 +268,85 @@ impl Field {
     }
 }
 
-fn read_reference(data: [u8], mut r: Range, model: Model, a: usize, b: usize, both: bool) -> usize {
-    let mut first = 2usize
-    let mut second = 2usize
-    if a != 0usize && b != 0usize {
-        first = 2usize * (bit(a == 1usize) + bit(b == 1usize))
-        second = if a == 1usize && b == 1usize { 3usize }
-                 else if a == 1usize || b == 1usize { 4usize * bit(a == 2usize || b == 2usize) }
-                 else { 2usize * (bit(a == 2usize) + bit(b == 2usize)) }
-    } else if a + b != 0usize {
-        first = 4usize * bit(a + b == 1usize)
-        second = if a + b == 1usize { 2usize + bit(both) } else { 4usize * bit(a + b == 2usize) }
+// §9.3.2. The reference opposite the other two sign biases is fixed.
+// The list containing it is selected by that reference's sign.
+fn references(data: [u8], mut r: Range, model: Model, signs: [bool; 4],
+              a: Motion, b: Motion, available: usize) -> [usize; 2] {
+    if model.reference_mode != 0usize {
+        let fixed = if signs[1usize] == signs[2usize] { 3usize }
+                    else if signs[1usize] == signs[3usize] { 2usize } else { 1usize }
+        let first = if fixed == 1usize { 2usize } else { 1usize }
+        let last = if fixed == 3usize { 2usize } else { 3usize }
+        let ctx = mode_index(a, b, available, fixed)
+        if model.reference_mode == 1usize || r.decision(data, model.pairs, PAIR_BASE, ctx) {
+            let node = 5usize + pair_index(a, b, available, fixed, first, last)
+            let other = if r.decision(data, model.pairs, PAIR_BASE, node) { last } else { first }
+            return if signs[fixed] { [other, fixed] } else { [fixed, other] }
+        }
     }
-    if !r.decision(data, model.inter, INTER_BASE, 33usize + 2usize * first) { return 1usize }
-    2usize + bit(r.decision(data, model.inter, INTER_BASE, 34usize + 2usize * second))
+    let (first, second) = single_indices(a, b, available)
+    if !r.decision(data, model.inter, INTER_BASE, 33usize + 2usize * first) { return [1usize, 0usize] }
+    [2usize + bit(r.decision(data, model.inter, INTER_BASE, 34usize + 2usize * second)), 0usize]
+}
+
+fn mode_index(a: Motion, b: Motion, available: usize, fixed: usize) -> usize {
+    if available == 0usize { return 1usize }
+    if available == 1usize {
+        if a.second != 0usize || b.second != 0usize { return 3usize }
+        return bit(a.reference + b.reference == fixed)
+    }
+    if a.second == 0usize && b.second == 0usize { return bit((a.reference == fixed) != (b.reference == fixed)) }
+    if a.second != 0usize && b.second != 0usize { return 4usize }
+    let single = if a.second == 0usize { a.reference } else { b.reference }
+    2usize + bit(single == 0usize || single == fixed)
+}
+
+fn pair_index(a: Motion, b: Motion, available: usize, fixed: usize, first: usize, last: usize) -> usize {
+    let x = if a.second > 0usize && a.reference == fixed { a.second } else { a.reference }
+    let y = if b.second > 0usize && b.reference == fixed { b.second } else { b.reference }
+    if x == 0usize && y == 0usize { return 2usize }
+    if x == 0usize || y == 0usize {
+        if available == 2usize { return 1usize + 2usize * bit(x + y != last) }
+        return (3usize + bit(a.second + b.second > 0usize)) * bit(x + y != last)
+    }
+    if x == last && y == last { return 0usize }
+    if a.second == 0usize && b.second == 0usize {
+        if (x == fixed && y == first) || (y == fixed && x == first) { return 4usize }
+        return if x == y { 3usize } else { 1usize }
+    }
+    if a.second != 0usize && b.second != 0usize { return if x == y { 4usize } else { 2usize } }
+    if x != last && y != last { return 4usize }
+    if (x == last && a.second > 0usize) || (y == last && b.second > 0usize) { 1usize } else { 2usize }
+}
+
+fn single_indices(a: Motion, b: Motion, available: usize) -> (usize, usize) {
+    let x = a.reference
+    let y = b.reference
+    if x == 0usize && y == 0usize { return (2usize, 2usize) }
+    if a.second == 0usize && b.second == 0usize {
+        if x == 0usize || y == 0usize {
+            if x + y == 1usize { return (4usize, 2usize + bit(available == 2usize)) }
+            return (0usize, 4usize * bit(x + y == 2usize))
+        }
+        let first = 2usize * (bit(x == 1usize) + bit(y == 1usize))
+        let second = if x == 1usize && y == 1usize { 3usize }
+                     else if x == 1usize || y == 1usize { 4usize * bit(x == 2usize || y == 2usize) }
+                     else { 2usize * (bit(x == 2usize) + bit(y == 2usize)) }
+        return (first, second)
+    }
+    if a.second > 0usize && b.second > 0usize {
+        let first = 1usize + bit(a.has(1usize) || b.has(1usize))
+        let second = if x == y && a.second == b.second { 3usize * bit(a.has(2usize)) } else { 2usize }
+        return (first, second)
+    }
+    let pair = if a.second > 0usize { a } else { b }
+    let single = if a.second > 0usize { y } else { x }
+    let gold = bit(pair.has(2usize))
+    let first = bit(pair.has(1usize)) + (if single == 0usize { 1usize } else { 3usize * bit(single == 1usize) })
+    let second = if available == 1usize { 3usize * gold }
+                 else if single <= 1usize { 1usize + 2usize * gold }
+                 else { 3usize * bit(single == 2usize) + gold }
+    (first, second)
 }
 
 fn tree(data: [u8], mut r: Range, probs: [u8], base: usize, at: usize, n: usize) -> usize {
@@ -325,7 +407,7 @@ fn new_mv(data: [u8], mut r: Range, model: Model, base: MV, allow_hp: bool) -> M
 // that visible plane, including when a padded block reaches past the edge.
 pub fn predict(mut pixels: Vec<u8>, stride: usize, x: usize, y: usize, n: usize,
                reference: [u8], width: usize, height: usize, mv: MV, chroma: bool,
-               filter: usize, residual: [i32]) {
+               filter: usize, residual: [i32], average: bool, final_pass: bool) {
     let scale = if chroma { 1i32 } else { 2i32 }
     let dx = mv.x * scale
     let dy = mv.y * scale
@@ -353,8 +435,11 @@ pub fn predict(mut pixels: Vec<u8>, stride: usize, x: usize, y: usize, n: usize,
             for k in 0usize..8usize {
                 sum += SUBPEL[vertical + k] * temp[(j + k) * n + i].to_i32()
             }
-            let pred = clamp((sum + 64i32) >> 7u32, 0i32, 255i32)
-            pixels[(y + j) * stride + x + i] = clamp(pred + residual[j * n + i], 0i32, 255i32).to_u8()
+            let at = (y + j) * stride + x + i
+            let mut pred = clamp((sum + 64i32) >> 7u32, 0i32, 255i32)
+            if average { pred = (pred + pixels[at].to_i32() + 1i32) / 2i32 }
+            if final_pass { pred += residual[j * n + i] }
+            pixels[at] = clamp(pred, 0i32, 255i32).to_u8()
         }
     }
 }

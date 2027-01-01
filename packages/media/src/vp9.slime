@@ -1,4 +1,4 @@
-//! VP9 Profile 0 shown keyframes and single-reference video, returned in cropped planar 8-bit 4:2:0.
+//! VP9 Profile 0 keyframes and single or compound prediction, returned in cropped planar 8-bit 4:2:0.
 //! Bitstream and decoding process specification v0.7 sections 6 and 8.
 use super.ivf.{Ivf}
 use super.common.{
@@ -300,11 +300,9 @@ impl Plane {
         let scale = 1usize + p
         let width = (hdr.width + p) / scale
         let height = (hdr.height + p) / scale
-        let mut ref_offset = 0usize
-        if inter {
-            ref_offset = hdr.refs[block.motion.reference - 1usize]
-            if p > 0usize { ref_offset += hdr.width * hdr.height + (plane - 1usize) * width * height }
-        }
+        let plane_offset = if p == 0usize { 0usize } else { hdr.width * hdr.height + (plane - 1usize) * width * height }
+        let refs = [block.motion.reference, block.motion.second]
+        let passes = if block.motion.second > 0usize { 2usize } else { 1usize }
         let mut level = hdr.level
         if level != 0i32 && hdr.apply_delta {
             let shift = (level / 32i32).to_u32()
@@ -344,10 +342,13 @@ impl Plane {
                     if r.invalid { return Err(media_err(.Truncated, 0usize, 1830u32)) }
                 }
                 if inter {
-                    let mv = block.motion.vector(min(1usize, j) * 2usize + min(1usize, i), p > 0usize)
-                    predict(mut self.pixels, self.width * 4usize, x * 4usize, y * 4usize, step * 4usize,
-                            prev[ref_offset..(ref_offset + width * height)], width, height, mv, p > 0usize,
-                            block.motion.filter, values)
+                    for k in 0usize..passes {
+                        let offset = hdr.refs[refs[k] - 1usize] + plane_offset
+                        let mv = block.motion.vector(k, min(1usize, j) * 2usize + min(1usize, i), p > 0usize)
+                        predict(mut self.pixels, self.width * 4usize, x * 4usize, y * 4usize, step * 4usize,
+                                prev[offset..(offset + width * height)], width, height, mv, p > 0usize,
+                                block.motion.filter, values, k > 0usize, k + 1usize == passes)
+                    }
                 } else {
                     self.predict(x * 4usize, y * 4usize, step * 4usize, mode, x > block.tile_x / scale, (i + 1usize) * step < w, values)
                 }
