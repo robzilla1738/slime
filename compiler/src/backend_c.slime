@@ -1310,7 +1310,8 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                wrapped_method(recv.as_str(), ast.exprs[eu].text.as_str()) {
                 return concrete_type(ast, cg.checked.instances, cg.active, cg.checked.expr_types[cg.mod_off + eu].as_str())
             }
-            if cg.checked.module_calls[cg.mod_off + eu] || ast.exprs[eu].text.as_str() == "parse" {
+            if cg.checked.module_calls[cg.mod_off + eu] || ast.exprs[eu].text.as_str() == "parse" ||
+                cg.checked.view_sources[cg.mod_off + eu] != NO_NODE {
                 return cg.checked.expr_types[cg.mod_off + eu].clone()
             }
             let bt = infer_ty(prog, ast, cg, ast.exprs[eu].a, "unknown")
@@ -2567,6 +2568,20 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
             let lt = infer_ty(prog, ast, cg, ea, expected)
             let rt = infer_ty(prog, ast, cg, eb, lt.as_str())
             let lv = emit_expr(prog, ast, mut cg, ea, lt.as_str())
+            if (eu32 == 2u32 || eu32 == 3u32) && lt.starts_with("Option<") {
+                let a = save_value(mut cg, lt.as_str(), lv.as_str())
+                let rhs = emit_expr(prog, ast, mut cg, eb, lt.as_str())
+                let b = save_value(mut cg, lt.as_str(), rhs.as_str())
+                let inner = unwrap_gen(lt.as_str(), "Option<")
+                let mut left = a.clone(); left.push_str(".val")
+                let mut right = b.clone(); right.push_str(".val")
+                let mut predicate = String.from(if eu32 == 2u32 { "(" } else { "!(" })
+                predicate.push_str(a.as_str()); predicate.push_str(".tag == "); predicate.push_str(b.as_str())
+                predicate.push_str(".tag && (!"); predicate.push_str(a.as_str()); predicate.push_str(".tag || ")
+                predicate.push_str(emit_bin_op_c(2u32, left.as_str(), right.as_str(), inner.as_str(), inner.as_str()).as_str())
+                predicate.push_str("))")
+                return predicate
+            }
             if matrix_width(lt.as_str()) > 0usize || is_float_vector(lt.as_str()) || is_float_vector(rt.as_str()) {
                 let lhs = save_value(mut cg, lt.as_str(), lv.as_str())
                 let rhs = emit_expr(prog, ast, mut cg, eb, rt.as_str())
@@ -2816,11 +2831,38 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
                 return emit_wrapped(prog, ast, mut cg, eu, source.as_str())
             }
             let mc_base = ea.to_usize()
+            let source_id = cg.checked.view_sources[cg.mod_off + eu]
+            if source_id != NO_NODE && (etext == "view_utf8" || etext == "as_utf8") {
+                let actual = infer_ty(prog, ast, cg, source_id, "unknown")
+                let value = emit_expr(prog, ast, mut cg, source_id, actual.as_str())
+                let view = borrow_view(actual.as_str(), value.as_str(), "[u8]")
+                let result = save_value(mut cg, "Option<str>", "{0}")
+                let mut line = String.from("  ")
+                line.push_str(result.as_str()); line.push_str(".tag = slime_view_utf8(")
+                line.push_str(view.as_str()); line.push_str(", &"); line.push_str(result.as_str())
+                line.push_str(".val);\n")
+                emit_stmt(mut cg, line.as_str())
+                return result
+            }
             if etext == "parse" && !cg.checked.module_calls[cg.mod_off + eu] {
                 let parsed = cg.checked.expr_types[cg.mod_off + eu].clone()
+                let actual = infer_ty(prog, ast, cg, ea, "str")
+                let source = emit_expr(prog, ast, mut cg, ea, actual.as_str())
+                let text = borrow_view(actual.as_str(), source.as_str(), "str")
+                if parsed.starts_with("Result<") && parsed.ends_with(",FmtError>") &&
+                    parsed != "Result<f32,FmtError>" && parsed != "Result<f64,FmtError>" {
+                    let ty = parsed[7usize..parsed.len() - 10usize]
+                    let result = save_value(mut cg, parsed.as_str(), "{0}")
+                    let mut line = String.from("  ")
+                    line.push_str(result.as_str()); line.push_str(".tag = !slime_parse_")
+                    line.push_str(ty); line.push_str("("); line.push_str(text.as_str())
+                    line.push_str(", &"); line.push_str(result.as_str()); line.push_str(".ok);\n")
+                    emit_stmt(mut cg, line.as_str())
+                    return result
+                }
                 if parsed == "Result<f32,FmtError>" || parsed == "Result<f64,FmtError>" {
                     let mut call = String.from(if parsed == "Result<f32,FmtError>" { "slime_parse_f32(" } else { "slime_parse_f64(" })
-                    call.push_str(emit_expr(prog, ast, mut cg, ea, "str").as_str())
+                    call.push_str(text.as_str())
                     call.push_str(")")
                     return call
                 }

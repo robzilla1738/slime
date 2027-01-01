@@ -770,6 +770,63 @@ static inline double slime_float_rem(double x, double y) {
     return signbit(x) ? -r : r;
 }
 
+static inline bool slime_view_utf8(slime_bytes_slice bytes, slime_str *out) {
+    size_t i = 0;
+    while (i < bytes.len) {
+        uint8_t lead = bytes.ptr[i++];
+        if (lead < 0x80) continue;
+        if (lead < 0xc2 || lead > 0xf4) return false;
+        size_t count = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+        if (bytes.len - i < count) return false;
+        uint8_t second = bytes.ptr[i];
+        // Exclude overlong encodings, UTF-16 surrogates and > U+10FFFF.
+        if ((lead == 0xe0 && second < 0xa0) || (lead == 0xed && second >= 0xa0) ||
+            (lead == 0xf0 && second < 0x90) || (lead == 0xf4 && second >= 0x90))
+            return false;
+        for (size_t j = 0; j < count; ++j)
+            if ((bytes.ptr[i++] & 0xc0) != 0x80) return false;
+    }
+    *out = (slime_str){ bytes.ptr, bytes.len };
+    return true;
+}
+
+static inline bool slime_parse_bool(slime_str s, bool *out) {
+    if (s.len == 4 && !memcmp(s.ptr, "true", 4)) *out = true;
+    else if (s.len == 5 && !memcmp(s.ptr, "false", 5)) *out = false;
+    else return false;
+    return true;
+}
+
+// Accumulate signed negatives directly to admit the most negative integer.
+// Checked builtins detect narrowing overflows even for promoted byte operands.
+#define SLIME_PARSE_INTEGER(name, type, signed_type)                            \
+    static inline bool slime_parse_##name(slime_str s, type *out) {           \
+        bool neg = (signed_type) && s.len && s.ptr[0] == '-';                 \
+        size_t i = neg ? 1 : 0;                                                 \
+        if (i >= s.len) return false;                                           \
+        type n = 0;                                                            \
+        for (; i < s.len; ++i) {                                                \
+            int digit = s.ptr[i] - '0';                                        \
+            if (digit < 0 || digit > 9 || __builtin_mul_overflow(n, 10, &n) ||\
+                __builtin_add_overflow(n, neg ? -digit : digit, &n))            \
+                return false;                                                  \
+        }                                                                      \
+        *out = n;                                                              \
+        return true;                                                           \
+    }
+SLIME_PARSE_INTEGER(i8, int8_t, true)
+SLIME_PARSE_INTEGER(i16, int16_t, true)
+SLIME_PARSE_INTEGER(i32, int32_t, true)
+SLIME_PARSE_INTEGER(i64, int64_t, true)
+SLIME_PARSE_INTEGER(isize, ptrdiff_t, true)
+SLIME_PARSE_INTEGER(u8, uint8_t, false)
+SLIME_PARSE_INTEGER(u16, uint16_t, false)
+SLIME_PARSE_INTEGER(u32, uint32_t, false)
+SLIME_PARSE_INTEGER(u64, uint64_t, false)
+SLIME_PARSE_INTEGER(usize, size_t, false)
+SLIME_PARSE_INTEGER(u128, slime_u128, false)
+#undef SLIME_PARSE_INTEGER
+
 /* Parse only finite decimal input. strtof rounds a decimal directly to f32. */
 #define SLIME_PARSE_FLOAT(name, type, parse)                                     \
     typedef struct { uint8_t tag; type ok; int32_t err; } slime_res_##name;      \

@@ -1,0 +1,15 @@
+fn valid(bytes: [u8]) -> bool {
+    match bytes.as_utf8() {
+        Some(s) => s.len() == bytes.len(),
+        None => false,
+    }
+}
+
+fn main() {
+    assert valid([0u8, 244u8, 143u8, 191u8, 191u8, 0u8])
+    assert !valid([244u8, 144u8, 128u8, 128u8])
+    assert !valid([237u8, 160u8, 128u8])
+    assert !valid([0u8, 192u8, 128u8])
+    assert valid([237u8, 159u8, 191u8])
+    assert !valid([226u8, 130u8])
+}

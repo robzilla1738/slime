@@ -9,9 +9,10 @@
 //! cannot execute fails with an explicit error instead of a silent default.
 
 use crate.ast.{NO_NODE}
+use crate.lexer.{decode_utf8}
 use crate.order_index.{IndexSlot, append_row, copy_index, erase_row, reserve_rows}
 use crate.check.{arithmetic_method, float_method, generic_inner, math_arity, is_float_vector, matrix_width, vector_component, vector_method, vector_width}
-use crate.integer.{arithmetic, arithmetic_op, ready}
+use crate.integer.{arithmetic, arithmetic_op, checked, ready}
 use crate.token.{Diag, IntBase, diag_new, strip_underscores, wide_magnitude}
 use crate.mir.{
     MStmtKind, MirFunc, MirModule, MirOp, MirRval, OpKind, RvalKind, TermKind,
@@ -831,6 +832,50 @@ fn collection_method(mut data: Val, name: str, arity: u32, take key: Val, take i
     (true, result, String.new())
 }
 
+fn utf8_value(data: Val) -> Val {
+    let mut bytes: Vec<u8> = Vec.with_capacity(data.kids.len())
+    let mut i = 0usize
+    while i < data.kids.len() {
+        bytes.push(data.kids[i].i.to_u8())
+        i += 1usize
+    }
+    let mut text = String.new()
+    i = 0usize
+    while i < bytes.len() {
+        let (scalar, width) = decode_utf8(bytes.as_slice(), i)
+        // A real replacement character is encoded in three bytes.
+        if width == 1usize && scalar == 0xfffdu32 { return val_agg("None") }
+        let _ = text.push_scalar(scalar)
+        i += width
+    }
+    let mut result = val_agg("Some")
+    let mut value = val_unit()
+    value.kind = .Str
+    value.s = text
+    result.kids.push(value)
+    result
+}
+
+fn parsed_value(text: str, ty: str) -> Option<Val> {
+    if ty == "f32" || ty == "f64" { return decimal_value(text, ty == "f32") }
+    if ty == "bool" {
+        if text == "true" || text == "false" { return Some(val_bool(text == "true")) }
+        return None
+    }
+    let neg = text.starts_with("-")
+    if neg && ty.starts_with("u") { return None }
+    let digits = if neg { text[1usize..text.len()] } else { text }
+    if digits.len() == 0usize || digits.contains("_") { return None }
+    let Some(n) = wide_magnitude(IntBase.Decimal, digits) else { return None }
+    if ty == "u128" { return Some(val_wide(n)) }
+    if n > 18446744073709551615u128 { return None }
+    let number = checked(ty, n.to_u64(), neg)
+    if !ready(number) { return None }
+    if wide_uint(ty) { return Some(val_uint(number.magnitude)) }
+    if number.negative { return Some(val_int(-1i64 - (number.magnitude - 1u64).to_i64())) }
+    Some(val_int(number.magnitude.to_i64()))
+}
+
 fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec<Val>) -> (bool, Val, String) {
     let os = m.funcs[fi].rvals[rvi].ops_start
     let ol = m.funcs[fi].rvals[rvi].ops_len
@@ -991,8 +1036,11 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
     if (mname == "as_slice" || mname == "as_mut_slice") && match recv.kind { .Agg => true, _ => false } {
         return (true, recv, String.new())
     }
-    if mname == "parse" && (target == "Result<f32,FmtError>" || target == "Result<f64,FmtError>") {
-        match decimal_value(recv.s.as_str(), target == "Result<f32,FmtError>") {
+    if mname == "as_utf8" && target == "Option<str>" {
+        return (true, utf8_value(recv), String.new())
+    }
+    if mname == "parse" && target.starts_with("Result<") && target.ends_with(",FmtError>") {
+        match parsed_value(recv.s.as_str(), target[7usize..target.len() - 10usize]) {
             Some(value) => {
                 let mut ok = val_agg("Ok")
                 ok.kids.push(value)
@@ -1725,6 +1773,8 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                     let line = val_to_string(clone_val(cargs[0usize]))
                                     stdout.push_str(line.as_str())
                                 }
+                            } else if cname == "str.view_utf8" && cargs.len() == 1usize {
+                                out_v = utf8_value(cargs[0usize])
                             } else if cname == "f64.from_bits" && cargs.len() == 1usize {
                                 out_v = val_f64(f64.from_bits(unsigned_bits(cargs[0usize].i)))
                             } else if cname == "f32.from_bits" && cargs.len() == 1usize {
