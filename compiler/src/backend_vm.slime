@@ -1825,6 +1825,14 @@ fn visit_table(m: MirModule, fi: usize, os: u32, ol: u32, name: str, mut locals:
     (true, val_unit(), String.new())
 }
 
+fn indexed_field(m: MirModule, owner: Val, field: str) -> Option<usize> {
+    let slot = match field_index(m, owner.s.as_str(), field) {
+        Some(p) => p,
+        None => return None,
+    }
+    if slot < owner.kids.len() { Some(slot) } else { None }
+}
+
 /// A projection borrows its root for this instruction only. Its result
 /// always owns its values, even when the destination is another local.
 fn read_projection(m: MirModule, fi: usize, rvi: usize, dst: usize, locals: [Val]) -> (bool, Val, String) {
@@ -1832,6 +1840,14 @@ fn read_projection(m: MirModule, fi: usize, rvi: usize, dst: usize, locals: [Val
     if match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } {
         let lid = m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()
         if lid >= locals.len() { return (false, val_unit(), String.from("unknown projection local")) }
+        let indexed = match m.funcs[fi].rvals[rvi].kind { .Field => false, _ => true }
+        if indexed && m.funcs[fi].rvals[rvi].name.len() > 0usize {
+            let slot = match indexed_field(m, locals[lid], m.funcs[fi].rvals[rvi].name.as_str()) {
+                Some(p) => p,
+                None => return (false, val_unit(), vm_err("invalid VM indexed field", m.funcs[fi].rvals[rvi].name.as_str())),
+            }
+            return project_value(m, fi, rvi, dst, locals, locals[lid].kids[slot])
+        }
         return project_value(m, fi, rvi, dst, locals, locals[lid])
     }
     let base = eval_op(m, fi, os, locals)
@@ -1908,6 +1924,30 @@ fn project_value(m: MirModule, fi: usize, rvi: usize, dst: usize, locals: [Val],
         _ => return (false, val_unit(), String.from("invalid VM projection")),
     }
     (true, out_v, String.new())
+}
+
+fn store_index(mut base: Val, idx: Val, take v: Val) -> (bool, Val, String) {
+    if base.s == "#map" {
+        let (_, row) = bucket_for(base, idx, key_hash(idx, 2166136261u32))
+        if row == 0u32 { return (false, val_unit(), String.from("index out of bounds")) }
+        base.kids[row.to_usize() - 1usize].kids[1usize] = v
+    } else if idx.s == "#range" && match idx.kind { .Agg => true, _ => false } {
+        let (ok, start, end) = slice_bounds(base.kids.len(), idx.kids[0usize], idx.kids[1usize], idx.b)
+        if !ok || end - start != v.kids.len() {
+            return (false, val_unit(), String.from("invalid mutable slice writeback"))
+        }
+        let mut j = start
+        while j < end {
+            base.kids[j] = clone_val(v.kids[j - start])
+            j += 1usize
+        }
+    } else {
+        if idx.i < 0i64 || idx.i.to_u64() >= base.kids.len().to_u64() {
+            return (false, val_unit(), String.from("index out of bounds"))
+        }
+        base.kids[idx.i.to_usize()] = v
+    }
+    (true, val_unit(), String.new())
 }
 
 fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, depth: u32, mut runtime: Runtime,
@@ -2289,26 +2329,14 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                     let idx = eval_op(m, fi, m.funcs[fi].stmts[st_i].idx_op, locals.as_slice())
                     let v = eval_op(m, fi, m.funcs[fi].rvals[rvi].ops_start, locals.as_slice())
                     if lid >= locals.len() { return (false, val_unit(), String.from("VM store to unknown local")) }
-                    if locals[lid].s == "#map" {
-                        let (_, row) = bucket_for(locals[lid], idx, key_hash(idx, 2166136261u32))
-                        if row == 0u32 { return (false, val_unit(), String.from("index out of bounds")) }
-                        locals[lid].kids[row.to_usize() - 1usize].kids[1usize] = v
-                    } else if idx.s == "#range" && match idx.kind { .Agg => true, _ => false } {
-                        let (ok, start, end) = slice_bounds(locals[lid].kids.len(), idx.kids[0usize], idx.kids[1usize], idx.b)
-                        if !ok || end - start != v.kids.len() {
-                            return (false, val_unit(), String.from("invalid mutable slice writeback"))
+                    let (ok, _, error) = if m.funcs[fi].stmts[st_i].field.len() > 0usize {
+                        let slot = match indexed_field(m, locals[lid], m.funcs[fi].stmts[st_i].field.as_str()) {
+                            Some(p) => p,
+                            None => return (false, val_unit(), vm_err("invalid VM indexed field", m.funcs[fi].stmts[st_i].field.as_str())),
                         }
-                        let mut j = start
-                        while j < end {
-                            locals[lid].kids[j] = clone_val(v.kids[j - start])
-                            j += 1usize
-                        }
-                    } else {
-                        if idx.i < 0i64 || idx.i.to_u64() >= locals[lid].kids.len().to_u64() {
-                            return (false, val_unit(), String.from("index out of bounds"))
-                        }
-                        locals[lid].kids[idx.i.to_usize()] = v
-                    }
+                        store_index(mut locals[lid].kids[slot], idx, take v)
+                    } else { store_index(mut locals[lid], idx, take v) }
+                    if !ok { return (false, val_unit(), error) }
                 }
                 .Unwind => {
                     let count = m.funcs[fi].stmts[st_i].dst.to_usize()
