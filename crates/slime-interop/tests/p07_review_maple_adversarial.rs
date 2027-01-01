@@ -88,10 +88,13 @@ fn make_cb_ac_module() -> ExportModule {
 
 #[test]
 fn p07_kotlin_non_scalar_callback_rejected() {
-    let mut m = ExportModule::new("badcb");
-    m.functions.push(AbiFunc {
-        name: "ret_bad".to_owned(),
-        export_symbol: "bad_ret".to_owned(),
+    // Wave 1G (29fb7e44) implemented Str/Handle callback params via slime_jni_str_to_c
+    // + slime_jni_tmp_free. Verify that path succeeds and genuinely unsupported
+    // non-scalar params (Slice/Array) and Java->C borrowed-Str returns remain rejected.
+    let mut supported = ExportModule::new("strcb");
+    supported.functions.push(AbiFunc {
+        name: "ret_str_cb".to_owned(),
+        export_symbol: "strcb_ret".to_owned(),
         doc: None,
         params: vec![],
         ret: AbiType::Callback {
@@ -102,9 +105,54 @@ fn p07_kotlin_non_scalar_callback_rejected() {
         },
         no_alloc: true,
     });
+    let pkg = emit_kotlin_package(&supported, &KotlinEmitOptions::default()).expect("Wave 1G Str cb");
+    assert!(pkg.jni_c_src.contains("slime_jni_str_to_c"));
+    assert!(pkg.jni_c_src.contains("slime_jni_tmp_free"));
+
+    for bad_param in [
+        AbiType::Slice { elem: Box::new(AbiType::I32), mutable: false },
+        AbiType::Array(Box::new(AbiType::I32), 4),
+    ] {
+        let mut m = ExportModule::new("badcb");
+        m.functions.push(AbiFunc {
+            name: "ret_bad".to_owned(),
+            export_symbol: "bad_ret".to_owned(),
+            doc: None,
+            params: vec![],
+            ret: AbiType::Callback {
+                params: vec![bad_param.clone()],
+                ret: Box::new(AbiType::I32),
+                thread_safe: false,
+                reentrant: false,
+            },
+            no_alloc: true,
+        });
+        assert!(
+            emit_kotlin_package(&m, &KotlinEmitOptions::default()).is_err(),
+            "unsupported Callback parameter {bad_param:?} must remain rejected"
+        );
+    }
+
+    let mut bad_ret = ExportModule::new("badcbret");
+    bad_ret.functions.push(AbiFunc {
+        name: "set_bad".to_owned(),
+        export_symbol: "bad_set".to_owned(),
+        doc: None,
+        params: vec![slime_interop::abi::AbiParam {
+            name: "cb".to_owned(),
+            ty: AbiType::Callback {
+                params: vec![AbiType::I32],
+                ret: Box::new(AbiType::Str),
+                thread_safe: false,
+                reentrant: false,
+            },
+        }],
+        ret: AbiType::Void,
+        no_alloc: true,
+    });
     assert!(
-        emit_kotlin_package(&m, &KotlinEmitOptions::default()).is_err(),
-        "non-scalar Callback parameter must remain rejected"
+        emit_kotlin_package(&bad_ret, &KotlinEmitOptions::default()).is_err(),
+        "Java->C Callback returning borrowed Str must remain rejected"
     );
 }
 
