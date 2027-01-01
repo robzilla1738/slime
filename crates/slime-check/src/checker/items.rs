@@ -712,10 +712,19 @@ impl Checker<'_> {
                     );
                 }
                 if let Some(fallback) = else_branch {
+                    // The initializer ran on both paths. Outside a loop a
+                    // diverging mismatch cannot carry moves past the let.
+                    // In loops break/continue can still carry them to an
+                    // exit or the next iteration, as in a one-armed if.
+                    let success_moves = self.loops.is_empty().then(|| self.moved_locals.clone());
                     let outer = std::mem::replace(&mut self.conditional_writes, true);
                     let result = self.check_block(fallback, None);
                     self.conditional_writes = outer;
-                    if self.tctx.resolve(&result) != Ty::Never {
+                    if self.tctx.resolve(&result) == Ty::Never {
+                        if let Some(moves) = success_moves {
+                            self.moved_locals = moves;
+                        }
+                    } else {
                         self.diagnostics.push(Diagnostic::error("the else block must exit on pattern mismatch")
                             .with_code("E0314").with_primary(fallback.span, "bindings would be uninitialized")
                             .with_help("return, break, continue, or use match to produce a value"));

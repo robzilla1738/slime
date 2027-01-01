@@ -1,3 +1,4 @@
+//! Ownership across divergent let-else fallbacks.
 use slime_check::check_module;
 use slime_diagnostics::{Diagnostic, SourceMap};
 use slime_hir::{lower_module, HirModule, ModuleId};
