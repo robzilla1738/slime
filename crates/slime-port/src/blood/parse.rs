@@ -993,7 +993,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("assert") {
             let cond = self.parse_expr(true)?;
             let arm_end=self.check_sym(",") && (self.peek(1).is_some_and(|next|next.line>self.line() || matches!(next.kind,TokKind::Sym("}"))) ||
-                self.peek(2).is_some_and(|t|matches!(t.kind,TokKind::Sym("=>"))));
+                self.followed_by_match_arm());
             let msg = if !arm_end && self.eat_sym(",") {
                 Some(self.parse_expr(true)?)
             } else {
@@ -1880,6 +1880,14 @@ impl<'a> Parser<'a> {
             base,
             line,
         })
+    }
+
+    fn followed_by_match_arm(&self) -> bool {
+        let mut next = Parser { toks: self.toks, pos: self.pos + 1, pending_gt: false };
+        loop {
+            if next.parse_pattern().is_err() { return false; }
+            if !next.eat_sym("|") { return next.check_sym("=>") || next.check_kw("if"); }
+        }
     }
 
     fn parse_match_arms(&mut self, catch: bool) -> Result<Vec<MatchArm>, (usize, String)> {
