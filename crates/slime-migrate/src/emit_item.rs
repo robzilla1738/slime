@@ -560,6 +560,10 @@ impl Emitter {
         self.emit_non_test_cfg(&im.attrs, line);
         let name = escape_ident(&im.ident.to_string());
         if let Some((_, items)) = &im.content {
+            let was_root = std::mem::replace(&mut self.is_root_file, false);
+            let path_len = self.module_path.len();
+            self.module_path.push_str("::");
+            self.module_path.push_str(&name);
             let parent_names = std::mem::replace(&mut self.file_local_names, crate::collect_file_local_names(items));
             let parent_display = std::mem::replace(&mut self.display_paths, display::paths(items));
             let parent_text = std::mem::replace(&mut self.text_bound, into_text::TextBound::for_items(items));
@@ -583,6 +587,8 @@ impl Emitter {
             self.float_casts = parent_casts;
             self.display_paths = parent_display;
             self.file_local_names = parent_names;
+            self.module_path.truncate(path_len);
+            self.is_root_file = was_root;
             let end_line = im
                 .content
                 .as_ref()
