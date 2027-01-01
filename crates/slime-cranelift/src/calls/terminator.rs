@@ -14,6 +14,7 @@ use slime_mir::{
 };
 
 use crate::layout::type_size_align_abi;
+use crate::lower::imports::Helper;
 use crate::trampoline::{
     CTX_DISPATCH_LEN_OFF, CTX_DISPATCH_TABLE_OFF, CTX_FRAME_STACK_LEN_OFF,
     CTX_FRAME_STACK_PTR_OFF,
@@ -29,6 +30,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         drops: &[LocalId],
         term: &Terminator,
     ) -> Result<(), String> {
+        if let Some(&(state_id, resume_blk, kind)) = self.coro_suspend_blocks.get(&block.id) {
+            return self.lower_coro_call_term(block, drops, term, state_id, resume_blk, kind);
+        }
         match term {
             Terminator::Call { callee, args, dst, next, span } => {
                 self.current_span = *span;
@@ -108,5 +112,177 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
 
             _ => unreachable!("terminator routed to wrong lowering group"),
         }
+    }
+
+    fn lower_coro_call_term(
+        &mut self,
+        block: &slime_mir::BasicBlock,
+        drops: &[LocalId],
+        term: &Terminator,
+        state_id: u32,
+        resume_blk: cranelift_codegen::ir::Block,
+        kind: crate::conc::coro::CoroSuspendKind,
+    ) -> Result<(), String> {
+        use crate::conc::coro::{CoroSuspendKind, CORO_PENDING};
+        use crate::layout::{is_direct_arg_type, type_contains_table, type_size_abi};
+        use crate::trampoline::CTX_CALL_DEPTH_OFF;
+        use cranelift_codegen::ir::BlockArg;
+        use slime_mir::{MirIntrinsic, Operand};
+
+        let Terminator::Call {
+            callee,
+            args,
+            dst,
+            next,
+            span,
+        } = term
+        else {
+            unreachable!("coro call terminator expected");
+        };
+        self.current_span = *span;
+        let (ret_slot, dst_info) = if let Some(d) = dst {
+            let dty = place_ty(self.module, self.func, d)?;
+            let (sz, align) = type_size_align_abi(self.module, &dty)
+                .ok_or_else(|| format!("cannot compute ABI size for type {:?}", dty))?;
+            let (slot, _) = self.temp_slot(sz.max(1));
+            (Some(slot), Some((d.clone(), sz, align)))
+        } else {
+            (None, None)
+        };
+        let after_blk = self.builder.create_block();
+        self.builder.append_block_param(after_blk, types::I32);
+
+        let emit_poll = |this: &mut Self, is_resume: bool| -> Result<(), String> {
+            let sid_v = this.builder.ins().iconst(types::I32, i64::from(state_id));
+            let ret_addr = match ret_slot {
+                Some(slot) => this.builder.ins().stack_addr(this.ptr_ty, slot, 0),
+                None => this.builder.ins().iconst(this.ptr_ty, 0),
+            };
+            let status = match kind {
+                CoroSuspendKind::ChanRecvWait => {
+                    let Operand::FuncRef(fid) = callee else {
+                        return Err("coro ChanRecvWait must be FuncRef".into());
+                    };
+                    let Some(MirIntrinsic::ChanRecvWait { elem_ty }) =
+                        this.module.functions[fid.index()].intrinsic.clone()
+                    else {
+                        return Err("expected ChanRecvWait intrinsic".into());
+                    };
+                    let sz = type_size_abi(this.module, &elem_ty)?;
+                    let (h, _) = this.eval_operand_scalar(&args[0], *span)?;
+                    let (dl, _) = this.eval_operand_scalar(&args[1], *span)?;
+                    let (dst_ptr, _) = this.eval_operand_scalar(&args[2], *span)?;
+                    let sz_v = this.builder.ins().iconst(types::I32, i64::from(sz));
+                    let call = this.runtime_call(
+                        Helper::CoroPollRecvWait,
+                        &[this.ctx_ptr, h, dl, dst_ptr, sz_v, sid_v, ret_addr],
+                    )?;
+                    this.builder.inst_results(call)[0]
+                }
+                CoroSuspendKind::ChanSendWait => {
+                    let Operand::FuncRef(fid) = callee else {
+                        return Err("coro ChanSendWait must be FuncRef".into());
+                    };
+                    let Some(MirIntrinsic::ChanSendWait { elem_ty }) =
+                        this.module.functions[fid.index()].intrinsic.clone()
+                    else {
+                        return Err("expected ChanSendWait intrinsic".into());
+                    };
+                    let sz = type_size_abi(this.module, &elem_ty)?;
+                    let (h, _) = this.eval_operand_scalar(&args[0], *span)?;
+                    let src_ptr = if is_resume {
+                        this.builder.ins().iconst(this.ptr_ty, 0)
+                    } else if is_direct_arg_type(&elem_ty) {
+                        let (val, _) = this.eval_operand_scalar(&args[1], *span)?;
+                        let (_, tmp) = this.temp_slot(8);
+                        this.builder.ins().store(MemFlagsData::new(), val, tmp, 0);
+                        tmp
+                    } else {
+                        this.eval_operand_scalar(&args[1], *span)?.0
+                    };
+                    let (dl, _) = this.eval_operand_scalar(&args[2], *span)?;
+                    let (rej_ptr, _) = this.eval_operand_scalar(&args[3], *span)?;
+                    let sz_v = this.builder.ins().iconst(types::I32, i64::from(sz));
+                    let ty_fid = if type_contains_table(this.module, &elem_ty) {
+                        fid.0
+                    } else {
+                        u32::MAX
+                    };
+                    let fid_v = this.builder.ins().iconst(types::I32, i64::from(ty_fid));
+                    let call = this.runtime_call(
+                        Helper::CoroPollSendWait,
+                        &[
+                            this.ctx_ptr,
+                            h,
+                            src_ptr,
+                            sz_v,
+                            fid_v,
+                            dl,
+                            rej_ptr,
+                            sid_v,
+                            ret_addr,
+                        ],
+                    )?;
+                    this.builder.inst_results(call)[0]
+                }
+                CoroSuspendKind::CoroCall(child_fid) => {
+                    let args_ptr = if is_resume {
+                        this.builder.ins().iconst(this.ptr_ty, 0)
+                    } else {
+                        this.pack_args_buf(args, *span)?.0
+                    };
+                    let cf_v = this.builder.ins().iconst(types::I32, i64::from(child_fid.0));
+                    let call = this.runtime_call(
+                        Helper::CoroCallChild,
+                        &[this.ctx_ptr, cf_v, args_ptr, ret_addr, sid_v],
+                    )?;
+                    this.builder.inst_results(call)[0]
+                }
+            };
+            this.builder
+                .ins()
+                .jump(after_blk, &[BlockArg::Value(status)]);
+            Ok(())
+        };
+
+        emit_poll(self, false)?;
+        self.builder.switch_to_block(resume_blk);
+        emit_poll(self, true)?;
+
+        self.builder.switch_to_block(after_blk);
+        let status = self.builder.block_params(after_blk)[0];
+        let pend_v = self
+            .builder
+            .ins()
+            .iconst(types::I32, i64::from(CORO_PENDING as i32));
+        let is_pend = self.builder.ins().icmp(IntCC::Equal, status, pend_v);
+        let pend_blk = self.builder.create_block();
+        let done_blk = self.builder.create_block();
+        self.builder.ins().brif(is_pend, pend_blk, &[], done_blk, &[]);
+
+        self.builder.switch_to_block(pend_blk);
+        self.builder
+            .ins()
+            .store(MemFlagsData::new(), self.saved_depth, self.ctx_ptr, CTX_CALL_DEPTH_OFF);
+        self.builder.ins().return_(&[pend_v]);
+
+        self.builder.switch_to_block(done_blk);
+        let glue = self
+            .func
+            .call_cleanup
+            .get(&block.id)
+            .map_or(&[][..], Vec::as_slice);
+        self.emit_check_callee_status(status, glue, drops)?;
+        if let (Some(slot), Some((d, sz, align))) = (ret_slot, dst_info) {
+            let (dst_addr, _) = self.compute_place_addr(&d, *span)?;
+            if sz > 0 {
+                let ret_addr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                self.emit_memcpy(dst_addr, ret_addr, sz, align, align)?;
+            }
+        }
+        self.builder
+            .ins()
+            .jump(self.mir_blocks[next.index()], &[]);
+        Ok(())
     }
 }

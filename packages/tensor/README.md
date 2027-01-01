@@ -11,6 +11,7 @@ Pure Slime (`edition = "2026"`, zero `unsafe`/`trusted` code, zero implicit capa
 - **Solvers** (`src/solver.slime`): `solve_tri_lower_f64`, `solve_tri_upper_f64`, `solve_lu_f64` (partial pivoting), `solve_cholesky_f64` (symmetry + SPD checks), and `solve_cg_csr_f64`.
 - **Portable `@cpu_gpu` kernels** (`src/gpu.slime`, `src/gpu_simd.slime`): emit WGSL, MSL, HLSL, SPIR-V, Wasm32, and WebGPU compute modules (`slime build src/gpu.slime --lib --target web --emit-shaders --emit-compute`), plus two-storage-arg native SIMD kernels (`src/gpu_simd.slime` with `--target native --emit-compute --simd128`).
 - **Explicit route planning & portable host interface** (`src/graph.slime`, `host.mjs`, `host.d.mts`): validates `slime.tensor.graph.v1` descriptors, separates `DataMovementReport` from `ErrorReport`, and enforces explicit vendor routes (`auto`, `scalar`, `simd`, `gpu_metal`, `vendor_accelerate`, `vendor_mps`) without silent substitution or fallback.
+- **Direct native / Metal 4 GEMM bridge example** (`examples/native_metal_bridge/`, intentionally outside `src/` with no `slime.toml` so `packages/tensor` stays 100% pure Slime / `E0221`-free): compiles `bridge.slime --lib --target native --release` (`libbridge.a`) and links it with `metal_bridge.m` to populate inputs, dispatch live Metal 4 FP32 GEMM, and verify every output element against Slime's Neumaier-compensated FP64 reference.
 
 ## Running Checks & Hardware Benchmarks
 
@@ -19,6 +20,7 @@ slime check packages/tensor
 slime test packages/tensor/tests/tensor_suite.slime --backend vm
 slime test packages/tensor/tests/tensor_suite.slime --backend jit
 slime build packages/tensor/src/gpu.slime --lib --target web --emit-shaders --emit-compute --out /tmp/tensor-web
+bash packages/tensor/examples/native_metal_bridge/run_bridge.sh target/debug/slime
 bash bench/v008/compute/tensor/run_bench.sh
 ```
 

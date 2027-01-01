@@ -25,3 +25,14 @@ pub use layers.{Linear, Conv2d, LayerNorm, Embedding}
 pub use attention.MultiHeadAttention
 pub use optim.{SgdState, AdamWState}
 pub use train.{TrainConfig, TrainReport}
+
+test "ml self-test: sha256 vector, f32 LE encoding, and exact chip routing" {
+    let h = sha256_bytes("abc".as_bytes())
+    assert(h[0usize] == 0xbau8 && h[1usize] == 0x78u8 && h[2usize] == 0x16u8 && h[3usize] == 0xbfu8)
+    assert(h[28usize] == 0xf2u8 && h[29usize] == 0x00u8 && h[30usize] == 0x15u8 && h[31usize] == 0xadu8)
+    let b1 = f32_to_le_bytes(1.0f32)
+    assert(b1[0usize] == 0x00u8 && b1[1usize] == 0x00u8 && b1[2usize] == 0x80u8 && b1[3usize] == 0x3fu8)
+    let d = select_chip_route(Some(.CpuScalar), .ExactBits, 0.0f64, false, 0.0f64, false, 0.0f64, false, 0.0f64).unwrap()
+    assert(!d.used_ai_chip)
+    assert(select_chip_route(Some(.AppleNeuralEngine), .ExactBits, 0.0f64, true, 1.0e-5f64, false, 0.0f64, false, 0.0f64).is_err())
+}

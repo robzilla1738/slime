@@ -38,7 +38,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             let addr = self.builder.ins().iadd_imm_s(base, offset);
             return Ok((addr, cur_ty));
         }
-        let mut addr = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[place.local.index()], 0);
+        let mut addr = self.local_addr(place.local.index());
         let mut active_variant: Option<u32> = None;
 
         for proj in &place.projections {
@@ -160,7 +160,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             .ok_or("invalid index local")?
             .ty
             .clone();
-        let addr = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[idx_local.index()], 0);
+        let addr = self.local_addr(idx_local.index());
         match ty {
             Type::U32 => {
                 self.emit_shadow_check(addr, 4, 4, AccessMode::ReadInit)?;

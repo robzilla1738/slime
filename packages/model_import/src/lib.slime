@@ -21,3 +21,14 @@ pub use infer.{
     decode_f16_le, safetensors_load_f32, gguf_load_tensor_f32,
     onnx_load_initializer_f32, imported_linear_relu_forward,
 }
+
+test "model_import self-test: f16 decode and linear ReLU forward" {
+    assert(decode_f16_le(0x3c00u16).unwrap() == 1.0f32)
+    assert(decode_f16_le(0x7c00u16).is_err())
+    let w = [1.0f32, 2.0f32, -3.0f32, 4.0f32]
+    let b = [0.5f32, -3.0f32]
+    let x = [2.0f32, 1.0f32]
+    let y = imported_linear_relu_forward(w.as_slice(), b.as_slice(), x.as_slice(), 2usize, 2usize, true).unwrap()
+    assert(y.len() == 2usize && abs(y[0usize] - 4.5f32) <= 1.0e-6f32 && y[1usize] == 0.0f32)
+    assert(imported_linear_relu_forward(w.as_slice(), b.as_slice(), x.as_slice(), 3usize, 2usize, true).is_err())
+}

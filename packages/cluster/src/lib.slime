@@ -12,3 +12,23 @@ pub use graph.{
 }
 pub use protocol.{FrameHeader, EffectEntry, EffectLog, encode_header, decode_header}
 pub use collectives.{all_reduce_sum_f64, all_gather_f64, broadcast_f64}
+
+test "cluster self-test: link bytes, epoch fencing, and Neumaier all-reduce" {
+    let c0 = StageRef { node_id: 0u32, device: .Cpu, device_index: 0u32 }
+    let g0 = StageRef { node_id: 0u32, device: .Gpu, device_index: 0u32 }
+    let g1 = StageRef { node_id: 1u32, device: .Gpu, device_index: 0u32 }
+    let edges = [
+        TensorEdge { src: c0, dst: g0, numel: 64u64, elem_bytes: 4u64 },
+        TensorEdge { src: g0, dst: g1, numel: 128u64, elem_bytes: 8u64 },
+    ]
+    let t = validate_edges(edges.as_slice()).unwrap()
+    assert(t.intra_device_bytes == 0u64 && t.intra_node_bytes == 256u64 && t.inter_machine_bytes == 1024u64)
+    let h = FrameHeader { version: 1u8, frame_type: 2u8, epoch: 3u64, rank: 1u32, seq: 9u64, payload_len: 16u32 }
+    let enc = encode_header(h)
+    assert(decode_header(enc.as_slice(), 3u64, 4u32).unwrap().seq == 9u64)
+    assert(decode_header(enc.as_slice(), 4u64, 4u32).is_err())
+    let mut log = EffectLog.new()
+    assert(log.commit_once(1u64, 7u64) && !log.commit_once(1u64, 7u64))
+    let red = all_reduce_sum_f64([1.0e16f64, 1.0f64, -1.0e16f64].as_slice(), 3usize, 1usize).unwrap()
+    assert(abs(red[0usize] - 1.0f64) <= 1.0e-12f64)
+}

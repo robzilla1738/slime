@@ -217,6 +217,19 @@ Single-shot timing noise (`check_ms` / `release_build_ms`, no hot-path compiler 
   - `k08_smooth_f32` `--strict-nan` (`69.6%` on `znver5` AVX-512F; Apple M5 Max `--strict-nan` `13/20 >= 80%`, `71.0%–106.4%`): `lanes_ifconv.rs:115-129` already defers qNaN canonicalization (`fcmp uno` + `select`) to the single function exit — minimal 2-op sequence; the C hand-tuned baselines (`ht_k08_smooth_f32` in `v03_bench20.rs:608,769`) omit qNaN canonicalization and were intentionally left unmodified rather than weakening the baseline.
   - Windows x86-64 and Linux ARM64 physical hosts were not run.
 
+## Wave 2A Verification Addendum (`893c32c7` + `v0.1.0/feat/w2a-s04-s07-v03-w01`)
+
+Confirmed runtime CPU feature detection and lock-free atomic multi-version dispatch thunks are already live in `crates/slime-llvm/src/simd/multiversion.rs` (`x86_64` inline `cpuid` + `xgetbv(0)` for SSE2/AVX2/AVX-512F+DQ+BW+VL+FMA+F16C, Linux ARM64 `getauxval(AT_HWCAP)` for SVE/NEON, Apple ARM64 baseline NEON, Linux RV64 `getauxval(AT_HWCAP)` for RVV, Wasm32 SIMD128; no duplicate stub added).
+
+- **Verified (macOS `arm64`, `rustc 1.100.1`, LLVM `23.1.8`):**
+  ```sh
+  cargo test --locked --offline -p slime-llvm --test v03_simd_matrix
+  cargo test --locked --offline -p slime-cranelift --test v03_cranelift_simd
+  ```
+  - `slime-llvm::v03_simd_matrix`: **8/8 PASS** (`6.80s`).
+  - `slime-cranelift::v03_cranelift_simd`: **3/3 PASS** (`0.02s`).
+- **Still open:** physical SVE and physical RISC-V vector silicon; automatic `@lanes` front-end-to-LLVM wiring is handled in Wave 2E (`crates/slime-syntax/`, `slime-hir/`, `slime-check/`, `slime-lower/`).
+
 ## Wave 2E Addendum — `@lanes` End-to-End Wiring (HIR -> Check -> Lower -> MIR)
 
 - Retained parsed `LanesAttr` options in `crates/slime-hir/src/attrs.rs` (rejecting duplicates/param-site usage with `E0216`), validated `FnItem` signatures and rejected non-fn `@lanes` in `crates/slime-hir/src/forms/item/registration.rs`.
