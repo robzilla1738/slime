@@ -101,3 +101,33 @@ fn ordinary_control() {
 fn cross_both_words() {
     verify(SOURCE, 6);
 }
+
+#[test]
+fn invalid_signed_or_zero_stride_on_empty_range() {
+    for stride in ["-18446744073709551616i128", "0u128"] {
+        let source = format!("pub fn probe() {{ let _ = (2i128..1i128).step_by({stride}) }}");
+        let mut m = compile_to_mir_for_target(
+            "bad_stride",
+            &source,
+            BuildProfile::Release,
+            PointerWidth::W64,
+        )
+        .expect("check stride");
+        verify_mir(&mut m).expect("verify guarded range");
+        assert!(matches!(
+            Vm::new(&m).call_by_name("probe", vec![]),
+            Err(slime_vm::VmError::Trap {
+                code: slime_mir::TrapCode::InvalidRefinement,
+                ..
+            })
+        ));
+        let mut jit = LiveSession::new(m, JitOptions::default()).expect("initialize checked JIT");
+        assert!(matches!(
+            jit.call_by_name("probe", vec![]),
+            Err(slime_cranelift::CraneliftError::Trap {
+                code: slime_mir::TrapCode::InvalidRefinement,
+                ..
+            })
+        ));
+    }
+}
