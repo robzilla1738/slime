@@ -159,6 +159,8 @@ slime_io_err_t slime_net_v1_tcp_connect_host(
 slime_io_err_t slime_net_v1_tcp_connect_host_phased(
     slime_net_v1_t *net, const char *host, size_t host_len, uint32_t port,
     uint64_t dns_deadline_ns, uint64_t connect_timeout_ns, uint64_t *out_stream);
+slime_io_err_t slime_net_v1_resolve_host(
+    slime_net_v1_t *net, const char *host, size_t host_len, slime_sockaddr_t *out_addr);
 slime_io_err_t slime_net_v1_tcp_read(
     slime_net_v1_t *net,
     uint64_t stream,

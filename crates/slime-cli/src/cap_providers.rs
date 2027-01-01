@@ -407,6 +407,7 @@ const DESKTOP_CLIPBOARD_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 struct HeadlessPickedFile {
     is_save: bool,
+    display_name: String,
     committed: Vec<u8>,
     staged: Vec<u8>,
     save_started: bool,
@@ -528,13 +529,23 @@ impl HeadlessDesktop {
                 let fh = self.next_file;
                 self.next_file += 1;
                 let is_save = method == "desktopwindow_save_file_dialog";
+                let raw_name = val_to_string(args.get(1))?;
+                let display_name = raw_name.rsplit(['/', '\\']).next().unwrap_or("").to_owned();
                 self.files.insert(fh, HeadlessPickedFile {
                     is_save,
+                    display_name,
                     committed: Vec::new(),
                     staged: Vec::new(),
                     save_started: false,
                 });
                 Ok(res_ok(Value::U64(fh)))
+            }
+            "pickedfile_display_name" => {
+                let fh = val_to_u64(args.first())?;
+                match self.files.get(&fh) {
+                    Some(file) => Ok(res_ok(bytes_to_val(file.display_name.as_bytes()))),
+                    None => Ok(res_err(IoErrorKind::StaleHandle)),
+                }
             }
             "pickedfile_read" => {
                 let fh = val_to_u64(args.first())?;
@@ -1000,6 +1011,13 @@ impl CapabilityProvider for HostCapabilities {
                         .as_mut()
                         .map_or(Err(TrapCode::MissingCapability), |rpc| call_tls_rpc(rpc, method, args)),
                     "Net" if net_tls.is_some() => call_net_rpc(net_tls.as_mut().expect("checked"), method, args),
+                    "Net" if method == "resolve_host" => {
+                        let host = val_to_string(args.first())?;
+                        Ok(match net.resolve_host(&host) {
+                            Ok(a) => res_ok(pack_sockaddr_val(a)),
+                            Err(e) => res_err(e.kind),
+                        })
+                    }
                     "Net" if method == "tcp_connect_host" || method == "tcp_connect_host_phased" => {
                         let (res, dns_ips) = if method == "tcp_connect_host_phased" {
                             call_net_connect_host_phased_os(net, clock, args)
@@ -1030,6 +1048,13 @@ impl CapabilityProvider for HostCapabilities {
                 "Fs" => call_fs_mem(&mut m.fs, method, args),
                 "Desktop" => m.desktop.call(method, args),
                 "Http" => m.http.call(method, args),
+                "Net" if method == "resolve_host" => {
+                    let host = val_to_string(args.first())?;
+                    Ok(match m.net.resolve_host(&host) {
+                        Ok(a) => res_ok(pack_sockaddr_val(a)),
+                        Err(e) => res_err(e.kind),
+                    })
+                }
                 "Net" if method == "tcp_connect_host" || method == "tcp_connect_host_phased" => {
                     let (res, dns_ips) = call_net_connect_host_mem(&mut m.net, args);
                     if let (Some(log), Some(ips)) = (m.io_log.as_mut(), dns_ips) {
@@ -1742,6 +1767,7 @@ fn call_net_rpc(rpc: &mut NetTlsRpcClient, method: &str, args: &[Value]) -> Resu
                 Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
+        "resolve_host" => res_err(IoErrorKind::NotSupported),
         "tcplistener_local_addr" => {
             pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
             match rpc.call(5, &pay) {

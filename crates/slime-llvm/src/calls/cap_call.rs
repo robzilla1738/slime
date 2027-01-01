@@ -236,6 +236,18 @@ impl<'a> FnEmitter<'a> {
                     self.cap_store_result_scalar(d, &rc, &out_h, "i64")?;
                 }
             }
+            ("Net", "resolve_host") => {
+                let (hp, hl) = self.cap_slice_parts(&args[0])?;
+                let out_a = self.cap_alloc_slot("[2 x i32]");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {hp}, i64 {hl}, ptr {out_a})");
+                if let Some(d) = dst {
+                    self.cap_store_result_ok_writer(d, &rc, |this, pay_ok| {
+                        let _ = writeln!(this.out, "  call void @llvm.memcpy.p0.p0.i64(ptr {pay_ok}, ptr {out_a}, i64 8, i1 false)");
+                        Ok(())
+                    })?;
+                }
+            }
             ("Net", "tcplistener_local_addr" | "tcpstream_peer_addr") => {
                 let (h, _) = self.eval_operand(&args[0])?;
                 let out_a = self.cap_alloc_slot("[2 x i32]");
@@ -1170,6 +1182,22 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, ptr {np}, i64 {nl}, ptr {fp}, i64 {fl}, ptr {out_f})");
                 if let Some(d) = dst {
                     self.cap_store_result_scalar(d, &rc, &out_f, "i64")?;
+                }
+            }
+            ("Desktop", "pickedfile_display_name") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let out_p = self.cap_alloc_slot("ptr");
+                let out_l = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store ptr null, ptr {out_p}");
+                let _ = writeln!(self.out, "  store i64 0, ptr {out_l}");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, ptr {out_p}, ptr {out_l})");
+                if let Some(d) = dst {
+                    self.cap_store_result_bytes_free(d, &rc, &out_p, &out_l, "slime_cap_desktop_free_buf")?;
+                } else {
+                    let bp = self.next_tmp();
+                    let _ = writeln!(self.out, "  {bp} = load ptr, ptr {out_p}");
+                    let _ = writeln!(self.out, "  call void @slime_cap_desktop_free_buf(ptr {bp})");
                 }
             }
             ("Desktop", "pickedfile_read") => {

@@ -212,3 +212,11 @@ rm -rf target .slime                                                            
   - `slime_runtime_record.c` marks HTTP `101 Switching Protocols` WebSocket upgrades `incomplete_reason: "ambiguous_response_framing"` without decoding RFC 6455 frames in C (no `runtime/` edits in this PR).
   - Live `slime_order` startup DB init emits events under `request_id: "native"` (flagged `slow` on this loaded host).
   - Real container daemon / cloud request-driven host, hardware PMU/GPU timestamp collection (`G10`), cross-OS runs, and `A23`–`A26` remain open.
+
+
+## Wave 2G addendum — RFC 6455 WebSocket frame boundary recording
+
+- **Added WebSocket frame recording after HTTP `101` upgrades** in `runtime/slime-rt-record/parts/slime_runtime_record/{02_heap_windows.inc,07_http_requests_heap.inc}` (amalgamated into `slime_runtime_record.c`):
+  - Marks `c->ws_upgraded = 1` on `status == 101 && clen == 0u` (since `1xx` responses carry no `Content-Length`, `parse_content_length` sets `exact = 0`).
+  - `ws_scan_frames_locked` parses RFC 6455 headers (FIN, opcode, masked flag, 7/16/64-bit length), records compact JSON markers (`{"ws":true,"fin":...,"opcode":...,"masked":...,"len":...}`), and fails closed via `http_gap_locked` on invalid RSV bits, fragmented/oversized control frames, 64-bit MSB-set lengths, and truncated headers/payloads.
+- **Verification (macOS ARM64):** `crates/slime-cli/tests/w2g_s05_r12_y05_e2e.rs::y05_ws_frame_recording_valid_and_invalid_controls` **PASS** (verifies `"ws":true`, `"opcode":1`, `"opcode":2`, and `"invalid_ws_rsv"` in real `SLMRUN02` output); `slime_runtime_record.c` compiles cleanly under `clang -std=c11 -Wall -Wextra -Werror -DSLIME_STORE_RECORDING`.

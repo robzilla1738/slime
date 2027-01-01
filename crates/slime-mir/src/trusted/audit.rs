@@ -426,6 +426,7 @@ fn cap_symbol(cap: &str, method: &str) -> Option<&'static str> {
         ("Net", "tcp_connect") => "slime_cap_net_tcp_connect",
         ("Net", "tcp_connect_host") => "slime_cap_net_tcp_connect_host",
         ("Net", "tcp_connect_host_phased") => "slime_cap_net_tcp_connect_host_phased",
+        ("Net", "resolve_host") => "slime_cap_net_resolve_host",
         ("Net", "tcplistener_local_addr") => "slime_cap_net_tcplistener_local_addr",
         ("Net", "tcpstream_peer_addr") => "slime_cap_net_tcpstream_peer_addr",
         ("Net", "tcplistener_accept") => "slime_cap_net_tcplistener_accept",
@@ -534,6 +535,7 @@ fn cap_symbol(cap: &str, method: &str) -> Option<&'static str> {
         ("Desktop", "desktopwindow_open_file_dialog") => "slime_cap_desktop_open_file_dialog",
         ("Desktop", "desktopwindow_save_file_dialog") => "slime_cap_desktop_save_file_dialog",
         ("Desktop", "pickedfile_read") => "slime_cap_desktop_file_read",
+        ("Desktop", "pickedfile_display_name") => "slime_cap_desktop_file_display_name",
         ("Desktop", "pickedfile_write") => "slime_cap_desktop_file_write",
         ("Desktop", "pickedfile_close") => "slime_cap_desktop_file_close",
         ("Desktop", "desktopwindow_clear_color") => "slime_cap_desktop_clear",
@@ -575,6 +577,7 @@ fn cap_helper_symbols(sym: &str) -> &'static [&'static str] {
         | "slime_cap_ws_wssession_close_frame" => &["slime_cap_ws_free_buf"],
         "slime_cap_desktop_event_text"
         | "slime_cap_desktop_clipboard_get"
+        | "slime_cap_desktop_file_display_name"
         | "slime_cap_desktop_file_read" => &["slime_cap_desktop_free_buf"],
         _ => &[],
     }

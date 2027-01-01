@@ -248,6 +248,9 @@ static void test_clipboard_desktop_core(void) {
     CHECK(slime_desktop_file_display_name(ctx, fh, &full_name, &full_len) == SLIME_IO_OK &&
           full_len == strlen(note_name) && memcmp(full_name, note_name, full_len) == 0,
           "unicode full display name preserved");
+    { extern int32_t slime_cap_desktop_file_display_name(uint64_t, uint8_t **, uint64_t *);
+      uint8_t *bn = NULL; uint64_t bl = 0u;
+      CHECK(slime_cap_desktop_file_display_name(0u, &bn, &bl) == SLIME_IO_ERR_STALE_HANDLE, "cap stale display name"); }
     CHECK(slime_desktop_file_close(ctx, fh) == SLIME_IO_OK, "close unicode open");
 
     CHECK(slime_desktop_close(ctx, win) == SLIME_IO_OK, "close win");

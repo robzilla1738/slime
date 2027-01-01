@@ -268,3 +268,10 @@ Observed: `Valid plan with 177 work orders, 45 gates and 28 inherited tickets.
   was not changed; the clipboard/file lossless guarantees are verified on the
   native C runtime and the Notes/UI Slime tests. No full-workspace test or full
   `tools/ci.sh` run was claimed for this order.
+
+
+## Wave 2G addendum — `PickedFile.display_name`
+
+- **Added `PickedFile.display_name(self) -> Result<String, IoError>`** across `contracts/v007_ops.toml`, `crates/slime-mir/src/trusted/{audit.rs,inventory.tsv,inventory.tsv.gz}`, `crates/slime-llvm/src/calls/{cap_symbols.rs,cap_call.rs}`, `crates/slime-cli/src/cap_providers.rs` (`HeadlessPickedFile::display_name`), `runtime/slime-rt-desktop/{slime_cap_desktop.c,test_desktop_lossless.c}`, `runtime/slime_runtime_contracts.h`, and `runtime/slime-rt-bindings/src/lib.slime`.
+- Reuses the existing `slime_desktop_file_display_name` in `runtime/slime-rt-desktop/slime_desktop_v1.c` (zero edits to `slime_desktop_v1.c`), returning a caller-freed copy via `slime_cap_desktop_free_buf`.
+- **Verification (macOS ARM64):** `crates/slime-cli/tests/w2g_s05_r12_y05_e2e.rs::r12_picked_file_display_name_typechecks_and_runs_headless` **PASS** (returns `"report.txt"` from `"/tmp/dir/report.txt"` and passes `slime check`); `runtime/contracts/check_contracts.py` **OK** (`710` exported functions).

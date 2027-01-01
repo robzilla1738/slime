@@ -886,6 +886,10 @@ extern "c" {
     // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
     pub fn slime_cap_net_tcpstream_peer_addr(h: u64, arg1: MutPtr<u32>) -> u32
+    // ownership: host=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); out_addr=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
+    // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
+    // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
+    pub fn slime_cap_net_resolve_host(host: Ptr<u8>, host_len: u64, arg2: MutPtr<u32>) -> u32
     // ownership: no pointer parameters or return; all values passed by value
     // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
@@ -1218,6 +1222,10 @@ extern "c" {
     // errors: returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (net/listener/stream internal mutex); destroy only after concurrent calls stop
     pub fn slime_net_v1_tcp_connect_host_phased(net: MutPtr<slime_net_v1_t>, host: Ptr<u8>, host_len: usize, port: u32, dns_deadline_ns: u64, connect_timeout_ns: u64, out_stream: MutPtr<u64>) -> i32
+    // ownership: net=borrowed_opaque (caller-owned slime_net_v1_t borrowed for this call; callee does not free); host=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); out_addr=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
+    // errors: returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
+    // threads: any thread (net/listener/stream internal mutex); destroy only after concurrent calls stop
+    pub fn slime_net_v1_resolve_host(net: MutPtr<slime_net_v1_t>, host: Ptr<u8>, host_len: usize, out_addr: MutPtr<slime_sockaddr_t>) -> i32
     // ownership: net=borrowed_opaque (caller-owned slime_net_v1_t borrowed for this call; callee does not free); host=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); addrs=borrowed_in (read-only pointer to sockaddr_storage; caller retains ownership for the call); out_stream=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (net/listener/stream internal mutex); destroy only after concurrent calls stop
@@ -2330,6 +2338,10 @@ extern "c" {
     // errors: returns uint32/int32 cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (bridge handle tables and desktop state are mutex-protected); file handle must not be used after close
     pub fn slime_cap_desktop_file_read(fh: u64, offset: u64, limit: u64, out_ptr: MutPtr<MutPtr<u8>>, out_len: MutPtr<u64>) -> i32
+    // ownership: out_ptr=owned_out_transfer (callee allocates/writes; caller owns and releases via slime_cap_desktop_free_buf); out_len=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
+    // errors: returns uint32/int32 cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
+    // threads: any thread (bridge handle tables and desktop state are mutex-protected); file handle must not be used after close
+    pub fn slime_cap_desktop_file_display_name(fh: u64, out_ptr: MutPtr<MutPtr<u8>>, out_len: MutPtr<u64>) -> i32
     // ownership: ptr=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); out_written=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: returns uint32/int32 cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (bridge handle tables and desktop state are mutex-protected); file grant table shared; use owner thread

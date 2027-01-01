@@ -438,9 +438,19 @@ int32_t slime_cap_desktop_file_write(
     return (int32_t)err;
 }
 
-int32_t slime_cap_desktop_file_close(uint64_t fh) {
-    return (int32_t)slime_desktop_file_close(cap_desktop(), fh);
+int32_t slime_cap_desktop_file_display_name(uint64_t fh, uint8_t **out_ptr, uint64_t *out_len) {
+    if (!out_ptr || !out_len) return SLIME_IO_ERR_INVALID_INPUT;
+    *out_ptr = NULL; *out_len = 0u;
+    const char *name = NULL; size_t nlen = 0u;
+    slime_io_err_t err = slime_desktop_file_display_name(cap_desktop(), fh, &name, &nlen);
+    if (err != SLIME_IO_OK || !name) return (int32_t)(err != SLIME_IO_OK ? err : SLIME_IO_ERR_IO);
+    uint8_t *buf = (uint8_t *)malloc(nlen > 0u ? nlen : 1u);
+    if (!buf) return SLIME_IO_ERR_NO_SPACE;
+    if (nlen > 0u) memcpy(buf, name, nlen);
+    *out_ptr = buf; *out_len = (uint64_t)nlen;
+    return SLIME_IO_OK;
 }
+int32_t slime_cap_desktop_file_close(uint64_t fh) { return (int32_t)slime_desktop_file_close(cap_desktop(), fh); }
 
 int32_t slime_cap_desktop_clear(uint64_t win, uint32_t color) { return (int32_t)slime_desktop_clear(cap_desktop(), win, rgba_from_u32(color)); }
 int32_t slime_cap_desktop_fill_rect(uint64_t win, float x, float y, float w, float h, float radius, uint32_t color) { return (int32_t)slime_desktop_fill_rect(cap_desktop(), win, x, y, w, h, radius, rgba_from_u32(color)); }

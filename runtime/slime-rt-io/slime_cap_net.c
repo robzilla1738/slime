@@ -101,152 +101,90 @@ static void pack_addr(slime_sockaddr_t a, uint32_t out[2]) {
 
 uint32_t slime_cap_net_tcp_listen(uint32_t ip_be, uint32_t port, uint64_t *out_h) {
     if (port > 65535u) return (uint32_t)SLIME_IO_ERR_PERMISSION_DENIED;
-    slime_sockaddr_t bound;
-    memset(&bound, 0, sizeof(bound));
-    return (uint32_t)slime_net_v1_tcp_listen(cap_net(), unpack_addr(ip_be, port), out_h, &bound);
+    slime_sockaddr_t bound = {0}; return (uint32_t)slime_net_v1_tcp_listen(cap_net(), unpack_addr(ip_be, port), out_h, &bound);
 }
-
 uint32_t slime_cap_net_tcp_listen_addr(const uint8_t *addr, uint64_t len, uint64_t *out_h) {
-    slime_sockaddr_t bound;
-    memset(&bound, 0, sizeof(bound));
-    return (uint32_t)slime_net_v1_tcp_listen_addr(
-        cap_net(), (const char *)addr, (size_t)len, out_h, &bound);
+    slime_sockaddr_t bound = {0}; return (uint32_t)slime_net_v1_tcp_listen_addr(cap_net(), (const char *)addr, (size_t)len, out_h, &bound);
 }
-
 uint32_t slime_cap_net_tcp_connect(uint32_t ip_be, uint32_t port, uint64_t dl, uint64_t *out_h) {
     if (port > 65535u) return (uint32_t)SLIME_IO_ERR_PERMISSION_DENIED;
     return (uint32_t)slime_net_v1_tcp_connect(cap_net(), unpack_addr(ip_be, port), dl, out_h);
 }
-
-uint32_t slime_cap_net_tcp_connect_host(
-    const uint8_t *host, uint64_t host_len, uint32_t port, uint64_t dl, uint64_t *out_h) {
-    return (uint32_t)slime_net_v1_tcp_connect_host(
-        cap_net(), (const char *)host, (size_t)host_len, port, dl, out_h);
+uint32_t slime_cap_net_tcp_connect_host(const uint8_t *host, uint64_t host_len, uint32_t port, uint64_t dl, uint64_t *out_h) {
+    return (uint32_t)slime_net_v1_tcp_connect_host(cap_net(), (const char *)host, (size_t)host_len, port, dl, out_h);
 }
-
-uint32_t slime_cap_net_tcp_connect_host_phased(
-    const uint8_t *host, uint64_t host_len, uint32_t port, uint64_t dns_dl, uint64_t conn_timeout_ns, uint64_t *out_h) {
+uint32_t slime_cap_net_tcp_connect_host_phased(const uint8_t *host, uint64_t host_len, uint32_t port, uint64_t dns_dl, uint64_t conn_timeout_ns, uint64_t *out_h) {
     return (uint32_t)slime_net_v1_tcp_connect_host_phased(cap_net(), (const char *)host, (size_t)host_len, port, dns_dl, conn_timeout_ns, out_h);
 }
-
-uint32_t slime_cap_net_tcplistener_local_addr(uint64_t h, uint32_t out_addr[2]) {
-    slime_sockaddr_t addr;
-    memset(&addr, 0, sizeof(addr));
-    slime_io_err_t rc = slime_net_v1_tcp_local_addr(cap_net(), h, &addr);
+uint32_t slime_cap_net_resolve_host(const uint8_t *host, uint64_t host_len, uint32_t out_addr[2]) {
+    if (!out_addr) return (uint32_t)SLIME_IO_ERR_INVALID_INPUT;
+    slime_sockaddr_t addr = {0}; slime_io_err_t rc = slime_net_v1_resolve_host(cap_net(), (const char *)host, (size_t)host_len, &addr);
     if (rc == SLIME_IO_OK) pack_addr(addr, out_addr);
     return (uint32_t)rc;
 }
-
+uint32_t slime_cap_net_tcplistener_local_addr(uint64_t h, uint32_t out_addr[2]) {
+    slime_sockaddr_t addr = {0}; slime_io_err_t rc = slime_net_v1_tcp_local_addr(cap_net(), h, &addr);
+    if (rc == SLIME_IO_OK) pack_addr(addr, out_addr);
+    return (uint32_t)rc;
+}
 uint32_t slime_cap_net_tcpstream_peer_addr(uint64_t h, uint32_t out_addr[2]) {
     if (!out_addr) return (uint32_t)SLIME_IO_ERR_INVALID_INPUT;
-    slime_sockaddr_t addr;
-    memset(&addr, 0, sizeof(addr));
-    slime_io_err_t rc = slime_net_v1_tcp_peer_addr(cap_net(), h, &addr);
+    slime_sockaddr_t addr = {0}; slime_io_err_t rc = slime_net_v1_tcp_peer_addr(cap_net(), h, &addr);
     if (rc == SLIME_IO_OK) pack_addr(addr, out_addr);
     return (uint32_t)rc;
 }
-
-uint32_t slime_cap_net_tcplistener_accept(
-    uint64_t h, uint64_t dl, uint64_t *out_stream, uint32_t out_addr[2]) {
-    slime_sockaddr_t peer;
-    memset(&peer, 0, sizeof(peer));
-    slime_io_err_t rc = slime_net_v1_tcp_accept(cap_net(), h, dl, out_stream, &peer);
-    if (rc == SLIME_IO_OK) {
-        pack_addr(peer, out_addr);
+uint32_t slime_cap_net_tcplistener_accept(uint64_t h, uint64_t dl, uint64_t *out_stream, uint32_t out_addr[2]) {
+    slime_sockaddr_t peer = {0}; slime_io_err_t rc = slime_net_v1_tcp_accept(cap_net(), h, dl, out_stream, &peer);
+    if (rc == SLIME_IO_OK) { pack_addr(peer, out_addr);
 #ifdef SLIME_STORE_RECORDING
-        if (out_stream && __builtin_expect(atomic_load_explicit(&slime_record_enabled, memory_order_relaxed) != 0, 0))
-            slime_runtime_record_net_accept(*out_stream);
+        if (out_stream && __builtin_expect(atomic_load_explicit(&slime_record_enabled, memory_order_relaxed) != 0, 0)) slime_runtime_record_net_accept(*out_stream);
 #endif
     }
     return (uint32_t)rc;
 }
-
-uint32_t slime_cap_net_tcplistener_close(uint64_t h) {
-    return (uint32_t)slime_net_v1_listener_close(cap_net(), h);
-}
-
-uint32_t slime_cap_net_tcpstream_read(
-    uint64_t h, uint8_t *buf, uint64_t cap, uint64_t dl, uint64_t *out_n) {
-    size_t n = 0;
-    slime_io_err_t rc = slime_net_v1_tcp_read(cap_net(), h, buf, (size_t)cap, dl, &n);
+uint32_t slime_cap_net_tcplistener_close(uint64_t h) { return (uint32_t)slime_net_v1_listener_close(cap_net(), h); }
+uint32_t slime_cap_net_tcpstream_read(uint64_t h, uint8_t *buf, uint64_t cap, uint64_t dl, uint64_t *out_n) {
+    size_t n = 0; slime_io_err_t rc = slime_net_v1_tcp_read(cap_net(), h, buf, (size_t)cap, dl, &n);
     if (out_n) *out_n = (uint64_t)n;
 #ifdef SLIME_STORE_RECORDING
     /* Only a positive-length read can distinguish peer EOF from an empty buffer. */
-    if (rc == SLIME_IO_OK && cap > 0u &&
-        __builtin_expect(atomic_load_explicit(&slime_record_enabled, memory_order_relaxed) != 0, 0))
-        slime_runtime_record_net_read(h, buf, n);
+    if (rc == SLIME_IO_OK && cap > 0u && __builtin_expect(atomic_load_explicit(&slime_record_enabled, memory_order_relaxed) != 0, 0)) slime_runtime_record_net_read(h, buf, n);
 #endif
     return (uint32_t)rc;
 }
-
-uint32_t slime_cap_net_tcpstream_write(
-    uint64_t h, const uint8_t *buf, uint64_t len, uint64_t dl, uint64_t *out_n) {
-    size_t n = 0;
-    slime_io_err_t rc = slime_net_v1_tcp_write(cap_net(), h, buf, (size_t)len, dl, &n);
+uint32_t slime_cap_net_tcpstream_write(uint64_t h, const uint8_t *buf, uint64_t len, uint64_t dl, uint64_t *out_n) {
+    size_t n = 0; slime_io_err_t rc = slime_net_v1_tcp_write(cap_net(), h, buf, (size_t)len, dl, &n);
     if (out_n) *out_n = (uint64_t)n;
 #ifdef SLIME_STORE_RECORDING
-    if (rc == SLIME_IO_OK && n > 0u &&
-        __builtin_expect(atomic_load_explicit(&slime_record_enabled, memory_order_relaxed) != 0, 0))
-        slime_runtime_record_net_write(h, buf, n);
+    if (rc == SLIME_IO_OK && n > 0u && __builtin_expect(atomic_load_explicit(&slime_record_enabled, memory_order_relaxed) != 0, 0)) slime_runtime_record_net_write(h, buf, n);
 #endif
     return (uint32_t)rc;
 }
-
-uint32_t slime_cap_net_tcpstream_poll_ready(
-    uint64_t h, uint32_t interest, uint64_t dl, uint32_t *out_events) {
-    return (uint32_t)slime_net_v1_tcp_poll_ready(cap_net(), h, interest, dl, out_events);
-}
-
-uint32_t slime_cap_net_tcpstream_shutdown_write(uint64_t h) {
-    return (uint32_t)slime_net_v1_tcp_shutdown_write(cap_net(), h);
-}
-
+uint32_t slime_cap_net_tcpstream_poll_ready(uint64_t h, uint32_t interest, uint64_t dl, uint32_t *out_events) { return (uint32_t)slime_net_v1_tcp_poll_ready(cap_net(), h, interest, dl, out_events); }
+uint32_t slime_cap_net_tcpstream_shutdown_write(uint64_t h) { return (uint32_t)slime_net_v1_tcp_shutdown_write(cap_net(), h); }
 uint32_t slime_cap_net_tcpstream_close(uint64_t h) {
 #ifdef SLIME_STORE_RECORDING
-    if (__builtin_expect(atomic_load_explicit(&slime_record_enabled, memory_order_relaxed) != 0, 0))
-        slime_runtime_record_net_close(h);
+    if (__builtin_expect(atomic_load_explicit(&slime_record_enabled, memory_order_relaxed) != 0, 0)) slime_runtime_record_net_close(h);
 #endif
     return (uint32_t)slime_net_v1_tcp_close(cap_net(), h);
 }
 
-/* C-internal FD lookup used solely by slime_cap_tls.c (never exposed to Slime source). */
 extern int slime_net_v1_internal_stream_fd(slime_net_v1_t *net, uint64_t stream);
-
-int slime_cap_net_internal_stream_fd(uint64_t h) {
-    return slime_net_v1_internal_stream_fd(cap_net(), h);
-}
-
-uint32_t slime_cap_net_wait(
-    uint64_t listener,
-    const uint64_t *conns,
-    uint64_t conn_count,
-    void *chan,
-    int (*chan_wake_fd)(void *),
-    void (*chan_wake_arm)(void *),
-    void (*chan_wake_disarm)(void *),
-    int (*chan_try_recv)(void *, void *),
-    uint64_t deadline_ns,
-    uint32_t *out_kind,
-    uint64_t *out_stream,
-    uint64_t *out_ready_indices,
-    uint64_t ready_cap,
-    uint64_t *out_ready_count,
-    void *out_msg) {
-    slime_wait_chan_t wchan = {
-        chan, chan_wake_fd, chan_wake_arm, chan_wake_disarm, chan_try_recv
-    };
+int slime_cap_net_internal_stream_fd(uint64_t h) { return slime_net_v1_internal_stream_fd(cap_net(), h); }
+uint32_t slime_cap_net_wait(uint64_t listener, const uint64_t *conns, uint64_t conn_count,
+    void *chan, int (*chan_wake_fd)(void *), void (*chan_wake_arm)(void *),
+    void (*chan_wake_disarm)(void *), int (*chan_try_recv)(void *, void *),
+    uint64_t deadline_ns, uint32_t *out_kind, uint64_t *out_stream,
+    uint64_t *out_ready_indices, uint64_t ready_cap, uint64_t *out_ready_count, void *out_msg) {
+    slime_wait_chan_t wchan = { chan, chan_wake_fd, chan_wake_arm, chan_wake_disarm, chan_try_recv };
     size_t ready_n = 0;
-    slime_io_err_t rc = slime_net_v1_wait(
-        cap_net(), listener, conns, (size_t)conn_count,
-        (chan && chan_try_recv) ? &wchan : NULL,
-        deadline_ns, out_kind, out_stream,
+    slime_io_err_t rc = slime_net_v1_wait(cap_net(), listener, conns, (size_t)conn_count,
+        (chan && chan_try_recv) ? &wchan : NULL, deadline_ns, out_kind, out_stream,
         out_ready_indices, (size_t)ready_cap, &ready_n, out_msg);
     if (out_ready_count) *out_ready_count = (uint64_t)ready_n;
 #ifdef SLIME_STORE_RECORDING
     if (rc == SLIME_IO_OK && out_kind && *out_kind == SLIME_WAIT_VISITOR && out_stream &&
-        __builtin_expect(atomic_load_explicit(&slime_record_enabled, memory_order_relaxed) != 0, 0)) {
-        slime_runtime_record_net_accept(*out_stream);
-    }
+        __builtin_expect(atomic_load_explicit(&slime_record_enabled, memory_order_relaxed) != 0, 0)) slime_runtime_record_net_accept(*out_stream);
 #endif
     return (uint32_t)rc;
 }

@@ -578,6 +578,21 @@ impl NetGrant {
         }
     }
 
+    /// Returns true if any connect rule permits resolving/connecting to IP literal `ip`.
+    pub fn allows_resolve_ip(&self, ip: IpAddr) -> bool {
+        if self.connect_rules.iter().any(|r| matches!(r.host, HostPattern::Ip(rip) if rip == ip)) {
+            return true;
+        }
+        matches!(ip, IpAddr::V4(v4) if self.connect_addrs.iter().any(|a| a.ip == v4.octets()))
+    }
+
+    /// Returns true if any connect rule permits resolving normalized hostname `normalized_host`.
+    pub fn allows_resolve_host(&self, normalized_host: &str) -> bool {
+        self.connect_rules
+            .iter()
+            .any(|r| matches!(&r.host, HostPattern::Hostname(h) if h == normalized_host))
+    }
+
     /// Monotonically narrows this network grant to a subset of already-granted
     /// rules, connection cap, and DNS permission.
     pub fn narrow(

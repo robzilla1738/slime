@@ -186,6 +186,7 @@ fn native_build_record_runtime_emits_and_replays_slmmcrr1() {
             "--target",
             "native",
             "--release",
+            "--no-record",
             "-o",
             plain_dir.to_str().expect("plain_out"),
         ])
