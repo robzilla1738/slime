@@ -6,4 +6,3 @@ for name in ["copy_cursor", "cursor_advance", "cursor_literal", "borrowed_payloa
     print(name, flush=True)
     check.__globals__["PROGRAM"] = Path(__file__).with_name(name + ".slime").read_text()
     check()
-
