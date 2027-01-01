@@ -47,6 +47,31 @@ def check(cli, root, name, source, frames, *opts):
     return ivf, size
 
 
+def check_altref(cli, root):
+    # Two-pass encoding inserts hidden alt-reference packets. The muxer
+    # includes them in its count, but they must never become output frames.
+    path = root / "alt.ivf"
+    for phase in ("1", "2"):
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x128:rate=20", "-frames:v", "60",
+               "-threads", "1", "-c:v", "libvpx", "-b:v", "180k", "-pass", phase,
+               "-passlogfile", str(root / "pass"), "-lag-in-frames", "18", "-auto-alt-ref", "1",
+               "-f", "ivf", str(path if phase == "2" else root / "first.ivf"))
+    data = path.read_bytes()
+    pos = 32
+    hidden = 0
+    while pos < len(data):
+        if not data[pos+12] & 16:
+            hidden += 1
+        pos += 12 + struct.unpack_from("<I", data, pos)[0]
+    assert hidden > 0
+    reference = ffmpeg("-c:v", "vp8", "-i", str(path), "-fps_mode", "passthrough",
+                       "-pix_fmt", "yuv420p", "-f", "rawvideo", "-")
+    decode(cli, "vp8-ivf", path, root / "alt.yuv")
+    assert len(reference) == 60 * 160 * 128 * 3 // 2
+    assert (root / "alt.yuv").read_bytes() == reference
+    print("altref exact", hidden, "hidden packets")
+
+
 def main(cli, root):
     ivf, size = check(cli, root, "solid", "color=blue:size=32x32", 5)
     check(cli, root, "crop", "testsrc2=size=70x50", 10, "-g", "5")
@@ -85,6 +110,7 @@ def main(cli, root):
         result = decode(cli, "webm-vp8", bad, root / "bad.yuv", check=False)
         assert result.returncode == 1 and b"ERR " in result.stderr, (label, result)
     print("WebM exact, invalid tracks and truncation rejected")
+    check_altref(cli, root)
 
 
 if __name__ == "__main__":
