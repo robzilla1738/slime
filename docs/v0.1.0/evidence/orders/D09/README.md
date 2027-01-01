@@ -1763,3 +1763,34 @@ and 1.94 s, 26 VM tests in 3.65 s. Native build 50.56 s. Test driver
 4,435,432 bytes (+66,704 or 1.53% over 34d7056c). This exceeds 1% in
 the test executable. Guarded program size and speed qualification remain
 open. HEVC still requires one independent slice and 8-bit 4:2:0.
+
+## HEVC independent row slices
+
+Proofs 2ad9381b and 005a045a, implementation 589c20f3. macOS 27.3.1
+arm64, Slime 0.0.10 with the packed-byte swap repair, Python 3.15.3,
+libx265 and FFmpeg 9.1. On cc3513eb the one-slice control passed but
+the first two-slice clip failed with 1976. Each slice now checks its
+address against the rows already decoded. Spatial prediction, QP,
+offset merging, CABAC and wavefront entries respect those boundaries.
+The decoder retains one frame across slices and applies both loop
+filters after checking full row coverage, before retaining references.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_hevc_slices.py "$MCLI"
+time python3 -B packages/media/tests/test_hevc_matrices.py "$MCLI"
+time python3 -B packages/media/tests/test_hevc_lists.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+58 Annex B pictures plus an 8-picture MP4 matched FFmpeg. Includes
+one to five slices, uneven row counts, 32 and 64 pixel coding tree
+units, an explicit change in cross-slice filtering and streams without
+wavefront entries. All four incomplete or repeated slice sequences
+failed without changing output (1.53 s total). Matrix and temporal
+controls passed in 0.99 s and 1.91 s. 26 VM tests passed in 3.83 s.
+Native build 50.17 s, driver 4,402,504 bytes (-32,928 from cc3513eb).
+Dependent slices, mid-row breaks and tiles remain unsupported.
