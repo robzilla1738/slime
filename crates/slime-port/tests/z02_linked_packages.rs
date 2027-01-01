@@ -841,3 +841,56 @@ func TestInside(t *testing.T) {
     }
     check(SourceLang::Go, &dir, 2, 1, 1);
 }
+
+#[test]
+fn go_invalid_bytes_round_trip_and_prefix_rebinding() {
+    let dir = source_tree(
+        "raw_bytes",
+        &[
+            ("go.mod", "module local/raw\n\ngo 1.20\n"),
+            (
+                "bytes.go",
+                r#"package raw
+import "unicode/utf8"
+
+var cutoff = [...]byte{0xFE, 0xFF}
+func Build(r rune) (s string) {
+    b := make([]byte, 4)
+    n := utf8.EncodeRune(b, r)
+    b = append(b[:n], cutoff[:]...)
+    return string(b)
+}
+func Bounds(a, b string) (string, string, bool) {
+    x, n := utf8.DecodeLastRuneInString(a)
+    y, m := utf8.DecodeLastRuneInString(b)
+    a = a[:len(a)-n]
+    b = b[:len(b)-m]
+    return a, b, x == y
+}
+func Verify(a, b string) bool {
+    var same bool
+    a, b, same = Bounds(a, b)
+    if !same || len(a) != 5 || len(b) != 1 { return false }
+    cp, n := utf8.DecodeRuneInString(a)
+    last, m := utf8.DecodeLastRuneInString(a)
+    return cp == '🌍' && n == 4 && last == utf8.RuneError && m == 1 && a[4] == 0xFE && b[0] == 'a'
+}
+"#,
+            ),
+            (
+                "bytes_test.go",
+                r#"package raw
+import "testing"
+
+func TestVerify(t *testing.T) {
+    if !Verify(Build('🌍'), "a�") { t.Fatal("bytes and decoded scalar widths") }
+}
+"#,
+            ),
+        ],
+    );
+    if Command::new("go").arg("version").output().is_ok() {
+        run(&dir, "go", &["test", "-count=1", "."]);
+    }
+    check(SourceLang::Go, &dir, 2, 3, 1);
+}

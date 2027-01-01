@@ -1,12 +1,23 @@
 //! Go-to-Slime emitter with wrapping two's-complement integers, `(T, error)` -> `Result<T, str>`,
 //! `defer`, `iota` constants, `TestXxx` conversion, and honest concurrency/interface diagnostics.
 
+mod buffers;
+mod byte_strings;
+mod library;
+mod utf8;
+
 use crate::common::{escape_slime_string, safe_ident, PortEmitter, SourceComment};
 use crate::go::ast::{Decl, Expr, FuncDecl, GoFile, GoType, Stmt};
 use crate::{PortModule, SourceLang};
 use std::collections::{BTreeMap, BTreeSet};
 
 struct GoCtx {
+    raw_strings: bool,
+    byte_arrays: BTreeSet<String>,
+    prefixes: BTreeSet<String>,
+    clock: bool,
+    helpers: BTreeSet<&'static str>,
+    current_results: Vec<String>,
     em: PortEmitter,
     local_imports: super::FileImports,
     imported_members: BTreeSet<String>,
@@ -59,14 +70,29 @@ pub(crate) fn emit_linked(
     let mut standard: super::FileImports = local_imports.keys().map(|&line| (line, BTreeMap::new())).collect();
     standard.entry(0).or_default();
     for (alias, path, line) in &file.imports {
-        if matches!(path.as_str(), "strings" | "unicode") {
-            let local = alias.as_ref().unwrap_or(path);
+        if matches!(
+            path.as_str(),
+            "strings" | "unicode" | "unicode/utf8" | "fmt" | "time" | "math/rand"
+        ) {
+            let local = alias
+                .as_deref()
+                .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path));
             if let Some((_, names)) = standard.range_mut(..=*line).next_back() {
-                names.insert(local.clone(), path.clone());
+                names.insert(local.to_owned(), path.clone());
             }
         }
     }
+    let raw_strings = file
+        .imports
+        .iter()
+        .any(|(_, path, _)| path == "unicode/utf8");
     let mut ctx = GoCtx {
+        raw_strings,
+        byte_arrays: buffers::read_only_arrays(file),
+        prefixes: BTreeSet::new(),
+        clock: false,
+        helpers: BTreeSet::new(),
+        current_results: vec![],
         standard,
         uses_lowercase: false,
         local_imports,
@@ -100,14 +126,16 @@ pub(crate) fn emit_linked(
             }
             Decl::Func(f) => {
                 let fname = safe_ident(&f.name);
-                let ret = if is_error_pair(&f.results) {
-                    vec![format!("Result<{}, str>", map_go_type(&f.results[0].ty))]
-                } else {
-                    f.results.iter().map(|r| result_type(&r.ty)).collect()
-                };
+                let ret = byte_strings::results(f, raw_strings);
+                if ret.iter().any(|t| t == "_GoString") {
+                    ctx.helpers.insert("type _GoString = Vec<u8>\n");
+                }
+                if byte_strings::prefix_results(f, &ret) {
+                    ctx.prefixes.insert(fname.clone());
+                }
                 ctx.fn_ret_types.insert(fname.clone(), ret);
                 ctx.fn_param_types
-                    .insert(fname, f.params.iter().map(|p| map_go_type(&p.ty)).collect());
+                    .insert(fname, f.params.iter().map(|p| byte_strings::input(&p.ty, raw_strings)).collect());
             }
             Decl::Const { name, ty, value, .. } => {
                 let t = ty
@@ -181,6 +209,21 @@ pub(crate) fn emit_linked(
                 line,
             } => {
                 ctx.em.flush_comments_before(*line);
+                let array = safe_ident(name);
+                if ctx.byte_arrays.contains(&array) {
+                    if let Some(Expr::CompositeLit { elems, .. }) = init {
+                        let values = elems
+                            .iter()
+                            .map(|(_, e)| ctx.render_expr(e, Some("u8")))
+                            .collect::<Vec<_>>();
+                        ctx.em.writeln(&format!(
+                            "fn _go_array_{array}() -> [u8; {}] {{ [{}] }}",
+                            values.len(),
+                            values.join(", ")
+                        ));
+                        continue;
+                    }
+                }
                 let ts = ty
                     .as_ref()
                     .map(map_go_type)
@@ -220,6 +263,9 @@ pub(crate) fn emit_linked(
     ctx.em.flush_remaining_comments();
     if ctx.uses_lowercase {
         ctx.em.out.push_str(super::strings::lowercase_helper());
+    }
+    for helper in ctx.helpers {
+        ctx.em.out.push_str(helper);
     }
     let imports = ctx.imported_members.into_iter().collect::<String>();
     ctx.em.out.insert_str(0, &imports);
@@ -386,7 +432,13 @@ impl GoCtx {
                     .diag("M_GO_INTERFACE", f.line, format!("interface parameter `{}` requires trait bound", p.name));
             }
             let pname = safe_ident(&p.name);
-            let ty = map_go_type(&p.ty);
+            let ty = if matches!(&p.ty,GoType::Ptr(inner) if matches!(inner.as_ref(),GoType::Named(n) if n=="testing.B"))
+            {
+                self.helpers.insert(library::BENCH);
+                "_GoBenchmark".into()
+            } else {
+                byte_strings::input(&p.ty, self.raw_strings)
+            };
             let is_ref = matches!(p.ty, GoType::Ptr(_) | GoType::Slice(_) | GoType::Map(_, _));
             let kw = if is_ref && written_params.contains(&pname) {
                 "mut "
@@ -400,6 +452,7 @@ impl GoCtx {
             params_out.push(format!("{kw}{pname}: {ty}"));
         }
 
+        self.current_results = byte_strings::results(f, self.raw_strings);
         let (ret_clause, in_res, ok_ty) = if is_error_pair(&f.results) {
             self.em.result_conversions += 1;
             let ok = map_go_type(&f.results[0].ty);
@@ -407,13 +460,14 @@ impl GoCtx {
         } else if f.results.len() == 1 {
             if matches!(&f.results[0].ty, GoType::Named(n) if n == "error") {
                 self.em.result_conversions += 1;
-                (" -> Result<(), str>".to_owned(), true, "()".to_owned())
+                let error = if self.raw_strings { "String" } else { "str" };
+                (format!(" -> Result<(), {error}>"), true, "()".to_owned())
             } else {
-                let ok = result_type(&f.results[0].ty);
+                let ok = self.current_results[0].clone();
                 (format!(" -> {ok}"), false, ok)
             }
         } else if f.results.len() > 1 {
-            let parts: Vec<String> = f.results.iter().map(|r| result_type(&r.ty)).collect();
+            let parts = &self.current_results;
             let tup = format!("({})", parts.join(", "));
             (format!(" -> {tup}"), false, tup)
         } else {
@@ -425,6 +479,19 @@ impl GoCtx {
         } else {
             ""
         };
+        let mut ret_clause = ret_clause;
+        if self.current_results.iter().any(|t| t == "[u8]") {
+            let sources = f
+                .params
+                .iter()
+                .filter(|p| matches!(&p.ty, GoType::Named(n) if n=="string"))
+                .map(|p| safe_ident(&p.name))
+                .collect::<Vec<_>>();
+            if sources.len() > 1 {
+                ret_clause.push_str(&format!(" from {}", sources.join(", ")));
+            }
+        }
+        self.clock = false;
         if is_test {
             self.em.writeln(&format!("test \"{fname}\" {{"));
         } else {
@@ -434,6 +501,12 @@ impl GoCtx {
             ));
         }
 
+        let effects_pos = self
+            .em
+            .out
+            .strip_suffix(" {\n")
+            .expect("Slime function and test signatures end with an opening block")
+            .len();
         self.em.indent += 1;
         let prev_res = self.in_result_fn;
         let prev_ret = std::mem::replace(&mut self.cur_ret_ty, ok_ty);
@@ -446,9 +519,9 @@ impl GoCtx {
 
         if let Some(body) = &f.body {
             // Initialize named return variables when present.
-            for r in &f.results {
+            for (i,r) in f.results.iter().enumerate() {
                 if !r.name.is_empty() && !(in_res && matches!(&r.ty, GoType::Named(n) if n == "error")) {
-                    let rt = result_type(&r.ty);
+                    let rt = if in_res { result_type(&r.ty) } else { self.current_results[i].clone() };
                     let rname = safe_ident(&r.name);
                     self.bind_local(&rname, rt.clone());
                     self.em
@@ -458,6 +531,10 @@ impl GoCtx {
             self.emit_stmts(body);
         }
 
+        if self.clock {
+            self.em.out.insert_str(effects_pos, " uses { Clock }");
+            self.em.capabilities.insert("Clock".to_owned());
+        }
         self.local_types.pop();
         self.in_result_fn = prev_res;
         self.cur_ret_ty = prev_ret;
@@ -531,7 +608,26 @@ impl GoCtx {
         }
         let mut types = Vec::new();
         if let [call] = rhs {
+            if self.rebind_prefixes(names, declared, call, &temps) {
+                return;
+            }
             if let Expr::Call(callee, _, _) = call {
+                if let Expr::Selector(base, meth, ln) = callee.as_ref() {
+                    if self.imported(base, *ln, "math/rand") && meth == "Read" {
+                        types.extend([Some("i64".into()), Some("Option<String>".into())]);
+                    }
+                    if self.imported(base, *ln, "unicode/utf8")
+                        && matches!(
+                            meth.as_str(),
+                            "DecodeRune"
+                                | "DecodeLastRune"
+                                | "DecodeRuneInString"
+                                | "DecodeLastRuneInString"
+                        )
+                    {
+                        types.extend([Some("i32".to_owned()), Some("i64".to_owned())]);
+                    }
+                }
                 if let Expr::Ident(name, _) = callee.as_ref() {
                     if let Some(results) = self.fn_ret_types.get(&safe_ident(name)) {
                         if results.len() == names.len() {
@@ -609,6 +705,9 @@ impl GoCtx {
             Stmt::ShortVar(names, rhs, line) => {
                 self.em.flush_comments_before(*line);
                 if names.len() == 1 && rhs.len() == 1 {
+                    if self.local_test_helper(&names[0], &rhs[0]) {
+                        return;
+                    }
                     let sname = safe_ident(&names[0]);
                     let ty = self.binding_type(&rhs[0]);
                     let val = self.render_expr(&rhs[0], ty.as_deref());
@@ -630,7 +729,13 @@ impl GoCtx {
             Stmt::Var(specs) => {
                 for spec in specs {
                     self.em.flush_comments_before(spec.line);
-                    let ty = spec.ty.as_ref().map(map_go_type);
+                    let ty = spec.ty.as_ref().map(|t| {
+                        if self.raw_strings {
+                            result_type(t)
+                        } else {
+                            map_go_type(t)
+                        }
+                    });
                     let names = spec.names.iter().map(|n| safe_ident(n)).collect::<Vec<_>>();
                     if names.len() > 1 && !spec.values.is_empty() {
                         self.emit_parallel(&names, &vec![true; names.len()], &spec.values, spec.line, ty.as_deref());
@@ -657,6 +762,9 @@ impl GoCtx {
             Stmt::Assign { lhs, op, rhs, line } => {
                 self.em.flush_comments_before(*line);
                 if lhs.len() == 1 && rhs.len() == 1 {
+                    if *op == "=" && self.append_bytes(&lhs[0], &rhs[0], *line) {
+                        return;
+                    }
                     let lt = self.infer_expr_type(&lhs[0]);
                     let ls = self.render_expr(&lhs[0], None);
                     let r_exp = if matches!(*op, "<<=" | ">>=") {
@@ -809,7 +917,23 @@ impl GoCtx {
                     self.em.indent += 1;
                     self.bind_local(&index, "usize".to_owned());
                     if let Some(value) = v {
-                        self.em.writeln(&format!("let {value} = {es}[{index}]"));
+                        let access = format!("{es}[{index}]");
+                        if let Some((name, fields)) = elem
+                            .and_then(|name| {
+                                self.struct_fields.get(name).map(|fields| (name, fields))
+                            })
+                            .filter(|(_, f)| f.iter().any(|(_, ty)| ty == "str"))
+                        {
+                            let init = fields
+                                .iter()
+                                .map(|(k, _)| format!("{k}: {access}.{k}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            self.em
+                                .writeln(&format!("let {value} = {name} {{ {init} }}"));
+                        } else {
+                            self.em.writeln(&format!("let {value} = {access}"));
+                        }
                         if let Some(item) = elem { self.bind_local(&value, item.to_owned()); }
                     }
                 }
@@ -907,7 +1031,10 @@ impl GoCtx {
                     if matches!(&exprs[0], Expr::Ident(n, _) if n == "nil") {
                         self.em.writeln("return Ok(())");
                     } else {
-                        let err_val = self.render_expr(&exprs[0], Some("str"));
+                        let err_val = self.render_expr(
+                            &exprs[0],
+                            Some(if self.raw_strings { "String" } else { "str" }),
+                        );
                         self.em.writeln(&format!("return Err({err_val})"));
                     }
                 } else if exprs.is_empty() {
@@ -933,7 +1060,7 @@ impl GoCtx {
                         .iter()
                         .enumerate()
                         .map(|(i, e)| {
-                            let ty = self.results.get(i).map(|r| result_type(&r.ty));
+                            let ty = self.current_results.get(i).cloned();
                             self.render_expr(e, ty.as_deref())
                         })
                         .collect();
@@ -984,6 +1111,12 @@ impl GoCtx {
                 // Lower Go testing.T assertions (`t.Fatal`, `t.Fatalf`, `t.Error`, `t.Errorf`).
                 if let Expr::Call(callee, args, _) = expr {
                     if let Expr::Selector(receiver, meth, _) = callee.as_ref() {
+                        if meth == "Helper"
+                            && args.is_empty()
+                            && self.infer_expr_type(receiver).as_deref() == Some("T")
+                        {
+                            return;
+                        }
                         if meth == "Run" && self.emit_subtest(receiver, args, *line) {
                             return;
                         }
@@ -992,6 +1125,11 @@ impl GoCtx {
                                 .first()
                                 .map(|a| self.render_expr(a, Some("str")))
                                 .unwrap_or_else(|| "\"test failed\"".to_owned());
+                            let msg = match args.first().and_then(|e| self.infer_expr_type(e)).as_deref() {
+                                Some("Option<String>") => format!("{msg}.unwrap().as_str()"),
+                                Some("Result<(), String>") => format!("(match {msg} {{ Err(e) => e, Ok(_) => String.new() }}).as_str()"),
+                                _ => msg
+                            };
                             self.em.writeln(&format!("assert false, {msg}"));
                             return;
                         }
@@ -1035,16 +1173,34 @@ impl GoCtx {
             Expr::Index(base, _, _) => {
                 let base = self.infer_expr_type(base)?;
                 match base.as_str() {
-                    "str" | "String" => Some("u8".into()),
+                    "str" | "String" | "[u8]" | "_GoString" => Some("u8".into()),
                     other => Some(other.strip_prefix("Vec<")?.strip_suffix('>')?.to_owned()),
                 }
             }
-            Expr::Selector(base, field, _) => {
+            Expr::Slice(base, ..) => self.infer_expr_type(base).map(|ty| match ty.as_str() {
+                "Vec<u8>" | "_GoString" => "[u8]".to_owned(),
+                "String" => "str".to_owned(),
+                _ => ty,
+            }),
+            Expr::Selector(base, field, line) => {
+                if self.imported(base, *line, "unicode/utf8")
+                    && matches!(field.as_str(), "RuneError" | "MaxRune")
+                {
+                    return Some("i32".into());
+                }
                 let ty = self.infer_expr_type(base)?;
                 self.struct_fields.get(&ty)?.iter()
                     .find(|(name, _)| name == &safe_ident(field)).map(|(_, t)| t.clone())
             }
             Expr::Call(callee, args, _) => {
+                if let Some(t) = self.library_type(callee, args) {
+                    return Some(t);
+                }
+                if matches!(callee.as_ref(), Expr::Selector(base, name, line)
+                    if name == "EncodeRune" && self.imported(base, *line, "unicode/utf8"))
+                {
+                    return Some("i64".into());
+                }
                 if matches!(callee.as_ref(), Expr::Selector(base, name, line)
                     if name == "ToLower" && self.imported(base, *line, "strings")) {
                     return Some("String".to_owned());
@@ -1069,6 +1225,12 @@ impl GoCtx {
             }
             Expr::CompositeLit { ty, .. } => Some(map_go_type(ty)),
             Expr::Binary(op, l, r, _) => {
+                if *op == "+"
+                    && matches!(self.infer_expr_type(l).as_deref(), Some("str" | "String"))
+                    && !matches!((l.as_ref(), r.as_ref()), (Expr::Str(..), Expr::Str(..)))
+                {
+                    return Some("String".into());
+                }
                 if matches!(*op, "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") {
                     Some("bool".to_owned())
                 } else {
@@ -1082,6 +1244,14 @@ impl GoCtx {
     }
 
     fn render_expr(&mut self, expr: &Expr, expected_ty: Option<&str>) -> String {
+        if expected_ty == Some("_GoString") {
+            self.helpers.insert("type _GoString = Vec<u8>\n");
+            self.helpers.insert(buffers::COPY);
+            return format!("_go_copy_bytes({})", self.arg_bytes(expr));
+        }
+        if expected_ty == Some("[u8]") {
+            return self.arg_bytes(expr);
+        }
         if matches!(expected_ty, Some("str" | "String")) {
             match (expected_ty, self.infer_expr_type(expr).as_deref()) {
                 (Some("String"), Some("str")) => return format!("String.from({})", self.render_expr(expr, None)),
@@ -1125,9 +1295,32 @@ impl GoCtx {
                 }
                 "true" | "false" => n.clone(),
                 "nil" => "None".to_owned(),
+                other
+                    if self.byte_arrays.contains(&safe_ident(other))
+                        && self.lookup_type(&safe_ident(other)).is_none() =>
+                {
+                    // Only copy into append is proven non-escaping. Slices
+                    // assigned to variables may alias writable global state.
+                    self.em.diag(
+                        "M_GO_VAR_GLOBAL",
+                        expr.line(),
+                        format!("package array `{other}` may alias mutable state"),
+                    );
+                    safe_ident(other)
+                }
                 other => safe_ident(other),
             },
             Expr::Selector(base, sel, line) => {
+                if self.imported(base, *line, "time") && sel == "Second" {
+                    return "1000000000u64".into();
+                }
+                if self.imported(base, *line, "unicode/utf8") {
+                    match sel.as_str() {
+                        "RuneError" => return "65533i32".into(),
+                        "MaxRune" => return "1114111i32".into(),
+                        _ => {}
+                    }
+                }
                 if self.imported(base, *line, "unicode") && sel == "MaxASCII" {
                     return format!("127{}", expected_ty.filter(|t| is_int_type(t)).unwrap_or("i32"));
                 }
@@ -1155,14 +1348,20 @@ impl GoCtx {
                 format!("{b}[{i}]")
             }
             Expr::Slice(base, lo, hi, _) => {
-                let b = self.render_expr(base, None);
+                let mut b = self.render_expr(base, None);
+                if matches!(
+                    self.infer_expr_type(base).as_deref(),
+                    Some("Vec<u8>" | "_GoString")
+                ) {
+                    b.push_str(".as_slice()");
+                }
                 let l = lo
                     .as_ref()
-                    .map(|e| self.render_expr(e, Some("usize")))
+                    .map(|e| self.index_bound(e))
                     .unwrap_or_else(|| "0usize".to_owned());
                 let h = hi
                     .as_ref()
-                    .map(|e| self.render_expr(e, Some("usize")))
+                    .map(|e| self.index_bound(e))
                     .unwrap_or_else(|| format!("{b}.len()"));
                 format!("{b}[{l}..{h}]")
             }
@@ -1229,6 +1428,12 @@ impl GoCtx {
                     .map(|p| format!("{}: {}", safe_ident(&p.name), map_go_type(&p.ty)))
                     .collect();
                 let mut sub = GoCtx {
+                    raw_strings: self.raw_strings,
+                    byte_arrays: self.byte_arrays.clone(),
+                    prefixes: self.prefixes.clone(),
+                    clock: false,
+                    helpers: BTreeSet::new(),
+                    current_results: vec![],
                     em: PortEmitter::new(Vec::new(), 64),
                     local_imports: self.local_imports.clone(),
                     standard: self.standard.clone(),
@@ -1305,6 +1510,39 @@ impl GoCtx {
         let lt = self.infer_expr_type(lhs);
         let rt = self.infer_expr_type(rhs);
         let (lt, rt) = if matches!(lhs, Expr::Rune(..)) && rt.is_some() { (None, rt) } else { (lt, rt) };
+        if matches!(op, "==" | "!=") && matches!(rhs, Expr::Ident(n,_) if n=="nil") {
+            let predicate = match lt.as_deref() {
+                Some("Result<(), String>") => Some(if op == "!=" { "is_err" } else { "is_ok" }),
+                Some("Option<String>") => Some(if op == "!=" { "is_some" } else { "is_none" }),
+                _ => None,
+            };
+            if let Some(p) = predicate {
+                return format!("{}.{p}()", self.render_expr(lhs, None));
+            }
+        }
+        if op == "+"
+            && matches!(lt.as_deref(), Some("String" | "str"))
+            && matches!(rt.as_deref(), Some("String" | "str"))
+        {
+            if let (Expr::Str(a, _), Expr::Str(b, _)) = (lhs, rhs) {
+                return escape_slime_string(&format!("{a}{b}"));
+            }
+            let l = self.render_expr(lhs, Some("str"));
+            let r = self.render_expr(rhs, Some("str"));
+            return format!("{{ let mut out = String.from({l}); out.push_str({r}); out }}");
+        }
+        if matches!(op, "==" | "!=")
+            && (matches!(lt.as_deref(), Some("[u8]" | "_GoString"))
+                || matches!(rt.as_deref(), Some("[u8]" | "_GoString")))
+        {
+            self.helpers.insert(byte_strings::EQUAL);
+            let neg = if op == "!=" { "!" } else { "" };
+            return format!(
+                "{neg}_go_equal({}, {})",
+                self.arg_bytes(lhs),
+                self.arg_bytes(rhs)
+            );
+        }
         if matches!(op, "==" | "!=") && (lt.as_deref() == Some("String") || rt.as_deref() == Some("String")) {
             let l = self.render_expr(lhs, Some("str"));
             let r = self.render_expr(rhs, Some("str"));
@@ -1341,6 +1579,9 @@ impl GoCtx {
     }
 
     fn render_call(&mut self, callee: &Expr, args: &[Expr], line: usize) -> String {
+        if let Some(out) = self.library_call(callee, args) {
+            return out;
+        }
         if let Expr::Ident(name, _) = callee {
             if let Some(target) = go_conv_target(name) {
                 if args.len() == 1 {
@@ -1358,6 +1599,9 @@ impl GoCtx {
                     return format!("{dst}.push({val})");
                 }
                 "make" => {
+                    if let Some(v) = self.make_bytes(args) {
+                        return v;
+                    }
                     return "Vec.new()".to_owned();
                 }
                 "panic" => {
@@ -1373,15 +1617,50 @@ impl GoCtx {
                 }
                 _ => {}
             }
-            let ptypes = self.fn_param_types.get(&safe_ident(name)).cloned().unwrap_or_default();
+            let local = self.lookup_type(&safe_ident(name));
+            let helper = local
+                .as_deref()
+                .and_then(|s| s.strip_prefix("_GoTestHelper:"));
+            let skip_test = usize::from(helper.is_some());
+            let callee_key = helper
+                .map(str::to_owned)
+                .unwrap_or_else(|| safe_ident(name));
+            let ptypes = self
+                .fn_param_types
+                .get(&callee_key)
+                .cloned()
+                .unwrap_or_default();
             let rendered: Vec<String> = args
                 .iter()
                 .enumerate()
+                .skip(skip_test)
                 .map(|(i, a)| self.render_expr(a, ptypes.get(i).map(String::as_str)))
                 .collect();
             return format!("{}({})", safe_ident(name), rendered.join(", "));
         }
         if let Expr::Selector(base, meth, sel_line) = callee {
+            if self.imported(base, *sel_line, "unicode/utf8")
+                && meth == "EncodeRune"
+                && args.len() == 2
+            {
+                self.helpers.insert(utf8::ENCODE);
+                return format!(
+                    "_go_encode(mut {}.as_mut_slice(), {})",
+                    self.render_expr(&args[0], None),
+                    self.render_expr(&args[1], Some("i32"))
+                );
+            }
+            if self.imported(base, *sel_line, "unicode/utf8") && args.len() == 1 {
+                let decode = match meth.as_str() {
+                    "DecodeRune" | "DecodeRuneInString" => Some("_go_first"),
+                    "DecodeLastRune" | "DecodeLastRuneInString" => Some("_go_last"),
+                    _ => None,
+                };
+                if let Some(decode) = decode {
+                    self.helpers.insert(utf8::DECODE);
+                    return format!("{decode}({})", self.arg_bytes(&args[0]));
+                }
+            }
             if self.imported(base, *sel_line, "strings") && meth == "ToLower" && args.len() == 1 {
                 self.uses_lowercase = true;
                 return format!("_go_lowercase({})", self.render_expr(&args[0], Some("str")));
@@ -1492,6 +1771,7 @@ fn go_default_value(ty: &str) -> String {
         "f64" => "0.0f64".to_owned(),
         "str" => "\"\"".to_owned(),
         "String" => "String.new()".to_owned(),
+        "_GoString" => "Vec.<u8>.new()".to_owned(),
         t if is_int_type(t) => format!("0{t}"),
         t if t.starts_with("Vec<") => "Vec.new()".to_owned(),
         t if t.starts_with("Map<") => "Map.new()".to_owned(),
