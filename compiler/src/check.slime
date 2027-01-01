@@ -1491,6 +1491,28 @@ fn bind_pat(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, pid: u32, ty: st
     let variant = match ast.pats[pu].kind { .Path => true, .StructPat => true, .Variant => true, _ => false }
     if variant { check_variant_pattern(prog, ast, mut ctx, pu, ty) }
     match ast.pats[pu].kind {
+        .OrPat => {
+            let first = ctx.vars.len()
+            let mut i = 0u32
+            while i < kl {
+                let mark = ctx.vars.len()
+                bind_pat(prog, ast, mut ctx, ast.pat_ids[(ks + i).to_usize()], ty, is_mut)
+                if i > 0u32 {
+                    let mut same = ctx.vars.len() - mark == mark - first
+                    let mut j = first
+                    while j < mark && same {
+                        let mut k = mark
+                        while k < ctx.vars.len() && ctx.vars[j].name != ctx.vars[k].name { k += 1usize }
+                        same = k < ctx.vars.len() && ctx.vars[k].is_mut == ctx.vars[j].is_mut &&
+                            tys_compatible(prog, ctx.vars[j].ty.as_str(), ctx.vars[k].ty.as_str())
+                        j += 1usize
+                    }
+                    if !same { ctx.diags.push(diag_new("E0301", "pattern alternatives bind incompatible variables", ast.pats[pu].start, ast.pats[pu].end)) }
+                    while ctx.vars.len() > mark { let _ = ctx.vars.pop() }
+                }
+                i += 1u32
+            }
+        }
         .Int => {
             let suffix = ast.pats[pu].int_suffix.clone()
             let text = ast.pats[pu].name.clone()

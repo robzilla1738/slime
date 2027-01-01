@@ -660,6 +660,52 @@ fn bind_pat_val(ast: Ast, mut c: LowerCtx, pat_id: u32, val_op: u32, is_mut: boo
     let pu = pat_id.to_usize()
     let pk = ast.pats[pu].kind
     match pk {
+        .OrPat => {
+            let start = ast.pats[pu].kids_start.to_usize()
+            let limit = ast.pats[pu].kids_len.to_usize()
+            let original = c.var_names.len()
+            let join = new_block(mut c)
+            let mut i = 0usize
+            while i < limit {
+                let kid = ast.pat_ids[start + i]
+                let pattern_test = lower_pat_cond(ast, mut c, kid, val_op)
+                let arm = new_block(mut c)
+                let next = new_block(mut c)
+                let bb = c.cur_bb
+                set_term(mut c, bb, MirTerm { kind: .Branch, cond_op: pattern_test, target_a: arm, target_b: next, msg: String.new() })
+                c.cur_bb = arm
+                if i == 0usize {
+                    bind_pat_val(ast, mut c, kid, val_op, is_mut)
+                } else {
+                    // Alternatives may project the same names from different
+                    // fields. Join by binding identity instead of position.
+                    let mark = c.var_names.len()
+                    push_scope(mut c)
+                    bind_pat_val(ast, mut c, kid, val_op, is_mut)
+                    let mut j = original
+                    while j < mark {
+                        let name = c.var_names[j].clone()
+                        match lookup_local(c, name.as_str()) {
+                            Some(source) => {
+                                let target = c.var_locals[j]
+                                let value = op_local(mut c, source)
+                                assign_to(mut c, target, use_rv(value))
+                            }
+                            None => {}
+                        }
+                        j += 1usize
+                    }
+                    pop_scope(mut c)
+                }
+                let end = c.cur_bb
+                set_term(mut c, end, goto_term(join))
+                c.cur_bb = next
+                i += 1usize
+            }
+            let failed = c.cur_bb
+            set_term(mut c, failed, MirTerm { kind: .Trap, cond_op: NO_NODE, target_a: 0u32, target_b: 0u32, msg: String.from("unmatched alternative") })
+            c.cur_bb = join
+        }
         .Ident => {
             let nm = ast.pats[pu].name.clone()
             if nm.as_str() == "None" { return }
@@ -768,6 +814,22 @@ fn lower_pat_cond(ast: Ast, mut c: LowerCtx, pat_id: u32, scrut_op: u32) -> u32 
     let pk = ast.pats[pu].kind
     match pk {
         .Wild => op_bool(mut c, true),
+        .OrPat => {
+            let start = ast.pats[pu].kids_start.to_usize()
+            let mut i = 0usize
+            let mut pattern_test = op_bool(mut c, false)
+            while i < ast.pats[pu].kids_len.to_usize() {
+                let next = lower_pat_cond(ast, mut c, ast.pat_ids[start + i], scrut_op)
+                let os = copy_op(mut c, pattern_test)
+                let _ = copy_op(mut c, next)
+                pattern_test = emit_assign_rval(mut c, "bool", MirRval {
+                    kind: .Binary, op_code: 0u32, name: String.new(), ops_start: os,
+                    ops_len: 2u32, modes_start: 0u32, names_start: 0u32,
+                })
+                i += 1usize
+            }
+            pattern_test
+        }
         .Ident => {
             if ast.pats[pu].name.as_str() == "None" { return emit_tag_check(mut c, scrut_op, "None") }
             op_bool(mut c, true)
@@ -1146,7 +1208,10 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             result
         }
         .MethodCall => {
-            match enum_path_name(c, ast, ea) {
+            let enum_path: Option<String> = match receiver_call(checked, off + eu) {
+                Some(_) => None, None => enum_path_name(c, ast, ea),
+            }
+            match enum_path {
                 Some(en) => {
                     // `Enum.Variant(args)` constructs a payload enum value.
                     let mut arg_ops: Vec<u32> = Vec.new()
@@ -1334,19 +1399,19 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             let then_bb = new_block(mut c)
             let else_bb = new_block(mut c)
             let join_bb = new_block(mut c)
-            let cond_op = if ebool {
-                let s_op = lower_expr(ast, checked, off, mut c, ea)
-                let p_nm = ast.pats[eu32.to_usize()].name.clone()
-                emit_tag_check(mut c, s_op, p_nm.as_str())
-            } else {
-                lower_expr(ast, checked, off, mut c, ea)
-            }
+            let source = lower_expr(ast, checked, off, mut c, ea)
+            let cond_op = if ebool { lower_pat_cond(ast, mut c, eu32, source) } else { source }
             let cur = c.cur_bb
             set_term(mut c, cur, MirTerm {
                 kind: .Branch, cond_op: cond_op, target_a: then_bb, target_b: else_bb, msg: String.new(),
             })
             c.cur_bb = then_bb
+            if ebool {
+                push_scope(mut c)
+                bind_pat_val(ast, mut c, eu32, source, false)
+            }
             let tv = lower_expr(ast, checked, off, mut c, eb)
+            if ebool { pop_scope(mut c) }
             let trv = push_rval(mut c, MirRval {
                 kind: .Use, op_code: 0u32, name: String.new(),
                 ops_start: tv, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
@@ -1444,13 +1509,8 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             let cur = c.cur_bb
             set_term(mut c, cur, MirTerm { kind: .Goto, cond_op: NO_NODE, target_a: hdr_bb, target_b: 0u32, msg: String.new() })
             c.cur_bb = hdr_bb
-            let cond_op = if ebool {
-                let s_op = lower_expr(ast, checked, off, mut c, ea)
-                let p_nm = ast.pats[eu32.to_usize()].name.clone()
-                emit_tag_check(mut c, s_op, p_nm.as_str())
-            } else {
-                lower_expr(ast, checked, off, mut c, ea)
-            }
+            let source = lower_expr(ast, checked, off, mut c, ea)
+            let cond_op = if ebool { lower_pat_cond(ast, mut c, eu32, source) } else { source }
             let hbb = c.cur_bb
             set_term(mut c, hbb, MirTerm { kind: .Branch, cond_op: cond_op, target_a: body_bb, target_b: exit_bb, msg: String.new() })
             c.loop_cleanups.push(c.cleanup_count)
@@ -1458,7 +1518,12 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             c.loop_conts.push(hdr_bb)
             c.loop_labels.push(etext)
             c.cur_bb = body_bb
+            if ebool {
+                push_scope(mut c)
+                bind_pat_val(ast, mut c, eu32, source, false)
+            }
             let _ = lower_block(ast, checked, off, mut c, eb)
+            if ebool { pop_scope(mut c) }
             let bbb = c.cur_bb
             set_term(mut c, bbb, MirTerm { kind: .Goto, cond_op: NO_NODE, target_a: hdr_bb, target_b: 0u32, msg: String.new() })
             let _ = c.loop_cleanups.pop()
@@ -1645,6 +1710,7 @@ fn enum_path_name(c: LowerCtx, ast: Ast, eid: u32) -> Option<String> {
         Some(_) => { return None }
         None => {}
     }
+    if nm == "IoError" || nm == "FmtError" { return Some(nm) }
     let mut i = 0usize
     while i < c.enum_names.len() {
         if c.enum_names[i].as_str() == nm.as_str() { return Some(nm) }
