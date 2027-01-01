@@ -2007,3 +2007,33 @@ Original RGB and RGBA grid (0.78 s), playback (0.60 s), locked checks
 and 26 VM tests (3.73 s) passed. Driver 4,504,520 bytes (+16,640),
 build 46.58 s. The output API remains RGBA8. HDR tone mapping and
 12-bit input remain open. Auxiliary 10-bit alpha still needs a fixture.
+
+### 10-bit and 12-bit VP9 Profile 2 playback
+
+Proof e65b3037 on ff08199d passed the 8-bit IVF control and failed
+at the missing high-depth keyframe command. Implementation ec6b7045
+uses the VP9 v0.7 section 6.4.26 high coefficient bits, separate
+quantizers, wider transforms, depth-scaled loop filtering and checked
+reference offsets in bytes. Profile 2 uses one little-endian word
+per sample. macOS 27.3.1 arm64, Slime release seed 44fc823d, Python
+3.15.3 and FFmpeg 9.1 with libvpx.
+
+```sh
+OUT=$(mktemp -d)
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_vp9_profile2.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9_altref.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+Both independent decoders agreed for each depth and for both lossless
+and quantized streams. All 104 displayed pictures, including direct
+keyframes, IVF, WebM and repeated display slots, matched exactly.
+All 16 truncated or wrong-depth cases retained prior output (2.65 s).
+The original Profile 0 alternative-reference checks matched in both
+containers (2.64 s), the locked check passed and 26 VM tests passed
+in 3.74 s. Driver 4,504,824 bytes (+304), build 47.67 s.
+Profiles 1 and 3 and scaled display dimensions remain open.

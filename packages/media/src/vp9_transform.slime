@@ -158,15 +158,18 @@ fn walsh(mut t: [i64; 32]) {
     t[3usize] = d + c
 }
 
-pub fn inverse(mut values: [i32; 1024], tx: usize, kind: usize, lossless: bool, dc: i32, ac: i32) -> Result<(), MediaError> {
+pub fn inverse(mut values: [i32; 1024], tx: usize, kind: usize, lossless: bool, dc: i32, ac: i32, extra: u32) -> Result<(), MediaError> {
     let n = 4usize << tx.to_u32()
-    let divisor = if n == 32usize { 2i32 } else { 1i32 }
+    let divisor = if n == 32usize { 2i64 } else { 1i64 }
+    let limit = 32768i64 << extra
     let shift = if tx == 3usize { 6u32 } else { tx.to_u32() + 4u32 }
     for i in 0usize..(n * n) {
         // In lossless mode the factor of four cancels the first WHT shift.
         if !lossless {
-            values[i] = values[i] * (if i == 0usize { dc } else { ac }) / divisor
-            if values[i] < -32768i32 || values[i] > 32767i32 { return Err(media_err(.InvalidData, i, 1810u32)) }
+            let factor = if i == 0usize { dc } else { ac }
+            let value = values[i].to_i64() * factor.to_i64() / divisor
+            if value < -limit || value >= limit { return Err(media_err(.InvalidData, i, 1810u32)) }
+            values[i] = value.to_i32()
         }
     }
     for pass in 0usize..2usize {
@@ -180,7 +183,7 @@ pub fn inverse(mut values: [i32; 1024], tx: usize, kind: usize, lossless: bool, 
             else if sine { adst(mut t, tx + 2usize) }
             else { dct(mut t, tx + 2usize) }
             for j in 0usize..n {
-                if t[j] < -32768i64 || t[j] > 32767i64 { return Err(media_err(.InvalidData, i, 1811u32)) }
+                if t[j] < -limit || t[j] >= limit { return Err(media_err(.InvalidData, i, 1811u32)) }
                 let v = t[j].to_i32()
                 values[at + j * step] = if pass == 1usize && !lossless { (v + (1i32 << (shift - 1u32))) >> shift } else { v }
             }
