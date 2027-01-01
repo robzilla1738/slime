@@ -70,10 +70,11 @@ fn all_mir_ops_have_unique_complete_metadata() {
     assert_eq!(RVALUE_TABLE.get(36).map(|op| op.id), Some("rvalue.table_metric"));
     assert_eq!(STATEMENT_TABLE.len(), 28);
     assert_eq!(TERMINATOR_TABLE.len(), 7);
-    assert_eq!(INTRINSIC_TABLE.len(), 61);
+    assert_eq!(INTRINSIC_TABLE.len(), 62);
     assert_eq!(INTRINSIC_TABLE[59].id, "intrinsic.heap_allocs");
     assert_eq!(INTRINSIC_TABLE[60].id, "intrinsic.heap_bytes");
-    assert_eq!(count, 231);
+    assert_eq!(INTRINSIC_TABLE[61].id, "intrinsic.vm_steps");
+    assert_eq!(count, 232);
     assert_eq!(simple_count, 73, "24 BinOp + 19 UnOp + 30 CastKind generated as simple ops");
 }
 

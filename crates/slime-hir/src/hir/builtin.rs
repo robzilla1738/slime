@@ -408,6 +408,8 @@ pub enum BuiltinSym {
     FnHeapAllocs,
     /// Cumulative successful allocation requests in bytes.
     FnHeapBytes,
+    /// Current interpreter progress, zero in compiled programs.
+    FnVmSteps,
     /// `println()` / `println(value)`
     FnPrintln,
     /// `dbg(expr)` (dev/test only; prints file:line expr = value and returns expr)
@@ -608,6 +610,7 @@ impl BuiltinSym {
             "replay" => Self::FnReplay,
             "load_tape" => Self::FnLoadTape,
             "heap_allocs" => Self::FnHeapAllocs,
+            "vm_steps" => Self::FnVmSteps,
             "heap_bytes" => Self::FnHeapBytes,
             "print" => Self::FnPrint,
             "println" => Self::FnPrintln,
