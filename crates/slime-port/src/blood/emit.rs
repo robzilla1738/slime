@@ -1294,6 +1294,9 @@ impl BloodCtx<'_> {
                     if self.cursor_init(&id,init) {return;}
                     if self.bind_receiver_view(&id,init) || self.bind_index_loan(&id, init, *line) || self.bind_range_choice(&id, init, *line) { return; }
                     if let Expr::Array(values,_) = init {
+                        if let Some(annotation @ TypeExpr::Array(elem,_)) = ty {
+                            if matches!(elem.as_ref(),TypeExpr::Slice(_)) && self.bind_slice_row(&id,annotation,elem,values) {return;}
+                        }
                         if ty.is_none() && !self.mut_locals.contains(&id) {
                             if let Some((storage,refs))=self.text_row(&id, values) {
                                 for binding in storage {self.em.writeln(&binding);}

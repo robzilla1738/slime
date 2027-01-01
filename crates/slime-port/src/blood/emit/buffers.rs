@@ -72,6 +72,42 @@ impl BloodCtx<'_> {
         }
     }
 
+    // A fixed array of views needs independent backing storage for each
+    // literal, including empty literals and rows of different lengths.
+    pub(super) fn bind_slice_row(&mut self,id:&str,annotation:&TypeExpr,elem:&TypeExpr,values:&[Expr])->bool {
+        let TypeExpr::Slice(item)=elem else {return false};
+        let item_ty=self.fmt_type(item);
+        let ty=self.fmt_type(annotation);
+        let mut rows=Vec::new();
+        for (i,v) in values.iter().enumerate() {
+            let mut temp=format!("_blood_row_{id}_{i}");
+            while self.lookup_type(&temp).is_some(){temp.push('_')}
+            let value=match v {
+                Expr::Array(elements,_) => {
+                    let storage=format!("[{item_ty}; {}]",elements.len());
+                    let init=self.render_expr(v,Some(&storage));
+                    self.em.writeln(&format!("let {temp}: {storage} = {init}"));
+                    format!("{temp}.as_slice()")
+                }
+                _ if self.infer_expr_type(v).as_deref().is_some_and(|t| t.starts_with("Vec<") || t.contains(';')) => {
+                    let owner=self.render_expr(v,None);
+                    if path(v).is_some(){format!("{owner}.as_slice()")} else {
+                        self.em.writeln(&format!("let {temp} = {owner}"));
+                        format!("{temp}.as_slice()")
+                    }
+                }
+                _=>self.render_expr(v,Some(&self.fmt_type(elem))),
+            };
+            let view=format!("{temp}_view");
+            self.em.writeln(&format!("let {view} = {value}"));
+            rows.push(view)
+        }
+        let kw=if self.mut_locals.contains(id) {"mut "} else {""};
+        self.em.writeln(&format!("let {kw}{id}: {ty} = [{}]",rows.join(", ")));
+        self.bind_local(id,ty);
+        true
+    }
+
     /// Keep every interpolated string alive for as long as the row of views.
     /// Existing named text is borrowed in place, never moved into a new array.
     pub(super) fn text_row(&mut self, id: &str, values: &[Expr]) -> Option<(Vec<String>, String)> {
