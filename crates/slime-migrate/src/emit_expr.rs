@@ -436,7 +436,7 @@ impl Emitter {
                     if let Some(ret) = self.index.method_ret(&recv_ty, &escape_ident(&m)) {
                         return Some(ret.to_owned());
                     }
-                    if let Some(elem) = lookup_value_type(&recv_ty, &m, mc.args.len()) {
+                    if let Some(elem) = self.lookup_value_type(&recv_ty, mc) {
                         return Some(format!("Option<{elem}>"));
                     }
                     if recv_ty.starts_with("Set<") && matches!(m.as_str(), "insert" | "remove") && mc.args.len() == 1 {
@@ -1909,60 +1909,70 @@ impl Emitter {
         format!("{callee}({})", args.join(", "))
     }
 
-    /// Rust sequences lend the element. Slime get returns a checked value
-    /// directly. Only discard the conversion when its receiver proves that
-    /// exact shape, never for an arbitrary Option or iterator.
+    /// Inference and rewriting share a dispatch check. In particular a
+    /// range lookup returns a slice, not an element, and an imported trait
+    /// can take precedence over a slice method reached via autoderef.
+    fn lookup_value_type<'a>(&self, ty: &'a str, access: &syn::ExprMethodCall) -> Option<&'a str> {
+        if self.in_unsafe || access.turbofish.is_some() || !self.dispatch.known(&access.method) {
+            return None;
+        }
+        if ty.starts_with("Map<") && access.method == "get" && access.args.len() == 1 {
+            return extract_map_val_type(ty);
+        }
+        let vector = ty.starts_with("Vec<")
+            && !self.index.copy_types.contains_key("Vec")
+            && !self.index.type_aliases.contains_key("Vec");
+        if !vector && !ty.starts_with('[') {
+            return None;
+        }
+        if access.args.is_empty() && (access.method == "first" || access.method == "last") {
+            return extract_elem_type(ty);
+        }
+        if access.method != "get" || access.args.len() != 1 {
+            return None;
+        }
+        let index = unwrap_parens(&access.args[0]);
+        let literal = matches!(index, Expr::Lit(l) if matches!(&l.lit,
+            Lit::Int(n) if n.suffix().is_empty() || n.suffix() == "usize"));
+        if literal || self.infer_simple_expr_type(index)
+            .is_some_and(|ty| self.index.resolve_type_alias(&ty) == "usize")
+        {
+            return extract_elem_type(ty);
+        }
+        None
+    }
+
+    /// Slime's checked access returns a value. A Copy record can still
+    /// implement Clone with observable behavior, so require scalar clones.
     fn copied_lookup(&mut self, outer: &syn::ExprMethodCall) -> Option<String> {
-        if self.in_unsafe || outer.turbofish.is_some() || !outer.args.is_empty()
+        if outer.turbofish.is_some() || !outer.args.is_empty()
             || !(outer.method == "copied" || outer.method == "cloned")
         {
             return None;
         }
-        let Expr::MethodCall(access) = outer.receiver.as_ref() else { return None };
-        if access.turbofish.is_some() || !self.dispatch.known(&access.method) {
-            return None;
-        }
+        let Expr::MethodCall(access) = unwrap_parens(&outer.receiver) else { return None };
         let ty = self.infer_simple_expr_type(&access.receiver)?;
-        let sequence = self.index.resolve_type_alias(&ty);
-        let vector = sequence.starts_with("Vec<")
-            && !self.index.copy_types.contains_key("Vec")
-            && !self.index.type_aliases.contains_key("Vec");
-        if !vector && !sequence.starts_with('[') {
-            return None;
-        }
-        let element = self.index.resolve_type_alias(extract_elem_type(sequence)?);
-        // A Copy record may still implement Clone with observable behavior.
+        let element = self.lookup_value_type(self.index.resolve_type_alias(&ty), access)?;
+        let element = self.index.resolve_type_alias(element);
         if !self.is_safe_copy_type(element) || (outer.method == "cloned" && !is_copy_scalar(element)) {
             return None;
         }
-        if access.method == "get" && access.args.len() == 1 {
-            let index = &access.args[0];
-            let integer_literal = matches!(index, Expr::Lit(l) if matches!(&l.lit,
-                Lit::Int(n) if n.suffix().is_empty() || n.suffix() == "usize"));
-            if integer_literal || self.infer_simple_expr_type(index)
-                .is_some_and(|ty| self.index.resolve_type_alias(&ty) == "usize")
-            {
-                return Some(self.render_expr(&outer.receiver));
-            }
+        if access.method == "get" {
+            return Some(self.render_expr(&outer.receiver));
         }
-        if !access.args.is_empty() {
-            return None;
-        }
+        let value = self.render_expr(&access.receiver);
+        let value = if needs_parens_for_postfix(&access.receiver) { format!("({value})") } else { value };
         if access.method == "first" {
-            let value = self.render_expr(&access.receiver);
-            let value = if needs_parens_for_postfix(&access.receiver) { format!("({value})") } else { value };
             return Some(format!("{value}.get(0usize)"));
         }
-        // The final index also reads the length. Restrict the repeated
-        // expression to a local binding so it cannot execute a call twice.
-        if access.method == "last" {
-            let Expr::Path(local) = access.receiver.as_ref() else { return None };
-            let name = local.path.get_ident()?;
-            self.lookup_local_info(&escape_ident(&name.to_string()))?;
-            let value = self.render_expr(&access.receiver);
-            return Some(format!("{value}.get({value}.len().saturating_sub(1usize))"));
+        if let Expr::Path(local) = access.receiver.as_ref() {
+            if local.path.get_ident().is_some_and(|id| self.lookup_local_info(&escape_ident(&id.to_string())).is_some()) {
+                return Some(format!("{value}.get({value}.len().saturating_sub(1usize))"));
+            }
         }
-        None
+        // Evaluate the receiver once, even for empty slices.
+        let tmp = self.fresh_slice_tmp("_lookup", &[]);
+        Some(format!("({{ let {tmp} = {value}; {tmp}.get({tmp}.len().saturating_sub(1usize)) }})"))
     }
 
     fn render_method_call(&mut self, emc: &syn::ExprMethodCall) -> String {
@@ -2054,7 +2064,7 @@ impl Emitter {
                 "first" | "last" => {
                     if let Some(raw) = self.infer_simple_expr_type(&emc.receiver) {
                         let ty = self.index.resolve_type_alias(&raw);
-                        if ty.starts_with('[') && extract_elem_type(ty).is_some_and(|e| self.is_safe_copy_type(e)) {
+                        if ty.starts_with('[') && self.lookup_value_type(ty, emc).is_some_and(|e| self.is_safe_copy_type(e)) {
                             if method == "first" {
                                 return format!("{recv}.get(0usize)");
                             }
@@ -2065,7 +2075,6 @@ impl Emitter {
                         }
                     }
                 }
-                "copied" | "cloned" if self.returns_copy_value(&emc.receiver, &method) => return recv,
                 "to_owned" => {
                     let is_text = matches!(
                         self.infer_simple_expr_type(&emc.receiver).as_deref(),
@@ -3543,16 +3552,6 @@ fn extract_map_kv_types(ty: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn lookup_value_type<'a>(ty: &'a str, method: &str, arity: usize) -> Option<&'a str> {
-    match (method, arity) {
-        ("get", 1) if ty.starts_with("Map<") => extract_map_val_type(ty),
-        ("get", 1) | ("first" | "last", 0) if ty.starts_with("Vec<") || ty.starts_with('[') => {
-            extract_elem_type(ty)
-        }
-        _ => None,
-    }
-}
-
 fn extract_map_val_type(ty: &str) -> Option<&str> {
     extract_map_kv_types(ty).map(|(_, v)| v)
 }
@@ -3781,19 +3780,6 @@ impl Emitter {
 
     // Slime collection lookups return Option<T> for Copy values, whereas
     // Rust returns Option<&T>. A user-defined Clone can still have effects.
-    fn returns_copy_value(&self, expr: &Expr, method: &str) -> bool {
-        let Expr::MethodCall(call) = unwrap_parens(expr) else { return false };
-        if self.in_unsafe || call.turbofish.is_some() {
-            return false;
-        }
-        let Some(raw) = self.infer_simple_expr_type(&call.receiver) else { return false };
-        let ty = self.index.resolve_type_alias(&raw);
-        lookup_value_type(ty, &call.method.to_string(), call.args.len()).is_some_and(|elem| {
-            let resolved = self.index.resolve_type_alias(elem);
-            is_copy_scalar(resolved) || (method == "copied" && self.is_safe_copy_type(resolved))
-        })
-    }
-
     fn is_safe_noop_copied_receiver(&self, expr: &Expr) -> bool {
         // Only elide `.copied()` on positively proven Copy-element iterators; keep
         // `Option<&T>.copied()` flagged to preserve Wave 1/2 review contracts.
