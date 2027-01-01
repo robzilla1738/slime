@@ -53,6 +53,7 @@ struct BloodCtx<'a> {
     wrapping_ops: bool,
     uses_workers: bool,
     needs_pool: BTreeSet<String>,
+    scheduler_grant:(bool,bool),
     /// True when the active function had a Blood `fails { ... }` clause.
     in_fails_fn: bool,
     current_failure: Option<String>,
@@ -144,6 +145,7 @@ pub(super) fn emit_linked(
         wrapping_ops: false,
         uses_workers: file.uses_workers,
         needs_pool:BTreeSet::new(),
+        scheduler_grant:file.scheduler_grant,
         in_fails_fn: false,
         current_failure: None,
         visitors: attempts::Visitors::discover(items()),
@@ -3234,7 +3236,12 @@ impl BloodCtx<'_> {
                 self.local_types.pop();
                 rendered
             }
-            Expr::SpecialBlock { kind, body, .. } if kind=="std.tasks.PoolTasks" => {
+            Expr::SpecialBlock { kind, body, line } if kind=="std.tasks.PoolTasks" => {
+                let (regular,testing)=self.scheduler_grant;
+                if !regular && !(testing && self.in_test_body) {
+                    self.em.diag("M_BLOOD_SCHEDULER",*line,"PoolTasks requires .Scheduler in package.blood");
+                    return "_blood_missing_scheduler_grant()".into()
+                }
                 self.task_scope();
                 let inner=self.render_inline_block(body);
                 format!("{{ let _blood_scheduler = _BloodScheduler.Pool\n{inner} }}")

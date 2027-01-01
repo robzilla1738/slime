@@ -46,6 +46,22 @@ pub fn parse(toks: &[Token]) -> Result<BloodFile, (usize, String)> {
     Ok(file)
 }
 
+/// Only a literal top-level grant authorizes a pool provider. Unknown
+/// manifest syntax or duplicate grant fields cannot confer authority.
+pub(super) fn scheduler_grants(src:&str)->Option<(bool,bool)> {
+    let tokens=super::lex::tokenize(src).ok()?;
+    let mut p=Parser{toks:&tokens.tokens,pos:0,pending_gt:false,loop_params:Vec::new()};
+    if !p.eat_kw("Package"){return None}
+    let Expr::StructLit{fields,base:None,..}=p.parse_struct_lit(vec!["Package".into()],1).ok()? else{return None};
+    if !p.is_eof(){return None}
+    let grant=|key:&str|{
+        let mut values=fields.iter().filter_map(|(name,value)|(name==key).then_some(value));
+        let Some(Expr::Array(items,_))=values.next() else{return false};
+        values.next().is_none() && items.iter().any(|e|matches!(e,Expr::DotVariant{name,args:None,..} if name=="Scheduler"))
+    };
+    Some((grant("caps"),grant("test_caps")))
+}
+
 // Keep the obligation if a callee, callback or interpolated expression
 // may start a worker. String contents and comments are not executable.
 fn may_start_worker(tokens: &[Token]) -> bool {

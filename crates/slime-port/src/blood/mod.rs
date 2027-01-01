@@ -52,7 +52,12 @@ impl Package {
         Ok(())
     }
 
-    pub(crate) fn emit(mut self) -> Result<Vec<(PathBuf, PortModule)>, PortError> {
+    pub(crate) fn emit(mut self, source: &std::path::Path) -> Result<Vec<(PathBuf, PortModule)>, PortError> {
+        let grants = std::fs::read_to_string(source.join("package.blood"))
+            .ok().and_then(|src| parse::scheduler_grants(&src)).unwrap_or_default();
+        for module in &mut self.0 {
+            module.file.scheduler_grant = grants;
+        }
         // Linked callees can cross both file and namespace boundaries.
         if self.0.iter().any(|m| m.file.uses_workers) {
             for module in &mut self.0 {
@@ -126,7 +131,13 @@ impl Package {
         let mut output = Vec::new();
         for files in groups.into_values() {
             if let Some((source, siblings)) = files.split_first() {
-                output.push((source.path.clone(), source.emit(&exports, siblings)));
+                let module=source.emit(&exports,siblings);
+                if module.diagnostics.iter().any(|d| d.code=="M_BLOOD_SCHEDULER") {
+                    return Err(PortError::InvalidInput(format!(
+                        "{} requires a Scheduler grant in package.blood", source.path.display()
+                    )));
+                }
+                output.push((source.path.clone(), module));
             }
         }
         Ok(output)
