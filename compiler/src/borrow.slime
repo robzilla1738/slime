@@ -5,6 +5,7 @@
 //! - E0403: moving or mutating an owner while a derived view is still used later
 //! - E0404: moving an outer non-copy binding inside a loop
 //! - E0405: duplicate `mut` argument aliasing the same binding in a single call
+//! - E0406: call-site missing `mut` when callee parameter requires `mut`
 
 use crate.token.{Diag, diag_new}
 use crate.ast.{
@@ -26,6 +27,7 @@ struct LocalState {
 
 struct BorrowCtx {
     locals: Vec<LocalState>,
+    cur_mod: String,
     scope_depth: u32,
     loop_depth: u32,
     diags: Vec<Diag>,
@@ -300,6 +302,74 @@ fn expr_always_diverges(ast: Ast, eid: u32) -> bool {
     }
 }
 
+fn callee_requires_mut(prog: ResolvedProgram, cur_mod: str, ast: Ast, callee_eid: u32, arg_idx: usize) -> bool {
+    if callee_eid == NO_NODE || callee_eid.to_usize() >= ast.exprs.len() { return false }
+    let cu = callee_eid.to_usize()
+    let is_path = match ast.exprs[cu].kind { .Path => true, _ => false }
+    if !is_path { return false }
+    let cname = ast.exprs[cu].text.clone()
+    // First look strictly inside `cur_mod` for a `.Fn` symbol.
+    let mut i = 0usize
+    while i < prog.syms.len() {
+        if prog.syms[i].name.as_str() == cname.as_str() && prog.syms[i].mod_name.as_str() == cur_mod {
+            let mut mi = 0usize
+            while mi < prog.mods.len() {
+                if prog.mods[mi].name.as_str() == cur_mod {
+                    let iu = prog.syms[i].item_id.to_usize()
+                    if iu < prog.mods[mi].ast.items.len() {
+                        let is_fn = match prog.mods[mi].ast.items[iu].kind { .Fn => true, _ => false }
+                        if is_fn {
+                            let plen = prog.mods[mi].ast.items[iu].params_len.to_usize()
+                            if arg_idx < plen {
+                                let p_i = prog.mods[mi].ast.items[iu].params_start.to_usize() + arg_idx
+                                return match prog.mods[mi].ast.params[p_i].mode { .Mut => true, _ => false }
+                            }
+                            return false
+                        }
+                    }
+                }
+                mi += 1usize
+            }
+        }
+        i += 1usize
+    }
+    // Otherwise only inspect `.Fn` items explicitly named in `cur_mod`'s `use` statements.
+    let mut ti = 0usize
+    while ti < ast.top_items.len() {
+        let iu = ast.top_items[ti].to_usize()
+        let is_use = match ast.items[iu].kind { .Use => true, _ => false }
+        if is_use && ast.items[iu].name.as_str() == cname.as_str() {
+            let mut si = 0usize
+            while si < prog.syms.len() {
+                if prog.syms[si].name.as_str() == cname.as_str() {
+                    let mod_nm = prog.syms[si].mod_name.clone()
+                    let mut mi = 0usize
+                    while mi < prog.mods.len() {
+                        if prog.mods[mi].name.as_str() == mod_nm.as_str() {
+                            let fiu = prog.syms[si].item_id.to_usize()
+                            if fiu < prog.mods[mi].ast.items.len() {
+                                let is_fn = match prog.mods[mi].ast.items[fiu].kind { .Fn => true, _ => false }
+                                if is_fn {
+                                    let plen = prog.mods[mi].ast.items[fiu].params_len.to_usize()
+                                    if arg_idx < plen {
+                                        let p_i = prog.mods[mi].ast.items[fiu].params_start.to_usize() + arg_idx
+                                        return match prog.mods[mi].ast.params[p_i].mode { .Mut => true, _ => false }
+                                    }
+                                    return false
+                                }
+                            }
+                        }
+                        mi += 1usize
+                    }
+                }
+                si += 1usize
+            }
+        }
+        ti += 1usize
+    }
+    false
+}
+
 fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, eid: u32, use_pos: [(String, u32)]) {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return }
     let eu = eid.to_usize()
@@ -333,6 +403,7 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
             let mut mut_roots: Vec<String> = Vec.new()
             let mut ai = els.to_usize()
             let ae = ai + ell.to_usize()
+            let mut arg_idx = 0usize
             while ai < ae {
                 let am = ast.call_args[ai].mode
                 let av = ast.call_args[ai].value
@@ -369,8 +440,14 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
                         Some(rn) => { check_move_or_mut(mut ctx, rn.as_str(), true, ast_s, ast_e) }
                         None => {}
                     },
-                    .Read => { borrow_expr(prog, checked, mod_off, ast, mut ctx, av, use_pos) }
+                    .Read => {
+                        if callee_requires_mut(prog, ctx.cur_mod.as_str(), ast, ea, arg_idx) {
+                            ctx.diags.push(diag_new("E0406", "call site must mark argument `mut` for `mut` parameter", ast_s, ast_e))
+                        }
+                        borrow_expr(prog, checked, mod_off, ast, mut ctx, av, use_pos)
+                    }
                 }
+                arg_idx += 1usize
                 ai += 1usize
             }
         }
@@ -627,9 +704,10 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
 }
 
 pub fn borrow_check_program(prog: ResolvedProgram, checked: CheckResult) -> Vec<Diag> {
-    let mut ctx = BorrowCtx { locals: Vec.new(), scope_depth: 0u32, loop_depth: 0u32, diags: Vec.new() }
+    let mut ctx = BorrowCtx { locals: Vec.new(), cur_mod: String.new(), scope_depth: 0u32, loop_depth: 0u32, diags: Vec.new() }
     let mut mi = 0usize
     while mi < prog.mods.len() {
+        ctx.cur_mod = prog.mods[mi].name.clone()
         let mod_off = if mi < checked.mod_type_offsets.len() { checked.mod_type_offsets[mi].to_usize() } else { 0usize }
         let mut ti = 0usize
         while ti < prog.mods[mi].ast.top_items.len() {

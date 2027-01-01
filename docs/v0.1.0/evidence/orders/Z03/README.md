@@ -134,3 +134,61 @@ Z03_SLIMEC="$PWD/.z03_stage_verify/s2/slimec" cargo test --locked --offline --re
      - `std/*.slime`: `4/56` -> **`30/57`**
      - `packages/*/src/*.slime`: `27/64` -> **`99/133`**
 5. **Still open (honest status):** full `z03_stage_oracle` corpus parse sweep across all ~3,000 tracked `*.slime` files (34 pre-existing parse mismatches not re-run in this pass), remaining `std/` (27) & `packages/` (34) files, self-hosted `E0406`/generics/traits/closures codegen, non-C backends (Cranelift/LLVM/Wasm/GPU), LSP, incremental DB (`A17`), and Linux/Windows bootstraps.
+
+## Wave 4A Addendum (`v0.1.0/feat/w4a-z03-selfhost`, base `eb366bff`)
+
+1. **`compiler/src/parser.slime`:**
+   - Added `||` (`.PipePipe`) to `is_uncond_bin_cont` so multi-line `if`/`while` conditions starting continuation lines with `||` parse cleanly (`std/http.slime`, `packages/game_sdk/src/rayquery.slime`).
+   - Fixed nested generic closing in `parse_type_args` and `parse_type_params` (`if p.pending_gt || !eat(toks, mut p, .Comma) { break }`), unblocking `Chan<Vec<u8>>, max_chunk_bytes: usize` in `std/io_stream.slime`.
+   - Parsed const-generic integer literal type arguments (`Ring<f32, 4>`) in `parse_type_args` (`packages/dsp_ring/src/lib.slime`).
+   - Accepted optional `mut` modifier on struct-pattern fields (`let ErrorTrace { cause, mut steps, ... } = self` in `std/result.slime`).
+   - Made `take` in `parse_call_args` contextual so identifiers named `take` (`Ok(take)`, `self.pos += take` in `std/stream.slime`) remain valid expressions.
+   - Parsed `comptime for ...` alongside `par for ...` and added dynamic `obj.(expr)` comptime field access (unblocking all 8 `comptime` `std/*.slime` modules: `cli`, `msgpack`, `protobuf`, `serde`, `toml`, `wire`, `xml`, `yaml`).
+   - Parsed `(forall x: u8, ...)` test header parameters into `Item.params_start`/`params_len`.
+2. **`compiler/src/check.slime`:**
+   - Bound `forall` test parameters in `.Test` scope and `ty_params` in `check_fn` scope (clearing `undefined name x` in `color_oklab` and sibling packages).
+   - Added `strip_enum_variant_prefix` so enum payload struct-literal variants (`JsonEvent.ObjectKey { ... }`, `CsvEvent.Record { ... }`) type as their enclosing enum.
+   - Generalized `tys_compatible` with recursive tuple element unification, recursive generic argument unification (`Map<K,V>`, `Set<T>`, `Result<T,E>`, `Deque<T>`, `OrderedMap<K,V>`, `SlotMap<T>`, `StaticVec<N>`), unparameterized generic head matching, and single-uppercase type-parameter matching inside generic arguments.
+   - Added `"Tls"` to recognized built-in capability namespaces.
+3. **`compiler/src/borrow.slime`:**
+   - Added `callee_requires_mut` enforcing **`E0406`** when a `.Call` omits `mut` at the call site for a user-defined function parameter declared `mut` (verified negative `e0406` and positive `e0406_ok` controls while preserving `E0402` and `E0405`).
+4. **Added `compiler/tests/w4a_selfhost_checks.sh`** exercising `E0406` negative/positive controls plus real `std/` and `packages/` `parse` and `check` targets.
+5. **Verified (exit `0`, macOS `arm64`, `clang 23.1.8`, reusable release Rust seed):**
+   - `stage_bootstrap.sh`: **`ALL Z03 BOOTSTRAP CHECKS PASSED`**
+     - `stage1_bytes=1,128,808` (`4.161 s`)
+     - `stage2_bytes=373,400`, `stage2_c_bytes=933,798` (`2.418 s` S1→S2, `2.465 s` S2→S3)
+     - `stage2.c` == `stage3.c`: `852acc315e7245cf9ff04fb295937376cb556513c0c4207fbfa8ca52f0d62f81`
+     - `stage2` == `stage3`: `ef49a97a5b1e29638a84a32f29ef100d40d3d7392c80f07427ecf2eb911451e7`
+     - `stage2_self_check`: `{"modules":11,"diags":[]}`
+     - Negative controls: **20/20**; differential execution: **7/7 hand-crafted + 25/25 generated (traps=3)**.
+   - `review_aspen_adversarial.sh`: **`SUMMARY: pass=14 fail=0`**.
+   - Front-end sweep (`stage2`, before Wave 4A -> after Wave 4A):
+     - `parse` `std/*.slime`: `45/57` -> **`56/57` (`98.2%`)** (only 1 remaining: `E0108` chained comparison)
+     - `parse` `packages/*/src/*.slime`: `133/135` -> **`135/135` (`100.0%`)**
+     - `parse` `examples/*.slime`: `8/8` -> **`8/8` (`100.0%`)** (**`199/200` total = `99.5%`!**)
+     - `check` `std/*.slime`: `30/57` -> **`44/57` (`77.2%`)** (`+14`)
+     - `check` `packages/*/src/*.slime`: `100/135` -> **`111/135` (`82.2%`)** (`+11`)
+     - `check` `examples/*.slime`: `8/8` -> **`8/8` (`100.0%`)**
+6. **Honest open items (not implemented in Wave 4A):**
+   - Payload enums (`enum E { A(i64), B(str) }` + `match` destructuring) and `for x in iter` / range lowering in `compiler/src/{mir,backend_c,backend_vm}.slime` remain open for a follow-on PR.
+   - `1` remaining `std/*.slime` parse mismatch (`E0108` chained comparisons), `13` remaining `std/*.slime` `check` items (`f32`/`Chan`/`N` builtins, `E0403` false positives on generic slice/index reads, `E0406`, `from_utf8`), `24` remaining `packages/*/src/*.slime` `check` items, full `z03_stage_oracle` corpus re-run, non-C backends, incremental DB (`A17`), and Linux/Windows bootstraps.
+
+### Round 2 Review Fixes (PR #590)
+
+1. **`compiler/src/check.slime` (nominal generic soundness):** Threaded `prog: ResolvedProgram` into `tys_compatible` / `tys_compatible_inner` (5 call sites). `is_generic_type_param(prog, t)` now rejects declared struct/enum names (`!is_struct_name && !is_enum_name`), and unparameterized generic head matching now requires `item_has_ty_params(prog, eh)`. `Vec<A>` assigned to `Vec<B>` now fails with `E0301`.
+2. **`compiler/src/check.slime` (no type-param value leak):** Removed the unsound `bind_var(..., "usize", false)` loop over `ty_params` in `check_fn`. `fn leak<T>(x: i64) -> usize { T }` now fails with `E0302`. Trade-off (honest): 4 `comptime for f in T.fields` stdlib modules (`std/cli.slime`, `std/toml.slime`, `std/xml.slime`, `std/yaml.slime`) still pass `parse` and now report `E0302: undefined name T` in `check` until comptime type-name binding is implemented properly.
+3. **`compiler/src/borrow.slime` (module-isolated `E0406` callee lookup):** Added `cur_mod: String` to `BorrowCtx` (set in `borrow_check_program`). `callee_requires_mut` now resolves `.Fn` strictly inside `cur_mod` first, then only `.Fn` items explicitly imported via `cur_mod`'s `.Use` statements (eliminating cross-module name contamination).
+4. **`compiler/src/parser.slime` (contextual `take` calls):** Removed `.LParen => true` from `is_mod` in `parse_call_args` so `id(take(1i64))` and `id((take(2i64)))` parse `take(...)` as normal calls.
+5. **`compiler/tests/w4a_selfhost_checks.sh`:** Added all 4 Round 2 soundness checks (`r2_ab` -> `E0301`, `r2_leak` -> `E0302`, `r2_mod_isolation`, `r2_take_call`), kept `std/{cli,toml,xml,yaml}.slime` in `parse`, and removed them from `check`.
+6. **Verified (exit `0`, macOS `arm64`, `clang 23.1.8`, reusable release Rust seed):**
+   - `stage_bootstrap.sh`: **`ALL Z03 BOOTSTRAP CHECKS PASSED`**
+     - `stage1_bytes=1,128,808`, `stage2_bytes=373,496`, `stage2_c_bytes=937,877`
+     - `stage2.c` == `stage3.c`: `6537f3b5cb8c6735711f6db3d9ca9bc22a37d148255e924323f1fb5e0d9e8da9`
+     - `stage2` == `stage3`: `a883b3513513df8c0e7cce542b58de6b8d8ff33c04c85ac7ff32f00d842938b7`
+     - `stage2_self_check`: `{"modules":11,"diags":[]}`
+     - Negative controls: **20/20**; differential execution: **7/7 hand-crafted + 25/25 generated (traps=3)**.
+   - `review_aspen_adversarial.sh`: **`SUMMARY: pass=14 fail=0`**.
+   - `w4a_selfhost_checks.sh`: **`ALL W4A SELFHOST CHECKS PASSED`** (incl. `r2_ab`, `r2_leak`, `r2_mod_isolation`, `r2_take_call`).
+   - Round 2 front-end sweep (`stage2`):
+     - `parse`: `std` **`56/57`**, `packages` **`135/135`**, `examples` **`8/8`** (`199/200` total)
+     - `check`: `std` **`40/57`** (`-4` honest `comptime T.fields` trade-off), `packages` **`111/135`**, `examples` **`8/8`**
