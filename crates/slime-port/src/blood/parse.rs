@@ -600,10 +600,15 @@ impl<'a> Parser<'a> {
                     let fname = self.expect_ident()?;
                     self.expect_sym(":")?;
                     let ty = self.parse_type()?;
+                    let default = if self.eat_sym("=") {
+                        Some(self.parse_expr(true)?)
+                    } else {
+                        None
+                    };
                     struct_fields.push(FieldDecl {
                         is_pub: fpub,
                         name: fname,
-                        default: None,
+                        default,
                         ty,
                     });
                     self.eat_sym(",");

@@ -462,6 +462,12 @@ impl BloodCtx<'_> {
                                 .collect(),
                         );
                     }
+                    let defaults = variant.struct_fields.iter()
+                        .filter_map(|field| field.default.as_ref().map(|expr|(field.name.clone(),expr.clone())))
+                        .collect::<Vec<_>>();
+                    if !defaults.is_empty() {
+                        self.defaults.insert(format!("{name}.{id}"),defaults);
+                    }
                     for field in &variant.struct_fields {
                         self.struct_fields.insert(
                             (format!("{name}.{id}"), safe_ident(&field.name)),
