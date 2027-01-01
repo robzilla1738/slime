@@ -1,0 +1,89 @@
+"""Run concrete payloads and unmodified package sources on all three paths."""
+from pathlib import Path
+import unittest
+
+import generic_calls
+
+
+class NominalExecution(unittest.TestCase):
+    compare = generic_calls.GenericCalls.compare
+
+    def test_control(self):
+        self.compare("""
+            struct Sample<T> { x: T }
+            pub fn main() { let s = Sample { x: 6i32 }; println(s.x) }
+        """, "6\n")
+
+    def test_inferred_match_result(self):
+        self.compare("""
+            enum Flag { Yes, No }
+            pub fn main() {
+                let f = Flag.No
+                println(match f { Flag.Yes => 5i32, Flag.No => 6i32 })
+            }
+        """, "6\n")
+
+    def test_generic_enum_argument_and_unit(self):
+        self.compare("""
+            enum Message<T> { Empty, Value(T) }
+            fn pick<T>(take m: Message<T>, alt: T) -> T {
+                match m { Message.Value(v) => v, Message.Empty => alt }
+            }
+            pub fn main() {
+                let a = Message.Value(87i32)
+                let b: Message<bool> = Message.Empty
+                println(pick(take a, 17i32))
+                println(pick(take b, true))
+            }
+        """, "87\ntrue\n")
+
+    def test_shorthand_variant_bounds_each_payload(self):
+        self.compare("""
+            enum Choice<L,R> { A(L), B(R) }
+            fn choose(x: Choice<i32,bool>) -> i32 {
+                match x { Choice.A(n) => n, Choice.B(b) => if b {1i32} else {0i32} }
+            }
+            pub fn main() {
+                let a: Choice<i32,bool> = .A(21i32)
+                let b: Choice<i32,bool> = .B(true)
+                println(choose(a) + choose(b))
+            }
+        """, "22\n")
+
+    def test_two_private_definitions_share_a_spelling(self):
+        self.compare("""
+            mod red
+            mod green
+            pub fn main() { println(red.read()); println(green.read()) }
+        """, "36\ntrue\n", {
+            "red": """
+                struct Cell<T> { value: T }
+                pub fn read() -> i32 { let c = Cell { value: 36i32 }; c.value }
+            """,
+            "green": """
+                struct Cell<T> { enabled: T, count: i32 }
+                pub fn read() -> bool { let c = Cell { enabled: true, count: 2i32 }; c.enabled }
+            """,
+        })
+
+    def test_fixed_point_package(self):
+        source = Path("packages/fixed_q16/src/lib.slime").read_text()
+        self.compare(source + """
+            pub fn main() {
+                let x = Q16.from_int(4i32)
+                let y = Q16.from_int(3i32)
+                println(x.add_sat(y).to_int_trunc())
+                println(x.mul_sat(y).to_int_trunc())
+                println(Q16.from_int(99999i32).raw)
+                println(Q16.from_int(-99999i32).raw)
+            }
+        """, "7\n12\n2147483647\n-2147483648\n")
+
+    def test_dsp_package(self):
+        source = Path("packages/dsp_ring/src/lib.slime").read_text()
+        # 3 from ring wrap, 10 + 12 from delay sums, 2 + 2.5 from the filter.
+        self.compare(source + "\npub fn main() { println(run_dsp_kernel()) }", "2950\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
