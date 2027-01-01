@@ -15,6 +15,7 @@ use crate.integer.{arithmetic_op, bits, checked, ready}
 use crate.resolve.{ResolvedProgram, SymKind, array_width, constant_reference, generic_dimension, integer_binding, integer_type, resolve_function, resolve_type}
 
 pub struct VarBinding {
+    pub initializer: u32,
     pub origin: u32,
     pub closure: u32,
     pub name: String,
@@ -560,6 +561,7 @@ fn pop_scope(mut ctx: CheckCtx) {
 fn bind_var(mut ctx: CheckCtx, name: str, ty: str, is_mut: bool) {
     if name == "_" || name.len() == 0usize { return }
     ctx.vars.push(VarBinding {
+        initializer: NO_NODE,
         closure: NO_NODE, origin: NO_NODE,
         name: String.from(name), ty: String.from(ty), is_mut: is_mut, scope_depth: ctx.scope_depth,
     })
@@ -860,6 +862,61 @@ fn check_forwards(mut ctx: CheckCtx) {
     }
 }
 
+// A producer such as fill(x) may leave a return parameter unresolved until
+// its value reaches a consumer with a concrete receiver or sibling argument.
+// Refine the producer itself before building the specialization worklist.
+fn constrain_producer(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, arg: u32, expected: str) {
+    if arg == NO_NODE || expected.contains("unknown") { return }
+    let eu = arg.to_usize()
+    let mut source = arg
+    let mut local = ctx.vars.len()
+    if match ast.exprs[eu].kind { .Path => true, _ => false } {
+        let mut j = ctx.vars.len()
+        while j > 0usize {
+            j -= 1usize
+            if ctx.vars[j].name == ast.exprs[eu].text {
+                local = j
+                source = ctx.vars[j].initializer
+                break
+            }
+        }
+    }
+    if source == NO_NODE { return }
+    let slot = ctx.ty_off + source.to_usize()
+    let mut k = ctx.generic_calls.len()
+    while k > 0usize {
+        k -= 1usize
+        if ctx.generic_calls[k].slot != slot { continue }
+        let mi = ctx.generic_calls[k].module_id
+        let item = ctx.generic_calls[k].item_id
+        let mut original = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].ret_ty)
+        if original == "Self" { original = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].impl_ty) }
+        if base_type_head(original.as_str()) != base_type_head(expected) { return }
+        let mut args: Vec<String> = Vec.new()
+        let mut i = 0usize
+        while i < ctx.generic_calls[k].args.len() {
+            args.push(ctx.generic_calls[k].args[i].clone())
+            i += 1usize
+        }
+        if !infer_generic(prog.mods[mi].ast, item, original.as_str(), expected, mut args) {
+            ctx.diags.push(diag_new("E0301", "conflicting inferred generic arguments", ast.exprs[eu].start, ast.exprs[eu].end))
+            return
+        }
+        let ty = specialize_type(prog.mods[mi].ast, item, args.as_slice(), original.as_str())
+        ctx.generic_calls[k].args = args
+        ctx.expr_tys[slot] = ty.clone()
+        ctx.expr_tys[ctx.ty_off + eu] = ty.clone()
+        if local < ctx.vars.len() { ctx.vars[local].ty = ty }
+        return
+    }
+}
+
+fn formal_type(ast: Ast, item: usize, i: usize) -> String {
+    let pi = ast.items[item].params_start.to_usize() + i
+    let tid = if ast.params[pi].is_self { ast.items[item].impl_ty } else { ast.params[pi].ty }
+    ty_to_str(ast, tid)
+}
+
 fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, symbol: usize, actuals: [String], expected: str) -> Option<(String, u32)> {
     let mi = match find_mod_idx(prog, prog.syms[symbol].mod_name.as_str()) {
         Some(m) => m,
@@ -913,10 +970,7 @@ fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usi
     let arity = prog.mods[mi].ast.items[item].params_len
     i = 0usize
     while i < actuals.len() && i < arity.to_usize() {
-        let pi = prog.mods[mi].ast.items[item].params_start.to_usize() + i
-        let formal = if prog.mods[mi].ast.params[pi].is_self {
-            ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].impl_ty)
-        } else { ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.params[pi].ty) }
+        let formal = formal_type(prog.mods[mi].ast, item, i)
         if !infer_generic(prog.mods[mi].ast, item, formal.as_str(), actuals[i].as_str(), mut args) {
             ctx.diags.push(diag_new("E0301", "conflicting generic arguments", ast.exprs[eu].start, ast.exprs[eu].end))
         }
@@ -931,6 +985,17 @@ fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usi
         if !infer_generic(prog.mods[mi].ast, item, original.as_str(), expected, mut args) {
             ctx.diags.push(diag_new("E0301", "conflicting generic result", ast.exprs[eu].start, ast.exprs[eu].end))
         }
+    }
+    i = 0usize
+    while i < actuals.len() && i < arity.to_usize() {
+        if actuals[i].contains("<") && actuals[i].contains("unknown") {
+            let eid = if i < offset.to_usize() { ast.exprs[eu].a }
+                else { ast.call_args[ast.exprs[eu].list_start.to_usize() + (i - offset.to_usize())].value }
+            let formal = formal_type(prog.mods[mi].ast, item, i)
+            let ty = specialize_type(prog.mods[mi].ast, item, args.as_slice(), formal.as_str())
+            constrain_producer(prog, ast, mut ctx, eid, ty.as_str())
+        }
+        i += 1usize
     }
     let first = prog.mods[mi].ast.items[item].ty_params_start.to_usize()
     i = 0usize
@@ -1907,6 +1972,7 @@ fn check_block(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, bid: u32, exp
                 if s_ex != NO_NODE && ctx.vars.len() > 0usize && match ast.pats[s_pat.to_usize()].kind { .Ident => true, _ => false } {
                     let last = ctx.vars.len() - 1usize
                     if ctx.vars[last].name == ast.pats[s_pat.to_usize()].name {
+                        ctx.vars[last].initializer = s_ex
                         ctx.vars[last].closure = ctx.closure_ids[ctx.ty_off + s_ex.to_usize()]
                         ctx.vars[last].origin = ctx.origins[ctx.ty_off + s_ex.to_usize()]
                     }
