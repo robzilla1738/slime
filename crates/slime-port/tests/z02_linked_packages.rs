@@ -3542,3 +3542,39 @@ test "lane boundaries and exact scalar arithmetic" {
     }
     check(SourceLang::Blood, &dir, 1, 0, 1);
 }
+
+#[test]
+fn blood_verify_campaign() {
+    // Captured from the pinned dependency's VM, including all 14 shrinking
+    // evaluations and one final strict tracing replay, in execution order.
+    let source = r#"namespace campaign
+priv fn check_points(move name: str, limit: u64, mut calls: u64, mut trace: u64) -> verify.Proof<()> {
+    verify.check(name: name, seed: 17u64, trials: 21u64, shrink_replays: 14u64) { mut t =>
+        calls += 1
+        let n = t.uint_span(3,53)
+        let step = t.pick(11)
+        t.show("n", n)
+        t.show("step", step)
+        trace = trace.wrapping_mul(31u64).wrapping_add(n + 100u64 * step)
+        n + step <= limit
+    }
+}
+test "sample shrink replay and exact failure filter" {
+    let calls = 0u64
+    let trace = 0u64
+    check_points("sound",63,mut calls,mut trace).assert_ok()
+    assert calls == 21
+    let bad = check_points("bad",19,mut calls,mut trace)
+    verify.assert_all_break([
+        verify.breaks("high",bad,op: .Some("property"), kind: .Some(.Custom("falsified"))),
+    ])
+    assert calls == 37
+    assert trace == 9175259178303411586u64
+}
+"#;
+    let dir = source_tree("campaign", &[
+        ("package.blood",r#"Package { name:"campaign", src:".", caps:[], deps:[Dep { name:"verify" }] }"#),
+        ("campaign.blood",source),
+    ]);
+    check(SourceLang::Blood,&dir,1,1,1);
+}
