@@ -3,7 +3,7 @@
 //! (short & long), `glyf` (simple + compound with recursion limit), `kern`
 //! (format 0), script-selected GSUB substitutions and GPOS pair and mark positioning.
 
-use text.norm.{compose_pair, combining_class}
+use text.norm.{compose_pair, combining_class, nfd_scalars}
 use super.arabic.{block, joining, forms, ISOL, FINA, MEDI, INIT, MARK, HIDDEN}
 use super.common.{
     MediaError, MediaLimits, ImageRgba, media_err,
@@ -461,6 +461,45 @@ pub fn layout_text(data: [u8], text: str, limits: MediaLimits) -> Result<Vec<Sha
     shape_run(data, text, limits, true)
 }
 
+@copy
+struct FontMap {
+    table: SfntTable,
+    sub: usize,
+    format: u16,
+    count: u16,
+}
+
+impl FontMap {
+    fn glyph(self, data: [u8], cp: u32) -> Result<u16, MediaError> {
+        cmap_lookup(data, self.table.offset, self.table.length, self.sub, self.format, cp, self.count)
+    }
+
+    // A standalone available letter is already the shortest rendering.
+    // With following marks, expose its components before stable ordering.
+    // Keep a supported original if the font lacks a needed component.
+    fn canonical(self, data: [u8], cp: u32, followed: bool, mut scalars: Vec<u32>) -> Result<(), MediaError> {
+        if cp >= 0xc0u32 {
+            let direct = self.glyph(data, cp)?
+            if direct == 0u16 || followed || combining_class(cp) != 0u8 {
+                let original = [cp]
+                let parts = nfd_scalars(original)
+                if parts.len() > 1usize || parts[0usize] != cp {
+                    let mut available = true
+                    for i in 0usize..parts.len() {
+                        if self.glyph(data, parts[i])? == 0u16 { available = false; break }
+                    }
+                    if available {
+                        for i in 0usize..parts.len() { scalars.push(parts[i]) }
+                        return Ok(())
+                    }
+                }
+            }
+        }
+        scalars.push(cp)
+        Ok(())
+    }
+}
+
 fn shape_run(data: [u8], text: str, limits: MediaLimits, split_kern: bool) -> Result<Vec<ShapedGlyph>, MediaError> {
     let tables = parse_sfnt_tables(data, limits)?
     let metrics = probe_font(data, limits)?
@@ -480,13 +519,13 @@ fn shape_run(data: [u8], text: str, limits: MediaLimits, split_kern: bool) -> Re
     let capacity = limits.max_output_bytes / 32usize
     let mut gids: Vec<u16> = Vec.new()
     let mut clusters: Vec<usize> = Vec.new()
-    let mut scalars: Vec<u32> = Vec.new()
-    let mut offsets: Vec<usize> = Vec.new()
+    let map = FontMap { table: cmap, sub: sub_off, format: fmt, count: metrics.num_glyphs }
+    let mut source: Vec<(u32, usize)> = Vec.new()
     let mut selected = 0u32
     let mut masks: Vec<u8> = Vec.new()
     let mut i = 0usize
     while i < tb.len() {
-        if scalars.len() >= capacity { return Err(media_err(.LimitExceeded, i, 1031u32)) }
+        if source.len() >= capacity { return Err(media_err(.LimitExceeded, i, 1031u32)) }
         let cluster = i
         let b0 = tb[i].to_u32()
         let mut cp = 0xfffdu32
@@ -506,13 +545,25 @@ fn shape_run(data: [u8], text: str, limits: MediaLimits, split_kern: bool) -> Re
         } else {
             return Err(media_err(.InvalidData, i, 952u32))
         }
-        let tag = script_of(cp)
-        if tag != 0u32 {
-            if selected == 0u32 { selected = tag }
-            else if tag != selected { selected = DFLT }
+        source.push((cp, cluster))
+    }
+    // Preserve the original byte cluster for every decomposed scalar.
+    // Unicode canonical decomposition expands one scalar to at most four.
+    let mut scalars: Vec<u32> = Vec.with_capacity(source.len())
+    let mut offsets: Vec<usize> = Vec.with_capacity(source.len())
+    for j in 0usize..source.len() {
+        let (cp, cluster) = source[j]
+        let followed = j + 1usize < source.len() && combining_class(source[j + 1usize].0) != 0u8
+        let start = scalars.len()
+        map.canonical(data, cp, followed, mut scalars)?
+        for k in start..scalars.len() {
+            offsets.push(cluster)
+            let tag = script_of(scalars[k])
+            if tag != 0u32 {
+                if selected == 0u32 { selected = tag }
+                else if tag != selected { selected = DFLT }
+            }
         }
-        scalars.push(cp)
-        offsets.push(cluster)
     }
     let script = if selected == 0u32 { LATN } else { selected }
     let rtl = script == ARAB || script == HEBR
@@ -521,9 +572,10 @@ fn shape_run(data: [u8], text: str, limits: MediaLimits, split_kern: bool) -> Re
     let mut marked = false
     while pos < scalars.len() {
         let mut cp = scalars[pos]
-        let mut gid = cmap_lookup(data, cmap.offset, cmap.length, sub_off, fmt, cp, metrics.num_glyphs)?
+        let mut gid = map.glyph(data, cp)?
         let cluster = offsets[pos]
         let starter = gids.len()
+        if starter >= capacity { return Err(media_err(.LimitExceeded, cluster, 1031u32)) }
         gids.push(gid)
         clusters.push(cluster)
         masks.push(if script == ARAB { joining(cp) } else { 0u8 })
@@ -541,7 +593,7 @@ fn shape_run(data: [u8], text: str, limits: MediaLimits, split_kern: bool) -> Re
             if class > blocked {
                 let combined = compose_pair(cp, accent)
                 if combined != 0u32 {
-                    gid = cmap_lookup(data, cmap.offset, cmap.length, sub_off, fmt, combined, metrics.num_glyphs)?
+                    gid = map.glyph(data, combined)?
                     if gid != 0u16 {
                         cp = combined
                         gids[starter] = gid
@@ -549,7 +601,8 @@ fn shape_run(data: [u8], text: str, limits: MediaLimits, split_kern: bool) -> Re
                     }
                 }
             }
-            gids.push(cmap_lookup(data, cmap.offset, cmap.length, sub_off, fmt, accent, metrics.num_glyphs)?)
+            if gids.len() >= capacity { return Err(media_err(.LimitExceeded, cluster, 1031u32)) }
+            gids.push(map.glyph(data, accent)?)
             clusters.push(cluster)
             masks.push(MARK)
             marked = true
