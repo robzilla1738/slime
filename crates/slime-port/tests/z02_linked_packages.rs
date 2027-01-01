@@ -1634,3 +1634,68 @@ test "signed boundaries" {
     }
     check(SourceLang::Blood, &dir, 1, 0, 1);
 }
+
+#[test]
+fn blood_typed_union_catches_wrong_radix_and_invalid_denominator() {
+    let source = r#"namespace decode
+pub fn digit(text: str, divisor: u64) -> u64 fails { std.Malformed, std.DivByZero } {
+    if divisor == 0u64 { fail std.DivByZero {} }
+    let n = std.bigint.BigInt.parse_radix(text, 16u32)?
+    n.to_u64_wrapping() / divisor
+}
+pub fn read(text: str, divisor: u64) -> u64 {
+    digit(text, divisor) catch {
+        std.Malformed { at } => 1000u64 + at,
+        std.DivByZero {} => 2000u64,
+    }
+}
+test "typed catch keeps byte offset and priority" {
+    assert read("-1fF", 1u64) == 18446744073709551105u64
+    assert read("bad@", 0u64) == 2000u64
+    assert read("bad@", 1u64) == 1003u64
+    assert read("0123456789abcXeg", 1u64) == 1013u64
+    assert read("FEDCBA987654321000B0", 16u64) == 840351674468990987u64
+}
+"#;
+    let dir = source_tree("decode", &[
+        ("package.blood", "Package { name: \"decode\", caps: [] }\n"),
+        ("decode.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_owned_decode_retains_inline_capacity_across_a_catch() {
+    let source = r#"namespace compact
+pub fn decode(bytes: [u8]) -> Option<str> {
+    let raw: str = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => { return .None },
+    }
+    .Some(move raw)
+}
+@budget(max_heap_allocs: 0)
+pub fn short() -> bool {
+    let bytes: [u8; 23] = [97u8; 23]
+    let value = decode(bytes[0u64..23u64])
+    value == .Some("aaaaaaaaaaaaaaaaaaaaaaa")
+}
+test "inline limit and spill" {
+    assert short()
+    let bytes: [u8; 24] = [98u8; 24]
+    assert decode(bytes[0u64..24u64]) == .Some("bbbbbbbbbbbbbbbbbbbbbbbb")
+    let bad: [u8; 1] = [255u8]
+    assert decode(bad[0u64..1u64]) is .None
+}
+"#;
+    let dir = source_tree("compact", &[
+        ("package.blood", "Package { name: \"compact\", caps: [] }\n"),
+        ("compact.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
