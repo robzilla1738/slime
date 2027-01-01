@@ -3400,6 +3400,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/channel_matrix/slime.toml",
+      "name": "channel_matrix",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/circular_deque/slime.toml",
       "name": "circular_deque",
       "raw_edition": "0.5",
@@ -3637,6 +3650,19 @@
       "manifest": "packages/db_sqlite/slime.toml",
       "name": "db_sqlite",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/dc_block/slime.toml",
+      "name": "dc_block",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -4349,6 +4375,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/mid_side/slime.toml",
+      "name": "mid_side",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/midi_vlq/slime.toml",
       "name": "midi_vlq",
       "raw_edition": "0.5",
@@ -4570,6 +4609,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/pcm24le/slime.toml",
+      "name": "pcm24le",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/pcm_delta/slime.toml",
       "name": "pcm_delta",
       "raw_edition": "0.5",
@@ -4598,6 +4650,19 @@
       "links": [],
       "manifest": "packages/peak_prominence/slime.toml",
       "name": "peak_prominence",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/peak_pyramid/slime.toml",
+      "name": "peak_pyramid",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4689,6 +4754,19 @@
       "links": [],
       "manifest": "packages/proto_wire/slime.toml",
       "name": "proto_wire",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/pulse_distance/slime.toml",
+      "name": "pulse_distance",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4843,8 +4921,34 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/sample_debounce/slime.toml",
+      "name": "sample_debounce",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/sample_quantile/slime.toml",
       "name": "sample_quantile",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/sample_rate/slime.toml",
+      "name": "sample_rate",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4910,6 +5014,19 @@
       "links": [],
       "manifest": "packages/shell_quote/slime.toml",
       "name": "shell_quote",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/silence_gate/slime.toml",
+      "name": "silence_gate",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -5366,6 +5483,19 @@
       "manifest": "packages/wal_frame/slime.toml",
       "name": "wal_frame",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/wave_trigger/slime.toml",
+      "name": "wave_trigger",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
