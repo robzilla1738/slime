@@ -1063,3 +1063,94 @@ The corpus scan improved from 124 to 134 of 247 files parsed, 2,725
 functions and 647 tests. Six Blood packages have full source-test
 parity on JIT. Fourteen packages, the 85% target and cross-platform
 qualification remain open.
+
+## January 1 · Blood Fuzzy, scalar folding and mutable windows
+
+Reader `e83b0f40` parsed 6 of 12 files, saw only 143 production
+functions and seven tests, and generated seven checker errors.
+Independent Blood examples `696d3cb9`, `51ea0282`, `c7b8b5c8`,
+`3b028698`, `2e62587a`, `a6c74d5a` and `96be4958` caught
+interpolation, callback, vector, predicate, ownership and evaluation
+order losses. In particular, an earlier argument was evaluated after
+a row initializer even though both versions passed the checker.
+
+Changes `fa4f79e2`, `b5791c51`, `bba011dd` and `c2a572b1` use
+[Unicode 18 simple mappings](ucd18.md) and Slime `fb906586` for
+[separate field windows](https://github.com/robzilla1738/slime/blob/fb9065864338a966cdb403e76313d6397f2ee42f/docs/v0.1.0/evidence/orders/Z02/field-windows.md), [mixed fields](https://github.com/robzilla1738/slime/blob/fb9065864338a966cdb403e76313d6397f2ee42f/docs/v0.1.0/evidence/orders/Z02/field-output.md),
+[borrowed text rows](https://github.com/robzilla1738/slime/blob/fb9065864338a966cdb403e76313d6397f2ee42f/docs/v0.1.0/evidence/orders/Z02/text-rows.md) and [argument reads](https://github.com/robzilla1738/slime/blob/fb9065864338a966cdb403e76313d6397f2ee42f/docs/v0.1.0/evidence/orders/Z02/ordered-reads.md).
+The compiler changes are on the coordinated integration stack.
+The machine ran macOS 27.3.1 arm64, Rust 1.100.1, Clang 23.1.8 and
+Blood 0.0.27. Set `ENGINE_TREE` to the Slime compiler checkout,
+`BLOOD_SRC` to the Blood source checkout, `BLOOD_BIN` to the native
+compiler and `OUT` to a fresh directory.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=2
+(cd "$ENGINE_TREE" && CARGO_TARGET_DIR="$ENGINE_TREE/target" cargo build --offline --locked -p slime-cli)
+(cd "$ENGINE_TREE" && CARGO_TARGET_DIR="$ENGINE_TREE/target" cargo build --release --offline --locked -p slime-cli)
+export SLIME_BIN="$ENGINE_TREE/target/debug/slime"
+cargo clippy --offline --locked -p slime-port --all-targets -- -D warnings
+cargo test --offline --locked -p slime-port --test z02_linked_packages blood_
+cargo build --offline --locked --release -p slime-port
+export PORT="${CARGO_TARGET_DIR:-$PWD/target}/release/slime-port"
+mkdir -p "$OUT/source" "$OUT/ports"
+paths=$(python3 -c 'import json; print(" ".join(x["path"] for x in json.load(open("docs/v0.1.0/evidence/orders/Z02/open20_manifest.json"))["blood"]))')
+git -C "$BLOOD_SRC" archive b3b3ac58df3326d9992321c99a4e23195970d8d3 LICENSE $paths | tar -x -C "$OUT/source"
+(cd "$OUT/source/pkg/fuzzy" && "$BLOOD_BIN" test --offline) >"$OUT/fuzzy.native" 2>&1
+tail -1 "$OUT/fuzzy.native"
+for src in "$OUT/source/pkg/"*; do
+    dst="$OUT/ports/$(basename "$src")"
+    "$PORT" pkg blood "$src" -o "$dst" --json >"$dst.json"
+    "$ENGINE_TREE/target/release/slime" check "$dst" --json >"$dst.check" || echo "incomplete $dst"
+done
+python3 - "$OUT/ports" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+reports = [json.loads(p.read_text()) for p in root.glob("*.json")]
+assert len(reports) == 20
+for key in ("files_total", "parse_errors", "prod_fns_total", "test_fns_total"):
+    print(key, sum(r[key] for r in reports))
+r = json.loads((root / "fuzzy.json").read_text())
+assert r["parse_errors"] == r["obligations_count"] == 0 and not r["diag_counts"]
+assert r["prod_fns_clean"] == r["prod_fns_total"] == 246
+assert r["test_fns_clean"] == r["test_fns_total"] == 58
+assert r["comments_total"] == r["comments_emitted"] == 389
+PY
+"$SLIME_BIN" test "$OUT/ports/fuzzy" --backend vm --no-record --offline --filter "escaped tokens" --filter "signed 16-bit" --filter "raw bytes match" --filter "anchored spans" >"$OUT/vmtest" 2>&1
+"$SLIME_BIN" test "$OUT/ports/fuzzy" --backend jit --no-record --offline --jobs 2 >"$OUT/jit.log" 2>&1
+tail -1 "$OUT/vmtest"
+tail -1 "$OUT/jit.log"
+"$ENGINE_TREE/target/release/slime" test "$OUT/ports/decimal" --offline --backend vm --no-record --filter 'text, scientific' --filter 'zero heap'
+"$ENGINE_TREE/target/release/slime" test "$OUT/ports/rational" --offline --backend vm --no-record --filter 'round_bigint and' --filter 'comparisons'
+wc -c "$PORT" "$OUT/ports/fuzzy/src/dp.slime"
+shasum -a 256 "$OUT/fuzzy.native" "$OUT/vmtest" "$OUT/jit.log" "$OUT/ports/fuzzy/src/dp.slime"
+```
+
+All 12 files (8,096 source lines), 246 production functions, 58
+tests and 389 comments translated without manual edits. Native Blood
+and Slime JIT passed all 58 including eight cases per seeded test.
+This covers malformed UTF-8, Unicode 18, scoring against exhaustive
+path enumeration, all lane widths and the unchanged allocation limits.
+JIT took 69.49 seconds including 25.69 seconds of compilation and 4.69
+seconds running the tests. Four focused VM cases passed in 36.65
+seconds, including the 23-byte inline string budget. All 30 linked
+Blood checks, strict Clippy, two Decimal and two Rational checks passed.
+The debug and release readers generated identical 537,914-byte modules.
+
+SHA-256 in command order was
+`903ac4b4846ff019016ca4945c257e08ebb1ee56546c430e0aac2b4f5c4f988d`,
+`ab53ce12fac0258600376dfe67d3b4176774d2ad82ec527553b4daea7e238ea0`,
+`9f23901144b91c630a6620a3cb9d56c0e0d223f12a262ecc51c9b62455e92c4e` and
+`6630505972a66e1cee595d3c4ebe51898ccd25561df0335c453de5b358439c79`.
+
+The release reader built in 22.33 seconds and grew from 2,217,984
+to 2,340,336 bytes (+5.52%). Track reader size, scalarized lane
+performance and construction of temporary string descriptor vectors
+for optimization. Counted range exhaustion is supported. Other
+value-producing iterators still need work. The corpus scan now parses
+143 of 247 files (previously 134), covering 2,863 functions and 723
+tests. Seven packages have passed all their pinned tests on JIT.
+Thirteen packages, the full 85% target and cross-platform qualification
+are outstanding.

@@ -1,0 +1,220 @@
+//! Track receivers and places that need mutable bindings before emitting the body.
+use super::{safe_ident, BTreeSet, BloodCtx, Expr, Stmt};
+impl BloodCtx<'_> {
+    pub(super) fn collect_mut_locals(&self, stmts: &[Stmt]) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for st in stmts {
+            self.scan_stmt_mut(st, &mut out);
+        }
+        out
+    }
+
+    fn scan_stmt_mut(&self, stmt: &Stmt, out: &mut BTreeSet<String>) {
+        match stmt {
+            Stmt::Assign { target, value, .. } => {
+                if let Some(root) = place_root_ident(target) {
+                    out.insert(safe_ident(&root));
+                }
+                self.scan_expr_mut(value, out);
+            }
+            Stmt::Let { init, fallback, .. } => {
+                self.scan_expr_mut(init, out);
+                if let Some(alternate) = fallback {
+                    for s in alternate {
+                        self.scan_stmt_mut(s, out);
+                    }
+                }
+            }
+            Stmt::Return(Some(init), _) | Stmt::Fail(init, _) | Stmt::Expr(init) => {
+                self.scan_expr_mut(init, out);
+            }
+            Stmt::Defer(e, _) | Stmt::ErrDefer(e, _) => self.scan_expr_mut(e, out),
+            Stmt::Assert(c, m, _) => {
+                self.scan_expr_mut(c, out);
+                if let Some(msg) = m {
+                    self.scan_expr_mut(msg, out);
+                }
+            }
+            Stmt::For {
+                iter,
+                is_mut,
+                body,
+                exhausted,
+                ..
+            } => {
+                if let Some(tail) = exhausted {
+                    for s in tail {
+                        self.scan_stmt_mut(s, out);
+                    }
+                }
+                if *is_mut {
+                    if let Some(root) = place_root_ident(iter) {
+                        out.insert(safe_ident(&root));
+                    }
+                }
+                self.scan_expr_mut(iter, out);
+                for s in body {
+                    self.scan_stmt_mut(s, out);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                self.scan_expr_mut(cond, out);
+                for s in body {
+                    self.scan_stmt_mut(s, out);
+                }
+            }
+            Stmt::Break(Some(value), _) => self.scan_expr_mut(value, out),
+            Stmt::Return(None, _) | Stmt::Break(None, _) | Stmt::Continue(_) => {}
+        }
+    }
+
+    fn scan_expr_mut(&self, expr: &Expr, out: &mut BTreeSet<String>) {
+        match expr {
+            Expr::Call { callee, args, .. } => {
+                if let Expr::Field(base, meth, _) = callee.as_ref() {
+                    if self.mutable_methods.contains(meth)
+                        || matches!(
+                            meth.as_str(),
+                            "fill"
+                                | "resize_u8"
+                                | "reserve_u8"
+                                | "slice_mut"
+                                | "slice_u8_mut"
+                                | "push_str"
+                                | "copy_from_slice"
+                                | "copy_within"
+                                | "write_spare_u8"
+                                | "write_zeroed_u8"
+                                | "sort_by"
+                                | "sort"
+                                | "sort_unstable"
+                                | "shuffle"
+                                | "range_u64"
+                                | "update"
+                                | "below"
+                                | "push"
+                                | "pop"
+                                | "truncate"
+                                | "clear"
+                                | "insert"
+                                | "remove"
+                                | "view_of_mut"
+                                | "next"
+                                | "push_scalar"
+                                | "push_byte"
+                                | "push_bytes"
+                                | "push_u16_le"
+                                | "push_u32_le"
+                                | "push_u64_le"
+                                | "reserve"
+                                | "resize"
+                                | "set"
+                        )
+                    {
+                        if let Some(root) = place_root_ident(base) {
+                            out.insert(safe_ident(&root));
+                        }
+                    }
+                    self.scan_expr_mut(base, out);
+                } else {
+                    self.scan_expr_mut(callee, out);
+                }
+                for (is_mut, _, a) in args {
+                    if *is_mut {
+                        if let Some(root) = place_root_ident(a) {
+                            out.insert(safe_ident(&root));
+                        }
+                    }
+                    self.scan_expr_mut(a, out);
+                }
+            }
+            Expr::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                self.scan_expr_mut(cond, out);
+                for s in then_body {
+                    self.scan_stmt_mut(s, out);
+                }
+                if let Some(el) = else_body {
+                    self.scan_expr_mut(el, out);
+                }
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            }
+            | Expr::Catch(scrutinee, arms, _) => {
+                self.scan_expr_mut(scrutinee, out);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        self.scan_expr_mut(g, out);
+                    }
+                    self.scan_expr_mut(&arm.body, out);
+                }
+            }
+            Expr::Block(stmts, _)
+            | Expr::Closure { body: stmts, .. }
+            | Expr::SpecialBlock { body: stmts, .. } => {
+                for s in stmts {
+                    self.scan_stmt_mut(s, out);
+                }
+            }
+            Expr::Binary(_, l, r, _) | Expr::Index(l, r, _) | Expr::Repeat(l, r, _) => {
+                self.scan_expr_mut(l, out);
+                self.scan_expr_mut(r, out);
+            }
+            Expr::Unary(_, e, _)
+            | Expr::CheckedError(e, _)
+            | Expr::TryQ(e, _)
+            | Expr::Field(e, _, _)
+            | Expr::Is(e, _, _)
+            | Expr::Paren(e, _) => {
+                self.scan_expr_mut(e, out);
+            }
+            Expr::Tuple(elems, _) | Expr::Array(elems, _) => {
+                for e in elems {
+                    self.scan_expr_mut(e, out);
+                }
+            }
+            Expr::Format(parts, ..) => {
+                for (_, expr) in parts {
+                    self.scan_expr_mut(expr, out)
+                }
+            }
+            Expr::DotVariant {
+                args: Some(elems), ..
+            } => {
+                for e in elems {
+                    self.scan_expr_mut(e, out);
+                }
+            }
+            Expr::OpenRange(lo, hi, _) => {
+                if let Some(value) = lo {
+                    self.scan_expr_mut(value, out);
+                }
+                if let Some(value) = hi {
+                    self.scan_expr_mut(value, out);
+                }
+            }
+            Expr::StructLit { fields, base, .. } => {
+                if let Some(base) = base {
+                    self.scan_expr_mut(base, out);
+                }
+                for (_, e) in fields {
+                    self.scan_expr_mut(e, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn place_root_ident(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Ident(s, _) => Some(s.clone()),
+        Expr::Field(base, _, _) | Expr::Index(base, _, _) => place_root_ident(base),
+        _ => None,
+    }
+}

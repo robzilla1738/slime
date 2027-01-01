@@ -1788,3 +1788,221 @@ test "unknown nested records and defaults" {
     }
     check(SourceLang::Blood, &dir, 1, 0, 1);
 }
+
+#[test]
+fn blood_nested_format_and_trailing_order_closure_preserve_text_and_ties() {
+    let source = r#"namespace banners
+pub fn decorate(text: str, tail: str) -> str {
+    "${text[..2]}:${std.text.repeat("ζ", 3)}-$tail!${text[2..]}"
+}
+pub fn rank() -> u64 {
+    let rows: Vec<u64> = [13, 22, 15, 12]
+    rows.sort_by { a, b =>
+        let x = a % 10u64
+        let y = b % 10u64
+        if x != y { x.cmp(y) } else { b.cmp(a) }
+    }
+    rows[0] * 1000000 + rows[1] * 10000 + rows[2] * 100 + rows[3]
+}
+test "nested string and closure" {
+    assert decorate("āb", "ok") == "ā:ζζζ-ok!b"
+    assert rank() == 22121315u64
+}
+"#;
+    let dir = source_tree("banners", &[
+        ("package.blood", "Package { name: \"banners\", caps: [] }\n"),
+        ("banners.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_fold_and_lanes_preserve_utf8_width_and_signed_selections() {
+    let source = r#"namespace contrasts
+pub fn inspect(bytes: [u8]) -> u64 {
+    let d = std.bytes.decode_utf8_at(bytes, 1) ?? return 0u64
+    let folded = std.text.fold_char(d.c)
+    d.len * 1000 + folded.to_u64()
+}
+test "simple mapping follows UTF-8 and rejects a partial lead" {
+    assert inspect("aK") == 3107u64
+    assert inspect("aſ") == 2115u64
+    assert inspect("a") == 0u64
+}
+test "sixteen lanes and narrowing" {
+    let data: [u8;16] = [19u8, 40, 30, 11, 15, 8, 50, 23, 15, 10, 2, 9, 4, 7, 5, 255]
+    let v = std.simd.u8x16.load(data, 0u64)
+    let kept = std.simd.i16x16.widen_u8(v)
+    let d = kept - std.simd.i16x16.splat(64i16)
+    let low = std.simd.i16x16.splat(-80i16)
+    let r = std.simd.i16x16.select(v > std.simd.u8x16.splat(15u8), d, low)
+    let buf: [i16; 18] = [20i16; 18]
+    std.simd.i16x16.store_slice(r, mut buf, 1u64)
+    assert buf[0] == 20i16 && buf[1] == -45i16 && buf[5] == -80i16
+    assert buf[16] == 191i16 && buf[17] == 20i16
+}
+"#;
+    let dir = source_tree("contrasts", &[
+        ("package.blood", "Package { name: \"contrasts\", caps: [] }\n"),
+        ("contrasts.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 2);
+}
+
+#[test]
+fn blood_predicate_bindings_and_loop_results_keep_scope_and_order() {
+    let source = r#"namespace predicates
+pub enum Side { Left, Right, Both }
+pub fn ready(word: [u8], side: Side) -> bool {
+    if side is .Left | .Both {
+        for i in 0..word.len() {
+            if word[i] == 122u8 { break false }
+        } else { true }
+    } else { false }
+}
+pub fn accepts(words: [str]) -> bool {
+    words.len() == 2 && ready(words[0], .Left) && !ready(words[1], .Both)
+}
+test "predicate scope and early break" {
+    let code: Option<u64> = .Some(21)
+    assert code is .Some { .. }
+    assert code is .Some(v) && v * 2 == 42
+    let prefix = "blue"
+    let words = ["$prefix", "${prefix}z"]
+    assert accepts(words)
+    assert !ready("blue", .Right)
+    assert ready("", .Both)
+}
+"#;
+    let dir = source_tree("predicates", &[
+        ("package.blood", "Package { name: \"predicates\", caps: [] }\n"),
+        ("predicates.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_compact_record_return_stays_inline_and_receiver_mutates() {
+    let source = r#"namespace notes
+pub struct Note { pub text: str, pub count: u64 }
+@budget(max_heap_allocs: 0, runtime: true)
+pub fn note(source: str) -> Note {
+    Note { text: source.clone(), count: 0 }
+}
+pub fn Note.bump(mut n: Note) -> u64 {
+    n.count += 1u64
+    n.count
+}
+test "23 byte inline record and mutable receiver" {
+    let before = std.perf.heap_allocs()
+    let v = note("inline01234567890123456")
+    assert std.perf.heap_allocs() == before
+    assert v.text == "inline01234567890123456"
+    assert v.bump() == 1u64
+    assert v.bump() == 2u64
+}
+"#;
+    let dir = source_tree("notes", &[
+        ("package.blood", "Package { name: \"notes\", caps: [] }\n"),
+        ("notes.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_mutating_call_keeps_eager_field_reads_and_text_vector_owners() {
+    let source = r#"namespace phases
+pub struct Log { pub flag: u64 }
+pub fn Log.step(mut item: Log, current: u64) -> u64 {
+    item.flag = 2
+    current
+}
+pub fn toggle(mut item: Log, enabled: bool) -> bool {
+    item.flag = 0
+    enabled
+}
+pub fn matches(rows: [str]) -> bool {
+    rows.len() == 2 && rows[1] == "red" && rows[0] == "blue"
+}
+test "borrow before mutation" {
+    let item = Log { flag: 7 }
+    assert item.step(item.flag + 1) == 8
+    assert toggle(mut item, item.flag == 2)
+    assert item.flag == 0
+    let rows: Vec<str> = []
+    rows.push("blue".clone())
+    rows.push("green".clone())
+    rows[1] = "red".clone()
+    assert matches(rows)
+}
+"#;
+    let dir = source_tree("phases", &[
+        ("package.blood", "Package { name: \"phases\", caps: [] }\n"),
+        ("phases.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
+
+#[test]
+fn blood_row_temporary_preserves_prior_argument_evaluation() {
+    let source = r#"namespace ordered
+pub fn step(mut n: u64) -> u64 { n += 1; n }
+pub fn append_label(mut n: u64) -> str { n += 1; if n == 2 { "second".clone() } else { "first".clone() } }
+pub fn verify(i: u64, labels: [str]) -> bool { i == 1 && labels[0] == "second" }
+test "row expressions run once after earlier arguments" {
+    let n = 0u64
+    assert verify(step(mut n), [append_label(mut n)])
+    assert n == 2u64
+}
+"#;
+    let dir = source_tree("ordered", &[
+        ("package.blood", "Package { name: \"ordered\", caps: [] }\n"),
+        ("ordered.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
+
+#[test]
+fn blood_nested_call_reads_receiver_and_orders_side_effects() {
+    let source = r#"namespace pending
+pub struct Log { pub flag: u64 }
+pub fn Log.test_values(mut item: Log, left: u64, right: u64) -> u64 {
+    item.flag = 0
+    left * 10 + right
+}
+pub fn sample(a: u64, mut n: u64) -> u64 { n += 1; n + a }
+test "prepare both arguments before updating the receiver once" {
+    let item = Log { flag: 4 }
+    let n = 0u64
+    assert item.test_values(sample(0u64, mut n), sample(item.flag, mut n)) == 16
+    assert item.flag == 0
+    assert n == 2
+}
+"#;
+    let dir = source_tree("pending", &[
+        ("package.blood", "Package { name: \"pending\", caps: [] }\n"),
+        ("pending.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}

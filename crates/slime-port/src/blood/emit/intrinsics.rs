@@ -14,6 +14,7 @@ fn lanes(t: &str) -> Option<(usize, &'static str)> {
     match t {
         "_Blood_u8x16" => Some((16, "u8")),
         "_Blood_u8x32" => Some((32, "u8")),
+        "_Blood_i16x16" => Some((16, "i16")),
         "_Blood_f32x4" => Some((4, "f32")),
         "_Blood_f64x4" => Some((4, "f64")),
         _ => None,
@@ -98,14 +99,23 @@ impl BloodCtx<'_> {
             }
             ("std.text", "from_utf8_slice") => Some(self.decoded_result()),
             ("std.text", "show") if self.compact_text => Some("_BloodText".into()),
+            ("std.text", "fold_char" | "lower_char" | "upper_char" | "Char") => Some("u32".into()),
+            ("std.text", "from_scalar") => Some("String".into()),
+            ("std.text.Char", "check") => Some("Option<u32>".into()),
+            ("std.bytes", "decode_utf8_at") => Some("Result<_BloodDecoded, Malformed>".into()),
+            ("std.bytes", "to_str") => Some(self.decoded_result()),
+            ("std.bytes", "mask64" | "find" | "find_non_ascii") => Some("u64".into()),
             ("std.text", "repeat") => Some("String".into()),
             ("std.simd.f32x4" | "std.simd.f64x4", "splat" | "from_array") => {
                 Some(format!("_Blood_{}", &class[9..]))
             }
             ("std.bytes.Bytes", "with_capacity" | "zeroed" | "new") => Some("Vec<u8>".into()),
-            ("std.simd.u8x16" | "std.simd.u8x32", "load" | "splat" | "swizzle") => {
-                Some(format!("_Blood_{}", class.strip_prefix("std.simd.")?))
-            }
+            ("std.simd.i16x16", "lane") => Some("i16".into()),
+            (
+                "std.simd.u8x16" | "std.simd.u8x32" | "std.simd.i16x16",
+                "load" | "splat" | "swizzle" | "load_slice" | "widen_u8" | "max" | "select"
+                | "from_array",
+            ) => Some(format!("_Blood_{}", class.strip_prefix("std.simd.")?)),
             ("std.rand", "stream_bytes") => Some("Vec<u8>".into()),
             ("std.rand", "seeded") => Some("_BloodRng".into()),
             ("std.bytes", "load_u16_le" | "load_u16_be") => Some("u16".into()),
@@ -159,24 +169,29 @@ impl BloodCtx<'_> {
             ">" => "gt",
             "<=" => "le",
             ">=" => "ge",
-            "+" if elem != "u8" => "add",
-            "-" if elem != "u8" => "sub",
-            "*" if elem != "u8" => "mul",
+            "+" => "add",
+            "-" => "sub",
+            "*" => "mul",
             "/" if elem != "u8" => "div",
             "&" => "and",
             "|" => "or",
             "^" => "xor",
             _ => return None,
         };
+        let expr = if !elem.starts_with('f') && matches!(op, "+" | "-" | "*") {
+            format!("a[i].wrapping_{name}(b[i])")
+        } else {
+            format!("a[i] {op} b[i]")
+        };
         let name = format!("_blood_{elem}_{name}{n}");
         let ty = format!("_Blood_{elem}x{n}");
         self.declare_type(&ty);
         let body = if matches!(op, "&" | "|" | "^" | "+" | "-" | "*" | "/") {
-            let zero = if elem == "u8" { "0" } else { "0.0" };
+            let zero = if !elem.starts_with('f') { "0" } else { "0.0" };
             format!(
                 "fn {name}(a: {ty}, b: {ty}) -> {ty} {{
     let mut v = [{zero}{elem}; {n}]
-    for i in 0usize..{n}usize {{ v[i] = a[i] {op} b[i] }}
+    for i in 0usize..{n}usize {{ v[i] = {expr} }}
     v
 }}"
             )
@@ -217,6 +232,22 @@ impl BloodCtx<'_> {
         let class = path(owner);
         let class = class.as_deref().unwrap_or_default();
         let method = method.as_str();
+        if let Some(s) = self.scalar_call(owner, class, method, args) {
+            return Some(s);
+        }
+        if let ("swap", [a, b]) = (method, args) {
+            if self
+                .infer_expr_type(owner)
+                .is_some_and(|t| t.starts_with("Vec<") || t.starts_with('['))
+            {
+                return Some(format!(
+                    "{}.swap({}, {})",
+                    self.render_expr(owner, None),
+                    self.render_as_usize(&a.2),
+                    self.render_as_usize(&b.2)
+                ));
+            }
+        }
         if class == "std.bigint.BigInt" {
             self.declare_bigint();
             let values = args
@@ -355,19 +386,81 @@ impl BloodCtx<'_> {
             );
             return Some(format!("{name}({})", self.render_expr(arg, Some(input))));
         }
-        if matches!(class, "std.simd.u8x16" | "std.simd.u8x32") {
-            let n = class.strip_prefix("std.simd.u8x")?;
-            let ty = format!("_Blood_u8x{n}");
+        if matches!(
+            class,
+            "std.simd.u8x16" | "std.simd.u8x32" | "std.simd.i16x16"
+        ) {
+            let ty = format!("_Blood_{}", class.strip_prefix("std.simd.")?);
+            let (n, elem) = lanes(&ty)?;
             self.declare_type(&ty);
-            let name = format!("_blood_{method}{n}");
+            let name = format!("_blood_{elem}_{method}{n}");
+            let slice = format!("[{elem}]");
             return match (method, args) {
-                ("splat", [v]) => Some(format!("[{}; {n}]", self.render_expr(&v.2, Some("u8")))),
-                ("load", [b, at]) => {
+                ("from_array" | "to_array", [v]) => {
+                    Some(self.render_expr(&v.2, Some(&format!("[{elem}; {n}]"))))
+                }
+                ("lane", [v, at]) => Some(format!(
+                    "{}[{}]",
+                    self.render_expr(&v.2, None),
+                    self.render_as_usize(&at.2)
+                )),
+                ("select", [mask, a, b]) => {
                     self.declare(
                         &name,
                         &format!(
-                            "fn {name}(b: [u8], at: usize) -> {ty} {{
-    let mut v = [0u8; {n}]
+                            "fn {name}(mask: u32, a: {ty}, b: {ty}) -> {ty} {{
+    let mut result = b
+    for i in 0usize..{n}usize {{
+        if mask & 1u32.wrapping_shl(i.to_u32()) != 0u32 {{ result[i] = a[i] }}
+    }}
+    result
+}}"
+                        ),
+                    );
+                    Some(format!(
+                        "{name}({}, {}, {})",
+                        self.render_expr(&mask.2, None),
+                        self.render_expr(&a.2, None),
+                        self.render_expr(&b.2, None)
+                    ))
+                }
+                ("max", [a, b]) => {
+                    self.declare(
+                        &name,
+                        &format!(
+                            "fn {name}(a: {ty}, b: {ty}) -> {ty} {{
+    let mut result = b
+    for i in 0usize..{n}usize {{ if a[i] > b[i] {{ result[i] = a[i] }} }}
+    result
+}}"
+                        ),
+                    );
+                    Some(format!(
+                        "{name}({}, {})",
+                        self.render_expr(&a.2, None),
+                        self.render_expr(&b.2, None)
+                    ))
+                }
+                ("widen_u8", [v]) if elem == "i16" => {
+                    self.declare(
+                        &name,
+                        &format!(
+                            "fn {name}(bytes: [u8; {n}]) -> {ty} {{
+    let mut result = [0i16; {n}]
+    for i in 0usize..{n}usize {{ result[i] = bytes[i].to_i16() }}
+    result
+}}"
+                        ),
+                    );
+                    Some(format!("{name}({})", self.render_expr(&v.2, None)))
+                }
+                ("splat", [v]) => Some(format!("[{}; {n}]", self.render_expr(&v.2, Some(elem)))),
+                ("load" | "load_slice", [b, at]) => {
+                    self.declare(
+                        &name,
+                        &format!(
+                            "fn {name}(b: {slice}, at: usize) -> {ty} {{
+    let mut v = [0{elem}; {n}]
     for i in 0usize..{n}usize {{ v[i] = b[at+i] }}
     v
 }}"
@@ -375,7 +468,7 @@ impl BloodCtx<'_> {
                     );
                     Some(format!(
                         "{name}({}, {})",
-                        self.render_expr(&b.2, Some("[u8]")),
+                        self.render_expr(&b.2, Some(&slice)),
                         self.render_as_usize(&at.2)
                     ))
                 }
@@ -384,7 +477,7 @@ impl BloodCtx<'_> {
                         &name,
                         &format!(
                             "fn {name}(v: {ty}, indices: {ty}) -> {ty} {{
-    let mut result = [0u8; {n}]
+    let mut result = [0{elem}; {n}]
     for i in 0usize..{n}usize {{
         let index = indices[i].to_usize()
         if index < 16usize {{ result[i] = v[i / 16usize * 16usize + index] }}
@@ -399,11 +492,11 @@ impl BloodCtx<'_> {
                         self.render_expr(&indices.2, None)
                     ))
                 }
-                ("store", [v, b, at]) => {
+                ("store" | "store_slice", [v, b, at]) => {
                     self.declare(
                         &name,
                         &format!(
-                            "fn {name}(v: {ty}, mut b: [u8], at: usize) {{
+                            "fn {name}(v: {ty}, mut b: {slice}, at: usize) {{
     for i in 0usize..{n}usize {{ b[at+i] = v[i] }}
 }}"
                         ),

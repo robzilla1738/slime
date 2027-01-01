@@ -3,41 +3,45 @@
 use super::{BloodCtx, Expr};
 
 impl BloodCtx<'_> {
-    pub(super) fn string_literal(&mut self, text: &str, line: usize) -> String {
-        let mut remaining = text;
-        let mut result = String::from("\"");
-        while let Some((literal, rest)) = remaining.split_once("${") {
-            let escaped = super::escape_slime_string(literal);
-            result.push_str(&escaped[1..escaped.len() - 1]);
-            let Some((name, tail)) = rest.split_once('}') else {
-                self.em
-                    .diag("M_BLOOD_FORMAT", line, "unclosed string interpolation");
-                return super::escape_slime_string(text);
-            };
-            let (value, accessor) = name
-                .strip_suffix(".len()")
-                .map_or((name, ""), |s| (s, ".len()"));
-            if value.is_empty() || !value.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                self.em.diag(
-                    "M_BLOOD_FORMAT",
-                    line,
-                    "interpolated expression needs evaluation",
-                );
-                return super::escape_slime_string(text);
+    pub(super) fn render_interpolation(&mut self, items: &[(String, Expr)], tail: &str) -> String {
+        let mut text = String::from("\"");
+        let mut values = Vec::new();
+        for (i, (prefix, expr)) in items.iter().enumerate() {
+            let raw = super::escape_slime_string(prefix);
+            text.push_str(&raw[1..raw.len() - 1]);
+            let mut name = format!("_blood_insert_{i}");
+            while self.lookup_type(&name).is_some() {
+                name.push('_');
             }
-            let name = super::safe_ident(value);
-            let access = if accessor.is_empty()
-                && self.lookup_type(&name).as_deref() == Some("_BloodText")
+            if self
+                .infer_expr_type(expr)
+                .is_some_and(|t| self.display_types.contains(&t))
             {
-                ".as_str()"
-            } else {
-                accessor
-            };
-            result.push_str(&format!("{{{name}{access}}}"));
-            remaining = tail;
+                let ty = if self.compact_text {
+                    "_BloodText"
+                } else {
+                    "String"
+                };
+                let value = self.render_expr(expr, None);
+                values.push(format!(
+                    "let mut {name} = {ty}.new()\n{value}.show(mut {name})"
+                ));
+                text.push_str(&format!("{{{name}.as_str()}}"));
+                continue;
+            }
+            let owned = matches!(
+                self.infer_expr_type(expr).as_deref(),
+                Some("_BloodText" | "String")
+            );
+            let borrow =
+                owned && matches!(expr, Expr::Ident(..) | Expr::Field(..) | Expr::Index(..));
+            let value = self.render_expr(expr, borrow.then_some("str"));
+            let suffix = if owned && !borrow { ".as_str()" } else { "" };
+            values.push(format!("let {name} = {value}"));
+            text.push_str(&format!("{{{name}{suffix}}}"));
         }
-        result.push_str(&super::escape_slime_string(remaining)[1..]);
-        result
+        text.push_str(&super::escape_slime_string(tail)[1..]);
+        format!("{{ {}\n{text} }}", values.join("\n"))
     }
 
     pub(super) fn decoded_result(&self) -> String {
@@ -175,6 +179,12 @@ fn _blood_write_i64(mut buf:[u8], start:u64, n:i64) -> u64 {
                 ("std.text","show",[value]) => return Some(format!("{{ let mut _blood_display = _BloodText.new()\n{}.show(mut _blood_display)\n_blood_display }}",self.render_expr(&value.2,None))),
                 (_,"push",[value]) if self.infer_expr_type(owner).as_deref()==Some("_BloodText") =>
                     return Some(format!("{}.push_str({})",self.render_expr(owner,None),self.render_expr(&value.2,Some("str")))),
+                (_,"replace",[from,to]) if self.infer_expr_type(owner).as_deref()==Some("_BloodText") =>
+                    return Some(format!("{}.replace({}, {})",self.render_expr(owner,Some("str")),self.render_expr(&from.2,Some("str")),self.render_expr(&to.2,Some("str")))),
+                (_,"byte",[i]) if self.infer_expr_type(owner).as_deref()==Some("_BloodText") =>
+                    return Some(format!("{}.as_bytes()[{}]",self.render_expr(owner,Some("str")),self.render_as_usize(&i.2))),
+                (_,"clone",[]) if self.infer_expr_type(owner).as_deref()==Some("_BloodText") =>
+                    return Some(format!("{}.duplicate()",self.render_expr(owner,None))),
                 (_,"clone",[]) if self.infer_expr_type(owner).as_deref()==Some("str") => return Some(format!("_BloodText.from_str({})",self.render_expr(owner,None))),
                 _ => {}
             }
@@ -207,6 +217,8 @@ fn _blood_write_i64(mut buf:[u8], start:u64, n:i64) -> u64 {
                     let (ret, value) = match op {
                         "is_ascii_lower" => ("bool", "x >= 97u8 && x <= 122u8"),
                         "is_ascii_upper" => ("bool", "x >= 65u8 && x <= 90u8"),
+                        "is_ascii_alnum" => ("bool", "(x >= 48u8 && x <= 57u8) || ((x | 32u8) >= 97u8 && (x | 32u8) <= 122u8)"),
+                        "is_ascii_space" => ("bool", "x == 32u8 || x == 9u8 || x == 10u8 || x == 12u8 || x == 13u8"),
                         "is_ascii_digit" => ("bool", "x >= 48u8 && x <= 57u8"),
                         "is_ascii_alpha" => ("bool", "(x | 32u8) >= 97u8 && (x | 32u8) <= 122u8"),
                         "ascii_lower" => {

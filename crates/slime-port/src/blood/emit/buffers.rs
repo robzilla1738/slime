@@ -9,18 +9,279 @@ type Arg = (bool, bool, Expr);
 pub(super) enum View {
     Alias(String),
     Range(String),
+    Choice {
+        flag: String,
+        yes: String,
+        no: String,
+    },
 }
 
 impl View {
     pub(super) fn value(&self) -> String {
         match self {
             Self::Alias(name) => name.clone(),
+            Self::Choice { flag, yes, no } => format!(
+                "(if {flag} {{ {} }} else {{ {} }})",
+                Self::Range(yes.clone()).value(),
+                Self::Range(no.clone()).value()
+            ),
             Self::Range(name) => format!("{name}[{name}_lo..{name}_hi]"),
         }
     }
 }
 
+// Values may read a receiver that Blood reserves for mutation at call
+// entry. Nested calls must finish in source order before Slime borrows it.
+fn reads_owner(expr: &Expr, owner: &str) -> bool {
+    match expr {
+        Expr::Ident(name, _) => name == owner,
+        Expr::Field(base, ..) | Expr::Paren(base, _) | Expr::Unary(_, base, _) => {
+            reads_owner(base, owner)
+        }
+        Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) => {
+            reads_owner(a, owner) || reads_owner(b, owner)
+        }
+        Expr::Call { callee, args, .. } => {
+            reads_owner(callee, owner) || args.iter().any(|(m, _, e)| !*m && reads_owner(e, owner))
+        }
+        _ => false,
+    }
+}
+
 impl BloodCtx<'_> {
+    /// Keep every interpolated string alive for as long as the row of views.
+    /// Existing named text is borrowed in place, never moved into a new array.
+    pub(super) fn text_row(&mut self, id: &str, values: &[Expr]) -> Option<(Vec<String>, String)> {
+        if !values.iter().any(|e| {
+            self.infer_expr_type(e).as_deref() == Some("String")
+                || self.infer_expr_type(e).as_deref() == Some("_BloodText")
+        }) || values.iter().any(|e| {
+            !matches!(
+                self.infer_expr_type(e).as_deref(),
+                Some("String" | "_BloodText" | "str")
+            )
+        }) {
+            return None;
+        }
+        let mut bindings = Vec::new();
+        let mut refs = Vec::new();
+        for (i, item) in values.iter().enumerate() {
+            let storage = format!("_blood_row_{id}_{i}");
+            if matches!(item, Expr::Ident(..) | Expr::Field(..) | Expr::Str(..)) {
+                refs.push(self.render_expr(item, Some("str")));
+            } else {
+                bindings.push(format!("let {storage} = {}", self.render_expr(item, None)));
+                refs.push(
+                    if matches!(
+                        self.infer_expr_type(item).as_deref(),
+                        Some("String" | "_BloodText")
+                    ) {
+                        format!("{storage}.as_str()")
+                    } else {
+                        storage
+                    },
+                );
+            }
+        }
+        Some((bindings, format!("[{}]", refs.join(", "))))
+    }
+
+    fn view_row(&mut self, idx: usize, expr: &Expr) -> Option<(Vec<String>, String)> {
+        let mut storage = Vec::new();
+        let mut source = self.render_expr(expr, None);
+        if !matches!(expr, Expr::Ident(..)) {
+            let owner = format!("_blood_owner_{idx}");
+            let init = if path(expr).is_some() {
+                format!("{source}.as_slice()")
+            } else {
+                source
+            };
+            storage.push(format!("let {owner} = {init}"));
+            source = owner;
+        }
+        let view = format!("_blood_views_{idx}");
+        storage.push(format!("let mut {view}: Vec<str> = Vec.with_capacity({source}.len())\nfor i in 0usize..{source}.len() {{ {view}.push({source}[i].as_str()) }}"));
+        Some((storage, view))
+    }
+
+    /// A slice or row whose backing must live through the call needs a
+    /// statement before it. Evaluate earlier values before that statement.
+    pub(super) fn call_inputs(
+        &mut self,
+        callee: &Expr,
+        args: &[Arg],
+        ptypes: &[String],
+        pmuts: &[bool],
+    ) -> (Vec<String>, Vec<String>) {
+        let mut reserved = Vec::new();
+        if let Expr::Field(receiver, method, _) = callee {
+            if let Expr::Ident(name, _) = receiver.as_ref() {
+                if self.mutable_methods.contains(method) {
+                    reserved.push(name.as_str());
+                }
+            }
+        }
+        let mut before = 0;
+        let mut preambles = Vec::new();
+        let mut out_args = Vec::with_capacity(args.len());
+        for (idx, (is_mut, is_take, arg_expr)) in args.iter().enumerate() {
+            let expected = ptypes.get(idx).map(String::as_str);
+            let mut setup = vec![];
+            let wants_mut = *is_mut || pmuts.get(idx).copied().unwrap_or(false);
+            if wants_mut {
+                if let Expr::Ident(name, _) = arg_expr {
+                    reserved.push(name.as_str());
+                }
+            } else if matches!(
+                arg_expr,
+                Expr::Call { .. } | Expr::Binary(..) | Expr::Unary(..) | Expr::Paren(..)
+            ) && reserved.iter().any(|name| reads_owner(arg_expr, name))
+            {
+                before = idx + 1;
+            }
+            let loan = wants_mut
+                .then(|| self.mutable_range(&idx.to_string(), arg_expr))
+                .flatten();
+            let row = if expected == Some("[str]")
+                && self.infer_expr_type(arg_expr).as_deref() == Some("Vec<String>")
+            {
+                self.view_row(idx, arg_expr)
+            } else if let (Some("[str]"), Expr::Array(values, _)) = (expected, arg_expr) {
+                self.text_row(&idx.to_string(), values)
+            } else {
+                None
+            };
+            let mut arg_s = if let Some((storage, refs)) = row {
+                setup.extend(storage);
+                refs
+            } else if let Some((binding, range, _)) = loan {
+                setup.push(binding);
+                range.value()
+            } else {
+                self.render_expr(arg_expr, expected)
+            };
+            let map_key = idx == 0
+                && matches!(callee,Expr::Field(owner,method,_) if method=="insert" && self.infer_expr_type(owner).is_some_and(|t|t.starts_with("_BloodRecordMap_")));
+            if *is_take || map_key {
+                arg_s = format!("take {arg_s}");
+            } else if wants_mut && !arg_s.starts_with("mut ") {
+                arg_s = format!("mut {arg_s}");
+            }
+            out_args.push(arg_s);
+            preambles.push(setup);
+        }
+
+        let mut loans = Vec::new();
+        let last = preambles
+            .iter()
+            .rposition(|p| !p.is_empty())
+            .unwrap_or(0)
+            .max(before);
+        for (i, setup) in preambles.into_iter().enumerate() {
+            loans.extend(setup);
+            let value = &mut out_args[i];
+            if i >= last || value.starts_with("mut ") || value.starts_with("take ") {
+                continue;
+            }
+            let expr = &args[i].2;
+            let ty = ptypes.get(i).map(String::as_str).unwrap_or_default();
+            let scalar =
+                super::is_int_type_name(ty) || super::is_float_type_name(ty) || ty == "bool";
+            if scalar
+                || matches!(
+                    expr,
+                    Expr::Call { .. }
+                        | Expr::Unary(..)
+                        | Expr::Paren(..)
+                        | Expr::Format(..)
+                        | Expr::Binary(..)
+                        | Expr::If { .. }
+                        | Expr::Match { .. }
+                        | Expr::Block(..)
+                )
+            {
+                let mut id = format!("_blood_input_{i}");
+                while self.lookup_type(&id).is_some() {
+                    id.push('_');
+                }
+                let hint = if scalar {
+                    format!(": {ty}")
+                } else {
+                    String::new()
+                };
+                loans.push(format!("let {id}{hint} = {value}"));
+                *value = id;
+            }
+        }
+        (loans, out_args)
+    }
+
+    /// A conditional slice expression is a shared view in Slime. Capture its
+    /// branch once, and project each write directly through the selected loan.
+    pub(super) fn bind_range_choice(&mut self, id: &str, init: &Expr, line: usize) -> bool {
+        let Expr::If {
+            cond,
+            then_body,
+            else_body: Some(other),
+            ..
+        } = init
+        else {
+            return false;
+        };
+        let Expr::Block(else_body, _) = other.as_ref() else {
+            return false;
+        };
+        let origin = |branch: &[Stmt]| {
+            let [Stmt::Expr(Expr::Ident(name, _))] = branch else {
+                return None;
+            };
+            let View::Range(prefix) = self.view_aliases.get(&safe_ident(name))? else {
+                return None;
+            };
+            Some((prefix.clone(), self.lookup_type(&safe_ident(name))?))
+        };
+        let (Some((yes, ty)), Some((no, ty2))) = (origin(then_body), origin(else_body)) else {
+            return false;
+        };
+        if ty != ty2 {
+            return false;
+        }
+        let flag = format!("_blood_branch_{id}_{line}");
+        let condition = self.render_expr(cond, Some("bool"));
+        self.em.writeln(&format!("let {flag} = {condition}"));
+        self.bind_local(id, ty);
+        self.view_aliases
+            .insert(id.into(), View::Choice { flag, yes, no });
+        true
+    }
+
+    pub(super) fn emit_chosen_write(&mut self, stmt: &Stmt, target: &Expr) -> bool {
+        let Expr::Index(base, ..) = target else {
+            return false;
+        };
+        let Expr::Ident(name, _) = base.as_ref() else {
+            return false;
+        };
+        let id = safe_ident(name);
+        let Some(View::Choice { flag, yes, no }) = self.view_aliases.get(&id).cloned() else {
+            return false;
+        };
+        self.em.writeln(&format!("if {flag} {{"));
+        for (i, row) in [&yes, &no].iter().enumerate() {
+            if i == 1 {
+                self.em.writeln("} else {");
+            }
+            self.em.indent += 1;
+            self.view_aliases
+                .insert(id.clone(), View::Range((*row).clone()));
+            self.emit_stmt(stmt, false);
+            self.em.indent -= 1;
+        }
+        self.em.writeln("}");
+        self.view_aliases.insert(id, View::Choice { flag, yes, no });
+        true
+    }
+
     /// Bind a non-copy indexed record as a short slice. Capture the index
     /// once and retain the original storage loan until the binding expires.
     pub(super) fn bind_index_loan(&mut self, id: &str, init: &Expr, line: usize) -> bool {
@@ -33,10 +294,11 @@ impl BloodCtx<'_> {
         let Some(ty) = self.infer_expr_type(init) else {
             return false;
         };
-        let holds_record = self
-            .struct_fields
-            .iter()
-            .any(|((record, _), field)| record == &ty && self.equality.contains(field));
+        let holds_record = self.struct_fields.iter().any(|((record, _), field)| {
+            record == &ty
+                && (matches!(field.as_str(), "String" | "_BloodText")
+                    || self.equality.contains(field))
+        });
         if !self.equality.contains(&ty) && !holds_record {
             return false;
         }
@@ -96,10 +358,13 @@ impl BloodCtx<'_> {
             return None;
         }
         let ty = self.buffer_type(callee, type_args, args, None)?;
-        let [lo, hi] = args.as_slice() else {
-            return None;
+        let (source, lo, hi) = match args.as_slice() {
+            [lo, hi] => (self.render_expr(base, None), lo, hi),
+            [owner, lo, hi] if path(base).as_deref() == Some("std.buf") => {
+                (self.render_expr(&owner.2, None), lo, hi)
+            }
+            _ => return None,
         };
-        let source = self.render_expr(base, None);
         let l = self.render_as_usize(&lo.2);
         let h = self.render_as_usize(&hi.2);
         let prefix = format!("_blood_loan_{name}");
@@ -122,6 +387,9 @@ impl BloodCtx<'_> {
             Some("std.buf" | "Vec" | "std.Vec")
         ) {
             return match method.as_str() {
+                "slice_mut" if args.len() == 3 => {
+                    Some(format!("[{}]", self.fmt_type(types.first()?)))
+                }
                 "zeroed_u8" | "with_capacity_u8" => Some("Vec<u8>".into()),
                 "new" | "from_fn" | "filled" | "with_capacity" => {
                     let elem = types
@@ -134,7 +402,11 @@ impl BloodCtx<'_> {
                                 .map(str::to_owned)
                         })
                         .or_else(|| self.infer_expr_type(&args.get(1)?.2))?;
-                    Some(format!("Vec<{elem}>"))
+                    Some(if elem == "str" {
+                        "Vec<String>".into()
+                    } else {
+                        format!("Vec<{elem}>")
+                    })
                 }
                 _ => None,
             };
@@ -166,6 +438,27 @@ impl BloodCtx<'_> {
         };
         let class = path(receiver);
         let method = method.as_str();
+        if let ("push", [arg]) = (method, args) {
+            if self.infer_expr_type(receiver).as_deref() == Some("Vec<String>") {
+                return Some(format!(
+                    "{}.push({})",
+                    self.render_expr(receiver, None),
+                    self.render_expr(&arg.2, Some("String"))
+                ));
+            }
+        }
+        if let ("get", [at]) = (method, args) {
+            if self
+                .infer_expr_type(receiver)
+                .is_some_and(|t| t.starts_with("Vec<"))
+            {
+                return Some(format!(
+                    "{}[{}]",
+                    self.render_expr(receiver, None),
+                    self.render_as_usize(&at.2)
+                ));
+            }
+        }
         if matches!(method, "write_spare_u8" | "write_zeroed_u8")
             && self.infer_expr_type(receiver).as_deref() == Some("Vec<u8>")
         {
@@ -245,6 +538,21 @@ impl BloodCtx<'_> {
                 "Vec.<{elem}>.with_capacity({})",
                 self.render_as_usize(&n.2)
             )),
+            ("filled", [n, value]) if elem == "String" => {
+                self.declare(
+                    "filled_string",
+                    "fn _blood_filled_string(count: usize, value: str) -> Vec<String> {
+    let mut out: Vec<String> = Vec.with_capacity(count)
+    for _ in 0usize..count { out.push(String.from(value)) }
+    out
+}",
+                );
+                Some(format!(
+                    "_blood_filled_string({}, {})",
+                    self.render_as_usize(&n.2),
+                    self.render_expr(&value.2, Some("str"))
+                ))
+            }
             ("filled", [n, _]) | ("zeroed_u8", [n]) => {
                 let value = args
                     .get(1)

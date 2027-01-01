@@ -1,0 +1,33 @@
+@copy
+struct _BloodDecoded { c: u32, len: u64 }
+
+fn _blood_decode_at(bytes: [u8], offset: u64) -> Result<_BloodDecoded, Malformed> {
+    if offset >= bytes.len().to_u64() { return Err(Malformed { at: bytes.len().to_u64() }) }
+    let mut it = _BloodUtf8Iter.new(offset.to_usize(), bytes.len(), .Strict)
+    let Some(Ok(scalar)) = it.next_scalar(bytes) else { return Err(Malformed { at: offset }) }
+    Ok(_BloodDecoded { c: scalar, len: it.pos.to_u64() - offset })
+}
+
+fn _blood_scalar_check(code: u32) -> Option<u32> {
+    if code > 1114111u32 || (code >= 55296u32 && code <= 57343u32) { return None }
+    Some(code)
+}
+fn _blood_from_scalar(code: u32) -> String {
+    let mut s = String.with_capacity(4usize)
+    assert s.push_scalar(code)
+    s
+}
+fn _blood_push_scalar(mut bytes: Vec<u8>, code: u32) {
+    let mut buf = [0u8;4]
+    let count = _blood_encode_scalar(code, mut buf, 0usize).unwrap()
+    for i in 0usize..count { bytes.push(buf[i]) }
+}
+fn _blood_whitespace(c: u32) -> bool {
+    (c >= 9u32 && c <= 13u32) || c == 32u32 || c == 133u32 || c == 160u32 ||
+    c == 5760u32 || (c >= 8192u32 && c <= 8202u32) || c == 8232u32 ||
+    c == 8233u32 || c == 8239u32 || c == 8287u32 || c == 12288u32
+}
+fn _blood_boundary(text: str, at: u64) -> bool {
+    if at >= text.len().to_u64() { return at == text.len().to_u64() }
+    (text.as_bytes()[at.to_usize()] & 192u8) != 128u8
+}
