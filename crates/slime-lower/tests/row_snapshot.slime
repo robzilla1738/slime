@@ -1,0 +1,15 @@
+struct Note { label: String, samples: Vec<u32> }
+pub fn main() -> i32 {
+    let mut notes = table.<Note>.new()
+    let mut samples: Vec<u32> = Vec.new()
+    samples.push(31u32)
+    let key = notes.insert(Note { label: String.from("a"), samples: samples })
+    let Some(first) = notes.get(key) else { return 1i32 }
+    let mut detached = first
+    detached.samples[0usize] = 99u32
+    let Some(second) = notes.remove(key) else { return 2i32 }
+    if second.samples[0usize] != 31u32 { return 3i32 }
+    if detached.samples[0usize] != 99u32 { return 4i32 }
+    if detached.label.as_str() != "a" { return 5i32 }
+    0i32
+}
