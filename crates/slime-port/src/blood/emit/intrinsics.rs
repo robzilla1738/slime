@@ -45,6 +45,12 @@ impl BloodCtx<'_> {
     }
 
     pub(super) fn declare_type(&mut self, name: &str) {
+        if name == "_BloodTape" {
+            self.declare_type("_BloodRng");
+            self.declare("next", NEXT);
+            self.declare("below", BELOW);
+            self.declare("tape", include_str!("tape.slime"));
+        }
         if name.contains("_BloodBitSet") {
             self.declare("bitset", include_str!("bitset.slime"));
         }
@@ -165,6 +171,8 @@ impl BloodCtx<'_> {
                 "popcount" | "alignr" | "load" | "splat" | "swizzle" | "load_slice" | "widen_u8"
                 | "max" | "select" | "from_array",
             ) => Some(format!("_Blood_{}", class.strip_prefix("std.simd.")?)),
+            ("std.Gen", "below" | "range" | "cursor") => Some("u64".into()),
+            ("std.Gen", "bool" | "is_rejected") => Some("bool".into()),
             ("std.rand", "stream_bytes") => Some("Vec<u8>".into()),
             ("std.rand", "seeded") => Some("_BloodRng".into()),
             ("std.text", "from_hex") => Some("Result<Vec<u8>, Malformed>".into()),
@@ -1022,6 +1030,7 @@ impl BloodCtx<'_> {
                     self.render_expr(&src.2, Some("[u8]"))
                 ));
             }
+            ("std.Gen", name, args) => return self.render_draw(name, args),
             ("std.rand", "stream_bytes", [seed, count]) => {
                 self.declare_type("_BloodRng");
                 self.declare("next", NEXT);

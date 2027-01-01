@@ -203,7 +203,9 @@ pub struct ConstDecl {
 pub struct TestDecl {
     /// Test label.
     pub name: String,
-    /// A u64 test seed, run over Blood's default eight cases.
+    /// Generator attributes for `prop` campaigns. Ordinary tests use the seed ring.
+    pub campaign: Option<Vec<Attr>>,
+    /// A u64 test seed, or the first generated input for a property.
     pub seed: Option<String>,
     /// Blood `needs { ... }` capabilities.
     pub needs: Vec<String>,

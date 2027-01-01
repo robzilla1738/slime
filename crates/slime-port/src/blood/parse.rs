@@ -299,7 +299,8 @@ impl<'a> Parser<'a> {
             self.eat_sym(";");
             return Ok(Item::Use { is_pub, targets, line });
         }
-        if self.eat_kw("test") {
+        let generated = self.eat_kw("prop");
+        if generated || self.eat_kw("test") {
             let name = self.parse_test_name()?;
             let seed = if self.eat_sym("(") {
                 let seed = self.expect_ident()?;
@@ -313,6 +314,7 @@ impl<'a> Parser<'a> {
             let needs = self.parse_cap_clause("needs")?;
             let body = self.parse_block()?;
             return Ok(Item::Test(TestDecl {
+                campaign: generated.then_some(attrs),
                 seed,
                 name,
                 needs,
@@ -325,6 +327,7 @@ impl<'a> Parser<'a> {
             let needs = self.parse_cap_clause("needs")?;
             let body = self.parse_block()?;
             return Ok(Item::Property(TestDecl {
+                campaign: None,
                 seed: None,
                 name,
                 needs,

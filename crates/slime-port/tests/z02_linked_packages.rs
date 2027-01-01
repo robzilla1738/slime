@@ -3395,3 +3395,22 @@ prop "explicit seed and isolated draws" (seed: u64) {
     }
     check(SourceLang::Blood, &dir, 1, 0, 1);
 }
+
+#[test]
+fn blood_last_property_trial_must_execute() {
+    let dir = source_tree("last_draw", &[
+        ("package.blood","Package { name: \"last_draw\", caps: [] }\n"),
+        ("last_draw.blood",r#"namespace last_draw
+@trials(13)
+@seed(42)
+prop "last draw" (n: u64) {
+    assert n != 57561873003207442u64
+}
+"#),
+    ]);
+    let opts = PortOptions { verify_with_slime: Some(compiler()), ..Default::default() };
+    let report = port_package(SourceLang::Blood,&dir,&dir.with_extension("out"),&opts).expect("convert");
+    let run = report.slime_check.expect("checked test");
+    assert!(run.check_ok, "{run:?}");
+    assert_eq!(run.tests_failed,1,"{run:?}");
+}

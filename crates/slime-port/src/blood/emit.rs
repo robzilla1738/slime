@@ -12,6 +12,7 @@ mod checked;
 mod json;
 mod buffers;
 mod budgets;
+mod generator;
 mod comprehension;
 mod intrinsics;
 mod text;
@@ -623,7 +624,9 @@ impl BloodCtx<'_> {
                 ));
                 self.em.indent += 1;
                 self.local_types.push(BTreeMap::new());
-                if let Some(seed) = &t.seed {
+                if let Some(attrs) = &t.campaign {
+                    self.emit_campaign(t, attrs, &uses_clause);
+                } else if let Some(seed) = &t.seed {
                     // Keep cases isolated, including returns from early exits.
                     let name = format!("_blood_seeded_{}", self.em.fn_records.len());
                     let param = safe_ident(seed);
