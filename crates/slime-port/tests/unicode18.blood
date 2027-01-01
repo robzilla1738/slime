@@ -1,0 +1,15 @@
+namespace case_oracle
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    assert std.text.unicode_version() == "18.0.0"
+    for i in 0..0x110000 {
+        if i >= 0xd800 && i <= 0xdfff { continue }
+        let c = std.text.Char(i.to_u32())
+        let f = std.text.fold_char(c).to_u64()
+        let l = std.text.lower_char(c).to_u64()
+        let u = std.text.upper_char(c).to_u64()
+        if i != f || i != l || i != u {
+            std.sys.Stdio.write_out("$i $f $l $u\n")?
+        }
+    }
+}
