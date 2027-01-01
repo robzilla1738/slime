@@ -32,6 +32,7 @@ struct LocalState {
 }
 
 struct LoopState {
+    table: u32,
     label: String,
     entry: Vec<bool>,
     exits: Vec<bool>,
@@ -793,6 +794,25 @@ fn loop_edge(mut ctx: BorrowCtx, label: str, exits: bool, start: u32, end: u32) 
     }
 }
 
+fn check_table_access(ast: Ast, mut ctx: BorrowCtx, eid: u32, start: u32, end: u32) {
+    let Some(name) = root_ident_of_expr(ast, eid) else { return }
+    let Some(target) = find_local(ctx, name.as_str()) else { return }
+    if !ctx.locals[target].is_mut {
+        ctx.diags.push(diag_new("E0402", "table update requires a mutable binding", start, end))
+    }
+    for i in 0usize..ctx.loops.len() {
+        if ctx.loops[i].table == NO_NODE { continue }
+        let mut active: Vec<usize> = Vec.new()
+        let mut place: Vec<usize> = Vec.new()
+        append_place_path(ast, ctx.loops[i].table, mut active)
+        append_place_path(ast, eid, mut place)
+        if places_overlap(ast, active.as_slice(), place.as_slice()) {
+            ctx.diags.push(diag_new("E0403", "cannot update a table during mutable iteration", start, end))
+            return
+        }
+    }
+}
+
 fn borrow_loop(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, eu: usize, use_pos: [(String, u32)]) {
     let ea = ast.exprs[eu].a
     let plain = match ast.exprs[eu].kind { .Loop => true, _ => false }
@@ -802,7 +822,18 @@ fn borrow_loop(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
     let entry = snapshot_moved(ctx)
     if !plain && !counted { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
     let exits = snapshot_moved(ctx)
-    ctx.loops.push(LoopState { label: ast.exprs[eu].text.clone(), entry: entry, exits: exits })
+    let mut table = NO_NODE
+    if counted && checked.expr_types[mod_off + ea.to_usize()].starts_with("table<") {
+        let pat = ast.exprs[eu].u32_val.to_usize()
+        if ast.pats[pat].kids_len == 2u32 {
+            let row = ast.pat_ids[ast.pats[pat].kids_start.to_usize() + 1usize].to_usize()
+            if ast.pats[row].is_mut {
+                table = ea
+                check_table_access(ast, mut ctx, table, ast.exprs[eu].start, ast.exprs[eu].end)
+            }
+        }
+    }
+    ctx.loops.push(LoopState { table: table, label: ast.exprs[eu].text.clone(), entry: entry, exits: exits })
     borrow_block(prog, checked, mod_off, ast, mut ctx, block, use_pos)
     if !block_diverges(ast, block.to_usize()) {
         loop_edge(mut ctx, "", false, ast.exprs[eu].start, ast.exprs[eu].end)
@@ -964,6 +995,9 @@ fn visit_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: 
             borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
             let method = ast.exprs[eu].text.clone()
             if mutates_receiver(checked.expr_types[mod_off + ea.to_usize()].as_str(), method.as_str()) {
+                if checked.expr_types[mod_off + ea.to_usize()].starts_with("table<") {
+                    check_table_access(ast, mut ctx, ea, est, een)
+                }
                 match root_ident_of_expr(ast, ea) {
                     Some(name) => check_move_or_mut(mut ctx, name.as_str(), false, est, een),
                     None => {}
