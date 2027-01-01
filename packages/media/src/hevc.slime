@@ -3,7 +3,7 @@
 use super.common.{MediaError, MediaLimits, media_err, read_u16_be}
 use super.mp4.{Span, Track, Mp4Timeline, HVC1, timed_track, hevc_track}
 use super.nal.{cabac_end, Bits, NalStream, rbsp, picture_order, display_order}
-use super.hevc_header.{Sequence, Params, Lists, video_params, sequence, params, slice_header}
+use super.hevc_header.{Sequence, ShortSet, Params, Lists, video_params, sequence, params, slice_header}
 use super.hevc_cabac.{Cabac, SPLIT_CU, PART, BYPASS, PREV, CHROMA, SPLIT_TU, CBF_Y, CBF_C, DELTA_QP}
 use super.hevc_cabac.{CU_SKIP, PRED_MODE}
 use super.hevc_motion.{Cell, Motion, Picture, zero, compensate, motion, continuous}
@@ -340,6 +340,7 @@ struct State {
     indexed: bool,
     video: Option<u32>,
     current: Option<Sequence>,
+    sets: Vec<ShortSet>,
     settings: Option<Params>,
     pending: bool,
 }
@@ -347,7 +348,7 @@ struct State {
 impl State {
     fn create() -> State {
         State { refs: Vec.new(), previous: 0i64, poc_bits: 0u32, orders: Vec.new(), indexed: false,
-                video: None, current: None, settings: None, pending: false }
+                video: None, current: None, sets: Vec.new(), settings: None, pending: false }
     }
 
     fn resolve(mut self, mut lists: Lists, seq: Sequence, order: i64, at: usize) -> Result<(), MediaError> {
@@ -417,7 +418,7 @@ impl State {
         }
         if kind == 33u8 {
             let id = match self.video { Some(v) => v, None => return Err(media_err(.InvalidData, at, 1968u32)) }
-            self.current = Some(sequence(mut b, id, limits)?)
+            self.current = Some(sequence(mut b, id, limits, mut self.sets)?)
             self.settings = None
             self.pending = true
             return Ok(())
@@ -435,7 +436,7 @@ impl State {
         }
         let pps = match self.settings { Some(value) => value, None => return Err(media_err(.InvalidData, at, 1971u32)) }
         let mut lists = Lists.empty()
-        let (p, entries) = slice_header(mut b, seq, pps, idr, cra, mut lists)?
+        let (p, entries) = slice_header(mut b, seq, pps, idr, cra, self.sets.as_slice(), mut lists)?
         let order = if idr { 0i64 } else { picture_order(self.previous, p.poc.to_i32(), seq.poc_bits) }
         if idr {
             self.refs.clear()

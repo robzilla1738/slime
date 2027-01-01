@@ -46,9 +46,11 @@ def prediction(refs):
     # synthetic predictor. Use both signs where bidirectional lists permit.
     delta = max(refs)
     base = {x - delta: 1 for x in refs if x != delta}
+    if len(base) < 2:
+        base[16] = 1  # predictor not retained in the result
     fields = str(int(delta < 0)) + ue(abs(delta) - 1)
     for d in distances(base) + [0]:
-        fields += "1" if refs[d + delta] else "01"
+        fields += {1: "1", 0: "01", None: "00"}[refs.get(d + delta)]
     return direct(base), fields
 
 
@@ -80,6 +82,9 @@ def rewrite(source, mode):
     for i, (_, refs, _) in enumerate(rows):
         base, predicted = prediction(refs)
         sets += ("0" if i else "") + base + "1" + predicted
+    if mode == "single":
+        assert all(refs == rows[-1][1] for _, refs, _ in rows[1:])
+        sets = ue(1) + direct(rows[-1][1])
     result = bytearray()
     i = 0
     for nal in re.split(rb"\x00\x00\x00?\x01", source.read_bytes())[1:]:
@@ -98,6 +103,9 @@ def rewrite(source, mode):
             if mode in ("inline", "missing"):
                 back = total if mode == "missing" else total - 2*i - 1
                 value = "01" + ue(back) + prediction(refs)[1]
+            if mode == "single":
+                # No index bits when SPS stores only one set.
+                value = "1" if refs == rows[-1][1] else "00" + direct(refs)
             if mode == "explicit":
                 value = "00" + direct(refs)
             header = bits[:start] + value + bits[start + len(old):end + 1]
@@ -119,6 +127,14 @@ def verify(cli, root):
             path.write_bytes(rewrite(source, mode))
             assert ffmpeg("-c:v", "hevc", "-i", path, "-f", "rawvideo", "-") == raw
             compare(cli, path)
+    one = root / "one.hevc"
+    stream(one, "testsrc2=size=160x96:rate=12", 11, "ref=1")
+    single = rewrite(one, "single")
+    assert single != one.read_bytes()
+    reset = root / "reset.hevc"
+    reset.write_bytes((root / "indexed3.hevc").read_bytes() + single + source.read_bytes())
+    compare(cli, reset)
+    assert reset.with_suffix(".raw").read_bytes() == raw + ffmpeg("-i", one, "-f", "rawvideo", "-") + raw
     prior = root / "prior.raw"
     prior.write_bytes(b"retained")
     for mode in ("overflow", "invalid", "missing"):

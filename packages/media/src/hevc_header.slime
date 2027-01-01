@@ -48,9 +48,86 @@ fn weight(mut b: Bits, shift: u32, enabled: bool, chroma: bool) -> Result<Weight
     Ok(Weight { factor: factor, shift: shift, offset: offset })
 }
 
-// Inline short-term reference picture set. Distances are current POC minus
-// reference POC, independent of decode order and LSB wrap. Entries kept
-// solely for future pictures do not participate in list construction.
+// Reference POC minus current POC, as signaled in H.265 section 7.4.8.
+// Negative entries nearest first, then positive entries nearest first.
+// A picture can stay in the buffer without being used for this slice.
+@copy
+pub struct ShortSet {
+    delta: [i32; 15],
+    used: [bool; 15],
+    count: usize,
+}
+
+fn precedes(x: i32, y: i32) -> bool {
+    if x < 0i32 { y > 0i32 || x > y } else { y > 0i32 && x < y }
+}
+
+impl ShortSet {
+    fn insert(mut self, delta: i32, used: bool, at: usize) -> Result<(), MediaError> {
+        // Prediction may shift an old reference onto the current picture.
+        if delta == 0i32 { return Ok(()) }
+        if self.count == 15usize { return Err(media_err(.InvalidHeader, at, 2013u32)) }
+        let mut i = self.count
+        while i > 0usize && precedes(delta, self.delta[i - 1usize]) {
+            self.delta[i] = self.delta[i - 1usize]
+            self.used[i] = self.used[i - 1usize]
+            i -= 1usize
+        }
+        self.delta[i] = delta
+        self.used[i] = used
+        self.count += 1usize
+        Ok(())
+    }
+
+    fn explicit(mut self, mut b: Bits) -> Result<(), MediaError> {
+        let negative = b.ue().to_usize()
+        let positive = b.ue().to_usize()
+        if b.failed || negative + positive > 15usize {
+            return Err(media_err(.InvalidHeader, b.pos / 8usize, 2013u32))
+        }
+        let mut step = 0i32
+        for i in 0usize..(negative + positive) {
+            if i == negative { step = 0i32 }
+            let delta = b.ue()
+            if delta > 32767u32 { return Err(media_err(.InvalidHeader, b.pos / 8usize, 2014u32)) }
+            step += delta.to_i32() + 1i32
+            let used = b.flag()
+            self.insert(if i < negative { -step } else { step }, used, b.pos / 8usize)?
+        }
+        Ok(())
+    }
+
+    fn predict(mut self, mut b: Bits, base: ShortSet) -> Result<(), MediaError> {
+        let negative = b.flag()
+        let size = b.ue()
+        if size > 32767u32 { return Err(media_err(.InvalidHeader, b.pos / 8usize, 2068u32)) }
+        let shift = if negative { -1i32 - size.to_i32() } else { 1i32 + size.to_i32() }
+        // The final flag belongs to deltaRps itself, after all predictor entries.
+        for i in 0usize..(base.count + 1usize) {
+            let used = b.flag()
+            if used || b.flag() {
+                let old = if i < base.count { base.delta[i] } else { 0i32 }
+                self.insert(old + shift, used, b.pos / 8usize)?
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_short_set(mut b: Bits, prior: [ShortSet], inline: bool) -> Result<ShortSet, MediaError> {
+    let mut current = ShortSet { delta: [0i32; 15], used: [false; 15], count: 0usize }
+    if prior.len() > 0usize && b.flag() {
+        // SPS predictions use the immediately previous entry. Slice predictions
+        // have an explicit backwards distance into the active SPS.
+        let skip = if inline { b.ue().to_usize() } else { 0usize }
+        if skip >= prior.len() { return Err(media_err(.InvalidHeader, b.pos / 8usize, 2069u32)) }
+        current.predict(mut b, prior[prior.len() - 1usize - skip])?
+    } else { current.explicit(mut b)? }
+    if b.failed { return Err(media_err(.Truncated, b.pos / 8usize, 2070u32)) }
+    Ok(current)
+}
+
+// Motion derivation uses the opposite sign, current POC minus reference POC.
 pub struct Lists {
     pub count: [usize; 2],
     pub distance: [[i32; 15]; 2],
@@ -76,24 +153,21 @@ impl Lists {
                 col_list: 0usize, col_index: 0usize, zero_l1: false }
     }
 
-    fn read_set(mut self, mut b: Bits) -> Result<(), MediaError> {
-        let negative = b.ue().to_usize()
-        let positive = b.ue().to_usize()
-        if b.failed || negative + positive > 15usize {
-            return Err(media_err(.InvalidHeader, b.pos / 8usize, 2013u32))
-        }
-        self.total = negative + positive
-        let mut step = 0i32
+    fn read_set(mut self, mut b: Bits, sets: [ShortSet]) -> Result<(), MediaError> {
+        let selected = if b.flag() {
+            let mut bits = 0u32
+            while (1usize << bits) < sets.len() { bits += 1u32 }
+            let index = b.read(bits).to_usize()
+            if index >= sets.len() { return Err(media_err(.InvalidHeader, b.pos / 8usize, 2012u32)) }
+            sets[index]
+        } else { read_short_set(mut b, sets, true)? }
+        self.total = selected.count
         for i in 0usize..self.total {
-            if i == negative { step = 0i32 }
-            let delta = b.ue()
-            if delta > 32767u32 { return Err(media_err(.InvalidHeader, b.pos / 8usize, 2014u32)) }
-            step += delta.to_i32() + 1i32
-            self.kept[i] = if i < negative { step } else { -step }
-            if b.flag() {
+            self.kept[i] = -selected.delta[i]
+            if selected.used[i] {
                 self.active[self.used] = self.kept[i]
                 self.used += 1usize
-                if i < negative { self.before += 1usize }
+                if self.kept[i] > 0i32 { self.before += 1usize }
             }
         }
         Ok(())
@@ -246,7 +320,7 @@ fn vui(mut b: Bits) -> bool {
     !b.failed
 }
 
-pub fn sequence(mut b: Bits, video: u32, limits: MediaLimits) -> Result<Sequence, MediaError> {
+pub fn sequence(mut b: Bits, video: u32, limits: MediaLimits, mut sets: Vec<ShortSet>) -> Result<Sequence, MediaError> {
     let id = b.read(4u32)
     let layers = b.read(3u32)
     b.flag()
@@ -287,7 +361,15 @@ pub fn sequence(mut b: Bits, video: u32, limits: MediaLimits) -> Result<Sequence
     if b.flag() { return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1946u32)) }
     let amp = b.flag()
     let sao = b.flag()
-    if b.flag() || b.ue() != 0u32 || b.flag() {
+    if b.flag() { return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1947u32)) }
+    let count = b.ue().to_usize()
+    if count > 64usize { return Err(media_err(.InvalidHeader, b.pos / 8usize, 2071u32)) }
+    sets.clear()
+    for i in 0usize..count {
+        let entry = read_short_set(mut b, sets.as_slice(), false)?
+        sets.push(entry)
+    }
+    if b.flag() {
         return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1947u32))
     }
     let temporal = b.flag()
@@ -356,7 +438,7 @@ pub fn params(mut b: Bits, seq: Sequence) -> Result<Params, MediaError> {
                 override_filter: override_filter, deblock: deblock, beta: beta, tc: tc, sao_y: false, sao_c: false })
 }
 
-pub fn slice_header(mut b: Bits, seq: Sequence, params: Params, idr: bool, cra: bool, mut lists: Lists) -> Result<(Params, Vec<usize>), MediaError> {
+pub fn slice_header(mut b: Bits, seq: Sequence, params: Params, idr: bool, cra: bool, sets: [ShortSet], mut lists: Lists) -> Result<(Params, Vec<usize>), MediaError> {
     if !b.flag() { return Err(media_err(.UnsupportedFeature, 0usize, 1954u32)) }
     if idr || cra { b.flag() }
     if b.ue() != params.id || b.read(params.extra) != 0u32 {
@@ -370,8 +452,7 @@ pub fn slice_header(mut b: Bits, seq: Sequence, params: Params, idr: bool, cra: 
     p.bi = kind == 0u32
     if !idr {
         p.poc = b.read(seq.poc_bits)
-        if b.flag() { return Err(media_err(.InvalidHeader, b.pos / 8usize, 2012u32)) }
-        lists.read_set(mut b)?
+        lists.read_set(mut b, sets)?
         p.temporal = seq.temporal && b.flag()
     }
     if seq.sao { p.sao_y = b.flag(); p.sao_c = b.flag() }
