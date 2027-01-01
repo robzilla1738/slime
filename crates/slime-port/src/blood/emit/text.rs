@@ -5,36 +5,68 @@ use super::{BloodCtx, Expr};
 impl BloodCtx<'_> {
     // Array tuples can hold text views whose interpolation buffers
     // outlive a single element expression. Preserve column evaluation order.
-    pub(super) fn bind_tuple_text(&mut self,id:&str,annotation:&super::TypeExpr,cols:&[super::TypeExpr],values:&[Expr])->bool {
-        let types=cols.iter().map(|t|self.fmt_type(t)).collect::<Vec<_>>();
-        let owned = |value:&Expr, ty:&str| ty=="str" && matches!(self.infer_expr_type(value).as_deref(),Some("String"|"_BloodText"));
-        if !values.iter().all(|v|matches!(v,Expr::Tuple(row,_) if row.len()==cols.len())) ||
-           !values.iter().any(|v|matches!(v,Expr::Tuple(row,_) if row.iter().zip(&types).any(|(v,t)|owned(v,t)))) {
+    pub(super) fn bind_tuple_text(
+        &mut self,
+        id: &str,
+        annotation: &super::TypeExpr,
+        cols: &[super::TypeExpr],
+        values: &[Expr],
+    ) -> bool {
+        let types = cols.iter().map(|t| self.fmt_type(t)).collect::<Vec<_>>();
+        let owned = |value: &Expr, ty: &str| {
+            ty == "str"
+                && matches!(
+                    self.infer_expr_type(value).as_deref(),
+                    Some("String" | "_BloodText")
+                )
+        };
+        if !values
+            .iter()
+            .all(|v| matches!(v,Expr::Tuple(row,_) if row.len()==cols.len()))
+            || !values.iter().any(
+                |v| matches!(v,Expr::Tuple(row,_) if row.iter().zip(&types).any(|(v,t)|owned(v,t))),
+            )
+        {
             return false;
         }
-        let mut rows=Vec::new();
-        for (i,row) in values.iter().enumerate() {
-            let Expr::Tuple(values,_)=row else {unreachable!()};
-            let mut fields=Vec::new();
-            for (j,(value,ty)) in values.iter().zip(&types).enumerate(){
-                let mut slot=format!("_blood_cell_{id}_{i}_{j}");
-                while self.lookup_type(&slot).is_some(){slot.push('_')}
-                if ty=="str" && matches!(self.infer_expr_type(value).as_deref(),Some("String"|"_BloodText")) && !matches!(value,Expr::Ident(..)|Expr::Field(..)|Expr::Index(..)) {
-                    let init=self.render_expr(value,None);
+        let mut rows = Vec::new();
+        for (i, row) in values.iter().enumerate() {
+            let Expr::Tuple(values, _) = row else {
+                unreachable!()
+            };
+            let mut fields = Vec::new();
+            for (j, (value, ty)) in values.iter().zip(&types).enumerate() {
+                let mut slot = format!("_blood_cell_{id}_{i}_{j}");
+                while self.lookup_type(&slot).is_some() {
+                    slot.push('_')
+                }
+                if ty == "str"
+                    && matches!(
+                        self.infer_expr_type(value).as_deref(),
+                        Some("String" | "_BloodText")
+                    )
+                    && !matches!(value, Expr::Ident(..) | Expr::Field(..) | Expr::Index(..))
+                {
+                    let init = self.render_expr(value, None);
                     self.em.writeln(&format!("let {slot} = {init}"));
                     fields.push(format!("{slot}.as_str()"));
                 } else {
-                    let init=self.render_expr(value,Some(ty));
+                    let init = self.render_expr(value, Some(ty));
                     self.em.writeln(&format!("let {slot}: {ty} = {init}"));
                     fields.push(slot);
                 }
             }
-            rows.push(format!("({})",fields.join(", ")));
+            rows.push(format!("({})", fields.join(", ")));
         }
-        let declared=self.fmt_type(annotation);
-        let kw=if self.mut_locals.contains(id){"mut "}else{""};
-        self.em.writeln(&format!("let {kw}{id}: {declared} = [{}]",rows.join(", ")));
-        self.bind_local(id,declared);
+        let declared = self.fmt_type(annotation);
+        let kw = if self.mut_locals.contains(id) {
+            "mut "
+        } else {
+            ""
+        };
+        self.em
+            .writeln(&format!("let {kw}{id}: {declared} = [{}]", rows.join(", ")));
+        self.bind_local(id, declared);
         true
     }
 
@@ -129,24 +161,47 @@ impl BloodCtx<'_> {
         method: &str,
         args: &[(bool, bool, Expr)],
     ) -> Option<String> {
-        if let ("std.bytes", "of_str", [src]) = (class,method,args) {
+        if let ("std.bytes", "of_str", [src]) = (class, method, args) {
             self.declare_bytes_to_vec();
-            return Some(format!("_blood_bytes_to_vec({}.as_bytes())", self.render_expr(&src.2,Some("str"))));
+            return Some(format!(
+                "_blood_bytes_to_vec({}.as_bytes())",
+                self.render_expr(&src.2, Some("str"))
+            ));
         }
         if method == "concat" {
-            let (a,b) = match (class,args) {
-                ("std.text",[a,b])=>(&a.2,&b.2),
-                (_,[b]) if matches!(self.infer_expr_type(owner).as_deref(),Some("str" | "String" | "_BloodText")) => (owner,&b.2),
-                _ => return None
+            let (a, b) = match (class, args) {
+                ("std.text", [a, b]) => (&a.2, &b.2),
+                (_, [b])
+                    if matches!(
+                        self.infer_expr_type(owner).as_deref(),
+                        Some("str" | "String" | "_BloodText")
+                    ) =>
+                {
+                    (owner, &b.2)
+                }
+                _ => return None,
             };
-            let output = if self.compact_text {"_BloodText"} else {"String"};
-            self.declare("concat", &format!("fn _blood_concat(a: str, b: str) -> {output} {{
+            let output = if self.compact_text {
+                "_BloodText"
+            } else {
+                "String"
+            };
+            self.declare(
+                "concat",
+                &format!(
+                    "fn _blood_concat(a: str, b: str) -> {output} {{
     let mut joined = {output}.with_capacity(a.as_bytes().len() + b.as_bytes().len())
     joined.push_str(a)
     joined.push_str(b)
     joined
-}}"));
-            return Some(format!("_blood_concat({}, {})",self.render_expr(a,Some("str")),self.render_expr(b,Some("str"))));
+}}"
+                ),
+            );
+            return Some(format!(
+                "_blood_concat({}, {})",
+                self.render_expr(a, Some("str")),
+                self.render_expr(b, Some("str"))
+            ));
         }
         if let ("std.text", "show", [arg]) = (class, method, args) {
             if let Some(ty) = self.infer_expr_type(&arg.2) {

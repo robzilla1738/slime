@@ -214,7 +214,7 @@ impl Narrow<'_> {
                     for (_, _, arg) in &mut args[1..] {
                         self.expr(arg)?;
                     }
-                    *callee = Box::new(Expr::Ident(dep.helper.name.clone(), *line));
+                    **callee = Expr::Ident(dep.helper.name.clone(), *line);
                     args.splice(
                         ..1,
                         dep.fields

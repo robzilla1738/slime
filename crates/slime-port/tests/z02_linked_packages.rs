@@ -4256,7 +4256,10 @@ test "dependent constants see the computed local" {
     let dir = source_tree(
         "const_blocks",
         &[
-            ("package.blood", "Package { name: \"const_blocks\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"const_blocks\", caps: [] }\n",
+            ),
             ("const_blocks.blood", source),
         ],
     );
@@ -4284,7 +4287,10 @@ test "a retained byte vector owns its UTF-8 content and a view uses a byte range
     let dir = source_tree(
         "concat_bytes",
         &[
-            ("package.blood", "Package { name: \"concat_bytes\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"concat_bytes\", caps: [] }\n",
+            ),
             ("concat_bytes.blood", source),
         ],
     );
@@ -4311,7 +4317,10 @@ test "saturate at word width and read the sign position" {
     let dir = source_tree(
         "bit_edges",
         &[
-            ("package.blood", "Package { name: \"bit_edges\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"bit_edges\", caps: [] }\n",
+            ),
             ("bit_edges.blood", source),
         ],
     );
@@ -4348,7 +4357,10 @@ test "evaluate the selected range endpoints once and retain mutable storage" {
     let dir = source_tree(
         "mut_choice",
         &[
-            ("package.blood", "Package { name: \"mut_choice\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"mut_choice\", caps: [] }\n",
+            ),
             ("mut_choice.blood", source),
         ],
     );
@@ -4379,7 +4391,10 @@ test "mixed byte windows borrow their owners" {
     let dir = source_tree(
         "mixed_windows",
         &[
-            ("package.blood", "Package { name: \"mixed_windows\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"mixed_windows\", caps: [] }\n",
+            ),
             ("mixed_windows.blood", source),
         ],
     );
@@ -4415,7 +4430,10 @@ test "catch uses the enum type and try retains both result arms" {
     let dir = source_tree(
         "result_owners",
         &[
-            ("package.blood", "Package { name: \"result_owners\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"result_owners\", caps: [] }\n",
+            ),
             ("result_owners.blood", source),
         ],
     );
@@ -4449,7 +4467,10 @@ test "Self receiver fields keep concrete types in impl bodies" {
     let dir = source_tree(
         "impl_self",
         &[
-            ("package.blood", "Package { name: \"impl_self\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"impl_self\", caps: [] }\n",
+            ),
             ("impl_self.blood", source),
         ],
     );
@@ -4477,7 +4498,10 @@ test "tuple rows retain dynamic text through the loop" {
     let dir = source_tree(
         "branch_text",
         &[
-            ("package.blood", "Package { name: \"branch_text\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"branch_text\", caps: [] }\n",
+            ),
             ("branch_text.blood", source),
         ],
     );
@@ -4509,7 +4533,10 @@ test "borrowed data outlives sibling writes through a private helper" {
     let dir = source_tree(
         "sibling_call",
         &[
-            ("package.blood", "Package { name: \"sibling_call\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"sibling_call\", caps: [] }\n",
+            ),
             ("sibling_call.blood", source),
         ],
     );
@@ -4554,7 +4581,10 @@ test "visitor fails before reading later entries and preserves the payload" {
     let dir = source_tree(
         "early_visitor",
         &[
-            ("package.blood", "Package { name: \"early_visitor\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"early_visitor\", caps: [] }\n",
+            ),
             ("early_visitor.blood", source),
         ],
     );

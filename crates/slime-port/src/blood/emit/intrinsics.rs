@@ -90,8 +90,16 @@ impl BloodCtx<'_> {
                 | "saturating_sub" | "saturating_mul",
             ) => Some(class[4..].into()),
             ("std.u8" | "std.u16" | "std.u32" | "std.u64", "isqrt") => Some(class[4..].into()),
-            (_, "mask_below") if class=="std.u64" || self.infer_expr_type(owner).as_deref()==Some("u64") => Some("u64".into()),
-            (_, "bit") if class=="std.u64" || self.infer_expr_type(owner).as_deref()==Some("u64") => Some("bool".into()),
+            (_, "mask_below")
+                if class == "std.u64" || self.infer_expr_type(owner).as_deref() == Some("u64") =>
+            {
+                Some("u64".into())
+            }
+            (_, "bit")
+                if class == "std.u64" || self.infer_expr_type(owner).as_deref() == Some("u64") =>
+            {
+                Some("bool".into())
+            }
             ("std.u64", "trailing_zeros") | ("std.rand", "splitmix_word") => Some("u64".into()),
             ("std.u64", "mul_hi") | ("std.hash", "mix64") | ("std.rand", "splitmix_mix") => {
                 Some("u64".into())
@@ -155,7 +163,22 @@ impl BloodCtx<'_> {
             ("std.text.Char", "check") => Some("Option<u32>".into()),
             ("std.bytes", "decode_utf8_at") => Some("Result<_BloodDecoded, Malformed>".into()),
             ("std.bytes", "of_str") => Some("Vec<u8>".into()),
-            (_, "concat") if class == "std.text" || matches!(self.infer_expr_type(owner).as_deref(), Some("str" | "String" | "_BloodText")) => Some(if self.compact_text {"_BloodText"} else {"String"}.into()),
+            (_, "concat")
+                if class == "std.text"
+                    || matches!(
+                        self.infer_expr_type(owner).as_deref(),
+                        Some("str" | "String" | "_BloodText")
+                    ) =>
+            {
+                Some(
+                    if self.compact_text {
+                        "_BloodText"
+                    } else {
+                        "String"
+                    }
+                    .into(),
+                )
+            }
             ("std.bytes", "to_str") => Some(self.decoded_result()),
             ("std.bytes", "mask64" | "find" | "find_non_ascii") => Some("u64".into()),
             ("std.text", "repeat" | "from_utf8_lossy") => Some(
@@ -359,14 +382,14 @@ impl BloodCtx<'_> {
     }
 
     pub(super) fn declare_bytes_to_vec(&mut self) {
-                self.declare(
-                    "to_vec",
-                    "fn _blood_bytes_to_vec(bytes: [u8]) -> Vec<u8> {
+        self.declare(
+            "to_vec",
+            "fn _blood_bytes_to_vec(bytes: [u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec.with_capacity(bytes.len())
     for i in 0usize..bytes.len() { out.push(bytes[i]) }
     out
 }",
-                );
+        );
     }
 
     pub(super) fn render_builtin(
@@ -455,27 +478,38 @@ impl BloodCtx<'_> {
                 format!("{helper}(({input}).to_u64()).to_{ty}()")
             });
         }
-        if matches!(method,"mask_below"|"bit") {
-            let (value, rest) = match (class,args) {
-                ("std.u64", [first, remaining @ ..]) => (&first.2,remaining),
-                _ if self.infer_expr_type(owner).as_deref() == Some("u64") => (owner.as_ref(),args),
+        if matches!(method, "mask_below" | "bit") {
+            let (value, rest) = match (class, args) {
+                ("std.u64", [first, remaining @ ..]) => (&first.2, remaining),
+                _ if self.infer_expr_type(owner).as_deref() == Some("u64") => {
+                    (owner.as_ref(), args)
+                }
                 _ => return None,
             };
-            let input = self.render_expr(value,Some("u64"));
-            match (method,rest) {
-                ("mask_below",[]) => {
-                    self.declare("low_mask", "fn _blood_low_mask(n:u64) -> u64 {
+            let input = self.render_expr(value, Some("u64"));
+            match (method, rest) {
+                ("mask_below", []) => {
+                    self.declare(
+                        "low_mask",
+                        "fn _blood_low_mask(n:u64) -> u64 {
     if n >= 64u64 { return 18446744073709551615u64 }
     (1u64 << n.to_u32()) - 1u64
-}");
-                    return Some(format!("_blood_low_mask({input})"))
+}",
+                    );
+                    return Some(format!("_blood_low_mask({input})"));
                 }
-                ("bit",[index]) => {
-                    self.declare("test_bit", "fn _blood_test_bit(x:u64, index:u64) -> bool {
+                ("bit", [index]) => {
+                    self.declare(
+                        "test_bit",
+                        "fn _blood_test_bit(x:u64, index:u64) -> bool {
     assert index < 64u64
     (x & (1u64 << index.to_u32())) != 0u64
-}");
-                    return Some(format!("_blood_test_bit({input}, {})",self.render_expr(&index.2,Some("u64"))))
+}",
+                    );
+                    return Some(format!(
+                        "_blood_test_bit({input}, {})",
+                        self.render_expr(&index.2, Some("u64"))
+                    ));
                 }
                 _ => return None,
             }

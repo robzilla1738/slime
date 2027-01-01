@@ -54,6 +54,7 @@ struct BloodCtx<'a> {
     /// True when the active function had a Blood `fails { ... }` clause.
     in_fails_fn: bool,
     current_failure: Option<String>,
+    visitors: attempts::Visitors,
     error_union: Option<(String, Vec<String>)>,
     /// Local bindings known to be mutated (reassigned, compound-assigned, passed `mut`, or mutated via field/index/push/truncate).
     mut_locals: BTreeSet<String>,
@@ -142,6 +143,7 @@ pub(super) fn emit_linked(
         uses_workers: file.uses_workers,
         in_fails_fn: false,
         current_failure: None,
+        visitors: attempts::Visitors::discover(items()),
         error_union: None,
         mut_locals: BTreeSet::new(),
         display_types: BTreeSet::new(),
@@ -221,7 +223,13 @@ pub(super) fn emit_linked(
         }
     }
 
-    for projection in ctx.projections.values().filter(|p| !p.method).cloned().collect::<Vec<_>>() {
+    for projection in ctx
+        .projections
+        .values()
+        .filter(|p| !p.method)
+        .cloned()
+        .collect::<Vec<_>>()
+    {
         ctx.index_item(&Item::Fn(projection.helper), None);
     }
     ctx.index_writeback(items());
@@ -258,6 +266,7 @@ pub(super) fn emit_linked(
         }
         ctx.em.flush_remaining_comments();
     }
+    ctx.emit_visitors();
     if ctx.em.out.contains("_BloodUnit")
         || ctx.helpers.values().any(|body| body.contains("_BloodUnit"))
     {
@@ -583,7 +592,8 @@ impl BloodCtx<'_> {
                         let comments = std::mem::take(&mut self.em.comments);
                         self.emit_definition(&projection.helper, None);
                         self.em.comments = comments;
-                        self.em.exit_fn(f.line, self.in_test_file && f.name.starts_with("test_"));
+                        self.em
+                            .exit_fn(f.line, self.in_test_file && f.name.starts_with("test_"));
                     }
                 } else {
                     if let Some(expanded) = self.forwarding.remove(&f.name) {
@@ -875,7 +885,8 @@ impl BloodCtx<'_> {
         self.emit_definition(f, receiver_type);
         if !required {
             let name = f.name.rsplit('.').next().unwrap_or(&f.name);
-            self.em.exit_fn(f.line, self.in_test_file && name.starts_with("test_"));
+            self.em
+                .exit_fn(f.line, self.in_test_file && name.starts_with("test_"));
         }
     }
 
@@ -1326,7 +1337,11 @@ impl BloodCtx<'_> {
                             if let TypeExpr::Tuple(cols)=elem.as_ref() {
                                 if self.bind_tuple_text(&id,annotation,cols,values) { return; }
                             }
-                            if matches!(elem.as_ref(),TypeExpr::Slice(_)) && self.bind_slice_row(&id,annotation,elem,values) {return;}
+                            if matches!(elem.as_ref(), TypeExpr::Slice(_))
+                                && self.bind_slice_row(&id, annotation, elem, values)
+                            {
+                                return;
+                            }
                         }
                         if ty.is_none() && !self.mut_locals.contains(&id) {
                             if let Some((storage,refs))=self.text_row(&id, values) {
@@ -2033,7 +2048,9 @@ impl BloodCtx<'_> {
                     Some(Stmt::Expr(expr)) => self.infer_expr_type(expr),
                     _ => None,
                 };
-                if ty.is_some() && ty.as_deref()!=Some("str") { return ty; }
+                if ty.is_some() && ty.as_deref() != Some("str") {
+                    return ty;
+                }
                 let other = else_body.as_deref().and_then(|arm| match arm {
                     Expr::Block(stmts, _) => match stmts.last()? {
                         Stmt::Expr(value) => self.infer_expr_type(value),
@@ -2041,8 +2058,12 @@ impl BloodCtx<'_> {
                     },
                     other => self.infer_expr_type(other),
                 });
-                if matches!(other.as_deref(),Some("String"|"_BloodText")) {other} else {ty.or(other)}
-            },
+                if matches!(other.as_deref(), Some("String" | "_BloodText")) {
+                    other
+                } else {
+                    ty.or(other)
+                }
+            }
             Expr::Char(_, _) => Some("u8".to_owned()),
             Expr::Field(base, field, _) => {
                 if let Some((owner, _)) = self.qualified_variant(expr) {
@@ -2215,19 +2236,21 @@ impl BloodCtx<'_> {
             }
             Expr::Unary("try", inner, _) => {
                 let ty = self.infer_expr_type(inner)?;
-                if let Expr::Call {callee,..} = inner.as_ref() {
+                if let Expr::Call { callee, .. } = inner.as_ref() {
                     let target = match callee.as_ref() {
-                        Expr::Field(base, name, _) => self.infer_expr_type(base)
+                        Expr::Field(base, name, _) => self
+                            .infer_expr_type(base)
                             .map(|owner| format!("{owner}.{name}"))
-                            .or_else(||intrinsics::path(callee)),
+                            .or_else(|| intrinsics::path(callee)),
                         other => intrinsics::path(other),
                     };
-                    if let Some(error) = target.and_then(|key| self.failures.get(&safe_ident(&key))) {
+                    if let Some(error) = target.and_then(|key| self.failures.get(&safe_ident(&key)))
+                    {
                         return Some(format!("Result<{ty}, {error}>"));
                     }
                 }
                 Some(ty)
-            },
+            }
             Expr::Match {
                 scrutinee, arms, ..
             } => {
@@ -2910,7 +2933,9 @@ impl BloodCtx<'_> {
                 let value = self
                     .buffer_call(callee, type_args, args, expected_ty)
                     .unwrap_or_else(|| self.render_call(callee, type_args, args, *line));
-                if self.borrowed_scalar(callee).is_some()
+                if self.forwarding_failure(callee) {
+                    format!("{value}?")
+                } else if self.borrowed_scalar(callee).is_some()
                     && !expected_ty.is_some_and(|ty| ty.starts_with("view "))
                 {
                     format!("{value}.copied()")
@@ -2953,6 +2978,9 @@ impl BloodCtx<'_> {
             }
             Expr::TryQ(inner, _) if self.in_test_body => format!("{}.unwrap()", self.fallible_expr(inner)),
             Expr::TryQ(inner, _) => {
+                if let Some(call) = self.inline_visitor(inner) {
+                    return format!("{call}?");
+                }
                 self.propagate_errors(inner);
                 format!("{}?", self.fallible_expr(inner))
             },
@@ -3073,9 +3101,12 @@ impl BloodCtx<'_> {
                 }
                 self.local_types.push(scope);
                 let text_owner = if expected_ty.is_none() && else_body.is_some() {
-                    self.infer_expr_type(expr).filter(|ty| matches!(ty.as_str(), "String" | "_BloodText"))
-                } else {None};
-                let expected_ty=expected_ty.or(text_owner.as_deref());
+                    self.infer_expr_type(expr)
+                        .filter(|ty| matches!(ty.as_str(), "String" | "_BloodText"))
+                } else {
+                    None
+                };
+                let expected_ty = expected_ty.or(text_owner.as_deref());
                 let t = self.render_block_with_type(then_body, expected_ty);
                 self.local_types.pop();
                 match else_body {
@@ -3163,7 +3194,7 @@ impl BloodCtx<'_> {
                 let visitor = expected_ty
                     .is_some_and(|t| t.starts_with("fn(") && t.contains(") -> Result<(), "));
                 let rendered = if visitor {
-                    self.visitor_closure(body, &ps, &reads)
+                    self.visitor_closure(body, &ps, &reads, expected_ty)
                 } else {
                     let bs = self.render_inline_block(body);
                     format!("|{}| {{ {reads}{bs} }}", ps.join(", "))
@@ -3408,8 +3439,14 @@ impl BloodCtx<'_> {
             let ts: Vec<String> = type_args.iter().map(|t| self.type_argument(t)).collect();
             format!(".<{}>", ts.join(", "))
         };
-        let call = self.projected_call(callee,args,&out_args).unwrap_or_else(||format!("{callee_s}{ta}({})", out_args.join(", ")));
-        if loans.is_empty() { call } else { format!("{{ {}\n{call} }}", loans.join("\n")) }
+        let call = self
+            .projected_call(callee, args, &out_args)
+            .unwrap_or_else(|| format!("{callee_s}{ta}({})", out_args.join(", ")));
+        if loans.is_empty() {
+            call
+        } else {
+            format!("{{ {}\n{call} }}", loans.join("\n"))
+        }
     }
 
     fn render_shift_count(&mut self, expr: &Expr) -> String {
