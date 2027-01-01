@@ -1,0 +1,9 @@
+fn choose(ok: bool, present: bool) -> usize {
+    let word: Result<String, String> = if ok { Ok(String.from("alpha")) } else { Err(String.from("error value")) }
+    let nested: Option<String> = if present { Some(String.from("z")) } else { None }
+    let out = word.unwrap_or(nested.unwrap_or(String.from("123")))
+    out.len()
+}
+pub fn main() -> usize {
+    choose(true, true) * 1000usize + choose(true, false) * 100usize + choose(false, true) * 10usize + choose(false, false)
+}
