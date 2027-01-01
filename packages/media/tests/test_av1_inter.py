@@ -28,6 +28,7 @@ def exercise(cli, root):
         ("solid", "color=red:size=128x96", 8),
         ("crop", "testsrc2=size=130x94:rate=8", 4),
         ("motion", "testsrc2=size=128x96:rate=8", 7),
+        ("refresh", "testsrc2=size=194x126:rate=12", 14),
         ("scroll", "testsrc=size=160x96,scroll=h=0.015:v=0.011", 5),
     ]:
         path = root / (name + ".obu")
@@ -39,9 +40,16 @@ def exercise(cli, root):
         subprocess.run(["ffmpeg", "-loglevel", "error", "-i", path, "-c:v", "copy", movie], check=True)
         compare(cli, movie, mode)
     original = (root / "out.raw").read_bytes()
-    path.write_bytes(path.read_bytes()[:-5])
-    assert run(cli, path, "av1-video").returncode == 1
-    assert (root / "out.raw").read_bytes() == original
+    # Remove just the keyframe OBU, preserving the sequence header. The
+    # first inter frame must fail before looking up a reference picture.
+    data = path.read_bytes()
+    assert data.startswith(bytes([18, 0, 10])) and data[3] < 128
+    start = 4 + data[3]
+    second = data.index(bytes([18, 0]), start)
+    for damaged in (data[:-5], data[:start] + data[second:]):
+        path.write_bytes(damaged)
+        assert run(cli, path, "av1-video").returncode == 1
+        assert (root / "out.raw").read_bytes() == original
 
 
 if __name__ == "__main__":
