@@ -6,13 +6,13 @@ fn compare(name: &str, imports: &str, nested: &str) {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     let root = dir.join("input");
     let src = root.join("src");
-    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&src).expect("create Rust source directory");
     fs::write(
         root.join("Cargo.toml"),
         "[package]\nname=\"globcase\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[workspace]\n",
     )
-    .unwrap();
-    fs::write(src.join("lib.rs"), "pub mod consumer; pub mod data;").unwrap();
+    .expect("write manifest");
+    fs::write(src.join("lib.rs"), "pub mod consumer; pub mod data;").expect("write library root");
     fs::write(
         src.join("data.rs"),
         r#"
@@ -21,7 +21,7 @@ pub fn other() -> i32 { 99 }
 pub fn unit() -> i32 { 1 }
 "#,
     )
-    .unwrap();
+    .expect("write data module");
     let module = r#"
 #[cfg(test)]
 mod inline {
@@ -44,12 +44,12 @@ pub fn baseline() -> i32 { inherited() + other() + offset() }
         src.join("consumer.rs"),
         module.replace("IMPORTS", imports).replace("NESTED", nested),
     )
-    .unwrap();
+    .expect("write consumer module");
     let rust = Command::new("cargo")
         .args(["test", "--offline", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .output()
-        .unwrap();
+        .expect("run Cargo test");
     assert!(
         rust.status.success(),
         "{}",
@@ -66,10 +66,11 @@ pub fn baseline() -> i32 { inherited() + other() + offset() }
         ..Default::default()
     };
     let dest = dir.join("out");
-    let report = translate_crate(&root, &dest, &options).unwrap();
-    let source = fs::read_to_string(dest.join("src/consumer.slime")).unwrap();
+    let report = translate_crate(&root, &dest, &options).expect("translate package");
+    let source =
+        fs::read_to_string(dest.join("src/consumer.slime")).expect("read translated consumer");
     assert!(!source.contains("pub use crate.data"), "{source}");
-    let check = report.slime_check.unwrap();
+    let check = report.slime_check.expect("run Slime verification");
     assert!(
         check.check_ok && check.tests_passed == 2,
         "{source}\n{check:?}"
@@ -97,4 +98,18 @@ fn direct_bindings() {
         "use crate::data::value as inherited; use super::*;",
         "use crate::data::{value as inherited, unit as offset};",
     );
+}
+
+#[test]
+fn restricted_glob_cannot_publish_a_private_alias() {
+    let translated = slime_migrate::translate_source(
+        "use crate::data::unit as secret; mod child { pub(crate) use super::*; }",
+        "lib.rs",
+        &MigrateOptions::default(),
+    )
+    .expect("translate restricted import");
+    assert!(translated.slime_source.contains("pub use super.*"));
+    assert!(!translated
+        .slime_source
+        .contains("pub use crate.data.unit as secret"));
 }
