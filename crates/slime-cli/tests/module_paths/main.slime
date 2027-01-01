@@ -1,0 +1,3 @@
+mod first
+mod second
+pub fn main() -> i32 { first.score(3i32) * 10 + second.score(3i32) }
