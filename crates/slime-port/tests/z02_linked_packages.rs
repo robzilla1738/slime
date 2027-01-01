@@ -4732,3 +4732,41 @@ test "defaults and explicit variants retain their stride" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_loop_parameters() {
+    let source = r#"namespace loop_parameters
+pub fn cycle(count:u64)->u64 {
+    loop (i:u64=count, a:u64=2, b:u64=5) {
+        if i==0 {break a*10+b}
+        continue(i-1,b,a)
+    }
+}
+pub fn search(xs:[u64])->Option<u64>{
+    let found = loop (i:u64=0, best:Option<u64> = .None) {
+        if i==xs.len {break best}
+        if xs[i]==3 {continue(i+1,.Some(i))}
+        continue(i+1,best)
+    }
+    found
+}
+test "next state observes old fields and returns the last hit" {
+    assert cycle(0)==25
+    assert cycle(3)==52
+    assert cycle(4)==25
+    assert search([3u64,4u64,3u64]) is .Some(x) && x==2
+    assert search([8u64]) is .None
+}
+"#;
+    let dir = source_tree(
+        "loop_parameters",
+        &[
+            ("package.blood", "Package { name: \"loop_parameters\", caps: [] }\n"),
+            ("loop_parameters.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
