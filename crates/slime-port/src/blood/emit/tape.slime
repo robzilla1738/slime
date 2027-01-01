@@ -15,7 +15,7 @@ fn _blood_fresh(seed: u64, zeros: bool, bias: bool) -> _BloodTape {
 }
 
 // Centering, endpoint order and deduplication affect the replay stream.
-fn _blood_boundary(mut r: _BloodRng, span: u64) -> u64 {
+fn _blood_tape_edge(mut r: _BloodRng, span: u64) -> u64 {
     let edges = [0u64, 1u64, 2u64, 127u64, 128u64, 255u64, 256u64,
         32767u64, 32768u64, 65535u64, 65536u64, 2147483647u64, 2147483648u64,
         4294967295u64, 9223372036854775806u64, 9223372036854775807u64,
@@ -51,7 +51,7 @@ fn _blood_draw(mut t: _BloodTape, span: u64, edges: bool) -> u64 {
     } else {
         if !t.zeros {
             if t.bias && edges && span >= 2u64 && (_blood_next(mut t.rng) & 7u64) == 0u64 {
-                x = _blood_boundary(mut t.rng, span)
+                x = _blood_tape_edge(mut t.rng, span)
             } else if span == 18446744073709551615u64 {
                 x = _blood_next(mut t.rng)
             } else {
