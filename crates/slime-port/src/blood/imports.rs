@@ -129,6 +129,13 @@ impl<'a> Exports<'a> {
         Ok(exports)
     }
 
+    pub fn value(&self, namespace: &[String], path: &[String]) -> Option<&Binding<'a>> {
+        let (leaf, prefix) = path.split_last()?;
+        let ns = if prefix.is_empty() { namespace } else { prefix };
+        let binding = self.0.get(ns)?.get(leaf)?;
+        matches!(binding.item, Item::Fn(_) | Item::Const(_)).then_some(binding)
+    }
+
     pub fn resolve(&self, target: &Import) -> Vec<Binding<'a>> {
         let Some((leaf, ns)) = target.path.split_last() else {
             return vec![];
