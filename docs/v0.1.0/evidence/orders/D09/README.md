@@ -747,3 +747,29 @@ ffmpeg -loglevel error -i site/art/slime.jpg -vf scale=526:318 -c:v libvpx-vp9 -
 All 33 pictures (21 single keyframes, nine frames in three IVF clips and three tiled site artwork frames) matched both independent decoders byte for byte. All 33 negative cases returned errors. The VM passed 12/12 in 2.54 s, including all 384 samples of a lossless keyframe and checks on budgets and arithmetic padding. Locked package check passed. Native test driver size rose from 2,621,320 to 2,724,472 bytes (+103,152). Build time was 17.09 s and the native differential took 3.07 s. A four-tile picture returned zero leaked bytes.
 
 Remaining VP9 work includes inter prediction, hidden and repeated frames, segmentation, higher profiles, scaled display sizes, superframes and WebM playback. The broader D09 conformance, hardware, performance and billion-run fuzz targets remain open.
+
+### VP9 predictive video
+
+Proof `5468763e` at baseline `0fcbb8fc` confirmed the first keyframe against both FFmpeg VP9 decoders, then failed to decode a predicted frame with UnsupportedFeature 1822. Implementation `508ef57d` retains immutable reference offsets into previously decoded planar samples, updates probability contexts and motion fields, reads single-reference inter modes and motion differences, and performs horizontal and vertical subpixel interpolation. Repeated display can address each of eight initialized slots. Unsupported dependencies on serial probability adaptation fail before returning the stream. An early chroma mismatch disappeared when the loop filter selected metadata from the upper-left luma cell of each aligned 2×2 group per section 8.8.2 of the [VP9 specification](https://storage.googleapis.com/downloads.webmproject.org/docs/vp9/vp9-bitstream-specification-v0.7-20170222-draft.pdf).
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 and libvpx 1.17.0.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+slime test packages/media --offline --no-record --json
+time python3 -B packages/media/tests/test_vp9_video.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9.py "$MCLI"
+(
+  cd "$OUT"
+  ffmpeg -loglevel error -f lavfi -i testsrc2=size=128x96:rate=12 -frames:v 6 -c:v libvpx-vp9 -g 20 -crf 32 -b:v 0 -threads 1 -f ivf -y default.ivf
+  SLIME_GRANT_FS_ROOT="$PWD" leaks --atExit -- "$MCLI" vp9-ivf default.ivf leak.yuv
+)
+```
+
+Seven clips containing 54 frames plus seven appended repeat displays matched both FFmpeg's VP9 decoder and libvpx-vp9 byte for byte. The streams exercise ordinary motion, low delay, lossless coding, real-time encoding, error resilience, partial blocks, four tiles and a second keyframe. All 21 checks for missing references, truncation and standalone predicted frames failed as expected with the last successful output intact. The 33 keyframe comparisons and malformed cases still passed. The VM passed 12/12 in 2.34 s. The locked package check passed and the six-frame clip reported zero leaked bytes. Native test driver size grew from 2,724,472 to 3,024,520 bytes (+300,048). Build took 21.08 s, the motion comparison took 3.67 s and the keyframe regression took 2.80 s.
+
+WebM, compound prediction, hidden frames, segmentation, serial adaptation, superframes, rescaling and higher profiles remain open. The footprint of the native test driver warrants review during optimization. This proof does not close hardware, performance, conformance or billion-run fuzz targets.
