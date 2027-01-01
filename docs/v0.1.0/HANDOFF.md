@@ -1,16 +1,14 @@
-# Slime 0.1.0 handoff · December 31, 2026
+# Slime 0.1.0 handoff · January 1, 2027
 
-Active swarm execution on `v0.1.0/integration` (`c0506c6e7800`), fast-forwarded onto `v0.1.0/development`. See the [feature tracker](FEATURES.md), [qualification backlog](QUALIFICATION-BACKLOG.md), [briefs](INDEX.md), [start page](START-HERE.md), and [review rules](../../AGENTS.md). The [original roadmap](ROADMAP.md) and [scorecard](SCORECARD.md) still apply.
+Work continues on `v0.1.0/fix/jan-progress`. [Draft #609](https://github.com/robzilla1738/slime/pull/609) remains on hold at its previous snapshot. Keep the coordinator on development and use separate worktrees. Do not open another candidate or release.
 
 ## Current status
 
-Authoritative ledger [`d9d6ec594691`](https://github.com/robzilla1738/slime/commit/d9d6ec594691b52a2db75d30d795bc09468ca588) (`origin/v0.1.0/ledger`):
+The [tracker](FEATURES.md) separates implementation from acceptance. The ledger has 94 accepted, 82 provisional and Q10 active. Eight provisional orders have identified implementation gaps. Further review may find more. No acceptance targets changed.
 
-- **94 accepted**
-- **82 provisional** (`77` marked **Implemented** awaiting perf/scale, hardware/devices, people/money/signing, or cross-OS CI; `5` kept honestly **Missing functionality** for multi-year moonshots in [FEATURES.md](FEATURES.md) and [QUALIFICATION-BACKLOG.md](QUALIFICATION-BACKLOG.md))
-- **0 building**, **0 in review**, **0 held**
-- **1 unclaimed** (`Q10` — *Decide v0.1.0 on one immutable candidate*, final 177th order!)
-- **171 of 177 orders** have confirmed implementations (`94` accepted + `77` implemented provisional; no release sign-off).
+- Continue D09 media decoding, Q06 packages, Z01 Rust migration, Z02 other migrations and Z03 self-hosting. [January evidence](evidence/orders/Q10/january-progress.md) records staged changes and focused checks.
+- S04 compact waits, S05 protected QUIC and P07 standalone C tooling also need implementation. See the [backlog](QUALIFICATION-BACKLOG.md).
+- Keep the [roadmap](ROADMAP.md), [scorecard](SCORECARD.md), [briefs](INDEX.md) and [review rules](../../AGENTS.md). Use the [start page](START-HERE.md) and swarm ledger to allocate work. Reserve broad testing for consolidated milestones. Get independent review and CI before landing anything on integration.
 
 ## Completed waves & milestones (all merged onto `c0506c6e7800`)
 
@@ -20,18 +18,10 @@ Authoritative ledger [`d9d6ec594691`](https://github.com/robzilla1738/slime/comm
 - **9 / 9 Wave 4 PRs merged:** `4A` `Z03` (#590 `fcd427de`), `4A-2` `Z03` (#597 `c0506c6e`), `4B` `Z01` (#596 `a527e79f`), `4C` `Z02` (#589 `261577a6`), `4D` `M04` (#594 `fae8121a`), `4E` `Y07+G07+G01` (#595 `a625d69c`), `4F` `X04` (#591 `262f50c5`), `4G` `D09` (#593 `6ec73d1f`), `4H` `Q06` (#592 `9b4a15e9`).
 - **Stabilization & rehearsal merges:** `Z06` (#557), tracker refreshes (#569, #577, #588), lockfiles (#575), `Chan.bounded(1)` deadlock + runtime polish (#582), `wasm-ld` `--icf=safe` guard (#584), post-Wave-3E `spec_facts` sync (#585), Linux Vulkan 1.3 Lavapipe + GCC 12 `-Werror=sign-compare` + cross-OS DDC fixed point (#586), and **`Q09`** local release rehearsal (#587 `965616a1`).
 
-## Final steps
-
-1. **Post-Wave-4 unified cross-component verification sweep** (in flight on `c0506c6e7800`): 33-crate `clippy --workspace --all-targets -- -D warnings`, `slime-wasm`, `slime cluster verify`, `ecosystem_audit.py --strict-trusted` (`81/81`), `build_android.sh --host-jni`, `build_ios.sh --host-checks`, `stage_bootstrap.sh`, `bench/v010/q09/tests`, Wave 4 GPU/migrate/port/CLI suites, `check_contracts.py`, `gen_v007_api_docs.py --check`, `spec_facts.py --check`, `build_offline_help.py --check`, `check_docs_codeblocks.sh`, `validate_editor.mjs`, and `swarm.py verify --against cdc18ee3`.
-2. **`Q10` (`Decide v0.1.0 on one immutable candidate`):** lock the final candidate SHA, complete independent review/decision hold (`AGENTS FINISHED`), and open ONE draft PR from `v0.1.0/integration` -> `main` (never merge to `main`, tag, publish, or release without the owner).
-3. **Remaining honest moonshot gaps (5 orders):** `D09`, `Q06`, `Z01`, `Z02`, `Z03` (detailed in [QUALIFICATION-BACKLOG.md](QUALIFICATION-BACKLOG.md#section-a--remaining-multi-year-moonshot-gaps-5-provisional-orders)).
-
 ## Check commands
 
 ```sh
 git fetch origin
-git switch v0.1.0/development
-git pull --ff-only
 python3 -B docs/v0.1.0/swarm.py status
 python3 -B docs/v0.1.0/feature_progress.py --check
 python3 -B runtime/contracts/check_contracts.py

@@ -36,9 +36,9 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "6ec73d1f977e747bbdcac404e4c352af50c70ff0",
-    "note": "Waves 1F/2D/3B completed RFC 9649 ALPH+VP8 alpha lossy WebP & ANMF blending, SVG, prog JPEG, PNG/WebP-lossless; Wave 4G PR #593 added pure-Slime ISO/IEC 11172-3 MPEG-1 Layer III (MP3) PCM decoder (corr=1.000000 vs ffmpeg & CoreAudio afconvert, mid-stream ch/sr & max_samples guards) + verified OpenType cmap fmt 12 / GPOS fmt 1 / GSUB type 1. AV1 pixel synth, Opus SILK/CELT, H.264/HEVC/VP9/AV1 video, and VP8 inter-frames remain UnsupportedCodec/UnsupportedFeature.",
-    "proof": "https://github.com/robzilla1738/slime/pull/593",
+    "commit": "13544accac96acdf209b700afa65a14e78b81104",
+    "note": "VP8 inter frames and baseline H.264 multi-slice I/P decode now match independent fixtures. Other profiles, AV1, HEVC, VP9 and Opus synthesis remain open.",
+    "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "E01": {
@@ -79,7 +79,7 @@
   },
   "G06": {
     "commit": "f6637b844200727106faeb5d068e18b18da570df",
-    "note": "PR #529 completed PTX 14/14, Wave 1C PR #561 upgraded Vulkan & D3D12 compute runtime, and PR #586 fixed SPIR-V \u00a72.4 binding scan and verified E2B Debian 12 Linux x86-64 live Vulkan 1.3 Mesa Lavapipe PROBE, COPY blit, SPIR-V COMPILE/DISPATCH ([52, 62, 72, 82]), and 2D rgba8unorm CREATE_TEX/READ_TEX. Physical Windows D3D12 hardware PROBE remains open.",
+    "note": "PR #529 completed PTX 14/14, Wave 1C PR #561 upgraded Vulkan & D3D12 compute runtime, and PR #586 fixed SPIR-V §2.4 binding scan and verified E2B Debian 12 Linux x86-64 live Vulkan 1.3 Mesa Lavapipe PROBE, COPY blit, SPIR-V COMPILE/DISPATCH ([52, 62, 72, 82]), and 2D rgba8unorm CREATE_TEX/READ_TEX. Physical Windows D3D12 hardware PROBE remains open.",
     "proof": "https://github.com/robzilla1738/slime/pull/586",
     "state": "Implemented"
   },
@@ -186,10 +186,10 @@
     "state": "Implemented"
   },
   "P07": {
-    "commit": "e6c9c7f63a6189e836bff6cafc0ea4ea0818f264",
-    "note": "PR #519 fixed Kotlin Callback/AsyncCompletion returns; Wave 1G PR #564 added Kotlin local-ref cleanup, variadic trampolines, and C++ static methods. Android SDK and Linux Landlock/seccomp remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/564",
-    "state": "Implemented"
+    "commit": "13544accac96acdf209b700afa65a14e78b81104",
+    "note": "Linux confinement and binding repairs landed. Header import still uses a host compiler. The required standalone C toolchain is missing.",
+    "proof": "evidence/orders/P07/README.md",
+    "state": "Missing functionality"
   },
   "P08": {
     "commit": "008f06d712e374b3192fd17f9c2ff7a3db71c42d",
@@ -234,9 +234,9 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "9b4a15e927cbd6f0dc91302354f5f4e3787d5db7",
-    "note": "Wave 4H PR #592 added 15 new zero-grant, zero-trusted everyday Slime packages (toml_config, yaml_lite, cbor_wire, proto_wire, regex_nfa, uuid_ulid, datetime_tz, decimal_money, xml_html, template_engine, jwt_jose, tar_zip, graph_algo, diff_patch, markdown_ast), bringing ecosystem_audit.py --strict-trusted to 81/81 PASS (153 tests, 75 grant-free, 0 failed, trusted_unverified_self=[]). Raised-bar 300-package ecosystem and 5 external projects/maintainers remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/592",
+    "commit": "b6883c4e39d2ddefc615bde48346269bd48a5b72",
+    "note": "101 manifests verified, 95 grant-free. Still need 300 useful packages, 200 grant-free, independent projects and maintainers.",
+    "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Q08": {
@@ -250,6 +250,12 @@
     "note": "PR #587 rehearsed local release on macOS ARM64: workflow_dispatch-only release.yml (rehearsal: true default), package_toolchain.sh --verify (14.50 MiB), 150-crate + 66-package license/SBOM inventory, ephemeral Ed25519 sign/verify + tamper controls, 2 clean offline installs, staged 0.1.0->0.1.1 upgrade/rollback, 3-folder byte-for-byte Wasm & Mach-O reproducibility (warm 0.903 s < 5 s), and draft release notes. Cross-OS second-machine rebuilds, package-kit.sh --run-kit, and owner production signing key remain open.",
     "proof": "https://github.com/robzilla1738/slime/pull/587",
     "state": "Implemented"
+  },
+  "Q10": {
+    "commit": "13544accac96acdf209b700afa65a14e78b81104",
+    "note": "Implementation follow-ups are staged. Draft #609 is on hold. No final qualification or release decision.",
+    "proof": "evidence/orders/Q10/january-progress.md",
+    "state": "In progress"
   },
   "R02": {
     "commit": "fb965ddf275394060c5ef2b8f359743ae4251647",
@@ -276,16 +282,16 @@
     "state": "Implemented"
   },
   "S04": {
-    "commit": "7c9ef02d066b5be56f6ae2703921b31b2eac01db",
-    "note": "PR #531 shipped native stackless coroutines, Wave 2A PR #570 added Cranelift JIT heap-frame lowering (#![deny(unsafe_code)]), and PR #582 fixed native Chan.bounded(1) refill wake deadlock (verified macOS + E2B Debian 12 Linux ASan+LSan detect_leaks=1+UBSan). ChanSelectWait/Lock/TaskScope/NetWait fall back to OS fibers; 100k-socket & 1M-task runs remain external.",
-    "proof": "https://github.com/robzilla1738/slime/pull/582",
-    "state": "Implemented"
+    "commit": "13544accac96acdf209b700afa65a14e78b81104",
+    "note": "JIT compact waits support channel receive and send. Select, locks, scope waits and network waits still require fibers in some cases. Million-task qualification remains open.",
+    "proof": "../../crates/slime-cranelift/src/conc/coro.rs",
+    "state": "Missing functionality"
   },
   "S05": {
-    "commit": "c49bd662bb5084b5d08b6c294ca02c9bed0b7b5e",
-    "note": "PR #528 shipped QPACK/QUIC/HTTP/3, Wave 1G PR #564 unified slime-net protocols w/ CRLF/H3 guards, and Wave 2G PR #576 wired Net.resolve_host & TcpStream.peer_addr end-to-end across VM/JIT/native with strict NetGrant/anti-SSRF. 1-RTT AEAD/perf remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/576",
-    "state": "Implemented"
+    "commit": "13544accac96acdf209b700afa65a14e78b81104",
+    "note": "The QUIC loopback transport uses a cleartext envelope. Protected QUIC and interoperable HTTP/3 still need implementation.",
+    "proof": "../../crates/slime-net/src/quic.rs",
+    "state": "Missing functionality"
   },
   "S06": {
     "commit": "407601c0d0a9d1c5040c0bc3749326e4166eb14a",
@@ -474,21 +480,21 @@
     "state": "Implemented"
   },
   "Z01": {
-    "commit": "a527e79fd7141b46d71940c1de6fc0f2ed445a5a",
-    "note": "Wave 4B PR #596 cut M_AMBIGUOUS_NOT -64.8% (1,443->508), raised SLIME-26 strict M-clean prod fns 72.68%->73.94% (slime-syntax 93.68%), and fixed compute_super_glob_lines + sibling re-exports. >=90% unedited fns and 0/26 (0/100) whole-package slime check remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/596",
+    "commit": "92ace377d4e00bd5c3dbf928dfa3f7fa83cc0c24",
+    "note": "Recursive sibling modules now translate. SLIME-26 diagnostic-free production functions reached 75.14%. The 90% unedited target and whole-package proof remain open.",
+    "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "261577a61a51050ac642a2fba98baefb50e0432f",
-    "note": "Wave 4C PR #589 lowered Blood if let/while let/closures/match guards/::, Go zero-prefix ?, TS single-eval NaN-safe Math.max/min + mutating receivers (29/29 parity tests vs clang/go/node). >=85% across 80 external open packages remains open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/589",
+    "commit": "2665eaadaa862a50547c226f202eca62862c4f92",
+    "note": "Multi-file C, Go and TypeScript parity plus grouped Go declarations. Unedited coverage across 80 external packages remains open.",
+    "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "c0506c6e78006f49b200eb2855531b8f7810a22e",
-    "note": "Wave 4A PR #590 + Wave 4A-2 PR #597 added payload enums + match guards + for-in lowering on both VM & C backends, sound comptime for f in T.fields, and module-scoped E0406, raising std parse 56/57 & check 49/57 (86.0%), packages check 131/150 (87.3%), examples 8/8, with byte-for-byte stage2 == stage3 (6b1063e5...). Full 285k-LOC Rust parity (non-C backends, LSP, incremental DB A17, remaining 8 std + 19 packages files) remains open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/597",
+    "commit": "366e4e26bab646be72b1ebd5eda1e7707eb92d68",
+    "note": "Stage 2 and 3 agree. File checks pass for 57/57 std, 159/172 packages, 8/8 examples. Remaining language features, backends, tooling and executable parity are open.",
+    "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z04": {

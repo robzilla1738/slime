@@ -2,9 +2,21 @@
 
 [Feature progress](FEATURES.md) · [Acceptance targets](SCORECARD.md) · [Previous measurements](STABILIZATION.md) · [Handoff](HANDOFF.md)
 
-The owner prioritized complete, honest functionality on December 31, 2026. Keep one [integration / development line](https://github.com/robzilla1738/slime/tree/v0.1.0/integration). Focused checks gate each merge; the unified post-Wave-4 cross-component sweep runs next before locking the immutable `Q10` candidate.
+## January 1 implementation review
 
-Live snapshot at integration [`c0506c6e7800`](https://github.com/robzilla1738/slime/commit/c0506c6e78006f49b200eb2855531b8f7810a22e) / ledger [`d9d6ec594691`](https://github.com/robzilla1738/slime/commit/d9d6ec594691b52a2db75d30d795bc09468ca588): **94 accepted**, **82 provisional** (**77 implemented** awaiting perf/scale, hardware/devices, people/money/signing, or cross-OS CI; **5 kept honestly `Missing functionality`** for multi-year moonshots), **0 building**, **0 in review**, **0 held**, **1 unclaimed** (`Q10` — final 177th order!) — **171 of 177 orders** have confirmed implementations (**10/10 Wave 1 + 7/7 Wave 2 + 5/5 Wave 3 + 9/9 Wave 4 + `Q09` merged**).
+[Staging evidence and reproduction](evidence/orders/Q10/january-progress.md) · [Current status](HANDOFF.md)
+
+Keep all five original gaps below open. Three additional provisional orders contain missing functionality. S04 needs compact continuations for the remaining wait shapes. S05 needs a maintained protected QUIC transport and interoperable HTTP/3. P07 requires a bundled C compiler. Assess existing toolchains and get owner approval before adding dependencies outside lock files or vendoring a compiler.
+
+The following measurements guide optimization. They do not waive the 2% time and 1% size limits for guarded programs. Compare guarded artifacts with the last qualified build on a quiet host.
+
+- Migration batch wall time increased about 3% under concurrent load. The development port tool grew 5.69% versus its preceding change. Repeat on the qualified host.
+- The self-hosted compiler grew from 424,456 through 457,992 to 475,352 bytes. The media development client grew from 1,431,784 to 1,466,856 bytes with predictive AVC.
+- Keep cross-platform CI, hardware, device, external project, maintainer and signing evidence separate from implementation. The owner has authorized no release.
+
+## December 31 history
+
+Historical snapshot at integration [`c0506c6e7800`](https://github.com/robzilla1738/slime/commit/c0506c6e78006f49b200eb2855531b8f7810a22e) / ledger [`d9d6ec594691`](https://github.com/robzilla1738/slime/commit/d9d6ec594691b52a2db75d30d795bc09468ca588): **94 accepted**, **82 provisional** (**77 implemented** awaiting perf/scale, hardware/devices, people/money/signing, or cross-OS CI; **5 kept honestly `Missing functionality`** for multi-year moonshots), **0 building**, **0 in review**, **0 held**, **1 unclaimed** (`Q10` — final 177th order!) — **171 of 177 orders** have confirmed implementations (**10/10 Wave 1 + 7/7 Wave 2 + 5/5 Wave 3 + 9/9 Wave 4 + `Q09` merged**).
 
 ## Merged Wave 4 PRs (after `Q09` `965616a1`)
 
