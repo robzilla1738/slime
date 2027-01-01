@@ -26,7 +26,7 @@ struct LocalState {
     move_reason: MoveReason,
     scope_depth: u32,
     copied_array: bool,
-    borrowed_text: bool,
+    text_owners: Vec<usize>,
     view_of: String,
     last_use_pos: u32,
 }
@@ -52,7 +52,14 @@ struct CaptureLoan {
     exclusive: bool,
 }
 
+@copy
+struct TextLoan {
+    expr: u32,
+    owner: usize,
+}
+
 struct BorrowCtx {
+    text_loans: Vec<TextLoan>,
     loans: Vec<CaptureLoan>,
     capture_limit: usize,
     deferred_reads: Vec<DeferredRead>,
@@ -204,56 +211,101 @@ fn view_owner_of_init(ast: Ast, checked: CheckResult, mod_off: usize, ctx: Borro
     }
 }
 
-fn text_view(ast: Ast, checked: CheckResult, off: usize, ctx: BorrowCtx, eid: u32) -> bool {
-    if eid == NO_NODE { return false }
+// Record the complete set of possible loans as each expression finishes.
+// Use lexical binding indices so shadowing cannot transfer an active loan.
+// The child expression is recorded while block and pattern aliases still exist.
+fn add_owner(mut result: Vec<usize>, owner: usize) {
+    for i in 0usize..result.len() { if result[i] == owner { return } }
+    result.push(owner)
+}
+
+fn collect_owners(ctx: BorrowCtx, eid: u32, mut result: Vec<usize>) {
+    if eid == NO_NODE { return }
+    for i in 0usize..ctx.text_loans.len() {
+        if ctx.text_loans[i].expr == eid { add_owner(mut result, ctx.text_loans[i].owner) }
+    }
+}
+
+fn text_owners(ctx: BorrowCtx, eid: u32) -> Vec<usize> {
+    let mut owners: Vec<usize> = Vec.new()
+    collect_owners(ctx, eid, mut owners)
+    owners
+}
+
+fn record_text_loans(ast: Ast, checked: CheckResult, off: usize, mut ctx: BorrowCtx, eid: u32) {
     let eu = eid.to_usize()
     let ty = checked.expr_types[off + eu].clone()
-    if ty == "Option<str>" { return true }
-    if ty != "str" { return false }
-    match ast.exprs[eu].kind {
-        .Path => match find_local(ctx, ast.exprs[eu].text.as_str()) {
-            Some(i) => ctx.locals[i].borrowed_text,
-            None => false,
-        },
-        .MethodCall => ast.exprs[eu].text == "unwrap" && text_view(ast, checked, off, ctx, ast.exprs[eu].a),
-        .Index => text_view(ast, checked, off, ctx, ast.exprs[eu].a),
-        _ => false,
+    if ty != "Option<str>" && ty != "str" && ty != "[u8]" && ty != "unknown" { return }
+    let mut owners: Vec<usize> = Vec.new()
+    let source = checked.view_sources[off + eu]
+    if source != NO_NODE {
+        collect_owners(ctx, source, mut owners)
+        if owners.len() == 0usize && ty == "Option<str>" {
+            let root = view_owner_of_init(ast, checked, off, ctx, eid)
+            match find_local(ctx, root.as_str()) {
+                Some(index) => add_owner(mut owners, index),
+                None => { if root == "#temporary" { add_owner(mut owners, NO_NODE.to_usize()) } }
+            }
+        }
+    } else {
+        let base = ast.exprs[eu].a
+        match ast.exprs[eu].kind {
+            .Path => match find_local(ctx, ast.exprs[eu].text.as_str()) {
+                Some(index) => {
+                    for i in 0usize..ctx.locals[index].text_owners.len() {
+                        add_owner(mut owners, ctx.locals[index].text_owners[i])
+                    }
+                }
+                None => {}
+            },
+            .Block => collect_owners(ctx, ast.blocks[base.to_usize()].tail, mut owners),
+            .If => {
+                collect_owners(ctx, ast.exprs[eu].b, mut owners)
+                collect_owners(ctx, ast.exprs[eu].c, mut owners)
+            }
+            .Match => {
+                let start = ast.exprs[eu].list_start.to_usize()
+                for i in 0usize..ast.exprs[eu].list_len.to_usize() {
+                    collect_owners(ctx, ast.match_arms[start + i].body, mut owners)
+                }
+            }
+            .Try => collect_owners(ctx, base, mut owners),
+            .Index => collect_owners(ctx, base, mut owners),
+            .MethodCall => {
+                if ast.exprs[eu].text == "unwrap" || ast.exprs[eu].text == "expect" {
+                    collect_owners(ctx, base, mut owners)
+                }
+            }
+            .Call => {
+                if ast.exprs[eu].list_len == 1u32 && ast.exprs[base.to_usize()].text == "Some" {
+                    collect_owners(ctx, ast.call_args[ast.exprs[eu].list_start.to_usize()].value, mut owners)
+                }
+            }
+            _ => {}
+        }
+        if ty == "[u8]" && owners.len() == 0usize {
+            let root = view_owner_of_init(ast, checked, off, ctx, eid)
+            match find_local(ctx, root.as_str()) {
+                Some(index) => add_owner(mut owners, index),
+                None => {}
+            }
+        }
+    }
+    for i in 0usize..owners.len() {
+        ctx.text_loans.push(TextLoan { expr: eid, owner: owners[i] })
     }
 }
 
 fn check_text_escape(ast: Ast, checked: CheckResult, off: usize, mut ctx: BorrowCtx, eid: u32, depth: u32) {
-    if eid == NO_NODE { return }
-    let expr = eid.to_usize()
-    match ast.exprs[expr].kind {
-        .If => {
-            check_text_escape(ast, checked, off, mut ctx, ast.exprs[expr].b, depth)
-            check_text_escape(ast, checked, off, mut ctx, ast.exprs[expr].c, depth)
+    if eid == NO_NODE || checked.expr_types[off + eid.to_usize()] == "[u8]" { return }
+    for i in 0usize..ctx.text_loans.len() {
+        if ctx.text_loans[i].expr != eid { continue }
+        let index = ctx.text_loans[i].owner
+        if index >= ctx.locals.len() || ctx.locals[index].scope_depth >= depth || (depth == 2u32 && ctx.locals[index].copied_array) {
+            let eu = eid.to_usize()
+            ctx.diags.push(diag_new("E_BORROW_ESCAPE", "returned text outlives its byte storage", ast.exprs[eu].start, ast.exprs[eu].end))
             return
         }
-        .Match => {
-            let mut i = ast.exprs[expr].list_start.to_usize()
-            let end = i + ast.exprs[expr].list_len.to_usize()
-            while i < end {
-                check_text_escape(ast, checked, off, mut ctx, ast.match_arms[i].body, depth)
-                i += 1usize
-            }
-            return
-        }
-        .Block => {
-            check_text_escape(ast, checked, off, mut ctx, ast.blocks[ast.exprs[expr].a.to_usize()].tail, depth)
-            return
-        }
-        _ => {}
-    }
-    if !text_view(ast, checked, off, ctx, eid) { return }
-    let owner = view_owner_of_init(ast, checked, off, ctx, eid)
-    let local = match find_local(ctx, owner.as_str()) {
-        Some(i) => ctx.locals[i].scope_depth >= depth || (depth == 2u32 && ctx.locals[i].copied_array),
-        None => owner == "#temporary",
-    }
-    if local {
-        let eu = eid.to_usize()
-        ctx.diags.push(diag_new("E_BORROW_ESCAPE", "returned text outlives its byte storage", ast.exprs[eu].start, ast.exprs[eu].end))
     }
 }
 
@@ -266,12 +318,13 @@ fn bind_text_payload(ast: Ast, checked: CheckResult, off: usize, mut ctx: Borrow
     let child = ast.pat_ids[ast.pats[pu].kids_start.to_usize()].to_usize()
     if !match ast.pats[child].kind { .Ident => true, _ => false } { return }
     let owner = view_owner_of_init(ast, checked, off, ctx, eid)
+    let loans = text_owners(ctx, eid)
     let name = ast.pats[child].name.clone()
     ctx.locals.push(LocalState {
         name: name.clone(), is_mut: ast.pats[child].is_mut, is_mut_view: false, is_copy: true,
         moved: false, move_reason: .Ordinary, scope_depth: ctx.scope_depth,
         copied_array: false,
-        borrowed_text: true, view_of: owner, last_use_pos: lookup_last_use(use_map, name.as_str()),
+        text_owners: loans, view_of: owner, last_use_pos: lookup_last_use(use_map, name.as_str()),
     })
 }
 
@@ -396,12 +449,15 @@ fn lookup_last_use(use_pos: [(String, u32)], name: str) -> u32 {
 }
 
 fn view_conflict(ctx: BorrowCtx, owner: str, at_pos: u32) -> String {
-    let mut i = 0usize
-    while i < ctx.locals.len() {
-        if ctx.locals[i].view_of.as_str() == owner && ctx.locals[i].last_use_pos > at_pos {
-            return String.from(if ctx.locals[i].borrowed_text { "E_ALIAS_CONFLICT" } else { "E0403" })
+    let Some(target) = find_local(ctx, owner) else { return String.new() }
+    for i in 0usize..ctx.locals.len() {
+        if ctx.locals[i].last_use_pos <= at_pos { continue }
+        for j in 0usize..ctx.locals[i].text_owners.len() {
+            if ctx.locals[i].text_owners[j] == target { return String.from("E_ALIAS_CONFLICT") }
         }
-        i += 1usize
+        if ctx.locals[i].text_owners.len() == 0usize && ctx.locals[i].view_of.as_str() == owner {
+            return String.from("E0403")
+        }
     }
     String.new()
 }
@@ -852,7 +908,7 @@ fn borrow_closure(prog: ResolvedProgram, checked: CheckResult, off: usize, ast: 
             name: name, is_mut: ty.starts_with("mut "), is_mut_view: false, is_copy: copy,
             moved: false, move_reason: .Ordinary, scope_depth: ctx.scope_depth,
             copied_array: false,
-            borrowed_text: false, view_of: String.new(), last_use_pos: end,
+            text_owners: Vec.new(), view_of: String.new(), last_use_pos: end,
         })
         i += 1usize
     }
@@ -862,6 +918,11 @@ fn borrow_closure(prog: ResolvedProgram, checked: CheckResult, off: usize, ast: 
 
 fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, eid: u32, use_pos: [(String, u32)]) {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return }
+    visit_expr(prog, checked, mod_off, ast, mut ctx, eid, use_pos)
+    record_text_loans(ast, checked, mod_off, mut ctx, eid)
+}
+
+fn visit_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, eid: u32, use_pos: [(String, u32)]) {
     let eu = eid.to_usize()
     let ea = ast.exprs[eu].a
     let eb = ast.exprs[eu].b
@@ -1110,14 +1171,14 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
                             .Index => copy_flag && ty_name.as_str() != "unknown" && ty_name.as_str() != "str" && !ty_name.starts_with("["),
                             _ => false,
                         }
-                        let text_loan = text_view(ast, checked, mod_off, ctx, s_ex)
+                        let text_loan = text_owners(ctx, s_ex)
                         let final_view_of = if is_idx_copy { String.new() } else { view_owner }
                         let lu = lookup_last_use(use_pos, pnm.as_str())
                         ctx.locals.push(LocalState {
                             name: pnm, is_mut: s_mut, is_mut_view: false, is_copy: copy_flag, moved: false, move_reason: .Ordinary,
                             scope_depth: ctx.scope_depth,
                             copied_array: false,
-                            borrowed_text: text_loan,
+                            text_owners: text_loan,
                             view_of: final_view_of, last_use_pos: lu,
                         })
                     }
@@ -1146,12 +1207,14 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
                                     }
                                     ctx.locals[li].moved = false
                                     ctx.locals[li].move_reason = .Ordinary
-                                    if text_view(ast, checked, mod_off, ctx, s_val) {
+                                    let owners = text_owners(ctx, s_val)
+                                    if owners.len() != 0usize || ctx.locals[li].text_owners.len() != 0usize {
                                         let owner = view_owner_of_init(ast, checked, mod_off, ctx, s_val)
                                         let limit = ctx.locals[li].scope_depth + 1u32
                                         check_text_escape(ast, checked, mod_off, mut ctx, s_val, limit)
                                         ctx.locals[li].view_of = owner
-                                        ctx.locals[li].borrowed_text = true
+                                        if ctx.locals[li].scope_depth == ctx.scope_depth { ctx.locals[li].text_owners.clear() }
+                                        for i in 0usize..owners.len() { add_owner(mut ctx.locals[li].text_owners, owners[i]) }
                                     }
                                 }
                                 _ => { check_move_or_mut(mut ctx, rn.as_str(), false, s_st, s_en) }
@@ -1199,6 +1262,7 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
     let body = ast.items[iu].body
     if body == NO_NODE { return }
     ctx.locals.clear()
+    ctx.text_loans.clear()
     ctx.type_params.clear()
     collect_copy_bounds(ast, mut ctx, iu)
     ctx.scope_depth = 1u32
@@ -1222,7 +1286,7 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
             name: pnm.clone(), is_mut: is_mut, is_mut_view: writable, is_copy: copy,
             moved: false, move_reason: .Ordinary, scope_depth: 1u32,
             copied_array: !is_mut && ty_name.starts_with("[") && ty_name.contains(";"),
-            borrowed_text: false, view_of: String.new(), last_use_pos: lookup_last_use(use_pos.as_slice(), pnm.as_str()),
+            text_owners: Vec.new(), view_of: String.new(), last_use_pos: lookup_last_use(use_pos.as_slice(), pnm.as_str()),
         })
         pi += 1usize
     }
@@ -1230,7 +1294,7 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
 }
 
 pub fn borrow_check_program(prog: ResolvedProgram, checked: CheckResult) -> Vec<Diag> {
-    let mut ctx = BorrowCtx { loans: Vec.new(), capture_limit: 0usize, deferred_reads: Vec.new(), locals: Vec.new(), type_params: Vec.new(), mod_index: 0usize, cur_mod: String.new(), scope_depth: 0u32, loops: Vec.new(), diags: Vec.new() }
+    let mut ctx = BorrowCtx { text_loans: Vec.new(), loans: Vec.new(), capture_limit: 0usize, deferred_reads: Vec.new(), locals: Vec.new(), type_params: Vec.new(), mod_index: 0usize, cur_mod: String.new(), scope_depth: 0u32, loops: Vec.new(), diags: Vec.new() }
     let mut mi = 0usize
     while mi < prog.mods.len() {
         ctx.cur_mod = prog.mods[mi].name.clone()
