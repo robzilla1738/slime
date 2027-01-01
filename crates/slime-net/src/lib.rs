@@ -24,6 +24,8 @@ pub mod quic;
 pub mod rpc;
 #[cfg(feature = "std")]
 pub mod tls;
+#[cfg(feature = "std")]
+pub mod unified;
 pub mod ws;
 
 pub use crypto::{base64_encode, sha1, sha256, sha256_hex};
@@ -37,6 +39,26 @@ pub use http1::{
 pub use http2::{
     H2Connection, H2Error, H2ErrorCode, H2Event, H2Frame, H2FrameHeader, H2FrameType, H2Stream,
     H2StreamState, CLIENT_PREFACE, DEFAULT_INITIAL_WINDOW, DEFAULT_MAX_FRAME_SIZE,
+};
+#[cfg(feature = "std")]
+pub use http3::{H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3Settings};
+#[cfg(feature = "std")]
+pub use qpack::{
+    encode_insert_count_increment, encode_section_ack, encode_stream_cancel, DecoderInstruction,
+    EncodedFieldSection, QpackDecoder, QpackEncoder, QpackError,
+};
+#[cfg(feature = "std")]
+pub use quic::{
+    decode_packet, decode_packet_number, decode_varint, derive_initial_secrets, encode_packet,
+    encode_packet_number_len, encode_varint, hkdf_expand_label, hkdf_extract, hmac_sha256,
+    varint_len, AckRange, InitialKeys, InitialSecrets, QuicConfig, QuicConnection, QuicError,
+    QuicEvent, QuicFrame, QuicHeader,
+};
+#[cfg(feature = "std")]
+pub use unified::{
+    decode_http1_request, decode_http1_response, encode_http1_request, h2_encode_frame,
+    h2_feed_bytes, h3_decode_request, h3_encode_request, negotiate_protocol, quic_decode_varint,
+    quic_encode_varint, ws_decode_frame, ws_encode_frame, ProtocolVersion, UnifiedError,
 };
 #[cfg(feature = "std")]
 pub use rpc::{

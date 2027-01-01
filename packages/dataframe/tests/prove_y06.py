@@ -457,11 +457,80 @@ def test_round2_regressions(slime_bin: str, df_pkg: Path, cli_bin: str, tmp: Pat
     mrg_bytes = (tmp / "multi_rg.tsv").read_bytes()
     assert b"caf\xc3\xa9" in mrg_bytes and b"\xe6\x9d\xb1\xe4\xba\xac" in mrg_bytes, mrg_bytes
 
-    # Dictionary-encoded Parquet rejected cleanly as UnsupportedFeature
+    # Dictionary-encoded Parquet rejected cleanly by uncompressed-only reader
     dict_pq = tmp / "dict.parquet"
     pq.write_table(utf8_tbl, dict_pq, compression="NONE", use_dictionary=True)
     res_dict = run_cmd([cli_bin, "parquet-read", dict_pq.name, "x.tsv"], tmp, grant_root=tmp, check=False)
     assert res_dict.returncode == 1 and "encoding" in res_dict.stderr.lower(), (res_dict.returncode, res_dict.stderr)
+
+    # Wave 1F: read_parquet accepts Snappy, GZIP, dictionary encoding, and multi-RG combinations
+    ref_tsv = (tmp / "multi_rg.tsv").read_bytes()
+    for label, comp, use_dict, rg_sz in [
+        ("dict_none", "NONE", True, 5),
+        ("snappy_plain", "SNAPPY", False, 2),
+        ("snappy_dict", "SNAPPY", True, 2),
+        ("gzip_plain", "GZIP", False, 2),
+        ("gzip_dict", "GZIP", True, 2),
+    ]:
+        p = tmp / f"w1f_{label}.parquet"
+        pq.write_table(utf8_tbl, p, compression=comp, use_dictionary=use_dict, row_group_size=rg_sz)
+        run_cmd([cli_bin, "parquet-read-any", p.name, f"w1f_{label}.tsv"], tmp, grant_root=tmp)
+        got_b = (tmp / f"w1f_{label}.tsv").read_bytes()
+        assert got_b == ref_tsv, (label, got_b, ref_tsv)
+
+    # Uncompressed-only reader still rejects Snappy Parquet
+    res_snap_uncomp = run_cmd([cli_bin, "parquet-read", "w1f_snappy_plain.parquet", "x.tsv"], tmp, grant_root=tmp, check=False)
+    assert res_snap_uncomp.returncode == 1 and "compressed" in res_snap_uncomp.stderr.lower(), (res_snap_uncomp.returncode, res_snap_uncomp.stderr)
+
+    # Streaming row-group Parquet (2000 rows, 4 RGs of 500, Snappy + dict) == SQLite
+    rng = random.Random(2027)
+    regions = ["east", "west", "north", "south", "café", None]
+    s_reg = []
+    s_amt = []
+    s_pad = []
+    sdb = sqlite3.connect(":memory:")
+    sdb.execute("CREATE TABLE spq (region TEXT, amount_cents INTEGER, note TEXT)")
+    s_rows = []
+    for i in range(2000):
+        reg = regions[rng.randrange(len(regions))]
+        amt = None if (i % 11 == 0) else rng.randint(10, 9999)
+        s_reg.append(reg)
+        s_amt.append(amt)
+        s_pad.append(f"unprojected-payload-{i}")
+        s_rows.append((reg, amt, s_pad[-1]))
+    sdb.executemany("INSERT INTO spq VALUES (?,?,?)", s_rows)
+    want_pq = {
+        ("NULL" if r is None else r): (cnt, nn, s)
+        for r, cnt, nn, s in sdb.execute(
+            "SELECT region, COUNT(*), COUNT(amount_cents), SUM(amount_cents) FROM spq GROUP BY region"
+        ).fetchall()
+    }
+    spq_tbl = pa.table({
+        "region": pa.array(s_reg, type=pa.string()),
+        "amount_cents": pa.array(s_amt, type=pa.int64()),
+        "note": pa.array(s_pad, type=pa.string()),
+    })
+    spq_path = tmp / "stream_rg.parquet"
+    pq.write_table(spq_tbl, spq_path, compression="SNAPPY", use_dictionary=True, row_group_size=500)
+    rsp = run_cmd([cli_bin, "stream-parquet", spq_path.name, "region", "amount_cents", "65536"], tmp, grant_root=tmp)
+    spl = rsp.stdout.strip().splitlines()
+    assert "rows=2000 chunks=4 " in spl[0], spl[0]
+    got_pq = {l.split("\t")[0]: tuple(int(x) for x in l.split("\t")[1:]) for l in spl[1:]}
+    assert got_pq == want_pq, (got_pq, want_pq)
+
+    # Negative controls: MemoryLimit on tiny max_rg_bytes + corrupt Snappy & GZIP payloads
+    bad_mem = run_cmd([cli_bin, "stream-parquet", spq_path.name, "region", "amount_cents", "16"], tmp, grant_root=tmp, check=False)
+    assert bad_mem.returncode != 0 and "memory limit" in (bad_mem.stdout + bad_mem.stderr).lower(), (bad_mem.returncode, bad_mem.stderr)
+
+    for label, src_name in [("corrupt_snappy", "w1f_snappy_plain.parquet"), ("corrupt_gzip", "w1f_gzip_plain.parquet")]:
+        raw = bytearray((tmp / src_name).read_bytes())
+        # Corrupt page payload bytes right after header (safe offset past PAR1 magic)
+        for off in range(12, min(len(raw) - 8, 48)):
+            raw[off] ^= 0xAA
+        bp = tmp / f"{label}.parquet"
+        bp.write_bytes(bytes(raw))
+        br = run_cmd([cli_bin, "parquet-read-any", bp.name, "x.tsv"], tmp, grant_root=tmp, check=False)
+        assert br.returncode == 1 and "trap" not in br.stderr.lower(), (label, br.returncode, br.stderr)
 
     # 5. Notebook persist_preamble + script mode with extra slime run flags (no '--')
     nb_pre = tmp / "pre.slime-nb.json"

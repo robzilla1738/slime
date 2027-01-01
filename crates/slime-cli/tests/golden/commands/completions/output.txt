@@ -2,7 +2,7 @@ _slime_completions() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   local cmd="${COMP_WORDS[1]}"
   if [[ $COMP_CWORD -eq 1 ]]; then
-    COMPREPLY=( $(compgen -W "add audit bind branch build catalog check ci compare completions context dap dev diff doc expand explain fix fmt gpu guide inspect keep lint lsp map mcp new notebook observe open package prove publish query refactor repl replay restore rewind run script size test upgrade upgrade-diff vendor verify verify-contracts yank --help --version" -- "$cur") )
+    COMPREPLY=( $(compgen -W "add audit bind branch build catalog check ci compare completions context dap dev diff doc expand explain fix fmt gpu guide inspect keep lint lsp map mcp new notebook observe open package prove publish query refactor repair repl replay restore rewind run script size test upgrade upgrade-diff vendor verify verify-contracts yank --help --version" -- "$cur") )
     return 0
   fi
   case "$cmd" in
@@ -25,7 +25,7 @@ _slime_completions() {
       COMPREPLY=( $(compgen -W "--root --registry --advisories --advisory-sig --advisory-pubkey --min-seq --compile-interfaces --target --version --grant --allow-trusted --allow-host-tools --allow-links --grant-free --exclude-trusted --max-caps --license --edition --exclude-yanked --exclude-blocking-advisories --offline --json" -- "$cur") )
       ;;
     check)
-      COMPREPLY=( $(compgen -W "--locked --offline --watch --stdin --json --grouped --target --target-triple --features --release" -- "$cur") )
+      COMPREPLY=( $(compgen -W "--locked --offline --watch --stdin --json --grouped --target --target-triple --gpu-target --verify-contracts --features --release" -- "$cur") )
       ;;
     ci)
       COMPREPLY=( $(compgen -W "--plan --base --json --shadow-tip --assume-changed" -- "$cur") )
@@ -43,7 +43,7 @@ _slime_completions() {
       COMPREPLY=( $(compgen -W "--live --fn --arg --capture --no-capture --gpu-kernel --workgroups --dwarf --optimized" -- "$cur") )
       ;;
     dev)
-      COMPREPLY=( $(compgen -W "--fn --once --watch --max-reloads --allow-reset --json" -- "$cur") )
+      COMPREPLY=( $(compgen -W "--fn --once --watch --max-reloads --allow-reset --record-gpu --json" -- "$cur") )
       ;;
     diff)
       COMPREPLY=( $(compgen -W "--case --prefix --reduce --keep-baseline --json" -- "$cur") )
@@ -108,6 +108,9 @@ _slime_completions() {
     refactor)
       COMPREPLY=( $(compgen -W "--offset --end --name --to --type --spec --expect-sha256 --remove-def --apply --json" -- "$cur") )
       ;;
+    repair)
+      COMPREPLY=( $(compgen -W "--dry-run --edition --recording --max-steps --json" -- "$cur") )
+      ;;
     repl)
       COMPREPLY=( $(compgen -W "--use --io-mode --grant-fs --grant-fs-ro --grant-net --grant-db --record-io --replay-io --strict --json" -- "$cur") )
       ;;
@@ -118,7 +121,7 @@ _slime_completions() {
       COMPREPLY=( $(compgen -W "--request --at --step-back --json" -- "$cur") )
       ;;
     run)
-      COMPREPLY=( $(compgen -W "--fn --arg --backend --jit-verify --save-run --record --record-policy --record-out --record-clock --no-record --io-mode --grant-fs --grant-fs-ro --grant-net --grant-db --record-io --replay-io --device --app --udid --serial --replay-pull --dry-run --json" -- "$cur") )
+      COMPREPLY=( $(compgen -W "--fn --arg --backend --jit-verify --save-run --record --record-policy --record-out --record-gpu --record-clock --no-record --io-mode --grant-fs --grant-fs-ro --grant-net --grant-db --record-io --replay-io --device --app --udid --serial --replay-pull --dry-run --json" -- "$cur") )
       ;;
     script)
       COMPREPLY=( $(compgen -W "--backend --locked --offline --release --dev --opt -o --out --io-mode --grant-fs --grant-fs-ro --grant-net --grant-db --record-io --replay-io --json run check compile lock effects" -- "$cur") )

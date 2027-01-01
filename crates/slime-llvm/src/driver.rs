@@ -231,7 +231,7 @@ fn compile_native_inner(
     }
     options.target_cpu.validate_for_triple(&options.native_triple)?;
     let tmp = unique_temp_dir("slime_native");
-    let ll_path = tmp.join("module.ll");
+    let mut ll_path = tmp.join("module.ll");
     let debug = llvm_ir
         .lines()
         .any(|line| line.trim_start().starts_with("!llvm.dbg.cu = "));
@@ -1006,6 +1006,30 @@ fn compile_native_inner(
         || uses_cap_db
         || uses_cap_desktop;
     let has_cap_c = !cap_c_srcs.is_empty();
+    let release_merge = options.profile == slime_mir::BuildProfile::Release
+        && !debug
+        && options.opt_level != crate::emit::OptLevel::O0
+        && !matches!(options.pgo, crate::profile::PgoMode::Generate)
+        && command_exists("opt");
+    if release_merge {
+        let merged_ll = tmp.join("module.merged.ll");
+        let opt_out = Command::new("opt")
+            .envs(sanitize_env_for_repro())
+            .args(["-passes=mergefunc", "-S"])
+            .arg(&ll_path)
+            .arg("-o")
+            .arg(&merged_ll)
+            .output()
+            .map_err(|e| CodegenError::new(format!("failed to invoke opt -passes=mergefunc: {e}")))?;
+        if !opt_out.status.success() || !merged_ll.is_file() {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(CodegenError::new(format!(
+                "opt -passes=mergefunc failed:\n{}",
+                String::from_utf8_lossy(&opt_out.stderr)
+            )));
+        }
+        ll_path = merged_ll;
+    }
     let output = if let Some((gcc, gcc_has_pthread)) = cross_gcc {
         if !is_win {
             clang_cmd.arg("-fPIC");
@@ -1181,9 +1205,9 @@ fn compile_native_inner(
             None
         };
         let mut cmd = clang_cmd;
-        if (is_cross && command_exists(if is_msvc { "lld-link" } else { "lld" }))
-            || (!is_cross && release && linux && command_exists("ld.lld"))
-        {
+        let use_lld = (is_cross && command_exists(if is_msvc { "lld-link" } else { "lld" }))
+            || (!is_cross && release && linux && command_exists("ld.lld"));
+        if use_lld {
             cmd.arg("-fuse-ld=lld");
         }
         if let Some(object) = task_ir_object {
@@ -1314,6 +1338,9 @@ fn compile_native_inner(
                 }
             } else {
                 cmd.arg("-Wl,--gc-sections");
+                if release && linux && use_lld {
+                    cmd.arg("-Wl,--icf=safe");
+                }
                 if record_enabled {
                     cmd.args(["-Wl,-u,slime_record_cap", "-Wl,-u,slime_ckpt_snapshot"]);
                 }

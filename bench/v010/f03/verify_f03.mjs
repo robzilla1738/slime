@@ -19,7 +19,7 @@
 // 8. Zero app-specific recognition (`dispatch_live`/`dispatch_score`) in compiler `crates/`.
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -142,9 +142,11 @@ const restoredRun = executeGraph(oddState, { query: { x: 0, y: 0, radius: 30 }, 
 assert.equal(restoredRun.transfers.intermediateReadbackBytes, 0);
 assert.equal(restoredRun.transfers.noReadbackIntermediateRestored, true);
 
-// 3. Build & verify exact Slime Wasm (`dispatch_live.wasm`) in Node AND real headless Chrome.
+// 3. Build & verify exact Slime Wasm (`dispatch_live.wasm`) + emitted @cpu_gpu WGSL shaders in Node AND real headless Chrome.
 const webGen = `${outDir}/web`;
-run(slimeBin, ["build", `${root}/packages/dispatch_live`, "--offline", "--lib", "--target", "web", "--release", "--out", webGen]);
+run(slimeBin, ["build", `${root}/packages/dispatch_live`, "--offline", "--lib", "--target", "web", "--release", "--emit-shaders", "--out", webGen]);
+const wgslText = readFileSync(`${webGen}/dispatch_live.wgsl`, "utf8");
+assert.ok(wgslText.includes("dispatch_score_gpu") && wgslText.includes("dispatch_score_exact_u32"), "missing @cpu_gpu WGSL entries");
 const { loadDispatchLive } = await import(pathToFileURL(`${webGen}/dispatch_live.mjs`).href);
 const wasmBytes = readFileSync(`${webGen}/dispatch_live.wasm`);
 const wasmMod = await loadDispatchLive(wasmBytes, { initialPages: 64, maximumPages: 2048, growable: true });
@@ -188,6 +190,169 @@ const chromeMatch = chromeDom.match(/<pre id="out">(\{[^<]+\})<\/pre>/);
 assert.ok(chromeMatch, `Chrome did not produce JSON result: ${chromeDom.slice(0, 400)}`);
 const chromeRes = JSON.parse(chromeMatch[1]);
 
+// 3b. Live headless Chrome WebGPU compute probe: compiles & dispatches the REAL compiler-emitted
+// `dispatch_live.wgsl` (`dispatch_score_exact_u32_`, bindings 4..12) over the 17-point odd-tile fixture.
+// Uses CDP (`--remote-debugging-port=0` + Node 24 WebSocket) so async `mapAsync` never races `--virtual-time-budget`.
+const wgslEntryMatch = wgslText.match(/fn\s+(dispatch_score_exact_u32_?)\s*\(/);
+assert.ok(wgslEntryMatch, "missing dispatch_score_exact_u32 compute entry point in dispatch_live.wgsl");
+const wgslEntry = wgslEntryMatch[1];
+const webgpuHtml = `${outDir}/f03_webgpu.html`;
+writeFileSync(
+  webgpuHtml,
+  `<!doctype html><meta charset="utf-8"><pre id="gpu">PENDING</pre><script type="module">
+window.__f03_gpu_done = false;
+window.__f03_gpu_res = null;
+const finish = (obj) => {
+  window.__f03_gpu_res = obj;
+  document.getElementById("gpu").textContent = JSON.stringify(obj);
+  window.__f03_gpu_done = true;
+};
+try {
+  if (!navigator.gpu) { finish({ available: false, reason: "no_navigator_gpu" }); }
+  else {
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) { finish({ available: false, reason: "no_adapter" }); }
+    else {
+      const device = await adapter.requestDevice();
+      const shader = device.createShaderModule({ code: ${JSON.stringify(wgslText)} });
+      const infoLog = await shader.getCompilationInfo();
+      const errs = infoLog.messages.filter(m => m.type === "error");
+      if (errs.length > 0) {
+        finish({ available: true, error: "shader_compile_error: " + errs.map(e => e.message).join("; ") });
+      } else {
+        const n = 17;
+        const xs = new Uint32Array([10, 9, 11, 10, 32767, 0, 10, 5, 20, 10, 12, 8, 10, 10, 10, 10, 10]);
+        const ys = new Uint32Array([10, 10, 10, 10, 32767, 0, 10, 10, 10, 13, 10, 10, 10, 10, 10, 10, 10]);
+        const caps = new Uint32Array([1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+        const cl = new Uint32Array([0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        const mk = (arr, usage) => {
+          const b = device.createBuffer({ size: Math.max(16, arr.byteLength), usage, mappedAtCreation: true });
+          new Uint32Array(b.getMappedRange()).set(arr); b.unmap(); return b;
+        };
+        const mkU32 = (v) => mk(new Uint32Array([v, 0, 0, 0]), GPUBufferUsage.UNIFORM);
+        const bX = mk(xs, GPUBufferUsage.STORAGE);
+        const bY = mk(ys, GPUBufferUsage.STORAGE);
+        const bC = mk(caps, GPUBufferUsage.STORAGE);
+        const bL = mk(cl, GPUBufferUsage.STORAGE);
+        const bQx = mkU32(10);
+        const bQy = mkU32(10);
+        const bRsq = mkU32(25);
+        const bCnt = mkU32(n);
+        const bOut = device.createBuffer({ size: n * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+        const bRead = device.createBuffer({ size: n * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        const pipe = device.createComputePipeline({ layout: "auto", compute: { module: shader, entryPoint: ${JSON.stringify(wgslEntry)} } });
+        const bg = device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [
+          { binding: 4, resource: { buffer: bX } },
+          { binding: 5, resource: { buffer: bY } },
+          { binding: 6, resource: { buffer: bC } },
+          { binding: 7, resource: { buffer: bL } },
+          { binding: 8, resource: { buffer: bQx } },
+          { binding: 9, resource: { buffer: bQy } },
+          { binding: 10, resource: { buffer: bRsq } },
+          { binding: 11, resource: { buffer: bOut } },
+          { binding: 12, resource: { buffer: bCnt } },
+        ]});
+        const enc = device.createCommandEncoder();
+        const pass = enc.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(1); pass.end();
+        enc.copyBufferToBuffer(bOut, 0, bRead, 0, n * 4);
+        device.queue.submit([enc.finish()]);
+        await bRead.mapAsync(GPUMapMode.READ);
+        const got = Array.from(new Uint32Array(bRead.getMappedRange()));
+        bRead.unmap();
+        const info = adapter.info ?? {};
+        finish({ available: true, entryPoint: ${JSON.stringify(wgslEntry)}, source: "dispatch_live.wgsl", vendor: info.vendor ?? "", arch: info.architecture ?? "", got });
+      }
+    }
+  }
+} catch (e) {
+  finish({ available: true, error: String(e) });
+}
+</script>`,
+);
+
+async function runChromeWebGpu(url) {
+  const proc = spawn(
+    chromePath,
+    [
+      "--headless=new",
+      "--enable-unsafe-webgpu",
+      "--no-first-run",
+      "--disable-background-networking",
+      "--remote-debugging-port=0",
+      url,
+    ],
+    { stdio: ["ignore", "ignore", "pipe"] },
+  );
+  let stderr = "";
+  const wsUrl = await new Promise((resolveUrl, rejectUrl) => {
+    const timer = setTimeout(() => rejectUrl(new Error(`chrome_cdp_timeout: ${stderr.slice(0, 300)}`)), 15000);
+    proc.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+      const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) { clearTimeout(timer); resolveUrl(m[1]); }
+    });
+    proc.on("exit", (code) => { clearTimeout(timer); rejectUrl(new Error(`chrome_exited_${code}: ${stderr.slice(0, 300)}`)); });
+  });
+  let ws;
+  try {
+    const port = new URL(wsUrl).port;
+    const targetsRes = await fetch(`http://127.0.0.1:${port}/json/list`);
+    const targets = await targetsRes.json();
+    const page = targets.find((t) => t.type === "page") ?? targets[0];
+    assert.ok(page && page.webSocketDebuggerUrl, "missing Chrome CDP page target");
+    ws = new WebSocket(page.webSocketDebuggerUrl);
+    await new Promise((res, rej) => { ws.addEventListener("open", res, { once: true }); ws.addEventListener("error", rej, { once: true }); });
+    let nextId = 1;
+    const evalJs = (expression) => new Promise((res, rej) => {
+      const id = nextId++;
+      const onMsg = (ev) => {
+        const msg = JSON.parse(String(ev.data));
+        if (msg.id === id) {
+          ws.removeEventListener("message", onMsg);
+          if (msg.error) rej(new Error(JSON.stringify(msg.error)));
+          else res(msg.result?.result?.value);
+        }
+      };
+      ws.addEventListener("message", onMsg);
+      ws.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression, returnByValue: true, awaitPromise: true } }));
+    });
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      const done = await evalJs("Boolean(window.__f03_gpu_done)");
+      if (done) return await evalJs("window.__f03_gpu_res");
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error("webgpu_poll_timeout");
+  } finally {
+    try { ws?.close(); } catch {}
+    proc.kill("SIGKILL");
+  }
+}
+
+const parsedGpu = await runChromeWebGpu(pathToFileURL(webgpuHtml).href);
+let webgpuResult;
+if (!parsedGpu || typeof parsedGpu !== "object") {
+  throw new Error("WebGPU probe returned invalid payload");
+}
+if (parsedGpu.error) {
+  throw new Error(`WebGPU emitted dispatch_live.wgsl probe failed: ${parsedGpu.error}`);
+}
+if (parsedGpu.available) {
+  const want = [0, 1, 1, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 25, 0xffffffff, 9, 4, 4, 0, 0, 0, 0, 0];
+  assert.deepEqual(parsedGpu.got, want, "WebGPU emitted dispatch_live.wgsl mismatch");
+  webgpuResult = {
+    available: true,
+    matched: true,
+    source: parsedGpu.source,
+    entryPoint: parsedGpu.entryPoint,
+    vendor: parsedGpu.vendor,
+    arch: parsedGpu.arch,
+  };
+} else {
+  webgpuResult = { available: false, matched: false, reason: parsedGpu.reason };
+}
+
 // 4. Independent Python oracle reference for n in [17, 100003, 1048579].
 const oracleJson = run("python3", [
   "-B",
@@ -224,6 +389,7 @@ run("clang", [
 ]);
 const slmPath = `${outDir}/f03_metal_replay.slimecase`;
 const metalOut = run(metalBin, [slmPath]);
+assert.match(metalOut, /F03_GPU_DELTA_EXACT=1/);
 assert.match(metalOut, /F03_METAL_ALL_EXACT=1/);
 for (const n of ["17", "100003", "1048579"]) {
   const expIds = oracle[n].ids.join(",");
@@ -268,6 +434,7 @@ const summary = {
   wasmFlagshipIds: Array.from(wasmFlagship.ids.slice(0, wasmFlagship.count)),
   chromeFlagshipIds: chromeRes.ids,
   chromeFlagshipDists: chromeRes.dists,
+  webgpu: webgpuResult,
   metalRuns: runLines,
   slmdevr1: envSummary,
   slimeOpen,

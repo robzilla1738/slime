@@ -14,7 +14,7 @@ fn chan_send_elem_ty(module: &Module, fid: u32) -> Option<slime_mir::Type> {
 
 /// Detaches any owned collection trees reachable from `bytes` out of the sender's host maps
 /// so channel transfers move ownership across worker `JitHostState`s without stale handles.
-fn detach_chan_item(host: &mut JitHostState, elem_ty_fid: u32, bytes: Vec<u8>) -> Result<ChanItem, u32> {
+pub(super) fn detach_chan_item(host: &mut JitHostState, elem_ty_fid: u32, bytes: Vec<u8>) -> Result<ChanItem, u32> {
     if elem_ty_fid == u32::MAX {
         return Ok(ChanItem { bytes, transfer: None });
     }
@@ -81,7 +81,7 @@ fn detach_chan_item(host: &mut JitHostState, elem_ty_fid: u32, bytes: Vec<u8>) -
 }
 
 /// Re-attaches detached collections under fresh handles in the receiving host and writes ABI bytes.
-fn attach_chan_item(host: &mut JitHostState, mut item: ChanItem, dst_ptr: *mut u8, elem_sz: u32) -> u32 {
+pub(super) fn attach_chan_item(host: &mut JitHostState, mut item: ChanItem, dst_ptr: *mut u8, elem_sz: u32) -> u32 {
     if let Some(tr) = item.transfer {
         let mut remap = HashMap::with_capacity(tr.entries.len());
         for &key in tr.entries.keys() {

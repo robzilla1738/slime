@@ -232,3 +232,8 @@ cargo clippy --locked --offline --no-deps -p slime-cli --bin slime --test p08_d0
 ### Still Open
 
 - Cross-OS native linking/execution across non-macOS hosts, bundled cross-sysroots, cross-machine remote cache sharing, and owner Mac/Windows signing identities remain open as recorded above.
+
+## Addendum — Wave 1D (`v0.1.0/feat/w1d-backend-m02-v04-t07-v02-b05`)
+
+- **Confirmed complete on `origin/v0.1.0/integration`:** `canonical_datalayout` (`crates/slime-llvm/src/facts/target.rs:298-345`) already covers all **27/27 enabled target descriptors** (including `aarch64-pc-windows-msvc`, `freebsd`, `android`, `riscv32`, `armv7`, `thumb`, `wasm64`), while the 2 `Planned` Xtensa descriptors intentionally return `None`.
+- **Verified (`Darwin arm64`):** `cargo test --locked --offline -p slime-llvm --test p08_targets` **5/5 ok** (`0.00s`).

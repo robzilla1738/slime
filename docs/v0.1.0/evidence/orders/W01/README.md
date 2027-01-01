@@ -87,3 +87,17 @@ Earlier Round 1 baseline:
 - **Quiet-host `>= 98%` cost budget:** Not qualified on a noisy shared VM (`med_ratio_pct=73.91`, `paired_ratio_med_pct=99.17`, `paired_ratio_worst_pct=64.36` in Round 2; `hot_warm_ns=1.47`).
 - **Native C runtime wiring:** `runtime/slime-rt-tasks/` and `runtime/slime-rt-record/` were intentionally not modified to stay disjoint from `C03`/`C01-C`. `W01` provides the portable `SLMMCR01` engine, codec, `trusted` manifest validator, M:N replay scheduler, Rust primitives, and `SLMRUN01` bridge (`CoverageState::Partial`).
 - **Cross-OS verification:** macOS ARM64, Windows x86-64, and Linux ARM64 runs are deferred per `#840`.
+
+## Wave 2A Reconciliation Addendum (`893c32c7` + `v0.1.0/feat/w2a-s04-s07-v03-w01`)
+
+Updates the stale "Native C runtime wiring" note above against live `origin/v0.1.0/integration` (`893c32c7`):
+
+- **Auto-attached native `SLMMCRR1` MCR wiring already landed:** `crates/slime-llvm/src/profile/mcr.rs` (515 lines) and `crates/slime-llvm/src/driver.rs:289-374,916-921,1094-1096,1175-1178,1293-1295` automatically rewrite default task-pool lifecycle calls to attach `slime_task_pool_set_mcr` and flush `SLMMCRR1` on normal exit and fatal trap exit (`__slime_mcr_flush_all`) when `record_enabled && uses_tasks` (zero `runtime/` edits needed in Wave 2A).
+- **Verified (macOS `arm64`, `rustc 1.100.1`, LLVM `23.1.8`):**
+  ```sh
+  cargo test --locked --offline -p slime-cli --test w01_native_mcr_e2e
+  ```
+  - `slime_run_native_record_emits_slmmcrr1_and_rejects_pure`: **PASS**.
+  - `slime_run_native_record_failed_flushes_on_trap_and_cleans_on_pass`: **PASS**.
+  - `native_build_record_runtime_emits_and_replays_slmmcrr1`: **FAIL** (pre-existing on `893c32c7`, outside Wave 2A scope — `crates/slime-cli/` untouched): fails at `crates/slime-cli/tests/w01_native_mcr_e2e.rs:207` (`plain release binary leaked slime_record_`) because `crates/slime-cli/src/commands/build/mod.rs:1512` passes `req.record` (now default-on for effectful builds) and line 182 invokes `slime build ... --target native --release` without `--no-record`.
+- **Still open:** physical 64-core machine, quiet-host `>= 98%` cost budget, and updating `w01_native_mcr_e2e.rs:182` (follow-up owning `crates/slime-cli/`).

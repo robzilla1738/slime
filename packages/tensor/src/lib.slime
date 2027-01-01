@@ -24,3 +24,18 @@ pub use layout.{
 }
 pub use sparse.{CsrF32, CsrF64}
 pub use graph.{TensorGraphOp, TensorGraphNode, TensorGraphPlan}
+
+test "tensor self-test: static dot/matvec and checked layout aliasing" {
+    let v1 = StaticVec.from_array([1.0e16f64, 1.0f64, -1.0e16f64])
+    let v2 = StaticVec.from_array([1.0f64, 2.0f64, 1.0f64])
+    assert(abs(v1.dot(v2) - 2.0f64) <= 1.0e-12f64)
+    let m = StaticMat.from_rows([[1.0f64, 2.0f64], [-3.0f64, 4.0f64]])
+    let y = m.matvec(StaticVec.from_array([2.0f64, 1.0f64]))
+    assert(abs(y.vals[0usize] - 4.0f64) <= 1.0e-12f64 && abs(y.vals[1usize] + 2.0f64) <= 1.0e-12f64)
+    assert(TensorLayout.contiguous_2d(0usize, 4usize).is_err())
+    let base = TensorLayout.contiguous_2d(6usize, 8usize).unwrap()
+    let top = base.slice_axis(0usize, 0usize, 2usize, 1usize).unwrap()
+    let bot = base.slice_axis(0usize, 3usize, 2usize, 1usize).unwrap()
+    let mid = base.slice_axis(0usize, 1usize, 3usize, 1usize).unwrap()
+    assert(!top.may_alias(bot).unwrap() && top.may_alias(mid).unwrap())
+}

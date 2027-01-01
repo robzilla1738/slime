@@ -163,3 +163,9 @@ Real `slime size mod_bytes.wasm --ledger --source <pkg> --target-triple wasm32-u
 
 - While capturing `mod_bytes.wasm`, `ByteLedger` reported `__module_9_mod_bytes_8_dead_mod_11_dead_helper` (`33 B`) inside the compiled Wasm module even though `dead_mod` carries `@when(target.os == "none")`. Top-level `@when(target.os == "none") pub fn` still emits `0 B` (`d06_cli_and_size_ledger` passes); pruning items inside inactive inline `@when(...) mod { ... }` blocks is a separate pre-existing lowering bug left out of this PR and reported for follow-up.
 - Cross-OS native linking/execution across non-macOS targets and hardware remains open as recorded above.
+
+## Wave 1A Addendum — Inline `@when mod` Pruning & Module-Path Ledger Scoping
+
+- Propagated and conjoined (`BinaryOp::And`) enclosing `@when(...)` attributes onto every flattened inner item in both `crates/slime-hir/src/forms/everyday/mod.rs` (standalone files) and `crates/slime-pkg/src/linked_source.rs` (packages) so inactive inline `@when(...) mod { ... }` blocks prune to `0 B` without triggering `E0218` duplicate `@when` errors on nested `@when` items.
+- Replaced suffix-only `matches_mangled_module_tail` with full module-path matching (`matches_mangled_module_path`) and threaded `mod_path` through `sum_item_bytes`, `collect_item_conditions`, and `matched_bytes_scoped` in `crates/slime-cli/src/commands/size/conditions.rs` to eliminate sibling-module suffix aliasing.
+- Verified with `crates/slime-cli/tests/d06_dead_mod_when.rs`, `commands::size::conditions::tests::mangled_module_path_rejects_sibling_suffix_aliasing`, `d06_cli_and_size_ledger`, and `d06_review_adversarial`.

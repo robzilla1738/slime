@@ -1,0 +1,56 @@
+//! Pure-Slime native ABI bridge module for G12 direct Metal 4 GEMM verification.
+//! Intentionally lives under `packages/tensor/examples/` (no `slime.toml`) so
+//! `packages/tensor/src/` stays 100% pure Slime with zero native inputs (`E0221`-free).
+
+@no_alloc
+@export("slime_tensor_gemm_init_a")
+pub fn slime_tensor_gemm_init_a(idx: u32) -> f32 {
+    let v = (idx.wrapping_mul(17u32).wrapping_add(3u32) % 31u32).to_i32() - 15i32
+    v.to_f32() * 0.0625f32
+}
+
+@no_alloc
+@export("slime_tensor_gemm_init_b")
+pub fn slime_tensor_gemm_init_b(idx: u32) -> f32 {
+    let v = (idx.wrapping_mul(13u32).wrapping_add(7u32) % 29u32).to_i32() - 14i32
+    v.to_f32() * 0.0625f32
+}
+
+@no_alloc
+@export("slime_tensor_gemm_ref_f64")
+pub fn slime_tensor_gemm_ref_f64(row: u32, col: u32, n: u32, k: u32) -> f64 {
+    let mut acc = 0.0f64
+    let mut comp = 0.0f64
+    let mut kk = 0u32
+    while kk < k {
+        let a = slime_tensor_gemm_init_a(row.wrapping_mul(k).wrapping_add(kk)).to_f64()
+        let b = slime_tensor_gemm_init_b(kk.wrapping_mul(n).wrapping_add(col)).to_f64()
+        let prod = a * b
+        let t = acc + prod
+        if abs(acc) >= abs(prod) {
+            comp = comp + ((acc - t) + prod)
+        } else {
+            comp = comp + ((prod - t) + acc)
+        }
+        acc = t
+        kk = kk.wrapping_add(1u32)
+    }
+    acc + comp
+}
+
+@no_alloc
+fn is_finite_f64(x: f64) -> bool {
+    x == x && abs(x) <= 1.7976931348623157e308f64
+}
+
+@no_alloc
+@export("slime_tensor_gemm_verify_f32")
+pub fn slime_tensor_gemm_verify_f32(row: u32, col: u32, n: u32, k: u32, got: f32, tol: f64) -> i32 {
+    let expected = slime_tensor_gemm_ref_f64(row, col, n, k)
+    let got64 = got.to_f64()
+    if !is_finite_f64(got64) || !is_finite_f64(expected) || !is_finite_f64(tol) || tol < 0.0f64 || !(abs(got64 - expected) <= tol) {
+        0i32
+    } else {
+        1i32
+    }
+}

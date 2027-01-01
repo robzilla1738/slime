@@ -9,8 +9,8 @@ use dataframe.{
     parse_csv_frame, write_csv_frame,
     parse_ndjson_frame, write_ndjson_frame,
     write_arrow_ipc_stream, read_arrow_ipc_stream,
-    write_parquet_uncompressed, read_parquet_uncompressed,
-    StreamGroupResult, stream_csv_group_sum, stream_ndjson_group_sum,
+    write_parquet_uncompressed, read_parquet_uncompressed, read_parquet,
+    StreamGroupResult, stream_csv_group_sum, stream_ndjson_group_sum, stream_parquet_group_sum,
     filter_frame, stable_join, group_by_agg, apply_window,
     sort_frame_by_col, limit_frame,
     order_revenue_sum_cols, order_status_filtered_sum_cols, order_weighted_discount_cols,
@@ -463,6 +463,23 @@ pub fn main() uses { Process, Console, Fs } {
         let _ = write_all(Process.arg(3u32), df.format_tsv().as_bytes())
         println("OK parquet-read")
         return
+    }
+    if cmd == "parquet-read-any" && Process.arg_count() >= 4u32 {
+        let b = match Fs.read_bytes(Process.arg(2u32)) { Ok(v) => v, Err(_) => { Process.exit(1i32); return } }
+        let df = match read_parquet(b.as_slice()) {
+            Ok(d) => d,
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
+        let _ = write_all(Process.arg(3u32), df.format_tsv().as_bytes())
+        println("OK parquet-read-any")
+        return
+    }
+    if cmd == "stream-parquet" && Process.arg_count() >= 6u32 {
+        let b = match Fs.read_bytes(Process.arg(2u32)) { Ok(v) => v, Err(_) => { Process.exit(1i32); return } }
+        match stream_parquet_group_sum(b.as_slice(), Process.arg(3u32), Process.arg(4u32), parse_u64(Process.arg(5u32)).to_usize()) {
+            Ok(r) => { print_stream_result(r); return }
+            Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+        }
     }
     if cmd == "ndjson-roundtrip" && Process.arg_count() >= 5u32 {
         let b = match Fs.read_bytes(Process.arg(2u32)) { Ok(v) => v, Err(_) => { Process.exit(1i32); return } }

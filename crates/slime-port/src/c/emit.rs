@@ -11,6 +11,16 @@ struct CCtx {
     em: PortEmitter,
     /// Local variable Slime types (for unsigned wrapping and cast selection).
     local_types: Vec<BTreeMap<String, String>>,
+    /// Local variable C types (for `sizeof(var)` layout evaluation).
+    local_ctypes: Vec<BTreeMap<String, CType>>,
+    /// Global variable C types (for `sizeof(global)` layout evaluation).
+    global_ctypes: BTreeMap<String, CType>,
+    /// Typedef alias -> target C type (for `sizeof(Alias)`).
+    typedef_ctypes: BTreeMap<String, CType>,
+    /// Struct/union definitions `(is_union, fields)` (for `sizeof(struct S)`).
+    struct_ctypes: BTreeMap<String, (bool, Vec<(String, CType)>)>,
+    /// Object-like integer `#define` constants (for `sizeof(T[LEN])`).
+    define_ints: BTreeMap<String, usize>,
     /// Parameter types of known functions.
     fn_param_types: BTreeMap<String, Vec<String>>,
     /// Return types of known functions.
@@ -41,6 +51,11 @@ pub fn emit_unit(
     let mut ctx = CCtx {
         em: PortEmitter::new(comments, capacity_hint),
         local_types: vec![BTreeMap::new()],
+        local_ctypes: vec![BTreeMap::new()],
+        global_ctypes: BTreeMap::new(),
+        typedef_ctypes: BTreeMap::new(),
+        struct_ctypes: BTreeMap::new(),
+        define_ints: BTreeMap::new(),
         fn_param_types: BTreeMap::new(),
         fn_ret_types: BTreeMap::new(),
         struct_fields: BTreeMap::new(),
@@ -63,6 +78,8 @@ pub fn emit_unit(
                 if *is_union {
                     ctx.union_types.insert(sname.clone());
                 }
+                ctx.struct_ctypes
+                    .insert(sname.clone(), (*is_union, fields.clone()));
                 ctx.struct_fields.insert(
                     sname,
                     fields
@@ -70,6 +87,12 @@ pub fn emit_unit(
                         .map(|(fnm, fty)| (safe_ident(fnm), map_c_type(fty)))
                         .collect(),
                 );
+            }
+            Item::Typedef { name, ty, .. } => {
+                ctx.typedef_ctypes.insert(safe_ident(name), ty.clone());
+            }
+            Item::Global { name, ty, .. } => {
+                ctx.global_ctypes.insert(safe_ident(name), ty.clone());
             }
             Item::Fn(f) => {
                 let fname = safe_ident(&f.name);
@@ -115,6 +138,9 @@ pub fn emit_unit(
     for def in &unit.defines {
         if def.params.is_none() && !def.body.is_empty() {
             if let Some((ty, val)) = classify_define_const(&def.body) {
+                if let Some(n) = parse_define_usize(&def.body) {
+                    ctx.define_ints.insert(def.name.clone(), n);
+                }
                 ctx.em.flush_comments_before(def.line);
                 ctx.em
                     .writeln(&format!("pub const {}: {ty} = {val}", safe_ident(&def.name)));
@@ -370,6 +396,7 @@ impl CCtx {
         }
 
         let mut scope = BTreeMap::new();
+        let mut cscope = BTreeMap::new();
         let mut params_out = Vec::new();
         let mut shadow_mut_params: Vec<(String, String)> = Vec::new();
         let mut mut_written = BTreeSet::new();
@@ -410,6 +437,7 @@ impl CCtx {
                 shadow_mut_params.push((pname.clone(), ty.clone()));
             }
             scope.insert(pname.clone(), ty.clone());
+            cscope.insert(p.name.clone(), p.ty.clone());
             let kw = if pmut { "mut " } else { "" };
             params_out.push(format!("{kw}{pname}: {ty}"));
         }
@@ -432,6 +460,7 @@ impl CCtx {
         }
         self.em.indent += 1;
         self.local_types.push(scope);
+        self.local_ctypes.push(cscope);
         for (sp, st) in shadow_mut_params {
             self.em.writeln(&format!("let mut {sp}: {st} = {sp}"));
         }
@@ -441,6 +470,7 @@ impl CCtx {
             }
             self.emit_stmt(st);
         }
+        self.local_ctypes.pop();
         self.local_types.pop();
         self.cur_ret_ty = prev_ret;
         self.em.indent -= 1;
@@ -515,15 +545,20 @@ impl CCtx {
                     None => default_value_for(&sty),
                 };
                 self.bind_local(&sname, sty.clone());
+                if let Some(cs) = self.local_ctypes.last_mut() {
+                    cs.insert(name.clone(), ty.clone());
+                }
                 self.em.writeln(&format!("let mut {sname}: {sty} = {init_s}"));
             }
             Stmt::Block(stmts, _) => {
                 self.em.writeln("{");
                 self.em.indent += 1;
                 self.local_types.push(BTreeMap::new());
+                self.local_ctypes.push(BTreeMap::new());
                 for s in stmts {
                     self.emit_stmt(s);
                 }
+                self.local_ctypes.pop();
                 self.local_types.pop();
                 self.em.indent -= 1;
                 self.em.writeln("}");
@@ -582,6 +617,7 @@ impl CCtx {
                 self.em.writeln("{");
                 self.em.indent += 1;
                 self.local_types.push(BTreeMap::new());
+                self.local_ctypes.push(BTreeMap::new());
                 if let Some(i_stmt) = init {
                     self.emit_stmt(i_stmt);
                 }
@@ -600,6 +636,7 @@ impl CCtx {
                 }
                 self.em.indent -= 1;
                 self.em.writeln("}");
+                self.local_ctypes.pop();
                 self.local_types.pop();
                 self.em.indent -= 1;
                 self.em.writeln("}");
@@ -895,9 +932,13 @@ impl CCtx {
                 }
             }
             Expr::Sizeof(what, line) => {
-                self.em
-                    .diag("M_C_SIZEOF", *line, format!("verify `sizeof{what}` layout conversion"));
-                format!("0usize /* sizeof{what} */")
+                if let Some(bytes) = self.eval_sizeof(what) {
+                    format!("{bytes}usize /* sizeof{what} */")
+                } else {
+                    self.em
+                        .diag("M_C_SIZEOF", *line, format!("verify `sizeof{what}` layout conversion"));
+                    format!("0usize /* sizeof{what} */")
+                }
             }
             Expr::Unary(op, inner, line) => match *op {
                 "*" => {
@@ -1022,6 +1063,199 @@ impl CCtx {
         let rendered: Vec<String> = args.iter().map(|a| self.render_expr(a, None)).collect();
         format!("{c}({})", rendered.join(", "))
     }
+
+    fn eval_sizeof(&self, raw: &str) -> Option<usize> {
+        let mut s = raw.trim();
+        while s.starts_with('(') && s.ends_with(')') && parens_wrap_whole(s) {
+            s = s[1..s.len() - 1].trim();
+        }
+        if s.is_empty() {
+            return None;
+        }
+        // Single identifier: check local/global variable CType first, then typedef/type names.
+        if !s.contains([' ', '*', '[', ']', '(', ')']) {
+            for scope in self.local_ctypes.iter().rev() {
+                if let Some(ty) = scope.get(s) {
+                    return self.layout_of_ctype(ty, &mut BTreeSet::new()).map(|(sz, _)| sz);
+                }
+            }
+            if let Some(ty) = self.global_ctypes.get(s) {
+                return self.layout_of_ctype(ty, &mut BTreeSet::new()).map(|(sz, _)| sz);
+            }
+        }
+        let ty = parse_sizeof_ctype(s)?;
+        self.layout_of_ctype(&ty, &mut BTreeSet::new()).map(|(sz, _)| sz)
+    }
+
+    /// Computes `(size, align)` under LP64 rules; returns `None` for unions,
+    /// opaque/incomplete structs, unsized arrays, `long double`, or unknown types.
+    fn layout_of_ctype(
+        &self,
+        ty: &CType,
+        visiting: &mut BTreeSet<String>,
+    ) -> Option<(usize, usize)> {
+        let mut total_elems = 1usize;
+        for dim in &ty.array_dims {
+            let d = dim.as_deref()?.trim();
+            let n = parse_define_usize(d).or_else(|| self.define_ints.get(d).copied())?;
+            total_elems = total_elems.checked_mul(n)?;
+        }
+        let elem = if ty.ptr_depth > 0 {
+            (8usize, 8usize)
+        } else if ty.is_enum {
+            (4usize, 4usize)
+        } else if self.is_union_ctype(ty) {
+            return None;
+        } else if let Some(pair) = primitive_lp64_layout(&ty.base, ty.is_unsigned) {
+            pair
+        } else {
+            let key = ctype_base_ident(ty);
+            if !visiting.insert(key.clone()) {
+                return None;
+            }
+            let res = if let Some(target) = self.typedef_ctypes.get(&key) {
+                self.layout_of_ctype(target, visiting)
+            } else if let Some((is_union, fields)) = self.struct_ctypes.get(&key) {
+                if *is_union || fields.is_empty() {
+                    None
+                } else {
+                    let mut offset = 0usize;
+                    let mut max_align = 1usize;
+                    let mut ok = true;
+                    for (_, fty) in fields {
+                        let Some((fsz, fal)) = self.layout_of_ctype(fty, visiting) else {
+                            ok = false;
+                            break;
+                        };
+                        let align = fal.max(1);
+                        let rem = offset % align;
+                        if rem != 0 {
+                            offset = offset.checked_add(align - rem)?;
+                        }
+                        offset = offset.checked_add(fsz)?;
+                        max_align = max_align.max(align);
+                    }
+                    if ok {
+                        let rem = offset % max_align;
+                        if rem != 0 {
+                            offset = offset.checked_add(max_align - rem)?;
+                        }
+                        Some((offset, max_align))
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            visiting.remove(&key);
+            res?
+        };
+        if ty.array_dims.is_empty() {
+            Some(elem)
+        } else {
+            Some((elem.0.checked_mul(total_elems)?, elem.1))
+        }
+    }
+}
+
+fn parens_wrap_whole(s: &str) -> bool {
+    let mut depth = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && i + 1 < s.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn parse_define_usize(body: &str) -> Option<usize> {
+    let s = body.trim().trim_matches('(').trim_matches(')').trim();
+    let clean = s.trim_end_matches(['u', 'U', 'l', 'L']);
+    if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+        usize::from_str_radix(hex, 16).ok()
+    } else {
+        clean.parse::<usize>().ok()
+    }
+}
+
+fn primitive_lp64_layout(base: &str, _is_unsigned: bool) -> Option<(usize, usize)> {
+    let pair = match base.trim() {
+        "bool" | "_Bool" | "char" | "signed char" | "unsigned char" | "int8_t" | "uint8_t" => (1, 1),
+        "short" | "short int" | "signed short" | "signed short int" | "unsigned short"
+        | "unsigned short int" | "int16_t" | "uint16_t" => (2, 2),
+        "int" | "signed" | "signed int" | "unsigned" | "unsigned int" | "int32_t" | "uint32_t"
+        | "float" => (4, 4),
+        "long" | "long int" | "signed long" | "unsigned long" | "unsigned long int"
+        | "long long" | "long long int" | "signed long long" | "unsigned long long"
+        | "unsigned long long int" | "int64_t" | "uint64_t" | "double" | "size_t" | "ssize_t"
+        | "ptrdiff_t" | "uintptr_t" | "intptr_t" => (8, 8),
+        _ => return None,
+    };
+    Some(pair)
+}
+
+fn parse_sizeof_ctype(raw: &str) -> Option<CType> {
+    let mut s = raw.trim();
+    let mut array_dims = Vec::new();
+    while s.ends_with(']') {
+        let open = s.rfind('[')?;
+        let dim = s[open + 1..s.len() - 1].trim();
+        array_dims.push(if dim.is_empty() { None } else { Some(dim.to_owned()) });
+        s = s[..open].trim_end();
+    }
+    array_dims.reverse();
+    let mut ptr_depth = 0usize;
+    while s.ends_with('*') {
+        ptr_depth += 1;
+        s = s[..s.len() - 1].trim_end();
+    }
+    let mut tokens: Vec<&str> = s
+        .split_whitespace()
+        .filter(|t| !matches!(*t, "const" | "volatile" | "restrict"))
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut is_struct = false;
+    let mut is_enum = false;
+    let mut is_union = false;
+    match tokens[0] {
+        "struct" => {
+            is_struct = true;
+            tokens.remove(0);
+        }
+        "enum" => {
+            is_enum = true;
+            tokens.remove(0);
+        }
+        "union" => {
+            is_union = true;
+            tokens.remove(0);
+        }
+        _ => {}
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let base = tokens.join(" ");
+    Some(CType {
+        is_unsigned: tokens.contains(&"unsigned"),
+        base,
+        ptr_depth,
+        is_const: false,
+        array_dims,
+        is_struct,
+        is_enum,
+        is_union,
+    })
 }
 
 fn c_char_to_u8(raw: &str) -> String {

@@ -106,6 +106,7 @@ impl LiveSession {
         let mut caps_slot = std::mem::take(&mut host.caps_slot);
         host.pending_trap_ops = None;
         host.last_trap = None;
+        host.coro_table = epoch.inner.coro_table.clone();
         let (status, trap_capture) = caps_slot.with_caps(caps, |installed| {
             host.caps_slot = std::mem::take(installed);
             let res = with_scoped_host(
