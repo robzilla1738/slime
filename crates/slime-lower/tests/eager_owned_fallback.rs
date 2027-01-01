@@ -69,7 +69,8 @@ fn copy_control() {
 fn selected_owned_values_move_and_all_unselected_values_drop() {
     let m = lower(OWNED, PointerWidth::W64);
     let mut vm = Vm::new(&m);
-    let mut jit = LiveSession::new(m.clone(), JitOptions::default().with_verify(true)).unwrap();
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default().with_verify(true))
+        .expect("initialize the verifying JIT");
     for (name, value, allocations) in [
         ("present", 104, 2),
         ("absent", 107, 1),
@@ -89,7 +90,8 @@ fn selected_owned_values_move_and_all_unselected_values_drop() {
             "VM {name}"
         );
         assert_eq!(
-            jit.call_by_name(name, vec![]).unwrap(),
+            jit.call_by_name(name, vec![])
+                .expect("execute the owned fallback in the JIT"),
             Value::I32(value),
             "JIT {name}"
         );
@@ -109,7 +111,7 @@ fn selected_owned_values_move_and_all_unselected_values_drop() {
 #[test]
 fn native_and_wasm_select_payloads_and_destroy_all_live_strings() {
     let dir = std::env::temp_dir().join(format!("slime-eager-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir).expect("create the probe output directory");
     for (target, width) in [
         (Target::Native, PointerWidth::W64),
         (Target::Wasm32, PointerWidth::W32),
@@ -121,14 +123,19 @@ fn native_and_wasm_select_payloads_and_destroy_all_live_strings() {
             wasm_exports: vec!["probe".into()],
             ..Default::default()
         };
-        let llvm = emit_module(&module, &options).unwrap().llvm_ir;
+        let llvm = emit_module(&module, &options)
+            .expect("emit LLVM for the owned fallback")
+            .llvm_ir;
         // Strings use compact byte buffers rather than column storage.
         // Count real releases at the allocator, excluding null cleanup.
         let mut ir = llvm;
         let start = ir
             .find("define internal void @__slime_free(ptr %p)")
-            .unwrap();
-        let branch = start + ir[start..].find("  br i1 %null").unwrap();
+            .expect("find the allocator release helper");
+        let branch = start
+            + ir[start..]
+                .find("  br i1 %null")
+                .expect("find the null check in the release helper");
         ir.insert_str(
             branch,
             r#"  %live_release = xor i1 %null, true
@@ -152,11 +159,15 @@ define i32 @probe() {
         );
         let output = if target == Target::Native {
             let c = "#include <stdio.h>\nextern int probe(void); int main(void){printf(\"%d\",probe());}";
-            let binary = compile_native(&ir, &dir.join("probe"), &options, Some(c)).unwrap();
-            Command::new(binary.path).output().unwrap()
+            let binary = compile_native(&ir, &dir.join("probe"), &options, Some(c))
+                .expect("link the native ownership probe");
+            Command::new(binary.path)
+                .output()
+                .expect("run the native ownership probe")
         } else {
-            let binary = compile_wasm(&ir, &dir.join("probe.wasm"), &options).unwrap();
-            Command::new("node").arg("-e").arg("const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1])); console.log(new WebAssembly.Instance(m).exports.probe())").arg(binary.path).output().unwrap()
+            let binary = compile_wasm(&ir, &dir.join("probe.wasm"), &options)
+                .expect("compile the Wasm ownership probe");
+            Command::new("node").arg("-e").arg("const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1])); console.log(new WebAssembly.Instance(m).exports.probe())").arg(binary.path).output().expect("run the Wasm ownership probe in Node")
         };
         assert!(
             output.status.success(),
@@ -190,13 +201,16 @@ pub fn main() uses { Console } {
 "#;
     let m = lower(source, PointerWidth::W64);
     let mut vm = Vm::new(&m);
-    let mut jit = LiveSession::new(m.clone(), JitOptions::default().with_verify(true)).unwrap();
-    vm.call_by_name("main", vec![]).unwrap();
-    jit.call_by_name("main", vec![]).unwrap();
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default().with_verify(true))
+        .expect("initialize the verifying JIT");
+    vm.call_by_name("main", vec![])
+        .expect("execute user drops in the VM");
+    jit.call_by_name("main", vec![])
+        .expect("execute user drops in the JIT");
     for output in [vm.take_stdout(), jit.take_stdout()] {
         let mut events = output
             .lines()
-            .map(|line| line.parse::<i32>().unwrap())
+            .map(|line| line.parse::<i32>().expect("parse the numeric drop trace"))
             .collect::<Vec<_>>();
         events.sort_unstable();
         assert_eq!(events, [2, 3, 4, 5, 30, 40], "events: {output:?}");
@@ -213,9 +227,18 @@ pub fn recover() -> i32 {
 "#;
     let m = lower(source, PointerWidth::W64);
     let mut vm = Vm::new(&m);
-    let mut jit = LiveSession::new(m.clone(), JitOptions::default().with_verify(true)).unwrap();
-    assert_eq!(vm.call_by_name("recover", vec![]).unwrap(), Value::I32(7));
-    assert_eq!(jit.call_by_name("recover", vec![]).unwrap(), Value::I32(7));
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default().with_verify(true))
+        .expect("initialize the verifying JIT");
+    assert_eq!(
+        vm.call_by_name("recover", vec![])
+            .expect("execute error recovery in the VM"),
+        Value::I32(7)
+    );
+    assert_eq!(
+        jit.call_by_name("recover", vec![])
+            .expect("execute error recovery in the JIT"),
+        Value::I32(7)
+    );
     assert_eq!((vm.alloc_count, vm.free_count), (1, 1));
     assert_eq!((jit.alloc_count(), jit.drop_count()), (1, 1));
 }
