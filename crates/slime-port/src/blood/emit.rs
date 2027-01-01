@@ -1784,7 +1784,7 @@ impl BloodCtx<'_> {
                 }
             }
             Expr::Match { scrutinee, arms, .. } => {
-                let s = self.render_expr(scrutinee, None);
+                let s = self.match_subject(scrutinee);
                 let is_checked_opt = is_checked_int_expr(scrutinee);
                 let scrut_ty = self.infer_expr_type(scrutinee);
                 self.em.writeln(&format!("match {s} {{"));
@@ -3121,7 +3121,7 @@ impl BloodCtx<'_> {
                 }
             }
             Expr::Match { scrutinee, arms, .. } => {
-                let s = self.render_expr(scrutinee, None);
+                let s = self.match_subject(scrutinee);
                 let ty = self.infer_expr_type(scrutinee);
                 let mut parts = Vec::with_capacity(arms.len());
                 let owned = if expected_ty.is_none() {
