@@ -119,3 +119,13 @@ Initial `gemm_f32_sg128x64` indexed `simdgroup_float8x8 acc[4][4]` in a loop, sp
 3. **Pure Slime host-callable bridge & `slime-gpu` integration:** `packages/tensor` stays pure Slime (zero `crates/slime-gpu` edits while `T05` holds it) and compiles `@cpu_gpu` pointwise kernels cleanly through `slime build`. Calling `gemm_f32_sg64_reg` / `MPSMatrixMultiplication` directly from inside a compiled Slime binary via a typed `slime-gpu` tensor op provider remains follow-up integration work after `T05` merges.
 4. **Full Slime-level `f32`/`f64` matrix/FFT benchmarks & downstream gates:** `tensor_bench.m` exercises C/NEON/Accelerate/Metal/MPS kernels matching `packages/tensor` semantics; `packages/tensor/tests/` proves Slime VM/JIT execution, algebraic laws, stable reductions, CSR, DFT/FFT, solvers, and units. Full downstream scorecard gates (`A01`, `A03`, `A10–A15`, `A19`) and quiet-host 30-block paired trials belong to `Q03`/`M03` and cross-OS CI.
 5. **No `vDSP_imgfir` / `MPSImageConvolution` timing row in this run:** Vendor library comparison covers `cblas_sgemm`, `cblas_dgemm`, `vDSP_DFT_zopD`, and `MPSMatrixMultiplication`; adding `MPSImageConvolution` and `Accelerate` `BNNS` / `vDSP_imgfir` rows is left open.
+
+## Wave 1E Addendum — Additional Apple Vendor Rows & Live Compiled Slime Wasm Dispatch
+
+- **Added live Apple vendor comparison rows in `bench/v008/compute/tensor/tensor_bench.m` (Apple M5 Max, `-Wall -Wextra -Werror`):**
+  - `vdsp_imgfir_512`: `0.2450 ms`, `interior_max_abs_err = 1.78813934e-07`
+  - `mps_image_conv_512`: `0.0274 ms` GPU, `interior_max_abs_err = 0`
+  - `bnns_conv_64x4x8`: `0.0310 ms`, `max_abs_err = 1.1920929e-07`
+- **Added live compiled Slime `@cpu_gpu` Wasm dispatch probe in `bench/v008/compute/tensor/run_bench.sh` (step 6):**
+  - Instantiates compiled `gpu.wasm` (`8,475 B` raw / `5,324 B` gzip) and confirms all 10 exported functions (`tensor_affine_silu`, `tensor_affine_gelu`, `tensor_bias_scale_res_clamp`, `tensor_leaky_relu_affine`, `tensor_swiglu_gate`, `__slime_batch_0..4`).
+- **Verification:** `packages/tensor` **6/6 VM & 6/6 JIT**, `negative_controls: ok`, `verify_independent: ALL CHECKS PASSED` (`numpy_holdout[odd_sliced_NN] max_abs=2.945e-07 l2_rel=9.984e-08`, `host_mjs_contracts: ok`, compile-fail shape & unit probes rejected cleanly).

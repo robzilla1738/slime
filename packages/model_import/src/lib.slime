@@ -7,6 +7,7 @@ pub mod safetensors
 pub mod gguf
 pub mod onnx_lite
 pub mod families
+pub mod infer
 
 pub use error.{ImportErrorKind, ImportError, import_err}
 pub use safetensors.{SafeDtype, SafeTensorEntry, SafeTensorsHeader, parse_safetensors}
@@ -15,4 +16,8 @@ pub use onnx_lite.{OnnxTensorInfo, OnnxGraphInfo, parse_onnx_model}
 pub use families.{
     ModelFamily, LlamaSpec, Gpt2Spec, VitSpec,
     validate_llama_safetensors, validate_gpt2_gguf, validate_vit_onnx,
+}
+pub use infer.{
+    decode_f16_le, safetensors_load_f32, gguf_load_tensor_f32,
+    onnx_load_initializer_f32, imported_linear_relu_forward,
 }

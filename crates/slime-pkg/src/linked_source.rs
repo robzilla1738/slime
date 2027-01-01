@@ -7,7 +7,7 @@ use std::path::Path;
 use slime_diagnostics::{Diagnostic, FileId, SourceMap, Span};
 use slime_hir::ModuleScopes;
 use slime_syntax::{
-    ast::{Ident, Item, ItemKind, Module},
+    ast::{AttrArg, Attribute, BinaryOp, Expr, ExprKind, Ident, Item, ItemKind, Module},
     parse_ast_with_edition, Edition,
 };
 
@@ -516,7 +516,7 @@ impl Unit<'_> {
                         continue;
                     }
                     let child_dir = directory.join(&child);
-                    let (body, child_span) = if let Some(items) = m.body {
+                    let (mut body, child_span) = if let Some(items) = m.body {
                         (items, item.span)
                     } else {
                         let candidates = [
@@ -548,6 +548,13 @@ impl Unit<'_> {
                         let parsed = self.linker.parse_file(self.pkg, path, source, self.sources);
                         (parsed.items, parsed.span)
                     };
+                    if let Some(outer_when) = mod_when_expr(&item.attrs) {
+                        for sub in &mut body {
+                            if !matches!(sub.kind, ItemKind::Use(_) | ItemKind::Capability(_) | ItemKind::Error(_)) {
+                                attach_outer_when(&mut sub.attrs, &outer_when);
+                            }
+                        }
+                    }
                     modules.insert(child.clone(), public);
                     self.collect(
                         body,
@@ -989,5 +996,78 @@ impl ResolvedPackage {
             imports: unit.imports,
             diagnostics: resolver.diagnostics,
         }
+    }
+}
+
+fn mod_when_expr(attrs: &[Attribute]) -> Option<Expr> {
+    let mut acc: Option<Expr> = None;
+    for attr in attrs {
+        if attr.name.name != "when" || !attr.has_parens || attr.args.len() != 1 {
+            continue;
+        }
+        let arg = &attr.args[0];
+        if arg.name.is_some() || arg.op.is_some() {
+            continue;
+        }
+        acc = Some(match acc {
+            Some(lhs) => {
+                let span = lhs.span;
+                Expr {
+                    kind: ExprKind::Binary {
+                        op: BinaryOp::And,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(arg.value.clone()),
+                    },
+                    span,
+                }
+            }
+            None => arg.value.clone(),
+        });
+    }
+    acc
+}
+
+fn attach_outer_when(attrs: &mut Vec<Attribute>, outer: &Expr) {
+    let when_indices: Vec<usize> = attrs
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.name.name == "when")
+        .map(|(idx, _)| idx)
+        .collect();
+    match when_indices.as_slice() {
+        [] => attrs.push(Attribute {
+            name: Ident {
+                name: "when".to_owned(),
+                span: outer.span,
+            },
+            args: vec![AttrArg {
+                name: None,
+                op: None,
+                value: outer.clone(),
+                span: outer.span,
+            }],
+            has_parens: true,
+            span: outer.span,
+        }),
+        [idx] => {
+            let attr = &mut attrs[*idx];
+            if attr.has_parens
+                && attr.args.len() == 1
+                && attr.args[0].name.is_none()
+                && attr.args[0].op.is_none()
+            {
+                let inner = attr.args[0].value.clone();
+                let span = inner.span;
+                attr.args[0].value = Expr {
+                    kind: ExprKind::Binary {
+                        op: BinaryOp::And,
+                        lhs: Box::new(outer.clone()),
+                        rhs: Box::new(inner),
+                    },
+                    span,
+                };
+            }
+        }
+        _ => {}
     }
 }

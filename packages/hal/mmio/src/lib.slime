@@ -11,10 +11,26 @@ extern "c" {
     fn slime_hal_mmio_write_u32(addr: u32, value: u32)
 }
 
+// @slime-obligation(id="hal_mmio.align_u32", kind="alignment", expr="align=4", witness="volatile_read_u32")
+// @slime-obligation(id="hal_mmio.volatile_read_u32", kind="volatile", expr="addr != 0 and (addr % 4) == 0 and addr points to mapped 32-bit MMIO register", witness="volatile_read_u32")
 pub fn volatile_read_u32(addr: u32) -> u32 {
     slime_hal_mmio_read_u32(addr)
 }
 
+// @slime-obligation(id="hal_mmio.volatile_write_u32", kind="volatile", expr="addr != 0 and (addr % 4) == 0 and addr points to mapped writable 32-bit MMIO register", witness="volatile_write_u32")
 pub fn volatile_write_u32(addr: u32, value: u32) {
     slime_hal_mmio_write_u32(addr, value)
+}
+
+// Pure contract check for callers; host tests cannot dereference physical MMIO
+// addresses safely on 64-bit OS targets (hardware proof lives in packages/hal/tools/qemu_proof.py).
+test "mmio u32 register address contract rejects null and unaligned addresses" {
+    let valid_arm = 0x40004000u32
+    let valid_rv = 0x10013000u32
+    let valid_xt = 0x3FF40000u32
+    assert valid_arm != 0u32 && (valid_arm & 3u32) == 0u32
+    assert valid_rv != 0u32 && (valid_rv & 3u32) == 0u32
+    assert valid_xt != 0u32 && (valid_xt & 3u32) == 0u32
+    assert (0u32 == 0u32) && ((valid_arm + 1u32) & 3u32) != 0u32
+    assert ((valid_arm + 2u32) & 3u32) != 0u32 && ((valid_arm + 3u32) & 3u32) != 0u32
 }

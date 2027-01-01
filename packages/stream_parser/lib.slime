@@ -19,3 +19,12 @@ fn scan(data: [u8], split: usize) -> Result<usize, JsonError> {
 pub fn count_events(data: [u8], split: usize) -> usize {
     match scan(data, split) { Ok(n) => n, Err(_) => 0usize }
 }
+
+test "count_events matches split and unsplit valid json and rejects invalid" {
+    let payload = "{\"a\":1,\"b\":[2,3]}".as_bytes()
+    let whole = count_events(payload, payload.len() + 1usize)
+    let split = count_events(payload, 5usize)
+    assert whole > 0usize
+    assert split == whole
+    assert count_events("{bad".as_bytes(), 2usize) == 0usize
+}

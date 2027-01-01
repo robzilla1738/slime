@@ -556,7 +556,7 @@ impl LspServer {
         // even when the workspace only indexes its entry point.
         let edition = file_uri_to_path(uri)
             .and_then(|path| slime_pkg::Manifest::source_edition(&path).ok())
-            .unwrap_or_default();
+            .unwrap_or(slime_syntax::Edition::V05);
         let rep = self.db.set_file_with_edition(uri, text, self.target, edition);
         update_index(self.line_indexes.get_mut(), rep.file);
         vec![self.publish_diagnostics_for_uri(uri)]
@@ -783,7 +783,7 @@ impl LspServer {
         } else {
             // Loose files and recovered syntax still need a local outline.
             let mut db = SlimeDb::new();
-            let edition = slime_pkg::Manifest::source_edition(&path).unwrap_or_default();
+            let edition = slime_pkg::Manifest::source_edition(&path).unwrap_or(slime_syntax::Edition::V05);
             let file = db.set_file_with_edition(uri, text, self.target, edition).file;
             let diagnostics = report.map_or_else(|| db.diagnostics(file), |r| r.diagnostics);
             (diagnostics, db.document_symbols(file))

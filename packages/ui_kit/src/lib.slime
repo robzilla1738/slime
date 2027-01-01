@@ -532,3 +532,70 @@ pub fn uikit_replay_event(buf: [u32], index: u32, field: u32) -> u32 {
 
 @export
 pub fn uikit_replay_compare(a: [u32], b: [u32]) -> u32 { replay.replay_compare_impl(a, b) }
+
+test "ui ledger init validates bounds" {
+    assert ui_words(0u32) == 0u32
+    assert ui_words(1000001u32) == 0u32
+    assert ui_words(4u32) == 396u32
+    let mut state: [u32; 396] = [0u32; 396]
+    assert ui_init(mut state, 4u32) == 1u32
+    assert state[1] == 4u32
+    assert state[2] == 1u32
+}
+
+test "easing and spring reduced motion match exact values" {
+    assert uikit_ease_out_cubic(0.0f32) == 0.0f32
+    assert uikit_ease_out_cubic(0.5f32) == 0.875f32
+    assert uikit_ease_out_cubic(1.0f32) == 1.0f32
+    assert uikit_ease_in_out_cubic(0.0f32) == 0.0f32
+    assert uikit_ease_in_out_cubic(0.5f32) == 0.5f32
+    assert uikit_ease_in_out_cubic(1.0f32) == 1.0f32
+
+    let mut out: [f32; 3] = [0.0f32; 3]
+    assert uikit_spring_step(0.0f32, 5.0f32, 100.0f32, 120.0f32, 14.0f32, 16000u32, 1u32, mut out) == 1u32
+    assert out[0] == 100.0f32
+    assert out[1] == 0.0f32
+    assert out[2] == 1.0f32
+}
+
+test "charts and validation compute expected geometry and error codes" {
+    let vals: [f32; 3] = [2.0f32, 4.0f32, 6.0f32]
+    let mut rects: [f32; 18] = [0.0f32; 18]
+    let mut stats: [f32; 4] = [0.0f32; 4]
+    assert uikit_chart_bars(vals, 120.0f32, 60.0f32, 0.0f32, 0u32, 1u32, mut rects, mut stats) == 3u32
+    assert stats[0] == 2.0f32
+    assert stats[1] == 6.0f32
+    assert stats[2] == 12.0f32
+    assert stats[3] == 4.0f32
+    assert rects[11] == 1.0f32
+
+    let mut pts: [f32; 6] = [0.0f32; 6]
+    assert uikit_chart_line(vals, 100.0f32, 50.0f32, 0.0f32, mut pts) == 3u32
+    assert pts[0] == 0.0f32
+    assert pts[4] == 100.0f32
+
+    let mut counts: [u32; 2] = [0u32; 2]
+    assert uikit_chart_histogram(vals, 2u32, 0.0f32, 8.0f32, mut counts) == 2u32
+    assert counts[0] == 1u32
+    assert counts[1] == 2u32
+
+    assert uikit_validate_int("".as_bytes(), 0i32, 10i32, 1u32) == 1u32
+    assert uikit_validate_int("".as_bytes(), 0i32, 10i32, 0u32) == 0u32
+    assert uikit_validate_int("7".as_bytes(), 0i32, 10i32, 1u32) == 0u32
+}
+
+test "search and replay journal detect matches and tampering" {
+    let hay = "AlphaBetaGamma".as_bytes()
+    let offs: [u32; 4] = [0u32, 5u32, 9u32, 14u32]
+    let mut hits: [u32; 3] = [0u32; 3]
+    assert uikit_search_packed(hay, offs, 3u32, "beta".as_bytes(), 0u32, mut hits) == 1u32
+    assert hits[0] == 1u32
+
+    let mut j: [u32; 26] = [0u32; 26]
+    assert uikit_replay_words(2u32) == 26u32
+    assert uikit_replay_init(mut j, 42u32, 2u32, 1u32, 2u32) == 1u32
+    assert uikit_replay_push(mut j, 16u32, 1u32, 9u32, 0u32, 0u32, 0u32, 0u32) == 1u32
+    assert uikit_replay_validate(j) == 1u32
+    j[10] = 999u32
+    assert uikit_replay_validate(j) == 0u32
+}
