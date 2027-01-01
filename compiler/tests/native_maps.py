@@ -54,10 +54,14 @@ class Ordered(unittest.TestCase):
         """)
 
     def test_library(self):
-        for module in ("map", "set"):
+        expected = {
+            "map": ["ordered index wraps a cluster and compacts at a quarter empty", "map keys and values"],
+            "set": ["set algebra methods"],
+        }
+        for module, names in expected.items():
             with self.subTest(module=module):
                 report = self.compare(Path("std") / (module + ".slime"))
-                self.assertEqual([row[1] for row in report], [True])
+                self.assertEqual([row[:2] for row in report], [(name, True) for name in names])
 
 
 if __name__ == "__main__":
