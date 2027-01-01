@@ -8,8 +8,8 @@ type_projection_version = 1
 [[package]]
 name = "media"
 version = "0.1.0"
-source = "sha256:b424e2ff7cea7789d486319aa41677a03dada75b1bb11be585e5dc7ec370c347"
-sha256 = "b424e2ff7cea7789d486319aa41677a03dada75b1bb11be585e5dc7ec370c347"
+source = "sha256:a6f30a7b7538b89caa3a38286b3149c4c62ec571045deeb7fbec34f99fd7ca78"
+sha256 = "a6f30a7b7538b89caa3a38286b3149c4c62ec571045deeb7fbec34f99fd7ca78"
 dependencies = []
 origin = "path"
 slime = ">=0.0.10"
@@ -18,8 +18,8 @@ license = "MIT OR Apache-2.0"
 [[package]]
 name = "media_cli"
 version = "0.1.0"
-source = "sha256:71e89e628f5bcf7afb7c8436b71a97aac9acc7441803a91f1a4a101990313943"
-sha256 = "71e89e628f5bcf7afb7c8436b71a97aac9acc7441803a91f1a4a101990313943"
+source = "sha256:6d83888249f713c01d169a5336f74d97ddefa0945ce671a66653b31a0abe6949"
+sha256 = "6d83888249f713c01d169a5336f74d97ddefa0945ce671a66653b31a0abe6949"
 dependencies = ["media"]
 capabilities = ["Console", "Fs", "Process"]
 origin = "path"

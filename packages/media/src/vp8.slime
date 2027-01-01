@@ -252,6 +252,9 @@ impl Vp8Bool {
             self.pos += 1usize
             return v
         }
+        // One lookahead byte may cross the partition boundary. Count
+        // synthetic reads so a truncated stream cannot decode as zeroes.
+        self.pos += 1usize
         0u32
     }
 
@@ -817,8 +820,6 @@ fn vp8_filter_mb(mut y_plane: Vec<u8>, mut u_plane: Vec<u8>, mut v_plane: Vec<u8
     let hev_thr = if !key && level >= 40i32 { 3i32 } else if level >= 40i32 || (!key && level >= 20i32) { 2i32 } else if level >= 15i32 { 1i32 } else { 0i32 }
     let mb_lim = (level + 2i32) * 2i32 + ilim
     let sub_lim = level * 2i32 + ilim
-    let s_mb_lim = mb_lim
-    let s_sub_lim = level * 2i32 + ilim
     let x0 = mbx * 16usize
     let y0 = mby * 16usize
     // Vertical edges (Y)
@@ -826,7 +827,7 @@ fn vp8_filter_mb(mut y_plane: Vec<u8>, mut u_plane: Vec<u8>, mut v_plane: Vec<u8
         let mut r = 0usize
         while r < 16usize {
             let b = (y0 + r) * sy + x0
-            vp8_filter_edge(mut y_plane, b - 4usize, b - 3usize, b - 2usize, b - 1usize, b, b + 1usize, b + 2usize, b + 3usize, simple, if simple { s_mb_lim } else { mb_lim }, ilim, hev_thr, true)
+            vp8_filter_edge(mut y_plane, b - 4usize, b - 3usize, b - 2usize, b - 1usize, b, b + 1usize, b + 2usize, b + 3usize, simple, mb_lim, ilim, hev_thr, true)
             r += 1usize
         }
     }
@@ -837,7 +838,7 @@ fn vp8_filter_mb(mut y_plane: Vec<u8>, mut u_plane: Vec<u8>, mut v_plane: Vec<u8
             let mut r = 0usize
             while r < 16usize {
                 let b = (y0 + r) * sy + ex
-                vp8_filter_edge(mut y_plane, b - 4usize, b - 3usize, b - 2usize, b - 1usize, b, b + 1usize, b + 2usize, b + 3usize, simple, if simple { s_sub_lim } else { sub_lim }, ilim, hev_thr, false)
+                vp8_filter_edge(mut y_plane, b - 4usize, b - 3usize, b - 2usize, b - 1usize, b, b + 1usize, b + 2usize, b + 3usize, simple, sub_lim, ilim, hev_thr, false)
                 r += 1usize
             }
             k += 1usize
@@ -848,7 +849,7 @@ fn vp8_filter_mb(mut y_plane: Vec<u8>, mut u_plane: Vec<u8>, mut v_plane: Vec<u8
         let mut c = 0usize
         while c < 16usize {
             let b = y0 * sy + x0 + c
-            vp8_filter_edge(mut y_plane, b - 4usize * sy, b - 3usize * sy, b - 2usize * sy, b - sy, b, b + sy, b + 2usize * sy, b + 3usize * sy, simple, if simple { s_mb_lim } else { mb_lim }, ilim, hev_thr, true)
+            vp8_filter_edge(mut y_plane, b - 4usize * sy, b - 3usize * sy, b - 2usize * sy, b - sy, b, b + sy, b + 2usize * sy, b + 3usize * sy, simple, mb_lim, ilim, hev_thr, true)
             c += 1usize
         }
     }
@@ -859,7 +860,7 @@ fn vp8_filter_mb(mut y_plane: Vec<u8>, mut u_plane: Vec<u8>, mut v_plane: Vec<u8
             let mut c = 0usize
             while c < 16usize {
                 let b = ey * sy + x0 + c
-                vp8_filter_edge(mut y_plane, b - 4usize * sy, b - 3usize * sy, b - 2usize * sy, b - sy, b, b + sy, b + 2usize * sy, b + 3usize * sy, simple, if simple { s_sub_lim } else { sub_lim }, ilim, hev_thr, false)
+                vp8_filter_edge(mut y_plane, b - 4usize * sy, b - 3usize * sy, b - 2usize * sy, b - sy, b, b + sy, b + 2usize * sy, b + 3usize * sy, simple, sub_lim, ilim, hev_thr, false)
                 c += 1usize
             }
             k += 1usize
@@ -1690,6 +1691,17 @@ fn decode_picture(payload: [u8], mut state: Vp8State) -> Result<usize, MediaErro
         mby += 1usize
     }
 
+    if b0.pos > b0.end + 1usize {
+        return Err(media_err(.Truncated, p0_end, 731u32))
+    }
+    pi = 0usize
+    while pi < num_parts {
+        if part_dec[pi].pos > part_dec[pi].end + 1usize {
+            return Err(media_err(.Truncated, part_data_start, 732u32))
+        }
+        pi += 1usize
+    }
+
     // Loop filter pass (Section 15)
     mby = 0usize
     while mby < mb_rows {
@@ -1780,6 +1792,67 @@ fn append_plane(mut pixels: Vec<u8>, src: [u8], stride: usize, width: usize, hei
     }
 }
 
+/// A VP8 payload in a bounded input buffer. Offsets exclude container metadata.
+@copy
+pub struct Vp8Packet {
+    pub start: usize,
+    pub end: usize,
+    pub invisible: bool,
+}
+
+/// Decode one fixed-resolution track. Packet offsets must be in decoding
+/// order and non-overlapping. Hidden pictures update the same reference state.
+pub fn decode_vp8_packets(data: [u8], packets: [Vp8Packet], width: u32, height: u32,
+                          limits: MediaLimits) -> Result<Vp8Video, MediaError> {
+    if data.len() > limits.max_input_bytes || packets.len() > limits.max_frames ||
+       packets.len() > limits.max_chunks {
+        return Err(media_err(.LimitExceeded, 0usize, 720u32))
+    }
+    if width == 0u32 || height == 0u32 || width > 16383u32 || height > 16383u32 {
+        return Err(media_err(.InvalidDimensions, 0usize, 725u32))
+    }
+    let area = width.to_u64() * height.to_u64()
+    if width > limits.max_width || height > limits.max_height || area > limits.max_pixels {
+        return Err(media_err(.LimitExceeded, 0usize, 726u32))
+    }
+    let w = width.to_usize()
+    let h = height.to_usize()
+    let cw = (w + 1usize) / 2usize
+    let ch = (h + 1usize) / 2usize
+    let frame_size = w * h + 2usize * cw * ch
+    let sy = ((w + 15usize) / 16usize) * 16usize
+    let mut visible = 0usize
+    let mut pos = 0usize
+    let mut i = 0usize
+    while i < packets.len() {
+        let packet = packets[i]
+        if packet.start < pos || packet.end > data.len() || packet.end.saturating_sub(packet.start) < 3usize {
+            return Err(media_err(.InvalidData, packet.start, 728u32))
+        }
+        if !packet.invisible && data[packet.start] & 16u8 != 0u8 { visible += 1usize }
+        pos = packet.end
+        i += 1usize
+    }
+    if visible == 0usize { return Err(media_err(.InvalidData, pos, 730u32)) }
+    if visible > limits.max_output_bytes / frame_size {
+        return Err(media_err(.LimitExceeded, pos, 729u32))
+    }
+    let mut state = initial_state(width, height)
+    let mut pixels: Vec<u8> = Vec.with_capacity(visible * frame_size)
+    i = 0usize
+    while i < packets.len() {
+        let packet = packets[i]
+        let slot = decode_picture(data[packet.start..packet.end], mut state)?
+        if !packet.invisible && data[packet.start] & 16u8 != 0u8 {
+            append_plane(mut pixels, state.frames[slot].y.as_slice(), sy, w, h)
+            append_plane(mut pixels, state.frames[slot].u.as_slice(), sy / 2usize, cw, ch)
+            append_plane(mut pixels, state.frames[slot].v.as_slice(), sy / 2usize, cw, ch)
+        }
+        i += 1usize
+    }
+    Ok(Vp8Video { width: width, height: height, frame_count: visible, pixels: pixels })
+}
+
 /// Decodes fixed-resolution VP8 video in an IVF stream. Hidden prediction
 /// frames update the reference buffers but are not returned to the caller.
 pub fn decode_vp8_ivf(data: [u8], limits: MediaLimits) -> Result<Vp8Video, MediaError> {
@@ -1796,49 +1869,23 @@ pub fn decode_vp8_ivf(data: [u8], limits: MediaLimits) -> Result<Vp8Video, Media
     }
     let width = read_u16_le(data, 12usize)?.to_u32()
     let height = read_u16_le(data, 14usize)?.to_u32()
-    if width == 0u32 || height == 0u32 || width > 16383u32 || height > 16383u32 {
-        return Err(media_err(.InvalidDimensions, 12usize, 725u32))
-    }
-    let area = width.to_u64() * height.to_u64()
-    if width > limits.max_width || height > limits.max_height || area > limits.max_pixels {
-        return Err(media_err(.LimitExceeded, 12usize, 726u32))
-    }
-    let w = width.to_usize()
-    let h = height.to_usize()
-    let cw = (w + 1usize) / 2usize
-    let ch = (h + 1usize) / 2usize
-    let frame_size = w * h + 2usize * cw * ch
-    let sy = ((w + 15usize) / 16usize) * 16usize
     let expected = read_u32_le(data, 24usize)?.to_usize()
+    let mut packets: Vec<Vp8Packet> = Vec.new()
     let mut pos = 32usize
-    let mut packets = 0usize
-    let mut visible = 0usize
-    let mut state = initial_state(width, height)
-    let mut pixels: Vec<u8> = Vec.new()
     while pos < data.len() {
-        if packets >= limits.max_frames || packets >= limits.max_chunks || frame_size > limits.max_output_bytes {
+        if packets.len() >= limits.max_frames || packets.len() >= limits.max_chunks {
             return Err(media_err(.LimitExceeded, pos, 727u32))
         }
         let n = read_u32_le(data, pos)?.to_usize()
         pos = checked_add_usize(pos, 12usize, pos)?
         let end = checked_add_usize(pos, n, pos)?
         if end > data.len() || n < 3usize { return Err(media_err(.Truncated, pos, 728u32)) }
-        let show = data[pos] & 16u8 != 0u8
-        if show && pixels.len() > limits.max_output_bytes - frame_size {
-            return Err(media_err(.LimitExceeded, pos, 729u32))
-        }
-        let slot = decode_picture(data[pos..end], mut state)?
-        if show {
-            append_plane(mut pixels, state.frames[slot].y.as_slice(), sy, w, h)
-            append_plane(mut pixels, state.frames[slot].u.as_slice(), sy / 2usize, cw, ch)
-            append_plane(mut pixels, state.frames[slot].v.as_slice(), sy / 2usize, cw, ch)
-            visible += 1usize
-        }
-        packets += 1usize
+        packets.push(Vp8Packet { start: pos, end: end, invisible: false })
         pos = end
     }
-    if visible == 0usize || (expected != 0usize && expected != 4294967295usize && visible != expected) {
+    let video = decode_vp8_packets(data, packets.as_slice(), width, height, limits)?
+    if expected != 0usize && expected != 4294967295usize && video.frame_count != expected {
         return Err(media_err(.InvalidData, pos, 730u32))
     }
-    Ok(Vp8Video { width: width, height: height, frame_count: visible, pixels: pixels })
+    Ok(video)
 }

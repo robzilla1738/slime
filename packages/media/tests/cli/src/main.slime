@@ -14,7 +14,7 @@ use media.flac.{decode_flac, probe_flac}
 use media.mp3.{decode_mp3, probe_mp3}
 use media.opus.{decode_opus_ogg, probe_opus_ogg}
 use media.vp8.{decode_vp8_ivf}
-use media.video.{probe_mp4, probe_webm, probe_avi}
+use media.video.{probe_mp4, probe_webm, probe_avi, decode_webm_vp8}
 use media.deflate.{inflate_zlib_limited}
 
 fn err_name(k: MediaErrorKind) -> str {
@@ -447,8 +447,9 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if cmd == "vp8-ivf" && Process.arg_count() >= 4u32 {
-        match decode_vp8_ivf(sl, lim) {
+    if (cmd == "vp8-ivf" || cmd == "webm-vp8") && Process.arg_count() >= 4u32 {
+        let decoded = if cmd == "vp8-ivf" { decode_vp8_ivf(sl, lim) } else { decode_webm_vp8(sl, lim) }
+        match decoded {
             Ok(video) => {
                 if !write_all_bytes(Process.arg(3u32), video.pixels.as_slice()) { return 2i32 }
                 print_img_ok(video.width, video.height)
