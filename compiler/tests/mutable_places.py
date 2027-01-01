@@ -17,6 +17,7 @@ class MutablePlaces(unittest.TestCase):
                 struct Cell { left: i32, right: i32 }
                 struct Row { items: [Cell; 2] }
                 struct Wrapper { cell: Cell }
+                struct Buffer { slots: [i32; 2], count: i32 }
                 fn set(mut x: i32, mut y: i32) { x = 11i32; y = 22i32 }
                 fn step(mut value: i32) -> i32 {
                     value += 5i32
@@ -78,6 +79,29 @@ class MutablePlaces(unittest.TestCase):
             println(w.cell.left)
             println(w.cell.right)
         """, "11\n22\n")
+
+    def test_index_and_sibling(self):
+        self.compare("""
+            let mut buf = Buffer { slots: [1i32, 2i32], count: 3i32 }
+            set(mut buf.slots[index()], mut buf.count)
+            println(buf.slots[1usize])
+            println(buf.count)
+            set(mut buf.slots[0usize], mut buf.slots[1usize])
+            println(buf.slots[0usize])
+            println(buf.slots[1usize])
+        """, "99\n11\n22\n11\n22\n")
+
+    def test_same_dynamic_index_different_fields(self):
+        self.compare("""
+            let mut row = Row { items: [
+                Cell { left: 1i32, right: 2i32 },
+                Cell { left: 3i32, right: 4i32 },
+            ] }
+            let i = 1usize
+            set(mut row.items[i].left, mut row.items[index()].right)
+            println(row.items[i].left)
+            println(row.items[i].right)
+        """, "99\n11\n22\n")
 
     def test_index_compound(self):
         self.compare("""

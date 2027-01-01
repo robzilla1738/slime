@@ -110,6 +110,23 @@ class CopyBounds(unittest.TestCase):
         self.check(program.replace("BODY", "set(mut p.x, mut p.x)"), "E0405")
         self.check(program.replace("BODY", "edit(mut p, mut p.y)"), "E0405")
 
+    def test_overlapping_indices(self):
+        program = """
+            struct Row { data: [i32; 3], next: [i32; 3] }
+            fn set(mut x: i32, mut y: i32) {}
+            fn f(mut p: Row, i: usize, j: usize) { set(mut p.data[A], mut p.B) }
+        """
+        for left, right, expected in [
+            ("i", "next[i]", None),
+            ("2usize", "data[0x1usize]", None),
+            ("0b1usize", "data[1usize]", "E0405"),
+            ("1usize", "data[1usize]", "E0405"),
+            ("i", "data[j]", "E0405"),
+            ("i", "data[2usize]", "E0405"),
+        ]:
+            with self.subTest(left=left, right=right):
+                self.check(program.replace("[A]", "[" + left + "]").replace(".B", "." + right), expected)
+
     def test_distinct_struct_fields(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             root = Path(work)
