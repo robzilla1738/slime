@@ -97,17 +97,18 @@ pub struct Plane {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<u8>,
+    pub slice_top: usize,
     done: Vec<u8>,
 }
 
 impl Plane {
     pub fn create(width: usize, height: usize) -> Plane {
-        Plane { width: width, height: height, pixels: alloc_zeroed_bytes(width * height),
+        Plane { slice_top: 0usize, width: width, height: height, pixels: alloc_zeroed_bytes(width * height),
                 done: alloc_zeroed_bytes(width * height / 16usize) }
     }
 
     fn pixel(self, x: usize, y: usize) -> i32 {
-        if x >= self.width || y >= self.height || self.done[(y / 4usize) * (self.width / 4usize) + x / 4usize] == 0u8 {
+        if y < self.slice_top || x >= self.width || y >= self.height || self.done[(y / 4usize) * (self.width / 4usize) + x / 4usize] == 0u8 {
             return -1i32
         }
         self.pixels[y * self.width + x].to_i32()

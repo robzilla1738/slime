@@ -13,6 +13,7 @@ pub struct Sequence {
     pub top: usize,
     pub visible_w: usize,
     pub visible_h: usize,
+    pub slice_top: usize,
     pub min_cu: usize,
     pub ctu: usize,
     pub min_tu: usize,
@@ -154,6 +155,14 @@ impl Lists {
                 col_list: 0usize, col_index: 0usize, zero_l1: false }
     }
 
+    pub fn same_set(self, other: Lists) -> bool {
+        if self.total != other.total || self.used != other.used { return false }
+        for i in 0usize..self.total {
+            if self.kept[i] != other.kept[i] || self.active[i] != other.active[i] { return false }
+        }
+        true
+    }
+
     fn read_set(mut self, mut b: Bits, sets: [ShortSet]) -> Result<(), MediaError> {
         let selected = if b.flag() {
             let mut bits = 0u32
@@ -248,7 +257,8 @@ pub struct Params {
     offsets: bool,
     pub bypass: bool,
     pub wavefront: bool,
-    across: bool,
+    pub across: bool,
+    dependent: bool,
     override_filter: bool,
     pub deblock: bool,
     pub beta: i32,
@@ -383,7 +393,7 @@ pub fn sequence(mut b: Bits, video: u32, limits: MediaLimits, mut sets: Vec<Shor
     if (b.flag() && !vui(mut b)) || b.flag() || !b.finish() {
         return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1948u32))
     }
-    Ok(Sequence { id: sps, width: w.to_usize(), height: h.to_usize(), left: left.to_usize(), top: top.to_usize(),
+    Ok(Sequence { slice_top: 0usize, id: sps, width: w.to_usize(), height: h.to_usize(), left: left.to_usize(), top: top.to_usize(),
                   visible_w: (w - left - right).to_usize(), visible_h: (h - top - bottom).to_usize(),
                   min_cu: min_cu.to_usize(), ctu: ctu.to_usize(), min_tu: min_tu.to_usize(), max_tu: max_tu.to_usize(),
                   temporal: temporal, poc_bits: poc_bits, amp: amp, inter_depth: inter.to_usize(),
@@ -398,7 +408,7 @@ fn valid(qp: i32, cb: i32, cr: i32, beta: i32, tc: i32) -> bool {
 pub fn params(mut b: Bits, seq: Sequence, enabled: bool, mut scaling: Vec<Scaling>) -> Result<Params, MediaError> {
     let id = b.ue()
     if id > 63u32 || b.ue() != seq.id { return Err(media_err(.InvalidHeader, 0usize, 1949u32)) }
-    b.flag()
+    let dependent = b.flag()
     let output = b.flag()
     let extra = b.read(3u32)
     let hide = b.flag()
@@ -442,19 +452,30 @@ pub fn params(mut b: Bits, seq: Sequence, enabled: bool, mut scaling: Vec<Scalin
     if parallel > seq.ctu || b.flag() || b.flag() || !b.finish() {
         return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1953u32))
     }
-    Ok(Params { init: init, l0: l0, weighted: weighted, constrained: constrained, parallel: parallel, modify: modify,
+    Ok(Params { dependent: dependent, init: init, l0: l0, weighted: weighted, constrained: constrained, parallel: parallel, modify: modify,
                 table: 0usize, poc: 0u32, temporal: false, merge_count: 0usize, l1: l1, weight_b: weight_b, bi: false,
                 id: id, output: output, extra: extra, hide: hide, qp: qp, skip: skip, delta: delta,
                 group: seq.ctu - depth, filter_cb: cb, filter_cr: cr, cb: cb, cr: cr, offsets: offsets, bypass: bypass, wavefront: wavefront, across: across,
                 override_filter: override_filter, deblock: deblock, beta: beta, tc: tc, sao_y: false, sao_c: false })
 }
 
-pub fn slice_header(mut b: Bits, seq: Sequence, params: Params, idr: bool, cra: bool, sets: [ShortSet], mut lists: Lists) -> Result<(Params, Vec<usize>), MediaError> {
-    if !b.flag() { return Err(media_err(.UnsupportedFeature, 0usize, 1954u32)) }
+pub fn slice_header(mut b: Bits, seq: Sequence, params: Params, idr: bool, cra: bool, row: usize,
+                    sets: [ShortSet], mut lists: Lists) -> Result<(Params, Vec<usize>), MediaError> {
+    let n = 1usize << seq.ctu.to_u32()
+    let cols = (seq.width + n - 1usize) / n
+    let rows = (seq.height + n - 1usize) / n
+    if b.flag() != (row == 0usize) { return Err(media_err(.InvalidHeader, 0usize, 1954u32)) }
     if idr || cra { b.flag() }
-    if b.ue() != params.id || b.read(params.extra) != 0u32 {
-        return Err(media_err(.InvalidHeader, b.pos / 8usize, 1955u32))
+    if b.ue() != params.id { return Err(media_err(.InvalidHeader, b.pos / 8usize, 1955u32)) }
+    if row > 0usize {
+        if params.dependent && b.flag() { return Err(media_err(.UnsupportedFeature, 0usize, 2075u32)) }
+        let mut width = 0u32
+        while (1usize << width) < cols * rows { width += 1u32 }
+        if b.read(width).to_usize() != row * cols {
+            return Err(media_err(.InvalidHeader, b.pos / 8usize, 2076u32))
+        }
     }
+    if b.read(params.extra) != 0u32 { return Err(media_err(.InvalidHeader, b.pos / 8usize, 1955u32)) }
     let kind = b.ue()
     if kind > 2u32 || ((idr || cra) && kind != 2u32) || (params.output && !b.flag()) {
         return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1955u32))
@@ -503,12 +524,11 @@ pub fn slice_header(mut b: Bits, seq: Sequence, params: Params, idr: bool, cra: 
         p.tc = 0i32
         if p.deblock { p.beta = 2i32 * b.se(); p.tc = 2i32 * b.se() }
     }
-    if p.across && (p.sao_y || p.sao_c || p.deblock) { b.flag() }
+    if p.across && (p.sao_y || p.sao_c || p.deblock) { p.across = b.flag() }
     let mut entries: Vec<usize> = Vec.new()
     if p.wavefront {
         let count = b.ue().to_usize()
-        let ctu = 1usize << seq.ctu.to_u32()
-        if count != (seq.height - 1usize) / ctu {
+        if count >= rows - row {
             return Err(media_err(.InvalidHeader, b.pos / 8usize, 1976u32))
         }
         if count > 0usize {
