@@ -1,0 +1,53 @@
+//! Split bytes into eight bit planes from most significant to least significant, MSB first within each byte. The input length must be divisible by eight. Both functions return bytes written. Discard partial output on error.
+
+@copy
+pub enum BitPlaneError {
+    InvalidShape,
+    Capacity,
+}
+
+@no_alloc
+fn transform(src: [u8], inverse: bool, mut dst: [u8]) -> Result<usize, BitPlaneError> {
+    if src.len()%8usize != 0usize { return Err(.InvalidShape) }
+    if dst.len() < src.len() { return Err(.Capacity) }
+    let stride = src.len()/8usize
+    for block in 0usize..stride {
+        for lane in 0usize..8usize {
+            let mut value = 0u32
+            for j in 0usize..8usize {
+                let at = if inverse { j*stride + block } else { block*8usize + j }
+                let bit = (src[at].to_u32() >> (7u32-lane.to_u32())) & 1u32
+                value = value*2u32 + bit
+            }
+            let pos = if inverse { block*8usize + lane } else { lane*stride + block }
+            dst[pos] = value.to_u8()
+        }
+    }
+    Ok(src.len())
+}
+
+@no_alloc
+pub fn encode(src: [u8], mut dst: [u8]) -> Result<usize, BitPlaneError> {
+    transform(src, false, mut dst)
+}
+
+@no_alloc
+pub fn decode(src: [u8], mut dst: [u8]) -> Result<usize, BitPlaneError> {
+    transform(src, true, mut dst)
+}
+
+test "example" {
+    let mut planes = [0u8; 8]
+    let mut data = [0u8; 8]
+    assert encode([128u8; 8], mut planes)? == 8usize
+    assert planes[0usize] == 255u8
+    assert decode(planes, mut data)? == 8usize
+    assert data[7usize] == 128u8
+}
+
+test "boundaries" {
+    let mut buf = [0u8; 8]
+    assert encode([1u8; 7], mut buf).is_err()
+    assert decode([0u8; 16], mut buf).is_err()
+    assert encode([0u8; 0], mut buf)? == 0usize
+}

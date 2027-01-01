@@ -1,0 +1,66 @@
+//! Compress sparse byte streams. Nonzero bytes are literal. Zero followed by a count from 1 to 255 represents that many zero bytes. Both functions return bytes written. Discard partial output on error.
+
+@copy
+pub enum ZeroRunsError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn encode(src: [u8], mut dst: [u8]) -> Result<usize, ZeroRunsError> {
+    let mut i = 0usize
+    let mut pos = 0usize
+    while i < src.len() {
+        if pos == dst.len() { return Err(.Capacity) }
+        let byte = src[i]
+        dst[pos] = byte
+        pos += 1usize
+        let first = i
+        i += 1usize
+        if byte == 0u8 {
+            if pos == dst.len() { return Err(.Capacity) }
+            while i < src.len() && i-first < 255usize && src[i] == 0u8 { i += 1usize }
+            dst[pos] = (i-first).to_u8()
+            pos += 1usize
+        }
+    }
+    Ok(pos)
+}
+
+@no_alloc
+pub fn decode(src: [u8], mut dst: [u8]) -> Result<usize, ZeroRunsError> {
+    let mut i = 0usize
+    let mut pos = 0usize
+    while i < src.len() {
+        let byte = src[i]
+        i += 1usize
+        let mut count = 1usize
+        if byte == 0u8 {
+            if i == src.len() || src[i] == 0u8 { return Err(.InvalidInput) }
+            count = src[i].to_usize()
+            i += 1usize
+        }
+        if count > dst.len()-pos { return Err(.Capacity) }
+        for j in 0usize..count { dst[pos+j] = byte }
+        pos += count
+    }
+    Ok(pos)
+}
+
+test "example" {
+    let mut buf = [0u8; 3]
+    let mut out = [9u8; 5]
+    assert encode([1u8,0u8,0u8,0u8,0u8], mut buf)? == 3usize
+    assert buf[2usize] == 4u8
+    assert decode(buf, mut out)? == 5usize
+    assert out[4usize] == 0u8
+}
+
+test "boundaries" {
+    let mut buf = [0u8; 4]
+    assert encode([0u8; 256], mut buf)? == 4usize
+    assert buf[1usize] == 255u8 && buf[3usize] == 1u8
+    assert decode([0u8], mut buf).is_err()
+    assert decode([0u8,0u8], mut buf).is_err()
+    assert decode([0u8,5u8], mut buf).is_err()
+}
