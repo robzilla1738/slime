@@ -2332,6 +2332,14 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     ctx.diags.push(diag_new("E0301", "pushed value does not match vector element type", est, een))
                 }
             }
+            if m == "wrap_u8" || m == "clamp_u8" {
+                if ell != 0u32 || !(is_int_ty(base_ty.as_str()) || is_float_ty(base_ty.as_str()) ||
+                    base_ty == "int" || base_ty == "float" || base_ty == "unknown") {
+                    ctx.diags.push(diag_new("E0310", "byte conversion requires a numeric receiver and no arguments", est, een))
+                }
+                set_expr_ty(mut ctx, eid, "u8")
+                return String.from("u8")
+            }
             if (base_ty == "f32" || base_ty == "f64" || base_ty == "float") && m.starts_with("to_") {
                 let target = m[3usize..m.len()]
                 if is_int_ty(target) && target != "i32" && target != "i64" && target != "u32" && target != "u64" {

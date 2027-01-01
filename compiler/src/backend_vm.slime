@@ -554,6 +554,46 @@ fn vector_call(name: str, a: Val, b: Val) -> (bool, Val, String) {
     (true, result, String.new())
 }
 
+fn byte_value(v: Val, saturate: bool) -> (bool, Val, String) {
+    if is_float_value(v) {
+        let f = if saturate { clamp(v.f, 0.0f64, 255.0f64) } else { v.f % 256.0f64 }
+        if !(f > -256.0f64 && f < 256.0f64) {
+            return (false, val_unit(), String.from("non-finite byte conversion"))
+        }
+        return (true, val_int(f.to_i64() & 255i64), String.new())
+    }
+    if saturate && v.i < 0i64 && match v.kind { .Int => true, _ => false } {
+        return (true, val_int(0i64), String.new())
+    }
+    let bits = unsigned_value(v)
+    let low = if saturate && bits > 255u128 { 255u128 } else { bits & 255u128 }
+    (true, val_int(low.to_i64()), String.new())
+}
+
+// Aggregate equality compares both the discriminant and every value.
+// Empty alternatives still differ even when neither has a payload.
+fn equal_value(a: Val, b: Val) -> bool {
+    match a.kind {
+        .Agg => {
+            if !match b.kind { .Agg => true, _ => false } || a.s != b.s || a.kids.len() != b.kids.len() { return false }
+            let mut i = 0usize
+            while i < a.kids.len() {
+                if !equal_value(a.kids[i], b.kids[i]) { return false }
+                i += 1usize
+            }
+            true
+        }
+        .Str => a.s == b.s,
+        .Bool => a.b == b.b,
+        .Char => a.c == b.c,
+        .Wide => a.wide == b.wide,
+        .F32 => a.f == b.f,
+        .F64 => a.f == b.f,
+        .Function => a.s == b.s && a.c == b.c,
+        _ => a.i == b.i,
+    }
+}
+
 fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec<Val>) -> (bool, Val, String) {
     let os = m.funcs[fi].rvals[rvi].ops_start
     let ol = m.funcs[fi].rvals[rvi].ops_len
@@ -561,6 +601,9 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
     let mname = mname_s.as_str()
     if ol == 0u32 { return (false, val_unit(), vm_err("VM method call without receiver", mname)) }
     let recv = eval_op(m, fi, os, locals.as_slice())
+    if (mname == "wrap_u8" || mname == "clamp_u8") && ol == 1u32 {
+        return byte_value(recv, mname == "clamp_u8")
+    }
     if vector(recv) && vector_method(mname) {
         let rhs = if ol == 2u32 { eval_op(m, fi, os + 1u32, locals.as_slice()) } else { val_unit() }
         return vector_call(mname, recv, rhs)
@@ -1139,24 +1182,8 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                             }
                             else if oc == 0u32 { out_v = val_bool(a.b || b.b) }
                             else if oc == 1u32 { out_v = val_bool(a.b && b.b) }
-                            else if oc == 2u32 {
-                                let eq = match a.kind {
-                                    .Str => a.s.as_str() == b.s.as_str(),
-                                    .Bool => a.b == b.b,
-                                    .Char => a.c == b.c,
-                                    _ => a.i == b.i,
-                                }
-                                out_v = val_bool(eq)
-                            }
-                            else if oc == 3u32 {
-                                let eq = match a.kind {
-                                    .Str => a.s.as_str() == b.s.as_str(),
-                                    .Bool => a.b == b.b,
-                                    .Char => a.c == b.c,
-                                    _ => a.i == b.i,
-                                }
-                                out_v = val_bool(!eq)
-                            }
+                            else if oc == 2u32 { out_v = val_bool(equal_value(a, b)) }
+                            else if oc == 3u32 { out_v = val_bool(!equal_value(a, b)) }
                             else if oc == 4u32 { out_v = val_bool(a.i < b.i) }
                             else if oc == 5u32 { out_v = val_bool(a.i <= b.i) }
                             else if oc == 6u32 { out_v = val_bool(a.i > b.i) }

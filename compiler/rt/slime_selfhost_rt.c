@@ -517,6 +517,24 @@ SLIME_CASTS(usize, size_t, 0, SIZE_MAX)
     double: slime_cast_##name##_float,                           \
     default: slime_cast_##name##_signed)(x)
 
+/* Byte conversions keep checked casts separate. Bound floats before
+ * truncation and reduce modulo 256 before converting to unsigned. */
+static inline uint8_t slime_wrap_byte_float(double x) {
+    return (uint8_t)slime_cast_i32_float(fmod(x, 256.0));
+}
+
+static inline uint8_t slime_clamp_byte_float(double x) {
+    return slime_cast_u8_float(x < 0.0 ? 0.0 : x > 255.0 ? 255.0 : x);
+}
+
+static inline uint8_t slime_clamp_byte_signed(int64_t x) {
+    return x < 0 ? 0 : x > 255 ? 255 : (uint8_t)x;
+}
+
+static inline uint8_t slime_clamp_byte_unsigned(slime_u128 x) {
+    return x > 255 ? 255 : (uint8_t)x;
+}
+
 /* Negate before narrowing, including the one magnitude above INT64_MAX. */
 static inline int64_t slime_negative_literal(uint64_t magnitude) {
     int64_t value;
