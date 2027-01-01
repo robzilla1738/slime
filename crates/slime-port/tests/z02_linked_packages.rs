@@ -2869,6 +2869,33 @@ test "read from constrained identity" {
 }
 
 #[test]
+fn blood_conditional_vec() {
+    let source = r#"namespace conditional_vec
+pub fn route(keep:bool) -> Vec<u64> {
+    let items:Vec<u64> = if keep { [7u64] } else { [] }
+    items
+}
+@budget(max_heap_allocs: 0)
+pub fn empty_route() -> u64 { route(false).len() }
+test "unselected branch does not allocate" {
+    assert route(true)[0] == 7u64
+    assert empty_route() == 0u64
+}
+"#;
+    let dir = source_tree(
+        "conditional_vec",
+        &[
+            ("package.blood", "Package { name: \"conditional_vec\", caps: [] }\n"),
+            ("conditional_vec.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
 fn blood_fallible_visitors() {
     let source = r#"namespace fallible_visitors
 pub struct Stop { pub at:u32 }

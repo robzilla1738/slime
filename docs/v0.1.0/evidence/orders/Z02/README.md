@@ -1326,3 +1326,85 @@ Blood scan now parses 178 of 247 files, finding 3,775 functions and
 Eleven remain open. The forwarding optimization requires identical
 parameter bindings, effects and return types. It does not implement
 arbitrary inlining or qualify runtime performance.
+
+## January 1 · Blood Graph and generic adjacency
+
+The previous reader at 9261aba5 parsed 8 of 11 files and identified
+218 functions. The native oracle passed 57 tests. Proofs 7a1a7bf0,
+0e10a275, 08b83e22, b0003632, 449e63c6, 168ebea5, 6b6c115e,
+3d4b9855, cbb78c44, 1a14dbbd and 9a232dcf cover generic dispatch,
+private records, searches, slot replacement, borrowed reads, cursor
+writeback and storable units. The first full JIT run at 88c82205 passed
+56 tests. A conditional empty vector allocated on a zero-budget path.
+08895e8a reproduced it independently. eaef4858 carries the expected
+result type through branch bodies, preserving the empty storage path.
+
+Use ENGINE_TREE at e5ac3e84, including generic trait arguments, Clone,
+scalar view reads, indexed let-else and inferred mutable reborrows.
+BLOOD_SRC is the upstream checkout and BLOOD_BIN the 0.0.27 executable.
+OUT is a fresh output directory. Host macOS 27.3.1 arm64, Rust 1.100.1,
+LLVM 23.1.8, Python 3.15.3.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=2
+(cd "$ENGINE_TREE" && CARGO_TARGET_DIR="$ENGINE_TREE/target" cargo build --offline --locked -p slime-cli)
+(cd "$ENGINE_TREE" && CARGO_TARGET_DIR="$ENGINE_TREE/target" cargo build --offline --locked --release -p slime-cli)
+export SLIME_BIN="$ENGINE_TREE/target/debug/slime"
+cargo build --offline --locked -p slime-port
+cargo build --offline --locked --release -p slime-port
+cargo clippy --offline --locked -p slime-port --all-targets -- -D warnings
+cargo test --offline --locked -p slime-port --test z02_linked_packages blood_
+export PORT="${CARGO_TARGET_DIR:-target}/release/slime-port"
+mkdir -p "$OUT/source" "$OUT/ports"
+paths=$(python3 -c 'import json; print(" ".join(x["path"] for x in json.load(open("docs/v0.1.0/evidence/orders/Z02/open20_manifest.json"))["blood"]))')
+git -C "$BLOOD_SRC" archive b3b3ac58df3326d9992321c99a4e23195970d8d3 LICENSE $paths | tar -x -C "$OUT/source"
+(cd "$OUT/source/pkg/graph" && "$BLOOD_BIN" test --offline) >"$OUT/graph.native" 2>&1
+"${CARGO_TARGET_DIR:-target}/debug/slime-port" pkg blood "$OUT/source/pkg/graph" -o "$OUT/debug" --json >"$OUT/debug.json"
+export SLIME_BIN="$ENGINE_TREE/target/release/slime"
+for src in "$OUT/source/pkg/"*; do
+    dst="$OUT/ports/$(basename "$src")"
+    "$PORT" pkg blood "$src" -o "$dst" --json >"$dst.json"
+    "$SLIME_BIN" check "$dst" --json >"$dst.check" || echo "incomplete $dst"
+done
+cmp "$OUT/debug/src/bellman_ford_tests.slime" "$OUT/ports/graph/src/bellman_ford_tests.slime"
+python3 - "$OUT/ports" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+reports = [json.loads(p.read_text()) for p in root.glob("*.json")]
+assert len(reports) == 20
+for key in ("files_total", "parse_errors", "prod_fns_total", "test_fns_total"):
+    print(key, sum(r[key] for r in reports))
+r = json.loads((root / "graph.json").read_text())
+assert r["parse_errors"] == r["obligations_count"] == 0 and not r["diag_counts"]
+assert r["prod_fns_clean"] == r["prod_fns_total"] == 516
+assert r["test_fns_clean"] == r["test_fns_total"] == 57
+assert r["comments_emitted"] == r["comments_total"] == 435
+assert r["result_conversions"] == 209
+PY
+"$SLIME_BIN" test "$OUT/ports/graph" --backend jit --jobs 2 --offline --no-record >"$OUT/graph.jit" 2>&1
+"$SLIME_BIN" test "$OUT/ports/graph" --backend vm --offline --no-record --filter 'Overflow is reported only' --filter 'CSR neighbor' --filter 'crosses active' >"$OUT/graph.vm" 2>&1
+wc -c "$PORT" "$OUT/ports/graph/src/bellman_ford_tests.slime"
+shasum -a 256 "$OUT/graph.native" "$OUT/ports/graph/src/bellman_ford_tests.slime" "$OUT/graph.jit" "$OUT/graph.vm"
+```
+
+All 57 original tests passed in native Blood and Slime JIT, including
+seeded integer and floating path oracles, storage limits, linked mutations
+and the 50,000-node traversal. JIT took 7.52 seconds including 5.78 seconds
+of compilation. Three targeted VM cases passed in 0.41 seconds. The 54
+linked tests before the final allocation repair passed, then the dedicated
+55th control passed. Strict reader Clippy passed. Both reader profiles
+emitted the same 397,756-byte module. SHA-256 in command order was
+`eadf09446e9089c82e62a16719880f6e894fe39e751617a9d0cf4639ed5882c7`,
+`79f0f7f9aa4b75d50cc9f6e0e549c83cd2c5a7ff5d27dfcef781d4a175c1d822`,
+`f04cadc81242e1d36fbf4b9a2ca16172bea03b4708563920a92b9b2ea317fee0` and
+`d4c174f2527daf6e1c4de2b0ab681dfd4e2cf629bedc85e51c8c51cb2cfb264f`.
+
+The optimized reader rebuilt in 22.22 seconds and grew from 2,477,008 to
+2,550,064 bytes (+2.95%). Size qualification remains open. The scan
+parsed 192 of 247 files and identified 4,460 functions and 1,019 tests.
+Ten pinned Blood packages now have native and JIT proof. Ten remain open.
+The writable cursor pass handles private single-slice sinks and separate
+scalar state linked to one stable range. Escaping cursors and arbitrary
+public records with multiple mutable fields remain outside that proof.

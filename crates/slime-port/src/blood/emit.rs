@@ -2828,12 +2828,12 @@ impl BloodCtx<'_> {
                     self.bind_record_fields(pat,ty.as_deref(),&mut scope);
                 }
                 self.local_types.push(scope);
-                let t = self.render_inline_block(then_body);
+                let t = self.render_block_with_type(then_body, expected_ty);
                 self.local_types.pop();
                 match else_body {
                     Some(el) => {
                         let e = match el.as_ref() {
-                            Expr::Block(estmts, _) => self.render_inline_block(estmts),
+                            Expr::Block(estmts, _) => self.render_block_with_type(estmts, expected_ty),
                             other => self.render_expr(other, expected_ty),
                         };
                         format!("if {c} {{ {t} }} else {{ {e} }}")
@@ -2852,7 +2852,7 @@ impl BloodCtx<'_> {
                     self.local_types.push(scope);
                     let p = self.pattern_at(&arm.pat,ty.as_deref());
                     let b = match &arm.body {
-                        Expr::Block(bstmts, _) => format!("{{ {} }}", self.render_inline_block(bstmts)),
+                        Expr::Block(bstmts, _) => format!("{{ {} }}", self.render_block_with_type(bstmts, expected_ty)),
                         other => self.render_expr(other, expected_ty),
                     };
                     if let Some(g) = &arm.guard {
