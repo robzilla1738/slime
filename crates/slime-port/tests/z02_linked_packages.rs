@@ -2111,3 +2111,38 @@ test "hex rollback and network byte order" {
     }
     check(SourceLang::Blood, &dir, 1, 0, 1);
 }
+
+#[test]
+fn blood_nested_display_and_keyed_subslice_sort() {
+    let source = r#"namespace records
+@derive(Copy, Show)
+pub enum Tag { Normal, Custom { id:u64, offset:u8 } }
+@derive(Copy, Show)
+pub struct Item { pub id:u64, pub tag: Tag }
+test "derived show retains type labels, order, and option" {
+    let item = Item {id:3u64,tag:Tag.Custom { id:42u64, offset:4u8 }}
+    let opt:Option<Item> = .Some(item)
+    let text: str = std.text.show(opt)
+    assert text == "Option.Some { value: Item { id: 3, tag: Tag.Custom { id: 42, offset: 4 } } }"
+}
+test "sort a view by captured key" {
+    let rows: Vec<u64> = Vec.new<u64>()
+    rows.push(100u64)
+    rows.push(1u64)
+    rows.push(3u64)
+    rows.push(2u64)
+    let key = 3u64
+    let slice = rows.slice_mut(1u64,4u64)
+    std.slice.sort_unstable_by(mut slice) { a, b => std.Ord.cmp(a ^ key, b ^ key) }
+    assert rows[0] == 100 && rows[1] == 3 && rows[2] == 2 && rows[3] == 1
+}
+"#;
+    let dir = source_tree("records", &[
+        ("package.blood", "Package { name: \"records\", caps: [] }\n"),
+        ("records.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 2);
+}
