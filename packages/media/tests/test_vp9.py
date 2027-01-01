@@ -44,7 +44,28 @@ def compare(cli, folder, size, mode, source, frames=1):
     return payload
 
 
+def tiled(cli, folder):
+    path = folder / "tiled.ivf"
+    art = Path(__file__).resolve().parents[3] / "site/art/slime.jpg"
+    for q in (0, 16, 44):
+        options = ["-lossless", "1"] if q == 0 else ["-crf", str(q), "-b:v", "0"]
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-i", art, "-vf", "scale=526:318",
+                        "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-threads", "1",
+                        "-speed", "3", "-tile-columns", "1", "-tile-rows", "1",
+                        *options, "-f", "ivf", "-y", path], check=True)
+        payload = path.read_bytes()[44:]
+        raw = reference(path, "vp9")
+        assert raw == reference(path, "libvpx-vp9")
+        result = run(cli, folder, payload)
+        assert result.returncode == 0, (q, result)
+        assert raw == (folder / "out.raw").read_bytes()
+        # First byte has profile 0, keyframe, show_frame, no previous map index.
+        assert run(cli, folder, bytes([payload[0] | 4]) + payload[1:]).returncode == 1
+        assert run(cli, folder, payload[:-len(payload)//4]).returncode == 1
+
+
 def test(cli, folder):
+    tiled(cli, folder)
     for q in (0, 28, 48):
         for size, source in [("16x16", "color=red"), ("64x64", "color=gray"),
                              ("32x32", "testsrc2"), ("64x64", "smptebars"),

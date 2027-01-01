@@ -1,0 +1,253 @@
+//! VP9 sections 6.3, 6.4.24 and 9.2-3. Each compressed partition has
+//! an independent arithmetic state. Frame probabilities are read-only to tiles.
+use super.common.{MediaError, media_err}
+use super.vp9_tables.{
+    REMAP, COEF, PARTITION, LUMA, CHROMA, PARETO, DEFAULT_4, ROW_4, COL_4,
+    DEFAULT_8, ROW_8, COL_8, DEFAULT_16, ROW_16, COL_16, DEFAULT_32,
+}
+
+pub struct Range {
+    pos: usize,
+    width: usize,
+    value: usize,
+    pub invalid: bool,
+}
+
+pub struct Model {
+    pub mode: usize,
+    tx: [u8; 12],
+    skip: [u8; 3],
+    coef: Vec<u8>,
+}
+
+fn recenter(v: usize, m: usize) -> usize {
+    if v > 2usize * m { return v }
+    if v % 2usize == 1usize { m - (v + 1usize) / 2usize } else { m + v / 2usize }
+}
+
+impl Range {
+    pub fn new(data: [u8]) -> Result<Range, MediaError> {
+        if data.len() == 0usize { return Err(media_err(.Truncated, 0usize, 1800u32)) }
+        let mut r = Range { pos: 8usize, width: 255usize, value: data[0usize].to_usize(), invalid: false }
+        if r.read(data, 128u8) { return Err(media_err(.InvalidData, 0usize, 1801u32)) }
+        Ok(r)
+    }
+
+    fn read(mut self, data: [u8], p: u8) -> bool {
+        if self.invalid { return false }
+        let split = 1usize + ((self.width - 1usize) * p.to_usize() >> 8u32)
+        let high = self.value >= split
+        if high {
+            self.width -= split
+            self.value -= split
+        } else { self.width = split }
+        while self.width < 128usize {
+            if self.pos / 8usize >= data.len() { self.invalid = true; return false }
+            let next = (data[self.pos / 8usize].to_usize() >> (7usize - self.pos % 8usize).to_u32()) & 1usize
+            self.pos += 1usize
+            self.width *= 2usize
+            self.value = self.value * 2usize + next
+        }
+        high
+    }
+
+    pub fn finish(self, data: [u8]) -> Result<(), MediaError> {
+        if self.invalid { return Err(media_err(.Truncated, self.pos / 8usize, 1802u32)) }
+        let mut pos = self.pos
+        while pos / 8usize < data.len() {
+            if (data[pos / 8usize] & (128u8 >> (pos % 8usize).to_u32())) != 0u8 {
+                return Err(media_err(.InvalidData, pos / 8usize, 1803u32))
+            }
+            pos += 1usize
+        }
+        Ok(())
+    }
+
+    fn bits(mut self, data: [u8], count: usize) -> usize {
+        let mut n = 0usize
+        for i in 0usize..count {
+            n *= 2usize
+            if self.read(data, 128u8) { n += 1usize }
+        }
+        n
+    }
+
+    fn difference(mut self, data: [u8]) -> usize {
+        if !self.read(data, 128u8) { return self.bits(data, 4usize) }
+        if !self.read(data, 128u8) { return 16usize + self.bits(data, 4usize) }
+        if !self.read(data, 128u8) { return 32usize + self.bits(data, 5usize) }
+        let v = self.bits(data, 7usize)
+        if v < 65usize { return 64usize + v }
+        2usize * v - 1usize + self.bits(data, 1usize)
+    }
+
+    fn update(mut self, data: [u8], old: u8) -> u8 {
+        if !self.read(data, 252u8) { return old }
+        let v = REMAP[self.difference(data)].to_usize()
+        let m = old.to_usize() - 1usize
+        if m <= 127usize { return (1usize + recenter(v, m)).to_u8() }
+        (255usize - recenter(v, 254usize - m)).to_u8()
+    }
+
+    pub fn split(mut self, data: [u8], context: usize, rows: bool, cols: bool) -> usize {
+        let at = context * 3usize
+        if rows && cols && !self.read(data, PARTITION[at]) { return 0usize }
+        if cols && !self.read(data, PARTITION[at + 1usize]) { return 1usize }
+        if rows && !self.read(data, PARTITION[at + 2usize]) { return 2usize }
+        3usize
+    }
+
+    pub fn skip(mut self, data: [u8], model: Model, context: usize) -> bool {
+        self.read(data, model.skip[context])
+    }
+
+    pub fn tx_size(mut self, data: [u8], model: Model, maximum: usize, high: bool) -> usize {
+        if maximum == 0usize { return 0usize }
+        if model.mode != 4usize { return if model.mode < maximum { model.mode } else { maximum } }
+        let start = maximum * (maximum - 1usize) + (if high { maximum } else { 0usize })
+        let mut size = 0usize
+        while size < maximum && self.read(data, model.tx[start + size]) { size += 1usize }
+        size
+    }
+
+    fn mode(mut self, data: [u8], probs: [u8], at: usize) -> usize {
+        if !self.read(data, probs[at]) { return 0usize }
+        if !self.read(data, probs[at + 1usize]) { return 9usize }
+        if !self.read(data, probs[at + 2usize]) { return 1usize }
+        if !self.read(data, probs[at + 3usize]) {
+            if !self.read(data, probs[at + 4usize]) { return 2usize }
+            return if self.read(data, probs[at + 5usize]) { 5usize } else { 4usize }
+        }
+        if !self.read(data, probs[at + 6usize]) { return 3usize }
+        if !self.read(data, probs[at + 7usize]) { return 8usize }
+        if self.read(data, probs[at + 8usize]) { 7usize } else { 6usize }
+    }
+
+    pub fn luma(mut self, data: [u8], top: usize, left: usize) -> usize {
+        self.mode(data, LUMA, (top * 10usize + left) * 9usize)
+    }
+
+    pub fn chroma(mut self, data: [u8], y_mode: usize) -> usize {
+        self.mode(data, CHROMA, y_mode * 9usize)
+    }
+}
+
+pub fn probabilities(data: [u8], lossless: bool) -> Result<Model, MediaError> {
+    let mut r = Range.new(data)?
+    let mut mode = if lossless { 0usize } else { r.bits(data, 2usize) }
+    if mode == 3usize && r.read(data, 128u8) { mode = 4usize }
+    let mut model = Model {
+        mode: mode, skip: [192u8, 128u8, 64u8],
+        tx: [100u8, 66u8, 20u8, 152u8, 15u8, 101u8, 3u8, 136u8, 37u8, 5u8, 52u8, 13u8],
+        coef: Vec.with_capacity(1584usize),
+    }
+    if mode == 4usize {
+        for i in 0usize..12usize { model.tx[i] = r.update(data, model.tx[i]) }
+    }
+    // 2 plane classes x 2 reference types x (3 + 5*6) contexts x 3 nodes.
+    for tx in 0usize..4usize {
+        if tx > mode { break }
+        let update = r.read(data, 128u8)
+        for i in 0usize..396usize {
+            let p = COEF[tx * 396usize + i]
+            model.coef.push(if update { r.update(data, p) } else { p })
+        }
+    }
+    for i in 0usize..3usize { model.skip[i] = r.update(data, model.skip[i]) }
+    r.finish(data)?
+    Ok(model)
+}
+
+fn scan(tx: usize, kind: usize, i: usize) -> usize {
+    let v = if tx == 0usize {
+        if kind == 1usize { ROW_4[i] } else if kind == 2usize { COL_4[i] } else { DEFAULT_4[i] }
+    } else if tx == 1usize {
+        if kind == 1usize { ROW_8[i] } else if kind == 2usize { COL_8[i] } else { DEFAULT_8[i] }
+    } else if tx == 2usize {
+        if kind == 1usize { ROW_16[i] } else if kind == 2usize { COL_16[i] } else { DEFAULT_16[i] }
+    } else { DEFAULT_32[i] }
+    v.to_usize()
+}
+
+fn neighbor(cache: [u8], n: usize, pos: usize, kind: usize) -> usize {
+    if pos < n { return cache[pos - 1usize].to_usize() }
+    if pos % n == 0usize || kind == 2usize { return cache[pos - n].to_usize() }
+    if kind == 1usize { return cache[pos - 1usize].to_usize() }
+    (1usize + cache[pos - n].to_usize() + cache[pos - 1usize].to_usize()) / 2usize
+}
+
+fn band(tx: usize, i: usize) -> usize {
+    if i == 0usize { return 0usize }
+    if i < 3usize { return 1usize }
+    if i < 6usize { return 2usize }
+    if i < 10usize { return 3usize }
+    if i < 13usize || (tx > 0usize && i < 21usize) { return 4usize }
+    5usize
+}
+
+fn pareto(p: u8, node: usize) -> u8 {
+    let index = ((p.to_usize() - 1usize) / 2usize) * 8usize + node
+    if p % 2u8 == 1u8 { return PARETO[index] }
+    ((PARETO[index].to_usize() + PARETO[index + 8usize].to_usize()) / 2usize).to_u8()
+}
+
+const CATEGORY: [u8; 29] = [
+    159u8, 165u8, 145u8, 173u8, 148u8, 140u8, 176u8, 155u8, 140u8, 135u8,
+    180u8, 157u8, 141u8, 134u8, 130u8, 254u8, 254u8, 254u8, 252u8, 249u8,
+    243u8, 230u8, 196u8, 177u8, 153u8, 140u8, 133u8, 130u8, 129u8,
+]
+const CLASS: [u8; 11] = [0u8, 1u8, 2u8, 3u8, 3u8, 4u8, 4u8, 5u8, 5u8, 5u8, 5u8]
+
+impl Range {
+    fn token(mut self, data: [u8], p: u8) -> usize {
+        if !self.read(data, p) { return 1usize }
+        if !self.read(data, pareto(p, 0usize)) {
+            if !self.read(data, pareto(p, 1usize)) { return 2usize }
+            return if self.read(data, pareto(p, 2usize)) { 4usize } else { 3usize }
+        }
+        if !self.read(data, pareto(p, 3usize)) {
+            return if self.read(data, pareto(p, 4usize)) { 6usize } else { 5usize }
+        }
+        if !self.read(data, pareto(p, 5usize)) {
+            return if self.read(data, pareto(p, 6usize)) { 8usize } else { 7usize }
+        }
+        if self.read(data, pareto(p, 7usize)) { 10usize } else { 9usize }
+    }
+
+    fn magnitude(mut self, data: [u8], token: usize) -> i32 {
+        if token <= 4usize { return token.to_i32() }
+        let cat = token - 4usize
+        let at = cat * (cat - 1usize) / 2usize
+        let count = if cat == 6usize { 14usize } else { cat }
+        let mut extra = 0i32
+        for i in 0usize..count {
+            extra *= 2i32
+            if self.read(data, CATEGORY[at + i]) { extra += 1i32 }
+        }
+        3i32 + (1i32 << cat.to_u32()) + extra
+    }
+
+    pub fn coefficients(mut self, data: [u8], model: Model, chroma: bool, tx: usize, kind: usize,
+                        context: usize, mut values: [i32; 1024]) -> bool {
+        let base = 396usize * tx + (if chroma { 198usize } else { 0usize })
+        let n = 4usize << tx.to_u32()
+        let mut cache = [0u8; 1024]
+        let mut check = true
+        for i in 0usize..(n * n) {
+            let pos = scan(tx, kind, i)
+            let b = band(tx, i)
+            let ctx = if i == 0usize { context } else { neighbor(cache, n, pos, kind) }
+            let at = base + (if b == 0usize { 0usize } else { 18usize * b - 9usize }) + 3usize * ctx
+            if check && !self.read(data, model.coef[at]) { return i > 0usize }
+            check = self.read(data, model.coef[at + 1usize])
+            if check {
+                let tok = self.token(data, model.coef[at + 2usize])
+                cache[pos] = CLASS[tok]
+                let value = self.magnitude(data, tok)
+                values[pos] = if self.read(data, 128u8) { -value } else { value }
+            }
+            if self.invalid { break }
+        }
+        true
+    }
+}

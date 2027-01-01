@@ -1,0 +1,190 @@
+//! VP9 section 8.7. DCT butterfly rotations round to 14 fractional bits.
+//! ADST combines some products before rounding, so keep those products wide.
+use super.common.{MediaError, media_err}
+
+const COS: [i64; 33] = [
+    16384i64, 16364i64, 16305i64, 16207i64, 16069i64, 15893i64, 15679i64, 15426i64,
+    15137i64, 14811i64, 14449i64, 14053i64, 13623i64, 13160i64, 12665i64, 12140i64,
+    11585i64, 11003i64, 10394i64, 9760i64, 9102i64, 8423i64, 7723i64, 7005i64,
+    6270i64, 5520i64, 4756i64, 3981i64, 3196i64, 2404i64, 1606i64, 804i64, 0i64,
+]
+
+fn cos(angle: usize) -> i64 {
+    let x = angle % 128usize
+    if x <= 32usize { COS[x] }
+    else if x <= 64usize { -COS[64usize - x] }
+    else if x <= 96usize { -COS[x - 64usize] }
+    else { COS[128usize - x] }
+}
+
+fn rev(n: usize, a: usize) -> usize {
+    let mut x = 0usize
+    for i in 0usize..n { x = 2usize * x + ((a >> i.to_u32()) & 1usize) }
+    x
+}
+
+fn round(v: i64) -> i64 { (v + 8192i64) >> 14u32 }
+
+fn rotate(mut t: [i64; 32], a: usize, b: usize, angle: usize, flip: bool, wide: bool) {
+    let c = cos(angle)
+    let s = cos(angle + 96usize)
+    let x = t[a] * c - t[b] * s
+    let y = t[a] * s + t[b] * c
+    let u = if wide { x } else { round(x) }
+    let v = if wide { y } else { round(y) }
+    t[a] = if flip { v } else { u }
+    t[b] = if flip { u } else { v }
+}
+
+fn pair(mut t: [i64; 32], a: usize, b: usize, wide: bool) {
+    let x = t[a] + t[b]
+    let y = t[a] - t[b]
+    t[a] = if wide { round(x) } else { x }
+    t[b] = if wide { round(y) } else { y }
+}
+
+fn dct(mut t: [i64; 32], bits: usize) {
+    let input = t
+    for i in 0usize..(1usize << bits.to_u32()) { t[i] = input[rev(bits, i)] }
+    rotate(mut t, 0usize, 1usize, 16usize, true, false)
+    for stage in 2usize..(bits + 1usize) {
+        let size = 1usize << stage.to_u32()
+        let half = size / 2usize
+        let q = size / 4usize
+        for i in 0usize..q {
+            rotate(mut t, half + i, size - 1usize - i, 32usize - rev(5usize, half + i), false, false)
+        }
+        if size >= 8usize {
+            for j in 0usize..q {
+                let at = half + j * 2usize
+                pair(mut t, at + j % 2usize, at + 1usize - j % 2usize, false)
+            }
+        }
+        if size == 32usize {
+            for i in 0usize..2usize {
+                for j in 0usize..2usize {
+                    rotate(mut t, 30usize - 8usize * j - 4usize * i, 17usize + 8usize * j + 4usize * i,
+                           28usize - 16usize * i + 56usize * j, true, false)
+                }
+            }
+            for j in 0usize..4usize {
+                let at = half + j * 4usize
+                for i in 0usize..2usize {
+                    if j % 2usize == 0usize { pair(mut t, at + i, at + 3usize - i, false) }
+                    else { pair(mut t, at + 3usize - i, at + i, false) }
+                }
+            }
+        }
+        if size >= 16usize {
+            for j in 0usize..2usize {
+                for i in 0usize..(size / 16usize) {
+                    rotate(mut t, size - stage + 2usize - i - q * j, half + stage - 3usize + i + q * j,
+                           24usize + 48usize * j, true, false)
+                }
+            }
+            for i in 0usize..(q / 2usize) {
+                pair(mut t, half + i, half + q - 1usize - i, false)
+                pair(mut t, size - 1usize - i, half + q + i, false)
+            }
+        }
+        for i in 0usize..(size / 8usize) {
+            rotate(mut t, size - size / 8usize - 1usize - i, half + size / 8usize + i, 16usize, true, false)
+        }
+        for i in 0usize..half { pair(mut t, i, size - 1usize - i, false) }
+    }
+}
+
+fn adst(mut t: [i64; 32], bits: usize) {
+    if bits == 2usize {
+        let x = 5283i64 * t[0usize] + 15212i64 * t[2usize] + 9929i64 * t[3usize]
+        let y = 9929i64 * t[0usize] - 5283i64 * t[2usize] - 15212i64 * t[3usize]
+        let z = 13377i64 * t[1usize]
+        let w = 13377i64 * (t[0usize] - t[2usize] + t[3usize])
+        t[0usize] = round(x + z)
+        t[1usize] = round(y + z)
+        t[2usize] = round(w)
+        t[3usize] = round(x + y - z)
+        return
+    }
+    let size = 1usize << bits.to_u32()
+    let input = t
+    let half = size / 2usize
+    for i in 0usize..half {
+        t[2usize * i] = input[size - 2usize * i - 1usize]
+        t[2usize * i + 1usize] = input[2usize * i]
+        // Negative angles use their equivalent positive residue.
+        rotate(mut t, 2usize * i, 2usize * i + 1usize, 160usize - (16usize + 64usize * i) / size, true, true)
+    }
+    for i in 0usize..half { pair(mut t, i, half + i, true) }
+    if size == 16usize {
+        for i in 0usize..4usize { rotate(mut t, 8usize + i * 2usize, 9usize + i * 2usize, 156usize - 16usize * i, true, true) }
+        for i in 0usize..4usize {
+            pair(mut t, 8usize + i, 12usize + i, true)
+            pair(mut t, i, 4usize + i, false)
+        }
+    }
+    for j in 0usize..(size / 8usize) {
+        let at = j * 8usize
+        rotate(mut t, at + 4usize, at + 5usize, 24usize, true, true)
+        rotate(mut t, at + 7usize, at + 6usize, 8usize, true, true)
+        for i in 0usize..2usize {
+            pair(mut t, at + 4usize + i, at + 6usize + i, true)
+            pair(mut t, at + i, at + 2usize + i, false)
+        }
+        // Both pairs must be complete before rotating lanes 2 and 3.
+        for i in 0usize..2usize {
+            let k = at + 2usize + i * 4usize
+            if size == 8usize { rotate(mut t, k, k + 1usize, 16usize, true, false) }
+            else { rotate(mut t, k, k + 1usize, 48usize + 64usize * (i ^ j), false, false) }
+        }
+    }
+    let result = t
+    for i in 0usize..size {
+        let v = result[rev(bits, i ^ (i / 2usize))]
+        let negate = i % 2usize == 1usize && (size == 8usize || i < 4usize || i >= 12usize)
+        t[i] = if negate { -v } else { v }
+    }
+}
+
+fn walsh(mut t: [i64; 32]) {
+    let a = t[0usize] + t[1usize]
+    let d = t[2usize] - t[3usize]
+    let e = (a - d) >> 1u32
+    let b = e - t[3usize]
+    let c = e - t[1usize]
+    t[0usize] = a - b
+    t[1usize] = b
+    t[2usize] = c
+    t[3usize] = d + c
+}
+
+pub fn inverse(mut values: [i32; 1024], tx: usize, kind: usize, lossless: bool, dc: i32, ac: i32) -> Result<(), MediaError> {
+    let n = 4usize << tx.to_u32()
+    let divisor = if n == 32usize { 2i32 } else { 1i32 }
+    let shift = if tx == 3usize { 6u32 } else { tx.to_u32() + 4u32 }
+    for i in 0usize..(n * n) {
+        // In lossless mode the factor of four cancels the first WHT shift.
+        if !lossless {
+            values[i] = values[i] * (if i == 0usize { dc } else { ac }) / divisor
+            if values[i] < -32768i32 || values[i] > 32767i32 { return Err(media_err(.InvalidData, i, 1810u32)) }
+        }
+    }
+    for pass in 0usize..2usize {
+        let step = if pass == 0usize { 1usize } else { n }
+        let sine = if pass == 0usize { kind >= 2usize } else { kind % 2usize == 1usize }
+        for i in 0usize..n {
+            let at = if pass == 0usize { i * n } else { i }
+            let mut t = [0i64; 32]
+            for j in 0usize..n { t[j] = values[at + j * step].to_i64() }
+            if lossless { walsh(mut t) }
+            else if sine { adst(mut t, tx + 2usize) }
+            else { dct(mut t, tx + 2usize) }
+            for j in 0usize..n {
+                if t[j] < -32768i64 || t[j] > 32767i64 { return Err(media_err(.InvalidData, i, 1811u32)) }
+                let v = t[j].to_i32()
+                values[at + j * step] = if pass == 1usize && !lossless { (v + (1i32 << (shift - 1u32))) >> shift } else { v }
+            }
+        }
+    }
+    Ok(())
+}
