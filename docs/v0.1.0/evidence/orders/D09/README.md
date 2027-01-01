@@ -931,3 +931,27 @@ time python3 -B packages/media/tests/test_hevc_mp4.py "$MCLI"
 All 46 Main-profile pictures matched FFmpeg, including multi-slice refreshes, skips, fractional motion and a weighted fade. FFmpeg trace_headers confirmed the alternative initialization indices and explicit luma weights. The refresh sequence also matched in MP4 and after adding two CABAC zero words. The focused CABAC proof took 0.95 s. Locked resolution passed. Native driver grew from 3,197,352 to 3,232,680 bytes (+35,328). Final build 21.84 s, AVC intra 1.14 s, AVC motion 0.42 s. Before the final Baseline profile consistency check, 17 VM tests (2.91 s), AVC and AV1 MP4 (0.52 s), HEVC (0.94 s) and HEVC MP4 (0.52 s) passed.
 
 Interlacing, B pictures, multiple references, slice groups, High profile, broader conformance and original fuzz, performance and hardware targets remain open.
+
+### D09 — AVC High profile, progressive I/P
+
+At `82ac95e7` the Main control passed and a High IDR failed with unsupported profile (1402). Commit `1aeb68db` adds High headers, 8×8 prediction with filtered references, adaptive transforms with flat scaling lists, separate Cr quantization and MP4 configuration checking. CABAC uses the additional High contexts. CAVLC keeps the four coefficient lists separate until deblocking. The [ITU-T H.264 specification](https://www.itu.int/rec/T-REC-H.264-202108-S/en) supplies the numerical tables and algorithms, particularly clauses 8.3.2, 8.5.13 and 9.3.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 and x264 core 165 r3222.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_h264_high.py "$MCLI"
+time python3 -B packages/media/tests/test_h264.py "$MCLI"
+time python3 -B packages/media/tests/test_h264_video.py "$MCLI"
+time python3 -B packages/media/tests/test_h264_cabac.py "$MCLI"
+time python3 -B packages/media/tests/test_mp4_video.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+All 29 High pictures matched FFmpeg, covering CAVLC, CABAC, cropping, fractional scrolling and multi-slice refresh. The final 11 pictures also matched in MP4. Inconsistent MP4 depth and truncated Annex B failed with prior output preserved. The focused proof took 1.12 s. AVC intra, motion, Main and indexed video controls passed in 1.13, 0.41, 0.86 and 0.45 s. Locked resolution and all 17 VM tests passed (3.08 s for the latter). Native driver size rose from 3,232,680 to 3,249,720 bytes (+17,040) with a 21.62 s build.
+
+Limitations include custom matrices, transform bypass, B pictures, multiple references, interlacing and slice groups. Broad codec conformance, original fuzzing, hardware and performance requirements remain open.
