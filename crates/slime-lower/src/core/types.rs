@@ -1190,11 +1190,6 @@ impl<'a> MirLowerCtx<'a> {
         }
     }
 
-    pub(crate) fn read_by_reference(&self, ty: &Ty) -> bool {
-        matches!(ty, Ty::VecList(_) | Ty::Map(..) | Ty::Set(_) | Ty::String)
-            || matches!(ty, Ty::Named(id, _) if self.hir.structs.contains_key(id) && !ty.is_copy(self.hir))
-    }
-
     #[inline]
     pub(crate) fn lookup_func(&self, did: &DefId) -> Option<FuncId> {
         let active = self.resolve_active_def(*did);
@@ -1295,7 +1290,7 @@ impl<'a> MirLowerCtx<'a> {
                             && self.module.type_needs_drop(&base_ty))
                         || self.module.is_type_linear(&base_ty)
                         || p.ty.as_ref().is_some_and(|t|
-                            self.read_by_reference(&slime_check::resolve_hir_type(self.hir, t)))))
+                            slime_check::resolve_hir_type(self.hir, t).read_by_reference(self.hir))))
             {
                 if matches!(base_ty, Type::Ref { .. }) {
                     base_ty
