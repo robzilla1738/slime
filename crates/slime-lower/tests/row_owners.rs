@@ -14,7 +14,7 @@ fn check(source: &str) {
     );
     let mut vm = slime_vm::Vm::new(&mir);
     assert_eq!(
-        vm.call_by_name("main", vec![]).unwrap(),
+        vm.call_by_name("main", vec![]).expect("run owned row case"),
         slime_vm::Value::I32(0)
     );
     assert!(vm.alloc_count > 0);
