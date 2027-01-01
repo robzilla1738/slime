@@ -2515,3 +2515,46 @@ three E0301 controls. The option and result suites raise cumulative
 standard native coverage to 125 of 131 tests across 54 of 57 files.
 Vector drain, HTTP and stream I/O are still open. Independent review
 of the previous change captured status 126 during child setup.
+
+### Native process setup and launch errors
+
+Independent review of `8daee2f9` captured status 126 for the standard
+interner, with no child stderr. Both the child process-group update
+and descriptor duplication used 126 for setup errors, so the precise
+failing call was ambiguous. Proof `d211f2da` verified a real program
+exit of 126 with distinct streams, a new process group and closed
+parent descriptors. A missing executable incorrectly looked like a
+program exiting with 127. The production process runtime reports
+NotFound. Implementation `a073d697` replaces both child-side setup
+paths and the competing parent group change with POSIX spawn file
+actions and attributes. A launch error no longer masquerades as an
+exit from an executed test.
+
+Same host as above. Start with `Z03_SLIMEC` pointing to the preceding
+`1a700cb3` stage two. Only the embedded POSIX runtime changed.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in s2 s3; do mkdir -p target/z03/spawn/$d; done
+root=target/z03/spawn
+time "$Z03_SLIMEC" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/native_spawn.py
+python3 -B compiler/tests/native_pipes.py
+python3 -B compiler/tests/native_diagnostics.py
+"$Z03_SLIMEC" test std/interner.slime --backend native --no-record --json -o "$root/interner"
+"$root/interner" 0
+```
+
+Stages took 5.49 and 5.20 seconds. Generated C and executables matched
+byte for byte. The binary grew from 1,001,672 to 1,002,248 bytes and
+the source from 2,682,283 to 2,683,343 bytes. All 12 process controls
+passed. The interner passed through the native driver and as a direct
+executable. This focused check does not quantify failure frequency
+or qualify other host platforms.
