@@ -66,12 +66,12 @@ def test_utf8():
         subprocess.run([SLIME, "build", source, "--target", "wasm", "-o", "out"],
                        cwd=work, check=True, stdout=subprocess.DEVNULL)
         subprocess.run(["node", "-e", WASM], cwd=work, check=True)
-        for snippet in INVALID:
+        for snippet, allowed in zip(INVALID, ({"E0409", "E_BORROW_ESCAPE"}, {"E0404", "E_ALIAS_CONFLICT"}), strict=True):
             source.write_text(snippet)
             invalid = subprocess.run([SLIME, "check", source, "--json"], cwd=work, capture_output=True)
             diagnostics = json.loads(invalid.stdout)
             print([d["message"] for d in diagnostics])
-            assert invalid.returncode and diagnostics
+            assert invalid.returncode and diagnostics and all(d["code"] in allowed for d in diagnostics)
 
 
 if __name__ == "__main__":

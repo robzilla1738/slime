@@ -6089,6 +6089,27 @@ program = "conformance/cases/library/builtin__str.from_utf8.static.slime"
 status = "works"
 
 [[rows]]
+id = "library.builtin.str.view_utf8.static"
+kind = "library"
+name = "str.view_utf8(bytes: [u8]) -> Option<str> from bytes"
+contract_key = "builtin.str.view_utf8.static"
+contract_ref = "contracts/v007_ops.toml#builtins.str.view_utf8.static"
+spec = ["01#3.5"]
+description = "Borrows validated UTF-8 bytes without allocation. Invalid input returns None."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__str.view_utf8.static.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__str.view_utf8.static.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__str.view_utf8.static.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__str.view_utf8.static.slime"
+status = "works"
+
+[[rows]]
 id = "library.builtin.String.push.method"
 kind = "library"
 name = "String.push(mut self, ch: char)"

@@ -4,6 +4,7 @@
 //! capacities with deterministic 32-bit FNV-1a + Murmur3 hashing across all targets.
 use super::*;
 pub(crate) mod storage;
+mod utf8;
 pub(crate) mod methods;
 
 pub(crate) type BufferTypes =
