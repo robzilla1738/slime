@@ -31,5 +31,6 @@ fn display_values() {
     assert_eq!(live.to_string(), "ready");
     assert_eq!(off.to_string(), "idle");
     assert_eq!(format!("{} and {live}", point), "41:-7 and ready");
-    assert_eq!(format!("{label}", label = &off), "idle");
+    let borrowed = &off;
+    assert_eq!(format!("{label}", label = borrowed), "idle");
 }

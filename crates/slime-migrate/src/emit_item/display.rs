@@ -6,7 +6,7 @@ use crate::emit_expr::WriteArgs;
 use std::collections::BTreeSet;
 use syn::{parse_quote_spanned, Expr, Stmt};
 
-pub(super) fn paths(items: &[Item]) -> BTreeSet<String> {
+pub(crate) fn paths(items: &[Item]) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
     let local = crate::collect_file_local_names(items);
     for root in ["std", "core"] {
@@ -61,7 +61,7 @@ fn mentions(tokens: proc_macro2::TokenStream, name: &syn::Ident) -> bool {
     })
 }
 
-pub(super) fn adapter(method: &syn::ImplItemFn) -> Option<syn::ImplItemFn> {
+pub(crate) fn adapter(method: &syn::ImplItemFn) -> Option<syn::ImplItemFn> {
     if method.sig.ident != "fmt" || method.sig.inputs.len() != 2 || method.sig.unsafety.is_some() {
         return None;
     }
@@ -112,4 +112,16 @@ pub(super) fn adapter(method: &syn::ImplItemFn) -> Option<syn::ImplItemFn> {
         None,
     );
     Some(output)
+}
+
+pub(crate) fn is_display(imp: &ItemImpl, paths: &BTreeSet<String>) -> bool {
+    imp.trait_.as_ref().is_some_and(|(negative, path, _)| {
+        let path = path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect::<Vec<_>>()
+            .join(".");
+        negative.is_none() && paths.contains(&path)
+    })
 }

@@ -1,6 +1,6 @@
 //! Rust item emitter: modules, uses, structs, enums, traits, impls, functions, tests, and derives.
 
-mod display;
+pub(crate) mod display;
 
 use crate::emit::Emitter;
 use crate::keywords::{escape_ident, escape_path_seg};
@@ -920,13 +920,10 @@ impl Emitter {
             self.index.is_std_default(path.segments.iter())
                 && matches!(imp.items.as_slice(), [ImplItem::Fn(f)] if f.sig.ident == "default" && f.sig.inputs.is_empty())
         });
-        let is_display = imp.trait_.as_ref().is_some_and(|(negative, path, _)| {
-            let path = path.segments.iter().map(|s| s.ident.to_string()).collect::<Vec<_>>().join(".");
-            negative.is_none() && self.display_paths.contains(&path)
-        });
+        let is_display = display::is_display(imp, &self.display_paths);
         let adapter = match imp.items.as_slice() {
             [ImplItem::Fn(m)] if is_display
-                && !self.index.method_rets.contains_key(&(target.text.clone(), "to_string".into())) =>
+                && !self.index.method_rets.contains_key(&(crate::types::strip_generic_args(&target.text).to_owned(), "to_string".into())) =>
             {
                 display::adapter(m)
             }
