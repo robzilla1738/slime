@@ -62,6 +62,15 @@ pub fn main() -> i32 {
     let b=blake3_chunk_cv(data[1024usize..2048usize],1u64)
     if blake3_parent_cv(a,b) != blake3_subtree_cv(data[0usize..2048usize],0u64) {return 31i32}
     if blake3_parent_root(a,b) != blake3(data[0usize..2048usize]) {return 32i32}
+    let mut stream = Blake3.new()
+    stream.update(data[0usize..0usize])
+    if stream.finish() != blake3(data[0usize..0usize]) {return 34i32}
+    let mut previous=0usize
+    for end in [1usize,63usize,64usize,65usize,1024usize,1024usize,1025usize,3072usize,4095usize,4096usize,8241usize] {
+        stream.update(data[previous..end])
+        if stream.finish() != blake3(data[0usize..end]) {return 35i32}
+        previous=end
+    }
     if before != heap_allocs() {return 33i32}
     0
 }""")
