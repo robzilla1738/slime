@@ -1,8 +1,39 @@
-//! Trait, generic-impl, blanket-impl, and default trait method lowering for named receivers.
+//! Trait, generic-impl, blanket-impl, and default trait method lowering for specialized receivers.
 
 use super::*;
 
 impl MirLowerCtx<'_> {
+    // A bounded method on T must select the checked trait implementation
+    // even when T specializes to a built-in collection or scalar.
+    pub(crate) fn lower_builtin_bound(
+        &mut self,
+        bc: &mut BodyCtx,
+        base: &HirExpr,
+        method: &str,
+        args: &[HirCallArg],
+        call: HirId,
+        span: MirSpan,
+    ) -> Option<Operand> {
+        if !matches!(self.check.expr_types.get(&base.id), Some(Ty::TypeParam(..))) {
+            return None;
+        }
+        let concrete = self.effective_expr_ty(base)?;
+        if matches!(concrete, Ty::Named(..)) {
+            return None;
+        }
+        let (mid, impl_args) = self.check.concrete_bound_method(self.hir, call, &concrete, method)?;
+        let hfn = self.hir.fns.get(&mid)?;
+        let mut actual = Vec::with_capacity(args.len() + 1);
+        actual.push(HirCallArg {
+            label: None,
+            mode: ArgMode::Normal,
+            value: base.clone(),
+            span: base.span,
+        });
+        actual.extend_from_slice(args);
+        Some(self.lower_known_call_with_recv(bc, hfn, &actual, call, Some(&impl_args), span))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn lower_named_method_call(
         &mut self,
