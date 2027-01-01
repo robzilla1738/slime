@@ -678,3 +678,65 @@ print("VM",passed,total)
 assert passed == total == 131
 PY
 ```
+
+## Staged follow-ups 129–141
+
+Darwin 27.3 arm64, LLVM 23, Rust 1.100.1, Python 3.15.3 and FFmpeg 9.1.
+The [local integration run](combined-checks.md#136-reviewed-follow-ups)
+covers 4200e17c. Subsequent changes have focused proofs on their individual
+revisions. No order or performance target has been accepted by this checkpoint.
+
+| Merge | Evidence | Independent result |
+| --- | --- | --- |
+| ef8f56d3 | [Read-only traversal](../Z02/box-reads.md) | Repeated tree walks from indexed records passed on four engines. |
+| cf5f1182 | [Heap bytes](../Z02/heap-bytes.md) | Replacements, first allocations and retained storage checked. A 1,025-byte request used 4,100 bytes on Wasm32. |
+| afcdb4cd | [Named Rust conversions](../Z01/named-into.md) | Mixed ownership, interior NUL, Unicode and empty inputs agreed on VM and JIT. |
+| fef56e92 | [MP4](../D09/README.md) | Four fragments after an indexed start matched all 17 reference frames. |
+| 5f2eb4ac | [Native tables](../Z03/README.md) | Reborrowed a row after a pair callback and stale handle check on VM and compiled C. |
+| 7bc633ec | Arabic shaping | Six further Tahoma runs matched glyphs, advances, clusters and offsets. |
+| 946666d4 | [Sequences](../Q06/sequences.md) | Ten clients based on documentation and ten independent boundary clients passed. |
+| 4200e17c | [Exclusive ranges](../Z02/window-sort.md) | Captured ranks with nested offsets, singleton and empty input passed on four engines. |
+| 9b0f2b3e | WebM Opus | Two 14,513-sample channels matched FFmpeg at the documented PCM bounds. Relative RMS error below 0.000003. |
+| 036e4cf9 | [CBOR](../Z02/README.md) | 48 original cases plus a binary zero and split UTF-8 map passed Blood and JIT. The extra case and five original cases passed VM. |
+| 59e3bb73 | Native tests | Independent repeated arrays and 35 native harness tests passed. Identical stage two and three C and binaries. 82/131 native standard cases pass. |
+| 6b560f1c | Error patterns | Nested result and error namespaces passed nine VM, JIT and tiered paths. Three wrong namespaces rejected. |
+| 2df46ac1 | AVI | Nine independent probes covering orientation, padding, limits, malformed input and Motion JPEG. |
+
+Run at the corresponding reviewed revision with the CLI in SLIME_BIN, the
+media test driver in MCLI and stage two in Z03_SLIMEC. For CBOR set SRC
+to the pinned Blood package, BLOOD_BIN to Blood 0.0.27 and OUT to a fresh
+work directory. See each order page for builds.
+
+```sh
+cargo test --locked --offline -p slime-migrate --test review_text_bound
+python3 -B crates/slime-cli/tests/review_cumulative_bytes.py
+python3 -B crates/slime-cli/tests/review_nested_error_namespace.py "$SLIME_BIN"
+python3 -B bench/v008/packages/tests/test_review_sequences_docs.py
+python3 -B bench/v008/packages/tests/test_review_sequences_edges.py
+python3 -B packages/media/tests/review_frag_offsets.py "$MCLI"
+python3 -B packages/media/tests/review_arabic_runs.py "$MCLI" /System/Library/Fonts/Supplemental/Tahoma.ttf
+python3 -B packages/media/tests/review_webm_packet_lossless_remux.py "$MCLI"
+python3 -B packages/media/tests/test_review_avi_layout.py "$MCLI"
+"$Z03_SLIMEC" run compiler/tests/review_table_reborrow.slime
+"$Z03_SLIMEC" build compiler/tests/review_table_reborrow.slime --rt compiler/rt/slime_selfhost_rt.c -o target/reborrow
+target/reborrow
+"$Z03_SLIMEC" test compiler/tests/review_native_checks.slime --backend native --json --no-record -o target/nativecheck
+python3 -B - <<'PY'
+from pathlib import Path
+import runpy
+check = runpy.run_path("crates/slime-cli/tests/vec_capacity.py")["test_capacity"]
+for case in ["slime-lower/tests/review_owned_nodes", "slime-cli/tests/review_ranked_window"]:
+    check.__globals__["PROGRAM"] = Path("crates", case+".slime").read_text()
+    check()
+PY
+export BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=2
+mkdir -p "$OUT/source"; cp -R "$SRC"/. "$OUT/source/"
+cp crates/slime-port/tests/review_cbor.blood "$OUT/source/"
+(cd "$OUT/source" && "$BLOOD_BIN" test --offline) >"$OUT/native.log" 2>&1 || { tail -16 "$OUT/native.log"; exit 1; }
+tail -4 "$OUT/native.log"
+cargo build --offline --locked -p slime-port >"$OUT/build.log" 2>&1
+target/debug/slime-port pkg blood "$OUT/source" -o "$OUT/translated" --json >"$OUT/report.json"
+"$SLIME_BIN" test "$OUT/translated" --no-record --offline --backend jit --jobs 2 >"$OUT/jit.log" 2>&1 || { tail -12 "$OUT/jit.log"; exit 1; }
+tail -2 "$OUT/jit.log"
+"$SLIME_BIN" test "$OUT/translated" --no-record --offline --backend vm --filter review >"$OUT/vm.log" 2>&1; tail -2 "$OUT/vm.log"
+```

@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "ed6e86281d5e7d7ff7d0ee1729678e51519acd3b",
-    "note": "AV1 alternate references, bidirectional motion and compound prediction and Opus multistream decoding passed independent controls. More profiles, hardware and qualification remain open.",
+    "commit": "2df46ac1f1f2851cc10eaeb9cbaa534addded3d9",
+    "note": "Fragmented MP4, Arabic single-script shaping, WebM Opus and AVI Motion JPEG passed additional independent checks. Broader profiles, bidi, devices and qualification remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -234,8 +234,8 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "f756d8d02bf59f3d964ccf6632e1b5959bdae4e8",
-    "note": "205 top-level packages. Audit passed 213 manifests including 207 grant-free, 212 imports and 432 tests. Ten relational and sparse libraries passed two independent reviews. The 300-package target, fuzzing and external use remain open.",
+    "commit": "946666d4f16bfdd64df06aa55f92a198f3a43c98",
+    "note": "215 top-level packages. The audit verified 223 manifests including 217 grant-free, 222 consumer imports and 454 tests. The remaining 85, independent external usage and qualification stay open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "ed6e86281d5e7d7ff7d0ee1729678e51519acd3b",
-    "note": "128 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "2df46ac1f1f2851cc10eaeb9cbaa534addded3d9",
+    "note": "141 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -480,20 +480,20 @@
     "state": "Implemented"
   },
   "Z01": {
-    "commit": "ca193b7d430eaa01a7509c0ef5cddf11a94ce444",
-    "note": "Anonymous Into<String> conversions passed mixed ownership and Unicode controls. Named generic parameters and whole-crate coverage remain open.",
+    "commit": "afcdb4cd7378ec4592ab494255342cd586ff1dda",
+    "note": "Named and anonymous Into<String> plus where clauses passed mixed ownership, UTF-8 and embedded NUL cases. Custom conversions and whole-crate migration are open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "9b0d2754c48f4cb60f1fa0c7da27230950bfdd2c",
-    "note": "Seven of 20 pinned Blood packages passed. Fuzzy had 59 matching reference and JIT cases with one added review case. CBOR and remaining migrations are open.",
+    "commit": "036e4cf916d24ae9bc2c79ee851900a4e808646c",
+    "note": "Eight of 20 pinned Blood packages passed their suites. CBOR passed 48 original and one added test on Blood and Slime JIT. The other 12 and broader migration targets remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "5011edd3c381d9d13cd44c23de7afe579bb3d658",
-    "note": "The self-hosted VM passed 131/131 standard cases and stages two and three were byte-identical. Self-hosted native execution and wider parity remain open.",
+    "commit": "6b560f1c149697f49eb4b177e16c29b6f0202a27",
+    "note": "Self-hosted standard tests reached 131/131 in VM and 82/131 in native execution. Stages two and three match. Native compilation for 25 standard files, broader coverage and qualification remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },

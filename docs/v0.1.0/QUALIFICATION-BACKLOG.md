@@ -114,3 +114,7 @@ The release port reader measured 1,989,376 bytes, up 4.85% from 1,897,296. The d
 ### Through follow-up 128
 
 Track the native media test driver at 4,026,824 bytes (+380,352 with multistream Opus), the release port reader at 2,340,336 bytes (+5.52%) and stage two at 882,792 bytes. Compare to qualified artifacts before deciding the size gate. The 131 standard cases passed on the self-hosted VM. Native parity, the remaining 13 pinned Blood packages and whole-crate Rust conversions are still implementation work. [Reproduction](evidence/orders/Q10/january-progress.md#staged-follow-ups-121128)
+
+### Through follow-up 141
+
+Stage two measured 916,344, 933,640 and 950,504 bytes in successive native table and testing changes. Compare all size growth against the original qualified artifact. The optimized Blood reader measured 2,396,128 bytes (+2.38%). Check map cleanup cost. Wasm32 still allocates four bytes per u8 vector slot. Preserve the counter reporting actual requested bytes while improving byte packing. Improve the early source diagnostic for a conditional shared slice assigned to an exclusive binding. MIR rejects it today. Track the 25 files that did not compile in the self-hosted native baseline as implementation work. [Review log](evidence/orders/Q10/january-progress.md#staged-follow-ups-129141)

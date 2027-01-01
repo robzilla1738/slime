@@ -121,3 +121,32 @@ python3 -B runtime/contracts/check_contracts.py
 cargo check --locked --offline --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
 cargo clippy --offline --locked --workspace --all-targets --keep-going -- -D warnings
 ```
+
+## 136 reviewed follow-ups
+
+At 4200e17c on Darwin 27.3 arm64 with LLVM 23, Rust 1.100.1 and Python
+3.15.3, 28 focused Rust tests, ownership and four-engine clients, three
+sequence consumer suites, generated references, 710 exported runtime
+contracts, the Wasm32 check and strict all-target workspace Clippy passed.
+Clippy took 52.10 s. The local log SHA-256 was
+`4e64d02a8311facdbd165dd728b796172911e0871dee8620765494c84a01c9a8`.
+This run leaves platform, hardware, timing and qualification work open.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export SLIME_BIN="$PWD/target/debug/slime"
+cargo build --offline --locked -p slime-cli -p slime-port
+cargo test --offline --locked -p slime-mir --test heap_bytes --test v01_op_table -p slime-replay --test heap_byte_state -p slime-lower --test slice_views -p slime-cranelift --test z02_heap_bytes -p slime-migrate --test z01_named_text --test review_text_bound --test review_text_impl
+python3 -B crates/slime-lower/tests/window_permissions.py
+python3 -B crates/slime-cli/tests/review_cumulative_bytes.py
+python3 -B crates/slime-cli/tests/box_and_row_reads.py
+python3 -B bench/v008/packages/tests/test_sequences_consumers.py
+python3 -B bench/v008/packages/tests/test_review_sequences_docs.py
+python3 -B bench/v008/packages/tests/test_review_sequences_edges.py
+python3 -B tools/spec_facts.py --check
+python3 -B tools/q05/build_offline_help.py --check
+python3 -B tools/gen_v007_api_docs.py --check
+python3 -B runtime/contracts/check_contracts.py
+cargo check --locked --offline --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
+cargo clippy --offline --locked --workspace --all-targets --keep-going -- -D warnings
+```
