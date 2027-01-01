@@ -108,6 +108,24 @@ class Cleanup(unittest.TestCase):
                 let _ = fail()
             }
         """
+        self.check_trap(source, "error\ninner\nouter\n")
+
+    def test_trapping_mutation_is_visible_on_unwind(self):
+        source = """
+            fn stop(mut x: i32) {
+                defer { x = x + 2i32 }
+                x = 40i32
+                assert(false)
+            }
+            pub fn main() {
+                let mut n = 3i32
+                defer println(n)
+                stop(mut n)
+            }
+        """
+        self.check_trap(source, "42\n")
+
+    def check_trap(self, source, expected):
         with tempfile.TemporaryDirectory(dir=".") as work:
             path = Path(work) / "main.slime"
             path.write_text(source)
@@ -120,10 +138,38 @@ class Cleanup(unittest.TestCase):
                     run = subprocess.run(command, capture_output=True, text=True, timeout=10)
                     self.assertNotEqual(run.returncode, 0)
                     self.assertIn("assert", run.stderr)
-                    self.assertEqual(run.stdout, "error\ninner\nouter\n")
+                    self.assertEqual(run.stdout, expected)
+
+    def test_deferred_take_follows_reads(self):
+        self.compare("""
+            fn consume(take x: String) { println(x) }
+            pub fn main() {
+                let s = String.from("once")
+                println(s)
+                defer consume(take s)
+            }
+        """, "once\nonce\n")
+
+    def test_labelled_jump(self):
+        self.compare("""
+            pub fn main() {
+                'outer: for i in 0i32..4i32 {
+                    defer println(i)
+                    for j in 10i32..12i32 {
+                        defer println(j)
+                        if i == 0i32 { continue 'outer }
+                        break 'outer
+                    }
+                }
+            }
+        """, "10\n0\n10\n1\n")
 
     def test_invalid_cleanup(self):
         cases = [
+            ('fn consume(take x: String) { println(x) }\n'
+             'fn f() { let s = String.from("test"); defer println(s); consume(take s) }', "E_USE_AFTER_MOVE"),
+            ('fn consume(take x: String) { println(x) }\n'
+             'fn f() { let s = String.from("test"); defer consume(take s); println(s) }', "E0407"),
             ("fn f() { errdefer println(1i32) }", "E0313"),
             ("fn f() { defer { return } }", "E0314"),
             ("fn f() { loop { defer { break }; break } }", "E0314"),
