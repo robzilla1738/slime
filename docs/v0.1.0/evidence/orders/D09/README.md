@@ -1373,3 +1373,27 @@ time slime test packages/media --offline --no-record --json
 ```
 
 Both audio-only and interleaved stereo decoded 4,800 frames at 109.36 dB SNR against libopus multistream. The interleaved 5.1 case reached 134.00 dB. Xiph and signed EBML laces reached 109.36 dB. Repeated fixed-lace packets produced a reference peak of 1.3767. The raw score was 32.19 dB, with maximum absolute error 0.000031 against the reference clamped to the PCM output range. Fixed-lace PCM matched Ogg byte for byte. Ten malformed or unsupported inputs preserved prior output. Previous WebM, AV1, surround, mode transition and SILK controls, locked resolution and 21 VM tests passed. Build 50.57 s, driver 4,128,056 bytes (+83,152 for size follow-up), new proof 0.57 s, previous comparisons 3.05 s, VM 3.63 s. Negative or midstream discard padding, timestamp discontinuities, encrypted tracks, hardware coverage and D09 fuzz and speed qualification remain open.
+
+## AVI picture playback
+
+Proof 8bde65f0, fixture correction 654e0ea5, implementation 761d8d26. macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, Pillow 13.0.0 and FFmpeg 9.1. The original decoder handled a standalone JPEG but provided no AVI playback command. The first stream tag in the generated file was inside a JUNK payload. FFmpeg confirmed that mutating it preserved every picture. The corrected fixture keeps this control and separately corrupts the first actual frame size in movi.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_avi_playback.py "$MCLI"
+time PYTHONPATH=packages/media/tests python3 -B - "$MCLI" <<'PY'
+from pathlib import Path
+import tempfile,sys
+from differential import test_jpeg
+from closure_d09_tests import test_progressive_jpeg
+with tempfile.TemporaryDirectory() as tmp:
+    test_jpeg(sys.argv[1],Path(tmp))
+    test_progressive_jpeg(sys.argv[1],Path(tmp))
+PY
+time slime test packages/media --offline --no-record --json
+```
+
+Five frames each across twelve variants. Motion JPEG mean absolute error 0.0241 against FFmpeg, including omitted Annex K Huffman tables. BGR24 and BGRX32 both matched byte for byte. Includes audio-first tracks, padded rows, both image orientations, odd chunk sizes, record lists and AVIX continuations. All 21 damaged inputs or inadequate limits preserved prior output. The existing JPEG controls, 21 VM tests and locked resolution passed. Build 46.54 s, driver 4,162,024 bytes (+33,968), AVI 0.59 s, JPEG 0.90 s and VM 3.45 s. Interlaced paired fields, palette formats, dropped-frame synthesis, other AVI codecs, hardware testing and D09 fuzz and throughput qualification remain open.
