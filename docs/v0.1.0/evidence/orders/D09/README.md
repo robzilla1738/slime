@@ -573,3 +573,32 @@ python3 -B packages/media/tests/test_h264_video.py "$MCLI"
 The VM passed 5/5 in 249 ms. The locked CLI check passed. The native dev tool grew from 1,431,784 to 1,466,856 bytes (+35,072). The uncached build took 12.17 seconds. All 16 single-picture cases and 54 pictures in five video streams matched FFmpeg exactly. Nine malformed or unsupported single-picture inputs and three damaged streams were rejected. The 14-frame refresh case reported zero leaked bytes.
 
 Still open are multi-reference lists, reference reordering, weighted prediction, adaptive marking, B pictures, constrained intra prediction in P pictures, CABAC, interlaced/High-profile video, flexible slice ordering, MP4 extraction and the rest of D09 including Opus synthesis, AVIF/AV1 pixels, HEVC, VP9 and all original qualification targets. This is implementation evidence only.
+
+## January 1 follow-up · Ogg Opus SILK synthesis
+
+The baseline at `334a20e4` parsed Ogg headers and returned `UnsupportedCodec` for waveform synthesis. With the independent oracle at `c6806adb`, the probe passed and the CLI lacked a decode command. `60468d86` implements mono SILK. The stereo comparison at `9e512e9d` returned `UnsupportedFeature` until `bd262f91`. In-band redundancy at `f8744bf7` failed until `4695d9a2`. The lost-page case at `e1ca9ba7` initially returned 268 samples despite a gap. Implementation commit `1389fc06eb68a5697fa1da3cd3e67b732667d5ec` rejects discontinuous input and checks full decoded sample budgets before trimming in place.
+
+The Slime implementation follows [RFC 6716 sections 4.1 and 4.2](https://www.rfc-editor.org/rfc/rfc6716#section-4.2) including its probability and vector tables. It uses [the reference resampler's native-rate delays](https://github.com/xiph/opus/blob/main/silk/resampler.c) and [RFC 7845](https://www.rfc-editor.org/rfc/rfc7845) gain and timing units. FFmpeg generates the test inputs. Python calls libopus only as an independent reference decoder. Neither the package nor its CLI links native codec libraries.
+
+Measured on macOS 27.3.1 arm64 with Slime 0.0.10, Python 3.15.3, FFmpeg 9.1, libopus 1.6.1 and macOS leaks.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+slime test packages/media --offline --no-record --json
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+python3 -B packages/media/tests/test_opus_silk.py "$MCLI"
+python3 -B packages/media/tests/test_opus_framing.py "$MCLI"
+(
+  cd "$OUT"
+  ffmpeg -loglevel error -f lavfi -i anoisesrc=color=pink:seed=12:sample_rate=8000 -t 0.30 -c:a libopus -application voip -b:a 12k -frame_duration 20 -vbr on noise8000.ogg
+  SLIME_GRANT_FS_ROOT="$PWD" leaks --atExit -- "$MCLI" opus-decode noise8000.ogg leak.f32
+)
+```
+
+The VM passed 6/6 in 263 ms and the locked CLI check passed. The native dev tool grew from 1,466,856 to 1,782,888 bytes (+316,032). The last build took 10.31 seconds. The 2,400-sample leak check reported zero leaked bytes.
+
+All 36 synthetic 8, 12 and 16 kHz waveform comparisons passed at 31.04–55.10 dB SNR without shifting outputs. These cover mono 10/20/40/60 ms frames, stereo and continuous playback with redundant frames. Four packed CBR/VBR streams passed, including padding and negative gain. The decoder rejected all 15 damaged or unsupported inputs. All 2,304 seeded entropy packets in valid envelopes produced bounded PCM of the expected length.
+
+This covers fixed-rate SILK-only streams with mapping family zero. CELT, Hybrid, resampling across rate changes, chained streams, multistream mappings, packet-loss recovery, Opus conformance vectors, the remaining image/video formats, billion-run fuzzing per format and the 1.2× speed target remain open. The synthetic comparison threshold supplements the original requirements. This is implementation evidence only.

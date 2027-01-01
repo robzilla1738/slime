@@ -751,6 +751,16 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
+    if cmd == "opus-decode" && Process.arg_count() >= 4u32 {
+        match decode_opus_ogg(sl, lim) {
+            Ok(pcm) => {
+                if !write_pcm_f32_le(Process.arg(3u32), pcm) { return 2i32 }
+                print_pcm_ok(pcm)
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
     if cmd == "opus-probe" {
         match probe_opus_ogg(sl, lim) {
             Ok(info) => {

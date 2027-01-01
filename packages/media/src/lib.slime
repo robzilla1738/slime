@@ -16,6 +16,7 @@ pub mod wav
 pub mod flac
 pub mod mp3_tables
 pub mod mp3
+mod silk
 pub mod opus
 pub mod video
 
@@ -240,4 +241,37 @@ test "H264 predictive video respects aggregate limits" {
     let video = h264.decode_h264_video(input, limits)?
     assert video.frame_count == 2usize && video.pixels.len() == 768usize
     for i in 0usize..384usize { assert video.pixels[i] == video.pixels[384usize + i] }
+}
+
+test "SILK sample and allocation limits apply before trimming" {
+    // 20 ms of seeded pink noise at 8 kHz from libopus, with zero pre-skip.
+    // The independent decoder provides the expected waveform.
+    let input = [
+        79u8, 103u8, 103u8, 83u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 27u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 196u8, 250u8,
+        169u8, 184u8, 1u8, 19u8, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8,
+        1u8, 1u8, 0u8, 0u8, 64u8, 31u8, 0u8, 0u8, 0u8, 0u8, 0u8, 79u8,
+        103u8, 103u8, 83u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 27u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 141u8, 130u8, 75u8,
+        72u8, 1u8, 16u8, 79u8, 112u8, 117u8, 115u8, 84u8, 97u8, 103u8, 115u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 79u8, 103u8, 103u8, 83u8, 0u8,
+        4u8, 192u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 27u8, 0u8, 0u8,
+        0u8, 2u8, 0u8, 0u8, 0u8, 228u8, 165u8, 140u8, 121u8, 1u8, 26u8, 8u8,
+        132u8, 158u8, 193u8, 188u8, 117u8, 169u8, 212u8, 84u8, 193u8, 165u8, 4u8, 100u8,
+        250u8, 159u8, 247u8, 103u8, 212u8, 3u8, 218u8, 237u8, 213u8, 152u8, 129u8, 138u8,
+        95u8,
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_samples = 159u64
+    assert opus.decode_opus_ogg(input, limits).is_err()
+    limits.max_samples = 160u64
+    limits.max_output_bytes = 639usize
+    assert opus.decode_opus_ogg(input, limits).is_err()
+    limits.max_output_bytes = 640usize
+    let pcm = opus.decode_opus_ogg(input, limits)?
+    assert pcm.sample_rate == 8000u32 && pcm.channels == 1u32
+    assert pcm.frames == 160u64 && pcm.samples.len() == 160usize
+    for i in 0usize..5usize { assert pcm.samples[i] == 0.0f32 }
+    assert pcm.samples[64usize] >= -0.2100454f32 && pcm.samples[64usize] <= -0.2080454f32
+    assert pcm.samples[101usize] >= 0.0348887f32 && pcm.samples[101usize] <= 0.0368887f32
 }
