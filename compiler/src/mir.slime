@@ -10,7 +10,7 @@ use crate.ast.{
     ParamMode, PatKind, StmtKind,
 }
 use crate.resolve.{ResolvedProgram}
-use crate.check.{CheckResult, ScalarConstant, base_type_head, constant_at, imported_module, matrix_width, method_leaf, mutates_receiver, receiver_call, ty_to_str, wrapped_method}
+use crate.check.{CheckResult, ScalarConstant, base_type_head, constant_at, imported_module, is_exchange, matrix_width, method_leaf, mutates_receiver, receiver_call, ty_to_str, wrapped_method}
 
 @copy
 pub enum OpKind {
@@ -1167,6 +1167,21 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                 arg_modes_l.push(am)
                 i += 1usize
             }
+            if is_exchange(checked, off + eu) {
+                let lhs = arg_ops[0usize]
+                let rhs = arg_ops[1usize]
+                let storage = expr_ty(checked, off, ast.call_args[els.to_usize()].value)
+                let old = emit_assign_rval(mut c, storage.as_str(), use_rv(lhs))
+                let left = c.f.ops[lhs.to_usize()].u32_val
+                assign_to(mut c, left, use_rv(rhs))
+                let swap = ast.exprs[ea.to_usize()].text == "swap"
+                if swap {
+                    let right = c.f.ops[rhs.to_usize()].u32_val
+                    assign_to(mut c, right, use_rv(old))
+                }
+                store_places(mut c, mut stores)
+                return if swap { op_unit(mut c) } else { old }
+            }
             let leaf = match dispatch(checked.instances, c.active, off + eu) {
                 Some(id) => instance_label(checked, id),
                 None => callee_to_name(ast, ea),
@@ -1238,7 +1253,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             if ns_path {
                 let ns = ast.exprs[ea.to_usize()].text.clone()
                 let shadowed = match lookup_local(c, ns.as_str()) { Some(_) => true, None => false }
-                if checked.module_calls[off + eu] || (!shadowed && match receiver_call(checked, off + eu) { None => true, _ => false } && (ns.as_str() == "String" || ns.as_str() == "Vec" || ((ns == "f32" || ns == "f64") && etext == "from_bits") || (matrix_width(ns.as_str()) > 0usize && (etext == "identity" || etext == "from_cols")))) {
+                if checked.module_calls[off + eu] || (!shadowed && match receiver_call(checked, off + eu) { None => true, _ => false } && (ns.as_str() == "Map" || ns.as_str() == "Set" || ns.as_str() == "String" || ns.as_str() == "Vec" || ((ns == "f32" || ns == "f64") && etext == "from_bits") || (matrix_width(ns.as_str()) > 0usize && (etext == "identity" || etext == "from_cols")))) {
                     // Module functions and static constructors have no receiver argument.
                     let mut stores: Vec<MirStmt> = Vec.new()
                     let mut arg_ops: Vec<u32> = Vec.new()
@@ -1848,7 +1863,12 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
             et = String.from(inner[0usize..semi])
         }
         let c_l = new_temp(mut c, coll_ty.as_str())
-        assign_to(mut c, c_l, use_rv(coll_op))
+        if coll_ty.starts_with("Map<") || coll_ty.starts_with("Set<") {
+            assign_to(mut c, c_l, MirRval {
+                kind: .MethodCall, op_code: 0u32, name: String.from("#rows"),
+                ops_start: coll_op, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+            })
+        } else { assign_to(mut c, c_l, use_rv(coll_op)) }
         let n_l = new_temp(mut c, "usize")
         let c_o = op_local(mut c, c_l)
         assign_to(mut c, n_l, MirRval {

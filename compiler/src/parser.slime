@@ -940,8 +940,10 @@ fn parse_call_args(toks: [Token], mut p: Parser) -> (u32, u32) {
         else if check(toks, p, .Take) {
             let nk = peek_kind(toks, p, 1usize)
             let is_mod = match nk {
-                .Ident => true, .SelfLower => true, .Take => true, .Test => true,
-                .LBracket => true,
+                .Ident => true, .SelfLower => true, .SelfUpper => true, .Take => true, .Test => true,
+                .Int => true, .Float => true, .StrLit => true, .RawStrLit => true, .CharLit => true,
+                .True => true, .False => true, .LParen => true, .LBracket => true, .LBrace => true,
+                .Bang => true, .Minus => true, .Tilde => true, .Pipe => true, .PipePipe => true,
                 _ => false,
             }
             if is_mod { let _ = bump_idx(toks, mut p); mode = .Take }

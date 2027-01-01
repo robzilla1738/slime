@@ -14,7 +14,7 @@ use crate.ast.{
 }
 use crate.resolve.{ResolvedProgram}
 use crate.mir.{lower_assign_op_to_bin}
-use crate.check.{
+use crate.check.{is_exchange,
     CheckResult, ScalarConstant, base_type_head, constant_at, enum_variant_info, field_position, generic_inner, imported_module, is_copy_primitive, is_float_ty, is_int_ty,
     is_float_vector, matrix_width, vector_component, vector_method, vector_width,
     arithmetic_method, float_method, math_arity, method_leaf, receiver_call, slice_type, ty_to_str, wrapped_method,
@@ -1124,6 +1124,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.from("()") }
     let eu = eid.to_usize()
     let checked = cg.checked.expr_types[cg.mod_off + eu].clone()
+    if is_exchange(cg.checked, cg.mod_off + eu) { return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str()) }
     if checked.starts_with("fn<") { return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str()) }
     if match ast.exprs[eu].kind { .Call => true, _ => false } {
         if cg.checked.expr_types[cg.mod_off + ast.exprs[eu].a.to_usize()].starts_with("fn<") {
@@ -2783,7 +2784,12 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
             o.push_str(" })")
             o
         }
-        .Call => emit_call(prog, ast, mut cg, ea, els, ell, expected),
+        .Call => {
+            if is_exchange(cg.checked, cg.mod_off + eu) {
+                return emit_exchange(prog, ast, mut cg, ea, els.to_usize())
+            }
+            emit_call(prog, ast, mut cg, ea, els, ell, expected)
+        }
         .MethodCall => {
             match receiver_call(cg.checked, cg.mod_off + eu) {
                 Some(site) => {
@@ -3278,6 +3284,25 @@ fn print_value(fnm: str, at: str, av: str) -> String {
         line.push_str("));\n")
     }
     line
+}
+
+fn emit_exchange(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, first: usize) -> String {
+    let lhs = ast.call_args[first].value
+    let rhs = ast.call_args[first + 1usize].value
+    let ty = infer_ty(prog, ast, cg, lhs, "unknown")
+    let left = emit_expr(prog, ast, mut cg, lhs, ty.as_str())
+    let right = emit_expr(prog, ast, mut cg, rhs, ty.as_str())
+    let swap = ast.exprs[ea.to_usize()].text == "swap"
+    let next = if swap { right.clone() } else { save_value(mut cg, ty.as_str(), right.as_str()) }
+    let old = save_value(mut cg, ty.as_str(), left.as_str())
+    let mut line = String.from("  ")
+    line.push_str(left.as_str()); line.push_str(" = "); line.push_str(next.as_str()); line.push_str(";\n")
+    if swap {
+        line.push_str("  "); line.push_str(right.as_str()); line.push_str(" = "); line.push_str(old.as_str())
+        line.push_str(";\n")
+    }
+    emit_stmt(mut cg, line.as_str())
+    if swap { String.from("0") } else { old }
 }
 
 fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell: u32, expected: str) -> String {

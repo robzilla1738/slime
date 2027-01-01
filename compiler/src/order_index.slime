@@ -1,0 +1,108 @@
+//! Open addressing for the self-hosted VM. The layout follows std/map.
+//! Row and order positions start at one. Zero always denotes a hole.
+//! At half load the inverse positions in the low half of aux cannot
+//! overlap the cached hashes in its high half.
+
+@copy
+pub struct IndexSlot {
+    pub bucket: u32,
+    pub order: u32,
+    pub aux: u32,
+}
+
+pub fn copy_index(slots: [IndexSlot]) -> Vec<IndexSlot> {
+    let mut result: Vec<IndexSlot> = Vec.with_capacity(slots.len())
+    for i in 0usize..slots.len() { result.push(slots[i]) }
+    result
+}
+
+pub fn append_row(mut slots: Vec<IndexSlot>, row: u32, hash: u32) {
+    let cap = slots.len()
+    let position = slots[0usize].order + 1u32
+    let mut b = hash.to_usize() & (cap - 1usize)
+    while slots[b].bucket != 0u32 { b = (b + 1usize) & (cap - 1usize) }
+    slots[b].bucket = row
+    slots[0usize].order = position
+    slots[position.to_usize()].order = row
+    slots[row.to_usize() - 1usize].aux = position
+    slots[cap - row.to_usize()].aux = hash
+}
+
+pub fn reserve_rows(mut slots: Vec<IndexSlot>, want: usize) -> bool {
+    if want <= slots.len() / 2usize { return true }
+    let mut cap = 8usize
+    while cap / 2usize < want {
+        if cap >= 2147483648usize { return false }
+        cap *= 2usize
+    }
+    let mut grown: Vec<IndexSlot> = Vec.with_capacity(cap)
+    for i in 0usize..cap { grown.push(IndexSlot { bucket: 0u32, order: 0u32, aux: 0u32 }) }
+    if slots.len() > 0usize {
+        let end = slots[0usize].order.to_usize() + 1usize
+        for i in 1usize..end {
+            let row = slots[i].order
+            if row != 0u32 { append_row(mut grown, row, slots[slots.len() - row.to_usize()].aux) }
+        }
+    }
+    slots = grown
+    true
+}
+
+fn compact_order(mut slots: Vec<IndexSlot>, tail: u32) -> u32 {
+    let mut kept = 0u32
+    for i in 1usize..tail.to_usize() + 1usize {
+        let row = slots[i].order
+        if row != 0u32 {
+            kept += 1u32
+            slots[kept.to_usize()].order = row
+            slots[row.to_usize() - 1usize].aux = kept
+        }
+    }
+    kept
+}
+
+pub fn erase_row(mut slots: Vec<IndexSlot>, at: usize, count: u32, unordered: bool) {
+    let cap = slots.len()
+    let mask = cap - 1usize
+    let row = slots[at].bucket
+    let mut hole = at
+    let mut scan = (hole + 1usize) & mask
+    while slots[scan].bucket != 0u32 {
+        let candidate = slots[scan].bucket
+        let home = slots[cap - candidate.to_usize()].aux.to_usize() & mask
+        if ((hole + cap - home) & mask) < ((scan + cap - home) & mask) {
+            slots[hole].bucket = candidate
+            hole = scan
+        }
+        scan = (scan + 1usize) & mask
+    }
+    slots[hole].bucket = 0u32
+    let mut tail = slots[0usize].order
+    let position = slots[row.to_usize() - 1usize].aux
+    slots[position.to_usize()].order = 0u32
+    if unordered && position != tail {
+        let last = slots[tail.to_usize()].order
+        slots[position.to_usize()].order = last
+        slots[last.to_usize() - 1usize].aux = position
+        slots[tail.to_usize()].order = 0u32
+    }
+    while tail > 0u32 && slots[tail.to_usize()].order == 0u32 { tail -= 1u32 }
+
+    // Both removals fill the dense row from the back. Stable removal
+    // retains the original order position of that last dense payload.
+    if row != count {
+        let hash = slots[cap - count.to_usize()].aux
+        let mut bucket = hash.to_usize() & mask
+        while slots[bucket].bucket != count { bucket = (bucket + 1usize) & mask }
+        slots[bucket].bucket = row
+        slots[cap - row.to_usize()].aux = hash
+        let order = slots[count.to_usize() - 1usize].aux
+        slots[order.to_usize()].order = row
+        slots[row.to_usize() - 1usize].aux = order
+    }
+    let live = count - 1u32
+    if tail > live && tail - live >= (tail + 3u32) / 4u32 {
+        tail = compact_order(mut slots, tail)
+    }
+    slots[0usize].order = tail
+}
