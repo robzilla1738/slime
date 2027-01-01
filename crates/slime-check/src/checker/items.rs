@@ -663,6 +663,11 @@ impl Checker<'_> {
                     targets::check_hir_type_guards(self, t);
                 }
                 let ann_ty = ty.as_ref().map(|t| self.lower_hir_type(t));
+                let inspect_pattern = else_branch.is_some()
+                    && !matches!(pattern.kind, HirPatternKind::Binding { subpattern: None, .. });
+                if inspect_pattern {
+                    self.borrowed_place_exprs.insert(init.id);
+                }
                 let init_ty = self.check_expr(init, ann_ty.as_ref());
                 let final_ty = if let Some(ref ann) = ann_ty {
                     if let Some(bounds) = self.opaque_exprs.get(&init.id) {
@@ -775,7 +780,7 @@ impl Checker<'_> {
                         self.record_move(init, &final_ty);
                         self.moved_locals.insert(*src_id, init.span);
                     }
-                } else {
+                } else if !inspect_pattern || !self.non_copy_index_ids.contains(&init.id) {
                     self.record_move(init, &final_ty);
                 }
                 self.bind_pattern(pattern, &final_ty);
