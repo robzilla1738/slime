@@ -33,7 +33,6 @@ struct GenReg {
 }
 
 struct LocalVar {
-    loan: bool,
     name: String,
     c_name: String,
     ty: String,
@@ -465,7 +464,6 @@ fn bind_c_var(mut cg: Cg, name: str, ty: str, is_ptr: bool) -> String {
     cn.push_u64_dec(cg.tmp_id.to_u64())
     cg.tmp_id += 1u32
     cg.vars.push(LocalVar {
-        loan: false,
         name: String.from(name),
         c_name: cn.clone(),
         ty: String.from(ty),
@@ -2415,8 +2413,6 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
                             d.push_str(rhs.as_str())
                             d.push_str(";\n")
                             emit_stmt(mut cg, d.as_str())
-                            let latest = cg.vars.len() - 1usize
-                            cg.vars[latest].loan = loan
                             if own { emit_owner_guard(mut cg, cn.as_str(), inf.as_str()) }
                         }
                         _ => {
@@ -2439,7 +2435,7 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
                 let rv = emit_expr(prog, ast, mut cg, st_val, lt.as_str())
                 let op = lower_assign_op_to_bin(st_op)
                 let mut line = String.from("  ")
-                if op == NO_NODE && requires_drop(cg.owners.as_slice(), lt.as_str()) {
+                if op == NO_NODE && requires_drop(cg.owners.as_slice(), lt.as_str()) && !cg.checked.payload_views[cg.mod_off + st_ex.to_usize()] {
                     let saved = save_value(mut cg, lt.as_str(), rv.as_str())
                     line.push_str(owner_helper(lt.as_str(), "_replace").as_str()); line.push_str("(&(")
                     line.push_str(emit_borrowed(prog, ast, mut cg, st_ex, lt.as_str()).as_str())
@@ -4614,28 +4610,19 @@ fn table_arg(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, pos: usize)
     save_value(mut cg, ty.as_str(), expr.as_str())
 }
 
-/// Existing places stay borrowed. A fresh temporary belongs to the
-/// containing expression and must outlive all uses of its address.
 fn projection_loan(ast: Ast, cg: Cg, eid: u32) -> bool {
     if eid == NO_NODE { return false }
     let eu = eid.to_usize()
+    if cg.checked.payload_views[cg.mod_off + eu] { return true }
     match ast.exprs[eu].kind {
         .Index => true,
-        .Path => match find_var(cg, ast.exprs[eu].text.as_str()) {
-            Some(id) => cg.vars[id].loan,
-            None => false,
-        },
         .Field => projection_loan(ast, cg, ast.exprs[eu].a),
-        .MethodCall => {
-            if instance_receiver(cg.checked, cg.mod_off + eu, cg.active).is_some() { return false }
-            let name = ast.exprs[eu].text.clone()
-            if name == "get" || name == "get_mut" || name == "first" || name == "last" { return true }
-            (name == "unwrap" || name == "ok" || name == "err") && projection_loan(ast, cg, ast.exprs[eu].a)
-        }
         _ => false,
     }
 }
 
+/// Existing places stay borrowed. A fresh temporary belongs to the
+/// containing expression and must outlive all uses of its address.
 fn read_operand(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, ty: str) -> String {
     let base = emit_borrowed(prog, ast, mut cg, eid, ty)
     if match ast.exprs[eid.to_usize()].kind { .Path => true, .Field => true, .Index => true, _ => false } ||

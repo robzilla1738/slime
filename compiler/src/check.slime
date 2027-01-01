@@ -88,6 +88,7 @@ pub struct CheckResult {
     pub diags: Vec<Diag>,
     pub expr_types: Vec<String>,
     pub view_sources: Vec<u32>,
+    pub payload_views: Vec<bool>,
     pub module_calls: Vec<bool>,  // one slot per expression, indexed like expr_types
     pub mod_type_offsets: Vec<u32>,
 }
@@ -4169,5 +4170,5 @@ pub fn check_bodies(prog: ResolvedProgram) -> (CheckResult, Vec<GenericCall>) {
         li += 1usize
     }
     let instances = Instances { bodies: Vec.new(), calls: Vec.new() }
-    (CheckResult { table_sites: ctx.table_sites, table_widths: Vec.new(), exchanges: ctx.exchanges, lambdas: ctx.lambdas, closure_ids: ctx.closure_ids, constants: ctx.constants, constant_sites: ctx.constant_sites, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, view_sources: ctx.view_sources, module_calls: ctx.module_calls, mod_type_offsets: offsets }, ctx.generic_calls)
+    (CheckResult { table_sites: ctx.table_sites, table_widths: Vec.new(), exchanges: ctx.exchanges, lambdas: ctx.lambdas, closure_ids: ctx.closure_ids, constants: ctx.constants, constant_sites: ctx.constant_sites, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, view_sources: ctx.view_sources, payload_views: Vec.new(), module_calls: ctx.module_calls, mod_type_offsets: offsets }, ctx.generic_calls)
 }
