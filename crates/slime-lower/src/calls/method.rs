@@ -1152,20 +1152,38 @@ impl<'a> MirLowerCtx<'a> {
                 return enum_tag_is(bc, recv, tag, span);
             }
             ("unwrap_or", Type::Enum(eid)) if args.len() == 1 => {
-                let success = u32::from(matches!(self.check.expr_types.get(&base.id), Some(Ty::Option(_))));
-                let elem = self.module.enums[eid.index()].variants[success as usize].payload[0].clone();
-                let tmp = bc.new_temp(rty, span);
-                bc.emit(Statement::Assign { place: Place::local(tmp), rvalue: Rvalue::Use(recv), span });
+                let (success, failure) = match self.check.expr_types.get(&base.id) {
+                    Some(Ty::Option(_)) => (1, 0),
+                    _ => (0, 1),
+                };
+                let variants = &self.module.enums[eid.index()].variants;
+                let elem = variants[success as usize].payload[0].clone();
+                let drop_error = variants[failure]
+                    .payload
+                    .iter()
+                    .any(|ty| self.module.type_needs_drop(ty));
+                let tmp = bc.value_local(recv, rty, span);
                 let default = self.lower_expr(bc, &args[0].value);
-                let fallback = bc.new_temp(elem.clone(), span);
-                bc.emit(Statement::Assign { place: Place::local(fallback), rvalue: Rvalue::Use(default), span });
+                let fallback = bc.value_local(default, elem.clone(), span);
                 let tag = bc.value(Type::U32, Rvalue::EnumTag(Place::local(tmp)), span);
                 let cond = bc.value(Type::Bool, Rvalue::BinaryOp {
                     lhs: tag, op: BinOp::Eq, rhs: Operand::Const(ConstValue::U32(success)),
                 }, span);
-                return bc.select_operand(elem, cond, span,
+                // The success edge moves a downcast projection. The other
+                // edge still owns the complete enum, including any Err payload.
+                let chosen = bc.select_local(
+                    elem,
+                    cond,
+                    span,
                     |bc| self.read_place_op(&bc.func, Place::local(tmp).downcast(success).field(0)),
-                    |bc| self.read_place_op(&bc.func, Place::local(fallback)));
+                    |bc| {
+                        if drop_error {
+                            bc.emit(Statement::Drop { place: Place::local(tmp), span });
+                        }
+                        self.read_place_op(&bc.func, Place::local(fallback))
+                    },
+                );
+                return self.read_place_op(&bc.func, Place::local(chosen));
             }
             ("expect" | "unwrap", Type::Enum(eid)) => {
                 let eid = *eid;
