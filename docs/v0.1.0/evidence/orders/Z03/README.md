@@ -2043,3 +2043,54 @@ The direct scalar, iterator, width, projection and parse clients also ran
 through generated C. Generic projection dispatch covers direct arguments
 from fields of a type parameter. Nested schema paths, native coverage of
 the full library, exact stage agreement and speed qualification remain open.
+
+### Native table owners and callbacks
+
+Proof 68b8dc45 kept a scalar C control and used the dense-table expectations
+against emitted C. The previous compiler failed on an unknown table type.
+After 8106b2ef the native client behavior passed. Allocation probe 9145c631
+then exposed 18 outstanding buffers on moves, replacement, early returns and
+loop exits. Additional controls 0b345ca4 and 59b5774e caught a double release
+through a forwarding function, missing call-chain move diagnostics and a
+skipped temporary guard. 35fc781b passed these controls. aab5d727 exposed
+eight remaining buffers from nested records. 408766a2 reduced the measured
+balance to zero including moved records, replacement and disjoint fields.
+
+The generated table uses a dense array and two-way slot map, FIFO generation
+reuse and checked access to row widths. Iteration binds mutable rows by
+address. Pair and retention callbacks preserve IDs during compaction and
+duplicate live IDs trap. Scope guards cover direct owners and table fields
+in nested records. The allocator probe calls the generated entry point with
+the real C allocator and counts outstanding allocations.
+
+On macOS arm64 27.3.1, Python 3.15.3, Rust 1.100.1 and Clang 23.1.8, all
+11 native table, 2 lifetime, 1 borrow, 11 cleanup and 6 callable proofs
+passed. SLIME is the release seed. TABLE_SEED is the updated Rust CLI
+at cf814bcf with table reserve lowering.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/native-table/$d; done
+root=target/z03/native-table
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/native_tables.py
+SLIME="$TABLE_SEED" python3 -B compiler/tests/native_table_lifetime.py
+python3 -B compiler/tests/table_borrows.py
+python3 -B compiler/tests/scoped_cleanup.py
+python3 -B compiler/tests/callables.py
+```
+
+Build observations were 13.79 s, 5.37 s and 4.88 s. Both stage comparisons
+matched. The self-hosted binary grew from 882,792 to 916,344 bytes (+3.8%)
+and emitted source from 2,410,035 to 2,480,193 bytes. Track this size increase
+for qualification against the last qualified build. No performance or size
+target is waived. Table metrics, extra callbacks, ownership in arbitrary
+generic containers, descendant row allocations, full stage parity and
+cross-platform qualification remain open.
