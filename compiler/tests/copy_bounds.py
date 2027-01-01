@@ -113,6 +113,14 @@ class CopyBounds(unittest.TestCase):
     def test_invalid_float_cast(self):
         self.check("pub fn main() { println((-128.25f64).to_i8()) }", "E0310")
 
+    def test_method_does_not_override_free_function(self):
+        self.check("""
+            struct State { n: f32 }
+            impl State { pub fn clamp(mut self, height: f32) { self.n = height } }
+            fn free(x: f32) -> f32 { clamp(x, 0.0f32, 1.0f32) }
+        """)
+        self.check("fn set(mut x: i32) {} fn bad() { let mut x = 1i32; set(x) }", "E0406")
+
     def test_library(self):
         for path in ("std/ring.slime", "std/ordered_map.slime", "std/slotmap.slime",
                      "std/smallvec.slime", "packages/media/src/webp.slime"):

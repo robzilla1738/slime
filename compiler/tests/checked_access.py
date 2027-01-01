@@ -112,6 +112,20 @@ class CheckedAccess(unittest.TestCase):
             }
         """, stdout="3.141592653589793\n16777216\n0.000001\n7\ntrue\n-0\nInf\nNaN\n")
 
+    def test_decimal_edges(self):
+        self.check_program("""
+            pub fn main() {
+                println(3.1f32 % 1.0f32)
+                println(-5.5f64 % 2.0f64)
+                println(0.5f64 % 0.0f64)
+                println(1e800f64)
+                println(3f32)
+                let text = "0.125"
+                match text.parse.<f64>() { Ok(v) => println(v), Err(_) => println("error") }
+                match "0xff".parse.<f32>() { Ok(v) => println(v), Err(_) => println("error") }
+            }
+        """, stdout="0.099999905\n-1.5\nNaN\nInf\n3\n0.125\nerror\n")
+
     def test_slice_bounds(self):
         for init in ["let v = [10i32, 20i32]", 'let v = "ab".as_bytes()']:
             self.check_program(f"pub fn main() {{ {init}; let s = v[1usize..]; println(s.len()); println(s[0usize]) }}",
