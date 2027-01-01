@@ -42,6 +42,15 @@ class MathCalls(unittest.TestCase):
             }
         """, "true\n" * 3, "fn sqrt(x: f64) -> f64 { x }")
 
+    def test_integer_abs(self):
+        self.compare("""
+            fn main() {
+                println(abs(-7i16))
+                println(abs(-4i64))
+                println(abs(18446744073709551615u64))
+            }
+        """, "7\n4\n18446744073709551615\n")
+
     def test_library(self):
         cases = [
             ("sin", "0", 0), ("cos", "0", 1), ("tan", "0", 0),
