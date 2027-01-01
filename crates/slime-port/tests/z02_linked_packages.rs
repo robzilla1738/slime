@@ -4705,3 +4705,494 @@ test "return transfers a payload from the consumed field" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_variant_defaults() {
+    let source = r#"namespace variant_defaults
+@derive(Copy)
+pub enum Steps { By { size:u64=3 }, Unit }
+pub fn span(s:Steps)->u64 {
+    match s { .By {size} => size, .Unit => 1 }
+}
+test "defaults and explicit variants retain their stride" {
+    assert span(.By {}) == 3u64
+    assert span(Steps.By {size:9}) == 9u64
+    assert span(.Unit) == 1u64
+}
+"#;
+    let dir = source_tree(
+        "variant_defaults",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"variant_defaults\", caps: [] }\n",
+            ),
+            ("variant_defaults.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_loop_parameters() {
+    let source = r#"namespace loop_parameters
+pub fn cycle(count:u64)->u64 {
+    loop (i:u64=count, a:u64=2, b:u64=5) {
+        if i==0 {break a*10+b}
+        continue(i-1,b,a)
+    }
+}
+pub fn search(xs:[u64])->Option<u64>{
+    let found = loop (i:u64=0, best:Option<u64> = .None) {
+        if i==xs.len {break best}
+        if xs[i]==3 {continue(i+1,.Some(i))}
+        continue(i+1,best)
+    }
+    found
+}
+test "next state observes old fields and returns the last hit" {
+    assert cycle(0)==25
+    assert cycle(3)==52
+    assert cycle(4)==25
+    assert search([3u64,4u64,3u64]) is .Some(x) && x==2
+    assert search([8u64]) is .None
+}
+"#;
+    let dir = source_tree(
+        "loop_parameters",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"loop_parameters\", caps: [] }\n",
+            ),
+            ("loop_parameters.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_ordered_tasks() {
+    let source = r#"namespace ordered_tasks
+priv fn grow(n:u64, delta:u64)->Vec<u64>{
+    let out=Vec.new<u64>()
+    for i in 0..n {out.push(delta+i)}
+    out
+}
+pub fn collect(xs:[u64], delta:u64)->Vec<Vec<u64>> needs { std.tasks.Tasks } {
+    std.tasks.par_map<u64, Vec<u64>>(xs, { count: u64 => grow(count,delta) })
+}
+test "parallel rows preserve source order and nested ownership through the join" {
+    provide { std.tasks.PoolTasks } {
+        let out=collect([0u64,2u64,4u64,1u64],9u64)
+        assert out.len()==4u64
+        assert out[0u64].len()==0u64
+        assert out[1u64][1u64]==10u64
+        assert out[2u64][3u64]==12u64
+        assert out[3u64][0u64]==9u64
+        let empty=collect([],23u64)
+        assert empty.len()==0u64
+    }
+}
+"#;
+    let dir = source_tree(
+        "ordered_tasks",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"ordered_tasks\", caps: [.Scheduler] }\n",
+            ),
+            ("ordered_tasks.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_pool_requires_a_manifest_grant() {
+    let shared = r#"namespace ungranted
+pub fn rows(xs:[u64])->Vec<u64> {
+    provide { std.tasks.PoolTasks } {
+        std.tasks.par_map<u64,u64>(xs,{ n:u64 => n+1u64 })
+    }
+}
+"#;
+    for (name, manifest) in [
+        ("absent", r#"Package { name:"absent", caps: [] }"#),
+        (
+            "quoted",
+            r#"Package { name:"quoted", description:"caps:[.Scheduler]", caps:[] }"#,
+        ),
+        (
+            "testing",
+            r#"Package { name:"testing", caps:[], test_caps:[.Scheduler] }"#,
+        ),
+        (
+            "nested",
+            r#"Package { name:"nested", metadata: Extra {caps:[.Scheduler]}, caps:[] }"#,
+        ),
+    ] {
+        let source = source_tree(name, &[("package.blood", manifest), ("rows.blood", shared)]);
+        let problem = port_package(
+            SourceLang::Blood,
+            &source,
+            &source.with_extension("out"),
+            &PortOptions::default(),
+        )
+        .expect_err("cannot build a task pool without a package grant");
+        assert!(problem.to_string().contains("Scheduler"), "{problem}");
+    }
+}
+
+#[test]
+fn blood_real_constants() {
+    let source = r#"namespace real_constants
+priv const INF:f64=std.f64.INFINITY
+priv const BAD:f64=std.f64.NAN
+pub fn large(x:f64)->bool {x<INF && BAD!=BAD}
+test "positive infinity and quiet NaN survive as constants" {
+    assert large(1.0e200)
+    assert !large(INF)
+}
+"#;
+    let dir = source_tree(
+        "real_constants",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"real_constants\", caps: [] }\n",
+            ),
+            ("real_constants.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_chunk_mut() {
+    let source = r#"namespace chunk_mut
+pub struct Row { cells: Vec<u64> }
+priv fn extend(mut r: Row, key:u64){r.cells.push(key)}
+pub fn update(mut rows:[Row], width:u64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut<Row>(mut rows,width,{ g:u64, mut part:[Row] => {
+        for item in mut part { extend(mut item,g+1u64) }
+    } })
+}
+pub fn groups(ids:[u64])->Vec<u64> needs { std.tasks.Tasks } {
+    std.tasks.par_map<u64,u64>(ids,{ id:u64 => id*3u64 })
+}
+test "parallel chunk writes preserve nested storage and partial final group" {
+    provide { std.tasks.PoolTasks } {
+        let rows=Vec.new<Row>()
+        for i in 0u64..5u64 {rows.push(Row {cells:Vec.new<u64>()})}
+        update(mut rows.view_of_mut(),2u64)
+        update(mut rows.view_of_mut(),4u64)
+        let counts=groups([1u64,3u64,2u64])
+        assert counts[1u64]==9u64 && counts[2u64]==6u64
+        for i in 0u64..5u64 {
+            assert rows[i].cells.len()==2u64
+            assert rows[i].cells[0u64]==i/2u64+1u64
+            assert rows[i].cells[1u64]==i/4u64+1u64
+        }
+    }
+}
+"#;
+    let dir = source_tree(
+        "chunk_mut",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"chunk_mut\", caps: [.Scheduler] }\n",
+            ),
+            ("chunk_mut.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
+
+#[test]
+fn blood_lane_float() {
+    let source = r#"namespace lane_float
+pub fn fold(data:[f32])->f32 {
+    let a=std.simd.f32x8.load_slice(data,1u64)
+    let x=std.simd.f32x8.splat(2.0f32)
+    let p=a.fma(x,x)
+    let b=std.simd.f32x8.select(a>x,p,a)
+    assert (a>x).bitmask()==252u32
+    b.reduce_add()
+}
+pub fn distance(data:[f64])->f64 {
+    let a=std.simd.f64x2.load_slice(data,0u64)
+    let x=a.max(-a)
+    let b=x.to_array()
+    x.reduce_add()+b[1u64]
+}
+test "float lanes retain partial loads, mask order and fused rounding" {
+    assert fold([0.0f32,1.0f32,2.0f32,3.0f32,4.0f32,5.0f32,6.0f32,7.0f32,8.0f32])==81.0f32
+    assert distance([2.0f64,-4.0f64])==10.0f64
+    let x=1.000244140625f32
+    let z=std.f32.from_bits(1u32)
+    assert std.f32.fma(x,x,z).to_bits()==0x3f801001u32
+    assert std.f32.fma(x,x,-z).to_bits()==0x3f801000u32
+}
+"#;
+    let dir = source_tree(
+        "lane_float",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"lane_float\", caps: [] }\n",
+            ),
+            ("lane_float.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_heap_order() {
+    let source = r#"namespace heap_order
+@derive(Copy,Ord)
+pub struct Entry { score:f64, ordinal:u64 }
+pub fn order(move values: Vec<Entry>)->Vec<u64>{
+    let heap=std.BinaryHeap.from_vec(move values)
+    let rows=Vec.new<u64>()
+    let used:Set<u64> = []
+    loop {
+        let pick:Option<Entry> = loop {
+            let .Some(v)=heap.pop() else {break .None}
+            if !used.contains(v.ordinal) {break .Some(v)}
+        }
+        let .Some(x)=pick else {break}
+        used.insert(x.ordinal)
+        rows.push(x.ordinal)
+    }
+    rows
+}
+test "max heap order follows the declared fields and pop exhausts cleanly" {
+    let v=Vec.new<Entry>()
+    v.push(Entry {score:1.0,ordinal:5})
+    v.push(Entry {score:4.0,ordinal:2})
+    v.push(Entry {score:4.0,ordinal:7})
+    v.push(Entry {score:1.0,ordinal:2})
+    let sorted=order(move v)
+    assert sorted.len()==3u64
+    assert sorted[0u64]==7u64 && sorted[1u64]==2u64 && sorted[2u64]==5u64
+}
+"#;
+    let dir = source_tree(
+        "heap_order",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"heap_order\", caps: [] }\n",
+            ),
+            ("heap_order.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_window_collections() {
+    let source = r#"namespace window_collections
+pub struct Part { weights:Vec<f64> }
+pub fn total(parts:[Part])->f64{
+    let total:f64=0.0
+    for i in 0u64..parts.len() { for w in parts[i].weights { total+=w } }
+    total
+}
+pub fn select(xs:Vec<f64>, k:u64)->Option<f64> {
+    let sub=xs[1u64..xs.len()].to_vec()
+    sub.get_cloned(k)
+}
+test "read nested rows and shuffle a subrange without touching its tail" {
+    let rng=std.rand.seeded(12u64)
+    let row:Vec<f64> = [0.0f64,4.0f64,5.0f64,2.0f64]
+    rng.shuffle(mut row.slice_mut(1u64,row.len()-1u64))
+    assert row[0u64]==0.0f64 && row[3u64]==2.0f64
+    assert select(row,2u64) is .Some(n) && n==2.0f64
+    assert select(row,3u64) is .None
+    let parts=Vec.new<Part>()
+    parts.push(Part {weights:move row})
+    let bound=4.0*(total(parts)+4.0)*std.f64.EPSILON
+    assert bound.is_finite() && total(parts)==11.0f64
+}
+"#;
+    let dir = source_tree(
+        "window_collections",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"window_collections\", caps: [] }\n",
+            ),
+            ("window_collections.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_scheduler_scope_and_transfer_bounds() {
+    let manifest = r#"Package {name:"pool_scope", caps:[.Scheduler]}"#;
+    let call = r#"namespace pool_scope
+pub fn work(xs:[u64])->Vec<u64> {
+    std.tasks.par_map<u64,u64>(xs,{ value:u64 => value+1u64 })
+}
+"#;
+    let input = source_tree(
+        "pool_scope",
+        &[("package.blood", manifest), ("scope.blood", call)],
+    );
+    port_package(
+        SourceLang::Blood,
+        &input,
+        &input.with_extension("out"),
+        &PortOptions::default(),
+    )
+    .expect_err("a grant cannot replace an explicit provider or declared task requirement");
+    let forwarded = r#"namespace pool_scope
+pub fn work(xs:[u64])->Vec<u64> needs {std.tasks.Tasks} {
+    std.tasks.par_map<u64,u64>(xs,{ value:u64 => value+1u64 })
+}
+pub fn share<T:std.Shareable>(value:T)->bool {true}
+pub fn transfer<T:std.Portable>(move value:T)->bool {true}
+"#;
+    let input = source_tree(
+        "pool_forward",
+        &[("package.blood", manifest), ("scope.blood", forwarded)],
+    );
+    let output = input.with_extension("out");
+    port_package(SourceLang::Blood, &input, &output, &PortOptions::default())
+        .expect("forwarded provider");
+    let code = fs::read_to_string(output.join("src/scope.slime")).expect("generated declarations");
+    assert!(
+        code.contains("share<T: Sync>") && code.contains("transfer<T: Send>"),
+        "{code}"
+    );
+    assert!(
+        code.contains("uses { Tasks }") || code.contains("_blood_scheduler: _BloodScheduler"),
+        "{code}"
+    );
+}
+
+#[test]
+fn blood_chunk_callbacks_retain_a_review_obligation_for_cross_row_access() {
+    let source = r#"namespace boundary_rows
+pub fn broadcast(mut rows:[u64]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut<u64>(mut rows,2u64,{ g:u64, mut part:[u64] => {
+        let first=part[0u64]
+        for value in mut part {value=first+g}
+    } })
+}
+"#;
+    let dir = source_tree(
+        "boundary_rows",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"boundary_rows\", caps: [.Scheduler] }\n",
+            ),
+            ("edge.blood", source),
+        ],
+    );
+    let report = port_package(
+        SourceLang::Blood,
+        &dir,
+        &dir.with_extension("out"),
+        &PortOptions::default(),
+    )
+    .expect("translation report");
+    assert_eq!(report.parse_errors, 0);
+    assert_eq!(report.prod_fns_clean, 0);
+    assert_eq!(report.diag_counts.get("M_BLOOD_WORKER"), Some(&1));
+}
+
+#[test]
+fn blood_associated_projection() {
+    let source = r#"namespace associated_projection
+pub trait Sample<P> {
+   fn at(xs:[Self], index:u64)->P
+}
+impl Sample<u64> for u32 {
+   fn at(xs:[u32], index:u64)->u64 { xs[index].to_u64()+1u64 }
+}
+pub fn second<T:std.Copy + std.Shareable + Sample<P>, P:std.Shareable>(data:[T])->P{
+    Sample.at(data,1u64)
+}
+test "associated operation uses a scalar receiver bound inferred from a slice" {
+    assert second<u32,u64>([3u32,8u32])==9u64
+}
+"#;
+    let dir = source_tree(
+        "associated_projection",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"associated_projection\", caps: [] }\n",
+            ),
+            ("associated_projection.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_read_row() {
+    let source = r#"namespace read_row
+struct Record { numbers:Vec<u32> }
+struct Table { rows:Vec<Record> }
+fn choose(mut next:u64)->u64 { let at=next;next+=1u64;at }
+fn read(mut t:Table)->u64 {
+   let next=0u64
+   let row=t.rows.view_of()[choose(mut next)]
+   next+row.numbers[0u64].to_u64()+row.numbers[1u64].to_u64()
+}
+test "an indexed row borrows its vector field and evaluates its index once" {
+   let t=Table { rows:[Record {numbers:[3u32,5u32]}] }
+   assert read(mut t)==9u64
+   assert t.rows[0u64].numbers[1u64]==5u32
+}
+"#;
+    let dir = source_tree(
+        "read_row",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"read_row\", caps: [] }\n",
+            ),
+            ("read_row.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}

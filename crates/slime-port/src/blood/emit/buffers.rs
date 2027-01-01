@@ -395,7 +395,13 @@ impl BloodCtx<'_> {
         let Expr::Index(owner, index, _) = init else {
             return false;
         };
-        if !matches!(owner.as_ref(), Expr::Ident(..)) || self.mut_locals.contains(id) {
+        let shared_projection = matches!(owner.as_ref(),
+            Expr::Call { callee, args, .. }
+                if args.is_empty() && matches!(callee.as_ref(), Expr::Field(_, method, _) if method == "view_of")
+        );
+        if self.mut_locals.contains(id)
+            || !(shared_projection || matches!(owner.as_ref(), Expr::Ident(..)))
+        {
             return false;
         }
         let Some(ty) = self.infer_expr_type(init) else {
@@ -411,8 +417,17 @@ impl BloodCtx<'_> {
             return false;
         }
         let base = self.render_expr(owner, None);
-        let at = self.render_as_usize(index);
         let slot = format!("_blood_slot_{id}_{line}");
+        // Borrow before the index expression runs, preserving both the
+        // source order and the original loan of the vector's storage.
+        let base = if shared_projection {
+            let slice = format!("{slot}_source");
+            self.em.writeln(&format!("let {slice} = {base}"));
+            slice
+        } else {
+            base
+        };
+        let at = self.render_as_usize(index);
         self.em.writeln(&format!("let {slot}_index = {at}"));
         self.em.writeln(&format!(
             "let {slot} = {base}[{slot}_index..{slot}_index + 1usize]"
@@ -613,7 +628,14 @@ impl BloodCtx<'_> {
         }
         if !matches!(
             method.as_str(),
-            "slice" | "slice_mut" | "view_range" | "slice_u8" | "slice_u8_mut" | "cap" | "get_view"
+            "slice"
+                | "slice_mut"
+                | "view_range"
+                | "slice_u8"
+                | "slice_u8_mut"
+                | "cap"
+                | "get_view"
+                | "get_cloned"
         ) {
             return None;
         }
@@ -622,6 +644,7 @@ impl BloodCtx<'_> {
         match method.as_str() {
             "slice" => Some(ty),
             "get_view" => Some(format!("Option<view {elem}>")),
+            "get_cloned" => Some(format!("Option<{elem}>")),
             "cap" => Some("u64".into()),
             _ => Some(format!("[{elem}]")),
         }
@@ -790,6 +813,25 @@ impl BloodCtx<'_> {
                     }
                     _ => (),
                 }
+            }
+        }
+        if let ("get_cloned", [at]) = (method, args) {
+            if self
+                .infer_expr_type(receiver)
+                .is_some_and(|t| t.starts_with("Vec<"))
+            {
+                self.declare(
+                    "get_cloned",
+                    "fn _blood_get_cloned<T:Clone>(src:Vec<T>, i:u64)->Option<T>{
+    if i >= src.len().to_u64() {return None}
+    Some(src[i.to_usize()].clone())
+}",
+                );
+                return Some(format!(
+                    "_blood_get_cloned({}, {})",
+                    self.render_expr(receiver, None),
+                    self.render_expr(&at.2, Some("u64"))
+                ));
             }
         }
         if let ("get_view", [at]) = (method, args) {

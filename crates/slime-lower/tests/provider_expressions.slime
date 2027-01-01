@@ -1,0 +1,26 @@
+capability Batch {}
+struct Permit {}
+fn work(x:u64)->u64 uses { Batch } { x+1u64 }
+fn keep(x:u64)->u64 { x }
+
+test "let initializer" {
+    let value = { let permit=Permit {}
+        with { Batch:permit } { work(4u64) }
+    }
+    assert value==5u64
+}
+test "call argument" {
+    let p=Permit {}
+    let value=keep(with {Batch:p} { work(2u64) })
+    assert value==3u64
+}
+test "assignment" {
+    let p=Permit {}
+    let mut value=0u64
+    value=with {Batch:p} { work(7u64) }
+    assert value==8u64
+}
+test "assertion" {
+    let p=Permit {}
+    assert (with {Batch:p} { work(5u64) }) == 6u64
+}

@@ -13,6 +13,7 @@ struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
     pending_gt: bool,
+    loop_params: Vec<(String, TypeExpr)>,
 }
 
 /// Parses a Blood token stream into a `BloodFile`.
@@ -21,6 +22,7 @@ pub fn parse(toks: &[Token]) -> Result<BloodFile, (usize, String)> {
         toks,
         pos: 0,
         pending_gt: false,
+        loop_params: Vec::new(),
     };
     let mut file = BloodFile {
         uses_workers: may_start_worker(toks),
@@ -42,6 +44,22 @@ pub fn parse(toks: &[Token]) -> Result<BloodFile, (usize, String)> {
         file.items.push(p.parse_item()?);
     }
     Ok(file)
+}
+
+/// Only a literal top-level grant authorizes a pool provider. Unknown
+/// manifest syntax or duplicate grant fields cannot confer authority.
+pub(super) fn scheduler_grants(src:&str)->Option<(bool,bool)> {
+    let tokens=super::lex::tokenize(src).ok()?;
+    let mut p=Parser{toks:&tokens.tokens,pos:0,pending_gt:false,loop_params:Vec::new()};
+    if !p.eat_kw("Package"){return None}
+    let Expr::StructLit{fields,base:None,..}=p.parse_struct_lit(vec!["Package".into()],1).ok()? else{return None};
+    if !p.is_eof(){return None}
+    let grant=|key:&str|{
+        let mut values=fields.iter().filter_map(|(name,value)|(name==key).then_some(value));
+        let Some(Expr::Array(items,_))=values.next() else{return false};
+        values.next().is_none() && items.iter().any(|e|matches!(e,Expr::DotVariant{name,args:None,..} if name=="Scheduler"))
+    };
+    Some((grant("caps"),grant("test_caps")))
 }
 
 // Keep the obligation if a callee, callback or interpolated expression
@@ -474,7 +492,12 @@ impl<'a> Parser<'a> {
 
     fn parse_bound(&mut self) -> Result<String, ParseErr> {
         let path = self.parse_dotted_name()?;
-        let mut name = path.strip_prefix("std.").unwrap_or(&path).to_owned();
+        let mut name = match path.as_str() {
+            "std.Shareable" => "Sync",
+            "std.Portable" => "Send",
+            _ => path.strip_prefix("std.").unwrap_or(&path),
+        }
+        .to_owned();
         if self.eat_sym("<") {
             let mut args = vec![self.parse_bound()?];
             while self.eat_sym(",") {
@@ -600,10 +623,15 @@ impl<'a> Parser<'a> {
                     let fname = self.expect_ident()?;
                     self.expect_sym(":")?;
                     let ty = self.parse_type()?;
+                    let default = if self.eat_sym("=") {
+                        Some(self.parse_expr(true)?)
+                    } else {
+                        None
+                    };
                     struct_fields.push(FieldDecl {
                         is_pub: fpub,
                         name: fname,
-                        default: None,
+                        default,
                         ty,
                     });
                     self.eat_sym(",");
@@ -992,6 +1020,9 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Break(value.map(Box::new),line));
         }
         if self.eat_kw("continue") {
+            if !self.loop_params.is_empty() && self.line() == line && self.check_sym("(") {
+                return self.parse_loop_step(line);
+            }
             self.eat_sym(";");
             return Ok(Stmt::Continue(line));
         }
@@ -1043,7 +1074,12 @@ impl<'a> Parser<'a> {
                 line,
             });
         }
-        if self.eat_kw("loop") {
+        if self.check_kw("loop")
+            && !self
+                .peek(1)
+                .is_some_and(|t| matches!(t.kind, TokKind::Sym("(")))
+        {
+            self.pos += 1;
             let body = self.parse_block()?;
             return Ok(Stmt::While {
                 cond: Expr::Bool(true, line),
@@ -1615,41 +1651,159 @@ impl<'a> Parser<'a> {
     }
 
     fn is_brace_callback(&self) -> bool {
-        if !self.check_sym("{") {
+        if !self.check_sym("{") || !matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(_)))
+        {
             return false;
         }
-        let mut i = 1;
-        if matches!(self.peek(i).map(|t| &t.kind),Some(TokKind::Ident(k)) if k=="mut") {
-            i += 1;
-        }
-        while matches!(self.peek(i).map(|t| &t.kind), Some(TokKind::Ident(_))) {
-            match self.peek(i + 1).map(|t| &t.kind) {
-                Some(TokKind::Sym("=>")) => return true,
-                Some(TokKind::Sym(",")) => i += 2,
-                _ => return false,
-            }
-        }
-        false
+        let mut probe = Parser {
+            toks: self.toks,
+            pos: self.pos,
+            pending_gt: false,
+            loop_params: Vec::new(),
+        };
+        probe.callback_header().is_ok()
     }
 
-    fn parse_brace_callback(&mut self) -> Result<(bool, bool, Expr), (usize, String)> {
-        let line = self.line();
+    fn callback_header(&mut self) -> Result<Vec<(Pattern, Option<TypeExpr>)>, ParseErr> {
         self.expect_sym("{")?;
-        let is_mut = self.eat_kw("mut");
-        let mut params = vec![self.parse_pattern()?];
-        while self.eat_sym(",") {
-            params.push(self.parse_pattern()?);
+        let mut inputs=Vec::new();
+        loop{
+            let mutable=self.eat_kw("mut");
+            let binder=self.parse_pattern()?;
+            let annotation=if self.eat_sym(":") {
+                let ty=self.parse_type()?;
+                Some(if mutable{TypeExpr::Mutable(Box::new(ty))}else{ty})
+            }else{None};
+            inputs.push((binder,annotation));
+            if !self.eat_sym(","){break}
         }
         self.expect_sym("=>")?;
+        Ok(inputs)
+    }
+
+    fn parse_brace_callback(&mut self) -> Result<CallArg, ParseErr> {
+        let line = self.line();
+        let is_mut = matches!(self.peek(1).map(|t|&t.kind),Some(TokKind::Ident(n)) if n=="mut");
+        let (params, annotations) = self.callback_header()?.into_iter().unzip();
         let mut body = Vec::new();
         while !self.is_eof() && !self.check_sym("}") {
             body.push(self.parse_stmt()?);
         }
         self.expect_sym("}")?;
-        Ok((is_mut, false, Expr::Closure { params, body, line }))
+        Ok((
+            is_mut,
+            false,
+            Expr::Closure {
+                params,
+                annotations,
+                body,
+                line,
+            },
+        ))
+    }
+
+    // Blood's loop parameters are fresh state at each iteration. A
+    // value-returning Slime loop and scoped locals preserve the break
+    // result without introducing a default value or extra allocation.
+    fn parse_state_loop(&mut self, line: usize) -> Result<Expr, ParseErr> {
+        self.expect_sym("(")?;
+        let mut bindings = Vec::new();
+        let mut params = Vec::new();
+        while !self.check_sym(")") {
+            let at = self.line();
+            let name = self.expect_ident()?;
+            self.expect_sym(":")?;
+            let ty = self.parse_type()?;
+            self.expect_sym("=")?;
+            let init=self.parse_expr(true)?;
+            params.push((name.clone(),ty.clone()));
+            bindings.push(Stmt::Let{pat:Pattern::Ident(name),ty:Some(ty),init,fallback:None,line:at});
+            if !self.eat_sym(","){break}
+        }
+        self.expect_sym(")")?;
+        let outer = std::mem::replace(&mut self.loop_params, params);
+        let body = self.parse_block();
+        self.loop_params = outer;
+        bindings.push(Stmt::While {
+            cond: Expr::Bool(true, line),
+            body: body?,
+            line,
+        });
+        Ok(Expr::Block(bindings, line))
+    }
+
+    fn parse_loop_step(&mut self, line: usize) -> Result<Stmt, ParseErr> {
+        let args = self.parse_call_args()?;
+        self.eat_sym(";");
+        if args.len() != self.loop_params.len() {
+            return Err((line, "continue expects one value per loop parameter".into()));
+        }
+        // Every next value sees the old state, even in a cycle such as
+        // continue(b,a). Evaluate each once before writing any parameter.
+        let mut prefix = format!("_blood_next_{}_", self.pos);
+        while self
+            .toks
+            .iter()
+            .any(|tok| matches!(&tok.kind,TokKind::Ident(name) if name.starts_with(&prefix)))
+        {
+            prefix.push('_');
+        }
+        let mut steps = Vec::new();
+        let mut updates = Vec::new();
+        for (i, ((name, ty), (_, _, init))) in self.loop_params.iter().zip(args).enumerate() {
+            let tmp = format!("{prefix}{i}");
+            steps.push(Stmt::Let {
+                pat: Pattern::Ident(tmp.clone()),
+                ty: Some(ty.clone()),
+                init,
+                fallback: None,
+                line,
+            });
+            updates.push(Stmt::Assign {
+                target: Expr::Ident(name.clone(), line),
+                op: "=",
+                value: Expr::Ident(tmp, line),
+                line,
+            });
+        }
+        steps.extend(updates);
+        steps.push(Stmt::Continue(line));
+        Ok(Stmt::Expr(Expr::Block(steps, line)))
     }
 
     fn parse_primary(&mut self, allow_struct: bool) -> Result<Expr, (usize, String)> {
+        if self.check_kw("loop") {
+            let line=self.line();
+            self.pos+=1;
+            if self.check_sym("(") {return self.parse_state_loop(line)}
+            let outer=std::mem::take(&mut self.loop_params);
+            let body=self.parse_block();
+            self.loop_params=outer;
+            return Ok(Expr::Block(vec![Stmt::While{cond:Expr::Bool(true,line),body:body?,line}],line));
+        }
+        if self.check_kw("provide")
+            && self
+                .peek(1)
+                .is_some_and(|t| matches!(t.kind, TokKind::Sym("{")))
+        {
+            let saved = self.pos;
+            let line = self.line();
+            self.pos += 2;
+            if self.eat_kw("std")
+                && self.eat_sym(".")
+                && self.eat_kw("tasks")
+                && self.eat_sym(".")
+                && self.eat_kw("PoolTasks")
+                && self.eat_sym("}")
+            {
+                return Ok(Expr::SpecialBlock {
+                    kind: "std.tasks.PoolTasks".into(),
+                    body: self.parse_block()?,
+                    line,
+                });
+            }
+            self.pos = saved;
+        }
         if self.is_brace_callback() {
             return Ok(self.parse_brace_callback()?.2);
         }
@@ -1714,6 +1868,7 @@ impl<'a> Parser<'a> {
                 body_stmts.push(Stmt::Expr(self.parse_expr(allow_struct)?));
             }
             return Ok(Expr::Closure {
+                annotations: Vec::new(),
                 params,
                 body: body_stmts,
                 line,
@@ -1817,7 +1972,7 @@ impl<'a> Parser<'a> {
                 self.pos+=1;
                 let mut items=Vec::new();
                 for (prefix,tokens) in values {
-                    let mut nested=Parser{toks:&tokens,pos:0,pending_gt:false};
+                    let mut nested=Parser{toks:&tokens,pos:0,pending_gt:false,loop_params:Vec::new()};
                     let expr=nested.parse_expr(true)?;
                     if !nested.is_eof() {return Err((nested.line(),"trailing tokens in interpolation".into()))}
                     items.push((prefix,expr));
@@ -1911,6 +2066,7 @@ impl<'a> Parser<'a> {
             toks: self.toks,
             pos: self.pos + 1,
             pending_gt: false,
+            loop_params: Vec::new(),
         };
         loop {
             if next.parse_pattern().is_err() {

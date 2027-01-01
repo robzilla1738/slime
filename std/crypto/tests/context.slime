@@ -1,0 +1,20 @@
+use std.crypto.Sha256
+use std.crypto.sha256
+use std.crypto.ct_eq_32
+
+pub fn main() -> i32 {
+    let mut ctx = Sha256.new()
+    ctx.update([97u8])
+    ctx.update([98u8,99u8])
+    let answer = ctx.finish_wipe()
+    if !ctx.is_wiped() { return 3 }
+    ctx.wipe()
+    ctx.reset()
+    if ctx.is_wiped() { return 4 }
+    ctx.update([97u8,98u8,99u8])
+    if !ct_eq_32(ctx.finish().bytes, answer.bytes) { return 5 }
+    let expected = [0xbau8,0x78u8,0x16u8,0xbfu8,0x8fu8,0x01u8,0xcfu8,0xeau8,0x41u8,0x41u8,0x40u8,0xdeu8,0x5du8,0xaeu8,0x22u8,0x23u8,0xb0u8,0x03u8,0x61u8,0xa3u8,0x96u8,0x17u8,0x7au8,0x9cu8,0xb4u8,0x10u8,0xffu8,0x61u8,0xf2u8,0x00u8,0x15u8,0xadu8]
+    if !ct_eq_32(answer.bytes, expected) { return 1 }
+    if !ct_eq_32(answer.bytes, sha256([97u8,98u8,99u8]).bytes) { return 2 }
+    0
+}

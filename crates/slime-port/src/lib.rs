@@ -496,7 +496,7 @@ pub fn port_package(
         }
     }
     if lang == SourceLang::Blood {
-        for (path, module) in blood_package.emit()? {
+        for (path, module) in blood_package.emit(src_dir)? {
             package.add_file(&path, module, &mut report)?;
         }
     }
