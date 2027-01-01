@@ -634,3 +634,34 @@ The VM passed 7/7 in 372 ms. The locked check passed. The native dev tool grew f
 All 12 CELT (102.08–140.47 dB) and six Hybrid (45.12–51.42 dB) synthetic waveform comparisons exceeded the test threshold of 30 dB at 48 kHz without time alignment. The 32-packet mode-change stream reached 48.67 dB. The suite covered 100 bounds and silence cases across all CELT and Hybrid configurations. Prior SILK tests passed with 36 waveform comparisons, four packed streams, 15 rejections and 2,304 seeded payloads.
 
 These results cover Ogg mapping family zero. Chained streams, multistream mapping, concealment for missing or DTX packets, official conformance vectors and hardware qualification remain open. The inverse transform currently uses a direct cosine recurrence. Faster transforms, the original 1.2× speed requirement and billion-run fuzzing remain qualification work. AVIF/AV1, HEVC, VP9 and further AVC coverage remain outside this change.
+
+## Lossless AV1 still pictures and AVIF alpha
+
+The independent oracle in `5b944282` passed the probe on `8d21d75e` but the CLI had no AV1 pixel path (exit 2). Commit `707ca2d7` decoded the first 18 pictures. The alpha cases at `2a149d42` returned `UnsupportedFeature` 750 before `b13b6d15` resolved the primary and auxiliary item associations. The checkerboard added in `e0dbb909` returned `UnsupportedFeature` 1721 before `e3217a807892f6e2b4f51d1c76705b068db67805` implemented palette prediction and cache reuse.
+
+The [AOMedia AV1 bitstream specification](https://aomediacodec.github.io/av1-spec/) supplies the numerical CDF and filter tables. Safe Slime reads the OBUs, decodes arithmetic symbols, partitions each superblock, reconstructs the prediction and 4×4 residual, then converts planes to RGBA. No external decoder runs in the package. Tests ran on macOS 27.3.1 arm64 with Slime 0.0.10, Python 3.15.3, Pillow 13.0.0, libavif 1.4.2 and FFmpeg 9.1.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+slime test packages/media --offline --no-record --json
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+stat -f %z "$MCLI"
+python3 -B packages/media/tests/test_av1_lossless.py "$MCLI"
+python3 -B packages/media/tests/test_avif_alpha.py "$MCLI"
+(
+  cd "$OUT"
+  export SLIME_GRANT_FS_ROOT="$PWD"
+  python3 -B -c 'from PIL import Image; Image.new("RGB",(64,48),"red").save("lossy.avif",quality=65,speed=6); Image.new("RGBA",(16,24),(45,22,19,91)).save("alpha-fixture.avif",quality=100,speed=6,subsampling="4:4:4")'
+  "$MCLI" avif-probe lossy.avif
+  "$MCLI" avif-decode lossy.avif || test "$?" = 1
+  leaks --atExit -- "$MCLI" avif-decode alpha-fixture.avif leak.rgba
+)
+```
+
+All 24 opaque files matched every output plane byte from libdav1d. Cases include odd sizes, 64-pixel boundaries, 4:4:4 and 4:2:0, noise, gradients, grayscale, flat colors and two-, five- and eight-color patterns. All 4:4:4 conversions agreed with Pillow to one RGB level. All three transparent files preserved alpha exactly. All 15 malformed item references, dimensions, roles, property associations and OBU flags returned errors. The lossy control probed successfully and returned `UnsupportedCodec` 1710 on decode. The local FFmpeg build lacks the optional libaom still-picture encoder flag, so Pillow supplied the encoded inputs.
+
+The VM passed 8/8 in 474 ms and the locked CLI check passed. The development build took 18.01 seconds. Its size grew from 2,100,376 to 2,252,584 bytes (+152,208). macOS leaks reported zero leaked bytes in the alpha run.
+
+This covers single-tile reduced still-picture headers with 8-bit lossless monochrome, 4:2:0 and 4:4:4. The 4:2:0 RGBA conversion uses nearest-neighbor chroma expansion. Other chroma filters, color management, transformed items, premultiplied alpha, multiple extents, AVIF grids and animation remain open. Lossy AV1, intra block copy, multiple tiles, high bit depth, super-resolution, film grain and inter frames remain open. HEVC, VP9, further AVC profiles, official conformance input, billion-run fuzzing, hardware results and the 1.2× speed target still need work.
