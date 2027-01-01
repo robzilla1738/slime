@@ -4,10 +4,8 @@ fn start(text: &str, delimiter: &str) -> usize {
 
 pub fn answer() -> usize {
     let text = "πx/y";
-    if text.chars().next() != Some('π')
-        || "".chars().next().is_some()
-        || text.bytes().next() != Some(207u8)
-    {
+    let first = text.chars().next();
+    if first != Some('π') || "".chars().next().is_some() || text.bytes().next() != Some(207u8) {
         return 0;
     }
     start(text, "/")
