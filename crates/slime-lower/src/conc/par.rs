@@ -10,9 +10,6 @@ impl<'a> MirLowerCtx<'a> {
         call_hir_id: slime_hir::HirId,
         span: MirSpan,
     ) -> Operand {
-        let HirExprKind::For { binders, iter, body, .. } = &for_expr.kind else {
-            return Operand::Const(ConstValue::Unit);
-        };
         let out_chk = self
             .check
             .expr_types
@@ -20,6 +17,22 @@ impl<'a> MirLowerCtx<'a> {
             .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
             .unwrap_or(Ty::Unit);
         let elem_ty = self.lower_checked_ty(&out_chk);
+        let sum = self.lower_par_for_carrier(bc, for_expr, elem_ty, span);
+        // Each merge adds modulo the carrier width. Projecting once at the
+        // end preserves the low bits of every intermediate wrapping sum.
+        crate::mir_lower::wrap_to_source_width(bc, Some(&out_chk), sum, span)
+    }
+
+    fn lower_par_for_carrier(
+        &mut self,
+        bc: &mut BodyCtx,
+        for_expr: &HirExpr,
+        elem_ty: Type,
+        span: MirSpan,
+    ) -> Operand {
+        let HirExprKind::For { binders, iter, body, .. } = &for_expr.kind else {
+            return Operand::Const(ConstValue::Unit);
+        };
         let is_float = elem_ty.is_float();
         let zero = match elem_ty {
             Type::F64 => ConstValue::F64(0.0),
@@ -62,6 +75,7 @@ impl<'a> MirLowerCtx<'a> {
                 let len = crate::mir_lower::emit_cast(bc, slime_mir::CastKind::U32ToU64, len32, Type::U64, span);
                 let st = self.place_ty(&bc.func, &sp);
                 let holder = if sp.is_plain_local() { sp.local } else { bc.value_local(Operand::Copy(sp), st, span) };
+                self.record_view_width(bc, holder, iter);
                 (holder, len)
             }
             Some(Ty::ColumnsView { .. }) => {
@@ -254,6 +268,7 @@ impl<'a> MirLowerCtx<'a> {
                 place = place.deref();
             }
             let pty = self.place_ty(&bc.func, &place);
+            let shape = bc.func.place_narrow_shape(&self.module, &place);
             let slice_cap = match pty {
                 Type::Table(_) => {
                     let view = self.buffer_view(bc, place, true, span);
@@ -294,6 +309,9 @@ impl<'a> MirLowerCtx<'a> {
                 _ => None,
             };
             if let Some((ty, op)) = slice_cap {
+                if let (Some(shape), Operand::Move(view)) = (shape, &op) {
+                    crate::mir_lower::core::types::insert_local_shape(&mut bc.func, view.local, shape);
+                }
                 captured.retain(|&c| c != hl);
                 out_caps.push(EnvCap { hl: Some(hl), ty, op });
             }

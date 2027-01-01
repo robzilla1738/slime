@@ -1,0 +1,25 @@
+fn total(values: [i16]) -> i16 {
+    par for x in values { x }
+}
+fn mirrored(read: [i16], mut dst: [i16]) {
+    par for i in 0usize..read.len() { dst[i] = read[read.len() - 1usize - i] }
+}
+pub fn signed_rows() -> i32 {
+    let mut buf = [13i16; 1031]
+    for i in 1usize..1030usize {
+        buf[i] = if i % 2usize == 1usize { -32123i16 } else { 32091i16 }
+    }
+    // 514 pairs of -32 and one unmatched -32123, wrapped to i16.
+    let result = total(buf[1usize..1030usize])
+    if result.to_i32() != 16965i32 { return 1i32 }
+    if total(buf[2usize..2usize]) != 0i16 { return 2i32 }
+    let mut out = [-9i16; 1034]
+    mirrored(buf[1usize..1030usize], mut out[3usize..1032usize])
+    if out[2usize] != -9i16 || out[1032usize] != -9i16 { return 3i32 }
+    for j in 0usize..1029usize {
+        if out[3usize + j] != buf[1029usize - j] { return 4i32 }
+    }
+    let narrow = par for k in -64i32..=64i32 { -3i8 }
+    if narrow.to_i32() != 125i32 { return 5i32 }
+    0i32
+}
