@@ -60,6 +60,9 @@ pub(crate) fn emit_intrinsic_function(
         return;
     }
     match intr {
+        MirIntrinsic::HandleSlot { op, tag } => {
+            crate::runtime::handles::emit_exchange(out, m, f, target, *op, *tag);
+        }
         MirIntrinsic::FAsinF32 | MirIntrinsic::FAcosF32 | MirIntrinsic::FAsinF64 | MirIntrinsic::FAcosF64 => {
             let (name, single, ty) = match intr {
                 MirIntrinsic::FAsinF32 => ("asin", true, "float"),

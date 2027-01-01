@@ -765,6 +765,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::ChanClose
         | MirIntrinsic::ChanStat
         | MirIntrinsic::ChanDrop
+        | MirIntrinsic::HandleSlot { .. }
         | MirIntrinsic::LockNew { .. }
         | MirIntrinsic::LockAcquire
         | MirIntrinsic::LockRelease

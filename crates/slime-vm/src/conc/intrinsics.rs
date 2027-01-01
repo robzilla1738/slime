@@ -24,6 +24,13 @@ impl<'m> Vm<'m> {
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) -> Result<Result<Value, ParkRequest>, VmError> {
         match intr {
+            MirIntrinsic::HandleSlot { op, tag } => {
+                let key = arg_u64(&args, 0, "HandleSlot")?;
+                let Some(Value::Ref(rt)) = args.get(1) else {
+                    return Err(VmError::Runtime("handle exchange requires a slot".into()));
+                };
+                Ok(Ok(Value::U64(self.handle_exchange(op, tag, key, rt, span)?)))
+            }
             MirIntrinsic::AtomicU64New => {
                 let init = arg_u64(&args, 0, "AtomicU64New")?;
                 let id = self.next_sync_id;

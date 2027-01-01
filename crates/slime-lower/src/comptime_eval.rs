@@ -301,6 +301,7 @@ pub fn verify_pure_closure(
                 | MirIntrinsic::ChanClose
                 | MirIntrinsic::ChanStat
                 | MirIntrinsic::ChanDrop => Some("channel operation"),
+                MirIntrinsic::HandleSlot { .. } => Some("handle exchange"),
                 MirIntrinsic::LockNew { .. }
                 | MirIntrinsic::LockAcquire
                 | MirIntrinsic::LockRelease

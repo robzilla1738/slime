@@ -28,6 +28,7 @@ pub(crate) enum ConcKind {
 #[derive(Default)]
 pub(crate) struct T12State {
     stubs: HashMap<String, FuncId>,
+    handle_tags: HashMap<Ty, u32>,
     /// Partial row carriers contain only the projected fields, in view order.
     pub(super) projected_rows: HashMap<StructId, Vec<u32>>,
 }

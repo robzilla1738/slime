@@ -36,6 +36,7 @@ fn base_snapshot(snapshot_id: u64) -> ProgramSnapshot {
         fat_cell_vtables: BTreeMap::new(),
         atomics: BTreeMap::new(),
         chans: BTreeMap::new(),
+        typed_handles: Default::default(),
         locks: BTreeMap::new(),
         task_scopes: BTreeMap::new(),
         scheduler: None,

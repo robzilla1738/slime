@@ -264,6 +264,54 @@ impl<'a> MirLowerCtx<'a> {
             .get(&base.id)
             .map(|t| slime_check::ty::subst_ty(t, &self.type_args))?;
         match (&base_chk, method) {
+            (Ty::TypeRef(inner), "publish" | "lease" | "restore" | "retire")
+                if matches!(inner.as_ref(), Ty::BoxDyn(_)) =>
+            {
+                let op = match method {
+                    "publish" => slime_mir::HandleOp::Publish,
+                    "lease" => slime_mir::HandleOp::Lease,
+                    "restore" => slime_mir::HandleOp::Restore,
+                    _ => slime_mir::HandleOp::Retire,
+                };
+                let key = if op == slime_mir::HandleOp::Publish {
+                    Operand::Const(ConstValue::U64(0))
+                } else {
+                    let key = self.lower_expr(bc, &args[0].value);
+                    bc.value(Type::U64, Rvalue::Use(key), span)
+                };
+                let expr = &args.last()?.value;
+                let ty = slime_check::ty::subst_ty(self.check.expr_types.get(&expr.id)?, &self.type_args);
+                let next = self.t12.handle_tags.len() as u32 + 1;
+                let tag = *self.t12.handle_tags.entry(ty.clone()).or_insert(next);
+                let mut slot = self.materialize_place(bc, expr, true, span);
+                if matches!(self.place_ty(&bc.func, &slot), Type::Ref { .. }) {
+                    slot = slot.deref();
+                }
+                let ty = Type::Ref { mutable: true, inner: Box::new(self.place_ty(&bc.func, &slot)) };
+                let addr = bc.new_temp(ty.clone(), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(addr),
+                    rvalue: Rvalue::Borrow { mutable: true, place: slot },
+                    span,
+                });
+                let fid = self.get_or_add_conc_stub(
+                    format!("__handle_{method}_{tag}"),
+                    vec![("key", Type::U64, false), ("slot", ty, true)],
+                    Type::U64,
+                    MirIntrinsic::HandleSlot { op, tag },
+                    span,
+                );
+                let result = self.call_stub(bc, fid, vec![key, Operand::Move(Place::local(addr))], Type::U64, span);
+                Some(if op == slime_mir::HandleOp::Publish {
+                    result
+                } else {
+                    bc.value(Type::Bool, Rvalue::BinaryOp {
+                        op: BinOp::Ne,
+                        lhs: result,
+                        rhs: Operand::Const(ConstValue::U64(0)),
+                    }, span)
+                })
+            }
             (Ty::TypeRef(inner), "new") if matches!(inner.as_ref(), Ty::AtomicU64) && args.len() == 1 => {
                 let v = self.lower_expr(bc, &args[0].value);
                 let fid = self.get_or_add_conc_stub("__conc_au64_new".into(), vec![("i", Type::U64, false)], Type::U64, MirIntrinsic::AtomicU64New, span);

@@ -106,6 +106,12 @@ pub fn snapshot_vm(
                 )
             })
             .collect(),
+        typed_handles: super::PortableHandles {
+            last_key: exec.handles.last_key,
+            slots: exec.handles.slots.iter().map(|(&key, entry)| {
+                (key, (entry.tag, entry.value.as_ref().map(val_to_p)))
+            }).collect(),
+        },
         locks: exec
             .locks
             .iter()
@@ -232,6 +238,16 @@ pub fn restore_vm<'m>(
                 ))
             })
             .collect::<Result<_, SnapshotError>>()?,
+        handles: slime_mir::handles::Handles {
+            last_key: snap.typed_handles.last_key,
+            slots: snap.typed_handles.slots.iter().map(|(&key, (tag, value))| {
+                Ok((key, slime_mir::handles::Slot {
+                    tag: *tag,
+                    value: value.as_ref().map(p_to_val).transpose()?,
+                    spare: (),
+                }))
+            }).collect::<Result<_, SnapshotError>>()?,
+        },
         locks: snap
             .locks
             .iter()

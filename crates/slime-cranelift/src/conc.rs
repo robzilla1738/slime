@@ -357,6 +357,7 @@ pub(crate) struct JitSyncState {
     atomic_u64s: Mutex<HashMap<u64, Arc<AtomicU64>>>,
     atomic_bools: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     chans: Mutex<HashMap<u64, ChanEntry>>,
+    typed_handles: Mutex<slime_mir::handles::Handles<ChanItem, Vec<u8>>>,
     locks: Mutex<HashMap<u64, LockEntry>>,
     scopes: Mutex<HashMap<u64, Arc<ScopeRuntime>>>,
     task_waits: Mutex<HashMap<TaskId, Arc<TaskWaitSlot>>>,
@@ -406,6 +407,7 @@ impl JitSyncState {
             atomic_u64s: Mutex::new(HashMap::new()),
             atomic_bools: Mutex::new(HashMap::new()),
             chans: Mutex::new(HashMap::new()),
+            typed_handles: Mutex::default(),
             locks: Mutex::new(HashMap::new()),
             scopes: Mutex::new(HashMap::new()),
             task_waits: Mutex::new(HashMap::new()),
@@ -798,6 +800,7 @@ mod atomics;
 mod channels;
 pub(crate) mod coro;
 mod intrinsics;
+mod handles;
 mod locks;
 mod par_handles;
 mod scope;
@@ -806,6 +809,7 @@ mod tests;
 
 pub(crate) use atomics::*;
 pub(crate) use channels::*;
+pub(crate) use handles::*;
 pub(crate) use locks::*;
 pub(crate) use scope::*;
 
