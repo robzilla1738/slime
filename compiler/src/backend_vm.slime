@@ -9,7 +9,8 @@
 //! cannot execute fails with an explicit error instead of a silent default.
 
 use crate.ast.{NO_NODE}
-use crate.check.{math_arity}
+use crate.check.{arithmetic_method, float_method, generic_inner, math_arity}
+use crate.integer.{arithmetic, ready}
 use crate.token.{Diag, diag_new, strip_underscores}
 use crate.mir.{
     MStmtKind, MirFunc, MirModule, MirOp, MirRval, OpKind, RvalKind, TermKind,
@@ -349,6 +350,29 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
     let mname = mname_s.as_str()
     if ol == 0u32 { return (false, val_unit(), vm_err("VM method call without receiver", mname)) }
     let recv = eval_op(m, fi, os, locals.as_slice())
+    let optional = target.starts_with("Option<")
+    let ty = if optional { generic_inner(target) } else { target }
+    if ol == 2u32 && arithmetic_method(ty, mname) {
+        let rhs = eval_op(m, fi, os + 1u32, locals.as_slice())
+        let n = arithmetic(ty, mname, unsigned_bits(recv.i), unsigned_bits(rhs.i))
+        if !ready(n) {
+            if optional { return (true, val_agg("None"), String.new()) }
+            return (false, val_unit(), vm_err("invalid arithmetic", mname))
+        }
+        let value = if wide_uint(ty) { val_uint(n.magnitude) }
+        else if !n.negative { val_int(n.magnitude.to_i64()) }
+        else { val_int(~(n.magnitude - 1u64).to_i64()) }
+        if !optional { return (true, value, String.new()) }
+        let mut some = val_agg("Some")
+        some.kids.push(value)
+        return (true, some, String.new())
+    }
+    if ol == math_arity(mname) && float_method(target, mname) {
+        let mut args: Vec<Val> = Vec.new()
+        args.push(recv)
+        if ol == 2u32 { args.push(eval_op(m, fi, os + 1u32, locals.as_slice())) }
+        return eval_math(mname, args.as_slice(), target)
+    }
     if mname == "__tag_is" {
         let pat = eval_op(m, fi, os + 1u32, locals.as_slice())
         let is_agg = match recv.kind { .Agg => true, _ => false }
@@ -490,6 +514,15 @@ fn float_binary(op: u32, a: Val, b: Val) -> (bool, Val, String) {
 fn eval_math(name: str, args: [Val], ty: str) -> (bool, Val, String) {
     let arity = math_arity(name)
     if arity == 0u32 { return (false, val_unit(), vm_err("unknown VM function", name)) }
+    if name == "clamp" && args.len() == 3usize && !is_float_value(args[0usize]) {
+        let x = args[0usize].i
+        let lo = args[1usize].i
+        let hi = args[2usize].i
+        let below = if wide_uint(ty) { unsigned_bits(x) < unsigned_bits(lo) } else { x < lo }
+        let above = if wide_uint(ty) { unsigned_bits(x) > unsigned_bits(hi) } else { x > hi }
+        let pick = if below { 1usize } else if above { 2usize } else { 0usize }
+        return (true, clone_val(args[pick]), String.new())
+    }
     if name == "abs" && args.len() == 1usize {
         match args[0usize].kind {
             .UInt => return (true, clone_val(args[0usize]), String.new()),
@@ -508,10 +541,19 @@ fn eval_math(name: str, args: [Val], ty: str) -> (bool, Val, String) {
         }
     }
     if args.len() != arity.to_usize() || !is_float_value(args[0usize]) ||
-       (arity == 2u32 && !is_float_value(args[1usize])) {
+       (arity >= 2u32 && !is_float_value(args[1usize])) ||
+       (arity == 3u32 && !is_float_value(args[2usize])) {
         return (false, val_unit(), vm_err("expected scalar float operands", name))
     }
     let x = args[0usize].f
+    if name == "clamp" {
+        let lo = args[1usize].f
+        let hi = args[2usize].f
+        let upper = if x < lo || x != x { 1usize } else { 0usize }
+        let bounded = args[upper].f
+        let pick = if bounded > hi || bounded != bounded { 2usize } else { upper }
+        return (true, clone_val(args[pick]), String.new())
+    }
     let y = if arity == 2u32 { args[1usize].f } else { 0.0f64 }
     let single = match args[0usize].kind { .F32 => true, _ => false }
     if name == "abs" {

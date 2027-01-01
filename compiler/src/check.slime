@@ -10,7 +10,7 @@ use crate.ast.{
     Ast, ExprKind, ItemKind, NO_NODE, ParamMode, PatKind, StmtKind, TyKind,
 }
 use crate.instantiate.{GenericCall, Instances, build_instances, expands_recursively, specialize_type, type_parameter}
-use crate.integer.{checked, ready}
+use crate.integer.{arithmetic_op, bits, checked, ready}
 use crate.resolve.{ResolvedProgram, SymKind, array_width, constant_reference, generic_dimension, integer_binding, integer_type, resolve_function, resolve_type}
 
 pub struct VarBinding {
@@ -147,6 +147,7 @@ pub fn is_float_ty(t: str) -> bool {
 // Floating intrinsics common to Slime and the C11 math library. Resolve
 // ordinary function declarations first so local and imported names still win.
 pub fn math_arity(name: str) -> u32 {
+    if name == "clamp" { return 3u32 }
     if name == "atan2" || name == "hypot" || name == "pow" { return 2u32 }
     if name == "abs" || name == "sin" || name == "cos" || name == "tan" ||
        name == "asin" || name == "acos" || name == "atan" ||
@@ -182,12 +183,13 @@ fn check_math(ast: Ast, mut ctx: CheckCtx, eu: usize, args: [String], arity: u32
         ctx.diags.push(diag_new("E0309", "wrong number of math arguments", start, end))
         return String.from("unknown")
     }
+    let clamp = ast.exprs[ast.exprs[eu].a.to_usize()].text == "clamp"
     let mut ty = String.from("unknown")
     let mut i = 0usize
     while i < args.len() {
         let a = args[i].as_str()
-        if a != "unknown" && a != "float" {
-            if !(is_float_ty(a) || is_float_vector(a)) ||
+        if a != "unknown" && a != "float" && !(clamp && a == "int") {
+            if !(is_float_ty(a) || is_float_vector(a) || (clamp && is_int_ty(a))) ||
                (ty != "unknown" && ty.as_str() != a) {
                 ctx.diags.push(diag_new("E0301", "expected matching floating operands", start, end))
                 return String.from("unknown")
@@ -197,12 +199,16 @@ fn check_math(ast: Ast, mut ctx: CheckCtx, eu: usize, args: [String], arity: u32
         i += 1usize
     }
     if ty == "unknown" {
-        ty = if is_float_ty(expected) { String.from(expected) } else { String.from("f64") }
+        if clamp && args[0usize] == "int" {
+            ty = if is_int_ty(expected) { String.from(expected) } else { String.from("i32") }
+        } else {
+            ty = if is_float_ty(expected) { String.from(expected) } else { String.from("f64") }
+        }
     }
     i = 0usize
     while i < args.len() {
-        if args[i] == "float" {
-            if is_vec_ty(ty.as_str()) {
+        if args[i] == "float" || args[i] == "int" {
+            if is_vec_ty(ty.as_str()) || ((args[i] == "int") != is_int_ty(ty.as_str())) {
                 ctx.diags.push(diag_new("E0301", "expected matching vector operands", start, end))
             } else {
                 let arg = ast.call_args[ast.exprs[eu].list_start.to_usize() + i].value
@@ -1100,6 +1106,14 @@ fn uses_local(ast: Ast, ctx: CheckCtx, eid: u32) -> bool {
     }
 }
 
+pub fn arithmetic_method(ty: str, method: str) -> bool {
+    bits(ty) > 0u32 && arithmetic_op(method) > 0u32
+}
+
+pub fn float_method(ty: str, method: str) -> bool {
+    (ty == "f32" || ty == "f64") && method != "exp2" && (math_arity(method) == 1u32 || math_arity(method) == 2u32)
+}
+
 pub fn wrapped_method(ty: str, method: str) -> bool {
     let option = ty.starts_with("Option<")
     let result = ty.starts_with("Result<")
@@ -1772,13 +1786,23 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 return ty
             }
             let receiver_hint = if etext == "has_attr" || etext == "matches" || etext == "make_default" || etext == "make_unit" { "<descriptor>" } else { "unknown" }
-            let base_ty = check_expr(prog, ast, mut ctx, ea, receiver_hint)
+            let mut base_ty = check_expr(prog, ast, mut ctx, ea, receiver_hint)
+            if base_ty == "float" && float_method("f64", etext.as_str()) {
+                base_ty = if is_float_ty(expected) { String.from(expected) } else { String.from("f64") }
+                set_expr_ty(mut ctx, ea, base_ty.as_str())
+            }
+            if base_ty == "int" && arithmetic_method("i32", etext.as_str()) {
+                let inner = if expected.starts_with("Option<") { generic_inner(expected) } else { expected }
+                base_ty = if is_int_ty(inner) { String.from(inner) } else { String.from("i32") }
+                set_expr_ty(mut ctx, ea, base_ty.as_str())
+            }
             let mut ai = els.to_usize()
             let ae = ai + ell.to_usize()
             let mut first = String.from("unknown")
             let pushing = base_ty.starts_with("Vec<") && etext == "push" && ell == 1u32
             let fallback = if etext == "unwrap_or" { success_type(base_ty.as_str()) } else { String.from("unknown") }
-            let hint = if pushing { generic_inner(base_ty.as_str()) } else { fallback.as_str() }
+            let arithmetic = arithmetic_method(base_ty.as_str(), etext.as_str())
+            let hint = if pushing { generic_inner(base_ty.as_str()) } else if arithmetic || float_method(base_ty.as_str(), etext.as_str()) { base_ty.as_str() } else { fallback.as_str() }
             let mut fields: Vec<String> = Vec.new()
             if is_enum_name(prog, base_ty.as_str()) {
                 let key = type_key(ast, base_ty.as_str())
@@ -1800,6 +1824,19 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     return ty
                 }
                 None => {}
+            }
+            if arithmetic || float_method(base_ty.as_str(), m) {
+                let arity = if arithmetic { 1u32 } else { math_arity(m) - 1u32 }
+                if ell != arity {
+                    ctx.diags.push(diag_new("E0309", "wrong number of arguments for numeric method", est, een))
+                } else if arity == 1u32 && !tys_compatible(prog, base_ty.as_str(), first.as_str()) {
+                    ctx.diags.push(diag_new("E0301", "numeric operands must have the same type", est, een))
+                }
+                if m.starts_with("checked_") {
+                    ty = String.from("Option<"); ty.push_str(base_ty.as_str()); ty.push_str(">")
+                } else { ty = base_ty.clone() }
+                set_expr_ty(mut ctx, eid, ty.as_str())
+                return ty
             }
             if wrapped_method(base_ty.as_str(), m) {
                 if m == "ok_or" {
@@ -2001,7 +2038,14 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             pop_scope(mut ctx)
             if ec != NO_NODE {
                 let et = check_expr(prog, ast, mut ctx, ec, expected)
-                ty = if tt.as_str() != "never" { tt } else { et }
+                if (tt == "float" && is_float_ty(et.as_str())) || (tt == "int" && is_int_ty(et.as_str())) {
+                    set_expr_ty(mut ctx, eb, et.as_str())
+                    if match ast.exprs[eb.to_usize()].kind { .Block => true, _ => false } {
+                        let tail = ast.blocks[ast.exprs[eb.to_usize()].a.to_usize()].tail
+                        if tail != NO_NODE { set_expr_ty(mut ctx, tail, et.as_str()) }
+                    }
+                    ty = et
+                } else { ty = if tt.as_str() != "never" { tt } else { et } }
             } else { ty = String.from("()") }
         }
         .Match => {

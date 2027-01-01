@@ -157,6 +157,49 @@ static void *slime_xrealloc(void *ptr, size_t n) {
     return p;
 }
 
+/* Arguments are saved into typed locals before clamping. */
+#define slime_clamp_int(x,lo,hi) ((x) < (lo) ? (lo) : (x) > (hi) ? (hi) : (x))
+
+/* The overflow intrinsics store the low bits even when the exact result
+ * is out of range. Wrapping consumes those bits, checked consumes the flag
+ * and saturating selects a bound by the sign of the exact result. */
+enum slime_arithmetic { SLIME_OP_add, SLIME_OP_sub, SLIME_OP_mul, SLIME_OP_div, SLIME_OP_rem };
+#define SLIME_NUMERIC_METHODS(name, T, low, high, negative, bad_div)              \
+static inline bool slime_try_##name(T a, T b, enum slime_arithmetic op,          \
+                                    bool saturate, T *out) {                      \
+    bool overflow;                                                                \
+    switch (op) {                                                                 \
+        case SLIME_OP_add: overflow = __builtin_add_overflow(a,b,out); break;     \
+        case SLIME_OP_sub: overflow = __builtin_sub_overflow(a,b,out); break;     \
+        case SLIME_OP_mul: overflow = __builtin_mul_overflow(a,b,out); break;     \
+        case SLIME_OP_div:                                                        \
+        case SLIME_OP_rem:                                                        \
+            if (b == 0 || (bad_div)) return false;                                \
+            *out = op == SLIME_OP_div ? a / b : a % b;                            \
+            return true;                                                          \
+        default: return false;                                                    \
+    }                                                                             \
+    if (overflow && saturate) *out = (negative) ? low : high;                      \
+    return !overflow;                                                             \
+}
+#define SLIME_SIGNED_METHODS(name, T, low, high) \
+    SLIME_NUMERIC_METHODS(name, T, low, high, (op == SLIME_OP_mul ? (a < 0) != (b < 0) : a < 0), (a == low && b == -1))
+#define SLIME_UNSIGNED_METHODS(name, T, high) \
+    SLIME_NUMERIC_METHODS(name, T, 0, high, op == SLIME_OP_sub, false)
+SLIME_SIGNED_METHODS(i8, int8_t, INT8_MIN, INT8_MAX)
+SLIME_SIGNED_METHODS(i16, int16_t, INT16_MIN, INT16_MAX)
+SLIME_SIGNED_METHODS(i32, int32_t, INT32_MIN, INT32_MAX)
+SLIME_SIGNED_METHODS(i64, int64_t, INT64_MIN, INT64_MAX)
+SLIME_SIGNED_METHODS(isize, ptrdiff_t, PTRDIFF_MIN, PTRDIFF_MAX)
+SLIME_UNSIGNED_METHODS(u8, uint8_t, UINT8_MAX)
+SLIME_UNSIGNED_METHODS(u16, uint16_t, UINT16_MAX)
+SLIME_UNSIGNED_METHODS(u32, uint32_t, UINT32_MAX)
+SLIME_UNSIGNED_METHODS(u64, uint64_t, UINT64_MAX)
+SLIME_UNSIGNED_METHODS(usize, size_t, SIZE_MAX)
+#undef SLIME_SIGNED_METHODS
+#undef SLIME_UNSIGNED_METHODS
+#undef SLIME_NUMERIC_METHODS
+
 /* Checked arithmetic traps (overflow checks preserved matching Slime contract). */
 static inline int32_t slime_neg_i32(int32_t a) {
     if (a == INT32_MIN) slime_trap("i32 neg overflow");

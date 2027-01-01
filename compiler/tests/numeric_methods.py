@@ -60,6 +60,19 @@ class NumericMethods(unittest.TestCase):
             }
         """, "true\ntrue\ntrue\n")
 
+    def test_argument_and_branch_inference(self):
+        self.compare("""
+            fn factor(v: f32) -> f32 {
+                let x = if v < 0.0 { 0.0 } else { v }
+                x.floor().pow(3.0)
+            }
+            pub fn main() {
+                println(factor(2.5f32) == 8.0f32)
+                println(clamp(18446744073709551615u64, 0u64, 48u64))
+                println(clamp(-11i32, -5i32, 7i32))
+            }
+        """, "true\n48\n-5\n")
+
     def test_invalid_methods(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             path = Path(work) / "main.slime"

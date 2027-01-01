@@ -1,6 +1,6 @@
 //! VM test discovery, seeded inputs and structured failure reports.
 use crate.backend_vm.{Val, clone_val, run_test, val_int, val_uint, val_bool, val_unit, val_to_string}
-use crate.integer.{bits}
+use crate.integer.{bits, product, wrapping_sum}
 use crate.mir.{MirModule}
 use crate.token.{push_json_str}
 
@@ -21,25 +21,6 @@ struct Outcome {
 
 struct Samples {
     state: u64,
-}
-
-// Slime arithmetic is checked. Compute both halves of a 64 by 64 bit
-// product from four smaller products for SplitMix64 and range reduction.
-fn product(a: u64, b: u64) -> (u64, u64) {
-    let mask = 4294967295u64
-    let p = (a & mask) * (b & mask)
-    let q = (a >> 32u32) * (b & mask)
-    let r = (a & mask) * (b >> 32u32)
-    let s = (a >> 32u32) * (b >> 32u32)
-    let mid = (p >> 32u32) + (q & mask) + (r & mask)
-    let low = (p & mask) | ((mid & mask) << 32u32)
-    let high = s + (q >> 32u32) + (r >> 32u32) + (mid >> 32u32)
-    (low, high)
-}
-
-fn wrapping_sum(a: u64, b: u64) -> u64 {
-    let room = 18446744073709551615u64 - a
-    if b <= room { a + b } else { b - room - 1u64 }
 }
 
 fn next(mut rng: Samples) -> u64 {
