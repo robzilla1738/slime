@@ -196,6 +196,18 @@ class Runtime(unittest.TestCase):
             with self.subTest(compiler=key, file=file):
                 run = subprocess.run([os.environ[key], "test", file, "--json", "--no-record"],
                                      capture_output=True, text=True, timeout=15)
+                # A detached source file may not define inherent impls on
+                # built-ins. The seed already embeds str and Vec. Exercise
+                # their exact test blocks as clients when coherence rejects
+                # the second definition. The stage runs the whole file.
+                if key == "SLIME" and file in (Path("std/str.slime"), Path("std/vec.slime")) and run.returncode:
+                    self.assertEqual({d["code"] for d in json.loads(run.stdout)}, {"E0316"})
+                    with tempfile.TemporaryDirectory(dir=".") as work:
+                        source = file.read_text()
+                        client = Path(work) / "client.slime"
+                        client.write_text(source[source.index('test "'):])
+                        run = subprocess.run([os.environ[key], "test", client, "--json", "--no-record"],
+                                             capture_output=True, text=True, timeout=15)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 data = json.loads(run.stdout)
                 self.assertEqual(data["passed"], wanted)
