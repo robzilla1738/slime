@@ -664,7 +664,7 @@
    "agent": "codex-candidate",
    "branch": "v0.1.0/work/Q10-decide-v0-1-0-on-one-immutable-candidate",
    "since": "2027-01-01T12:00:52Z",
-   "until": "2027-01-02T03:50:14Z",
+   "until": "2027-01-02T03:57:54Z",
    "writes": [
     "Cargo.lock",
     "bench/v008/packages",
