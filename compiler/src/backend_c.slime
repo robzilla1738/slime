@@ -15,7 +15,7 @@ use crate.ast.{
 use crate.resolve.{ResolvedProgram}
 use crate.mir.{lower_assign_op_to_bin}
 use crate.check.{
-    CheckResult, ScalarConstant, base_type_head, constant_at, generic_inner, imported_module, is_float_ty, is_int_ty,
+    CheckResult, ScalarConstant, base_type_head, constant_at, enum_variant_info, field_position, generic_inner, imported_module, is_float_ty, is_int_ty,
     math_arity, receiver_call, slice_type, ty_to_str,
 }
 
@@ -593,43 +593,6 @@ fn payload_field(tag: u32, i: usize) -> String {
     o.push_str("_")
     o.push_u64_dec(i.to_u64())
     o
-}
-
-/// (tag, payload field types, payload field names) of user enum `en_name`'s variant `var_name`.
-fn enum_variant_info(prog: ResolvedProgram, en_name: str, var_name: str) -> Option<(u32, Vec<String>, Vec<String>)> {
-    let mut mi = 0usize
-    while mi < prog.mods.len() {
-        let mut ti = 0usize
-        while ti < prog.mods[mi].ast.top_items.len() {
-            let iid = prog.mods[mi].ast.top_items[ti].to_usize()
-            let is_en = match prog.mods[mi].ast.items[iid].kind { .Enum => true, _ => false }
-            if is_en && nominal_name(prog.mods[mi].ast, iid).as_str() == base_type_head(en_name) {
-                let vs = prog.mods[mi].ast.items[iid].fields_start.to_usize()
-                let vl = prog.mods[mi].ast.items[iid].fields_len.to_usize()
-                let mut vi = 0usize
-                while vi < vl {
-                    if prog.mods[mi].ast.variants[vs + vi].name.as_str() == var_name {
-                        let mut tys: Vec<String> = Vec.new()
-                        let mut names: Vec<String> = Vec.new()
-                        let f0 = prog.mods[mi].ast.variants[vs + vi].fields_start.to_usize()
-                        let fl = prog.mods[mi].ast.variants[vs + vi].fields_len.to_usize()
-                        let mut fi = 0usize
-                        while fi < fl {
-                            tys.push(concrete_field(prog.mods[mi].ast, iid, f0 + fi, en_name))
-                            names.push(prog.mods[mi].ast.fields[f0 + fi].name.clone())
-                            fi += 1usize
-                        }
-                        return Some((vi.to_u32(), tys, names))
-                    }
-                    vi += 1usize
-                }
-                return None
-            }
-            ti += 1usize
-        }
-        mi += 1usize
-    }
-    None
 }
 
 /// True when some variant of user enum `en_name` carries payload fields.
