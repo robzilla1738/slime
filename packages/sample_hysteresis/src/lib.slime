@@ -1,0 +1,39 @@
+//! Detect signal transitions using two thresholds. Start low, switch high at or above the upper threshold and low at or below the lower threshold. Require lower strictly below upper. Return the count of alternating transition indices. Reject short output before writing.
+
+@copy
+pub enum SampleHysteresisError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn edges(values: [i32], lower: i32, upper: i32, mut dst: [usize]) -> Result<usize, SampleHysteresisError> {
+    if lower >= upper { return Err(.InvalidInput) }
+    let mut count = 0usize
+    for pass in 0usize..2usize {
+        count = 0usize
+        let mut high = false
+        for i in 0usize..values.len() {
+            if (high && values[i] <= lower) || (!high && values[i] >= upper) {
+                if count == dst.len() { return Err(.Capacity) }
+                if pass == 1usize { dst[count] = i }
+                count += 1usize
+                high = !high
+            }
+        }
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut out = [0usize; 2]
+    assert edges([3i32,2i32,1i32,0i32],0i32,3i32,mut out)? == 2usize
+    assert out[0usize] == 0usize && out[1usize] == 3usize
+}
+
+test "boundaries" {
+    let mut out = [4usize; 1]
+    assert edges([1i32,0i32],0i32,1i32,mut out).is_err()
+    assert out[0usize] == 4usize
+    assert edges([1i32],1i32,1i32,mut out).is_err()
+}
