@@ -26,3 +26,16 @@ time python3 -B crates/slime-lower/tests/cursor_engines.py
 wc -c "$SLIME_BIN"
 cargo test --offline --locked -q -p slime-check --test t05_views -p slime-lower --test t05_views_parity --test slice_views -p slime-mir --test l02_mir_borrow && cargo clippy -q --offline --locked -p slime-check -p slime-lower -p slime-mir --no-deps --lib -- -D warnings
 ```
+
+## Review follow-up
+
+The direct return in e02fc3b5 reached the MIR escape diagnostic without
+the front-end error. The loan walk now reports E0409 on the temporary
+owner itself. On the same host all 13 rejected programs, four positive
+programs on all four engines, 54 Rust checks and lint passed. The engine
+probes took 3.35 seconds. The review probe also passed.
+
+```sh
+python3 -B crates/slime-lower/tests/cursor_owners.py
+python3 -B crates/slime-lower/tests/review_token_origins.py "$SLIME_BIN"
+```
