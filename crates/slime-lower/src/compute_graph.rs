@@ -396,22 +396,10 @@ fn lower_pipeline_expr(
                     return Some(emit_filter_node(graph, mir, predicate, input, uniforms, step, prev_node, span));
                 }
                 "scan" => {
-                    let op = match args.first() {
-                        Some(a) => parse_scan_reduce_op(&a.value)?,
-                        None => ScanReduceOp::Add,
-                    };
-                    let exclusive = match args.get(1) {
-                        Some(a) => parse_bool_literal(&a.value)?,
-                        None => false,
-                    };
-                    return Some(emit_scan_node(graph, input, op, exclusive, step, prev_node, span));
+                    return emit_scan_node(graph, input, args, step, prev_node, span);
                 }
                 "reduce" => {
-                    let op = match args.first() {
-                        Some(a) => parse_scan_reduce_op(&a.value)?,
-                        None => ScanReduceOp::Add,
-                    };
-                    return Some(emit_reduce_node(graph, input, op, step, prev_node, span));
+                    return emit_reduce_node(graph, input, hir, args, step, prev_node, span);
                 }
                 "scatter" if !args.is_empty() => {
                     let indices = resolve_or_lower_buf_expr(
@@ -491,25 +479,13 @@ fn lower_pipeline_expr(
             let input = resolve_or_lower_buf_expr(
                 hir, mir, &args.first()?.value, graph, env, step, prev_node, visiting,
             )?;
-            let op = match args.get(1) {
-                Some(a) => parse_scan_reduce_op(&a.value)?,
-                None => ScanReduceOp::Add,
-            };
-            let exclusive = match args.get(2) {
-                Some(a) => parse_bool_literal(&a.value)?,
-                None => false,
-            };
-            Some(emit_scan_node(graph, input, op, exclusive, step, prev_node, span))
+            emit_scan_node(graph, input, &args[1..], step, prev_node, span)
         }
         "reduce" | "pipeline_reduce" => {
             let input = resolve_or_lower_buf_expr(
                 hir, mir, &args.first()?.value, graph, env, step, prev_node, visiting,
             )?;
-            let op = match args.get(1) {
-                Some(a) => parse_scan_reduce_op(&a.value)?,
-                None => ScanReduceOp::Add,
-            };
-            Some(emit_reduce_node(graph, input, op, step, prev_node, span))
+            emit_reduce_node(graph, input, hir, &args[1..], step, prev_node, span)
         }
         "scatter" | "pipeline_scatter" => {
             let values = resolve_or_lower_buf_expr(
@@ -690,16 +666,26 @@ fn emit_filter_node(
 fn emit_scan_node(
     graph: &mut ComputeGraph,
     input: BufferHandle,
-    op: ScanReduceOp,
-    exclusive: bool,
+    args: &[slime_hir::HirCallArg],
     step: &StepId,
     prev_node: &mut Option<NodeId>,
     span: MirSpan,
-) -> BufferHandle {
-    let elem_ty = graph
-        .buffer(input.id)
-        .map_or(Type::I32, |d| d.elem_ty.clone());
-    let identity = zero_identity_for_ty(&elem_ty);
+) -> Option<BufferHandle> {
+    let elem_ty = graph.buffer(input.id)?.elem_ty.clone();
+    let op = match args.first() {
+        Some(arg) => parse_scan_reduce_op(&arg.value)?,
+        None => ScanReduceOp::Add,
+    };
+    let (exclusive, init) = match args {
+        [] | [_] => (false, None),
+        [_, flag] => match parse_bool_literal(&flag.value) {
+            Some(exclusive) => (exclusive, None),
+            None => (false, Some(&flag.value)),
+        },
+        [_, flag, init] => (parse_bool_literal(&flag.value)?, Some(&init.value)),
+        _ => return None,
+    };
+    let identity = scan_reduce_seed(op, &elem_ty, init)?;
     let out_h = new_stage_buffer(graph, "scan", elem_ty, BufferShape::Dynamic1D { max_len: None }, span);
     let after = prev_node.iter().copied().collect();
     let nid = graph.add_node(GraphNode {
@@ -720,21 +706,29 @@ fn emit_scan_node(
         span,
     });
     *prev_node = Some(nid);
-    out_h
+    Some(out_h)
 }
 
 fn emit_reduce_node(
     graph: &mut ComputeGraph,
     input: BufferHandle,
-    op: ScanReduceOp,
+    hir: &HirModule,
+    args: &[slime_hir::HirCallArg],
     step: &StepId,
     prev_node: &mut Option<NodeId>,
     span: MirSpan,
-) -> BufferHandle {
-    let elem_ty = graph
-        .buffer(input.id)
-        .map_or(Type::I32, |d| d.elem_ty.clone());
-    let identity = zero_identity_for_ty(&elem_ty);
+) -> Option<BufferHandle> {
+    let elem_ty = graph.buffer(input.id)?.elem_ty.clone();
+    let op = match args.first() {
+        Some(arg) => parse_reduce_combiner(&arg.value, hir, &elem_ty)?,
+        None => ScanReduceOp::Add,
+    };
+    let init = match args {
+        [] | [_] => None,
+        [_, init] => Some(&init.value),
+        _ => return None,
+    };
+    let identity = scan_reduce_seed(op, &elem_ty, init)?;
     let out_h = new_stage_buffer(graph, "reduce", elem_ty, BufferShape::Scalar, span);
     let after = prev_node.iter().copied().collect();
     let nid = graph.add_node(GraphNode {
@@ -755,7 +749,7 @@ fn emit_reduce_node(
         span,
     });
     *prev_node = Some(nid);
-    out_h
+    Some(out_h)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -831,6 +825,103 @@ fn parse_scan_reduce_op(expr: &HirExpr) -> Option<ScanReduceOp> {
         "xor" | "bit_xor" => ScanReduceOp::BitXor,
         _ => return None,
     })
+}
+
+fn reduce_scalar(ty: &Type) -> Option<&'static str> {
+    Some(match ty {
+        Type::I32 => "i32",
+        Type::I64 => "i64",
+        Type::U32 => "u32",
+        Type::U64 => "u64",
+        Type::F32 => "f32",
+        Type::F64 => "f64",
+        _ => return None,
+    })
+}
+
+/// An arbitrary callback cannot be replaced with a primitive reduction. Require
+/// an exact scalar signature and a single binary operation on the two parameters.
+fn parse_reduce_combiner(expr: &HirExpr, hir: &HirModule, elem_ty: &Type) -> Option<ScanReduceOp> {
+    if let Some(op) = parse_scan_reduce_op(expr) {
+        return Some(op);
+    }
+    let HirExprKind::Path { res: Resolution::Def(did), .. } = &expr.kind else {
+        return None;
+    };
+    let f = hir.fns.get(did)?;
+    let [a, b] = f.params.as_slice() else {
+        return None;
+    };
+    let scalar = reduce_scalar(elem_ty)?;
+    for ty in [a.ty.as_ref()?, b.ty.as_ref()?, f.ret.as_ref()?] {
+        if !matches!(&ty.kind, slime_hir::HirTypeKind::Named { name, args, .. } if name == scalar && args.is_empty()) {
+            return None;
+        }
+    }
+    let body = f.body.as_ref()?;
+    if !body.stmts.is_empty() || !f.needs.is_empty() || a.refinement.is_some() || b.refinement.is_some() {
+        return None;
+    }
+    let HirExprKind::Binary { op, lhs, rhs } = &body.tail.as_ref()?.kind else {
+        return None;
+    };
+    let param_local = |e: &HirExpr| match &e.kind {
+        HirExprKind::Path { res: Resolution::Local(l), .. } => Some(*l),
+        _ => None,
+    };
+    let operands = (param_local(lhs)?, param_local(rhs)?);
+    let reversed_integer = operands == (b.local, a.local) && !matches!(elem_ty, Type::F32 | Type::F64);
+    if operands != (a.local, b.local) && !reversed_integer {
+        return None;
+    }
+    use slime_syntax::ast::BinaryOp;
+    Some(match op {
+        BinaryOp::Add => ScanReduceOp::Add,
+        BinaryOp::Mul => ScanReduceOp::Mul,
+        BinaryOp::BitAnd => ScanReduceOp::BitAnd,
+        BinaryOp::BitOr => ScanReduceOp::BitOr,
+        BinaryOp::BitXor => ScanReduceOp::BitXor,
+        _ => return None,
+    })
+}
+
+/// Unsuffixed literals take the accumulator type. Explicit suffixes must agree.
+fn parse_reduce_init(expr: &HirExpr, elem_ty: &Type) -> Option<BufferValue> {
+    use slime_syntax::ast::{Literal, UnaryOp};
+    let (negative, lit) = match &expr.kind {
+        HirExprKind::Unary { op: UnaryOp::Neg, expr } => (true, &expr.kind),
+        other => (false, other),
+    };
+    let scalar = reduce_scalar(elem_ty)?;
+    match lit {
+        HirExprKind::Literal(int @ Literal::Int { suffix, .. })
+            if suffix.as_deref().map_or(true, |s| s == scalar || (s == "usize" && scalar == "u64")) =>
+        {
+            let magnitude = i128::from(int_literal_u64(int)?);
+            let v = if negative { -magnitude } else { magnitude };
+            Some(match elem_ty {
+                Type::I32 => BufferValue::I32(i32::try_from(v).ok()?),
+                Type::I64 => BufferValue::I64(i64::try_from(v).ok()?),
+                Type::U32 => BufferValue::U32(u32::try_from(v).ok()?),
+                Type::U64 => BufferValue::U64(u64::try_from(v).ok()?),
+                _ => return None,
+            })
+        }
+        HirExprKind::Literal(Literal::Float { text, suffix })
+            if suffix.as_deref().map_or(true, |s| s == scalar) =>
+        {
+            let mut clean = text.replace('_', "");
+            if negative {
+                clean.insert(0, '-');
+            }
+            match elem_ty {
+                Type::F32 => clean.parse().ok().map(BufferValue::F32),
+                Type::F64 => clean.parse().ok().map(BufferValue::F64),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn parse_scatter_conflict(expr: &HirExpr) -> Option<ScatterConflict> {
@@ -1080,25 +1171,55 @@ fn hir_ty_to_mir_elem_ty(ty: &slime_hir::HirType) -> Type {
     }
 }
 
-fn zero_identity_for_ty(ty: &Type) -> BufferValue {
-    match ty {
-        Type::Bool => BufferValue::Bool(false),
-        Type::I32 => BufferValue::I32(0),
-        Type::I64 => BufferValue::I64(0),
-        Type::U32 => BufferValue::U32(0),
-        Type::U64 => BufferValue::U64(0),
-        Type::F32 => BufferValue::F32(0.0),
-        Type::F64 => BufferValue::F64(0.0),
-        Type::Vec2 => BufferValue::Vec2([0.0; 2]),
-        Type::Vec3 => BufferValue::Vec3([0.0; 3]),
-        Type::Vec4 => BufferValue::Vec4([0.0; 4]),
-        _ => BufferValue::I32(0),
+/// Validate the operation even when the caller supplies an explicit seed.
+fn scan_reduce_seed(op: ScanReduceOp, ty: &Type, init: Option<&HirExpr>) -> Option<BufferValue> {
+    use ScanReduceOp::{Add, BitAnd, BitOr, BitXor, Custom, Max, Min, Mul};
+
+    macro_rules! integer_identity {
+        ($ty:ty) => {
+            match op {
+                Add | BitOr | BitXor => 0,
+                Mul => 1,
+                BitAnd => !0,
+                Min => <$ty>::MAX,
+                Max => <$ty>::MIN,
+                Custom(_) => return None,
+            }
+        };
+    }
+    let identity = match ty {
+        Type::I32 => BufferValue::I32(integer_identity!(i32)),
+        Type::I64 => BufferValue::I64(integer_identity!(i64)),
+        Type::U32 => BufferValue::U32(integer_identity!(u32)),
+        Type::U64 => BufferValue::U64(integer_identity!(u64)),
+        Type::F32 | Type::F64 => {
+            let v = match op {
+                Add => 0.0,
+                Mul => 1.0,
+                Min => f64::INFINITY,
+                Max => f64::NEG_INFINITY,
+                _ => return None,
+            };
+            if *ty == Type::F32 { BufferValue::F32(v as f32) } else { BufferValue::F64(v) }
+        }
+        _ => return None,
+    };
+    match init {
+        Some(expr) => parse_reduce_init(expr, ty),
+        None => Some(identity),
     }
 }
 
 fn parse_u64_literal(expr: &HirExpr) -> Option<u64> {
     match &expr.kind {
-        HirExprKind::Literal(slime_syntax::ast::Literal::Int { base, text, .. }) => {
+        HirExprKind::Literal(lit) => int_literal_u64(lit),
+        _ => None,
+    }
+}
+
+fn int_literal_u64(lit: &slime_syntax::ast::Literal) -> Option<u64> {
+    match lit {
+        slime_syntax::ast::Literal::Int { base, text, .. } => {
             let clean: String = text.chars().filter(|c| *c != '_').collect();
             let radix = match base {
                 slime_syntax::token::IntBase::Decimal => 10,

@@ -4,6 +4,7 @@ pub mod analyze;
 pub mod asm;
 pub mod loops;
 pub mod model;
+mod stack_su;
 
 pub use analyze::{
     analyze_function, analyze_module, verify_machine_stack_su, AllocBoundSite, BoundReport,

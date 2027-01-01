@@ -13,7 +13,7 @@
 //! - Mixing atomic and non-atomic accesses on the same global fails with
 //!   `E_GPU_DATA_RACE`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::error::{GpuError, GpuErrorKind};
 use crate::ir::{
@@ -22,7 +22,7 @@ use crate::ir::{
     GpuStage, GpuStmt,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Prov {
     Const(i64),
     Uniform,
@@ -104,13 +104,13 @@ impl WgKey {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ExactLane {
     Flat(i64),
     Xyz(i64, i64, i64),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct TexCoordKey {
     axes: Vec<Option<u8>>,
     consts: Vec<Option<i64>>,
@@ -123,14 +123,14 @@ impl TexCoordKey {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct GuardState {
     lane_eq: [Option<i64>; 4],
     wg_eq: [Option<i64>; 3],
     /// Active `local_id[axis] < sym_local` bound (e.g. `li < stride` in tree reduction).
     lt_uniform_sym: Option<(u8, u32)>,
     /// Pairs `(base_local, partner_local)` proved ordered (`partner > base` or `base < partner`).
-    ordered_xor_pairs: HashSet<(u32, u32)>,
+    ordered_xor_pairs: BTreeSet<(u32, u32)>,
     wg_dims: [u32; 3],
 }
 
@@ -145,7 +145,7 @@ impl GuardState {
             ],
             wg_eq: [None, None, None],
             lt_uniform_sym: None,
-            ordered_xor_pairs: HashSet::new(),
+            ordered_xor_pairs: BTreeSet::new(),
             wg_dims,
         }
     }
@@ -185,15 +185,23 @@ impl GuardState {
 type StorageAccessEntry = (Prov, Option<ExactLane>, Option<[i64; 3]>);
 type TexWriteEntry = (TexCoordKey, Option<ExactLane>, Option<[i64; 3]>);
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct EpochState {
-    wg_reads: HashMap<GpuGlobalId, Vec<(WgKey, Option<ExactLane>)>>,
-    wg_writes: HashMap<GpuGlobalId, Vec<(WgKey, Option<ExactLane>)>>,
-    storage_writes: HashMap<GpuGlobalId, Vec<StorageAccessEntry>>,
-    storage_reads: HashMap<GpuGlobalId, Vec<StorageAccessEntry>>,
-    tex_writes: HashMap<GpuGlobalId, Vec<TexWriteEntry>>,
-    atomic_globals: HashSet<GpuGlobalId>,
-    nonatomic_globals: HashSet<GpuGlobalId>,
+    wg_reads: BTreeMap<GpuGlobalId, Vec<(WgKey, Option<ExactLane>)>>,
+    wg_writes: BTreeMap<GpuGlobalId, Vec<(WgKey, Option<ExactLane>)>>,
+    storage_writes: BTreeMap<GpuGlobalId, Vec<StorageAccessEntry>>,
+    storage_reads: BTreeMap<GpuGlobalId, Vec<StorageAccessEntry>>,
+    tex_writes: BTreeMap<GpuGlobalId, Vec<TexWriteEntry>>,
+    atomic_globals: BTreeSet<GpuGlobalId>,
+    nonatomic_globals: BTreeSet<GpuGlobalId>,
+}
+
+/// Record `item` unless an identical access is already tracked: conflict checks are
+/// pairwise per entry, so duplicates never change a verdict and only grow the epoch.
+fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
 }
 
 impl EpochState {
@@ -201,41 +209,31 @@ impl EpochState {
         for (&gid, list) in &other.wg_reads {
             let entry = self.wg_reads.entry(gid).or_default();
             for item in list {
-                if !entry.contains(item) {
-                    entry.push(*item);
-                }
+                push_unique(entry, *item);
             }
         }
         for (&gid, list) in &other.wg_writes {
             let entry = self.wg_writes.entry(gid).or_default();
             for item in list {
-                if !entry.contains(item) {
-                    entry.push(*item);
-                }
+                push_unique(entry, *item);
             }
         }
         for (&gid, list) in &other.storage_writes {
             let entry = self.storage_writes.entry(gid).or_default();
             for item in list {
-                if !entry.contains(item) {
-                    entry.push(item.clone());
-                }
+                push_unique(entry, item.clone());
             }
         }
         for (&gid, list) in &other.storage_reads {
             let entry = self.storage_reads.entry(gid).or_default();
             for item in list {
-                if !entry.contains(item) {
-                    entry.push(item.clone());
-                }
+                push_unique(entry, item.clone());
             }
         }
         for (&gid, list) in &other.tex_writes {
             let entry = self.tex_writes.entry(gid).or_default();
             for item in list {
-                if !entry.contains(item) {
-                    entry.push(item.clone());
-                }
+                push_unique(entry, item.clone());
             }
         }
         self.atomic_globals.extend(&other.atomic_globals);
@@ -265,19 +263,20 @@ pub fn validate_compute_races(module: &GpuModule) -> Result<(), GpuError> {
         }
         let fid = GpuFuncId(idx as u32);
         let wg_dims = func.workgroup_size.unwrap_or([1, 1, 1]);
-        let mut call_stack = HashSet::new();
+        let mut call_stack = BTreeSet::new();
         call_stack.insert(fid);
         let mut checker = RaceChecker {
             module,
             func,
-            locals: HashMap::new(),
+            locals: BTreeMap::new(),
             param_provs: Vec::new(),
             call_stack,
             span: module.func_span(fid),
+            memo: HashMap::new(),
         };
         let mut epoch = EpochState::default();
         let guard = GuardState::new(wg_dims);
-        checker.check_stmts(&func.body, &mut epoch, &guard)?;
+        checker.walk_stmts(&func.body, &mut epoch, &guard)?;
     }
     Ok(())
 }
@@ -285,10 +284,31 @@ pub fn validate_compute_races(module: &GpuModule) -> Result<(), GpuError> {
 struct RaceChecker<'a> {
     module: &'a GpuModule,
     func: &'a GpuFunction,
-    locals: HashMap<u32, Prov>,
+    locals: BTreeMap<u32, Prov>,
     param_provs: Vec<Prov>,
-    call_stack: HashSet<GpuFuncId>,
+    call_stack: BTreeSet<GpuFuncId>,
     span: Option<GpuSpan>,
+    memo: HashMap<MemoKey, MemoResult>,
+}
+
+/// Complete input state of one `check_stmts` walk. The walk is a pure function of it
+/// (the statement slice identifies its function; `call_stack` decides recursion and
+/// depth refusals), so a successful result can be replayed for an identical state.
+/// Without this, every loop checks its body twice and every helper call re-walks the
+/// callee, which is exponential in loop nesting times call depth.
+#[derive(PartialEq, Eq, Hash)]
+struct MemoKey {
+    stmts: (usize, usize),
+    locals: BTreeMap<u32, Prov>,
+    param_provs: Vec<Prov>,
+    call_stack: BTreeSet<GpuFuncId>,
+    guard: GuardState,
+    epoch: EpochState,
+}
+
+struct MemoResult {
+    epoch: EpochState,
+    locals: BTreeMap<u32, Prov>,
 }
 
 impl<'a> RaceChecker<'a> {
@@ -344,6 +364,36 @@ impl<'a> RaceChecker<'a> {
         epoch: &mut EpochState,
         guard: &GuardState,
     ) -> Result<(), GpuError> {
+        if stmts.is_empty() {
+            return Ok(());
+        }
+        let key = MemoKey {
+            stmts: (stmts.as_ptr() as usize, stmts.len()),
+            locals: self.locals.clone(),
+            param_provs: self.param_provs.clone(),
+            call_stack: self.call_stack.clone(),
+            guard: guard.clone(),
+            epoch: epoch.clone(),
+        };
+        if let Some(hit) = self.memo.get(&key) {
+            *epoch = hit.epoch.clone();
+            self.locals = hit.locals.clone();
+            return Ok(());
+        }
+        self.walk_stmts(stmts, epoch, guard)?;
+        self.memo.insert(key, MemoResult {
+            epoch: epoch.clone(),
+            locals: self.locals.clone(),
+        });
+        Ok(())
+    }
+
+    fn walk_stmts(
+        &mut self,
+        stmts: &[GpuStmt],
+        epoch: &mut EpochState,
+        guard: &GuardState,
+    ) -> Result<(), GpuError> {
         for stmt in stmts {
             match stmt {
                 GpuStmt::Let { id, init, .. } => {
@@ -383,9 +433,9 @@ impl<'a> RaceChecker<'a> {
                     let saved_locals = self.locals.clone();
                     let mut then_epoch = epoch.clone();
                     let mut else_epoch = epoch.clone();
-                    self.check_stmts(then_body, &mut then_epoch, &then_guard)?;
+                    self.walk_stmts(then_body, &mut then_epoch, &then_guard)?;
                     let then_locals = std::mem::replace(&mut self.locals, saved_locals);
-                    self.check_stmts(else_body, &mut else_epoch, &else_guard)?;
+                    self.walk_stmts(else_body, &mut else_epoch, &else_guard)?;
                     for (k, v) in then_locals {
                         if self.locals.get(&k) != Some(&v) {
                             self.locals.insert(k, Prov::Other);
@@ -412,7 +462,7 @@ impl<'a> RaceChecker<'a> {
                 }
                 GpuStmt::For { init, cond, step, body } => {
                     if let Some(i) = init {
-                        self.check_stmts(std::slice::from_ref(i.as_ref()), epoch, guard)?;
+                        self.walk_stmts(std::slice::from_ref(i.as_ref()), epoch, guard)?;
                     }
                     let saved_locals = self.locals.clone();
                     let mut body_prov = self.locals.clone();
@@ -423,14 +473,14 @@ impl<'a> RaceChecker<'a> {
                     self.eval_expr(cond, epoch, guard)?;
                     self.check_stmts(body, epoch, guard)?;
                     if let Some(s) = step {
-                        self.check_stmts(std::slice::from_ref(s.as_ref()), epoch, guard)?;
+                        self.walk_stmts(std::slice::from_ref(s.as_ref()), epoch, guard)?;
                     }
                     // Second pass catches cross-iteration workgroup hazards without trailing barrier.
                     let mut iter_epoch = epoch.clone();
                     self.eval_expr(cond, &mut iter_epoch, guard)?;
                     self.check_stmts(body, &mut iter_epoch, guard)?;
                     if let Some(s) = step {
-                        self.check_stmts(std::slice::from_ref(s.as_ref()), &mut iter_epoch, guard)?;
+                        self.walk_stmts(std::slice::from_ref(s.as_ref()), &mut iter_epoch, guard)?;
                     }
                     epoch.merge_from(&iter_epoch);
                     for (k, v) in saved_locals {
@@ -488,11 +538,10 @@ impl<'a> RaceChecker<'a> {
                                 }
                             }
                         }
-                        epoch.tex_writes.entry(gid).or_default().push((
-                            coord_key,
-                            guard.exact_lane(),
-                            guard.exact_wg(),
-                        ));
+                        push_unique(
+                            epoch.tex_writes.entry(gid).or_default(),
+                            (coord_key, guard.exact_lane(), guard.exact_wg()),
+                        );
                     }
                 }
                 GpuStmt::SubgroupBallot { predicate, result_local } => {
@@ -640,11 +689,7 @@ impl<'a> RaceChecker<'a> {
                     }
                 }
             }
-            epoch
-                .wg_reads
-                .entry(gid)
-                .or_default()
-                .push((rk, guard.exact_lane()));
+            push_unique(epoch.wg_reads.entry(gid).or_default(), (rk, guard.exact_lane()));
         } else if self.is_rw_storage(gid) {
             self.mark_access_mode(gid, false, epoch)?;
             let r_lane = guard.exact_lane();
@@ -659,7 +704,7 @@ impl<'a> RaceChecker<'a> {
                     }
                 }
             }
-            epoch.storage_reads.entry(gid).or_default().push((idx, r_lane, r_wg));
+            push_unique(epoch.storage_reads.entry(gid).or_default(), (idx, r_lane, r_wg));
         }
         Ok(())
     }
@@ -711,7 +756,7 @@ impl<'a> RaceChecker<'a> {
                     }
                 }
             }
-            epoch.wg_writes.entry(gid).or_default().push((wk, w_lane));
+            push_unique(epoch.wg_writes.entry(gid).or_default(), (wk, w_lane));
         } else if self.is_rw_storage(gid) {
             self.mark_access_mode(gid, false, epoch)?;
             let w_lane = guard.exact_lane();
@@ -756,7 +801,7 @@ impl<'a> RaceChecker<'a> {
                     }
                 }
             }
-            epoch.storage_writes.entry(gid).or_default().push((idx, w_lane, w_wg));
+            push_unique(epoch.storage_writes.entry(gid).or_default(), (idx, w_lane, w_wg));
         }
         Ok(())
     }
@@ -1012,10 +1057,10 @@ impl<'a> RaceChecker<'a> {
                 let saved = self.locals.clone();
                 let mut te = epoch.clone();
                 let mut ee = epoch.clone();
-                self.check_stmts(then_body, &mut te, &tg)?;
+                self.walk_stmts(then_body, &mut te, &tg)?;
                 self.eval_expr(then_value, &mut te, &tg)?;
                 self.locals = saved;
-                self.check_stmts(else_body, &mut ee, &eg)?;
+                self.walk_stmts(else_body, &mut ee, &eg)?;
                 self.eval_expr(else_value, &mut ee, &eg)?;
                 te.merge_from(&ee);
                 *epoch = te;
@@ -1198,7 +1243,7 @@ fn storage_same_thread_access(
     b_lane: Option<ExactLane>,
     b_wg: Option<[i64; 3]>,
     guard: &GuardState,
-    locals: &HashMap<u32, Prov>,
+    locals: &BTreeMap<u32, Prov>,
 ) -> bool {
     let same_global = matches!((a_lane, b_lane, a_wg, b_wg), (Some(la), Some(lb), Some(wa), Some(wb)) if la == lb && wa == wb);
     if same_global {
