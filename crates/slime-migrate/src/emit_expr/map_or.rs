@@ -26,6 +26,26 @@ impl<'ast> Visit<'ast> for NeedsClosure {
     }
 }
 
+pub(super) fn inline_callback(c: &syn::ExprClosure) -> Option<(&Pat, &Expr)> {
+    if c.inputs.len() != 1
+        || c.capture.is_some()
+        || c.asyncness.is_some()
+        || !matches!(c.output, syn::ReturnType::Default)
+    {
+        return None;
+    }
+    let mut control = NeedsClosure::default();
+    control.visit_expr(&c.body);
+    if control.0 {
+        return None;
+    }
+    let pat = match &c.inputs[0] {
+        Pat::Type(typed) => &*typed.pat,
+        pat => pat,
+    };
+    Some((pat, &c.body))
+}
+
 impl Emitter {
     pub(super) fn map_or(&mut self, call: &ExprMethodCall) -> Option<String> {
         if call.method != "map_or" || call.turbofish.is_some() || call.args.len() != 2 {
@@ -39,19 +59,9 @@ impl Emitter {
         }
         let default = &call.args[0];
         let (pat, body): (Pat, Expr) = match unwrap_parens(&call.args[1]) {
-            Expr::Closure(c)
-                if c.inputs.len() == 1 && c.capture.is_none() && c.asyncness.is_none() =>
-            {
-                let mut control = NeedsClosure::default();
-                control.visit_expr(&c.body);
-                if control.0 || !matches!(c.output, syn::ReturnType::Default) {
-                    return None;
-                }
-                let pat = match &c.inputs[0] {
-                    Pat::Type(typed) => &*typed.pat,
-                    pat => pat,
-                };
-                (pat.clone(), (*c.body).clone())
+            Expr::Closure(c) => {
+                let (pat, body) = inline_callback(c)?;
+                (pat.clone(), body.clone())
             }
             Expr::Path(path) if path.qself.is_none() => {
                 let root = path.path.segments.first()?.ident.to_string();

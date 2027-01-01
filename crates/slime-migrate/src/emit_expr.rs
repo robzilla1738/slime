@@ -2114,6 +2114,9 @@ impl Emitter {
         } else {
             raw_recv
         };
+        if let Some(search) = self.reverse_predicate(emc, &recv) {
+            return search;
+        }
         if let Some(parsed) = self.typed_text_parse(emc, &recv) {
             return parsed;
         }

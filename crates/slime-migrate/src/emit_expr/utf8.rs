@@ -8,6 +8,15 @@ pub(crate) struct TextHelpers {
 }
 
 impl Emitter {
+    fn text_view(&self, call: &syn::ExprMethodCall, receiver: &str) -> Option<String> {
+        let ty = self.infer_simple_expr_type(&call.receiver)?;
+        match self.index.resolve_type_alias(&ty) {
+            "str" => Some(receiver.to_owned()),
+            "String" if !self.custom_string() => Some(format!("{receiver}.as_str()")),
+            _ => None,
+        }
+    }
+
     pub(super) fn text_offset_call(
         &mut self,
         method: &str,
@@ -18,12 +27,7 @@ impl Emitter {
         if !matches!(method, "is_char_boundary" | "rfind") || call.turbofish.is_some() {
             return None;
         }
-        let ty = self.infer_simple_expr_type(&call.receiver)?;
-        let receiver = match self.index.resolve_type_alias(&ty) {
-            "str" => receiver.to_owned(),
-            "String" if !self.custom_string() => format!("{receiver}.as_str()"),
-            _ => return None,
-        };
+        let receiver = self.text_view(call, receiver)?;
         let prefix = &self.text_prefix;
         if method == "is_char_boundary" {
             self.text_helpers.boundary = true;
@@ -76,5 +80,54 @@ fn {prefix}_rfind(text: str, needle: str) -> Option<usize> {{
 "#
             ));
         }
+    }
+}
+
+impl Emitter {
+    pub(super) fn reverse_predicate(
+        &mut self,
+        call: &syn::ExprMethodCall,
+        receiver: &str,
+    ) -> Option<String> {
+        if call.method != "rfind" || call.turbofish.is_some() || call.args.len() != 1 {
+            return None;
+        }
+        let syn::Expr::Closure(callback) = super::unwrap_parens(&call.args[0]) else {
+            return None;
+        };
+        let (pat, body) = super::map_or::inline_callback(callback)?;
+        let receiver = self.text_view(call, receiver)?;
+        self.push_type_scope();
+        self.bind_pat_safe_refs_typed(pat, false, Some("char"));
+        let binding = self.render_pat(pat);
+        let pad = self.indent_str();
+        self.indent += 2;
+        let test = self.render_bool_expr(body);
+        self.indent -= 2;
+        self.pop_type_scope();
+
+        // Slime's chars() materializes scalars. Walk UTF-8 continuation
+        // bytes separately so Rust callbacks observe original byte offsets.
+        let prefix = &self.text_prefix;
+        Some(format!(
+            r#"({{
+{pad}    let {prefix}_text = {receiver}
+{pad}    let {prefix}_chars = {prefix}_text.chars()
+{pad}    let mut {prefix}_at = {prefix}_text.len()
+{pad}    let mut {prefix}_pos = {prefix}_chars.len()
+{pad}    let mut {prefix}_found: Option<usize> = None
+{pad}    while {prefix}_pos > 0usize {{
+{pad}        {prefix}_pos -= 1usize
+{pad}        {prefix}_at -= 1usize
+{pad}        while ({prefix}_text.as_bytes()[{prefix}_at] & 0xc0u8) == 0x80u8 {{ {prefix}_at -= 1usize }}
+{pad}        let {binding} = {prefix}_chars[{prefix}_pos]
+{pad}        if ({test}) {{
+{pad}            {prefix}_found = Some({prefix}_at)
+{pad}            break
+{pad}        }}
+{pad}    }}
+{pad}    {prefix}_found
+{pad}}})"#
+        ))
     }
 }
