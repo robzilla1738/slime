@@ -2,9 +2,17 @@ use super::*;
 
 pub(crate) mod coherence;
 
+#[derive(Clone)]
+pub(crate) struct ResolvedBound {
+    pub(crate) id: Option<DefId>,
+    pub(crate) name: String,
+    pub(crate) span: Span,
+    pub(crate) args: Vec<Ty>,
+}
+
 pub(super) struct DeferredBound {
     callee: String,
-    bounds: Vec<(Option<DefId>, String, Span)>,
+    bounds: Vec<ResolvedBound>,
     input: Ty,
     span: Span,
 }
@@ -267,16 +275,44 @@ impl Checker<'_> {
     // A later use of a generic argument can resolve its nested type variables.
     // Finish in the caller's body while its own active bounds are still in scope.
     pub(super) fn finish_deferred_bounds(&mut self) {
-        for pending in std::mem::take(&mut self.deferred_bounds) {
+        for mut pending in std::mem::take(&mut self.deferred_bounds) {
+            let input = self.tctx.zonk(&pending.input, false);
+            for bound in &mut pending.bounds {
+                self.infer_bound_args(&input, bound);
+            }
+            for arg in pending.bounds.iter_mut().flat_map(|b| &mut b.args) {
+                *arg = self.tctx.zonk(arg, true);
+            }
             let concrete = self.tctx.zonk(&pending.input, true);
             self.verify_resolved_bounds(&pending.callee, &pending.bounds, concrete, pending.span);
+        }
+    }
+
+    fn infer_bound_args(&mut self, input: &Ty, bound: &mut ResolvedBound) {
+        if coherence::pending_input(input) || !bound.args.iter().any(coherence::pending_input) {
+            return;
+        }
+        let Some(id) = bound.id else { return };
+        let known = match input {
+            Ty::TypeParam(index, _) => self.current_fn_id
+                .and_then(|id| self.fn_sigs.get(&id))
+                .and_then(|sig| sig.generic_bounds.get(*index as usize))
+                .and_then(|bounds| bounds.iter().find(|b| b.id == Some(id)))
+                .map(|b| b.args.clone()),
+            _ => coherence::unique_trait_args(self.hir, input, id, &self.active_type_param_bounds),
+        };
+        if let Some(known) = known.filter(|a| a.len() == bound.args.len()) {
+            for (arg, ty) in bound.args.iter_mut().zip(known) {
+                self.tctx.unify(arg, &ty);
+                *arg = self.tctx.zonk(arg, false);
+            }
         }
     }
 
     pub(crate) fn verify_trait_bounds(
         &mut self,
         callee_name: &str,
-        generic_bounds: &[Vec<(Option<DefId>, String, Span)>],
+        generic_bounds: &[Vec<ResolvedBound>],
         g_vars: &[Ty],
         call_span: Span,
     ) {
@@ -288,7 +324,22 @@ impl Checker<'_> {
                 continue;
             }
             let input = self.tctx.zonk(raw_ty, false);
-            if coherence::pending_input(&input) {
+            let mut applied;
+            let bounds = if bounds.iter().any(|b| !b.args.is_empty()) {
+                applied = bounds.clone();
+                for arg in applied.iter_mut().flat_map(|b| &mut b.args) {
+                    *arg = self.tctx.zonk(&subst_ty(arg, g_vars), false);
+                }
+                for bound in &mut applied {
+                    self.infer_bound_args(&input, bound);
+                }
+                &applied
+            } else {
+                bounds
+            };
+            if coherence::pending_input(&input)
+                || bounds.iter().flat_map(|b| &b.args).any(coherence::pending_input)
+            {
                 self.deferred_bounds.push(DeferredBound {
                     callee: callee_name.to_owned(),
                     bounds: bounds.clone(),
@@ -304,14 +355,14 @@ impl Checker<'_> {
     fn verify_resolved_bounds(
         &mut self,
         callee_name: &str,
-        bounds: &[(Option<DefId>, String, Span)],
+        bounds: &[ResolvedBound],
         concrete: Ty,
         call_span: Span,
     ) {
         if matches!(concrete, Ty::Error | Ty::Never | Ty::Infer(_)) {
             return;
         }
-        for (tid_opt, trait_name, bound_span) in bounds {
+        for ResolvedBound { id: tid_opt, name: trait_name, span: bound_span, args } in bounds {
             let builtin_ord = tid_opt.is_none() && trait_name == "Ord";
             let builtin_copy = tid_opt.is_none() && trait_name == "Copy";
             if tid_opt.is_none() && !builtin_ord && !builtin_copy {
@@ -319,6 +370,15 @@ impl Checker<'_> {
             }
             let satisfied = match &concrete {
                 _ if builtin_copy => self.copy_proven(&concrete),
+                Ty::TypeParam(index, _) if !args.is_empty() => self.current_fn_id
+                    .and_then(|id| self.fn_sigs.get(&id))
+                    .and_then(|sig| sig.generic_bounds.get(*index as usize))
+                    .is_some_and(|bounds| bounds.iter().any(|b| b.id == *tid_opt && b.args == *args)),
+                _ if !args.is_empty() => tid_opt.is_some_and(|id| {
+                    coherence::find_matching_impl(
+                        self.hir, &concrete, id, args, &self.active_type_param_bounds,
+                    ).is_some()
+                }),
                 _ => coherence::type_satisfies_bound(
                     self.hir,
                     &concrete,

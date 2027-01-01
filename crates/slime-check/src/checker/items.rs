@@ -316,7 +316,7 @@ impl Checker<'_> {
         if let Some(ref s) = sig {
             for (gp, bounds) in f.generics.iter().zip(s.generic_bounds.iter()) {
                 self.active_type_param_bounds
-                    .insert(gp.index, bounds.clone());
+                    .insert(gp.index, bounds.iter().map(|b| (b.id, b.name.clone(), b.span)).collect());
                 if gp.is_const {
                     self.active_const_params.insert(gp.index);
                 }

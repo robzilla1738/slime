@@ -237,13 +237,15 @@ impl CheckResult {
         call: HirId,
         receiver: &Ty,
         method: &str,
+        caller_args: &[Ty],
     ) -> Option<(DefId, Vec<Ty>)> {
         let trait_id = *self.call_trait_ids.get(&call)?;
-        if !hir.traits.get(&trait_id)?.generics.is_empty() {
-            return None;
-        }
+        let count = hir.traits.get(&trait_id)?.generics.len();
+        let args = self.call_type_args.get(&call).map_or(&[][..], |a| a.as_slice());
+        let trait_args: Vec<_> = args.get(..count)?.iter()
+            .map(|arg| crate::ty::subst_ty(arg, caller_args)).collect();
         let (implementation, args) = traits::coherence::find_matching_impl(
-            hir, receiver, trait_id, &[], &Default::default(),
+            hir, receiver, trait_id, &trait_args, &Default::default(),
         )?;
         let id = implementation.methods.iter().copied()
             .find(|mid| hir.fns.get(mid).is_some_and(|f| f.name == method))?;
@@ -362,8 +364,7 @@ struct FnSigInfo {
     needs: Vec<String>,
     num_generics: usize,
     impl_generics_count: usize,
-    /// Per-type-parameter resolved trait bounds `(trait_def_id, trait_name, param_span)`.
-    generic_bounds: Vec<Vec<(Option<DefId>, String, Span)>>,
+    generic_bounds: Vec<Vec<traits::ResolvedBound>>,
 }
 
 pub(super) type ClosureCaptures = (Vec<(LocalId, Span)>, Vec<(LocalId, Span)>);

@@ -1,0 +1,15 @@
+struct Weight<T> { raw: T }
+trait Read<T> { fn cost(self) -> view T }
+impl<T> Read<T> for Weight<T> { fn cost(self) -> view T { self.raw } }
+fn step<W: Copy, G: Read<W>>(g: G) -> W { g.cost().copied() }
+fn next<G: Read<u64>>(g: G) -> u64 {
+    let value = step(g)
+    value + 1u64
+}
+fn inspect<W, G: Read<W>>(g: G) -> u64 { 9u64 }
+pub fn main() -> i32 {
+    let g = Weight { raw: 41000000000u64 }
+    if next(g) != 41000000001u64 { return 1i32 }
+    if inspect(g) != 9u64 { return 2i32 }
+    0i32
+}
