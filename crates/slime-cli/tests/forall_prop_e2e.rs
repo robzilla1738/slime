@@ -265,8 +265,6 @@ fn exit_gate_shrink_and_keep_replay_for_stream_parser_priority_queue_and_order_p
     let sp_out = run_slime(&[
         "test",
         sp_dir.to_str().unwrap(),
-        "--filter",
-        "prop_split_invariant",
         "--fuzz-cases",
         "128",
         "--seed",
@@ -282,6 +280,17 @@ fn exit_gate_shrink_and_keep_replay_for_stream_parser_priority_queue_and_order_p
         !cfg!(debug_assertions) && std::env::var("SLIME_ENFORCE_TIMING").as_deref() != Ok("0");
     if enforce_timing {
         assert!(sp_elapsed.as_millis() < 2000, "stream_parser took {sp_elapsed:?}");
+    }
+    let report = slime_lsp::json::parse_json(&sp_stdout).expect("stream parser report");
+    let tests = report.get("tests").unwrap().as_array().unwrap();
+    for name in [
+        "count_events matches split and unsplit valid json and rejects invalid",
+        "prop_split_invariant",
+    ] {
+        let mut hits = tests.iter().filter(|row| row.get("name").and_then(|v| v.as_str()) == Some(name));
+        let row = hits.next().expect("missing parser test");
+        assert!(hits.next().is_none(), "duplicate {name}");
+        assert_eq!(row.get("passed"), Some(&slime_lsp::json::JsonValue::Bool(false)), "{name}");
     }
     let sp_ms: f64 = extract_json_str(&sp_stdout, "elapsed_ms").unwrap().parse().unwrap();
     if enforce_timing {
