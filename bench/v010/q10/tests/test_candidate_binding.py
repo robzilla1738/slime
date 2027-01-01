@@ -53,3 +53,11 @@ class CandidateBindingTests(unittest.TestCase):
             ["git", "rev-parse", MOD.BASELINE_REF], cwd=REPO, text=True,
         ).strip()
         self.reject("B01")
+
+    def test_missed_target_needs_two_independent_reviews(self):
+        oid, record = next((k, v) for k, v in self.ledger["provisional"].items() if v.get("missed"))
+        record["second"] = record["reviewer"]
+        self.reject(oid)
+
+    def test_pinned_audit_rejects_unrelated_source_history(self):
+        self.assertTrue(MOD.check_source(REPO, MOD.LEDGER_SHA))
