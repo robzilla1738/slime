@@ -1920,10 +1920,9 @@ static bool slime_order_get(slime_order *m, void *key, void *out, slime_lookup m
         if (mode == SL_INDEX) slime_trap("map key not found");
         return false;
     }
-    if (out) {
-        memcpy(out, slime_order_value(m, row), m->value_size);
-        if (m->value_action && mode != SL_ERASE && mode != SL_SWAP) m->value_action(out, SL_DUP, 0);
-    }
+    // Lookups borrow the value, while removal transfers it. Only an
+    // explicit collection clone duplicates nested owner storage.
+    if (out) memcpy(out, slime_order_value(m, row), m->value_size);
     if (mode == SL_ERASE || mode == SL_SWAP) slime_order_erase(m, bucket, mode == SL_SWAP);
     return true;
 }
