@@ -10,19 +10,7 @@ pub(super) struct Http3 {
 }
 
 fn failure(err: io::Error) -> Value {
-    use io::ErrorKind;
-    res_err(match err.kind() {
-        ErrorKind::PermissionDenied => IoErrorKind::PermissionDenied,
-        ErrorKind::NotFound => IoErrorKind::StaleHandle,
-        ErrorKind::InvalidInput | ErrorKind::InvalidData => IoErrorKind::InvalidInput,
-        ErrorKind::WouldBlock => IoErrorKind::WouldBlock,
-        ErrorKind::ConnectionRefused => IoErrorKind::ConnectionRefused,
-        ErrorKind::ConnectionReset => IoErrorKind::ConnectionReset,
-        ErrorKind::TimedOut => IoErrorKind::TimedOut,
-        ErrorKind::BrokenPipe => IoErrorKind::Closed,
-        ErrorKind::UnexpectedEof => IoErrorKind::Eof,
-        _ => IoErrorKind::Io,
-    })
+    res_err(Provider::error_kind(err.kind()))
 }
 
 impl Http3 {

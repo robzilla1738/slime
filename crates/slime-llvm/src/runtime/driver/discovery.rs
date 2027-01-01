@@ -110,22 +110,31 @@ pub(super) fn source_net_ffi_root(exe: &Path, build_root: &Path) -> Option<PathB
 }
 
 pub(super) fn ensure_net_ffi_staticlib(staging: &Path) -> Result<PathBuf, CodegenError> {
+    ensure_net_archive(staging, false)
+}
+
+pub(super) fn ensure_net_archive(staging: &Path, h3: bool) -> Result<PathBuf, CodegenError> {
     let lib_name = if cfg!(target_os = "windows") {
         "slime_net_ffi.lib"
     } else {
         "libslime_net_ffi.a"
+    };
+    let sdk_name = match (h3, cfg!(target_os = "windows")) {
+        (true, true) => "slime_net_h3_ffi.lib",
+        (true, false) => "libslime_net_h3_ffi.a",
+        _ => lib_name,
     };
     let exe = std::env::current_exe().map_err(|e| {
         CodegenError::new(format!("cannot locate the running Slime compiler: {e}"))
     })?;
     let data = exe.parent().and_then(Path::parent).map(|prefix| prefix.join("share/slime"));
     if option_env!("SLIME_PACKAGED").is_some() || data.as_ref().is_some_and(|path| path.is_dir()) {
-        return data.map(|dir| dir.join("lib").join(lib_name)).filter(|path| path.is_file()).ok_or_else(|| {
+        return data.map(|dir| dir.join("lib").join(sdk_name)).filter(|path| path.is_file()).ok_or_else(|| {
             let expected_path = exe
                 .parent()
                 .and_then(Path::parent)
                 .map(|prefix| prefix.join("share/slime/lib").join(lib_name))
-                .map_or_else(|| format!("<sdk>/share/slime/lib/{lib_name}"), |p| p.display().to_string());
+                .map_or_else(|| format!("<sdk>/share/slime/lib/{sdk_name}"), |p| p.display().to_string());
             CodegenError::new(format!(
                 "installed Slime HTTP library is missing (expected `{expected_path}`). Reinstall or re-extract the matching Slime SDK archive (keeping `bin/` and `share/slime/` together), or run pure logic/WASM targets that do not link HTTP."
             ))
@@ -141,6 +150,7 @@ pub(super) fn ensure_net_ffi_staticlib(staging: &Path) -> Result<PathBuf, Codege
         Some(_) => return Err(CodegenError::new("SLIME_STANDALONE_TARGET_DIR must be absolute")),
         None => root.join("target"),
     };
+    let target = if h3 { target.join("h3") } else { target };
     // Cargo may unlink its top-level archive alias even on a warm build.
     // Its own lock ends when Cargo exits, before clang opens that alias.
     // Serialize validation and snapshotting only. Concurrent linkers consume
@@ -160,6 +170,7 @@ pub(super) fn ensure_net_ffi_staticlib(staging: &Path) -> Result<PathBuf, Codege
         .current_dir(&root)
         .args(["build", "--offline", "--locked", "--release", "--target-dir"])
         .arg(target)
+        .args(if h3 { &["--features", "secure-h3"][..] } else { &[] })
         .output()
         .map_err(|e| CodegenError::new(format!("failed to invoke cargo for slime-net-ffi: {e}")))?;
     if !out.status.success() {

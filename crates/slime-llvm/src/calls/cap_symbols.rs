@@ -41,6 +41,20 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Net", "tcp_listen_addr") => "slime_cap_net_tcp_listen_addr",
         ("Net", "tcp_connect") => "slime_cap_net_tcp_connect",
         ("Net", "tcp_connect_host") => "slime_cap_net_tcp_connect_host",
+        ("Net", "h3_listen") => "slime_cap_net_h3_listen",
+        ("Net", "h3_address") => "slime_cap_net_h3_address",
+        ("Net", "h3_accept") => "slime_cap_net_h3_accept",
+        ("Net", "h3_connect") => "slime_cap_net_h3_connect",
+        ("Net", "h3_open") => "slime_cap_net_h3_open",
+        ("Net", "h3_receive") => "slime_cap_net_h3_receive",
+        ("Net", "h3_respond") => "slime_cap_net_h3_respond",
+        ("Net", "h3_response") => "slime_cap_net_h3_response",
+        ("Net", "h3_head") => "slime_cap_net_h3_head",
+        ("Net", "h3_read") => "slime_cap_net_h3_read",
+        ("Net", "h3_trailers") => "slime_cap_net_h3_trailers",
+        ("Net", "h3_write") => "slime_cap_net_h3_write",
+        ("Net", "h3_finish") => "slime_cap_net_h3_finish",
+        ("Net", "h3_close") => "slime_cap_net_h3_close",
         ("Net", "tcp_connect_host_phased") => "slime_cap_net_tcp_connect_host_phased",
         ("Net", "resolve_host") => "slime_cap_net_resolve_host",
         ("Net", "tcplistener_local_addr") => "slime_cap_net_tcplistener_local_addr",
@@ -214,6 +228,9 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
                     }
                     if let Some(sym) = native_cap_symbol(cap, method) {
                         syms.insert(sym);
+                        if matches!(h3_signature(sym), Some((_, H3Output::Bytes))) {
+                            syms.insert("slime_cap_net_h3_free");
+                        }
                         match sym {
                             "slime_cap_fs_read_bytes" => {
                                 syms.insert("slime_cap_fs_free_buf");
@@ -258,7 +275,18 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
         return;
     }
     for sym in syms {
+        if let Some((args, result)) = h3_signature(sym) {
+            let mut fields = args.iter().map(H3Arg::llvm).collect::<Vec<_>>();
+            match result {
+                H3Output::Unit => {}
+                H3Output::Handle => fields.push("ptr"),
+                H3Output::Bytes => fields.push("ptr, ptr"),
+            }
+            let _ = writeln!(out, "declare i32 @{sym}({}) nounwind", fields.join(", "));
+            continue;
+        }
         let sig = match sym {
+            "slime_cap_net_h3_free" => format!("declare void @{sym}(ptr) nounwind"),
             "slime_cap_clock_now_ns" | "slime_cap_clock_unix_ms" | "slime_cap_clock_poll_ready_timers" => {
                 "declare i64 @".to_owned() + sym + "() nounwind"
             }
@@ -536,4 +564,30 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
         let _ = writeln!(out, "{sig}");
     }
     let _ = writeln!(out);
+}
+
+pub(super) enum H3Arg { Id, Status, Slice }
+impl H3Arg {
+    pub(super) fn llvm(&self) -> &'static str {
+        match self { Self::Id => "i64", Self::Status => "i32", Self::Slice => "ptr, i64" }
+    }
+}
+
+pub(super) enum H3Output { Unit, Handle, Bytes }
+
+/// Keep LLVM declarations and the call-site argument expansion together.
+pub(super) fn h3_signature(sym: &str) -> Option<(&'static [H3Arg], H3Output)> {
+    use H3Arg::{Id, Slice, Status};
+    use H3Output::{Bytes, Handle, Unit};
+    Some(match sym.strip_prefix("slime_cap_net_h3_")? {
+        "listen" => (&[Slice, Slice, Slice], Handle),
+        "connect" => (&[Slice, Slice], Handle),
+        "accept" | "receive" => (&[Id], Handle),
+        "open" => (&[Id, Slice, Slice, Slice], Handle),
+        "address" | "head" | "read" | "trailers" => (&[Id], Bytes),
+        "respond" => (&[Id, Status, Slice], Unit),
+        "response" | "close" => (&[Id], Unit),
+        "write" | "finish" => (&[Id, Slice], Unit),
+        _ => return None,
+    })
 }
