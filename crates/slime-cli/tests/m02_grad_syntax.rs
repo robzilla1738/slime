@@ -307,3 +307,47 @@ fn grad_surface_syntax_emits_clear_diagnostics_for_invalid_uses() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// Every ordering must evaluate (d/dx x², d²/dx² x²) at x = 2 as (4, 2).
+#[test]
+fn nested_grad_dag_is_independent_of_declaration_order_and_forwarding() {
+    let dir = temp_dir("m02_grad_dag");
+    let main = r#"pub fn main() -> i32 {
+    let (v, g) = grad(outer)(2.0)
+    assert v == 4.0f64
+    assert g == 2.0f64
+    0
+}"#;
+    let inner = "fn inner(x: f64) -> f64 { x * x }";
+    let outer = "fn outer(x: f64) -> f64 { let (_, g) = grad(inner)(x)\n g }";
+    let forwarding = "fn outer(x: f64) -> f64 { helper(x) }";
+    let helper = "fn helper(x: f64) -> f64 { let (_, g) = grad(inner)(x)\n g }";
+    for (name, source) in [
+        ("nested_main_first", format!("{main}\n{outer}\n{inner}")),
+        ("nested_outer_first", format!("{inner}\n{outer}\n{main}")),
+        (
+            "nested_transitive",
+            format!("{main}\n{forwarding}\n{helper}\n{inner}"),
+        ),
+    ] {
+        let path = dir.join(format!("{name}.slime"));
+        fs::write(&path, source).expect("write nested gradient");
+        let src = path.to_str().expect("utf8 path");
+        let check = slime(&["check", src]);
+        assert!(check.status.success(), "{name}: {}", output_text(&check));
+        for backend in ["vm", "jit", "native"] {
+            let run = slime(&["run", src, "--backend", backend, "--no-record"]);
+            assert!(
+                run.status.success(),
+                "{name} {backend}: {}",
+                output_text(&run)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&run.stdout).trim(),
+                "0",
+                "{name} {backend}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+}
