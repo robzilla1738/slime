@@ -611,6 +611,7 @@
       "crates/slime-live",
       "crates/slime-bind-registers",
       "crates/slime-forks",
+      "crates/slime-cluster",
       "tools/test-allocator"
     ]
   },
