@@ -848,3 +848,56 @@ standard library paths, 199/199 package files and 8/8 examples. This is
 a check-only measurement beyond the specific executed cases. Full package
 execution, complete stage equivalence, other hosts and performance and
 size qualification remain open.
+
+### Invalid declarations and literal widths
+
+The first 28 independent cases at `74f5f315` had 25 differences from the
+Rust compiler. Unknown variants, mismatched fields, cross-enum patterns
+and out-of-range integer literals passed through checking, or reported
+different codes. Valid positional and named constructors served as
+controls. Cases in `f9ad9e7c` and `ce9c72ec` cover nested public fields,
+radix and signed boundaries and contextually typed constructor arguments.
+
+At `0c3cc99c` both checkers agree on the exit status and complete set
+of diagnostic codes in 42 cases, including a 65-bit magnitude and the
+valid minimum signed i64. A separate two-module case reads a public field
+through a type named only in its declaring module. The checker now uses
+the declared payload types for unsuffixed numbers, handles an immediate
+unary sign before testing representability and checks ownership of patterns
+against their enum. Source checks exposed three previously imprecise cases.
+Fs.open returns a file in its success branch, vector normalization preserves
+the vector type, and descriptor projections resolve during unrolling.
+
+Darwin 27.3 arm64, Slime 0.0.10 Rust seed, Clang 23.1.8, Python 3.15.3.
+Use an absolute SLIME path and fresh output directories.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/repair/$d; done
+root=target/z03/repair
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/package_execution.py
+python3 -B compiler/tests/nominal_execution.py
+python3 -B compiler/tests/declaration_failures.py
+python3 -B compiler/tests/reflection_checks.py
+python3 -B compiler/tests/generic_receivers.py
+python3 -B compiler/tests/generic_calls.py
+```
+
+The 57 focused test methods passed, including the two diagnostic methods
+in 0.491 seconds. Stage times were 6.947, 3.301 and 3.078 seconds. Stages
+two and three produced identical C and binaries. Compared with `04a28da6`
+the binary changed from 579,416 to 579,624 bytes and C from 1,585,262 to
+1,605,775 bytes. The aggregate source check loop above at `423ec131`
+passed 57/57 standard library, 199/199 package and 8/8 example paths.
+
+These tests compare code sets. Exact source spans, all diagnostic text,
+128-bit integer bounds, nonliteral constants, wider execution parity,
+other hosts and guarded performance and size targets remain open.
