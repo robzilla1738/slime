@@ -1814,7 +1814,7 @@ fn emit_for(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32) -> String {
         return String.from("0")
     }
     register_ty(mut cg.reg, coll_ty.as_str())
-    let coll_c = emit_expr(prog, ast, mut cg, ea, coll_ty.as_str())
+    let coll_c = read_operand(prog, ast, mut cg, ea, coll_ty.as_str())
     let cv = fresh_tmp(mut cg)
     let nv = fresh_tmp(mut cg)
     let kv = fresh_tmp(mut cg)
@@ -2359,10 +2359,19 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
                 } else {
                     match ast.pats[st_pat.to_usize()].kind {
                         .Wild => {
-                            let mut d = String.from("  (void)(")
-                            d.push_str(rhs.as_str())
-                            d.push_str(");\n")
-                            emit_stmt(mut cg, d.as_str())
+                            if owns_tables(cg.owners.as_slice(), inf.as_str()) &&
+                               !match ast.exprs[st_ex.to_usize()].kind { .Index => true, _ => false } {
+                                let discarded = save_value(mut cg, inf.as_str(), rhs.as_str())
+                                let mut drop = String.from("  ")
+                                drop.push_str(owner_helper(inf.as_str(), "_drop").as_str())
+                                drop.push_str("((void *[]){ &"); drop.push_str(discarded.as_str()); drop.push_str(" });\n")
+                                emit_stmt(mut cg, drop.as_str())
+                            } else {
+                                let mut d = String.from("  (void)(")
+                                d.push_str(rhs.as_str())
+                                d.push_str(");\n")
+                                emit_stmt(mut cg, d.as_str())
+                            }
                         }
                         .Ident => {
                             let nm = ast.pats[st_pat.to_usize()].name.clone()
@@ -3159,10 +3168,10 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
         .Binary => {
             let lt = infer_ty(prog, ast, cg, ea, expected)
             let rt = infer_ty(prog, ast, cg, eb, lt.as_str())
-            let lv = emit_borrowed(prog, ast, mut cg, ea, lt.as_str())
+            let lv = read_operand(prog, ast, mut cg, ea, lt.as_str())
             if (eu32 == 2u32 || eu32 == 3u32) && structured_equality(prog, lt.as_str()) {
                 let a = save_value(mut cg, lt.as_str(), lv.as_str())
-                let rhs = emit_borrowed(prog, ast, mut cg, eb, lt.as_str())
+                let rhs = read_operand(prog, ast, mut cg, eb, lt.as_str())
                 let b = save_value(mut cg, lt.as_str(), rhs.as_str())
                 let mut predicate = String.from(if eu32 == 3u32 { "!" } else { "" })
                 predicate.push_str(equal_pair(prog, mut cg.equality_types, lt.as_str(), a.as_str(), b.as_str()).as_str())
@@ -3170,7 +3179,7 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
             }
             if matrix_width(lt.as_str()) > 0usize || is_float_vector(lt.as_str()) || is_float_vector(rt.as_str()) {
                 let lhs = save_value(mut cg, lt.as_str(), lv.as_str())
-                let rhs = emit_borrowed(prog, ast, mut cg, eb, rt.as_str())
+                let rhs = read_operand(prog, ast, mut cg, eb, rt.as_str())
                 return emit_bin_op_c(eu32, lhs.as_str(), rhs.as_str(), lt.as_str(), rt.as_str())
             }
             if eu32 == 0u32 || eu32 == 1u32 {
@@ -3185,7 +3194,7 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
                 if eu32 == 0u32 { emit_stmt(mut cg, "!") }
                 emit_stmt(mut cg, tmp.as_str())
                 emit_stmt(mut cg, ") {\n")
-                let rhs = emit_borrowed(prog, ast, mut cg, eb, "bool")
+                let rhs = emit_expr(prog, ast, mut cg, eb, "bool")
                 emit_stmt(mut cg, "    ")
                 emit_stmt(mut cg, tmp.as_str())
                 emit_stmt(mut cg, " = ")
@@ -3193,7 +3202,7 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
                 emit_stmt(mut cg, ";\n  }\n")
                 return tmp
             }
-            let rv = emit_borrowed(prog, ast, mut cg, eb, rt.as_str())
+            let rv = read_operand(prog, ast, mut cg, eb, rt.as_str())
             emit_bin_op_c(eu32, lv.as_str(), rv.as_str(), lt.as_str(), rt.as_str())
         }
         .Field => {
@@ -3829,7 +3838,7 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
 /// in its original scope for the duration of the borrowed call.
 fn emit_owned_text(prog: ResolvedProgram, ast: Ast, mut cg: Cg, arg: u32) -> String {
     let actual = infer_ty(prog, ast, cg, arg, "unknown")
-    let value = emit_expr(prog, ast, mut cg, arg, actual.as_str())
+    let value = read_operand(prog, ast, mut cg, arg, actual.as_str())
     let view = borrow_view(actual.as_str(), value.as_str(), "[u8]")
     let text = save_value(mut cg, "str", "{0}")
     let result = save_value(mut cg, "Result<String,str>", "{0}")
@@ -3901,7 +3910,10 @@ fn emit_fn_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, els: u32
             i += 1u32
             continue
         }
-        let mut av = emit_expr(prog, ast, mut cg, av_id, pty_s.as_str())
+        let mut av = if pty_s.starts_with("[") {
+            let actual = infer_ty(prog, ast, cg, av_id, pty_s.as_str())
+            read_operand(prog, ast, mut cg, av_id, actual.as_str())
+        } else { emit_expr(prog, ast, mut cg, av_id, pty_s.as_str()) }
         if pty_s.starts_with("[") && pty_s.ends_with("]") {
             let actual = infer_ty(prog, ast, cg, av_id, pty_s.as_str())
             if actual != pty_s && slice_type(actual.as_str()) == pty_s {
@@ -3970,9 +3982,14 @@ fn emit_exchange(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, first: us
     let lhs = ast.call_args[first].value
     let rhs = ast.call_args[first + 1usize].value
     let ty = infer_ty(prog, ast, cg, lhs, "unknown")
-    let left = emit_expr(prog, ast, mut cg, lhs, ty.as_str())
-    let right = emit_expr(prog, ast, mut cg, rhs, ty.as_str())
     let swap = ast.exprs[ea.to_usize()].text == "swap"
+    let mut left = String.from("(*")
+    left.push_str(table_place(prog, ast, mut cg, lhs, ty.as_str()).as_str()); left.push_str(")")
+    let right = if swap {
+        let mut place = String.from("(*")
+        place.push_str(table_place(prog, ast, mut cg, rhs, ty.as_str()).as_str()); place.push_str(")")
+        place
+    } else { emit_expr(prog, ast, mut cg, rhs, ty.as_str()) }
     let next = if swap { right.clone() } else { save_value(mut cg, ty.as_str(), right.as_str()) }
     let old = save_value(mut cg, ty.as_str(), left.as_str())
     let mut line = String.from("  ")
@@ -4037,7 +4054,7 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
                 }
                 let aid = ast.call_args[els.to_usize()].value
                 let at = infer_ty(prog, ast, cg, aid, "unknown")
-                let av = emit_expr(prog, ast, mut cg, aid, at.as_str())
+                let av = read_operand(prog, ast, mut cg, aid, at.as_str())
                 let line = print_value(fnm, at.as_str(), av.as_str())
                 emit_stmt(mut cg, line.as_str())
                 return String.from("0")
@@ -4552,14 +4569,21 @@ fn table_arg(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, pos: usize)
     save_value(mut cg, ty.as_str(), expr.as_str())
 }
 
+/// Existing places stay borrowed. A fresh temporary belongs to the
+/// containing expression and must outlive all uses of its address.
+fn read_operand(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, ty: str) -> String {
+    let base = emit_borrowed(prog, ast, mut cg, eid, ty)
+    if match ast.exprs[eid.to_usize()].kind { .Path => true, .Field => true, .Index => true, _ => false } ||
+        !owns_tables(cg.owners.as_slice(), ty) { return base }
+    let saved = save_value(mut cg, ty, base.as_str())
+    emit_table_guard(mut cg, saved.as_str(), ty)
+    saved
+}
+
 // Evaluate the receiver address once. A projected receiver can contain a
 // checked index expression with effects, and a call can return a temporary.
 fn table_place(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, ty: str) -> String {
-    let mut base = emit_borrowed(prog, ast, mut cg, eid, ty)
-    if !match ast.exprs[eid.to_usize()].kind { .Path => true, .Field => true, .Index => true, _ => false } {
-        base = save_value(mut cg, ty, base.as_str())
-        emit_table_guard(mut cg, base.as_str(), ty)
-    }
+    let base = read_operand(prog, ast, mut cg, eid, ty)
     let ptr = fresh_tmp(mut cg)
     let mut line = String.from("  ")
     line.push_str(c_ty(ty).as_str()); line.push_str(" *")
@@ -4627,7 +4651,8 @@ fn order_init(mut cg: Cg, ty: str, capacity: str) -> String {
 
 fn order_arg(prog: ResolvedProgram, ast: Ast, mut cg: Cg, id: u32, ty: str, owned: bool) -> String {
     let actual = infer_ty(prog, ast, cg, id, ty)
-    let arg = emit_expr(prog, ast, mut cg, id, ty)
+    let arg = if owned { emit_expr(prog, ast, mut cg, id, ty) }
+        else { read_operand(prog, ast, mut cg, id, actual.as_str()) }
     // Reads borrow the byte span. Insertion consumes an owned string.
     if ty == "String" && actual == "str" {
         if owned {
@@ -5043,7 +5068,7 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
         emit_stmt(mut cg, line.as_str())
         return String.from("0")
     }
-    let base = emit_borrowed(prog, ast, mut cg, ea, hint)
+    let base = read_operand(prog, ast, mut cg, ea, bt.as_str())
     if m == "trunc_i32" || m == "trunc_i64" {
         let mut call = String.from("SLIME_CAST(")
         call.push_str(m[6usize..m.len()])
@@ -5228,7 +5253,10 @@ fn emit_receiver(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, base: s
             continue
         }
         let arg_id = ast.call_args[(els + i).to_usize()].value
-        let mut av = emit_expr(prog, ast, mut cg, arg_id, pty_s.as_str())
+        let mut av = if pty_s.starts_with("[") {
+            let actual = infer_ty(prog, ast, cg, arg_id, pty_s.as_str())
+            read_operand(prog, ast, mut cg, arg_id, actual.as_str())
+        } else { emit_expr(prog, ast, mut cg, arg_id, pty_s.as_str()) }
         if pty_s.starts_with("[") && pty_s.ends_with("]") {
             let actual = infer_ty(prog, ast, cg, arg_id, pty_s.as_str())
             if actual != pty_s && slice_type(actual.as_str()) == pty_s {
