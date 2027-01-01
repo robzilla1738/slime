@@ -85,6 +85,31 @@ pub fn main() -> i32 {
 }
 """)
 
+    def test_self_constructor(self):
+        self.compare("method", """
+struct Id(pub i32)
+impl Id {
+    fn build(n: i32) -> Id { Self(n) }
+}
+pub fn main() -> i32 { Id.build(42).0 }
+""")
+
+    def test_pattern_requires_every_slot(self):
+        (OUT / "bad_pattern.slime").write_text("""
+struct Id(pub i32, pub i32)
+pub fn main() -> i32 { let Id(x) = Id(42, 0); x }
+""")
+        self.assertIn("E0320", command(CLI, "check", "bad_pattern.slime", ok=False))
+
+    def test_nonconstant_payload_is_rejected(self):
+        (OUT / "bad_const.slime").write_text("""
+struct Id(pub i32)
+fn compute() -> i32 { 4 }
+const TEST: Id = Id(compute())
+pub fn main() -> i32 { TEST.0 }
+""")
+        self.assertIn("E0321", command(CLI, "check", "bad_const.slime", ok=False))
+
     def test_bad_constructors_are_rejected(self):
         for call in ["Id()", "Id(1, 2)", "Id(false)", "Named(1)", "Id(2).1"]:
             with self.subTest(call=call):

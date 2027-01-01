@@ -40,6 +40,10 @@ fn tuple_layout_invalidates_def_hash_but_trivia_does_not() {
         let id = hir.symbols["Pair"];
         hir.defs[id.0 as usize].hash
     };
+    assert_ne!(
+        key("struct Pair(pub Option<i32>)"),
+        key("struct Pair(pub Option<u32>)")
+    );
     let baseline = key("struct Pair(pub i32, bool)");
     assert_eq!(baseline, key("// comment\nstruct Pair( pub i32, bool )"));
     for other in [
