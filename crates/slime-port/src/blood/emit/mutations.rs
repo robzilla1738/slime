@@ -105,6 +105,7 @@ impl BloodCtx<'_> {
                                 | "clear"
                                 | "insert"
                                 | "remove"
+                                | "swap_remove"
                                 | "view_of_mut"
                                 | "next"
                                 | "push_scalar"

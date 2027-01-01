@@ -1867,10 +1867,7 @@ impl BloodCtx<'_> {
                 if let Some(values) = t.strip_prefix("Result<").and_then(|s| s.strip_suffix('>')) {
                     return type_components(values).next().map(str::to_owned)
                 }
-                if matches!(expr,Expr::TryQ(..)) {
-                    return Some(t.strip_prefix("Option<").and_then(|s| s.strip_suffix('>')).unwrap_or(&t).into());
-                }
-                Some(t)
+                Some(t.strip_prefix("Option<").and_then(|s| s.strip_suffix('>')).unwrap_or(&t).into())
             }
             Expr::If { then_body, .. } => match then_body.last() {
                 Some(Stmt::Expr(expr)) => self.infer_expr_type(expr),
@@ -2613,6 +2610,7 @@ impl BloodCtx<'_> {
                         continue;
                     }
                     let p = self.catch_pattern(&arm.pat,multi.as_deref());
+                    let p = if is_checked_int_expr(target) && p == "std.Overflow" { "_".to_owned() } else { p };
                     let decoded_ty=if self.compact_text {"_BloodText"} else {"String"};
                     let mut scope=BTreeMap::new();
                     self.bind_record_fields(&arm.pat,None,&mut scope);
