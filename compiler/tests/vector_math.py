@@ -57,6 +57,30 @@ class VectorMath(unittest.TestCase):
             }
         """, "true\n" * 4)
 
+    def test_column_major_products(self):
+        for n in (2, 3, 4):
+            cols = [[2*i + 3*j + 1 for i in range(n)] for j in range(n)]
+            turn = [[int((i+1) % n == j) for i in range(n)] for j in range(n)]
+            x = list(range(n))
+            def vec(v):
+                return f"vec{n}(" + ", ".join(f"{a}.0" for a in v) + ")"
+            def mat(m):
+                return f"mat{n}.from_cols(" + ", ".join(map(vec, m)) + ")"
+            def multiply(m, v):
+                return [sum(a*b for a,b in zip(row,v)) for row in zip(*m)]
+            with self.subTest(n=n):
+                self.compare(f"""
+                    pub fn main() {{
+                        let a = {mat(cols)}
+                        let b = {mat(turn)}
+                        let x = {vec(x)}
+                        println(a * x == {vec(multiply(cols, x))})
+                        println(a * b * x == {vec(multiply(cols, multiply(turn, x)))})
+                        println(b * a * x == {vec(multiply(turn, multiply(cols, x)))})
+                        println(mat{n}.identity() * x == x)
+                    }}
+                """, "true\n" * 4)
+
     def test_invalid_construction(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             path = Path(work) / "main.slime"
