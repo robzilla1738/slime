@@ -1,0 +1,45 @@
+//! Compute reflexive transitive closure by Warshall's algorithm. Output is a zero or one reachability matrix, including the diagonal. Return the number of reachable pairs. Cubic time. Use a flat row-major n by n byte matrix with n positive. Zero means no edge. Other values indicate directed edges. Provide at least n slots per vector and n squared per matrix.
+
+@copy
+pub enum TransitiveClosureError {
+    InvalidShape,
+    Capacity,
+}
+
+/// Return the count of reachable ordered pairs.
+@no_alloc
+pub fn close_paths(edges: [u8], n: usize, mut out: [u8]) -> Result<usize, TransitiveClosureError> {
+    if n == 0usize || edges.len() / n != n || edges.len() % n != 0usize { return Err(.InvalidShape) }
+    if out.len() < edges.len() { return Err(.Capacity) }
+    let mut count = 0usize
+    for i in 0usize..edges.len() {
+        out[i] = if edges[i] != 0u8 || i / n == i % n { 1u8 } else { 0u8 }
+        count += out[i].to_usize()
+    }
+    for k in 0usize..n {
+        for i in 0usize..n {
+            if out[i * n + k] == 0u8 { continue }
+            for j in 0usize..n {
+                if out[k * n + j] != 0u8 && out[i * n + j] == 0u8 {
+                    out[i * n + j] = 1u8
+                    count += 1usize
+                }
+            }
+        }
+    }
+    Ok(count)
+}
+
+test "example" {
+    let graph = [0u8, 1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8]
+    let mut out = [0u8; 9]
+    assert close_paths(graph, 3usize, mut out)? == 6usize
+    assert out[2usize] == 1u8 && out[6usize] == 0u8
+}
+
+test "invalid matrix leaves output untouched" {
+    let graph = [0u8, 1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8]
+    let mut out = [0u8; 9]
+    assert close_paths(graph, 4usize, mut out).is_err()
+    assert out[0usize] == 0u8
+}
