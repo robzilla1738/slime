@@ -11,6 +11,7 @@ mod forwarding;
 mod checked;
 mod json;
 mod buffers;
+mod budgets;
 mod intrinsics;
 mod text;
 mod scalars;
@@ -831,38 +832,6 @@ impl BloodCtx<'_> {
         format!(" uses {{ {} }}", mapped.join(", "))
     }
 
-    fn heap_budget(&mut self, f: &FnDecl) -> Option<u64> {
-        let budget = f.attrs.iter().find(|a| a.name == "budget")?;
-        let mut limit = None;
-        // Blood 0.0.27 budgets on functions measure executed paths by
-        // default. A warmed vector may push without growing its backing.
-        let mut runtime = true;
-        for arg in &budget.args {
-            match arg.as_str() {
-                "runtime:true" => runtime = true,
-                "runtime:false" => runtime = false,
-                _ if arg.starts_with("max_heap_allocs:") => {
-                    limit = arg.strip_prefix("max_heap_allocs:")?.replace('_', "").parse().ok();
-                }
-                _ => self.em.diag("M_BLOOD_BUDGET", f.line, format!("unsupported budget {arg}")),
-            }
-        }
-        if runtime && (self.own.contains("heap_allocs") || f.params.iter().any(|p| p.name == "heap_allocs")) {
-            self.em.diag("M_BLOOD_BUDGET", f.line, "heap_allocs is shadowed at the runtime budget");
-        }
-        match (limit, runtime) {
-            (Some(n), true) => Some(n),
-            (Some(0), false) => {
-                self.em.writeln("@no_alloc");
-                None
-            }
-            _ => {
-                self.em.diag("M_BLOOD_BUDGET", f.line, "cannot enforce this static heap limit");
-                None
-            }
-        }
-    }
-
     fn emit_fn(&mut self, f: &FnDecl, receiver_type: Option<&str>) {
         let in_impl = receiver_type.is_some();
         let required = receiver_type == Some("Self") && f.body.is_none();
@@ -909,7 +878,7 @@ impl BloodCtx<'_> {
         if has_attr(&f.attrs, "export") && !in_impl {
             self.em.writeln("@export");
         }
-        let budget = self.heap_budget(f);
+        let limits = self.runtime_limits(f);
 
         let vis = if f.is_pub { "pub " } else { "" };
         // The calling benchmark harness owns the clock and decides when
@@ -1072,7 +1041,7 @@ impl BloodCtx<'_> {
             return;
         }
         self.em.writeln(&format!("{vis}fn {fname}{signature} {{"));
-        if let Some(limit) = budget {
+        if !limits.is_empty() {
             // A wrapper covers every exit, including ? propagation and early returns.
             let inner = format!("_blood_budget_body_{fname}");
             let call = if receiver.is_some() {
@@ -1083,9 +1052,13 @@ impl BloodCtx<'_> {
                 inner.clone()
             };
             self.em.indent += 1;
-            self.em.writeln("let _blood_before = heap_allocs()");
+            for limit in &limits {
+                self.em.writeln(&limit.start());
+            }
             self.em.writeln(&format!("let _blood_out = {call}({})", forward.join(", ")));
-            self.em.writeln(&format!("assert heap_allocs() - _blood_before <= {limit}u64"));
+            for limit in &limits {
+                self.em.writeln(&limit.check());
+            }
             self.em.writeln("_blood_out");
             self.em.indent -= 1;
             self.em.writeln("}");

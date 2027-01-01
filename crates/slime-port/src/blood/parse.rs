@@ -112,7 +112,7 @@ impl<'a> Parser<'a> {
     fn expect_ident(&mut self) -> Result<String, (usize, String)> {
         match &self.cur().kind {
             TokKind::Ident(s) => {
-                let s = s.clone();
+                let s = s.strip_prefix("r#").unwrap_or(s).to_owned();
                 self.pos += 1;
                 Ok(s)
             }
@@ -1169,7 +1169,7 @@ impl<'a> Parser<'a> {
                 Ok(Pattern::Wild)
             }
             TokKind::Ident(s) => {
-                let mut segs = vec![s.clone()];
+                let mut segs = vec![s.strip_prefix("r#").unwrap_or(s).to_owned()];
                 self.pos += 1;
                 while self.eat_sym(".") || self.eat_sym("::") {
                     segs.push(self.expect_ident()?);
@@ -1808,6 +1808,7 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Bool(false, line))
             }
             TokKind::Ident(s) => {
+                let s = s.strip_prefix("r#").unwrap_or(&s).to_owned();
                 self.pos += 1;
                 if allow_struct
                     && s.starts_with(char::is_uppercase)

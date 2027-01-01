@@ -287,6 +287,13 @@ fn scan(src:&str, mut line:usize, depth:usize) -> Result<(LexOutput,usize),(usiz
         }
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
+            // Keep the raw marker until keyword dispatch has finished. A
+            // quoted keyword is an identifier even at the start of a statement.
+            if b == b'r' && bytes.get(i + 1) == Some(&b'#')
+                && bytes.get(i + 2).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            {
+                i += 2;
+            }
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }

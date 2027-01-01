@@ -108,7 +108,7 @@ impl BloodCtx<'_> {
                 | "symmetric_difference",
             ) => Some("_BloodBitSet".into()),
             ("std.BitSet", "from_words") => Some("Option<_BloodBitSet>".into()),
-            ("std.perf", "heap_allocs" | "heap_bytes" | "steps") => Some("u64".into()),
+            ("std.perf", "heap_allocs" | "heap_bytes" | "steps" | "buffer_copies") => Some("u64".into()),
             ("std.num", "parse_f64" | "parse_f64_bytes") => {
                 Some("Result<f64, _BloodNumError>".into())
             }
@@ -525,7 +525,7 @@ impl BloodCtx<'_> {
         if class == "std.perf" && method == "steps" && args.is_empty() {
             return Some("vm_steps()".into());
         }
-        if class == "std.perf" && matches!(method, "heap_allocs" | "heap_bytes") && args.is_empty()
+        if class == "std.perf" && matches!(method, "heap_allocs" | "heap_bytes" | "buffer_copies") && args.is_empty()
         {
             return Some(format!("{method}()"));
         }
