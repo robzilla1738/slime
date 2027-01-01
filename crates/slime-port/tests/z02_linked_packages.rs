@@ -1214,3 +1214,37 @@ it("restore", () => {
     run(&dir, "node", &["--test", "scope.test.ts"]);
     check(SourceLang::TypeScript, &dir, 2, 1, 1);
 }
+
+#[test]
+fn blood_record_defaults_and_named_enum_fields_are_not_positional() {
+    let dir = source_tree("records", &[
+        ("package.blood", "Package { name: \"measure\", caps: [] }\n"),
+        ("width.blood", r#"namespace measure
+@derive(Copy)
+pub struct Point { pub x: i32 = 7, pub y: i32 = 30 }
+pub enum Scale { Project { point: Point, weight: i32 }, Zero }
+pub fn area(p: Scale) -> i32 {
+    match p {
+        Scale.Project { weight, point } => (point.x + point.y) * weight
+        .Zero => 0
+    }
+}
+test "defaults" {
+    let p = Point { x: 1 }
+    assert area(Scale.Project { weight: 2, point: p }) == 62
+    assert area(.Project { point: Point {}, weight: 3 }) == 111
+}
+"#),
+    ]);
+    if let Some(exe) = std::env::var_os("BLOOD_BIN") {
+        let native = Command::new(exe)
+            .current_dir(&dir)
+            .args(["test", "--offline"])
+            .env("BLOOD_JOBS", "2")
+            .output()
+            .expect("Blood compiler");
+        let log = format!("{}{}", String::from_utf8_lossy(&native.stdout), String::from_utf8_lossy(&native.stderr));
+        assert!(native.status.success() && log.contains("executed=1 passed=1 failed=0"), "{log}");
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
