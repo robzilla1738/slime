@@ -56,6 +56,30 @@ class LibraryExecution(unittest.TestCase):
             "TextBoxState edits and navigates extended grapheme clusters intact",
         ])
 
+    def test_iterator_copy_and_control_flow(self):
+        self.compare("""
+            @copy
+            struct Progress { value: i32 }
+            impl Progress {
+                pub fn next(mut self) -> Option<i32> {
+                    if self.value >= 14 { return None }
+                    self.value += 3
+                    Some(self.value)
+                }
+            }
+            pub fn main() {
+                let it = Progress { value: -1 }
+                let mut score = 0i32
+                for x in it {
+                    if x == 5 { continue }
+                    if x > 8 { break }
+                    score += x
+                }
+                println(score)
+                println(it.value)
+            }
+        """, "10\n-1\n")
+
     def test_iterator(self):
         self.evaluate("std/iter.slime", ["std range and repeat iterators"])
 
