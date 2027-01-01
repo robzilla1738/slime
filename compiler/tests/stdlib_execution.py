@@ -129,6 +129,20 @@ class LibraryExecution(unittest.TestCase):
             }
         """, "111\n")
 
+    def test_generic_parse(self):
+        self.compare("""
+            fn decode<T>(src: str, mut out: T) -> Result<(), FmtError> {
+                out = src.parse.<T>()?
+                Ok(())
+            }
+            pub fn main() {
+                let mut n = 7i32
+                assert decode("-28", mut n).is_ok()
+                assert decode("12x", mut n).is_err()
+                println(n)
+            }
+        """, "-28\n")
+
     def test_serde(self):
         self.evaluate("std/serde.slime", ["serde comptime eq hash json sql"])
 
