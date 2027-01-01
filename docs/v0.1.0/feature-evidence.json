@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "de63df2cd522c59592a27daad677913fefd118d3",
-    "note": "AV1 keyframes in IVF and WebM, VP9 and VP8 inter, MP4 AVC and AV1, Opus and AVIF alpha decode. AV1 inter, presentation timing, compound VP9, additional profiles, HEVC and conformance remain open.",
+    "commit": "10a356ae7eb5b3b0021a92f56a4d682188f21939",
+    "note": "Seven HEVC IDR pictures match FFmpeg after the quantizer fix. Indexed hvc1/hev1 playback and wavefront rows pass including interleaved audio. Predictive HEVC and broader profiles remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -234,8 +234,8 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "0ae6ca28b3db6c57c634ca69198f73e21d6df73c",
-    "note": "133 top-level packages. Audit passes 141 manifests, 135 grant-free and 140 library clients. Still need 300 useful packages, 200 grant-free, five external projects and maintainers.",
+    "commit": "9418f88c21c2d425ad19b3ba681ef270350bdce2",
+    "note": "143 top-level packages and 151 manifests. Ten new planning libraries have independent edge and documentation clients. Full inventory, 300 packages, grant counts, external adoption and target proof remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "18fc0a3fe83fcef6f838a2a3167634998f183c2a",
-    "note": "57 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "10a356ae7eb5b3b0021a92f56a4d682188f21939",
+    "note": "64 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -480,20 +480,20 @@
     "state": "Implemented"
   },
   "Z01": {
-    "commit": "c154b1de02467a62ffc82727493c41e5d0750b79",
-    "note": "Checked sequence and map lookups share one dispatch rule. Earlier SLIME-26 coverage was 75.14%. Whole crates, 90% target and 100 open crates remain open.",
+    "commit": "9c75c5ac8efb8e29424a0b269ed33c01ecb47728",
+    "note": "Mutable Rust iteration writes through suffixes and detects ambiguous extension calls. Full migration, whole-crate validation and corpus targets remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "9a17a009d14fcd795eb1fc7cfe5d3d8d58012046",
-    "note": "The configured ms project matches Jest on 167 tests. PCG demos match Clang on 18 argument vectors per engine with explicit process salts. Tooling files, full corpus and generator support remain open.",
+    "commit": "b655873ec62c07d5de1af6a49fd4c6275e162acd",
+    "note": "Blood color migration now has scalar f64 fused arithmetic and cube roots, matching 130 results on each of four engines. PCG examples and TypeScript ms pass their focused comparisons. Allocation budgets, full corpus and generator support remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "18fc0a3fe83fcef6f838a2a3167634998f183c2a",
-    "note": "Lexical cleanup, integer expressions, dimensions and eager Option and Result methods execute. Stages two and three match. Running test items, projected ownership, higher-order methods and broader parity remain open.",
+    "commit": "1234d9b6747ef5f052d842385c4cc61d85744023",
+    "note": "Stage two runs test blocks and simple generated properties. The seed handles eager fallbacks with owned payloads. Stage two and three match at 680,904 bytes. Broader arithmetic, generics, ownership, shrinking and engine parity remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },

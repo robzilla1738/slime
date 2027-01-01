@@ -268,3 +268,39 @@ for args in [[], ['--label'], ['--label','slime','  -42x'], ['ß🎲','+0013'], 
     assert a == b
 PY
 ```
+
+## Staged follow-ups 58–64
+
+- 9c75c5ac [Rust iteration](../Z01/mutable-iteration.md) preserves mutable places, including suffix writes. Ambiguous reversed extension calls still require review.
+- af039691 [owned fallback](../Z03/eager-owned-fallback.md) corrected discarded errors. The nested review program returned 5513 on VM, JIT and native.
+- 9418f88c [#665](https://github.com/robzilla1738/slime/pull/665) adds [ten planning libraries](../Q06/planning.md) with separate edge and documentation clients.
+- 1234d9b6 [self-hosted test execution](../Z03/README.md) ran all three review tests, with two passing and the intended middle failure reported by both compilers. The eight runner checks passed.
+- 8dab7de7 [#666](https://github.com/robzilla1738/slime/pull/666) and 10a356ae [#667](https://github.com/robzilla1738/slime/pull/667) add [HEVC IDR and MP4](../D09/README.md). The first seven-frame review had 31,174 wrong bytes. Per-unit quantizers fixed it. A separate 322×194 wavefront clip with six frames and interleaved audio matched FFmpeg.
+- b655873e [binary64 references](../Z02/scalar64.md) passed 130 comparisons per engine and independent subnormal cases. Self-hosted unsigned 128-bit arithmetic remains open.
+
+Same macOS arm64 environment and optimized seed as above. Use the indicated review checkout for each proof. The combined build at 8dab7de7 passed 31 tests across the selected targets. At b655873e all 151 manifests checked and verified, 145 required no grants and 304 package tests passed. The catalog and help checks passed. Strict Clippy reported 17 unwrap calls in the new owned fallback test, returned to its author. These runs cover the named revisions only.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+cargo build --offline --locked -p slime-cli
+SLIME_BIN="$PWD/target/debug/slime" cargo test --offline --locked -p slime-migrate --test z01_mutable_iteration --test review_mutable_slots --test review_dispatch_boundaries --test z01_updates --test z01_review_checked_sequences --test z01_slice_values --test z01_dispatch_coherence -p slime-lower --test eager_owned_fallback
+for be in vm jit native; do target/debug/slime run crates/slime-lower/tests/review_nested_eager.slime --backend "$be" --json --no-record; done
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_planning_edges.py
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_planning_docs.py
+export SLIMEC_CC=clang SLIME_GRANT_FS_ROOT="$PWD" Z03_SLIMEC="$PWD/target/stage2/slimec"
+"$SLIME" test compiler/tests/review_test_loop.slime --no-record --json
+"$Z03_SLIMEC" test compiler/tests/review_test_loop.slime --json
+python3 -B compiler/tests/stage_testing.py
+"$SLIME" build packages/media/tests/cli --out target/media_cli --target native --offline
+MCLI="$PWD/target/media_cli/media_cli"
+python3 -B packages/media/tests/review_hevc_crops.py "$MCLI"
+python3 -B packages/media/tests/test_hevc.py "$MCLI"
+python3 -B packages/media/tests/review_hevc_mux.py "$MCLI"
+python3 -B packages/media/tests/test_hevc_mp4.py "$MCLI"
+for be in vm jit; do target/debug/slime test std/tests/review_subnormal_cubes.slime --no-record --backend "$be"; done
+SLIME_BIN="$PWD/target/debug/slime" python3 -B crates/slime-stdlib/tests/test_scalar64.py
+python3 -B tools/spec_facts.py --check
+python3 -B tools/q05/build_offline_help.py --check
+python3 -B bench/v008/packages/ecosystem_audit.py --slime "$PWD/target/debug/slime" --strict-trusted --json-out ../j63.json
+cargo clippy --offline --locked --workspace --all-targets --keep-going -- -D warnings
+```

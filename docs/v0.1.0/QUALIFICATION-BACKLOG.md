@@ -88,3 +88,7 @@ Anchor summary retained for `#open-orders` links from [FEATURES.md](FEATURES.md)
 | M02 checkpoint cost | [#480](https://github.com/robzilla1738/slime/pull/480) and [#481](https://github.com/robzilla1738/slime/pull/481) retain bounds, trap spans and alias checks. | LP02 median `3.044x` remains above `3x`. |
 | C01 portability and size | Two native Windows TSan cases and whole-runtime line target remain unresolved. | Keep original coverage and limits; `FULL_RUNTIME_RATCHET_LINES = 46_397` enforced by `check_contracts.py`. |
 | Hardware and people | Physical GPU/board/phone matrices, power loss, real audio, clean installs, external audit, usability and security contact remain open where specified. | Attach exact hardware, signed evidence and human decisions to each original brief. No public release. |
+
+### Follow-ups 58–64
+
+Recheck the 10,402,848-byte development migrator, 680,904-byte stage-two compiler and 3,197,352-byte HEVC MP4 client on the qualified host. Track the software binary64 cost separately. The package audit at b655873e covered 151 manifests including 145 without grants. The self-hosted checker still needs unsigned 128-bit operations for the revised math library. See [focused results](evidence/orders/Q10/january-progress.md#staged-follow-ups-5864).
