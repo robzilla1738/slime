@@ -1373,3 +1373,38 @@ test "defaulted" (seed: u64) {
     assert!(run.check_ok);
     assert_eq!(run.tests_failed, 1);
 }
+
+#[test]
+fn blood_default_budget_checks_only_executed_allocations() {
+    let source = r#"namespace reuse
+@budget(max_heap_allocs: 0)
+pub fn append(mut xs: Vec<u8>, byte: u8) {
+    xs.push(byte)
+}
+test "spare room" {
+    let bytes: Vec<u8> = Vec.with_capacity(2)
+    bytes.push(11)
+    append(mut bytes, 42)
+    assert bytes[0] == 11 && bytes[1] == 42
+}
+"#;
+    let dir = source_tree("reuse", &[
+        ("package.blood", "Package { name: \"reuse\", caps: [] }\n"),
+        ("reuse.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+    let bad = source.replace("with_capacity(2)", "with_capacity(1)");
+    fs::write(dir.join("reuse.blood"), bad).expect("force growth");
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..Default::default()
+    };
+    let report = port_package(SourceLang::Blood, &dir, &dir.with_extension("negative"), &opts)
+        .expect("negative package");
+    let run = report.slime_check.expect("checked test");
+    assert!(run.check_ok);
+    assert_eq!(run.tests_failed, 1);
+}
