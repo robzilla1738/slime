@@ -492,7 +492,7 @@ impl Checker<'_> {
                 {
                     if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
                         if !sig.params.first().is_some_and(|p| p.0 == "self") {
-                            self.record_call_edge(mid);
+                            self.record_call_edge(mid, call_span);
                             self.require_capabilities(&sig.needs, call_span);
                             let mut g_vars: Vec<Ty> = Vec::with_capacity(sig.num_generics);
                             for i in 0..sig.impl_generics_count {
@@ -741,7 +741,7 @@ impl Checker<'_> {
                         self.resolve_type_param_trait_method(tp_idx, &tp_name, m, method_span, args)
                     {
                         if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
-                            self.record_call_edge(mid);
+                            self.record_call_edge(mid, call_span);
                             self.require_callee_caps(mid, &sig.needs, call_span);
                             let tp_ty = Ty::TypeParam(tp_idx, tp_name);
                             let sig = subst_trait_self_sig(&sig, trait_id, &tp_ty);
@@ -809,7 +809,7 @@ impl Checker<'_> {
                     if let Some(mid) = resolved_mid {
                         crate::checker::targets::check_def_guard(self, mid, call_span);
                         if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
-                            self.record_call_edge(mid);
+                            self.record_call_edge(mid, call_span);
                             self.require_callee_caps(mid, &sig.needs, call_span);
                             let g_vars: Vec<Ty> = (0..sig.num_generics)
                                 .map(|i| {
@@ -1032,7 +1032,7 @@ impl Checker<'_> {
                     let (tid, mid, _impl_args) = found.pop().expect("len 1");
                     crate::checker::targets::check_def_guard(self, mid, call_span);
                     if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
-                        self.record_call_edge(mid);
+                        self.record_call_edge(mid, call_span);
                         self.require_callee_caps(mid, &sig.needs, call_span);
                         let mut sig = subst_trait_self_sig(&sig, tid, &concrete_recv);
                         if sig.params.first().is_some_and(|p| p.0 == "self") {

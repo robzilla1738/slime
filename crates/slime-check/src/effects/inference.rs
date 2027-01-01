@@ -382,16 +382,11 @@ impl<'a> Scan<'a> {
                 else_branch,
                 ..
             } => {
-                let active = self
-                    .hir
-                    .file_target_contexts
-                    .get(&expr.span.file)
-                    .or(self.hir.target_context.as_ref())
-                    .map(|ctx| cond.eval(ctx));
-                if active != Some(false) {
+                let (take_then, take_else) = super::reachable_when_arms(self.hir, expr.span, cond);
+                if take_then {
                     self.block(then_branch, provided);
                 }
-                if active != Some(true) {
+                if take_else {
                     if let Some(other) = else_branch {
                         self.expr(other, provided);
                     }
