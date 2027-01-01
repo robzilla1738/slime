@@ -13,6 +13,22 @@ impl BloodCtx<'_> {
             while self.lookup_type(&name).is_some() {
                 name.push('_');
             }
+            if self
+                .infer_expr_type(expr)
+                .is_some_and(|t| self.display_types.contains(&t))
+            {
+                let ty = if self.compact_text {
+                    "_BloodText"
+                } else {
+                    "String"
+                };
+                let value = self.render_expr(expr, None);
+                values.push(format!(
+                    "let mut {name} = {ty}.new()\n{value}.show(mut {name})"
+                ));
+                text.push_str(&format!("{{{name}.as_str()}}"));
+                continue;
+            }
             let owned = matches!(
                 self.infer_expr_type(expr).as_deref(),
                 Some("_BloodText" | "String")
@@ -163,6 +179,12 @@ fn _blood_write_i64(mut buf:[u8], start:u64, n:i64) -> u64 {
                 ("std.text","show",[value]) => return Some(format!("{{ let mut _blood_display = _BloodText.new()\n{}.show(mut _blood_display)\n_blood_display }}",self.render_expr(&value.2,None))),
                 (_,"push",[value]) if self.infer_expr_type(owner).as_deref()==Some("_BloodText") =>
                     return Some(format!("{}.push_str({})",self.render_expr(owner,None),self.render_expr(&value.2,Some("str")))),
+                (_,"replace",[from,to]) if self.infer_expr_type(owner).as_deref()==Some("_BloodText") =>
+                    return Some(format!("{}.replace({}, {})",self.render_expr(owner,Some("str")),self.render_expr(&from.2,Some("str")),self.render_expr(&to.2,Some("str")))),
+                (_,"byte",[i]) if self.infer_expr_type(owner).as_deref()==Some("_BloodText") =>
+                    return Some(format!("{}.as_bytes()[{}]",self.render_expr(owner,Some("str")),self.render_as_usize(&i.2))),
+                (_,"clone",[]) if self.infer_expr_type(owner).as_deref()==Some("_BloodText") =>
+                    return Some(format!("{}.duplicate()",self.render_expr(owner,None))),
                 (_,"clone",[]) if self.infer_expr_type(owner).as_deref()==Some("str") => return Some(format!("_BloodText.from_str({})",self.render_expr(owner,None))),
                 _ => {}
             }
