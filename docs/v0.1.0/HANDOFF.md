@@ -1,43 +1,28 @@
 # Slime 0.1.0 handoff · December 31, 2026
 
-Active swarm execution on `v0.1.0/integration` (`008f06d712e3`), fast-forwarded onto `v0.1.0/development`. See the [feature tracker](FEATURES.md), [qualification backlog](QUALIFICATION-BACKLOG.md), [briefs](INDEX.md), [start page](START-HERE.md), and [review rules](../../AGENTS.md). The [original roadmap](ROADMAP.md) and [scorecard](SCORECARD.md) still apply.
+Active swarm execution on `v0.1.0/integration` (`c49bd662bb50`), fast-forwarded onto `v0.1.0/development`. See the [feature tracker](FEATURES.md), [qualification backlog](QUALIFICATION-BACKLOG.md), [briefs](INDEX.md), [start page](START-HERE.md), and [review rules](../../AGENTS.md). The [original roadmap](ROADMAP.md) and [scorecard](SCORECARD.md) still apply.
 
 ## Current status
 
 Authoritative ledger [`59bdbfed339a`](https://github.com/robzilla1738/slime/commit/59bdbfed339a) (`origin/v0.1.0/ledger`):
 
 - **94 accepted**
-- **81 provisional** (`41` marked **Implemented** awaiting hardware/people/money/signing/cross-OS/perf qualification; `40` kept honestly **Missing functionality** in [FEATURES.md](FEATURES.md) and [QUALIFICATION-BACKLOG.md](QUALIFICATION-BACKLOG.md))
+- **81 provisional** (`71` marked **Implemented** awaiting perf/scale, hardware/devices, people/money/signing, or cross-OS CI; `10` kept honestly **Missing functionality** for real unimplemented software or raised-bar scope in [FEATURES.md](FEATURES.md) and [QUALIFICATION-BACKLOG.md](QUALIFICATION-BACKLOG.md))
 - **0 building**, **0 in review**, **0 held**
-- **2 unclaimed** (`Q09`, `Q10` — held until Wave 1 + Wave 2 feature completion lands)
-- **135 of 177 orders** have confirmed implementations (`94` accepted + `41` implemented provisional; no release sign-off).
+- **2 unclaimed** (`Q09` release rehearsal, `Q10` final hold — next unlocked after pre-Q09 stabilization!)
+- **165 of 177 orders** have confirmed implementations (`94` accepted + `71` implemented provisional; no release sign-off).
 
-## Recent milestone merges on `v0.1.0/integration`
+## Completed Waves (all merged onto `c49bd662bb50`)
 
-- **`Z06`** ([#557](https://github.com/robzilla1738/slime/pull/557), `9d753c4b`): moonshot protocol, macOS ARM64 results, `OWNER-DECISION-DOSSIER.md`.
-- **8 of 10 Wave 1 feature-completion PRs merged:**
-  - **1J** `Z01+Z02+Z03` ([#562](https://github.com/robzilla1738/slime/pull/562), `e51be7f2`)
-  - **1F** `Y06+D09+X05` ([#558](https://github.com/robzilla1738/slime/pull/558), `b4511a93`)
-  - **1D** `M02+V04+T07+V02+B05` ([#559](https://github.com/robzilla1738/slime/pull/559), `893c32c7`)
-  - **1I** `Q06+Q02` ([#563](https://github.com/robzilla1738/slime/pull/563), `da1b269d`)
-  - **1A** `Q03+D06+L12` ([#565](https://github.com/robzilla1738/slime/pull/565), `2942671a`)
-  - **1G** `S05+P05+P07+K03` ([#564](https://github.com/robzilla1738/slime/pull/564), `e6c9c7f6`)
-  - **1E** `M03+G12+M04+X09` ([#560](https://github.com/robzilla1738/slime/pull/560), `c30a8be7`)
-  - **1B** `T09+T02+C05+G01+T05 CLI` ([#566](https://github.com/robzilla1738/slime/pull/566), `008f06d7`, `cli=51`, `Y11 verify OK`)
-- Plus pre-Wave-1 merges (`Y12` #556, precon hygiene #555, `Q08` #554, `Q04` #553, `Y11` #552, `Q05` #551, `F04` #550, `Y10+G10` #549, `Y07+T02+Y08` #548, `P08+D06` #547, `X06` #546, `Q03` #536) and the 21 Tier-A/B fix PRs (`#496`–`#534`).
+- **10 / 10 Wave 1 PRs merged:** `1A` (#565 `2942671a`), `1B` (#566 `008f06d7`), `1C` (#561 `45b6f6f6`), `1D` (#559 `893c32c7`), `1E` (#560 `c30a8be7`), `1F` (#558 `b4511a93`), `1G` (#564 `e6c9c7f6`), `1H` (#574 `9a01f942`), `1I` (#563 `da1b269d`), `1J` (#562 `e51be7f2`).
+- **7 / 7 Wave 2 PRs merged:** `2A` (#570 `e770635f`), `2B` (#568 `e4265d5b`), `2C` (#567 `9c1a5765`), `2D` (#572 `6c3cbb23`), `2E` (#573 `125a3800`), `2F` (#571 `8a888027`), `2G` (#576 `c49bd662`).
+- **Companion merges:** `Z06` (#557 `9d753c4b`), Wave 1 tracker refresh (#569 `343c15d3`), lockfile stabilization (#575 `c7b3cfcc`, `ecosystem_audit --strict-trusted` **66/66 PASS**, `121` tests).
 
-## Active waves
+## Active / Next steps
 
-| Wave | Status | Scope |
-| --- | --- | --- |
-| **1C** | In flight | `G06, G11, X07, E01, E08` (Vulkan storage textures/bindings, RT audio, `@gpu` worklet, portable harnesses) |
-| **1H** | In flight | `X03, X08, X10, Y05, Y07, F04, Q08, Z04, Z05` (+ `Q05` `tools/ci.sh` hook) |
-| **2A** | In flight | `S04, S07, V03, W01` (Cranelift JIT coroutines, non-`@copy` `par for`, CPUID/HWCAP SIMD, auto-MCR) |
-| **2B** | PR [#568](https://github.com/robzilla1738/slime/pull/568) in review | `Y11` (`draft S03` `1,080/1,090`), `G07` (`Filter`/`Reduce`/`PrefixScan`/`Scatter` fusion), `F03` (`@cpu_gpu` `dispatch_live` + parallel Metal top-8 + Chrome WebGPU) |
-| **2C** | PR [#567](https://github.com/robzilla1738/slime/pull/567) Round 2 | `W03` (pure-`u32` WebGPU + Vulkan), `B05` (download manifest), `Q04` (Linux/Windows receipts + `gui_walk.py`); `S05` `peer_addr`/`resolve_host` blocked on Layer 1 `std/io.slime` + runtime symbol |
-| **2D** | In flight | `D09` (lossy WebP `VP8`/`ANMF`, OpenType `GPOS`/raster), `Y06` (`MemoryLimit` edge + parallel chunks), `Q06` (`dataframe`/`media`/`scene_3d`) |
-| **2E** | In flight | `V03` (`@lanes` wiring), `W03` (`forks(...)` syntax), `C01` (`slime_safe_core.slime` wiring) |
-| **2F** | In flight | `Q06` (final 5 packages -> 66/66), `M03` (CoreML/ANE probe), `G12` (compiled native/Metal tensor dispatch) |
+1. **Pre-Q09 stabilization & hang-fix PR** (in flight): fix `contracts_v007_sync::chan_v007_wait_progress_and_non_scalar_payloads` hang, audit `07_http_requests_heap.inc` coalesced `101`+WS frame & `slime_net_v1_resolve_host` mutex inside `FULL_RUNTIME_RATCHET_LINES = 46_397`, re-check `packages/stream_parser/slime.lock`, and run full repo-wide fast gates (`clippy --workspace --all-targets -- -D warnings`, `slime-wasm`, `check_contracts.py`, `gen_v007_api_docs.py --check`, `spec_facts.py --check`, `build_offline_help.py --check`, `validate_editor.mjs`, `verify_y11.py`, `ecosystem_audit.py --strict-trusted`).
+2. **`Q09` (rehearse complete release locally) -> `Q10` (final hold & `AGENTS FINISHED`):** only after pre-Q09 stabilization merges green.
+3. **Remaining honest gaps (10 orders):** `D09`, `K03`, `M04`, `Q06`, `X04`, `X08`, `Y07`, `Z01`, `Z02`, `Z03` (detailed in [QUALIFICATION-BACKLOG.md](QUALIFICATION-BACKLOG.md#section-a--remaining-software--raised-bar-gaps-10-provisional-orders)).
 
 ## Check commands
 
