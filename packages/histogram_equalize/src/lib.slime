@@ -1,0 +1,44 @@
+//! Stretch a grayscale image using its cumulative histogram. The first occupied bin maps to zero, the last to 255, intermediate values round to nearest with ties up. Constant images stay unchanged. Supply one output byte per input byte.
+
+@copy
+pub enum HistogramEqualizeError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn equalize(src: [u8], mut dst: [u8]) -> Result<(), HistogramEqualizeError> {
+    if src.len() == 0usize { return Err(.InvalidShape) }
+    if dst.len() != src.len() || src.len().to_u64() > 72057594037927935u64 { return Err(.Capacity) }
+    let mut bins = [0u64; 256]
+    for i in 0usize..src.len() { bins[src[i].to_usize()] += 1u64 }
+    let mut first = 0usize
+    while first < 255usize && bins[first] == 0u64 { first += 1usize }
+    let span = src.len().to_u64() - bins[first]
+    if span == 0u64 {
+        for i in 0usize..src.len() { dst[i] = src[i] }
+        return Ok(())
+    }
+    bins[first] = 0u64
+    let mut total = 0u64
+    for k in first..256usize {
+        total += bins[k]
+        bins[k] = (total * 255u64 + span / 2u64) / span
+    }
+    for i in 0usize..src.len() { dst[i] = bins[src[i].to_usize()].to_u8() }
+    Ok(())
+}
+
+test "example" {
+    let mut out = [0u8; 4]
+    equalize([12u8, 12u8, 18u8, 47u8], mut out)?
+    assert out[0usize] == 0u8 && out[2usize] == 128u8 && out[3usize] == 255u8
+}
+
+test "constant white and invalid output length" {
+    let mut out = [0u8; 9]
+    equalize([255u8; 9], mut out)?
+    assert out[8usize] == 255u8
+    assert equalize([0u8], mut out).is_err()
+}

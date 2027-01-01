@@ -1,0 +1,58 @@
+//! Recolor the four-connected region containing a given linear index in a nonempty row-major grayscale image. Supply at least one usize of scratch per pixel. Returns the number changed, including zero if the colors match.
+
+@copy
+pub enum FloodFillError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn adjacent(i: usize, w: usize, n: usize, side: usize) -> usize {
+    if side == 0usize && i >= w { return i - w }
+    if side == 1usize && i < n - w { return i + w }
+    if side == 2usize && i % w > 0usize { return i - 1usize }
+    if side == 3usize && i % w < w - 1usize { return i + 1usize }
+    i
+}
+
+@no_alloc
+pub fn fill(mut image: [u8], w: usize, seed: usize, color: u8, mut queue: [usize]) -> Result<usize, FloodFillError> {
+    if w == 0usize || image.len() == 0usize || image.len() % w != 0usize { return Err(.InvalidShape) }
+    if seed >= image.len() { return Err(.InvalidInput) }
+    if queue.len() < image.len() { return Err(.Capacity) }
+    let old = image[seed]
+    if old == color { return Ok(0usize) }
+    image[seed] = color
+    queue[0usize] = seed
+    let mut next = 0usize
+    let mut tail = 1usize
+    while next < tail {
+        let i = queue[next]
+        next += 1usize
+        for side in 0usize..4usize {
+            let j = adjacent(i, w, image.len(), side)
+            if image[j] == old {
+                image[j] = color
+                queue[tail] = j
+                tail += 1usize
+            }
+        }
+    }
+    Ok(tail)
+}
+
+test "example" {
+    let mut image = [3u8, 3u8, 7u8, 7u8, 3u8, 7u8]
+    let mut q = [0usize; 6]
+    assert fill(mut image, 3usize, 1usize, 4u8, mut q)? == 3usize
+    assert image[4usize] == 4u8 && image[5usize] == 7u8
+}
+
+test "diagonals stay separate" {
+    let mut image = [0u8, 1u8, 1u8, 0u8]
+    let mut q = [0usize; 4]
+    assert fill(mut image, 2usize, 4usize, 2u8, mut q).is_err()
+    assert fill(mut image, 2usize, 1usize, 2u8, mut q)? == 1usize
+    assert image[2usize] == 1u8
+}

@@ -1,0 +1,59 @@
+//! Resample a nonempty grayscale image into a nonempty destination. Supply both row widths. Heights follow from slice lengths. Endpoints align, a one-pixel destination axis samples the first coordinate, and rounding happens once with ties up. Dimensions must fit u32 and the output pixel count must fit u64 divided by 256.
+
+@copy
+pub enum BilinearResizeError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn denominator(n: usize) -> u64 {
+    if n == 1usize { 1u64 } else { (n - 1usize).to_u64() }
+}
+
+@no_alloc
+fn blend(src: [u8], i: usize, last: bool, frac: u64, scale: u64) -> u64 {
+    let right = if last { i } else { i + 1usize }
+    src[i].to_u64() * (scale - frac) + src[right].to_u64() * frac
+}
+
+@no_alloc
+pub fn resize(src: [u8], w: usize, mut dst: [u8], width: usize) -> Result<(), BilinearResizeError> {
+    if w == 0usize || src.len() == 0usize || src.len() % w != 0usize { return Err(.InvalidShape) }
+    if width == 0usize || dst.len() == 0usize || dst.len() % width != 0usize { return Err(.InvalidShape) }
+    let h = src.len() / w
+    let height = dst.len() / width
+    if dst.len().to_u64() > 72057594037927935u64 { return Err(.Capacity) }
+    if w.to_u64() > 4294967295u64 || h.to_u64() > 4294967295u64 || width.to_u64() > 4294967295u64 || height.to_u64() > 4294967295u64 { return Err(.Capacity) }
+    let dx = denominator(width)
+    let dy = denominator(height)
+    let area = dx * dy
+    for y in 0usize..height {
+        let sy = y.to_u64() * (h - 1usize).to_u64()
+        let row = (sy / dy).to_usize()
+        let below = if row == h - 1usize { row } else { row + 1usize }
+        let fy = sy % dy
+        for x in 0usize..width {
+            let sx = x.to_u64() * (w - 1usize).to_u64()
+            let col = (sx / dx).to_usize()
+            let a = blend(src, row * w + col, col == w - 1usize, sx % dx, dx)
+            let b = blend(src, below * w + col, col == w - 1usize, sx % dx, dx)
+            dst[y * width + x] = ((a * (dy - fy) + b * fy + area / 2u64) / area).to_u8()
+        }
+    }
+    Ok(())
+}
+
+test "example" {
+    let mut out = [0u8; 9]
+    resize([0u8, 50u8, 100u8, 150u8], 2usize, mut out, 3usize)?
+    assert out[4usize] == 75u8 && out[7usize] == 125u8
+}
+
+test "one pixel and invalid width" {
+    let mut dst = [0u8; 1]
+    resize([13u8, 42u8], 2usize, mut dst, 1usize)?
+    assert dst[0usize] == 13u8
+    assert resize([1u8], 1usize, mut dst, 0usize).is_err()
+}

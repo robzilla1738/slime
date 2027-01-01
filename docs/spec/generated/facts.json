@@ -3172,6 +3172,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/bilinear_resize/slime.toml",
+      "name": "bilinear_resize",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/bit_set/slime.toml",
       "name": "bit_set",
       "raw_edition": "0.5",
@@ -3305,6 +3318,19 @@
       "manifest": "packages/color_oklab/slime.toml",
       "name": "color_oklab",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/component_map/slime.toml",
+      "name": "component_map",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -3484,6 +3510,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/distance_grid/slime.toml",
+      "name": "distance_grid",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/dns_name/slime.toml",
       "name": "dns_name",
       "raw_edition": "0.5",
@@ -3547,6 +3586,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/flood_fill/slime.toml",
+      "name": "flood_fill",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/game_sdk/slime.toml",
@@ -3586,11 +3638,37 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/gray_morphology/slime.toml",
+      "name": "gray_morphology",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/hex_base64/slime.toml",
       "name": "hex_base64",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/histogram_equalize/slime.toml",
+      "name": "histogram_equalize",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -3716,6 +3794,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/median_filter/slime.toml",
+      "name": "median_filter",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/ml/slime.toml",
@@ -3812,6 +3903,19 @@
       "manifest": "packages/order_policy/slime.toml",
       "name": "order_policy",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/ordered_dither/slime.toml",
+      "name": "ordered_dither",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -4069,6 +4173,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/sobel_edges/slime.toml",
+      "name": "sobel_edges",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/stats_online/slime.toml",
       "name": "stats_online",
       "raw_edition": "0.5",
@@ -4085,6 +4202,19 @@
       "manifest": "packages/stream_parser/slime.toml",
       "name": "scan",
       "raw_edition": "<omitted>",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/summed_area/slime.toml",
+      "name": "summed_area",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
