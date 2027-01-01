@@ -6,6 +6,12 @@ The [Q10 review draft](evidence/orders/Q10/README.md) records the candidate sour
 
 Keep each new measurement tied to its source. The previous platform results and misses remain historical evidence. [Owner and hardware dependencies](OWNER-LIST.md) stay open until demonstrated.
 
+## January review findings
+
+- The new ray query probe exercises the real Metal compiler. AddressSanitizer reported a leak during framework initialization. A minimal program using Apple APIs alone reproduced it. [Reproduction and runtime evidence](evidence/orders/R09/compact-waits.md) keeps this as an open platform finding. No suppression or higher limit was added.
+- The target-specific checker may still issue two E0315 diagnostics for a single active transitive Console call. Inactive branches and active calls have independent regression cases.
+- Hosted cross-platform CI, the 45 scorecard gates on one source revision, and the external checks below remain outstanding. The review draft is separate from the shared integration checkpoint.
+
 ## Merged Wave 4 PRs (after `Q09` `965616a1`)
 
 | Wave / Order | PR | Integration merge | Summary |

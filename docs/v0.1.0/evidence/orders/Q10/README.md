@@ -20,6 +20,34 @@ python3 -B bench/v010/q10/verify_candidate.py
 python3 -B docs/v0.1.0/feature_progress.py --check
 ```
 
+## Changes since the previous integration checkpoint
+
+The review combines the fixes below on an isolated worktree based on [68a02adc](https://github.com/robzilla1738/slime/commit/68a02adc754237fbf9595666be20ab4ee69435ce). The review branch includes the independent regression cases with each repair. The shared base has its own checks and merge queue.
+
+| Change | What to look for | Evidence |
+| --- | --- | --- |
+| [#603](https://github.com/robzilla1738/slime/pull/603) | Effects from inactive target branches no longer leak into active builds. Invalid types still fail. | [Checker](../../stab-b2-when-effects.md) |
+| [#604](https://github.com/robzilla1738/slime/pull/604) | A real test can print through a helper. An ordinary export named like a test cannot. Both seeded parser failures remain visible. | [Test runner](../../stab-e.md) |
+| [#605](https://github.com/robzilla1738/slime/pull/605) | The product of 2, 3 and 5 is 30. An empty product returns 1 and an explicit zero seed stays zero. The GPU race checker retains the lane guard. | [GPU and optimizer](../G01/stab-a.md) |
+| [#606](https://github.com/robzilla1738/slime/pull/606) | A single manifest edit covers both a version change and a new path. Restore preserves CRLF and refuses intervening edits. | [Upgrade](../P03/edition-upgrade.md) |
+| [#607](https://github.com/robzilla1738/slime/pull/607) | Paired builds check default recording and explicit opt-out. Nested gradients have known answers on VM, JIT and native. Cycles must fail. | [CLI test corrections](../../cli-regressions-jan.md) |
+| [#608](https://github.com/robzilla1738/slime/pull/608) | The native scheduler reports a closed channel deadlock. Timers and external waits can still make progress. | [Task runtime and sanitizer results](../R09/compact-waits.md) |
+
+### Combined checks at edd5a7a0
+
+The first four repairs passed 22 checker, lowering, GPU and MIR tests together. All 23 CLI tests passed, including the reviewer’s mixed property report and migration cases. All ten Metal and simulation tests passed on the local Mac. The standard library GPU sweep ran separately on the earlier repair branch. Only the Metal backend was exercised on physical GPU hardware in this pass.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=7
+export CARGO_TARGET_DIR="$PWD/target"
+export SLIME_GPU_METAL="$CARGO_TARGET_DIR/slime-rt-gpu/slime_gpu_metal"
+cargo test --locked --offline --no-fail-fast -p slime-check --test target_effects --test b2_when_review -p slime-lower --test g01_check_gpu_source --test g02_reduce_combiners --test stab_a_review_product --test b03_apps_equiv -p slime-gpu --test stab_a_race_check_scaling --test stab_a_review_lane -p slime-mir --test test_console_scope
+bash runtime/slime-rt-gpu/build.sh "$CARGO_TARGET_DIR/slime-rt-gpu"
+cargo test --locked --offline --no-fail-fast -p slime-forks --test w03_review_spruce_adversarial -p slime-gpu --test m01_review_spruce_gpu_adversarial
+cargo test --locked --offline -p slime-cli --no-fail-fast --test p03_replay --test p03_review_redwood --test plan_dependencies --test stab_e_redwood --test forall_prop_e2e --test reproducible_locks --test y01_onboarding
+```
+
+
 ## Scorecard
 
 The counts below cover the 176 orders preceding Q10. Missed targets are included in the provisional count. The linked reports provide historical evidence for review. The final column tracks qualification on this source only.

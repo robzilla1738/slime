@@ -7,6 +7,8 @@
 - The checker tracks the selected platform branch when computing effects. GPU race analysis reuses matching states. Reduction and prefix scan identities now respect the operator and data type.
 - The MIR verifier keeps the implicit Console grant for tests across tree shaking. The property replay test checks both parser failures and selects the requested witness by name.
 - The package planner combines edition and dependency edits so preview, apply and restore use the same manifest.
+- The runtime reports closed-scope deadlocks involving compact channel waiters. Timer and external waits remain eligible to wake up.
+- Paired tests cover default recording and explicit opt-out. Nested gradient tests compare against exact derivatives, and cyclic graphs still require errors.
 
 ## Implementation and qualification
 
