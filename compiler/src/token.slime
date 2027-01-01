@@ -569,3 +569,45 @@ fn push_hex_byte(mut out: String, b: u8) {
     push_hex_digit(mut out, (b >> 4u32) & 0xfu8)
     push_hex_digit(mut out, b & 0xfu8)
 }
+
+pub fn strip_underscores(s: str) -> String {
+    let mut o = String.new()
+    let b = s.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] != 95u8 { let _ = o.push_scalar(b[i].to_u32()) }
+        i += 1usize
+    }
+    o
+}
+
+/// Decimal, binary, octal and hex integer tokens all store *digits*,
+/// excluding the radix prefix and optional suffix.
+pub fn unsigned_magnitude(base: IntBase, text: str) -> Option<u64> {
+    match wide_magnitude(base, text) {
+        Some(value) => {
+            if value > 18446744073709551615u128 { return None }
+            Some(value.to_u64())
+        }
+        None => None,
+    }
+}
+
+pub fn wide_magnitude(base: IntBase, text: str) -> Option<u128> {
+    let radix = base.radix().to_u128()
+    let digits = text.as_bytes()
+    let mut n = 0u128
+    let mut i = 0usize
+    while i < digits.len() {
+        let b = digits[i]
+        i += 1usize
+        if b == 95u8 { continue }
+        let d = if b >= 48u8 && b <= 57u8 { b - 48u8 }
+            else if b >= 97u8 && b <= 102u8 { b - 87u8 }
+            else if b >= 65u8 && b <= 70u8 { b - 55u8 }
+            else { return None }
+        if d.to_u128() >= radix || n > (340282366920938463463374607431768211455u128 - d.to_u128()) / radix { return None }
+        n = n * radix + d.to_u128()
+    }
+    Some(n)
+}

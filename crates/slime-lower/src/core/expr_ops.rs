@@ -46,11 +46,8 @@ impl<'a> MirLowerCtx<'a> {
             }
             _ => return Operand::Const(ConstValue::Unit),
         };
-        let operands: Vec<Operand> = args
-            .unwrap_or(&[])
-            .iter()
-            .map(|a| self.lower_expr(bc, &a.value))
-            .collect();
+        let args = args.unwrap_or(&[]);
+        let operands = self.lower_ordered_values(bc, args.iter().map(|arg| &arg.value), None);
         let tmp = bc.new_temp(Type::Enum(eid), span);
         bc.emit(Statement::Assign {
             place: Place::local(tmp),
@@ -75,7 +72,7 @@ impl<'a> MirLowerCtx<'a> {
         if elems.is_empty() {
             return Operand::Const(ConstValue::Unit);
         }
-        let ops: Vec<Operand> = elems.iter().map(|e| self.lower_expr(bc, e)).collect();
+        let ops = self.lower_ordered_values(bc, elems.iter(), None);
         let tys: Vec<Type> = ops.iter().map(|o| self.operand_ty(&bc.func, o)).collect();
         let tmp = bc.new_temp(Type::Tuple(tys), span);
         bc.emit(Statement::Assign {
@@ -120,7 +117,7 @@ impl<'a> MirLowerCtx<'a> {
             }
             return Operand::Move(Place::local(tmp));
         }
-        let ops: Vec<Operand> = elems.iter().map(|e| self.lower_expr(bc, e)).collect();
+        let ops = self.lower_ordered_values(bc, elems.iter(), None);
         let ety = if let Some(first) = ops.first() {
             self.operand_ty(&bc.func, first)
         } else if let Some(Ty::Array(inner, _) | Ty::Slice(inner)) =
@@ -516,7 +513,10 @@ impl<'a> MirLowerCtx<'a> {
             let rp = self.materialize_place(bc, rhs, false, span);
             return self.lower_bigint_binary_p(bc, *op, &lp, &rp, span);
         }
-        let l = self.lower_expr(bc, lhs);
+        let mut l = self.lower_expr(bc, lhs);
+        if Self::may_change_place(rhs) && matches!(l, Operand::Copy(_)) {
+            l = self.capture_value(bc, l, Self::mir_span(lhs.span));
+        }
         let r = self.lower_expr(bc, rhs);
         if let Some(is_bf16) = numeric::half_float::is_half_ty(l_chk.as_ref()) {
             let bop = match op {

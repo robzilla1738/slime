@@ -1,0 +1,310 @@
+//! Progressive 4:2:0 AVC arithmetic syntax. ITU-T H.264 (08/2021) §9.3.
+//! Only the current and preceding rows of macroblock state are needed.
+use super.cabac.{Arithmetic}
+use super.nal.{Bits}
+use super.avc_tables.{INIT, HIGH_INIT, SCAN8, SIGNIFICANT8, LAST8}
+use super.common.{MediaError, media_err}
+
+pub const SCAN: [usize; 16] = [0usize, 1usize, 4usize, 8usize, 5usize, 2usize, 3usize, 6usize,
+                                9usize, 12usize, 13usize, 10usize, 7usize, 11usize, 14usize, 15usize]
+
+@copy
+struct Context {
+    available: bool,
+    coded: bool,
+    large: bool,
+    transform8: bool,
+    chroma: bool,
+    pattern: usize,
+    dc: u8,
+    delta: bool,
+    dx: [u8; 16],
+    dy: [u8; 16],
+}
+
+fn empty() -> Context {
+    Context { available: false, coded: false, large: false, transform8: false, chroma: false,
+              pattern: 15usize, dc: 0u8, delta: false, dx: [0u8; 16], dy: [0u8; 16] }
+}
+
+// Clause 9.3.3.1.1.7 distinguishes sums <=2, 3..32 and >32. Store only
+// what the next partition needs, with no per-picture motion allocation.
+fn magnitude(value: i32) -> u8 {
+    if value < -32i32 || value > 32i32 { 33u8 }
+    else if value < 0i32 { (-value).to_u8() } else { value.to_u8() }
+}
+
+fn number(b: bool) -> usize { if b { 1usize } else { 0usize } }
+
+pub struct Reader {
+    pub enabled: bool,
+    engine: Arithmetic,
+    states: [u8; 436],
+    row: Vec<Context>,
+    col: usize,
+    left: Context,
+    top: Context,
+    current: Context,
+    prior_delta: bool,
+}
+
+impl Reader {
+    pub fn start(mut b: Bits, enabled: bool, table: usize, qp: i32, cols: usize) -> Result<Reader, MediaError> {
+        let mut states = [0u8; 436]
+        let mut row: Vec<Context> = Vec.new()
+        let mut engine = Arithmetic.create()
+        if enabled {
+            if table > 3usize { return Err(media_err(.InvalidHeader, b.pos / 8usize, 2000u32)) }
+            while b.pos % 8usize != 0usize {
+                if !b.flag() { return Err(media_err(.InvalidHeader, b.pos / 8usize, 2001u32)) }
+            }
+            engine.start(mut b)
+            for i in 0usize..cols { row.push(empty()) }
+            for i in 0usize..436usize {
+                if i >= 276usize && i < 399usize { continue }
+                let init = if i < 276usize { INIT[table * 276usize + i] }
+                           else { HIGH_INIT[table * 37usize + i - 399usize] }
+                let pair = init + 128i32
+                let m = pair >> 8u32
+                let n = (pair & 255i32) - 128i32
+                let raw = ((m * qp) >> 4u32) + n
+                let pre = if raw < 1i32 { 1i32 } else if raw > 126i32 { 126i32 } else { raw }
+                states[i] = if pre < 64i32 { (2i32 * (63i32 - pre)).to_u8() }
+                            else { (2i32 * (pre - 64i32) + 1i32).to_u8() }
+            }
+        }
+        Ok(Reader { enabled: enabled, engine: engine, states: states, row: row, col: 0usize,
+                    left: empty(), top: empty(), current: empty(), prior_delta: false })
+    }
+
+    fn bin(mut self, mut b: Bits, ctx: usize) -> bool {
+        self.engine.bin(mut b, mut self.states, ctx)
+    }
+
+    pub fn begin(mut self, mut b: Bits, col: usize, predictive: bool) -> bool {
+        self.left = if col == 0usize { empty() } else { self.current }
+        self.top = self.row[col]
+        self.col = col
+        self.prior_delta = self.current.delta
+        self.current = empty()
+        self.current.available = true
+        self.current.pattern = 0usize
+        let ctx = 11usize + number(self.left.coded) + number(self.top.coded)
+        let skip = predictive && self.bin(mut b, ctx)
+        self.current.coded = !skip
+        skip
+    }
+
+    pub fn end(mut self, mut b: Bits) -> bool {
+        self.row[self.col] = self.current
+        self.engine.end(mut b)
+    }
+
+    pub fn restart(mut self, mut b: Bits) {
+        self.current.pattern = 47usize
+        self.current.dc = 7u8
+        self.engine.start(mut b)
+    }
+
+    pub fn mb_type(mut self, mut b: Bits, predictive: bool) -> usize {
+        if predictive && !self.bin(mut b, 14usize) {
+            if self.bin(mut b, 15usize) { return if self.bin(mut b, 17usize) { 1usize } else { 2usize } }
+            return if self.bin(mut b, 16usize) { 3usize } else { 0usize }
+        }
+        let base = if predictive { 5usize } else { 0usize }
+        let ctx = if predictive { 17usize } else { 3usize + number(self.left.large) + number(self.top.large) }
+        if !self.bin(mut b, ctx) { return base }
+        self.current.large = true
+        if self.engine.end(mut b) { return base + 25usize }
+        let offset = if predictive { 18usize } else { 6usize }
+        let step = if predictive { 0usize } else { 1usize }
+        let mut kind = 1usize + 12usize * number(self.bin(mut b, offset))
+        if self.bin(mut b, offset + 1usize) {
+            kind += 4usize + 4usize * number(self.bin(mut b, offset + 1usize + step))
+        }
+        kind += 2usize * number(self.bin(mut b, offset + 2usize + step))
+        kind += number(self.bin(mut b, offset + 2usize + 2usize * step))
+        base + kind
+    }
+
+    pub fn sub_type(mut self, mut b: Bits) -> u32 {
+        if self.bin(mut b, 21usize) { return 0u32 }
+        if !self.bin(mut b, 22usize) { return 1u32 }
+        if self.bin(mut b, 23usize) { 2u32 } else { 3u32 }
+    }
+
+    pub fn transform8(mut self, mut b: Bits) -> bool {
+        if !self.enabled { return b.flag() }
+        let ctx = 399usize + number(self.left.transform8) + number(self.top.transform8)
+        self.current.transform8 = self.bin(mut b, ctx)
+        self.current.transform8
+    }
+
+    pub fn mode(mut self, mut b: Bits, predicted: u8) -> u8 {
+        if self.bin(mut b, 68usize) { return predicted }
+        let mut rem = 0u8
+        for i in 0usize..3usize {
+            if self.bin(mut b, 69usize) { rem += 1u8 << i.to_u32() }
+        }
+        if rem < predicted { rem } else { rem + 1u8 }
+    }
+
+    pub fn chroma(mut self, mut b: Bits) -> usize {
+        let ctx = 64usize + number(self.left.chroma) + number(self.top.chroma)
+        if !self.bin(mut b, ctx) { return 0usize }
+        self.current.chroma = true
+        if !self.bin(mut b, 67usize) { 1usize } else if self.bin(mut b, 67usize) { 3usize } else { 2usize }
+    }
+
+    pub fn pattern(mut self, mut b: Bits, kind: usize) -> usize {
+        let left = self.left.pattern
+        let top = self.top.pattern
+        let mut value = 0usize
+        if kind != 0usize {
+            value = ((kind - 1usize) / 4usize % 3usize) * 16usize
+            if kind > 12usize { value += 15usize }
+        } else {
+            for i in 0usize..4usize {
+                let a = if i % 2usize == 0usize { left >> (i + 1usize).to_u32() }
+                        else { value >> (i - 1usize).to_u32() }
+                let t = if i < 2usize { top >> (i + 2usize).to_u32() }
+                        else { value >> (i - 2usize).to_u32() }
+                let ctx = 76usize - (a & 1usize) - 2usize * (t & 1usize)
+                if self.bin(mut b, ctx) { value += 1usize << i.to_u32() }
+            }
+            let ctx = 77usize + number(left >= 16usize) + 2usize * number(top >= 16usize)
+            if self.bin(mut b, ctx) {
+                value += 16usize
+                let second = 81usize + number(left >= 32usize) + 2usize * number(top >= 32usize)
+                if self.bin(mut b, second) { value += 16usize }
+            }
+        }
+        self.current.pattern = value
+        value
+    }
+
+    pub fn delta(mut self, mut b: Bits) -> i32 {
+        let ctx = 60usize + number(self.prior_delta)
+        if !self.bin(mut b, ctx) { return 0i32 }
+        self.current.delta = true
+        let mut code = 1i32
+        while self.bin(mut b, if code == 1i32 { 62usize } else { 63usize }) {
+            code += 1i32
+            if code > 52i32 { b.failed = true; return 0i32 }
+        }
+        if code % 2i32 == 0i32 { -code / 2i32 } else { (code + 1i32) / 2i32 }
+    }
+
+    fn suffix(mut self, mut b: Bits, order: usize) -> i32 {
+        let mut bits = order
+        let mut value = 0i32
+        while self.engine.bypass(mut b) {
+            value += 1i32 << bits.to_u32()
+            bits += 1usize
+            if bits > 16usize { b.failed = true; return 0i32 }
+        }
+        while bits > 0usize {
+            bits -= 1usize
+            if self.engine.bypass(mut b) { value += 1i32 << bits.to_u32() }
+        }
+        value
+    }
+
+    pub fn motion(mut self, mut b: Bits, x: usize, y: usize, width: usize, height: usize) -> (i32, i32) {
+        let pos = y * 4usize + x
+        let a = if x == 0usize { y * 4usize + 3usize } else { pos - 1usize }
+        let t = if y == 0usize { 12usize + x } else { pos - 4usize }
+        let ax = if x == 0usize { self.left.dx[a] } else { self.current.dx[a] }
+        let ay = if x == 0usize { self.left.dy[a] } else { self.current.dy[a] }
+        let tx = if y == 0usize { self.top.dx[t] } else { self.current.dx[t] }
+        let ty = if y == 0usize { self.top.dy[t] } else { self.current.dy[t] }
+        let dx = self.difference(mut b, (ax + tx).to_i32(), false)
+        let dy = self.difference(mut b, (ay + ty).to_i32(), true)
+        for j in 0usize..height {
+            for i in 0usize..width {
+                self.current.dx[pos + j * 4usize + i] = magnitude(dx)
+                self.current.dy[pos + j * 4usize + i] = magnitude(dy)
+            }
+        }
+        (dx, dy)
+    }
+
+    fn difference(mut self, mut b: Bits, sum: i32, vertical: bool) -> i32 {
+        let base = if vertical { 47usize } else { 40usize }
+        let ctx = if sum > 32i32 { 2usize } else if sum > 2i32 { 1usize } else { 0usize }
+        if !self.bin(mut b, base + ctx) { return 0i32 }
+        let mut value = 1usize
+        while value < 9usize && self.bin(mut b, base + (if value < 4usize { 2usize + value } else { 6usize })) {
+            value += 1usize
+        }
+        let mut absolute = value.to_i32()
+        if value == 9usize { absolute += self.suffix(mut b, 3usize) }
+        if self.engine.bypass(mut b) { -absolute } else { absolute }
+    }
+
+    pub fn dc(mut self, mut b: Bits, category: usize, mask: u8, intra: bool,
+              mut coeff: [i64; 16]) -> Result<u8, MediaError> {
+        let a = if self.left.available { self.left.dc & mask != 0u8 } else { intra }
+        let t = if self.top.available { self.top.dc & mask != 0u8 } else { intra }
+        let count = self.coefficients(mut b, category, a, t, mut coeff)?
+        if count != 0u8 { self.current.dc = self.current.dc | mask }
+        Ok(count)
+    }
+
+    pub fn coefficients(mut self, mut b: Bits, category: usize, a: bool, t: bool,
+                        mut coeff: [i64; 16]) -> Result<u8, MediaError> {
+        if !self.bin(mut b, 85usize + category * 4usize + number(a) + 2usize * number(t)) { return Ok(0u8) }
+        let offsets = [0usize, 15usize, 29usize, 44usize, 47usize]
+        let max = [16usize, 15usize, 16usize, 4usize, 15usize]
+        let bases = [227usize, 237usize, 247usize, 257usize, 266usize]
+        let count = max[category]
+        let mut indices = [0usize; 16]
+        let mut n = 0usize
+        for i in 0usize..count {
+            let ctx = offsets[category] + i
+            if i + 1usize == count || self.bin(mut b, 105usize + ctx) {
+                indices[n] = if category == 3usize { i } else { SCAN[i + number(count == 15usize)] }
+                n += 1usize
+                if i + 1usize == count || self.bin(mut b, 166usize + ctx) { break }
+            }
+        }
+        let max_greater = if category == 3usize { 3usize } else { 4usize }
+        self.levels(mut b, indices, n, bases[category], max_greater, mut coeff)
+    }
+
+    // ctxBlockCat 5 has no separate coded_block_flag in 4:2:0 pictures.
+    pub fn coefficients8(mut self, mut b: Bits, mut coeff: [i64; 64]) -> Result<u8, MediaError> {
+        let mut indices = [0usize; 64]
+        let mut n = 0usize
+        for i in 0usize..64usize {
+            if i == 63usize || self.bin(mut b, 402usize + SIGNIFICANT8[i]) {
+                indices[n] = SCAN8[i]
+                n += 1usize
+                if i == 63usize || self.bin(mut b, 417usize + LAST8[i]) { break }
+            }
+        }
+        self.levels(mut b, indices, n, 426usize, 4usize, mut coeff)
+    }
+
+    fn levels(mut self, mut b: Bits, indices: [usize], n: usize, base: usize,
+              max_greater: usize, mut coeff: [i64]) -> Result<u8, MediaError> {
+        let mut single = 1usize
+        let mut greater = 0usize
+        for i in 0usize..n {
+            let mut level = 1i32
+            if self.bin(mut b, base + single) {
+                level = 2i32
+                while level < 15i32 && self.bin(mut b, base + 5usize + greater) { level += 1i32 }
+                if level == 15i32 { level += self.suffix(mut b, 0usize) }
+                single = 0usize
+                if greater < max_greater { greater += 1usize }
+            } else if single > 0usize && single < 4usize { single += 1usize }
+            if self.engine.bypass(mut b) { level = -level }
+            if b.failed || level < -32768i32 || level > 32767i32 {
+                return Err(media_err(.InvalidData, b.pos / 8usize, 2002u32))
+            }
+            coeff[indices[n - 1usize - i]] = level.to_i64()
+        }
+        Ok(n.to_u8())
+    }
+}

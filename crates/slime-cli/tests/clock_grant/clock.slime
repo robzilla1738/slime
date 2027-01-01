@@ -1,0 +1,10 @@
+test "elapsed time" uses { Clock } {
+    let start = Clock.now_ns()
+    let end = Clock.deadline_after_ns(10000u64)
+    assert end >= start
+    assert Clock.now_ns() >= start
+}
+
+test "system time" uses { Clock } {
+    assert Clock.unix_ms() > 0u64
+}

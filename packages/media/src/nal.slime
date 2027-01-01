@@ -1,0 +1,151 @@
+//! Shared Annex B and length-prefixed NAL boundaries, emulation prevention
+//! and bit syntax for AVC and HEVC.
+use super.common.{MediaError, media_err}
+use super.mp4.{Span}
+
+pub struct Bits {
+    pub bytes: Vec<u8>,
+    pub pos: usize,
+    pub failed: bool,
+}
+
+impl Bits {
+    pub fn read(mut self, n: u32) -> u32 {
+        let mut v = 0u32
+        let mut i = 0u32
+        while i < n {
+            let at = self.pos / 8usize
+            if at >= self.bytes.len() {
+                self.failed = true
+                return 0u32
+            }
+            let shift = 7u32 - (self.pos % 8usize).to_u32()
+            v = v * 2u32 + ((self.bytes[at].to_u32() >> shift) & 1u32)
+            self.pos += 1usize
+            i += 1u32
+        }
+        v
+    }
+
+    pub fn flag(mut self) -> bool { self.read(1u32) != 0u32 }
+
+    pub fn prefix(mut self) -> u32 {
+        let mut n = 0u32
+        while !self.flag() {
+            if self.failed || n >= 23u32 {
+                self.failed = true
+                return 0u32
+            }
+            n += 1u32
+        }
+        n
+    }
+
+    pub fn ue(mut self) -> u32 {
+        let n = self.prefix()
+        (1u32 << n) - 1u32 + self.read(n)
+    }
+
+    pub fn se(mut self) -> i32 {
+        let v = self.ue().to_i32()
+        if v % 2i32 == 0i32 { -(v / 2i32) } else { (v + 1i32) / 2i32 }
+    }
+
+    pub fn data_end(self) -> usize {
+        let mut n = self.bytes.len() * 8usize
+        let mut last = self.bytes[self.bytes.len() - 1usize]
+        while last & 1u8 == 0u8 && last != 0u8 {
+            n -= 1usize
+            last = last >> 1u32
+        }
+        n - 1usize
+    }
+
+    pub fn finish(mut self) -> bool {
+        if self.failed || !self.flag() { return false }
+        while self.pos % 8usize != 0usize {
+            if self.flag() { return false }
+        }
+        self.pos / 8usize == self.bytes.len()
+    }
+}
+
+// A CABAC zero word is two zeros followed by an emulation-prevention
+// byte. Always retain at least one payload byte for the stop bit.
+pub fn cabac_end(data: [u8], start: usize, end: usize) -> usize {
+    let mut pos = end
+    while pos - start > 3usize && data[pos - 1usize] == 3u8 &&
+          data[pos - 2usize] == 0u8 && data[pos - 3usize] == 0u8 {
+        pos -= 3usize
+    }
+    pos
+}
+
+pub fn rbsp(data: [u8], start: usize, end: usize) -> Result<Bits, MediaError> {
+    let mut bytes: Vec<u8> = Vec.with_capacity(end - start)
+    let mut zeros = 0usize
+    let mut i = start
+    while i < end {
+        let b = data[i]
+        if zeros == 2usize && b == 3u8 {
+            if i + 1usize == end || data[i + 1usize] > 3u8 {
+                return Err(media_err(.InvalidData, i, 1400u32))
+            }
+            zeros = 0usize
+        } else {
+            if zeros == 2usize && b < 3u8 { return Err(media_err(.InvalidData, i, 1401u32)) }
+            bytes.push(b)
+            zeros = if b == 0u8 { zeros + 1usize } else { 0usize }
+        }
+        i += 1usize
+    }
+    Ok(Bits { bytes: bytes, pos: 0usize, failed: false })
+}
+
+pub struct NalStream {
+    pub pos: usize,
+    pub end: usize,
+    pub chunks: usize,
+    pub kind: u8,
+    pub limit: usize,
+    pub length_bytes: usize,
+}
+
+impl NalStream {
+    pub fn unit(mut self, data: [u8]) -> Result<Span, MediaError> {
+        if self.chunks >= self.limit { return Err(media_err(.LimitExceeded, self.pos, 1430u32)) }
+        self.chunks += 1usize
+        let prefix = self.pos
+        if self.length_bytes > 0usize {
+            if self.end - self.pos < self.length_bytes { return Err(media_err(.Truncated, prefix, 1930u32)) }
+            let mut bytes = 0usize
+            for i in 0usize..self.length_bytes {
+                bytes = bytes * 256usize + data[self.pos].to_usize()
+                self.pos += 1usize
+            }
+            if bytes < 2usize || bytes > self.end - self.pos {
+                return Err(media_err(.InvalidData, prefix, 1931u32))
+            }
+            let start = self.pos
+            self.pos += bytes
+            return Ok(Span { start: start, end: self.pos })
+        }
+        while self.pos < self.end && data[self.pos] == 0u8 { self.pos += 1usize }
+        if self.pos - prefix < 2usize || self.end - self.pos < 2usize || data[self.pos] != 1u8 {
+            return Err(media_err(.InvalidMagic, prefix, 1431u32))
+        }
+        let start = self.pos + 1usize
+        self.pos += 2usize
+        let mut zeros = 0usize
+        while self.pos < self.end {
+            let octet = data[self.pos]
+            if octet == 1u8 && zeros >= 2usize { break }
+            zeros = if octet == 0u8 { zeros + 1usize } else { 0usize }
+            self.pos += 1usize
+        }
+        let end = self.pos - zeros
+        if self.pos < self.end { self.pos = end }
+        if end <= start + 1usize { return Err(media_err(.InvalidHeader, start, 1432u32)) }
+        Ok(Span { start: start, end: end })
+    }
+}

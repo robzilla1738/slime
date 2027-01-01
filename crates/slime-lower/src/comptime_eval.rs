@@ -245,6 +245,7 @@ pub fn verify_pure_closure(
         }
         if let Some(intr) = &func.intrinsic {
             let forbidden = match intr {
+                MirIntrinsic::HeapAllocs => Some("runtime heap observation"),
                 MirIntrinsic::SharedNew { .. }
                 | MirIntrinsic::SharedClone { .. }
                 | MirIntrinsic::SharedGet { .. }

@@ -485,35 +485,39 @@ impl JitHostState {
         }
     }
 
+    /// The fair lock owns its ticket queue. A repeated poll by the same
+    /// task keeps the original ticket. Finishing the task cleans up its
+    /// wait-graph registration, including the queued ticket on cancellation.
+    fn poll_lock(&mut self, handle: u64, lock: &SharedLock, task: TaskId) -> Result<bool, TrapCode> {
+        if self.task_cancelled()
+            || self.parking_fiber().is_some_and(|f| f.is_cancelled())
+            || lock.is_owned_by(task)
+        {
+            return Err(TrapCode::Panic);
+        }
+        match lock.poll_acquire_checked(task) {
+            Ok(true) => {
+                self.held_locks.push((handle, task));
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(slime_tasks::TaskError::LockPoisoned(info)) => {
+                self.record_rt_trap_ops(TrapOperandKind::None, handle, 0, Some(info.to_string()));
+                Err(TrapCode::from_u32(info.trap_code).unwrap_or(TrapCode::Panic))
+            }
+            Err(_) => Err(TrapCode::Panic),
+        }
+    }
+
     fn lock_acquire(&mut self, handle: u64) -> Result<(SharedLock, TaskId), TrapCode> {
         let (lock, notify) = self.sync.lock_entry(handle)?;
         let task = self.task_id();
-        if lock.is_owned_by(task) {
-            return Err(TrapCode::Panic);
-        }
         let on_fiber = self.parking_fiber().is_some();
         let wait_label = format!("Lock.acquire(lock #{handle})");
         loop {
-            if self.task_cancelled() || self.parking_fiber().is_some_and(|f| f.is_cancelled()) {
-                return Err(TrapCode::Panic);
-            }
             let seen = if on_fiber { 0 } else { notify.gen() };
-            match lock.poll_acquire_checked(task) {
-                Ok(true) => {
-                    self.held_locks.push((handle, task));
-                    return Ok((lock, task));
-                }
-                Ok(false) => {}
-                Err(slime_tasks::TaskError::LockPoisoned(info)) => {
-                    self.record_rt_trap_ops(
-                        TrapOperandKind::None,
-                        handle,
-                        0,
-                        Some(info.to_string()),
-                    );
-                    return Err(TrapCode::from_u32(info.trap_code).unwrap_or(TrapCode::Panic));
-                }
-                Err(_) => return Err(TrapCode::Panic),
+            if self.poll_lock(handle, &lock, task)? {
+                return Ok((lock, task));
             }
             if on_fiber {
                 self.yield_fiber_wait(&wait_label, false, false);

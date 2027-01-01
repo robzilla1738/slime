@@ -422,8 +422,10 @@ impl JitHostState {
         let mut roots = roots.into_iter();
         let mut first_error = ok();
         loop {
+            let capacity;
             let released = if parents.last().is_some_and(|p| p.0 == pending.len()) {
                 let (_, id, buf) = parents.pop().expect("parent ready");
+                capacity = buf.capacity;
                 self.memory_budget.release(buf.charged_bytes);
                 self.shadow.retire_heap(buf.shadow_id, RetireReason::Freed);
                 self.drop_pending_for(id, None);
@@ -447,9 +449,11 @@ impl JitHostState {
                                 parents.push((start, id, buf));
                                 continue;
                             }
+                            capacity = buf.capacity;
                             self.memory_budget.release(buf.charged_bytes);
                             self.shadow.retire_heap(buf.shadow_id, RetireReason::Freed);
                         } else if let Some(tbl) = self.tables.remove(&id) {
+                            capacity = tbl.instance.capacity;
                             self.memory_budget.release(tbl.charged_bytes);
                         } else {
                             continue;
@@ -458,6 +462,7 @@ impl JitHostState {
                     }
                     CollectionHandle::Columns(id) => {
                         let Some(mut cols) = self.columns.remove(&id) else { continue };
+                        capacity = cols.instance.capacity;
                         self.memory_budget.release(cols.charged_bytes);
                         let status = cols.invalidate_bufs(&mut self.shadow, &self.module, RetireReason::Freed);
                         if first_error == 0 {
@@ -474,7 +479,7 @@ impl JitHostState {
                     trace.release(released);
                 }
                 self.drop_count += 1;
-                self.free_count += 1;
+                self.free_count += u64::from(capacity != 0);
             }
         }
         first_error
@@ -802,6 +807,7 @@ impl JitHostState {
             ("slime_rt_shared_new", crate::calls::rt::rt_shared_new as *const u8),
             ("slime_rt_shared_clone", crate::calls::rt::rt_shared_clone as *const u8),
             ("slime_rt_shared_get", crate::calls::rt::rt_shared_get as *const u8),
+            ("slime_rt_heap_allocs", crate::calls::rt::rt_heap_allocs as *const u8),
             ("slime_rt_shared_rc", crate::calls::rt::rt_shared_rc as *const u8),
             ("slime_rt_shared_drop_take", crate::calls::rt::rt_shared_drop_take as *const u8),
             ("slime_rt_weak_downgrade", crate::calls::rt::rt_weak_downgrade as *const u8),
@@ -855,6 +861,9 @@ impl JitHostState {
             ("slime_rt_extern_unpack_slice", crate::calls::rt::rt_extern_unpack_slice as *const u8),
             ("slime_rt_coro_frame_ptr", crate::conc::coro::rt_coro_frame_ptr as *const u8),
             ("slime_rt_coro_get_state", crate::conc::coro::rt_coro_get_state as *const u8),
+            ("slime_rt_coro_poll_lock_with", crate::conc::rt_coro_poll_lock_with as *const u8),
+            ("slime_rt_coro_poll_lock", crate::conc::coro::rt_coro_poll_lock as *const u8),
+            ("slime_rt_coro_poll_select_wait", crate::conc::coro::rt_coro_poll_select_wait as *const u8),
             ("slime_rt_coro_poll_recv_wait", crate::conc::coro::rt_coro_poll_recv_wait as *const u8),
             ("slime_rt_coro_poll_send_wait", crate::conc::coro::rt_coro_poll_send_wait as *const u8),
             ("slime_rt_coro_call_child", crate::conc::coro::rt_coro_call_child as *const u8),

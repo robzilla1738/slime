@@ -2,3 +2,5 @@ slime verify-contracts check <file.slime> [--fn NAME] [--emit-test PATH] [--time
                                        [--max-random N] [--small-bound N] [--no-solver]
                                        [--allow-bounded] [--json]
                                                  Prove or refute function contracts across all ladder steps
+slime verify-contracts targets [--repo DIR] [--emit-tests DIR] [--timeout-ms N] [--dump-smt ID] [--json]
+                                                 Run all built-in C05 repository proofs and controls

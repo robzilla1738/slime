@@ -340,6 +340,7 @@ impl<'a> Parser<'a> {
         };
         self.skip_to_semi();
         Ok(Some(Item::Global {
+            is_static,
             name,
             ty: base_ty,
             init,
@@ -801,6 +802,11 @@ impl<'a> Parser<'a> {
 
     fn parse_local_decl(&mut self, line: usize) -> Result<Stmt, (usize, String)> {
         let (mut base_ty, _, _) = self.parse_decl_specs()?;
+        if base_ty.is_enum && self.check_sym("{") {
+            let variants = self.parse_enum_body()?;
+            self.expect_sym(";")?;
+            return Ok(Stmt::Enum(variants, line));
+        }
         if (base_ty.is_struct || base_ty.is_union) && self.check_sym("{") {
             let _fields = self.parse_struct_body()?;
             if base_ty.base.is_empty() {
@@ -848,7 +854,7 @@ impl<'a> Parser<'a> {
         if decls.len() == 1 {
             Ok(decls.into_iter().next().unwrap_or(Stmt::Empty(line)))
         } else {
-            Ok(Stmt::Block(decls, line))
+            Ok(Stmt::Declarations(decls))
         }
     }
 
@@ -1141,12 +1147,14 @@ impl<'a> Parser<'a> {
         if self.eat_sym("{") {
             let mut elems = Vec::new();
             while !self.is_eof() && !self.check_sym("}") {
-                // Skip optional designated initializer `.field = `.
                 if self.eat_sym(".") {
-                    let _ = self.expect_ident();
-                    self.eat_sym("=");
+                    let line = self.line();
+                    let name = self.expect_ident()?;
+                    self.expect_sym("=")?;
+                    elems.push(Expr::Designated(name, Box::new(self.parse_assign_expr()?), line));
+                } else {
+                    elems.push(self.parse_assign_expr()?);
                 }
-                elems.push(self.parse_assign_expr()?);
                 if !self.eat_sym(",") {
                     break;
                 }
@@ -1183,4 +1191,12 @@ impl<'a> Parser<'a> {
             other => Err((line, format!("expected C expression, got {other:?}"))),
         }
     }
+}
+
+/// Parse a complete brace macro as an initializer, never a source file.
+pub(super) fn initializer(body: &str) -> Option<Vec<Expr>> {
+    let lexed = super::lex::tokenize(body).ok()?;
+    let mut parser = Parser { toks: &lexed.tokens, pos: 0, typedef_names: BTreeSet::new() };
+    let Expr::InitList(values, _) = parser.parse_assign_expr().ok()? else { return None };
+    parser.is_eof().then_some(values)
 }

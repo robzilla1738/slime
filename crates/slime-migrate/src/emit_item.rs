@@ -19,6 +19,7 @@ use syn::{
 impl Emitter {
     /// Emits a full parsed Rust file, preserving inner docs, comments, and item ordering.
     pub fn emit_file(&mut self, file: &syn::File) {
+        syn::visit::Visit::visit_file(&mut self.dispatch, file);
         if let Some(first) = file.items.first() {
             if self.only_items.is_none() {
                 let first_line = item_start_line(first);
@@ -111,6 +112,7 @@ impl Emitter {
             }
             self.emit_item(item);
         }
+        self.emit_float_helpers();
         if only_set.is_none() {
             self.flush_eof_comments();
         }
@@ -518,6 +520,7 @@ impl Emitter {
         self.emit_non_test_cfg(&im.attrs, line);
         let name = escape_ident(&im.ident.to_string());
         if let Some((_, items)) = &im.content {
+            let parent_casts = std::mem::take(&mut self.float_casts);
             let prev_test = self.in_test_context;
             if is_cfg_test {
                 self.in_test_context = true;
@@ -531,6 +534,8 @@ impl Emitter {
                 self.flush_comments_before(line, false);
                 self.emit_item(sub);
             }
+            self.emit_float_helpers();
+            self.float_casts = parent_casts;
             let end_line = im
                 .content
                 .as_ref()
@@ -905,7 +910,13 @@ impl Emitter {
         }
         let gens = translate_generic_params(&imp.generics, Some(&target.text));
         let wc = translate_where_clause(imp.generics.where_clause.as_ref(), Some(&target.text));
+        // Match the inherent constructor emitted by #[derive(Default)].
+        let default_impl = imp.trait_.as_ref().is_some_and(|(_, path, _)| {
+            self.index.is_std_default(path.segments.iter())
+                && matches!(imp.items.as_slice(), [ImplItem::Fn(f)] if f.sig.ident == "default" && f.sig.inputs.is_empty())
+        });
         let trait_prefix = match &imp.trait_ {
+            Some(_) if default_impl => String::new(),
             Some((_, path, _)) => {
                 let tp = crate::types::translate_type_path(path, Some(&target.text));
                 if let Some((code, msg)) = tp.note {
@@ -928,7 +939,8 @@ impl Emitter {
                     let fline = mf.sig.fn_token.span.start().line;
                     self.flush_comments_before(first_token_line(mf, fline), false);
                     let qname = format!("{}.{}", target.text, mf.sig.ident);
-                    self.emit_method(mf, &qname);
+                    let public = Visibility::Public(Default::default());
+                    self.emit_method(mf, &qname, if default_impl { &public } else { &mf.vis });
                     if idx + 1 < total_items {
                         self.out.push('\n');
                     }
@@ -967,7 +979,7 @@ impl Emitter {
         self.in_trait_impl = prev_in_trait_impl;
     }
 
-    fn emit_method(&mut self, mf: &syn::ImplItemFn, qname: &str) {
+    fn emit_method(&mut self, mf: &syn::ImplItemFn, qname: &str, vis: &Visibility) {
         let line = mf.sig.fn_token.span.start().line;
         let is_test = has_test_attr(&mf.attrs) || self.in_test_context;
         self.emit_doc_attrs(&mf.attrs);
@@ -985,7 +997,7 @@ impl Emitter {
             self.flag("M_ASYNC", line, "async method requires Slime task/channel rewrite");
         }
         self.write_indent();
-        self.emit_vis(&mf.vis);
+        self.emit_vis(vis);
         let prelude = self.emit_fn_sig(&mf.sig, true);
         self.out.push(' ');
         self.emit_block_with_prelude(&mf.block, &prelude);
@@ -1094,7 +1106,8 @@ impl Emitter {
                             } else {
                                 crate::emit_expr::safe_ref_depth_of_type(&pt.ty)
                             };
-                            self.bind_local_info(nm.clone(), mapped.text.clone(), depth);
+                            let mutable = matches!(pt.ty.as_ref(), syn::Type::Reference(r) if r.mutability.is_some());
+                            self.bind_reference(nm.clone(), mapped.text.clone(), depth, mutable);
                             nm
                         }
                         Pat::Wild(_) | Pat::Ident(_) => {

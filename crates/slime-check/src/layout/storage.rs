@@ -221,7 +221,7 @@ impl Checker<'_> {
         mut_fields: Option<&[String]>,
         mut_span: Span,
     ) {
-        self.check_task_write(place, mut_span);
+        self.check_captured_write(place, mut_span);
         for (&holder, info) in &mut self.borrowed_views {
             if (info.invalidated_at.is_none() || !info.fields.is_empty())
                 && info.sources.iter().any(|source| source.overlaps(place))

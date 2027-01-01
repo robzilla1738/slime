@@ -347,6 +347,13 @@ impl<'a> MirLowerCtx<'a> {
                     });
                     return Operand::Copy(Place::local(tmp));
                 }
+                BuiltinSym::FnHeapAllocs => {
+                    let fid = self.get_or_add_conc_stub(
+                        "__heap_allocs".into(), Vec::new(), Type::U64,
+                        slime_mir::MirIntrinsic::HeapAllocs, span,
+                    );
+                    return self.emit_direct_call(bc, fid, Vec::new(), span);
+                }
                 BuiltinSym::FnPrint | BuiltinSym::FnPrintln => {
                     let newline = *sym == BuiltinSym::FnPrintln;
                     return self.lower_print_or_println(bc, args, newline, span);
@@ -1285,7 +1292,7 @@ impl<'a> MirLowerCtx<'a> {
             Type::U32,
             span,
         );
-        let (etid, tid) = self.buffer_type(&Ty::VecList(Box::new(elem_chk)));
+        let (etid, tid) = self.buffer_type(&Ty::VecList(Box::new(elem_chk.clone())));
         let out_local = bc.new_temp(Type::Table(etid), span);
         bc.emit(Statement::Assign {
             place: Place::local(out_local),
@@ -1295,6 +1302,13 @@ impl<'a> MirLowerCtx<'a> {
             },
             span,
         });
+
+        // Workers receive a frozen-length output slice. Owned or borrowed
+        // results still require ordered insertion with full owner tracking.
+        if let Some(map) = self.prepare_fork_map(bc, &body_arg.value, start_local, &elem_chk, span) {
+            self.emit_fork_map(bc, map, out_local, count_local, tid, span);
+            return Operand::Move(Place::local(out_local));
+        }
 
         let idx_local = bc.func.add_local("__fork_idx", Type::U64, true, span);
         bc.emit(Statement::Assign {

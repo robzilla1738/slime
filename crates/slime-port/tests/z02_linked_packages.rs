@@ -1,0 +1,1339 @@
+//! Native and translated packages must run the same tests across file boundaries.
+use slime_port::{port_package, PortOptions, SourceLang};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn source_tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}_{}", std::process::id()));
+    for (rel, src) in files {
+        let path = dir.join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        fs::write(path, src).expect("source file");
+    }
+    dir
+}
+
+fn run(dir: &Path, command: &str, args: &[&str]) {
+    let out = Command::new(command)
+        .args(args)
+        .current_dir(dir)
+        .env("GOWORK", "off")
+        .env("GOPROXY", "off")
+        .output()
+        .expect("native command");
+    assert!(
+        out.status.success(),
+        "{command}: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn compiler() -> PathBuf {
+    if let Some(path) = std::env::var_os("SLIME_BIN") {
+        return path.into();
+    }
+    let name = format!("slime{}", std::env::consts::EXE_SUFFIX);
+    let sibling = PathBuf::from(env!("CARGO_BIN_EXE_slime-port")).with_file_name(&name);
+    if sibling.is_file() {
+        sibling
+    } else {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/release")
+            .join(name)
+    }
+}
+
+fn check(lang: SourceLang, dir: &Path, files: usize, production: usize, tests: usize) {
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..PortOptions::default()
+    };
+    let report = port_package(lang, dir, &dir.with_extension("out"), &opts).expect("port package");
+    assert_eq!(report.files_total, files);
+    assert_eq!(report.parse_errors, 0, "{report:?}");
+    assert_eq!(report.prod_fns_clean, production, "{report:?}");
+    assert_eq!(report.test_fns_clean, tests, "{report:?}");
+    assert!(report.diag_counts.is_empty(), "{report:?}");
+    let run = report.slime_check.expect("shared checker");
+    assert!(run.check_ok, "{run:?}");
+    assert_eq!(run.tests_failed, 0, "{run:?}");
+    assert_eq!(run.tests_passed, tests, "{run:?}");
+}
+
+#[test]
+fn go_package_shares_private_declarations_and_checks_nested_packages() {
+    let dir = source_tree(
+        "units",
+        &[
+            ("go.mod", "module example.org/units\ngo 1.21\n"),
+            (
+                "parts.go",
+                "package units\nfunc split(x uint8) (uint8, uint8) { return x/10, x%10 }\n",
+            ),
+            (
+                "rank.go",
+                "package units\nfunc Rank(x uint8) uint8 { hi, lo := split(x); return lo*10+hi }\n",
+            ),
+            (
+                "rank_test.go",
+                r#"package units
+import "testing"
+func TestRank(t *testing.T) {
+    if Rank(42) != 24 || Rank(99) != 99 { t.Fatal("decimal digits") }
+}
+"#,
+            ),
+            (
+                "public_test.go",
+                r#"package units_test
+import (
+    "testing"
+    digits "example.org/units"
+    "example.org/units/nested"
+)
+func TestPublic(t *testing.T) {
+    if digits.Rank(91) != 19 || nested.Scale(4) != 68 { t.Fatal("public imports") }
+}
+"#,
+            ),
+            (
+                "alias_test.go",
+                r#"package units_test
+import (
+    "testing"
+    digits "example.org/units/nested"
+)
+func TestAlias(t *testing.T) {
+    if digits.Scale(6) != 102 { t.Fatal("aliases are file scoped") }
+}
+"#,
+            ),
+            (
+                "nested/scale.go",
+                "package nested\nfunc Scale(x int32) int32 { return x*17 }\n",
+            ),
+            (
+                "nested/scale_test.go",
+                r#"package nested
+import "testing"
+func TestScale(t *testing.T) {
+    if Scale(3) != 51 { t.Fatal("scale") }
+}
+"#,
+            ),
+        ],
+    );
+    run(&dir, "go", &["test", "./..."]);
+    check(SourceLang::Go, &dir, 7, 3, 4);
+}
+
+#[test]
+fn typescript_relative_imports_aliases_and_barrel_exports() {
+    let dir = source_tree(
+        "prices",
+        &[
+            (
+                "package.json",
+                r#"{"type":"module","name":"prices","version":"0.2.3","license":"MIT"}"#,
+            ),
+            (
+                "src/price.ts",
+                "export function discount(x: number): number { return x * 0.75; }\n",
+            ),
+            (
+                "src/total.ts",
+                r#"import {
+    discount as reduced
+} from "./price.ts"
+export function receipt(cost: number): number { return reduced(cost) + 5; }
+"#,
+            ),
+            (
+                "index.ts",
+                r#"export { receipt as price } from "./src/total.ts";"#,
+            ),
+            (
+                "tests/billing.test.ts",
+                r#"import test from "node:test";
+import assert from "node:assert";
+import { price } from "../index.ts";
+test("receipt", () => { assert.strictEqual(price(20), 20); });
+test("discount", () => { assert.strictEqual(price(40), 35); });
+"#,
+            ),
+        ],
+    );
+    run(&dir, "node", &["--test", "tests/billing.test.ts"]);
+    check(SourceLang::TypeScript, &dir, 4, 2, 2);
+}
+
+#[test]
+fn c_forward_declarations_link_across_translation_units() {
+    let dir = source_tree("volumes", &[
+        ("pkg/src/volume.c", "static int square(int x) { return x*x; }\nint volume(int side) { return square(side)*side; }\n"),
+        ("pkg/tests/test_volume.c", "#include <assert.h>\nint volume(int side);\nvoid test_volume(void) { assert(volume(3) == 27); assert(volume(-2) == -8); }\n"),
+        ("runner.c", "void test_volume(void); int main(void) { test_volume(); return 0; }\n"),
+    ]);
+    run(
+        &dir,
+        "clang",
+        &[
+            "pkg/src/volume.c",
+            "pkg/tests/test_volume.c",
+            "runner.c",
+            "-o",
+            "volume",
+        ],
+    );
+    run(&dir, "./volume", &[]);
+    check(SourceLang::C, &dir.join("pkg"), 2, 2, 1);
+}
+
+#[test]
+fn incomplete_packages_cannot_pass_on_an_empty_generated_root() {
+    let dir = source_tree(
+        "partial",
+        &[
+            ("package.json", r#"{"name":"partial","version":"1.0.0"}"#),
+            ("src/broken.ts", "export function bad( {"),
+        ],
+    );
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..PortOptions::default()
+    };
+    let report = port_package(
+        SourceLang::TypeScript,
+        &dir,
+        &dir.with_extension("out"),
+        &opts,
+    )
+    .expect("port");
+    assert_eq!(report.parse_errors, 1);
+    assert!(!report.slime_check.expect("checker").check_ok);
+}
+
+#[test]
+fn normalization_collisions_fail_before_overwriting_output() {
+    let dir = source_tree(
+        "colliding",
+        &[
+            (
+                "zip-name.ts",
+                "export function read(): number { return 1; }",
+            ),
+            (
+                "zip_name.ts",
+                "export function write(): number { return 2; }",
+            ),
+        ],
+    );
+    let output = dir.with_extension("out");
+    let result = port_package(
+        SourceLang::TypeScript,
+        &dir,
+        &output,
+        &PortOptions::default(),
+    );
+    assert!(
+        result.is_err(),
+        "colliding module paths must not overwrite one another"
+    );
+    assert!(!output.join("src/zip_name.slime").exists());
+}
+
+#[test]
+fn blood_namespaces_link_symbols_across_files_and_reexports() {
+    let dir = source_tree(
+        "scales",
+        &[
+            ("package.blood", r#"Package { name: "scales" src: "src" }"#),
+            (
+                "src/distance.blood",
+                "namespace measures.us; pub fn inches(x:i32) -> i32 { x*12 }",
+            ),
+            (
+                "src/count.blood",
+                "namespace measures.us; pub const DOZEN:i32 = 12;",
+            ),
+            (
+                "src/factors.blood",
+                "namespace measures.metric; pub fn ticks(n:i32) -> i32 { n*10 }",
+            ),
+            (
+                "src/api.blood",
+                r#"namespace measures.public_api;
+pub use measures::{us::{inches as convert, DOZEN}, metric::ticks};
+"#,
+            ),
+            (
+                "tests/scale.blood",
+                r#"namespace scales.check;
+import measures.public_api.*;
+test "lengths" {
+    assert convert(3) == 36;
+    assert DOZEN == 12;
+    assert ticks(4) == 40;
+}
+"#,
+            ),
+        ],
+    );
+    check(SourceLang::Blood, &dir, 5, 2, 1);
+}
+
+#[test]
+fn blood_single_file_control_and_unresolved_dependency() {
+    let dir = source_tree(
+        "local_scale",
+        &[("src/test.blood",
+           "namespace basic; pub fn sum(a:i32,b:i32)->i32 { a+b } test \"control\" { assert sum(3,4) == 7; }")],
+    );
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+    let source = "import foreign::math::scale as adjust; pub fn go(x:i32)->i32 { adjust(x) }";
+    let module = slime_port::blood::translate(source, "go.blood", false).expect("parse import");
+    assert!(module
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "M_BLOOD_IMPORT"));
+}
+
+#[test]
+fn c_quoted_headers_supply_types_macros_and_shared_prototypes() {
+    let dir = source_tree(
+        "rectangles",
+        &[
+            ("pkg/include/dimensions.h", "#pragma once\n#define HEIGHT 6\nstruct Rect { int w; int h; };\n"),
+            ("pkg/include/shape.h", r#"#ifndef SHAPE_H
+#define SHAPE_H
+#include "dimensions.h"
+int area(struct Rect r);
+int border(struct Rect r);
+#endif
+"#),
+            ("pkg/src/area.c", "#include \"../include/shape.h\"\nint area(struct Rect r) { return r.w*r.h; }\n"),
+            ("pkg/src/border.c", "#include \"../include/shape.h\"\nint border(struct Rect r) { return 2*(r.w+r.h); }\n"),
+            ("pkg/tests/test_shape.c", r#"#include <assert.h>
+#include "../include/shape.h"
+#include "../include/dimensions.h"
+#include "../include/shape.h"
+void test_shape(void) {
+    struct Rect rect = {7, HEIGHT};
+    assert(area(rect) == 42);
+    assert(border(rect) == 26);
+}
+"#),
+            ("runner.c", "void test_shape(void); int main(void) { test_shape(); return 0; }"),
+        ],
+    );
+    run(
+        &dir,
+        "clang",
+        &[
+            "pkg/src/area.c",
+            "pkg/src/border.c",
+            "pkg/tests/test_shape.c",
+            "runner.c",
+            "-o",
+            "shapes",
+        ],
+    );
+    run(&dir, "./shapes", &[]);
+    check(SourceLang::C, &dir.join("pkg"), 3, 2, 1);
+}
+
+#[test]
+fn c_missing_local_header_is_not_silently_ignored() {
+    let dir = source_tree(
+        "missing_header",
+        &[(
+            "main.c",
+            "#include \"missing.h\"\nint main(void) { return 0; }",
+        )],
+    );
+    let report = port_package(
+        SourceLang::C,
+        &dir,
+        &dir.with_extension("out"),
+        &PortOptions::default(),
+    )
+    .expect("report diagnostic");
+    assert_eq!(report.parse_errors, 1);
+}
+
+#[test]
+fn grouped_arithmetic_preserves_the_operand_tree() {
+    let expr = "-(x - (y - z)) * (x + y)";
+    let dir = source_tree(
+        "operands",
+        &[
+            ("go/go.mod", "module example.org/operands\ngo 1.21\n"),
+            (
+                "go/operands_test.go",
+                &format!(
+                    r#"package operands
+import "testing"
+func Score(x,y,z float64) float64 {{ return {expr} }}
+func TestScore(t *testing.T) {{ if Score(8,5,3) != -78 {{ t.Fatal("score") }} }}
+"#
+                ),
+            ),
+            (
+                "ts/package.json",
+                r#"{"name": "operands", "version": "0.1.0", "type":"module"}"#,
+            ),
+            (
+                "ts/operands.test.ts",
+                &format!(
+                    r#"import test from "node:test";
+import assert from "node:assert";
+export function score(x:number, y:number, z:number): number {{ return {expr}; }}
+test("score", () => {{ assert.strictEqual(score(8,5,3), -78); }});
+"#
+                ),
+            ),
+            (
+                "blood/operands.blood",
+                &format!(
+                    r#"pub fn score(x:i32, y:i32, z:i32) -> i32 {{ {expr} }}
+test "score" {{ assert score(8,5,3) == -78; }}
+"#
+                ),
+            ),
+            (
+                "c/operands.c",
+                &format!(
+                    r#"#include <assert.h>
+int score(int x, int y, int z) {{ return {expr}; }}
+void test_score(void) {{ assert(score(8,5,3) == -78); }}
+"#
+                ),
+            ),
+            (
+                "runner.c",
+                "void test_score(void); int main(void) { test_score(); return 0; }",
+            ),
+        ],
+    );
+    run(&dir.join("go"), "go", &["test", "."]);
+    run(&dir.join("ts"), "node", &["--test", "operands.test.ts"]);
+    run(
+        &dir,
+        "clang",
+        &["c/operands.c", "runner.c", "-o", "reference"],
+    );
+    run(&dir, "./reference", &[]);
+    for lang in [
+        SourceLang::Blood,
+        SourceLang::C,
+        SourceLang::Go,
+        SourceLang::TypeScript,
+    ] {
+        let folder = if lang == SourceLang::TypeScript {
+            "ts"
+        } else {
+            lang.as_str()
+        };
+        check(lang, &dir.join(folder), 1, 1, 1);
+    }
+}
+
+#[test]
+fn c_header_guards_can_reenter_and_share_nested_types() {
+    let dir = source_tree(
+        "pricing",
+        &[
+            (
+                "pkg/price.h",
+                r#"#ifndef PRICE_H
+#define PRICE_H
+#include "price_detail.h"
+typedef struct { Rate rate; int count; } Invoice;
+int total(Invoice invoice);
+#endif
+"#,
+            ),
+            (
+                "pkg/price_detail.h",
+                r#"#if !defined(RATE_H)
+#define RATE_H
+#include "price.h"
+typedef struct { int cents; } Rate;
+#endif
+"#,
+            ),
+            (
+                "pkg/price.c",
+                r#"#include "price.h"
+int total(Invoice invoice) { return invoice.rate.cents * invoice.count; }
+"#,
+            ),
+            (
+                "pkg/test_price.c",
+                r#"#include <assert.h>
+/*
+#include "ignored-comment.h"
+*/
+#include "price.h"
+#if 0
+#include "disabled.h"
+#elif defined(PRICE_H)
+#define ITEMS 5
+#else
+#error "missing price"
+#endif
+void test_invoice(void) {
+    Rate rate = {4};
+    Invoice invoice = {rate, ITEMS};
+    assert(total(invoice) == 20);
+}
+"#,
+            ),
+            (
+                "runner.c",
+                "void test_invoice(void); int main(void) { test_invoice(); return 0; }",
+            ),
+        ],
+    );
+    run(
+        &dir,
+        "clang",
+        &[
+            "pkg/price.c",
+            "pkg/test_price.c",
+            "runner.c",
+            "-o",
+            "pricing",
+        ],
+    );
+    run(&dir, "./pricing", &[]);
+    check(SourceLang::C, &dir.join("pkg"), 2, 1, 1);
+}
+
+#[test]
+fn invalid_local_includes_and_ambiguous_blood_exports_are_rejected() {
+    let dir = source_tree(
+        "includes",
+        &[
+            ("outer.h", "int outside(void);"),
+            ("pkg/outside.c", "#include \"../outer.h\"\n"),
+            ("pkg/recursive.c", "#include \"loop.h\"\n"),
+            ("pkg/loop.h", "#include \"loop.h\"\n"),
+            (
+                "blood/one.blood",
+                "namespace common; pub const UNIT:i32 = 1;",
+            ),
+            (
+                "blood/two.blood",
+                "namespace common; pub const UNIT:i32 = 2;",
+            ),
+        ],
+    );
+    let report = port_package(
+        SourceLang::C,
+        &dir.join("pkg"),
+        &dir.join("out"),
+        &PortOptions::default(),
+    )
+    .expect("report malformed includes");
+    assert_eq!(report.parse_errors, 2);
+    assert!(port_package(
+        SourceLang::Blood,
+        &dir.join("blood"),
+        &dir.join("out-blood"),
+        &PortOptions::default()
+    )
+    .is_err());
+}
+
+#[test]
+fn go_distribution_ascii_package_runs_all_original_tables() {
+    let env = Command::new("go")
+        .args(["env", "GOROOT"])
+        .output()
+        .expect("locate Go distribution");
+    assert!(env.status.success());
+    let root = PathBuf::from(String::from_utf8(env.stdout).expect("GOROOT path").trim());
+    let dir = root.join("src/net/http/internal/ascii");
+    run(&dir, "go", &["test", "-count=1", "."]);
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..PortOptions::default()
+    };
+    let out =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("go_ascii_{}", std::process::id()));
+    let report = port_package(SourceLang::Go, &dir, &out, &opts).expect("original Go package");
+    assert_eq!(report.parse_errors, 0);
+    assert_eq!(report.files_total, 2);
+    assert_eq!(report.prod_fns_clean, 5);
+    assert_eq!(report.test_fns_clean, 2);
+    assert!(report.diag_counts.is_empty(), "{report:?}");
+    let run = report.slime_check.expect("check original tests");
+    assert!(run.check_ok, "{run:?}");
+    assert_eq!(run.tests_passed, 2, "{run:?}");
+    assert_eq!(run.tests_failed, 0);
+}
+
+#[test]
+fn go_test_table_must_execute_each_row_and_preserve_escape_sequences() {
+    let dir = source_tree(
+        "ascii_control",
+        &[
+            ("go.mod", "module example.org/controls\ngo 1.21\n"),
+            (
+                "fold_test.go",
+                r#"package controls
+import "testing"
+func TestTable(t *testing.T) {
+    cases := []struct { name, input string; want bool }{
+        {name: "empty"},
+        {name: "byte escape", input: "\x41", want: true},
+        {name: "bad expectation", input: "A", want: false},
+    }
+    for _, tc := range cases {
+        t.Run(tc.name, func(t *testing.T) {
+            if (tc.input == "A") != tc.want { t.Error("table mismatch") }
+        })
+    }
+}
+"#,
+            ),
+        ],
+    );
+    let native = Command::new("go")
+        .args(["test", "-count=1", "."])
+        .current_dir(&dir)
+        .env("GOWORK", "off")
+        .env("GOPROXY", "off")
+        .output()
+        .expect("Go");
+    assert!(!native.status.success());
+    let stdout = String::from_utf8_lossy(&native.stdout);
+    assert!(stdout.contains("bad_expectation"), "{stdout}");
+    assert!(!stdout.contains("byte_escape"), "{stdout}");
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..PortOptions::default()
+    };
+    let report = port_package(SourceLang::Go, &dir, &dir.with_extension("out"), &opts)
+        .expect("table control");
+    let run = report.slime_check.expect("checked failing case");
+    assert!(run.check_ok, "{run:?}");
+    assert_eq!(run.tests_failed, 1, "{run:?}");
+    assert!(run.summary.contains("table mismatch"), "{run:?}");
+}
+
+#[test]
+fn go_owned_simple_case_mapping_preserves_unicode_and_file_local_aliases() {
+    let dir = source_tree(
+        "mapped",
+        &[
+            ("go.mod", "module example.org/mapped\ngo 1.21\n"),
+            (
+                "lower.go",
+                r#"package mapped
+import text "strings"
+func Fold(s string) string { return text.ToLower(s) }
+"#,
+            ),
+            (
+                "lower_test.go",
+                r#"package mapped
+import "testing"
+import text "unicode"
+func TestUnicode(t *testing.T) {
+    if Fold("AİΣKGÖ") != "aiσkgö" { t.Fatal("simple Unicode mapping") }
+    if Fold("\xC3\x89\u00C5\U00010400") != "éå𐐨" { t.Fatal("escaped text") }
+    if text.MaxASCII != 127 { t.Fatal("ASCII boundary") }
+}
+"#,
+            ),
+        ],
+    );
+    run(&dir, "go", &["test", "-count=1", "."]);
+    check(SourceLang::Go, &dir, 2, 1, 1);
+}
+
+#[test]
+fn go_subtest_return_does_not_skip_the_enclosing_test() {
+    let dir = source_tree(
+        "returning",
+        &[
+            ("go.mod", "module example.org/returning\ngo 1.21\n"),
+            (
+                "early_test.go",
+                r#"package returning
+import "testing"
+func TestOuter(t *testing.T) {
+    t.Run("skip work", func(s *testing.T) { return })
+    t.Error("outer test still runs")
+}
+"#,
+            ),
+        ],
+    );
+    let native = Command::new("go")
+        .args(["test", "-count=1", "."])
+        .current_dir(&dir)
+        .env("GOWORK", "off")
+        .env("GOPROXY", "off")
+        .output()
+        .expect("Go");
+    assert!(!native.status.success());
+    assert!(String::from_utf8_lossy(&native.stdout).contains("outer test still runs"));
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..PortOptions::default()
+    };
+    let report = port_package(SourceLang::Go, &dir, &dir.with_extension("out"), &opts)
+        .expect("return control");
+    let run = report.slime_check.expect("checked failing case");
+    assert!(run.check_ok, "{run:?}");
+    assert_eq!(run.tests_failed, 1, "{run:?}");
+    assert!(run.summary.contains("outer test still runs"), "{run:?}");
+}
+
+#[test]
+fn blood_0027_qualified_namespace_values_and_local_calls() {
+    let dir = source_tree("real_scales", &[
+        ("package.blood", "Package { name: \"scales\", src: \"src\" }\n"),
+        ("src/length.blood", "namespace measures.us\npub fn inches(x: i32) -> i32 { x * 12 }\n"),
+        ("src/count.blood", "namespace measures.us\npub const DOZEN: i32 = 12\n"),
+        ("src/metric.blood", "namespace measures.metric\npub fn ticks(n: i32) -> i32 { n * 10 }\n"),
+        ("src/api.blood", "namespace scales\npub fn both(n: i32) -> i32 { measures.us.inches(n) + measures.metric.ticks(n) }\n"),
+        ("src/scale_tests.blood", "namespace scales\ntest \"lengths\" {\n    assert both(4) == 88\n    assert measures.us.DOZEN == 12\n}\n")
+    ]);
+    if let Some(exe) = std::env::var_os("BLOOD_BIN") {
+        let native = Command::new(exe)
+            .current_dir(&dir)
+            .args(["test", "--offline"])
+            .output()
+            .expect("Blood compiler");
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&native.stdout),
+            String::from_utf8_lossy(&native.stderr)
+        );
+        assert!(
+            native.status.success() && log.contains("executed=1 passed=1 failed=0"),
+            "{log}"
+        );
+    }
+    check(SourceLang::Blood, &dir, 5, 3, 1);
+}
+
+#[test]
+fn blood_lane_masks_byte_buffers_and_repetition() {
+    let dir = source_tree("lane_mask", &[
+        ("package.blood", "Package { name: \"lanes\", src: \"src\" }\n"),
+        ("src/lane.blood", r#"namespace lanes
+priv fn marks(v: simd<u8, 16>) -> u32 {
+    ((v == 0x1Bu8) | (v == 0xFFu8)).bitmask()
+}
+pub fn copy_marks(b: [u8], at: u64, mut dst: std.bytes.Bytes) -> u32 {
+    let v: simd<u8, 16> = std.simd.u8x16.load(b, at)
+    let block: [u8; 18] = [0x11u8; 18]
+    std.simd.u8x16.store(v, mut block, 2u64)
+    dst.push_bytes(block[1u64..18u64])
+    marks(v)
+}
+"#),
+        ("src/lane_tests.blood", r#"namespace lanes
+test "first and last lane" {
+    let out = std.bytes.Bytes.new()
+    let bits: u32 = copy_marks(b"z\x1b00000000000000\xff", 1u64, mut out)
+    assert bits == 0x8001u32
+    assert out.len() == 17u64
+    assert out.view_of()[0u64] == 0x11u8
+    assert out.view_of()[16u64] == 0xFFu8
+}
+"#),
+    ]);
+    if let Some(exe) = std::env::var_os("BLOOD_BIN") {
+        let native = Command::new(exe)
+            .current_dir(&dir)
+            .args(["test", "--offline"])
+            .env("BLOOD_JOBS", "2")
+            .output()
+            .expect("Blood compiler");
+        let log = format!("{}{}", String::from_utf8_lossy(&native.stdout), String::from_utf8_lossy(&native.stderr));
+        assert!(native.status.success() && log.contains("executed=1 passed=1 failed=0"), "{log}");
+    }
+    check(SourceLang::Blood, &dir, 2, 2, 1);
+}
+
+#[test]
+fn blood_internal_byte_tests_keep_private_access_and_text_boundaries() {
+    let dir = source_tree("byte_order", &[
+        ("package.blood", "Package { name: \"byte_order\", src: \"src\" }\n"),
+        ("src/pack.blood", r#"namespace packing
+fn fill(mut out: std.bytes.Bytes) {
+    out.push_u32_le(0x12345678u32)
+    out.push_u16_le(0xCCDDu16)
+    out.resize(9u64, 0xFFu8)
+    out.resize(7u64, 0xEEu8)
+}
+"#),
+        ("src/pack_tests.blood", r#"namespace packing
+test "private byte order" {
+    let out = std.bytes.Bytes.new()
+    fill(mut out)
+    let b: [u8] = out.view_of()
+    assert std.bytes.eq(b, b"\x78\x56\x34\x12\xdd\xcc\xff")
+    assert std.bytes.load_u16_le(b, 4u64) == 0xCCDDu16
+    assert std.bytes.load_u32_le(b, 0u64) == 0x12345678u32
+    assert std.text.from_utf8_lossy(b"\xf0\x9f\x8c\x8d\xff!") == "\u{1F30D}\u{FFFD}!"
+}
+"#),
+    ]);
+    if let Some(exe) = std::env::var_os("BLOOD_BIN") {
+        let native = Command::new(exe)
+            .current_dir(&dir)
+            .args(["test", "--offline"])
+            .env("BLOOD_JOBS", "2")
+            .env("BLOOD_NO_VERDICT_CACHE", "1")
+            .output()
+            .expect("Blood compiler");
+        let log = format!("{}{}", String::from_utf8_lossy(&native.stdout), String::from_utf8_lossy(&native.stderr));
+        assert!(native.status.success() && log.contains("executed=1 passed=1 failed=0"), "{log}");
+    }
+    check(SourceLang::Blood, &dir, 2, 1, 1);
+}
+
+#[test]
+fn go_rune_boundaries_and_local_assertion_closures() {
+    let dir = source_tree("rune_boundaries", &[
+        ("go.mod", "module local/bounds\n\ngo 1.20\n"),
+        ("bound.go", r#"package bounds
+import u "unicode/utf8"
+
+func Inside(s string) (string, rune, rune) {
+    if len(s) == 0 { return s, u.RuneError, u.RuneError }
+    first, width := u.DecodeRuneInString(s)
+    s = s[width:]
+    last, size := u.DecodeLastRuneInString(s)
+    s = s[:len(s)-size]
+    return s, first, last
+}
+"#),
+        ("bound_test.go", r#"package bounds
+import "testing"
+
+func TestInside(t *testing.T) {
+    check := func(t *testing.T, input, want string, left, right rune) {
+        t.Helper()
+        got, x, y := Inside(input)
+        if got != want || x != left || y != right { t.Fatal("rune boundaries") }
+    }
+    check(t, "🕊a中", "a", '🕊', '中')
+    check(t, "é", "", 'é', 65533)
+    check(t, "", "", 65533, 65533)
+}
+"#),
+    ]);
+    if Command::new("go").arg("version").output().is_ok() {
+        run(&dir, "go", &["test", "-count=1", "."]);
+    }
+    check(SourceLang::Go, &dir, 2, 1, 1);
+}
+
+#[test]
+fn go_invalid_bytes_round_trip_and_prefix_rebinding() {
+    let dir = source_tree(
+        "raw_bytes",
+        &[
+            ("go.mod", "module local/raw\n\ngo 1.20\n"),
+            (
+                "bytes.go",
+                r#"package raw
+import "unicode/utf8"
+
+var cutoff = [...]byte{0xFE, 0xFF}
+func Build(r rune) (s string) {
+    b := make([]byte, 4)
+    n := utf8.EncodeRune(b, r)
+    b = append(b[:n], cutoff[:]...)
+    return string(b)
+}
+func Bounds(a, b string) (string, string, bool) {
+    x, n := utf8.DecodeLastRuneInString(a)
+    y, m := utf8.DecodeLastRuneInString(b)
+    a = a[:len(a)-n]
+    b = b[:len(b)-m]
+    return a, b, x == y
+}
+func Verify(a, b string) bool {
+    var same bool
+    a, b, same = Bounds(a, b)
+    if !same || len(a) != 5 || len(b) != 1 { return false }
+    cp, n := utf8.DecodeRuneInString(a)
+    last, m := utf8.DecodeLastRuneInString(a)
+    return cp == '🌍' && n == 4 && last == utf8.RuneError && m == 1 && a[4] == 0xFE && b[0] == 'a'
+}
+"#,
+            ),
+            (
+                "bytes_test.go",
+                r#"package raw
+import "testing"
+
+func TestVerify(t *testing.T) {
+    if !Verify(Build('🌍'), "a�") { t.Fatal("bytes and decoded scalar widths") }
+}
+"#,
+            ),
+        ],
+    );
+    if Command::new("go").arg("version").output().is_ok() {
+        run(&dir, "go", &["test", "-count=1", "."]);
+    }
+    check(SourceLang::Go, &dir, 2, 3, 1);
+}
+
+#[test]
+fn c_unsigned_state_round_trips_through_borrowed_structs() {
+    let dir = source_tree(
+        "meter",
+        &[
+            (
+                "pkg/meter.h",
+                r#"#ifndef METER_H
+#define METER_H 1
+#include <stdint.h>
+#if __cplusplus
+extern "C" {
+#endif
+struct counter { uint64_t total; uint32_t count; };
+typedef struct counter counter_t;
+uint32_t update(counter_t *c, uint32_t n);
+uint32_t advance(counter_t *c);
+#if __cplusplus
+}
+#endif
+#endif
+"#,
+            ),
+            (
+                "pkg/meter.c",
+                r#"#include "meter.h"
+uint32_t update(counter_t *c, uint32_t n) {
+    c->total += n;
+    c->count += 1u;
+    return c->total >> 2u;
+}
+uint32_t advance(counter_t *c) {
+    uint32_t r = update(c, 4u);
+    return (-r) & 31;
+}
+"#,
+            ),
+            (
+                "pkg/test_meter.c",
+                r#"#include <assert.h>
+#include "meter.h"
+void test_meter(void) {
+    counter_t c = { 0x400000000ULL, 0u };
+    assert(advance(&c) == 31u);
+    assert(update(&c, 5u) == 2u);
+    assert(c.count == 2u);
+    assert(c.total == 0x400000009ULL);
+}
+"#,
+            ),
+            (
+                "runner.c",
+                "void test_meter(void); int main(void) { test_meter(); return 0; }",
+            ),
+        ],
+    );
+    run(
+        &dir,
+        "clang",
+        &[
+            "-std=c11",
+            "pkg/meter.c",
+            "pkg/test_meter.c",
+            "runner.c",
+            "-o",
+            "meter",
+        ],
+    );
+    run(&dir, "./meter", &[]);
+    check(SourceLang::C, &dir.join("pkg"), 2, 2, 1);
+}
+
+#[test]
+fn c_static_struct_state_flows_across_modules_and_repeated_calls() {
+    let dir = source_tree(
+        "state",
+        &[
+            ("pkg/clock.h", "unsigned tick(void); unsigned pair(void);\n"),
+            ("pkg/count.c", r#"#include "clock.h"
+#define START { 7u }
+struct Count { unsigned value; };
+static struct Count state = START;
+static unsigned next(struct Count *c) {
+    c->value += 2u;
+    return c->value;
+}
+unsigned tick(void) { return next(&state); }
+"#),
+            ("pkg/pair.c", r#"#include "clock.h"
+unsigned pair(void) {
+    unsigned a = tick();
+    unsigned b = tick();
+    return a * 100u + b;
+}
+"#),
+            ("pkg/test_clock.c", r#"#include <assert.h>
+#include "clock.h"
+void test_clock(void) {
+    assert(pair() == 911u);
+    assert(tick() == 13u);
+    assert(pair() == 1517u);
+}
+"#),
+            ("runner.c", "void test_clock(void); int main(void) { test_clock(); return 0; }"),
+        ],
+    );
+    run(&dir, "clang", &["-std=c11", "pkg/count.c", "pkg/pair.c", "pkg/test_clock.c", "runner.c", "-o", "clock"]);
+    run(&dir, "./clock", &[]);
+    check(SourceLang::C, &dir.join("pkg"), 3, 3, 1);
+}
+
+#[test]
+fn c_partial_designators_keep_field_identity_and_zero_fill() {
+    let dir = source_tree(
+        "designators",
+        &[
+            ("pkg/test_init.c", r#"#include <assert.h>
+struct Meter { unsigned first; unsigned middle; unsigned last; };
+static struct Meter m = {.last = 12u, .first = 3u };
+void test_init(void) {
+    struct Meter local = {.middle = 81u, 42u};
+    assert(m.first == 3u && m.middle == 0u && m.last == 12u);
+    assert(local.first == 0u && local.middle == 81u && local.last == 42u);
+}
+"#),
+            ("runner.c", "void test_init(void); int main(void) { test_init(); return 0; }"),
+        ],
+    );
+    run(&dir, "clang", &["-std=c11", "pkg/test_init.c", "runner.c", "-o", "init"]);
+    run(&dir, "./init", &[]);
+    check(SourceLang::C, &dir.join("pkg"), 1, 0, 1);
+}
+
+#[test]
+fn typescript_nested_suites_preserve_names_and_module_constants() {
+    let dir = source_tree(
+        "nested_suites",
+        &[
+            (
+                "package.json",
+                r#"{"name":"rates","version":"1.0.0","type":"module"}"#,
+            ),
+            (
+                "rates.ts",
+                r#"
+const base = 1000;
+const hour: number = base * 60 * 60;
+export function hours(count: number): number { return count * hour; }
+"#,
+            ),
+            (
+                "rates.test.ts",
+                r#"
+import { describe, it } from "node:test";
+import assert from "node:assert";
+import { hours } from "./rates.ts";
+describe("hours", () => {
+    describe("forward", () => {
+        it("half", () => { assert.strictEqual(hours(0.5), 1800000); });
+    });
+    describe("reverse", () => {
+        it("half", () => { assert.strictEqual(hours(-0.5), -1800000); });
+    });
+});
+"#,
+            ),
+        ],
+    );
+    run(&dir, "node", &["--test", "rates.test.ts"]);
+    check(SourceLang::TypeScript, &dir, 2, 1, 2);
+}
+
+#[test]
+fn typescript_guards_and_named_captures_are_executed() {
+    let dir = source_tree(
+        "labels",
+        &[
+            (
+                "package.json",
+                r#"{"name":"labels","version":"1.0.0","type":"module"}"#,
+            ),
+            (
+                "labels.ts",
+                r#"
+export function label(input: string): string;
+export function label(input: number): string;
+export function label(input: string | number): string {
+    if (typeof input === "number") { return `#${Math.round(input)}`; }
+    if (typeof input !== "string" || input.length === 0) { throw new Error("empty"); }
+    const found = /^(?<name>[a-z]+)(?<level>\d+)?$/i.exec(input);
+    if (!found?.groups) { return "invalid"; }
+    const { name, level = "0" } = found.groups as { name: string; level?: string; };
+    return `${name.toLowerCase()}:${level}`;
+}
+"#,
+            ),
+            (
+                "labels.test.ts",
+                r##"
+import { describe, it } from "node:test";
+import assert from "node:assert";
+import { label } from "./labels.ts";
+describe("label", () => {
+    it("named", () => { assert.strictEqual(label("AbC007"), "abc:007"); });
+    it("absent", () => { assert.strictEqual(label("Hi"), "hi:0"); });
+    it("invalid", () => { assert.strictEqual(label("1a"), "invalid"); });
+    it("round", () => { assert.strictEqual(label(-2.5), "#-2"); });
+    it("throw", () => { assert.throws(() => { label(""); }); });
+});
+"##,
+            ),
+        ],
+    );
+    run(&dir, "node", &["--test", "labels.test.ts"]);
+    check(SourceLang::TypeScript, &dir, 2, 1, 5);
+}
+
+#[test]
+fn typescript_checked_calls_preserve_strings_special_numbers_and_failures() {
+    let dir = source_tree(
+        "scalar_contracts",
+        &[
+            (
+                "package.json",
+                r#"{"name":"tagged","version":"1.0.0","type":"module"}"#,
+            ),
+            (
+                "measure.ts",
+                r#"
+export function measure(input: number | string): number | string {
+    if (typeof input === 'string') { return input + ":" + input.length; }
+    if (input < 0) { throw new Error("negative"); }
+    return input;
+}
+"#,
+            ),
+            (
+                "measure.test.ts",
+                r#"
+import { it } from "node:test";
+import assert from "node:assert";
+import { measure } from "./measure.ts";
+it("scalars", () => {
+    assert.strictEqual(measure("🎯x"), "🎯x:3");
+    assert.strictEqual(measure(-0), -0);
+    assert.strictEqual(measure(NaN), NaN);
+    assert.throws(() => { measure(-2); });
+});
+"#,
+            ),
+        ],
+    );
+    run(&dir, "node", &["--test", "measure.test.ts"]);
+    check(SourceLang::TypeScript, &dir, 2, 1, 1);
+    fs::write(
+        dir.join("measure.test.ts"),
+        r#"
+import { it } from "node:test";
+import assert from "node:assert";
+import { measure } from "./measure.ts";
+it("wrong sign", () => { assert.strictEqual(measure(-0), 0); });
+it("missing exception", () => { assert.throws(() => { measure(42); }); });
+"#,
+    )
+    .expect("negative fixture");
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..Default::default()
+    };
+    let report = port_package(
+        SourceLang::TypeScript,
+        &dir,
+        &dir.with_extension("negative"),
+        &opts,
+    )
+    .expect("negative package");
+    assert_eq!(
+        report.slime_check.expect("negative results").tests_failed,
+        2
+    );
+}
+
+#[test]
+fn typescript_guarded_blocks_restore_outer_local_and_module_types() {
+    let dir = source_tree(
+        "checked_scope",
+        &[
+            ("package.json", r#"{"name":"scope","version":"1.0.0","type":"module"}"#),
+            ("scope.ts", r#"
+const scale = 3;
+export function units(input: number | string): number {
+    const count = 2;
+    { const count = 9; }
+    if (typeof input === "string") {
+        const scale = 7;
+        if (input.length === 2) { return scale; }
+    } else {
+        const scale = 5;
+        if (input === 1) { return scale; }
+    }
+    return count * scale;
+}
+"#),
+            ("scope.test.ts", r#"
+import { it } from "node:test";
+import assert from "node:assert";
+import { units } from "./scope.ts";
+it("restore", () => {
+    assert.strictEqual(units("hi"), 7);
+    assert.strictEqual(units(1), 5);
+    assert.strictEqual(units("abc"), 6);
+    assert.strictEqual(units(2), 6);
+});
+"#),
+        ],
+    );
+    run(&dir, "node", &["--test", "scope.test.ts"]);
+    check(SourceLang::TypeScript, &dir, 2, 1, 1);
+}
+
+#[test]
+fn blood_record_defaults_and_named_enum_fields_are_not_positional() {
+    let dir = source_tree("records", &[
+        ("package.blood", "Package { name: \"measure\", caps: [] }\n"),
+        ("width.blood", r#"namespace measure
+@derive(Copy)
+pub struct Point { pub x: i32 = 7, pub y: i32 = 30 }
+pub enum Scale { Project { point: Point, weight: i32 }, Zero }
+pub fn area(p: Scale) -> i32 {
+    match p {
+        Scale.Project { weight, point } => (point.x + point.y) * weight
+        .Zero => 0
+    }
+}
+test "defaults" {
+    let p = Point { x: 1 }
+    assert area(Scale.Project { weight: 2, point: p }) == 62
+    assert area(.Project { point: Point {}, weight: 3 }) == 111
+}
+"#),
+    ]);
+    if let Some(exe) = std::env::var_os("BLOOD_BIN") {
+        let native = Command::new(exe)
+            .current_dir(&dir)
+            .args(["test", "--offline"])
+            .env("BLOOD_JOBS", "2")
+            .output()
+            .expect("Blood compiler");
+        let log = format!("{}{}", String::from_utf8_lossy(&native.stdout), String::from_utf8_lossy(&native.stderr));
+        assert!(native.status.success() && log.contains("executed=1 passed=1 failed=0"), "{log}");
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_runtime_budget_observes_selected_path_and_checks_early_returns() {
+    let source = r#"namespace budgets
+@budget(max_heap_allocs: 0, runtime: true)
+pub fn maybe(n: u64) -> u64 {
+    if n == 0 { return 42 }
+    let xs: Vec<u64> = Vec.with_capacity(n)
+    xs.push(n)
+    return xs[0]
+}
+@budget(max_heap_allocs: 1, runtime: true)
+pub fn always(n: u64) -> u64 {
+    let xs: Vec<u64> = Vec.with_capacity(n)
+    xs.push(n)
+    xs[0]
+}
+test "within budget" {
+    assert maybe(0) == 42
+    assert always(3) == 3
+}
+"#;
+    let dir = source_tree("budgets", &[
+        ("package.blood", "Package { name: \"budgets\", caps: [] }\n"),
+        ("budget.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+    let bad = source.replace("maybe(0) == 42", "maybe(3) == 3");
+    fs::write(dir.join("budget.blood"), bad).expect("over-budget call");
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..Default::default()
+    };
+    let report = port_package(SourceLang::Blood, &dir, &dir.with_extension("negative"), &opts)
+        .expect("negative package");
+    let run = report.slime_check.expect("checked test");
+    assert!(run.check_ok);
+    assert_eq!(run.tests_failed, 1);
+}
+
+#[test]
+fn blood_record_update_preserves_base_once_and_respects_source_order() {
+    let dir = source_tree("updates", &[
+        ("package.blood", "Package { name: \"updates\", caps: [] }\n"),
+        ("update.blood", r#"namespace updates
+@derive(Copy)
+pub struct Point { pub x: i32 = 7, pub y: i32 = 30 }
+priv fn tick(mut n: i32) -> i32 { n += 1; n }
+priv fn make(mut n: i32) -> Point { Point { x: 9, y: tick(mut n) } }
+test "update" {
+    let n = 0
+    let p = Point { x: tick(mut n), ..make(mut n) }
+    assert n == 2
+    assert p.x == 1 && p.y == 2
+}
+"#),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_numeric_input_distinguishes_malformed_from_ieee_values() {
+    let dir = source_tree("numeric", &[
+        ("package.blood", "Package { name: \"numeric\", caps: [] }\n"),
+        ("numeric.blood", r#"namespace numeric
+priv fn parse(text: str) -> f32 {
+    try { std.num.parse_f32(text)? } catch { std.Malformed { .. } => 88.0f32 }
+}
+test "IEEE and complete token" {
+    assert !std.f32.is_finite(parse("-1e60"))
+    assert !std.f32.is_finite(parse("+NaN"))
+    assert !std.f32.is_finite(parse("-Infinity"))
+    assert parse(".") == 88.0f32 && parse(" 1") == 88.0f32
+    assert parse("1.e5") == 100000.0f32
+    assert parse("-.5") == -0.5f32
+}
+"#),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}

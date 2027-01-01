@@ -1,0 +1,9 @@
+fn size(fail: bool) -> usize {
+    let word: Result<String, String> = if fail { Err(String.from("discard")) } else { Ok(String.from("")) }
+    let chosen = word.unwrap_or(String.from("🍀"))
+    chosen.len()
+}
+fn main() {
+    assert size(false) == 0usize
+    assert size(true) == 4usize
+}

@@ -4,6 +4,8 @@ pub mod comments;
 mod emit;
 pub mod emit_expr;
 mod emit_item;
+mod glob_cycles;
+mod layout;
 pub mod index;
 pub mod json;
 pub mod keywords;
@@ -337,6 +339,7 @@ fn translate_source_with_context(
         0
     };
 
+    if source.contains("size_of") || macros_expanded > 0 { layout::fold(&mut file.items); }
     emit_parsed_file(
         source,
         source_path,
@@ -588,6 +591,7 @@ fn translate_crate_with_active(
                 } else {
                     0
                 };
+                if src.contains("size_of") || expanded > 0 { layout::fold(&mut pf.items); }
                 let mod_dot = module_dot_path_for_rel(&rel);
                 let mod_leaf = mod_dot
                     .rsplit('.')
@@ -627,7 +631,7 @@ fn translate_crate_with_active(
             known_modules.insert(format!("{prefix_dot}._crate_root.{m}"));
         }
     }
-    let sibling_res = plan_sibling_cycle_breaks(
+    let mut sibling_res = plan_sibling_cycle_breaks(
         &expanded_files,
         &crate_index,
         &final_name,
@@ -639,6 +643,15 @@ fn translate_crate_with_active(
     for (mod_rel, prefix_dot, sp) in &submod_plans {
         submod_by_rel.insert(mod_rel.clone(), (prefix_dot.as_str(), sp));
     }
+    let mut glob_imports = BTreeMap::new();
+    for (rel, _, parsed, _) in &expanded_files {
+        let Some(file) = parsed else { continue };
+        if let Some(lines) = compute_super_glob_lines(rel, file, &expanded_files, &submod_by_rel, &known_modules) {
+            glob_imports.insert(rel.clone(), lines);
+        }
+    }
+    let recursive = glob_cycles::plan(&expanded_files, &mut glob_imports, &mut sibling_res, &mut known_modules);
+    let mut shared_sources = BTreeMap::<PathBuf, String>::new();
     // Enrich `crate_index` conservatively with local Cargo path dependency signatures so
     // cross-crate field/method/ref types resolve without guessing (conflicts degrade to `None`).
     let mut emit_index = crate_index.clone();
@@ -740,8 +753,6 @@ fn translate_crate_with_active(
             .get(rel)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let super_glob_lines =
-            compute_super_glob_lines(rel, pf, &expanded_files, &submod_by_rel, &known_modules);
         let Ok(module) = emit_parsed_file(
             src,
             rel,
@@ -757,7 +768,7 @@ fn translate_crate_with_active(
             extra_root_mod_pub,
             extra_sibling_mods,
             extra_header_uses,
-            super_glob_lines.as_deref(),
+            glob_imports.get(rel).map(Vec::as_slice),
             is_root_file,
             &known_modules,
             &dep_names,
@@ -794,7 +805,20 @@ fn translate_crate_with_active(
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&out_path, &module.slime_source)?;
+        if let Some(member) = recursive.get(rel) {
+            let shared = out_path.with_file_name(format!("{}.slime", member.shared));
+            let body = shared_sources.entry(shared).or_default();
+            body.push_str(&module.slime_source);
+            body.push('\n');
+            let exports = member.exports.join(", ");
+            fs::write(&out_path, format!("pub use super.{}.{{{exports}}}\n", member.shared))?;
+            report.slime_loc += 1;
+        } else {
+            fs::write(&out_path, &module.slime_source)?;
+        }
+    }
+    for (path, source) in shared_sources {
+        fs::write(path, source)?;
     }
 
     if let Some(root_mod) = cycle_plan.extracted_module {

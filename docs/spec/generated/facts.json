@@ -1803,6 +1803,13 @@
       "summary": "Distributed gradient response payload length does not match `8 + TOTAL_PARAMS * 16` bytes."
     },
     {
+      "code": "E_BAD_INTRINSIC",
+      "fix": "Check the intrinsic's parameter and result types. HeapAllocs requires () -> u64. If compiling Slime source, report a compiler bug with a minimal reproducer.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "A MIR intrinsic has an invalid signature."
+    },
+    {
       "code": "E_BAD_SHARD_REQ",
       "fix": "Encode header `(step, start, end, extra_iters)` with `start < end`, `extra_iters > 0`, and `TOTAL_PARAMS` float64 weights.",
       "kind": "Internal",

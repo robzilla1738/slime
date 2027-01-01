@@ -2,6 +2,43 @@ use super::*;
 
 impl<'a> MirLowerCtx<'a> {
 
+    // MIR place operands are read when their enclosing instruction executes.
+    // Save the value now if a later expression could change the source first.
+    pub(super) fn capture_value(&self, bc: &mut BodyCtx, value: Operand, span: MirSpan) -> Operand {
+        match &value {
+            Operand::Copy(p) | Operand::Move(p)
+                if !p.is_plain_local() || !bc.func.locals[p.local.index()].is_temporary =>
+            {
+                self.freeze_call_operand(bc, value, span)
+            }
+            _ => value,
+        }
+    }
+
+    pub(super) fn may_change_place(expr: &HirExpr) -> bool {
+        !matches!(expr.kind, HirExprKind::Literal(_)) && !Self::is_pure_place_read(expr)
+    }
+
+    pub(super) fn lower_ordered_values<'e>(
+        &mut self,
+        bc: &mut BodyCtx,
+        elems: impl DoubleEndedIterator<Item = &'e HirExpr> + ExactSizeIterator + Clone,
+        targets: Option<&[Type]>,
+    ) -> Vec<Operand> {
+        let last_effect = elems.clone().rposition(Self::may_change_place).unwrap_or(0);
+        elems.enumerate().map(|(i, expr)| {
+            let span = Self::mir_span(expr.span);
+            let value = if let Some(types) = targets {
+                let op = self.lower_expr_coerced(bc, expr, &types[i], span);
+                t10::mark_moved_expr(bc, expr);
+                op
+            } else {
+                self.lower_expr(bc, expr)
+            };
+            if i < last_effect { self.capture_value(bc, value, span) } else { value }
+        }).collect()
+    }
+
     pub(crate) fn lower_expr_coerced(
         &mut self,
         bc: &mut BodyCtx,
@@ -56,15 +93,7 @@ impl<'a> MirLowerCtx<'a> {
             HirExprKind::Tuple(elems) => {
                 if let Type::Tuple(ts) = target_ty {
                     if ts.len() == elems.len() {
-                        let ops: Vec<Operand> = elems
-                            .iter()
-                            .zip(ts)
-                            .map(|(e, t)| {
-                                let op = self.lower_expr_coerced(bc, e, t, Self::mir_span(e.span));
-                                t10::mark_moved_expr(bc, e);
-                                op
-                            })
-                            .collect();
+                        let ops = self.lower_ordered_values(bc, elems.iter(), Some(ts));
                         let tmp = bc.new_temp(target_ty.clone(), span);
                         bc.emit(Statement::Assign {
                             place: Place::local(tmp),
@@ -1152,18 +1181,7 @@ impl<'a> MirLowerCtx<'a> {
                 v
             };
             if bc.terminated { return Vec::new(); }
-            // Place operands are lazy reads. Freeze the value before a later
-            // initializer can mutate its source or move another field.
-            if matches!(&value, Operand::Copy(p) | Operand::Move(p)
-                if !p.is_plain_local() || !bc.func.locals[p.local.index()].is_temporary)
-            {
-                let span = Self::mir_span(expr.span);
-                let temp = bc.new_temp(self.operand_ty(&bc.func, &value), span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(temp), rvalue: Rvalue::Use(value), span,
-                });
-                value = self.read_place_op(&bc.func, Place::local(temp));
-            }
+            value = self.capture_value(bc, value, Self::mir_span(expr.span));
             slots[index] = Some(value);
         }
         let base_local = if let Some(rest_expr) = rest {

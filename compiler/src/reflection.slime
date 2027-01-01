@@ -1,0 +1,137 @@
+//! Compile-time expansion shared by MIR and C. Descriptors live only while
+//! lowering one iteration, so neither backend allocates descriptor objects.
+
+use crate.instantiate.{Instances, concrete_type}
+use crate.ast.{Ast, ExprKind, ItemKind, NO_NODE}
+use crate.check.{base_type_head, generic_inner, is_copy_primitive, ty_to_str}
+
+pub struct Descriptor {
+    pub binding: String,
+    pub name: String,
+    pub ty: String,
+    pub index: u32,
+    pub start: u32,
+    pub count: u32,
+    pub variant: bool,
+    pub member: usize,
+}
+
+fn binding_index(stack: [Descriptor], name: str) -> Option<usize> {
+    let mut i = stack.len()
+    while i > 0usize {
+        i -= 1usize
+        if stack[i].binding.as_str() == name { return Some(i) }
+    }
+    None
+}
+
+fn find_item(ast: Ast, name: str, variant: bool) -> Option<usize> {
+    let mut ti = 0usize
+    while ti < ast.top_items.len() {
+        let iu = ast.top_items[ti].to_usize()
+        let correct = match ast.items[iu].kind { .Struct => !variant, .Enum => variant, _ => false }
+        if correct && ast.items[iu].name.as_str() == name { return Some(iu) }
+        ti += 1usize
+    }
+    None
+}
+
+pub fn expand_schema(ast: Ast, eu: usize, stack: [Descriptor], instances: Instances, active: u32) -> Option<Vec<Descriptor>> {
+    let iter = ast.exprs[eu].a.to_usize()
+    if iter >= ast.exprs.len() || !match ast.exprs[iter].kind { .Field => true, _ => false } { return None }
+    let base = ast.exprs[iter].a.to_usize()
+    if base >= ast.exprs.len() { return None }
+    let variants = ast.exprs[iter].text == "variants"
+    let base_name = concrete_type(ast, instances, active, ast.exprs[base].text.as_str())
+    let target = base_name.as_str()
+    let (first, count) = match binding_index(stack, target) {
+        Some(k) => {
+            if !stack[k].variant || variants { return None }
+            (stack[k].start, stack[k].count)
+        }
+        None => match find_item(ast, target, variants) {
+            Some(i) => {
+                if ast.items[i].ty_params_len != 0u32 { return None }
+                (ast.items[i].fields_start, ast.items[i].fields_len)
+            }
+            None => return None,
+        },
+    }
+    if count > 1024u32 { return None }
+    let pat = ast.exprs[eu].u32_val.to_usize()
+    let mut out: Vec<Descriptor> = Vec.new()
+    // Consumers pop descriptors in declaration order.
+    let mut i = count
+    while i > 0u32 {
+        i -= 1u32
+        let k = (first + i).to_usize()
+        let binding = ast.pats[pat].name.clone()
+        if variants {
+            out.push(Descriptor {
+                binding: binding, name: ast.variants[k].name.clone(), ty: String.new(), index: i,
+                start: ast.variants[k].fields_start, count: ast.variants[k].fields_len, variant: true, member: k,
+            })
+        } else {
+            out.push(Descriptor {
+                binding: binding, name: ast.fields[k].name.clone(), ty: ty_to_str(ast, ast.fields[k].ty),
+                index: i, start: 0u32, count: 0u32, variant: false, member: k,
+            })
+        }
+    }
+    Some(out)
+}
+
+pub fn projection(ast: Ast, eu: usize, stack: [Descriptor]) -> String {
+    let child = ast.exprs[eu].b.to_usize()
+    if child < ast.exprs.len() {
+        match binding_index(stack, ast.exprs[child].text.as_str()) {
+            Some(i) => return stack[i].name.clone(),
+            None => {}
+        }
+    }
+    ast.exprs[eu].text.clone()
+}
+
+fn copy_field(ast: Ast, ty: str) -> bool {
+    if is_copy_primitive(ty) { return true }
+    if ty.starts_with("Option<") { return copy_field(ast, generic_inner(ty)) }
+    let name = base_type_head(ty)
+    match find_item(ast, name, false) {
+        Some(i) => ast.items[i].is_copy,
+        None => match find_item(ast, name, true) { Some(i) => ast.items[i].is_copy, None => false },
+    }
+}
+
+pub fn property(ast: Ast, eu: usize, stack: [Descriptor]) -> Option<(String, String)> {
+    let receiver = ast.exprs[eu].a.to_usize()
+    if receiver >= ast.exprs.len() || ast.exprs[eu].b != NO_NODE { return None }
+    let i = match binding_index(stack, ast.exprs[receiver].text.as_str()) {
+        Some(k) => k,
+        None => return None,
+    }
+    let field_name = ast.exprs[eu].text.clone()
+    let key = field_name.as_str()
+    if key == "name" { return Some((String.from("str"), stack[i].name.clone())) }
+    if key == "ty" { return Some((String.from("str"), stack[i].ty.clone())) }
+    if key == "index" || key == "field_count" {
+        let mut s = String.new()
+        let n = if key == "index" { stack[i].index } else { stack[i].count }
+        s.push_u64_dec(n.to_u64())
+        return Some((String.from(if stack[i].variant && key == "index" { "u32" } else { "usize" }), s))
+    }
+    let ty = stack[i].ty.as_str()
+    let flag = if stack[i].variant {
+        if key == "is_struct" { ast.variants[stack[i].member].is_struct }
+        else if key == "is_tuple" { ast.variants[stack[i].member].is_tuple }
+        else { return None }
+    } else if key == "is_pub" { ast.fields[stack[i].member].is_pub }
+        else if key == "is_vector" { ty.starts_with("Vec<") }
+        else if key == "is_array" { ty.starts_with("[") && ty.contains(";") }
+        else if key == "is_map" { ty.starts_with("Map<") }
+        else if key == "is_copy" { copy_field(ast, ty) }
+        else if key == "is_option" { ty.starts_with("Option<") }
+        else if key == "is_struct" || key == "is_enum" {
+            match find_item(ast, base_type_head(ty), key == "is_enum") { Some(_) => true, None => false }
+        } else { return None }
+    Some((String.from("bool"), String.from(if flag { "true" } else { "false" })))
+}

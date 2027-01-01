@@ -305,6 +305,9 @@ pub fn render_slime_toml(
     caps: &BTreeSet<String>,
 ) -> String {
     let pkg = sanitize_pkg_name(name);
+    // Go modules and C projects often provide no version. Keep the report
+    // unknown while giving the local-only Slime manifest a valid prerelease.
+    let version = if version == "unknown" { "0.0.0-unversioned" } else { version };
     let mut out = format!(
         "[package]\nname = \"{pkg}\"\nversion = \"{version}\"\nedition = \"0.5\"\n"
     );
@@ -313,7 +316,9 @@ pub fn render_slime_toml(
     }
     if !caps.is_empty() {
         let joined: Vec<String> = caps.iter().map(|c| format!("\"{c}\"")).collect();
-        let _ = writeln!(out, "caps = [{}]", joined.join(", "));
+        // Root permissions belong to the process invocation. Slime derives
+        // requirements from uses clauses and rejects a package-level caps key.
+        let _ = writeln!(out, "# Required capabilities: {}", joined.join(", "));
     }
     out.push('\n');
     if has_main {

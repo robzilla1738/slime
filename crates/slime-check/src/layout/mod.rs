@@ -8,6 +8,7 @@ mod places;
 mod storage;
 
 pub(crate) use aliases::{contains_view, ty_may_contain_fn};
+pub(crate) use cycles::SpecializationFlow;
 pub(crate) use places::{PlacePath, PlaceProj};
 pub(crate) use storage::col_name_sets_overlap;
 

@@ -7,13 +7,21 @@
 
 pub mod ast;
 pub mod emit;
+mod imports;
 pub mod lex;
 pub mod parse;
 
 use crate::{PortError, PortModule, SourceLang};
+use imports::{Exports, Module};
+use std::path::PathBuf;
 
 /// Translates one Blood source file into readable Slime source text.
 pub fn translate(src: &str, path_label: &str, is_test_file: bool) -> Result<PortModule, PortError> {
+    let module = parse_module(src, path_label, is_test_file)?;
+    Ok(module.emit(&Exports::default(), &[]))
+}
+
+fn parse_module(src: &str, path_label: &str, is_test_file: bool) -> Result<Module, PortError> {
     let lexed = lex::tokenize(src).map_err(|(line, message)| PortError::Parse {
         lang: SourceLang::Blood,
         file: path_label.to_owned(),
@@ -26,5 +34,45 @@ pub fn translate(src: &str, path_label: &str, is_test_file: bool) -> Result<Port
         line,
         message,
     })?;
-    Ok(emit::emit_file(&file, lexed.comments, src.len(), path_label, is_test_file))
+    Ok(Module {
+        path: PathBuf::from(path_label),
+        file,
+        comments: lexed.comments,
+        capacity: src.len(),
+        is_test_file,
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct Package(Vec<Module>);
+
+impl Package {
+    pub(crate) fn push(&mut self, src: &str, label: &str, is_test: bool) -> Result<(), PortError> {
+        self.0.push(parse_module(src, label, is_test)?);
+        Ok(())
+    }
+
+    pub(crate) fn emit(self) -> Result<Vec<(PathBuf, PortModule)>, PortError> {
+        // Blood namespaces share all declarations, including private
+        // records, methods, constants and helpers in separate source files.
+        let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for module in &self.0 {
+            groups.entry(module.namespace()).or_default().push(module);
+        }
+        for group in groups.values_mut() {
+            group.sort_by_key(|m| (
+                !m.file.items.iter().any(|item| matches!(item, ast::Item::Fn(f) if f.name == "main")),
+                m.is_test_file,
+                &m.path,
+            ));
+        }
+        let exports = Exports::build(&groups)?;
+        let mut output = Vec::new();
+        for files in groups.into_values() {
+            if let Some((source, siblings)) = files.split_first() {
+                output.push((source.path.clone(), source.emit(&exports, siblings)));
+            }
+        }
+        Ok(output)
+    }
 }

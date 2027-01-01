@@ -4,7 +4,8 @@
 //!
 //! Wire packets use a cleartext transport envelope so loopback UDP tests exercise real
 //! packet framing, loss recovery, reordering, and flow control without claiming audited
-//! TLS 1.3 1-RTT AEAD. Full OpenSSL `SSL_set_quic_method` AEAD protection remains separate.
+//! TLS 1.3 1-RTT AEAD. Keep these simulation packets off public networks. Use the
+//! secure_h3 module for authenticated native QUIC transport.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;

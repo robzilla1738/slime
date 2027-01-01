@@ -1,0 +1,8 @@
+fn sum(xs: [i32]) -> i32 {
+    let mut total = 0i32
+    for i in 0usize..xs.len() { total += xs[i] }
+    total
+}
+test "total with negative" { assert sum([3i32, -7i32, 9i32]) == 5i32 }
+test "total failure" { assert sum([2i32, 1i32]) == 99i32 }
+test "total after failure" { assert sum([11i32, 2i32]) == 13i32 }

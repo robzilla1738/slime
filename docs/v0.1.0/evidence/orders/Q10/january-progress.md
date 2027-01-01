@@ -1,0 +1,349 @@
+# January 1 implementation checks
+
+These staging merges include independent cases. No order is being accepted here. The combined branch starts from the code at `34fcce2f` in [#609](https://github.com/robzilla1738/slime/pull/609). Development and integration are still at `68a02adc`.
+
+| Staged merge | Work | Focused proof and remaining scope |
+| --- | --- | --- |
+| 48023371 | [#610](https://github.com/robzilla1738/slime/pull/610) | [Operand snapshots](operand-order.md) preserve the value before the next side effect. Six failures fixed, seven cases green across VM, JIT and native. |
+| 89e263b1, b6883c4e | [#611](https://github.com/robzilla1738/slime/pull/611), [#617](https://github.com/robzilla1738/slime/pull/617) | [20 caller-buffer libraries](../Q06/README.md). Review found a range sum that failed on an unrelated overflowing prefix. All 6,441 intervals of a 113-element input now agree with the oracle. |
+| a2c0915d, e75c24b4, 13544acc | [#612](https://github.com/robzilla1738/slime/pull/612), [#616](https://github.com/robzilla1738/slime/pull/616), [#618](https://github.com/robzilla1738/slime/pull/618) | [VP8 inter pictures and H.264 I/P](../D09/README.md). The independent AVC client compared 17 additional cropped, two-slice frames with repeated IDR refresh against FFmpeg byte for byte. |
+| 2665eaad, 92ace377 | [#613](https://github.com/robzilla1738/slime/pull/613), [#615](https://github.com/robzilla1738/slime/pull/615) | [Rust](../Z01/README.md) mutually recursive siblings and [other languages](../Z02/README.md) multi-file imports. Review caught Go grouped declarations and verified the fix. 10,812 of 14,390 production functions generate no migration diagnostics, up from 10,637. Whole-package validation remains outstanding. |
+| 366e4e26 | [#614](https://github.com/robzilla1738/slime/pull/614) | [Self-hosting](../Z03/README.md) arithmetic, slices, generic copies and same-named sibling types. Independent review caught an incorrect copy of an owned value. The corrected checker emits E0403. |
+
+## Reproduction
+
+macOS 27.3 arm64, Rust 1.100.1, Python 3.15, LLVM 23, FFmpeg 9.1. The first group ran on 366e4e26 with the stage-two compiler built from b3c63e5d per the Z03 proof. Set Z03_SLIMEC to that executable.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+cargo build --locked --offline -p slime-cli -p slime-migrate -p slime-port
+cargo test --locked --offline -p slime-cli --test operand_order --test operand_order_review
+python3 -B bench/v008/packages/ecosystem_audit.py --slime "$PWD/target/debug/slime" --strict-trusted --json-out target/january-audit.json
+python3 -B tools/spec_facts.py --check
+python3 -B tools/q05/build_offline_help.py --check
+python3 -B - <<'PY'
+import glob, os, subprocess
+for pattern in ('std/*.slime', 'packages/*/src/*.slime', 'examples/*.slime'):
+    files = sorted(glob.glob(pattern))
+    bad = [f for f in files if subprocess.run([os.environ['Z03_SLIMEC'], 'check', f], capture_output=True).returncode]
+    print(pattern, len(files) - len(bad), len(files), bad)
+PY
+```
+
+Both operand tests passed. Package checks and verification passed on 101 manifests (previously 81), including 95 grant-free. All 100 library consumers passed. 98 packages ran 191 tests. Generated spec facts and offline help were current. The self-hosted checker passed 57/57 standard library, 159/172 package and 8/8 example files. The 13 failures span dataframe, dispatch_live, dsp_ring, game_sdk, media, scene_3d and tensor. File checks alone cannot establish executable parity.
+
+The second group used the Slime 0.0.10 seed from 34fcce2f on the pulled 334a20e4 branch with the extra reviewer case included in 13544acc.
+
+```sh
+slime build packages/media/tests/cli --out target/media_cli --target native --offline
+python3 -B packages/media/tests/test_review_avc_refresh.py target/media_cli/media_cli
+python3 -B packages/media/tests/test_h264.py target/media_cli/media_cli
+python3 -B packages/media/tests/test_h264_video.py target/media_cli/media_cli
+```
+
+All 16 intra and 54 video pictures matched, as did the extra 17. Twelve invalid or unsupported samples were rejected. Native development client size was 1,466,856 bytes, up 35,072 bytes. The author measured 12.17 seconds for an uncached build. See the [backlog](../../../QUALIFICATION-BACKLOG.md) for costs and unqualified targets.
+
+## Combined implementation through bba8245a
+
+The first nine submissions above and the following eleven are staged on [jan-progress](https://github.com/robzilla1738/slime/tree/v0.1.0/fix/jan-progress). A staging merge includes independent reviewer tests. It is separate from an acceptance merge. The public integration line has not been advanced by these changes.
+
+| Staged merge | Follow-up | What the checks established |
+| --- | --- | --- |
+| 56749910 and ba44af31 | [#619](https://github.com/robzilla1738/slime/pull/619) and [#626](https://github.com/robzilla1738/slime/pull/626) | [Z02](../Z02/README.md) links shared types through diamond C includes and keeps nonassociative arithmetic grouping. Go indexes UTF-8 bytes. A real Go HTTP ASCII package passes unedited. Blood 0.0.27 supports the separately checked native fixture. Earlier grouped import syntax is an extension. Pinned match and ANSI sources still fail. |
+| 808a9fda and 00fa3721 | [#620](https://github.com/robzilla1738/slime/pull/620) and [#625](https://github.com/robzilla1738/slime/pull/625) | S04 [array select](../S04/array-select.md) and [direct lock](../S04/ticket-lock.md) use compact JIT continuations. Repeated calls, disabled arms, bounded prefixes, timeouts, parent reacquisition and zero retained frame bytes passed. |
+| 094ea4fb and 59fe06a8 | [#621](https://github.com/robzilla1738/slime/pull/621) and [#627](https://github.com/robzilla1738/slime/pull/627) | [Z03](../Z03/README.md) adds projected writes, concrete reflection and generic free functions. Returned for disjoint fields and missing scalar entry results. On resubmission indexed and sibling field updates returned 49 on all three paths. Repeated nested generic calls also matched the seed, interpreted and native paths. |
+| 63d6feae | [#622](https://github.com/robzilla1738/slime/pull/622) | [Z01](../Z01/fixed-layout.md) preserves fixed array sizes. The reviewer caught late imports and wildcard primitive shadowing. All 15 focused checks passed after repair. |
+| a65d8925 and 4261c322 | [#623](https://github.com/robzilla1738/slime/pull/623) and [#629](https://github.com/robzilla1738/slime/pull/629) | [D09](../D09/README.md) reconstructs SILK, CELT, Hybrid and mixed-mode Opus. Independent 13,761-sample SILK comparison reached 55.51 dB. Short stereo CELT frames retained 23,471 samples per channel at 63.23 and 79.85 dB. |
+| 9f221ad4 | [#624](https://github.com/robzilla1738/slime/pull/624) | [Q06](../Q06/grayscale.md) adds ten caller-buffer imaging packages. Independent boundary checks and documentation-only consumers passed. |
+| bba8245a | [#628](https://github.com/robzilla1738/slime/pull/628) | [S05](../S05/protected-h3.md) adds authenticated HTTP/3 and duplex streams on native Rust hosts. Independent HTTP/3-only curl sent and received 15 MiB byte for byte. Host applications must keep the session alive until their peer consumes the response. |
+
+The stage-two compiler at ed01af7c passed all 183 package source checks on 9f221ad4. On 4261c322, 17 paths through the shared media tree report E0401 on the CELT cosine recurrence. Standard library checks remain 57/57 and examples 8/8. The Rust compiler's package audit on 4261c322 passed all 111 manifests and 110 library consumers, with 214 tests and 105 grant-free packages. Counts include fixtures only as specified by the auditor. Repeat the file sweep above with the corresponding Z03 compiler.
+
+```sh
+cargo fetch --locked
+cargo build --locked --offline -p slime-cli -p slime-port -p slime-migrate
+cargo test --offline --locked -p slime-net --test s05_secure_h3 --test h3_metadata_review
+cargo test --locked --offline -p slime-cranelift --test s04_direct_lock --test s04_array_select --test s04_review_jan_select --test s04_review_january_reacquire
+python3 -B bench/v008/packages/ecosystem_audit.py --slime "$PWD/target/debug/slime" --strict-trusted --json-out target/package-summary.json
+python3 -B tools/spec_facts.py --check
+python3 -B tools/q05/build_offline_help.py --check
+python3 -B -m unittest discover -s bench/v010/q09/tests -p 'test_*py' -k inventory
+```
+
+Both inventory checks passed after fetching the locked cross-target dependencies. The first offline run lacked js-sys in the Cargo cache.
+
+## Combined implementation through 4811b083
+
+| Staging merge | Reviewed change | Result |
+| --- | --- | --- |
+| 0655596d | [#630](https://github.com/robzilla1738/slime/pull/630) · [specialization growth](../Z03/generic-growth.md) | The Rust seed diagnoses growing generic recursion. A separate indirect array cycle failed safely while a concrete reset passed. |
+| b872a4e7 | [#631](https://github.com/robzilla1738/slime/pull/631) · [scalar math](../Z03/math.md) | Returned for an unrelated private function overriding a builtin. After correction, both blind examples matched the seed. The CELT checker failures are resolved. |
+| c3f32903 | [#632](https://github.com/robzilla1738/slime/pull/632) · [compiler packaging](../P07/compiler.md) | Returned for symlink discovery. The rebuilt companion linked C and C++ via a symlink on an empty PATH, passed four installation checks and imported six real headers. The measurements predate the final two repairs. |
+| 2952c832 | [#633](https://github.com/robzilla1738/slime/pull/633) · [generic receivers](../Z03/README.md) | All 12 focused tests passed. Repeated integer and boolean receivers printed 42, false and 39 in all three paths. |
+| 014f6f74 | [#634](https://github.com/robzilla1738/slime/pull/634) · [AV1 and AVIF](../D09/README.md) | Lossless still pictures passed all 24 plane comparisons. Three reference alpha cases and four independent narrow or uneven alpha planes matched. Truncated files were rejected without overwriting the previous output. |
+| 4811b083 | [#635](https://github.com/robzilla1738/slime/pull/635) · [series libraries](../Q06/series.md) | Two independent clients covered each library, one from the README alone. Ten examples and 70 generated comparisons passed. |
+
+The combined Darwin arm64 development build passed the following checks. Set Z03_SLIMEC to the stage-two compiler built from 7640dd56 using the Z03 instructions. Repeat the file sweep above with that compiler. It passed 57/57 standard library files, 196/196 package files and 8/8 examples. The independent package audit passed all 121 manifests and 120 library consumers, with 235 tests across 118 packages and 115 grant-free packages. The self-hosted file sweep checks source only. Qualification remains open.
+
+```sh
+cargo build --locked --offline -p slime-cli
+cargo test --locked --offline -p slime-check --test review_array_growth --test generic_growth
+cargo test --locked --offline -p slime-cli --test p07_closure_bind_cli
+python3 -B bench/v008/packages/ecosystem_audit.py --slime "$PWD/target/debug/slime" --strict-trusted --json-out ../jan26.json
+python3 -B tools/spec_facts.py --check
+python3 -B tools/q05/build_offline_help.py --check
+python3 -B -m unittest discover -s bench/v010/q09/tests -p 'test_*py' -k inventory
+python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+```
+
+Additional independent commands on the respective pulled branches, with the test files from the staging merges. Set PREFIX to the rebuilt local compiler installation, MCLI to the native media test client, and SLIME and Z03_SLIMEC to the seed and stage-two compilers.
+
+```sh
+python3 -B tools/toolchain/tests/review_mixed_objects.py "$PREFIX"
+python3 -B tools/toolchain/tests/installed.py "$PREFIX" -v
+python3 -B compiler/tests/generic_receivers.py -v
+"$SLIME" run compiler/tests/review_jan_nested_receiver.slime --no-record
+"$Z03_SLIMEC" run compiler/tests/review_jan_nested_receiver.slime
+"$Z03_SLIMEC" build compiler/tests/review_jan_nested_receiver.slime --rt compiler/rt/slime_selfhost_rt.c -o target/receiver
+target/receiver
+python3 -B packages/media/tests/test_review_avif_edges.py "$MCLI"
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_jan_series.py
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_series_docs_only.py
+```
+
+## Submissions 27 through 34
+
+| Staging merge | Review | What passed |
+| --- | --- | --- |
+| 5c664e98 | [#636](https://github.com/robzilla1738/slime/pull/636) | [Applied receiver patterns](../Z03/impl-target.md) distinguish repeated parameters. Six checker and two lowering tests passed. |
+| 0000ddd0 | [#637](https://github.com/robzilla1738/slime/pull/637) | [Pinned ANSI](../Z02/README.md) preserved 50 functions and 166 comments. All 14 tests passed, plus independent high-lane and offset checks. |
+| 3c1c260a | [#638](https://github.com/robzilla1738/slime/pull/638) | [Suspending lock callbacks](../S04/lock-callback.md) completed timed receives and handled traps. The independent case reached 42 with two coroutines, zero fibers and no retained frame. |
+| 75005f1e | [#639](https://github.com/robzilla1738/slime/pull/639) | [Explicit clock permission](../Z02/test-clock.md) did not override a replay fixture or leak into later test reuse. |
+| 2b606c32 | [#640](https://github.com/robzilla1738/slime/pull/640) | [Quantized AVIF](../D09/README.md) and intra block copy matched libdav1d on 76 pictures and four extra luma patterns. |
+| 6d5ec42b | [#642](https://github.com/robzilla1738/slime/pull/642) | [Go match](../Z02/README.md) passed all ten native tests on both sides. JIT missed the one-second depth bound. Independent byte-slicing cases passed. |
+| 9269d45a | [#643](https://github.com/robzilla1738/slime/pull/643) | [Nominal identities](../Z03/README.md) passed after review found unsupported imported array widths. Both width forms now return 101 on the seed, VM and C paths. |
+| e1e7d199 | [#641](https://github.com/robzilla1738/slime/pull/641) | [Split WebSocket metadata](../Y05/stream.md) passed five stream checks and all 18 review splits. Review caught an orphan continuation and impossible close length. Both now fail closed. |
+
+Run on macOS arm64 with the tools above. Use the local seed for SLIME and the executables in the linked builds for MCLI and Z03_SLIMEC. The independent tests are included in the listed merges. The five CLI targets also passed together at e1e7d199 (9/9).
+
+```sh
+cargo test --locked --offline -p slime-check --test review_matching_pair --test impl_target
+cargo test --locked --offline -p slime-lower --test generic_receiver_target --test s04_review_january_callback
+cargo test --locked --offline -p slime-cli --test clock_review_replay --test clock_grant --test clock_grant_help --test cli_command_goldens --test w2g_s05_r12_y05_e2e
+cargo build --locked --offline -p slime-port
+(cd crates/slime-port/tests/review_lanes && BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=2 blood test)
+target/debug/slime-port pkg blood crates/slime-port/tests/review_lanes -o target/control2 --json
+"$SLIME" test target/control2 --offline --no-record --backend jit
+(cd crates/slime-port/tests/review_utf && GO111MODULE=off go test)
+target/debug/slime-port pkg go crates/slime-port/tests/review_utf -o target/edge --json
+"$SLIME" test target/edge --offline --no-record --backend jit
+python3 -B packages/media/tests/review_quantized_neutral.py "$MCLI"
+python3 -B compiler/tests/review_series_nominal.py "$SLIME" "$Z03_SLIMEC"
+python3 -B runtime/slime-rt-record/tests/test_ws_review_stream.py
+```
+
+### W03 isolation defect before #644 and #647
+
+The step below should be rejected. The VM and JIT produced 441 because each copy saw the previous copy's counter. At e1e7d199 the language body lowered to a loop in `crates/slime-lower/src/calls/direct.rs`. Existing standalone parallel dispatch proofs do not establish equivalent execution of that body.
+
+```sh
+cat >target/counter.slime <<'SLIME'
+@copy
+struct World { score: u64 }
+pub fn capture() -> u64 {
+    let mut count = 0u64
+    let worlds = forks(World { score: 0u64 }, 4u64) |mut world, i| {
+        count += 1u64
+        world.score = count
+    }
+    worlds[0usize].score + worlds[3usize].score * 10u64 + count * 100u64
+}
+SLIME
+"$SLIME" run target/counter.slime --fn capture --backend vm --no-record
+"$SLIME" run target/counter.slime --fn capture --backend jit --no-record
+```
+
+## Changes 35 through 42
+
+| Staged merge | Work | Focused proof and remaining scope |
+| --- | --- | --- |
+| 68336d5a, bc614c79 | #645, #650 [Z03](../Z03/README.md) | Generic named variants and reordered payload fields agree on 72 and 27 in the seed, self-hosted VM and C engine. Review caught a missed 256u8 pattern. The corrected compiler agrees on E0319 and passes the 42-case diagnostic grid. Stages two and three match at 579,720 bytes. |
+| c66e78b6, f44e9357 | #644, #647 [W03 isolation](../W03/isolation.md) and [workers](../W03/worker-map.md) | Parent writes, moves and projected mutations are rejected. Checked ordered copies, nested arrays and empty vector accounting. The plain parallel path leaves borrowing and owned state serial. |
+| 423ec131, 534b691e | #646, #652 [D09](../D09/README.md) | AV1 keyframe streams include multi-tile groups. Cropped 114×78 images with 130 bytes of padding agreed with libdav1d. VP9 profile 0 matched 33 reference pictures plus nine independent odd-sized inputs. Truncation preserves the previous output. Inter pictures remain open for both formats. |
+| d9f9ad3f | #649 [Z02](../Z02/README.md) | Six C PCG functions matched 73 Clang answers on three engines. Two additional private records and a partial initializer matched after repeated calls. Linked suite passed 24/24. Three demo programs still fail to parse. |
+| 4d6c02e7 | #648 [Q06](../Q06/text.md) | Ten new text libraries, 70 oracle comparisons and two independent sets of clients. The combined audit at 534b691e passed 131 manifests, 130 imports and 259 tests. There are 123 top-level packages and 125 grant-free manifests. Nested examples do not establish the 300-package target. |
+
+These are the commands for independent cases, using the same tools and executable variables as above. Run the package audit and the four lowerer targets together at 534b691e. All eight lowerer tests passed. Run other checks with the corresponding branch and its reviewer test files.
+
+```sh
+cargo build --locked --offline -p slime-cli
+python3 -B bench/v008/packages/ecosystem_audit.py --slime "$PWD/target/debug/slime" --strict-trusted --json-out target/jan42.json
+cargo test --offline --locked -p slime-lower --test w03_review_january_map --test forks_parallel --test empty_collection_accounting --test s04_review_january_callback
+cargo test --locked --offline -p slime-check --test w03_review_january_scope --test fork_isolation --test s01_task_semantics
+export SLIMEC_CC=clang SLIME_GRANT_FS_ROOT="$PWD" Z03_SLIMEC="$PWD/target/stage2/slimec"; input=compiler/tests/review_packet_filter.slime
+"$SLIME" run "$input" --no-record
+"$Z03_SLIMEC" run "$input"
+"$Z03_SLIMEC" build "$input" --rt compiler/rt/slime_selfhost_rt.c -o target/probe && target/probe
+python3 -B compiler/tests/review_enum_bounds.py "$SLIME" "$Z03_SLIMEC"
+python3 -B packages/media/tests/test_av1_review_padding.py "$MCLI"
+python3 -B packages/media/tests/review_vp9_ridges.py "$MCLI"
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_jan_text.py
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_text_docs_only.py
+SLIME_BIN="$SLIME" cargo test --offline --locked -p slime-port --test z02_linked_packages
+cargo build --offline --locked -p slime-port
+clang -std=c11 -Wall -Werror -pedantic crates/slime-port/tests/review_counter/counter.c -o target/counter && target/counter
+target/debug/slime-port pkg c crates/slime-port/tests/review_counter -o target/paired --json
+for be in vm jit native; do "$SLIME" run target/paired --backend "$be" --no-record --json; done
+```
+
+## Changes 43 through 50
+
+| Staged merge | Work | Focused proof and remaining scope |
+| --- | --- | --- |
+| 9d72460f | #651 [Z01](../Z01/slice-values.md) | Checked sequence reads agree with Rust on empty and populated inputs. Re-review passed all 23 cases after retaining diagnostics for trait overrides and ambiguous imports. The reviewer added descriptive failure messages at 055f9aa1. |
+| 9e5cf0f4, 325ac398 | #653, #658 [Z03](../Z03/README.md) | Checked integer expressions, array widths, Option and Result propagation, and concrete error conversions. A local binding that shadows a module constant produced 51 and 7. Conditional propagation produced 34, 2 and 26 on seed, VM and C. Ten early-return cases passed. A separate Option.unwrap_or probe exposed an unsupported VM method. Stage two and three match at 613,512 bytes. |
+| a16f6620, 82bdb80f | #654, #656 [D09](../D09/README.md) | VP9 single-reference prediction and WebM playback. Thirty extra scrolling pictures and 17 nonseekable live WebM frames matched FFmpeg. Compound references and more coding modes remain open. |
+| 534c81dc | #655 [S05](../S05/grants.md) | The grant-aware provider passed the independent IPv6 binary echo, exact-port grants, clone lifetime and cancellation cases. All 11 tests and strict scoped Clippy passed. Language bindings and shared accounting with other transports remain open. |
+| 337c3612 | #657 [Z02](../Z02/README.md) | TypeScript block shadowing was flattened incorrectly in the first submission. The correction passed the four independent cases and all 167 original Jest comparisons on the configured ms project. Other project inputs and translation coverage remain open. |
+| 0ae6ca28 | #659 [Q06](../Q06/graphs.md) | Ten new graph libraries, 70 seeded cases, one independent client using only the README for each and an additional review of disconnected components, cycles, scratch contents and extreme weights. |
+
+Run in the corresponding tree with the independent files from the merges. Use the tool setup above, and the pinned ms source and Slime engine in the Z02 proof for MS_PROJECT and TS_SLIME.
+
+```sh
+cargo test --locked --offline -p slime-migrate --test z01_review_checked_sequences --test z01_slice_values --test z01_review_cedar_wave5_adversarial --test z01_closure5_regressions --test z01_round2_regressions
+export SLIMEC_CC=clang SLIME_GRANT_FS_ROOT="$PWD"
+for input in compiler/tests/review_const_scope.slime compiler/tests/review_select_try.slime; do
+  "$SLIME" run "$input" --no-record
+  "$Z03_SLIMEC" run "$input"
+  "$Z03_SLIMEC" build "$input" --rt compiler/rt/slime_selfhost_rt.c -o target/probe && target/probe
+done
+python3 -B compiler/tests/early_returns.py
+python3 -B packages/media/tests/review_scrolling_vp9.py "$MCLI"
+python3 -B packages/media/tests/review_webm_stream.py "$MCLI"
+cargo test --offline --locked -p slime-net --test review_ipv6_granted_h3 --test s05_granted_h3 --test s05_secure_h3
+cargo clippy --locked --offline -p slime-net --no-deps --lib --test s05_granted_h3 --test review_ipv6_granted_h3 -- -D warnings
+cargo build --offline --locked -p slime-port
+(cd crates/slime-port/tests/review_measure && node --input-type=module -e 'import {width,label} from "./src/index.ts"; console.log(width("hello"),width("é🟩"),width(-2.5),label("a"))')
+target/debug/slime-port pkg ts crates/slime-port/tests/review_measure -o target/measure --json
+SLIME_TEXT_DIR="$PWD/std/text" "$SLIME" test target/measure --backend jit --no-record
+SLIME_TEXT_DIR="$PWD/std/text" python3 -B crates/slime-port/tests/compare_ts_project.py "$MS_PROJECT" "$PWD/target/debug/slime-port" "$TS_SLIME"
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_graph_docs.py
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_graph_edges.py
+```
+
+## Changes 51 through 57
+
+| Staged merge | Work | Focused proof and remaining scope |
+| --- | --- | --- |
+| e769daa9, de63df2c | #660, #662 [D09](../D09/README.md) | Five cropped AV1 keyframes in IVF and remuxed WebM matched libdav1d. An audio-first MP4 with 15 fractional-rate AVC frames matched FFmpeg. MP4 sample indexing covers self-contained tracks with one description. Presentation timing, fragmented layouts and additional codecs remain open. |
+| ec91ccaf, 18fc0a3f | #661, #664 [Z03](../Z03/README.md) | Lexical cleanup ran in the same order on success and error as the Rust seed. The previously unsupported conditional Option example now prints 34, 2 and 26. Eleven cleanup and thirteen wrapped-value checks passed. Owned fallback handling in the Rust seed still needs repair. |
+| 53441cd2 | [Combined CI checks](combined-checks.md) | Fixed the cumulative recorder budget and clock fixture Clippy errors. Independent wide counter tests exercise carry, overflow and snapshot flags. Local evidence has its own revisions. Other OS and hardware jobs remain open. |
+| 9a17a009 | #663 [Z02](../Z02/README.md) | Three C demo programs matched 15,036 bytes from Clang on 18 argument vectors for each engine. Five independent native CLI cases cover empty input, Unicode and braces. Opaque process salts are opt-in. The default keeps three address-dependent diagnostics. |
+| c154b1de | [Z01 combined lookups](../Z01/combined-lookups.md) | An older rewrite bypassed the trait dispatch check after integration. Both paths now share one inference and dispatch rule. All 26 combined and two additional independent checks passed. |
+
+Use the seed, stage-two compiler, pinned PCG input and native media client in the linked proofs. Run each independent case on the corresponding staged merge.
+
+```sh
+python3 -B packages/media/tests/review_av1_remux.py "$MCLI"
+python3 -B packages/media/tests/review_mp4_clock.py "$MCLI"
+export SLIMEC_CC=clang SLIME_GRANT_FS_ROOT="$PWD"
+for input in compiler/tests/review_defer_exit.slime compiler/tests/review_option_branches.slime; do
+  "$SLIME" run "$input" --no-record
+  "$Z03_SLIMEC" run "$input"
+  "$Z03_SLIMEC" build "$input" --rt compiler/rt/slime_selfhost_rt.c -o target/probe && target/probe
+done
+python3 -B compiler/tests/scoped_cleanup.py
+python3 -B compiler/tests/wrapped_values.py
+clang -std=c11 -DSLIME_STORE_RECORDING -DSLIME_RECORD_HEAP -Wall -Wextra -Werror -pthread runtime/slime-rt-record/tests/review_wide_snapshot.c runtime/slime-rt-record/slime_record.c -o target/wide && target/wide
+SLIME_BIN="$SLIME" cargo test --locked --offline -p slime-migrate --test review_dispatch_boundaries --test z01_review_checked_sequences --test z01_dispatch_coherence
+cargo build --locked --offline -p slime-port
+python3 -B crates/slime-port/tests/compare_pcg_demos.py "$PCG" "$PWD/target/debug/slime-port" "$TS_SLIME"
+clang -std=c11 -Wall -Werror -pedantic crates/slime-port/tests/review_argv/label.c -o target/ref_label
+target/debug/slime-port pkg c crates/slime-port/tests/review_argv -o target/labels --json
+"$SLIME" build target/labels --target native -o target/output --offline
+python3 - <<'PY'
+import subprocess
+for args in [[], ['--label'], ['--label','slime','  -42x'], ['ß🎲','+0013'], ['{}','0']]:
+    a,b = [subprocess.check_output([exe,*args]) for exe in ['target/ref_label','target/output/review_argv']]
+    assert a == b
+PY
+```
+
+## Staged follow-ups 58–64
+
+- 9c75c5ac [Rust iteration](../Z01/mutable-iteration.md) preserves mutable places, including suffix writes. Ambiguous reversed extension calls still require review.
+- af039691 [owned fallback](../Z03/eager-owned-fallback.md) corrected discarded errors. The nested review program returned 5513 on VM, JIT and native.
+- 9418f88c [#665](https://github.com/robzilla1738/slime/pull/665) adds [ten planning libraries](../Q06/planning.md) with separate edge and documentation clients.
+- 1234d9b6 [self-hosted test execution](../Z03/README.md) ran all three review tests, with two passing and the intended middle failure reported by both compilers. The eight runner checks passed.
+- 8dab7de7 [#666](https://github.com/robzilla1738/slime/pull/666) and 10a356ae [#667](https://github.com/robzilla1738/slime/pull/667) add [HEVC IDR and MP4](../D09/README.md). The first seven-frame review had 31,174 wrong bytes. Per-unit quantizers fixed it. A separate 322×194 wavefront clip with six frames and interleaved audio matched FFmpeg.
+- b655873e [binary64 references](../Z02/scalar64.md) passed 130 comparisons per engine and independent subnormal cases. Self-hosted unsigned 128-bit arithmetic remains open.
+
+Same macOS arm64 environment and optimized seed as above. Use the indicated review checkout for each proof. The combined build at 8dab7de7 passed 31 tests across the selected targets. At b655873e all 151 manifests checked and verified, 145 required no grants and 304 package tests passed. The catalog and help checks passed. Strict Clippy reported 17 unwrap calls in the new owned fallback test, returned to its author. These runs cover the named revisions only.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+cargo build --offline --locked -p slime-cli
+SLIME_BIN="$PWD/target/debug/slime" cargo test --offline --locked -p slime-migrate --test z01_mutable_iteration --test review_mutable_slots --test review_dispatch_boundaries --test z01_updates --test z01_review_checked_sequences --test z01_slice_values --test z01_dispatch_coherence -p slime-lower --test eager_owned_fallback
+for be in vm jit native; do target/debug/slime run crates/slime-lower/tests/review_nested_eager.slime --backend "$be" --json --no-record; done
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_planning_edges.py
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_planning_docs.py
+export SLIMEC_CC=clang SLIME_GRANT_FS_ROOT="$PWD" Z03_SLIMEC="$PWD/target/stage2/slimec"
+"$SLIME" test compiler/tests/review_test_loop.slime --no-record --json
+"$Z03_SLIMEC" test compiler/tests/review_test_loop.slime --json
+python3 -B compiler/tests/stage_testing.py
+"$SLIME" build packages/media/tests/cli --out target/media_cli --target native --offline
+MCLI="$PWD/target/media_cli/media_cli"
+python3 -B packages/media/tests/review_hevc_crops.py "$MCLI"
+python3 -B packages/media/tests/test_hevc.py "$MCLI"
+python3 -B packages/media/tests/review_hevc_mux.py "$MCLI"
+python3 -B packages/media/tests/test_hevc_mp4.py "$MCLI"
+for be in vm jit; do target/debug/slime test std/tests/review_subnormal_cubes.slime --no-record --backend "$be"; done
+SLIME_BIN="$PWD/target/debug/slime" python3 -B crates/slime-stdlib/tests/test_scalar64.py
+python3 -B tools/spec_facts.py --check
+python3 -B tools/q05/build_offline_help.py --check
+python3 -B bench/v008/packages/ecosystem_audit.py --slime "$PWD/target/debug/slime" --strict-trusted --json-out ../j63.json
+cargo clippy --offline --locked --workspace --all-targets --keep-going -- -D warnings
+```
+
+## Staged follow-ups 65–70
+
+- bec4a4e5 and cfe8ea06 [self-hosted methods and wide integers](../Z03/README.md) passed independent signed saturation, full-width product, 128-bit quotient and remainder checks on the Rust seed, self-hosted VM and generated C. The 57 standard files now check, including the exact math library. That count describes checking, not execution of every test.
+- 6ea5b455 resolves all 17 Clippy diagnostics in the new test. The five allocator and ownership cases passed again. The independent empty-string and multibyte result ran on VM, JIT and native. Strict workspace Clippy passed in 38.28 seconds.
+- bdd33ff1 [#668](https://github.com/robzilla1738/slime/pull/668) adds [ten wire formats](../Q06/wire-formats.md). Ten independent documentation consumers and ten additional boundary clients passed. The branch inventory reached 161 manifests including 155 without grants.
+- 60ee858c [heap activity](../Z02/heap-observation.md) passed four-engine observations and 13 MIR checks. Independent repeated vector allocations counted across returns on VM, JIT and native. Counts describe a backend execution context, with concurrent attribution open.
+- a629dcc1 [#669](https://github.com/robzilla1738/slime/pull/669) adds [Main profile AVC CABAC](../D09/README.md). The 15-picture 214×122 three-slice clip with audio matched FFmpeg. The valid Main fixture now checks exact pixels and its truncated form remains a negative case. Existing AVC and HEVC checks passed.
+
+Use each reviewed branch with its new review files and the same macOS arm64 toolchain. The self-hosted VM and generated C use a locally rebuilt stage two for each revision.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export SLIMEC_CC=clang SLIME_GRANT_FS_ROOT="$PWD" Z03_SLIMEC="$PWD/target/stage2/slimec"
+mkdir -p target/seed target/stage2
+"$SLIME" build compiler/src/main.slime --target native --release -o target/seed
+target/seed/main build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o target/stage2/slimec
+for input in compiler/tests/review_wrapping_signs.slime compiler/tests/review_wide_quotient.slime; do
+  "$SLIME" run "$input" --no-record
+  "$Z03_SLIMEC" run "$input"
+  "$Z03_SLIMEC" build "$input" --rt compiler/rt/slime_selfhost_rt.c -o target/probe && target/probe
+done
+python3 -B compiler/tests/numeric_methods.py
+python3 -B compiler/tests/wide_unsigned.py
+cargo clippy --offline --locked --workspace --all-targets --keep-going -- -D warnings
+cargo test --offline --locked -p slime-lower --test eager_owned_fallback
+cargo build --locked --offline -p slime-cli
+export SLIME_BIN="$PWD/target/debug/slime"
+for be in vm jit native; do
+  "$SLIME_BIN" run crates/slime-lower/tests/review_eager_empty.slime --backend "$be" --no-record
+  "$SLIME_BIN" run crates/slime-cli/tests/review_alloc_lifetime.slime --backend "$be" --no-record
+done
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_wire_formats_docs.py
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_wire_formats_edges.py
+python3 -B crates/slime-cli/tests/heap_allocs.py
+cargo test --locked --offline -p slime-mir --test heap_allocs --test v01_op_table --test review_v01_op_table_adversarial
+"$SLIME" build packages/media/tests/cli --out target/media_cli --target native --offline
+MCLI="$PWD/target/media_cli/media_cli"
+python3 -B packages/media/tests/review_cabac_interleave.py "$MCLI"
+python3 -B packages/media/tests/test_h264_cabac.py "$MCLI"
+python3 -B packages/media/tests/test_h264.py "$MCLI"
+python3 -B packages/media/tests/test_hevc.py "$MCLI"
+```

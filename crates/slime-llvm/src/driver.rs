@@ -88,7 +88,11 @@ fn compile_cr_math_objects_with_cc(
     let mut cr_objs = Vec::with_capacity(cr_sources.len());
     for src in &cr_sources {
         let obj = src.with_extension("o");
-        let mut cc = Command::new(cc_program);
+        let mut cc = if cc_program == "clang" {
+            crate::compiler::command("clang").map_err(CodegenError::new)?
+        } else {
+            Command::new(cc_program)
+        };
         if cc_program == "clang" {
             if let Some(triple) = target_triple {
                 cc.arg("-target").arg(triple);
@@ -939,7 +943,7 @@ fn compile_native_inner(
         }
     };
 
-    let mut clang_cmd = Command::new("clang");
+    let mut clang_cmd = crate::compiler::command("clang").map_err(CodegenError::new)?;
     clang_cmd.envs(sanitize_env_for_repro());
     clang_cmd.args(repro_c_flags(&tmp, debug));
     if is_cross {
@@ -1014,10 +1018,10 @@ fn compile_native_inner(
         && !debug
         && options.opt_level != crate::emit::OptLevel::O0
         && !matches!(options.pgo, crate::profile::PgoMode::Generate)
-        && command_exists("opt");
+        && (Path::new(clang_cmd.get_program()).is_absolute() || command_exists("opt"));
     if release_merge {
         let merged_ll = tmp.join("module.merged.ll");
-        let opt_out = Command::new("opt")
+        let opt_out = crate::compiler::command("opt").map_err(CodegenError::new)?
             .envs(sanitize_env_for_repro())
             .args(["-passes=mergefunc", "-S"])
             .arg(&ll_path)

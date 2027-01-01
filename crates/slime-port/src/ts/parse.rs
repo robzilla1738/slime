@@ -124,6 +124,7 @@ impl<'a> Parser<'a> {
                 && (self.check_sym("=")
                     || self.check_sym(",")
                     || self.check_sym(")")
+                    || self.check_sym("}")
                     || self.check_sym(";")
                     || (!allow_top_brace && self.check_sym("{"))
                     || self.check_sym("=>"))
@@ -173,6 +174,7 @@ impl<'a> Parser<'a> {
                     }
                     out.push_str(s);
                 }
+                TokKind::Template(_) => out.push_str("string"),
                 TokKind::Str(s) => {
                     out.push('"');
                     out.push_str(s);
@@ -185,9 +187,44 @@ impl<'a> Parser<'a> {
         out.trim().to_owned()
     }
 
+    fn parse_named_import(&mut self, exported: bool, line: usize) -> Result<Item, (usize, String)> {
+        self.expect_sym("{")?;
+        let mut names = Vec::new();
+        while !self.check_sym("}") {
+            if self.check_kw("type") && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(id)) if id != "as") {
+                self.pos += 1;
+            }
+            let name = self.expect_ident()?;
+            let alias = if self.eat_kw("as") { Some(self.expect_ident()?) } else { None };
+            names.push((name, alias));
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym("}")?;
+        if exported && !self.check_kw("from") {
+            return Ok(Item::Import("export".to_owned(), line));
+        }
+        if !self.eat_kw("from") {
+            return Err((self.line(), "expected from after import list".to_owned()));
+        }
+        let TokKind::Str(from) = self.cur().kind.clone() else {
+            return Err((self.line(), "expected module specifier".to_owned()));
+        };
+        self.pos += 1;
+        self.eat_sym(";");
+        Ok(Item::NamedImport { from, names, exported, line })
+    }
+
     fn parse_item(&mut self) -> Result<Item, (usize, String)> {
         let line = self.line();
         if self.eat_kw("import") {
+            if self.check_kw("type") && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("{"))) {
+                self.pos += 1;
+            }
+            if self.check_sym("{") {
+                return self.parse_named_import(false, line);
+            }
             let mut summary = String::new();
             while !self.is_eof() && !self.eat_sym(";") {
                 let cur_line = self.line();
@@ -215,7 +252,10 @@ impl<'a> Parser<'a> {
         let is_export = self.eat_kw("export");
         if is_export {
             self.eat_kw("default");
-            if self.check_sym("{") || self.eat_sym("*") {
+            if self.check_sym("{") {
+                return self.parse_named_import(true, line);
+            }
+            if self.eat_sym("*") {
                 while !self.is_eof() && !self.eat_sym(";") {
                     self.pos += 1;
                 }
@@ -231,8 +271,8 @@ impl<'a> Parser<'a> {
         if self.eat_kw("type") {
             return self.parse_type_alias(is_export, line);
         }
-        if self.eat_kw("const") && self.check_kw("enum") {
-            self.pos += 1;
+        if self.check_kw("const") && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(name)) if name == "enum") {
+            self.pos += 2;
             return self.parse_enum(is_export, line);
         }
         if self.eat_kw("enum") {
@@ -244,6 +284,9 @@ impl<'a> Parser<'a> {
         if self.eat_kw("function") {
             self.eat_sym("*");
             return Ok(Item::Fn(self.parse_fn_decl(is_export, is_async, false, None, line)?));
+        }
+        if is_export && (self.check_kw("const") || self.check_kw("let") || self.check_kw("var")) {
+            return Ok(Item::ExportBinding(self.parse_stmt()?));
         }
         Ok(Item::Stmt(self.parse_stmt()?))
     }
@@ -421,13 +464,15 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let body = if self.check_sym("{") {
+        let signature = !self.check_sym("{");
+        let body = if !signature {
             self.parse_block()?
         } else {
             self.eat_sym(";");
             Vec::new()
         };
         Ok(FnDecl {
+            signature,
             is_export,
             is_async,
             is_static,
@@ -507,15 +552,24 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("const") || self.eat_kw("let") || self.eat_kw("var") {
             let is_const = matches!(self.toks.get(self.pos - 1).map(|t| &t.kind), Some(TokKind::Ident(k)) if k == "const");
+            if self.eat_sym("{") {
+                let mut fields = Vec::new();
+                while !self.is_eof() && !self.check_sym("}") {
+                    let field = self.expect_ident()?;
+                    let default = if self.eat_sym("=") { Some(self.parse_assign_expr()?) } else { None };
+                    fields.push((field, default));
+                    if !self.eat_sym(",") { break; }
+                }
+                self.expect_sym("}")?;
+                self.expect_sym("=")?;
+                let source = self.parse_assign_expr()?;
+                self.eat_sym(";");
+                return Ok(Stmt::ObjectBinding(fields, source, line));
+            }
             let name = if matches!(self.cur().kind, TokKind::Ident(_)) {
                 self.expect_ident()?
             } else {
-                if self.check_sym("{") {
-                    self.skip_balanced("{", "}");
-                } else if self.check_sym("[") {
-                    self.skip_balanced("[", "]");
-                }
-                format!("_destr{line}")
+                return Err((line, "expected a binding name or object pattern".into()));
             };
             let ty = if self.eat_sym(":") {
                 Some(self.collect_type_text())
@@ -844,9 +898,13 @@ impl<'a> Parser<'a> {
     fn parse_binop(&mut self, min_prec: u8) -> Result<Expr, (usize, String)> {
         let mut lhs = self.parse_unary()?;
         loop {
+            if self.eat_kw("satisfies") {
+                self.collect_type_text_mode(true);
+                continue;
+            }
             if self.eat_kw("as") {
                 let line = self.line();
-                let ty = self.collect_type_text();
+                let ty = self.collect_type_text_mode(true);
                 lhs = Expr::As(Box::new(lhs), ty, line);
                 continue;
             }
@@ -1101,7 +1159,7 @@ impl<'a> Parser<'a> {
             }
             TokKind::Ident(ref s) if s == "null" || s == "undefined" => {
                 self.pos += 1;
-                Ok(Expr::Null(line))
+                Ok(if s == "null" { Expr::Null(line) } else { Expr::Undefined(line) })
             }
             TokKind::Ident(s) => {
                 self.pos += 1;
@@ -1146,4 +1204,15 @@ fn parse_discriminated_union(rhs: &str) -> Vec<(String, Vec<(String, String)>)> 
         variants.push((t, fields));
     }
     variants
+}
+
+/// Parse an interpolation with the same precedence as a normal TS expression.
+pub(super) fn template_expression(src: &str) -> Result<Expr, (usize, String)> {
+    let lexed = super::lex::tokenize(src)?;
+    let mut p = Parser { toks: &lexed.tokens, pos: 0 };
+    let expr = p.parse_assign_expr()?;
+    if !p.is_eof() {
+        return Err((p.line(), "unexpected template expression suffix".into()));
+    }
+    Ok(expr)
 }

@@ -87,9 +87,10 @@ Commands:
   test TEST.slime --offline --candidate PATH [--json]
   keep TEST.slimecase --out TEST.slime [--max-opens N]
   test <file|pkg> [--sims N] [--watch] [--plan|--reuse|--all [--fresh]] [--filter PAT]... [--backend vm|jit] [--max-steps N] [--jobs N] [--jit-verify] [--gpu-oracle]
-                  [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]
+                  [--fuzz-cases N] [--seed S] [--allow-clock] [--locked] [--offline] [--json]
                                                  Run tests in VM/JIT, GPU oracle, and `forall` properties
                                                  --sims N requires N additional sibling orders per selected plain VM test
+                                                 --allow-clock grants system time to tests without a clock fixture
                                                  --plan predicts reuse and runs all requested tests
                                                  --reuse accepts eligible local VM passes
   build <file|pkg> [--target native|web|web-worklet|clap|c|swift|rust|windows-x86_64-msvc] [--lib] [--window]

@@ -7,6 +7,7 @@
 //! - Seeded bug injection across `stream_parser`, `priority_queue`, and `order_policy`
 //! - Byte-for-byte identical `--release --target web` `.wasm` hashes with/without `forall` & `std/verify.slime`
 
+use slime_lsp::json::{JsonValue, parse_json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -37,19 +38,27 @@ fn run_slime(args: &[&str]) -> Output {
         .expect("run slime binary")
 }
 
-fn extract_json_str(json: &str, key: &str) -> Option<String> {
-    let out = Command::new("python3")
-        .args([
-            "-c",
-            "import json,sys; d=json.loads(sys.argv[1]); k=sys.argv[2]; v=d['tests'][0].get(k); print('' if v is None else v)",
-            json,
-            key,
-        ])
-        .output()
-        .expect("python3");
-    assert!(out.status.success(), "{out:?}\njson: {json}");
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if s.is_empty() { None } else { Some(s) }
+fn named_test<'a>(report: &'a JsonValue, name: &str) -> &'a JsonValue {
+    let mut matches = report
+        .get("tests")
+        .and_then(JsonValue::as_array)
+        .expect("tests array")
+        .iter()
+        .filter(|row| row.get("name").and_then(JsonValue::as_str) == Some(name));
+    let result = matches.next().unwrap_or_else(|| panic!("missing {name}: {report:?}"));
+    assert!(matches.next().is_none(), "duplicate {name}");
+    result
+}
+
+fn failed_property<'a>(report: &'a JsonValue, name: &str) -> (&'a str, f64, &'a str) {
+    let row = named_test(report, name);
+    assert_eq!(row.get("passed"), Some(&JsonValue::Bool(false)), "{name}");
+    let Some(JsonValue::Number(ms)) = row.get("elapsed_ms") else {
+        panic!("no elapsed time for {name}");
+    };
+    let token = row.get("replay_token").and_then(JsonValue::as_str).expect("replay token");
+    let minimal = row.get("counterexample").and_then(JsonValue::as_str).expect("counterexample");
+    (token, *ms, minimal)
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) {
@@ -136,7 +145,8 @@ test "all types" (forall
     assert!(out.status.success(), "stdout: {stdout}\nstderr: {stderr}");
     assert!(stdout.contains("\"forall\":true"), "{stdout}");
     assert!(stdout.contains("\"cases\":64"), "{stdout}");
-    let edges: usize = extract_json_str(&stdout, "edges").unwrap().parse().unwrap();
+    let report = parse_json(&stdout).expect("test report");
+    let edges = named_test(&report, "all types").get("edges").and_then(JsonValue::as_usize).unwrap();
     assert!(edges > 0, "expected branch-edge coverage > 0, got {stdout}");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -204,13 +214,14 @@ test "no min i64" (forall y: i64) {
         ]);
         assert!(!out.status.success(), "expected failure for {filter}");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let token = extract_json_str(&stdout, "replay_token").expect("replay token");
+        let report = parse_json(&stdout).expect("test report");
+        let (token, _, _) = failed_property(&report, filter);
         assert!(token.starts_with("slime-replay-v1:"), "{token}");
 
         let keep = run_slime(&[
             "keep",
             "--replay",
-            &token,
+            token,
             "--file",
             file.to_str().unwrap(),
             "--name",
@@ -281,20 +292,21 @@ fn exit_gate_shrink_and_keep_replay_for_stream_parser_priority_queue_and_order_p
     if enforce_timing {
         assert!(sp_elapsed.as_millis() < 2000, "stream_parser took {sp_elapsed:?}");
     }
-    let sp_ms: f64 = extract_json_str(&sp_stdout, "elapsed_ms").unwrap().parse().unwrap();
+    let report = parse_json(&sp_stdout).expect("stream parser report");
+    let unit = named_test(&report, "count_events matches split and unsplit valid json and rejects invalid");
+    assert_eq!(unit.get("passed"), Some(&JsonValue::Bool(false)));
+    let (sp_tok, sp_ms, sp_min) = failed_property(&report, "prop_split_invariant");
     if enforce_timing {
         assert!(
             sp_ms < 500.0,
             "expected shrink+run < 500 ms, got {sp_ms} ms ({sp_stdout})"
         );
     }
-    let sp_tok = extract_json_str(&sp_stdout, "replay_token").expect("stream_parser replay_token");
-    let sp_min = extract_json_str(&sp_stdout, "counterexample").expect("stream_parser counterexample");
     assert!(sp_min.contains("Usize(3)"), "expected shrunk split=3, got {sp_min}");
     let sp_keep = run_slime(&[
         "keep",
         "--replay",
-        &sp_tok,
+        sp_tok,
         "--file",
         sp_dir.to_str().unwrap(),
         "--name",
@@ -349,15 +361,15 @@ test "prop_min_heap" (forall a: i32, b: i32) {
     let pq_stderr = String::from_utf8_lossy(&pq_out.stderr);
     assert!(!pq_out.status.success(), "priority_queue bug must fail\n{pq_stdout}\n{pq_stderr}");
     assert!(!pq_stdout.trim().is_empty(), "priority_queue compile error:\n{pq_stderr}");
-    let pq_ms: f64 = extract_json_str(&pq_stdout, "elapsed_ms").unwrap().parse().unwrap();
+    let report = parse_json(&pq_stdout).expect("test report");
+    let (pq_tok, pq_ms, _) = failed_property(&report, "prop_min_heap");
     if enforce_timing {
         assert!(pq_ms < 500.0, "expected priority_queue < 500 ms, got {pq_ms} ms");
     }
-    let pq_tok = extract_json_str(&pq_stdout, "replay_token").expect("pq token");
     let pq_keep = run_slime(&[
         "keep",
         "--replay",
-        &pq_tok,
+        pq_tok,
         "--file",
         pq_dir.to_str().unwrap(),
         "--name",
@@ -407,15 +419,14 @@ test "prop_reject_negative" (forall cents: i64) {
     let op_stderr = String::from_utf8_lossy(&op_out.stderr);
     assert!(!op_out.status.success(), "order_policy bug must fail\n{op_stdout}\n{op_stderr}");
     assert!(!op_stdout.trim().is_empty(), "order_policy compile error:\n{op_stderr}");
-    let op_ms: f64 = extract_json_str(&op_stdout, "elapsed_ms").unwrap().parse().unwrap();
+    let report = parse_json(&op_stdout).expect("test report");
+    let (op_tok, op_ms, op_min) = failed_property(&report, "prop_reject_negative");
     assert!(op_ms < 500.0, "expected order_policy < 500 ms, got {op_ms} ms");
-    let op_tok = extract_json_str(&op_stdout, "replay_token").expect("op token");
-    let op_min = extract_json_str(&op_stdout, "counterexample").expect("op min");
     assert!(op_min.contains("-1"), "expected shrunk minimal negative cents, got {op_min}");
     let op_keep = run_slime(&[
         "keep",
         "--replay",
-        &op_tok,
+        op_tok,
         "--file",
         op_dir.to_str().unwrap(),
         "--name",

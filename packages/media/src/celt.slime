@@ -1,0 +1,1029 @@
+//! CELT frequency transform layer of RFC 6716, section 4.3.
+//! Numerical tables from the standard and the 48 kHz reference mode.
+//! See ../OPUS-NOTICE for their attribution.
+use super.opus_range.{Range}
+use super.common.{MediaError, media_err}
+
+const EDGE: [i32; 22] = [
+    0i32, 1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32, 10i32, 12i32, 14i32, 16i32, 20i32, 24i32,
+    28i32, 34i32, 40i32, 48i32, 60i32, 78i32, 100i32,
+]
+const ALLOCATION: [i32; 231] = [
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 90i32, 80i32, 75i32, 69i32, 63i32, 56i32, 49i32, 40i32, 34i32,
+    29i32, 20i32, 18i32, 10i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 110i32, 100i32, 90i32,
+    84i32, 78i32, 71i32, 65i32, 58i32, 51i32, 45i32, 39i32, 32i32, 26i32, 20i32, 12i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 118i32, 110i32, 103i32, 93i32, 86i32, 80i32, 75i32, 70i32, 65i32, 59i32, 53i32, 47i32,
+    40i32, 31i32, 23i32, 15i32, 4i32, 0i32, 0i32, 0i32, 0i32, 126i32, 119i32, 112i32, 104i32, 95i32, 89i32,
+    83i32, 78i32, 72i32, 66i32, 60i32, 54i32, 47i32, 39i32, 32i32, 25i32, 17i32, 12i32, 1i32, 0i32, 0i32,
+    134i32, 127i32, 120i32, 114i32, 103i32, 97i32, 91i32, 85i32, 78i32, 72i32, 66i32, 60i32, 54i32, 47i32, 41i32,
+    35i32, 29i32, 23i32, 16i32, 10i32, 1i32, 144i32, 137i32, 130i32, 124i32, 113i32, 107i32, 101i32, 95i32, 88i32,
+    82i32, 76i32, 70i32, 64i32, 57i32, 51i32, 45i32, 39i32, 33i32, 26i32, 15i32, 1i32, 152i32, 145i32, 138i32,
+    132i32, 123i32, 117i32, 111i32, 105i32, 98i32, 92i32, 86i32, 80i32, 74i32, 67i32, 61i32, 55i32, 49i32, 43i32,
+    36i32, 20i32, 1i32, 162i32, 155i32, 148i32, 142i32, 133i32, 127i32, 121i32, 115i32, 108i32, 102i32, 96i32, 90i32,
+    84i32, 77i32, 71i32, 65i32, 59i32, 53i32, 46i32, 30i32, 1i32, 172i32, 165i32, 158i32, 152i32, 143i32, 137i32,
+    131i32, 125i32, 118i32, 112i32, 106i32, 100i32, 94i32, 87i32, 81i32, 75i32, 69i32, 63i32, 56i32, 45i32, 20i32,
+    200i32, 200i32, 200i32, 200i32, 200i32, 200i32, 200i32, 200i32, 198i32, 193i32, 188i32, 183i32, 178i32, 173i32, 168i32,
+    163i32, 158i32, 153i32, 148i32, 129i32, 104i32,
+]
+const LOG_N: [i32; 21] = [
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 8i32, 8i32, 8i32, 8i32, 16i32, 16i32, 16i32,
+    21i32, 21i32, 24i32, 29i32, 34i32, 36i32,
+]
+const INDEX: [i32; 105] = [
+    -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, 0i32, 0i32, 0i32, 0i32, 41i32, 41i32, 41i32,
+    82i32, 82i32, 123i32, 164i32, 200i32, 222i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 41i32,
+    41i32, 41i32, 41i32, 123i32, 123i32, 123i32, 164i32, 164i32, 240i32, 266i32, 283i32, 295i32, 41i32, 41i32, 41i32,
+    41i32, 41i32, 41i32, 41i32, 41i32, 123i32, 123i32, 123i32, 123i32, 240i32, 240i32, 240i32, 266i32, 266i32, 305i32,
+    318i32, 328i32, 336i32, 123i32, 123i32, 123i32, 123i32, 123i32, 123i32, 123i32, 123i32, 240i32, 240i32, 240i32, 240i32,
+    305i32, 305i32, 305i32, 318i32, 318i32, 343i32, 351i32, 358i32, 364i32, 240i32, 240i32, 240i32, 240i32, 240i32, 240i32,
+    240i32, 240i32, 305i32, 305i32, 305i32, 305i32, 343i32, 343i32, 343i32, 351i32, 351i32, 370i32, 376i32, 382i32, 387i32,
+]
+const CACHE: [i32; 392] = [
+    40i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32,
+    7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32,
+    7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 7i32, 40i32, 15i32, 23i32, 28i32,
+    31i32, 34i32, 36i32, 38i32, 39i32, 41i32, 42i32, 43i32, 44i32, 45i32, 46i32, 47i32, 47i32, 49i32, 50i32,
+    51i32, 52i32, 53i32, 54i32, 55i32, 55i32, 57i32, 58i32, 59i32, 60i32, 61i32, 62i32, 63i32, 63i32, 65i32,
+    66i32, 67i32, 68i32, 69i32, 70i32, 71i32, 71i32, 40i32, 20i32, 33i32, 41i32, 48i32, 53i32, 57i32, 61i32,
+    64i32, 66i32, 69i32, 71i32, 73i32, 75i32, 76i32, 78i32, 80i32, 82i32, 85i32, 87i32, 89i32, 91i32, 92i32,
+    94i32, 96i32, 98i32, 101i32, 103i32, 105i32, 107i32, 108i32, 110i32, 112i32, 114i32, 117i32, 119i32, 121i32, 123i32,
+    124i32, 126i32, 128i32, 40i32, 23i32, 39i32, 51i32, 60i32, 67i32, 73i32, 79i32, 83i32, 87i32, 91i32, 94i32,
+    97i32, 100i32, 102i32, 105i32, 107i32, 111i32, 115i32, 118i32, 121i32, 124i32, 126i32, 129i32, 131i32, 135i32, 139i32,
+    142i32, 145i32, 148i32, 150i32, 153i32, 155i32, 159i32, 163i32, 166i32, 169i32, 172i32, 174i32, 177i32, 179i32, 35i32,
+    28i32, 49i32, 65i32, 78i32, 89i32, 99i32, 107i32, 114i32, 120i32, 126i32, 132i32, 136i32, 141i32, 145i32, 149i32,
+    153i32, 159i32, 165i32, 171i32, 176i32, 180i32, 185i32, 189i32, 192i32, 199i32, 205i32, 211i32, 216i32, 220i32, 225i32,
+    229i32, 232i32, 239i32, 245i32, 251i32, 21i32, 33i32, 58i32, 79i32, 97i32, 112i32, 125i32, 137i32, 148i32, 157i32,
+    166i32, 174i32, 182i32, 189i32, 195i32, 201i32, 207i32, 217i32, 227i32, 235i32, 243i32, 251i32, 17i32, 35i32, 63i32,
+    86i32, 106i32, 123i32, 139i32, 152i32, 165i32, 177i32, 187i32, 197i32, 206i32, 214i32, 222i32, 230i32, 237i32, 250i32,
+    25i32, 31i32, 55i32, 75i32, 91i32, 105i32, 117i32, 128i32, 138i32, 146i32, 154i32, 161i32, 168i32, 174i32, 180i32,
+    185i32, 190i32, 200i32, 208i32, 215i32, 222i32, 229i32, 235i32, 240i32, 245i32, 255i32, 16i32, 36i32, 65i32, 89i32,
+    110i32, 128i32, 144i32, 159i32, 173i32, 185i32, 196i32, 207i32, 217i32, 226i32, 234i32, 242i32, 250i32, 11i32, 41i32,
+    74i32, 103i32, 128i32, 151i32, 172i32, 191i32, 209i32, 225i32, 241i32, 255i32, 9i32, 43i32, 79i32, 110i32, 138i32,
+    163i32, 186i32, 207i32, 227i32, 246i32, 12i32, 39i32, 71i32, 99i32, 123i32, 144i32, 164i32, 182i32, 198i32, 214i32,
+    228i32, 241i32, 253i32, 9i32, 44i32, 81i32, 113i32, 142i32, 168i32, 192i32, 214i32, 235i32, 255i32, 7i32, 49i32,
+    90i32, 127i32, 160i32, 191i32, 220i32, 247i32, 6i32, 51i32, 95i32, 134i32, 170i32, 203i32, 234i32, 7i32, 47i32,
+    87i32, 123i32, 155i32, 184i32, 212i32, 237i32, 6i32, 52i32, 97i32, 137i32, 174i32, 208i32, 240i32, 5i32, 57i32,
+    106i32, 151i32, 192i32, 231i32, 5i32, 59i32, 111i32, 158i32, 202i32, 243i32, 5i32, 55i32, 103i32, 147i32, 187i32,
+    224i32, 5i32, 60i32, 113i32, 161i32, 206i32, 248i32, 4i32, 65i32, 122i32, 175i32, 224i32, 4i32, 67i32, 127i32,
+    182i32, 234i32,
+]
+const CAP: [i32; 168] = [
+    224i32, 224i32, 224i32, 224i32, 224i32, 224i32, 224i32, 224i32, 160i32, 160i32, 160i32, 160i32, 185i32, 185i32, 185i32,
+    178i32, 178i32, 168i32, 134i32, 61i32, 37i32, 224i32, 224i32, 224i32, 224i32, 224i32, 224i32, 224i32, 224i32, 240i32,
+    240i32, 240i32, 240i32, 207i32, 207i32, 207i32, 198i32, 198i32, 183i32, 144i32, 66i32, 40i32, 160i32, 160i32, 160i32,
+    160i32, 160i32, 160i32, 160i32, 160i32, 185i32, 185i32, 185i32, 185i32, 193i32, 193i32, 193i32, 183i32, 183i32, 172i32,
+    138i32, 64i32, 38i32, 240i32, 240i32, 240i32, 240i32, 240i32, 240i32, 240i32, 240i32, 207i32, 207i32, 207i32, 207i32,
+    204i32, 204i32, 204i32, 193i32, 193i32, 180i32, 143i32, 66i32, 40i32, 185i32, 185i32, 185i32, 185i32, 185i32, 185i32,
+    185i32, 185i32, 193i32, 193i32, 193i32, 193i32, 193i32, 193i32, 193i32, 183i32, 183i32, 172i32, 138i32, 65i32, 39i32,
+    207i32, 207i32, 207i32, 207i32, 207i32, 207i32, 207i32, 207i32, 204i32, 204i32, 204i32, 204i32, 201i32, 201i32, 201i32,
+    188i32, 188i32, 176i32, 141i32, 66i32, 40i32, 193i32, 193i32, 193i32, 193i32, 193i32, 193i32, 193i32, 193i32, 193i32,
+    193i32, 193i32, 193i32, 194i32, 194i32, 194i32, 184i32, 184i32, 173i32, 139i32, 65i32, 39i32, 204i32, 204i32, 204i32,
+    204i32, 204i32, 204i32, 204i32, 204i32, 201i32, 201i32, 201i32, 201i32, 198i32, 198i32, 198i32, 187i32, 187i32, 175i32,
+    140i32, 66i32, 40i32,
+]
+const COST: [i32; 24] = [
+    0i32, 8i32, 13i32, 16i32, 19i32, 21i32, 23i32, 24i32, 26i32, 27i32, 28i32, 29i32, 30i32, 31i32, 32i32,
+    32i32, 33i32, 34i32, 34i32, 35i32, 36i32, 36i32, 37i32, 37i32,
+]
+const LAPLACE: [i32; 336] = [
+    72i32, 127i32, 65i32, 129i32, 66i32, 128i32, 65i32, 128i32, 64i32, 128i32, 62i32, 128i32, 64i32, 128i32, 64i32,
+    128i32, 92i32, 78i32, 92i32, 79i32, 92i32, 78i32, 90i32, 79i32, 116i32, 41i32, 115i32, 40i32, 114i32, 40i32,
+    132i32, 26i32, 132i32, 26i32, 145i32, 17i32, 161i32, 12i32, 176i32, 10i32, 177i32, 11i32, 24i32, 179i32, 48i32,
+    138i32, 54i32, 135i32, 54i32, 132i32, 53i32, 134i32, 56i32, 133i32, 55i32, 132i32, 55i32, 132i32, 61i32, 114i32,
+    70i32, 96i32, 74i32, 88i32, 75i32, 88i32, 87i32, 74i32, 89i32, 66i32, 91i32, 67i32, 100i32, 59i32, 108i32,
+    50i32, 120i32, 40i32, 122i32, 37i32, 97i32, 43i32, 78i32, 50i32, 83i32, 78i32, 84i32, 81i32, 88i32, 75i32,
+    86i32, 74i32, 87i32, 71i32, 90i32, 73i32, 93i32, 74i32, 93i32, 74i32, 109i32, 40i32, 114i32, 36i32, 117i32,
+    34i32, 117i32, 34i32, 143i32, 17i32, 145i32, 18i32, 146i32, 19i32, 162i32, 12i32, 165i32, 10i32, 178i32, 7i32,
+    189i32, 6i32, 190i32, 8i32, 177i32, 9i32, 23i32, 178i32, 54i32, 115i32, 63i32, 102i32, 66i32, 98i32, 69i32,
+    99i32, 74i32, 89i32, 71i32, 91i32, 73i32, 91i32, 78i32, 89i32, 86i32, 80i32, 92i32, 66i32, 93i32, 64i32,
+    102i32, 59i32, 103i32, 60i32, 104i32, 60i32, 117i32, 52i32, 123i32, 44i32, 138i32, 35i32, 133i32, 31i32, 97i32,
+    38i32, 77i32, 45i32, 61i32, 90i32, 93i32, 60i32, 105i32, 42i32, 107i32, 41i32, 110i32, 45i32, 116i32, 38i32,
+    113i32, 38i32, 112i32, 38i32, 124i32, 26i32, 132i32, 27i32, 136i32, 19i32, 140i32, 20i32, 155i32, 14i32, 159i32,
+    16i32, 158i32, 18i32, 170i32, 13i32, 177i32, 10i32, 187i32, 8i32, 192i32, 6i32, 175i32, 9i32, 159i32, 10i32,
+    21i32, 178i32, 59i32, 110i32, 71i32, 86i32, 75i32, 85i32, 84i32, 83i32, 91i32, 66i32, 88i32, 73i32, 87i32,
+    72i32, 92i32, 75i32, 98i32, 72i32, 105i32, 58i32, 107i32, 54i32, 115i32, 52i32, 114i32, 55i32, 112i32, 56i32,
+    129i32, 51i32, 132i32, 40i32, 150i32, 33i32, 140i32, 29i32, 98i32, 35i32, 77i32, 42i32, 42i32, 121i32, 96i32,
+    66i32, 108i32, 43i32, 111i32, 40i32, 117i32, 44i32, 123i32, 32i32, 120i32, 36i32, 119i32, 33i32, 127i32, 33i32,
+    134i32, 34i32, 139i32, 21i32, 147i32, 23i32, 152i32, 20i32, 158i32, 25i32, 154i32, 26i32, 166i32, 21i32, 173i32,
+    16i32, 184i32, 13i32, 184i32, 10i32, 150i32, 13i32, 139i32, 15i32, 22i32, 178i32, 63i32, 114i32, 74i32, 82i32,
+    84i32, 83i32, 92i32, 82i32, 103i32, 62i32, 96i32, 72i32, 96i32, 67i32, 101i32, 73i32, 107i32, 72i32, 113i32,
+    55i32, 118i32, 52i32, 125i32, 52i32, 118i32, 52i32, 117i32, 55i32, 135i32, 49i32, 137i32, 39i32, 157i32, 32i32,
+    145i32, 29i32, 97i32, 33i32, 77i32, 40i32,
+]
+const MEANS: [i32; 25] = [
+    103i32, 100i32, 92i32, 85i32, 81i32, 77i32, 72i32, 70i32, 78i32, 75i32, 73i32, 71i32, 78i32, 74i32, 69i32,
+    72i32, 70i32, 74i32, 76i32, 71i32, 60i32, 60i32, 60i32, 60i32, 60i32,
+]
+const MAP: [i32; 32] = [
+    0i32,-1i32,0i32,-1i32,0i32,-1i32,0i32,-1i32,
+    0i32,-1i32,0i32,-2i32,1i32,0i32,1i32,-1i32,
+    0i32,-2i32,0i32,-3i32,2i32,0i32,1i32,-1i32,
+    0i32,-2i32,0i32,-3i32,3i32,0i32,1i32,-1i32,
+]
+
+fn minimum(x: i32, y: i32) -> i32 { if x < y { x } else { y } }
+fn maximum(x: i32, y: i32) -> i32 { if x > y { x } else { y } }
+fn span(band: usize) -> i32 { EDGE[band + 1usize] - EDGE[band] }
+fn power(n: i32) -> i32 { 1i32 << n.to_u32() }
+
+fn laplace(mut r: Range, model: usize) -> i32 {
+    let point = r.peek(32768i32)
+    let mut lo = LAPLACE[model] * 128i32
+    if point < lo { r.consume(0i32, lo, 32768i32); return 0i32 }
+    let decay = LAPLACE[model + 1usize] * 64i32
+    let mut width = ((32736i32 - lo) * (16384i32 - decay) >> 15u32) + 1i32
+    let mut x = 1i32
+    while width > 1i32 && point >= lo + 2i32 * width {
+        lo += 2i32 * width
+        width = ((width - 1i32) * decay >> 14u32) + 1i32
+        x += 1i32
+    }
+    if width == 1i32 {
+        let tail = (point - lo) / 2i32
+        lo += 2i32 * tail
+        x += tail
+    }
+    if point < lo + width { x = -x } else { lo += width }
+    r.consume(lo, minimum(lo + width, 32768i32), 32768i32)
+    x
+}
+
+@copy
+struct Filter {
+    delay: usize,
+    tap: usize,
+    gain: f64,
+}
+
+fn empty_filter() -> Filter { Filter { delay: 15usize, tap: 0usize, gain: 0.0f64 } }
+
+struct Frame {
+    lm: i32,
+    m: i32,
+    channels: i32,
+    start: usize,
+    end: usize,
+    short: bool,
+    filter: Filter,
+    tf: [i32; 21],
+    spread: i32,
+    cap: [i32; 21],
+    threshold: [i32; 21],
+    boost: [i32; 21],
+    tilt: [i32; 21],
+    bits: [i32; 21],
+    fine: [i32; 21],
+    priority: [bool; 21],
+    intensity: usize,
+    dual: bool,
+    coded: usize,
+    balance: i32,
+    reserve: i32,
+}
+
+impl Frame {
+    fn new(lm: i32, channels: i32, start: usize, end: usize) -> Frame {
+        Frame { lm: lm, m: power(lm), channels: channels, start: start, end: end,
+                short: false, filter: empty_filter(), tf: [0i32; 21], spread: 2i32,
+                cap: [0i32; 21], threshold: [0i32; 21], boost: [0i32; 21], tilt: [0i32; 21],
+                bits: [0i32; 21], fine: [0i32; 21], priority: [false; 21],
+                intensity: 0usize, dual: false, coded: end, balance: 0i32, reserve: 0i32 }
+    }
+
+    fn coarse(mut self, mut r: Range, mut energy: [f64; 42]) {
+        let total = r.budget()
+        if self.start == 0usize && r.tell() + 16i32 <= total && r.flag(1i32) {
+            let octave = r.index(6u64).to_i32()
+            self.filter.delay = (power(4i32 + octave) + r.raw(4i32 + octave) - 1i32).to_usize()
+            self.filter.gain = (r.raw(3i32) + 1i32).to_f64() * 0.09375f64
+            let taps = [2i32, 1i32, 0i32]
+            if r.tell() + 2i32 <= total { self.filter.tap = r.icdf(taps, 4i32).to_usize() }
+        }
+        self.short = self.lm != 0i32 && r.tell() + 3i32 <= total && r.flag(3i32)
+        let intra = r.tell() + 3i32 <= total && r.flag(3i32)
+        let alpha = [29440i32,26112i32,21248i32,16384i32]
+        let beta = [30147i32,22282i32,12124i32,6554i32]
+        let prediction = if intra { 0.0f64 } else { alpha[self.lm.to_usize()].to_f64() / 32768.0f64 }
+        let leak = (if intra { 4915i32 } else { beta[self.lm.to_usize()] }).to_f64() / 32768.0f64
+        let base = self.lm.to_usize() * 84usize + (if intra { 42usize } else { 0usize })
+        let mut running = [0.0f64; 2]
+        for i in self.start..self.end {
+            for c in 0usize..self.channels.to_usize() {
+                let left = total - r.tell()
+                let mut delta = -1i32
+                if left >= 15i32 { delta = laplace(mut r, base + 2usize * i) }
+                else if left >= 2i32 {
+                    let pdf = [2i32,1i32,0i32]
+                    let values = [0i32,-1i32,1i32]
+                    delta = values[r.icdf(pdf, 4i32).to_usize()]
+                } else if left >= 1i32 && !r.flag(1i32) { delta = 0i32 }
+                let slot = c * 21usize + i
+                let old = if energy[slot] < -9.0f64 { -9.0f64 } else { energy[slot] }
+                energy[slot] = prediction * old + running[c] + delta.to_f64()
+                running[c] += delta.to_f64() * (1.0f64 - leak)
+            }
+        }
+    }
+
+    fn resolution(mut self, mut r: Range) {
+        let mut p = if self.short { 2i32 } else { 4i32 }
+        let reserved = self.lm > 0i32 && r.tell() + p + 1i32 <= r.budget()
+        let limit = r.budget() - (if reserved { 1i32 } else { 0i32 })
+        let mut current = 0i32
+        let mut changed = 0usize
+        for i in self.start..self.end {
+            if r.tell() + p <= limit && r.flag(p) { current = 1i32 - current }
+            if current != 0i32 { changed = 1usize }
+            self.tf[i] = current
+            p = if self.short { 4i32 } else { 5i32 }
+        }
+        let mut row = self.lm.to_usize() * 8usize + (if self.short { 4usize } else { 0usize })
+        if reserved && MAP[row + changed] != MAP[row + 2usize + changed] && r.flag(1i32) { row += 2usize }
+        for i in self.start..self.end { self.tf[i] = MAP[row + self.tf[i].to_usize()] }
+        let spread = [25i32,23i32,2i32,0i32]
+        if r.tell() + 4i32 <= r.budget() { self.spread = r.icdf(spread, 32i32) }
+    }
+
+    fn boosts(mut self, mut r: Range) {
+        let mut p = 6i32
+        let mut available = r.budget() * 8i32
+        for i in self.start..self.end {
+            let width = span(i) * self.channels * self.m
+            let index = (self.lm * 2i32 + self.channels - 1i32).to_usize() * 21usize + i
+            self.cap[i] = (CAP[index] + 64i32) * width / 4i32
+            let step = minimum(width * 8i32, maximum(48i32, width))
+            let mut logp = p
+            while r.frac() + logp * 8i32 < available && self.boost[i] < self.cap[i] {
+                if !r.flag(logp) { break }
+                self.boost[i] += step
+                available -= step
+                logp = 1i32
+            }
+            if self.boost[i] > 0i32 { p = maximum(2i32, p - 1i32) }
+        }
+        let dist = [126i32,124i32,119i32,109i32,87i32,41i32,19i32,9i32,4i32,2i32,0i32]
+        let trim = if r.frac() + 48i32 <= available { r.icdf(dist, 128i32) } else { 5i32 }
+        for i in self.start..self.end {
+            let n = span(i) * self.m
+            self.threshold[i] = maximum(8i32 * self.channels, 3i32 * n / 2i32)
+            self.tilt[i] = (self.channels * n * (trim - 5i32 - self.lm) * (self.end - i - 1usize).to_i32()) >> 3u32
+            if n == 1i32 { self.tilt[i] -= self.channels * 8i32 }
+        }
+    }
+
+    fn target(self, i: usize, row: usize) -> i32 {
+        if row == 0usize { return 0i32 }
+        let mut v = self.cap[i]
+        if row <= 10usize { v = self.channels * span(i) * self.m * ALLOCATION[21usize * row + i] / 4i32 }
+        if v > 0i32 { v = maximum(0i32, v + self.tilt[i]) }
+        v + self.boost[i]
+    }
+
+    fn interpolate(mut self, row: usize, part: i32) -> i32 {
+        let mut sum = 0i32
+        let mut active = false
+        for j in self.start..self.end {
+            let i = self.start + self.end - 1usize - j
+            let low = self.target(i, row)
+            let mut bits = low + maximum(0i32, self.target(i, row + 1usize) - low) * part / 64i32
+            if bits >= self.threshold[i] { active = true }
+            if !active {
+                bits = if bits >= self.channels * 8i32 { self.channels * 8i32 } else { 0i32 }
+            }
+            self.bits[i] = minimum(bits, self.cap[i])
+            sum += self.bits[i]
+        }
+        sum
+    }
+
+    fn allocate(mut self, mut r: Range) {
+        // All allocations and per-band carry amounts count eighths of a bit.
+        let mut total = maximum(0i32, r.budget() * 8i32 - r.frac() - 1i32)
+        if self.short && self.lm >= 2i32 && total >= (self.lm + 2i32) * 8i32 {
+            self.reserve = 8i32
+            total -= self.reserve
+        }
+        let skip = if total >= 8i32 { 8i32 } else { 0i32 }
+        total -= skip
+        let mut stereo = 0i32
+        let mut dual = 0i32
+        if self.channels == 2i32 && total >= COST[self.end - self.start] {
+            stereo = COST[self.end - self.start]
+            total -= stereo
+            if total >= 8i32 { dual = 8i32; total -= dual }
+        }
+        let mut low = 0usize
+        let mut high = 11usize
+        while high > low + 1usize {
+            let mid = (low + high) / 2usize
+            if self.interpolate(mid, 0i32) > total { high = mid } else { low = mid }
+        }
+        let mut frac = 0i32
+        for b in 0usize..6usize {
+            let step = 32i32 >> b.to_u32()
+            if self.interpolate(low, frac + step) <= total { frac += step }
+        }
+        let mut sum = self.interpolate(low, frac)
+        let mut stop = self.start
+        for i in self.start..self.end { if self.boost[i] > 0i32 { stop = i } }
+        let floor = self.channels * 8i32
+        loop {
+            let i = self.coded - 1usize
+            if i <= stop { total += skip; break }
+            let n = EDGE[self.coded] - EDGE[self.start]
+            let left = total - sum
+            let extra = maximum(0i32, left % n - EDGE[i] + EDGE[self.start])
+            let mut available = self.bits[i] + left / n * span(i) + extra
+            if available >= maximum(self.threshold[i], floor + 8i32) {
+                if r.flag(1i32) { break }
+                available -= 8i32
+                sum += 8i32
+            }
+            sum -= self.bits[i] + stereo
+            if stereo > 0i32 { stereo = COST[i - self.start] }
+            self.bits[i] = if available >= floor { floor } else { 0i32 }
+            sum += self.bits[i] + stereo
+            self.coded -= 1usize
+        }
+        if stereo > 0i32 { self.intensity = self.start + r.index((self.coded + 1usize - self.start).to_u64()).to_usize() }
+        if self.intensity <= self.start { total += dual }
+        else if dual > 0i32 { self.dual = r.flag(1i32) }
+        let n = EDGE[self.coded] - EDGE[self.start]
+        let mut residual = (total - sum) % n
+        for i in self.start..self.coded {
+            let extra = minimum(span(i), residual)
+            self.bits[i] += (total - sum) / n * span(i) + extra
+            residual -= extra
+            self.split_energy(i)
+        }
+        for i in self.coded..self.end {
+            self.fine[i] = self.bits[i] / floor
+            self.priority[i] = self.fine[i] == 0i32
+            self.bits[i] = 0i32
+        }
+    }
+
+    fn split_energy(mut self, i: usize) {
+        let n = span(i) * self.m
+        let c = self.channels
+        let budget = self.bits[i] + self.balance
+        let cap = if n == 1i32 { c * 8i32 } else { self.cap[i] }
+        let mut excess = maximum(0i32, budget - cap)
+        let bits = budget - excess
+        let mut fine = 0i32
+        self.priority[i] = true
+        if n > 1i32 {
+            let mut d = c * n
+            if c == 2i32 && n > 2i32 && !self.dual && i < self.intensity { d += 1i32 }
+            let log = d * (LOG_N[i] + self.lm * 8i32)
+            let mut offset = log / 2i32 - 21i32 * d
+            if n == 2i32 { offset += d * 2i32 }
+            if bits + offset < 16i32 * d { offset += log / 4i32 }
+            else if bits + offset < 24i32 * d { offset += log / 8i32 }
+            fine = maximum(0i32, bits + offset + d * 4i32) / (d * 8i32)
+            fine = minimum(fine, minimum(8i32, bits / (8i32 * c)))
+            self.priority[i] = fine * d * 8i32 >= bits + offset
+        }
+        self.bits[i] = bits - fine * c * 8i32
+        if excess > 0i32 {
+            let added = minimum(8i32 - fine, excess / (8i32 * c))
+            fine += added
+            self.priority[i] = added * c * 8i32 >= excess - self.balance
+            excess -= added * c * 8i32
+        }
+        self.balance = excess
+        self.fine[i] = fine
+    }
+
+    fn fine_energy(self, mut r: Range, mut energy: [f64; 42], final_pass: bool) {
+        let phases = if final_pass { 2usize } else { 1usize }
+        for phase in 0usize..phases {
+            for i in self.start..self.end {
+                let bits = self.fine[i]
+                if final_pass {
+                    if self.priority[i] != (phase == 1usize) || bits >= 8i32 || r.budget() - r.tell() < self.channels { continue }
+                } else if bits == 0i32 { continue }
+                for c in 0usize..self.channels.to_usize() {
+                    let delta = if final_pass {
+                        (r.raw(1i32).to_f64() - 0.5f64) / power(bits + 1i32).to_f64()
+                    } else {
+                        (r.raw(bits).to_f64() + 0.5f64) / power(bits).to_f64() - 0.5f64
+                    }
+                    energy[c * 21usize + i] += delta
+                }
+            }
+        }
+    }
+}
+
+// CWRS unranking. A row contains U(n,k) for k through K+1. The enclosing
+// cache bounds K by 128 and V(n,K) by 2^32 - 1. Walk the recurrence in
+// reverse as each signed coordinate consumes its share of the pulses.
+fn pulses(mut r: Range, mut x: [f64; 176], pos: usize, n: usize, count: usize, blocks: usize, gain: f64) -> i32 {
+    let mut u = [1u64; 130]
+    u[0usize] = 0u64
+    for dim in 1usize..n {
+        let mut old = 0u64
+        for k in 1usize..(count + 2usize) {
+            let v = u[k]
+            u[k] += old + u[k - 1usize]
+            old = v
+        }
+    }
+    let mut rank = r.index(u[count] + u[count + 1usize])
+    let mut left = count
+    let mut energy = 0.0f64
+    let mut mask = 0i32
+    for i in 0usize..n {
+        let negative = rank >= u[left + 1usize]
+        if negative { rank -= u[left + 1usize] }
+        let before = left
+        while u[left] > rank { left -= 1usize }
+        rank -= u[left]
+        let magnitude = (before - left).to_f64()
+        if before != left { mask = mask | power((i * blocks / n).to_i32()) }
+        x[pos + i] = if negative { -magnitude } else { magnitude }
+        energy += magnitude * magnitude
+        if i + 1usize != n {
+            let mut old = 0u64
+            for k in 1usize..(left + 2usize) {
+                let v = u[k]
+                u[k] -= old + u[k - 1usize]
+                old = v
+            }
+        }
+    }
+    let scale = gain / sqrt(energy)
+    for i in pos..(pos + n) { x[i] *= scale }
+    mask
+}
+
+fn rotate(mut x: [f64; 176], pos: usize, n: usize, step: usize, c: f64, s: f64) {
+    for i in 0usize..(n - step + n.saturating_sub(2usize * step)) {
+        let j = pos + (if i < n - step { i } else { n + n - 3usize * step - i - 1usize })
+        let a = x[j]
+        let b = x[j + step]
+        x[j] = c * a - s * b
+        x[j + step] = s * a + c * b
+    }
+}
+
+fn spread_vector(mut x: [f64; 176], pos: usize, n: usize, blocks: usize, count: usize, level: i32) {
+    if 2usize * count >= n || level == 0i32 { return }
+    let factor = 20i32 - 5i32 * level
+    let g = n.to_f64() / (n + factor.to_usize() * count).to_f64()
+    let angle = 0.7853981633974483f64 * g * g
+    let c = cos(angle)
+    let s = sin(angle)
+    let size = n / blocks
+    let mut stride = 1usize
+    while (stride * stride + stride) * blocks + blocks / 4usize < n { stride += 1usize }
+    for block in 0usize..blocks {
+        let start = pos + block * size
+        if size >= 8usize { rotate(mut x, start, size, stride, s, c) }
+        rotate(mut x, start, size, 1usize, c, s)
+    }
+}
+
+fn product(a: i32, b: i32) -> i32 { (a * b + 16384i32) >> 15u32 }
+
+fn cosine(x: i32) -> i32 {
+    let t = (4096i32 + x * x) >> 13u32
+    32768i32 - t + product(t, -7651i32 + product(t, 8277i32 + product(t, -626i32)))
+}
+
+fn log_shape(v: i32) -> i32 {
+    let mut scaled = v
+    let mut exponent = 0i32
+    while scaled < 16384i32 { scaled *= 2i32; exponent -= 2048i32 }
+    exponent + product(scaled, product(scaled, -2597i32) + 7932i32)
+}
+
+@copy
+struct Split {
+    angle: i32,
+    mid: f64,
+    side: f64,
+    delta: i32,
+    invert: bool,
+    cost: i32,
+}
+
+fn theta(mut r: Range, n: i32, bits: i32, cap: i32, blocks: usize, stereo: bool, intensity: bool, remaining: i32) -> Split {
+    let start = r.frac()
+    let pair = stereo && n == 2i32
+    let d = 2i32 * n - (if pair { 2i32 } else { 1i32 })
+    let offset = (cap >> 1u32) - (if pair { 16i32 } else { 4i32 })
+    let budget = minimum(64i32, minimum(bits - cap - 32i32, (bits + d * offset) / d))
+    let mut angle = 0i32
+    let mut invert = false
+    if budget >= 4i32 && !intensity {
+        let exps = [16384i32,17866i32,19483i32,21247i32,23170i32,25267i32,27554i32,30048i32]
+        let steps = exps[(budget % 8i32).to_usize()] >> (14i32 - budget / 8i32).to_u32()
+        let q = (steps + 1i32) & -2i32
+        let half = q / 2i32
+        let mut index = 0i32
+        if stereo && n > 2i32 {
+            let limit = (half + 1i32) * 3i32
+            let x = r.peek(limit + half)
+            if x < limit {
+                index = x / 3i32
+                r.consume(index * 3i32, index * 3i32 + 3i32, limit + half)
+            } else {
+                index = half + 1i32 + x - limit
+                r.consume(x, x + 1i32, limit + half)
+            }
+        } else if stereo || blocks > 1usize {
+            index = r.index((q + 1i32).to_u64()).to_i32()
+        } else {
+            let total = (half + 1i32) * (half + 1i32)
+            let point = r.peek(total)
+            let mut low = 0i32
+            loop {
+                let width = 1i32 + minimum(index, q - index)
+                if low + width > point { r.consume(low, low + width, total); break }
+                low += width
+                index += 1i32
+            }
+        }
+        angle = index * 16384i32 / q
+    } else if stereo && bits > 16i32 && remaining > 16i32 { invert = r.flag(2i32) }
+    let mut a = 32767i32
+    let mut b = 0i32
+    let mut delta = -16384i32
+    if angle == 16384i32 { a = 0i32; b = 32767i32; delta = 16384i32 }
+    else if angle > 0i32 {
+        a = cosine(angle)
+        b = cosine(16384i32 - angle)
+        delta = product((n - 1i32) * 128i32, log_shape(b) - log_shape(a))
+    }
+    Split { angle: angle, mid: a.to_f64() / 32768.0f64, side: b.to_f64() / 32768.0f64,
+            delta: delta, invert: invert, cost: r.frac() - start }
+}
+
+fn next_seed(seed: u32) -> u32 { seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32) }
+
+struct Band {
+    i: usize,
+    spread: i32,
+    remaining: i32,
+    seed: u32,
+    x: [f64; 176],
+    folded: bool,
+    low: [f64; 176],
+}
+
+impl Band {
+    fn partition(mut self, mut r: Range, pos: usize, n: usize, bits: i32, blocks: usize, lm: i32, gain: f64, fill: i32) -> i32 {
+        let base = INDEX[(lm + 1i32).to_usize() * 21usize + self.i].to_usize()
+        let max_q = CACHE[base].to_usize()
+        if lm >= 0i32 && n > 2usize && bits > CACHE[base + max_q] + 12i32 {
+            let half = n / 2usize
+            let depth = lm - 1i32
+            let split = theta(mut r, half.to_i32(), bits, LOG_N[self.i] + 8i32 * depth, blocks, false, false, self.remaining)
+            let b = bits - split.cost
+            self.remaining -= split.cost
+            let mut delta = split.delta
+            if blocks > 1usize && split.angle > 0i32 && split.angle < 16384i32 {
+                if split.angle > 8192i32 { delta -= delta >> (4i32 - depth).to_u32() }
+                else { delta = minimum(0i32, delta + ((half.to_i32() * 8i32) >> (5i32 - depth).to_u32())) }
+            }
+            let a = maximum(0i32, minimum(b, (b - delta) / 2i32))
+            let mut budgets = [a, b - a]
+            let gains = [split.mid, split.side]
+            let parts = (blocks + 1usize) / 2usize
+            let mask = if blocks == 1usize { fill | (fill << 1u32) } else { fill }
+            let mut cm = 0i32
+            let first = if a >= b - a { 0usize } else { 1usize }
+            for j in 0usize..2usize {
+                let id = first ^ j
+                let before = self.remaining
+                let active = if gains[id] == 0.0f64 { 0i32 } else { mask >> (parts * id).to_u32() }
+                let child = self.partition(mut r, pos + id * half, half, budgets[id], parts, depth, gain * gains[id], active)
+                cm = cm | (child << (id * (blocks / 2usize)).to_u32())
+                let available = budgets[id] - (before - self.remaining) - 24i32
+                if j == 0usize && available > 0i32 && gains[1usize - id] > 0.0f64 { budgets[1usize - id] += available }
+            }
+            return cm
+        }
+        let mut q = 0usize
+        let mut cost = 0i32
+        for index in 1usize..(max_q + 1usize) {
+            let next = CACHE[base + index] + 1i32
+            if next > self.remaining || bits - cost <= next - bits { break }
+            cost = next
+            q = index
+        }
+        self.remaining -= cost
+        if q > 0usize {
+            let count = if q < 8usize { q } else { (8usize + q % 8usize) << (q / 8usize - 1usize).to_u32() }
+            let mask = pulses(mut r, mut self.x, pos, n, count, blocks, gain)
+            spread_vector(mut self.x, pos, n, blocks, count, self.spread)
+            return mask
+        }
+        let mask = power(blocks.to_i32()) - 1i32
+        if (mask & fill) == 0i32 {
+            for i in pos..(pos + n) { self.x[i] = 0.0f64 }
+            return 0i32
+        }
+        let mut energy = 0.0f64
+        for i in pos..(pos + n) {
+            self.seed = next_seed(self.seed)
+            let value = if self.folded {
+                self.low[i] + (if self.seed & 32768u32 != 0u32 { 0.00390625f64 } else { -0.00390625f64 })
+            } else {
+                let high = (self.seed >> 20u32).to_i32()
+                (if high >= 2048i32 { high - 4096i32 } else { high }).to_f64()
+            }
+            self.x[i] = value
+            energy += value * value
+        }
+        let scale = if energy > 0.0f64 { gain / sqrt(energy) } else { 0.0f64 }
+        for i in pos..(pos + n) { self.x[i] *= scale }
+        if self.folded { fill & mask } else { mask }
+    }
+}
+
+fn haar(mut x: [f64; 176], n: usize, stride: usize) {
+    for i in 0usize..(n / 2usize) {
+        let j = (i / stride) * 2usize * stride + i % stride
+        let a = x[j]
+        let b = x[j + stride]
+        x[j] = (a + b) * 0.7071067811865476f64
+        x[j + stride] = (a - b) * 0.7071067811865476f64
+    }
+}
+
+fn interleave(mut x: [f64; 176], n: usize, stride: usize, hadamard: bool, reverse: bool) {
+    let order = [1usize,0usize,3usize,0usize,2usize,1usize,7usize,0usize,4usize,3usize,6usize,1usize,5usize,2usize,
+                 15usize,0usize,8usize,7usize,12usize,3usize,11usize,4usize,14usize,1usize,9usize,6usize,13usize,2usize,10usize,5usize]
+    let old = x
+    for i in 0usize..stride {
+        let block = if hadamard { order[stride - 2usize + i] } else { i }
+        for j in 0usize..(n / stride) {
+            let a = j * stride + i
+            let b = block * (n / stride) + j
+            if reverse { x[b] = old[a] } else { x[a] = old[b] }
+        }
+    }
+}
+
+impl Band {
+    fn mono(mut self, mut r: Range, n: usize, bits: i32, blocks: usize, lm: i32, gain: f64, fill: i32, tf: i32) -> i32 {
+        if n == 1usize {
+            self.x[0usize] = 1.0f64
+            if self.remaining >= 8i32 {
+                if r.raw(1i32) != 0i32 { self.x[0usize] = -1.0f64 }
+                self.remaining -= 8i32
+            }
+            return 1i32
+        }
+        let combine = maximum(tf, 0i32)
+        let mut b = blocks
+        let mut occupied = fill
+        for i in 0usize..combine.to_usize() {
+            if self.folded { haar(mut self.low, n, 1usize << i.to_u32()) }
+            let mut mask = 0i32
+            b /= 2usize
+            for j in 0usize..b {
+                if ((occupied >> (2usize * j).to_u32()) & 3i32) != 0i32 { mask = mask | power(j.to_i32()) }
+            }
+            occupied = mask
+        }
+        let mut divide = 0usize
+        while divide.to_i32() < -tf && (n / b) % 2usize == 0usize {
+            if self.folded { haar(mut self.low, n, b) }
+            occupied = occupied | (occupied << b.to_u32())
+            b *= 2usize
+            divide += 1usize
+        }
+        let stride = b << combine.to_u32()
+        if b > 1usize && self.folded { interleave(mut self.low, n, stride, blocks == 1usize, true) }
+        let mut mask = self.partition(mut r, 0usize, n, bits, b, lm, gain, occupied)
+        if b > 1usize { interleave(mut self.x, n, stride, blocks == 1usize, false) }
+        for i in 0usize..divide {
+            b /= 2usize
+            mask = mask | (mask >> b.to_u32())
+            haar(mut self.x, n, b)
+        }
+        for i in 0usize..combine.to_usize() {
+            let mut expanded = 0i32
+            for j in 0usize..b {
+                if (mask & power(j.to_i32())) != 0i32 { expanded = expanded | (3i32 << (2usize * j).to_u32()) }
+            }
+            mask = expanded
+            b *= 2usize
+            haar(mut self.x, n, 1usize << i.to_u32())
+        }
+        mask & (power(blocks.to_i32()) - 1i32)
+    }
+}
+
+struct Spectrum {
+    x: [f64; 1920],
+    norm: [f64; 1920],
+    masks: [i32; 42],
+}
+
+impl Spectrum {
+    fn put(mut self, base: usize, n: usize, x: [f64; 176], fold: bool) {
+        let scale = sqrt(n.to_f64())
+        for i in 0usize..n {
+            self.x[base + i] = x[i]
+            if fold { self.norm[base + i] = x[i] * scale }
+        }
+    }
+
+    fn stereo(mut self, mut band: Band, mut r: Range, base: usize, n: usize, bits: i32, blocks: usize,
+              lm: i32, masks: i32, tf: i32, intensity: bool) -> i32 {
+        let split = theta(mut r, n.to_i32(), bits, LOG_N[band.i] + 8i32 * lm, blocks, true, intensity, band.remaining)
+        let b = bits - split.cost
+        band.remaining -= split.cost
+        let mut cm = 0i32
+        if n == 2usize {
+            let sign_bits = if split.angle > 0i32 && split.angle < 16384i32 { 8i32 } else { 0i32 }
+            let sign = if sign_bits != 0i32 && r.raw(1i32) != 0i32 { -1.0f64 } else { 1.0f64 }
+            band.remaining -= sign_bits
+            cm = band.mono(mut r, n, b - sign_bits, blocks, lm, 1.0f64, masks, tf)
+            let mut p = base
+            let mut q = base + 960usize
+            if split.angle > 8192i32 { p = base + 960usize; q = base }
+            self.put(p, n, band.x, false)
+            for j in 0usize..n { self.norm[base + j] = band.x[j] * sqrt(2.0f64) }
+            self.x[q] = -sign * band.x[1usize]
+            self.x[q + 1usize] = sign * band.x[0usize]
+            for j in 0usize..n { self.x[base + 960usize + j] *= split.side }
+        } else {
+            let first = maximum(0i32, minimum(b, (b - split.delta) / 2i32))
+            let mut budget = [first, b - first]
+            let lead = if first >= b - first { 0usize } else { 1usize }
+            let folded = band.folded
+            for j in 0usize..2usize {
+                let c = lead ^ j
+                let before = band.remaining
+                band.folded = folded && c == 0usize
+                let gain = if c == 0usize { 1.0f64 } else { split.side }
+                let mask = if c == 0usize && split.mid != 0.0f64 { masks } else { 0i32 }
+                cm = cm | band.mono(mut r, n, budget[c], blocks, lm, gain, mask, tf)
+                self.put(base + c * 960usize, n, band.x, c == 0usize)
+                let added = budget[c] - (before - band.remaining) - 24i32
+                if added > 0i32 && j == 0usize && ((c == 0usize && split.side > 0.0f64) || (c == 1usize && split.mid > 0.0f64)) {
+                    budget[1usize - c] += added
+                }
+            }
+        }
+        let mut left = 0.0f64
+        let mut right = 0.0f64
+        for i in base..(base + n) {
+            let x = self.x[i] * split.mid
+            let y = self.x[i + 960usize]
+            left += (x - y) * (x - y)
+            right += (x + y) * (x + y)
+        }
+        for i in base..(base + n) {
+            let x = self.x[i] * split.mid
+            let y = self.x[i + 960usize]
+            if n == 2usize { self.x[i] = x - y; self.x[i + 960usize] = x + y }
+            else if left < 0.0006f64 || right < 0.0006f64 { self.x[i + 960usize] = self.x[i] }
+            else { self.x[i] = (x - y) / sqrt(left); self.x[i + 960usize] = (x + y) / sqrt(right) }
+            if split.invert { self.x[i + 960usize] = -self.x[i + 960usize] }
+        }
+        cm
+    }
+
+    fn decode(mut self, mut r: Range, f: Frame, seed: u32) -> u32 {
+        let blocks = if f.short { f.m.to_usize() } else { 1usize }
+        let mut band = Band { i: 0usize, spread: f.spread, remaining: 0i32, seed: seed, x: [0.0f64; 176],
+                              folded: false, low: [0.0f64; 176] }
+        let mut balance = f.balance
+        let mut fold = 0usize
+        let mut update = true
+        let mut dual = f.dual
+        let start = (EDGE[f.start] * f.m).to_usize()
+        for i in f.start..f.end {
+            let base = (EDGE[i] * f.m).to_usize()
+            let n = (span(i) * f.m).to_usize()
+            let tell = r.frac()
+            if i > f.start { balance -= tell }
+            band.remaining = r.budget() * 8i32 - f.reserve - tell - 1i32
+            band.i = i
+            let mut bits = 0i32
+            if i < f.coded {
+                let share = balance / minimum(3i32, (f.coded - i).to_i32())
+                bits = maximum(0i32, minimum(16383i32, minimum(band.remaining + 1i32, f.bits[i] + share)))
+            }
+            if (base >= n + start || i == f.start + 1usize) && (update || fold == 0usize) { fold = base }
+            if i == f.start + 1usize && n > base - start {
+                for c in 0usize..f.channels.to_usize() {
+                    for j in 0usize..(n - (base - start)) { self.norm[c * 960usize + base + j] = self.norm[c * 960usize + base * 2usize - n + j] }
+                }
+            }
+            if dual && i == f.intensity {
+                dual = false
+                for j in start..base { self.norm[j] = (self.norm[j] + self.norm[j + 960usize]) * 0.5f64 }
+            }
+            band.folded = fold > 0usize && (f.spread != 3i32 || blocks > 1usize || f.tf[i] < 0i32)
+            let low = maximum(start.to_i32(), fold.to_i32() - n.to_i32()).to_usize()
+            let mut masks = [power(blocks.to_i32()) - 1i32; 2]
+            if band.folded {
+                for c in 0usize..f.channels.to_usize() {
+                    masks[c] = 0i32
+                    for j in f.start..i {
+                        if (EDGE[j] * f.m).to_usize() < low + n && (EDGE[j + 1usize] * f.m).to_usize() > low {
+                            masks[c] = masks[c] | self.masks[c * 21usize + j]
+                        }
+                    }
+                }
+                for j in 0usize..n { band.low[j] = self.norm[low + j] }
+            }
+            if f.channels == 2i32 && !dual && n > 1usize {
+                let cm = self.stereo(mut band, mut r, base, n, bits, blocks, f.lm, masks[0usize] | masks[1usize], f.tf[i], i >= f.intensity)
+                self.masks[i] = cm
+                self.masks[21usize + i] = cm
+            } else {
+                for c in 0usize..f.channels.to_usize() {
+                    if c == 1usize && band.folded { for j in 0usize..n { band.low[j] = self.norm[960usize + low + j] } }
+                    let cm = band.mono(mut r, n, bits / f.channels, blocks, f.lm, 1.0f64, masks[c], f.tf[i])
+                    self.masks[21usize * c + i] = cm
+                    self.put(960usize * c + base, n, band.x, true)
+                }
+            }
+            balance += tell + f.bits[i]
+            update = bits > n.to_i32() * 8i32
+        }
+        band.seed
+    }
+}
+
+pub struct CeltDecoder {
+    energy: [f64; 42],
+    last: [f64; 42],
+    older: [f64; 42],
+    seed: u32,
+    overlap: [f64; 240],
+    history: [f64; 2048],
+    cursor: usize,
+    pre: [f64; 2],
+    before: Filter,
+    previous: Filter,
+}
+
+pub fn window(i: usize) -> f64 {
+    let w = sin((i.to_f64() + 0.5f64) * 0.01308996938995747f64)
+    sin(1.5707963267948966f64 * w * w)
+}
+
+// A 120-sample overlap surrounds the flat part of each synthesis block.
+// Evaluate each cosine row with a second-order recurrence.
+fn inverse(spectrum: [f64; 1920], base: usize, stride: usize, mut output: [f64; 2160], start: usize, n: usize) {
+    for j in 0usize..(n + 120usize) {
+        let angle = 3.141592653589793f64 * (n.to_f64() - 59.5f64 + j.to_f64()) / n.to_f64()
+        let step = 2.0f64 * cos(angle)
+        let mut a = cos(angle * 0.5f64)
+        let mut b = a
+        let mut sum = 0.0f64
+        for k in 0usize..n {
+            sum += spectrum[base + k * stride] * b
+            let next = step * b - a
+            a = b
+            b = next
+        }
+        if j < 120usize { sum *= window(j) }
+        if j >= n { sum *= window(n + 119usize - j) }
+        output[start + j] += sum
+    }
+}
+
+impl CeltDecoder {
+    pub fn new() -> CeltDecoder {
+        CeltDecoder { energy: [0.0f64; 42], last: [-28.0f64; 42], older: [-28.0f64; 42],
+                      seed: 0u32, overlap: [0.0f64; 240], history: [0.0f64; 2048], cursor: 0usize,
+                      pre: [0.0f64; 2], before: empty_filter(), previous: empty_filter() }
+    }
+
+    fn denormalize(mut self, mut s: Spectrum, f: Frame, anti: bool, rng: u32, silent: bool) {
+        let mut seed = rng
+        for i in 0usize..21usize {
+            let n = (span(i) * f.m).to_usize()
+            for c in 0usize..2usize {
+                let j = c * 21usize + i
+                if i < f.start || i >= f.end {
+                    self.energy[j] = 0.0f64
+                    self.last[j] = -28.0f64
+                    self.older[j] = -28.0f64
+                    continue
+                }
+                if c == 1usize && f.channels == 1i32 { self.energy[j] = self.energy[i] }
+                if silent { self.energy[j] = -28.0f64 }
+                let base = 960usize * c + (EDGE[i] * f.m).to_usize()
+                if anti && c < f.channels.to_usize() && s.masks[j] != power(f.m) - 1i32 {
+                    let depth = (1i32 + f.bits[i]) / n.to_i32()
+                    let threshold = 0.5f64 * pow(2.0f64, -0.125f64 * depth.to_f64())
+                    let prev = if self.last[j] < self.older[j] { self.last[j] } else { self.older[j] }
+                    let diff = if self.energy[j] > prev { self.energy[j] - prev } else { 0.0f64 }
+                    let mut level = 2.0f64 * pow(2.0f64, -diff)
+                    if f.lm == 3i32 { level *= sqrt(2.0f64) }
+                    level = (if level > threshold { threshold } else { level }) / sqrt(n.to_f64())
+                    for block in 0usize..f.m.to_usize() {
+                        if s.masks[j] & power(block.to_i32()) == 0i32 {
+                            for k in 0usize..span(i).to_usize() {
+                                seed = next_seed(seed)
+                                s.x[base + k * f.m.to_usize() + block] = if seed & 32768u32 != 0u32 { level } else { -level }
+                            }
+                        }
+                    }
+                    let mut sum = 0.0f64
+                    for k in base..(base + n) { sum += s.x[k] * s.x[k] }
+                    if sum > 0.0f64 { for k in base..(base + n) { s.x[k] /= sqrt(sum) } }
+                }
+                if !f.short { self.older[j] = self.last[j]; self.last[j] = self.energy[j] }
+                else if self.energy[j] < self.last[j] { self.last[j] = self.energy[j] }
+                let log = self.energy[j] + MEANS[i].to_f64() / 16.0f64
+                let gain = pow(2.0f64, if log > 32.0f64 { 32.0f64 } else { log }) / 32768.0f64
+                for k in base..(base + n) { s.x[k] *= gain }
+            }
+        }
+    }
+
+    fn comb(self, filter: Filter, c: usize) -> f64 {
+        if filter.gain == 0.0f64 { return 0.0f64 }
+        let taps = [0.306640625f64,0.217041015625f64,0.129638671875f64,
+                    0.4638671875f64,0.26806640625f64,0.0f64,0.7998046875f64,0.10009765625f64,0.0f64]
+        let pos = self.cursor + 1024usize - filter.delay
+        let start = c * 1024usize
+        let mut sum = 0.0f64
+        for k in 0usize..5usize {
+            let d = if k > 2usize { k - 2usize } else { 2usize - k }
+            sum += self.history[start + (pos + 1022usize + k) % 1024usize] * taps[filter.tap * 3usize + d]
+        }
+        filter.gain * sum
+    }
+
+    fn synthesize(mut self, s: Spectrum, f: Frame, channels: usize, mut pcm: Vec<f32>) {
+        let n = 120usize * f.m.to_usize()
+        let stride = if f.short { f.m.to_usize() } else { 1usize }
+        let mut out = [0.0f64; 2160]
+        for c in 0usize..f.channels.to_usize() {
+            for k in 0usize..stride { inverse(s.x, 960usize * c + k, stride, mut out, 1080usize * c + k * n / stride, n / stride) }
+        }
+        for i in 0usize..n {
+            for c in 0usize..channels {
+                let mut sample = out[i]
+                if f.channels == 2i32 {
+                    if channels == 1usize { sample = (sample + out[1080usize + i]) * 0.5f64 }
+                    else if c == 1usize { sample = out[1080usize + i] }
+                }
+                if i < 120usize {
+                    let index = 120usize * c + i
+                    sample += self.overlap[index]
+                    self.overlap[index] = if f.channels == 1i32 { out[n + i] }
+                        else if channels == 1usize { 0.5f64 * (out[n + i] + out[1080usize + n + i]) }
+                        else { out[1080usize * c + n + i] }
+                }
+                if i < 240usize {
+                    let w = window(i % 120usize)
+                    let from = if i < 120usize { self.before } else { self.previous }
+                    let to = if i < 120usize { self.previous } else { f.filter }
+                    sample += (1.0f64 - w * w) * self.comb(from, c) + w * w * self.comb(to, c)
+                } else { sample += self.comb(f.filter, c) }
+                self.history[c * 1024usize + self.cursor] = sample
+                sample += 0.850006103515625f64 * self.pre[c]
+                self.pre[c] = sample
+                pcm.push(sample.to_f32())
+            }
+            self.cursor = (self.cursor + 1usize) % 1024usize
+        }
+        self.before = if f.lm == 0i32 { self.previous } else { f.filter }
+        self.previous = f.filter
+    }
+
+    pub fn decode(mut self, mut r: Range, lm: i32, stereo: bool, start: usize, end: usize,
+                  channels: usize, mut pcm: Vec<f32>) -> Result<(), MediaError> {
+        let mut f = Frame.new(lm, if stereo { 2i32 } else { 1i32 }, start, end)
+        if !stereo {
+            for i in 0usize..21usize {
+                if self.energy[i + 21usize] > self.energy[i] { self.energy[i] = self.energy[i + 21usize] }
+            }
+        }
+        let silent = r.tell() >= r.budget() || (r.tell() == 1i32 && r.flag(15i32))
+        let mut s = Spectrum { x: [0.0f64; 1920], norm: [0.0f64; 1920], masks: [0i32; 42] }
+        let mut anti = false
+        let mut seed = self.seed
+        if !silent {
+            f.coarse(mut r, mut self.energy)
+            f.resolution(mut r)
+            f.boosts(mut r)
+            f.allocate(mut r)
+            f.fine_energy(mut r, mut self.energy, false)
+            seed = s.decode(mut r, f, self.seed)
+            anti = f.reserve > 0i32 && r.raw(1i32) != 0i32
+            f.fine_energy(mut r, mut self.energy, true)
+        }
+        if r.invalid || r.tell() > r.budget() { return Err(media_err(.InvalidData, 0usize, 1080u32)) }
+        self.denormalize(mut s, f, anti, seed, silent)
+        self.synthesize(s, f, channels, mut pcm)
+        self.seed = r.width.to_u32()
+        Ok(())
+    }
+}

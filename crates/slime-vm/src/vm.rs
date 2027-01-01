@@ -151,6 +151,8 @@ impl CollectionTrace {
 #[derive(Default)]
 pub(crate) struct Releases {
     pub(crate) collections: u64,
+    // A zero-capacity owner still appears in logical release traces.
+    pub(crate) backed_collections: u64,
     pub(crate) ids: Vec<CollectionId>,
     pub(crate) heap_ids: Vec<u64>,
 }
@@ -212,8 +214,9 @@ impl Releases {
                     }
                 }
                 Item::Val(value) => match value {
-                    Value::Table(TableInstance { columns, collection_id, .. })
-                    | Value::Columns(ColumnsInstance { columns, collection_id, .. }) => {
+                    Value::Table(TableInstance { columns, capacity, collection_id, .. })
+                    | Value::Columns(ColumnsInstance { columns, capacity, collection_id, .. }) => {
+                        self.backed_collections += u64::from(*capacity != 0);
                         stack.push(Item::Collection(*collection_id));
                         Self::push_columns(columns, &[], &mut |v| stack.push(Item::Val(v)));
                     }
@@ -276,8 +279,9 @@ impl Releases {
                     }
                 }
                 Item::Val(value) => match value {
-                    Value::Table(TableInstance { columns, collection_id, .. })
-                    | Value::Columns(ColumnsInstance { columns, collection_id, .. }) => {
+                    Value::Table(TableInstance { columns, capacity, collection_id, .. })
+                    | Value::Columns(ColumnsInstance { columns, capacity, collection_id, .. }) => {
+                        self.backed_collections += u64::from(capacity != 0);
                         stack.push(Item::Collection(collection_id));
                         let mut generic: Vec<Vec<Value>> = columns
                             .into_iter()
@@ -624,6 +628,7 @@ impl<'m> Vm<'m> {
     ) -> Result<Result<Value, ParkRequest>, VmError> {
         let (dst, next, span) = site;
         match intr {
+            MirIntrinsic::HeapAllocs => Ok(Ok(Value::U64(self.alloc_count))),
             intr @ (MirIntrinsic::ExternCall { .. } | MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } | MirIntrinsic::FatPtrMake { .. } | MirIntrinsic::SharedClone { .. } | MirIntrinsic::SharedDrop { .. } | MirIntrinsic::SharedGet { .. } | MirIntrinsic::SharedNew { .. } | MirIntrinsic::SharedRefCount { .. } | MirIntrinsic::WeakClone { .. } | MirIntrinsic::WeakDowngrade { .. } | MirIntrinsic::WeakDrop { .. } | MirIntrinsic::WeakStrongCount { .. } | MirIntrinsic::WeakUpgrade { .. } | MirIntrinsic::WeakWeakCount { .. }) => self.exec_calls_intrinsic(intr, args, ret_is_ref, span, caps, tracer).map(Ok),
             intr @ (MirIntrinsic::AtomicBoolDrop | MirIntrinsic::AtomicBoolLoad | MirIntrinsic::AtomicBoolNew | MirIntrinsic::AtomicBoolStore | MirIntrinsic::AtomicBoolSwap | MirIntrinsic::AtomicU64CompareExchange | MirIntrinsic::AtomicU64Drop | MirIntrinsic::AtomicU64FetchAdd | MirIntrinsic::AtomicU64Load | MirIntrinsic::AtomicU64New | MirIntrinsic::AtomicU64Store | MirIntrinsic::ChanClose | MirIntrinsic::ChanDrop | MirIntrinsic::ChanNew { .. } | MirIntrinsic::ChanNewRendezvous { .. } | MirIntrinsic::ChanRecv { .. } | MirIntrinsic::ChanRecvState { .. } | MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSelectWait | MirIntrinsic::ChanSend { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::ChanStat | MirIntrinsic::ChanTryRecv { .. } | MirIntrinsic::ChanTrySendOwned { .. } | MirIntrinsic::LockAcquire | MirIntrinsic::LockDrop | MirIntrinsic::LockNew { .. } | MirIntrinsic::LockRelease | MirIntrinsic::LockWith { .. } | MirIntrinsic::NetWait { .. } | MirIntrinsic::ParForReduce { .. } | MirIntrinsic::TaskScopeCancel | MirIntrinsic::TaskScopeJoin | MirIntrinsic::TaskScopeNew | MirIntrinsic::TaskScopeRun { .. } | MirIntrinsic::TaskScopeSetDeadline | MirIntrinsic::TaskScopeSetLimit | MirIntrinsic::TaskScopeStat | MirIntrinsic::TaskSpawn { .. }) => self.exec_conc_intrinsic(intr, args, dst, next, span, caps, tracer),
             intr @ (MirIntrinsic::FAcosF32 | MirIntrinsic::FAcosF64 | MirIntrinsic::FAsinF32 | MirIntrinsic::FAsinF64 | MirIntrinsic::SecretMarkBuf) => self.exec_numeric_intrinsic(intr, args, span, caps, tracer).map(Ok),

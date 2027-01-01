@@ -13,6 +13,8 @@ pub struct LocalInfo {
     pub ty: String,
     /// Number of safe, non-raw Rust `&`/`&mut` reference layers stripped on binding.
     pub safe_ref_depth: usize,
+    /// True for a direct mutable reference parameter, not a mutable local.
+    pub mut_reference: bool,
 }
 
 /// Per-function translation record used for exact coverage reporting.
@@ -32,6 +34,9 @@ pub struct FnRecord {
 
 /// Active emission context shared across item, statement, and expression emitters.
 pub struct Emitter {
+    /// Helpers needed in this module, isolated across nested modules.
+    pub(crate) float_casts: crate::emit_expr::float_cast::FloatCasts,
+    pub(crate) cast_prefix: String,
     /// Output Slime buffer.
     pub out: String,
     /// Current nesting depth (4 spaces per level).
@@ -104,6 +109,8 @@ pub struct Emitter {
     pub dep_names: BTreeSet<String>,
     /// Names declared locally at the top level of the active file (prevents module-shim shadowing).
     pub file_local_names: BTreeSet<String>,
+    /// Potential overrides of standard slice operations before autoderef.
+    pub(crate) dispatch: SequenceDispatch,
     /// External path dependency names referenced via Rust-2018+ `dep::...` without `use dep::...`.
     pub implicit_dep_mods: Vec<String>,
 }
@@ -111,7 +118,17 @@ pub struct Emitter {
 impl Emitter {
     /// Creates an emitter primed with `src` comments.
     pub fn new(src: &str, in_test_context: bool) -> Self {
+        // Reserve a prefix outside source identifiers, including locals and
+        // imported names. A single scan also handles long underscore runs.
+        let mut cast_prefix = String::from("__migrate_trunc");
+        if let Some(longest) = src.split(&cast_prefix).skip(1)
+            .map(|rest| rest.bytes().take_while(|b| *b == b'_').count()).max()
+        {
+            cast_prefix.push_str(&"_".repeat(longest + 1));
+        }
         Self {
+            float_casts: Default::default(),
+            cast_prefix,
             out: String::with_capacity(src.len()),
             indent: 0,
             comments: CommentCursor::scan(src),
@@ -148,6 +165,7 @@ impl Emitter {
             known_modules: BTreeSet::new(),
             dep_names: BTreeSet::new(),
             file_local_names: BTreeSet::new(),
+            dispatch: SequenceDispatch::default(),
             implicit_dep_mods: Vec::new(),
         }
     }
@@ -176,12 +194,23 @@ impl Emitter {
         ty: impl Into<String>,
         safe_ref_depth: usize,
     ) {
+        self.bind_reference(name, ty, safe_ref_depth, false);
+    }
+
+    pub(crate) fn bind_reference(
+        &mut self,
+        name: impl Into<String>,
+        ty: impl Into<String>,
+        safe_ref_depth: usize,
+        mut_reference: bool,
+    ) {
         if let Some(scope) = self.local_types.last_mut() {
             scope.insert(
                 name.into(),
                 LocalInfo {
                     ty: ty.into(),
                     safe_ref_depth,
+                    mut_reference,
                 },
             );
         }
@@ -329,5 +358,56 @@ impl Emitter {
             self.obligations.push(ob);
         }
         prefix
+    }
+}
+
+/// The simplified index drops qualifiers and reference depths. Until there
+/// is full Rust method resolution, an unresolved import can bring a trait
+/// into scope (including as _), or rebind Vec. Inspect block items as well.
+#[derive(Default)]
+pub(crate) struct SequenceDispatch {
+    unresolved: bool,
+    methods: BTreeSet<String>,
+}
+
+impl SequenceDispatch {
+    pub(crate) fn known(&self, method: &syn::Ident) -> bool {
+        !self.unresolved && !self.methods.contains(&method.to_string())
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for SequenceDispatch {
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        fn recognized(tree: &syn::UseTree, prefix: &str) -> bool {
+            match tree {
+                syn::UseTree::Path(path) => {
+                    recognized(&path.tree, &format!("{prefix}{}::", path.ident))
+                }
+                syn::UseTree::Group(group) => group.items.iter().all(|t| recognized(t, prefix)),
+                syn::UseTree::Name(name) => matches!(
+                    (prefix, name.ident.to_string().as_str()),
+                    ("std::vec::" | "alloc::vec::", "Vec")
+                        | ("std::collections::", "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet")
+                        | ("alloc::collections::", "BTreeMap" | "BTreeSet")
+                ),
+                syn::UseTree::Glob(_) | syn::UseTree::Rename(_) => false,
+            }
+        }
+        self.unresolved |= !recognized(&item.tree, "");
+    }
+
+    fn visit_type_path(&mut self, ty: &'ast syn::TypePath) {
+        let path = &ty.path;
+        if path.segments.len() > 1 && path.segments.last().is_some_and(|seg| seg.ident == "Vec") {
+            self.unresolved |= path.segments.len() != 3
+                || !(path.segments[0].ident == "std" || path.segments[0].ident == "alloc")
+                || path.segments[1].ident != "vec";
+        }
+        syn::visit::visit_type_path(self, ty);
+    }
+
+    fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
+        self.methods.insert(item.sig.ident.to_string());
+        syn::visit::visit_trait_item_fn(self, item);
     }
 }

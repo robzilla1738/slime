@@ -5,29 +5,35 @@
 //!   resolve - Multi-file module loading, cycle detection, symbol table
 //!   check   - Static type checking + ownership/borrow checking
 //!   mir     - Typed CFG MIR lowering, verification, and canonical print
+//!   test    - Isolated MIR tests and seeded properties
 //!   run     - Direct MIR execution on the pure-Slime VM interpreter
 //!   emit-c  - Deterministic standalone ISO C11 emission
 //!   build   - Full pipeline -> C11 -> clang native executable
 
 mod token
+mod integer
 mod lexer
 mod ast
 mod parser
 mod resolve
+mod instantiate
 mod check
 mod borrow
+mod reflection
 mod mir
 mod backend_vm
+mod testing
 mod backend_c
 
-use token.{Diag, Edition, push_json_str}
+use token.{Diag, Edition, IntBase, push_json_str, unsigned_magnitude}
 use lexer.{lex_bytes, format_lex_json}
 use parser.{parse_bytes}
 use ast.{format_ast_json}
-use resolve.{resolve_entry}
+use resolve.{resolve_check, resolve_entry}
 use check.{check_program}
 use borrow.{borrow_check_program}
-use mir.{lower_to_mir, verify_mir, format_mir}
+use testing.{run_suite}
+use mir.{lower_program, lower_to_mir, verify_mir, format_mir}
 use backend_vm.{run_mir_main}
 use backend_c.{emit_c_program}
 
@@ -80,7 +86,7 @@ fn bytes_to_str_lossy(src: [u8]) -> String {
 pub fn main() uses { Process, Fs, Console } {
     let argc = Process.arg_count()
     if argc < 3u32 {
-        Console.eprintln("usage: slimec <lex|parse|resolve|check|mir|run|emit-c|build> [--edition 0.4|0.5] [-o <out>] [--rt <path>] <file>")
+        Console.eprintln("usage: slimec <lex|parse|resolve|check|mir|run|test|emit-c|build> [--edition 0.4|0.5] [-o <out>] [--rt <path>] <file>")
         Process.exit(2)
         return
     }
@@ -89,10 +95,35 @@ pub fn main() uses { Process, Fs, Console } {
     let mut file_path = String.new()
     let mut out_path = String.new()
     let mut rt_path = String.from("compiler/rt/slime_selfhost_rt.c")
+    let mut filters: Vec<String> = Vec.new()
+    let mut json = false
+    let mut seed = 0u64
+    let mut cases = 64u64
     let mut idx = 2u32
     while idx < argc {
         let a = Process.arg(idx)
-        if a.as_str() == "--edition" && idx + 1u32 < argc {
+        if cmd == "test" && a == "--json" { json = true }
+        else if cmd == "test" && a == "--no-record" {
+            // The stage VM keeps reports in memory.
+        } else if cmd == "test" && a == "--filter" && idx + 1u32 < argc {
+            idx += 1u32
+            filters.push(Process.arg(idx))
+        } else if cmd == "test" && (a == "--seed" || a == "--fuzz-cases") && idx + 1u32 < argc {
+            idx += 1u32
+            let raw = Process.arg(idx)
+            if raw.len() == 0usize || raw.contains("_") {
+                Console.eprintln("expected unsigned integer"); Process.exit(2); return
+            }
+            let parsed = unsigned_magnitude(IntBase.Decimal, raw.as_str())
+            match parsed {
+                Some(n) => {
+                    if a == "--seed" { seed = n }
+                    else if n > 0u64 { cases = n }
+                    else { Console.eprintln("expected positive case count"); Process.exit(2); return }
+                }
+                None => { Console.eprintln("expected unsigned integer"); Process.exit(2); return }
+            }
+        } else if a.as_str() == "--edition" && idx + 1u32 < argc {
             idx += 1u32
             let ev = Process.arg(idx)
             if ev.as_str() == "0.4" {
@@ -110,6 +141,10 @@ pub fn main() uses { Process, Fs, Console } {
         } else if a.as_str() == "--rt" && idx + 1u32 < argc {
             idx += 1u32
             rt_path = Process.arg(idx)
+        } else if cmd == "test" && (a.starts_with("-") || file_path.len() > 0usize) {
+            Console.eprintln("unexpected test argument")
+            Process.exit(2)
+            return
         } else {
             file_path = a
         }
@@ -167,7 +202,7 @@ pub fn main() uses { Process, Fs, Console } {
         return
     }
     if cs == "check" {
-        let res = resolve_entry(file_path.as_str(), edition)
+        let res = resolve_check(file_path.as_str(), edition)
         let checked = check_program(res)
         let bdiags = borrow_check_program(res, checked)
         let mut all: Vec<Diag> = Vec.new()
@@ -224,7 +259,7 @@ pub fn main() uses { Process, Fs, Console } {
         }
         return
     }
-    if cs == "run" {
+    if cs == "run" || cs == "test" {
         let res = resolve_entry(file_path.as_str(), edition)
         if res.diags.len() > 0usize {
             Console.eprintln(print_diags_json(res.diags.as_slice()).as_str())
@@ -238,11 +273,17 @@ pub fn main() uses { Process, Fs, Console } {
             Process.exit(1)
             return
         }
-        let mm = lower_to_mir(res, checked)
+        let mm = lower_program(res, checked, cs == "test")
         let vdiags = verify_mir(mm)
         if vdiags.len() > 0usize {
             Console.eprintln("MIR verification failed")
             Process.exit(1)
+            return
+        }
+        if cs == "test" {
+            let report = run_suite(mm, file_path.as_str(), filters.as_slice(), cases, seed, json)
+            print(report.text.as_str())
+            if report.failed > 0usize { Process.exit(1) }
             return
         }
         let vr = run_mir_main(mm)
@@ -294,7 +335,7 @@ pub fn main() uses { Process, Fs, Console } {
             }
         }
         let rt_src = bytes_to_str_lossy(rt_bytes.as_slice())
-        let c_src = emit_c_program(res, rt_src.as_str())
+        let c_src = emit_c_program(res, take checked, rt_src.as_str())
         if cs == "emit-c" {
             if out_path.len() > 0usize {
                 match Fs.write_atomic(out_path.as_str(), c_src.as_bytes()) {
@@ -342,6 +383,7 @@ pub fn main() uses { Process, Fs, Console } {
         push_arg_nul(mut args_nul, "-x")
         push_arg_nul(mut args_nul, "c")
         push_arg_nul(mut args_nul, c_path.as_str())
+        push_arg_nul(mut args_nul, "-lm")
         push_arg_nul(mut args_nul, "-o")
         push_arg_nul(mut args_nul, out_path.as_str())
         let cc = match Process.env("SLIMEC_CC") {

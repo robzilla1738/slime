@@ -1,5 +1,8 @@
 //! Rust expression, statement, and pattern emitter targeting Slime Edition 0.5 syntax.
 
+pub(crate) mod float_cast;
+mod mutable_iteration;
+
 use crate::emit::Emitter;
 use crate::keywords::escape_ident;
 use crate::macros::{escape_slime_plain_string, eval_concat_args, parse_format_macro_args, render_slime_format_string};
@@ -436,16 +439,16 @@ impl Emitter {
                     if let Some(ret) = self.index.method_ret(&recv_ty, &escape_ident(&m)) {
                         return Some(ret.to_owned());
                     }
+                    if let Some(elem) = self.lookup_value_type(&recv_ty, mc) {
+                        return Some(format!("Option<{elem}>"));
+                    }
                     if recv_ty.starts_with("Set<") && matches!(m.as_str(), "insert" | "remove") && mc.args.len() == 1 {
                         return Some("bool".to_owned());
                     }
                     if recv_ty.starts_with("Map<") && m == "insert" && mc.args.len() == 2 {
                         return extract_map_val_type(&recv_ty).map(|v| format!("Option<{v}>"));
                     }
-                    if recv_ty.starts_with("Map<")
-                        && matches!(m.as_str(), "get" | "get_mut")
-                        && mc.args.len() == 1
-                    {
+                    if recv_ty.starts_with("Map<") && m == "get_mut" && mc.args.len() == 1 {
                         return extract_map_val_type(&recv_ty).map(|v| format!("Option<{v}>"));
                     }
                     if matches!(recv_ty.as_str(), "str" | "String") {
@@ -926,40 +929,53 @@ impl Emitter {
                     self.flag(code, line, msg);
                 }
                 let mut present = std::collections::BTreeSet::new();
-                let mut fields: Vec<String> = es
-                    .fields
-                    .iter()
-                    .map(|fv| {
-                        let name = match &fv.member {
-                            Member::Named(id) => escape_ident(&id.to_string()),
-                            Member::Unnamed(idx) => format!("_{}", idx.index),
-                        };
-                        present.insert(name.clone());
-                        let val = self.render_expr(&fv.expr);
-                        if fv.colon_token.is_none() {
-                            name
-                        } else {
-                            format!("{name}: {val}")
-                        }
-                    })
-                    .collect();
-                if let Some(rest) = &es.rest {
-                    let rest_s = self.render_expr(rest);
-                    let bare_name = path.rsplit('.').next().unwrap_or(&path);
-                    if is_plain_ident_or_field(rest) {
-                        if let Some(all_fields) = self.index.struct_field_names(bare_name) {
-                            for fname in all_fields {
-                                if !present.contains(fname) {
-                                    fields.push(format!("{fname}: {rest_s}.{fname}"));
-                                }
-                            }
-                        } else {
-                            self.flag("M_STRUCT_UPDATE", line, "struct update syntax `..base` needs explicit field copies in Slime");
-                            fields.push(format!("/* ..{rest_s} */"));
-                        }
+                let mut fields = Vec::new();
+                let mut prelude = String::new();
+                let bare_name = path.rsplit('.').next().unwrap_or(&path);
+                // Slime may elide the base when every field is explicit. Rust
+                // evaluates it last even then. Freeze the inputs if we cannot
+                // prove there is an inherited field, including opaque layouts.
+                let freeze = es.rest.as_ref().is_some_and(|rest| {
+                    !matches!(unwrap_parens(rest), Expr::Path(_))
+                        && !self.index.struct_fields.get(bare_name).is_some_and(|all| all.len() > es.fields.len())
+                });
+                for (i, fv) in es.fields.iter().enumerate() {
+                    let name = match &fv.member {
+                        Member::Named(id) => escape_ident(&id.to_string()),
+                        Member::Unnamed(idx) => format!("_{}", idx.index),
+                    };
+                    present.insert(name.clone());
+                    let value = self.render_expr(&fv.expr);
+                    fields.push(if freeze {
+                        let tmp = self.fresh_slice_tmp(&format!("_update_{i}"), &[]);
+                        prelude.push_str(&format!("let {tmp} = {value}; "));
+                        format!("{name}: {tmp}")
+                    } else if fv.colon_token.is_none() {
+                        name
                     } else {
-                        self.flag("M_STRUCT_UPDATE", line, "struct update syntax `..base` needs explicit field copies in Slime");
-                        fields.push(format!("/* ..{rest_s} */"));
+                        format!("{name}: {value}")
+                    });
+                }
+                if let Some(rest) = &es.rest {
+                    let base = if self.is_default_call(rest) {
+                        format!("{path}.default()")
+                    } else {
+                        self.render_expr(rest)
+                    };
+                    // A field projection can itself contain a call or an index
+                    // with side effects. Only expand a simple variable.
+                    if let (Some(layout), Expr::Path(_)) = (self.index.struct_field_names(bare_name), unwrap_parens(rest)) {
+                        for name in layout {
+                            if !present.contains(name) {
+                                fields.push(format!("{name}: {base}.{name}"));
+                            }
+                        }
+                    } else if freeze {
+                        let tmp = self.fresh_slice_tmp("_update_base", &[]);
+                        fields.push(format!("..{tmp}"));
+                        return format!("{{ {prelude}let {tmp} = {base}; {path} {{ {} }} }}", fields.join(", "));
+                    } else {
+                        fields.push(format!("..{base}"));
                     }
                 }
                 if fields.is_empty() {
@@ -1076,6 +1092,9 @@ impl Emitter {
                     .as_ref()
                     .map(|l| format!("'{}: ", l.name.ident))
                     .unwrap_or_default();
+                if let Some(rendered) = self.mutable_iteration(ef, &label) {
+                    return rendered;
+                }
                 let pat = self.render_pat(&ef.pat);
                 let iter = self.render_for_iter(&ef.expr);
                 self.push_type_scope();
@@ -1817,13 +1836,58 @@ impl Emitter {
             .collect()
     }
 
+    // Rust reborrows an existing mutable reference implicitly only when
+    // the called signature calls for it. Shared and by-value uses differ.
+    fn forward_reborrows(
+        &self,
+        key: (String, String),
+        receiver: bool,
+        raw: &syn::punctuated::Punctuated<Expr, syn::Token![,]>,
+        args: &mut [String],
+    ) {
+        let Some(Some(modes)) = self.index.call_modes.get(&key) else { return };
+        let skip = usize::from(receiver);
+        if modes.len() != raw.len() + skip { return; }
+        for ((expr, arg), needs_mut) in raw.iter().zip(args).zip(&modes[skip..]) {
+            if !needs_mut { continue; }
+            let Expr::Path(path) = unwrap_parens(expr) else { continue };
+            let Some(id) = path.path.get_ident() else { continue };
+            if self.lookup_local_info(&escape_ident(&id.to_string())).is_some_and(|local| local.mut_reference) {
+                arg.insert_str(0, "mut ");
+            }
+        }
+    }
+
+    fn is_default_call(&self, expr: &Expr) -> bool {
+        let Expr::Call(call) = unwrap_parens(expr) else { return false };
+        let Expr::Path(func) = call.func.as_ref() else { return false };
+        if !call.args.is_empty() || func.qself.is_some() {
+            return false;
+        }
+        let mut segments = func.path.segments.iter();
+        segments.next_back().is_some_and(|s| s.ident == "default")
+            && self.index.is_std_default(segments)
+    }
+
     fn render_call(&mut self, ec: &syn::ExprCall) -> String {
         let line = ec.paren_token.span.open().start().line;
-        let args = self.render_call_args(&ec.args);
+        let mut args = self.render_call_args(&ec.args);
 
         if let Expr::Path(ep) = ec.func.as_ref() {
             let segs: Vec<String> = ep.path.segments.iter().map(|s| s.ident.to_string()).collect();
             let joined = segs.join("::");
+            if ep.qself.is_none() {
+                if let Some((name, owners)) = segs.split_last() {
+                    let name = escape_ident(name);
+                    if !owners.is_empty() || self.lookup_local_info(&name).is_none() {
+                        let owner = match owners.last().map(String::as_str) {
+                            Some("Self") => self.self_ty_name.as_deref().unwrap_or("Self"),
+                            other => other.unwrap_or_default(),
+                        };
+                        self.forward_reborrows((owner.to_owned(), name), false, &ec.args, &mut args);
+                    }
+                }
+            }
             // Map well-known Rust constructors onto Slime idioms.
             match joined.as_str() {
                 "String::from" | "std::string::String::from" => {
@@ -1885,7 +1949,76 @@ impl Emitter {
         format!("{callee}({})", args.join(", "))
     }
 
+    /// Inference and rewriting share a dispatch check. In particular a
+    /// range lookup returns a slice, not an element, and an imported trait
+    /// can take precedence over a slice method reached via autoderef.
+    fn lookup_value_type<'a>(&self, ty: &'a str, access: &syn::ExprMethodCall) -> Option<&'a str> {
+        if self.in_unsafe || access.turbofish.is_some() || !self.dispatch.known(&access.method) {
+            return None;
+        }
+        if ty.starts_with("Map<") && access.method == "get" && access.args.len() == 1 {
+            return extract_map_val_type(ty);
+        }
+        let vector = ty.starts_with("Vec<")
+            && !self.index.copy_types.contains_key("Vec")
+            && !self.index.type_aliases.contains_key("Vec");
+        if !vector && !ty.starts_with('[') {
+            return None;
+        }
+        if access.args.is_empty() && (access.method == "first" || access.method == "last") {
+            return extract_elem_type(ty);
+        }
+        if access.method != "get" || access.args.len() != 1 {
+            return None;
+        }
+        let index = unwrap_parens(&access.args[0]);
+        let literal = matches!(index, Expr::Lit(l) if matches!(&l.lit,
+            Lit::Int(n) if n.suffix().is_empty() || n.suffix() == "usize"));
+        if literal || self.infer_simple_expr_type(index)
+            .is_some_and(|ty| self.index.resolve_type_alias(&ty) == "usize")
+        {
+            return extract_elem_type(ty);
+        }
+        None
+    }
+
+    /// Slime's checked access returns a value. A Copy record can still
+    /// implement Clone with observable behavior, so require scalar clones.
+    fn copied_lookup(&mut self, outer: &syn::ExprMethodCall) -> Option<String> {
+        if outer.turbofish.is_some() || !outer.args.is_empty()
+            || !(outer.method == "copied" || outer.method == "cloned")
+        {
+            return None;
+        }
+        let Expr::MethodCall(access) = unwrap_parens(&outer.receiver) else { return None };
+        let ty = self.infer_simple_expr_type(&access.receiver)?;
+        let element = self.lookup_value_type(self.index.resolve_type_alias(&ty), access)?;
+        let element = self.index.resolve_type_alias(element);
+        if !self.is_safe_copy_type(element) || (outer.method == "cloned" && !is_copy_scalar(element)) {
+            return None;
+        }
+        if access.method == "get" {
+            return Some(self.render_expr(&outer.receiver));
+        }
+        let value = self.render_expr(&access.receiver);
+        let value = if needs_parens_for_postfix(&access.receiver) { format!("({value})") } else { value };
+        if access.method == "first" {
+            return Some(format!("{value}.get(0usize)"));
+        }
+        if let Expr::Path(local) = access.receiver.as_ref() {
+            if local.path.get_ident().is_some_and(|id| self.lookup_local_info(&escape_ident(&id.to_string())).is_some()) {
+                return Some(format!("{value}.get({value}.len().saturating_sub(1usize))"));
+            }
+        }
+        // Evaluate the receiver once, even for empty slices.
+        let tmp = self.fresh_slice_tmp("_lookup", &[]);
+        Some(format!("({{ let {tmp} = {value}; {tmp}.get({tmp}.len().saturating_sub(1usize)) }})"))
+    }
+
     fn render_method_call(&mut self, emc: &syn::ExprMethodCall) -> String {
+        if let Some(value) = self.copied_lookup(emc) {
+            return value;
+        }
         let line = emc.method.span().start().line;
         let method = emc.method.to_string();
         let raw_recv = self.render_expr(&emc.receiver);
@@ -1930,7 +2063,7 @@ impl Emitter {
                 "any" | "all" | "find" | "filter" | "position" | "rposition"
                     | "take_while" | "skip_while" | "partition" | "retain"
             );
-        let args = if let Some(Expr::Closure(cl)) = emc.args.first().filter(|_| emc.args.len() == 1) {
+        let mut args = if let Some(Expr::Closure(cl)) = emc.args.first().filter(|_| emc.args.len() == 1) {
             if iter_closure_hint.is_some() || is_bool_pred {
                 vec![self.render_closure_with_hint(cl, iter_closure_hint, is_bool_pred)]
             } else {
@@ -1939,6 +2072,12 @@ impl Emitter {
         } else {
             self.render_call_args(&emc.args)
         };
+        if !args.is_empty() {
+            if let Some(ty) = self.infer_simple_expr_type(&emc.receiver) {
+                let owner = self.index.resolve_type_alias(&ty).to_owned();
+                self.forward_reborrows((owner, escape_ident(&method)), true, &emc.args, &mut args);
+            }
+        }
         let targs = match &emc.turbofish {
             Some(tf) => {
                 let (rendered, note) = translate_path_args(
@@ -1954,9 +2093,34 @@ impl Emitter {
             None => String::new(),
         };
 
+        if method == "unwrap_or"
+            && targs.is_empty()
+            && emc.args.len() == 1
+            && matches!(&emc.args[0], Expr::Lit(syn::ExprLit { lit: Lit::Int(n), .. }) if n.suffix().is_empty())
+        {
+            let ty = self.infer_simple_expr_type(&emc.receiver);
+            if let Some(inner) = ty.as_deref().and_then(extract_option_or_result_ok).filter(|t| is_concrete_int_ty(t)) {
+                return format!("{recv}.unwrap_or({}{inner})", args[0]);
+            }
+        }
+
         // Direct idiomatic method rewrites for everyday Rust -> Slime (only when type-sound!).
         if args.is_empty() && targs.is_empty() {
             match method.as_str() {
+                "first" | "last" => {
+                    if let Some(raw) = self.infer_simple_expr_type(&emc.receiver) {
+                        let ty = self.index.resolve_type_alias(&raw);
+                        if ty.starts_with('[') && self.lookup_value_type(ty, emc).is_some_and(|e| self.is_safe_copy_type(e)) {
+                            if method == "first" {
+                                return format!("{recv}.get(0usize)");
+                            }
+                            // Empty slices map to None via an out-of-bounds lookup.
+                            // Snapshot the receiver so a call is evaluated only once.
+                            let tmp = self.fresh_slice_tmp("_lookup", &[]);
+                            return format!("({{ let {tmp} = {recv}; {tmp}.get({tmp}.len().wrapping_sub(1usize)) }})");
+                        }
+                    }
+                }
                 "to_owned" => {
                     let is_text = matches!(
                         self.infer_simple_expr_type(&emc.receiver).as_deref(),
@@ -2015,14 +2179,11 @@ impl Emitter {
                     }
                     return format!("if {wrapped} {{ 1{target} }} else {{ 0{target} }}");
                 }
-                let is_float_src = matches!(src_ty.as_deref(), Some("f32" | "f64"));
-                if is_float_src && target == "i32" {
-                    self.flag("M_LOSSY_CAST", line, "float-to-int `as i32` truncates in Rust; `.trunc_i32()` traps if out of range");
-                    return format!("{wrapped}.trunc_i32()");
-                }
-                if is_float_src && target == "i64" {
-                    self.flag("M_LOSSY_CAST", line, "float-to-int `as i64` truncates in Rust; `.trunc_i64()` traps if out of range");
-                    return format!("{wrapped}.trunc_i64()");
+                if let Some(source @ ("f32" | "f64")) = src_ty.as_deref() {
+                    if is_concrete_int_ty(&target) {
+                        self.flag("M_LOSSY_CAST", line, format!("Rust `as {target}` discards fractions, saturates at the limits and maps NaN to zero"));
+                        return self.float_cast(&wrapped, source, &target);
+                    }
                 }
                 let widening_safe = int_lit_fits_target(expr, &target)
                     || src_ty.as_deref().is_some_and(|s| is_widening_cast_safe(s, &target));
@@ -3660,6 +3821,8 @@ impl Emitter {
         self.is_safe_non_ptr_ty(resolved) && self.index.is_known_copy_type(resolved)
     }
 
+    // Slime collection lookups return Option<T> for Copy values, whereas
+    // Rust returns Option<&T>. A user-defined Clone can still have effects.
     fn is_safe_noop_copied_receiver(&self, expr: &Expr) -> bool {
         // Only elide `.copied()` on positively proven Copy-element iterators; keep
         // `Option<&T>.copied()` flagged to preserve Wave 1/2 review contracts.

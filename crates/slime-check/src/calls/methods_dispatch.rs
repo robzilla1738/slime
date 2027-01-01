@@ -17,7 +17,7 @@ impl Checker<'_> {
         mid: DefId,
     ) -> Option<Ty> {
         let sig = self.fn_sigs.get(&mid).cloned()?;
-        self.record_call_edge(mid);
+        self.record_call_edge(mid, call_span);
         if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut) {
             if recv_view_mut == Some(false) {
                 self.diagnostics.push(
@@ -49,13 +49,33 @@ impl Checker<'_> {
         }
         self.require_capabilities(&sig.needs, call_span);
         let mut g_vars: Vec<Ty> = Vec::with_capacity(sig.num_generics);
-        for i in 0..sig.impl_generics_count {
-            g_vars.push(
-                recv_args
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| self.tctx.fresh(InferKind::General)),
-            );
+        let target = sig.params.first().and_then(|(name, _, ty, _, _)| {
+            (name == "self" && matches!(ty, Ty::Named(_, args) if !args.is_empty())).then_some(ty)
+        });
+        if let Some(target) = target {
+            // Pair<Y, X> and Cell<Option<X>> bind impl variables by matching
+            // the receiver, never by assuming its argument order or depth.
+            g_vars.extend((0..sig.impl_generics_count).map(|_| self.tctx.fresh(InferKind::General)));
+            let expected = subst_ty(target, &g_vars);
+            let receiver = match resolved {
+                Ty::View(inner) | Ty::MutView(inner) => inner.as_ref(),
+                other => other,
+            };
+            if !self.tctx.unify(&expected, receiver) {
+                self.type_mismatch(base.span, &expected, receiver);
+            }
+            for var in &mut g_vars {
+                *var = self.tctx.resolve(var);
+            }
+        } else {
+            for i in 0..sig.impl_generics_count {
+                g_vars.push(
+                    recv_args
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| self.tctx.fresh(InferKind::General)),
+                );
+            }
         }
         for i in sig.impl_generics_count..sig.num_generics {
             let m_idx = i - sig.impl_generics_count;
@@ -92,7 +112,7 @@ impl Checker<'_> {
         let Some(sig) = self.fn_sigs.get(&mid).cloned() else {
             return Ty::Error;
         };
-        self.record_call_edge(mid);
+        self.record_call_edge(mid, call_span);
         if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut) {
             self.mut_access_exprs.insert(base.id);
             self.check_receiver_mut_exclusivity(base, args, call_span);

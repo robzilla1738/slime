@@ -2,8 +2,9 @@
 //! Supports `mod name` file loading (relative to entry directory), `use` imports,
 //! cycle detection (`E0212`), duplicate item checks (`E0204`), and undefined names (`E0201`).
 
-use crate.token.{Diag, Edition, diag_new}
+use crate.token.{Diag, Edition, diag_new, unsigned_magnitude}
 use crate.ast.{Ast, ItemKind, ItemNode, NO_NODE, ast_new}
+use crate.integer.{Number, Status, binary, bits, checked, failed, ready, unary}
 use crate.parser.{ParseResult, parse_bytes}
 
 @copy
@@ -30,12 +31,28 @@ pub struct SymEntry {
 
 pub struct LoadedMod {
     pub name: String,
+    pub parent: String,
     pub path: String,
     pub ast: Ast,
     pub diags: Vec<Diag>,
 }
 
+pub struct IntegerBinding {
+    pub owner: usize,
+    pub item: usize,
+    pub ty: String,
+    pub value: Number,
+}
+
+pub struct BlockConstant {
+    pub owner: usize,
+    pub block: usize,
+    pub item: usize,
+}
+
 pub struct ResolvedProgram {
+    pub block_constants: Vec<BlockConstant>,
+    pub integers: Vec<IntegerBinding>,
     pub mods: Vec<LoadedMod>,
     pub syms: Vec<SymEntry>,
     pub imports: Vec<String>,
@@ -78,6 +95,7 @@ fn contains_str(list: [String], target: str) -> bool {
 
 fn load_module_rec(
     mod_name: str,
+    parent: str,
     file_path: str,
     edition: Edition,
     mut stack: Vec<String>,
@@ -149,6 +167,7 @@ fn load_module_rec(
                     }
                     load_module_rec(
                         parsed.ast.items[iid].name.as_str(),
+                        mod_name,
                         chosen.as_str(),
                         edition,
                         mut stack,
@@ -165,6 +184,7 @@ fn load_module_rec(
     let _ = stack.pop()
     mods.push(LoadedMod {
         name: String.from(mod_name),
+        parent: String.from(parent),
         path: String.from(file_path),
         ast: parsed.ast,
         diags: p_diags,
@@ -198,7 +218,7 @@ pub fn resolve_entry(entry_path: str, edition: Edition) -> ResolvedProgram uses 
     let mut loaded: Vec<String> = Vec.new()
     let mut mods: Vec<LoadedMod> = Vec.new()
     let mut diags: Vec<Diag> = Vec.new()
-    load_module_rec("crate", entry_path, edition, mut stack, mut loaded, mut mods, mut diags)
+    load_module_rec("crate", "", entry_path, edition, mut stack, mut loaded, mut mods, mut diags)
 
     let mut syms: Vec<SymEntry> = Vec.new()
     let mut imports: Vec<String> = Vec.new()
@@ -278,10 +298,520 @@ pub fn resolve_entry(entry_path: str, edition: Edition) -> ResolvedProgram uses 
         mi += 1usize
     }
 
-    ResolvedProgram {
+    let mut program = ResolvedProgram {
+        block_constants: Vec.new(), integers: Vec.new(),
         mods: mods,
         syms: syms,
         imports: imports,
         diags: diags,
     }
+    resolve_nominal_keys(mut program)
+    resolve_integers(mut program)
+    resolve_array_lengths(mut program)
+    program
+}
+
+pub fn integer_binding(prog: ResolvedProgram, owner: usize, item: usize) -> Option<usize> {
+    let mut i = 0usize
+    while i < prog.integers.len() {
+        if prog.integers[i].owner == owner && prog.integers[i].item == item { return Some(i) }
+        i += 1usize
+    }
+    None
+}
+
+fn number_token(ast: Ast, e: usize, ty: str, negative: bool) -> Number {
+    if ast.exprs[e].suffix.len() > 0usize && ast.exprs[e].suffix.as_str() != ty { return failed(.Mismatch) }
+    match unsigned_magnitude(ast.exprs[e].base, ast.exprs[e].text.as_str()) {
+        Some(mag) => checked(ty, mag, negative),
+        None => failed(.Overflow),
+    }
+}
+
+/// Items are visible throughout the enclosing block, including forward
+/// references. Lexical scope takes precedence over module imports.
+fn block_constant(prog: ResolvedProgram, mi: usize, site: u32, name: str) -> Option<usize> {
+    let mut inner = 0u32
+    let mut found: Option<usize> = None
+    let mut i = 0usize
+    while i < prog.block_constants.len() {
+        if prog.block_constants[i].owner == mi {
+            let b = prog.block_constants[i].block
+            let item = prog.block_constants[i].item
+            let start = prog.mods[mi].ast.blocks[b].start
+            if start >= inner && start <= site && site < prog.mods[mi].ast.blocks[b].end &&
+                prog.mods[mi].ast.items[item].name.as_str() == name {
+                inner = start
+                found = Some(item)
+            }
+        }
+        i += 1usize
+    }
+    found
+}
+
+pub fn constant_reference(prog: ResolvedProgram, mi: usize, e: usize) -> Option<(usize, usize)> {
+    let mut path = prog.mods[mi].ast.exprs[e].text.clone()
+    let mut parent = prog.mods[mi].ast.exprs[e].a
+    if parent == NO_NODE {
+        match block_constant(prog, mi, prog.mods[mi].ast.exprs[e].start, path.as_str()) {
+            Some(item) => return Some((mi, item)),
+            None => {}
+        }
+    }
+    while parent != NO_NODE && parent.to_usize() < prog.mods[mi].ast.exprs.len() {
+        let i = parent.to_usize()
+        if !match prog.mods[mi].ast.exprs[i].kind { .Path => true, .Field => true, _ => false } { return None }
+        let mut prefix = prog.mods[mi].ast.exprs[i].text.clone()
+        prefix.push_str("."); prefix.push_str(path.as_str())
+        path = prefix
+        parent = prog.mods[mi].ast.exprs[i].a
+    }
+    resolve_constant(prog, mi, path.as_str())
+}
+
+fn reference(prog: ResolvedProgram, mi: usize, e: usize) -> Option<usize> {
+    match constant_reference(prog, mi, e) {
+        Some((owner, item)) => integer_binding(prog, owner, item),
+        None => None,
+    }
+}
+
+pub fn integer_type(prog: ResolvedProgram, mi: usize, e: usize, fallback: str) -> String {
+    if e >= prog.mods[mi].ast.exprs.len() { return String.from(fallback) }
+    if prog.mods[mi].ast.exprs[e].suffix.len() > 0usize { return prog.mods[mi].ast.exprs[e].suffix.clone() }
+    let kind = prog.mods[mi].ast.exprs[e].kind
+    if match kind { .Path => true, .Field => true, _ => false } {
+        match reference(prog, mi, e) {
+            Some(i) => return prog.integers[i].ty.clone(),
+            None => {}
+        }
+    }
+    if match kind { .Unary => true, .Binary => true, _ => false } {
+        let left = prog.mods[mi].ast.exprs[e].a
+        let first = integer_type(prog, mi, left.to_usize(), "")
+        if first.len() != 0usize { return first }
+        let op = prog.mods[mi].ast.exprs[e].u32_val
+        let right = prog.mods[mi].ast.exprs[e].b
+        if right != NO_NODE && op != 11u32 && op != 12u32 {
+            return integer_type(prog, mi, right.to_usize(), fallback)
+        }
+    }
+    String.from(fallback)
+}
+
+fn evaluate(prog: ResolvedProgram, mi: usize, eid: u32, ty: str) -> Number {
+    let e = eid.to_usize()
+    if e >= prog.mods[mi].ast.exprs.len() || bits(ty) == 0u32 { return failed(.Invalid) }
+    let op = prog.mods[mi].ast.exprs[e].u32_val
+    let a = prog.mods[mi].ast.exprs[e].a
+    let b = prog.mods[mi].ast.exprs[e].b
+    match prog.mods[mi].ast.exprs[e].kind {
+        .Int => number_token(prog.mods[mi].ast, e, ty, false),
+        .Unary => {
+            if op == 0u32 && a != NO_NODE &&
+                match prog.mods[mi].ast.exprs[a.to_usize()].kind { .Int => true, _ => false } {
+                return number_token(prog.mods[mi].ast, a.to_usize(), ty, true)
+            }
+            unary(ty, op, evaluate(prog, mi, a, ty))
+        }
+        .Binary => {
+            let lhs = evaluate(prog, mi, a, ty)
+            if !ready(lhs) { return lhs }
+            let rhs_ty = if (op == 11u32 || op == 12u32) && b != NO_NODE {
+                integer_type(prog, mi, b.to_usize(), "u32")
+            } else { String.from(ty) }
+            binary(ty, op, lhs, evaluate(prog, mi, b, rhs_ty.as_str()))
+        }
+        .Path => bound_number(prog, mi, e, ty),
+        .Field => bound_number(prog, mi, e, ty),
+        _ => failed(.Invalid),
+    }
+}
+
+fn bound_number(prog: ResolvedProgram, mi: usize, e: usize, ty: str) -> Number {
+    match reference(prog, mi, e) {
+        Some(i) => {
+            if prog.integers[i].ty.as_str() != ty { return failed(.Mismatch) }
+            prog.integers[i].value
+        }
+        None => failed(.Invalid),
+    }
+}
+
+fn register_integer(mut prog: ResolvedProgram, mi: usize, item: usize) {
+    let t = prog.mods[mi].ast.items[item].ret_ty
+    if t == NO_NODE { return }
+    let ty = prog.mods[mi].ast.tys[t.to_usize()].name.clone()
+    if bits(ty.as_str()) > 0u32 {
+        prog.integers.push(IntegerBinding { owner: mi, item: item, ty: ty, value: failed(.Waiting) })
+    }
+}
+
+fn register_block_constants(mut prog: ResolvedProgram, mi: usize, b: usize) {
+    let mut i = prog.mods[mi].ast.blocks[b].stmts_start.to_usize()
+    let end = i + prog.mods[mi].ast.blocks[b].stmts_len.to_usize()
+    let first = prog.block_constants.len()
+    while i < end {
+        let stmt = prog.mods[mi].ast.stmt_ids[i].to_usize()
+        i += 1usize
+        if !match prog.mods[mi].ast.stmts[stmt].kind { .Item => true, _ => false } { continue }
+        let item = prog.mods[mi].ast.stmts[stmt].expr.to_usize()
+        if !match prog.mods[mi].ast.items[item].kind { .Const => true, _ => false } { continue }
+        let mut j = first
+        while j < prog.block_constants.len() {
+            let other = prog.block_constants[j].item
+            if prog.mods[mi].ast.items[item].name.as_str() == prog.mods[mi].ast.items[other].name.as_str() {
+                prog.diags.push(diag_new("E0210", "duplicate block constant",
+                    prog.mods[mi].ast.items[item].start, prog.mods[mi].ast.items[item].end))
+                break
+            }
+            j += 1usize
+        }
+        prog.block_constants.push(BlockConstant { owner: mi, item: item, block: b })
+        register_integer(mut prog, mi, item)
+    }
+}
+
+/// Evaluate forward dependencies without recursively walking declarations.
+/// A pass that makes no progress leaves a cycle or an unresolved dependent.
+fn resolve_integers(mut prog: ResolvedProgram) {
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        let mut n = 0usize
+        while n < prog.mods[mi].ast.top_items.len() {
+            let item = prog.mods[mi].ast.top_items[n].to_usize()
+            if match prog.mods[mi].ast.items[item].kind { .Const => true, _ => false } {
+                register_integer(mut prog, mi, item)
+            }
+            n += 1usize
+        }
+        let mut b = 0usize
+        while b < prog.mods[mi].ast.blocks.len() {
+            register_block_constants(mut prog, mi, b)
+            b += 1usize
+        }
+        mi += 1usize
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut i = 0usize
+        while i < prog.integers.len() {
+            if match prog.integers[i].value.status { .Waiting => true, _ => false } {
+                let owner = prog.integers[i].owner
+                let item = prog.integers[i].item
+                let body = prog.mods[owner].ast.items[item].body
+                let value = evaluate(prog, owner, body, prog.integers[i].ty.as_str())
+                if !match value.status { .Waiting => true, _ => false } {
+                    prog.integers[i].value = value
+                    changed = true
+                }
+            }
+            i += 1usize
+        }
+    }
+    let mut i = 0usize
+    while i < prog.integers.len() {
+        let value = prog.integers[i].value
+        if !ready(value) {
+            let owner = prog.integers[i].owner
+            let item = prog.integers[i].item
+            let code = match value.status { .Mismatch => "E0301", _ => "E0321" }
+            let reason = match value.status {
+                .Mismatch => "constant type mismatch",
+                .Waiting => "cyclic constant definition",
+                .Overflow => "integer overflow in constant expression",
+                .ZeroDivisor => "division by zero in constant expression",
+                _ => "expected a compile-time integer",
+            }
+            prog.diags.push(diag_new(code, reason, prog.mods[owner].ast.items[item].start, prog.mods[owner].ast.items[item].end))
+        }
+        i += 1usize
+    }
+}
+
+pub fn array_width(prog: ResolvedProgram, mi: usize, id: u32) -> Option<u64> {
+    if id == NO_NODE || id.to_usize() >= prog.mods[mi].ast.exprs.len() { return None }
+    let ty = integer_type(prog, mi, id.to_usize(), "usize")
+    let n = evaluate(prog, mi, id, ty.as_str())
+    if !ready(n) || n.negative || n.magnitude > 4294967295u64 { return None }
+    Some(n.magnitude)
+}
+
+/// A const generic in the enclosing declaration shadows a same-named
+/// module constant. Its length stays symbolic until specialization.
+pub fn generic_dimension(ast: Ast, site: u32, name: str) -> bool {
+    let mut prefix = String.from("const ")
+    prefix.push_str(name)
+    prefix.push_str(":")
+    let mut i = 0usize
+    while i < ast.items.len() {
+        if ast.items[i].start <= site && site < ast.items[i].end {
+            let mut j = ast.items[i].ty_params_start.to_usize()
+            let end = j + ast.items[i].ty_params_len.to_usize()
+            while j < end {
+                if ast.strs[j].starts_with(prefix.as_str()) { return true }
+                j += 1usize
+            }
+        }
+        i += 1usize
+    }
+    false
+}
+
+/// Apply module lookup to declared dimensions before building signatures,
+/// so [T; WIDTH] and [T; 3] share one layout even across module imports.
+fn resolve_array_lengths(mut prog: ResolvedProgram) {
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        let mut t = 0usize
+        while t < prog.mods[mi].ast.tys.len() {
+            let count = prog.mods[mi].ast.tys[t].array_expr
+            if count == NO_NODE || generic_dimension(prog.mods[mi].ast, prog.mods[mi].ast.tys[t].start,
+                prog.mods[mi].ast.tys[t].array_len.as_str()) { t += 1usize; continue }
+            match array_width(prog, mi, count) {
+                Some(width) => {
+                    let mut size = String.new()
+                    size.push_u64_dec(width)
+                    prog.mods[mi].ast.tys[t].array_len = size
+                }
+                None => prog.diags.push(diag_new("E0320", "invalid array length", prog.mods[mi].ast.tys[t].start, prog.mods[mi].ast.tys[t].end)),
+            }
+            t += 1usize
+        }
+        mi += 1usize
+    }
+}
+
+/// Backend layout keys must distinguish declarations, even when both
+/// modules use the same private name. Bind imports before lowering types.
+fn resolve_nominal_keys(mut prog: ResolvedProgram) {
+    if prog.mods.len() < 2usize { return }
+    let mut names: Vec<String> = Vec.new()
+    let mut repeated: Vec<String> = Vec.new()
+    let mut i = 0usize
+    while i < prog.syms.len() {
+        if match prog.syms[i].kind { .Struct => true, .Enum => true, _ => false } {
+            let name = prog.syms[i].name.clone()
+            if !contains_str(names.as_slice(), name.as_str()) { names.push(name) }
+            else if !contains_str(repeated.as_slice(), name.as_str()) { repeated.push(name) }
+        }
+        i += 1usize
+    }
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        i = 0usize
+        while i < repeated.len() {
+            match resolve_type(prog, mi, repeated[i].as_str()) {
+                Some((owner, item)) => {
+                    let mut key = prog.mods[owner].name.clone()
+                    key.push_str(".")
+                    key.push_str(prog.mods[owner].ast.items[item].name.as_str())
+                    prog.mods[mi].ast.type_keys.push((repeated[i].clone(), key))
+                }
+                None => {}
+            }
+            i += 1usize
+        }
+        mi += 1usize
+    }
+}
+
+@copy
+enum Namespace { Nominal, Function, Constant }
+
+fn declared_item(prog: ResolvedProgram, module_name: str, name: str, requester: str, namespace: Namespace) -> Option<(usize, usize)> {
+    let mut si = 0usize
+    while si < prog.syms.len() {
+        if prog.syms[si].name.as_str() == name && prog.syms[si].mod_name.as_str() == module_name {
+            let kind = prog.syms[si].kind
+            let matches = match namespace {
+                .Nominal => match kind { .Struct => true, .Enum => true, _ => false },
+                .Function => match kind { .Fn => true, .ExternFn => true, _ => false },
+                .Constant => match kind { .Const => true, _ => false },
+            }
+            if matches && (module_name == requester || prog.syms[si].is_pub) {
+                let mut mi = 0usize
+                while mi < prog.mods.len() {
+                    if prog.mods[mi].name.as_str() == module_name {
+                        return Some((mi, prog.syms[si].item_id.to_usize()))
+                    }
+                    mi += 1usize
+                }
+            }
+        }
+        si += 1usize
+    }
+    None
+}
+
+pub fn resolve_type(prog: ResolvedProgram, mod_index: usize, name: str) -> Option<(usize, usize)> {
+    resolve_item(prog, mod_index, name, .Nominal)
+}
+
+pub fn resolve_function(prog: ResolvedProgram, mod_index: usize, name: str) -> Option<(usize, usize)> {
+    resolve_item(prog, mod_index, name, .Function)
+}
+
+pub fn resolve_constant(prog: ResolvedProgram, mod_index: usize, name: str) -> Option<(usize, usize)> {
+    resolve_item(prog, mod_index, name, .Constant)
+}
+
+fn resolve_item(prog: ResolvedProgram, mod_index: usize, name: str, namespace: Namespace) -> Option<(usize, usize)> {
+    let cur_mod = prog.mods[mod_index].name.clone()
+    let current = cur_mod.as_str()
+    let (module_name, leaf) = split_use_leaf(prog, name, current)
+    let local = declared_item(prog, module_name.as_str(), leaf.as_str(), current, namespace)
+    if name.contains(".") || match local { Some(_) => true, _ => false } { return local }
+    let mut found: Option<(usize, usize)> = None
+    let mut named = false
+    let mut ambiguous = false
+    let mut ti = 0usize
+    while ti < prog.mods[mod_index].ast.top_items.len() {
+        let iu = prog.mods[mod_index].ast.top_items[ti].to_usize()
+        if match prog.mods[mod_index].ast.items[iu].kind { .Use => true, _ => false } {
+            let paths = expand_use_paths(prog.mods[mod_index].ast.items[iu].name.as_str())
+            let mut pi = 0usize
+            while pi < paths.len() {
+                let (src, imported) = split_use_leaf(prog, paths[pi].as_str(), current)
+                let explicit = imported.as_str() == name
+                if explicit || (!named && imported == "*") {
+                    match declared_item(prog, src.as_str(), name, current, namespace) {
+                        Some((mi, item)) => {
+                            if explicit && !named { found = None; ambiguous = false; named = true }
+                            match found {
+                                Some((prev_m, prev_item)) => {
+                                    if mi != prev_m || item != prev_item { ambiguous = true }
+                                }
+                                None => { found = Some((mi, item)) }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                pi += 1usize
+            }
+        }
+        ti += 1usize
+    }
+    if ambiguous { None } else { found }
+}
+
+/// Expands a parsed `use` path such as `crate.a.{b, c.{d}}` into full dotted
+/// paths (`crate.a.b`, `crate.a.c.d`).
+pub fn expand_use_paths(path: str) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new()
+    let b = path.as_bytes()
+    let mut open = b.len()
+    let mut k = 0usize
+    while k < b.len() { if b[k] == 123u8 { open = k; break }; k += 1usize }
+    if open == b.len() {
+        out.push(String.from(path))
+        return out
+    }
+    let prefix = path[0usize..open]
+    let mut close = b.len()
+    let mut depth = 0u32
+    k = open
+    while k < b.len() {
+        if b[k] == 123u8 { depth += 1u32 }
+        else if b[k] == 125u8 && depth > 0u32 {
+            depth -= 1u32
+            if depth == 0u32 { close = k; break }
+        }
+        k += 1usize
+    }
+    if close == b.len() { return out }
+    let mut part_s = open + 1usize
+    depth = 0u32
+    k = open + 1usize
+    while k <= close {
+        let at_end = k == close
+        let ch = if at_end { 44u8 } else { b[k] }
+        if ch == 123u8 { depth += 1u32 }
+        else if ch == 125u8 && depth > 0u32 { depth -= 1u32 }
+        else if ch == 44u8 && depth == 0u32 {
+            let part = path[part_s..k]
+            if part.len() > 0usize {
+                let mut full = String.from(prefix)
+                full.push_str(part)
+                let sub = expand_use_paths(full.as_str())
+                let mut si = 0usize
+                while si < sub.len() { out.push(sub[si].clone()); si += 1usize }
+            }
+            part_s = k + 1usize
+        }
+        k += 1usize
+    }
+    out
+}
+
+/// Splits `crate.m.leaf` into (`m`, `leaf`); `crate.leaf` and `self.leaf` map to the owning module.
+pub fn split_use_leaf(prog: ResolvedProgram, path: str, cur_mod: str) -> (String, String) {
+    let b = path.as_bytes()
+    let mut last = b.len()
+    let mut prev = b.len()
+    let mut k = 0usize
+    while k < b.len() {
+        if b[k] == 46u8 { prev = last; last = k }
+        k += 1usize
+    }
+    if last == b.len() { return (String.from(cur_mod), String.from(path)) }
+    let leaf = String.from(path[last + 1usize..b.len()])
+    let ms = if prev == b.len() { 0usize } else { prev + 1usize }
+    let m = path[ms..last]
+    if m == "self" { return (String.from(cur_mod), leaf) }
+    if m == "super" {
+        let mut owner = String.from(cur_mod)
+        let mut start = 0usize
+        while start < last {
+            let mut end = start
+            while end < last && b[end] != 46u8 { end += 1usize }
+            if path[start..end] != "super" { return (String.new(), leaf) }
+            let mut mi = 0usize
+            while mi < prog.mods.len() && prog.mods[mi].name != owner { mi += 1usize }
+            if mi == prog.mods.len() { return (String.new(), leaf) }
+            owner = prog.mods[mi].parent.clone()
+            start = end + 1usize
+        }
+        return (owner, leaf)
+    }
+    (String.from(m), leaf)
+}
+
+/// A check of a child source using super must see the parent declaration.
+/// Only select a tree that actually loaded the requested file. A neighboring
+/// entry must never conceal errors in an unrelated source.
+pub fn resolve_check(entry_path: str, edition: Edition) -> ResolvedProgram uses { Fs } {
+    let direct = resolve_entry(entry_path, edition)
+    if direct.mods.len() == 0usize { return direct }
+    let root = direct.mods.len() - 1usize
+    let mut ti = 0usize
+    let mut needs_parent = false
+    while ti < direct.mods[root].ast.top_items.len() {
+        let iu = direct.mods[root].ast.top_items[ti].to_usize()
+        if match direct.mods[root].ast.items[iu].kind { .Use => true, _ => false } {
+            if direct.mods[root].ast.items[iu].name.starts_with("super.") { needs_parent = true; break }
+        }
+        ti += 1usize
+    }
+    if !needs_parent { return direct }
+    let dir = dir_of(entry_path)
+    let requested = if entry_path.contains("/") { String.from(entry_path) } else { join_path(".", entry_path) }
+    let mut k = 0usize
+    while k < 3usize {
+        let name = if k == 0usize { "mod.slime" } else if k == 1usize { "lib.slime" } else { "main.slime" }
+        let candidate = join_path(dir.as_str(), name)
+        if candidate != requested && match Fs.exists(candidate.as_str()) { Ok(exists) => exists, Err(_) => false } {
+            let tree = resolve_entry(candidate.as_str(), edition)
+            let mut mi = 0usize
+            while mi < tree.mods.len() {
+                if tree.mods[mi].path == requested { return tree }
+                mi += 1usize
+            }
+        }
+        k += 1usize
+    }
+    direct
 }

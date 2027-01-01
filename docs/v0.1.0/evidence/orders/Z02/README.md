@@ -113,3 +113,619 @@ Consistent with `AGENTS.md`'s no-nerfs rule and Z01's honest reporting, Z02 pres
    - `cargo test --locked --offline -p slime-port --no-fail-fast`: **25 / 25 passed** (`z02_blood_parity` 1/1, `z02_c_go_ts_parity` 3/3, `z02_c_sizeof_and_blood` 2/2, `z02_failing_controls` 5/5, `z02_review_birch_adversarial` 6/6, `z02_review_spruce_w1j_adversarial` 4/4, `z02_w4c_multilang_parity` 4/4 — live `slime test` parity for Blood `if let`/`while let`/closure/guard, C `enum`/`switch`/`const` global/bitwise vs `clang -O2`, TS `switch`/`Math.max`/`Math.min`/`xs.push`/`xs.length` vs `node --test`, plus Go `?` propagation + `go test`).
    - `cargo clippy --locked --offline --no-deps -p slime-port --all-targets -- -D warnings`: **0 warnings, 0 errors**.
 5. **Still open (honest status):** the 80 external open-source packages remain absent offline (no unapproved downloads), so `open20_*_summary.json` were not regenerated; Go's `w4c_test.go` parity ran `go test` + AST/output check (full Go stdlib `testing` + `Result` caller destructuring in `Test*` remains future work); Linux/Windows runs remain open.
+
+## January 1 Go parallel assignment and named returns
+
+The production change is `d2d3c2f4` on `68a02adc`. Reference cases landed in `85014884` and isolated Cargo target discovery in `b5c7bf2c`. The host ran macOS 27.3.1 arm64, Rust and Cargo 1.100.1, Go 1.27.5, Node 26.15.1, Clang 23.1.8 and Slime from `34fcce2f`.
+
+The native Go sequence tests passed before the repair. Slime rejected `mut _` in the generated tuple pattern. The old output also emitted bare returns in functions with named results and reused a tuple assignment which failed to swap the values in Slime. The translator now stores the old values before assigning any destination, tracks each return type through destructuring, and treats names already declared in the same scope as assignment targets. It emits explicit named returns and keeps wrapping arithmetic for byte results.
+
+The fixture runs Fibonacci, Euclid's algorithm and byte overflow in both Go and Slime. Both translated tests passed, as did all 31 Rust integration checks for the four readers. Strict Clippy passed. The release binary grew 1,408 bytes from 1,371,568 to 1,372,976 (+0.10%). The two Go integration checks took 0.32 s in the reader run. The log SHA-256 was `56a6fba2be5560bbaae7a4c8b07480a8fd94ca0ed4dfd60a43dbe51521561b28`.
+
+With `SLIME_BIN` pointing to the optimized compiler and an isolated `CARGO_TARGET_DIR`, run
+
+```sh
+cargo test --locked --offline -p slime-port --test z02_go_parallel
+cargo test --offline --locked -p slime-port --tests --no-fail-fast
+cargo clippy --offline --locked -p slime-migrate -p slime-port --no-deps --all-targets -- -D warnings
+cargo build --locked --offline --release -p slime-migrate -p slime-port
+wc -c "$CARGO_TARGET_DIR/release/slime-port"
+```
+
+Z02 remains provisional. Indexed and indirect parallel destinations require address capture, unknown multiple results require signatures, and bare returns involving named errors or blank results require additional lowering. Each of those forms raises a review diagnostic. This change does not establish the 85% unedited rate or test parity across 20 open packages per language.
+
+## January 1 linked packages and grouped declarations
+
+This follows `15a48b98`. Controls at `857aa5f3`, `bf5ab298`, `f28d9a6e` and `8843ee78` precede the corresponding fixes at `e3543b6d`, `8bb4d6bd`, `835624d6` and `7717b437`. Tests ran on macOS 27.3.1 arm64 with Rust and Cargo 1.100.1, Go 1.27.5, Clang 23.1.8, Node 26.15.1 and optimized Slime from `34fcce2f`.
+
+A three-variable rotation lost two declarations. Parenthesized declarations failed to parse. The Go parser now keeps complete specifications and the emitter evaluates their values before introducing names. It handles explicit types, zero initialization, tuple calls, blanks and shadowing. All three native Go tests and their unedited Slime translations passed.
+
+Five additional package checks failed initially. C and Go manifests used an invalid version, private Go functions were isolated from their callers, TypeScript lost declarations after multiline imports, nested tests were unreachable, a malformed package checked successfully against an empty root and two normalized paths silently overwrote one another. The follow-up external Go probes also exposed collisions between test packages and file-scoped aliases.
+
+The translator now builds a module tree before writing. It links C prototypes to unique non-static definitions, keeps Go declaration scope separate from file-local import scope, preserves external Go test packages, and emits Slime imports for relative TypeScript named imports, aliases and re-exports. Unknown source versions stay unknown in the report and use `0.0.0-unversioned` in the generated manifest. Invalid or empty translations cannot pass the shared checker. Colliding paths fail before writing.
+
+The checks ran original Go, TypeScript and C inputs first. Seven Go files passed four tests, four TypeScript files passed two tests, and two C files passed one test. The same seven tests passed after translation without edits. The package suite including the two rejection controls passed in 0.59 s. All 36 reader integration checks passed, including the three matched Blood programs. Strict Clippy passed. Set `SLIME_BIN` to the optimized compiler and use a separate `CARGO_TARGET_DIR`.
+
+```sh
+cargo test --locked --offline -p slime-port --test z02_go_parallel
+cargo test --locked --offline -p slime-port --test z02_linked_packages
+cargo test --locked --offline -p slime-port --tests --no-fail-fast
+cargo clippy --locked --offline -p slime-port --all-targets --no-deps -- -D warnings
+cargo build --locked --offline --release -p slime-port
+wc -c "$CARGO_TARGET_DIR/release/slime-port"
+```
+
+Test log SHA-256 was `0b72e8c21d8a2dbbcf0989d5387a862cfb476fc8bf30aefb9c71dd3e1a19a605`. The standalone release translator grew from 1,372,976 to 1,451,088 bytes (+5.69%). Record this for qualification against the last qualified binary. No override was used.
+
+Z02 remains provisional. These are local fixtures. Full open-package parity and the 85% threshold are unproven. Local imports do not cover general external dependencies, Go build tags and dot imports, C header preprocessing and arbitrary linkage, or TypeScript runtime module resolution and side-effect imports. Platform verification is still open.
+
+## January 1 namespace and header imports
+
+Starting at `77fb7b52`, control `b1349889` passed six tests but exposed
+three failures. A Blood package lost grouped imports and aliases. C ignored
+missing local headers and lost a shared record type, a macro and two
+prototypes. The original C program compiled and ran with Clang. After the
+declarations were linked, the translated code still computed 20 instead of
+26 for twice the sum of 7 and 6. The narrower four-language arithmetic
+control at `ddc091a5` reproduced the grouping error.
+
+Blood changes at `0d59bf3d` resolve named and wildcard imports in a package,
+including nested groups, public re-exports, aliases and namespaces split
+across files. At `656a06f0` the C package reader follows local quoted includes,
+processes guards per translation unit, emits shared header types once and
+links referenced prototypes. Binary expression trees in C, Go and TypeScript
+now preserve grouping. Go integer constants used as floating arguments and
+comparison operands receive the matching floating type. Blood already
+preserved the parentheses.
+
+The 41 reader tests passed, including the three matched Blood programs.
+Two more probes at `44138bb4` brought the linked-package suite to 12 passes
+in 0.87 s. They cover guarded mutual includes, nested shared types,
+disabled includes, and rejected cycles, external paths and ambiguous
+Blood exports. The C, Go and TypeScript programs ran under their own
+toolchains and passed the same checks after translation. No Blood
+executable was available, so the new Blood cases use independently
+calculated answers checked by executing the unedited Slime output.
+
+Darwin 27.3 arm64, Rust and Cargo 1.100.1, Go 1.27.5, Clang 23.1.8, Node
+26.15.1 and optimized Slime 0.0.10 from `34fcce2f`. Set `SLIME_BIN` to that
+compiler and `CARGO_TARGET_DIR` to an isolated target directory.
+
+```sh
+cargo test --offline --locked -p slime-port --test z02_linked_packages
+cargo test --offline --locked -p slime-port --tests --no-fail-fast
+cargo clippy --locked --offline -p slime-port --all-targets --no-deps -- -D warnings
+cargo build --offline --locked --release -p slime-port
+wc -c "$CARGO_TARGET_DIR/release/slime-port"
+```
+
+Strict Clippy passed. The optimized build took 15.39 s and the standalone
+translator grew from 1,451,088 to 1,544,176 bytes (+6.42%). Size against
+the last qualified binary remains open. The reader and final linked-package
+log SHA-256 values are `d40ab5c3c46a680fd59dbff86cfe91508e2273b5260d7796f5cefe16f7e12e1e`
+and `b96adc438b98454ddb67219a3768bbde85dee7c63cd7f4e879a5dae427c4e5cc`.
+
+The C reader still lacks general macro expansion, arbitrary preprocessor
+expressions, system header translation and build-system include paths.
+Blood imports are limited to package-local declarations, with unresolved
+dependencies reported for review. These tests do not qualify the 20 open
+packages per language, the 85% threshold or full cross-platform parity.
+
+## January 1 whole Go package and native Blood namespace proof
+
+At `024cbab1` Go 1.27.5 ran both original tests of the BSD-licensed
+`net/http/internal/ascii` distribution package, including 11 subtests.
+At `5dc78351` the translator reported all five production functions
+clean but Slime rejected the package with 14 diagnostics. This distinction
+matters for counting usable packages.
+
+Implementation `cccf0552` lowers anonymous record tables, omitted fields,
+byte indexes, rune comparisons and sequential testing callbacks. It preserves
+UTF-8 and byte escapes, returns owned string results and generates simple
+Unicode lowercase mappings from Rust's Unicode scalar data. At `de60b4c4`
+the Unicode control had failed checking. Its Go and Slime versions now agree
+on dotted I, sigma, Kelvin, supplementary characters and mixed byte escapes.
+The negative control at `ece2012f` had shown how inlining an early return
+could hide an outer assertion. Each callback now has its own return boundary.
+Both failing controls fail at the intended assertions in Go and Slime.
+
+At `f28e3e89` both unedited Go files translated and both original tests
+passed on the VM and JIT. The VM test run took 6.00 ms and the JIT took
+14.16 ms with compilation. This complete external package is supplementary
+to the 20 pinned Go repositories. It does not replace any of them.
+
+Correction to the earlier Blood notes. The existing Blood 0.0.27 installation
+was outside PATH. Its compiler rejected the grouped `::` and `import` forms
+of the earlier parser fixture. That fixture tests compatibility syntax only.
+Native Blood uses full names directly. Control `05adb476` ran one test in
+the original five-file Blood project but Slime rejected four unresolved
+names. At `f28e3e89` both compilers pass the same test. The reader resolves
+public functions and constants by their namespaces, including unqualified
+sibling calls, and imports referenced symbols on demand.
+
+Darwin 27.3 arm64, Rust and Cargo 1.100.1, Go 1.27.5, Blood 0.0.27
+(`fcb6d629`), Clang 23.1.8, Node 26.15.1 and optimized Slime from
+`34fcce2f`. Set BLOOD_BIN and SLIME_BIN to absolute executable paths
+and CARGO_TARGET_DIR to an isolated build directory. For the external
+probes, MATCH and ANSI name the original directories of the pinned
+tidwall/match repository and anomalyco/blood pkg/ansi package from
+`open20_manifest.json`.
+
+```sh
+cargo test --offline --locked -p slime-port --test z02_linked_packages
+cargo test --offline --locked -p slime-port --tests --no-fail-fast
+cargo clippy --offline --locked -p slime-port --all-targets --no-deps -- -D warnings
+cargo build --offline --locked --release -p slime-port
+PORT="$CARGO_TARGET_DIR/release/slime-port"
+wc -c "$PORT"
+GOWORK=off GOPROXY=off go test -count=1 -v net/http/internal/ascii
+"$PORT" pkg go "$(go env GOROOT)/src/net/http/internal/ascii" -o "$CARGO_TARGET_DIR/final_ascii" --check-with "$SLIME_BIN" --json
+"$SLIME_BIN" test "$CARGO_TARGET_DIR/final_ascii" --offline --no-record --backend jit
+GOWORK=off GOPROXY=off GOFLAGS=-mod=readonly go -C "$MATCH" test -count=1 -json .
+"$PORT" pkg go "$MATCH" -o "$CARGO_TARGET_DIR/pinned-match" --check-with "$SLIME_BIN" --json
+(cd "$ANSI" && BLOOD_JOBS=2 "$BLOOD_BIN" test --offline)
+"$PORT" pkg blood "$ANSI" -o "$CARGO_TARGET_DIR/pinned-ansi" --check-with "$SLIME_BIN" --json
+```
+
+All 48 reader tests passed including 17 linked-package cases in 1.38 s.
+Strict Clippy passed. The release build took 14.92 s and grew from 1,544,176
+to 1,582,992 bytes (+2.51%). Size qualification remains open. The Rust test
+log SHA-256 is `38366d81319d4c552e665513ef0bfc7950aafc7d2914d0864818f91f086df5ef`.
+
+Open failures remain. The pinned match package passed 10 native Go tests.
+Its translated syntax errors fell from three to one. General closures,
+runtime imports and further checking still block it. All 14 pinned ANSI
+tests passed on native Blood, but neither source file parsed through the
+reader. SIMD generic widths and array repetition remain open. Non-UTF-8 Go
+strings, parallel subtests, cross-version Unicode differences, unusual array
+initializers and complete Blood type paths require more work. No full
+corpus rate, platform qualification or release acceptance is claimed.
+
+## Blood 0.0.27 · complete ANSI package
+
+Control `9256b5ba` passed the native two-file lane test while both files
+failed to parse in the reader. The four preexisting linked Blood cases
+passed. The same two-file failure affected the original ANSI package.
+
+At `d8ae85fa` both original files of `anomalyco/blood` package `pkg/ansi`
+at `b3b3ac58df3326d9992321c99a4e23195970d8d3` translated without edits.
+The reader preserved 166/166 comments, all 50 functions (46 implementation
+functions plus four private test helpers) and 14/14 tests. All 14 passed in
+both native Blood and Slime JIT. Cases cover split control strings,
+malformed bytes, differential scans and buffers larger than 32 KiB. A
+second independent test checks little-endian loads and writes, resize,
+private helper visibility, invalid UTF-8 replacement and a four-byte scalar.
+
+Darwin 27.3 arm64, Rust and Cargo 1.100.1, Clang 23.1.8, Go 1.27.5,
+Node 26.15.1, Blood 0.0.27 (`fcb6d629`), optimized Slime `34fcce2f`.
+Set ANSI to the pinned package directory, BLOOD_BIN and SLIME_BIN to
+absolute compiler paths and CARGO_TARGET_DIR to an isolated build directory.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_NO_VERDICT_CACHE=1
+cargo test --locked --offline -p slime-port --tests --no-fail-fast
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+cargo build --locked --offline --release -p slime-port
+PORT="$CARGO_TARGET_DIR/release/slime-port"
+OUT="$CARGO_TARGET_DIR/check-ansi"
+wc -c "$PORT"
+(cd "$ANSI" && BLOOD_JOBS=2 "$BLOOD_BIN" test --offline)
+/usr/bin/time -p "$PORT" pkg blood "$ANSI" -o "$OUT" --json
+"$SLIME_BIN" check "$OUT" --offline
+"$SLIME_BIN" test "$OUT" --offline --no-record --backend jit
+wc -c "$OUT"/src/*.slime
+```
+
+All 50 reader tests passed including 19 linked-package tests in 1.91 s.
+Strict Clippy passed. The 16.46 s release build produced a 1,637,024-byte
+reader, up 54,032 bytes from 1,582,992 (+3.41%). Translation took 0.08 s
+and emitted 97,551 bytes. Slime checked with zero errors and tested in
+1,639.88 ms including 400.61 ms compilation. Reader log SHA-256
+`2257dd52616d91449b2d97e967879bd86d591d889f680c1c9f606e3d686ed232`.
+Slime test log SHA-256
+`4c28327b593cd14de82bc6e3c7f1352701686ebcdcc4b6e5566c5db95b102760`.
+
+This establishes one pinned package. The 20-package threshold for each
+language, cross-platform qualification, size and performance remain open.
+Lane operations use portable fixed arrays with scalar loops for u8x16
+and u8x32. Hardware vectorization is unverified. Automatic private test
+placement currently covers one implementation file per namespace and
+internal test files with no exports or imports. More complex array length
+expressions produce parse errors. Go tidwall/match still needs work.
+
+## Go · original tidwall/match package
+
+`b027ce1c` recorded native Go success and translation failures on a
+two-file project with an aliased UTF-8 import, multibyte suffixes and a
+local test closure. The distribution ASCII package remained green. In the
+pinned matcher the previous reader translated ten of thirteen functions
+cleanly and two of ten tests still needed edits. The generated package
+did not parse.
+
+At `35148749`, both unmodified files at `tidwall/match` revision
+`999f273fdfa572bdedcba9fad4590c63b58c5263` translated with zero reader
+diagnostics and zero Slime checker errors. All 117 comments, thirteen
+functions including both benchmark entry points and ten tests survived.
+Native Go passed 10/10. Slime's native backend ran the same ten generated
+test entry points with 10/10 passing, including the one-million-iteration
+random test and both one-second depth assertions. The native invocation
+of the depth test took 636.794 ms. A separate negative control using
+`Clock.now_ns()` around a 500,000-byte allocation with an intentionally
+inverted timer assertion trapped as expected.
+
+**JIT qualification remains open.** JIT passed 9/10. The depth test took
+3,237.26 ms and failed its first one-second check. A separate consumer
+confirmed all three match results before tripping an independent time
+assertion at 3,226.03 ms. The upstream assertions and thresholds are
+unchanged.
+
+Darwin 27.3 arm64, Rust and Cargo 1.100.1, Clang 23.1.8, Go 1.27.5,
+Node 26.15.1, Blood 0.0.27. Set MATCH to the pinned source directory and
+BLOOD_BIN to the native executable. SLIME_BIN points to an optimized
+build from the separate clock worktree with clock support `0d2a7ad0`
+(branch tip `497c103d` includes the usage text updates). Executable SHA-256
+`54df040e9862e79effa0b7f39740cb13e9b7662c42796253503b410b03fb693c`.
+Set CARGO_TARGET_DIR to an isolated build directory.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_NO_VERDICT_CACHE=1
+cargo test --locked --offline -p slime-port --tests --no-fail-fast
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+cargo build --locked --offline --release -p slime-port
+PORT="$CARGO_TARGET_DIR/release/slime-port"
+OUT="$CARGO_TARGET_DIR/check-match"
+wc -c "$PORT"
+GOWORK=off GOPROXY=off GOFLAGS=-mod=readonly go -C "$MATCH" test -count=1 -v .
+/usr/bin/time -p "$PORT" pkg go "$MATCH" -o "$OUT" --json
+"$SLIME_BIN" check "$OUT" --offline
+wc -c "$OUT"/src/*.slime
+i=0
+for name in testmatch testwildcardmatch testrandominput testallowable testispattern testlotsastars testlimit testsuffix testnocase testmaxdepth; do
+    "$SLIME_BIN" run "$OUT" --fn "__test_${i}_${name}" --backend native --no-record --json || exit 1
+    i=$((i+1))
+done
+"$SLIME_BIN" test "$OUT" --offline --no-record --backend jit --allow-clock
+```
+
+The independent JIT timing consumer uses a new package beside the output.
+
+```sh
+D="$CARGO_TARGET_DIR/depth-check"
+mkdir -p "$D/src"
+cat > "$D/slime.toml" <<EOF
+[package]
+name = "depth"
+version = "0.1.0"
+edition = "0.5"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+match_ = { path = "$OUT" }
+EOF
+cat > "$D/src/lib.slime" <<'EOF'
+use match_.{Match}
+test "large input values and time" uses { Clock } {
+    let a = "a".repeat(500000usize)
+    let start = Clock.now_ns()
+    assert !Match(a.as_bytes(), "*a*b*a*a*a*a*a*a*a*a*b*a".as_bytes())
+    let elapsed = Clock.now_ns() - start
+    assert Match(a.as_bytes(), "*a*a*a".as_bytes())
+    assert Match("".as_bytes(), "**".as_bytes())
+    assert elapsed <= 1000000000u64, "slow first search"
+}
+EOF
+"$SLIME_BIN" test "$D" --allow-clock --backend jit --offline --no-record
+```
+
+Strict Clippy and all 52 reader tests passed, including 21 linked cases in
+3.34 s. The release build took 16.35 s. The reader grew from 1,637,024 to
+1,675,776 bytes (+2.37%). Translation took 0.08 s and produced 34,958
+bytes. Generated source SHA-256
+`42feeb111d90466836a537a488867c95b14adf4bed26968a797958771549e8d5`.
+Native transcript SHA-256
+`bd7d2f148b665bca26731c15ef5944744ddd3cbc5a98fc8f4c7e20c330010d83`.
+JIT transcript SHA-256
+`39e5b0474b931f34ad3d655c99b632ca6aa29ff5870ad733d1d68dc4e3241eb3`.
+
+The reader uses byte views for Go string parameters in UTF-8 packages.
+It preserves malformed bytes during decoding and in byte-backed returns.
+An independent native and translated test covers valid and malformed
+encodings of the replacement scalar, overlapping prefix rebinding and
+a private spread array. Malformed source string literals, arbitrary
+mutable package globals, general variadic functions and arbitrary
+closures remain open. Live time-seeded random input uses Slime's own
+generator. The test runs every original iteration, but random bytes are
+not expected to match across runs and deterministic Go seeds need
+separate support. No general stream-compatibility claim is made. The
+twenty-package targets, JIT timing, cross-platform and size qualification
+remain open.
+
+## C · pinned pcg-c-basic library
+
+At implementation `78019348`, the unmodified library at
+[imneme/pcg-c-basic](https://github.com/imneme/pcg-c-basic/tree/bc39cd76ac3d541e618606bcc6e1e5ba5e5e6aa3)
+(Apache-2.0) translates with all six functions and 50 comments intact.
+The upstream repository has no tests. A separate C consumer compares
+73 answers from Clang against the generated code on the Slime VM, JIT
+and native backend. All 219 comparisons passed, including first use
+before seeding, independent package and local state, repeated calls and
+large odd bounds. No edits to generated Slime were needed.
+
+The proof commits are `c0faa9ea`, `4f0137b6`, `07a29e6d` and
+`67fd8e0b`. Before repair, valid C failed in both units of the first
+case while the other five selected controls passed. Other cases exposed
+an unresolved static initializer, discarded field designators, and an
+indexed pointer incorrectly mapped to one record. The new reader
+resolves typed struct borrows and propagates private integer record state
+through the call graph, including calls between different source files.
+Slime library consumers construct this state once with the generated
+initializer and pass it as the final mutable argument to stateful
+functions. Generated entry points and tests handle this automatically.
+
+Host and tools match the preceding Go entry, with Python 3.15.3 and
+macOS 27.3.1 arm64. Set PCG to the pinned checkout, BASE_PORT to the
+release reader at `e1c5291b`, SLIME_BIN to the optimized compiler above,
+BLOOD_BIN to Blood 0.0.27 and CARGO_TARGET_DIR to a separate directory.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_NO_VERDICT_CACHE=1
+git -C "$PCG" rev-parse HEAD
+"$BASE_PORT" pkg c "$PCG" -o "$CARGO_TARGET_DIR/pcg-before" --json
+cargo test --locked --offline -p slime-port --tests --no-fail-fast
+cargo test --locked --offline -p slime-port --test z02_failing_controls --test z02_linked_packages c_
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+cargo build --locked --offline --release -p slime-port
+PORT="$CARGO_TARGET_DIR/release/slime-port"
+OUT="$CARGO_TARGET_DIR/pcg-final"
+wc -c "$BASE_PORT" "$PORT"
+/usr/bin/time -p "$PORT" pkg c "$PCG" -o "$OUT" --json
+"$SLIME_BIN" check "$OUT" --offline
+find "$OUT/src" -name '*.slime' -exec wc -c {} +
+/usr/bin/time -p python3 -B crates/slime-port/tests/compare_pcg_basic.py "$PCG" "$PORT" "$SLIME_BIN"
+```
+
+All 56 reader integration tests passed in 8.99 s before the final
+indexed-pointer sizeof correction. All 10 selected checks, strict
+Clippy and the three-engine comparison passed after it. The final
+comparison took 0.85 s. Generated library sources occupy 6,410 bytes.
+The release reader grew from 1,675,776 to 1,783,808 bytes (+6.45%).
+Size qualification remains open.
+
+The full upstream tree improved from four parse failures in four C units
+to three. Its three separate demo executables remain untranslated.
+Checking the emitted library alone cannot qualify that tree. Local
+anonymous enums, libc command-line handling, formatted output and
+multiple executable targets remain open. General pointer aliasing,
+arbitrary macros, non-record globals, the 20-package targets and
+cross-platform checks also remain open.
+
+## TypeScript · complete pinned vercel/ms compiler project
+
+At `a7fe3014`, the reader translated seven implemented functions and
+all 167 tests in the [MIT-licensed vercel/ms project](https://github.com/vercel/ms/tree/4ff48cec099f0514c3e9bbca18706c9c21122bfb).
+TypeScript's project configuration resolves to exactly the five files in
+`src`. The comparison checks that set, runs the original Jest suites and
+compares all test names including repeated titles, suite paths and
+outcomes against the Slime JIT. Both passed 167/167. No source files or
+generated tests were edited. All 59 source comments were retained.
+
+The previous reader at `2ac31c5b` failed to parse the implementation
+and registered zero of the nested tests. Proof commits `c72e57b5`,
+`4c8bdb76` (fixture quoting corrected in `1f731dda`) and `b69a22c9`
+also compare independent Node cases. The wrong signed-zero expectation
+and missing exception both failed as intended in the translated tests.
+
+Guarded modules lower primitive overloads to tagged inputs and fallible
+results. This keeps invalid calls observable by the original tests.
+Named captures use the Slime text library, with a generated path
+dependency. A compiler outside its source checkout can set
+SLIME_TEXT_DIR to an existing Slime text package. The tests exercise
+UTF-16 string length, missing captures, literal defaults, option flags,
+strict equality, case folding, decimal units and negative rounding.
+
+Host and Slime binary match the C entry. Node 26.15.1, pnpm 10.33.0,
+TypeScript 5.8.3, ts-jest 29.4.0 and Jest 30.0.5. Set MS to the pinned
+checkout and BASE_PORT to the optimized reader at `2ac31c5b`.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_NO_VERDICT_CACHE=1
+git -C "$MS" rev-parse HEAD
+(
+    cd "$MS"
+    CI=true pnpm --config.manage-package-manager-versions=false --store-dir "$CARGO_TARGET_DIR/store" install --ignore-scripts --frozen-lockfile
+    node node_modules/typescript/bin/tsc --showConfig
+    node node_modules/jest/bin/jest.js --runInBand
+)
+cargo test --locked --offline -p slime-port --tests --no-fail-fast
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+cargo build --locked --offline --release -p slime-port
+PORT="$CARGO_TARGET_DIR/release/slime-port"
+wc -c "$BASE_PORT" "$PORT"
+"$BASE_PORT" pkg ts "$MS/src" -o "$CARGO_TARGET_DIR/ms-before" --json
+"$PORT" pkg ts "$MS" -o "$CARGO_TARGET_DIR/ms-whole" --json
+/usr/bin/time -p python3 -B crates/slime-port/tests/compare_ts_project.py "$MS" "$PORT" "$SLIME_BIN"
+```
+
+All 59 reader tests passed in 9.62 s. Strict Clippy passed. Release
+build time was 18.47 s. The reader grew from 1,783,808 to 1,858,176
+bytes (+4.17%). The final comparison took 5.47 s, including 4,696.584 ms
+in Slime's JIT. Generated Slime sources totaled 104,441 bytes.
+
+The separate whole-repository scan still reports one parse failure in
+lint-staged configuration and two external tool imports in Jest and
+tsdown configuration. These files are outside the compiler's input set.
+The project comparison does not establish general JS semantics for
+dynamic object shapes, arbitrary coercions, regex dialects, closure
+fixtures, exception types or lossless number formatting. Performance,
+size, cross-platform and the full 20-project TypeScript bar remain open.
+
+### Guarded block scopes
+
+The independent review of `c25cf26e` returned an inner constant after
+its enclosing block ended. The additional Node fixture at `fd2e5d63`
+also reproduced a leaked local type hiding a numeric module constant.
+At `acfa4a4c` explicit blocks and both branch directions preserve the
+outer local, capture, ownership and type tables. All five TypeScript
+package checks and the four independent JIT cases passed. Strict Clippy
+passed. The 167 test names and results matched again in 4,524.97 ms of
+Slime JIT time. The optimized reader now occupies 1,859,216 bytes.
+Set REVIEW to the reviewer's separate measure source directory.
+
+```sh
+cargo test --offline --locked -p slime-port --test z02_linked_packages typescript_
+"$CARGO_TARGET_DIR/debug/slime-port" pkg ts "$REVIEW" -o "$CARGO_TARGET_DIR/review" --json
+"$SLIME_BIN" test "$CARGO_TARGET_DIR/review" --backend jit --no-record --offline
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+cargo build --release --offline --locked -p slime-port
+wc -c "$CARGO_TARGET_DIR/release/slime-port"
+python3 -B crates/slime-port/tests/compare_ts_project.py "$MS" "$CARGO_TARGET_DIR/release/slime-port" "$SLIME_BIN"
+```
+
+## C · three executables in one package
+
+The unmodified four translation units of
+[imneme/pcg-c-basic](https://github.com/imneme/pcg-c-basic/tree/bc39cd76ac3d541e618606bcc6e1e5ba5e5e6aa3)
+include three separate C programs. The reader at `57976a76` missed
+all three, reporting three parse failures despite a clean 6/6 for
+the library. The independent Clang controls at `c4029fa2` passed both
+expected outputs. Translation failed on one source and marked one
+of the other three functions clean. The unsafe format and raw address
+control passed.
+
+At `ab17a03e` each executable has its own manifest under bin, calling
+a module in the common translated library. All four sources parse and
+all 170 comments survive. The default reader still reports eight
+address casts and one mutable global, leaving 9/12 functions clean.
+The demos' optional random mode uses process-local pointer values,
+including a host function address, for seeding. For programs treating
+those values only as opaque numeric salts, the explicit
+`--c-opaque-addresses` option supplies distinct symbol offsets from a
+clock-derived process base. This mode translates 12/12 with zero
+diagnostics, no trusted code and no edits to source or output.
+It cannot preserve physical addresses or pointer ordering. Returning
+an address or borrowing an element through an unproven offset still
+requires review.
+
+macOS 27.3.1 arm64, Rust 1.100.1, Clang 23.1.8, Python 3.15.3,
+Blood 0.0.27 and optimized Slime `497c103d`. Set PCG to the pinned
+checkout, BASE_PORT to the previous release-mode reader, SLIME_BIN and
+BLOOD_BIN to the matching tools and CARGO_TARGET_DIR to an isolated
+directory.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 BLOOD_NO_VERDICT_CACHE=1
+git -C "$PCG" rev-parse HEAD
+git -C "$PCG" status --short
+"$BASE_PORT" pkg c "$PCG" -o "$CARGO_TARGET_DIR/before" --json
+cargo test --offline --locked -p slime-port --test z02_c_programs
+cargo test --locked --offline -p slime-port --tests --no-fail-fast
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+/usr/bin/time -p cargo build --offline --locked --release -p slime-port
+PORT="$CARGO_TARGET_DIR/release/slime-port"
+wc -c "$BASE_PORT" "$PORT"
+"$PORT" pkg c "$PCG" -o "$CARGO_TARGET_DIR/strict" --json
+/usr/bin/time -p python3 -B crates/slime-port/tests/compare_pcg_demos.py "$PCG" "$PORT" "$SLIME_BIN"
+```
+
+All 62 reader tests passed before adding the extra escaping-pointer
+control. The final focused run passed all three executable tests in
+2.34 s. Strict Clippy passed. Release-mode build took 17.33 s. Reader
+size grew from 1,859,216 to 1,897,296 bytes (+2.05%). This growth
+needs qualification alongside earlier size changes.
+
+The external comparison took 4.33 s. Each engine matched all 15,036
+bytes across 18 deterministic runs including default, zero, negative,
+non-numeric and signed decimal prefix counts. Native binaries took
+actual process arguments. VM and JIT called the generated entry points
+with explicit argument vectors. For random mode all engines additionally
+produced valid 65-flip, 33-roll and 52-card rounds. Native launches
+also yielded distinct rounds. No claim of matching host-specific
+random output, arbitrary C pointer arithmetic, locale-specific parsing,
+binary printf output beyond ASCII characters, or complete corpus
+qualification. This is the same package as the library proof above.
+
+## Blood · pinned color package
+
+At 7ead18e8, only 4 of 8 files parsed, 59 functions and 10 tests reached
+the emitter, and the checker failed. The 59/59 local clean count hid
+the missing files. At b5f98725 all eight original files translated with
+121 production functions, 50 tests, 206 comments, 12 Result conversions
+and no reader diagnostics or obligations. Native Blood, Slime VM and JIT
+each passed all 50 original tests. VM took 2.57 s. JIT took 6.45 s
+including compilation. The preceding ANSI package still passed 14/14
+on JIT. No translated sources or expected outputs were edited.
+
+Proof commits b6cd5923, 58bd5d89, a280edd5, 4caf864a, f721e08f and cb0307d5
+exercise records, grammar, runtime budgets, direct rounding, evaluation
+order and IEEE input. The original half-subnormal reference had the wrong
+side of the tie. Commit 478b3337 retains that input and adds the true lower
+neighbor. Both Python Decimal at precision 170 and C strtof confirmed the
+correction. Arithmetic changes 2050ca48, d2f3520c and 0dfa97f6 preserve
+the original strict grammar and add distinct signed decimal and IEEE
+token entry points. Conversion uses exact single-operation fast paths
+and bounded integer division for other tokens. A 58-token Rust reference
+compared both precisions on VM, JIT, native and Wasm in 2.48 s. The
+two signed grammar tests, two midpoint tests and ten Blood package
+checks passed, including a deliberately exceeded runtime budget.
+
+On macOS 27.3 arm64, Rust 1.100.1, Python 3.15.3, Blood 0.0.27 and LLVM
+23.1.8, set BLOOD_SRC to a local anomalyco/blood checkout and BLOOD_BIN
+to the absolute path of the compiler. The generated code needs both the
+[scalar functions](scalar64.md) and [allocation observer](heap-observation.md).
+Before integration, assemble an isolated CLI with those dependencies as
+shown below. Once integrated, build the CLI directly from that tree.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_JOBS=2 BLOOD_NO_VERDICT_CACHE=1
+export OUT="$(mktemp -d)"
+git worktree add --detach "$OUT/compiler" 03ba872c
+git -C "$OUT/compiler" cherry-pick 2050ca48 d2f3520c 0dfa97f6
+(cd "$OUT/compiler" && cargo build --locked --offline -p slime-cli)
+export SLIME_BIN="$OUT/compiler/target/debug/slime"
+cargo build --release --locked --offline -p slime-port
+export PORT="$PWD/target/release/slime-port"
+cargo clippy --offline --locked -p slime-port --all-targets -- -D warnings
+cargo test --offline --locked -p slime-port --test z02_linked_packages blood_
+"$SLIME_BIN" test crates/slime-port/tests/blood_decimal_inputs.slime --backend jit --no-record
+"$SLIME_BIN" test crates/slime-port/tests/decimal_rounding.slime --backend jit --no-record
+time python3 -B crates/slime-port/tests/blood_decimal_reference.py
+mkdir -p "$OUT/source" "$OUT/ports"
+paths=$(python3 -c 'import json; print(" ".join(x["path"] for x in json.load(open("docs/v0.1.0/evidence/orders/Z02/open20_manifest.json"))["blood"]))')
+git -C "$BLOOD_SRC" archive b3b3ac58df3326d9992321c99a4e23195970d8d3 LICENSE $paths | tar -x -C "$OUT/source"
+(cd "$OUT/source/pkg/color" && "$BLOOD_BIN" test --offline)
+for src in "$OUT/source/pkg/"*; do
+    dst="$OUT/ports/$(basename "$src")"
+    "$PORT" pkg blood "$src" -o "$dst" --json >"$dst.json"
+    "$SLIME_BIN" check "$dst" --json >"$dst.check" || echo "incomplete $dst"
+done
+python3 - <<'PY'
+from pathlib import Path
+import os, json
+reports = [json.loads(p.read_text()) for p in (Path(os.environ["OUT"])/"ports").glob("*.json")]
+assert len(reports) == 20
+for key in ("files_total", "parse_errors", "prod_fns_total", "test_fns_total"):
+    print(key, sum(r[key] for r in reports))
+PY
+"$SLIME_BIN" test "$OUT/ports/color" --backend vm --offline --no-record
+"$SLIME_BIN" test "$OUT/ports/color" --backend jit --offline --no-record
+"$SLIME_BIN" test "$OUT/ports/ansi" --backend jit --offline --no-record
+wc -c "$PORT" std/io.slime
+```
+
+The pinned 20-package Blood scan rose from 33 to 99 parsed files out
+of 247. Parsed function counts rose from 478 to 2,026 and parsed test
+counts from 103 to 358. Two complete packages have native parity.
+The remaining 18 are unqualified, including packages where an empty
+root passes checking. Other failures include multiple error types,
+closures, additional standard operations and runtime budgets for
+metrics besides allocations. The package migration target remains open.
+The release reader grew from 1,897,296 to 1,989,376 bytes (+4.85%).
+This tool-size increase remains recorded for optimization and review.
+The standard IO source grew from 44,617 to 50,153 bytes. The corpus run
+uses VM and JIT for the full package. Four-engine decimal parity alone
+does not qualify native or Wasm execution of all 50 package tests.

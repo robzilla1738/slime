@@ -179,7 +179,7 @@ impl Checker<'_> {
             [name] => std::borrow::Cow::Borrowed(name.as_str()),
             _ => std::borrow::Cow::Owned(segments.join(".")),
         };
-        self.record_call_edge(target_did);
+        self.record_call_edge(target_did, call_span);
         self.require_callee_caps(target_did, &sig.needs, call_span);
         self.check_call_against_sig(&fn_name, &sig, &[], args, false, None, call_span);
 
@@ -375,7 +375,7 @@ impl Checker<'_> {
             targets::check_def_guard(self, *def_id, call_span);
             self.check_extern_def(*def_id, call_span);
             if let Some(sig) = self.fn_sigs.get(def_id).cloned() {
-                self.record_call_edge(*def_id);
+                self.record_call_edge(*def_id, call_span);
                 let instantiated = self
                     .hir
                     .fns

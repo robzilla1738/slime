@@ -363,6 +363,24 @@ impl Checker<'_> {
                 let _ = span;
                 Some(Ty::Run(Box::new(w_ty), Box::new(i_ty)))
             }
+            BuiltinSym::FnHeapAllocs => {
+                if self.current_gpu_stage.is_some() {
+                    self.diagnostics.push(
+                        Diagnostic::error("heap allocation counters are unavailable in shaders")
+                            .with_code("E_GPU_EFFECT")
+                            .with_primary(span, "unsupported inside @gpu"),
+                    );
+                }
+                if !args.is_empty() {
+                    self.diagnostics.push(
+                        Diagnostic::error("heap_allocs() takes no arguments")
+                            .with_code("E0309")
+                            .with_primary(span, "expected no arguments"),
+                    );
+                    return Some(Ty::Error);
+                }
+                Some(Ty::Int(IntTy::U64))
+            }
             BuiltinSym::FnPrint | BuiltinSym::FnPrintln => {
                 if self.current_gpu_stage.is_some() {
                     self.diagnostics.push(
@@ -467,7 +485,11 @@ impl Checker<'_> {
                     self.bind_pattern(pat, &param_tys[idx]);
                 }
                 let prev_caps = std::mem::take(&mut self.active_caps);
+                let outer_loops = std::mem::take(&mut self.loops);
+                let outer_fork = self.fork_scope.replace((saved_scope, self.closure_depth));
                 let body_ty = self.check_expr(body, None);
+                self.fork_scope = outer_fork;
+                self.loops = outer_loops;
                 self.active_caps = prev_caps;
                 self.in_scope_locals.truncate(saved_scope);
                 let resolved_body = self.tctx.zonk(&body_ty, true);
@@ -526,6 +548,11 @@ impl Checker<'_> {
                     self.type_mismatch(args[0].span, &buf_exp, &buf_ty);
                 }
                 self.mut_access_exprs.insert(args[0].value.id);
+                if self.fork_scope.is_some() {
+                    if let Some(place) = self.extract_place_path(&args[0].value) {
+                        self.check_fork_write(&place, args[0].span);
+                    }
+                }
                 if let HirExprKind::FormatString { parts } = &args[1].value.kind {
                     for p in parts {
                         if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {

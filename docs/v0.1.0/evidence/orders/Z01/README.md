@@ -413,3 +413,31 @@ git diff --check
 - Prior `slime-migrate` suites (15 test targets + lib unit test, run against `release/slime`): **96 / 96 passed**.
 - **Pre-existing unrelated failure (untouched `verify.rs`):** `z01_review_spruce_w1j_adversarial::error_and_contradictory_json_must_report_nonzero_diagnostics` fails on `{"ok":false}` returning `0` on `eb366bff`.
 - **Honest open gaps:** `SLIME-26` whole-package `slime check` remains `0 / 26` due to mutually recursive sibling modules (`E0212` in `slime-hir`, `slime-mir`), Rust std/core traits (`E0211`: `fmt.Display`, `std.error.Error`, `IntoIterator`, `Default`, `PartialOrd`, `Ord`, `Drop`, `From`), and const expressions (`E0321`/`E0324`); `SLIME-26` strict M-clean (`73.94%`) remains below `>= 90%`; `OPEN-100` was not re-run in this macOS pass; Linux/Windows reruns remain open.
+
+## January 1 struct updates, defaults and copied lookups
+
+The base was `68a02adc`. Controls landed in `85014884`, `317f133b`, `9f261c97` and `88019ea3`. Production fixes landed in `b6e233b0`, `8b56747d` and `10ab5b53`. Isolated Cargo target discovery landed in `b5c7bf2c`. The host ran macOS 27.3.1 arm64, Rust and Cargo 1.100.1 and the optimized Slime compiler from `34fcce2f`.
+
+Before the changes, native Rust tests passed. Slime output repeated a side-effecting base call once per inherited field, omitted constructor bases, failed to resolve handwritten `Default` with E0211 and raised six `M_CLONED_COPIED` diagnostics on the lookup fixture. Native Slime updates now evaluate a computed base once. The translator explicitly sequences values when all fields may be supplied, preserving Rust side effects even when Slime could omit the base. Both derived and handwritten defaults use the concrete type. Typed collection lookups preserve missing keys and empty slices. Unproven copies, raw pointers and user-defined clone behavior still require review.
+
+All five unedited Rust fixture tests passed in Rust and Slime. The two checks for those fixtures and the negative ownership control also passed. Across the migration crate, 111 checks passed initially and five in two suites required the compiler beside the migration binary. Both suites passed after staging the same optimized binary there, for 116 distinct passing checks. After the lookup code was factored, the 52 directly affected checks and strict Clippy passed.
+
+On the same 26-crate input, functions without a translator diagnostic rose from 10,637 to 10,812 of 14,390 production functions (73.92% to 75.14%) and from 5,638 to 6,071 test functions. Struct update diagnostics went from 1,217 to zero. Copy and clone diagnostics went from 1,402 to 1,103. Both runs had zero Rust parse errors and retained 123 obligations. The release binary shrank from 2,981,440 to 2,979,728 bytes. Single concurrent batch wall times were 44.706 s and 46.059 s (+3.0%). This warrants a quiet qualification run. The baseline and updated JSON SHA-256 digests were `87b67b2758b5d812f01d8457b477ac9b40de9ef34b624e01305424587161aa73` and `47abd1ad3918c6ad7d811c1a97fc9c83f0f28d3cd3ff31ddb207d7dac120dbe8`.
+
+Set `SLIME_BIN` to the optimized compiler, `CARGO_TARGET_DIR` to an isolated build directory and `BASE` to a checkout of `68a02adc`.
+
+```sh
+cargo build --manifest-path "$BASE/Cargo.toml" --locked --offline --release --target-dir "$CARGO_TARGET_DIR/baseline" -p slime-migrate -p slime-port
+cargo build --locked --offline --release -p slime-migrate -p slime-port
+cargo test --locked --offline -p slime-migrate --test z01_updates
+cp -n "$SLIME_BIN" "$CARGO_TARGET_DIR/debug/slime"
+cargo test --offline --locked -p slime-migrate --tests --no-fail-fast
+cargo test --offline --locked -p slime-migrate --test z01_updates --test z01_review_cedar_wave5_adversarial --test z01_round2_regressions --test z01_closure5_regressions --test z01_review_adversarial --test z01_review_round2
+cargo clippy --offline --locked -p slime-migrate -p slime-port --no-deps --all-targets -- -D warnings
+python3 -c 'import json; print(*(f"crates/{x}" for x in json.load(open("docs/v0.1.0/evidence/orders/Z01/slime26_w4b_summary.json"))["e02_pareto"]), sep="\n")' > "$CARGO_TARGET_DIR/slime26.txt"
+time "$CARGO_TARGET_DIR/baseline/release/slime-migrate" batch "$CARGO_TARGET_DIR/slime26.txt" -o "$CARGO_TARGET_DIR/baseline/slime26" --json > "$CARGO_TARGET_DIR/baseline/slime26.json"
+time "$CARGO_TARGET_DIR/release/slime-migrate" batch "$CARGO_TARGET_DIR/slime26.txt" -o "$CARGO_TARGET_DIR/final26" --json > "$CARGO_TARGET_DIR/final26.json"
+wc -c "$CARGO_TARGET_DIR/baseline/release/slime-migrate" "$CARGO_TARGET_DIR/release/slime-migrate"
+```
+
+Z01 stays provisional. The batch measured translator diagnostics only. The 90% unedited target, whole-package checks, all translated tests, 100 open crates, target platforms and performance within 5% remain open. Package import cycles and unsupported library dependencies still need work.

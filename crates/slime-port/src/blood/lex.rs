@@ -13,6 +13,8 @@ pub enum TokKind {
     Float(String),
     /// Double-quoted string literal (raw unescaped contents).
     Str(String),
+    /// Byte string, including non-UTF8 escapes.
+    Bytes(Vec<u8>),
     /// Single-quoted char literal (raw contents, e.g. `0`, `\n`).
     Char(String),
     /// Single- or multi-character symbol/operator.
@@ -104,50 +106,61 @@ pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
             });
             continue;
         }
-        if b == b'"' {
+        let is_bytes = b == b'b' && bytes.get(i + 1) == Some(&b'"');
+        if b == b'"' || is_bytes {
             let start_line = line;
-            i += 1;
-            let mut val = String::new();
-            let mut closed = false;
+            let triple = !is_bytes && bytes[i..].starts_with(b"\"\"\"");
+            let width = if triple { 3 } else { 1 };
+            i += width + usize::from(is_bytes);
+            let mut value = Vec::new();
             while i < bytes.len() {
-                let c = src[i..].chars().next().unwrap_or('\0');
-                if c == '"' {
-                    i += 1;
-                    closed = true;
+                if bytes[i] == b'"' && (!triple || bytes[i..].starts_with(b"\"\"\"")) {
                     break;
                 }
-                if c == '\\' {
-                    i += 1;
-                    if i >= bytes.len() {
-                        break;
-                    }
-                    let esc = src[i..].chars().next().unwrap_or('\0');
-                    i += esc.len_utf8();
-                    match esc {
-                        'n' => val.push('\n'),
-                        'r' => val.push('\r'),
-                        't' => val.push('\t'),
-                        '0' => val.push('\0'),
-                        '\\' => val.push('\\'),
-                        '"' => val.push('"'),
-                        '\'' => val.push('\''),
-                        other => val.push(other),
-                    }
-                } else {
-                    if c == '\n' {
-                        line += 1;
-                    }
-                    val.push(c);
-                    i += c.len_utf8();
+                let byte = bytes[i];
+                i += 1;
+                if byte != b'\\' {
+                    if byte == b'\n' { line += 1; }
+                    value.push(byte);
+                    continue;
                 }
+                let esc = *bytes.get(i).ok_or((line, "unfinished string escape".into()))?;
+                i += 1;
+                value.push(match esc {
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'0' => 0,
+                    b'u' if bytes.get(i) == Some(&b'{') => {
+                        let end = src[i..].find('}').map(|len| i + len)
+                            .ok_or((line, "unterminated Unicode escape".into()))?;
+                        let scalar = u32::from_str_radix(&src[i + 1..end], 16).ok()
+                            .and_then(char::from_u32)
+                            .ok_or((line, "invalid Unicode scalar".into()))?;
+                        value.extend_from_slice(scalar.encode_utf8(&mut [0; 4]).as_bytes());
+                        i = end + 1;
+                        continue;
+                    }
+                    b'x' => {
+                        let hex = src.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())
+                            .ok_or((line, "expected two hexadecimal digits after byte escape".into()))?;
+                        i += 2;
+                        hex
+                    }
+                    other => other,
+                });
             }
-            if !closed {
+            if i >= bytes.len() {
                 return Err((start_line, "unterminated string literal".to_owned()));
             }
-            tokens.push(Token {
-                kind: TokKind::Str(val),
-                line: start_line,
-            });
+            i += width;
+            if triple {
+                value = dedent(&value);
+            }
+            let kind = if is_bytes { TokKind::Bytes(value) } else {
+                TokKind::Str(String::from_utf8(value).map_err(|_| (line, "invalid UTF-8 text literal".to_owned()))?)
+            };
+            tokens.push(Token { kind, line: start_line });
             continue;
         }
         if b == b'\'' {
@@ -268,9 +281,23 @@ pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
     Ok(LexOutput { tokens, comments })
 }
 
+// The first newline and the line containing the closing delimiter
+// delimit a block, and its indentation is not part of the value.
+fn dedent(bytes: &[u8]) -> Vec<u8> {
+    let Some(body) = bytes.strip_prefix(b"\r\n").or_else(|| bytes.strip_prefix(b"\n")) else {
+        return bytes.to_vec();
+    };
+    let Some(last) = body.iter().rposition(|b| *b == b'\n') else { return body.to_vec() };
+    let indent = &body[last + 1..];
+    if !indent.iter().all(|b| matches!(b, b' ' | b'\t')) { return body.to_vec(); }
+    body[..last].split(|b| *b == b'\n')
+        .map(|line| line.strip_prefix(indent).unwrap_or(line))
+        .collect::<Vec<_>>().join(&b'\n')
+}
+
 fn match_sym(rest: &str) -> Option<&'static str> {
     const SYMS: &[&str] = &[
-        "..=", "->", "=>", "..", "::", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>",
+        "<<=", ">>=", "??", "..=", "->", "=>", "..", "::", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>",
         "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
         "(", ")", "{", "}", "[", "]", ",", ";", ":", ".", "@", "#",
         "+", "-", "*", "/", "%", "&", "|", "^", "!", "~", "=", "<", ">", "?",

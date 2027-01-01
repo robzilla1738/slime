@@ -610,18 +610,20 @@ fn is_synth_option_or_result_enum(e: &crate::types::EnumDef) -> bool {
 }
 
 
-pub(crate) fn caller_satisfies_cap(caller: &Function, cap: &str) -> bool {
-    caller.needs.contains(cap) || (caller.name == "main" && cap == "Console")
+pub(crate) fn caller_satisfies_cap(module: &Module, caller: &Function, cap: &str) -> bool {
+    caller.needs.contains(cap)
+        || (cap == "Console" && (caller.name == "main" || module.test_roots.contains(&caller.id)))
 }
 
 pub(crate) fn caller_satisfies_caps(
+    module: &Module,
     callee_needs: &crate::types::CapabilitySet,
     caller: &Function,
 ) -> bool {
     callee_needs
         .caps
         .iter()
-        .all(|cap| caller_satisfies_cap(caller, cap))
+        .all(|cap| caller_satisfies_cap(module, caller, cap))
 }
 
 mod function;

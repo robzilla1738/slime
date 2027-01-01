@@ -477,3 +477,503 @@ python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 - `packages/media/src/mp3.slime`: rejected mid-stream channel or sample-rate changes (`hdr.channels != info.channels || hdr.sample_rate != info.sample_rate` -> `UnsupportedFeature` `code=1147`) preventing mono-to-stereo `max_output_bytes` bypass and frame-label corruption, and enforced `limits.max_samples` (`code=1146`) on `est_samples * info.channels`.
 - `packages/media/tests/test_w4g_d09.py`: added `mp3-switch-ch` (44.1 kHz mono + stereo) and `mp3-switch-sr` (44.1 kHz + 48 kHz stereo) negative controls (`9/9` negative controls total).
 - Re-verified (`exit 0`, macOS `arm64`, `slime 0.0.10`, `media_cli` `1,237,352 B` raw / `959,448 B` code, `slime.lock` updated): `slime check packages/media --offline` (`0 errors`), `slime test packages/media` (`1/1`, `100.819 ms`), `test_w4g_d09.py` (`ALL WAVE 4G D09 TESTS PASSED`, `9/9` neg controls), `ecosystem_audit.py --strict-trusted` (`66/66`, `0` failed, `121` tests), `swarm.py verify --against origin/v0.1.0/integration` clean.
+
+## January 1 follow-up · VP8 video and WebP arithmetic
+
+Implementation `f208a4f87527da937592f63ebf57d22b4981a387` on base `68a02adc`, macOS 27.3.1 arm64, Slime 0.0.10 from the Q10 worktree, FFmpeg 9.1 with libvpx, Python 3.15.3. D09 remains provisional.
+
+- Safe Slime now decodes fixed-size VP8 tracks in IVF and unlaced WebM into tightly packed I420. The packet API accepts ordered byte ranges. [RFC 6386](https://www.rfc-editor.org/rfc/rfc6386.html) defines the entropy context, macroblock motion modes, fractional prediction, filter thresholds and reference state. The video and still-image paths share reconstruction.
+- The WebM reader selects the first VP8 video track and skips unrelated blocks. Packet count, nesting, element count, dimensions, pixels, aggregate visible output and byte ranges are checked before reconstruction. Hidden pictures update prediction state without adding output frames.
+- At `ceae18a8` the WebP control passed and video exited 2. At `f5f7b429` the CLI incorrectly accepted a shortened coefficient partition. The decoder now detects lookahead exhaustion. At `7a78aad5` it rejected a valid two-pass stream by counting visible pictures against the packet count. At `2d676398` the VM trapped on a dequantized coefficient of 65536 times 35468, with both controls passing. Both transform passes now shift the wide product before narrowing.
+
+Reproduce from the repository root with the Slime binary on PATH.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+slime --version
+python3 --version
+ffmpeg -version
+slime test packages/media --offline --no-record --json
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+python3 -B packages/media/tests/test_vp8_video.py "$MCLI"
+python3 -B packages/media/tests/test_w2d_d09.py "$MCLI"
+(
+  cd "$OUT"
+  for phase in 1 2; do
+    ffmpeg -loglevel error -f lavfi -i testsrc2=size=160x128:rate=20 -frames:v 60 -threads 1 -c:v libvpx -b:v 180k -pass "$phase" -lag-in-frames 18 -auto-alt-ref 1 -f ivf "alt-$phase.ivf"
+  done
+  SLIME_GRANT_FS_ROOT="$PWD" leaks --atExit -- "$MCLI" vp8-ivf alt-2.ivf alt-final.yuv
+  ffmpeg -loglevel error -i alt-2.ivf -fps_mode passthrough -pix_fmt yuv420p -f rawvideo - | cmp - alt-final.yuv
+)
+```
+
+- VM 3/3 in 232 ms, including exact frame/output bounds and independent inverse-transform values. The native CLI built in 12.77 s. The dev tool grew from 1,327,864 to 1,379,928 bytes (+52,064 bytes). This measures the test CLI only. No guarded binary or speed qualification is inferred.
+- Native output matched FFmpeg byte for byte on 5 solid, 10 cropped, 20 moving, 15 realtime and 60 two-pass frames. Four hidden packets updated references. Twenty frames remuxed with a separate audio track across multiple WebM clusters matched the IVF result. Seven invalid IVF cases and two invalid WebM cases returned errors. The two-pass decode reported zero leaked bytes with the macOS leaks tool.
+- Existing WebP tests passed all 17 keyframe cases, mixed animation, alpha and rejection checks. The locked CLI check reported zero errors.
+
+Still open are WebM video lacing and encoded tracks, multiple unknown-sized live clusters, midstream dimension changes, AVIF/AV1 pixel synthesis, VP9, H.264, HEVC, Opus SILK/CELT, broader format and GPU coverage, the official conformance corpora, one billion fuzz cases per format, and the original 1.2× C decoder target. No acceptance or release decision follows from this evidence.
+
+## January 1 follow-up · H.264 intra decoding
+
+Implementation `2b2fb44844519d0da9e47bb0e667335a52d2678d` builds on the VP8 branch at `6792a1a5`. Platform macOS 27.3.1 arm64, Python 3.15.3, FFmpeg 9.1 with libx264, Slime 0.0.10 from the Q10 worktree.
+
+The new public `media.h264.decode_h264_idr` accepts a progressive, single-slice, 8-bit 4:2:0 Annex B IDR access unit. It reads in-band parameter sets, removes emulation-prevention bytes, decodes Exp-Golomb syntax and CAVLC residuals, reconstructs intra 4×4, 16×16, chroma and PCM blocks, filters edges, crops the result and returns planar I420. Coded dimensions, visible dimensions, output size, input size and NAL count are bounded. The implementation uses safe Slime without a host codec. The [ITU H.264 specification](https://www.itu.int/rec/T-REC-H.264-202108-S/en) supplies the numerical mappings in tables 8-15 through 8-17 and 9-4 through 9-10. The variable-length code tables are stored as binary trees.
+
+At `86b61079` the PNG control passed but the new decoder command returned exit 2. The current differential suite independently encodes with libx264, then compares each byte to FFmpeg's native H.264 decoder.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+slime test packages/media --offline --no-record --json
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+python3 -B packages/media/tests/test_h264.py "$MCLI"
+(
+  cd "$OUT"
+  ffmpeg -loglevel error -f lavfi -i testsrc=size=160x96 -pix_fmt yuv420p -c:v libx264 -threads 1 -frames:v 1 -profile:v baseline -qp 14 -x264-params keyint=1:deblock=0,0 test-4.h264
+  SLIME_GRANT_FS_ROOT="$PWD" leaks --atExit -- "$MCLI" h264-idr test-4.h264 leak.yuv
+  ffmpeg -loglevel error -c:v h264 -i test-4.h264 -pix_fmt yuv420p -f rawvideo - | cmp - leak.yuv
+)
+```
+
+- The VM passed 4/4 in 224 ms, including a full decoded picture, a one-byte-short output budget, a one-pixel-short limit and an insufficient NAL budget. The locked CLI check passed. The native dev CLI built in 12.91 s and grew from 1,379,928 to 1,431,784 bytes (+51,856). The Mac leaks check reported zero leaked bytes.
+- All 13 pictures matched exactly, including the cropped 70×50 picture, deblocking and seeded noise at eight quantizers from 1 to 51. The six negative streams covering truncated headers, damaged payloads, invalid prefixes, a forbidden header bit, CABAC and multiple pictures were rejected.
+- D09 stays provisional. This API is for one intra picture. Inter prediction, CABAC, High profile, multiple slices, interlaced pictures and MP4 sample extraction remain open alongside other codecs, official conformance suites, cross-engine and platform proofs, GPU coverage, one billion fuzz runs per format and the 1.2× decoder performance target.
+
+## January 1 follow-up · H.264 multiple slices and P pictures
+
+The base for this change is `ae86a2de`. At `f494f74e`, the five single-slice cases passed and three-slice input returned `UnsupportedFeature`. Commit `9487faed` adds contiguous raster-ordered slices with independent entropy and neighbor boundaries. At `6a0d8c47` video still returned `unknown_command`. Commit `740b19d458589ba11c8f682a4fab9f9dec5fc8cb` adds `decode_h264_video` for Annex B I/P streams using one unweighted short-term reference. It handles skipped macroblocks, partitioned motion down to 4×4, quarter-sample luma, eighth-sample chroma, residuals, edge strength selection, frame-number wrapping and IDR refresh. Frame, packet and aggregate output budgets apply before allocating the next picture.
+
+The differential test correction at `0168b0fb` has its own proof. FFmpeg's default rawvideo muxer duplicated ten frames when converting the 12 fps crop stream to 24 fps. The stream has ten packets per ffprobe. Passthrough framemd5 produced ten distinct matching images. The suite now requires an independent exact byte count from the encoded frame count and dimensions, plus exact equality to every decoded sample.
+
+Reproduced on macOS 27.3.1 arm64 with Slime 0.0.10, FFmpeg 9.1, Python 3.15.3 and the macOS leaks tool.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+slime test packages/media --offline --no-record --json
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+python3 -B packages/media/tests/test_h264.py "$MCLI"
+python3 -B packages/media/tests/test_h264_video.py "$MCLI"
+(
+  cd "$OUT"
+  ffmpeg -loglevel error -f lavfi -i testsrc2=size=126x82:rate=12 -pix_fmt yuv420p -c:v libx264 -threads 1 -frames:v 10 -profile:v baseline -qp 23 -x264-params ref=1:scenecut=0:deblock=1,1 crop.h264
+  ffprobe -loglevel error -show_entries frame=pkt_pos,pict_type,width,height -of csv crop.h264
+  ffmpeg -hide_banner -i crop.h264 -pix_fmt yuv420p -f rawvideo duplicated.yuv
+  ffmpeg -loglevel error -i crop.h264 -fps_mode passthrough -pix_fmt yuv420p -f framemd5 -
+  ffmpeg -loglevel error -f lavfi -i testsrc2=size=128x96 -pix_fmt yuv420p -c:v libx264 -threads 1 -frames:v 14 -profile:v baseline -qp 23 -x264-params ref=1:scenecut=0:slices=3:keyint=5 test-4.h264
+  SLIME_GRANT_FS_ROOT="$PWD" leaks --atExit -- "$MCLI" h264-video test-4.h264 leak.yuv
+  ffmpeg -loglevel error -i test-4.h264 -fps_mode passthrough -pix_fmt yuv420p -f rawvideo - | cmp - leak.yuv
+)
+```
+
+The VM passed 5/5 in 249 ms. The locked CLI check passed. The native dev tool grew from 1,431,784 to 1,466,856 bytes (+35,072). The uncached build took 12.17 seconds. All 16 single-picture cases and 54 pictures in five video streams matched FFmpeg exactly. Nine malformed or unsupported single-picture inputs and three damaged streams were rejected. The 14-frame refresh case reported zero leaked bytes.
+
+Still open are multi-reference lists, reference reordering, weighted prediction, adaptive marking, B pictures, constrained intra prediction in P pictures, CABAC, interlaced/High-profile video, flexible slice ordering, MP4 extraction and the rest of D09 including Opus synthesis, AVIF/AV1 pixels, HEVC, VP9 and all original qualification targets. This is implementation evidence only.
+
+## January 1 follow-up · Ogg Opus SILK synthesis
+
+The baseline at `334a20e4` parsed Ogg headers and returned `UnsupportedCodec` for waveform synthesis. With the independent oracle at `c6806adb`, the probe passed and the CLI lacked a decode command. `60468d86` implements mono SILK. The stereo comparison at `9e512e9d` returned `UnsupportedFeature` until `bd262f91`. In-band redundancy at `f8744bf7` failed until `4695d9a2`. The lost-page case at `e1ca9ba7` initially returned 268 samples despite a gap. Implementation commit `1389fc06eb68a5697fa1da3cd3e67b732667d5ec` rejects discontinuous input and checks full decoded sample budgets before trimming in place.
+
+The Slime implementation follows [RFC 6716 sections 4.1 and 4.2](https://www.rfc-editor.org/rfc/rfc6716#section-4.2) including its probability and vector tables. It uses [the reference resampler's native-rate delays](https://github.com/xiph/opus/blob/main/silk/resampler.c) and [RFC 7845](https://www.rfc-editor.org/rfc/rfc7845) gain and timing units. FFmpeg generates the test inputs. Python calls libopus only as an independent reference decoder. Neither the package nor its CLI links native codec libraries.
+
+Measured on macOS 27.3.1 arm64 with Slime 0.0.10, Python 3.15.3, FFmpeg 9.1, libopus 1.6.1 and macOS leaks.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+slime test packages/media --offline --no-record --json
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+python3 -B packages/media/tests/test_opus_silk.py "$MCLI"
+python3 -B packages/media/tests/test_opus_framing.py "$MCLI"
+(
+  cd "$OUT"
+  ffmpeg -loglevel error -f lavfi -i anoisesrc=color=pink:seed=12:sample_rate=8000 -t 0.30 -c:a libopus -application voip -b:a 12k -frame_duration 20 -vbr on noise8000.ogg
+  SLIME_GRANT_FS_ROOT="$PWD" leaks --atExit -- "$MCLI" opus-decode noise8000.ogg leak.f32
+)
+```
+
+The VM passed 6/6 in 263 ms and the locked CLI check passed. The native dev tool grew from 1,466,856 to 1,782,888 bytes (+316,032). The last build took 10.31 seconds. The 2,400-sample leak check reported zero leaked bytes.
+
+All 36 synthetic 8, 12 and 16 kHz waveform comparisons passed at 31.04–55.10 dB SNR without shifting outputs. These cover mono 10/20/40/60 ms frames, stereo and continuous playback with redundant frames. Four packed CBR/VBR streams passed, including padding and negative gain. The decoder rejected all 15 damaged or unsupported inputs. All 2,304 seeded entropy packets in valid envelopes produced bounded PCM of the expected length.
+
+This covers fixed-rate SILK-only streams with mapping family zero. CELT, Hybrid, resampling across rate changes, chained streams, multistream mappings, packet-loss recovery, Opus conformance vectors, the remaining image/video formats, billion-run fuzzing per format and the 1.2× speed target remain open. The synthetic comparison threshold supplements the original requirements. This is implementation evidence only.
+
+## January 1 follow-up · CELT, Hybrid and Opus transitions
+
+Base `cd2fa204` could decode fixed-rate mono and stereo SILK. The independent waveform cases at `5b9c2497` returned `UnsupportedCodec` on the first CELT packet. `2fc5eed7` passed all 12 CELT cases and rejected the first Hybrid packet. `786464fd` implements Hybrid's shared range stream, low-band resampling and upper-band synthesis. The 32-packet mode-change test in `366dc2a8` then returned `UnsupportedFeature` at the first redundant transition. Commit `78fd73ed` adds rate selection, transition-frame decoding, layer resets and crossfades. Final implementation `88eb90c2d73d2dda7170917e15fb3240b95c3017` includes media VM coverage and malformed packet tests.
+
+The decoder follows [RFC 6716 sections 4.1, 4.3 and 4.5](https://www.rfc-editor.org/rfc/rfc6716#section-4.3) with [RFC 8251](https://www.rfc-editor.org/rfc/rfc8251) folding behavior and [Xiph's numerical tables](https://github.com/xiph/opus/tree/v1.5.2/celt). Attribution is in `packages/media/OPUS-NOTICE`. Slime implements both transform and predictive layers. The Python tests use FFmpeg and libopus solely to generate independent packets and reference PCM.
+
+The machine ran macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1, libopus 1.6.1 and macOS leaks.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+slime test packages/media --offline --no-record --json
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+python3 -B packages/media/tests/test_opus_celt.py "$MCLI"
+python3 -B packages/media/tests/test_opus_switches.py "$MCLI"
+python3 -B packages/media/tests/test_opus_ranges.py "$MCLI"
+python3 -B packages/media/tests/test_opus_silk.py "$MCLI"
+python3 -B packages/media/tests/test_opus_framing.py "$MCLI"
+PYTHONPATH=packages/media/tests python3 -B -c 'from test_opus_switches import encode_transition; import sys; open(sys.argv[1], "wb").write(encode_transition())' "$OUT/switch.ogg"
+(
+  cd "$OUT"
+  SLIME_GRANT_FS_ROOT="$PWD" leaks --atExit -- "$MCLI" opus-decode switch.ogg leak.f32
+)
+```
+
+The VM passed 7/7 in 372 ms. The locked check passed. The native dev tool grew from 1,782,888 to 2,100,376 bytes (+317,488). The build after implementing switches took 13.84 seconds. The final incremental build took 5.97 seconds. The 30,408-sample transition stream reported zero leaked bytes.
+
+All 12 CELT (102.08–140.47 dB) and six Hybrid (45.12–51.42 dB) synthetic waveform comparisons exceeded the test threshold of 30 dB at 48 kHz without time alignment. The 32-packet mode-change stream reached 48.67 dB. The suite covered 100 bounds and silence cases across all CELT and Hybrid configurations. Prior SILK tests passed with 36 waveform comparisons, four packed streams, 15 rejections and 2,304 seeded payloads.
+
+These results cover Ogg mapping family zero. Chained streams, multistream mapping, concealment for missing or DTX packets, official conformance vectors and hardware qualification remain open. The inverse transform currently uses a direct cosine recurrence. Faster transforms, the original 1.2× speed requirement and billion-run fuzzing remain qualification work. AVIF/AV1, HEVC, VP9 and further AVC coverage remain outside this change.
+
+## Lossless AV1 still pictures and AVIF alpha
+
+The independent oracle in `5b944282` passed the probe on `8d21d75e` but the CLI had no AV1 pixel path (exit 2). Commit `707ca2d7` decoded the first 18 pictures. The alpha cases at `2a149d42` returned `UnsupportedFeature` 750 before `b13b6d15` resolved the primary and auxiliary item associations. The checkerboard added in `e0dbb909` returned `UnsupportedFeature` 1721 before `e3217a807892f6e2b4f51d1c76705b068db67805` implemented palette prediction and cache reuse.
+
+The [AOMedia AV1 bitstream specification](https://aomediacodec.github.io/av1-spec/) supplies the numerical CDF and filter tables. Safe Slime reads the OBUs, decodes arithmetic symbols, partitions each superblock, reconstructs the prediction and 4×4 residual, then converts planes to RGBA. No external decoder runs in the package. Tests ran on macOS 27.3.1 arm64 with Slime 0.0.10, Python 3.15.3, Pillow 13.0.0, libavif 1.4.2 and FFmpeg 9.1.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+slime test packages/media --offline --no-record --json
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+stat -f %z "$MCLI"
+python3 -B packages/media/tests/test_av1_lossless.py "$MCLI"
+python3 -B packages/media/tests/test_avif_alpha.py "$MCLI"
+(
+  cd "$OUT"
+  export SLIME_GRANT_FS_ROOT="$PWD"
+  python3 -B -c 'from PIL import Image; Image.new("RGB",(64,48),"red").save("lossy.avif",quality=65,speed=6); Image.new("RGBA",(16,24),(45,22,19,91)).save("alpha-fixture.avif",quality=100,speed=6,subsampling="4:4:4")'
+  "$MCLI" avif-probe lossy.avif
+  "$MCLI" avif-decode lossy.avif || test "$?" = 1
+  leaks --atExit -- "$MCLI" avif-decode alpha-fixture.avif leak.rgba
+)
+```
+
+All 24 opaque files matched every output plane byte from libdav1d. Cases include odd sizes, 64-pixel boundaries, 4:4:4 and 4:2:0, noise, gradients, grayscale, flat colors and two-, five- and eight-color patterns. All 4:4:4 conversions agreed with Pillow to one RGB level. All three transparent files preserved alpha exactly. All 15 malformed item references, dimensions, roles, property associations and OBU flags returned errors. The lossy control probed successfully and returned `UnsupportedCodec` 1710 on decode. The local FFmpeg build lacks the optional libaom still-picture encoder flag, so Pillow supplied the encoded inputs.
+
+The VM passed 8/8 in 474 ms and the locked CLI check passed. The development build took 18.01 seconds. Its size grew from 2,100,376 to 2,252,584 bytes (+152,208). macOS leaks reported zero leaked bytes in the alpha run.
+
+This covers single-tile reduced still-picture headers with 8-bit lossless monochrome, 4:2:0 and 4:4:4. The 4:2:0 RGBA conversion uses nearest-neighbor chroma expansion. Other chroma filters, color management, transformed items, premultiplied alpha, multiple extents, AVIF grids and animation remain open. Lossy AV1, intra block copy, multiple tiles, high bit depth, super-resolution, film grain and inter frames remain open. HEVC, VP9, further AVC profiles, official conformance input, billion-run fuzzing, hardware results and the 1.2× speed target still need work.
+
+## Quantized AVIF and intra block copy
+
+Base `065fb12d` probed the generated lossless and lossy items, but returned `UnsupportedCodec` 1710 on the first lossy image in `b8327257`. The extra cases in `b31c9df9` exposed a 12-sample mismatch of one level each on the last chroma row of a 55×33 image. The decoder now retains reconstructed luma beyond the crop for chroma prediction. Commit `85530f45` matched all 46 of the first quantized inputs. The two repeated-label screenshots in `824f8cea` still returned `UnsupportedFeature` 1720.
+
+Implementation `623f812a9c5f52f4ebb5bfa590c5816ca0147cbc` includes intra block copy, integer motion, and variable transform trees. Commit `bc5de482` updates the optional libaom comparison separately. The old valid red image assertion required the unsupported-quantizer error even for correctly decoded pictures. The test now checks the complete decoded planes independently against FFmpeg, and checks the red color and alpha for all 3,072 pixels. The negative sequence-only test remains.
+
+The safe Slime decoder uses [AV1 sections 7.11–7.15 and 9](https://aomediacodec.github.io/av1-spec/) for intra prediction, integer transforms, deblocking, constrained directional enhancement, quantizer weights and probability tables. It decodes WHT, DCT, ADST, flipped ADST and identity transforms. For the coefficient tables, four hexadecimal digits hold one cumulative frequency or update counter. Only the selected probability bank is expanded for the tile. Two digits hold each unsigned weight in the three fundamental quantizer matrices per level and plane type. All smaller matrices use the specified phase and subsampling. The tests generate inputs outside the package using Pillow. Slime receives only AVIF or AV1 bytes.
+
+Machine and tools were macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, Pillow 13.0.0, libavif 1.4.2, FFmpeg 9.1, libdav1d 1.5.5 and macOS leaks.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+slime test packages/media --offline --no-record --json
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+stat -f %z "$MCLI"
+python3 -B packages/media/tests/test_av1_quantized.py "$MCLI"
+python3 -B packages/media/tests/test_av1_lossless.py "$MCLI"
+python3 -B packages/media/tests/test_avif_alpha.py "$MCLI"
+python3 -B -c 'from PIL import Image; import sys; Image.new("RGB",(64,48),"red").save(sys.argv[1],quality=65,speed=6,subsampling="4:2:0")' "$OUT/t.avif"
+PYTHONPATH=packages/media/tests python3 -B -c 'import differential,sys; differential.check_red_avif(sys.argv[1],differential.Path(sys.argv[2]))' "$MCLI" "$OUT"
+(
+  cd "$OUT"
+  SLIME_GRANT_FS_ROOT="$PWD" leaks --atExit -- "$MCLI" avif-decode t.avif leak.rgba
+)
+```
+
+All 52 new comparisons (51 quantized pictures and a quality-100 chart) plus the previous 24 lossless pictures matched every plane byte from libdav1d. Inputs included noise, gradients, solid colors, site artwork, a harbor rendering and chart screenshots, up to 512×384. The 4:4:4 RGB conversions matched Pillow to one level. Three alpha planes matched exactly and 15 malformed cases returned errors. VM tests passed 10/10 in 438 ms, including input truncation, transform samples, vector bounds, decode delay and a subsampled footprint. The locked CLI check passed. The red comparison helper passed with a Pillow-encoded equivalent because this FFmpeg build lacks the libaom encoder. The red image reported zero leaked bytes. The development CLI grew from 2,252,584 to 2,537,416 bytes (+284,832). The native build with motion compensation took 14.12 seconds and the final incremental build took 2.93 seconds.
+
+This remains a single-tile 8-bit reduced-header decoder. Multiple tiles, segmentation, local loop-filter deltas, Wiener and self-guided restoration, film grain, high bit depth, super-resolution, inter frames, animation, grid items and color management remain open. The original hardware, speed, billion-run fuzz and independent conformance targets remain open. No qualification or release is asserted.
+
+### AV1 keyframe streams and tile groups
+
+The control and independent decoder comparison at `9507c96a` passed for the reduced-header still and failed with UnsupportedCodec 1703 on an ordinary 128×96 keyframe at `86a382d1`. The standalone test correction at `9c9f7588` accounts for FFmpeg's space-padded header trace columns. Implementation `65bbc12f` adds full sequence and shown keyframe headers, explicit and uniform tile grids, contiguous tile groups, independent per-tile arithmetic and prediction contexts, and cross-tile deblocking and enhancement. The public video path bounds frame count and cumulative decoded bytes. The still path rejects a second frame.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, Pillow 13, FFmpeg 9.1 with SVT-AV1 4.3.0 and libdav1d.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+slime test packages/media --offline --no-record --json
+time python3 -B packages/media/tests/test_av1_video.py "$MCLI"
+(
+  cd "$OUT"
+  ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=320x256:rate=3 -frames:v 3 -c:v libsvtav1 -preset 10 -crf 32 -g 1 -svtav1-params tile-columns=1:tile-rows=1 -pix_fmt yuv420p -f obu -y clip.obu
+  SLIME_GRANT_FS_ROOT="$PWD" leaks --atExit -- "$MCLI" av1-video clip.obu clip.raw
+)
+```
+
+The locked package check and 11/11 VM tests passed (2.33 s). The native driver grew from 2,537,416 to 2,621,320 bytes (+83,904). Its build took 17.59 s and the differential test took 1.43 s. All 20 SVT-AV1 keyframes matched every decoded planar byte from libdav1d, as did the AVIF control, split four-group frame and separately repacked nonuniform grid. Malformed group order, gaps, duplicates, truncation, excessive tile lengths and inter prediction were rejected. Three frames of four tiles each reported zero leaked bytes.
+
+Remaining AV1 work includes predictive and hidden frames, container playback, timed decoder models, segmentation, local loop-filter deltas, restoration, film grain, super-resolution, high bit depth and animation. Hardware, performance and billion-run fuzz qualification remain open. This is implementation evidence only.
+
+### VP9 Profile 0 key pictures
+
+The independent test in `42d4c2b3` agreed across FFmpeg's VP9 and libvpx-vp9 decoders on the first input. The driver at `a2451c53` returned unknown command. Implementation `83275195` adds a bounded safe Slime arithmetic decoder, probability updates, recursive partitioning and all ten intra predictors, lossless Walsh-Hadamard and quantized DCT/ADST reconstruction, loop filtering and fixed-resolution keyframe IVF. Numerical tables and algorithm definitions follow the [VP9 specification](https://storage.googleapis.com/downloads.webmproject.org/docs/vp9/vp9-bitstream-specification-v0.7-20170222-draft.pdf) sections 6, 8, 9 and 10. The first lossy run exposed an inverse ADST ordering error, corrected by completing both addition pairs before rotating their outputs.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 and libvpx 1.17.0.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+slime test packages/media --offline --no-record --json
+stat -f %z "$MCLI"
+time python3 -B packages/media/tests/test_vp9.py "$MCLI"
+ffmpeg -loglevel error -i site/art/slime.jpg -vf scale=526:318 -c:v libvpx-vp9 -pix_fmt yuv420p -threads 1 -speed 3 -tile-columns 1 -tile-rows 1 -crf 44 -b:v 0 -f ivf -y "$OUT/526x318-44.ivf"
+(
+  cd "$OUT"
+  SLIME_GRANT_FS_ROOT="$PWD" leaks --atExit -- "$MCLI" vp9-ivf 526x318-44.ivf leak.yuv
+)
+```
+
+All 33 pictures (21 single keyframes, nine frames in three IVF clips and three tiled site artwork frames) matched both independent decoders byte for byte. All 33 negative cases returned errors. The VM passed 12/12 in 2.54 s, including all 384 samples of a lossless keyframe and checks on budgets and arithmetic padding. Locked package check passed. Native test driver size rose from 2,621,320 to 2,724,472 bytes (+103,152). Build time was 17.09 s and the native differential took 3.07 s. A four-tile picture returned zero leaked bytes.
+
+Remaining VP9 work includes inter prediction, hidden and repeated frames, segmentation, higher profiles, scaled display sizes, superframes and WebM playback. The broader D09 conformance, hardware, performance and billion-run fuzz targets remain open.
+
+### VP9 predictive video
+
+Proof `5468763e` at baseline `0fcbb8fc` confirmed the first keyframe against both FFmpeg VP9 decoders, then failed to decode a predicted frame with UnsupportedFeature 1822. Implementation `508ef57d` retains immutable reference offsets into previously decoded planar samples, updates probability contexts and motion fields, reads single-reference inter modes and motion differences, and performs horizontal and vertical subpixel interpolation. Repeated display can address each of eight initialized slots. Unsupported dependencies on serial probability adaptation fail before returning the stream. An early chroma mismatch disappeared when the loop filter selected metadata from the upper-left luma cell of each aligned 2×2 group per section 8.8.2 of the [VP9 specification](https://storage.googleapis.com/downloads.webmproject.org/docs/vp9/vp9-bitstream-specification-v0.7-20170222-draft.pdf).
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 and libvpx 1.17.0.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+slime test packages/media --offline --no-record --json
+time python3 -B packages/media/tests/test_vp9_video.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9.py "$MCLI"
+(
+  cd "$OUT"
+  ffmpeg -loglevel error -f lavfi -i testsrc2=size=128x96:rate=12 -frames:v 6 -c:v libvpx-vp9 -g 20 -crf 32 -b:v 0 -threads 1 -f ivf -y default.ivf
+  SLIME_GRANT_FS_ROOT="$PWD" leaks --atExit -- "$MCLI" vp9-ivf default.ivf leak.yuv
+)
+```
+
+Seven clips containing 54 frames plus seven appended repeat displays matched both FFmpeg's VP9 decoder and libvpx-vp9 byte for byte. The streams exercise ordinary motion, low delay, lossless coding, real-time encoding, error resilience, partial blocks, four tiles and a second keyframe. All 21 checks for missing references, truncation and standalone predicted frames failed as expected with the last successful output intact. The 33 keyframe comparisons and malformed cases still passed. The VM passed 12/12 in 2.34 s. The locked package check passed and the six-frame clip reported zero leaked bytes. Native test driver size grew from 2,724,472 to 3,024,520 bytes (+300,048). Build took 21.08 s, the motion comparison took 3.67 s and the keyframe regression took 2.80 s.
+
+WebM, compound prediction, hidden frames, segmentation, serial adaptation, superframes, rescaling and higher profiles remain open. The footprint of the native test driver warrants review during optimization. This proof does not close hardware, performance, conformance or billion-run fuzz targets.
+
+### VP9 WebM playback
+
+At `0fca9bc7` the IVF control from `3b0a660c` matched both VP9 decoders, while the WebM driver returned unknown command. Implementation `a8dcd617` shares bounded WebM traversal between VP8 and VP9, selects the requested video track across clusters and accepts SimpleBlock and unlaced BlockGroup records. IVF and WebM use a common validated VP9 packet path. Container-invisible pictures consume the frame and output budgets. Their samples are retained for prediction until the last packet, then the output is compacted in place.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 and libvpx 1.17.0.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+slime test packages/media --offline --no-record --json
+time python3 -B packages/media/tests/test_vp9_webm.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9_video.py "$MCLI"
+time python3 -B packages/media/tests/test_vp8_video.py "$MCLI"
+```
+
+The six-frame audio-first WebM, matching BlockGroup stream and four visible frames after suppressing two references matched every expected byte. Nine malformed or unsupported inputs and two wrong-codec calls failed without partial output. Seven VP9 motion clips, VP8 video and WebM, four hidden VP8 reference packets, the 13 VM tests (2.36 s) and the locked dependency check passed. Native driver size grew from 3,024,520 to 3,041,080 bytes (+16,560). Initial build took 18.57 s and the final incremental one took 3.14 s. WebM proof took 0.55 s, VP9 video 3.09 s and VP8 video 0.65 s.
+
+This does not add laced or encrypted tracks, codec-level hidden pictures, VP9 superframes, compound prediction, segmentation, serial adaptation, rescaling, high bit depth, AV1 container playback or HEVC. Broader conformance, hardware, performance and fuzz targets remain open.
+
+### AV1 playback from IVF and WebM
+
+At `2fce9438`, the raw OBU control matched libdav1d and the driver returned unknown command for AV1 IVF. Implementation `fe39d435` uses a common bounded IVF reader for AV1 and VP9. It resolves AV1 OBUs within individual packet spans and supports WebM SimpleBlock and unlaced BlockGroup records. It checks the track dimensions, profile, level, tier, color flags and sequence header against the [Matroska AV1 codec mapping](https://github.com/ietf-wg-cellar/matroska-specification/blob/master/codec/av1.md) and [AV1 syntax](https://aomediacodec.github.io/av1-spec/). A track can store its only sequence header in CodecPrivate.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1, SVT-AV1 4.3.0 and libvpx 1.17.0.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time slime test packages/media --offline --no-record --json
+time python3 -B packages/media/tests/test_av1_containers.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_video.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9_video.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9_webm.py "$MCLI"
+time python3 -B packages/media/tests/test_vp8_video.py "$MCLI"
+```
+
+Three 128×96 SVT-AV1 pictures matched all 55,296 bytes from libdav1d in the raw control, IVF, WebM and a separate BlockGroup stream stripped of every in-band sequence header. Seven malformed WebM and four malformed IVF inputs were rejected, leaving the output untouched (0.81 s). The 14 VM cases passed in 2.95 s including a final unsized frame, the configuration record at byte zero and an OBU budget shared with the track metadata. The locked check, raw AV1 (1.52 s), VP9 video (3.34 s), VP9 WebM (0.59 s) and VP8 video (0.73 s) passed. The native test driver grew from 3,041,080 to 3,075,224 bytes (+34,144). Its build took 20.05 s.
+
+AV1 still requires one displayed keyframe per packet. Inter prediction, multiple pictures per temporal unit, hidden frames, high bit depth, laced or encrypted tracks, HEVC and wider format coverage remain open, as do the original fuzz, speed, hardware and cross-platform targets.
+
+### Indexed MP4 playback
+
+At `23ef331a` FFmpeg's extracted Annex B stream decoded exactly but MP4 playback returned unknown command. Implementation `0fa635a4` resolves the [sample-to-chunk table](https://developer.apple.com/documentation/quicktime-file-format/sample-to-chunk_atom/sample-to-chunk_table), 32- or 64-bit offsets and sample sizes to spans within media data. The AVC decoder reads each length-prefixed NAL unit directly within its sample. The [AV1 file binding](https://aomediacodec.github.io/av1-isobmff/) path passes the configuration and samples to the same packet decoder used by WebM.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 with libx264, SVT-AV1 4.3.0 and libdav1d.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time slime test packages/media --offline --no-record --json
+time python3 -B packages/media/tests/test_mp4_video.py "$MCLI"
+time python3 -B packages/media/tests/test_h264.py "$MCLI"
+time python3 -B packages/media/tests/test_h264_video.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_containers.py "$MCLI"
+```
+
+All 12 cropped, three-slice AVC pictures matched FFmpeg in an audio-first fast-start movie, a single chunk with trailing metadata, a 64-bit offset table and a stream repacked with two-byte lengths. Four additional AVC pictures with one-byte lengths and three AV1 pictures matched the independent decoders. Fifteen malformed streams preserved the prior output, and two wrong-codec calls failed. The MP4 proof took 0.55 s. The 15 VM cases passed in 2.69 s, including fixed sample sizes, two chunk runs in separate media ranges, a frame limit and an overrun. Locked resolution and focused AVC intra (1.09 s), AVC video (0.41 s) and AV1 container (0.29 s) regressions passed. Native test driver size grew from 3,075,224 to 3,093,032 bytes (+17,808). Initial build 19.08 s, final incremental build 3.27 s.
+
+Output is in decode order. This path handles self-contained tracks with increasing offsets and a single description. It does not implement presentation timing, edit lists, fragmented playback, compact sample sizes, multiple AVC parameter sets or the remaining prediction and profile features above. HEVC, performance, fuzz and hardware qualification remain open.
+
+### HEVC intra playback
+
+At `a87d0d9d` an AVC control decoded while the HEVC command returned unknown command. Implementation `8695f9d4` shares bounded NAL and bit readers between AVC and HEVC. It reconstructs Annex B IDR pictures with CABAC, prediction and transform trees, coefficient groups, quantization, integer inverse transforms, intra prediction, deblocking and sample adaptive offsets. The normative syntax and integer tables come from [ITU-T H.265, August 2021](https://www.itu.int/rec/T-REC-H.265-202108-S/en), clauses 7–9. The decoder stores two pre-offset rows per active plane during offset classification.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 and x265 4.4.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time slime test packages/media --offline --no-record --json
+time python3 -B packages/media/tests/test_hevc.py "$MCLI"
+time python3 -B packages/media/tests/test_h264.py "$MCLI"
+time python3 -B packages/media/tests/test_h264_video.py "$MCLI"
+time python3 -B packages/media/tests/test_mp4_video.py "$MCLI"
+```
+
+The first detailed gradient exposed a CABAC suffix ordering error. Both position prefixes must precede their suffixes, and 4:2:0 chroma uses a diagonal scan at 8×8. With those corrections all 13 source pictures and four more with CABAC zero words matched FFmpeg byte for byte, including cropped, lossless and filtered pictures. Six malformed or wrong-codec inputs preserved the prior output. The HEVC proof took 0.97 s. All 16 VM tests passed in 2.93 s, including exact sample values and NAL, frame and cumulative output limits. The locked check and focused AVC intra (1.53 s), AVC video (0.65 s) and MP4 (1.45 s) tests passed. The native driver grew from 3,093,032 to 3,180,264 bytes (+87,232). Final build took 18.97 s.
+
+The current path needs 8-bit progressive 4:2:0 single-layer, single-slice IDR pictures. Inter prediction, multiple slices, tiles, wavefront synchronization, high bit depth, custom scaling lists, extensions, HEVC MP4 playback, complete conformance, fuzz, hardware and speed qualification remain open.
+
+#### HEVC quantization repair after independent review
+
+The independent 194×126 CRF 23 clip exposed 31,174 wrong bytes in seven pictures at `f4364d9d`. Fixed QP hid the error. A late quantizer delta in a group containing several coding units was incorrectly assigned to earlier units that had no residual. Deblocking and neighboring group predictions then used that changed value. Commit `4ecf1f03` adds two five-frame CRF 24 cases with 16- and 32-pixel quantizer groups. Commit `14aa0e07` stores the quantizer at each leaf coding unit as specified in clause 8.6.1.
+
+Same machine and tools. REVIEW points to the separate review checkout during independent testing.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_hevc.py "$MCLI"
+time python3 -B "$REVIEW/packages/media/tests/review_hevc_crops.py" "$MCLI"
+```
+
+All samples now match FFmpeg in the original cases, ten additional pictures (318,600 bytes across both clips) and the unchanged seven-picture review. The locked check passed. Rebuild 14.98 s, native test 0.93 s, independent case 0.14 s. The driver remained 3,180,264 bytes. No change to the profile limits or acceptance targets.
+
+### Wavefront-coded HEVC and indexed HEVC playback
+
+At `4aa6302d` the prior single-slice control decoded, but a stream with five CTU rows per picture was rejected with error 1951. Commit `d359563f` implements the probability snapshot after the second CTU, byte-aligned arithmetic restart, row quantizer reset and entry offset validation including emulation-prevention bytes. Rows are processed in sequence. Commit `ca4f212b` incorporates the quantization repair above. Commit `70284ffe` shares the picture decoder with MP4. The hvc1 track uses configuration parameter sets and hev1 permits in-band refreshes. References include [H.265 clauses 7.4.7 and 9.3](https://www.itu.int/rec/T-REC-H.265-202108-S/en) and [HEVC codec registration](https://www.w3.org/TR/webcodecs-hevc-codec-registration/).
+
+Same macOS arm64 environment, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 and x265 4.4. REVIEW points to the independent review checkout.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time slime test packages/media --offline --no-record --json
+time python3 -B packages/media/tests/test_hevc_mp4.py "$MCLI"
+time python3 -B packages/media/tests/test_hevc.py "$MCLI"
+time python3 -B packages/media/tests/test_mp4_video.py "$MCLI"
+time python3 -B "$REVIEW/packages/media/tests/review_hevc_crops.py" "$MCLI"
+```
+
+The three-picture 258×146 stream matched 169,506 bytes from FFmpeg in raw Annex B, both MP4 sample descriptions and both 32- and 64-bit chunk tables. Sixteen malformed MP4 inputs and a changed wavefront entry offset preserved the prior output. Test correction `80716153` uses binary delimiters in the new mutation case and independently checks the exact modified bit with FFmpeg trace_headers. That proof took 3.52 s. The locked check, 16 VM tests (3.10 s), HEVC (1.07 s), AVC and AV1 MP4 (0.56 s) and the original crop review (0.16 s) passed. The native driver grew from 3,180,264 to 3,197,352 bytes (+17,088). Build 20.55 s, final incremental build 3.69 s.
+
+This still requires one progressive 8-bit 4:2:0 IDR picture per sample, with one independent slice. Predictive frames, tiles, multiple simultaneous parameter sets, fragmented playback, high bit depth, broader profile support and the original qualification targets remain open.
+
+### AVC Main profile CABAC
+
+At `7e68c81a` the Baseline control matched FFmpeg and the CABAC IDR failed at the PPS entropy flag (1408). The explicit weighted fade added at `92fbba98` exposed a second rejection (1443). Commit `f41fd98f` decodes Main profile arithmetic slices and weighted single-reference P prediction. The two video codecs share a checked arithmetic engine with separate probability initialization and syntax. AVC stores the neighboring macroblock state in one row. The initialization tables, coefficient syntax and transition rules follow [ITU-T H.264, August 2021](https://www.itu.int/rec/T-REC-H.264-202108-S/en), clauses 8.4 and 9.3.
+
+The old `test_h264.py` negative list included an unmodified, valid x264 Main picture. Test-only commit `358cf14c` requires byte equality on that exact 64×64 IDR against all 6,144 FFmpeg bytes and rejects its nine-byte truncation. The other malformed cases are unchanged. The new suite also checks a Baseline header with a CABAC PPS, a conflicting repeat of an MP4 parameter set, extra bytes and CABAC zero words.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1, x264 core 165 r3222 and x265 4.4.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time slime test packages/media --offline --no-record --json
+time python3 -B packages/media/tests/test_h264_cabac.py "$MCLI"
+time python3 -B packages/media/tests/test_h264.py "$MCLI"
+time python3 -B packages/media/tests/test_h264_video.py "$MCLI"
+time python3 -B packages/media/tests/test_mp4_video.py "$MCLI"
+time python3 -B packages/media/tests/test_hevc.py "$MCLI"
+time python3 -B packages/media/tests/test_hevc_mp4.py "$MCLI"
+```
+
+All 46 Main-profile pictures matched FFmpeg, including multi-slice refreshes, skips, fractional motion and a weighted fade. FFmpeg trace_headers confirmed the alternative initialization indices and explicit luma weights. The refresh sequence also matched in MP4 and after adding two CABAC zero words. The focused CABAC proof took 0.95 s. Locked resolution passed. Native driver grew from 3,197,352 to 3,232,680 bytes (+35,328). Final build 21.84 s, AVC intra 1.14 s, AVC motion 0.42 s. Before the final Baseline profile consistency check, 17 VM tests (2.91 s), AVC and AV1 MP4 (0.52 s), HEVC (0.94 s) and HEVC MP4 (0.52 s) passed.
+
+Interlacing, B pictures, multiple references, slice groups, High profile, broader conformance and original fuzz, performance and hardware targets remain open.
+
+### D09 — AVC High profile, progressive I/P
+
+At `82ac95e7` the Main control passed and a High IDR failed with unsupported profile (1402). Commit `1aeb68db` adds High headers, 8×8 prediction with filtered references, adaptive transforms with flat scaling lists, separate Cr quantization and MP4 configuration checking. CABAC uses the additional High contexts. CAVLC keeps the four coefficient lists separate until deblocking. The [ITU-T H.264 specification](https://www.itu.int/rec/T-REC-H.264-202108-S/en) supplies the numerical tables and algorithms, particularly clauses 8.3.2, 8.5.13 and 9.3.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 and x264 core 165 r3222.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_h264_high.py "$MCLI"
+time python3 -B packages/media/tests/test_h264.py "$MCLI"
+time python3 -B packages/media/tests/test_h264_video.py "$MCLI"
+time python3 -B packages/media/tests/test_h264_cabac.py "$MCLI"
+time python3 -B packages/media/tests/test_mp4_video.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+All 29 High pictures matched FFmpeg, covering CAVLC, CABAC, cropping, fractional scrolling and multi-slice refresh. The final 11 pictures also matched in MP4. Inconsistent MP4 depth and truncated Annex B failed with prior output preserved. The focused proof took 1.12 s. AVC intra, motion, Main and indexed video controls passed in 1.13, 0.41, 0.86 and 0.45 s. Locked resolution and all 17 VM tests passed (3.08 s for the latter). Native driver size rose from 3,232,680 to 3,249,720 bytes (+17,040) with a 21.62 s build.
+
+Limitations include custom matrices, transform bypass, B pictures, multiple references, interlacing and slice groups. Broad codec conformance, original fuzzing, hardware and performance requirements remain open.
+
+### D09 — low-delay HEVC I/P video
+
+At `5faebf25`, the x265 intra control produced 6,144 matching bytes, then Slime rejected the first P picture with 1970. Commit `21f89328` implements single-reference motion prediction, temporal and spatial candidates, skip and merge, weighted quarter-luma and eighth-chroma interpolation, inter residuals and boundary strengths. The [ITU-T H.265 specification](https://www.itu.int/rec/T-REC-H.265-202108-S/en) supplies the algorithms and numerical constants, especially clauses 8.5, 8.7 and 9.3. A first run on 174×94 crops had 3,196 different bytes. An independent no-deblock encode matched. Treating a skipped coding unit as a transform boundary beside a coded neighbor fixed the filtered output.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1, x265 4.4.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_hevc_inter.py "$MCLI"
+time python3 -B packages/media/tests/test_hevc.py "$MCLI"
+time python3 -B packages/media/tests/test_hevc_mp4.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+All 64 pictures in eight low-delay sequences matched FFmpeg byte for byte. Coverage includes cropped motion, fractional scroll, lossless coding, explicit weights confirmed by trace_headers, wavefront rows and IDR refresh. The last ten pictures also matched in both hvc1 and hev1. Missing references, out-of-order pictures and truncation preserved the prior output. The focused proof took 1.20 s. Earlier intra and MP4 controls passed in 0.99 s and 0.53 s. Locked resolution and 17 VM tests passed (2.86 s). Native driver size rose from 3,249,720 to 3,284,280 bytes (+34,560) with a 19.33 s build.
+
+This covers progressive 8-bit 4:2:0 single-layer pictures, one independent slice, inline negative short-term sets, one active immediate predecessor and consecutive POC. Multiple active references, B pictures, tiled and multi-slice video, custom scaling lists, high bit depth and extended syntax remain open along with the original fuzz, hardware and performance proofs.

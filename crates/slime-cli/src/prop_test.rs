@@ -219,6 +219,12 @@ struct EvalFailure {
     message: String,
 }
 
+#[derive(Clone, Copy)]
+struct CaseSettings {
+    max_steps: u64,
+    allow_clock: bool,
+}
+
 fn eval_case(
     image: &VmImage,
     sources: &SourceMap,
@@ -226,7 +232,7 @@ fn eval_case(
     param_mir_tys: &[MirType],
     args: &[PropValue],
     trace_edges: bool,
-    max_steps: u64,
+    settings: CaseSettings,
 ) -> (Option<EvalFailure>, Vec<BranchEdge>) {
     let mir = image.module();
     let mut vm_args = Vec::with_capacity(args.len());
@@ -245,13 +251,13 @@ fn eval_case(
         }
     }
     let mut vm = image.instantiate();
-    vm.config.max_steps = max_steps;
+    vm.config.max_steps = settings.max_steps;
     if trace_edges {
         vm.set_edge_tracing(true);
     }
     let mut caps = TestCaps {
         replay: slime_replay::ReplayCapabilityProvider::from_image(image),
-        host: crate::cap_providers::HostCapabilities::test_sandbox(),
+        host: crate::cap_providers::HostCapabilities::test_providers(settings.allow_clock),
     };
     let err = match vm.call(fid, vm_args, &mut caps, None) {
         Ok(_) => None,
@@ -312,7 +318,9 @@ pub(crate) fn run_forall_test(
     fuzz_cases: usize,
     seed: u64,
     max_steps: u64,
+    allow_clock: bool,
 ) -> ForallTestOutcome {
+    let settings = CaseSettings { max_steps, allow_clock };
     let Some(func) = image.module().func_by_name(fn_name) else {
         return ForallTestOutcome {
             cases_run: 0,
@@ -336,14 +344,14 @@ pub(crate) fn run_forall_test(
 
     for case_idx in 0..fuzz_cases {
         let (case_seed, args) = scheduler.next_input(&prop_types, max_len);
-        let (err_opt, edges) = eval_case(image, sources, func.id, &param_mir_tys, &args, true, max_steps);
+        let (err_opt, edges) = eval_case(image, sources, func.id, &param_mir_tys, &args, true, settings);
         scheduler.record_execution(case_seed, args.clone(), &edges);
 
         if let Some(first_err) = err_opt {
             let target_id = first_err.identity;
             let mut last_err = first_err.message;
             let shrunk = shrink_args(&args, ShrinkConfig::deterministic(4096), |cand| {
-                let (e, _) = eval_case(image, sources, func.id, &param_mir_tys, cand, false, max_steps);
+                let (e, _) = eval_case(image, sources, func.id, &param_mir_tys, cand, false, settings);
                 // Preserve diagnostic/trap identity and source site while shrinking.
                 if let Some(fail) = e.filter(|f| f.identity == target_id) {
                     last_err = fail.message;

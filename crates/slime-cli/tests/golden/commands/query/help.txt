@@ -1,1 +1,3 @@
 slime query <file|pkg> explain-allocation [--fn NAME] [--offset N] [--json]
+slime query <file> <kind> [--offset N] [--json]      Incremental DB query for IDE/agent tooling
+slime query <file.slimerun> <events|tasks|value|last-write> [--at STEP|crash] [--target SPEC] [--json]

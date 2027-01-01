@@ -289,3 +289,1147 @@ SLIME="$SEED" Z03_SLIMEC="$PWD/.z03_stage_verify/s2/slimec" bash compiler/tests/
   - 8 `std` files (`E0403` view false positives in `collections`, `ordered_map`, `ring`, `slotmap`, `smallvec`; `Chan` / `E0401` in `http`; chained comparisons `E0108` in `serde`; `E0406` in `ui`).
   - 19 `packages` files.
 - Full `z03_stage_oracle` corpus re-run, the non-C backends, the incremental DB (`A17`), and Linux/Windows bootstraps are still open.
+
+## January 1, 2027 follow-up on checked execution and module calls
+
+Implementation `8069719d9cda607ce21f935a45b6dfc6ac3b64ba` against
+`68a02adc`. Apple silicon macOS, Clang 23.1.8, Python 3.15.3.
+The Rust seed is the optimized Slime 0.0.10 CLI built from `34fcce2f`.
+This is partial implementation evidence for A01 and A41. A17 and full
+stage parity remain open.
+
+### Changes and controls
+
+- Native indexing and sub-slicing now check bounds for arrays, vectors,
+  strings and slices. Generated code checks UTF-8 boundaries for text.
+  Integer conversions through 64 bits check mathematical range before
+  narrowing. The native backend braces the statements of a short-circuit
+  operand so an untaken match cannot trigger an invalid read.
+- The MIR interpreter supports slices, byte views and mutable local call
+  arguments. Qualified calls resolve to the requested public function,
+  including same-named functions in sibling modules. Local shadowing
+  preserves normal method dispatch. An edition 0.5 package runs on all
+  three engines. The loose-file Rust invocation without that manifest
+  gave E0323, so package-mode comparison matters here.
+- Generic Copy and Ord bounds survive parsing. The borrow checker tracks
+  the bounds by declaration, checks generic arguments for copyable
+  structures, and distinguishes writable view projections from rebinding.
+- Proof commits `50da4b80`, `87919fe8`, `690da167`, `5b68d161` and
+  `aa6dde7f` precede their fixes. Valid index and cast boundaries passed
+  before the changes. The original native backend failed eleven trap
+  cases and could not compile the array slice. Its guarded match trapped
+  even when the right side was unreachable. The original VM rejected
+  qualified calls, while generated C could return zero. The mutable
+  argument case printed 3 instead of 8. The checker rejected five
+  library cases, while the unconstrained and non-copy controls correctly
+  diagnosed live views.
+
+### Reproduction
+
+Run in a fresh checkout with the seed CLI in SLIME. For the optional
+before/after sweep, PREVIOUS names a stage 2 build of the base.
+
+```sh
+"$SLIME" check compiler/src/main.slime
+SLIMEC_CC="$(command -v clang)" bash compiler/tests/stage_bootstrap.sh
+export Z03_SLIMEC="$PWD/.z03_stage_verify/s2/slimec"
+python3 -B -m unittest compiler/tests/copy_bounds.py compiler/tests/module_calls.py compiler/tests/checked_access.py
+bash compiler/tests/w4a2_enums_for_checks.sh
+python3 - <<'PY'
+import glob, os, subprocess
+for pattern in ("std/*.slime", "packages/*/src/*.slime", "examples/*.slime"):
+    files = sorted(glob.glob(pattern))
+    for exe in (os.getenv("PREVIOUS"), os.environ["Z03_SLIMEC"]):
+        if exe:
+            failed = [p for p in files if subprocess.run([exe, "check", p], capture_output=True).returncode]
+            print(pattern, len(files) - len(failed), len(files), failed)
+PY
+```
+
+The Rust check, all 15 new test methods (4.165 s), 34 prior enum/loop
+checks, bootstrap controls, seven differential programs and all 25
+generated cases including three traps passed. Stage 2 and stage 3 each
+checked the compiler without diagnostics. Bootstrap log SHA-256
+`6464bcccd2fc5489dcfcafa971e28e3f329f1977cf12c1be7ee3bc1dce83b3d6`.
+
+| Artifact | Base bytes | New bytes | Stage 2 and 3 SHA-256 |
+| --- | ---: | ---: | --- |
+| C source | 1,067,149 | 1,216,557 | `b10c756b873000011a41949ee7e7bf5e3326c2c0783f975fcc21cb00f5c36294` |
+| Binary | 424,456 | 457,992 | `8272e5ab3f89953a5122dc5a875c115da02cb26fbba720355a48b2ec348de10b` |
+
+The seed build took 5.314 s. The two self-builds took 2.517 s and
+2.503 s. These are single runs, with no performance qualification implied.
+
+### Remaining work
+
+The same checkout improved from 49/57 to 54/57 standard-library files
+and from 132/151 to 134/151 package sources, with 8/8 examples retained.
+No previously passing source regressed. These are check-only counts.
+The remaining standard-library failures are http, serde and ui.
+Seventeen package sources still fail in dataframe, dispatch_live,
+dsp_ring, edge_science, game_sdk, media, scene_3d and tensor.
+The VM still represents integers as i64 and lacks general floating-point
+execution. The largest u64 and floating conversion tests compare native
+output with the Rust VM. General mutable projections in VM calls, generic
+specialization, compile-time field expansion, the full corpus and other
+backend ports, cross-OS proofs and retirement of Rust remain open.
+
+## January 1 follow-up to review of 6866e159
+
+The implementation through `dce088d4` fixes the order-dependent Copy
+decision and the invalid float conversion that returned the original
+submission. The check now resolves the nominal declaration through local
+names, scoped imports and the parent module. Generic parameters shadow
+nominals. The move analysis checks backedges, records exits separately and
+keeps the original owner of a sliced view. Free functions and methods have
+separate lookup. Generic field and variant descriptors now type check
+through nested reflection loops.
+
+The interpreter preserves unsigned values above the signed maximum and
+executes floating arithmetic, comparison and checked conversions. The C
+runtime and emitter gained matching arithmetic, floating rendering and
+conversion checks. The regression programs compare with independently
+specified results, including required diagnostics and traps.
+
+Proof commits `ca978104`, `ec1c186c`, `d679bc80`, `16005e72`, `1bb8b324`,
+`4ef9ffe1` and `d349e08c` preceded their fixes. The original compiler
+failed twelve numeric cases, accepted an unrelated module's Copy marker
+and accepted an unsupported f64 to i8 method. Before the final parent
+lookup and loop fix, a grouped super import incorrectly failed E0403
+and an inner break suppressed E0404 on an outer backedge.
+
+### Focused reproduction
+
+Darwin 27.3.0 arm64, Homebrew clang 23.1.8, Python 3.15.3 and the same
+Rust seed at `34fcce2f`. Run from the repository root with SLIME pointing
+to the seed. Set PREVIOUS to the stage 2 compiler from `6866e159` to
+include the baseline in the sweep. The separate wire package check uses
+a sibling checkout of `574c0a5b`.
+
+```sh
+"$SLIME" check compiler/src/main.slime
+mkdir -p target/z03
+export Z03_WORK=target/z03/final
+SLIMEC_CC="$(command -v clang)" bash compiler/tests/stage_bootstrap.sh >target/z03/bootstrap.log 2>&1
+shasum -a 256 target/z03/bootstrap.log
+export Z03_SLIMEC="$PWD/target/z03/final/s2/slimec"
+python3 -B -m unittest compiler/tests/copy_bounds.py compiler/tests/module_calls.py compiler/tests/checked_access.py compiler/tests/reflection_checks.py
+bash compiler/tests/w4a2_enums_for_checks.sh
+python3 - <<'PY'
+import glob, os, subprocess
+for pattern in ("std/*.slime", "packages/*/src/*.slime", "examples/*.slime"):
+    files = sorted(glob.glob(pattern))
+    for exe in (os.getenv("PREVIOUS"), os.environ["Z03_SLIMEC"]):
+        if exe:
+            failed = [p for p in files if subprocess.run([exe, "check", p], capture_output=True).returncode]
+            print(pattern, len(files) - len(failed), len(files), failed)
+PY
+for f in $(git -C ../jan-ecosystem diff --name-only 68a02adc 574c0a5b | grep '^packages/.*/src/'); do
+    "$Z03_SLIMEC" check "../jan-ecosystem/$f" || exit 1
+done
+```
+
+All 30 focused tests passed in 6.410 s, as did 34 previous enum/loop
+checks, the Rust check, bootstrap controls, differential programs and
+25 generated cases including three traps. Log SHA-256
+`3512d2d461295f4e6e21471d2a74ef7e2a2b205d80eacf45f0ee740246ff3392`.
+The seed build took 6.422 s and self-builds took 2.489 and 2.461 s.
+
+| Stage 2 artifact | 6866e159 bytes | dce088d4 bytes | Stage 2 and 3 SHA-256 |
+| --- | ---: | ---: | --- |
+| C source | 1,216,557 | 1,281,466 | `f0a433402eb2b4508f064b1eb3e77fff69667e7c4a82eb9f054d205fede84b49` |
+| Binary | 457,992 | 475,352 | `e5c28c52883deff57fd66e9d82e9992eafe5799b7be134b67683f4f9d481eb7e` |
+
+The compiler grew by 17,360 bytes. This measurement is open for size
+qualification. Standard-library checks improved from 54/57 to 57/57 and
+package sources from 134/151 to 139/151. All 8 examples continued to
+check and all 10 additional wire package sources checked. No prior
+passing file regressed. These counts cover front-end checks only.
+
+Twelve standalone source files still fail in dataframe, dispatch_live,
+dsp_ring, game_sdk, media, scene_3d and tensor. Some use parent imports
+which need an entry module. The dispatch_live package entry checks.
+General mutable projections, disambiguation of repeated nested module
+names, generic specialization, actual unrolling of reflection loops, full
+corpus execution, other backend ports, cross-OS proof and retirement of
+Rust remain open. This is partial progress on A01, A17 and A41.
+
+## January 1 follow-up to b3c63e5d
+
+Implementation through `5dc50d30` extends A01, A17 and A41 with mutable
+places, concrete schema expansion and package checking. The independent
+proofs and controls landed first in `12ab4458`, `76c38422`, `b5a674bc`,
+`74867cbe`, `44deb326` and `5f3fadcc`.
+
+The old interpreter returned the changed value from a mutable argument
+but left the containing field or array unchanged. Its compound array
+assignment stored 7 instead of 15. Native emission evaluated the index
+twice. Both self-hosted execution paths trapped on concrete reflection.
+The focused cases now check the Rust VM, self-hosted VM and self-hosted
+C executable against explicit output including side effects. They cover
+nested fields, indices, disjoint writes with a shared projected parent,
+reflected reads and writes, declaration order, nested variant fields and
+the descriptor escape diagnostic.
+
+Struct field lookup and Copy checks share the same nominal resolver.
+Field lookup substitutes generic and const arguments. Inferred Vec
+elements, shader vector types and reduction result types are checked.
+When a checked source uses super, the checker can recover its actual
+declaring mod, lib or main entry. It verifies that entry loaded the
+requested file before adopting its context. A stray source beside the
+package cannot evade checking.
+
+### Reproduction
+
+Darwin 27.3.0 arm64, Homebrew clang 23.1.8, Python 3.15.3, Rust seed
+`34fcce2f` in SLIME. The comparison uses a stage 2 compiler from
+`b3c63e5d` in PREVIOUS and a sibling checkout of the combined source
+tree at `56749910` in CORPUS. Both compilers see the same files.
+
+```sh
+"$SLIME" check compiler/src/main.slime
+mkdir -p target/z03
+export Z03_WORK=target/z03/final
+SLIMEC_CC="$(command -v clang)" bash compiler/tests/stage_bootstrap.sh >target/z03/bootstrap.log 2>&1
+shasum -a 256 target/z03/bootstrap.log
+export Z03_SLIMEC="$PWD/target/z03/final/s2/slimec"
+python3 -B -m unittest compiler/tests/copy_bounds.py compiler/tests/module_calls.py compiler/tests/checked_access.py compiler/tests/reflection_checks.py compiler/tests/mutable_places.py compiler/tests/library_types.py
+bash compiler/tests/w4a2_enums_for_checks.sh
+export CORPUS=../integrator
+git -C "$CORPUS" rev-parse HEAD
+python3 - <<'PY'
+import os, subprocess
+from pathlib import Path
+for exe in (os.environ["PREVIOUS"], os.environ["Z03_SLIMEC"]):
+    for pat in ("std/*.slime", "packages/*/src/*.slime", "examples/*.slime"):
+        files = sorted(Path(os.environ["CORPUS"]).glob(pat))
+        errors = [p for p in files if subprocess.run([exe, "check", p], capture_output=True).returncode]
+        print(pat, len(files) - len(errors), len(files), errors)
+PY
+```
+
+The Rust check, 47 focused tests (8.721 s), 34 enum/loop checks and
+three-stage bootstrap passed. All 25 generated programs matched,
+including 3 traps. The 12 compiler modules self-checked. Bootstrap log
+SHA-256 `0f1a2e1fe0b0cf3f659a54a5945784b4f740d3cccccd2a34bff32fecd4041fee1`.
+
+| Stage 2 artifact | b3c63e5d bytes | 5dc50d30 bytes | Stage 2 and 3 SHA-256 |
+| --- | ---: | ---: | --- |
+| C source | 1,281,466 | 1,360,869 | `946bafcfb01288f35ac4a0c321bdd27a3b240d09b781f51a7d94eda502567cb9` |
+| Binary | 475,352 | 492,456 | `955fdbe7db391d65d23f476bb640c9eb55f2b814ad4a9903e96f193b476ca227` |
+
+The seed build took 6.878 s. Self-builds took 3.156 and 3.235 s. The
+17,104 byte binary increase and time changes remain open for performance
+qualification.
+
+The combined tree improved from 157/172 to 172/172 package source paths,
+including the wire and structure additions and vp8, h264 and wav. All
+57 standard library paths and 8 examples passed on both. These are
+front-end checks. Multiple paths can exercise a shared module tree.
+
+The reflection implementation covers concrete local declarations.
+Generic function specialization, imported schema expansion, attribute
+and layout metadata, full parallel reduction execution, mutable slice
+aliases, full corpus execution, matching each Rust stage and all backend
+and cross-platform proofs remain open. No Z03 completion claim.
+
+### January 1 returned projection case
+
+Proofs `1312b7f4` and `33986f1c` exposed rejection of disjoint indexed
+places and the missing main result in both self-hosted execution paths.
+Fixes `2481545e` and `c704a5ed` compare the full path, normalize literal
+indices across radices, reload shared parents on writeback and honor
+the root main return type. The original reviewer case now prints 49
+on all three engines. Equal indices, potentially equal dynamic indices,
+repeated fields and parent-child overlaps stay rejected.
+
+Same machine, tools and seed. PREVIOUS names the `d3c4f05f` compiler.
+
+```sh
+"$SLIME" check compiler/src/main.slime
+mkdir -p target/z03/checked/s2 target/z03/checked/s3
+"$PREVIOUS" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o target/z03/main_result
+export Z03_SLIMEC="$PWD/target/z03/main_result"
+python3 -B -m unittest compiler/tests/copy_bounds.py compiler/tests/mutable_places.py compiler/tests/checked_access.py
+time "$Z03_SLIMEC" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o target/z03/checked/s2/slimec
+time target/z03/checked/s2/slimec build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o target/z03/checked/s3/slimec
+cmp target/z03/checked/s2/slimec.c target/z03/checked/s3/slimec.c
+cmp target/z03/checked/s2/slimec target/z03/checked/s3/slimec
+shasum -a 256 target/z03/checked/s2/slimec target/z03/checked/s2/slimec.c
+```
+
+All 38 focused tests passed in 8.070 s. Consecutive same-name builds
+took 2.419 and 2.540 s and matched exactly. Different output basenames
+gave identical C but differing Mach-O files. The 509,080 byte binary
+SHA-256 was `9d7378b4e3a04e0e6365919c876a4b34103d12677a6d5bf8c416d34a81c6480b`
+and 1,366,164 byte source SHA-256 was
+`03b12123acfdda8db3c438fe67dd7d6f4171850f82103a6ef12203bcccf4c5eb`.
+The size increase, non-scalar entry results and prior open work remain.
+
+## January 1 generic free-function execution
+
+The implementation through `da76ff8a` follows proof commits `6ded33fb`,
+`fe8b5691`, `6e5499a5` and `f1ba3641` plus the nested container and Copy
+controls. Free functions now receive a separate instance for each set of
+concrete arguments. MIR and C use the same call dispatch, including
+generic calls from another generic body, explicit module qualification,
+imported functions, const array dimensions and local reflected shapes.
+The generator declares vector types before referring to them through
+nested containers. Normal recursion reuses an instance. Parameter flow
+detects cycles that would expand a type at every recursive call.
+
+Before the change, compiled generic calls emitted undeclared C types
+for T and U. The VM trapped on reflection of a generic receiver, const
+N printed as its own name and unqualified calls could pick a private
+function in an unrelated module. The latter also caused failures when
+the new audio codec added a private function named clamp. The tests
+compare explicit values with the Rust VM, self-hosted VM and generated C
+where supported. The growing-type test uses only the self-hosted checker.
+The Rust seed overflowed its stack on that input, a separate open defect.
+
+### Reproduction
+
+Same Darwin 27.3.0 arm64 machine, clang 23.1.8, Python 3.15.3 and
+`34fcce2f` seed. PREVIOUS points to the prior compiler at `45ae8235`.
+CORPUS is the combined checkout at `9f221ad4`.
+
+```sh
+"$SLIME" check compiler/src/main.slime
+mkdir -p target/z03
+export Z03_WORK=target/z03/final
+SLIMEC_CC="$(command -v clang)" bash compiler/tests/stage_bootstrap.sh >target/z03/bootstrap.log 2>&1
+shasum -a 256 target/z03/bootstrap.log
+export Z03_SLIMEC="$PWD/target/z03/final/s2/slimec"
+python3 -B -m unittest compiler/tests/copy_bounds.py compiler/tests/module_calls.py compiler/tests/checked_access.py compiler/tests/reflection_checks.py compiler/tests/mutable_places.py compiler/tests/library_types.py compiler/tests/generic_calls.py
+bash compiler/tests/w4a2_enums_for_checks.sh
+export CORPUS=../integrator
+git -C "$CORPUS" rev-parse HEAD
+python3 - <<'PY'
+import os, subprocess
+from pathlib import Path
+for exe in (os.environ["PREVIOUS"], os.environ["Z03_SLIMEC"]):
+    for pat in ("std/*.slime", "packages/*/src/*.slime", "examples/*.slime"):
+        files = sorted(Path(os.environ["CORPUS"]).glob(pat))
+        failed = [p for p in files if subprocess.run([exe, "check", p], capture_output=True).returncode]
+        print(pat, len(files) - len(failed), len(files), failed)
+PY
+```
+
+All 65 focused tests (11.529 s), 34 established checks, bootstrap
+controls, differential cases and 25 generated programs including
+3 traps passed. All 13 compiler modules self-checked. The log SHA-256 is
+`17076912abeeba326350ffc7303dce969179450c43502cc685aa8f7bd8957e91`.
+
+| Artifact | 45ae8235 bytes | da76ff8a bytes | Stage 2 and 3 SHA-256 |
+| --- | ---: | ---: | --- |
+| C | 1,366,164 | 1,427,445 | `bfd0cacdbe8eb2e014042860af433f62f26da07bc243a4ffd94cbaf0265a0a22` |
+| Binary | 509,080 | 526,360 | `b18d9580dc715b4504b6f100d04a42babb438a9b908014560a4d014286d56bbe` |
+
+The seed build took 6.091 s, followed by 2.773 and 2.709 s. The
+17,280 byte increase remains open for size qualification. Package
+source checks improved from 167/183 to 183/183 on the combined
+tree including the imaging additions. Both compilers checked 57/57
+standard library files and 8/8 examples.
+
+Checking a package still differs from executing it. Full generic
+nominal and method specialization, all trait and inference rules,
+same-named record types across modules in the backends, imported
+reflection, complete concurrency execution, all target ports and full
+stage parity remain open. A01, A17 and A41 retain their requirements.
+
+## Receiver calls and concrete record layouts
+
+At `ed01af7c` the free-function control passed. The VM reported unsupported
+methods, C emitted unresolved type names for record fields, and the checker
+accepted a conflicting argument. Proofs `fbc89399`, `585a0a55` and `272243f9`
+exercise those cases, static and mutable receivers, nested layouts, imported
+helpers, inherited Copy bounds, early returns and growing record types.
+
+Implementation `7584c5d3` preserves the impl target and binds its parameters
+before the method parameters. Concrete record fields drive C layout and
+dependency ordering. Both backends use the checked receiver and call site.
+The borrow checker includes the receiver in the argument sequence. Returning
+branches use their own last-use positions, while loop exits retain the enclosing
+lifetime. Merge `896a6795` incorporates the independently reviewed math changes
+and qualifies method instances with their defining module.
+
+Local arm64 Mac, macOS 27.3.1, Clang 23.1.8, Python 3.15.3 and Slime 0.0.10
+seed. Set SLIME to the absolute path of the seed binary. For the before run
+set Z03_SLIMEC to the previous stage two and use the first proof commit.
+
+```sh
+python3 -B compiler/tests/generic_receivers.py -v
+```
+
+For the combined proof use a fresh relative bootstrap directory.
+
+```sh
+export Z03_WORK=target/z03/combined
+export SLIMEC_CC="$(command -v clang)"
+bash compiler/tests/stage_bootstrap.sh
+export Z03_SLIMEC="$PWD/$Z03_WORK/s2/slimec"
+python3 -B -m unittest discover -s compiler/tests -p '*.py'
+```
+
+All 84 focused cases passed in 14.557 seconds. All 25 generated programs
+matched, including three traps. Stages two and three produced identical C
+(SHA-256 `a63fbef440fa6679c8e6f14d7e026abcc5535b1d02608ec134feb4777975ea86`)
+and binaries (`80ca5f863bb0db5e072e35b126bca92eef993cf91dee337891ac83d5a1d34a03`).
+The seed build took 7.728 seconds and the two self-builds took 3.095 and
+2.938 seconds. The stage-two executable increased from 527,592 bytes with
+the initial math changes to 544,488 bytes with both repairs. This is a local
+self-hosting measurement. Guarded performance and binary sizes remain open.
+
+From the combined checkout at `b872a4e7` with the same Z03_SLIMEC, checks
+passed for 57/57 std paths, 185/185 package paths and 8/8 examples.
+
+```sh
+python3 -B - <<'PY'
+import glob, os, subprocess
+for pattern in ('std/*.slime', 'packages/*/src/*.slime', 'examples/*.slime'):
+    files = sorted(glob.glob(pattern))
+    bad = [f for f in files if subprocess.run([os.environ['Z03_SLIMEC'], 'check', f],
+                                              capture_output=True, timeout=8).returncode]
+    print(len(files) - len(bad), len(files), pattern, bad)
+PY
+```
+
+These counts cover checking only. Full package execution, generic payload
+enum layouts, disambiguating same-named generic C record tags from different
+modules, exact diagnostic code parity, other hosts and the full stage oracle
+remain open. Rust currently reports a return mismatch when an impl renames
+the record's parameter. This is tracked separately from receiver execution.
+
+### Generic enums, scoped literals and package execution
+
+On Darwin 27.3 arm64 with the Slime 0.0.10 Rust seed, Clang 23.1.8
+and Python 3.15.3, the plain generic record control in `9df6e76e`
+already passed with the stage-two compiler from `7640dd56`. Generic
+variant payloads produced undeclared C types. Same-named records
+collided in C and the interpreter read the wrong module's layout.
+The unchanged fixed-point package hit a zero divisor in the interpreter
+and overflowed on a valid negative minimum in C. The DSP program indexed
+an empty array in the interpreter and emitted an unknown array bound in C.
+
+Further controls in `a3f01c05`, `65874f87`, `a3087202`, `b579c577`
+and `4610245f` cover the smallest i64 literal, a generated name matching
+a user identifier, duplicate enum names, a conflicting shorthand payload
+and local values returned from branches. With the same constant name in
+two modules the interpreter printed LEVEL instead of -31, and C printed
+-31 instead of 12 for the second module. The vector branch test reduced
+a bootstrap failure to a branch-local tail expression.
+
+The repairs through `74c8d2e2` use concrete payload types, distinguish
+module declarations, and bind scalar constants in the checker before
+lowering. The C backend escapes identifier separators and uses checked
+subtraction before narrowing a negative magnitude. The interpreter keeps
+that magnitude unsigned until applying its sign. Both backends use the
+expected result to infer missing generic dimensions. The C backend reads
+the checked type of a local even before the branch has been emitted.
+
+Use an absolute path to the Rust seed in SLIME and fresh work directories.
+For the before comparison set Z03_SLIMEC to the previous stage-two compiler.
+
+```sh
+python3 -B compiler/tests/nominal_execution.py -v
+"$SLIME" check compiler/src/main.slime
+export Z03_WORK=target/z03/nominal
+export SLIMEC_CC="$(command -v clang)"
+bash compiler/tests/stage_bootstrap.sh
+export Z03_SLIMEC="$PWD/$Z03_WORK/s2/slimec"
+python3 -B -m unittest discover -s compiler/tests -p '*.py'
+```
+
+All 98 focused tests passed in 17.821 seconds, including 14 nominal and
+execution cases. The seed and both self-hosted paths produced 7, 12,
+2147483647 and -2147483648 for the fixed-point calculations, and 2950
+for the DSP kernel. The bootstrap matched 25/25 generated programs with
+three traps. All 13 compiler modules checked. Stages two and three matched
+byte-for-byte for C (SHA-256 `435624040c21211d2bca3af85de5ae55ed2e503b88fe0bd7b03bbb414474059a`)
+and the binary (`df0ab1869741048a720a19284f9e441686ee4ffe352c0044f96ed41a42f3c208`).
+The three builds took 7.248, 3.289 and 3.003 seconds. Relative to
+`7640dd56` the local stage-two binary grew from 544,488 to 562,744 bytes
+and C from 1,501,671 to 1,562,259 bytes. Size and performance qualification
+are open.
+
+The source check command above for aggregate paths, run at `75005f1e`
+with this new stage two, passed for 57/57 standard library files, 196/196
+package files and 8/8 examples. Those counts cover checking. Remaining
+work includes broader package execution, named struct-like variant
+payloads, nonliteral constant evaluation, alias and diagnostic parity,
+the complete stage oracle and platform coverage.
+
+#### Returned review, imported array dimensions
+
+The reviewer showed two legal arrays failing C generation when their
+length came from an imported constant. The controls in `6081a1b6`
+also cover a local constant, an imported hexadecimal width in a function
+signature and an identically named const generic. Before the repair the
+literal and generic controls passed while the imported C case failed.
+At `5d46accf`, declared dimensions use module lookup, keeping shadowing
+generics symbolic. Repeats take the checked length, including the resolved
+value of a local or imported integer literal. Nonliteral const evaluation
+remains open.
+
+On the same machine and tools, all 3 dimension cases, all 14 nominal
+cases and the independent reviewer challenge at `1d847acb` passed. The
+challenge returned 101 for explicit and inferred arrays on all three
+paths and rejected the foreign variant. Seed and self-builds took 8.225,
+3.373 and 3.478 seconds. Both stages matched for C (1,570,243 bytes) and
+binary (562,728 bytes). The review file resides in a separate checkout.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/repair/$d; done
+root=target/z03/repair
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/constant_widths.py
+python3 -B compiler/tests/nominal_execution.py
+python3 -B ../jan-z03f-read/compiler/tests/review_series_nominal.py "$SLIME" "$Z03_SLIMEC"
+```
+
+### Named payloads and borrowing an array at a call
+
+At `f081e0a3`, positional variants and the original decimal money package
+passed. The interpreter printed the names of unbound fields for a named
+variant. C emitted an undeclared type for the same constructor and could
+not pass a fixed-size byte array to the CSV scanner. At `aa9d08d6` a generic
+record match printed two zeros in C instead of 19 and -1. The malformed
+payload control `1b0c6070` also showed an integer accepted for a boolean
+field. The expected values come from source-level calculations alongside
+the Rust seed.
+
+At `65c11365` the checker and C emitter share the same concrete variant
+description. Pattern tests and bindings project by declared name. MIR
+retains the owner and field names for the interpreter. Array arguments
+borrow their storage using the same checked slice representation as
+indexing. These tests load package code unchanged, then append small
+callers. The CSV test includes the actual crc_hash module.
+
+Darwin 27.3 arm64, Slime 0.0.10 Rust seed, Clang 23.1.8, Python 3.15.3.
+Use an absolute seed path in SLIME and a fresh working directory.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/repair/$d; done
+root=target/z03/repair
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/package_execution.py
+python3 -B compiler/tests/nominal_execution.py
+python3 -B compiler/tests/checked_access.py
+```
+
+The 10 package and pattern tests, 14 nominal tests and 11 checked access
+tests passed in 1.873, 2.592 and 6.585 seconds. The quoted CSV row has
+three fields, half-even rounding gives 2, 4 and -2, the envelope gives
+50, 100, 75 and 50 percent before sustain, and the contrast ratios round
+to 21 and 1. The two sibling receivers returned 12 and 18. The negative
+cases reject duplicate, unknown, missing and incorrectly typed fields.
+Stages two and three matched byte-for-byte. Build times were 7.922, 3.822
+and 3.531 seconds. Compared with `169aff20` the self-built binary grew
+from 562,728 to 579,416 bytes and C from 1,570,243 to 1,585,262 bytes.
+
+Using the aggregate source check loop above at `e1e7d199` passed 57/57
+standard library paths, 199/199 package files and 8/8 examples. This is
+a check-only measurement beyond the specific executed cases. Full package
+execution, complete stage equivalence, other hosts and performance and
+size qualification remain open.
+
+### Invalid declarations and literal widths
+
+The first 28 independent cases at `74f5f315` had 25 differences from the
+Rust compiler. Unknown variants, mismatched fields, cross-enum patterns
+and out-of-range integer literals passed through checking, or reported
+different codes. Valid positional and named constructors served as
+controls. Cases in `f9ad9e7c` and `ce9c72ec` cover nested public fields,
+radix and signed boundaries and contextually typed constructor arguments.
+
+At `0c3cc99c` both checkers agree on the exit status and complete set
+of diagnostic codes in 42 cases, including a 65-bit magnitude and the
+valid minimum signed i64. A separate two-module case reads a public field
+through a type named only in its declaring module. The checker now uses
+the declared payload types for unsuffixed numbers, handles an immediate
+unary sign before testing representability and checks ownership of patterns
+against their enum. Source checks exposed three previously imprecise cases.
+Fs.open returns a file in its success branch, vector normalization preserves
+the vector type, and descriptor projections resolve during unrolling.
+
+Darwin 27.3 arm64, Slime 0.0.10 Rust seed, Clang 23.1.8, Python 3.15.3.
+Use an absolute SLIME path and fresh output directories.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/repair/$d; done
+root=target/z03/repair
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/package_execution.py
+python3 -B compiler/tests/nominal_execution.py
+python3 -B compiler/tests/declaration_failures.py
+python3 -B compiler/tests/reflection_checks.py
+python3 -B compiler/tests/generic_receivers.py
+python3 -B compiler/tests/generic_calls.py
+```
+
+The 57 focused test methods passed, including the two diagnostic methods
+in 0.491 seconds. Stage times were 6.947, 3.301 and 3.078 seconds. Stages
+two and three produced identical C and binaries. Compared with `04a28da6`
+the binary changed from 579,416 to 579,624 bytes and C from 1,585,262 to
+1,605,775 bytes. The aggregate source check loop above at `423ec131`
+passed 57/57 standard library, 199/199 package and 8/8 example paths.
+
+These tests compare code sets. Exact source spans, all diagnostic text,
+128-bit integer bounds, nonliteral constants, wider execution parity,
+other hosts and guarded performance and size targets remain open.
+
+#### Returned review, numeric match patterns
+
+The review at `d9a0d479` showed that the checker rejected 256u8 in the
+constructor but allowed it in a pattern. Further tests at `36ada74f`
+found that hexadecimal bounds lost their radix, negative patterns matched
+positive values in the interpreter, and both execution paths treated a
+binary pattern as decimal. The repair at `3019f55c` carries the suffix
+through parsing, checks the declared payload width and normalizes digits
+without losing the sign. Patterns use the same range rules as expressions.
+
+On the same host and tools the four independent reviewer cases, six
+additional pattern bounds, one execution case and all 26 package, nominal
+and declaration methods passed. The execution case printed 8, 17 and -1
+across all three paths. The aggregate check loop at `d9f9ad3f` passed
+57/57 standard library, 199/199 package and 8/8 example paths. The stage
+builds took 7.152, 3.369 and 3.002 seconds. Both stages matched, with
+1,611,654 bytes of C and a 579,720 byte binary.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/pattern/$d; done
+root=target/z03/pattern
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/package_execution.py
+python3 -B compiler/tests/nominal_execution.py
+python3 -B compiler/tests/declaration_failures.py
+python3 -B compiler/tests/pattern_numbers.py
+git show d9a0d479:compiler/tests/review_enum_bounds.py >target/z03/review_enum_bounds.py
+python3 -B target/z03/review_enum_bounds.py "$SLIME" "$Z03_SLIMEC" >target/z03/reviewer.log
+```
+
+#### Checked integer constants and array dimensions
+
+On Darwin 27.3 arm64 with the Slime 0.0.10 Rust seed, Rust 1.100.1,
+Clang 23.1.8 and Python 3.15.3, the literal control in `17dc3412`
+passed. The interpreter printed the identifiers TOTAL and FINAL and C
+printed zeroes where the seed printed -22 and -3. All 16 initial invalid
+programs slipped through. `a44d2095` and `fac12efb` added independent
+failures for qualified and forward block constants, scope and width.
+
+`da4d4293` evaluates integer expressions before forming signatures and
+layouts. Both backends consume the same typed scalar at each use.
+Signed minimum values, unsigned high bits, checked intermediate values,
+shifts, cycles, zero divisors and lexical shadowing are covered. Run from
+the repository root with SLIME pointing to the absolute Rust seed path.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/repair/$d; done
+root=target/z03/repair
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/constant_expressions.py
+python3 -B compiler/tests/constant_widths.py
+python3 -B compiler/tests/nominal_execution.py
+python3 -B compiler/tests/declaration_failures.py
+python3 -B compiler/tests/pattern_numbers.py
+python3 -B compiler/tests/generic_calls.py
+```
+
+All 43 methods passed, including 20 malformed constant or dimension
+cases in the rejection method. The three builds took 7.154, 3.623 and
+3.114 seconds. Stage two and three C and executables were byte-identical.
+Compared with `4a225db7`, the stage two executable grew from 579,720 to
+596,856 bytes and C grew from 1,611,654 to 1,656,725 bytes. Track the
+17,136-byte compiler increase during final qualification. These are
+development compiler measurements. Guarded binary and speed acceptance
+remain open. The aggregate source check loop above at `534b691e` passed
+57/57 standard library, 213/213 package and 8/8 example paths.
+
+The evaluator covers integer types through 64 bits on this host.
+Noninteger expression folding, 128-bit and other target widths, compound
+symbolic dimensions with unspecialized generics, exhaustive corpus parity
+and cross-host qualification remain open.
+
+#### Early return and error conversion
+
+The explicit match in `23adcb18` passed. The original interpreter and C
+both skipped the callee under `?`, printing 1 twice instead of 9 and
+none for a generic chain. Five invalid uses passed checking. Further
+cases at `5543a217`, `34f2df7c` and `412a6b72` cover short circuiting,
+direct constructors, ordered argument effects and exact dispatch for two
+source error types. In C a failed argument originally skipped two earlier
+calls whose effects were still pending.
+
+`12328cb9` lowers propagation to a success branch and an early return.
+It builds the enclosing function's return type even when the success
+payload changes. A single matching concrete From implementation runs
+only on the error path. An ordinary inherent method is insufficient.
+The new checker cases require E0313 on all six invalid programs.
+
+On the same Darwin arm64 host and tools as the integer proof, from the
+repository root with SLIME set to the absolute Rust seed path.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/propagation/$d; done
+root=target/z03/propagation
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/early_returns.py
+python3 -B compiler/tests/mutable_places.py
+python3 -B compiler/tests/nominal_execution.py
+python3 -B compiler/tests/declaration_failures.py
+python3 -B compiler/tests/generic_receivers.py
+python3 -B compiler/tests/generic_calls.py
+```
+
+60 focused methods passed. The three builds took 7.777, 4.474 and 3.409
+seconds. Stages two and three matched byte for byte. The stage two
+executable grew from 596,856 to 613,512 bytes and C from 1,656,725 to
+1,787,052 bytes. Track the 16,656-byte compiler increase for final
+qualification. The aggregate source check loop at `a16f6620` passed 57/57
+standard library, 214/214 package and 8/8 example paths.
+
+Open work includes generic From implementations, full alias resolution,
+running test blocks through the stage compiler, scoped cleanup, trap
+propagation, cross-target checks and guarded size and speed qualification.
+
+#### Scoped cleanup on exits and traps
+
+`bab25a00` established the explicit-call control, five rejected transfers,
+and 17 baseline failures. Both backends silently skipped deferred bodies.
+`5d1e5fcb` covers labelled loops, moved captures and mutation before a
+trap. The first interpreter repair printed the old argument 3 instead
+of 42 because the callee failed before its mutable arguments were copied
+back. The Rust seed suppresses buffered output on a trap. The two trap
+tests use independent LIFO and mutation expectations in both stages.
+
+`e79b02dc` gives guards lexical captures. The interpreter enters separate
+MIR blocks on the existing frame. C callbacks borrow stack locals under
+a thread-local registration chain. Both pop a handler before invoking it,
+freeze the computed return value, and run older handlers in reverse order.
+These cases cover normal, break, continue, return, propagation and trap
+exits. Deferred reads remain live to scope exit and deferred takes reserve
+their value on registration.
+
+On the same Darwin arm64 host, seed and tools as the propagation proof,
+run from the repository root with SLIME set to the absolute Rust seed.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/cleanup/$d; done
+root=target/z03/cleanup
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/early_returns.py
+python3 -B compiler/tests/mutable_places.py
+python3 -B compiler/tests/nominal_execution.py
+python3 -B compiler/tests/declaration_failures.py
+python3 -B compiler/tests/scoped_cleanup.py
+python3 -B compiler/tests/copy_bounds.py
+```
+
+All 64 focused methods passed, including seven invalid cleanup cases.
+Builds took 12.081, 4.625 and 4.092 seconds. Stages two and three produced
+identical C and binaries. The stage two executable grew from 613,512 to
+647,432 bytes and C from 1,787,052 to 1,832,432 bytes. Record that
+33,920-byte compiler increase for qualification. The aggregate source
+check loop at `092ca728` passed 57/57 standard library, 224/224 package
+and 8/8 example paths.
+
+Open work includes task cancellation, full path-sensitive capture and
+projection ownership, guards inside unspecialized generic code, test
+execution, all-target equivalence and guarded size and speed targets.
+
+#### Option and Result methods
+
+`5aa5fc33` established an explicit-match control. The original VM reported
+an unsupported unwrap_or, while C emitted zero instead of the payload.
+`9b811e9f` and `8c337100` added conversions, direct constructors and
+consumption of move-only data. `4dbc7242` snapshots the receiver, then
+evaluates the eager fallback exactly once before selecting the payload.
+Both engines run cleanup when unwrap or expect fails. Predicates borrow,
+while conversions consume move-only inputs.
+
+The independent branch-selection program returned 34, 2 and 26 as expected
+on the seed, VM and generated C. The seed rejected a separate non-Copy
+String fallback with E_COPY_NON_COPY at the selection temporary. Its
+stage-only test uses independent outputs ready and other. Repair of the
+Rust seed is tracked separately.
+
+On the same Darwin arm64 host, seed and tools as the scope proof, run
+from the repository root with SLIME set to the absolute Rust seed.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/payload/$d; done
+root=target/z03/payload
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/early_returns.py
+python3 -B compiler/tests/mutable_places.py
+python3 -B compiler/tests/package_execution.py
+python3 -B compiler/tests/declaration_failures.py
+python3 -B compiler/tests/scoped_cleanup.py
+python3 -B compiler/tests/wrapped_values.py
+```
+
+54 focused methods passed including six invalid calls and four ownership
+errors. The builds took 8.925, 4.365 and 3.561 seconds. Stages two and
+three had identical C and binaries. The executable grew from 647,432 to
+664,296 bytes and C from 1,832,432 to 1,860,454 bytes. Track the
+16,864-byte compiler increase in final qualification. The aggregate
+source check at `53441cd2` passed 57/57 standard library, 225/225 package
+and 8/8 example paths.
+
+Higher-order combinators, precise projected moves, exact trap wording,
+all-target equivalence and guarded size and performance remain open.
+
+#### Running test declarations on the stage VM
+
+At `f53f21c3` the ordinary main control passed, while all five suite
+scenarios stopped with unknown command. `b91e4269` added package and text
+mode cases. `13e889dc` introduces test-only MIR lowering and an isolated
+frame for each test item, including duplicate names. A failed assertion
+or failed propagation unwinds cleanup and leaves later tests runnable.
+
+The runner accepts repeated substring filters, JSON and text reports,
+integer and boolean property inputs, seed and case count. For seed 17
+both compilers generated I32(-1268323936) and Bool(false) and reduced
+the first failing input to I32(0) and Bool(false). Tests compare the
+individual names, pass/fail and case counts of nine actual tests across
+varint_wire, hex_base64 and semver_ver with eight cases per property.
+
+On the same Darwin arm64 host and tools as the wrapped value proof, run
+from the repository root with SLIME set to the absolute Rust seed.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/runner/$d; done
+root=target/z03/runner
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/early_returns.py
+python3 -B compiler/tests/scoped_cleanup.py
+python3 -B compiler/tests/wrapped_values.py
+python3 -B compiler/tests/stage_testing.py
+```
+
+42 focused methods passed. Builds took 8.668, 3.963 and 3.468 seconds.
+The stage two and three C and binaries matched byte for byte. The stage
+two executable grew from 664,296 to 680,904 bytes and generated C grew
+from 1,860,454 to 1,893,608 bytes. Track the 16,608-byte increase for
+final qualification. The aggregate check at `af039691` passed 57/57
+standard library, 226/226 package and 8/8 example sources.
+
+Open work includes coverage-guided scheduling beyond the initial seeded
+cases, structured and floating inputs, replay recording, full shrinking,
+test attributes, non-VM backends and exact error locations. Unsupported
+property inputs fail explicitly. A broader execution probe also found
+missing checked_div, wrapping arithmetic, clamp, floor and higher-order
+calls. Guarded performance and cross-host size targets remain open.
+
+## Numeric methods and scalar bounds
+
+Before 0eccf3a5 the control in 0b57fc5f passed and 12 subcases
+failed. The VM rejected arithmetic calls, generated C returned zero,
+and six invalid calls passed type checking. The physics2d check then
+caught lost precision in nested min and clamp. Probe 5d50ad79 reproduced
+this and b45c1c3a fixed it. macOS 27.3.1 arm64, Rust 1.100.1, Slime
+0.0.10 seed, Clang 23.1.8 and Python 3.15.3.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/methods/$d; done
+root=target/z03/methods
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/early_returns.py
+python3 -B compiler/tests/math_calls.py
+python3 -B compiler/tests/numeric_methods.py
+python3 -B compiler/tests/stage_testing.py
+for f in examples/01_hello_math.slime std/color.slime std/csv.slime packages/{color_oklab,crc_hash}/src/lib.slime; do echo "$f"; "$Z03_SLIMEC" test "$f" --json --fuzz-cases 5 | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["passed"],d["failed"],[x["error"] for x in d["tests"] if not x["passed"]][:5])'; done
+# Run from the aggregate worktree with the same absolute Z03_SLIMEC
+python3 -B - <<'PY'
+import subprocess,json,os,glob
+for pattern in ('std/*.slime','packages/*/src/*.slime','examples/*.slime'):
+ files=sorted(glob.glob(pattern));bad=[]
+ for f in files:
+  p=subprocess.run([os.environ['Z03_SLIMEC'],'check',f],capture_output=True,text=True,timeout=8)
+  if p.returncode:
+   bad.append(f)
+   print(f,(p.stdout+p.stderr)[:165])
+ print(len(files)-len(bad),len(files),pattern)
+PY
+```
+
+32 focused methods passed including 120 integer comparisons with
+independently computed answers across the seed, VM and generated C.
+The three builds took 10.591, 4.402 and 4.469 seconds. The two self-built
+executables and their C matched byte for byte. Stage two grew from 680,904
+to 681,096 bytes and C grew from 1,893,608 to 1,928,106 bytes. Example math
+passed 3/3, CSV 6/6, color_oklab 2/2 and crc_hash 3/3. Standard color
+passed 1/2 with a remaining unsupported vec4 call.
+
+At aggregate b655873e, 243/243 package, 8/8 example and 56/57 standard
+sources checked. The new std/math.slime uses u128 conversion and arithmetic
+still missing from the self-hosted compiler. Vector math, full intrinsic and
+diagnostic parity, performance and platform qualification remain open.
+
+## Unsigned 128-bit arithmetic and floating bit patterns
+
+Proof b58af0cb passed its u64 control and reproduced five failing subcases
+including acceptance of 2^128, interpreter cast overflow and incorrect
+floating bit conversions in generated C. Implementation 6947757e handles
+full-width arithmetic, literals and conversions. Proof bf17c603 then caught
+missing explicit overflow policies in both stages. Fix a74ed668 handles the
+policies and validates conversions. macOS 27.3.1 arm64, Rust 1.100.1, Slime
+0.0.10 seed, Clang 23.1.8 and Python 3.15.3. The sibling aggregate worktree
+for these commands was at 6ea5b455.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+root=target/z03/wide
+mkdir -p "$root/seed" "$root/s2" "$root/s3"
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec" >"$root/second.log" 2>&1
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/wide_unsigned.py -v >target/z03/after 2>&1
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+root=target/z03/wide
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/numeric_methods.py
+python3 -B compiler/tests/math_calls.py
+python3 -B compiler/tests/stage_testing.py
+root=target/z03/wide
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+"$Z03_SLIMEC" test ../integrator/std/math.slime --filter "binary64" --json
+sed -n '/^\/\/ Nonzero finite binary64/,$p' ../integrator/std/math.slime > "$root/main.slime"
+cat >>"$root/main.slime" <<'SRC'
+pub fn main() {
+    println(fused_mul_add_f64(1.25f64, 6.0f64, 0.5f64) == 8.0f64)
+    let t = 0.000000007450580596923828125f64
+    println(fused_mul_add_f64(1.0f64 + t, 1.0f64 - t, -1.0f64).to_bits() == 0xbc90000000000000u64)
+    println(cbrt_f64(2.0f64).to_bits() == 0x3ff428a2f98d728bu64)
+    println(cbrt_f64(f64.from_bits(1u64)).to_bits() == 0x2990000000000000u64)
+}
+SRC
+"$SLIME" run "$root/main.slime"
+"$Z03_SLIMEC" run "$root/main.slime"
+"$Z03_SLIMEC" build "$root/main.slime" --rt compiler/rt/slime_selfhost_rt.c -o "$root/sample" && "$root/sample"
+# Run from the aggregate worktree with the same absolute Z03_SLIMEC
+python3 -B - <<'PY'
+import subprocess,json,os,glob
+for pattern in ('std/*.slime','packages/*/src/*.slime','examples/*.slime'):
+ files=sorted(glob.glob(pattern));bad=[]
+ for f in files:
+  p=subprocess.run([os.environ['Z03_SLIMEC'],'check',f],capture_output=True,text=True,timeout=8)
+  if p.returncode:
+   bad.append(f)
+   print(f,(p.stdout+p.stderr)[:165])
+ print(len(files)-len(bad),len(files),pattern)
+PY
+```
+
+All 28 focused methods passed. Both standard binary64 tests passed in the
+stage two VM. The four independent comparisons above returned true in all
+three paths, including the generated C executable. The aggregate checked
+57/57 standard files, 243/243 package files and 8/8 examples. Stage two and
+three C and executables matched byte for byte. Builds took 9.441, 4.197
+and 3.648 seconds. Executable size increased from 681,096 to 697,720
+bytes and C from 1,928,106 to 1,954,558 bytes. Track the 16,624-byte
+increase for qualification. Generated C uses the Clang/GCC unsigned
+128-bit extension. Targets without it, signed 128-bit execution, the
+full intrinsic set, non-scalar math, performance and other hosts remain
+open. Checking a source is separate from executing all of its tests.
+
+## Float vectors and column-major matrices
+
+178ccbdd passed a scalar control and reproduced ten failed subcases across
+construction, malformed input, swizzle reads, component mutation and geometry.
+0ce25d05 added the checker, VM and generated C support. Noncommuting
+column transforms at 6e059bcd then reproduced six more failures. 781fb7da
+implements mat2, mat3 and mat4 identity, construction, composition and
+vector transforms. macOS 27.3.1 arm64, Rust 1.100.1, Slime 0.0.10 seed,
+Clang 23.1.8 and Python 3.15.3. The sibling aggregate was a629dcc1.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/vectors/$d; done
+root=target/z03/vectors
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/wide_unsigned.py
+python3 -B compiler/tests/math_calls.py
+python3 -B compiler/tests/numeric_methods.py
+python3 -B compiler/tests/vector_math.py
+for lib in math color; do "$Z03_SLIMEC" test ../integrator/std/$lib.slime --json; done
+cat ../integrator/std/math.slime >target/z03/transform.slime
+cat >>target/z03/transform.slime <<'SRC'
+pub fn main() {
+    let m = mat4_translate_scale(3.0, 5.0, -1.0, 2.0, 4.0, 8.0)
+    println(m * vec4(2.0, 1.0, 3.0, 1.0) == vec4(7.0, 9.0, 23.0, 1.0))
+    println(circle_overlaps(vec2(1.0, 2.0), 1.0, vec2(4.0, 6.0), 4.0))
+    println(cbrt_f64(2.0f64).to_bits() == 0x3ff428a2f98d728bu64)
+}
+SRC
+"$SLIME" run target/z03/transform.slime
+"$Z03_SLIMEC" run target/z03/transform.slime
+"$Z03_SLIMEC" build target/z03/transform.slime --rt compiler/rt/slime_selfhost_rt.c -o target/z03/transform && target/z03/transform
+# Run from the aggregate worktree with the same absolute Z03_SLIMEC
+python3 -B - <<'PY'
+import subprocess,json,os,glob
+for pattern in ('std/*.slime','packages/*/src/*.slime','examples/*.slime'):
+ files=sorted(glob.glob(pattern));bad=[]
+ for f in files:
+  p=subprocess.run([os.environ['Z03_SLIMEC'],'check',f],capture_output=True,text=True,timeout=8)
+  if p.returncode:
+   bad.append(f)
+   print(f,(p.stdout+p.stderr)[:165])
+ print(len(files)-len(bad),len(files),pattern)
+PY
+```
+
+26 focused methods passed. Builds took 10.735, 4.213 and 3.993 seconds.
+The last two C files and executables were byte-identical. Stage two grew
+from 697,720 to 714,952 bytes, generated C from 1,954,558 to 2,018,294
+bytes. Track the 17,232-byte binary increase for final qualification.
+Aggregate source checks passed 57/57 standard, 256/256 package and 8/8
+example files. Stage two executed all five standard math and both standard
+color tests successfully. All three execution paths returned three true
+results for the complete standard math file with the transform probe.
+
+Open work includes integer vectors, broader vector intrinsics, table
+storage for the physics example, callable values, full corpus and stage
+parity, guarded performance and cross-platform checks.
+
+## Named function values
+
+d37f877f passed its direct control and exposed nine failing cases. These
+included a callback parameter shadowing a local function. The VM called
+the wrong function and returned six instead of ten. e24ec5e4 types
+function values, carries their defining modules and dispatches indirect
+calls. 0f4dd713 adds returned callbacks and generic specialization.
+macOS 27.3.1 arm64, Rust 1.100.1, Slime 0.0.10 seed, Clang 23.1.8 and
+Python 3.15.3.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/named/$d; done
+root=target/z03/named
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/callables.py
+python3 -B compiler/tests/generic_calls.py
+python3 -B compiler/tests/stage_testing.py
+python3 -B compiler/tests/vector_math.py
+# Run from the aggregate worktree with the same absolute Z03_SLIMEC
+python3 -B - <<'PY'
+import subprocess,json,os,glob
+for pattern in ('std/*.slime','packages/*/src/*.slime','examples/*.slime'):
+ files=sorted(glob.glob(pattern));bad=[]
+ for f in files:
+  p=subprocess.run([os.environ['Z03_SLIMEC'],'check',f],capture_output=True,text=True,timeout=8)
+  if p.returncode:
+   bad.append(f)
+   print(f,(p.stdout+p.stderr)[:165])
+ print(len(files)-len(bad),len(files),pattern)
+PY
+```
+
+34 focused methods passed. The builds took 9.350, 4.272 and 3.791
+seconds. Stage two and three C and executables matched byte for byte.
+Stage two grew from 714,952 to 731,512 bytes and generated C grew from
+2,018,294 to 2,037,464 bytes. Track this increase during qualification.
+A preliminary rebuild using the previous stage checked 57/57 standard,
+256/256 package and 8/8 example sources at 1506a7b2. Anonymous closures,
+captures, mutable callback parameters, broader execution, exact stage
+agreement and speed and size qualification remain open.

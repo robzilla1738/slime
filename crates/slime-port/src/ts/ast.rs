@@ -14,6 +14,17 @@ pub struct TsFile {
 pub enum Item {
     /// `import ...` (summary text + line).
     Import(String, usize),
+    /// A named import or re-export from another module.
+    NamedImport {
+        /// Source module specifier.
+        from: String,
+        /// Original name and optional local alias.
+        names: Vec<(String, Option<String>)>,
+        /// Public re-export.
+        exported: bool,
+        /// Source line.
+        line: usize,
+    },
     /// `interface Name { fields }`.
     Interface {
         /// Exported flag.
@@ -64,6 +75,8 @@ pub enum Item {
     },
     /// `function name(...) { ... }`.
     Fn(FnDecl),
+    /// Named export of a module-level binding.
+    ExportBinding(Stmt),
     /// Top-level statement (`const`, `let`, `test(...)`, etc.).
     Stmt(Stmt),
 }
@@ -92,6 +105,8 @@ pub struct FnDecl {
     pub is_static: bool,
     /// Name (`constructor` for class constructor).
     pub name: String,
+    /// Signature without a body, e.g. an overload declaration.
+    pub signature: bool,
     /// Parameters.
     pub params: Vec<Param>,
     /// Optional return type annotation.
@@ -114,6 +129,8 @@ pub struct SwitchCase {
 /// Statement node.
 #[derive(Clone, Debug)]
 pub enum Stmt {
+    /// Object binding, with fields, optional defaults, source, and line.
+    ObjectBinding(Vec<(String, Option<Expr>)>, Expr, usize),
     /// `const`/`let`/`var` declaration.
     Var {
         /// True if `const`.
@@ -229,7 +246,9 @@ pub enum Expr {
     Regex(String, usize),
     /// Boolean literal.
     Bool(bool, usize),
-    /// `null` or `undefined`.
+    /// Missing argument.
+    Undefined(usize),
+    /// Null value.
     Null(usize),
     /// Identifier (`this` mapped cleanly).
     Ident(String, usize),
@@ -286,6 +305,7 @@ impl Expr {
             | Self::Template(_, l)
             | Self::Regex(_, l)
             | Self::Bool(_, l)
+            | Self::Undefined(l)
             | Self::Null(l)
             | Self::Ident(_, l)
             | Self::Array(_, l)

@@ -2,9 +2,32 @@
 
 [Feature progress](FEATURES.md) · [Acceptance targets](SCORECARD.md) · [Previous measurements](STABILIZATION.md) · [Handoff](HANDOFF.md)
 
-The owner prioritized complete, honest functionality on December 31, 2026. Keep one [integration / development line](https://github.com/robzilla1738/slime/tree/v0.1.0/integration). Focused checks gate each merge; the unified post-Wave-4 cross-component sweep runs next before locking the immutable `Q10` candidate.
+## January 1 implementation review
 
-Live snapshot at integration [`c0506c6e7800`](https://github.com/robzilla1738/slime/commit/c0506c6e78006f49b200eb2855531b8f7810a22e) / ledger [`d9d6ec594691`](https://github.com/robzilla1738/slime/commit/d9d6ec594691b52a2db75d30d795bc09468ca588): **94 accepted**, **82 provisional** (**77 implemented** awaiting perf/scale, hardware/devices, people/money/signing, or cross-OS CI; **5 kept honestly `Missing functionality`** for multi-year moonshots), **0 building**, **0 in review**, **0 held**, **1 unclaimed** (`Q10` — final 177th order!) — **171 of 177 orders** have confirmed implementations (**10/10 Wave 1 + 7/7 Wave 2 + 5/5 Wave 3 + 9/9 Wave 4 + `Q09` merged**).
+[Staging evidence and reproduction](evidence/orders/Q10/january-progress.md) · [Current status](HANDOFF.md)
+
+Keep all five original gaps below open. Four additional provisional orders contain missing functionality. W03 rejects enclosing writes and runs plain worlds in parallel. Borrowed and owned state still use serial execution. Column layout and GPU dispatch remain open. S04 needs compact continuations for the remaining wait shapes. S05 needs safe Slime access to protected HTTP/3. P07 needs platform coverage for its compiler bundle. The owner approved adding locked QUIC/TLS libraries and preparing a local companion Clang bundle with license notices. The native HTTP/3 transport and grant provider are staged. Safe Slime and cross-engine support remain open.
+
+The following measurements guide optimization. They do not waive the 2% time and 1% size limits for guarded programs. Compare guarded artifacts with the last qualified build on a quiet host.
+
+- Migration batch wall time increased about 3% under concurrent load. The development port tool grew 5.69% versus its preceding change. Repeat on the qualified host.
+- The self-hosted compiler grew from 424,456 through 457,992 to 475,352 bytes. The media development client grew from 1,431,784 to 1,466,856 bytes with predictive AVC.
+- At 325ac398 the stage-two compiler measured 613,512 bytes. The VP9 WebM client measures 3,041,080 bytes. The C port reader grew 6.45% to 1,783,808 bytes. These are development observations.
+- Keep cross-platform CI, hardware, device, external project, maintainer and signing evidence separate from implementation. The owner has authorized no release.
+
+- The development migrator went from 9,770,096 to 10,089,552 bytes. The optimized port tool went from 1,451,088 to 1,544,176 to 1,582,992 bytes.
+- Later self-hosted binaries measured 509,080 then 526,360 bytes. Opus decoding grew the media development client to 2,100,376 bytes. The JIT development archive measured 14,402,272 bytes after direct lock support. The separate debug HTTP/3 echo example was 11,255,440 bytes.
+
+- At 4811b083 the self-hosted binary measured 544,488 bytes and the AV1 development client 2,252,584 bytes. A macOS rehearsal measured a 15,364,492-byte core and a separate 90,933,475-byte Clang archive before two subsequent fixes. Rebuild both together for qualification. The Apple SDK, direct ABI parity and other host platforms remain open.
+
+- The Go match depth test passed on native Slime and took 3.24 seconds on JIT against the original one-second bound. Keep the JIT timing miss open. The port tool grew to 1,675,776 bytes (+2.37% over the preceding ANSI build).
+- At e1e7d199 the latest individual builds measured 562,728 bytes for stage two, 2,537,416 for the media development client and 14,484,520 for the JIT archive. WebSocket stream capture added 577 bytes of object text and 9,216 bytes of static data. Measure the combined guarded artifacts against the qualified baseline.
+
+- The latest individual measurements through 18fc0a3f are 664,296 bytes for stage two, 3,093,032 for the MP4 client, 1,897,296 for the optimized C reader and 10,240,992 for the development Rust reader. The [local CI checks](evidence/orders/Q10/combined-checks.md) passed after fixing two cumulative failures. They do not establish other host or final candidate results.
+
+## December 31 history
+
+Historical snapshot at integration [`c0506c6e7800`](https://github.com/robzilla1738/slime/commit/c0506c6e78006f49b200eb2855531b8f7810a22e) / ledger [`d9d6ec594691`](https://github.com/robzilla1738/slime/commit/d9d6ec594691b52a2db75d30d795bc09468ca588): **94 accepted**, **82 provisional** (**77 implemented** awaiting perf/scale, hardware/devices, people/money/signing, or cross-OS CI; **5 kept honestly `Missing functionality`** for multi-year moonshots), **0 building**, **0 in review**, **0 held**, **1 unclaimed** (`Q10` — final 177th order!) — **171 of 177 orders** have confirmed implementations (**10/10 Wave 1 + 7/7 Wave 2 + 5/5 Wave 3 + 9/9 Wave 4 + `Q09` merged**).
 
 ## Merged Wave 4 PRs (after `Q09` `965616a1`)
 
@@ -25,7 +48,7 @@ Earlier merged batches also on `c0506c6e7800`: `Q09` (#587 `965616a1`), **5/5 Wa
 
 ## Section A · Remaining multi-year moonshot gaps (5 provisional orders)
 
-Only these 5 orders stay honestly marked **Missing functionality** in [FEATURES.md](FEATURES.md).
+These five were the original recorded gaps. The January notes and [tracker](FEATURES.md) supersede the counts and implementation details below.
 
 | Order | Landed | Remaining software or raised-bar gap |
 | --- | --- | --- |
@@ -37,7 +60,7 @@ Only these 5 orders stay honestly marked **Missing functionality** in [FEATURES.
 
 ## Section B · Implemented provisional orders — perf, hardware, people & cross-OS (77)
 
-All 77 orders below are marked **Implemented** in [FEATURES.md](FEATURES.md).
+This was the December classification. January review identified missing functionality in S04, S05 and P07.
 
 ### Performance / scale qualification (quiet-host or cluster load)
 - `B05` (quiet-host size/perf CI), `G07` (discrete GPU perf), `G08` (in-process zero-RPC perf + multi-vendor), `M02` (LP02 `3.044x` vs `3x` checkpoint cost), `M04` (4 physical GPU machines + quiet-host 80% scale), `Q03` (paired quiet-host benchmark campaign), `R18` (quiet-host cold-start 2% time / 1% size), `T02` (arbitrary `main()` ABI + quiet-host 30-pair `>=98%` throughput), `V02` (A33/Linux/AArch64 drift), `V03` (CPUID/HWCAP tuning + cross-OS vector perf), `V04` (cross-OS vector/PGO perf), `W01` (quiet-host perf), `Y05` (quiet-host `<1%` overhead), `Y06` (quiet-host large-dataset perf), `Y09` (`53.63 ms` vs `50 ms` busy-host).
@@ -53,8 +76,8 @@ Anchor summary retained for `#open-orders` links from [FEATURES.md](FEATURES.md)
 
 | Group | Orders |
 | --- | --- |
-| Section A (missing functionality, 5) | `D09`, `Q06`, `Z01`, `Z02`, `Z03` |
-| Section B (qualification only, 77) | `B05`, `C01`, `C05`, `C06`, `D05`, `D06`, `E01`, `E08`, `F03`, `F04`, `G01`, `G04`, `G06`, `G07`, `G08`, `G09`, `G10`, `G11`, `G12`, `K01`, `K02`, `K03`, `L12`, `M01`, `M02`, `M03`, `M04`, `P05`, `P07`, `P08`, `P09`, `Q02`, `Q03`, `Q04`, `Q05`, `Q08`, `Q09`, `R02`, `R12`, `R18`, `R19`, `S04`, `S05`, `S06`, `S07`, `T02`, `T05`, `T07`, `T09`, `V02`, `V03`, `V04`, `W01`, `W03`, `X02`, `X03`, `X04`, `X05`, `X06`, `X07`, `X08`, `X09`, `X10`, `Y01`, `Y02`, `Y03`, `Y05`, `Y06`, `Y07`, `Y08`, `Y09`, `Y10`, `Y11`, `Y12`, `Z04`, `Z05`, `Z06` |
+| Identified implementation gaps (9) | `D09`, `Q06`, `Z01`, `Z02`, `Z03`, `S04`, `S05`, `P07`, `W03` |
+| Other provisional orders (73) | `B05`, `C01`, `C05`, `C06`, `D05`, `D06`, `E01`, `E08`, `F03`, `F04`, `G01`, `G04`, `G06`, `G07`, `G08`, `G09`, `G10`, `G11`, `G12`, `K01`, `K02`, `K03`, `L12`, `M01`, `M02`, `M03`, `M04`, `P05`, `P08`, `P09`, `Q02`, `Q03`, `Q04`, `Q05`, `Q08`, `Q09`, `R02`, `R12`, `R18`, `R19`, `S06`, `S07`, `T02`, `T05`, `T07`, `T09`, `V02`, `V03`, `V04`, `W01`, `X02`, `X03`, `X04`, `X05`, `X06`, `X07`, `X08`, `X09`, `X10`, `Y01`, `Y02`, `Y03`, `Y05`, `Y06`, `Y07`, `Y08`, `Y09`, `Y10`, `Y11`, `Y12`, `Z04`, `Z05`, `Z06` |
 
 ## Earlier baseline observations (retained for audit continuity)
 
@@ -65,3 +88,11 @@ Anchor summary retained for `#open-orders` links from [FEATURES.md](FEATURES.md)
 | M02 checkpoint cost | [#480](https://github.com/robzilla1738/slime/pull/480) and [#481](https://github.com/robzilla1738/slime/pull/481) retain bounds, trap spans and alias checks. | LP02 median `3.044x` remains above `3x`. |
 | C01 portability and size | Two native Windows TSan cases and whole-runtime line target remain unresolved. | Keep original coverage and limits; `FULL_RUNTIME_RATCHET_LINES = 46_397` enforced by `check_contracts.py`. |
 | Hardware and people | Physical GPU/board/phone matrices, power loss, real audio, clean installs, external audit, usability and security contact remain open where specified. | Attach exact hardware, signed evidence and human decisions to each original brief. No public release. |
+
+### Follow-ups 58–64
+
+Recheck the 10,402,848-byte development migrator, 680,904-byte stage-two compiler and 3,197,352-byte HEVC MP4 client on the qualified host. Track the software binary64 cost separately. The package audit at b655873e covered 151 manifests including 145 without grants. The unsigned 128-bit gap found here is fixed in cfe8ea06. See [focused results](evidence/orders/Q10/january-progress.md#staged-follow-ups-5864).
+
+### Follow-ups 65–70
+
+Stage two reached 697,720 bytes. Check Clang unsigned 128-bit support on each target and retain signed 128-bit execution as implementation work. The media driver measured 3,232,680 bytes. The allocation observer grew the debug CLI by 1,072 bytes. Verify execution context boundaries and measure observer overhead on the qualified hosts. See [results](evidence/orders/Q10/january-progress.md#staged-follow-ups-6570).

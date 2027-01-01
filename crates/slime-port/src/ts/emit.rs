@@ -8,7 +8,11 @@ use crate::ts::lex::TemplatePart;
 use crate::{PortModule, SourceLang};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod checked;
+
 struct TsCtx {
+    plan: super::link::Plan,
+    scope: checked::Scope,
     em: PortEmitter,
     /// Local variable simplified Slime types.
     local_types: Vec<BTreeMap<String, String>>,
@@ -36,8 +40,17 @@ pub fn emit_file(
     path_label: &str,
     is_test_file: bool,
 ) -> PortModule {
+    emit_linked(file,comments,capacity_hint,path_label,is_test_file,super::link::Plan::default())
+}
+
+pub(super) fn emit_linked(
+    file: &TsFile, comments: Vec<SourceComment>, capacity_hint: usize,
+    path_label: &str, is_test_file: bool, plan: super::link::Plan,
+) -> PortModule {
     let comments_total = comments.len();
     let mut ctx = TsCtx {
+        plan,
+        scope: checked::Scope::default(),
         em: PortEmitter::new(comments, capacity_hint),
         local_types: vec![BTreeMap::new()],
         fn_ret_types: BTreeMap::new(),
@@ -51,6 +64,7 @@ pub fn emit_file(
 
     for item in &file.items {
         if let Item::Fn(f) = item {
+            if f.signature { continue; }
             let fname = safe_ident(&f.name);
             let ret = f
                 .ret_ty
@@ -72,8 +86,14 @@ pub fn emit_file(
         }
     }
 
+    if !ctx.plan.signatures.is_empty() {
+        ctx.em.writeln("use crate.ts_values.{TsValue, TsFlag}");
+    }
+    if ctx.plan.regex {
+        ctx.em.writeln("use crate.ts_values.TsGroups");
+    }
     for item in &file.items {
-        ctx.emit_item(item);
+        ctx.emit_item(item, path_label);
     }
     ctx.em.flush_remaining_comments();
 
@@ -146,11 +166,31 @@ fn ts_type_is_dynamic(raw: Option<&str>) -> bool {
 }
 
 impl TsCtx {
-    fn emit_item(&mut self, item: &Item) {
+    fn emit_item(&mut self, item: &Item, path_label: &str) {
         match item {
             Item::Import(summary, line) => {
                 self.em.flush_comments_before(*line);
                 self.em.writeln(&format!("// ts import {summary}"));
+            }
+            Item::NamedImport { from, names, exported, line } => {
+                self.em.flush_comments_before(*line);
+                if let Some(module) = crate::package::relative_module(path_label, from) {
+                    let vis = if *exported { "pub " } else { "" };
+                    for (original, alias) in names {
+                        let name = safe_ident(original);
+                        let renamed = alias.as_deref().map(|a| format!(" as {}", safe_ident(a))).unwrap_or_default();
+                        self.em.writeln(&format!("{vis}use {module}.{name}{renamed}"));
+                    }
+                } else {
+                    // The test and assertion APIs are lowered by emit_stmt.
+                    let jest = from == "@jest/globals" && names.iter().all(|(name, alias)| {
+                        alias.is_none() && matches!(name.as_str(), "describe" | "test" | "it" | "expect")
+                    });
+                    if !jest && !matches!(from.as_str(), "node:test" | "node:assert" | "node:assert/strict" | "assert") {
+                        self.em.diag("M_TS_IMPORT", *line, format!("unresolved named import from {from:?}"));
+                    }
+                    self.em.writeln(&format!("// ts import {names:?} from {from:?}"));
+                }
             }
             Item::Interface {
                 is_export,
@@ -185,6 +225,10 @@ impl TsCtx {
             } => {
                 self.em.flush_comments_before(*line);
                 let vis = if *is_export { "pub " } else { "" };
+                if self.plan.checked && union_variants.is_empty() && !ts_type_is_dynamic(Some(rhs)) {
+                    self.em.writeln(&format!("{vis}type {} = TsValue", safe_ident(name)));
+                    return;
+                }
                 if !union_variants.is_empty() {
                     self.em
                         .writeln(&format!("{vis}enum {} {{", safe_ident(name)));
@@ -263,38 +307,72 @@ impl TsCtx {
                     self.em.writeln("");
                 }
             }
+            Item::Fn(f) if f.signature => {
+                if !self.fn_ret_types.contains_key(&safe_ident(&f.name)) {
+                    self.em.diag("M_TS_SIGNATURE", f.line, "function has no implementation");
+                }
+            }
+            Item::Fn(f) if self.plan.checked => self.checked_fn(f),
             Item::Fn(f) => {
                 self.em.flush_comments_before(f.line);
                 self.emit_fn(f, false);
             }
-            Item::Stmt(stmt) => {
-                // Recognize `test("name", () => { ... })` / `it("name", () => { ... })`.
-                if let Stmt::Expr(Expr::Call(callee, args, _), line) = stmt {
-                    if matches!(callee.as_ref(), Expr::Ident(n, _) if n == "test" || n == "it")
-                        && args.len() == 2
-                    {
-                        if let (Expr::Str(name, _), Expr::Arrow { body, .. }) = (&args[0], &args[1]) {
-                            self.em.flush_comments_before(*line);
-                            self.em.enter_fn(format!("test:{name}"));
-                            self.em.writeln(&format!("test {} {{", escape_slime_string(name)));
-                            self.em.indent += 1;
-                            self.local_types.push(BTreeMap::new());
-                            self.mut_locals = collect_ts_mut_locals(body);
-                            for s in body {
-                                self.emit_stmt(s);
-                            }
-                            self.local_types.pop();
-                            self.em.indent -= 1;
-                            self.em.writeln("}");
-                            self.em.writeln("");
-                            self.em.exit_fn(*line, true);
-                            return;
-                        }
+            Item::Stmt(stmt) | Item::ExportBinding(stmt) => {
+                if let Stmt::Var { is_const: true, name, ty, init: Some(value), line } = stmt {
+                    if let Some(mapped) = ty.as_deref().map(map_ts_type).or_else(|| self.infer_type(value)) {
+                        self.em.flush_comments_before(*line);
+                        let vis = if matches!(item, Item::ExportBinding(_)) { "pub " } else { "" };
+                        let expr = self.render_expr(value, Some(&mapped));
+                        let name = safe_ident(name);
+                        self.bind_local(&name, mapped.clone());
+                        self.em.writeln(&format!("{vis}const {name}: {mapped} = {expr}"));
+                        return;
                     }
                 }
-                self.emit_stmt(stmt);
+                if !self.emit_suite(stmt, "") {
+                    self.emit_stmt(stmt);
+                }
             }
         }
+    }
+
+    fn emit_suite(&mut self, stmt: &Stmt, prefix: &str) -> bool {
+        let Stmt::Expr(Expr::Call(callee, args, _), line) = stmt else { return false };
+        let Expr::Ident(kind, _) = callee.as_ref() else { return false };
+        let [Expr::Str(title, _), Expr::Arrow { params, body, .. }] = args.as_slice() else {
+            return false;
+        };
+        if !params.is_empty() || !matches!(kind.as_str(), "test" | "it" | "describe") {
+            return false;
+        }
+        let name = format!("{prefix}{title}");
+        self.em.flush_comments_before(*line);
+        if kind == "describe" {
+            let nested = format!("{name} / ");
+            for child in body {
+                if !self.emit_suite(child, &nested) {
+                    self.em.diag("M_TS_SUITE", *line, "suite setup needs a shared test fixture");
+                    self.emit_stmt(child);
+                }
+            }
+        } else {
+            self.em.enter_fn(format!("test:{name}"));
+            self.em.writeln(&format!("test {} {{", escape_slime_string(&name)));
+            self.em.indent += 1;
+            self.local_types.push(BTreeMap::new());
+            self.mut_locals = collect_ts_mut_locals(body);
+            for s in body {
+                if self.plan.signatures.is_empty() || !self.checked_assertion(s) {
+                    self.emit_stmt(s);
+                }
+            }
+            self.local_types.pop();
+            self.em.indent -= 1;
+            self.em.writeln("}");
+            self.em.writeln("");
+            self.em.exit_fn(*line, true);
+        }
+        true
     }
 
     fn emit_fn(&mut self, f: &FnDecl, in_impl: bool) {
@@ -380,6 +458,9 @@ impl TsCtx {
 
     fn emit_stmt(&mut self, stmt: &Stmt) {
         match stmt {
+            Stmt::ObjectBinding(_, _, line) => {
+                self.em.diag("M_TS_DYNAMIC", *line, "object binding requires known fields");
+            }
             Stmt::Var {
                 is_const,
                 name,
@@ -706,7 +787,7 @@ impl TsCtx {
                 escape_slime_string(r)
             }
             Expr::Bool(b, _) => b.to_string(),
-            Expr::Null(_) => "None".to_owned(),
+            Expr::Null(_) | Expr::Undefined(_) => "None".to_owned(),
             Expr::Ident(n, _) => match n.as_str() {
                 "this" => "self".to_owned(),
                 other => safe_ident(other),
@@ -725,6 +806,8 @@ impl TsCtx {
             Expr::Arrow { params, body, .. } => {
                 let ps: Vec<String> = params.iter().map(|p| safe_ident(&p.name)).collect();
                 let mut sub = TsCtx {
+                    plan: self.plan.clone(),
+                    scope: checked::Scope::default(),
                     em: PortEmitter::new(Vec::new(), 64),
                     local_types: self.local_types.clone(),
                     fn_ret_types: self.fn_ret_types.clone(),
@@ -757,6 +840,9 @@ impl TsCtx {
                     self.em.diag("M_TS_DYNAMIC", *line, "`typeof` requires static Slime type match");
                     format!("\"\" /* typeof {} */", self.render_expr(inner, None))
                 }
+                "-" if matches!(inner.as_ref(), Expr::Binary(..)) => {
+                    format!("-({})", self.render_expr(inner, expected_ty))
+                }
                 "-" => format!("-{}", self.render_expr(inner, expected_ty)),
                 "+" => self.render_expr(inner, expected_ty),
                 "!" => {
@@ -785,7 +871,14 @@ impl TsCtx {
                 if mapped_op == "??" {
                     return format!("match {l} {{ Some(_v) => _v, None => {r} }}");
                 }
-                format!("{l} {mapped_op} {r}")
+                let operand = |expr: &Expr, value: String| {
+                    if matches!(expr, Expr::Binary(..) | Expr::Ternary(..)) {
+                        format!("({value})")
+                    } else {
+                        value
+                    }
+                };
+                format!("{} {mapped_op} {}", operand(lhs, l), operand(rhs, r))
             }
             Expr::Ternary(cond, t, f, _) => {
                 let c = self.render_expr(cond, Some("bool"));

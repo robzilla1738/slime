@@ -174,6 +174,7 @@ pub struct TyNode {
     pub args_start: u32,     // child TyNode indices in ast.ty_ids (generics, tuple elems, fn params)
     pub args_len: u32,
     pub inner: u32,          // elem ty / fn ret ty
+    pub array_expr: u32,     // ExprId, or NO_NODE for non-array types
     pub array_len: String,   // raw const length expr text for Array
     pub start: u32,
     pub end: u32,
@@ -199,6 +200,7 @@ pub enum PatKind {
 
 pub struct PatNode {
     pub kind: PatKind,
+    pub int_suffix: String, // signed decimal magnitude in name, source suffix here
     pub name: String,
     pub is_mut: bool,
     pub kids_start: u32, // indices into ast.pat_ids
@@ -368,6 +370,9 @@ pub struct ItemNode {
     pub is_trusted: bool,
     pub name: String,
     pub extra: String,       // trait name for impl Trait for T; abi for extern; use path; test name
+    pub impl_trait: u32,     // full trait application attached to a method
+    pub impl_ty: u32,        // concrete receiver template, including impl type arguments
+    pub impl_params: u32,    // prefix of the method generic parameters from impl
     pub ty_params_start: u32,// indices into ast.strs
     pub ty_params_len: u32,
     pub params_start: u32,   // indices into ast.params
@@ -386,6 +391,7 @@ pub struct ItemNode {
 }
 
 pub struct Ast {
+    pub type_keys: Vec<(String, String)>, // ambiguous leaf spelling -> resolved module path
     pub items: Vec<ItemNode>,
     pub top_items: Vec<u32>,
     pub params: Vec<Param>,
@@ -405,12 +411,26 @@ pub struct Ast {
     pub ty_ids: Vec<u32>,
     pub item_ids: Vec<u32>,
     pub strs: Vec<String>,
+    pub copy_params: Vec<u32>, // indices of Copy-bounded type parameters in strs
     pub is_v05: bool,
+}
+
+pub fn type_key(ast: Ast, name: str) -> String {
+    let mut i = 0usize
+    while i < ast.type_keys.len() {
+        if ast.type_keys[i].0.as_str() == name { return ast.type_keys[i].1.clone() }
+        i += 1usize
+    }
+    String.from(name)
+}
+
+pub fn nominal_name(ast: Ast, item: usize) -> String {
+    type_key(ast, ast.items[item].name.as_str())
 }
 
 pub fn ast_new(is_v05: bool) -> Ast {
     Ast {
-        items: Vec.new(),
+        type_keys: Vec.new(), items: Vec.new(),
         top_items: Vec.new(),
         params: Vec.new(),
         fields: Vec.new(),
@@ -429,6 +449,7 @@ pub fn ast_new(is_v05: bool) -> Ast {
         ty_ids: Vec.new(),
         item_ids: Vec.new(),
         strs: Vec.new(),
+        copy_params: Vec.new(),
         is_v05: is_v05,
     }
 }

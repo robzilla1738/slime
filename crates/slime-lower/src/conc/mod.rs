@@ -35,10 +35,11 @@ pub(crate) struct T12State {
 pub(crate) mod channels;
 pub(crate) mod tasks;
 pub(crate) mod par;
+mod forks;
 pub(crate) mod env;
 
 impl<'a> MirLowerCtx<'a> {
-    fn get_or_add_conc_stub(
+    pub(super) fn get_or_add_conc_stub(
         &mut self,
         key: String,
         params: Vec<(&str, Type, bool)>,
@@ -197,6 +198,11 @@ fn par_binders(binders: &[(bool, slime_hir::HirPattern)]) -> (Option<HirLocal>, 
 }
 
 pub(crate) enum ParLeafMode {
+    Fork {
+        world: HirLocal,
+        ordinal: HirLocal,
+        retain_world: bool,
+    },
     Range {
         idx_binder: Option<HirLocal>,
         item_binder: Option<HirLocal>,

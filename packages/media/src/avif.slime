@@ -3,7 +3,10 @@
 //! `iprp`/`ipco`/`ipma`, `ispe`, `pixi`, `colr`, `av1C`, `auxC`, and `mdat`,
 //! extracts the primary coded item, and parses/validates AV1 OBUs (LEB128 sizing,
 //! temporal delimiter, sequence header, frame header flags) with strict bounds.
-//! Full AV1 pixel synthesis returns explicit `UnsupportedCodec` (zero fake pixels).
+//! AV1 still image decoding and full- or limited-range color conversion.
+
+pub use super.av1.{Av1Obu, parse_av1_obus}
+use super.av1.{decode_av1_still}
 
 use super.common.{
     MediaError, MediaLimits, ImageRgba, media_err,
@@ -27,14 +30,6 @@ pub struct AvifInfo {
     pub item_length: usize,
     pub obu_count: usize,
     pub has_sequence_header: bool,
-}
-
-@copy
-pub struct Av1Obu {
-    pub obu_type: u8,
-    pub has_extension: bool,
-    pub offset: usize,
-    pub size: usize,
 }
 
 @copy
@@ -83,77 +78,129 @@ fn read_uint_n_be(data: [u8], pos: usize, n: usize) -> Result<u64, MediaError> {
     Ok(v)
 }
 
-fn read_leb128(data: [u8], pos: usize, end: usize) -> Result<(u64, usize), MediaError> {
-    let mut v = 0u64
-    let mut p = pos
-    let mut i = 0u32
-    while i < 8u32 {
-        if p >= end {
-            return Err(media_err(.Truncated, p, 705u32))
-        }
-        let b = data[p].to_u64()
-        p += 1usize
-        v = v | ((b & 0x7fu64) << (i * 7u32))
-        if (b & 0x80u64) == 0u64 {
-            return Ok((v, p))
-        }
-        i += 1u32
-    }
-    Err(media_err(.InvalidData, pos, 706u32))
-}
-
-/// Parses AV1 Open Bitstream Units inside a coded AVIF item payload.
-pub fn parse_av1_obus(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Obu>, MediaError> {
-    let mut out: Vec<Av1Obu> = Vec.new()
-    let mut pos = 0usize
-    let end = data.len()
-    while pos < end {
-        if out.len() >= limits.max_chunks {
-            return Err(media_err(.LimitExceeded, pos, 710u32))
-        }
-        let hdr = data[pos]
-        pos += 1usize
-        if (hdr & 0x80u8) != 0u8 {
-            return Err(media_err(.InvalidData, pos - 1usize, 711u32))
-        }
-        let obu_type = (hdr.to_u32() >> 3u32) & 0x0fu32
-        let has_ext = (hdr & 0x04u8) != 0u8
-        let has_size = (hdr & 0x02u8) != 0u8
-        if has_ext {
-            if pos >= end {
-                return Err(media_err(.Truncated, pos, 712u32))
-            }
-            pos += 1usize
-        }
-        let payload_len = if has_size {
-            let (sz, next_pos) = read_leb128(data, pos, end)?
-            pos = next_pos
-            if sz > (end - pos).to_u64() {
-                return Err(media_err(.Truncated, pos, 713u32))
-            }
-            sz.to_usize()
-        } else {
-            end - pos
-        }
-        out.push(Av1Obu {
-            obu_type: obu_type.to_u8(),
-            has_extension: has_ext,
-            offset: pos,
-            size: payload_len,
-        })
-        pos += payload_len
-    }
-    Ok(out)
-}
-
 fn is_avif_brand(data: [u8], pos: usize) -> bool {
     match_fourcc(data, pos, 97u8, 118u8, 105u8, 102u8) || // avif
         match_fourcc(data, pos, 97u8, 118u8, 105u8, 115u8) || // avis
         match_fourcc(data, pos, 109u8, 105u8, 102u8, 49u8) // mif1
 }
 
+@copy
+struct Property {
+    typ: usize,
+    start: usize,
+    end: usize,
+}
+
+@copy
+struct Metadata {
+    info: AvifInfo,
+    alpha_offset: usize,
+    alpha_length: usize,
+    unsupported: bool,
+}
+
+fn alpha_property(data: [u8], p: Property) -> bool {
+    let urn = "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha".as_bytes()
+    if p.end - p.start < 5usize + urn.len() { return false }
+    let at = p.start + 4usize
+    for i in 0usize..urn.len() {
+        if data[at + i] != urn[i] { return false }
+    }
+    data[at + urn.len()] == 0u8
+}
+
+// Read only auxiliary references to the requested primary. Never pick the
+// first non-primary item, which might be Exif, a thumbnail, or a gain map.
+fn alpha_reference(data: [u8], refs: Property, primary: u32, limits: MediaLimits) -> Result<u32, MediaError> {
+    if refs.end == 0usize { return Ok(0u32) }
+    if refs.end - refs.start < 4usize || data[refs.start] > 1u8 {
+        return Err(media_err(.InvalidHeader, refs.start, 753u32))
+    }
+    let width = if data[refs.start] == 0u8 { 2usize } else { 4usize }
+    let mut pos = refs.start + 4usize
+    let mut alpha = 0u32
+    let mut count = 0usize
+    while pos < refs.end {
+        let (body, end, typ) = read_box_header(data, pos, refs.end)?
+        count += 1usize
+        if count > limits.max_chunks { return Err(media_err(.LimitExceeded, pos, 754u32)) }
+        if match_fourcc(data, typ, 112u8, 114u8, 101u8, 109u8) {
+            return Err(media_err(.UnsupportedFeature, pos, 755u32))
+        }
+        if match_fourcc(data, typ, 97u8, 117u8, 120u8, 108u8) {
+            if end - body < width + 2usize { return Err(media_err(.Truncated, body, 756u32)) }
+            let id = read_uint_n_be(data, body, width)?.to_u32()
+            let n = read_u16_be(data, body + width)?.to_usize()
+            let first = body + width + 2usize
+            if end - first != n * width { return Err(media_err(.InvalidData, first, 757u32)) }
+            for i in 0usize..n {
+                if read_uint_n_be(data, first + i * width, width)?.to_u32() == primary {
+                    if id == primary || id == 0u32 || alpha != 0u32 {
+                        return Err(media_err(.UnsupportedFeature, body, 758u32))
+                    }
+                    alpha = id
+                }
+            }
+        }
+        pos = end
+    }
+    Ok(alpha)
+}
+
+fn associations(data: [u8], box_info: Property, properties: [Property], limits: MediaLimits,
+                primary: u32, alpha: u32, mut selected: Vec<Property>) -> Result<bool, MediaError> {
+    let start = box_info.start
+    let end = box_info.end
+    if end - start < 8usize || data[start] > 1u8 { return Err(media_err(.InvalidHeader, start, 759u32)) }
+    let width = if data[start] == 0u8 { 2usize } else { 4usize }
+    let wide = (data[start + 3usize] & 1u8) != 0u8
+    let step = if wide { 2usize } else { 1usize }
+    let mask = if wide { 32767usize } else { 127usize }
+    let entries = read_u32_be(data, start + 4usize)?.to_usize()
+    if entries > limits.max_chunks { return Err(media_err(.LimitExceeded, start, 760u32)) }
+    let mut pos = start + 8usize
+    let mut alpha_tagged = false
+    for i in 0usize..entries {
+        if end - pos < width + 1usize { return Err(media_err(.Truncated, pos, 761u32)) }
+        let id = read_uint_n_be(data, pos, width)?.to_u32()
+        let n = data[pos + width].to_usize()
+        pos += width + 1usize
+        if end - pos < n * step { return Err(media_err(.Truncated, pos, 762u32)) }
+        for j in 0usize..n {
+            let index = read_uint_n_be(data, pos, step)?.to_usize() & mask
+            pos += step
+            if index > properties.len() { return Err(media_err(.InvalidData, pos, 763u32)) }
+            if index != 0usize {
+                let p = properties[index - 1usize]
+                if id == primary {
+                    if selected.len() >= limits.max_chunks { return Err(media_err(.LimitExceeded, pos, 764u32)) }
+                    selected.push(p)
+                } else if id == alpha && alpha != 0u32 && match_fourcc(data, p.typ, 97u8, 117u8, 120u8, 67u8) {
+                    alpha_tagged = alpha_property(data, p)
+                }
+            }
+        }
+    }
+    if pos != end { return Err(media_err(.InvalidData, pos, 765u32)) }
+    Ok(alpha_tagged)
+}
+
+fn extent(entry: IlocEntry, length: usize, idat: usize, idat_end: usize) -> Result<usize, MediaError> {
+    let rel = checked_add_usize(entry.base_off, entry.rel_off, 0usize)?
+    if entry.cm > 1u32 { return Err(media_err(.UnsupportedFeature, rel, 745u32)) }
+    let start = if entry.cm == 1u32 { checked_add_usize(idat, rel, idat)? } else { rel }
+    let end = if entry.cm == 1u32 { idat_end } else { length }
+    if start > end || entry.length > end - start { return Err(media_err(.Truncated, start, 742u32)) }
+    Ok(start)
+}
+
 /// Parses and validates an AVIF/HEIF ISOBMFF container, `av1C`, `ispe`, `iloc`, and AV1 OBUs.
 pub fn probe_avif(data: [u8], limits: MediaLimits) -> Result<AvifInfo, MediaError> {
+    let meta = parse_avif(data, limits)?
+    Ok(meta.info)
+}
+
+fn parse_avif(data: [u8], limits: MediaLimits) -> Result<Metadata, MediaError> {
     if data.len() == 0usize {
         return Err(media_err(.Empty, 0usize, 720u32))
     }
@@ -182,9 +229,11 @@ pub fn probe_avif(data: [u8], limits: MediaLimits) -> Result<AvifInfo, MediaErro
     let mut idat_end = 0usize
     let mut pos = 0usize
     let mut boxes = 0usize
-    let mut item_base_off = 0usize
-    let mut item_rel_off = 0usize
-    let mut item_construction_method = 0u8
+    let mut properties: Vec<Property> = Vec.new()
+    let mut maps: Vec<Property> = Vec.new()
+    let mut refs = Property { typ: 0usize, start: 0usize, end: 0usize }
+    let mut unsupported = false
+    let mut auxiliary = false
     let mut iloc_entries: Vec<IlocEntry> = Vec.new()
     let mut saw_pitm = false
     while pos < data.len() {
@@ -290,7 +339,9 @@ pub fn probe_avif(data: [u8], limits: MediaLimits) -> Result<AvifInfo, MediaErro
                             ip += 2usize
                         }
                         if me.saturating_sub(ip) < 4usize { return Err(media_err(.Truncated, ip, 736u32)) }
-                        ip += 2usize // data_reference_index
+                        if read_u16_be(data, ip)? != 0u16 { return Err(media_err(.UnsupportedFeature, ip, 766u32)) }
+                        ip += 2usize
+                        if me - ip < base_sz + 2usize { return Err(media_err(.Truncated, ip, 767u32)) }
                         let base_off = read_uint_n_be(data, ip, base_sz)?
                         ip += base_sz
                         let ext_count = read_u16_be(data, ip)?.to_usize()
@@ -298,6 +349,9 @@ pub fn probe_avif(data: [u8], limits: MediaLimits) -> Result<AvifInfo, MediaErro
                         if ext_count > limits.max_chunks {
                             return Err(media_err(.LimitExceeded, ip, 737u32))
                         }
+                        let extent_size = index_sz + offset_sz + length_sz
+                        if ext_count > 1usize { unsupported = true }
+                        if ext_count * extent_size > me - ip { return Err(media_err(.Truncated, ip, 768u32)) }
                         let mut ex = 0usize
                         while ex < ext_count {
                             ip = checked_add_usize(ip, index_sz, ip)?
@@ -306,6 +360,10 @@ pub fn probe_avif(data: [u8], limits: MediaLimits) -> Result<AvifInfo, MediaErro
                             let elen = read_uint_n_be(data, ip, length_sz)?
                             ip += length_sz
                             if ex == 0usize {
+                                if iloc_entries.len() >= limits.max_chunks { return Err(media_err(.LimitExceeded, ip, 769u32)) }
+                                if base_off > data.len().to_u64() || eoff > data.len().to_u64() || elen > data.len().to_u64() {
+                                    return Err(media_err(.Truncated, ip, 770u32))
+                                }
                                 iloc_entries.push(IlocEntry {
                                     item_id: id,
                                     cm: cm.to_u32(),
@@ -318,6 +376,9 @@ pub fn probe_avif(data: [u8], limits: MediaLimits) -> Result<AvifInfo, MediaErro
                         }
                         it += 1usize
                     }
+                } else if match_fourcc(data, mt, 105u8, 114u8, 101u8, 102u8) {
+                    if refs.end != 0usize { return Err(media_err(.InvalidData, mb, 771u32)) }
+                    refs = Property { typ: mt, start: mb, end: me }
                 } else if match_fourcc(data, mt, 105u8, 100u8, 97u8, 116u8) {
                     idat_off = mb
                     idat_end = me
@@ -338,30 +399,14 @@ pub fn probe_avif(data: [u8], limits: MediaLimits) -> Result<AvifInfo, MediaErro
                                     return Err(media_err(.LimitExceeded, cp, 739u32))
                                 }
                                 let (cb, ce, ct) = read_box_header(data, cp, re)?
-                                if match_fourcc(data, ct, 105u8, 115u8, 112u8, 101u8) && ce.saturating_sub(cb) >= 12usize {
-                                    let w = read_u32_be(data, cb + 4usize)?
-                                    let h = read_u32_be(data, cb + 8usize)?
-                                    if w > 0u32 && h > 0u32 {
-                                        validate_image_rgba_bytes(w, h, limits, cb + 4usize)?
-                                        if info.width == 0u32 {
-                                            info.width = w
-                                            info.height = h
-                                        }
-                                    }
-                                } else if match_fourcc(data, ct, 97u8, 118u8, 49u8, 67u8) && ce.saturating_sub(cb) >= 4usize {
-                                    let b1 = data[cb + 1usize]
-                                    let b2 = data[cb + 2usize]
-                                    info.av1_seq_profile = (b1.to_u32() >> 5u32).to_u8() & 0x07u8
-                                    info.av1_seq_level_idx = b1 & 0x1fu8
-                                    info.av1_high_bitdepth = (b2 & 0x40u8) != 0u8
-                                    info.av1_monochrome = (b2 & 0x10u8) != 0u8
-                                    info.av1_chroma_sub_x = (b2 & 0x08u8) != 0u8
-                                    info.av1_chroma_sub_y = (b2 & 0x04u8) != 0u8
-                                } else if match_fourcc(data, ct, 97u8, 117u8, 120u8, 67u8) {
-                                    info.has_alpha_item = true
+                                properties.push(Property { typ: ct, start: cb, end: ce })
+                                if match_fourcc(data, ct, 97u8, 117u8, 120u8, 67u8) {
+                                    auxiliary = true
                                 }
                                 cp = ce
                             }
+                        } else if match_fourcc(data, rt, 105u8, 112u8, 109u8, 97u8) {
+                            maps.push(Property { typ: rt, start: rb, end: re })
                         }
                         rp = re
                     }
@@ -375,41 +420,68 @@ pub fn probe_avif(data: [u8], limits: MediaLimits) -> Result<AvifInfo, MediaErro
     if !saw_ftyp || !saw_meta {
         return Err(media_err(.InvalidHeader, pos, 740u32))
     }
+    if !saw_pitm && iloc_entries.len() > 0usize { info.primary_item_id = iloc_entries[0usize].item_id }
+    let primary = info.primary_item_id
+    let alpha = alpha_reference(data, refs, primary, limits)?
+    let mut selected: Vec<Property> = Vec.new()
+    if maps.len() == 0usize {
+        for i in 0usize..properties.len() { selected.push(properties[i]) }
+    }
+    for i in 0usize..maps.len() {
+        if associations(data, maps[i], properties.as_slice(), limits, primary, alpha, mut selected)? {
+            info.has_alpha_item = true
+        }
+    }
+    if (auxiliary || alpha != 0u32) && !info.has_alpha_item { unsupported = true }
+    for i in 0usize..selected.len() {
+        let prop = selected[i]
+        let cb = prop.start
+        let ce = prop.end
+        let ct = prop.typ
+        if match_fourcc(data, ct, 105u8, 115u8, 112u8, 101u8) && ce.saturating_sub(cb) >= 12usize {
+            let w = read_u32_be(data, cb + 4usize)?
+            let h = read_u32_be(data, cb + 8usize)?
+            if w > 0u32 && h > 0u32 {
+                validate_image_rgba_bytes(w, h, limits, cb + 4usize)?
+                if info.width == 0u32 {
+                    info.width = w
+                    info.height = h
+                }
+            }
+        } else if match_fourcc(data, ct, 97u8, 118u8, 49u8, 67u8) && ce.saturating_sub(cb) >= 4usize {
+            let b1 = data[cb + 1usize]
+            let b2 = data[cb + 2usize]
+            info.av1_seq_profile = (b1.to_u32() >> 5u32).to_u8() & 0x07u8
+            info.av1_seq_level_idx = b1 & 0x1fu8
+            info.av1_high_bitdepth = (b2 & 0x40u8) != 0u8
+            info.av1_monochrome = (b2 & 0x10u8) != 0u8
+            info.av1_chroma_sub_x = (b2 & 0x08u8) != 0u8
+            info.av1_chroma_sub_y = (b2 & 0x04u8) != 0u8
+        } else if match_fourcc(data, ct, 105u8, 114u8, 111u8, 116u8) ||
+                  match_fourcc(data, ct, 105u8, 109u8, 105u8, 114u8) ||
+                  match_fourcc(data, ct, 99u8, 108u8, 97u8, 112u8) {
+            unsupported = true
+        }
+    }
     if info.width == 0u32 || info.height == 0u32 {
         return Err(media_err(.InvalidDimensions, pos, 741u32))
     }
-    let mut ei = 0usize
-    while ei < iloc_entries.len() {
-        let e = iloc_entries[ei]
-        if (saw_pitm && e.item_id == info.primary_item_id) || (!saw_pitm && ei == 0usize) {
-            item_base_off = e.base_off
-            item_rel_off = e.rel_off
-            item_construction_method = e.cm.to_u8()
+    let mut alpha_offset = 0usize
+    let mut alpha_length = 0usize
+    for i in 0usize..iloc_entries.len() {
+        let e = iloc_entries[i]
+        if e.item_id == primary {
+            if info.item_length != 0usize { return Err(media_err(.InvalidData, pos, 772u32)) }
+            info.item_offset = extent(e, data.len(), idat_off, idat_end)?
             info.item_length = e.length
-            break
+        } else if info.has_alpha_item && e.item_id == alpha {
+            if alpha_length != 0usize { return Err(media_err(.InvalidData, pos, 773u32)) }
+            alpha_offset = extent(e, data.len(), idat_off, idat_end)?
+            alpha_length = e.length
         }
-        ei += 1usize
-    }
-    let abs_off = if item_construction_method == 1u8 {
-        if idat_end == 0usize {
-            return Err(media_err(.InvalidData, pos, 743u32))
-        }
-        let rel = checked_add_usize(item_base_off, item_rel_off, idat_off)?
-        let abs = checked_add_usize(idat_off, rel, idat_off)?
-        if abs > idat_end || idat_end.saturating_sub(abs) < info.item_length {
-            return Err(media_err(.Truncated, abs, 744u32))
-        }
-        abs
-    } else if item_construction_method == 0u8 {
-        checked_add_usize(item_base_off, item_rel_off, 0usize)?
-    } else {
-        return Err(media_err(.UnsupportedFeature, pos, 745u32))
     }
     if info.item_length > 0usize {
-        if data.len().saturating_sub(abs_off) < info.item_length {
-            return Err(media_err(.Truncated, abs_off, 742u32))
-        }
-        info.item_offset = abs_off
+        let abs_off = info.item_offset
         let obus = parse_av1_obus(data[abs_off..(abs_off + info.item_length)], limits)?
         info.obu_count = obus.len()
         let mut i = 0usize
@@ -420,12 +492,68 @@ pub fn probe_avif(data: [u8], limits: MediaLimits) -> Result<AvifInfo, MediaErro
             i += 1usize
         }
     }
-    Ok(info)
+    Ok(Metadata { info: info, alpha_offset: alpha_offset, alpha_length: alpha_length, unsupported: unsupported })
 }
 
-/// Validates an AVIF container and its AV1 OBUs. Pixel synthesis is not yet implemented
-/// in pure Slime and explicitly returns `UnsupportedCodec` (never fabricated pixels).
+fn rounded(v: f64) -> u8 {
+    if v <= 0.0f64 { 0u8 } else if v >= 255.0f64 { 255u8 } else { (v + 0.5f64).to_i32().to_u8() }
+}
+
+/// Decode an 8-bit AV1 primary item and its optional unassociated alpha plane.
 pub fn decode_avif(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
-    let _info = probe_avif(data, limits)?
-    Err(media_err(.UnsupportedCodec, 0usize, 750u32))
+    let meta = parse_avif(data, limits)?
+    let info = meta.info
+    if meta.unsupported { return Err(media_err(.UnsupportedFeature, 0usize, 750u32)) }
+    let mut bounds = limits
+    bounds.max_width = info.width
+    bounds.max_height = info.height
+    let mut mask: Vec<u8> = Vec.new()
+    if info.has_alpha_item {
+        let start = meta.alpha_offset
+        let alpha = decode_av1_still(data[start..(start + meta.alpha_length)], bounds)?
+        if !alpha.mono || alpha.width != info.width.to_usize() || alpha.height != info.height.to_usize() {
+            return Err(media_err(.InvalidData, start, 774u32))
+        }
+        mask = alpha.pixels
+    }
+    let offset = info.item_offset
+    let frame = decode_av1_still(data[offset..(offset + info.item_length)], bounds)?
+    if frame.width != info.width.to_usize() || frame.height != info.height.to_usize() {
+        return Err(media_err(.InvalidDimensions, offset, 751u32))
+    }
+    let n = validate_image_rgba_bytes(info.width, info.height, limits, offset)?
+    let mut pixels: Vec<u8> = Vec.with_capacity(n)
+    let stride = (frame.width + frame.sub - 1usize) / frame.sub
+    let plane = stride * ((frame.height + frame.sub - 1usize) / frame.sub)
+    let size = frame.width * frame.height
+    let mut kr = 0.299f64
+    let mut kb = 0.114f64
+    if frame.matrix == 1usize { kr = 0.2126f64; kb = 0.0722f64 }
+    else if frame.matrix == 9usize { kr = 0.2627f64; kb = 0.0593f64 }
+    else if !frame.mono && frame.matrix != 0usize && frame.matrix != 2usize && frame.matrix != 5usize && frame.matrix != 6usize {
+        return Err(media_err(.UnsupportedFeature, offset, 752u32))
+    }
+    for i in 0usize..size {
+        let luma = frame.pixels[i]
+        let y = if frame.full { luma.to_f64() } else { (luma.to_f64() - 16.0f64) * 255.0f64 / 219.0f64 }
+        if frame.mono {
+            let gray = rounded(y)
+            pixels.push(gray); pixels.push(gray); pixels.push(gray)
+        } else {
+            let index = size + (i / frame.width / frame.sub) * stride + i % frame.width / frame.sub
+            let u = frame.pixels[index]
+            let v = frame.pixels[index + plane]
+            if frame.matrix == 0usize {
+                pixels.push(v); pixels.push(luma); pixels.push(u)
+            } else {
+                let scale = if frame.full { 1.0f64 } else { 255.0f64 / 224.0f64 }
+                let red = y + 2.0f64 * (1.0f64 - kr) * (v.to_f64() - 128.0f64) * scale
+                let blue = y + 2.0f64 * (1.0f64 - kb) * (u.to_f64() - 128.0f64) * scale
+                let green = (y - kr * red - kb * blue) / (1.0f64 - kr - kb)
+                pixels.push(rounded(red)); pixels.push(rounded(green)); pixels.push(rounded(blue))
+            }
+        }
+        pixels.push(if info.has_alpha_item { mask[i] } else { 255u8 })
+    }
+    Ok(ImageRgba { width: info.width, height: info.height, pixels: pixels })
 }

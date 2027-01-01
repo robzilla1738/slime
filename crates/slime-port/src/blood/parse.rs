@@ -1,7 +1,7 @@
 //! Recursive-descent + Pratt parser for Blood source files.
 
 use crate::blood::ast::{
-    Attr, BloodFile, ConstDecl, EnumDecl, Expr, FieldDecl, FnDecl, ImplDecl, Item, MatchArm, Param,
+    Attr, BloodFile, ConstDecl, EnumDecl, Expr, FieldDecl, FnDecl, ImplDecl, Import, Item, MatchArm, Param,
     Pattern, Stmt, StructDecl, TestDecl, TypeExpr, VariantDecl,
 };
 use crate::blood::lex::{TokKind, Token};
@@ -158,6 +158,7 @@ impl<'a> Parser<'a> {
                                 }
                                 TokKind::Str(s) => cur_arg.push_str(s),
                                 TokKind::Sym(s) => cur_arg.push_str(s),
+                                TokKind::Bytes(v) => cur_arg.push_str(&format!("{v:?}")),
                                 TokKind::Eof => break,
                             }
                             self.pos += 1;
@@ -220,6 +221,28 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn import_tree(&mut self, mut path: Vec<String>, targets: &mut Vec<Import>) -> Result<(), ParseErr> {
+        loop {
+            if self.eat_sym("{") {
+                loop {
+                    self.import_tree(path.clone(), targets)?;
+                    if !self.eat_sym(",") || self.check_sym("}") { break; }
+                }
+                return self.expect_sym("}");
+            }
+            if self.eat_sym("*") {
+                path.push("*".to_owned());
+                targets.push(Import { path, alias: None });
+                return Ok(());
+            }
+            path.push(self.expect_ident()?);
+            if !(self.eat_sym(".") || self.eat_sym("::")) { break; }
+        }
+        let alias = if self.eat_kw("as") { Some(self.expect_ident()?) } else { None };
+        targets.push(Import { path, alias });
+        Ok(())
+    }
+
     fn parse_item(&mut self) -> Result<Item, (usize, String)> {
         let attrs = self.parse_attrs()?;
         let line = self.line();
@@ -235,11 +258,11 @@ impl<'a> Parser<'a> {
             return Ok(Item::Fn(self.parse_fn(attrs, is_pub, line)?));
         }
         if self.eat_kw("const") {
-            let name = self.expect_ident()?;
+            let name = self.parse_dotted_name()?;
             self.expect_sym(":")?;
             let ty = self.parse_type()?;
             self.expect_sym("=")?;
-            let value = self.parse_expr(false)?;
+            let value = self.parse_expr(true)?;
             self.eat_sym(";");
             return Ok(Item::Const(ConstDecl {
                 is_pub,
@@ -250,33 +273,10 @@ impl<'a> Parser<'a> {
             }));
         }
         if self.eat_kw("use") || self.eat_kw("import") {
-            let mut path = vec![self.expect_ident()?];
-            while self.eat_sym(".") || self.eat_sym("::") {
-                if self.eat_sym("*") {
-                    path.push("*".to_owned());
-                    break;
-                }
-                if self.eat_sym("{") {
-                    let mut depth = 1usize;
-                    while !self.is_eof() && depth > 0 {
-                        if self.eat_sym("{") {
-                            depth += 1;
-                        } else if self.eat_sym("}") {
-                            depth -= 1;
-                        } else {
-                            self.pos += 1;
-                        }
-                    }
-                    path.push("{...}".to_owned());
-                    break;
-                }
-                path.push(self.expect_ident()?);
-            }
-            if self.eat_kw("as") {
-                let _ = self.expect_ident()?;
-            }
+            let mut targets = Vec::new();
+            self.import_tree(Vec::new(), &mut targets)?;
             self.eat_sym(";");
-            return Ok(Item::Use(path, line));
+            return Ok(Item::Use { is_pub, targets, line });
         }
         if self.eat_kw("test") {
             let name = self.parse_test_name()?;
@@ -414,6 +414,7 @@ impl<'a> Parser<'a> {
                 TokKind::Str(s) => {
                     out.push_str(&format!(" \"{s}\""));
                 }
+                TokKind::Bytes(v) => out.push_str(&format!("{v:?}")),
                 TokKind::Sym(s) => out.push_str(s),
                 TokKind::Eof => break,
             }
@@ -459,6 +460,7 @@ impl<'a> Parser<'a> {
                 fields.push(FieldDecl {
                     is_pub: fpub,
                     name: format!("f{idx}"),
+                    default: None,
                     ty,
                 });
                 idx += 1;
@@ -481,6 +483,7 @@ impl<'a> Parser<'a> {
                 fields.push(FieldDecl {
                     is_pub: fpub,
                     name: fname,
+                    default: if self.eat_sym("=") { Some(self.parse_expr(true)?) } else { None },
                     ty,
                 });
                 self.eat_sym(",");
@@ -531,6 +534,7 @@ impl<'a> Parser<'a> {
                     struct_fields.push(FieldDecl {
                         is_pub: fpub,
                         name: fname,
+                        default: None,
                         ty,
                     });
                     self.eat_sym(",");
@@ -692,10 +696,13 @@ impl<'a> Parser<'a> {
         if self.eat_sym("[") {
             let elem = self.parse_type()?;
             if self.eat_sym(";") {
-                // Skip fixed length literal/const expr inside `[T; N]`.
-                while !self.is_eof() && !self.check_sym("]") {
-                    self.pos += 1;
+                if matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("]"))) {
+                    if let TokKind::Int(n) | TokKind::Ident(n) = self.cur().kind.clone() {
+                        self.pos += 2;
+                        return Ok(TypeExpr::Array(Box::new(elem), n));
+                    }
                 }
+                return Err((self.line(), "unsupported Blood array length expression".into()));
             }
             self.expect_sym("]")?;
             return Ok(TypeExpr::Slice(Box::new(elem)));
@@ -725,7 +732,12 @@ impl<'a> Parser<'a> {
         let mut args = Vec::new();
         if self.eat_sym("<") {
             while !self.is_eof() && !self.check_sym(">") {
-                args.push(self.parse_type()?);
+                if let TokKind::Int(n) = self.cur().kind.clone() {
+                    self.pos += 1;
+                    args.push(TypeExpr::Number(n));
+                } else {
+                    args.push(self.parse_type()?);
+                }
                 if !self.eat_sym(",") {
                     break;
                 }
@@ -775,6 +787,7 @@ impl<'a> Parser<'a> {
         let line = self.line();
         if self.eat_kw("let") {
             self.eat_kw("mut");
+            let asserted = self.eat_kw("assert");
             let pat = self.parse_pattern()?;
             let ty = if self.eat_sym(":") {
                 Some(self.parse_type()?)
@@ -783,11 +796,32 @@ impl<'a> Parser<'a> {
             };
             self.expect_sym("=")?;
             let init = self.parse_expr(true)?;
+            let (pat, init) = if asserted {
+                let Pattern::Variant { name, mut args, .. } = pat else {
+                    return Err((line, "expected a checked optional binding".into()));
+                };
+                if args.len() != 1 || !matches!(name.as_str(), "Some" | "Ok") {
+                    return Err((line, "unsupported checked binding".into()));
+                }
+                let unwrap = Expr::Call {
+                    callee: Box::new(Expr::Field(Box::new(init), "unwrap".into(), line)),
+                    args: Vec::new(), type_args: Vec::new(), line,
+                };
+                (args.remove(0), unwrap)
+            } else { (pat, init) };
+            let (pat, fallback) = if self.eat_kw("else") {
+                (pat, Some(self.parse_block()?))
+            } else if self.eat_sym("??") {
+                let fallback = if self.check_sym("{") { self.parse_block()? } else { vec![self.parse_stmt()?] };
+                let pat = Pattern::Variant { prefix: None, name: "Ok".into(), args: vec![pat] };
+                (pat, Some(fallback))
+            } else { (pat, None) };
             self.eat_sym(";");
             return Ok(Stmt::Let {
                 pat,
                 ty,
                 init,
+                fallback,
                 line,
             });
         }
@@ -834,20 +868,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Assert(cond, msg, line));
         }
         if self.eat_kw("for") {
-            let pat = self.parse_pattern()?;
-            let var = match pat {
-                Pattern::Ident(s) => s,
-                Pattern::Wild => "_".to_owned(),
-                Pattern::Tuple(elems) => elems
-                    .into_iter()
-                    .map(|p| match p {
-                        Pattern::Ident(s) => s,
-                        _ => "_".to_owned(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                _ => "_".to_owned(),
-            };
+            let var = self.parse_pattern()?;
             if !self.eat_kw("in") {
                 return Err((self.line(), "expected `in` after `for` variable".to_owned()));
             }
@@ -925,7 +946,7 @@ impl<'a> Parser<'a> {
         let TokKind::Sym(s) = self.cur().kind else {
             return None;
         };
-        if matches!(s, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=") {
+        if matches!(s, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=") {
             self.pos += 1;
             Some(s)
         } else {
@@ -933,9 +954,39 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn record_pattern(&mut self, path: Vec<String>) -> Result<Pattern, ParseErr> {
+        self.expect_sym("{")?;
+        let mut fields = Vec::new();
+        let mut rest = false;
+        while !self.check_sym("}") {
+            if self.eat_sym("..") {
+                rest = true;
+                self.eat_sym(",");
+                break;
+            }
+            let field = self.expect_ident()?;
+            let value = if self.eat_sym(":") {
+                self.parse_pattern()?
+            } else {
+                Pattern::Ident(field.clone())
+            };
+            fields.push((field, value));
+            self.eat_sym(",");
+        }
+        self.expect_sym("}")?;
+        Ok(Pattern::Record { path, fields, rest })
+    }
+
+    fn looks_like_record_pattern(&self) -> bool {
+        self.check_sym("{") && self.looks_like_struct_lit()
+    }
+
     fn parse_pattern(&mut self) -> Result<Pattern, (usize, String)> {
         if self.eat_sym(".") {
             let name = self.expect_ident()?;
+            if self.looks_like_record_pattern() {
+                return self.record_pattern(vec![String::new(), name]);
+            }
             let args = if self.eat_sym("(") {
                 let mut list = Vec::new();
                 while !self.is_eof() && !self.check_sym(")") {
@@ -976,6 +1027,9 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 while self.eat_sym(".") || self.eat_sym("::") {
                     segs.push(self.expect_ident()?);
+                }
+                if self.looks_like_record_pattern() {
+                    return self.record_pattern(segs);
                 }
                 if self.eat_sym("(") {
                     let mut args = Vec::new();
@@ -1039,7 +1093,7 @@ impl<'a> Parser<'a> {
                 lhs = Expr::Catch(Box::new(lhs), arms, line);
                 continue;
             }
-            if min_prec <= 3 && self.eat_kw("is") {
+            if min_prec <= 7 && self.eat_kw("is") {
                 let line = self.line();
                 let pat = self.parse_pattern()?;
                 lhs = Expr::Is(Box::new(lhs), Box::new(pat), line);
@@ -1086,6 +1140,11 @@ impl<'a> Parser<'a> {
 
     fn parse_unary(&mut self, allow_struct: bool) -> Result<Expr, (usize, String)> {
         let line = self.line();
+        if self.check_kw("move") && !matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("|" | "||"))) {
+            // A value in a let initializer, tuple or record already moves in Slime.
+            self.pos += 1;
+            return self.parse_unary(allow_struct);
+        }
         if self.eat_sym("-") {
             return Ok(Expr::Unary("-", Box::new(self.parse_unary(allow_struct)?), line));
         }
@@ -1121,6 +1180,20 @@ impl<'a> Parser<'a> {
         let mut expr = self.parse_primary(allow_struct)?;
         loop {
             let line = self.line();
+            if self.check_sym("<")
+                && matches!(&expr, Expr::Ident(name, _) if name == "Option" || name == "Result")
+            {
+                let saved = (self.pos, self.pending_gt);
+                if self.parse_call_type_args().is_ok() && self.eat_sym(".") {
+                    let name = self.expect_ident()?;
+                    let args = if self.check_sym("(") {
+                        Some(self.parse_call_args()?.into_iter().map(|(_, _, arg)| arg).collect())
+                    } else { None };
+                    expr = Expr::DotVariant { name, args, line };
+                    continue;
+                }
+                (self.pos, self.pending_gt) = saved;
+            }
             if self.check_sym(".") {
                 // Do not glue a leading-dot enum variant arm on the next line (e.g. `.Err(_) =>`)
                 // onto the previous expression as a field access.
@@ -1132,7 +1205,27 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 self.pos += 1;
-                let field = self.expect_ident()?;
+                let field = if let TokKind::Int(number) = &self.cur().kind {
+                    let field = number.clone();
+                    self.pos += 1;
+                    field
+                } else { self.expect_ident()? };
+                if allow_struct && field.starts_with(char::is_uppercase)
+                    && self.check_sym("{") && self.looks_like_struct_lit() {
+                    let mut path = vec![field];
+                    let mut parent = &expr;
+                    while let Expr::Field(base, name, _) = parent {
+                        path.push(name.clone());
+                        parent = base;
+                    }
+                    let Expr::Ident(root, _) = parent else {
+                        return Err((line, "expected a record path before named fields".into()));
+                    };
+                    path.push(root.clone());
+                    path.reverse();
+                    expr = self.parse_struct_lit(path, line)?;
+                    continue;
+                }
                 expr = Expr::Field(Box::new(expr), field, line);
                 // Check generic call `foo.bar<T>(...)` conservatively via lookahead.
                 if self.check_sym("<") && self.looks_like_turbo_call() {
@@ -1380,6 +1473,9 @@ impl<'a> Parser<'a> {
         }
         if self.eat_sym(".") {
             let name = self.expect_ident()?;
+            if allow_struct && self.check_sym("{") && self.looks_like_struct_lit() {
+                return self.parse_struct_lit(vec![String::new(), name], line);
+            }
             let args = if self.check_sym("(") {
                 let raw_args = self.parse_call_args()?;
                 Some(raw_args.into_iter().map(|(_, _, e)| e).collect())
@@ -1410,7 +1506,13 @@ impl<'a> Parser<'a> {
         if self.eat_sym("[") {
             let mut elems = Vec::new();
             while !self.is_eof() && !self.check_sym("]") {
-                elems.push(self.parse_expr(true)?);
+                let elem = self.parse_expr(true)?;
+                if elems.is_empty() && self.eat_sym(";") {
+                    let count = self.parse_expr(true)?;
+                    self.expect_sym("]")?;
+                    return Ok(Expr::Repeat(Box::new(elem), Box::new(count), line));
+                }
+                elems.push(elem);
                 if !self.eat_sym(",") {
                     break;
                 }
@@ -1431,6 +1533,10 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 Ok(Expr::Str(s, line))
             }
+            TokKind::Bytes(bytes) => {
+                self.pos += 1;
+                Ok(Expr::Array(bytes.into_iter().map(|b| Expr::Int(format!("{b}u8"), line)).collect(), line))
+            }
             TokKind::Char(s) => {
                 self.pos += 1;
                 Ok(Expr::Char(s, line))
@@ -1450,12 +1556,7 @@ impl<'a> Parser<'a> {
                     && self.check_sym("{")
                     && self.looks_like_struct_lit()
                 {
-                    let fields = self.parse_struct_lit_fields()?;
-                    return Ok(Expr::StructLit {
-                        path: vec![s],
-                        fields,
-                        line,
-                    });
+                    return self.parse_struct_lit(vec![s], line);
                 }
                 Ok(Expr::Ident(s, line))
             }
@@ -1464,7 +1565,7 @@ impl<'a> Parser<'a> {
     }
 
     fn looks_like_struct_lit(&self) -> bool {
-        matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("}")))
+        matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("}" | "..")))
             || (matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(_)))
                 && matches!(
                     self.peek(2).map(|t| &t.kind),
@@ -1472,12 +1573,13 @@ impl<'a> Parser<'a> {
                 ))
     }
 
-    fn parse_struct_lit_fields(&mut self) -> Result<Vec<(String, Expr)>, (usize, String)> {
+    fn parse_struct_lit(&mut self, path: Vec<String>, line: usize) -> Result<Expr, (usize, String)> {
         self.expect_sym("{")?;
         let mut fields = Vec::new();
+        let mut base = None;
         while !self.is_eof() && !self.check_sym("}") {
             if self.eat_sym("..") {
-                let _ = self.parse_expr(true)?;
+                base = Some(Box::new(self.parse_expr(true)?));
                 self.eat_sym(",");
                 break;
             }
@@ -1491,17 +1593,16 @@ impl<'a> Parser<'a> {
             self.eat_sym(",");
         }
         self.expect_sym("}")?;
-        Ok(fields)
+        Ok(Expr::StructLit { path, fields, base, line })
     }
 
     fn parse_match_arms(&mut self) -> Result<Vec<MatchArm>, (usize, String)> {
         self.expect_sym("{")?;
         let mut arms = Vec::new();
         while !self.is_eof() && !self.check_sym("}") {
-            let pat = self.parse_pattern()?;
-            // Consume Blood or-pattern alternatives (`'P' | 'X' | '^' => ...`).
+            let mut patterns = vec![self.parse_pattern()?];
             while self.eat_sym("|") {
-                let _ = self.parse_pattern()?;
+                patterns.push(self.parse_pattern()?);
             }
             let guard = if self.eat_kw("if") {
                 Some(self.parse_expr(false)?)
@@ -1512,6 +1613,10 @@ impl<'a> Parser<'a> {
             let line = self.line();
             let body = if self.check_sym("{") {
                 Expr::Block(self.parse_block()?, line)
+            } else if matches!(&self.cur().kind, TokKind::Ident(s) if matches!(
+                s.as_str(), "fail" | "return" | "assert" | "break" | "continue"
+            )) {
+                Expr::Block(vec![self.parse_stmt()?], line)
             } else {
                 let first = self.parse_expr(true)?;
                 if let Some(op) = self.eat_assign_op() {
@@ -1529,7 +1634,9 @@ impl<'a> Parser<'a> {
                     first
                 }
             };
-            arms.push(MatchArm { pat, guard, body });
+            arms.extend(patterns.into_iter().map(|pat| MatchArm {
+                pat, guard: guard.clone(), body: body.clone(),
+            }));
             self.eat_sym(",");
             self.eat_sym(";");
         }

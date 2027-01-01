@@ -159,6 +159,34 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 None => this.builder.ins().iconst(this.ptr_ty, 0),
             };
             let status = match kind {
+                CoroSuspendKind::LockWith(callback) => {
+                    let (handle, _) = this.eval_operand_scalar(&args[0], *span)?;
+                    let (extra, _) = this.eval_operand_scalar(&args[1], *span)?;
+                    let fid = this.builder.ins().iconst(types::I32, i64::from(callback.0));
+                    let call = this.runtime_call(
+                        Helper::CoroPollLockWith,
+                        &[this.ctx_ptr, handle, fid, extra, sid_v, ret_addr],
+                    )?;
+                    this.builder.inst_results(call)[0]
+                }
+                CoroSuspendKind::LockAcquire => {
+                    let (handle, _) = this.eval_operand_scalar(&args[0], *span)?;
+                    let call = this.runtime_call(
+                        Helper::CoroPollLock, &[this.ctx_ptr, handle, sid_v],
+                    )?;
+                    this.builder.inst_results(call)[0]
+                }
+                CoroSuspendKind::Select { capacity } => {
+                    let (handles, _) = this.eval_operand_scalar(&args[0], *span)?;
+                    let (count, _) = this.eval_operand_scalar(&args[1], *span)?;
+                    let (dl, _) = this.eval_operand_scalar(&args[2], *span)?;
+                    let bound = this.builder.ins().iconst(types::I32, i64::from(capacity));
+                    let call = this.runtime_call(
+                        Helper::CoroPollSelectWait,
+                        &[this.ctx_ptr, handles, count, bound, dl, sid_v, ret_addr],
+                    )?;
+                    this.builder.inst_results(call)[0]
+                }
                 CoroSuspendKind::ChanRecvWait => {
                     let Operand::FuncRef(fid) = callee else {
                         return Err("coro ChanRecvWait must be FuncRef".into());

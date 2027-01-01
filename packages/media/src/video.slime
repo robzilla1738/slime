@@ -3,7 +3,15 @@
 //! - MP4 / ISOBMFF (`ftyp`, `moov`, `mvhd`, `trak`, `tkhd`, `mdia`, `mdhd`, `hdlr`, `stbl`)
 //! - WebM / Matroska (`EBML` VINT, `Segment`, `Info`, `Tracks`, `Cluster`, `SimpleBlock`)
 //! - AVI / RIFF (`avih`, `strl`/`strh`, `movi`, `idx1`)
-//! Frame decompression for H.264/HEVC/VP8/VP9/AV1 is explicitly `UnsupportedCodec`.
+//! VP8, VP9 and AV1 video decoding for WebM. AVC, HEVC and AV1 decoding for MP4.
+
+pub use super.hevc.{decode_mp4_hevc}
+pub use super.h264.{decode_mp4_h264}
+pub use super.av1.{decode_mp4_av1}
+use super.mp4.{mp4_box}
+use super.av1.{Av1Packet, Av1Still, decode_av1_packets}
+use super.vp9.{Vp9Packet, Vp9Video, decode_vp9_packets}
+use super.vp8.{Vp8Packet, Vp8Video, decode_vp8_packets}
 
 use super.common.{
     MediaError, MediaLimits, media_err,
@@ -38,30 +46,6 @@ pub struct VideoInfo {
     pub sample_count: u64,
     pub cluster_count: usize,
     pub tracks: Vec<VideoTrackInfo>,
-}
-
-fn mp4_box(data: [u8], pos: usize, limit_end: usize) -> Result<(usize, usize, usize), MediaError> {
-    if limit_end.saturating_sub(pos) < 8usize {
-        return Err(media_err(.Truncated, pos, 1200u32))
-    }
-    let sz32 = read_u32_be(data, pos)?
-    if sz32 == 1u32 {
-        if limit_end.saturating_sub(pos) < 16usize {
-            return Err(media_err(.Truncated, pos, 1201u32))
-        }
-        let sz64 = read_u64_be(data, pos + 8usize)?
-        if sz64 < 16u64 || sz64 > (limit_end - pos).to_u64() {
-            return Err(media_err(.InvalidHeader, pos, 1202u32))
-        }
-        return Ok((pos + 16usize, pos + sz64.to_usize(), pos + 4usize))
-    }
-    if sz32 == 0u32 {
-        return Ok((pos + 8usize, limit_end, pos + 4usize))
-    }
-    if sz32 < 8u32 || sz32.to_usize() > limit_end.saturating_sub(pos) {
-        return Err(media_err(.InvalidHeader, pos, 1203u32))
-    }
-    Ok((pos + 8usize, pos + sz32.to_usize(), pos + 4usize))
 }
 
 fn walk_mp4(
@@ -233,6 +217,20 @@ fn read_ebml_vint(data: [u8], pos: usize, end: usize, mask_marker: bool) -> Resu
     Ok((v, pos + len))
 }
 
+fn ebml_element(data: [u8], pos: usize, end: usize) -> Result<(u64, usize, usize), MediaError> {
+    let (id, p1) = read_ebml_vint(data, pos, end, false)?
+    let (sz, body) = read_ebml_vint(data, p1, end, true)?
+    let unknown = (1u64 << ((body - p1) * 7usize).to_u32()) - 1u64
+    if sz == unknown {
+        if id != 0x18538067u64 && id != 0x1f43b675u64 {
+            return Err(media_err(.InvalidHeader, p1, 1237u32))
+        }
+        return Ok((id, body, end))
+    }
+    if sz > (end - body).to_u64() { return Err(media_err(.Truncated, body, 1237u32)) }
+    Ok((id, body, body + sz.to_usize()))
+}
+
 fn walk_ebml(
     data: [u8],
     start: usize,
@@ -251,17 +249,7 @@ fn walk_ebml(
         if elem_count[0usize] > limits.max_chunks {
             return Err(media_err(.LimitExceeded, pos, 1236u32))
         }
-        let (id, p1) = read_ebml_vint(data, pos, end, false)?
-        let (sz, body) = read_ebml_vint(data, p1, end, true)?
-        let is_unknown = sz == 0x00ffffffffffffffu64 || sz == 0x7fu64
-        let elem_end = if is_unknown {
-            end
-        } else {
-            if sz > (end - body).to_u64() {
-                return Err(media_err(.Truncated, body, 1237u32))
-            }
-            body + sz.to_usize()
-        }
+        let (id, body, elem_end) = ebml_element(data, pos, end)?
         if id == 0x18538067u64 || id == 0x1549a966u64 || id == 0x1654ae6bu64 || id == 0xaeu64 || id == 0xe0u64 {
             // Segment, Info, Tracks, TrackEntry, Video
             if id == 0xaeu64 {
@@ -315,6 +303,149 @@ pub fn probe_webm(data: [u8], limits: MediaLimits) -> Result<VideoInfo, MediaErr
         validate_image_rgba_bytes(info.width, info.height, limits, 0usize)?
     }
     Ok(info)
+}
+
+@copy
+struct WebmTrack {
+    private: Option<Av1Packet>,
+    number: u64,
+    video: bool,
+    matches: bool,
+    encoded: bool,
+    width: u32,
+    height: u32,
+}
+
+fn new_track() -> WebmTrack {
+    WebmTrack { private: None, number: 0u64, video: false, matches: false, encoded: false, width: 0u32, height: 0u32 }
+}
+
+fn ebml_uint(data: [u8], pos: usize, end: usize) -> Result<u64, MediaError> {
+    if end <= pos || end - pos > 8usize { return Err(media_err(.InvalidData, pos, 1260u32)) }
+    let mut value = 0u64
+    let mut i = pos
+    while i < end {
+        value = (value << 8u32) | data[i].to_u64()
+        i += 1usize
+    }
+    Ok(value)
+}
+
+// Only the chosen list receives packet spans. Payload bytes stay in the
+// caller's input, even when other audio and video tracks are interleaved.
+struct PacketList {
+    codec: u8,
+    vp8: Vec<Vp8Packet>,
+    vp9: Vec<Vp9Packet>,
+    av1: Vec<Av1Packet>,
+}
+
+const AV1: u8 = 49u8
+const VP8: u8 = 56u8
+const VP9: u8 = 57u8
+
+// The parent check limits traversal to the WebM hierarchy. Element payloads
+// such as codec-private data and audio samples are never scanned for IDs.
+fn collect_video(data: [u8], start: usize, end: usize, parent: u64, depth: usize,
+               limits: MediaLimits, mut count: Vec<usize>, mut track: WebmTrack,
+               mut packets: PacketList) -> Result<(), MediaError> {
+    if depth > limits.max_depth { return Err(media_err(.DepthExceeded, start, 1235u32)) }
+    let mut pos = start
+    while pos < end {
+        count[0usize] += 1usize
+        if count[0usize] > limits.max_chunks { return Err(media_err(.LimitExceeded, pos, 1236u32)) }
+        let (id, body, finish) = ebml_element(data, pos, end)?
+        if parent == 0x1f43b675u64 && id == 0x1f43b675u64 {
+            // Don't silently drop later clusters from live, unbounded streams.
+            return Err(media_err(.UnsupportedFeature, pos, 1268u32))
+        }
+        if (parent == 0u64 && id == 0x18538067u64) ||
+           (parent == 0x18538067u64 && (id == 0x1654ae6bu64 || id == 0x1f43b675u64)) ||
+           (parent == 0xaeu64 && id == 0xe0u64) || (parent == 0x1f43b675u64 && id == 0xa0u64) {
+            collect_video(data, body, finish, id, depth + 1usize, limits, mut count, mut track, mut packets)?
+        } else if parent == 0x1654ae6bu64 && id == 0xaeu64 {
+            let mut candidate = new_track()
+            collect_video(data, body, finish, id, depth + 1usize, limits, mut count, mut candidate, mut packets)?
+            if candidate.video && candidate.matches && track.number == 0u64 {
+                if candidate.number == 0u64 { return Err(media_err(.InvalidHeader, body, 1261u32)) }
+                if candidate.encoded { return Err(media_err(.UnsupportedFeature, body, 1262u32)) }
+                track = candidate
+            }
+        } else if parent == 0xaeu64 {
+            if id == 0xd7u64 { track.number = ebml_uint(data, body, finish)? }
+            if id == 0x83u64 { track.video = ebml_uint(data, body, finish)? == 1u64 }
+            if id == 0x86u64 {
+                track.matches = finish - body == 5usize && data[body + 4usize] == packets.codec
+                if track.matches {
+                    track.matches = if packets.codec == AV1 { match_fourcc(data, body, 86u8, 95u8, 65u8, 86u8) }
+                                    else { match_fourcc(data, body, 86u8, 95u8, 86u8, 80u8) }
+                }
+            }
+            if id == 0x63a2u64 {
+                track.private = Some(Av1Packet { start: body, end: finish })
+            }
+            if id == 0x6d80u64 { track.encoded = true }
+        } else if parent == 0xe0u64 && (id == 0xb0u64 || id == 0xbau64) {
+            let value = ebml_uint(data, body, finish)?
+            if value > 0xffffffffu64 { return Err(media_err(.InvalidDimensions, body, 1263u32)) }
+            if id == 0xb0u64 { track.width = value.to_u32() } else { track.height = value.to_u32() }
+        } else if (parent == 0x1f43b675u64 && id == 0xa3u64) || (parent == 0xa0u64 && id == 0xa1u64) {
+            let (number, ts) = read_ebml_vint(data, body, finish, true)?
+            if number == 0u64 || finish - ts < 3usize { return Err(media_err(.InvalidData, body, 1264u32)) }
+            if number == track.number {
+                if packets.vp8.len() + packets.vp9.len() + packets.av1.len() >= limits.max_frames { return Err(media_err(.LimitExceeded, body, 1265u32)) }
+                let flags = data[ts + 2usize]
+                if flags & 6u8 != 0u8 { return Err(media_err(.UnsupportedFeature, ts + 2usize, 1266u32)) }
+                let invisible = flags & 8u8 != 0u8
+                if packets.codec == VP8 {
+                    packets.vp8.push(Vp8Packet { start: ts + 3usize, end: finish, invisible: invisible })
+                } else if packets.codec == VP9 {
+                    packets.vp9.push(Vp9Packet { start: ts + 3usize, end: finish, invisible: invisible })
+                } else {
+                    if invisible { return Err(media_err(.UnsupportedFeature, ts + 2usize, 1269u32)) }
+                    packets.av1.push(Av1Packet { start: ts + 3usize, end: finish })
+                }
+            }
+        }
+        pos = finish
+    }
+    Ok(())
+}
+
+fn webm_packets(data: [u8], limits: MediaLimits, codec: u8) -> Result<(WebmTrack, PacketList), MediaError> {
+    if data.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1241u32)) }
+    if !match_fourcc(data, 0usize, 0x1au8, 0x45u8, 0xdfu8, 0xa3u8) {
+        return Err(media_err(.InvalidMagic, 0usize, 1242u32))
+    }
+    let mut track = new_track()
+    let mut packets = PacketList { codec: codec, vp8: Vec.new(), vp9: Vec.new(), av1: Vec.new() }
+    let mut count: Vec<usize> = Vec.new()
+    count.push(0usize)
+    collect_video(data, 0usize, data.len(), 0u64, 0usize, limits, mut count, mut track, mut packets)?
+    if track.number == 0u64 { return Err(media_err(.UnsupportedCodec, 0usize, 1267u32)) }
+    Ok((track, packets))
+}
+
+/// Decode the first VP8 video track in a WebM file, skipping audio and
+/// unrelated tracks. Supports SimpleBlock and unlaced BlockGroup records.
+pub fn decode_webm_vp8(data: [u8], limits: MediaLimits) -> Result<Vp8Video, MediaError> {
+    let (track, packets) = webm_packets(data, limits, VP8)?
+    decode_vp8_packets(data, packets.vp8.as_slice(), track.width, track.height, limits)
+}
+
+/// Decode the first VP9 video track from SimpleBlock and unlaced BlockGroup
+/// records. References persist across clusters and invisible WebM blocks.
+pub fn decode_webm_vp9(data: [u8], limits: MediaLimits) -> Result<Vp9Video, MediaError> {
+    let (track, packets) = webm_packets(data, limits, VP9)?
+    decode_vp9_packets(data, packets.vp9.as_slice(), track.width, track.height, limits)
+}
+
+/// Decode WebM V_AV1 keyframes with the mandatory configuration record.
+/// The record may carry the sequence in place of per-block sequence headers.
+pub fn decode_webm_av1(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
+    let (track, packets) = webm_packets(data, limits, AV1)?
+    if track.private.is_none() { return Err(media_err(.InvalidHeader, 0usize, 1270u32)) }
+    decode_av1_packets(data, packets.av1.as_slice(), track.width, track.height, track.private, limits)
 }
 
 /// Parses and validates a RIFF/AVI container (`avih`, `LIST hdrl`, `movi`, `idx1`).

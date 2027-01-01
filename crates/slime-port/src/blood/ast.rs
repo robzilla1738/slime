@@ -18,6 +18,15 @@ pub struct Attr {
     pub args: Vec<String>,
 }
 
+/// One leaf of a possibly nested Blood import tree.
+#[derive(Clone, Debug)]
+pub struct Import {
+    /// Namespace segments followed by a name or a wildcard.
+    pub path: Vec<String>,
+    /// Local binding in the importing namespace.
+    pub alias: Option<String>,
+}
+
 /// Top-level Blood item.
 #[derive(Clone, Debug)]
 pub enum Item {
@@ -30,7 +39,14 @@ pub enum Item {
     /// `const` declaration.
     Const(ConstDecl),
     /// `use` / `import` declaration.
-    Use(Vec<String>, usize),
+    Use {
+        /// Public declarations also contribute to namespace exports.
+        is_pub: bool,
+        /// Leaves in source order.
+        targets: Vec<Import>,
+        /// Line of the declaration.
+        line: usize,
+    },
     /// `test "name" { ... }` block.
     Test(TestDecl),
     /// `property "name" { ... }` block.
@@ -61,6 +77,8 @@ pub struct FieldDecl {
     pub name: String,
     /// Field type.
     pub ty: TypeExpr,
+    /// Value to insert when a record literal omits this field.
+    pub default: Option<Expr>,
 }
 
 /// Struct declaration.
@@ -197,7 +215,11 @@ pub enum TypeExpr {
         /// Type arguments inside `<...>`.
         args: Vec<TypeExpr>,
     },
-    /// Slice or array type `[T]` (or `[T; N]`).
+    /// Unsigned const generic argument.
+    Number(String),
+    /// Fixed-length array type.
+    Array(Box<TypeExpr>, String),
+    /// Slice type.
     Slice(Box<TypeExpr>),
     /// Tuple type `(A, B)`.
     Tuple(Vec<TypeExpr>),
@@ -222,6 +244,15 @@ pub enum Pattern {
         name: String,
         /// Optional payload patterns.
         args: Vec<Pattern>,
+    },
+    /// Record or enum payload matched by name, with optional rest.
+    Record {
+        /// A leading empty segment represents an inferred enum qualifier.
+        path: Vec<String>,
+        /// Bindings in source order.
+        fields: Vec<(String, Pattern)>,
+        /// True for a trailing rest pattern.
+        rest: bool,
     },
     /// Literal pattern.
     Lit(Expr),
@@ -249,6 +280,8 @@ pub enum Stmt {
         ty: Option<TypeExpr>,
         /// Initializer expression.
         init: Expr,
+        /// Diverging alternative of a checked binding.
+        fallback: Option<Vec<Stmt>>,
         /// 1-based line number.
         line: usize,
     },
@@ -279,8 +312,8 @@ pub enum Stmt {
     For {
         /// True for `for x in mut xs`.
         is_mut: bool,
-        /// Loop variable name.
-        var: String,
+        /// Loop binding, potentially nested tuple or record pattern.
+        var: Pattern,
         /// Iterator or range expression.
         iter: Expr,
         /// Loop body statements.
@@ -329,12 +362,16 @@ pub enum Expr {
     Tuple(Vec<Expr>, usize),
     /// Array literal `[a, b]`.
     Array(Vec<Expr>, usize),
+    /// Repeated element initialized once.
+    Repeat(Box<Expr>, Box<Expr>, usize),
     /// Struct literal `Name { field: expr, ... }`.
     StructLit {
         /// Type path segments.
         path: Vec<String>,
         /// Fields `(name, value)`.
         fields: Vec<(String, Expr)>,
+        /// Optional base evaluated once after the supplied fields.
+        base: Option<Box<Expr>>,
         /// Line number.
         line: usize,
     },
@@ -420,6 +457,7 @@ impl Expr {
             | Self::DotVariant { line: l, .. }
             | Self::Tuple(_, l)
             | Self::Array(_, l)
+            | Self::Repeat(_, _, l)
             | Self::StructLit { line: l, .. }
             | Self::Field(_, _, l)
             | Self::Index(_, _, l)

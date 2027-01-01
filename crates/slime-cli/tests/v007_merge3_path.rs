@@ -2,13 +2,16 @@
 //! 1. Empty / pure-CPU native release binaries link ZERO I/O, Net, Store, TLS, GPU, or recorder symbols.
 //! 2. Standalone native TCP server executable runs from an empty temp dir (`SLIME_GRANT_NET=loopback`),
 //!    accepts one loopback connection on port 0, reads a fragmented 1-byte-at-a-time HTTP request,
-//!    writes HTTP 200 OK, closes cleanly, and links only system libs (zero GPU/store/tls/recorder).
+//!    writes HTTP 200 OK, closes cleanly, and links only system libs (zero GPU/store/tls, zero recorder with `--no-record`).
 //! 3. Exact same Slime handler executes cleanly under `--io-mode memory` and `--io-mode recorded`
 //!    (offline replay, zero live I/O) on both VM and Cranelift JIT, and denies ambient OS I/O.
 //! 4. Standalone native `Db` program opens WAL + `synchronous=FULL` SQLite (`SLIME_GRANT_DB`),
 //!    commits one durable row, gets `SIGKILL`ed before close, and a fresh native process reads it back.
 //! 5. Missing `uses { Fs | Net | Db }` fails at check time with capability + source span diagnostics;
 //!    missing runtime grants fail cleanly with `PermissionDenied`.
+
+#[path = "support/recording.rs"]
+mod recording;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -234,14 +237,14 @@ fn merge3_standalone_native_tcp_server_fragmented_http_and_hygiene() {
     assert!(status.success(), "server exited {status:?}");
     assert_eq!(rest.trim(), "0", "server returned non-zero: {rest:?}");
 
-    // 3. Dependency hygiene: zero GPU, zero store/sqlite, zero tls/ssl, zero recorder.
-    let syms = nm_symbols(&bin);
+    // 3. Unrelated dependencies stay out of both profiles.
+    let plain = recording::build_without_recorder(&src, &bin);
+    let off_symbols = nm_symbols(&plain);
+    recording::assert_no_recorder_symbols(&off_symbols);
+    let syms = format!("{}\n{off_symbols}", nm_symbols(&bin));
     for forbidden in [
         "slime_store_",
         "slime_tls_",
-        "slime_record_",
-        "slime_ckpt_",
-        "slime_slimerun_",
         "slime_gpu",
         "sqlite3_",
         "SSL_",
@@ -508,9 +511,11 @@ fn merge3_native_db_wal_sigkill_durability() {
     assert_eq!(String::from_utf8_lossy(&read_out.stdout).trim(), "0",
         "db_reader returned unexpected code: {:?}", String::from_utf8_lossy(&read_out.stdout));
 
-    // Hygiene check: DB binary must not link GPU, TLS, or recorder symbols.
-    let syms = nm_symbols(&reader_bin);
-    for forbidden in ["slime_tls_", "slime_record_", "slime_ckpt_", "slime_gpu", "SSL_", "wgpu"] {
+    let plain = recording::build_without_recorder(&reader_src, &reader_bin);
+    let off_symbols = nm_symbols(&plain);
+    recording::assert_no_recorder_symbols(&off_symbols);
+    let syms = format!("{}\n{off_symbols}", nm_symbols(&reader_bin));
+    for forbidden in ["slime_tls_", "slime_gpu", "SSL_", "wgpu"] {
         assert!(!syms.contains(forbidden), "DB binary must not contain `{forbidden}`");
     }
     let _ = fs::remove_dir_all(&dir);

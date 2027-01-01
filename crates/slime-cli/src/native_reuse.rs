@@ -153,16 +153,30 @@ impl Key {
     }
 
     fn tool(&mut self, name: &str) -> io::Result<()> {
-        let dirs = env::var_os("PATH").ok_or(io::ErrorKind::NotFound)?;
-        let file_name = if cfg!(windows) && !name.to_ascii_lowercase().ends_with(".exe") {
-            format!("{name}.exe")
+        // The compiler companion is one versioned installation. Its inventory
+        // fingerprints the dynamic libraries, resource headers and linker too.
+        let path = if Path::new(name).is_absolute() {
+            PathBuf::from(name)
         } else {
-            name.to_owned()
+            let cmd = slime_llvm::compiler::command(name).map_err(io::Error::other)?;
+            let program = Path::new(cmd.get_program());
+            if program.is_absolute() {
+                let root = program.parent().and_then(Path::parent).ok_or(io::ErrorKind::InvalidInput)?;
+                self.file(&root.join("slime-clang-v1"))?;
+                program.to_owned()
+            } else {
+                let dirs = env::var_os("PATH").ok_or(io::ErrorKind::NotFound)?;
+                let file_name = if cfg!(windows) && !name.to_ascii_lowercase().ends_with(".exe") {
+                    format!("{name}.exe")
+                } else {
+                    name.to_owned()
+                };
+                env::split_paths(&dirs)
+                    .map(|dir| dir.join(&file_name))
+                    .find(|path| path.is_file())
+                    .ok_or(io::ErrorKind::NotFound)?
+            }
         };
-        let path = env::split_paths(&dirs)
-            .map(|dir| dir.join(&file_name))
-            .find(|path| path.is_file())
-            .ok_or(io::ErrorKind::NotFound)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -237,6 +251,7 @@ impl Key {
             forall_tests,
             provider_tests,
             release_tests,
+            test_roots,
             entry_points,
             world_type,
             budget_binary_kb,

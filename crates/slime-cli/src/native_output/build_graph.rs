@@ -721,17 +721,22 @@ fn compile_foreign_lib(node: &GraphNode, triple: &str, node_path: &Path) -> Resu
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", tmp_dir.display()))?;
-    let cc = std::env::var("CC").unwrap_or_else(|_| {
+    let cc = std::env::var("CC");
+    let default_cc = {
         if slime_llvm::driver::is_cross_triple(triple) {
-            "clang".to_owned()
+            "clang"
         } else {
-            "cc".to_owned()
+            "cc"
         }
-    });
+    };
     let mut objs = Vec::with_capacity(c_files.len());
     for (idx, c_file) in c_files.iter().enumerate() {
         let obj_path = tmp_dir.join(format!("{}_{idx}.o", node.id));
-        let mut cmd = std::process::Command::new(&cc);
+        let mut cmd = match &cc {
+            Ok(explicit) => std::process::Command::new(explicit),
+            Err(_) => slime_llvm::compiler::command(default_cc)?,
+        };
+        let cc = cmd.get_program().to_string_lossy().into_owned();
         cmd.envs(slime_llvm::targets::sanitize_env_for_repro())
             .args(["-std=c11", "-O2", "-c"]);
         if slime_llvm::driver::is_cross_triple(triple) {

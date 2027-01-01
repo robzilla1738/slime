@@ -591,19 +591,19 @@ static void check_whole_messages(const char *output) {
         if (pass == 1) {
             slime_runtime_record_net_read(h, (const uint8_t *)rx, 9);
             rec_drain_encoder();
-            assert(c->rx_len == 9 && !c->active);
+            assert(c->rx.len == 9 && !c->active);
             request_part(h, rx + 9);
         } else {
             request_part(h, rx);
         }
-        assert(c->active && s_window_count == 1 && !c->rx_len);
+        assert(c->active && s_window_count == 1 && !c->rx.len);
         slime_runtime_record_http_copy(13);
         if (pass == 1) response_parts(h);
         else reply_chunk(h, tx);
-        assert(!c->active && !s_window_count && !c->tx_len);
+        assert(!c->active && !s_window_count && !c->tx.len);
         assert(s_rec_complete && s_frames_len == base + 2 * (pass + 1));
         if (!pass) {
-            assert(!c->rx && !c->tx && !c->rx_cap && !c->tx_cap);
+            assert(!c->rx.data && !c->tx.data && !c->rx.cap && !c->tx.cap);
             assert(strstr(s_frames[base].json, "<REDACTED>"));
             assert(strstr(s_frames[base + 1].json, "\"http_copies\":{\"operations\":1,\"bytes\":13}"));
             continue;
@@ -617,9 +617,9 @@ static void check_whole_messages(const char *output) {
             assert(ae && be && ae - a == be - b && !memcmp(a, b, (size_t)(ae - a)));
         }
         /* Retained buffers from fragmented I/O need no refill on pass 3. */
-        assert(c->rx && c->tx);
-        if (pass == 1) c->rx[0] = c->tx[0] = 0;
-        else assert(!c->rx[0] && !c->tx[0]);
+        assert(c->rx.data && c->tx.data);
+        if (pass == 1) c->rx.data[0] = c->tx.data[0] = 0;
+        else assert(!c->rx.data[0] && !c->tx.data[0]);
     }
     slime_runtime_record_net_close(h);
 }

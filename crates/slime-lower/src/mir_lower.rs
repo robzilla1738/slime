@@ -1357,6 +1357,16 @@ impl BodyCtx {
         yes: impl FnOnce(&mut Self) -> Operand,
         no: impl FnOnce(&mut Self) -> Operand,
     ) -> Operand {
+        Operand::copy_local(self.select_local(ty, cond, span, yes, no))
+    }
+
+    /// Return the join place without assuming the selected type is Copy.
+    /// Consumers of arbitrary payloads choose a move or copy via read_place_op.
+    fn select_local(
+        &mut self, ty: Type, cond: Operand, span: MirSpan,
+        yes: impl FnOnce(&mut Self) -> Operand,
+        no: impl FnOnce(&mut Self) -> Operand,
+    ) -> LocalId {
         let dst = self.new_temp(ty, span);
         let then_block = self.func.add_block();
         let else_block = self.func.add_block();
@@ -1373,7 +1383,7 @@ impl BodyCtx {
         self.emit(Statement::Assign { place: Place::local(dst), rvalue: Rvalue::Use(b), span });
         self.func.block_mut(self.cur_block).set_term(Terminator::Goto(join));
         self.cur_block = join;
-        Operand::copy_local(dst)
+        dst
     }
 
     fn emit(&mut self, stmt: Statement) {
