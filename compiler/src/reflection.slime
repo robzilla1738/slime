@@ -151,6 +151,49 @@ fn copy_field(ast: Ast, ty: str) -> bool {
     }
 }
 
+// Only metadata reads and literals are constant here. A runtime operand on
+// the left of && or || may have effects even if the right side is known.
+fn metadata_literal(ast: Ast, eid: u32, stack: [Descriptor]) -> Option<(String, String)> {
+    let i = eid.to_usize()
+    match ast.exprs[i].kind {
+        .Field => property(ast, i, stack),
+        .Str => Some((String.from("str"), ast.exprs[i].text.clone())),
+        .RawStr => Some((String.from("str"), ast.exprs[i].text.clone())),
+        .Bool => Some((String.from("bool"), String.from(if ast.exprs[i].bool_val { "true" } else { "false" }))),
+        _ => None,
+    }
+}
+
+pub fn metadata_condition(ast: Ast, eid: u32, stack: [Descriptor]) -> Option<bool> {
+    let i = eid.to_usize()
+    let op = ast.exprs[i].u32_val
+    let a = ast.exprs[i].a
+    let b = ast.exprs[i].b
+    match ast.exprs[i].kind {
+        .Unary => {
+            if op != 1u32 { return None }
+            let value = metadata_condition(ast, a, stack)?
+            Some(!value)
+        },
+        .Binary => {
+            if op == 0u32 || op == 1u32 {
+                let left = metadata_condition(ast, a, stack)?
+                if left == (op == 0u32) { return Some(left) }
+                return metadata_condition(ast, b, stack)
+            }
+            if op != 2u32 && op != 3u32 { return None }
+            let (lt, lv) = metadata_literal(ast, a, stack)?
+            let (rt, rv) = metadata_literal(ast, b, stack)?
+            if lt != rt { return None }
+            Some((lv == rv) == (op == 2u32))
+        },
+        _ => {
+            let (ty, value) = metadata_literal(ast, eid, stack)?
+            if ty == "bool" { Some(value == "true") } else { None }
+        },
+    }
+}
+
 pub fn property(ast: Ast, eu: usize, stack: [Descriptor]) -> Option<(String, String)> {
     let receiver = ast.exprs[eu].a.to_usize()
     if receiver >= ast.exprs.len() || ast.exprs[eu].b != NO_NODE { return None }
