@@ -1,11 +1,14 @@
 //! Blind adversarial review tests for PR #509 (W01 native `SLMMCRR1` MCR wiring).
 //! Tests:
-//! - Plain build without `--record-runtime` emits zero MCR symbols and ignores `SLIME_MCR_OUT`.
+//! - Default build captures worker events. `--no-record` erases MCR and ignores `SLIME_MCR_OUT`.
 //! - `--record-runtime` with `SLIME_MCR_OUT` unset, unwritable dir, `SLIME_MCR_CAP=0|abc|-5|1`
 //!   fails closed cleanly with zero partial/truncated files left on disk.
 //! - Multi-worker channel/task contention recorded via `slime run --backend native --record all`
 //!   decodes via `decode_native_mcr_raw` with non-empty sync events across 1 and 4 workers.
 //! - `--record failed` removes recording on passing runs and preserves it on failing runs.
+
+#[path = "support/recording.rs"]
+mod recording;
 
 use slime_replay::multicore::native::decode_native_mcr_raw;
 use slime_replay::multicore::{CoverageState, MulticoreHeader, RunOutcome, SLMMCR01_VERSION};
@@ -107,22 +110,32 @@ fn plain_build_has_no_mcr_symbols_and_ignores_env() {
             out_dir.to_str().expect("utf8"),
         ])
         .output()
-        .expect("build plain");
+        .expect("build default");
     assert!(
         build.status.success(),
-        "plain build failed:\n{}\n{}",
+        "default build failed:\n{}\n{}",
         String::from_utf8_lossy(&build.stdout),
         String::from_utf8_lossy(&build.stderr)
     );
     let bin = out_dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
 
+    let capture = dir.join("default.slmmcrr");
+    let run = Command::new(&bin)
+        .env("SLIME_MCR_OUT", &capture)
+        .output()
+        .expect("run default bin");
+    assert!(run.status.success(), "default run failed: {run:?}");
+    let bytes = fs::read(&capture).expect("read default MCR");
+    let archive = decode_native_mcr_raw(&bytes, test_header(), ok_outcome())
+        .expect("decode default SLMMCRR1");
+    assert!(archive.core_streams.iter().any(|c| !c.events.is_empty()));
+
+    let bin = recording::build_without_recorder(&src, &bin);
     if cfg!(unix) {
         let nm = Command::new("nm").arg(&bin).output().expect("run nm");
+        assert!(nm.status.success(), "nm failed: {nm:?}");
         let syms = String::from_utf8_lossy(&nm.stdout);
-        assert!(
-            !syms.contains("slime_mcr_") && !syms.contains("__slime_mcr_pool_"),
-            "plain build leaked MCR symbols"
-        );
+        recording::assert_no_recorder_symbols(&syms);
     }
 
     let run = Command::new(&bin)
