@@ -3047,3 +3047,40 @@ test "overlapping copies and owned defaults" {
     }
     check(SourceLang::Blood, &dir, 1, 3, 1);
 }
+
+#[test]
+fn blood_window_sort() {
+    let source = r#"namespace window_sort
+@derive(std.Eq)
+pub struct Rec { count:u64 }
+pub fn first(mut xs:[u32]) -> u32 {
+    std.slice.sort_u32(mut xs)
+    xs[0]
+}
+test "typed sorting within windows and writes preserving neighbors" {
+    let words:Vec<u32> = Vec.filled<u32>(4u64,7u32)
+    words[2] = 3u32
+    assert first(mut words[1..3]) == 3u32
+    assert words[0] == 7u32
+    words.sort()
+    assert words[0] == 3u32
+    let out:Vec<u8> = Vec.filled<u8>(10u64,11u8)
+    out.put_u64_le(1,0xA000_0000_0000_000Bu64.rotate_left(8u64))
+    assert out[0] == 11u8 && out[1] == 160u8 && out[2] == 11u8 && out[9] == 11u8
+    let a = Rec {count:3u64}
+    let b = Rec {count:3u64}
+    assert a == b
+}
+"#;
+    let dir = source_tree(
+        "window_sort",
+        &[
+            ("package.blood", "Package { name: \"window_sort\", caps: [] }\n"),
+            ("window_sort.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
