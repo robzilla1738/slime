@@ -1968,3 +1968,78 @@ wc -c target/debug/slime
 python3 -B tools/gen_v007_api_docs.py
 python3 -B tools/spec_facts.py --check
 ```
+
+### Complete the current standard-library VM suite
+
+The previous compiler executed 124 of 131 standard tests successfully.
+Four UI cases failed on UTF-8 imports and checked truncation. The iterator
+failed an assertion, SIMD indexed an unresolved-width array, and serde
+could not expand a generic schema. The ordinary cast control passed.
+Independent proofs 6ca03873, 14cd1b21, 8676cd45, 649ecad7 and 7429deef
+also cover test isolation, copied iterator state, separate constant widths,
+different generic calls per projected field and parsing with failed writes.
+
+69856aa9, 7c29839b, 5be0c23f and 1f081656 load local standard imports,
+lower iterator control flow, infer constructor widths from their consumers
+and specialize projected calls during descriptor expansion. These changes
+preserve the mutable state of each iteration without changing a copied
+source. All 11 execution, 5 reflection and 14 generic checks passed.
+
+On macOS arm64 27.3.1 with Python 3.15.3, Rust 1.100.1, Clang 23.1.8 and
+the release Slime 0.0.10 seed, build times were 14.04 s, 5.28 s and 4.81 s.
+Stages two and three matched byte for byte in both C and machine code.
+The executable grew from 882,728 to 882,792 bytes. Emitted C grew from
+2,370,426 to 2,410,035 bytes. Timings are observations on a shared machine.
+
+With SLIME pointing to the seed and Clang first on PATH, run from the
+implementation root, then the aggregate checkout at 55ad7318 for the scan.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/stdlib/$d; done
+root=target/z03/stdlib
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/stdlib_execution.py
+python3 -B compiler/tests/reflection_checks.py
+python3 -B compiler/tests/generic_calls.py
+cd "$AGGREGATE"
+# Run from the aggregate worktree with the same absolute Z03_SLIMEC
+python3 -B - <<'PY'
+import subprocess,json,os,glob
+for pattern in ('std/*.slime','packages/*/src/*.slime','examples/*.slime'):
+ files=sorted(glob.glob(pattern));bad=[]
+ for f in files:
+  p=subprocess.run([os.environ['Z03_SLIMEC'],'check',f],capture_output=True,text=True,timeout=8)
+  if p.returncode:
+   bad.append(f)
+   print(f,(p.stdout+p.stderr)[:165])
+ print(len(files)-len(bad),len(files),pattern)
+PY
+python3 -B - <<'PY'
+import glob,json,os,subprocess
+passed=total=0
+for path in sorted(glob.glob('std/*.slime')):
+    p=subprocess.run([os.environ["Z03_SLIMEC"],"test",path,"--json","--no-record"],text=True,capture_output=True,timeout=20)
+    report=json.loads(p.stdout)
+    passed+=report["passed"]
+    total+=report["executed"]
+    if p.returncode:
+        print(path,report["failed"],sorted({case["error"] for case in report["tests"] if case["error"]}))
+print(passed,total)
+PY
+```
+
+The generated second-stage compiler checked 57/57 standard modules,
+312/312 package sources and 8/8 examples. Its VM passed all 131/131
+standard tests. The package and example counts measure checking only.
+The direct scalar, iterator, width, projection and parse clients also ran
+through generated C. Generic projection dispatch covers direct arguments
+from fields of a type parameter. Nested schema paths, native coverage of
+the full library, exact stage agreement and speed qualification remain open.
