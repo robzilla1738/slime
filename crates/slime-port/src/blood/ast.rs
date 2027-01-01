@@ -9,6 +9,8 @@ pub struct BloodFile {
     pub items: Vec<Item>,
     /// Package may enter asynchronous code while a step bound is active.
     pub uses_workers: bool,
+    /// Explicit production and test-only Scheduler grants from package.blood.
+    pub scheduler_grant: (bool, bool),
 }
 
 /// An attribute attached to a declaration (e.g. `@derive(Copy, std.SoA)`, `@overflow(wrap)`).
@@ -485,6 +487,8 @@ pub enum Expr {
     Closure {
         /// Parameter patterns.
         params: Vec<Pattern>,
+        /// Written parameter types including mutable slot modes.
+        annotations: Vec<Option<TypeExpr>>,
         /// Closure body statements.
         body: Vec<Stmt>,
         /// Line number.

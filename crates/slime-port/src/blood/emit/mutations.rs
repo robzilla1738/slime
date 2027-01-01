@@ -155,6 +155,7 @@ impl BloodCtx<'_> {
                                 | "swap_remove"
                                 | "view_of_mut"
                                 | "next"
+                                | "unit"
                                 | "push_scalar"
                                 | "push_byte"
                                 | "push_bytes"

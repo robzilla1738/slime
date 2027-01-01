@@ -4,12 +4,13 @@ use super::{
     is_float_type_name, is_int_type_name, safe_ident, type_components, BloodCtx, Expr, Item,
     TypeExpr,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(super) struct Methods {
     // Parameter position in the receiver or trait's type argument list.
     parameters: BTreeMap<String, Vec<String>>,
+    associated: BTreeSet<(String, String)>,
     projections: BTreeMap<(String, String), usize>,
     bounds: BTreeMap<String, Vec<String>>,
     contracts: BTreeMap<(String, String), super::FnDecl>,
@@ -78,6 +79,20 @@ impl Methods {
         })
     }
 
+    // Associated methods have no self parameter. Slime selects them at
+    // the bounded type, with all explicit arguments still in source order.
+    pub(super) fn static_receiver(&self, bound: &str, method: &str) -> Option<String> {
+        if !self
+            .associated
+            .contains(&(bound.to_owned(), method.to_owned()))
+        {
+            return None;
+        }
+        let mut matches = self.bounds.keys().filter(|key| self.has_bound(key, bound));
+        let only = matches.next()?;
+        matches.next().is_none().then(|| only.clone())
+    }
+
     fn projected(&self, owner: &str, method: &str) -> Option<String> {
         let (name, types) = split_application(owner)?;
         let index = self.projections.get(&(name.into(), method.into()))?;
@@ -132,6 +147,17 @@ impl BloodCtx<'_> {
             _ => return,
         };
         for method in methods {
+            if matches!(item, Item::Trait { .. })
+                && !method
+                    .params
+                    .first()
+                    .and_then(|p| p.ty.as_ref())
+                    .is_some_and(|t| self.fmt_type(t) == "Self")
+            {
+                self.borrowed_methods
+                    .associated
+                    .insert((owner.clone(), method.name.clone()));
+            }
             if !method.ret_view || !method.fails.is_empty() {
                 continue;
             }

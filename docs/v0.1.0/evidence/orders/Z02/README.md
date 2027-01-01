@@ -1744,3 +1744,57 @@ Raw reports include run-specific values. Repeating the twenty-package
 comparison above and rechecking changed modules now gives thirteen clean
 package checks. JSON-RPC, JWT, k-means, KV, log, math and Merkle remain
 incomplete. This is implementation evidence and leaves qualification open.
+
+## K-means on the worker pool
+
+Reader `a229ac7f` on compiler `5a09435f` checks all nine source files at
+the same pin. Before this slice only five files parsed. All 218 production
+functions, 77 tests and 257 comments now translate with no diagnostics.
+The source requires Tasks. The importer emits a lexical pool provider and
+disjoint parallel work, retaining Sync and Send bounds. A callback that
+shares data between rows still produces a review obligation. This slice
+also adds simultaneous loop updates, typed callbacks, a four-way heap,
+ordered SIMD reductions, fused f32 rounding, non-consuming row reads and
+[static trait dispatch](static-bound.md). Source operations and negative
+controls are exercised in the linked tests. SIMD lane semantics do not
+establish a hardware speedup.
+
+On macOS 27.3.1 arm64 with Rust 1.100.1 and LLVM 23.1.8, Blood 0.0.27
+reported 77/77, zero skipped and zero refused in 30.57 s. The debug
+compiler JIT executed and passed all 77 in 38.93 s, zero reused. All
+118 linked Blood fixtures passed in 44.40 s. Strict reader lint passed.
+The release reader built in 26.77 s, growing from 2,767,424 to 2,823,136
+bytes (+2.01%). Size and speed qualification remain open. Debug and
+release readers emitted the same 290,874 bytes for engine.slime.
+
+Use the same environment as CSV with a fresh output directory and
+the compiler tree above.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_JOBS=2 BLOOD_NO_VERDICT_CACHE=1
+(cd "$ENGINE_TREE" && CARGO_TARGET_DIR="$ENGINE_TREE/target" cargo build --locked --offline -p slime-cli)
+export SLIME_BIN="$ENGINE_TREE/target/debug/slime"
+cargo build --locked --offline --release -p slime-port
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+cargo test --locked --offline -p slime-port --test z02_linked_packages blood_
+export PORT="${CARGO_TARGET_DIR:-target}/release/slime-port"
+mkdir -p "$OUT/source" "$OUT/orig"
+pin=b3b3ac58df3326d9992321c99a4e23195970d8d3
+git -C "$BLOOD_SRC" archive "$pin" LICENSE pkg/kmeans | tar -x -C "$OUT/source"
+git -C "$BLOOD_SRC" archive "$pin" LICENSE pkg/kmeans | tar -x -C "$OUT/orig"
+(cd "$OUT/orig/pkg/kmeans" && "$BLOOD_BIN" test --offline) >"$OUT/native" 2>&1
+"$PORT" pkg blood "$OUT/source/pkg/kmeans" -o "$OUT/kmeans" --json >"$OUT/kmeans.json"
+"$SLIME_BIN" check "$OUT/kmeans" --json
+"$SLIME_BIN" test "$OUT/kmeans" --backend jit --no-record --json --jobs 2 >"$OUT/kmeans.jit"
+wc -c "$PORT" "$OUT/kmeans/src/engine.slime"
+shasum -a 256 "$OUT/kmeans/src/engine.slime" "$OUT/native" "$OUT/kmeans.jit"
+```
+
+Source and run reports in command order have SHA-256
+`3cf5ce965bb4ab40b5dfdf365b29fc48dd13fece38b83b4c0d9f67118703ab28`,
+`e4bff2af9b1e8ebc061d5e5e77ca9643c3c5858a06c5eaa6df4d1842e78d8019` and
+`707a63410582f26dc85de89e664c80b6b6c0e0b2679e235217fbac3dcf30c468`.
+The aggregate implementation count is fourteen, including the thirteen
+previously checked packages. JSON-RPC, JWT, KV, log, math and Merkle
+remain incomplete. Full qualification is separate.
