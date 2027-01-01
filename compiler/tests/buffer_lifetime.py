@@ -78,6 +78,24 @@ class BufferLifetime(unittest.TestCase):
             }
         """)
 
+    def test_borrowed_temporary_outlives_call(self):
+        self.check_balance("""
+            fn label() -> String { String.from("running water") }
+            fn bytes() -> Vec<u8> {
+                let mut row: Vec<u8> = Vec.new()
+                row.push(17u8)
+                row.push(53u8)
+                row
+            }
+            fn check_text(value: str) -> bool { value == "running water" }
+            fn check_row(row: [u8]) -> bool { row[0usize] == 17u8 && row[1usize] == 53u8 }
+            pub fn main() {
+                assert check_text(label().as_str())
+                assert check_row(bytes().as_slice())
+                assert true || check_text(label().as_str())
+            }
+        """)
+
     def test_empty_buffers(self):
         self.check_balance("""
             pub fn main() {
