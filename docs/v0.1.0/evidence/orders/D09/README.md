@@ -722,3 +722,28 @@ time python3 -B packages/media/tests/test_av1_video.py "$MCLI"
 The locked package check and 11/11 VM tests passed (2.33 s). The native driver grew from 2,537,416 to 2,621,320 bytes (+83,904). Its build took 17.59 s and the differential test took 1.43 s. All 20 SVT-AV1 keyframes matched every decoded planar byte from libdav1d, as did the AVIF control, split four-group frame and separately repacked nonuniform grid. Malformed group order, gaps, duplicates, truncation, excessive tile lengths and inter prediction were rejected. Three frames of four tiles each reported zero leaked bytes.
 
 Remaining AV1 work includes predictive and hidden frames, container playback, timed decoder models, segmentation, local loop-filter deltas, restoration, film grain, super-resolution, high bit depth and animation. Hardware, performance and billion-run fuzz qualification remain open. This is implementation evidence only.
+
+### VP9 Profile 0 key pictures
+
+The independent test in `42d4c2b3` agreed across FFmpeg's VP9 and libvpx-vp9 decoders on the first input. The driver at `a2451c53` returned unknown command. Implementation `83275195` adds a bounded safe Slime arithmetic decoder, probability updates, recursive partitioning and all ten intra predictors, lossless Walsh-Hadamard and quantized DCT/ADST reconstruction, loop filtering and fixed-resolution keyframe IVF. Numerical tables and algorithm definitions follow the [VP9 specification](https://storage.googleapis.com/downloads.webmproject.org/docs/vp9/vp9-bitstream-specification-v0.7-20170222-draft.pdf) sections 6, 8, 9 and 10. The first lossy run exposed an inverse ADST ordering error, corrected by completing both addition pairs before rotating their outputs.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 and libvpx 1.17.0.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+slime test packages/media --offline --no-record --json
+stat -f %z "$MCLI"
+time python3 -B packages/media/tests/test_vp9.py "$MCLI"
+ffmpeg -loglevel error -i site/art/slime.jpg -vf scale=526:318 -c:v libvpx-vp9 -pix_fmt yuv420p -threads 1 -speed 3 -tile-columns 1 -tile-rows 1 -crf 44 -b:v 0 -f ivf -y "$OUT/526x318-44.ivf"
+(
+  cd "$OUT"
+  SLIME_GRANT_FS_ROOT="$PWD" leaks --atExit -- "$MCLI" vp9-ivf 526x318-44.ivf leak.yuv
+)
+```
+
+All 33 pictures (21 single keyframes, nine frames in three IVF clips and three tiled site artwork frames) matched both independent decoders byte for byte. All 33 negative cases returned errors. The VM passed 12/12 in 2.54 s, including all 384 samples of a lossless keyframe and checks on budgets and arithmetic padding. Locked package check passed. Native test driver size rose from 2,621,320 to 2,724,472 bytes (+103,152). Build time was 17.09 s and the native differential took 3.07 s. A four-tile picture returned zero leaked bytes.
+
+Remaining VP9 work includes inter prediction, hidden and repeated frames, segmentation, higher profiles, scaled display sizes, superframes and WebM playback. The broader D09 conformance, hardware, performance and billion-run fuzz targets remain open.

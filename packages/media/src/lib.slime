@@ -8,6 +8,10 @@ pub mod png
 pub mod jpeg
 pub mod webp
 pub mod vp8
+mod vp9_tables
+mod vp9_transform
+mod vp9_entropy
+pub mod vp9
 pub mod h264
 mod av1_tables
 mod av1_transform
@@ -417,4 +421,29 @@ test "AV1 keyframe streams enforce frame count and cumulative planar bytes" {
         assert frames[i].pixels[0usize] == 81u8 && frames[i].pixels[4096usize] == 90u8
         assert frames[i].pixels[6143usize] == 240u8
     }
+}
+
+test "VP9 keyframe budgets, arithmetic termination and lossless planes" {
+    // libvpx-vp9 16x16 solid red. Both FFmpeg decoders returned 81/90/240.
+    let mut input: [u8; 42] = [
+        130u8, 73u8, 131u8, 66u8, 0u8, 0u8, 240u8, 0u8, 246u8, 0u8, 56u8, 36u8,
+        28u8, 24u8, 0u8, 0u8, 0u8, 32u8, 0u8, 0u8, 16u8, 191u8, 255u8, 255u8,
+        200u8, 215u8, 128u8, 49u8, 255u8, 255u8, 255u8, 236u8, 252u8, 135u8, 15u8, 255u8,
+        255u8, 255u8, 108u8, 140u8, 0u8, 0u8,
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_output_bytes = 1023usize
+    assert vp9.decode_vp9_keyframe(input, limits).is_err()
+    limits.max_output_bytes = 1024usize
+    limits.max_frames = 0usize
+    assert vp9.decode_vp9_keyframe(input, limits).is_err()
+    limits.max_frames = 1usize
+    let frame = vp9.decode_vp9_keyframe(input, limits)?
+    assert frame.width == 16usize && frame.height == 16usize && frame.pixels.len() == 384usize
+    for i in 0usize..384usize {
+        let ref_value = if i < 256usize { 81u8 } else if i < 320usize { 90u8 } else { 240u8 }
+        assert frame.pixels[i] == ref_value
+    }
+    input[41usize] = 1u8
+    assert vp9.decode_vp9_keyframe(input, limits).is_err()
 }

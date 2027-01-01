@@ -1,0 +1,547 @@
+//! VP9 Profile 0 shown keyframes, returned in cropped planar 8-bit 4:2:0.
+//! Bitstream and decoding process specification v0.7 sections 6 and 8.
+use super.common.{
+    MediaError, MediaLimits, media_err, match_fourcc, read_u16_le, read_u32_le,
+    read_u32_be, validate_image_rgba_bytes, alloc_zeroed_bytes,
+}
+use super.vp9_entropy.{Range, Model, probabilities}
+use super.vp9_transform.{inverse}
+use super.vp9_tables.{DC, AC}
+
+pub struct Vp9Video {
+    pub width: usize,
+    pub height: usize,
+    pub frame_count: usize,
+    pub pixels: Vec<u8>,
+}
+
+fn min(a: usize, b: usize) -> usize { if a < b { a } else { b } }
+fn max(a: usize, b: usize) -> usize { if a > b { a } else { b } }
+fn clip(a: i32) -> i32 { if a < 0i32 { 0i32 } else if a > 255i32 { 255i32 } else { a } }
+
+struct Bits {
+    pos: usize,
+    invalid: bool,
+}
+
+impl Bits {
+    fn read(mut self, data: [u8], n: usize) -> usize {
+        let mut value = 0usize
+        for i in 0usize..n {
+            if self.pos / 8usize >= data.len() { self.invalid = true; return 0usize }
+            value = value * 2usize + ((data[self.pos / 8usize].to_usize() >> (7usize - self.pos % 8usize).to_u32()) & 1usize)
+            self.pos += 1usize
+        }
+        value
+    }
+
+    fn flag(mut self, data: [u8]) -> bool { self.read(data, 1usize) == 1usize }
+
+    fn delta(mut self, data: [u8], n: usize, base: i32) -> i32 {
+        if !self.flag(data) { return base }
+        let value = self.read(data, n).to_i32()
+        if self.flag(data) { -value } else { value }
+    }
+}
+
+@copy
+struct Header {
+    width: usize,
+    height: usize,
+    level: i32,
+    sharp: usize,
+    lossless: bool,
+    dc: [i32; 2],
+    ac: [i32; 2],
+    cols: usize,
+    rows: usize,
+    offset: usize,
+    end: usize,
+}
+
+fn header(data: [u8], limits: MediaLimits) -> Result<Header, MediaError> {
+    let mut r = Bits { pos: 0usize, invalid: false }
+    if data.len() < 10usize { return Err(media_err(.Truncated, 0usize, 1820u32)) }
+    if r.read(data, 2usize) != 2usize { return Err(media_err(.InvalidMagic, 0usize, 1821u32)) }
+    if r.read(data, 4usize) != 0usize || !r.flag(data) { return Err(media_err(.UnsupportedFeature, 0usize, 1822u32)) }
+    let resilient = r.flag(data)
+    if r.read(data, 24usize) != 0x498342usize { return Err(media_err(.InvalidMagic, 1usize, 1823u32)) }
+    if r.read(data, 3usize) == 7usize { return Err(media_err(.InvalidHeader, 4usize, 1824u32)) }
+    let _full_range = r.flag(data)
+    let width = r.read(data, 16usize) + 1usize
+    let height = r.read(data, 16usize) + 1usize
+    let _ = validate_image_rgba_bytes(width.to_u32(), height.to_u32(), limits, 4usize)?
+    if r.flag(data) { return Err(media_err(.UnsupportedFeature, 8usize, 1825u32)) }
+    if !resilient { let _refresh_parallel = r.read(data, 2usize) }
+    let _context = r.read(data, 2usize)
+    let mut level = r.read(data, 6usize).to_i32()
+    let sharp = r.read(data, 3usize)
+    if r.flag(data) {
+        let mut intra = 1i32
+        if r.flag(data) {
+            intra = r.delta(data, 6usize, 1i32)
+            for i in 1usize..6usize { let _unused = r.delta(data, 6usize, 0i32) }
+        }
+        if level != 0i32 {
+            let scale = if level >= 32i32 { 2i32 } else { 1i32 }
+            level = min(63usize, clip(level + intra * scale).to_usize()).to_i32()
+        }
+    }
+    let q = r.read(data, 8usize).to_i32()
+    let ydc = r.delta(data, 4usize, 0i32)
+    let udc = r.delta(data, 4usize, 0i32)
+    let uac = r.delta(data, 4usize, 0i32)
+    let lossless = q == 0i32 && ydc == 0i32 && udc == 0i32 && uac == 0i32
+    if r.flag(data) { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 1826u32)) }
+    let sb = (width + 63usize) / 64usize
+    let mut col_bits = 0usize
+    while (64usize << col_bits.to_u32()) < sb { col_bits += 1usize }
+    while (sb >> (col_bits + 1usize).to_u32()) >= 4usize && r.flag(data) { col_bits += 1usize }
+    let mut rows = 1usize
+    if r.flag(data) { rows = if r.flag(data) { 4usize } else { 2usize } }
+    let cols = 1usize << col_bits.to_u32()
+    if cols * rows > limits.max_chunks { return Err(media_err(.LimitExceeded, 0usize, 1827u32)) }
+    let count = r.read(data, 16usize)
+    while !r.invalid && r.pos % 8usize != 0usize {
+        if r.flag(data) { return Err(media_err(.InvalidHeader, r.pos / 8usize, 1828u32)) }
+    }
+    let offset = r.pos / 8usize
+    if r.invalid || count == 0usize || count >= data.len() - offset {
+        return Err(media_err(.Truncated, offset, 1829u32))
+    }
+    Ok(Header { width: width, height: height, level: level, sharp: sharp, lossless: lossless,
+                dc: [DC[clip(q + ydc).to_usize()], DC[clip(q + udc).to_usize()]],
+                ac: [AC[q.to_usize()], AC[clip(q + uac).to_usize()]],
+                cols: cols, rows: rows, offset: offset, end: offset + count })
+}
+
+fn avg(a: i32, b: i32) -> i32 { (a + b + 1i32) >> 1u32 }
+fn smooth(a: i32, b: i32, c: i32) -> i32 { (a + 2i32 * b + c + 2i32) >> 2u32 }
+
+// Index 32 is the top-left sample. Positive offsets walk across the top,
+// negative offsets down the left. This also represents both diagonal axes.
+fn angular(edge: [i32], mode: usize, x: usize, y: usize, n: usize, dc: i32) -> i32 {
+    let top = 33usize + x
+    let left = 31usize - y
+    if mode == 0usize { return dc }
+    if mode == 1usize { return edge[top] }
+    if mode == 2usize { return edge[left] }
+    if mode == 9usize { return clip(edge[top] + edge[left] - edge[32usize]) }
+    if mode == 3usize {
+        let a = top + y
+        if x + y + 2usize >= 2usize * n { return edge[32usize + 2usize * n] }
+        return smooth(edge[a], edge[a + 1usize], edge[a + 2usize])
+    }
+    if mode == 8usize {
+        let a = top + y / 2usize
+        if y % 2usize == 0usize { return avg(edge[a], edge[a + 1usize]) }
+        return smooth(edge[a], edge[a + 1usize], edge[a + 2usize])
+    }
+    if mode == 7usize {
+        let k = y + x / 2usize
+        if k + 1usize >= n { return edge[32usize - n] }
+        let a = 31usize - k
+        if x % 2usize == 0usize { return avg(edge[a], edge[a - 1usize]) }
+        return smooth(edge[a], edge[a - 1usize], edge[31usize - min(n - 1usize, k + 2usize)])
+    }
+    let mut center = 32usize + x - y
+    if mode == 5usize {
+        if 2usize * x >= y && y % 2usize == 0usize {
+            let a = 32usize + x - y / 2usize
+            return avg(edge[a], edge[a + 1usize])
+        }
+        center = if 2usize * x >= y { 32usize + x - y / 2usize } else { 33usize + 2usize * x - y }
+    }
+    if mode == 6usize {
+        if 2usize * y >= x && x % 2usize == 0usize {
+            let a = 32usize + x / 2usize - y
+            return avg(edge[a], edge[a - 1usize])
+        }
+        center = if 2usize * y >= x { 32usize + x / 2usize - y } else { 31usize + x - 2usize * y }
+    }
+    smooth(edge[center - 1usize], edge[center], edge[center + 1usize])
+}
+
+struct Plane {
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+    top: Vec<u8>,
+    left: Vec<u8>,
+    sizes: Vec<u8>,
+}
+
+const TX_TYPE: [usize; 10] = [0usize, 1usize, 2usize, 0usize, 3usize, 1usize, 2usize, 2usize, 1usize, 3usize]
+
+@copy
+struct Block {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    tx: usize,
+    skip: bool,
+    modes: [usize; 4],
+    uv: usize,
+    tile_x: usize,
+}
+
+impl Plane {
+    fn new(w: usize, h: usize) -> Plane {
+        Plane { width: w, height: h, pixels: alloc_zeroed_bytes(w * h * 16usize),
+                top: alloc_zeroed_bytes(w), left: alloc_zeroed_bytes(h), sizes: alloc_zeroed_bytes(w * h) }
+    }
+
+    fn predict(mut self, x: usize, y: usize, n: usize, mode: usize, have_left: bool,
+               more: bool, residual: [i32]) {
+        let stride = self.width * 4usize
+        let mut edge = [127i32; 97]
+        let at = y * stride + x
+        let mut sum = 0i32
+        let mut count = 0i32
+        if y > 0usize {
+            edge[32usize] = if have_left { self.pixels[at - stride - 1usize].to_i32() } else { 129i32 }
+            for i in 0usize..(2usize * n) {
+                let col = if i < n || (more && n == 4usize) { i } else { n - 1usize }
+                edge[33usize + i] = self.pixels[(y - 1usize) * stride + min(stride - 1usize, x + col)].to_i32()
+                if i < n { sum += edge[33usize + i] }
+            }
+            count += n.to_i32()
+        }
+        for i in 0usize..n {
+            let row = min(self.height * 4usize - 1usize, y + i)
+            edge[31usize - i] = if have_left { self.pixels[row * stride + x - 1usize].to_i32() } else { 129i32 }
+            if have_left { sum += edge[31usize - i] }
+        }
+        if have_left { count += n.to_i32() }
+        let dc = if count == 0i32 { 128i32 } else { (sum + count / 2i32) / count }
+        for j in 0usize..min(n, self.height * 4usize - y) {
+            for i in 0usize..min(n, stride - x) {
+                let value = angular(edge, mode, i, j, n, dc)
+                self.pixels[at + j * stride + i] = clip(value + residual[j * n + i]).to_u8()
+            }
+        }
+    }
+
+    fn decode(mut self, data: [u8], mut r: Range, model: Model, hdr: Header, block: Block, p: usize) -> Result<(), MediaError> {
+        let scale = 1usize + p
+        let x0 = block.x / scale
+        let y0 = block.y / scale
+        let w = block.w / scale
+        let h = block.h / scale
+        let mut tx = block.tx
+        while (1usize << tx.to_u32()) > min(w, h) { tx -= 1usize }
+        let step = 1usize << tx.to_u32()
+        for j in 0usize..(h / step) {
+            let y = y0 + j * step
+            if y >= self.height { break }
+            for i in 0usize..(w / step) {
+                let x = x0 + i * step
+                if x >= self.width { break }
+                let mode = if p != 0usize { block.uv } else { block.modes[min(1usize, j) * 2usize + min(1usize, i)] }
+                let mut values = [0i32; 1024]
+                let mut nonzero = 0u8
+                if !block.skip {
+                    let mut top = 0u8
+                    let mut left = 0u8
+                    for k in 0usize..step {
+                        if x + k < self.width { top = top | self.top[x + k] }
+                        if y + k < self.height && x > block.tile_x / scale { left = left | self.left[y + k] }
+                    }
+                    let kind = if p != 0usize || tx == 3usize || hdr.lossless { 0usize } else { TX_TYPE[mode] }
+                    if r.coefficients(data, model, p != 0usize, tx, kind, (top + left).to_usize(), mut values) {
+                        nonzero = 1u8
+                        inverse(mut values, tx, kind, hdr.lossless, hdr.dc[p], hdr.ac[p])?
+                    }
+                    if r.invalid { return Err(media_err(.Truncated, 0usize, 1830u32)) }
+                }
+                self.predict(x * 4usize, y * 4usize, step * 4usize, mode, x > block.tile_x / scale, (i + 1usize) * step < w, values)
+                for k in x..min(x + step, self.width) { self.top[k] = nonzero }
+                for k in y..min(y + step, self.height) {
+                    self.left[k] = nonzero
+                    for l in x..min(x + step, self.width) { self.sizes[k * self.width + l] = tx.to_u8() }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn append(self, mut out: Vec<u8>, w: usize, h: usize) {
+        for y in 0usize..h {
+            let start = y * self.width * 4usize
+            for x in 0usize..w { out.push(self.pixels[start + x]) }
+        }
+    }
+}
+
+@copy
+struct Neighbor {
+    size: usize,
+    mode: usize,
+    skip: bool,
+    tx: usize,
+}
+
+fn empty() -> Neighbor { Neighbor { size: 16usize, mode: 0usize, skip: false, tx: 0usize } }
+
+struct Picture {
+    hdr: Header,
+    model: Model,
+    top: Vec<Neighbor>,
+    left: Vec<Neighbor>,
+    y: Plane,
+    u: Plane,
+    v: Plane,
+}
+
+impl Picture {
+    fn block(mut self, data: [u8], mut r: Range, x: usize, y: usize, bw: usize, bh: usize, start: usize) -> Result<(), MediaError> {
+        if x >= self.y.width || y >= self.y.height { return Ok(()) }
+        if r.invalid { return Err(media_err(.Truncated, 0usize, 1831u32)) }
+        let top = self.top[x]
+        let left = if x == start { empty() } else { self.left[y] }
+        let mut ctx = 0usize
+        if top.skip { ctx += 1usize }
+        if left.skip { ctx += 1usize }
+        let skip = r.skip(data, self.model, ctx)
+        let mut maximum = 0usize
+        while maximum < 3usize && (2usize << maximum.to_u32()) <= min(bw, bh) { maximum += 1usize }
+        let mut a = if y == 0usize || top.skip { maximum } else { top.tx }
+        let mut b = if x == start || left.skip { maximum } else { left.tx }
+        if x == start { b = a }
+        if y == 0usize { a = b }
+        let tx = r.tx_size(data, self.model, maximum, a + b > maximum)
+        let w = max(2usize, bw)
+        let h = max(2usize, bh)
+        let mut modes = [0usize; 4]
+        for j in 0usize..(h / bh) {
+            for i in 0usize..(w / bw) {
+                let up = if j == 0usize { self.top[x + i].mode } else { modes[i] }
+                let prev = if i > 0usize { modes[2usize * j] }
+                           else if x == start { 0usize } else { self.left[y + j].mode }
+                let mode = r.luma(data, up, prev)
+                for yy in 0usize..min(bh, 2usize) {
+                    for xx in 0usize..min(bw, 2usize) {
+                        modes[2usize * (j + yy) + i + xx] = mode
+                    }
+                }
+            }
+        }
+        let uv = r.chroma(data, modes[3usize])
+        let block = Block { x: x, y: y, w: w, h: h, tx: tx, skip: skip, modes: modes, uv: uv, tile_x: start }
+        self.y.decode(data, mut r, self.model, self.hdr, block, 0usize)?
+        self.u.decode(data, mut r, self.model, self.hdr, block, 1usize)?
+        self.v.decode(data, mut r, self.model, self.hdr, block, 1usize)?
+        for i in x..min(x + w, self.y.width) {
+            self.top[i] = Neighbor { size: bw, mode: modes[2usize + i % 2usize], skip: skip, tx: tx }
+        }
+        for j in y..min(y + h, self.y.height) {
+            self.left[j] = Neighbor { size: bh, mode: modes[1usize + 2usize * (j % 2usize)], skip: skip, tx: tx }
+        }
+        Ok(())
+    }
+
+    fn partition(mut self, data: [u8], mut r: Range, x: usize, y: usize, log: usize, start: usize) -> Result<(), MediaError> {
+        if x >= self.y.width || y >= self.y.height { return Ok(()) }
+        let half = 1usize << log.to_u32()
+        let size = half * 2usize
+        let mut ctx = 4usize * log
+        if self.top[x].size < size { ctx += 1usize }
+        if x > start && self.left[y].size < size { ctx += 2usize }
+        let split = r.split(data, ctx, y + half < self.y.height, x + half < self.y.width)
+        if split == 3usize && log > 0usize {
+            for j in 0usize..2usize {
+                for i in 0usize..2usize {
+                    self.partition(data, mut r, x + i * half, y + j * half, log - 1usize, start)?
+                }
+            }
+        } else {
+            let w = if split >= 2usize { half } else { size }
+            let h = if split % 2usize != 0usize { half } else { size }
+            self.block(data, mut r, x, y, w, h, start)?
+            if log > 0usize && split == 1usize { self.block(data, mut r, x, y + h, w, h, start)? }
+            if log > 0usize && split == 2usize { self.block(data, mut r, x + w, y, w, h, start)? }
+        }
+        Ok(())
+    }
+
+    fn tile(mut self, data: [u8], i: usize, j: usize) -> Result<(), MediaError> {
+        let mut r = Range.new(data)?
+        let nx = (self.y.width + 15usize) / 16usize
+        let ny = (self.y.height + 15usize) / 16usize
+        let start = i * nx / self.hdr.cols
+        for y in (j * ny / self.hdr.rows)..((j + 1usize) * ny / self.hdr.rows) {
+            for x in start..((i + 1usize) * nx / self.hdr.cols) {
+                self.partition(data, mut r, x * 16usize, y * 16usize, 3usize, start * 16usize)?
+            }
+        }
+        r.finish(data)
+    }
+}
+
+fn append(data: [u8], hdr: Header, mut out: Vec<u8>) -> Result<(), MediaError> {
+    let model = probabilities(data[hdr.offset..hdr.end], hdr.lossless)?
+    let w = (hdr.width + 7usize) / 8usize
+    let h = (hdr.height + 7usize) / 8usize
+    let mut top: Vec<Neighbor> = Vec.new()
+    let mut left: Vec<Neighbor> = Vec.new()
+    for i in 0usize..(2usize * w) { top.push(empty()) }
+    for i in 0usize..(2usize * h) { left.push(empty()) }
+    let mut pic = Picture { hdr: hdr, model: model, top: top, left: left,
+                            y: Plane.new(2usize * w, 2usize * h), u: Plane.new(w, h), v: Plane.new(w, h) }
+    let mut pos = hdr.end
+    for j in 0usize..hdr.rows {
+        for i in 0usize..hdr.cols {
+            let mut end = data.len()
+            if i + 1usize < hdr.cols || j + 1usize < hdr.rows {
+                let size = read_u32_be(data, pos)?.to_usize()
+                pos += 4usize
+                if size >= data.len() - pos { return Err(media_err(.Truncated, pos, 1832u32)) }
+                end = pos + size
+            }
+            pic.tile(data[pos..end], i, j)?
+            pos = end
+        }
+    }
+    if hdr.level > 0i32 {
+        pic.y.filter(hdr, false)
+        pic.u.filter(hdr, true)
+        pic.v.filter(hdr, true)
+    }
+    pic.y.append(mut out, hdr.width, hdr.height)
+    pic.u.append(mut out, (hdr.width + 1usize) / 2usize, (hdr.height + 1usize) / 2usize)
+    pic.v.append(mut out, (hdr.width + 1usize) / 2usize, (hdr.height + 1usize) / 2usize)
+    Ok(())
+}
+
+/// Return a shown 8-bit VP9 keyframe as cropped planar Y, U and V.
+pub fn decode_vp9_keyframe(data: [u8], limits: MediaLimits) -> Result<Vp9Video, MediaError> {
+    if data.len() > limits.max_input_bytes || limits.max_frames == 0usize { return Err(media_err(.LimitExceeded, 0usize, 1840u32)) }
+    let hdr = header(data, limits)?
+    let mut pixels: Vec<u8> = Vec.new()
+    append(data, hdr, mut pixels)?
+    Ok(Vp9Video { width: hdr.width, height: hdr.height, frame_count: 1usize, pixels: pixels })
+}
+
+/// Fixed-resolution VP90 IVF. Each packet must be a single shown keyframe.
+pub fn decode_vp9_ivf(data: [u8], limits: MediaLimits) -> Result<Vp9Video, MediaError> {
+    if data.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1840u32)) }
+    if data.len() < 32usize { return Err(media_err(.Truncated, 0usize, 1841u32)) }
+    if !match_fourcc(data, 0usize, 68u8, 75u8, 73u8, 70u8) || !match_fourcc(data, 8usize, 86u8, 80u8, 57u8, 48u8) {
+        return Err(media_err(.InvalidMagic, 0usize, 1842u32))
+    }
+    if read_u16_le(data, 4usize)? != 0u16 || read_u16_le(data, 6usize)? != 32u16 {
+        return Err(media_err(.InvalidHeader, 4usize, 1843u32))
+    }
+    let w = read_u16_le(data, 12usize)?.to_usize()
+    let h = read_u16_le(data, 14usize)?.to_usize()
+    let _ = validate_image_rgba_bytes(w.to_u32(), h.to_u32(), limits, 12usize)?
+    let stride = w * h + 2usize * ((w + 1usize) / 2usize) * ((h + 1usize) / 2usize)
+    let expected = read_u32_le(data, 24usize)?
+    let mut count = 0usize
+    let mut pos = 32usize
+    let mut pixels: Vec<u8> = Vec.new()
+    while pos < data.len() {
+        if count >= limits.max_frames || count >= limits.max_chunks || count >= limits.max_output_bytes / stride {
+            return Err(media_err(.LimitExceeded, pos, 1844u32))
+        }
+        if data.len() - pos < 12usize { return Err(media_err(.Truncated, pos, 1845u32)) }
+        let n = read_u32_le(data, pos)?.to_usize()
+        pos += 12usize
+        if n > data.len() - pos { return Err(media_err(.Truncated, pos, 1846u32)) }
+        let frame = data[pos..(pos + n)]
+        let hdr = header(frame, limits)?
+        if hdr.width != w || hdr.height != h { return Err(media_err(.InvalidDimensions, pos, 1847u32)) }
+        append(frame, hdr, mut pixels)?
+        pos += n
+        count += 1usize
+    }
+    if count == 0usize || (expected != 0u32 && expected != 4294967295u32 && expected.to_usize() != count) {
+        return Err(media_err(.InvalidData, pos, 1848u32))
+    }
+    Ok(Vp9Video { width: w, height: h, frame_count: count, pixels: pixels })
+}
+
+fn signed(v: i32) -> i32 { clip(v + 128i32) - 128i32 }
+fn diff(x: i32, y: i32) -> i32 { if x < y { y - x } else { x - y } }
+
+fn filter_edge(mut pixels: Vec<u8>, q: usize, step: usize, width: usize, level: i32, limit: i32) {
+    let mut samples = [0i32; 16]
+    let mut inner = true
+    let mut outer = true
+    let count = if width == 2usize { 8usize } else { 4usize }
+    for i in 0usize..count {
+        let a = pixels[q - (i + 1usize) * step].to_i32()
+        let b = pixels[q + i * step].to_i32()
+        if i > 0usize {
+            if i < 4usize && (diff(a, samples[8usize - i]) > limit || diff(b, samples[7usize + i]) > limit) { return }
+            if diff(a, samples[7usize]) > 1i32 || diff(b, samples[8usize]) > 1i32 {
+                if i < 4usize { inner = false } else { outer = false }
+            }
+        }
+        samples[7usize - i] = a
+        samples[8usize + i] = b
+    }
+    let p0 = samples[7usize]
+    let q0 = samples[8usize]
+    let p1 = samples[6usize]
+    let q1 = samples[9usize]
+    if 2i32 * diff(p0, q0) + diff(p1, q1) / 2i32 > 2i32 * (level + 2i32) + limit { return }
+    if width == 0usize || !inner {
+        let hev = diff(p0, p1) > level / 16i32 || diff(q0, q1) > level / 16i32
+        let bias = if hev { signed(p1 - q1) } else { 0i32 }
+        let f = signed(bias + 3i32 * (q0 - p0))
+        let a = signed(f + 4i32) >> 3u32
+        let b = signed(f + 3i32) >> 3u32
+        pixels[q] = clip(q0 - a).to_u8()
+        pixels[q - step] = clip(p0 + b).to_u8()
+        if !hev {
+            let c = (a + 1i32) >> 1u32
+            pixels[q + step] = clip(q1 - c).to_u8()
+            pixels[q - 2usize * step] = clip(p1 + c).to_u8()
+        }
+        return
+    }
+    let reach = if width == 2usize && outer { 7usize } else { 3usize }
+    let denominator = 2usize * (reach + 1usize)
+    for i in (8usize - reach)..(8usize + reach) {
+        let mut value = samples[i]
+        for k in 0usize..(2usize * reach + 1usize) {
+            value += samples[min(8usize + reach, max(7usize - reach, (i + k).saturating_sub(reach)))]
+        }
+        pixels[q - reach * step + (i + reach - 8usize) * step] = ((value + (reach + 1usize).to_i32()) / denominator.to_i32()).to_u8()
+    }
+}
+
+impl Plane {
+    fn filter(mut self, hdr: Header, chroma: bool) {
+        let mut limit = hdr.level
+        if hdr.sharp > 0usize {
+            limit = limit >> (if hdr.sharp > 4usize { 2u32 } else { 1u32 })
+            limit = min(9usize - hdr.sharp, max(1usize, limit.to_usize())).to_i32()
+        }
+        let sb = if chroma { 8usize } else { 16usize }
+        let stride = self.width * 4usize
+        for j in 0usize..((self.height + sb - 1usize) / sb) {
+            for i in 0usize..((self.width + sb - 1usize) / sb) {
+                for pass in 0usize..2usize {
+                    let step = if pass == 0usize { 1usize } else { stride }
+                    let along = if pass == 0usize { stride } else { 1usize }
+                    let length = if pass == 0usize { self.width } else { self.height }
+                    for y in (j * sb)..min(self.height, (j + 1usize) * sb) {
+                        for x in (i * sb)..min(self.width, (i + 1usize) * sb) {
+                            let edge = if pass == 0usize { x } else { y }
+                            let tx = self.sizes[y * self.width + x].to_usize()
+                            if edge == 0usize || edge % (1usize << tx.to_u32()) != 0usize { continue }
+                            let mut width = min(2usize, tx)
+                            if width == 0usize && edge % 8usize == 0usize { width = 1usize }
+                            if width == 2usize && edge + 1usize == length { width = 1usize }
+                            let q = 4usize * (y * stride + x)
+                            for d in 0usize..4usize { filter_edge(mut self.pixels, q + d * along, step, width, hdr.level, limit) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
