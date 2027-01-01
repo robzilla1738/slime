@@ -1,0 +1,336 @@
+//! Bounded `@no_alloc` TOML subset parser and canonical serializer (zero grants, no `trusted`).
+
+@copy
+pub enum TomlError {
+    BadSyntax,
+    UnterminatedString,
+    BadEscape,
+    BadNumber,
+    BadBool,
+    InvalidKey,
+    BufferFull,
+    TooManyEntries,
+}
+
+@copy
+pub enum TomlValueKind {
+    Str,
+    Int,
+    Bool,
+    Array,
+}
+
+@copy
+pub struct TomlEntry {
+    pub table_off: usize,
+    pub table_len: usize,
+    pub key_off: usize,
+    pub key_len: usize,
+    pub val_off: usize,
+    pub val_len: usize,
+    pub kind: TomlValueKind,
+}
+
+@no_alloc
+fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+@no_alloc
+fn is_bare_key_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+        || b == 46u8
+}
+
+@no_alloc
+fn push_byte(b: u8, mut out: [u8], pos: usize) -> Result<usize, TomlError> {
+    if pos >= out.len() {
+        return Err(TomlError.BufferFull)
+    }
+    out[pos] = b
+    Ok(pos + 1usize)
+}
+
+@no_alloc
+fn copy_slice(src: [u8], start: usize, end: usize, mut out: [u8], pos: usize) -> Result<usize, TomlError> {
+    let n = end - start
+    if pos + n > out.len() {
+        return Err(TomlError.BufferFull)
+    }
+    for i in 0usize..n {
+        out[pos + i] = src[start + i]
+    }
+    Ok(pos + n)
+}
+
+@no_alloc
+pub fn parse_toml_bool(raw: [u8]) -> Result<bool, TomlError> {
+    if raw.len() == 4usize && raw[0] == 116u8 && raw[1] == 114u8 && raw[2] == 117u8 && raw[3] == 101u8 {
+        return Ok(true)
+    }
+    if raw.len() == 5usize && raw[0] == 102u8 && raw[1] == 97u8 && raw[2] == 108u8 && raw[3] == 115u8 && raw[4] == 101u8 {
+        return Ok(false)
+    }
+    Err(TomlError.BadBool)
+}
+
+@no_alloc
+pub fn parse_toml_i64(raw: [u8]) -> Result<i64, TomlError> {
+    if raw.len() == 0usize {
+        return Err(TomlError.BadNumber)
+    }
+    let mut i = 0usize
+    let mut neg = false
+    if raw[0] == 45u8 {
+        neg = true
+        i = 1usize
+    } else if raw[0] == 43u8 {
+        i = 1usize
+    }
+    if i >= raw.len() {
+        return Err(TomlError.BadNumber)
+    }
+    let mut acc = 0i64
+    let mut digits = 0usize
+    let mut prev_us = false
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 95u8 {
+            if digits == 0usize || prev_us {
+                return Err(TomlError.BadNumber)
+            }
+            prev_us = true
+        } else if b >= 48u8 && b <= 57u8 {
+            let d = (b - 48u8).to_i64()
+            if acc > 922337203685477580i64 || (acc == 922337203685477580i64 && d > (if neg { 8i64 } else { 7i64 })) {
+                return Err(TomlError.BadNumber)
+            }
+            acc = acc * 10i64 + d
+            digits = digits + 1usize
+            prev_us = false
+        } else {
+            return Err(TomlError.BadNumber)
+        }
+        i = i + 1usize
+    }
+    if digits == 0usize || prev_us {
+        return Err(TomlError.BadNumber)
+    }
+    Ok(if neg { 0i64 - acc } else { acc })
+}
+
+@no_alloc
+pub fn parse_toml(src: [u8], mut out_entries: [TomlEntry], mut out_buf: [u8]) -> Result<usize, TomlError> {
+    let mut i = 0usize
+    let n = src.len()
+    let mut buf_pos = 0usize
+    let mut count = 0usize
+    let mut cur_table_off = 0usize
+    let mut cur_table_len = 0usize
+
+    while i < n {
+        while i < n && (is_ws(src[i]) || src[i] == 13u8 || src[i] == 10u8) {
+            i = i + 1usize
+        }
+        if i >= n { break }
+        if src[i] == 35u8 {
+            while i < n && src[i] != 10u8 { i = i + 1usize }
+            continue
+        }
+        if src[i] == 91u8 {
+            i = i + 1usize
+            let tstart = i
+            while i < n && src[i] != 93u8 && src[i] != 10u8 {
+                if !is_bare_key_byte(src[i]) && !is_ws(src[i]) {
+                    return Err(TomlError.InvalidKey)
+                }
+                i = i + 1usize
+            }
+            if i >= n || src[i] != 93u8 {
+                return Err(TomlError.BadSyntax)
+            }
+            let mut ts = tstart
+            let mut te = i
+            while ts < te && is_ws(src[ts]) { ts = ts + 1usize }
+            while te > ts && is_ws(src[te - 1usize]) { te = te - 1usize }
+            if ts == te || src[ts] == 46u8 || src[te - 1usize] == 46u8 {
+                return Err(TomlError.InvalidKey)
+            }
+            cur_table_off = buf_pos
+            cur_table_len = te - ts
+            buf_pos = copy_slice(src, ts, te, mut out_buf, buf_pos)?
+            i = i + 1usize
+            while i < n && is_ws(src[i]) { i = i + 1usize }
+            if i < n && src[i] == 35u8 {
+                while i < n && src[i] != 10u8 { i = i + 1usize }
+            } else if i < n && src[i] != 10u8 && src[i] != 13u8 {
+                return Err(TomlError.BadSyntax)
+            }
+            continue
+        }
+
+        // key = value
+        let ks = i
+        while i < n && is_bare_key_byte(src[i]) { i = i + 1usize }
+        let ke = i
+        if ks == ke || src[ks] == 46u8 || src[ke - 1usize] == 46u8 {
+            return Err(TomlError.InvalidKey)
+        }
+        while i < n && is_ws(src[i]) { i = i + 1usize }
+        if i >= n || src[i] != 61u8 {
+            return Err(TomlError.BadSyntax)
+        }
+        i = i + 1usize
+        while i < n && is_ws(src[i]) { i = i + 1usize }
+        if i >= n { return Err(TomlError.BadSyntax) }
+
+        let key_off = buf_pos
+        let key_len = ke - ks
+        buf_pos = copy_slice(src, ks, ke, mut out_buf, buf_pos)?
+
+        let val_off = buf_pos
+        let mut kind = TomlValueKind.Int
+        if src[i] == 34u8 {
+            kind = TomlValueKind.Str
+            i = i + 1usize
+            let mut closed = false
+            while i < n {
+                let c = src[i]
+                if c == 34u8 {
+                    closed = true
+                    i = i + 1usize
+                    break
+                }
+                if c == 10u8 {
+                    return Err(TomlError.UnterminatedString)
+                }
+                if c == 92u8 {
+                    i = i + 1usize
+                    if i >= n { return Err(TomlError.BadEscape) }
+                    let esc = src[i]
+                    let decoded = match esc {
+                        110u8 => 10u8,
+                        116u8 => 9u8,
+                        114u8 => 13u8,
+                        34u8 => 34u8,
+                        92u8 => 92u8,
+                        _ => { return Err(TomlError.BadEscape) }
+                    }
+                    buf_pos = push_byte(decoded, mut out_buf, buf_pos)?
+                } else {
+                    buf_pos = push_byte(c, mut out_buf, buf_pos)?
+                }
+                i = i + 1usize
+            }
+            if !closed { return Err(TomlError.UnterminatedString) }
+        } else if src[i] == 91u8 {
+            kind = TomlValueKind.Array
+            let mut depth = 0usize
+            while i < n {
+                let c = src[i]
+                buf_pos = push_byte(c, mut out_buf, buf_pos)?
+                if c == 91u8 { depth = depth + 1usize }
+                else if c == 93u8 {
+                    depth = depth - 1usize
+                    i = i + 1usize
+                    if depth == 0usize { break }
+                    continue
+                }
+                i = i + 1usize
+            }
+            if depth != 0usize { return Err(TomlError.BadSyntax) }
+        } else {
+            let vs = i
+            while i < n && src[i] != 10u8 && src[i] != 13u8 && src[i] != 35u8 {
+                i = i + 1usize
+            }
+            let mut ve = i
+            while ve > vs && is_ws(src[ve - 1usize]) { ve = ve - 1usize }
+            if vs == ve { return Err(TomlError.BadSyntax) }
+            let raw = src[vs..ve]
+            if parse_toml_bool(raw).is_ok() {
+                kind = TomlValueKind.Bool
+            } else {
+                let _ = parse_toml_i64(raw)?
+                kind = TomlValueKind.Int
+            }
+            buf_pos = copy_slice(src, vs, ve, mut out_buf, buf_pos)?
+        }
+        let val_len = buf_pos - val_off
+        while i < n && is_ws(src[i]) { i = i + 1usize }
+        if i < n && src[i] == 35u8 {
+            while i < n && src[i] != 10u8 { i = i + 1usize }
+        } else if i < n && src[i] != 10u8 && src[i] != 13u8 {
+            return Err(TomlError.BadSyntax)
+        }
+        if count >= out_entries.len() {
+            return Err(TomlError.TooManyEntries)
+        }
+        out_entries[count] = TomlEntry {
+            table_off: cur_table_off,
+            table_len: cur_table_len,
+            key_off: key_off,
+            key_len: key_len,
+            val_off: val_off,
+            val_len: val_len,
+            kind: kind,
+        }
+        count = count + 1usize
+    }
+    Ok(count)
+}
+
+@no_alloc
+pub fn write_toml_kv(table: [u8], key: [u8], raw_val: [u8], mut out: [u8]) -> Result<usize, TomlError> {
+    let mut pos = 0usize
+    if table.len() > 0usize {
+        pos = push_byte(91u8, mut out, pos)?
+        pos = copy_slice(table, 0usize, table.len(), mut out, pos)?
+        pos = push_byte(93u8, mut out, pos)?
+        pos = push_byte(10u8, mut out, pos)?
+    }
+    pos = copy_slice(key, 0usize, key.len(), mut out, pos)?
+    pos = push_byte(32u8, mut out, pos)?
+    pos = push_byte(61u8, mut out, pos)?
+    pos = push_byte(32u8, mut out, pos)?
+    pos = copy_slice(raw_val, 0usize, raw_val.len(), mut out, pos)?
+    pos = push_byte(10u8, mut out, pos)?
+    Ok(pos)
+}
+
+test "parses tables, dotted keys, escapes, ints, bools, and arrays" {
+    let src = "[app.db]\nname = \"hi\\n!\"\nport = 5_432\ntls = true\ntags = [1, 2]\n# comment\n"
+    let empty_e = TomlEntry {
+        table_off: 0usize, table_len: 0usize,
+        key_off: 0usize, key_len: 0usize,
+        val_off: 0usize, val_len: 0usize,
+        kind: TomlValueKind.Int,
+    }
+    let mut entries: [TomlEntry; 8] = [empty_e; 8]
+    let mut buf: [u8; 256] = [0u8; 256]
+    let n = parse_toml(src.as_bytes(), mut entries, mut buf).unwrap()
+    assert n == 4usize
+    assert entries[0].table_len == 6usize
+    assert entries[0].val_len == 4usize
+    assert buf[entries[0].val_off + 2usize] == 10u8
+    assert parse_toml_i64(buf[entries[1].val_off..entries[1].val_off + entries[1].val_len]).unwrap() == 5432i64
+    assert parse_toml_bool(buf[entries[2].val_off..entries[2].val_off + entries[2].val_len]).unwrap()
+}
+
+test "rejects unterminated strings and bad numbers" {
+    let empty_e = TomlEntry {
+        table_off: 0usize, table_len: 0usize,
+        key_off: 0usize, key_len: 0usize,
+        val_off: 0usize, val_len: 0usize,
+        kind: TomlValueKind.Int,
+    }
+    let mut entries: [TomlEntry; 4] = [empty_e; 4]
+    let mut buf: [u8; 64] = [0u8; 64]
+    assert parse_toml("a = \"unterminated\n".as_bytes(), mut entries, mut buf).is_err()
+    assert parse_toml_i64("1__2".as_bytes()).is_err()
+    assert parse_toml("[bad\n".as_bytes(), mut entries, mut buf).is_err()
+}

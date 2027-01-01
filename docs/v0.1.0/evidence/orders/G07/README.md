@@ -166,3 +166,18 @@ cargo test --locked --offline -p slime-lower --test g07_fusion_and_memory --test
   - `slime-vm --lib`: **8/8 PASS** (`0.00s`), `g07_w3a_fused_vm`: **3/3 PASS** (`0.00s`)
   - `cargo clippy --locked --offline --no-deps -p slime-vm --lib --tests -- -D warnings`: **0 warnings, 0 errors** (`2.08s`)
   - `slime-lower`: `g07_fusion_and_memory` **6/6**, `g07_review_adversarial` **6/6**, `g07_review_birch_adversarial` **4/4**, `g07_review_spruce_w2b_adversarial` **1/1**, `g07_w2b_fusion` **4/4** (**21/21 PASS**)
+
+## Wave 4E Addendum — Live Apple M5 Max Metal 4 Execution of All 5 `ComputeGraph` Stage Patterns
+
+- **Added:** `crates/slime-gpu/tests/g07_live_metal_compute_graph.rs` — builds `slime_gpu_metal` into `CARGO_TARGET_DIR/slime-rt-gpu/slime_gpu_metal` and dispatches all 5 fused `ComputeGraph` stage patterns live on Apple M5 Max Metal 4 via `NativeGpuDriver` + `GpuExecutionSession`, asserting bit-exact `u32` parity against CPU reference math (and non-empty HLSL emission):
+  1. `Elementwise`: chained `((a * 2) + b) * 3`
+  2. `Filter`: predicate `a != 0` + short-circuit `post_map` `100 / a`
+  3. `Reduce`: atomic `Add` + `Max`
+  4. `PrefixScan`: inclusive and exclusive scans over 64 elements
+  5. `Scatter`: duplicate `Sum` into 8 bins via `atomicAdd`
+- **Verified (macOS `arm64`, Apple M5 Max Metal 4, LLVM 23):**
+  - `cargo test --locked --offline -p slime-gpu --test g07_live_metal_compute_graph`: **1/1 PASS** (`0.07s` cached RT; `6.97s` cold RT build)
+  - `cargo test --locked --offline -p slime-gpu --test g07_resident_render`: **3/3 PASS** (`0.00s`)
+  - `cargo clippy --locked --offline --no-deps -p slime-gpu --all-targets -- -D warnings`: **0 warnings, 0 errors**
+  - `python3 -B runtime/contracts/check_contracts.py`: `contracts OK: 710 exported functions across 11 services; slime-rt-c 4151 / 8000 lines`
+- **Still open:** direct `slime-mir` -> `slime-gpu` runtime dispatch from ordinary Slime source calls and non-Apple physical GPU execution remain outside `crates/slime-gpu`.

@@ -1,0 +1,203 @@
+//! Safe streaming XML/HTML tokenizer and entity decoder (zero grants, no `trusted`).
+
+@copy
+pub enum XmlError {
+    MalformedTag,
+    UnterminatedComment,
+    UnterminatedCdata,
+    BadEntity,
+    DepthExceeded,
+    TooManyTokens,
+    BufferFull,
+}
+
+@copy
+pub enum TokenKind {
+    StartTag,
+    EndTag,
+    SelfClosing,
+    Text,
+    Comment,
+    Cdata,
+}
+
+@copy
+pub struct XmlToken {
+    pub kind: TokenKind,
+    pub off: usize,
+    pub len: usize,
+    pub depth: usize,
+}
+
+@no_alloc
+pub fn tokenize_xml(src: [u8], mut out: [XmlToken], max_depth: usize) -> Result<usize, XmlError> {
+    let mut i = 0usize
+    let n = src.len()
+    let mut count = 0usize
+    let mut depth = 0usize
+
+    while i < n {
+        if src[i] == 60u8 {
+            if i + 3usize < n && src[i + 1usize] == 33u8 && src[i + 2usize] == 45u8 && src[i + 3usize] == 45u8 {
+                let start = i + 4usize
+                i = start
+                let mut closed = false
+                while i + 2usize < n {
+                    if src[i] == 45u8 && src[i + 1usize] == 45u8 && src[i + 2usize] == 62u8 {
+                        if count >= out.len() { return Err(XmlError.TooManyTokens) }
+                        out[count] = XmlToken { kind: TokenKind.Comment, off: start, len: i - start, depth: depth }
+                        count = count + 1usize
+                        i = i + 3usize
+                        closed = true
+                        break
+                    }
+                    i = i + 1usize
+                }
+                if !closed { return Err(XmlError.UnterminatedComment) }
+                continue
+            }
+            if i + 8usize < n && src[i + 1usize] == 33u8 && src[i + 2usize] == 91u8 && src[i + 3usize] == 67u8 {
+                let start = i + 9usize
+                i = start
+                let mut closed = false
+                while i + 2usize < n {
+                    if src[i] == 93u8 && src[i + 1usize] == 93u8 && src[i + 2usize] == 62u8 {
+                        if count >= out.len() { return Err(XmlError.TooManyTokens) }
+                        out[count] = XmlToken { kind: TokenKind.Cdata, off: start, len: i - start, depth: depth }
+                        count = count + 1usize
+                        i = i + 3usize
+                        closed = true
+                        break
+                    }
+                    i = i + 1usize
+                }
+                if !closed { return Err(XmlError.UnterminatedCdata) }
+                continue
+            }
+            let is_end = i + 1usize < n && src[i + 1usize] == 47u8
+            let start = i + (if is_end { 2usize } else { 1usize })
+            i = start
+            let mut in_q = 0u8
+            let mut closed = false
+            while i < n {
+                let c = src[i]
+                if in_q != 0u8 {
+                    if c == in_q { in_q = 0u8 }
+                } else if c == 34u8 || c == 39u8 {
+                    in_q = c
+                } else if c == 62u8 {
+                    closed = true
+                    break
+                }
+                i = i + 1usize
+            }
+            if !closed || i == start { return Err(XmlError.MalformedTag) }
+            let is_self = !is_end && src[i - 1usize] == 47u8
+            let len = if is_self { i - start - 1usize } else { i - start }
+            if count >= out.len() { return Err(XmlError.TooManyTokens) }
+            if is_end {
+                if depth > 0usize { depth = depth - 1usize }
+                out[count] = XmlToken { kind: TokenKind.EndTag, off: start, len: len, depth: depth }
+            } else if is_self {
+                out[count] = XmlToken { kind: TokenKind.SelfClosing, off: start, len: len, depth: depth }
+            } else {
+                if depth >= max_depth { return Err(XmlError.DepthExceeded) }
+                out[count] = XmlToken { kind: TokenKind.StartTag, off: start, len: len, depth: depth }
+                depth = depth + 1usize
+            }
+            count = count + 1usize
+            i = i + 1usize
+        } else {
+            let start = i
+            while i < n && src[i] != 60u8 { i = i + 1usize }
+            if count >= out.len() { return Err(XmlError.TooManyTokens) }
+            out[count] = XmlToken { kind: TokenKind.Text, off: start, len: i - start, depth: depth }
+            count = count + 1usize
+        }
+    }
+    Ok(count)
+}
+
+@no_alloc
+fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+@no_alloc
+pub fn decode_entities(src: [u8], mut out: [u8]) -> Result<usize, XmlError> {
+    let mut i = 0usize
+    let mut pos = 0usize
+    while i < src.len() {
+        if src[i] == 38u8 {
+            let mut semi = i + 1usize
+            while semi < src.len() && src[semi] != 59u8 && semi - i <= 10usize {
+                semi = semi + 1usize
+            }
+            if semi >= src.len() || src[semi] != 59u8 { return Err(XmlError.BadEntity) }
+            let ent = src[i + 1usize..semi]
+            let ch = if eq_bytes(ent, "amp".as_bytes()) { 38u8 }
+                else if eq_bytes(ent, "lt".as_bytes()) { 60u8 }
+                else if eq_bytes(ent, "gt".as_bytes()) { 62u8 }
+                else if eq_bytes(ent, "quot".as_bytes()) { 34u8 }
+                else if eq_bytes(ent, "apos".as_bytes()) { 39u8 }
+                else if ent.len() >= 2usize && ent[0] == 35u8 && (ent[1] == 120u8 || ent[1] == 88u8) {
+                    let mut v = 0u32
+                    for k in 2usize..ent.len() {
+                        let b = ent[k]
+                        let d = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+                            else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u32() }
+                            else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u32() }
+                            else { return Err(XmlError.BadEntity) }
+                        if v > 7u32 { return Err(XmlError.BadEntity) }
+                        v = (v << 4u32) | d
+                    }
+                    if v > 127u32 { return Err(XmlError.BadEntity) }
+                    (v).to_u8()
+                } else if ent.len() >= 2usize && ent[0] == 35u8 {
+                    let mut v = 0u32
+                    for k in 1usize..ent.len() {
+                        let b = ent[k]
+                        if b < 48u8 || b > 57u8 { return Err(XmlError.BadEntity) }
+                        if v > 12u32 { return Err(XmlError.BadEntity) }
+                        v = v * 10u32 + ((b - 48u8).to_u32())
+                    }
+                    if v > 127u32 { return Err(XmlError.BadEntity) }
+                    (v).to_u8()
+                } else {
+                    return Err(XmlError.BadEntity)
+                }
+            if pos >= out.len() { return Err(XmlError.BufferFull) }
+            out[pos] = ch
+            pos = pos + 1usize
+            i = semi + 1usize
+        } else {
+            if pos >= out.len() { return Err(XmlError.BufferFull) }
+            out[pos] = src[i]
+            pos = pos + 1usize
+            i = i + 1usize
+        }
+    }
+    Ok(pos)
+}
+
+test "tokenizes tags, comments, CDATA, and decodes entities" {
+    let empty_t = XmlToken { kind: TokenKind.Text, off: 0usize, len: 0usize, depth: 0usize }
+    let mut toks: [XmlToken; 8] = [empty_t; 8]
+    let doc = "<div id=\"a\">hi<!--c--><![CDATA[x]]><br/></div>"
+    let n = tokenize_xml(doc.as_bytes(), mut toks, 8usize).unwrap()
+    assert n == 6usize
+    let mut buf: [u8; 32] = [0u8; 32]
+    let m = decode_entities("&lt;a&amp;b&#x21;&gt;".as_bytes(), mut buf).unwrap()
+    assert m == 6usize && buf[0] == 60u8 && buf[2] == 38u8 && buf[4] == 33u8 && buf[5] == 62u8
+}
+
+test "enforces max depth and rejects unterminated comments" {
+    let empty_t = XmlToken { kind: TokenKind.Text, off: 0usize, len: 0usize, depth: 0usize }
+    let mut toks: [XmlToken; 8] = [empty_t; 8]
+    assert tokenize_xml("<a><b><c></c></b></a>".as_bytes(), mut toks, 2usize).is_err()
+    assert tokenize_xml("<!-- open".as_bytes(), mut toks, 4usize).is_err()
+}

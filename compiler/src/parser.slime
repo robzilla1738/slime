@@ -317,7 +317,7 @@ fn is_dot_cont(toks: [Token], p: Parser) -> bool {
 
 fn is_uncond_bin_cont(toks: [Token], p: Parser) -> bool {
     match cur_kind(toks, p) {
-        .AmpAmp => true, .Plus => true, .Star => true, .Slash => true,
+        .AmpAmp => true, .PipePipe => true, .Plus => true, .Star => true, .Slash => true,
         .Percent => true, .EqEq => true, .BangEq => true, .Lt => true,
         .LtEq => true, .Gt => true, .GtEq => true, .Amp => true,
         .Caret => true, .Shl => true, .Shr => true,
@@ -484,7 +484,7 @@ fn parse_type_params(toks: [Token], mut p: Parser) -> (u32, u32) {
                 let _ = parse_dotted_path(toks, mut p)
             }
         }
-        if !eat(toks, mut p, .Comma) { break }
+        if p.pending_gt || !eat(toks, mut p, .Comma) { break }
         if p.pos == before { let _ = bump_idx(toks, mut p) }
     }
     if !eat_type_gt(toks, mut p) {
@@ -504,8 +504,16 @@ fn parse_type_args(toks: [Token], mut p: Parser) -> (u32, u32) {
     let mut ids: Vec<u32> = Vec.new()
     while !check(toks, p, .Gt) && !check(toks, p, .Shr) && !p.pending_gt && !at_eof(toks, p) {
         let before = p.pos
-        ids.push(parse_type(toks, mut p))
-        if !eat(toks, mut p, .Comma) { break }
+        if check(toks, p, .Int) {
+            let ti = bump_idx(toks, mut p)
+            ids.push(push_ty(mut p, TyNode {
+                kind: .Named, name: toks[ti].text.clone(), args_start: 0u32, args_len: 0u32,
+                inner: NO_NODE, array_len: String.new(), start: toks[ti].start, end: toks[ti].end,
+            }))
+        } else {
+            ids.push(parse_type(toks, mut p))
+        }
+        if p.pending_gt || !eat(toks, mut p, .Comma) { break }
         if p.pos == before { let _ = bump_idx(toks, mut p) }
     }
     if !eat_type_gt(toks, mut p) {
@@ -803,6 +811,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
             let mut fnames: Vec<String> = Vec.new()
             while !check(toks, p, .RBrace) && !at_eof(toks, p) {
                 if eat(toks, mut p, .DotDot) { break }
+                let fm_mut = eat(toks, mut p, .Mut)
                 let fn_name = expect_ident_str(toks, mut p, " in struct pattern")
                 let fpat = if eat(toks, mut p, .Colon) {
                     parse_pattern(toks, mut p)
@@ -810,7 +819,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
                     let _pe = prev_end(toks, p)
                     let _cs = cur_start(toks, p)
                     push_pat(mut p, PatNode {
-                        kind: .Ident, name: fn_name.clone(), is_mut: false,
+                        kind: .Ident, name: fn_name.clone(), is_mut: fm_mut,
                         kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
                         start: _cs, end: _pe,
                     })
@@ -898,7 +907,15 @@ fn parse_call_args(toks: [Token], mut p: Parser) -> (u32, u32) {
         let a_start = cur_start(toks, p)
         let mut mode = ParamMode.Read
         if eat(toks, mut p, .Mut) { mode = .Mut }
-        else if eat(toks, mut p, .Take) { mode = .Take }
+        else if check(toks, p, .Take) {
+            let nk = peek_kind(toks, p, 1usize)
+            let is_mod = match nk {
+                .Ident => true, .SelfLower => true, .Take => true, .Test => true,
+                .LBracket => true,
+                _ => false,
+            }
+            if is_mod { let _ = bump_idx(toks, mut p); mode = .Take }
+        }
         let mut label = String.new()
         let is_labeled = match cur_kind(toks, p) {
             .Ident => match peek_kind(toks, p, 1usize) { .Colon => true, _ => false },
@@ -1281,7 +1298,7 @@ fn parse_primary_expr(toks: [Token], mut p: Parser, allow_struct_lit: bool) -> u
         .Ident => {
             let name = expect_ident_str(toks, mut p, "")
             let ns = name.as_str()
-            if ns == "par" && check(toks, p, .For) {
+            if (ns == "par" || ns == "comptime") && check(toks, p, .For) {
                 return parse_primary_expr(toks, mut p, allow_struct_lit)
             }
             if (ns == "tasks" || ns == "spawn" || ns == "scope") && !cur_nl(toks, p) {
@@ -1732,6 +1749,20 @@ fn parse_expr_bp(toks: [Token], mut p: Parser, min_bp: u8, allow_struct_lit: boo
                     continue
                 }
                 let _ = bump_idx(toks, mut p) // `.`
+                if check(toks, p, .LParen) {
+                    let _ = bump_idx(toks, mut p)
+                    let saved_d = p.delim_depth
+                    p.delim_depth += 1u32
+                    let _fexpr = parse_expr(toks, mut p, true)
+                    p.delim_depth = saved_d
+                    let _ = expect(toks, mut p, .RParen, " to close dynamic field access")
+                    let ls = p.ast.exprs[lhs.to_usize()].start
+                    let mut node = make_expr(.Field, ls, prev_end(toks, p))
+                    node.a = lhs
+                    node.b = _fexpr
+                    lhs = push_expr(mut p, node)
+                    continue
+                }
                 let field = expect_ident_str(toks, mut p, " after `.`")
                 let mut ts = 0u32
                 let mut tl = 0u32
@@ -2359,8 +2390,39 @@ fn parse_item(toks: [Token], mut p: Parser) -> u32 {
             } else {
                 name = expect_ident_str(toks, mut p, " for test name")
             }
+            let mut tp0 = 0u32
+            let mut tpl = 0u32
             if check(toks, p, .LParen) {
-                skip_attr_args(toks, mut p)
+                let saved_pos = p.pos
+                let _ = bump_idx(toks, mut p)
+                if check(toks, p, .Ident) && toks[cur_idx(p, toks.len())].text.as_str() == "forall" {
+                    let _ = bump_idx(toks, mut p)
+                    let mut tps: Vec<Param> = Vec.new()
+                    while !check(toks, p, .RParen) && !at_eof(toks, p) {
+                        let p_s = cur_start(toks, p)
+                        let pname = expect_ident_str(toks, mut p, " in forall test parameter")
+                        let pty = if eat(toks, mut p, .Colon) { parse_type(toks, mut p) } else { NO_NODE }
+                        tps.push(Param {
+                            mode: .Read, name: pname, ty: pty, is_self: false,
+                            start: p_s, end: prev_end(toks, p),
+                        })
+                        if !eat(toks, mut p, .Comma) { break }
+                    }
+                    let _ = expect(toks, mut p, .RParen, " to close forall header")
+                    tp0 = p.ast.params.len().to_u32()
+                    let mut qi = 0usize
+                    while qi < tps.len() {
+                        p.ast.params.push(Param {
+                            mode: tps[qi].mode, name: tps[qi].name.clone(), ty: tps[qi].ty,
+                            is_self: false, start: tps[qi].start, end: tps[qi].end,
+                        })
+                        qi += 1usize
+                    }
+                    tpl = tps.len().to_u32()
+                } else {
+                    p.pos = saved_pos
+                    skip_attr_args(toks, mut p)
+                }
             }
             if check(toks, p, .Ident) && toks[cur_idx(p, toks.len())].text.as_str() == "releases" {
                 let _ = bump_idx(toks, mut p)
@@ -2369,6 +2431,8 @@ fn parse_item(toks: [Token], mut p: Parser) -> u32 {
             let body = parse_block(toks, mut p)
             let mut it = make_item(.Test, is_pub, start)
             it.name = name
+            it.params_start = tp0
+            it.params_len = tpl
             it.body = body
             it.end = prev_end(toks, p)
             let id = p.ast.items.len().to_u32()

@@ -180,6 +180,7 @@ struct NagaLowerer<'a> {
     span_table: Vec<crate::ir::GpuSpan>,
     hlsl_cas_mode: bool,
     hlsl_cas_count: usize,
+    hlsl_split_struct_array_stores: bool,
     exact_importer: crate::exact::naga_import::ExactHelperImporter,
     exact_profile: crate::exact::ChipExactnessProfile,
 }
@@ -204,6 +205,7 @@ impl<'a> NagaLowerer<'a> {
             span_table: Vec::new(),
             hlsl_cas_mode: false,
             hlsl_cas_count: 0,
+            hlsl_split_struct_array_stores: false,
             exact_importer: crate::exact::naga_import::ExactHelperImporter::default(),
             exact_profile: crate::exact::ChipExactnessProfile::portable_exact(),
         }
@@ -1323,11 +1325,19 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 GpuStmt::Assign { target, value } => {
                     let ptr = self.lower_place_ptr(target, block)?;
                     let mut val = self.lower_expr_val(value, block)?;
-                    if self
-                        .infer_place_type(target)
-                        .is_ok_and(|t| is_f16_type(&t))
-                    {
+                    let target_ty = self.infer_place_type(target).ok();
+                    if target_ty.as_ref().is_some_and(is_f16_type) {
                         val = self.emit_quantize_f16(val, block);
+                    }
+                    if self.lowerer.hlsl_split_struct_array_stores
+                        && self.is_storage_rw_place(target)
+                    {
+                        if let Some(ref ty) = target_ty {
+                            if type_has_fixed_struct_array(self.lowerer.src, ty) {
+                                self.emit_hlsl_split_storage_store(ptr, val, ty, block)?;
+                                continue;
+                            }
+                        }
                     }
                     block.push(
                         Statement::Store {
@@ -1758,6 +1768,178 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             };
         }
         Ok(ty)
+    }
+
+    fn is_storage_rw_place(&self, place: &GpuPlace) -> bool {
+        let gid = match place.root {
+            GpuPlaceRoot::Global(gid) => Some(gid),
+            GpuPlaceRoot::Param(i) => self.storage_bindings.get(&i).copied(),
+            GpuPlaceRoot::Local(_) => None,
+        };
+        gid.and_then(|id| self.lowerer.src.globals.get(id.0 as usize))
+            .is_some_and(|g| g.space == GpuAddressSpace::StorageReadWrite)
+    }
+
+    /// Recursively decomposes `StorageReadWrite` stores containing fixed-size
+    /// arrays of structs so Naga 24's HLSL writer never hits
+    /// `write_value_type TypeInner::Struct` in `back/hlsl/storage.rs`.
+    fn emit_hlsl_split_storage_store(
+        &mut self,
+        ptr: Handle<Expression>,
+        val: Handle<Expression>,
+        ty: &GpuType,
+        block: &mut Block,
+    ) -> Result<(), GpuError> {
+        if !type_has_fixed_struct_array(self.lowerer.src, ty) {
+            block.push(
+                Statement::Store {
+                    pointer: ptr,
+                    value: val,
+                },
+                Span::UNDEFINED,
+            );
+            return Ok(());
+        }
+        match ty {
+            GpuType::Array { elem, len } => {
+                let arr_ty = self.lowerer.intern_type(ty, None)?;
+                let tmp_lv = self.func.local_variables.append(
+                    LocalVariable {
+                        name: None,
+                        ty: arr_ty,
+                        init: None,
+                    },
+                    Span::UNDEFINED,
+                );
+                let tmp_ptr = self.append_no_emit(Expression::LocalVariable(tmp_lv));
+                block.push(
+                    Statement::Store {
+                        pointer: tmp_ptr,
+                        value: val,
+                    },
+                    Span::UNDEFINED,
+                );
+                let u32_ty = self.lowerer.intern_scalar(GpuScalar::U32);
+                let idx_lv = self.func.local_variables.append(
+                    LocalVariable {
+                        name: None,
+                        ty: u32_ty,
+                        init: None,
+                    },
+                    Span::UNDEFINED,
+                );
+                let idx_ptr = self.append_no_emit(Expression::LocalVariable(idx_lv));
+                let zero = self.append_no_emit(Expression::Literal(Literal::U32(0)));
+                let one = self.append_no_emit(Expression::Literal(Literal::U32(1)));
+                let bound = self.append_no_emit(Expression::Literal(Literal::U32(*len)));
+                block.push(
+                    Statement::Store {
+                        pointer: idx_ptr,
+                        value: zero,
+                    },
+                    Span::UNDEFINED,
+                );
+                let mut body = Block::new();
+                let cur_idx = self.emit_expr(&mut body, Expression::Load { pointer: idx_ptr });
+                let cond = self.emit_expr(
+                    &mut body,
+                    Expression::Binary {
+                        op: BinaryOperator::GreaterEqual,
+                        left: cur_idx,
+                        right: bound,
+                    },
+                );
+                let mut brk = Block::new();
+                brk.push(Statement::Break, Span::UNDEFINED);
+                body.push(
+                    Statement::If {
+                        condition: cond,
+                        accept: brk,
+                        reject: Block::new(),
+                    },
+                    Span::UNDEFINED,
+                );
+                let dst_elem = self.emit_expr(
+                    &mut body,
+                    Expression::Access {
+                        base: ptr,
+                        index: cur_idx,
+                    },
+                );
+                let src_elem_ptr = self.emit_expr(
+                    &mut body,
+                    Expression::Access {
+                        base: tmp_ptr,
+                        index: cur_idx,
+                    },
+                );
+                let src_elem = self.emit_expr(&mut body, Expression::Load { pointer: src_elem_ptr });
+                self.emit_hlsl_split_storage_store(dst_elem, src_elem, elem, &mut body)?;
+                let mut continuing = Block::new();
+                let cont_idx = self.emit_expr(&mut continuing, Expression::Load { pointer: idx_ptr });
+                let next_idx = self.emit_expr(
+                    &mut continuing,
+                    Expression::Binary {
+                        op: BinaryOperator::Add,
+                        left: cont_idx,
+                        right: one,
+                    },
+                );
+                continuing.push(
+                    Statement::Store {
+                        pointer: idx_ptr,
+                        value: next_idx,
+                    },
+                    Span::UNDEFINED,
+                );
+                block.push(
+                    Statement::Loop {
+                        body,
+                        continuing,
+                        break_if: None,
+                    },
+                    Span::UNDEFINED,
+                );
+                Ok(())
+            }
+            GpuType::Struct(sid) => {
+                let fields: Vec<GpuType> = self
+                    .lowerer
+                    .src
+                    .structs
+                    .get(sid.0 as usize)
+                    .map(|s| s.fields.iter().map(|f| f.ty.clone()).collect())
+                    .unwrap_or_default();
+                for (fi, fty) in fields.into_iter().enumerate() {
+                    let sub_ptr = self.emit_expr(
+                        block,
+                        Expression::AccessIndex {
+                            base: ptr,
+                            index: fi as u32,
+                        },
+                    );
+                    let sub_val = self.emit_expr(
+                        block,
+                        Expression::AccessIndex {
+                            base: val,
+                            index: fi as u32,
+                        },
+                    );
+                    self.emit_hlsl_split_storage_store(sub_ptr, sub_val, &fty, block)?;
+                }
+                Ok(())
+            }
+            _ => {
+                block.push(
+                    Statement::Store {
+                        pointer: ptr,
+                        value: val,
+                    },
+                    Span::UNDEFINED,
+                );
+                Ok(())
+            }
+        }
     }
 
     fn lower_place_ptr(&mut self, place: &GpuPlace, block: &mut Block) -> Result<Handle<Expression>, GpuError> {
@@ -3783,31 +3965,36 @@ pub fn lower_and_emit(
         ..Default::default()
     };
     let mut hlsl = String::new();
-    let hlsl_entry_names = if module_has_compare_exchange(module) {
-        // Naga 24's HLSL backend lacks `InterlockedCompareExchange`; re-lower
-        // strictly for HLSL using a tracked compare temporary and rewrite the
-        // paired `InterlockedExchange` calls with balanced argument parsing.
-        let mut cas_lowerer = NagaLowerer::new(module);
-        cas_lowerer.hlsl_cas_mode = true;
+    let hlsl_has_cas = module_has_compare_exchange(module);
+    let hlsl_has_struct_arr_store = module_has_storage_struct_array_store(module);
+    let hlsl_entry_names = if hlsl_has_cas || hlsl_has_struct_arr_store {
+        // Re-lower strictly for HLSL when working around Naga 24 HLSL writer gaps:
+        // (1) missing `InterlockedCompareExchange`, (2) `write_value_type Struct`
+        // when storing fixed-size arrays of structs into `RWByteAddressBuffer`.
+        let mut hlsl_lowerer = NagaLowerer::new(module);
+        hlsl_lowerer.hlsl_cas_mode = hlsl_has_cas;
+        hlsl_lowerer.hlsl_split_struct_array_stores = hlsl_has_struct_arr_store;
         if let Some(ref prof) = options.exact_profile {
-            cas_lowerer.exact_profile = prof.clone();
+            hlsl_lowerer.exact_profile = prof.clone();
         }
-        cas_lowerer.lower_all()?;
-        let cas_count = cas_lowerer.hlsl_cas_count;
-        let cas_naga = cas_lowerer.naga;
-        let mut cas_validator = Validator::new(ValidationFlags::all(), options.capabilities);
+        hlsl_lowerer.lower_all()?;
+        let cas_count = hlsl_lowerer.hlsl_cas_count;
+        let hlsl_naga = hlsl_lowerer.naga;
+        let mut hlsl_validator = Validator::new(ValidationFlags::all(), options.capabilities);
         if options.capabilities.contains(Capabilities::SUBGROUP) {
-            cas_validator.subgroup_stages(naga::valid::ShaderStages::COMPUTE);
-            cas_validator.subgroup_operations(naga::valid::SubgroupOperationSet::all());
+            hlsl_validator.subgroup_stages(naga::valid::ShaderStages::COMPUTE);
+            hlsl_validator.subgroup_operations(naga::valid::SubgroupOperationSet::all());
         }
-        let cas_info = cas_validator.validate(&cas_naga).map_err(|e| {
-            GpuError::with_context(GpuErrorKind::BackendEmit, "hlsl-cas", format!("{:?}", e.as_inner()))
+        let hlsl_info = hlsl_validator.validate(&hlsl_naga).map_err(|e| {
+            GpuError::with_context(GpuErrorKind::BackendEmit, "hlsl-relower", format!("{:?}", e.as_inner()))
         })?;
         let mut hlsl_writer = naga::back::hlsl::Writer::new(&mut hlsl, &hlsl_opts);
         let hlsl_reflection = hlsl_writer
-            .write(&cas_naga, &cas_info, None)
+            .write(&hlsl_naga, &hlsl_info, None)
             .map_err(|e| GpuError::with_context(GpuErrorKind::BackendEmit, "hlsl", e.to_string()))?;
-        hlsl = rewrite_hlsl_compare_exchange(&hlsl, cas_count)?;
+        if hlsl_has_cas {
+            hlsl = rewrite_hlsl_compare_exchange(&hlsl, cas_count)?;
+        }
         hlsl_reflection
             .entry_point_names
             .into_iter()
@@ -4080,6 +4267,44 @@ fn decorate_spirv_no_contraction(words: &mut Vec<u32>) {
     if !extra.is_empty() {
         words.splice(at..at, extra);
     }
+}
+
+fn type_has_fixed_struct_array_inner(module: &GpuModule, ty: &GpuType, depth: u32) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    match ty {
+        GpuType::Array { elem, .. } => {
+            matches!(elem.as_ref(), GpuType::Struct(_))
+                || type_has_fixed_struct_array_inner(module, elem, depth + 1)
+        }
+        GpuType::Struct(sid) => module
+            .structs
+            .get(sid.0 as usize)
+            .is_some_and(|s| {
+                s.fields
+                    .iter()
+                    .any(|f| type_has_fixed_struct_array_inner(module, &f.ty, depth + 1))
+            }),
+        _ => false,
+    }
+}
+
+fn type_has_fixed_struct_array(module: &GpuModule, ty: &GpuType) -> bool {
+    type_has_fixed_struct_array_inner(module, ty, 0)
+}
+
+fn module_has_storage_struct_array_store(module: &GpuModule) -> bool {
+    module.globals.iter().any(|g| {
+        if g.space != GpuAddressSpace::StorageReadWrite {
+            return false;
+        }
+        let elem = match &g.ty {
+            GpuType::RuntimeArray { elem } => elem.as_ref(),
+            other => other,
+        };
+        type_has_fixed_struct_array(module, elem)
+    })
 }
 
 fn hlsl_float_type_prefix(trimmed: &str) -> Option<&'static str> {

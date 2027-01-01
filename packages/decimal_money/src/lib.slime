@@ -1,0 +1,200 @@
+//! Overflow-checked fixed-scale decimal & currency math with half-even rounding (zero grants, no `trusted`).
+
+@copy
+pub enum MoneyError {
+    Overflow,
+    DivisionByZero,
+    CurrencyMismatch,
+    ScaleMismatch,
+    BadFormat,
+    BufferFull,
+}
+
+@copy
+pub struct Money {
+    pub units: i64,
+    pub scale: u8,
+    pub currency: u32,
+}
+
+@no_alloc
+fn checked_add_i64(a: i64, b: i64) -> Result<i64, MoneyError> {
+    if b > 0i64 && a > 9223372036854775807i64 - b { return Err(MoneyError.Overflow) }
+    if b < 0i64 && a < (-9223372036854775807i64 - 1i64) - b { return Err(MoneyError.Overflow) }
+    Ok(a + b)
+}
+
+@no_alloc
+fn checked_sub_i64(a: i64, b: i64) -> Result<i64, MoneyError> {
+    if b < 0i64 && a > 9223372036854775807i64 + b { return Err(MoneyError.Overflow) }
+    if b > 0i64 && a < (-9223372036854775807i64 - 1i64) + b { return Err(MoneyError.Overflow) }
+    Ok(a - b)
+}
+
+@no_alloc
+pub fn money_add(a: Money, b: Money) -> Result<Money, MoneyError> {
+    if a.currency != b.currency { return Err(MoneyError.CurrencyMismatch) }
+    if a.scale != b.scale { return Err(MoneyError.ScaleMismatch) }
+    Ok(Money { units: checked_add_i64(a.units, b.units)?, scale: a.scale, currency: a.currency })
+}
+
+@no_alloc
+pub fn money_sub(a: Money, b: Money) -> Result<Money, MoneyError> {
+    if a.currency != b.currency { return Err(MoneyError.CurrencyMismatch) }
+    if a.scale != b.scale { return Err(MoneyError.ScaleMismatch) }
+    Ok(Money { units: checked_sub_i64(a.units, b.units)?, scale: a.scale, currency: a.currency })
+}
+
+@no_alloc
+fn abs_u64(v: i64) -> u64 {
+    let min_i64 = -9223372036854775807i64 - 1i64
+    if v == min_i64 { 9223372036854775808u64 }
+    else if v < 0i64 { (0i64 - v).to_u64() }
+    else { v.to_u64() }
+}
+
+/// Computes `round_half_even(num / den)` without float error or `i64::MIN` traps.
+@no_alloc
+pub fn div_round_half_even(num: i64, den: i64) -> Result<i64, MoneyError> {
+    let min_i64 = -9223372036854775807i64 - 1i64
+    if den == 0i64 { return Err(MoneyError.DivisionByZero) }
+    if num == min_i64 && den == -1i64 { return Err(MoneyError.Overflow) }
+    let q = num / den
+    let r = num % den
+    let abs_r = abs_u64(r)
+    let abs_d = abs_u64(den)
+    let half_d = abs_d >> 1u32
+    let same_sign = (num >= 0i64) == (den >= 0i64)
+    let bump = if abs_r > half_d {
+        true
+    } else if abs_r == half_d && (abs_d & 1u64) == 0u64 {
+        (q & 1i64) != 0i64
+    } else {
+        false
+    }
+    if bump {
+        checked_add_i64(q, if same_sign { 1i64 } else { -1i64 })
+    } else {
+        Ok(q)
+    }
+}
+
+/// Splits `total` evenly across `out.len()` buckets, distributing remainder pennies without loss.
+@no_alloc
+pub fn money_allocate(total: Money, mut out: [i64]) -> Result<i64, MoneyError> {
+    let n = (out.len()).to_i64()
+    if n == 0i64 { return Err(MoneyError.DivisionByZero) }
+    let base = total.units / n
+    let rem = total.units % n
+    let step = if rem < 0i64 { -1i64 } else { 1i64 }
+    let abs_rem = if rem < 0i64 { 0i64 - rem } else { rem }
+    let mut sum = 0i64
+    for i in 0usize..out.len() {
+        let extra = if ((i).to_i64()) < abs_rem { step } else { 0i64 }
+        out[i] = base + extra
+        sum = sum + out[i]
+    }
+    Ok(sum)
+}
+
+@no_alloc
+pub fn parse_decimal(src: [u8], scale: u8) -> Result<i64, MoneyError> {
+    if src.len() == 0usize { return Err(MoneyError.BadFormat) }
+    let mut i = 0usize
+    let mut neg = false
+    if src[0] == 45u8 { neg = true; i = 1usize }
+    else if src[0] == 43u8 { i = 1usize }
+    if i >= src.len() { return Err(MoneyError.BadFormat) }
+    let mut acc = 0i64
+    let mut seen_dot = false
+    let mut frac_digits = 0u8
+    let mut digits = 0usize
+    while i < src.len() {
+        let b = src[i]
+        if b == 46u8 {
+            if seen_dot { return Err(MoneyError.BadFormat) }
+            seen_dot = true
+        } else if b >= 48u8 && b <= 57u8 {
+            if seen_dot {
+                if frac_digits >= scale { return Err(MoneyError.BadFormat) }
+                frac_digits = frac_digits + 1u8
+            }
+            let d = (b - 48u8).to_i64()
+            let max_last = if neg { 8i64 } else { 7i64 }
+            if acc > 922337203685477580i64 || (acc == 922337203685477580i64 && d > max_last) {
+                return Err(MoneyError.Overflow)
+            }
+            if acc == 922337203685477580i64 && d == 8i64 && neg {
+                if i + 1usize != src.len() || frac_digits != scale {
+                    return Err(MoneyError.Overflow)
+                }
+                return Ok(-9223372036854775807i64 - 1i64)
+            }
+            acc = acc * 10i64 + d
+            digits = digits + 1usize
+        } else {
+            return Err(MoneyError.BadFormat)
+        }
+        i = i + 1usize
+    }
+    if digits == 0usize { return Err(MoneyError.BadFormat) }
+    while frac_digits < scale {
+        if acc > 922337203685477580i64 { return Err(MoneyError.Overflow) }
+        acc = acc * 10i64
+        frac_digits = frac_digits + 1u8
+    }
+    Ok(if neg { 0i64 - acc } else { acc })
+}
+
+@no_alloc
+pub fn format_decimal(units: i64, scale: u8, mut out: [u8]) -> Result<usize, MoneyError> {
+    if scale > 18u8 { return Err(MoneyError.ScaleMismatch) }
+    let neg = units < 0i64
+    let mut mag = abs_u64(units)
+    let mut tmp: [u8; 32] = [0u8; 32]
+    let mut len = 0usize
+    while mag > 0u64 || len <= ((scale).to_usize()) {
+        if scale > 0u8 && len == ((scale).to_usize()) {
+            tmp[len] = 46u8
+            len = len + 1usize
+        }
+        tmp[len] = 48u8 + (mag % 10u64).to_u8()
+        mag = mag / 10u64
+        len = len + 1usize
+    }
+    let total = len + (if neg { 1usize } else { 0usize })
+    if total > out.len() { return Err(MoneyError.BufferFull) }
+    let mut pos = 0usize
+    if neg { out[0] = 45u8; pos = 1usize }
+    for i in 0usize..len {
+        out[pos + i] = tmp[len - 1usize - i]
+    }
+    Ok(total)
+}
+
+test "exact currency math, banker's rounding, and penny allocation" {
+    let usd = 840u32
+    let a = Money { units: parse_decimal("12.50".as_bytes(), 2u8).unwrap(), scale: 2u8, currency: usd }
+    let b = Money { units: parse_decimal("0.50".as_bytes(), 2u8).unwrap(), scale: 2u8, currency: usd }
+    assert money_add(a, b).unwrap().units == 1300i64
+    assert div_round_half_even(5i64, 2i64).unwrap() == 2i64
+    assert div_round_half_even(7i64, 2i64).unwrap() == 4i64
+    let mut parts: [i64; 3] = [0i64; 3]
+    assert money_allocate(Money { units: 100i64, scale: 2u8, currency: usd }, mut parts).unwrap() == 100i64
+    assert parts[0] == 34i64 && parts[1] == 33i64 && parts[2] == 33i64
+}
+
+test "rejects currency mismatch and overflow" {
+    let usd = Money { units: 100i64, scale: 2u8, currency: 840u32 }
+    let eur = Money { units: 100i64, scale: 2u8, currency: 978u32 }
+    assert money_add(usd, eur).is_err()
+    assert div_round_half_even(1i64, 0i64).is_err()
+    let min_i64 = -9223372036854775807i64 - 1i64
+    assert div_round_half_even(1i64, min_i64).unwrap() == 0i64
+    assert div_round_half_even(min_i64, -1i64).is_err()
+    assert parse_decimal("9223372036854775808".as_bytes(), 0u8).is_err()
+    assert parse_decimal("-9223372036854775808".as_bytes(), 0u8).unwrap() == min_i64
+    let mut buf: [u8; 32] = [0u8; 32]
+    assert format_decimal(min_i64, 2u8, mut buf).unwrap() == 21usize
+    assert format_decimal(1i64, 32u8, mut buf).is_err()
+}
