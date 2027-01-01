@@ -1655,3 +1655,21 @@ time slime test packages/media --offline --no-record --json
 ```
 
 37 displayed pictures matched libdav1d exactly in 2.18 s. Three quantized streams at different qualities and speeds carry signed deltas and reuse saved maps. An independent rewrite changes four filter channels on every segment in one keyframe and produces different pixels that also match libdav1d. All four truncations failed without replacing output. Prior tiled, bidirectional and lossless comparisons passed in 1.43 s, 9.08 s and 2.06 s. The 25 VM tests include every legal predictor and alphabet size (3.83 s). Native build 50.60 s, driver 4,351,576 bytes (+33,392 over 714d85d4). Segment state uses one byte per padded 4×4 cell for the tile and each saved map, with at most eight reference slots. Temporal ID updates and mixed lossless blocks still need independent streams. Forced references, segment skip and global-motion flags, high bit depth, hardware, fuzz and throughput qualification remain open.
+
+### Live WebM cluster boundaries
+
+Proof b2cd8d61 and implementation d3bcc1db. macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, libvpx, libopus and FFmpeg 9.1. A nonseekable recording with 13 finite clusters passed on the previous reader. Changing the same clusters to stream until the next sibling returned 1268. Probe and decode now scan complete child headers up to the configured chunk limit, without searching compressed payload bytes for a marker.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_webm_live.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9_webm.py "$MCLI"
+time python3 -B packages/media/tests/test_webm_opus.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_containers.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+All-open and mixed recordings matched the finite control for 14 VP9 frames and 48,000 Opus samples. Probe reported all 13 clusters despite a sibling Tags element and embedded Cluster and Segment IDs inside Void. Three invalid streams failed on both audio and video without overwriting the prior output. All eight unknown-length widths were exercised (1.04 s). VP9, Opus and AV1 controls passed in 0.58, 0.64 and 0.65 s. 26 VM tests passed including exact chunk budget boundaries in 3.89 s. Native build 45.73 s, driver 4,351,704 bytes (+128 over 5afbba3c). The input must be available as a complete byte slice. This does not add incremental network I/O, video lacing, encrypted tracks or resolution changes.
