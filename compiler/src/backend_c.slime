@@ -6,7 +6,7 @@
 
 use crate.instantiate.{concrete_type, const_argument, dispatch, specialize_type}
 use crate.reflection.{Descriptor, expand_schema, projection, property}
-use crate.token.{IntBase, strip_underscores}
+use crate.token.{IntBase, strip_underscores, wide_magnitude}
 use crate.ast.{
     nominal_name, type_key,
     AssignOp, Ast, BlockNode, ExprKind, ItemKind, ItemNode, NO_NODE,
@@ -142,7 +142,7 @@ fn norm_ty(t: str) -> String {
 
 fn mangle_ty(t: str) -> String {
     if t == "()" || t.len() == 0usize { return String.from("unit") }
-    if t == "bool" || t == "u8" || t == "u16" || t == "u32" || t == "u64" ||
+    if t == "bool" || t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "u128" ||
        t == "i8" || t == "i16" || t == "i32" || t == "i64" ||
        t == "usize" || t == "isize" || t == "f32" || t == "f64" ||
        t == "char" || t == "str" || t == "String" || t == "IoError" {
@@ -218,6 +218,7 @@ fn c_ty(t: str) -> String {
     if t == "u8" { return String.from("uint8_t") }
     if t == "u16" { return String.from("uint16_t") }
     if t == "u32" { return String.from("uint32_t") }
+    if t == "u128" { return String.from("slime_u128") }
     if t == "u64" { return String.from("uint64_t") }
     if t == "i8" { return String.from("int8_t") }
     if t == "i16" { return String.from("int16_t") }
@@ -367,6 +368,19 @@ fn c_str_lit(s: str) -> String {
 }
 
 fn c_int_lit(base: IntBase, txt: str, suf: str) -> String {
+    if suf == "u128" {
+        match wide_magnitude(base, txt) {
+            Some(value) => {
+                let mut o = String.from("(((slime_u128)")
+                o.push_u64_dec((value >> 64u32).to_u64())
+                o.push_str("ULL << 64) | ")
+                o.push_u64_dec((value & 18446744073709551615u128).to_u64())
+                o.push_str("ULL)")
+                return o
+            }
+            None => return String.from("SLIME_INVALID_U128"),
+        }
+    }
     let clean = strip_underscores(txt)
     let mut o = String.new()
     if suf == "u64" || suf == "usize" || suf == "u32" || suf == "u16" || suf == "u8" {
@@ -1294,6 +1308,8 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             if m == "to_u8" { return String.from("u8") }
             if m == "to_u16" { return String.from("u16") }
             if m == "to_u32" { return String.from("u32") }
+            if m == "to_u128" { return String.from("u128") }
+            if m == "to_bits" || m == "from_bits" { return cg.checked.expr_types[cg.mod_off + eu].clone() }
             if m == "to_u64" { return String.from("u64") }
             if m == "to_usize" { return String.from("usize") }
             if m == "to_i8" { return String.from("i8") }
@@ -2123,19 +2139,19 @@ fn emit_bin_op_c(op: u32, l: str, r: str, lt: str, rt: str) -> String {
     if op == 11u32 { let mut o = String.from("("); o.push_str(l); o.push_str(" << "); o.push_str(r); o.push_str(")"); return o }
     if op == 12u32 { let mut o = String.from("("); o.push_str(l); o.push_str(" >> "); o.push_str(r); o.push_str(")"); return o }
     if op == 13u32 {
-        if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" {
+        if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "u128" || ty == "usize" {
             let mut o = String.from("slime_add_"); o.push_str(ty); o.push_str("("); o.push_str(l); o.push_str(", "); o.push_str(r); o.push_str(")"); return o
         }
         let mut o = String.from("("); o.push_str(l); o.push_str(" + "); o.push_str(r); o.push_str(")"); return o
     }
     if op == 14u32 {
-        if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" {
+        if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "u128" || ty == "usize" {
             let mut o = String.from("slime_sub_"); o.push_str(ty); o.push_str("("); o.push_str(l); o.push_str(", "); o.push_str(r); o.push_str(")"); return o
         }
         let mut o = String.from("("); o.push_str(l); o.push_str(" - "); o.push_str(r); o.push_str(")"); return o
     }
     if op == 15u32 {
-        if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" {
+        if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "u128" || ty == "usize" {
             let mut o = String.from("slime_mul_"); o.push_str(ty); o.push_str("("); o.push_str(l); o.push_str(", "); o.push_str(r); o.push_str(")"); return o
         }
         let mut o = String.from("("); o.push_str(l); o.push_str(" * "); o.push_str(r); o.push_str(")"); return o
@@ -2185,7 +2201,10 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
     let ell = ast.exprs[eu].list_len
 
     match ek {
-        .Int => c_int_lit(ebase, etext.as_str(), esuf.as_str()),
+        .Int => {
+            let suffix = if esuf.len() == 0usize && cg.checked.expr_types[cg.mod_off + eu] == "u128" { "u128" } else { esuf.as_str() }
+            c_int_lit(ebase, etext.as_str(), suffix)
+        }
         .Float => c_float_lit(etext.as_str(), esuf.as_str() == "f32" || (esuf.len() == 0usize && expected == "f32")),
         .Bool => if ebool { String.from("true") } else { String.from("false") },
         .Str => c_str_lit(etext.as_str()),
@@ -2955,6 +2974,9 @@ fn print_value(fnm: str, at: str, av: str) -> String {
         line.push_str("slime_println_bool(")
         line.push_str(av)
         line.push_str(");\n")
+    } else if at == "u128" {
+        line.push_str("slime_print_u128("); line.push_str(av)
+        line.push_str(if fnm == "println" { ", true);\n" } else { ", false);\n" })
     } else if at.starts_with("u") {
         line.push_str("slime_println_u64((uint64_t)(")
         line.push_str(av)
@@ -3264,6 +3286,22 @@ fn emit_wrapped(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, source: 
 
 fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str, els: u32, ell: u32, expected: str) -> String {
     let bt = infer_ty(prog, ast, cg, ea, "unknown")
+    if m == "from_bits" && ell == 1u32 && match ast.exprs[ea.to_usize()].kind { .Path => true, _ => false } {
+        let ns = ast.exprs[ea.to_usize()].text.clone()
+        if ns == "f32" || ns == "f64" {
+            let hint = if ns == "f32" { "u32" } else { "u64" }
+            let arg = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, hint)
+            let mut call = String.from(if ns == "f32" { "slime_f32_from_bits(" } else { "slime_f64_from_bits(" })
+            call.push_str(arg.as_str()); call.push_str(")")
+            return call
+        }
+    }
+    if m == "to_bits" && (bt == "f32" || bt == "f64") && ell == 0u32 {
+        let recv = emit_expr(prog, ast, mut cg, ea, bt.as_str())
+        let mut call = String.from(if bt == "f32" { "slime_f32_bits(" } else { "slime_f64_bits(" })
+        call.push_str(recv.as_str()); call.push_str(")")
+        return call
+    }
     if arithmetic_method(bt.as_str(), m) && ell == 1u32 {
         let recv = emit_expr(prog, ast, mut cg, ea, bt.as_str())
         let lhs = save_value(mut cg, bt.as_str(), recv.as_str())

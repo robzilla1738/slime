@@ -162,6 +162,10 @@ static void *slime_xrealloc(void *ptr, size_t n) {
 #define slime_max_int(x,y) ((x) > (y) ? (x) : (y))
 #define slime_clamp_int(x,lo,hi) ((x) < (lo) ? (lo) : (x) > (hi) ? (hi) : (x))
 
+/* Clang and GCC provide the full-width integer used by Slime's u128.
+ * Keep both limbs through checked casts and shifts. */
+typedef unsigned __int128 slime_u128;
+
 /* The overflow intrinsics store the low bits even when the exact result
  * is out of range. Wrapping consumes those bits, checked consumes the flag
  * and saturating selects a bound by the sign of the exact result. */
@@ -198,6 +202,7 @@ SLIME_UNSIGNED_METHODS(u16, uint16_t, UINT16_MAX)
 SLIME_UNSIGNED_METHODS(u32, uint32_t, UINT32_MAX)
 SLIME_UNSIGNED_METHODS(u64, uint64_t, UINT64_MAX)
 SLIME_UNSIGNED_METHODS(usize, size_t, SIZE_MAX)
+SLIME_UNSIGNED_METHODS(u128, slime_u128, ~(slime_u128)0)
 #undef SLIME_SIGNED_METHODS
 #undef SLIME_UNSIGNED_METHODS
 #undef SLIME_NUMERIC_METHODS
@@ -341,6 +346,34 @@ static inline size_t slime_mul_usize(size_t a, size_t b) {
     size_t r; if (__builtin_mul_overflow(a, b, &r)) slime_trap("usize mul overflow"); return r;
 }
 
+static inline slime_u128 slime_add_u128(slime_u128 x, slime_u128 y) {
+    slime_u128 r;
+    if (__builtin_add_overflow(x, y, &r)) slime_trap("u128 add overflow");
+    return r;
+}
+static inline slime_u128 slime_sub_u128(slime_u128 x, slime_u128 y) {
+    slime_u128 r;
+    if (__builtin_sub_overflow(x, y, &r)) slime_trap("u128 sub overflow");
+    return r;
+}
+static inline slime_u128 slime_mul_u128(slime_u128 x, slime_u128 y) {
+    slime_u128 r;
+    if (__builtin_mul_overflow(x, y, &r)) slime_trap("u128 mul overflow");
+    return r;
+}
+static inline uint64_t slime_f64_bits(double x) {
+    uint64_t u; memcpy(&u, &x, sizeof(u)); return u;
+}
+static inline uint32_t slime_f32_bits(float x) {
+    uint32_t u; memcpy(&u, &x, sizeof(u)); return u;
+}
+static inline double slime_f64_from_bits(uint64_t u) {
+    double x; memcpy(&x, &u, sizeof(x)); return x;
+}
+static inline float slime_f32_from_bits(uint32_t u) {
+    float x; memcpy(&x, &u, sizeof(x)); return x;
+}
+
 #define SLIME_UNSIGNED_OPS(name, type)                                        \
     static inline type slime_div_##name(type x, type y) {                    \
         if (!y) slime_trap(#name " divide by zero");                         \
@@ -350,11 +383,11 @@ static inline size_t slime_mul_usize(size_t a, size_t b) {
         if (!y) slime_trap(#name " remainder by zero");                      \
         return x % y;                                                       \
     }                                                                       \
-    static inline type slime_shl_##name(type x, uint64_t y) {                \
+    static inline type slime_shl_##name(type x, slime_u128 y) {                \
         if (y >= CHAR_BIT * sizeof(type)) slime_trap(#name " shift overflow"); \
-        return (type)((uint64_t)x << y);                                    \
+        return (type)((slime_u128)x << y);                                    \
     }                                                                       \
-    static inline type slime_shr_##name(type x, uint64_t y) {                \
+    static inline type slime_shr_##name(type x, slime_u128 y) {                \
         if (y >= CHAR_BIT * sizeof(type)) slime_trap(#name " shift overflow"); \
         return x >> y;                                                      \
     }
@@ -362,6 +395,7 @@ SLIME_UNSIGNED_OPS(u8, uint8_t)
 SLIME_UNSIGNED_OPS(u16, uint16_t)
 SLIME_UNSIGNED_OPS(u32, uint32_t)
 SLIME_UNSIGNED_OPS(u64, uint64_t)
+SLIME_UNSIGNED_OPS(u128, slime_u128)
 SLIME_UNSIGNED_OPS(usize, size_t)
 
 /* Integer overflow builtins check the mathematical value before truncation.
@@ -372,7 +406,7 @@ SLIME_UNSIGNED_OPS(usize, size_t)
         if (__builtin_add_overflow(x, 0, &out)) slime_trap(#name " cast overflow"); \
         return out;                                                            \
     }                                                                          \
-    static inline type slime_cast_##name##_unsigned(uint64_t x) {               \
+    static inline type slime_cast_##name##_unsigned(slime_u128 x) {               \
         type out;                                                              \
         if (__builtin_add_overflow(x, 0, &out)) slime_trap(#name " cast overflow"); \
         return out;                                                            \
@@ -392,11 +426,13 @@ SLIME_CASTS(u8, uint8_t, 0, UINT8_MAX)
 SLIME_CASTS(u16, uint16_t, 0, UINT16_MAX)
 SLIME_CASTS(u32, uint32_t, 0, UINT32_MAX)
 SLIME_CASTS(u64, uint64_t, 0, UINT64_MAX)
+SLIME_CASTS(u128, slime_u128, 0, ~(slime_u128)0)
 SLIME_CASTS(usize, size_t, 0, SIZE_MAX)
 
 /* _Generic's controlling expression is unevaluated. Unary + promotes smaller
  * integer types, so no typedef aliases can produce duplicate associations. */
 #define SLIME_CAST(name, x) _Generic(+(x),                      \
+    slime_u128: slime_cast_##name##_unsigned,                    \
     unsigned int: slime_cast_##name##_unsigned,                  \
     unsigned long: slime_cast_##name##_unsigned,                 \
     unsigned long long: slime_cast_##name##_unsigned,            \
@@ -682,6 +718,13 @@ static inline void slime_eprintln_str(slime_str s) {
     fputc('\n', stderr);
 }
 static inline void slime_println_i64(int64_t v) { printf("%" PRId64 "\n", v); }
+static inline void slime_print_u128(slime_u128 v, bool newline) {
+    char digits[39];
+    size_t n = 0;
+    do { digits[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (n) putchar(digits[--n]);
+    if (newline) putchar('\n');
+}
 static inline void slime_println_u64(uint64_t v) { printf("%" PRIu64 "\n", v); }
 static inline void slime_println_bool(bool v) { puts(v ? "true" : "false"); }
 

@@ -4,7 +4,7 @@
 //! `Result<T, E>`, `Map<K, V>`, `Set<T>`, `String`/`str`, `impl` methods,
 //! and capability calls (`Fs`, `Process`, `Console`, `Stdio`).
 
-use crate.token.{Diag, IntBase, diag_new, unsigned_magnitude}
+use crate.token.{Diag, IntBase, diag_new, unsigned_magnitude, wide_magnitude}
 use crate.ast.{
     nominal_name, type_key,
     Ast, ExprKind, ItemKind, NO_NODE, ParamMode, PatKind, StmtKind, TyKind,
@@ -1108,7 +1108,7 @@ fn uses_local(ast: Ast, ctx: CheckCtx, eid: u32) -> bool {
 }
 
 pub fn arithmetic_method(ty: str, method: str) -> bool {
-    bits(ty) > 0u32 && arithmetic_op(method) > 0u32
+    (ty == "u128" || bits(ty) > 0u32) && arithmetic_op(method) > 0u32
 }
 
 pub fn float_method(ty: str, method: str) -> bool {
@@ -1137,6 +1137,9 @@ fn builtin_method_ret(recv: str, method: str) -> Option<String> {
     if method == "to_u8" { return Some(String.from("u8")) }
     if method == "to_u16" { return Some(String.from("u16")) }
     if method == "to_u32" { return Some(String.from("u32")) }
+    if method == "to_u128" { return Some(String.from("u128")) }
+    if method == "to_bits" && recv == "f32" { return Some(String.from("u32")) }
+    if method == "to_bits" && recv == "f64" { return Some(String.from("u64")) }
     if method == "to_u64" { return Some(String.from("u64")) }
     if method == "to_usize" { return Some(String.from("usize")) }
     if method == "to_i8" { return Some(String.from("i8")) }
@@ -1468,7 +1471,16 @@ fn descriptor_property(variant: bool, key: str) -> Option<String> {
 }
 
 fn integer_fits(ty: str, base: IntBase, text: str, negative: bool) -> bool {
-    if ty == "u128" || ty == "i128" { return true }
+    if ty == "u128" || ty == "i128" {
+        return match wide_magnitude(base, text) {
+            Some(n) => {
+                if ty == "u128" { return !negative || n == 0u128 }
+                let sign = 1u128 << 127u32
+                if negative { n <= sign } else { n < sign }
+            }
+            None => false,
+        }
+    }
     match unsigned_magnitude(base, text) {
         Some(value) => ready(checked(ty, value, negative)), None => false,
     }
@@ -1613,7 +1625,11 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
         }
         .Binary => {
             let lt = check_expr(prog, ast, mut ctx, ea, expected)
-            let rt = check_expr(prog, ast, mut ctx, eb, lt.as_str())
+            let wide_shift = lt == "u128" && (eu32 == 11u32 || eu32 == 12u32)
+            let rt = check_expr(prog, ast, mut ctx, eb, if wide_shift { "u32" } else { lt.as_str() })
+            if wide_shift && rt != "unknown" && rt != "u32" {
+                ctx.diags.push(diag_new("E0301", "expected u32 shift count", est, een))
+            }
             if eu32 <= 7u32 { ty = String.from("bool") }
             else if eu32 == 11u32 || eu32 == 12u32 {
                 if !is_int_ty(lt.as_str()) && lt.as_str() != "unknown" {
@@ -1779,7 +1795,15 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     ty = match lookup_method_sig(prog, ns.as_str(), m) {
                         Some(rt) => rt,
                         None => {
-                            if m == "from_bits" && is_float_ty(ns.as_str()) { ns.clone() } else { String.from("unknown") }
+                            if m == "from_bits" && (ns == "f32" || ns == "f64") {
+                                let target = if ns == "f32" { "u32" } else { "u64" }
+                                if ell != 1u32 {
+                                    ctx.diags.push(diag_new("E0309", "from_bits requires one argument", est, een))
+                                } else if !tys_compatible(prog, target, arg_tys[0usize].as_str()) {
+                                    ctx.diags.push(diag_new("E0304", "from_bits requires unsigned bits of the same width", est, een))
+                                }
+                                ns.clone()
+                            } else { String.from("unknown") }
                         }
                     }
                 }
@@ -1825,6 +1849,12 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     return ty
                 }
                 None => {}
+            }
+            if base_ty == "u128" && (m == "to_f32" || m == "to_f64") {
+                ctx.diags.push(diag_new("E0323", "unsupported 128-bit floating conversion", est, een))
+            }
+            if (m == "to_bits" || m == "to_u128") && ell != 0u32 {
+                ctx.diags.push(diag_new("E0309", "conversion takes no arguments", est, een))
             }
             if arithmetic || float_method(base_ty.as_str(), m) {
                 let arity = if arithmetic { 1u32 } else { math_arity(m) - 1u32 }
