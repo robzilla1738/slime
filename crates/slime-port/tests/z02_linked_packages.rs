@@ -2894,3 +2894,290 @@ test "unselected branch does not allocate" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_fallible_visitors() {
+    let source = r#"namespace fallible_visitors
+pub struct Stop { pub at:u32 }
+pub fn visit(row:[u32], f:|u32| -> () fails E) fails E {
+    for n in row { f(n)? }
+}
+pub fn stop(n:u32) fails { Stop } {
+    if n == 5u32 { fail Stop { at:n } }
+}
+test "callback failure propagates after one successful element" {
+    let seen:Vec<u32> = Vec.new<u32>()
+    visit([2u32,5u32,9u32], |n| { seen.push(n) })
+    assert seen.len() == 3u64
+    let got = try visit([2u32,5u32,9u32], |n| { stop(n)? })
+    assert got is .Err(_)
+}
+"#;
+    let dir = source_tree(
+        "fallible_visitors",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"fallible_visitors\", caps: [] }\n",
+            ),
+            ("fallible_visitors.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_bit_vectors() {
+    let source = r#"namespace bit_vectors
+pub fn edge_count(input:[u8]) -> u32 {
+    let cells = std.simd.u8x16.load(input, 0u64)
+    let prev = std.simd.u8x16.alignr(std.simd.u8x16.splat(0u8), cells, 15u32)
+    let leading = cells & ~((cells << std.simd.u8x16.splat(1u8)) | (prev >> std.simd.u8x16.splat(7u8)))
+    let acc = std.simd.u8x16.udot(std.simd.u32x4.splat(0u32), std.simd.u8x16.popcount(leading), std.simd.u8x16.splat(1u8))
+    std.simd.u32x4.reduce_add(acc)
+}
+test "run starts and high mask" {
+    let bytes:[u8; 64]=[0u8; 64]
+    bytes[0] = 128u8
+    bytes[1] = 7u8
+    bytes[15] = 9u8
+    bytes[63] = 128u8
+    assert edge_count(bytes) == 3u32
+    let x=std.simd.u8x64.load(bytes,0u64)
+    let z=std.simd.u8x64.splat(0u8)
+    assert (x != z).bitmask() == 9223372036854808579u64
+    let d = std.simd.u8x32.usdot(std.simd.i32x8.splat(0i32),std.simd.u8x32.splat(127u8),std.simd.i8x32.splat(-2i8))
+    assert std.simd.i32x8.reduce_add(d) == -8128i32
+    let words = std.simd.u16x16.load(bytes, 0u64)
+    assert std.simd.u16x16.reduce_add(words) == 4224u16
+}
+"#;
+    let dir = source_tree(
+        "bit_vectors",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"bit_vectors\", caps: [] }\n",
+            ),
+            ("bit_vectors.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_canonical_words() {
+    let source = r#"namespace canonical_words
+pub fn make(raw:u64) -> std.BitSet {
+    let bits=std.BitSet.new()
+    assert bits.set(raw)
+    assert bits.set(raw)
+    bits
+}
+test "trimming, upper limits and unequal word counts" {
+    let a=make(129u64)
+    let b=make(3u64)
+    assert !a.set(std.BitSet.MAX_BITS)
+    assert a.word_len()==3u64
+    assert a.len()==1u64
+    assert a.words()[2]==2u64
+    let both=std.BitSet.union(a,b)
+    assert both.get(129u64) && both.get(3u64)
+    assert std.BitSet.is_subset(a,both)
+    assert std.BitSet.is_disjoint(a,b)
+    assert std.BitSet.difference(both,a) == b
+    assert std.BitSet.intersection(a,b).is_empty()
+    assert std.BitSet.symmetric_difference(both,b) == a
+    let vals=Vec.filled(6u64,0u64)
+    vals[2]=2u64
+    let assert .Some(trimmed)=std.BitSet.from_words(move vals)
+    assert trimmed == a
+}
+"#;
+    let dir = source_tree(
+        "canonical_words",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"canonical_words\", caps: [] }\n",
+            ),
+            ("canonical_words.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_overlap_words() {
+    let source = r#"namespace overlap_words
+pub enum Item { No, Full { row:Vec<u16> } }
+impl std.Default for Item { fn default() -> Item { .No } }
+pub fn remove(mut items:Vec<Item>, index:u64) -> Item {
+    let old:Item = std.mem.take(mut items[index])
+    old
+}
+pub fn shorter(a:[u16], b:[u16]) -> ([u16],[u16]) {
+    if a.len < b.len { (a,b) } else { (b,a) }
+}
+test "overlapping copies and owned defaults" {
+    let a = Vec.filled(4u64,0u16)
+    a[0]=3u16
+    a[1]=7u16
+    a.copy_within(1u64,0u64,3u64)
+    let buf:[u16;2]=[0u16;2]
+    assert std.slice.copy_from(mut buf, a.view_of()) == 2u64
+    let (short,long) = shorter(a.view_of(),buf)
+    assert std.slice.eq(short,long[0..2])
+    let items:Vec<Item> = Vec.new<Item>()
+    items.push(Item.Full { row: move a })
+    let payload = remove(mut items,0u64)
+    assert items[0] is .No
+    assert payload is .Full { row } && row[2]==7u16
+}
+"#;
+    let dir = source_tree(
+        "overlap_words",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"overlap_words\", caps: [] }\n",
+            ),
+            ("overlap_words.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
+
+#[test]
+fn blood_window_sort() {
+    let source = r#"namespace window_sort
+@derive(std.Eq)
+pub struct Rec { count:u64 }
+pub fn first(mut xs:[u32]) -> u32 {
+    std.slice.sort_u32(mut xs)
+    xs[0]
+}
+test "typed sorting within windows and writes preserving neighbors" {
+    let words:Vec<u32> = Vec.filled<u32>(4u64,7u32)
+    words[2] = 3u32
+    assert first(mut words[1..3]) == 3u32
+    assert words[0] == 7u32
+    words.sort()
+    assert words[0] == 3u32
+    let out:Vec<u8> = Vec.filled<u8>(10u64,11u8)
+    out.put_u64_le(1,0xA000_0000_0000_000Bu64.rotate_left(8u64))
+    assert out[0] == 11u8 && out[1] == 160u8 && out[2] == 11u8 && out[9] == 11u8
+    let a = Rec {count:3u64}
+    let b = Rec {count:3u64}
+    assert a == b
+}
+"#;
+    let dir = source_tree(
+        "window_sort",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"window_sort\", caps: [] }\n",
+            ),
+            ("window_sort.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_owned_arms() {
+    let source = r#"namespace owned_arms
+pub enum Slot { Empty, Filled { values:Vec<u32> } }
+pub enum ReadError { Missing { key:u32 }, Closed }
+pub fn extend(move data:Slot, enabled:bool) -> Slot {
+    match move data {
+        .Filled { values } => match enabled {
+            true => { values.push(7u32); Slot.Filled { values:values } },
+            false => Slot.Filled { values:values },
+        },
+        .Empty => .Empty,
+    }
+}
+pub fn fetch(key:u32) -> u32 fails { ReadError } {
+    if key == 0u32 { fail ReadError.Missing {key:key} }
+    key
+}
+test "consume a payload once and catch bare block errors" {
+    let a:Vec<u32> = Vec.filled<u32>(1u64,4u32)
+    let result = extend(Slot.Filled {values:a},true)
+    assert match result { .Filled { values } => values[1] == 7u32, _ => false }
+    let hit = { let _ = fetch(0u32)?; false } catch {
+        ReadError.Missing { key } => key == 0u32,
+        other => fail other,
+    }
+    assert hit
+}
+"#;
+    let dir = source_tree(
+        "owned_arms",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"owned_arms\", caps: [] }\n",
+            ),
+            ("owned_arms.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_mask_any() {
+    let source = r#"namespace mask_any
+pub enum Mode { Use, Invert }
+pub fn detected(raw:[u8], mode:Mode) -> bool {
+    let a = std.simd.u8x64.load(raw,0u64)
+    let zero = std.simd.u8x64.splat(0u8)
+    let hit = match mode {
+        .Use => a & a,
+        .Invert => a & ~a,
+    }
+    (hit != zero).any()
+}
+test "match arms preserve high vector mask" {
+    let bytes:[u8;64] = [0u8;64]
+    assert !detected(bytes,.Use)
+    bytes[63] = 1u8
+    assert detected(bytes,.Use)
+    assert !detected(bytes,.Invert)
+}
+"#;
+    let dir = source_tree(
+        "mask_any",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"mask_any\", caps: [] }\n",
+            ),
+            ("mask_any.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}

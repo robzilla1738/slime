@@ -168,6 +168,8 @@ impl BloodCtx<'_> {
             } else if let Some((binding, range, _)) = loan {
                 setup.push(binding);
                 range.value()
+            } else if wants_mut {
+                self.mutable_argument(arg_expr, expected)
             } else {
                 self.render_expr(arg_expr, expected)
             };
@@ -226,6 +228,20 @@ impl BloodCtx<'_> {
             }
         }
         (loans, out_args)
+    }
+
+    // Project a mutable vector range from the writable place itself. The
+    // ordinary expression path uses as_slice(), which creates a shared loan.
+    pub(super) fn mutable_argument(&mut self, arg: &Expr, expected: Option<&str>) -> String {
+        if let Expr::Index(owner, index, _) = arg {
+            if let Expr::Binary(op @ (".." | "..="), lo, hi, _) = index.as_ref() {
+                let base = self.render_expr(owner, None);
+                let lo = self.render_as_usize(lo);
+                let hi = self.render_as_usize(hi);
+                return format!("{base}[{lo}{op}{hi}]");
+            }
+        }
+        self.render_expr(arg, expected)
     }
 
     /// A conditional slice expression is a shared view in Slime. Capture its

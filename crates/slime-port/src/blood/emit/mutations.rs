@@ -75,6 +75,36 @@ impl BloodCtx<'_> {
         }
     }
 
+    pub(super) fn mutated_bindings<'a>(
+        &self,
+        expr: &Expr,
+        names: impl Iterator<Item = &'a String>,
+    ) -> Vec<String> {
+        let mut writes = BTreeSet::new();
+        self.scan_expr_mut(expr, &mut writes);
+        names.filter(|id| writes.contains(*id)).cloned().collect()
+    }
+
+    pub(super) fn render_arm(
+        &mut self,
+        body: &Expr,
+        expected: Option<&str>,
+        bindings: &[String],
+    ) -> String {
+        if bindings.is_empty() {
+            return self.render_expr(body, expected);
+        }
+        let reads = self.read_params.clone();
+        let mut prologue = String::new();
+        for id in bindings {
+            self.read_params.remove(id);
+            prologue.push_str(&format!("let mut {id} = {id}\n"));
+        }
+        let value = self.render_expr(body, expected);
+        self.read_params = reads;
+        format!("{{ {prologue}{value} }}")
+    }
+
     fn scan_expr_mut(&self, expr: &Expr, out: &mut BTreeSet<String>) {
         match expr {
             Expr::Call { callee, args, .. } => {
@@ -92,6 +122,7 @@ impl BloodCtx<'_> {
                                 | "copy_within"
                                 | "write_spare_u8"
                                 | "write_zeroed_u8"
+                                | "sort_u32"
                                 | "sort_by"
                                 | "sort"
                                 | "sort_unstable"
@@ -120,6 +151,7 @@ impl BloodCtx<'_> {
                                 | "push_bytes"
                                 | "push_u16_le"
                                 | "push_u32_le"
+                                | "put_u64_le"
                                 | "push_u64_le"
                                 | "reserve"
                                 | "resize"

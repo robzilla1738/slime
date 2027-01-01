@@ -41,6 +41,7 @@ struct BloodCtx<'a> {
     soa_structs: BTreeMap<String, Vec<(String, String)>>,
     /// Functions returning `Result` because they had a Blood `fails { ... }` clause.
     fails_fns: BTreeSet<String>,
+    failures: BTreeMap<String, String>,
     multi_errors: BTreeMap<String, Vec<String>>,
     packed_sizes: BTreeMap<String, u64>,
     /// True when the active function carries `@overflow(wrap)`.
@@ -128,6 +129,7 @@ pub(super) fn emit_linked(
         em: PortEmitter::new(comments, capacity_hint),
         soa_structs: BTreeMap::new(),
         fails_fns: BTreeSet::new(),
+        failures: BTreeMap::new(),
         multi_errors: BTreeMap::new(),
         packed_sizes: BTreeMap::new(),
         wrapping_ops: false,
@@ -175,7 +177,7 @@ pub(super) fn emit_linked(
             Item::Fn(f) if !f.ret_view => f.ret_ty.as_ref().is_some_and(|t|fmt_type_static(t,&[])=="Option<str>"),
             _=>false,
         }),
-        equality: BTreeSet::new(),
+        equality: BTreeSet::from(["_BloodBitSet".into()]),
         aggregates: BTreeMap::new(),
         view_eq: BTreeSet::new(),
         enum_tables: BTreeSet::new(),
@@ -370,6 +372,7 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
                 "buf" => "Vec".to_owned(),
                 "bytes.SpareWriter" => "_BloodSpareWriter".to_owned(),
                 "rand.Rng" => "_BloodRng".to_owned(),
+                "BitSet" if segments.first().is_some_and(|s| s == "std") => "_BloodBitSet".into(),
                 "Bytes" | "bytes.Bytes" => "Vec<u8>".to_owned(),
                 other => other.to_owned(),
             };
@@ -388,9 +391,8 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
                     .collect();
                 match (base.as_str(), a.as_slice()) {
                     ("Vec",[elem]) if elem=="str" => "Vec<String>".into(),
-                    ("simd", [elem, lanes]) if elem == "i16" && lanes == "16" => "_Blood_i16x16".into(),
-                    ("simd", [elem, lanes]) if matches!(elem.as_str(), "u8" | "bool")
-                        && matches!(lanes.as_str(), "16" | "32") => format!("_Blood_{elem}x{lanes}"),
+                    ("simd", [elem, width]) if elem=="bool" && matches!(width.as_str(),"4" | "8" | "16" | "32" | "64") => format!("_Blood_{elem}x{width}"),
+                    ("simd", [elem, width]) if intrinsics::lanes(&format!("_Blood_{elem}x{width}")).is_some() => format!("_Blood_{elem}x{width}"),
                     _ => format!("{base}<{}>", a.join(", ")),
                 }
             }
@@ -459,7 +461,9 @@ impl BloodCtx<'_> {
                     self.struct_fields
                         .insert((safe_ident(alias.unwrap_or(&st.name)), fname.clone()), fty.clone());
                 }
-                if fields.iter().any(|(_,ty)|ty.starts_with('[')) && st.attrs.iter().any(|a|a.name=="derive" && a.args.iter().any(|v| v=="Eq")) {
+                if (fields.iter().any(|(_,ty)|ty.starts_with('['))
+                    || !fields.is_empty() && fields.iter().all(|(_,ty)|is_int_type_name(ty) || ty == "bool"))
+                    && st.attrs.iter().any(|a|a.name=="derive" && a.args.iter().any(|v| matches!(v.as_str(),"Eq" | "std.Eq"))) {
                     self.view_eq.insert(safe_ident(alias.unwrap_or(&st.name)));
                 }
                 if has_soa_derive(&st.attrs) {
@@ -481,6 +485,9 @@ impl BloodCtx<'_> {
                 }
                 if !f.fails.is_empty() {
                     self.fails_fns.insert(fname.clone());
+                    if let [error] = f.fails.as_slice() {
+                        self.failures.insert(fname.clone(), leaf_error_type(error));
+                    }
                 }
                 if let Some(rt) = &f.ret_ty {
                     self.fn_ret_types
@@ -1010,6 +1017,7 @@ impl BloodCtx<'_> {
         };
 
         let borrowed = ok_ty.starts_with('[') && !ok_ty.contains(';')
+            || (ok_ty.starts_with('(') && ok_ty.contains('[') && !ok_ty.contains(';'))
             || ok_ty.starts_with("Option<[") && !ok_ty.contains(';')
             || self
                 .struct_fields
@@ -1424,6 +1432,12 @@ impl BloodCtx<'_> {
             Stmt::Fail(expr, line) => {
                 self.em.flush_comments_before(*line);
                 let mut s = self.render_expr(expr, None);
+                if self.in_test_body {
+                    self.em.writeln(&format!("let _ = {s}"));
+                    self.em.writeln("assert false");
+                    self.em.writeln("return");
+                    return;
+                }
                 if let Some((id,errors))=&self.error_union {
                     if let Some(ty)=self.infer_expr_type(expr).filter(|t|errors.contains(t)) {
                         s=format!("{id}.From_{ty}({s})");
@@ -1715,16 +1729,7 @@ impl BloodCtx<'_> {
                     if matches!(&arm.pat,Pattern::Record{..}) {
                         self.read_params.extend(scope.keys().cloned());
                     }
-                    let mut_bindings = if let Expr::Block(stmts, _) = &arm.body {
-                        let writes = self.collect_mut_locals(stmts);
-                        scope
-                            .keys()
-                            .filter(|name| writes.contains(*name))
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    } else {
-                        Vec::new()
-                    };
+                    let mut_bindings = self.mutated_bindings(&arm.body, scope.keys());
                     self.local_types.push(scope);
                     let p = if is_checked_opt {
                         render_option_pat(&self.render_pattern(&arm.pat))
@@ -1750,7 +1755,7 @@ impl BloodCtx<'_> {
                             self.em.writeln("},");
                         }
                         other => {
-                            let b = self.render_expr(other, tail_ret.as_deref());
+                            let b = self.render_arm(other, tail_ret.as_deref(), &mut_bindings);
                             if is_tail && self.in_fails_fn {
                                 self.em.writeln(&format!("{head} => Ok({b}),"));
                             } else {
@@ -2082,7 +2087,7 @@ impl BloodCtx<'_> {
                         }
                         "replace" if matches!(owner.as_deref(),Some("String" | "_BloodText" | "str"))=>return Some("String".into()),
                         "to_vec" if args.is_empty() => return owner?.strip_prefix('[')?.strip_suffix(']').map(|t|format!("Vec<{t}>")),
-                        "rotate_left" | "rotate_right" if args.len() == 1 => return owner,
+                        "rotate_left" | "rotate_right" | "wrapping_mul" | "wrapping_add" | "wrapping_sub" if args.len() == 1 && owner.as_deref().is_some_and(is_int_type_name) => return owner,
                         "to_u8" => return Some("u8".to_owned()),
                         "to_u16" => return Some("u16".to_owned()),
                         "to_u64" => return Some("u64".to_owned()),
@@ -2120,8 +2125,15 @@ impl BloodCtx<'_> {
                 None
             }
             Expr::Unary("try", inner, _) => self.infer_expr_type(inner),
+            Expr::Match { arms, .. } => {
+                let mut types = arms
+                    .iter()
+                    .filter_map(|arm| self.infer_expr_type(&arm.body));
+                let first = types.next()?;
+                types.all(|ty| ty == first).then_some(first)
+            }
             Expr::Unary("!", _, _) => Some("bool".to_owned()),
-            Expr::Unary("-", inner, _) | Expr::Paren(inner, _) => self.infer_expr_type(inner),
+            Expr::Unary("-" | "~", inner, _) | Expr::Paren(inner, _) => self.infer_expr_type(inner),
             Expr::Binary(op, lhs, rhs, _) => {
                 if let Some(t) = self.lane_result(op, lhs, rhs) { return Some(t); }
                 if matches!(*op, "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") {
@@ -2213,6 +2225,7 @@ impl BloodCtx<'_> {
         match pat {
             Pattern::Assert(p) => self.render_pattern(p),
             Pattern::Wild => "_".to_owned(),
+            Pattern::Ident(s) if matches!(s.as_str(), "true" | "false") => s.to_owned(),
             Pattern::Ident(s) => safe_ident(s),
             Pattern::Tuple(elems) => {
                 if elems.is_empty()
@@ -2617,6 +2630,20 @@ impl BloodCtx<'_> {
                         return loan.value();
                     }
                 }
+                if field == "BitSet" && matches!(base.as_ref(),Expr::Ident(n,_) if n=="std") {
+                    self.declare_type("_BloodBitSet");
+                    return "_BloodBitSet".into();
+                }
+                if matches!(field.as_str(), "MAX_BITS" | "MAX_WORDS")
+                    && intrinsics::path(base).as_deref() == Some("std.BitSet")
+                {
+                    return if field == "MAX_BITS" {
+                        "1073741824u64"
+                    } else {
+                        "16777216u64"
+                    }
+                    .into();
+                }
                 if field == "HEX_VALUES" && matches!(&**base, Expr::Field(root, enc, _) if enc == "enc" && matches!(&**root, Expr::Ident(name, _) if name == "std")) {
                     let table = (0u8..=255).map(|byte| {
                         char::from(byte).to_digit(16).unwrap_or(255).to_string()
@@ -2703,7 +2730,9 @@ impl BloodCtx<'_> {
                 }
                 "-" => format!("-{}", self.render_atom_if_bin(inner)),
                 "!" => format!("!{}", self.render_atom_if_bin(inner)),
-                "~" => format!("~{}", self.render_atom_if_bin(inner)),
+                "~" => self
+                    .not_lanes(inner)
+                    .unwrap_or_else(|| format!("~{}", self.render_atom_if_bin(inner))),
                 _ => self.render_expr(inner, None),
             },
             Expr::Binary(op, lhs, rhs, _) => self.render_binary(op, lhs, rhs, expected_ty),
@@ -2730,8 +2759,11 @@ impl BloodCtx<'_> {
                 let mut scoped=None;
                 let mut success = "Ok(_ok) => _ok".to_owned();
                 let mut target = scrut.as_ref();
-                if let Expr::Unary("try", body, _) = target {
-                    if let Expr::Block(stmts, _) = body.as_ref() {
+                let block = match target {
+                    Expr::Unary("try", body, _) => body.as_ref(),
+                    other => other,
+                };
+                if let Expr::Block(stmts, _) = block {
                         match stmts.as_slice() {
                             [Stmt::Expr(Expr::TryQ(call, _))] => target = call,
                             [Stmt::Expr(Expr::DotVariant {name, args:Some(values), ..})] => {
@@ -2760,7 +2792,6 @@ impl BloodCtx<'_> {
                                 }
                             }
                         }
-                    }
                 }
                 let multi = self.call_errors(target);
                 let decoded = matches!(target,Expr::Call{callee,..} if intrinsics::path(callee).as_deref().is_some_and(|name|matches!(name,"std.text.from_utf8_slice"|"std.bytes.to_str")));
@@ -2846,12 +2877,10 @@ impl BloodCtx<'_> {
                     let mut scope=BTreeMap::new();
                     bind_match_pat_type(&arm.pat,ty.as_deref(),&mut scope);
                     self.bind_record_fields(&arm.pat,ty.as_deref(),&mut scope);
+                    let changed = self.mutated_bindings(&arm.body,scope.keys());
                     self.local_types.push(scope);
-                    let p = self.pattern_at(&arm.pat,ty.as_deref());
-                    let b = match &arm.body {
-                        Expr::Block(bstmts, _) => format!("{{ {} }}", self.render_block_with_type(bstmts, expected_ty)),
-                        other => self.render_expr(other, expected_ty),
-                    };
+                    let p = self.pattern_at(&arm.pat, ty.as_deref());
+                    let b = self.render_arm(&arm.body, expected_ty, &changed);
                     if let Some(g) = &arm.guard {
                         let gs = self.render_expr(g, Some("bool"));
                         parts.push(format!("{p} if {gs} => {b}"));
@@ -2904,9 +2933,16 @@ impl BloodCtx<'_> {
                     })
                     .collect();
                 self.local_types.push(scope);
-                let bs = self.render_inline_block(body);
+                let visitor = expected_ty
+                    .is_some_and(|t| t.starts_with("fn(") && t.contains(") -> Result<(), "));
+                let rendered = if visitor {
+                    self.visitor_closure(body, &ps, &reads)
+                } else {
+                    let bs = self.render_inline_block(body);
+                    format!("|{}| {{ {reads}{bs} }}", ps.join(", "))
+                };
                 self.local_types.pop();
-                format!("|{}| {{ {reads}{bs} }}", ps.join(", "))
+                rendered
             }
             Expr::SpecialBlock { kind, body, line } => {
                 let code = match kind.as_str() {
@@ -3247,11 +3283,7 @@ impl BloodCtx<'_> {
                         comparisons.push(format!("a.{field} == b.{field}"));
                     }
                 }
-                self.declare("eq_slice","fn _blood_eq_slice<T: Copy + Eq>(a: [T], b: [T]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0usize..a.len() { if a[i] != b[i] { return false } }
-    true
-}");
+                self.declare_slice_eq();
                 let helper = format!("_blood_eq_{name}");
                 self.declare(&helper,&format!("fn {helper}(a: {name}, b: {name}) -> bool {{ {} }}",comparisons.join(" && ")));
                 let prefix = if op == "!=" { "!" } else { "" };
