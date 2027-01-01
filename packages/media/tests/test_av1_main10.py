@@ -56,7 +56,17 @@ def exercise(cli, root):
         if count > 1:
             assert any(x & 3 for x in actual[::2])
     damaged = root / "damaged.obu"
-    damaged.write_bytes(path.read_bytes()[:-5])
+    data = path.read_bytes()
+    # A delimiter plus show_existing_frame can be exactly five bytes.
+    # Removing both is a valid twelve-picture stream. Cutting one byte
+    # leaves the declared length without its final payload byte.
+    prefix = root / "prefix.obu"
+    prefix.write_bytes(data[:-5])
+    if data[-5:-1] == bytes([18, 0, 26, 1]):
+        assert verify(cli, prefix, count - 1) == actual[:-194 * 126 * 3]
+    else:
+        assert decode(cli, prefix, root / "partial.raw", "av1-main10").returncode == 1
+    damaged.write_bytes(data[:-1])
     target = root / "retain.raw"
     target.write_bytes(b"retain")
     for file, mode in [(damaged, "av1-main10"), (path, "av1-video"), (control, "av1-main10")]:
