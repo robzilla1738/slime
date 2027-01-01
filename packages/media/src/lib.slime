@@ -217,3 +217,27 @@ test "H264 baseline picture bounds and planar samples" {
         assert picture.pixels[i] == sample
     }
 }
+
+test "H264 predictive video respects aggregate limits" {
+    // Two red 16x16 pictures encoded with libx264, without the optional SEI.
+    let input = [
+        0u8, 0u8, 0u8, 1u8, 103u8, 66u8, 192u8, 10u8, 218u8, 123u8,
+        1u8, 16u8, 0u8, 0u8, 3u8, 0u8, 16u8, 0u8, 0u8, 3u8,
+        3u8, 32u8, 241u8, 34u8, 106u8, 0u8, 0u8, 0u8, 1u8, 104u8,
+        206u8, 15u8, 44u8, 128u8, 0u8, 0u8, 1u8, 101u8, 136u8, 132u8,
+        63u8, 17u8, 138u8, 0u8, 2u8, 24u8, 241u8, 192u8, 0u8, 65u8,
+        102u8, 56u8, 0u8, 8u8, 162u8, 96u8, 0u8, 0u8, 0u8, 1u8,
+        65u8, 154u8, 35u8, 212u8,
+    ]
+    let mut limits = MediaLimits.strict_default()
+    assert h264.decode_h264_idr(input, limits).is_err()
+    limits.max_frames = 1usize
+    assert h264.decode_h264_video(input, limits).is_err()
+    limits.max_frames = 2usize
+    limits.max_output_bytes = 767usize
+    assert h264.decode_h264_video(input, limits).is_err()
+    limits.max_output_bytes = 768usize
+    let video = h264.decode_h264_video(input, limits)?
+    assert video.frame_count == 2usize && video.pixels.len() == 768usize
+    for i in 0usize..384usize { assert video.pixels[i] == video.pixels[384usize + i] }
+}

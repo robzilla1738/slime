@@ -541,3 +541,35 @@ python3 -B packages/media/tests/test_h264.py "$MCLI"
 - The VM passed 4/4 in 224 ms, including a full decoded picture, a one-byte-short output budget, a one-pixel-short limit and an insufficient NAL budget. The locked CLI check passed. The native dev CLI built in 12.91 s and grew from 1,379,928 to 1,431,784 bytes (+51,856). The Mac leaks check reported zero leaked bytes.
 - All 13 pictures matched exactly, including the cropped 70×50 picture, deblocking and seeded noise at eight quantizers from 1 to 51. The six negative streams covering truncated headers, damaged payloads, invalid prefixes, a forbidden header bit, CABAC and multiple pictures were rejected.
 - D09 stays provisional. This API is for one intra picture. Inter prediction, CABAC, High profile, multiple slices, interlaced pictures and MP4 sample extraction remain open alongside other codecs, official conformance suites, cross-engine and platform proofs, GPU coverage, one billion fuzz runs per format and the 1.2× decoder performance target.
+
+## January 1 follow-up · H.264 multiple slices and P pictures
+
+The base for this change is `ae86a2de`. At `f494f74e`, the five single-slice cases passed and three-slice input returned `UnsupportedFeature`. Commit `9487faed` adds contiguous raster-ordered slices with independent entropy and neighbor boundaries. At `6a0d8c47` video still returned `unknown_command`. Commit `740b19d458589ba11c8f682a4fab9f9dec5fc8cb` adds `decode_h264_video` for Annex B I/P streams using one unweighted short-term reference. It handles skipped macroblocks, partitioned motion down to 4×4, quarter-sample luma, eighth-sample chroma, residuals, edge strength selection, frame-number wrapping and IDR refresh. Frame, packet and aggregate output budgets apply before allocating the next picture.
+
+The differential test correction at `0168b0fb` has its own proof. FFmpeg's default rawvideo muxer duplicated ten frames when converting the 12 fps crop stream to 24 fps. The stream has ten packets per ffprobe. Passthrough framemd5 produced ten distinct matching images. The suite now requires an independent exact byte count from the encoded frame count and dimensions, plus exact equality to every decoded sample.
+
+Reproduced on macOS 27.3.1 arm64 with Slime 0.0.10, FFmpeg 9.1, Python 3.15.3 and the macOS leaks tool.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+slime test packages/media --offline --no-record --json
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+python3 -B packages/media/tests/test_h264.py "$MCLI"
+python3 -B packages/media/tests/test_h264_video.py "$MCLI"
+(
+  cd "$OUT"
+  ffmpeg -loglevel error -f lavfi -i testsrc2=size=126x82:rate=12 -pix_fmt yuv420p -c:v libx264 -threads 1 -frames:v 10 -profile:v baseline -qp 23 -x264-params ref=1:scenecut=0:deblock=1,1 crop.h264
+  ffprobe -loglevel error -show_entries frame=pkt_pos,pict_type,width,height -of csv crop.h264
+  ffmpeg -hide_banner -i crop.h264 -pix_fmt yuv420p -f rawvideo duplicated.yuv
+  ffmpeg -loglevel error -i crop.h264 -fps_mode passthrough -pix_fmt yuv420p -f framemd5 -
+  ffmpeg -loglevel error -f lavfi -i testsrc2=size=128x96 -pix_fmt yuv420p -c:v libx264 -threads 1 -frames:v 14 -profile:v baseline -qp 23 -x264-params ref=1:scenecut=0:slices=3:keyint=5 test-4.h264
+  SLIME_GRANT_FS_ROOT="$PWD" leaks --atExit -- "$MCLI" h264-video test-4.h264 leak.yuv
+  ffmpeg -loglevel error -i test-4.h264 -fps_mode passthrough -pix_fmt yuv420p -f rawvideo - | cmp - leak.yuv
+)
+```
+
+The VM passed 5/5 in 249 ms. The locked CLI check passed. The native dev tool grew from 1,431,784 to 1,466,856 bytes (+35,072). The uncached build took 12.17 seconds. All 16 single-picture cases and 54 pictures in five video streams matched FFmpeg exactly. Nine malformed or unsupported single-picture inputs and three damaged streams were rejected. The 14-frame refresh case reported zero leaked bytes.
+
+Still open are multi-reference lists, reference reordering, weighted prediction, adaptive marking, B pictures, constrained intra prediction in P pictures, CABAC, interlaced/High-profile video, flexible slice ordering, MP4 extraction and the rest of D09 including Opus synthesis, AVIF/AV1 pixels, HEVC, VP9 and all original qualification targets. This is implementation evidence only.
