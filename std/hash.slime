@@ -290,33 +290,112 @@ pub fn blake3_parent_root(left: [u32; 8], right: [u32; 8]) -> [u8; 32] {
 // A 64-bit byte length spans at most 2^54 chunks. Each pending
 // subtree corresponds to a set bit in the completed chunk count.
 // Keep the rightmost chunk separate until the last join is known.
+struct B3Frontier {
+    stack: [[u32; 8]; 54],
+    depth: usize,
+    chunks: u64,
+}
+
+impl B3Frontier {
+    @no_alloc
+    fn new() -> B3Frontier {
+        B3Frontier { stack: [[0u32; 8]; 54], depth: 0usize, chunks: 0u64 }
+    }
+
+    @no_alloc
+    fn append(mut self, node: [u32; 8]) {
+        let mut cv = node
+        self.chunks += 1u64
+        let mut total = self.chunks
+        while (total & 1u64) == 0u64 {
+            self.depth -= 1usize
+            cv = blake3_parent_cv(self.stack[self.depth], cv)
+            total = total >> 1u32
+        }
+        self.stack[self.depth] = cv
+        self.depth += 1usize
+    }
+
+    @no_alloc
+    fn fold(self, last: [u32; 8], root: bool) -> [u32; 8] {
+        let mut result = last
+        let mut i = self.depth
+        while i > 0usize {
+            i -= 1usize
+            result = b3_parent(self.stack[i], result, root && i == 0usize)
+        }
+        result
+    }
+}
+
 @no_alloc
 fn b3_tree(data: [u8], counter: u64, root: bool) -> [u32; 8] {
     if data.len() <= 1024usize { return b3_chunk(data, counter, root) }
-    let mut stack = [[0u32; 8]; 54]
-    let mut depth = 0usize
+    let mut chain = B3Frontier.new()
     let mut at = 0usize
-    let mut chunks = 0u64
     while data.len() - at > 1024usize {
         let end = at + 1024usize
-        let mut node = blake3_chunk_cv(data[at..end], counter + chunks)
-        chunks += 1u64
-        let mut total = chunks
-        while (total & 1u64) == 0u64 {
-            depth -= 1usize
-            node = blake3_parent_cv(stack[depth], node)
-            total = total >> 1u32
-        }
-        stack[depth] = node
-        depth += 1usize
+        let node = blake3_chunk_cv(data[at..end], counter + chain.chunks)
+        chain.append(node)
         at = end
     }
-    let mut result = blake3_chunk_cv(data[at..data.len()], counter + chunks)
-    while depth > 0usize {
-        depth -= 1usize
-        result = b3_parent(stack[depth], result, root && depth == 0usize)
+    let last = blake3_chunk_cv(data[at..data.len()], counter + chain.chunks)
+    chain.fold(last, root)
+}
+
+/// Incremental unkeyed BLAKE3 with a single partial block. Finishing
+/// reads the current digest without consuming or resetting the stream.
+pub struct Blake3 {
+    chain: B3Frontier,
+    cv: [u32; 8],
+    block: [u32; 16],
+    full_blocks: u32,
+    used: u32,
+}
+
+impl Blake3 {
+    /// Start an empty message.
+    @no_alloc
+    pub fn new() -> Blake3 {
+        Blake3 { chain: B3Frontier.new(), cv: B3_IV, block: [0u32; 16], full_blocks: 0u32, used: 0u32 }
     }
-    result
+
+    @no_alloc
+    fn compress(self, flags: u32) -> [u32; 8] {
+        let start = if self.full_blocks == 0u32 { B3_START } else { 0u32 }
+        b3_compress(self.cv, self.block, self.chain.chunks, self.used, flags | start)
+    }
+
+    /// Append bytes. A full block remains pending until the next byte
+    /// establishes whether it closes the message.
+    @no_alloc
+    pub fn update(mut self, input: [u8]) {
+        for byte in input {
+            if self.used == 64u32 {
+                if self.full_blocks == 15u32 {
+                    let node = self.compress(B3_END)
+                    self.chain.append(node)
+                    self.full_blocks = 0u32
+                    self.cv = B3_IV
+                } else {
+                    self.cv = self.compress(0u32)
+                    self.full_blocks += 1u32
+                }
+                self.block = [0u32; 16]
+                self.used = 0u32
+            }
+            let shift = (self.used % 4u32) * 8u32
+            self.block[(self.used / 4u32).to_usize()] |= byte.to_u32() << shift
+            self.used += 1u32
+        }
+    }
+
+    /// Compute the digest of all bytes received so far.
+    @no_alloc
+    pub fn finish(self) -> [u8; 32] {
+        if self.chain.chunks == 0u64 { return b3_bytes(self.compress(B3_END | B3_ROOT)) }
+        b3_bytes(self.chain.fold(self.compress(B3_END), true))
+    }
 }
 
 /// Return a non-root subtree chaining value. Requires a positive power
