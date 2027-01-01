@@ -83,7 +83,7 @@ def reference(name, n, rng):
         call = f"depth({literal(starts)}, {literal(ends)}, {literal(x)}, mut dst)"
     else:
         raise ValueError(name)
-    return f"""let mut dst = [0{kind}; {len(out)+1}]
+    return f"""{prefix}let mut dst = [0{kind}; {len(out)+1}]
 let expected = {literal(out+[0],kind)}
 assert {call}? == {len(out)}usize
 for i in 0usize..expected.len() {{ assert dst[i] == expected[i] }}"""
