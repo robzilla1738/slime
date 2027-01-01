@@ -1788,3 +1788,33 @@ test "unknown nested records and defaults" {
     }
     check(SourceLang::Blood, &dir, 1, 0, 1);
 }
+
+#[test]
+fn blood_nested_format_and_trailing_order_closure_preserve_text_and_ties() {
+    let source = r#"namespace banners
+pub fn decorate(text: str, tail: str) -> str {
+    "${text[..2]}:${std.text.repeat("ζ", 3)}-$tail!${text[2..]}"
+}
+pub fn rank() -> u64 {
+    let rows: Vec<u64> = [13, 22, 15, 12]
+    rows.sort_by { a, b =>
+        let x = a % 10u64
+        let y = b % 10u64
+        if x != y { x.cmp(y) } else { b.cmp(a) }
+    }
+    rows[0] * 1000000 + rows[1] * 10000 + rows[2] * 100 + rows[3]
+}
+test "nested string and closure" {
+    assert decorate("āb", "ok") == "ā:ζζζ-ok!b"
+    assert rank() == 22121315u64
+}
+"#;
+    let dir = source_tree("banners", &[
+        ("package.blood", "Package { name: \"banners\", caps: [] }\n"),
+        ("banners.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
