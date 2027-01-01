@@ -304,3 +304,46 @@ python3 -B tools/q05/build_offline_help.py --check
 python3 -B bench/v008/packages/ecosystem_audit.py --slime "$PWD/target/debug/slime" --strict-trusted --json-out ../j63.json
 cargo clippy --offline --locked --workspace --all-targets --keep-going -- -D warnings
 ```
+
+## Staged follow-ups 65–70
+
+- bec4a4e5 and cfe8ea06 [self-hosted methods and wide integers](../Z03/README.md) passed independent signed saturation, full-width product, 128-bit quotient and remainder checks on the Rust seed, self-hosted VM and generated C. The 57 standard files now check, including the exact math library. That count describes checking, not execution of every test.
+- 6ea5b455 resolves all 17 Clippy diagnostics in the new test. The five allocator and ownership cases passed again. The independent empty-string and multibyte result ran on VM, JIT and native. Strict workspace Clippy passed in 38.28 seconds.
+- bdd33ff1 [#668](https://github.com/robzilla1738/slime/pull/668) adds [ten wire formats](../Q06/wire-formats.md). Ten independent documentation consumers and ten additional boundary clients passed. The branch inventory reached 161 manifests including 155 without grants.
+- 60ee858c [heap activity](../Z02/heap-observation.md) passed four-engine observations and 13 MIR checks. Independent repeated vector allocations counted across returns on VM, JIT and native. Counts describe a backend execution context, with concurrent attribution open.
+- a629dcc1 [#669](https://github.com/robzilla1738/slime/pull/669) adds [Main profile AVC CABAC](../D09/README.md). The 15-picture 214×122 three-slice clip with audio matched FFmpeg. The valid Main fixture now checks exact pixels and its truncated form remains a negative case. Existing AVC and HEVC checks passed.
+
+Use each reviewed branch with its new review files and the same macOS arm64 toolchain. The self-hosted VM and generated C use a locally rebuilt stage two for each revision.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export SLIMEC_CC=clang SLIME_GRANT_FS_ROOT="$PWD" Z03_SLIMEC="$PWD/target/stage2/slimec"
+mkdir -p target/seed target/stage2
+"$SLIME" build compiler/src/main.slime --target native --release -o target/seed
+target/seed/main build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o target/stage2/slimec
+for input in compiler/tests/review_wrapping_signs.slime compiler/tests/review_wide_quotient.slime; do
+  "$SLIME" run "$input" --no-record
+  "$Z03_SLIMEC" run "$input"
+  "$Z03_SLIMEC" build "$input" --rt compiler/rt/slime_selfhost_rt.c -o target/probe && target/probe
+done
+python3 -B compiler/tests/numeric_methods.py
+python3 -B compiler/tests/wide_unsigned.py
+cargo clippy --offline --locked --workspace --all-targets --keep-going -- -D warnings
+cargo test --offline --locked -p slime-lower --test eager_owned_fallback
+cargo build --locked --offline -p slime-cli
+export SLIME_BIN="$PWD/target/debug/slime"
+for be in vm jit native; do
+  "$SLIME_BIN" run crates/slime-lower/tests/review_eager_empty.slime --backend "$be" --no-record
+  "$SLIME_BIN" run crates/slime-cli/tests/review_alloc_lifetime.slime --backend "$be" --no-record
+done
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_wire_formats_docs.py
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_wire_formats_edges.py
+python3 -B crates/slime-cli/tests/heap_allocs.py
+cargo test --locked --offline -p slime-mir --test heap_allocs --test v01_op_table --test review_v01_op_table_adversarial
+"$SLIME" build packages/media/tests/cli --out target/media_cli --target native --offline
+MCLI="$PWD/target/media_cli/media_cli"
+python3 -B packages/media/tests/review_cabac_interleave.py "$MCLI"
+python3 -B packages/media/tests/test_h264_cabac.py "$MCLI"
+python3 -B packages/media/tests/test_h264.py "$MCLI"
+python3 -B packages/media/tests/test_hevc.py "$MCLI"
+```

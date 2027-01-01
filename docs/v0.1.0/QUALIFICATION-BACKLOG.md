@@ -91,4 +91,8 @@ Anchor summary retained for `#open-orders` links from [FEATURES.md](FEATURES.md)
 
 ### Follow-ups 58–64
 
-Recheck the 10,402,848-byte development migrator, 680,904-byte stage-two compiler and 3,197,352-byte HEVC MP4 client on the qualified host. Track the software binary64 cost separately. The package audit at b655873e covered 151 manifests including 145 without grants. The self-hosted checker still needs unsigned 128-bit operations for the revised math library. See [focused results](evidence/orders/Q10/january-progress.md#staged-follow-ups-5864).
+Recheck the 10,402,848-byte development migrator, 680,904-byte stage-two compiler and 3,197,352-byte HEVC MP4 client on the qualified host. Track the software binary64 cost separately. The package audit at b655873e covered 151 manifests including 145 without grants. The unsigned 128-bit gap found here is fixed in cfe8ea06. See [focused results](evidence/orders/Q10/january-progress.md#staged-follow-ups-5864).
+
+### Follow-ups 65–70
+
+Stage two reached 697,720 bytes. Check Clang unsigned 128-bit support on each target and retain signed 128-bit execution as implementation work. The media driver measured 3,232,680 bytes. The allocation observer grew the debug CLI by 1,072 bytes. Verify execution context boundaries and measure observer overhead on the qualified hosts. See [results](evidence/orders/Q10/january-progress.md#staged-follow-ups-6570).

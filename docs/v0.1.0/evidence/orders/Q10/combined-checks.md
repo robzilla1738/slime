@@ -29,3 +29,19 @@ SLIME_BIN_PREBUILT=1 SLIME_BIN="${CARGO_TARGET_DIR:-target}/debug/slime" bash to
 ```
 
 All 710 contracts passed, plus six WebSocket checks and all six HTTP recorder modes. Strict workspace Clippy passed in 55.65 seconds. Four CLI integration tests passed in 5.92 seconds. The lowerer compiled for wasm32 and all 106 documentation blocks passed, none ignored. No complete platform or performance qualification is claimed.
+
+## Combined check at a629dcc1
+
+The merged CLI ran the four-engine allocation driver and the new wire consumers, including independent documentation and adversarial clients. All passed. The separate Wasm crate checked for wasm32. Thirteen MIR tests and five owned fallback tests passed.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export SLIME_BIN="$PWD/target/debug/slime"
+cargo build --locked --offline -p slime-cli
+python3 -B crates/slime-cli/tests/heap_allocs.py
+python3 -B bench/v008/packages/tests/test_wire_formats.py
+python3 -B bench/v008/packages/tests/test_review_wire_formats_docs.py
+python3 -B bench/v008/packages/tests/test_review_wire_formats_edges.py
+cargo check --locked --offline --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
+cargo test --offline --locked -p slime-mir --test heap_allocs --test v01_op_table --test review_v01_op_table_adversarial -p slime-lower --test eager_owned_fallback
+```

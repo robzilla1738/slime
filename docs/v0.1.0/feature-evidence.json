@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "10a356ae7eb5b3b0021a92f56a4d682188f21939",
-    "note": "Seven HEVC IDR pictures match FFmpeg after the quantizer fix. Indexed hvc1/hev1 playback and wavefront rows pass including interleaved audio. Predictive HEVC and broader profiles remain open.",
+    "commit": "a629dcc19ec3de26850684301df0976850d1aca4",
+    "note": "AVC Main CABAC I/P motion, weighting and MP4 playback match reference pixels. High profile, B pictures, multiple references, predictive HEVC, conformance and device tests remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -234,8 +234,8 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "9418f88c21c2d425ad19b3ba681ef270350bdce2",
-    "note": "143 top-level packages and 151 manifests. Ten new planning libraries have independent edge and documentation clients. Full inventory, 300 packages, grant counts, external adoption and target proof remain open.",
+    "commit": "bdd33ff1b0b1144ce89482c46e477e6f2f12bb23",
+    "note": "Ten new binary codecs passed independent documentation and edge clients. 153 top-level packages, 161 manifests, 155 without grants. The 300-package and 200 grant-free targets, external adoption and broader proofs remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "10a356ae7eb5b3b0021a92f56a4d682188f21939",
-    "note": "64 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "a629dcc19ec3de26850684301df0976850d1aca4",
+    "note": "70 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -486,14 +486,14 @@
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "b655873ec62c07d5de1af6a49fd4c6275e162acd",
-    "note": "Blood color migration now has scalar f64 fused arithmetic and cube roots, matching 130 results on each of four engines. PCG examples and TypeScript ms pass their focused comparisons. Allocation budgets, full corpus and generator support remain open.",
+    "commit": "60ee858cf8368edd95656455d72f1cf5f7dd4818",
+    "note": "Four engines observe heap activity for path-dependent allocation budgets. Blood reader integration, full project parity and other language coverage remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "1234d9b6747ef5f052d842385c4cc61d85744023",
-    "note": "Stage two runs test blocks and simple generated properties. The seed handles eager fallbacks with owned payloads. Stage two and three match at 680,904 bytes. Broader arithmetic, generics, ownership, shrinking and engine parity remain open.",
+    "commit": "cfe8ea06b85f6e7dfcbb80499bca6a5861ede784",
+    "note": "Self-hosted numeric methods and u128 now run. 57 standard files, 243 package files and 8 examples checked at 6ea5b455 with this stage compiler. Stage two and three match at 697,720 bytes. Signed wide integers, vectors and full execution parity remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
