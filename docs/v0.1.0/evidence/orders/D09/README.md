@@ -904,3 +904,30 @@ time python3 -B "$REVIEW/packages/media/tests/review_hevc_crops.py" "$MCLI"
 The three-picture 258×146 stream matched 169,506 bytes from FFmpeg in raw Annex B, both MP4 sample descriptions and both 32- and 64-bit chunk tables. Sixteen malformed MP4 inputs and a changed wavefront entry offset preserved the prior output. Test correction `80716153` uses binary delimiters in the new mutation case and independently checks the exact modified bit with FFmpeg trace_headers. That proof took 3.52 s. The locked check, 16 VM tests (3.10 s), HEVC (1.07 s), AVC and AV1 MP4 (0.56 s) and the original crop review (0.16 s) passed. The native driver grew from 3,180,264 to 3,197,352 bytes (+17,088). Build 20.55 s, final incremental build 3.69 s.
 
 This still requires one progressive 8-bit 4:2:0 IDR picture per sample, with one independent slice. Predictive frames, tiles, multiple simultaneous parameter sets, fragmented playback, high bit depth, broader profile support and the original qualification targets remain open.
+
+### AVC Main profile CABAC
+
+At `7e68c81a` the Baseline control matched FFmpeg and the CABAC IDR failed at the PPS entropy flag (1408). The explicit weighted fade added at `92fbba98` exposed a second rejection (1443). Commit `f41fd98f` decodes Main profile arithmetic slices and weighted single-reference P prediction. The two video codecs share a checked arithmetic engine with separate probability initialization and syntax. AVC stores the neighboring macroblock state in one row. The initialization tables, coefficient syntax and transition rules follow [ITU-T H.264, August 2021](https://www.itu.int/rec/T-REC-H.264-202108-S/en), clauses 8.4 and 9.3.
+
+The old `test_h264.py` negative list included an unmodified, valid x264 Main picture. Test-only commit `358cf14c` requires byte equality on that exact 64×64 IDR against all 6,144 FFmpeg bytes and rejects its nine-byte truncation. The other malformed cases are unchanged. The new suite also checks a Baseline header with a CABAC PPS, a conflicting repeat of an MP4 parameter set, extra bytes and CABAC zero words.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1, x264 core 165 r3222 and x265 4.4.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time slime test packages/media --offline --no-record --json
+time python3 -B packages/media/tests/test_h264_cabac.py "$MCLI"
+time python3 -B packages/media/tests/test_h264.py "$MCLI"
+time python3 -B packages/media/tests/test_h264_video.py "$MCLI"
+time python3 -B packages/media/tests/test_mp4_video.py "$MCLI"
+time python3 -B packages/media/tests/test_hevc.py "$MCLI"
+time python3 -B packages/media/tests/test_hevc_mp4.py "$MCLI"
+```
+
+All 46 Main-profile pictures matched FFmpeg, including multi-slice refreshes, skips, fractional motion and a weighted fade. FFmpeg trace_headers confirmed the alternative initialization indices and explicit luma weights. The refresh sequence also matched in MP4 and after adding two CABAC zero words. The focused CABAC proof took 0.95 s. Locked resolution passed. Native driver grew from 3,197,352 to 3,232,680 bytes (+35,328). Final build 21.84 s, AVC intra 1.14 s, AVC motion 0.42 s. Before the final Baseline profile consistency check, 17 VM tests (2.91 s), AVC and AV1 MP4 (0.52 s), HEVC (0.94 s) and HEVC MP4 (0.52 s) passed.
+
+Interlacing, B pictures, multiple references, slice groups, High profile, broader conformance and original fuzz, performance and hardware targets remain open.
