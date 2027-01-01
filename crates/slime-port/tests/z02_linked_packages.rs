@@ -2925,3 +2925,42 @@ test "callback failure propagates after one successful element" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_bit_vectors() {
+    let source = r#"namespace bit_vectors
+pub fn edge_count(input:[u8]) -> u32 {
+    let cells = std.simd.u8x16.load(input, 0u64)
+    let prev = std.simd.u8x16.alignr(std.simd.u8x16.splat(0u8), cells, 15u32)
+    let leading = cells & ~((cells << std.simd.u8x16.splat(1u8)) | (prev >> std.simd.u8x16.splat(7u8)))
+    let acc = std.simd.u8x16.udot(std.simd.u32x4.splat(0u32), std.simd.u8x16.popcount(leading), std.simd.u8x16.splat(1u8))
+    std.simd.u32x4.reduce_add(acc)
+}
+test "run starts and high mask" {
+    let bytes:[u8; 64]=[0u8; 64]
+    bytes[0] = 128u8
+    bytes[1] = 7u8
+    bytes[15] = 9u8
+    bytes[63] = 128u8
+    assert edge_count(bytes) == 3u32
+    let x=std.simd.u8x64.load(bytes,0u64)
+    let z=std.simd.u8x64.splat(0u8)
+    assert (x != z).bitmask() == 9223372036854808579u64
+    let d = std.simd.u8x32.usdot(std.simd.i32x8.splat(0i32),std.simd.u8x32.splat(127u8),std.simd.i8x32.splat(-2i8))
+    assert std.simd.i32x8.reduce_add(d) == -8128i32
+    let words = std.simd.u16x16.load(bytes, 0u64)
+    assert std.simd.u16x16.reduce_add(words) == 4224u16
+}
+"#;
+    let dir = source_tree(
+        "bit_vectors",
+        &[
+            ("package.blood", "Package { name: \"bit_vectors\", caps: [] }\n"),
+            ("bit_vectors.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
