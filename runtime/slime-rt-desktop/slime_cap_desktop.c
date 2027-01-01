@@ -88,7 +88,7 @@ static int env_truthy(const char *name) {
 }
 
 static char *dup_slice_cstr(const uint8_t *ptr, uint64_t len) {
-    if (len > (uint64_t)(16u * 1024u * 1024u)) return NULL;
+    if ((!ptr && len) || len > (uint64_t)(16u * 1024u * 1024u)) return NULL;
     char *s = (char *)malloc((size_t)len + 1u);
     if (!s) return NULL;
     if (ptr && len > 0u) memcpy(s, ptr, (size_t)len);
@@ -171,7 +171,13 @@ static void init_desktop(void) {
         if (buf && slime_desktop_create_replay(buf, len, &s_desktop) == SLIME_IO_OK) { free(buf); return; }
         free(buf); (void)slime_desktop_create_denied(&s_desktop); return;
     }
-    if (env_truthy("SLIME_DESKTOP_HEADLESS") && slime_desktop_create_headless(0u, &s_desktop) == SLIME_IO_OK) return;
+    if (env_truthy("SLIME_DESKTOP_HEADLESS")) {
+        uint32_t opts = env_truthy("SLIME_DESKTOP_VIRTUAL_PICKER")
+            ? SLIME_DESKTOP_FLAG_VIRTUAL_PICKER : 0u;
+        if (slime_desktop_create_headless(opts, &s_desktop) != SLIME_IO_OK)
+            (void)slime_desktop_create_denied(&s_desktop);
+        return;
+    }
     if (desktop_granted()) {
         uint32_t opts = (env_truthy("SLIME_DESKTOP_PREFER_X11") ? SLIME_DESKTOP_FLAG_PREFER_X11 : 0u)
                       | (env_truthy("SLIME_DESKTOP_PREFER_WL")  ? SLIME_DESKTOP_FLAG_PREFER_WL  : 0u)
@@ -218,10 +224,20 @@ int32_t slime_cap_desktop_close(uint64_t win) {
     flush_record_locked(); pthread_mutex_unlock(&s_lock);
     return (int32_t)slime_desktop_close(ctx, win);
 }
+static void replace_picked_name(uint64_t win, char *owned) {
+    pthread_mutex_lock(&s_lock);
+    win_slot_t *slot = find_slot(win);
+    if (slot) {
+        free(slot->picked_name);
+        slot->picked_name = owned;
+    } else free(owned);
+    pthread_mutex_unlock(&s_lock);
+}
+
 int32_t slime_cap_desktop_next_event(uint64_t win, int32_t timeout_ms, uint32_t *out_kind) {
     if (!out_kind) return SLIME_IO_ERR_INVALID_INPUT;
     *out_kind = 0u;
-    pthread_mutex_lock(&s_lock); win_slot_t *sb = find_slot(win); if (sb) { free(sb->picked_name); sb->picked_name = NULL; } pthread_mutex_unlock(&s_lock);
+    replace_picked_name(win, NULL);
     slime_desktop_event_t ev; memset(&ev, 0, sizeof(ev));
     slime_io_err_t err = slime_desktop_next_event(cap_desktop(), win, timeout_ms, &ev);
     if (err != SLIME_IO_OK) return (int32_t)err;
@@ -354,46 +370,25 @@ static int32_t dialog_common(
 ) {
     if (!out_file) return SLIME_IO_ERR_INVALID_INPUT;
     *out_file = 0u;
-    pthread_mutex_lock(&s_lock);
-    win_slot_t *slot = find_slot(win);
-    if (slot) {
-        free(slot->picked_name);
-        slot->picked_name = NULL;
-    }
-    pthread_mutex_unlock(&s_lock);
+    replace_picked_name(win, NULL);
     char *dname = dup_slice_cstr(name_ptr, name_len);
     char *filt = dup_slice_cstr(filt_ptr, filt_len);
     if (!dname || !filt) { free(dname); free(filt); return SLIME_IO_ERR_NO_SPACE; }
     uint64_t fh = 0u;
-    slime_io_err_t err = is_save
-        ? slime_desktop_save_file_dialog(cap_desktop(), win, dname, filt, &fh, NULL, 0, NULL)
-        : slime_desktop_open_file_dialog(cap_desktop(), win, dname, filt, &fh, NULL, 0, NULL);
+    slime_io_err_t err = (is_save ? slime_desktop_save_file_dialog : slime_desktop_open_file_dialog)(
+        cap_desktop(), win, dname, filt, &fh, NULL, 0, NULL);
     free(dname);
     free(filt);
     if (err != SLIME_IO_OK) return (int32_t)err;
     const char *display = NULL;
-    size_t display_len = 0u;
-    slime_io_err_t nerr = slime_desktop_file_display_name(cap_desktop(), fh, &display, &display_len);
-    if (nerr != SLIME_IO_OK || !display) {
-        (void)slime_desktop_file_close(cap_desktop(), fh);
-        return (int32_t)(nerr != SLIME_IO_OK ? nerr : SLIME_IO_ERR_IO);
-    }
-    char *dup = (char *)malloc(display_len + 1u);
+    size_t display_len;
+    err = slime_desktop_file_display_name(cap_desktop(), fh, &display, &display_len);
+    char *dup = err == SLIME_IO_OK && display ? strdup(display) : NULL;
     if (!dup) {
         (void)slime_desktop_file_close(cap_desktop(), fh);
-        return SLIME_IO_ERR_NO_SPACE;
+        return err != SLIME_IO_OK ? (int32_t)err : (display ? SLIME_IO_ERR_NO_SPACE : SLIME_IO_ERR_IO);
     }
-    memcpy(dup, display, display_len);
-    dup[display_len] = '\0';
-    pthread_mutex_lock(&s_lock);
-    win_slot_t *slot2 = find_slot(win);
-    if (slot2) {
-        free(slot2->picked_name);
-        slot2->picked_name = dup;
-    } else {
-        free(dup);
-    }
-    pthread_mutex_unlock(&s_lock);
+    replace_picked_name(win, dup);
     *out_file = fh;
     return SLIME_IO_OK;
 }

@@ -15,6 +15,16 @@ impl MirLowerCtx<'_> {
             Ty::View(inner) | Ty::MutView(inner) => *inner,
             other => other,
         };
+        if method == "as_utf8" && matches!(&source, Ty::Slice(e) if **e == Ty::Int(slime_check::ty::IntTy::U8)) {
+            let at = self.materialize_place(b, base, false, s);
+            // A named slice parameter may specialize to a borrowed fixed array.
+            // Normalize both forms to a shared slice before returning the loan.
+            let (bytes, storage) = self.storage_place(&b.func, at);
+            let valid = utf8::validate(b, &bytes, s);
+            return Some(self.maybe_row(b, text_type(), valid, s, |ctx, b| {
+                ctx.full_slice(b, bytes, &storage, false, s)
+            }));
+        }
         if let Ty::Option(payload) = &source {
             if method == "as_view" && args.is_empty() {
                 let at = self.materialize_place(b, base, false, s);

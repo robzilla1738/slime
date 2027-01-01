@@ -3966,6 +3966,18 @@ doc = "Validates UTF-8 bytes and returns an owned String."
 std_mod = "str"
 
 [[builtins]]
+receiver = "str"
+method = "view_utf8"
+kind = "static"
+signature = "str.view_utf8(bytes: [u8]) -> Option<str> from bytes"
+params = ["Slice<U8>"]
+returns = "Option<Str>"
+example = "let data = [194u8, 162u8]\nassert str.view_utf8(data) == Some(\"¢\")\nassert str.view_utf8(data[1usize..2usize]).is_none()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Borrows validated UTF-8 bytes without allocation. Invalid input returns None."
+std_mod = "str"
+
+[[builtins]]
 receiver = "String"
 method = "push"
 kind = "method"

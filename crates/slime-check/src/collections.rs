@@ -176,6 +176,9 @@ impl Checker<'_> {
                 "raw_str" => (vec![], Ty::Str, false),
                 _ => return None,
             },
+            Ty::Slice(e) if method == "as_utf8" && self.tctx.resolve(e) == u8_ty => {
+                (vec![], Ty::Option(Box::new(Ty::Str)), false)
+            }
             Ty::Str if method == "as_bytes" => (vec![], Ty::Slice(Box::new(u8_ty)), false),
             Ty::String | Ty::Str if method == "bytes" => (vec![], Ty::Slice(Box::new(u8_ty)), false),
             Ty::String | Ty::Str if method == "chars" => (vec![], Ty::VecList(Box::new(Ty::Char)), false),

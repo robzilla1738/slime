@@ -263,6 +263,7 @@ pub(crate) fn collection_return_loan(
         | (Ty::MapEntry(..), "or_insert" | "or_insert_with") => Some(true),
         (Ty::Option(_), "as_view")
         | (Ty::Array(..) | Ty::VecList(_) | Ty::Slice(_), "as_slice")
+        | (Ty::Slice(_), "as_utf8")
         | (Ty::String, "as_str")
         | (Ty::Owned(_), "view" | "raw" | "raw_str")
         | (Ty::String | Ty::Str | Ty::VecList(_) | Ty::Slice(_), "slice")

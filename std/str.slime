@@ -13,6 +13,13 @@ fn upper_ascii_byte(b: u8) -> u8 {
 }
 
 impl str {
+    /// Validate the complete slice and borrow the same bytes as text.
+    /// No allocation or replacement characters. Invalid input returns None.
+    @no_alloc
+    pub fn view_utf8(bytes: [u8]) -> Option<str> from bytes {
+        bytes.as_utf8()
+    }
+
     pub fn from_utf8(bytes: [u8]) -> Result<String, str> {
         String.from_utf8(bytes)
     }

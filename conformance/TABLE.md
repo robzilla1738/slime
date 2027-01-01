@@ -5,8 +5,8 @@ Do not edit by hand. Each cell names a runnable program under
 `conformance/cases/` and is either `works` or `refused:<error code>`
 (`E<code>` compiler diagnostic or `TRAP_<n>` standardized runtime trap code).
 
-- Rows: 1090 (77 features, 1013 library operations)
-- Cells: 4360 (3992 works, 368 refused)
+- Rows: 1095 (77 features, 1018 library operations)
+- Cells: 4380 (4002 works, 378 refused)
 - Backends: vm, jit, native, wasm
 - Spec rules linked: 119
 - Recorded gaps: 5
@@ -4099,6 +4099,20 @@ Contract: `contracts/v007_ops.toml#builtins.str.from_utf8.static`.
 | jit | `works` | `conformance/cases/library/builtin__str.from_utf8.static.slime` |
 | native | `works` | `conformance/cases/library/builtin__str.from_utf8.static.slime` |
 | wasm | `works` | `conformance/cases/library/builtin__str.from_utf8.static.slime` |
+
+### `library.builtin.str.view_utf8.static` — str.view_utf8(bytes: [u8]) -> Option<str> from bytes
+
+Borrows validated UTF-8 bytes without allocation. Invalid input returns None.
+
+Spec: `01#3.5`.
+Contract: `contracts/v007_ops.toml#builtins.str.view_utf8.static`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__str.view_utf8.static.slime` |
+| jit | `works` | `conformance/cases/library/builtin__str.view_utf8.static.slime` |
+| native | `works` | `conformance/cases/library/builtin__str.view_utf8.static.slime` |
+| wasm | `works` | `conformance/cases/library/builtin__str.view_utf8.static.slime` |
 
 ### `library.builtin.String.push.method` — String.push(mut self, ch: char)
 
@@ -12934,6 +12948,20 @@ Contract: `contracts/v007_ops.toml#builtins.Net.tcp_listen_addr.cap`.
 | native | `works` | `conformance/cases/library/builtin__Net.tcp_listen_addr.cap.slime` |
 | wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Net.tcp_listen_addr.cap.slime` |
 
+### `library.builtin.Net.resolve_host.cap` — Net.resolve_host(host: str) -> Result<SockAddr, IoError>
+
+Resolves a granted hostname or loopback literal once to an IPv4 SockAddr with port 0.
+
+Spec: `04#1`.
+Contract: `contracts/v007_ops.toml#builtins.Net.resolve_host.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Net.resolve_host.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Net.resolve_host.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Net.resolve_host.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Net.resolve_host.cap.slime` |
+
 ### `library.builtin.Net.tcp_connect_host.cap` — Net.tcp_connect_host(host: str, port: u32, deadline_ns: u64) -> Result<TcpStream, IoError>
 
 Resolves a granted hostname once, blocks private/non-global IPs, and connects directly to a validated IP.
@@ -13928,6 +13956,20 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.clipboard_set.handle`.
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.clipboard_set.handle.slime` |
 | wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.clipboard_set.handle.slime` |
 
+### `library.builtin.PickedFile.display_name.handle` — PickedFile.display_name(self) -> Result<String, IoError>
+
+Returns the basename display name of a granted PickedFile handle.
+
+Spec: `04#1`.
+Contract: `contracts/v007_ops.toml#builtins.PickedFile.display_name.handle`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__PickedFile.display_name.handle.slime` |
+| jit | `works` | `conformance/cases/library/builtin__PickedFile.display_name.handle.slime` |
+| native | `works` | `conformance/cases/library/builtin__PickedFile.display_name.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__PickedFile.display_name.handle.slime` |
+
 ### `library.builtin.DesktopWindow.open_file_dialog.handle` — DesktopWindow.open_file_dialog(mut self, default_name: str, filter: str) -> Result<PickedFile, IoError>
 
 Shows a native open-file dialog returning a capability handle scoped strictly to the picked file.
@@ -14235,6 +14277,34 @@ Contract: `contracts/v007_ops.toml#builtins.Gpu.workgroup_barrier.cap`.
 | jit | `refused:E0331` | `conformance/cases/library/builtin__Gpu.workgroup_barrier.cap.slime` |
 | native | `refused:E0331` | `conformance/cases/library/builtin__Gpu.workgroup_barrier.cap.slime` |
 | wasm | `refused:E0331` | `conformance/cases/library/builtin__Gpu.workgroup_barrier.cap.slime` |
+
+### `library.builtin.Gpu.readback.cap` — Gpu.readback(buf)
+
+Reads a GPU buffer back to host memory.
+
+Spec: `03#1`, `03#2`.
+Contract: `contracts/v007_ops.toml#builtins.Gpu.readback.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__Gpu.readback.cap.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Gpu.readback.cap.slime` |
+| native | `refused:TRAP_14` | `conformance/cases/library/builtin__Gpu.readback.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Gpu.readback.cap.slime` |
+
+### `library.builtin.Gpu.map_read.cap` — Gpu.map_read(buf)
+
+Maps a GPU buffer for host readback.
+
+Spec: `03#1`, `03#2`.
+Contract: `contracts/v007_ops.toml#builtins.Gpu.map_read.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__Gpu.map_read.cap.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Gpu.map_read.cap.slime` |
+| native | `refused:TRAP_14` | `conformance/cases/library/builtin__Gpu.map_read.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Gpu.map_read.cap.slime` |
 
 ### `library.builtin.Gpu.storage_barrier.cap` — Gpu.storage_barrier()
 
