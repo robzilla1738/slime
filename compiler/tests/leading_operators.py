@@ -44,8 +44,8 @@ class Indent(unittest.TestCase):
             pub fn main() { println(f(-2)) }
         """, "true\n")
 
-    def test_geometry(self):
-        for name in ("convex_hull", "line_reduce", "polygon_simple"):
+    def test_continued_package_expressions(self):
+        for name in ("convex_hull", "line_reduce", "polygon_simple", "datetime_tz"):
             with self.subTest(name=name):
                 tests = native_testing.NativeTesting.compare(self, Path("packages") / name / "src/lib.slime")
                 self.assertEqual(len(tests), 2)

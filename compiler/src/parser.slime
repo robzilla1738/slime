@@ -22,7 +22,13 @@ pub struct ParseResult {
     pub diags: Vec<Diag>,
 }
 
+struct LineIndent {
+    offset: u32,
+    columns: usize,
+}
+
 struct Parser {
+    indents: Vec<LineIndent>,
     pos: usize,
     delim_depth: u32,
     depth: u32,
@@ -318,12 +324,63 @@ fn is_dot_cont(toks: [Token], p: Parser) -> bool {
 
 fn is_uncond_bin_cont(toks: [Token], p: Parser) -> bool {
     match cur_kind(toks, p) {
-        .AmpAmp => true, .PipePipe => true, .Plus => true, .Star => true, .Slash => true,
+        .AmpAmp => true, .Plus => true, .Star => true, .Slash => true,
         .Percent => true, .EqEq => true, .BangEq => true, .Lt => true,
         .LtEq => true, .Gt => true, .GtEq => true, .Amp => true,
         .Caret => true, .Shl => true, .Shr => true,
         _ => false,
     }
+}
+
+// A leading minus or || can start a fresh statement. Only an indented
+// continuation attaches to the left operand. Index changes in indentation
+// once, so a long expression never repeatedly scans its source line.
+fn line_indents(src: [u8]) -> Vec<LineIndent> {
+    let mut entries: Vec<LineIndent> = Vec.new()
+    let mut i = 0usize
+    let mut last = 0usize
+    while i < src.len() {
+        let start = i
+        let mut columns = 0usize
+        while i < src.len() {
+            if src[i] == 32u8 { columns += 1usize }
+            else if src[i] == 9u8 { columns = (columns / 4usize + 1usize) * 4usize }
+            else { break }
+            i += 1usize
+        }
+        if columns != last {
+            entries.push(LineIndent { offset: start.to_u32(), columns: columns })
+            last = columns
+        }
+        while i < src.len() && src[i] != 10u8 { i += 1usize }
+        i += 1usize
+    }
+    entries
+}
+
+fn line_indent(p: Parser, pos: u32) -> usize {
+    let mut low = 0usize
+    let mut high = p.indents.len()
+    while low < high {
+        let mid = low + (high - low) / 2usize
+        if p.indents[mid].offset <= pos { low = mid + 1usize } else { high = mid }
+    }
+    if low == 0usize { 0usize } else { p.indents[low - 1usize].columns }
+}
+
+fn continues_binary(toks: [Token], p: Parser, left: u32) -> bool {
+    let lhs = left.to_usize()
+    match p.ast.exprs[lhs].kind {
+        .Return => return false,
+        .Break => return false,
+        .Continue => return false,
+        .Assert => return false,
+        .Error => return false,
+        _ => {}
+    }
+    if is_uncond_bin_cont(toks, p) { return true }
+    (check(toks, p, .Minus) || check(toks, p, .PipePipe)) &&
+        line_indent(p, cur_start(toks, p)) > line_indent(p, p.ast.exprs[lhs].start)
 }
 
 fn at_stmt_term(toks: [Token], p: Parser) -> bool {
@@ -1740,7 +1797,7 @@ fn parse_expr_bp(toks: [Token], mut p: Parser, min_bp: u8, allow_struct_lit: boo
     }
     let mut lhs = parse_prefix_expr(toks, mut p, allow_struct_lit)
     loop {
-        if p.delim_depth == 0u32 && cur_nl(toks, p) && p.last_ended_stmt && !is_dot_cont(toks, p) && !is_uncond_bin_cont(toks, p) {
+        if p.delim_depth == 0u32 && cur_nl(toks, p) && p.last_ended_stmt && !is_dot_cont(toks, p) && !continues_binary(toks, p, lhs) {
             break
         }
         let k = cur_kind(toks, p)
@@ -2556,6 +2613,7 @@ fn parse_item(toks: [Token], mut p: Parser) -> u32 {
 pub fn parse_bytes(src: [u8], edition: Edition) -> ParseResult {
     let lexed = lex_bytes(src, edition, false)
     let mut p = Parser {
+        indents: line_indents(src),
         pos: 0usize,
         delim_depth: 0u32,
         depth: 0u32,
