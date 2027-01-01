@@ -1248,3 +1248,45 @@ test "defaults" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_runtime_budget_observes_selected_path_and_checks_early_returns() {
+    let source = r#"namespace budgets
+@budget(max_heap_allocs: 0, runtime: true)
+pub fn maybe(n: u64) -> u64 {
+    if n == 0 { return 42 }
+    let xs: Vec<u64> = Vec.with_capacity(n)
+    xs.push(n)
+    return xs[0]
+}
+@budget(max_heap_allocs: 1, runtime: true)
+pub fn always(n: u64) -> u64 {
+    let xs: Vec<u64> = Vec.with_capacity(n)
+    xs.push(n)
+    xs[0]
+}
+test "within budget" {
+    assert maybe(0) == 42
+    assert always(3) == 3
+}
+"#;
+    let dir = source_tree("budgets", &[
+        ("package.blood", "Package { name: \"budgets\", caps: [] }\n"),
+        ("budget.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+    let bad = source.replace("maybe(0) == 42", "maybe(3) == 3");
+    fs::write(dir.join("budget.blood"), bad).expect("over-budget call");
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..Default::default()
+    };
+    let report = port_package(SourceLang::Blood, &dir, &dir.with_extension("negative"), &opts)
+        .expect("negative package");
+    let run = report.slime_check.expect("checked test");
+    assert!(run.check_ok);
+    assert_eq!(run.tests_failed, 1);
+}
