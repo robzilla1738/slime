@@ -213,3 +213,20 @@ int clean_plain(struct Plain p) {
     let clean = m.functions.iter().find(|r| r.name == "clean_plain").expect("clean_plain");
     assert!(clean.clean, "clean_plain should remain clean: {:?}", clean.diag_codes);
 }
+
+#[test]
+fn c_indexed_structs_stay_slices_and_overlapping_borrows_need_review() {
+    let module = port_source(
+        SourceLang::C,
+        r#"
+struct Point { int x; };
+int second(const struct Point *points) { return points[1].x; }
+void bump(struct Point *a, const struct Point *b) { a->x += b->x; }
+void overlapping(void) { struct Point p = {1}; bump(&p, &p); }
+"#,
+        "points.c",
+        false,
+    ).expect("valid C");
+    assert!(module.slime_source.contains("points: [Point]"), "{}", module.slime_source);
+    assert!(module.diagnostics.iter().any(|diag| diag.code == "M_C_ALIAS"));
+}
