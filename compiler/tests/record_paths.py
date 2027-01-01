@@ -1,4 +1,8 @@
 """A module qualifier alone does not make a record a variant."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 import generic_calls
@@ -118,6 +122,49 @@ class RecordPaths(unittest.TestCase):
         """, "27\n", {
             "black": "pub fn read() -> i32 { 997i32 }",
         })
+
+    def test_explicit_self(self):
+        self.compare("""
+            mod frame
+            pub fn main() {
+                let value = frame.Cell { count: 15i32 }
+                println(frame.Cell.read(value))
+            }
+        """, "15\n", {
+            "frame": """
+                pub struct Cell { count: i32 }
+                impl Cell { pub fn read(self) -> i32 { self.count } }
+            """,
+        })
+
+    def test_qualified_rejections(self):
+        with tempfile.TemporaryDirectory(dir=".") as td:
+            root = Path(td)
+            (root / "slime.toml").write_text("""
+                [package]
+                name="client"
+                edition="0.5"
+                version="0.1.0"
+                [[bin]]
+                name="main"
+                path="main.slime"
+            """)
+            (root / "frame.slime").write_text("""
+                pub struct Cell { count: i32 }
+                impl Cell { pub fn read(self) -> i32 { self.count } }
+            """)
+            source = root / "main.slime"
+            for method, code in [("missing", "E0310"), ("read", "E0301")]:
+                source.write_text(f"""
+                    mod frame
+                    pub fn main() {{ println(frame.Cell.{method}(3i32)) }}
+                """)
+                for key in ("SLIME", "Z03_SLIMEC"):
+                    with self.subTest(method=method, compiler=key):
+                        result = subprocess.run([os.environ[key], "check", source],
+                                                text=True, capture_output=True, timeout=10)
+                        self.assertGreater(result.returncode, 0)
+                        self.assertIn(code, result.stdout + result.stderr)
 
     def test_homonyms(self):
         self.compare("""
