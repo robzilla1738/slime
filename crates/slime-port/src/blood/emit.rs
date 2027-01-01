@@ -1389,11 +1389,14 @@ impl BloodCtx<'_> {
                                 return;
                             }
                         }
-                        if ty.is_none() && !self.mut_locals.contains(&id) {
+                        let text_array = matches!(ty,Some(TypeExpr::Array(elem,_)) if self.fmt_type(elem)=="str");
+                        if (ty.is_none() || text_array) && !self.mut_locals.contains(&id) {
                             if let Some((storage,refs))=self.text_row(&id, values) {
                                 for binding in storage {self.em.writeln(&binding);}
-                                self.em.writeln(&format!("let {id} = {refs}"));
-                                self.bind_local(&id, "[str]".into());
+                                let declared = ty.as_ref().map(|t|self.fmt_type(t));
+                                let annotation = declared.as_ref().map_or_else(String::new, |t|format!(": {t}"));
+                                self.em.writeln(&format!("let {id}{annotation} = {refs}"));
+                                self.bind_local(&id, declared.unwrap_or_else(|| "[str]".into()));
                                 return;
                             }
                         }

@@ -196,7 +196,9 @@ impl BloodCtx<'_> {
         let mut reserved = Vec::new();
         if let Expr::Field(receiver, method, _) = callee {
             if let Expr::Ident(name, _) = receiver.as_ref() {
-                if self.mutable_methods.contains(method) {
+                if self.mutable_methods.contains(method)
+                    || method == "push" && self.infer_expr_type(receiver).is_some_and(|ty|ty.starts_with("Vec<"))
+                {
                     reserved.push(name.as_str());
                 }
             }
@@ -224,6 +226,7 @@ impl BloodCtx<'_> {
                     | Expr::Unary(..)
                     | Expr::Paren(..)
                     | Expr::Field(..)
+                    | Expr::Index(..)
                     | Expr::StructLit { .. }
             ) && reserved.iter().any(|name| reads_owner(arg_expr, name))
             {
@@ -236,6 +239,11 @@ impl BloodCtx<'_> {
                 && self.infer_expr_type(arg_expr).as_deref() == Some("Vec<String>")
             {
                 self.view_row(idx, arg_expr)
+            } else if let (Some("[str]"), Expr::Call{callee,args,..})=(expected,arg_expr) {
+                match callee.as_ref() {
+                    Expr::Field(owner,method,_) if method=="view_of" && args.is_empty() && self.infer_expr_type(owner).as_deref()==Some("Vec<String>") => self.view_row(idx,owner),
+                    _ => None,
+                }
             } else if let (Some("[str]"), Expr::Array(values, _)) = (expected, arg_expr) {
                 self.text_row(&idx.to_string(), values)
             } else {
@@ -283,6 +291,7 @@ impl BloodCtx<'_> {
                 || matches!(
                     expr,
                     Expr::Call { .. }
+                        | Expr::Index(..)
                         | Expr::StructLit { .. }
                         | Expr::Unary(..)
                         | Expr::Paren(..)
@@ -407,6 +416,7 @@ impl BloodCtx<'_> {
         let Some(ty) = self.infer_expr_type(init) else {
             return false;
         };
+        if self.copy_records.contains(&ty) { return false; }
         let holds_record = self.struct_fields.iter().any(|((record, _), field)| {
             record == &ty
                 && (matches!(field.as_str(), "String" | "_BloodText")
