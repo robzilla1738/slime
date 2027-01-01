@@ -10,6 +10,7 @@ use crate.ast.{
     ParamMode, PatKind, StmtKind, TyKind,
 }
 use crate.resolve.{ResolvedProgram}
+use crate.mir.{lower_assign_op_to_bin}
 use crate.check.{CheckResult, is_float_ty, is_int_ty, slice_type, ty_to_str}
 
 struct GenReg {
@@ -1700,31 +1701,33 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
             }
             .Assign => {
                 let lt = infer_ty(prog, ast, cg, st_ex, "unknown")
-                let lv = emit_expr(prog, ast, mut cg, st_ex, lt.as_str())
                 let rv = emit_expr(prog, ast, mut cg, st_val, lt.as_str())
+                let op = lower_assign_op_to_bin(st_op)
                 let mut line = String.from("  ")
-                line.push_str(lv.as_str())
-                match st_op {
-                    .Assign => { line.push_str(" = "); line.push_str(rv.as_str()) }
-                    .AddAssign => {
-                        line.push_str(" = ")
-                        line.push_str(emit_bin_op_c(13u32, lv.as_str(), rv.as_str(), lt.as_str(), lt.as_str()).as_str())
-                    }
-                    .SubAssign => {
-                        line.push_str(" = ")
-                        line.push_str(emit_bin_op_c(14u32, lv.as_str(), rv.as_str(), lt.as_str(), lt.as_str()).as_str())
-                    }
-                    .MulAssign => {
-                        line.push_str(" = ")
-                        line.push_str(emit_bin_op_c(15u32, lv.as_str(), rv.as_str(), lt.as_str(), lt.as_str()).as_str())
-                    }
-                    .DivAssign => { line.push_str(" /= "); line.push_str(rv.as_str()) }
-                    .RemAssign => { line.push_str(" %= "); line.push_str(rv.as_str()) }
-                    .BitAndAssign => { line.push_str(" &= "); line.push_str(rv.as_str()) }
-                    .BitOrAssign => { line.push_str(" |= "); line.push_str(rv.as_str()) }
-                    .BitXorAssign => { line.push_str(" ^= "); line.push_str(rv.as_str()) }
-                    .ShlAssign => { line.push_str(" <<= "); line.push_str(rv.as_str()) }
-                    .ShrAssign => { line.push_str(" >>= "); line.push_str(rv.as_str()) }
+                if op == NO_NODE {
+                    line.push_str(emit_expr(prog, ast, mut cg, st_ex, lt.as_str()).as_str())
+                    line.push_str(" = ")
+                    line.push_str(rv.as_str())
+                } else {
+                    // Capture the operand before the destination address. Reusing
+                    // the pointer keeps a side-effecting index single-evaluation.
+                    let rt = infer_ty(prog, ast, cg, st_val, lt.as_str())
+                    let operand = fresh_tmp(mut cg)
+                    let mut decl = String.from("  ")
+                    decl.push_str(c_ty(rt.as_str()).as_str())
+                    decl.push_str(" "); decl.push_str(operand.as_str())
+                    decl.push_str(" = "); decl.push_str(rv.as_str()); decl.push_str(";\n")
+                    emit_stmt(mut cg, decl.as_str())
+                    let ptr = fresh_tmp(mut cg)
+                    line.push_str(c_ty(lt.as_str()).as_str())
+                    line.push_str(" *"); line.push_str(ptr.as_str())
+                    line.push_str(" = &(")
+                    line.push_str(emit_expr(prog, ast, mut cg, st_ex, lt.as_str()).as_str())
+                    line.push_str(");\n  ")
+                    let mut dest = String.from("*")
+                    dest.push_str(ptr.as_str())
+                    line.push_str(dest.as_str()); line.push_str(" = ")
+                    line.push_str(emit_bin_op_c(op, dest.as_str(), operand.as_str(), lt.as_str(), rt.as_str()).as_str())
                 }
                 line.push_str(";\n")
                 emit_stmt(mut cg, line.as_str())

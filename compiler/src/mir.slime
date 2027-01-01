@@ -339,7 +339,7 @@ fn expr_ty(checked: CheckResult, off: usize, eid: u32) -> String {
     String.from("unknown")
 }
 
-fn lower_assign_op_to_bin(op: AssignOp) -> u32 {
+pub fn lower_assign_op_to_bin(op: AssignOp) -> u32 {
     match op {
         .AddAssign => 13u32,
         .SubAssign => 14u32,
@@ -363,6 +363,63 @@ fn copy_op(mut c: LowerCtx, op_id: u32) -> u32 {
     let bv = c.f.ops[i].bool_val
     let uv = c.f.ops[i].u32_val
     push_op(mut c, MirOp { kind: k, text: t, suffix: s, bool_val: bv, u32_val: uv })
+}
+
+/// A field/index operand normally evaluates to a temporary. When the place
+/// is mutable, also record how to put each changed child back into its parent.
+/// Capture the index before the call, even if the index itself is a local.
+fn lower_place(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u32, mut stores: Vec<MirStmt>) -> u32 {
+    let eu = eid.to_usize()
+    let indexed = match ast.exprs[eu].kind {
+        .Index => true,
+        .Field => false,
+        _ => return lower_expr(ast, checked, off, mut c, eid),
+    }
+    let base = lower_place(ast, checked, off, mut c, ast.exprs[eu].a, mut stores)
+    let parent = c.f.ops[base.to_usize()].u32_val
+    let mut idx = NO_NODE
+    if indexed {
+        let sub = ast.exprs[eu].b
+        let index = lower_expr(ast, checked, off, mut c, sub)
+        idx = emit_assign_rval(mut c, expr_ty(checked, off, sub).as_str(), MirRval {
+            kind: .Use, op_code: 0u32, name: String.new(),
+            ops_start: index, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+        })
+    }
+    let os = copy_op(mut c, base)
+    if indexed { let _ = copy_op(mut c, idx) }
+    let child = emit_assign_rval(mut c, expr_ty(checked, off, eid).as_str(), MirRval {
+        kind: if indexed { RvalKind.Index } else { RvalKind.Field },
+        op_code: 0u32, name: ast.exprs[eu].text.clone(),
+        ops_start: os, ops_len: if indexed { 2u32 } else { 1u32 }, modes_start: 0u32, names_start: 0u32,
+    })
+    let value = push_rval(mut c, MirRval {
+        kind: .Use, op_code: 0u32, name: String.new(),
+        ops_start: child, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+    })
+    stores.push(MirStmt {
+        kind: if indexed { MStmtKind.StoreIndex } else { MStmtKind.StoreField },
+        dst: parent, idx_op: idx, field: ast.exprs[eu].text.clone(), rval: value,
+    })
+    child
+}
+
+fn store_places(mut c: LowerCtx, mut stores: Vec<MirStmt>) {
+    let bb = c.cur_bb
+    while stores.len() > 0usize {
+        match stores.pop() {
+            Some(st) => push_stmt(mut c, bb, take st),
+            None => { assert false }
+        }
+    }
+}
+
+fn lower_arg(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, ai: usize, mut stores: Vec<MirStmt>) -> u32 {
+    let value = ast.call_args[ai].value
+    match ast.call_args[ai].mode {
+        .Mut => lower_place(ast, checked, off, mut c, value, mut stores),
+        _ => lower_expr(ast, checked, off, mut c, value),
+    }
 }
 
 fn lower_block(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, bid: u32) -> u32 {
@@ -433,85 +490,24 @@ fn lower_block(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, bid:
                 }
             }
             .Assign => {
-                let rhs_op = lower_expr(ast, checked, off, mut c, st_val)
-                let bin_opt = lower_assign_op_to_bin(st_op)
-                let tk = ast.exprs[st_expr.to_usize()].kind
-                match tk {
-                    .Path => {
-                        let tname = ast.exprs[st_expr.to_usize()].text.clone()
-                        match lookup_local(c, tname.as_str()) {
-                            Some(lid) => {
-                                if bin_opt == 0xffffffffu32 {
-                                    let rv_id = push_rval(mut c, MirRval {
-                                        kind: .Use, op_code: 0u32, name: String.new(),
-                                        ops_start: rhs_op, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
-                                    })
-                                    let bb = c.cur_bb
-                                    push_stmt(mut c, bb, MirStmt {
-                                        kind: .Assign, dst: lid, idx_op: NO_NODE, field: String.new(), rval: rv_id,
-                                    })
-                                } else {
-                                    let lo = op_local(mut c, lid)
-                                    let ro = copy_op(mut c, rhs_op)
-                                    let rv_id = push_rval(mut c, MirRval {
-                                        kind: .Binary, op_code: bin_opt, name: String.new(),
-                                        ops_start: lo, ops_len: 2u32, modes_start: 0u32, names_start: 0u32,
-                                    })
-                                    let bb = c.cur_bb
-                                    push_stmt(mut c, bb, MirStmt {
-                                        kind: .Assign, dst: lid, idx_op: NO_NODE, field: String.new(), rval: rv_id,
-                                    })
-                                }
-                            }
-                            None => {}
-                        }
-                    }
-                    .Field => {
-                        let base_id = ast.exprs[st_expr.to_usize()].a
-                        let fname = ast.exprs[st_expr.to_usize()].text.clone()
-                        let base_op = lower_expr(ast, checked, off, mut c, base_id)
-                        let base_lid = c.f.ops[base_op.to_usize()].u32_val
-                        let val_to_store = if bin_opt == 0xffffffffu32 {
-                            rhs_op
-                        } else {
-                            let bo = copy_op(mut c, base_op)
-                            let cur_f = emit_assign_rval(mut c, "unknown", MirRval {
-                                kind: .Field, op_code: 0u32, name: fname.clone(),
-                                ops_start: bo, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
-                            })
-                            let lo = copy_op(mut c, cur_f)
-                            let ro = copy_op(mut c, rhs_op)
-                            emit_assign_rval(mut c, "unknown", MirRval {
-                                kind: .Binary, op_code: bin_opt, name: String.new(),
-                                ops_start: lo, ops_len: 2u32, modes_start: 0u32, names_start: 0u32,
-                            })
-                        }
-                        let rv_id = push_rval(mut c, MirRval {
-                            kind: .Use, op_code: 0u32, name: String.new(),
-                            ops_start: val_to_store, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
-                        })
-                        let bb = c.cur_bb
-                        push_stmt(mut c, bb, MirStmt {
-                            kind: .StoreField, dst: base_lid, idx_op: NO_NODE, field: fname, rval: rv_id,
-                        })
-                    }
-                    .Index => {
-                        let base_id = ast.exprs[st_expr.to_usize()].a
-                        let idx_id = ast.exprs[st_expr.to_usize()].b
-                        let base_op = lower_expr(ast, checked, off, mut c, base_id)
-                        let idx_op = lower_expr(ast, checked, off, mut c, idx_id)
-                        let base_lid = c.f.ops[base_op.to_usize()].u32_val
-                        let rv_id = push_rval(mut c, MirRval {
-                            kind: .Use, op_code: 0u32, name: String.new(),
-                            ops_start: rhs_op, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
-                        })
-                        let bb = c.cur_bb
-                        push_stmt(mut c, bb, MirStmt {
-                            kind: .StoreIndex, dst: base_lid, idx_op: idx_op, field: String.new(), rval: rv_id,
-                        })
-                    }
-                    _ => {}
-                }
+                let rhs = lower_expr(ast, checked, off, mut c, st_val)
+                let mut stores: Vec<MirStmt> = Vec.new()
+                let place = lower_place(ast, checked, off, mut c, st_expr, mut stores)
+                let lid = c.f.ops[place.to_usize()].u32_val
+                let op = lower_assign_op_to_bin(st_op)
+                let plain = op == NO_NODE
+                let os = if plain { rhs } else { copy_op(mut c, place) }
+                if !plain { let _ = copy_op(mut c, rhs) }
+                let rv = push_rval(mut c, MirRval {
+                    kind: if plain { RvalKind.Use } else { RvalKind.Binary },
+                    op_code: if plain { 0u32 } else { op }, name: String.new(),
+                    ops_start: os, ops_len: if plain { 1u32 } else { 2u32 }, modes_start: 0u32, names_start: 0u32,
+                })
+                let bb = c.cur_bb
+                push_stmt(mut c, bb, MirStmt {
+                    kind: .Assign, dst: lid, idx_op: NO_NODE, field: String.new(), rval: rv,
+                })
+                store_places(mut c, mut stores)
             }
             .Expr => {
                 let _ = lower_expr(ast, checked, off, mut c, st_expr)
@@ -876,14 +872,14 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             })
         }
         .Call => {
+            let mut stores: Vec<MirStmt> = Vec.new()
             let mut arg_ops: Vec<u32> = Vec.new()
             let mut arg_modes_l: Vec<ParamMode> = Vec.new()
             let mut i = els.to_usize()
             let ie = i + ell.to_usize()
             while i < ie {
                 let am = ast.call_args[i].mode
-                let av = ast.call_args[i].value
-                arg_ops.push(lower_expr(ast, checked, off, mut c, av))
+                arg_ops.push(lower_arg(ast, checked, off, mut c, i, mut stores))
                 arg_modes_l.push(am)
                 i += 1usize
             }
@@ -902,10 +898,12 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                     ops_start: os, ops_len: arg_ops.len().to_u32(), modes_start: ms, names_start: 0u32,
                 })
             }
-            emit_assign_rval(mut c, ety.as_str(), MirRval {
+            let result = emit_assign_rval(mut c, ety.as_str(), MirRval {
                 kind: .Call, op_code: 0u32, name: callee_name,
                 ops_start: os, ops_len: arg_ops.len().to_u32(), modes_start: ms, names_start: 0u32,
             })
+            store_places(mut c, mut stores)
+            result
         }
         .MethodCall => {
             match enum_path_name(c, ast, ea) {
@@ -937,11 +935,12 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                 let shadowed = match lookup_local(c, ns.as_str()) { Some(_) => true, None => false }
                 if checked.module_calls[off + eu] || (!shadowed && (ns.as_str() == "String" || ns.as_str() == "Vec")) {
                     // Module functions and static constructors have no receiver argument.
+                    let mut stores: Vec<MirStmt> = Vec.new()
                     let mut arg_ops: Vec<u32> = Vec.new()
                     let mut i = els.to_usize()
                     let ie = i + ell.to_usize()
                     while i < ie {
-                        arg_ops.push(lower_expr(ast, checked, off, mut c, ast.call_args[i].value))
+                        arg_ops.push(lower_arg(ast, checked, off, mut c, i, mut stores))
                         i += 1usize
                     }
                     let os = c.f.ops.len().to_u32()
@@ -955,10 +954,12 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                     let mut cn = ns
                     cn.push_str(".")
                     cn.push_str(etext.as_str())
-                    return emit_assign_rval(mut c, ety.as_str(), MirRval {
+                    let result = emit_assign_rval(mut c, ety.as_str(), MirRval {
                         kind: .Call, op_code: 0u32, name: cn,
                         ops_start: os, ops_len: arg_ops.len().to_u32(), modes_start: ms, names_start: 0u32,
                     })
+                    store_places(mut c, mut stores)
+                    return result
                 }
             }
             let base_op = lower_expr(ast, checked, off, mut c, ea)
