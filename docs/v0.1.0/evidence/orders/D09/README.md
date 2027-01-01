@@ -1549,3 +1549,20 @@ time slime test packages/media --offline --no-record --json
 ```
 
 Same machine and versions as above. The unmodified reviewer case passed all 14 inputs in 0.35 s. All 40 new mark order comparisons matched HarfBuzz and corrupt lookup references were rejected in 0.71 s. Four-font controls passed in 1.24 and 1.29 s, Latin in 0.32 s, all 21 VM cases in 3.98 s. Incremental native build 13.10 s, driver 4,182,008 bytes (+336). Speed, hardware and fuzz qualification remain open.
+
+### AV1 compound blending and inherited loop-filter adjustments
+
+Proof 5de0fdb9 and dea53a3e, implementations 5018e106 and b1a78a5a. macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, Pillow 13.0.0 and FFmpeg 9.1. The previous decoder passed the intra control then rejected reference filter deltas (2024). After filter support, libaom speed 6 reached unsupported masked compound prediction (2036). Slower libaom modes then exposed a distinct motion-stack issue at speed 2 (1732). AV1 §7.10.2.13 requires completing both lists of a neighboring block before checking whether there are already two candidates.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_av1_compound.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_bidirectional.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_blend.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+All 102 libaom pictures at 176×120 across speeds 8, 6, 4, 2, 1 and 0 matched libdav1d byte for byte, plus the SVT intra control (12.45 s). The speed 0 stream enables both masked and distance-weighted compound syntax. Difference masks reuse a single luma buffer of at most 16,384 bytes. Prior bidirectional and inter-intra blend cases passed in 10.73 and 4.40 s, and all 22 VM tests in 3.83 s. Native build 47.75 s, driver 4,215,448 bytes (+33,440 over 4973195c). Overlapped and global motion, segmentation, high bit depth, film grain, throughput and billion-input qualification remain open.
