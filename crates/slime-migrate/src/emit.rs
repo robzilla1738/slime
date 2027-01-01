@@ -100,6 +100,7 @@ pub struct Emitter {
     pub extra_header_uses: Vec<String>,
     /// Expanded parent `use` lines replacing `use super.*` in direct children to break `parent <-> child` cycles.
     pub super_glob_lines: Option<Vec<String>>,
+    pub(crate) inline_scope: crate::parent_imports::InlineScope,
     /// Items re-exported from `_crate_root` when extracted from `lib.rs`.
     pub extra_root_reexports: Vec<String>,
     /// Private items re-exported from `_crate_root` when extracted from `lib.rs`.
@@ -168,6 +169,7 @@ impl Emitter {
             extra_sibling_mods: Vec::new(),
             extra_header_uses: Vec::new(),
             super_glob_lines: None,
+            inline_scope: Default::default(),
             extra_root_reexports: Vec::new(),
             extra_root_priv_reexports: Vec::new(),
             extra_root_mods: Vec::new(),

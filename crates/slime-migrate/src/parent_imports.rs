@@ -231,3 +231,89 @@ pub(super) fn plan(
         }
     }
 }
+
+/// Slime's parent glob exposes public items only. Keep the parent glob
+/// for those items and carry named private imports by their source path.
+#[derive(Default)]
+pub(crate) struct InlineScope {
+    private: BTreeMap<String, String>,
+    has_exports: bool,
+}
+
+impl InlineScope {
+    pub(crate) fn new(items: &[Item]) -> Self {
+        let mut private = BTreeMap::new();
+        let mut has_exports = false;
+        for item in items {
+            let vis = match item {
+                Item::Use(u) => {
+                    if u.attrs.is_empty() && matches!(u.vis, Visibility::Inherited) {
+                        let mut imports = Vec::new();
+                        collect_use_leaves(&u.tree, Vec::new(), &mut imports);
+                        for line in imports {
+                            let (path, name) = binding(&line);
+                            if path.starts_with("crate.") && !matches!(name, "*" | "_") {
+                                private.insert(name.to_owned(), line);
+                            }
+                        }
+                    }
+                    &u.vis
+                }
+                Item::Struct(i) => &i.vis,
+                Item::Enum(i) => &i.vis,
+                Item::Const(i) => &i.vis,
+                Item::Fn(i) => &i.vis,
+                Item::Type(i) => &i.vis,
+                Item::Mod(i) => &i.vis,
+                Item::Trait(i) => &i.vis,
+                Item::Static(i) => &i.vis,
+                Item::Impl(_) => continue,
+                _ => {
+                    has_exports = true;
+                    continue;
+                }
+            };
+            has_exports |= crate::emit_item_is_exported_vis(vis);
+        }
+        Self {
+            private,
+            has_exports,
+        }
+    }
+
+    pub(crate) fn child(&self, items: &[Item]) -> (Self, Option<Vec<String>>) {
+        let mut child = Self::new(items);
+        if self.private.is_empty() {
+            return (child, None);
+        }
+        let mut inherits = false;
+        let mut explicit = super::collect_file_local_names(items);
+        for item in items {
+            if let Item::Use(u) = item {
+                let mut imports = Vec::new();
+                collect_use_leaves(&u.tree, Vec::new(), &mut imports);
+                if imports.iter().any(|line| line == "super.*") {
+                    if !u.attrs.is_empty() || !matches!(u.vis, Visibility::Inherited) {
+                        return (child, None);
+                    }
+                    inherits = true;
+                }
+                explicit.extend(imports.iter().map(|line| binding(line).1.to_owned()));
+            }
+        }
+        if !inherits {
+            return (child, None);
+        }
+        let mut lines = Vec::new();
+        if self.has_exports {
+            lines.push("super.*".to_owned());
+        }
+        for (name, path) in &self.private {
+            if !explicit.contains(name) {
+                lines.push(path.clone());
+                child.private.insert(name.clone(), path.clone());
+            }
+        }
+        (child, Some(lines))
+    }
+}

@@ -68,6 +68,7 @@ fn standard_trait_paths(items: &[Item], module: &str, name: &str) -> BTreeSet<St
 impl Emitter {
     /// Emits a full parsed Rust file, preserving inner docs, comments, and item ordering.
     pub fn emit_file(&mut self, file: &syn::File) {
+        self.inline_scope = crate::parent_imports::InlineScope::new(&file.items);
         self.text_bound = into_text::TextBound::for_items(&file.items);
         self.display_paths = display::paths(&file.items);
         self.text_parsers = from_str::adapters(&file.items);
@@ -634,6 +635,12 @@ impl Emitter {
             let path_len = self.module_path.len();
             self.module_path.push_str("::");
             self.module_path.push_str(&name);
+            let (scope, inherited) = self.inline_scope.child(items);
+            let inherited = inherited.map(|lines| {
+                lines.into_iter().flat_map(|line| self.rewrite_crate_use(&line)).collect()
+            });
+            let parent_scope = std::mem::replace(&mut self.inline_scope, scope);
+            let parent_glob = std::mem::replace(&mut self.super_glob_lines, inherited);
             let parent_names = std::mem::replace(&mut self.file_local_names, crate::collect_file_local_names(items));
             let parent_hasher = std::mem::replace(&mut self.hasher, hasher::Hasher::for_items(items));
             let parent_iter = std::mem::replace(&mut self.owned_iter, owned_iter::OwnedIter::for_items(items, &self.index));
@@ -665,6 +672,8 @@ impl Emitter {
             self.display_paths = parent_display;
             self.text_parsers = parent_parsers;
             self.file_local_names = parent_names;
+            self.inline_scope = parent_scope;
+            self.super_glob_lines = parent_glob;
             self.module_path.truncate(path_len);
             self.is_root_file = was_root;
             let end_line = im
