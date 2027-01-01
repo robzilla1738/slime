@@ -44,6 +44,17 @@ class Installed(unittest.TestCase):
         self.assertEqual(value.value, 42)
         self.assertNotEqual(shim.slime_bridge_twice(21, None), 0)
 
+    def test_symlinked_commands_resolve_installed_prefix(self):
+        aliases = self.work / "aliases/bin"
+        aliases.mkdir(parents=True)
+        for tool in (self.cli, self.driver):
+            (aliases / tool.name).symlink_to(tool)
+        (self.work / "api.h").write_text("#include <stdint.h>\nint32_t identity(int32_t n);\n")
+        run(self.work, aliases / "slime", "bind", "api.h", "--out", "alias")
+        self.assertIn("identity", (self.work / "alias/src/lib.slime").read_text())
+        self.assertEqual(Path(run(self.work, aliases / "slime-cc", "--abi-dir").strip()),
+                         self.root / "slime-abi")
+
     def test_compiler_and_linker_origin(self):
         resources = run(self.work, self.driver, "clang", "-print-resource-dir").strip()
         self.assertEqual(Path(resources).resolve(), self.root / "lib/clang/23")
