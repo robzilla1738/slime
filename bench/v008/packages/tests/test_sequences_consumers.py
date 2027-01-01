@@ -71,7 +71,7 @@ def reference(name, n, rng):
                     end = next_index+1
                 else:
                     out += [offset,end]
-        call = f"align({src}, {needle}, mut dst)"
+        call = f"align({src}, {needle}, mut scratch, mut dst)"
     else:
         raise ValueError(name)
     setup = f"let mut scratch = [0usize; {n}]\n" if 'scratch' in call else ''
