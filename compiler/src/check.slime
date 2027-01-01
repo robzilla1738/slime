@@ -2807,9 +2807,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     return result
                 }
             }
-            let ns_kind = static_receiver_kind(prog, ast, ctx, ea)
+            let qualified = qualified_type(prog, ast, ctx, ea)
+            let ns_kind = if qualified.is_some() { 1u32 } else { static_receiver_kind(prog, ast, ctx, ea) }
             if ns_kind != 0u32 {
-                let ns = if ns_kind == 2u32 {
+                let ns = if qualified.is_some() { qualified.unwrap() } else if ns_kind == 2u32 {
                     module_target(prog, ctx.caller_mod, ast.exprs[ea.to_usize()].text.as_str())
                 } else { ast.exprs[ea.to_usize()].text.clone() }
                 let mut arg_tys: Vec<String> = Vec.new()
@@ -3586,6 +3587,34 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
 
 /// 1 when `ea` is a primitive type used as a namespace (`f32.from_bits`),
 /// 2 when it names a loaded module (`loops.analyze(...)`), else 0.
+/// Only unshadowed module paths can denote a qualified constructor.
+/// A variable at the root keeps ordinary field/receiver semantics.
+fn namespace_path(ast: Ast, ctx: CheckCtx, expr: u32) -> Option<String> {
+    if expr == NO_NODE { return None }
+    let eu = expr.to_usize()
+    match ast.exprs[eu].kind {
+        .Path => {
+            if lookup_var(ctx, ast.exprs[eu].text.as_str()).is_some() { return None }
+            Some(ast.exprs[eu].text.clone())
+        }
+        .Field => {
+            let mut name = namespace_path(ast, ctx, ast.exprs[eu].a)?
+            name.push_str(".")
+            name.push_str(ast.exprs[eu].text.as_str())
+            Some(name)
+        }
+        _ => None,
+    }
+}
+
+fn qualified_type(prog: ResolvedProgram, ast: Ast, ctx: CheckCtx, expr: u32) -> Option<String> {
+    if expr == NO_NODE || !match ast.exprs[expr.to_usize()].kind { .Field => true, _ => false } { return None }
+    let path = namespace_path(ast, ctx, expr)?
+    let (mi, _) = resolve_type(prog, ctx.caller_mod, path.as_str())?
+    if !visible_module(prog, ctx.caller_mod, prog.mods[mi].name.as_str()) { return None }
+    Some(path)
+}
+
 fn static_receiver_kind(prog: ResolvedProgram, ast: Ast, ctx: CheckCtx, ea: u32) -> u32 {
     if ea == NO_NODE || ea.to_usize() >= ast.exprs.len() { return 0u32 }
     let eu = ea.to_usize()

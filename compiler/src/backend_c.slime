@@ -1497,7 +1497,8 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             }
             if ast.exprs[eu].c != NO_NODE {
                 let inferred = cg.checked.expr_types[cg.mod_off + eu].clone()
-                if inferred.starts_with("(") && !inferred.contains("unknown") {
+                if (inferred.starts_with("(") || inferred.starts_with("Option<") || inferred.starts_with("Result<")) &&
+                   !inferred.contains("unknown") {
                     return concrete_type(ast, cg.checked.instances, cg.active, inferred.as_str())
                 }
                 if is_float_ty(inferred.as_str()) || is_int_ty(inferred.as_str()) { return inferred }
