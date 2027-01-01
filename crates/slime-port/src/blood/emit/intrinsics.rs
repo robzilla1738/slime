@@ -10,25 +10,27 @@ fn path(expr: &Expr) -> Option<String> {
     }
 }
 
-fn lanes(t: &str) -> Option<usize> {
+fn lanes(t: &str) -> Option<(usize, &'static str)> {
     match t {
-        "_Blood_u8x16" => Some(16),
-        "_Blood_u8x32" => Some(32),
+        "_Blood_u8x16" => Some((16, "u8")),
+        "_Blood_u8x32" => Some((32, "u8")),
+        "_Blood_f32x4" => Some((4, "f32")),
+        "_Blood_f64x4" => Some((4, "f64")),
         _ => None,
     }
 }
 
 impl BloodCtx<'_> {
-    fn declare(&mut self, name: &str, body: &str) {
+    pub(super) fn declare(&mut self, name: &str, body: &str) {
         self.helpers
             .entry(name.to_owned())
             .or_insert_with(|| body.to_owned());
     }
 
     pub(super) fn declare_type(&mut self, name: &str) {
-        if let Some(n) = lanes(name) {
-            self.declare(name, &format!("type {name} = [u8; {n}]"));
-        } else if matches!(name, "_Blood_boolx16" | "_Blood_boolx32") {
+        if let Some((n, elem)) = lanes(name) {
+            self.declare(name, &format!("type {name} = [{elem}; {n}]"));
+        } else if matches!(name, "_Blood_boolx4" | "_Blood_boolx16" | "_Blood_boolx32") {
             self.declare(name, &format!("type {name} = u32"));
         } else if name == "_BloodRng" {
             self.declare(name, "struct _BloodRng { state: u64 }");
@@ -42,6 +44,29 @@ impl BloodCtx<'_> {
         let class = path(owner);
         let class = class.as_deref().unwrap_or_default();
         match (class, method.as_str()) {
+            ("std.f32" | "std.f64", "is_finite") => Some("bool".into()),
+            ("std.f32" | "std.f64", "sin_cos") => {
+                let ty = &class[4..];
+                Some(format!("({ty}, {ty})"))
+            }
+            (
+                "std.f32" | "std.f64",
+                "pow" | "ln" | "exp" | "exp2" | "log2" | "sin" | "cos" | "abs" | "round" | "sqrt"
+                | "cbrt" | "min" | "max" | "clamp" | "copysign" | "from_bits" | "fma"
+                | "rem_euclid",
+            ) => Some(class[4..].into()),
+            ("std.perf", "heap_allocs") => Some("u64".into()),
+            ("std.num", "parse_f64" | "parse_f64_bytes") => {
+                Some("Result<f64, _BloodNumError>".into())
+            }
+            ("std.num", "parse_f32" | "parse_f32_bytes") => {
+                Some("Result<f32, _BloodNumError>".into())
+            }
+            ("std.num", "parse_u64") => Some("Result<u64, _BloodNumError>".into()),
+            ("std.text", "repeat" | "from_utf8_slice") => Some("String".into()),
+            ("std.simd.f32x4" | "std.simd.f64x4", "splat" | "from_array") => {
+                Some(format!("_Blood_{}", &class[9..]))
+            }
             ("std.bytes.Bytes", "with_capacity" | "zeroed" | "new") => Some("Vec<u8>".into()),
             ("std.simd.u8x16" | "std.simd.u8x32", "load" | "splat") => {
                 Some(format!("_Blood_{}", class.strip_prefix("std.simd.")?))
@@ -49,13 +74,12 @@ impl BloodCtx<'_> {
             ("std.rand", "seeded") => Some("_BloodRng".into()),
             ("std.bytes", "load_u16_le") => Some("u16".into()),
             ("std.bytes", "load_u32_le") => Some("u32".into()),
-            ("std.bytes", "load_u64_le" | "find_byte3") | ("std.slice", "copy_bytes") => {
-                Some("u64".into())
-            }
-            (_, "view_of" | "view_of_mut")
-                if self.infer_expr_type(owner).as_deref() == Some("Vec<u8>") =>
-            {
-                Some("[u8]".into())
+            ("std.bytes", "load_u64_le" | "find_byte3" | "find_byte2" | "find_byte")
+            | ("std.slice", "copy_bytes") => Some("u64".into()),
+            (_, "view_of" | "view_of_mut") => {
+                let value = self.infer_expr_type(owner)?;
+                let elem = value.strip_prefix("Vec<")?.strip_suffix('>')?;
+                Some(format!("[{elem}]"))
             }
             (_, "next") if self.infer_expr_type(owner).as_deref() == Some("_BloodRng") => {
                 Some("u64".into())
@@ -70,7 +94,7 @@ impl BloodCtx<'_> {
         if !matches!(op, "==" | "!=" | "<" | ">" | "<=" | ">=") {
             return None;
         }
-        let n = self
+        let (n, _) = self
             .infer_expr_type(lhs)
             .as_deref()
             .and_then(lanes)
@@ -86,7 +110,7 @@ impl BloodCtx<'_> {
         lt: Option<&str>,
         rt: Option<&str>,
     ) -> Option<String> {
-        let n = lt.and_then(lanes).or_else(|| rt.and_then(lanes))?;
+        let (n, elem) = lt.and_then(lanes).or_else(|| rt.and_then(lanes))?;
         let name = match op {
             "==" => "eq",
             "!=" => "ne",
@@ -94,18 +118,23 @@ impl BloodCtx<'_> {
             ">" => "gt",
             "<=" => "le",
             ">=" => "ge",
+            "+" if elem != "u8" => "add",
+            "-" if elem != "u8" => "sub",
+            "*" if elem != "u8" => "mul",
+            "/" if elem != "u8" => "div",
             "&" => "and",
             "|" => "or",
             "^" => "xor",
             _ => return None,
         };
-        let name = format!("_blood_{name}{n}");
-        let ty = format!("_Blood_u8x{n}");
+        let name = format!("_blood_{elem}_{name}{n}");
+        let ty = format!("_Blood_{elem}x{n}");
         self.declare_type(&ty);
-        let body = if matches!(op, "&" | "|" | "^") {
+        let body = if matches!(op, "&" | "|" | "^" | "+" | "-" | "*" | "/") {
+            let zero = if elem == "u8" { "0" } else { "0.0" };
             format!(
                 "fn {name}(a: {ty}, b: {ty}) -> {ty} {{
-    let mut v = [0u8; {n}]
+    let mut v = [{zero}{elem}; {n}]
     for i in 0usize..{n}usize {{ v[i] = a[i] {op} b[i] }}
     v
 }}"
@@ -126,7 +155,7 @@ impl BloodCtx<'_> {
             if t.and_then(lanes).is_some() {
                 self.render_expr(expr, None)
             } else {
-                format!("[{}; {n}]", self.render_expr(expr, Some("u8")))
+                format!("[{}; {n}]", self.render_expr(expr, Some(elem)))
             }
         };
         Some(format!(
@@ -147,6 +176,37 @@ impl BloodCtx<'_> {
         let class = path(owner);
         let class = class.as_deref().unwrap_or_default();
         let method = method.as_str();
+        if class == "std.perf" && method == "heap_allocs" && args.is_empty() {
+            return Some("heap_allocs()".into());
+        }
+        if class == "std.num" {
+            if let Some(value) = self.numeric_call(method, args) {
+                return Some(value);
+            }
+        }
+        if let Some(text) = self.text_call(owner, class, method, args) {
+            return Some(text);
+        }
+        if matches!(class, "std.f32" | "std.f64") {
+            return self.float_call(&class[4..], method, args);
+        }
+        if matches!(class, "std.simd.f32x4" | "std.simd.f64x4") {
+            let [(_, _, arg)] = args else { return None };
+            let elem = &class[9..12];
+            let ty = format!("_Blood_{elem}x4");
+            self.declare_type(&ty);
+            let name = format!("_blood_{elem}x4_{method}");
+            let (input, value) = match method {
+                "splat" => (elem, "[x; 4]"),
+                "from_array" | "to_array" => (ty.as_str(), "x"),
+                _ => return None,
+            };
+            self.declare(
+                &name,
+                &format!("fn {name}(x: {input}) -> {ty} {{ {value} }}"),
+            );
+            return Some(format!("{name}({})", self.render_expr(arg, Some(input))));
+        }
         if matches!(class, "std.simd.u8x16" | "std.simd.u8x32") {
             let n = class.strip_prefix("std.simd.u8x")?;
             let ty = format!("_Blood_u8x{n}");
@@ -296,10 +356,11 @@ impl BloodCtx<'_> {
         }
         let ty = self.infer_expr_type(owner)?;
         match (ty.as_str(), method, args) {
-            ("u64", "trailing_zeros" | "leading_zeros" | "count_ones", []) => {
-                Some(format!("{}.{method}().to_u64()", self.render_expr(owner, None)))
-            }
-            ("_Blood_boolx16" | "_Blood_boolx32", "bitmask", []) => {
+            ("u64", "trailing_zeros" | "leading_zeros" | "count_ones", []) => Some(format!(
+                "{}.{method}().to_u64()",
+                self.render_expr(owner, None)
+            )),
+            ("_Blood_boolx4" | "_Blood_boolx16" | "_Blood_boolx32", "bitmask", []) => {
                 Some(self.render_expr(owner, None))
             }
             ("_BloodRng", "next", []) => {
@@ -308,6 +369,14 @@ impl BloodCtx<'_> {
                     "_blood_next(mut {})",
                     self.render_expr(owner, None)
                 ))
+            }
+            (container, "view_of" | "view_of_mut", []) if container.starts_with("Vec<") => {
+                let method = if method == "view_of" {
+                    "as_slice"
+                } else {
+                    "as_mut_slice"
+                };
+                Some(format!("{}.{method}()", self.render_expr(owner, None)))
             }
             ("Vec<u8>", _, _) => self.bytes_method(owner, method, args),
             _ => None,
@@ -322,9 +391,7 @@ impl BloodCtx<'_> {
     ) -> Option<String> {
         if !matches!(
             method,
-            "view_of"
-                | "view_of_mut"
-                | "push_byte"
+            "push_byte"
                 | "push_bytes"
                 | "set"
                 | "reserve"
@@ -337,8 +404,6 @@ impl BloodCtx<'_> {
         }
         let recv = self.render_expr(owner, None);
         match (method, args) {
-            ("view_of", []) => Some(format!("{recv}.as_slice()")),
-            ("view_of_mut", []) => Some(format!("{recv}.as_mut_slice()")),
             ("push_byte", [v]) => Some(format!(
                 "{recv}.push({})",
                 self.render_expr(&v.2, Some("u8"))
@@ -435,3 +500,118 @@ const LOSSY: &str = "fn _blood_utf8_lossy(b: [u8]) -> String {
     }
     out
 }";
+
+impl BloodCtx<'_> {
+    // Typed helper signatures preserve Blood's choice of precision for
+    // unsuffixed literals and evaluate each argument exactly once.
+    fn float_call(
+        &mut self,
+        ty: &str,
+        method: &str,
+        args: &[(bool, bool, Expr)],
+    ) -> Option<String> {
+        let (bits, sign, exponent) = if ty == "f32" {
+            ("u32", "0x80000000u32", "0x7f800000u32")
+        } else {
+            ("u64", "0x8000000000000000u64", "0x7ff0000000000000u64")
+        };
+        let mut ret = ty.to_owned();
+        let body = match (method, args.len()) {
+            ("fma", 3) | ("cbrt", 1) if ty == "f64" => {
+                let name = if method == "fma" {
+                    "fused_mul_add_f64"
+                } else {
+                    "cbrt_f64"
+                };
+                let id = format!("_blood_{name}");
+                self.required.insert(format!("std.math.{name}"), id.clone());
+                let args = args
+                    .iter()
+                    .map(|(_, _, expr)| self.render_expr(expr, Some(ty)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Some(format!("{id}({args})"));
+            }
+            ("from_bits", 1) => {
+                let raw = self.render_expr(&args[0].2, Some(bits));
+                return Some(format!("{ty}.from_bits({raw})"));
+            }
+            ("is_finite", 1) => {
+                ret = "bool".into();
+                format!("(x.to_bits() & {exponent}) != {exponent}")
+            }
+            ("copysign", 2) => {
+                format!("{ty}.from_bits((x.to_bits() & ~{sign}) | (y.to_bits() & {sign}))")
+            }
+            ("sin_cos", 1) => {
+                ret = format!("({ty}, {ty})");
+                "(x.sin(), x.cos())".into()
+            }
+            ("rem_euclid", 2) => "let r = x % y\n    if r < 0.0 { r + y.abs() } else { r }".into(),
+            ("ln", 1) => "x.log()".into(),
+            ("exp2", 1) => "exp2(x)".into(),
+            ("exp" | "log2" | "sin" | "cos" | "abs" | "round" | "sqrt", 1) => {
+                format!("x.{method}()")
+            }
+            ("pow" | "min" | "max", 2) => format!("x.{method}(y)"),
+            ("clamp", 3) => "x.clamp(y, z)".into(),
+            _ => return None,
+        };
+        let id = format!("_blood_{ty}_{method}");
+        let params = ["x", "y", "z"][..args.len()]
+            .iter()
+            .map(|arg| format!("{arg}: {ty}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.declare(
+            &id,
+            &format!("fn {id}({params}) -> {ret} {{\n    {body}\n}}"),
+        );
+        let values = args
+            .iter()
+            .map(|(_, _, arg)| self.render_expr(arg, Some(ty)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!("{id}({values})"))
+    }
+}
+
+impl BloodCtx<'_> {
+    fn numeric_call(&mut self, method: &str, args: &[(bool, bool, Expr)]) -> Option<String> {
+        if let ("min" | "max", [lhs, rhs]) = (method, args) {
+            return Some(format!(
+                "({}).{method}({})",
+                self.render_expr(&lhs.2, None),
+                self.render_expr(&rhs.2, None)
+            ));
+        }
+        let [arg] = args else { return None };
+        let (input, ret, parser) = match method {
+            "parse_u64" => ("str", "u64", "parse_u64_slice"),
+            "parse_f32" => ("str", "f32", "parse_ieee_f32_slice"),
+            "parse_f32_bytes" => ("[u8]", "f32", "parse_ieee_f32_slice"),
+            "parse_f64" => ("str", "f64", "parse_ieee_f64_slice"),
+            "parse_f64_bytes" => ("[u8]", "f64", "parse_ieee_f64_slice"),
+            _ => return None,
+        };
+        let name = format!("_blood_{method}");
+        let bytes = if input == "str" {
+            "text.as_bytes()"
+        } else {
+            "text"
+        };
+        self.required
+            .insert("std.io.NumParseError".into(), "_BloodNumError".into());
+        self.required
+            .insert(format!("std.io.{parser}"), format!("_blood_{parser}"));
+        self.declare(
+            &name,
+            &format!(
+                "fn {name}(text: {input}) -> Result<{ret}, _BloodNumError> {{
+    _blood_{parser}({bytes}, 0usize, text.len())
+}}"
+            ),
+        );
+        Some(format!("{name}({})", self.render_expr(&arg.2, Some(input))))
+    }
+}

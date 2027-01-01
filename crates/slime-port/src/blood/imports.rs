@@ -20,7 +20,7 @@ pub(super) struct Module {
 }
 
 impl Module {
-    fn namespace(&self) -> Vec<String> {
+    pub(super) fn namespace(&self) -> Vec<String> {
         self.file.namespace.clone().unwrap_or_else(|| {
             self.path
                 .with_extension("")
@@ -89,11 +89,12 @@ impl<'a> Exports<'a> {
         Ok(true)
     }
 
-    pub fn build(files: &'a [Module]) -> Result<Self, PortError> {
+    pub fn build(groups: &BTreeMap<Vec<String>, Vec<&'a Module>>) -> Result<Self, PortError> {
         let mut exports = Self::default();
         let mut reexports = Vec::new();
-        for module in files {
-            for item in &module.file.items {
+        for files in groups.values() {
+            let Some(&module) = files.first() else { continue };
+            for item in files.iter().flat_map(|file| &file.file.items) {
                 let name = match item {
                     Item::Fn(f) if f.is_pub => &f.name,
                     Item::Const(c) if c.is_pub => &c.name,

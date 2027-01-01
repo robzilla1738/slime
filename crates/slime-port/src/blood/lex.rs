@@ -109,9 +109,14 @@ pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
         let is_bytes = b == b'b' && bytes.get(i + 1) == Some(&b'"');
         if b == b'"' || is_bytes {
             let start_line = line;
-            i += if is_bytes { 2 } else { 1 };
+            let triple = !is_bytes && bytes[i..].starts_with(b"\"\"\"");
+            let width = if triple { 3 } else { 1 };
+            i += width + usize::from(is_bytes);
             let mut value = Vec::new();
-            while i < bytes.len() && bytes[i] != b'"' {
+            while i < bytes.len() {
+                if bytes[i] == b'"' && (!triple || bytes[i..].starts_with(b"\"\"\"")) {
+                    break;
+                }
                 let byte = bytes[i];
                 i += 1;
                 if byte != b'\\' {
@@ -148,7 +153,10 @@ pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
             if i >= bytes.len() {
                 return Err((start_line, "unterminated string literal".to_owned()));
             }
-            i += 1;
+            i += width;
+            if triple {
+                value = dedent(&value);
+            }
             let kind = if is_bytes { TokKind::Bytes(value) } else {
                 TokKind::Str(String::from_utf8(value).map_err(|_| (line, "invalid UTF-8 text literal".to_owned()))?)
             };
@@ -273,9 +281,23 @@ pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
     Ok(LexOutput { tokens, comments })
 }
 
+// The first newline and the line containing the closing delimiter
+// delimit a block, and its indentation is not part of the value.
+fn dedent(bytes: &[u8]) -> Vec<u8> {
+    let Some(body) = bytes.strip_prefix(b"\r\n").or_else(|| bytes.strip_prefix(b"\n")) else {
+        return bytes.to_vec();
+    };
+    let Some(last) = body.iter().rposition(|b| *b == b'\n') else { return body.to_vec() };
+    let indent = &body[last + 1..];
+    if !indent.iter().all(|b| matches!(b, b' ' | b'\t')) { return body.to_vec(); }
+    body[..last].split(|b| *b == b'\n')
+        .map(|line| line.strip_prefix(indent).unwrap_or(line))
+        .collect::<Vec<_>>().join(&b'\n')
+}
+
 fn match_sym(rest: &str) -> Option<&'static str> {
     const SYMS: &[&str] = &[
-        "..=", "->", "=>", "..", "::", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>",
+        "<<=", ">>=", "??", "..=", "->", "=>", "..", "::", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>",
         "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
         "(", ")", "{", "}", "[", "]", ",", ";", ":", ".", "@", "#",
         "+", "-", "*", "/", "%", "&", "|", "^", "!", "~", "=", "<", ">", "?",

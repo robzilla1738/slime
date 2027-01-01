@@ -1214,3 +1214,126 @@ it("restore", () => {
     run(&dir, "node", &["--test", "scope.test.ts"]);
     check(SourceLang::TypeScript, &dir, 2, 1, 1);
 }
+
+#[test]
+fn blood_record_defaults_and_named_enum_fields_are_not_positional() {
+    let dir = source_tree("records", &[
+        ("package.blood", "Package { name: \"measure\", caps: [] }\n"),
+        ("width.blood", r#"namespace measure
+@derive(Copy)
+pub struct Point { pub x: i32 = 7, pub y: i32 = 30 }
+pub enum Scale { Project { point: Point, weight: i32 }, Zero }
+pub fn area(p: Scale) -> i32 {
+    match p {
+        Scale.Project { weight, point } => (point.x + point.y) * weight
+        .Zero => 0
+    }
+}
+test "defaults" {
+    let p = Point { x: 1 }
+    assert area(Scale.Project { weight: 2, point: p }) == 62
+    assert area(.Project { point: Point {}, weight: 3 }) == 111
+}
+"#),
+    ]);
+    if let Some(exe) = std::env::var_os("BLOOD_BIN") {
+        let native = Command::new(exe)
+            .current_dir(&dir)
+            .args(["test", "--offline"])
+            .env("BLOOD_JOBS", "2")
+            .output()
+            .expect("Blood compiler");
+        let log = format!("{}{}", String::from_utf8_lossy(&native.stdout), String::from_utf8_lossy(&native.stderr));
+        assert!(native.status.success() && log.contains("executed=1 passed=1 failed=0"), "{log}");
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_runtime_budget_observes_selected_path_and_checks_early_returns() {
+    let source = r#"namespace budgets
+@budget(max_heap_allocs: 0, runtime: true)
+pub fn maybe(n: u64) -> u64 {
+    if n == 0 { return 42 }
+    let xs: Vec<u64> = Vec.with_capacity(n)
+    xs.push(n)
+    return xs[0]
+}
+@budget(max_heap_allocs: 1, runtime: true)
+pub fn always(n: u64) -> u64 {
+    let xs: Vec<u64> = Vec.with_capacity(n)
+    xs.push(n)
+    xs[0]
+}
+test "within budget" {
+    assert maybe(0) == 42
+    assert always(3) == 3
+}
+"#;
+    let dir = source_tree("budgets", &[
+        ("package.blood", "Package { name: \"budgets\", caps: [] }\n"),
+        ("budget.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+    let bad = source.replace("maybe(0) == 42", "maybe(3) == 3");
+    fs::write(dir.join("budget.blood"), bad).expect("over-budget call");
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..Default::default()
+    };
+    let report = port_package(SourceLang::Blood, &dir, &dir.with_extension("negative"), &opts)
+        .expect("negative package");
+    let run = report.slime_check.expect("checked test");
+    assert!(run.check_ok);
+    assert_eq!(run.tests_failed, 1);
+}
+
+#[test]
+fn blood_record_update_preserves_base_once_and_respects_source_order() {
+    let dir = source_tree("updates", &[
+        ("package.blood", "Package { name: \"updates\", caps: [] }\n"),
+        ("update.blood", r#"namespace updates
+@derive(Copy)
+pub struct Point { pub x: i32 = 7, pub y: i32 = 30 }
+priv fn tick(mut n: i32) -> i32 { n += 1; n }
+priv fn make(mut n: i32) -> Point { Point { x: 9, y: tick(mut n) } }
+test "update" {
+    let n = 0
+    let p = Point { x: tick(mut n), ..make(mut n) }
+    assert n == 2
+    assert p.x == 1 && p.y == 2
+}
+"#),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_numeric_input_distinguishes_malformed_from_ieee_values() {
+    let dir = source_tree("numeric", &[
+        ("package.blood", "Package { name: \"numeric\", caps: [] }\n"),
+        ("numeric.blood", r#"namespace numeric
+priv fn parse(text: str) -> f32 {
+    try { std.num.parse_f32(text)? } catch { std.Malformed { .. } => 88.0f32 }
+}
+test "IEEE and complete token" {
+    assert !std.f32.is_finite(parse("-1e60"))
+    assert !std.f32.is_finite(parse("+NaN"))
+    assert !std.f32.is_finite(parse("-Infinity"))
+    assert parse(".") == 88.0f32 && parse(" 1") == 88.0f32
+    assert parse("1.e5") == 100000.0f32
+    assert parse("-.5") == -0.5f32
+}
+"#),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}

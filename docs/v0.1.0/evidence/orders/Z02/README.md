@@ -647,3 +647,85 @@ also yielded distinct rounds. No claim of matching host-specific
 random output, arbitrary C pointer arithmetic, locale-specific parsing,
 binary printf output beyond ASCII characters, or complete corpus
 qualification. This is the same package as the library proof above.
+
+## Blood · pinned color package
+
+At 7ead18e8, only 4 of 8 files parsed, 59 functions and 10 tests reached
+the emitter, and the checker failed. The 59/59 local clean count hid
+the missing files. At b5f98725 all eight original files translated with
+121 production functions, 50 tests, 206 comments, 12 Result conversions
+and no reader diagnostics or obligations. Native Blood, Slime VM and JIT
+each passed all 50 original tests. VM took 2.57 s. JIT took 6.45 s
+including compilation. The preceding ANSI package still passed 14/14
+on JIT. No translated sources or expected outputs were edited.
+
+Proof commits b6cd5923, 58bd5d89, a280edd5, 4caf864a, f721e08f and cb0307d5
+exercise records, grammar, runtime budgets, direct rounding, evaluation
+order and IEEE input. The original half-subnormal reference had the wrong
+side of the tie. Commit 478b3337 retains that input and adds the true lower
+neighbor. Both Python Decimal at precision 170 and C strtof confirmed the
+correction. Arithmetic changes 2050ca48, d2f3520c and 0dfa97f6 preserve
+the original strict grammar and add distinct signed decimal and IEEE
+token entry points. Conversion uses exact single-operation fast paths
+and bounded integer division for other tokens. A 58-token Rust reference
+compared both precisions on VM, JIT, native and Wasm in 2.48 s. The
+two signed grammar tests, two midpoint tests and ten Blood package
+checks passed, including a deliberately exceeded runtime budget.
+
+On macOS 27.3 arm64, Rust 1.100.1, Python 3.15.3, Blood 0.0.27 and LLVM
+23.1.8, set BLOOD_SRC to a local anomalyco/blood checkout and BLOOD_BIN
+to the absolute path of the compiler. The generated code needs both the
+[scalar functions](scalar64.md) and [allocation observer](heap-observation.md).
+Before integration, assemble an isolated CLI with those dependencies as
+shown below. Once integrated, build the CLI directly from that tree.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_JOBS=2 BLOOD_NO_VERDICT_CACHE=1
+export OUT="$(mktemp -d)"
+git worktree add --detach "$OUT/compiler" 03ba872c
+git -C "$OUT/compiler" cherry-pick 2050ca48 d2f3520c 0dfa97f6
+(cd "$OUT/compiler" && cargo build --locked --offline -p slime-cli)
+export SLIME_BIN="$OUT/compiler/target/debug/slime"
+cargo build --release --locked --offline -p slime-port
+export PORT="$PWD/target/release/slime-port"
+cargo clippy --offline --locked -p slime-port --all-targets -- -D warnings
+cargo test --offline --locked -p slime-port --test z02_linked_packages blood_
+"$SLIME_BIN" test crates/slime-port/tests/blood_decimal_inputs.slime --backend jit --no-record
+"$SLIME_BIN" test crates/slime-port/tests/decimal_rounding.slime --backend jit --no-record
+time python3 -B crates/slime-port/tests/blood_decimal_reference.py
+mkdir -p "$OUT/source" "$OUT/ports"
+paths=$(python3 -c 'import json; print(" ".join(x["path"] for x in json.load(open("docs/v0.1.0/evidence/orders/Z02/open20_manifest.json"))["blood"]))')
+git -C "$BLOOD_SRC" archive b3b3ac58df3326d9992321c99a4e23195970d8d3 LICENSE $paths | tar -x -C "$OUT/source"
+(cd "$OUT/source/pkg/color" && "$BLOOD_BIN" test --offline)
+for src in "$OUT/source/pkg/"*; do
+    dst="$OUT/ports/$(basename "$src")"
+    "$PORT" pkg blood "$src" -o "$dst" --json >"$dst.json"
+    "$SLIME_BIN" check "$dst" --json >"$dst.check" || echo "incomplete $dst"
+done
+python3 - <<'PY'
+from pathlib import Path
+import os, json
+reports = [json.loads(p.read_text()) for p in (Path(os.environ["OUT"])/"ports").glob("*.json")]
+assert len(reports) == 20
+for key in ("files_total", "parse_errors", "prod_fns_total", "test_fns_total"):
+    print(key, sum(r[key] for r in reports))
+PY
+"$SLIME_BIN" test "$OUT/ports/color" --backend vm --offline --no-record
+"$SLIME_BIN" test "$OUT/ports/color" --backend jit --offline --no-record
+"$SLIME_BIN" test "$OUT/ports/ansi" --backend jit --offline --no-record
+wc -c "$PORT" std/io.slime
+```
+
+The pinned 20-package Blood scan rose from 33 to 99 parsed files out
+of 247. Parsed function counts rose from 478 to 2,026 and parsed test
+counts from 103 to 358. Two complete packages have native parity.
+The remaining 18 are unqualified, including packages where an empty
+root passes checking. Other failures include multiple error types,
+closures, additional standard operations and runtime budgets for
+metrics besides allocations. The package migration target remains open.
+The release reader grew from 1,897,296 to 1,989,376 bytes (+4.85%).
+This tool-size increase remains recorded for optimization and review.
+The standard IO source grew from 44,617 to 50,153 bytes. The corpus run
+uses VM and JIT for the full package. Four-engine decimal parity alone
+does not qualify native or Wasm execution of all 50 package tests.

@@ -53,35 +53,24 @@ impl Package {
     }
 
     pub(crate) fn emit(self) -> Result<Vec<(PathBuf, PortModule)>, PortError> {
-        let exports = Exports::build(&self.0)?;
-        // Private names are shared by the files in a Blood namespace. Keep
-        // internal tests in their implementation module without publishing
-        // private helpers or changing where public imports resolve.
+        // Blood namespaces share all declarations, including private
+        // records, methods, constants and helpers in separate source files.
         let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
-        let mut output = Vec::new();
-        for file in &self.0 {
-            if let Some(ns) = &file.file.namespace {
-                groups.entry(ns).or_default().push(file);
-            } else {
-                output.push((file.path.clone(), file.emit(&exports, &[])));
-            }
+        for module in &self.0 {
+            groups.entry(module.namespace()).or_default().push(module);
         }
+        for group in groups.values_mut() {
+            group.sort_by_key(|m| (
+                !m.file.items.iter().any(|item| matches!(item, ast::Item::Fn(f) if f.name == "main")),
+                m.is_test_file,
+                &m.path,
+            ));
+        }
+        let exports = Exports::build(&groups)?;
+        let mut output = Vec::new();
         for files in groups.into_values() {
-            let (tests, sources): (Vec<_>, Vec<_>) = files.into_iter().partition(|m| {
-                m.file.items.iter().any(|item| matches!(item, ast::Item::Test(_)))
-                    && m.file.items.iter().all(|item| match item {
-                        ast::Item::Test(_) => true,
-                        ast::Item::Fn(f) => !f.is_pub,
-                        ast::Item::Const(c) => !c.is_pub,
-                        _ => false,
-                    })
-            });
-            if let [source] = sources.as_slice() {
-                output.push((source.path.clone(), source.emit(&exports, &tests)));
-            } else {
-                for file in sources.into_iter().chain(tests) {
-                    output.push((file.path.clone(), file.emit(&exports, &[])));
-                }
+            if let Some((source, siblings)) = files.split_first() {
+                output.push((source.path.clone(), source.emit(&exports, siblings)));
             }
         }
         Ok(output)
