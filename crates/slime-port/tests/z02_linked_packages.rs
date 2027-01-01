@@ -89,6 +89,19 @@ func TestRank(t *testing.T) {
 "#,
             ),
             (
+                "public_test.go",
+                r#"package units_test
+import (
+    "testing"
+    digits "example.org/units"
+    "example.org/units/nested"
+)
+func TestPublic(t *testing.T) {
+    if digits.Rank(91) != 19 || nested.Scale(4) != 68 { t.Fatal("public imports") }
+}
+"#,
+            ),
+            (
                 "nested/scale.go",
                 "package nested\nfunc Scale(x int32) int32 { return x*17 }\n",
             ),
@@ -104,7 +117,7 @@ func TestScale(t *testing.T) {
         ],
     );
     run(&dir, "go", &["test", "./..."]);
-    check(SourceLang::Go, &dir, 5, 3, 2);
+    check(SourceLang::Go, &dir, 6, 3, 3);
 }
 
 #[test]
