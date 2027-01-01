@@ -25,3 +25,43 @@ Every entry point enforces caller-supplied `MediaLimits` (input bytes, output by
 | H.264 | `media.h264` | `decode_h264_idr` decodes one progressive 8-bit 4:2:0 Annex B IDR access unit with in-band SPS and PPS, CAVLC or CABAC and raster-ordered intra slices to planar I420. `decode_h264_video` also reconstructs P pictures with up to 16 short-term reference frames in a sliding window, list reordering, per-reference prediction weights, fractional motion, skipped macroblocks and IDR refresh. Annex B returns display order for picture order type 0, including open GOPs and hierarchical B pictures with spatial or temporal direct motion, default or implicit bidirectional weights, 8×8 direct inference and short-term reference removal (MMCO 1). The untimed MP4 reader retains decode order. High profile supports adaptive 4×4 and 8×8 luma prediction and transforms with flat, default or custom 4×4 and 8×8 scaling lists in either parameter set, including separate chroma weights. MP4 decoding accepts one SPS and PPS in `avcC` and one-, two- or four-byte NAL length prefixes. Long-term references, other adaptive marking operations, B pictures with explicit weight tables, direct 4×4 inference or other order types, interlacing, slice groups, arbitrary slice ordering and transform bypass are unsupported. |
 | VP8 | `media.vp8` | `decode_vp8_ivf` and `decode_vp8_packets` decode fixed-resolution keyframes and inter frames into tightly packed Y, U and V planes (I420). Supports split motion, fractional prediction, last/golden/alternate references and hidden pictures. |
 | GPU kernels | `media.gpu` | `@cpu_gpu` pointwise kernels (`ycbcr_bt601_to_rgba`, `ycbcr_bt709_to_rgba`, `ycbcr_bt2020_to_rgba`, `jpeg_ycbcr_to_rgba`, `srgb_rgba_to_linear`, `linear_rgba_to_srgb`, `premultiply_rgba`, `composite_over_rgba`) verified via `--gpu-oracle` and compiled to WGSL/MSL/HLSL/SPIR-V/Wasm32. |
+
+## Replay a decoder mutation test
+
+Build the test consumer and give it a small, valid file, a decoder selector, a
+positive iteration count and a nonzero random seed. Both numbers are decimal
+unsigned 64-bit integers.
+
+```sh
+slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+SLIME_GRANT_FS_ROOT="$PWD" "$MCLI" fuzz-decode sample.png png 12 739
+```
+
+The consumer reads the seed file once. Use files up to 4 MiB. It checks that
+the decoder accepts the unmodified bytes before running any mutations. Each
+case starts from those same bytes. The cycle is truncation, a single bit
+flip, complementing one byte and applying nonzero XOR masks to a run of up to
+16 bytes. It discards the result and reports counts for decoded and rejected
+inputs. The two counts must sum to the requested iterations. Repeat the
+command with the same input and executable to replay a run. Reduce the count
+to isolate the first failing prefix of the run. No file is written.
+
+| Input | Selector |
+| --- | --- |
+| Still image or SVG | `png`, `jpeg`, `jpeg-gpu`, `webp`, `avif`, `svg` |
+| Animation | `apng`, `webp-anim`, `avif-anim` |
+| OpenType layout | `font` |
+| Audio | `wav`, `flac`, `mp3`, `opus` (Ogg) |
+| AVI | `avi` |
+| Annex B | `h264`, `hevc` |
+| IVF | `vp8`, `vp9`, `av1` |
+| WebM | `webm-opus`, `webm-vp8`, `webm-vp9`, `webm-av1` |
+| MP4 with presentation timestamps | `mp4-h264`, `mp4-hevc`, `mp4-av1` |
+
+The test limits input and output to 4 MiB each, width and height to 1,024
+each, pixels and samples to 1,048,576 each, chunks to 4,096 and frames to
+256. These are decoder limits. The CLI reads the caller's seed file before
+checking its length. The JPEG GPU selector exercises the portable kernel
+path and does not establish hardware execution. The existing `fuzz` command
+still generates short random inputs without requiring a valid file.
