@@ -984,6 +984,12 @@ static slime_task_id_t pop_live_recv_waiter_locked(slime_chan_t *chan) {
     return tid;
 }
 
+static slime_task_id_t chan_next_recv_wake_locked(slime_chan_t *c, bool *n) {
+    slime_task_id_t r = pop_live_recv_waiter_locked(c);
+    if (!r && c->blk_recv_head && !(r = c->blk_recv_head->tid) && n) *n = true;
+    return r;
+}
+
 static bool pop_send_waiter_head_locked(slime_chan_t *chan, slime_task_id_t *out_tid, uint8_t **out_item) {
     if (chan->sw_head == UINT32_MAX) return false;
     uint32_t idx = chan->sw_head;
@@ -1225,9 +1231,8 @@ int slime_chan_poll_recv_wait_seq(
     if (!chan || !out_item) {
         return -1;
     }
-    slime_task_id_t wake_sender = 0;
-    uint64_t rseq = 0;
-    uint64_t sseq = 0;
+    slime_task_id_t wake_sender = 0, wake_recv = 0;
+    uint64_t rseq = 0, sseq = 0;
     SLIME_REC_TLS_FLUSH();
     st_mutex_lock(&chan->mu);
     /* Expiry committed this wait's outcome under the same lock. A new
@@ -1259,15 +1264,15 @@ int slime_chan_poll_recv_wait_seq(
         chan_mcr_locked(chan, 2u, task_id, rseq);
         st_mutex_lock(&chan->pool->mu);
         chan_clear_task_wait_locked(chan, task_id);
-        slime_task_id_t stid = 0;
-        uint8_t *sitem = NULL;
+        slime_task_id_t stid = 0; uint8_t *sitem = NULL; bool notify = false;
         if (chan_pop_live_sender_locked(chan, &stid, &sitem)) {
-            sseq = chan_ring_push_locked(chan, sitem);
-            free(sitem);
-            wake_sender = stid;
+            sseq = chan_ring_push_locked(chan, sitem); free(sitem); wake_sender = stid;
             record_send_res_locked(chan, wake_sender, 1, NULL);
+            wake_recv = chan_next_recv_wake_locked(chan, &notify);
         }
         st_mutex_unlock(&chan->pool->mu);
+        if (notify) chan_notify_locked(chan);
+        if (wake_sender) chan_signal_wake_locked(chan);
         st_mutex_unlock(&chan->mu);
         goto recv_ok;
     }
@@ -1380,6 +1385,7 @@ recv_ok:
     if (wake_sender != 0) chan_emit_ev(chan, SLIME_EV_CHAN_SEND, wake_sender, sseq);
     chan_emit_ev(chan, SLIME_EV_CHAN_RECV, task_id, rseq);
     if (wake_sender != 0) wake_task(chan->pool, wake_sender);
+    if (wake_recv != 0) wake_task(chan->pool, wake_recv);
     if (out_deq_seq) *out_deq_seq = rseq;
     return 1;
 }

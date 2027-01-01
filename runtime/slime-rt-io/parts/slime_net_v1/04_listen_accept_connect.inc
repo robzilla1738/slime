@@ -658,26 +658,30 @@ slime_io_err_t slime_net_v1_tcp_connect_host_phased(
 slime_io_err_t slime_net_v1_resolve_host(slime_net_v1_t *net, const char *host, size_t host_len, slime_sockaddr_t *out_addr) {
     if (!net || !out_addr || !host || host_len == 0u) return SLIME_IO_ERR_INVALID_INPUT;
     memset(out_addr, 0, sizeof(*out_addr));
-    char norm[256]; uint8_t ip4[4];
+    char norm[256]; uint8_t ip4[4]; int ok = 0;
     if (host_len < sizeof(norm) && parse_ipv4_strict(host, host_len, ip4)) {
-        for (size_t i = 0; i < net->connect_count; i++) {
-            if (net->connect_rules[i].kind == NET_HOST_IPV4 && memcmp(net->connect_rules[i].ip, ip4, 4u) == 0) { memcpy(out_addr->ip, ip4, 4u); return SLIME_IO_OK; }
-        }
-        return SLIME_IO_ERR_PERMISSION_DENIED;
+        pthread_mutex_lock(&net->mu);
+        for (size_t i = 0; i < net->connect_count; i++)
+            if (net->connect_rules[i].kind == NET_HOST_IPV4 && memcmp(net->connect_rules[i].ip, ip4, 4u) == 0) { ok = 1; break; }
+        pthread_mutex_unlock(&net->mu);
+        if (!ok) return SLIME_IO_ERR_PERMISSION_DENIED;
+        memcpy(out_addr->ip, ip4, 4u); return SLIME_IO_OK;
     }
     if (!normalize_hostname_c(host, host_len, norm, sizeof(norm))) return SLIME_IO_ERR_INVALID_INPUT;
     if (strcmp(norm, "localhost") == 0) {
+        pthread_mutex_lock(&net->mu);
         for (size_t i = 0; i < net->connect_count; i++) {
             const net_rule_t *r = &net->connect_rules[i];
-            if ((r->kind == NET_HOST_IPV4 && r->ip[0] == 127 && r->ip[1] == 0 && r->ip[2] == 0 && r->ip[3] == 1) || (r->kind == NET_HOST_NAME && r->host && strcmp(r->host, "localhost") == 0)) { out_addr->ip[0] = 127; out_addr->ip[3] = 1; return SLIME_IO_OK; }
+            if ((r->kind == NET_HOST_IPV4 && r->ip[0] == 127 && r->ip[1] == 0 && r->ip[2] == 0 && r->ip[3] == 1) || (r->kind == NET_HOST_NAME && r->host && strcmp(r->host, "localhost") == 0)) { ok = 1; break; }
         }
-        return SLIME_IO_ERR_PERMISSION_DENIED;
+        pthread_mutex_unlock(&net->mu);
+        if (!ok) return SLIME_IO_ERR_PERMISSION_DENIED;
+        out_addr->ip[0] = 127; out_addr->ip[3] = 1; return SLIME_IO_OK;
     }
-    int ok = 0;
-    for (size_t i = 0; i < net->connect_count; i++) {
-        const net_rule_t *r = &net->connect_rules[i];
-        if (r->kind == NET_HOST_NAME && r->host && strcmp(r->host, norm) == 0) { ok = 1; break; }
-    }
+    pthread_mutex_lock(&net->mu);
+    for (size_t i = 0; i < net->connect_count; i++)
+        if (net->connect_rules[i].kind == NET_HOST_NAME && net->connect_rules[i].host && strcmp(net->connect_rules[i].host, norm) == 0) { ok = 1; break; }
+    pthread_mutex_unlock(&net->mu);
     if (!ok) return SLIME_IO_ERR_PERMISSION_DENIED;
     struct addrinfo hints, *res = NULL; memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;

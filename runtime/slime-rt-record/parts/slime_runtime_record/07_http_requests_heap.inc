@@ -281,6 +281,7 @@ static void consume_responses_locked(rec_conn_t *head, uint64_t ns) {
         if (!head->next && pos < head->tx_len) exact = 0;
         if (head->pipelined && (hlen < 9 || memcmp(tx, "HTTP/1.1 ", 9))) exact = 0;
         record_response_locked(head, tx, hlen, clen, exact, ns);
+        if (head->ws_upgraded && pos < head->tx_len) { ws_scan_frames_locked(head, head->tx + pos, head->tx_len - pos, 1, ns); pos = head->tx_len; }
         if (!head->reusable || !head->next) break;
         advance_response_locked(head);
     }
