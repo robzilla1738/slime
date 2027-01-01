@@ -29,14 +29,27 @@ impl<'a> MirLowerCtx<'a> {
         elems.enumerate().map(|(i, expr)| {
             let span = Self::mir_span(expr.span);
             let value = if let Some(types) = targets {
-                let op = self.lower_expr_coerced(bc, expr, &types[i], span);
-                t10::mark_moved_expr(bc, expr);
-                op
+                self.lower_aggregate_value(bc, expr, &types[i], span)
             } else {
                 self.lower_expr(bc, expr)
             };
             if i < last_effect { self.capture_value(bc, value, span) } else { value }
         }).collect()
+    }
+
+    fn lower_aggregate_value(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        ty: &Type,
+        span: MirSpan,
+    ) -> Operand {
+        let value = self.lower_expr_coerced(bc, expr, ty, span);
+        // A reference or slice in a payload borrows its backing local.
+        if !matches!(ty, Type::Slice { .. } | Type::Ref { .. }) {
+            t10::mark_moved_expr(bc, expr);
+        }
+        value
     }
 
     pub(crate) fn lower_expr_coerced(
@@ -1177,27 +1190,21 @@ impl<'a> MirLowerCtx<'a> {
         bc: &mut BodyCtx,
         declared: &[slime_hir::HirField],
         fields: &[(String, HirExpr, SrcSpan)],
-        record: Option<StructId>,
+        aggregate: AggregateKind,
         rest: Option<&HirExpr>,
     ) -> Vec<Operand> {
+        let field_type = |module: &Module, index: usize| match aggregate {
+            AggregateKind::Struct(sid) => module.structs[sid.index()].fields[index].ty.clone(),
+            AggregateKind::Enum { enum_id, variant } => {
+                module.enums[enum_id.index()].variants[variant as usize].payload[index].clone()
+            }
+            _ => unreachable!("named fields require a struct or enum variant"),
+        };
         let mut slots = vec![None; declared.len()];
         for (name, expr, _) in fields {
             let Some(index) = declared.iter().position(|f| f.name == *name) else { continue };
-            let field_fat_ty = record.and_then(|sid| {
-                let fty = self.module.structs[sid.index()].fields[index].ty.clone();
-                matches!(fty, Type::Struct(fs) if self.module.fat_ptr_structs.contains_key(&fs)).then_some(fty)
-            });
-            let mut value = if let Some(ref fty) = field_fat_ty {
-                let v = self.lower_expr_coerced(bc, expr, fty, Self::mir_span(expr.span));
-                t10::mark_moved_expr(bc, expr);
-                v
-            } else {
-                let v = self.lower_expr(bc, expr);
-                if record.is_some_and(|sid| t10::t10_owned_contains(&self.module, &self.module.structs[sid.index()].fields[index].ty)) {
-                    t10::mark_moved_expr(bc, expr);
-                }
-                v
-            };
+            let ty = field_type(&self.module, index);
+            let mut value = self.lower_aggregate_value(bc, expr, &ty, Self::mir_span(expr.span));
             if bc.terminated { return Vec::new(); }
             value = self.capture_value(bc, value, Self::mir_span(expr.span));
             slots[index] = Some(value);
@@ -1232,11 +1239,10 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 self.read_place_op(&bc.func, bp.field(index as u32))
             } else if let Some(expr) = &field.default {
-                self.lower_expr(bc, expr)
-            } else if let Some(sid) = record {
-                default_const_for_type(&self.module.structs[sid.index()].fields[index].ty)
+                let ty = field_type(&self.module, index);
+                self.lower_expr_coerced(bc, expr, &ty, Self::mir_span(expr.span))
             } else {
-                default_const_for_type(&self.lower_hir_type(&field.ty))
+                default_const_for_type(&field_type(&self.module, index))
             };
             if bc.terminated { return Vec::new(); }
             operands.push(value);

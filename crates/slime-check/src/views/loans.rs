@@ -19,6 +19,56 @@ pub(crate) fn variant_inputs<'a>(
     }
 }
 
+// An array expression keeps its own type in HIR even when a constructor
+// borrows it as a slice. Inspect the destination slot before deciding that
+// the argument cannot carry a loan. Other fields might own their arrays.
+fn constructor_slot(
+    hir: &slime_hir::HirModule,
+    expr: &HirExpr,
+    owner: Option<&Ty>,
+    index: usize,
+    label: Option<&str>,
+) -> Option<Ty> {
+    let name = match &expr.kind {
+        HirExprKind::EnumShorthand { name, .. } => Some(name),
+        HirExprKind::MethodCall { method, .. } => Some(method),
+        _ => None,
+    };
+    let (id, args) = match owner? {
+        Ty::Option(t) => return Some(t.as_ref().clone()),
+        Ty::Result(ok, err) => return match name?.as_str() {
+            "Ok" => Some(ok.as_ref().clone()),
+            "Err" => Some(err.as_ref().clone()),
+            _ => None,
+        },
+        Ty::Named(id, args) => (id, args),
+        _ => return None,
+    };
+    let named = |fields: &[slime_hir::HirField]| {
+        let label = label?;
+        fields.iter().find(|field| field.name == label).map(|f| resolve_hir_type(hir, &f.ty))
+    };
+    let ty = if let Some(record) = hir.structs.get(id) {
+        named(&record.fields)?
+    } else {
+        let variants = &hir.enums.get(id)?.variants;
+        let variant = match &expr.kind {
+            HirExprKind::StructLit { res: Resolution::Variant(_, i), .. } => variants.get(*i)?,
+            HirExprKind::Call { callee, .. } => {
+                let Resolution::Variant(_, i) = callee_resolution(callee)? else { return None };
+                variants.get(*i)?
+            }
+            _ => variants.iter().find(|v| Some(&v.name) == name)?,
+        };
+        match &variant.kind {
+            slime_hir::HirVariantKind::Tuple(types) => resolve_hir_type(hir, types.get(index)?),
+            slime_hir::HirVariantKind::Struct(fields) => named(fields)?,
+            slime_hir::HirVariantKind::Unit => return None,
+        }
+    };
+    Some(subst_ty(&ty, args))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_expr_view_origins(
     hir: &slime_hir::HirModule,
@@ -42,10 +92,17 @@ pub(crate) fn collect_expr_view_origins(
         temps.push(expr.span);
         return;
     }
-    if let Some(args) = variant_inputs(hir, expr_types, expr) {
-        for arg in args {
-            if expr_types.get(&arg.value.id).is_some_and(|t| contains_return_view_in(hir, t)) {
-                collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+    let owner = expected_ty.or_else(|| expr_types.get(&expr.id));
+    let constructor = match &expr.kind {
+        HirExprKind::EnumShorthand { args: Some(args), .. } => Some(args.as_slice()),
+        _ => variant_inputs(hir, expr_types, expr),
+    };
+    if let Some(args) = constructor {
+        for (index, arg) in args.iter().enumerate() {
+            let slot = constructor_slot(hir, expr, owner, index, arg.label.as_deref());
+            let ty = slot.as_ref().or_else(|| expr_types.get(&arg.value.id));
+            if ty.map_or(true, |t| contains_return_view_in(hir, t)) {
+                collect_expr_view_origins(hir, &arg.value, slot.as_ref(), expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
             }
         }
         return;
@@ -257,20 +314,15 @@ pub(crate) fn collect_expr_view_origins(
             if matches!(expected_ty, Some(Ty::View(_) | Ty::MutView(_))) {
                 temps.push(expr.span);
             } else {
-                for (_, fexpr, _) in fields {
-                    if expr_types.get(&fexpr.id).map_or(true, |t| contains_return_view_in(hir, t)) {
-                        collect_expr_view_origins(hir, fexpr, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+                for (index, (name, fexpr, _)) in fields.iter().enumerate() {
+                    let slot = constructor_slot(hir, expr, owner, index, Some(name));
+                    let ty = slot.as_ref().or_else(|| expr_types.get(&fexpr.id));
+                    if ty.map_or(true, |t| contains_return_view_in(hir, t)) {
+                        collect_expr_view_origins(hir, fexpr, slot.as_ref(), expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                     }
                 }
                 if let Some(r) = rest {
                     collect_expr_view_origins(hir, r, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
-                }
-            }
-        }
-        HirExprKind::EnumShorthand { args: Some(args), .. } => {
-            for arg in args {
-                if expr_types.get(&arg.value.id).map_or(true, |t| contains_return_view_in(hir, t)) {
-                    collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                 }
             }
         }
