@@ -425,6 +425,9 @@ fn find_module_fn(cg: Cg, name: str, owner: str, module_name: str) -> Option<usi
 }
 
 fn find_fn_sig(cg: Cg, name: str, owner: str) -> Option<usize> {
+    // Imports are resolved by specialized_signature. Only methods can
+    // belong to a type implemented outside the current module.
+    if owner.len() == 0usize { return find_module_fn(cg, name, owner, cg.cur_mod.as_str()) }
     match find_module_fn(cg, name, owner, cg.cur_mod.as_str()) {
         Some(i) => return Some(i),
         None => {}
@@ -2705,7 +2708,22 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
                     if math_arity(fnm) == 0u32 || ell == 0u32 { return String.from("0") }
                     let first = ast.call_args[els.to_usize()].value
                     let ty = cg.checked.expr_types[cg.mod_off + first.to_usize()].clone()
-                    let mut call = String.from(fnm)
+                    if fnm == "abs" && is_int_ty(ty.as_str()) {
+                        let arg = emit_expr(prog, ast, mut cg, first, ty.as_str())
+                        if ty.as_str().starts_with("u") { return arg }
+                        let tmp = fresh_tmp(mut cg)
+                        let mut init = c_ty(ty.as_str())
+                        init.push_str(" "); init.push_str(tmp.as_str()); init.push_str(" = ")
+                        init.push_str(arg.as_str()); init.push_str(";\n")
+                        emit_stmt(mut cg, init.as_str())
+                        let mut expression = String.from("(")
+                        expression.push_str(tmp.as_str()); expression.push_str(" < 0 ? slime_neg_")
+                        expression.push_str(if ty == "isize" { "i64" } else { ty.as_str() })
+                        expression.push_str("("); expression.push_str(tmp.as_str())
+                        expression.push_str(") : "); expression.push_str(tmp.as_str()); expression.push_str(")")
+                        return expression
+                    }
+                    let mut call = String.from(if fnm == "abs" { "fabs" } else { fnm })
                     if ty == "f32" { call.push_str("f") }
                     call.push_str("(")
                     let mut i = 0u32

@@ -118,7 +118,7 @@ pub fn is_float_ty(t: str) -> bool {
 // ordinary function declarations first so local and imported names still win.
 pub fn math_arity(name: str) -> u32 {
     if name == "atan2" || name == "hypot" || name == "pow" { return 2u32 }
-    if name == "sin" || name == "cos" || name == "tan" ||
+    if name == "abs" || name == "sin" || name == "cos" || name == "tan" ||
        name == "asin" || name == "acos" || name == "atan" ||
        name == "log" || name == "log2" || name == "exp" || name == "exp2" ||
        name == "floor" || name == "ceil" || name == "round" || name == "sqrt" {
@@ -1101,6 +1101,12 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                                 let arity = math_arity(fn_name)
                                 if fn_name == "dot" {
                                     ty = check_dot(mut ctx, arg_tys.as_slice(), est, een)
+                                } else if fn_name == "abs" && ell == 1u32 && (is_int_ty(arg_tys[0usize].as_str()) || arg_tys[0usize] == "int" || is_vec_ty(arg_tys[0usize].as_str())) {
+                                    ty = arg_tys[0usize].clone()
+                                    if ty == "int" {
+                                        ty = if is_int_ty(expected) { String.from(expected) } else { String.from("i32") }
+                                        set_expr_ty(mut ctx, ast.call_args[els.to_usize()].value, ty.as_str())
+                                    }
                                 } else if arity > 0u32 {
                                     ty = check_math(ast, mut ctx, eu, arg_tys.as_slice(), arity, expected)
                                 }

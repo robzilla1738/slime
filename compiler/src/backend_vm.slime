@@ -167,16 +167,14 @@ fn find_func(m: MirModule, name: str, current: str) -> Option<usize> {
     let leaf = last_segment(name)
     let qualified = leaf.len() < name.len()
     let module_name = if qualified { name[0usize..name.len() - leaf.len() - 1usize] } else { current }
-    let mut other: Option<usize> = None
     let mut i = 0usize
     while i < m.funcs.len() {
         if m.funcs[i].name.as_str() == leaf {
             if m.funcs[i].mod_name.as_str() == module_name { return Some(i) }
-            if !qualified && match other { None => true, Some(_) => false } { other = Some(i) }
         }
         i += 1usize
     }
-    other
+    None
 }
 
 fn check_int_bounds(ty: str, val: i64, op_name: str) -> Option<String> {
@@ -462,9 +460,26 @@ fn float_binary(op: u32, a: Val, b: Val) -> (bool, Val, String) {
     (true, result, String.new())
 }
 
-fn eval_math(name: str, args: [Val]) -> (bool, Val, String) {
+fn eval_math(name: str, args: [Val], ty: str) -> (bool, Val, String) {
     let arity = math_arity(name)
     if arity == 0u32 { return (false, val_unit(), vm_err("unknown VM function", name)) }
+    if name == "abs" && args.len() == 1usize {
+        match args[0usize].kind {
+            .UInt => return (true, clone_val(args[0usize]), String.new()),
+            .Int => {
+                let n = args[0usize].i
+                if n == -9223372036854775807i64 - 1i64 {
+                    return (false, val_unit(), String.from("i64 abs overflow"))
+                }
+                let magnitude = if n < 0i64 { -n } else { n }
+                match check_int_bounds(ty, magnitude, "abs") {
+                    Some(msg) => return (false, val_unit(), msg),
+                    None => return (true, val_int(magnitude), String.new()),
+                }
+            }
+            _ => {}
+        }
+    }
     if args.len() != arity.to_usize() || !is_float_value(args[0usize]) ||
        (arity == 2u32 && !is_float_value(args[1usize])) {
         return (false, val_unit(), vm_err("expected scalar float operands", name))
@@ -472,6 +487,10 @@ fn eval_math(name: str, args: [Val]) -> (bool, Val, String) {
     let x = args[0usize].f
     let y = if arity == 2u32 { args[1usize].f } else { 0.0f64 }
     let single = match args[0usize].kind { .F32 => true, _ => false }
+    if name == "abs" {
+        let out = if single { val_f32(abs(x.to_f32())) } else { val_f64(abs(x)) }
+        return (true, out, String.new())
+    }
     if name == "sin" {
         let out = if single { val_f32(sin(x.to_f32())) } else { val_f64(sin(x)) }
         return (true, out, String.new())
@@ -896,7 +915,7 @@ fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, de
                                         out_v = rv
                                     }
                                     None => {
-                                        let (ok, result, err) = eval_math(cname, cargs.as_slice())
+                                        let (ok, result, err) = eval_math(cname, cargs.as_slice(), m.funcs[fi].locals[dst].ty.as_str())
                                         if !ok { return (false, val_unit(), err) }
                                         out_v = result
                                     }
