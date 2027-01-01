@@ -1700,6 +1700,16 @@ fn builtin_method_ret(recv: str, method: str) -> Option<String> {
     None
 }
 
+fn check_console(mut ctx: CheckCtx, method: str, count: u32, first: str, start: u32, end: u32) {
+    if method != "eprintln" {
+        ctx.diags.push(diag_new("E0310", "unknown Console operation, expected eprintln", start, end))
+    } else if count != 1u32 {
+        ctx.diags.push(diag_new("E0309", "Console.eprintln expects one argument", start, end))
+    } else if first != "str" && first != "String" && first != "unknown" {
+        ctx.diags.push(diag_new("E0301", "Console.eprintln expects a string", start, end))
+    }
+}
+
 fn cap_call_ret(cap: str, method: str) -> Option<String> {
     if cap == "Fs" {
         if method == "open" { return Some(String.from("Result<File,IoError>")) }
@@ -1717,7 +1727,7 @@ fn cap_call_ret(cap: str, method: str) -> Option<String> {
         if method == "exit" { return Some(String.from("never")) }
         return Some(String.from("Result<(),IoError>"))
     }
-    if cap == "Console" { return Some(String.from("()")) }
+    if cap == "Console" && method == "eprintln" { return Some(String.from("()")) }
     if cap == "String" && (method == "new" || method == "with_capacity" || method == "from") {
         return Some(String.from("String"))
     }
@@ -2490,6 +2500,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                         .Path => {
                             let ns = ast.exprs[bu].text.clone()
                             let m = ct.as_str()
+                            if ns == "Console" {
+                                let first = if arg_tys.len() > 0usize { arg_tys[0usize].as_str() } else { "" }
+                                check_console(mut ctx, m, ell, first, est, een)
+                            }
                             match cap_call_ret(ns.as_str(), m) {
                                 Some(rt) => { ty = rt }
                                 None => match lookup_method_sig(prog, ns.as_str(), m) {
@@ -2848,6 +2862,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     return ty
                 }
             }
+            if base_ty == "Console" { check_console(mut ctx, m, ell, first.as_str(), est, een) }
             match cap_call_ret(base_ty.as_str(), m) {
                 Some(rt) => { ty = rt }
                 None => match builtin_method_ret(base_ty.as_str(), m) {

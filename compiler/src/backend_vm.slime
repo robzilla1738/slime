@@ -1514,6 +1514,7 @@ fn sync_environments(depth: u32, mut locals: Vec<Val>, mut env: Vec<Environment>
 // Arena identities belong to a whole run, including nested calls. Row
 // memory is owned by the table value and is dropped with the value.
 struct Runtime {
+    diagnostics: Vec<String>,
     env: Vec<Environment>,
     last_arena: u32,
 }
@@ -1973,7 +1974,9 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                 cargs.push(eval_op(m, fi, os + ai, locals.as_slice()))
                                 ai += 1u32
                             }
-                            if cname == "println" {
+                            if cname == "Console.eprintln" {
+                                runtime.diagnostics.push(cargs[0usize].s.clone())
+                            } else if cname == "println" {
                                 if cargs.len() > 0usize {
                                     let line = val_to_string(clone_val(cargs[0usize]))
                                     stdout.push_str(line.as_str())
@@ -2145,18 +2148,21 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
 
 pub fn run_test(m: MirModule, fi: usize, mut args: Vec<Val>) -> VmResult {
     let mut stdout = String.new()
-    let mut runtime = Runtime { env: Vec.new(), last_arena: 0u32 }
+    let mut runtime = Runtime { diagnostics: Vec.new(), env: Vec.new(), last_arena: 0u32 }
     let (ok, _, error) = exec_func(m, fi, mut args, mut stdout, 0u32, mut runtime)
     VmResult { ok: ok, ret: 0i64, stdout: stdout, error: error }
 }
 
-pub fn run_mir_main(m: MirModule) -> VmResult {
+pub fn run_mir_main(m: MirModule) -> VmResult uses { Console } {
     match find_func(m, "crate.main", "crate") {
         Some(fi) => {
             let mut stdout = String.new()
             let mut empty: Vec<Val> = Vec.new()
-            let mut runtime = Runtime { env: Vec.new(), last_arena: 0u32 }
+            let mut runtime = Runtime { diagnostics: Vec.new(), env: Vec.new(), last_arena: 0u32 }
             let (ok, rv, err) = exec_func(m, fi, mut empty, mut stdout, 0u32, mut runtime)
+            for i in 0usize..runtime.diagnostics.len() {
+                Console.eprintln(runtime.diagnostics[i].as_str())
+            }
             if ok && m.funcs[fi].ret_ty != "()" {
                 let line = val_to_string(clone_val(rv))
                 stdout.push_str(line.as_str())
