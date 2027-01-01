@@ -188,9 +188,28 @@ impl MirLowerCtx<'_> {
                 }
             }
             P::TupleStruct { .. } | P::Path(..) | P::Struct { .. } | P::EnumShorthand { .. } => {
-                if matches!(&pat.kind, P::Path(Resolution::Builtin(BuiltinSym::FmtError), _))
-                    && *ty == Type::U32
-                {
+                if *ty == Type::U32 {
+                    let namespace = self.check.expr_types.get(&pat.id);
+                    // FmtError has a single unit constructor.
+                    if matches!(namespace, Some(Ty::FmtError)) {
+                        return;
+                    }
+                    let variant = match &pat.kind {
+                        P::Path(_, segments) => segments.last(),
+                        P::EnumShorthand { name, .. } => Some(name),
+                        _ => None,
+                    };
+                    let code = namespace.zip(variant).and_then(|(ty, name)| ty.error_code(name));
+                    let Some(code) = code else {
+                        return self.pattern_error(pat, "unresolved error variant");
+                    };
+                    bc.compare(
+                        Operand::Copy(place),
+                        BinOp::Eq,
+                        Operand::Const(ConstValue::U32(code)),
+                        fail,
+                        span,
+                    );
                     return;
                 }
                 let Type::Enum(eid) = ty else {

@@ -337,24 +337,13 @@ impl<'a> Matrix<'a, '_> {
                 Case::positional(Tag::Builtin(B::WaitEvent), "Message", [*t.clone()]),
                 Case::unit(Tag::Builtin(B::WaitEvent), "TimeUp"),
             ],
-            Ty::IoError => [
-                "NotFound", "AlreadyExists", "PermissionDenied", "WouldBlock",
-                "ConnectionRefused", "ConnectionReset", "NoSpace", "Io",
-                "InvalidInput", "NotSupported", "TimedOut", "Cancelled",
-                "Eof", "LimitExceeded", "Closed", "StaleHandle", "PathEscape", "Other",
-            ]
-            .into_iter()
-            .map(|n| Case::unit(Tag::Builtin(B::IoError), n))
-            .collect(),
-            Ty::DbError => [
-                "Busy", "Locked", "Constraint", "UniqueConflict", "NullViolation",
-                "RangeError", "NoSpace", "Io", "CommitUncertain", "SchemaMismatch",
-                "InvalidSql", "ActiveStatements", "FinalizedHandle", "StaleHandle",
-                "TxAlreadyClosed", "Cancelled", "TimedOut", "PermissionDenied", "Other",
-            ]
-            .into_iter()
-            .map(|n| Case::unit(Tag::Builtin(B::DbError), n))
-            .collect(),
+            Ty::IoError | Ty::DbError => {
+                let symbol = if matches!(ty, Ty::IoError) { B::IoError } else { B::DbError };
+                ty.error_variants()
+                    .iter()
+                    .map(|&(_, name)| Case::unit(Tag::Builtin(symbol), name))
+                    .collect()
+            }
             Ty::Named(id, args) => {
                 let lower = |t: &HirType| subst_ty(&(self.lower)(t), args);
                 if let Some(e) = self.hir.enums.get(id) {

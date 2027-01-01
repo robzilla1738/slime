@@ -281,6 +281,11 @@ impl Checker<'_> {
             HirPatternKind::Path(..) | HirPatternKind::TupleStruct { .. }
             | HirPatternKind::Struct { .. } | HirPatternKind::EnumShorthand { .. } => {
                 self.bind_constructor(pat, &resolved);
+                // MIR erases all three to u32. Preserve the namespace for
+                // shorthand constructors in nested patterns.
+                if matches!(resolved, Ty::IoError | Ty::DbError | Ty::FmtError) {
+                    self.expr_types.insert(pat.id, resolved);
+                }
             }
             HirPatternKind::Literal { lit: lit @ Literal::Int { suffix, .. }, negated } => {
                 let pattern_ty = suffix.as_deref().and_then(IntTy::from_suffix)
