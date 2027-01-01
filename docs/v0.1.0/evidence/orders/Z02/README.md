@@ -441,3 +441,63 @@ not expected to match across runs and deterministic Go seeds need
 separate support. No general stream-compatibility claim is made. The
 twenty-package targets, JIT timing, cross-platform and size qualification
 remain open.
+
+## C · pinned pcg-c-basic library
+
+At implementation `78019348`, the unmodified library at
+[imneme/pcg-c-basic](https://github.com/imneme/pcg-c-basic/tree/bc39cd76ac3d541e618606bcc6e1e5ba5e5e6aa3)
+(Apache-2.0) translates with all six functions and 50 comments intact.
+The upstream repository has no tests. A separate C consumer compares
+73 answers from Clang against the generated code on the Slime VM, JIT
+and native backend. All 219 comparisons passed, including first use
+before seeding, independent package and local state, repeated calls and
+large odd bounds. No edits to generated Slime were needed.
+
+The proof commits are `c0faa9ea`, `4f0137b6`, `07a29e6d` and
+`67fd8e0b`. Before repair, valid C failed in both units of the first
+case while the other five selected controls passed. Other cases exposed
+an unresolved static initializer, discarded field designators, and an
+indexed pointer incorrectly mapped to one record. The new reader
+resolves typed struct borrows and propagates private integer record state
+through the call graph, including calls between different source files.
+Slime library consumers construct this state once with the generated
+initializer and pass it as the final mutable argument to stateful
+functions. Generated entry points and tests handle this automatically.
+
+Host and tools match the preceding Go entry, with Python 3.15.3 and
+macOS 27.3.1 arm64. Set PCG to the pinned checkout, BASE_PORT to the
+release reader at `e1c5291b`, SLIME_BIN to the optimized compiler above,
+BLOOD_BIN to Blood 0.0.27 and CARGO_TARGET_DIR to a separate directory.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_NO_VERDICT_CACHE=1
+git -C "$PCG" rev-parse HEAD
+"$BASE_PORT" pkg c "$PCG" -o "$CARGO_TARGET_DIR/pcg-before" --json
+cargo test --locked --offline -p slime-port --tests --no-fail-fast
+cargo test --locked --offline -p slime-port --test z02_failing_controls --test z02_linked_packages c_
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+cargo build --locked --offline --release -p slime-port
+PORT="$CARGO_TARGET_DIR/release/slime-port"
+OUT="$CARGO_TARGET_DIR/pcg-final"
+wc -c "$BASE_PORT" "$PORT"
+/usr/bin/time -p "$PORT" pkg c "$PCG" -o "$OUT" --json
+"$SLIME_BIN" check "$OUT" --offline
+find "$OUT/src" -name '*.slime' -exec wc -c {} +
+/usr/bin/time -p python3 -B crates/slime-port/tests/compare_pcg_basic.py "$PCG" "$PORT" "$SLIME_BIN"
+```
+
+All 56 reader integration tests passed in 8.99 s before the final
+indexed-pointer sizeof correction. All 10 selected checks, strict
+Clippy and the three-engine comparison passed after it. The final
+comparison took 0.85 s. Generated library sources occupy 6,410 bytes.
+The release reader grew from 1,675,776 to 1,783,808 bytes (+6.45%).
+Size qualification remains open.
+
+The full upstream tree improved from four parse failures in four C units
+to three. Its three separate demo executables remain untranslated.
+Checking the emitted library alone cannot qualify that tree. Local
+anonymous enums, libc command-line handling, formatted output and
+multiple executable targets remain open. General pointer aliasing,
+arbitrary macros, non-record globals, the 20-package targets and
+cross-platform checks also remain open.
