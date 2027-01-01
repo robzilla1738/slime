@@ -3989,3 +3989,38 @@ test "read inputs before transferring into the result" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_terminal_cells() {
+    let source = r#"namespace terminal_cells
+pub fn edge(bytes:[u8], offset:u64) -> u64 { std.text.next_grapheme_bytes(bytes,offset) }
+pub fn cells(s:str) -> u64 { std.text.grapheme_width(s) }
+test "preserve clusters and advance past single malformed bytes" {
+    let bad:[u8;5] = [99u8,0xc3u8,0xccu8,0x81u8,0x85u8]
+    assert edge(bad,0u64) == 1u64
+    assert edge(bad,1u64) == 2u64
+    assert edge(bad,2u64) == 4u64
+    assert edge(bad,99u64) == 5u64
+    assert edge("áb",0u64) == 3u64
+    assert edge("🇺🇸A",0u64) == 8u64
+    assert edge("👨‍👩‍👦",0u64) == 18u64
+    assert edge("\r\nx",0u64) == 2u64
+    assert cells("👨‍👩‍👦") == 2u64
+    assert cells("á") == 1u64
+    assert cells("กำ") == 1u64
+    assert cells("́") == 0u64
+    assert cells("界") == 2u64
+}
+"#;
+    let dir = source_tree(
+        "terminal_cells",
+        &[
+            ("package.blood", "Package { name: \"terminal_cells\", caps: [] }\n"),
+            ("terminal_cells.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
