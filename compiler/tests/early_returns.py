@@ -69,6 +69,36 @@ class EarlyReturn(unittest.TestCase):
             pub fn main() { show(add(Some(8i32))); show(add(None)) }
         """, "9\nnone\n")
 
+    def test_convert_result_error_only_on_failure(self):
+        self.compare("""
+            trait From<T> { fn from(take value: T) -> Self }
+            @copy struct Input { code: i32 }
+            @copy struct Output { status: i32 }
+            impl From<Input> for Output {
+                fn from(take value: Input) -> Output {
+                    println("convert")
+                    Output { status: value.code + 100i32 }
+                }
+            }
+            fn parse(n: i32) -> Result<i32, Input> {
+                if n == 0i32 { return Err(Input { code: 17i32 }) }
+                Ok(n)
+            }
+            fn validate(n: i32) -> Result<i32, Output> uses { Console } { Ok(parse(n)? + 1i32) }
+            fn show(r: Result<i32, Output>) {
+                match r { Ok(v) => println(v), Err(e) => println(e.status) }
+            }
+            pub fn main() { show(validate(7i32)); show(validate(0i32)) }
+        """, "8\nconvert\n117\n")
+
+    def test_short_circuit(self):
+        self.compare("""
+            fn fail() -> Option<bool> { println("called"); None }
+            fn should_run(run: bool) -> Option<bool> { Some(run && fail()?) }
+            fn show(x: Option<bool>) { match x { Some(b) => println(b), None => println("none") } }
+            pub fn main() { show(should_run(false)); show(should_run(true)) }
+        """, "false\ncalled\nnone\n")
+
     def test_invalid_propagation(self):
         cases = [
             "fn f(x: Option<i32>) -> Result<i32, i32> { Ok(x?) }",
@@ -76,6 +106,8 @@ class EarlyReturn(unittest.TestCase):
             "fn f(x: Result<i32, i32>) -> Result<i32, str> { Ok(x?) }",
             "fn f(x: i32) -> Option<i32> { Some(x?) }",
             "fn f(x: Result<i32, i32>) -> i32 { x? }",
+            "struct E { n: i32 }\nimpl E { fn from(x: i32) -> E { E { n: x } } }\n"
+            "fn f(x: Result<i32, i32>) -> Result<i32, E> { Ok(x?) }",
         ]
         with tempfile.TemporaryDirectory(dir=".") as work:
             path = Path(work) / "main.slime"
