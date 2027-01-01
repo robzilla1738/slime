@@ -1950,6 +1950,34 @@ inter comparison passed in 1.40 s, locked check passed and all 26 VM
 tests passed in 3.83 s. Build 45.58 s, driver 4,487,880 bytes (+1,472).
 12-bit output, super-resolution and grain synthesis remain open.
 
+### Exact AVIF channel rounding
+
+The independent case 67ca30fe returned ff08199d. Three neutral
+10-bit samples at limited-range luma 502 lost one green level because
+floating cancellation moved the exact result of 127.5 just below the
+rounding boundary. Fix fc742832 evaluates all three inverse matrices
+using signed integer ratios and rounds only at output. Same host and
+tools as the AVIF playback checks below.
+
+```sh
+OUT=$(mktemp -d)
+git show 67ca30fe:packages/media/tests/review_avif_luma.py > "$OUT/review_avif_luma.py"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+time python3 -B "$OUT/review_avif_luma.py" "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+for file in main10 grid playback; do
+    time python3 -B "packages/media/tests/test_avif_${file}.py" "$MCLI"
+done
+time slime test packages/media --offline --no-record --json
+```
+
+The unmodified 94×66 challenge matched its exact rational oracle
+(0.30 s), including green 128 at those ties. All three AVIF controls,
+locked check and 26 VM tests passed. Build 44.29 s, 4,504,440 bytes
+(−80). The remaining format limitations below still apply.
+
 ### 10-bit AVIF stills, grids and animations
 
 Proof 8a2182a2 on 7a2233bd passed the 8-bit control then refused a
