@@ -42,7 +42,7 @@ fn call_ret(
     });
 }
 
-fn workers(n: usize) -> LiveSession {
+fn run_workers(n: usize, expect: i32) -> LiveSession {
     let mut m = Module::new("ticket_workers");
     let new = add_intr(
         &mut m,
@@ -151,7 +151,29 @@ fn workers(n: usize) -> LiveSession {
         Some(result),
         end,
     );
-    worker.block_mut(end).set_term(Terminator::Return {
+    let ok = worker.add_local("ok", Type::Bool, false, sp());
+    let success = worker.add_block();
+    let failure = worker.add_block();
+    worker.block_mut(end).push(slime_mir::Statement::Assign {
+        place: Place::local(ok),
+        rvalue: slime_mir::Rvalue::BinaryOp {
+            op: slime_mir::BinOp::Eq,
+            lhs: Operand::copy_local(result),
+            rhs: Operand::Const(ConstValue::I64(42)),
+        },
+        span: sp(),
+    });
+    worker.block_mut(end).set_term(Terminator::Branch {
+        cond: Operand::copy_local(ok),
+        then_block: success,
+        else_block: failure,
+        span: sp(),
+    });
+    worker.block_mut(failure).set_term(Terminator::Trap {
+        code: slime_mir::TrapCode::Panic,
+        span: sp(),
+    });
+    worker.block_mut(success).set_term(Terminator::Return {
         value: Operand::Const(ConstValue::I32(0)),
         span: sp(),
     });
@@ -253,7 +275,7 @@ fn workers(n: usize) -> LiveSession {
     let mut session = LiveSession::new(m, JitOptions::default()).expect("jit");
     assert_eq!(
         session.call_by_name("main", vec![]).expect("run"),
-        Value::I32(0)
+        Value::I32(expect)
     );
     assert_eq!(session.coro_live_frame_bytes(), 0);
     session
@@ -261,12 +283,22 @@ fn workers(n: usize) -> LiveSession {
 
 #[test]
 fn release_without_waiters() {
-    let host = workers(0);
+    let host = run_workers(0, 0);
     assert_eq!(host.fiber_spawned_count(), 0);
 }
 #[test]
 fn nested_callback_wait_uses_a_continuation() {
-    let session = workers(1);
+    let session = run_workers(1, 0);
     assert_eq!(session.coro_spawned_count(), 1);
     assert_eq!(session.fiber_spawned_count(), 0);
+}
+
+#[test]
+fn callback_writes_are_visible_and_reentry_traps() {
+    // The first callback changes the protected inner handle to its outer
+    // handle. The second callback must observe that write and reject reentry.
+    let session = run_workers(2, slime_mir::TrapCode::Panic as i32);
+    assert_eq!(session.coro_spawned_count(), 2);
+    assert_eq!(session.fiber_spawned_count(), 0);
+    assert_eq!(session.alloc_count(), session.free_count());
 }
