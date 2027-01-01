@@ -1770,6 +1770,7 @@ fn builtin_method_ret(recv: str, method: str) -> Option<String> {
         return Some(String.from("()"))
     }
     if recv.starts_with("[") {
+        if method == "as_slice" || method == "as_mut_slice" { return Some(slice_type(recv)) }
         if method == "len" { return Some(String.from("usize")) }
         if method == "is_empty" { return Some(String.from("bool")) }
     }
@@ -2753,7 +2754,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 set_expr_ty(mut ctx, eid, ty.as_str())
                 return ty
             }
-            let receiver_hint = if etext == "has_attr" || etext == "matches" || etext == "make_default" || etext == "make_unit" { "<descriptor>" } else { "unknown" }
+            let receiver_hint = if etext == "has_attr" || etext == "matches" || etext == "make_default" || etext == "make_unit" { "<descriptor>" }
+                else if (etext == "as_slice" || etext == "as_mut_slice") && expected.starts_with("[") { expected }
+                else { "unknown" }
             let mut base_ty = check_expr(prog, ast, mut ctx, ea, receiver_hint)
             if base_ty == "float" && float_method("f64", etext.as_str()) {
                 base_ty = if is_float_ty(expected) { String.from(expected) } else { String.from("f64") }

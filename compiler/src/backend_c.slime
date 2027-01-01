@@ -764,7 +764,8 @@ fn emit_array_typedef(mut out: String, arr_ty: str) {
     out.push_str("struct "); out.push_str(c_ty(arr_ty).as_str()); out.push_str(" { ")
     out.push_str(c_ty(et.as_str()).as_str())
     out.push_str(" ptr[")
-    out.push_str(al.as_str())
+    // ISO C requires physical storage even for a logical zero-length array.
+    out.push_str(if al == "0" { "1" } else { al.as_str() })
     out.push_str("]; size_t len; };\n")
 }
 
@@ -3401,6 +3402,7 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
             let mut o = String.from("((")
             o.push_str(c_ty(at.as_str()).as_str())
             o.push_str("){ .ptr = { ")
+            if ell == 0u32 { o.push_str("0") }
             let mut i = 0u32
             while i < ell {
                 if i > 0u32 { o.push_str(", ") }
@@ -4699,7 +4701,8 @@ fn emit_scalar(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ty: str, name: str, 
 }
 
 fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str, els: u32, ell: u32, expected: str) -> String {
-    let bt = infer_ty(prog, ast, cg, ea, "unknown")
+    let hint = if (m == "as_slice" || m == "as_mut_slice") && expected.starts_with("[") { expected } else { "unknown" }
+    let bt = infer_ty(prog, ast, cg, ea, hint)
     if bt.starts_with("Range<") && (m == "rev" || m == "step_by") {
         let value = emit_expr(prog, ast, mut cg, ea, bt.as_str())
         let range = save_value(mut cg, bt.as_str(), value.as_str())

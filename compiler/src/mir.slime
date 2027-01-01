@@ -1851,6 +1851,13 @@ fn schedule_row(mut c: LowerCtx, table: u32, pair: u32, row: u32, mut stores: Ve
 /// (`Vec<T>`, `[T; N]`, `[T]`). The induction variable is advanced before the
 /// body runs, so `continue` re-enters the header and an inclusive range ending
 /// at the type's maximum never overflows.
+fn reduction_step(mut c: LowerCtx, name: str, local: u32, value: u32) -> MirRval {
+    let os = op_local(mut c, local)
+    if value != NO_NODE { let _ = copy_op(mut c, value) }
+    MirRval { kind: .MethodCall, op_code: 0u32, name: String.from(name), ops_start: os,
+        ops_len: if value == NO_NODE { 1u32 } else { 2u32 }, modes_start: 0u32, names_start: 0u32 }
+}
+
 fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u32) -> u32 {
     let eu = eid.to_usize()
     let ea = ast.exprs[eu].a
@@ -1883,6 +1890,9 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
         c.cur_bb = dead
         return op_unit(mut c)
     }
+    let parallel = ast.exprs[eu].suffix == "par"
+    let result = expr_ty(checked, off, eid)
+    let sum = if parallel && result != "()" { new_temp(mut c, result.as_str()) } else { NO_NODE }
     let is_range = ea != NO_NODE && ea.to_usize() < ast.exprs.len() && match ast.exprs[ea.to_usize()].kind { .Range => true, _ => false }
     let hdr_bb = new_block(mut c)
     let pre_bb = new_block(mut c)
@@ -1927,12 +1937,16 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
         v_l = new_temp(mut c, et.as_str())
         assign_to(mut c, v_l, use_rv(value))
         set_term(mut c, pre_bb, goto_term(body_bb))
-    } else if !is_range && checked.expr_types[off + ea.to_usize()].starts_with("Range<") {
+    } else if (parallel || !is_range) && checked.expr_types[off + ea.to_usize()].starts_with("Range<") {
         let range_ty = expr_ty(checked, off, ea)
         et = String.from(generic_inner(range_ty.as_str()))
         let op = lower_expr(ast, checked, off, mut c, ea)
         let state = new_temp(mut c, range_ty.as_str())
         assign_to(mut c, state, use_rv(op))
+        if sum != NO_NODE {
+            let init = reduction_step(mut c, "#reduce_init", state, NO_NODE)
+            assign_to(mut c, sum, init)
+        }
         let cur = c.cur_bb
         set_term(mut c, cur, goto_term(hdr_bb))
         c.cur_bb = hdr_bb
@@ -2028,6 +2042,10 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
             kind: .MethodCall, op_code: 0u32, name: String.from("len"),
             ops_start: c_o, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
         })
+        if sum != NO_NODE {
+            let init = reduction_step(mut c, "#reduce_init", n_l, NO_NODE)
+            assign_to(mut c, sum, init)
+        }
         let k_l = new_temp(mut c, "usize")
         let zero = op_int(mut c, "0")
         assign_to(mut c, k_l, use_rv(zero))
@@ -2074,7 +2092,11 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
             None => {}
         }
     }
-    let _ = lower_block(ast, checked, off, mut c, eb)
+    let value = lower_block(ast, checked, off, mut c, eb)
+    if sum != NO_NODE {
+        let step = reduction_step(mut c, "#reduce_push", sum, value)
+        let _ = emit_assign_rval(mut c, "()", step)
+    }
     unwind_to(mut c, mark, NO_NODE)
     c.cleanup_count = mark
     let tail_bb = c.cur_bb
@@ -2085,6 +2107,10 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
     let _ = c.loop_labels.pop()
     pop_scope(mut c)
     c.cur_bb = exit_bb
+    if sum != NO_NODE {
+        let finish = reduction_step(mut c, "#reduce_done", sum, NO_NODE)
+        return emit_assign_rval(mut c, result.as_str(), finish)
+    }
     op_unit(mut c)
 }
 
