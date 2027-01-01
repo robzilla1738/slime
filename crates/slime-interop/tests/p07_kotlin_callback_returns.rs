@@ -156,16 +156,20 @@ fn compile_jni_pair(
 
 #[test]
 fn kotlin_rejects_invalid_callback_returns_and_nested_fields() {
+    // Wave 1G (29fb7e44) implemented Str/Handle callback params and Str returns on
+    // returned native callbacks. Keep testing genuinely unsupported Slice/Array
+    // callback shapes in both direct return and struct-field positions, plus
+    // borrowed-Str returns on Java->C callback parameters.
     for bad in [
         AbiType::Callback {
-            params: vec![AbiType::Str],
+            params: vec![AbiType::Slice { elem: Box::new(AbiType::I32), mutable: false }],
             ret: Box::new(AbiType::I32),
             thread_safe: false,
             reentrant: false,
         },
         AbiType::Callback {
             params: vec![AbiType::I32],
-            ret: Box::new(AbiType::Str),
+            ret: Box::new(AbiType::Array(Box::new(AbiType::I32), 2)),
             thread_safe: false,
             reentrant: false,
         },
@@ -211,6 +215,49 @@ fn kotlin_rejects_invalid_callback_returns_and_nested_fields() {
         };
         assert!(emit_kotlin_package(&field_mod, &KotlinEmitOptions::default()).is_err());
     }
+
+    // Java->C callback returning borrowed Str has no caller-owned free contract.
+    let borrowed_str_cb = AbiType::Callback {
+        params: vec![AbiType::I32],
+        ret: Box::new(AbiType::Str),
+        thread_safe: false,
+        reentrant: false,
+    };
+    let param_mod = ExportModule {
+        name: "badparamcb".to_owned(),
+        doc: None,
+        budget: BudgetDecl::default(),
+        c_name_spans: Default::default(),
+        structs: vec![],
+        enums: vec![],
+        handles: vec![],
+        functions: vec![AbiFunc {
+            name: "f".to_owned(),
+            export_symbol: "badparamcb_f".to_owned(),
+            doc: None,
+            params: vec![AbiParam { name: "cb".to_owned(), ty: borrowed_str_cb.clone() }],
+            ret: AbiType::Void,
+            no_alloc: true,
+        }],
+    };
+    assert!(emit_kotlin_package(&param_mod, &KotlinEmitOptions::default()).is_err());
+    let param_field_mod = ExportModule {
+        structs: vec![AbiStruct {
+            name: "Wrap".to_owned(),
+            doc: None,
+            fields: vec![AbiField { name: "cb".to_owned(), doc: None, ty: borrowed_str_cb }],
+        }],
+        functions: vec![AbiFunc {
+            name: "f".to_owned(),
+            export_symbol: "badparamcb_f".to_owned(),
+            doc: None,
+            params: vec![AbiParam { name: "w".to_owned(), ty: AbiType::Struct(StructId(0)) }],
+            ret: AbiType::Void,
+            no_alloc: true,
+        }],
+        ..param_mod
+    };
+    assert!(emit_kotlin_package(&param_field_mod, &KotlinEmitOptions::default()).is_err());
 }
 
 #[test]

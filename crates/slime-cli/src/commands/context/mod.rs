@@ -6,7 +6,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     name: r##"context"##,
     about: r##"Emit token-budgeted semantic context slice"##,
     help: &[
-        HelpBlock { order: 27, text: r##"  context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--target native|web] [--json]
+        HelpBlock { order: 28, text: r##"  context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--target native|web] [--json]
                                                  Emit token-budgeted semantic context slice"## },
     ],
     options: &[

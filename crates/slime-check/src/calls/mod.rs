@@ -4,6 +4,7 @@ use super::*;
 mod builtins;
 mod exclusivity;
 mod methods;
+mod methods_dispatch;
 
 /// Gradient type of one `grad(...)` parameter, mirroring MIR `TangentMap::value_tangent_type`.
 /// A gradient keeps its input's type, with non-differentiable struct fields zeroed. Only a

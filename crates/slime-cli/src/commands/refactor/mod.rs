@@ -6,7 +6,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     name: r##"refactor"##,
     about: r##"Preview or apply semantic refactors and project-wide API migrations"##,
     help: &[HelpBlock {
-        order: 94,
+        order: 95,
         text: r##"  refactor <kind> <file|pkg> [--offset N] [--end N] [--name NEW] [--to DEST] [--type T] [--spec JSON] [--expect-sha256 HEX] [--apply] [--json]"##,
     }],
     options: &[
