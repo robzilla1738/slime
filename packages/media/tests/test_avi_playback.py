@@ -69,7 +69,18 @@ def exercise(cli, root):
         assert len(expected) == 91 * 58 * 4 * 5
         data = movie.read_bytes()
         frames = blocks(data)
+        # FFmpeg also writes the stream tag inside a JUNK index reservation.
+        # Corrupting that unused payload must leave playback unchanged.
+        hint = data.index(b"01dc")
+        first = data.index(b"01dc", data.index(b"movi") + 4)
         variants = [data, records(data, frames)]
+        if hint != first:
+            junk = data.rindex(b"JUNK", 0, hint)
+            assert hint + 8 <= junk + 8 + word(data, junk + 4)
+            ignored = replace(data, hint + 4, le(0xffffffff))
+            movie.write_bytes(ignored)
+            assert ffmpeg("-i", movie, "-map", "0:v", "-pix_fmt", "rgba", "-f", "rawvideo", "-") == expected
+            variants.append(ignored)
         if codec == "mjpeg":
             control = root / "single.jpg"
             control.write_bytes(frames[0])
@@ -98,7 +109,7 @@ def exercise(cli, root):
                 assert got == expected
         prior = target.read_bytes()
         for inputs, frames_cap, byte_cap in [(data, 4, len(expected)), (data, 5, len(expected)-1),
-                (data[:-1], 5, len(expected)), (replace(data, data.index(b"01dc") + 4, le(0xffffffff)), 5, len(expected)),
+                (data[:-1], 5, len(expected)), (replace(data, first + 4, le(0xffffffff)), 5, len(expected)),
                 (replace(data, data.rindex(b"strf") + 12, le(87)), 5, len(expected)),
                 (records(data, frames[:-1]), 5, len(expected)), (records(data, [b""] + frames), 5, len(expected))]:
             movie.write_bytes(inputs)
