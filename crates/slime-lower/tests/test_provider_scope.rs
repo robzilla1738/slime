@@ -11,7 +11,7 @@ test "provided" {
     let pool = Pool {}
     with { Tasks: pool } { assert square(3usize) == 9usize }
 }
-pub fn main() -> i32 {
+pub fn run() -> i32 {
     let pool = Pool {}
     with { Tasks: pool } { if square(4usize) == 16usize { 0i32 } else { 1i32 } }
 }
@@ -21,5 +21,5 @@ pub fn main() -> i32 {
 fn explicit_test_provider() {
     let mir = support::compile_mir_opts("test_provider_scope", SOURCE, slime_check::PointerWidth::W64, slime_check::Edition::V05, None, false);
     assert!(mir.test_roots.iter().any(|id| mir.functions[id.index()].needs.contains("Tasks")));
-    support::run_4_backends_i32("test_provider_main", SOURCE, &[("main", 0)], false);
+    support::run_4_backends_i32("test_provider_main", SOURCE, &[("run", 0)], false);
 }
