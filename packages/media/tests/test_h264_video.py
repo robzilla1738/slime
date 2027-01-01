@@ -14,8 +14,13 @@ def check(cli, root, name, source, options, frames=10):
            "-x264-params", "ref=1:scenecut=0:" + options, str(path))
     data = path.read_bytes()
     assert b"\x00\x00\x01\x41" in data, "must include predictive slices"
-    reference = ffmpeg("-c:v", "h264", "-i", str(path), "-pix_fmt", "yuv420p",
-                       "-f", "rawvideo", "-")
+    # Raw Annex B has no container clock. Without passthrough FFmpeg
+    # duplicates each 12 fps crop frame to produce 24 fps.
+    reference = ffmpeg("-c:v", "h264", "-i", str(path), "-fps_mode", "passthrough",
+                       "-pix_fmt", "yuv420p", "-f", "rawvideo", "-")
+    dims = source.split("size=")[1].split(",")[0].split(":")[0]
+    width, height = map(int, dims.split("x"))
+    assert len(reference) == width * height * 3 // 2 * frames
     result = decode(cli, path, target, "h264-video")
     assert result.returncode == 0, (name, result)
     actual = target.read_bytes()
