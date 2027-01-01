@@ -81,3 +81,28 @@ fn negative_and_overflowing_powers_at_each_width() {
     assert!(output.contains("= -125i8"), "{output}");
     assert!(output.contains("= 1u8"), "{output}");
 }
+
+#[test]
+fn aliases_and_local_constants_preserve_rust_width() {
+    let output = translate(
+        r#"
+mod remapped {
+    type u64 = u8;
+    fn power() -> u64 {
+        const BASE: u64 = 19;
+        const VALUE: u64 = BASE.wrapping_pow(3);
+        VALUE
+    }
+}
+const BASE: i8 = 2;
+fn scoped() -> i8 {
+    const VALUE: i8 = BASE.wrapping_pow(N);
+    const N: u32 = 3;
+    const BASE: i8 = 5;
+    VALUE
+}
+"#,
+    );
+    assert!(output.contains("BASE.wrapping_pow(3)"), "{output}");
+    assert!(output.contains("VALUE: i8 = 125i8"), "{output}");
+}
