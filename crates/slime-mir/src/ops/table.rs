@@ -567,6 +567,7 @@ complex_ops!(
         (59, MirIntrinsic::HeapAllocs, "intrinsic.heap_allocs", "() -> U64", &[], EFF_WRITE_NO_TRAP, "Observe runtime heap allocation count in program order.", BackendSupportMatrix::ALL, "heap_allocs"),
         (60, MirIntrinsic::HeapBytes, "intrinsic.heap_bytes", "() -> U64", &[], EFF_WRITE_NO_TRAP, "Observe successful heap allocation bytes in program order.", BackendSupportMatrix::ALL, "heap_bytes"),
         (61, MirIntrinsic::VmSteps, "intrinsic.vm_steps", "() -> U64", &[], EFF_WRITE_NO_TRAP, "Observe interpreter steps in program order or zero in compiled code.", BackendSupportMatrix::ALL, "vm_steps"),
+        (62, MirIntrinsic::BufferCopies, "intrinsic.buffer_copies", "() -> U64", &[], EFF_WRITE_NO_TRAP, "Observe independent buffer copies in program order.", BackendSupportMatrix::ALL, "buffer_copies"),
     ]
 );
 

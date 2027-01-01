@@ -887,6 +887,7 @@ fn spawn_child(
                             } else {
                                 host.alloc_count = 0;
                                 host.alloc_bytes = 0;
+                                host.buffer_copies = 0;
                                 host.free_count = 0;
                                 host.drop_count = 0;
                                 host.stdout.clear();

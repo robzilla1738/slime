@@ -179,6 +179,8 @@ pub struct JitHostState {
     pub alloc_count: u64,
     /// Cumulative bytes requested for Slime payloads by this execution context.
     pub alloc_bytes: u64,
+    /// Nonempty owned buffer copies performed in this execution context.
+    pub buffer_copies: u64,
     /// Total table/heap free events observed.
     pub free_count: u64,
     /// Total RAII drop events observed.
@@ -252,6 +254,7 @@ impl JitHostState {
             shadow: ShadowVerifier::new(verify_memory),
             alloc_count: 0,
             alloc_bytes: 0,
+            buffer_copies: 0,
             free_count: 0,
             drop_count: 0,
             stdout: String::new(),
@@ -846,6 +849,7 @@ impl JitHostState {
             ("slime_rt_shared_clone", crate::calls::rt::rt_shared_clone as *const u8),
             ("slime_rt_shared_get", crate::calls::rt::rt_shared_get as *const u8),
             ("slime_rt_heap_allocs", crate::calls::rt::rt_heap_allocs as *const u8),
+            ("slime_rt_buffer_copies", crate::calls::rt::rt_buffer_copies as *const u8),
             ("slime_rt_heap_bytes", crate::calls::rt::rt_heap_bytes as *const u8),
             ("slime_rt_shared_rc", crate::calls::rt::rt_shared_rc as *const u8),
             ("slime_rt_shared_drop_take", crate::calls::rt::rt_shared_drop_take as *const u8),

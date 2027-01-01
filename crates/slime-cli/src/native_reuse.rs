@@ -246,6 +246,7 @@ impl Key {
             enums,
             table_types,
             tables,
+            buffer_copy_tables,
             func_sigs,
             globals,
             functions,

@@ -248,6 +248,9 @@ pub(super) fn rebuild_module(
     }
     for &old in &live_tables {
         let td = &module.tables[old.index()];
+        if module.is_buffer_copy(old) {
+            out.buffer_copy_tables.insert(tt_map[&td.elem_type], table_map[&old]);
+        }
         out.tables.push(TableDef {
             id: table_map[&old],
             name: td.name.clone(),

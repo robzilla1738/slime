@@ -11,7 +11,9 @@ impl MirLowerCtx<'_> {
         let etid = self.module.add_table_type(name.clone(), elem);
         self.module.table_types[etid.index()].buffer =
             Some(slime_mir::BufferLayout { narrow_bits: None });
-        let tid = self.module.add_table(name, etid);
+        let tid = self.module.add_table(name.clone(), etid);
+        let copy = self.module.add_table(format!("{name}::copy"), etid);
+        self.module.buffer_copy_tables.insert(etid, copy);
         self.buffer_types.insert(key, (etid, tid));
         (etid, tid)
     }
@@ -46,7 +48,9 @@ impl MirLowerCtx<'_> {
         if let Some(s) = shape.filter(|_| narrow_bits.is_none()) {
             self.module.narrow_buffer_shapes.insert(etid, s);
         }
-        let tid = self.module.add_table(name, etid);
+        let tid = self.module.add_table(name.clone(), etid);
+        let copy = self.module.add_table(format!("{name}::copy"), etid);
+        self.module.buffer_copy_tables.insert(etid, copy);
         self.buffer_types.insert(key, (etid, tid));
         (etid, tid)
     }
@@ -67,7 +71,7 @@ impl MirLowerCtx<'_> {
         let n = b.value(Type::U32, Rvalue::TableLen { table: source.clone() }, span);
         b.emit(Statement::Assign {
             place: Place::local(out),
-            rvalue: Rvalue::TableNew { table_id, capacity: n.clone() },
+            rvalue: Rvalue::TableNew { table_id: self.module.buffer_copy_tables[&id], capacity: n.clone() },
             span,
         });
         let view = self.buffer_view(b, source, false, span);

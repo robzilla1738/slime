@@ -363,7 +363,7 @@ impl Checker<'_> {
                 let _ = span;
                 Some(Ty::Run(Box::new(w_ty), Box::new(i_ty)))
             }
-            BuiltinSym::FnHeapAllocs | BuiltinSym::FnHeapBytes | BuiltinSym::FnVmSteps => {
+            BuiltinSym::FnHeapAllocs | BuiltinSym::FnHeapBytes | BuiltinSym::FnVmSteps | BuiltinSym::FnBufferCopies => {
                 if self.current_gpu_stage.is_some() {
                     self.diagnostics.push(
                         Diagnostic::error(if sym == BuiltinSym::FnVmSteps {
@@ -377,7 +377,9 @@ impl Checker<'_> {
                 }
                 if !args.is_empty() {
                     self.diagnostics.push(
-                        Diagnostic::error(if sym == BuiltinSym::FnVmSteps {
+                        Diagnostic::error(if sym == BuiltinSym::FnBufferCopies {
+                            "buffer_copies() takes no arguments"
+                        } else if sym == BuiltinSym::FnVmSteps {
                             "vm_steps() takes no arguments"
                         } else if sym == BuiltinSym::FnHeapBytes {
                             "heap_bytes() takes no arguments"

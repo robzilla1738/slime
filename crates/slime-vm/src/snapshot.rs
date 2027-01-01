@@ -1024,6 +1024,8 @@ pub struct VmExecSnapshot {
     pub steps: u64,
     pub alloc_count: u64,
     pub alloc_bytes: u64,
+    /// Nonempty owned buffer copies performed in this execution context.
+    pub buffer_copies: u64,
     pub free_count: u64,
     pub drop_count: u64,
     pub max_memory_bytes: u64,
@@ -1350,6 +1352,7 @@ impl<'m> crate::vm::Vm<'m> {
             steps: self.steps,
             alloc_count: self.alloc_count,
             alloc_bytes: self.alloc_bytes,
+            buffer_copies: self.buffer_copies,
             free_count: self.free_count,
             drop_count: self.drop_count,
             max_memory_bytes: self.max_memory_bytes,
@@ -1553,6 +1556,7 @@ impl<'m> crate::vm::Vm<'m> {
         vm.steps = snap.steps;
         vm.alloc_count = snap.alloc_count;
         vm.alloc_bytes = snap.alloc_bytes;
+        vm.buffer_copies = snap.buffer_copies;
         vm.free_count = snap.free_count;
         vm.drop_count = snap.drop_count;
         vm.max_memory_bytes = snap.max_memory_bytes;

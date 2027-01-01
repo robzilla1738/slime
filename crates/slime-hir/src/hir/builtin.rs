@@ -410,6 +410,8 @@ pub enum BuiltinSym {
     FnHeapBytes,
     /// Current interpreter progress, zero in compiled programs.
     FnVmSteps,
+    /// Nonempty buffer copies performed in this context.
+    FnBufferCopies,
     /// `println()` / `println(value)`
     FnPrintln,
     /// `dbg(expr)` (dev/test only; prints file:line expr = value and returns expr)
@@ -610,6 +612,7 @@ impl BuiltinSym {
             "replay" => Self::FnReplay,
             "load_tape" => Self::FnLoadTape,
             "heap_allocs" => Self::FnHeapAllocs,
+            "buffer_copies" => Self::FnBufferCopies,
             "vm_steps" => Self::FnVmSteps,
             "heap_bytes" => Self::FnHeapBytes,
             "print" => Self::FnPrint,

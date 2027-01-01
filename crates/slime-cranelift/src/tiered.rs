@@ -606,7 +606,7 @@ impl TieredSession {
             if func.extern_c.is_some()
                 || !matches!(
                     func.intrinsic,
-                    None | Some(slime_mir::MirIntrinsic::HeapBytes | slime_mir::MirIntrinsic::HeapAllocs)
+                    None | Some(slime_mir::MirIntrinsic::BufferCopies | slime_mir::MirIntrinsic::HeapBytes | slime_mir::MirIntrinsic::HeapAllocs)
                 )
             {
                 return false;
@@ -664,6 +664,7 @@ impl TieredSession {
         }
         self.host.alloc_count = 0;
         self.host.alloc_bytes = 0;
+        self.host.buffer_copies = 0;
         self.host.free_count = 0;
         self.host.drop_count = 0;
         self.host.stdout.clear();
@@ -1169,6 +1170,7 @@ impl TieredSession {
         }
         self.host.alloc_count = vm.alloc_count;
         self.host.alloc_bytes = vm.alloc_bytes;
+        self.host.buffer_copies = vm.buffer_copies;
         self.host.free_count = vm.free_count;
         self.host.drop_count = vm.drop_count;
         self.host.stdout.clear();
@@ -1183,6 +1185,7 @@ impl TieredSession {
         }
         vm.alloc_count = self.host.alloc_count;
         vm.alloc_bytes = self.host.alloc_bytes;
+        vm.buffer_copies = self.host.buffer_copies;
         vm.free_count = self.host.free_count;
         vm.drop_count = self.host.drop_count;
         if !self.host.stdout.is_empty() {

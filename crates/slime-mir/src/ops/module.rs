@@ -147,6 +147,9 @@ pub struct Module {
     pub enums: Vec<EnumDef>,
     pub table_types: Vec<TableTypeDef>,
     pub tables: Vec<TableDef>,
+    /// A separate construction site distinguishes owned copies from fresh
+    /// storage without changing the element type, stride or buffer ABI.
+    pub buffer_copy_tables: std::collections::BTreeMap<ElemTypeId, TableId>,
     pub func_sigs: Vec<FuncSig>,
     pub globals: Vec<GlobalDef>,
     pub functions: Vec<Function>,
@@ -224,6 +227,7 @@ impl Module {
             enums: Vec::new(),
             table_types: Vec::new(),
             tables: Vec::new(),
+            buffer_copy_tables: Default::default(),
             func_sigs: Vec::new(),
             globals: Vec::new(),
             functions: Vec::new(),
@@ -304,6 +308,10 @@ impl Module {
             elem_ty,
         });
         id
+    }
+
+    pub fn is_buffer_copy(&self, id: TableId) -> bool {
+        self.tables.get(id.index()).is_some_and(|t| self.buffer_copy_tables.get(&t.elem_type) == Some(&id))
     }
 
     pub fn add_table(&mut self, name: impl Into<String>, elem_type: ElemTypeId) -> TableId {
