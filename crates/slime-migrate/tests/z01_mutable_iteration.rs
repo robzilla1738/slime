@@ -83,18 +83,7 @@ fn main() {
         .success());
     let reference = Command::new(bin).output().expect("run Rust");
     assert!(reference.status.success());
-    let slime = std::env::var_os("SLIME_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
-            let name = format!("slime{}", std::env::consts::EXE_SUFFIX);
-            let exe = dir.join("debug").join(&name);
-            if exe.is_file() {
-                exe
-            } else {
-                dir.join("release").join(name)
-            }
-        });
+    let slime = slime_binary();
     for backend in ["vm", "jit", "native"] {
         let result = Command::new(&slime)
             .arg("run")
@@ -128,4 +117,62 @@ fn plain(xs: &[i32]) -> i32 { xs[0] }
     assert!(!out.functions[1].clean);
     assert!(!out.functions[2].clean);
     assert!(out.functions[3].clean);
+}
+
+#[test]
+fn direct_mut_parameter_and_inclusive_ranges_share_indexed_places() {
+    let source = r#"
+pub fn change(xs: &mut [i32]) {
+    for x in xs { *x += 11; }
+}
+pub fn prefix(xs: &mut [i32]) {
+    let _slot_index = 4;
+    for x in &mut xs[..=1] { *x -= _slot_index; }
+}
+#[test]
+fn verify() {
+    let mut xs = [1i32, 2i32, 3i32];
+    change(&mut xs);
+    prefix(&mut xs);
+    assert_eq!(xs[0], 8);
+    assert_eq!(xs[1], 9);
+    assert_eq!(xs[2], 14);
+}
+"#;
+    let out =
+        translate_source(source, "src/lib.rs", &MigrateOptions::default()).expect("translate");
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("direct.slime");
+    fs::write(&path, &out.slime_source).expect("write direct loop");
+    let result = Command::new(slime_binary())
+        .arg("test")
+        .arg(path)
+        .arg("--no-record")
+        .output()
+        .expect("execute");
+    assert!(
+        result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+        "{}\n{}\n{}",
+        out.slime_source,
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+fn slime_binary() -> PathBuf {
+    if let Some(value) = std::env::var_os("SLIME_BIN") {
+        return value.into();
+    }
+    let name = format!("slime{}", std::env::consts::EXE_SUFFIX);
+    let sibling = PathBuf::from(env!("CARGO_BIN_EXE_slime-migrate")).with_file_name(&name);
+    if sibling.is_file() {
+        return sibling;
+    }
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let exe = dir.join("debug").join(&name);
+    if exe.is_file() {
+        exe
+    } else {
+        dir.join("release").join(name)
+    }
 }
