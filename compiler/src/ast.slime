@@ -199,6 +199,7 @@ pub enum PatKind {
 
 pub struct PatNode {
     pub kind: PatKind,
+    pub int_suffix: String, // signed decimal magnitude in name, source suffix here
     pub name: String,
     pub is_mut: bool,
     pub kids_start: u32, // indices into ast.pat_ids

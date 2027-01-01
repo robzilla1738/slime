@@ -1167,6 +1167,18 @@ fn bind_pat(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, pid: u32, ty: st
     let variant = match ast.pats[pu].kind { .Path => true, .StructPat => true, .Variant => true, _ => false }
     if variant { check_variant_pattern(prog, ast, mut ctx, pu, ty) }
     match ast.pats[pu].kind {
+        .Int => {
+            let suffix = ast.pats[pu].int_suffix.clone()
+            let text = ast.pats[pu].name.clone()
+            let negative = text.starts_with("-")
+            let digits = if negative { text[1usize..text.len()] } else { text.as_str() }
+            let width = if suffix.len() > 0usize { suffix.as_str() } else { ty }
+            if is_int_ty(width) && !integer_fits(width, IntBase.Decimal, digits, negative) {
+                ctx.diags.push(diag_new("E0319", "integer pattern out of range", ast.pats[pu].start, ast.pats[pu].end))
+            } else if suffix.len() > 0usize && !tys_compatible(prog, ty, width) {
+                ctx.diags.push(diag_new("E0301", "incorrect integer pattern type", ast.pats[pu].start, ast.pats[pu].end))
+            }
+        }
         .Ident => {
             let nm = ast.pats[pu].name.clone()
             let pm = is_mut || ast.pats[pu].is_mut
@@ -1314,12 +1326,8 @@ fn descriptor_property(variant: bool, key: str) -> Option<String> {
     None
 }
 
-/// The sign belongs to the source literal for range checking. Checking the
-/// inner unsigned token first would reject the smallest signed value.
-fn integer_literal(ast: Ast, mut ctx: CheckCtx, eu: usize, expected: str, negative: bool) -> String {
-    let ty = if ast.exprs[eu].suffix.len() > 0usize { ast.exprs[eu].suffix.clone() }
-        else if is_int_ty(expected) { String.from(expected) } else { String.from("i32") }
-    if ty == "u128" || ty == "i128" { return ty }
+fn integer_fits(ty: str, base: IntBase, text: str, negative: bool) -> bool {
+    if ty == "u128" || ty == "i128" { return true }
     let unsigned = ty.starts_with("u")
     let width = if ty == "u8" || ty == "i8" { 8u32 }
         else if ty == "u16" || ty == "i16" { 16u32 }
@@ -1329,9 +1337,17 @@ fn integer_literal(ast: Ast, mut ctx: CheckCtx, eu: usize, expected: str, negati
     let limit = if unsigned {
         if negative { 0u64 } else { high_bit + (high_bit - 1u64) }
     } else if negative { high_bit } else { high_bit - 1u64 }
-    let fits = match unsigned_magnitude(ast.exprs[eu].base, ast.exprs[eu].text.as_str()) {
+    match unsigned_magnitude(base, text) {
         Some(value) => value <= limit, None => false,
     }
+}
+
+/// The sign belongs to the source literal for range checking. Checking the
+/// inner unsigned token first would reject the smallest signed value.
+fn integer_literal(ast: Ast, mut ctx: CheckCtx, eu: usize, expected: str, negative: bool) -> String {
+    let ty = if ast.exprs[eu].suffix.len() > 0usize { ast.exprs[eu].suffix.clone() }
+        else if is_int_ty(expected) { String.from(expected) } else { String.from("i32") }
+    let fits = integer_fits(ty.as_str(), ast.exprs[eu].base, ast.exprs[eu].text.as_str(), negative)
     if !fits {
         ctx.diags.push(diag_new("E0319", "integer literal out of range", ast.exprs[eu].start, ast.exprs[eu].end))
     }

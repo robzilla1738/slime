@@ -2,7 +2,7 @@
 //! Mirrors `crates/slime-syntax/src/parser.rs` and `forms/`.
 
 use crate.token.{
-    Diag, Edition, IntBase, Token, TokenKind,
+    Diag, Edition, IntBase, Token, TokenKind, unsigned_magnitude,
     diag_new, token_describe, token_ends_stmt, token_is_continuation,
 }
 use crate.lexer.{LexResult, lex_bytes}
@@ -655,7 +655,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
     let start = cur_start(toks, p)
     if !enter_rec(toks, mut p) {
         return push_pat(mut p, PatNode {
-            kind: .Error, name: String.new(), is_mut: false,
+            int_suffix: String.new(), kind: .Error, name: String.new(), is_mut: false,
             kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
             start: start, end: start,
         })
@@ -664,21 +664,21 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
     if eat(toks, mut p, .Underscore) {
         let _pe = prev_end(toks, p)
         res = push_pat(mut p, PatNode {
-            kind: .Wild, name: String.from("_"), is_mut: false,
+            int_suffix: String.new(), kind: .Wild, name: String.from("_"), is_mut: false,
             kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
             start: start, end: _pe,
         })
     } else if eat(toks, mut p, .True) {
         let _pe = prev_end(toks, p)
         res = push_pat(mut p, PatNode {
-            kind: .Bool, name: String.from("true"), is_mut: false,
+            int_suffix: String.new(), kind: .Bool, name: String.from("true"), is_mut: false,
             kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
             start: start, end: _pe,
         })
     } else if eat(toks, mut p, .False) {
         let _pe = prev_end(toks, p)
         res = push_pat(mut p, PatNode {
-            kind: .Bool, name: String.from("false"), is_mut: false,
+            int_suffix: String.new(), kind: .Bool, name: String.from("false"), is_mut: false,
             kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
             start: start, end: _pe,
         })
@@ -689,20 +689,30 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
         let mut txt = if neg { String.from("-") } else { String.new() }
         if check(toks, p, .Int) {
             let _ = bump_idx(toks, mut p)
-            txt.push_str(toks[idx].text.as_str())
+            // Keep the suffix for type checking. Canonical decimal digits
+            // let both backends compare the same value for 0b, 0o and 0x.
+            match unsigned_magnitude(toks[idx].base, toks[idx].text.as_str()) {
+                Some(magnitude) => txt.push_u64_dec(magnitude),
+                None => {
+                    // Retain the radix on overflow. Dropping it could make
+                    // oversized hex or binary digits fit as decimal.
+                    txt.push_str(toks[idx].base.prefix())
+                    txt.push_str(toks[idx].text.as_str())
+                }
+            }
         } else {
             err_expected(toks, mut p, "integer literal in pattern")
         }
         let _pe = prev_end(toks, p)
         res = push_pat(mut p, PatNode {
-            kind: .Int, name: txt, is_mut: false,
+            int_suffix: toks[idx].suffix.clone(), kind: .Int, name: txt, is_mut: false,
             kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
             start: start, end: _pe,
         })
     } else if check(toks, p, .StrLit) || check(toks, p, .RawStrLit) {
         let idx = bump_idx(toks, mut p)
         res = push_pat(mut p, PatNode {
-            kind: .Str, name: toks[idx].text.clone(), is_mut: false,
+            int_suffix: String.new(), kind: .Str, name: toks[idx].text.clone(), is_mut: false,
             kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
             start: start, end: toks[idx].end,
         })
@@ -711,7 +721,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
         let mut cs = String.new()
         let _ = cs.push_scalar(toks[idx].char_code)
         res = push_pat(mut p, PatNode {
-            kind: .Char, name: cs, is_mut: false,
+            int_suffix: String.new(), kind: .Char, name: cs, is_mut: false,
             kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
             start: start, end: toks[idx].end,
         })
@@ -727,7 +737,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
         while i < kids.len() { p.ast.pat_ids.push(kids[i]); i += 1usize }
         let _pe = prev_end(toks, p)
         res = push_pat(mut p, PatNode {
-            kind: .Tuple, name: String.new(), is_mut: false,
+            int_suffix: String.new(), kind: .Tuple, name: String.new(), is_mut: false,
             kids_start: ks, kids_len: kids.len().to_u32(), field_names_start: 0u32,
             start: start, end: _pe,
         })
@@ -738,7 +748,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
                 let _pe = prev_end(toks, p)
                 let _cs = cur_start(toks, p)
                 kids.push(push_pat(mut p, PatNode {
-                    kind: .Wild, name: String.from(".."), is_mut: false,
+                    int_suffix: String.new(), kind: .Wild, name: String.from(".."), is_mut: false,
                     kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
                     start: _cs, end: _pe,
                 }))
@@ -753,7 +763,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
         while i < kids.len() { p.ast.pat_ids.push(kids[i]); i += 1usize }
         let _pe = prev_end(toks, p)
         res = push_pat(mut p, PatNode {
-            kind: .SlicePat, name: String.new(), is_mut: false,
+            int_suffix: String.new(), kind: .SlicePat, name: String.new(), is_mut: false,
             kids_start: ks, kids_len: kids.len().to_u32(), field_names_start: 0u32,
             start: start, end: _pe,
         })
@@ -779,7 +789,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
                     let _pe = prev_end(toks, p)
                     let _cs = cur_start(toks, p)
                     push_pat(mut p, PatNode {
-                        kind: .Ident, name: fn_name.clone(), is_mut: false,
+                        int_suffix: String.new(), kind: .Ident, name: fn_name.clone(), is_mut: false,
                         kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
                         start: _cs, end: _pe,
                     })
@@ -800,7 +810,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
         full.push_str(name.as_str())
         let _pe = prev_end(toks, p)
         res = push_pat(mut p, PatNode {
-            kind: if is_struct { .StructPat } else { .Variant },
+            int_suffix: String.new(), kind: if is_struct { .StructPat } else { .Variant },
             name: full, is_mut: false,
             kids_start: ks, kids_len: kids.len().to_u32(), field_names_start: fs,
             start: start, end: _pe,
@@ -820,7 +830,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
             while i < kids.len() { p.ast.pat_ids.push(kids[i]); i += 1usize }
             let _pe = prev_end(toks, p)
             res = push_pat(mut p, PatNode {
-                kind: .Variant, name: path, is_mut: is_mut,
+                int_suffix: String.new(), kind: .Variant, name: path, is_mut: is_mut,
                 kids_start: ks, kids_len: kids.len().to_u32(), field_names_start: 0u32,
                 start: start, end: _pe,
             })
@@ -837,7 +847,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
                     let _pe = prev_end(toks, p)
                     let _cs = cur_start(toks, p)
                     push_pat(mut p, PatNode {
-                        kind: .Ident, name: fn_name.clone(), is_mut: fm_mut,
+                        int_suffix: String.new(), kind: .Ident, name: fn_name.clone(), is_mut: fm_mut,
                         kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
                         start: _cs, end: _pe,
                     })
@@ -855,7 +865,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
             while fi < fnames.len() { p.ast.strs.push(fnames[fi].clone()); fi += 1usize }
             let _pe = prev_end(toks, p)
             res = push_pat(mut p, PatNode {
-                kind: .StructPat, name: path, is_mut: is_mut,
+                int_suffix: String.new(), kind: .StructPat, name: path, is_mut: is_mut,
                 kids_start: ks, kids_len: kids.len().to_u32(), field_names_start: fs,
                 start: start, end: _pe,
             })
@@ -863,7 +873,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
             let is_dotted = path.as_str().contains(".")
             let _pe = prev_end(toks, p)
             res = push_pat(mut p, PatNode {
-                kind: if is_dotted { .Path } else { .Ident },
+                int_suffix: String.new(), kind: if is_dotted { .Path } else { .Ident },
                 name: path, is_mut: is_mut,
                 kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
                 start: start, end: _pe,
@@ -873,7 +883,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
         err_expected(toks, mut p, "pattern")
         let _ce = cur_end(toks, p)
         res = push_pat(mut p, PatNode {
-            kind: .Error, name: String.new(), is_mut: false,
+            int_suffix: String.new(), kind: .Error, name: String.new(), is_mut: false,
             kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
             start: start, end: _ce,
         })
@@ -893,7 +903,7 @@ fn parse_pattern(toks: [Token], mut p: Parser) -> u32 {
         let _ps = p.ast.pats[first.to_usize()].start
         let _phe = p.ast.pats[hi.to_usize()].end
         return push_pat(mut p, PatNode {
-            kind: .RangePat, name: String.new(), is_mut: false,
+            int_suffix: String.new(), kind: .RangePat, name: String.new(), is_mut: false,
             kids_start: ks, kids_len: 2u32, field_names_start: 0u32,
             start: _ps, end: _phe,
         })
@@ -910,7 +920,7 @@ fn parse_pattern(toks: [Token], mut p: Parser) -> u32 {
     let _pe = prev_end(toks, p)
     let _ps = p.ast.pats[first.to_usize()].start
     push_pat(mut p, PatNode {
-        kind: .OrPat, name: String.new(), is_mut: false,
+        int_suffix: String.new(), kind: .OrPat, name: String.new(), is_mut: false,
         kids_start: ks, kids_len: alts.len().to_u32(), field_names_start: 0u32,
         start: _ps, end: _pe,
     })
@@ -1512,7 +1522,7 @@ fn parse_primary_expr(toks: [Token], mut p: Parser, allow_struct_lit: bool) -> u
                 }
                 let _pe = prev_end(toks, p)
                 push_pat(mut p, PatNode {
-                    kind: .Tuple, name: String.new(), is_mut: false,
+                    int_suffix: String.new(), kind: .Tuple, name: String.new(), is_mut: false,
                     kids_start: ps0, kids_len: pats.len().to_u32(),
                     field_names_start: 0u32, start: start, end: _pe,
                 })
