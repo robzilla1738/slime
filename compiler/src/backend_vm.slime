@@ -8,6 +8,7 @@
 //! every read, so the interpreter has plain value semantics. Any MIR the VM
 //! cannot execute fails with an explicit error instead of a silent default.
 
+use crate.ast.{NO_NODE}
 use crate.check.{math_arity}
 use crate.token.{Diag, diag_new, strip_underscores}
 use crate.mir.{
@@ -622,6 +623,39 @@ fn unsigned_binary(op: u32, x: u64, y: u64) -> (bool, Val, String) {
     (true, val_uint(result), String.new())
 }
 
+@copy
+struct Guard {
+    entry: u32,
+    on_error: bool,
+}
+
+struct CleanupStack {
+    guards: Vec<Guard>,
+    steps: u64,
+}
+
+fn is_error_exit(value: Val) -> bool {
+    if !match value.kind { .Agg => true, _ => false } { return false }
+    let tag = last_segment(value.s.as_str())
+    tag == "Err" || tag == "None"
+}
+
+/// Pop before executing a guard. If it traps, the frame still owns
+/// every older registration and can resume unwinding without repeating it.
+fn unwind(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, depth: u32,
+          mut stack: CleanupStack, mark: usize, error_exit: bool) -> String {
+    let mut failure = String.new()
+    while stack.guards.len() > mark {
+        let next = stack.guards[stack.guards.len() - 1usize]
+        let _ = stack.guards.pop()
+        if !next.on_error || error_exit || failure.len() > 0usize {
+            let (ok, _, err) = exec_flow(m, fi, mut locals, mut stdout, depth, mut stack, next.entry.to_usize())
+            if !ok && failure.len() == 0usize { failure = err }
+        }
+    }
+    failure
+}
+
 fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, depth: u32) -> (bool, Val, String) {
     if depth > 256u32 {
         return (false, val_unit(), String.from("stack overflow"))
@@ -637,11 +671,26 @@ fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, de
         }
         li += 1usize
     }
-    let mut bb = 0usize
-    let mut steps = 0u64
+    let mut stack = CleanupStack { guards: Vec.new(), steps: 0u64 }
+    let (ok, rv, err) = exec_flow(m, fi, mut locals, mut stdout, depth, mut stack, 0usize)
+    let fallible = m.funcs[fi].ret_ty.starts_with("Option<") || m.funcs[fi].ret_ty.starts_with("Result<")
+    let failure = unwind(m, fi, mut locals, mut stdout, depth, mut stack, 0usize, !ok || (fallible && is_error_exit(rv)))
+    let mut i = 0usize
+    while i < args.len() && i < m.funcs[fi].param_count.to_usize() {
+        if m.funcs[fi].locals[i].is_mut { args[i] = clone_val(locals[i]) }
+        i += 1usize
+    }
+    if !ok { return (false, val_unit(), err) }
+    if failure.len() > 0usize { return (false, val_unit(), failure) }
+    (true, rv, String.new())
+}
+
+fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, depth: u32,
+             mut stack: CleanupStack, entry: usize) -> (bool, Val, String) {
+    let mut bb = entry
     loop {
-        steps += 1u64
-        if steps > 10000000u64 {
+        stack.steps += 1u64
+        if stack.steps > 10000000u64 {
             return (false, val_unit(), String.from("step limit exceeded"))
         }
         if bb >= m.funcs[fi].blocks.len() {
@@ -927,7 +976,6 @@ fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, de
                                 match find_func(m, cname, m.funcs[fi].mod_name.as_str()) {
                                     Some(tfi) => {
                                         let (ok, rv, err) = exec_func(m, tfi, mut cargs, mut stdout, depth + 1u32)
-                                        if !ok { return (false, val_unit(), err) }
                                         let modes = m.funcs[fi].rvals[rvi].modes_start.to_usize()
                                         let mut arg = 0usize
                                         while arg < cargs.len() {
@@ -942,6 +990,7 @@ fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, de
                                             }
                                             arg += 1usize
                                         }
+                                        if !ok { return (false, val_unit(), err) }
                                         out_v = rv
                                     }
                                     None => {
@@ -986,6 +1035,15 @@ fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, de
                     agg.kids[idx.i.to_usize()] = v
                     locals[lid] = agg
                 }
+                .Unwind => {
+                    let count = m.funcs[fi].stmts[st_i].dst.to_usize()
+                    if count > stack.guards.len() { return (false, val_unit(), String.from("invalid cleanup depth")) }
+                    let mark = stack.guards.len() - count
+                    let op = m.funcs[fi].stmts[st_i].idx_op
+                    let failed = op != NO_NODE && is_error_exit(eval_op(m, fi, op, locals.as_slice()))
+                    let err = unwind(m, fi, mut locals, mut stdout, depth, mut stack, mark, failed)
+                    if err.len() > 0usize { return (false, val_unit(), err) }
+                }
                 .Assert => {
                     let cop = m.funcs[fi].stmts[st_i].dst
                     let cv = eval_op(m, fi, cop, locals.as_slice())
@@ -1004,20 +1062,16 @@ fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, de
         let tb = m.funcs[fi].blocks[bb].term.target_b
         let cop = m.funcs[fi].blocks[bb].term.cond_op
         match tk {
+            .Schedule => {
+                stack.guards.push(Guard { entry: ta, on_error: cop == 1u32 })
+                bb = tb.to_usize()
+            }
             .Goto => { bb = ta.to_usize() }
             .Branch => {
                 let cv = eval_op(m, fi, cop, locals.as_slice())
                 bb = if cv.b { ta.to_usize() } else { tb.to_usize() }
             }
-            .Return => {
-                let rv = eval_op(m, fi, cop, locals.as_slice())
-                let mut i = 0usize
-                while i < args.len() && i < m.funcs[fi].param_count.to_usize() {
-                    if m.funcs[fi].locals[i].is_mut { args[i] = clone_val(locals[i]) }
-                    i += 1usize
-                }
-                return (true, rv, String.new())
-            }
+            .Return => return (true, eval_op(m, fi, cop, locals.as_slice()), String.new()),
             .Trap => {
                 return (false, val_unit(), m.funcs[fi].blocks[bb].term.msg.clone())
             }

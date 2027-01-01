@@ -1039,3 +1039,56 @@ standard library, 214/214 package and 8/8 example paths.
 Open work includes generic From implementations, full alias resolution,
 running test blocks through the stage compiler, scoped cleanup, trap
 propagation, cross-target checks and guarded size and speed qualification.
+
+#### Scoped cleanup on exits and traps
+
+`bab25a00` established the explicit-call control, five rejected transfers,
+and 17 baseline failures. Both backends silently skipped deferred bodies.
+`5d1e5fcb` covers labelled loops, moved captures and mutation before a
+trap. The first interpreter repair printed the old argument 3 instead
+of 42 because the callee failed before its mutable arguments were copied
+back. The Rust seed suppresses buffered output on a trap. The two trap
+tests use independent LIFO and mutation expectations in both stages.
+
+`e79b02dc` gives guards lexical captures. The interpreter enters separate
+MIR blocks on the existing frame. C callbacks borrow stack locals under
+a thread-local registration chain. Both pop a handler before invoking it,
+freeze the computed return value, and run older handlers in reverse order.
+These cases cover normal, break, continue, return, propagation and trap
+exits. Deferred reads remain live to scope exit and deferred takes reserve
+their value on registration.
+
+On the same Darwin arm64 host, seed and tools as the propagation proof,
+run from the repository root with SLIME set to the absolute Rust seed.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/cleanup/$d; done
+root=target/z03/cleanup
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/early_returns.py
+python3 -B compiler/tests/mutable_places.py
+python3 -B compiler/tests/nominal_execution.py
+python3 -B compiler/tests/declaration_failures.py
+python3 -B compiler/tests/scoped_cleanup.py
+python3 -B compiler/tests/copy_bounds.py
+```
+
+All 64 focused methods passed, including seven invalid cleanup cases.
+Builds took 12.081, 4.625 and 4.092 seconds. Stages two and three produced
+identical C and binaries. The stage two executable grew from 613,512 to
+647,432 bytes and C from 1,787,052 to 1,832,432 bytes. Record that
+33,920-byte compiler increase for qualification. The aggregate source
+check loop at `092ca728` passed 57/57 standard library, 224/224 package
+and 8/8 example paths.
+
+Open work includes task cancellation, full path-sensitive capture and
+projection ownership, guards inside unspecialized generic code, test
+execution, all-target equivalence and guarded size and speed targets.

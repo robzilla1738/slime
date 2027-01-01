@@ -25,6 +25,42 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+/* Each entry and its captures live in the declaring lexical scope.
+ * Pop before calling a guard so a trap there unwinds only older entries. */
+typedef struct slime_guard {
+    struct slime_guard *previous;
+    void (*run)(void **);
+    void **captures;
+    bool on_error;
+} slime_guard;
+
+static _Thread_local slime_guard *slime_top_guard;
+
+static void slime_push_guard(slime_guard *guard, void (*run)(void **),
+                             void **captures, bool on_error) {
+    *guard = (slime_guard){slime_top_guard, run, captures, on_error};
+    slime_top_guard = guard;
+}
+
+static void slime_pop_guard(bool failed) {
+    slime_guard *entry = slime_top_guard;
+    slime_top_guard = entry->previous;
+    if (failed || !entry->on_error) entry->run(entry->captures);
+}
+
+static _Noreturn void slime_trap(const char *msg) {
+    while (slime_top_guard) slime_pop_guard(true);
+    fprintf(stderr, "slime trap: %s\n", msg);
+    exit(101);
+}
+
+static void slime_unwind(size_t count, bool failed) {
+    while (count-- > 0) {
+        if (!slime_top_guard) slime_trap("invalid cleanup depth");
+        slime_pop_guard(failed);
+    }
+}
+
 typedef struct {
     const uint8_t *ptr;
     size_t len;
@@ -50,14 +86,14 @@ typedef struct {
 static inline slime_bytes_vec slime_bytes_vec_new(void) { slime_bytes_vec v = { NULL, 0, 0 }; return v; }
 static inline slime_bytes_vec slime_bytes_vec_with_cap(size_t c) {
     slime_bytes_vec v = { c ? (uint8_t *)malloc(c) : NULL, 0, c };
-    if (c && !v.ptr) { fprintf(stderr, "slime trap: out of memory\n"); exit(101); }
+    if (c && !v.ptr) slime_trap("out of memory");
     return v;
 }
 static inline void slime_bytes_vec_push(slime_bytes_vec *v, uint8_t val) {
     if (v->len == v->cap) {
         size_t nc = v->cap ? v->cap * 2 : 16;
         uint8_t *np = (uint8_t *)realloc(v->ptr, nc);
-        if (!np) { fprintf(stderr, "slime trap: out of memory\n"); exit(101); }
+        if (!np) slime_trap("out of memory");
         v->ptr = np; v->cap = nc;
     }
     v->ptr[v->len++] = val;
@@ -107,11 +143,6 @@ static char **g_argv = NULL;
 static void slime_init_args(int argc, char **argv) {
     g_argc = argc;
     g_argv = argv;
-}
-
-static _Noreturn void slime_trap(const char *msg) {
-    fprintf(stderr, "slime trap: %s\n", msg);
-    exit(101);
 }
 
 static void *slime_xmalloc(size_t n) {

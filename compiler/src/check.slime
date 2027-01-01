@@ -62,6 +62,8 @@ struct CheckCtx {
     caller_item: usize,
     vars: Vec<VarBinding>,
     scope_depth: u32,
+    in_cleanup: bool,
+    cleanup_loops: Vec<String>,
     cur_ret_ty: String,
     cur_self_ty: String,
     cur_mod: String,
@@ -1341,6 +1343,37 @@ fn check_dimension_scope(ast: Ast, mut ctx: CheckCtx, tid: u32) {
     }
 }
 
+fn check_cleanup(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, sid: usize, on_error: bool) {
+    let testing = match ast.items[ctx.caller_item].kind { .Test => true, _ => false }
+    if on_error && !testing && !ctx.cur_ret_ty.starts_with("Option<") && !ctx.cur_ret_ty.starts_with("Result<") {
+        ctx.diags.push(diag_new("E0313", "errdefer needs a fallible function", ast.stmts[sid].start, ast.stmts[sid].end))
+    }
+    let previous = ctx.in_cleanup
+    ctx.in_cleanup = true
+    ctx.cleanup_loops.push(String.from("#"))
+    let _ = check_expr(prog, ast, mut ctx, ast.stmts[sid].expr, "unknown")
+    let _ = ctx.cleanup_loops.pop()
+    ctx.in_cleanup = previous
+}
+
+fn cleanup_jump(ctx: CheckCtx, label: str) -> bool {
+    if !ctx.in_cleanup { return true }
+    let mut i = ctx.cleanup_loops.len()
+    while i > 0usize {
+        i -= 1usize
+        if ctx.cleanup_loops[i] == "#" { return false }
+        if label.len() == 0usize || ctx.cleanup_loops[i].as_str() == label { return true }
+    }
+    false
+}
+
+fn check_loop(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, bid: u32, expected: str, label: str) -> String {
+    if ctx.in_cleanup { ctx.cleanup_loops.push(String.from(label)) }
+    let result = check_block(prog, ast, mut ctx, bid, expected)
+    if ctx.in_cleanup { let _ = ctx.cleanup_loops.pop() }
+    result
+}
+
 fn check_block(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, bid: u32, expected: str) -> String {
     if bid == NO_NODE || bid.to_usize() >= ast.blocks.len() { return String.from("()") }
     push_scope(mut ctx)
@@ -1385,8 +1418,8 @@ fn check_block(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, bid: u32, exp
                 }
             }
             .Expr => { let _ = check_expr(prog, ast, mut ctx, s_ex, "unknown") }
-            .Defer => { let _ = check_expr(prog, ast, mut ctx, s_ex, "unknown") }
-            .ErrDefer => { let _ = check_expr(prog, ast, mut ctx, s_ex, "unknown") }
+            .Defer => check_cleanup(prog, ast, mut ctx, su, false),
+            .ErrDefer => check_cleanup(prog, ast, mut ctx, su, true),
             _ => {}
         }
         si += 1usize
@@ -1878,6 +1911,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             } else if bt.as_str() == "str" || bt.as_str() == "String" { ty = String.from("u8") }
         }
         .Try => {
+            if ctx.in_cleanup { ctx.diags.push(diag_new("E0313", "cannot propagate from cleanup", est, een)) }
             let target = ctx.cur_ret_ty.clone()
             let testing = match ast.items[ctx.caller_item].kind { .Test => true, _ => false }
             let inferred = check_expr(prog, ast, mut ctx, ea, "unknown")
@@ -1945,7 +1979,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
             ty = arm_ty
         }
-        .Loop => { let _ = check_block(prog, ast, mut ctx, ea, "()"); ty = String.from("never") }
+        .Loop => { let _ = check_loop(prog, ast, mut ctx, ea, "()", etext.as_str()); ty = String.from("never") }
         .While => {
             push_scope(mut ctx)
             if ebool {
@@ -1957,7 +1991,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     ctx.diags.push(diag_new("E0301", "`while` condition must be `bool`", est, een))
                 }
             }
-            let _ = check_block(prog, ast, mut ctx, eb, "()")
+            let _ = check_loop(prog, ast, mut ctx, eb, "()", etext.as_str())
             pop_scope(mut ctx)
             ty = String.from("()")
         }
@@ -1972,7 +2006,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
             bind_pat(prog, ast, mut ctx, eu32, elem_ty.as_str(), false)
             let parallel = esuf == "par"
-            let body = check_block(prog, ast, mut ctx, eb, if parallel { expected } else { "()" })
+            let body = check_loop(prog, ast, mut ctx, eb, if parallel { expected } else { "()" }, etext.as_str())
             pop_scope(mut ctx)
             if parallel && body != "()" && body != "bool" && body != "unknown" && body != "float" && !is_num_ty(body.as_str()) {
                 ctx.diags.push(diag_new("E0301", "parallel reduction must yield a number or bool", est, een))
@@ -1980,6 +2014,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             ty = if parallel { body } else { String.from("()") }
         }
         .Return => {
+            if ctx.in_cleanup { ctx.diags.push(diag_new("E0314", "cannot return from cleanup", est, een)) }
             let crt = ctx.cur_ret_ty.clone()
             if ea != NO_NODE {
                 let rt = check_expr(prog, ast, mut ctx, ea, crt.as_str())
@@ -1993,8 +2028,15 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
             ty = String.from("never")
         }
-        .Break => { if ea != NO_NODE { let _ = check_expr(prog, ast, mut ctx, ea, "unknown") }; ty = String.from("never") }
-        .Continue => { ty = String.from("never") }
+        .Break => {
+            if !cleanup_jump(ctx, etext.as_str()) { ctx.diags.push(diag_new("E0314", "cannot break out of cleanup", est, een)) }
+            if ea != NO_NODE { let _ = check_expr(prog, ast, mut ctx, ea, "unknown") }
+            ty = String.from("never")
+        }
+        .Continue => {
+            if !cleanup_jump(ctx, etext.as_str()) { ctx.diags.push(diag_new("E0314", "cannot continue out of cleanup", est, een)) }
+            ty = String.from("never")
+        }
         .Assert => {
             let ct = check_expr(prog, ast, mut ctx, ea, "bool")
             if ct.as_str() != "bool" && ct.as_str() != "unknown" {
@@ -2408,6 +2450,7 @@ fn field_instances(prog: ResolvedProgram, mi: usize, owner: usize, tid: u32, mut
 pub fn check_program(prog: ResolvedProgram) -> CheckResult {
     let mut ctx = CheckCtx {
         constants: Vec.new(), receivers: Vec.new(), generic_calls: Vec.new(), imported_calls: Vec.new(), caller_mod: 0usize, caller_item: 0usize,
+        in_cleanup: false, cleanup_loops: Vec.new(),
         vars: Vec.new(), scope_depth: 0u32,
         cur_ret_ty: String.from("()"), cur_self_ty: String.new(), cur_mod: String.new(),
         diags: Vec.new(), expr_tys: Vec.new(), module_calls: Vec.new(), ty_off: 0usize, copy_params: Vec.new(), ty_params: Vec.new(),

@@ -20,6 +20,7 @@ struct LocalState {
     is_mut_view: bool,
     is_copy: bool,
     moved: bool,
+    deferred_take: bool,
     scope_depth: u32,
     view_of: String,
     last_use_pos: u32,
@@ -31,7 +32,16 @@ struct LoopState {
     exits: Vec<bool>,
 }
 
+@copy
+struct DeferredRead {
+    local: usize,
+    start: u32,
+    end: u32,
+}
+
 struct BorrowCtx {
+    capture_limit: usize,
+    deferred_reads: Vec<DeferredRead>,
     locals: Vec<LocalState>,
     type_params: Vec<(String, bool)>,
     cur_mod: String,
@@ -306,6 +316,7 @@ fn check_move_or_mut(mut ctx: BorrowCtx, name: str, is_move: bool, start: u32, e
             }
             if is_move && !ctx.locals[idx].is_copy {
                 ctx.locals[idx].moved = true
+                ctx.locals[idx].deferred_take = idx < ctx.capture_limit
             }
         }
         None => {}
@@ -683,7 +694,10 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
                     if ctx.locals[idx].moved {
                         let mut msg = String.from("use of moved value `")
                         msg.push_str(nm.as_str()); msg.push_str("`")
-                        ctx.diags.push(diag_new("E0401", msg.as_str(), est, een))
+                        let code = if ctx.locals[idx].deferred_take { "E0407" } else { "E0401" }
+                        ctx.diags.push(diag_new(code, msg.as_str(), est, een))
+                    } else if idx < ctx.capture_limit && !ctx.locals[idx].is_copy {
+                        ctx.deferred_reads.push(DeferredRead { local: idx, start: est, end: een })
                     }
                 }
                 None => {}
@@ -810,8 +824,19 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
     }
 }
 
+/// A deferred take reserves its value immediately. A read keeps the
+/// lexical binding live through the exit of the registering scope.
+fn borrow_cleanup(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast,
+                  mut ctx: BorrowCtx, eid: u32, use_pos: [(String, u32)]) {
+    let old = ctx.capture_limit
+    ctx.capture_limit = ctx.locals.len()
+    borrow_expr(prog, checked, mod_off, ast, mut ctx, eid, use_pos)
+    ctx.capture_limit = old
+}
+
 fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, bid: u32, use_pos: [(String, u32)]) {
     if bid == NO_NODE || bid.to_usize() >= ast.blocks.len() { return }
+    let first_read = ctx.deferred_reads.len()
     ctx.scope_depth += 1u32
     let bu = bid.to_usize()
     let mut si = ast.blocks[bu].stmts_start.to_usize()
@@ -874,7 +899,7 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
                         let final_view_of = if is_idx_copy { String.new() } else { view_owner }
                         let lu = lookup_last_use(use_pos, pnm.as_str())
                         ctx.locals.push(LocalState {
-                            name: pnm, is_mut: s_mut, is_mut_view: false, is_copy: copy_flag, moved: false,
+                            name: pnm, is_mut: s_mut, is_mut_view: false, is_copy: copy_flag, moved: false, deferred_take: false,
                             scope_depth: ctx.scope_depth,
                             view_of: final_view_of, last_use_pos: lu,
                         })
@@ -900,6 +925,7 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
                                         ctx.diags.push(diag_new("E0403", "cannot mutate owner while a derived view is still used later", s_st, s_en))
                                     }
                                     ctx.locals[li].moved = false
+                                    ctx.locals[li].deferred_take = false
                                 }
                                 _ => { check_move_or_mut(mut ctx, rn.as_str(), false, s_st, s_en) }
                             }
@@ -910,13 +936,28 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
                 }
             }
             .Expr => { borrow_expr(prog, checked, mod_off, ast, mut ctx, s_ex, use_pos) }
-            .Defer => { borrow_expr(prog, checked, mod_off, ast, mut ctx, s_ex, use_pos) }
-            .ErrDefer => { borrow_expr(prog, checked, mod_off, ast, mut ctx, s_ex, use_pos) }
+            .Defer => { borrow_cleanup(prog, checked, mod_off, ast, mut ctx, s_ex, use_pos) }
+            .ErrDefer => { borrow_cleanup(prog, checked, mod_off, ast, mut ctx, s_ex, use_pos) }
             _ => {}
         }
         si += 1usize
     }
     borrow_expr(prog, checked, mod_off, ast, mut ctx, tail, use_pos)
+    // A nested guard can capture both an outer registration's locals
+    // and its own block's locals. Forward only the former to that scope.
+    let mut read = first_read
+    let mut kept = first_read
+    while read < ctx.deferred_reads.len() {
+        let captured = ctx.deferred_reads[read]
+        if captured.local < ctx.capture_limit {
+            ctx.deferred_reads[kept] = captured
+            kept += 1usize
+        } else if ctx.locals[captured.local].moved {
+            ctx.diags.push(diag_new("E_USE_AFTER_MOVE", "deferred read of a moved value", captured.start, captured.end))
+        }
+        read += 1usize
+    }
+    while ctx.deferred_reads.len() > kept { let _ = ctx.deferred_reads.pop() }
     while ctx.locals.len() > 0usize {
         let last = ctx.locals.len() - 1usize
         if ctx.locals[last].scope_depth >= ctx.scope_depth { let _ = ctx.locals.pop() } else { break }
@@ -949,7 +990,7 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
         let copy = is_copy_type_name(prog, ctx, ty_name.as_str())
         ctx.locals.push(LocalState {
             name: pnm.clone(), is_mut: is_mut, is_mut_view: writable, is_copy: copy,
-            moved: false, scope_depth: 1u32,
+            moved: false, deferred_take: false, scope_depth: 1u32,
             view_of: String.new(), last_use_pos: lookup_last_use(use_pos.as_slice(), pnm.as_str()),
         })
         pi += 1usize
@@ -958,7 +999,7 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
 }
 
 pub fn borrow_check_program(prog: ResolvedProgram, checked: CheckResult) -> Vec<Diag> {
-    let mut ctx = BorrowCtx { locals: Vec.new(), type_params: Vec.new(), mod_index: 0usize, cur_mod: String.new(), scope_depth: 0u32, loops: Vec.new(), diags: Vec.new() }
+    let mut ctx = BorrowCtx { capture_limit: 0usize, deferred_reads: Vec.new(), locals: Vec.new(), type_params: Vec.new(), mod_index: 0usize, cur_mod: String.new(), scope_depth: 0u32, loops: Vec.new(), diags: Vec.new() }
     let mut mi = 0usize
     while mi < prog.mods.len() {
         ctx.cur_mod = prog.mods[mi].name.clone()
