@@ -1688,6 +1688,24 @@ typedef uint32_t (*slime_walk)(void *, slime_order_action, uint32_t);
         *owner = value;                                                           \
     }
 
+/* A tagged value owns only its active payload. The layout visitor checks
+ * the discriminant before following any nested owner. */
+#define SLIME_PAYLOAD_OWNER(T, WALK)                                              \
+    static inline void T##_drop(void **args) {                                    \
+        T *value = args[0];                                                       \
+        WALK(value, SL_FREE, 0);                                                  \
+        *value = (T){0};                                                          \
+    }                                                                             \
+    static inline T T##_take(T *owner) {                                          \
+        T value = *owner;                                                         \
+        *owner = (T){0};                                                          \
+        return value;                                                             \
+    }                                                                             \
+    static inline void T##_replace(T *owner, T value) {                            \
+        T##_drop((void *[]){ owner });                                            \
+        *owner = value;                                                           \
+    }
+
 SLIME_BUFFER_OWNER(slime_string, NULL)
 SLIME_BUFFER_OWNER(slime_bytes_vec, NULL)
 
