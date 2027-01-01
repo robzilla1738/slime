@@ -179,25 +179,6 @@ fn run(n: usize, status: i32, with_discard: bool) -> LiveSession {
             Some(rc),
             end,
         );
-    } else {
-        let run = add_intr(
-            &mut m,
-            "run",
-            vec![("h", Type::U64)],
-            Type::I32,
-            MirIntrinsic::TaskScopeRun {
-                tasks: vec![task_fn, task_fn],
-                on_cancel: vec![],
-            },
-        );
-        call_ret(
-            &mut parent,
-            start,
-            run,
-            vec![Operand::copy_local(h)],
-            Some(rc),
-            end,
-        );
     }
     parent.block_mut(end).set_term(Terminator::Return {
         value: Operand::copy_local(rc),
