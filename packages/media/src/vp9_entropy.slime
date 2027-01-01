@@ -2,7 +2,7 @@
 //! an independent arithmetic state. Frame probabilities are read-only to tiles.
 use super.common.{MediaError, media_err}
 use super.vp9_tables.{
-    REMAP, COEF, PARTITION, LUMA, CHROMA, PARETO, DEFAULT_4, ROW_4, COL_4,
+    INTER, INTER_UV, MOTION, REMAP, COEF, PARTITION, LUMA, CHROMA, PARETO, DEFAULT_4, ROW_4, COL_4,
     DEFAULT_8, ROW_8, COL_8, DEFAULT_16, ROW_16, COL_16, DEFAULT_32,
 }
 
@@ -17,7 +17,9 @@ pub struct Model {
     pub mode: usize,
     tx: [u8; 12],
     skip: [u8; 3],
-    coef: Vec<u8>,
+    coef: [u8; 1584],
+    pub inter: [u8; 127],
+    pub motion: [u8; 69],
 }
 
 fn recenter(v: usize, m: usize) -> usize {
@@ -33,7 +35,7 @@ impl Range {
         Ok(r)
     }
 
-    fn read(mut self, data: [u8], p: u8) -> bool {
+    pub fn read(mut self, data: [u8], p: u8) -> bool {
         if self.invalid { return false }
         let split = 1usize + ((self.width - 1usize) * p.to_usize() >> 8u32)
         let high = self.value >= split
@@ -89,11 +91,15 @@ impl Range {
         (255usize - recenter(v, 254usize - m)).to_u8()
     }
 
-    pub fn split(mut self, data: [u8], context: usize, rows: bool, cols: bool) -> usize {
-        let at = context * 3usize
-        if rows && cols && !self.read(data, PARTITION[at]) { return 0usize }
-        if cols && !self.read(data, PARTITION[at + 1usize]) { return 1usize }
-        if rows && !self.read(data, PARTITION[at + 2usize]) { return 2usize }
+    pub fn split(mut self, data: [u8], model: Model, key: bool, context: usize, rows: bool, cols: bool) -> usize {
+        if !key { return self.partition(data, model.inter, 79usize + context * 3usize, rows, cols) }
+        self.partition(data, PARTITION, context * 3usize, rows, cols)
+    }
+
+    fn partition(mut self, data: [u8], table: [u8], at: usize, rows: bool, cols: bool) -> usize {
+        if rows && cols && !self.read(data, table[at]) { return 0usize }
+        if cols && !self.read(data, table[at + 1usize]) { return 1usize }
+        if rows && !self.read(data, table[at + 2usize]) { return 2usize }
         3usize
     }
 
@@ -127,35 +133,65 @@ impl Range {
         self.mode(data, LUMA, (top * 10usize + left) * 9usize)
     }
 
-    pub fn chroma(mut self, data: [u8], y_mode: usize) -> usize {
+    pub fn intra(mut self, data: [u8], model: Model, group: usize) -> usize {
+        self.mode(data, model.inter, 43usize + 9usize * group)
+    }
+
+    pub fn chroma(mut self, data: [u8], key: bool, y_mode: usize) -> usize {
+        if !key { return self.mode(data, INTER_UV, y_mode * 9usize) }
         self.mode(data, CHROMA, y_mode * 9usize)
     }
 }
 
-pub fn probabilities(data: [u8], lossless: bool) -> Result<Model, MediaError> {
+impl Model {
+    pub fn defaults() -> Model {
+        Model {
+            mode: 0usize, skip: [192u8, 128u8, 64u8],
+            tx: [100u8, 66u8, 20u8, 152u8, 15u8, 101u8, 3u8, 136u8, 37u8, 5u8, 52u8, 13u8],
+            coef: COEF, inter: INTER, motion: MOTION,
+        }
+    }
+
+    pub fn snapshot(self) -> Model {
+        Model { mode: self.mode, tx: self.tx, skip: self.skip, coef: self.coef, inter: self.inter, motion: self.motion }
+    }
+}
+
+pub fn probabilities(mut model: Model, data: [u8], lossless: bool, key: bool, switchable: bool,
+                     hp: bool, compounds: bool) -> Result<(), MediaError> {
     let mut r = Range.new(data)?
     let mut mode = if lossless { 0usize } else { r.bits(data, 2usize) }
     if mode == 3usize && r.read(data, 128u8) { mode = 4usize }
-    let mut model = Model {
-        mode: mode, skip: [192u8, 128u8, 64u8],
-        tx: [100u8, 66u8, 20u8, 152u8, 15u8, 101u8, 3u8, 136u8, 37u8, 5u8, 52u8, 13u8],
-        coef: Vec.with_capacity(1584usize),
-    }
+    model.mode = mode
     if mode == 4usize {
         for i in 0usize..12usize { model.tx[i] = r.update(data, model.tx[i]) }
     }
     // 2 plane classes x 2 reference types x (3 + 5*6) contexts x 3 nodes.
     for tx in 0usize..4usize {
         if tx > mode { break }
-        let update = r.read(data, 128u8)
-        for i in 0usize..396usize {
-            let p = COEF[tx * 396usize + i]
-            model.coef.push(if update { r.update(data, p) } else { p })
+        if r.read(data, 128u8) {
+            for i in (tx * 396usize)..((tx + 1usize) * 396usize) {
+                model.coef[i] = r.update(data, model.coef[i])
+            }
         }
     }
     for i in 0usize..3usize { model.skip[i] = r.update(data, model.skip[i]) }
-    r.finish(data)?
-    Ok(model)
+    if !key {
+        // The frame header orders the motion mode, filter, inter/intra,
+        // reference, intra mode and partition probability updates.
+        for i in 0usize..127usize {
+            if i >= 21usize && i < 29usize && !switchable { continue }
+            if i == 33usize && compounds && r.read(data, 128u8) {
+                return Err(media_err(.UnsupportedFeature, 0usize, 1850u32))
+            }
+            model.inter[i] = r.update(data, model.inter[i])
+        }
+        let count = if hp { 69usize } else { 65usize }
+        for i in 0usize..count {
+            if r.read(data, 252u8) { model.motion[i] = (r.bits(data, 7usize) * 2usize + 1usize).to_u8() }
+        }
+    }
+    r.finish(data)
 }
 
 fn scan(tx: usize, kind: usize, i: usize) -> usize {
@@ -227,9 +263,9 @@ impl Range {
         3i32 + (1i32 << cat.to_u32()) + extra
     }
 
-    pub fn coefficients(mut self, data: [u8], model: Model, chroma: bool, tx: usize, kind: usize,
+    pub fn coefficients(mut self, data: [u8], model: Model, chroma: bool, inter: bool, tx: usize, kind: usize,
                         context: usize, mut values: [i32; 1024]) -> bool {
-        let base = 396usize * tx + (if chroma { 198usize } else { 0usize })
+        let base = 396usize * tx + (if inter { 99usize } else { 0usize }) + (if chroma { 198usize } else { 0usize })
         let n = 4usize << tx.to_u32()
         let mut cache = [0u8; 1024]
         let mut check = true

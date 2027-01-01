@@ -10,6 +10,7 @@ pub mod webp
 pub mod vp8
 mod vp9_tables
 mod vp9_transform
+mod vp9_motion
 mod vp9_entropy
 pub mod vp9
 pub mod h264
