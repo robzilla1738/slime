@@ -1,0 +1,15 @@
+pub fn main() -> i32 {
+    let mut words: Vec<String> = Vec.new()
+    words.push(String.from("blue"))
+    words.push(String.from("a longer string that lives on the heap"))
+    words.push(String.from("end"))
+    let mut rows: Vec<str> = Vec.with_capacity(words.len())
+    let before = heap_allocs()
+    for i in 0usize..words.len() {
+        rows.push(words[i].as_str())
+    }
+    if heap_allocs() != before { return 1i32 }
+    if rows[0usize] != "blue" || rows[2usize] != "end" { return 2i32 }
+    if rows[1usize] != "a longer string that lives on the heap" { return 3i32 }
+    0i32
+}
