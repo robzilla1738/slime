@@ -205,6 +205,7 @@ pub fn allocation_paths(module: &Module, root: &Function) -> Vec<AllocationPath>
             Some(MirIntrinsic::ChanNew { .. }) | Some(MirIntrinsic::ChanNewRendezvous { .. }) => {
                 Some("ChanNew")
             }
+            Some(MirIntrinsic::HandleSlot { op: crate::HandleOp::Publish, .. }) => Some("Box.publish"),
             Some(MirIntrinsic::LockNew { .. }) => Some("LockNew"),
             Some(MirIntrinsic::TaskScopeRun { .. })
             | Some(MirIntrinsic::TaskScopeNew)

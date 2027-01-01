@@ -320,6 +320,7 @@ impl LiveState {
             fat_cell_vtables: Default::default(),
             atomics: Default::default(),
             chans: Default::default(),
+            typed_handles: Default::default(),
             locks: Default::default(),
             task_scopes: Default::default(),
             scheduler: None,

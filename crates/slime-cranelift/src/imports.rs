@@ -158,6 +158,7 @@ runtime_api! {
     ChanClose => chan_close(ptr, I64) -> I32,
     ChanStat => chan_stat(ptr, I64, I64, ptr) -> I32,
     ChanDrop => chan_drop(ptr, I64) -> I32,
+    HandleSlot => handle_slot(ptr, I32, I64, ptr, ptr) -> I32,
     LockNew => lock_new(ptr, ptr, I32, ptr) -> I32,
     LockAcquire => lock_acquire(ptr, I64) -> I32,
     LockRelease => lock_release(ptr, I64) -> I32,

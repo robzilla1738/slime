@@ -1044,6 +1044,7 @@ pub struct VmExecSnapshot {
     pub atomic_u64s: std::collections::BTreeMap<u64, u64>,
     pub atomic_bools: std::collections::BTreeMap<u64, bool>,
     pub chans: std::collections::BTreeMap<u64, VmChanSnapshot>,
+    pub handles: slime_mir::handles::Handles<Value>,
     pub locks: std::collections::BTreeMap<u64, VmLockSnapshot>,
     pub task_id: u32,
     pub last_task_id: u32,
@@ -1402,6 +1403,7 @@ impl<'m> crate::vm::Vm<'m> {
                     )
                 })
                 .collect(),
+            handles: self.handles.clone(),
             locks: self
                 .locks
                 .iter()
@@ -1739,6 +1741,27 @@ impl<'m> crate::vm::Vm<'m> {
             Box::new(sched)
         });
         vm.virtual_now_ns = snap.virtual_now_ns;
+        if !snap.handles.slots.is_empty() {
+            let mut payload_types = std::collections::HashMap::new();
+            for function in &module.functions {
+                if let Some(slime_mir::MirIntrinsic::HandleSlot { tag, .. }) = function.intrinsic {
+                    if let Some(slime_mir::Type::Ref { inner, .. }) = function.locals.get(1).map(|l| &l.ty) {
+                        payload_types.insert(tag, inner.as_ref());
+                    }
+                }
+            }
+            for (&key, entry) in &snap.handles.slots {
+                let Some(slime_mir::Type::Enum(expected)) = payload_types.get(&entry.tag) else {
+                    return Err(format!("snapshot typed handle {key} has unknown tag"));
+                };
+                if key == 0 || key > snap.handles.last_key || entry.value.as_ref().is_some_and(|v|
+                    !matches!(v, Value::Enum { id, variant: 1, payload } if id == expected && payload.len() == 1))
+                {
+                    return Err(format!("snapshot typed handle {key} has invalid payload"));
+                }
+            }
+        }
+        vm.handles = snap.handles;
         vm.next_sync_id = snap.next_sync_id;
         vm.stdout = snap.stdout;
         Ok(vm)

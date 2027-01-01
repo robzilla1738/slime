@@ -49,9 +49,26 @@ pub struct VtableDef {
     pub methods: Vec<FuncId>,
 }
 
+/// A typed exchange between a caller's Option and one execution's slot registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HandleOp {
+    Publish,
+    Lease,
+    Restore,
+    Retire,
+}
+
+impl HandleOp {
+    pub fn deposits(self) -> bool {
+        matches!(self, Self::Publish | Self::Restore)
+    }
+}
+
 /// Backend runtime intrinsic attached to a `Function` stub (preserves existing MIR enums).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MirIntrinsic {
+    /// The tag identifies the source type before carrier widening.
+    HandleSlot { op: HandleOp, tag: u32 },
     /// Successful allocation events since the current execution context was created.
     HeapAllocs,
     /// Cumulative successful heap allocation requests, without subtracting frees.
@@ -329,6 +346,7 @@ fn visit_intrinsic_func_ids(intr: &MirIntrinsic, visit: &mut impl FnMut(FuncId))
         | MirIntrinsic::ChanClose
         | MirIntrinsic::ChanStat
         | MirIntrinsic::ChanDrop
+        | MirIntrinsic::HandleSlot { .. }
         | MirIntrinsic::LockNew { .. }
         | MirIntrinsic::LockAcquire
         | MirIntrinsic::LockRelease
@@ -419,6 +437,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::ChanClose
         | MirIntrinsic::ChanStat
         | MirIntrinsic::ChanDrop
+        | MirIntrinsic::HandleSlot { .. }
         | MirIntrinsic::LockNew { .. }
         | MirIntrinsic::LockAcquire
         | MirIntrinsic::LockRelease

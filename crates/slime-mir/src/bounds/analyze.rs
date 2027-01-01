@@ -270,6 +270,7 @@ pub(super) fn collect_reachable_topo(module: &Module, root: FuncId) -> Result<Ve
                 | MirIntrinsic::TaskSpawn { .. }
                 | MirIntrinsic::TaskScopeJoin
                 | MirIntrinsic::ParForReduce { .. }
+                | MirIntrinsic::HandleSlot { .. }
                 | MirIntrinsic::LockNew { .. }
                 | MirIntrinsic::LockAcquire
                 | MirIntrinsic::LockRelease

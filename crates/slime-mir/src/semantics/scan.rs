@@ -697,6 +697,7 @@ pub(super) fn mir_direct_contract(module: &Module, func: &Function) -> FunctionC
             | MirIntrinsic::AtomicBoolNew
             | MirIntrinsic::ChanNew { .. }
             | MirIntrinsic::ChanNewRendezvous { .. }
+            | MirIntrinsic::HandleSlot { op: crate::HandleOp::Publish, .. }
             | MirIntrinsic::LockNew { .. }
             | MirIntrinsic::TaskScopeRun { .. }
             | MirIntrinsic::TaskScopeNew

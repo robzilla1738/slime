@@ -190,6 +190,7 @@ fn is_coro_safe_intrinsic(intr: &MirIntrinsic) -> bool {
             | MirIntrinsic::TaskScopeSetDeadline
             | MirIntrinsic::TaskScopeCancel
             | MirIntrinsic::TaskScopeStat
+            | MirIntrinsic::HandleSlot { .. }
             | MirIntrinsic::LockNew { .. }
             | MirIntrinsic::LockRelease
             | MirIntrinsic::LockDrop

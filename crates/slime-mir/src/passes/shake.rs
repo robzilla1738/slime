@@ -329,6 +329,7 @@ fn mark_reachable(module: &Module, explicit_roots: &[FuncId]) -> Marks {
                     | MirIntrinsic::ChanDrop
                     | MirIntrinsic::LockAcquire
                     | MirIntrinsic::LockRelease
+                    | MirIntrinsic::HandleSlot { .. }
                     | MirIntrinsic::LockDrop
                     | MirIntrinsic::TaskScopeNew
                     | MirIntrinsic::TaskScopeSetLimit

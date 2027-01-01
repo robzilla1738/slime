@@ -23,7 +23,7 @@ pub use state::{
     rebind_effects, scrub_snapshot_secrets, AtomicSnapshot, CapabilityRebinder, EffectState,
     ExternalEffectKind, ExternalEffectRequest, FileOpenMode, IdRemap, MutatorGuard, PauseGuard,
     PortableChan, PortableColumn, PortableColumns, PortableCompactFrame, PortableCompactRef,
-    PortableFrame, PortableLock, PortableLockGuard, PortableNetWaitArgs, PortablePendingStart,
+    PortableFrame, PortableHandles, PortableLock, PortableLockGuard, PortableNetWaitArgs, PortablePendingStart,
     PortablePlace, PortableProjection, PortableRefStep, PortableRefTarget, PortableSchedScope,
     PortableScheduler, PortableSlotArgs, PortableSlotEntry, PortableSocketArgs, PortableTable, PortableTask,
     PortableTaskScope, PortableValue, PortableWaitOutcome, PortableWaitPayload,

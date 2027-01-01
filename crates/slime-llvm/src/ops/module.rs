@@ -215,7 +215,10 @@ pub(crate) fn emit_module_inner(
             _ => {}
         }
     }
+    let uses_slots = m.functions.iter().any(|f|
+        matches!(f.intrinsic, Some(slime_mir::MirIntrinsic::HandleSlot { .. })));
     let mut uses_alloc = uses_tables
+        || uses_slots
         || uses_columns
         || module_uses_alloc(m)
         || (options.target == Target::Wasm32 && options.host_allocator)
@@ -523,6 +526,9 @@ pub(crate) fn emit_module_inner(
     if observers.bytes {
         let storage = if options.target == Target::Native { "thread_local " } else { "" };
         let _ = writeln!(out, "@__slime_heap_bytes = internal {storage}global i64 0, align 8");
+    }
+    if uses_slots {
+        crate::runtime::handles::emit_registry(&mut out, options.target);
     }
     if uses_alloc {
         emit_allocator(&mut out, options.target, observers);
