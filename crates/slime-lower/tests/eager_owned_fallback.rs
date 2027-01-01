@@ -1,0 +1,160 @@
+//! Independent output, eager argument and allocation oracles for unwrap_or.
+use slime_cranelift::{JitOptions, LiveSession};
+use slime_hir::PointerWidth;
+use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
+use slime_lower::{compile_to_mir_for_target, BuildProfile};
+use slime_mir::{verify_all, Module};
+use slime_vm::{Value, Vm};
+use std::{fs, process::Command};
+
+const OWNED: &str = r#"
+fn fallback(mut count: i32) -> String {
+    count = count + 1i32
+    String.from("default")
+}
+pub fn present() -> i32 {
+    let mut calls = 0i32
+    let x: Option<String> = Some(String.from("here"))
+    let y = x.unwrap_or(fallback(mut calls))
+    calls * 100i32 + y.len().to_i32()
+}
+pub fn absent() -> i32 {
+    let mut calls = 0i32
+    let x: Option<String> = None
+    let y = x.unwrap_or(fallback(mut calls))
+    calls * 100i32 + y.len().to_i32()
+}
+pub fn success() -> i32 {
+    let x: Result<String, String> = Ok(String.from("ok"))
+    let backup = String.from("spare")
+    let y = x.unwrap_or(backup)
+    y.len().to_i32()
+}
+pub fn failure() -> i32 {
+    let x: Result<String, String> = Err(String.from("failed"))
+    let backup = String.from("spare")
+    let y = x.unwrap_or(backup)
+    y.len().to_i32()
+}
+pub fn discarded() -> i32 {
+    let mut calls = 0i32
+    let x: Option<String> = Some(String.from("here"))
+    let _ = x.unwrap_or(fallback(mut calls))
+    calls
+}
+pub fn exercise() -> i32 {
+    present() + absent() + success() + failure() + discarded()
+}
+"#;
+
+fn lower(source: &str, width: PointerWidth) -> Module {
+    let mut m = compile_to_mir_for_target("eager", source, BuildProfile::Dev, width)
+        .unwrap_or_else(|d| panic!("lowering failed: {d:?}"));
+    verify_all(&mut m).unwrap_or_else(|d| panic!("invalid ownership: {d:?}"));
+    m
+}
+
+#[test]
+fn copy_control() {
+    let m = lower(
+        "pub fn probe() -> i32 { let x: Option<i32> = Some(42i32); x.unwrap_or(3i32) }",
+        PointerWidth::W64,
+    );
+    let mut vm = Vm::new(&m);
+    assert_eq!(vm.call_by_name("probe", vec![]), Ok(Value::I32(42)));
+    assert_eq!(vm.alloc_count, 0);
+}
+
+#[test]
+fn selected_owned_values_move_and_all_unselected_values_drop() {
+    let m = lower(OWNED, PointerWidth::W64);
+    let mut vm = Vm::new(&m);
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default().with_verify(true)).unwrap();
+    for (name, value, allocations) in [
+        ("present", 104, 2),
+        ("absent", 107, 1),
+        ("success", 2, 2),
+        ("failure", 5, 2),
+        ("discarded", 1, 2),
+    ] {
+        let before = (
+            vm.alloc_count,
+            vm.free_count,
+            jit.alloc_count(),
+            jit.drop_count(),
+        );
+        assert_eq!(
+            vm.call_by_name(name, vec![]),
+            Ok(Value::I32(value)),
+            "VM {name}"
+        );
+        assert_eq!(
+            jit.call_by_name(name, vec![]).unwrap(),
+            Value::I32(value),
+            "JIT {name}"
+        );
+        assert_eq!(
+            (vm.alloc_count - before.0, vm.free_count - before.1),
+            (allocations, allocations),
+            "VM {name}"
+        );
+        assert_eq!(
+            (jit.alloc_count() - before.2, jit.drop_count() - before.3),
+            (allocations, allocations),
+            "JIT {name}"
+        );
+    }
+}
+
+#[test]
+fn native_and_wasm_select_payloads_and_destroy_all_live_strings() {
+    let dir = std::env::temp_dir().join(format!("slime-eager-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    for (target, width) in [
+        (Target::Native, PointerWidth::W64),
+        (Target::Wasm32, PointerWidth::W32),
+    ] {
+        let module = lower(OWNED, width);
+        let options = CodegenOptions {
+            target,
+            opt_level: OptLevel::O3,
+            wasm_exports: vec!["probe".into()],
+            ..Default::default()
+        };
+        let llvm = emit_module(&module, &options).unwrap().llvm_ir;
+        // Count column destruction before the monotonic Wasm allocator's no-op free.
+        let marker = "  call void @__slime_free(ptr %cols)";
+        assert_eq!(llvm.matches(marker).count(), 1);
+        let mut ir = llvm.replace(marker, &format!("  %drops = load i32, ptr @count\n  %next_drop = add i32 %drops, 1\n  store i32 %next_drop, ptr @count\n{marker}"));
+        ir.push_str(
+            r#"
+@count = internal global i32 0
+define i32 @probe() {
+  %value = call i32 @exercise()
+  %n = load i32, ptr @count
+  %scaled = mul i32 %n, 1000
+  %code = add i32 %value, %scaled
+  ret i32 %code
+}
+"#,
+        );
+        let output = if target == Target::Native {
+            let c = "#include <stdio.h>\nextern int probe(void); int main(void){printf(\"%d\",probe());}";
+            let binary = compile_native(&ir, &dir.join("probe"), &options, Some(c)).unwrap();
+            Command::new(binary.path).output().unwrap()
+        } else {
+            let binary = compile_wasm(&ir, &dir.join("probe.wasm"), &options).unwrap();
+            Command::new("node").arg("-e").arg("const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1])); console.log(new WebAssembly.Instance(m).exports.probe())").arg(binary.path).output().unwrap()
+        };
+        assert!(
+            output.status.success(),
+            "{target:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "9219",
+            "{target:?}"
+        );
+    }
+}
