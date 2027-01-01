@@ -54,11 +54,19 @@ fn failed_allocations_leave_source_intact_and_do_not_issue_keys() {
     assert_eq!(vm.call_by_name("start", vec![]), Ok(Value::U64(0)));
     vm.set_max_memory_bytes(4096);
     assert_eq!(vm.call_by_name("start", vec![]), Ok(Value::U64(1)));
-    let mut jit = LiveSession::new(module, JitOptions::default()).unwrap();
+    let mut jit = LiveSession::new(module, JitOptions::default()).expect("create handle session");
     jit.set_alloc_fail_on(1);
-    assert_eq!(jit.call_by_name("start", vec![]).unwrap(), Value::U64(0));
+    assert_eq!(
+        jit.call_by_name("start", vec![])
+            .expect("observe publication failure"),
+        Value::U64(0)
+    );
     jit.set_alloc_fail_on(0);
-    assert_eq!(jit.call_by_name("start", vec![]).unwrap(), Value::U64(1));
+    assert_eq!(
+        jit.call_by_name("start", vec![])
+            .expect("publish after refusal"),
+        Value::U64(1)
+    );
     let key = vec![Value::U64(1)];
     for (name, expected) in [
         ("wrong", false),
@@ -68,18 +76,25 @@ fn failed_allocations_leave_source_intact_and_do_not_issue_keys() {
         ("restore", false),
     ] {
         assert_eq!(
-            jit.call_by_name(name, key.clone()).unwrap(),
+            jit.call_by_name(name, key.clone())
+                .expect("invoke handle operation"),
             Value::Bool(expected)
         );
     }
-    assert_eq!(jit.call_by_name("finish", key).unwrap(), Value::I32(88));
+    assert_eq!(
+        jit.call_by_name("finish", key)
+            .expect("retire restored payload"),
+        Value::I32(88)
+    );
 }
 
 #[test]
 fn snapshots_keep_leases_values_and_retired_identity() {
     let module = source();
     let mut vm = Vm::new(&module);
-    let key = vm.call_by_name("start", vec![]).unwrap();
+    let key = vm
+        .call_by_name("start", vec![])
+        .expect("publish first payload");
     assert_eq!(key, Value::U64(1));
     assert_eq!(
         vm.call_by_name("wrong", vec![key.clone()]),
@@ -89,11 +104,14 @@ fn snapshots_keep_leases_values_and_retired_identity() {
         vm.call_by_name("lease", vec![key.clone()]),
         Ok(Value::Bool(true))
     );
-    let second = vm.call_by_name("start", vec![]).unwrap();
+    let second = vm
+        .call_by_name("start", vec![])
+        .expect("publish second payload");
     let header = SnapshotHeader::portable_default([3; 32], [4; 32], 1);
-    let mut snap = snapshot_vm(&vm, header, false, 0, vec![]).unwrap();
-    let bytes = encode_snapshot_bin(&snap).unwrap();
-    let (mut vm, _, _, _) = decode_and_restore_vm(&module, &bytes, Some([3; 32])).unwrap();
+    let mut snap = snapshot_vm(&vm, header, false, 0, vec![]).expect("capture outstanding lease");
+    let bytes = encode_snapshot_bin(&snap).expect("encode handle registry");
+    let (mut vm, _, _, _) =
+        decode_and_restore_vm(&module, &bytes, Some([3; 32])).expect("resume handle registry");
     assert_eq!(
         vm.call_by_name("finish", vec![key.clone()]),
         Ok(Value::I32(-1))
