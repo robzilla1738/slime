@@ -3,8 +3,8 @@
 use super::*;
 
 impl MirLowerCtx<'_> {
-    // A bounded method on T must select the checked trait implementation
-    // even when T specializes to a built-in collection or scalar.
+    // Direct and trait-bounded calls both use the checked implementation.
+    // Keep an explicit bound's type argument intact, including view types.
     pub(crate) fn lower_builtin_bound(
         &mut self,
         bc: &mut BodyCtx,
@@ -14,14 +14,21 @@ impl MirLowerCtx<'_> {
         call: HirId,
         span: MirSpan,
     ) -> Option<Operand> {
-        if !matches!(self.check.expr_types.get(&base.id), Some(Ty::TypeParam(..))) {
+        if !self.check.call_trait_ids.contains_key(&call) {
             return None;
         }
         let concrete = self.effective_expr_ty(base)?;
-        if matches!(concrete, Ty::Named(..)) {
+        let receiver = match (&concrete, self.check.expr_types.get(&base.id)) {
+            (_, Some(Ty::TypeParam(..))) => &concrete,
+            (Ty::View(t) | Ty::MutView(t), _) => t.as_ref(),
+            _ => &concrete,
+        };
+        if matches!(receiver, Ty::Named(..)) {
             return None;
         }
-        let (mid, impl_args) = self.check.concrete_bound_method(self.hir, call, &concrete, method, &self.type_args)?;
+        let (mid, impl_args) = self.check.concrete_bound_method(
+            self.hir, call, receiver, method, &self.type_args,
+        )?;
         let hfn = self.hir.fns.get(&mid)?;
         let mut actual = Vec::with_capacity(args.len() + 1);
         actual.push(HirCallArg {

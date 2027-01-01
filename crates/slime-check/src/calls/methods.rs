@@ -1334,6 +1334,16 @@ impl Checker<'_> {
             return ret;
         }
 
+        // Embedded methods and built-in operations take precedence. Only
+        // otherwise-unresolved calls can select an implemented extension.
+        if crate::ty::builtin_method_owner(&resolved).is_some() {
+            if let Some(ret) = self.check_direct_builtin_trait(
+                base, &resolved, method, method_span, type_args, args, call_id, call_span,
+            ) {
+                return ret;
+            }
+        }
+
         // Callable struct field (`btn.on_click(arg)` where field has type `Fn`/`FnMut`/`FnOnce`).
         if let Ty::Named(sid, ref sargs) = resolved {
             let field_ty = self
