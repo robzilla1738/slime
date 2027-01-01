@@ -59,7 +59,8 @@ struct LoopExit {
 }
 
 struct Cg {
-    uses_tables: bool,
+    retaining: bool,
+    slots: Vec<(String, String)>,
     keys: Vec<String>,
     walks: Vec<String>,
     equality_types: Vec<String>,
@@ -1038,7 +1039,7 @@ fn require_signature(prog: ResolvedProgram, mut cg: Cg, sig: usize) {
         register_ty(mut cg.reg, ty.as_str())
         i += 1usize
     }
-    if cg.uses_tables && cg.reg.records.len() > records { collect_table_owners(prog, mut cg) }
+    if cg.reg.records.len() > records { collect_record_owners(prog, mut cg) }
 }
 
 fn register_signature(ast: Ast, mi: usize, module_name: str, mut cg: Cg, iid: usize, active: u32) {
@@ -1815,7 +1816,7 @@ fn emit_for(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32) -> String {
         return String.from("0")
     }
     register_ty(mut cg.reg, coll_ty.as_str())
-    let coll_c = emit_expr(prog, ast, mut cg, ea, coll_ty.as_str())
+    let coll_c = read_operand(prog, ast, mut cg, ea, coll_ty.as_str())
     let cv = fresh_tmp(mut cg)
     let nv = fresh_tmp(mut cg)
     let kv = fresh_tmp(mut cg)
@@ -2220,9 +2221,9 @@ fn emit_guard(prog: ResolvedProgram, ast: Ast, mut cg: Cg, body: u32, on_error: 
     emit_stmt(mut cg, registration.as_str())
 }
 
-// A table moves both buffers as a unit. Its guard sees an empty handle
-// after a transfer and releases a remaining owner on every lexical exit.
-fn emit_table_guard(mut cg: Cg, binding: str, ty: str) {
+// A transfer leaves an empty handle. The guard releases the remaining
+// owner on every lexical exit, including early return and unwind.
+fn emit_owner_guard(mut cg: Cg, binding: str, ty: str) {
     let id = fresh_tmp(mut cg)
     let mut line = String.from("  void *table_env")
     line.push_str(id.as_str()); line.push_str("[] = { &"); line.push_str(binding)
@@ -2323,7 +2324,7 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
                 let inf = if want.as_str() != "unknown" { want.clone() } else { infer_ty(prog, ast, cg, st_ex, "unknown") }
                 let records = cg.reg.records.len()
                 register_ty(mut cg.reg, inf.as_str())
-                if cg.uses_tables && cg.reg.records.len() > records { collect_table_owners(prog, mut cg) }
+                if cg.reg.records.len() > records { collect_record_owners(prog, mut cg) }
                 let mut rhs = emit_expr(prog, ast, mut cg, st_ex, inf.as_str())
                 if inf.starts_with("[") && inf.ends_with("]") {
                     let (_, width) = split_array_ty(inf.as_str())
@@ -2360,10 +2361,19 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
                 } else {
                     match ast.pats[st_pat.to_usize()].kind {
                         .Wild => {
-                            let mut d = String.from("  (void)(")
-                            d.push_str(rhs.as_str())
-                            d.push_str(");\n")
-                            emit_stmt(mut cg, d.as_str())
+                            if requires_drop(cg.owners.as_slice(), inf.as_str()) &&
+                               !match ast.exprs[st_ex.to_usize()].kind { .Index => true, _ => false } {
+                                let discarded = save_value(mut cg, inf.as_str(), rhs.as_str())
+                                let mut drop = String.from("  ")
+                                drop.push_str(owner_helper(inf.as_str(), "_drop").as_str())
+                                drop.push_str("((void *[]){ &"); drop.push_str(discarded.as_str()); drop.push_str(" });\n")
+                                emit_stmt(mut cg, drop.as_str())
+                            } else {
+                                let mut d = String.from("  (void)(")
+                                d.push_str(rhs.as_str())
+                                d.push_str(");\n")
+                                emit_stmt(mut cg, d.as_str())
+                            }
                         }
                         .Ident => {
                             let nm = ast.pats[st_pat.to_usize()].name.clone()
@@ -2376,7 +2386,8 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
                             d.push_str(rhs.as_str())
                             d.push_str(";\n")
                             emit_stmt(mut cg, d.as_str())
-                            if owns_tables(cg.owners.as_slice(), inf.as_str()) { emit_table_guard(mut cg, cn.as_str(), inf.as_str()) }
+                            let loan = match ast.exprs[st_ex.to_usize()].kind { .Index => true, _ => false }
+                            if !loan && requires_drop(cg.owners.as_slice(), inf.as_str()) { emit_owner_guard(mut cg, cn.as_str(), inf.as_str()) }
                         }
                         _ => {
                             let tmp = fresh_tmp(mut cg)
@@ -2398,7 +2409,7 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
                 let rv = emit_expr(prog, ast, mut cg, st_val, lt.as_str())
                 let op = lower_assign_op_to_bin(st_op)
                 let mut line = String.from("  ")
-                if op == NO_NODE && owns_tables(cg.owners.as_slice(), lt.as_str()) {
+                if op == NO_NODE && requires_drop(cg.owners.as_slice(), lt.as_str()) {
                     let saved = save_value(mut cg, lt.as_str(), rv.as_str())
                     line.push_str(owner_helper(lt.as_str(), "_replace").as_str()); line.push_str("(&(")
                     line.push_str(emit_borrowed(prog, ast, mut cg, st_ex, lt.as_str()).as_str())
@@ -2702,7 +2713,13 @@ fn compare_members(prog: ResolvedProgram, mut queue: Vec<String>, mut body: Stri
     if ty.starts_with("[") || ty.starts_with("Vec<") {
         let view = slice_type(ty)
         let (elem, _) = split_array_ty(view.as_str())
-        if walk { body.push_str("  h = slime_mix64(h, a->len);\n") }
+        if walk {
+            let (_, width) = split_array_ty(ty)
+            if ty.starts_with("[") && width.len() == 0usize {
+                body.push_str("  if (mode != SL_HASH) return h;\n")
+            }
+            body.push_str("  h = slime_mix64(h, a->len);\n")
+        }
         else { body.push_str("  if (a->len != b->len) return false;\n") }
         body.push_str("  for (size_t i=0; i<a->len; ++i) {\n")
         compare_field(prog, mut queue, mut body, walk, elem.as_str(), "ptr[i]")
@@ -2850,10 +2867,10 @@ fn emit_callable(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, si: usi
     let mut i = 1usize
     while i < parts.len() {
         body.push_str(", "); body.push_str(c_ty(parts[i].as_str()).as_str())
-        body.push_str(if owns_tables(cg.owners.as_slice(), parts[i].as_str()) { " *arg" } else { " arg" })
+        body.push_str(if requires_drop(cg.owners.as_slice(), parts[i].as_str()) { " *arg" } else { " arg" })
         body.push_u64_dec(i.to_u64())
         if i > 1usize { call.push_str(", ") }
-        let taken = owns_tables(cg.owners.as_slice(), parts[i].as_str()) && match cg.fns[si].param_modes[i - 1usize] { .Take => true, _ => false }
+        let taken = requires_drop(cg.owners.as_slice(), parts[i].as_str()) && match cg.fns[si].param_modes[i - 1usize] { .Take => true, _ => false }
         if taken { call.push_str(owner_helper(parts[i].as_str(), "_take").as_str()); call.push_str("(") }
         call.push_str("arg"); call.push_u64_dec(i.to_u64())
         if taken { call.push_str(")") }
@@ -2913,14 +2930,21 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
     // short-circuited operand may never register its guards at runtime.
     if cg.cleanup_count > mark {
         let ty = infer_ty(prog, ast, cg, eid, expected)
+        // Views do not transfer their backing. Leave any receiver guards
+        // with the outer expression until it has consumed the entire view.
+        if ty == "str" || (ty.starts_with("[") && slice_type(ty.as_str()) == ty) ||
+           cg.checked.view_sources[cg.mod_off + eid.to_usize()] != NO_NODE {
+            return value
+        }
         let result = finish_scope(mut cg, mark, ty.as_str(), value.as_str())
         cg.cleanup_count = mark
         return result
     }
     if eid != NO_NODE && eid.to_usize() < ast.exprs.len() &&
-       match ast.exprs[eid.to_usize()].kind { .Path => true, .Field => true, _ => false } &&
-       owns_tables(cg.owners.as_slice(), cg.checked.expr_types[cg.mod_off + eid.to_usize()].as_str()) {
-        let mut transfer = owner_helper(cg.checked.expr_types[cg.mod_off + eid.to_usize()].as_str(), "_take")
+       match ast.exprs[eid.to_usize()].kind { .Path => true, .Field => true, _ => false } {
+        let binding = infer_ty(prog, ast, cg, eid, expected)
+        if !requires_drop(cg.owners.as_slice(), binding.as_str()) { return value }
+        let mut transfer = owner_helper(binding.as_str(), "_take")
         transfer.push_str("(&(")
         transfer.push_str(value.as_str()); transfer.push_str("))")
         return transfer
@@ -2994,6 +3018,49 @@ fn emit_default(mut cg: Cg, node: DefaultNode) -> String {
 }
 
 fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: str) -> String {
+    if !cg.retaining && eid != NO_NODE && eid.to_usize() < ast.exprs.len() &&
+       match ast.exprs[eid.to_usize()].kind { .If => true, .Block => true, .Match => true, _ => false } {
+        let ty = cg.checked.expr_types[cg.mod_off + eid.to_usize()].clone()
+        if ty == "str" || (ty.starts_with("[") && slice_type(ty.as_str()) == ty) {
+            return retain_branch(prog, ast, mut cg, eid, expected)
+        }
+    }
+    emit_value(prog, ast, mut cg, eid, expected)
+}
+
+/// Put a temporary behind a branch result in the scope that consumes it.
+/// One guard covers all alternatives, including early exits. Only the
+/// chosen arm constructs a backing and the other slots stay empty.
+fn retain_branch(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: str) -> String {
+    let mut prefix = String.new()
+    swap(mut prefix, mut cg.stmt_buf)
+    cg.retaining = true
+    cg.cleanup_count += 1u32
+    let result = emit_value(prog, ast, mut cg, eid, expected)
+    cg.retaining = false
+    let id = fresh_tmp(mut cg)
+    let mut entries = String.from("  slime_receiver_slot receivers")
+    entries.push_str(id.as_str()); entries.push_str("[] = { ")
+    let mut i = cg.slots.len()
+    while i > 0usize {
+        i -= 1usize
+        let ct = c_ty(cg.slots[i].1.as_str())
+        prefix.push_str("  "); prefix.push_str(ct.as_str()); prefix.push_str(" ")
+        prefix.push_str(cg.slots[i].0.as_str()); prefix.push_str(" = {0};\n")
+        entries.push_str("{ "); entries.push_str(ct.as_str()); entries.push_str("_drop, &")
+        entries.push_str(cg.slots[i].0.as_str()); entries.push_str(" }, ")
+    }
+    cg.slots.clear()
+    entries.push_str("{0} };\n  slime_guard scope")
+    entries.push_str(id.as_str()); entries.push_str(";\n  slime_push_guard(&scope")
+    entries.push_str(id.as_str()); entries.push_str(", slime_release_receivers, (void *[]){ receivers")
+    entries.push_str(id.as_str()); entries.push_str(" }, false);\n")
+    prefix.push_str(entries.as_str()); prefix.push_str(cg.stmt_buf.as_str())
+    cg.stmt_buf = prefix
+    result
+}
+
+fn emit_value(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: str) -> String {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.from("0") }
     let eu = eid.to_usize()
     if match ast.exprs[eu].kind { .Call => true, .MethodCall => true, _ => false } {
@@ -3153,10 +3220,10 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
         .Binary => {
             let lt = infer_ty(prog, ast, cg, ea, expected)
             let rt = infer_ty(prog, ast, cg, eb, lt.as_str())
-            let lv = emit_expr(prog, ast, mut cg, ea, lt.as_str())
+            let lv = read_operand(prog, ast, mut cg, ea, lt.as_str())
             if (eu32 == 2u32 || eu32 == 3u32) && structured_equality(prog, lt.as_str()) {
                 let a = save_value(mut cg, lt.as_str(), lv.as_str())
-                let rhs = emit_expr(prog, ast, mut cg, eb, lt.as_str())
+                let rhs = read_operand(prog, ast, mut cg, eb, lt.as_str())
                 let b = save_value(mut cg, lt.as_str(), rhs.as_str())
                 let mut predicate = String.from(if eu32 == 3u32 { "!" } else { "" })
                 predicate.push_str(equal_pair(prog, mut cg.equality_types, lt.as_str(), a.as_str(), b.as_str()).as_str())
@@ -3164,7 +3231,7 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
             }
             if matrix_width(lt.as_str()) > 0usize || is_float_vector(lt.as_str()) || is_float_vector(rt.as_str()) {
                 let lhs = save_value(mut cg, lt.as_str(), lv.as_str())
-                let rhs = emit_expr(prog, ast, mut cg, eb, rt.as_str())
+                let rhs = read_operand(prog, ast, mut cg, eb, rt.as_str())
                 return emit_bin_op_c(eu32, lhs.as_str(), rhs.as_str(), lt.as_str(), rt.as_str())
             }
             if eu32 == 0u32 || eu32 == 1u32 {
@@ -3187,7 +3254,7 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
                 emit_stmt(mut cg, ";\n  }\n")
                 return tmp
             }
-            let rv = emit_expr(prog, ast, mut cg, eb, rt.as_str())
+            let rv = read_operand(prog, ast, mut cg, eb, rt.as_str())
             emit_bin_op_c(eu32, lv.as_str(), rv.as_str(), lt.as_str(), rt.as_str())
         }
         .Field => {
@@ -3823,7 +3890,7 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
 /// in its original scope for the duration of the borrowed call.
 fn emit_owned_text(prog: ResolvedProgram, ast: Ast, mut cg: Cg, arg: u32) -> String {
     let actual = infer_ty(prog, ast, cg, arg, "unknown")
-    let value = emit_expr(prog, ast, mut cg, arg, actual.as_str())
+    let value = read_operand(prog, ast, mut cg, arg, actual.as_str())
     let view = borrow_view(actual.as_str(), value.as_str(), "[u8]")
     let text = save_value(mut cg, "str", "{0}")
     let result = save_value(mut cg, "Result<String,str>", "{0}")
@@ -3872,7 +3939,7 @@ fn evaluated_call(mut cg: Cg, si: usize, call: str) -> String {
 
 fn string_from(prog: ResolvedProgram, ast: Ast, mut cg: Cg, value: u32) -> String {
     let source = infer_ty(prog, ast, cg, value, "str")
-    let arg = emit_expr(prog, ast, mut cg, value, source.as_str())
+    let arg = read_operand(prog, ast, mut cg, value, source.as_str())
     let mut call = String.from("slime_string_from(")
     call.push_str(borrow_view(source.as_str(), arg.as_str(), "str").as_str())
     call.push_str(")")
@@ -3890,12 +3957,15 @@ fn emit_fn_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, els: u32
         let pty_s = if i.to_usize() < cg.fns[si].param_tys.len() { cg.fns[si].param_tys[i.to_usize()].clone() } else { String.from("unknown") }
         let av_id = ast.call_args[(els + i).to_usize()].value
         let arg_mode = ast.call_args[(els + i).to_usize()].mode
-        if table_reference(cg.owners.as_slice(), pty_s.as_str(), mode) {
-            o.push_str(table_place(prog, ast, mut cg, av_id, pty_s.as_str()).as_str())
+        if owner_reference(cg.owners.as_slice(), pty_s.as_str(), mode) {
+            o.push_str(owner_address(prog, ast, mut cg, av_id, pty_s.as_str()).as_str())
             i += 1u32
             continue
         }
-        let mut av = emit_expr(prog, ast, mut cg, av_id, pty_s.as_str())
+        let mut av = if pty_s.starts_with("[") {
+            let actual = infer_ty(prog, ast, cg, av_id, pty_s.as_str())
+            read_operand(prog, ast, mut cg, av_id, actual.as_str())
+        } else { emit_expr(prog, ast, mut cg, av_id, pty_s.as_str()) }
         if pty_s.starts_with("[") && pty_s.ends_with("]") {
             let actual = infer_ty(prog, ast, cg, av_id, pty_s.as_str())
             if actual != pty_s && slice_type(actual.as_str()) == pty_s {
@@ -3964,9 +4034,14 @@ fn emit_exchange(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, first: us
     let lhs = ast.call_args[first].value
     let rhs = ast.call_args[first + 1usize].value
     let ty = infer_ty(prog, ast, cg, lhs, "unknown")
-    let left = emit_expr(prog, ast, mut cg, lhs, ty.as_str())
-    let right = emit_expr(prog, ast, mut cg, rhs, ty.as_str())
     let swap = ast.exprs[ea.to_usize()].text == "swap"
+    let mut left = String.from("(*")
+    left.push_str(owner_address(prog, ast, mut cg, lhs, ty.as_str()).as_str()); left.push_str(")")
+    let right = if swap {
+        let mut place = String.from("(*")
+        place.push_str(owner_address(prog, ast, mut cg, rhs, ty.as_str()).as_str()); place.push_str(")")
+        place
+    } else { emit_expr(prog, ast, mut cg, rhs, ty.as_str()) }
     let next = if swap { right.clone() } else { save_value(mut cg, ty.as_str(), right.as_str()) }
     let old = save_value(mut cg, ty.as_str(), left.as_str())
     let mut line = String.from("  ")
@@ -4001,8 +4076,8 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
                             let ty = fields[i.to_usize() + 1usize].clone()
                             let pointer = ty.starts_with("mut ")
                             let inner = if pointer { ty.as_str()[4usize..ty.len()] } else { ty.as_str() }
-                            if owns_tables(cg.owners.as_slice(), inner) {
-                                call.push_str(table_place(prog, ast, mut cg, id, inner).as_str())
+                            if requires_drop(cg.owners.as_slice(), inner) {
+                                call.push_str(owner_address(prog, ast, mut cg, id, inner).as_str())
                                 i += 1u32
                                 continue
                             }
@@ -4031,7 +4106,7 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
                 }
                 let aid = ast.call_args[els.to_usize()].value
                 let at = infer_ty(prog, ast, cg, aid, "unknown")
-                let av = emit_expr(prog, ast, mut cg, aid, at.as_str())
+                let av = read_operand(prog, ast, mut cg, aid, at.as_str())
                 let line = print_value(fnm, at.as_str(), av.as_str())
                 emit_stmt(mut cg, line.as_str())
                 return String.from("0")
@@ -4333,10 +4408,10 @@ fn emit_vector_access(prog: ResolvedProgram, ast: Ast, mut cg: Cg, base: str, ty
     value
 }
 
-// Ordinary parameters can transfer a table onward, for example through
-// a tail return. Keep access to the actual owner until that transfer.
-fn owns_tables(owners: [String], ty: str) -> bool {
-    ty.starts_with("table<") || is_ordered(ty) || has_str(owners, ty)
+// Plain buffers, tables and ordered collections own storage. Records
+// contain owners transitively through their declared fields.
+fn requires_drop(owners: [String], ty: str) -> bool {
+    ty == "String" || ty.starts_with("Vec<") || ty.starts_with("table<") || is_ordered(ty) || has_str(owners, ty)
 }
 
 fn owner_helper(ty: str, suffix: str) -> String {
@@ -4345,9 +4420,9 @@ fn owner_helper(ty: str, suffix: str) -> String {
     name
 }
 
-/// Emit cleanup for every record with a direct or nested table field.
+/// Emit cleanup for every record with a direct or nested owned field.
 /// Wrappers are declared before use so source declaration order is immaterial.
-fn collect_table_owners(prog: ResolvedProgram, mut cg: Cg) {
+fn collect_record_owners(prog: ResolvedProgram, mut cg: Cg) {
     let records = collect_record_layouts(prog, mut cg.reg)
     let mut owners: Vec<usize> = Vec.new()
     loop {
@@ -4357,13 +4432,13 @@ fn collect_table_owners(prog: ResolvedProgram, mut cg: Cg) {
             let mi = records[i].0
             let item = records[i].1
             let name = records[i].2.clone()
-            if !owns_tables(cg.owners.as_slice(), name.as_str()) &&
+            if !requires_drop(cg.owners.as_slice(), name.as_str()) &&
                match prog.mods[mi].ast.items[item].kind { .Struct => true, _ => false } {
                 let mut j = prog.mods[mi].ast.items[item].fields_start.to_usize()
                 let end = j + prog.mods[mi].ast.items[item].fields_len.to_usize()
                 while j < end {
                     let ty = concrete_field(prog.mods[mi].ast, item, j, name.as_str())
-                    if owns_tables(cg.owners.as_slice(), ty.as_str()) {
+                    if requires_drop(cg.owners.as_slice(), ty.as_str()) {
                         owners.push(i)
                         cg.owners.push(name.clone())
                         cg.handlers.push_str("static void ")
@@ -4393,7 +4468,7 @@ fn collect_table_owners(prog: ResolvedProgram, mut cg: Cg) {
         while j > first {
             j -= 1usize
             let ty = concrete_field(prog.mods[mi].ast, item, j, name.as_str())
-            if owns_tables(cg.owners.as_slice(), ty.as_str()) {
+            if requires_drop(cg.owners.as_slice(), ty.as_str()) {
                 out.push_str("  "); out.push_str(owner_helper(ty.as_str(), "_drop").as_str())
                 out.push_str("((void *[]){ &owner->f_")
                 out.push_str(mangle_ty(prog.mods[mi].ast.fields[j].name.as_str()).as_str())
@@ -4413,8 +4488,8 @@ fn collect_table_owners(prog: ResolvedProgram, mut cg: Cg) {
     }
 }
 
-fn table_reference(owners: [String], ty: str, mode: ParamMode) -> bool {
-    owns_tables(owners, ty) && !match mode { .Take => true, _ => false }
+fn owner_reference(owners: [String], ty: str, mode: ParamMode) -> bool {
+    requires_drop(owners, ty) && !match mode { .Take => true, _ => false }
 }
 
 fn table_row_ptr(ptr: str, row: str, index: str) -> String {
@@ -4434,7 +4509,7 @@ fn table_dense_loop(ptr: str, index: str, start: str) -> String {
 }
 
 fn emit_table_for(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, ty: str) -> String {
-    let ptr = table_place(prog, ast, mut cg, ast.exprs[eu].a, ty)
+    let ptr = owner_address(prog, ast, mut cg, ast.exprs[eu].a, ty)
     let index = fresh_tmp(mut cg)
     let row = generic_inner(ty)
     let pat = ast.exprs[eu].u32_val.to_usize()
@@ -4546,14 +4621,30 @@ fn table_arg(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, pos: usize)
     save_value(mut cg, ty.as_str(), expr.as_str())
 }
 
+/// Existing places stay borrowed. A fresh temporary belongs to the
+/// containing expression and must outlive all uses of its address.
+fn read_operand(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, ty: str) -> String {
+    let base = emit_borrowed(prog, ast, mut cg, eid, ty)
+    if match ast.exprs[eid.to_usize()].kind { .Path => true, .Field => true, .Index => true, _ => false } ||
+        !requires_drop(cg.owners.as_slice(), ty) { return base }
+    if cg.retaining {
+        let temp = fresh_tmp(mut cg)
+        cg.slots.push((temp.clone(), String.from(ty)))
+        let mut init = String.from("  ")
+        init.push_str(owner_helper(ty, "_replace").as_str()); init.push_str("(&")
+        init.push_str(temp.as_str()); init.push_str(", "); init.push_str(base.as_str()); init.push_str(");\n")
+        emit_stmt(mut cg, init.as_str())
+        return temp
+    }
+    let saved = save_value(mut cg, ty, base.as_str())
+    emit_owner_guard(mut cg, saved.as_str(), ty)
+    saved
+}
+
 // Evaluate the receiver address once. A projected receiver can contain a
 // checked index expression with effects, and a call can return a temporary.
-fn table_place(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, ty: str) -> String {
-    let mut base = emit_borrowed(prog, ast, mut cg, eid, ty)
-    if !match ast.exprs[eid.to_usize()].kind { .Path => true, .Field => true, .Index => true, _ => false } {
-        base = save_value(mut cg, ty, base.as_str())
-        emit_table_guard(mut cg, base.as_str(), ty)
-    }
+fn owner_address(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, ty: str) -> String {
+    let base = read_operand(prog, ast, mut cg, eid, ty)
     let ptr = fresh_tmp(mut cg)
     let mut line = String.from("  ")
     line.push_str(c_ty(ty).as_str()); line.push_str(" *")
@@ -4563,7 +4654,7 @@ fn table_place(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, ty: str) -
 }
 
 fn emit_ordered_for(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, ty: str) -> String {
-    let ptr = table_place(prog, ast, mut cg, ast.exprs[eu].a, ty)
+    let ptr = owner_address(prog, ast, mut cg, ast.exprs[eu].a, ty)
     let it = fresh_tmp(mut cg)
     let row = fresh_tmp(mut cg)
     let types = split_top_comma(generic_inner(ty))
@@ -4621,7 +4712,8 @@ fn order_init(mut cg: Cg, ty: str, capacity: str) -> String {
 
 fn order_arg(prog: ResolvedProgram, ast: Ast, mut cg: Cg, id: u32, ty: str, owned: bool) -> String {
     let actual = infer_ty(prog, ast, cg, id, ty)
-    let arg = emit_expr(prog, ast, mut cg, id, ty)
+    let arg = if owned { emit_expr(prog, ast, mut cg, id, ty) }
+        else { read_operand(prog, ast, mut cg, id, actual.as_str()) }
     // Reads borrow the byte span. Insertion consumes an owned string.
     if ty == "String" && actual == "str" {
         if owned {
@@ -4650,7 +4742,7 @@ fn emit_ordered_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, ty:
         let capacity = if name == "new" { String.from("0") } else { table_arg(prog, ast, mut cg, eu, 0usize) }
         return order_init(mut cg, result, capacity.as_str())
     }
-    let ptr = table_place(prog, ast, mut cg, ast.exprs[eu].a, ty)
+    let ptr = owner_address(prog, ast, mut cg, ast.exprs[eu].a, ty)
     if name == "len" || name == "is_empty" {
         let mut out = String.from("((size_t)")
         out.push_str(ptr.as_str()); out.push_str("->len")
@@ -4715,7 +4807,7 @@ fn emit_table_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, sourc
         init.push_str(")")
         return init
     }
-    let ptr = table_place(prog, ast, mut cg, ast.exprs[eu].a, source)
+    let ptr = owner_address(prog, ast, mut cg, ast.exprs[eu].a, source)
     let mut line = String.from("  ")
     if name == "capacity" {
         line.push_str(ptr.as_str()); line.push_str("->capacity")
@@ -5037,7 +5129,7 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
         emit_stmt(mut cg, line.as_str())
         return String.from("0")
     }
-    let base = emit_borrowed(prog, ast, mut cg, ea, hint)
+    let base = read_operand(prog, ast, mut cg, ea, bt.as_str())
     if m == "trunc_i32" || m == "trunc_i64" {
         let mut call = String.from("SLIME_CAST(")
         call.push_str(m[6usize..m.len()])
@@ -5169,7 +5261,7 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
             return emit_vector_access(prog, ast, mut cg, base.as_str(), bt.as_str(), elem.as_str(), m, els, ell)
         }
         if m == "clear" {
-            let mut o = vn; o.push_str("_clear(&("); o.push_str(base.as_str()); o.push_str("))"); return o
+            let mut o = vn; o.push_str("_release_elements(&("); o.push_str(base.as_str()); o.push_str("))"); return o
         }
         if m == "as_slice" || m == "as_mut_slice" {
             let mut o = vn; o.push_str("_as_slice("); o.push_str(base.as_str()); o.push_str(")"); return o
@@ -5205,7 +5297,7 @@ fn emit_receiver(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, base: s
     let mut o = cg.fns[si].mangled.clone()
     o.push_str("(")
     let self_mut = if cg.fns[si].param_modes.len() > 0usize {
-        table_reference(cg.owners.as_slice(), cg.fns[si].param_tys[0usize].as_str(), cg.fns[si].param_modes[0usize]) || match cg.fns[si].param_modes[0usize] { .Mut => true, _ => false }
+        owner_reference(cg.owners.as_slice(), cg.fns[si].param_tys[0usize].as_str(), cg.fns[si].param_modes[0usize]) || match cg.fns[si].param_modes[0usize] { .Mut => true, _ => false }
     } else { false }
     if self_mut { o.push_str("&("); o.push_str(base); o.push_str(")") }
     else { o.push_str(base) }
@@ -5215,14 +5307,17 @@ fn emit_receiver(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, base: s
         let pi = (i + 1u32).to_usize()
         let mode = if pi < cg.fns[si].param_modes.len() { cg.fns[si].param_modes[pi] } else { .Read }
         let pty_s = if pi < cg.fns[si].param_tys.len() { cg.fns[si].param_tys[pi].clone() } else { String.from("unknown") }
-        if table_reference(cg.owners.as_slice(), pty_s.as_str(), mode) {
+        if owner_reference(cg.owners.as_slice(), pty_s.as_str(), mode) {
             let id = ast.call_args[(els + i).to_usize()].value
-            o.push_str(table_place(prog, ast, mut cg, id, pty_s.as_str()).as_str())
+            o.push_str(owner_address(prog, ast, mut cg, id, pty_s.as_str()).as_str())
             i += 1u32
             continue
         }
         let arg_id = ast.call_args[(els + i).to_usize()].value
-        let mut av = emit_expr(prog, ast, mut cg, arg_id, pty_s.as_str())
+        let mut av = if pty_s.starts_with("[") {
+            let actual = infer_ty(prog, ast, cg, arg_id, pty_s.as_str())
+            read_operand(prog, ast, mut cg, arg_id, actual.as_str())
+        } else { emit_expr(prog, ast, mut cg, arg_id, pty_s.as_str()) }
         if pty_s.starts_with("[") && pty_s.ends_with("]") {
             let actual = infer_ty(prog, ast, cg, arg_id, pty_s.as_str())
             if actual != pty_s && slice_type(actual.as_str()) == pty_s {
@@ -5260,7 +5355,7 @@ fn emit_fn_decl(mut out: String, owners: [String], sig: FnSig, is_main: bool) {
         while i < sig.param_tys.len() {
             if i > 0usize { out.push_str(", ") }
             out.push_str(c_ty(sig.param_tys[i].as_str()).as_str())
-            let is_mut = table_reference(owners, sig.param_tys[i].as_str(), sig.param_modes[i]) || match sig.param_modes[i] { .Mut => true, _ => false }
+            let is_mut = owner_reference(owners, sig.param_tys[i].as_str(), sig.param_modes[i]) || match sig.param_modes[i] { .Mut => true, _ => false }
             if is_mut { out.push_str(" *") } else { out.push_str(" ") }
             out.push_str("p")
             out.push_u64_dec(i.to_u64())
@@ -5301,10 +5396,10 @@ fn emit_fn_body(prog: ResolvedProgram, ast: Ast, mut cg: Cg, mut out: String, it
                 let pm_mode = ast.params[ps + pi].mode
                 let pm_name = ast.params[ps + pi].name.clone()
                 let pty = cg.fns[sig_idx].param_tys[pi].clone()
-                let is_mut = table_reference(cg.owners.as_slice(), pty.as_str(), pm_mode) || match pm_mode { .Mut => true, _ => false }
+                let is_mut = owner_reference(cg.owners.as_slice(), pty.as_str(), pm_mode) || match pm_mode { .Mut => true, _ => false }
                 let cn = bind_c_var(mut cg, pm_name.as_str(), pty.as_str(), is_mut)
-                if owns_tables(cg.owners.as_slice(), pty.as_str()) && match pm_mode { .Take => true, _ => false } {
-                    emit_table_guard(mut cg, cn.as_str(), pty.as_str())
+                if requires_drop(cg.owners.as_slice(), pty.as_str()) && match pm_mode { .Take => true, _ => false } {
+                    emit_owner_guard(mut cg, cn.as_str(), pty.as_str())
                 }
                 out.push_str(c_ty(pty.as_str()).as_str())
                 out.push_str(if is_mut { " *" } else { " " })
@@ -5409,7 +5504,7 @@ fn emit_test_entry(mut out: String, cg: Cg) {
 /// Emits complete, deterministic, standalone ISO C11 for `prog`.
 pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_source: str, testing: bool) -> String {
     let mut cg = Cg {
-        uses_tables: false,
+        retaining: false, slots: Vec.new(),
         keys: Vec.new(), walks: Vec.new(),
         equality_types: Vec.new(),
         test_body: false,
@@ -5426,12 +5521,6 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         fns: Vec.new(), vars: Vec.new(), depth: 0u32, tmp_id: 0u32,
         cur_ret_ty: String.from("()"), cur_self_ty: String.new(), cur_mod: String.new(),
         loops: Vec.new(), cleanup_count: 0u32, handlers: String.new(), stmt_buf: String.new(),
-    }
-    for e in 0usize..cg.checked.expr_types.len() {
-        if cg.checked.expr_types[e].starts_with("table<") || is_ordered(cg.checked.expr_types[e].as_str()) {
-            cg.uses_tables = true
-            break
-        }
     }
     collect_fn_sigs(prog, mut cg, testing)
     cg.first_instance = cg.fns.len()
@@ -5657,7 +5746,19 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         fi2 += 1usize
     }
     out.push_str("\n")
+    let mut buffers = String.new()
+    for v in 0usize..cg.reg.vecs.len() {
+        let element = cg.reg.vecs[v].clone()
+        let mut ty = String.from("sl_g_vec_")
+        ty.push_str(mangle_ty(element.as_str()).as_str())
+        buffers.push_str("SLIME_BUFFER_OWNER("); buffers.push_str(ty.as_str()); buffers.push_str(", ")
+        if requires_drop(cg.owners.as_slice(), element.as_str()) || structured_equality(prog, element.as_str()) {
+            buffers.push_str(walker(mut cg.walks, element.as_str()).as_str())
+        } else { buffers.push_str("NULL") }
+        buffers.push_str(")\n")
+    }
     order_walkers(prog, mut cg, mut out)
+    out.push_str(buffers.as_str())
     emit_equality_helpers(prog, mut cg.equality_types, mut out)
     out.push_str(cg.handlers.as_str())
     out.push_str(bodies.as_str())
@@ -5737,7 +5838,7 @@ fn emit_type_def(prog: ResolvedProgram, cg: Cg, mut out: String, kind: u32, mi: 
         while i < parts.len() {
             out.push_str(", ")
             out.push_str(c_ty(parts[i].as_str()).as_str())
-            if owns_tables(cg.owners.as_slice(), parts[i].as_str()) { out.push_str(" *") }
+            if requires_drop(cg.owners.as_slice(), parts[i].as_str()) { out.push_str(" *") }
             i += 1usize
         }
         out.push_str("); void **env; };\n")
