@@ -202,7 +202,7 @@ pub(crate) fn collect_expr_view_origins(
                     if !is_generic_std {
                         let slots = call_arg_param_indices(sig, true, args);
                         let gen = if sig.return_loans.is_empty() {
-                            let mut arg_exprs = vec![(0, base.as_ref())];
+                            let mut arg_exprs = if sig.has_receiver { vec![(0, base.as_ref())] } else { Vec::new() };
                             arg_exprs.extend(slots.iter().map(|&(ai, pi)| (pi, &args[ai].value)));
                             generic_ret_borrowed_params(
                                 hir,
@@ -215,7 +215,7 @@ pub(crate) fn collect_expr_view_origins(
                         } else {
                             Vec::new()
                         };
-                        if sig.return_loans.borrows_param(0) || gen.contains(&0) {
+                        if sig.has_receiver && (sig.return_loans.borrows_param(0) || gen.contains(&0)) {
                             collect_expr_view_origins(hir, base, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                         }
                         for (arg_index, param_index) in slots {
@@ -535,6 +535,7 @@ pub(crate) type LoanSnapshot = loan_flow::Changes<Vec<Loan>>;
 /// last read or write.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_caller_loans(
+    tctx: &crate::ty::TypeCtx,
     hir: &slime_hir::HirModule,
     params: &[HirParam],
     local_types: &HashMap<LocalId, Ty>,
@@ -586,6 +587,7 @@ pub(crate) fn check_caller_loans(
         }
     }
     let mut analyzer = LoanAnalyzer {
+        tctx,
         hir,
         local_types,
         expr_types,
@@ -665,6 +667,7 @@ impl<'a> LoanNames<'a> {
 }
 
 pub(crate) struct LoanAnalyzer<'a> {
+    pub(crate) tctx: &'a crate::ty::TypeCtx,
     pub(crate) hir: &'a slime_hir::HirModule,
     pub(crate) local_types: &'a HashMap<LocalId, Ty>,
     pub(crate) expr_types: &'a crate::checker::HirIdMap<Ty>,
@@ -1036,7 +1039,7 @@ impl<'a> LoanAnalyzer<'a> {
                     if let Some(sig) = self.fn_sigs.get(&mid) {
                         if !sig.return_loans.is_empty() {
                             loans_from_sig = true;
-                            if sig.return_loans.borrows_param(0) {
+                            if sig.has_receiver && sig.return_loans.borrows_param(0) {
                                 self.add_place_loan(
                                     base,
                                     sig.return_loans.borrows_mut(0),
@@ -1056,7 +1059,7 @@ impl<'a> LoanAnalyzer<'a> {
                             }
                         } else {
                             let slots = call_arg_param_indices(sig, true, args);
-                            let mut arg_exprs = vec![(0, base.as_ref())];
+                            let mut arg_exprs = if sig.has_receiver { vec![(0, base.as_ref())] } else { Vec::new() };
                             arg_exprs.extend(slots.iter().map(|&(ai, pi)| (pi, &args[ai].value)));
                             let gen = generic_ret_borrowed_params(
                                 self.hir,
@@ -1072,7 +1075,7 @@ impl<'a> LoanAnalyzer<'a> {
                                     .expr_types
                                     .get(&expr.id)
                                     .is_some_and(|t| contains_mut_view_in(self.hir, t));
-                                if gen.contains(&0) {
+                                if sig.has_receiver && gen.contains(&0) {
                                     let is_mut = ret_mut
                                         && (sig.params[0].1 == ParamMode::Mut
                                             || contains_mut_view_in(self.hir, &sig.params[0].2));

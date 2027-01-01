@@ -77,6 +77,7 @@ impl Checker<'_> {
         self.fn_sigs.insert(
             def_id,
             std::sync::Arc::new(FnSigInfo {
+                has_receiver: f.params.first().is_some_and(|p| p.is_self),
                 params,
                 ret,
                 return_loans,
@@ -223,6 +224,7 @@ impl Checker<'_> {
         {
             let mut loan_diags = Vec::new();
             views::check_caller_loans(
+                &self.tctx,
                 self.hir,
                 &[],
                 &self.local_types,
@@ -502,6 +504,7 @@ impl Checker<'_> {
         {
             let mut loan_diags = Vec::new();
             views::check_caller_loans(
+                &self.tctx,
                 self.hir,
                 &f.params,
                 &self.local_types,

@@ -251,7 +251,7 @@ pub(crate) fn collect_storage_place_paths(
                 let gen = sig
                     .filter(|sig| sig.return_loans.is_empty())
                     .map(|sig| {
-                        let mut arg_exprs = vec![(0, receiver.as_ref())];
+                        let mut arg_exprs = if sig.has_receiver { vec![(0, receiver.as_ref())] } else { Vec::new() };
                         arg_exprs.extend(slots.iter().map(|&(ai, pi)| (pi, &args[ai].value)));
                         generic_ret_borrowed_params(
                             ctx.hir,
@@ -264,7 +264,7 @@ pub(crate) fn collect_storage_place_paths(
                     })
                     .unwrap_or_default();
                 if let Some(sig) = sig.filter(|sig| !sig.return_loans.is_empty() || !gen.is_empty()) {
-                    if sig.return_loans.borrows_param(0) || gen.contains(&0) {
+                    if sig.has_receiver && (sig.return_loans.borrows_param(0) || gen.contains(&0)) {
                         collect_storage_place_paths(ctx, receiver, &[], &mut places);
                     }
                     for (arg_index, param_index) in slots {
