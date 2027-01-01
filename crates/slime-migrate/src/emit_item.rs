@@ -1,6 +1,7 @@
 //! Rust item emitter: modules, uses, structs, enums, traits, impls, functions, tests, and derives.
 
 pub(crate) mod display;
+mod from_str;
 pub(crate) mod into_text;
 
 use crate::emit::Emitter;
@@ -14,16 +15,60 @@ use crate::types::{
     format_trait_bounds, translate_generic_params, translate_type, translate_where_clause,
 };
 use quote::ToTokens;
+use std::collections::BTreeSet;
 use syn::{
     Attribute, Fields, FnArg, ImplItem, Item, ItemEnum, ItemFn, ItemImpl, ItemMod, ItemStruct,
     ItemTrait, ItemUse, Pat, ReturnType, Signature, TraitItem, UseTree, Visibility,
 };
+
+fn trait_path(imp: &ItemImpl) -> Option<String> {
+    let (None, path, _) = imp.trait_.as_ref()? else { return None };
+    Some(path.segments.iter().map(|s| s.ident.to_string()).collect::<Vec<_>>().join("."))
+}
+
+fn standard_trait_paths(items: &[Item], module: &str, name: &str) -> BTreeSet<String> {
+    let mut local = crate::collect_file_local_names(items);
+    let mut imports = Vec::new();
+    for item in items {
+        if let Item::Use(import) = item {
+            let mut lines = Vec::new();
+            crate::collect_use_leaves(&import.tree, Vec::new(), &mut lines);
+            for line in lines {
+                let (path, alias) = line.split_once(" as ").unwrap_or_else(|| {
+                    (line.as_str(), line.rsplit('.').next().unwrap_or_default())
+                });
+                if matches!(alias, "std" | "core") && path != alias {
+                    local.insert(alias.to_owned());
+                }
+                if import.attrs.is_empty() {
+                    imports.push((path.to_owned(), alias.to_owned()));
+                }
+            }
+        }
+    }
+    let mut paths = BTreeSet::new();
+    for root in ["std", "core"] {
+        if local.contains(root) { continue; }
+        let prefix = format!("{root}.{module}");
+        let full = format!("{prefix}.{name}");
+        for (path, alias) in &imports {
+            if *path == prefix || path.strip_suffix(".self") == Some(prefix.as_str()) {
+                paths.insert(format!("{alias}.{name}"));
+            } else if *path == full {
+                paths.insert(alias.clone());
+            }
+        }
+        paths.insert(full);
+    }
+    paths
+}
 
 impl Emitter {
     /// Emits a full parsed Rust file, preserving inner docs, comments, and item ordering.
     pub fn emit_file(&mut self, file: &syn::File) {
         self.text_bound = into_text::TextBound::for_items(&file.items);
         self.display_paths = display::paths(&file.items);
+        self.text_parsers = from_str::adapters(&file.items);
         syn::visit::Visit::visit_file(&mut self.dispatch, file);
         if let Some(first) = file.items.first() {
             if self.only_items.is_none() {
@@ -578,6 +623,7 @@ impl Emitter {
             self.module_path.push_str("::");
             self.module_path.push_str(&name);
             let parent_names = std::mem::replace(&mut self.file_local_names, crate::collect_file_local_names(items));
+            let parent_parsers = std::mem::replace(&mut self.text_parsers, from_str::adapters(items));
             let parent_display = std::mem::replace(&mut self.display_paths, display::paths(items));
             let parent_text = std::mem::replace(&mut self.text_bound, into_text::TextBound::for_items(items));
             let parent_casts = std::mem::take(&mut self.float_casts);
@@ -599,6 +645,7 @@ impl Emitter {
             self.text_bound = parent_text;
             self.float_casts = parent_casts;
             self.display_paths = parent_display;
+            self.text_parsers = parent_parsers;
             self.file_local_names = parent_names;
             self.module_path.truncate(path_len);
             self.is_root_file = was_root;
@@ -962,6 +1009,8 @@ impl Emitter {
     }
 
     fn emit_impl(&mut self, imp: &ItemImpl) {
+        let inherent = from_str::inherent(imp, &self.text_parsers);
+        let imp = inherent.as_ref().unwrap_or(imp);
         let line = imp.impl_token.span.start().line;
         self.emit_doc_attrs(&imp.attrs);
         self.emit_non_test_cfg(&imp.attrs, line);

@@ -7,43 +7,7 @@ use std::collections::BTreeSet;
 use syn::{parse_quote_spanned, Expr, Stmt};
 
 pub(crate) fn paths(items: &[Item]) -> BTreeSet<String> {
-    let mut paths = BTreeSet::new();
-    let local = crate::collect_file_local_names(items);
-    for root in ["std", "core"] {
-        if !local.contains(root) {
-            paths.insert(format!("{root}.fmt.Display"));
-        }
-    }
-    for item in items {
-        let Item::Use(import) = item else { continue };
-        if !import.attrs.is_empty() {
-            continue;
-        }
-        let mut imports = Vec::new();
-        // Resolve leaves before emitting grouped Slime import syntax.
-        crate::collect_use_leaves(&import.tree, Vec::new(), &mut imports);
-        for import in imports {
-            let (path, alias) = import
-                .split_once(" as ")
-                .map_or((import.as_str(), None), |(k, v)| (k, Some(v)));
-            let Some((root, rest)) = path.split_once('.') else {
-                continue;
-            };
-            if !matches!(root, "std" | "core") || local.contains(root) {
-                continue;
-            }
-            match rest {
-                "fmt" | "fmt.self" => {
-                    paths.insert(format!("{}.Display", alias.unwrap_or("fmt")));
-                }
-                "fmt.Display" => {
-                    paths.insert(alias.unwrap_or("Display").to_owned());
-                }
-                _ => {}
-            }
-        }
-    }
-    paths
+    super::standard_trait_paths(items, "fmt", "Display")
 }
 
 // A formatter can appear inside an argument or a nested macro. Preserve
@@ -132,13 +96,5 @@ fn rewrite_output(expr: &mut Expr, formatter: &syn::Ident) -> Option<()> {
 }
 
 pub(crate) fn is_display(imp: &ItemImpl, paths: &BTreeSet<String>) -> bool {
-    imp.trait_.as_ref().is_some_and(|(negative, path, _)| {
-        let path = path
-            .segments
-            .iter()
-            .map(|s| s.ident.to_string())
-            .collect::<Vec<_>>()
-            .join(".");
-        negative.is_none() && paths.contains(&path)
-    })
+    super::trait_path(imp).is_some_and(|path| paths.contains(&path))
 }
