@@ -14,7 +14,7 @@ impl Range {
     pub fn new(data: [u8]) -> Range {
         let mut bytes: Vec<u8> = Vec.with_capacity(data.len())
         for i in 0usize..data.len() { bytes.push(data[i]) }
-        let first = bytes[0usize].to_u64()
+        let first = if bytes.len() > 0usize { bytes[0usize].to_u64() } else { 0u64 }
         let mut r = Range {
             bytes: bytes, tail: 0i32, invalid: false, pos: 1usize, value: 127u64 - (first >> 1u32),
             width: 128u64, carry: first & 1u64,

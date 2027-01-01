@@ -1,6 +1,6 @@
 //! Ogg container parser (with strict Ogg CRC-32 verification) and RFC 7845 /
 //! RFC 6716 Opus header, `OpusTags`, and TOC packet framing parser.
-//! Native-rate SILK synthesis and granule trimming.
+//! SILK, Hybrid and CELT synthesis, mode transitions and granule trimming.
 
 use super.silk.{SilkDecoder, Wideband}
 use super.celt.{CeltDecoder, window}
