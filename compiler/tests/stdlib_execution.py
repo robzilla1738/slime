@@ -105,6 +105,30 @@ class LibraryExecution(unittest.TestCase):
     def test_simd(self):
         self.evaluate("std/simd.slime", ["arbitrary lane count masks shuffles and ordered reductions"])
 
+    def test_reflected_argument_dispatch(self):
+        self.compare("""
+            struct Cell<U> { payload: U }
+            struct Item { code: i32, valid: bool, scale: f32 }
+            fn weight<T>(value: T) -> i32 {
+                comptime for field in Cell<T>.fields {
+                    if field.ty == "i32" { return 100 }
+                    if field.ty == "bool" { return 10 }
+                    if field.ty == "f32" { return 1 }
+                }
+                0
+            }
+            fn total<R>(row: R) -> i32 {
+                let mut score = 0i32
+                comptime for field in R.fields {
+                    score += weight(row.(field))
+                }
+                score
+            }
+            pub fn main() {
+                println(total(Item { code: 4, valid: false, scale: 0.25f32 }))
+            }
+        """, "111\n")
+
     def test_serde(self):
         self.evaluate("std/serde.slime", ["serde comptime eq hash json sql"])
 
