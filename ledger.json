@@ -664,7 +664,7 @@
    "agent": "codex-candidate",
    "branch": "v0.1.0/work/Q10-decide-v0-1-0-on-one-immutable-candidate",
    "since": "2027-01-01T12:00:52Z",
-   "until": "2027-01-02T04:26:09Z",
+   "until": "2027-01-02T04:42:38Z",
    "writes": [
     "Cargo.lock",
     "bench/v008/packages",
@@ -737,6 +737,7 @@
     "runtime/slime-rt-record/test_runtime_policy.c",
     "std/io.slime",
     "std/math.slime",
+    "std/str.slime",
     "test/unused",
     "tools/dist/pack_archive.py",
     "tools/dist/package_toolchain.sh",
