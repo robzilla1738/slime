@@ -18,13 +18,14 @@ struct Context {
     pattern: usize,
     dc: u8,
     delta: bool,
+    nonzero_ref: [bool; 4],
     dx: [u8; 16],
     dy: [u8; 16],
 }
 
 fn empty() -> Context {
     Context { available: false, coded: false, large: false, transform8: false, chroma: false,
-              pattern: 15usize, dc: 0u8, delta: false, dx: [0u8; 16], dy: [0u8; 16] }
+              pattern: 15usize, dc: 0u8, delta: false, nonzero_ref: [false; 4], dx: [0u8; 16], dy: [0u8; 16] }
 }
 
 // Clause 9.3.3.1.1.7 distinguishes sums <=2, 3..32 and >32. Store only
@@ -208,6 +209,28 @@ impl Reader {
             if self.engine.bypass(mut b) { value += 1i32 << bits.to_u32() }
         }
         value
+    }
+
+    // §9.3.3.1.1.6: only whether the neighboring L0 indices exceed zero
+    // matters. Each partition covers an integral number of 8x8 cells.
+    pub fn reference(mut self, mut b: Bits, x: usize, y: usize, w: usize, h: usize) -> usize {
+        let left = if x == 0usize { self.left.nonzero_ref[2usize * y + 1usize] }
+                   else { self.current.nonzero_ref[2usize * y] }
+        let top = if y == 0usize { self.top.nonzero_ref[2usize + x] }
+                  else { self.current.nonzero_ref[x] }
+        let mut ctx = 54usize + number(left) + 2usize * number(top)
+        let mut index = 0usize
+        while self.bin(mut b, ctx) {
+            index += 1usize
+            if index >= 16usize { b.failed = true; return 0usize }
+            ctx = if index == 1usize { 58usize } else { 59usize }
+        }
+        if index > 0usize {
+            for row in y..(y + h) {
+                for col in x..(x + w) { self.current.nonzero_ref[2usize * row + col] = true }
+            }
+        }
+        index
     }
 
     pub fn motion(mut self, mut b: Bits, x: usize, y: usize, width: usize, height: usize) -> (i32, i32) {

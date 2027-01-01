@@ -1,5 +1,5 @@
 //! H.264 Baseline, Main and High, progressive 8-bit 4:2:0 I/P video in Annex B and MP4.
-//! Fixed-resolution pictures with ordered slices and one short-term reference. Output is planar I420.
+//! Fixed-resolution pictures with ordered slices and a sliding short-term reference window. Output is planar I420.
 
 use super.avc_transform.{add8}
 use super.avc_tables.{SCAN8}
@@ -37,6 +37,7 @@ struct Sequence {
     top: usize,
     width: usize,
     height: usize,
+    max_refs: usize,
     frame_bits: u32,
     poc_type: u32,
     poc_bits: u32,
@@ -159,7 +160,7 @@ fn read_sequence(mut b: Bits, limits: MediaLimits) -> Result<Sequence, MediaErro
         return Err(media_err(.LimitExceeded, 0usize, 1407u32))
     }
     Ok(Sequence { profile: profile, id: id, cols: cols, rows: rows, left: left, top: top, width: width, height: height,
-                  frame_bits: frame_bits, poc_type: poc_type, poc_bits: poc_bits, poc_zero: poc_zero })
+                  max_refs: refs.to_usize(), frame_bits: frame_bits, poc_type: poc_type, poc_bits: poc_bits, poc_zero: poc_zero })
 }
 
 fn read_params(mut b: Bits, seq: Sequence) -> Result<PictureParams, MediaError> {
@@ -738,6 +739,7 @@ const TC2: [i32; 52] = [
 ]
 
 struct Reference {
+    number: u32,
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
@@ -745,13 +747,16 @@ struct Reference {
 
 @copy
 struct Motion {
-    // -2 unavailable, -1 intra, 0 previous picture
+    // List index drives motion prediction. The resolved slot identifies the
+    // actual source for deblocking across independently reordered slices.
+    slot: usize,
+    // -2 unavailable, -1 intra, 0..15 L0 list index
     reference: i32,
     x: i32,
     y: i32,
 }
 
-fn vector(reference: i32) -> Motion { Motion { reference: reference, x: 0i32, y: 0i32 } }
+fn vector(reference: i32) -> Motion { Motion { slot: 0usize, reference: reference, x: 0i32, y: 0i32 } }
 
 fn median(a: i32, b: i32, c: i32) -> i32 {
     if a < b { clip(c, a, b) } else { clip(c, b, a) }
@@ -769,29 +774,29 @@ fn zero_skip(m: Motion) -> bool {
 }
 
 fn predict_vector(mvs: [Motion], stride: usize, first: usize, x: i32, y: i32,
-                  width: usize, height: usize, skip: bool) -> Motion {
+                  width: usize, height: usize, skip: bool, reference: i32) -> Motion {
     let a = neighbor(mvs, stride, first, x - 1i32, y)
     let mut b = neighbor(mvs, stride, first, x, y - 1i32)
     if skip && (zero_skip(a) || zero_skip(b)) { return vector(0i32) }
     let mut c = neighbor(mvs, stride, first, x + width.to_i32(), y - 1i32)
     if c.reference == -2i32 { c = neighbor(mvs, stride, first, x - 1i32, y - 1i32) }
     if width == 4usize && height == 2usize {
-        if y % 4i32 == 0i32 && b.reference == 0i32 { return b }
-        if y % 4i32 != 0i32 && a.reference == 0i32 { return a }
+        if y % 4i32 == 0i32 && b.reference == reference { return b }
+        if y % 4i32 != 0i32 && a.reference == reference { return a }
     }
     if width == 2usize && height == 4usize {
-        if x % 4i32 == 0i32 && a.reference == 0i32 { return a }
-        if x % 4i32 != 0i32 && c.reference == 0i32 { return c }
+        if x % 4i32 == 0i32 && a.reference == reference { return a }
+        if x % 4i32 != 0i32 && c.reference == reference { return c }
     }
     if b.reference == -2i32 && c.reference == -2i32 { b = a; c = a }
-    if a.reference == 0i32 && b.reference != 0i32 && c.reference != 0i32 { return a }
-    if b.reference == 0i32 && a.reference != 0i32 && c.reference != 0i32 { return b }
-    if c.reference == 0i32 && a.reference != 0i32 && b.reference != 0i32 { return c }
-    Motion { reference: 0i32, x: median(a.x, b.x, c.x), y: median(a.y, b.y, c.y) }
+    if a.reference == reference && b.reference != reference && c.reference != reference { return a }
+    if b.reference == reference && a.reference != reference && c.reference != reference { return b }
+    if c.reference == reference && a.reference != reference && b.reference != reference { return c }
+    Motion { slot: 0usize, reference: reference, x: median(a.x, b.x, c.x), y: median(a.y, b.y, c.y) }
 }
 
 fn read_motion(mut b: Bits, mut reader: Reader, mut mvs: Vec<Motion>, stride: usize, first: usize,
-               x: usize, y: usize, kind: usize, skip: bool) -> Result<bool, MediaError> {
+               x: usize, y: usize, kind: usize, skip: bool, list: List0) -> Result<bool, MediaError> {
     let mut sub = [0u32; 4]
     let count = if kind == 0usize { 1usize } else if kind <= 2usize { 2usize } else { 4usize }
     if count == 4usize {
@@ -802,6 +807,21 @@ fn read_motion(mut b: Bits, mut reader: Reader, mut mvs: Vec<Motion>, stride: us
     }
     let w = if kind <= 1usize { 4usize } else { 2usize }
     let h = if kind == 0usize || kind == 2usize { 4usize } else { 2usize }
+    // The bitstream carries all reference indices before any MVD. P_8x8ref0
+    // uses the same partition shapes but has no explicit reference indices.
+    let mut indices = [0usize; 4]
+    for k in 0usize..count {
+        if !skip && kind != 4usize && list.count > 1usize {
+            indices[k] = if reader.enabled {
+                reader.reference(mut b, (k * w % 4usize) / 2usize, k * w / 4usize * h / 2usize,
+                                 w / 2usize, h / 2usize)
+            } else if list.count == 2usize { 1usize - b.read(1u32).to_usize() }
+            else { b.ue().to_usize() }
+        }
+        if b.failed || indices[k] >= list.count || list.slots[indices[k]] >= 16usize {
+            return Err(media_err(.InvalidData, b.pos / 8usize, 2007u32))
+        }
+    }
     for k in 0usize..count {
         let base_x = x + (k * w) % 4usize
         let base_y = y + k * w / 4usize * h
@@ -811,7 +831,8 @@ fn read_motion(mut b: Bits, mut reader: Reader, mut mvs: Vec<Motion>, stride: us
         while row < base_y + h {
             let mut col = base_x
             while col < base_x + w {
-                let mut mv = predict_vector(mvs.as_slice(), stride, first, col.to_i32(), row.to_i32(), sw, sh, skip)
+                let mut mv = predict_vector(mvs.as_slice(), stride, first, col.to_i32(), row.to_i32(), sw, sh, skip, indices[k].to_i32())
+                mv.slot = list.slots[indices[k]]
                 if !skip {
                     if reader.enabled {
                         let (dx, dy) = reader.motion(mut b, col % 4usize, row % 4usize, sw, sh)
@@ -912,16 +933,79 @@ fn read_weight(mut b: Bits, shift: u32) -> Result<Weight, MediaError> {
     Ok(Weight { factor: factor, offset: offset, shift: shift, round: (1i32 << shift) / 2i32 })
 }
 
-fn weight_table(mut b: Bits, mut weights: [Weight; 3]) -> Result<(), MediaError> {
-    let luma = b.ue()
-    let chroma = b.ue()
-    if luma > 7u32 || chroma > 7u32 { return Err(media_err(.InvalidHeader, b.pos / 8usize, 2004u32)) }
-    if b.flag() { weights[0usize] = read_weight(mut b, luma)? }
-    if b.flag() {
-        weights[1usize] = read_weight(mut b, chroma)?
-        weights[2usize] = read_weight(mut b, chroma)?
+// List entries are indices into a bounded ring of decoded pictures. Explicit
+// list modification may refer to the same picture with different weights.
+struct List0 {
+    count: usize,
+    slots: [usize; 16],
+    weights: [[Weight; 3]; 16],
+}
+
+fn list0() -> List0 {
+    let unity = Weight { factor: 1i32, offset: 0i32, shift: 0u32, round: 0i32 }
+    List0 { count: 0usize, slots: [16usize; 16], weights: [[unity; 3]; 16] }
+}
+
+impl List0 {
+    fn initialize(mut self, mut b: Bits, seq: Sequence, pps: PictureParams,
+                  refs: [Reference], cursor: usize, frame_num: u32) -> Result<(), MediaError> {
+        let last = if b.flag() { b.ue() } else { pps.l0 }
+        if last >= 16u32 || refs.len() == 0usize || pps.constrained {
+            return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1443u32))
+        }
+        self.count = last.to_usize() + 1usize
+        for i in 0usize..refs.len() {
+            self.slots[i] = (cursor + refs.len() - 1usize - i) % refs.len()
+        }
+        if b.flag() { self.modify(mut b, refs, frame_num, 1u32 << seq.frame_bits)? }
+        if pps.weighted { self.weight_table(mut b)? }
+        Ok(())
     }
-    Ok(())
+
+    // §8.2.4.3.1. PicNum prediction wraps at MaxFrameNum. Insert at the
+    // current position and remove later copies, preserving earlier entries.
+    fn modify(mut self, mut b: Bits, refs: [Reference], current: u32, range: u32) -> Result<(), MediaError> {
+        let mut number = current
+        let mut index = 0usize
+        loop {
+            let op = b.ue()
+            if op == 3u32 { return Ok(()) }
+            if op == 2u32 { return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1443u32)) }
+            let delta = b.ue()
+            if b.failed || op > 1u32 || delta >= range || index >= self.count {
+                return Err(media_err(.InvalidData, b.pos / 8usize, 2008u32))
+            }
+            number = if op == 0u32 { (number + range - delta - 1u32) % range }
+                     else { (number + delta + 1u32) % range }
+            let mut slot = 16usize
+            for i in 0usize..refs.len() {
+                if refs[i].number == number { slot = i; break }
+            }
+            if slot == 16usize { return Err(media_err(.InvalidData, b.pos / 8usize, 2009u32)) }
+            let mut carried = slot
+            for i in index..self.count {
+                let prior = self.slots[i]
+                self.slots[i] = carried
+                if prior == slot { break }
+                carried = prior
+            }
+            index += 1usize
+        }
+    }
+
+    fn weight_table(mut self, mut b: Bits) -> Result<(), MediaError> {
+        let luma = b.ue()
+        let chroma = b.ue()
+        if luma > 7u32 || chroma > 7u32 { return Err(media_err(.InvalidHeader, b.pos / 8usize, 2004u32)) }
+        for i in 0usize..self.count {
+            if b.flag() { self.weights[i][0usize] = read_weight(mut b, luma)? }
+            if b.flag() {
+                self.weights[i][1usize] = read_weight(mut b, chroma)?
+                self.weights[i][2usize] = read_weight(mut b, chroma)?
+            }
+        }
+        Ok(())
+    }
 }
 
 fn compensate(mut plane: Vec<u8>, src: [u8], stride: usize, x: usize, y: usize, mv: Motion, luma_plane: bool, weight: Weight) {
@@ -1015,7 +1099,7 @@ fn boundary_strength(mvs: [Motion], counts: [u8], p: usize, q: usize, external: 
     let b = mvs[q]
     if a.reference < 0i32 || b.reference < 0i32 { return if external { 4u8 } else { 3u8 } }
     if counts[p] != 0u8 || counts[q] != 0u8 { return 2u8 }
-    if distance(a.x, b.x) >= 4i32 || distance(a.y, b.y) >= 4i32 { return 1u8 }
+    if a.slot != b.slot || distance(a.x, b.x) >= 4i32 || distance(a.y, b.y) >= 4i32 { return 1u8 }
     0u8
 }
 
@@ -1101,19 +1185,20 @@ fn new_frame(seq: Sequence) -> Frame {
     }
 }
 
-fn predict_inter(mut frame: Frame, refs: [Reference], x: usize, y: usize, stride: usize, weights: [Weight; 3]) {
+fn predict_inter(mut frame: Frame, refs: [Reference], x: usize, y: usize, stride: usize, list: List0) {
     for k in 0usize..16usize {
         let bx = x + (k % 4usize) * 4usize
         let by = y + (k / 4usize) * 4usize
         let mv = frame.mvs[(by / 4usize) * (stride / 4usize) + bx / 4usize]
-        compensate(mut frame.y_plane, refs[0usize].y.as_slice(), stride, bx, by, mv, true, weights[0usize])
-        compensate(mut frame.u_plane, refs[0usize].u.as_slice(), stride / 2usize, bx / 2usize, by / 2usize, mv, false, weights[1usize])
-        compensate(mut frame.v_plane, refs[0usize].v.as_slice(), stride / 2usize, bx / 2usize, by / 2usize, mv, false, weights[2usize])
+        let weights = list.weights[mv.reference.to_usize()]
+        compensate(mut frame.y_plane, refs[mv.slot].y.as_slice(), stride, bx, by, mv, true, weights[0usize])
+        compensate(mut frame.u_plane, refs[mv.slot].u.as_slice(), stride / 2usize, bx / 2usize, by / 2usize, mv, false, weights[1usize])
+        compensate(mut frame.v_plane, refs[mv.slot].v.as_slice(), stride / 2usize, bx / 2usize, by / 2usize, mv, false, weights[2usize])
     }
 }
 
 fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, refs: [Reference],
-              predictive: bool, expected_number: u32) -> Result<(), MediaError> {
+              cursor: usize, predictive: bool, expected_number: u32) -> Result<(), MediaError> {
     let first = b.ue().to_usize()
     let slice_type = b.ue()
     let expected_type = if predictive { 0u32 } else { 2u32 }
@@ -1135,16 +1220,10 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
         poc = b.se()
         if pps.bottom_poc { delta_poc = b.se() }
     }
-    let unity = Weight { factor: 1i32, offset: 0i32, shift: 0u32, round: 0i32 }
-    let mut weights = [unity; 3]
+    let mut list = list0()
     let mut marking = 0u32
     if predictive {
-        let last = if b.flag() { b.ue() } else { pps.l0 }
-        // Only one short-term reference, with default list order.
-        if refs.len() == 0usize || last != 0u32 || pps.constrained || b.flag() {
-            return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1443u32))
-        }
-        if pps.weighted { weight_table(mut b, mut weights)? }
+        list.initialize(mut b, seq, pps, refs, cursor, frame_num)?
         if b.flag() { return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1443u32)) }
     } else {
         marking = b.read(2u32)
@@ -1209,8 +1288,8 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
         let mut large_parts = false
         intra_modes(mut b, mut reader, mut frame.modes, grid, start, small, transform8, adj)?
         if inter {
-            large_parts = read_motion(mut b, mut reader, mut frame.mvs, grid, first, x / 4usize, y / 4usize, mb_type, skipped)?
-            predict_inter(mut frame, refs, x, y, stride, weights)
+            large_parts = read_motion(mut b, mut reader, mut frame.mvs, grid, first, x / 4usize, y / 4usize, mb_type, skipped, list)?
+            predict_inter(mut frame, refs, x, y, stride, list)
             if skipped {
                 frame.q_y[mb] = qp.to_u8()
                 frame.q_c[mb] = chroma_qp(qp, pps.chroma_offset).to_u8()
@@ -1388,7 +1467,8 @@ fn decode_frames(data: [u8], limits: MediaLimits, single: bool, mut stream: NalS
     let indexed = stream.length_bytes != 0usize
     let frame_bytes = seq.width * seq.height * 3usize / 2usize
     let mut pixels: Vec<u8> = Vec.new()
-    let mut refs: Vec<Reference> = Vec.with_capacity(1usize)
+    let mut refs: Vec<Reference> = Vec.new()
+    let mut cursor = 0usize
     let mut count = 0usize
     let mut number = 0u32
     while count < samples.len() || (!indexed && stream.pos < stream.end) {
@@ -1416,12 +1496,16 @@ fn decode_frames(data: [u8], limits: MediaLimits, single: bool, mut stream: NalS
         if kind != 5u8 && (!predictive || count == 0usize || single) {
             return Err(media_err(.UnsupportedFeature, stream.pos, 1448u32))
         }
-        if !predictive { number = 0u32 }
+        if !predictive {
+            number = 0u32
+            cursor = 0usize
+            refs = Vec.with_capacity(seq.max_refs)
+        }
         let mut frame = new_frame(seq)
-        read_slice(mut first, seq, pps, mut frame, refs.as_slice(), predictive, number)?
+        read_slice(mut first, seq, pps, mut frame, refs.as_slice(), cursor, predictive, number)?
         while frame.filters.len() < seq.cols * seq.rows {
             let mut slice = next_nal(mut stream, data, kind, pps.cabac, config)?
-            read_slice(mut slice, seq, pps, mut frame, refs.as_slice(), predictive, number)?
+            read_slice(mut slice, seq, pps, mut frame, refs.as_slice(), cursor, predictive, number)?
         }
         if indexed {
             while stream.pos < stream.end {
@@ -1434,9 +1518,10 @@ fn decode_frames(data: [u8], limits: MediaLimits, single: bool, mut stream: NalS
         finish_frame(mut frame, seq, mut pixels)?
         number = (frame.number + 1u32) % (1u32 << seq.frame_bits)
         count += 1usize
-        if count < samples.len() || (!indexed && stream.pos < stream.end) {
-            let reference = Reference { y: frame.y_plane, u: frame.u_plane, v: frame.v_plane }
-            if refs.len() == 0usize { refs.push(reference) } else { refs[0usize] = reference }
+        if seq.max_refs > 0usize && (count < samples.len() || (!indexed && stream.pos < stream.end)) {
+            let reference = Reference { number: frame.number, y: frame.y_plane, u: frame.u_plane, v: frame.v_plane }
+            if refs.len() < seq.max_refs { refs.push(reference) } else { refs[cursor] = reference }
+            cursor = (cursor + 1usize) % seq.max_refs
         }
     }
     if count == 0usize { return Err(media_err(.Truncated, stream.pos, 1449u32)) }
@@ -1449,8 +1534,9 @@ pub fn decode_h264_idr(data: [u8], limits: MediaLimits) -> Result<AvcPicture, Me
     Ok(AvcPicture { width: video.width, height: video.height, pixels: video.pixels })
 }
 
-/// Decode an Annex B stream beginning with an IDR. P pictures use one
-/// short-term reference, optionally with explicit prediction weights. Output is tightly packed planar I420.
+/// Decode an Annex B stream beginning with an IDR. P pictures select from a sliding
+/// short-term reference window with optional list reordering and explicit
+/// weights. Output is tightly packed planar I420.
 pub fn decode_h264_video(data: [u8], limits: MediaLimits) -> Result<AvcVideo, MediaError> {
     decode_stream(data, limits, false)
 }
