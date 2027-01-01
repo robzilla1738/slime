@@ -819,12 +819,16 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
     }
 
     pub(crate) fn temp_slot(&mut self, bytes: u32) -> (StackSlot, ClValue) {
+        self.stack_storage(bytes, true)
+    }
+
+    pub(crate) fn stack_storage(&mut self, bytes: u32, statement_only: bool) -> (StackSlot, ClValue) {
         let size = bytes.max(1);
         // A statement completes all reads of its operands, argument buffer
         // and result staging area before control passes to its successor.
         // Simultaneously live operands still require disjoint slots. Shadow
         // memory tracks exact bounds, and suspended calls keep separate state.
-        let reuse = !self.verify_memory && self.coro_layout.is_none();
+        let reuse = statement_only && !self.verify_memory && self.coro_layout.is_none();
         if reuse {
             let index = self.scratch_cursor;
             self.scratch_cursor += 1;

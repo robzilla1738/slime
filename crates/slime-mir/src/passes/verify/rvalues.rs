@@ -299,7 +299,11 @@ pub(crate) fn rvalue_type(module: &Module, func: &Function, rv: &Rvalue, span: c
         Rvalue::TableGet { table, handle } => {
             let (etid, elem_ty) = check_table_place(module, func, table, false)?;
             check_handle_matches(module, handle, func, etid)?;
-            Ok(elem_ty)
+            if module.type_needs_drop(&elem_ty) {
+                Ok(Type::Ref { mutable: false, inner: Box::new(elem_ty) })
+            } else {
+                Ok(elem_ty)
+            }
         }
         Rvalue::TableGetMut { table, handle } => {
             let (etid, elem_ty) = check_table_place(module, func, table, true)?;

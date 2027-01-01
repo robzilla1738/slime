@@ -1,6 +1,38 @@
 use super::*;
 
 impl<'a> MirLowerCtx<'a> {
+    // A value snapshot must reproduce every owned buffer. Never recurse
+    // indefinitely or bit-copy a resource with its own destruction rules.
+    fn snapshot_supported(&self, ty: &Type, path: &mut Vec<Type>) -> bool {
+        if self.module.is_type_copy(ty) {
+            return true;
+        }
+        if path.contains(ty) || self.module.is_type_linear(ty) {
+            return false;
+        }
+        path.push(ty.clone());
+        let supported = match ty {
+            Type::Table(id) => {
+                let table = &self.module.table_types[id.index()];
+                table.buffer.is_some() && self.snapshot_supported(&table.elem_ty, path)
+            }
+            Type::Struct(id) => {
+                !self.module.user_drops.struct_drops.contains_key(id)
+                    && !self.module.shared_structs.contains_key(id)
+                    && !self.module.fat_ptr_structs.contains_key(id)
+                    && self.module.structs[id.index()].fields.iter()
+                        .all(|field| self.snapshot_supported(&field.ty, path))
+            }
+            Type::Tuple(types) => types.iter().all(|t| self.snapshot_supported(t, path)),
+            Type::Enum(id) => !self.module.user_drops.enum_drops.contains_key(id)
+                && self.module.enums[id.index()].variants.iter().flat_map(|v| &v.payload)
+                    .all(|field| self.snapshot_supported(field, path)),
+            _ => false,
+        };
+        path.pop();
+        supported
+    }
+
     fn table_callback(
         &mut self,
         bc: &mut BodyCtx,
@@ -236,7 +268,21 @@ impl<'a> MirLowerCtx<'a> {
                             span,
                         });
                         bc.cur_block = some_bb;
-                        let val_tmp = bc.new_temp(elem, span);
+                        let owned = self.module.type_needs_drop(&elem);
+                        if owned && !self.snapshot_supported(&elem, &mut Vec::new()) {
+                            self.diagnostics.push(
+                                Diagnostic::error("this row cannot be independently copied by table.get")
+                                    .with_code("E0401")
+                                    .with_primary(base.span, "use with_mut to inspect or remove to transfer the row"),
+                            );
+                            return Some(Operand::Const(ConstValue::Unit));
+                        }
+                        let row_ty = if owned {
+                            Type::Ref { mutable: false, inner: Box::new(elem.clone()) }
+                        } else {
+                            elem.clone()
+                        };
+                        let val_tmp = bc.new_temp(row_ty, span);
                         bc.emit(Statement::Assign {
                             place: Place::local(val_tmp),
                             rvalue: Rvalue::TableGet {
@@ -245,7 +291,11 @@ impl<'a> MirLowerCtx<'a> {
                             },
                             span,
                         });
-                        let val_op = self.read_place_op(&bc.func, Place::local(val_tmp));
+                        let val_op = if owned {
+                            self.clone_place(bc, Place::local(val_tmp).deref(), &elem, span)
+                        } else {
+                            self.read_place_op(&bc.func, Place::local(val_tmp))
+                        };
                         bc.emit(Statement::Assign {
                             place: Place::local(out),
                             rvalue: Rvalue::Aggregate {
@@ -257,7 +307,7 @@ impl<'a> MirLowerCtx<'a> {
                             },
                             span,
                         });
-                        bc.func.block_mut(some_bb).set_term(Terminator::Goto(join_bb));
+                        bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(join_bb));
                         bc.cur_block = none_bb;
                         bc.emit(Statement::Assign {
                             place: Place::local(out),

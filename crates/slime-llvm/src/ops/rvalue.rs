@@ -694,6 +694,15 @@ impl<'a> FnEmitter<'a> {
                     tptr,
                     didx
                 );
+                if self.m.type_needs_drop(elem_ty) {
+                    // A structure-of-arrays read needs a contiguous descriptor
+                    // for its fields. Only the table owns the backing handles.
+                    let buf = self.next_tmp();
+                    let ty = llvm_type(self.m, elem_ty);
+                    let _ = writeln!(self.scratch, "  {buf} = alloca {ty}");
+                    let _ = writeln!(self.out, "  store {ty} {res}, ptr {buf}");
+                    return Ok(buf);
+                }
                 Ok(res)
             }
             Rvalue::TableGetMut { table, handle } => {
