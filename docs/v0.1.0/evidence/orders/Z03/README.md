@@ -3246,3 +3246,80 @@ All three lifetime cases and eleven scope cases passed in 1.06 and 2.77 s.
 Builds took 16.48, 7.98 and 7.40 s. Stages two and three matched byte for byte
 in C and executable form. Generated C grew from 3,871,614 to 3,879,777 bytes.
 The binary stayed at 1,306,280 bytes. The earlier size miss remains open.
+
+### Tagged owners, collection views and independent table reads
+
+Proofs f6b83f46, 129fab4f, 1323e7f2, 5e70a231, 3e14512c, 3162d492
+and c4c7c852. Changes 35d211e6, d83740f2, afbd2c28 and 9605909b.
+
+Before the repair, six tagged-value clients leaked two to four allocations
+and map reads leaked two more. A branch returning a view could double free
+the allocation. The checker accepted mutations during live views, owning
+transfers of view payloads and conflicting branch types. The copy, explicit
+clone and scalar table controls already worked. Treating every get as a loan
+also incorrectly blocked a valid retained row snapshot. The full-capacity and
+retain client left four allocations live. A fresh nested arena could have been
+aliased by a shallow copy.
+
+The native backend now visits only the active fields of owned tags and moves
+from guarded payload slots. Both branches of an eager default are evaluated
+once in source order. Loan facts from the checker determine when a projection
+must remain borrowed. Table get clones owned buffers, and removal transfers
+them. Replacement, failed insertion, retaining, clearing and final scope exit
+now release discarded rows. A nested table's arena cannot be duplicated by get.
+
+On macOS 27.3.1 arm64 with Rust 1.100.1, LLVM Clang 23.1.8 and Python 3.15.3,
+SLIME is the 44fc823d release seed and TABLE_SEED the 0f02d33e debug Rust
+oracle. At afbd2c28, 68 focused cases passed in 13.96 s, including the negative
+controls, plus 23 native media and four mobile VM tests.
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/tags/$d; done
+root=target/z03/tags
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+for suite in payload_loans payload_lifetime native_optional_storage wrapped_values native_map_moves native_order_lifetime native_table_lifetime native_maps owned_utf8 copy_bounds text_views; do
+    echo "$suite"
+    python3 -B "compiler/tests/$suite.py"
+done
+"$Z03_SLIMEC" test packages/media/src/lib.slime --json --no-record --backend native --rt compiler/rt/slime_selfhost_rt.c -o "$root/media"
+"$Z03_SLIMEC" test packages/mobile_core/src/lib.slime --json --no-record
+```
+
+With the final table changes, run from a new shell with the same seeds.
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/rows/$d; done
+root=target/z03/rows
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+for suite in owning_rows native_tables table_metrics native_table_lifetime payload_loans payload_lifetime buffer_lifetime; do
+    echo "$suite"
+    python3 -B "compiler/tests/$suite.py"
+done
+```
+
+All 49 targeted cases passed in 15.48 s. The allocator traces ended at zero,
+and snapshots retained the original values after mutation and clear. Both
+bootstraps produced byte-identical C and binaries between stages two and three.
+The second bootstrap took 17.11, 9.70 and 8.23 s. Compared with 2ebce7d2,
+generated C changed from 3,879,777 to 3,962,947 bytes. Executable size grew
+from 1,306,280 to 1,341,096 bytes (+2.67%), above the 1% target. Qualification
+remains open. This does not certify tuple and fixed-array ownership, all loan
+paths, cross-platform behavior or the full package corpus.
