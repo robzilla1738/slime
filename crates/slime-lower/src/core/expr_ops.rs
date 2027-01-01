@@ -475,6 +475,21 @@ impl<'a> MirLowerCtx<'a> {
         let l_chk = self.effective_expr_ty(lhs);
         let r_chk = self.effective_expr_ty(rhs);
         if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+            if let (Some(Ty::VecList(elem)), Some(Ty::VecList(_) | Ty::Array(..) | Ty::Slice(_)))
+                | (Some(Ty::Array(..) | Ty::Slice(_)), Some(Ty::VecList(elem))) =
+                (l_chk.as_ref(), r_chk.as_ref())
+            {
+                // Keep the first loan live across the second evaluation.
+                // Never copy an owning header into an equality temporary.
+                let slice = Ty::Slice(elem.clone());
+                let view = self.lower_checked_ty(&slice);
+                let operands = [lhs, rhs].map(|arg| {
+                    let place = self.slice_source(bc, arg, span);
+                    self.shared_slice_operand(bc, Operand::Copy(place), &view, span)
+                });
+                self.prepare_comparisons(&view, &mut Vec::new());
+                return self.aggregate_eq(bc, operands, &view, Some(&slice), *op == BinaryOp::Eq, span);
+            }
             // Comparing against None only observes the discriminant.
             // Never clone, move or compare the possibly owned payload.
             let none = |expr: &HirExpr| matches!(expr.kind, HirExprKind::Path {
