@@ -147,6 +147,47 @@ class Runtime(unittest.TestCase):
             error = json.loads(run.stdout)["tests"][0]["error"]
             self.assertIn(f"assertion failed at byte {source.index('assert false')}", error)
 
+    def test_match_alternatives(self):
+        self.compare("""
+            enum Packet { Data(i32), Handle(i32, i32), Close }
+            impl Packet {
+                fn from_id(id: i32) -> Packet {
+                    match id {
+                        2 | 4 | 8 => Packet.Handle(0, id),
+                        1 | 3 => Packet.Data(2 * id),
+                        _ => Packet.Close,
+                    }
+                }
+            }
+            fn amount(pkt: Packet) -> i32 {
+                match pkt {
+                    Packet.Data(x) | Packet.Handle(_, x) => x,
+                    Packet.Close => -1,
+                }
+            }
+            pub fn main() {
+                println(amount(Packet.from_id(4)))
+                println(amount(Packet.from_id(3)))
+                println(amount(Packet.from_id(7)))
+            }
+        """, "4\n6\n-1\n")
+
+    def test_conditional_binding(self):
+        self.compare("""
+            pub fn main() {
+                let n = 17
+                let item: Option<(i32, i32)> = Some((3,4))
+                if let Some((n, 4)) = item { println(n) }
+                if let Some((n, 5)) = item { println(n) }
+                println(n)
+                let mut values: Vec<i32> = Vec.new()
+                values.push(8)
+                values.push(12)
+                while let Some(n) = values.pop() { println(n) }
+                println(n)
+            }
+        """, "3\n17\n12\n8\n17\n")
+
     def vm_test(self, file, wanted):
         for key in ("SLIME", "Z03_SLIMEC"):
             with self.subTest(compiler=key, file=file):
