@@ -328,13 +328,19 @@ fn beginner_book_rust_blood_guides_and_reference_are_checked_in_ci() {
         !ref_md.contains("all 149 compiler error codes"),
         "reference.md must disclose uncataloged codes"
     );
+    assert!(
+        ref_md.contains("../spec/generated/stdlib-and-packages.md"),
+        "reference.md must link to generated stdlib catalog"
+    );
+    let stdlib_gen = fs::read_to_string(repo.join("docs/spec/generated/stdlib-and-packages.md"))
+        .expect("stdlib-and-packages.md");
     for entry in fs::read_dir(repo.join("std")).expect("read std/") {
         let p = entry.expect("std entry").path();
         if p.extension().and_then(|e| e.to_str()) == Some("slime") {
             let mod_name = p.file_stem().and_then(|s| s.to_str()).expect("stem");
             assert!(
-                ref_md.contains(&format!("`std.{mod_name}`")),
-                "reference.md missing std.{mod_name}"
+                stdlib_gen.contains(&format!("`std.{mod_name}`")),
+                "docs/spec/generated/stdlib-and-packages.md missing std.{mod_name}"
             );
         }
     }
