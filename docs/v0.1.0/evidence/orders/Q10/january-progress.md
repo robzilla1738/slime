@@ -975,3 +975,50 @@ cargo clippy --offline --locked -p slime-port --all-targets -- -D warnings
 python3 -B docs/v0.1.0/feature_progress.py --check
 python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 ```
+
+## 300 top-level libraries and compiler checks
+
+Through 1c6741bc the [inventory](../Q06/inventory300.md) covers 300
+top-level libraries plus eight nested manifests. Two independent
+runs agreed byte for byte on the strict audit. 1de230ff, f0151ddf,
+9acd50da and 1c001f34 each include two external-client reviews.
+
+- 740ea48f and d28bfea2 cover constant rows and the [Blood
+  reader](../Z02/README.md). Independent review found a signed-byte
+  range overflowing while computing capacity. The repaired translation
+  produced all 240 bytes on VM and JIT. All 77 linked cases passed.
+  [JIT limits](jit-step-budget.md) at 667934cf now cover tests, workers
+  and lock callbacks. Function budgets are separate.
+- [Media](../D09/README.md) at 27c69da1, 4fce9209 and 87935e40 includes
+  paired weights, fractional movie timestamps, empty edits, companded
+  WAV and two ADPCM formats. Independent tests include 25 seeks on
+  30000/1001 video and padded telephony clips with known signed samples.
+- c35a8f4c and 7f1ca47d add UTF-8 backing storage and local module
+  lookup to the self-hosted compiler. cc520426 corrects narrow summation
+  and packed strides. See [reduction proof](../Z03/reduction-seed.md).
+
+Use the engine and media builds from the linked checks, the pinned
+Blood 0.0.27 binary, and a fresh output directory. These local checks
+supplement the earlier combined checks. No hosted platform result
+or candidate qualification is asserted.
+
+```sh
+python3 -B bench/v008/packages/tests/test_review_inventory300_docs.py
+python3 -B packages/media/tests/review_avc_paired.py "$MCLI"
+python3 -B packages/media/tests/review_fractional_movie.py "$MCLI"
+python3 -B packages/media/tests/review_wave_pause.py "$MCLI"
+python3 -B compiler/tests/review_utf8_storage.py "$SLIME_BIN" "$Z03_SLIMEC"
+python3 -B compiler/tests/review_sibling_call.py "$SLIME_BIN" "$Z03_SLIMEC"
+python3 -B crates/slime-cli/tests/review_worker_limits.py "$SLIME_BIN"
+cargo test --offline --locked -p slime-lower --test review_const_groups --test review_signed_rows --test reduction_width --test fork_packed -- --test-threads=1
+cargo test --offline --locked -p slime-port --test z02_linked_packages blood_
+mkdir -p "$OUT/ranges"
+echo 'Package { name:"ranges", src:".", caps:[] }' >"$OUT/ranges/package.blood"
+cp crates/slime-port/tests/review_ranges.blood "$OUT/ranges/"
+(cd "$OUT/ranges" && "$BLOOD_BIN" test --offline)
+"$PORT" pkg blood "$OUT/ranges" -o "$OUT/translated" --json
+"$SLIME_BIN" test "$OUT/translated" --offline --no-record
+"$SLIME_BIN" test "$OUT/translated" --offline --no-record --backend jit
+python3 -B docs/v0.1.0/feature_progress.py --check
+python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+```

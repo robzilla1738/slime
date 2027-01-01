@@ -6,9 +6,15 @@
 
 [Staging evidence and reproduction](evidence/orders/Q10/january-progress.md) · [Current status](HANDOFF.md)
 
-At d29cef04 the staging branch has 245 top-level packages. The
-audit includes 253 manifests of which 247 need no grants. Keep the
-55 additional libraries and outside-project checks open. Stages two
+The [300-library audit](evidence/orders/Q06/inventory300.md) passed
+locally at 1c001f34, including 296 grant-free libraries. Review older
+packages for independent client coverage and keep per-target growth,
+fuzzing, compatibility, downgrade and five permitted outside projects
+open. The MP4 movie clock driver grew by 49,840 bytes (1.13%) over
+9ba48241. WAV changes added 16,816 bytes to the driver. Recheck
+guarded binaries against the last qualified build.
+
+Stages two
 and three matched at 1,069,928 bytes, up 4.97% from 1,019,224 bytes.
 Keep the 1% size limit against the last qualified build.
 

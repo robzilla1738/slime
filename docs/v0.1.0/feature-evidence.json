@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "59417f123bf2a6b08bfbb7999d8fe0f2a5f21fe3",
-    "note": "Live WebM, AV1 segments, HEVC matrices and multiple slices passed focused checks. Decoder campaigns cover 27 selectors. Additional profiles, full fuzz counts, official suites and hardware remain.",
+    "commit": "87935e403af5e1815ec8286c75c23a1146c13d16",
+    "note": "AVC weighting, MP4 movie seeks and four more WAV formats passed focused checks. High bit depths, broader profiles, official suites, high-volume fuzz and hardware proof remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -234,8 +234,8 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "7b409b49baf3aae572584bf19e5ef4d8dd5809d1",
-    "note": "245 top-level packages. The audit covered 253 manifests including 247 grant-free, 252 imports and 517 tests. 55 packages, external project proofs and qualification remain.",
+    "commit": "1c6741bc6cba2c5a0e6ef9b1b2340ade735b0a71",
+    "note": "300 top-level libraries, 296 grant-free, 300 separate offline imports and 618 tests passed. The 308-manifest audit reproduced independently. Older-package review coverage, per-target checks and five external projects remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "d29cef04341328d9923e74d505ebf3c8c6d461b7",
-    "note": "200 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "1c6741bc6cba2c5a0e6ef9b1b2340ade735b0a71",
+    "note": "214 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -486,14 +486,14 @@
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "1a4ec290bd7279dfd34204f1567ef06b99dfb099",
-    "note": "11 of 20 Blood packages passed including Bitmap. Compact vector headers reduced its 148 KiB case to 52 KiB without delaying allocation. Diff, other packages and language migrations remain.",
+    "commit": "d28bfea25ee43d84dc4bfbf936805899d7218a31",
+    "note": "11 of 20 Blood packages passed. All 23 Diff files translate and 77 linked cases pass, including signed bounds. Diff execution, function budgets, handles and other migrations remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "54e49460676077868eb75543374c556052d95fcb",
-    "note": "131/131 standard tests passed in VM and native builds. Local dependencies, visibility, shift methods and multiline continuations passed focused checks. Bootstrap matches at 1069928 bytes. Full package results and qualification remain open.",
+    "commit": "7f1ca47dc7c9af74efb272df8c4577c8772436d8",
+    "note": "131/131 standard tests passed in VM and native builds. Independent UTF-8 storage and sibling import clients passed. Seed reductions and packed disjoint writes agree on four engines. Full packages, bootstrap and qualification remain.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
