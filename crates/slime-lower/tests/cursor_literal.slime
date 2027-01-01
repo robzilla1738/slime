@@ -1,0 +1,35 @@
+@copy
+view struct Cursor { bytes: [u8], pos: u64 }
+
+fn position(data: [u8], n: u64, mut end: u64) -> Result<(), u64> {
+    if n >= data.len().to_u64() { return Err(n) }
+    end = n + 1u64
+    Ok(())
+}
+
+impl Cursor {
+    fn new(bytes: [u8], limit: u64) -> Result<Cursor, u64> from bytes {
+        if bytes.len().to_u64() > limit { return Err(limit) }
+        Ok(Cursor { bytes: bytes, pos: 0u64 })
+    }
+    fn seek(mut self, value: u64) { self.pos = value }
+    fn advance(mut self) -> Result<(), u64> {
+        let mut n = 0
+        position(self.bytes, self.pos, mut n)?
+        self.seek(n)
+        position(self.bytes, self.pos, mut n)?
+        self.seek(n)
+        Ok(())
+    }
+}
+
+pub fn main() -> i32 {
+    let mut r = Cursor.new([9u8, 8u8, 7u8, 6u8, 5u8], 8u64).unwrap()
+    let mut other = r
+    r.advance().unwrap()
+    r.advance().unwrap()
+    other.advance().unwrap()
+    if r.pos != 4u64 || other.pos != 2u64 { return 1i32 }
+    if r.bytes[4usize] != 5u8 { return 2i32 }
+    0i32
+}

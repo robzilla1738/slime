@@ -45,3 +45,26 @@ reject(cursor + """fn bad() -> Cursor {
     b
 }""", {"E0409", "E0401", "E0408", "E0410"})
 
+reject(cursor + """fn start(bytes: [u8]) -> Cursor from bytes {
+    Cursor {bytes: bytes, pos: 0usize}
+}
+fn bad(other: [u8]) -> Cursor from other {
+    let c = start([42u8])
+    c
+}""", {"E0409"})
+for param in ["take b: Blob", "unused: str"]:
+    init = "" if param.startswith("take") else 'let b = Blob.Text(String.from("short"))'
+    reject(f"""enum Blob {{ Text(String), Empty }}
+fn bad({param}) -> str {{
+    {init}
+    match b {{ .Text(s) => s.as_str(), _ => "" }}
+}}""", {"E0409"})
+reject(cursor + """impl Cursor {
+    fn new(bytes: [u8]) -> Cursor from bytes {
+        Cursor {bytes: bytes, pos: 0usize}
+    }
+}
+fn bad(other: [u8]) -> Cursor from other {
+    let c = Cursor.new([42u8])
+    c
+}""", {"E0409"})

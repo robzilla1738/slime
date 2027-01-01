@@ -336,7 +336,7 @@ impl Checker<'_> {
                     && matches!(
                         &base.kind,
                         HirExprKind::Path {
-                            res: Resolution::Builtin(_) | Resolution::Def(_),
+                            res: Resolution::Builtin(_),
                             ..
                         }
                     )
