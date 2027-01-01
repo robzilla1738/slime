@@ -3084,3 +3084,45 @@ test "typed sorting within windows and writes preserving neighbors" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_owned_arms() {
+    let source = r#"namespace owned_arms
+pub enum Slot { Empty, Filled { values:Vec<u32> } }
+pub enum ReadError { Missing { key:u32 }, Closed }
+pub fn extend(move data:Slot, enabled:bool) -> Slot {
+    match move data {
+        .Filled { values } => match enabled {
+            true => { values.push(7u32); Slot.Filled { values:values } },
+            false => Slot.Filled { values:values },
+        },
+        .Empty => .Empty,
+    }
+}
+pub fn fetch(key:u32) -> u32 fails { ReadError } {
+    if key == 0u32 { fail ReadError.Missing {key:key} }
+    key
+}
+test "consume a payload once and catch bare block errors" {
+    let a:Vec<u32> = Vec.filled<u32>(1u64,4u32)
+    let result = extend(Slot.Filled {values:a},true)
+    assert match result { .Filled { values } => values[1] == 7u32, _ => false }
+    let hit = { let _ = fetch(0u32)?; false } catch {
+        ReadError.Missing { key } => key == 0u32,
+        other => fail other,
+    }
+    assert hit
+}
+"#;
+    let dir = source_tree(
+        "owned_arms",
+        &[
+            ("package.blood", "Package { name: \"owned_arms\", caps: [] }\n"),
+            ("owned_arms.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
