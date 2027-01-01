@@ -532,3 +532,36 @@ Generic function specialization, imported schema expansion, attribute
 and layout metadata, full parallel reduction execution, mutable slice
 aliases, full corpus execution, matching each Rust stage and all backend
 and cross-platform proofs remain open. No Z03 completion claim.
+
+### January 1 returned projection case
+
+Proofs `1312b7f4` and `33986f1c` exposed rejection of disjoint indexed
+places and the missing main result in both self-hosted execution paths.
+Fixes `2481545e` and `c704a5ed` compare the full path, normalize literal
+indices across radices, reload shared parents on writeback and honor
+the root main return type. The original reviewer case now prints 49
+on all three engines. Equal indices, potentially equal dynamic indices,
+repeated fields and parent-child overlaps stay rejected.
+
+Same machine, tools and seed. PREVIOUS names the `d3c4f05f` compiler.
+
+```sh
+"$SLIME" check compiler/src/main.slime
+mkdir -p target/z03/checked/s2 target/z03/checked/s3
+"$PREVIOUS" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o target/z03/main_result
+export Z03_SLIMEC="$PWD/target/z03/main_result"
+python3 -B -m unittest compiler/tests/copy_bounds.py compiler/tests/mutable_places.py compiler/tests/checked_access.py
+time "$Z03_SLIMEC" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o target/z03/checked/s2/slimec
+time target/z03/checked/s2/slimec build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o target/z03/checked/s3/slimec
+cmp target/z03/checked/s2/slimec.c target/z03/checked/s3/slimec.c
+cmp target/z03/checked/s2/slimec target/z03/checked/s3/slimec
+shasum -a 256 target/z03/checked/s2/slimec target/z03/checked/s2/slimec.c
+```
+
+All 38 focused tests passed in 8.070 s. Consecutive same-name builds
+took 2.419 and 2.540 s and matched exactly. Different output basenames
+gave identical C but differing Mach-O files. The 509,080 byte binary
+SHA-256 was `9d7378b4e3a04e0e6365919c876a4b34103d12677a6d5bf8c416d34a81c6480b`
+and 1,366,164 byte source SHA-256 was
+`03b12123acfdda8db3c438fe67dd7d6f4171850f82103a6ef12203bcccf4c5eb`.
+The size increase, non-scalar entry results and prior open work remain.
