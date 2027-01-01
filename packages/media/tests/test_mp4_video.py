@@ -33,6 +33,35 @@ def wide_offsets(data):
     return data[:pos] + b"co64" + data[pos + 4:payload] + entries + data[payload + count * 4:]
 
 
+def shorten_prefix(data, width):
+    # One chunk of samples before moov. Strip optional SEI so the small
+    # solid-color control fits in a single length byte.
+    mdat = data.index(b"mdat")
+    sizes = data.index(b"stsz")
+    config = data.index(b"avcC")
+    assert data.index(b"moov") > mdat and word(data, sizes + 8) == 0
+    assert word(data, data.index(b"stco") + 8) == 1
+    assert word(data, data.index(b"stco") + 12) == mdat + 4
+    start = mdat + 4
+    payload = bytearray()
+    for i in range(word(data, sizes + 12)):
+        offset = sizes + 16 + i * 4
+        end = start + word(data, offset)
+        previous = len(payload)
+        while start < end:
+            length = word(data, start)
+            start += 4
+            if data[start] & 31 != 6:
+                payload.extend(length.to_bytes(width, "big"))
+                payload.extend(data[start:start + length])
+            start += length
+        assert start == end and len(payload) > previous
+        data = replace(data, offset, be(len(payload) - previous))
+    assert start == mdat - 4 + word(data, mdat - 4)
+    data = replace(data, config + 8, bytes([251 + width]))
+    return data[:mdat - 4] + be(len(payload) + 8) + b"mdat" + payload + data[start:]
+
+
 def compare(cli, source, command, expected):
     output = source.with_suffix(".yuv")
     result = decode(cli, source, output, command)
@@ -65,6 +94,16 @@ def exercise(cli, root):
     wide = root / "wide.mp4"
     wide.write_bytes(wide_offsets(compact))
     compare(cli, wide, "mp4-h264", expected)
+    narrow = root / "narrow.mp4"
+    narrow.write_bytes(shorten_prefix(compact, 2))
+    compare(cli, narrow, "mp4-h264", expected)
+    tiny = root / "tiny.mp4"
+    ffmpeg("-f", "lavfi", "-i", "color=blue:size=16x16", "-frames:v", "4", "-c:v",
+           "libx264", "-profile:v", "baseline", "-x264-params", "ref=1", tiny)
+    tiny_reference = ffmpeg("-i", tiny, "-f", "rawvideo", "-")
+    assert len(tiny_reference) == 4 * 16 * 16 * 3 // 2
+    narrow.write_bytes(shorten_prefix(tiny.read_bytes(), 1))
+    compare(cli, narrow, "mp4-h264", tiny_reference)
     bad = root / "invalid.mp4"
     target = bad.with_suffix(".yuv")
     target.write_bytes(b"prior output")

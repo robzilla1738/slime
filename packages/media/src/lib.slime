@@ -8,6 +8,7 @@ pub mod png
 pub mod jpeg
 pub mod webp
 mod ivf
+mod mp4
 pub mod vp8
 mod vp9_tables
 mod vp9_transform

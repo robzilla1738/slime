@@ -1,6 +1,7 @@
 //! AV1 keyframe streams and reduced still pictures with 8-bit intra reconstruction.
 //! Adaptive CDFs and filter tables from AV1 Specification sections 8-9.
 //! https://aomediacodec.github.io/av1-spec/
+use super.mp4.{av1_track}
 use super.ivf.{Ivf}
 use super.av1_motion.{Field, Motion}
 use super.av1_tables.{
@@ -2728,4 +2729,16 @@ pub fn decode_av1_ivf(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, 
         packets.push(Av1Packet { start: start, end: end })
     }
     decode_av1_packets(data, packets.as_slice(), track.width, track.height, None, limits)
+}
+
+/// Decode the first self-contained av01 track in sample order.
+pub fn decode_mp4_av1(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
+    let track = av1_track(data, limits)?
+    let config = Av1Packet { start: track.config.start, end: track.config.end }
+    let mut packets: Vec<Av1Packet> = Vec.new()
+    for i in 0usize..track.samples.len() {
+        let sample = track.samples[i]
+        packets.push(Av1Packet { start: sample.start, end: sample.end })
+    }
+    decode_av1_packets(data, packets.as_slice(), track.width, track.height, Some(config), limits)
 }

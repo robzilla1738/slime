@@ -3,8 +3,11 @@
 //! - MP4 / ISOBMFF (`ftyp`, `moov`, `mvhd`, `trak`, `tkhd`, `mdia`, `mdhd`, `hdlr`, `stbl`)
 //! - WebM / Matroska (`EBML` VINT, `Segment`, `Info`, `Tracks`, `Cluster`, `SimpleBlock`)
 //! - AVI / RIFF (`avih`, `strl`/`strh`, `movi`, `idx1`)
-//! VP8, VP9 and AV1 video decoding for WebM. Other video codecs are probe-only.
+//! VP8, VP9 and AV1 video decoding for WebM. AVC and AV1 decoding for MP4.
 
+pub use super.h264.{decode_mp4_h264}
+pub use super.av1.{decode_mp4_av1}
+use super.mp4.{mp4_box}
 use super.av1.{Av1Packet, Av1Still, decode_av1_packets}
 use super.vp9.{Vp9Packet, Vp9Video, decode_vp9_packets}
 use super.vp8.{Vp8Packet, Vp8Video, decode_vp8_packets}
@@ -42,30 +45,6 @@ pub struct VideoInfo {
     pub sample_count: u64,
     pub cluster_count: usize,
     pub tracks: Vec<VideoTrackInfo>,
-}
-
-fn mp4_box(data: [u8], pos: usize, limit_end: usize) -> Result<(usize, usize, usize), MediaError> {
-    if limit_end.saturating_sub(pos) < 8usize {
-        return Err(media_err(.Truncated, pos, 1200u32))
-    }
-    let sz32 = read_u32_be(data, pos)?
-    if sz32 == 1u32 {
-        if limit_end.saturating_sub(pos) < 16usize {
-            return Err(media_err(.Truncated, pos, 1201u32))
-        }
-        let sz64 = read_u64_be(data, pos + 8usize)?
-        if sz64 < 16u64 || sz64 > (limit_end - pos).to_u64() {
-            return Err(media_err(.InvalidHeader, pos, 1202u32))
-        }
-        return Ok((pos + 16usize, pos + sz64.to_usize(), pos + 4usize))
-    }
-    if sz32 == 0u32 {
-        return Ok((pos + 8usize, limit_end, pos + 4usize))
-    }
-    if sz32 < 8u32 || sz32.to_usize() > limit_end.saturating_sub(pos) {
-        return Err(media_err(.InvalidHeader, pos, 1203u32))
-    }
-    Ok((pos + 8usize, pos + sz32.to_usize(), pos + 4usize))
 }
 
 fn walk_mp4(
