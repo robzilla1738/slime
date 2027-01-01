@@ -92,7 +92,60 @@ impl Span {
     }
 }
 
+const TKHD: u32 = 0x746b6864u32
+const TREX: u32 = 0x74726578u32
+const MFHD: u32 = 0x6d666864u32
+const TRAF: u32 = 0x74726166u32
+const TFHD: u32 = 0x74666864u32
+const TRUN: u32 = 0x7472756eu32
+const SENC: u32 = 0x73656e63u32
+
+@copy
+struct Fragment {
+    origin: usize,
+    body: Span,
+}
+
+@copy
+struct Defaults {
+    id: u32,
+    description: u32,
+    size: usize,
+}
+
+@copy
+struct RunHeader {
+    selected: bool,
+    empty: bool,
+    base: usize,
+    size: usize,
+}
+
+fn track_id(data: [u8], header: Span) -> Result<u32, MediaError> {
+    header.require(16usize)?
+    let version = data[header.start]
+    if version > 1u8 { return Err(media_err(.UnsupportedFeature, header.start, 1930u32)) }
+    let offset = if version == 1u8 { 20usize } else { 12usize }
+    header.require(offset + 4usize)?
+    let id = read_u32_be(data, header.start + offset)?
+    if id == 0u32 { return Err(media_err(.InvalidHeader, header.start, 1931u32)) }
+    Ok(id)
+}
+
+fn run_offset(data: [u8], pos: usize, base: usize) -> Result<usize, MediaError> {
+    // data_offset is signed even for version zero.
+    let raw = read_u32_be(data, pos)?.to_u64()
+    if raw >= 2147483648u64 {
+        let back = 4294967296u64 - raw
+        if back > base.to_u64() { return Err(media_err(.InvalidData, pos, 1932u32)) }
+        return Ok(base - back.to_usize())
+    }
+    if raw > (data.len() - base).to_u64() { return Err(media_err(.InvalidData, pos, 1933u32)) }
+    Ok(base + raw.to_usize())
+}
+
 pub struct Track {
+    id: u32,
     pub width: u32,
     pub height: u32,
     pub config: Span,
@@ -154,8 +207,17 @@ impl Reader {
     }
 
     fn track(mut self, data: [u8], trak: Span, wanted: u32) -> Result<Option<Track>, MediaError> {
-        let mdia = self.child(data, trak, 2usize, MDIA)?
-        let mut rest = mdia
+        let mut rest = trak
+        let mut media: Option<Span> = None
+        let mut header: Option<Span> = None
+        while rest.start < rest.end {
+            let (kind, item) = self.next(data, rest, 2usize)?
+            if kind == MDIA { media = once(media, item)? }
+            if kind == TKHD { header = once(header, item)? }
+            rest.start = item.end
+        }
+        let mdia = required(media, trak.start)?
+        rest = mdia
         let mut handler: Option<Span> = None
         let mut container: Option<Span> = None
         while rest.start < rest.end {
@@ -210,9 +272,27 @@ impl Reader {
         validate_image_rgba_bytes(w, h, self.limits, entry.start)?
         let tag = if codec == AVC1 { AVCC } else if codec == AV01 { AV1C } else { HVCC }
         let config = self.child(data, entry.suffix(78usize)?, 7usize, tag)?
-        let samples = self.index(data, required(offsets, stbl.start)?, wide,
-                                 required(runs, stbl.start)?, required(sizes, stbl.start)?)?
-        Ok(Some(Track { width: w, height: h, in_band: codec == HEV1, config: config, samples: samples }))
+        let offsets_box = required(offsets, stbl.start)?
+        let runs_box = required(runs, stbl.start)?
+        let sizes_box = required(sizes, stbl.start)?
+        sizes_box.full(data, 12usize)?
+        let mut samples: Vec<Span> = Vec.new()
+        if read_u32_be(data, sizes_box.start + 8usize)? == 0u32 {
+            offsets_box.full(data, 8usize)?
+            runs_box.full(data, 8usize)?
+            if sizes_box.size() != 12usize || offsets_box.size() != 8usize || runs_box.size() != 8usize ||
+               read_u32_be(data, offsets_box.start + 4usize)? != 0u32 ||
+               read_u32_be(data, runs_box.start + 4usize)? != 0u32 {
+                return Err(media_err(.InvalidHeader, stbl.start, 1954u32))
+            }
+        } else {
+            samples = self.index(data, offsets_box, wide, runs_box, sizes_box)?
+        }
+        let id = match header {
+            Some(value) => track_id(data, value)?,
+            None => 0u32,
+        }
+        Ok(Some(Track { id: id, width: w, height: h, in_band: codec == HEV1, config: config, samples: samples }))
     }
 
     fn index(self, data: [u8], offsets: Span, wide: bool, runs: Span, sizes: Span) -> Result<Vec<Span>, MediaError> {
@@ -280,32 +360,237 @@ impl Reader {
         Ok(samples)
     }
 
+    fn defaults(mut self, data: [u8], mvex: Span) -> Result<Vec<Defaults>, MediaError> {
+        let mut result: Vec<Defaults> = Vec.new()
+        let mut rest = mvex
+        while rest.start < rest.end {
+            let (kind, item) = self.next(data, rest, 2usize)?
+            if kind == TREX {
+                item.full(data, 24usize)?
+                let id = read_u32_be(data, item.start + 4usize)?
+                let entry = read_u32_be(data, item.start + 8usize)?
+                let size = read_u32_be(data, item.start + 16usize)?.to_usize()
+                if item.size() != 24usize || id == 0u32 || entry == 0u32 {
+                    return Err(media_err(.InvalidHeader, item.start, 1934u32))
+                }
+                result.push(Defaults { id: id, description: entry, size: size })
+            }
+            rest.start = item.end
+        }
+        Ok(result)
+    }
+
+    // A track may inherit its base offset from the preceding track fragment.
+    // Resolve defaults even for audio so its runs establish the correct end.
+    fn header(mut self, data: [u8], item: Span, defaults: [Defaults], wanted: u32,
+              origin: usize, inherited: usize) -> Result<RunHeader, MediaError> {
+        item.require(8usize)?
+        let flags = read_u32_be(data, item.start)?
+        let id = read_u32_be(data, item.start + 4usize)?
+        if flags & 0x03003bu32 != flags || flags & 0x020001u32 == 0x020001u32 {
+            return Err(media_err(.UnsupportedFeature, item.start, 1935u32))
+        }
+        // Bound the total lookup work across the movie as well as the number of boxes.
+        if defaults.len() > self.remaining { return Err(media_err(.LimitExceeded, item.start, 1936u32)) }
+        self.remaining -= defaults.len()
+        let mut description = 0u32
+        let mut size = 0usize
+        for i in 0usize..defaults.len() {
+            if defaults[i].id == id {
+                if description != 0u32 { return Err(media_err(.InvalidData, item.start, 1937u32)) }
+                description = defaults[i].description
+                size = defaults[i].size
+            }
+        }
+        if description == 0u32 { return Err(media_err(.InvalidData, item.start, 1938u32)) }
+        let mut base = if flags & 0x020000u32 != 0u32 { origin } else { inherited }
+        let mut fields = item.suffix(8usize)?
+        if flags & 1u32 != 0u32 {
+            fields.require(8usize)?
+            let explicit = read_u64_be(data, fields.start)?
+            if explicit > data.len().to_u64() { return Err(media_err(.InvalidData, fields.start, 1939u32)) }
+            base = explicit.to_usize()
+            fields = fields.suffix(8usize)?
+        }
+        if flags & 2u32 != 0u32 {
+            fields.require(4usize)?
+            description = read_u32_be(data, fields.start)?
+            fields = fields.suffix(4usize)?
+        }
+        if flags & 8u32 != 0u32 { fields = fields.suffix(4usize)? }
+        if flags & 16u32 != 0u32 {
+            fields.require(4usize)?
+            size = read_u32_be(data, fields.start)?.to_usize()
+            fields = fields.suffix(4usize)?
+        }
+        if flags & 32u32 != 0u32 { fields = fields.suffix(4usize)? }
+        if fields.size() != 0usize || description == 0u32 || (id == wanted && description != 1u32) {
+            return Err(media_err(.InvalidData, fields.start, 1940u32))
+        }
+        Ok(RunHeader { selected: id == wanted, empty: flags & 65536u32 != 0u32,
+                       base: base, size: size })
+    }
+
+    fn payload_end(self, start: usize) -> Result<usize, MediaError> {
+        let mut low = 0usize
+        let mut high = self.media.len()
+        while low < high {
+            let mid = low + (high - low) / 2usize
+            if self.media[mid].end <= start { low = mid + 1usize } else { high = mid }
+        }
+        if low == self.media.len() || self.media[low].start > start {
+            return Err(media_err(.InvalidData, start, 1941u32))
+        }
+        Ok(self.media[low].end)
+    }
+
+    fn run(self, data: [u8], item: Span, header: RunHeader, previous: usize,
+           mut samples: Vec<Span>) -> Result<usize, MediaError> {
+        item.require(8usize)?
+        let flags = read_u32_be(data, item.start)?
+        let count = read_u32_be(data, item.start + 4usize)?.to_usize()
+        if flags & 0x01000f05u32 != flags || flags & 0x404u32 == 0x404u32 ||
+           (header.empty && count != 0usize) {
+            return Err(media_err(.InvalidHeader, item.start, 1942u32))
+        }
+        let mut fields = item.suffix(8usize)?
+        let mut start = previous
+        if flags & 1u32 != 0u32 {
+            fields.require(4usize)?
+            start = run_offset(data, fields.start, header.base)?
+            fields = fields.suffix(4usize)?
+        }
+        if flags & 4u32 != 0u32 { fields = fields.suffix(4usize)? }
+        let duration = if flags & 256u32 != 0u32 { 4usize } else { 0usize }
+        let sized = flags & 512u32 != 0u32
+        let mut stride = duration
+        if sized { stride += 4usize }
+        if flags & 1024u32 != 0u32 { stride += 4usize }
+        if flags & 2048u32 != 0u32 { stride += 4usize }
+        if fields.size().to_u64() != stride.to_u64() * count.to_u64() {
+            return Err(media_err(.InvalidHeader, fields.start, 1943u32))
+        }
+        if count == 0usize { return Ok(start) }
+        let end = self.payload_end(start)?
+        if header.selected {
+            let limit = self.limits.max_frames.min(self.limits.max_chunks)
+            if count > limit.saturating_sub(samples.len()) {
+                return Err(media_err(.LimitExceeded, item.start, 1944u32))
+            }
+            if !samples.is_empty() && start < samples[samples.len() - 1usize].end {
+                return Err(media_err(.InvalidData, item.start, 1945u32))
+            }
+        } else if !sized {
+            // An unselected constant-size run can have a very large declared count.
+            let extent = header.size.to_u64() * count.to_u64()
+            if extent > (end - start).to_u64() { return Err(media_err(.InvalidData, start, 1946u32)) }
+            return Ok(start + extent.to_usize())
+        }
+        for i in 0usize..count {
+            let size = if sized {
+                read_u32_be(data, fields.start + i * stride + duration)?.to_usize()
+            } else { header.size }
+            if size > end - start || (size == 0usize && header.selected) {
+                return Err(media_err(.InvalidData, start, 1947u32))
+            }
+            if header.selected { samples.push(Span { start: start, end: start + size }) }
+            start += size
+        }
+        Ok(start)
+    }
+
+    fn fragment(mut self, data: [u8], fragment: Fragment, defaults: [Defaults],
+                mut track: Track) -> Result<u32, MediaError> {
+        let mut rest = fragment.body
+        let mut sequence: Option<Span> = None
+        let mut cursor = fragment.origin
+        let mut found = false
+        while rest.start < rest.end {
+            let (kind, item) = self.next(data, rest, 1usize)?
+            if kind == MFHD { sequence = once(sequence, item)? }
+            if kind == TRAF {
+                found = true
+                let mut children = item
+                let mut header: Option<RunHeader> = None
+                let mut ran = false
+                while children.start < children.end {
+                    let (tag, part) = self.next(data, children, 2usize)?
+                    if tag == TFHD {
+                        if header.is_some() { return Err(media_err(.InvalidHeader, part.start, 1948u32)) }
+                        let h = self.header(data, part, defaults, track.id, fragment.origin, cursor)?
+                        header = Some(h)
+                        cursor = h.base
+                    } else if tag == TRUN {
+                        match header {
+                            Some(h) => { cursor = self.run(data, part, h, cursor, mut track.samples)? },
+                            None => { return Err(media_err(.InvalidHeader, part.start, 1949u32)) },
+                        }
+                        ran = true
+                    } else if tag == SENC {
+                        return Err(media_err(.UnsupportedFeature, part.start, 1950u32))
+                    }
+                    children.start = part.end
+                }
+                match header {
+                    Some(h) => {
+                        if !ran && !h.empty { return Err(media_err(.InvalidData, item.start, 1951u32)) }
+                    },
+                    None => { return Err(media_err(.InvalidHeader, item.start, 1952u32)) },
+                }
+            }
+            rest.start = item.end
+        }
+        let seq = required(sequence, fragment.body.start)?
+        seq.full(data, 8usize)?
+        if !found || seq.size() != 8usize { return Err(media_err(.InvalidHeader, seq.start, 1953u32)) }
+        Ok(read_u32_be(data, seq.start + 4usize)?)
+    }
+
     fn movie(mut self, data: [u8], wanted: u32) -> Result<Track, MediaError> {
         if data.len() > self.limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1918u32)) }
         let mut rest = Span { start: 0usize, end: data.len() }
         let mut movie: Option<Span> = None
+        let mut fragments: Vec<Fragment> = Vec.new()
         while rest.start < rest.end {
             let (kind, item) = self.next(data, rest, 0usize)?
             if rest.start == 0usize && (kind != FTYP || item.size() < 8usize) {
                 return Err(media_err(.InvalidMagic, 0usize, 1919u32))
             }
-            if kind == MOOF { return Err(media_err(.UnsupportedFeature, item.start, 1920u32)) }
+            if kind == MOOF {
+                if movie.is_none() { return Err(media_err(.InvalidHeader, item.start, 1920u32)) }
+                fragments.push(Fragment { origin: rest.start, body: item })
+            }
             if kind == MDAT { self.media.push(item) }
             if kind == MOOV { movie = once(movie, item)? }
             rest.start = item.end
         }
         rest = required(movie, 0usize)?
         let mut track: Option<Track> = None
+        let mut extensions: Option<Span> = None
         while rest.start < rest.end {
             let (kind, item) = self.next(data, rest, 1usize)?
-            if kind == MVEX { return Err(media_err(.UnsupportedFeature, item.start, 1921u32)) }
+            if kind == MVEX { extensions = once(extensions, item)? }
             if kind == TRAK && track.is_none() { track = self.track(data, item, wanted)? }
             rest.start = item.end
         }
-        match track {
-            Some(value) => Ok(value),
-            None => Err(media_err(.UnsupportedCodec, 0usize, 1922u32)),
+        let mut selected = match track {
+            Some(value) => value,
+            None => { return Err(media_err(.UnsupportedCodec, 0usize, 1922u32)) },
         }
+        if !fragments.is_empty() {
+            if selected.id == 0u32 { return Err(media_err(.InvalidHeader, 0usize, 1921u32)) }
+            let defaults = self.defaults(data, required(extensions, 0usize)?)?
+            let mut previous = 0u32
+            for i in 0usize..fragments.len() {
+                let seq = self.fragment(data, fragments[i], defaults, mut selected)?
+                if i > 0usize && seq <= previous {
+                    return Err(media_err(.InvalidData, fragments[i].origin, 1955u32))
+                }
+                previous = seq
+            }
+        }
+        if selected.samples.is_empty() { return Err(media_err(.InvalidData, 0usize, 1956u32)) }
+        Ok(selected)
     }
 }
 
