@@ -2078,3 +2078,36 @@ test "first error leaves exactly the successful prefix" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_wire_buffers_append_network_words_and_preserve_failed_writes() {
+    let source = r#"namespace wire
+test "hex rollback and network byte order" {
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push_u16_be(0x1234u16)
+    out.push_u24_be(0x00abcdefu32)
+    let failed = try { out.push_hex_decoded("11Zf")? } catch {
+        std.Malformed { at } => at,
+    }
+    assert failed == 2u64 && out.len() == 5
+    let n = out.push_hex_decoded("aF10")?
+    assert n == 2 && out.len() == 7
+    assert out[0] == 0x12 && out[1] == 0x34 && out[2] == 0xab && out[4] == 0xef
+    let rejected: bool = try { out.set(7, 8u8)?; false } catch {
+        std.NotFound { .. } => true,
+    }
+    assert rejected
+    out.consume(4)
+    assert out.len() == 3 && out[0] == 0xef && out[1] == 0xaf
+    assert (out.try_pop() ?? 0u8) == 0x10
+}
+"#;
+    let dir = source_tree("wire", &[
+        ("package.blood", "Package { name: \"wire\", caps: [] }\n"),
+        ("wire.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
