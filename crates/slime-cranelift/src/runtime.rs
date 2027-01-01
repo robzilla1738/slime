@@ -94,6 +94,10 @@ pub struct JitHostState {
     pub(crate) callback_task_id: std::sync::OnceLock<slime_tasks::TaskId>,
     /// Explicit fiber handle for this task (avoids TLS reads across migrating fibers).
     pub(crate) fiber: Option<crate::trampoline::fiber::FiberHandle>,
+    /// Finalized heap-frame coroutine table for the active epoch (`S04`).
+    pub(crate) coro_table: Option<Arc<crate::conc::coro::CoroTable>>,
+    /// Active heap-frame coroutine execution context during a single poll (`S04`).
+    pub(crate) coro_exec: Option<crate::conc::coro::CoroExecState>,
     /// Scoped active capability provider installed during host calls.
     pub caps_slot: ScopedCapsSlot,
     /// Optional shadow memory and active-epoch verifier (`--jit-verify`).
@@ -161,6 +165,8 @@ impl JitHostState {
             current_scope_id: 0,
             callback_task_id: std::sync::OnceLock::new(),
             fiber: None,
+            coro_table: None,
+            coro_exec: None,
             caps_slot: ScopedCapsSlot::default(),
             shadow: ShadowVerifier::new(verify_memory),
             alloc_count: 0,
@@ -847,6 +853,11 @@ impl JitHostState {
             ("slime_rt_par_for_reduce", crate::conc::rt_par_for_reduce as *const u8),
             ("slime_rt_extern_pack_slice", crate::calls::rt::rt_extern_pack_slice as *const u8),
             ("slime_rt_extern_unpack_slice", crate::calls::rt::rt_extern_unpack_slice as *const u8),
+            ("slime_rt_coro_frame_ptr", crate::conc::coro::rt_coro_frame_ptr as *const u8),
+            ("slime_rt_coro_get_state", crate::conc::coro::rt_coro_get_state as *const u8),
+            ("slime_rt_coro_poll_recv_wait", crate::conc::coro::rt_coro_poll_recv_wait as *const u8),
+            ("slime_rt_coro_poll_send_wait", crate::conc::coro::rt_coro_poll_send_wait as *const u8),
+            ("slime_rt_coro_call_child", crate::conc::coro::rt_coro_call_child as *const u8),
         ]
     }
 
