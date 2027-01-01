@@ -115,6 +115,8 @@ impl GpuFeatureFlags {
     pub const FLOAT64: Self = Self(1 << 14);
     /// Native 64-bit integer (`i64`/`u64`).
     pub const INT64: Self = Self(1 << 15);
+    /// Hardware ray-query acceleration (`metal::raytracing::intersector`, `VK_KHR_ray_query`, DXR 1.1 Tier 1.1).
+    pub const RAY_QUERY: Self = Self(1 << 16);
 
     /// Combine two feature flag sets.
     pub const fn union(self, other: Self) -> Self {
@@ -154,6 +156,7 @@ impl GpuFeatureFlags {
         (Self::MULTI_QUEUE, "multi_queue"),
         (Self::FLOAT64, "float64"),
         (Self::INT64, "int64"),
+        (Self::RAY_QUERY, "ray_query"),
     ];
 
     /// List human-readable names of every enabled bit.
@@ -268,6 +271,8 @@ pub enum FeatureFallback {
     NoHardwareTimestamps,
     /// Fall back from native `f64`/`i64` to 32-bit `vec2<u32>` software emulation.
     Emulated64Bit,
+    /// Fall back from hardware ray queries to explicit portable software-BVH traversal.
+    SoftwareBvh,
     /// Fallback for software/emulated atomics (only valid when explicitly requested).
     UnsupportedNoFallback,
 }
@@ -285,8 +290,43 @@ impl FeatureFallback {
             Self::HostComputedDispatch => "host_computed_dispatch",
             Self::NoHardwareTimestamps => "no_hardware_timestamps",
             Self::Emulated64Bit => "emulated_64bit",
+            Self::SoftwareBvh => "software_bvh",
             Self::UnsupportedNoFallback => "unsupported_no_fallback",
         }
+    }
+}
+
+/// Hardware vs software-BVH classification for ray-query execution on a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RayQuerySupport {
+    /// Native hardware ray-query API available on the device.
+    Hardware {
+        /// Minimum backend API / hardware requirement string.
+        api_requirement: &'static str,
+    },
+    /// No native ray-query hardware; only explicit software-BVH fallback is available.
+    SoftwareBvhFallback,
+}
+
+/// Report whether `device` exposes native hardware ray queries or only software-BVH fallback.
+pub const fn ray_query_support(device: &GpuDeviceInfo) -> RayQuerySupport {
+    if !device.features.contains(GpuFeatureFlags::RAY_QUERY) {
+        return RayQuerySupport::SoftwareBvhFallback;
+    }
+    match device.backend {
+        GpuBackendKind::Metal => RayQuerySupport::Hardware {
+            api_requirement: "Metal 2.4+ (Apple7+)",
+        },
+        GpuBackendKind::Vulkan => RayQuerySupport::Hardware {
+            api_requirement: "Vulkan VK_KHR_ray_query",
+        },
+        GpuBackendKind::D3D12 => RayQuerySupport::Hardware {
+            api_requirement: "D3D12 DXR 1.1 Tier 1.1",
+        },
+        GpuBackendKind::WebGpu
+        | GpuBackendKind::WebGl2
+        | GpuBackendKind::Ptx
+        | GpuBackendKind::CpuOracle => RayQuerySupport::SoftwareBvhFallback,
     }
 }
 
@@ -319,6 +359,7 @@ pub const fn portable_fallback_for(flag: GpuFeatureFlags) -> FeatureFallback {
         x if x == GpuFeatureFlags::FLOAT64.0 || x == GpuFeatureFlags::INT64.0 => {
             FeatureFallback::Emulated64Bit
         }
+        x if x == GpuFeatureFlags::RAY_QUERY.0 => FeatureFallback::SoftwareBvh,
         _ => FeatureFallback::UnsupportedNoFallback,
     }
 }

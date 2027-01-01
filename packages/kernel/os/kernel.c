@@ -787,9 +787,27 @@ static void com1_puts(const char *s) {
         outb(COM1_PORT, (uint8_t)*s++);
     }
 }
-void kmain_x86_64(void) {
+static uint64_t rdmsr(uint32_t msr) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+void kmain_x86_64(uint32_t multiboot_magic) {
     com1_init();
+    uint64_t efer = rdmsr(0xC0000080U);
     com1_puts("\n[BOOT] Slime K03 x86_64 Multiboot1 kernel ready\n");
+    if ((efer & (1ULL << 10)) != 0ULL) {
+        com1_puts("[OK] x86_64 long mode active EFER.LMA=1\n");
+    } else {
+        com1_puts("[FAIL] x86_64 EFER.LMA=0\n");
+    }
+    if (multiboot_magic == 0x2BADB002U) {
+        com1_puts("[OK] Multiboot1 magic verified 0x2BADB002\n");
+    } else {
+        com1_puts("[FAIL] Multiboot1 magic mismatch\n");
+    }
+    /* Clean exit when QEMU runs with `-device isa-debug-exit,iobase=0xf4,iosize=0x04`. */
+    outb(0xF4U, 0x00U);
     for (;;) __asm__ volatile("hlt");
 }
 

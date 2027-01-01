@@ -598,6 +598,120 @@ fn eval_producers_at(
     Ok(Some(locals))
 }
 
+fn pick_fused_mir(
+    graph: &ComputeGraph,
+    stage: &PlannedStage,
+    members: &[StageMember],
+    extra_nodes: &[NodeId],
+    allow: bool,
+) -> Option<(slime_mir::FuncId, NodeId)> {
+    if !allow || stage.requires_trap_deferral {
+        return None;
+    }
+    let fid = stage.fused_mir_fn?;
+    let (mut exact, mut traps, mut trap_node) = (0usize, 0usize, None);
+    for m in members.iter().filter(|m| m.may_trap) {
+        traps += 1;
+        trap_node.get_or_insert(m.node);
+        if graph.nodes[m.node.index()].traps.mode == slime_mir::graph::TrapMode::PropagateExact {
+            exact += 1;
+        }
+    }
+    for &nid in extra_nodes {
+        let node = &graph.nodes[nid.index()];
+        if matches!(node.op, GraphOp::Scatter { .. }) {
+            traps += 1;
+            trap_node.get_or_insert(nid);
+            if node.traps.mode == slime_mir::graph::TrapMode::PropagateExact {
+                exact += 1;
+            }
+        }
+    }
+    if exact > 0 && traps > 1 {
+        return None;
+    }
+    let fallback = extra_nodes
+        .last()
+        .copied()
+        .or_else(|| members.last().map(|m| m.node))?;
+    Some((fid, trap_node.unwrap_or(fallback)))
+}
+
+fn validate_fused_ext(
+    stage: &PlannedStage,
+    ext: &BTreeMap<BufferHandle, GraphBufferData>,
+    n: usize,
+    trap_node: NodeId,
+) -> Result<(), GraphExecError> {
+    for h in &stage.external_inputs {
+        let actual = ext.get(h).map(|d| d.values.len());
+        if actual != Some(n) {
+            return Err(GraphExecError::ShapeMismatch {
+                node: trap_node,
+                message: format!("fused external input {h:?} length {actual:?} mismatches {n}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fused_tiles(
+    stage: &PlannedStage,
+    ext: &BTreeMap<BufferHandle, GraphBufferData>,
+    n: usize,
+    tile_len: usize,
+    fid: slime_mir::FuncId,
+    trap_node: NodeId,
+    vm: &mut Vm<'_>,
+    metrics: &mut TransferMetrics,
+    mut step: impl FnMut(usize, &mut Vm<'_>, slime_mir::FuncId, Vec<Value>) -> Result<(), GraphExecError>,
+) -> Result<(), GraphExecError> {
+    validate_fused_ext(stage, ext, n, trap_node)?;
+    let mut start = 0usize;
+    while start < n || (n == 0 && start == 0) {
+        let end = (start + tile_len).min(n);
+        metrics.tiles_executed += 1;
+        #[allow(clippy::needless_range_loop)]
+        for i in start..end {
+            let mut args = Vec::with_capacity(stage.external_inputs.len());
+            for h in &stage.external_inputs {
+                args.push(ext[h].values[i].clone());
+            }
+            metrics.elements_evaluated += 1;
+            metrics.fused_mir_invocations += 1;
+            step(i, vm, fid, args)?;
+        }
+        if n == 0 {
+            break;
+        }
+        start = end;
+    }
+    Ok(())
+}
+
+fn is_float_minmax(op: ScanReduceOp, identity: &slime_mir::graph::BufferValue) -> bool {
+    matches!(op, ScanReduceOp::Min | ScanReduceOp::Max)
+        && matches!(
+            identity,
+            slime_mir::graph::BufferValue::F32(_) | slime_mir::graph::BufferValue::F64(_)
+        )
+}
+
+fn store_stage_out(
+    plan: &ExecutionPlan,
+    store: &mut BackingStore,
+    metrics: &mut TransferMetrics,
+    out_h: Option<BufferHandle>,
+    shape: BufferShape,
+    values: Vec<Value>,
+) {
+    if let Some(h) = out_h {
+        metrics.intermediate_materializations += 1;
+        store.write(plan, h, GraphBufferData { shape, values });
+    }
+}
+
 fn run_stage(
     graph: &ComputeGraph,
     plan: &ExecutionPlan,
@@ -621,35 +735,13 @@ fn run_stage(
             let tile_len = tile_step_for(stage, n);
             let mut out = Vec::with_capacity(n);
             let mut best_fail: Option<DeferredFailure> = None;
-            let exact_trap_members = members
-                .iter()
-                .filter(|m| {
-                    m.may_trap
-                        && graph.nodes[m.node.index()].traps.mode
-                            == slime_mir::graph::TrapMode::PropagateExact
-                })
-                .count();
-            let trap_members = members.iter().filter(|m| m.may_trap).count();
-            let use_fused_mir = stage
-                .fused_mir_fn
-                .filter(|_| !stage.requires_trap_deferral && (exact_trap_members == 0 || trap_members <= 1));
-            let fused_trap_node = members
-                .iter()
-                .find(|m| m.may_trap)
-                .unwrap_or_else(|| members.last().expect("nonempty"))
-                .node;
-            if use_fused_mir.is_some() {
-                for h in &stage.external_inputs {
-                    let actual = ext.get(h).map(|d| d.values.len());
-                    if actual != Some(n) {
-                        return Err(GraphExecError::ShapeMismatch {
-                            node: fused_trap_node,
-                            message: format!(
-                                "fused external input {h:?} length {actual:?} mismatches expected length {n}"
-                            ),
-                        });
-                    }
-                }
+            if let Some((fid, trap_node)) = pick_fused_mir(graph, stage, members, &[], true) {
+                run_fused_tiles(stage, &ext, n, tile_len, fid, trap_node, vm, metrics, |i, vm, fid, args| {
+                    out.push(call_vm(vm, fid, args, trap_node, i)?);
+                    Ok(())
+                })?;
+                store_stage_out(plan, store, metrics, out_h, BufferShape::Dense1D(out.len() as u64), out);
+                return Ok(());
             }
 
             let mut start = 0usize;
@@ -657,16 +749,7 @@ fn run_stage(
                 let end = (start + tile_len).min(n);
                 metrics.tiles_executed += 1;
                 for i in start..end {
-                    if let Some(fid) = use_fused_mir {
-                        let mut args = Vec::with_capacity(stage.external_inputs.len());
-                        for h in &stage.external_inputs {
-                            args.push(ext[h].values[i].clone());
-                        }
-                        metrics.elements_evaluated += 1;
-                        metrics.fused_mir_invocations += 1;
-                        let val = call_vm(vm, fid, args, fused_trap_node, i)?;
-                        out.push(val);
-                    } else if let Some(locals) = eval_producers_at(
+                    if let Some(locals) = eval_producers_at(
                         graph,
                         vm,
                         members,
@@ -732,8 +815,27 @@ fn run_stage(
             let filter_rank = producers.len();
             let mut best_fail: Option<DeferredFailure> = None;
             let mut survivors: Vec<Value> = Vec::new();
-
-            let mut start = 0usize;
+            let all_post_maps = post_maps
+                .iter()
+                .all(|m| matches!(graph.nodes[m.node.index()].op, GraphOp::Map { .. }));
+            let all_f_members: Vec<StageMember> = producers.iter().chain(post_maps.iter()).copied().collect();
+            if let Some((fid, trap_node)) = pick_fused_mir(graph, stage, &all_f_members, &[*filter_node], all_post_maps) {
+                run_fused_tiles(stage, &ext, n, tile_len, fid, trap_node, vm, metrics, |i, vm, fid, args| {
+                    match call_vm(vm, fid, args, trap_node, i)? {
+                        Value::Tuple(mut p) if p.len() == 2 && matches!(p[0], Value::Bool(_)) => {
+                            if p[0] == Value::Bool(true) {
+                                survivors.push(p.swap_remove(1));
+                            }
+                            Ok(())
+                        }
+                        other => Err(GraphExecError::TypeMismatch { node: fnode.id, message: format!("fused filter returned {other:?}") }),
+                    }
+                })?;
+                store_stage_out(plan, store, metrics, out_h, BufferShape::Dense1D(survivors.len() as u64), survivors);
+                return Ok(());
+            }
+            {
+                let mut start = 0usize;
             while start < n || (n == 0 && start == 0) {
                 let end = (start + tile_len).min(n);
                 metrics.tiles_executed += 1;
@@ -855,6 +957,7 @@ fn run_stage(
                 }
                 survivors = mapped;
             }
+            }
             if let Some(fail) = best_fail {
                 return Err(fail.error);
             }
@@ -890,6 +993,22 @@ fn run_stage(
             let base_len = ext.get(input).map(|d| d.values.len());
             let n = validate_member_lengths(graph, producers, &ext, base_len)?;
             let tile_len = tile_step_for(stage, n);
+            if let Some((fid, trap_node)) = pick_fused_mir(
+                graph,
+                stage,
+                producers,
+                &[*reduce_node],
+                *tree == ReductionTree::SequentialLeft && !is_float_minmax(*op, identity),
+            ) {
+                let mut acc = Some(buffer_val_to_vm(identity));
+                run_fused_tiles(stage, &ext, n, tile_len, fid, trap_node, vm, metrics, |i, vm, fid, mut args| {
+                    args.insert(0, acc.take().expect("acc"));
+                    acc = Some(call_vm(vm, fid, args, trap_node, i)?);
+                    Ok(())
+                })?;
+                store_stage_out(plan, store, metrics, out_h, BufferShape::Scalar, vec![acc.expect("acc")]);
+                return Ok(());
+            }
             let mut leaves = Vec::with_capacity(n);
             let mut best_fail: Option<DeferredFailure> = None;
             let mut start = 0usize;
@@ -988,6 +1107,20 @@ fn run_stage(
             let tile_len = tile_step_for(stage, n);
             let mut acc = buffer_val_to_vm(identity);
             let mut out = Vec::with_capacity(n);
+            if let Some((fid, trap_node)) = pick_fused_mir(graph, stage, producers, &[*scan_node], !is_float_minmax(*op, identity)) {
+                let mut cur = Some(acc);
+                run_fused_tiles(stage, &ext, n, tile_len, fid, trap_node, vm, metrics, |i, vm, fid, mut args| {
+                    let prev = cur.take().expect("acc");
+                    if *exclusive { out.push(prev.clone()); }
+                    args.insert(0, prev);
+                    let next = call_vm(vm, fid, args, trap_node, i)?;
+                    if !*exclusive { out.push(next.clone()); }
+                    cur = Some(next);
+                    Ok(())
+                })?;
+                store_stage_out(plan, store, metrics, out_h, BufferShape::Dense1D(out.len() as u64), out);
+                return Ok(());
+            }
             let mut best_fail: Option<DeferredFailure> = None;
             let scan_rank = producers.len();
             let mut start = 0usize;
@@ -1103,6 +1236,20 @@ fn run_stage(
                 .unwrap_or(Value::Unit);
             let mut out = vec![init_val; tlen];
             let mut written = vec![false; tlen];
+            if let Some((fid, trap_node)) = pick_fused_mir(graph, stage, producers, &[*scatter_node], producers.iter().all(|m| !m.may_trap)) {
+                run_fused_tiles(stage, &ext, n, tile_len, fid, trap_node, vm, metrics, |i, vm, fid, args| {
+                    let (v, idx_v) = match call_vm(vm, fid, args, trap_node, i)? {
+                        Value::Tuple(mut p) if p.len() == 2 => {
+                            let idx_v = p.swap_remove(1);
+                            (p.swap_remove(0), idx_v)
+                        }
+                        other => return Err(GraphExecError::TypeMismatch { node: snode.id, message: format!("fused scatter returned {other:?}") }),
+                    };
+                    apply_scatter_elem(vm, snode.id, snode.numeric.overflow, *conflict, identity.is_some(), tlen, i, v, idx_v, &mut out, &mut written)
+                })?;
+                store_stage_out(plan, store, metrics, out_h, BufferShape::Dense1D(out.len() as u64), out);
+                return Ok(());
+            }
             let mut best_fail: Option<DeferredFailure> = None;
             let scatter_rank = producers.len();
             let mut start = 0usize;
