@@ -229,3 +229,10 @@ Confirmed runtime CPU feature detection and lock-free atomic multi-version dispa
   - `slime-llvm::v03_simd_matrix`: **8/8 PASS** (`6.80s`).
   - `slime-cranelift::v03_cranelift_simd`: **3/3 PASS** (`0.02s`).
 - **Still open:** physical SVE and physical RISC-V vector silicon; automatic `@lanes` front-end-to-LLVM wiring is handled in Wave 2E (`crates/slime-syntax/`, `slime-hir/`, `slime-check/`, `slime-lower/`).
+
+## Wave 2E Addendum — `@lanes` End-to-End Wiring (HIR -> Check -> Lower -> MIR)
+
+- Retained parsed `LanesAttr` options in `crates/slime-hir/src/attrs.rs` (rejecting duplicates/param-site usage with `E0216`), validated `FnItem` signatures and rejected non-fn `@lanes` in `crates/slime-hir/src/forms/item/registration.rs`.
+- Enforced resolved scalar-primitive types and zero inferred host capabilities in `crates/slime-check/src/checker/items.rs`.
+- Added `crates/slime-mir/src/simd/mod.rs` (`LanesMetadata`, `validate_lanes_metadata`, `lanes_metadata_for`), wired `lanes_metadata` on `slime_mir::Module`, validated entries in `check_execution_classes`, and populated metadata in `crates/slime-lower/src/core/bodies.rs`.
+- Verified with `crates/slime-lower/tests/v03_lanes_wiring.rs` (positive + 7 fail-closed negative controls).

@@ -194,3 +194,8 @@ Relocated all test-only TLS record/loopback/ephemeral-cert helpers out of shippe
   - `cargo test --locked -p slime-cli --test c01_trusted_fence --test s05_network_e2e --test s05_review_network_e2e`: **4/4** + **2/2** + **2/2** PASS
   - `cargo clippy --locked --workspace --all-targets -- -D warnings`: exit 0 (0 warnings)
 - **Not run in Phase G:** `gen_slime_binding.py --check` on Linux (`sdl3.pc` absent on `slime-v010-base`; regenerated cleanly locally via `gen_slime_binding.py --write` and verified zero `slime-rt-tls` stale/binding diffs in `check_contracts.py`); Windows MSVC build; full `run_sanitizers.py` across unrelated services (pre-existing `unlisted_tests()` entries outside `slime-rt-tls`).
+
+## Wave 2E Addendum — `slime_safe_core.slime` Verification Wiring (`slime-mir::trusted`)
+
+- Added `SAFE_CORE_SLIME_PATH`, `SAFE_CORE_REQUIRED_FNS`, `SafeCoreContractReport`, `verify_safe_core_exports`, and `verify_safe_core_contract` to `crates/slime-mir/src/trusted/mod.rs` (zero C lines added to `runtime/`).
+- Verified `runtime/slime-rt-c/slime_safe_core.slime` compiles cleanly through `slime-syntax -> slime-hir -> slime-check -> slime-lower -> slime-mir -> slime-vm`, exports all 17 required functions, reaches only baseline `core_tcb` trap/frame helpers (zero `host_capability`, `sys_primitive`, or unregistered externs) in `audit_mir_module`, matches `slime_rt.h` trap codes, and rejects missing exports, `@!trusted`, and drifted trap tables (`crates/slime-lower/tests/c01_safe_core_wiring.rs`).

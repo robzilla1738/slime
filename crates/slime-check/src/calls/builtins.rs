@@ -393,6 +393,97 @@ impl Checker<'_> {
                 }
                 Some(Ty::Unit)
             }
+            BuiltinSym::FnForks => {
+                if self.current_gpu_stage.is_some() {
+                    self.diagnostics.push(
+                        Diagnostic::error("`forks(...)` is not supported inside `@gpu` functions")
+                            .with_code("E_GPU_EFFECT")
+                            .with_primary(span, "unsupported inside `@gpu`"),
+                    );
+                }
+                if args.len() != 3 {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "`forks` expects `(start, count) |mut world, i| { ... }`",
+                        )
+                        .with_code("E0309")
+                        .with_primary(span, "expected snapshot, count, and step body"),
+                    );
+                    return Some(Ty::Error);
+                }
+                let start_ty = self.check_expr(&args[0].value, None);
+                let world_ty = self.tctx.zonk(&start_ty, true);
+                if !matches!(world_ty, Ty::Error) && !world_ty.is_copy(self.hir) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "`forks` snapshot value must be `@copy` so copies cannot alias",
+                        )
+                        .with_code("E0304")
+                        .with_primary(args[0].span, format!("type `{world_ty:?}` is not `@copy`")),
+                    );
+                }
+                let count_ty = self.check_expr(&args[1].value, None);
+                let count_resolved = self.tctx.zonk(&count_ty, true);
+                if !matches!(count_resolved, Ty::Int(_) | Ty::Error) {
+                    self.diagnostics.push(
+                        Diagnostic::error("`forks` count must be an integer")
+                            .with_code("E0304")
+                            .with_primary(args[1].span, "expected integer count"),
+                    );
+                }
+                let HirExprKind::Closure {
+                    params,
+                    ret,
+                    body,
+                } = &args[2].value.kind
+                else {
+                    self.diagnostics.push(
+                        Diagnostic::error("`forks` requires `|mut world, i| { ... }` step body")
+                            .with_code("E0309")
+                            .with_primary(args[2].span, "expected step closure"),
+                    );
+                    return Some(Ty::Error);
+                };
+                if params.len() != 2 {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "`forks` step body must bind exactly two parameters `|mut world, i|`",
+                        )
+                        .with_code("E0309")
+                        .with_primary(args[2].span, format!("found {} parameters", params.len())),
+                    );
+                    return Some(Ty::Error);
+                }
+                let saved_scope = self.in_scope_locals.len();
+                let mut param_tys = [world_ty.clone(), Ty::Int(IntTy::U64)];
+                for (idx, (_mode, pat, ann)) in params.iter().enumerate() {
+                    if let Some(ty_expr) = ann {
+                        let explicit = self.lower_hir_type(ty_expr);
+                        if !self.tctx.unify(&explicit, &param_tys[idx]) {
+                            self.type_mismatch(ty_expr.span, &param_tys[idx], &explicit);
+                        }
+                        param_tys[idx] = self.tctx.zonk(&explicit, true);
+                    }
+                    self.bind_pattern(pat, &param_tys[idx]);
+                }
+                let prev_caps = std::mem::take(&mut self.active_caps);
+                let body_ty = self.check_expr(body, None);
+                self.active_caps = prev_caps;
+                self.in_scope_locals.truncate(saved_scope);
+                let resolved_body = self.tctx.zonk(&body_ty, true);
+                if let Some(ret_ann) = ret.as_deref() {
+                    let expected_ret = self.lower_hir_type(ret_ann);
+                    if !self.tctx.unify(&resolved_body, &expected_ret) {
+                        self.type_mismatch(ret_ann.span, &expected_ret, &resolved_body);
+                    }
+                }
+                let elem_ty = if matches!(resolved_body, Ty::Unit) {
+                    world_ty
+                } else {
+                    resolved_body
+                };
+                Some(Ty::VecList(Box::new(elem_ty)))
+            }
             BuiltinSym::FnDbg => {
                 if self.current_gpu_stage.is_some() {
                     self.diagnostics.push(

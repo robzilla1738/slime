@@ -27,6 +27,127 @@ pub const TRUSTED_C_FULL_RUNTIME_RATCHET_LINES: usize = 46_397;
 /// Canonical inventory filename inside `crates/slime-mir/src/trusted/`.
 pub const TRUSTED_INVENTORY_PATH: &str = "crates/slime-mir/src/trusted/inventory.tsv";
 
+/// Canonical pure-Slime safe-core specification mirroring core runtime logic.
+pub const SAFE_CORE_SLIME_PATH: &str = "runtime/slime-rt-c/slime_safe_core.slime";
+
+/// Public functions required to be exported by `runtime/slime-rt-c/slime_safe_core.slime`.
+pub const SAFE_CORE_REQUIRED_FNS: &[&str] = &[
+    "is_pow2",
+    "align_up_checked",
+    "checked_add_u64",
+    "checked_mul_u64",
+    "range_valid",
+    "ranges_disjoint",
+    "split_range",
+    "bitfield_get_u64",
+    "bitfield_set_u64",
+    "order_valid_load",
+    "order_valid_store",
+    "order_valid_rmw",
+    "order_valid_cas",
+    "dma_next_state",
+    "trap_name",
+    "default_trap_message",
+    "prim_status_trap_code",
+];
+
+/// Summary produced by [`verify_safe_core_contract`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SafeCoreContractReport {
+    /// Trap codes verified between `slime_rt.h` and `slime_safe_core.slime`.
+    pub trap_codes_checked: usize,
+    /// `SlimePrimStatus` codes found in `slime_primitives.h`.
+    pub prim_statuses_checked: usize,
+    /// Required public functions verified.
+    pub required_fns_checked: usize,
+}
+
+/// Verifies that a compiled safe-core module exports every function in [`SAFE_CORE_REQUIRED_FNS`].
+pub fn verify_safe_core_exports(fn_names: &[&str]) -> Result<(), Vec<String>> {
+    let present: BTreeSet<&str> = fn_names.iter().copied().collect();
+    let missing: Vec<String> = SAFE_CORE_REQUIRED_FNS
+        .iter()
+        .copied()
+        .filter(|name| !present.contains(name))
+        .map(|name| format!("missing required safe-core function `{name}`"))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
+    }
+}
+
+/// Verifies `slime_safe_core.slime` purity and trap-code parity against `slime_rt.h` and `slime_primitives.h`.
+pub fn verify_safe_core_contract(
+    slime_source: &str,
+    slime_rt_h: &str,
+    slime_primitives_h: &str,
+) -> Result<SafeCoreContractReport, Vec<String>> {
+    let mut errors = Vec::new();
+    for forbidden in ["@!trusted", "extern \"c\"", "Ptr<", "MutPtr<"] {
+        if slime_source.contains(forbidden) {
+            errors.push(format!(
+                "`{SAFE_CORE_SLIME_PATH}` must stay pure safe Slime (found `{forbidden}`)"
+            ));
+        }
+    }
+    let exported: Vec<&str> = slime_source
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim_start().strip_prefix("pub fn ")?;
+            Some(rest.split('(').next()?.trim())
+        })
+        .collect();
+    if let Err(missing) = verify_safe_core_exports(&exported) {
+        errors.extend(missing);
+    }
+
+    let mut c_traps = Vec::new();
+    for line in slime_rt_h.lines() {
+        let trimmed = line.trim().trim_end_matches(',');
+        if let Some(rest) = trimmed.strip_prefix("SLIME_TRAP_") {
+            if let Some((name, val)) = rest.split_once('=') {
+                if let Ok(code) = val.trim().parse::<i32>() {
+                    c_traps.push((name.trim(), code));
+                }
+            }
+        }
+    }
+    if c_traps.is_empty() {
+        errors.push("no `SLIME_TRAP_*` entries found in `slime_rt.h`".to_owned());
+    }
+    for (name, code) in &c_traps {
+        if *code == 0 {
+            continue;
+        }
+        let needle = format!("{code} => \"{name}\"");
+        if !slime_source.contains(&needle) {
+            errors.push(format!(
+                "`{SAFE_CORE_SLIME_PATH}` `trap_name` missing `{needle}` matching `SLIME_TRAP_{name}`"
+            ));
+        }
+    }
+
+    let prim_statuses_checked = slime_primitives_h
+        .lines()
+        .filter(|line| line.trim().starts_with("SLIME_PRIM_") && line.contains('='))
+        .count();
+    if prim_statuses_checked == 0 {
+        errors.push("no `SLIME_PRIM_*` entries found in `slime_primitives.h`".to_owned());
+    }
+
+    if errors.is_empty() {
+        Ok(SafeCoreContractReport {
+            trap_codes_checked: c_traps.len(),
+            prim_statuses_checked,
+            required_fns_checked: SAFE_CORE_REQUIRED_FNS.len(),
+        })
+    } else {
+        Err(errors)
+    }
+}
+
 const INVENTORY_HEADER: &str =
     "id\tservice\ttier\tsymbol\townership\terrors\tthreads\twrapper_checks\tproof_or_test\twitness";
 

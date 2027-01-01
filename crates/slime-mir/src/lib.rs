@@ -27,6 +27,7 @@ pub mod ownership;
 pub mod release;
 pub mod semantics;
 pub mod shake;
+pub mod simd;
 pub mod span;
 pub mod trap;
 pub mod trusted;
@@ -66,6 +67,7 @@ pub use semantics::{
     TransferStatus, SEMANTIC_CONTRACT_VERSION, CROSS_BACKEND_SEMANTICS_MATRIX,
 };
 pub use shake::{tree_shake, ShakeStats};
+pub use simd::{lane_scalar_type_bits, lanes_metadata_for, validate_lanes_metadata, LanesMetadata};
 pub use span::{DiagSeverity, MirDiagnostic, Span};
 pub use trap::{
     clean_expr_label, default_trap_message, format_trap_detail, format_trap_float,
@@ -99,6 +101,9 @@ fn check_execution_classes(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
     }
     if !park.is_empty() {
         no_alloc::check_may_park_roots(module, &park)?;
+    }
+    if !module.lanes_metadata.is_empty() {
+        simd::check_lanes_metadata(module)?;
     }
     Ok(())
 }
