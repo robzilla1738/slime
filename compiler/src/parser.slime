@@ -526,7 +526,7 @@ fn parse_type_args(toks: [Token], mut p: Parser) -> (u32, u32) {
             let ti = bump_idx(toks, mut p)
             ids.push(push_ty(mut p, TyNode {
                 kind: .Named, name: toks[ti].text.clone(), args_start: 0u32, args_len: 0u32,
-                inner: NO_NODE, array_len: String.new(), start: toks[ti].start, end: toks[ti].end,
+                inner: NO_NODE, array_expr: NO_NODE, array_len: String.new(), start: toks[ti].start, end: toks[ti].end,
             }))
         } else {
             ids.push(parse_type(toks, mut p))
@@ -551,7 +551,7 @@ fn parse_type(toks: [Token], mut p: Parser) -> u32 {
     if !enter_rec(toks, mut p) {
         return push_ty(mut p, TyNode {
             kind: .Error, name: String.new(), args_start: 0u32, args_len: 0u32,
-            inner: NO_NODE, array_len: String.new(), start: start, end: start,
+            inner: NO_NODE, array_expr: NO_NODE, array_len: String.new(), start: start, end: start,
         })
     }
     let mut result = NO_NODE
@@ -561,7 +561,7 @@ fn parse_type(toks: [Token], mut p: Parser) -> u32 {
         let end = p.ast.tys[inner.to_usize()].end
         result = push_ty(mut p, TyNode {
             kind: .MutView, name: String.new(), args_start: 0u32, args_len: 0u32,
-            inner: inner, array_len: String.new(), start: start, end: end,
+            inner: inner, array_expr: NO_NODE, array_len: String.new(), start: start, end: end,
         })
     } else if check(toks, p, .Ident) && (toks[cur_idx(p, toks.len())].text.as_str() == "view" || toks[cur_idx(p, toks.len())].text.as_str() == "dyn") {
         let _ = bump_idx(toks, mut p)
@@ -569,19 +569,22 @@ fn parse_type(toks: [Token], mut p: Parser) -> u32 {
         let end = p.ast.tys[inner.to_usize()].end
         result = push_ty(mut p, TyNode {
             kind: .View, name: String.new(), args_start: 0u32, args_len: 0u32,
-            inner: inner, array_len: String.new(), start: start, end: end,
+            inner: inner, array_expr: NO_NODE, array_len: String.new(), start: start, end: end,
         })
     } else if eat(toks, mut p, .LBracket) {
         let elem = parse_type(toks, mut p)
         let mut is_arr = false
         let mut arr_len = String.new()
+        let mut count = NO_NODE
         if eat(toks, mut p, .Semi) {
             is_arr = true
-            while !check(toks, p, .RBracket) && !at_eof(toks, p) {
-                let idx = bump_idx(toks, mut p)
+            let mut idx = p.pos
+            count = parse_expr(toks, mut p, false)
+            while idx < p.pos {
                 if toks[idx].text.len() > 0usize {
                     arr_len.push_str(toks[idx].text.as_str())
                 }
+                idx += 1usize
             }
         }
         let _ = expect(toks, mut p, .RBracket, " to close slice or array type")
@@ -589,7 +592,7 @@ fn parse_type(toks: [Token], mut p: Parser) -> u32 {
         result = push_ty(mut p, TyNode {
             kind: if is_arr { .Array } else { .Slice },
             name: String.new(), args_start: 0u32, args_len: 0u32,
-            inner: elem, array_len: arr_len, start: start, end: _pe,
+            inner: elem, array_expr: count, array_len: arr_len, start: start, end: _pe,
         })
     } else if eat(toks, mut p, .LParen) {
         let mut elems: Vec<u32> = Vec.new()
@@ -604,7 +607,7 @@ fn parse_type(toks: [Token], mut p: Parser) -> u32 {
         let _pe = prev_end(toks, p)
         result = push_ty(mut p, TyNode {
             kind: .Tuple, name: String.new(), args_start: as0, args_len: elems.len().to_u32(),
-            inner: NO_NODE, array_len: String.new(), start: start, end: _pe,
+            inner: NO_NODE, array_expr: NO_NODE, array_len: String.new(), start: start, end: _pe,
         })
     } else if eat(toks, mut p, .Fn) {
         let mut params: Vec<u32> = Vec.new()
@@ -623,13 +626,13 @@ fn parse_type(toks: [Token], mut p: Parser) -> u32 {
         let _pe = prev_end(toks, p)
         result = push_ty(mut p, TyNode {
             kind: .FnTy, name: String.new(), args_start: as0, args_len: params.len().to_u32(),
-            inner: ret, array_len: String.new(), start: start, end: _pe,
+            inner: ret, array_expr: NO_NODE, array_len: String.new(), start: start, end: _pe,
         })
     } else if eat(toks, mut p, .Underscore) {
         let _pe = prev_end(toks, p)
         result = push_ty(mut p, TyNode {
             kind: .Infer, name: String.new(), args_start: 0u32, args_len: 0u32,
-            inner: NO_NODE, array_len: String.new(), start: start, end: _pe,
+            inner: NO_NODE, array_expr: NO_NODE, array_len: String.new(), start: start, end: _pe,
         })
     } else if is_ident_like(cur_kind(toks, p)) {
         let path = parse_dotted_path(toks, mut p)
@@ -637,14 +640,14 @@ fn parse_type(toks: [Token], mut p: Parser) -> u32 {
         let _pe = prev_end(toks, p)
         result = push_ty(mut p, TyNode {
             kind: .Named, name: path, args_start: as0, args_len: alen,
-            inner: NO_NODE, array_len: String.new(), start: start, end: _pe,
+            inner: NO_NODE, array_expr: NO_NODE, array_len: String.new(), start: start, end: _pe,
         })
     } else {
         err_expected(toks, mut p, "type")
         let _ce = cur_end(toks, p)
         result = push_ty(mut p, TyNode {
             kind: .Error, name: String.new(), args_start: 0u32, args_len: 0u32,
-            inner: NO_NODE, array_len: String.new(), start: start, end: _ce,
+            inner: NO_NODE, array_expr: NO_NODE, array_len: String.new(), start: start, end: _ce,
         })
     }
     exit_rec(mut p)

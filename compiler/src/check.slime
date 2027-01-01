@@ -10,7 +10,8 @@ use crate.ast.{
     Ast, ExprKind, ItemKind, NO_NODE, ParamMode, PatKind, StmtKind, TyKind,
 }
 use crate.instantiate.{GenericCall, Instances, build_instances, expands_recursively, specialize_type, type_parameter}
-use crate.resolve.{ResolvedProgram, SymKind, resolve_constant, resolve_function, resolve_type}
+use crate.integer.{checked, ready}
+use crate.resolve.{ResolvedProgram, SymKind, array_width, constant_reference, generic_dimension, integer_binding, integer_type, resolve_function, resolve_type}
 
 pub struct VarBinding {
     pub name: String,
@@ -977,7 +978,25 @@ fn is_struct_name(prog: ResolvedProgram, name: str) -> bool {
     false
 }
 
-fn bind_constant(ast: Ast, item: usize, mut ctx: CheckCtx, eu: usize) -> String {
+fn bind_constant(prog: ResolvedProgram, mi: usize, item: usize, mut ctx: CheckCtx, eu: usize) -> String {
+    match integer_binding(prog, mi, item) {
+        Some(index) => {
+            let value = prog.integers[index].value
+            if ready(value) {
+                let mut digits = String.new()
+                digits.push_u64_dec(value.magnitude)
+                ctx.constants.push(ScalarConstant {
+                    site: ctx.ty_off + eu, kind: .Int, base: .Decimal,
+                    text: digits, scalar: 0u32, flag: false, negative: value.negative,
+                })
+            }
+            prog.integers[index].ty.clone()
+        }
+        None => bind_literal(prog.mods[mi].ast, item, mut ctx, eu),
+    }
+}
+
+fn bind_literal(ast: Ast, item: usize, mut ctx: CheckCtx, eu: usize) -> String {
     let ty = ty_to_str(ast, ast.items[item].ret_ty)
     let body = ast.items[item].body
     if body == NO_NODE { return ty }
@@ -1010,20 +1029,15 @@ fn constant_position(values: [ScalarConstant], site: usize) -> Option<usize> {
     None
 }
 
-fn repeat_width(ast: Ast, count: usize, ctx: CheckCtx) -> Option<u64> {
-    match ast.exprs[count].kind {
-        .Int => unsigned_magnitude(ast.exprs[count].base, ast.exprs[count].text.as_str()),
-        .Path => {
-            let i = match constant_position(ctx.constants.as_slice(), ctx.ty_off + count) {
-                Some(pos) => pos, None => return None,
-            }
-            if ctx.constants[i].negative { return None }
-            match ctx.constants[i].kind {
-                .Int => unsigned_magnitude(ctx.constants[i].base, ctx.constants[i].text.as_str()),
-                _ => None,
-            }
-        }
-        _ => None,
+fn uses_local(ast: Ast, ctx: CheckCtx, eid: u32) -> bool {
+    let e = eid.to_usize()
+    if e >= ast.exprs.len() { return false }
+    match ast.exprs[e].kind {
+        .Path => match lookup_var(ctx, ast.exprs[e].text.as_str()) { Some(_) => true, None => false },
+        .Field => uses_local(ast, ctx, ast.exprs[e].a),
+        .Unary => uses_local(ast, ctx, ast.exprs[e].a),
+        .Binary => uses_local(ast, ctx, ast.exprs[e].a) || uses_local(ast, ctx, ast.exprs[e].b),
+        _ => false,
     }
 }
 
@@ -1253,6 +1267,23 @@ fn bind_pat(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, pid: u32, ty: st
     }
 }
 
+fn check_dimension_scope(ast: Ast, mut ctx: CheckCtx, tid: u32) {
+    if tid == NO_NODE { return }
+    let i = tid.to_usize()
+    let count = ast.tys[i].array_expr
+    if count != NO_NODE && uses_local(ast, ctx, count) &&
+        !generic_dimension(ast, ast.tys[i].start, ast.tys[i].array_len.as_str()) {
+        ctx.diags.push(diag_new("E0320", "array length references a local variable", ast.tys[i].start, ast.tys[i].end))
+    }
+    check_dimension_scope(ast, mut ctx, ast.tys[i].inner)
+    let mut j = ast.tys[i].args_start.to_usize()
+    let end = j + ast.tys[i].args_len.to_usize()
+    while j < end {
+        check_dimension_scope(ast, mut ctx, ast.ty_ids[j])
+        j += 1usize
+    }
+}
+
 fn check_block(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, bid: u32, expected: str) -> String {
     if bid == NO_NODE || bid.to_usize() >= ast.blocks.len() { return String.from("()") }
     push_scope(mut ctx)
@@ -1273,6 +1304,7 @@ fn check_block(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, bid: u32, exp
         let s_en = ast.stmts[su].end
         match sk {
             .Let => {
+                check_dimension_scope(ast, mut ctx, s_ty)
                 let ann = if s_ty != NO_NODE { ty_to_str(ast, s_ty) } else { String.from("unknown") }
                 let got = check_expr(prog, ast, mut ctx, s_ex, ann.as_str())
                 let bound = if s_ty != NO_NODE {
@@ -1328,17 +1360,8 @@ fn descriptor_property(variant: bool, key: str) -> Option<String> {
 
 fn integer_fits(ty: str, base: IntBase, text: str, negative: bool) -> bool {
     if ty == "u128" || ty == "i128" { return true }
-    let unsigned = ty.starts_with("u")
-    let width = if ty == "u8" || ty == "i8" { 8u32 }
-        else if ty == "u16" || ty == "i16" { 16u32 }
-        else if ty == "u32" || ty == "i32" { 32u32 }
-        else { 64u32 }
-    let high_bit = 1u64 << (width - 1u32)
-    let limit = if unsigned {
-        if negative { 0u64 } else { high_bit + (high_bit - 1u64) }
-    } else if negative { high_bit } else { high_bit - 1u64 }
     match unsigned_magnitude(base, text) {
-        Some(value) => value <= limit, None => false,
+        Some(value) => ready(checked(ty, value, negative)), None => false,
     }
 }
 
@@ -1394,8 +1417,8 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                         }
                         ty = vt
                     }
-                    None => match resolve_constant(prog, ctx.caller_mod, ns) {
-                        Some((mi, item)) => { ty = bind_constant(prog.mods[mi].ast, item, mut ctx, eu) }
+                    None => match constant_reference(prog, ctx.caller_mod, eu) {
+                        Some((mi, item)) => { ty = bind_constant(prog, mi, item, mut ctx, eu) }
                         None => {
                             if is_enum_name(prog, ns) || is_struct_name(prog, ns) || ns == "Fs" || ns == "Process" || ns == "Console" || ns == "Stdio" || ns == "Clock" || ns == "Net" || ns == "Tls" || ns == "SockAddr" || ns == "TcpListener" || ns == "TcpStream" || ns == "Tape" || ns == "Gpu" || ns == "Audio" || ns == "Http" || ns == "Db" || ns == "Vec" || ns == "Map" || ns == "Set" || ns == "String" || ns == "Some" || ns == "Ok" || ns == "Err" || ns == "IoError" || ns == "FmtError" || ns == "Chan" || ns == "AtomicBool" || ns == "table" || ns == "columns" || ns == "mat4" || ns == "vec2" || ns == "vec3" || ns == "vec4" || ns == "vec2u" || ns == "vec3u" || ns == "vec4u" {
                                 ty = etext.clone()
@@ -1693,6 +1716,16 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
         }
         .Field => {
+            if eb == NO_NODE && !uses_local(ast, ctx, ea) {
+                match constant_reference(prog, ctx.caller_mod, eu) {
+                    Some((mi, item)) => {
+                        let resolved = bind_constant(prog, mi, item, mut ctx, eu)
+                        set_expr_ty(mut ctx, eid, resolved.as_str())
+                        return resolved
+                    }
+                    None => {}
+                }
+            }
             let bt = check_expr(prog, ast, mut ctx, ea, "<descriptor>")
             let fnm = etext.as_str()
             if eb != NO_NODE {
@@ -1884,15 +1917,18 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
             if ebool {
                 let et = check_expr(prog, ast, mut ctx, ea, hint_elem.as_str())
-                let _ = check_expr(prog, ast, mut ctx, eb, "usize")
+                let count_ty = integer_type(prog, ctx.caller_mod, eb.to_usize(), "usize")
+                let _ = check_expr(prog, ast, mut ctx, eb, count_ty.as_str())
                 let mut out = String.from("["); out.push_str(et.as_str())
                 let count = eb.to_usize()
-                match repeat_width(ast, count, ctx) {
-                    Some(n) => { out.push_str(";"); out.push_u64_dec(n) }
-                    None => {
-                        if match ast.exprs[count].kind { .Path => true, _ => false } {
-                            out.push_str(";"); out.push_str(ast.exprs[count].text.as_str())
-                        }
+                let named = match ast.exprs[count].kind { .Path => true, _ => false }
+                if named && generic_dimension(ast, est, ast.exprs[count].text.as_str()) {
+                    out.push_str(";"); out.push_str(ast.exprs[count].text.as_str())
+                } else {
+                    let width = if !uses_local(ast, ctx, eb) { array_width(prog, ctx.caller_mod, eb) } else { None }
+                    match width {
+                        Some(n) => { out.push_str(";"); out.push_u64_dec(n) }
+                        None => ctx.diags.push(diag_new("E0320", "invalid array length", ast.exprs[count].start, ast.exprs[count].end)),
                     }
                 }
                 out.push_str("]"); ty = out
@@ -1975,7 +2011,7 @@ fn static_receiver_kind(prog: ResolvedProgram, ast: Ast, ctx: CheckCtx, ea: u32)
     }
     if is_int_ty(nm) || is_float_ty(nm) || nm == "bool" || nm == "char" || nm == "str" { return 1u32 }
     if is_struct_name(prog, nm) || is_enum_name(prog, nm) { return 0u32 }
-    match resolve_constant(prog, ctx.caller_mod, nm) {
+    match constant_reference(prog, ctx.caller_mod, eu) {
         Some(_) => { return 0u32 }
         None => {}
     }
