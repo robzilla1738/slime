@@ -1397,3 +1397,19 @@ time slime test packages/media --offline --no-record --json
 ```
 
 Five frames each across twelve variants. Motion JPEG mean absolute error 0.0241 against FFmpeg, including omitted Annex K Huffman tables. BGR24 and BGRX32 both matched byte for byte. Includes audio-first tracks, padded rows, both image orientations, odd chunk sizes, record lists and AVIX continuations. All 21 damaged inputs or inadequate limits preserved prior output. The existing JPEG controls, 21 VM tests and locked resolution passed. Build 46.54 s, driver 4,162,024 bytes (+33,968), AVI 0.59 s, JPEG 0.90 s and VM 3.45 s. Interlaced paired fields, palette formats, dropped-frame synthesis, other AVI codecs, hardware testing and D09 fuzz and throughput qualification remain open.
+
+## Gapless Layer III playback
+
+Proof 135bcce0, implementation 385e1131. macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, LAME 4.1, FFmpeg 9.1. The raw control returned 10,368 samples per channel from an 8,429-frame input and there was no gapless API. The raw decoder still preserves complete granules. Both entry points budget all coded samples before allocation.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_mp3_gapless.py "$MCLI"
+time python3 -B packages/media/tests/test_mp3_lsf.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+Every LAME and Lavc test returned exactly 8,429 frames at the requested rate. Worst normalized RMS error 0.000000507 against FFmpeg mp3float. Includes VBR, CBR, mono, stereo, CRC protection, MPEG-1, MPEG-2 and MPEG-2.5. Fifteen broken extensions preserved previous output. The untagged recording retained the exact raw result. Prior low-rate cases, locked resolution and 21 VM tests passed. Build 43.54 s, driver 4,162,376 bytes (+352), proof 0.64 s, low-rate controls 0.67 s, VM 3.49 s. Metadata outside recognized Xing/Info extensions, decoder flushing for insufficient trailing padding, hardware verification and D09 fuzz and throughput qualification remain open.
