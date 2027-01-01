@@ -1,0 +1,55 @@
+//! Find AAC payloads in adjacent ADTS frames.
+
+@copy
+pub enum AdtsFramesError { InvalidData, Capacity }
+
+@no_alloc
+fn entry(src: [u8], pos: usize) -> Result<(usize,usize,usize), AdtsFramesError> {
+    if src.len() - pos < 7usize || src[pos] != 255u8 || (src[pos + 1usize] & 246u8) != 240u8 {
+        return Err(.InvalidData)
+    }
+    if ((src[pos + 2usize] >> 2u32) & 15u8) > 12u8 || (src[pos + 6usize] & 3u8) != 0u8 {
+        return Err(.InvalidData)
+    }
+    let header = if (src[pos + 1usize] & 1u8) == 1u8 { 7usize } else { 9usize }
+    let high = (src[pos + 3usize] & 3u8).to_usize()
+    let middle = src[pos + 4usize].to_usize()
+    let low = (src[pos + 5usize] >> 5u32).to_usize()
+    let size = high * 2048usize + middle * 8usize + low
+    if size <= header || size > src.len() - pos { return Err(.InvalidData) }
+    Ok((pos + header,size - header,pos + size))
+}
+
+@no_alloc
+pub fn payloads(src: [u8], mut dst: [usize]) -> Result<usize, AdtsFramesError> {
+    let mut pos = 0usize
+    let mut count = 0usize
+    while pos < src.len() {
+        let (_, _, next) = entry(src, pos)?
+        if dst.len() - count < 2usize { return Err(.Capacity) }
+        count += 2usize
+        pos = next
+    }
+    pos = 0usize
+    for i in 0usize..(count / 2usize) {
+        let (start, length, next) = entry(src, pos)?
+        dst[2usize * i] = start
+        dst[2usize * i + 1usize] = length
+        pos = next
+    }
+    Ok(count)
+}
+
+test "example" {
+    let src = [255u8,241u8,80u8,128u8,1u8,31u8,252u8,9u8]
+    let mut spans = [0usize; 2]
+    assert payloads(src,mut spans)? == 2usize
+    assert spans[0usize] == 7usize && spans[1usize] == 1usize
+}
+
+test "boundaries" {
+    let mut spans = [81usize; 2]
+    assert payloads([255u8,241u8,80u8,128u8,1u8,31u8,252u8],mut spans).is_err()
+    assert payloads([255u8,241u8,80u8,128u8,1u8,31u8,253u8,0u8],mut spans).is_err()
+    assert spans[0usize] == 81usize
+}

@@ -1,0 +1,75 @@
+//! Verify PNG chunk names and CRCs while finding payload byte ranges.
+
+@copy
+pub enum PngChunksError { InvalidData, Capacity }
+
+@no_alloc
+fn word(src: [u8], at: usize) -> u32 {
+    let mut value = 0u32
+    for i in 0usize..4usize { value = (value << 8u32) | src[at + i].to_u32() }
+    value
+}
+
+@no_alloc
+fn crc(src: [u8], start: usize, end: usize) -> u32 {
+    let mut value = 4294967295u32
+    for i in start..end {
+        value = value ^ src[i].to_u32()
+        for bit in 0usize..8usize {
+            let low = value & 1u32
+            value = value >> 1u32
+            if low != 0u32 { value = value ^ 0xedb88320u32 }
+        }
+    }
+    value ^ 4294967295u32
+}
+
+@no_alloc
+fn entry(src: [u8], pos: usize) -> Result<(usize,usize,usize), PngChunksError> {
+    if src.len() - pos < 12usize { return Err(.InvalidData) }
+    let size = word(src, pos).to_usize()
+    if size > 2147483647usize || size > src.len() - pos - 12usize { return Err(.InvalidData) }
+    for i in 0usize..4usize {
+        let b = src[pos + 4usize + i]
+        let upper = b >= 65u8 && b <= 90u8
+        let lower = b >= 97u8 && b <= 122u8
+        if !upper && (!lower || i == 2usize) { return Err(.InvalidData) }
+    }
+    let end = pos + 8usize + size
+    if crc(src, pos + 4usize, end) != word(src, end) { return Err(.InvalidData) }
+    Ok((pos + 8usize,size,end + 4usize))
+}
+
+@no_alloc
+pub fn chunks(src: [u8], mut dst: [usize]) -> Result<usize, PngChunksError> {
+    let mut pos = 0usize
+    let mut count = 0usize
+    while pos < src.len() {
+        let (_, _, next) = entry(src, pos)?
+        if dst.len() - count < 2usize { return Err(.Capacity) }
+        count += 2usize
+        pos = next
+    }
+    pos = 0usize
+    for i in 0usize..(count / 2usize) {
+        let (start, length, next) = entry(src, pos)?
+        dst[2usize * i] = start
+        dst[2usize * i + 1usize] = length
+        pos = next
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut spans = [0usize; 2]
+    let end = [0u8,0u8,0u8,0u8,73u8,69u8,78u8,68u8,174u8,66u8,96u8,130u8]
+    assert chunks(end,mut spans)? == 2usize
+    assert spans[0usize] == 8usize && spans[1usize] == 0usize
+}
+
+test "boundaries" {
+    let mut spans = [71usize; 2]
+    let corrupt = [0u8,0u8,0u8,0u8,73u8,69u8,78u8,68u8,174u8,66u8,96u8,131u8]
+    assert chunks(corrupt,mut spans).is_err()
+    assert chunks([255u8;12],mut spans).is_err() && spans[0usize] == 71usize
+}
