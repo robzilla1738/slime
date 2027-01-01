@@ -2672,3 +2672,37 @@ test "read after write" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_search_remove() {
+    let source = r#"namespace search_remove
+pub fn search(mut values:Vec<u64>, v:u64) -> u64 fails { NotFound } {
+    let k = values.view_of().find_index({ item => item == v }) ?? values.len()
+    values.swap_remove(k)?
+}
+pub fn bounded(base:i64, term:i64) -> i64 {
+    base.checked_add(term) catch { std.Overflow => { 0i64 } }
+}
+test "missing search and checked sums" {
+    let values = Vec.filled(3u64, 9u64)
+    values[2] = 8u64
+    assert values.any({ v => v == 8u64 })
+    assert search(mut values, 9u64)? == 9u64
+    assert values[0] == 8u64
+    assert (try { search(mut values, 7u64)? } catch { _ => 20u64 }) == 20u64
+    assert bounded(std.i64.MAX, 1i64) == 0i64
+    assert bounded(8i64, 2i64) == 10i64
+}
+"#;
+    let dir = source_tree(
+        "search_remove",
+        &[
+            ("package.blood", "Package { name: \"search_remove\", caps: [] }\n"),
+            ("search_remove.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
