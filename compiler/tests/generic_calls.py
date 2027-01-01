@@ -188,6 +188,19 @@ class GenericCalls(unittest.TestCase):
             self.assertGreater(run.returncode, 0)
             self.assertIn("E0301", run.stdout)
 
+    def test_structural_instantiation_cycle(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            for functions in [
+                "fn grow<T>(x: T) { grow(Some(x)) }",
+                "fn grow<T>(x: T) { again(Some(x)) } fn again<U>(x: U) { grow(x) }",
+            ]:
+                path.write_text(functions + "\npub fn main() { grow(1i32) }")
+                run = subprocess.run([os.environ["Z03_SLIMEC"], "check", path],
+                                     capture_output=True, text=True, timeout=5)
+                self.assertGreater(run.returncode, 0)
+                self.assertIn("E0408", [d["code"] for d in json.loads(run.stdout)["diags"]])
+
     def test_contradictory_arguments(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             path = Path(work) / "main.slime"
