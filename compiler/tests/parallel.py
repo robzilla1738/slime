@@ -58,6 +58,39 @@ class Parallel(unittest.TestCase):
             }
         """, "526850\n")
 
+    def test_offsets(self):
+        self.compare("""
+            pub fn main() {
+                let total = par for idx, item in 11usize..14usize { idx + item }
+                println(total)
+                let data = [10usize, 11usize, 12usize]
+                let sum = par for k,v in data { k * v }
+                println(sum)
+            }
+        """, "39\n35\n")
+
+    def test_unsafe_capture(self):
+        import json
+        import os
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory(dir=".") as wd:
+            path = Path(wd) / "bad.slime"
+            for operations in (
+                "let mut value = 0usize; par for i in 0usize..4usize { value += i }",
+                "let mut a = [0usize;4]; par for i in 0usize..4usize { a[0usize] = i }",
+                "let mut a = [0usize;4]; par for i in 0usize..4usize { a[i] = a[0usize] }",
+                "let mut a = [0usize;4]; let s = a.as_slice(); par for i in 0usize..4usize { a[i] = s[i] }",
+            ):
+                path.write_text("pub fn main() { " + operations + " }")
+                for key in ("SLIME", "Z03_SLIMEC"):
+                    with self.subTest(program=operations, compiler=key):
+                        run = subprocess.run([os.environ[key], "check", path],
+                                             capture_output=True, text=True, timeout=10)
+                        self.assertGreater(run.returncode, 0)
+                        if key == "Z03_SLIMEC":
+                            self.assertIn("E0421", {d["code"] for d in json.loads(run.stdout)["diags"]})
+
     def test_dataframe(self):
         got = native_testing.NativeTesting.compare(self, Path("packages/dataframe/src/lib.slime"))
         self.assertEqual(len(got), 1)
