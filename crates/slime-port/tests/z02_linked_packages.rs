@@ -2540,3 +2540,33 @@ test "borrowed grade" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_nested_record_and_optional_buffers_preserve_scope_and_lengths() {
+    let source = r#"namespace entries
+pub struct Cache { slots:Vec<Cache.Slot> }
+@derive(Copy, Eq)
+priv struct Cache.Slot { key:u64 }
+priv fn Cache.Slot.empty() -> Cache.Slot { Cache.Slot { key:7u64 } }
+pub fn Cache.size(table: Cache) -> u64 { table.slots.len() }
+test "private nested record and optional buffers" {
+    let slots = Vec.filled(5u64, Cache.Slot.empty())
+    let pool = Cache { slots:move slots }
+    assert pool.size() == 5u64
+    assert pool.slots[4].key == 7u64
+    let flags:Vec<Option<u64>> = Vec.filled(3u64, .None)
+    assert flags[2] is .None
+}
+"#;
+    let dir = source_tree(
+        "nested_slots",
+        &[
+            ("package.blood", "Package { name: \"entries\", caps: [] }\n"),
+            ("entries.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
