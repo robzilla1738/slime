@@ -1,0 +1,18 @@
+struct Row<T> { entry: Option<T> }
+trait Count { fn count(self) -> usize }
+trait Grade { fn rank(self) -> usize }
+impl<T> Count for Row<T> { fn count(self) -> usize { 5usize } }
+impl Grade for Row<u8> { fn rank(self) -> usize { 7usize } }
+impl Grade for Row<u64> { fn rank(self) -> usize { 11usize } }
+fn total<K: Count>(row: K) -> usize { row.count() }
+fn grade<K: Grade>(row: K) -> usize { row.rank() }
+
+pub fn main() -> i32 {
+    let left = Row { entry: .None }
+    let right = Row { entry: .None }
+    if total(left) != 5usize || total(right) != 5usize { return 1 }
+    if grade(left) != 7usize || grade(right) != 11usize { return 2 }
+    let a: Row<u8> = left
+    let b: Row<u64> = right
+    0
+}

@@ -1,0 +1,12 @@
+struct Row<T> { entry:T }
+trait Rank { fn base() -> usize }
+impl Rank for Row<u8> { fn base() -> usize { 7usize } }
+impl Rank for Row<u64> { fn base() -> usize { 11usize } }
+fn grade<K: Rank>(row:K) -> usize { K.base() }
+pub fn main() -> i32 {
+    let a = Row { entry: 1u8 }
+    let b = Row { entry: 1u64 }
+    if grade(a) != 7usize {return 1}
+    if grade(b) != 11usize {return 2}
+    0
+}

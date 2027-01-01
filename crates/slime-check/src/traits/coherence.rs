@@ -12,6 +12,56 @@ use crate::ty::{subst_ty, InferKind, Ty, TypeCtx};
 
 pub(crate) type ActiveBounds = HashMap<u32, Vec<(Option<DefId>, String, Span)>>;
 
+/// A fresh impl probe owns a separate inference table. Caller variables,
+/// including nested ones, have no meaning in that table even if ids coincide.
+pub(super) fn pending_input(ty: &Ty) -> bool {
+    use crate::ty::ConstLen;
+    match ty {
+        Ty::Infer(_) | Ty::Array(_, Some(ConstLen::Infer(_))) => true,
+        Ty::TypeRef(t)
+        | Ty::Option(t)
+        | Ty::VecList(t)
+        | Ty::Table(t)
+        | Ty::Columns(t)
+        | Ty::ColumnsView { elem: t, .. }
+        | Ty::Id(t)
+        | Ty::Set(t)
+        | Ty::Tape(t)
+        | Ty::DiffWitness(t)
+        | Ty::Owned(t)
+        | Ty::Shared(t)
+        | Ty::Weak(t)
+        | Ty::Box(t)
+        | Ty::Ptr(t)
+        | Ty::MutPtr(t)
+        | Ty::Secret(t)
+        | Ty::Wrapping(t)
+        | Ty::Saturating(t)
+        | Ty::Chan(t)
+        | Ty::RecvState(t)
+        | Ty::SendOwnedResult(t)
+        | Ty::RecvWaitResult(t)
+        | Ty::SendWaitResult(t)
+        | Ty::WaitEvent(t)
+        | Ty::Lock(t)
+        | Ty::Iter(t)
+        | Ty::Slice(t)
+        | Ty::View(t)
+        | Ty::MutView(t)
+        | Ty::Range(t)
+        | Ty::Array(t, _) => pending_input(t),
+        Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) | Ty::Run(a, b) => {
+            pending_input(a) || pending_input(b)
+        }
+        Ty::Branch(a, b, c) => pending_input(a) || pending_input(b) || pending_input(c),
+        Ty::Tuple(ts) | Ty::Named(_, ts) => ts.iter().any(pending_input),
+        Ty::Fn { params, ret, .. } | Ty::Closure { params, ret, .. } => {
+            params.iter().any(|(_, t)| pending_input(t)) || pending_input(ret)
+        }
+        _ => false,
+    }
+}
+
 /// Instantiates an `impl` block's generic params with fresh disjoint inference variables.
 fn freshen_impl(
     tctx: &mut TypeCtx,
@@ -156,7 +206,7 @@ fn find_impl_inner<'a>(
     visited: &mut HashSet<(DefId, String)>,
     depth: usize,
 ) -> Option<(&'a HirImpl, Vec<Ty>)> {
-    if depth > 16 {
+    if depth > 16 || pending_input(ty) || trait_args.iter().any(pending_input) {
         return None;
     }
     let args_key: String = trait_args
