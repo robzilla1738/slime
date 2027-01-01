@@ -386,6 +386,38 @@ impl BloodCtx<'_> {
         ))
     }
 
+    // If both arms select a slice of the same owner, compute only the
+    // chosen arm's bounds and setup. Open the mutable view afterwards.
+    fn selected_range(&mut self, name: &str, cond:&Expr, yes:&[Stmt], no:&[Stmt]) -> Option<(String,View,String)> {
+        fn bounds(branch:&[Stmt]) -> Option<(&Expr,Vec<Stmt>)> {
+            let (Stmt::Expr(Expr::Call {callee,args,line,..}), prefix) = branch.split_last()? else {return None};
+            let Expr::Field(owner,method,_) = callee.as_ref() else {return None};
+            let [lo,hi]=args.as_slice() else {return None};
+            if !matches!(method.as_str(),"slice_mut"|"slice_u8_mut") || prefix.iter().any(|s|matches!(s,Stmt::Let{..})) {
+                return None;
+            }
+            let typed = |value:&Expr| Expr::Call {
+                callee:Box::new(Expr::Field(Box::new(value.clone()),"to_usize".into(),*line)),
+                args:Vec::new(),type_args:Vec::new(),line:*line
+            };
+            let mut stmts=prefix.to_vec();
+            stmts.push(Stmt::Expr(Expr::Tuple(vec![typed(&lo.2),typed(&hi.2)],*line)));
+            Some((owner,stmts))
+        }
+        let (owner,left)=bounds(yes)?;
+        let (other,right)=bounds(no)?;
+        if path(owner)? != path(other)? { return None; }
+        let ty=self.infer_expr_type(owner)?;
+        let item=ty.strip_prefix("Vec<")?.strip_suffix('>')?;
+        let source=self.render_expr(owner,None);
+        let test=self.render_expr(cond,Some("bool"));
+        let a=self.render_block_with_type(&left,Some("(usize, usize)"));
+        let b=self.render_block_with_type(&right,Some("(usize, usize)"));
+        let prefix=format!("_blood_loan_{name}");
+        let setup=format!("let ({prefix}_lo, {prefix}_hi) = if {test} {{ {a} }} else {{ {b} }}\nlet mut {prefix} = {source}.as_mut_slice()\nassert {prefix}_lo <= {prefix}_hi && {prefix}_hi <= {prefix}.len()");
+        Some((setup, View::Range(prefix),format!("[{item}]")))
+    }
+
     // A named range is shared in Slime. Capture a writable whole view and
     // evaluate the endpoints once, then reborrow the range at the call.
     pub(super) fn mutable_range(
@@ -393,6 +425,11 @@ impl BloodCtx<'_> {
         name: &str,
         init: &Expr,
     ) -> Option<(String, View, String)> {
+        if let Expr::If { cond, then_body, else_body: Some(other), .. } = init {
+            if let Expr::Block(no, _) = other.as_ref() {
+                return self.selected_range(name,cond,then_body,no);
+            }
+        }
         let Expr::Call {
             callee,
             args,
