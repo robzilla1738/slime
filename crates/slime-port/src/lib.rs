@@ -450,6 +450,7 @@ pub fn port_package(
 
     report.files_total = files.len();
     let mut package = package::Package::default();
+    let mut ts_package = ts::Package::default();
     let mut c_files = Vec::new();
     let mut c_headers = c::Headers::default();
     let mut go_groups = go::Packages::default();
@@ -458,32 +459,22 @@ pub fn port_package(
         let text = fs::read_to_string(src_dir.join(rel))?;
         let label = rel.to_string_lossy().replace('\\', "/");
         let is_test = lang.is_test_file(rel);
-        if matches!(lang, SourceLang::Go | SourceLang::Blood) {
-            let result = match lang {
-                SourceLang::Go => go_groups.push(rel.parent().unwrap_or(Path::new("")), &text, &label),
-                _ => blood_package.push(&text, &label, is_test),
-            };
-            if let Err(err) = result {
-                match err {
-                    PortError::Parse { .. } => report.parse_errors += 1,
-                    other => return Err(other),
-                }
-            }
-            continue;
-        }
-        if lang == SourceLang::C {
-            match c::prepare(src_dir, &mut c_headers, &text, &label, is_test) {
-                Ok(file) => c_files.push(file),
-                Err(PortError::Parse { .. }) => report.parse_errors += 1,
-                Err(other) => return Err(other),
-            }
-            continue;
-        }
-        match port_source(lang, &text, &label, is_test) {
-            Ok(module) => { package.add_file(rel, module, &mut report)?; }
+        let result = match lang {
+            SourceLang::Go => go_groups.push(rel.parent().unwrap_or(Path::new("")), &text, &label),
+            SourceLang::TypeScript => ts_package.push(&text, &label, is_test),
+            SourceLang::Blood => blood_package.push(&text, &label, is_test),
+            SourceLang::C => c::prepare(src_dir, &mut c_headers, &text, &label, is_test)
+                .map(|file| c_files.push(file)),
+        };
+        match result {
+            Ok(()) => {}
             Err(PortError::Parse { .. }) => report.parse_errors += 1,
             Err(other) => return Err(other),
         }
+    }
+    let needs_text = ts_package.needs_regex();
+    for (path, module) in ts_package.emit() {
+        package.add_file(&path, module, &mut report)?;
     }
     for (module, unit) in c::link(c_files) {
         let source = module.source_path.clone();
@@ -506,13 +497,16 @@ pub fn port_package(
     let has_main = package.write(out_dir)?;
 
     if opts.emit_slime_toml {
-        let toml = render_slime_toml(
+        let mut toml = render_slime_toml(
             &final_name,
             &report.version,
             has_main,
             report.uses_trusted,
             &report.capabilities,
         );
+        if needs_text {
+            toml.push_str(&ts::text_dependency(out_dir)?);
+        }
         fs::write(out_dir.join("slime.toml"), toml)?;
     }
 

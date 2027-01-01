@@ -1,0 +1,25 @@
+
+use text.regex.{Regex}
+
+pub struct TsGroups { pub input: String, pub spans: Vec<Option<usize>> }
+
+impl TsGroups {
+    pub fn read(pattern: str, value: TsValue) -> Result<TsGroups, String> {
+        let Ok(regex) = Regex.compile(pattern) else { return Err(String.from("invalid regex")) }
+        let input = value.display()
+        let spans = regex.captures(input.as_str())
+        Ok(TsGroups { input: input, spans: spans })
+    }
+
+    pub fn capture(self, index: usize, take fallback: TsValue) -> TsValue {
+        let start = index * 2usize
+        if start + 1usize < self.spans.len() {
+            if let Some(a) = self.spans[start] {
+                if let Some(b) = self.spans[start + 1usize] {
+                    return TsValue.Text(String.from(self.input.as_str()[a..b]))
+                }
+            }
+        }
+        fallback
+    }
+}

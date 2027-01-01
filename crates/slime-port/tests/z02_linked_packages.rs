@@ -1027,3 +1027,190 @@ void test_init(void) {
     run(&dir, "./init", &[]);
     check(SourceLang::C, &dir.join("pkg"), 1, 0, 1);
 }
+
+#[test]
+fn typescript_nested_suites_preserve_names_and_module_constants() {
+    let dir = source_tree(
+        "nested_suites",
+        &[
+            (
+                "package.json",
+                r#"{"name":"rates","version":"1.0.0","type":"module"}"#,
+            ),
+            (
+                "rates.ts",
+                r#"
+const base = 1000;
+const hour: number = base * 60 * 60;
+export function hours(count: number): number { return count * hour; }
+"#,
+            ),
+            (
+                "rates.test.ts",
+                r#"
+import { describe, it } from "node:test";
+import assert from "node:assert";
+import { hours } from "./rates.ts";
+describe("hours", () => {
+    describe("forward", () => {
+        it("half", () => { assert.strictEqual(hours(0.5), 1800000); });
+    });
+    describe("reverse", () => {
+        it("half", () => { assert.strictEqual(hours(-0.5), -1800000); });
+    });
+});
+"#,
+            ),
+        ],
+    );
+    run(&dir, "node", &["--test", "rates.test.ts"]);
+    check(SourceLang::TypeScript, &dir, 2, 1, 2);
+}
+
+#[test]
+fn typescript_guards_and_named_captures_are_executed() {
+    let dir = source_tree(
+        "labels",
+        &[
+            (
+                "package.json",
+                r#"{"name":"labels","version":"1.0.0","type":"module"}"#,
+            ),
+            (
+                "labels.ts",
+                r#"
+export function label(input: string): string;
+export function label(input: number): string;
+export function label(input: string | number): string {
+    if (typeof input === "number") { return `#${Math.round(input)}`; }
+    if (typeof input !== "string" || input.length === 0) { throw new Error("empty"); }
+    const found = /^(?<name>[a-z]+)(?<level>\d+)?$/i.exec(input);
+    if (!found?.groups) { return "invalid"; }
+    const { name, level = "0" } = found.groups as { name: string; level?: string; };
+    return `${name.toLowerCase()}:${level}`;
+}
+"#,
+            ),
+            (
+                "labels.test.ts",
+                r##"
+import { describe, it } from "node:test";
+import assert from "node:assert";
+import { label } from "./labels.ts";
+describe("label", () => {
+    it("named", () => { assert.strictEqual(label("AbC007"), "abc:007"); });
+    it("absent", () => { assert.strictEqual(label("Hi"), "hi:0"); });
+    it("invalid", () => { assert.strictEqual(label("1a"), "invalid"); });
+    it("round", () => { assert.strictEqual(label(-2.5), "#-2"); });
+    it("throw", () => { assert.throws(() => { label(""); }); });
+});
+"##,
+            ),
+        ],
+    );
+    run(&dir, "node", &["--test", "labels.test.ts"]);
+    check(SourceLang::TypeScript, &dir, 2, 1, 5);
+}
+
+#[test]
+fn typescript_checked_calls_preserve_strings_special_numbers_and_failures() {
+    let dir = source_tree(
+        "scalar_contracts",
+        &[
+            (
+                "package.json",
+                r#"{"name":"tagged","version":"1.0.0","type":"module"}"#,
+            ),
+            (
+                "measure.ts",
+                r#"
+export function measure(input: number | string): number | string {
+    if (typeof input === 'string') { return input + ":" + input.length; }
+    if (input < 0) { throw new Error("negative"); }
+    return input;
+}
+"#,
+            ),
+            (
+                "measure.test.ts",
+                r#"
+import { it } from "node:test";
+import assert from "node:assert";
+import { measure } from "./measure.ts";
+it("scalars", () => {
+    assert.strictEqual(measure("🎯x"), "🎯x:3");
+    assert.strictEqual(measure(-0), -0);
+    assert.strictEqual(measure(NaN), NaN);
+    assert.throws(() => { measure(-2); });
+});
+"#,
+            ),
+        ],
+    );
+    run(&dir, "node", &["--test", "measure.test.ts"]);
+    check(SourceLang::TypeScript, &dir, 2, 1, 1);
+    fs::write(
+        dir.join("measure.test.ts"),
+        r#"
+import { it } from "node:test";
+import assert from "node:assert";
+import { measure } from "./measure.ts";
+it("wrong sign", () => { assert.strictEqual(measure(-0), 0); });
+it("missing exception", () => { assert.throws(() => { measure(42); }); });
+"#,
+    )
+    .expect("negative fixture");
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..Default::default()
+    };
+    let report = port_package(
+        SourceLang::TypeScript,
+        &dir,
+        &dir.with_extension("negative"),
+        &opts,
+    )
+    .expect("negative package");
+    assert_eq!(
+        report.slime_check.expect("negative results").tests_failed,
+        2
+    );
+}
+
+#[test]
+fn typescript_guarded_blocks_restore_outer_local_and_module_types() {
+    let dir = source_tree(
+        "checked_scope",
+        &[
+            ("package.json", r#"{"name":"scope","version":"1.0.0","type":"module"}"#),
+            ("scope.ts", r#"
+const scale = 3;
+export function units(input: number | string): number {
+    const count = 2;
+    { const count = 9; }
+    if (typeof input === "string") {
+        const scale = 7;
+        if (input.length === 2) { return scale; }
+    } else {
+        const scale = 5;
+        if (input === 1) { return scale; }
+    }
+    return count * scale;
+}
+"#),
+            ("scope.test.ts", r#"
+import { it } from "node:test";
+import assert from "node:assert";
+import { units } from "./scope.ts";
+it("restore", () => {
+    assert.strictEqual(units("hi"), 7);
+    assert.strictEqual(units(1), 5);
+    assert.strictEqual(units("abc"), 6);
+    assert.strictEqual(units(2), 6);
+});
+"#),
+        ],
+    );
+    run(&dir, "node", &["--test", "scope.test.ts"]);
+    check(SourceLang::TypeScript, &dir, 2, 1, 1);
+}
