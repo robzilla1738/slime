@@ -21,7 +21,6 @@ DEFAULT_WORKFLOW_REL = ".github/workflows/release.yml"
 BASELINE_REF = "cdc18ee3"
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-DECISION_LINE_RE = re.compile(r"(?im)^\s*-\s*\*\*Internal decision:\*\*\s*(.+?)\s*$")
 GATE_ROW_RE = re.compile(r"(?m)^\|\s*`(A\d{2})`\s*\|")
 PERSONAL_PATH_RE = re.compile(
     r"(?:/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+|[A-Za-z]:/Users/[A-Za-z0-9._-]+)",
@@ -30,11 +29,6 @@ PERSONAL_PATH_RE = re.compile(
 SECRET_RE = re.compile(
     r"(?:ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})"
 )
-RELEASE_CLAIM_RE = re.compile(
-    r"(?i)\b(?:release|go|publish|ship|approved\s+for\s+release)\b"
-)
-
-
 def _load_module(path: pathlib.Path):
     spec = importlib.util.spec_from_file_location(path.stem, path)
     if spec is None or spec.loader is None:
@@ -293,28 +287,16 @@ def check_evidence_dossier(
         if f"| `{gid}` | {gate['metric']} | {counts} |" not in text:
             errors.append(f"{gid} metric or counts do not match the plan and ledger")
 
-    if len(DECISION_LINE_RE.findall(text)) != 1:
-        errors.append("expected exactly one internal decision")
-    m = DECISION_LINE_RE.search(text)
-    if not m:
-        errors.append("Q10 dossier missing `- **Internal decision:** ...` line")
-    else:
-        raw_decision = m.group(1)
-        head = raw_decision.split("(", 1)[0].strip()
-        head_clean = head.replace("`", "").replace("*", "").strip().upper()
-        requires_hold = summary.get("requires_hold", True) or plan.get("publication_authorized") is not True
-        if requires_hold:
-            if head_clean != "HOLD":
-                errors.append(
-                    f"Q10 dossier MUST declare HOLD while open/missed/provisional/external checks remain, got {head!r}"
-                )
-            if RELEASE_CLAIM_RE.search(head):
-                errors.append(f"Q10 dossier decision header falsely signals release: {head!r}")
-
-    if f"- **Candidate base revision:** `{CANDIDATE_BASE_SHA}`" not in text:
-        errors.append(f"Q10 dossier missing candidate base SHA {CANDIDATE_BASE_SHA}")
-    if f"- **Ledger snapshot:** `{LEDGER_SHA}`" not in text:
-        errors.append(f"Q10 dossier missing ledger snapshot {LEDGER_SHA}")
+    headers = {
+        "Candidate base revision": f"`{CANDIDATE_BASE_SHA}`",
+        "Ledger snapshot": f"`{LEDGER_SHA}`",
+        "Internal decision": "**`HOLD`**",
+        "Publication authorized": "false",
+    }
+    for label, expected in headers.items():
+        pattern = rf"(?im)^[ \t]*-[ \t]+\*\*{re.escape(label)}:\*\*[ \t]*(.*)$"
+        if re.findall(pattern, text) != [expected]:
+            errors.append(f"expected exactly one {label} header with value {expected}")
     return errors
 
 
