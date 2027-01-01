@@ -285,6 +285,16 @@ impl Emitter {
                 self.out.push_str(&format!("// rust import omitted: {line}\n"));
                 continue;
             }
+            if !self.is_root_file && line == "super.*" {
+                if let Some(expanded) = self.super_glob_lines.clone() {
+                    for exp_line in expanded {
+                        self.write_indent();
+                        self.emit_vis(&iu.vis);
+                        self.out.push_str(&format!("use {exp_line}\n"));
+                    }
+                    continue;
+                }
+            }
             // Rewrite root-level `use crate.submod...` to `use submod...` to prevent `crate -> crate` self-cycles.
             let line = if self.is_root_file {
                 if let Some(rest) = line.strip_prefix("crate.") {
@@ -1189,7 +1199,7 @@ impl Emitter {
     }
 }
 
-fn is_omitted_rust_std_import(line: &str) -> bool {
+pub(crate) fn is_omitted_rust_std_import(line: &str) -> bool {
     // Only keep explicit Slime std modules if present; omit Rust std/core/alloc library paths.
     matches!(line, "std" | "core" | "alloc")
         || line.starts_with("core.")
@@ -1259,7 +1269,7 @@ fn is_omitted_rust_std_import(line: &str) -> bool {
         || line.starts_with("std.vec")
 }
 
-fn flatten_use_tree_with_mods(
+pub(crate) fn flatten_use_tree_with_mods(
     tree: &UseTree,
     mut prefix: Vec<String>,
     out: &mut Vec<String>,

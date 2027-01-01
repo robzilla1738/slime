@@ -366,3 +366,50 @@ Consistent with `E09`'s fallback finding and `AGENTS.md`'s no-nerfs rule, Z01 ke
   - `cargo test --locked --offline -p slime-migrate --no-fail-fast`: **98 / 98 passed** (1 unit test + `z01_closure2_regressions` 5/5 + `z01_closure2_rev_adversarial` 6/6 + `z01_closure3_regressions` 9/9 + `z01_closure4_regressions` 4/4 + `z01_closure5_regressions` 6/6 + `z01_closure_regressions` 5/5 + `z01_closure_rev_adversarial` 5/5 + `z01_differential_parity` 3/3 + `z01_review_adversarial` 16/16 + `z01_review_cedar_wave5_adversarial` 4/4 + `z01_review_round2` 11/11 + `z01_round2_regressions` 7/7 + `z01_translate_unit` 10/10 + `z01_w3_review_adversarial` 6/6).
   - `cargo clippy --locked --offline --no-deps -p slime-migrate -p slime-port --all-targets -- -D warnings`: **0 warnings, 0 errors**.
 - **Still open:** `SLIME-26`/`OPEN-100` whole-package `slime check` (`0/26`, `0/100`), `>= 90%` strict M-clean, Wave 5 corpus JSON rerun, and Linux/Windows parity reruns.
+
+## Wave 4B (`v0.1.0/feat/w4b-z01-migrate`, base `eb366bff`)
+
+- **Scope:** strictly `crates/slime-migrate/` (`src/{emit,emit_expr,emit_item,lib}.rs`, `tests/z01_w4b_regressions.rs`) and `docs/v0.1.0/evidence/orders/Z01/{README.md,slime26_w4b_summary.json}`. Zero edits to compiler crates, runtime, stdlib, `slime-cli`, or `verify.rs`. Zero `SLIME_PERF_OVERRIDE`. Zero personal paths in committed files.
+- **Host:** macOS `arm64`, release `slime-migrate` and `slime-cli` built with `--locked --offline`.
+
+### Changes
+
+1. **Boolean-context `!` proof (`src/emit_expr.rs`):** added `Emitter::render_bool_expr` invoked only in Rust boolean syntactic slots (`if`/`while` conditions, `&&`/`||` operands, `match` arm guards, and single-arg predicate closures for `any`/`all`/`find`/`filter`/`position`/`rposition`/`take_while`/`skip_while`/`partition`/`retain`). Known integer `!expr` still emits `~expr`; non-boolean value-position `!unknown` and `(!unknown) == 0` stay honestly flagged `M_AMBIGUOUS_NOT`.
+2. **Lossless W32/W64 widening casts (`src/emit_expr.rs`):** added `("u32", "usize")`, `("i32", "isize")`, `("usize", "u64" | "u128" | "i128")`, and `("isize", "i64" | "i128")` to `is_widening_cast_safe`. Lossy float/char/unknown casts remain honestly flagged `M_LOSSY_CAST`.
+3. **`.zip()` & container closure element-ref inference (`src/emit_expr.rs`):** added `"zip"` to `infer_for_iter_info` (returning `ForIterInfo::Tuple`) and safe container element-ref hints for `sort_by_key`/`dedup_by_key`/`retain` (plus `max_by_key`/`min_by_key`/`inspect` iter hints).
+4. **Parent `use super::*` glob expansion (`src/{emit,emit_item,lib}.rs`):** added `compute_super_glob_lines` + `Emitter::super_glob_lines` (dropping the `submod_by_rel` requirement so `mod.rs` hubs without local declarations expand cleanly) and filtered `implicit_dep_mods` against roots already imported by `super_glob_lines` (preventing shadowing `E0203`). Broke `slime-hir`'s `hir -> hir.builtin -> hir` cycle cleanly (leaving mutually recursive `hir.expr -> hir.items -> hir.expr`).
+
+### `eb366bff` Baseline vs Wave 4B Side-by-Side (`SLIME-26`, macOS `arm64`)
+
+Full JSON summary: [`slime26_w4b_summary.json`](slime26_w4b_summary.json).
+
+| Metric | `eb366bff` Baseline | Wave 4B | Delta |
+| --- | ---: | ---: | ---: |
+| Strict M-clean prod fns | `10,441 / 14,366 (72.68%)` | **`10,622 / 14,366 (73.94%)`** | **`+181 (+1.26 pp)`** |
+| Clean test fns | — | **`5,613 / 8,214 (68.33%)`** | — |
+| Comments preserved | — | **`34,918 / 34,933 (99.96%)`** | — |
+| `M_AMBIGUOUS_NOT` | `1,443` | **`508`** | **`-935 (-64.8%)`** |
+| `M_DEREF` | `4,125` | **`4,058`** | **`-67`** |
+| `M_LOSSY_CAST` | `3,295` | **`3,287`** | **`-8`** |
+| `M_CLONED_COPIED` / `M_TO_OWNED` | `1,399` / `547` | `1,399` / `547` | exact |
+| `M_UNSAFE` / `M_RAW_PTR` | `89` / `540` | **`89` / `540`** | exact (unchanged) |
+| Trusted crates / obligations | — | **`2 / 123`** | intact |
+| `slime-syntax` M-clean prod fns | `398 / 427 (93.21%)` | **`400 / 427 (93.68%)`** | `+2` |
+| `slime-cranelift` M-clean prod fns | `360 / 759 (47.43%)` | **`364 / 759 (47.96%)`** | `+4` |
+| Whole-package `slime check` OK | `0 / 26` | `0 / 26` | `hir -> hir.builtin -> hir` broken; `hir.expr <-> hir.items` remains |
+
+### Verification Commands & Results
+
+```sh
+cargo build --locked --offline --release -p slime-migrate
+cargo clippy --locked --offline --no-deps -p slime-migrate --all-targets -- -D warnings
+SLIME_BIN="$CARGO_TARGET_DIR/release/slime" cargo test --release --locked --offline -p slime-migrate --test z01_w4b_regressions --test z01_review_adversarial --test z01_review_round2 --test z01_closure2_regressions --test z01_closure3_regressions --test z01_closure4_regressions --test z01_closure5_regressions --test z01_review_cedar_wave5_adversarial --test z01_differential_parity --test z01_round2_regressions --test z01_translate_unit --test z01_w3_review_adversarial --test z01_closure2_rev_adversarial --test z01_closure_regressions --test z01_closure_rev_adversarial --lib
+python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+git diff --check
+```
+
+- `cargo clippy --locked --offline --no-deps -p slime-migrate --all-targets -- -D warnings`: **0 warnings, 0 errors**.
+- `z01_w4b_regressions`: **3 / 3 passed** (`bool_context_not_eliminates_ambiguous_not_soundly_and_preserves_non_bool_flags`, `w32_w64_widening_casts_zip_and_sort_by_key_are_clean_and_lossy_stays_flagged`, `super_glob_expansion_breaks_mod_reexport_cycle_cleanly`).
+- Prior `slime-migrate` suites (15 test targets + lib unit test, run against `release/slime`): **96 / 96 passed**.
+- **Pre-existing unrelated failure (untouched `verify.rs`):** `z01_review_spruce_w1j_adversarial::error_and_contradictory_json_must_report_nonzero_diagnostics` fails on `{"ok":false}` returning `0` on `eb366bff`.
+- **Honest open gaps:** `SLIME-26` whole-package `slime check` remains `0 / 26` due to mutually recursive sibling modules (`E0212` in `slime-hir`, `slime-mir`), Rust std/core traits (`E0211`: `fmt.Display`, `std.error.Error`, `IntoIterator`, `Default`, `PartialOrd`, `Ord`, `Drop`, `From`), and const expressions (`E0321`/`E0324`); `SLIME-26` strict M-clean (`73.94%`) remains below `>= 90%`; `OPEN-100` was not re-run in this macOS pass; Linux/Windows reruns remain open.

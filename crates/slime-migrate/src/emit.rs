@@ -88,6 +88,8 @@ pub struct Emitter {
     pub extra_sibling_mods: Vec<(bool, String)>,
     /// Additional `use <path>` lines emitted right after module declarations (for sibling cycle breaks).
     pub extra_header_uses: Vec<String>,
+    /// Expanded parent `use` lines replacing `use super.*` in direct children to break `parent <-> child` cycles.
+    pub super_glob_lines: Option<Vec<String>>,
     /// Items re-exported from `_crate_root` when extracted from `lib.rs`.
     pub extra_root_reexports: Vec<String>,
     /// Private items re-exported from `_crate_root` when extracted from `lib.rs`.
@@ -138,6 +140,7 @@ impl Emitter {
             extra_root_mod_path: "crate._crate_root".to_owned(),
             extra_sibling_mods: Vec::new(),
             extra_header_uses: Vec::new(),
+            super_glob_lines: None,
             extra_root_reexports: Vec::new(),
             extra_root_priv_reexports: Vec::new(),
             extra_root_mods: Vec::new(),
