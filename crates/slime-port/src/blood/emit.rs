@@ -1299,7 +1299,7 @@ impl BloodCtx<'_> {
                         return "_BloodText".into()
                     }
                     if matches!(pat, Pattern::Ident(name) if self.mut_locals.contains(&safe_ident(name))) {
-                        self.owned_type(t)
+                        self.result_type(t, false)
                     } else { self.fmt_type(t) }
                 });
                 let ty_s=ty_s.or_else(|| {
@@ -1966,6 +1966,7 @@ impl BloodCtx<'_> {
             },
             Expr::Char(_, _) => Some("u8".to_owned()),
             Expr::Field(base, field, _) => {
+                if let Some((owner,_)) = self.qualified_variant(expr) { return Some(owner); }
                 if let Some(path) = intrinsics::path(expr) {
                     if let Some((ty, field)) = path
                         .strip_prefix("std.")
@@ -1982,7 +1983,7 @@ impl BloodCtx<'_> {
                     if self.enum_tables.contains(&id) {return self.lookup_type(&id)}
                 }
                 if let Some(bt) = self.infer_expr_type(base) {
-                    if field == "len" && (bt.starts_with("Vec<") || bt.starts_with('[') || matches!(bt.as_str(),"str"|"String")) { return Some("u64".into()); }
+                    if field == "len" && (bt.starts_with("Vec<") || bt.starts_with('[') || matches!(bt.as_str(),"str"|"String"|"_BloodText")) { return Some("u64".into()); }
                     if let Ok(index) = field.parse::<usize>() {
                         if let Some(types) = bt.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
                             return types.split(',').nth(index).map(|s| s.trim().to_owned());
@@ -2030,6 +2031,7 @@ impl BloodCtx<'_> {
                     Some("std.json.decode") => return Some(format!("Result<{}, _BloodJsonBad>",self.fmt_type(type_args.first()?))),
                     _ => {}
                 }
+                if let Some((owner,_)) = self.qualified_variant(callee) { return Some(owner); }
                 if let Some(ty) = self.borrowed_scalar(callee) { return Some(ty); }
                 if let Some(ty) = self.buffer_type(callee, type_args, args, None) { return Some(ty); }
                 if let Some(ty) = self.builtin_type(callee) { return Some(ty); }
@@ -2120,12 +2122,25 @@ impl BloodCtx<'_> {
                 None
             }
             Expr::Unary("try", inner, _) => self.infer_expr_type(inner),
-            Expr::Match { arms, .. } => {
-                let mut types = arms
-                    .iter()
-                    .filter_map(|arm| self.infer_expr_type(&arm.body));
-                let first = types.next()?;
-                types.all(|ty| ty == first).then_some(first)
+            Expr::Match { scrutinee, arms, .. } => {
+                let mut types = arms.iter().filter_map(|arm| {
+                    if let Expr::Ident(id,_) = &arm.body {
+                        let mut scope = BTreeMap::new();
+                        bind_match_pat_type(&arm.pat,self.infer_expr_type(scrutinee).as_deref(),&mut scope);
+                        if let Some(ty) = scope.remove(&safe_ident(id)) {return Some(ty);}
+                    }
+                    self.infer_expr_type(&arm.body)
+                });
+                let mut chosen = types.next()?;
+                for ty in types {
+                    if ty == chosen {continue;}
+                    match (chosen.as_str(),ty.as_str()) {
+                        ("str","_BloodText" | "String") => chosen = ty,
+                        ("_BloodText" | "String", "str") => (),
+                        _ => return None,
+                    }
+                }
+                Some(chosen)
             }
             Expr::Unary("!", _, _) => Some("bool".to_owned()),
             Expr::Unary("-" | "~", inner, _) | Expr::Paren(inner, _) => self.infer_expr_type(inner),
@@ -2185,6 +2200,15 @@ impl BloodCtx<'_> {
 
     // Blood permits positional construction and matching in declaration
     // order even when the enum payload is a named record.
+    fn qualified_variant(&self, expr: &Expr) -> Option<(String, String)> {
+        let Expr::Field(owner, tag, _) = expr else {return None;};
+        let Expr::Ident(name, _) = owner.as_ref() else {return None;};
+        let ty = safe_ident(name);
+        if self.lookup_type(&ty).is_some() {return None;}
+        let id = safe_ident(tag);
+        (self.variants.get(&id)?.contains(&ty)).then_some((ty,id))
+    }
+
     fn positional_record(
         &self,
         name: &str,
@@ -2640,6 +2664,9 @@ impl BloodCtx<'_> {
                     }
                     .into();
                 }
+                if field=="None" && matches!(&**base, Expr::Ident(name,_) if name=="Option") && self.lookup_type("Option").is_none() {
+                    return "None".into();
+                }
                 if field == "HEX_VALUES" && matches!(&**base, Expr::Field(root, enc, _) if enc == "enc" && matches!(&**root, Expr::Ident(name, _) if name == "std")) {
                     let table = (0u8..=255).map(|byte| {
                         char::from(byte).to_digit(16).unwrap_or(255).to_string()
@@ -2696,6 +2723,20 @@ impl BloodCtx<'_> {
                 args,
                 line,
             } => {
+                if intrinsics::path(callee).as_deref()==Some("Option.Some") && args.len()==1 && self.lookup_type("Option").is_none() {
+                    let payload = expected_ty.and_then(|ty|variant_input("Some", Some(ty)));
+                    return format!("Some({})", self.render_expr(&args[0].2,payload));
+                }
+                if let Some((owner,id)) = self.qualified_variant(callee) {
+                    if let Some((_,fields)) = self.positional_record(&id,Some(&owner),args.len()) {
+                        let record = Expr::StructLit {
+                            path: vec![owner,id],
+                            fields: fields.into_iter().zip(args.iter().map(|a|a.2.clone())).collect(),
+                            type_args: type_args.clone(), base: None, line: *line
+                        };
+                        return self.render_expr(&record, expected_ty);
+                    }
+                }
                 let value = self
                     .buffer_call(callee, type_args, args, expected_ty)
                     .unwrap_or_else(|| self.render_call(callee, type_args, args, *line));
@@ -2870,6 +2911,10 @@ impl BloodCtx<'_> {
                 let s = self.render_expr(scrutinee, None);
                 let ty = self.infer_expr_type(scrutinee);
                 let mut parts = Vec::with_capacity(arms.len());
+                let owned = if expected_ty.is_none() {
+                    self.infer_expr_type(expr).filter(|ty| matches!(ty.as_str(),"_BloodText"|"String"))
+                } else {None};
+                let expected_ty = expected_ty.or(owned.as_deref());
                 for arm in arms {
                     let mut scope=BTreeMap::new();
                     bind_match_pat_type(&arm.pat,ty.as_deref(),&mut scope);
