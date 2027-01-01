@@ -3,6 +3,7 @@
 //! and pre-scanning reassigned `let` bindings into `let mut`.
 
 mod branches;
+mod attempts;
 mod json;
 mod buffers;
 mod intrinsics;
@@ -40,6 +41,7 @@ struct BloodCtx<'a> {
     wrapping_ops: bool,
     /// True when the active function had a Blood `fails { ... }` clause.
     in_fails_fn: bool,
+    current_failure: Option<String>,
     error_union: Option<(String, Vec<String>)>,
     /// Local bindings known to be mutated (reassigned, compound-assigned, passed `mut`, or mutated via field/index/push/truncate).
     mut_locals: BTreeSet<String>,
@@ -116,6 +118,7 @@ pub(super) fn emit_linked(
         packed_sizes: BTreeMap::new(),
         wrapping_ops: false,
         in_fails_fn: false,
+        current_failure: None,
         error_union: None,
         mut_locals: BTreeSet::new(),
         display_types: BTreeSet::new(),
@@ -780,6 +783,7 @@ impl BloodCtx<'_> {
                 self.error_union=Some((id.clone(),errors));
                 id
             };
+            self.current_failure=Some(err_ty.clone());
             (format!(" -> Result<{ok_ty}, {err_ty}>"), true)
         } else if ok_ty == "()" {
             (String::new(), false)
@@ -871,6 +875,7 @@ impl BloodCtx<'_> {
             self.em.writeln("}");
         }
         self.error_union=None;
+        self.current_failure=None;
         self.em.exit_fn(f.line, self.in_test_file && fname.starts_with("test_"));
     }
 
@@ -1716,6 +1721,7 @@ impl BloodCtx<'_> {
                             return Some(if self.compact_text { "_BloodText" } else { "String" }.into());
                         }
                         "clone" if args.is_empty() => return owner,
+                        "try_pop" if args.is_empty()=>return owner?.strip_prefix("Vec<")?.strip_suffix('>').map(|t|format!("Option<{t}>")),
                         "unwrap" if args.is_empty() => {
                             let ty=owner?;
                             if let Some(payload)=ty.strip_prefix("Option<").and_then(|t|t.strip_suffix('>')) {return Some(payload.into());}
@@ -2154,7 +2160,14 @@ impl BloodCtx<'_> {
             } => self.buffer_call(callee, type_args, args, expected_ty)
                 .unwrap_or_else(|| self.render_call(callee, type_args, args, *line)),
             Expr::Unary(op, inner, line) => match *op {
-                "try" => self.render_expr(inner, None),
+                "try" => {
+                    if let Expr::Block(body,_)=inner.as_ref() {
+                        if let Some(error)=self.current_failure.clone(){
+                            return self.attempt(body,&error,expected_ty);
+                        }
+                    }
+                    self.render_expr(inner,None)
+                },
                 "spawn" => {
                     self.em.diag(
                         "M_BLOOD_SPAWN",
@@ -2188,6 +2201,8 @@ impl BloodCtx<'_> {
                 format!("(match {s} {{ {p} => true, _ => false }})")
             }
             Expr::Catch(scrut, arms, _) => {
+                if let Some(fallback)=self.optional_fallback(scrut,arms){return fallback;}
+                let mut scoped=None;
                 let mut success = "Ok(_ok) => _ok".to_owned();
                 let mut target = scrut.as_ref();
                 if let Expr::Unary("try", body, _) = target {
@@ -2200,18 +2215,28 @@ impl BloodCtx<'_> {
                                     success = format!("Ok(_ok) => .{}(_ok)", safe_ident(name));
                                 }
                             }
-                            [Stmt::Let { pat, init: Expr::TryQ(call, _), .. }, tail @ ..] => {
+                            [Stmt::Expr(Expr::TryQ(call,_)),Stmt::Expr(value)] if matches!(value,Expr::Bool(..)|Expr::Int(..)|Expr::Str(..))=>{
+                                target=call;
+                                success=format!("Ok(_) => {}",self.render_expr(value,expected_ty));
+                            }
+                            [Stmt::Let { pat, init: Expr::TryQ(call, _), .. }, tail @ ..] if tail.len()<=1 => {
                                 target = call;
                                 success = format!("Ok({}) => {{ {} }}", self.render_pattern(pat), self.render_inline_block(tail));
                             }
-                            _ => {}
+                            _ => {
+                                if let Some(name)=arms.iter().find_map(|arm| {
+                                    if let Pattern::Record{path,..}=&arm.pat {self.record_name(path,None)}else{None}
+                                }){
+                                    scoped=Some(self.attempt(stmts,&name,expected_ty));
+                                }
+                            }
                         }
                     }
                 }
                 let multi = self.call_errors(target);
                 let decoded = matches!(target,Expr::Call{callee,..} if intrinsics::path(callee).as_deref().is_some_and(|name|matches!(name,"std.text.from_utf8_slice"|"std.bytes.to_str")));
                 let numeric = self.infer_expr_type(target).is_some_and(|t| t.ends_with(", _BloodNumError>"));
-                let s = self.conditional_result(target).unwrap_or_else(||self.render_expr(target, None));
+                let s = scoped.or_else(||self.conditional_result(target)).unwrap_or_else(||self.render_expr(target, None));
                 let mut rendered = vec![success];
                 for arm in arms {
                     if let Expr::Rethrow(line) = arm.body {
