@@ -22,21 +22,23 @@ impl<'a> FnEmitter<'a> {
             }
             Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Table(_)) => {
                 let p = self.next_tmp();
+                let descriptor = llvm_type(self.m, &inner);
                 let lp = self.next_tmp();
                 let l32 = self.next_tmp();
                 let l64 = self.next_tmp();
                 let _ = writeln!(self.out, "  {p} = load ptr, ptr {val}");
-                let _ = writeln!(self.out, "  {lp} = getelementptr %slime.Table, ptr {val}, i32 0, i32 1");
+                let _ = writeln!(self.out, "  {lp} = getelementptr {descriptor}, ptr {val}, i32 0, i32 1");
                 let _ = writeln!(self.out, "  {l32} = load i32, ptr {lp}");
                 let _ = writeln!(self.out, "  {l64} = zext i32 {l32} to i64");
                 Ok((p, l64))
             }
             Type::Table(_) => {
+                let descriptor = llvm_type(self.m, &ty);
                 let p = self.next_tmp();
                 let l32 = self.next_tmp();
                 let l64 = self.next_tmp();
-                let _ = writeln!(self.out, "  {p} = extractvalue %slime.Table {val}, 0");
-                let _ = writeln!(self.out, "  {l32} = extractvalue %slime.Table {val}, 1");
+                let _ = writeln!(self.out, "  {p} = extractvalue {descriptor} {val}, 0");
+                let _ = writeln!(self.out, "  {l32} = extractvalue {descriptor} {val}, 1");
                 let _ = writeln!(self.out, "  {l64} = zext i32 {l32} to i64");
                 Ok((p, l64))
             }
@@ -198,6 +200,7 @@ impl<'a> FnEmitter<'a> {
         let Type::Table(tid) = *ok_ty else {
             return Err(CodegenError::new(format!("expected Table Ok payload, got {ok_ty:?}")));
         };
+        let descriptor = llvm_type(self.m, &Type::Table(tid));
         let row_lty = llvm_type(self.m, &self.m.table_types[tid.0 as usize].elem_ty);
         let data = self.next_tmp();
         let len = self.next_tmp();
@@ -209,10 +212,10 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  {cap32} = trunc i64 {len} to i32");
         let _ = writeln!(
             self.out,
-            "  {tbl} = call %slime.Table @__slime_tbl{}_new(i32 {}, i32 {cap32})",
+            "  {tbl} = call {descriptor} @__slime_tbl{}_new(i32 {}, i32 {cap32})",
             tid.0, tid.0
         );
-        let _ = writeln!(self.out, "  store %slime.Table {tbl}, ptr {pay_ok}");
+        let _ = writeln!(self.out, "  store {descriptor} {tbl}, ptr {pay_ok}");
         let _ = writeln!(self.out, "  store i64 0, ptr {i_slot}");
         let l_hd = self.next_lbl("cb_hd");
         let l_bd = self.next_lbl("cb_bd");
@@ -261,6 +264,7 @@ impl<'a> FnEmitter<'a> {
         let Type::Table(tid) = *dst_tbl_ty else {
             return Err(CodegenError::new(format!("expected Table dst, got {dst_tbl_ty:?}")));
         };
+        let descriptor = llvm_type(self.m, &Type::Table(tid));
         let row_lty = llvm_type(self.m, &self.m.table_types[tid.0 as usize].elem_ty);
         let data = self.next_tmp();
         let len = self.next_tmp();
@@ -272,10 +276,10 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  {cap32} = trunc i64 {len} to i32");
         let _ = writeln!(
             self.out,
-            "  {tbl} = call %slime.Table @__slime_tbl{}_new(i32 {}, i32 {cap32})",
+            "  {tbl} = call {descriptor} @__slime_tbl{}_new(i32 {}, i32 {cap32})",
             tid.0, tid.0
         );
-        let _ = writeln!(self.out, "  store %slime.Table {tbl}, ptr {pay_ok}");
+        let _ = writeln!(self.out, "  store {descriptor} {tbl}, ptr {pay_ok}");
         let _ = writeln!(self.out, "  store i64 0, ptr {i_slot}");
         let l_hd = self.next_lbl("cbd_hd");
         let l_bd = self.next_lbl("cbd_bd");
@@ -394,16 +398,18 @@ impl<'a> FnEmitter<'a> {
         let i_slot = self.cap_alloc_slot("i64");
         let name_p_slot = self.cap_alloc_slot("ptr");
         let name_l_slot = self.cap_alloc_slot("i64");
-        let inner_slot = self.cap_alloc_slot("%slime.Table");
+        let descriptor = llvm_type(self.m, &Type::Table(*outer_tid));
+        let element = llvm_type(self.m, &inner_ty);
+        let inner_slot = self.cap_alloc_slot(&element);
         let _ = writeln!(self.out, "  {names} = load ptr, ptr {names_slot}");
         let _ = writeln!(self.out, "  {count} = load i64, ptr {count_slot}");
         let _ = writeln!(self.out, "  {cap32} = trunc i64 {count} to i32");
         let _ = writeln!(
             self.out,
-            "  {outer} = call %slime.Table @__slime_tbl{}_new(i32 {}, i32 {cap32})",
+            "  {outer} = call {descriptor} @__slime_tbl{}_new(i32 {}, i32 {cap32})",
             outer_tid.0, outer_tid.0
         );
-        let _ = writeln!(self.out, "  store %slime.Table {outer}, ptr {pay_ok}");
+        let _ = writeln!(self.out, "  store {descriptor} {outer}, ptr {pay_ok}");
         let _ = writeln!(self.out, "  store i64 0, ptr {i_slot}");
         let l_hd = self.next_lbl("rd_hd");
         let l_bd = self.next_lbl("rd_bd");
@@ -426,10 +432,10 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  store i64 {nl}, ptr {name_l_slot}");
         self.cap_fill_byte_table_direct(&inner_slot, &inner_ty, &name_p_slot, &name_l_slot)?;
         let iv_tbl = self.next_tmp();
-        let _ = writeln!(self.out, "  {iv_tbl} = load %slime.Table, ptr {inner_slot}");
+        let _ = writeln!(self.out, "  {iv_tbl} = load {element}, ptr {inner_slot}");
         let _ = writeln!(
             self.out,
-            "  call %slime.Handle @__slime_tbl{}_insert(ptr {pay_ok}, %slime.Table {iv_tbl})",
+            "  call %slime.Handle @__slime_tbl{}_insert(ptr {pay_ok}, {element} {iv_tbl})",
             outer_tid.0
         );
         let ni = self.next_tmp();

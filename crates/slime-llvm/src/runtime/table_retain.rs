@@ -1205,7 +1205,7 @@ fn emit_buffer_retain_mut(
     let len_p = em.next_tmp();
     let orig_len = em.next_tmp();
     let non_empty = em.next_tmp();
-    let _ = writeln!(em.out, "  {len_p} = getelementptr %slime.Table, ptr {tptr}, i32 0, i32 1");
+    let _ = writeln!(em.out, "  {len_p} = getelementptr %slime.Buffer, ptr {tptr}, i32 0, i32 1");
     let _ = writeln!(em.out, "  {orig_len} = load i32, ptr {len_p}");
     let _ = writeln!(em.out, "  {non_empty} = icmp ne i32 {orig_len}, 0");
     let l_pre = em.next_lbl("bret_pre");
