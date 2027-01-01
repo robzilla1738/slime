@@ -25,14 +25,18 @@ impl BloodCtx<'_> {
             let high = self.render_expr(hi, inner.as_deref());
             let lo = format!("{base}_start");
             let hi = format!("{base}_end");
-            let width = if inner.as_deref() == Some("usize") {
-                ""
-            } else {
-                ".to_usize()"
+            // A distance may exceed the signed element width. Split at -1
+            // before widening so even MIN..MAX never negates the minimum.
+            let distance = match inner.as_deref() {
+                Some("usize") => format!("{hi} - {lo}"),
+                Some(ty) if ty.starts_with('i') => format!(
+                    "if {lo} < 0{ty} && {hi} >= 0{ty} {{ (-1{ty} - {lo}).to_usize() + 1usize + {hi}.to_usize() }} else {{ ({hi} - {lo}).to_usize() }}"
+                ),
+                _ => format!("({hi} - {lo}).to_usize()"),
             };
             (
                 format!("let {lo} = {low}\nlet {hi} = {high}\n"),
-                format!("if {hi} > {lo} {{ ({hi} - {lo}){width} }} else {{ 0usize }}"),
+                format!("if {hi} > {lo} {{ {distance} }} else {{ 0usize }}"),
                 format!("{lo}..{hi}"),
             )
         } else {

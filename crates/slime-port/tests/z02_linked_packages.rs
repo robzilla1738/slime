@@ -3674,6 +3674,38 @@ test "an outer name survives range construction" {
 }
 
 #[test]
+fn blood_signed_spans() {
+    let source = r#"namespace signed_spans
+test "narrow signed capacity is the distance across zero" {
+    let lo = -127i8
+    let hi = 126i8
+    let ns = [n for n in lo..hi]
+    assert ns.len() == 253 && ns[0] == lo && ns[127] == 0 && ns[252] == 125i8
+    let lower = -15i16
+    let end = -9i16
+    let neg = [n + 1i16 for n in lower..end]
+    let none = [n for n in end..lower]
+    assert neg.len() == 6 && neg[0] == -14i16 && neg[5] == -9i16
+    assert none.len() == 0
+}
+"#;
+    let dir = source_tree(
+        "signed_spans",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"signed_spans\", caps: [] }\n",
+            ),
+            ("signed_spans.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
+
+#[test]
 fn blood_owned_search() {
     let source = r#"namespace owned_search
 pub struct Name { pub label: Option<str> }
