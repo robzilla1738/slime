@@ -485,6 +485,8 @@ pub enum Expr {
     Closure {
         /// Parameter patterns.
         params: Vec<Pattern>,
+        /// Written parameter types including mutable slot modes.
+        annotations: Vec<Option<TypeExpr>>,
         /// Closure body statements.
         body: Vec<Stmt>,
         /// Line number.

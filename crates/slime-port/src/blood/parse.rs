@@ -1626,38 +1626,40 @@ impl<'a> Parser<'a> {
     }
 
     fn is_brace_callback(&self) -> bool {
-        if !self.check_sym("{") {
+        if !self.check_sym("{") || !matches!(self.peek(1).map(|t|&t.kind),Some(TokKind::Ident(_))) {
             return false;
         }
-        let mut i = 1;
-        if matches!(self.peek(i).map(|t| &t.kind),Some(TokKind::Ident(k)) if k=="mut") {
-            i += 1;
-        }
-        while matches!(self.peek(i).map(|t| &t.kind), Some(TokKind::Ident(_))) {
-            match self.peek(i + 1).map(|t| &t.kind) {
-                Some(TokKind::Sym("=>")) => return true,
-                Some(TokKind::Sym(",")) => i += 2,
-                _ => return false,
-            }
-        }
-        false
+        let mut probe=Parser {toks:self.toks,pos:self.pos,pending_gt:false,loop_params:Vec::new()};
+        probe.callback_header().is_ok()
     }
 
-    fn parse_brace_callback(&mut self) -> Result<(bool, bool, Expr), (usize, String)> {
-        let line = self.line();
+    fn callback_header(&mut self)->Result<Vec<(Pattern,Option<TypeExpr>)>,ParseErr>{
         self.expect_sym("{")?;
-        let is_mut = self.eat_kw("mut");
-        let mut params = vec![self.parse_pattern()?];
-        while self.eat_sym(",") {
-            params.push(self.parse_pattern()?);
+        let mut inputs=Vec::new();
+        loop{
+            let mutable=self.eat_kw("mut");
+            let binder=self.parse_pattern()?;
+            let annotation=if self.eat_sym(":") {
+                let ty=self.parse_type()?;
+                Some(if mutable{TypeExpr::Mutable(Box::new(ty))}else{ty})
+            }else{None};
+            inputs.push((binder,annotation));
+            if !self.eat_sym(","){break}
         }
         self.expect_sym("=>")?;
+        Ok(inputs)
+    }
+
+    fn parse_brace_callback(&mut self) -> Result<CallArg, ParseErr> {
+        let line = self.line();
+        let is_mut=matches!(self.peek(1).map(|t|&t.kind),Some(TokKind::Ident(n)) if n=="mut");
+        let (params,annotations)=self.callback_header()?.into_iter().unzip();
         let mut body = Vec::new();
         while !self.is_eof() && !self.check_sym("}") {
             body.push(self.parse_stmt()?);
         }
         self.expect_sym("}")?;
-        Ok((is_mut, false, Expr::Closure { params, body, line }))
+        Ok((is_mut, false, Expr::Closure { params, annotations, body, line }))
     }
 
     // Blood's loop parameters are fresh state at each iteration. A
@@ -1715,6 +1717,16 @@ impl<'a> Parser<'a> {
             let line=self.line();
             self.pos+=1;
             return self.parse_state_loop(line);
+        }
+        if self.check_kw("provide") && self.peek(1).is_some_and(|t|matches!(t.kind,TokKind::Sym("{"))) {
+            let saved=self.pos;
+            let line=self.line();
+            self.pos+=2;
+            if self.eat_kw("std") && self.eat_sym(".") && self.eat_kw("tasks") && self.eat_sym(".")
+                && self.eat_kw("PoolTasks") && self.eat_sym("}") {
+                return Ok(Expr::SpecialBlock{kind:"std.tasks.PoolTasks".into(),body:self.parse_block()?,line});
+            }
+            self.pos=saved;
         }
         if self.is_brace_callback() {
             return Ok(self.parse_brace_callback()?.2);
@@ -1780,6 +1792,7 @@ impl<'a> Parser<'a> {
                 body_stmts.push(Stmt::Expr(self.parse_expr(allow_struct)?));
             }
             return Ok(Expr::Closure {
+                annotations:Vec::new(),
                 params,
                 body: body_stmts,
                 line,

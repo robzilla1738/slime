@@ -3,6 +3,7 @@
 //! and pre-scanning reassigned `let` bindings into `let mut`.
 
 mod branches;
+mod workers;
 mod attempts;
 mod display;
 mod receiver;
@@ -51,6 +52,7 @@ struct BloodCtx<'a> {
     /// True when the active function carries `@overflow(wrap)`.
     wrapping_ops: bool,
     uses_workers: bool,
+    needs_pool: BTreeSet<String>,
     /// True when the active function had a Blood `fails { ... }` clause.
     in_fails_fn: bool,
     current_failure: Option<String>,
@@ -141,6 +143,7 @@ pub(super) fn emit_linked(
         packed_sizes: BTreeMap::new(),
         wrapping_ops: false,
         uses_workers: file.uses_workers,
+        needs_pool:BTreeSet::new(),
         in_fails_fn: false,
         current_failure: None,
         visitors: attempts::Visitors::discover(items()),
@@ -513,6 +516,9 @@ impl BloodCtx<'_> {
             }
             Item::Fn(f) => {
                 let fname = safe_ident(alias.unwrap_or(&f.name));
+                if f.needs.iter().any(|cap|cap=="std.tasks.Tasks") {
+                    self.needs_pool.insert(fname.clone());
+                }
                 if f.fails.len() > 1 {
                     self.multi_errors.insert(fname.clone(),f.fails.iter().map(|s|leaf_error_type(s)).collect());
                 }
@@ -873,6 +879,11 @@ impl BloodCtx<'_> {
         for cap in needs {
             // Assertions are checked directly by Slime, with no host provider.
             if cap == "std.test.Asserts" { continue; }
+            if cap=="std.tasks.Tasks" {
+                self.task_scope();
+                self.em.capabilities.insert("Tasks".into());
+                continue;
+            }
             let m = map_blood_capability(cap);
             self.em.capabilities.insert(m.clone());
             if !mapped.contains(&m) {
@@ -1107,6 +1118,10 @@ impl BloodCtx<'_> {
             ret_clause
         };
         let uses_clause = self.map_needs_clause(&f.needs);
+        if f.needs.iter().any(|cap|cap=="std.tasks.Tasks") {
+            params_out.push("_blood_scheduler: _BloodScheduler".into());
+            forward.push("_blood_scheduler".into());
+        }
 
         let cursor = self.cursor_arg(
             owner_ty.as_deref().or(receiver_type),
@@ -2145,6 +2160,7 @@ impl BloodCtx<'_> {
             }
             Expr::Call { callee, type_args, args, .. } => {
                 match intrinsics::path(callee).as_deref() {
+                    Some("std.tasks.par_map") => return Some(format!("Vec<{}>",self.owned_type(type_args.get(1)?))),
                     Some("std.hot.try_box_new_shared") => return Some(format!("Result<u64, {}>",self.fmt_type(type_args.first()?))),
                     Some("std.hot.try_box_take" | "std.hot.try_box_put" | "std.hot.try_box_into_inner") =>
                         return Some(format!("Option<{}>",self.fmt_type(type_args.first()?))),
@@ -3166,7 +3182,8 @@ impl BloodCtx<'_> {
             }
             Expr::Paren(inner, _) => format!("({})", self.render_expr(inner, expected_ty)),
             Expr::Block(stmts, _) => format!("{{ {} }}", self.render_block_with_type(stmts,expected_ty)),
-            Expr::Closure { params, body, .. } => {
+            Expr::Closure { params, annotations, body, .. } => {
+                let declared=annotations.iter().map(|t|t.as_ref().map(|ty|self.fmt_type(ty))).collect::<Vec<_>>();
                 let inputs: Vec<_> = expected_ty
                     .and_then(|t| t.strip_prefix("fn("))
                     .and_then(|t| t.rsplit_once(") -> "))
@@ -3192,7 +3209,7 @@ impl BloodCtx<'_> {
                     .iter()
                     .enumerate()
                     .map(|(i, p)| {
-                        let ty = inputs.get(i).copied().unwrap_or("");
+                        let ty = inputs.get(i).copied().or_else(||declared.get(i)?.as_deref()).unwrap_or("");
                         let value = ty.trim_start_matches("mut ");
                         if let (Some(inner),Pattern::Ident(name))=(value.strip_prefix("view ").filter(|t|is_int_type_name(t)||is_float_type_name(t)||*t=="bool"),p) {
                             let id=safe_ident(name);
@@ -3216,6 +3233,11 @@ impl BloodCtx<'_> {
                 };
                 self.local_types.pop();
                 rendered
+            }
+            Expr::SpecialBlock { kind, body, .. } if kind=="std.tasks.PoolTasks" => {
+                self.task_scope();
+                let inner=self.render_inline_block(body);
+                format!("{{ let _blood_scheduler = _BloodScheduler.Pool\n{inner} }}")
             }
             Expr::SpecialBlock { kind, body, line } => {
                 let code = match kind.as_str() {
@@ -3342,6 +3364,7 @@ impl BloodCtx<'_> {
                 }
             }
         }
+        if let Some(call)=self.worker_call(callee,type_args,args){return call}
         if let Some(call) = self.handle_call(callee, type_args, args) { return call; }
         if let Some(call) = self.json_call(callee,type_args,args) { return call; }
         if let Some(call) = self.verify_call(callee, args) {return call;}
@@ -3453,6 +3476,9 @@ impl BloodCtx<'_> {
 
         let (loans, mut out_args) = self.call_inputs(callee, args, &ptypes, &pmuts);
         self.extend_cursor_call(callee, &mut out_args);
+        if !self.needs_pool.is_empty() && self.calls_pool_function(callee) {
+            out_args.push("_blood_scheduler".into());
+        }
         let ta = if type_args.is_empty() {
             String::new()
         } else {
