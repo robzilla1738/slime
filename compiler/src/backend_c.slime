@@ -4908,6 +4908,13 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
             let mut o = vn; o.push_str("_as_slice("); o.push_str(base.as_str()); o.push_str(")"); return o
         }
     }
+    if m == "swap" && ell == 2u32 && bt.starts_with("[") {
+        let view = slice_type(bt.as_str())
+        let (elem, _) = split_array_ty(bt.as_str())
+        let receiver = borrow_view(bt.as_str(), base.as_str(), view.as_str())
+        let descriptor = save_value(mut cg, view.as_str(), receiver.as_str())
+        return emit_vector_access(prog, ast, mut cg, descriptor.as_str(), view.as_str(), elem.as_str(), m, els, ell)
+    }
     if (m == "as_slice" || m == "as_mut_slice") && bt.starts_with("[") {
         let view = slice_type(bt.as_str())
         register_ty(mut cg.reg, view.as_str())
