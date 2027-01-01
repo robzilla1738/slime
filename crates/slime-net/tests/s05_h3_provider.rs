@@ -1,3 +1,4 @@
+//! Verify the synchronous capability adapter against real loopback QUIC.
 #![cfg(all(feature = "secure-h3", not(target_arch = "wasm32")))]
 use slime_io::NetGrant;
 use slime_net::secure_h3::Provider;

@@ -6,6 +6,8 @@
 //! Reuse a client session for requests to the same HTTPS authority.
 
 mod grant;
+mod provider;
+pub use provider::Provider;
 use grant::Lease;
 pub use grant::{Listener, Network};
 
