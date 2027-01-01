@@ -3690,6 +3690,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/ebml_vint/slime.toml",
+      "name": "ebml_vint",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/edge_science/slime.toml",
@@ -4106,6 +4119,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/midi_vlq/slime.toml",
+      "name": "midi_vlq",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/ml/slime.toml",
@@ -4137,6 +4163,19 @@
       "manifest": "packages/model_import/slime.toml",
       "name": "model_import",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/modified_utf8/slime.toml",
+      "name": "modified_utf8",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -4277,6 +4316,32 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/pbm_row/slime.toml",
+      "name": "pbm_row",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/pcx_rle/slime.toml",
+      "name": "pcx_rle",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/peak_prominence/slime.toml",
       "name": "peak_prominence",
       "raw_edition": "0.5",
@@ -4305,6 +4370,19 @@
       "links": [],
       "manifest": "packages/permutation/slime.toml",
       "name": "permutation",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/png_filter/slime.toml",
+      "name": "png_filter",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4345,6 +4423,19 @@
       "manifest": "packages/queue/slime.toml",
       "name": "queue",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/quoted_printable/slime.toml",
+      "name": "quoted_printable",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -4680,6 +4771,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/tbcd/slime.toml",
+      "name": "tbcd",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/template_engine/slime.toml",
       "name": "template_engine",
       "raw_edition": "0.5",
@@ -4810,6 +4914,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/utf32/slime.toml",
+      "name": "utf32",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/utf8_scan/slime.toml",
       "name": "utf8_scan",
       "raw_edition": "0.5",
@@ -4929,6 +5046,19 @@
       "links": [],
       "manifest": "packages/yaml_lite/slime.toml",
       "name": "yaml_lite",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/z85/slime.toml",
+      "name": "z85",
       "raw_edition": "0.5",
       "targets": [
         "native",

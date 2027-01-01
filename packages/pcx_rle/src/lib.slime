@@ -1,0 +1,62 @@
+//! Pack or unpack a PCX scanline. Runs split at 63 bytes and bytes with both top bits set always use a run. Pass the exact row capacity to bound expansion and compare the returned size with the expected width. Both functions return the number of output elements written. An error may leave a partial prefix.
+
+@copy
+pub enum PcxRleError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn encode(src: [u8], mut dst: [u8]) -> Result<usize, PcxRleError> {
+    let mut pos = 0usize
+    let mut i = 0usize
+    while i < src.len() {
+        let start = i
+        let value = src[i]
+        i += 1usize
+        while i < src.len() && i-start < 63usize && src[i] == value { i += 1usize }
+        if i-start > 1usize || value >= 192u8 {
+            if dst.len() - pos < 2usize { return Err(.Capacity) }
+            dst[pos] = 192u8 | (i-start).to_u8()
+            pos += 1usize
+        }
+        if pos == dst.len() { return Err(.Capacity) }
+        dst[pos] = value
+        pos += 1usize
+    }
+    Ok(pos)
+}
+
+@no_alloc
+pub fn decode(src: [u8], mut dst: [u8]) -> Result<usize, PcxRleError> {
+    let mut pos = 0usize
+    let mut i = 0usize
+    while i < src.len() {
+        let mut n = 1usize
+        if src[i] >= 192u8 {
+            n = (src[i] & 63u8).to_usize()
+            i += 1usize
+            if n == 0usize || i == src.len() { return Err(.InvalidInput) }
+        }
+        if n > dst.len() - pos { return Err(.Capacity) }
+        for j in 0usize..n { dst[pos+j] = src[i] }
+        pos += n
+        i += 1usize
+    }
+    Ok(pos)
+}
+
+test "example" {
+    let mut buf = [0u8; 2]
+    assert encode([199u8,199u8,199u8], mut buf)? == 2usize
+    let mut out = [0u8; 3]
+    assert decode(buf, mut out)? == 3usize && out[2usize] == 199u8
+}
+
+test "reject malformed or short buffers" {
+    let mut out = [0u8; 4]
+    assert decode([192u8,0u8], mut out).is_err()
+    assert decode([255u8], mut out).is_err()
+    assert decode([255u8,42u8], mut out).is_err()
+    assert encode([42u8; 64], mut out)? == 3usize && out[0usize] == 255u8
+}

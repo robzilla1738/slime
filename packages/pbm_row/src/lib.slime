@@ -1,0 +1,53 @@
+//! Pack PBM P4 rows from one byte per pixel (1 black, 0 white). Pass the exact pixel width as the decode output length. Padding at the low end is written as zero and ignored on input. Both functions return the number of output elements written. An error may leave a partial prefix.
+
+@copy
+pub enum PbmRowError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn width(n: usize) -> usize {
+    n / 8usize + if n % 8usize == 0usize { 0usize } else { 1usize }
+}
+
+@no_alloc
+pub fn encode(src: [u8], mut dst: [u8]) -> Result<usize, PbmRowError> {
+    let n = width(src.len())
+    if dst.len() < n { return Err(.Capacity) }
+    for i in 0usize..n {
+        let start = i * 8usize
+        let mut byte = 0u8
+        for j in 0usize..(src.len() - start).min(8usize) {
+            let bit = src[start+j]
+            if bit > 1u8 { return Err(.InvalidInput) }
+            byte = byte | (bit << (7u32 - j.to_u32()))
+        }
+        dst[i] = byte
+    }
+    Ok(n)
+}
+
+@no_alloc
+pub fn decode(src: [u8], mut dst: [u8]) -> Result<usize, PbmRowError> {
+    if src.len() != width(dst.len()) { return Err(.InvalidShape) }
+    for i in 0usize..dst.len() {
+        dst[i] = (src[i / 8usize] >> (7u32 - (i % 8usize).to_u32())) & 1u8
+    }
+    Ok(dst.len())
+}
+
+test "example" {
+    let mut buf = [0u8; 1]
+    assert encode([1u8,0u8,1u8], mut buf)? == 1usize && buf[0usize] == 160u8
+    let mut out = [0u8; 3]
+    assert decode(buf, mut out)? == 3usize && out[1usize] == 0u8
+}
+
+test "reject malformed or short buffers" {
+    let mut out = [0u8; 1]
+    assert decode([0u8,0u8], mut out).is_err()
+    assert decode([127u8], mut out)? == 1usize && out[0usize] == 0u8
+    assert encode([2u8], mut out).is_err()
+}
