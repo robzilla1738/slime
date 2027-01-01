@@ -4,10 +4,14 @@ use super.av1_warp.{Samples}
 
 @copy
 pub struct Motion {
+    pub global: bool,
     pub second: u8,
     pub sx: i32,
     pub sy: i32,
     pub blend: u8,
+    pub masked: bool,
+    pub invert: bool,
+    pub distance: u8,
     pub wedge: u8,
     pub skip_mode: bool,
     pub dx: i32,
@@ -199,7 +203,7 @@ impl Field {
 }
 
 pub fn blank(w: usize, h: usize) -> Motion {
-    Motion { blend: 0u8, wedge: 0u8, second: 0u8, sx: 0i32, sy: 0i32, skip_mode: false, dx: 0i32, dy: 0i32, w: w.to_u8(), h: h.to_u8(), tx_type: 0u8,
+    Motion { masked: false, invert: false, distance: 0u8, global: false, blend: 0u8, wedge: 0u8, second: 0u8, sx: 0i32, sy: 0i32, skip_mode: false, dx: 0i32, dy: 0i32, w: w.to_u8(), h: h.to_u8(), tx_type: 0u8,
              reference: 0u8, fresh: false, filters: [0u8; 2] }
 }
 

@@ -7,7 +7,8 @@ use super.ivf.{Ivf}
 use super.av1_blend.{Wedge, intra_weight}
 use super.av1_warp.{Warp}
 use super.av1_motion.{Candidates, Field, Motion, Sample, blank}
-use super.av1_inter_tables.{INTER_INTRA, INTER_INTRA_MODE, WEDGE_INDEX, WEDGE_INTER_INTRA, BLEND_CDF,
+use super.av1_inter_tables.{COMPOUND_INDEX, GROUP_INDEX, COMPOUND_TYPE, MASK_CDF,
+                             INTER_INTRA, INTER_INTRA_MODE, WEDGE_INDEX, WEDGE_INTER_INTRA, BLEND_CDF,
                              SKIP_MODE, COMP_REF_TYPE, COMP_REF, COMP_BWD_REF, UNI_COMP_REF, COMPOUND_MODE,
                              USE_OBMC, MOTION_MODE, COMPOUND_CDF, VIDEO_CDF, TAPS, INTER_Y_MODE, IS_INTER, COMP_MODE, SINGLE_REF, NEW_MV, ZERO_MV,
                              REF_MV, DRL_MODE, INTERP_FILTER, MV_CLASS0_FR, MV_FR, MV_CLASS0_HP, MV_HP}
@@ -624,6 +625,7 @@ impl Grid {
 // Reference slots point into the bounded decoded picture vector. Only
 // adaptation state and subsampled motion need separate storage.
 struct Slot {
+    filter_deltas: [i32; 10],
     showable: bool,
     alt_hint: usize,
     saved: Vec<Sample>,
@@ -635,6 +637,8 @@ struct Slot {
 
 @copy
 struct Header {
+    filter_adjust: bool,
+    filter_deltas: [i32; 10],
     shown: bool,
     showable: bool,
     switchable: bool,
@@ -786,6 +790,9 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
     for p in 0usize..3usize {
         if dc[p] != 0i32 || ac[p] != 0i32 { lossless = false }
     }
+    let mut filter_adjust = false
+    let mut filter_deltas = if primary < 8usize { slots[primary].filter_deltas }
+                            else { [1i32,0i32,0i32,0i32,-1i32,0i32,-1i32,-1i32,0i32,0i32] }
     let mut levels = [0i32; 4]
     let mut sharp = 0usize
     let mut lr_type = [0usize; 3]
@@ -801,18 +808,10 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
             levels[3usize] = r.read(data, 6usize).to_i32()
         }
         sharp = r.read(data, 3usize)
-        if r.flag(data) {
-            if inter { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 2024u32)) }
-            let mut intra = 1i32
-            if r.flag(data) {
-                if r.flag(data) { intra = r.signed(data) }
-                for i in 1usize..10usize { let _unused = r.delta(data) }
-            }
-            for i in 0usize..4usize {
-                if levels[i] != 0i32 {
-                    let scale = if levels[i] < 32i32 { 1i32 } else { 2i32 }
-                    levels[i] = min(63usize, clip(levels[i] + intra * scale).to_usize()).to_i32()
-                }
+        filter_adjust = r.flag(data)
+        if filter_adjust && r.flag(data) {
+            for i in 0usize..10usize {
+                if r.flag(data) { filter_deltas[i] = r.signed(data) }
             }
         }
         if seq.cdef {
@@ -858,6 +857,7 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
                 temporal: temporal, refs: refs, ages: ages, indices: indices, hint: hint, refresh: refresh, update: update,
                 adapt: adapt, screen: screen, copy: copy, offset: r.pos / 8usize, lossless: lossless,
                 base: base, delta: delta, dc: dc, ac: ac, qm: qm, levels: levels, sharp: sharp,
+                filter_adjust: filter_adjust, filter_deltas: filter_deltas,
                 damping: damping, cdef_bits: cdef_bits, strengths: strengths, select: select, reduced: reduced })
 }
 
@@ -900,6 +900,7 @@ impl Entropy {
             r.initialize(VIDEO_CDF)
             r.initialize(COMPOUND_CDF)
             r.initialize(BLEND_CDF)
+            r.initialize(MASK_CDF)
         }
         r.initialize([11570u32, 32768u32, 0u32, 16855u32, 32768u32, 0u32,
                       9413u32, 22581u32, 32768u32, 0u32])
@@ -2191,6 +2192,56 @@ impl Entropy {
     }
 }
 
+// AV1 §7.11.3.15. Return the first reference's share of sixteen.
+fn distance_weight(first: usize, second: usize) -> u8 {
+    let a = min(first, 31usize)
+    let b = min(second, 31usize)
+    let near = min(a, b)
+    let far = max(a, b)
+    let weight = if near * 3usize > far * 2usize { 9u8 }
+                 else if near * 5usize > far * 2usize { 11u8 }
+                 else if near * 7usize > far * 2usize { 12u8 }
+                 else { 13u8 }
+    if a < b { weight } else { 16u8 - weight }
+}
+
+fn group_neighbor(v: Motion) -> usize {
+    if v.second != 0u8 { flag_value(v.masked) }
+    else if v.reference == 7u8 { 3usize }
+    else { 0usize }
+}
+
+fn average_neighbor(v: Motion) -> usize {
+    if v.second != 0u8 { flag_value(v.distance == 0u8) }
+    else { flag_value(v.reference == 7u8) }
+}
+
+impl Entropy {
+    fn compound_blend(mut self, data: [u8], seq: Sequence, header: Header,
+                      size: usize, above: Motion, left: Motion, mut mv: Motion) {
+        if (seq.tools & 4usize) != 0usize {
+            let ctx = min(5usize, group_neighbor(above) + group_neighbor(left))
+            mv.masked = self.video_flag(data, GROUP_INDEX, ctx)
+        }
+        if mv.masked {
+            let wedge = (size >= 3usize && size <= 9usize) || size == 18usize || size == 19usize
+            if wedge && !self.video_flag(data, COMPOUND_TYPE, size) {
+                let offset = self.video_base + WEDGE_INDEX + 17usize * size
+                mv.wedge = self.symbol(data, offset, 16usize).to_u8() + 1u8
+            }
+            mv.invert = self.literal(data)
+        } else if (seq.tools & 16usize) != 0usize {
+            let span = 1usize << seq.hint_bits.to_u32()
+            let d0 = header.ages[mv.reference.to_usize() - 1usize]
+            let d1 = header.ages[mv.second.to_usize() - 1usize]
+            let a = min(d0, span - d0)
+            let b = min(d1, span - d1)
+            let ctx = flag_value(a == b) * 3usize + average_neighbor(above) + average_neighbor(left)
+            if !self.video_flag(data, COMPOUND_INDEX, ctx) { mv.distance = distance_weight(a, b) }
+        }
+    }
+}
+
 fn comparable(a: usize, b: usize) -> usize {
     if a == b { 1usize } else if a > b { 2usize } else { 0usize }
 }
@@ -2276,6 +2327,7 @@ impl Entropy {
                 }
             }
         }
+        mv.global = global
         if self.invalid || abs_i(mv.sx) >= 16384i32 || abs_i(mv.sy) >= 16384i32 || abs_i(mv.dx) >= 16384i32 || abs_i(mv.dy) >= 16384i32 {
             return Err(media_err(.InvalidData, self.pos / 8usize, 2031u32))
         }
@@ -2304,7 +2356,7 @@ impl Entropy {
             if mode == 2usize { warped = true; model = samples.fit() }
         }
         if !skip && mv.second != 0u8 && (seq.tools & 20usize) != 0usize {
-            return Err(media_err(.UnsupportedFeature, self.pos / 8usize, 2036u32))
+            self.compound_blend(data, seq, header, size, a, l, mut mv)
         }
         if header.filter != 4usize { mv.filters = [header.filter.to_u8(); 2] }
         else if !skip && !warped && (!global || !large) {
@@ -2362,20 +2414,41 @@ fn predicted(src: Av1Still, p: usize, mv: Motion, second: bool,
     convolve(src.pixels.as_slice(), base, width, height, sx, sy, fx, fy)
 }
 
+fn subsample_mask(mask: [u8], x: usize, y: usize, w: usize, sub: usize) -> i32 {
+    if sub == 1usize { return mask[y * w + x].to_i32() }
+    let stride = w * 2usize
+    let i = (y * stride + x) * 2usize
+    let row = mask[i].to_i32() + mask[i + 1usize].to_i32()
+    (row + mask[i + stride].to_i32() + mask[i + stride + 1usize].to_i32() + 2i32) >> 2u32
+}
+
 impl Plane {
     // Preserve four fractional bits from each predictor before averaging.
-    fn combine(mut self, first: Av1Still, second: Av1Still, mv: Motion, x: usize, y: usize, p: usize) {
+    fn combine(mut self, first: Av1Still, second: Av1Still, mv: Motion, x: usize, y: usize, p: usize, mut mask: Vec<u8>) {
         let sub = if p == 0usize { 1usize } else { first.sub }
         let w = mv.w.to_usize() * 4usize / sub
         let h = mv.h.to_usize() * 4usize / sub
         let x0 = x * 4usize / sub
         let y0 = y * 4usize / sub
+        let wedge = if mv.wedge == 0u8 { None }
+                    else { Some(Wedge.new(w * sub, h * sub, mv.wedge.to_usize() - 1usize, mv.invert)) }
+        let share = if mv.distance == 0u8 { 32i32 } else { mv.distance.to_i32() * 4i32 }
         let stride = self.width * 4usize
         for j in y0..min(y0 + h, self.height * 4usize) {
             for i in x0..min(x0 + w, stride) {
                 let a = (predicted(first, p, mv, false, w, h, i, j) + 64i32) >> 7u32
                 let b = (predicted(second, p, mv, true, w, h, i, j) + 64i32) >> 7u32
-                self.pixels[j * stride + i] = clip((a + b + 16i32) >> 5u32).to_u8()
+                let weight = if !mv.masked { share } else { match wedge {
+                    Some(edge) => edge.weight(i - x0, j - y0, sub),
+                    None => if p == 0usize {
+                        let diff = (abs_i(a - b) + 8i32) >> 4u32
+                        let raw = min(64usize, 38usize + (diff / 16i32).to_usize()).to_i32()
+                        let m = if mv.invert { 64i32 - raw } else { raw }
+                        mask[(j - y0) * w + i - x0] = m.to_u8()
+                        m
+                    } else { subsample_mask(mask, i - x0, j - y0, w, sub) },
+                } }
+                self.pixels[j * stride + i] = clip((weight * a + (64i32 - weight) * b + 512i32) >> 10u32).to_u8()
             }
         }
     }
@@ -2657,10 +2730,15 @@ impl Tile {
         }
         if mv.second > 0u8 {
             let second = self.header.indices[mv.second.to_usize() - 1usize]
-            self.y.combine(frames[index], frames[second], mv, x, y, 0usize)
+            // Both chroma planes share the luma difference mask, at most 128 x 128.
+            let mut mask: Vec<u8> = Vec.new()
+            if mv.masked && mv.wedge == 0u8 {
+                for k in 0usize..(mv.w.to_usize() * mv.h.to_usize() * 16usize) { mask.push(0u8) }
+            }
+            self.y.combine(frames[index], frames[second], mv, x, y, 0usize, mut mask)
             if chroma {
-                self.u.combine(frames[index], frames[second], mv, x, y, 1usize)
-                self.v.combine(frames[index], frames[second], mv, x, y, 2usize)
+                self.u.combine(frames[index], frames[second], mv, x, y, 1usize, mut mask)
+                self.v.combine(frames[index], frames[second], mv, x, y, 2usize, mut mask)
             }
             return
         }
@@ -2924,6 +3002,23 @@ pub struct Av1Still {
 // seen packs the log2 transform dimensions and the skip flag per 4x4 cell.
 fn signed_clip(x: i32) -> i32 { clip(x + 128i32) - 128i32 }
 
+// AV1 §7.14.5. The first prediction reference and the coded motion mode
+// each contribute one signed level delta. Intra blocks have no mode delta.
+fn filter_strength(base: i32, header: Header, field: Field, x: usize, y: usize) -> i32 {
+    if !header.filter_adjust { return base }
+    let mut reference = 0usize
+    let mut mode = 0usize
+    if header.inter {
+        let v = field.at(x, y)
+        reference = v.reference.to_usize()
+        if !v.global { mode = 1usize }
+    }
+    let mut delta = header.filter_deltas[reference]
+    if reference != 0usize { delta += header.filter_deltas[8usize + mode] }
+    let level = base + delta * (if base < 32i32 { 1i32 } else { 2i32 })
+    if level < 0i32 { 0i32 } else if level > 63i32 { 63i32 } else { level }
+}
+
 impl Plane {
     fn filter_line(mut self, pos: usize, step: usize, size: usize, chroma: bool, level: i32, limit: i32) {
         let p0 = self.pixels[pos - step].to_i32()
@@ -2989,14 +3084,9 @@ impl Plane {
         let sub = if plane == 0usize { 1usize } else { seq.sub }
         let stride = 4usize * self.width
         for pass in 0usize..2usize {
-            let level = header.levels[if plane == 0usize { pass } else { plane + 1usize }]
-            if level == 0i32 { continue }
-            let mut limit = level
-            if header.sharp > 0usize {
-                limit = limit >> (if header.sharp > 4usize { 2u32 } else { 1u32 })
-                if limit > 9i32 - header.sharp.to_i32() { limit = 9i32 - header.sharp.to_i32() }
-            }
-            if limit < 1i32 { limit = 1i32 }
+            let base = header.levels[if plane == 0usize { pass } else { plane + 1usize }]
+            if plane != 0usize && base == 0i32 { continue }
+            if header.levels[0usize] == 0i32 && header.levels[1usize] == 0i32 { continue }
             let step = if pass == 0usize { 1usize } else { stride }
             let offset = if pass == 0usize { stride } else { 1usize }
             let prev = if pass == 0usize { 1usize } else { self.width }
@@ -3013,6 +3103,21 @@ impl Plane {
                         let span = if pass == 0usize { m.w } else { m.h }
                         if m.reference > 0u8 && axis % max(1usize, span.to_usize() / sub) != 0usize { continue }
                     }
+                    let col = x * sub + sub - 1usize
+                    let row = y * sub + sub - 1usize
+                    let mut level = filter_strength(base, header, field, col, row)
+                    if level == 0i32 {
+                        let left = if pass == 0usize { col - sub } else { col }
+                        let top = if pass == 0usize { row } else { row - sub }
+                        level = filter_strength(base, header, field, left, top)
+                        if level == 0i32 { continue }
+                    }
+                    let mut limit = level
+                    if header.sharp > 0usize {
+                        limit = limit >> (if header.sharp > 4usize { 2u32 } else { 1u32 })
+                        if limit > 9i32 - header.sharp.to_i32() { limit = 9i32 - header.sharp.to_i32() }
+                    }
+                    if limit < 1i32 { limit = 1i32 }
                     let previous = (self.seen[at - prev].to_u32() >> shift) & 7u32
                     let size = min(1usize << current, 1usize << previous)
                     let after = (if pass == 0usize { self.width - x } else { self.height - y }) * 4usize
@@ -3349,7 +3454,7 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span],
             }
             let mut saved: Vec<Sample> = Vec.new()
             if seq.use_mvs && header.inter { saved = decoder.motion.save(header.ages) }
-            slots[i] = Slot { showable: header.showable, alt_hint: alt, saved: saved, index: frames.len(), hint: header.hint, valid: spans.len() == 1usize, cdf: cdf }
+            slots[i] = Slot { filter_deltas: header.filter_deltas, showable: header.showable, alt_hint: alt, saved: saved, index: frames.len(), hint: header.hint, valid: spans.len() == 1usize, cdf: cdf }
         }
     }
     if !header.lossless { decoder.postprocess(restoration) }
@@ -3399,7 +3504,7 @@ fn decode_obus(data: [u8], obus: [Av1Obu], limits: MediaLimits,
     let mut order: Vec<usize> = Vec.new()
     let mut shown = 0usize
     let mut slots: Vec<Slot> = Vec.new()
-    for i in 0usize..8usize { slots.push(Slot { showable: false, alt_hint: 0usize, saved: Vec.new(), index: 0usize, hint: 0usize, valid: false, cdf: Vec.new() }) }
+    for i in 0usize..8usize { slots.push(Slot { filter_deltas: [0i32; 10], showable: false, alt_hint: 0usize, saved: Vec.new(), index: 0usize, hint: 0usize, valid: false, cdf: Vec.new() }) }
     let mut current: Option<Sequence> = None
     let mut remaining = limits.max_output_bytes
     let mut i = 0usize
