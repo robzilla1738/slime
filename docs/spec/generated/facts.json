@@ -3088,6 +3088,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/adler32/slime.toml",
+      "name": "adler32",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/ascii85/slime.toml",
       "name": "ascii85",
       "raw_edition": "0.5",
@@ -3296,6 +3309,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/byte_dump/slime.toml",
+      "name": "byte_dump",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/byte_glob/slime.toml",
       "name": "byte_glob",
       "raw_edition": "0.5",
@@ -3454,6 +3480,19 @@
       "links": [],
       "manifest": "packages/cron_field/slime.toml",
       "name": "cron_field",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/csi_filter/slime.toml",
+      "name": "csi_filter",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -3803,6 +3842,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/git_object/slime.toml",
+      "name": "git_object",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/graph_algo/slime.toml",
       "name": "graph_algo",
       "raw_edition": "0.5",
@@ -3959,6 +4011,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/intel_hex/slime.toml",
+      "name": "intel_hex",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/interval_partition/slime.toml",
       "name": "interval_partition",
       "raw_edition": "0.5",
@@ -4013,6 +4078,19 @@
       "links": [],
       "manifest": "packages/isotonic/slime.toml",
       "name": "isotonic",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/json_pointer/slime.toml",
+      "name": "json_pointer",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4711,6 +4789,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/shell_quote/slime.toml",
+      "name": "shell_quote",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/slime_lints/slime.toml",
@@ -4741,6 +4832,19 @@
       "links": [],
       "manifest": "packages/sobel_edges/slime.toml",
       "name": "sobel_edges",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/source_vlq/slime.toml",
+      "name": "source_vlq",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -5049,6 +5153,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/unix_mode/slime.toml",
+      "name": "unix_mode",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/uri_path/slime.toml",
@@ -5183,6 +5300,19 @@
       "links": [],
       "manifest": "packages/word_wrap/slime.toml",
       "name": "word_wrap",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/xml_escape/slime.toml",
+      "name": "xml_escape",
       "raw_edition": "0.5",
       "targets": [
         "native",
