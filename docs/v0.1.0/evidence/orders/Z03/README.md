@@ -758,3 +758,39 @@ package files and 8/8 examples. Those counts cover checking. Remaining
 work includes broader package execution, named struct-like variant
 payloads, nonliteral constant evaluation, alias and diagnostic parity,
 the complete stage oracle and platform coverage.
+
+#### Returned review, imported array dimensions
+
+The reviewer showed two legal arrays failing C generation when their
+length came from an imported constant. The controls in `6081a1b6`
+also cover a local constant, an imported hexadecimal width in a function
+signature and an identically named const generic. Before the repair the
+literal and generic controls passed while the imported C case failed.
+At `5d46accf`, declared dimensions use module lookup, keeping shadowing
+generics symbolic. Repeats take the checked length, including the resolved
+value of a local or imported integer literal. Nonliteral const evaluation
+remains open.
+
+On the same machine and tools, all 3 dimension cases, all 14 nominal
+cases and the independent reviewer challenge at `1d847acb` passed. The
+challenge returned 101 for explicit and inferred arrays on all three
+paths and rejected the foreign variant. Seed and self-builds took 8.225,
+3.373 and 3.478 seconds. Both stages matched for C (1,570,243 bytes) and
+binary (562,728 bytes). The review file resides in a separate checkout.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/repair/$d; done
+root=target/z03/repair
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/constant_widths.py
+python3 -B compiler/tests/nominal_execution.py
+python3 -B ../jan-z03f-read/compiler/tests/review_series_nominal.py "$SLIME" "$Z03_SLIMEC"
+```
