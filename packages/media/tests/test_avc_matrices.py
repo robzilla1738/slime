@@ -70,7 +70,7 @@ def verify(cli, root):
         print(name, "exact")
     sps = root / "sequence.h264"
     sps.write_bytes(relocate(path))
-    assert ffmpeg("-i", sps, "-f", "rawvideo", "-") == raw
+    assert ffmpeg("-i", sps, "-fps_mode", "passthrough", "-f", "rawvideo", "-") == raw
     compare(cli, sps, "h264-video", raw)
     movie = root / "sequence.mp4"
     ffmpeg("-i", sps, "-c", "copy", movie)
