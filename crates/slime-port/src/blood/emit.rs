@@ -434,6 +434,7 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
                     .collect();
                 match (base.as_str(), a.as_slice()) {
                     ("Vec" | "Set",[elem]) if elem=="str" => format!("{base}<String>"),
+                    ("Map", [key, value]) if key == "str" => format!("Map<String, {value}>"),
                     ("simd", [elem, width]) if elem=="bool" && matches!(width.as_str(),"2" | "4" | "8" | "16" | "32" | "64") => format!("_Blood_{elem}x{width}"),
                     ("simd", [elem, width]) if intrinsics::lanes(&format!("_Blood_{elem}x{width}")).is_some() => format!("_Blood_{elem}x{width}"),
                     _ => format!("{base}<{}>", a.join(", ")),
@@ -3582,7 +3583,11 @@ impl BloodCtx<'_> {
         let ta = if type_args.is_empty() {
             String::new()
         } else {
-            let ts: Vec<String> = type_args.iter().map(|t| self.type_argument(t)).collect();
+            let mut ts: Vec<String> = type_args.iter().map(|t| self.type_argument(t)).collect();
+            if ts.first().is_some_and(|t|t=="str")
+                && matches!(intrinsics::path(callee).as_deref(),Some("Map.new"|"Map.with_capacity")) {
+                ts[0]="String".into();
+            }
             format!(".<{}>", ts.join(", "))
         };
         let call = self

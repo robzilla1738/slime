@@ -752,6 +752,32 @@ pub enum Ordering { Less, Equal, Greater }",
                 self.render_expr(&b.2, Some("str"))
             ));
         }
+        if matches!(method,"insert"|"get"|"contains"|"contains_bytes"|"contains_str"|"remove") {
+            if let Some(ty)=self.infer_expr_type(owner).filter(|t|t.starts_with("Map<")) {
+                let map=self.render_expr(owner,None);
+                if !ty.starts_with("Map<String, ") {
+                    if let ("contains",[key])=(method,args) {
+                        return Some(format!("{map}.contains_key({})",self.render_expr(&key.2,None)))
+                    }
+                } else {
+                    return match (method,args) {
+                        ("contains_bytes",[key])=>{
+                            let bytes=self.render_expr(&key.2,Some("[u8]"));
+                            Some(format!("(match str.view_utf8({bytes}) {{ .Some(_blood_key) => {map}.contains_key(_blood_key), .None => false }})"))
+                        }
+                        ("contains"|"contains_str"|"get"|"remove",[key])=>{
+                            let op=if method.starts_with("contains") {"contains_key"} else {method};
+                            Some(format!("{map}.{op}({})",self.render_expr(&key.2,Some("str"))))
+                        }
+                        ("insert",[key,value])=>{
+                            let element=ty.strip_prefix("Map<String, ")?.strip_suffix('>')?;
+                            Some(format!("{map}.insert({}, {})",self.render_expr(&key.2,Some("String")),self.render_expr(&value.2,Some(element))))
+                        }
+                        _=>None
+                    };
+                }
+            }
+        }
         if let ("insert" | "contains_str", [key]) = (method, args) {
             if self.infer_expr_type(owner).as_deref() == Some("Set<String>") {
                 let op = if method == "insert" {
