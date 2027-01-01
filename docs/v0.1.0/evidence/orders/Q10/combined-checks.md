@@ -185,3 +185,35 @@ python3 -B tools/spec_facts.py --check
 python3 -B tools/q05/build_offline_help.py --check
 cargo clippy --offline --locked --workspace --all-targets --keep-going -- -D warnings
 ```
+
+## Ownership and sequence milestone
+
+At 2fe420a5 the compaction regression balanced 26/26 on VM and only
+22/26 on JIT. The 23 other Rust checks and five programs below passed. The three
+row_owners cases also passed at 7b409b49.
+The debug CLI measured 167356592 bytes on macOS arm64, rustc 1.100.1,
+LLVM 23.1.8. At 24156ca6 the original reviewer case balanced 26/26 on
+both engines and four column cases passed. Workspace Clippy identified
+a bare unwrap in the author's test. At 0394c42f the invocation carries
+a diagnostic and strict workspace Clippy passed. No assertions changed.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+export SLIME_BIN="$PWD/target/debug/slime"
+cargo build --offline --locked -q -p slime-cli
+cargo test -q --offline --locked -p slime-lower --test row_owners --test review_transfer_compaction --test scoped_collections --test review_owned_variant --test aggregate_drop --test empty_collection_accounting
+python3 -B - <<'PY'
+from pathlib import Path
+import runpy
+check = runpy.run_path("crates/slime-cli/tests/vec_capacity.py")["test_capacity"]
+for path in ("slime-lower/tests/review_owned_variant","slime-check/tests/review_take_nested","slime-lower/tests/review_let_counted","slime-check/tests/review_bound_nested_clone","slime-check/tests/review_generic_tail"):
+    check.__globals__["PROGRAM"] = Path("crates/"+path+".slime").read_text()
+    check()
+PY
+wc -c "$SLIME_BIN"
+cargo test --locked --offline -p slime-lower -q --test review_nested_retain --test review_owned_column_drop --test review_transfer_compaction -- --nocapture
+cargo clippy --locked --offline --workspace --all-targets -q -- -D warnings
+```
+
+These are local checks. Hardware, other operating systems and full timing
+and size qualification remain separate.

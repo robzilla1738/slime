@@ -876,3 +876,52 @@ for name in ("deferred_trait_dispatch", "deferred_trait_assoc", "review_jar"):
 PY
 python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 ```
+
+## Through 7b409b49
+
+189 staged follow-ups. No change to the 177 orders or their acceptance.
+
+* Media at abb216e5 and 68ca036e passed 102 and 99 picture comparisons
+  with 26 and 20 additional independent frames. f1e6fc7f covers 80 timed
+  frames and equal presentation times. 71b22336 passed independent timed
+  AVC and HEVC comparisons on 26 cropped frames. 7e152750 passed 37 AV1
+  pictures and 11 independent adaptive quantization frames. See
+  [media commands](../D09/README.md) for building MCLI.
+* 54f0a077, 6d17a59a and 76987dbf reached 131/131 native standard tests
+  across 57 files without reuse. VM also passed 131/131. Stage two and
+  three matched at 1019016 bytes. The initial package scan passed
+  431/480 VM tests and timed out on media and mobile_core.
+  [Bootstrap proof](../Z03/README.md) defines Z03_SLIMEC.
+* 27ef3be3, 7aca0b76, dc380e60, f7729cd4, 425c52b0, 2af60c8d and
+  db8dfcfe unblock [Blood Graph](../Z02/README.md). Its original 57
+  tests plus the independent parallel edge, free detour and disconnected
+  vertex case passed in Blood and Slime JIT. Four targeted VM tests and
+  55 reader tests passed. The expanded JIT run took 7.28 seconds.
+* 2fe420a5, 24156ca6 and 0394c42f cover [owned row snapshots](../Z02/row-owners.md),
+  rejected writes, and [column transfers](../Z03/jit-row-handles.md).
+  See [combined checks](combined-checks.md) for the failed and repaired
+  allocation counts. ed4d75f5, c7ebeee7 and 42ca5137 cover
+  [match control flow](../Z02/match-flow.md), [VM progress](../Z02/vm-steps.md)
+  and [vector equality](../Z02/vector-eq.md), including negative controls.
+* 7b409b49 adds [ten networking packages](../Q06/packets.md). At 234bd63b
+  a complete VLAN word survives a truncated following type. All 20
+  independent clients and the seeded consumers passed after the fix.
+  Inventory now counts 245 top-level packages. The audit includes nested
+  projects and is not a count of accepted libraries.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+python3 -B packages/media/tests/review_av1_crossing.py "$MCLI"
+python3 -B packages/media/tests/review_obmc_rotation.py "$MCLI"
+python3 -B packages/media/tests/review_mp4_equal_pts.py "$MCLI"
+python3 -B packages/media/tests/review_mp4_matrix_timing.py "$MCLI"
+python3 -B packages/media/tests/review_av1_region.py "$MCLI"
+python3 -B compiler/tests/review_range_boundary.py
+python3 -B compiler/tests/review_reachable_receivers.py "$SLIME_BIN" "$Z03_SLIMEC"
+cargo test -q --locked --offline -p slime-lower --test wide_ranges --test ranges
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_packets_consumers.py
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_packets_docs.py
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_packets_edges.py
+python3 -B docs/v0.1.0/feature_progress.py --check
+python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+```

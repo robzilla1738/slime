@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "aaa143d5207b6406df9f82e27affb03ff741581f",
-    "note": "Hebrew mark ordering and positioning passed 14 independent comparisons. AV1 compound work is under review. More formats, profiles and device checks remain open.",
+    "commit": "7e1527504e01513cfc554c87b3a0dc479182b40e",
+    "note": "Adaptive AV1 segments, compound and global motion, MP4 presentation, AVC scaling matrices and HEVC references passed focused comparisons. More codec modes, full fuzz targets and performance remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -234,8 +234,8 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "e3376488a95991070efe5894972d47529e73474c",
-    "note": "235 top-level packages. The audit verified 243 manifests including 237 grant-free, 242 consumer imports and 494 tests. The remaining 65, external projects and qualification stay open.",
+    "commit": "7b409b49baf3aae572584bf19e5ef4d8dd5809d1",
+    "note": "245 top-level packages. The audit covered 253 manifests including 247 grant-free, 252 imports and 517 tests. 55 packages, external project proofs and qualification remain.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "1e489627c7e2518400b3a1ad7383dc9bcc904199",
-    "note": "167 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "7b409b49baf3aae572584bf19e5ef4d8dd5809d1",
+    "note": "189 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -486,14 +486,14 @@
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "1e489627c7e2518400b3a1ad7383dc9bcc904199",
-    "note": "Nine of 20 Blood packages passed, including MessagePack on optimized VM and JIT. Graph exposed trait inference and dispatch failures now fixed. Debug recursive removal, nested table accounting, Option transfers and other language migrations remain open.",
+    "commit": "42ca5137e2b91c0e26e12e1fe58980aa0f7b2b4f",
+    "note": "Ten of 20 Blood packages passed including Graph. The combined table and column lifetime regressions passed. Bitmap still exceeds an allocation budget. Other packages and language migrations remain.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "33e28413344d160593c1d89f88f82d1ac5cf7066",
-    "note": "Self-hosted standard tests reached 131/131 in VM and 125/131 in native builds. Stages two and three match. Process launch now uses posix_spawnp. Six native files, size and broader qualification remain open.",
+    "commit": "76987dbf30c47502eaf0c860eec3361170248ed1",
+    "note": "All 131 standard tests passed in VM and native builds. Stage two and three match. Initial VM package scan passed 431 of 480 cases. Package coverage, size and general self-hosting remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },

@@ -6,15 +6,18 @@
 
 [Staging evidence and reproduction](evidence/orders/Q10/january-progress.md) · [Current status](HANDOFF.md)
 
-At 1e489627 the stage-two and stage-three compilers matched at 1,002,248
-bytes on the process-launch branch. Keep the 1% size guard. The new
-launcher passed the native interner and 12 process checks. Recheck the
-previously intermittent cases at the next combined milestone. The audit
-counts 235 top-level packages and 243 manifests, including 237 grant-free.
+At 7b409b49 the staging branch contains 245 top-level packages. The
+audit includes 253 manifests of which 247 need no grants. Keep the
+55 additional libraries and outside-project checks open. The latest
+bootstrap matched at 1,019,016 bytes, up 1.67% from 1,002,248 bytes.
+Keep the 1% size limit against the last qualified build.
 
-Open correctness work includes by-value Option payload transfers in
-scoped_collections, deep removal in the debug VM and ownership of nested
-rows returned by table.get. Resolve these before candidate review.
+Option transfers, deep removal and nested table snapshots passed their
+focused checks. The repaired JIT now balances 26/26 allocations on the
+compaction case. Check broader resource shapes and compiled allocation
+behavior before review. Bitmap passed 25/26 JIT cases. The remaining
+case used 148 KiB with a 128 KiB limit. The compact layout branch
+reports 52 KiB and 26/26 JIT. Verify it independently before staging.
 
 Earlier observations follow for comparison.
 
