@@ -1,0 +1,81 @@
+"""Write through projected lvalues, retaining untouched fields and indices."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+class MutablePlaces(unittest.TestCase):
+    def compare(self, body, expected):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            root = Path(work)
+            path = root / "main.slime"
+            binary = root / "native"
+            path.write_text("""
+                @copy
+                struct Cell { left: i32, right: i32 }
+                struct Row { items: [Cell; 2] }
+                fn step(mut value: i32) -> i32 {
+                    value += 5i32
+                    value
+                }
+                fn index() -> usize { println(99i32); 1usize }
+                pub fn main() {
+            """ + body + "\n}")
+            exe = os.environ["Z03_SLIMEC"]
+            for engine, command in [
+                ("seed", [os.environ["SLIME"], "run", path]),
+                ("interpreter", [exe, "run", path]),
+                ("compiled", [binary]),
+            ]:
+                with self.subTest(engine=engine):
+                    if engine == "compiled":
+                        subprocess.run([exe, "build", path, "--rt", "compiler/rt/slime_selfhost_rt.c",
+                                        "-o", binary], check=True, timeout=15)
+                    result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, expected)
+
+    def test_local(self):
+        self.compare("let mut x = 10i32; println(step(mut x)); println(x)", "15\n15\n")
+
+    def test_field(self):
+        self.compare("""
+            let mut x = Cell { left: 2i32, right: 3i32 }
+            println(step(mut x.left))
+            println(x.left)
+            println(x.right)
+        """, "7\n7\n3\n")
+
+    def test_array(self):
+        self.compare("""
+            let mut x = [4i32, 9i32]
+            println(step(mut x[index()]))
+            println(x[1usize])
+            println(x[0usize])
+        """, "99\n14\n14\n4\n")
+
+    def test_nested_field_and_index(self):
+        self.compare("""
+            let mut row = Row { items: [
+                Cell { left: 1i32, right: 2i32 },
+                Cell { left: 3i32, right: 4i32 },
+            ] }
+            println(step(mut row.items[index()].right))
+            row.items[1usize].left += 3i32
+            println(row.items[1usize].right)
+            println(row.items[1usize].left)
+            println(row.items[0usize].right)
+        """, "99\n9\n9\n6\n2\n")
+
+    def test_index_compound(self):
+        self.compare("""
+            let mut x = [2i32, 8i32]
+            x[index()] += 7i32
+            println(x[1usize])
+        """, "99\n15\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
