@@ -63,6 +63,12 @@ def exercise(cli, root):
     check(symbol + use.replace('width="8"', 'width="0"'), picture())
     check(symbol.replace('x="1" y="2" width="2" height="2"', 'width="12" height="10"') + use,
           picture((2, 1, 8, 4, red)))
+    check(symbol.replace('<symbol ', '<symbol width="4" height="4" ') +
+          f'<use href="#shape" fill="#{blue}" x="50%" y="25%"/>', picture((8, 3, 4, 4, blue)))
+    check(f'<symbol id="v" viewBox="0 0 8 8"><use href="#tile" x="50%" y="25%"/></symbol>'
+          f'<defs>{tile}</defs><use href="#v" width="8" height="8" fill="#{red}"/>',
+          picture((4, 2, 3, 2, red)))
+    check(symbol + use.replace('width="8"', 'width="-1"'), 'InvalidDimensions')
     print("local use, forward, chained, paint, transform and symbol geometry exact", flush=True)
     for body in ['<use href="#"/>', '<use href="#missing"/>', '<use id="a" href="#a"/>',
                  '<use id="a" href="#b"/><use id="b" href="#a"/>',
