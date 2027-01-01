@@ -1,7 +1,44 @@
 use super::super::*;
 
 impl<'a> FnEmitter<'a> {
+    pub(crate) fn emit_step_charge(&mut self) {
+        let left = self.next_tmp();
+        let empty = self.next_tmp();
+        let fail = self.next_lbl("step_exhausted");
+        let ok = self.next_lbl("step_ok");
+        let unlimited = self.next_tmp();
+        let dec = self.next_tmp();
+        let next = self.next_tmp();
+        let _ = writeln!(self.out, "  {left} = load i64, ptr @__slime_steps_remaining, align 8");
+        let _ = writeln!(self.out, "  {empty} = icmp eq i64 {left}, 0");
+        let _ = writeln!(self.out, "  br i1 {empty}, label %{fail}, label %{ok}");
+        let _ = writeln!(self.out, "{fail}:");
+        self.emit_trap(TrapCode::Panic);
+        let _ = writeln!(self.out, "{ok}:");
+        let _ = writeln!(self.out, "  {unlimited} = icmp eq i64 {left}, -1");
+        let _ = writeln!(self.out, "  {dec} = sub i64 {left}, 1");
+        let _ = writeln!(self.out, "  {next} = select i1 {unlimited}, i64 -1, i64 {dec}");
+        let _ = writeln!(self.out, "  store i64 {next}, ptr @__slime_steps_remaining, align 8");
+    }
+
+    pub(crate) fn restore_step_budget(&mut self) {
+        if self.f.step_budget.is_none() { return; }
+        // Charge the parent for the actual consumption, even across recursion.
+        let left = self.next_tmp();
+        let spent = self.next_tmp();
+        let unlimited = self.next_tmp();
+        let remaining = self.next_tmp();
+        let restored = self.next_tmp();
+        let _ = writeln!(self.out, "  {left} = load i64, ptr @__slime_steps_remaining, align 8");
+        let _ = writeln!(self.out, "  {spent} = sub i64 %step_start, {left}");
+        let _ = writeln!(self.out, "  {unlimited} = icmp eq i64 %step_parent, -1");
+        let _ = writeln!(self.out, "  {remaining} = sub i64 %step_parent, {spent}");
+        let _ = writeln!(self.out, "  {restored} = select i1 {unlimited}, i64 -1, i64 {remaining}");
+        let _ = writeln!(self.out, "  store i64 {restored}, ptr @__slime_steps_remaining, align 8");
+    }
+
     fn restore_return_limits(&mut self) {
+        self.restore_step_budget();
         crate::limits::emit_return_restore(
             &mut self.out,
             self.opts.trap_mode,

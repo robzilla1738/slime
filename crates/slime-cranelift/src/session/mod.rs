@@ -1228,7 +1228,8 @@ impl LiveSession {
     /// prepared callback layouts. A structural edit needs a fresh session.
     pub fn can_swap_module(&self, next: &Module) -> bool {
         let old = self.module();
-        old.test_step_limits == next.test_step_limits
+        old.has_function_budgets() == next.has_function_budgets()
+            && old.test_step_limits == next.test_step_limits
             && old.structs == next.structs
             && old.enums == next.enums
             && old.globals == next.globals
@@ -1775,7 +1776,8 @@ fn invoke_on_host(
     host.last_trap = None;
     host.coro_table = epoch.coro_table.clone();
     let budget = module.test_step_limits.get(&func.name).copied();
-    if !module.test_step_limits.is_empty() {
+    if !module.test_step_limits.is_empty() || module.has_function_budgets() {
+        host.step_scopes.clear();
         host.sync.start_step_budget(budget);
     }
     let mut caps_slot = std::mem::take(&mut host.caps_slot);
@@ -1820,7 +1822,7 @@ fn invoke_on_host(
             return Err(CraneliftError::VerifyFault(Box::new(err)));
         }
     }
-    if budget.is_some() && host.sync.step_limit_exceeded() {
+    if host.sync.step_limit_exceeded() {
         host.release_tables(&arg_table_ids);
         let message = "JIT step limit exceeded";
         host.unwind_held_locks_with_poison(TrapCode::Panic, trap_capture.span, message);

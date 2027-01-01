@@ -369,8 +369,28 @@ pub(crate) extern "C" fn rt_shared_get(
     })
     .unwrap_or(TrapCode::Panic as u32)
 }
+pub(crate) extern "C" fn rt_enter_steps(ctx: *mut JitContext, limit: u64) -> u32 {
+    with_host_mut(ctx, |host| {
+        host.step_scopes.push(Arc::new(AtomicU64::new(limit)));
+        0
+    }).unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(crate) extern "C" fn rt_leave_steps(ctx: *mut JitContext) -> u32 {
+    with_host_mut(ctx, |host| {
+        host.step_scopes.pop();
+        0
+    }).unwrap_or(TrapCode::Panic as u32)
+}
+
 pub(crate) extern "C" fn rt_charge_step(ctx: *mut JitContext) -> u32 {
     with_host_mut(ctx, |host| {
+        for limit in &host.step_scopes {
+            if limit.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
+                host.sync.mark_step_failure();
+                return TrapCode::Panic as u32;
+            }
+        }
         if host.sync.charge_step() { 0 } else { TrapCode::Panic as u32 }
     })
     .unwrap_or(TrapCode::Panic as u32)

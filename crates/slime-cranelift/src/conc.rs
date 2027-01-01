@@ -269,6 +269,7 @@ struct ScopeChild {
     ctx_arg: u64,
     inputs: Option<Arc<ScopedInputs>>,
     caps: crate::trampoline::ScopedCapsSlot,
+    step_scopes: Vec<Arc<AtomicU64>>,
     result: Mutex<ChildResult>,
     wait_slot: Arc<TaskWaitSlot>,
     tid: AtomicU64,
@@ -383,6 +384,10 @@ impl JitSyncState {
         }
         self.steps_exceeded.store(true, Ordering::Relaxed);
         false
+    }
+
+    pub(crate) fn mark_step_failure(&self) {
+        self.steps_exceeded.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn step_limit_exceeded(&self) -> bool {
