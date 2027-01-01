@@ -42,7 +42,7 @@ fn call_ret(
     });
 }
 
-fn run(n: usize, status: i32, with_discard: bool) -> LiveSession {
+fn run(n: usize, status: i32, with_discard: bool, static_scope: bool) -> LiveSession {
     let mut m = Module::new("ticket_workers");
     let new = add_intr(
         &mut m,
@@ -137,7 +137,19 @@ fn run(n: usize, status: i32, with_discard: bool) -> LiveSession {
     let rc = parent.add_local("rc", Type::I32, false, sp());
     let start = parent.add_block();
     let end = parent.add_block();
-    {
+    if static_scope {
+        let run_scope = add_intr(
+            &mut m,
+            "run_scope",
+            vec![("lock", Type::U64)],
+            Type::I32,
+            MirIntrinsic::TaskScopeRun {
+                tasks: vec![task_fn, task_fn],
+                on_cancel: vec![discard, discard],
+            },
+        );
+        call_ret(&mut parent, start, run_scope, vec![Operand::copy_local(h)], Some(rc), end);
+    } else {
         let sc = parent.add_local("sc", Type::U64, false, sp());
         let tid = parent.add_local("tid", Type::U64, true, sp());
         let limit = add_intr(
@@ -271,16 +283,21 @@ fn run(n: usize, status: i32, with_discard: bool) -> LiveSession {
 
 #[test]
 fn dynamic_discard_keeps_compact_workers() {
-    let control = run(4, 0, false);
+    let control = run(4, 0, false, false);
     assert_eq!(control.coro_spawned_count(), 12);
     assert_eq!(control.fiber_spawned_count(), 0);
 
-    let hooked = run(4, 0, true);
+    let hooked = run(4, 0, true, false);
     assert_eq!(hooked.coro_spawned_count(), 12);
     assert_eq!(hooked.fiber_spawned_count(), 0);
     assert_eq!(hooked.alloc_count(), hooked.free_count());
 
-    let failed = run(2, 17, true);
+    let static_hooked = run(4, 0, true, true);
+    assert_eq!(static_hooked.coro_spawned_count(), 12);
+    assert_eq!(static_hooked.fiber_spawned_count(), 0);
+    assert_eq!(static_hooked.alloc_count(), static_hooked.free_count());
+
+    let failed = run(2, 17, true, false);
     assert_eq!(failed.fiber_spawned_count(), 0);
     assert_eq!(failed.alloc_count(), failed.free_count());
 }
