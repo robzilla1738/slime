@@ -1100,6 +1100,23 @@ fn uses_local(ast: Ast, ctx: CheckCtx, eid: u32) -> bool {
     }
 }
 
+pub fn wrapped_method(ty: str, method: str) -> bool {
+    let option = ty.starts_with("Option<")
+    let result = ty.starts_with("Result<")
+    if method == "is_some" || method == "is_none" || method == "ok_or" { return option }
+    if method == "is_ok" || method == "is_err" || method == "ok" || method == "err" { return result }
+    (option || result) && (method == "unwrap" || method == "unwrap_or" || method == "expect")
+}
+
+fn success_type(ty: str) -> String {
+    if ty.starts_with("Option<") { return unwrap_generic_arg(ty, "Option<") }
+    if ty.starts_with("Result<") {
+        let parts = split_top_comma(unwrap_generic_arg(ty, "Result<").as_str())
+        if parts.len() == 2usize { return parts[0usize].clone() }
+    }
+    String.from("unknown")
+}
+
 fn builtin_method_ret(recv: str, method: str) -> Option<String> {
     if is_vec_ty(recv) && method == "normalize" { return Some(String.from(recv)) }
     if method == "to_u8" { return Some(String.from("u8")) }
@@ -1150,19 +1167,6 @@ fn builtin_method_ret(recv: str, method: str) -> Option<String> {
     if recv.starts_with("[") {
         if method == "len" { return Some(String.from("usize")) }
         if method == "is_empty" { return Some(String.from("bool")) }
-    }
-    if recv.starts_with("Option<") {
-        if method == "is_some" || method == "is_none" { return Some(String.from("bool")) }
-        if method == "unwrap" || method == "expect" || method == "unwrap_or" {
-            return Some(unwrap_generic_arg(recv, "Option<"))
-        }
-    }
-    if recv.starts_with("Result<") {
-        let kv = split_top_comma(unwrap_generic_arg(recv, "Result<").as_str())
-        if method == "is_ok" || method == "is_err" { return Some(String.from("bool")) }
-        if kv.len() == 2usize && (method == "unwrap" || method == "expect" || method == "unwrap_or") {
-            return Some(kv[0usize].clone())
-        }
     }
     None
 }
@@ -1652,6 +1656,13 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                         let mut o = String.from("Option<"); o.push_str(inner.as_str()); o.push_str(">"); ty = o
                     } else if fn_name == "Ok" || fn_name == "Err" {
                         ty = String.from(expected)
+                        if expected == "unknown" && arg_tys.len() == 1usize {
+                            ty = String.from("Result<")
+                            if fn_name == "Err" { ty.push_str("unknown,") }
+                            ty.push_str(arg_tys[0usize].as_str())
+                            if fn_name == "Ok" { ty.push_str(",unknown") }
+                            ty.push_str(">")
+                        }
                     } else {
                         let target: Option<usize> = match resolve_function(prog, ctx.caller_mod, fn_name) {
                             Some((mi, _)) => {
@@ -1766,7 +1777,8 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             let ae = ai + ell.to_usize()
             let mut first = String.from("unknown")
             let pushing = base_ty.starts_with("Vec<") && etext == "push" && ell == 1u32
-            let hint = if pushing { generic_inner(base_ty.as_str()) } else { "unknown" }
+            let fallback = if etext == "unwrap_or" { success_type(base_ty.as_str()) } else { String.from("unknown") }
+            let hint = if pushing { generic_inner(base_ty.as_str()) } else { fallback.as_str() }
             let mut fields: Vec<String> = Vec.new()
             if is_enum_name(prog, base_ty.as_str()) {
                 let key = type_key(ast, base_ty.as_str())
@@ -1788,6 +1800,38 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     return ty
                 }
                 None => {}
+            }
+            if wrapped_method(base_ty.as_str(), m) {
+                if m == "ok_or" {
+                    if ell != 1u32 { ctx.diags.push(diag_new("E0309", "ok_or requires one error argument", est, een)) }
+                    ty = String.from("Result<")
+                    ty.push_str(generic_inner(base_ty.as_str()))
+                    ty.push_str(","); ty.push_str(first.as_str()); ty.push_str(">")
+                } else if m == "ok" || m == "err" {
+                    if ell != 0u32 { ctx.diags.push(diag_new("E0309", "payload conversion takes no arguments", est, een)) }
+                    let parts = split_top_comma(generic_inner(base_ty.as_str()))
+                    if parts.len() == 2usize {
+                        let selection = if m == "ok" { 0usize } else { 1usize }
+                        ty = String.from("Option<"); ty.push_str(parts[selection].as_str()); ty.push_str(">")
+                    }
+                } else if m.starts_with("is_") {
+                    if ell != 0u32 { ctx.diags.push(diag_new("E0310", "predicate takes no arguments", est, een)) }
+                    ty = String.from("bool")
+                } else {
+                    ty = success_type(base_ty.as_str())
+                    let arity = if m == "unwrap" { 0u32 } else { 1u32 }
+                    if ell != arity {
+                        ctx.diags.push(diag_new("E0323", "wrong number of arguments for extraction", est, een))
+                    } else if m == "unwrap_or" && !tys_compatible(prog, ty.as_str(), first.as_str()) {
+                        ctx.diags.push(diag_new("E_TYPE_MISMATCH", "fallback has a different type", est, een))
+                    }
+                }
+                set_expr_ty(mut ctx, eid, ty.as_str())
+                return ty
+            }
+            if (base_ty.starts_with("Option<") && (m == "is_ok" || m == "is_err")) ||
+                (base_ty.starts_with("Result<") && (m == "is_some" || m == "is_none")) {
+                ctx.diags.push(diag_new("E0310", "predicate belongs to another type", est, een))
             }
             if pushing {
                 if hint == "unknown" && first != "unknown" && match ast.exprs[ea.to_usize()].kind { .Path => true, _ => false } {

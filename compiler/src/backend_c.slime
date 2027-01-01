@@ -16,7 +16,7 @@ use crate.resolve.{ResolvedProgram}
 use crate.mir.{lower_assign_op_to_bin}
 use crate.check.{
     CheckResult, ScalarConstant, base_type_head, constant_at, enum_variant_info, field_position, generic_inner, imported_module, is_float_ty, is_int_ty,
-    math_arity, method_leaf, receiver_call, slice_type, ty_to_str,
+    math_arity, method_leaf, receiver_call, slice_type, ty_to_str, wrapped_method,
 }
 
 struct GenReg {
@@ -1258,6 +1258,10 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             }
         }
         .MethodCall => {
+            let recv = cg.checked.expr_types[cg.mod_off + ast.exprs[eu].a.to_usize()].clone()
+            if wrapped_method(recv.as_str(), ast.exprs[eu].text.as_str()) {
+                return concrete_type(ast, cg.checked.instances, cg.active, cg.checked.expr_types[cg.mod_off + eu].as_str())
+            }
             if cg.checked.module_calls[cg.mod_off + eu] || ast.exprs[eu].text.as_str() == "parse" {
                 return cg.checked.expr_types[cg.mod_off + eu].clone()
             }
@@ -1871,11 +1875,7 @@ fn finish_scope(mut cg: Cg, mark: u32, ty: str, value: str) -> String {
         emit_unwind(mut cg, mark, "false")
         return String.from("0")
     }
-    let temp = fresh_tmp(mut cg)
-    let mut line = String.from("  ")
-    line.push_str(c_ty(ty).as_str()); line.push_str(" "); line.push_str(temp.as_str())
-    line.push_str(" = "); line.push_str(value); line.push_str(";\n")
-    emit_stmt(mut cg, line.as_str())
+    let temp = save_value(mut cg, ty, value)
     let mut failed = temp.clone()
     if ty.starts_with("Option<") { failed.push_str(".tag == 0") }
     else if ty.starts_with("Result<") { failed.push_str(".tag == 1") }
@@ -2490,6 +2490,11 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
                 }
                 None => {}
             }
+            let recv = cg.checked.expr_types[cg.mod_off + ea.to_usize()].clone()
+            if wrapped_method(recv.as_str(), etext.as_str()) {
+                let source = concrete_type(ast, cg.checked.instances, cg.active, recv.as_str())
+                return emit_wrapped(prog, ast, mut cg, eu, source.as_str())
+            }
             let mc_base = ea.to_usize()
             if etext == "parse" && !cg.checked.module_calls[cg.mod_off + eu] {
                 let parsed = cg.checked.expr_types[cg.mod_off + eu].clone()
@@ -2876,13 +2881,7 @@ fn borrow_view(bt: str, base: str, view: str) -> String {
 fn evaluated_call(mut cg: Cg, si: usize, call: str) -> String {
     let ty = cg.fns[si].ret_ty.clone()
     if ty == "()" || ty == "never" { return String.from(call) }
-    let tmp = fresh_tmp(mut cg)
-    let mut line = String.from("  ")
-    line.push_str(c_ty(ty.as_str()).as_str())
-    line.push_str(" "); line.push_str(tmp.as_str()); line.push_str(" = ")
-    line.push_str(call); line.push_str(";\n")
-    emit_stmt(mut cg, line.as_str())
-    tmp
+    save_value(mut cg, ty.as_str(), call)
 }
 
 fn emit_fn_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, els: u32, ell: u32) -> String {
@@ -3170,6 +3169,70 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
         }
         _ => String.from("0"),
     }
+}
+
+fn save_value(mut cg: Cg, ty: str, value: str) -> String {
+    register_ty(mut cg.reg, ty)
+    let temp = fresh_tmp(mut cg)
+    let mut line = String.from("  ")
+    line.push_str(c_ty(ty).as_str()); line.push_str(" "); line.push_str(temp.as_str())
+    line.push_str(" = "); line.push_str(value); line.push_str(";\n")
+    emit_stmt(mut cg, line.as_str())
+    temp
+}
+
+fn emit_wrapped(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, source: str) -> String {
+    let name = ast.exprs[eu].text.clone()
+    let option = source.starts_with("Option<")
+    let expr = emit_expr(prog, ast, mut cg, ast.exprs[eu].a, source)
+    let value = save_value(mut cg, source, expr.as_str())
+    let mut condition = String.from("(")
+    condition.push_str(value.as_str()); condition.push_str(if option { ".tag == 1)" } else { ".tag == 0)" })
+    if name == "is_some" || name == "is_ok" { return condition }
+    if name == "is_none" || name == "is_err" {
+        let mut neg = String.from("!")
+        neg.push_str(condition.as_str())
+        return neg
+    }
+    let mut payload = value
+    if name == "err" { payload.push_str(".err") }
+    else if source == "Result<(),IoError>" { payload = String.from("0") }
+    else { payload.push_str(if option { ".val" } else { ".ok" }) }
+    let ty = concrete_type(ast, cg.checked.instances, cg.active, cg.checked.expr_types[cg.mod_off + eu].as_str())
+    if name == "ok" || name == "err" {
+        register_ty(mut cg.reg, ty.as_str())
+        let mut out = String.from("((")
+        let ct = c_ty(ty.as_str())
+        if name == "err" { out.push_str("!") }
+        out.push_str(condition.as_str()); out.push_str(" ? ("); out.push_str(ct.as_str())
+        out.push_str("){ .tag = 1, .val = "); out.push_str(payload.as_str())
+        out.push_str(" } : ("); out.push_str(ct.as_str()); out.push_str("){ .tag = 0 }))")
+        return out
+    }
+    if name == "unwrap_or" || name == "ok_or" {
+        let arg = ast.call_args[ast.exprs[eu].list_start.to_usize()].value
+        let hint = if name == "ok_or" {
+            concrete_type(ast, cg.checked.instances, cg.active, cg.checked.expr_types[cg.mod_off + arg.to_usize()].as_str())
+        } else { ty.clone() }
+        let fallback = emit_expr(prog, ast, mut cg, arg, hint.as_str())
+        let default_value = save_value(mut cg, hint.as_str(), fallback.as_str())
+        let mut out = String.from("(")
+        out.push_str(condition.as_str()); out.push_str(" ? ")
+        if name == "ok_or" {
+            register_ty(mut cg.reg, ty.as_str())
+            let ct = c_ty(ty.as_str())
+            out.push_str("("); out.push_str(ct.as_str()); out.push_str("){ .tag = 0")
+            if ty != "Result<(),IoError>" { out.push_str(", .ok = "); out.push_str(payload.as_str()) }
+            out.push_str(" } : ("); out.push_str(ct.as_str()); out.push_str("){ .tag = 1, .err = ")
+            out.push_str(default_value.as_str()); out.push_str(" })")
+        } else {
+            out.push_str(payload.as_str()); out.push_str(" : "); out.push_str(default_value.as_str()); out.push_str(")")
+        }
+        return out
+    }
+    emit_stmt(mut cg, "  if (!"); emit_stmt(mut cg, condition.as_str())
+    emit_stmt(mut cg, ") slime_trap(\"missing success payload\");\n")
+    payload
 }
 
 fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str, els: u32, ell: u32, expected: str) -> String {

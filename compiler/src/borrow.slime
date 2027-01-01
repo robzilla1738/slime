@@ -12,7 +12,10 @@ use crate.ast.{
     Ast, ExprKind, ItemKind, NO_NODE, ParamMode, PatKind, StmtKind,
 }
 use crate.resolve.{ResolvedProgram, resolve_type, expand_use_paths, split_use_leaf}
-use crate.check.{CheckResult, array_elem_ty, base_type_head, generic_inner, is_copy_primitive, receiver_call, split_top_comma, ty_to_str}
+use crate.check.{CheckResult, array_elem_ty, base_type_head, generic_inner, is_copy_primitive, receiver_call, split_top_comma, ty_to_str, wrapped_method}
+
+@copy
+enum MoveReason { Ordinary, Taken, Extracted }
 
 struct LocalState {
     name: String,
@@ -20,7 +23,7 @@ struct LocalState {
     is_mut_view: bool,
     is_copy: bool,
     moved: bool,
-    deferred_take: bool,
+    move_reason: MoveReason,
     scope_depth: u32,
     view_of: String,
     last_use_pos: u32,
@@ -316,7 +319,7 @@ fn check_move_or_mut(mut ctx: BorrowCtx, name: str, is_move: bool, start: u32, e
             }
             if is_move && !ctx.locals[idx].is_copy {
                 ctx.locals[idx].moved = true
-                ctx.locals[idx].deferred_take = idx < ctx.capture_limit
+                ctx.locals[idx].move_reason = if idx < ctx.capture_limit { MoveReason.Taken } else { MoveReason.Ordinary }
             }
         }
         None => {}
@@ -675,6 +678,20 @@ fn borrow_branch(prog: ResolvedProgram, checked: CheckResult, off: usize, ast: A
     while i < saved.len() { ctx.locals[i].last_use_pos = saved[i]; i += 1usize }
 }
 
+fn consume_wrapped(ast: Ast, mut ctx: BorrowCtx, id: u32, conversion: bool) {
+    let e = id.to_usize()
+    if !match ast.exprs[e].kind { .Path => true, _ => false } { return }
+    let name = ast.exprs[e].text.clone()
+    match find_local(ctx, name.as_str()) {
+        Some(i) => {
+            if ctx.locals[i].is_copy || ctx.locals[i].moved { return }
+            check_move_or_mut(mut ctx, name.as_str(), true, ast.exprs[e].start, ast.exprs[e].end)
+            ctx.locals[i].move_reason = if conversion { MoveReason.Taken } else { MoveReason.Extracted }
+        }
+        None => {}
+    }
+}
+
 fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, eid: u32, use_pos: [(String, u32)]) {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return }
     let eu = eid.to_usize()
@@ -694,7 +711,9 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
                     if ctx.locals[idx].moved {
                         let mut msg = String.from("use of moved value `")
                         msg.push_str(nm.as_str()); msg.push_str("`")
-                        let code = if ctx.locals[idx].deferred_take { "E0407" } else { "E0401" }
+                        let code = match ctx.locals[idx].move_reason {
+                            .Taken => "E0407", .Extracted => "E_USE_AFTER_MOVE", .Ordinary => "E0401",
+                        }
                         ctx.diags.push(diag_new(code, msg.as_str(), est, een))
                     } else if idx < ctx.capture_limit && !ctx.locals[idx].is_copy {
                         ctx.deferred_reads.push(DeferredRead { local: idx, start: est, end: een })
@@ -713,6 +732,11 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
                 return
             }
             borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
+            let method = ast.exprs[eu].text.clone()
+            let wrapped = wrapped_method(checked.expr_types[mod_off + ea.to_usize()].as_str(), method.as_str())
+            if wrapped && !method.starts_with("is_") {
+                consume_wrapped(ast, mut ctx, ea, method == "ok_or" || method == "ok" || method == "err")
+            }
             let mut ai = els.to_usize()
             let ae = ai + ell.to_usize()
             while ai < ae {
@@ -739,7 +763,12 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
                         }
                         None => {}
                     },
-                    .Read => { borrow_expr(prog, checked, mod_off, ast, mut ctx, av, use_pos) }
+                    .Read => {
+                        borrow_expr(prog, checked, mod_off, ast, mut ctx, av, use_pos)
+                        if wrapped && (method == "unwrap_or" || method == "ok_or") {
+                            consume_wrapped(ast, mut ctx, av, method == "ok_or")
+                        }
+                    }
                 }
                 ai += 1usize
             }
@@ -899,7 +928,7 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
                         let final_view_of = if is_idx_copy { String.new() } else { view_owner }
                         let lu = lookup_last_use(use_pos, pnm.as_str())
                         ctx.locals.push(LocalState {
-                            name: pnm, is_mut: s_mut, is_mut_view: false, is_copy: copy_flag, moved: false, deferred_take: false,
+                            name: pnm, is_mut: s_mut, is_mut_view: false, is_copy: copy_flag, moved: false, move_reason: .Ordinary,
                             scope_depth: ctx.scope_depth,
                             view_of: final_view_of, last_use_pos: lu,
                         })
@@ -925,7 +954,7 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
                                         ctx.diags.push(diag_new("E0403", "cannot mutate owner while a derived view is still used later", s_st, s_en))
                                     }
                                     ctx.locals[li].moved = false
-                                    ctx.locals[li].deferred_take = false
+                                    ctx.locals[li].move_reason = .Ordinary
                                 }
                                 _ => { check_move_or_mut(mut ctx, rn.as_str(), false, s_st, s_en) }
                             }
@@ -990,7 +1019,7 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
         let copy = is_copy_type_name(prog, ctx, ty_name.as_str())
         ctx.locals.push(LocalState {
             name: pnm.clone(), is_mut: is_mut, is_mut_view: writable, is_copy: copy,
-            moved: false, deferred_take: false, scope_depth: 1u32,
+            moved: false, move_reason: .Ordinary, scope_depth: 1u32,
             view_of: String.new(), last_use_pos: lookup_last_use(use_pos.as_slice(), pnm.as_str()),
         })
         pi += 1usize
