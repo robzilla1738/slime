@@ -881,3 +881,26 @@ time python3 -B "$REVIEW/packages/media/tests/review_hevc_crops.py" "$MCLI"
 ```
 
 All samples now match FFmpeg in the original cases, ten additional pictures (318,600 bytes across both clips) and the unchanged seven-picture review. The locked check passed. Rebuild 14.98 s, native test 0.93 s, independent case 0.14 s. The driver remained 3,180,264 bytes. No change to the profile limits or acceptance targets.
+
+### Wavefront-coded HEVC and indexed HEVC playback
+
+At `4aa6302d` the prior single-slice control decoded, but a stream with five CTU rows per picture was rejected with error 1951. Commit `d359563f` implements the probability snapshot after the second CTU, byte-aligned arithmetic restart, row quantizer reset and entry offset validation including emulation-prevention bytes. Rows are processed in sequence. Commit `ca4f212b` incorporates the quantization repair above. Commit `70284ffe` shares the picture decoder with MP4. The hvc1 track uses configuration parameter sets and hev1 permits in-band refreshes. References include [H.265 clauses 7.4.7 and 9.3](https://www.itu.int/rec/T-REC-H.265-202108-S/en) and [HEVC codec registration](https://www.w3.org/TR/webcodecs-hevc-codec-registration/).
+
+Same macOS arm64 environment, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 and x265 4.4. REVIEW points to the independent review checkout.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time slime test packages/media --offline --no-record --json
+time python3 -B packages/media/tests/test_hevc_mp4.py "$MCLI"
+time python3 -B packages/media/tests/test_hevc.py "$MCLI"
+time python3 -B packages/media/tests/test_mp4_video.py "$MCLI"
+time python3 -B "$REVIEW/packages/media/tests/review_hevc_crops.py" "$MCLI"
+```
+
+The three-picture 258×146 stream matched 169,506 bytes from FFmpeg in raw Annex B, both MP4 sample descriptions and both 32- and 64-bit chunk tables. Sixteen malformed MP4 inputs and a changed wavefront entry offset preserved the prior output. Test correction `80716153` uses binary delimiters in the new mutation case and independently checks the exact modified bit with FFmpeg trace_headers. That proof took 3.52 s. The locked check, 16 VM tests (3.10 s), HEVC (1.07 s), AVC and AV1 MP4 (0.56 s) and the original crop review (0.16 s) passed. The native driver grew from 3,180,264 to 3,197,352 bytes (+17,088). Build 20.55 s, final incremental build 3.69 s.
+
+This still requires one progressive 8-bit 4:2:0 IDR picture per sample, with one independent slice. Predictive frames, tiles, multiple simultaneous parameter sets, fragmented playback, high bit depth, broader profile support and the original qualification targets remain open.
