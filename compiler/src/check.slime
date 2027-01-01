@@ -158,8 +158,51 @@ pub fn math_arity(name: str) -> u32 {
     0u32
 }
 
-fn is_float_vector(t: str) -> bool {
+pub fn is_float_vector(t: str) -> bool {
     t == "vec2" || t == "vec3" || t == "vec4"
+}
+
+pub fn vector_width(ty: str) -> usize {
+    if ty == "vec2" { return 2usize }
+    if ty == "vec3" { return 3usize }
+    if ty == "vec4" { return 4usize }
+    0usize
+}
+
+pub fn vector_component(key: u8) -> usize {
+    if key == 120u8 || key == 114u8 { return 0usize }
+    if key == 121u8 || key == 103u8 { return 1usize }
+    if key == 122u8 || key == 98u8 { return 2usize }
+    if key == 119u8 || key == 97u8 { return 3usize }
+    4usize
+}
+
+pub fn vector_method(name: str) -> bool {
+    name == "dot" || name == "len_sq" || name == "len" || name == "length" ||
+    name == "distance" || name == "normalize"
+}
+
+fn check_constructor(ast: Ast, mut ctx: CheckCtx, eu: usize, ty: str, args: [String]) {
+    let mut width = 0usize
+    let mut unknown = false
+    let mut i = 0usize
+    while i < args.len() {
+        let arg = ast.call_args[ast.exprs[eu].list_start.to_usize() + i].value
+        let part = args[i].as_str()
+        if is_float_vector(part) { width += vector_width(part) }
+        else if part == "unknown" { unknown = true }
+        else {
+            width += 1usize
+            if part == "float" { set_expr_ty(mut ctx, arg, "f32") }
+            else if part != "f32" {
+                ctx.diags.push(diag_new("E0301", "expected f32 component", ast.exprs[arg.to_usize()].start, ast.exprs[arg.to_usize()].end))
+            }
+        }
+        i += 1usize
+    }
+    if !unknown && width != 1usize && width != vector_width(ty) {
+        ctx.diags.push(diag_new("E0309", "expected one scalar or the vector width", ast.exprs[eu].start, ast.exprs[eu].end))
+    }
 }
 
 fn check_dot(mut ctx: CheckCtx, args: [String], start: u32, end: u32) -> String {
@@ -1627,6 +1670,13 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             let lt = check_expr(prog, ast, mut ctx, ea, expected)
             let wide_shift = lt == "u128" && (eu32 == 11u32 || eu32 == 12u32)
             let rt = check_expr(prog, ast, mut ctx, eb, if wide_shift { "u32" } else { lt.as_str() })
+            if is_float_vector(lt.as_str()) || is_float_vector(rt.as_str()) {
+                if lt == "float" { set_expr_ty(mut ctx, ea, "f32") }
+                if rt == "float" { set_expr_ty(mut ctx, eb, "f32") }
+                if eu32 >= 4u32 && eu32 <= 7u32 {
+                    ctx.diags.push(diag_new("E_TYPE_MISMATCH", "vectors do not have an ordering", est, een))
+                }
+            }
             if wide_shift && rt != "unknown" && rt != "u32" {
                 ctx.diags.push(diag_new("E0301", "expected u32 shift count", est, een))
             }
@@ -1681,6 +1731,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 .Path => {
                     let fn_name = ct.as_str()
                     if fn_name == "println" || fn_name == "print" || fn_name == "eprintln" { ty = String.from("()") }
+                    else if is_float_vector(fn_name) {
+                        check_constructor(ast, mut ctx, eu, fn_name, arg_tys.as_slice())
+                        ty = ct.clone()
+                    }
                     else if is_vec_ty(fn_name) || fn_name == "mat4" || fn_name == "mat3" || fn_name == "mat2" { ty = ct.clone() }
                     else if fn_name == "Some" {
                         let inner = if arg_tys.len() > 0usize { arg_tys[0usize].clone() } else { String.from("unknown") }
@@ -1721,6 +1775,18 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                                 let arity = math_arity(fn_name)
                                 if fn_name == "dot" {
                                     ty = check_dot(mut ctx, arg_tys.as_slice(), est, een)
+                                } else if fn_name == "length" || fn_name == "normalize" || fn_name == "cross" {
+                                    let cross = fn_name == "cross"
+                                    let count = if cross { 2u32 } else { 1u32 }
+                                    if ell != count {
+                                        ctx.diags.push(diag_new("E0309", "wrong vector argument count", est, een))
+                                    } else {
+                                        let vector_ty = arg_tys[0usize].clone(); let a = vector_ty.as_str()
+                                        if (a != "unknown" && !is_float_vector(a)) || (cross && (a != "vec3" || arg_tys[1usize] != "vec3")) {
+                                            ctx.diags.push(diag_new("E0301", "expected compatible vector arguments", est, een))
+                                        }
+                                        ty = if fn_name == "length" { String.from("f32") } else { String.from(a) }
+                                    }
                                 } else if fn_name == "abs" && ell == 1u32 && (is_int_ty(arg_tys[0usize].as_str()) || arg_tys[0usize] == "int" || is_vec_ty(arg_tys[0usize].as_str())) {
                                     ty = arg_tys[0usize].clone()
                                     if ty == "int" {
@@ -1849,6 +1915,17 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     return ty
                 }
                 None => {}
+            }
+            if is_float_vector(base_ty.as_str()) && vector_method(m) {
+                let count = if m == "dot" || m == "distance" { 1u32 } else { 0u32 }
+                if ell != count {
+                    ctx.diags.push(diag_new("E0309", "wrong vector method argument count", est, een))
+                } else if ell == 1u32 && first != "unknown" && base_ty != first {
+                    ctx.diags.push(diag_new("E_TYPE_MISMATCH", "expected matching vector operands", est, een))
+                }
+                ty = if m == "normalize" { base_ty.clone() } else { String.from("f32") }
+                set_expr_ty(mut ctx, eid, ty.as_str())
+                return ty
             }
             if base_ty == "u128" && (m == "to_f32" || m == "to_f64") {
                 ctx.diags.push(diag_new("E0323", "unsupported 128-bit floating conversion", est, een))

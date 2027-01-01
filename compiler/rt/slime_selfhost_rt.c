@@ -157,6 +157,57 @@ static void *slime_xrealloc(void *ptr, size_t n) {
     return p;
 }
 
+/* Fixed vector widths have distinct C types. Arguments are passed by value
+ * so broadcasts, normalization and swizzles never re-evaluate a source. */
+#define SLIME_VECTOR(T, N)                                                     \
+typedef struct { float v[N]; } T;                                              \
+static inline T T##_splat(float x) {                                           \
+    T a; for (size_t i=0; i<N; ++i) a.v[i]=x; return a;                        \
+}                                                                               \
+static inline T T##_add(T a, T b) {                                            \
+    for (size_t i=0; i<N; ++i) a.v[i]+=b.v[i]; return a;                       \
+}                                                                               \
+static inline T T##_sub(T a, T b) {                                            \
+    for (size_t i=0; i<N; ++i) a.v[i]-=b.v[i]; return a;                       \
+}                                                                               \
+static inline T T##_mul(T a, T b) {                                            \
+    for (size_t i=0; i<N; ++i) a.v[i]*=b.v[i]; return a;                       \
+}                                                                               \
+static inline T T##_div(T a, T b) {                                            \
+    for (size_t i=0; i<N; ++i) a.v[i]/=b.v[i]; return a;                       \
+}                                                                               \
+static inline T T##_neg(T a) {                                                 \
+    for (size_t i=0; i<N; ++i) a.v[i]=-a.v[i]; return a;                       \
+}                                                                               \
+static inline T T##_abs(T a) {                                                 \
+    for (size_t i=0; i<N; ++i) a.v[i]=fabsf(a.v[i]); return a;                 \
+}                                                                               \
+static inline bool T##_eq(T a, T b) {                                          \
+    for (size_t i=0; i<N; ++i) if (a.v[i]!=b.v[i]) return false; return true;  \
+}                                                                               \
+static inline float T##_dot(T a, T b) {                                        \
+    float d = a.v[0]*b.v[0];                                                  \
+    for (size_t i=1; i<N; ++i) d+=a.v[i]*b.v[i]; return d;                    \
+}                                                                               \
+static inline float T##_len_sq(T a) { return T##_dot(a,a); }                   \
+static inline float T##_length(T a) { return sqrtf(T##_len_sq(a)); }           \
+static inline float T##_distance(T a, T b) { return T##_length(T##_sub(a,b)); }\
+static inline T T##_normalize(T a) {                                           \
+    float length = T##_length(a);                                             \
+    return length == 0.0f ? T##_splat(0.0f) : T##_div(a,T##_splat(length));   \
+}
+SLIME_VECTOR(slime_vec2, 2)
+SLIME_VECTOR(slime_vec3, 3)
+SLIME_VECTOR(slime_vec4, 4)
+#undef SLIME_VECTOR
+static inline slime_vec3 slime_vec3_cross(slime_vec3 a, slime_vec3 b) {
+    return (slime_vec3){{
+        a.v[1]*b.v[2] - a.v[2]*b.v[1],
+        a.v[2]*b.v[0] - a.v[0]*b.v[2],
+        a.v[0]*b.v[1] - a.v[1]*b.v[0],
+    }};
+}
+
 /* Arguments are saved into typed locals before clamping. */
 #define slime_min_int(x,y) ((x) < (y) ? (x) : (y))
 #define slime_max_int(x,y) ((x) > (y) ? (x) : (y))
