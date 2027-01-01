@@ -314,6 +314,9 @@ fn computed_constant(expr:&Expr,calls:&BTreeSet<String>)->bool {
     match expr {
         Expr::Ident(name,_)=> calls.contains(&safe_ident(name)),
         Expr::Call{..} | Expr::Block(..) => true,
+        Expr::Field(base,name,_)=>intrinsics::path(base)
+            .and_then(|owner|blood_std_const(owner.strip_prefix("std.")?,name))
+            .is_some_and(|value|value.contains(".from_bits(")),
         Expr::Paren(inner,_)|Expr::Unary(_,inner,_)=>computed_constant(inner,calls),
         Expr::Binary(_,lhs,rhs,_)=>computed_constant(lhs,calls) || computed_constant(rhs,calls),
         Expr::Array(values,_)|Expr::Tuple(values,_)=>values.iter().any(|expr|computed_constant(expr,calls)),
