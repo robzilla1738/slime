@@ -16,7 +16,7 @@ use crate.resolve.{ResolvedProgram}
 use crate.mir.{lower_assign_op_to_bin}
 use crate.check.{
     CheckResult, ScalarConstant, base_type_head, constant_at, enum_variant_info, field_position, generic_inner, imported_module, is_float_ty, is_int_ty,
-    math_arity, receiver_call, slice_type, ty_to_str,
+    math_arity, method_leaf, receiver_call, slice_type, ty_to_str,
 }
 
 struct GenReg {
@@ -1027,7 +1027,7 @@ fn collect_fn_sigs(prog: ResolvedProgram, mut cg: Cg) {
                         if prog.mods[mi].ast.items[mid].ty_params_len > 0u32 { k += 1usize; continue }
                         match prog.mods[mi].ast.items[mid].kind {
                             .Fn => {
-                                let orig = prog.mods[mi].ast.items[mid].name.clone()
+                                let orig = method_leaf(prog.mods[mi].ast, mid)
                                 let mut mangled = String.from("sl_fn_")
                                 mangled.push_str(mangle_ty(mn.as_str()).as_str())
                                 mangled.push_str("__")
@@ -1096,6 +1096,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
         }
     }
     match ast.exprs[eu].kind {
+        .Try => concrete_type(ast, cg.checked.instances, cg.active, cg.checked.expr_types[cg.mod_off + eu].as_str()),
         .Int => {
             if ast.exprs[eu].suffix.len() > 0usize { return ast.exprs[eu].suffix.clone() }
             if is_int_ty(expected) { return String.from(expected) }
@@ -2349,7 +2350,7 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
                     let item = cg.checked.receivers[site].item
                     let target = prog.mods[module_id].ast.items[item].impl_ty
                     let owner = prog.mods[module_id].ast.tys[target.to_usize()].name.clone()
-                    match find_module_fn(cg, etext.as_str(), owner.as_str(), prog.mods[module_id].name.as_str()) {
+                    match find_module_fn(cg, method_leaf(prog.mods[module_id].ast, item).as_str(), owner.as_str(), prog.mods[module_id].name.as_str()) {
                         Some(si) => {
                             if !cg.checked.receivers[site].has_self {
                                 return emit_fn_call(prog, ast, mut cg, si, els, ell)
@@ -2635,6 +2636,50 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
             }
             String.from("0")
         }
+        .Try => {
+            let source = concrete_type(ast, cg.checked.instances, cg.active, cg.checked.expr_types[cg.mod_off + ea.to_usize()].as_str())
+            let target = cg.cur_ret_ty.clone()
+            let optional = source.starts_with("Option<")
+            register_ty(mut cg.reg, source.as_str())
+            let value = emit_expr(prog, ast, mut cg, ea, source.as_str())
+            let temp = fresh_tmp(mut cg)
+            let mut line = String.from("  ")
+            line.push_str(c_ty(source.as_str()).as_str())
+            line.push_str(" "); line.push_str(temp.as_str()); line.push_str(" = ")
+            line.push_str(value.as_str()); line.push_str(";\n  if ("); line.push_str(temp.as_str())
+            line.push_str(if optional { ".tag == 0) return (" } else { ".tag == 1) return (" })
+            line.push_str(c_ty(target.as_str()).as_str())
+            if optional {
+                line.push_str("){ .tag = 0 };\n")
+            } else {
+                let mut err = temp.clone()
+                err.push_str(".err")
+                match receiver_call(cg.checked, cg.mod_off + eu) {
+                    Some(site) => {
+                        let mi = cg.checked.receivers[site].module_id
+                        let item = cg.checked.receivers[site].item
+                        let owner = prog.mods[mi].ast.items[item].impl_ty.to_usize()
+                        let method = method_leaf(prog.mods[mi].ast, item)
+                        let sig = find_module_fn(cg, method.as_str(), prog.mods[mi].ast.tys[owner].name.as_str(), prog.mods[mi].name.as_str())
+                        match sig {
+                            Some(si) => {
+                                let mut call = cg.fns[si].mangled.clone()
+                                call.push_str("("); call.push_str(err.as_str()); call.push_str(")")
+                                err = call
+                            }
+                            None => return String.from("SLIME_UNRESOLVED_METHOD"),
+                        }
+                    }
+                    None => {}
+                }
+                line.push_str("){ .tag = 1, .err = "); line.push_str(err.as_str()); line.push_str(" };\n")
+            }
+            emit_stmt(mut cg, line.as_str())
+            if source == "Result<(),IoError>" { return String.from("0") }
+            let mut result = temp
+            result.push_str(if optional { ".val" } else { ".ok" })
+            result
+        }
         .Return => {
             if ea != NO_NODE {
                 let crt = cg.cur_ret_ty.clone()
@@ -2689,6 +2734,20 @@ fn borrow_view(bt: str, base: str, view: str) -> String {
     receiver
 }
 
+/// A later operand can emit statements (including a return from ?).
+/// Commit each preceding call before lowering that next operand.
+fn evaluated_call(mut cg: Cg, si: usize, call: str) -> String {
+    let ty = cg.fns[si].ret_ty.clone()
+    if ty == "()" || ty == "never" { return String.from(call) }
+    let tmp = fresh_tmp(mut cg)
+    let mut line = String.from("  ")
+    line.push_str(c_ty(ty.as_str()).as_str())
+    line.push_str(" "); line.push_str(tmp.as_str()); line.push_str(" = ")
+    line.push_str(call); line.push_str(";\n")
+    emit_stmt(mut cg, line.as_str())
+    tmp
+}
+
 fn emit_fn_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, els: u32, ell: u32) -> String {
     let mut o = cg.fns[si].mangled.clone()
     o.push_str("(")
@@ -2729,7 +2788,7 @@ fn emit_fn_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, els: u32
         i += 1u32
     }
     o.push_str(")")
-    o
+    evaluated_call(mut cg, si, o.as_str())
 }
 
 fn print_value(fnm: str, at: str, av: str) -> String {
@@ -3227,7 +3286,7 @@ fn emit_receiver(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, base: s
         i += 1u32
     }
     o.push_str(")")
-    return o
+    evaluated_call(mut cg, si, o.as_str())
 }
 
 fn emit_fn_decl(mut out: String, sig: FnSig, is_main: bool) {

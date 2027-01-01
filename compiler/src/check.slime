@@ -702,6 +702,63 @@ fn receiver_symbol(prog: ResolvedProgram, current: usize, ty: str, method: str) 
     None
 }
 
+/// Multiple source types can convert into the same error. Keep the exact
+/// implementation's identity all the way to the executable symbol.
+pub fn method_leaf(ast: Ast, item: usize) -> String {
+    let mut name = ast.items[item].name.clone()
+    let trait_ty = ast.items[item].impl_trait
+    if trait_ty != NO_NODE && ast.tys[trait_ty.to_usize()].name == "From" && name == "from" {
+        name.push_str("#")
+        name.push_u64_dec(item.to_u64())
+    }
+    name
+}
+
+fn converts_error(ast: Ast, method: usize, source: str, target: str) -> bool {
+    let trait_ty = ast.items[method].impl_trait
+    if trait_ty == NO_NODE || ast.items[method].name != "from" || ast.items[method].params_len != 1u32 ||
+        ast.items[method].ty_params_len != 0u32 { return false }
+    let tr = trait_ty.to_usize()
+    if ast.tys[tr].name != "From" || ast.tys[tr].args_len != 1u32 { return false }
+    if ty_to_str(ast, ast.ty_ids[ast.tys[tr].args_start.to_usize()]).as_str() != source { return false }
+    let p = ast.items[method].params_start.to_usize()
+    if ast.params[p].is_self || match ast.params[p].mode { .Mut => true, _ => false } { return false }
+    if ty_to_str(ast, ast.params[p].ty).as_str() != source { return false }
+    let ret = ty_to_str(ast, ast.items[method].ret_ty)
+    (ret == "Self" || ret.as_str() == target) && ty_to_str(ast, ast.items[method].impl_ty).as_str() == target
+}
+
+fn check_conversion(prog: ResolvedProgram, mut ctx: CheckCtx, eu: usize, source: str, target: str) {
+    let start = prog.mods[ctx.caller_mod].ast.exprs[eu].start
+    let end = prog.mods[ctx.caller_mod].ast.exprs[eu].end
+    let mut found = false
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        let mut item = 0usize
+        while item < prog.mods[mi].ast.items.len() {
+            if converts_error(prog.mods[mi].ast, item, source, target) {
+                if found {
+                    ctx.diags.push(diag_new("E0317", "ambiguous error conversion", start, end))
+                    return
+                }
+                found = true
+                let owner = prog.mods[mi].ast.items[item].impl_ty.to_usize()
+                let mut label = prog.mods[mi].ast.tys[owner].name.clone()
+                label.push_str("__")
+                label.push_str(method_leaf(prog.mods[mi].ast, item).as_str())
+                let first = prog.mods[mi].ast.items[item].params_start.to_usize()
+                ctx.receivers.push(ReceiverCall {
+                    slot: ctx.ty_off + eu, name: label, module_id: mi, item: item, has_self: false,
+                    module_name: prog.mods[mi].name.clone(), mode: prog.mods[mi].ast.params[first].mode,
+                })
+            }
+            item += 1usize
+        }
+        mi += 1usize
+    }
+    if !found { ctx.diags.push(diag_new("E0313", "incompatible propagated error type", start, end)) }
+}
+
 fn check_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, symbol: usize, owner: str) -> String {
     let mi = match find_mod_idx(prog, prog.syms[symbol].mod_name.as_str()) {
         Some(m) => m, None => return String.from("unknown"),
@@ -713,7 +770,7 @@ fn check_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, s
     if has_self { actuals.push(String.from(owner)) }
     let mut label = prog.syms[symbol].owner.clone()
     label.push_str("__")
-    label.push_str(prog.syms[symbol].name.as_str())
+    label.push_str(method_leaf(prog.mods[mi].ast, item).as_str())
     ctx.receivers.push(ReceiverCall {
         slot: ctx.ty_off + eu, name: label, module_id: mi, item: item, has_self: has_self,
         module_name: prog.mods[mi].name.clone(),
@@ -1377,6 +1434,39 @@ fn integer_literal(ast: Ast, mut ctx: CheckCtx, eu: usize, expected: str, negati
     ty
 }
 
+/// Ok and Err each determine just one half of Result. A direct
+/// constructor before ? gets the missing half from its use site.
+fn propagated_type(ast: Ast, ctx: CheckCtx, eid: u32, expected: str, inferred: str) -> String {
+    let e = eid.to_usize()
+    if expected != "unknown" && inferred == "Option<unknown>" {
+        let mut optional = String.from("Option<")
+        optional.push_str(expected); optional.push_str(">")
+        return optional
+    }
+    if !match ast.exprs[e].kind { .Call => true, _ => false } || ast.exprs[e].list_len != 1u32 {
+        return String.from(inferred)
+    }
+    let callee = ast.exprs[e].a.to_usize()
+    if !match ast.exprs[callee].kind { .Path => true, _ => false } { return String.from(inferred) }
+    let name = ast.exprs[callee].text.clone()
+    if name != "Ok" && name != "Err" { return String.from(inferred) }
+    let arg = ast.call_args[ast.exprs[e].list_start.to_usize()].value.to_usize()
+    let value = ctx.expr_tys[ctx.ty_off + arg].clone()
+    let mut ok = String.from(expected)
+    let mut err = String.from("unknown")
+    if ctx.cur_ret_ty.starts_with("Result<") {
+        let parts = split_top_comma(unwrap_generic_arg(ctx.cur_ret_ty.as_str(), "Result<").as_str())
+        if parts.len() == 2usize {
+            if expected == "unknown" { ok = parts[0usize].clone() }
+            err = parts[1usize].clone()
+        }
+    }
+    if name == "Ok" { ok = value } else { err = value }
+    let mut out = String.from("Result<")
+    out.push_str(ok.as_str()); out.push_str(","); out.push_str(err.as_str()); out.push_str(">")
+    out
+}
+
 fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expected: str) -> String {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.from("unknown") }
     let eu = eid.to_usize()
@@ -1788,12 +1878,33 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             } else if bt.as_str() == "str" || bt.as_str() == "String" { ty = String.from("u8") }
         }
         .Try => {
-            let it = check_expr(prog, ast, mut ctx, ea, "unknown")
+            let target = ctx.cur_ret_ty.clone()
+            let testing = match ast.items[ctx.caller_item].kind { .Test => true, _ => false }
+            let inferred = check_expr(prog, ast, mut ctx, ea, "unknown")
+            let it = propagated_type(ast, ctx, ea, expected, inferred.as_str())
+            set_expr_ty(mut ctx, ea, it.as_str())
             if it.starts_with("Result<") {
-                let kv = split_top_comma(unwrap_generic_arg(it.as_str(), "Result<").as_str())
-                if kv.len() == 2usize { ty = kv[0usize].clone() }
+                let parts = split_top_comma(unwrap_generic_arg(it.as_str(), "Result<").as_str())
+                if parts.len() == 2usize {
+                    ty = parts[0usize].clone()
+                    if !testing {
+                        if !target.starts_with("Result<") {
+                            ctx.diags.push(diag_new("E0313", "propagating Result needs a Result return type", est, een))
+                        } else {
+                            let outer = split_top_comma(unwrap_generic_arg(target.as_str(), "Result<").as_str())
+                            if outer.len() == 2usize && !tys_compatible(prog, parts[1usize].as_str(), outer[1usize].as_str()) {
+                                check_conversion(prog, mut ctx, eu, parts[1usize].as_str(), outer[1usize].as_str())
+                            }
+                        }
+                    }
+                }
             } else if it.starts_with("Option<") {
                 ty = unwrap_generic_arg(it.as_str(), "Option<")
+                if !testing && !target.starts_with("Option<") {
+                    ctx.diags.push(diag_new("E0313", "propagating Option needs an Option return type", est, een))
+                }
+            } else if it != "unknown" && it != "never" {
+                ctx.diags.push(diag_new("E0313", "expected Option or Result before ?", est, een))
             }
         }
         .Block => { ty = check_block(prog, ast, mut ctx, ea, expected) }

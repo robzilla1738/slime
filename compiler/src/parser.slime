@@ -286,7 +286,7 @@ fn make_item(kind: ItemKind, is_pub: bool, start: u32) -> ItemNode {
         is_trusted: false,
         name: String.new(),
         extra: String.new(),
-        impl_ty: NO_NODE, impl_params: 0u32,
+        impl_ty: NO_NODE, impl_trait: NO_NODE, impl_params: 0u32,
         ty_params_start: 0u32,
         ty_params_len: 0u32,
         params_start: 0u32,
@@ -2303,7 +2303,9 @@ fn parse_item(toks: [Token], mut p: Parser) -> u32 {
             let (tp0, tpl) = if check(toks, p, .Lt) { parse_type_params(toks, mut p) } else { (0u32, 0u32) }
             let mut target = parse_type(toks, mut p)
             let mut trait_name = String.new()
+            let mut trait_ty = NO_NODE
             if eat(toks, mut p, .For) {
+                trait_ty = target
                 trait_name = p.ast.tys[target.to_usize()].name.clone()
                 target = parse_type(toks, mut p)
             }
@@ -2327,6 +2329,7 @@ fn parse_item(toks: [Token], mut p: Parser) -> u32 {
             while i < kids.len() {
                 let kid = kids[i].to_usize()
                 if match p.ast.items[kid].kind { .Fn => true, _ => false } {
+                    p.ast.items[kid].impl_trait = trait_ty
                     attach_impl(mut p, kid, target, tp0, tpl)
                 }
                 i += 1usize

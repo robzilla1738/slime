@@ -10,7 +10,7 @@ use crate.ast.{
     ParamMode, PatKind, StmtKind,
 }
 use crate.resolve.{ResolvedProgram}
-use crate.check.{CheckResult, ScalarConstant, base_type_head, constant_at, imported_module, receiver_call, ty_to_str}
+use crate.check.{CheckResult, ScalarConstant, base_type_head, constant_at, imported_module, method_leaf, receiver_call, ty_to_str}
 
 @copy
 pub enum OpKind {
@@ -1306,6 +1306,43 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             op_unit(mut c)
         }
         .For => lower_for(ast, checked, off, mut c, eid),
+        .Try => {
+            let wrapped = lower_expr(ast, checked, off, mut c, ea)
+            let optional = expr_ty(checked, off, ea).starts_with("Option<")
+            let success = emit_tag_check(mut c, wrapped, if optional { "Some" } else { "Ok" })
+            let passed = new_block(mut c)
+            let failed = new_block(mut c)
+            let cur = c.cur_bb
+            set_term(mut c, cur, MirTerm {
+                kind: .Branch, cond_op: success, target_a: passed, target_b: failed, msg: String.new(),
+            })
+            c.cur_bb = failed
+            let mut payload = if optional { NO_NODE } else { field_rval_of(mut c, wrapped, "__payload0") }
+            let ret = c.f.ret_ty.clone()
+            match receiver_call(checked, off + eu) {
+                Some(site) => {
+                    let mut label = checked.receivers[site].module_name.clone()
+                    label.push_str("."); label.push_str(checked.receivers[site].name.as_str())
+                    let modes = c.f.arg_modes.len().to_u32()
+                    c.f.arg_modes.push(checked.receivers[site].mode)
+                    payload = emit_assign_rval(mut c, "unknown", MirRval {
+                        kind: .Call, op_code: 0u32, name: label, ops_start: payload, ops_len: 1u32,
+                        modes_start: modes, names_start: 0u32,
+                    })
+                }
+                None => {}
+            }
+            let rv = emit_assign_rval(mut c, ret.as_str(), MirRval {
+                kind: .EnumLit, op_code: 0u32, name: String.from(if optional { "None" } else { "Err" }),
+                ops_start: payload, ops_len: if optional { 0u32 } else { 1u32 },
+                modes_start: 0u32, names_start: 0u32,
+            })
+            set_term(mut c, failed, MirTerm {
+                kind: .Return, cond_op: rv, target_a: 0u32, target_b: 0u32, msg: String.new(),
+            })
+            c.cur_bb = passed
+            field_rval_of(mut c, wrapped, "__payload0")
+        }
         .Return => {
             let rv = if ea != NO_NODE { lower_expr(ast, checked, off, mut c, ea) } else { op_unit(mut c) }
             let cur = c.cur_bb
@@ -1650,7 +1687,7 @@ fn instance_label(checked: CheckResult, id: usize) -> String {
 }
 
 fn lower_fn(ast: Ast, checked: CheckResult, off: usize, mod_name: str, it_idx: usize, owner: str, enum_names: [String], active: u32) -> MirFunc {
-    let orig = if active == NO_NODE { ast.items[it_idx].name.clone() } else { instance_label(checked, active.to_usize()) }
+    let orig = if active == NO_NODE { method_leaf(ast, it_idx) } else { instance_label(checked, active.to_usize()) }
     let mut mangled = if owner.len() > 0usize {
         let mut s = String.from(owner)
         s.push_str("__")
