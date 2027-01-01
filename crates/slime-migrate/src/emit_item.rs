@@ -1102,7 +1102,8 @@ impl Emitter {
                             } else {
                                 crate::emit_expr::safe_ref_depth_of_type(&pt.ty)
                             };
-                            self.bind_local_info(nm.clone(), mapped.text.clone(), depth);
+                            let mutable = matches!(pt.ty.as_ref(), syn::Type::Reference(r) if r.mutability.is_some());
+                            self.bind_reference(nm.clone(), mapped.text.clone(), depth, mutable);
                             nm
                         }
                         Pat::Wild(_) | Pat::Ident(_) => {
