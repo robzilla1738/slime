@@ -5,6 +5,7 @@ use crate.instantiate.{concrete_type, const_argument, dispatch}
 use crate.reflection.{Descriptor, expand_schema, projection, property}
 use crate.token.{Diag, diag_new}
 use crate.ast.{
+    nominal_name, type_key,
     AssignOp, Ast, BlockNode, ExprKind, ItemKind, ItemNode, NO_NODE,
     ParamMode, PatKind, StmtKind,
 }
@@ -758,6 +759,26 @@ fn lower_pat_cond(ast: Ast, mut c: LowerCtx, pat_id: u32, scrut_op: u32) -> u32 
     }
 }
 
+fn literal_constant(ast: Ast, name: str) -> Option<u32> {
+    let mut i = 0usize
+    while i < ast.top_items.len() {
+        let item = ast.top_items[i].to_usize()
+        if ast.items[item].name.as_str() == name && match ast.items[item].kind { .Const => true, _ => false } {
+            let id = ast.items[item].body
+            if id == NO_NODE { return None }
+            let eu = id.to_usize()
+            let literal = match ast.exprs[eu].kind {
+                .Unary => match ast.exprs[ast.exprs[eu].a.to_usize()].kind { .Int => true, .Float => true, _ => false },
+                .Int => true, .Float => true, .Bool => true, .Str => true, .Char => true,
+                _ => false,
+            }
+            if literal { return Some(id) }
+        }
+        i += 1usize
+    }
+    None
+}
+
 fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u32) -> u32 {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() {
         return op_unit(mut c)
@@ -796,10 +817,13 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                     Some(value) => push_op(mut c, MirOp {
                         kind: .IntLit, text: value, suffix: ety, bool_val: false, u32_val: 0u32,
                     }),
-                    None => emit_assign_rval(mut c, ety.as_str(), MirRval {
-                        kind: .EnumLit, op_code: 0u32, name: etext,
-                        ops_start: 0u32, ops_len: 0u32, modes_start: 0u32, names_start: 0u32,
-                    }),
+                    None => match literal_constant(ast, etext.as_str()) {
+                        Some(id) => lower_expr(ast, checked, off, mut c, id),
+                        None => emit_assign_rval(mut c, ety.as_str(), MirRval {
+                            kind: .EnumLit, op_code: 0u32, name: etext,
+                            ops_start: 0u32, ops_len: 0u32, modes_start: 0u32, names_start: 0u32,
+                        }),
+                    },
                 },
             }
         }
@@ -1368,7 +1392,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                 k += 1usize
             }
             emit_assign_rval(mut c, etext.as_str(), MirRval {
-                kind: .StructLit, op_code: 0u32, name: etext.clone(),
+                kind: .StructLit, op_code: 0u32, name: type_key(ast, etext.as_str()),
                 ops_start: os, ops_len: ops_l.len().to_u32(), modes_start: 0u32, names_start: ns,
             })
         }
@@ -1709,7 +1733,7 @@ pub fn lower_to_mir(prog: ResolvedProgram, checked: CheckResult) -> MirModule {
                         fi += 1usize
                     }
                     structs.push(MirStruct {
-                        name: prog.mods[mi].ast.items[iid].name.clone(),
+                        name: nominal_name(prog.mods[mi].ast, iid),
                         is_copy: prog.mods[mi].ast.items[iid].is_copy,
                         field_names: fns,
                         field_tys: fts,

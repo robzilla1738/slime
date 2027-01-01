@@ -6,6 +6,7 @@
 
 use crate.token.{Diag, diag_new}
 use crate.ast.{
+    nominal_name, type_key,
     Ast, ExprKind, ItemKind, NO_NODE, ParamMode, PatKind, StmtKind, TyKind,
 }
 use crate.instantiate.{GenericCall, Instances, build_instances, expands_recursively, specialize_type, type_parameter}
@@ -64,7 +65,7 @@ pub fn ty_to_str(ast: Ast, tid: u32) -> String {
     let tu = tid.to_usize()
     match ast.tys[tu].kind {
         .Named => {
-            let mut out = ast.tys[tu].name.clone()
+            let mut out = type_key(ast, ast.tys[tu].name.as_str())
             let al = ast.tys[tu].args_len
             let as0 = ast.tys[tu].args_start
             if al > 0u32 {
@@ -577,7 +578,7 @@ fn check_copy_argument(prog: ResolvedProgram, ctx: CheckCtx, ty: str) -> bool {
     true
 }
 
-fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, symbol: usize, actuals: [String]) -> Option<(String, u32)> {
+fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, symbol: usize, actuals: [String], expected: str) -> Option<(String, u32)> {
     let mi = match find_mod_idx(prog, prog.syms[symbol].mod_name.as_str()) {
         Some(m) => m,
         None => return None,
@@ -607,6 +608,16 @@ fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usi
         }
         i += 1usize
     }
+    let mut original = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].ret_ty)
+    if original == "Self" { original = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].impl_ty) }
+    // The caller may supply the only evidence for a const parameter
+    // through the expected result, e.g. a ring_new() initializer.
+    if expected.contains("<") && original.contains("<") &&
+        base_type_head(expected) == base_type_head(original.as_str()) {
+        if !infer_generic(prog.mods[mi].ast, item, original.as_str(), expected, mut args) {
+            ctx.diags.push(diag_new("E0301", "conflicting generic result", ast.exprs[eu].start, ast.exprs[eu].end))
+        }
+    }
     let first = prog.mods[mi].ast.items[item].ty_params_start.to_usize()
     i = 0usize
     while i < args.len() {
@@ -615,8 +626,6 @@ fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usi
         }
         i += 1usize
     }
-    let mut original = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].ret_ty)
-    if original == "Self" { original = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].impl_ty) }
     let ret = specialize_type(prog.mods[mi].ast, item, args.as_slice(), original.as_str())
     ctx.generic_calls.push(GenericCall {
         caller_mod: ctx.caller_mod, caller_item: ctx.caller_item, slot: ctx.ty_off + eu,
@@ -701,7 +710,7 @@ fn check_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, s
         actuals.push(ctx.expr_tys[ctx.ty_off + ast.call_args[ai].value.to_usize()].clone())
         ai += 1usize
     }
-    match checked_signature(prog, ast, mut ctx, eu, symbol, actuals.as_slice()) {
+    match checked_signature(prog, ast, mut ctx, eu, symbol, actuals.as_slice(), "unknown") {
         Some((ret, arity)) => {
             if arity.to_usize() != actuals.len() {
                 ctx.diags.push(diag_new("E0309", "wrong method argument count", ast.exprs[eu].start, ast.exprs[eu].end))
@@ -735,7 +744,7 @@ fn lookup_method_sig(prog: ResolvedProgram, owner: str, method: str) -> Option<S
 }
 
 fn check_record(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, expected: str, mi: usize, item: usize) -> String {
-    let head = ast.exprs[eu].text.clone()
+    let head = type_key(ast, ast.exprs[eu].text.as_str())
     let count = prog.mods[mi].ast.items[item].ty_params_len.to_usize()
     let mut args = if base_type_head(expected) == head.as_str() {
         split_top_comma(generic_inner(expected))
@@ -755,7 +764,11 @@ fn check_record(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, e
         }
         fi += 1usize
     }
-    let mut result = head
+    applied_type(head.as_str(), args.as_slice())
+}
+
+fn applied_type(head: str, args: [String]) -> String {
+    let mut result = String.from(head)
     result.push_str("<")
     let mut i = 0usize
     while i < args.len() {
@@ -765,6 +778,35 @@ fn check_record(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, e
     }
     result.push_str(">")
     result
+}
+
+fn enum_constructor(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, name: str, expected: str) -> String {
+    let key = type_key(ast, name)
+    let head = key.as_str()
+    let (mi, item) = match resolve_type(prog, ctx.caller_mod, head) {
+        Some(pair) => pair, None => return String.from(head),
+    }
+    let count = prog.mods[mi].ast.items[item].ty_params_len.to_usize()
+    if count == 0usize { return String.from(head) }
+    let payload = variant_field_tys(prog, head, ast.exprs[eu].text.as_str())
+    let mut args = if base_type_head(expected) == head {
+        split_top_comma(generic_inner(expected))
+    } else { Vec.new() }
+    while args.len() < count { args.push(String.from("unknown")) }
+    let mut i = 0usize
+    while i < payload.len() && i < ast.exprs[eu].list_len.to_usize() {
+        let ai = ast.exprs[eu].list_start.to_usize() + i
+        let value = ast.call_args[ai].value.to_usize()
+        let actual = ctx.expr_tys[ctx.ty_off + value].clone()
+        if !infer_generic(prog.mods[mi].ast, item, payload[i].as_str(), actual.as_str(), mut args) {
+            ctx.diags.push(diag_new("E0301", "conflicting enum argument", ast.exprs[eu].start, ast.exprs[eu].end))
+        }
+        i += 1usize
+    }
+    if payload.len() != ast.exprs[eu].list_len.to_usize() {
+        ctx.diags.push(diag_new("E0309", "wrong enum payload count", ast.exprs[eu].start, ast.exprs[eu].end))
+    }
+    applied_type(head, args.as_slice())
 }
 
 fn lookup_struct_field(prog: ResolvedProgram, current: str, owner: str, field: str) -> Option<String> {
@@ -833,7 +875,7 @@ fn builtin_method_ret(recv: str, method: str) -> Option<String> {
     if method == "to_usize" { return Some(String.from("usize")) }
     if method == "to_i8" { return Some(String.from("i8")) }
     if method == "to_i16" { return Some(String.from("i16")) }
-    if method == "to_i32" { return Some(String.from("i32")) }
+    if method == "to_i32" || method == "round_i32" { return Some(String.from("i32")) }
     if method == "to_i64" { return Some(String.from("i64")) }
     if method == "to_isize" { return Some(String.from("isize")) }
     if method == "to_f32" { return Some(String.from("f32")) }
@@ -1203,7 +1245,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                             None => None,
                         }
                         let signature = match target {
-                            Some(id) => checked_signature(prog, ast, mut ctx, eu, id, arg_tys.as_slice()),
+                            Some(id) => checked_signature(prog, ast, mut ctx, eu, id, arg_tys.as_slice(), expected),
                             None => None,
                         }
                         match signature {
@@ -1267,7 +1309,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     let signature = match function_symbol(prog, m, ns.as_str()) {
                         Some(i) => {
                             if prog.syms[i].is_pub || ns.as_str() == ctx.cur_mod.as_str() {
-                                checked_signature(prog, ast, mut ctx, eu, i, arg_tys.as_slice())
+                                checked_signature(prog, ast, mut ctx, eu, i, arg_tys.as_slice(), expected)
                             } else { None }
                         }
                         None => None,
@@ -1361,7 +1403,11 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     Some(rt) => { ty = rt }
                     None => match lookup_method_sig(prog, base_ty.as_str(), m) {
                         Some(rt) => { ty = rt }
-                        None => { if is_enum_name(prog, base_ty.as_str()) { ty = base_ty } }
+                        None => {
+                        if is_enum_name(prog, base_ty.as_str()) {
+                            ty = enum_constructor(prog, ast, mut ctx, eu, base_ty.as_str(), expected)
+                        }
+                    }
                     }
                 }
             }
@@ -1394,7 +1440,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             match lookup_struct_field(prog, ctx.cur_mod.as_str(), bt.as_str(), fnm) {
                 Some(ft) => { ty = ft }
                 None => {
-                    if is_enum_name(prog, bt.as_str()) { ty = bt }
+                    if is_enum_name(prog, bt.as_str()) {
+                        let key = type_key(ast, bt.as_str())
+                        ty = if base_type_head(expected) == key.as_str() { String.from(expected) } else { key }
+                    }
                     else if bt.starts_with("(") && bt.ends_with(")") {
                         let parts = split_top_comma(bt[1usize..bt.len() - 1usize])
                         if fnm == "0" && parts.len() > 0usize { ty = parts[0usize].clone() }
@@ -1587,8 +1636,8 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 fi += 1usize
             }
             ty = match strip_enum_variant_prefix(prog, etext.as_str()) {
-                Some(enm) => enm,
-                None => etext,
+                Some(enm) => type_key(ast, enm.as_str()),
+                None => type_key(ast, etext.as_str()),
             }
         }
         .Closure => {
@@ -1770,10 +1819,11 @@ fn variant_field_tys(prog: ResolvedProgram, enum_ty: str, var_path: str) -> Vec<
     let mut i = 0usize
     while i < prog.syms.len() {
         let is_en = match prog.syms[i].kind { .Enum => true, _ => false }
-        if is_en && prog.syms[i].name.as_str() == base.as_str() {
+        if is_en && (prog.syms[i].name.as_str() == base.as_str() || base.contains(".")) {
             match find_mod_idx(prog, prog.syms[i].mod_name.as_str()) {
                 Some(mi) => {
                     let iu = prog.syms[i].item_id.to_usize()
+                    if nominal_name(prog.mods[mi].ast, iu) != base { i += 1usize; continue }
                     let v0 = prog.mods[mi].ast.items[iu].fields_start.to_usize()
                     let vl = prog.mods[mi].ast.items[iu].fields_len.to_usize()
                     let mut vi = 0usize
@@ -1783,7 +1833,9 @@ fn variant_field_tys(prog: ResolvedProgram, enum_ty: str, var_path: str) -> Vec<
                             let fl = prog.mods[mi].ast.variants[v0 + vi].fields_len.to_usize()
                             let mut fi = 0usize
                             while fi < fl {
-                                out.push(ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.fields[f0 + fi].ty))
+                                let raw = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.fields[f0 + fi].ty)
+                                let args = split_top_comma(generic_inner(enum_ty))
+                                out.push(specialize_type(prog.mods[mi].ast, iu, args.as_slice(), raw.as_str()))
                                 fi += 1usize
                             }
                             return out
@@ -1913,6 +1965,21 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
         while ti < prog.mods[mi].ast.top_items.len() {
             let iu = prog.mods[mi].ast.top_items[ti].to_usize()
             match prog.mods[mi].ast.items[iu].kind {
+                .Enum => {
+                    if prog.mods[mi].ast.items[iu].ty_params_len > 0u32 {
+                        let mut vi = prog.mods[mi].ast.items[iu].fields_start.to_usize()
+                        let end = vi + prog.mods[mi].ast.items[iu].fields_len.to_usize()
+                        while vi < end {
+                            let mut fi = prog.mods[mi].ast.variants[vi].fields_start.to_usize()
+                            let stop = fi + prog.mods[mi].ast.variants[vi].fields_len.to_usize()
+                            while fi < stop {
+                                field_instances(prog, mi, iu, prog.mods[mi].ast.fields[fi].ty, mut links)
+                                fi += 1usize
+                            }
+                            vi += 1usize
+                        }
+                    }
+                }
                 .Struct => {
                     if prog.mods[mi].ast.items[iu].ty_params_len > 0u32 {
                         let mut fi = prog.mods[mi].ast.items[iu].fields_start.to_usize()

@@ -328,6 +328,13 @@ SLIME_CASTS(usize, size_t, 0, SIZE_MAX)
     double: slime_cast_##name##_float,                           \
     default: slime_cast_##name##_signed)(x)
 
+/* Negate before narrowing, including the one magnitude above INT64_MAX. */
+static inline int64_t slime_negative_literal(uint64_t magnitude) {
+    int64_t value;
+    if (__builtin_sub_overflow(0, magnitude, &value)) slime_trap("negative literal overflow");
+    return value;
+}
+
 /* A view is passed by value, so the owner and bounds are evaluated once.
  * Return a pointer so assignment and nested indexing share the same check. */
 #define SLIME_VIEW(view, elem)                                              \

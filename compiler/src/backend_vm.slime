@@ -385,6 +385,9 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
     if mname == "to_string" && is_float_value(recv) {
         return (true, val_str(val_to_string(recv).as_str()), String.new())
     }
+    if mname == "round_i32" {
+        return conv_int("to_i32", val_f64(round(recv.f)))
+    }
     if mname == "to_f32" || mname == "to_f64" {
         let single = mname == "to_f32"
         let result = match recv.kind {
@@ -641,17 +644,21 @@ fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, de
                             out_v = eval_op(m, fi, os, locals.as_slice())
                         }
                         .Unary => {
-                            let a = eval_op(m, fi, os, locals.as_slice())
+                            // A signed literal's positive token can exceed i64 by one.
+                            // Keep its magnitude unsigned until applying the minus sign.
+                            let literal = oc == 0u32 && match m.funcs[fi].ops[os.to_usize()].kind { .IntLit => true, _ => false }
+                            let a = if literal { val_uint(parse_magnitude(m.funcs[fi].ops[os.to_usize()].text.as_str())) }
+                                else { eval_op(m, fi, os, locals.as_slice()) }
                             if oc == 0u32 && is_float_value(a) {
                                 out_v = match a.kind { .F32 => val_f32(-a.f.to_f32()), _ => val_f64(-a.f) }
                             }
                             else if oc == 0u32 {
                                 let i64_min = -9223372036854775807i64 - 1i64
                                 let dst_ty = m.funcs[fi].locals[dst].ty.clone()
-                                if a.i == i64_min {
+                                if (literal && a.i < 0i64 && a.i != i64_min) || (!literal && a.i == i64_min) {
                                     return (false, val_unit(), String.from("i64 neg overflow"))
                                 }
-                                let r = 0i64 - a.i
+                                let r = if a.i == i64_min { i64_min } else { 0i64 - a.i }
                                 match check_int_bounds(dst_ty.as_str(), r, "neg") {
                                     Some(msg) => return (false, val_unit(), msg),
                                     None => {}

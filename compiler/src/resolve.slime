@@ -282,11 +282,47 @@ pub fn resolve_entry(entry_path: str, edition: Edition) -> ResolvedProgram uses 
         mi += 1usize
     }
 
-    ResolvedProgram {
+    let mut program = ResolvedProgram {
         mods: mods,
         syms: syms,
         imports: imports,
         diags: diags,
+    }
+    resolve_nominal_keys(mut program)
+    program
+}
+
+/// Backend layout keys must distinguish declarations, even when both
+/// modules use the same private name. Bind imports before lowering types.
+fn resolve_nominal_keys(mut prog: ResolvedProgram) {
+    if prog.mods.len() < 2usize { return }
+    let mut names: Vec<String> = Vec.new()
+    let mut repeated: Vec<String> = Vec.new()
+    let mut i = 0usize
+    while i < prog.syms.len() {
+        if match prog.syms[i].kind { .Struct => true, .Enum => true, _ => false } {
+            let name = prog.syms[i].name.clone()
+            if !contains_str(names.as_slice(), name.as_str()) { names.push(name) }
+            else if !contains_str(repeated.as_slice(), name.as_str()) { repeated.push(name) }
+        }
+        i += 1usize
+    }
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        i = 0usize
+        while i < repeated.len() {
+            match resolve_type(prog, mi, repeated[i].as_str()) {
+                Some((owner, item)) => {
+                    let mut key = prog.mods[owner].name.clone()
+                    key.push_str(".")
+                    key.push_str(prog.mods[owner].ast.items[item].name.as_str())
+                    prog.mods[mi].ast.type_keys.push((repeated[i].clone(), key))
+                }
+                None => {}
+            }
+            i += 1usize
+        }
+        mi += 1usize
     }
 }
 
