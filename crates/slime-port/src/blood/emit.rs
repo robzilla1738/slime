@@ -1655,6 +1655,8 @@ impl BloodCtx<'_> {
                     for binding in storage { self.em.writeln(&binding); }
                     declared=Some("str".into());
                     refs
+                } else if !*consuming && !*is_mut && matches!(iter,Expr::Field(base,_,_) if matches!(base.as_ref(),Expr::Index(..))) && self.infer_expr_type(iter).is_some_and(|ty|ty.starts_with("Vec<")) {
+                    format!("{}.as_slice()",self.render_expr(iter,None))
                 } else {self.render_for_iter(iter, declared.as_deref())};
                 let mut_kw = if *is_mut { "mut " } else { "" };
                 if *consuming && self.infer_expr_type(iter).is_some_and(|ty| ty.starts_with("Vec<")) {
@@ -2162,7 +2164,11 @@ impl BloodCtx<'_> {
             }
             Expr::Index(base, idx, _) => {
                 if matches!(idx.as_ref(), Expr::Binary(".." | "..=", ..) | Expr::OpenRange(..)) {
-                    return self.infer_expr_type(base).map(|t|if matches!(t.as_str(),"String" | "_BloodText"){ "str".into() }else{t});
+                    return self.infer_expr_type(base).map(|t|{
+                        if matches!(t.as_str(),"String" | "_BloodText"){ "str".into() }
+                        else if let Some(elem)=t.strip_prefix("Vec<").and_then(|v|v.strip_suffix('>')){format!("[{elem}]")}
+                        else{t}
+                    });
                 }
                 let bt = self.infer_expr_type(base)?;
                 bt.strip_prefix("Vec<")
@@ -2327,7 +2333,11 @@ impl BloodCtx<'_> {
                 if matches!(*op, "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") {
                     Some("bool".to_owned())
                 } else {
-                    self.infer_expr_type(lhs).or_else(|| self.infer_expr_type(rhs))
+                    let left=self.infer_expr_type(lhs);
+                    if left.as_deref()==Some("f32") && self.infer_expr_type(rhs).as_deref()==Some("f64"){
+                        return Some("f64".into())
+                    }
+                    left.or_else(|| self.infer_expr_type(rhs))
                 }
             }
             _ => None,

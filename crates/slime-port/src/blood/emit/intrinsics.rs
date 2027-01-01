@@ -1482,6 +1482,9 @@ pub enum Ordering { Less, Equal, Greater }",
     }
 }",
                 );
+                if let Some((setup,super::View::Range(prefix),_))=self.mutable_range("shuffle",&xs.2) {
+                    return Some(format!("{{ {setup}\n_blood_shuffle(mut {},mut {prefix}[{prefix}_lo..{prefix}_hi]) }}",self.render_expr(owner,None)));
+                }
                 Some(format!(
                     "_blood_shuffle(mut {}, mut {})",
                     self.render_expr(owner, None),
