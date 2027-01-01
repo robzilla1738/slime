@@ -4113,7 +4113,10 @@ impl Emitter {
                     ]);
                 }
                 match extract_elem_type(ty) {
-                    Some(e) => self.for_iter_info_from_ty(e, false),
+                    Some(e) => {
+                        let borrowed = is_known_safe_container(ty) && self.safe_ref_depth_of_expr(other) > 0;
+                        self.for_iter_info_from_ty(e, borrowed)
+                    }
                     None => ForIterInfo::Unknown,
                 }
             }

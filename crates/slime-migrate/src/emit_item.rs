@@ -1218,7 +1218,7 @@ impl Emitter {
                 FnArg::Receiver(r) => {
                     if let Some(st) = self_ty {
                         let depth = if r.reference.is_some() && !self.in_unsafe { 1 } else { 0 };
-                        self.bind_local_info("self", st, depth);
+                        self.bind_reference("self", st, depth, r.reference.is_some() && r.mutability.is_some());
                     }
                     if r.reference.is_some() && r.mutability.is_some() {
                         params.push("mut self".to_owned());
