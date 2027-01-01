@@ -1,5 +1,7 @@
 //! Rust expression, statement, and pattern emitter targeting Slime Edition 0.5 syntax.
 
+mod mutable_iteration;
+
 use crate::emit::Emitter;
 use crate::keywords::escape_ident;
 use crate::macros::{escape_slime_plain_string, eval_concat_args, parse_format_macro_args, render_slime_format_string};
@@ -1089,6 +1091,9 @@ impl Emitter {
                     .as_ref()
                     .map(|l| format!("'{}: ", l.name.ident))
                     .unwrap_or_default();
+                if let Some(rendered) = self.mutable_iteration(ef, &label) {
+                    return rendered;
+                }
                 let pat = self.render_pat(&ef.pat);
                 let iter = self.render_for_iter(&ef.expr);
                 self.push_type_scope();

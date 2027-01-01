@@ -13,6 +13,8 @@ pub struct LocalInfo {
     pub ty: String,
     /// Number of safe, non-raw Rust `&`/`&mut` reference layers stripped on binding.
     pub safe_ref_depth: usize,
+    /// True for a direct mutable reference parameter, not a mutable local.
+    pub mut_reference: bool,
 }
 
 /// Per-function translation record used for exact coverage reporting.
@@ -179,12 +181,23 @@ impl Emitter {
         ty: impl Into<String>,
         safe_ref_depth: usize,
     ) {
+        self.bind_reference(name, ty, safe_ref_depth, false);
+    }
+
+    pub(crate) fn bind_reference(
+        &mut self,
+        name: impl Into<String>,
+        ty: impl Into<String>,
+        safe_ref_depth: usize,
+        mut_reference: bool,
+    ) {
         if let Some(scope) = self.local_types.last_mut() {
             scope.insert(
                 name.into(),
                 LocalInfo {
                     ty: ty.into(),
                     safe_ref_depth,
+                    mut_reference,
                 },
             );
         }
