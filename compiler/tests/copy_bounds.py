@@ -149,6 +149,32 @@ class CopyBounds(unittest.TestCase):
             self.assertEqual(json.loads(proc.stdout)["modules"], 1)
             self.assertGreater(proc.returncode, 0)
 
+    def test_generic_array_field(self):
+        template = """
+            ATTR
+            struct Storage<Value, const Count: usize> { cells: [Value; Count] }
+            fn replace<T, const N: usize>(mut xs: Storage<T, N>, value: T) -> T {
+                let old = xs.cells[0usize]
+                xs.cells[0usize] = value
+                old
+            }
+        """
+        self.check(template.replace("ATTR", "@copy"))
+        self.check(template.replace("ATTR", ""), "E0403")
+        self.check("""
+            @copy
+            struct Storage<Value, const Count: usize> { cells: [Value; Count] }
+            fn bad(mut xs: Storage<String, 2>, item: String) -> String {
+                let old = xs.cells[0usize]
+                xs.cells[0usize] = item
+                old
+            }
+        """, "E_COPY_INVALID")
+        self.check("""
+            struct Boxed<T> { value: T }
+            fn bad(x: Boxed<i32>) -> bool { x.value }
+        """, "E0301")
+
     def test_grouped_super_import(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             root = Path(work)
@@ -262,7 +288,7 @@ class CopyBounds(unittest.TestCase):
     def test_library(self):
         for path in ("std/ring.slime", "std/ordered_map.slime", "std/slotmap.slime",
                      "std/smallvec.slime", "packages/media/src/webp.slime",
-                     "packages/dispatch_live/src/lib.slime"):
+                     "packages/dispatch_live/src/lib.slime", "packages/dsp_ring/src/lib.slime"):
             with self.subTest(path=path):
                 subprocess.run([os.environ["Z03_SLIMEC"], "check", path], check=True,
                                capture_output=True, text=True, timeout=10)
