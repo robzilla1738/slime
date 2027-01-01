@@ -2,6 +2,7 @@
 //! Reject unsupported syntax before interpreting its payload as coefficients.
 use super.common.{MediaError, MediaLimits, media_err, validate_image_rgba_bytes}
 use super.nal.{Bits}
+use super.hevc_transform.{Scaling, read_lists}
 
 @copy
 pub struct Sequence {
@@ -320,7 +321,8 @@ fn vui(mut b: Bits) -> bool {
     !b.failed
 }
 
-pub fn sequence(mut b: Bits, video: u32, limits: MediaLimits, mut sets: Vec<ShortSet>) -> Result<Sequence, MediaError> {
+pub fn sequence(mut b: Bits, video: u32, limits: MediaLimits, mut sets: Vec<ShortSet>,
+                mut scaling: Vec<Scaling>) -> Result<Sequence, MediaError> {
     let id = b.read(4u32)
     let layers = b.read(3u32)
     b.flag()
@@ -358,7 +360,11 @@ pub fn sequence(mut b: Bits, video: u32, limits: MediaLimits, mut sets: Vec<Shor
        h % (1u32 << min_cu) != 0u32 {
         return Err(media_err(.InvalidHeader, b.pos / 8usize, 1945u32))
     }
-    if b.flag() { return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1946u32)) }
+    scaling.clear()
+    if b.flag() {
+        let present = b.flag()
+        read_lists(mut b, present, mut scaling)?
+    }
     let amp = b.flag()
     let sao = b.flag()
     if b.flag() { return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1947u32)) }
@@ -389,7 +395,7 @@ fn valid(qp: i32, cb: i32, cr: i32, beta: i32, tc: i32) -> bool {
     beta >= -12i32 && beta <= 12i32 && tc >= -12i32 && tc <= 12i32
 }
 
-pub fn params(mut b: Bits, seq: Sequence) -> Result<Params, MediaError> {
+pub fn params(mut b: Bits, seq: Sequence, enabled: bool, mut scaling: Vec<Scaling>) -> Result<Params, MediaError> {
     let id = b.ue()
     if id > 63u32 || b.ue() != seq.id { return Err(media_err(.InvalidHeader, 0usize, 1949u32)) }
     b.flag()
@@ -425,7 +431,12 @@ pub fn params(mut b: Bits, seq: Sequence) -> Result<Params, MediaError> {
         deblock = !b.flag()
         if deblock { beta = 2i32 * b.se(); tc = 2i32 * b.se() }
     }
-    if !valid(qp, cb, cr, beta, tc) || b.flag() { return Err(media_err(.InvalidHeader, b.pos / 8usize, 1952u32)) }
+    if !valid(qp, cb, cr, beta, tc) { return Err(media_err(.InvalidHeader, b.pos / 8usize, 1952u32)) }
+    scaling.clear()
+    if b.flag() {
+        if !enabled { return Err(media_err(.InvalidHeader, b.pos / 8usize, 1946u32)) }
+        read_lists(mut b, true, mut scaling)?
+    }
     let modify = b.flag()
     let parallel = b.ue().to_usize() + 2usize
     if parallel > seq.ctu || b.flag() || b.flag() || !b.finish() {

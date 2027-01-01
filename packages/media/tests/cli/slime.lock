@@ -8,8 +8,8 @@ type_projection_version = 1
 [[package]]
 name = "media"
 version = "0.1.0"
-source = "sha256:d775b627fe93d166b2e68a5fac14987b4a5afc76f652f1d68294486e0ad35a1b"
-sha256 = "d775b627fe93d166b2e68a5fac14987b4a5afc76f652f1d68294486e0ad35a1b"
+source = "sha256:63b17a42482cab647b66a433055ec9d994a46a0892930ff34f1c2ef877159e55"
+sha256 = "63b17a42482cab647b66a433055ec9d994a46a0892930ff34f1c2ef877159e55"
 dependencies = ["text"]
 origin = "path"
 slime = ">=0.0.10"
