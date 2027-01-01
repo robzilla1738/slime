@@ -42,6 +42,8 @@ pub struct Emitter {
     /// Helpers needed in this module, isolated across nested modules.
     pub(crate) float_casts: crate::emit_expr::float_cast::FloatCasts,
     pub(crate) cast_prefix: String,
+    pub(crate) text_prefix: String,
+    pub(crate) text_helpers: crate::emit_expr::utf8::TextHelpers,
     /// Output Slime buffer.
     pub out: String,
     /// Current nesting depth (4 spaces per level).
@@ -126,12 +128,15 @@ impl Emitter {
     pub fn new(src: &str, in_test_context: bool) -> Self {
         // Reserve a prefix outside source identifiers, including locals and
         // imported names. A single scan also handles long underscore runs.
-        let mut cast_prefix = String::from("__migrate_trunc");
-        if let Some(longest) = src.split(&cast_prefix).skip(1)
-            .map(|rest| rest.bytes().take_while(|b| *b == b'_').count()).max()
-        {
-            cast_prefix.push_str(&"_".repeat(longest + 1));
-        }
+        let fresh_prefix = |base: &str| {
+            let mut prefix = base.to_owned();
+            if let Some(longest) = src.split(base).skip(1)
+                .map(|rest| rest.bytes().take_while(|b| *b == b'_').count()).max()
+            {
+                prefix.push_str(&"_".repeat(longest + 1));
+            }
+            prefix
+        };
         Self {
             text_bound: Default::default(),
             display_paths: BTreeSet::new(),
@@ -139,7 +144,9 @@ impl Emitter {
             owned_iter: Default::default(),
             hasher: Default::default(),
             float_casts: Default::default(),
-            cast_prefix,
+            cast_prefix: fresh_prefix("__migrate_trunc"),
+            text_prefix: fresh_prefix("__migrate_utf8"),
+            text_helpers: Default::default(),
             out: String::with_capacity(src.len()),
             indent: 0,
             comments: CommentCursor::scan(src),

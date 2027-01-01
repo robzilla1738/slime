@@ -176,6 +176,7 @@ impl Emitter {
             self.emit_item(item);
         }
         self.emit_float_helpers();
+        self.emit_text_helpers();
         self.text_bound.emit(&mut self.out, self.indent);
         self.owned_iter.emit(&mut self.out, self.indent);
         self.hasher.emit(&mut self.out, self.indent);
@@ -648,6 +649,7 @@ impl Emitter {
             let parent_display = std::mem::replace(&mut self.display_paths, display::paths(items));
             let parent_text = std::mem::replace(&mut self.text_bound, into_text::TextBound::for_items(items));
             let parent_casts = std::mem::take(&mut self.float_casts);
+            let parent_helpers = std::mem::take(&mut self.text_helpers);
             let prev_test = self.in_test_context;
             if is_cfg_test {
                 self.in_test_context = true;
@@ -662,6 +664,7 @@ impl Emitter {
                 self.emit_item(sub);
             }
             self.emit_float_helpers();
+            self.emit_text_helpers();
             self.text_bound.emit(&mut self.out, self.indent);
             self.owned_iter.emit(&mut self.out, self.indent);
             self.hasher.emit(&mut self.out, self.indent);
@@ -669,6 +672,7 @@ impl Emitter {
             self.owned_iter = parent_iter;
             self.text_bound = parent_text;
             self.float_casts = parent_casts;
+            self.text_helpers = parent_helpers;
             self.display_paths = parent_display;
             self.text_parsers = parent_parsers;
             self.file_local_names = parent_names;

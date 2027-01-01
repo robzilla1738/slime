@@ -1,6 +1,7 @@
 //! Rust expression, statement, and pattern emitter targeting Slime Edition 0.5 syntax.
 
 pub(crate) mod float_cast;
+pub(crate) mod utf8;
 mod mutable_iteration;
 
 use crate::emit::Emitter;
@@ -425,6 +426,11 @@ impl Emitter {
                             || (m == "repeat" && mc.args.len() == 1)
                         {
                             return Some("String".to_owned());
+                        }
+                        if matches!(m.as_str(), "find" | "rfind") && mc.args.len() == 1
+                            && (recv_ty == "str" || !self.custom_string())
+                        {
+                            return Some("Option<usize>".to_owned());
                         }
                         if matches!(m.as_str(), "split_once" | "rsplit_once") && mc.args.len() == 1 {
                             return Some("Option<(str, str)>".to_owned());
@@ -2060,15 +2066,19 @@ impl Emitter {
         }
     }
 
+    fn custom_string(&self) -> bool {
+        self.file_local_names.contains("String") || self.index.copy_types.contains_key("String")
+    }
+
     fn text_pattern(&self, method: &str, call: &syn::ExprMethodCall, rendered: &str) -> Option<String> {
         if call.turbofish.is_some() || !matches!((method, call.args.len()),
-            ("contains" | "starts_with" | "ends_with" | "find" | "split" | "split_once"
+            ("contains" | "starts_with" | "ends_with" | "find" | "rfind" | "split" | "split_once"
                 | "strip_prefix" | "strip_suffix", 1) | ("replace", 2))
         {
             return None;
         }
         let receiver = self.infer_simple_expr_type(&call.receiver)?;
-        let custom_string = self.file_local_names.contains("String") || self.index.copy_types.contains_key("String");
+        let custom_string = self.custom_string();
         match self.index.resolve_type_alias(&receiver) {
             "str" => {}
             "String" if !custom_string => {}
@@ -2118,6 +2128,11 @@ impl Emitter {
         } else {
             self.render_call_args(&emc.args)
         };
+        if let [argument] = args.as_slice() {
+            if let Some(offset) = self.text_offset_call(&method, emc, &recv, argument) {
+                return offset;
+            }
+        }
         if let Some(first) = args.first_mut() {
             if let Some(pattern) = self.text_pattern(&method, emc, first) {
                 *first = pattern;
