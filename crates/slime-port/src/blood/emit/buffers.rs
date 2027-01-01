@@ -759,6 +759,14 @@ impl BloodCtx<'_> {
                 let value = args
                     .get(1)
                     .map_or_else(|| "0u8".to_owned(), |v| self.render_expr(&v.2, Some(elem)));
+                if self.borrowed_methods.has_bound(elem, "Copy") {
+                    self.declare("filled_copy", "fn _blood_filled_copy<T: Copy>(count: usize, value: T) -> Vec<T> {
+    let mut out: Vec<T> = Vec.with_capacity(count)
+    for _ in 0usize..count { out.push(value) }
+    out
+}");
+                    return Some(format!("_blood_filled_copy({}, {value})", self.render_as_usize(&n.2)));
+                }
                 let name = format!("_blood_filled_{}", safe_ident(elem));
                 if value == ".None" && elem.starts_with("Option<") {
                     let helper = format!("{name}_empty");
