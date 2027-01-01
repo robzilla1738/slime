@@ -664,7 +664,7 @@
    "agent": "codex-candidate",
    "branch": "v0.1.0/work/Q10-decide-v0-1-0-on-one-immutable-candidate",
    "since": "2027-01-01T12:00:52Z",
-   "until": "2027-01-02T11:12:46Z",
+   "until": "2027-01-02T11:13:00Z",
    "writes": [
     "Cargo.lock",
     "bench/v008/packages",
@@ -741,6 +741,9 @@
     "crates/slime-replay/tests/w06_review_adversarial.rs",
     "crates/slime-stdlib/build.rs",
     "crates/slime-stdlib/src/lib.rs",
+    "crates/slime-stdlib/tests/source_no_tests.rs",
+    "crates/slime-stdlib/tests/stdlib_check.rs",
+    "crates/slime-stdlib/tests/stdlib_dedup_review.rs",
     "crates/slime-tasks/src",
     "crates/slime-vm/src",
     "crates/slime-wasm/src",
