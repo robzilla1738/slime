@@ -17,7 +17,11 @@ pub use domains::{
     RetryWorld, ShopWorld,
 };
 pub use effect_guard::{ensure_pure_fork, EffectViolation, HostEffect};
-pub use gpu::{run_physics_metal_gpu, GpuForkRun, PHYSICS_MSL_FMA_MUTANT, PHYSICS_MSL_SOURCE};
+pub use gpu::{
+    find_chrome_executable, run_physics_metal_gpu, run_physics_vulkan_gpu,
+    run_physics_webgpu_chrome, GpuForkRun, PHYSICS_MSL_FMA_MUTANT, PHYSICS_MSL_SOURCE,
+    PHYSICS_WGSL_FMA_MUTANT, PHYSICS_WGSL_SOURCE,
+};
 pub use grouping::ForkPermutation;
 pub use physics::{
     build_base_physics_world, build_physics_forks, hash_physics_batch, run_physics_packed_cpu,
