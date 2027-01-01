@@ -7,10 +7,24 @@ const WASM_COUNT: &str = "  %old_count = load i64, ptr @__slime_heap_events, ali
   %new_count = add i64 %old_count, 1
   store i64 %new_count, ptr @__slime_heap_events, align 8";
 
-pub(crate) fn emit_allocator(out: &mut String, target: Target, count_heap: bool) {
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HeapObservers {
+    pub events: bool,
+    pub bytes: bool,
+}
+
+pub(crate) fn emit_allocator(out: &mut String, target: Target, observers: HeapObservers) {
     match target {
         Target::Wasm32 => {
-            let count = if count_heap { WASM_COUNT } else { "" };
+            let mut count = String::new();
+            if observers.events {
+                count.push_str(WASM_COUNT);
+            }
+            if observers.bytes {
+                count.push_str("\n  %previous_bytes = load i64, ptr @__slime_heap_bytes, align 8
+  %total_bytes = add i64 %previous_bytes, %bytes
+  store i64 %total_bytes, ptr @__slime_heap_bytes, align 8");
+            }
             // All heap users share one cursor. Compute the exclusive end in i64
             // so the final wasm32 page and alignment padding cannot wrap.
             let _ = writeln!(out, r#"
@@ -124,7 +138,7 @@ fail:
 "#, alignment = TrapCode::Alignment as u32, oom = TrapCode::OutOfMemory as u32);
             out.push_str(
                 &crate::runtime_embeds::gunzip_str(crate::runtime_embeds::blobs::WASM_HEAP_IR_GZ)
-                    .replace("COUNT_HEAP", count)
+                    .replace("COUNT_HEAP", &count)
                     .replace("OOM_CODE", &(TrapCode::OutOfMemory as u32).to_string()),
             );
             let _ = writeln!(out, r#"
@@ -185,13 +199,13 @@ fail:
 "#);
         }
         Target::Native => {
-            emit_native_allocator(out, false, count_heap);
-            emit_native_try_alloc(out, count_heap);
+            emit_native_allocator(out, false, observers);
+            emit_native_try_alloc(out, observers);
         }
     }
 }
 
-fn emit_native_try_alloc(out: &mut String, count_heap: bool) {
+fn emit_native_try_alloc(out: &mut String, observers: HeapObservers) {
     let _ = writeln!(out, "define internal ptr @__slime_try_alloc(i64 %bytes) nounwind #0 {{");
     let _ = writeln!(out, "  %too_big = icmp ugt i64 %bytes, 9223372036854775807");
     let _ = writeln!(out, "  br i1 %too_big, label %fail, label %ok");
@@ -201,17 +215,28 @@ fn emit_native_try_alloc(out: &mut String, count_heap: bool) {
     let _ = writeln!(out, "  %sz_is_z = icmp eq i64 %bytes, 0");
     let _ = writeln!(out, "  %sz = select i1 %sz_is_z, i64 8, i64 %bytes");
     let _ = writeln!(out, "  %p = call ptr @malloc(i64 %sz)");
-    if count_heap {
+    if observers.events {
         out.push_str("  %success = icmp ne ptr %p, null\n");
         out.push_str("  %increment = zext i1 %success to i64\n");
         out.push_str("  %prev = atomicrmw add ptr @__slime_heap_events, i64 %increment monotonic, align 8\n");
+    }
+    if observers.bytes {
+        out.push_str("  %failed = icmp eq ptr %p, null\n");
+        out.push_str("  %requested = select i1 %failed, i64 0, i64 %bytes\n");
+        emit_bytes_increment(out, "%requested");
     }
     let _ = writeln!(out, "  ret ptr %p");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 }
 
-pub(crate) fn emit_native_allocator(out: &mut String, record: bool, count_heap: bool) {
+fn emit_bytes_increment(out: &mut String, amount: &str) {
+    out.push_str("  %previous_bytes = load i64, ptr @__slime_heap_bytes, align 8\n");
+    let _ = writeln!(out, "  %total_bytes = add i64 %previous_bytes, {amount}");
+    out.push_str("  store i64 %total_bytes, ptr @__slime_heap_bytes, align 8\n");
+}
+
+pub(crate) fn emit_native_allocator(out: &mut String, record: bool, observers: HeapObservers) {
     let _ = writeln!(out, "declare ptr @malloc(i64)");
     let _ = writeln!(out, "declare void @free(ptr)");
     if record {
@@ -230,8 +255,11 @@ pub(crate) fn emit_native_allocator(out: &mut String, record: bool, count_heap: 
     let _ = writeln!(out, "  %null = icmp eq ptr %p, null");
     let _ = writeln!(out, "  br i1 %null, label %oom, label %ok");
     let _ = writeln!(out, "ok:");
-    if count_heap {
+    if observers.events {
         out.push_str("  %prev = atomicrmw add ptr @__slime_heap_events, i64 1 monotonic, align 8\n");
+    }
+    if observers.bytes {
+        emit_bytes_increment(out, "%bytes");
     }
     if record {
         out.push_str("  %ra = load atomic i8, ptr @slime_record_heap_active monotonic, align 1\n");
