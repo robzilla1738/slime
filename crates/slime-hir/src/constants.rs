@@ -158,6 +158,13 @@ impl<'a> Constants<'a> {
     fn validate(&mut self, expr: &Expr) -> Result<(), &'static str> {
         match &expr.kind {
             ExprKind::Literal(_) => {}
+            // The expected enum selects the variant during type checking.
+            // Constructor arguments still have to be constant independently.
+            ExprKind::EnumShorthand { args, .. } => {
+                for arg in args.iter().flatten() {
+                    self.validate(&arg.value)?;
+                }
+            }
             ExprKind::Path(_) => {
                 self.declaration(&self.reference(expr, &|_| false)?)?;
             }
