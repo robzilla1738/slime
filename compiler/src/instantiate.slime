@@ -1,0 +1,157 @@
+//! Concrete free-function instances shared by the interpreter and C emitter.
+//! A call in a generic body has a separate target for every caller instance.
+
+use crate.ast.{Ast, NO_NODE}
+use crate.resolve.{ResolvedProgram}
+use crate.token.{Diag, diag_new}
+
+pub struct GenericCall {
+    pub caller_mod: usize,
+    pub caller_item: usize,
+    pub slot: usize,
+    pub module_id: usize,
+    pub item_id: usize,
+    pub args: Vec<String>,
+}
+
+pub struct Instance {
+    pub module_id: usize,
+    pub item_id: usize,
+    pub args: Vec<String>,
+    pub name: String,
+}
+
+pub struct Dispatch {
+    pub caller: u32,
+    pub slot: usize,
+    pub target: u32,
+}
+
+pub struct Instances {
+    pub bodies: Vec<Instance>,
+    pub calls: Vec<Dispatch>,
+}
+
+pub fn type_parameter(ast: Ast, item: usize, index: usize) -> String {
+    let name = ast.strs[ast.items[item].ty_params_start.to_usize() + index].clone()
+    if !name.starts_with("const ") { return name }
+    let mut end = 6usize
+    while end < name.len() && name.as_bytes()[end] != 58u8 { end += 1usize }
+    String.from(name[6usize..end])
+}
+
+/// Substitute entire identifiers simultaneously. Replacing substrings or
+/// reprocessing an already substituted name changes types such as Vec<T>.
+pub fn specialize_type(ast: Ast, iu: usize, args: [String], original: str) -> String {
+    if args.len() == 0usize || args.len() != ast.items[iu].ty_params_len.to_usize() {
+        return String.from(original)
+    }
+    let bytes = original.as_bytes()
+    let mut start = 0usize
+    let mut end = 0usize
+    let mut result = String.new()
+    while end <= bytes.len() {
+        let ch = if end == bytes.len() { 0u8 } else { bytes[end] }
+        if ch == 0u8 || ch == 60u8 || ch == 62u8 || ch == 91u8 || ch == 93u8 ||
+            ch == 40u8 || ch == 41u8 || ch == 44u8 || ch == 59u8 {
+            if end > start {
+                let ident = original[start..end]
+                let mut i = 0usize
+                while i < args.len() {
+                    if type_parameter(ast, iu, i).as_str() == ident { break }
+                    i += 1usize
+                }
+                if i < args.len() { result.push_str(args[i].as_str()) } else { result.push_str(ident) }
+            }
+            if end < bytes.len() { result.push_str(original[end..end + 1usize]) }
+            start = end + 1usize
+        }
+        end += 1usize
+    }
+    result
+}
+
+pub fn concrete_type(ast: Ast, instances: Instances, active: u32, ty: str) -> String {
+    if active == NO_NODE { return String.from(ty) }
+    let i = active.to_usize()
+    specialize_type(ast, instances.bodies[i].item_id, instances.bodies[i].args.as_slice(), ty)
+}
+
+pub fn dispatch(instances: Instances, active: u32, slot: usize) -> Option<usize> {
+    let mut i = 0usize
+    while i < instances.calls.len() {
+        if instances.calls[i].caller == active && instances.calls[i].slot == slot {
+            return Some(instances.calls[i].target.to_usize())
+        }
+        i += 1usize
+    }
+    None
+}
+
+fn same_arguments(a: [String], b: [String]) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i = 0usize
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1usize
+    }
+    true
+}
+
+fn instantiate_call(prog: ResolvedProgram, mut instances: Instances, call: GenericCall, caller: u32, mut diags: Vec<Diag>) {
+    let mut args: Vec<String> = Vec.new()
+    let mut i = 0usize
+    while i < call.args.len() {
+        let actual = concrete_type(prog.mods[call.caller_mod].ast, instances, caller, call.args[i].as_str())
+        args.push(actual)
+        i += 1usize
+    }
+    let mut target = 0usize
+    while target < instances.bodies.len() {
+        if instances.bodies[target].module_id == call.module_id && instances.bodies[target].item_id == call.item_id &&
+            same_arguments(instances.bodies[target].args.as_slice(), args.as_slice()) { break }
+        target += 1usize
+    }
+    if target == instances.bodies.len() {
+        // Regular recursion reuses an instance above. An ever-growing type
+        // such as f<Vec<T>> from f<T> must not expand without bound.
+        let mut k = 0usize
+        while k < args.len() {
+            if args[k].len() > 65536usize || target >= 65536usize {
+                let pos = prog.mods[call.module_id].ast.items[call.item_id].start
+                diags.push(diag_new("E0301", "generic specialization exceeded compiler limits", pos, pos))
+                return
+            }
+            k += 1usize
+        }
+        let mut name = String.from("sl_instance_")
+        name.push_u64_dec(target.to_u64())
+        instances.bodies.push(Instance {
+            module_id: call.module_id, item_id: call.item_id, args: args, name: name,
+        })
+    }
+    instances.calls.push(Dispatch { caller: caller, slot: call.slot, target: target.to_u32() })
+}
+
+pub fn build_instances(prog: ResolvedProgram, calls: [GenericCall], mut diags: Vec<Diag>) -> Instances {
+    let mut instances = Instances { bodies: Vec.new(), calls: Vec.new() }
+    let mut i = 0usize
+    while i < calls.len() {
+        if prog.mods[calls[i].caller_mod].ast.items[calls[i].caller_item].ty_params_len == 0u32 {
+            instantiate_call(prog, mut instances, calls[i], NO_NODE, mut diags)
+        }
+        i += 1usize
+    }
+    let mut cursor = 0usize
+    while cursor < instances.bodies.len() {
+        i = 0usize
+        while i < calls.len() {
+            if calls[i].caller_mod == instances.bodies[cursor].module_id && calls[i].caller_item == instances.bodies[cursor].item_id {
+                instantiate_call(prog, mut instances, calls[i], cursor.to_u32(), mut diags)
+            }
+            i += 1usize
+        }
+        cursor += 1usize
+    }
+    instances
+}

@@ -1,6 +1,7 @@
 //! Compile-time expansion shared by MIR and C. Descriptors live only while
 //! lowering one iteration, so neither backend allocates descriptor objects.
 
+use crate.instantiate.{Instances, concrete_type}
 use crate.ast.{Ast, ExprKind, ItemKind, NO_NODE}
 use crate.check.{base_type_head, generic_inner, is_copy_primitive, ty_to_str}
 
@@ -35,13 +36,13 @@ fn find_item(ast: Ast, name: str, variant: bool) -> Option<usize> {
     None
 }
 
-pub fn expand_schema(ast: Ast, eu: usize, stack: [Descriptor]) -> Option<Vec<Descriptor>> {
+pub fn expand_schema(ast: Ast, eu: usize, stack: [Descriptor], instances: Instances, active: u32) -> Option<Vec<Descriptor>> {
     let iter = ast.exprs[eu].a.to_usize()
     if iter >= ast.exprs.len() || !match ast.exprs[iter].kind { .Field => true, _ => false } { return None }
     let base = ast.exprs[iter].a.to_usize()
     if base >= ast.exprs.len() { return None }
     let variants = ast.exprs[iter].text == "variants"
-    let base_name = ast.exprs[base].text.clone()
+    let base_name = concrete_type(ast, instances, active, ast.exprs[base].text.as_str())
     let target = base_name.as_str()
     let (first, count) = match binding_index(stack, target) {
         Some(k) => {

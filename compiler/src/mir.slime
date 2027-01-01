@@ -1,6 +1,7 @@
 //! Typed CFG Middle Intermediate Representation (MIR), AST->MIR lowering,
 //! CFG verifier, constant folding, and canonical deterministic printer.
 
+use crate.instantiate.{concrete_type, dispatch}
 use crate.reflection.{Descriptor, expand_schema, projection, property}
 use crate.token.{Diag, diag_new}
 use crate.ast.{
@@ -156,6 +157,7 @@ pub struct MirModule {
 }
 
 struct LowerCtx {
+    active: u32,
     descriptors: Vec<Descriptor>,
     f: MirFunc,
     cur_bb: u32,
@@ -471,7 +473,8 @@ fn lower_block(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, bid:
         match sk {
             .Let => {
                 let val_op = lower_expr(ast, checked, off, mut c, st_expr)
-                let lty = if st_ty != NO_NODE { ty_to_str(ast, st_ty) } else { expr_ty(checked, off, st_expr) }
+                let original = if st_ty != NO_NODE { ty_to_str(ast, st_ty) } else { expr_ty(checked, off, st_expr) }
+                let lty = concrete_type(ast, checked.instances, c.active, original.as_str())
                 let pk = ast.pats[st_pat.to_usize()].kind
                 match pk {
                     .Ident => {
@@ -771,7 +774,8 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
     let ec = ast.exprs[eu].c
     let els = ast.exprs[eu].list_start
     let ell = ast.exprs[eu].list_len
-    let ety = expr_ty(checked, off, eid)
+    let raw_ty = expr_ty(checked, off, eid)
+    let ety = concrete_type(ast, checked.instances, c.active, raw_ty.as_str())
 
     match ek {
         .Int => {
@@ -910,7 +914,10 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                 arg_modes_l.push(am)
                 i += 1usize
             }
-            let callee_name = callee_to_name(ast, ea)
+            let callee_name = match dispatch(checked.instances, c.active, off + eu) {
+                Some(id) => checked.instances.bodies[id].name.clone(),
+                None => callee_to_name(ast, ea),
+            }
             let os = c.f.ops.len().to_u32()
             let ms = c.f.arg_modes.len().to_u32()
             let mut k = 0usize
@@ -980,7 +987,10 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                     }
                     let mut cn = ns
                     cn.push_str(".")
-                    cn.push_str(etext.as_str())
+                    match dispatch(checked.instances, c.active, off + eu) {
+                        Some(id) => cn.push_str(checked.instances.bodies[id].name.as_str()),
+                        None => cn.push_str(etext.as_str()),
+                    }
                     let result = emit_assign_rval(mut c, ety.as_str(), MirRval {
                         kind: .Call, op_code: 0u32, name: cn,
                         ops_start: os, ops_len: arg_ops.len().to_u32(), modes_start: ms, names_start: 0u32,
@@ -1382,7 +1392,7 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
     let pat = ast.exprs[eu].u32_val
     let label = ast.exprs[eu].text.clone()
     if ast.exprs[eu].bool_val {
-        match expand_schema(ast, eu, c.descriptors.as_slice()) {
+        match expand_schema(ast, eu, c.descriptors.as_slice(), checked.instances, c.active) {
             Some(items) => {
                 let mut pending = items
                 while pending.len() > 0usize {
@@ -1545,8 +1555,8 @@ fn callee_to_name(ast: Ast, eid: u32) -> String {
     }
 }
 
-fn lower_fn(ast: Ast, checked: CheckResult, off: usize, mod_name: str, it_idx: usize, owner: str, enum_names: [String]) -> MirFunc {
-    let orig = ast.items[it_idx].name.clone()
+fn lower_fn(ast: Ast, checked: CheckResult, off: usize, mod_name: str, it_idx: usize, owner: str, enum_names: [String], active: u32) -> MirFunc {
+    let orig = if active == NO_NODE { ast.items[it_idx].name.clone() } else { checked.instances.bodies[active.to_usize()].name.clone() }
     let mut mangled = if owner.len() > 0usize {
         let mut s = String.from(owner)
         s.push_str("__")
@@ -1555,8 +1565,9 @@ fn lower_fn(ast: Ast, checked: CheckResult, off: usize, mod_name: str, it_idx: u
     } else {
         orig.clone()
     }
-    let ret_ty = ty_to_str(ast, ast.items[it_idx].ret_ty)
+    let ret_ty = concrete_type(ast, checked.instances, active, ty_to_str(ast, ast.items[it_idx].ret_ty).as_str())
     let mut c = LowerCtx {
+        active: active,
         descriptors: Vec.new(),
         f: new_func(mangled.as_str(), orig.as_str(), owner, mod_name, ret_ty.as_str()),
         cur_bb: 0u32,
@@ -1586,7 +1597,7 @@ fn lower_fn(ast: Ast, checked: CheckResult, off: usize, mod_name: str, it_idx: u
         let pm_ty = if ast.params[ps + pi].is_self && ast.params[ps + pi].ty == NO_NODE {
             String.from(owner)
         } else {
-            ty_to_str(ast, ast.params[ps + pi].ty)
+            concrete_type(ast, checked.instances, active, ty_to_str(ast, ast.params[ps + pi].ty).as_str())
         }
         let lid = c.f.locals.len().to_u32()
         let is_mut = match pm_mode { .Mut => true, _ => false }
@@ -1736,7 +1747,9 @@ pub fn lower_to_mir(prog: ResolvedProgram, checked: CheckResult) -> MirModule {
                     })
                 }
                 .Fn => {
-                    funcs.push(lower_fn(prog.mods[mi].ast, checked, off, mname.as_str(), iid, "", enum_names.as_slice()))
+                    if prog.mods[mi].ast.items[iid].ty_params_len == 0u32 {
+                        funcs.push(lower_fn(prog.mods[mi].ast, checked, off, mname.as_str(), iid, "", enum_names.as_slice(), NO_NODE))
+                    }
                 }
                 .Impl => {
                     let owner = prog.mods[mi].ast.items[iid].name.clone()
@@ -1747,7 +1760,7 @@ pub fn lower_to_mir(prog: ResolvedProgram, checked: CheckResult) -> MirModule {
                         let mid = prog.mods[mi].ast.item_ids[is + k].to_usize()
                         match prog.mods[mi].ast.items[mid].kind {
                             .Fn => {
-                                funcs.push(lower_fn(prog.mods[mi].ast, checked, off, mname.as_str(), mid, owner.as_str(), enum_names.as_slice()))
+                                funcs.push(lower_fn(prog.mods[mi].ast, checked, off, mname.as_str(), mid, owner.as_str(), enum_names.as_slice(), NO_NODE))
                             }
                             _ => {}
                         }
@@ -1759,6 +1772,15 @@ pub fn lower_to_mir(prog: ResolvedProgram, checked: CheckResult) -> MirModule {
             ti += 1usize
         }
         mi += 1usize
+    }
+    let mut id = 0usize
+    while id < checked.instances.bodies.len() {
+        let module_id = checked.instances.bodies[id].module_id
+        let item = checked.instances.bodies[id].item_id
+        let off = checked.mod_type_offsets[module_id].to_usize()
+        funcs.push(lower_fn(prog.mods[module_id].ast, checked, off, prog.mods[module_id].name.as_str(),
+            item, "", enum_names.as_slice(), id.to_u32()))
+        id += 1usize
     }
     MirModule { structs: structs, enums: enums, consts: consts, funcs: funcs }
 }
