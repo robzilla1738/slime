@@ -39,6 +39,8 @@ def exercise(cli, root):
         ("gradient", "testsrc=size=64x64", 14, off, 1),
         ("chart", "testsrc2=size=96x80", 24, off + ":ctu=32", 1),
         ("crop", "testsrc2=size=126x82", 30, off + ":tu-intra-depth=3", 1),
+        ("transform_skip", "testsrc2=size=108x74", 23, "tskip=1:tskip-fast=0", 1),
+        ("lossless", "testsrc2=size=108x74", 23, "lossless=1", 1),
         ("deblock", "testsrc2=size=128x96", 23, "no-sao=1", 1),
         ("filters", "testsrc=size=128x96", 17, "deblock=1,-1", 1),
         ("multiple", "testsrc2=size=130x98:rate=5", 28, "ctu=32", 4),
@@ -50,7 +52,10 @@ def exercise(cli, root):
     bad = root / "invalid.hevc"
     target = root / "prior.raw"
     target.write_bytes(b"prior")
-    for broken in (data[:-25], data[:90], data[7:], bytes([193]) + data[1:], control.read_bytes()):
+    padded = root / "padded.hevc"
+    padded.write_bytes(data + b"\x00\x00\x03" * 2)
+    compare(cli, padded)
+    for broken in (data + b"\x80", data[:-25], data[:90], data[7:], bytes([193]) + data[1:], control.read_bytes()):
         bad.write_bytes(broken)
         result = decode(cli, bad, target, "hevc-video")
         assert result.returncode == 1 and b"ERR " in result.stderr, result
