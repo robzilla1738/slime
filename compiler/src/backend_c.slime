@@ -595,8 +595,24 @@ fn find_enum_tag(prog: ResolvedProgram, en_name: str, var_name: str) -> Option<u
     }
     if en_name == "IoError" {
         if var_name == "NotFound" { return Some(1u32) }
+        if var_name == "AlreadyExists" { return Some(2u32) }
+        if var_name == "PermissionDenied" { return Some(3u32) }
+        if var_name == "WouldBlock" { return Some(4u32) }
+        if var_name == "ConnectionRefused" { return Some(5u32) }
+        if var_name == "ConnectionReset" { return Some(6u32) }
+        if var_name == "NoSpace" { return Some(7u32) }
+        if var_name == "Io" { return Some(8u32) }
+        if var_name == "InvalidInput" { return Some(9u32) }
+        if var_name == "NotSupported" { return Some(10u32) }
+        if var_name == "TimedOut" { return Some(11u32) }
+        if var_name == "Cancelled" { return Some(12u32) }
+        if var_name == "Eof" { return Some(13u32) }
+        if var_name == "LimitExceeded" { return Some(14u32) }
+        if var_name == "Closed" { return Some(15u32) }
+        if var_name == "StaleHandle" { return Some(16u32) }
         if var_name == "PathEscape" { return Some(17u32) }
-        return Some(8u32)
+        if var_name == "Other" { return Some(255u32) }
+        return None
     }
     let mut mi = 0usize
     while mi < prog.mods.len() {
@@ -1394,6 +1410,9 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             if m == "push" || m == "push_str" || m == "clear" || m == "reserve" || m == "push_u64_dec" {
                 return String.from("()")
             }
+            if (m == "as_slice" || m == "as_mut_slice") && bt.starts_with("[") {
+                return slice_type(bt.as_str())
+            }
             if m == "as_slice" && bt.starts_with("Vec<") {
                 let mut o = String.from("[")
                 o.push_str(unwrap_gen(bt.as_str(), "Vec<").as_str())
@@ -1859,7 +1878,7 @@ fn emit_pat_cond(prog: ResolvedProgram, ast: Ast, mut cg: Cg, pid: u32, scrut_c:
             }
             let mut o = String.from("(")
             o.push_str(scrut_c)
-            o.push_str(".tag == ")
+            o.push_str(if scrut_ty == "IoError" { " == " } else { ".tag == " })
             o.push_u64_dec(tag.to_u64())
             o.push_str("u)")
             o
@@ -1881,7 +1900,7 @@ fn emit_pat_cond(prog: ResolvedProgram, ast: Ast, mut cg: Cg, pid: u32, scrut_c:
             }
             let mut o = String.from("(")
             o.push_str(scrut_c)
-            o.push_str(".tag == ")
+            o.push_str(if scrut_ty == "IoError" { " == " } else { ".tag == " })
             o.push_u64_dec(tag.to_u64())
             o.push_str("u)")
             o
@@ -4512,6 +4531,11 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
         if m == "as_slice" {
             let mut o = vn; o.push_str("_as_slice("); o.push_str(base.as_str()); o.push_str(")"); return o
         }
+    }
+    if (m == "as_slice" || m == "as_mut_slice") && bt.starts_with("[") {
+        let view = slice_type(bt.as_str())
+        register_ty(mut cg.reg, view.as_str())
+        return borrow_view(bt.as_str(), base.as_str(), view.as_str())
     }
     if bt.starts_with("[") {
         if m == "len" { let mut o = String.from("("); o.push_str(base.as_str()); o.push_str(").len"); return o }

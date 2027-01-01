@@ -617,8 +617,10 @@ fn resolve_array_lengths(mut prog: ResolvedProgram) {
 /// Backend layout keys must distinguish declarations, even when both
 /// modules use the same private name. Bind imports before lowering types.
 fn resolve_nominal_keys(mut prog: ResolvedProgram) {
-    if prog.mods.len() < 2usize { return }
     let mut names: Vec<String> = Vec.new()
+    // A declaration can shadow a builtin error type even in one module.
+    names.push(String.from("FmtError"))
+    names.push(String.from("IoError"))
     let mut repeated: Vec<String> = Vec.new()
     let mut i = 0usize
     while i < prog.syms.len() {

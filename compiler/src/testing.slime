@@ -135,7 +135,11 @@ fn attempt(m: MirModule, fi: usize, mut args: Vec<Val>, binary: str, ordinal: us
             }
             let _ = Process.child_pipe_free(pipe)
         }
-        Err(_) => { result.error = String.from("failed to execute native test") }
+        Err(e) => {
+            if e == IoError.TimedOut { result.error = String.from("native test timed out after 30 seconds") }
+            else if e == IoError.LimitExceeded { result.error = String.from("native test exceeded 1 MiB per output stream") }
+            else { result.error = String.from("failed to execute native test") }
+        }
     }
     let _ = Process.child_scope_close(scope, 1000u64)
     result
