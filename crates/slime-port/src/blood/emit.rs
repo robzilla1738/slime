@@ -2,6 +2,7 @@
 //! `@overflow(wrap)` -> `.wrapping_*`, `@derive(std.SoA)` -> typed SoA structs,
 //! and pre-scanning reassigned `let` bindings into `let mut`.
 
+use super::imports::Exports;
 use crate::blood::ast::{
     Attr, BloodFile, Expr, FnDecl, Item, Pattern, Stmt, StructDecl, TypeExpr,
 };
@@ -52,6 +53,17 @@ pub fn emit_file(
     path_label: &str,
     is_test_file: bool,
 ) -> PortModule {
+    emit_linked(file, comments, capacity_hint, path_label, is_test_file, &Exports::default())
+}
+
+pub(super) fn emit_linked(
+    file: &BloodFile,
+    comments: Vec<SourceComment>,
+    capacity_hint: usize,
+    path_label: &str,
+    is_test_file: bool,
+    exports: &Exports,
+) -> PortModule {
     let comments_total = comments.len();
     let mut ctx = BloodCtx {
         em: PortEmitter::new(comments, capacity_hint),
@@ -73,44 +85,12 @@ pub fn emit_file(
 
     // Pass 1: index SoA structs, field types, and function signatures.
     for item in &file.items {
-        match item {
-            Item::Struct(st) => {
-                let fields: Vec<(String, String)> = st
-                    .fields
-                    .iter()
-                    .map(|f| (safe_ident(&f.name), fmt_type_static(&f.ty, &BTreeSet::new())))
-                    .collect();
-                for (fname, fty) in &fields {
-                    ctx.struct_fields
-                        .insert((safe_ident(&st.name), fname.clone()), fty.clone());
-                }
-                if has_soa_derive(&st.attrs) {
-                    ctx.soa_structs.insert(safe_ident(&st.name), fields);
-                }
+        if let Item::Use { targets, .. } = item {
+            for binding in targets.iter().flat_map(|target| exports.resolve(target)) {
+                ctx.index_item(binding.item, Some(&binding.name));
             }
-            Item::Fn(f) => {
-                let fname = safe_ident(&f.name);
-                if !f.fails.is_empty() {
-                    ctx.fails_fns.insert(fname.clone());
-                }
-                if let Some(rt) = &f.ret_ty {
-                    ctx.fn_ret_types
-                        .insert(fname.clone(), fmt_type_static(rt, &BTreeSet::new()));
-                }
-                let ptypes = f
-                    .params
-                    .iter()
-                    .map(|p| {
-                        p.ty.as_ref()
-                            .map(|t| fmt_type_static(t, &BTreeSet::new()))
-                            .unwrap_or_default()
-                    })
-                    .collect();
-                ctx.fn_param_types.insert(fname.clone(), ptypes);
-                ctx.fn_param_muts
-                    .insert(fname, f.params.iter().map(|p| p.is_mut).collect());
-            }
-            _ => {}
+        } else {
+            ctx.index_item(item, None);
         }
     }
 
@@ -122,7 +102,7 @@ pub fn emit_file(
     }
 
     for item in &file.items {
-        ctx.emit_item(item);
+        ctx.emit_item(item, exports);
     }
     ctx.em.flush_remaining_comments();
 
@@ -192,7 +172,49 @@ fn fmt_type_static(ty: &TypeExpr, soa_names: &BTreeSet<String>) -> String {
 }
 
 impl BloodCtx {
-    fn emit_item(&mut self, item: &Item) {
+    fn index_item(&mut self, item: &Item, alias: Option<&str>) {
+        match item {
+            Item::Struct(st) => {
+                let fields: Vec<(String, String)> = st
+                    .fields
+                    .iter()
+                    .map(|f| (safe_ident(alias.unwrap_or(&f.name)), fmt_type_static(&f.ty, &BTreeSet::new())))
+                    .collect();
+                for (fname, fty) in &fields {
+                    self.struct_fields
+                        .insert((safe_ident(alias.unwrap_or(&st.name)), fname.clone()), fty.clone());
+                }
+                if has_soa_derive(&st.attrs) {
+                    self.soa_structs.insert(safe_ident(alias.unwrap_or(&st.name)), fields);
+                }
+            }
+            Item::Fn(f) => {
+                let fname = safe_ident(alias.unwrap_or(&f.name));
+                if !f.fails.is_empty() {
+                    self.fails_fns.insert(fname.clone());
+                }
+                if let Some(rt) = &f.ret_ty {
+                    self.fn_ret_types
+                        .insert(fname.clone(), fmt_type_static(rt, &BTreeSet::new()));
+                }
+                let ptypes = f
+                    .params
+                    .iter()
+                    .map(|p| {
+                        p.ty.as_ref()
+                            .map(|t| fmt_type_static(t, &BTreeSet::new()))
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                self.fn_param_types.insert(fname.clone(), ptypes);
+                self.fn_param_muts
+                    .insert(fname, f.params.iter().map(|p| p.is_mut).collect());
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_item(&mut self, item: &Item, exports: &Exports) {
         match item {
             Item::Struct(st) => {
                 self.em.flush_comments_before(st.line);
@@ -247,12 +269,22 @@ impl BloodCtx {
                     .writeln(&format!("{vis}const {}: {ty_s} = {val_s}", safe_ident(&c.name)));
                 self.em.writeln("");
             }
-            Item::Use(path, line) => {
+            Item::Use { targets, is_pub, line } => {
                 self.em.flush_comments_before(*line);
-                let joined = path.join(".");
-                self.em.writeln(&format!("// blood import: {joined}"));
-                self.em
-                    .diag("M_BLOOD_IMPORT", *line, format!("verify import `{joined}`"));
+                let vis = if *is_pub { "pub " } else { "" };
+                for target in targets {
+                    let bindings = exports.resolve(target);
+                    if bindings.is_empty() {
+                        let mut path = target.path.join(".");
+                        if let Some(alias) = &target.alias { path.push_str(&format!(" as {alias}")); }
+                        self.em.writeln(&format!("// blood import: {path}"));
+                        self.em.diag("M_BLOOD_IMPORT", *line, format!("verify import `{path}`"));
+                    }
+                    for binding in bindings {
+                        let alias = target.alias.as_deref().map(|a| format!(" as {}", safe_ident(a))).unwrap_or_default();
+                        self.em.writeln(&format!("{vis}use {}{alias}", binding.source));
+                    }
+                }
             }
             Item::Test(t) | Item::Property(t) => {
                 let is_prop = matches!(item, Item::Property(_));

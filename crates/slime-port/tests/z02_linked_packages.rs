@@ -246,3 +246,307 @@ fn normalization_collisions_fail_before_overwriting_output() {
     );
     assert!(!output.join("src/zip_name.slime").exists());
 }
+
+#[test]
+fn blood_namespaces_link_symbols_across_files_and_reexports() {
+    let dir = source_tree(
+        "scales",
+        &[
+            ("package.blood", r#"Package { name: "scales" src: "src" }"#),
+            (
+                "src/distance.blood",
+                "namespace measures.us; pub fn inches(x:i32) -> i32 { x*12 }",
+            ),
+            (
+                "src/count.blood",
+                "namespace measures.us; pub const DOZEN:i32 = 12;",
+            ),
+            (
+                "src/factors.blood",
+                "namespace measures.metric; pub fn ticks(n:i32) -> i32 { n*10 }",
+            ),
+            (
+                "src/api.blood",
+                r#"namespace measures.public_api;
+pub use measures::{us::{inches as convert, DOZEN}, metric::ticks};
+"#,
+            ),
+            (
+                "tests/scale.blood",
+                r#"namespace scales.check;
+import measures.public_api.*;
+test "lengths" {
+    assert convert(3) == 36;
+    assert DOZEN == 12;
+    assert ticks(4) == 40;
+}
+"#,
+            ),
+        ],
+    );
+    check(SourceLang::Blood, &dir, 5, 2, 1);
+}
+
+#[test]
+fn blood_single_file_control_and_unresolved_dependency() {
+    let dir = source_tree(
+        "local_scale",
+        &[("src/test.blood",
+           "namespace basic; pub fn sum(a:i32,b:i32)->i32 { a+b } test \"control\" { assert sum(3,4) == 7; }")],
+    );
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+    let source = "import foreign::math::scale as adjust; pub fn go(x:i32)->i32 { adjust(x) }";
+    let module = slime_port::blood::translate(source, "go.blood", false).expect("parse import");
+    assert!(module
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "M_BLOOD_IMPORT"));
+}
+
+#[test]
+fn c_quoted_headers_supply_types_macros_and_shared_prototypes() {
+    let dir = source_tree(
+        "rectangles",
+        &[
+            ("pkg/include/dimensions.h", "#pragma once\n#define HEIGHT 6\nstruct Rect { int w; int h; };\n"),
+            ("pkg/include/shape.h", r#"#ifndef SHAPE_H
+#define SHAPE_H
+#include "dimensions.h"
+int area(struct Rect r);
+int border(struct Rect r);
+#endif
+"#),
+            ("pkg/src/area.c", "#include \"../include/shape.h\"\nint area(struct Rect r) { return r.w*r.h; }\n"),
+            ("pkg/src/border.c", "#include \"../include/shape.h\"\nint border(struct Rect r) { return 2*(r.w+r.h); }\n"),
+            ("pkg/tests/test_shape.c", r#"#include <assert.h>
+#include "../include/shape.h"
+#include "../include/dimensions.h"
+#include "../include/shape.h"
+void test_shape(void) {
+    struct Rect rect = {7, HEIGHT};
+    assert(area(rect) == 42);
+    assert(border(rect) == 26);
+}
+"#),
+            ("runner.c", "void test_shape(void); int main(void) { test_shape(); return 0; }"),
+        ],
+    );
+    run(
+        &dir,
+        "clang",
+        &[
+            "pkg/src/area.c",
+            "pkg/src/border.c",
+            "pkg/tests/test_shape.c",
+            "runner.c",
+            "-o",
+            "shapes",
+        ],
+    );
+    run(&dir, "./shapes", &[]);
+    check(SourceLang::C, &dir.join("pkg"), 3, 2, 1);
+}
+
+#[test]
+fn c_missing_local_header_is_not_silently_ignored() {
+    let dir = source_tree(
+        "missing_header",
+        &[(
+            "main.c",
+            "#include \"missing.h\"\nint main(void) { return 0; }",
+        )],
+    );
+    let report = port_package(
+        SourceLang::C,
+        &dir,
+        &dir.with_extension("out"),
+        &PortOptions::default(),
+    )
+    .expect("report diagnostic");
+    assert_eq!(report.parse_errors, 1);
+}
+
+#[test]
+fn grouped_arithmetic_preserves_the_operand_tree() {
+    let expr = "-(x - (y - z)) * (x + y)";
+    let dir = source_tree(
+        "operands",
+        &[
+            ("go/go.mod", "module example.org/operands\ngo 1.21\n"),
+            (
+                "go/operands_test.go",
+                &format!(
+                    r#"package operands
+import "testing"
+func Score(x,y,z float64) float64 {{ return {expr} }}
+func TestScore(t *testing.T) {{ if Score(8,5,3) != -78 {{ t.Fatal("score") }} }}
+"#
+                ),
+            ),
+            (
+                "ts/package.json",
+                r#"{"name": "operands", "version": "0.1.0", "type":"module"}"#,
+            ),
+            (
+                "ts/operands.test.ts",
+                &format!(
+                    r#"import test from "node:test";
+import assert from "node:assert";
+export function score(x:number, y:number, z:number): number {{ return {expr}; }}
+test("score", () => {{ assert.strictEqual(score(8,5,3), -78); }});
+"#
+                ),
+            ),
+            (
+                "blood/operands.blood",
+                &format!(
+                    r#"pub fn score(x:i32, y:i32, z:i32) -> i32 {{ {expr} }}
+test "score" {{ assert score(8,5,3) == -78; }}
+"#
+                ),
+            ),
+            (
+                "c/operands.c",
+                &format!(
+                    r#"#include <assert.h>
+int score(int x, int y, int z) {{ return {expr}; }}
+void test_score(void) {{ assert(score(8,5,3) == -78); }}
+"#
+                ),
+            ),
+            (
+                "runner.c",
+                "void test_score(void); int main(void) { test_score(); return 0; }",
+            ),
+        ],
+    );
+    run(&dir.join("go"), "go", &["test", "."]);
+    run(&dir.join("ts"), "node", &["--test", "operands.test.ts"]);
+    run(
+        &dir,
+        "clang",
+        &["c/operands.c", "runner.c", "-o", "reference"],
+    );
+    run(&dir, "./reference", &[]);
+    for lang in [
+        SourceLang::Blood,
+        SourceLang::C,
+        SourceLang::Go,
+        SourceLang::TypeScript,
+    ] {
+        let folder = if lang == SourceLang::TypeScript {
+            "ts"
+        } else {
+            lang.as_str()
+        };
+        check(lang, &dir.join(folder), 1, 1, 1);
+    }
+}
+
+#[test]
+fn c_header_guards_can_reenter_and_share_nested_types() {
+    let dir = source_tree(
+        "pricing",
+        &[
+            (
+                "pkg/price.h",
+                r#"#ifndef PRICE_H
+#define PRICE_H
+#include "price_detail.h"
+typedef struct { Rate rate; int count; } Invoice;
+int total(Invoice invoice);
+#endif
+"#,
+            ),
+            (
+                "pkg/price_detail.h",
+                r#"#if !defined(RATE_H)
+#define RATE_H
+#include "price.h"
+typedef struct { int cents; } Rate;
+#endif
+"#,
+            ),
+            (
+                "pkg/price.c",
+                r#"#include "price.h"
+int total(Invoice invoice) { return invoice.rate.cents * invoice.count; }
+"#,
+            ),
+            (
+                "pkg/test_price.c",
+                r#"#include <assert.h>
+/*
+#include "ignored-comment.h"
+*/
+#include "price.h"
+#if 0
+#include "disabled.h"
+#elif defined(PRICE_H)
+#define ITEMS 5
+#else
+#error "missing price"
+#endif
+void test_invoice(void) {
+    Rate rate = {4};
+    Invoice invoice = {rate, ITEMS};
+    assert(total(invoice) == 20);
+}
+"#,
+            ),
+            (
+                "runner.c",
+                "void test_invoice(void); int main(void) { test_invoice(); return 0; }",
+            ),
+        ],
+    );
+    run(
+        &dir,
+        "clang",
+        &[
+            "pkg/price.c",
+            "pkg/test_price.c",
+            "runner.c",
+            "-o",
+            "pricing",
+        ],
+    );
+    run(&dir, "./pricing", &[]);
+    check(SourceLang::C, &dir.join("pkg"), 2, 1, 1);
+}
+
+#[test]
+fn invalid_local_includes_and_ambiguous_blood_exports_are_rejected() {
+    let dir = source_tree(
+        "includes",
+        &[
+            ("outer.h", "int outside(void);"),
+            ("pkg/outside.c", "#include \"../outer.h\"\n"),
+            ("pkg/recursive.c", "#include \"loop.h\"\n"),
+            ("pkg/loop.h", "#include \"loop.h\"\n"),
+            (
+                "blood/one.blood",
+                "namespace common; pub const UNIT:i32 = 1;",
+            ),
+            (
+                "blood/two.blood",
+                "namespace common; pub const UNIT:i32 = 2;",
+            ),
+        ],
+    );
+    let report = port_package(
+        SourceLang::C,
+        &dir.join("pkg"),
+        &dir.join("out"),
+        &PortOptions::default(),
+    )
+    .expect("report malformed includes");
+    assert_eq!(report.parse_errors, 2);
+    assert!(port_package(
+        SourceLang::Blood,
+        &dir.join("blood"),
+        &dir.join("out-blood"),
+        &PortOptions::default()
+    )
+    .is_err());
+}

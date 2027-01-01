@@ -1,7 +1,7 @@
 //! Recursive-descent + Pratt parser for Blood source files.
 
 use crate::blood::ast::{
-    Attr, BloodFile, ConstDecl, EnumDecl, Expr, FieldDecl, FnDecl, ImplDecl, Item, MatchArm, Param,
+    Attr, BloodFile, ConstDecl, EnumDecl, Expr, FieldDecl, FnDecl, ImplDecl, Import, Item, MatchArm, Param,
     Pattern, Stmt, StructDecl, TestDecl, TypeExpr, VariantDecl,
 };
 use crate::blood::lex::{TokKind, Token};
@@ -220,6 +220,28 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn import_tree(&mut self, mut path: Vec<String>, targets: &mut Vec<Import>) -> Result<(), ParseErr> {
+        loop {
+            if self.eat_sym("{") {
+                loop {
+                    self.import_tree(path.clone(), targets)?;
+                    if !self.eat_sym(",") || self.check_sym("}") { break; }
+                }
+                return self.expect_sym("}");
+            }
+            if self.eat_sym("*") {
+                path.push("*".to_owned());
+                targets.push(Import { path, alias: None });
+                return Ok(());
+            }
+            path.push(self.expect_ident()?);
+            if !(self.eat_sym(".") || self.eat_sym("::")) { break; }
+        }
+        let alias = if self.eat_kw("as") { Some(self.expect_ident()?) } else { None };
+        targets.push(Import { path, alias });
+        Ok(())
+    }
+
     fn parse_item(&mut self) -> Result<Item, (usize, String)> {
         let attrs = self.parse_attrs()?;
         let line = self.line();
@@ -250,33 +272,10 @@ impl<'a> Parser<'a> {
             }));
         }
         if self.eat_kw("use") || self.eat_kw("import") {
-            let mut path = vec![self.expect_ident()?];
-            while self.eat_sym(".") || self.eat_sym("::") {
-                if self.eat_sym("*") {
-                    path.push("*".to_owned());
-                    break;
-                }
-                if self.eat_sym("{") {
-                    let mut depth = 1usize;
-                    while !self.is_eof() && depth > 0 {
-                        if self.eat_sym("{") {
-                            depth += 1;
-                        } else if self.eat_sym("}") {
-                            depth -= 1;
-                        } else {
-                            self.pos += 1;
-                        }
-                    }
-                    path.push("{...}".to_owned());
-                    break;
-                }
-                path.push(self.expect_ident()?);
-            }
-            if self.eat_kw("as") {
-                let _ = self.expect_ident()?;
-            }
+            let mut targets = Vec::new();
+            self.import_tree(Vec::new(), &mut targets)?;
             self.eat_sym(";");
-            return Ok(Item::Use(path, line));
+            return Ok(Item::Use { is_pub, targets, line });
         }
         if self.eat_kw("test") {
             let name = self.parse_test_name()?;

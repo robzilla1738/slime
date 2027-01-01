@@ -994,6 +994,20 @@ impl GoCtx {
                 let clean = raw.replace('_', "");
                 if let Some(et) = expected_ty.filter(|t| is_int_type(t)) {
                     format!("{clean}{et}")
+                } else if let Some(et @ ("f32" | "f64")) = expected_ty {
+                    // Go's untyped integer literals can inhabit a floating parameter
+                    // or be compared to a floating result without an explicit cast.
+                    let (digits, base) = match clean.as_bytes() {
+                        [b'0', b'x' | b'X', ..] => (&clean[2..], 16),
+                        [b'0', b'b' | b'B', ..] => (&clean[2..], 2),
+                        [b'0', b'o' | b'O', ..] => (&clean[2..], 8),
+                        [b'0', _, ..] => (&clean[1..], 8),
+                        _ => return format!("{clean}.0{et}"),
+                    };
+                    match u128::from_str_radix(digits, base) {
+                        Ok(value) => format!("{value}.0{et}"),
+                        Err(_) => clean,
+                    }
                 } else {
                     clean
                 }
@@ -1118,8 +1132,14 @@ impl GoCtx {
             }
             Expr::Unary(op, inner, line) => match *op {
                 "^" => format!("~({})", self.render_expr(inner, expected_ty)),
+                "-" if matches!(inner.as_ref(), Expr::Binary(..)) => {
+                    format!("-({})", self.render_expr(inner, expected_ty))
+                }
                 "-" => format!("-{}", self.render_expr(inner, expected_ty)),
                 "+" => self.render_expr(inner, expected_ty),
+                "!" if matches!(inner.as_ref(), Expr::Binary(..)) => {
+                    format!("!({})", self.render_expr(inner, Some("bool")))
+                }
                 "!" => format!("!{}", self.render_expr(inner, Some("bool"))),
                 "<-" => {
                     self.em
@@ -1162,7 +1182,7 @@ impl GoCtx {
         let l_atom = if matches!(lhs, Expr::Binary(..)) {
             format!("({l})")
         } else {
-            l.clone()
+            l
         };
         if shared.is_some_and(is_int_type) {
             match op {
@@ -1171,11 +1191,16 @@ impl GoCtx {
                 "*" => return format!("{l_atom}.wrapping_mul({r})"),
                 "<<" => return format!("{l_atom}.wrapping_shl({r})"),
                 ">>" => return format!("{l_atom}.wrapping_shr({r})"),
-                "&^" => return format!("{l} & ~({r})"),
+                "&^" => return format!("{l_atom} & ~({r})"),
                 _ => {}
             }
         }
-        format!("{l} {op} {r}")
+        let r_atom = if matches!(rhs, Expr::Binary(..)) {
+            format!("({r})")
+        } else {
+            r
+        };
+        format!("{l_atom} {op} {r_atom}")
     }
 
     fn render_call(&mut self, callee: &Expr, args: &[Expr], line: usize) -> String {

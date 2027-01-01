@@ -13,7 +13,7 @@ fn module_name(raw: &str) -> String {
     name
 }
 
-fn module_path(relative: &Path) -> PathBuf {
+pub(crate) fn module_path(relative: &Path) -> PathBuf {
     relative
         .components()
         .map(|s| module_name(&s.as_os_str().to_string_lossy()))
@@ -47,7 +47,7 @@ pub(crate) fn go_module(dir: &Path) -> String {
     dotted(&module_path(dir))
 }
 
-fn dotted(module: &Path) -> String {
+pub(crate) fn dotted(module: &Path) -> String {
     let mut path = String::from("crate");
     for segment in module {
         path.push('.');
@@ -124,8 +124,8 @@ impl Package {
         Ok(path)
     }
 
-    pub(crate) fn link_c(&mut self, path: PathBuf, unit: &crate::c::ast::CUnit) {
-        for item in &unit.items {
+    pub(crate) fn link_c(&mut self, path: PathBuf, link: &crate::c::Link) {
+        for item in &link.unit.items {
             let crate::c::ast::Item::Fn(f) = item else {
                 continue;
             };
@@ -138,7 +138,7 @@ impl Package {
                     .entry(name)
                     .and_modify(|p| *p = None)
                     .or_insert_with(|| Some(path.clone()));
-            } else {
+            } else if link.referenced.contains(&name) {
                 self.c_declarations.push((path.clone(), name));
             }
         }

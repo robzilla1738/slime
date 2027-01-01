@@ -18,6 +18,15 @@ pub struct Attr {
     pub args: Vec<String>,
 }
 
+/// One leaf of a possibly nested Blood import tree.
+#[derive(Clone, Debug)]
+pub struct Import {
+    /// Namespace segments followed by a name or a wildcard.
+    pub path: Vec<String>,
+    /// Local binding in the importing namespace.
+    pub alias: Option<String>,
+}
+
 /// Top-level Blood item.
 #[derive(Clone, Debug)]
 pub enum Item {
@@ -30,7 +39,14 @@ pub enum Item {
     /// `const` declaration.
     Const(ConstDecl),
     /// `use` / `import` declaration.
-    Use(Vec<String>, usize),
+    Use {
+        /// Public declarations also contribute to namespace exports.
+        is_pub: bool,
+        /// Leaves in source order.
+        targets: Vec<Import>,
+        /// Line of the declaration.
+        line: usize,
+    },
     /// `test "name" { ... }` block.
     Test(TestDecl),
     /// `property "name" { ... }` block.

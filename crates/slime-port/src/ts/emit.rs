@@ -774,6 +774,9 @@ impl TsCtx {
                     self.em.diag("M_TS_DYNAMIC", *line, "`typeof` requires static Slime type match");
                     format!("\"\" /* typeof {} */", self.render_expr(inner, None))
                 }
+                "-" if matches!(inner.as_ref(), Expr::Binary(..)) => {
+                    format!("-({})", self.render_expr(inner, expected_ty))
+                }
                 "-" => format!("-{}", self.render_expr(inner, expected_ty)),
                 "+" => self.render_expr(inner, expected_ty),
                 "!" => {
@@ -802,7 +805,14 @@ impl TsCtx {
                 if mapped_op == "??" {
                     return format!("match {l} {{ Some(_v) => _v, None => {r} }}");
                 }
-                format!("{l} {mapped_op} {r}")
+                let operand = |expr: &Expr, value: String| {
+                    if matches!(expr, Expr::Binary(..) | Expr::Ternary(..)) {
+                        format!("({value})")
+                    } else {
+                        value
+                    }
+                };
+                format!("{} {mapped_op} {}", operand(lhs, l), operand(rhs, r))
             }
             Expr::Ternary(cond, t, f, _) => {
                 let c = self.render_expr(cond, Some("bool"));
