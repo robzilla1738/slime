@@ -45,7 +45,7 @@ pub(crate) struct HostColumns {
 impl HostColumns {
     fn requested_bytes(&self, module: &Module) -> u64 {
         self.col_tys.iter()
-            .map(|ty| u64::from(type_size_abi(module, ty).unwrap_or(8)))
+            .map(|ty| slime_mir::layout::allocation_width(module, ty))
             .fold(0, u64::saturating_add)
             .saturating_mul(u64::from(self.instance.capacity))
     }

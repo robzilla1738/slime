@@ -173,3 +173,56 @@ fn tiered_calls_share_bytes_within_one_execution() {
         assert_eq!(tiered.stats().vm_calls, runs);
     }
 }
+
+#[test]
+fn packed_halfwords_and_heap_cells_have_distinct_widths() {
+    let span = Span::synthetic();
+    let mut m = Module::new("payloads");
+    let half = m.add_table_type("half", Type::U32);
+    m.table_types[half.index()].buffer = Some(BufferLayout {
+        narrow_bits: Some(16),
+    });
+    let halfwords = m.add_table("halfwords", half);
+    let mut f = Function::new("build", Type::Unit, span);
+    f.is_pub = true;
+    let block = f.add_block();
+    let buffer = f.add_local("buffer", Type::Table(half), true, span);
+    let ptr = f.add_local(
+        "ptr",
+        Type::Ref {
+            mutable: true,
+            inner: Box::new(Type::U64),
+        },
+        false,
+        span,
+    );
+    f.block_mut(block).push(Statement::Assign {
+        place: Place::local(buffer),
+        rvalue: Rvalue::TableNew {
+            table_id: halfwords,
+            capacity: Operand::Const(ConstValue::U32(13)),
+        },
+        span,
+    });
+    f.block_mut(block).push(Statement::Assign {
+        place: Place::local(ptr),
+        rvalue: Rvalue::Alloc {
+            ty: Type::U64,
+            count: Operand::Const(ConstValue::U32(3)),
+        },
+        span,
+    });
+    f.block_mut(block).push(Statement::Drop {
+        place: Place::local(buffer),
+        span,
+    });
+    f.block_mut(block).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::Unit),
+        span,
+    });
+    m.add_function(f);
+    verify_all(&mut m).expect("valid halfwords and cells");
+    let mut jit = LiveSession::new(m, JitOptions::default()).expect("JIT");
+    jit.call_by_name("build", vec![]).expect("allocate");
+    assert_eq!(jit.alloc_bytes(), 13 * 2 + 3 * 8);
+}

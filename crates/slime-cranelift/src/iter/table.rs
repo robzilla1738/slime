@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use slime_mir::{TrapCode, Type};
+use slime_mir::{layout::table_requested_bytes, TrapCode, Type};
 use slime_vm::{TableInstance, Value};
 
 use crate::layout::{
@@ -16,30 +16,6 @@ use crate::trampoline::{
 };
 use crate::runtime::*;
 use crate::iter::{buffer::{is_buffer, insert_buffer_tree, Buffer}, columns::HostColumns};
-
-/// Logical row storage. A packed scalar uses its declared width even when
-/// the JIT keeps a wider carrier for indexing and slice operations.
-fn requested_bytes(module: &slime_mir::Module, table_id: u32, capacity: u32) -> u64 {
-    let table = &module.tables[table_id as usize];
-    let ty = &module.table_types[table.elem_type.index()];
-    let width = |t: &Type| u64::from(type_size_abi(module, t).unwrap_or(8));
-    let row = if let Some(layout) = &ty.buffer {
-        match layout.narrow_bits {
-            Some(8) => 1,
-            Some(16) => 2,
-            _ => u64::from(crate::layout::array_elem_stride(module, &ty.elem_ty).unwrap_or(8).max(1)),
-        }
-    } else {
-        let payload = match &ty.elem_ty {
-            Type::Struct(id) => module.structs[id.index()].fields.iter()
-                .map(|field| width(&field.ty))
-                .fold(0, u64::saturating_add),
-            elem => width(elem),
-        };
-        payload.saturating_add(16) // slot and dense index
-    };
-    row.saturating_mul(u64::from(capacity))
-}
 
 pub(crate) extern "C" fn rt_table_new(
     ctx: *mut JitContext,
@@ -108,7 +84,7 @@ pub(crate) extern "C" fn rt_table_new(
         }
         host.next_table_handle += 1;
         if capacity > 0 {
-            host.record_alloc(requested_bytes(&host.module, table_id, capacity));
+            host.record_alloc(table_requested_bytes(&host.module, table_id, capacity));
         }
         if !write_raw_u64(out_handle, id) {
             return err_code(TrapCode::Panic);
@@ -201,7 +177,7 @@ pub(crate) extern "C" fn rt_table_reserve(ctx: *mut JitContext, tbl_handle: u64,
                 Ok(grew) => {
                     if grew {
                         buf.charged_bytes = buf.charged_bytes.saturating_add(charged);
-                        let bytes = requested_bytes(&module, buf.table_id, buf.capacity);
+                        let bytes = table_requested_bytes(&module, buf.table_id, buf.capacity);
                         host.record_alloc(bytes);
                     } else {
                         host.memory_budget.release(charged);
@@ -239,7 +215,7 @@ pub(crate) extern "C" fn rt_table_reserve(ctx: *mut JitContext, tbl_handle: u64,
             Ok(grew) => {
                 if grew {
                     tbl.charged_bytes = tbl.charged_bytes.saturating_add(charged);
-                    let bytes = requested_bytes(&module, tbl.instance.table_id, tbl.instance.capacity);
+                    let bytes = table_requested_bytes(&module, tbl.instance.table_id, tbl.instance.capacity);
                     host.record_alloc(bytes);
                 } else {
                     host.memory_budget.release(charged);
@@ -320,7 +296,7 @@ pub(crate) extern "C" fn rt_table_insert(
                 Ok(grew) => {
                     if grew {
                         buf.charged_bytes = buf.charged_bytes.saturating_add(charged);
-                        let bytes = requested_bytes(&module, buf.table_id, buf.capacity);
+                        let bytes = table_requested_bytes(&module, buf.table_id, buf.capacity);
                         host.record_alloc(bytes);
                     } else {
                         host.memory_budget.release(charged);
@@ -377,7 +353,7 @@ pub(crate) extern "C" fn rt_table_insert(
             Ok((h, did_alloc)) => {
                 if did_alloc {
                     tbl.charged_bytes = tbl.charged_bytes.saturating_add(charged);
-                    let bytes = requested_bytes(&module, tbl.instance.table_id, tbl.instance.capacity);
+                    let bytes = table_requested_bytes(&module, tbl.instance.table_id, tbl.instance.capacity);
                     host.record_alloc(bytes);
                 } else {
                     host.memory_budget.release(charged);
