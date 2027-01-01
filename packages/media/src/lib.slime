@@ -48,6 +48,7 @@ mod opus_range
 mod celt
 mod silk
 pub mod opus
+mod avi
 pub mod video
 
 pub use common.{
