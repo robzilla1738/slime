@@ -1235,3 +1235,21 @@ time slime test packages/media --offline --no-record --json
 ```
 
 Eight pictures matched libdav1d byte for byte, including partial stripes, chroma, a switchable frame and four tiles. The corresponding AVIF items decoded and all truncated OBU controls preserved prior output. Locked resolution, 52 earlier quantized images, four temporal streams, item metadata cases and 19 VM tests passed. Build 24.80 s, driver 3,526,136 bytes (+1,456), new checks 3.92 s, earlier controls 7.51 s, VM 3.49 s. This covers 8-bit planes. Higher bit depths, super-resolution, film grain, compound prediction and D09 fuzz and speed qualification remain open.
+
+## AVIF derived image grids
+
+Proof 7267f1a2, implementation e39ecde5. On macOS 27.3.1 arm64 with Slime 0.0.10, Python 3.15.3, Pillow 13.0.0 and FFmpeg 9.1, all four individual AV1 items decoded and libavif opened the derived image. Before this change the Slime decoder treated the descriptor as an OBU and failed with unsupported feature 1725. The reader now indexes item IDs, validates each dimg association and its extents under a shared byte budget, and composes planes in reference order a cell at a time. It checks [AVIF grid item restrictions](https://aomediacodec.github.io/av1-avif/#grid-derived-image-item) and [libavif grid dimensions](https://github.com/AOMediaCodec/libavif/blob/main/src/avif.c) before placing pixels.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_avif_grid.py "$MCLI"
+for t in test_avif_items test_avif_alpha test_av1_restoration; do
+    time python3 -B packages/media/tests/$t.py "$MCLI"
+done
+time slime test packages/media --offline --no-record --json
+```
+
+Three 112×104 clipped grids matched the exact independently arranged cell pixels, including 4:2:0, 4:4:4, both field lengths, reversed ID order and a second grid for transparency. Both 4:4:4 outputs agreed with libavif within one code value. All 24 malformed reference, declaration and geometry cases preserved prior output. Locked resolution, prior item, alpha and restoration checks and 19 VM tests passed. Build 21.51 s, driver 3,560,760 bytes (+34,624), new checks 0.71 s, prior controls 4.46 s, VM 3.55 s. Grid cells must be coded AV1 items. Other derivation chains, gain maps, high bit depth and D09 fuzz and speed qualification remain open.
