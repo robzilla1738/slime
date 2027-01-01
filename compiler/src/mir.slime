@@ -11,7 +11,7 @@ use crate.ast.{
     ParamMode, PatKind, StmtKind,
 }
 use crate.resolve.{ResolvedProgram}
-use crate.check.{CheckResult, ScalarConstant, base_type_head, constant_at, imported_module, is_exchange, matrix_width, method_leaf, mutates_receiver, receiver_call, ty_to_str, wrapped_method}
+use crate.check.{generic_inner, CheckResult, ScalarConstant, base_type_head, constant_at, imported_module, is_exchange, matrix_width, method_leaf, mutates_receiver, receiver_call, ty_to_str, wrapped_method}
 
 @copy
 pub enum OpKind {
@@ -1196,7 +1196,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             let os = c.f.ops.len().to_u32()
             let _ = copy_op(mut c, lo)
             let _ = copy_op(mut c, hi)
-            emit_assign_rval(mut c, "Range", MirRval {
+            emit_assign_rval(mut c, ety.as_str(), MirRval {
                 kind: .Range, op_code: if ebool { 1u32 } else { 0u32 }, name: String.new(),
                 ops_start: os, ops_len: 2u32, modes_start: 0u32, names_start: 0u32,
             })
@@ -1924,6 +1924,28 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
         let value = field_rval_of(mut c, next, "__payload0")
         v_l = new_temp(mut c, et.as_str())
         assign_to(mut c, v_l, use_rv(value))
+        set_term(mut c, pre_bb, goto_term(body_bb))
+    } else if !is_range && checked.expr_types[off + ea.to_usize()].starts_with("Range<") {
+        let range_ty = expr_ty(checked, off, ea)
+        et = String.from(generic_inner(range_ty.as_str()))
+        let op = lower_expr(ast, checked, off, mut c, ea)
+        let state = new_temp(mut c, range_ty.as_str())
+        assign_to(mut c, state, use_rv(op))
+        let cur = c.cur_bb
+        set_term(mut c, cur, goto_term(hdr_bb))
+        c.cur_bb = hdr_bb
+        let local = op_local(mut c, state)
+        let more = emit_assign_rval(mut c, "bool", MirRval {
+            kind: .MethodCall, op_code: 0u32, name: String.from("#range_more"), ops_start: local,
+            ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+        })
+        set_term(mut c, hdr_bb, MirTerm { kind: .Branch, cond_op: more, target_a: pre_bb, target_b: exit_bb, msg: String.new() })
+        c.cur_bb = pre_bb
+        v_l = new_temp(mut c, et.as_str())
+        assign_to(mut c, v_l, MirRval {
+            kind: .MethodCall, op_code: 0u32, name: String.from("#range_take"), ops_start: local,
+            ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+        })
         set_term(mut c, pre_bb, goto_term(body_bb))
     } else if is_range {
         let ru = ea.to_usize()

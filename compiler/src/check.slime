@@ -338,6 +338,7 @@ pub fn is_num_ty(t: str) -> bool {
 }
 
 pub fn is_copy_primitive(t: str) -> bool {
+    if t.starts_with("Range<") { return true }
     if t == "TableStats" { return true }
     if t.starts_with("Id<") { return true }
     if t.starts_with("fn<") { return true }
@@ -2370,9 +2371,15 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
         }
         .Range => {
-            if ea != NO_NODE { let _ = check_expr(prog, ast, mut ctx, ea, "usize") }
-            if eb != NO_NODE { let _ = check_expr(prog, ast, mut ctx, eb, "usize") }
-            ty = String.from("Range")
+            if expected == "<slice bounds>" {
+                if ea != NO_NODE { let _ = check_expr(prog, ast, mut ctx, ea, "usize") }
+                if eb != NO_NODE { let _ = check_expr(prog, ast, mut ctx, eb, "usize") }
+                ty = String.from("Range")
+            } else {
+                let hint = if expected.starts_with("Range<") { generic_inner(expected) } else { "unknown" }
+                let elem = check_range_bounds(prog, ast, mut ctx, eu, hint)
+                ty = table_type("Range<", elem.as_str(), ">")
+            }
         }
         .Call => {
             let ce = ea.to_usize()
@@ -2708,6 +2715,15 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 if ai == els.to_usize() { first = actual }
                 ai += 1usize
             }
+            if base_ty.starts_with("Range<") && (etext == "rev" || etext == "step_by") {
+                if ell != (if etext == "rev" { 0u32 } else { 1u32 }) {
+                    ctx.diags.push(diag_new("E0309", "range adapter arity mismatch", est, een))
+                } else if etext == "step_by" && !is_int_ty(first.as_str()) && first != "int" && first != "unknown" {
+                    ctx.diags.push(diag_new("E0304", "step_by requires a positive integer", est, een))
+                }
+                set_expr_ty(mut ctx, eid, base_ty.as_str())
+                return base_ty
+            }
             match table_result {
                 Some(result) => {
                     if storage.len() != ell.to_usize() { ctx.diags.push(diag_new("E0309", "wrong table method arity", est, een)) }
@@ -2954,7 +2970,8 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             let mut storage: Vec<String> = Vec.new()
             if bt.starts_with("Map<") { storage = split_top_comma(generic_inner(bt.as_str())) }
             let index = if storage.len() == 2usize { storage[0usize].as_str() } else { "usize" }
-            let it = check_expr(prog, ast, mut ctx, eb, index)
+            let slice = match ast.exprs[eb.to_usize()].kind { .Range => true, _ => false }
+            let it = check_expr(prog, ast, mut ctx, eb, if slice { "<slice bounds>" } else { index })
             if storage.len() == 2usize {
                 if !(index == "String" && it == "str") && !tys_compatible(prog, index, it.as_str()) {
                     ctx.diags.push(diag_new("E0301", "incorrect map key type", est, een))
@@ -3420,35 +3437,34 @@ fn has_str_in(list: [String], s: str) -> bool {
     false
 }
 
+fn check_range_bounds(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, au: usize, hint: str) -> String {
+    let lo = ast.exprs[au].a
+    let hi = ast.exprs[au].b
+    if lo == NO_NODE || hi == NO_NODE {
+        ctx.diags.push(diag_new("E0322", "a range value needs both endpoints", ast.exprs[au].start, ast.exprs[au].end))
+        return String.from("unknown")
+    }
+    let infer_lower = match ast.exprs[lo.to_usize()].kind { .Int => ast.exprs[lo.to_usize()].suffix.len() == 0usize, _ => false }
+    let first = if infer_lower { hi } else { lo }
+    let second = if infer_lower { lo } else { hi }
+    let left = check_expr(prog, ast, mut ctx, first, hint)
+    let right = check_expr(prog, ast, mut ctx, second, left.as_str())
+    if !tys_compatible(prog, left.as_str(), right.as_str()) ||
+       (!is_int_ty(left.as_str()) && left != "unknown" && left != "int" && !is_generic_type_param(prog, left.as_str())) {
+        ctx.diags.push(diag_new("E0301", "range bounds must have matching integer types", ast.exprs[au].start, ast.exprs[au].end))
+    }
+    if left == "int" || left == "unknown" {
+        return if right == "int" { String.from("i32") } else { right }
+    }
+    left
+}
+
 /// Checks the iterable of a runtime `for` loop and returns the element type.
 fn check_for_iter(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, ea: u32) -> String {
-    if ea == NO_NODE || ea.to_usize() >= ast.exprs.len() { return String.from("unknown") }
     let au = ea.to_usize()
-    let is_range = match ast.exprs[au].kind { .Range => true, _ => false }
-    if is_range {
-        let lo = ast.exprs[au].a
-        let hi = ast.exprs[au].b
-        let lo_untyped = lo != NO_NODE && match ast.exprs[lo.to_usize()].kind { .Int => ast.exprs[lo.to_usize()].suffix.len() == 0usize, _ => false }
-        let mut lt = String.from("unknown")
-        let mut ht = String.from("unknown")
-        if lo_untyped {
-            if hi != NO_NODE { ht = check_expr(prog, ast, mut ctx, hi, "unknown") }
-            lt = check_expr(prog, ast, mut ctx, lo, ht.as_str())
-        } else {
-            if lo != NO_NODE { lt = check_expr(prog, ast, mut ctx, lo, "unknown") }
-            if hi != NO_NODE { ht = check_expr(prog, ast, mut ctx, hi, lt.as_str()) }
-        }
-        if lo == NO_NODE || hi == NO_NODE {
-            ctx.diags.push(diag_new("E0301", "`for` over a range needs both bounds", ast.exprs[au].start, ast.exprs[au].end))
-        } else if lt.as_str() != "unknown" && ht.as_str() != "unknown" && !tys_compatible(prog, lt.as_str(), ht.as_str()) {
-            let mut msg = String.from("range bound type mismatch: `")
-            msg.push_str(lt.as_str()); msg.push_str("` and `"); msg.push_str(ht.as_str()); msg.push_str("`")
-            ctx.diags.push(diag_new("E0301", msg.as_str(), ast.exprs[au].start, ast.exprs[au].end))
-        }
-        set_expr_ty(mut ctx, ea, "Range")
-        return if lt.as_str() != "unknown" && lt.as_str() != "int" { lt } else { ht }
-    }
+    if ea == NO_NODE || ea.to_usize() >= ast.exprs.len() { return String.from("unknown") }
     let it = check_expr(prog, ast, mut ctx, ea, "unknown")
+    if it.starts_with("Range<") { return String.from(generic_inner(it.as_str())) }
     if it.starts_with("table<") {
         let row = generic_inner(it.as_str())
         let mut pair = table_type("(Id<", row, ">,")

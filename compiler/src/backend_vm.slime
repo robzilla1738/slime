@@ -685,28 +685,45 @@ fn vector_storage(mut locals: Vec<Val>, lid: usize, op: str, arg: Val, other: Va
     (true, result, String.new())
 }
 
-// The range occupies constant space regardless of its length. Difference
-// arithmetic on unsigned bits also handles signed ranges crossing zero.
-fn range_count(r: Val) -> (bool, u64) {
-    let first = r.kids[0usize].i
-    let last = r.kids[1usize].i
-    if match r.kids[0usize].kind { .UInt => unsigned_bits(first) > unsigned_bits(last), _ => first > last } {
-        return (true, 0u64)
-    }
-    let distance = unsigned_bits(last).wrapping_sub(unsigned_bits(first))
-    if !r.b { return (true, distance) }
-    if distance == 18446744073709551615u64 { return (false, 0u64) }
-    (true, distance + 1u64)
+// Keep the number of remaining advances, not a count. Even an inclusive
+// range spanning every u64 then fits in a word. The two raw operands
+// remain available to the index/slice instructions.
+fn range_value(take first: Val, take end: Val, inclusive: bool) -> Val {
+    let mut r = val_agg("#range")
+    let low = unsigned_bits(first.i)
+    let high = unsigned_bits(end.i)
+    let before = match first.kind { .UInt => low < high, _ => first.i < end.i }
+    let active = before || (inclusive && low == high)
+    let delta = high.wrapping_sub(low)
+    r.b = inclusive
+    r.c = if active { 1u32 } else { 0u32 }
+    r.kids.push(take first)
+    r.kids.push(take end)
+    r.kids.push(val_uint(1u64))
+    r.kids.push(val_uint(if active && !inclusive { delta - 1u64 } else { delta }))
+    r
 }
 
 fn range_at(r: Val, index: u64) -> (bool, Val, String) {
-    let (ok, len) = range_count(r)
-    if !ok || index >= len { return (false, val_unit(), String.from("range index out of bounds")) }
-    let pos = if r.c == 1u32 { len - 1u64 - index } else { index }
-    let n = unsigned_bits(r.kids[0usize].i).wrapping_add(pos)
-    let mut value = val_uint(n)
-    value.kind = r.kids[0usize].kind
-    (true, value, String.new())
+    if r.c == 0u32 || index > unsigned_bits(r.kids[3usize].i) {
+        return (false, val_unit(), String.from("range index out of bounds"))
+    }
+    let distance = index.wrapping_mul(unsigned_bits(r.kids[2usize].i))
+    let mut result = val_uint(unsigned_bits(r.kids[0usize].i).wrapping_add(distance))
+    result.kind = r.kids[0usize].kind
+    (true, result, String.new())
+}
+
+fn advance_range(mut r: Val) -> (bool, Val, String) {
+    let current = clone_val(r.kids[0usize])
+    let remaining = unsigned_bits(r.kids[3usize].i)
+    if remaining == 0u64 { r.c = 0u32 }
+    else {
+        let (_, next, _) = range_at(r, 1u64)
+        r.kids[0usize] = next
+        r.kids[3usize] = val_uint(remaining - 1u64)
+    }
+    (true, current, String.new())
 }
 
 // Collection keys use structural equality. Include lengths and variant
@@ -991,6 +1008,9 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
     if ol == 0u32 { return (false, val_unit(), vm_err("VM method call without receiver", mname)) }
     if match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } {
         let lid = m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()
+        if mname == "#range_take" && lid < locals.len() && locals[lid].s == "#range" {
+            return advance_range(mut locals[lid])
+        }
         if lid < locals.len() && (collection(locals[lid]) || locals[lid].table.arena != 0u32) {
             let key = if ol > 1u32 { eval_op(m, fi, os + 1u32, locals.as_slice()) } else { val_unit() }
             let item = if ol > 2u32 { eval_op(m, fi, os + 2u32, locals.as_slice()) } else { val_unit() }
@@ -1003,15 +1023,34 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
     }
     let recv = eval_op(m, fi, os, locals.as_slice())
     if recv.s == "#range" && match recv.kind { .Agg => true, _ => false } {
+        let remaining = unsigned_bits(recv.kids[3usize].i)
+        let stride = unsigned_bits(recv.kids[2usize].i)
+        if mname == "#range_more" { return (true, val_bool(recv.c != 0u32), String.new()) }
         if mname == "rev" {
             let mut reversed = recv
-            reversed.c = 1u32 - reversed.c
+            if reversed.c != 0u32 {
+                let (_, last, _) = range_at(reversed, remaining)
+                reversed.kids[0usize] = last
+                reversed.kids[2usize] = val_uint(0u64.wrapping_sub(stride))
+            }
             return (true, reversed, String.new())
         }
-        if mname == "len" || mname == "is_empty" {
-            let (ok, len) = range_count(recv)
-            if !ok { return (false, val_unit(), String.from("range too long")) }
-            return (true, if mname == "len" { val_uint(len) } else { val_bool(len == 0u64) }, String.new())
+        if mname == "step_by" && ol == 2u32 {
+            let step = eval_op(m, fi, os + 1u32, locals.as_slice())
+            if step.i == 0i64 || (step.i < 0i64 && !match step.kind { .UInt => true, _ => false }) {
+                return (false, val_unit(), String.from("INVALID_REFINEMENT"))
+            }
+            let amount = unsigned_bits(step.i)
+            let mut stepped = recv
+            stepped.kids[2usize] = val_uint(stride.wrapping_mul(amount))
+            stepped.kids[3usize] = val_uint(remaining / amount)
+            return (true, stepped, String.new())
+        }
+        if mname == "is_empty" { return (true, val_bool(recv.c == 0u32), String.new()) }
+        if mname == "len" {
+            if recv.c == 0u32 { return (true, val_uint(0u64), String.new()) }
+            if remaining == 18446744073709551615u64 { return (false, val_unit(), String.from("range too long")) }
+            return (true, val_uint(remaining + 1u64), String.new())
         }
     }
     if match recv.kind { .Str => true, _ => false } {
@@ -1812,11 +1851,9 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                             out_v = agg
                         }
                         .Range => {
-                            let mut r = val_agg("#range")
-                            r.b = oc == 1u32
-                            r.kids.push(eval_op(m, fi, os, locals.as_slice()))
-                            r.kids.push(eval_op(m, fi, os + 1u32, locals.as_slice()))
-                            out_v = r
+                            let first = eval_op(m, fi, os, locals.as_slice())
+                            let end = eval_op(m, fi, os + 1u32, locals.as_slice())
+                            out_v = range_value(take first, take end, oc == 1u32)
                         }
                         .StructLit => {
                             let sn = m.funcs[fi].rvals[rvi].name.clone()
