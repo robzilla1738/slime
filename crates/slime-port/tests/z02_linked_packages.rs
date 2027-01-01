@@ -4424,3 +4424,37 @@ test "catch uses the enum type and try retains both result arms" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_impl_self() {
+    let source = r#"namespace impl_self
+@derive(Copy)
+priv struct Segment { size:u64 }
+priv fn Segment.part(s:Segment,data:[u8]) -> [u8] { data[0u64..s.size] }
+priv struct Log { spans:Vec<Segment>, stored:Vec<Vec<u8>> }
+priv trait Match { fn check(mut log:Self, bytes:[u8]) -> bool }
+impl Match for Log {
+    fn check(mut log:Self, bytes:[u8]) -> bool {
+        let span=log.spans[0u64]
+        span.part(bytes).eq(log.stored[0u64])
+    }
+}
+test "Self receiver fields keep concrete types in impl bodies" {
+    let list=Log { spans:Vec.new<Segment>(), stored:Vec.new<Vec<u8>>() }
+    list.spans.push(Segment {size:2u64})
+    list.stored.push(std.bytes.of_str("ab"))
+    assert list.check(b"abc")
+}
+"#;
+    let dir = source_tree(
+        "impl_self",
+        &[
+            ("package.blood", "Package { name: \"impl_self\", caps: [] }\n"),
+            ("impl_self.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
