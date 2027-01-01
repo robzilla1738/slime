@@ -28,3 +28,34 @@ fn argument_exclusivity_and_mut_call_site_are_enforced() {
     let errs = check("fn inc(mut x: i32) { x += 1 }\nfn f() { let mut x = 0\ninc(x) }");
     assert!(errs.iter().any(|(c, m)| *c == Some("E0406") && m.contains("write `mut`")), "{errs:?}");
 }
+
+#[test]
+fn field_windows_keep_distinct_owners() {
+    let src = include_str!("../../tests/field_windows.slime");
+    let errs = check(src);
+    assert!(errs.is_empty(), "{errs:?}");
+    let errs = check(r#"
+struct Rows { left: Vec<i32>, right: Vec<i32> }
+fn mix(mut x: [i32], y: [i32]) { x[0usize] = y[0usize] }
+fn write(mut rows: Rows) {
+    let mut x = rows.left.as_mut_slice()
+    let y = rows.right.as_slice()
+    mix(mut x, y)
+    mix(mut x, rows.right.as_slice())
+}"#);
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
+#[test]
+fn field_windows_still_reject_overlaps() {
+    let src = include_str!("../../tests/field_windows.slime");
+    for bad in [
+        src.replace("rows.right.as_mut_slice()", "rows.left.as_mut_slice()"),
+        src.replace("let lo=", "rows.left.push(1i32)\n    let lo="),
+        src.replace("let hi=", "reset(mut rows)\n    let hi=")
+            + "\nfn reset(mut r: TwoRows) { r.left.push(2i32) }",
+    ] {
+        let errs = check(&bad);
+        assert!(errs.iter().any(|(c, _)| *c == Some("E0404")), "{errs:?}");
+    }
+}

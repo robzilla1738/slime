@@ -543,9 +543,23 @@ impl Checker<'_> {
         if a == b {
             return true;
         }
-        // Aliases through other bindings still require a root-level check.
+        // Only the owner's leading fields share coordinates across views.
+        // Indices and ranges may be relative to a reborrowed slice.
+        fn same_storage(a: &PlacePath, b: &PlacePath) -> bool {
+            if a.root != b.root {
+                return false;
+            }
+            for (left, right) in a.projs.iter().zip(&b.projs) {
+                match (left, right) {
+                    (PlaceProj::Field(x), PlaceProj::Field(y)) if x == y => {}
+                    (PlaceProj::Field(_), PlaceProj::Field(_)) => return false,
+                    _ => break,
+                }
+            }
+            true
+        }
         match (self.borrowed_views.get(&a), self.borrowed_views.get(&b)) {
-            (Some(x), Some(y)) => x.sources.iter().any(|p| y.sources.iter().any(|q| p.root == q.root)),
+            (Some(x), Some(y)) => x.sources.iter().any(|p| y.sources.iter().any(|q| same_storage(p, q))),
             (Some(x), None) => x.sources.iter().any(|p| p.root == b),
             (None, Some(y)) => y.sources.iter().any(|p| p.root == a),
             (None, None) => false,
