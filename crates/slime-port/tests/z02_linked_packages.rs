@@ -5017,3 +5017,29 @@ test "read nested rows and shuffle a subrange without touching its tail" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_scheduler_scope_and_transfer_bounds() {
+    let manifest=r#"Package {name:"pool_scope", caps:[.Scheduler]}"#;
+    let call=r#"namespace pool_scope
+pub fn work(xs:[u64])->Vec<u64> {
+    std.tasks.par_map<u64,u64>(xs,{ value:u64 => value+1u64 })
+}
+"#;
+    let input=source_tree("pool_scope",&[("package.blood",manifest),("scope.blood",call)]);
+    port_package(SourceLang::Blood,&input,&input.with_extension("out"),&PortOptions::default())
+        .expect_err("a grant cannot replace an explicit provider or declared task requirement");
+    let forwarded=r#"namespace pool_scope
+pub fn work(xs:[u64])->Vec<u64> needs {std.tasks.Tasks} {
+    std.tasks.par_map<u64,u64>(xs,{ value:u64 => value+1u64 })
+}
+pub fn share<T:std.Shareable>(value:T)->bool {true}
+pub fn transfer<T:std.Portable>(move value:T)->bool {true}
+"#;
+    let input=source_tree("pool_forward",&[("package.blood",manifest),("scope.blood",forwarded)]);
+    let output=input.with_extension("out");
+    port_package(SourceLang::Blood,&input,&output,&PortOptions::default()).expect("forwarded provider");
+    let code=fs::read_to_string(output.join("src/scope.slime")).expect("generated declarations");
+    assert!(code.contains("share<T: Sync>") && code.contains("transfer<T: Send>"),"{code}");
+    assert!(code.contains("uses { Tasks }") || code.contains("_blood_scheduler: _BloodScheduler"),"{code}");
+}
