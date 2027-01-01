@@ -1274,3 +1274,29 @@ PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/o
 The Wasm review called `main()` and checked both its result and trap code;
 both were zero. Formal acceptance and cross-platform qualification remain
 open.
+
+## Staging merge 264 and pause
+
+- 11a4596d advances the pinned Merkle port to 83 clean production functions,
+  all 311 source comments and 28 translated tests. The reviewer added a
+  three-leaf tree with UTF-8, an empty leaf and an uneven frontier. Its root
+  matched an independently computed SHA-256/RFC 6962 constant. Blood and
+  translated Slime JIT each passed 28/28 with zero skipped or reused tests.
+  Five pinned package ports and final qualification remain open.
+
+These are the review commands. They ran with the pinned Blood v0.0.27 toolchain
+and the staged SHA-enabled compiler; see [Z02](../Z02/README.md) for the
+immutable source pin and reader setup.
+
+```sh
+BLOOD_JOBS=2 BLOOD_NO_VERDICT_CACHE=1 $HOME/.blood/toolchains/v0.0.27/blood test --offline
+../../targets/jan-port24/release/slime-port pkg blood target/review-merkle-blood/pkg/merkle -o target/review-merkle-slime --json
+../jan-sha-wipe/target/debug/slime check target/review-merkle-slime --json
+../jan-sha-wipe/target/debug/slime test target/review-merkle-slime --backend jit --no-record --filter 'UTF8 empty and uneven leaves' --json
+../jan-sha-wipe/target/debug/slime test target/review-merkle-slime --backend jit --no-record --json --jobs 2
+```
+
+This is staged implementation, not formal acceptance. The coordinator paused
+here for transfer to another agent. Review of the tuple-struct, first-item
+inference and partial JSON-RPC branches remains open; their hashes and
+remaining work are in [HANDOFF.md](../../../HANDOFF.md).

@@ -1,6 +1,14 @@
 # Slime 0.1.0 handoff · January 1, 2027
 
-Work continues on [jan-progress](https://github.com/robzilla1738/slime/tree/v0.1.0/fix/jan-progress). 263 implementation follow-ups have been staged through 9f87f6cf. [Draft #609](https://github.com/robzilla1738/slime/pull/609) remains on hold at its previous snapshot. Keep the coordinator on development and use separate worktrees. Do not open another candidate or release.
+Work continues on [jan-progress](https://github.com/robzilla1738/slime/tree/v0.1.0/fix/jan-progress). 264 implementation follow-ups have been staged through 11a4596d. [Draft #609](https://github.com/robzilla1738/slime/pull/609) remains on hold at its previous snapshot. Keep the coordinator on development and use separate worktrees. Do not open another candidate or release.
+
+## Paused transfer point
+
+The coordinator paused after 264 independently checked staging merges. The combined implementation is on `v0.1.0/fix/jan-progress`; no final candidate, formal acceptance, integration merge or release has occurred. The official `v0.1.0/integration` remains the assigned base. Resume through `swarm.py`, keep implementation progress separate from qualification and use focused proof until a major milestone.
+
+- Review before staging: `v0.1.0/fix/jan-tuple-structs` at `14099b42` (tuple HIR, incremental hash and four-engine cases); `v0.1.0/fix/jan-first-item-inference` at `efa06346` (chained text iterator `map_or`; independent failing control preserved on `v0.1.0/review/first-item-map-or` at `9ce6d5a5`); and `v0.1.0/fix/jan-port25` at `3dd7559d` (partial JSON-RPC, 231/235 production functions clean, 130 checker diagnostics). None of these three branches has independent acceptance.
+- Fifteen of 20 pinned Blood packages have linked implementation proof after Merkle. JSON-RPC, JWT, KV, log and math remain open. The bundled crypto package's existing Ed25519/X25519 tests exceed the default VM step budget. S04 network waits and million-task qualification, Rust `OnceLock` storage and static slice lifetime/ownership gaps, cross-platform and release qualification remain open.
+- The ledger had 94 accepted and 82 provisional orders at this pause. Q10 is unfinished. The next coordinator should claim it using the ledger after the current lease is released, review the three branches independently and continue the remaining functionality. No roadmap target was reduced.
 
 ## Current status
 

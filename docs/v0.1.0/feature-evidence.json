@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "9f87f6cfdc16c74c8547cfb360e447ee24531365",
-    "note": "263 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "11a4596d77631e4c9ec97376e944b06ea800ad5b",
+    "note": "264 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -486,8 +486,8 @@
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "9f87f6cfdc16c74c8547cfb360e447ee24531365",
-    "note": "Nested lexical providers, bundled SHA-256 lifecycle and 78/78 pinned K-means JIT parity passed independent focused review. Six pinned package ports, bundled Ed25519/X25519 VM budget and final qualification remain open.",
+    "commit": "11a4596d77631e4c9ec97376e944b06ea800ad5b",
+    "note": "Fifteen of 20 pinned Blood packages now have linked implementation proof; independent Merkle SHA-256 tree oracle and all 28 native/JIT tests passed. JSON-RPC, JWT, KV, log and math remain open; crypto VM step budget and qualification are unresolved.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
