@@ -21,7 +21,11 @@ pub fn bundled_root() -> Result<Option<PathBuf>, String> {
             root
         }
         None => {
-            let exe = env::current_exe().map_err(|e| format!("locate Slime installation: {e}"))?;
+            // macOS can report the caller's symlink. Resolve the installing
+            // executable only. Keep Clang's argv[0] for C++ driver selection.
+            let exe = env::current_exe()
+                .and_then(|path| path.canonicalize())
+                .map_err(|e| format!("locate Slime installation: {e}"))?;
             let Some(prefix) = exe.parent().and_then(Path::parent) else {
                 return Ok(None);
             };
