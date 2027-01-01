@@ -1,10 +1,10 @@
 //! Stackless heap-frame coroutine analysis, layout, and runtime support for Cranelift JIT (`S04`).
 //!
 //! Zero `unsafe` code lives in this module. Eligible `TaskSpawn` (`discard: None`)
-//! roots and their transitive suspending callees calling `ChanRecvWait`, `ChanSendWait` or array-backed select
+//! roots and their transitive suspending callees calling `ChanRecvWait`, `ChanSendWait`, array-backed select or direct lock acquisition
 //! run directly on `slime-tasks`'s poll loop using compact heap-allocated [`CoroFrame`]s
 //! instead of `256 KiB` `mmap` OS fiber stacks. Unsupported shapes (indirect calls,
-//! unbounded select pointers, `NetWait`, `LockAcquire`/`LockWith`, `TaskScopeJoin`/`TaskScopeRun`,
+//! unbounded select pointers, `NetWait`, `LockWith`, `TaskScopeJoin`/`TaskScopeRun`,
 //! `ParForReduce`, `CapabilityCall`, `--jit-verify`, hot-swapped epochs) fall back cleanly
 //! to [`crate::trampoline::fiber::TaskFiber`].
 
@@ -48,6 +48,7 @@ pub(crate) enum CoroSuspendKind {
     ChanRecvWait,
     ChanSendWait,
     Select { capacity: u32 },
+    LockAcquire,
     CoroCall(FuncId),
 }
 
@@ -167,7 +168,7 @@ fn select_capacity(f: &Function) -> Option<u32> {
 fn is_pollable_wait_intrinsic(intr: &MirIntrinsic) -> bool {
     matches!(
         intr,
-        MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSendWait { .. }
+        MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::LockAcquire
     )
 }
 
@@ -176,6 +177,9 @@ fn is_coro_safe_intrinsic(intr: &MirIntrinsic) -> bool {
         intr,
         MirIntrinsic::ChanRecvWait { .. }
             | MirIntrinsic::ChanSendWait { .. }
+            | MirIntrinsic::LockNew { .. }
+            | MirIntrinsic::LockRelease
+            | MirIntrinsic::LockDrop
             | MirIntrinsic::SharedNew { .. }
             | MirIntrinsic::SharedClone { .. }
             | MirIntrinsic::SharedGet { .. }
@@ -364,6 +368,7 @@ fn collect_suspend_blocks(
             let kind = match module.functions.get(cid.index())?.intrinsic.as_ref() {
                 Some(MirIntrinsic::ChanRecvWait { .. }) => Some(CoroSuspendKind::ChanRecvWait),
                 Some(MirIntrinsic::ChanSendWait { .. }) => Some(CoroSuspendKind::ChanSendWait),
+                Some(MirIntrinsic::LockAcquire) => Some(CoroSuspendKind::LockAcquire),
                 Some(MirIntrinsic::ChanSelectWait) => Some(CoroSuspendKind::Select {
                     capacity: select_capacity(module.functions.get(cid.index())?)?,
                 }),
@@ -651,7 +656,8 @@ fn compute_frame_layout(
         // Resume re-evaluates wait arguments directly from the frame.
         if matches!(
             kind,
-            CoroSuspendKind::ChanRecvWait | CoroSuspendKind::ChanSendWait | CoroSuspendKind::Select { .. }
+            CoroSuspendKind::ChanRecvWait | CoroSuspendKind::ChanSendWait
+                | CoroSuspendKind::Select { .. } | CoroSuspendKind::LockAcquire
         ) {
             if let Terminator::Call { args, .. } = &func.blocks[bi].terminator {
                 for a in args {
@@ -712,6 +718,34 @@ pub(crate) extern "C" fn rt_coro_get_state(ctx: *mut JitContext) -> u32 {
             .map_or(0, |f| f.state)
     })
     .unwrap_or(0)
+}
+
+/// Park on the existing FIFO ticket queue. The owning host remains pinned
+/// while holding a lock, including across a subsequent channel suspension.
+pub(crate) extern "C" fn rt_coro_poll_lock(
+    ctx: *mut JitContext,
+    handle: u64,
+    state_id: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let tid = host.task_id();
+        let slot = host.wait_slot_for(tid);
+        let acquired = host.sync.lock_entry(handle)
+            .and_then(|(lock, _)| host.poll_lock(handle, &lock, tid));
+        let Some(frame) = host.coro_exec.as_mut().and_then(|ex| ex.cur_frame.as_mut()) else {
+            return TrapCode::Panic as u32;
+        };
+        if matches!(acquired, Ok(false)) {
+            if let Some(slot) = slot {
+                slot.begin(&format!("Lock.acquire(lock #{handle})"), false, false);
+            }
+            frame.state = state_id;
+            return CORO_PENDING;
+        }
+        if let Some(slot) = slot { slot.end(); }
+        frame.state = 0;
+        acquired.map_or_else(|trap| trap as u32, |_| 0)
+    }).unwrap_or(TrapCode::Panic as u32)
 }
 
 /// Preserve arm order and the deadline across spurious wakes. Dropping a

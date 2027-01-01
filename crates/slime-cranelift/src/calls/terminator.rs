@@ -159,6 +159,13 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 None => this.builder.ins().iconst(this.ptr_ty, 0),
             };
             let status = match kind {
+                CoroSuspendKind::LockAcquire => {
+                    let (handle, _) = this.eval_operand_scalar(&args[0], *span)?;
+                    let call = this.runtime_call(
+                        Helper::CoroPollLock, &[this.ctx_ptr, handle, sid_v],
+                    )?;
+                    this.builder.inst_results(call)[0]
+                }
                 CoroSuspendKind::Select { capacity } => {
                     let (handles, _) = this.eval_operand_scalar(&args[0], *span)?;
                     let (count, _) = this.eval_operand_scalar(&args[1], *span)?;

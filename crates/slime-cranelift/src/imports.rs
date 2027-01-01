@@ -168,6 +168,7 @@ runtime_api! {
     ExternUnpackSlice => extern_unpack_slice(ptr, I64, ptr, I32, I32, I32) -> I32,
     CoroFramePtr => coro_frame_ptr(ptr) -> ptr,
     CoroGetState => coro_get_state(ptr) -> I32,
+    CoroPollLock => coro_poll_lock(ptr, I64, I32) -> I32,
     CoroPollSelectWait => coro_poll_select_wait(ptr, ptr, I64, I32, I64, I32, ptr) -> I32,
     CoroPollRecvWait => coro_poll_recv_wait(ptr, I64, I64, ptr, I32, I32, ptr) -> I32,
     CoroPollSendWait => coro_poll_send_wait(ptr, I64, ptr, I32, I32, I64, ptr, I32, ptr) -> I32,
