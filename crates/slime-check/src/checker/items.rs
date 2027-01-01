@@ -776,7 +776,7 @@ impl Checker<'_> {
                 {
                     if segments.len() == 1
                         && !matches!(final_ty, Ty::Slice(_) | Ty::Str | Ty::Fn { .. })
-                        && !self.tctx.zonk(&final_ty, true).is_copy(self.hir) {
+                        && !self.copy_proven(&self.tctx.zonk(&final_ty, true)) {
                         self.record_move(init, &final_ty);
                         self.moved_locals.insert(*src_id, init.span);
                     }
