@@ -113,3 +113,23 @@ Consistent with `AGENTS.md`'s no-nerfs rule and Z01's honest reporting, Z02 pres
    - `cargo test --locked --offline -p slime-port --no-fail-fast`: **25 / 25 passed** (`z02_blood_parity` 1/1, `z02_c_go_ts_parity` 3/3, `z02_c_sizeof_and_blood` 2/2, `z02_failing_controls` 5/5, `z02_review_birch_adversarial` 6/6, `z02_review_spruce_w1j_adversarial` 4/4, `z02_w4c_multilang_parity` 4/4 — live `slime test` parity for Blood `if let`/`while let`/closure/guard, C `enum`/`switch`/`const` global/bitwise vs `clang -O2`, TS `switch`/`Math.max`/`Math.min`/`xs.push`/`xs.length` vs `node --test`, plus Go `?` propagation + `go test`).
    - `cargo clippy --locked --offline --no-deps -p slime-port --all-targets -- -D warnings`: **0 warnings, 0 errors**.
 5. **Still open (honest status):** the 80 external open-source packages remain absent offline (no unapproved downloads), so `open20_*_summary.json` were not regenerated; Go's `w4c_test.go` parity ran `go test` + AST/output check (full Go stdlib `testing` + `Result` caller destructuring in `Test*` remains future work); Linux/Windows runs remain open.
+
+## January 1 Go parallel assignment and named returns
+
+The production change is `d2d3c2f4` on `68a02adc`. Reference cases landed in `85014884` and isolated Cargo target discovery in `b5c7bf2c`. The host ran macOS 27.3.1 arm64, Rust and Cargo 1.100.1, Go 1.27.5, Node 26.15.1, Clang 23.1.8 and Slime from `34fcce2f`.
+
+The native Go sequence tests passed before the repair. Slime rejected `mut _` in the generated tuple pattern. The old output also emitted bare returns in functions with named results and reused a tuple assignment which failed to swap the values in Slime. The translator now stores the old values before assigning any destination, tracks each return type through destructuring, and treats names already declared in the same scope as assignment targets. It emits explicit named returns and keeps wrapping arithmetic for byte results.
+
+The fixture runs Fibonacci, Euclid's algorithm and byte overflow in both Go and Slime. Both translated tests passed, as did all 31 Rust integration checks for the four readers. Strict Clippy passed. The release binary grew 1,408 bytes from 1,371,568 to 1,372,976 (+0.10%). The two Go integration checks took 0.32 s in the reader run. The log SHA-256 was `56a6fba2be5560bbaae7a4c8b07480a8fd94ca0ed4dfd60a43dbe51521561b28`.
+
+With `SLIME_BIN` pointing to the optimized compiler and an isolated `CARGO_TARGET_DIR`, run
+
+```sh
+cargo test --locked --offline -p slime-port --test z02_go_parallel
+cargo test --offline --locked -p slime-port --tests --no-fail-fast
+cargo clippy --offline --locked -p slime-migrate -p slime-port --no-deps --all-targets -- -D warnings
+cargo build --locked --offline --release -p slime-migrate -p slime-port
+wc -c "$CARGO_TARGET_DIR/release/slime-port"
+```
+
+Z02 remains provisional. Indexed and indirect parallel destinations require address capture, unknown multiple results require signatures, and bare returns involving named errors or blank results require additional lowering. Each of those forms raises a review diagnostic. This change does not establish the 85% unedited rate or test parity across 20 open packages per language.
