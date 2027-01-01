@@ -1920,3 +1920,40 @@ test "23 byte inline record and mutable receiver" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_mutating_call_keeps_eager_field_reads_and_text_vector_owners() {
+    let source = r#"namespace phases
+pub struct Log { pub flag: u64 }
+pub fn Log.step(mut item: Log, current: u64) -> u64 {
+    item.flag = 2
+    current
+}
+pub fn toggle(mut item: Log, enabled: bool) -> bool {
+    item.flag = 0
+    enabled
+}
+pub fn matches(rows: [str]) -> bool {
+    rows.len() == 2 && rows[1] == "red" && rows[0] == "blue"
+}
+test "borrow before mutation" {
+    let item = Log { flag: 7 }
+    assert item.step(item.flag + 1) == 8
+    assert toggle(mut item, item.flag == 2)
+    assert item.flag == 0
+    let rows: Vec<str> = []
+    rows.push("blue".clone())
+    rows.push("green".clone())
+    rows[1] = "red".clone()
+    assert matches(rows)
+}
+"#;
+    let dir = source_tree("phases", &[
+        ("package.blood", "Package { name: \"phases\", caps: [] }\n"),
+        ("phases.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
