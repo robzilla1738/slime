@@ -408,6 +408,15 @@ impl Checker<'_> {
     }
 
     pub(crate) fn require_call_caps(&mut self, required: &[String], span: Span, callee: Option<DefId>) {
+        if self
+            .hir
+            .file_target_contexts
+            .get(&span.file)
+            .or(self.hir.target_context.as_ref())
+            .is_some_and(|ctx| !self.active_when_cond.eval(ctx))
+        {
+            return;
+        }
         for cap in required {
             if self.in_entry_point && cap == "Console" {
                 continue;

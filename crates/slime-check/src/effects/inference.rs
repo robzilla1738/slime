@@ -376,10 +376,25 @@ impl<'a> Scan<'a> {
                 }
             }
             HirExprKind::ComptimeFor { body, .. } => self.block(body, provided),
-            HirExprKind::When { then_branch, else_branch, .. } => {
-                self.block(then_branch, provided);
-                if let Some(other) = else_branch {
-                    self.expr(other, provided);
+            HirExprKind::When {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let active = self
+                    .hir
+                    .file_target_contexts
+                    .get(&expr.span.file)
+                    .or(self.hir.target_context.as_ref())
+                    .map(|ctx| cond.eval(ctx));
+                if active != Some(false) {
+                    self.block(then_branch, provided);
+                }
+                if active != Some(true) {
+                    if let Some(other) = else_branch {
+                        self.expr(other, provided);
+                    }
                 }
             }
             HirExprKind::FieldProject { base, .. } => self.expr(base, provided),
@@ -499,5 +514,71 @@ fn via_helper() { uses_println() }
         assert!(caps_of("uses_dbg").contains("Console"));
         assert!(caps_of("via_helper").contains("Console"));
         assert!(!caps_of("pure_fn").contains("Console"));
+    }
+
+    #[test]
+    fn infer_private_uses_skips_inactive_when_branch() {
+        let src = r#"
+fn mac_only() { println("mac") }
+fn linux_only() -> i32 { 1i32 }
+pub fn run() -> i32 {
+    when target.os == "macos" {
+        mac_only()
+        0i32
+    } else {
+        linux_only()
+    }
+}
+"#;
+        let parsed = slime_syntax::parse_with_edition(FileId(0), src, Edition::V05);
+        assert!(!parsed.diagnostics.has_errors(), "{:?}", parsed.diagnostics);
+        let mut hir = slime_hir::lower_module(slime_hir::ModuleId(0), &parsed.module);
+        assert!(!hir.diagnostics.has_errors(), "{:?}", hir.diagnostics);
+        hir.target_context = Some(slime_syntax::targets::TargetContext::from_profile(
+            slime_syntax::targets::lookup_target_profile("linux-x86_64-gnu")
+                .expect("linux-x86_64-gnu profile"),
+            Default::default(),
+        ));
+        let inferred = infer_private_uses(&hir);
+        let (&run_id, _) = hir
+            .fns
+            .iter()
+            .find(|(_, f)| f.name == "run")
+            .expect("missing run");
+        assert!(
+            !inferred.get(&run_id).is_some_and(|c| c.contains("Console")),
+            "inactive macos branch must not infer Console on linux: {:?}",
+            inferred.get(&run_id)
+        );
+        let active_src = r#"
+fn linux_only() { println("linux") }
+pub fn run() -> i32 {
+    when target.os == "linux" {
+        linux_only()
+        0i32
+    } else {
+        1i32
+    }
+}
+"#;
+        let parsed_active = slime_syntax::parse_with_edition(FileId(0), active_src, Edition::V05);
+        assert!(!parsed_active.diagnostics.has_errors(), "{:?}", parsed_active.diagnostics);
+        let mut hir_active =
+            slime_hir::lower_module(slime_hir::ModuleId(0), &parsed_active.module);
+        assert!(!hir_active.diagnostics.has_errors(), "{:?}", hir_active.diagnostics);
+        hir_active.target_context = hir.target_context.clone();
+        let inferred_active = infer_private_uses(&hir_active);
+        let (&active_run_id, _) = hir_active
+            .fns
+            .iter()
+            .find(|(_, f)| f.name == "run")
+            .expect("missing run");
+        assert!(
+            inferred_active
+                .get(&active_run_id)
+                .is_some_and(|c| c.contains("Console")),
+            "active linux branch must infer Console on linux: {:?}",
+            inferred_active.get(&active_run_id)
+        );
     }
 }
