@@ -4,10 +4,10 @@ slime size <binary> [--ledger [--source FILE|PKG] [--target-triple TRIPLE] [--fe
 slime size --asset FILE|- [--budget-bytes N] [--gzip-budget-bytes N] [--json]
                                                  Measure complete files using portable level-9 gzip
 slime size <binary> --why [--source FILE] [--target native|web] [--json]
-  size <binary> --attribution [--source FILE] [--bundle-dir DIR] [--manifest FILE]
+slime size <binary> --attribution [--source FILE] [--bundle-dir DIR] [--manifest FILE]
                 [--target native|web|component] [--opt size|speed] [--json]
                                                  Reconcile all shipped bytes, paths, and tradeoffs
-  size <binary> --diff-causes OLD [--source FILE] [--old-source FILE]
+slime size <binary> --diff-causes OLD [--source FILE] [--old-source FILE]
                 [--bundle-dir DIR] [--old-bundle-dir DIR] [--markdown]
                 [--max-growth-bytes N] [--max-growth-pct P] [--json]
                                                  Show PR size delta grouped by ownership cause
