@@ -562,3 +562,25 @@ The project comparison does not establish general JS semantics for
 dynamic object shapes, arbitrary coercions, regex dialects, closure
 fixtures, exception types or lossless number formatting. Performance,
 size, cross-platform and the full 20-project TypeScript bar remain open.
+
+### Guarded block scopes
+
+The independent review of `c25cf26e` returned an inner constant after
+its enclosing block ended. The additional Node fixture at `fd2e5d63`
+also reproduced a leaked local type hiding a numeric module constant.
+At `acfa4a4c` explicit blocks and both branch directions preserve the
+outer local, capture, ownership and type tables. All five TypeScript
+package checks and the four independent JIT cases passed. Strict Clippy
+passed. The 167 test names and results matched again in 4,524.97 ms of
+Slime JIT time. The optimized reader now occupies 1,859,216 bytes.
+Set REVIEW to the reviewer's separate measure source directory.
+
+```sh
+cargo test --offline --locked -p slime-port --test z02_linked_packages typescript_
+"$CARGO_TARGET_DIR/debug/slime-port" pkg ts "$REVIEW" -o "$CARGO_TARGET_DIR/review" --json
+"$SLIME_BIN" test "$CARGO_TARGET_DIR/review" --backend jit --no-record --offline
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+cargo build --release --offline --locked -p slime-port
+wc -c "$CARGO_TARGET_DIR/release/slime-port"
+python3 -B crates/slime-port/tests/compare_ts_project.py "$MS" "$CARGO_TARGET_DIR/release/slime-port" "$SLIME_BIN"
+```
