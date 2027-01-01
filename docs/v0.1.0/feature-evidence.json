@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "014f6f74f750a85a53d42353001e54d4b6bf07e1",
-    "note": "VP8 inter frames, baseline AVC I/P, Opus and lossless AV1 stills with AVIF alpha decode. Lossy AV1, inter, HEVC, VP9, remaining profiles and conformance stay open.",
+    "commit": "2b606c328fc3caeb5769b67c7764c4cb66a2c017",
+    "note": "VP8 inter, AVC I/P, Opus, lossless and lossy AV1 stills and AVIF alpha decode. Further AV1 profiles, inter pictures, HEVC, VP9 and conformance remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "4811b08339a66dc14f3f53e32c407ad521c38a27",
-    "note": "26 follow-up submissions staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "e1e7d1993c27dcad3b124ad30ce5ac36d009c75a",
+    "note": "34 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -282,8 +282,8 @@
     "state": "Implemented"
   },
   "S04": {
-    "commit": "00fa37213118268416e65f27f0842ae86b91f00d",
-    "note": "JIT array-backed select and direct ticket locks park on heap continuations. Lock callbacks, network and scope waits still use fibers. Million-task proof remains open.",
+    "commit": "3c1c260adc00b3ff88903e2d90bdd064dea6b1b3",
+    "note": "JIT array-backed select, direct locks and suspending lock callbacks use heap continuations. Remaining network and scope waits and the million-task proof are open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -354,10 +354,10 @@
     "state": "Implemented"
   },
   "W03": {
-    "commit": "125a38006eddeafe01280b47e67e1e99b3167f86",
-    "note": "PR #508 shipped slime-forks, Wave 1C PR #561 added opt-in MTLMathModeSafe, Wave 2C PR #567 added pure-u32 Chrome WebGPU (0/1,000 diffs) & Vulkan SPIR-V plumbing, and Wave 2E PR #573 added forks(...) surface syntax & lowering. Live Vulkan driver execution remains external.",
-    "proof": "https://github.com/robzilla1738/slime/pull/573",
-    "state": "Implemented"
+    "commit": "e1e7d1993c27dcad3b124ad30ce5ac36d009c75a",
+    "note": "Language-level forks use a serial loop and can mutate shared outer state. Isolate each step and connect parallel execution before hardware qualification.",
+    "proof": "evidence/orders/Q10/january-progress.md",
+    "state": "Missing functionality"
   },
   "X02": {
     "commit": "f6cee2b0eb012fad57d5b505239cc40f5e79eafe",
@@ -432,9 +432,9 @@
     "state": "Implemented"
   },
   "Y05": {
-    "commit": "c49bd662bb5084b5d08b6c294ca02c9bed0b7b5e",
-    "note": "PR #533 added HTTP trace correlation, Wave 1H PR #574 verified relay.wasm/editor integration, and Wave 2G PR #576 added RFC 6455 WS frame boundary recording (strict RSV/control/MSB/truncation fail-closed). Coalesced 101+frame edge note & quiet-host <1% overhead remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/576",
+    "commit": "e1e7d1993c27dcad3b124ad30ce5ac36d009c75a",
+    "note": "WebSocket recording handles coalesced upgrades, split headers, payloads and independent fragmented streams. Quiet-host overhead and cross-platform qualification remain open.",
+    "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Implemented"
   },
   "Y06": {
@@ -486,14 +486,14 @@
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "ba44af3170118b5a2f41ec38fe1cefe99e9acfc8",
-    "note": "C header linking, Go byte operations, Blood qualified calls and TypeScript grouping improved. HTTP ASCII passes, pinned match and ANSI do not. The 80-package target remains open.",
+    "commit": "6d5ec42b61588adc783541a9699da94fef04bf6d",
+    "note": "Pinned ANSI passes 14/14 on Blood and Slime JIT. Go match passes 10/10 natively and 9/10 on JIT due to the unchanged depth bound. The full 80-package corpus and deterministic generator support remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "2952c8329540cf545878c4988c7bfe716d88ea8f",
-    "note": "Generic free functions, receiver methods, reflection, disjoint writes and scalar math execute. Source checks pass for 196 package paths, 57 standard modules and eight examples. Full language and backend parity remain open.",
+    "commit": "9269d45a191e25b9bd7da63e43b25f0ef8c9d9ab",
+    "note": "Applied receivers, specialized enums, imported constant widths and colliding type names execute. Stages two and three match. Nonliteral constants and full language parity remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },

@@ -110,3 +110,55 @@ python3 -B packages/media/tests/test_review_avif_edges.py "$MCLI"
 SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_jan_series.py
 SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_series_docs_only.py
 ```
+
+## Submissions 27 through 34
+
+| Staging merge | Review | What passed |
+| --- | --- | --- |
+| 5c664e98 | [#636](https://github.com/robzilla1738/slime/pull/636) | [Applied receiver patterns](../Z03/impl-target.md) distinguish repeated parameters. Six checker and two lowering tests passed. |
+| 0000ddd0 | [#637](https://github.com/robzilla1738/slime/pull/637) | [Pinned ANSI](../Z02/README.md) preserved 50 functions and 166 comments. All 14 tests passed, plus independent high-lane and offset checks. |
+| 3c1c260a | [#638](https://github.com/robzilla1738/slime/pull/638) | [Suspending lock callbacks](../S04/lock-callback.md) completed timed receives and handled traps. The independent case reached 42 with two coroutines, zero fibers and no retained frame. |
+| 75005f1e | [#639](https://github.com/robzilla1738/slime/pull/639) | [Explicit clock permission](../Z02/test-clock.md) did not override a replay fixture or leak into later test reuse. |
+| 2b606c32 | [#640](https://github.com/robzilla1738/slime/pull/640) | [Quantized AVIF](../D09/README.md) and intra block copy matched libdav1d on 76 pictures and four extra luma patterns. |
+| 6d5ec42b | [#642](https://github.com/robzilla1738/slime/pull/642) | [Go match](../Z02/README.md) passed all ten native tests on both sides. JIT missed the one-second depth bound. Independent byte-slicing cases passed. |
+| 9269d45a | [#643](https://github.com/robzilla1738/slime/pull/643) | [Nominal identities](../Z03/README.md) passed after review found unsupported imported array widths. Both width forms now return 101 on the seed, VM and C paths. |
+| e1e7d199 | [#641](https://github.com/robzilla1738/slime/pull/641) | [Split WebSocket metadata](../Y05/stream.md) passed five stream checks and all 18 review splits. Review caught an orphan continuation and impossible close length. Both now fail closed. |
+
+Run on macOS arm64 with the tools above. Use the local seed for SLIME and the executables in the linked builds for MCLI and Z03_SLIMEC. The independent tests are included in the listed merges. The five CLI targets also passed together at e1e7d199 (9/9).
+
+```sh
+cargo test --locked --offline -p slime-check --test review_matching_pair --test impl_target
+cargo test --locked --offline -p slime-lower --test generic_receiver_target --test s04_review_january_callback
+cargo test --locked --offline -p slime-cli --test clock_review_replay --test clock_grant --test clock_grant_help --test cli_command_goldens --test w2g_s05_r12_y05_e2e
+cargo build --locked --offline -p slime-port
+(cd crates/slime-port/tests/review_lanes && BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=2 blood test)
+target/debug/slime-port pkg blood crates/slime-port/tests/review_lanes -o target/control2 --json
+"$SLIME" test target/control2 --offline --no-record --backend jit
+(cd crates/slime-port/tests/review_utf && GO111MODULE=off go test)
+target/debug/slime-port pkg go crates/slime-port/tests/review_utf -o target/edge --json
+"$SLIME" test target/edge --offline --no-record --backend jit
+python3 -B packages/media/tests/review_quantized_neutral.py "$MCLI"
+python3 -B compiler/tests/review_series_nominal.py "$SLIME" "$Z03_SLIMEC"
+python3 -B runtime/slime-rt-record/tests/test_ws_review_stream.py
+```
+
+### W03 isolation defect
+
+The step below should be rejected. The VM and JIT produced 441 because each copy saw the previous copy's counter. The language body lowers to a loop in `crates/slime-lower/src/calls/direct.rs`. Existing standalone parallel dispatch proofs do not establish equivalent execution of that body.
+
+```sh
+cat >target/counter.slime <<'SLIME'
+@copy
+struct World { score: u64 }
+pub fn capture() -> u64 {
+    let mut count = 0u64
+    let worlds = forks(World { score: 0u64 }, 4u64) |mut world, i| {
+        count += 1u64
+        world.score = count
+    }
+    worlds[0usize].score + worlds[3usize].score * 10u64 + count * 100u64
+}
+SLIME
+"$SLIME" run target/counter.slime --fn capture --backend vm --no-record
+"$SLIME" run target/counter.slime --fn capture --backend jit --no-record
+```

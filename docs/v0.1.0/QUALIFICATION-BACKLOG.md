@@ -6,7 +6,7 @@
 
 [Staging evidence and reproduction](evidence/orders/Q10/january-progress.md) · [Current status](HANDOFF.md)
 
-Keep all five original gaps below open. Three additional provisional orders contain missing functionality. S04 needs compact continuations for the remaining wait shapes. S05 needs safe Slime access to protected HTTP/3. P07 needs platform coverage for its compiler bundle. The owner approved adding locked QUIC/TLS libraries and preparing a local companion Clang bundle with license notices. The native HTTP/3 transport is staged. Safe Slime and cross-engine support remain open.
+Keep all five original gaps below open. Four additional provisional orders contain missing functionality. W03 steps can write to enclosing state and still lower to a serial loop. S04 needs compact continuations for the remaining wait shapes. S05 needs safe Slime access to protected HTTP/3. P07 needs platform coverage for its compiler bundle. The owner approved adding locked QUIC/TLS libraries and preparing a local companion Clang bundle with license notices. The native HTTP/3 transport is staged. Safe Slime and cross-engine support remain open.
 
 The following measurements guide optimization. They do not waive the 2% time and 1% size limits for guarded programs. Compare guarded artifacts with the last qualified build on a quiet host.
 
@@ -18,6 +18,9 @@ The following measurements guide optimization. They do not waive the 2% time and
 - Later self-hosted binaries measured 509,080 then 526,360 bytes. Opus decoding grew the media development client to 2,100,376 bytes. The JIT development archive measured 14,402,272 bytes after direct lock support. The separate debug HTTP/3 echo example was 11,255,440 bytes.
 
 - At 4811b083 the self-hosted binary measured 544,488 bytes and the AV1 development client 2,252,584 bytes. A macOS rehearsal measured a 15,364,492-byte core and a separate 90,933,475-byte Clang archive before two subsequent fixes. Rebuild both together for qualification. The Apple SDK, direct ABI parity and other host platforms remain open.
+
+- The Go match depth test passed on native Slime and took 3.24 seconds on JIT against the original one-second bound. Keep the JIT timing miss open. The port tool grew to 1,675,776 bytes (+2.37% over the preceding ANSI build).
+- At e1e7d199 the latest individual builds measured 562,728 bytes for stage two, 2,537,416 for the media development client and 14,484,520 for the JIT archive. WebSocket stream capture added 577 bytes of object text and 9,216 bytes of static data. Measure the combined guarded artifacts against the qualified baseline.
 
 ## December 31 history
 
@@ -70,8 +73,8 @@ Anchor summary retained for `#open-orders` links from [FEATURES.md](FEATURES.md)
 
 | Group | Orders |
 | --- | --- |
-| Identified implementation gaps (8) | `D09`, `Q06`, `Z01`, `Z02`, `Z03`, `S04`, `S05`, `P07` |
-| Other provisional orders (74) | `B05`, `C01`, `C05`, `C06`, `D05`, `D06`, `E01`, `E08`, `F03`, `F04`, `G01`, `G04`, `G06`, `G07`, `G08`, `G09`, `G10`, `G11`, `G12`, `K01`, `K02`, `K03`, `L12`, `M01`, `M02`, `M03`, `M04`, `P05`, `P08`, `P09`, `Q02`, `Q03`, `Q04`, `Q05`, `Q08`, `Q09`, `R02`, `R12`, `R18`, `R19`, `S06`, `S07`, `T02`, `T05`, `T07`, `T09`, `V02`, `V03`, `V04`, `W01`, `W03`, `X02`, `X03`, `X04`, `X05`, `X06`, `X07`, `X08`, `X09`, `X10`, `Y01`, `Y02`, `Y03`, `Y05`, `Y06`, `Y07`, `Y08`, `Y09`, `Y10`, `Y11`, `Y12`, `Z04`, `Z05`, `Z06` |
+| Identified implementation gaps (9) | `D09`, `Q06`, `Z01`, `Z02`, `Z03`, `S04`, `S05`, `P07`, `W03` |
+| Other provisional orders (73) | `B05`, `C01`, `C05`, `C06`, `D05`, `D06`, `E01`, `E08`, `F03`, `F04`, `G01`, `G04`, `G06`, `G07`, `G08`, `G09`, `G10`, `G11`, `G12`, `K01`, `K02`, `K03`, `L12`, `M01`, `M02`, `M03`, `M04`, `P05`, `P08`, `P09`, `Q02`, `Q03`, `Q04`, `Q05`, `Q08`, `Q09`, `R02`, `R12`, `R18`, `R19`, `S06`, `S07`, `T02`, `T05`, `T07`, `T09`, `V02`, `V03`, `V04`, `W01`, `X02`, `X03`, `X04`, `X05`, `X06`, `X07`, `X08`, `X09`, `X10`, `Y01`, `Y02`, `Y03`, `Y05`, `Y06`, `Y07`, `Y08`, `Y09`, `Y10`, `Y11`, `Y12`, `Z04`, `Z05`, `Z06` |
 
 ## Earlier baseline observations (retained for audit continuity)
 
