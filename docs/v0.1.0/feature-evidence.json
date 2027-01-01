@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "534b691e93c524903b9adf78f42ded3f9baf6f8e",
-    "note": "VP8 inter, AVC I/P, Opus, AV1 and VP9 keyframes and AVIF alpha decode. Inter pictures, more profiles, HEVC and conformance remain open.",
+    "commit": "82bdb80f6ec9a43cb679c283840f942ab2cf4841",
+    "note": "VP9 inter and WebM, VP8 inter, AVC I/P, Opus, AV1 keyframes and AVIF alpha decode. AV1 inter, compound VP9, additional profiles, HEVC and conformance remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -234,8 +234,8 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "4d6c02e792f3dd052a17c7ecc85002c4b582f8c6",
-    "note": "123 top-level packages. Audit passes 131 manifests, 125 grant-free and 130 library clients. Still need 300 useful packages, 200 grant-free, five external projects and maintainers.",
+    "commit": "0ae6ca28b3db6c57c634ca69198f73e21d6df73c",
+    "note": "133 top-level packages. Audit passes 141 manifests, 135 grant-free and 140 library clients. Still need 300 useful packages, 200 grant-free, five external projects and maintainers.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "534b691e93c524903b9adf78f42ded3f9baf6f8e",
-    "note": "42 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "0ae6ca28b3db6c57c634ca69198f73e21d6df73c",
+    "note": "50 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -288,8 +288,8 @@
     "state": "Missing functionality"
   },
   "S05": {
-    "commit": "bba8245a4427362b169a9d5d3b92f3eacd2c44b0",
-    "note": "Native QUIC with TLS 1.3 and streaming HTTP/3 passed an independent 15 MiB curl exchange. Safe Slime access across engines, lifecycle and protocol qualification remain open.",
+    "commit": "534c81dc4492c54704cf0b1085fc2c881952e31b",
+    "note": "Native HTTP/3 uses verified QUIC and Net grants. Independent 15 MiB and IPv6 checks pass. Safe Slime bindings, shared accounting, replay and cross-engine parity remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -480,20 +480,20 @@
     "state": "Implemented"
   },
   "Z01": {
-    "commit": "63d6feaee2f42edaca7af08c812f59bb448b5120",
-    "note": "Rust sibling cycles and portable size constants improved. SLIME-26 diagnostic-free production functions reached 75.14%. Unedited whole-crate targets remain open.",
+    "commit": "9d72460fd65d6fe8f370a1ac5d52aa3285184ba8",
+    "note": "Borrowed sequence reads pass Rust differentials and retain diagnostics for ambiguous dispatch. Earlier SLIME-26 coverage was 75.14%. Whole crates, 90% target and 100 open crates remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "d9f9ad3fcac035d9a3ba714edda5bb23a60e3eb3",
-    "note": "Blood ANSI passes 14/14 and Go match 10/10 natively, 9/10 JIT. Six PCG functions agree with Clang. Demos, the full 80-package corpus and deterministic generators remain open.",
+    "commit": "337c361231a71661f5961065cf04175445f92b06",
+    "note": "All seven functions and 167 configured vercel/ms tests match Jest. Six PCG functions agree with Clang. C demos, tooling inputs, the full 80-package corpus and generator support remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "bc614c79cb8c5b7290c168bcd275d20c4da17124",
-    "note": "Generic named variants, field patterns and literal diagnostics execute. Stages two and three match. Nonliteral constants and full language parity remain open.",
+    "commit": "325ac3985a9a8b18bdefd531ba87bb0906254c10",
+    "note": "Integer expressions, dimensions, Option and Result propagation and concrete conversions execute. Stage two and three match. Optional methods, cleanup and wider parity remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },

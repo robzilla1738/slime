@@ -1,13 +1,13 @@
 # Slime 0.1.0 handoff · January 1, 2027
 
-Work continues on [jan-progress](https://github.com/robzilla1738/slime/tree/v0.1.0/fix/jan-progress). 42 implementation follow-ups have been staged through 534b691e. [Draft #609](https://github.com/robzilla1738/slime/pull/609) remains on hold at its previous snapshot. Keep the coordinator on development and use separate worktrees. Do not open another candidate or release.
+Work continues on [jan-progress](https://github.com/robzilla1738/slime/tree/v0.1.0/fix/jan-progress). 50 implementation follow-ups have been staged through 0ae6ca28. [Draft #609](https://github.com/robzilla1738/slime/pull/609) remains on hold at its previous snapshot. Keep the coordinator on development and use separate worktrees. Do not open another candidate or release.
 
 ## Current status
 
 The [tracker](FEATURES.md) separates implementation from acceptance. The ledger has 94 accepted, 82 provisional and Q10 active. Nine provisional orders have identified implementation gaps. Further review may find more. No acceptance targets changed.
 
 - Continue D09 media decoding, Q06 packages, Z01 Rust migration, Z02 other migrations and Z03 self-hosting. [January evidence](evidence/orders/Q10/january-progress.md) records staged changes and focused checks.
-- S04 still needs network and scope waits. W03 now isolates steps and dispatches plain worlds in parallel. Owned state, column layout and GPU work remain. S05 has native protected QUIC and needs Slime adapters. P07 stages Clang on macOS and still needs other platforms and SDK independence. See the [backlog](QUALIFICATION-BACKLOG.md).
+- S04 still needs network and scope waits. W03 now isolates steps and dispatches plain worlds in parallel. Owned state, column layout and GPU work remain. S05 has native protected QUIC with Net grants and needs Slime adapters. P07 stages Clang on macOS and still needs other platforms and SDK independence. See the [backlog](QUALIFICATION-BACKLOG.md).
 - Keep the [roadmap](ROADMAP.md), [scorecard](SCORECARD.md), [briefs](INDEX.md) and [review rules](../../AGENTS.md). Use the [start page](START-HERE.md) and swarm ledger to allocate work. Reserve broad testing for consolidated milestones. Get independent review and CI before landing anything on integration.
 
 ## Completed waves & milestones (all merged onto `c0506c6e7800`)

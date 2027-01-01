@@ -195,3 +195,38 @@ clang -std=c11 -Wall -Werror -pedantic crates/slime-port/tests/review_counter/co
 target/debug/slime-port pkg c crates/slime-port/tests/review_counter -o target/paired --json
 for be in vm jit native; do "$SLIME" run target/paired --backend "$be" --no-record --json; done
 ```
+
+## Changes 43 through 50
+
+| Staged merge | Work | Focused proof and remaining scope |
+| --- | --- | --- |
+| 9d72460f | #651 [Z01](../Z01/slice-values.md) | Checked sequence reads agree with Rust on empty and populated inputs. Re-review passed all 23 cases after retaining diagnostics for trait overrides and ambiguous imports. The reviewer added descriptive failure messages at 055f9aa1. |
+| 9e5cf0f4, 325ac398 | #653, #658 [Z03](../Z03/README.md) | Checked integer expressions, array widths, Option and Result propagation, and concrete error conversions. A local binding that shadows a module constant produced 51 and 7. Conditional propagation produced 34, 2 and 26 on seed, VM and C. Ten early-return cases passed. A separate Option.unwrap_or probe exposed an unsupported VM method. Stage two and three match at 613,512 bytes. |
+| a16f6620, 82bdb80f | #654, #656 [D09](../D09/README.md) | VP9 single-reference prediction and WebM playback. Thirty extra scrolling pictures and 17 nonseekable live WebM frames matched FFmpeg. Compound references and more coding modes remain open. |
+| 534c81dc | #655 [S05](../S05/grants.md) | The grant-aware provider passed the independent IPv6 binary echo, exact-port grants, clone lifetime and cancellation cases. All 11 tests and strict scoped Clippy passed. Language bindings and shared accounting with other transports remain open. |
+| 337c3612 | #657 [Z02](../Z02/README.md) | TypeScript block shadowing was flattened incorrectly in the first submission. The correction passed the four independent cases and all 167 original Jest comparisons on the configured ms project. Other project inputs and translation coverage remain open. |
+| 0ae6ca28 | #659 [Q06](../Q06/graphs.md) | Ten new graph libraries, 70 seeded cases, one independent client using only the README for each and an additional review of disconnected components, cycles, scratch contents and extreme weights. |
+
+Run in the corresponding tree with the independent files from the merges. Use the tool setup above, and the pinned ms source and Slime engine in the Z02 proof for MS_PROJECT and TS_SLIME.
+
+```sh
+cargo test --locked --offline -p slime-migrate --test z01_review_checked_sequences --test z01_slice_values --test z01_review_cedar_wave5_adversarial --test z01_closure5_regressions --test z01_round2_regressions
+export SLIMEC_CC=clang SLIME_GRANT_FS_ROOT="$PWD"
+for input in compiler/tests/review_const_scope.slime compiler/tests/review_select_try.slime; do
+  "$SLIME" run "$input" --no-record
+  "$Z03_SLIMEC" run "$input"
+  "$Z03_SLIMEC" build "$input" --rt compiler/rt/slime_selfhost_rt.c -o target/probe && target/probe
+done
+python3 -B compiler/tests/early_returns.py
+python3 -B packages/media/tests/review_scrolling_vp9.py "$MCLI"
+python3 -B packages/media/tests/review_webm_stream.py "$MCLI"
+cargo test --offline --locked -p slime-net --test review_ipv6_granted_h3 --test s05_granted_h3 --test s05_secure_h3
+cargo clippy --locked --offline -p slime-net --no-deps --lib --test s05_granted_h3 --test review_ipv6_granted_h3 -- -D warnings
+cargo build --offline --locked -p slime-port
+(cd crates/slime-port/tests/review_measure && node --input-type=module -e 'import {width,label} from "./src/index.ts"; console.log(width("hello"),width("é🟩"),width(-2.5),label("a"))')
+target/debug/slime-port pkg ts crates/slime-port/tests/review_measure -o target/measure --json
+SLIME_TEXT_DIR="$PWD/std/text" "$SLIME" test target/measure --backend jit --no-record
+SLIME_TEXT_DIR="$PWD/std/text" python3 -B crates/slime-port/tests/compare_ts_project.py "$MS_PROJECT" "$PWD/target/debug/slime-port" "$TS_SLIME"
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_graph_docs.py
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_graph_edges.py
+```
