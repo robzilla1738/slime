@@ -33,6 +33,9 @@ pub fn serve_worker_stream(
         return Err(format!("E_RANK_OOB: rank {rank} out of bounds for world_size {world_size}"));
     }
     stream.set_nodelay(true).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
     let mut accounting = LinkAccounting::default();
     let (hs, _) = read_frame_v2_expected_dir(&mut stream, master_key, Some(DIR_C2W))
         .map_err(|e| format!("auth handshake rejected: {e}"))?;
@@ -59,10 +62,14 @@ pub fn serve_worker_stream(
     let session_key = master_key.derive_session(&challenge);
 
     loop {
-        let (frame, _) = match read_frame_v2_expected_dir(&mut stream, &session_key, Some(DIR_C2W)) {
-            Ok(v) => v,
-            Err(_) => return Ok(()),
-        };
+        let mut first = [0u8; 1];
+        match stream.peek(&mut first) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) => return Err(format!("worker stream read error: {e}")),
+        }
+        let (frame, _) = read_frame_v2_expected_dir(&mut stream, &session_key, Some(DIR_C2W))
+            .map_err(|e| format!("worker rejected frame: {e}"))?;
         if frame.rank != rank || frame.epoch < min_epoch {
             return Err("worker rejected unauthorized rank/epoch frame".to_owned());
         }
@@ -363,16 +370,56 @@ pub fn run_on_live_workers(
     })
 }
 
+struct ChildGuard(Vec<Child>);
+
+impl ChildGuard {
+    fn new(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+    fn push(&mut self, child: Child) {
+        self.0.push(child);
+    }
+    fn last_mut(&mut self) -> &mut Child {
+        self.0.last_mut().expect("child just pushed")
+    }
+    fn kill_one(&mut self, idx: usize) {
+        if let Some(c) = self.0.get_mut(idx) {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+    fn kill_all(&mut self) {
+        for c in &mut self.0 {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        self.0.clear();
+    }
+    fn wait_all(mut self) {
+        for mut c in self.0.drain(..) {
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_all();
+    }
+}
+
+const WORKER_SECRET_ENV: &str = "SLIME_CLUSTER_SECRET";
+
 fn spawn_cli_workers(
     slime_bin: &Path,
     world_size: usize,
     auth_key_hex: &str,
-) -> Result<(Vec<Child>, Vec<String>), String> {
+) -> Result<(ChildGuard, Vec<String>), String> {
     use std::io::{BufRead, BufReader};
-    let mut children = Vec::with_capacity(world_size);
+    let mut children = ChildGuard::new(world_size);
     let mut addrs = Vec::with_capacity(world_size);
     for rank in 0..world_size {
-        let mut child = Command::new(slime_bin)
+        let child = Command::new(slime_bin)
             .args([
                 "cluster",
                 "worker",
@@ -383,14 +430,17 @@ fn spawn_cli_workers(
                 "--world-size",
                 &world_size.to_string(),
                 "--secret",
-                auth_key_hex,
+                "env:SLIME_CLUSTER_SECRET",
             ])
+            .env(WORKER_SECRET_ENV, auth_key_hex)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
             .map_err(|e| format!("spawn slime cluster worker {rank}: {e}"))?;
-        let stdout = child
+        children.push(child);
+        let stdout = children
+            .last_mut()
             .stdout
             .take()
             .ok_or_else(|| "missing worker stdout".to_owned())?;
@@ -403,18 +453,9 @@ fn spawn_cli_workers(
             .strip_prefix("READY ")
             .ok_or_else(|| format!("worker {rank} did not emit READY line, got `{}`", line.trim()))?
             .to_owned();
-        children.push(child);
         addrs.push(addr);
     }
     Ok((children, addrs))
-}
-
-fn kill_and_wait(children: &mut Vec<Child>) {
-    for c in children.iter_mut() {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
-    children.clear();
 }
 
 /// Self-contained loopback rehearsal spawning real `slime cluster worker` child OS processes,
@@ -443,13 +484,7 @@ pub fn verify_multi_process_with_faults(
 
     let (mut children, addrs) = spawn_cli_workers(slime_bin, cfg.world_size, auth_key_hex)?;
     let (mut streams, mut session_keys) =
-        match handshake_peers(&addrs, &master_key, epoch, cfg.seed, &mut accounting) {
-            Ok(v) => v,
-            Err(e) => {
-                kill_and_wait(&mut children);
-                return Err(e);
-            }
-        };
+        handshake_peers(&addrs, &master_key, epoch, cfg.seed, &mut accounting)?;
     CheckpointSnapshot {
         step: 0,
         epoch,
@@ -468,9 +503,8 @@ pub fn verify_multi_process_with_faults(
     while step < cfg.steps {
         if kill_set.contains(&step) && killed_once.insert(step) {
             let victim = step % cfg.world_size;
-            let _ = children[victim].kill();
-            let _ = children[victim].wait();
-            kill_and_wait(&mut children);
+            children.kill_one(victim);
+            children.kill_all();
             streams.clear();
             epoch += 1;
             recoveries += 1;
@@ -484,13 +518,7 @@ pub fn verify_multi_process_with_faults(
                 spawn_cli_workers(slime_bin, cfg.world_size, auth_key_hex)?;
             children = next_children;
             let (next_streams, next_keys) =
-                match handshake_peers(&next_addrs, &master_key, epoch, cfg.seed, &mut accounting) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        kill_and_wait(&mut children);
-                        return Err(e);
-                    }
-                };
+                handshake_peers(&next_addrs, &master_key, epoch, cfg.seed, &mut accounting)?;
             streams = next_streams;
             session_keys = next_keys;
             seq_base = 0;
@@ -535,7 +563,6 @@ pub fn verify_multi_process_with_faults(
                 || resp.rank != r as u32
                 || resp.seq != seq
             {
-                kill_and_wait(&mut children);
                 return Err("E_PROTOCOL_MISMATCH: verify response mismatch".to_owned());
             }
             accounting.record_rx(&format!("rank-{r}"), "coord", nr);
@@ -570,9 +597,7 @@ pub fn verify_multi_process_with_faults(
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     shutdown_v2(&mut streams, &session_keys, epoch);
-    for c in &mut children {
-        let _ = c.wait();
-    }
+    children.wait_all();
     let f32_weights: Vec<f32> = params.iter().map(|&x| x as f32).collect();
     let weights_sha256 = sha256_hex(&sha256_f32_le(&f32_weights));
     let (_, _, ref_sha) = single_node_exact_sha256(cfg)?;

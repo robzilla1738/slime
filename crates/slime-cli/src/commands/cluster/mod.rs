@@ -111,23 +111,26 @@ impl<'a> JsonCursor<'a> {
     }
     fn parse_str(&mut self) -> Result<String, String> {
         self.expect(b'"')?;
-        let mut out = String::new();
+        let mut out = Vec::new();
         while self.i < self.b.len() {
             let c = self.b[self.i];
             self.i += 1;
             if c == b'"' {
-                return Ok(out);
+                return String::from_utf8(out)
+                    .map_err(|_| "invalid UTF-8 string in topology JSON".to_owned());
             }
             if c == b'\\' {
                 let esc = *self.b.get(self.i).ok_or("truncated string escape")?;
                 self.i += 1;
                 match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
+                    b'"' => out.push(b'"'),
+                    b'\\' => out.push(b'\\'),
                     _ => return Err("unsupported string escape in topology JSON".to_owned()),
                 }
+            } else if c < 0x20 {
+                return Err("unescaped control character in topology JSON".to_owned());
             } else {
-                out.push(c as char);
+                out.push(c);
             }
         }
         Err("unterminated string in topology JSON".to_owned())
@@ -169,6 +172,7 @@ fn parse_topology_json(text: &str) -> Result<ClusterTopology, String> {
     let mut c = JsonCursor { b: text.as_bytes(), i: 0 };
     c.expect(b'{')?;
     let mut nodes = Vec::new();
+    let mut seen_ids = std::collections::BTreeSet::new();
     let mut saw_nodes = false;
     loop {
         if c.peek() == Some(b'}') {
@@ -179,6 +183,9 @@ fn parse_topology_json(text: &str) -> Result<ClusterTopology, String> {
         c.expect(b':')?;
         if key != "nodes" {
             return Err(format!("unknown topology key `{key}`"));
+        }
+        if saw_nodes {
+            return Err("duplicate topology key `nodes`".to_owned());
         }
         saw_nodes = true;
         c.expect(b'[')?;
@@ -198,11 +205,24 @@ fn parse_topology_json(text: &str) -> Result<ClusterTopology, String> {
                 let fk = c.parse_str()?;
                 c.expect(b':')?;
                 match fk.as_str() {
-                    "id" => id = Some(u32::try_from(c.parse_u64()?).map_err(|_| "node id overflow")?),
-                    "host" => host = Some(c.parse_str()?),
-                    "mem_bytes" => mem_bytes = Some(c.parse_u64()?),
-                    "link_bw_bps" => link_bw_bps = Some(c.parse_u64()?),
+                    "id" => {
+                        if id.is_some() { return Err("duplicate node key `id`".to_owned()); }
+                        id = Some(u32::try_from(c.parse_u64()?).map_err(|_| "node id overflow")?);
+                    }
+                    "host" => {
+                        if host.is_some() { return Err("duplicate node key `host`".to_owned()); }
+                        host = Some(c.parse_str()?);
+                    }
+                    "mem_bytes" => {
+                        if mem_bytes.is_some() { return Err("duplicate node key `mem_bytes`".to_owned()); }
+                        mem_bytes = Some(c.parse_u64()?);
+                    }
+                    "link_bw_bps" => {
+                        if link_bw_bps.is_some() { return Err("duplicate node key `link_bw_bps`".to_owned()); }
+                        link_bw_bps = Some(c.parse_u64()?);
+                    }
                     "devices" => {
+                        if devices.is_some() { return Err("duplicate node key `devices`".to_owned()); }
                         c.expect(b'[')?;
                         let mut ds = Vec::new();
                         loop {
@@ -227,8 +247,12 @@ fn parse_topology_json(text: &str) -> Result<ClusterTopology, String> {
                     _ => return Err("expected `,` or `}` in node object".to_owned()),
                 }
             }
+            let nid = id.ok_or("node missing `id`")?;
+            if !seen_ids.insert(nid) {
+                return Err(format!("duplicate node id `{nid}` in topology JSON"));
+            }
             nodes.push(ClusterNode {
-                id: NodeId(id.ok_or("node missing `id`")?),
+                id: NodeId(nid),
                 host: host.ok_or("node missing `host`")?,
                 devices: devices.ok_or("node missing `devices`")?,
                 mem_bytes: mem_bytes.ok_or("node missing `mem_bytes`")?,
@@ -443,7 +467,18 @@ fn cmd_run(args: &[String]) -> Result<i32, CliError> {
         match args[i].as_str() {
             "--workers" => {
                 let raw = next_arg(args, &mut i, "--workers").map_err(CliError::usage)?;
-                workers = raw.split(',').filter(|s| !s.is_empty()).map(ToOwned::to_owned).collect();
+                if raw.trim().is_empty() {
+                    return Err(CliError::usage("empty --workers value"));
+                }
+                let mut parsed = Vec::new();
+                for seg in raw.split(',') {
+                    let addr = seg.trim();
+                    if addr.is_empty() {
+                        return Err(CliError::usage("empty worker address entry in --workers"));
+                    }
+                    parsed.push(addr.to_owned());
+                }
+                workers = parsed;
             }
             "--secret" => secret = Some(next_arg(args, &mut i, "--secret").map_err(CliError::usage)?.to_owned()),
             "--steps" => steps = next_arg(args, &mut i, "--steps").map_err(CliError::usage)?.parse().map_err(|_| CliError::usage("invalid --steps"))?,
@@ -508,6 +543,17 @@ fn cmd_verify(args: &[String]) -> Result<i32, CliError> {
         }
         i += 1;
     }
+    if world_size == 0 {
+        return Err(CliError::usage("--workers must be > 0"));
+    }
+    if steps == 0 {
+        return Err(CliError::usage("--steps must be > 0"));
+    }
+    if kill_step >= steps {
+        return Err(CliError::usage(format!(
+            "--kill-step ({kill_step}) must be < --steps ({steps})"
+        )));
+    }
     let slime_bin = std::env::current_exe().map_err(|e| CliError::runtime(e.to_string()))?;
     let mut key_bytes = [0u8; 32];
     key_bytes[0..16].copy_from_slice(&fresh_session_challenge(0, seed));
@@ -519,6 +565,9 @@ fn cmd_verify(args: &[String]) -> Result<i32, CliError> {
     let res = verify_multi_process_with_faults(&slime_bin, &snap_path, &secret, &cfg);
     let _ = fs::remove_file(&snap_path);
     let (out, ref_sha) = res.map_err(CliError::runtime)?;
+    if out.recoveries == 0 {
+        return Err(CliError::runtime("cluster verify recorded 0 recoveries"));
+    }
     if json {
         println!(
             "{{\"schema_version\":1,\"subcommand\":\"verify\",\"world_size\":{world_size},\"steps\":{steps},\"kill_step\":{kill_step},\"recoveries\":{},\"weights_sha256\":\"{}\",\"single_node_sha256\":\"{ref_sha}\",\"parity_exact\":true,\"bytes_tx\":{},\"bytes_rx\":{},\"unique_effects_committed\":{},\"effect_executions\":{},\"initial_loss\":{:.9},\"final_loss\":{:.9},\"elapsed_ms\":{:.3}}}",

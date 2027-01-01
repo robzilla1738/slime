@@ -58,6 +58,104 @@ fn cluster_plan_places_valid_pipeline_and_rejects_bad_topology_and_impure() {
         .output()
         .expect("run impure plan");
     assert!(!bad_imp.status.success());
+
+    // UTF-8 host names parse without Latin-1 corruption; duplicate keys and duplicate node ids fail closed.
+    let utf8_topo = "{\"nodes\":[{\"id\":0,\"host\":\"nøde-α\",\"devices\":[\"cpu\"],\"mem_bytes\":67108864,\"link_bw_bps\":10000000000}]}";
+    let utf8_out = Command::new(slime_bin())
+        .args(["cluster", "plan", ok_src.to_str().expect("utf8"), "--elems", "64", "--topology", utf8_topo, "--json"])
+        .output()
+        .expect("run utf8 topo");
+    assert!(utf8_out.status.success(), "stderr: {}", String::from_utf8_lossy(&utf8_out.stderr));
+
+    let dup_key = "{\"nodes\":[{\"id\":0,\"id\":1,\"host\":\"a\",\"devices\":[\"cpu\"],\"mem_bytes\":67108864,\"link_bw_bps\":10000000000}]}";
+    assert!(!Command::new(slime_bin())
+        .args(["cluster", "plan", ok_src.to_str().expect("utf8"), "--elems", "64", "--topology", dup_key])
+        .output()
+        .expect("run dup key")
+        .status
+        .success());
+
+    let dup_id = "{\"nodes\":[{\"id\":0,\"host\":\"a\",\"devices\":[\"cpu\"],\"mem_bytes\":67108864,\"link_bw_bps\":10000000000},{\"id\":0,\"host\":\"b\",\"devices\":[\"cpu\"],\"mem_bytes\":67108864,\"link_bw_bps\":10000000000}]}";
+    assert!(!Command::new(slime_bin())
+        .args(["cluster", "plan", ok_src.to_str().expect("utf8"), "--elems", "64", "--topology", dup_id])
+        .output()
+        .expect("run dup id")
+        .status
+        .success());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cluster_cli_rejects_bad_kill_step_empty_workers_and_post_handshake_tamper() {
+    let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // --kill-step >= --steps must fail closed instead of succeeding with recoveries=0.
+    let bad_kill = Command::new(slime_bin())
+        .args(["cluster", "verify", "--workers", "2", "--steps", "4", "--kill-step", "99", "--json"])
+        .output()
+        .expect("run bad kill-step");
+    assert!(!bad_kill.status.success(), "expected failure for --kill-step 99 >= 4");
+    let bad_kill_eq = Command::new(slime_bin())
+        .args(["cluster", "verify", "--workers", "2", "--steps", "4", "--kill-step", "4"])
+        .output()
+        .expect("run equal kill-step");
+    assert!(!bad_kill_eq.status.success(), "expected failure for --kill-step 4 >= 4");
+
+    // Empty slots in --workers must fail closed rather than silently collapsing.
+    for bad_w in ["127.0.0.1:1,,127.0.0.1:2", ",127.0.0.1:1", "127.0.0.1:1,", "   "] {
+        let out = Command::new(slime_bin())
+            .args(["cluster", "run", "--workers", bad_w, "--secret", "env:W4D_BAD_W_KEY"])
+            .env("W4D_BAD_W_KEY", secret)
+            .output()
+            .expect("run bad --workers");
+        assert!(!out.status.success(), "expected failure for --workers `{bad_w}`");
+    }
+
+    // Worker rejects post-handshake corrupted frames with non-zero exit (not silent Ok(())).
+    let mut worker = Command::new(slime_bin())
+        .args(["cluster", "worker", "--listen", "127.0.0.1:0", "--rank", "0", "--world-size", "1", "--secret", "env:W4D_MAC_KEY"])
+        .env("W4D_MAC_KEY", secret)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn worker");
+    let mut ready = String::new();
+    BufReader::new(worker.stdout.take().expect("stdout")).read_line(&mut ready).expect("READY");
+    let addr = ready.trim().strip_prefix("READY ").expect("READY prefix");
+    {
+        use std::io::Write;
+        use std::net::TcpStream;
+        use slime_cluster::{
+            auth::{fresh_session_challenge, peer_auth_proof, read_frame_v2_expected_dir, verify_peer_auth_proof, write_frame_v2_dir, DIR_C2W, DIR_W2C},
+            wire::{Frame, FrameType},
+            SessionKey,
+        };
+        let master = SessionKey::from_hex(secret).expect("key");
+        let mut st = TcpStream::connect(addr).expect("connect");
+        let ch = fresh_session_challenge(0, 7);
+        let proof = peer_auth_proof(&master, "coord->rank-0", &ch);
+        let mut payload = Vec::with_capacity(48);
+        payload.extend_from_slice(&ch);
+        payload.extend_from_slice(&proof);
+        write_frame_v2_dir(&mut st, &Frame { frame_type: FrameType::Ack, epoch: 1, rank: 0, seq: 0, payload }, &master, DIR_C2W).expect("hs");
+        let (ack, _) = read_frame_v2_expected_dir(&mut st, &master, Some(DIR_W2C)).expect("ack");
+        verify_peer_auth_proof(&master, "rank-0->coord", &ch, &ack.payload).expect("ack proof");
+        st.write_all(b"GARBAGE!").expect("write garbage");
+        st.flush().expect("flush");
+    }
+    let status = worker.wait().expect("wait worker");
+    assert!(!status.success(), "expected worker failure on post-handshake corrupted bytes");
+
+    // Verify verify_multi_process_with_faults reaps spawned workers on early error (directory as snapshot_path).
+    let dir = tmp_dir("reap");
+    let res = slime_cluster::worker::verify_multi_process_with_faults(
+        &slime_bin(),
+        &dir,
+        secret,
+        &slime_cluster::TrainClusterConfig { seed: 7, steps: 2, total_batch: 4, world_size: 2, lr: 0.05, extra_iters: 1, kill_steps: vec![1] },
+    );
+    assert!(res.is_err(), "expected error when snapshot_path is a directory");
     let _ = fs::remove_dir_all(&dir);
 }
 
