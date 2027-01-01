@@ -84,6 +84,16 @@ path = "{location}"
                               'effects = { path = "../effects", capabilities = [] }')
         self.check_error(client, "E0202")
 
+    def test_invalid_utf8_blocks_all_downstream_stages(self):
+        path = self.library("consumer", 'pub fn main() {}')
+        (self.root / "consumer/slime.toml").write_bytes(b"[package]\nname = '\xff'\n")
+        self.check_error(path, "E0202")
+        for stage in ("mir", "run", "test", "emit-c"):
+            with self.subTest(stage=stage):
+                result = subprocess.run([self.compiler, stage, path], capture_output=True, text=True, timeout=10)
+                self.assertGreater(result.returncode, 0, result.stdout[:90])
+                self.assertIn("E0202", result.stderr)
+
     def test_consumers(self):
         for name in ("audio_graph", "cli_args", "csv_table", "db_postgres", "db_sqlite", "http_head", "wal_frame"):
             with self.subTest(name=name):
