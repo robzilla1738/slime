@@ -14,7 +14,7 @@ use spirv::{
 };
 
 use crate::capabilities::{
-    ray_query_support, FeatureFallback, GpuDeviceInfo, RayQuerySupport,
+    ray_query_support, FeatureFallback, GpuBackendKind, GpuDeviceInfo, RayQuerySupport,
 };
 use crate::error::{GpuError, GpuErrorKind};
 use crate::reflection::validate_spirv_words;
@@ -163,6 +163,26 @@ pub fn validate_ray_query_spec(spec: &RayQueryShaderSpec) -> Result<(), GpuError
             GpuErrorKind::Validation,
             "ray_query",
             format!("invalid entry_point identifier `{}`", spec.entry_point),
+        ));
+    }
+    const RESERVED_KEYWORDS: &[&str] = &[
+        "return", "fn", "let", "var", "struct", "kernel", "device", "constant", "vertex",
+        "fragment", "compute", "thread", "threadgroup", "workgroup", "storage", "uniform",
+        "function", "if", "else", "for", "while", "loop", "break", "continue", "switch", "case",
+        "default", "discard", "void", "bool", "int", "uint", "float", "double", "half", "char",
+        "short", "long", "true", "false", "auto", "const", "static", "extern", "inline",
+        "typedef", "typename", "using", "namespace", "class", "union", "enum", "template",
+        "override", "private", "array", "ptr", "vec2", "vec3", "vec4", "mat2", "mat3", "mat4",
+        "ray", "intersector",
+    ];
+    if RESERVED_KEYWORDS.contains(&spec.entry_point.as_str()) {
+        return Err(GpuError::with_context(
+            GpuErrorKind::Validation,
+            "ray_query",
+            format!(
+                "entry_point `{}` is a reserved shader keyword",
+                spec.entry_point
+            ),
         ));
     }
     if spec.workgroup_size == 0 || spec.workgroup_size > 1024 {
@@ -481,6 +501,7 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
     // Core scalar/vector/ray-query types.
     let ty_void = b.id();
     let ty_bool = b.id();
+    let ty_v4bool = b.id();
     let ty_u32 = b.id();
     let ty_f32 = b.id();
     let ty_v2f32 = b.id();
@@ -496,19 +517,26 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
     let ty_hit_desc = b.id();
     let ty_hit_arr = b.id();
     let ty_hit_buf = b.id();
+    let ty_params = b.id();
 
     let ptr_in_v3u32 = b.id();
     let ptr_uc_accel = b.id();
     let ptr_sb_ray_buf = b.id();
     let ptr_sb_hit_buf = b.id();
+    let ptr_uni_params = b.id();
+    let ptr_uni_u32 = b.id();
     let ptr_sb_v4f32 = b.id();
     let ptr_sb_u32 = b.id();
     let ptr_sb_f32 = b.id();
-    let ptr_sb_v2f32 = b.id();
     let ptr_fn_rq = b.id();
 
     SpvBuilder::push_inst(&mut b.types_consts_globals, Op::TypeVoid, &[ty_void]);
     SpvBuilder::push_inst(&mut b.types_consts_globals, Op::TypeBool, &[ty_bool]);
+    SpvBuilder::push_inst(
+        &mut b.types_consts_globals,
+        Op::TypeVector,
+        &[ty_v4bool, ty_bool, 4],
+    );
     SpvBuilder::push_inst(&mut b.types_consts_globals, Op::TypeInt, &[ty_u32, 32, 0]);
     SpvBuilder::push_inst(&mut b.types_consts_globals, Op::TypeFloat, &[ty_f32, 32]);
     SpvBuilder::push_inst(
@@ -565,7 +593,7 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
     SpvBuilder::push_inst(
         &mut b.types_consts_globals,
         Op::TypeStruct,
-        &[ty_hit_desc, ty_u32, ty_u32, ty_f32, ty_f32, ty_f32],
+        &[ty_hit_desc, ty_u32, ty_u32, ty_f32, ty_f32, ty_f32, ty_u32, ty_u32, ty_u32],
     );
     SpvBuilder::push_inst(
         &mut b.types_consts_globals,
@@ -576,6 +604,11 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
         &mut b.types_consts_globals,
         Op::TypeStruct,
         &[ty_hit_buf, ty_hit_arr],
+    );
+    SpvBuilder::push_inst(
+        &mut b.types_consts_globals,
+        Op::TypeStruct,
+        &[ty_params, ty_u32],
     );
 
     SpvBuilder::push_inst(
@@ -601,6 +634,16 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
     SpvBuilder::push_inst(
         &mut b.types_consts_globals,
         Op::TypePointer,
+        &[ptr_uni_params, StorageClass::Uniform as u32, ty_params],
+    );
+    SpvBuilder::push_inst(
+        &mut b.types_consts_globals,
+        Op::TypePointer,
+        &[ptr_uni_u32, StorageClass::Uniform as u32, ty_u32],
+    );
+    SpvBuilder::push_inst(
+        &mut b.types_consts_globals,
+        Op::TypePointer,
         &[ptr_sb_v4f32, StorageClass::StorageBuffer as u32, ty_v4f32],
     );
     SpvBuilder::push_inst(
@@ -616,11 +659,6 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
     SpvBuilder::push_inst(
         &mut b.types_consts_globals,
         Op::TypePointer,
-        &[ptr_sb_v2f32, StorageClass::StorageBuffer as u32, ty_v2f32],
-    );
-    SpvBuilder::push_inst(
-        &mut b.types_consts_globals,
-        Op::TypePointer,
         &[ptr_fn_rq, StorageClass::Function as u32, ty_ray_query],
     );
 
@@ -630,6 +668,9 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
     let c_u32_2 = b.id();
     let c_u32_3 = b.id();
     let c_u32_4 = b.id();
+    let c_u32_5 = b.id();
+    let c_u32_6 = b.id();
+    let c_u32_7 = b.id();
     let c_u32_mask = b.id();
     let c_u32_miss = b.id();
     let c_u32_flags = b.id();
@@ -653,6 +694,9 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
         (c_u32_2, 2),
         (c_u32_3, 3),
         (c_u32_4, 4),
+        (c_u32_5, 5),
+        (c_u32_6, 6),
+        (c_u32_7, 7),
         (c_u32_mask, 0xff),
         (c_u32_miss, u32::MAX),
         (c_u32_flags, spv_flags),
@@ -675,6 +719,7 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
     let v_accel = b.id();
     let v_rays = b.id();
     let v_hits = b.id();
+    let v_params = b.id();
     SpvBuilder::push_inst(
         &mut b.types_consts_globals,
         Op::Variable,
@@ -695,6 +740,11 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
         Op::Variable,
         &[ptr_sb_hit_buf, v_hits, StorageClass::StorageBuffer as u32],
     );
+    SpvBuilder::push_inst(
+        &mut b.types_consts_globals,
+        Op::Variable,
+        &[ptr_uni_params, v_params, StorageClass::Uniform as u32],
+    );
 
     // Decorations.
     SpvBuilder::push_inst(
@@ -702,7 +752,7 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
         Op::Decorate,
         &[v_gid, Decoration::BuiltIn as u32, BuiltIn::GlobalInvocationId as u32],
     );
-    for (var, binding) in [(v_accel, 0u32), (v_rays, 1), (v_hits, 2)] {
+    for (var, binding) in [(v_accel, 0u32), (v_rays, 1), (v_hits, 2), (v_params, 3)] {
         SpvBuilder::push_inst(
             &mut b.decorations,
             Op::Decorate,
@@ -714,6 +764,16 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
             &[var, Decoration::Binding as u32, binding],
         );
     }
+    SpvBuilder::push_inst(
+        &mut b.decorations,
+        Op::Decorate,
+        &[ty_params, Decoration::Block as u32],
+    );
+    SpvBuilder::push_inst(
+        &mut b.decorations,
+        Op::MemberDecorate,
+        &[ty_params, 0, Decoration::Offset as u32, 0],
+    );
     SpvBuilder::push_inst(
         &mut b.decorations,
         Op::MemberDecorate,
@@ -744,7 +804,16 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
         Op::Decorate,
         &[v_rays, Decoration::NonWritable as u32],
     );
-    for (member, off) in [(0u32, 0u32), (1, 4), (2, 8), (3, 12), (4, 16)] {
+    for (member, off) in [
+        (0u32, 0u32),
+        (1, 4),
+        (2, 8),
+        (3, 12),
+        (4, 16),
+        (5, 20),
+        (6, 24),
+        (7, 28),
+    ] {
         SpvBuilder::push_inst(
             &mut b.decorations,
             Op::MemberDecorate,
@@ -771,7 +840,7 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
     let fn_id = b.id();
     let mut ep = vec![ExecutionModel::GLCompute as u32, fn_id];
     ep.extend(SpvBuilder::encode_str(&spec.entry_point));
-    ep.extend([v_gid, v_accel, v_rays, v_hits]);
+    ep.extend([v_gid, v_accel, v_rays, v_hits, v_params]);
     SpvBuilder::push_inst(&mut b.entry_points, Op::EntryPoint, &ep);
     SpvBuilder::push_inst(
         &mut b.exec_modes,
@@ -779,14 +848,19 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
         &[fn_id, ExecutionMode::LocalSize as u32, spec.workgroup_size, 1, 1],
     );
 
-    // Function body.
+    // Function body (structured CFG: bounds check -> ray validity guard -> traversal loop -> hit/miss).
     let lbl_entry = b.id();
+    let lbl_in_bounds = b.id();
+    let lbl_trace = b.id();
     let lbl_loop = b.id();
     let lbl_loop_body = b.id();
     let lbl_loop_cont = b.id();
     let lbl_after_loop = b.id();
     let lbl_hit = b.id();
     let lbl_miss = b.id();
+    let lbl_exit_hit = b.id();
+    let lbl_miss_invalid = b.id();
+    let lbl_merge_valid = b.id();
     let lbl_exit = b.id();
 
     let v_rq = b.id();
@@ -804,13 +878,39 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
 
     let gid_vec = b.id();
     let gid_x = b.id();
+    let p_count = b.id();
+    let ray_count = b.id();
+    let in_bounds = b.id();
     SpvBuilder::push_inst(&mut b.func_code, Op::Load, &[ty_v3u32, gid_vec, v_gid]);
     SpvBuilder::push_inst(
         &mut b.func_code,
         Op::CompositeExtract,
         &[ty_u32, gid_x, gid_vec, 0],
     );
+    SpvBuilder::push_inst(
+        &mut b.func_code,
+        Op::AccessChain,
+        &[ptr_uni_u32, p_count, v_params, c_u32_0],
+    );
+    SpvBuilder::push_inst(&mut b.func_code, Op::Load, &[ty_u32, ray_count, p_count]);
+    SpvBuilder::push_inst(
+        &mut b.func_code,
+        Op::ULessThan,
+        &[ty_bool, in_bounds, gid_x, ray_count],
+    );
+    SpvBuilder::push_inst(
+        &mut b.func_code,
+        Op::SelectionMerge,
+        &[lbl_exit, SelectionControl::NONE.bits()],
+    );
+    SpvBuilder::push_inst(
+        &mut b.func_code,
+        Op::BranchConditional,
+        &[in_bounds, lbl_in_bounds, lbl_exit],
+    );
 
+    // In-bounds block: load ray and validate finiteness/bounds/direction before RayQueryInitializeKHR.
+    SpvBuilder::push_inst(&mut b.func_code, Op::Label, &[lbl_in_bounds]);
     let p_r0 = b.id();
     let r0 = b.id();
     let p_r1 = b.id();
@@ -838,7 +938,6 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
     let t_max = b.id();
     let orig = b.id();
     let dir = b.id();
-    let accel_val = b.id();
     for (dst, src, idx) in [
         (ox, r0, 0),
         (oy, r0, 1),
@@ -861,6 +960,68 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
         Op::CompositeConstruct,
         &[ty_v3f32, dir, dx, dy, dz],
     );
+
+    let nan_r0 = b.id();
+    let inf_r0 = b.id();
+    let bad_r0 = b.id();
+    let any_bad_r0 = b.id();
+    let nan_r1 = b.id();
+    let inf_r1 = b.id();
+    let bad_r1 = b.id();
+    let any_bad_r1 = b.id();
+    let any_bad = b.id();
+    let all_finite = b.id();
+    let tmin_ok = b.id();
+    let trange_ok = b.id();
+    let dir_sq = b.id();
+    let dir_ok = b.id();
+    let v_a = b.id();
+    let v_b = b.id();
+    let ray_valid = b.id();
+
+    SpvBuilder::push_inst(&mut b.func_code, Op::IsNan, &[ty_v4bool, nan_r0, r0]);
+    SpvBuilder::push_inst(&mut b.func_code, Op::IsInf, &[ty_v4bool, inf_r0, r0]);
+    SpvBuilder::push_inst(&mut b.func_code, Op::LogicalOr, &[ty_v4bool, bad_r0, nan_r0, inf_r0]);
+    SpvBuilder::push_inst(&mut b.func_code, Op::Any, &[ty_bool, any_bad_r0, bad_r0]);
+    SpvBuilder::push_inst(&mut b.func_code, Op::IsNan, &[ty_v4bool, nan_r1, r1]);
+    SpvBuilder::push_inst(&mut b.func_code, Op::IsInf, &[ty_v4bool, inf_r1, r1]);
+    SpvBuilder::push_inst(&mut b.func_code, Op::LogicalOr, &[ty_v4bool, bad_r1, nan_r1, inf_r1]);
+    SpvBuilder::push_inst(&mut b.func_code, Op::Any, &[ty_bool, any_bad_r1, bad_r1]);
+    SpvBuilder::push_inst(&mut b.func_code, Op::LogicalOr, &[ty_bool, any_bad, any_bad_r0, any_bad_r1]);
+    SpvBuilder::push_inst(&mut b.func_code, Op::LogicalNot, &[ty_bool, all_finite, any_bad]);
+    SpvBuilder::push_inst(
+        &mut b.func_code,
+        Op::FOrdGreaterThanEqual,
+        &[ty_bool, tmin_ok, t_min, c_f32_0],
+    );
+    SpvBuilder::push_inst(
+        &mut b.func_code,
+        Op::FOrdGreaterThanEqual,
+        &[ty_bool, trange_ok, t_max, t_min],
+    );
+    SpvBuilder::push_inst(&mut b.func_code, Op::Dot, &[ty_f32, dir_sq, dir, dir]);
+    SpvBuilder::push_inst(
+        &mut b.func_code,
+        Op::FOrdGreaterThan,
+        &[ty_bool, dir_ok, dir_sq, c_f32_0],
+    );
+    SpvBuilder::push_inst(&mut b.func_code, Op::LogicalAnd, &[ty_bool, v_a, all_finite, tmin_ok]);
+    SpvBuilder::push_inst(&mut b.func_code, Op::LogicalAnd, &[ty_bool, v_b, trange_ok, dir_ok]);
+    SpvBuilder::push_inst(&mut b.func_code, Op::LogicalAnd, &[ty_bool, ray_valid, v_a, v_b]);
+    SpvBuilder::push_inst(
+        &mut b.func_code,
+        Op::SelectionMerge,
+        &[lbl_merge_valid, SelectionControl::NONE.bits()],
+    );
+    SpvBuilder::push_inst(
+        &mut b.func_code,
+        Op::BranchConditional,
+        &[ray_valid, lbl_trace, lbl_miss_invalid],
+    );
+
+    // Valid ray traversal branch.
+    SpvBuilder::push_inst(&mut b.func_code, Op::Label, &[lbl_trace]);
+    let accel_val = b.id();
     SpvBuilder::push_inst(&mut b.func_code, Op::Load, &[ty_accel, accel_val, v_accel]);
     SpvBuilder::push_inst(
         &mut b.func_code,
@@ -899,7 +1060,7 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
     SpvBuilder::push_inst(
         &mut b.func_code,
         Op::SelectionMerge,
-        &[lbl_exit, SelectionControl::NONE.bits()],
+        &[lbl_exit_hit, SelectionControl::NONE.bits()],
     );
     SpvBuilder::push_inst(
         &mut b.func_code,
@@ -907,7 +1068,7 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
         &[is_tri, lbl_hit, lbl_miss],
     );
 
-    // Hit branch.
+    // Hit branch (writes pad0..pad2 = 0).
     SpvBuilder::push_inst(&mut b.func_code, Op::Label, &[lbl_hit]);
     let hit_t = b.id();
     let hit_prim = b.id();
@@ -937,6 +1098,9 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
         (ptr_sb_f32, c_u32_2, hit_t),
         (ptr_sb_f32, c_u32_3, bu),
         (ptr_sb_f32, c_u32_4, bv),
+        (ptr_sb_u32, c_u32_5, c_u32_0),
+        (ptr_sb_u32, c_u32_6, c_u32_0),
+        (ptr_sb_u32, c_u32_7, c_u32_0),
     ] {
         let p = b.id();
         SpvBuilder::push_inst(
@@ -946,32 +1110,49 @@ pub fn emit_vulkan_ray_query_spirv(spec: &RayQueryShaderSpec) -> Result<Vec<u32>
         );
         SpvBuilder::push_inst(&mut b.func_code, Op::Store, &[p, val]);
     }
-    SpvBuilder::push_inst(&mut b.func_code, Op::Branch, &[lbl_exit]);
+    SpvBuilder::push_inst(&mut b.func_code, Op::Branch, &[lbl_exit_hit]);
 
-    // Miss branch.
+    // Miss branch after traversal (writes pad0..pad2 = 0).
+    let emit_miss_stores = |b: &mut SpvBuilder| {
+        for (ptr_ty, member, val) in [
+            (ptr_sb_u32, c_u32_0, c_u32_0),
+            (ptr_sb_u32, c_u32_1, c_u32_miss),
+            (ptr_sb_f32, c_u32_2, c_f32_0),
+            (ptr_sb_f32, c_u32_3, c_f32_0),
+            (ptr_sb_f32, c_u32_4, c_f32_0),
+            (ptr_sb_u32, c_u32_5, c_u32_0),
+            (ptr_sb_u32, c_u32_6, c_u32_0),
+            (ptr_sb_u32, c_u32_7, c_u32_0),
+        ] {
+            let p = b.id();
+            SpvBuilder::push_inst(
+                &mut b.func_code,
+                Op::AccessChain,
+                &[ptr_ty, p, v_hits, c_u32_0, gid_x, member],
+            );
+            SpvBuilder::push_inst(&mut b.func_code, Op::Store, &[p, val]);
+        }
+    };
+
     SpvBuilder::push_inst(&mut b.func_code, Op::Label, &[lbl_miss]);
-    for (ptr_ty, member, val) in [
-        (ptr_sb_u32, c_u32_0, c_u32_0),
-        (ptr_sb_u32, c_u32_1, c_u32_miss),
-        (ptr_sb_f32, c_u32_2, c_f32_0),
-        (ptr_sb_f32, c_u32_3, c_f32_0),
-        (ptr_sb_f32, c_u32_4, c_f32_0),
-    ] {
-        let p = b.id();
-        SpvBuilder::push_inst(
-            &mut b.func_code,
-            Op::AccessChain,
-            &[ptr_ty, p, v_hits, c_u32_0, gid_x, member],
-        );
-        SpvBuilder::push_inst(&mut b.func_code, Op::Store, &[p, val]);
-    }
+    emit_miss_stores(&mut b);
+    SpvBuilder::push_inst(&mut b.func_code, Op::Branch, &[lbl_exit_hit]);
+
+    SpvBuilder::push_inst(&mut b.func_code, Op::Label, &[lbl_exit_hit]);
+    SpvBuilder::push_inst(&mut b.func_code, Op::Branch, &[lbl_merge_valid]);
+
+    // Invalid-ray miss branch (skips OpRayQueryInitializeKHR completely).
+    SpvBuilder::push_inst(&mut b.func_code, Op::Label, &[lbl_miss_invalid]);
+    emit_miss_stores(&mut b);
+    SpvBuilder::push_inst(&mut b.func_code, Op::Branch, &[lbl_merge_valid]);
+
+    SpvBuilder::push_inst(&mut b.func_code, Op::Label, &[lbl_merge_valid]);
     SpvBuilder::push_inst(&mut b.func_code, Op::Branch, &[lbl_exit]);
 
     SpvBuilder::push_inst(&mut b.func_code, Op::Label, &[lbl_exit]);
     SpvBuilder::push_inst(&mut b.func_code, Op::Return, &[]);
     SpvBuilder::push_inst(&mut b.func_code, Op::FunctionEnd, &[]);
 
-    let _ = ptr_sb_v2f32;
     let words = b.finish();
     validate_spirv_words(&words, &[&spec.entry_point])?;
     Ok(words)
@@ -1131,13 +1312,19 @@ pub fn emit_ray_query_shader(
 ) -> Result<RayQueryArtifact, GpuError> {
     validate_ray_query_spec(spec)?;
     if let Some(dev) = device {
+        let backend_matches = match target {
+            RayQueryTarget::MetalMsl => dev.backend == GpuBackendKind::Metal,
+            RayQueryTarget::VulkanSpirv => dev.backend == GpuBackendKind::Vulkan,
+            RayQueryTarget::WgslSoftwareBvh => true,
+        };
         if matches!(target, RayQueryTarget::MetalMsl | RayQueryTarget::VulkanSpirv)
-            && !matches!(ray_query_support(dev), RayQuerySupport::Hardware { .. })
+            && (!backend_matches
+                || !matches!(ray_query_support(dev), RayQuerySupport::Hardware { .. }))
         {
             return Err(GpuError::with_context(
                 GpuErrorKind::Unsupported,
                 format!("{} ({})", dev.backend.as_str(), dev.device_name),
-                "hardware ray query requested on a device without RAY_QUERY support",
+                "hardware ray query target unsupported on this device or backend",
             ));
         }
     }

@@ -129,10 +129,51 @@ fn ray_query_spec_validation_rejects_invalid_inputs() {
             flags: RayQueryFlags(1 << 20),
             ..RayQueryShaderSpec::default()
         },
+        RayQueryShaderSpec {
+            entry_point: "return".to_string(),
+            ..RayQueryShaderSpec::default()
+        },
+        RayQueryShaderSpec {
+            entry_point: "kernel".to_string(),
+            ..RayQueryShaderSpec::default()
+        },
+        RayQueryShaderSpec {
+            entry_point: "fn".to_string(),
+            ..RayQueryShaderSpec::default()
+        },
+        RayQueryShaderSpec {
+            entry_point: "struct".to_string(),
+            ..RayQueryShaderSpec::default()
+        },
     ] {
         let err = validate_ray_query_spec(&bad).expect_err("invalid spec must fail");
         assert_eq!(err.kind, GpuErrorKind::Validation);
     }
+
+    // Mismatched backend hardware targets fail closed.
+    let metal_hw = device(
+        GpuBackendKind::Metal,
+        GpuDeviceClass::IntegratedGpu,
+        GpuFeatureFlags::RAY_QUERY,
+    );
+    let vulkan_hw = device(
+        GpuBackendKind::Vulkan,
+        GpuDeviceClass::DiscreteGpu,
+        GpuFeatureFlags::RAY_QUERY,
+    );
+    let spec = RayQueryShaderSpec::default();
+    assert_eq!(
+        emit_ray_query_shader(&spec, RayQueryTarget::VulkanSpirv, Some(&metal_hw))
+            .expect_err("VulkanSpirv on Metal device must fail")
+            .kind,
+        GpuErrorKind::Unsupported
+    );
+    assert_eq!(
+        emit_ray_query_shader(&spec, RayQueryTarget::MetalMsl, Some(&vulkan_hw))
+            .expect_err("MetalMsl on Vulkan device must fail")
+            .kind,
+        GpuErrorKind::Unsupported
+    );
 }
 
 #[test]
@@ -282,6 +323,13 @@ fn vulkan_spirv_ray_query_declares_khr_ops_and_validates_structure() {
     assert!(has_cap_rq, "missing OpCapability RayQueryKHR");
     assert!(has_ext_rq, "missing OpExtension SPV_KHR_ray_query");
     for required in [
+        Op::ULessThan,
+        Op::IsNan,
+        Op::IsInf,
+        Op::Any,
+        Op::FOrdGreaterThanEqual,
+        Op::FOrdGreaterThan,
+        Op::Dot,
         Op::TypeAccelerationStructureKHR,
         Op::TypeRayQueryKHR,
         Op::RayQueryInitializeKHR,
