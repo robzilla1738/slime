@@ -1,0 +1,50 @@
+//! Minimize peak load when splitting ordered work into at most a given positive number of contiguous batches. Jobs are indivisible. Empty work returns zero. Greedy feasibility checks and binary search require constant storage and at most 64 search passes.
+
+@copy
+pub enum BatchCapacityError {
+    Overflow,
+    InvalidInput,
+}
+
+@no_alloc
+fn fits(jobs: [u32], batches: usize, limit: u64) -> bool {
+    let mut used = 1usize
+    let mut current = 0u64
+    for i in 0usize..jobs.len() {
+        let job = jobs[i].to_u64()
+        if job > limit - current {
+            if used == batches { return false }
+            used += 1usize
+            current = 0u64
+        }
+        current += job
+    }
+    true
+}
+
+@no_alloc
+pub fn capacity(jobs: [u32], batches: usize) -> Result<u64, BatchCapacityError> {
+    if batches == 0usize { return Err(.InvalidInput) }
+    let mut low = 0u64
+    let mut high = 0u64
+    for i in 0usize..jobs.len() {
+        let job = jobs[i].to_u64()
+        if low < job { low = job }
+        high = high.saturating_add(job)
+    }
+    if !fits(jobs, batches, high) { return Err(.Overflow) }
+    while low < high {
+        let mid = low + (high - low) / 2u64
+        if fits(jobs, batches, mid) { high = mid } else { low = mid + 1u64 }
+    }
+    Ok(low)
+}
+
+test "example" {
+    assert capacity([7u32,2u32,5u32,10u32,8u32], 2usize)? == 18u64
+}
+
+test "full width sum and zero batches" {
+    assert capacity([4294967295u32,4294967295u32], 1usize)? == 8589934590u64
+    assert capacity([0u32], 0usize).is_err()
+}

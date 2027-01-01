@@ -1,0 +1,9 @@
+[package]
+name = "increasing_chain"
+version = "0.1.0"
+edition = "0.5"
+license = "MIT OR Apache-2.0"
+slime = ">=0.0.10"
+
+[lib]
+path = "src/lib.slime"

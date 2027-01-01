@@ -1,0 +1,45 @@
+//! Return the largest sum over a nonempty contiguous range plus its start and exclusive end. Break ties by earliest start then earliest end. Linear time and constant storage. Empty input and unrepresentable results return errors.
+
+@copy
+pub enum SubarrayPeakError {
+    Overflow,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn peak(data: [i32]) -> Result<(i64, usize, usize), SubarrayPeakError> {
+    if data.len() == 0usize { return Err(.InvalidInput) }
+    let mut best = data[0usize].to_i64()
+    let mut start = 0usize
+    let mut end = 1usize
+    let mut total = best
+    let mut lo = 0usize
+    for i in 1usize..data.len() {
+        let value = data[i].to_i64()
+        if total < 0i64 {
+            total = value
+            lo = i
+        } else {
+            if value > 0i64 && total > 9223372036854775807i64 - value { return Err(.Overflow) }
+            total += value
+        }
+        if total > best {
+            best = total
+            start = lo
+            end = i + 1usize
+        }
+    }
+    Ok((best, start, end))
+}
+
+test "example" {
+    let (best, lo, hi) = peak([-1i32, 4i32, -1i32, 3i32, -8i32])?
+    assert best == 6i64 && lo == 1usize && hi == 4usize
+}
+
+test "ties with no positive values" {
+    let (best, lo, hi) = peak([-3i32, -2i32, -2i32])?
+    assert best == -2i64 && lo == 1usize && hi == 2usize
+    let empty: Vec<i32> = Vec.new()
+    assert peak(empty.as_slice()).is_err()
+}

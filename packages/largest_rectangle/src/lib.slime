@@ -1,0 +1,43 @@
+//! Find the largest contiguous rectangle under a histogram of unit-width nonnegative bars. Supply one scratch index per bar. Return area in square units. A monotonic stack gives linear running time.
+
+@copy
+pub enum LargestRectangleError {
+    Overflow,
+    Capacity,
+}
+
+@no_alloc
+pub fn rectangle(heights: [u32], mut stack: [usize]) -> Result<u64, LargestRectangleError> {
+    let n = heights.len()
+    if stack.len() < n { return Err(.Capacity) }
+    let mut top = 0usize
+    let mut best = 0u64
+    let mut i = 0usize
+    loop {
+        while top > 0usize && (i == n || heights[stack[top - 1usize]] >= heights[i]) {
+            top -= 1usize
+            let h = heights[stack[top]].to_u64()
+            let start = if top == 0usize { 0usize } else { stack[top - 1usize] + 1usize }
+            let width = (i - start).to_u64()
+            if h > 18446744073709551615u64 / width { return Err(.Overflow) }
+            let area = width * h
+            if best < area { best = area }
+        }
+        if i == n { break }
+        stack[top] = i
+        top += 1usize
+        i += 1usize
+    }
+    Ok(best)
+}
+
+test "example" {
+    let mut work = [0usize; 6]
+    assert rectangle([2u32,1u32,5u32,6u32,2u32,3u32], mut work)? == 10u64
+}
+
+test "plateaus and capacity" {
+    let mut work = [7usize; 2]
+    assert rectangle([4294967295u32,4294967295u32], mut work)? == 8589934590u64
+    assert rectangle([1u32,0u32,1u32], mut work).is_err()
+}
