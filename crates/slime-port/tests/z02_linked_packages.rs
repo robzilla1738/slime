@@ -697,3 +697,32 @@ func TestOuter(t *testing.T) {
     assert_eq!(run.tests_failed, 1, "{run:?}");
     assert!(run.summary.contains("outer test still runs"), "{run:?}");
 }
+
+#[test]
+fn blood_0027_qualified_namespace_values_and_local_calls() {
+    let dir = source_tree("real_scales", &[
+        ("package.blood", "Package { name: \"scales\", src: \"src\" }\n"),
+        ("src/length.blood", "namespace measures.us\npub fn inches(x: i32) -> i32 { x * 12 }\n"),
+        ("src/count.blood", "namespace measures.us\npub const DOZEN: i32 = 12\n"),
+        ("src/metric.blood", "namespace measures.metric\npub fn ticks(n: i32) -> i32 { n * 10 }\n"),
+        ("src/api.blood", "namespace scales\npub fn both(n: i32) -> i32 { measures.us.inches(n) + measures.metric.ticks(n) }\n"),
+        ("src/scale_tests.blood", "namespace scales\ntest \"lengths\" {\n    assert both(4) == 88\n    assert measures.us.DOZEN == 12\n}\n")
+    ]);
+    if let Some(exe) = std::env::var_os("BLOOD_BIN") {
+        let native = Command::new(exe)
+            .current_dir(&dir)
+            .args(["test", "--offline"])
+            .output()
+            .expect("Blood compiler");
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&native.stdout),
+            String::from_utf8_lossy(&native.stderr)
+        );
+        assert!(
+            native.status.success() && log.contains("executed=1 passed=1 failed=0"),
+            "{log}"
+        );
+    }
+    check(SourceLang::Blood, &dir, 5, 3, 1);
+}
