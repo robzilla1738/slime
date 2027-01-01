@@ -1979,3 +1979,30 @@ test "row expressions run once after earlier arguments" {
     }
     check(SourceLang::Blood, &dir, 1, 3, 1);
 }
+
+#[test]
+fn blood_nested_call_reads_receiver_and_orders_side_effects() {
+    let source = r#"namespace pending
+pub struct Log { pub flag: u64 }
+pub fn Log.test_values(mut item: Log, left: u64, right: u64) -> u64 {
+    item.flag = 0
+    left * 10 + right
+}
+pub fn sample(a: u64, mut n: u64) -> u64 { n += 1; n + a }
+test "prepare both arguments before updating the receiver once" {
+    let item = Log { flag: 4 }
+    let n = 0u64
+    assert item.test_values(sample(0u64, mut n), sample(item.flag, mut n)) == 16
+    assert item.flag == 0
+    assert n == 2
+}
+"#;
+    let dir = source_tree("pending", &[
+        ("package.blood", "Package { name: \"pending\", caps: [] }\n"),
+        ("pending.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
