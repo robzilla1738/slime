@@ -36,6 +36,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn main() {
-    compile_error!("the loopback QUIC example needs native UDP sockets");
+fn main() -> Result<(), &'static str> {
+    Err("the loopback QUIC example requires native UDP sockets")
 }

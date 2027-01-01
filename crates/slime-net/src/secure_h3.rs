@@ -175,95 +175,309 @@ pub struct Body {
     pub trailers: Option<HeaderMap>,
 }
 
-fn push(body: &mut Vec<u8>, mut data: impl Buf, limit: usize) -> io::Result<()> {
-    let len = data.remaining();
-    if len > limit - body.len() {
-        return Err(invalid("HTTP/3 body exceeds limit"));
-    }
-    body.try_reserve(len).map_err(io::Error::other)?;
-    while data.has_remaining() {
-        let chunk = data.chunk();
-        body.extend_from_slice(chunk);
-        data.advance(chunk.len());
-    }
-    Ok(())
+/// The two HTTP/3 directions have distinct stream types, but share
+/// application limits, exact Content-Length validation and error handling.
+enum Input {
+    Client(h3::client::RequestStream<h3_quinn::RecvStream, Bytes>),
+    Server(h3::server::RequestStream<h3_quinn::RecvStream, Bytes>),
 }
 
-fn validate_length(headers: &HeaderMap, size: usize, limit: usize) -> io::Result<()> {
-    if size > limit {
-        return Err(invalid("HTTP/3 body exceeds limit"));
+enum Output {
+    Client(h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>),
+    Server(h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>),
+}
+
+struct Budget {
+    remaining: usize,
+    exact: bool,
+}
+
+impl Budget {
+    fn new(headers: &HeaderMap, limit: usize, no_body: bool) -> io::Result<Self> {
+        let mut expected = None;
+        for value in headers.get_all(http::header::CONTENT_LENGTH) {
+            let n = value
+                .to_str()
+                .ok()
+                .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or_else(|| invalid("invalid HTTP/3 content length"))?;
+            if expected.replace(n).is_some_and(|prev| prev != n) {
+                return Err(invalid("inconsistent HTTP/3 content length"));
+            }
+        }
+        if no_body {
+            expected = Some(0);
+        }
+        if expected.is_some_and(|n| n > limit) {
+            return Err(invalid("HTTP/3 body exceeds limit"));
+        }
+        Ok(Self {
+            remaining: expected.unwrap_or(limit),
+            exact: expected.is_some(),
+        })
     }
-    for length in headers.get_all(http::header::CONTENT_LENGTH) {
-        let len = length
-            .to_str()
-            .ok()
-            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|s| s.parse::<usize>().ok());
-        if len != Some(size) {
-            return Err(invalid("HTTP/3 content length mismatch"));
+
+    fn debit(&mut self, n: usize) -> io::Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(n)
+            .ok_or_else(|| invalid("HTTP/3 body exceeds limit"))?;
+        Ok(())
+    }
+
+    fn finish(&self) -> io::Result<()> {
+        if self.exact && self.remaining != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short HTTP/3 body",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check(mut self, size: usize) -> io::Result<()> {
+        self.debit(size)?;
+        self.finish()
+    }
+}
+
+async fn before<T>(
+    deadline: Instant,
+    action: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    if deadline <= Instant::now() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "HTTP/3 deadline elapsed",
+        ));
+    }
+    timeout_at(deadline, action).await.map_err(expired)?
+}
+
+/// A backpressured body. A read error invalidates this stream, never converts to EOF.
+pub struct BodyReader {
+    stream: Option<Input>,
+    budget: Budget,
+    deadline: Instant,
+    finished: bool,
+    trailers: Option<HeaderMap>,
+}
+
+impl BodyReader {
+    fn new(stream: Input, budget: Budget, deadline: Instant) -> Self {
+        Self {
+            stream: Some(stream),
+            budget,
+            deadline,
+            finished: false,
+            trailers: None,
         }
     }
-    Ok(())
+
+    /// Read a DATA fragment. None means all body bytes and trailers were validated.
+    pub async fn chunk(&mut self) -> io::Result<Option<Bytes>> {
+        if self.finished {
+            return Ok(None);
+        }
+        let mut stream = self
+            .stream
+            .take()
+            .ok_or_else(|| invalid("closed HTTP/3 reader"))?;
+        before(self.deadline, async {
+            let chunk = match &mut stream {
+                Input::Client(s) => s
+                    .recv_data()
+                    .await
+                    .map_err(io::Error::other)?
+                    .map(|mut b| b.copy_to_bytes(b.remaining())),
+                Input::Server(s) => s
+                    .recv_data()
+                    .await
+                    .map_err(io::Error::other)?
+                    .map(|mut b| b.copy_to_bytes(b.remaining())),
+            };
+            if let Some(bytes) = &chunk {
+                self.budget.debit(bytes.len())?;
+                self.stream = Some(stream);
+            } else {
+                self.budget.finish()?;
+                self.trailers = match &mut stream {
+                    Input::Client(s) => s.recv_trailers().await,
+                    Input::Server(s) => s.recv_trailers().await,
+                }
+                .map_err(io::Error::other)?;
+                self.finished = true;
+            }
+            Ok(chunk)
+        })
+        .await
+    }
+
+    /// Trailers are available after reaching a successful end of stream.
+    pub fn trailers(&self) -> Option<&HeaderMap> {
+        self.trailers.as_ref()
+    }
+
+    /// Collect the remaining body within the original application budget.
+    pub async fn collect(mut self) -> io::Result<Body> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = self.chunk().await? {
+            bytes.try_reserve(chunk.len()).map_err(io::Error::other)?;
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(Body {
+            bytes: bytes.into(),
+            trailers: self.trailers,
+        })
+    }
+}
+
+/// Send body chunks under QUIC flow control. Call finish to commit end of stream.
+pub struct BodyWriter {
+    stream: Option<Output>,
+    budget: Budget,
+    deadline: Instant,
+}
+
+impl BodyWriter {
+    /// Send a single fragment. Any failure closes the writer.
+    pub async fn write(&mut self, bytes: Bytes) -> io::Result<()> {
+        let mut stream = self
+            .stream
+            .take()
+            .ok_or_else(|| invalid("closed HTTP/3 writer"))?;
+        self.budget.debit(bytes.len())?;
+        before(self.deadline, async {
+            if !bytes.is_empty() {
+                match &mut stream {
+                    Output::Client(s) => s.send_data(bytes).await,
+                    Output::Server(s) => s.send_data(bytes).await,
+                }
+                .map_err(io::Error::other)?;
+            }
+            Ok(())
+        })
+        .await?;
+        self.stream = Some(stream);
+        Ok(())
+    }
+
+    /// Validate the final length and send optional trailing header fields.
+    pub async fn finish(self, trailers: Option<HeaderMap>) -> io::Result<()> {
+        let mut stream = self.stream.ok_or_else(|| invalid("closed HTTP/3 writer"))?;
+        self.budget.finish()?;
+        before(self.deadline, async {
+            if let Some(fields) = trailers {
+                match &mut stream {
+                    Output::Client(s) => s.send_trailers(fields).await,
+                    Output::Server(s) => s.send_trailers(fields).await,
+                }
+                .map_err(io::Error::other)?;
+            }
+            match &mut stream {
+                Output::Client(s) => s.finish().await,
+                Output::Server(s) => s.finish().await,
+            }
+            .map_err(io::Error::other)
+        })
+        .await
+    }
+}
+
+fn response_budget<T>(r: &Response<T>, head: bool, limit: usize) -> io::Result<Budget> {
+    let no_body = head || matches!(r.status().as_u16(), 204 | 205 | 304);
+    Budget::new(r.headers(), limit, no_body)
+}
+
+/// A pending response may be read while the request is still uploading.
+pub struct PendingResponse {
+    stream: h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
+    deadline: Instant,
+    head: bool,
+    limit: usize,
+}
+
+impl PendingResponse {
+    /// Receive the final response headers and stream its body.
+    pub async fn receive(mut self) -> io::Result<Response<BodyReader>> {
+        before(self.deadline, async {
+            let mut response = self
+                .stream
+                .recv_response()
+                .await
+                .map_err(io::Error::other)?;
+            while response.status().is_informational() {
+                response = self
+                    .stream
+                    .recv_response()
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+            let budget = response_budget(&response, self.head, self.limit)?;
+            Ok(
+                response
+                    .map(|_| BodyReader::new(Input::Client(self.stream), budget, self.deadline)),
+            )
+        })
+        .await
+    }
 }
 
 impl ClientSession {
-    /// Send a bounded binary request using a single deadline for all I/O.
-    pub async fn request(&mut self, request: Request<Bytes>) -> io::Result<Response<Body>> {
+    /// Send request headers and split the stream for concurrent upload and download.
+    pub async fn open(
+        &mut self,
+        request: Request<()>,
+    ) -> io::Result<(BodyWriter, PendingResponse)> {
         if request.uri().scheme_str() != Some("https")
             || request.uri().authority() != Some(&self.authority)
             || request.headers().contains_key(http::header::HOST)
         {
             return Err(invalid("HTTP/3 authority mismatch"));
         }
-        validate_length(request.headers(), request.body().len(), self.limits.body)?;
+        let budget = Budget::new(request.headers(), self.limits.body, false)?;
         let head = request.method() == http::Method::HEAD;
-        let (parts, data) = request.into_parts();
-        timeout(self.limits.duration, async {
-            let mut stream = self
-                .sender
-                .send_request(Request::from_parts(parts, ()))
+        let deadline = Instant::now() + self.limits.duration;
+        let stream = before(deadline, async {
+            self.sender
+                .send_request(request)
                 .await
-                .map_err(io::Error::other)?;
-            if !data.is_empty() {
-                stream.send_data(data).await.map_err(io::Error::other)?;
-            }
-            stream.finish().await.map_err(io::Error::other)?;
-            let mut response = stream.recv_response().await.map_err(io::Error::other)?;
-            while response.status().is_informational() {
-                response = stream.recv_response().await.map_err(io::Error::other)?;
-            }
-            let mut body = Vec::new();
-            while let Some(chunk) = stream.recv_data().await.map_err(io::Error::other)? {
-                push(&mut body, chunk, self.limits.body)?;
-            }
-            let trailers = stream.recv_trailers().await.map_err(io::Error::other)?;
-            validate_response(&response, head, body.len(), self.limits.body)?;
-            Ok(response.map(|_| Body {
-                bytes: body.into(),
-                trailers,
-            }))
+                .map_err(io::Error::other)
         })
-        .await
-        .map_err(expired)?
+        .await?;
+        let (tx, rx) = stream.split();
+        Ok((
+            BodyWriter {
+                stream: Some(Output::Client(tx)),
+                budget,
+                deadline,
+            },
+            PendingResponse {
+                stream: rx,
+                deadline,
+                head,
+                limit: self.limits.body,
+            },
+        ))
     }
-}
 
-fn validate_response<T>(
-    response: &Response<T>,
-    head: bool,
-    size: usize,
-    limit: usize,
-) -> io::Result<()> {
-    if head
-        || response.status() == http::StatusCode::NOT_MODIFIED
-        || response.status() == http::StatusCode::NO_CONTENT
-    {
-        if size != 0 {
-            return Err(invalid("body forbidden on HTTP/3 response"));
-        }
-        return Ok(());
+    /// Convenience API for bounded binary messages, with one deadline for both directions.
+    pub async fn request(&mut self, request: Request<Bytes>) -> io::Result<Response<Body>> {
+        Budget::new(request.headers(), self.limits.body, false)?.check(request.body().len())?;
+        let (parts, data) = request.into_parts();
+        let (mut writer, pending) = self.open(Request::from_parts(parts, ())).await?;
+        let send = async {
+            writer.write(data).await?;
+            writer.finish(None).await
+        };
+        let receive = async {
+            let (parts, body) = pending.receive().await?.into_parts();
+            Ok(Response::from_parts(parts, body.collect().await?))
+        };
+        let ((), response) = tokio::try_join!(send, receive)?;
+        Ok(response)
     }
-    validate_length(response.headers(), size, limit)
 }
 
 /// An HTTP/3-only listener on a caller-provided UDP socket.
@@ -335,67 +549,78 @@ pub struct ServerSession {
 
 /// The response half of a single HTTP/3 request, with an absolute deadline.
 pub struct Reply {
-    stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
     deadline: Instant,
     head: bool,
     limit: usize,
 }
 
 impl ServerSession {
-    /// Accept a request, preserving trailers. None indicates a drained connection.
-    pub async fn request(&mut self) -> io::Result<Option<(Request<Body>, Reply)>> {
+    /// Accept a request without waiting for its body. None indicates a drained connection.
+    pub async fn open(&mut self) -> io::Result<Option<(Request<BodyReader>, Reply)>> {
         let deadline = Instant::now() + self.limits.duration;
-        timeout_at(deadline, async {
+        before(deadline, async {
             let Some(resolver) = self.connection.accept().await.map_err(io::Error::other)? else {
                 return Ok(None);
             };
-            let (request, mut stream) =
-                resolver.resolve_request().await.map_err(io::Error::other)?;
-            let mut body = Vec::new();
-            while let Some(chunk) = stream.recv_data().await.map_err(io::Error::other)? {
-                push(&mut body, chunk, self.limits.body)?;
-            }
-            let trailers = stream.recv_trailers().await.map_err(io::Error::other)?;
-            validate_length(request.headers(), body.len(), self.limits.body)?;
+            let (request, stream) = resolver.resolve_request().await.map_err(io::Error::other)?;
+            let (tx, rx) = stream.split();
+            let budget = Budget::new(request.headers(), self.limits.body, false)?;
             let head = request.method() == http::Method::HEAD;
             let reply = Reply {
-                stream,
+                stream: tx,
                 deadline,
                 head,
                 limit: self.limits.body,
             };
             Ok(Some((
-                request.map(|_| Body {
-                    bytes: body.into(),
-                    trailers,
-                }),
+                request.map(|_| BodyReader::new(Input::Server(rx), budget, deadline)),
                 reply,
             )))
         })
         .await
-        .map_err(expired)?
+    }
+
+    /// Accept and collect one bounded message and any trailers.
+    pub async fn request(&mut self) -> io::Result<Option<(Request<Body>, Reply)>> {
+        let Some((request, reply)) = self.open().await? else {
+            return Ok(None);
+        };
+        let (parts, reader) = request.into_parts();
+        Ok(Some((
+            Request::from_parts(parts, reader.collect().await?),
+            reply,
+        )))
     }
 }
 
 impl Reply {
-    /// Finish this stream with a bounded binary response.
-    pub async fn send(mut self, response: Response<Bytes>) -> io::Result<()> {
-        validate_response(&response, self.head, response.body().len(), self.limit)?;
-        let (parts, body) = response.into_parts();
-        timeout_at(self.deadline, async {
+    /// Send final headers and begin writing the response.
+    pub async fn start(mut self, response: Response<()>) -> io::Result<BodyWriter> {
+        if response.status().is_informational() {
+            return Err(invalid("expected final HTTP/3 status"));
+        }
+        let budget = response_budget(&response, self.head, self.limit)?;
+        before(self.deadline, async {
             self.stream
-                .send_response(Response::from_parts(parts, ()))
+                .send_response(response)
                 .await
-                .map_err(io::Error::other)?;
-            if !body.is_empty() {
-                self.stream
-                    .send_data(body)
-                    .await
-                    .map_err(io::Error::other)?;
-            }
-            self.stream.finish().await.map_err(io::Error::other)
+                .map_err(io::Error::other)
         })
-        .await
-        .map_err(expired)?
+        .await?;
+        Ok(BodyWriter {
+            stream: Some(Output::Server(self.stream)),
+            budget,
+            deadline: self.deadline,
+        })
+    }
+
+    /// Send a complete binary response.
+    pub async fn send(self, response: Response<Bytes>) -> io::Result<()> {
+        response_budget(&response, self.head, self.limit)?.check(response.body().len())?;
+        let (parts, body) = response.into_parts();
+        let mut writer = self.start(Response::from_parts(parts, ())).await?;
+        writer.write(body).await?;
+        writer.finish(None).await
     }
 }

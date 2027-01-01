@@ -127,3 +127,80 @@ async fn timeout_and_sender_size_errors_are_explicit() {
         .expect_err("server not responding");
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
 }
+
+#[tokio::test]
+async fn streamed_body_and_trailers_cross_multiple_writes() {
+    let (server, addr, client) = endpoints(Limits::default());
+    let (accept, connect) = tokio::join!(
+        server.accept(),
+        client.connect(addr, "localhost".parse().expect("authority"))
+    );
+    let mut peer = accept.expect("peer");
+    let mut session = connect.expect("session");
+    let serve = async {
+        let (req, reply) = peer.open().await.expect("receive").expect("request");
+        let mut reader = req.into_body();
+        let mut writer = reply.start(Response::new(())).await.expect("start");
+        while let Some(data) = reader.chunk().await.expect("read") {
+            writer.write(data).await.expect("echo");
+        }
+        assert_eq!(reader.trailers().expect("trailers")["x-end"], "done");
+        writer.finish(None).await.expect("finish");
+    };
+    let exchange = async {
+        let req = Request::post("https://localhost/data")
+            .header("content-length", "6")
+            .body(())
+            .expect("post");
+        let (mut writer, response) = session.open(req).await.expect("open");
+        let send = async {
+            writer
+                .write(Bytes::from_static(b"a\0b"))
+                .await
+                .expect("first");
+            writer
+                .write(Bytes::from_static(b"123"))
+                .await
+                .expect("second");
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("x-end", http::HeaderValue::from_static("done"));
+            writer.finish(Some(trailers)).await.expect("finish");
+        };
+        let read = async {
+            let response = response.receive().await.expect("response");
+            let body = response.into_body().collect().await.expect("body");
+            assert_eq!(body.bytes.as_ref(), b"a\0b123");
+        };
+        tokio::join!(send, read);
+    };
+    tokio::join!(exchange, serve);
+}
+
+#[tokio::test]
+async fn cumulative_body_limit_and_short_content_length_fail_closed() {
+    let limits = Limits::new(Duration::from_secs(5), 4096, 6).expect("limits");
+    let (server, addr, client) = endpoints(limits);
+    let (accept, connect) = tokio::join!(
+        server.accept(),
+        client.connect(addr, "localhost".parse().expect("authority"))
+    );
+    let _peer = accept.expect("server");
+    let mut session = connect.expect("session");
+    let request = Request::post("https://localhost/data")
+        .body(())
+        .expect("post");
+    let (mut tx, _rx) = session.open(request).await.expect("stream");
+    tx.write(Bytes::from_static(b"abcd")).await.expect("first");
+    assert!(tx.write(Bytes::from_static(b"efg")).await.is_err());
+    assert!(tx.finish(None).await.is_err());
+    let request = Request::post("https://localhost/short")
+        .header("content-length", "5")
+        .body(())
+        .expect("headers");
+    let (mut tx, _rx) = session.open(request).await.expect("stream");
+    tx.write(Bytes::from_static(b"abcd")).await.expect("first");
+    assert_eq!(
+        tx.finish(None).await.expect_err("short").kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+}
