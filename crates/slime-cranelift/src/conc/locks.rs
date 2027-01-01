@@ -15,7 +15,7 @@ pub(crate) extern "C" fn rt_lock_new(
         let lock = Lock::new(data, "mir_lock", Some(wake), Some(pool.ctx().wait_graph()), None);
         let id = host.sync.alloc_id();
         host.sync.locks.lock().unwrap_or_else(|e| e.into_inner()).insert(id, (lock, notify));
-        host.alloc_count += 1;
+        host.record_alloc(u64::from(elem_sz));
         if write_raw_u64(out, id) { 0 } else { TrapCode::Panic as u32 }
     })
     .unwrap_or(TrapCode::Panic as u32)

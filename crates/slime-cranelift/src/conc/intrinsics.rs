@@ -98,9 +98,11 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             emit_stub_check_status(self.fb, st);
         }
 
-        MirIntrinsic::ChanNew { .. } => {
+        MirIntrinsic::ChanNew { elem_ty } => {
+            let size = type_size_abi(self.mir_module, elem_ty)?;
+            let width = self.fb.ins().iconst(types::I32, i64::from(size));
             let cap = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
-            let st = self.call_helper(Helper::ChanNew, &[self.ctx_ptr, cap, self.ret_ptr])?;
+            let st = self.call_helper(Helper::ChanNew, &[self.ctx_ptr, cap, width, self.ret_ptr])?;
             emit_stub_check_status(self.fb, st);
         }
 

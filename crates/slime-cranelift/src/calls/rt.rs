@@ -297,7 +297,7 @@ pub(crate) extern "C" fn rt_shared_new(
             }
         }
         let id = host.sync.next_shared_id.fetch_add(1, Ordering::Relaxed);
-        host.alloc_count += 1;
+        host.record_alloc(u64::from(byte_len) + 16);
         host.sync
             .shared_cells
             .lock()
@@ -366,6 +366,12 @@ pub(crate) extern "C" fn rt_shared_get(
         } else {
             TrapCode::Panic as u32
         }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+pub(crate) extern "C" fn rt_heap_bytes(ctx: *mut JitContext, out: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        if write_raw_u64(out, host.alloc_bytes) { 0 } else { TrapCode::Panic as u32 }
     })
     .unwrap_or(TrapCode::Panic as u32)
 }
@@ -564,7 +570,7 @@ pub(crate) extern "C" fn rt_fat_alloc(
         }
         let id = host.next_fat_id;
         host.next_fat_id += 1;
-        host.alloc_count += 1;
+        host.record_alloc(u64::from(byte_len));
         let (sid, _) = host.shadow.register_heap(
             None,
             buf.as_mut_ptr() as usize,

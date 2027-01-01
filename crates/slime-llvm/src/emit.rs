@@ -48,7 +48,7 @@ pub(crate) use profile::mcr::{instrument_default_pool, mcr_bridge_c, mcr_record_
 pub(crate) use profile::recording_ir;
 pub(crate) use profile::record_sites;
 pub(crate) use runtime::allocator::{
-    emit_allocator, emit_native_allocator, emit_wasm32_libc_shims,
+    emit_allocator, emit_native_allocator, emit_wasm32_libc_shims, HeapObservers,
 };
 pub(crate) use runtime::slice_checks::emit_slice_check_helpers;
 pub(crate) use runtime::tables::{

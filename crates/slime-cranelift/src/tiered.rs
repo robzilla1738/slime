@@ -601,7 +601,14 @@ impl TieredSession {
             let Some(func) = self.module.functions.get(fid.index()) else {
                 return false;
             };
-            if func.extern_c.is_some() || func.intrinsic.is_some() {
+            // Allocation observers read counters explicitly synchronized at both
+            // boundaries. Other intrinsics may depend on VM-only state.
+            if func.extern_c.is_some()
+                || !matches!(
+                    func.intrinsic,
+                    None | Some(slime_mir::MirIntrinsic::HeapBytes | slime_mir::MirIntrinsic::HeapAllocs)
+                )
+            {
                 return false;
             }
             for bb in &func.blocks {
@@ -656,6 +663,7 @@ impl TieredSession {
                 .map_err(VmError::Runtime)?;
         }
         self.host.alloc_count = 0;
+        self.host.alloc_bytes = 0;
         self.host.free_count = 0;
         self.host.drop_count = 0;
         self.host.stdout.clear();
@@ -1160,6 +1168,7 @@ impl TieredSession {
                 .map_err(VmError::Runtime)?;
         }
         self.host.alloc_count = vm.alloc_count;
+        self.host.alloc_bytes = vm.alloc_bytes;
         self.host.free_count = vm.free_count;
         self.host.drop_count = vm.drop_count;
         self.host.stdout.clear();
@@ -1173,6 +1182,7 @@ impl TieredSession {
             }
         }
         vm.alloc_count = self.host.alloc_count;
+        vm.alloc_bytes = self.host.alloc_bytes;
         vm.free_count = self.host.free_count;
         vm.drop_count = self.host.drop_count;
         if !self.host.stdout.is_empty() {

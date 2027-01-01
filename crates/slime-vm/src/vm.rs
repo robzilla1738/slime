@@ -423,6 +423,8 @@ pub struct Vm<'m> {
     pub tick: u64,
     pub steps: u64,
     pub alloc_count: u64,
+    /// Sum of successful allocation requests in the current VM execution.
+    pub alloc_bytes: u64,
     pub free_count: u64,
     pub drop_count: u64,
     pub(crate) max_memory_bytes: u64,
@@ -483,6 +485,7 @@ impl<'m> Vm<'m> {
             tick: 0,
             steps: 0,
             alloc_count: 0,
+            alloc_bytes: 0,
             free_count: 0,
             drop_count: 0,
             max_memory_bytes: u64::MAX,
@@ -628,6 +631,7 @@ impl<'m> Vm<'m> {
     ) -> Result<Result<Value, ParkRequest>, VmError> {
         let (dst, next, span) = site;
         match intr {
+            MirIntrinsic::HeapBytes => Ok(Ok(Value::U64(self.alloc_bytes))),
             MirIntrinsic::HeapAllocs => Ok(Ok(Value::U64(self.alloc_count))),
             intr @ (MirIntrinsic::ExternCall { .. } | MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } | MirIntrinsic::FatPtrMake { .. } | MirIntrinsic::SharedClone { .. } | MirIntrinsic::SharedDrop { .. } | MirIntrinsic::SharedGet { .. } | MirIntrinsic::SharedNew { .. } | MirIntrinsic::SharedRefCount { .. } | MirIntrinsic::WeakClone { .. } | MirIntrinsic::WeakDowngrade { .. } | MirIntrinsic::WeakDrop { .. } | MirIntrinsic::WeakStrongCount { .. } | MirIntrinsic::WeakUpgrade { .. } | MirIntrinsic::WeakWeakCount { .. }) => self.exec_calls_intrinsic(intr, args, ret_is_ref, span, caps, tracer).map(Ok),
             intr @ (MirIntrinsic::AtomicBoolDrop | MirIntrinsic::AtomicBoolLoad | MirIntrinsic::AtomicBoolNew | MirIntrinsic::AtomicBoolStore | MirIntrinsic::AtomicBoolSwap | MirIntrinsic::AtomicU64CompareExchange | MirIntrinsic::AtomicU64Drop | MirIntrinsic::AtomicU64FetchAdd | MirIntrinsic::AtomicU64Load | MirIntrinsic::AtomicU64New | MirIntrinsic::AtomicU64Store | MirIntrinsic::ChanClose | MirIntrinsic::ChanDrop | MirIntrinsic::ChanNew { .. } | MirIntrinsic::ChanNewRendezvous { .. } | MirIntrinsic::ChanRecv { .. } | MirIntrinsic::ChanRecvState { .. } | MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSelectWait | MirIntrinsic::ChanSend { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::ChanStat | MirIntrinsic::ChanTryRecv { .. } | MirIntrinsic::ChanTrySendOwned { .. } | MirIntrinsic::LockAcquire | MirIntrinsic::LockDrop | MirIntrinsic::LockNew { .. } | MirIntrinsic::LockRelease | MirIntrinsic::LockWith { .. } | MirIntrinsic::NetWait { .. } | MirIntrinsic::ParForReduce { .. } | MirIntrinsic::TaskScopeCancel | MirIntrinsic::TaskScopeJoin | MirIntrinsic::TaskScopeNew | MirIntrinsic::TaskScopeRun { .. } | MirIntrinsic::TaskScopeSetDeadline | MirIntrinsic::TaskScopeSetLimit | MirIntrinsic::TaskScopeStat | MirIntrinsic::TaskSpawn { .. }) => self.exec_conc_intrinsic(intr, args, dst, next, span, caps, tracer),
@@ -1329,7 +1333,7 @@ impl<'m> Vm<'m> {
                     ));
                 }
                 self.charge_memory(total, span)?;
-                self.alloc_count += 1;
+                self.record_alloc(u64::from(n).saturating_mul(slime_mir::layout::allocation_width(self.module, ty).max(1)));
                 let init = if n <= 1 {
                     default_value(self.module, ty)
                 } else {
@@ -1516,3 +1520,11 @@ pub(crate) fn trap(code: TrapCode, msg: &str, span: Span) -> VmError {
 
 #[cfg(test)]
 mod tests;
+
+impl Vm<'_> {
+    /// Cumulative requests are independent of the live-memory quota.
+    pub(crate) fn record_alloc(&mut self, bytes: u64) {
+        self.alloc_count += 1;
+        self.alloc_bytes = self.alloc_bytes.saturating_add(bytes);
+    }
+}

@@ -178,7 +178,7 @@ pub(super) fn attach_chan_item(host: &mut JitHostState, mut item: ChanItem, dst_
     0
 }
 
-pub(crate) extern "C" fn rt_chan_new(ctx: *mut JitContext, cap: u64, out: *mut u8) -> u32 {
+pub(crate) extern "C" fn rt_chan_new(ctx: *mut JitContext, cap: u64, elem_sz: u32, out: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
         let pool = host.sync.pool();
         let (notify, wake) = WaitNotify::for_pool(pool);
@@ -193,7 +193,7 @@ pub(crate) extern "C" fn rt_chan_new(ctx: *mut JitContext, cap: u64, out: *mut u
         );
         let id = host.sync.alloc_id();
         host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).insert(id, (ch, notify));
-        host.alloc_count += 1;
+        host.record_alloc(cap.saturating_mul(u64::from(elem_sz)));
         if write_raw_u64(out, id) { 0 } else { TrapCode::Panic as u32 }
     })
     .unwrap_or(TrapCode::Panic as u32)

@@ -1,0 +1,34 @@
+// Return capacity observed after growing once across a non-power-of-two boundary.
+// Teardown must not refund bytes already allocated.
+fn observe(n:usize) -> u64 {
+    let start = heap_bytes()
+    let mut words:Vec<u64> = Vec.with_capacity(n)
+    let cap = words.capacity()
+    let initial = heap_bytes()
+    assert initial == start + 8u64 * cap.to_u64()
+    for i in 0usize..cap { words.push(i.to_u64()) }
+    assert words[cap-1usize] == (cap-1usize).to_u64()
+    assert heap_bytes() == initial
+    words.push(1234u64)
+    let after = heap_bytes()
+    let grown = words.capacity()
+    assert grown > cap
+    assert after == initial + grown.to_u64()*8u64
+    words.truncate(1usize)
+    words.clear()
+    assert heap_bytes() == after
+    after
+}
+
+pub fn observed_bytes() -> i32 {
+    let first = observe(257usize)
+    if first != heap_bytes() { return 1i32 }
+    let second = observe(37usize)
+    if second != heap_bytes() || second <= first { return 2i32 }
+    let mut bytes:Vec<u8> = Vec.with_capacity(1025usize)
+    let mark = heap_bytes()
+    if bytes.capacity() != 1025usize { return 3i32 }
+    bytes.push(14u8)
+    if heap_bytes() != mark || bytes[0usize] != 14u8 { return 4i32 }
+    (mark-second).to_i32()
+}

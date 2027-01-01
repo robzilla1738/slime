@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use slime_mir::{TrapCode, Type};
+use slime_mir::{layout::table_requested_bytes, TrapCode, Type};
 use slime_vm::{TableInstance, Value};
 
 use crate::layout::{
@@ -84,7 +84,7 @@ pub(crate) extern "C" fn rt_table_new(
         }
         host.next_table_handle += 1;
         if capacity > 0 {
-            host.alloc_count += 1;
+            host.record_alloc(table_requested_bytes(&host.module, table_id, capacity));
         }
         if !write_raw_u64(out_handle, id) {
             return err_code(TrapCode::Panic);
@@ -177,10 +177,11 @@ pub(crate) extern "C" fn rt_table_reserve(ctx: *mut JitContext, tbl_handle: u64,
                 Ok(grew) => {
                     if grew {
                         buf.charged_bytes = buf.charged_bytes.saturating_add(charged);
+                        let bytes = table_requested_bytes(&module, buf.table_id, buf.capacity);
+                        host.record_alloc(bytes);
                     } else {
                         host.memory_budget.release(charged);
                     }
-                    host.alloc_count += u64::from(grew);
                     ok()
                 }
                 Err(code) => {
@@ -214,10 +215,11 @@ pub(crate) extern "C" fn rt_table_reserve(ctx: *mut JitContext, tbl_handle: u64,
             Ok(grew) => {
                 if grew {
                     tbl.charged_bytes = tbl.charged_bytes.saturating_add(charged);
+                    let bytes = table_requested_bytes(&module, tbl.instance.table_id, tbl.instance.capacity);
+                    host.record_alloc(bytes);
                 } else {
                     host.memory_budget.release(charged);
                 }
-                host.alloc_count += u64::from(grew);
                 ok()
             }
             Err(code) => {
@@ -294,10 +296,11 @@ pub(crate) extern "C" fn rt_table_insert(
                 Ok(grew) => {
                     if grew {
                         buf.charged_bytes = buf.charged_bytes.saturating_add(charged);
+                        let bytes = table_requested_bytes(&module, buf.table_id, buf.capacity);
+                        host.record_alloc(bytes);
                     } else {
                         host.memory_budget.release(charged);
                     }
-                    host.alloc_count += u64::from(grew);
                     ok()
                 }
                 Err(code) => {
@@ -350,7 +353,8 @@ pub(crate) extern "C" fn rt_table_insert(
             Ok((h, did_alloc)) => {
                 if did_alloc {
                     tbl.charged_bytes = tbl.charged_bytes.saturating_add(charged);
-                    host.alloc_count += 1;
+                    let bytes = table_requested_bytes(&module, tbl.instance.table_id, tbl.instance.capacity);
+                    host.record_alloc(bytes);
                 } else {
                     host.memory_budget.release(charged);
                 }

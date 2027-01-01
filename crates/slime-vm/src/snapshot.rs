@@ -1023,6 +1023,7 @@ pub struct VmExecSnapshot {
     pub tick: u64,
     pub steps: u64,
     pub alloc_count: u64,
+    pub alloc_bytes: u64,
     pub free_count: u64,
     pub drop_count: u64,
     pub max_memory_bytes: u64,
@@ -1348,6 +1349,7 @@ impl<'m> crate::vm::Vm<'m> {
             tick: self.tick,
             steps: self.steps,
             alloc_count: self.alloc_count,
+            alloc_bytes: self.alloc_bytes,
             free_count: self.free_count,
             drop_count: self.drop_count,
             max_memory_bytes: self.max_memory_bytes,
@@ -1550,6 +1552,7 @@ impl<'m> crate::vm::Vm<'m> {
         vm.tick = snap.tick;
         vm.steps = snap.steps;
         vm.alloc_count = snap.alloc_count;
+        vm.alloc_bytes = snap.alloc_bytes;
         vm.free_count = snap.free_count;
         vm.drop_count = snap.drop_count;
         vm.max_memory_bytes = snap.max_memory_bytes;

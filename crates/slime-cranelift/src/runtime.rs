@@ -104,6 +104,8 @@ pub struct JitHostState {
     pub(crate) shadow: ShadowVerifier,
     /// Total heap/table allocation events observed (parity with `slime_vm::Vm`).
     pub alloc_count: u64,
+    /// Cumulative bytes requested for Slime payloads by this execution context.
+    pub alloc_bytes: u64,
     /// Total table/heap free events observed.
     pub free_count: u64,
     /// Total RAII drop events observed.
@@ -124,6 +126,12 @@ pub struct JitHostState {
 }
 
 impl JitHostState {
+    /// Count the entire successful request, independently of any live-memory budget.
+    pub(crate) fn record_alloc(&mut self, bytes: u64) {
+        self.alloc_count += 1;
+        self.alloc_bytes = self.alloc_bytes.saturating_add(bytes);
+    }
+
     /// Initializes host state and encoded global slots from `module` with shadow verification off.
     pub fn new(module: Arc<Module>) -> Result<Self, String> {
         Self::new_with_verify(module, false)
@@ -170,6 +178,7 @@ impl JitHostState {
             caps_slot: ScopedCapsSlot::default(),
             shadow: ShadowVerifier::new(verify_memory),
             alloc_count: 0,
+            alloc_bytes: 0,
             free_count: 0,
             drop_count: 0,
             stdout: String::new(),
@@ -810,6 +819,7 @@ impl JitHostState {
             ("slime_rt_shared_clone", crate::calls::rt::rt_shared_clone as *const u8),
             ("slime_rt_shared_get", crate::calls::rt::rt_shared_get as *const u8),
             ("slime_rt_heap_allocs", crate::calls::rt::rt_heap_allocs as *const u8),
+            ("slime_rt_heap_bytes", crate::calls::rt::rt_heap_bytes as *const u8),
             ("slime_rt_shared_rc", crate::calls::rt::rt_shared_rc as *const u8),
             ("slime_rt_shared_drop_take", crate::calls::rt::rt_shared_drop_take as *const u8),
             ("slime_rt_weak_downgrade", crate::calls::rt::rt_weak_downgrade as *const u8),

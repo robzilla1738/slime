@@ -20,13 +20,13 @@ impl<'m> Vm<'m> {
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) -> Result<Value, VmError> {
         match intr {
-            MirIntrinsic::SharedNew { shared_struct, .. } => {
+            MirIntrinsic::SharedNew { shared_struct, inner_ty } => {
                 let val = args
                     .pop()
                     .ok_or_else(|| VmError::Runtime("SharedNew expects 1 argument".into()))?;
                 let id = self.next_shared_id;
                 self.next_shared_id += 1;
-                self.alloc_count += 1;
+                self.record_alloc(layout::allocation_width(self.module, &inner_ty).saturating_add(16));
                 self.shared_cells
                     .insert(id, (Arc::new(AtomicU64::new(1)), Arc::new(AtomicU64::new(1)), Some(val)));
                 Ok(Value::Struct {
@@ -299,7 +299,7 @@ impl<'m> Vm<'m> {
                 } else if owned {
                     let hid = self.next_heap_id;
                     self.next_heap_id += 1;
-                    self.alloc_count += 1;
+                    self.record_alloc(layout::allocation_width(self.module, &data_ty));
                     self.heap_cells.insert(hid, val);
                     self.fat_cell_vtables.insert(hid, vtable);
                     hid

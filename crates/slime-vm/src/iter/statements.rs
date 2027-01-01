@@ -35,7 +35,10 @@ impl<'m> Vm<'m> {
                 }
                 let did_alloc = self.with_table_mut(frame_idx, table, *span, |t| t.reserve(n))?;
                 if did_alloc {
-                    self.alloc_count += 1;
+                    let bytes = self.with_table(frame_idx, table, *span, |t| {
+                        Ok(layout::table_requested_bytes(self.module, t.table_id, t.capacity))
+                    })?;
+                    self.record_alloc(bytes);
                 }
             }
 
@@ -165,7 +168,10 @@ impl<'m> Vm<'m> {
                 }
                 let did_alloc = self.with_columns_mut(frame_idx, columns, *span, |c| c.reserve(n))?;
                 if did_alloc {
-                    self.alloc_count += 1;
+                    let bytes = self.with_columns(frame_idx, columns, *span, |cols| {
+                        Ok(Self::columns_requested_bytes(self.module, cols))
+                    })?;
+                    self.record_alloc(bytes);
                 }
             }
 
@@ -195,7 +201,10 @@ impl<'m> Vm<'m> {
                 }
                 let did_alloc = self.with_columns_mut(frame_idx, columns, *span, |c| c.push(val))?;
                 if did_alloc {
-                    self.alloc_count += 1;
+                    let bytes = self.with_columns(frame_idx, columns, *span, |cols| {
+                        Ok(Self::columns_requested_bytes(self.module, cols))
+                    })?;
+                    self.record_alloc(bytes);
                 }
             }
 
