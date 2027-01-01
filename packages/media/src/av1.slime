@@ -137,7 +137,11 @@ const DC: usize = 1360usize
 const BASE_EOB: usize = 1378usize
 const BASE: usize = 1410usize
 const BR: usize = 1830usize
-const DEFAULT_CDF: [u32; 2040] = [
+const PALETTE_Y_SIZE: usize = 2040usize
+const PALETTE_Y_INDEX: usize = 2096usize
+const PALETTE_U_SIZE: usize = 2306usize
+const PALETTE_U_INDEX: usize = 2362usize
+const DEFAULT_CDF: [u32; 2572] = [
     19132u32, 25510u32, 30392u32, 32768u32, 0u32, 13928u32, 19855u32, 28540u32, 32768u32, 0u32, 12522u32, 23679u32,
     28629u32, 32768u32, 0u32, 9896u32, 18783u32, 25853u32, 32768u32, 0u32, 15597u32, 20929u32, 24571u32, 26706u32,
     27664u32, 28821u32, 29601u32, 30571u32, 31902u32, 32768u32, 0u32, 7925u32, 11043u32, 16785u32, 22470u32, 23971u32,
@@ -308,7 +312,53 @@ const DEFAULT_CDF: [u32; 2040] = [
     0u32, 19823u32, 26490u32, 29156u32, 32768u32, 0u32, 18890u32, 25929u32, 28932u32, 32768u32, 0u32, 15660u32,
     23491u32, 27433u32, 32768u32, 0u32, 12147u32, 19776u32, 24488u32, 32768u32, 0u32, 9728u32, 16774u32, 21649u32,
     32768u32, 0u32, 7919u32, 14277u32, 19066u32, 32768u32, 0u32, 5440u32, 10170u32, 14185u32, 32768u32, 0u32,
+    7952u32, 13000u32, 18149u32, 21478u32, 25527u32, 29241u32, 32768u32, 0u32, 7139u32, 11421u32, 16195u32, 19544u32,
+    23666u32, 28073u32, 32768u32, 0u32, 7788u32, 12741u32, 17325u32, 20500u32, 24315u32, 28530u32, 32768u32, 0u32,
+    8271u32, 14064u32, 18246u32, 21564u32, 25071u32, 28533u32, 32768u32, 0u32, 12725u32, 19180u32, 21863u32, 24839u32,
+    27535u32, 30120u32, 32768u32, 0u32, 9711u32, 14888u32, 16923u32, 21052u32, 25661u32, 27875u32, 32768u32, 0u32,
+    14940u32, 20797u32, 21678u32, 24186u32, 27033u32, 28999u32, 32768u32, 0u32, 28710u32, 32768u32, 0u32, 16384u32,
+    32768u32, 0u32, 10553u32, 32768u32, 0u32, 27036u32, 32768u32, 0u32, 31603u32, 32768u32, 0u32, 27877u32,
+    30490u32, 32768u32, 0u32, 11532u32, 25697u32, 32768u32, 0u32, 6544u32, 30234u32, 32768u32, 0u32, 23018u32,
+    28072u32, 32768u32, 0u32, 31915u32, 32385u32, 32768u32, 0u32, 25572u32, 28046u32, 30045u32, 32768u32, 0u32,
+    9478u32, 21590u32, 27256u32, 32768u32, 0u32, 7248u32, 26837u32, 29824u32, 32768u32, 0u32, 19167u32, 24486u32,
+    28349u32, 32768u32, 0u32, 31400u32, 31825u32, 32250u32, 32768u32, 0u32, 24779u32, 26955u32, 28576u32, 30282u32,
+    32768u32, 0u32, 8669u32, 20364u32, 24073u32, 28093u32, 32768u32, 0u32, 4255u32, 27565u32, 29377u32, 31067u32,
+    32768u32, 0u32, 19864u32, 23674u32, 26716u32, 29530u32, 32768u32, 0u32, 31646u32, 31893u32, 32147u32, 32426u32,
+    32768u32, 0u32, 23132u32, 25407u32, 26970u32, 28435u32, 30073u32, 32768u32, 0u32, 7443u32, 17242u32, 20717u32,
+    24762u32, 27982u32, 32768u32, 0u32, 6300u32, 24862u32, 26944u32, 28784u32, 30671u32, 32768u32, 0u32, 18916u32,
+    22895u32, 25267u32, 27435u32, 29652u32, 32768u32, 0u32, 31270u32, 31550u32, 31808u32, 32059u32, 32353u32, 32768u32,
+    0u32, 23105u32, 25199u32, 26464u32, 27684u32, 28931u32, 30318u32, 32768u32, 0u32, 6950u32, 15447u32, 18952u32,
+    22681u32, 25567u32, 28563u32, 32768u32, 0u32, 7560u32, 23474u32, 25490u32, 27203u32, 28921u32, 30708u32, 32768u32,
+    0u32, 18544u32, 22373u32, 24457u32, 26195u32, 28119u32, 30045u32, 32768u32, 0u32, 31198u32, 31451u32, 31670u32,
+    31882u32, 32123u32, 32391u32, 32768u32, 0u32, 21689u32, 23883u32, 25163u32, 26352u32, 27506u32, 28827u32, 30195u32,
+    32768u32, 0u32, 6892u32, 15385u32, 17840u32, 21606u32, 24287u32, 26753u32, 29204u32, 32768u32, 0u32, 5651u32,
+    23182u32, 25042u32, 26518u32, 27982u32, 29392u32, 30900u32, 32768u32, 0u32, 19349u32, 22578u32, 24418u32, 25994u32,
+    27524u32, 29031u32, 30448u32, 32768u32, 0u32, 31028u32, 31270u32, 31504u32, 31705u32, 31927u32, 32153u32, 32392u32,
+    32768u32, 0u32, 8713u32, 19979u32, 27128u32, 29609u32, 31331u32, 32272u32, 32768u32, 0u32, 5839u32, 15573u32,
+    23581u32, 26947u32, 29848u32, 31700u32, 32768u32, 0u32, 4426u32, 11260u32, 17999u32, 21483u32, 25863u32, 29430u32,
+    32768u32, 0u32, 3228u32, 9464u32, 14993u32, 18089u32, 22523u32, 27420u32, 32768u32, 0u32, 3768u32, 8886u32,
+    13091u32, 17852u32, 22495u32, 27207u32, 32768u32, 0u32, 2464u32, 8451u32, 12861u32, 21632u32, 25525u32, 28555u32,
+    32768u32, 0u32, 1269u32, 5435u32, 10433u32, 18963u32, 21700u32, 25865u32, 32768u32, 0u32, 29089u32, 32768u32,
+    0u32, 16384u32, 32768u32, 0u32, 8713u32, 32768u32, 0u32, 29257u32, 32768u32, 0u32, 31610u32, 32768u32,
+    0u32, 25257u32, 29145u32, 32768u32, 0u32, 12287u32, 27293u32, 32768u32, 0u32, 7033u32, 27960u32, 32768u32,
+    0u32, 20145u32, 25405u32, 32768u32, 0u32, 30608u32, 31639u32, 32768u32, 0u32, 24210u32, 27175u32, 29903u32,
+    32768u32, 0u32, 9888u32, 22386u32, 27214u32, 32768u32, 0u32, 5901u32, 26053u32, 29293u32, 32768u32, 0u32,
+    18318u32, 22152u32, 28333u32, 32768u32, 0u32, 30459u32, 31136u32, 31926u32, 32768u32, 0u32, 22980u32, 25479u32,
+    27781u32, 29986u32, 32768u32, 0u32, 8413u32, 21408u32, 24859u32, 28874u32, 32768u32, 0u32, 2257u32, 29449u32,
+    30594u32, 31598u32, 32768u32, 0u32, 19189u32, 21202u32, 25915u32, 28620u32, 32768u32, 0u32, 31844u32, 32044u32,
+    32281u32, 32518u32, 32768u32, 0u32, 22217u32, 24567u32, 26637u32, 28683u32, 30548u32, 32768u32, 0u32, 7307u32,
+    16406u32, 19636u32, 24632u32, 28424u32, 32768u32, 0u32, 4441u32, 25064u32, 26879u32, 28942u32, 30919u32, 32768u32,
+    0u32, 17210u32, 20528u32, 23319u32, 26750u32, 29582u32, 32768u32, 0u32, 30674u32, 30953u32, 31396u32, 31735u32,
+    32207u32, 32768u32, 0u32, 21239u32, 23168u32, 25044u32, 26962u32, 28705u32, 30506u32, 32768u32, 0u32, 6545u32,
+    15012u32, 18004u32, 21817u32, 25503u32, 28701u32, 32768u32, 0u32, 3448u32, 26295u32, 27437u32, 28704u32, 30126u32,
+    31442u32, 32768u32, 0u32, 15889u32, 18323u32, 21704u32, 24698u32, 26976u32, 29690u32, 32768u32, 0u32, 30988u32,
+    31204u32, 31479u32, 31734u32, 31983u32, 32325u32, 32768u32, 0u32, 21442u32, 23288u32, 24758u32, 26246u32, 27649u32,
+    28980u32, 30563u32, 32768u32, 0u32, 5863u32, 14933u32, 17552u32, 20668u32, 23683u32, 26411u32, 29273u32, 32768u32,
+    0u32, 3415u32, 25810u32, 26877u32, 27990u32, 29223u32, 30394u32, 31618u32, 32768u32, 0u32, 17965u32, 20084u32,
+    22232u32, 23974u32, 26274u32, 28402u32, 30390u32, 32768u32, 0u32, 31190u32, 31329u32, 31516u32, 31679u32, 31825u32,
+    32026u32, 32322u32, 32768u32, 0u32,
 ]
+
 
 fn min(a: usize, b: usize) -> usize { if a < b { a } else { b } }
 fn max(a: usize, b: usize) -> usize { if a > b { a } else { b } }
@@ -435,7 +485,7 @@ struct Entropy {
     pos: usize,
     value: u32,
     width: u32,
-    cdf: [u32; 2040],
+    cdf: [u32; 2572],
     adapt: bool,
     invalid: bool,
 }
@@ -533,10 +583,13 @@ struct Context {
     skip: usize,
     level: usize,
     sign: i32,
+    palette: Palette,
+    palette_u: Palette,
 }
 
 fn empty() -> Context {
-    Context { extent: 0usize, mode: 0usize, uv: 0usize, skip: 0usize, level: 0usize, sign: 0i32 }
+    Context { extent: 0usize, mode: 0usize, uv: 0usize, skip: 0usize, level: 0usize, sign: 0i32,
+              palette: no_palette(), palette_u: no_palette() }
 }
 
 fn zero_context(top: usize, left: usize, chroma: bool, single: bool) -> usize {
@@ -779,6 +832,125 @@ fn predict(top: [i32; 9], left: [i32; 9], has_top: bool, has_left: bool, mode: M
     pred
 }
 
+@copy
+struct Palette {
+    n: usize,
+    colors: [u8; 8],
+}
+
+fn no_palette() -> Palette { Palette { n: 0usize, colors: [0u8; 8] } }
+
+impl Entropy {
+    fn literals(mut self, data: [u8], bits: usize) -> usize {
+        let mut v = 0usize
+        for i in 0usize..bits {
+            v *= 2usize
+            if self.literal(data) { v += 1usize }
+        }
+        v
+    }
+
+    // Merge and deduplicate cached colors before decoding new deltas.
+    fn palette(mut self, data: [u8], row: usize, top: Palette, left: Palette, chroma: bool) -> Palette {
+        let mut p = no_palette()
+        let base = if chroma { PALETTE_U_SIZE } else { PALETTE_Y_SIZE }
+        p.n = 2usize + self.symbol(data, base + 8usize * row, 7usize)
+        let mut a = 0usize
+        let mut b = 0usize
+        let mut idx = 0usize
+        while idx < p.n && (a < top.n || b < left.n) {
+            let v = if b == left.n || (a < top.n && top.colors[a] <= left.colors[b]) {
+                top.colors[a]
+            } else { left.colors[b] }
+            while a < top.n && top.colors[a] == v { a += 1usize }
+            while b < left.n && left.colors[b] == v { b += 1usize }
+            if self.literal(data) { p.colors[idx] = v; idx += 1usize }
+        }
+        if idx < p.n {
+            p.colors[idx] = self.literals(data, 8usize).to_u8()
+            idx += 1usize
+        }
+        if idx < p.n {
+            let mut bits = 5usize + self.literals(data, 2usize)
+            let step = if chroma { 0usize } else { 1usize }
+            while idx < p.n {
+                let delta = step + self.literals(data, bits)
+                let value = min(255usize, p.colors[idx - 1usize].to_usize() + delta)
+                p.colors[idx] = value.to_u8()
+                let available = 256usize - value - step
+                while bits > 0usize && available <= (1usize << (bits - 1usize).to_u32()) { bits -= 1usize }
+                idx += 1usize
+            }
+        }
+        for i in 1usize..p.n {
+            let value = p.colors[i]
+            let mut j = i
+            while j > 0usize && p.colors[j - 1usize] > value {
+                p.colors[j] = p.colors[j - 1usize]
+                j -= 1usize
+            }
+            p.colors[j] = value
+        }
+        p
+    }
+
+    fn palette_v(mut self, data: [u8], n: usize) -> Palette {
+        let mut p = no_palette()
+        p.n = n
+        let delta = self.literal(data)
+        let bits = if delta { 4usize + self.literals(data, 2usize) } else { 8usize }
+        p.colors[0usize] = self.literals(data, 8usize).to_u8()
+        for i in 1usize..n {
+            let mut value = self.literals(data, bits)
+            if delta {
+                if value > 0usize && self.literal(data) { value = 256usize - value }
+                value = (value + p.colors[i - 1usize].to_usize()) % 256usize
+            }
+            p.colors[i] = value.to_u8()
+        }
+        p
+    }
+
+    // Diagonal traversal makes all three scored neighbors available. The
+    // first color uses non-symmetric coding, all others an adaptive rank.
+    fn color_map(mut self, data: [u8], n: usize, width: usize, height: usize, chroma: bool) -> Vec<u8> {
+        let bits = log2_size(n)
+        let cutoff = (2usize << bits.to_u32()) - n
+        let mut first = self.literals(data, bits)
+        if first >= cutoff { first = 2usize * first - cutoff + self.literals(data, 1usize) }
+        let mut pixels: Vec<u8> = Vec.with_capacity(width * height)
+        pixels.push(first.to_u8())
+        for i in 1usize..(width * height) { pixels.push(0u8) }
+        let offsets = [0usize,15usize,35usize,60usize,90usize,125usize,165usize]
+        let cdf = (if chroma { PALETTE_U_INDEX } else { PALETTE_Y_INDEX }) + offsets[n - 2usize]
+        let contexts = [0usize,0usize,0usize,0usize,0usize,4usize,3usize,2usize,1usize]
+        for diagonal in 1usize..(width + height - 1usize) {
+            let start = diagonal.saturating_sub(width - 1usize)
+            for y in start..min(diagonal + 1usize, height) {
+                let x = diagonal - y
+                let at = y * width + x
+                let mut scores = [0usize; 8]
+                if x > 0usize { scores[pixels[at - 1usize].to_usize()] += 2usize }
+                if y > 0usize { scores[pixels[at - width].to_usize()] += 2usize }
+                if x > 0usize && y > 0usize { scores[pixels[at - width - 1usize].to_usize()] += 1usize }
+                let mut order = [0usize,1usize,2usize,3usize,4usize,5usize,6usize,7usize]
+                for i in 1usize..n {
+                    let mut j = i
+                    while j > 0usize && scores[order[j - 1usize]] < scores[i] {
+                        order[j] = order[j - 1usize]
+                        j -= 1usize
+                    }
+                    order[j] = i
+                }
+                let hash = scores[order[0usize]] + 2usize * (scores[order[1usize]] + scores[order[2usize]])
+                let rank = self.symbol(data, cdf + contexts[hash] * (n + 1usize), n)
+                pixels[at] = order[rank].to_u8()
+            }
+        }
+        pixels
+    }
+}
+
 struct Plane {
     pixels: Vec<u8>,
     width: usize,
@@ -799,6 +971,15 @@ impl Plane {
         for i in 0usize..w { top.push(empty()) }
         for i in 0usize..h { left.push(empty()) }
         Plane { pixels: pixels, width: w, height: h, top: top, left: left, seen: seen }
+    }
+
+    fn paint(mut self, x: usize, y: usize, w: usize, h: usize, map: [u8], palette: Palette) {
+        for row in 0usize..h {
+            let base = (4usize * y + row) * 4usize * self.width + x * 4usize
+            for col in 0usize..w {
+                self.pixels[base + col] = palette.colors[map[row * w + col].to_usize()]
+            }
+        }
     }
 
     fn prediction(self, x: usize, y: usize, mode: Mode, enabled: bool) -> [i32; 16] {
@@ -844,8 +1025,16 @@ impl Plane {
                    mode: Mode, context: Context, enabled: bool, ac: [i32; 16]) {
         let mut ctx = context
         let residual = r.residual(data, p, self.top[x], self.left[y], bw * bh == 1usize, mut ctx)
-        let pred = self.prediction(x, y, mode, enabled)
+        let painted = if p == 0usize { ctx.palette.n != 0usize } else { ctx.palette_u.n != 0usize }
         let base = 16usize * self.width * y + x * 4usize
+        let mut pred = [0i32; 16]
+        if painted {
+            for k in 0usize..16usize {
+                pred[k] = self.pixels[base + k / 4usize * 4usize * self.width + k % 4usize].to_i32()
+            }
+        } else {
+            pred = self.prediction(x, y, mode, enabled)
+        }
         for k in 0usize..16usize {
             let delta = ac[k] * mode.alpha
             let cfl = if delta < 0i32 { -((32i32 - delta) >> 6u32) } else { (delta + 32i32) >> 6u32 }
@@ -922,16 +1111,38 @@ impl Tile {
                 v.alpha = alpha(mut self.r, data, signs % 3usize, signs / 3usize)
             }
         }
+        let mut palette_v = no_palette()
         if self.header.screen && size >= 3usize && max(bw, bh) <= 16usize {
             let row = log2_size(bw) + log2_size(bh) - 2usize
-            if (ctx.mode == 0usize && self.r.symbol(data, PALETTE_Y + 9usize * row, 2usize) != 0usize) ||
-               (chroma && ctx.uv == 0usize && self.r.symbol(data, PALETTE_UV, 2usize) != 0usize) {
-                return Err(media_err(.UnsupportedFeature, self.r.pos / 8usize, 1721u32))
+            let mut neighbors = 0usize
+            if top.palette.n != 0usize { neighbors += 1usize }
+            if left.palette.n != 0usize { neighbors += 1usize }
+            let upper = if y % 16usize == 0usize { empty() } else { top }
+            if ctx.mode == 0usize && self.r.symbol(data, PALETTE_Y + 9usize * row + 3usize * neighbors, 2usize) != 0usize {
+                ctx.palette = self.r.palette(data, row, upper.palette, left.palette, false)
+            }
+            let uv_base = if ctx.palette.n == 0usize { PALETTE_UV } else { PALETTE_UV + 3usize }
+            if chroma && ctx.uv == 0usize && self.r.symbol(data, uv_base, 2usize) != 0usize {
+                ctx.palette_u = self.r.palette(data, row, upper.palette_u, left.palette_u, true)
+                palette_v = self.r.palette_v(data, ctx.palette_u.n)
             }
         }
-        if self.seq.filter && ctx.mode == 0usize && max(bw, bh) <= 8usize &&
+        if self.seq.filter && ctx.mode == 0usize && ctx.palette.n == 0usize && max(bw, bh) <= 8usize &&
            self.r.symbol(data, FILTER + size * 3usize, 2usize) != 0usize {
             luma.filter = 1usize + self.r.symbol(data, FILTER_MODE, 5usize)
+        }
+        let width = 4usize * min(bw, self.y.width - x)
+        let height = 4usize * min(bh, self.y.height - y)
+        if ctx.palette.n != 0usize {
+            let map = self.r.color_map(data, ctx.palette.n, width, height, false)
+            self.y.paint(x, y, width, height, map.as_slice(), ctx.palette)
+        }
+        if ctx.palette_u.n != 0usize {
+            let w = max(4usize, width / sub)
+            let h = max(4usize, height / sub)
+            let map = self.r.color_map(data, ctx.palette_u.n, w, h, true)
+            self.u.paint(x / sub, y / sub, w, h, map.as_slice(), ctx.palette_u)
+            self.v.paint(x / sub, y / sub, w, h, map.as_slice(), palette_v)
         }
         for cy in 0usize..max(1usize, bh / 16usize) {
             for cx in 0usize..max(1usize, bw / 16usize) {
