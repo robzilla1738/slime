@@ -159,6 +159,23 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 None => this.builder.ins().iconst(this.ptr_ty, 0),
             };
             let status = match kind {
+                CoroSuspendKind::Scope(id) => {
+                    let [first, rest @ ..] = args.as_slice() else {
+                        return Err("missing task scope argument".into());
+                    };
+                    let (arg, _) = this.eval_operand_scalar(first, *span)?;
+                    let extra = if let Some(second) = rest.first() {
+                        this.eval_operand_scalar(second, *span)?.0
+                    } else {
+                        this.builder.ins().iconst(types::I64, 0)
+                    };
+                    let fid = this.builder.ins().iconst(types::I32, i64::from(id.0));
+                    let call = this.runtime_call(
+                        Helper::CoroPollScope,
+                        &[this.ctx_ptr, fid, arg, extra, sid_v, ret_addr],
+                    )?;
+                    this.builder.inst_results(call)[0]
+                }
                 CoroSuspendKind::LockWith(callback) => {
                     let (handle, _) = this.eval_operand_scalar(&args[0], *span)?;
                     let (extra, _) = this.eval_operand_scalar(&args[1], *span)?;

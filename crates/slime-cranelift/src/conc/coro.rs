@@ -1,10 +1,10 @@
 //! Stackless heap-frame coroutine analysis, layout, and runtime support for Cranelift JIT (`S04`).
 //!
 //! Zero `unsafe` code lives in this module. Eligible `TaskSpawn` (`discard: None`)
-//! roots and their transitive suspending callees calling `ChanRecvWait`, `ChanSendWait`, array-backed select or direct lock acquisition
+//! roots and their transitive suspending callees calling `ChanRecvWait`, `ChanSendWait`, array-backed select locks or nested scopes
 //! run directly on `slime-tasks`'s poll loop using compact heap-allocated [`CoroFrame`]s
 //! instead of `256 KiB` `mmap` OS fiber stacks. Unsupported shapes (indirect calls,
-//! unbounded select pointers, `NetWait`, `TaskScopeJoin`/`TaskScopeRun`,
+//! unbounded select pointers, `NetWait`,
 //! `ParForReduce`, `CapabilityCall`, `--jit-verify`, hot-swapped epochs) fall back cleanly
 //! to [`crate::trampoline::fiber::TaskFiber`].
 
@@ -50,6 +50,7 @@ pub(crate) enum CoroSuspendKind {
     Select { capacity: u32 },
     LockAcquire,
     LockWith(FuncId),
+    Scope(FuncId),
     CoroCall(FuncId),
 }
 
@@ -72,6 +73,7 @@ pub(crate) struct CoroTable {
 }
 
 pub(crate) enum PendingWait {
+    Join(u64),
     Callback(Box<super::locks::CallbackLease>),
     Select(Box<SelectWait>),
     Recv {
@@ -126,6 +128,7 @@ impl CoroFrame {
         }
         if let Some(wait) = self.wait.take() {
             match wait {
+                PendingWait::Join(_) => {}
                 PendingWait::Callback(lease) => drop(lease),
                 PendingWait::Select(wait) => drop(wait),
                 PendingWait::Recv { ch, tid, .. } => {
@@ -172,6 +175,8 @@ fn is_pollable_wait_intrinsic(intr: &MirIntrinsic) -> bool {
     matches!(
         intr,
         MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::LockAcquire
+            | MirIntrinsic::TaskScopeJoin | MirIntrinsic::TaskScopeRun { .. }
+            | MirIntrinsic::TaskSpawn { .. }
     )
 }
 
@@ -180,6 +185,11 @@ fn is_coro_safe_intrinsic(intr: &MirIntrinsic) -> bool {
         intr,
         MirIntrinsic::ChanRecvWait { .. }
             | MirIntrinsic::ChanSendWait { .. }
+            | MirIntrinsic::TaskScopeNew
+            | MirIntrinsic::TaskScopeSetLimit
+            | MirIntrinsic::TaskScopeSetDeadline
+            | MirIntrinsic::TaskScopeCancel
+            | MirIntrinsic::TaskScopeStat
             | MirIntrinsic::LockNew { .. }
             | MirIntrinsic::LockRelease
             | MirIntrinsic::LockDrop
@@ -327,25 +337,27 @@ impl CoroPlan {
 
         coro_fns.retain(|fid| !disqualified.contains(fid));
 
-        // Keep only `TaskSpawn { discard: None }` roots whose body is eligible and `param_count <= 1`.
+        // Static scope entries with cancellation hooks use the same
+        // discard path as a dynamic spawn with a discard function.
         let mut roots = BTreeSet::new();
-        for f in &module.functions {
-            if let Some(MirIntrinsic::TaskSpawn {
-                task_fn,
-                discard: None,
-                ..
-            }) = &f.intrinsic
+        let mut add_root = |id: FuncId| {
+            let tf = &module.functions[id.index()];
+            if coro_fns.contains(&id)
+                && tf.param_count <= 1
+                && tf.param_locals().first().is_none_or(|p| is_direct_arg_type(&p.ty))
             {
-                let tf = &module.functions[task_fn.index()];
-                if coro_fns.contains(task_fn)
-                    && tf.param_count <= 1
-                    && tf
-                        .param_locals()
-                        .first()
-                        .is_none_or(|p| is_direct_arg_type(&p.ty))
-                {
-                    roots.insert(*task_fn);
+                roots.insert(id);
+            }
+        };
+        for f in &module.functions {
+            match &f.intrinsic {
+                Some(MirIntrinsic::TaskSpawn { task_fn, discard: None, .. }) => add_root(*task_fn),
+                Some(MirIntrinsic::TaskScopeRun { tasks, on_cancel }) => {
+                    for &id in tasks.iter().skip(on_cancel.len()) {
+                        add_root(id);
+                    }
                 }
+                _ => {}
             }
         }
         if roots.is_empty() {
@@ -404,6 +416,8 @@ fn collect_suspend_blocks(
                 Some(MirIntrinsic::ChanRecvWait { .. }) => Some(CoroSuspendKind::ChanRecvWait),
                 Some(MirIntrinsic::ChanSendWait { .. }) => Some(CoroSuspendKind::ChanSendWait),
                 Some(MirIntrinsic::LockAcquire) => Some(CoroSuspendKind::LockAcquire),
+                Some(MirIntrinsic::TaskSpawn { .. } | MirIntrinsic::TaskScopeJoin
+                    | MirIntrinsic::TaskScopeRun { .. }) => Some(CoroSuspendKind::Scope(*cid)),
                 Some(MirIntrinsic::LockWith { callback, .. }) if coro_fns.contains(callback) => {
                     Some(CoroSuspendKind::LockWith(*callback))
                 }
@@ -696,7 +710,7 @@ fn compute_frame_layout(
         if matches!(
             kind,
             CoroSuspendKind::ChanRecvWait | CoroSuspendKind::ChanSendWait
-                | CoroSuspendKind::Select { .. } | CoroSuspendKind::LockAcquire | CoroSuspendKind::LockWith(_)
+                | CoroSuspendKind::Scope(_) | CoroSuspendKind::Select { .. } | CoroSuspendKind::LockAcquire | CoroSuspendKind::LockWith(_)
         ) {
             if let Terminator::Call { args, .. } = &func.blocks[bi].terminator {
                 for a in args {
