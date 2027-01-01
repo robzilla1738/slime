@@ -1648,6 +1648,37 @@ static slime_res_unit slime_fs_remove(slime_str path) {
 typedef struct { uint32_t bucket, order, aux; } slime_order_slot;
 typedef enum { SL_HASH, SL_DUP, SL_FREE } slime_order_action;
 typedef uint32_t (*slime_walk)(void *, slime_order_action, uint32_t);
+
+/* Empty buffers are valid moved-from values. Clear preserves capacity,
+ * while overwrites and scope exits release the backing after live elements. */
+#define SLIME_BUFFER_OWNER(T, CHILD)                                              \
+    static inline void T##_release_elements(T *buffer) {                          \
+        slime_walk visit = CHILD;                                                 \
+        if (visit) {                                                              \
+            for (size_t i = 0; i < buffer->len; ++i)                              \
+                visit(&buffer->ptr[i], SL_FREE, 0);                                \
+        }                                                                         \
+        buffer->len = 0;                                                          \
+    }                                                                             \
+    static inline void T##_drop(void **args) {                                    \
+        T *owner = args[0];                                                       \
+        T##_release_elements(owner);                                              \
+        free(owner->ptr);                                                         \
+        *owner = (T){0};                                                          \
+    }                                                                             \
+    static inline T T##_take(T *owner) {                                          \
+        T value = *owner;                                                         \
+        *owner = (T){0};                                                          \
+        return value;                                                             \
+    }                                                                             \
+    static inline void T##_replace(T *owner, T value) {                            \
+        T##_drop((void *[]){ owner });                                            \
+        *owner = value;                                                           \
+    }
+
+SLIME_BUFFER_OWNER(slime_string, NULL)
+SLIME_BUFFER_OWNER(slime_bytes_vec, NULL)
+
 typedef bool (*slime_same)(const void *, const void *);
 typedef struct {
     slime_order_slot *slots;
