@@ -1290,3 +1290,26 @@ test "within budget" {
     assert!(run.check_ok);
     assert_eq!(run.tests_failed, 1);
 }
+
+#[test]
+fn blood_record_update_preserves_base_once_and_respects_source_order() {
+    let dir = source_tree("updates", &[
+        ("package.blood", "Package { name: \"updates\", caps: [] }\n"),
+        ("update.blood", r#"namespace updates
+@derive(Copy)
+pub struct Point { pub x: i32 = 7, pub y: i32 = 30 }
+priv fn tick(mut n: i32) -> i32 { n += 1; n }
+priv fn make(mut n: i32) -> Point { Point { x: 9, y: tick(mut n) } }
+test "update" {
+    let n = 0
+    let p = Point { x: tick(mut n), ..make(mut n) }
+    assert n == 2
+    assert p.x == 1 && p.y == 2
+}
+"#),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
