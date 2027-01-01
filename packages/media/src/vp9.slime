@@ -575,6 +575,72 @@ pub fn decode_vp9_keyframe(data: [u8], limits: MediaLimits) -> Result<Vp9Video, 
     Ok(Vp9Video { width: hdr.width, height: hdr.height, frame_count: 1usize, pixels: state.pixels })
 }
 
+/// A single VP9 packet within a container. Offsets exclude the block
+/// metadata. A container can suppress display of a decoded reference.
+@copy
+pub struct Vp9Packet {
+    pub start: usize,
+    pub end: usize,
+    pub invisible: bool,
+}
+
+/// Decode a sequence of ordered packets sharing the same reference slots.
+/// All decoded frames, visible or not, count toward the caller's budgets.
+pub fn decode_vp9_packets(data: [u8], packets: [Vp9Packet], width: u32, height: u32,
+                          limits: MediaLimits) -> Result<Vp9Video, MediaError> {
+    if data.len() > limits.max_input_bytes || packets.len() > limits.max_frames || packets.len() > limits.max_chunks {
+        return Err(media_err(.LimitExceeded, 0usize, 1840u32))
+    }
+    let _ = validate_image_rgba_bytes(width, height, limits, 0usize)?
+    let w = width.to_usize()
+    let h = height.to_usize()
+    let stride = w * h + 2usize * ((w + 1usize) / 2usize) * ((h + 1usize) / 2usize)
+    if packets.len() > limits.max_output_bytes / stride { return Err(media_err(.LimitExceeded, 0usize, 1844u32)) }
+    let mut pos = 0usize
+    let mut visible = 0usize
+    for i in 0usize..packets.len() {
+        let packet = packets[i]
+        if packet.start < pos || packet.end <= packet.start || packet.end > data.len() {
+            return Err(media_err(.InvalidData, packet.start, 1855u32))
+        }
+        if !packet.invisible { visible += 1usize }
+        pos = packet.end
+    }
+    if visible == 0usize { return Err(media_err(.InvalidData, 0usize, 1856u32)) }
+    let mut state = stream(w, h)
+    state.pixels = Vec.with_capacity(stride * packets.len())
+    for i in 0usize..packets.len() {
+        let packet = packets[i]
+        let frame = data[packet.start..packet.end]
+        if frame.len() == 1usize && (frame[0usize] & 248u8) == 136u8 {
+            if i == 0usize { return Err(media_err(.InvalidHeader, packet.start, 1853u32)) }
+            let src = state.slots[(frame[0usize] & 7u8).to_usize()]
+            for k in 0usize..stride {
+                let value = state.pixels[src + k]
+                state.pixels.push(value)
+            }
+        } else {
+            let hdr = header(frame, limits, state)?
+            if hdr.width != w || hdr.height != h { return Err(media_err(.InvalidDimensions, packet.start, 1847u32)) }
+            append(frame, hdr, mut state)?
+        }
+    }
+    // Reference offsets are dead after the last packet. Compact only when
+    // necessary, moving each retained sample at most once, always forward.
+    if visible != packets.len() {
+        let mut dst = 0usize
+        for i in 0usize..packets.len() {
+            if packets[i].invisible { continue }
+            if dst != i * stride {
+                for k in 0usize..stride { state.pixels[dst + k] = state.pixels[i * stride + k] }
+            }
+            dst += stride
+        }
+        while state.pixels.len() > dst { let _ = state.pixels.pop() }
+    }
+    Ok(Vp9Video { width: w, height: h, frame_count: visible, pixels: state.pixels })
+}
+
 /// Fixed-resolution VP90 IVF. Each packet must be a single displayed frame.
 pub fn decode_vp9_ivf(data: [u8], limits: MediaLimits) -> Result<Vp9Video, MediaError> {
     if data.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1840u32)) }
@@ -585,44 +651,26 @@ pub fn decode_vp9_ivf(data: [u8], limits: MediaLimits) -> Result<Vp9Video, Media
     if read_u16_le(data, 4usize)? != 0u16 || read_u16_le(data, 6usize)? != 32u16 {
         return Err(media_err(.InvalidHeader, 4usize, 1843u32))
     }
-    let w = read_u16_le(data, 12usize)?.to_usize()
-    let h = read_u16_le(data, 14usize)?.to_usize()
-    let _ = validate_image_rgba_bytes(w.to_u32(), h.to_u32(), limits, 12usize)?
-    let stride = w * h + 2usize * ((w + 1usize) / 2usize) * ((h + 1usize) / 2usize)
+    let w = read_u16_le(data, 12usize)?.to_u32()
+    let h = read_u16_le(data, 14usize)?.to_u32()
     let expected = read_u32_le(data, 24usize)?
-    let mut count = 0usize
+    let mut packets: Vec<Vp9Packet> = Vec.new()
     let mut pos = 32usize
-    let mut state = stream(w, h)
     while pos < data.len() {
-        if count >= limits.max_frames || count >= limits.max_chunks || count >= limits.max_output_bytes / stride {
+        if packets.len() >= limits.max_frames || packets.len() >= limits.max_chunks {
             return Err(media_err(.LimitExceeded, pos, 1844u32))
         }
         if data.len() - pos < 12usize { return Err(media_err(.Truncated, pos, 1845u32)) }
         let n = read_u32_le(data, pos)?.to_usize()
         pos += 12usize
         if n > data.len() - pos { return Err(media_err(.Truncated, pos, 1846u32)) }
-        let frame = data[pos..(pos + n)]
-        if n == 1usize && (frame[0usize] & 248u8) == 136u8 {
-            if count == 0usize { return Err(media_err(.InvalidHeader, pos, 1853u32)) }
-            let src = state.slots[(frame[0usize] & 7u8).to_usize()]
-            for i in 0usize..stride {
-                let value = state.pixels[src + i]
-                state.pixels.push(value)
-            }
-            pos += n
-            count += 1usize
-            continue
-        }
-        let hdr = header(frame, limits, state)?
-        if hdr.width != w || hdr.height != h { return Err(media_err(.InvalidDimensions, pos, 1847u32)) }
-        append(frame, hdr, mut state)?
+        packets.push(Vp9Packet { start: pos, end: pos + n, invisible: false })
         pos += n
-        count += 1usize
     }
-    if count == 0usize || (expected != 0u32 && expected != 4294967295u32 && expected.to_usize() != count) {
+    if expected != 0u32 && expected != 4294967295u32 && expected.to_usize() != packets.len() {
         return Err(media_err(.InvalidData, pos, 1848u32))
     }
-    Ok(Vp9Video { width: w, height: h, frame_count: count, pixels: state.pixels })
+    decode_vp9_packets(data, packets.as_slice(), w, h, limits)
 }
 
 fn signed(v: i32) -> i32 { clip(v + 128i32) - 128i32 }

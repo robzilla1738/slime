@@ -17,7 +17,7 @@ use media.opus.{decode_opus_ogg, probe_opus_ogg}
 use media.h264.{decode_h264_idr, decode_h264_video}
 use media.vp8.{decode_vp8_ivf}
 use media.vp9.{decode_vp9_keyframe, decode_vp9_ivf}
-use media.video.{probe_mp4, probe_webm, probe_avi, decode_webm_vp8}
+use media.video.{probe_mp4, probe_webm, probe_avi, decode_webm_vp8, decode_webm_vp9}
 use media.deflate.{inflate_zlib_limited}
 
 fn err_name(k: MediaErrorKind) -> str {
@@ -536,8 +536,10 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if (cmd == "vp9-key" || cmd == "vp9-ivf") && Process.arg_count() >= 4u32 {
-        let result = if cmd == "vp9-key" { decode_vp9_keyframe(sl, lim) } else { decode_vp9_ivf(sl, lim) }
+    if (cmd == "vp9-key" || cmd == "vp9-ivf" || cmd == "webm-vp9") && Process.arg_count() >= 4u32 {
+        let result = if cmd == "vp9-key" { decode_vp9_keyframe(sl, lim) }
+                     else if cmd == "webm-vp9" { decode_webm_vp9(sl, lim) }
+                     else { decode_vp9_ivf(sl, lim) }
         match result {
             Ok(clip) => {
                 if !write_all_bytes(Process.arg(3u32), clip.pixels.as_slice()) { return 2i32 }

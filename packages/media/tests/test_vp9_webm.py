@@ -14,14 +14,14 @@ def element(kind, body):
     return bytes.fromhex(kind) + (0x4000 | len(body)).to_bytes(2, "big") + body
 
 
-def cluster(packets, flags=0, codec=b"V_VP9", width=134, protection=False):
+def cluster(packets, flags=0, codec=b"V_VP9", width=134, protection=False, hide=()):
     video = element("b0", bytes([width])) + element("ba", bytes([94]))
     entry = (element("d7", b"\x01") + element("83", b"\x01") + element("86", codec)
              + element("e0", video) + (element("6d80", b"") if protection else b""))
     tracks = element("1654ae6b", element("ae", entry))
     records = []
     for i, packet in enumerate(packets):
-        body = struct.pack(">BhB", 0x81, i*80, flags) + packet
+        body = struct.pack(">BhB", 0x81, i*80, flags | (8 if i in hide else 0)) + packet
         records.append(element("a0", element("a1", body)))
     # An unrecognized private element containing plausible block bytes is not a frame.
     private = element("ec", element("a3", b"\x81\x00\x00\x80junk"))
@@ -48,12 +48,18 @@ def test(cli, folder):
         assert result.returncode == 0, result
         assert (folder / "out.raw").read_bytes() == want
         assert run(cli, folder, data, "webm-vp8").returncode == 1
-    invalid = [stream[:-1], stream[:3], cluster(packets, flags=2), cluster(packets, width=132),
+    # Keep the first key and third picture as references only. The remaining
+    # predicted frames must be identical to the corresponding visible ones.
+    assert run(cli, folder, cluster(packets, hide=(0, 2)), "webm-vp9").returncode == 0
+    size = len(want)//6
+    reduced = want[size:2*size] + want[3*size:]
+    assert (folder / "out.raw").read_bytes() == reduced
+    invalid = [cluster(packets, flags=8), stream[:-1], stream[:3], cluster(packets, flags=2), cluster(packets, width=132),
                cluster(packets, codec=b"V_VP8"), cluster(packets, protection=True),
                cluster(packets[1:]), cluster(packets[:-1] + [b""])]
     for data in invalid:
         assert run(cli, folder, data, "webm-vp9").returncode == 1
-        assert (folder / "out.raw").read_bytes() == want
+        assert (folder / "out.raw").read_bytes() == reduced
 
 
 if __name__ == "__main__":
