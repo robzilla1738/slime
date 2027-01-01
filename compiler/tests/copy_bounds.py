@@ -99,6 +99,32 @@ class CopyBounds(unittest.TestCase):
                             self.assertGreater(run.returncode, 0)
                             self.assertIn("E0403", [d["code"] for d in diagnostics])
 
+    def test_overlapping_and_disjoint_fields(self):
+        program = """
+            struct Pair { x: i32, y: i32 }
+            fn set(mut x: i32, mut y: i32) {}
+            fn edit(mut x: Pair, mut y: i32) {}
+            fn f(mut p: Pair) { BODY }
+        """
+        self.check(program.replace("BODY", "set(mut p.x, mut p.y)"))
+        self.check(program.replace("BODY", "set(mut p.x, mut p.x)"), "E0405")
+        self.check(program.replace("BODY", "edit(mut p, mut p.y)"), "E0405")
+
+    def test_distinct_struct_fields(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            root = Path(work)
+            path = root / "main.slime"
+            for order in ("mod first\nmod second", "mod second\nmod first"):
+                path.write_text(order)
+                (root / "first.slime").write_text("struct Motion { x: [i32; 16] }")
+                (root / "second.slime").write_text("""
+                    struct Motion { x: i32 }
+                    fn value(m: Motion) -> i32 { m.x + 2i32 }
+                """)
+                run = subprocess.run([os.environ["Z03_SLIMEC"], "check", path],
+                                     capture_output=True, text=True, timeout=10)
+                self.assertEqual(run.returncode, 0, run.stdout)
+
     def test_grouped_super_import(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             root = Path(work)

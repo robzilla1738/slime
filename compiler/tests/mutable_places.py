@@ -16,6 +16,8 @@ class MutablePlaces(unittest.TestCase):
                 @copy
                 struct Cell { left: i32, right: i32 }
                 struct Row { items: [Cell; 2] }
+                struct Wrapper { cell: Cell }
+                fn set(mut x: i32, mut y: i32) { x = 11i32; y = 22i32 }
                 fn step(mut value: i32) -> i32 {
                     value += 5i32
                     value
@@ -68,6 +70,14 @@ class MutablePlaces(unittest.TestCase):
             println(row.items[1usize].left)
             println(row.items[0usize].right)
         """, "99\n9\n9\n6\n2\n")
+
+    def test_disjoint_nested_fields(self):
+        self.compare("""
+            let mut w = Wrapper { cell: Cell { left: 1i32, right: 2i32 } }
+            set(mut w.cell.left, mut w.cell.right)
+            println(w.cell.left)
+            println(w.cell.right)
+        """, "11\n22\n")
 
     def test_index_compound(self):
         self.compare("""
