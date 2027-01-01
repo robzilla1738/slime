@@ -1,0 +1,18 @@
+struct State { total: u64, tag: u64 }
+fn forward(mut s: State, scale: u64, op: fn(mut u64, u64) -> u64) -> u64 {
+    let first = op(mut s.total, scale)
+    let second = op(mut s.total, first)
+    first + second
+}
+pub fn main() -> i32 {
+    let mut s = State { total: 7u64, tag: 999u64 }
+    let value = forward(mut s, 3u64, |mut sum, n| {
+        let prev = sum
+        sum = sum * n
+        prev
+    })
+    if value != 28u64 {return 1}
+    if s.total != 147u64 {return 2}
+    if s.tag != 999u64 {return 3}
+    0
+}
