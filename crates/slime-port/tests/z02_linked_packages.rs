@@ -4060,3 +4060,31 @@ test "explicit trait name keeps a mutable receiver and fills accept different wi
     }
     check(SourceLang::Blood, &dir, 1, 3, 1);
 }
+
+#[test]
+fn blood_truncate_tail() {
+    let source = r#"namespace truncate_tail
+@overflow(wrap)
+pub fn discard(mut values:Vec<u64>, n:u64) {
+    values.truncate(values.len()-n)
+}
+test "truncate observes the original size before opening the mutable loan" {
+    let data=Vec.filled(4u64, 7u64)
+    discard(mut data,1u64)
+    assert data.len()==3u64
+    discard(mut data,3u64)
+    assert data.len()==0u64
+}
+"#;
+    let dir = source_tree(
+        "truncate_tail",
+        &[
+            ("package.blood", "Package { name: \"truncate_tail\", caps: [] }\n"),
+            ("truncate_tail.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
