@@ -252,6 +252,16 @@ int main(int argc, char **argv) {
     const uint8_t bad_ctl[2] = { 0x09, 0x00 };
     slime_runtime_record_net_write(7u, bad_ctl, sizeof(bad_ctl));
     slime_runtime_record_net_close(7u);
+    /* Coalesced HTTP 101 + WS binary frame in one write must still scan the WS frame. */
+    slime_runtime_record_net_accept(9u);
+    slime_runtime_record_net_read(9u, (const uint8_t *)req, strlen(req));
+    size_t rl = strlen(resp);
+    uint8_t coal[128];
+    memcpy(coal, resp, rl);
+    const uint8_t coal_tx[5] = { 0x82, 0x03, 7, 8, 9 };
+    memcpy(coal + rl, coal_tx, sizeof(coal_tx));
+    slime_runtime_record_net_write(9u, coal, rl + sizeof(coal_tx));
+    slime_runtime_record_net_close(9u);
     slime_runtime_record_finish();
     puts("W2G_Y05_OK");
     return 0;
@@ -285,4 +295,12 @@ int main(int argc, char **argv) {
     assert!(text.contains("\"opcode\":1"), "missing text frame opcode=1: {text}");
     assert!(text.contains("\"opcode\":2"), "missing binary frame opcode=2: {text}");
     assert!(text.contains("invalid_ws_rsv"), "missing invalid_ws_rsv gap: {text}");
+    assert!(
+        text.matches("\"opcode\":2").count() >= 2,
+        "coalesced 101+WS binary frame was dropped: {text}"
+    );
+    assert!(
+        !text.contains("ambiguous_response_framing"),
+        "coalesced 101+WS frame raised framing gap: {text}"
+    );
 }
