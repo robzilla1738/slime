@@ -90,7 +90,8 @@ impl Cabac {
             let value = if i < 148usize { INIT[table * 148usize + i] } else { INTER[i - 148usize] }
             let m = (value / 16u8).to_i32() * 5i32 - 45i32
             let n = (value % 16u8).to_i32() * 8i32 - 16i32
-            let raw = ((m * qp) >> 4u32) + n
+            let init = if qp < 0i32 { 0i32 } else { qp }
+            let raw = ((m * init) >> 4u32) + n
             let pre = if raw < 1i32 { 1i32 } else if raw > 126i32 { 126i32 } else { raw }
             states[i] = if pre < 64i32 { (2i32 * (63i32 - pre)).to_u8() }
                         else { (2i32 * (pre - 64i32) + 1i32).to_u8() }

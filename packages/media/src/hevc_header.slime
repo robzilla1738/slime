@@ -6,6 +6,8 @@ use super.hevc_transform.{Scaling, read_lists}
 
 @copy
 pub struct Sequence {
+    // bit_depth_luma_minus8 equals bit_depth_chroma_minus8.
+    pub extra: u32,
     pub id: u32,
     pub width: usize,
     pub height: usize,
@@ -356,7 +358,7 @@ pub fn sequence(mut b: Bits, video: u32, limits: MediaLimits, mut sets: Vec<Shor
     let luma_depth = b.ue()
     let chroma_depth = b.ue()
     let poc_bits = b.ue() + 4u32
-    if luma_depth != 0u32 || chroma_depth != 0u32 || poc_bits > 16u32 || !ordering(mut b, layers) {
+    if (luma_depth != 0u32 && luma_depth != 2u32) || chroma_depth != luma_depth || poc_bits > 16u32 || !ordering(mut b, layers) {
         return Err(media_err(.UnsupportedFeature, 0usize, 1944u32))
     }
     let min_cu = b.ue() + 3u32
@@ -393,15 +395,15 @@ pub fn sequence(mut b: Bits, video: u32, limits: MediaLimits, mut sets: Vec<Shor
     if (b.flag() && !vui(mut b)) || b.flag() || !b.finish() {
         return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1948u32))
     }
-    Ok(Sequence { slice_top: 0usize, id: sps, width: w.to_usize(), height: h.to_usize(), left: left.to_usize(), top: top.to_usize(),
+    Ok(Sequence { extra: luma_depth, slice_top: 0usize, id: sps, width: w.to_usize(), height: h.to_usize(), left: left.to_usize(), top: top.to_usize(),
                   visible_w: (w - left - right).to_usize(), visible_h: (h - top - bottom).to_usize(),
                   min_cu: min_cu.to_usize(), ctu: ctu.to_usize(), min_tu: min_tu.to_usize(), max_tu: max_tu.to_usize(),
                   temporal: temporal, poc_bits: poc_bits, amp: amp, inter_depth: inter.to_usize(),
                   depth: depth.to_usize(), sao: sao, strong: strong })
 }
 
-fn valid(qp: i32, cb: i32, cr: i32, beta: i32, tc: i32) -> bool {
-    qp >= 0i32 && qp <= 51i32 && cb >= -12i32 && cb <= 12i32 && cr >= -12i32 && cr <= 12i32 &&
+fn valid(extra: u32, qp: i32, cb: i32, cr: i32, beta: i32, tc: i32) -> bool {
+    qp >= -6i32 * extra.to_i32() && qp <= 51i32 && cb >= -12i32 && cb <= 12i32 && cr >= -12i32 && cr <= 12i32 &&
     beta >= -12i32 && beta <= 12i32 && tc >= -12i32 && tc <= 12i32
 }
 
@@ -441,7 +443,7 @@ pub fn params(mut b: Bits, seq: Sequence, enabled: bool, mut scaling: Vec<Scalin
         deblock = !b.flag()
         if deblock { beta = 2i32 * b.se(); tc = 2i32 * b.se() }
     }
-    if !valid(qp, cb, cr, beta, tc) { return Err(media_err(.InvalidHeader, b.pos / 8usize, 1952u32)) }
+    if !valid(seq.extra, qp, cb, cr, beta, tc) { return Err(media_err(.InvalidHeader, b.pos / 8usize, 1952u32)) }
     scaling.clear()
     if b.flag() {
         if !enabled { return Err(media_err(.InvalidHeader, b.pos / 8usize, 1946u32)) }
@@ -541,7 +543,7 @@ pub fn slice_header(mut b: Bits, seq: Sequence, params: Params, idr: bool, cra: 
             }
         }
     }
-    if !valid(p.qp, p.cb, p.cr, p.beta, p.tc) || !b.flag() { return Err(media_err(.InvalidHeader, b.pos / 8usize, 1956u32)) }
+    if !valid(seq.extra, p.qp, p.cb, p.cr, p.beta, p.tc) || !b.flag() { return Err(media_err(.InvalidHeader, b.pos / 8usize, 1956u32)) }
     while b.pos % 8usize != 0usize {
         if b.flag() { return Err(media_err(.InvalidHeader, b.pos / 8usize, 1957u32)) }
     }

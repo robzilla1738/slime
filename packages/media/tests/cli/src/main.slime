@@ -15,7 +15,7 @@ use media.wav.{decode_wav, probe_wav, encode_wav_pcm16}
 use media.flac.{decode_flac, probe_flac}
 use media.mp3.{decode_mp3, decode_mp3_gapless, probe_mp3}
 use media.opus.{decode_opus_ogg, decode_opus_chain, probe_opus_ogg}
-use media.hevc.{decode_hevc_video}
+use media.hevc.{decode_hevc_video, decode_hevc_main10, decode_mp4_hevc_main10, decode_mp4_hevc_main10_timed}
 use media.h264.{decode_h264_idr, decode_h264_video}
 use media.vp8.{decode_vp8_ivf}
 use media.vp9.{decode_vp9_keyframe, decode_vp9_ivf}
@@ -516,8 +516,11 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if (cmd == "hevc-video" || cmd == "mp4-hevc") && Process.arg_count() >= 4u32 {
-        let result = if cmd == "mp4-hevc" { decode_mp4_hevc(sl, lim) } else { decode_hevc_video(sl, lim) }
+    if (cmd == "hevc-video" || cmd == "mp4-hevc" || cmd == "hevc-main10" || cmd == "mp4-hevc-main10") && Process.arg_count() >= 4u32 {
+        let result = if cmd == "mp4-hevc" { decode_mp4_hevc(sl, lim) }
+                     else if cmd == "mp4-hevc-main10" { decode_mp4_hevc_main10(sl, lim) }
+                     else if cmd == "hevc-main10" { decode_hevc_main10(sl, lim) }
+                     else { decode_hevc_video(sl, lim) }
         match result {
             Ok(video) => {
                 if !write_all_bytes(Process.arg(3u32), video.pixels.as_slice()) { return 2i32 }
@@ -689,8 +692,10 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if cmd == "timed-hevc" && Process.arg_count() >= 4u32 {
-        match decode_mp4_hevc_timed(sl, lim) {
+    if (cmd == "timed-hevc" || cmd == "timed-hevc-main10") && Process.arg_count() >= 4u32 {
+        let result = if cmd == "timed-hevc-main10" { decode_mp4_hevc_main10_timed(sl, lim) }
+                     else { decode_mp4_hevc_timed(sl, lim) }
+        match result {
             Ok(result) => {
                 let (frames, times) = result
                 if !write_all_bytes(Process.arg(3u32), frames.pixels.as_slice()) { return 2i32 }

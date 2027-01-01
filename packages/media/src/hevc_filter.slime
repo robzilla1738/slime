@@ -1,7 +1,6 @@
 //! H.265 clause 8.7. Intra edges have boundary strength 2. Vertical edges
 //! precede horizontal edges, then adaptive offsets use the deblocked samples.
-use super.common.{alloc_zeroed_bytes}
-use super.hevc_intra.{Plane, clip8}
+use super.hevc_intra.{Plane}
 use super.hevc_cabac.{Cabac, SAO_MERGE, SAO_TYPE}
 
 use super.hevc_motion.{Cell}
@@ -35,7 +34,7 @@ fn samples(plane: Plane, at: usize, step: usize, before: bool) -> [i32; 4] {
     let mut values = [0i32; 4]
     for i in 0usize..4usize {
         let index = if before { at - (i + 1usize) * step } else { at + i * step }
-        values[i] = plane.pixels[index].to_i32()
+        values[i] = plane.read(index)
     }
     values
 }
@@ -60,9 +59,9 @@ fn secondary(p: [i32; 4], delta: i32, t: i32) -> i32 {
 }
 
 pub fn deblock(mut plane: Plane, e: Boundary, qp: i32, beta_qp: i32, color: bool) {
-    let t = threshold(qp + 2i32)
+    let t = threshold(qp + 2i32) << plane.extra
     if t == 0i32 || (!e.filter_p && !e.filter_q) { return }
-    let b = beta(beta_qp)
+    let b = beta(beta_qp) << plane.extra
     let step = if e.vertical { 1usize } else { plane.width }
     let stride = if e.vertical { plane.width } else { 1usize }
     let first = e.y * plane.width + e.x
@@ -104,8 +103,8 @@ pub fn deblock(mut plane: Plane, e: Boundary, qp: i32, beta_qp: i32, color: bool
             if extra_q { right[1usize] = secondary(q, right[0usize], t) }
         }
         for k in 0usize..3usize {
-            if e.filter_p { plane.pixels[at - (k + 1usize) * step] = clip8(p[k] + left[k]) }
-            if e.filter_q { plane.pixels[at + k * step] = clip8(q[k] + right[k]) }
+            if e.filter_p { plane.write(at - (k + 1usize) * step, p[k] + left[k]) }
+            if e.filter_q { plane.write(at + k * step, q[k] + right[k]) }
         }
     }
 }
@@ -134,7 +133,7 @@ pub struct Offsets {
     v: Offset,
 }
 
-fn offset(mut r: Cabac, enabled: bool, shared: Option<Offset>) -> Offset {
+fn offset(mut r: Cabac, enabled: bool, shared: Option<Offset>, limit: i32) -> Offset {
     let mut out = Offset { kind: 0usize, start: 0usize, values: [0i32; 4] }
     if !enabled { return out }
     if let Some(other) = shared {
@@ -146,7 +145,7 @@ fn offset(mut r: Cabac, enabled: bool, shared: Option<Offset>) -> Offset {
     if out.kind == 0usize { return out }
     for i in 0usize..4usize {
         let mut value = 0i32
-        while value < 7i32 && r.bypass() { value += 1i32 }
+        while value < limit && r.bypass() { value += 1i32 }
         out.values[i] = value
     }
     if out.kind == 1usize {
@@ -162,31 +161,32 @@ fn offset(mut r: Cabac, enabled: bool, shared: Option<Offset>) -> Offset {
     out
 }
 
-pub fn read_offsets(mut r: Cabac, previous: [Offsets], cols: usize, luma: bool, color: bool) -> Offsets {
+pub fn read_offsets(mut r: Cabac, previous: [Offsets], cols: usize, luma: bool, color: bool, extra: u32) -> Offsets {
     let i = previous.len()
     if (luma || color) && i % cols != 0usize && r.bin(SAO_MERGE) { return previous[i - 1usize] }
     if (luma || color) && i >= cols && r.bin(SAO_MERGE) { return previous[i - cols] }
-    let y = offset(mut r, luma, None)
-    let u = offset(mut r, color, None)
-    let v = offset(mut r, color, Some(u))
+    let limit = (8i32 << extra) - 1i32
+    let y = offset(mut r, luma, None, limit)
+    let u = offset(mut r, color, None, limit)
+    let v = offset(mut r, color, Some(u), limit)
     Offsets { y: y, u: u, v: v }
 }
 
 fn sign(v: i32) -> i32 { if v > 0i32 { 1i32 } else if v < 0i32 { -1i32 } else { 0i32 } }
 
-fn adjust(plane: Plane, saved: [u8], x: usize, y: usize, a: Offset, vertical: bool) -> u8 {
+fn adjust(plane: Plane, saved: [i32], x: usize, y: usize, a: Offset, vertical: bool) -> i32 {
     let w = plane.width
     let row = (y % 2usize) * w
     let value = saved[row + x]
     let mut index = 0usize
     if a.kind == 1usize {
-        index = (value.to_usize() / 8usize + 32usize - a.start) % 32usize
+        index = ((value >> (3u32 + plane.extra)).to_usize() + 32usize - a.start) % 32usize
         if index >= 4usize { return value }
     } else if a.kind == 2usize {
         if a.start != 1usize && (x == 0usize || x + 1usize == w) { return value }
         if a.start != 0usize && !vertical { return value }
-        let mut p = 0u8
-        let mut q = 0u8
+        let mut p = 0i32
+        let mut q = 0i32
         if a.start == 0usize {
             p = saved[row + x - 1usize]
             q = saved[row + x + 1usize]
@@ -194,19 +194,20 @@ fn adjust(plane: Plane, saved: [u8], x: usize, y: usize, a: Offset, vertical: bo
             let left = if a.start == 1usize { x } else if a.start == 2usize { x - 1usize } else { x + 1usize }
             let right = x * 2usize - left
             p = saved[w - row + left]
-            q = plane.pixels[(y + 1usize) * w + right]
+            q = plane.read((y + 1usize) * w + right)
         }
-        let category = sign(value.to_i32() - p.to_i32()) + sign(value.to_i32() - q.to_i32())
+        let category = sign(value - p) + sign(value - q)
         if category == 0i32 { return value }
         index = if category < 0i32 { (category + 2i32).to_usize() } else { (category + 1i32).to_usize() }
     } else { return value }
-    clip8(value.to_i32() + a.values[index])
+    value + a.values[index]
 }
 
 // Keep only two rows of pre-offset samples. The row below has not yet
 // been modified. Classifying against filtered neighbors causes visible drift.
 pub fn apply_offsets(mut plane: Plane, grid: [Cell], offsets: [Offsets], rows: [FilterRow], n: usize, component: usize) {
-    let mut saved = alloc_zeroed_bytes(plane.width * 2usize)
+    let mut saved: Vec<i32> = Vec.new()
+    for i in 0usize..(plane.width * 2usize) { saved.push(0i32) }
     let cols = (plane.width + n - 1usize) / n
     let step = if component == 0usize { 4usize } else { 2usize }
     for y in 0usize..plane.height {
@@ -214,13 +215,13 @@ pub fn apply_offsets(mut plane: Plane, grid: [Cell], offsets: [Offsets], rows: [
         let below = y + 1usize < plane.height && ((y + 1usize) % n != 0usize || rows[(y + 1usize) / n].above)
         let pos = y * plane.width
         let row = (y % 2usize) * plane.width
-        for x in 0usize..plane.width { saved[row + x] = plane.pixels[pos + x] }
+        for x in 0usize..plane.width { saved[row + x] = plane.read(pos + x) }
         for x in 0usize..plane.width {
             if grid[y / step * (plane.width / step) + x / step].bypass { continue }
             let set = offsets[y / n * cols + x / n]
             let item = if component == 0usize { set.y } else if component == 1usize { set.u } else { set.v }
             let value = adjust(plane, saved.as_slice(), x, y, item, above && below)
-            plane.pixels[pos + x] = value
+            plane.write(pos + x, value)
         }
     }
 }
