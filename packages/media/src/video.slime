@@ -8,11 +8,11 @@
 pub use super.avi.{decode_avi_video}
 pub use super.hevc.{decode_mp4_hevc, decode_mp4_hevc_timed, decode_mp4_hevc_main10, decode_mp4_hevc_main10_timed}
 pub use super.h264.{decode_mp4_h264, decode_mp4_h264_timed}
-pub use super.av1.{decode_mp4_av1, decode_mp4_av1_timed}
+pub use super.av1.{decode_mp4_av1, decode_mp4_av1_timed, decode_mp4_av1_main10, decode_mp4_av1_main10_timed}
 pub use super.mp4.{Mp4FrameTime, Mp4Timeline, Mp4Edit, Mp4Codec, Mp4MovieClock, mp4_movie_clock}
 use super.mp4.{mp4_box}
 use super.opus.{OpusPacket, decode_opus_packets}
-use super.av1.{Av1Packet, Av1Still, decode_av1_packets}
+use super.av1.{Av1Packet, Av1Still, decode_av1_packets, decode_av1_packets10}
 use super.vp9.{Vp9Packet, Vp9Video, decode_vp9_packets}
 use super.vp8.{Vp8Packet, Vp8Video, decode_vp8_packets}
 
@@ -592,8 +592,18 @@ pub fn decode_webm_vp9(data: [u8], limits: MediaLimits) -> Result<Vp9Video, Medi
 /// Decode WebM V_AV1 keyframes with the mandatory configuration record.
 /// The record may carry the sequence in place of per-block sequence headers.
 pub fn decode_webm_av1(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
+    webm_av1_depth(data, limits, false)
+}
+
+/// Return 10-bit WebM AV1 pictures as packed little-endian Y, U and V words.
+pub fn decode_webm_av1_main10(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
+    webm_av1_depth(data, limits, true)
+}
+
+fn webm_av1_depth(data: [u8], limits: MediaLimits, high: bool) -> Result<Vec<Av1Still>, MediaError> {
     let (track, packets) = webm_packets(data, limits, AV1)?
     if track.private.is_none() { return Err(media_err(.InvalidHeader, 0usize, 1270u32)) }
+    if high { return decode_av1_packets10(data, packets.av1.as_slice(), track.width, track.height, track.private, limits) }
     decode_av1_packets(data, packets.av1.as_slice(), track.width, track.height, track.private, limits)
 }
 

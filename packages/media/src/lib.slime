@@ -28,6 +28,7 @@ mod hevc_intra
 mod hevc_header
 mod hevc_filter
 pub mod hevc
+mod av1_samples
 mod av1_tables
 mod av1_transform
 mod av1_inter_tables

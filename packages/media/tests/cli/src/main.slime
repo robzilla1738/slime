@@ -6,7 +6,7 @@ use media.{MediaLimits, MediaError, MediaErrorKind, MediaFormat, ImageRgba, Audi
 use media.png.{decode_apng, decode_png, probe_png, encode_png_rgba}
 use media.jpeg.{decode_jpeg, decode_jpeg_with_gpu, probe_jpeg}
 use media.webp.{decode_webp, decode_webp_animation, probe_webp}
-use media.av1.{decode_av1_still, decode_av1_video, decode_av1_ivf}
+use media.av1.{decode_av1_ivf10, decode_mp4_av1_main10, decode_mp4_av1_main10_timed, decode_av1_main10, decode_av1_still, decode_av1_video, decode_av1_ivf}
 use media.avif.{decode_avif, decode_avif_animation, probe_avif}
 use media.svg.{render_svg}
 use media.opentype.{probe_font, shape_text, layout_text, read_glyph_outline, rasterize_glyph_outline, apply_gsub_single, apply_gsub_ligature, gpos_pair_adjust}
@@ -19,7 +19,7 @@ use media.hevc.{decode_hevc_video, decode_hevc_main10, decode_mp4_hevc_main10, d
 use media.h264.{decode_h264_idr, decode_h264_video}
 use media.vp8.{decode_vp8_ivf}
 use media.vp9.{decode_vp9_keyframe, decode_vp9_ivf}
-use media.video.{Mp4Timeline, mp4_movie_clock, decode_mp4_h264_timed, decode_mp4_av1_timed, decode_mp4_hevc_timed,
+use media.video.{decode_webm_av1_main10, Mp4Timeline, mp4_movie_clock, decode_mp4_h264_timed, decode_mp4_av1_timed, decode_mp4_hevc_timed,
                  decode_avi_video, decode_webm_opus, decode_mp4_hevc, decode_mp4_av1, decode_mp4_h264, probe_mp4, probe_webm, probe_avi, decode_webm_vp8, decode_webm_vp9, decode_webm_av1}
 use media.deflate.{inflate_zlib_limited}
 
@@ -705,8 +705,10 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if cmd == "timed-av1" && Process.arg_count() >= 4u32 {
-        match decode_mp4_av1_timed(sl, lim) {
+    if (cmd == "timed-av1" || cmd == "timed-av1-main10") && Process.arg_count() >= 4u32 {
+        let result = if cmd == "timed-av1-main10" { decode_mp4_av1_main10_timed(sl, lim) }
+                     else { decode_mp4_av1_timed(sl, lim) }
+        match result {
             Ok(result) => {
                 let (frames, times) = result
                 let mut raw: Vec<u8> = Vec.new()
@@ -720,8 +722,13 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if (cmd == "av1-video" || cmd == "av1-ivf" || cmd == "webm-av1" || cmd == "mp4-av1") && Process.arg_count() >= 4u32 {
-        let result = if cmd == "av1-ivf" { decode_av1_ivf(sl, lim) }
+    if (cmd == "av1-video" || cmd == "av1-main10" || cmd == "av1-ivf" || cmd == "webm-av1" || cmd == "mp4-av1" ||
+        cmd == "av1-ivf-main10" || cmd == "webm-av1-main10" || cmd == "mp4-av1-main10") && Process.arg_count() >= 4u32 {
+        let result = if cmd == "av1-main10" { decode_av1_main10(sl, lim) }
+                     else if cmd == "av1-ivf-main10" { decode_av1_ivf10(sl, lim) }
+                     else if cmd == "mp4-av1-main10" { decode_mp4_av1_main10(sl, lim) }
+                     else if cmd == "webm-av1-main10" { decode_webm_av1_main10(sl, lim) }
+                     else if cmd == "av1-ivf" { decode_av1_ivf(sl, lim) }
                      else if cmd == "mp4-av1" { decode_mp4_av1(sl, lim) }
                      else if cmd == "webm-av1" { decode_webm_av1(sl, lim) }
                      else { decode_av1_video(sl, lim) }

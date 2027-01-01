@@ -1,0 +1,22 @@
+//! Plane positions count samples. The backing bytes stay packed at
+//! the sequence depth, including snapshots and motion references.
+pub fn sample_size(extra: u32) -> usize { if extra == 0u32 { 1usize } else { 2usize } }
+
+pub fn pixel_clip(value: i32, extra: u32) -> i32 {
+    let limit = (256i32 << extra) - 1i32
+    if value > limit { limit } else if value < 0i32 { 0i32 } else { value }
+}
+
+pub fn read_sample(src: [u8], pos: usize, extra: u32) -> i32 {
+    if extra == 0u32 { return src[pos].to_i32() }
+    src[pos * 2usize].to_i32() + (src[pos * 2usize + 1usize].to_i32() << 8u32)
+}
+
+pub fn store_sample(mut dst: Vec<u8>, pos: usize, value: i32, extra: u32) {
+    let sample = pixel_clip(value, extra)
+    if extra == 0u32 { dst[pos] = sample.to_u8() }
+    else {
+        dst[pos * 2usize] = (sample & 255i32).to_u8()
+        dst[pos * 2usize + 1usize] = (sample >> 8u32).to_u8()
+    }
+}
