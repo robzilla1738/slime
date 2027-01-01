@@ -650,10 +650,15 @@ impl BloodCtx<'_> {
                 ));
             }
         }
-        if matches!(method, "write_spare_u8" | "write_zeroed_u8")
+        if let ("push_bytes", [src]) = (method,args) {
+            if self.infer_expr_type(receiver).as_deref()==Some("_BloodSpareWriter") {
+                return Some(format!("{}.push_bytes({})",self.render_expr(receiver,None),self.render_expr(&src.2,Some("[u8]"))));
+            }
+        }
+        if matches!(method, "write_spare" | "write_spare_u8" | "write_zeroed_u8")
             && self.infer_expr_type(receiver).as_deref() == Some("Vec<u8>")
         {
-            return if method == "write_spare_u8" {
+            return if matches!(method, "write_spare" | "write_spare_u8") {
                 self.write_spare(receiver, args)
             } else {
                 self.write_zeroed(receiver, args, false)
