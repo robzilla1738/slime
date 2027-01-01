@@ -4807,3 +4807,25 @@ test "parallel rows preserve source order and nested ownership through the join"
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_pool_requires_a_manifest_grant() {
+    let shared = r#"namespace ungranted
+pub fn rows(xs:[u64])->Vec<u64> {
+    provide { std.tasks.PoolTasks } {
+        std.tasks.par_map<u64,u64>(xs,{ n:u64 => n+1u64 })
+    }
+}
+"#;
+    for (name,manifest) in [
+        ("absent", r#"Package { name:"absent", caps: [] }"#),
+        ("quoted", r#"Package { name:"quoted", description:"caps:[.Scheduler]", caps:[] }"#),
+        ("testing", r#"Package { name:"testing", caps:[], test_caps:[.Scheduler] }"#),
+        ("nested", r#"Package { name:"nested", metadata: Extra {caps:[.Scheduler]}, caps:[] }"#),
+    ] {
+        let source=source_tree(name,&[("package.blood",manifest),("rows.blood",shared)]);
+        let problem=port_package(SourceLang::Blood,&source,&source.with_extension("out"),&PortOptions::default())
+            .expect_err("cannot build a task pool without a package grant");
+        assert!(problem.to_string().contains("Scheduler"),"{problem}");
+    }
+}
