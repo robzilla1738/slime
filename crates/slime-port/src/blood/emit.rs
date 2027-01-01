@@ -1300,6 +1300,9 @@ impl BloodCtx<'_> {
                     if self.bind_receiver_view(&id,init) || self.bind_index_loan(&id, init, *line) || self.bind_range_choice(&id, init, *line) { return; }
                     if let Expr::Array(values,_) = init {
                         if let Some(annotation @ TypeExpr::Array(elem,_)) = ty {
+                            if let TypeExpr::Tuple(cols)=elem.as_ref() {
+                                if self.bind_tuple_text(&id,annotation,cols,values) { return; }
+                            }
                             if matches!(elem.as_ref(),TypeExpr::Slice(_)) && self.bind_slice_row(&id,annotation,elem,values) {return;}
                         }
                         if ty.is_none() && !self.mut_locals.contains(&id) {
@@ -2007,13 +2010,15 @@ impl BloodCtx<'_> {
                     Some(Stmt::Expr(expr)) => self.infer_expr_type(expr),
                     _ => None,
                 };
-                ty.or_else(|| match else_body.as_deref()? {
+                if ty.is_some() && ty.as_deref()!=Some("str") { return ty; }
+                let other = else_body.as_deref().and_then(|arm| match arm {
                     Expr::Block(stmts, _) => match stmts.last()? {
                         Stmt::Expr(value) => self.infer_expr_type(value),
                         _ => None,
                     },
                     other => self.infer_expr_type(other),
-                })
+                });
+                if matches!(other.as_deref(),Some("String"|"_BloodText")) {other} else {ty.or(other)}
             },
             Expr::Char(_, _) => Some("u8".to_owned()),
             Expr::Field(base, field, _) => {
@@ -3044,6 +3049,10 @@ impl BloodCtx<'_> {
                     self.bind_record_fields(pat,ty.as_deref(),&mut scope);
                 }
                 self.local_types.push(scope);
+                let text_owner = if expected_ty.is_none() && else_body.is_some() {
+                    self.infer_expr_type(expr).filter(|ty| matches!(ty.as_str(), "String" | "_BloodText"))
+                } else {None};
+                let expected_ty=expected_ty.or(text_owner.as_deref());
                 let t = self.render_block_with_type(then_body, expected_ty);
                 self.local_types.pop();
                 match else_body {

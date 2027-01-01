@@ -3,6 +3,41 @@
 use super::{BloodCtx, Expr};
 
 impl BloodCtx<'_> {
+    // Array tuples can hold text views whose interpolation buffers
+    // outlive a single element expression. Preserve column evaluation order.
+    pub(super) fn bind_tuple_text(&mut self,id:&str,annotation:&super::TypeExpr,cols:&[super::TypeExpr],values:&[Expr])->bool {
+        let types=cols.iter().map(|t|self.fmt_type(t)).collect::<Vec<_>>();
+        let owned = |value:&Expr, ty:&str| ty=="str" && matches!(self.infer_expr_type(value).as_deref(),Some("String"|"_BloodText"));
+        if !values.iter().all(|v|matches!(v,Expr::Tuple(row,_) if row.len()==cols.len())) ||
+           !values.iter().any(|v|matches!(v,Expr::Tuple(row,_) if row.iter().zip(&types).any(|(v,t)|owned(v,t)))) {
+            return false;
+        }
+        let mut rows=Vec::new();
+        for (i,row) in values.iter().enumerate() {
+            let Expr::Tuple(values,_)=row else {unreachable!()};
+            let mut fields=Vec::new();
+            for (j,(value,ty)) in values.iter().zip(&types).enumerate(){
+                let mut slot=format!("_blood_cell_{id}_{i}_{j}");
+                while self.lookup_type(&slot).is_some(){slot.push('_')}
+                if ty=="str" && matches!(self.infer_expr_type(value).as_deref(),Some("String"|"_BloodText")) && !matches!(value,Expr::Ident(..)|Expr::Field(..)|Expr::Index(..)) {
+                    let init=self.render_expr(value,None);
+                    self.em.writeln(&format!("let {slot} = {init}"));
+                    fields.push(format!("{slot}.as_str()"));
+                } else {
+                    let init=self.render_expr(value,Some(ty));
+                    self.em.writeln(&format!("let {slot}: {ty} = {init}"));
+                    fields.push(slot);
+                }
+            }
+            rows.push(format!("({})",fields.join(", ")));
+        }
+        let declared=self.fmt_type(annotation);
+        let kw=if self.mut_locals.contains(id){"mut "}else{""};
+        self.em.writeln(&format!("let {kw}{id}: {declared} = [{}]",rows.join(", ")));
+        self.bind_local(id,declared);
+        true
+    }
+
     pub(super) fn render_interpolation(&mut self, items: &[(String, Expr)], tail: &str) -> String {
         let mut text = String::from("\"");
         let mut values = Vec::new();
