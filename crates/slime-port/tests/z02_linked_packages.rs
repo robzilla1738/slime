@@ -3208,3 +3208,35 @@ test "opposite branch bounds retain width" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_counter_mix() {
+    let source = r#"namespace counter_mix
+@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 100000)
+pub fn total(items: [u32]) -> u64 {
+    let sum = 0u64
+    for n in items { sum += n.to_u64() }
+    sum
+}
+pub fn check_total(items: [u32]) needs { std.r#test.Asserts } {
+    if total(items) != 19u64 { std.r#test.fail_msg("wrong sum") }
+}
+test "pure loop checks all three bounds" {
+    let xs: [u32; 3] = [1u32,5u32,13u32]
+    let before = std.perf.buffer_copies()
+    check_total(xs)
+    assert std.perf.buffer_copies() == before
+}
+"#;
+    let dir = source_tree(
+        "counter_mix",
+        &[
+            ("package.blood", "Package { name: \"counter_mix\", caps: [] }\n"),
+            ("counter_mix.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
