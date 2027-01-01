@@ -201,7 +201,9 @@ impl Frame {
             let color = self.prediction(mut r, x, y, log, parts, bypass)
             self.transform(mut r, x, y, log, 0usize, parts, color, true, true, bypass)?
         }
-        if group {
+        // A delta first signaled by a later coding unit does not change
+        // the QP of earlier, zero-residual units in the same group.
+        if self.p.delta && !split {
             for row in 0usize..(n / 4usize) {
                 if y + row * 4usize >= self.seq.height { break }
                 let pos = self.at(x, y + row * 4usize)
