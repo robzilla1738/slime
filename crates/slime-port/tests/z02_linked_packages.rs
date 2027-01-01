@@ -2343,3 +2343,43 @@ test "external harness controls the batch" {
         &["test", "driver.slime", "--no-record", "--backend", "jit"],
     );
 }
+
+#[test]
+fn blood_indexed_assert_borrows_payload_and_snapshots_variant_inputs() {
+    let source = r#"namespace packets
+pub enum Packet { Empty, Bytes(Vec<u8>) }
+@derive(Copy)
+pub enum Reason { Missing, Short { needed: u64 } }
+pub struct Tracker { pub limit:u64 }
+pub fn Tracker.record(mut t:Tracker, old:u64, issue:Reason) {
+    let assert .Short { needed } = issue
+    t.limit = old + needed
+}
+pub fn Tracker.update(mut t:Tracker) {
+    t.record(t.limit, Reason.Short { needed:t.limit + 3u64 })
+}
+test "project a borrowed byte stream" {
+    let bytes = Vec.new<u8>()
+    bytes.push(17u8)
+    let rows = Vec.new<Packet>()
+    rows.push(Packet.Bytes(move bytes))
+    let assert .Bytes(data) = rows[0]
+    assert data.view_of()[0] == 17u8
+    assert rows.len() == 1u64
+    let tracker = Tracker { limit:4u64 }
+    tracker.update()
+    assert tracker.limit == 11u64
+}
+"#;
+    let dir = source_tree(
+        "packets_borrow",
+        &[
+            ("package.blood", "Package { name: \"packets\", caps: [] }\n"),
+            ("packets.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
