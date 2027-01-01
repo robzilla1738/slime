@@ -7,6 +7,12 @@
  * failures trap deterministically with non-zero exit code and stderr message.
  */
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <poll.h>
+#include <signal.h>
+#include <time.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -1162,30 +1168,130 @@ static slime_pipe_rec *g_pipes = NULL;
 static size_t g_pipes_len = 0;
 static size_t g_pipes_cap = 0;
 
-static slime_string slime_read_all_fd(int fd, uint64_t max_bytes) {
-    slime_string s = slime_string_new();
-    uint8_t buf[8192];
-    for (;;) {
-        ssize_t n = read(fd, buf, sizeof(buf));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (n == 0) break;
-        if ((uint64_t)(s.len + (size_t)n) > max_bytes) {
-            size_t take = max_bytes > s.len ? (size_t)(max_bytes - s.len) : 0;
-            if (take) {
-                slime_string_reserve(&s, take);
-                memcpy(s.ptr + s.len, buf, take);
-                s.len += take;
-            }
-            break;
-        }
-        slime_string_reserve(&s, (size_t)n);
-        memcpy(s.ptr + s.len, buf, (size_t)n);
-        s.len += (size_t)n;
+static void slime_close_pipe(int *fd) {
+    if (*fd >= 0) close(*fd);
+    *fd = -1;
+}
+
+static uint64_t slime_monotonic_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) slime_trap("monotonic clock failed");
+    return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+}
+
+/* Never block on one stream while the child is waiting on another. Read
+ * one chunk per ready stream to keep deadlines observable even in a flood. */
+static int slime_pump_pipes(pid_t pid, struct pollfd pipes[3], slime_bytes_slice input,
+                            slime_pipe_rec *record, uint64_t timeout_ms, uint64_t max_bytes) {
+    uint64_t start = slime_monotonic_ms();
+    size_t sent = 0;
+    if (!input.len) slime_close_pipe(&pipes[0].fd);
+    for (int i = 0; i < 3; ++i) {
+        int fd = pipes[i].fd;
+        if (fd < 0) continue;
+        int flags = fcntl(fd, F_GETFL);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return 8;
     }
-    return s;
+    for (;;) {
+        uint64_t elapsed = slime_monotonic_ms() - start;
+        if (elapsed >= timeout_ms) return 11;
+        int delay = (int)slime_min_int(timeout_ms - elapsed, INT_MAX);
+        if (pipes[0].fd < 0 && pipes[1].fd < 0 && pipes[2].fd < 0) {
+            int status;
+            pid_t done = waitpid(pid, &status, WNOHANG);
+            if (done == pid) {
+                record->exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+                return 0;
+            }
+            if (done < 0 && errno != EINTR) return 8;
+            delay = slime_min_int(delay, 2);
+        }
+        if (poll(pipes, 3, delay) < 0) {
+            if (errno == EINTR) continue;
+            return 8;
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (!pipes[i].revents) continue;
+            if (i == 0) {
+                ssize_t n = write(pipes[i].fd, input.ptr + sent, input.len - sent);
+                if (n > 0) sent += (size_t)n;
+                if (sent == input.len || (n < 0 && errno == EPIPE)) slime_close_pipe(&pipes[i].fd);
+                else if (n < 0 && errno != EAGAIN && errno != EINTR) return 8;
+            } else {
+                uint8_t buf[16384];
+                ssize_t n = read(pipes[i].fd, buf, sizeof(buf));
+                if (n > 0) {
+                    slime_string *dst = i == 1 ? &record->out : &record->err;
+                    if ((size_t)n > max_bytes - dst->len) return 14;
+                    slime_string_reserve(dst, (size_t)n);
+                    memcpy(dst->ptr + dst->len, buf, (size_t)n);
+                    dst->len += (size_t)n;
+                } else if (n == 0) slime_close_pipe(&pipes[i].fd);
+                else if (errno != EAGAIN && errno != EINTR) return 8;
+            }
+        }
+    }
+}
+
+static int slime_run_child(char **argv, slime_bytes_slice input, slime_pipe_rec *record,
+                           uint64_t timeout_ms, uint64_t max_bytes) {
+    int pairs[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
+    for (int i = 0; i < 3; ++i) {
+        if (pipe(pairs[i]) != 0) goto fail;
+        // Keep originals clear of the stdio targets even with closed parent streams.
+        for (int j = 0; j < 2; ++j) {
+            if (pairs[i][j] > STDERR_FILENO) continue;
+            int fd = fcntl(pairs[i][j], F_DUPFD, STDERR_FILENO + 1);
+            if (fd < 0) goto fail;
+            close(pairs[i][j]);
+            pairs[i][j] = fd;
+        }
+    }
+    pid_t pid = fork();
+    if (pid < 0) goto fail;
+    if (pid == 0) {
+        if (setpgid(0, 0) < 0) _exit(126);
+        for (int i = 0; i < 3; ++i) {
+            if (dup2(pairs[i][i != 0], i) < 0) _exit(126);
+            close(pairs[i][0]);
+            close(pairs[i][1]);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    (void)setpgid(pid, pid);
+    struct pollfd pipes[3];
+    for (int i = 0; i < 3; ++i) {
+        close(pairs[i][i != 0]);
+        pipes[i] = (struct pollfd){pairs[i][i == 0], i == 0 ? POLLOUT : POLLIN, 0};
+    }
+    // Early stdin closure is normal. Block SIGPIPE only for this pump and
+    // preserve any signal already pending for the caller.
+    sigset_t mask, saved, pending;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGPIPE);
+    int error = 8;
+    if (sigprocmask(SIG_BLOCK, &mask, &saved) == 0) {
+        bool queued = sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE);
+        error = slime_pump_pipes(pid, pipes, input, record, timeout_ms, max_bytes);
+        if (!queued && sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE)) {
+            int sig;
+            (void)sigwait(&mask, &sig);
+        }
+        sigprocmask(SIG_SETMASK, &saved, NULL);
+    }
+    for (int i = 0; i < 3; ++i) slime_close_pipe(&pipes[i].fd);
+    if (error) {
+        if (kill(-pid, SIGKILL) < 0) (void)kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    }
+    return error;
+fail:
+    for (int i = 0; i < 3; ++i) {
+        slime_close_pipe(&pairs[i][0]);
+        slime_close_pipe(&pairs[i][1]);
+    }
+    return 8;
 }
 
 static slime_res_u64 slime_process_child_scope_open(void) {
@@ -1201,8 +1307,9 @@ static slime_res_u64 slime_process_child_run_piped(
     uint64_t scope, slime_str cmd, slime_bytes_slice args_nul,
     slime_bytes_slice stdin_data, uint64_t timeout_ms, uint64_t max_bytes
 ) {
-    (void)scope; (void)timeout_ms;
-    slime_res_u64 res = { 1, 0, 8 };
+    (void)scope;
+    slime_res_u64 res = { 1, 0, 9 };
+    if (!cmd.len || memchr(cmd.ptr, 0, cmd.len) || !max_bytes) return res;
     char *ccmd = slime_to_cstr(cmd);
     size_t argc = 1;
     for (size_t i = 0; i < args_nul.len; i++) {
@@ -1225,48 +1332,15 @@ static slime_res_u64 slime_process_child_run_piped(
     }
     argv[ai] = NULL;
 
-    int in_p[2], out_p[2], err_p[2];
-    if (pipe(in_p) != 0 || pipe(out_p) != 0 || pipe(err_p) != 0) {
-        free(ccmd);
-        for (size_t k = 1; k < ai; k++) free(argv[k]);
-        free(argv);
-        return res;
-    }
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]); close(err_p[0]); close(err_p[1]);
-        free(ccmd);
-        for (size_t k = 1; k < ai; k++) free(argv[k]);
-        free(argv);
-        return res;
-    }
-    if (pid == 0) {
-        dup2(in_p[0], STDIN_FILENO);
-        dup2(out_p[1], STDOUT_FILENO);
-        dup2(err_p[1], STDERR_FILENO);
-        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]); close(err_p[0]); close(err_p[1]);
-        execvp(ccmd, argv);
-        _exit(127);
-    }
-    close(in_p[0]); close(out_p[1]); close(err_p[1]);
-    if (stdin_data.len > 0) {
-        size_t wpos = 0;
-        while (wpos < stdin_data.len) {
-            ssize_t wn = write(in_p[1], stdin_data.ptr + wpos, stdin_data.len - wpos);
-            if (wn <= 0) break;
-            wpos += (size_t)wn;
-        }
-    }
-    close(in_p[1]);
-    slime_string out = slime_read_all_fd(out_p[0], max_bytes);
-    slime_string err = slime_read_all_fd(err_p[0], max_bytes);
-    close(out_p[0]); close(err_p[0]);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    free(ccmd);
-    for (size_t k = 1; k < ai; k++) free(argv[k]);
+    slime_pipe_rec record = {0};
+    res.err = slime_run_child(argv, stdin_data, &record, timeout_ms, max_bytes);
+    for (size_t k = 0; k < ai; k++) free(argv[k]);
     free(argv);
+    if (res.err) {
+        free(record.out.ptr);
+        free(record.err.ptr);
+        return res;
+    }
 
     if (g_pipes_len == g_pipes_cap) {
         size_t nc = g_pipes_cap ? g_pipes_cap * 2 : 8;
@@ -1274,9 +1348,7 @@ static slime_res_u64 slime_process_child_run_piped(
         g_pipes_cap = nc;
     }
     size_t slot = g_pipes_len++;
-    g_pipes[slot].exit_code = code;
-    g_pipes[slot].out = out;
-    g_pipes[slot].err = err;
+    g_pipes[slot] = record;
     res.tag = 0;
     res.ok = (uint64_t)(slot + 1);
     res.err = 0;
