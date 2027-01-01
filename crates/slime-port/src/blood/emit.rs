@@ -426,7 +426,7 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
                     .collect();
                 match (base.as_str(), a.as_slice()) {
                     ("Vec" | "Set",[elem]) if elem=="str" => format!("{base}<String>"),
-                    ("simd", [elem, width]) if elem=="bool" && matches!(width.as_str(),"4" | "8" | "16" | "32" | "64") => format!("_Blood_{elem}x{width}"),
+                    ("simd", [elem, width]) if elem=="bool" && matches!(width.as_str(),"2" | "4" | "8" | "16" | "32" | "64") => format!("_Blood_{elem}x{width}"),
                     ("simd", [elem, width]) if intrinsics::lanes(&format!("_Blood_{elem}x{width}")).is_some() => format!("_Blood_{elem}x{width}"),
                     _ => format!("{base}<{}>", a.join(", ")),
                 }
@@ -1497,11 +1497,12 @@ impl BloodCtx<'_> {
                 let rhs = if matches!(*op, "<<=" | ">>=") {
                     self.render_shift_count(value)
                 } else { self.render_expr(value, target_ty.as_deref()) };
-                if *op == "+=" && self.wrapping_ops {
+                let wrapping=self.wrapping_ops && !matches!(target_ty.as_deref(),Some("f32" | "f64"));
+                if *op == "+=" && wrapping {
                     self.em.writeln(&format!("{lhs} = {lhs}.wrapping_add({rhs})"));
-                } else if *op == "-=" && self.wrapping_ops {
+                } else if *op == "-=" && wrapping {
                     self.em.writeln(&format!("{lhs} = {lhs}.wrapping_sub({rhs})"));
-                } else if *op == "*=" && self.wrapping_ops {
+                } else if *op == "*=" && wrapping {
                     self.em.writeln(&format!("{lhs} = {lhs}.wrapping_mul({rhs})"));
                 } else {
                     self.em.writeln(&format!("{lhs} {op} {rhs}"));
@@ -2991,10 +2992,10 @@ impl BloodCtx<'_> {
                     );
                     format!("spawn {{ {} }}", self.render_expr(inner, None))
                 }
-                "-" => format!("-{}", self.render_atom_if_bin(inner)),
+                "-" => self.unary_lanes(inner, "-").unwrap_or_else(||format!("-{}", self.render_atom_if_bin(inner))),
                 "!" => format!("!{}", self.render_atom_if_bin(inner)),
                 "~" => self
-                    .not_lanes(inner)
+                    .unary_lanes(inner,"~")
                     .unwrap_or_else(|| format!("~{}", self.render_atom_if_bin(inner))),
                 _ => self.render_expr(inner, None),
             },
@@ -3788,6 +3789,8 @@ fn blood_std_const(ty: &str, name: &str) -> Option<&'static str> {
         ("bigint", "MAX_LIMBS") => Some("8388608u64"),
         ("f64", "INF") => Some("0x7ff0000000000000u64"),
         ("f64", "SIGN") => Some("0x8000000000000000u64"),
+        ("f32","EPSILON")=>Some("1.1920928955078125e-7f32"),
+        ("f64","EPSILON")=>Some("2.220446049250313e-16f64"),
         ("f32", "MIN") => Some("f32.from_bits(0xff7fffffu32)"),
         ("f32", "MIN_POSITIVE") => Some("f32.from_bits(0x00800000u32)"),
         ("f64", "MIN") => Some("f64.from_bits(0xffefffffffffffffu64)"),

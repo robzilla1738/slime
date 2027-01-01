@@ -1,0 +1,17 @@
+// A binary32 product fits exactly in binary64. Recover the residual
+// of the addition and round to odd before the final conversion so that
+// even a tiny third operand resolves a halfway product in the right direction.
+fn _blood_fused_mul_add_f32(a:f32, b:f32, c:f32) -> f32 {
+    let product = a.to_f64() * b.to_f64()
+    let addend = c.to_f64()
+    let sum = product + addend
+    let bits = sum.to_bits()
+    if (bits & 1u64) != 0u64 || (bits & 0x7ff0000000000000u64) == 0x7ff0000000000000u64 {
+        return sum.to_f32()
+    }
+    let v = sum - product
+    let error = (product - (sum - v)) + (addend - v)
+    if error == 0.0f64 { return sum.to_f32() }
+    let odd = if (sum < 0.0f64) == (error < 0.0f64) { bits + 1u64 } else { bits - 1u64 }
+    f64.from_bits(odd).to_f32()
+}
