@@ -1076,8 +1076,8 @@ a row initializer even though both versions passed the checker.
 
 Changes `fa4f79e2`, `b5791c51`, `bba011dd` and `c2a572b1` use
 [Unicode 18 simple mappings](ucd18.md) and Slime `fb906586` for
-[separate field windows](field-windows.md), [mixed fields](field-output.md),
-[borrowed text rows](text-rows.md) and [argument reads](ordered-reads.md).
+[separate field windows](https://github.com/robzilla1738/slime/blob/fb9065864338a966cdb403e76313d6397f2ee42f/docs/v0.1.0/evidence/orders/Z02/field-windows.md), [mixed fields](https://github.com/robzilla1738/slime/blob/fb9065864338a966cdb403e76313d6397f2ee42f/docs/v0.1.0/evidence/orders/Z02/field-output.md),
+[borrowed text rows](https://github.com/robzilla1738/slime/blob/fb9065864338a966cdb403e76313d6397f2ee42f/docs/v0.1.0/evidence/orders/Z02/text-rows.md) and [argument reads](https://github.com/robzilla1738/slime/blob/fb9065864338a966cdb403e76313d6397f2ee42f/docs/v0.1.0/evidence/orders/Z02/ordered-reads.md).
 The compiler changes are on the coordinated integration stack.
 The machine ran macOS 27.3.1 arm64, Rust 1.100.1, Clang 23.1.8 and
 Blood 0.0.27. Set `ENGINE_TREE` to the Slime compiler checkout,
