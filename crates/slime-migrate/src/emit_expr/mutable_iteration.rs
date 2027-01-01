@@ -61,7 +61,15 @@ impl Emitter {
             }
             _ => return None,
         };
-        let rendered = self.indexed_loop(loop_expr, label, unwrap_parens(target));
+        let known = match unwrap_parens(&loop_expr.expr) {
+            Expr::MethodCall(mc) => self.dispatch.known(&mc.method),
+            _ => true,
+        };
+        let rendered = if known {
+            self.indexed_loop(loop_expr, label, unwrap_parens(target))
+        } else {
+            None
+        };
         if rendered.is_none() {
             self.flag(
                 "M_MUT_ITER",
