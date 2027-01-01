@@ -180,7 +180,7 @@ Re-measured on exact Candidate #3 `f5646d35` (E2B `slime-linux-x64-v2`, `ig7h7g1
 
 - **LLVM `MergeFunctions` & ICF (`crates/slime-llvm/src/driver.rs`, `crates/slime-llvm/src/runtime/driver/wasm.rs`):**
   - Runs `opt -passes=mergefunc -S` into a separate `module.merged.ll` on release non-debug builds (`opt_level != O0`, `!PgoMode::Generate`, when `opt` is available; preserves symbols as thunks and falls back safely on non-zero exit).
-  - Enables `-Wl,--icf=safe` on `wasm-ld` release builds and on Linux `ld.lld` release builds.
+  - Enables `-Wl,--icf=safe` on Linux `ld.lld` release builds (`wasm-ld` rejects `--icf=safe`, removed in follow-up fix).
 - **Verified (`Darwin arm64`, LLVM 23.1.8):** `opt -passes=mergefunc -S` verified collapsing identical functions to tail-call thunks; `slime-llvm` `p08_targets` **5/5**, `v04_pgo` **5/5**, `clippy --no-deps -p slime-llvm --lib -- -D warnings` **0w/0e**.
 
 ## Addendum — Wave 2C (`v0.1.0/feat/w2c-s05-w03-b05-q04`)
