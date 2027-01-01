@@ -37,6 +37,21 @@ class TableStats(unittest.TestCase):
             43
         """, 43)
 
+    def test_columns_conversion_and_repeated_growth(self):
+        self.exercise("""
+            let _ = t.insert(Row { n: 2, flag: true })
+            let c = t.into_columns()
+            let mut rows = c.into_table()
+            let before = rows.stats()
+            rows.reserve(33usize)
+            rows.reserve(11usize)
+            rows.reserve(99usize)
+            let after = rows.stats()
+            if before.growth_count != 0usize || after.growth_count != 2usize { return 1 }
+            if before.bytes_used != 5usize || after.holes != 0usize { return 2 }
+            after.bytes_used.to_i32() + after.len.to_i32()
+        """, 6)
+
     def test_inline_and_copied(self):
         self.exercise("""
             let mut ints: table<i32> = table.with_capacity(2usize)
