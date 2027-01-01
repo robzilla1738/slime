@@ -2601,3 +2601,66 @@ The size increase remains open for qualification against the guarded
 baseline. Cumulative native library coverage is 126/131 in 55/57 files.
 HTTP and io_stream still fail to compile. The Rust seed has a separate
 wide range lowering failure, so the u128 test uses independent values.
+
+### Native standard library execution milestone
+
+Proof commits b0617b79 and bbfc5218, implementation 62e726f9. HTTP and
+io_stream previously failed native compilation on unreachable File and
+TcpStream declarations. Match on a trait method result then exposed a
+second defect. The call returned Option<Vec<u8>> while the temporary
+was declared as a byte. The native worklist now follows test or program
+entry points, calls, callback references, conversions and layout fields.
+Checked declaration identity selects the method and its return type.
+The checker still sees the entire source.
+
+Darwin 27.3.1 arm64, Rust 1.100.1, Clang 23.1.8 and Python 3.15.3.
+SLIME is the 0.0.10 release seed. TABLE_SEED is the table-aware debug
+compiler. PREVIOUS is the preceding stage-two compiler at 0ed8b838.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/streams/$d; done
+root=target/z03/streams
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/native_streams.py
+python3 -B compiler/tests/native_testing.py
+python3 -B compiler/tests/native_table_lifetime.py
+python3 -B compiler/tests/callables.py
+python3 -B compiler/tests/early_returns.py EarlyReturn.test_convert_result_error_only_on_failure EarlyReturn.test_distinct_conversions_into_same_error
+"$PREVIOUS" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o target/z03/s2
+mkdir -p target/z03/second target/z03/s2.std
+target/z03/s2 build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o target/z03/second/slimec
+cmp target/z03/second/slimec "$root/s2/slimec"
+cmp target/z03/second/slimec.c "$root/s2/slimec.c"
+for f in std/*.slime; do
+    grep -q 'test "' "$f" || continue
+    out=target/z03/s2.std/$(basename "$f" .slime)
+    target/z03/s2 test "$f" --backend native --json --no-record -o "$out" >"$out.log"
+done
+python3 - <<'PY'
+from pathlib import Path
+import json
+reports = [json.loads(p.read_text()) for p in Path('target/z03/s2.std').glob('*.log')]
+assert len(reports) == 57
+assert sum(r['passed'] for r in reports) == sum(r['executed'] for r in reports) == 131
+PY
+```
+
+All 131 tests executed and passed natively in 57/57 standard library
+suites, including the five remaining cases. The 25 focused checks passed.
+The corpus scan used two workers, with the serial equivalent shown above.
+The prior bootstrap and the Rust seed converged on identical stage-two
+binaries and C, also equal to stage three. Rust-seeded stages two and
+three took 6.64 and 5.78 s. C shrank from 2,707,892 to 2,682,255 bytes,
+the binary from 1,018,920 to 1,002,408 bytes. The library tests cover
+in-memory stream, protocol and response handling. Live socket, TLS and
+file capability parity, stage agreement across the full corpus, package
+execution, and speed and size qualification remain separate work.
