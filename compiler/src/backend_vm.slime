@@ -1581,7 +1581,7 @@ fn visit_table(m: MirModule, fi: usize, os: u32, ol: u32, name: str, mut locals:
         let right = eval_op(m, fi, os + 2u32, locals.as_slice())
         let Some(a) = resolve_row(locals[lid], left) else { return (true, val_agg("None"), String.new()) }
         let Some(b) = resolve_row(locals[lid], right) else { return (true, val_agg("None"), String.new()) }
-        if a == b { return (true, val_agg("None"), String.new()) }
+        if a == b { return (false, val_unit(), String.from("AliasedPairMut")) }
         i = a
         j = b
     }
