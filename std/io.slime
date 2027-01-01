@@ -1400,6 +1400,172 @@ fn pow10_u64_small(n: u32) -> u64 {
     }
 }
 
+// A binary64 value and the midpoints to its neighbors share an exact
+// power of two. For a negative power, multiply by 5^(-power) and keep
+// the common decimal scale implicit. At most 55 bits times 5^1076
+// needs 769 decimal digits. Each limb stores nine digits.
+@no_alloc
+fn shortest_expand(coefficient: u64, power: i32, mut limbs: [u32]) -> usize {
+    let mut n = 0usize
+    let mut value = coefficient
+    while value > 0u64 {
+        limbs[n] = (value%1000000000u64).to_u32()
+        value = value/1000000000u64
+        n += 1usize
+    }
+    let mut left = if power < 0i32 { -power } else { power }
+    let chunk = if power < 0i32 { 12i32 } else { 29i32 }
+    let base = if power < 0i32 { 5u64 } else { 2u64 }
+    while left > 0i32 {
+        let mut factor = if power < 0i32 { 244140625u64 } else { 536870912u64 }
+        if left < chunk {
+            factor = 1u64
+            while left > 0i32 { factor *= base; left -= 1i32 }
+        } else { left -= chunk }
+        let mut carry = 0u64
+        for i in 0usize..n {
+            let product = limbs[i].to_u64()*factor+carry
+            limbs[i] = (product%1000000000u64).to_u32()
+            carry = product/1000000000u64
+        }
+        if carry != 0u64 {
+            limbs[n] = carry.to_u32()
+            n += 1usize
+        }
+    }
+    n
+}
+
+@copy
+struct DecimalPrefix {
+    whole: u64,
+    sticky: bool,
+}
+
+// Scale all three endpoints to the same 18-digit grid. Digit 18
+// resolves nearest rounding at 17 significant digits. Retain whether
+// any discarded digit is nonzero to distinguish exact ties.
+@no_alloc
+fn shortest_prefix(limbs: [u32], n: usize, digits: usize) -> DecimalPrefix {
+    let skip = if digits > 18usize { digits-18usize } else { 0usize }
+    let low = skip/9usize
+    let unit = pow10_u64_small((skip%9usize).to_u32())
+    let mut value = 0u64
+    let mut i = n
+    while i > low+1usize {
+        i -= 1usize
+        value = value*1000000000u64+limbs[i].to_u64()
+    }
+    value = value*(1000000000u64/unit)+limbs[low].to_u64()/unit
+    let mut sticky = limbs[low].to_u64()%unit != 0u64
+    for j in 0usize..low {
+        if limbs[j] != 0u32 { sticky = true; break }
+    }
+    let mut pos = digits
+    while pos < 18usize { value *= 10u64; pos += 1usize }
+    DecimalPrefix { whole: value, sticky: sticky }
+}
+
+@no_alloc
+fn shortest_digits(m: u64, power: i32, asymmetric: bool) -> (u64, i32) {
+    let mut limbs = [0u32; 86]
+    let center = 4u64*m
+    let n = shortest_expand(center, power, mut limbs)
+    let digits = (n-1usize)*9usize + u64_decimal_len(limbs[n-1usize].to_u64())
+    let mid = shortest_prefix(limbs, n, digits)
+    let gap = if asymmetric { 1u64 } else { 2u64 }
+    let nl = shortest_expand(center-gap, power, mut limbs)
+    let low = shortest_prefix(limbs, nl, digits)
+    let nh = shortest_expand(center+2u64, power, mut limbs)
+    let high = shortest_prefix(limbs, nh, digits)
+    let scale = if power < 0i32 { power } else { 0i32 }
+    let exponent = digits.to_i32()-1i32+scale
+    let even = m%2u64 == 0u64
+    let mut step = 100000000000000000u64
+    let mut precision = 10u64
+    loop {
+        let q = mid.whole/step
+        let lower = q*step
+        let upper = lower+step
+        let down = lower > low.whole || (lower == low.whole && !low.sticky && even)
+        let up = upper < high.whole || (upper == high.whole && (high.sticky || even))
+        if down || up {
+            let remainder = mid.whole-lower
+            let closer = remainder > step/2u64 ||
+                (remainder == step/2u64 && (mid.sticky || q%2u64 != 0u64))
+            if up && (!down || closer) {
+                if q+1u64 == precision { return (1u64, exponent+1i32) }
+                return (q+1u64, exponent)
+            }
+            return (q, exponent)
+        }
+        // Every finite binary64 has a round-trip decimal of at most 17 digits.
+        step = step/10u64
+        precision *= 10u64
+    }
+}
+
+/// Write the shortest round-trip decimal, preferring the nearest value
+/// and even final digit on ties. Use plain notation for exponents -5
+/// through 15, including a decimal point for integers. Return byte count.
+/// Signed zero is preserved. Errors leave the caller's buffer untouched.
+@no_alloc
+pub fn fmt_f64_shortest(value: f64, mut dst: [u8], dst_start: usize) -> Result<usize, FmtError> {
+    let bits = value.to_bits()
+    let exponent = ((bits >> 52u32) & 2047u64).to_i32()
+    if exponent == 2047i32 { return Err(.NonFinite) }
+    let fraction = bits & 0x000fffffffffffffu64
+    let mut digits = 0u64
+    let mut order = 0i32
+    if exponent != 0i32 || fraction != 0u64 {
+        let significand = if exponent == 0i32 { fraction } else { fraction+4503599627370496u64 }
+        let power = if exponent == 0i32 { -1076i32 } else { exponent-1077i32 }
+        let (d, e) = shortest_digits(significand, power, exponent > 1i32 && fraction == 0u64)
+        digits = d
+        order = e
+    }
+    let mut text = [0u8; 17]
+    let n = fmt_u64(digits, mut text, 0usize)?
+    let mut buf = [0u8; 25]
+    let mut pos = 0usize
+    if bits >> 63u32 != 0u64 { buf[0usize] = 45u8; pos = 1usize }
+    if order < -5i32 || order >= 16i32 {
+        buf[pos] = text[0usize]
+        pos += 1usize
+        if n > 1usize {
+            buf[pos] = 46u8
+            pos += 1usize
+            for i in 1usize..n { buf[pos] = text[i]; pos += 1usize }
+        }
+        buf[pos] = 101u8
+        buf[pos+1usize] = if order < 0i32 { 45u8 } else { 43u8 }
+        pos += 2usize
+        let magnitude = if order < 0i32 { -order } else { order }
+        let count = fmt_u64(magnitude.to_u64(), mut buf, pos)?
+        pos += count
+    } else if order < 0i32 {
+        buf[pos] = 48u8
+        buf[pos+1usize] = 46u8
+        pos += 2usize
+        for j in 1usize..(-order).to_usize() { buf[pos] = 48u8; pos += 1usize }
+        for i in 0usize..n { buf[pos] = text[i]; pos += 1usize }
+    } else {
+        let point = order.to_usize()+1usize
+        for i in 0usize..point {
+            buf[pos] = if i < n { text[i] } else { 48u8 }
+            pos += 1usize
+        }
+        buf[pos] = 46u8
+        pos += 1usize
+        if point >= n { buf[pos] = 48u8; pos += 1usize }
+        else { for i in point..n { buf[pos] = text[i]; pos += 1usize } }
+    }
+    if dst_start > dst.len() || dst.len()-dst_start < pos { return Err(.BufferTooSmall) }
+    for i in 0usize..pos { dst[dst_start+i] = buf[i] }
+    Ok(pos)
+}
+
+
 /// Formats finite `value` in fixed-point decimal with `frac_digits` (`0..=9`) places
 /// into `dst[dst_start..]`. Preserves `-0.0` (formats `"-0.0"` for `frac_digits == 1`).
 /// Rejects NaN/Infinity (`NonFinite`), `frac_digits > 9` (`PrecisionOutOfRange`),
