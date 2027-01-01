@@ -7,8 +7,24 @@ license.workspace = true
 description = "HTTP/1.1, HTTP/2, WebSocket, typed RPC, and TLS 1.3 networking for Slime."
 
 [features]
-default = ["std"]
+default = ["std", "secure-h3"]
+secure-h3 = ["std", "dep:bytes", "dep:h3", "dep:h3-quinn", "dep:http", "dep:quinn", "dep:tokio"]
 std = []
 
 [lints]
 workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bytes = { version = "1", optional = true }
+h3 = { version = "0.0.8", optional = true }
+h3-quinn = { version = "0.0.10", optional = true }
+http = { version = "1", optional = true }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
+tokio = { version = "1", features = ["rt", "net", "time", "macros"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto"] }
+
+[[example]]
+name = "h3_echo"
+required-features = ["secure-h3"]
