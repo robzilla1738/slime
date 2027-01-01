@@ -14,6 +14,29 @@ class NominalExecution(unittest.TestCase):
             pub fn main() { let s = Sample { x: 6i32 }; println(s.x) }
         """, "6\n")
 
+    def test_signed_minima(self):
+        self.compare("""
+            const LEAST: i32 = -2147483648i32
+            pub fn main() {
+                println(-128i8)
+                println(LEAST)
+                let lo = -9223372036854775808i64
+                println(lo)
+            }
+        """, "-128\n-2147483648\n-9223372036854775808\n")
+
+    def test_literal_spelling_distinct_from_instantiation(self):
+        self.compare("""
+            struct Pair<T> { item: T }
+            struct Pair_i32_ { flag: bool }
+            pub fn main() {
+                let p = Pair { item: 6i32 }
+                let q = Pair_i32_ { flag: true }
+                println(p.item)
+                println(q.flag)
+            }
+        """, "6\ntrue\n")
+
     def test_inferred_match_result(self):
         self.compare("""
             enum Flag { Yes, No }
