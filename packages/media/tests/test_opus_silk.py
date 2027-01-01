@@ -26,7 +26,7 @@ def packets(data):
     assert not pending
 
 
-def reference(data, rate, channels=1):
+def reference(data, rate, channels=1, mode="silk"):
     # Test oracle only. The package and CLI have no native codec dependencies.
     lib = ct.CDLL(find_library("opus"))
     lib.opus_decoder_create.argtypes = [ct.c_int, ct.c_int, ct.POINTER(ct.c_int)]
@@ -44,7 +44,8 @@ def reference(data, rate, channels=1):
     pcm = []
     try:
         for packet in audio:
-            assert packet[0] >> 3 < 12
+            config = packet[0] >> 3
+            assert {"silk": config < 12, "hybrid": 12 <= config < 16, "celt": config >= 16}[mode]
             output = (ct.c_float * (5760 * channels))()
             n = lib.opus_decode_float(handle, packet, len(packet), output, 5760, 0)
             assert n > 0
