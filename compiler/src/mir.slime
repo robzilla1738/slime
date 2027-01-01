@@ -1238,7 +1238,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             if ns_path {
                 let ns = ast.exprs[ea.to_usize()].text.clone()
                 let shadowed = match lookup_local(c, ns.as_str()) { Some(_) => true, None => false }
-                if checked.module_calls[off + eu] || (!shadowed && match receiver_call(checked, off + eu) { None => true, _ => false } && (ns.as_str() == "String" || ns.as_str() == "Vec" || ((ns == "f32" || ns == "f64") && etext == "from_bits") || (matrix_width(ns.as_str()) > 0usize && (etext == "identity" || etext == "from_cols")))) {
+                if checked.module_calls[off + eu] || (!shadowed && match receiver_call(checked, off + eu) { None => true, _ => false } && (ns.as_str() == "Map" || ns.as_str() == "Set" || ns.as_str() == "String" || ns.as_str() == "Vec" || ((ns == "f32" || ns == "f64") && etext == "from_bits") || (matrix_width(ns.as_str()) > 0usize && (etext == "identity" || etext == "from_cols")))) {
                     // Module functions and static constructors have no receiver argument.
                     let mut stores: Vec<MirStmt> = Vec.new()
                     let mut arg_ops: Vec<u32> = Vec.new()
@@ -1848,7 +1848,12 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
             et = String.from(inner[0usize..semi])
         }
         let c_l = new_temp(mut c, coll_ty.as_str())
-        assign_to(mut c, c_l, use_rv(coll_op))
+        if coll_ty.starts_with("Map<") || coll_ty.starts_with("Set<") {
+            assign_to(mut c, c_l, MirRval {
+                kind: .MethodCall, op_code: 0u32, name: String.from("#rows"),
+                ops_start: coll_op, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+            })
+        } else { assign_to(mut c, c_l, use_rv(coll_op)) }
         let n_l = new_temp(mut c, "usize")
         let c_o = op_local(mut c, c_l)
         assign_to(mut c, n_l, MirRval {

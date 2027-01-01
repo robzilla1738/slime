@@ -1351,6 +1351,9 @@ fn success_type(ty: str) -> String {
 }
 
 pub fn mutates_receiver(recv: str, method: str) -> bool {
+    if recv.starts_with("Map<") || recv.starts_with("Set<") {
+        return method == "insert" || method == "remove" || method == "swap_remove" || method == "clear" || method == "reserve"
+    }
     if recv == "String" {
         return method == "push" || method == "clear" || method == "push_str" || method == "push_scalar" || method == "push_u64_dec" || method == "reserve"
     }
@@ -1360,6 +1363,21 @@ pub fn mutates_receiver(recv: str, method: str) -> bool {
 }
 
 fn builtin_method_ret(recv: str, method: str) -> Option<String> {
+    if recv.starts_with("Map<") || recv.starts_with("Set<") {
+        let map = recv.starts_with("Map<")
+        if method == "len" { return Some(String.from("usize")) }
+        if method == "is_empty" || method == "contains_key" || method == "contains" { return Some(String.from("bool")) }
+        if !map && (method == "insert" || method == "remove" || method == "swap_remove") { return Some(String.from("bool")) }
+        if map && (method == "get" || method == "remove" || method == "swap_remove") {
+            let parts = split_top_comma(generic_inner(recv))
+            if parts.len() == 2usize {
+                let mut option = String.from("Option<")
+                option.push_str(parts[1usize].as_str()); option.push_str(">")
+                return Some(option)
+            }
+        }
+        if method == "insert" || method == "clear" || method == "reserve" { return Some(String.from("()")) }
+    }
     if (recv == "String" || recv == "str") && method == "split_once" { return Some(String.from("Option<(str,str)>")) }
     if is_vec_ty(recv) && method == "normalize" { return Some(String.from(recv)) }
     if method == "to_char" && recv == "u8" { return Some(String.from("char")) }
@@ -1445,8 +1463,8 @@ fn cap_call_ret(cap: str, method: str) -> Option<String> {
     if cap == "Vec" && (method == "new" || method == "with_capacity") {
         return Some(String.from("Vec<unknown>"))
     }
-    if cap == "Map" && method == "new" { return Some(String.from("Map<unknown,unknown>")) }
-    if cap == "Set" && method == "new" { return Some(String.from("Set<unknown>")) }
+    if cap == "Map" && (method == "new" || method == "with_capacity") { return Some(String.from("Map<unknown,unknown>")) }
+    if cap == "Set" && (method == "new" || method == "with_capacity") { return Some(String.from("Set<unknown>")) }
     None
 }
 
@@ -2918,6 +2936,12 @@ fn check_for_iter(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, ea: u32) -
         return if lt.as_str() != "unknown" && lt.as_str() != "int" { lt } else { ht }
     }
     let it = check_expr(prog, ast, mut ctx, ea, "unknown")
+    if it.starts_with("Map<") {
+        let mut pair = String.from("(")
+        pair.push_str(generic_inner(it.as_str())); pair.push_str(")")
+        return pair
+    }
+    if it.starts_with("Set<") { return String.from(generic_inner(it.as_str())) }
     if it.starts_with("Vec<") { return unwrap_generic_arg(it.as_str(), "Vec<") }
     if it.starts_with("[") && it.ends_with("]") { return array_elem_ty(it.as_str()) }
     String.from("unknown")
