@@ -326,13 +326,18 @@ fn resolve_nominal_keys(mut prog: ResolvedProgram) {
     }
 }
 
-fn declared_item(prog: ResolvedProgram, module_name: str, name: str, requester: str, function: bool) -> Option<(usize, usize)> {
+@copy
+enum Namespace { Nominal, Function, Constant }
+
+fn declared_item(prog: ResolvedProgram, module_name: str, name: str, requester: str, namespace: Namespace) -> Option<(usize, usize)> {
     let mut si = 0usize
     while si < prog.syms.len() {
         if prog.syms[si].name.as_str() == name && prog.syms[si].mod_name.as_str() == module_name {
-            let matches = match prog.syms[si].kind {
-                .Struct => !function, .Enum => !function,
-                .Fn => function, .ExternFn => function, _ => false,
+            let kind = prog.syms[si].kind
+            let matches = match namespace {
+                .Nominal => match kind { .Struct => true, .Enum => true, _ => false },
+                .Function => match kind { .Fn => true, .ExternFn => true, _ => false },
+                .Constant => match kind { .Const => true, _ => false },
             }
             if matches && (module_name == requester || prog.syms[si].is_pub) {
                 let mut mi = 0usize
@@ -350,18 +355,22 @@ fn declared_item(prog: ResolvedProgram, module_name: str, name: str, requester: 
 }
 
 pub fn resolve_type(prog: ResolvedProgram, mod_index: usize, name: str) -> Option<(usize, usize)> {
-    resolve_item(prog, mod_index, name, false)
+    resolve_item(prog, mod_index, name, .Nominal)
 }
 
 pub fn resolve_function(prog: ResolvedProgram, mod_index: usize, name: str) -> Option<(usize, usize)> {
-    resolve_item(prog, mod_index, name, true)
+    resolve_item(prog, mod_index, name, .Function)
 }
 
-fn resolve_item(prog: ResolvedProgram, mod_index: usize, name: str, function: bool) -> Option<(usize, usize)> {
+pub fn resolve_constant(prog: ResolvedProgram, mod_index: usize, name: str) -> Option<(usize, usize)> {
+    resolve_item(prog, mod_index, name, .Constant)
+}
+
+fn resolve_item(prog: ResolvedProgram, mod_index: usize, name: str, namespace: Namespace) -> Option<(usize, usize)> {
     let cur_mod = prog.mods[mod_index].name.clone()
     let current = cur_mod.as_str()
     let (module_name, leaf) = split_use_leaf(prog, name, current)
-    let local = declared_item(prog, module_name.as_str(), leaf.as_str(), current, function)
+    let local = declared_item(prog, module_name.as_str(), leaf.as_str(), current, namespace)
     if name.contains(".") || match local { Some(_) => true, _ => false } { return local }
     let mut found: Option<(usize, usize)> = None
     let mut named = false
@@ -376,7 +385,7 @@ fn resolve_item(prog: ResolvedProgram, mod_index: usize, name: str, function: bo
                 let (src, imported) = split_use_leaf(prog, paths[pi].as_str(), current)
                 let explicit = imported.as_str() == name
                 if explicit || (!named && imported == "*") {
-                    match declared_item(prog, src.as_str(), name, current, function) {
+                    match declared_item(prog, src.as_str(), name, current, namespace) {
                         Some((mi, item)) => {
                             if explicit && !named { found = None; ambiguous = false; named = true }
                             match found {

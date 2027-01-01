@@ -10,7 +10,7 @@ use crate.ast.{
     ParamMode, PatKind, StmtKind,
 }
 use crate.resolve.{ResolvedProgram}
-use crate.check.{CheckResult, imported_module, receiver_call, ty_to_str}
+use crate.check.{CheckResult, ScalarConstant, constant_at, imported_module, receiver_call, ty_to_str}
 
 @copy
 pub enum OpKind {
@@ -759,24 +759,23 @@ fn lower_pat_cond(ast: Ast, mut c: LowerCtx, pat_id: u32, scrut_op: u32) -> u32 
     }
 }
 
-fn literal_constant(ast: Ast, name: str) -> Option<u32> {
-    let mut i = 0usize
-    while i < ast.top_items.len() {
-        let item = ast.top_items[i].to_usize()
-        if ast.items[item].name.as_str() == name && match ast.items[item].kind { .Const => true, _ => false } {
-            let id = ast.items[item].body
-            if id == NO_NODE { return None }
-            let eu = id.to_usize()
-            let literal = match ast.exprs[eu].kind {
-                .Unary => match ast.exprs[ast.exprs[eu].a.to_usize()].kind { .Int => true, .Float => true, _ => false },
-                .Int => true, .Float => true, .Bool => true, .Str => true, .Char => true,
-                _ => false,
-            }
-            if literal { return Some(id) }
-        }
-        i += 1usize
+fn lower_constant(mut c: LowerCtx, literal: ScalarConstant, ty: str) -> u32 {
+    let kind = match literal.kind {
+        .Int => OpKind.IntLit, .Float => OpKind.FloatLit, .Bool => OpKind.BoolLit,
+        .Char => OpKind.CharLit, _ => OpKind.StrLit,
     }
-    None
+    let mut text = String.new()
+    if match kind { .IntLit => true, _ => false } { text.push_str(literal.base.prefix()) }
+    text.push_str(literal.text.as_str())
+    let op = push_op(mut c, MirOp {
+        kind: kind, text: text, suffix: String.from(ty),
+        bool_val: literal.flag, u32_val: literal.scalar,
+    })
+    if !literal.negative { return op }
+    emit_assign_rval(mut c, ty, MirRval {
+        kind: .Unary, op_code: 0u32, name: String.new(),
+        ops_start: op, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+    })
 }
 
 fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u32) -> u32 {
@@ -817,8 +816,8 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                     Some(value) => push_op(mut c, MirOp {
                         kind: .IntLit, text: value, suffix: ety, bool_val: false, u32_val: 0u32,
                     }),
-                    None => match literal_constant(ast, etext.as_str()) {
-                        Some(id) => lower_expr(ast, checked, off, mut c, id),
+                    None => match constant_at(checked, off + eu) {
+                        Some(i) => lower_constant(mut c, checked.constants[i], ety.as_str()),
                         None => emit_assign_rval(mut c, ety.as_str(), MirRval {
                             kind: .EnumLit, op_code: 0u32, name: etext,
                             ops_start: 0u32, ops_len: 0u32, modes_start: 0u32, names_start: 0u32,

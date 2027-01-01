@@ -15,7 +15,7 @@ use crate.ast.{
 use crate.resolve.{ResolvedProgram}
 use crate.mir.{lower_assign_op_to_bin}
 use crate.check.{
-    CheckResult, base_type_head, generic_inner, imported_module, is_float_ty, is_int_ty,
+    CheckResult, ScalarConstant, base_type_head, constant_at, generic_inner, imported_module, is_float_ty, is_int_ty,
     math_arity, receiver_call, slice_type, ty_to_str,
 }
 
@@ -493,65 +493,43 @@ fn find_struct_field_ty(prog: ResolvedProgram, st_name: str, field: str) -> Stri
 
 /// Signed minima are literals. Narrowing the positive magnitude first
 /// would turn a legal minimum into an overflowing runtime negation.
-fn negated_literal(ast: Ast, value: usize, ty: str) -> String {
+fn negated_literal(base: IntBase, text: str, ty: str) -> String {
     let mut o = String.from("SLIME_CAST(")
     o.push_str(ty)
     o.push_str(", slime_negative_literal(")
-    o.push_str(ast.exprs[value].base.prefix())
-    o.push_str(strip_underscores(ast.exprs[value].text.as_str()).as_str())
+    o.push_str(base.prefix())
+    o.push_str(strip_underscores(text).as_str())
     o.push_str("ULL))")
     o
 }
 
-fn find_const_info(prog: ResolvedProgram, name: str) -> Option<(String, String, String, bool)> {
-    let mut mi = 0usize
-    while mi < prog.mods.len() {
-        let mut ti = 0usize
-        while ti < prog.mods[mi].ast.top_items.len() {
-            let iid = prog.mods[mi].ast.top_items[ti].to_usize()
-            match prog.mods[mi].ast.items[iid].kind {
-                .Const => {
-                    if prog.mods[mi].ast.items[iid].name.as_str() == name {
-                        let cty = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iid].ret_ty)
-                        let bid = prog.mods[mi].ast.items[iid].body
-                        if bid != NO_NODE && bid.to_usize() < prog.mods[mi].ast.exprs.len() {
-                            let bu = bid.to_usize()
-                            match prog.mods[mi].ast.exprs[bu].kind {
-                                .Int => {
-                                    let val = c_int_lit(
-                                        prog.mods[mi].ast.exprs[bu].base,
-                                        prog.mods[mi].ast.exprs[bu].text.as_str(),
-                                        prog.mods[mi].ast.exprs[bu].suffix.as_str(),
-                                    )
-                                    return Some((cty, val, String.new(), false))
-                                }
-                                .Unary => {
-                                    let value = prog.mods[mi].ast.exprs[bu].a.to_usize()
-                                    if prog.mods[mi].ast.exprs[bu].u32_val == 0u32 &&
-                                        match prog.mods[mi].ast.exprs[value].kind { .Int => true, _ => false } {
-                                        let val = negated_literal(prog.mods[mi].ast, value, cty.as_str())
-                                        return Some((cty, val, String.new(), false))
-                                    }
-                                }
-                                .Str => {
-                                    return Some((cty, c_str_lit(prog.mods[mi].ast.exprs[bu].text.as_str()), String.new(), true))
-                                }
-                                .Bool => {
-                                    let bv = if prog.mods[mi].ast.exprs[bu].bool_val { "true" } else { "false" }
-                                    return Some((cty, String.from(bv), String.new(), false))
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            ti += 1usize
+fn c_float_lit(text: str, single: bool) -> String {
+    let mut out = strip_underscores(text)
+    if !out.contains(".") && !out.contains("e") && !out.contains("E") { out.push_str(".0") }
+    if single { out.push_str("f") }
+    out
+}
+
+fn emit_constant(literal: ScalarConstant, ty: str) -> String {
+    let text = literal.text.as_str()
+    match literal.kind {
+        .Int => if literal.negative { negated_literal(literal.base, text, ty) }
+            else { c_int_lit(literal.base, text, ty) },
+        .Float => {
+            let mut out = String.new()
+            if literal.negative { out.push_str("-") }
+            out.push_str(c_float_lit(text, ty == "f32").as_str())
+            out
         }
-        mi += 1usize
+        .Char => {
+            let mut out = String.new()
+            out.push_u64_dec(literal.scalar.to_u64())
+            out.push_str("u")
+            out
+        }
+        .Bool => if literal.flag { String.from("true") } else { String.from("false") },
+        _ => c_str_lit(text),
     }
-    None
 }
 
 fn find_enum_tag(prog: ResolvedProgram, en_name: str, var_name: str) -> Option<u32> {
@@ -1179,8 +1157,8 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                 Some(vi) => cg.vars[vi].ty.clone(),
                 None => match const_argument(ast, cg.checked.instances, cg.active, nm) {
                     Some(_) => return cg.checked.expr_types[cg.mod_off + eu].clone(),
-                    None => match find_const_info(prog, nm) {
-                        Some((cty, _, _, _)) => cty,
+                    None => match constant_at(cg.checked, cg.mod_off + eu) {
+                        Some(_) => cg.checked.expr_types[cg.mod_off + eu].clone(),
                         None => {
                             if nm == "String" || nm == "Vec" || nm == "Fs" || nm == "Process" || nm == "Console" || nm == "IoError" || is_enum_ty(prog, type_key(ast, nm).as_str()) || is_struct_ty(prog, type_key(ast, nm).as_str()) {
                                 type_key(ast, nm)
@@ -2039,12 +2017,7 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
 
     match ek {
         .Int => c_int_lit(ebase, etext.as_str(), esuf.as_str()),
-        .Float => {
-            let mut o = strip_underscores(etext.as_str())
-            if !o.contains(".") && !o.contains("e") && !o.contains("E") { o.push_str(".0") }
-            if esuf.as_str() == "f32" || (esuf.len() == 0usize && expected == "f32") { o.push_str("f") }
-            o
-        }
+        .Float => c_float_lit(etext.as_str(), esuf.as_str() == "f32" || (esuf.len() == 0usize && expected == "f32")),
         .Bool => if ebool { String.from("true") } else { String.from("false") },
         .Str => c_str_lit(etext.as_str()),
         .RawStr => c_str_lit(etext.as_str()),
@@ -2075,8 +2048,8 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
                 }
                 None => match const_argument(ast, cg.checked.instances, cg.active, nm) {
                     Some(value) => value,
-                    None => match find_const_info(prog, nm) {
-                        Some((_, val, _, _)) => val,
+                    None => match constant_at(cg.checked, cg.mod_off + eu) {
+                        Some(i) => emit_constant(cg.checked.constants[i], cg.checked.expr_types[cg.mod_off + eu].as_str()),
                         None => String.from("0"),
                     },
                 },
@@ -2112,7 +2085,7 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
             let ut = infer_ty(prog, ast, cg, ea, expected)
             if eu32 == 0u32 && is_int_ty(ut.as_str()) && ut.starts_with("i") &&
                 match ast.exprs[ea.to_usize()].kind { .Int => true, _ => false } {
-                return negated_literal(ast, ea.to_usize(), ut.as_str())
+                return negated_literal(ast.exprs[ea.to_usize()].base, ast.exprs[ea.to_usize()].text.as_str(), ut.as_str())
             }
             let inner = emit_expr(prog, ast, mut cg, ea, ut.as_str())
             if eu32 == 0u32 {

@@ -4,13 +4,13 @@
 //! `Result<T, E>`, `Map<K, V>`, `Set<T>`, `String`/`str`, `impl` methods,
 //! and capability calls (`Fs`, `Process`, `Console`, `Stdio`).
 
-use crate.token.{Diag, diag_new}
+use crate.token.{Diag, IntBase, diag_new}
 use crate.ast.{
     nominal_name, type_key,
     Ast, ExprKind, ItemKind, NO_NODE, ParamMode, PatKind, StmtKind, TyKind,
 }
 use crate.instantiate.{GenericCall, Instances, build_instances, expands_recursively, specialize_type, type_parameter}
-use crate.resolve.{ResolvedProgram, SymKind, resolve_function, resolve_type}
+use crate.resolve.{ResolvedProgram, SymKind, resolve_constant, resolve_function, resolve_type}
 
 pub struct VarBinding {
     pub name: String,
@@ -29,7 +29,20 @@ pub struct ReceiverCall {
     pub mode: ParamMode,
 }
 
+/// Copy a resolved scalar literal into the typed program. A bare name no
+/// longer needs a second, potentially different lookup in either backend.
+pub struct ScalarConstant {
+    pub site: usize,
+    pub kind: ExprKind,
+    pub base: IntBase,
+    pub text: String,
+    pub scalar: u32,
+    pub flag: bool,
+    pub negative: bool,
+}
+
 pub struct CheckResult {
+    pub constants: Vec<ScalarConstant>,
     pub receivers: Vec<ReceiverCall>,
     pub instances: Instances,
     pub imported_calls: Vec<(usize, String)>,
@@ -40,6 +53,7 @@ pub struct CheckResult {
 }
 
 struct CheckCtx {
+    constants: Vec<ScalarConstant>,
     receivers: Vec<ReceiverCall>,
     generic_calls: Vec<GenericCall>,
     imported_calls: Vec<(usize, String)>,
@@ -789,8 +803,13 @@ fn enum_constructor(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usiz
     let count = prog.mods[mi].ast.items[item].ty_params_len.to_usize()
     if count == 0usize { return String.from(head) }
     let payload = variant_field_tys(prog, head, ast.exprs[eu].text.as_str())
-    let mut args = if base_type_head(expected) == head {
-        split_top_comma(generic_inner(expected))
+    let mut args = if base_type_head(expected) == head && expected.contains("<") {
+        let supplied = split_top_comma(generic_inner(expected))
+        if supplied.len() != count {
+            ctx.diags.push(diag_new("E0301", "wrong enum type argument count", ast.exprs[eu].start, ast.exprs[eu].end))
+            return String.from(expected)
+        }
+        supplied
     } else { Vec.new() }
     while args.len() < count { args.push(String.from("unknown")) }
     let mut i = 0usize
@@ -849,19 +868,30 @@ fn is_struct_name(prog: ResolvedProgram, name: str) -> bool {
     false
 }
 
-fn is_const_name(prog: ResolvedProgram, name: str) -> Option<String> {
+fn bind_constant(ast: Ast, item: usize, mut ctx: CheckCtx, eu: usize) -> String {
+    let ty = ty_to_str(ast, ast.items[item].ret_ty)
+    let body = ast.items[item].body
+    if body == NO_NODE { return ty }
+    let mut value = body.to_usize()
+    let negative = match ast.exprs[value].kind { .Unary => ast.exprs[value].u32_val == 0u32, _ => false }
+    if negative { value = ast.exprs[value].a.to_usize() }
+    let kind = ast.exprs[value].kind
+    match kind {
+        .Int => {}, .Float => {}, .Bool => {}, .Str => {}, .RawStr => {}, .Char => {},
+        _ => return ty,
+    }
+    ctx.constants.push(ScalarConstant {
+        site: ctx.ty_off + eu, kind: kind, base: ast.exprs[value].base,
+        text: ast.exprs[value].text.clone(), scalar: ast.exprs[value].u32_val,
+        flag: ast.exprs[value].bool_val, negative: negative,
+    })
+    ty
+}
+
+pub fn constant_at(checked: CheckResult, site: usize) -> Option<usize> {
     let mut i = 0usize
-    while i < prog.syms.len() {
-        let is_c = match prog.syms[i].kind { .Const => true, _ => false }
-        if is_c && prog.syms[i].name.as_str() == name {
-            match find_mod_idx(prog, prog.syms[i].mod_name.as_str()) {
-                Some(mi) => {
-                    let iu = prog.syms[i].item_id.to_usize()
-                    return Some(ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iu].ret_ty))
-                }
-                None => {}
-            }
-        }
+    while i < checked.constants.len() {
+        if checked.constants[i].site == site { return Some(i) }
         i += 1usize
     }
     None
@@ -1142,8 +1172,8 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                         }
                         ty = vt
                     }
-                    None => match is_const_name(prog, ns) {
-                        Some(ct) => { ty = ct }
+                    None => match resolve_constant(prog, ctx.caller_mod, ns) {
+                        Some((mi, item)) => { ty = bind_constant(prog.mods[mi].ast, item, mut ctx, eu) }
                         None => {
                             if is_enum_name(prog, ns) || is_struct_name(prog, ns) || ns == "Fs" || ns == "Process" || ns == "Console" || ns == "Stdio" || ns == "Clock" || ns == "Net" || ns == "Tls" || ns == "SockAddr" || ns == "TcpListener" || ns == "TcpStream" || ns == "Tape" || ns == "Gpu" || ns == "Audio" || ns == "Http" || ns == "Db" || ns == "Vec" || ns == "Map" || ns == "Set" || ns == "String" || ns == "Some" || ns == "Ok" || ns == "Err" || ns == "IoError" || ns == "FmtError" || ns == "Chan" || ns == "AtomicBool" || ns == "table" || ns == "columns" || ns == "mat4" || ns == "vec2" || ns == "vec3" || ns == "vec4" || ns == "vec2u" || ns == "vec3u" || ns == "vec4u" {
                                 ty = etext.clone()
@@ -1168,7 +1198,18 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             let mut ai = els.to_usize()
             let ae = ai + ell.to_usize()
             while ai < ae { let _ = check_expr(prog, ast, mut ctx, ast.call_args[ai].value, "unknown"); ai += 1usize }
-            ty = if expected != "unknown" { String.from(expected) } else { String.from("unknown") }
+            ty = String.from(expected)
+            if expected.contains("<") {
+                let head = base_type_head(expected)
+                match resolve_type(prog, ctx.caller_mod, head) {
+                    Some((mi, item)) => {
+                        if match prog.mods[mi].ast.items[item].kind { .Enum => true, _ => false } {
+                            ty = enum_constructor(prog, ast, mut ctx, eu, head, expected)
+                        }
+                    }
+                    None => {}
+                }
+            }
         }
         .Unary => {
             let it = check_expr(prog, ast, mut ctx, ea, expected)
@@ -1674,7 +1715,7 @@ fn static_receiver_kind(prog: ResolvedProgram, ast: Ast, ctx: CheckCtx, ea: u32)
     }
     if is_int_ty(nm) || is_float_ty(nm) || nm == "bool" || nm == "char" || nm == "str" { return 1u32 }
     if is_struct_name(prog, nm) || is_enum_name(prog, nm) { return 0u32 }
-    match is_const_name(prog, nm) {
+    match resolve_constant(prog, ctx.caller_mod, nm) {
         Some(_) => { return 0u32 }
         None => {}
     }
@@ -1942,7 +1983,7 @@ fn field_instances(prog: ResolvedProgram, mi: usize, owner: usize, tid: u32, mut
 
 pub fn check_program(prog: ResolvedProgram) -> CheckResult {
     let mut ctx = CheckCtx {
-        receivers: Vec.new(), generic_calls: Vec.new(), imported_calls: Vec.new(), caller_mod: 0usize, caller_item: 0usize,
+        constants: Vec.new(), receivers: Vec.new(), generic_calls: Vec.new(), imported_calls: Vec.new(), caller_mod: 0usize, caller_item: 0usize,
         vars: Vec.new(), scope_depth: 0u32,
         cur_ret_ty: String.from("()"), cur_self_ty: String.new(), cur_mod: String.new(),
         diags: Vec.new(), expr_tys: Vec.new(), module_calls: Vec.new(), ty_off: 0usize, copy_params: Vec.new(), ty_params: Vec.new(),
@@ -2036,5 +2077,5 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
         li += 1usize
     }
     let instances = build_instances(prog, ctx.generic_calls.as_slice(), mut ctx.diags)
-    CheckResult { receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, module_calls: ctx.module_calls, mod_type_offsets: offsets }
+    CheckResult { constants: ctx.constants, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, module_calls: ctx.module_calls, mod_type_offsets: offsets }
 }
