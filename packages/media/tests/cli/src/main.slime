@@ -18,9 +18,9 @@ use media.opus.{decode_opus_ogg, decode_opus_chain, probe_opus_ogg}
 use media.hevc.{decode_hevc_video, decode_hevc_main10, decode_mp4_hevc_main10, decode_mp4_hevc_main10_timed}
 use media.h264.{decode_h264_idr, decode_h264_video}
 use media.vp8.{decode_vp8_ivf}
-use media.vp9.{decode_vp9_keyframe, decode_vp9_ivf}
+use media.vp9.{decode_vp9_keyframe_depth, decode_vp9_ivf_depth}
 use media.video.{decode_webm_av1_main10, Mp4Timeline, mp4_movie_clock, decode_mp4_h264_timed, decode_mp4_av1_timed, decode_mp4_hevc_timed,
-                 decode_avi_video, decode_webm_opus, decode_mp4_hevc, decode_mp4_av1, decode_mp4_h264, probe_mp4, probe_webm, probe_avi, decode_webm_vp8, decode_webm_vp9, decode_webm_av1}
+                 decode_avi_video, decode_webm_opus, decode_mp4_hevc, decode_mp4_av1, decode_mp4_h264, probe_mp4, probe_webm, probe_avi, decode_webm_vp8, decode_webm_vp9_depth, decode_webm_av1}
 use media.deflate.{inflate_zlib_limited}
 
 fn err_name(k: MediaErrorKind) -> str {
@@ -625,10 +625,16 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if (cmd == "vp9-key" || cmd == "vp9-ivf" || cmd == "webm-vp9") && Process.arg_count() >= 4u32 {
-        let result = if cmd == "vp9-key" { decode_vp9_keyframe(sl, lim) }
-                     else if cmd == "webm-vp9" { decode_webm_vp9(sl, lim) }
-                     else { decode_vp9_ivf(sl, lim) }
+    let vp9_key = cmd == "vp9-key" || cmd == "vp9-key-10" || cmd == "vp9-key-12"
+    let vp9_webm = cmd == "webm-vp9" || cmd == "webm-vp9-10" || cmd == "webm-vp9-12"
+    let vp9_ivf = cmd == "vp9-ivf" || cmd == "vp9-ivf-10" || cmd == "vp9-ivf-12"
+    if (vp9_key || vp9_webm || vp9_ivf) && Process.arg_count() >= 4u32 {
+        let depth = if cmd == "vp9-key-10" || cmd == "vp9-ivf-10" || cmd == "webm-vp9-10" { 10u32 }
+                    else if cmd == "vp9-key-12" || cmd == "vp9-ivf-12" || cmd == "webm-vp9-12" { 12u32 }
+                    else { 8u32 }
+        let result = if vp9_key { decode_vp9_keyframe_depth(sl, depth, lim) }
+                     else if vp9_webm { decode_webm_vp9_depth(sl, depth, lim) }
+                     else { decode_vp9_ivf_depth(sl, depth, lim) }
         match result {
             Ok(clip) => {
                 if !write_all_bytes(Process.arg(3u32), clip.pixels.as_slice()) { return 2i32 }

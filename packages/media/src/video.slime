@@ -13,7 +13,7 @@ pub use super.mp4.{Mp4FrameTime, Mp4Timeline, Mp4Edit, Mp4Codec, Mp4MovieClock, 
 use super.mp4.{mp4_box}
 use super.opus.{OpusPacket, decode_opus_packets}
 use super.av1.{Av1Packet, Av1Still, decode_av1_packets, decode_av1_packets10}
-use super.vp9.{Vp9Packet, Vp9Video, decode_vp9_packets}
+use super.vp9.{Vp9Packet, Vp9Video, decode_vp9_packets_depth}
 use super.vp8.{Vp8Packet, Vp8Video, decode_vp8_packets}
 
 use super.common.{
@@ -585,8 +585,12 @@ pub fn decode_webm_vp8(data: [u8], limits: MediaLimits) -> Result<Vp8Video, Medi
 /// Decode the first VP9 video track from SimpleBlock and unlaced BlockGroup
 /// records. References persist across clusters and invisible WebM blocks.
 pub fn decode_webm_vp9(data: [u8], limits: MediaLimits) -> Result<Vp9Video, MediaError> {
+    decode_webm_vp9_depth(data, 8u32, limits)
+}
+
+pub fn decode_webm_vp9_depth(data: [u8], depth: u32, limits: MediaLimits) -> Result<Vp9Video, MediaError> {
     let (track, packets) = webm_packets(data, limits, VP9)?
-    decode_vp9_packets(data, packets.vp9.as_slice(), track.width, track.height, limits)
+    decode_vp9_packets_depth(data, packets.vp9.as_slice(), track.width, track.height, depth, limits)
 }
 
 /// Decode WebM V_AV1 keyframes with the mandatory configuration record.
