@@ -45,6 +45,14 @@ def exercise(cli, root):
             command.extend(["-svtav1-params", options])
         subprocess.run([*command, "-f", "obu", path], capture_output=True, check=True)
         actual = verify(cli, path, count)
+        if name == "inter":
+            for ext, mode in [("ivf", "av1-ivf-main10"), ("webm", "webm-av1-main10"),
+                              ("mp4", "mp4-av1-main10")]:
+                container = root / ("video." + ext)
+                ffmpeg("-i", path, "-c:v", "copy", container)
+                assert verify(cli, container, count, mode) == actual
+                if ext == "mp4":
+                    assert verify(cli, container, count, "timed-av1-main10") == actual
         if count > 1:
             assert any(x & 3 for x in actual[::2])
     damaged = root / "damaged.obu"
