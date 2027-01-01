@@ -42,6 +42,7 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Net", "tcp_connect") => "slime_cap_net_tcp_connect",
         ("Net", "tcp_connect_host") => "slime_cap_net_tcp_connect_host",
         ("Net", "tcp_connect_host_phased") => "slime_cap_net_tcp_connect_host_phased",
+        ("Net", "resolve_host") => "slime_cap_net_resolve_host",
         ("Net", "tcplistener_local_addr") => "slime_cap_net_tcplistener_local_addr",
         ("Net", "tcpstream_peer_addr") => "slime_cap_net_tcpstream_peer_addr",
         ("Net", "tcplistener_accept") => "slime_cap_net_tcplistener_accept",
@@ -173,6 +174,7 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Desktop", "desktopwindow_open_file_dialog") => "slime_cap_desktop_open_file_dialog",
         ("Desktop", "desktopwindow_save_file_dialog") => "slime_cap_desktop_save_file_dialog",
         ("Desktop", "pickedfile_read") => "slime_cap_desktop_file_read",
+        ("Desktop", "pickedfile_display_name") => "slime_cap_desktop_file_display_name",
         ("Desktop", "pickedfile_write") => "slime_cap_desktop_file_write",
         ("Desktop", "pickedfile_close") => "slime_cap_desktop_file_close",
         ("Desktop", "desktopwindow_clear_color") => "slime_cap_desktop_clear",
@@ -241,6 +243,7 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
                             }
                             "slime_cap_desktop_event_text"
                             | "slime_cap_desktop_clipboard_get"
+                            | "slime_cap_desktop_file_display_name"
                             | "slime_cap_desktop_file_read" => {
                                 syms.insert("slime_cap_desktop_free_buf");
                             }
@@ -288,6 +291,7 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
             "slime_cap_net_tcp_connect_host" => format!("declare i32 @{sym}(ptr, i64, i32, i64, ptr) nounwind"),
             "slime_cap_net_tcp_connect_host_phased" => format!("declare i32 @{sym}(ptr, i64, i32, i64, i64, ptr) nounwind"),
             "slime_cap_net_tcplistener_local_addr" | "slime_cap_net_tcpstream_peer_addr" => format!("declare i32 @{sym}(i64, ptr) nounwind"),
+            "slime_cap_net_resolve_host" => format!("declare i32 @{sym}(ptr, i64, ptr) nounwind"),
             "slime_cap_net_tcplistener_accept" => format!("declare i32 @{sym}(i64, i64, ptr, ptr) nounwind"),
             "slime_cap_net_tcplistener_close" | "slime_cap_net_tcpstream_shutdown_write" | "slime_cap_net_tcpstream_close" => {
                 format!("declare i32 @{sym}(i64) nounwind")
@@ -479,7 +483,7 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
             "slime_cap_desktop_next_event" => format!("declare i32 @{sym}(i64, i32, ptr) nounwind"),
             "slime_cap_desktop_event_u32" => format!("declare i32 @{sym}(i64, i32) nounwind"),
             "slime_cap_desktop_event_f32" => format!("declare float @{sym}(i64, i32) nounwind"),
-            "slime_cap_desktop_event_text" | "slime_cap_desktop_clipboard_get" => {
+            "slime_cap_desktop_event_text" | "slime_cap_desktop_clipboard_get" | "slime_cap_desktop_file_display_name" => {
                 format!("declare i32 @{sym}(i64, ptr, ptr) nounwind")
             }
             "slime_cap_desktop_get_size" | "slime_cap_desktop_begin_frame" => {

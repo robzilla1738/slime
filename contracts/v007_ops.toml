@@ -6322,6 +6322,18 @@ targets = ["vm", "jit", "native"]
 doc = "Resolves a granted hostname under dns_deadline_ns, blocks private/non-global IPs, then connects with a fresh relative connect_timeout_ns budget."
 
 [[builtins]]
+receiver = "Net"
+method = "resolve_host"
+kind = "cap"
+cap = "Net"
+signature = "Net.resolve_host(host: str) -> Result<SockAddr, IoError>"
+params = ["Str"]
+returns = "Result<SockAddr, IoError>"
+example = "pub fn main() uses { Net } { if false { let _ = Net.resolve_host(\"localhost\") } }"
+targets = ["vm", "jit", "native"]
+doc = "Resolves a granted hostname or loopback literal once to an IPv4 SockAddr with port 0."
+
+[[builtins]]
 receiver = "TcpStream"
 method = "peer_addr"
 kind = "handle"
@@ -7405,6 +7417,18 @@ mutates = true
 example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { let _ = w.clipboard_set(\"hi\"); let _ = w.close() }, Err(_) => {} } } }"
 targets = ["vm", "jit", "native"]
 doc = "Writes UTF-8 text to the clipboard."
+
+[[builtins]]
+receiver = "PickedFile"
+method = "display_name"
+kind = "handle"
+cap = "Desktop"
+signature = "PickedFile.display_name(self) -> Result<String, IoError>"
+params = []
+returns = "Result<String, IoError>"
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"t\", 64u32, 64u32) { Ok(mut w) => { match w.open_file_dialog(\"a.txt\", \"*\") { Ok(f) => { let _ = f.display_name(); let _ = f.close() }, Err(_) => {} }; let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Returns the basename display name of a granted PickedFile handle."
 
 [[builtins]]
 receiver = "DesktopWindow"

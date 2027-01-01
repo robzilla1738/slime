@@ -153,7 +153,7 @@ def _collect_sdk() -> dict[str, Any]:
         return {
             "kind": "macos-sdk",
             "sdk_version": _cmd(["xcrun", "--show-sdk-version"]),
-            "xcode_version": (_cmd(["xcodebuild", "-version"]) or "").splitlines()[0] if shutil.which("xcodebuild") else None,
+            "xcode_version": ((_cmd(["xcodebuild", "-version"]) or "").splitlines() or [None])[0] if shutil.which("xcodebuild") else None,
             "ios_sim_sdk": _cmd(["xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"]),
             "android_sdk": bool(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")),
         }

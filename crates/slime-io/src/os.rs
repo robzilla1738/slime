@@ -899,6 +899,42 @@ impl OsNet {
             Ok(out)
         })
     }
+
+    /// Resolves a granted hostname or loopback IPv4 literal once to an IPv4 `SocketAddr` with port 0.
+    pub fn resolve_host(&self, host: &str) -> IoResult<SocketAddr> {
+        if host.is_empty() || host.bytes().any(|b| b == 0) {
+            return Err(IoError::new(IoErrorKind::InvalidInput, "invalid host"));
+        }
+        if let Some(ip) = parse_host_ip_literal(host) {
+            if !self.grant.allows_resolve_ip(ip) {
+                return Err(IoError::new(IoErrorKind::PermissionDenied, format!("resolve denied for {host}")));
+            }
+            return match ip {
+                IpAddr::V4(v4) => Ok(SocketAddr::new(v4.octets(), 0)),
+                IpAddr::V6(_) => Err(IoError::new(IoErrorKind::NotSupported, "IPv6 SockAddr unsupported")),
+            };
+        }
+        let norm = normalize_hostname(host)?;
+        if norm == "localhost" {
+            let v4 = std::net::Ipv4Addr::LOCALHOST;
+            if self.grant.allows_resolve_ip(IpAddr::V4(v4)) || self.grant.allows_resolve_host(&norm) {
+                return Ok(SocketAddr::new(v4.octets(), 0));
+            }
+            return Err(IoError::new(IoErrorKind::PermissionDenied, "resolve denied for localhost"));
+        }
+        if !self.grant.allows_resolve_host(&norm) {
+            return Err(IoError::new(IoErrorKind::PermissionDenied, format!("resolve denied for {norm}")));
+        }
+        let addrs = (norm.as_str(), 0u16).to_socket_addrs().map_err(map_io_err)?;
+        for a in addrs {
+            if let IpAddr::V4(v4) = a.ip() {
+                if !is_forbidden_resolved_ip(IpAddr::V4(v4)) {
+                    return Ok(SocketAddr::new(v4.octets(), 0));
+                }
+            }
+        }
+        Err(IoError::new(IoErrorKind::NotFound, format!("no allowed IPv4 address for {norm}")))
+    }
 }
 
 impl NetHandleCap for OsNet {

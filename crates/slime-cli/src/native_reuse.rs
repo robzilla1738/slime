@@ -196,8 +196,12 @@ impl Key {
         // ConstValue's bitwise Hash for signed zero and NaN payloads.
         macro_rules! fields {
             ($($field:ident),*) => {
-                let Module { $($field,)* specializations, budget_frame_ms, comptime_origins: _, comptime_stats: _ } = mir;
+                let Module { $($field,)* specializations, lanes_metadata, budget_frame_ms, comptime_origins: _, comptime_stats: _ } = mir;
                 $($field.hash(self);)*
+                lanes_metadata.len().hash(self);
+                for (fid, lm) in lanes_metadata {
+                    (fid, lm.width_bits, lm.lanes, &lm.elem_bits).hash(self);
+                }
                 budget_frame_ms.map(f32::to_bits).hash(self);
                 specializations.len().hash(self);
                 for (name, cost) in specializations {

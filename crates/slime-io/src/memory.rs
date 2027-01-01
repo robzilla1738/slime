@@ -1094,6 +1094,45 @@ impl LoopbackNet {
         (Err(last_err), Some(ips))
     }
 
+    /// Resolves a granted hostname or loopback IPv4 literal via the deterministic DNS map.
+    pub fn resolve_host(&self, host: &str) -> IoResult<SocketAddr> {
+        if host.is_empty() || host.bytes().any(|b| b == 0) {
+            return Err(IoError::new(IoErrorKind::InvalidInput, "invalid host"));
+        }
+        if let Some(ip) = parse_host_ip_literal(host) {
+            if !self.grant.allows_resolve_ip(ip) {
+                return Err(IoError::new(IoErrorKind::PermissionDenied, format!("resolve denied for {host}")));
+            }
+            return match ip {
+                IpAddr::V4(v4) => Ok(SocketAddr::new(v4.octets(), 0)),
+                IpAddr::V6(_) => Err(IoError::new(IoErrorKind::NotSupported, "IPv6 SockAddr unsupported")),
+            };
+        }
+        let norm = normalize_hostname(host)?;
+        if norm == "localhost" {
+            let v4 = std::net::Ipv4Addr::LOCALHOST;
+            if self.grant.allows_resolve_ip(IpAddr::V4(v4)) || self.grant.allows_resolve_host(&norm) {
+                return Ok(SocketAddr::new(v4.octets(), 0));
+            }
+            return Err(IoError::new(IoErrorKind::PermissionDenied, "resolve denied for localhost"));
+        }
+        if !self.grant.allows_resolve_host(&norm) {
+            return Err(IoError::new(IoErrorKind::PermissionDenied, format!("resolve denied for {norm}")));
+        }
+        let ips = self
+            .dns
+            .get(&norm)
+            .ok_or_else(|| IoError::new(IoErrorKind::NotFound, format!("unknown host {norm}")))?;
+        for &ip in ips {
+            if let IpAddr::V4(v4) = ip {
+                if !is_forbidden_resolved_ip(ip) {
+                    return Ok(SocketAddr::new(v4.octets(), 0));
+                }
+            }
+        }
+        Err(IoError::new(IoErrorKind::NotFound, format!("no allowed IPv4 address for {norm}")))
+    }
+
     fn close_raw_stream(&mut self, stream: StreamId) {
         if let Some(s) = self.streams.remove(&stream) {
             if let Some(pid) = s.peer {

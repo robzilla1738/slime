@@ -520,6 +520,7 @@ typedef struct rec_conn {
     size_t tx_cap;
     int tx_overflow;
     int resp_emitted;
+    int ws_upgraded;
     char req_id[128];
 #ifdef SLIME_RECORD_HEAP
     size_t heap_index; /* One-based. Zero means outside a measured interval. */
@@ -3791,9 +3792,33 @@ static void consume_requests_locked(rec_conn_t *head, uint64_t ns) {
     if (pos && head->rx_len) memmove(head->rx, head->rx + pos, head->rx_len);
 }
 
+static void ws_scan_frames_locked(rec_conn_t *c, const uint8_t *buf, size_t n, int is_tx, uint64_t ns) {
+    size_t pos = 0u;
+    while (pos < n) {
+        if (n - pos < 2u) { http_gap_locked("truncated_ws_frame"); return; }
+        uint8_t b0 = buf[pos], b1 = buf[pos + 1u];
+        if ((b0 & 0x70u) != 0u) { http_gap_locked("invalid_ws_rsv"); return; }
+        uint8_t fin = (uint8_t)((b0 & 0x80u) != 0u), op = (uint8_t)(b0 & 0x0fu), masked = (uint8_t)((b1 & 0x80u) != 0u);
+        uint64_t plen = (uint64_t)(b1 & 0x7fu); size_t hdr = 2u;
+        if (plen == 126u) { if (n - pos < 4u) { http_gap_locked("truncated_ws_frame"); return; } plen = ((uint64_t)buf[pos+2u]<<8)|buf[pos+3u]; hdr = 4u; }
+        else if (plen == 127u) { if (n - pos < 10u || (buf[pos+2u] & 0x80u)) { http_gap_locked("invalid_ws_frame"); return; } plen = 0u; for (size_t i = 0u; i < 8u; i++) plen = (plen<<8)|buf[pos+2u+i]; hdr = 10u; }
+        if (op >= 8u && (!fin || plen > 125u)) { http_gap_locked("invalid_ws_control"); return; }
+        hdr += masked ? 4u : 0u;
+        if (hdr > n - pos || plen > (uint64_t)(n - pos - hdr)) { http_gap_locked("truncated_ws_frame"); return; }
+        if (!recording_full()) {
+            json_buf frame = {0}; uint8_t ev = is_tx ? SLIME_EV_RESPONSE_SENT : SLIME_EV_REQUEST_START;
+            begin_event(&frame, ev, is_tx ? "ResponseSent" : "RequestStart", c->handle, 1, ns);
+            json_text(&frame, "{\"ws\":true,\"fin\":"); json_text(&frame, fin ? "true" : "false");
+            json_kv_u(&frame, ",\"opcode\":", op); json_kv_u(&frame, ",\"masked\":", masked); json_kv_u(&frame, ",\"len\":", plen); json_char(&frame, '}');
+            finish_handle_event_locked(&frame, ev, c->req_id);
+        }
+        pos += hdr + (size_t)plen;
+    }
+}
 static void enc_net_read(uint64_t handle, const uint8_t *buf, size_t n, uint64_t ns) {
     if (!s_rec_enabled) return;
     rec_conn_t *c = find_or_alloc_conn_locked(handle, n > 0u);
+    if (c && c->ws_upgraded && n > 0u) { ws_scan_frames_locked(c, buf, n, 0, ns); return; }
     if (n == 0u) {
         if (c && c->next) http_gap_locked("ambiguous_pipeline_disconnect");
         if (c && c->req_emitted && !c->resp_emitted && !c->peer_eof) {
@@ -3873,10 +3898,8 @@ static void record_response_locked(rec_conn_t *c, const uint8_t *tx,
         json_char(&frame, '}');
     }
     c->resp_emitted = 1;
-    if (!exact || status < 200 || status > 599 || !c->req_emitted) {
-        c->reusable = 0;
-        http_gap_locked("ambiguous_response_framing");
-    }
+    if (status == 101 && clen == 0u) { c->ws_upgraded = 1; c->reusable = 0; }
+    else if (!exact || status < 200 || status > 599 || !c->req_emitted) { c->reusable = 0; http_gap_locked("ambiguous_response_framing"); }
     dec_active_request_locked(c);
     if (!full) finish_handle_event_locked(&frame, SLIME_EV_RESPONSE_SENT, c->req_id);
 }
@@ -3932,6 +3955,7 @@ static void consume_responses_locked(rec_conn_t *head, uint64_t ns) {
 static void enc_net_write(uint64_t handle, const uint8_t *buf, size_t n, uint64_t ns) {
     if (!s_rec_enabled) return;
     rec_conn_t *c = find_or_alloc_conn_locked(handle, 1);
+    if (c && c->ws_upgraded) { ws_scan_frames_locked(c, buf, n, 1, ns); return; }
     if (!c || c->resp_emitted) {
         http_gap_locked(c ? "unsupported_response_overlap" : "connection_limit_exceeded");
         return;

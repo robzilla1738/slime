@@ -39,6 +39,7 @@ extern uint32_t slime_cap_net_tcp_connect_host_phased(
     uint64_t dns_dl, uint64_t conn_timeout_ns, uint64_t *out_h);
 extern uint32_t slime_cap_net_tcplistener_local_addr(uint64_t h, uint32_t out_addr[2]);
 extern uint32_t slime_cap_net_tcpstream_peer_addr(uint64_t h, uint32_t out_addr[2]);
+extern uint32_t slime_cap_net_resolve_host(const uint8_t *host, uint64_t host_len, uint32_t out_addr[2]);
 extern uint32_t slime_cap_net_tcplistener_accept(
     uint64_t h, uint64_t dl, uint64_t *out_stream, uint32_t out_addr[2]);
 extern uint32_t slime_cap_net_tcpstream_read(
@@ -171,6 +172,10 @@ static void check_net_ipv6_loopback_roundtrip(void) {
         (const uint8_t *)"::1", 3u, addr[1], 0u, 500000000ULL, &cli_ph) == SLIME_IO_OK);
     assert(slime_cap_net_tcpstream_peer_addr(cli_ph, cli_peer) == SLIME_IO_OK && cli_peer[1] == addr[1]);
     assert(slime_cap_net_tcpstream_close(cli_ph) == SLIME_IO_OK);
+    uint32_t res_addr[2] = { 0, 0 };
+    assert(slime_cap_net_resolve_host((const uint8_t *)"127.0.0.1", 9u, res_addr) == SLIME_IO_OK && res_addr[0] == 0x7f000001u && res_addr[1] == 0u);
+    assert(slime_cap_net_resolve_host((const uint8_t *)"ungranted.invalid", 17u, res_addr) == SLIME_IO_ERR_PERMISSION_DENIED);
+    assert(slime_cap_net_resolve_host((const uint8_t *)"127.0.0.1", 9u, NULL) == SLIME_IO_ERR_INVALID_INPUT);
     assert(slime_cap_net_tcplistener_close(l) == SLIME_IO_OK);
 
     /* Hostname "localhost" is denied by hostname anti-SSRF even when granted. */

@@ -40,6 +40,7 @@ typedef struct rec_conn {
     size_t tx_cap;
     int tx_overflow;
     int resp_emitted;
+    int ws_upgraded;
     char req_id[128];
 #ifdef SLIME_RECORD_HEAP
     size_t heap_index; /* One-based. Zero means outside a measured interval. */
