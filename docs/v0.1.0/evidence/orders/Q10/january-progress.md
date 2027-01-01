@@ -389,3 +389,46 @@ python3 -B tools/q05/build_offline_help.py --check
 SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_numerics_docs.py
 SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_numerics_edges.py
 ```
+
+## Follow-ups 79 through 83
+
+These are implementation merges on the staging branch, without ledger acceptance. macOS 27.3 arm64. SLIME is the optimized seed at 34fcce2f. Use a development build of the capacity compiler at 5215abc2 as SLIME_BIN, and stage two from 71d2e30e as Z03_SLIMEC. Tool versions, initial failures, costs and focused author commands are in the linked evidence.
+
+| Staged merge | Independent result |
+| --- | --- |
+| ff479162 | [Capacity](../Z02/buffer-capacity.md) including swapped buffers and UTF-8 growth returned zero on VM, JIT, native and Wasm, with no Wasm trap. |
+| c523878a | [Closures](../Z03/README.md) returned 8, 23 and 54 with two mutations each on seed, self-hosted VM and C. All 12 callback tests passed. |
+| c5751ae8 | [AV1](../D09/README.md) matched libdav1d on 38 spatial inter pictures and 14 pictures across a restart at SVT preset 11. Preset 10 enables temporal references and remains unsupported with code 2023. |
+| 874ecf93 | [Developer tools](../Q06/devtools.md) passed 10 independent documentation clients and 10 separate edge clients. The count of 175 top-level packages excludes nested manifests. |
+| c0f3eed5 | [Blood LZ4](../Z02/README.md) passed all 107 original tests plus an interior dictionary loan bounded by four guard bytes, in both runtimes. Slime JIT took 98.99 seconds. All 14 linked Blood checks passed. |
+
+Use the native media driver at 4a1a08ac as MCLI. For LZ4, SRC is the pinned pkg/lz4 directory described in the Blood evidence, OUT is an empty scratch directory and BLOOD_BIN points to Blood 0.0.27. The last command reproduces the open AV1 case.
+
+```sh
+python3 -B crates/slime-cli/tests/vec_capacity.py
+python3 -B - <<'PY'
+import runpy
+from pathlib import Path
+check = runpy.run_path("crates/slime-cli/tests/vec_capacity.py")["test_capacity"]
+check.__globals__["PROGRAM"] = Path("crates/slime-cli/tests/review_capacity_swap.slime").read_text()
+check()
+PY
+input=compiler/tests/review_repeated_capture.slime
+"$SLIME" run "$input" --no-record
+"$Z03_SLIMEC" run "$input"
+"$Z03_SLIMEC" build "$input" --rt compiler/rt/slime_selfhost_rt.c -o target/probe && target/probe
+python3 -B compiler/tests/anonymous.py
+python3 -B packages/media/tests/test_av1_inter.py "$MCLI"
+python3 -B packages/media/tests/review_av1_restart.py "$MCLI" 11
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_devtools_docs.py
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_devtools_edges.py
+cargo build --offline --locked -p slime-port
+cargo test --offline --locked -p slime-port --test z02_linked_packages blood_
+mkdir -p "$OUT/source"
+cp "$SRC"/*.blood "$OUT/source/"
+cp crates/slime-port/tests/review_lz4.blood "$OUT/source/"
+(cd "$OUT/source" && "$BLOOD_BIN" test --offline)
+target/debug/slime-port pkg blood "$OUT/source" -o "$OUT/translated" --json
+"$SLIME_BIN" test "$OUT/translated" --no-record --offline --backend jit --jobs 2
+python3 -B packages/media/tests/review_av1_restart.py "$MCLI" 10
+```

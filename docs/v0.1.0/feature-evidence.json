@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "0cabaef865e626e297928bb27a94c07af19187da",
-    "note": "AVC High and predictive HEVC I/P playback passed interleaved MP4 checks with refresh. B pictures, multiple references, additional profiles, conformance and device results remain open.",
+    "commit": "c5751ae8c89728065022732c9065c965492eb3c0",
+    "note": "AV1 low-delay spatial inter prediction passed 38 pictures plus a 14-picture sequence restart. SVT preset 10 requires unsupported temporal references. Additional profiles, device and conformance targets remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -234,8 +234,8 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "cdc81598df61747af3b4b384ad9e12a3c7eca752",
-    "note": "165 top-level packages, 173 manifests including 167 without grants. All twelve new numerical libraries passed independent clients after the regression fix. 300 packages, 200 without grants, external use and full qualification remain open.",
+    "commit": "874ecf934695afd36481e06ba10ed2692149bc01",
+    "note": "175 top-level packages. Audit passed 183 manifests, including 177 without grants, and 370 tests. Ten new developer packages passed independent clients. 300 packages, 200 without grants, external use and full qualification remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "cdc81598df61747af3b4b384ad9e12a3c7eca752",
-    "note": "78 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "c0f3eed58f797defbdfaf2bf0b3cb8f2e5371789",
+    "note": "83 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -486,14 +486,14 @@
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "1506a7b2844c30e0bf1397d9b43ffcb195f77608",
-    "note": "Blood color matches 50 original tests in VM and JIT. Two of 20 Blood packages now have full parity. 99 of 247 files parse. Other language corpora, signatures, translations and runtime limits remain open.",
+    "commit": "c0f3eed58f797defbdfaf2bf0b3cb8f2e5371789",
+    "note": "Blood LZ4 matches all 107 upstream tests on JIT and one independent dictionary case. Three of 20 Blood packages run their suites. 122 of 247 files parse. The budget check fires at function exit. Other packages, languages and parity targets remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "801d43fcd7fb6ea385b15bfcd6f42c778ddd95f5",
-    "note": "Self-hosted vector and matrix operations, named function values and higher-order calls execute in VM and generated C. Stage two and three match at 731,512 bytes. Closures, captures, signed wide integers and full execution parity remain open.",
+    "commit": "c523878a9b3a067cfa0217064f4724775a1e83db",
+    "note": "Self-hosted closures, mutable captures and escape checks. VM and generated C agree on repeated captures, and two bootstrap stages match. Full runtime, callback, diagnostic and size parity remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },

@@ -8,6 +8,8 @@
 
 Keep all five original gaps below open. Four additional provisional orders contain missing functionality. W03 rejects enclosing writes and runs plain worlds in parallel. Borrowed and owned state still use serial execution. Column layout and GPU dispatch remain open. S04 needs compact continuations for the remaining wait shapes. S05 needs safe Slime access to protected HTTP/3. P07 needs platform coverage for its compiler bundle. The owner approved adding locked QUIC/TLS libraries and preparing a local companion Clang bundle with license notices. The native HTTP/3 transport and grant provider are staged. Safe Slime and cross-engine support remain open.
 
+At c0f3eed5, temporal AV1 motion vectors still fail the documented SVT preset 10 restart. The self-hosted compiler increased from 731,512 to 748,712 bytes and the media driver grew by 68,160 bytes. The Blood reader grew 3.52% and reports allocation-budget violations at function exit. Keep instruction-level enforcement, the other 17 Blood packages, full standard library execution and guarded size comparisons open. The developer library batch brings the top-level count to 175 of 300. Manifest counts include nested projects.
+
 The following measurements guide optimization. They do not waive the 2% time and 1% size limits for guarded programs. Compare guarded artifacts with the last qualified build on a quiet host.
 
 - Migration batch wall time increased about 3% under concurrent load. The development port tool grew 5.69% versus its preceding change. Repeat on the qualified host.
