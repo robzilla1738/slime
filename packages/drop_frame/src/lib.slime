@@ -1,0 +1,34 @@
+//! Convert zero-based 30000/1001 video frame offsets into SMPTE drop-frame labels packed as decimal HHMMSSFF u32. Wrap at 24 hours. Skip labels 00 and 01 at non-tenth minutes. Return count or fail before writing for short output.
+
+@copy
+pub enum DropFrameError {
+    Capacity,
+}
+
+@no_alloc
+pub fn labels(frames: [u32], mut dst: [u32]) -> Result<usize, DropFrameError> {
+    if dst.len() < frames.len() { return Err(.Capacity) }
+    for i in 0usize..frames.len() {
+        let f = frames[i] % 2589408u32
+        let blocks = f / 17982u32
+        let tail = f % 17982u32
+        let mut label = f + 18u32 * blocks
+        if tail >= 1800u32 { label += 2u32 * ((tail - 2u32) / 1798u32) }
+        let seconds = label / 30u32
+        let minutes = seconds / 60u32
+        dst[i] = (minutes / 60u32) * 1000000u32 + (minutes % 60u32) * 10000u32 + (seconds % 60u32) * 100u32 + label % 30u32
+    }
+    Ok(frames.len())
+}
+
+test "example" {
+    let mut dst = [0u32; 2]
+    assert labels([1800u32,17982u32],mut dst)? == 2usize
+    assert dst[0usize] == 10002u32 && dst[1usize] == 100000u32
+}
+
+test "boundaries" {
+    let mut out = [0u32; 2]
+    assert labels([2589407u32,2589408u32],mut out)? == 2usize
+    assert out[0usize] == 23595929u32 && out[1usize] == 0u32
+}
