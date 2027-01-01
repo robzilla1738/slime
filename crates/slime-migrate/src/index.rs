@@ -9,6 +9,7 @@ use syn::{Fields, File, ImplItem, Item, ReturnType};
 /// Collected type signatures and struct layouts across a single file or whole crate.
 #[derive(Clone, Debug, Default)]
 pub struct CrateIndex {
+    pub(crate) glob_modules: BTreeMap<String, crate::glob_modules::Surface>,
     /// Checked direct Display adapters by unambiguous nominal type.
     pub(crate) display_types: BTreeMap<String, Option<bool>>,
     /// Mutable parameter positions, including any explicit receiver. An

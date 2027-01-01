@@ -53,16 +53,24 @@ impl Emitter {
                     self.extra_root_priv_reexports.join(", ")
                 ));
             }
-            for (is_pub, m) in &self.extra_root_mods {
-                let kw = if *is_pub { "pub mod" } else { "mod" };
+            for (is_pub, m) in self.extra_root_mods.clone() {
+                let kw = if is_pub { "pub mod" } else { "mod" };
                 let root_p = if self.extra_root_mod_path.is_empty() {
                     "crate._crate_root"
                 } else {
                     self.extra_root_mod_path.as_str()
                 };
-                self.out.push_str(&format!(
-                    "{kw} {m} {{\n    pub use {root_p}.{m}.*\n}}\n"
-                ));
+                let path = format!("{root_p}.{m}");
+                self.out.push_str(&format!("{kw} {m} {{\n"));
+                self.indent += 1;
+                let local = std::mem::take(&mut self.file_local_names);
+                if !self.emit_glob_modules(&path, true) {
+                    self.write_indent();
+                    self.out.push_str(&format!("pub use {path}.*\n"));
+                }
+                self.file_local_names = local;
+                self.indent -= 1;
+                self.out.push_str("}\n");
             }
             self.out.push('\n');
         }
@@ -321,6 +329,11 @@ impl Emitter {
             // First rewrite `crate.<sym>` imports targeting extracted `_crate_root` items/modules,
             // then emit a forwarding shim module if the rewritten path names a known module.
             for rewritten in self.rewrite_crate_use(&line) {
+                if let Some(path) = rewritten.strip_suffix(".*") {
+                    if self.emit_glob_modules(path, !matches!(iu.vis, Visibility::Inherited)) {
+                        continue;
+                    }
+                }
                 if let Some((alias, target_mod)) = self.match_module_reexport(&rewritten) {
                     if !self.file_local_names.contains(&alias) {
                         self.write_indent();
@@ -343,6 +356,27 @@ impl Emitter {
                 self.out.push_str(&format!("use {rewritten}\n"));
             }
         }
+    }
+
+    // Return true only when the forwarded names exhaust the glob.
+    fn emit_glob_modules(&mut self, path: &str, public: bool) -> bool {
+        let Some(local) = path.strip_prefix("crate.") else { return false };
+        let original = if self.index.glob_modules.contains_key(local) {
+            local.to_owned()
+        } else {
+            local.strip_prefix("_crate_root.").unwrap_or(local).replacen("._crate_root.", ".", 1)
+        };
+        let Some(surface) = self.index.glob_modules.get(&original).cloned() else {
+            return false;
+        };
+        let visibility = if public { "pub " } else { "" };
+        for (name, target) in surface.modules {
+            if self.file_local_names.insert(name.clone()) {
+                self.write_indent();
+                self.out.push_str(&format!("{visibility}mod {name} {{ pub use crate.{target}.* }}\n"));
+            }
+        }
+        !surface.has_items
     }
 
     fn match_module_reexport(&self, line: &str) -> Option<(String, String)> {
@@ -526,6 +560,7 @@ impl Emitter {
         self.emit_non_test_cfg(&im.attrs, line);
         let name = escape_ident(&im.ident.to_string());
         if let Some((_, items)) = &im.content {
+            let parent_names = std::mem::replace(&mut self.file_local_names, crate::collect_file_local_names(items));
             let parent_display = std::mem::replace(&mut self.display_paths, display::paths(items));
             let parent_text = std::mem::replace(&mut self.text_bound, into_text::TextBound::for_items(items));
             let parent_casts = std::mem::take(&mut self.float_casts);
@@ -547,6 +582,7 @@ impl Emitter {
             self.text_bound = parent_text;
             self.float_casts = parent_casts;
             self.display_paths = parent_display;
+            self.file_local_names = parent_names;
             let end_line = im
                 .content
                 .as_ref()
