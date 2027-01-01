@@ -29,6 +29,28 @@ class ConstantArrays(unittest.TestCase):
             }
         """, "-4\n9\n19\n9\n7\n9\n")
 
+    def test_nested_arrays(self):
+        self.compare("""
+            const TABLE: [[i32;2];2] = [[4i32,3i32],[9i32;2]]
+            const WEIGHTS: [f32;2] = [2.0f32,-3.0f32]
+            pub fn main() {
+                println(TABLE[0usize][1usize])
+                println(TABLE[1usize][0usize])
+                println(WEIGHTS[0usize] == 2.0f32)
+            }
+        """, "3\n9\ntrue\n")
+
+    def test_unused_bad_length(self):
+        with tempfile.TemporaryDirectory(dir=".") as td:
+            path = Path(td) / "main.slime"
+            path.write_text("const UNUSED: [u8;2] = [0u8]\npub fn main() {}")
+            for key in ("SLIME", "Z03_SLIMEC"):
+                with self.subTest(compiler=key):
+                    run = subprocess.run([os.environ[key], "check", path],
+                                         capture_output=True, text=True, timeout=10)
+                    self.assertGreater(run.returncode, 0)
+                    self.assertIn("E0301", run.stdout + run.stderr)
+
     def test_modules(self):
         self.compare("""
             mod red
