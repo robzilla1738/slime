@@ -7,6 +7,7 @@ pub mod gpu
 pub mod png
 pub mod jpeg
 pub mod webp
+mod ivf
 pub mod vp8
 mod vp9_tables
 mod vp9_transform
@@ -478,4 +479,26 @@ test "VP9 packet ranges and invisible reference budgets" {
     packets[2usize].end = 44usize
     packets[2usize].start = 42usize
     assert vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits).is_err()
+}
+
+test "AV1 track header at byte zero shares the packet OBU budget" {
+    // The first encoded picture from the stream above, with the sequence
+    // moved into CodecPrivate and the frame occupying its packet to the end.
+    let data = [
+        129u8, 0u8, 12u8, 0u8, 10u8, 11u8, 2u8, 0u8, 0u8, 5u8, 21u8, 127u8, 252u8,
+        74u8, 249u8, 0u8, 64u8, 48u8, 16u8, 0u8, 164u8, 2u8, 4u8, 16u8, 32u8,
+        129u8, 0u8, 0u8, 3u8, 37u8, 5u8, 161u8, 101u8, 126u8, 176u8, 159u8, 37u8,
+        11u8, 111u8,
+    ]
+    let config = av1.Av1Packet { start: 0usize, end: 17usize }
+    let packets = [av1.Av1Packet { start: 17usize, end: 39usize }]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_chunks = 1usize
+    assert av1.decode_av1_packets(data, packets, 64u32, 64u32, Some(config), limits).is_err()
+    limits.max_chunks = 2usize
+    assert av1.decode_av1_packets(data, packets, 64u32, 64u32, None, limits).is_err()
+    let frames = av1.decode_av1_packets(data, packets, 64u32, 64u32, Some(config), limits)?
+    assert frames.len() == 1usize && frames[0usize].pixels.len() == 6144usize
+    assert frames[0usize].pixels[0usize] == 81u8 && frames[0usize].pixels[4096usize] == 90u8
+    assert frames[0usize].pixels[6143usize] == 240u8
 }

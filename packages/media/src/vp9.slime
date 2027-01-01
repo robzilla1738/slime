@@ -1,7 +1,8 @@
 //! VP9 Profile 0 shown keyframes and single-reference video, returned in cropped planar 8-bit 4:2:0.
 //! Bitstream and decoding process specification v0.7 sections 6 and 8.
+use super.ivf.{Ivf}
 use super.common.{
-    MediaError, MediaLimits, media_err, match_fourcc, read_u16_le, read_u32_le,
+    MediaError, MediaLimits, media_err,
     read_u32_be, validate_image_rgba_bytes, alloc_zeroed_bytes,
 }
 use super.vp9_entropy.{Range, Model, probabilities}
@@ -643,34 +644,13 @@ pub fn decode_vp9_packets(data: [u8], packets: [Vp9Packet], width: u32, height: 
 
 /// Fixed-resolution VP90 IVF. Each packet must be a single displayed frame.
 pub fn decode_vp9_ivf(data: [u8], limits: MediaLimits) -> Result<Vp9Video, MediaError> {
-    if data.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1840u32)) }
-    if data.len() < 32usize { return Err(media_err(.Truncated, 0usize, 1841u32)) }
-    if !match_fourcc(data, 0usize, 68u8, 75u8, 73u8, 70u8) || !match_fourcc(data, 8usize, 86u8, 80u8, 57u8, 48u8) {
-        return Err(media_err(.InvalidMagic, 0usize, 1842u32))
-    }
-    if read_u16_le(data, 4usize)? != 0u16 || read_u16_le(data, 6usize)? != 32u16 {
-        return Err(media_err(.InvalidHeader, 4usize, 1843u32))
-    }
-    let w = read_u16_le(data, 12usize)?.to_u32()
-    let h = read_u16_le(data, 14usize)?.to_u32()
-    let expected = read_u32_le(data, 24usize)?
+    let mut track = Ivf.open(data, [86u8, 80u8, 57u8, 48u8], limits)?
     let mut packets: Vec<Vp9Packet> = Vec.new()
-    let mut pos = 32usize
-    while pos < data.len() {
-        if packets.len() >= limits.max_frames || packets.len() >= limits.max_chunks {
-            return Err(media_err(.LimitExceeded, pos, 1844u32))
-        }
-        if data.len() - pos < 12usize { return Err(media_err(.Truncated, pos, 1845u32)) }
-        let n = read_u32_le(data, pos)?.to_usize()
-        pos += 12usize
-        if n > data.len() - pos { return Err(media_err(.Truncated, pos, 1846u32)) }
-        packets.push(Vp9Packet { start: pos, end: pos + n, invisible: false })
-        pos += n
+    while let Some(bounds) = track.packet(data)? {
+        let (start, end) = bounds
+        packets.push(Vp9Packet { start: start, end: end, invisible: false })
     }
-    if expected != 0u32 && expected != 4294967295u32 && expected.to_usize() != packets.len() {
-        return Err(media_err(.InvalidData, pos, 1848u32))
-    }
-    decode_vp9_packets(data, packets.as_slice(), w, h, limits)
+    decode_vp9_packets(data, packets.as_slice(), track.width, track.height, limits)
 }
 
 fn signed(v: i32) -> i32 { clip(v + 128i32) - 128i32 }

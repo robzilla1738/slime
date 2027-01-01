@@ -1,6 +1,7 @@
 //! AV1 keyframe streams and reduced still pictures with 8-bit intra reconstruction.
 //! Adaptive CDFs and filter tables from AV1 Specification sections 8-9.
 //! https://aomediacodec.github.io/av1-spec/
+use super.ivf.{Ivf}
 use super.av1_motion.{Field, Motion}
 use super.av1_tables.{
     TX_CDF, setup_coefficients, TXB_SKIP, EOB_PT_16, EOB_PT_32,
@@ -411,6 +412,8 @@ impl Bits {
 
 @copy
 struct Sequence {
+    profile_level: u8,
+    color_flags: u8,
     still: bool,
     reduced: bool,
     width_bits: usize,
@@ -437,7 +440,7 @@ struct Sequence {
 
 // An operating point's timing and initial display delay do not alter
 // intra prediction. Reject decoder models until timed frame removal is supported.
-fn operating_points(mut r: Bits, data: [u8]) -> Result<(), MediaError> {
+fn operating_points(mut r: Bits, data: [u8]) -> Result<(usize, bool), MediaError> {
     if r.flag(data) {
         if r.read(data, 32usize) == 0usize || r.read(data, 32usize) == 0usize {
             return Err(media_err(.InvalidHeader, r.pos / 8usize, 1740u32))
@@ -452,12 +455,15 @@ fn operating_points(mut r: Bits, data: [u8]) -> Result<(), MediaError> {
     }
     let delay = r.flag(data)
     let count = r.read(data, 5usize) + 1usize
+    let mut first = (0usize, false)
     for i in 0usize..count {
         let _idc = r.read(data, 12usize)
-        if r.read(data, 5usize) > 7usize { let _tier = r.flag(data) }
+        let level = r.read(data, 5usize)
+        let tier = level > 7usize && r.flag(data)
+        if i == 0usize { first = (level, tier) }
         if delay && r.flag(data) { let _initial = r.read(data, 4usize) }
     }
-    Ok(())
+    Ok(first)
 }
 
 fn sequence(data: [u8], limits: MediaLimits) -> Result<Sequence, MediaError> {
@@ -466,7 +472,7 @@ fn sequence(data: [u8], limits: MediaLimits) -> Result<Sequence, MediaError> {
     let still = r.flag(data)
     let reduced = r.flag(data)
     if profile > 1usize || (reduced && !still) { return Err(media_err(.UnsupportedCodec, 0usize, 1703u32)) }
-    if reduced { let _level = r.read(data, 5usize) } else { operating_points(mut r, data)? }
+    let (level, tier) = if reduced { (r.read(data, 5usize), false) } else { operating_points(mut r, data)? }
     let wb = r.read(data, 4usize) + 1usize
     let hb = r.read(data, 4usize) + 1usize
     let width = r.read(data, wb) + 1usize
@@ -509,12 +515,15 @@ fn sequence(data: [u8], limits: MediaLimits) -> Result<Sequence, MediaError> {
     }
     let full = (!mono && identity) || r.flag(data)
     let sub = if !mono && profile == 0usize { 2usize } else { 1usize }
-    if sub == 2usize { let _position = r.read(data, 2usize) }
+    let mut flags = if tier { 128u8 } else { 0u8 }
+    if mono { flags = flags | 28u8 }
+    if sub == 2usize { flags = flags | 12u8 | r.read(data, 2usize).to_u8() }
     let separate = !mono && r.flag(data)
     let grain = r.flag(data)
     r.align(data, true)?
     if r.pos / 8usize != data.len() { return Err(media_err(.InvalidHeader, 0usize, 1706u32)) }
-    Ok(Sequence { still: still, reduced: reduced, width_bits: wb, height_bits: hb, id_bits: id_bits,
+    Ok(Sequence { profile_level: (profile * 32usize + level).to_u8(), color_flags: flags,
+                  still: still, reduced: reduced, width_bits: wb, height_bits: hb, id_bits: id_bits,
                   hint_bits: hint_bits, screen: screen, choose_integer: choose_integer, grain: grain, width: width, height: height, sb: sb, mono: mono, sub: sub,
                   full: full, matrix: matrix, filter: filter, edge: edge, separate: separate, superres: superres,
                   cdef: cdef, restoration: restoration })
@@ -2547,6 +2556,11 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span])
 pub fn decode_av1_video(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
     if limits.max_frames == 0usize { return Err(media_err(.LimitExceeded, 0usize, 1724u32)) }
     let obus = parse_av1_obus(data, limits)?
+    decode_obus(data, obus.as_slice(), limits, 0u32, 0u32, None)
+}
+
+fn decode_obus(data: [u8], obus: [Av1Obu], limits: MediaLimits,
+               width: u32, height: u32, private: Option<Av1Packet>) -> Result<Vec<Av1Still>, MediaError> {
     let mut frames: Vec<Av1Still> = Vec.new()
     let mut current: Option<Sequence> = None
     let mut remaining = limits.max_output_bytes
@@ -2559,6 +2573,15 @@ pub fn decode_av1_video(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>
         if f.obu_type == 1u8 {
             if pending || still { return Err(media_err(.InvalidData, f.offset, 1725u32)) }
             let parsed = sequence(data[f.offset..(f.offset + f.size)], limits)?
+            if width > 0u32 && (parsed.width != width.to_usize() || parsed.height != height.to_usize()) {
+                return Err(media_err(.InvalidDimensions, f.offset, 1760u32))
+            }
+            if let Some(record) = private {
+                let start = record.start
+                if data[start + 1usize] != parsed.profile_level || data[start + 2usize] != parsed.color_flags {
+                    return Err(media_err(.InvalidHeader, start, 1761u32))
+                }
+            }
             still = parsed.still
             current = Some(parsed)
             pending = true
@@ -2611,4 +2634,98 @@ pub fn decode_av1_still(data: [u8], limits: MediaLimits) -> Result<Av1Still, Med
         Some(frame) => Ok(frame),
         None => Err(media_err(.InvalidData, 0usize, 1726u32)),
     }
+}
+
+/// One low-overhead temporal unit in the original container buffer.
+@copy
+pub struct Av1Packet {
+    pub start: usize,
+    pub end: usize,
+}
+
+fn same_sequence(data: [u8], a: Av1Obu, b: Av1Obu) -> bool {
+    if a.size != b.size { return false }
+    for i in 0usize..a.size {
+        if data[a.offset + i] != data[b.offset + i] { return false }
+    }
+    true
+}
+
+// Resolve sized and final unsized OBUs within each packet separately. Store
+// absolute spans rather than concatenating the compressed payloads. WebM
+// CodecPrivate may supply the only sequence header for the entire track.
+pub fn decode_av1_packets(data: [u8], packets: [Av1Packet], width: u32, height: u32,
+                          private: Option<Av1Packet>, limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
+    if data.len() > limits.max_input_bytes || packets.len() > limits.max_frames || packets.len() > limits.max_chunks {
+        return Err(media_err(.LimitExceeded, 0usize, 1762u32))
+    }
+    let _ = validate_image_rgba_bytes(width, height, limits, 0usize)?
+    let mut units: Vec<Av1Obu> = Vec.new()
+    let mut first: Option<Av1Obu> = None
+    let mut budget = limits
+    if let Some(record) = private {
+        let start = record.start
+        if record.end > data.len() || record.end.saturating_sub(start) < 4usize ||
+           data[start] != 129u8 || (data[start + 3usize] & 224u8) != 0u8 {
+            return Err(media_err(.InvalidHeader, start, 1763u32))
+        }
+        let offset = start + 4usize
+        let obus = parse_av1_obus(data[offset..record.end], budget)?
+        budget.max_chunks -= obus.len()
+        for j in 0usize..obus.len() {
+            let mut entry = obus[j]
+            if entry.obu_type == 5u8 { continue }
+            if entry.obu_type != 1u8 || j != 0usize { return Err(media_err(.InvalidHeader, start, 1764u32)) }
+            entry.offset += offset
+            first = Some(entry)
+        }
+    }
+    let mut previous = 0usize
+    for i in 0usize..packets.len() {
+        let packet = packets[i]
+        if packet.start < previous || packet.end > data.len() || packet.start >= packet.end {
+            return Err(media_err(.InvalidData, packet.start, 1765u32))
+        }
+        previous = packet.end
+        let obus = parse_av1_obus(data[packet.start..packet.end], budget)?
+        budget.max_chunks -= obus.len()
+        let mut seen_frame = false
+        let mut seen_seq = false
+        for j in 0usize..obus.len() {
+            let mut entry = obus[j]
+            entry.offset += packet.start
+            if entry.obu_type == 1u8 {
+                if seen_seq || seen_frame { return Err(media_err(.InvalidHeader, entry.offset, 1766u32)) }
+                if private.is_some() {
+                    if let Some(prior) = first {
+                        if !same_sequence(data, prior, entry) { return Err(media_err(.InvalidHeader, entry.offset, 1767u32)) }
+                    }
+                    first = Some(entry)
+                }
+                seen_seq = true
+            } else if entry.obu_type == 3u8 || entry.obu_type == 6u8 {
+                if seen_frame { return Err(media_err(.UnsupportedFeature, entry.offset, 1768u32)) }
+                if i == 0usize && !seen_seq {
+                    if let Some(prior) = first { units.push(prior) }
+                }
+                seen_frame = true
+            } else if entry.obu_type == 4u8 && !seen_frame {
+                return Err(media_err(.InvalidData, entry.offset, 1769u32))
+            }
+            units.push(entry)
+        }
+        if !seen_frame { return Err(media_err(.Truncated, packet.end, 1770u32)) }
+    }
+    decode_obus(data, units.as_slice(), limits, width, height, private)
+}
+
+/// Decode an AV01 IVF track containing one displayed keyframe per packet.
+pub fn decode_av1_ivf(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
+    let mut track = Ivf.open(data, [65u8, 86u8, 48u8, 49u8], limits)?
+    let mut packets: Vec<Av1Packet> = Vec.new()
+    while let Some(bounds) = track.packet(data)? {
+        let (start, end) = bounds
+        packets.push(Av1Packet { start: start, end: end })
+    }
+    decode_av1_packets(data, packets.as_slice(), track.width, track.height, None, limits)
 }
