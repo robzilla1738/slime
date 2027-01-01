@@ -3,6 +3,7 @@
 //! and pre-scanning reassigned `let` bindings into `let mut`.
 
 mod branches;
+mod json;
 mod buffers;
 mod intrinsics;
 mod text;
@@ -32,6 +33,7 @@ struct BloodCtx<'a> {
     /// Functions returning `Result` because they had a Blood `fails { ... }` clause.
     fails_fns: BTreeSet<String>,
     multi_errors: BTreeMap<String, Vec<String>>,
+    packed_sizes: BTreeMap<String, u64>,
     /// True when the active function carries `@overflow(wrap)`.
     wrapping_ops: bool,
     /// True when the active function had a Blood `fails { ... }` clause.
@@ -107,6 +109,7 @@ pub(super) fn emit_linked(
         soa_structs: BTreeMap::new(),
         fails_fns: BTreeSet::new(),
         multi_errors: BTreeMap::new(),
+        packed_sizes: BTreeMap::new(),
         wrapping_ops: false,
         in_fails_fn: false,
         error_union: None,
@@ -233,6 +236,8 @@ fn fmt_type_static(ty: &TypeExpr, namespace: &[String]) -> String {
                 segments.iter().map(|s| safe_ident(s)).collect::<Vec<_>>().join(".")
             };
             let base = match base.as_str() {
+                "json.Token" => "_BloodJsonToken".into(),
+                "json.Bad" => "_BloodJsonBad".into(),
                 "u64.Wide" => "_BloodWide".into(),
                 "bigint.BigInt" => "BigInt".into(),
                 "buf" => "Vec".to_owned(),
@@ -285,6 +290,7 @@ impl BloodCtx<'_> {
                 }
             }
             Item::Struct(st) => {
+                self.index_layout(st,alias);
                 let defaults = st.fields.iter().filter_map(|field| {
                     field.default.as_ref().map(|expr| (field.name.clone(), expr.clone()))
                 }).collect();
@@ -519,10 +525,12 @@ impl BloodCtx<'_> {
 
     fn emit_struct(&mut self, st: &StructDecl) {
         let name = safe_ident(&st.name);
+        self.derive_json(st);
         let view = st.fields.iter().any(|f| matches!(f.ty, TypeExpr::Slice(_)));
         let table = self.enum_tables.iter().any(|id| self.local_types[0].get(id) == Some(&name))
             && st.fields.iter().all(|f| matches!(f.ty, TypeExpr::Array(..)));
-        if !view && (has_attr(&st.attrs, "derive") || table) {
+        let owns_text = st.fields.iter().any(|field| self.fmt_type(&field.ty) == "str");
+        if !view && !owns_text && (has_attr(&st.attrs, "derive") || table) {
             self.em.writeln("@copy");
         }
         let vis = if st.is_pub { "pub " } else { "" };
@@ -1432,6 +1440,7 @@ impl BloodCtx<'_> {
     fn record_name(&self, path: &[String], expected_ty: Option<&str>) -> Option<String> {
         let path=path.strip_prefix(self.namespace).unwrap_or(path);
         if path.is_empty() { return expected_ty.map(str::to_owned); }
+        if path == ["std","json","Bad"] { return Some("_BloodJsonBad".into()); }
         if path == ["std", "u64", "Wide"] { return Some("_BloodWide".into()); }
         if let [scope, name] = path {
             if scope == "std" && matches!(name.as_str(),"Overflow"|"DivByZero"|"Malformed") {
@@ -1498,7 +1507,7 @@ impl BloodCtx<'_> {
             Expr::Char(_, _) => Some("u8".to_owned()),
             Expr::Field(base, field, _) => {
                 if let Some(path)=intrinsics::path(expr) {
-                    let id=safe_ident(&path);
+                    let id=safe_ident(path.strip_prefix(&format!("{}.",self.namespace.join("."))).unwrap_or(&path));
                     if self.enum_tables.contains(&id) {return self.lookup_type(&id)}
                 }
                 if let Some(bt) = self.infer_expr_type(base) {
@@ -1508,6 +1517,7 @@ impl BloodCtx<'_> {
                             return types.split(',').nth(index).map(|s| s.trim().to_owned());
                         }
                     }
+                    if bt=="_BloodWide" && matches!(field.as_str(),"hi"|"lo") {return Some("u64".into());}
                     let clean = bt.strip_suffix("SoA").unwrap_or(&bt);
                     if let Some(ft) = self.struct_fields.get(&(clean.to_owned(), safe_ident(field))) {
                         return if bt.ends_with("SoA") {
@@ -1541,6 +1551,12 @@ impl BloodCtx<'_> {
                     .map(|s| s.split(';').next().unwrap_or(s).to_owned())
             }
             Expr::Call { callee, type_args, args, .. } => {
+                match intrinsics::path(callee).as_deref() {
+                    Some("std.json.encode") => return Some("String".into()),
+                    Some("std.json.get_str") => return Some("Result<String, _BloodJsonBad>".into()),
+                    Some("std.json.decode") => return Some(format!("Result<{}, _BloodJsonBad>",self.fmt_type(type_args.first()?))),
+                    _ => {}
+                }
                 if let Some(ty) = self.buffer_type(callee, type_args, args, None) { return Some(ty); }
                 if let Some(ty) = self.builtin_type(callee) { return Some(ty); }
                 if let Expr::Field(base, meth, _) = callee.as_ref() {
@@ -1549,6 +1565,7 @@ impl BloodCtx<'_> {
                         Expr::Ident(name, _) if self.lookup_type(&safe_ident(name)).is_none() => Some(name.clone()),
                         _ => self.infer_expr_type(base),
                     };
+                    if meth=="cmp" && owner.as_deref().is_some_and(is_int_type_name) { return Some("Ordering".into()); }
                     if owner.as_deref() == Some("BigInt") {
                         return Some(match meth.as_str() {
                             "to_str" | "to_str_radix" => "String",
@@ -1676,9 +1693,11 @@ impl BloodCtx<'_> {
                 }
             }
             Pattern::Record { path, fields, rest } => {
-                if path.as_slice()==["std","Overflow"] && fields.is_empty() {return "Overflow {}".into()}
-                let head = path.iter().map(|p| if p.is_empty() { String::new() } else { safe_ident(p) })
-                    .collect::<Vec<_>>().join(".");
+                let path = path.strip_prefix(self.namespace).unwrap_or(path);
+                let path = if matches!(path,[ns, name] if ns == "std" && matches!(name.as_str(), "Overflow" | "Malformed" | "DivByZero")) { &path[1..] }
+                    else { path };
+                let head = if path==["std","json","Bad"] { "_BloodJsonBad".into() } else {path.iter().map(|p| if p.is_empty() { String::new() } else { safe_ident(p) })
+                    .collect::<Vec<_>>().join(".") };
                 let mut parts = fields.iter().map(|(name, pat)| {
                     let field = safe_ident(name);
                     let binding = self.render_pattern(pat);
@@ -1837,7 +1856,10 @@ impl BloodCtx<'_> {
                         }
                     } else if name=="None" { return "_BloodOptionalText.none()".into(); }
                 }
-                let head = format!(".{}", safe_ident(name));
+                let head = if matches!(name.as_str(),"Less"|"Equal"|"Greater") && !self.variants.contains_key(name) {
+                    self.declare("ordering","@copy\npub enum Ordering { Less, Equal, Greater }");
+                    format!("Ordering.{name}")
+                } else {format!(".{}", safe_ident(name))};
                 match args {
                     Some(list) => {
                         let mut out = Vec::with_capacity(list.len());
@@ -2000,6 +2022,7 @@ impl BloodCtx<'_> {
                 _ => self.render_expr(inner, None),
             },
             Expr::Binary(op, lhs, rhs, _) => self.render_binary(op, lhs, rhs, expected_ty),
+            Expr::Rethrow(_) => unreachable!("only parsed at the top level of catch arms"),
             Expr::CheckedError(inner, _) => {
                 self.declare("expect_err", "fn _blood_expect_err<T,E>(take value: Result<T,E>) -> E {
     let err: Option<E> = match value { Err(failure) => Some(failure), Ok(_) => None }
@@ -2008,7 +2031,10 @@ impl BloodCtx<'_> {
                 format!("_blood_expect_err(take {})", self.render_expr(inner,None))
             }
             Expr::TryQ(inner, _) if self.in_test_body => format!("{}.unwrap()", self.render_expr(inner, None)),
-            Expr::TryQ(inner, _) => format!("{}?", self.render_expr(inner, None)),
+            Expr::TryQ(inner, _) => {
+                self.propagate_errors(inner);
+                format!("{}?", self.render_expr(inner, None))
+            },
             Expr::Is(scrut, pat, _) => {
                 let s = self.render_expr(scrut, None);
                 let p = self.render_pattern(pat);
@@ -2021,6 +2047,12 @@ impl BloodCtx<'_> {
                     if let Expr::Block(stmts, _) = body.as_ref() {
                         match stmts.as_slice() {
                             [Stmt::Expr(Expr::TryQ(call, _))] => target = call,
+                            [Stmt::Expr(Expr::DotVariant {name, args:Some(values), ..})] => {
+                                if let [Expr::TryQ(call,_)] = values.as_slice() {
+                                    target = call;
+                                    success = format!("Ok(_ok) => .{}(_ok)", safe_ident(name));
+                                }
+                            }
                             [Stmt::Let { pat, init: Expr::TryQ(call, _), .. }, tail @ ..] => {
                                 target = call;
                                 success = format!("Ok({}) => {{ {} }}", self.render_pattern(pat), self.render_inline_block(tail));
@@ -2035,6 +2067,19 @@ impl BloodCtx<'_> {
                 let s = self.conditional_result(target).unwrap_or_else(||self.render_expr(target, None));
                 let mut rendered = vec![success];
                 for arm in arms {
+                    if let Expr::Rethrow(line) = arm.body {
+                        if !matches!(arm.pat, Pattern::Wild) || arm.guard.is_some() {
+                            self.em.diag("M_BLOOD_MULTI_FAILS",line,"rethrow with an explicit pattern or guard");
+                            continue;
+                        }
+                        let value = if self.in_test_body {
+                            "Err(_) => { assert false; return }"
+                        } else {
+                            "Err(_blood_error) => { return Err(_blood_error) }"
+                        };
+                        rendered.push(value.into());
+                        continue;
+                    }
                     let p = self.catch_pattern(&arm.pat,multi.as_deref());
                     let b = self.render_expr(&arm.body, None);
                     let kind = match &arm.pat {
@@ -2203,6 +2248,7 @@ impl BloodCtx<'_> {
                 }
             }
         }
+        if let Some(call) = self.json_call(callee,type_args,args) { return call; }
         if let Some(call) = self.standard_call(callee,type_args,args) {return call;}
         if let Some(call) = self.render_builtin(callee, args) { return call; }
         let resolved = self.namespace_value(callee).map(|name| Expr::Ident(name, _line));
@@ -2497,11 +2543,14 @@ fn is_float_type_name(s: &str) -> bool {
 }
 
 fn leaf_error_type(raw: &str) -> String {
+    if raw=="std.json.Bad" {return "_BloodJsonBad".into()}
     safe_ident(raw.rsplit('.').next().unwrap_or(raw))
 }
 
 fn blood_std_const(ty: &str, name: &str) -> Option<&'static str> {
     match (ty, name) {
+        ("u32", "MAX_U64") => Some("4294967295u64"),
+        ("rand", "SPLITMIX_GAMMA") => Some("11400714819323198485u64"),
         ("bigint", "MAX_LIMBS") => Some("8388608u64"),
         ("f64", "INF") => Some("0x7ff0000000000000u64"),
         ("f64", "SIGN") => Some("0x8000000000000000u64"),
@@ -2594,7 +2643,7 @@ fn scan_expr_mut(expr: &Expr, out: &mut BTreeSet<String>) {
                 if matches!(meth.as_str(),
                     "fill" | "resize_u8" | "reserve_u8" | "slice_mut" | "slice_u8_mut" | "push_str"
                     | "copy_from_slice" | "copy_within" | "write_spare_u8" | "write_zeroed_u8"
-                    | "sort" | "sort_unstable" | "shuffle" | "range_u64" | "update" | "below" | "push" | "pop" | "truncate" | "clear" | "insert" | "remove" | "view_of_mut"
+                    | "sort_by" | "sort" | "sort_unstable" | "shuffle" | "range_u64" | "update" | "below" | "push" | "pop" | "truncate" | "clear" | "insert" | "remove" | "view_of_mut"
                     | "next" | "push_byte" | "push_bytes" | "push_u16_le" | "push_u32_le"
                     | "push_u64_le" | "reserve" | "resize" | "set"
                 ) {

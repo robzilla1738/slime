@@ -64,6 +64,10 @@ impl BloodCtx<'_> {
             ("std.u64" | "std.u32", "wrapping_sub" | "wrapping_mul" | "wrapping_add") => {
                 Some(class[4..].into())
             }
+            ("std.u64", "mul_hi") | ("std.hash", "mix64") | ("std.rand", "splitmix_mix") => {
+                Some("u64".into())
+            }
+            ("std.u64", "add_carry" | "sub_borrow") => Some("(u64, u64)".into()),
             ("std.u64", "mul_wide") => Some("_BloodWide".into()),
             ("std.u64", "carrying_add" | "borrowing_sub") => Some("(u64, bool)".into()),
             ("std.u64", "div_rem_wide") => Some("(u64, u64)".into()),
@@ -104,9 +108,12 @@ impl BloodCtx<'_> {
             }
             ("std.rand", "stream_bytes") => Some("Vec<u8>".into()),
             ("std.rand", "seeded") => Some("_BloodRng".into()),
-            ("std.bytes", "load_u16_le") => Some("u16".into()),
-            ("std.bytes", "load_u32_le") => Some("u32".into()),
-            ("std.bytes", "load_u64_le" | "find_byte3" | "find_byte2" | "find_byte")
+            ("std.bytes", "load_u16_le" | "load_u16_be") => Some("u16".into()),
+            ("std.bytes", "load_u32_le" | "load_u32_be") => Some("u32".into()),
+            (
+                "std.bytes",
+                "load_u64_le" | "load_u64_be" | "find_byte3" | "find_byte2" | "find_byte",
+            )
             | ("std.slice", "copy_bytes") => Some("u64".into()),
             (_, "view_of" | "view_of_mut") => {
                 let value = self.infer_expr_type(owner)?;
@@ -258,6 +265,56 @@ impl BloodCtx<'_> {
                 }
             }
         }
+        if let ("sort_by", [comparator]) = (method, args) {
+            if let Expr::Closure { params, body, .. } = &comparator.2 {
+                let ty = self.infer_expr_type(owner)?;
+                let elem = ty.strip_prefix("Vec<")?.strip_suffix('>')?;
+                let mut scope = std::collections::BTreeMap::new();
+                let names = params
+                    .iter()
+                    .map(|p| {
+                        super::bind_match_pat_type(p, Some(elem), &mut scope);
+                        self.render_pattern(p)
+                    })
+                    .collect::<Vec<_>>();
+                self.local_types.push(scope);
+                let expr = self.render_inline_block(body);
+                self.local_types.pop();
+                let target = self.render_expr(owner, None);
+                return Some(format!(
+                    "{target}.sort_by(|{}| {{ ({{ {expr} }}) == Ordering.Less }})",
+                    names.join(", ")
+                ));
+            }
+        }
+        if let ("then", [other]) = (method, args) {
+            if self.infer_expr_type(owner).as_deref() == Some("Ordering") {
+                self.declare("order_then","fn _blood_then(left: Ordering, right: Ordering) -> Ordering { if left == .Equal { right } else { left } }");
+                return Some(format!(
+                    "_blood_then({}, {})",
+                    self.render_expr(owner, None),
+                    self.render_expr(&other.2, None)
+                ));
+            }
+        }
+        if let ("cmp", [other]) = (method, args) {
+            if let Some(ty) = self
+                .infer_expr_type(owner)
+                .filter(|t| super::is_int_type_name(t))
+            {
+                let name = format!("_blood_order_{ty}");
+                self.declare(
+                    "ordering",
+                    "@copy\npub enum Ordering { Less, Equal, Greater }",
+                );
+                self.declare(&name,&format!("fn {name}(a: {ty}, b: {ty}) -> Ordering {{ if a < b {{ .Less }} else if a > b {{ .Greater }} else {{ .Equal }} }}"));
+                return Some(format!(
+                    "{name}({}, {})",
+                    self.render_expr(owner, Some(&ty)),
+                    self.render_expr(&other.2, Some(&ty))
+                ));
+            }
+        }
         if let Some(v) = self.wide_call(class, method, args) {
             return Some(v);
         }
@@ -380,6 +437,12 @@ impl BloodCtx<'_> {
                 );
                 return Some(format!("_blood_zeroed({})", self.render_as_usize(&n.2)));
             }
+            ("std.test", "fail_msg", [msg]) => {
+                return Some(format!(
+                    "{{ assert false, {} }}",
+                    self.render_expr(&msg.2, Some("str"))
+                ));
+            }
             ("std.test", "assert_msg", [cond, msg]) => {
                 let value = self.render_expr(&cond.2, Some("bool"));
                 let text = self.render_expr(&msg.2, Some("str"));
@@ -411,18 +474,24 @@ impl BloodCtx<'_> {
             }
             (
                 "std.bytes",
-                "store_u16_le_slice" | "store_u32_le_slice" | "store_u64_le_slice",
+                "store_u16_le_slice" | "store_u16_be_slice" | "store_u32_le_slice"
+                | "store_u32_be_slice" | "store_u64_le_slice" | "store_u64_be_slice",
                 [b, at, value],
             ) => {
                 let ty = &method[6..9];
                 let count = ty[1..].parse::<usize>().ok()? / 8;
+                let slot = if method.contains("_be") {
+                    format!("({count}usize - 1usize - i)")
+                } else {
+                    "i".to_string()
+                };
                 self.declare(
                     method,
                     &format!(
                         "fn _blood_{method}(at: usize, value: {ty}, mut data: [u8]) {{
     assert at <= data.len() && data.len() - at >= {count}usize
     for i in 0usize..{count}usize {{
-        data[at+i] = (value.wrapping_shr(i.to_u32() * 8u32) & 255{ty}).to_u8()
+        data[at+{slot}] = (value.wrapping_shr(i.to_u32() * 8u32) & 255{ty}).to_u8()
     }}
 }}"
                     ),
@@ -460,16 +529,26 @@ impl BloodCtx<'_> {
                     self.render_expr(&z.2, Some("u8"))
                 ));
             }
-            ("std.bytes", "load_u16_le" | "load_u32_le" | "load_u64_le", [b, at]) => {
+            (
+                "std.bytes",
+                "load_u16_le" | "load_u16_be" | "load_u32_le" | "load_u32_be" | "load_u64_le"
+                | "load_u64_be",
+                [b, at],
+            ) => {
                 let ty = &method[5..8];
                 let count = ty[1..].parse::<usize>().ok()? / 8;
+                let slot = if method.contains("_be") {
+                    format!("({count}usize - 1usize - i)")
+                } else {
+                    "i".to_string()
+                };
                 self.declare(
                     method,
                     &format!(
                         "fn _blood_{method}(b: [u8], at: usize) -> {ty} {{
     let mut value = 0{ty}
     for i in 0usize..{count}usize {{
-        value = value | b[at+i].to_{ty}().wrapping_shl(i.to_u32() * 8u32)
+        value = value | b[at+{slot}].to_{ty}().wrapping_shl(i.to_u32() * 8u32)
     }}
     value
 }}"

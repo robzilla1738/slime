@@ -6,7 +6,7 @@ impl BloodCtx<'_> {
     pub(super) fn standard_impl(&mut self, decl: &ImplDecl) -> bool {
         if !matches!(
             decl.trait_name.as_deref(),
-            Some("std.Eq" | "std.Hash" | "std.Show" | "std.Default" | "std.Ord")
+            Some("std.Json" | "std.Eq" | "std.Hash" | "std.Show" | "std.Default" | "std.Ord")
         ) {
             return false;
         }
@@ -76,6 +76,18 @@ impl BloodCtx<'_> {
     ) -> Option<String> {
         let full = path(callee)?;
         match (full.as_str(), args) {
+            ("std.mem.size_of", []) if types.len() == 1 => {
+                let ty = self.fmt_type(&types[0]);
+                let width = scalar_width(&ty).or_else(|| self.packed_sizes.get(&ty).copied());
+                if width.is_none() {
+                    self.em.diag(
+                        "M_BLOOD_LAYOUT",
+                        callee.line(),
+                        "unresolved or target-dependent layout",
+                    );
+                }
+                width.map(|n| format!("{n}u64"))
+            }
             ("std.Hash.hash", [key]) => Some(format!("{}.hash()", self.render_expr(&key.2, None))),
             ("std.Ord.unordered", [a]) => {
                 Some(format!("{}.unordered()", self.render_expr(&a.2, None)))
@@ -298,5 +310,40 @@ impl {name} {{
             ),
         );
         Some(name)
+    }
+}
+
+fn scalar_width(ty: &str) -> Option<u64> {
+    Some(match ty {
+        "u8" | "i8" => 1,
+        "u16" | "i16" => 2,
+        "u32" | "i32" | "f32" => 4,
+        "u64" | "i64" | "f64" => 8,
+        _ => return None,
+    })
+}
+impl BloodCtx<'_> {
+    /// If every field starts at an offset divisible by its entire width
+    /// and the end is aligned too, both 32- and 64-bit ABIs need no padding.
+    pub(super) fn index_layout(&mut self, st: &super::StructDecl, alias: Option<&str>) {
+        if st.fields.is_empty() || !st.attrs.iter().any(|a| a.name == "repr" && a.args == ["C"]) {
+            return;
+        }
+        let mut size = 0u64;
+        let mut alignment = 1u64;
+        for field in &st.fields {
+            let Some(n) = scalar_width(&self.fmt_type(&field.ty)) else {
+                return;
+            };
+            if size % n != 0 {
+                return;
+            }
+            size += n;
+            alignment = alignment.max(n);
+        }
+        if size % alignment == 0 {
+            self.packed_sizes
+                .insert(safe_ident(alias.unwrap_or(&st.name)), size);
+        }
     }
 }

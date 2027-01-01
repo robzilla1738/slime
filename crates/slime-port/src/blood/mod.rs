@@ -65,7 +65,7 @@ impl Package {
             .iter()
             .filter(|(path, files)| {
                 path.len() > 1
-                    && path.last().is_some_and(|s| s == "tests")
+                    && path.last().is_some_and(|s| s == "tests" || s.ends_with("_tests"))
                     && files.iter().all(|m| {
                         m.is_test_file
                             || m.file.items.iter().any(|i| matches!(i, ast::Item::Test(_)))

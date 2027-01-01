@@ -1699,3 +1699,92 @@ test "inline limit and spill" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_lazy_defaults_and_fallthrough_preserve_exactly_once_evaluation() {
+    let source = r#"namespace defaults
+pub fn step(mut total: u64) -> u64 {
+    total += 1u64
+    total
+}
+pub fn checked(value: u64) -> u64 fails { std.Overflow, std.Malformed } {
+    if value > 90u64 { fail std.Overflow {} }
+    if value == 0u64 { fail std.Malformed { at: value } }
+    value
+}
+pub fn pick(value: u64) -> u64 fails { std.Overflow, std.Malformed } {
+    checked(value) catch { std.Malformed { .. } => 11u64, _ => ? }
+}
+test "one effect and retained error" {
+    let calls = 0u64
+    let a = checked(9u64) ?? step(mut calls)
+    let b = checked(0u64) ?? step(mut calls)
+    assert a == 9u64 && b == 1u64 && calls == 1u64
+    assert pick(0u64)? == 11u64
+    assert pick(8u64)? == 8u64
+    assert try { let _ = pick(100u64)?; false } catch { std.Overflow {} => true, _ => ? }
+}
+"#;
+    let dir = source_tree("defaults", &[
+        ("package.blood", "Package { name: \"defaults\", caps: [] }\n"),
+        ("defaults.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
+
+#[test]
+fn blood_record_codec_preserves_unicode_and_rejects_ambiguous_input() {
+    let source = r#"namespace envelopes
+@derive(std.Json, std.Eq)
+pub struct Pair {
+    pub left: str,
+    pub right: str,
+}
+test "escaped text, key order and invalid input" {
+    let pair: Pair = Pair { left: "a\"b", right: "😀" }
+    let wire: str = std.json.encode<Pair>(pair)
+    assert wire == "{\"left\":\"a\\\"b\",\"right\":\"😀\"}"
+    let decoded = std.json.decode<Pair>(" {\"right\" : \"\\uD83D\\uDE00\", \"left\" : \"a\\\"b\"} ")?
+    assert pair == decoded
+    assert (try std.json.decode<Pair>("{\"left\":\"x\",\"left\":\"y\",\"right\":\"z\"}")) is .Err(std.json.Bad { .. })
+    assert (try std.json.decode<Pair>("{\"left\":\"x\",\"right\":\"z\"} false")) is .Err(std.json.Bad { .. })
+}
+"#;
+    let dir = source_tree("envelopes", &[
+        ("package.blood", "Package { name: \"envelopes\", caps: [] }\n"),
+        ("envelopes.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
+
+#[test]
+fn blood_record_codec_skips_only_well_formed_unknown_values() {
+    let source = r#"namespace labels
+@derive(std.Json, std.Eq)
+pub struct Label {
+    pub id: str,
+    pub kind: str = "plain",
+}
+test "unknown nested records and defaults" {
+    let text = "{\"ignored\":[0,true,null,{\"nested\":[-1.25e2]}],\"id\":\"ok\",\"ignored\":{}}"
+    let item = std.json.decode<Label>(text)?
+    assert item == Label { id: "ok" }
+    assert (try std.json.decode<Label>("{\"id\":\"x\",\"extra\":[1,]}")) is .Err(std.json.Bad { .. })
+    assert (try std.json.decode<Label>("{\"kind\":\"plain\"}")) is .Err(std.json.Bad { .. })
+}
+"#;
+    let dir = source_tree("labels", &[
+        ("package.blood", "Package { name: \"labels\", caps: [] }\n"),
+        ("labels.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
