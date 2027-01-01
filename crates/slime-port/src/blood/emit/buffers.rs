@@ -32,7 +32,7 @@ impl View {
 
 // Values may read a receiver that Blood reserves for mutation at call
 // entry. Nested calls must finish in source order before Slime borrows it.
-fn reads_owner(expr: &Expr, owner: &str) -> bool {
+pub(super) fn reads_owner(expr: &Expr, owner: &str) -> bool {
     match expr {
         Expr::Ident(name, _) => name == owner,
         Expr::Field(base, ..) | Expr::Paren(base, _) | Expr::Unary(_, base, _) => {

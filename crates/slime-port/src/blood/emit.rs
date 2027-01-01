@@ -2620,6 +2620,18 @@ impl BloodCtx<'_> {
                 }
                 let defaults = self.defaults.get(&sname).cloned().unwrap_or_default();
                 let omitted = defaults.iter().filter(|(name, _)| !fields.iter().any(|(n, _)| n == name));
+                // A shorthand owner can be read again in later fields.
+                // Keep just those owners in place until construction, and
+                // evaluate the other fields once, in declaration order.
+                let delayed = fields.iter().enumerate().filter_map(|(index, (field, value))| {
+                    let Expr::Ident(name, _) = value else { return None; };
+                    let ty = self.infer_expr_type(value)?;
+                    let owned = ty.starts_with("Vec<") || ty == "String" || ty.starts_with("Box<")
+                        || (self.defaults.contains_key(&ty) && !self.copy_records.contains(&ty));
+                    (owned && fields[index+1..].iter().any(|(_, e)| buffers::reads_owner(e, name)))
+                        .then_some(field.as_str())
+                }).collect::<BTreeSet<_>>();
+                let mut preparation = String::new();
                 let mut out = Vec::with_capacity(fields.len());
                 for (fname, val) in fields.iter().chain(omitted) {
                     if self.writeback.get(&sname).is_some_and(|p| p.omits(fname)) {
@@ -2653,9 +2665,17 @@ impl BloodCtx<'_> {
                         }
                     }
                     if is_default { self.expanding.remove(&field); }
+                    if !delayed.is_empty() && !delayed.contains(fname.as_str()) {
+                        let mut tmp = format!("_blood_field_{line}_{}", out.len());
+                        while self.lookup_type(&tmp).is_some() || self.own.contains(&tmp) { tmp.push('_'); }
+                        let annotation = fty.map_or_else(String::new, |ty|format!(": {ty}"));
+                        preparation.push_str(&format!("let {tmp}{annotation} = {vs}\n"));
+                        vs = tmp;
+                    }
                     out.push(format!("{sfn}: {vs}"));
                 }
-                let value = format!("{sname} {{ {} }}", out.join(", "));
+                let mut value = format!("{sname} {{ {} }}", out.join(", "));
+                if !preparation.is_empty() { value = format!("{{ {preparation}{value} }}"); }
                 if type_args.is_empty() {
                     return value;
                 }
