@@ -1,0 +1,45 @@
+//! Integrate paired samples over strictly increasing, possibly irregular coordinates. Supply at least two points. Signed trapezoid areas are accumulated with compensated summation. Use finite binary64 inputs. Invalid data and arithmetic overflow return errors. Scratch and output buffers may change before an error.
+
+@copy
+pub enum TrapezoidError {
+    Overflow,
+    InvalidShape,
+    InvalidInput,
+}
+
+@no_alloc
+fn finite(x: f64) -> bool {
+    (x.to_bits() & 0x7ff0000000000000u64) != 0x7ff0000000000000u64
+}
+
+@no_alloc
+pub fn integral(x: [f64], y: [f64]) -> Result<f64, TrapezoidError> {
+    if x.len() < 2usize || x.len() != y.len() { return Err(.InvalidShape) }
+    if !finite(x[0usize]) || !finite(y[0usize]) { return Err(.InvalidInput) }
+    let mut total = 0.0f64
+    let mut correction = 0.0f64
+    for i in 1usize..x.len() {
+        let j = i - 1usize
+        if !finite(x[i]) || !finite(y[i]) || x[i] <= x[j] { return Err(.InvalidInput) }
+        let area = (x[i] - x[j]) * (y[j]*0.5f64 + y[i]*0.5f64)
+        let next = total + area
+        if abs(total) >= abs(area) {
+            correction += (total-next)+area
+        } else {
+            correction += (area-next)+total
+        }
+        total = next
+    }
+    let value = total+correction
+    if !finite(value) { return Err(.Overflow) }
+    Ok(value)
+}
+
+test "example" {
+    assert integral([1.0f64,2.0f64,5.0f64], [1.0f64,3.0f64,1.0f64])? == 8.0f64
+}
+
+test "invalid inputs and bounds" {
+    assert integral([0.0f64,0.0f64], [1.0f64,2.0f64]).is_err()
+    assert integral([0.0f64,1.0f64], [1.0f64]).is_err()
+}
