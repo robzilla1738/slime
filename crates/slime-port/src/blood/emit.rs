@@ -77,6 +77,7 @@ struct BloodCtx<'a> {
     tuple_payloads: BTreeMap<(String, String), Vec<String>>,
     struct_fields: BTreeMap<(String, String), String>,
     compact_text: bool,
+    copy_records: BTreeSet<String>,
     equality: BTreeSet<String>,
     aggregates: BTreeMap<String, crate::blood::ast::EnumDecl>,
     view_eq: BTreeSet<String>,
@@ -183,6 +184,10 @@ pub(super) fn emit_linked(
             Item::Fn(f) if !f.ret_view => f.ret_ty.as_ref().is_some_and(|t|fmt_type_static(t,&[])=="Option<str>"),
             _=>false,
         }),
+        copy_records: items().filter_map(|item| match item {
+            Item::Struct(st) if derives_copy(&st.attrs) => Some(safe_ident(&st.name)),
+            _ => None,
+        }).collect(),
         equality: BTreeSet::from(["_BloodBitSet".into()]),
         aggregates: BTreeMap::new(),
         view_eq: BTreeSet::new(),
@@ -1011,14 +1016,16 @@ impl BloodCtx<'_> {
                 }).collect::<Vec<String>>().join(", ")
             } else {
                 let mut owners = Vec::new();
-                if receiver.is_some() {
+                if receiver.is_some() && !owner_ty.as_ref().is_some_and(|t| self.copy_records.contains(t)) {
                     owners.push("self".to_string());
                 }
-                if borrowed {
-                    for p in &f.params {
-                        if matches!(p.ty, Some(TypeExpr::Slice(_))) {
-                            owners.push(safe_ident(&p.name));
-                        }
+                for p in &f.params {
+                    let id = safe_ident(&p.name);
+                    if receiver.as_ref() == Some(&id) { continue; }
+                    let text = f.ret_view && ok_ty == "str"
+                        && p.ty.as_ref().is_some_and(|t| self.fmt_type(t) == "str");
+                    if text || (borrowed && matches!(p.ty, Some(TypeExpr::Slice(_)))) {
+                        owners.push(id);
                     }
                 }
                 if owners.is_empty() {
@@ -1200,13 +1207,22 @@ impl BloodCtx<'_> {
     fn emit_stmts(&mut self, stmts: &[Stmt], wrap_tail_ok: bool) {
         let aliases = self.view_aliases.clone();
         let reads = self.read_params.clone();
+        let outer_mut = self.mut_locals.clone();
+        let writes = self.collect_mut_locals(stmts);
         for (idx, stmt) in stmts.iter().enumerate() {
+            if let Stmt::Let { pat: Pattern::Ident(name), .. } = stmt {
+                let id = safe_ident(name);
+                // An earlier sibling block can bind a different owner
+                // with this name. Only local writes require mutation.
+                if !writes.contains(&id) { self.mut_locals.remove(&id); }
+            }
             if self.emit_conditional_loan(stmt) { continue; }
             let is_last = idx + 1 == stmts.len();
             self.emit_stmt(stmt, is_last && wrap_tail_ok);
         }
         self.view_aliases = aliases;
         self.read_params = reads;
+        self.mut_locals = outer_mut;
         if stmts.is_empty() && wrap_tail_ok && self.in_fails_fn {
             self.em.writeln("Ok(())");
         }
@@ -1938,6 +1954,10 @@ impl BloodCtx<'_> {
             Expr::Array(values, _) => values.iter().find_map(|v| self.infer_expr_type(v)).map(|ty| format!("[{ty}]")),
             Expr::Comprehension(value, _, _, _) => self.infer_expr_type(value).map(|ty| format!("Vec<{ty}>")),
             Expr::Repeat(value, _, _) => self.infer_expr_type(value).map(|ty| format!("[{ty}]")),
+            Expr::Block(stmts, _) => match stmts.as_slice() {
+                [Stmt::Expr(value)] => self.infer_expr_type(value),
+                _ => None,
+            },
             Expr::Catch(inner,..) | Expr::TryQ(inner, _) => {
                 let t = self.infer_expr_type(inner)?;
                 if let Some(values) = t.strip_prefix("Result<").and_then(|s| s.strip_suffix('>')) {
@@ -1975,7 +1995,7 @@ impl BloodCtx<'_> {
                         .strip_prefix("std.")
                         .and_then(|path| path.split_once('.'))
                     {
-                        if is_float_type_name(ty)
+                        if (is_float_type_name(ty) || (is_int_type_name(ty) && matches!(field, "MAX" | "MIN")))
                             && blood_std_const(ty, field).is_some()
                             && field != "SIGN"
                         {
@@ -3283,6 +3303,19 @@ impl BloodCtx<'_> {
         }
         let lt = self.infer_expr_type(lhs);
         let rt = self.infer_expr_type(rhs);
+        if matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=") {
+            if let (Some(left), Some(right)) = (lt.as_deref(), rt.as_deref()) {
+                let widths = ["u8", "u16", "u32", "u64"];
+                if let (Some(a),Some(b)) = (widths.iter().position(|t| *t == left), widths.iter().position(|t| *t == right)) {
+                    if a != b {
+                        let l=self.render_expr(lhs,Some(left));
+                        let r=self.render_expr(rhs,Some(right));
+                        return if a < b { format!("({l}).to_{right}() {op} {r}") }
+                            else { format!("{l} {op} ({r}).to_{left}()") };
+                    }
+                }
+            }
+        }
         let plain =
             !matches!(rhs, Expr::DotVariant { .. }) && !matches!(lhs, Expr::DotVariant { .. });
         if plain

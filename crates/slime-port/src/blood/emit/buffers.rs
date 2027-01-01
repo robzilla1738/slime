@@ -325,6 +325,7 @@ impl BloodCtx<'_> {
         let holds_record = self.struct_fields.iter().any(|((record, _), field)| {
             record == &ty
                 && (matches!(field.as_str(), "String" | "_BloodText")
+                    || field.starts_with("Vec<")
                     || self.equality.contains(field))
         });
         if !self.equality.contains(&ty) && !holds_record {
@@ -485,6 +486,11 @@ impl BloodCtx<'_> {
         };
         let class = path(receiver);
         let method = method.as_str();
+        if let ("byte", [index]) = (method, args) {
+            if self.infer_expr_type(receiver).as_deref() == Some("Vec<u8>") {
+                return Some(format!("{}[{}]",self.render_expr(receiver,None),self.render_as_usize(&index.2)));
+            }
+        }
         if let ("push", [arg]) = (method, args) {
             if self.infer_expr_type(receiver).as_deref() == Some("Vec<String>") {
                 return Some(format!(

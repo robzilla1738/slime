@@ -77,6 +77,9 @@ impl BloodCtx<'_> {
         };
         let class = path(owner);
         let class = class.as_deref().unwrap_or_default();
+        if method == "isqrt" && !class.starts_with("std.") {
+            return self.infer_expr_type(owner);
+        }
         if class == "std.bigint.BigInt" {
             return Some("BigInt".into());
         }
@@ -387,13 +390,17 @@ impl BloodCtx<'_> {
                 self.render_expr(b, None)
             ));
         }
-        if let (
-            "std.u8" | "std.u16" | "std.u32" | "std.u64",
-            operation @ ("trailing_zeros" | "isqrt"),
-            [(_, _, value)],
-        ) = (class, method, args)
-        {
-            let ty = &class[4..];
+        let integer_input = match (class, method, args) {
+            ("std.u8" | "std.u16" | "std.u32" | "std.u64", "trailing_zeros" | "isqrt", [(_,_,value)]) =>
+                Some((class[4..].to_string(), value)),
+            (_, "isqrt", []) => self.infer_expr_type(owner)
+                .filter(|ty|matches!(ty.as_str(),"u8" | "u16" | "u32" | "u64"))
+                .map(|ty|(ty,owner.as_ref())),
+            _ => None,
+        };
+        if let Some((ty, value)) = integer_input {
+            let ty = ty.as_str();
+            let operation = method;
             let input = self.render_expr(value, Some(ty));
             if operation == "trailing_zeros" && ty != "u64" {
                 return Some(format!("({input}).trailing_zeros().to_{ty}()"));
