@@ -32,6 +32,16 @@ class MathCalls(unittest.TestCase):
             }
         """, "true\n" * 3)
 
+    def test_scope(self):
+        self.compare("""
+            mod libops
+            fn main() {
+                println(sqrt(9.0f64) == 3.0f64)
+                println(abs(-1.5f32) == 1.5f32)
+                println(abs(-2.25f64) == 2.25f64)
+            }
+        """, "true\n" * 3, "fn sqrt(x: f64) -> f64 { x }")
+
     def test_library(self):
         cases = [
             ("sin", "0", 0), ("cos", "0", 1), ("tan", "0", 0),
