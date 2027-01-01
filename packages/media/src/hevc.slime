@@ -1,6 +1,7 @@
-//! H.265 progressive 8-bit 4:2:0 IDR pictures in Annex B order.
+//! H.265 progressive 8-bit 4:2:0 IDR pictures in Annex B and MP4.
 //! ITU-T H.265 (08/2021), clauses 7.3.8 and 8.4.
-use super.common.{MediaError, MediaLimits, media_err}
+use super.common.{MediaError, MediaLimits, media_err, read_u16_be}
+use super.mp4.{Span, hevc_track}
 use super.nal.{Bits, NalStream, rbsp}
 use super.hevc_header.{Sequence, Params, video_params, sequence, params, slice_header}
 use super.hevc_cabac.{Cabac, SPLIT_CU, PART, BYPASS, PREV, CHROMA, SPLIT_TU, CBF_Y, CBF_C, DELTA_QP}
@@ -243,21 +244,31 @@ impl Frame {
         }
     }
 
-    fn decode(mut self, mut r: Cabac) -> Result<(), MediaError> {
+    fn decode(mut self, mut r: Cabac, entries: [usize]) -> Result<(), MediaError> {
         let mut offsets: Vec<Offsets> = Vec.new()
         let n = 1usize << self.seq.ctu.to_u32()
         let log = self.seq.ctu
         let cols = (self.seq.width + n - 1usize) / n
         let rows = (self.seq.height + n - 1usize) / n
+        if r.bits.failed { return Err(media_err(.Truncated, r.bits.pos / 8usize, 1980u32)) }
+        let mut start = (r.bits.pos - 9usize) / 8usize
         for i in 0usize..(cols * rows) {
             if self.p.sao_y || self.p.sao_c {
                 let item = read_offsets(mut r, offsets.as_slice(), cols, self.p.sao_y, self.p.sao_c)
                 offsets.push(item)
             }
             self.coding(mut r, (i % cols) * n, (i / cols) * n, log)?
+            if self.p.wavefront && i % cols == 1usize { r.synchronize() }
             let last = r.end()
             if r.bits.failed || last != (i + 1usize == cols * rows) {
                 return Err(media_err(.InvalidData, r.bits.pos / 8usize, 1965u32))
+            }
+            if self.p.wavefront && !last && (i + 1usize) % cols == 0usize {
+                if !r.restart(start, entries[i / cols]) {
+                    return Err(media_err(.InvalidData, r.bits.pos / 8usize, 1979u32))
+                }
+                start = (r.bits.pos - 9usize) / 8usize
+                self.qp = self.p.qp
             }
         }
         // In 9.3.4.3.5 the last bit shifted into the arithmetic decoder
@@ -282,25 +293,25 @@ fn crop(plane: Plane, seq: Sequence, sub: usize, mut out: Vec<u8>) {
     }
 }
 
-/// Decode one or more IDR pictures, each encoded as a single independent
-/// slice. Output is tightly packed planar I420 in coded picture order.
-pub fn decode_hevc_video(data: [u8], limits: MediaLimits) -> Result<HevcVideo, MediaError> {
-    if data.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1966u32)) }
-    let mut stream = NalStream { pos: 0usize, end: data.len(), limit: limits.max_chunks, length_bytes: 0usize,
-                                 chunks: 0usize, kind: 0u8 }
-    let mut video: Option<u32> = None
-    let mut current: Option<Sequence> = None
-    let mut settings: Option<Params> = None
-    let mut pending = false
-    let mut output = HevcVideo { width: 0u32, height: 0u32, frame_count: 0usize, pixels: Vec.new() }
-    while stream.pos < data.len() {
-        let span = stream.unit(data)?
+struct State {
+    video: Option<u32>,
+    current: Option<Sequence>,
+    settings: Option<Params>,
+    pending: bool,
+}
+
+impl State {
+    fn create() -> State {
+        State { video: None, current: None, settings: None, pending: false }
+    }
+
+    fn consume(mut self, data: [u8], span: Span, limits: MediaLimits, mut output: HevcVideo) -> Result<(), MediaError> {
         let at = span.start
         if span.end - at < 3usize || (data[at] & 129u8) != 0u8 || data[at + 1usize] != 1u8 {
             return Err(media_err(.InvalidHeader, at, 1967u32))
         }
         let kind = data[at] / 2u8
-        if kind >= 35u8 && kind <= 40u8 { continue }
+        if kind >= 35u8 && kind <= 40u8 { return Ok(()) }
         let mut end = span.end
         if kind == 19u8 || kind == 20u8 {
             // Each optional cabac_zero_word ends in an emulation-prevention byte.
@@ -311,29 +322,29 @@ pub fn decode_hevc_video(data: [u8], limits: MediaLimits) -> Result<HevcVideo, M
         }
         let mut b = rbsp(data, at + 2usize, end)?
         if kind == 32u8 {
-            video = Some(video_params(mut b)?)
-            current = None
-            settings = None
-            pending = true
-            continue
+            self.video = Some(video_params(mut b)?)
+            self.current = None
+            self.settings = None
+            self.pending = true
+            return Ok(())
         }
         if kind == 33u8 {
-            let id = match video { Some(v) => v, None => return Err(media_err(.InvalidData, at, 1968u32)) }
-            current = Some(sequence(mut b, id, limits)?)
-            settings = None
-            pending = true
-            continue
+            let id = match self.video { Some(v) => v, None => return Err(media_err(.InvalidData, at, 1968u32)) }
+            self.current = Some(sequence(mut b, id, limits)?)
+            self.settings = None
+            self.pending = true
+            return Ok(())
         }
-        let seq = match current { Some(value) => value, None => return Err(media_err(.InvalidData, at, 1969u32)) }
+        let seq = match self.current { Some(value) => value, None => return Err(media_err(.InvalidData, at, 1969u32)) }
         if kind == 34u8 {
-            settings = Some(params(mut b, seq)?)
-            pending = true
-            continue
+            self.settings = Some(params(mut b, seq)?)
+            self.pending = true
+            return Ok(())
         }
         if kind != 19u8 && kind != 20u8 { return Err(media_err(.UnsupportedFeature, at, 1970u32)) }
-        let pps = match settings { Some(value) => value, None => return Err(media_err(.InvalidData, at, 1971u32)) }
-        let p = slice_header(mut b, seq, pps)?
-        if output.frame_count > 0usize &&
+        let pps = match self.settings { Some(value) => value, None => return Err(media_err(.InvalidData, at, 1971u32)) }
+        let (p, entries) = slice_header(mut b, seq, pps)?
+        if output.width > 0u32 &&
            (output.width.to_usize() != seq.visible_w || output.height.to_usize() != seq.visible_h) {
             return Err(media_err(.InvalidDimensions, at, 1972u32))
         }
@@ -343,15 +354,101 @@ pub fn decode_hevc_video(data: [u8], limits: MediaLimits) -> Result<HevcVideo, M
         }
         let mut r = Cabac.start(take b, p.qp)
         let mut frame = Frame.create(seq, p)
-        frame.decode(mut r)?
+        frame.decode(mut r, entries.as_slice())?
         crop(frame.y, seq, 1usize, mut output.pixels)
         crop(frame.u, seq, 2usize, mut output.pixels)
         crop(frame.v, seq, 2usize, mut output.pixels)
         output.width = seq.visible_w.to_u32()
         output.height = seq.visible_h.to_u32()
         output.frame_count += 1usize
-        pending = false
+        self.pending = false
+        Ok(())
     }
-    if pending || output.frame_count == 0usize { return Err(media_err(.Truncated, stream.pos, 1974u32)) }
+
+    // Parse the arrays in HEVCDecoderConfigurationRecord. Their NAL
+    // lengths are 16-bit even when media samples use another width.
+    fn configure(mut self, data: [u8], mut stream: NalStream, limits: MediaLimits,
+                 in_band: bool, mut output: HevcVideo) -> Result<(), MediaError> {
+        let start = stream.pos
+        if stream.end - start < 23usize || data[start] != 1u8 || data[start + 13usize] < 240u8 ||
+           data[start + 15usize] < 252u8 || data[start + 16usize] != 253u8 ||
+           data[start + 17usize] != 248u8 || data[start + 18usize] != 248u8 {
+            return Err(media_err(.UnsupportedFeature, start, 1981u32))
+        }
+        let width = (data[start + 21usize] & 3u8).to_usize() + 1usize
+        if width == 3usize { return Err(media_err(.InvalidData, start, 1982u32)) }
+        let arrays = data[start + 22usize].to_usize()
+        stream.pos = start + 23usize
+        let mut prior = 0u8
+        for i in 0usize..arrays {
+            let pos = stream.pos
+            if stream.end - pos < 3usize { return Err(media_err(.Truncated, pos, 1983u32)) }
+            let header = data[pos]
+            let kind = header & 63u8
+            let count = read_u16_be(data, pos + 1usize)?.to_usize()
+            if header & 64u8 != 0u8 || kind <= prior || kind < 32u8 ||
+               (kind > 34u8 && kind != 39u8 && kind != 40u8) {
+                return Err(media_err(.InvalidHeader, pos, 1984u32))
+            }
+            if kind <= 34u8 && (count > 1usize || (!in_band && (header < 128u8 || count == 0usize))) {
+                return Err(media_err(.UnsupportedFeature, pos, 1985u32))
+            }
+            prior = kind
+            stream.pos += 3usize
+            for j in 0usize..count {
+                let span = stream.unit(data)?
+                if data[span.start] / 2u8 != kind { return Err(media_err(.InvalidData, span.start, 1986u32)) }
+                self.consume(data, span, limits, mut output)?
+            }
+        }
+        if stream.pos != stream.end || (!in_band && self.settings.is_none()) {
+            return Err(media_err(.InvalidHeader, stream.pos, 1987u32))
+        }
+        stream.length_bytes = width
+        Ok(())
+    }
+}
+
+/// Decode one or more IDR pictures, each encoded as a single independent
+/// slice. Output is tightly packed planar I420 in coded picture order.
+pub fn decode_hevc_video(data: [u8], limits: MediaLimits) -> Result<HevcVideo, MediaError> {
+    if data.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1966u32)) }
+    let mut stream = NalStream { pos: 0usize, end: data.len(), limit: limits.max_chunks, length_bytes: 0usize,
+                                 chunks: 0usize, kind: 0u8 }
+    let mut state = State.create()
+    let mut output = HevcVideo { width: 0u32, height: 0u32, frame_count: 0usize, pixels: Vec.new() }
+    while stream.pos < data.len() {
+        let span = stream.unit(data)?
+        state.consume(data, span, limits, mut output)?
+    }
+    if state.pending || output.frame_count == 0usize { return Err(media_err(.Truncated, stream.pos, 1974u32)) }
+    Ok(output)
+}
+
+/// Decode one IDR picture per indexed hvc1 or hev1 sample. hvc1 uses
+/// only the track parameter sets. hev1 can refresh them in each sample.
+pub fn decode_mp4_hevc(data: [u8], limits: MediaLimits) -> Result<HevcVideo, MediaError> {
+    let track = hevc_track(data, limits)?
+    let mut stream = NalStream { pos: track.config.start, end: track.config.end, limit: limits.max_chunks,
+                                 length_bytes: 2usize, chunks: 0usize, kind: 0u8 }
+    let mut state = State.create()
+    let mut output = HevcVideo { width: track.width, height: track.height, frame_count: 0usize, pixels: Vec.new() }
+    state.configure(data, mut stream, limits, track.in_band, mut output)?
+    for i in 0usize..track.samples.len() {
+        stream.pos = track.samples[i].start
+        stream.end = track.samples[i].end
+        while stream.pos < stream.end {
+            let unit = stream.unit(data)?
+            let kind = data[unit.start] / 2u8
+            if (kind >= 32u8 && kind <= 34u8 && !track.in_band) ||
+               (kind <= 34u8 && output.frame_count != i) {
+                return Err(media_err(.InvalidData, unit.start, 1988u32))
+            }
+            state.consume(data, unit, limits, mut output)?
+        }
+        if output.frame_count != i + 1usize || state.pending {
+            return Err(media_err(.Truncated, stream.pos, 1989u32))
+        }
+    }
     Ok(output)
 }

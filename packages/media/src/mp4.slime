@@ -3,6 +3,9 @@
 use super.common.{MediaError, MediaLimits, media_err, validate_image_rgba_bytes,
                   read_u16_be, read_u32_be, read_u64_be}
 
+const HVC1: u32 = 0x68766331u32
+const HEV1: u32 = 0x68657631u32
+const HVCC: u32 = 0x68766343u32
 const FTYP: u32 = 0x66747970u32
 const MOOV: u32 = 0x6d6f6f76u32
 const MDAT: u32 = 0x6d646174u32
@@ -93,6 +96,7 @@ pub struct Track {
     pub width: u32,
     pub height: u32,
     pub config: Span,
+    pub in_band: bool,
     pub samples: Vec<Span>,
 }
 
@@ -194,7 +198,7 @@ impl Reader {
         let stsd = required(description, stbl.start)?
         stsd.full(data, 8usize)?
         let (codec, entry) = self.next(data, stsd.suffix(8usize)?, 6usize)?
-        if codec != wanted { return Ok(None) }
+        if codec != wanted && !(wanted == HVC1 && codec == HEV1) { return Ok(None) }
         entry.require(78usize)?
         if entry.end != stsd.end || read_u32_be(data, stsd.start + 4usize)? != 1u32 ||
            read_u16_be(data, entry.start + 6usize)? != 1u16 {
@@ -204,11 +208,11 @@ impl Reader {
         let w = read_u16_be(data, entry.start + 24usize)?.to_u32()
         let h = read_u16_be(data, entry.start + 26usize)?.to_u32()
         validate_image_rgba_bytes(w, h, self.limits, entry.start)?
-        let tag = if codec == AVC1 { AVCC } else { AV1C }
+        let tag = if codec == AVC1 { AVCC } else if codec == AV01 { AV1C } else { HVCC }
         let config = self.child(data, entry.suffix(78usize)?, 7usize, tag)?
         let samples = self.index(data, required(offsets, stbl.start)?, wide,
                                  required(runs, stbl.start)?, required(sizes, stbl.start)?)?
-        Ok(Some(Track { width: w, height: h, config: config, samples: samples }))
+        Ok(Some(Track { width: w, height: h, in_band: codec == HEV1, config: config, samples: samples }))
     }
 
     fn index(self, data: [u8], offsets: Span, wide: bool, runs: Span, sizes: Span) -> Result<Vec<Span>, MediaError> {
@@ -313,6 +317,11 @@ pub fn avc_track(data: [u8], limits: MediaLimits) -> Result<Track, MediaError> {
 pub fn av1_track(data: [u8], limits: MediaLimits) -> Result<Track, MediaError> {
     let mut reader = Reader { remaining: limits.max_chunks, limits: limits, media: Vec.new() }
     reader.movie(data, AV01)
+}
+
+pub fn hevc_track(data: [u8], limits: MediaLimits) -> Result<Track, MediaError> {
+    let mut reader = Reader { remaining: limits.max_chunks, limits: limits, media: Vec.new() }
+    reader.movie(data, HVC1)
 }
 
 test "fixed-size samples span two stsc runs and stay inside their mdat" {

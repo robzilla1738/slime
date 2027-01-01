@@ -37,6 +37,7 @@ pub struct Params {
     pub cr: i32,
     offsets: bool,
     pub bypass: bool,
+    pub wavefront: bool,
     across: bool,
     override_filter: bool,
     pub deblock: bool,
@@ -186,9 +187,10 @@ pub fn params(mut b: Bits, seq: Sequence) -> Result<Params, MediaError> {
     let offsets = b.flag()
     b.read(2u32)
     let bypass = b.flag()
-    if depth > seq.ctu - seq.min_cu || b.flag() || b.flag() {
+    if depth > seq.ctu - seq.min_cu || b.flag() {
         return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1951u32))
     }
+    let wavefront = b.flag()
     let across = b.flag()
     let mut override_filter = false
     let mut deblock = true
@@ -205,11 +207,11 @@ pub fn params(mut b: Bits, seq: Sequence) -> Result<Params, MediaError> {
         return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1953u32))
     }
     Ok(Params { id: id, output: output, extra: extra, hide: hide, qp: qp, skip: skip, delta: delta,
-                group: seq.ctu - depth, filter_cb: cb, filter_cr: cr, cb: cb, cr: cr, offsets: offsets, bypass: bypass, across: across,
+                group: seq.ctu - depth, filter_cb: cb, filter_cr: cr, cb: cb, cr: cr, offsets: offsets, bypass: bypass, wavefront: wavefront, across: across,
                 override_filter: override_filter, deblock: deblock, beta: beta, tc: tc, sao_y: false, sao_c: false })
 }
 
-pub fn slice_header(mut b: Bits, seq: Sequence, params: Params) -> Result<Params, MediaError> {
+pub fn slice_header(mut b: Bits, seq: Sequence, params: Params) -> Result<(Params, Vec<usize>), MediaError> {
     if !b.flag() { return Err(media_err(.UnsupportedFeature, 0usize, 1954u32)) }
     b.flag()
     if b.ue() != params.id || b.read(params.extra) != 0u32 || b.ue() != 2u32 || (params.output && !b.flag()) {
@@ -226,10 +228,27 @@ pub fn slice_header(mut b: Bits, seq: Sequence, params: Params) -> Result<Params
         if p.deblock { p.beta = 2i32 * b.se(); p.tc = 2i32 * b.se() }
     }
     if p.across && (p.sao_y || p.sao_c || p.deblock) { b.flag() }
+    let mut entries: Vec<usize> = Vec.new()
+    if p.wavefront {
+        let count = b.ue().to_usize()
+        let ctu = 1usize << seq.ctu.to_u32()
+        if count != (seq.height - 1usize) / ctu {
+            return Err(media_err(.InvalidHeader, b.pos / 8usize, 1976u32))
+        }
+        if count > 0usize {
+            let width = b.ue() + 1u32
+            if width > 32u32 { return Err(media_err(.InvalidHeader, b.pos / 8usize, 1977u32)) }
+            for i in 0usize..count {
+                let offset = b.read(width)
+                if offset == 4294967295u32 || b.failed { return Err(media_err(.InvalidData, b.pos / 8usize, 1978u32)) }
+                entries.push(offset.to_usize() + 1usize)
+            }
+        }
+    }
     if !valid(p.qp, p.cb, p.cr, p.beta, p.tc) || !b.flag() { return Err(media_err(.InvalidHeader, b.pos / 8usize, 1956u32)) }
     while b.pos % 8usize != 0usize {
         if b.flag() { return Err(media_err(.InvalidHeader, b.pos / 8usize, 1957u32)) }
     }
     if b.failed { return Err(media_err(.Truncated, b.pos / 8usize, 1958u32)) }
-    Ok(p)
+    Ok((p, entries))
 }
