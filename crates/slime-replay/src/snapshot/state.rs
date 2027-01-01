@@ -18,6 +18,7 @@ pub struct RuntimeCounters {
     pub steps: u64,
     pub virtual_now_ns: u64,
     pub alloc_count: u64,
+    pub alloc_bytes: u64,
     pub free_count: u64,
     pub drop_count: u64,
     pub max_memory_bytes: u64,

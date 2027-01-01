@@ -119,6 +119,7 @@ struct InstanceState {
     tick: u64,
     steps: u64,
     alloc_count: u64,
+    alloc_bytes: u64,
     free_count: u64,
     drop_count: u64,
     max_memory_bytes: u64,
@@ -168,6 +169,7 @@ impl InstanceState {
             tick: 0,
             steps: 0,
             alloc_count: 0,
+            alloc_bytes: 0,
             free_count: 0,
             drop_count: 0,
             max_memory_bytes: limits.max_memory_bytes,
@@ -213,6 +215,7 @@ impl InstanceState {
         std::mem::swap(&mut vm.tick, &mut self.tick);
         std::mem::swap(&mut vm.steps, &mut self.steps);
         std::mem::swap(&mut vm.alloc_count, &mut self.alloc_count);
+        std::mem::swap(&mut vm.alloc_bytes, &mut self.alloc_bytes);
         std::mem::swap(&mut vm.free_count, &mut self.free_count);
         std::mem::swap(&mut vm.drop_count, &mut self.drop_count);
         std::mem::swap(&mut vm.max_memory_bytes, &mut self.max_memory_bytes);

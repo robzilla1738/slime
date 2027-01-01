@@ -99,7 +99,7 @@ impl<'m> Vm<'m> {
                     }
                 };
                 if cap > 0 {
-                    self.alloc_count += 1;
+                    self.record_alloc(layout::table_requested_bytes(self.module, table_id.0, owner.capacity));
                 }
                 if tt.buffer.is_none() {
                     owner.arena_id = self.next_arena_id;
@@ -145,7 +145,7 @@ impl<'m> Vm<'m> {
                     }
                 };
                 if cap > 0 {
-                    self.alloc_count += 1;
+                    self.record_alloc(Self::columns_requested_bytes(self.module, &owner));
                 }
                 if let Some(trace) = &mut self.collection_trace {
                     owner.collection_id = trace.create(CollectionId::Columns);
@@ -232,7 +232,7 @@ impl<'m> Vm<'m> {
                     return Err(VmError::Runtime("expected Columns value".into()));
                 };
                 if cols.capacity.max(cols.len) > 0 {
-                    self.alloc_count += 1;
+                    self.record_alloc(u64::from(cols.capacity.max(cols.len)) * 16);
                 }
                 let mut owner = cols.into_table(table_id.0);
                 let tdef = &self.module.tables[table_id.index()];
@@ -343,7 +343,10 @@ impl<'m> Vm<'m> {
                 let (h, did_alloc) =
                     self.with_table_mut(frame_idx, table, span, |t| t.insert(val))?;
                 if did_alloc {
-                    self.alloc_count += 1;
+                    let bytes = self.with_table(frame_idx, table, span, |t| {
+                        Ok(layout::table_requested_bytes(self.module, t.table_id, t.capacity))
+                    })?;
+                    self.record_alloc(bytes);
                 }
                 Ok(Value::Handle(h))
             }
@@ -469,6 +472,16 @@ impl<'m> Vm<'m> {
                 }),
             _ => std::mem::size_of::<Value>() as u64,
         }
+    }
+
+    pub(crate) fn columns_requested_bytes(module: &Module, cols: &ColumnsInstance) -> u64 {
+        let width = match cols.struct_id {
+            Some(id) => module.structs[id.index()].fields.iter()
+                .map(|f| layout::allocation_width(module, &f.ty))
+                .fold(0, u64::saturating_add),
+            None => Self::vm_cols_row_bytes(&cols.columns),
+        };
+        width.saturating_mul(u64::from(cols.capacity))
     }
 
     pub(crate) fn vm_cols_row_bytes(cols: &[ColumnData]) -> u64 {

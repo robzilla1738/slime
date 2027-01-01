@@ -1333,7 +1333,7 @@ impl<'m> Vm<'m> {
                     ));
                 }
                 self.charge_memory(total, span)?;
-                self.alloc_count += 1;
+                self.record_alloc(u64::from(n).saturating_mul(slime_mir::layout::allocation_width(self.module, ty).max(1)));
                 let init = if n <= 1 {
                     default_value(self.module, ty)
                 } else {
@@ -1520,3 +1520,11 @@ pub(crate) fn trap(code: TrapCode, msg: &str, span: Span) -> VmError {
 
 #[cfg(test)]
 mod tests;
+
+impl Vm<'_> {
+    /// Cumulative requests are independent of the live-memory quota.
+    pub(crate) fn record_alloc(&mut self, bytes: u64) {
+        self.alloc_count += 1;
+        self.alloc_bytes = self.alloc_bytes.saturating_add(bytes);
+    }
+}

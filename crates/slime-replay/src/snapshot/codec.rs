@@ -269,6 +269,12 @@ pub fn encode_snapshot_bin(snap: &ProgramSnapshot) -> Result<Vec<u8>, SnapshotEr
     }
 
     w_str(&snap.stdout, &mut body)?;
+    // Preserve byte-for-byte encoding of snapshots without a byte counter.
+    // The optional field is covered by the same digest as the rest of the body.
+    if c.alloc_bytes != 0 {
+        body.extend_from_slice(b"HBY1");
+        body.extend_from_slice(&c.alloc_bytes.to_le_bytes());
+    }
 
     let total = 8usize
         .checked_add(body.len())
@@ -340,11 +346,12 @@ pub fn decode_snapshot_bin(bytes: &[u8]) -> Result<ProgramSnapshot, SnapshotErro
             .ok_or_else(|| SnapshotError::InvalidData("invalid fidelity tag".to_owned()))?,
         capability_epoch: cur.u64()?,
     };
-    let counters = RuntimeCounters {
+    let mut counters = RuntimeCounters {
         tick: cur.u64()?,
         steps: cur.u64()?,
         virtual_now_ns: cur.u64()?,
         alloc_count: cur.u64()?,
+        alloc_bytes: 0,
         free_count: cur.u64()?,
         drop_count: cur.u64()?,
         max_memory_bytes: cur.u64()?,
@@ -621,6 +628,13 @@ pub fn decode_snapshot_bin(bytes: &[u8]) -> Result<ProgramSnapshot, SnapshotErro
     }
 
     let stdout = cur.string()?;
+    if cur.data[cur.pos..].starts_with(b"HBY1") {
+        cur.pos += 4;
+        counters.alloc_bytes = cur.u64()?;
+        if counters.alloc_bytes == 0 {
+            return Err(SnapshotError::InvalidData("redundant allocation counter".into()));
+        }
+    }
     if cur.pos != cur.data.len() {
         return Err(SnapshotError::TrailingBytes(cur.data.len() - cur.pos));
     }
