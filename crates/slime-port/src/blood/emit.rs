@@ -52,6 +52,7 @@ struct BloodCtx<'a> {
     mutable_methods: BTreeSet<String>,
     display_types: BTreeSet<String>,
     forwarding: BTreeMap<String, FnDecl>,
+    nested: BTreeSet<String>,
     projections: BTreeMap<String,receiver::Projection>,
     derived_show: BTreeMap<String,display::Fields>,
     read_params: BTreeSet<String>,
@@ -130,6 +131,10 @@ pub(super) fn emit_linked(
         error_union: None,
         mut_locals: BTreeSet::new(),
         display_types: BTreeSet::new(),
+        nested: items().filter_map(|item| match item {
+            Item::Struct(s) if s.name.contains('.') => Some(s.name.clone()),
+            _ => None,
+        }).collect(),
         projections: receiver::discover(items()),
         forwarding: forwarding::discover(items()),
         derived_show: BTreeMap::new(),
@@ -290,26 +295,30 @@ fn type_args(args: &[String]) -> String {
 }
 
 fn fmt_type_static(ty: &TypeExpr, namespace: &[String]) -> String {
+    fmt_scoped_type(ty, namespace, &BTreeSet::new())
+}
+
+fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String>) -> String {
     match ty {
         TypeExpr::Number(n) => n.clone(),
-        TypeExpr::Array(elem, n) => format!("[{}; {n}]", fmt_type_static(elem, namespace)),
+        TypeExpr::Array(elem, n) => format!("[{}; {n}]", fmt_scoped_type(elem, namespace, nested)),
         TypeExpr::View(inner) => {
-            let ty = fmt_type_static(inner, namespace);
+            let ty = fmt_scoped_type(inner, namespace, nested);
             if ty == "str" || ty.starts_with('[') {
                 ty
             } else {
                 format!("view {ty}")
             }
         }
-        TypeExpr::Mutable(inner)=>format!("mut {}",fmt_type_static(inner,namespace)),
+        TypeExpr::Mutable(inner)=>format!("mut {}",fmt_scoped_type(inner, namespace, nested)),
         TypeExpr::Callback(params, ret)=>{
-            let params=params.iter().map(|p|fmt_type_static(p,namespace)).collect::<Vec<_>>().join(", ");
-            format!("fn({params}) -> {}",fmt_type_static(ret,namespace))
+            let params=params.iter().map(|p|fmt_scoped_type(p, namespace, nested)).collect::<Vec<_>>().join(", ");
+            format!("fn({params}) -> {}",fmt_scoped_type(ret, namespace, nested))
         }
         TypeExpr::Unit => "()".to_owned(),
-        TypeExpr::Slice(elem) => format!("[{}]", fmt_type_static(elem, namespace)),
+        TypeExpr::Slice(elem) => format!("[{}]", fmt_scoped_type(elem, namespace, nested)),
         TypeExpr::Tuple(elems) => {
-            let parts: Vec<String> = elems.iter().map(|t| fmt_type_static(t, namespace)).collect();
+            let parts: Vec<String> = elems.iter().map(|t| fmt_scoped_type(t, namespace, nested)).collect();
             format!("({})", parts.join(", "))
         }
         TypeExpr::Path { segments, args } => {
@@ -317,7 +326,9 @@ fn fmt_type_static(ty: &TypeExpr, namespace: &[String]) -> String {
             if segments.len() >= 2 && segments[1] == "SoA" {
                 return format!("{}SoA", safe_ident(&segments[0]));
             }
-            let base = if segments.first().is_some_and(|s| s == "std") && segments.len() > 1 {
+            let base = if segments.len() > 1 && nested.contains(&segments.join(".")) {
+                safe_ident(&segments.join("."))
+            } else if segments.first().is_some_and(|s| s == "std") && segments.len() > 1 {
                 segments[1..].iter().map(|s| safe_ident(s)).collect::<Vec<_>>().join(".")
             } else {
                 segments.iter().map(|s| safe_ident(s)).collect::<Vec<_>>().join(".")
@@ -338,7 +349,7 @@ fn fmt_type_static(ty: &TypeExpr, namespace: &[String]) -> String {
             if args.is_empty() {
                 base
             } else {
-                let a: Vec<String> = args.iter().map(|t| fmt_type_static(t, namespace)).collect();
+                let a: Vec<String> = args.iter().map(|t| fmt_scoped_type(t, namespace, nested)).collect();
                 match (base.as_str(), a.as_slice()) {
                     ("Vec",[elem]) if elem=="str" => "Vec<String>".into(),
                     ("simd", [elem, lanes]) if elem == "i16" && lanes == "16" => "_Blood_i16x16".into(),
@@ -799,7 +810,7 @@ impl BloodCtx<'_> {
         let in_impl = receiver_type.is_some();
         let required = receiver_type == Some("Self") && f.body.is_none();
         let method = f.name.rsplit_once('.').filter(|(owner, _)| {
-            !in_impl && (self.defaults.contains_key(*owner) ||
+            !in_impl && (self.defaults.contains_key(&safe_ident(owner)) ||
                 self.variants.values().any(|owners| owners.contains(*owner)))
         });
         let fname = safe_ident(method.map_or(&f.name, |(_, name)| name));
@@ -1072,7 +1083,7 @@ impl BloodCtx<'_> {
     }
 
     fn fmt_type(&self, ty: &TypeExpr) -> String {
-        fmt_type_static(ty, self.namespace)
+        fmt_scoped_type(ty, self.namespace, &self.nested)
     }
 
     fn bind_local(&mut self, name: &str, ty: String) {
@@ -1764,6 +1775,8 @@ impl BloodCtx<'_> {
     fn record_name(&self, path: &[String], expected_ty: Option<&str>) -> Option<String> {
         let path=path.strip_prefix(self.namespace).unwrap_or(path);
         if path.is_empty() { return expected_ty.map(str::to_owned); }
+        let name = path.join(".");
+        if self.nested.contains(&name) { return Some(safe_ident(&name)); }
         if path == ["std","json","Bad"] { return Some("_BloodJsonBad".into()); }
         if path == ["std", "u64", "Wide"] { return Some("_BloodWide".into()); }
         if let [scope, name] = path {
@@ -1892,6 +1905,7 @@ impl BloodCtx<'_> {
                 if let Some(ty) = self.builtin_type(callee) { return Some(ty); }
                 if let Expr::Field(base, meth, _) = callee.as_ref() {
                     let owner = match base.as_ref() {
+                        Expr::Field(..) if intrinsics::path(base).is_some_and(|path| self.nested.contains(&path)) => intrinsics::path(base),
                         Expr::Field(ns, name,_) if intrinsics::path(ns).as_deref()==Some(&self.namespace.join(".")) => Some(safe_ident(name)),
                         Expr::Ident(name, _) if self.lookup_type(&safe_ident(name)).is_none() => Some(name.clone()),
                         _ => self.infer_expr_type(base),
@@ -2101,6 +2115,7 @@ impl BloodCtx<'_> {
         path.push(root.clone());
         path.reverse();
         let joined = path.strip_prefix(self.namespace).unwrap_or(&path).join(".");
+        if self.nested.contains(&joined) { return Some(safe_ident(&joined)); }
         if joined.contains('.') && self.own.contains(&joined) && self.enum_tables.contains(&safe_ident(&joined)) {
             return Some(format!("{}()", safe_ident(&joined)));
         }

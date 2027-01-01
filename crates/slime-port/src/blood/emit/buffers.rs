@@ -407,6 +407,8 @@ impl BloodCtx<'_> {
                     let elem = types
                         .first()
                         .map(|t| self.fmt_type(t))
+                        .or_else(|| matches!(args.get(1),Some((_,_,Expr::Tuple(values,_))) if values.is_empty())
+                            .then(|| "()".to_string()))
                         .or_else(|| {
                             expected?
                                 .strip_prefix("Vec<")?
@@ -569,7 +571,21 @@ impl BloodCtx<'_> {
                 let value = args
                     .get(1)
                     .map_or_else(|| "0u8".to_owned(), |v| self.render_expr(&v.2, Some(elem)));
-                let name = format!("_blood_filled_{elem}");
+                let name = format!("_blood_filled_{}", safe_ident(elem));
+                if value == ".None" && elem.starts_with("Option<") {
+                    let helper = format!("{name}_empty");
+                    self.declare(
+                        &helper,
+                        &format!(
+                            "fn {helper}(count: usize) -> {ty} {{
+    let mut out: {ty} = Vec.with_capacity(count)
+    for _ in 0usize..count {{ out.push(.None) }}
+    out
+}}"
+                        ),
+                    );
+                    return Some(format!("{helper}({})", self.render_as_usize(&n.2)));
+                }
                 self.declare(
                     &name,
                     &format!(
