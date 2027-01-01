@@ -9,6 +9,8 @@ use syn::{Fields, File, ImplItem, Item, ReturnType};
 /// Collected type signatures and struct layouts across a single file or whole crate.
 #[derive(Clone, Debug, Default)]
 pub struct CrateIndex {
+    /// Checked direct Display adapters by unambiguous nominal type.
+    pub(crate) display_types: BTreeMap<String, Option<bool>>,
     /// Mutable parameter positions, including any explicit receiver. An
     /// empty owner indexes bare calls. Conflicting signatures resolve to None.
     pub(crate) call_modes: BTreeMap<(String, String), Option<Vec<bool>>>,
@@ -88,6 +90,8 @@ impl CrateIndex {
     }
 
     fn collect_items(&mut self, items: &[Item], mod_leaf: Option<&str>) {
+        use crate::emit_item::display;
+        let paths = display::paths(items);
         for item in items {
             match item {
                 Item::Mod(im) => {
@@ -319,6 +323,10 @@ impl CrateIndex {
                 Item::Impl(imp) => {
                     let raw_target = translate_type(&imp.self_ty, None).text;
                     let target = crate::types::strip_generic_args(&raw_target).to_owned();
+                    if display::is_display(imp, &paths) {
+                        let supported = matches!(imp.items.as_slice(), [ImplItem::Fn(m)] if display::adapter(m).is_some());
+                        insert_unambiguous_val(&mut self.display_types, target.clone(), supported);
+                    }
                     for ii in &imp.items {
                         match ii {
                             ImplItem::Fn(mf) => {

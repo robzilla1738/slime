@@ -5,7 +5,7 @@ mod mutable_iteration;
 
 use crate::emit::Emitter;
 use crate::keywords::escape_ident;
-use crate::macros::{escape_slime_plain_string, eval_concat_args, parse_format_macro_args, render_slime_format_string};
+use crate::macros::{escape_slime_plain_string, eval_concat_args, parse_format_macro_args, render_format_with_spec};
 use crate::safety::analyze_unsafe_block;
 use crate::types::{translate_expr_path, translate_path_args, translate_type};
 use quote::ToTokens;
@@ -253,6 +253,11 @@ impl Emitter {
                 }
                 _ => None,
             },
+            Expr::Struct(es) if es.qself.is_none() => {
+                let ident = es.path.get_ident()?;
+                let name = escape_ident(&ident.to_string());
+                self.index.display_types.contains_key(&name).then_some(name)
+            }
             Expr::Path(ep) => {
                 if ep.qself.is_none() {
                     if ep.path.segments.len() == 1 {
@@ -2226,6 +2231,29 @@ impl Emitter {
         }
     }
 
+    fn format_arg(&mut self, expr: Option<&Expr>, name: &str, spec: &str, line: usize) -> String {
+        let (value, ty) = if let Some(expr) = expr {
+            (self.render_expr(expr), self.infer_simple_expr_type(expr))
+        } else {
+            let id = escape_ident(name);
+            let ty = self.lookup_local_type(&id).map(str::to_owned);
+            (id, ty)
+        };
+        let Some(ty) = ty else { return value };
+        let key = crate::types::strip_generic_args(self.index.resolve_type_alias(&ty));
+        if let Some(supported) = self.index.display_types.get(key) {
+            if spec.is_empty() && *supported == Some(true)
+                && !self.index.method_rets.contains_key(&(key.to_owned(), "to_string".into()))
+            {
+                return format!("({value}).to_string()");
+            }
+            if spec != "?" {
+                self.flag("M_DISPLAY", line, "verify formatting mode and Display method resolution");
+            }
+        }
+        value
+    }
+
     pub(crate) fn render_macro(&mut self, mac: &syn::Macro, line: usize) -> String {
         let name = mac
             .path
@@ -2237,7 +2265,7 @@ impl Emitter {
         match name.as_str() {
             "format" | "format_args" => {
                 if let Some((fmt, pos, named)) = parse_format_macro_args(&mac.tokens) {
-                    let formatted = render_slime_format_string(&fmt, &pos, &named, |e| self.render_expr(e));
+                    let formatted = render_format_with_spec(&fmt, &pos, &named, |e, name, spec| self.format_arg(e, name, spec, line));
                     for (code, msg) in formatted.flags {
                         self.flag(code, line, msg);
                     }
@@ -2254,7 +2282,7 @@ impl Emitter {
                     return format!("{name}(\"\")");
                 }
                 if let Some((fmt, pos, named)) = parse_format_macro_args(&mac.tokens) {
-                    let formatted = render_slime_format_string(&fmt, &pos, &named, |e| self.render_expr(e));
+                    let formatted = render_format_with_spec(&fmt, &pos, &named, |e, name, spec| self.format_arg(e, name, spec, line));
                     for (code, msg) in formatted.flags {
                         self.flag(code, line, msg);
                     }
@@ -2400,7 +2428,7 @@ impl Emitter {
                 let msg = if mac.tokens.is_empty() {
                     escape_slime_plain_string(&name)
                 } else if let Some((fmt, pos, named)) = parse_format_macro_args(&mac.tokens) {
-                    let formatted = render_slime_format_string(&fmt, &pos, &named, |e| self.render_expr(e));
+                    let formatted = render_format_with_spec(&fmt, &pos, &named, |e, name, spec| self.format_arg(e, name, spec, line));
                     for (code, msg) in formatted.flags {
                         self.flag(code, line, msg);
                     }
@@ -2422,7 +2450,7 @@ impl Emitter {
                     let suffix = if name == "writeln" { "\\n" } else { "" };
                     if let Some((fmt, pos, named)) = parse_format_macro_args(&w.rest) {
                         let fmt_with_nl = format!("{fmt}{suffix}");
-                        let formatted = render_slime_format_string(&fmt_with_nl, &pos, &named, |e| self.render_expr(e));
+                        let formatted = render_format_with_spec(&fmt_with_nl, &pos, &named, |e, name, spec| self.format_arg(e, name, spec, line));
                         for (code, msg) in formatted.flags {
                             self.flag(code, line, msg);
                         }
@@ -2688,9 +2716,9 @@ impl syn::parse::Parse for MatchesArgs {
     }
 }
 
-struct WriteArgs {
-    dst: Expr,
-    rest: proc_macro2::TokenStream,
+pub(crate) struct WriteArgs {
+    pub(crate) dst: Expr,
+    pub(crate) rest: proc_macro2::TokenStream,
 }
 
 impl syn::parse::Parse for WriteArgs {

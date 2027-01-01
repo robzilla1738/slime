@@ -1,5 +1,7 @@
 //! Rust item emitter: modules, uses, structs, enums, traits, impls, functions, tests, and derives.
 
+pub(crate) mod display;
+
 use crate::emit::Emitter;
 use crate::keywords::{escape_ident, escape_path_seg};
 use crate::lifetimes::{analyze_fn_borrows, has_lifetime_params, is_borrowed_type, is_known_copy_type};
@@ -19,6 +21,7 @@ use syn::{
 impl Emitter {
     /// Emits a full parsed Rust file, preserving inner docs, comments, and item ordering.
     pub fn emit_file(&mut self, file: &syn::File) {
+        self.display_paths = display::paths(&file.items);
         syn::visit::Visit::visit_file(&mut self.dispatch, file);
         if let Some(first) = file.items.first() {
             if self.only_items.is_none() {
@@ -520,6 +523,7 @@ impl Emitter {
         self.emit_non_test_cfg(&im.attrs, line);
         let name = escape_ident(&im.ident.to_string());
         if let Some((_, items)) = &im.content {
+            let parent_display = std::mem::replace(&mut self.display_paths, display::paths(items));
             let parent_casts = std::mem::take(&mut self.float_casts);
             let prev_test = self.in_test_context;
             if is_cfg_test {
@@ -536,6 +540,7 @@ impl Emitter {
             }
             self.emit_float_helpers();
             self.float_casts = parent_casts;
+            self.display_paths = parent_display;
             let end_line = im
                 .content
                 .as_ref()
@@ -915,8 +920,17 @@ impl Emitter {
             self.index.is_std_default(path.segments.iter())
                 && matches!(imp.items.as_slice(), [ImplItem::Fn(f)] if f.sig.ident == "default" && f.sig.inputs.is_empty())
         });
+        let is_display = display::is_display(imp, &self.display_paths);
+        let adapter = match imp.items.as_slice() {
+            [ImplItem::Fn(m)] if is_display
+                && !self.index.method_rets.contains_key(&(crate::types::strip_generic_args(&target.text).to_owned(), "to_string".into())) =>
+            {
+                display::adapter(m)
+            }
+            _ => None,
+        };
         let trait_prefix = match &imp.trait_ {
-            Some(_) if default_impl => String::new(),
+            Some(_) if default_impl || adapter.is_some() => String::new(),
             Some((_, path, _)) => {
                 let tp = crate::types::translate_type_path(path, Some(&target.text));
                 if let Some((code, msg)) = tp.note {
@@ -940,7 +954,8 @@ impl Emitter {
                     self.flush_comments_before(first_token_line(mf, fline), false);
                     let qname = format!("{}.{}", target.text, mf.sig.ident);
                     let public = Visibility::Public(Default::default());
-                    self.emit_method(mf, &qname, if default_impl { &public } else { &mf.vis });
+                    let vis = if default_impl || adapter.is_some() { &public } else { &mf.vis };
+                    self.emit_method(adapter.as_ref().unwrap_or(mf), &qname, vis, is_display && adapter.is_none());
                     if idx + 1 < total_items {
                         self.out.push('\n');
                     }
@@ -979,13 +994,16 @@ impl Emitter {
         self.in_trait_impl = prev_in_trait_impl;
     }
 
-    fn emit_method(&mut self, mf: &syn::ImplItemFn, qname: &str, vis: &Visibility) {
+    fn emit_method(&mut self, mf: &syn::ImplItemFn, qname: &str, vis: &Visibility, unresolved_display: bool) {
         let line = mf.sig.fn_token.span.start().line;
         let is_test = has_test_attr(&mf.attrs) || self.in_test_context;
         self.emit_doc_attrs(&mf.attrs);
         self.begin_fn(qname.to_owned());
         self.push_type_scope();
         self.emit_non_test_cfg(&mf.attrs, line);
+        if unresolved_display {
+            self.flag("M_DISPLAY", line, "formatter state or conflicting to_string method requires manual conversion");
+        }
         let prev_unsafe = self.in_unsafe;
         if mf.sig.unsafety.is_some() {
             let ob = obligation_for_unsafe_fn(&mf.sig, qname, &mut self.obligation_counter);

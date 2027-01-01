@@ -802,6 +802,17 @@ pub fn render_slime_format_string<F>(
 where
     F: FnMut(&Expr) -> String,
 {
+    render_format_with_spec(fmt, pos_args, named_args, |expr, name, _| {
+        expr.map_or_else(|| crate::keywords::escape_ident(name), &mut render_expr)
+    })
+}
+
+pub(crate) fn render_format_with_spec(
+    fmt: &str,
+    pos_args: &[Expr],
+    named_args: &[(String, Expr)],
+    mut render: impl FnMut(Option<&Expr>, &str, &str) -> String,
+) -> FormattedString {
     let mut out = String::from("\"");
     let mut flags = Vec::new();
     let mut seen_pos = std::collections::BTreeSet::new();
@@ -839,7 +850,7 @@ where
                     if let Some(expr) = pos_args.get(next_pos) {
                         seen_pos.insert(next_pos);
                         next_pos += 1;
-                        render_expr(expr)
+                        render(Some(expr), name_part, spec_part.unwrap_or(""))
                     } else {
                         String::new()
                     }
@@ -851,7 +862,7 @@ where
                                 format!("format arg `{{{idx}}}` repeated with non-trivial expression; bind to a `let` first"),
                             ));
                         }
-                        render_expr(expr)
+                        render(Some(expr), name_part, spec_part.unwrap_or(""))
                     } else {
                         String::new()
                     }
@@ -862,9 +873,9 @@ where
                             format!("format arg `{{{name_part}}}` repeated with non-trivial expression; bind to a `let` first"),
                         ));
                     }
-                    render_expr(expr)
+                    render(Some(expr), name_part, spec_part.unwrap_or(""))
                 } else {
-                    crate::keywords::escape_ident(name_part)
+                    render(None, name_part, spec_part.unwrap_or(""))
                 };
                 let slime_spec = match spec_part {
                     None | Some("") => "",
