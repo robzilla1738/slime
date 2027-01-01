@@ -37,7 +37,7 @@ use resolve.{resolve_check, resolve_entry}
 use check.{lift_closures}
 use specialize.{check_program}
 use borrow.{borrow_check_program}
-use testing.{run_suite}
+use testing.{push_arg_nul, run_suite}
 use mir.{lower_program, lower_to_mir, verify_mir, format_mir}
 use backend_vm.{run_mir_main}
 use backend_c.{emit_c_program}
@@ -62,16 +62,6 @@ fn print_diags_json(diags: [Diag]) -> String {
     out
 }
 
-fn push_arg_nul(mut buf: Vec<u8>, s: str) {
-    let b = s.as_bytes()
-    let mut i = 0usize
-    while i < b.len() {
-        buf.push(b[i])
-        i += 1usize
-    }
-    buf.push(0u8)
-}
-
 fn bytes_to_str_lossy(src: [u8]) -> String {
     let mut out = String.with_capacity(src.len())
     let mut i = 0usize
@@ -91,7 +81,7 @@ fn bytes_to_str_lossy(src: [u8]) -> String {
 pub fn main() uses { Process, Fs, Console } {
     let argc = Process.arg_count()
     if argc < 3u32 {
-        Console.eprintln("usage: slimec <lex|parse|resolve|check|mir|run|test|emit-c|build> [--edition 0.4|0.5] [-o <out>] [--rt <path>] <file>")
+        Console.eprintln("usage: slimec <lex|parse|resolve|check|mir|run|test|emit-c|build> [--edition 0.4|0.5] [--backend vm|native] [-o <out>] [--rt <path>] <file>")
         Process.exit(2)
         return
     }
@@ -102,12 +92,23 @@ pub fn main() uses { Process, Fs, Console } {
     let mut rt_path = String.from("compiler/rt/slime_selfhost_rt.c")
     let mut filters: Vec<String> = Vec.new()
     let mut json = false
+    let mut native = false
     let mut seed = 0u64
     let mut cases = 64u64
     let mut idx = 2u32
     while idx < argc {
         let a = Process.arg(idx)
         if cmd == "test" && a == "--json" { json = true }
+        else if cmd == "test" && a == "--backend" && idx + 1u32 < argc {
+            idx += 1u32
+            let backend = Process.arg(idx)
+            if backend != "vm" && backend != "native" {
+                Console.eprintln("test backend must be vm or native")
+                Process.exit(2)
+                return
+            }
+            native = backend == "native"
+        }
         else if cmd == "test" && a == "--no-record" {
             // The stage VM keeps reports in memory.
         } else if cmd == "test" && a == "--filter" && idx + 1u32 < argc {
@@ -288,7 +289,25 @@ pub fn main() uses { Process, Fs, Console } {
             return
         }
         if cs == "test" {
-            let report = run_suite(mm, file_path.as_str(), filters.as_slice(), cases, seed, json)
+            let mut binary = String.new()
+            if native {
+                if out_path.len() == 0usize || out_path == file_path || out_path == rt_path {
+                    Console.eprintln("native tests require -o <test executable>")
+                    Process.exit(2)
+                    return
+                }
+                let Ok(bytes) = Fs.read_bytes(rt_path.as_str()) else {
+                    Console.eprintln("failed to read runtime C source")
+                    Process.exit(1)
+                    return
+                }
+                let rt = bytes_to_str_lossy(bytes.as_slice())
+                let code = emit_c_program(res, take checked, rt.as_str(), true)
+                compile_native(code.as_str(), out_path.as_str())
+                if !out_path.contains("/") { binary.push_str("./") }
+                binary.push_str(out_path.as_str())
+            }
+            let report = run_suite(mm, file_path.as_str(), filters.as_slice(), cases, seed, json, binary.as_str())
             print(report.text.as_str())
             if report.failed > 0usize { Process.exit(1) }
             return
@@ -343,7 +362,7 @@ pub fn main() uses { Process, Fs, Console } {
             }
         }
         let rt_src = bytes_to_str_lossy(rt_bytes.as_slice())
-        let c_src = emit_c_program(res, take checked, rt_src.as_str())
+        let c_src = emit_c_program(res, take checked, rt_src.as_str(), false)
         if cs == "emit-c" {
             if out_path.len() > 0usize {
                 match Fs.write_atomic(out_path.as_str(), c_src.as_bytes()) {
@@ -358,68 +377,72 @@ pub fn main() uses { Process, Fs, Console } {
             }
             return
         }
-        if out_path.len() == 0usize {
-            Console.eprintln("build requires -o <output>")
-            Process.exit(2)
-            return
-        }
-        let mut c_path = out_path.clone()
-        c_path.push_str(".c")
-        match Fs.write_atomic(c_path.as_str(), c_src.as_bytes()) {
-            Ok(_) => {}
-            Err(_) => {
-                Console.eprintln("failed to write intermediate C file")
-                Process.exit(1)
-                return
-            }
-        }
-        let scope = match Process.child_scope_open() {
-            Ok(s) => s,
-            Err(_) => {
-                Console.eprintln("failed to open child process scope")
-                Process.exit(1)
-                return
-            }
-        }
-        let mut args_nul: Vec<u8> = Vec.new()
-        push_arg_nul(mut args_nul, "-O2")
-        push_arg_nul(mut args_nul, "-std=c11")
-        push_arg_nul(mut args_nul, "-Wno-unused-function")
-        push_arg_nul(mut args_nul, "-Wno-unused-variable")
-        push_arg_nul(mut args_nul, "-Wno-unused-parameter")
-        push_arg_nul(mut args_nul, "-Wno-parentheses-equality")
-        push_arg_nul(mut args_nul, "-x")
-        push_arg_nul(mut args_nul, "c")
-        push_arg_nul(mut args_nul, c_path.as_str())
-        push_arg_nul(mut args_nul, "-lm")
-        push_arg_nul(mut args_nul, "-o")
-        push_arg_nul(mut args_nul, out_path.as_str())
-        let cc = match Process.env("SLIMEC_CC") {
-            Some(c) => c,
-            None => String.from("clang"),
-        }
-        let pipe_h = match Process.child_run_piped(scope, cc.as_str(), args_nul.as_slice(), "".as_bytes(), 120000u64, 1048576u64) {
-            Ok(h) => h,
-            Err(_) => {
-                Console.eprintln("failed to invoke C compiler")
-                let _ = Process.child_scope_close(scope, 1000u64)
-                Process.exit(1)
-                return
-            }
-        }
-        let ec = Process.child_pipe_exit_code(pipe_h)
-        if ec != 0 {
-            let err_txt = Process.child_pipe_stderr(pipe_h)
-            Console.eprintln(err_txt.as_str())
-            let _ = Process.child_pipe_free(pipe_h)
-            let _ = Process.child_scope_close(scope, 1000u64)
-            Process.exit(1)
-            return
-        }
-        let _ = Process.child_pipe_free(pipe_h)
-        let _ = Process.child_scope_close(scope, 1000u64)
+        compile_native(c_src.as_str(), out_path.as_str())
         return
     }
     Console.eprintln("unknown command")
     Process.exit(2)
+}
+
+fn compile_native(c_src: str, out_path: str) uses { Process, Console, Fs } {
+    if out_path.len() == 0usize {
+        Console.eprintln("build requires -o <output>")
+        Process.exit(2)
+        return
+    }
+    let mut c_path = String.from(out_path)
+    c_path.push_str(".c")
+    match Fs.write_atomic(c_path.as_str(), c_src.as_bytes()) {
+        Ok(_) => {}
+        Err(_) => {
+            Console.eprintln("failed to write intermediate C file")
+            Process.exit(1)
+            return
+        }
+    }
+    let scope = match Process.child_scope_open() {
+        Ok(s) => s,
+        Err(_) => {
+            Console.eprintln("failed to open child process scope")
+            Process.exit(1)
+            return
+        }
+    }
+    let mut args_nul: Vec<u8> = Vec.new()
+    push_arg_nul(mut args_nul, "-O2")
+    push_arg_nul(mut args_nul, "-std=c11")
+    push_arg_nul(mut args_nul, "-Wno-unused-function")
+    push_arg_nul(mut args_nul, "-Wno-unused-variable")
+    push_arg_nul(mut args_nul, "-Wno-unused-parameter")
+    push_arg_nul(mut args_nul, "-Wno-parentheses-equality")
+    push_arg_nul(mut args_nul, "-x")
+    push_arg_nul(mut args_nul, "c")
+    push_arg_nul(mut args_nul, c_path.as_str())
+    push_arg_nul(mut args_nul, "-lm")
+    push_arg_nul(mut args_nul, "-o")
+    push_arg_nul(mut args_nul, out_path)
+    let cc = match Process.env("SLIMEC_CC") {
+        Some(c) => c,
+        None => String.from("clang"),
+    }
+    let pipe_h = match Process.child_run_piped(scope, cc.as_str(), args_nul.as_slice(), "".as_bytes(), 120000u64, 1048576u64) {
+        Ok(h) => h,
+        Err(_) => {
+            Console.eprintln("failed to invoke C compiler")
+            let _ = Process.child_scope_close(scope, 1000u64)
+            Process.exit(1)
+            return
+        }
+    }
+    let ec = Process.child_pipe_exit_code(pipe_h)
+    if ec != 0 {
+        let err_txt = Process.child_pipe_stderr(pipe_h)
+        Console.eprintln(err_txt.as_str())
+        let _ = Process.child_pipe_free(pipe_h)
+        let _ = Process.child_scope_close(scope, 1000u64)
+        Process.exit(1)
+        return
+    }
+    let _ = Process.child_pipe_free(pipe_h)
+    let _ = Process.child_scope_close(scope, 1000u64)
 }

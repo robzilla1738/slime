@@ -2146,3 +2146,80 @@ emitted source from 2,480,193 to 2,524,980 bytes. Keep the original
 qualification targets for comparison against a qualified build. The
 observations here are incremental. Other target ABIs, columns conversion,
 full native library execution and complete stage parity remain open.
+
+## Native test discovery and execution
+
+Darwin arm64, macOS 27.3.1, Python 3.15.3, Rust 1.100.1,
+Clang 23.1.8, release seed Slime 0.0.10 as SLIME. TABLE_SEED is the
+table-enabled Slime 0.0.10 used as the current Rust oracle.
+
+Proofs 8485af8f and 7d4097df covered duplicate labels, filters, test-only
+entry points, isolated failures and seeded counterexamples. Previously
+the VM ran those tests and the native flag exited 2. An inherent method
+hid behind a trait method, returning 41 on both stages against 42 on
+the seed. 5d6ec082 selects inherent methods first and compiles one
+executable per test file. Each test or property attempt runs in an
+isolated process by declaration index. Native tests reuse the VM report
+format, property generation and shrinking.
+
+934f8a36 passed the exact-sized control and exposed five process defects
+including deadlock, premature SIGPIPE and ignored deadlines. 6d0555cc
+multiplexes bounded nonblocking pipes and waits for child exit within
+the same deadline. 52202b50 failed all three new error and fixed-array
+cases. 28de8f38 distinguishes declared error types from builtins, uses
+the public I/O discriminants, and emits explicit array views.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/nz2/$d; done
+root=target/z03/nz2
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/native_testing.py
+python3 -B compiler/tests/native_pipes.py
+python3 -B compiler/tests/stage_testing.py
+python3 -B compiler/tests/stdlib_execution.py
+export Z03_SLIMEC="$PWD/target/z03/nz2/s2/slimec"
+mkdir -p target/z03/nz2/s2/slimec.std
+python3 -B - <<'PY'
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+import os,json,subprocess
+def check(f):
+ p=Path('target/z03/nz2/s2/slimec.std')/f.stem
+ try:
+    r=subprocess.run([os.environ["Z03_SLIMEC"],"test",f,"--backend","native","--json","--no-record","-o",p],capture_output=True,text=True,timeout=24)
+    Path(str(p)+".log").write_text(r.stdout+r.stderr)
+    j=json.loads(r.stdout or '{}')
+    if r.returncode:
+        reason=next((l.split('error: ')[1] for l in r.stderr.splitlines() if "error: " in l),r.stderr or str([t["error"] for t in j.get("tests",[]) if t["error"]]))
+        print(f.stem, reason[:75])
+    return j.get('passed',0), j.get('executed',0),int(r.returncode==0)
+ except Exception as exc:
+    print(f.stem,type(exc).__name__)
+    return 0,0,0
+files=sorted(f for f in Path('std').glob('*.slime') if 'test "' in f.read_text())
+with ThreadPoolExecutor(max_workers=2) as pool:
+ print('passed tests / executed / passing files', [sum(v) for v in zip(*pool.map(check,files))],len(files))
+PY
+```
+
+The seed and two stages took 20.23, 6.57 and 5.48 seconds. Stage two
+and three executables and emitted C were byte identical. Focused drivers
+passed 10 native parity, 6 pipe, 8 VM runner and 11 library checks.
+The stage binary grew from 933,640 to 950,504 bytes (+1.8%) and
+generated C from 2,524,980 to 2,553,805 bytes. This is an incremental
+size miss for qualification tracking. Original targets remain in force.
+
+The native baseline is 82 of 131 standard tests in 32 of 57 files.
+All 82 executed tests passed. The other 25 files failed C compilation
+before execution, including missing native collections and capabilities,
+aggregate equality, unresolved generic types and reflected projections.
+These remain implementation gaps. The 131 VM passes are separate.

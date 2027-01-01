@@ -57,6 +57,7 @@ struct LoopExit {
 }
 
 struct Cg {
+    test_body: bool,
     owners: Vec<String>,
     active: u32,
     first_instance: usize,
@@ -594,8 +595,24 @@ fn find_enum_tag(prog: ResolvedProgram, en_name: str, var_name: str) -> Option<u
     }
     if en_name == "IoError" {
         if var_name == "NotFound" { return Some(1u32) }
+        if var_name == "AlreadyExists" { return Some(2u32) }
+        if var_name == "PermissionDenied" { return Some(3u32) }
+        if var_name == "WouldBlock" { return Some(4u32) }
+        if var_name == "ConnectionRefused" { return Some(5u32) }
+        if var_name == "ConnectionReset" { return Some(6u32) }
+        if var_name == "NoSpace" { return Some(7u32) }
+        if var_name == "Io" { return Some(8u32) }
+        if var_name == "InvalidInput" { return Some(9u32) }
+        if var_name == "NotSupported" { return Some(10u32) }
+        if var_name == "TimedOut" { return Some(11u32) }
+        if var_name == "Cancelled" { return Some(12u32) }
+        if var_name == "Eof" { return Some(13u32) }
+        if var_name == "LimitExceeded" { return Some(14u32) }
+        if var_name == "Closed" { return Some(15u32) }
+        if var_name == "StaleHandle" { return Some(16u32) }
         if var_name == "PathEscape" { return Some(17u32) }
-        return Some(8u32)
+        if var_name == "Other" { return Some(255u32) }
+        return None
     }
     let mut mi = 0usize
     while mi < prog.mods.len() {
@@ -1023,7 +1040,12 @@ fn collect_all_types(prog: ResolvedProgram, mut cg: Cg) {
 }
 
 fn register_signature(ast: Ast, module_name: str, mut cg: Cg, iid: usize, active: u32) {
-    let orig = if active == NO_NODE { ast.items[iid].name.clone() } else { cg.checked.instances.bodies[active.to_usize()].name.clone() }
+    let orig = if match ast.items[iid].kind { .Test => true, _ => false } {
+        let mut label = String.from("#test#")
+        label.push_u64_dec(iid.to_u64())
+        label
+    } else if active == NO_NODE { ast.items[iid].name.clone() }
+    else { cg.checked.instances.bodies[active.to_usize()].name.clone() }
     let mn = String.from(module_name)
     let mut mangled = String.from("sl_fn_")
     mangled.push_str(mangle_ty(mn.as_str()).as_str())
@@ -1054,13 +1076,18 @@ fn register_signature(ast: Ast, module_name: str, mut cg: Cg, iid: usize, active
     })
 }
 
-fn collect_fn_sigs(prog: ResolvedProgram, mut cg: Cg) {
+fn collect_fn_sigs(prog: ResolvedProgram, mut cg: Cg, testing: bool) {
     let mut mi = 0usize
     while mi < prog.mods.len() {
         let mut ti = 0usize
         while ti < prog.mods[mi].ast.top_items.len() {
             let iid = prog.mods[mi].ast.top_items[ti].to_usize()
             match prog.mods[mi].ast.items[iid].kind {
+                .Test => {
+                    if testing && prog.mods[mi].parent != "std" {
+                        register_signature(prog.mods[mi].ast, prog.mods[mi].name.as_str(), mut cg, iid, NO_NODE)
+                    }
+                }
                 .Fn => {
                     if prog.mods[mi].ast.items[iid].ty_params_len == 0u32 {
                         register_signature(prog.mods[mi].ast, prog.mods[mi].name.as_str(), mut cg, iid, NO_NODE)
@@ -1382,6 +1409,9 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             }
             if m == "push" || m == "push_str" || m == "clear" || m == "reserve" || m == "push_u64_dec" {
                 return String.from("()")
+            }
+            if (m == "as_slice" || m == "as_mut_slice") && bt.starts_with("[") {
+                return slice_type(bt.as_str())
             }
             if m == "as_slice" && bt.starts_with("Vec<") {
                 let mut o = String.from("[")
@@ -1848,7 +1878,7 @@ fn emit_pat_cond(prog: ResolvedProgram, ast: Ast, mut cg: Cg, pid: u32, scrut_c:
             }
             let mut o = String.from("(")
             o.push_str(scrut_c)
-            o.push_str(".tag == ")
+            o.push_str(if scrut_ty == "IoError" { " == " } else { ".tag == " })
             o.push_u64_dec(tag.to_u64())
             o.push_str("u)")
             o
@@ -1870,7 +1900,7 @@ fn emit_pat_cond(prog: ResolvedProgram, ast: Ast, mut cg: Cg, pid: u32, scrut_c:
             }
             let mut o = String.from("(")
             o.push_str(scrut_c)
-            o.push_str(".tag == ")
+            o.push_str(if scrut_ty == "IoError" { " == " } else { ".tag == " })
             o.push_u64_dec(tag.to_u64())
             o.push_str("u)")
             o
@@ -2673,6 +2703,14 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
             let lt = infer_ty(prog, ast, cg, ea, expected)
             let rt = infer_ty(prog, ast, cg, eb, lt.as_str())
             let lv = emit_expr(prog, ast, mut cg, ea, lt.as_str())
+            if (eu32 == 2u32 || eu32 == 3u32) && is_enum_ty(prog, lt.as_str()) && !enum_has_payload(prog, lt.as_str()) {
+                let lhs = save_value(mut cg, lt.as_str(), lv.as_str())
+                let rhs = emit_expr(prog, ast, mut cg, eb, lt.as_str())
+                let mut equal = String.from("(")
+                equal.push_str(lhs.as_str()); equal.push_str(if eu32 == 2u32 { ".tag == (" } else { ".tag != (" })
+                equal.push_str(rhs.as_str()); equal.push_str(").tag)")
+                return equal
+            }
             if (eu32 == 2u32 || eu32 == 3u32) && lt.starts_with("Option<") {
                 let a = save_value(mut cg, lt.as_str(), lv.as_str())
                 let rhs = emit_expr(prog, ast, mut cg, eb, lt.as_str())
@@ -3253,6 +3291,14 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
             line.push_str(value.as_str()); line.push_str(";\n  if ("); line.push_str(temp.as_str())
             line.push_str(if optional { ".tag == 0) { " } else { ".tag == 1) { " })
             emit_stmt(mut cg, line.as_str())
+            if cg.test_body {
+                emit_stmt(mut cg, if optional { "slime_trap(\"test propagated None\"); }\n" }
+                                     else { "slime_trap(\"test propagated Err\"); }\n" })
+                if source == "Result<(),IoError>" { return String.from("0") }
+                let mut payload = temp
+                payload.push_str(if optional { ".val" } else { ".ok" })
+                return payload
+            }
             line = String.from("(")
             line.push_str(c_ty(target.as_str()).as_str())
             if optional {
@@ -4486,6 +4532,11 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
             let mut o = vn; o.push_str("_as_slice("); o.push_str(base.as_str()); o.push_str(")"); return o
         }
     }
+    if (m == "as_slice" || m == "as_mut_slice") && bt.starts_with("[") {
+        let view = slice_type(bt.as_str())
+        register_ty(mut cg.reg, view.as_str())
+        return borrow_view(bt.as_str(), base.as_str(), view.as_str())
+    }
     if bt.starts_with("[") {
         if m == "len" { let mut o = String.from("("); o.push_str(base.as_str()); o.push_str(").len"); return o }
         if m == "is_empty" { let mut o = String.from("(("); o.push_str(base.as_str()); o.push_str(").len == 0)"); return o }
@@ -4519,7 +4570,14 @@ fn emit_receiver(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, base: s
             i += 1u32
             continue
         }
-        let av = emit_expr(prog, ast, mut cg, ast.call_args[(els + i).to_usize()].value, pty_s.as_str())
+        let arg_id = ast.call_args[(els + i).to_usize()].value
+        let mut av = emit_expr(prog, ast, mut cg, arg_id, pty_s.as_str())
+        if pty_s.starts_with("[") && pty_s.ends_with("]") {
+            let actual = infer_ty(prog, ast, cg, arg_id, pty_s.as_str())
+            if actual != pty_s && slice_type(actual.as_str()) == pty_s {
+                av = borrow_view(actual.as_str(), av.as_str(), pty_s.as_str())
+            }
+        }
         let is_mut = match mode { .Mut => true, _ => false }
         if is_mut {
             o.push_str("&("); o.push_str(av.as_str()); o.push_str(")")
@@ -4562,7 +4620,8 @@ fn emit_fn_decl(mut out: String, owners: [String], sig: FnSig, is_main: bool) {
 }
 
 fn emit_fn_body(prog: ResolvedProgram, ast: Ast, mut cg: Cg, mut out: String, it_idx: usize, owner: str, sig_idx: usize) {
-    let is_main = cg.fns[sig_idx].mod_name == "crate" && owner.len() == 0usize && ast.items[it_idx].name.as_str() == "main"
+    cg.test_body = match ast.items[it_idx].kind { .Test => true, _ => false }
+    let is_main = cg.fns[sig_idx].mod_name == "crate" && owner.len() == 0usize && cg.fns[sig_idx].orig == "main"
     let ret_ty = cg.fns[sig_idx].ret_ty.clone()
     cg.vars.clear()
     cg.depth = 1u32
@@ -4665,9 +4724,49 @@ fn collect_record_layouts(prog: ResolvedProgram, mut reg: GenReg) -> Vec<(usize,
     layouts
 }
 
+// Dispatch by declaration ordinal, never the display name. A single compiled
+// executable serves both ordinary cases and each isolated property input.
+fn emit_test_entry(mut out: String, cg: Cg) {
+    out.push_str("  if (argc < 2) return 2;\n  slime_init_args(1, argv);\n  size_t id;\n")
+    out.push_str("  if (!slime_parse_usize(slime_str_lit(argv[1], strlen(argv[1])), &id)) return 2;\n")
+    out.push_str("  switch (id) {\n")
+    let mut ordinal = 0u64
+    for i in 0usize..cg.fns.len() {
+        if !cg.fns[i].orig.starts_with("#test#") { continue }
+        out.push_str("  case "); out.push_u64_dec(ordinal); out.push_str(": {\n")
+        ordinal += 1u64
+        let count = cg.fns[i].param_tys.len()
+        out.push_str("    if (argc != "); out.push_u64_dec(count.to_u64() + 2u64); out.push_str(") return 2;\n")
+        let mut call = cg.fns[i].mangled.clone()
+        call.push_str("(")
+        let mut supported = true
+        for k in 0usize..count {
+            let ty = cg.fns[i].param_tys[k].clone()
+            if k > 0usize { call.push_str(", ") }
+            if ty == "()" { call.push_str("0"); continue }
+            if ty != "bool" && !is_int_ty(ty.as_str()) { supported = false; break }
+            let mut arg = String.from("arg")
+            arg.push_u64_dec(k.to_u64())
+            let mut input = String.from("argv[")
+            input.push_u64_dec(k.to_u64() + 2u64); input.push_str("]")
+            out.push_str("    "); out.push_str(c_ty(ty.as_str()).as_str()); out.push_str(" ")
+            out.push_str(arg.as_str()); out.push_str(";\n    if (!slime_parse_"); out.push_str(ty.as_str())
+            out.push_str("(slime_str_lit("); out.push_str(input.as_str()); out.push_str(", strlen(")
+            out.push_str(input.as_str()); out.push_str(")), &"); out.push_str(arg.as_str()); out.push_str(")) return 2;\n")
+            call.push_str(arg.as_str())
+        }
+        if supported {
+            out.push_str("    "); out.push_str(call.as_str()); out.push_str(");\n    return 0;\n")
+        } else { out.push_str("    slime_trap(\"unsupported property type\");\n") }
+        out.push_str("  }\n")
+    }
+    out.push_str("  default: return 2;\n  }\n}\n")
+}
+
 /// Emits complete, deterministic, standalone ISO C11 for `prog`.
-pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_source: str) -> String {
+pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_source: str, testing: bool) -> String {
     let mut cg = Cg {
+        test_body: false,
         owners: Vec.new(),
         active: NO_NODE, first_instance: 0usize,
         descriptors: Vec.new(),
@@ -4682,7 +4781,7 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         loops: Vec.new(), cleanup_count: 0u32, handlers: String.new(), stmt_buf: String.new(),
     }
     collect_all_types(prog, mut cg)
-    collect_fn_sigs(prog, mut cg)
+    collect_fn_sigs(prog, mut cg, testing)
     cg.first_instance = cg.fns.len()
     let mut instance = 0usize
     while instance < cg.checked.instances.bodies.len() {
@@ -4704,6 +4803,12 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         while ti < prog.mods[mi].ast.top_items.len() {
             let iid = prog.mods[mi].ast.top_items[ti].to_usize()
             match prog.mods[mi].ast.items[iid].kind {
+                .Test => {
+                    if testing && prog.mods[mi].parent != "std" {
+                        emit_fn_body(prog, prog.mods[mi].ast, mut cg, mut bodies, iid, "", cur_sig)
+                        cur_sig += 1usize
+                    }
+                }
                 .Fn => {
                     if prog.mods[mi].ast.items[iid].ty_params_len == 0u32 {
                         emit_fn_body(prog, prog.mods[mi].ast, mut cg, mut bodies, iid, "", cur_sig)
@@ -4956,6 +5061,7 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
     out.push_str(bodies.as_str())
 
     out.push_str("int main(int argc, char **argv) {\n")
+    if testing { emit_test_entry(mut out, cg); return out }
     out.push_str("  slime_init_args(argc, argv);\n")
     if main_result == "()" {
         out.push_str("  sl_user_main();\n")

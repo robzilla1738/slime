@@ -305,16 +305,16 @@ pub fn resolve_entry(entry_path: str, edition: Edition) -> ResolvedProgram uses 
                         let mu = mid.to_usize()
                         match mods[mi].ast.items[mu].kind {
                             .Fn => {
-                                if !has_dup_sym(syms.as_slice(), mods[mi].name.as_str(), mods[mi].ast.items[iu].name.as_str(), mods[mi].ast.items[mu].name.as_str(), .Method) {
-                                    syms.push(SymEntry {
-                                        kind: .Method,
-                                        name: mods[mi].ast.items[mu].name.clone(),
-                                        owner: mods[mi].ast.items[iu].name.clone(),
-                                        mod_name: mods[mi].name.clone(),
-                                        item_id: mid,
-                                        is_pub: mods[mi].ast.items[mu].is_pub,
-                                    })
-                                }
+                                // Trait implementations and an inherent method can have
+                                // the same name. Preserve each candidate for typed dispatch.
+                                syms.push(SymEntry {
+                                    kind: .Method,
+                                    name: mods[mi].ast.items[mu].name.clone(),
+                                    owner: mods[mi].ast.items[iu].name.clone(),
+                                    mod_name: mods[mi].name.clone(),
+                                    item_id: mid,
+                                    is_pub: mods[mi].ast.items[mu].is_pub,
+                                })
                             }
                             _ => {}
                         }
@@ -617,8 +617,10 @@ fn resolve_array_lengths(mut prog: ResolvedProgram) {
 /// Backend layout keys must distinguish declarations, even when both
 /// modules use the same private name. Bind imports before lowering types.
 fn resolve_nominal_keys(mut prog: ResolvedProgram) {
-    if prog.mods.len() < 2usize { return }
     let mut names: Vec<String> = Vec.new()
+    // A declaration can shadow a builtin error type even in one module.
+    names.push(String.from("FmtError"))
+    names.push(String.from("IoError"))
     let mut repeated: Vec<String> = Vec.new()
     let mut i = 0usize
     while i < prog.syms.len() {
