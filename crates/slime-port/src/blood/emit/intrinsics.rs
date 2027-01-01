@@ -1216,6 +1216,7 @@ impl BloodCtx<'_> {
                 };
                 Some(format!("{}.{method}()", self.render_expr(owner, None)))
             }
+            (ty, "copy_within", _) if ty.starts_with("Vec<") => self.bytes_method(owner, method, args),
             ("Vec<u8>", _, _) => {
                 let operation = match method {
                     "resize_u8" => "resize",
@@ -1277,7 +1278,7 @@ impl BloodCtx<'_> {
             ("copy_within", [dst, src, n]) => {
                 self.declare(
                     method,
-                    "fn _blood_copy_within(mut out: Vec<u8>, dst: usize, src: usize, n: usize) {
+                    "fn _blood_copy_within<T: Copy>(mut out: Vec<T>, dst: usize, src: usize, n: usize) {
     assert dst <= out.len() && n <= out.len() - dst
     assert src <= out.len() && n <= out.len() - src
     if dst > src {

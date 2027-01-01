@@ -1013,6 +1013,7 @@ impl BloodCtx<'_> {
         };
 
         let borrowed = ok_ty.starts_with('[') && !ok_ty.contains(';')
+            || (ok_ty.starts_with('(') && ok_ty.contains('[') && !ok_ty.contains(';'))
             || ok_ty.starts_with("Option<[") && !ok_ty.contains(';')
             || self
                 .struct_fields
@@ -3263,11 +3264,7 @@ impl BloodCtx<'_> {
                         comparisons.push(format!("a.{field} == b.{field}"));
                     }
                 }
-                self.declare("eq_slice","fn _blood_eq_slice<T: Copy + Eq>(a: [T], b: [T]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0usize..a.len() { if a[i] != b[i] { return false } }
-    true
-}");
+                self.declare_slice_eq();
                 let helper = format!("_blood_eq_{name}");
                 self.declare(&helper,&format!("fn {helper}(a: {name}, b: {name}) -> bool {{ {} }}",comparisons.join(" && ")));
                 let prefix = if op == "!=" { "!" } else { "" };
