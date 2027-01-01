@@ -10,8 +10,8 @@ use syn::{
 
 #[derive(Default)]
 struct Layout {
-    modules: BTreeSet<String>,
-    functions: BTreeSet<String>,
+    imports: BTreeMap<String, Vec<String>>,
+    wildcard: bool,
     aliases: BTreeMap<String, Type>,
     shadowed: BTreeSet<String>,
     parameters: BTreeSet<String>,
@@ -32,7 +32,10 @@ impl Layout {
                 }
                 return;
             }
-            UseTree::Glob(_) => return,
+            UseTree::Glob(_) => {
+                self.wildcard = true;
+                return;
+            }
             UseTree::Name(n) => (n.ident.to_string(), n.ident.to_string()),
             UseTree::Rename(r) => (r.ident.to_string(), r.rename.to_string()),
         };
@@ -45,21 +48,19 @@ impl Layout {
         } else {
             local
         };
-        match path.as_slice() {
-            [root, m] if self.standard(root) && m == "mem" => {
-                self.modules.insert(local);
-            }
-            [root, m, f] if self.standard(root) && m == "mem" && f == "size_of" => {
-                self.functions.insert(local);
-            }
-            _ => {
-                self.shadowed.insert(local);
-            }
+        // Resolve only after collecting the entire scope: a later import
+        // can rebind the leading "core" or "std" in an earlier use tree.
+        if self.imports.insert(local.clone(), path).is_some() {
+            self.shadowed.insert(local);
         }
     }
 
     fn standard(&self, name: &str) -> bool {
-        matches!(name, "core" | "std") && !self.shadowed.contains(name)
+        matches!(name, "core" | "std")
+            && !self.shadowed.contains(name)
+            && !self.parameters.contains(name)
+            && !self.aliases.contains_key(name)
+            && !self.imports.contains_key(name)
     }
 
     fn size(&self, ty: &Type, depth: usize) -> Option<u32> {
@@ -77,7 +78,10 @@ impl Layout {
             }
             Type::Path(t) if t.qself.is_none() => {
                 let ident = t.path.get_ident()?.to_string();
-                if self.shadowed.contains(&ident) || self.parameters.contains(&ident) {
+                if self.imports.contains_key(&ident)
+                    || self.shadowed.contains(&ident)
+                    || self.parameters.contains(&ident)
+                {
                     return None;
                 }
                 if let Some(alias) = self.aliases.get(&ident) {
@@ -97,7 +101,7 @@ impl Layout {
     }
 
     fn constant(&self, call: &syn::ExprCall) -> Option<u32> {
-        if !call.args.is_empty() {
+        if self.wildcard || !call.args.is_empty() {
             return None;
         }
         let Expr::Path(p) = &*call.func else {
@@ -115,12 +119,15 @@ impl Layout {
         if self.shadowed.contains(path.first()?) || self.parameters.contains(path.first()?) {
             return None;
         }
-        let known = match path.as_slice() {
-            [f] => self.functions.contains(f),
-            [m, f] => self.modules.contains(m) && f == "size_of",
-            [root, m, f] => self.standard(root) && m == "mem" && f == "size_of",
-            _ => false,
+        let resolved;
+        let segments = if let Some(import) = self.imports.get(path.first()?) {
+            resolved = import.iter().chain(&path[1..]).cloned().collect::<Vec<_>>();
+            &resolved
+        } else {
+            &path
         };
+        let known = matches!(segments.as_slice(), [root, m, f]
+            if self.standard(root) && m == "mem" && f == "size_of");
         if !known {
             return None;
         }
@@ -186,7 +193,19 @@ pub(crate) fn fold(items: &mut [Item]) {
                     scope.shadowed.insert(name);
                 }
             }
-            Item::Use(_) => (),
+            Item::Use(u) => {
+                if u.attrs
+                    .iter()
+                    .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
+                {
+                    // A conditional import may shadow any apparent primitive.
+                    scope.wildcard = true;
+                }
+                scope.import(&u.tree, &mut Vec::new());
+            }
+            Item::Union(u) => {
+                scope.shadowed.insert(u.ident.to_string());
+            }
             Item::ExternCrate(c) => {
                 if let Some((_, name)) = &c.rename {
                     scope.shadowed.insert(name.to_string());
@@ -195,13 +214,6 @@ pub(crate) fn fold(items: &mut [Item]) {
             _ => scope
                 .shadowed
                 .extend(crate::collect_file_local_names(std::slice::from_ref(item))),
-        }
-    }
-    for item in items.iter() {
-        if let Item::Use(u) = item {
-            if u.attrs.is_empty() {
-                scope.import(&u.tree, &mut Vec::new());
-            }
         }
     }
     for item in items {

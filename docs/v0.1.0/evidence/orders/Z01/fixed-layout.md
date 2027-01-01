@@ -33,3 +33,5 @@ grep -c '^error\[E0321' target/layout/check.log
 ```
 
 Rust and Slime each returned 57. Twelve tests and strict scoped Clippy passed. The nine regression tests took 0.06 s and the three new tests under 0.01 s. The development migrator grew from 9,770,096 to 10,074,800 bytes. The translated external crate still fails checking, but array length errors fell from seven to five and invalid constants from eight to seven. Trait implementations, chained const calls, transmute assertions, other ABI layouts and full unedited corpus qualification remain open.
+
+The first review returned two incorrect folds. A later import can rebind core in an earlier declaration, and a wildcard can import a type named u8. The revised resolver collects names before making any decision and leaves ambiguous wildcard and conditional imports alone. The twelve checks above and scoped Clippy passed again. The percent-encoding constant still emits 8 times 4usize. The corrected development tool is 10,089,552 bytes.
