@@ -804,3 +804,40 @@ test "private byte order" {
     }
     check(SourceLang::Blood, &dir, 2, 1, 1);
 }
+
+#[test]
+fn go_rune_boundaries_and_local_assertion_closures() {
+    let dir = source_tree("rune_boundaries", &[
+        ("go.mod", "module local/bounds\n\ngo 1.20\n"),
+        ("bound.go", r#"package bounds
+import u "unicode/utf8"
+
+func Inside(s string) (string, rune, rune) {
+    if len(s) == 0 { return s, u.RuneError, u.RuneError }
+    first, width := u.DecodeRuneInString(s)
+    s = s[width:]
+    last, size := u.DecodeLastRuneInString(s)
+    s = s[:len(s)-size]
+    return s, first, last
+}
+"#),
+        ("bound_test.go", r#"package bounds
+import "testing"
+
+func TestInside(t *testing.T) {
+    check := func(t *testing.T, input, want string, left, right rune) {
+        t.Helper()
+        got, x, y := Inside(input)
+        if got != want || x != left || y != right { t.Fatal("rune boundaries") }
+    }
+    check(t, "🕊a中", "a", '🕊', '中')
+    check(t, "é", "", 'é', 65533)
+    check(t, "", "", 65533, 65533)
+}
+"#),
+    ]);
+    if Command::new("go").arg("version").output().is_ok() {
+        run(&dir, "go", &["test", "-count=1", "."]);
+    }
+    check(SourceLang::Go, &dir, 2, 1, 1);
+}
