@@ -51,6 +51,11 @@ if __name__ == "__main__":
         for sub in ("4:2:0", "4:4:4"):
             for w, h in ((4, 4), (8, 8), (16, 16), (32, 32), (55, 33), (64, 64), (128, 72)):
                 check(cli, Path(tmp), "flat", w, h, 70, sub)
+            # The final chroma row needs reconstructed luma past the crop.
+            for kind, w, h, q in (("gradient", 55, 33, 45), ("gradient", 128, 72, 70),
+                                  ("noise", 55, 33, 90), ("noise", 32, 32, 95),
+                                  ("noise", 128, 72, 42), ("gradient", 128, 128, 50)):
+                check(cli, Path(tmp), kind, w, h, q, sub)
             for kind in ("noise", "gradient"):
                 for w in (8, 16, 32):
                     check(cli, Path(tmp), kind, w, w, 70, sub)
