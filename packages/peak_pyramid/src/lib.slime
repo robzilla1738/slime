@@ -1,0 +1,51 @@
+//! Build multiresolution waveform peaks in linear time. Write consecutive minimum and maximum pairs for blocks of width 1, 2, 4 and so on through one final pair. Keep a partial block at the end of every level. Return the scalar count. Empty input needs no space. Discard incomplete levels on error.
+
+@copy
+pub enum PeakPyramidError {
+    Capacity,
+}
+
+@no_alloc
+pub fn build(src: [i16], mut dst: [i16]) -> Result<usize, PeakPyramidError> {
+    if dst.len()/2usize < src.len() { return Err(.Capacity) }
+    let mut end = 0usize
+    for i in 0usize..src.len() {
+        dst[end] = src[i]
+        dst[end+1usize] = src[i]
+        end += 2usize
+    }
+    let mut at = 0usize
+    while end-at > 2usize {
+        let next = end
+        while at < next {
+            if dst.len()-end < 2usize { return Err(.Capacity) }
+            let mut low = dst[at]
+            let mut high = dst[at+1usize]
+            at += 2usize
+            if at < next {
+                if dst[at] < low { low = dst[at] }
+                if dst[at+1usize] > high { high = dst[at+1usize] }
+                at += 2usize
+            }
+            dst[end] = low
+            dst[end+1usize] = high
+            end += 2usize
+        }
+    }
+    Ok(end)
+}
+
+test "example" {
+    let mut p = [0i16; 12]
+    assert build([3i16,-1i16,5i16], mut p)? == 12usize
+    assert p[6usize] == -1i16 && p[7usize] == 3i16
+    assert p[10usize] == -1i16 && p[11usize] == 5i16
+}
+
+test "boundaries" {
+    let mut p = [0i16; 5]
+    assert build([0i16; 0], mut p)? == 0usize
+    assert build([7i16], mut p)? == 2usize
+    assert p[0usize] == 7i16 && p[1usize] == 7i16
+    assert build([0i16; 2], mut p).is_err()
+}

@@ -1,0 +1,61 @@
+//! Reversible stereo transform. Split returns floor((left+right)/2) and signed left minus right, using 17 bits for the side channel. Join rejects impossible sample pairs. Both functions return stereo frame counts. Discard partial output on error.
+
+@copy
+pub enum MidSideError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn half(x: i32) -> i32 {
+    if x < 0i32 && x%2i32 != 0i32 { x/2i32-1i32 } else { x/2i32 }
+}
+
+@no_alloc
+pub fn split(left: [i16], right: [i16], mut mid: [i16], mut side: [i32]) -> Result<usize, MidSideError> {
+    if left.len() != right.len() { return Err(.InvalidShape) }
+    if mid.len() < left.len() || side.len() < left.len() { return Err(.Capacity) }
+    for i in 0usize..left.len() {
+        let a = left[i].to_i32()
+        let b = right[i].to_i32()
+        mid[i] = half(a+b).to_i16()
+        side[i] = a-b
+    }
+    Ok(left.len())
+}
+
+@no_alloc
+pub fn join(mid: [i16], side: [i32], mut left: [i16], mut right: [i16]) -> Result<usize, MidSideError> {
+    if mid.len() != side.len() { return Err(.InvalidShape) }
+    if left.len() < mid.len() || right.len() < mid.len() { return Err(.Capacity) }
+    for i in 0usize..mid.len() {
+        if side[i] < -65535i32 || side[i] > 65535i32 { return Err(.InvalidInput) }
+        let b = mid[i].to_i32()-half(side[i])
+        let a = b+side[i]
+        if a < -32768i32 || a > 32767i32 || b < -32768i32 || b > 32767i32 { return Err(.InvalidInput) }
+        left[i] = a.to_i16()
+        right[i] = b.to_i16()
+    }
+    Ok(mid.len())
+}
+
+test "example" {
+    let mut m = [0i16; 1]
+    let mut s = [0i32; 1]
+    assert split([-4i16], [1i16], mut m, mut s)? == 1usize
+    assert m[0usize] == -2i16 && s[0usize] == -5i32
+    let mut a = [0i16; 1]
+    let mut b = [0i16; 1]
+    assert join(m, s, mut a, mut b)? == 1usize
+    assert a[0usize] == -4i16 && b[0usize] == 1i16
+}
+
+test "boundaries" {
+    let mut left = [0i16; 1]
+    let mut right = [0i16; 1]
+    assert join([0i16], [65535i32], mut left, mut right).is_err()
+    assert join([-1i16], [-65535i32], mut left, mut right)? == 1usize
+    assert left[0usize] == -32768i16 && right[0usize] == 32767i16
+    assert join([0i16], [2147483647i32], mut left, mut right).is_err()
+}
