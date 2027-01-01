@@ -1,13 +1,13 @@
 # Slime 0.1.0 handoff · January 1, 2027
 
-Work continues on [jan-progress](https://github.com/robzilla1738/slime/tree/v0.1.0/fix/jan-progress). 227 implementation follow-ups have been staged through 3fc6c340. [Draft #609](https://github.com/robzilla1738/slime/pull/609) remains on hold at its previous snapshot. Keep the coordinator on development and use separate worktrees. Do not open another candidate or release.
+Work continues on [jan-progress](https://github.com/robzilla1738/slime/tree/v0.1.0/fix/jan-progress). 237 implementation follow-ups have been staged through 87b5b845. [Draft #609](https://github.com/robzilla1738/slime/pull/609) remains on hold at its previous snapshot. Keep the coordinator on development and use separate worktrees. Do not open another candidate or release.
 
 ## Current status
 
 The [tracker](FEATURES.md) separates implementation from acceptance. The ledger has 94 accepted, 82 provisional and Q10 active. Nine provisional orders have identified implementation gaps. Further review may find more. No acceptance targets changed.
 
 - Continue D09 media decoding, Q06 external trials and package coverage, Z01 Rust migration, Z02 other migrations and Z03 self-hosting. [January evidence](evidence/orders/Q10/january-progress.md) records staged changes and focused checks.
-- S04 now parks nested JIT scopes. Network waits, discard paths and other backends remain. W03 now isolates steps and dispatches plain worlds and read-only slices in parallel. Owned state, column layout and GPU work remain. S05 has native protected QUIC with Net grants and needs Slime adapters. P07 stages Clang on macOS and still needs other platforms and SDK independence. See the [backlog](QUALIFICATION-BACKLOG.md).
+- S04 now parks nested JIT scopes. Network waits, discard paths and other backends remain. W03 now isolates steps and dispatches plain worlds and read-only slices in parallel. Owned state, column layout and GPU work remain. S05 has encrypted HTTP/3 with Net grants and tested Slime VM and JIT adapters. Native Slime linkage is in review. P07 stages Clang on macOS and still needs other platforms and SDK independence. See the [backlog](QUALIFICATION-BACKLOG.md).
 - Run local equivalents when hosted CI would stall work. [Combined checks](evidence/orders/Q10/combined-checks.md) record which checks ran and on what revision. Recheck the consolidated candidate before qualification.
 - Keep the [roadmap](ROADMAP.md), [scorecard](SCORECARD.md), [briefs](INDEX.md) and [review rules](../../AGENTS.md). Use the [start page](START-HERE.md) and swarm ledger to allocate work. Reserve broad testing for consolidated milestones. Get independent review and CI before landing anything on integration.
 

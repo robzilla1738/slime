@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "b505f67d47e93aeabb97221c9d787348fd18372e",
-    "note": "10-bit HEVC and AV1 passed independent moving ramps. Format coverage and qualification remain open.",
+    "commit": "d28c02302e4ecf6f0a4ae3d7b4ae5df4f2ba8674",
+    "note": "AVIF, VP9 Profile 2, canonical mark composition and SVG references checked. Full corpus, additional formats and qualification remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "3fc6c3400c9cdda191c6e8793052c4f6fa6441b8",
-    "note": "227 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "87b5b845a658a2b51828ddf2048190ee823a043f",
+    "note": "237 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -288,8 +288,8 @@
     "state": "Missing functionality"
   },
   "S05": {
-    "commit": "534c81dc4492c54704cf0b1085fc2c881952e31b",
-    "note": "Native HTTP/3 uses verified QUIC and Net grants. Independent 15 MiB and IPv6 checks pass. Safe Slime bindings, shared accounting, replay and cross-engine parity remain open.",
+    "commit": "0f6b9d5da96b19eb01569f454e8ef5da44a9bdbf",
+    "note": "Typed HTTP/3 streaming tested in VM and JIT. Native Slime, nonblocking integration and qualification open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -486,14 +486,14 @@
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "810c40374fe322e2dff1b0379d0dd70f93f081ca",
-    "note": "Reader, typed handles, step budgets and Unicode record probes passed. End-to-end ports remain open.",
+    "commit": "dd8e046e396270019194e45591cba38eb038e8d3",
+    "note": "Diff 150 tests and MessagePack 92 passed. Mutable range fill across four engines. Eight Blood package translations remain incomplete.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "31570944a6612fa9e12c3cc2ae0965e86cc89897",
-    "note": "Self-hosted worker ranges, assignment arms, constant tables and array updates checked. Bootstraps match. Ownership and complete parity remain open.",
+    "commit": "87b5b845a658a2b51828ddf2048190ee823a043f",
+    "note": "Scoped buffer ownership, nested loop exits and module records checked. Tagged payloads, parity and size remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },

@@ -6,6 +6,16 @@
 
 [Staging evidence and reproduction](evidence/orders/Q10/january-progress.md) · [Current status](HANDOFF.md)
 
+At 87b5b845 self-hosted stages two and three matched at 1,306,280
+bytes. Scope cleanup grew the executable by 18.26% compared to
+1,104,616. Tagged payloads, nested rows and full media VM memory and
+timing remain open. A bounded combined media VM probe reached 270 s.
+The Blood reader grew 3.31% to 2,707,552 release bytes. The OpenType
+and SVG native driver changes grew it by 1.11% and 1.10% respectively.
+The HTTP/3 VM and JIT bridge grew the debug CLI from 167,435,504 to
+179,383,328 bytes across development checkpoints. Measure release
+builds against the last qualified result. All size targets still apply.
+
 The [300-library audit](evidence/orders/Q06/inventory300.md) passed
 locally at 1c001f34, including 296 grant-free libraries. Review older
 packages for independent client coverage and keep per-target growth,

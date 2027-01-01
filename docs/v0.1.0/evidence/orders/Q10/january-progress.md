@@ -1058,10 +1058,72 @@ python3 -B compiler/tests/review_worker_ranges.py "$SLIME" "$Z03_SLIMEC"
 python3 -B compiler/tests/review_nested_arm.py
 python3 -B compiler/tests/review_constant_grid.py
 python3 -B compiler/tests/review_fixed_row_copy.py "$SLIME" "$Z03_SLIMEC"
-for engine in vm jit native wasm; do
-    "$SLIME_BIN" run crates/slime-port/tests/review_gcb.slime --backend "$engine" --no-record
+OUT=$(mktemp -d)
+cat crates/slime-port/src/blood/emit/grapheme18.slime crates/slime-port/tests/review_gcb.slime >"$OUT/records.slime"
+for engine in vm jit native; do
+    "$SLIME_BIN" run "$OUT/records.slime" --backend "$engine" --no-record
 done
+"$SLIME_BIN" build "$OUT/records.slime" --target wasm -o "$OUT/records-wasm"
+node -e 'const api=new WebAssembly.Instance(new WebAssembly.Module(require("fs").readFileSync(process.argv[1]))).exports; if(api.main() || new DataView(api.memory.buffer).getUint32(api.__slime_trap_code.value,true)) process.exit(1)' "$OUT/records-wasm/records.wasm"
 python3 -B crates/slime-migrate/tests/test_review_shadowed_import.py
 python3 -B docs/v0.1.0/feature_progress.py --check
 python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+```
+
+## Slime HTTP/3, Diff and ownership
+
+At 87b5b845 the combined branch has 237 implementation merges. These
+are local checks on macOS arm64. All open hardware, optimization and
+qualification items remain in the [backlog](../../../QUALIFICATION-BACKLOG.md).
+
+- 0f6b9d5d exposes encrypted [HTTP/3](../S05/slime-h3.md) sessions and
+  streaming through Net and std.http. Two simultaneous requests finished
+  in reverse order during independent review. VM and JIT clients and
+  servers exchanged binary fields, body chunks and trailers. Native
+  Slime requires the subsequent archive and code generation changes.
+- e122b530 includes [Diff](../Z02/README.md). The reviewer reproduced
+  150/150 JIT Diff tests and 92/92 MessagePack tests. The translated
+  align module matched SHA-256 in the author proof. The additional
+  interior-window search covered 1,891 UTF-8 byte ranges. dd8e046e
+  adds [fill](../Z02/window-fill.md) on exclusive mutable ranges. Two
+  overlapping writes retained both sentinels across all four engines.
+- a668a3e4 resolves distinct self-hosted layouts behind identical
+  unqualified names. 007cab53 repairs buffer cleanup. 87b5b845 handles
+  a tail loop that exits via break. Independent nested breaks and
+  early returns passed. See [stage comparisons](../Z03/README.md).
+- [Media](../D09/README.md) changes at 4faa2de3 and dc210a9e include
+  AVIF at 10 bits and VP9 at 10 and 12 bits. An exact rational
+  comparison found three wrong half-way green values. Integer matrix
+  conversion fixed all three. 2bd787f5 and d28c0230 cover canonical
+  font composition and local SVG references. UTF-8 clusters and glyph
+  placement matched HarfBuzz on two fonts in NFC and NFD. Forward
+  SVG references preserved both inherited fills.
+
+Use the drivers from each linked proof. The Wasm programs are built
+and run under Node. The CLI run command handles the other three engines.
+
+```sh
+python3 -B crates/slime-cli/tests/h3/review_multiplex.py "$SLIME_BIN"
+python3 -B compiler/tests/review_owner_exit.py
+python3 -B compiler/tests/review_loop_exits.py
+p=compiler/tests/review_paired_types/main.slime
+"$SLIME" run "$p" --no-record
+"$Z03_SLIMEC" run "$p"
+"$Z03_SLIMEC" build "$p" -o target/pairs
+target/pairs
+python3 -B packages/media/tests/review_avif_luma.py "$MCLI"
+python3 -B packages/media/tests/review_vp9_twelve.py "$MCLI"
+fonts=/System/Library/Fonts/Supplemental
+python3 -B packages/media/tests/review_byte_clusters.py "$MCLI" "$fonts/Arial.ttf" "$fonts/Georgia.ttf"
+python3 -B packages/media/tests/review_svg_scope.py "$MCLI"
+OUT=$(mktemp -d)
+cat crates/slime-port/src/blood/emit/scan.slime crates/slime-port/tests/review_multibyte_windows.slime >"$OUT/windows.slime"
+for engine in vm jit native; do
+    "$SLIME_BIN" run "$OUT/windows.slime" --backend "$engine" --no-record
+    "$SLIME_BIN" run crates/slime-cli/tests/review_window_alias.slime --backend "$engine" --no-record
+done
+"$SLIME_BIN" build "$OUT/windows.slime" --target wasm -o "$OUT/windows-wasm"
+node -e 'const api=new WebAssembly.Instance(new WebAssembly.Module(require("fs").readFileSync(process.argv[1]))).exports; if(api.main() || new DataView(api.memory.buffer).getUint32(api.__slime_trap_code.value,true)) process.exit(1)' "$OUT/windows-wasm/windows.wasm"
+"$SLIME_BIN" build crates/slime-cli/tests/review_window_alias.slime --target wasm -o "$OUT/alias-wasm"
+node -e 'const api=new WebAssembly.Instance(new WebAssembly.Module(require("fs").readFileSync(process.argv[1]))).exports; if(api.main() || new DataView(api.memory.buffer).getUint32(api.__slime_trap_code.value,true)) process.exit(1)' "$OUT/alias-wasm/review_window_alias.wasm"
 ```
