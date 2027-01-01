@@ -1611,3 +1611,26 @@ test "negative multiword dividend" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 2);
 }
+
+#[test]
+fn blood_signed_bit_casts_wrap_instead_of_trapping() {
+    let source = r#"namespace bitcasts
+test "signed boundaries" {
+    let n: u64 = std.u64.MAX
+    assert n.to_i64() == -1i64
+    assert (-1i64).to_u64() == n
+    assert std.i64.MIN.to_u64() == 9223372036854775808u64
+    assert std.u64.wrapping_sub(0u64, 11u64).to_i64() == -11i64
+    assert 65535u32.to_i16() == -1i16
+    assert (-257i64).to_i8() == -1i8
+}
+"#;
+    let dir = source_tree("bitcasts", &[
+        ("package.blood", "Package { name: \"bitcasts\", caps: [] }\n"),
+        ("bitcasts.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
