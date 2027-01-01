@@ -3,6 +3,34 @@ use super::{BloodCtx, Expr, Pattern, Stmt};
 use crate::blood::ast::MatchArm;
 
 impl BloodCtx<'_> {
+    // Vec.set is fallible, whereas Bytes.set is an infallible store.
+    // Both receivers lower to a Vec so preserve the propagation context.
+    pub(super) fn fallible_expr(&mut self, inner: &Expr) -> String {
+        if let Expr::Call { callee, args, .. } = inner {
+            if let (Expr::Field(owner, method, _), [at, value]) = (callee.as_ref(), args.as_slice())
+            {
+                if method == "set" && self.infer_expr_type(owner).as_deref() == Some("Vec<u8>") {
+                    self.declare("not_found", "@copy\npub struct NotFound {}");
+                    self.declare(
+                        "vec_set",
+                        "fn _blood_vec_set(mut v: Vec<u8>, at:u64, b:u8) -> Result<(),NotFound> {
+    if at >= v.len().to_u64() { return Err(NotFound {}) }
+    v[at.to_usize()] = b
+    Ok(())
+}",
+                    );
+                    return format!(
+                        "_blood_vec_set(mut {}, {}, {})",
+                        self.render_expr(owner, None),
+                        self.render_expr(&at.2, Some("u64")),
+                        self.render_expr(&value.2, Some("u8"))
+                    );
+                }
+            }
+        }
+        self.render_expr(inner, None)
+    }
+
     pub(super) fn optional_fallback(&mut self, value: &Expr, arms: &[MatchArm]) -> Option<String> {
         let [MatchArm {
             pat: Pattern::Wild,

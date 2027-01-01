@@ -191,6 +191,8 @@ impl BloodCtx<'_> {
         let body = if let Some(elem) = ty.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')) {
             let clone = self.clone_value(elem, "input[i]");
             format!("let mut output: {ty} = Vec.with_capacity(input.len())\nfor i in 0usize..input.len() {{ output.push({clone}) }}\noutput")
+        } else if let Some(elem) = ty.strip_prefix("Box<").and_then(|s| s.strip_suffix('>')) {
+            format!("Box.new({})", self.clone_value(elem, "input.get()"))
         } else if self.defaults.contains_key(ty) {
             let fields = self
                 .struct_fields
@@ -220,7 +222,7 @@ impl BloodCtx<'_> {
                         .iter()
                         .zip(&ids)
                         .map(|(f, n)| {
-                            let clone = self.clone_value(&self.fmt_type(&f.ty), n);
+                            let clone = self.clone_value(&self.owned_type(&f.ty), n);
                             format!("{n}: {clone}")
                         })
                         .collect::<Vec<_>>();

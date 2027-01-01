@@ -1,0 +1,24 @@
+fn _blood_nibble(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { return b-48u8 }
+    let lower = b | 32u8
+    if lower >= 97u8 && lower <= 102u8 { return lower-87u8 }
+    255u8
+}
+
+fn _blood_push_hex(mut out: Vec<u8>, text: str) -> Result<u64, Malformed> {
+    let bytes = text.as_bytes()
+    if (bytes.len() & 1usize) != 0usize { return Err(Malformed { at: bytes.len().to_u64() }) }
+    let start = out.len()
+    for i in 0usize..(bytes.len()/2usize) {
+        let pos = i*2usize
+        let hi = _blood_nibble(bytes[pos])
+        let lo = _blood_nibble(bytes[pos+1usize])
+        if hi > 15u8 || lo > 15u8 {
+            out.truncate(start)
+            let bad = if hi > 15u8 { pos } else { pos+1usize }
+            return Err(Malformed { at: bad.to_u64() })
+        }
+        out.push((hi << 4u32) | lo)
+    }
+    Ok((out.len()-start).to_u64())
+}
