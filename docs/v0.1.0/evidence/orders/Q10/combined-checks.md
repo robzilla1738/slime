@@ -10,3 +10,22 @@ cargo check --offline --locked --manifest-path crates/slime-wasm/Cargo.toml --ta
 cargo test --offline --locked --manifest-path crates/slime-wasm/Cargo.toml
 node tools/validate_editor.mjs
 ```
+
+At 1b867b67 the two setup operations report their failure contexts and keep all assertions. At 391a57d3 the recorder stores the three wide counter snapshots directly as rec_u128_t and the request parser writes its flags directly to the connection. This removes seven runtime lines, with no limit or policy changes.
+
+macOS 27.3 arm64, Rust 1.100.1, Clang 23.1.8 and Python 3.15.3. Run with the same target directory for the CLI build and documentation checks.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+python3 -B runtime/tools/amalgamate.py --write &&
+python3 -B runtime/contracts/check_contracts.py &&
+python3 -B runtime/slime-rt-record/tests/test_ws_stream.py &&
+python3 -B runtime/slime-rt-record/tests/test_ws_review_stream.py &&
+mkdir -p target/policy && clang -std=c11 -O2 -pthread -DSLIME_RECORD_HEAP -DSLIME_CAP_DB_ACTIVE -DSLIME_STORE_RECORDING -Iruntime/slime-rt-store runtime/slime-rt-record/test_runtime_policy.c runtime/slime-rt-store/slime_store.c -lsqlite3 -o target/policy/check && (cd target/policy && for m in whole splits fifo fifo-store keepalive pipeline; do ./check "$m.slimerun" || exit 1; done)
+cargo clippy --offline --locked --workspace --all-targets --keep-going -- -D warnings
+cargo test --offline --locked -p slime-cli --test clock_review_replay --test w2g_s05_r12_y05_e2e
+cargo check --locked --offline -p slime-lower --target wasm32-unknown-unknown
+SLIME_BIN_PREBUILT=1 SLIME_BIN="${CARGO_TARGET_DIR:-target}/debug/slime" bash tools/check_docs_codeblocks.sh
+```
+
+All 710 contracts passed, plus six WebSocket checks and all six HTTP recorder modes. Strict workspace Clippy passed in 55.65 seconds. Four CLI integration tests passed in 5.92 seconds. The lowerer compiled for wasm32 and all 106 documentation blocks passed, none ignored. No complete platform or performance qualification is claimed.
