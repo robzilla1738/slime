@@ -659,7 +659,22 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {},
+ "active": {
+  "Q10": {
+   "agent": "codex-candidate",
+   "branch": "v0.1.0/work/Q10-decide-v0-1-0-on-one-immutable-candidate",
+   "since": "2027-01-01T12:00:52Z",
+   "until": "2027-01-02T00:00:52Z",
+   "writes": [
+    "bench/v010/q10",
+    "docs/v0.1.0/FEATURES.md",
+    "docs/v0.1.0/HANDOFF.md",
+    "docs/v0.1.0/QUALIFICATION-BACKLOG.md",
+    "docs/v0.1.0/evidence/orders/Q10",
+    "docs/v0.1.0/feature-evidence.json"
+   ]
+  }
+ },
  "held": {},
  "provisional": {
   "B05": {
