@@ -51,6 +51,18 @@ class NominalExecution(unittest.TestCase):
             }
         """, "42\n")
 
+    def test_infer_vector_from_branch_local(self):
+        self.compare("""
+            pub fn main() {
+                let chosen = if true {
+                    let mut values: Vec<i32> = Vec.new()
+                    values.push(42i32)
+                    values
+                } else { Vec.new() }
+                println(chosen[0usize])
+            }
+        """, "42\n")
+
     def test_inferred_match_result(self):
         self.compare("""
             enum Flag { Yes, No }
