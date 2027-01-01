@@ -2,7 +2,7 @@
 //! container demuxer for differential testing, adversarial tests, and fuzzing.
 
 use media.{MediaLimits, MediaError, MediaErrorKind, MediaFormat, ImageRgba, AudioPcm, sniff_format}
-use media.png.{decode_png, probe_png, encode_png_rgba}
+use media.png.{decode_apng, decode_png, probe_png, encode_png_rgba}
 use media.jpeg.{decode_jpeg, decode_jpeg_with_gpu, probe_jpeg}
 use media.webp.{decode_webp, decode_webp_animation, probe_webp}
 use media.av1.{decode_av1_still, decode_av1_video, decode_av1_ivf}
@@ -322,6 +322,29 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Ok(out) => {
                 let mut s = String.from("OK len=")
                 s.push_u64_dec(out.len().to_u64())
+                println(s.as_str())
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if cmd == "apng-decode" && Process.arg_count() >= 4u32 {
+        let mut caps = lim
+        if Process.arg_count() >= 5u32 { caps.max_frames = parse_u64(Process.arg(4u32)).to_usize() }
+        if Process.arg_count() >= 6u32 { caps.max_output_bytes = parse_u64(Process.arg(5u32)).to_usize() }
+        match decode_apng(sl, caps) {
+            Ok(movie) => {
+                let mut raw: Vec<u8> = Vec.new()
+                let mut s = String.from("OK plays=")
+                s.push_u64_dec(movie.plays.to_u64())
+                for i in 0usize..movie.frames.len() {
+                    s.push_str(" ")
+                    s.push_u64_dec(movie.frames[i].delay_num.to_u64())
+                    s.push_str("/")
+                    s.push_u64_dec(movie.frames[i].delay_den.to_u64())
+                    for j in 0usize..movie.frames[i].pixels.len() { raw.push(movie.frames[i].pixels[j]) }
+                }
+                if !write_all_bytes(Process.arg(3u32), raw.as_slice()) { return 2i32 }
                 println(s.as_str())
                 return 0i32
             }

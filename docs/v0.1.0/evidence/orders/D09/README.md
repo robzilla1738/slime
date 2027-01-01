@@ -1413,3 +1413,25 @@ time slime test packages/media --offline --no-record --json
 ```
 
 Every LAME and Lavc test returned exactly 8,429 frames at the requested rate. Worst normalized RMS error 0.000000507 against FFmpeg mp3float. Includes VBR, CBR, mono, stereo, CRC protection, MPEG-1, MPEG-2 and MPEG-2.5. Fifteen broken extensions preserved previous output. The untagged recording retained the exact raw result. Prior low-rate cases, locked resolution and 21 VM tests passed. Build 43.54 s, driver 4,162,376 bytes (+352), proof 0.64 s, low-rate controls 0.67 s, VM 3.49 s. Metadata outside recognized Xing/Info extensions, decoder flushing for insufficient trailing padding, hardware verification and D09 fuzz and throughput qualification remain open.
+
+## Animated PNG
+
+Proof e14ce597, implementation 9e39c505. macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, Pillow 13.0.0, FFmpeg 9.1. Before implementation the static fallback decoded exactly, but the driver returned unknown command for playback.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_apng_frames.py "$MCLI"
+time PYTHONPATH=packages/media/tests python3 -B - "$MCLI" <<'PY'
+from pathlib import Path
+import tempfile,sys
+from differential import test_png
+with tempfile.TemporaryDirectory() as tmp:
+    test_png(sys.argv[1],Path(tmp))
+PY
+time slime test packages/media --offline --no-record --json
+```
+
+Each four-frame RGBA sequence with included and separate fallback matched FFmpeg to within one code value. Fractional delays, play count and selected restored pixels matched exactly. The indexed animation matched Pillow byte for byte. Twelve damaged streams and two insufficient budgets preserved previous output. The existing PNG controls, locked resolution and 21 VM tests passed. Native build 43.79 s, driver 4,162,680 bytes (+304), animation 0.33 s, PNG 0.35 s and VM 3.48 s. The decoder returns straight RGBA8 and retains all canvases within the output cap. APNG encoding, high-depth output, hardware testing and D09 fuzz and throughput qualification remain open.
