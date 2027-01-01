@@ -39,3 +39,7 @@ fn main()->i32 {let mut v:Vec<u64> = Vec.new();call(mut v);0}
 """, "E_ALIAS_CONFLICT")
 check("fn call(mut x:Vec<u64>){x.add({x.push(1u64); 2u64})}", "E_ALIAS_CONFLICT")
 check("fn call(x:view Vec<u64>){x.add(7u64)}", "E0405")
+check("fn call(x:Vec<u64>){x.add(7u64)}", "E0405")
+check("fn call(mut x:Vec<u64>){x.add.<i64>(7u64)}", "E0309")
+check("fn call(mut x:Vec<u64>){x.add(7u8)}", "E0301")
+check("fn call(mut x:Vec<u64>){x.add(7u64,8u64)}", "E0309")
