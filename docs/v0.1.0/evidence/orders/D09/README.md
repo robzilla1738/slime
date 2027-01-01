@@ -1566,3 +1566,19 @@ time slime test packages/media --offline --no-record --json
 ```
 
 All 102 libaom pictures at 176×120 across speeds 8, 6, 4, 2, 1 and 0 matched libdav1d byte for byte, plus the SVT intra control (12.45 s). The speed 0 stream enables both masked and distance-weighted compound syntax. Difference masks reuse a single luma buffer of at most 16,384 bytes. Prior bidirectional and inter-intra blend cases passed in 10.73 and 4.40 s, and all 22 VM tests in 3.83 s. Native build 47.75 s, driver 4,215,448 bytes (+33,440 over 4973195c). Overlapped and global motion, segmentation, high bit depth, film grain, throughput and billion-input qualification remain open.
+
+### AV1 overlap and frame-wide motion
+
+Proof 94feb8b4 and 7be0a96a, implementations 2dc95cfa and d267a9c5. macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, Pillow 13.0.0 and FFmpeg 9.1. The previous decoder passed the speed 4 overlap control but stopped at 2035 on speed 1, then rejected a rotation at 2026 while passing the unrotated sequence. The new overlap passes use the adjacent reference and filter, with upper edge first. Global transforms are predicted from the primary reference slot. Warped predictors retain intermediate precision through compound blending.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_av1_obmc.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_global.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+The new comparisons matched libdav1d for 51 pictures at three speeds with overlap enabled (10.23 s) and 48 pictures with positive and negative camera rotations, an unrotated control and an encoder-default stream (7.94 s). All three truncated containers failed. The 23 VM tests include hand-coded signed translation and six-parameter affine inheritance. Earlier compound and inter-intra comparisons passed during implementation. Native build 47.22 s, driver 4,249,512 bytes (+34,064 over 3bbc94af), VM 4.14 s. General affine and translation-only encoder conformance, segmentation, high bit depth, film grain, hardware, fuzz and throughput qualification remain open.
