@@ -95,6 +95,20 @@ def test_hash():
         subprocess.run([cli, "build", src, "--target", "wasm", "-o", "out"], cwd=work, check=True)
         subprocess.run(["node", "-e", WASM], cwd=work, check=True)
         print("wasm", len(cases), "vectors, reconstruction and allocation passed")
+        for call in [
+            "blake3_chunk_cv(data[0usize..1025usize], 0u64)",
+            "blake3_subtree_cv(data[0usize..2048usize], 1u64)",
+            "blake3_subtree_cv(data[0usize..3072usize], 0u64)",
+            "blake3_subtree_cv(data[0usize..0usize], 0u64)",
+        ]:
+            src.write_text((ROOT / "std/hash.slime").read_text() +
+                           "\npub fn main()->i32 { let data=[0u8;3072]\n" +
+                           "let _ = " + call + "\n0 }\n")
+            rejected = subprocess.run([
+                cli, "run", src, "--backend", "vm", "--no-record", "--json"
+            ], cwd=work, text=True, capture_output=True)
+            assert rejected.returncode and "AssertFailed" in rejected.stderr, rejected
+        print("four out-of-contract ranges rejected")
 
 
 if __name__ == "__main__":
