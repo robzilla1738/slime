@@ -2,6 +2,11 @@
 //! Executes lowered, verified `MirModule` directly without invoking `clang` or
 //! delegating to Rust's VM. Used for `slimec run` and differential parity tests
 //! comparing `backend_vm` vs `backend_c` native executables vs Rust `slime`.
+//!
+//! Values are scalars or aggregates (`Agg`): structs, payload enums, tuples,
+//! fixed arrays, and `Vec`s all carry their parts in `kids` and are copied on
+//! every read, so the interpreter has plain value semantics. Any MIR the VM
+//! cannot execute fails with an explicit error instead of a silent default.
 
 use crate.token.{Diag, diag_new}
 use crate.mir.{
@@ -15,14 +20,16 @@ pub enum ValKind {
     Bool,
     Str,
     Char,
+    Agg,
 }
 
 pub struct Val {
     pub kind: ValKind,
     pub i: i64,
     pub b: bool,
-    pub s: String,
+    pub s: String,     // `Str` text; `Agg` struct name or enum variant name
     pub c: u32,
+    pub kids: Vec<Val>, // `Agg` parts: fields, payload, tuple/array/Vec elements
 }
 
 pub struct VmResult {
@@ -32,14 +39,21 @@ pub struct VmResult {
     pub error: String,
 }
 
-fn val_unit() -> Val { Val { kind: .Unit, i: 0i64, b: false, s: String.new(), c: 0u32 } }
-fn val_int(v: i64) -> Val { Val { kind: .Int, i: v, b: false, s: String.new(), c: 0u32 } }
-fn val_bool(v: bool) -> Val { Val { kind: .Bool, i: 0i64, b: v, s: String.new(), c: 0u32 } }
-fn val_str(v: str) -> Val { Val { kind: .Str, i: 0i64, b: false, s: String.from(v), c: 0u32 } }
-fn val_char(v: u32) -> Val { Val { kind: .Char, i: 0i64, b: false, s: String.new(), c: v } }
+fn val_unit() -> Val { Val { kind: .Unit, i: 0i64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
+fn val_int(v: i64) -> Val { Val { kind: .Int, i: v, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
+fn val_bool(v: bool) -> Val { Val { kind: .Bool, i: 0i64, b: v, s: String.new(), c: 0u32, kids: Vec.new() } }
+fn val_str(v: str) -> Val { Val { kind: .Str, i: 0i64, b: false, s: String.from(v), c: 0u32, kids: Vec.new() } }
+fn val_char(v: u32) -> Val { Val { kind: .Char, i: 0i64, b: false, s: String.new(), c: v, kids: Vec.new() } }
+fn val_agg(name: str) -> Val { Val { kind: .Agg, i: 0i64, b: false, s: String.from(name), c: 0u32, kids: Vec.new() } }
 
 fn clone_val(v: Val) -> Val {
-    Val { kind: v.kind, i: v.i, b: v.b, s: v.s.clone(), c: v.c }
+    let mut ks: Vec<Val> = Vec.with_capacity(v.kids.len())
+    let mut k = 0usize
+    while k < v.kids.len() {
+        ks.push(clone_val(v.kids[k]))
+        k += 1usize
+    }
+    Val { kind: v.kind, i: v.i, b: v.b, s: v.s.clone(), c: v.c, kids: ks }
 }
 
 fn parse_i64_text(txt: str) -> i64 {
@@ -78,11 +92,7 @@ fn eval_op(m: MirModule, fi: usize, oid: u32, locals: [Val]) -> Val {
         .CharLit => val_char(m.funcs[fi].ops[oi].u32_val),
         .Local => {
             let li = m.funcs[fi].ops[oi].u32_val.to_usize()
-            if li < locals.len() {
-                Val { kind: locals[li].kind, i: locals[li].i, b: locals[li].b, s: locals[li].s.clone(), c: locals[li].c }
-            } else {
-                val_unit()
-            }
+            if li < locals.len() { clone_val(locals[li]) } else { val_unit() }
         }
         _ => val_unit(),
     }
@@ -105,6 +115,7 @@ fn check_int_bounds(ty: str, val: i64, op_name: str) -> Option<String> {
     else if ty == "u16" { bad = val < 0i64 || val > 65535i64 }
     else if ty == "i32" { bad = val < -2147483648i64 || val > 2147483647i64 }
     else if ty == "u32" { bad = val < 0i64 || val > 4294967295i64 }
+    else if ty == "u64" || ty == "usize" { bad = val < 0i64 }
     if bad {
         let mut msg = String.from(ty)
         msg.push_str(" ")
@@ -138,7 +149,118 @@ fn val_to_string(v: Val) -> String {
             o
         }
         .Unit => String.from("()"),
+        .Agg => String.from(v.s.as_str()),
     }
+}
+
+/// Last `.`-separated segment (`Val.Num` / `.Num` / `Num` -> `Num`).
+fn last_segment(s: str) -> str {
+    let b = s.as_bytes()
+    let mut start = 0usize
+    let mut k = 0usize
+    while k < b.len() {
+        if b[k] == 46u8 { start = k + 1usize }
+        k += 1usize
+    }
+    s[start..b.len()]
+}
+
+fn is_digits(s: str) -> bool {
+    let b = s.as_bytes()
+    if b.len() == 0usize { return false }
+    let mut k = 0usize
+    while k < b.len() {
+        if b[k] < 48u8 || b[k] > 57u8 { return false }
+        k += 1usize
+    }
+    true
+}
+
+/// Index of a named field in the aggregate `agg_name` (struct declared order),
+/// tuple position (`0`, `1`, ...), or enum payload position (`__payloadN`).
+fn field_index(m: MirModule, agg_name: str, fname: str) -> Option<usize> {
+    if fname.starts_with("__payload") {
+        let digits = fname[9usize..fname.len()]
+        if is_digits(digits) { return Some(parse_i64_text(digits).to_usize()) }
+        return None
+    }
+    if is_digits(fname) { return Some(parse_i64_text(fname).to_usize()) }
+    let mut si = 0usize
+    while si < m.structs.len() {
+        if m.structs[si].name.as_str() == agg_name {
+            let mut k = 0usize
+            while k < m.structs[si].field_names.len() {
+                if m.structs[si].field_names[k].as_str() == fname { return Some(k) }
+                k += 1usize
+            }
+            return None
+        }
+        si += 1usize
+    }
+    None
+}
+
+fn vm_err(prefix: str, name: str) -> String {
+    let mut em = String.from(prefix)
+    em.push_str(" `")
+    em.push_str(name)
+    em.push_str("`")
+    em
+}
+
+/// Checked integer conversion `x.to_T()`; traps out of range like Rust `slime`.
+fn conv_int(m_name: str, v: i64) -> (bool, Val, String) {
+    let target = m_name[3usize..m_name.len()]
+    match check_int_bounds(target, v, "cast") {
+        Some(msg) => (false, val_unit(), msg),
+        None => (true, val_int(v), String.new()),
+    }
+}
+
+fn exec_method(m: MirModule, fi: usize, rvi: usize, mut locals: Vec<Val>) -> (bool, Val, String) {
+    let os = m.funcs[fi].rvals[rvi].ops_start
+    let ol = m.funcs[fi].rvals[rvi].ops_len
+    let mname_s = m.funcs[fi].rvals[rvi].name.clone()
+    let mname = mname_s.as_str()
+    if ol == 0u32 { return (false, val_unit(), vm_err("VM method call without receiver", mname)) }
+    let recv = eval_op(m, fi, os, locals.as_slice())
+    if mname == "__tag_is" {
+        let pat = eval_op(m, fi, os + 1u32, locals.as_slice())
+        let is_agg = match recv.kind { .Agg => true, _ => false }
+        return (true, val_bool(is_agg && last_segment(recv.s.as_str()) == last_segment(pat.s.as_str())), String.new())
+    }
+    if mname == "len" {
+        let n = match recv.kind {
+            .Agg => recv.kids.len(),
+            .Str => recv.s.len(),
+            _ => { return (false, val_unit(), vm_err("VM `len` on non-sized value in", m.funcs[fi].name.as_str())) }
+        }
+        return (true, val_int(n.to_i64()), String.new())
+    }
+    if mname == "is_empty" {
+        let n = match recv.kind { .Agg => recv.kids.len(), .Str => recv.s.len(), _ => 0usize }
+        return (true, val_bool(n == 0usize), String.new())
+    }
+    if mname == "push" {
+        let recv_is_local = match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false }
+        let is_agg = match recv.kind { .Agg => true, _ => false }
+        if !recv_is_local || !is_agg || ol != 2u32 {
+            return (false, val_unit(), vm_err("VM `push` needs a local Vec receiver in", m.funcs[fi].name.as_str()))
+        }
+        let lid = m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()
+        let arg = eval_op(m, fi, os + 1u32, locals.as_slice())
+        let mut grown = recv
+        grown.kids.push(arg)
+        if lid < locals.len() { locals[lid] = grown }
+        return (true, val_unit(), String.new())
+    }
+    if mname == "clone" || mname == "as_str" || mname == "to_string" || mname == "to_owned" {
+        return (true, recv, String.new())
+    }
+    if mname.starts_with("to_") && !mname.starts_with("to_f") && (mname.ends_with("8") || mname.ends_with("16") || mname.ends_with("32") || mname.ends_with("64") || mname.ends_with("size")) {
+        return conv_int(mname, recv.i)
+    }
+    (false, val_unit(), vm_err("unsupported VM method", mname))
 }
 
 fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u32) -> (bool, Val, String) {
@@ -150,7 +272,7 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
     let mut li = 0usize
     while li < nloc {
         if li < args.len() {
-            locals.push(Val { kind: args[li].kind, i: args[li].i, b: args[li].b, s: args[li].s.clone(), c: args[li].c })
+            locals.push(clone_val(args[li]))
         } else {
             locals.push(val_unit())
         }
@@ -285,6 +407,108 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
                                 out_v = val_int(a.i % b.i)
                             }
                         }
+                        .EnumLit => {
+                            let en = m.funcs[fi].rvals[rvi].name.clone()
+                            let mut agg = val_agg(last_segment(en.as_str()))
+                            let mut ai = 0u32
+                            while ai < ol {
+                                agg.kids.push(eval_op(m, fi, os + ai, locals.as_slice()))
+                                ai += 1u32
+                            }
+                            out_v = agg
+                        }
+                        .StructLit => {
+                            let sn = m.funcs[fi].rvals[rvi].name.clone()
+                            let ns = m.funcs[fi].rvals[rvi].names_start.to_usize()
+                            let mut agg = val_agg(sn.as_str())
+                            // Place every field at its declared position.
+                            let mut decl_n = ol.to_usize()
+                            let mut sdi = 0usize
+                            while sdi < m.structs.len() {
+                                if m.structs[sdi].name.as_str() == sn.as_str() { decl_n = m.structs[sdi].field_names.len() }
+                                sdi += 1usize
+                            }
+                            let mut k = 0usize
+                            while k < decl_n { agg.kids.push(val_unit()); k += 1usize }
+                            let mut ai = 0u32
+                            while ai < ol {
+                                let fname = m.funcs[fi].strs[ns + ai.to_usize()].clone()
+                                let pos = match field_index(m, sn.as_str(), fname.as_str()) {
+                                    Some(p) => p,
+                                    None => ai.to_usize(),
+                                }
+                                if pos >= agg.kids.len() {
+                                    return (false, val_unit(), vm_err("VM struct literal field out of range:", fname.as_str()))
+                                }
+                                agg.kids[pos] = eval_op(m, fi, os + ai, locals.as_slice())
+                                ai += 1u32
+                            }
+                            out_v = agg
+                        }
+                        .TupleLit => {
+                            let mut agg = val_agg("")
+                            let mut ai = 0u32
+                            while ai < ol {
+                                agg.kids.push(eval_op(m, fi, os + ai, locals.as_slice()))
+                                ai += 1u32
+                            }
+                            out_v = agg
+                        }
+                        .ArrayLit => {
+                            let mut agg = val_agg("")
+                            if oc == 1u32 {
+                                let v = eval_op(m, fi, os, locals.as_slice())
+                                let n = eval_op(m, fi, os + 1u32, locals.as_slice())
+                                if n.i < 0i64 { return (false, val_unit(), String.from("negative array repeat count")) }
+                                let mut k = 0i64
+                                while k < n.i { agg.kids.push(clone_val(v)); k += 1i64 }
+                            } else {
+                                let mut ai = 0u32
+                                while ai < ol {
+                                    agg.kids.push(eval_op(m, fi, os + ai, locals.as_slice()))
+                                    ai += 1u32
+                                }
+                            }
+                            out_v = agg
+                        }
+                        .Field => {
+                            let base = eval_op(m, fi, os, locals.as_slice())
+                            let fname = m.funcs[fi].rvals[rvi].name.clone()
+                            let is_agg = match base.kind { .Agg => true, _ => false }
+                            if !is_agg { return (false, val_unit(), vm_err("VM field access on non-aggregate:", fname.as_str())) }
+                            match field_index(m, base.s.as_str(), fname.as_str()) {
+                                Some(p) => {
+                                    if p >= base.kids.len() { return (false, val_unit(), vm_err("VM field out of range:", fname.as_str())) }
+                                    out_v = clone_val(base.kids[p])
+                                }
+                                None => { return (false, val_unit(), vm_err("unknown VM field", fname.as_str())) }
+                            }
+                        }
+                        .Index => {
+                            let base = eval_op(m, fi, os, locals.as_slice())
+                            let idx = eval_op(m, fi, os + 1u32, locals.as_slice())
+                            match base.kind {
+                                .Agg => {
+                                    if idx.i < 0i64 || idx.i.to_u64() >= base.kids.len().to_u64() {
+                                        return (false, val_unit(), String.from("index out of bounds"))
+                                    }
+                                    out_v = clone_val(base.kids[idx.i.to_usize()])
+                                }
+                                .Str => {
+                                    let bs = base.s.as_bytes()
+                                    if idx.i < 0i64 || idx.i.to_u64() >= bs.len().to_u64() {
+                                        return (false, val_unit(), String.from("index out of bounds"))
+                                    }
+                                    out_v = val_int(bs[idx.i.to_usize()].to_i64())
+                                }
+                                _ => { return (false, val_unit(), String.from("VM index on non-indexable value")) }
+                            }
+                        }
+                        .MethodCall => {
+                            let (ok, rv, err) = exec_method(m, fi, rvi, mut locals)
+                            if !ok { return (false, val_unit(), err) }
+                            out_v = rv
+                        }
                         .Call => {
                             let cname_s = m.funcs[fi].rvals[rvi].name.clone()
                             let cname = cname_s.as_str()
@@ -296,17 +520,19 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
                             }
                             if cname == "println" {
                                 if cargs.len() > 0usize {
-                                    let sv = Val { kind: cargs[0usize].kind, i: cargs[0usize].i, b: cargs[0usize].b, s: cargs[0usize].s.clone(), c: cargs[0usize].c }
-                                    let line = val_to_string(sv)
+                                    let line = val_to_string(clone_val(cargs[0usize]))
                                     stdout.push_str(line.as_str())
                                 }
                                 stdout.push_str("\n")
                             } else if cname == "print" {
                                 if cargs.len() > 0usize {
-                                    let sv = Val { kind: cargs[0usize].kind, i: cargs[0usize].i, b: cargs[0usize].b, s: cargs[0usize].s.clone(), c: cargs[0usize].c }
-                                    let line = val_to_string(sv)
+                                    let line = val_to_string(clone_val(cargs[0usize]))
                                     stdout.push_str(line.as_str())
                                 }
+                            } else if cname == "String.from" || cname == "String.new" {
+                                out_v = if cargs.len() > 0usize { val_str(cargs[0usize].s.as_str()) } else { val_str("") }
+                            } else if cname == "Vec.new" || cname == "Vec.with_capacity" {
+                                out_v = val_agg("")
                             } else {
                                 match find_func(m, cname) {
                                     Some(tfi) => {
@@ -315,19 +541,44 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
                                         out_v = rv
                                     }
                                     None => {
-                                        let mut em = String.from("unknown VM function `")
-                                        em.push_str(cname)
-                                        em.push_str("`")
-                                        return (false, val_unit(), em)
+                                        return (false, val_unit(), vm_err("unknown VM function", cname))
                                     }
                                 }
                             }
                         }
-                        _ => {}
                     }
                     if dst < locals.len() {
                         locals[dst] = out_v
                     }
+                }
+                .StoreField => {
+                    let lid = m.funcs[fi].stmts[st_i].dst.to_usize()
+                    let rvi = m.funcs[fi].stmts[st_i].rval.to_usize()
+                    let fname = m.funcs[fi].stmts[st_i].field.clone()
+                    let v = eval_op(m, fi, m.funcs[fi].rvals[rvi].ops_start, locals.as_slice())
+                    if lid >= locals.len() { return (false, val_unit(), String.from("VM store to unknown local")) }
+                    let mut agg = clone_val(locals[lid])
+                    match field_index(m, agg.s.as_str(), fname.as_str()) {
+                        Some(p) => {
+                            if p >= agg.kids.len() { return (false, val_unit(), vm_err("VM field out of range:", fname.as_str())) }
+                            agg.kids[p] = v
+                        }
+                        None => { return (false, val_unit(), vm_err("unknown VM field", fname.as_str())) }
+                    }
+                    locals[lid] = agg
+                }
+                .StoreIndex => {
+                    let lid = m.funcs[fi].stmts[st_i].dst.to_usize()
+                    let rvi = m.funcs[fi].stmts[st_i].rval.to_usize()
+                    let idx = eval_op(m, fi, m.funcs[fi].stmts[st_i].idx_op, locals.as_slice())
+                    let v = eval_op(m, fi, m.funcs[fi].rvals[rvi].ops_start, locals.as_slice())
+                    if lid >= locals.len() { return (false, val_unit(), String.from("VM store to unknown local")) }
+                    let mut agg = clone_val(locals[lid])
+                    if idx.i < 0i64 || idx.i.to_u64() >= agg.kids.len().to_u64() {
+                        return (false, val_unit(), String.from("index out of bounds"))
+                    }
+                    agg.kids[idx.i.to_usize()] = v
+                    locals[lid] = agg
                 }
                 .Assert => {
                     let cop = m.funcs[fi].stmts[st_i].dst
@@ -336,7 +587,9 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
                         return (false, val_unit(), String.from("assertion failed"))
                     }
                 }
-                _ => {}
+                _ => {
+                    return (false, val_unit(), String.from("unsupported VM statement"))
+                }
             }
             si += 1usize
         }

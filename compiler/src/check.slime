@@ -31,6 +31,8 @@ struct CheckCtx {
     cur_mod: String,
     diags: Vec<Diag>,
     expr_tys: Vec<String>,
+    ty_off: usize,           // offset of the current module's slots in `expr_tys`
+    ty_params: Vec<String>,  // generic type parameters of the function being checked
 }
 
 pub fn ty_to_str(ast: Ast, tid: u32) -> String {
@@ -148,9 +150,14 @@ fn array_elem_ty(t: str) -> String {
     if !t.starts_with("[") || !t.ends_with("]") { return String.from("unknown") }
     let inner = t[1usize..t.len() - 1usize]
     let bs = inner.as_bytes()
+    // Split at the top-level `;` so nested arrays (`[[f64;4];4]`) keep their element type.
+    let mut depth = 0u32
     let mut k = 0usize
     while k < bs.len() {
-        if bs[k] == 59u8 { return String.from(inner[0usize..k]) }
+        let ch = bs[k]
+        if ch == 91u8 || ch == 60u8 || ch == 40u8 { depth += 1u32 }
+        else if (ch == 93u8 || ch == 62u8 || ch == 41u8) && depth > 0u32 { depth -= 1u32 }
+        else if ch == 59u8 && depth == 0u32 { return String.from(inner[0usize..k]) }
         k += 1usize
     }
     String.from(inner)
@@ -566,6 +573,9 @@ fn cap_call_ret(cap: str, method: str) -> Option<String> {
     if cap == "String" && (method == "new" || method == "with_capacity" || method == "from") {
         return Some(String.from("String"))
     }
+    if cap == "String" && method == "from_utf8" {
+        return Some(String.from("Result<String,str>"))
+    }
     if cap == "Vec" && (method == "new" || method == "with_capacity") {
         return Some(String.from("Vec<unknown>"))
     }
@@ -599,10 +609,13 @@ fn bind_pat(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, pid: u32, ty: st
                     let kv = split_top_comma(unwrap_generic_arg(ty, "Result<").as_str())
                     if kv.len() == 2usize { inner_ty = kv[1usize].clone() }
                 }
+                let payload_tys = variant_field_tys(prog, ty, pnm.as_str())
                 let mut i = 0u32
                 while i < kl {
                     let kp = ast.pat_ids[(ks + i).to_usize()]
-                    bind_pat(prog, ast, mut ctx, kp, if i == 0u32 { inner_ty.as_str() } else { "unknown" }, is_mut)
+                    let kty = if i.to_usize() < payload_tys.len() { payload_tys[i.to_usize()].as_str() }
+                        else if i == 0u32 { inner_ty.as_str() } else { "unknown" }
+                    bind_pat(prog, ast, mut ctx, kp, kty, is_mut)
                     i += 1u32
                 }
             }
@@ -851,6 +864,44 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
         }
         .MethodCall => {
+            // `f32.from_bits(b)`, `str.from_utf8(b)`, `module.func(args)`: the
+            // receiver is a type or module namespace, never a runtime value.
+            let ns_kind = static_receiver_kind(prog, ast, ctx, ea)
+            if ns_kind != 0u32 {
+                let ns = ast.exprs[ea.to_usize()].text.clone()
+                let mut arg_tys: Vec<String> = Vec.new()
+                let mut ai = els.to_usize()
+                let ae = ai + ell.to_usize()
+                while ai < ae { arg_tys.push(check_expr(prog, ast, mut ctx, ast.call_args[ai].value, "unknown")); ai += 1usize }
+                let m = etext.as_str()
+                if ns_kind == 2u32 {
+                    match lookup_fn_sig_args(prog, m, ns.as_str(), arg_tys.as_slice()) {
+                        Some((ret, arity)) => {
+                            if ell != arity {
+                                let mut msg = String.from("function `")
+                                msg.push_str(ns.as_str()); msg.push_str("."); msg.push_str(m); msg.push_str("` expects different argument count")
+                                ctx.diags.push(diag_new("E0309", msg.as_str(), est, een))
+                            }
+                            ty = ret
+                        }
+                        None => {
+                            let mut msg = String.from("undefined name `")
+                            msg.push_str(ns.as_str()); msg.push_str("."); msg.push_str(m); msg.push_str("`")
+                            ctx.diags.push(diag_new("E0302", msg.as_str(), est, een))
+                        }
+                    }
+                } else {
+                    set_expr_ty(mut ctx, ea, ns.as_str())
+                    ty = match lookup_method_sig(prog, ns.as_str(), m) {
+                        Some(rt) => rt,
+                        None => {
+                            if m == "from_bits" && is_float_ty(ns.as_str()) { ns.clone() } else { String.from("unknown") }
+                        }
+                    }
+                }
+                set_expr_ty(mut ctx, eid, ty.as_str())
+                return ty
+            }
             let base_ty = check_expr(prog, ast, mut ctx, ea, "unknown")
             let mut ai = els.to_usize()
             let ae = ai + ell.to_usize()
@@ -870,6 +921,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
         .Field => {
             let bt = check_expr(prog, ast, mut ctx, ea, "unknown")
             let fnm = etext.as_str()
+            if bt.as_str() == "ComptimeField" && (fnm == "name" || fnm == "ty") {
+                set_expr_ty(mut ctx, eid, "str")
+                return String.from("str")
+            }
             match lookup_struct_field(prog, bt.as_str(), fnm) {
                 Some(ft) => { ty = ft }
                 None => {
@@ -888,13 +943,8 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             let it = check_expr(prog, ast, mut ctx, eb, "usize")
             if it.as_str() == "Range" { ty = bt }
             else if bt.starts_with("Vec<") { ty = unwrap_generic_arg(bt.as_str(), "Vec<") }
-            else if bt.starts_with("[") {
-                let inner = bt[1usize..bt.len() - 1usize]
-                let bs = inner.as_bytes()
-                let mut semi = bs.len()
-                let mut k = 0usize
-                while k < bs.len() { if bs[k] == 59u8 { semi = k; break }; k += 1usize }
-                ty = String.from(inner[0usize..semi])
+            else if bt.starts_with("[") && bt.ends_with("]") {
+                ty = array_elem_ty(bt.as_str())
             } else if bt.as_str() == "str" || bt.as_str() == "String" { ty = String.from("str") }
         }
         .Try => {
@@ -962,8 +1012,15 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
         }
         .For => {
             push_scope(mut ctx)
-            let _ = check_expr(prog, ast, mut ctx, ea, "unknown")
-            bind_pat(prog, ast, mut ctx, eu32, "unknown", false)
+            // `comptime for f in T.fields`: `T` is a compile-time type parameter
+            // reflected into field descriptors; it is never a runtime value.
+            let elem_ty = if ebool && is_comptime_fields_of_ty_param(ast, ctx, ea) {
+                set_expr_ty(mut ctx, ea, "ComptimeFields")
+                String.from("ComptimeField")
+            } else {
+                check_for_iter(prog, ast, mut ctx, ea)
+            }
+            bind_pat(prog, ast, mut ctx, eu32, elem_ty.as_str(), false)
             let _ = check_block(prog, ast, mut ctx, eb, "()")
             pop_scope(mut ctx)
             ty = String.from("()")
@@ -1064,17 +1121,175 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
         .TypeApply => { ty = check_expr(prog, ast, mut ctx, ea, expected) }
         .Error => { ty = String.from("unknown") }
     }
-    if eu < ctx.expr_tys.len() { ctx.expr_tys[eu] = ty.clone() }
+    set_expr_ty(mut ctx, eid, ty.as_str())
     ty
 }
 
-fn check_fn(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, iu: usize, self_ty: str) {
+/// 1 when `ea` is a primitive type used as a namespace (`f32.from_bits`),
+/// 2 when it names a loaded module (`loops.analyze(...)`), else 0.
+fn static_receiver_kind(prog: ResolvedProgram, ast: Ast, ctx: CheckCtx, ea: u32) -> u32 {
+    if ea == NO_NODE || ea.to_usize() >= ast.exprs.len() { return 0u32 }
+    let eu = ea.to_usize()
+    let is_path = match ast.exprs[eu].kind { .Path => true, _ => false }
+    if !is_path { return 0u32 }
+    let nm_s = ast.exprs[eu].text.clone()
+    let nm = nm_s.as_str()
+    match lookup_var(ctx, nm) {
+        Some(_) => { return 0u32 }
+        None => {}
+    }
+    if is_int_ty(nm) || is_float_ty(nm) || nm == "bool" || nm == "char" || nm == "str" { return 1u32 }
+    if is_struct_name(prog, nm) || is_enum_name(prog, nm) { return 0u32 }
+    match is_const_name(prog, nm) {
+        Some(_) => { return 0u32 }
+        None => {}
+    }
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        if prog.mods[mi].name.as_str() == nm && nm != "crate" { return 2u32 }
+        mi += 1usize
+    }
+    0u32
+}
+
+fn set_expr_ty(mut ctx: CheckCtx, eid: u32, ty: str) {
+    let slot = ctx.ty_off + eid.to_usize()
+    if slot < ctx.expr_tys.len() { ctx.expr_tys[slot] = String.from(ty) }
+}
+
+/// True when `eid` is `T.fields` for a generic type parameter `T` of the
+/// current function. Only valid as the iterable of a `comptime for`; `T` is a
+/// compile-time type, never bound as a runtime value.
+fn is_comptime_fields_of_ty_param(ast: Ast, ctx: CheckCtx, eid: u32) -> bool {
+    if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return false }
+    let eu = eid.to_usize()
+    let is_field = match ast.exprs[eu].kind { .Field => true, _ => false }
+    if !is_field || ast.exprs[eu].b != NO_NODE || ast.exprs[eu].text.as_str() != "fields" { return false }
+    let bu = ast.exprs[eu].a.to_usize()
+    if bu >= ast.exprs.len() { return false }
+    let is_path = match ast.exprs[bu].kind { .Path => true, _ => false }
+    is_path && has_str_in(ctx.ty_params.as_slice(), ast.exprs[bu].text.as_str())
+}
+
+fn has_str_in(list: [String], s: str) -> bool {
+    let mut i = 0usize
+    while i < list.len() {
+        if list[i].as_str() == s { return true }
+        i += 1usize
+    }
+    false
+}
+
+/// Checks the iterable of a runtime `for` loop and returns the element type.
+fn check_for_iter(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, ea: u32) -> String {
+    if ea == NO_NODE || ea.to_usize() >= ast.exprs.len() { return String.from("unknown") }
+    let au = ea.to_usize()
+    let is_range = match ast.exprs[au].kind { .Range => true, _ => false }
+    if is_range {
+        let lo = ast.exprs[au].a
+        let hi = ast.exprs[au].b
+        let lo_untyped = lo != NO_NODE && match ast.exprs[lo.to_usize()].kind { .Int => ast.exprs[lo.to_usize()].suffix.len() == 0usize, _ => false }
+        let mut lt = String.from("unknown")
+        let mut ht = String.from("unknown")
+        if lo_untyped {
+            if hi != NO_NODE { ht = check_expr(prog, ast, mut ctx, hi, "unknown") }
+            lt = check_expr(prog, ast, mut ctx, lo, ht.as_str())
+        } else {
+            if lo != NO_NODE { lt = check_expr(prog, ast, mut ctx, lo, "unknown") }
+            if hi != NO_NODE { ht = check_expr(prog, ast, mut ctx, hi, lt.as_str()) }
+        }
+        if lo == NO_NODE || hi == NO_NODE {
+            ctx.diags.push(diag_new("E0301", "`for` over a range needs both bounds", ast.exprs[au].start, ast.exprs[au].end))
+        } else if lt.as_str() != "unknown" && ht.as_str() != "unknown" && !tys_compatible(prog, lt.as_str(), ht.as_str()) {
+            let mut msg = String.from("range bound type mismatch: `")
+            msg.push_str(lt.as_str()); msg.push_str("` and `"); msg.push_str(ht.as_str()); msg.push_str("`")
+            ctx.diags.push(diag_new("E0301", msg.as_str(), ast.exprs[au].start, ast.exprs[au].end))
+        }
+        set_expr_ty(mut ctx, ea, "Range")
+        return if lt.as_str() != "unknown" && lt.as_str() != "int" { lt } else { ht }
+    }
+    let it = check_expr(prog, ast, mut ctx, ea, "unknown")
+    if it.starts_with("Vec<") { return unwrap_generic_arg(it.as_str(), "Vec<") }
+    if it.starts_with("[") && it.ends_with("]") { return array_elem_ty(it.as_str()) }
+    String.from("unknown")
+}
+
+/// Declared payload field types of `enum_ty`'s variant `var_path` (the last
+/// `.`-separated segment names the variant). Empty when not a user enum.
+fn variant_field_tys(prog: ResolvedProgram, enum_ty: str, var_path: str) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new()
+    let base = strip_generics(enum_ty)
+    let vb = var_path.as_bytes()
+    let mut vs = 0usize
+    let mut k = 0usize
+    while k < vb.len() { if vb[k] == 46u8 { vs = k + 1usize }; k += 1usize }
+    let vname = var_path[vs..vb.len()]
+    let mut i = 0usize
+    while i < prog.syms.len() {
+        let is_en = match prog.syms[i].kind { .Enum => true, _ => false }
+        if is_en && prog.syms[i].name.as_str() == base.as_str() {
+            match find_mod_idx(prog, prog.syms[i].mod_name.as_str()) {
+                Some(mi) => {
+                    let iu = prog.syms[i].item_id.to_usize()
+                    let v0 = prog.mods[mi].ast.items[iu].fields_start.to_usize()
+                    let vl = prog.mods[mi].ast.items[iu].fields_len.to_usize()
+                    let mut vi = 0usize
+                    while vi < vl {
+                        if prog.mods[mi].ast.variants[v0 + vi].name.as_str() == vname {
+                            let f0 = prog.mods[mi].ast.variants[v0 + vi].fields_start.to_usize()
+                            let fl = prog.mods[mi].ast.variants[v0 + vi].fields_len.to_usize()
+                            let mut fi = 0usize
+                            while fi < fl {
+                                out.push(ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.fields[f0 + fi].ty))
+                                fi += 1usize
+                            }
+                            return out
+                        }
+                        vi += 1usize
+                    }
+                }
+                None => {}
+            }
+        }
+        i += 1usize
+    }
+    out
+}
+
+/// Records the generic parameters of item `iu`: type parameters go to
+/// `ctx.ty_params` (compile-time only); `const N: T` parameters are
+/// compile-time constants and are bound as immutable values of type `T`.
+fn bind_generic_params(ast: Ast, mut ctx: CheckCtx, iu: usize) {
+    let mut tpi = ast.items[iu].ty_params_start.to_usize()
+    let tpe = tpi + ast.items[iu].ty_params_len.to_usize()
+    while tpi < tpe && tpi < ast.strs.len() {
+        let tp = ast.strs[tpi].clone()
+        if tp.starts_with("const ") {
+            let body = tp[6usize..tp.len()]
+            let bb = body.as_bytes()
+            let mut colon = bb.len()
+            let mut k = 0usize
+            while k < bb.len() { if bb[k] == 58u8 { colon = k; break }; k += 1usize }
+            let cname = body[0usize..colon]
+            let cty = if colon < bb.len() { body[colon + 1usize..bb.len()] } else { "usize" }
+            bind_var(mut ctx, cname, cty, false)
+        } else {
+            ctx.ty_params.push(tp)
+        }
+        tpi += 1usize
+    }
+}
+
+fn check_fn(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, iu: usize, self_ty: str, impl_iu: u32) {
     let body = ast.items[iu].body
     if body == NO_NODE { return }
     push_scope(mut ctx)
     ctx.cur_self_ty = String.from(self_ty)
     let ret = ty_to_str(ast, ast.items[iu].ret_ty)
     ctx.cur_ret_ty = ret.clone()
+    ctx.ty_params = Vec.new()
+    if impl_iu != NO_NODE { bind_generic_params(ast, mut ctx, impl_iu.to_usize()) }
+    bind_generic_params(ast, mut ctx, iu)
     let mut pi = ast.items[iu].params_start.to_usize()
     let pe = pi + ast.items[iu].params_len.to_usize()
     while pi < pe {
@@ -1094,6 +1309,7 @@ fn check_fn(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, iu: usize, self_
         msg.push_str(ret.as_str()); msg.push_str("`, found `"); msg.push_str(body_ty.as_str()); msg.push_str("`")
         ctx.diags.push(diag_new("E0301", msg.as_str(), ast.items[iu].start, ast.items[iu].end))
     }
+    ctx.ty_params = Vec.new()
     pop_scope(mut ctx)
 }
 
@@ -1101,12 +1317,13 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
     let mut ctx = CheckCtx {
         vars: Vec.new(), scope_depth: 0u32,
         cur_ret_ty: String.from("()"), cur_self_ty: String.new(), cur_mod: String.new(),
-        diags: Vec.new(), expr_tys: Vec.new(),
+        diags: Vec.new(), expr_tys: Vec.new(), ty_off: 0usize, ty_params: Vec.new(),
     }
     let mut offsets: Vec<u32> = Vec.new()
     let mut mi = 0usize
     while mi < prog.mods.len() {
         ctx.cur_mod = prog.mods[mi].name.clone()
+        ctx.ty_off = ctx.expr_tys.len()
         offsets.push(ctx.expr_tys.len().to_u32())
         let mut ei = 0usize
         while ei < prog.mods[mi].ast.exprs.len() {
@@ -1117,7 +1334,7 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
         while ti < prog.mods[mi].ast.top_items.len() {
             let iu = prog.mods[mi].ast.top_items[ti].to_usize()
             match prog.mods[mi].ast.items[iu].kind {
-                .Fn => { check_fn(prog, prog.mods[mi].ast, mut ctx, iu, "") }
+                .Fn => { check_fn(prog, prog.mods[mi].ast, mut ctx, iu, "", NO_NODE) }
                 .Test => {
                     push_scope(mut ctx)
                     let mut pi = prog.mods[mi].ast.items[iu].params_start.to_usize()
@@ -1139,7 +1356,7 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
                     while ii < ie {
                         let mu = prog.mods[mi].ast.item_ids[ii].to_usize()
                         match prog.mods[mi].ast.items[mu].kind {
-                            .Fn => { check_fn(prog, prog.mods[mi].ast, mut ctx, mu, owner.as_str()) }
+                            .Fn => { check_fn(prog, prog.mods[mi].ast, mut ctx, mu, owner.as_str(), iu.to_u32()) }
                             _ => {}
                         }
                         ii += 1usize

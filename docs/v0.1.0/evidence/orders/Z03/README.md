@@ -192,3 +192,100 @@ Z03_SLIMEC="$PWD/.z03_stage_verify/s2/slimec" cargo test --locked --offline --re
    - Round 2 front-end sweep (`stage2`):
      - `parse`: `std` **`56/57`**, `packages` **`135/135`**, `examples` **`8/8`** (`199/200` total)
      - `check`: `std` **`40/57`** (`-4` honest `comptime T.fields` trade-off), `packages` **`111/135`**, `examples` **`8/8`**
+
+## Wave 4A-2 Addendum (`v0.1.0/feat/w4a2-z03-enums-for`, base `fcd427de`)
+
+Scope: `compiler/` and this file only. Machine and tools as above (macOS `arm64`, `clang 23.1.8`, Rust seed `slime 0.0.10` release build).
+
+### Problems proven first (integration base `fcd427de`)
+
+- `for` loops were not lowered anywhere: `mir.slime` had no `.For` arm and `backend_c.slime` fell through to `_ => "0"`, so every loop body was silently dropped. The `for_range` probe printed `0|0|0|0|0|0` on the VM and natively; Rust prints `25|15|0|255|6|84|15`.
+- Payload enums did not work: `Val.Num(21i64)` was emitted as C `0` (a clang type error), C enums were `{ uint32_t tag; }` with no payload, patterns such as `Val.Pair(x, y)` looked up the tag as `0`, payload bindings were never declared, and the VM stopped with `non-exhaustive match`.
+- Match arm guards (`if ...`) were ignored by both MIR and the C backend.
+- The VM ran scalars only. It silently ignored `StoreField`/`StoreIndex` and returned `()` for struct, tuple, array, field, index, and method rvals.
+- The checker stored expression types at module-local indices in the concatenated table, so types from every module after the first were lost or overwrote the first module's entries.
+- `E0406` through `use` never fired: the `use` branch compared the whole path (`a.{foo}`) with the callee name, so `use a.{foo}; foo(x)` (missing `mut`) passed (`{"modules":3,"diags":[]}` on the base binary).
+- The base binary on the new `w4a2_enums_for_checks.sh` stops at its first case (`non-exhaustive match`).
+
+### What changed
+
+1. **`mir.slime` / `backend_vm.slime` (VM engine):**
+   - `Enum.Var(args)` / `Enum.Var` / `Some`/`Ok`/`Err` lower to `EnumLit`. `String.from` and `Vec.new` lower to namespaced calls.
+   - Bindings are recursive (`bind_pat_val`) over identifiers, tuples, and payloads. Refutable sub-patterns (`.In(.A(0i64))`, `.Line(0i32)`) are short-circuit CFG checks, so a payload is read only after its tag matched. Match guards branch to the next arm when false.
+   - `lower_for` handles `lo..hi`, `lo..=hi`, `[T; N]`, `[T]`, and `Vec<T>`. The induction variable advances before the body runs, so `continue` re-enters the header and an inclusive range ending at the type maximum (`250u8..=255u8`, `..=i64::MAX`) never overflows.
+   - A `comptime for` traps with an explicit message. It needs compile-time unrolling, which the self-hosted backends do not implement.
+   - VM values gain aggregates (`Agg` with `kids`) for structs, payload enums, tuples, arrays, and `Vec`. It now handles field, index (bounds checked), struct, tuple, and array literals, `StoreField`, `StoreIndex`, `len`, `push`, and checked `to_<int>` conversions (these trap out of range, as Rust `slime` does). Anything unsupported is an explicit error, never a silent default.
+2. **`backend_c.slime` (native engine):**
+   - Payload enums are real C structs: a tag plus one slot `v<variant>_<i>` per payload field. Constructors coerce each argument to its declared type. An unknown variant emits an undeclared identifier so the build fails loudly.
+   - Pattern conditions test the tag first, then `&&` each refutable payload sub-pattern. Bindings use the declared payload types. Struct-like variant literals are supported.
+   - A match with guards runs its arms behind a `matched` flag, so the guard sees the arm's bindings and falls through when false, and traps if nothing matched.
+   - `emit_for` mirrors the MIR lowering. Fixed-size array literals (`[a, b]`, `[v; N]`) and array typedefs were never emitted before; both are now.
+   - Function bodies are emitted before the type definitions, so inferred types get typedefs. Arrays, tuples, options, results, structs, and payload enums are emitted once every by-value dependency is complete, so an enum carrying a later-declared struct compiles.
+3. **`check.slime` + `parser.slime` (soundness):**
+   - The parser marks `comptime for`. `T` is accepted only as the receiver of `.fields` inside a `comptime for`, and only when `T` is a declared type parameter. Field descriptors (`f.name`, `f.ty`) are typed `str`. `fn leak<T>(x: i64) -> usize { T }`, a runtime `for f in T.fields`, and `comptime for f in U.fields` (with `U` undeclared) all still fail `E0302`.
+   - `for` binds a typed element: the range bound type (with mismatched bounds reported as `E0301`), the `Vec<T>` element, or the array element. Payload pattern bindings get the declared field types.
+   - Expression types go to `ty_off + eid`, one slot range per module.
+   - `const N: T` generic parameters, including those declared on `impl`, are bound as immutable values of type `T`.
+   - Primitive types are namespaces only as method receivers (`f32.from_bits`, `str.from_utf8`). A bare `f32` is still `E0302`. `module.func(args)` is resolved in that module, with an arity check (`E0309`) and `E0302` for a missing function. `String.from_utf8` returns `Result<String,str>`, as `std/str.slime` declares.
+   - Nested array element types split at the top-level `;` (`[[f64;4];4]` used to become `f6`).
+4. **`borrow.slime`:** `callee_requires_mut` expands `use` paths, including nested groups (`{b.{foo}}`, `crate.a.{foo}`), and checks only the `.Fn` declared in the imported module. This addresses `reviewer-aspen`'s note in `#746`.
+5. **Tests:**
+   - New `compiler/tests/w4a2_enums_for_checks.sh` (**34 checks**).
+     - Six programs must give identical stdout on the VM, the native build, and Rust `slime run`, and match the expected text.
+     - Two trap cases must exit non-zero on all three engines.
+     - It includes checker controls (`E0302` / `E0301` / `E0406` negatives and positives).
+   - `w4a_selfhost_checks.sh` checks `std/{cli,toml,xml,yaml}.slime` again.
+
+### Verification (exit `0`)
+
+```sh
+SLIME="$SEED" SLIMEC_CC="$(command -v clang)" bash compiler/tests/stage_bootstrap.sh
+SLIME="$SEED" Z03_SLIMEC="$PWD/.z03_stage_verify/s2/slimec" bash compiler/tests/w4a2_enums_for_checks.sh
+Z03_SLIMEC="$PWD/.z03_stage_verify/s2/slimec" bash compiler/tests/w4a_selfhost_checks.sh
+SLIME="$SEED" Z03_SLIMEC="$PWD/.z03_stage_verify/s2/slimec" bash compiler/tests/review_aspen_adversarial.sh
+SLIME="$SEED" Z03_SLIMEC="$PWD/.z03_stage_verify/s2/slimec" bash compiler/tests/w4a_review_aspen_adversarial.sh
+```
+
+- `stage_bootstrap.sh`: **`ALL Z03 BOOTSTRAP CHECKS PASSED`**
+  - `stage2.c` == `stage3.c`: `e097fbe7d4a8c7eb9ee79f5331bf63d7f62b80e678ba9dd7286eb0eac0cb8a48` (`1,067,149 B`)
+  - `stage2` == `stage3`: `6b1063e561d18e81808a934a09d1ee51844e53b729b0ac0ead4944d0886f529d` (`424,456 B`)
+  - `stage2_self_check`: `{"modules":11,"diags":[]}`
+  - Negative controls: 20/20. Differential: 7/7 plus 25/25 generated (`traps=3`).
+- `w4a2_enums_for_checks.sh`: **`SUMMARY: pass=34 fail=0`**
+  - Programs identical on VM, native, and Rust: `enum_basic` `0|42|7|5|7|9|10`, `enum_guard` `100|242|7|1004|15|-1`, `enum_nested` `1000|12|42|7|-7`, `for_range` `25|15|0|255|6|84|15`, `for_bounds` `9223372036854775807|3|19|8|-1|5|1`, `for_collections` `456|10|42`.
+  - Traps on all three engines: `for_body_overflow`, `enum_payload_overflow`.
+- `w4a_selfhost_checks.sh`: all passed. `review_aspen_adversarial.sh`: **14/14**. `w4a_review_aspen_adversarial.sh`: **15/15**.
+- The Rust seed checks the compiler cleanly (`slime check compiler/src/main.slime`: 0 errors).
+
+### Front-end sweep (`stage2`, `packages/` now has 150 source files)
+
+| Set | `parse` before → after | `check` before → after |
+| --- | ---: | ---: |
+| `std/*.slime` | 56/57 → 56/57 | **40/57 → 49/57** |
+| `packages/*/src/*.slime` | 150/150 → 150/150 | **126/150 → 131/150** |
+| `examples/*.slime` | 8/8 → 8/8 | 8/8 → 8/8 |
+
+- **Newly passing:** `std/{cli,toml,xml,yaml,msgpack,protobuf,wire,simd,str}`, `packages/{bootstrap_tools,ml,tensor(layout),ui_kit,web}` (lib / layout).
+- **Newly failing:** none.
+
+### Cost
+
+| Metric | Base `fcd427de` | This change |
+| --- | ---: | ---: |
+| `stage2` binary size | `373,496 B` | `424,456 B` (+13.6%, the new lowering, VM, and C emission code) |
+| `stage2` generated C | `937,877 B` | `1,067,149 B` |
+| `check compiler/src/main.slime` (median of 15) | `0.0203 s` | `0.0220 s` |
+| `mir compiler/src/main.slime` (median of 15) | `0.0202 s` | `0.0306 s` (enum names copied into every function's lowering context) |
+| Self-build S1→S2 / S2→S3 | `2.161 s` / `1.935 s` | `2.227 s` / `2.185 s` |
+
+`slimec` is not one of the guarded release binaries. The growth is the price of the new features and is recorded here rather than hidden.
+
+### Still not true (open)
+
+- `comptime for` is type-checked but not unrolled by the self-hosted backends. It traps with an explicit message.
+- Const generic values (`N`) and module-qualified calls (`m.f(...)`) pass `check` but are not lowered by the MIR or C backends.
+- Indexing in the C backend still has no bounds check (pre-existing; the VM does check). C `to_<int>` conversions still truncate where the VM and Rust trap (pre-existing).
+- Still failing `check`:
+  - 8 `std` files (`E0403` view false positives in `collections`, `ordered_map`, `ring`, `slotmap`, `smallvec`; `Chan` / `E0401` in `http`; chained comparisons `E0108` in `serde`; `E0406` in `ui`).
+  - 19 `packages` files.
+- Full `z03_stage_oracle` corpus re-run, the non-C backends, the incremental DB (`A17`), and Linux/Windows bootstraps are still open.
