@@ -1,0 +1,53 @@
+//! Encode signed 32-bit samples as unsigned zigzag deltas from a zero starting value. Decode rejects deltas or accumulated samples outside the original range before writing. Both functions return the sample count and need one output slot per input.
+
+@copy
+pub enum DeltaZigzagError {
+    Overflow,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn encode(src: [i32], mut dst: [u64]) -> Result<usize, DeltaZigzagError> {
+    if dst.len() < src.len() { return Err(.Capacity) }
+    let mut last = 0i64
+    for i in 0usize..src.len() {
+        let v = src[i].to_i64()
+        let d = v-last
+        dst[i] = if d < 0i64 { (-2i64*d-1i64).to_u64() } else { (2i64*d).to_u64() }
+        last = v
+    }
+    Ok(src.len())
+}
+
+@no_alloc
+pub fn decode(src: [u64], mut dst: [i32]) -> Result<usize, DeltaZigzagError> {
+    if dst.len() < src.len() { return Err(.Capacity) }
+    for pass in 0usize..2usize {
+        let mut value = 0i64
+        for i in 0usize..src.len() {
+            if src[i] > 8589934590u64 { return Err(.InvalidInput) }
+            let half = (src[i]/2u64).to_i64()
+            value += if src[i]%2u64 == 0u64 { half } else { -half-1i64 }
+            if value < -2147483648i64 || value > 2147483647i64 { return Err(.Overflow) }
+            if pass == 1usize { dst[i] = value.to_i32() }
+        }
+    }
+    Ok(src.len())
+}
+
+test "example" {
+    let mut buf = [0u64; 3]
+    assert encode([1i32,-1i32,0i32],mut buf)? == 3usize
+    assert buf[1usize] == 3u64
+    let mut out = [0i32; 3]
+    assert decode(buf,mut out)? == 3usize && out[1usize] == -1i32
+}
+
+test "boundaries" {
+    let mut out = [91i32; 2]
+    assert decode([2u64,4294967294u64],mut out).is_err()
+    assert out[0usize] == 91i32
+    assert decode([4294967295u64,8589934590u64],mut out)? == 2usize
+    assert out[1usize] == 2147483647i32
+}

@@ -1,0 +1,42 @@
+//! Find missing integer ticks between nondecreasing timestamps. For each separation larger than the positive tolerance, append the first missing tick and the exclusive end. Return the number of output words. Reject unsorted data and short output before writing.
+
+@copy
+pub enum TimestampGapsError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn gaps(times: [u64], tolerance: u64, mut dst: [u64]) -> Result<usize, TimestampGapsError> {
+    if tolerance == 0u64 { return Err(.InvalidInput) }
+    let mut size = 0usize
+    for pass in 0usize..2usize {
+        size = 0usize
+        for i in 1usize..times.len() {
+            let prev = times[i-1usize]
+            if prev > times[i] { return Err(.InvalidInput) }
+            if times[i]-prev > tolerance {
+                if dst.len()-size < 2usize { return Err(.Capacity) }
+                if pass == 1usize {
+                    dst[size] = prev+1u64
+                    dst[size+1usize] = times[i]
+                }
+                size += 2usize
+            }
+        }
+    }
+    Ok(size)
+}
+
+test "example" {
+    let mut out = [0u64; 2]
+    assert gaps([2u64,4u64,9u64],2u64,mut out)? == 2usize
+    assert out[0usize] == 5u64 && out[1usize] == 9u64
+}
+
+test "boundaries" {
+    let mut out = [77u64; 2]
+    assert gaps([0u64,5u64,3u64],1u64,mut out).is_err()
+    assert gaps([0u64,5u64,9u64],1u64,mut out).is_err()
+    assert out[0usize] == 77u64
+}
