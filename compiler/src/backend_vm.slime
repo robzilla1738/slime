@@ -10,7 +10,7 @@
 
 use crate.ast.{NO_NODE}
 use crate.check.{arithmetic_method, float_method, generic_inner, math_arity}
-use crate.integer.{arithmetic, ready}
+use crate.integer.{arithmetic, arithmetic_op, ready}
 use crate.token.{Diag, IntBase, diag_new, strip_underscores, wide_magnitude}
 use crate.mir.{
     MStmtKind, MirFunc, MirModule, MirOp, MirRval, OpKind, RvalKind, TermKind,
@@ -409,6 +409,21 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
     let ty = if optional { generic_inner(target) } else { target }
     if ol == 2u32 && arithmetic_method(ty, mname) {
         let rhs = eval_op(m, fi, os + 1u32, locals.as_slice())
+        if ty == "u128" {
+            let x = recv.wide
+            let y = rhs.wide
+            if mname == "wrapping_add" { return (true, val_wide(x.wrapping_add(y)), String.new()) }
+            if mname == "wrapping_sub" { return (true, val_wide(x.wrapping_sub(y)), String.new()) }
+            if mname == "wrapping_mul" { return (true, val_wide(x.wrapping_mul(y)), String.new()) }
+            if mname == "saturating_add" { return (true, val_wide(x.saturating_add(y)), String.new()) }
+            if mname == "saturating_sub" { return (true, val_wide(x.saturating_sub(y)), String.new()) }
+            if mname == "saturating_mul" { return (true, val_wide(x.saturating_mul(y)), String.new()) }
+            let (ok, value, _) = unsigned_binary(arithmetic_op(mname), x, y, true)
+            if !ok { return (true, val_agg("None"), String.new()) }
+            let mut result = val_agg("Some")
+            result.kids.push(value)
+            return (true, result, String.new())
+        }
         let n = arithmetic(ty, mname, unsigned_bits(recv.i), unsigned_bits(rhs.i))
         if !ready(n) {
             if optional { return (true, val_agg("None"), String.new()) }

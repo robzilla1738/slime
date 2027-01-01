@@ -162,6 +162,10 @@ static void *slime_xrealloc(void *ptr, size_t n) {
 #define slime_max_int(x,y) ((x) > (y) ? (x) : (y))
 #define slime_clamp_int(x,lo,hi) ((x) < (lo) ? (lo) : (x) > (hi) ? (hi) : (x))
 
+/* Clang and GCC provide the full-width integer used by Slime's u128.
+ * Keep both limbs through checked casts and shifts. */
+typedef unsigned __int128 slime_u128;
+
 /* The overflow intrinsics store the low bits even when the exact result
  * is out of range. Wrapping consumes those bits, checked consumes the flag
  * and saturating selects a bound by the sign of the exact result. */
@@ -198,6 +202,7 @@ SLIME_UNSIGNED_METHODS(u16, uint16_t, UINT16_MAX)
 SLIME_UNSIGNED_METHODS(u32, uint32_t, UINT32_MAX)
 SLIME_UNSIGNED_METHODS(u64, uint64_t, UINT64_MAX)
 SLIME_UNSIGNED_METHODS(usize, size_t, SIZE_MAX)
+SLIME_UNSIGNED_METHODS(u128, slime_u128, ~(slime_u128)0)
 #undef SLIME_SIGNED_METHODS
 #undef SLIME_UNSIGNED_METHODS
 #undef SLIME_NUMERIC_METHODS
@@ -341,9 +346,6 @@ static inline size_t slime_mul_usize(size_t a, size_t b) {
     size_t r; if (__builtin_mul_overflow(a, b, &r)) slime_trap("usize mul overflow"); return r;
 }
 
-/* Clang and GCC provide the full-width integer used by Slime's u128.
- * Keep both limbs through checked casts and shifts. */
-typedef unsigned __int128 slime_u128;
 static inline slime_u128 slime_add_u128(slime_u128 x, slime_u128 y) {
     slime_u128 r;
     if (__builtin_add_overflow(x, y, &r)) slime_trap("u128 add overflow");
@@ -383,7 +385,7 @@ static inline float slime_f32_from_bits(uint32_t u) {
     }                                                                       \
     static inline type slime_shl_##name(type x, slime_u128 y) {                \
         if (y >= CHAR_BIT * sizeof(type)) slime_trap(#name " shift overflow"); \
-        return (type)((sizeof(type) < 8 ? (uint64_t)x : x) << y);                                    \
+        return (type)((slime_u128)x << y);                                    \
     }                                                                       \
     static inline type slime_shr_##name(type x, slime_u128 y) {                \
         if (y >= CHAR_BIT * sizeof(type)) slime_trap(#name " shift overflow"); \
