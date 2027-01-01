@@ -1,10 +1,10 @@
 //! Stackless heap-frame coroutine analysis, layout, and runtime support for Cranelift JIT (`S04`).
 //!
 //! Zero `unsafe` code lives in this module. Eligible `TaskSpawn` (`discard: None`)
-//! roots and their transitive suspending callees calling `ChanRecvWait` / `ChanSendWait`
+//! roots and their transitive suspending callees calling `ChanRecvWait`, `ChanSendWait` or array-backed select
 //! run directly on `slime-tasks`'s poll loop using compact heap-allocated [`CoroFrame`]s
 //! instead of `256 KiB` `mmap` OS fiber stacks. Unsupported shapes (indirect calls,
-//! `ChanSelectWait`, `NetWait`, `LockAcquire`/`LockWith`, `TaskScopeJoin`/`TaskScopeRun`,
+//! unbounded select pointers, `NetWait`, `LockAcquire`/`LockWith`, `TaskScopeJoin`/`TaskScopeRun`,
 //! `ParForReduce`, `CapabilityCall`, `--jit-verify`, hot-swapped epochs) fall back cleanly
 //! to [`crate::trampoline::fiber::TaskFiber`].
 
@@ -19,7 +19,7 @@ use slime_mir::{
 use slime_tasks::{monotonic_now_ns, Chan, RecvWaitState, SendWaitOutcome, SendWaitState, TaskId};
 
 use super::{
-    channels::{attach_chan_item, detach_chan_item},
+    channels::{attach_chan_item, detach_chan_item, SelectWait},
     ChanItem,
 };
 use crate::layout::{is_direct_arg_type, type_size_align_abi};
@@ -47,6 +47,7 @@ pub(crate) struct CoroFrameLayout {
 pub(crate) enum CoroSuspendKind {
     ChanRecvWait,
     ChanSendWait,
+    Select { capacity: u32 },
     CoroCall(FuncId),
 }
 
@@ -69,6 +70,7 @@ pub(crate) struct CoroTable {
 }
 
 pub(crate) enum PendingChanWait {
+    Select(Box<SelectWait>),
     Recv {
         ch: Arc<Chan<ChanItem>>,
         tid: TaskId,
@@ -121,6 +123,7 @@ impl CoroFrame {
         }
         if let Some(wait) = self.wait.take() {
             match wait {
+                PendingChanWait::Select(wait) => drop(wait),
                 PendingChanWait::Recv { ch, tid, .. } => {
                     let _ = ch.cancel_recv_waiter(tid);
                 }
@@ -148,6 +151,17 @@ pub(crate) struct CoroExecState {
     pub(crate) tid: TaskId,
     pub(crate) cancelled: bool,
     pub(crate) live_bytes: Arc<AtomicU64>,
+}
+
+/// Source select lowers to an immutable reference to a fixed u64 array.
+/// A scalar pointer has no known array bound for the poll helper.
+fn select_capacity(f: &Function) -> Option<u32> {
+    use slime_mir::Type;
+    let [handles, count, deadline] = f.param_locals() else { return None };
+    let Type::Ref { mutable: false, inner } = &handles.ty else { return None };
+    let Type::Array(elem, n) = inner.as_ref() else { return None };
+    (elem.as_ref() == &Type::U64 && count.ty == Type::U64 && deadline.ty == Type::U64)
+        .then_some(*n)
 }
 
 fn is_pollable_wait_intrinsic(intr: &MirIntrinsic) -> bool {
@@ -217,7 +231,9 @@ impl CoroPlan {
                 continue;
             }
             if let Some(intr) = &f.intrinsic {
-                if is_pollable_wait_intrinsic(intr) {
+                if is_pollable_wait_intrinsic(intr)
+                    || (matches!(intr, MirIntrinsic::ChanSelectWait) && select_capacity(f).is_some())
+                {
                     queue.push_back(f.id);
                 } else if !is_coro_safe_intrinsic(intr) {
                     disqualified.insert(f.id);
@@ -348,6 +364,9 @@ fn collect_suspend_blocks(
             let kind = match module.functions.get(cid.index())?.intrinsic.as_ref() {
                 Some(MirIntrinsic::ChanRecvWait { .. }) => Some(CoroSuspendKind::ChanRecvWait),
                 Some(MirIntrinsic::ChanSendWait { .. }) => Some(CoroSuspendKind::ChanSendWait),
+                Some(MirIntrinsic::ChanSelectWait) => Some(CoroSuspendKind::Select {
+                    capacity: select_capacity(module.functions.get(cid.index())?)?,
+                }),
                 None if coro_fns.contains(cid) => Some(CoroSuspendKind::CoroCall(*cid)),
                 _ => None,
             };
@@ -632,7 +651,7 @@ fn compute_frame_layout(
         // Resume re-evaluates wait arguments directly from the frame.
         if matches!(
             kind,
-            CoroSuspendKind::ChanRecvWait | CoroSuspendKind::ChanSendWait
+            CoroSuspendKind::ChanRecvWait | CoroSuspendKind::ChanSendWait | CoroSuspendKind::Select { .. }
         ) {
             if let Terminator::Call { args, .. } = &func.blocks[bi].terminator {
                 for a in args {
@@ -693,6 +712,53 @@ pub(crate) extern "C" fn rt_coro_get_state(ctx: *mut JitContext) -> u32 {
             .map_or(0, |f| f.state)
     })
     .unwrap_or(0)
+}
+
+/// Preserve arm order and the deadline across spurious wakes. Dropping a
+/// completed or cancelled selection releases its wake registrations.
+pub(crate) extern "C" fn rt_coro_poll_select_wait(
+    ctx: *mut JitContext,
+    chans_ptr: *const u8,
+    count: u64,
+    capacity: u32,
+    deadline_ns: u64,
+    state_id: u32,
+    out_rc: *mut u8,
+) -> u32 {
+    if count > u64::from(capacity) {
+        return TrapCode::Panic as u32;
+    }
+    with_host_mut(ctx, |host| {
+        let tid = host.task_id();
+        let cancelled = host.task_cancelled();
+        let slot = host.wait_slot_for(tid);
+        let Some(frame) = host.coro_exec.as_mut().and_then(|ex| ex.cur_frame.as_mut()) else {
+            return TrapCode::Panic as u32;
+        };
+        let selection = match frame.wait.take() {
+            Some(PendingChanWait::Select(wait)) => wait,
+            Some(_) => return TrapCode::Panic as u32,
+            None => match SelectWait::new(host, chans_ptr, count, deadline_ns, Some(tid)) {
+                Ok(wait) => Box::new(wait),
+                Err(code) => return code,
+            },
+        };
+        let Some(frame) = host.coro_exec.as_mut().and_then(|ex| ex.cur_frame.as_mut()) else {
+            return TrapCode::Panic as u32;
+        };
+        if let Some(code) = selection.poll(cancelled) {
+            if let Some(slot) = slot { slot.end(); }
+            frame.state = 0;
+            if write_raw_u32(out_rc, code as u32) { 0 } else { TrapCode::Panic as u32 }
+        } else {
+            if let Some(slot) = slot {
+                slot.begin(&format!("select({count} chans)"), deadline_ns != u64::MAX, false);
+            }
+            frame.wait = Some(PendingChanWait::Select(selection));
+            frame.state = state_id;
+            CORO_PENDING
+        }
+    }).unwrap_or(TrapCode::Panic as u32)
 }
 
 /// Non-blocking stackless poll for `MirIntrinsic::ChanRecvWait`.
