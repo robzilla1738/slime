@@ -33,3 +33,16 @@ relower and the subsequent missing aliases module are gone. The first
 remaining error is an attempt to import DefId from a parent's private
 imports. Conditional and ambiguous imports, whole-crate checks and the
 original open-source targets remain open.
+
+The independent mixed prelude case returned E0202 when an inline
+module inherited the root file's import context. At def19dea nested
+modules retain the crate anchor and their own current module path.
+After the correction Rust and Slime both printed 63. The same five
+package and ten Rust cases passed and scoped lint passed. The new
+debug translator measured 10796576 bytes. Run from the combined tree
+with the reviewer case available.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target"
+python3 -B crates/slime-migrate/tests/review_mixed_forward.py
+```
