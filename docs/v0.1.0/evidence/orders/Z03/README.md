@@ -2397,3 +2397,37 @@ pass on both self-hosted execution paths, raising cumulative native
 coverage to 122 of 131 standard tests across 51 of 57 files. Serde
 still emits unresolved generic instances in C. Option, result, vec, HTTP
 and stream I/O remain open too. No full qualification here.
+
+### Distinguish test failure from compiler process failure
+
+Proof `ead5044a`, implementation `c5f9dc0d`. A compiler that returned 1
+silently produced one newline of stderr. A deliberately failing test
+lost its JSON report in the comparison assertion. The passing compiler
+control succeeded. All three and the duplicate-label regression pass
+after reporting the compiler exit code, both streams and test engine.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/process/$d; done
+root=target/z03/process
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/native_diagnostics.py
+python3 -B compiler/tests/native_testing.py NativeTesting.test_failures_and_duplicate_labels
+```
+
+Same machine and tools as the preceding reflection run. Compiles took
+15.97, 6.28 and 6.00 seconds. Stage two matched stage three. Relative
+to `9d292497`, binary bytes changed from 984,344 to 984,392 and C bytes
+from 2,630,118 to 2,630,762. The occasional blank failure was not
+reproduced on that parent. The affected mixed layout example compiled
+in 72 fresh directories, with the same C hash every time and a zero
+status on all direct executable runs. The cause remains open. These
+changes expose failures without changing exit codes or retrying tests.
