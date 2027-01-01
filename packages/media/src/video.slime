@@ -3,8 +3,9 @@
 //! - MP4 / ISOBMFF (`ftyp`, `moov`, `mvhd`, `trak`, `tkhd`, `mdia`, `mdhd`, `hdlr`, `stbl`)
 //! - WebM / Matroska (`EBML` VINT, `Segment`, `Info`, `Tracks`, `Cluster`, `SimpleBlock`)
 //! - AVI / RIFF (`avih`, `strl`/`strh`, `movi`, `idx1`)
-//! VP8, VP9 and AV1 video decoding for WebM. AVC and AV1 decoding for MP4.
+//! VP8, VP9 and AV1 video decoding for WebM. AVC, HEVC and AV1 decoding for MP4.
 
+pub use super.hevc.{decode_mp4_hevc}
 pub use super.h264.{decode_mp4_h264}
 pub use super.av1.{decode_mp4_av1}
 use super.mp4.{mp4_box}
