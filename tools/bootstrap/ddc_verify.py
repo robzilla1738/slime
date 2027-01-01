@@ -202,7 +202,7 @@ def verify_ddc(args: argparse.Namespace) -> int:
         "checks": {},
         "open_items": [
             "Cross-OS bootstrap runs on Linux x86_64/arm64 and Windows x86_64 remain open (verified on current host only).",
-            "Rust `slime build compiler/src/main.slime --target c` currently exits E0611 (`String` not ABI-exportable); diverse seed path uses Rust `--release` vs `--dev` + distinct C compilers.",
+            "Rust `slime build compiler/src/main.slime --target c --release` now exits 0 emitting static archive `libmain.a` (not a standalone executable or raw `.c` source); diverse seed DDC compares Rust `--release` vs `--dev` + distinct C compilers while probing `--target c` archive generation.",
             "External third-party independent host rebuild remains open.",
         ],
     }
@@ -236,6 +236,22 @@ def verify_ddc(args: argparse.Namespace) -> int:
         checks["diverse_seeds_differ"] = (h_s1r != h_s1d)
         checks["ddc_rust_seed_c_equal"] = (h_s2c == h_r2c == h_r3c)
         checks["ddc_rust_seed_bin_equal"] = (h_s2 == h_r2 == h_r3)
+
+        # 2b. Verify `--target c --release` builds cleanly without E0611 (emits static library libmain.a).
+        c_seed_dir = work / "s1_c_seed"
+        c_seed_dir.mkdir(parents=True, exist_ok=True)
+        t_cseed, _ = run_cmd(
+            [slime_bin, "build", ENTRY_REL, "--target", "c", "--release", "-o", str(c_seed_dir.relative_to(ROOT))],
+            cwd=ROOT,
+        )
+        c_seed_archive = c_seed_dir / "libmain.a"
+        c_seed_ok = c_seed_archive.is_file() and c_seed_archive.stat().st_size > 0
+        stages["diverse_s1_c_archive"] = {
+            "build_sec": round(t_cseed, 3),
+            "bytes": c_seed_archive.stat().st_size if c_seed_ok else 0,
+            "sha256": sha256_file(c_seed_archive) if c_seed_ok else None,
+        }
+        checks["target_c_seed_builds"] = c_seed_ok
 
         # 3. Diverse host C compiler DDC (if 2+ distinct C compilers are available).
         if len(ccs) >= 2:

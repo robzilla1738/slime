@@ -1003,7 +1003,12 @@ def _rehearse_macos_app(spec: AppSpec, app_dir_v1: Path, dmg_v1: Path | None, ou
     }
 
 
-def _rehearse_linux_deb(spec: AppSpec, deb_path: Path, out_root: Path) -> dict[str, Any]:
+def _rehearse_linux_deb(
+    spec: AppSpec,
+    deb_path: Path,
+    out_root: Path,
+    upgrade_deb_path: Path | None = None,
+) -> dict[str, Any]:
     """Unpacks a `.deb` into a disposable root and exercises launch, revocation, upgrade/rollback, and uninstall."""
     install_root = out_root / "root"
     state_dir = out_root / "state" / sanitize_state_id(spec.app_id)
@@ -1041,11 +1046,19 @@ def _rehearse_linux_deb(spec: AppSpec, deb_path: Path, out_root: Path) -> dict[s
     upgrade_root = out_root / "upgrade_011"
     if upgrade_root.exists():
         shutil.rmtree(upgrade_root)
-    shutil.copytree(install_root, upgrade_root, symlinks=True)
-    # Re-run the upgraded 0.1.1 unpacked payload (real control/binary transition, docs preserved).
-    up_exe = upgrade_root / real_exe.relative_to(install_root)
-    up_run = subprocess.run([str(up_exe), "--window-test"], env=offline_env, capture_output=True, text=True)
-    upgrade_ok = ok_up and up_run.returncode == 0 and user_doc.read_bytes() == user_doc_bytes
+    upgrade_root.mkdir(parents=True, exist_ok=True)
+    if upgrade_deb_path is not None and upgrade_deb_path.is_file():
+        up_members = parse_ar_members(upgrade_deb_path)
+        with _open_deb_tar(up_members[2][0], up_members[2][1]) as udt:
+            udt.extractall(upgrade_root)
+        up_exe = upgrade_root / f"usr/lib/{spec.slug}/{spec.slug}"
+        if not up_exe.is_file():
+            up_exe = upgrade_root / f"usr/bin/{spec.slug}"
+        up_run = subprocess.run([str(up_exe), "--window-test"], env=offline_env, capture_output=True, text=True)
+        upgrade_ok = ok_up and up_run.returncode == 0 and user_doc.read_bytes() == user_doc_bytes
+    else:
+        upgrade_ok = False
+        msg_up = f"{msg_up}; missing real 0.1.1 upgrade .deb"
     shutil.rmtree(upgrade_root)
     deny_down, deny_down_msg = check_update_transition(spec.app_id, "0.1.1", spec.app_id, "0.1.0", allow_rollback=False)
     ok_rb, msg_rb = check_update_transition(spec.app_id, "0.1.1", spec.app_id, "0.1.0", allow_rollback=True)
@@ -1191,7 +1204,10 @@ def cmd_package(args: argparse.Namespace) -> int:
             })
         else:
             linux_origins: list[dict[str, Any]] = []
-            deb_arch = str(pkg_json.get("arch") or "amd64")
+            host_arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(
+                platform.machine().lower(), platform.machine().lower()
+            )
+            deb_arch = str(pkg_json.get("arch") or host_arch)
             deb_path = app_out / f"{spec.slug}_{args.version}_{deb_arch}.deb"
             appdir_path = app_out / f"{spec.slug}.AppDir"
             for art in pkg_json.get("artifacts", []):
@@ -1216,6 +1232,19 @@ def cmd_package(args: argparse.Namespace) -> int:
                         debug_bytes += cand.stat().st_size
                         if cand not in produced_files:
                             produced_files.append(cand)
+                if not sym_archives:
+                    so_syms = sorted(
+                        p for p in symbols_dir.rglob("*")
+                        if p.is_file() and (".so" in p.name or p.suffix in DEBUG_SUFFIXES)
+                    )
+                    if so_syms:
+                        tar_out = symbols_dir / f"{spec.slug}-{args.version}-{deb_arch}-symbols.tar.gz"
+                        with tarfile.open(tar_out, "w:gz") as tf:
+                            for sp in so_syms:
+                                tf.add(sp, arcname=sp.name)
+                        sym_archives.append(tar_out)
+                        debug_bytes += tar_out.stat().st_size
+                        produced_files.append(tar_out)
             sym_archive = next(
                 (p for p in sym_archives if p.name == f"{spec.slug}-{args.version}-{deb_arch}-symbols.tar.gz"),
                 sym_archives[0] if sym_archives else None,

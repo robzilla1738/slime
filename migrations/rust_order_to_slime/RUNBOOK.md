@@ -90,3 +90,16 @@ rm -f migrations/rust_order_to_slime/policy_slime/slime.lock
    - Any `PRAGMA integrity_check != ok` or `sum(orders.cents) != ledger.total`.
    - Instant in-process rollback from Stage 1b: restart with `Z05_POLICY=rust` (zero DB migration required).
    - Instant service rollback from Stage 3: switch proxy back to Stage 0 `rust_order` pointing at the exact same SQLite database file (both services share identical `orders`, `requests`, and `ledger` tables and canonical JSON receipts).
+
+4. **Upgrade-diff history replay (`slime upgrade-diff OLD NEW --history FILE --json`):**
+   Pass `--slime "$SLIME"` to `verify_migration.py` (or run standalone):
+   ```sh
+   python3 -B migrations/rust_order_to_slime/verify_migration.py \
+     --slime "$SLIME" \
+     --rust-order "$OUT/s0/rust_order" \
+     --hybrid-v1 "$OUT/s1/rust_order_hybrid" \
+     --hybrid-v2 "$OUT/s2/rust_order_hybrid" \
+     --hybrid-bad "$OUT/sbad/rust_order_hybrid" \
+     --slime-order "$OUT/s3/slime_order"
+   ```
+   Verifies `slime upgrade-diff` replays recorded `z05_policy` history (`z05_policy_version` `1 -> 2` caught with exit `3` / `breaking: true`, while additive `z05_is_valid_order_id` reports `breaking: false`).

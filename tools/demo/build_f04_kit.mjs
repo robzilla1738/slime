@@ -342,6 +342,26 @@ writeText(
   }, null, 2) + "\n",
 );
 
+// 3c. Optional live Apple Metal 4 SLMDEVR1 capture via F03 harness when on macOS with Metal + clang.
+const metalSrc = join(root, "bench/v010/f03/live_metal_and_parallel.m");
+if (process.platform === "darwin" && process.arch === "arm64") {
+  try {
+    const metalBin = join(kitDir, ".metal_probe_tmp");
+    const metalOut = join(kitDir, "raw/metal4_replay_sample.json");
+    execFileSync("clang", ["-O2", "-fobjc-arc", "-framework", "Metal", "-framework", "Foundation", metalSrc, "-o", metalBin], { stdio: "pipe" });
+    execFileSync(metalBin, [metalOut], { stdio: "pipe" });
+    rmSync(metalBin, { force: true });
+    // Sanity-check zero host path leaks before keeping in kit.
+    const mtxt = readFileSync(metalOut, "utf8");
+    if (/\/Users\/[A-Za-z0-9._-]+|\/home\/[A-Za-z0-9._-]+/i.test(mtxt)) {
+      rmSync(metalOut, { force: true });
+    }
+  } catch {
+    rmSync(join(kitDir, ".metal_probe_tmp"), { force: true });
+    rmSync(join(kitDir, "raw/metal4_replay_sample.json"), { force: true });
+  }
+}
+
 // 4. Matched competitor projects (Python, Node, Rust — zero external deps!).
 writeText(
   "competitors/python/main.py",
@@ -585,6 +605,15 @@ assert.equal(replaySum.noReadbackRestored, true);
 const badReplay = structuredClone(replayEnv);
 badReplay.payload_sha256 = "0".repeat(64);
 assert.throws(() => verifyDeviceReplayEnvelope(badReplay));
+const metalSamplePath = join(kitDir, "raw/metal4_replay_sample.json");
+let metalReplayIsRealGpu = false;
+if (existsSync(metalSamplePath)) {
+  const metalEnv = JSON.parse(readFileSync(metalSamplePath, "utf8"));
+  const metalSum = verifyDeviceReplayEnvelope(metalEnv);
+  assert.equal(metalSum.isRealGpu, true, "raw/metal4_replay_sample.json must report a real GPU");
+  assert.equal(metalSum.backend, "metal");
+  metalReplayIsRealGpu = true;
+}
 
 // 7. Independent ledger trace check + intermediate-state tamper detection.
 const traceCheck = execFileSync(
@@ -652,6 +681,7 @@ console.log(JSON.stringify({
   liveGraphVerified: true,
   deviceReplayVerified: true,
   deviceReplayIsRealGpu: replaySum.isRealGpu,
+  metal4SampleVerified: metalReplayIsRealGpu,
   ledgerVerified: true,
   silentFallbackRejected: true,
   manifestChecked: !skipManifest,
@@ -692,7 +722,9 @@ writeText(
   <button id="btn-auto" onclick="selectMode('auto')">Automatic</button>
   <button id="btn-forced" onclick="selectMode('forced_gpu')">Forced GPU</button>
   <button id="btn-unavail" onclick="selectMode('unavailable')">Unavailable Hardware</button>
+  <button id="btn-probe-gpu" onclick="probeLiveWebGpu()">Probe Live WebGPU</button>
 </div>
+<div id="webgpu-probe" style="font-size:12px;margin-bottom:8px;"></div>
 <div id="active-status"></div>
 <div class="grid" id="outcomes"></div>
 <pre id="summary-json"></pre>
@@ -747,6 +779,26 @@ window.selectMode = function(mode) {
     expectedIds: res.expected,
     actualIds: res.main.ids,
   });
+};
+window.probeLiveWebGpu = async function() {
+  const el = document.getElementById("webgpu-probe");
+  if (!navigator.gpu) {
+    el.textContent = "Live WebGPU probe: navigator.gpu unavailable (honest insufficient_evidence; no CPU spoof)";
+    return { available: false, reason: "navigator_gpu_absent" };
+  }
+  try {
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) {
+      el.textContent = "Live WebGPU probe: no adapter returned (honest insufficient_evidence)";
+      return { available: false, reason: "no_adapter" };
+    }
+    const label = adapter.info?.device || adapter.info?.architecture || "webgpu_adapter";
+    el.textContent = "Live WebGPU probe: adapter available (" + label + ")";
+    return { available: true, label };
+  } catch (err) {
+    el.textContent = "Live WebGPU probe failed: " + String(err);
+    return { available: false, reason: "probe_error" };
+  }
 };
 const initialMode = new URLSearchParams(location.search).get("mode") || "auto";
 window.selectMode(initialMode);

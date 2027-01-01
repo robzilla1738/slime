@@ -65,8 +65,8 @@ origin = "path"
 [[package]]
 name = "shop_product"
 version = "0.1.0"
-source = "sha256:d3ef6a1ec2fa35bbe893f31a09bb36ddb713c17d5abcbbac28e12950c64868f9"
-sha256 = "d3ef6a1ec2fa35bbe893f31a09bb36ddb713c17d5abcbbac28e12950c64868f9"
+source = "sha256:7b88160104c005017302a8e27c3c5ca59fc68985ee9296b2812cbb2ea04ad5c6"
+sha256 = "7b88160104c005017302a8e27c3c5ca59fc68985ee9296b2812cbb2ea04ad5c6"
 dependencies = ["crypto", "db", "db_sqlite", "ops", "rate_limiter", "shop_catalog", "shop_payments", "shop_web_shared", "web"]
 capabilities = ["Clock", "Console", "Db", "Fs", "Http", "Net", "Process", "Ws"]
 origin = "path"
