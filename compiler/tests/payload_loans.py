@@ -22,6 +22,9 @@ class PayloadLoans(unittest.TestCase):
             ("if let Some(n) = names.get(0usize) { names.clear(); assert n.len() == 4usize }", "E_ALIAS_CONFLICT"),
             ("let n = match names.get(0usize) { Some(s) => s, None => String.new() }", "E0301"),
             ("let n = names.get(0usize).unwrap(); let mut out: Vec<String> = Vec.new(); out.push(n)", "E0301"),
+            ("let n = names.get(0usize).unwrap(); let p = Some(n); names.clear(); assert p.is_some()", "E_ALIAS_CONFLICT"),
+            ("let mut n = String.from(\"x\"); n = names.get(0usize).unwrap()", "E0301"),
+            ("let n = names[0usize]; assert n.len() == 4usize", "E0401"),
             ("let n = names.get(0usize).unwrap_or(String.new())", "E0301"),
         ]
         with tempfile.TemporaryDirectory(dir=".") as work:
@@ -43,6 +46,14 @@ class PayloadLoans(unittest.TestCase):
             assert name.as_str() == "item"
             names.clear()
             assert names.is_empty()
+        }""")
+
+    def test_none_branch_has_no_owner(self):
+        self.check_balance("pub fn main() {" + self.setup + """
+            let more = if true { names.get(0usize) } else { None }
+            let wrapper = Some(more.unwrap())
+            assert wrapper.unwrap().len() == 4usize
+            names.clear()
         }""")
 
     def test_independent_copy(self):
