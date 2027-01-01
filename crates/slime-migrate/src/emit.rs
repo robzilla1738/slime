@@ -352,12 +352,22 @@ impl SequenceDispatch {
 
 impl<'ast> syn::visit::Visit<'ast> for SequenceDispatch {
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
-        use syn::UseTree::{Name, Path};
-        let standard_vec = matches!(&item.tree, Path(root)
-            if (root.ident == "std" || root.ident == "alloc")
-            && matches!(root.tree.as_ref(), Path(module) if module.ident == "vec"
-                && matches!(module.tree.as_ref(), Name(name) if name.ident == "Vec")));
-        self.unresolved |= !standard_vec;
+        fn recognized(tree: &syn::UseTree, prefix: &str) -> bool {
+            match tree {
+                syn::UseTree::Path(path) => {
+                    recognized(&path.tree, &format!("{prefix}{}::", path.ident))
+                }
+                syn::UseTree::Group(group) => group.items.iter().all(|t| recognized(t, prefix)),
+                syn::UseTree::Name(name) => matches!(
+                    (prefix, name.ident.to_string().as_str()),
+                    ("std::vec::" | "alloc::vec::", "Vec")
+                        | ("std::collections::", "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet")
+                        | ("alloc::collections::", "BTreeMap" | "BTreeSet")
+                ),
+                syn::UseTree::Glob(_) | syn::UseTree::Rename(_) => false,
+            }
+        }
+        self.unresolved |= !recognized(&item.tree, "");
     }
 
     fn visit_type_path(&mut self, ty: &'ast syn::TypePath) {
