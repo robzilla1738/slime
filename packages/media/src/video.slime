@@ -220,7 +220,7 @@ fn read_ebml_vint(data: [u8], pos: usize, end: usize, mask_marker: bool) -> Resu
     Ok((v, pos + len))
 }
 
-fn ebml_element(data: [u8], pos: usize, end: usize) -> Result<(u64, usize, usize), MediaError> {
+fn ebml_header(data: [u8], pos: usize, end: usize) -> Result<(u64, usize, usize, bool), MediaError> {
     let (id, p1) = read_ebml_vint(data, pos, end, false)?
     let (sz, body) = read_ebml_vint(data, p1, end, true)?
     let unknown = (1u64 << ((body - p1) * 7usize).to_u32()) - 1u64
@@ -228,10 +228,41 @@ fn ebml_element(data: [u8], pos: usize, end: usize) -> Result<(u64, usize, usize
         if id != 0x18538067u64 && id != 0x1f43b675u64 {
             return Err(media_err(.InvalidHeader, p1, 1237u32))
         }
-        return Ok((id, body, end))
+        return Ok((id, body, end, true))
     }
     if sz > (end - body).to_u64() { return Err(media_err(.Truncated, body, 1237u32)) }
-    Ok((id, body, body + sz.to_usize()))
+    Ok((id, body, body + sz.to_usize(), false))
+}
+
+// Matroska level-one elements terminate an unknown-sized Cluster. A
+// global Void or CRC may belong to any parent and never closes one.
+fn segment_child(id: u64) -> bool {
+    id == 0x114d9b74u64 || id == 0x1549a966u64 || id == 0x1654ae6bu64 ||
+    id == 0x1f43b675u64 || id == 0x1c53bb6bu64 || id == 0x1941a469u64 ||
+    id == 0x1043a770u64 || id == 0x1254c367u64
+}
+
+// Return the number of child headers visited while finding the boundary.
+// Probe charges those visits here. Decode charges them when collecting the
+// packets. Both walks enforce the budget before scanning another child.
+fn ebml_element(data: [u8], pos: usize, end: usize, remaining: usize) -> Result<(u64, usize, usize, usize), MediaError> {
+    let (id, body, finish, open) = ebml_header(data, pos, end)?
+    if !open || id != 0x1f43b675u64 { return Ok((id, body, finish, 0usize)) }
+    let mut cursor = body
+    let mut scanned = 0usize
+    while cursor < finish {
+        if scanned == remaining { return Err(media_err(.LimitExceeded, cursor, 1236u32)) }
+        let (child, start, next, unknown) = ebml_header(data, cursor, finish)?
+        if segment_child(child) { break }
+        if unknown || child == 0x1a45dfa3u64 {
+            return Err(media_err(.InvalidHeader, start, 1268u32))
+        }
+        // Skip complete payloads. Encoded audio, video and private data
+        // may all contain byte sequences resembling sibling headers.
+        cursor = next
+        scanned += 1usize
+    }
+    Ok((id, body, cursor, scanned))
 }
 
 fn walk_ebml(
@@ -252,7 +283,8 @@ fn walk_ebml(
         if elem_count[0usize] > limits.max_chunks {
             return Err(media_err(.LimitExceeded, pos, 1236u32))
         }
-        let (id, body, elem_end) = ebml_element(data, pos, end)?
+        let (id, body, elem_end, scanned) = ebml_element(data, pos, end, limits.max_chunks - elem_count[0usize])?
+        elem_count[0usize] += scanned
         if id == 0x18538067u64 || id == 0x1549a966u64 || id == 0x1654ae6bu64 || id == 0xaeu64 || id == 0xe0u64 {
             // Segment, Info, Tracks, TrackEntry, Video
             if id == 0xaeu64 {
@@ -432,10 +464,12 @@ fn collect_track(data: [u8], start: usize, end: usize, parent: u64, depth: usize
     while pos < end {
         count[0usize] += 1usize
         if count[0usize] > limits.max_chunks { return Err(media_err(.LimitExceeded, pos, 1236u32)) }
-        let (id, body, finish) = ebml_element(data, pos, end)?
-        if parent == 0x1f43b675u64 && id == 0x1f43b675u64 {
-            // Don't silently drop later clusters from live, unbounded streams.
-            return Err(media_err(.UnsupportedFeature, pos, 1268u32))
+        let (id, body, finish, _) = ebml_element(data, pos, end, limits.max_chunks - count[0usize])?
+        if parent == 0x1f43b675u64 && segment_child(id) {
+            return Err(media_err(.InvalidHeader, pos, 1268u32))
+        }
+        if id == 0x1f43b675u64 && parent != 0x18538067u64 {
+            return Err(media_err(.InvalidHeader, pos, 1268u32))
         }
         if (parent == 0u64 && id == 0x18538067u64) ||
            (parent == 0x18538067u64 && (id == 0x1654ae6bu64 || id == 0x1f43b675u64)) ||
@@ -640,4 +674,14 @@ pub fn probe_avi(data: [u8], limits: MediaLimits) -> Result<VideoInfo, MediaErro
         return Err(media_err(.InvalidHeader, 0usize, 1257u32))
     }
     Ok(info)
+}
+
+test "WebM unknown cluster boundaries charge children and preserve siblings" {
+    let bytes = [0x1fu8, 0x43u8, 0xb6u8, 0x75u8, 0xffu8, 0xe7u8, 0x81u8, 0u8,
+                 0xecu8, 0x80u8, 0x1cu8, 0x53u8, 0xbbu8, 0x6bu8, 0x80u8]
+    let (_, start, finish, scanned) = ebml_element(bytes, 0usize, 15usize, 3usize)?
+    assert start == 5usize && finish == 10usize && scanned == 2usize
+    assert ebml_element(bytes, 0usize, 15usize, 2usize).is_err()
+    let (_, _, end, children) = ebml_element(bytes, 0usize, 10usize, 2usize)?
+    assert end == 10usize && children == 2usize
 }
