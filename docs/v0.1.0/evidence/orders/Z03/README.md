@@ -1835,3 +1835,22 @@ python3 -B compiler/tests/table_borrows.py
 ```
 
 The corrected seven table cases and projection test passed, and lens_core checked cleanly. Seed and stage builds took 16.37, 6.09 and 5.62 seconds. Stages two and three matched exactly. The executable was 882,728 bytes, C was 2,370,412 bytes, up from 849,176 and 2,314,193. Size and performance qualification remain open. These are VM execution results. The interpreter models logical capacity and copies internal values, so this does not prove physical zero allocation, a native SoA layout or C table emission. The Rust seed separately rejected reserve and retain_id_mut in lowering and lost a non-unit pair_mut result. These require separate seed repair.
+
+#### Duplicate pair trap
+
+The L03 contract requires AliasedPairMut when both live IDs refer to one row. At `bd76552b`, `7bb6dfeb` passed distinct and stale generations but the duplicate returned None. `57a2240e` traps after validating both handles. The three seed and VM cases passed, both bootstrap artifacts matched, binary size stayed 882,728 bytes and C grew by 14 bytes to 2,370,426. Stage timings on the same host were 16.23, 5.87 and 5.40 seconds.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/pair/$d; done
+root=target/z03/pair
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/table_pair_alias.py
+```
