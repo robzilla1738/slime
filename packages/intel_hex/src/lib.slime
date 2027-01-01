@@ -1,0 +1,92 @@
+//! Read and write a single Intel HEX type 00 data record without a line terminator. Address and payload must fit one 64 KiB segment. Accept either hex case, emit uppercase. The writer returns the record length. The reader validates size and checksum and returns (address, byte count). Discard output on error.
+
+@copy
+pub enum IntelHexError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn put(value: u32, mut dst: [u8], at: usize) {
+    let digits = "0123456789ABCDEF".as_bytes()
+    dst[at] = digits[(value >> 4u32).to_usize()]
+    dst[at+1usize] = digits[(value & 15u32).to_usize()]
+}
+
+@no_alloc
+fn digit(c: u8) -> Result<u32, IntelHexError> {
+    if c >= 48u8 && c <= 57u8 { return Ok(c.to_u32()-48u32) }
+    if c >= 65u8 && c <= 70u8 { return Ok(c.to_u32()-55u32) }
+    if c >= 97u8 && c <= 102u8 { return Ok(c.to_u32()-87u32) }
+    Err(.InvalidInput)
+}
+
+@no_alloc
+fn byte_at(src: [u8], at: usize) -> Result<u32, IntelHexError> {
+    let hi = digit(src[at])?
+    let lo = digit(src[at+1usize])?
+    Ok(hi*16u32+lo)
+}
+
+@no_alloc
+pub fn encode(addr: u32, data: [u8], mut dst: [u8]) -> Result<usize, IntelHexError> {
+    if addr > 65535u32 || data.len() > 255usize || data.len().to_u32() > 65536u32-addr { return Err(.InvalidInput) }
+    let n = data.len().to_u32()
+    let hi = addr >> 8u32
+    let lo = addr & 255u32
+    let end = 9usize + 2usize * data.len()
+    if dst.len() < end+2usize { return Err(.Capacity) }
+    dst[0usize] = 58u8
+    put(n, mut dst, 1usize)
+    put(hi, mut dst, 3usize)
+    put(lo, mut dst, 5usize)
+    put(0u32, mut dst, 7usize)
+    let mut sum = n + hi + lo
+    for i in 0usize..data.len() {
+        let b = data[i].to_u32()
+        sum += b
+        put(b, mut dst, 9usize+2usize*i)
+    }
+    put((256u32-(sum & 255u32)) & 255u32, mut dst, end)
+    Ok(end+2usize)
+}
+
+@no_alloc
+pub fn decode(src: [u8], mut dst: [u8]) -> Result<(u32, usize), IntelHexError> {
+    if src.len() < 11usize || src[0usize] != 58u8 { return Err(.InvalidInput) }
+    let n = byte_at(src, 1usize)?
+    let hi = byte_at(src, 3usize)?
+    let lo = byte_at(src, 5usize)?
+    let addr = hi*256u32+lo
+    let kind = byte_at(src, 7usize)?
+    if src.len() != 11usize + 2usize*n.to_usize() || addr+n > 65536u32 || kind != 0u32 { return Err(.InvalidInput) }
+    if dst.len() < n.to_usize() { return Err(.Capacity) }
+    let mut sum = n + hi + lo
+    for i in 0usize..n.to_usize() {
+        let value = byte_at(src, 9usize+2usize*i)?
+        dst[i] = value.to_u8()
+        sum += value
+    }
+    let check = byte_at(src, src.len()-2usize)?
+    if (sum+check)%256u32 != 0u32 { return Err(.InvalidInput) }
+    Ok((addr, n.to_usize()))
+}
+
+test "example" {
+    let mut record = [0u8; 13]
+    assert encode(4096u32, [255u8], mut record)? == 13usize
+    let mut data = [0u8; 1]
+    let (addr, count) = decode(record, mut data)?
+    assert addr == 4096u32 && count == 1usize && data[0usize] == 255u8
+}
+
+test "boundaries" {
+    let mut data = [0u8; 255]
+    let mut buf = [0u8; 521]
+    assert encode(65281u32, data, mut buf)? == 521usize
+    let (addr, count) = decode(buf, mut data)?
+    assert addr == 65281u32 && count == 255usize
+    assert encode(65282u32, data, mut buf).is_err()
+    assert decode(":00000001FF".as_bytes(), mut data).is_err()
+    assert decode(":01000000FF01".as_bytes(), mut data).is_err()
+}

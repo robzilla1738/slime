@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "a629dcc19ec3de26850684301df0976850d1aca4",
-    "note": "AVC Main CABAC I/P motion, weighting and MP4 playback match reference pixels. High profile, B pictures, multiple references, predictive HEVC, conformance and device tests remain open.",
+    "commit": "c5751ae8c89728065022732c9065c965492eb3c0",
+    "note": "AV1 low-delay spatial inter prediction passed 38 pictures plus a 14-picture sequence restart. SVT preset 10 requires unsupported temporal references. Additional profiles, device and conformance targets remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -234,8 +234,8 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "bdd33ff1b0b1144ce89482c46e477e6f2f12bb23",
-    "note": "Ten new binary codecs passed independent documentation and edge clients. 153 top-level packages, 161 manifests, 155 without grants. The 300-package and 200 grant-free targets, external adoption and broader proofs remain open.",
+    "commit": "874ecf934695afd36481e06ba10ed2692149bc01",
+    "note": "175 top-level packages. Audit passed 183 manifests, including 177 without grants, and 370 tests. Ten new developer packages passed independent clients. 300 packages, 200 without grants, external use and full qualification remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "a629dcc19ec3de26850684301df0976850d1aca4",
-    "note": "70 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "c0f3eed58f797defbdfaf2bf0b3cb8f2e5371789",
+    "note": "83 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -480,20 +480,20 @@
     "state": "Implemented"
   },
   "Z01": {
-    "commit": "9c75c5ac8efb8e29424a0b269ed33c01ecb47728",
-    "note": "Mutable Rust iteration writes through suffixes and detects ambiguous extension calls. Full migration, whole-crate validation and corpus targets remain open.",
+    "commit": "4afcb27c02d6cb78aebb37c7c2ced6b7c6f27ddd",
+    "note": "All 24 float-to-integer cast pairs preserve saturation on four engines. Implicit mutable reborrows work at resolved calls. Lossy warnings stay visible. Full project checks, remaining migrations and corpus targets remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "60ee858cf8368edd95656455d72f1cf5f7dd4818",
-    "note": "Four engines observe heap activity for path-dependent allocation budgets. Blood reader integration, full project parity and other language coverage remain open.",
+    "commit": "c0f3eed58f797defbdfaf2bf0b3cb8f2e5371789",
+    "note": "Blood LZ4 matches all 107 upstream tests on JIT and one independent dictionary case. Three of 20 Blood packages run their suites. 122 of 247 files parse. The budget check fires at function exit. Other packages, languages and parity targets remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "cfe8ea06b85f6e7dfcbb80499bca6a5861ede784",
-    "note": "Self-hosted numeric methods and u128 now run. 57 standard files, 243 package files and 8 examples checked at 6ea5b455 with this stage compiler. Stage two and three match at 697,720 bytes. Signed wide integers, vectors and full execution parity remain open.",
+    "commit": "c523878a9b3a067cfa0217064f4724775a1e83db",
+    "note": "Self-hosted closures, mutable captures and escape checks. VM and generated C agree on repeated captures, and two bootstrap stages match. Full runtime, callback, diagnostic and size parity remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },

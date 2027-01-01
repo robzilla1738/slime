@@ -1,9 +1,11 @@
-//! AV1 keyframe streams and reduced still pictures with 8-bit intra reconstruction.
+//! AV1 low-delay streams and reduced still pictures with 8-bit intra reconstruction.
 //! Adaptive CDFs and filter tables from AV1 Specification sections 8-9.
 //! https://aomediacodec.github.io/av1-spec/
 use super.mp4.{av1_track}
 use super.ivf.{Ivf}
-use super.av1_motion.{Field, Motion}
+use super.av1_motion.{Field, Motion, blank}
+use super.av1_inter_tables.{VIDEO_CDF, TAPS, INTER_Y_MODE, IS_INTER, COMP_MODE, SINGLE_REF, NEW_MV, ZERO_MV,
+                             REF_MV, DRL_MODE, INTERP_FILTER, MV_CLASS0_FR, MV_FR, MV_CLASS0_HP, MV_HP}
 use super.av1_tables.{
     TX_CDF, setup_coefficients, TXB_SKIP, EOB_PT_16, EOB_PT_32,
     EOB_PT_64, EOB_PT_128, EOB_PT_256, EOB_PT_512, EOB_PT_1024, EOB_EXTRA, DC_SIGN,
@@ -423,6 +425,9 @@ struct Sequence {
     hint_bits: usize,
     screen: usize,
     choose_integer: bool,
+    force_integer: bool,
+    tools: usize,
+    use_mvs: bool,
     grain: bool,
     width: usize,
     height: usize,
@@ -490,14 +495,17 @@ fn sequence(data: [u8], limits: MediaLimits) -> Result<Sequence, MediaError> {
     let mut hint_bits = 0usize
     let mut screen = 2usize
     let mut choose_integer = true
+    let mut force_integer = false
+    let mut tools = 0usize
+    let mut use_mvs = false
     if !reduced {
-        let _inter_tools = r.read(data, 4usize)
+        tools = r.read(data, 4usize)
         let order_hint = r.flag(data)
-        if order_hint { let _joint_and_mvs = r.read(data, 2usize) }
+        if order_hint { let _joint = r.flag(data); use_mvs = r.flag(data) }
         if !r.flag(data) { screen = r.read(data, 1usize) }
         if screen > 0usize && !r.flag(data) {
             choose_integer = false
-            let _force_integer = r.flag(data)
+            force_integer = r.flag(data)
         }
         if order_hint { hint_bits = r.read(data, 3usize) + 1usize }
     }
@@ -525,6 +533,7 @@ fn sequence(data: [u8], limits: MediaLimits) -> Result<Sequence, MediaError> {
     if r.pos / 8usize != data.len() { return Err(media_err(.InvalidHeader, 0usize, 1706u32)) }
     Ok(Sequence { profile_level: (profile * 32usize + level).to_u8(), color_flags: flags,
                   still: still, reduced: reduced, width_bits: wb, height_bits: hb, id_bits: id_bits,
+                  force_integer: force_integer, tools: tools, use_mvs: use_mvs,
                   hint_bits: hint_bits, screen: screen, choose_integer: choose_integer, grain: grain, width: width, height: height, sb: sb, mono: mono, sub: sub,
                   full: full, matrix: matrix, filter: filter, edge: edge, separate: separate, superres: superres,
                   cdef: cdef, restoration: restoration })
@@ -607,8 +616,27 @@ impl Grid {
     }
 }
 
+// Reference slots point into the bounded displayed frame vector. Only
+// the per-slot adaptation state needs separate storage.
+struct Slot {
+    index: usize,
+    hint: usize,
+    valid: bool,
+    cdf: Vec<u32>,
+}
+
 @copy
 struct Header {
+    inter: bool,
+    integer: bool,
+    high: bool,
+    filter: usize,
+    select_ref: bool,
+    primary: usize,
+    indices: [usize; 7],
+    hint: usize,
+    refresh: usize,
+    update: bool,
     adapt: bool,
     screen: bool,
     copy: bool,
@@ -628,17 +656,48 @@ struct Header {
     reduced: bool,
 }
 
-fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid) -> Result<Header, MediaError> {
+fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slots: [Slot]) -> Result<Header, MediaError> {
     let mut r = Bits { pos: 0usize, truncated: false }
-    if !seq.reduced && (r.flag(data) || r.read(data, 2usize) != 0usize || !r.flag(data)) {
-        return Err(media_err(.UnsupportedFeature, 0usize, 1744u32))
+    let mut inter = false
+    if !seq.reduced {
+        if r.flag(data) { return Err(media_err(.UnsupportedFeature, 0usize, 1744u32)) }
+        let kind = r.read(data, 2usize)
+        inter = kind == 1usize
+        if kind > 1usize || !r.flag(data) || (inter && (r.flag(data) || seq.id_bits != 0usize || seq.still)) {
+            return Err(media_err(.UnsupportedFeature, 0usize, 1744u32))
+        }
     }
     let adapt = !r.flag(data)
     let screen = if seq.screen == 2usize { r.flag(data) } else { seq.screen == 1usize }
-    if screen && seq.choose_integer { let _force_integer_mv = r.flag(data) }
+    let integer = screen && (if seq.choose_integer { r.flag(data) } else { seq.force_integer })
     let _id = r.read(data, seq.id_bits)
     let override_size = !seq.reduced && r.flag(data)
-    let _hint = r.read(data, seq.hint_bits)
+    let hint = r.read(data, seq.hint_bits)
+    let mut primary = 8usize
+    let mut indices = [0usize; 7]
+    let mut refresh = 255usize
+    let mut multiple = false
+    if inter {
+        let index = r.read(data, 3usize)
+        refresh = r.read(data, 8usize)
+        if override_size || (seq.hint_bits != 0usize && r.flag(data)) {
+            return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 2020u32))
+        }
+        let range = 1usize << seq.hint_bits.to_u32()
+        let mut past = 0usize
+        for i in 0usize..7usize {
+            let slot = r.read(data, 3usize)
+            if !slots[slot].valid { return Err(media_err(.InvalidData, r.pos / 8usize, 2021u32)) }
+            indices[i] = slots[slot].index
+            if i == index { primary = slot }
+            let age = (hint + range - slots[slot].hint) % range
+            if age > range / 2usize { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 2022u32)) }
+            if age != 0usize {
+                if past != 0usize && past != age { multiple = true }
+                past = age
+            }
+        }
+    }
     if override_size {
         let w = r.read(data, seq.width_bits) + 1usize
         let h = r.read(data, seq.height_bits) + 1usize
@@ -648,8 +707,16 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid) -> R
     }
     if seq.superres && r.flag(data) { return Err(media_err(.UnsupportedFeature, 0usize, 1707u32)) }
     if r.flag(data) { return Err(media_err(.UnsupportedFeature, 0usize, 1708u32)) }
-    let copy = screen && r.flag(data)
-    if !seq.reduced && adapt { let _disable_update = r.flag(data) }
+    let copy = !inter && screen && r.flag(data)
+    let high = inter && !integer && r.flag(data)
+    let mut filter = 4usize
+    if inter {
+        if !r.flag(data) { filter = r.read(data, 2usize) }
+        if r.flag(data) || (seq.use_mvs && r.flag(data)) {
+            return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 2023u32))
+        }
+    }
+    let update = !seq.reduced && adapt && !r.flag(data)
     grid.read(mut r, data, seq)?
     let base = r.read(data, 8usize).to_i32()
     let mut dc = [0i32; 3]
@@ -692,6 +759,7 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid) -> R
         }
         sharp = r.read(data, 3usize)
         if r.flag(data) {
+            if inter { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 2024u32)) }
             let mut intra = 1i32
             if r.flag(data) {
                 if r.flag(data) { intra = r.signed(data) }
@@ -720,10 +788,21 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid) -> R
         }
     }
     let select = !lossless && r.flag(data)
+    let select_ref = inter && r.flag(data)
+    if (select_ref && multiple && r.flag(data)) || (inter && (seq.tools & 2usize) != 0usize && r.flag(data)) {
+        return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 2025u32))
+    }
     let reduced = r.flag(data)
+    if inter {
+        for i in 0usize..7usize {
+            if r.flag(data) { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 2026u32)) }
+        }
+    }
     if seq.grain && r.flag(data) { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 1705u32)) }
     r.align(data, split)?
-    Ok(Header { adapt: adapt, screen: screen, copy: copy, offset: r.pos / 8usize, lossless: lossless,
+    Ok(Header { inter: inter, integer: integer, high: high, filter: filter, select_ref: select_ref, primary: primary,
+                indices: indices, hint: hint, refresh: refresh, update: update,
+                adapt: adapt, screen: screen, copy: copy, offset: r.pos / 8usize, lossless: lossless,
                 base: base, delta: delta, dc: dc, ac: ac, qm: qm, levels: levels, sharp: sharp,
                 damping: damping, cdef_bits: cdef_bits, strengths: strengths, select: select, reduced: reduced })
 }
@@ -736,6 +815,7 @@ struct Entropy {
     width: u32,
     cdf: Vec<u32>,
     mv_base: usize,
+    video_base: usize,
     adapt: bool,
     invalid: bool,
 }
@@ -747,21 +827,33 @@ impl Entropy {
 
     fn new(data: [u8], header: Header) -> Entropy {
         let mut r = Entropy { pos: 0usize, value: 0u32, width: 32768u32,
-                              mv_base: 0usize, cdf: Vec.with_capacity(if header.lossless { 2572usize } else { 7063usize }), adapt: header.adapt, invalid: false }
+                              mv_base: 0usize, video_base: 0usize, cdf: Vec.with_capacity(if header.lossless { 2572usize } else { 7063usize }), adapt: header.adapt, invalid: false }
         r.initialize(DEFAULT_CDF)
         if !header.lossless {
             r.initialize(TX_CDF)
             setup_coefficients(mut r.cdf, header.base)
         }
-        if header.copy {
+        if !header.lossless || header.copy || header.inter {
             r.mv_base = r.cdf.len()
             r.initialize(JOINT_CDF)
             r.initialize(MV_CDF)
             r.initialize(MV_CDF)
             r.initialize(COPY_TX_CDF)
+            r.video_base = r.cdf.len()
+            r.initialize(VIDEO_CDF)
         }
         for i in 0usize..15usize { r.value = r.value * 2u32 + 1u32 - r.bit(data) }
         r
+    }
+
+    fn inherit(mut self, header: Header, slots: [Slot]) -> Result<(), MediaError> {
+        if header.primary < 8usize {
+            if slots[header.primary].cdf.len() != self.cdf.len() {
+                return Err(media_err(.UnsupportedFeature, 0usize, 2027u32))
+            }
+            for i in 0usize..self.cdf.len() { self.cdf[i] = slots[header.primary].cdf[i] }
+        }
+        Ok(())
     }
 
     fn bit(mut self, data: [u8]) -> u32 {
@@ -1375,7 +1467,11 @@ fn zigzag(mut scan: [usize; 1024], w: usize, h: usize, kind: usize) {
     }
 }
 
-fn magnitude_context(pos: usize, values: [i32], width: usize, height: usize, kind: usize, high: bool) -> usize {
+fn magnitude_context(pos: usize, values: [i32], t: Transform, kind: usize, high: bool) -> usize {
+    // §8.3.2. The scan is clipped to 32x32. The offset table still uses
+    // the original transform shape, including 32x64 and 64x32.
+    let width = min(t.w, 32usize)
+    let height = min(t.h, 32usize)
     let row = pos / width
     let col = pos % width
     let mut score = 0usize
@@ -1408,8 +1504,8 @@ fn magnitude_context(pos: usize, values: [i32], width: usize, height: usize, kin
         return 26usize + min(2usize, axis) * 5usize + score
     }
     if pos == 0usize { return 0usize }
-    if height > width && row < 2usize { return 11usize + score }
-    if width > height && col < 2usize { return 16usize + score }
+    if t.h > t.w && row < 2usize { return 11usize + score }
+    if t.w > t.h && col < 2usize { return 16usize + score }
     score + (if row + col == 1usize { 1usize } else if row + col <= 3usize { 6usize } else { 21usize })
 }
 
@@ -1489,11 +1585,11 @@ impl Entropy {
                 let c = if i == 0usize { 0usize } else if i <= w * h / 8usize { 1usize } else if i <= w * h / 4usize { 2usize } else { 3usize }
                 level = self.symbol(data, COEFF_BASE_EOB + group * 16usize + c * 4usize, 3usize) + 1usize
             } else {
-                let c = magnitude_context(pos, levels, w, h, kind, false)
+                let c = magnitude_context(pos, levels, t, kind, false)
                 level = self.symbol(data, COEFF_BASE + group * 210usize + c * 5usize, 4usize)
             }
             if level > 2usize {
-                let c = magnitude_context(pos, levels, w, h, kind, true)
+                let c = magnitude_context(pos, levels, t, kind, true)
                 let base = COEFF_BR + (2usize * min(3usize, size) + color) * 105usize + c * 5usize
                 for k in 0usize..4usize {
                     let v = self.symbol(data, base, 4usize)
@@ -1825,6 +1921,171 @@ impl Entropy {
     }
 }
 
+// Inter mode contexts and single-reference syntax, AV1 §5.11.27.
+fn flag_value(b: bool) -> usize { if b { 1usize } else { 0usize } }
+
+fn inter_context(a: Motion, l: Motion, x: usize, y: usize) -> usize {
+    let top = a.reference == 0u8
+    let left = l.reference == 0u8
+    if x > 0usize && y > 0usize {
+        return if left && top { 3usize } else { flag_value(left || top) }
+    }
+    if x > 0usize { return 2usize * flag_value(left) }
+    if y > 0usize { return 2usize * flag_value(top) }
+    0usize
+}
+
+fn comparable(a: usize, b: usize) -> usize {
+    if a == b { 1usize } else if a > b { 2usize } else { 0usize }
+}
+
+impl Entropy {
+    fn video_flag(mut self, data: [u8], table: usize, ctx: usize) -> bool {
+        let offset = self.video_base + table + 3usize * ctx
+        self.symbol(data, offset, 2usize) != 0usize
+    }
+
+    fn single(mut self, data: [u8], a: Motion, l: Motion) -> u8 {
+        let mut count = [0usize; 8]
+        count[a.reference.to_usize()] += 1usize
+        count[l.reference.to_usize()] += 1usize
+        let last = count[1usize] + count[2usize]
+        let gold = count[3usize] + count[4usize]
+        let back = count[5usize] + count[6usize]
+        if self.video_flag(data, SINGLE_REF, 6usize * comparable(last + gold, back + count[7usize])) {
+            if self.video_flag(data, SINGLE_REF, 1usize + 6usize * comparable(back, count[7usize])) { return 7u8 }
+            if self.video_flag(data, SINGLE_REF, 5usize + 6usize * comparable(count[5usize], count[6usize])) { 6u8 } else { 5u8 }
+        } else if self.video_flag(data, SINGLE_REF, 2usize + 6usize * comparable(last, gold)) {
+            if self.video_flag(data, SINGLE_REF, 4usize + 6usize * comparable(count[3usize], count[4usize])) { 4u8 } else { 3u8 }
+        } else if self.video_flag(data, SINGLE_REF, 3usize + 6usize * comparable(count[1usize], count[2usize])) { 2u8 }
+        else { 1u8 }
+    }
+
+    fn fractional(mut self, data: [u8], comp: usize, header: Header) -> i32 {
+        let base = self.mv_base + 5usize + comp * 48usize
+        let negative = self.symbol(data, base, 2usize) != 0usize
+        let class = self.symbol(data, base + 3usize, 11usize)
+        let mut whole = 0usize
+        if class == 0usize {
+            whole = self.symbol(data, base + 15usize, 2usize)
+        } else {
+            whole = 1usize << class.to_u32()
+            for i in 0usize..class {
+                whole += self.symbol(data, base + 18usize + 3usize * i, 2usize) << i.to_u32()
+            }
+        }
+        let table = if class == 0usize { MV_CLASS0_FR + 10usize * comp + 5usize * whole }
+                    else { MV_FR + 5usize * comp }
+        let offset = self.video_base + table
+        let fraction = if header.integer { 3usize } else { self.symbol(data, offset, 4usize) }
+        let hp = if class == 0usize { MV_CLASS0_HP } else { MV_HP }
+        let low = !header.high || self.video_flag(data, hp, comp)
+        let magnitude = (8usize * whole + 2usize * fraction + flag_value(low) + 1usize).to_i32()
+        if negative { -magnitude } else { magnitude }
+    }
+
+    fn vector(mut self, data: [u8], field: Field, seq: Sequence, header: Header,
+              x: usize, y: usize, bw: usize, bh: usize, a: Motion, l: Motion) -> Result<Motion, MediaError> {
+        let large = min(bw, bh) >= 2usize
+        let compound_ctx = if x == 0usize && y == 0usize { 1usize }
+                           else { flag_value((a.reference >= 5u8) != (l.reference >= 5u8)) }
+        if large && header.select_ref && self.video_flag(data, COMP_MODE, compound_ctx) {
+            return Err(media_err(.UnsupportedFeature, self.pos / 8usize, 2030u32))
+        }
+        let mut mv = blank(bw, bh)
+        mv.reference = self.single(data, a, l)
+        let stack = field.stack(x, y, mv)
+        mv.fresh = !self.video_flag(data, NEW_MV, stack.new_ctx)
+        let global = !mv.fresh && !self.video_flag(data, ZERO_MV, 0usize)
+        if !global {
+            let near = !mv.fresh && self.video_flag(data, REF_MV, stack.ref_ctx)
+            let mut index = flag_value(near)
+            if mv.fresh || near {
+                for i in 0usize..2usize {
+                    if stack.count <= index + 1usize || !self.video_flag(data, DRL_MODE, stack.drl(index)) { break }
+                    index += 1usize
+                }
+            }
+            mv.dx = stack.list[index].dx
+            mv.dy = stack.list[index].dy
+            if mv.fresh {
+                let base = self.mv_base
+                let joint = self.symbol(data, base, 4usize)
+                if joint >= 2usize { mv.dy += self.fractional(data, 0usize, header) }
+                if joint % 2usize == 1usize { mv.dx += self.fractional(data, 1usize, header) }
+            }
+        }
+        if self.invalid || abs_i(mv.dx) >= 16384i32 || abs_i(mv.dy) >= 16384i32 {
+            return Err(media_err(.InvalidData, self.pos / 8usize, 2031u32))
+        }
+        if (seq.tools & 8usize) != 0usize && large && max(bw, bh) <= 8usize {
+            return Err(media_err(.UnsupportedFeature, self.pos / 8usize, 2032u32))
+        }
+        if header.filter != 4usize { mv.filters = [header.filter.to_u8(); 2] }
+        else if !global || !large {
+            for d in 0usize..2usize {
+                if d == 1usize && seq.tools % 2usize == 0usize { mv.filters[1usize] = mv.filters[0usize]; break }
+                let left = if l.reference == mv.reference { l.filters[d] } else { 3u8 }
+                let top = if a.reference == mv.reference { a.filters[d] } else { 3u8 }
+                let index = if top == left || left == 3u8 { top } else if top == 3u8 { left } else { 3u8 }
+                let table = self.video_base + INTERP_FILTER + 4usize * (d * 8usize + index.to_usize())
+                mv.filters[d] = self.symbol(data, table, 3usize).to_u8()
+            }
+        }
+        Ok(mv)
+    }
+}
+
+fn edge_index(pos: i32, size: usize) -> usize {
+    if pos < 0i32 { 0usize } else { min(pos.to_usize(), size - 1usize) }
+}
+
+fn filter_offset(filter: u8, size: usize, phase: i32) -> usize {
+    let index = if size > 4usize || filter == 3u8 { filter.to_usize() }
+                else if filter == 1u8 { 5usize } else { 4usize }
+    index * 128usize + (phase & 15i32).to_usize() * 8usize
+}
+
+fn convolve(src: [u8], base: usize, width: usize, height: usize, x: i32, y: i32, fx: usize, fy: usize) -> u8 {
+    let mut sum = 0i32
+    for j in 0usize..8usize {
+        let vertical = TAPS[fy + j]
+        if vertical == 0i32 { continue }
+        let row = base + width * edge_index(y + j.to_i32() - 3i32, height)
+        let mut total = 0i32
+        for i in 0usize..8usize {
+            let coeff = TAPS[fx + i]
+            if coeff != 0i32 { total += coeff * src[row + edge_index(x + i.to_i32() - 3i32, width)].to_i32() }
+        }
+        sum += vertical * ((total + 4i32) >> 3u32)
+    }
+    clip((sum + 1024i32) >> 11u32).to_u8()
+}
+
+impl Plane {
+    fn compensate(mut self, src: Av1Still, mv: Motion, x0: usize, y0: usize,
+                  w: usize, h: usize, p: usize) {
+        let sub = if p == 0usize { 1usize } else { src.sub }
+        let width = (src.width + sub - 1usize) / sub
+        let height = (src.height + sub - 1usize) / sub
+        let base = if p == 0usize { 0usize } else { src.width * src.height + (p - 1usize) * width * height }
+        let stride = self.width * 4usize
+        let dx = mv.dx * (2usize / sub).to_i32()
+        let dy = mv.dy * (2usize / sub).to_i32()
+        let fx = filter_offset(mv.filters[1usize], w, dx)
+        let fy = filter_offset(mv.filters[0usize], h, dy)
+        for j in y0..min(y0 + h, self.height * 4usize) {
+            for i in x0..min(x0 + w, stride) {
+                let sx = i.to_i32() + (dx >> 4u32)
+                let sy = j.to_i32() + (dy >> 4u32)
+                self.pixels[j * stride + i] = if (dx & 15i32) == 0i32 && (dy & 15i32) == 0i32 {
+                    src.pixels[base + edge_index(sy, height) * width + edge_index(sx, width)]
+                } else { convolve(src.pixels.as_slice(), base, width, height, sx, sy, fx, fy) }
+            }
+        }
+    }
+}
+
 impl Plane {
     fn copy_prediction(mut self, v: Motion, x: usize, y: usize, sub: usize) {
         let x0 = x / sub * 4usize
@@ -1915,6 +2176,11 @@ impl Tile {
             self.u.copy_prediction(motion, x, y, sub)
             self.v.copy_prediction(motion, x, y, sub)
         }
+        self.predicted_residual(data, x, y, bw, bh, chroma, ctx)
+    }
+
+    fn predicted_residual(mut self, data: [u8], x: usize, y: usize, bw: usize, bh: usize, chroma: bool, ctx: Context) -> Result<(), MediaError> {
+        let sub = self.seq.sub
         let mut leaves: Vec<Transform> = Vec.new()
         if !self.header.lossless {
             for j in 0usize..max(1usize, bh / 16usize) {
@@ -1990,7 +2256,47 @@ struct Tile {
 }
 
 impl Tile {
-    fn block(mut self, data: [u8], x: usize, y: usize, bw: usize, bh: usize) -> Result<(), MediaError> {
+    fn video_prediction(mut self, frames: [Av1Still], mv: Motion, x: usize, y: usize, chroma: bool) {
+        let index = self.header.indices[mv.reference.to_usize() - 1usize]
+        let w = mv.w.to_usize() * 4usize
+        let h = mv.h.to_usize() * 4usize
+        self.y.compensate(frames[index], mv, x * 4usize, y * 4usize, w, h, 0usize)
+        if !chroma { return }
+        let sub = self.seq.sub
+        let x0 = x / sub * 4usize
+        let y0 = y / sub * 4usize
+        let cw = max(4usize, w / sub)
+        let ch = max(4usize, h / sub)
+        // Chroma shared by sub-8x8 luma blocks follows each block's
+        // vector unless one of the contributing luma blocks was intra.
+        if cw * sub != w || ch * sub != h {
+            let start_x = x / sub * sub
+            let start_y = y / sub * sub
+            let mut mixed = false
+            for j in start_y..min(self.y.height, start_y + ch * sub / 4usize) {
+                for i in start_x..min(self.y.width, start_x + cw * sub / 4usize) {
+                    if self.motion.at(i, j).reference == 0u8 { mixed = true }
+                }
+            }
+            if !mixed {
+                let tw = w / sub
+                let th = h / sub
+                for j in 0usize..(ch / th) {
+                    for i in 0usize..(cw / tw) {
+                        let part = self.motion.at(start_x + i, start_y + j)
+                        let ref = self.header.indices[part.reference.to_usize() - 1usize]
+                        self.u.compensate(frames[ref], part, x0 + i * tw, y0 + j * th, tw, th, 1usize)
+                        self.v.compensate(frames[ref], part, x0 + i * tw, y0 + j * th, tw, th, 2usize)
+                    }
+                }
+                return
+            }
+        }
+        self.u.compensate(frames[index], mv, x0, y0, cw, ch, 1usize)
+        self.v.compensate(frames[index], mv, x0, y0, cw, ch, 2usize)
+    }
+
+    fn block(mut self, data: [u8], frames: [Av1Still], x: usize, y: usize, bw: usize, bh: usize) -> Result<(), MediaError> {
         if x >= self.y.width || y >= self.y.height { return Ok(()) }
         let sub = self.seq.sub
         let chroma = !self.seq.mono && (bw >= sub || x % sub != 0usize) && (bh >= sub || y % sub != 0usize)
@@ -2027,13 +2333,27 @@ impl Tile {
         if self.header.copy && self.r.symbol(data, INTRA_BC, 2usize) != 0usize {
             return self.copied_block(data, x, y, bw, bh, chroma, ctx)
         }
-        if self.header.copy {
-            self.motion.record(x, y, Motion { dx: 0i32, dy: 0i32, w: bw.to_u8(), h: bh.to_u8(), tx_type: 0u8 })
+        if self.header.inter {
+            let a = if y > 0usize { self.motion.at(x, y - 1usize) } else { blank(1usize, 1usize) }
+            let l = if x > 0usize { self.motion.at(x - 1usize, y) } else { blank(1usize, 1usize) }
+            if self.r.video_flag(data, IS_INTER, inter_context(a, l, x, y)) {
+                let mv = self.r.vector(data, self.motion, self.seq, self.header, x, y, bw, bh, a, l)?
+                self.motion.record(x, y, mv)
+                self.video_prediction(frames, mv, x, y, chroma)
+                ctx.copied = true
+                return self.predicted_residual(data, x, y, bw, bh, chroma, ctx)
+            }
+        }
+        if self.header.copy || self.header.inter {
+            self.motion.record(x, y, blank(bw, bh))
         }
         let size = block_id(bw, bh)
         let modes = [0usize,1usize,2usize,3usize,4usize,4usize,4usize,4usize,3usize,0usize,1usize,2usize,0usize]
         let index = modes[top.mode] * 5usize + modes[left.mode]
-        ctx.mode = self.r.symbol(data, Y_MODE + index * 14usize, 13usize)
+        let mode_base = if self.header.inter {
+            self.r.video_base + INTER_Y_MODE + 14usize * min(3usize, log2_size(min(bw, bh)))
+        } else { Y_MODE + index * 14usize }
+        ctx.mode = self.r.symbol(data, mode_base, 13usize)
         let mut luma = intra_mode(mut self.r, data, ctx.mode, size, smooth(top.mode) || smooth(left.mode))
         let mut u = luma
         let mut v = luma
@@ -2131,9 +2451,9 @@ impl Tile {
         Ok(())
     }
 
-    fn partition(mut self, data: [u8], x: usize, y: usize, n: usize) -> Result<(), MediaError> {
+    fn partition(mut self, data: [u8], frames: [Av1Still], x: usize, y: usize, n: usize) -> Result<(), MediaError> {
         if x >= self.y.width || y >= self.y.height { return Ok(()) }
-        if n == 1usize { return self.block(data, x, y, n, n) }
+        if n == 1usize { return self.block(data, frames, x, y, n, n) }
         let half = n / 2usize
         let rows = y + half < self.y.height
         let cols = x + half < self.y.width
@@ -2155,9 +2475,9 @@ impl Tile {
             }
             if !self.r.binary(data, weight) { kind = if cols { 1usize } else { 2usize } }
         }
-        if kind == 0usize { return self.block(data, x, y, n, n) }
+        if kind == 0usize { return self.block(data, frames, x, y, n, n) }
         if kind == 3usize {
-            for i in 0usize..4usize { self.partition(data, x + i % 2usize * half, y + i / 2usize * half, half)? }
+            for i in 0usize..4usize { self.partition(data, frames, x + i % 2usize * half, y + i / 2usize * half, half)? }
             return Ok(())
         }
         let vertical = kind == 2usize || kind == 6usize || kind == 7usize || kind == 9usize
@@ -2168,10 +2488,10 @@ impl Tile {
             let col = x + i * dx
             let row = y + i * dy
             if kind >= 4usize && kind < 8usize && i == kind % 2usize {
-                self.block(data, col, row, half, half)?
-                self.block(data, col + dy, row + dx, half, half)?
+                self.block(data, frames, col, row, half, half)?
+                self.block(data, frames, col + dy, row + dx, half, half)?
             } else {
-                self.block(data, col, row, if vertical { dx } else { n }, if vertical { n } else { dy })?
+                self.block(data, frames, col, row, if vertical { dx } else { n }, if vertical { n } else { dy })?
             }
         }
         Ok(())
@@ -2253,7 +2573,7 @@ impl Plane {
         for i in 0usize..width { self.pixels[base + (i + 1usize) * step] = buffer[i] }
     }
 
-    fn deblock(mut self, seq: Sequence, header: Header, plane: usize) {
+    fn deblock(mut self, seq: Sequence, header: Header, plane: usize, field: Field) {
         let sub = if plane == 0usize { 1usize } else { seq.sub }
         let stride = 4usize * self.width
         for pass in 0usize..2usize {
@@ -2276,6 +2596,11 @@ impl Plane {
                     if axis == 0usize || x * 4usize * sub >= seq.width || y * 4usize * sub >= seq.height { continue }
                     let current = (self.seen[at].to_u32() >> shift) & 7u32
                     if current < 2u32 || (axis * 4usize) % (1usize << current) != 0usize { continue }
+                    if header.inter && self.seen[at] >= 64u8 {
+                        let m = field.at(x * sub + sub - 1usize, y * sub + sub - 1usize)
+                        let span = if pass == 0usize { m.w } else { m.h }
+                        if m.reference > 0u8 && axis % max(1usize, span.to_usize() / sub) != 0usize { continue }
+                    }
                     let previous = (self.seen[at - prev].to_u32() >> shift) & 7u32
                     let size = min(1usize << current, 1usize << previous)
                     let after = (if pass == 0usize { self.width - x } else { self.height - y }) * 4usize
@@ -2381,10 +2706,10 @@ impl Plane {
 
 impl Tile {
     fn postprocess(mut self) {
-        self.y.deblock(self.seq, self.header, 0usize)
+        self.y.deblock(self.seq, self.header, 0usize, self.motion)
         if !self.seq.mono {
-            self.u.deblock(self.seq, self.header, 1usize)
-            self.v.deblock(self.seq, self.header, 2usize)
+            self.u.deblock(self.seq, self.header, 1usize, self.motion)
+            self.v.deblock(self.seq, self.header, 2usize, self.motion)
         }
         let mut active = false
         for i in 0usize..16usize {
@@ -2496,11 +2821,11 @@ impl Tile {
         }
     }
 
-    fn reconstruct(mut self, data: [u8]) -> Result<(), MediaError> {
+    fn reconstruct(mut self, data: [u8], frames: [Av1Still]) -> Result<(), MediaError> {
         let sb = self.seq.sb
         for j in 0usize..((self.y.height + sb - 1usize) / sb) {
             for i in 0usize..((self.y.width + sb - 1usize) / sb) {
-                self.partition(data, i * sb, j * sb, sb)?
+                self.partition(data, frames, i * sb, j * sb, sb)?
             }
         }
         self.r.finish(data)
@@ -2512,18 +2837,33 @@ fn init_tile(data: [u8], seq: Sequence, header: Header, w: usize, h: usize, acti
     let ch = if seq.mono { 0usize } else { h / seq.sub }
     let mut cdef: Vec<u8> = Vec.new()
     for i in 0usize..(((w + 15usize) / 16usize) * ((h + 15usize) / 16usize)) { cdef.push(255u8) }
-    Tile { motion: Field.new(w, h, seq.sb, active && header.copy), seq: seq, header: header,
+    Tile { motion: Field.new(w, h, seq.sb, active && (header.copy || header.inter)), seq: seq, header: header,
            quant: header.base, cdef: cdef, r: Entropy.new(data, header),
            y: Plane.new(w, h), u: Plane.new(cw, ch), v: Plane.new(cw, ch) }
 }
 
-fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span]) -> Result<Av1Still, MediaError> {
+fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span], frames: [Av1Still], mut slots: Vec<Slot>) -> Result<Av1Still, MediaError> {
     let w = (seq.width + 7usize) / 8usize * 2usize
     let h = (seq.height + 7usize) / 8usize * 2usize
     let first = data[spans[0usize].start..spans[0usize].end]
     let mut decoder = init_tile(first, seq, header, w, h, spans.len() == 1usize)
+    if header.inter {
+        if spans.len() > 1usize { return Err(media_err(.UnsupportedFeature, 0usize, 2028u32)) }
+        for i in 0usize..7usize {
+            let idx = header.indices[i]
+            if idx >= frames.len() || frames[idx].width != seq.width || frames[idx].height != seq.height {
+                return Err(media_err(.InvalidDimensions, 0usize, 2029u32))
+            }
+        }
+    }
+    decoder.r.inherit(header, slots.as_slice())?
+    let save = !seq.still && header.refresh != 0usize
+    let mut initial: Vec<u32> = Vec.new()
+    if save && !header.update {
+        for i in 0usize..decoder.r.cdf.len() { initial.push(decoder.r.cdf[i]) }
+    }
     if spans.len() == 1usize {
-        decoder.reconstruct(first)?
+        decoder.reconstruct(first, frames)?
     } else {
         let cols = grid.x.len() - 1usize
         for i in 0usize..spans.len() {
@@ -2535,8 +2875,29 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span])
             let th = min(h, grid.y[cy + 1usize] * seq.sb) - y
             let payload = data[spans[i].start..spans[i].end]
             let mut part = init_tile(payload, seq, header, tw, th, true)
-            part.reconstruct(payload)?
+            part.reconstruct(payload, frames)?
             decoder.place(part, x, y)
+        }
+    }
+    if save {
+        for i in 0usize..8usize {
+            if header.refresh & (1usize << i.to_u32()) == 0usize { continue }
+            // Each CDF terminates with 32768 followed by its update count.
+            // Carry probabilities across pictures but reset those counts.
+            let mut cdf: Vec<u32> = Vec.with_capacity(decoder.r.cdf.len())
+            for j in 0usize..decoder.r.cdf.len() {
+                let count = j > 0usize && decoder.r.cdf[j - 1usize] == 32768u32
+                let value = if header.update { decoder.r.cdf[j] } else { initial[j] }
+                cdf.push(if count { 0u32 } else { value })
+            }
+            // Intra block copy adapts a separate motion probability bank.
+            // Its motion symbols must not seed ordinary inter prediction.
+            if header.copy {
+                let base = decoder.r.mv_base
+                for j in 0usize..5usize { cdf[base + j] = JOINT_CDF[j] }
+                for j in 0usize..96usize { cdf[base + 5usize + j] = MV_CDF[j % 48usize] }
+            }
+            slots[i] = Slot { index: frames.len(), hint: header.hint, valid: spans.len() == 1usize, cdf: cdf }
         }
     }
     if !header.lossless { decoder.postprocess() }
@@ -2552,7 +2913,7 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span])
                   full: seq.full, matrix: seq.matrix, pixels: pixels })
 }
 
-/// Decode all shown keyframes in an AV1 low-overhead OBU stream. Fail the
+/// Decode shown keyframes and low-delay inter pictures in an AV1 low-overhead OBU stream. Fail the
 /// whole stream on an unsupported frame, a missing tile, or an exceeded limit.
 pub fn decode_av1_video(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
     if limits.max_frames == 0usize { return Err(media_err(.LimitExceeded, 0usize, 1724u32)) }
@@ -2563,6 +2924,8 @@ pub fn decode_av1_video(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>
 fn decode_obus(data: [u8], obus: [Av1Obu], limits: MediaLimits,
                width: u32, height: u32, private: Option<Av1Packet>) -> Result<Vec<Av1Still>, MediaError> {
     let mut frames: Vec<Av1Still> = Vec.new()
+    let mut slots: Vec<Slot> = Vec.new()
+    for i in 0usize..8usize { slots.push(Slot { index: 0usize, hint: 0usize, valid: false, cdf: Vec.new() }) }
     let mut current: Option<Sequence> = None
     let mut remaining = limits.max_output_bytes
     let mut i = 0usize
@@ -2584,6 +2947,7 @@ fn decode_obus(data: [u8], obus: [Av1Obu], limits: MediaLimits,
                 }
             }
             still = parsed.still
+            for j in 0usize..8usize { slots[j].valid = false }
             current = Some(parsed)
             pending = true
             continue
@@ -2598,7 +2962,7 @@ fn decode_obus(data: [u8], obus: [Av1Obu], limits: MediaLimits,
             None => return Err(media_err(.InvalidHeader, f.offset, 1726u32)),
         }
         let mut grid = Grid { x: Vec.new(), y: Vec.new(), bits: 0usize, size_bytes: 0usize }
-        let header = frame_header(data[f.offset..(f.offset + f.size)], mut seq, split, mut grid)?
+        let header = frame_header(data[f.offset..(f.offset + f.size)], mut seq, split, mut grid, slots.as_slice())?
         let cw = (seq.width + seq.sub - 1usize) / seq.sub
         let ch = (seq.height + seq.sub - 1usize) / seq.sub
         let size = seq.width * seq.height + (if seq.mono { 0usize } else { 2usize * cw * ch })
@@ -2619,7 +2983,8 @@ fn decode_obus(data: [u8], obus: [Av1Obu], limits: MediaLimits,
             let pos = f.offset + header.offset
             tile_group(data[pos..(f.offset + f.size)], pos, grid, false, mut spans)?
         }
-        frames.push(picture(data, seq, header, grid, spans.as_slice())?)
+        let frame = picture(data, seq, header, grid, spans.as_slice(), frames.as_slice(), mut slots)?
+        frames.push(take frame)
         pending = false
     }
     if frames.len() == 0usize || pending { return Err(media_err(.UnsupportedCodec, 0usize, 1726u32)) }

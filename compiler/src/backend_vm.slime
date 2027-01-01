@@ -948,21 +948,73 @@ fn is_error_exit(value: Val) -> bool {
 
 /// Pop before executing a guard. If it traps, the frame still owns
 /// every older registration and can resume unwinding without repeating it.
-fn unwind(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, depth: u32,
+// Function values carry an index into the active lexical environments.
+// All aliases use one slot. A frame releases its slots after defer cleanup.
+struct Environment {
+    depth: u32,
+    site: usize,
+    local_ids: Vec<usize>,
+    values: Vec<Val>,
+    changed: Vec<bool>,
+}
+
+fn bind_environment(m: MirModule, fi: usize, rvi: usize, depth: u32, locals: [Val], mut env: Vec<Environment>) -> (bool, Val, String) {
+    let start = m.funcs[fi].rvals[rvi].ops_start.to_usize()
+    let count = m.funcs[fi].rvals[rvi].ops_len.to_usize()
+    let mut record = Environment { depth: depth, site: rvi, local_ids: Vec.new(), values: Vec.new(), changed: Vec.new() }
+    let mut i = 0usize
+    while i < count {
+        let lid = m.funcs[fi].ops[start + i].u32_val.to_usize()
+        if !match m.funcs[fi].ops[start + i].kind { .Local => true, _ => false } || lid >= locals.len() {
+            return (false, val_unit(), String.from("missing closure binding"))
+        }
+        record.local_ids.push(lid)
+        record.values.push(clone_val(locals[lid]))
+        record.changed.push(false)
+        i += 1usize
+    }
+    let mut id = 0usize
+    while id < env.len() && (env[id].depth != depth || env[id].site != rvi) { id += 1usize }
+    if id == env.len() { env.push(record) } else { env[id] = record }
+    let mut value = val_unit()
+    value.kind = .Function
+    value.s = m.funcs[fi].rvals[rvi].name.clone()
+    value.c = id.to_u32() + 1u32
+    (true, value, String.new())
+}
+
+fn sync_environments(depth: u32, mut locals: Vec<Val>, mut env: Vec<Environment>) {
+    let mut id = env.len()
+    while id > 0usize {
+        id -= 1usize
+        if env[id].depth < depth { break }
+        let mut i = 0usize
+        while i < env[id].values.len() {
+            if env[id].changed[i] {
+                let lid = env[id].local_ids[i]
+                locals[lid] = clone_val(env[id].values[i])
+                env[id].changed[i] = false
+            }
+            i += 1usize
+        }
+    }
+}
+
+fn unwind(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, depth: u32, mut env: Vec<Environment>,
           mut stack: CleanupStack, mark: usize, error_exit: bool) -> String {
     let mut failure = String.new()
     while stack.guards.len() > mark {
         let next = stack.guards[stack.guards.len() - 1usize]
         let _ = stack.guards.pop()
         if !next.on_error || error_exit || failure.len() > 0usize {
-            let (ok, _, err) = exec_flow(m, fi, mut locals, mut stdout, depth, mut stack, next.entry.to_usize())
+            let (ok, _, err) = exec_flow(m, fi, mut locals, mut stdout, depth, mut env, mut stack, next.entry.to_usize())
             if !ok && failure.len() == 0usize { failure = err }
         }
     }
     failure
 }
 
-fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, depth: u32) -> (bool, Val, String) {
+fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, depth: u32, mut env: Vec<Environment>) -> (bool, Val, String) {
     if depth > 256u32 {
         return (false, val_unit(), String.from("stack overflow"))
     }
@@ -978,10 +1030,12 @@ fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, de
         li += 1usize
     }
     let mut stack = CleanupStack { guards: Vec.new(), steps: 0u64 }
-    let (ok, rv, err) = exec_flow(m, fi, mut locals, mut stdout, depth, mut stack, 0usize)
+    let base = env.len()
+    let (ok, rv, err) = exec_flow(m, fi, mut locals, mut stdout, depth, mut env, mut stack, 0usize)
     let fallible = m.funcs[fi].ret_ty.starts_with("Option<") || m.funcs[fi].ret_ty.starts_with("Result<")
-    let failure = unwind(m, fi, mut locals, mut stdout, depth, mut stack, 0usize, !ok || (fallible && is_error_exit(rv)))
+    let failure = unwind(m, fi, mut locals, mut stdout, depth, mut env, mut stack, 0usize, !ok || (fallible && is_error_exit(rv)))
     let mut i = 0usize
+    while env.len() > base { let _ = env.pop() }
     while i < args.len() && i < m.funcs[fi].param_count.to_usize() {
         if m.funcs[fi].locals[i].is_mut { args[i] = clone_val(locals[i]) }
         i += 1usize
@@ -991,7 +1045,7 @@ fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, de
     (true, rv, String.new())
 }
 
-fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, depth: u32,
+fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, depth: u32, mut env: Vec<Environment>,
              mut stack: CleanupStack, entry: usize) -> (bool, Val, String) {
     let mut bb = entry
     loop {
@@ -1277,6 +1331,11 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                 _ => { return (false, val_unit(), String.from("VM index on non-indexable value")) }
                             }
                         }
+                        .Closure => {
+                            let (ok, value, error) = bind_environment(m, fi, rvi, depth, locals.as_slice(), mut env)
+                            if !ok { return (false, val_unit(), error) }
+                            out_v = value
+                        }
                         .MethodCall => {
                             let (ok, rv, err) = exec_method(m, fi, rvi, m.funcs[fi].locals[dst].ty.as_str(), mut locals)
                             if !ok { return (false, val_unit(), err) }
@@ -1321,10 +1380,33 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                             } else {
                                 match find_func(m, cname, m.funcs[fi].mod_name.as_str()) {
                                     Some(tfi) => {
-                                        let (ok, rv, err) = exec_func(m, tfi, mut cargs, mut stdout, depth + 1u32)
+                                        let handle = if oc == 0u32 { 0u32 } else { locals[(oc - 1u32).to_usize()].c }
+                                        let explicit = cargs.len()
+                                        if handle != 0u32 {
+                                            let id = (handle - 1u32).to_usize()
+                                            if id >= env.len() { return (false, val_unit(), String.from("expired capture")) }
+                                            let mut i = 0usize
+                                            while i < env[id].values.len() {
+                                                cargs.push(clone_val(env[id].values[i]))
+                                                i += 1usize
+                                            }
+                                        }
+                                        let (ok, rv, err) = exec_func(m, tfi, mut cargs, mut stdout, depth + 1u32, mut env)
+                                        if handle != 0u32 {
+                                            let id = (handle - 1u32).to_usize()
+                                            let mut i = 0usize
+                                            while i < env[id].values.len() {
+                                                if m.funcs[tfi].locals[explicit + i].is_mut {
+                                                    env[id].values[i] = clone_val(cargs[explicit + i])
+                                                    env[id].changed[i] = true
+                                                }
+                                                i += 1usize
+                                            }
+                                        }
+                                        if env.len() > 0usize { sync_environments(depth, mut locals, mut env) }
                                         let modes = m.funcs[fi].rvals[rvi].modes_start.to_usize()
                                         let mut arg = 0usize
-                                        while arg < cargs.len() {
+                                        while arg < explicit {
                                             if match m.funcs[fi].arg_modes[modes + arg] { .Mut => true, _ => false } {
                                                 let op = os.to_usize() + arg
                                                 let lid = m.funcs[fi].ops[op].u32_val.to_usize()
@@ -1387,7 +1469,7 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                     let mark = stack.guards.len() - count
                     let op = m.funcs[fi].stmts[st_i].idx_op
                     let failed = op != NO_NODE && is_error_exit(eval_op(m, fi, op, locals.as_slice()))
-                    let err = unwind(m, fi, mut locals, mut stdout, depth, mut stack, mark, failed)
+                    let err = unwind(m, fi, mut locals, mut stdout, depth, mut env, mut stack, mark, failed)
                     if err.len() > 0usize { return (false, val_unit(), err) }
                 }
                 .Assert => {
@@ -1430,7 +1512,8 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
 
 pub fn run_test(m: MirModule, fi: usize, mut args: Vec<Val>) -> VmResult {
     let mut stdout = String.new()
-    let (ok, _, error) = exec_func(m, fi, mut args, mut stdout, 0u32)
+    let mut env: Vec<Environment> = Vec.new()
+    let (ok, _, error) = exec_func(m, fi, mut args, mut stdout, 0u32, mut env)
     VmResult { ok: ok, ret: 0i64, stdout: stdout, error: error }
 }
 
@@ -1439,7 +1522,8 @@ pub fn run_mir_main(m: MirModule) -> VmResult {
         Some(fi) => {
             let mut stdout = String.new()
             let mut empty: Vec<Val> = Vec.new()
-            let (ok, rv, err) = exec_func(m, fi, mut empty, mut stdout, 0u32)
+            let mut env: Vec<Environment> = Vec.new()
+            let (ok, rv, err) = exec_func(m, fi, mut empty, mut stdout, 0u32, mut env)
             if ok && m.funcs[fi].ret_ty != "()" {
                 let line = val_to_string(clone_val(rv))
                 stdout.push_str(line.as_str())

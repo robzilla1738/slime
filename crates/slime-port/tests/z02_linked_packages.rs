@@ -1337,3 +1337,156 @@ test "IEEE and complete token" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_typed_loops_open_slice_defaults_and_seeded_rows() {
+    let dir = source_tree("partial", &[
+        ("package.blood", "Package { name: \"partial\", caps: [] }\n"),
+        ("partial.blood", r#"namespace partial
+pub fn total(data: [u8], start: u64 = 1u64, extra: u64 = 5u64) -> u64 {
+    let n = extra
+    for i: u64 in start..data.len() { n += data[i].to_u64() }
+    n
+}
+test "defaulted" (seed: u64) {
+    let data: [u8; 4] = [1, 4, 7, 9]
+    assert total(data[..3]) == 16
+    assert total(data[1..], 2, seed) == 9 + seed
+    assert total(data[..], 2) == 21
+}
+"#),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline", "--seeds", "0:8"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+    let path = dir.join("partial.blood");
+    let source = fs::read_to_string(&path).expect("input");
+    fs::write(path, source.replace("9 + seed", "9 + seed % 7")).expect("case seven");
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..Default::default()
+    };
+    let report = port_package(SourceLang::Blood, &dir, &dir.with_extension("negative"), &opts)
+        .expect("negative package");
+    let run = report.slime_check.expect("checked test");
+    assert!(run.check_ok);
+    assert_eq!(run.tests_failed, 1);
+}
+
+#[test]
+fn blood_default_budget_checks_only_executed_allocations() {
+    let source = r#"namespace reuse
+@budget(max_heap_allocs: 0)
+pub fn append(mut xs: Vec<u8>, byte: u8) {
+    xs.push(byte)
+}
+test "spare room" {
+    let bytes: Vec<u8> = Vec.with_capacity(2)
+    bytes.push(11)
+    append(mut bytes, 42)
+    assert bytes[0] == 11 && bytes[1] == 42
+}
+"#;
+    let dir = source_tree("reuse", &[
+        ("package.blood", "Package { name: \"reuse\", caps: [] }\n"),
+        ("reuse.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+    let bad = source.replace("with_capacity(2)", "with_capacity(1)");
+    fs::write(dir.join("reuse.blood"), bad).expect("force growth");
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..Default::default()
+    };
+    let report = port_package(SourceLang::Blood, &dir, &dir.with_extension("negative"), &opts)
+        .expect("negative package");
+    let run = report.slime_check.expect("checked test");
+    assert!(run.check_ok);
+    assert_eq!(run.tests_failed, 1);
+}
+
+#[test]
+fn blood_byte_views_overlap_and_transactional_errors() {
+    let source = r#"namespace parts
+@derive(Eq, Copy)
+pub enum Problem { Aborted }
+
+priv fn rewrite(mut bytes: [u8]) {
+    std.bytes.store_u32_le_slice(mut bytes, 0, 0x40302010u32)
+    std.bytes.store_u16_le_slice(mut bytes, 1, std.bytes.load_u16_le(bytes, 0))
+}
+
+priv fn emit(mut out: Vec<u8>, reject: bool) -> u64 fails { Problem } {
+    let count = out.write_spare_u8(6) { mut writer =>
+        writer.push_bytes(b"xy")
+        writer.copy_within(2, 4)
+        if reject { fail Problem.Aborted }
+    }
+    count
+}
+
+test "bounded views preserve the unborrowed prefix and suffix" {
+    let out = Vec.from_fn<u8>(6) { i => (250 + i).to_u8() }
+    let snapshot = out.slice(1, 5)
+    rewrite(mut out.slice_mut(1, 5))
+    assert std.bytes.eq(out, [250u8, 16, 16, 32, 64, 255])
+    assert std.bytes.eq(snapshot, [251u8, 252, 253, 254])
+    out.copy_within(2, 0, 4)
+    assert std.bytes.eq(out, [250u8, 16, 250, 16, 16, 32])
+}
+test "spare writers copy forward and roll back on failure" {
+    let out: Vec<u8> = Vec.with_capacity(16)
+    out.push(7)
+    let rejected = try emit(mut out, true)
+    assert rejected is .Err(.Aborted)
+    assert out.len() == 1 && out[0] == 7
+    assert emit(mut out, false)? == 6
+    assert std.bytes.eq(out.view_of()[1..], b"xyxyxy")
+}
+"#;
+    let dir = source_tree("parts", &[
+        ("package.blood", "Package { name: \"parts\", caps: [] }\n"),
+        ("parts.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 2);
+}
+
+#[test]
+fn blood_zeroed_writes_commit_initialized_prefix_and_translated_indices() {
+    let source = r#"namespace writes
+@budget(max_heap_allocs: 0)
+pub fn warm(mut out: Vec<u8>, n: u64) -> u64 needs { std.test.Asserts } {
+    out.write_zeroed_u8(n) { mut dst =>
+        assert dst.len() == n
+        for i in 0..n { assert dst[i] == 0 }
+        dst[0] = 0x11
+        dst[n - 2] = 0x70
+        n - 1
+    }
+}
+test "short write" {
+    let out: Vec<u8> = Vec.with_capacity(8)
+    out.push(4)
+    assert warm(mut out, 4) == 3
+    assert std.bytes.eq(out, [4u8, 17, 0, 112])
+    let middle = out.slice_mut(1, 3)
+    middle[1] = 31
+    assert out[2] == 31
+}
+"#;
+    let dir = source_tree("writes", &[
+        ("package.blood", "Package { name: \"writes\", caps: [] }\n"),
+        ("writes.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}

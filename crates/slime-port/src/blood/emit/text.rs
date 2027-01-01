@@ -14,7 +14,10 @@ impl BloodCtx<'_> {
                     .diag("M_BLOOD_FORMAT", line, "unclosed string interpolation");
                 return super::escape_slime_string(text);
             };
-            if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            let (value, accessor) = name
+                .strip_suffix(".len()")
+                .map_or((name, ""), |s| (s, ".len()"));
+            if value.is_empty() || !value.chars().all(|c| c.is_alphanumeric() || c == '_') {
                 self.em.diag(
                     "M_BLOOD_FORMAT",
                     line,
@@ -22,7 +25,7 @@ impl BloodCtx<'_> {
                 );
                 return super::escape_slime_string(text);
             }
-            result.push_str(&format!("{{{}}}", super::safe_ident(name)));
+            result.push_str(&format!("{{{}{accessor}}}", super::safe_ident(value)));
             remaining = tail;
         }
         result.push_str(&super::escape_slime_string(remaining)[1..]);
@@ -114,7 +117,13 @@ impl BloodCtx<'_> {
         }
         if !matches!(
             method,
-            "next_word" | "byte" | "trim_view" | "find_byte_in" | "eq_ignore_ascii_case" | "clone"
+            "push"
+                | "next_word"
+                | "byte"
+                | "trim_view"
+                | "find_byte_in"
+                | "eq_ignore_ascii_case"
+                | "clone"
         ) || !matches!(
             self.infer_expr_type(owner).as_deref(),
             Some("str" | "String")
@@ -123,6 +132,18 @@ impl BloodCtx<'_> {
         }
         let text = self.render_expr(owner, Some("str"));
         match (method, args) {
+            ("push", [s])
+                if matches!(
+                    self.infer_expr_type(&s.2).as_deref(),
+                    Some("str" | "String")
+                ) =>
+            {
+                Some(format!(
+                    "{}.push_str({})",
+                    self.render_expr(owner, None),
+                    self.render_expr(&s.2, Some("str"))
+                ))
+            }
             ("byte", [i]) => Some(format!("{text}.as_bytes()[{}]", self.render_as_usize(&i.2))),
             ("clone", []) => Some(format!("String.from({text})")),
             ("next_word", [i]) => {

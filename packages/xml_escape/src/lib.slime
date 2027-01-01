@@ -1,0 +1,46 @@
+//! Escape the five predefined XML characters in already validated XML UTF-8 text or attribute values. Other bytes pass through unchanged. Returns bytes written. Discard the output on error.
+
+@copy
+pub enum XmlEscapeError {
+    Capacity,
+}
+
+@no_alloc
+fn append(src: [u8], mut dst: [u8], at: usize) -> Result<usize, XmlEscapeError> {
+    if src.len() > dst.len() - at { return Err(.Capacity) }
+    for i in 0usize..src.len() { dst[at+i] = src[i] }
+    Ok(at + src.len())
+}
+
+@no_alloc
+pub fn escape(src: [u8], mut dst: [u8]) -> Result<usize, XmlEscapeError> {
+    let mut pos = 0usize
+    for i in 0usize..src.len() {
+        pos = match src[i] {
+            60u8 => append("&lt;".as_bytes(), mut dst, pos)?,
+            62u8 => append("&gt;".as_bytes(), mut dst, pos)?,
+            38u8 => append("&amp;".as_bytes(), mut dst, pos)?,
+            34u8 => append("&quot;".as_bytes(), mut dst, pos)?,
+            39u8 => append("&apos;".as_bytes(), mut dst, pos)?,
+            _ => {
+                if pos == dst.len() { return Err(.Capacity) }
+                dst[pos] = src[i]
+                pos + 1usize
+            },
+        }
+    }
+    Ok(pos)
+}
+
+test "example" {
+    let mut out = [0u8; 10]
+    assert escape([60u8, 34u8], mut out)? == 10usize
+    assert out[0usize] == 38u8 && out[9usize] == 59u8
+}
+
+test "boundaries" {
+    let mut out = [0u8; 5]
+    assert escape([39u8], mut out).is_err()
+    assert escape([38u8], mut out)? == 5usize
+    assert out[3usize] == 112u8
+}

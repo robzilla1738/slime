@@ -30,7 +30,7 @@ use lexer.{lex_bytes, format_lex_json}
 use parser.{parse_bytes}
 use ast.{format_ast_json}
 use resolve.{resolve_check, resolve_entry}
-use check.{check_program}
+use check.{check_program, lift_closures}
 use borrow.{borrow_check_program}
 use testing.{run_suite}
 use mir.{lower_program, lower_to_mir, verify_mir, format_mir}
@@ -231,7 +231,7 @@ pub fn main() uses { Process, Fs, Console } {
         return
     }
     if cs == "mir" {
-        let res = resolve_entry(file_path.as_str(), edition)
+        let mut res = resolve_entry(file_path.as_str(), edition)
         let checked = check_program(res)
         let bdiags = borrow_check_program(res, checked)
         if checked.diags.len() > 0usize || bdiags.len() > 0usize {
@@ -250,6 +250,7 @@ pub fn main() uses { Process, Fs, Console } {
             Process.exit(1)
             return
         }
+        lift_closures(mut res, checked)
         let mm = lower_to_mir(res, checked)
         let vdiags = verify_mir(mm)
         println(format_mir(mm).as_str())
@@ -260,7 +261,7 @@ pub fn main() uses { Process, Fs, Console } {
         return
     }
     if cs == "run" || cs == "test" {
-        let res = resolve_entry(file_path.as_str(), edition)
+        let mut res = resolve_entry(file_path.as_str(), edition)
         if res.diags.len() > 0usize {
             Console.eprintln(print_diags_json(res.diags.as_slice()).as_str())
             Process.exit(1)
@@ -273,6 +274,7 @@ pub fn main() uses { Process, Fs, Console } {
             Process.exit(1)
             return
         }
+        lift_closures(mut res, checked)
         let mm = lower_program(res, checked, cs == "test")
         let vdiags = verify_mir(mm)
         if vdiags.len() > 0usize {
@@ -295,7 +297,7 @@ pub fn main() uses { Process, Fs, Console } {
         return
     }
     if cs == "emit-c" || cs == "build" {
-        let res = resolve_entry(file_path.as_str(), edition)
+        let mut res = resolve_entry(file_path.as_str(), edition)
         if res.diags.len() > 0usize {
             Console.eprintln(print_diags_json(res.diags.as_slice()).as_str())
             Process.exit(1)
@@ -319,6 +321,7 @@ pub fn main() uses { Process, Fs, Console } {
             Process.exit(1)
             return
         }
+        lift_closures(mut res, checked)
         let mm = lower_to_mir(res, checked)
         let vdiags = verify_mir(mm)
         if vdiags.len() > 0usize {

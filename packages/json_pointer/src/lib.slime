@@ -1,0 +1,64 @@
+//! Encode or decode one RFC 6901 reference token in bytes. Escapes ~ as ~0 and / as ~1. Raw slashes and unknown or incomplete escapes are rejected on decode. Returns bytes written. Discard partial output on error.
+
+@copy
+pub enum JsonPointerError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn escape(src: [u8], mut dst: [u8]) -> Result<usize, JsonPointerError> {
+    let mut p = 0usize
+    for i in 0usize..src.len() {
+        let ch = src[i]
+        if p == dst.len() { return Err(.Capacity) }
+        if ch == 47u8 || ch == 126u8 {
+            if dst.len() - p < 2usize { return Err(.Capacity) }
+            dst[p] = 126u8
+            p += 1usize
+            dst[p] = if ch == 47u8 { 49u8 } else { 48u8 }
+        } else { dst[p] = ch }
+        p += 1usize
+    }
+    Ok(p)
+}
+
+@no_alloc
+pub fn unescape(src: [u8], mut dst: [u8]) -> Result<usize, JsonPointerError> {
+    let mut i = 0usize
+    let mut p = 0usize
+    while i < src.len() {
+        if p == dst.len() { return Err(.Capacity) }
+        let mut ch = src[i]
+        i += 1usize
+        if ch == 47u8 { return Err(.InvalidInput) }
+        if ch == 126u8 {
+            if i == src.len() { return Err(.InvalidInput) }
+            if src[i] == 48u8 { ch = 126u8 }
+            else if src[i] == 49u8 { ch = 47u8 }
+            else { return Err(.InvalidInput) }
+            i += 1usize
+        }
+        dst[p] = ch
+        p += 1usize
+    }
+    Ok(p)
+}
+
+test "example" {
+    let mut buf = [0u8; 4]
+    assert escape([47u8, 126u8], mut buf)? == 4usize
+    let mut token = [0u8; 2]
+    assert unescape(buf, mut token)? == 2usize
+    assert token[0usize] == 47u8 && token[1usize] == 126u8
+}
+
+test "boundaries" {
+    let mut buf = [0u8; 2]
+    assert unescape([126u8, 48u8, 49u8], mut buf)? == 2usize
+    assert buf[0usize] == 126u8 && buf[1usize] == 49u8
+    assert unescape([126u8], mut buf).is_err()
+    assert unescape([126u8, 50u8], mut buf).is_err()
+    assert unescape([47u8], mut buf).is_err()
+    assert escape([47u8, 47u8], mut buf).is_err()
+}

@@ -15,7 +15,7 @@ use crate.ast.{
 use crate.resolve.{ResolvedProgram}
 use crate.mir.{lower_assign_op_to_bin}
 use crate.check.{
-    CheckResult, ScalarConstant, base_type_head, constant_at, enum_variant_info, field_position, generic_inner, imported_module, is_float_ty, is_int_ty,
+    CheckResult, ScalarConstant, base_type_head, constant_at, enum_variant_info, field_position, generic_inner, imported_module, is_copy_primitive, is_float_ty, is_int_ty,
     is_float_vector, matrix_width, vector_component, vector_method, vector_width,
     arithmetic_method, float_method, math_arity, method_leaf, receiver_call, slice_type, ty_to_str, wrapped_method,
 }
@@ -215,6 +215,11 @@ fn mangle_ty(t: str) -> String {
 }
 
 fn c_ty(t: str) -> String {
+    if t.starts_with("mut ") {
+        let mut pointer = c_ty(t[4usize..t.len()])
+        pointer.push_str(" *")
+        return pointer
+    }
     if is_float_vector(t) || matrix_width(t) > 0usize { let mut ty = String.from("slime_"); ty.push_str(t); return ty }
     if t == "()" || t.len() == 0usize || t == "never" || t == "unknown" { return String.from("uint8_t") }
     if t == "bool" { return String.from("bool") }
@@ -257,6 +262,7 @@ fn c_ty(t: str) -> String {
 }
 
 fn register_ty(mut reg: GenReg, t: str) {
+    if t.starts_with("mut ") { register_ty(mut reg, t[4usize..t.len()]); return }
     if t.len() == 0usize || t == "()" || t == "unknown" || t == "never" || t == "bool" ||
        t == "str" || t == "String" || t == "char" || t == "IoError" ||
        is_int_ty(t) || is_float_ty(t) || t == "Vec<u8>" || t == "[u8]" ||
@@ -2272,6 +2278,77 @@ fn emit_bin_op_c(op: u32, l: str, r: str, lt: str, rt: str) -> String {
     let mut o = String.from("("); o.push_str(l); o.push_str(" % "); o.push_str(r); o.push_str(")"); o
 }
 
+// Uniform typed callbacks include an environment pointer. Only capturing
+// closures need storage. Their borrowed addresses never leave the scope.
+fn emit_callable(ast: Ast, mut cg: Cg, eu: usize, si: usize) -> String {
+    let ty = concrete_type(ast, cg.checked.instances, cg.active, cg.checked.expr_types[cg.mod_off + eu].as_str())
+    register_ty(mut cg.reg, ty.as_str())
+    let id = cg.checked.closure_ids[cg.mod_off + eu]
+    let captures = if id == NO_NODE { 0usize } else { cg.checked.lambdas[id.to_usize()].captures.len() }
+    let parts = split_top_comma(generic_inner(ty.as_str()))
+    let mut wrapper = String.from("sl_cb")
+    wrapper.push_str(fresh_tmp(mut cg).as_str())
+    let mut body = String.from("static ")
+    if parts[0usize] == "()" { body.push_str("void") }
+    else { body.push_str(c_ty(parts[0usize].as_str()).as_str()) }
+    body.push_str(" "); body.push_str(wrapper.as_str()); body.push_str("(void **env")
+    let mut call = cg.fns[si].mangled.clone()
+    call.push_str("(")
+    let mut i = 1usize
+    while i < parts.len() {
+        body.push_str(", "); body.push_str(c_ty(parts[i].as_str()).as_str()); body.push_str(" arg")
+        body.push_u64_dec(i.to_u64())
+        if i > 1usize { call.push_str(", ") }
+        call.push_str("arg"); call.push_u64_dec(i.to_u64())
+        i += 1usize
+    }
+    body.push_str(") { (void)env; ")
+    if parts[0usize] != "()" { body.push_str("return ") }
+    let mut env = String.from("NULL")
+    if captures > 0usize {
+        env = fresh_tmp(mut cg)
+        let mut init = String.from("  void *")
+        init.push_str(env.as_str()); init.push_str("[] = {")
+        i = 0usize
+        while i < captures {
+            let symbol = cg.checked.lambdas[id.to_usize()].captures[i].name.clone()
+            let mutable = cg.checked.lambdas[id.to_usize()].captures[i].writable
+            let local = match find_var(cg, symbol.as_str()) {
+                Some(index) => index,
+                None => return String.from("SLIME_UNKNOWN_CAPTURE"),
+            }
+            let kind = cg.vars[local].ty.clone()
+            let mut value = cg.vars[local].c_name.clone()
+            let mut pointer = cg.vars[local].is_ptr
+            if !mutable && cg.checked.lambdas[id.to_usize()].captures[i].copyable {
+                if pointer {
+                    let mut deref = String.from("*")
+                    deref.push_str(value.as_str())
+                    value = deref
+                    pointer = false
+                }
+                value = save_value(mut cg, kind.as_str(), value.as_str())
+            }
+            if i > 0usize { init.push_str(", ") }
+            if !pointer { init.push_str("&") }
+            init.push_str(value.as_str())
+            if i > 0usize || parts.len() > 1usize { call.push_str(", ") }
+            if !mutable { call.push_str("*") }
+            call.push_str("("); call.push_str(c_ty(kind.as_str()).as_str())
+            call.push_str(" *)env["); call.push_u64_dec(i.to_u64()); call.push_str("]")
+            i += 1usize
+        }
+        init.push_str("};\n")
+        emit_stmt(mut cg, init.as_str())
+    }
+    body.push_str(call.as_str()); body.push_str("); }\n")
+    cg.handlers.push_str(body.as_str())
+    let mut result = String.from("((")
+    result.push_str(c_ty(ty.as_str()).as_str()); result.push_str("){")
+    result.push_str(wrapper.as_str()); result.push_str(", "); result.push_str(env.as_str()); result.push_str("})")
+    result
+}
+
 fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: str) -> String {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.from("0") }
     let eu = eid.to_usize()
@@ -2319,6 +2396,12 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
             o.push_str("u")
             o
         }
+        .Closure => {
+            match find_fn_sig(cg, etext.as_str(), "") {
+                Some(si) => emit_callable(ast, mut cg, eu, si),
+                None => String.from("SLIME_UNKNOWN_CLOSURE"),
+            }
+        }
         .Path => {
             let nm = etext.as_str()
             if cg.checked.expr_types[cg.mod_off + eu].starts_with("fn<") && match find_var(cg, nm) { Some(_) => false, None => true } {
@@ -2327,7 +2410,7 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
                     None => cg.cur_mod.clone(),
                 }
                 match find_module_fn(cg, nm, "", module.as_str()) {
-                    Some(si) => return cg.fns[si].mangled.clone(),
+                    Some(si) => return emit_callable(ast, mut cg, eu, si),
                     None => return String.from("SLIME_UNKNOWN_FUNCTION_VALUE"),
                 }
             }
@@ -3134,14 +3217,23 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
                     let callback = cg.vars[index].ty.clone()
                     if callback.starts_with("fn<") {
                         let fields = split_top_comma(generic_inner(callback.as_str()))
-                        let mut call = cg.vars[index].c_name.clone()
-                        call.push_str("(")
+                        let mut base = String.from(if cg.vars[index].is_ptr { "(*" } else { "(" })
+                        base.push_str(cg.vars[index].c_name.as_str()); base.push_str(")")
+                        let mut call = base.clone()
+                        call.push_str(".call("); call.push_str(base.as_str()); call.push_str(".env")
                         let mut i = 0u32
                         while i < ell {
-                            if i > 0u32 { call.push_str(", ") }
+                            call.push_str(", ")
                             let id = ast.call_args[(els + i).to_usize()].value
                             let ty = fields[i.to_usize() + 1usize].clone()
-                            let arg = emit_expr(prog, ast, mut cg, id, ty.as_str())
+                            let pointer = ty.starts_with("mut ")
+                            let inner = if pointer { ty.as_str()[4usize..ty.len()] } else { ty.as_str() }
+                            let value = emit_expr(prog, ast, mut cg, id, inner)
+                            let arg = if pointer {
+                                let mut address = String.from("&(")
+                                address.push_str(value.as_str()); address.push_str(")")
+                                address
+                            } else { value }
                             let saved = save_value(mut cg, ty.as_str(), arg.as_str())
                             call.push_str(saved.as_str())
                             i += 1u32
@@ -4262,18 +4354,17 @@ fn emit_type_def(prog: ResolvedProgram, cg: Cg, mut out: String, kind: u32, mi: 
     if kind == 4u32 { emit_opt_typedef(mut out, cg.reg.opts[mi].as_str()); return }
     if kind == 6u32 {
         let parts = split_top_comma(generic_inner(key))
-        out.push_str("typedef ")
+        out.push_str("typedef struct { ")
         if parts[0usize] == "()" { out.push_str("void") }
         else { out.push_str(c_ty(parts[0usize].as_str()).as_str()) }
-        out.push_str(" (*"); out.push_str(c_ty(key).as_str()); out.push_str(")(")
-        if parts.len() == 1usize { out.push_str("void") }
+        out.push_str(" (*call)(void **")
         let mut i = 1usize
         while i < parts.len() {
-            if i > 1usize { out.push_str(", ") }
+            out.push_str(", ")
             out.push_str(c_ty(parts[i].as_str()).as_str())
             i += 1usize
         }
-        out.push_str(");\n")
+        out.push_str("); void **env; } "); out.push_str(c_ty(key).as_str()); out.push_str(";\n")
         return
     }
     if kind == 5u32 { emit_res_typedef(mut out, cg.reg.ress[mi].as_str()); return }

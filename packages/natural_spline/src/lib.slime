@@ -1,0 +1,90 @@
+//! Interpolate strictly increasing x coordinates and their paired y values with a natural cubic spline. Supply at least two points. Prepare second derivatives and scratch in two n-element buffers. Pass the derivatives with the same knots to sample inside the closed range. Both endpoint second derivatives are zero. Use finite binary64 inputs. Invalid data and arithmetic overflow return errors. Scratch and output buffers may change before an error.
+
+@copy
+pub enum NaturalSplineError {
+    Overflow,
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn finite(x: f64) -> bool {
+    (x.to_bits() & 0x7ff0000000000000u64) != 0x7ff0000000000000u64
+}
+
+@no_alloc
+fn validate(x: [f64], y: [f64]) -> Result<(), NaturalSplineError> {
+    if x.len() < 2usize || y.len() != x.len() { return Err(.InvalidShape) }
+    for i in 0usize..x.len() {
+        if !finite(x[i]) || !finite(y[i]) { return Err(.InvalidInput) }
+        if i > 0usize && x[i] <= x[i-1usize] { return Err(.InvalidInput) }
+    }
+    Ok(())
+}
+
+@no_alloc
+pub fn prepare(x: [f64], y: [f64], mut d: [f64], mut work: [f64]) -> Result<(), NaturalSplineError> {
+    validate(x,y)?
+    if d.len() < x.len() || work.len() < x.len() { return Err(.Capacity) }
+    let last = x.len()-1usize
+    d[0usize] = 0.0f64
+    work[0usize] = 0.0f64
+    for i in 1usize..last {
+        let left = x[i]-x[i-1usize]
+        let right = x[i+1usize]-x[i]
+        let change = (y[i+1usize]-y[i])/right - (y[i]-y[i-1usize])/left
+        let pivot = 2.0f64*(left+right) - left*work[i-1usize]
+        if !finite(pivot) || pivot <= 0.0f64 { return Err(.Overflow) }
+        work[i] = right/pivot
+        d[i] = (6.0f64*change - left*d[i-1usize])/pivot
+    }
+    d[last] = 0.0f64
+    let mut i = last
+    while i > 1usize {
+        i -= 1usize
+        d[i] -= work[i]*d[i+1usize]
+        if !finite(d[i]) { return Err(.Overflow) }
+    }
+    Ok(())
+}
+
+@no_alloc
+pub fn sample(x: [f64], y: [f64], d: [f64], t: f64) -> Result<f64, NaturalSplineError> {
+    validate(x,y)?
+    if d.len() < x.len() { return Err(.Capacity) }
+    let mut lo = 0usize
+    let mut hi = x.len()-1usize
+    if !finite(t) || t < x[lo] || t > x[hi] { return Err(.InvalidInput) }
+    for i in 0usize..x.len() { if !finite(d[i]) { return Err(.InvalidInput) } }
+    while hi-lo > 1usize {
+        let mid = lo+(hi-lo)/2usize
+        if x[mid] <= t { lo = mid } else { hi = mid }
+    }
+    if t == x[lo] { return Ok(y[lo]) }
+    if t == x[hi] { return Ok(y[hi]) }
+    let h = x[hi]-x[lo]
+    let a = (x[hi]-t)/h
+    let b = (t-x[lo])/h
+    let curvature = (a*a*a-a)*d[lo] + (b*b*b-b)*d[hi]
+    let value = a*y[lo] + b*y[hi] + curvature*h*h/6.0f64
+    if !finite(value) { return Err(.Overflow) }
+    Ok(value)
+}
+
+test "example" {
+    let x = [0.0f64,1.0f64,2.0f64]
+    let y = [0.0f64,1.0f64,0.0f64]
+    let mut d = [0.0f64; 3]
+    let mut work = [0.0f64; 3]
+    prepare(x,y,mut d,mut work)?
+    assert sample(x,y,d,0.5f64)? == 0.6875f64
+}
+
+test "invalid inputs and bounds" {
+    let x = [0.0f64,1.0f64]
+    let mut out = [0.0f64; 2]
+    let mut work = [0.0f64; 2]
+    assert prepare([1.0f64,1.0f64],x,mut out,mut work).is_err()
+    assert sample(x,x,out,2.0f64).is_err()
+}

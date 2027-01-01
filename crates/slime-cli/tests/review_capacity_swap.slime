@@ -1,0 +1,31 @@
+// Capacity follows the buffer when values are exchanged. Observing it must
+// preserve both the vector elements and a multibyte string's byte length.
+fn transfer(mut a: Vec<u64>, mut b: Vec<u64>) -> usize {
+    swap(mut a, mut b)
+    let total = a.capacity() + b.capacity()
+    a.truncate(0usize)
+    b.push(71u64)
+    total
+}
+
+pub fn main() -> i32 {
+    let mut first: Vec<u64> = Vec.with_capacity(3usize)
+    let mut second: Vec<u64> = Vec.with_capacity(96usize)
+    first.push(17u64)
+    second.push(29u64)
+    let small = first.capacity()
+    let large = second.capacity()
+    assert small >= 3usize && large >= 96usize
+    let total = transfer(mut first, mut second)
+    assert first.capacity() == large && first.is_empty()
+    assert second.capacity() == small && second[0usize] == 17u64
+    assert second[1usize] == 71u64 && total == small + large
+    let mut words = String.with_capacity(7usize)
+    let initial = words.capacity()
+    words.push_str("🫐é")
+    assert words.as_str().len() == 6usize && words.capacity() == initial
+    words.push_str(" long tail 字")
+    assert words.capacity() >= words.as_str().len()
+    assert words.as_str() == "🫐é long tail 字"
+    0i32
+}

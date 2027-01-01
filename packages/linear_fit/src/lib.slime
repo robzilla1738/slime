@@ -1,0 +1,60 @@
+//! Fit y = slope × x + intercept with ordinary least squares in one pass. Provide at least two paired samples with nonconstant x. Returns slope first. Use finite binary64 inputs. Invalid data and arithmetic overflow return errors. Scratch and output buffers may change before an error.
+
+@copy
+pub enum LinearFitError {
+    Overflow,
+    InvalidShape,
+    InvalidInput,
+}
+
+@no_alloc
+fn finite(x: f64) -> bool {
+    (x.to_bits() & 0x7ff0000000000000u64) != 0x7ff0000000000000u64
+}
+
+@no_alloc
+pub fn fit(x: [f64], y: [f64]) -> Result<(f64, f64), LinearFitError> {
+    if x.len() < 2usize || x.len() != y.len() { return Err(.InvalidShape) }
+    // Shift before updating either mean. At large origins, an
+    // unshifted midpoint may round onto the newest observation.
+    let x0 = x[0usize]
+    let y0 = y[0usize]
+    let mut mean_x = 0.0f64
+    let mut mean_y = 0.0f64
+    let mut xx = 0.0f64
+    let mut xy = 0.0f64
+    for i in 0usize..x.len() {
+        if !finite(x[i]) || !finite(y[i]) { return Err(.InvalidInput) }
+        let u = x[i] - x0
+        let v = y[i] - y0
+        let dx = u - mean_x
+        let n = (i+1usize).to_f64()
+        mean_x += dx / n
+        mean_y += (v - mean_y) / n
+        xx += dx * (u - mean_x)
+        xy += dx * (v - mean_y)
+    }
+    if xx <= 0.0f64 { return Err(.InvalidInput) }
+    let slope = xy / xx
+    let intercept = (y0 - slope*x0) + (mean_y - slope*mean_x)
+    if !finite(xx) || !finite(slope) || !finite(intercept) { return Err(.Overflow) }
+    Ok((slope, intercept))
+}
+
+test "example" {
+    let (m,b) = fit([1.0f64,2.0f64], [4.0f64,7.0f64])?
+    assert m == 3.0f64 && b == 1.0f64
+}
+
+test "invalid inputs and bounds" {
+    assert fit([2.0f64,2.0f64], [1.0f64,4.0f64]).is_err()
+    assert fit([1.0f64], [1.0f64,2.0f64]).is_err()
+}
+test "unit spacing survives large coordinate offsets in either direction" {
+    let a = 4503599627370497.0f64
+    let b = 4503599627370498.0f64
+    let (m,c) = fit([a,b],[4.0f64,8.0f64])?
+    let (r,d) = fit([b,a],[8.0f64,4.0f64])?
+    assert m == 4.0f64 && r == m
+    assert c == -18014398509481984.0f64 && d == c
+}

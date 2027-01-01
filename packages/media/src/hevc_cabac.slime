@@ -1,4 +1,4 @@
-//! H.265 (08/2021), clauses 9.3.2 and 9.3.4. Intra-slice probability
+//! H.265 (08/2021), clauses 9.3.2 and 9.3.4. I and P slice probability
 //! initialization (Tables 9-5 to 9-31) and arithmetic transitions (9-52/53).
 use super.cabac.{Arithmetic}
 use super.nal.{Bits}
@@ -7,48 +7,85 @@ pub const SAO_MERGE: usize = 0usize
 pub const SAO_TYPE: usize = 1usize
 pub const SPLIT_CU: usize = 2usize
 pub const BYPASS: usize = 5usize
-pub const PART: usize = 6usize
-pub const PREV: usize = 7usize
-pub const CHROMA: usize = 8usize
-pub const SPLIT_TU: usize = 9usize
-pub const CBF_Y: usize = 12usize
-pub const CBF_C: usize = 14usize
-pub const DELTA_QP: usize = 19usize
-pub const SKIP: usize = 21usize
-pub const LAST_X: usize = 23usize
-pub const LAST_Y: usize = 41usize
-pub const GROUP: usize = 59usize
-pub const SIG: usize = 63usize
-pub const GT1: usize = 105usize
-pub const GT2: usize = 129usize
-const INIT: [u8; 135] = [
-    153u8, 200u8, 139u8, 141u8, 157u8, 154u8, 184u8, 184u8, 63u8, 153u8, 138u8, 138u8,
-    111u8, 141u8, 94u8, 138u8, 182u8, 154u8, 149u8, 154u8, 154u8, 139u8, 139u8, 110u8,
-    110u8, 124u8, 125u8, 140u8, 153u8, 125u8, 127u8, 140u8, 109u8, 111u8, 143u8, 127u8,
-    111u8, 79u8, 108u8, 123u8, 63u8, 110u8, 110u8, 124u8, 125u8, 140u8, 153u8, 125u8,
-    127u8, 140u8, 109u8, 111u8, 143u8, 127u8, 111u8, 79u8, 108u8, 123u8, 63u8, 91u8,
-    171u8, 134u8, 141u8, 111u8, 111u8, 125u8, 110u8, 110u8, 94u8, 124u8, 108u8, 124u8,
-    107u8, 125u8, 141u8, 179u8, 153u8, 125u8, 107u8, 125u8, 141u8, 179u8, 153u8, 125u8,
-    107u8, 125u8, 141u8, 179u8, 153u8, 125u8, 140u8, 139u8, 182u8, 182u8, 152u8, 136u8,
-    152u8, 136u8, 153u8, 136u8, 139u8, 111u8, 136u8, 139u8, 111u8, 140u8, 92u8, 137u8,
-    138u8, 140u8, 152u8, 138u8, 139u8, 153u8, 74u8, 149u8, 92u8, 139u8, 107u8, 122u8,
-    152u8, 140u8, 179u8, 166u8, 182u8, 140u8, 227u8, 122u8, 197u8, 138u8, 153u8, 136u8,
-    167u8, 152u8, 152u8,
+pub const CU_SKIP: usize = 6usize
+pub const PRED_MODE: usize = 9usize
+pub const PART: usize = 10usize
+pub const PREV: usize = 14usize
+pub const CHROMA: usize = 15usize
+pub const ROOT_CBF: usize = 16usize
+pub const MERGE: usize = 17usize
+pub const MERGE_IDX: usize = 18usize
+pub const MVP: usize = 19usize
+pub const SPLIT_TU: usize = 20usize
+pub const CBF_Y: usize = 23usize
+pub const CBF_C: usize = 25usize
+pub const MVD: usize = 30usize
+pub const DELTA_QP: usize = 32usize
+pub const SKIP: usize = 34usize
+pub const LAST_X: usize = 36usize
+pub const LAST_Y: usize = 54usize
+pub const GROUP: usize = 72usize
+pub const SIG: usize = 76usize
+pub const GT1: usize = 118usize
+pub const GT2: usize = 142usize
+
+// Rows indexed by initType, including the alternate initialization for P slices.
+const INIT: [u8; 444] = [
+    153u8, 200u8, 139u8, 141u8, 157u8, 154u8, 154u8, 154u8, 154u8, 154u8, 184u8, 154u8,
+    154u8, 154u8, 184u8, 63u8, 154u8, 154u8, 154u8, 154u8, 153u8, 138u8, 138u8, 111u8,
+    141u8, 94u8, 138u8, 182u8, 154u8, 154u8, 154u8, 154u8, 154u8, 154u8, 139u8, 139u8,
+    110u8, 110u8, 124u8, 125u8, 140u8, 153u8, 125u8, 127u8, 140u8, 109u8, 111u8, 143u8,
+    127u8, 111u8, 79u8, 108u8, 123u8, 63u8, 110u8, 110u8, 124u8, 125u8, 140u8, 153u8,
+    125u8, 127u8, 140u8, 109u8, 111u8, 143u8, 127u8, 111u8, 79u8, 108u8, 123u8, 63u8,
+    91u8, 171u8, 134u8, 141u8, 111u8, 111u8, 125u8, 110u8, 110u8, 94u8, 124u8, 108u8,
+    124u8, 107u8, 125u8, 141u8, 179u8, 153u8, 125u8, 107u8, 125u8, 141u8, 179u8, 153u8,
+    125u8, 107u8, 125u8, 141u8, 179u8, 153u8, 125u8, 140u8, 139u8, 182u8, 182u8, 152u8,
+    136u8, 152u8, 136u8, 153u8, 136u8, 139u8, 111u8, 136u8, 139u8, 111u8, 140u8, 92u8,
+    137u8, 138u8, 140u8, 152u8, 138u8, 139u8, 153u8, 74u8, 149u8, 92u8, 139u8, 107u8,
+    122u8, 152u8, 140u8, 179u8, 166u8, 182u8, 140u8, 227u8, 122u8, 197u8, 138u8, 153u8,
+    136u8, 167u8, 152u8, 152u8,
+    153u8, 185u8, 107u8, 139u8, 126u8, 154u8, 197u8, 185u8, 201u8, 149u8, 154u8, 139u8,
+    154u8, 154u8, 154u8, 152u8, 79u8, 110u8, 122u8, 168u8, 124u8, 138u8, 94u8, 153u8,
+    111u8, 149u8, 107u8, 167u8, 154u8, 154u8, 140u8, 198u8, 154u8, 154u8, 139u8, 139u8,
+    125u8, 110u8, 94u8, 110u8, 95u8, 79u8, 125u8, 111u8, 110u8, 78u8, 110u8, 111u8,
+    111u8, 95u8, 94u8, 108u8, 123u8, 108u8, 125u8, 110u8, 94u8, 110u8, 95u8, 79u8,
+    125u8, 111u8, 110u8, 78u8, 110u8, 111u8, 111u8, 95u8, 94u8, 108u8, 123u8, 108u8,
+    121u8, 140u8, 61u8, 154u8, 155u8, 154u8, 139u8, 153u8, 139u8, 123u8, 123u8, 63u8,
+    153u8, 166u8, 183u8, 140u8, 136u8, 153u8, 154u8, 166u8, 183u8, 140u8, 136u8, 153u8,
+    154u8, 166u8, 183u8, 140u8, 136u8, 153u8, 154u8, 170u8, 153u8, 123u8, 123u8, 107u8,
+    121u8, 107u8, 121u8, 167u8, 151u8, 183u8, 140u8, 151u8, 183u8, 140u8, 154u8, 196u8,
+    196u8, 167u8, 154u8, 152u8, 167u8, 182u8, 182u8, 134u8, 149u8, 136u8, 153u8, 121u8,
+    136u8, 137u8, 169u8, 194u8, 166u8, 167u8, 154u8, 167u8, 137u8, 182u8, 107u8, 167u8,
+    91u8, 122u8, 107u8, 167u8,
+    153u8, 160u8, 107u8, 139u8, 126u8, 154u8, 197u8, 185u8, 201u8, 134u8, 154u8, 139u8,
+    154u8, 154u8, 183u8, 152u8, 79u8, 154u8, 137u8, 168u8, 224u8, 167u8, 122u8, 153u8,
+    111u8, 149u8, 92u8, 167u8, 154u8, 154u8, 169u8, 198u8, 154u8, 154u8, 139u8, 139u8,
+    125u8, 110u8, 124u8, 110u8, 95u8, 94u8, 125u8, 111u8, 111u8, 79u8, 125u8, 126u8,
+    111u8, 111u8, 79u8, 108u8, 123u8, 93u8, 125u8, 110u8, 124u8, 110u8, 95u8, 94u8,
+    125u8, 111u8, 111u8, 79u8, 125u8, 126u8, 111u8, 111u8, 79u8, 108u8, 123u8, 93u8,
+    121u8, 140u8, 61u8, 154u8, 170u8, 154u8, 139u8, 153u8, 139u8, 123u8, 123u8, 63u8,
+    124u8, 166u8, 183u8, 140u8, 136u8, 153u8, 154u8, 166u8, 183u8, 140u8, 136u8, 153u8,
+    154u8, 166u8, 183u8, 140u8, 136u8, 153u8, 154u8, 170u8, 153u8, 138u8, 138u8, 122u8,
+    121u8, 122u8, 121u8, 167u8, 151u8, 183u8, 140u8, 151u8, 183u8, 140u8, 154u8, 196u8,
+    167u8, 167u8, 154u8, 152u8, 167u8, 182u8, 182u8, 134u8, 149u8, 136u8, 153u8, 121u8,
+    136u8, 122u8, 169u8, 208u8, 166u8, 167u8, 154u8, 152u8, 167u8, 182u8, 107u8, 167u8,
+    91u8, 107u8, 107u8, 167u8,
 ]
 
 pub struct Cabac {
     pub bits: Bits,
-    state: [u8; 135],
-    synchronized: [u8; 135],
+    state: [u8; 148],
+    synchronized: [u8; 148],
     engine: Arithmetic,
 }
 
 impl Cabac {
-    pub fn start(take input: Bits, qp: i32) -> Cabac {
-        let mut states = [0u8; 135]
+    pub fn start(take input: Bits, qp: i32, table: usize) -> Cabac {
+        let mut states = [0u8; 148]
         for i in 0usize..states.len() {
-            let m = (INIT[i] / 16u8).to_i32() * 5i32 - 45i32
-            let n = (INIT[i] % 16u8).to_i32() * 8i32 - 16i32
+            let value = INIT[table * 148usize + i]
+            let m = (value / 16u8).to_i32() * 5i32 - 45i32
+            let n = (value % 16u8).to_i32() * 8i32 - 16i32
             let raw = ((m * qp) >> 4u32) + n
             let pre = if raw < 1i32 { 1i32 } else if raw > 126i32 { 126i32 } else { raw }
             states[i] = if pre < 64i32 { (2i32 * (63i32 - pre)).to_u8() }
