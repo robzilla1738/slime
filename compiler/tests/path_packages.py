@@ -69,6 +69,27 @@ path = "{location}"
                                 'missing = { path = "../missing", capabilities = [] }')
         self.check_error(consumer, "E0202")
 
+    def test_no_indirect_imports(self):
+        self.library("unit", "pub fn score() -> i32 { 7i32 }")
+        self.library("rules", "use unit.score\npub fn yes() -> i32 { score() }",
+                     'unit = { path = "../unit", capabilities = [] }')
+        for prefix, expr in (("use unit.score", "score()"), ("", "unit.score()")):
+            self.library("consumer", f"{prefix}\npub fn run() -> i32 {{ {expr} }}",
+                         'rules = { path = "../rules", capabilities = [] }')
+            self.check_error(self.root / "consumer/src/lib.slime", "E0201")
+
+    def test_no_implicit_effects(self):
+        self.library("effects", 'pub fn f() uses { Console } { Console.eprintln("hidden") }')
+        client = self.library("consumer", "use effects.f\npub fn sample() { f() }",
+                              'effects = { path = "../effects", capabilities = [] }')
+        self.check_error(client, "E0202")
+
+    def test_consumers(self):
+        for name in ("audio_graph", "cli_args", "csv_table", "db_postgres", "db_sqlite", "http_head", "wal_frame"):
+            with self.subTest(name=name):
+                tests = native_testing.NativeTesting.compare(self, Path("packages") / name / "src/lib.slime")
+                self.assertTrue(tests)
+
     def test_cycle(self):
         left = self.library("left", "use right.f\npub fn g() -> i32 { f() }",
                             'right = { path = "../right", capabilities = [] }')
