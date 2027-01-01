@@ -1,0 +1,14 @@
+// Reuse both operands across nested calls. The angle is in quadrant III,
+// so reversing arguments or losing the sign changes the interval.
+fn angle(y: f32, x: f32) -> bool {
+    let a = atan2(y, x)
+    let r = sqrt(x * x + y * y)
+    a < -2.49f32 && a > -2.51f32 && r == 5.0f32 &&
+        abs(r * cos(a) - x) < 0.00001f32 && abs(r * sin(a) - y) < 0.00001f32
+}
+
+pub fn main() {
+    println(angle(-3.0f32, -4.0f32))
+    let c = cos(0.0f64)
+    println(floor(-1.125f64) + c + c == 0.0f64)
+}

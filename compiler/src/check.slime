@@ -114,6 +114,76 @@ pub fn is_float_ty(t: str) -> bool {
     t == "f16" || t == "bf16" || t == "f32" || t == "f64"
 }
 
+// Floating intrinsics common to Slime and the C11 math library. Resolve
+// ordinary function declarations first so local and imported names still win.
+pub fn math_arity(name: str) -> u32 {
+    if name == "atan2" || name == "hypot" || name == "pow" { return 2u32 }
+    if name == "abs" || name == "sin" || name == "cos" || name == "tan" ||
+       name == "asin" || name == "acos" || name == "atan" ||
+       name == "log" || name == "log2" || name == "exp" || name == "exp2" ||
+       name == "floor" || name == "ceil" || name == "round" || name == "sqrt" {
+        return 1u32
+    }
+    0u32
+}
+
+fn is_float_vector(t: str) -> bool {
+    t == "vec2" || t == "vec3" || t == "vec4"
+}
+
+fn check_dot(mut ctx: CheckCtx, args: [String], start: u32, end: u32) -> String {
+    if args.len() != 2usize {
+        ctx.diags.push(diag_new("E0309", "dot expects two operands", start, end))
+    } else {
+        let a = args[0usize].as_str()
+        let b = args[1usize].as_str()
+        if (a != "unknown" && !is_float_vector(a)) || (b != "unknown" && !is_float_vector(b)) ||
+           (a != "unknown" && b != "unknown" && a != b) {
+            ctx.diags.push(diag_new("E0301", "dot expects matching floating-point vectors", start, end))
+        }
+    }
+    String.from("f32")
+}
+
+fn check_math(ast: Ast, mut ctx: CheckCtx, eu: usize, args: [String], arity: u32, expected: str) -> String {
+    let start = ast.exprs[eu].start
+    let end = ast.exprs[eu].end
+    if args.len() != arity.to_usize() {
+        ctx.diags.push(diag_new("E0309", "wrong number of math arguments", start, end))
+        return String.from("unknown")
+    }
+    let mut ty = String.from("unknown")
+    let mut i = 0usize
+    while i < args.len() {
+        let a = args[i].as_str()
+        if a != "unknown" && a != "float" {
+            if !(is_float_ty(a) || is_float_vector(a)) ||
+               (ty != "unknown" && ty.as_str() != a) {
+                ctx.diags.push(diag_new("E0301", "expected matching floating operands", start, end))
+                return String.from("unknown")
+            }
+            ty = String.from(a)
+        }
+        i += 1usize
+    }
+    if ty == "unknown" {
+        ty = if is_float_ty(expected) { String.from(expected) } else { String.from("f64") }
+    }
+    i = 0usize
+    while i < args.len() {
+        if args[i] == "float" {
+            if is_vec_ty(ty.as_str()) {
+                ctx.diags.push(diag_new("E0301", "expected matching vector operands", start, end))
+            } else {
+                let arg = ast.call_args[ast.exprs[eu].list_start.to_usize() + i].value
+                set_expr_ty(mut ctx, arg, ty.as_str())
+            }
+        }
+        i += 1usize
+    }
+    ty
+}
+
 pub fn is_num_ty(t: str) -> bool {
     is_int_ty(t) || is_float_ty(t)
 }
@@ -1027,7 +1097,20 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                                 }
                                 ty = ret
                             }
-                            None => {}
+                            None => {
+                                let arity = math_arity(fn_name)
+                                if fn_name == "dot" {
+                                    ty = check_dot(mut ctx, arg_tys.as_slice(), est, een)
+                                } else if fn_name == "abs" && ell == 1u32 && (is_int_ty(arg_tys[0usize].as_str()) || arg_tys[0usize] == "int" || is_vec_ty(arg_tys[0usize].as_str())) {
+                                    ty = arg_tys[0usize].clone()
+                                    if ty == "int" {
+                                        ty = if is_int_ty(expected) { String.from(expected) } else { String.from("i32") }
+                                        set_expr_ty(mut ctx, ast.call_args[els.to_usize()].value, ty.as_str())
+                                    }
+                                } else if arity > 0u32 {
+                                    ty = check_math(ast, mut ctx, eu, arg_tys.as_slice(), arity, expected)
+                                }
+                            }
                         }
                     }
                 }

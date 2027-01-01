@@ -344,6 +344,7 @@ pub fn main() uses { Process, Fs, Console } {
         push_arg_nul(mut args_nul, "-x")
         push_arg_nul(mut args_nul, "c")
         push_arg_nul(mut args_nul, c_path.as_str())
+        push_arg_nul(mut args_nul, "-lm")
         push_arg_nul(mut args_nul, "-o")
         push_arg_nul(mut args_nul, out_path.as_str())
         let cc = match Process.env("SLIMEC_CC") {
