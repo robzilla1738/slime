@@ -24,7 +24,8 @@ def check(cli, folder, source, count):
     compare(cli, path, "av1-ivf")
     output = folder / "out.raw"
     before = output.read_bytes()
-    assert len(before) == 176 * 112 * 3 // 2 * count
+    width, height = map(int, re.search(r"s=(\d+)x(\d+)", source).groups())
+    assert len(before) == width * height * 3 // 2 * count
     # A shown key frame is not showable again. The final bit terminates
     # an otherwise well-formed show-existing header that selects slot 0.
     raw.write_bytes(raw.read_bytes() + bytes([0x12, 0, 0x1a, 1, 0x88]))
@@ -40,3 +41,6 @@ if __name__ == "__main__":
         check(cli, folder, "testsrc2=s=176x112:r=24", 1)
         check(cli, folder, "color=blue:s=176x112:r=24", 17)
         check(cli, folder, "testsrc2=s=176x112:r=24", 17)
+        check(cli, folder, "testsrc2=s=176x112:r=24", 9)
+        check(cli, folder, "testsrc2=s=320x176:r=30", 17)
+        check(cli, folder, "testsrc=s=160x96,scroll=h=0.015:v=0.011", 17)
