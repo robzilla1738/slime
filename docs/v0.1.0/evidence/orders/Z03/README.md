@@ -2768,3 +2768,40 @@ Relative to c2e39e08, binary grew from 1,019,016 to 1,019,224 bytes,
 C from 2,709,787 to 2,722,564 bytes. Signed 128-bit operations,
 manifest dependency loading, remaining package parity and guarded
 performance qualification remain open.
+
+## Indentation-sensitive expressions
+
+Proof 7638f92d, repair eaf57008. Darwin 27.3.1 arm64, Clang 23.1.8,
+Python 3.15.3 and the Rust Slime 0.0.10 release seed. Before repair the
+two self-hosted engines returned 50 and -20 for multiline subtraction
+where the Rust compiler produced 40 and -33. A tab-indented expression
+gave 20 instead of 19. Equal-indent negative tails passed before repair.
+
+```sh
+"$TABLE_SEED" check compiler/src/main.slime
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/line/$d; done
+root=target/z03/line
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/leading_operators.py
+```
+
+All five checks pass, including eight real test bodies across convex_hull,
+line_reduce, polygon_simple and datetime_tz in VM and native execution.
+The parser indexes indentation changes once per source and compares
+the prospective continuation to the left operand. Tabs advance to the
+next multiple of four. This includes ambiguity between leading minus
+and negation, and between logical OR and a parameterless closure.
+Other parser parity and package dependency loading remain open. Seed,
+stage two and stage three builds took 17.00, 5.99 and 5.56 s, with
+identical last two outputs. Relative to 95b3ae4c the compiler binary
+is unchanged at 1,019,224 bytes and C grew from 2,722,564 to 2,728,483
+bytes. Guarded size and performance qualification remain separate.
