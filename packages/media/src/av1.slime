@@ -2352,7 +2352,7 @@ impl Entropy {
             let mode = if header.warped && !header.integer && samples.count > 0usize {
                 self.symbol(data, table, 3usize)
             } else { flag_value(self.video_flag(data, USE_OBMC, id)) }
-            if mode == 1usize { return Err(media_err(.UnsupportedFeature, self.pos / 8usize, 2035u32)) }
+            mv.overlap = mode == 1usize
             if mode == 2usize { warped = true; model = samples.fit() }
         }
         if !skip && mv.second != 0u8 && (seq.tools & 20usize) != 0usize {
@@ -2412,6 +2412,73 @@ fn predicted(src: Av1Still, p: usize, mv: Motion, second: bool,
     let fx = filter_offset(mv.filters[1usize], w, dx)
     let fy = filter_offset(mv.filters[0usize], h, dy)
     convolve(src.pixels.as_slice(), base, width, height, sx, sy, fx, fy)
+}
+
+// AV1 §7.11.3.9–10. The masks have lengths 2, 4, 8, 16 and 32.
+// For length n, the preceding masks occupy n - 2 entries.
+const OVERLAP_WEIGHTS: [u8; 62] = [
+    45u8, 64u8,
+    39u8, 50u8, 59u8, 64u8,
+    36u8, 42u8, 48u8, 53u8, 57u8, 61u8, 64u8, 64u8,
+    34u8, 37u8, 40u8, 43u8, 46u8, 49u8, 52u8, 54u8,
+    56u8, 58u8, 60u8, 61u8, 64u8, 64u8, 64u8, 64u8,
+    33u8, 35u8, 36u8, 38u8, 40u8, 41u8, 43u8, 44u8,
+    45u8, 47u8, 48u8, 50u8, 51u8, 52u8, 53u8, 55u8,
+    56u8, 57u8, 58u8, 59u8, 60u8, 60u8, 61u8, 62u8,
+    64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8,
+]
+
+impl Plane {
+    fn blend_edge(mut self, src: Av1Still, neighbor: Motion, x: usize, y: usize,
+                  w: usize, h: usize, p: usize, above: bool) {
+        let stride = self.width * 4usize
+        let offset = (if above { h } else { w }) - 2usize
+        for j in y..min(y + h, self.height * 4usize) {
+            for i in x..min(x + w, stride) {
+                let weight = OVERLAP_WEIGHTS[offset + (if above { j - y } else { i - x })].to_i32()
+                if weight == 64i32 { continue }
+                let pred = predicted(src, p, neighbor, false, w, h, i, j)
+                let sample = clip((pred + 1024i32) >> 11u32)
+                let at = j * stride + i
+                let sum = weight * self.pixels[at].to_i32() + (64i32 - weight) * sample
+                self.pixels[at] = ((sum + 32i32) >> 6u32).to_u8()
+            }
+        }
+    }
+
+    fn overlap_edges(mut self, frames: [Av1Still], indices: [usize; 7], field: Field,
+                     mv: Motion, x: usize, y: usize, p: usize, sub: usize) {
+        let bw = mv.w.to_usize()
+        let bh = mv.h.to_usize()
+        for pass in 0usize..2usize {
+            // A corner receives the above prediction first, then the left.
+            let above = pass == 0usize
+            if above && (y == 0usize || block_id(bw / sub, bh / sub) < 3usize) { continue }
+            if !above && x == 0usize { continue }
+            let length = if above { bw } else { bh }
+            let limit = min(4usize, log2_size(length))
+            let span = if above { self.width * sub - x } else { self.height * sub - y }
+            let mut count = 0usize
+            let mut step = 0usize
+            while count < limit && step < min(span, length) {
+                let a = if above { x + step } else { x }
+                let b = if above { y } else { y + step }
+                let neighbor = if above { field.at(a + 1usize, b - 1usize) }
+                               else { field.at(a - 1usize, b + 1usize) }
+                let n = if above { neighbor.w.to_usize() } else { neighbor.h.to_usize() }
+                let width = min(16usize, max(2usize, n))
+                step += width
+                if neighbor.reference == 0u8 { continue }
+                count += 1usize
+                let along = min(length, width) * 4usize / sub
+                let depth = min(32usize, (if above { bh } else { bw }) * 2usize) / sub
+                let src = indices[neighbor.reference.to_usize() - 1usize]
+                let w = if above { along } else { depth }
+                let h = if above { depth } else { along }
+                self.blend_edge(frames[src], neighbor, a * 4usize / sub, b * 4usize / sub, w, h, p, above)
+            }
+        }
+    }
 }
 
 fn subsample_mask(mask: [u8], x: usize, y: usize, w: usize, sub: usize) -> i32 {
@@ -2830,6 +2897,13 @@ impl Tile {
                 let (mv, model) = self.r.vector(data, self.motion, self.seq, self.header, x, y, bw, bh, a, l, skip)?
                 self.motion.record(x, y, mv)
                 self.video_prediction(frames, mv, model, x, y, chroma)
+                if mv.overlap {
+                    self.y.overlap_edges(frames, self.header.indices, self.motion, mv, x, y, 0usize, 1usize)
+                    if chroma {
+                        self.u.overlap_edges(frames, self.header.indices, self.motion, mv, x, y, 1usize, sub)
+                        self.v.overlap_edges(frames, self.header.indices, self.motion, mv, x, y, 2usize, sub)
+                    }
+                }
                 ctx.copied = true
                 return self.predicted_residual(data, x, y, bw, bh, chroma, ctx)
             }
