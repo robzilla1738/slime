@@ -417,6 +417,24 @@ pub(crate) fn marshal_value_with_cols(
     register_table: &mut impl FnMut(&slime_vm::TableInstance) -> Result<u64, TrapCode>,
     register_columns: &mut impl FnMut(&Type, &slime_vm::ColumnsInstance) -> Result<u64, TrapCode>,
 ) -> Result<(), TrapCode> {
+    marshal_fields(module, ty, val, dst, register_table, register_columns, false)
+}
+
+/// Program-owned rows store nested collections as opaque handles, never
+/// cloned VM buffers. Keep the handle representation private to JIT rows.
+pub(crate) fn encode_row(module: &Module, ty: &Type, val: &Value, dst: &mut [u8]) -> Result<(), TrapCode> {
+    marshal_fields(module, ty, val, dst, &mut |_| Err(TrapCode::Panic), &mut |_, _| Err(TrapCode::Panic), true)
+}
+
+fn marshal_fields(
+    module: &Module,
+    ty: &Type,
+    val: &Value,
+    dst: &mut [u8],
+    register_table: &mut impl FnMut(&slime_vm::TableInstance) -> Result<u64, TrapCode>,
+    register_columns: &mut impl FnMut(&Type, &slime_vm::ColumnsInstance) -> Result<u64, TrapCode>,
+    handles: bool,
+) -> Result<(), TrapCode> {
     match (ty, val) {
         (Type::Unit, Value::Unit) => Ok(()),
         (Type::Bool, Value::Bool(b)) => write_slice(dst, 0, &[u8::from(*b)]).map_err(|_| TrapCode::Panic),
@@ -441,6 +459,10 @@ pub(crate) fn marshal_value_with_cols(
         }
         (Type::Func(_), Value::Func(fid)) => {
             write_slice(dst, 0, &(fid.0 as u64).to_ne_bytes()).map_err(|_| TrapCode::Panic)
+        }
+        (Type::Table(_) | Type::Columns(_), Value::U64(id)) if handles => {
+            dst.fill(0);
+            write_slice(dst, 0, &id.to_ne_bytes()).map_err(|_| TrapCode::Panic)
         }
         (Type::Table(_), Value::Table(tbl)) => {
             dst.fill(0);
@@ -468,7 +490,7 @@ pub(crate) fn marshal_value_with_cols(
                 let start = fl.offset as usize;
                 let end = start + fl.size as usize;
                 let slice = dst.get_mut(start..end).ok_or(TrapCode::Panic)?;
-                marshal_value_with_cols(module, &fd.ty, fv, slice, register_table, register_columns)?;
+                marshal_fields(module, &fd.ty, fv, slice, register_table, register_columns, handles)?;
             }
             Ok(())
         }
@@ -491,7 +513,7 @@ pub(crate) fn marshal_value_with_cols(
                 let start = off as usize;
                 let end = start + psize;
                 let slice = dst.get_mut(start..end).ok_or(TrapCode::Panic)?;
-                marshal_value_with_cols(module, pty, pv, slice, register_table, register_columns)?;
+                marshal_fields(module, pty, pv, slice, register_table, register_columns, handles)?;
             }
             Ok(())
         }
@@ -504,7 +526,7 @@ pub(crate) fn marshal_value_with_cols(
                 let start = off as usize;
                 let end = start + s as usize;
                 let slice = dst.get_mut(start..end).ok_or(TrapCode::Panic)?;
-                marshal_value_with_cols(module, ety, ev, slice, register_table, register_columns)?;
+                marshal_fields(module, ety, ev, slice, register_table, register_columns, handles)?;
                 off = off.checked_add(s).ok_or(TrapCode::OutOfMemory)?;
             }
             Ok(())
@@ -517,7 +539,7 @@ pub(crate) fn marshal_value_with_cols(
                 let start = i * stride;
                 let end = start + esize;
                 let slice = dst.get_mut(start..end).ok_or(TrapCode::Panic)?;
-                marshal_value_with_cols(module, elem, ev, slice, register_table, register_columns)?;
+                marshal_fields(module, elem, ev, slice, register_table, register_columns, handles)?;
             }
             Ok(())
         }
@@ -554,6 +576,24 @@ pub(crate) fn unmarshal_value_with_slices(
     fetch_columns: &impl Fn(u64) -> Option<slime_vm::ColumnsInstance>,
     fetch_slice: &impl Fn(u64, u64) -> Option<Value>,
 ) -> Result<Value, TrapCode> {
+    decode_fields(module, ty, src, &|id| fetch_table(id).map(Value::Table),
+        &|id| fetch_columns(id).map(Value::Columns), fetch_slice)
+}
+
+/// Decode the shallow ABI representation; backing storage stays registered
+/// with the same host until moved out, compacted away, or dropped.
+pub(crate) fn decode_row(module: &Module, ty: &Type, src: &[u8]) -> Result<Value, TrapCode> {
+    decode_fields(module, ty, src, &|id| Some(Value::U64(id)), &|id| Some(Value::U64(id)), &|_, _| None)
+}
+
+fn decode_fields(
+    module: &Module,
+    ty: &Type,
+    src: &[u8],
+    fetch_table: &impl Fn(u64) -> Option<Value>,
+    fetch_columns: &impl Fn(u64) -> Option<Value>,
+    fetch_slice: &impl Fn(u64, u64) -> Option<Value>,
+) -> Result<Value, TrapCode> {
     match ty {
         Type::Unit => Ok(Value::Unit),
         Type::Bool => Ok(Value::Bool(*src.first().ok_or(TrapCode::Panic)? != 0)),
@@ -588,16 +628,8 @@ pub(crate) fn unmarshal_value_with_slices(
             gen: read_u32(src, 8)?,
         })),
         Type::Func(_) => Ok(Value::Func(FuncId(read_u64(src, 0)? as u32))),
-        Type::Table(_) => {
-            let id = read_u64(src, 0)?;
-            let tbl = fetch_table(id).ok_or(TrapCode::StaleHandle)?;
-            Ok(Value::Table(tbl))
-        }
-        Type::Columns(_) => {
-            let id = read_u64(src, 0)?;
-            let cols = fetch_columns(id).ok_or(TrapCode::StaleHandle)?;
-            Ok(Value::Columns(cols))
-        }
+        Type::Table(_) => fetch_table(read_u64(src, 0)?).ok_or(TrapCode::StaleHandle),
+        Type::Columns(_) => fetch_columns(read_u64(src, 0)?).ok_or(TrapCode::StaleHandle),
         Type::Struct(sid) => {
             let def = module.structs.get(sid.index()).ok_or(TrapCode::Panic)?;
             let layout = compute_struct_layout(module, *sid, LayoutRule::Abi).ok_or(TrapCode::Panic)?;
@@ -606,7 +638,7 @@ pub(crate) fn unmarshal_value_with_slices(
                 let start = fl.offset as usize;
                 let end = start + fl.size as usize;
                 let slice = src.get(start..end).ok_or(TrapCode::Panic)?;
-                fields.push(unmarshal_value_with_slices(module, &fd.ty, slice, fetch_table, fetch_columns, fetch_slice)?);
+                fields.push(decode_fields(module, &fd.ty, slice, fetch_table, fetch_columns, fetch_slice)?);
             }
             Ok(Value::Struct { id: *sid, fields })
         }
@@ -628,7 +660,7 @@ pub(crate) fn unmarshal_value_with_slices(
                 let start = off as usize;
                 let end = start + psize;
                 let slice = src.get(start..end).ok_or(TrapCode::Panic)?;
-                payload.push(unmarshal_value_with_slices(module, pty, slice, fetch_table, fetch_columns, fetch_slice)?);
+                payload.push(decode_fields(module, pty, slice, fetch_table, fetch_columns, fetch_slice)?);
             }
             Ok(Value::Enum {
                 id: *eid,
@@ -645,7 +677,7 @@ pub(crate) fn unmarshal_value_with_slices(
                 let start = off as usize;
                 let end = start + s as usize;
                 let slice = src.get(start..end).ok_or(TrapCode::Panic)?;
-                vals.push(unmarshal_value_with_slices(module, ety, slice, fetch_table, fetch_columns, fetch_slice)?);
+                vals.push(decode_fields(module, ety, slice, fetch_table, fetch_columns, fetch_slice)?);
                 off = off.checked_add(s).ok_or(TrapCode::OutOfMemory)?;
             }
             Ok(Value::Tuple(vals))
@@ -658,7 +690,7 @@ pub(crate) fn unmarshal_value_with_slices(
                 let start = i * stride;
                 let end = start + esize;
                 let slice = src.get(start..end).ok_or(TrapCode::Panic)?;
-                vals.push(unmarshal_value_with_slices(module, elem, slice, fetch_table, fetch_columns, fetch_slice)?);
+                vals.push(decode_fields(module, elem, slice, fetch_table, fetch_columns, fetch_slice)?);
             }
             Ok(Value::Array(vals))
         }

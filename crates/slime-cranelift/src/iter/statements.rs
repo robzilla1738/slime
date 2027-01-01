@@ -77,13 +77,13 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let (h_addr, _) = self.eval_operand_temp(handle, *span)?;
                 let (dst_addr, dst_ty) = self.compute_place_addr(dst, *span)?;
                 let dlen = self.builder.ins().iconst(types::I32, type_size_abi(self.module, &dst_ty)? as i64);
-                let get_call = self.runtime_call(
-                    Helper::TableGet,
-                    &[self.ctx_ptr, tbl_handle, h_addr, dst_addr, dlen],
+                let swap_flag = self.builder.ins().iconst(types::I32, i64::from(*swap));
+                let take = self.runtime_call(
+                    Helper::TableTake,
+                    &[self.ctx_ptr, tbl_handle, h_addr, dst_addr, dlen, swap_flag],
                 )?;
-                let status = self.builder.inst_results(get_call)[0];
+                let status = self.builder.inst_results(take)[0];
                 self.emit_check_status(status, *span)?;
-                self.lower_table_remove(*swap, table, handle, None, *span)?;
                 Ok(false)
             }
 

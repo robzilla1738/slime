@@ -77,6 +77,7 @@ runtime_api! {
     TableHandleAt => table_handle_at(ptr, I64, I32, ptr) -> I32,
     TableSet => table_set(ptr, I64, ptr, ptr, I32) -> I32,
     TableSetAt => table_set_at(ptr, I64, I32, ptr, I32) -> I32,
+    TableTake => table_take(ptr, I64, ptr, ptr, I32, I32) -> I32,
     TableRemove => table_remove(ptr, I64, ptr, ptr) -> I32,
     TableSwapRemove => table_swap_remove(ptr, I64, ptr, ptr) -> I32,
     TableRetainMut => table_retain_mut(ptr, I64, I32, ptr, I32) -> I32,

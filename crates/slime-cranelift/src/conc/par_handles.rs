@@ -330,6 +330,11 @@ pub(super) fn prepare_par_handles(
                     }
                     pool.pending_buffers.insert(id, buf);
                 } else if let Some(tbl) = host.tables.remove(&id) {
+                    if let Err(code) = tbl.owned_handles(&host.module, 0..tbl.instance.len(), &mut pending) {
+                        host.tables.insert(id, tbl);
+                        restore_pending(host, &mut pool);
+                        return Err(code as u32);
+                    }
                     host.memory_budget.release(tbl.charged_bytes);
                     host.drop_pending_for(id, None);
                     if let Some(cid) = host.collection_trace.as_mut().and_then(|t| t.take_owner(handle)) {
@@ -443,6 +448,11 @@ pub(super) fn attach_par_child(
                     }
                     child.buffers.insert(id, buf);
                 } else if let Some(tbl) = pool.pending_tables.remove(&id) {
+                    if let Err(code) = tbl.owned_handles(&child.module, 0..tbl.instance.len(), &mut pending) {
+                        pool.pending_tables.insert(id, tbl);
+                        rollback_child_to_pool(&mut pool, child);
+                        return Err(code as u32);
+                    }
                     if let Some(cid) = pool.pending_owners.remove(&handle) {
                         if let Some(trace) = &mut child.collection_trace {
                             trace.insert_owner(handle, cid);
@@ -502,7 +512,10 @@ pub(super) fn merge_par_child(
                         first_err.get_or_insert(code as u32);
                     }
                     live.push(handle);
-                } else if child.tables.contains_key(&id) {
+                } else if let Some(tbl) = child.tables.get(&id) {
+                    if let Err(code) = tbl.owned_handles(&child.module, 0..tbl.instance.len(), &mut pending) {
+                        first_err.get_or_insert(code as u32);
+                    }
                     live.push(handle);
                 } else {
                     first_err.get_or_insert(TrapCode::StaleHandle as u32);
@@ -583,6 +596,11 @@ pub(super) fn merge_par_child(
                         }
                         pool.returned_buffers.insert(new_id, buf);
                     } else if let Some(mut tbl) = child.tables.remove(&old_id) {
+                        if has_remap {
+                            if let Err(code) = tbl.remap_handles(&child.module, &remap) {
+                                first_err.get_or_insert(code as u32);
+                            }
+                        }
                         tbl.instance.arena_id = new_id as u32;
                         if let Some(cid) = child.collection_trace.as_mut().and_then(|t| t.take_owner(old_handle)) {
                             pool.returned_owners.insert(new_handle, cid);

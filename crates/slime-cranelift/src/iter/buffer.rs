@@ -7,7 +7,7 @@ use slime_mir::{Module, TrapCode, Type};
 use slime_vm::TableInstance;
 
 use crate::layout::{
-    array_elem_stride, marshal_value_with_cols,
+    array_elem_stride, decode_row, encode_row, marshal_value_with_cols, type_contains_table, type_size_abi,
     unmarshal_value_with_cols, CollectionHandle,
 };
 use crate::shadow::{
@@ -398,7 +398,21 @@ pub(crate) fn fetch_table_with_cols(
             )
             .ok();
     }
-    tables.get(&id).map(|t| t.instance.clone())
+    let table = tables.get(&id)?;
+    let mut result = table.instance.clone();
+    if type_contains_table(module, &table.elem_ty) {
+        let mut row = vec![0; type_size_abi(module, &table.elem_ty).ok()? as usize];
+        for i in 0..result.len() as usize {
+            encode_row(module, &table.elem_ty, &result.read_row(i), &mut row).ok()?;
+            let value = unmarshal_value_with_cols(
+                module, &table.elem_ty, &row,
+                &|nested| fetch_table_with_cols(module, nested, buffers, tables, columns),
+                &|nested| columns.get(&nested).map(|c| c.instance.clone()),
+            ).ok()?;
+            result.write_row(i, value).ok()?;
+        }
+    }
+    Some(result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -415,43 +429,35 @@ pub(crate) fn insert_buffer_tree(
     shadow: &mut ShadowVerifier,
 ) -> Result<(), TrapCode> {
     let mut pending = vec![(id, tbl, elem_ty)];
-    while let Some((cur_id, cur_tbl, cur_ty)) = pending.pop() {
+    while let Some((cur_id, mut cur_tbl, cur_ty)) = pending.pop() {
+        let mut reg_table = |nested: &TableInstance| {
+            let (_, _, ty) = table_elem_ty_for_id(module, nested.table_id)?;
+            let id = *next_table_handle;
+            *next_table_handle += 1;
+            pending.push((id, nested.clone(), ty));
+            Ok(id)
+        };
+        let mut reg_columns = |elem: &Type, nested: &slime_vm::ColumnsInstance| {
+            let id = *next_columns_handle;
+            *next_columns_handle += 1;
+            columns.insert(id, HostColumns::new(module, nested.clone(), elem.clone()));
+            Ok(id)
+        };
         if is_buffer(module, cur_tbl.table_id) {
-            let mut new_nested = Vec::new();
-            let mut new_cols = Vec::new();
             let buf = Buffer::from_host_with_cols(
-                module,
-                &cur_tbl,
-                cur_ty,
-                shadow,
-                &mut |nt| {
-                    let (_, _, nt_ty) = table_elem_ty_for_id(module, nt.table_id)?;
-                    let nid = *next_table_handle;
-                    *next_table_handle += 1;
-                    new_nested.push((nid, nt.clone(), nt_ty));
-                    Ok(nid)
-                },
-                &mut |et, c| {
-                    let cid = *next_columns_handle;
-                    *next_columns_handle += 1;
-                    new_cols.push((cid, c.clone(), et.clone()));
-                    Ok(cid)
-                },
+                module, &cur_tbl, cur_ty, shadow, &mut reg_table, &mut reg_columns,
             )?;
             buffers.insert(cur_id, buf);
-            for (cid, nc, n_et) in new_cols {
-                columns.insert(cid, HostColumns::new(module, nc, n_et));
-            }
-            pending.extend(new_nested);
         } else {
-            tables.insert(
-                cur_id,
-                HostTable {
-                    instance: cur_tbl,
-                    elem_ty: cur_ty,
-                    charged_bytes: 0,
-                },
-            );
+            if type_contains_table(module, &cur_ty) {
+                let mut row = vec![0; type_size_abi(module, &cur_ty).map_err(|_| TrapCode::Panic)? as usize];
+                for i in 0..cur_tbl.len() as usize {
+                    marshal_value_with_cols(module, &cur_ty, &cur_tbl.read_row(i), &mut row,
+                        &mut reg_table, &mut reg_columns)?;
+                    cur_tbl.write_row(i, decode_row(module, &cur_ty, &row)?)?;
+                }
+            }
+            tables.insert(cur_id, HostTable { instance: cur_tbl, elem_ty: cur_ty, charged_bytes: 0 });
         }
     }
     Ok(())
