@@ -1,0 +1,50 @@
+//! Estimate a random-walk state from scalar measurements. Pass initial mean, initial variance, process variance per step and measurement variance. Variances must be nonnegative and measurement variance positive. Write one posterior mean per measurement and return the final posterior variance. Use finite binary64 inputs. Invalid data and arithmetic overflow return errors. Scratch and output buffers may change before an error.
+
+@copy
+pub enum KalmanScalarError {
+    Overflow,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn finite(x: f64) -> bool {
+    (x.to_bits() & 0x7ff0000000000000u64) != 0x7ff0000000000000u64
+}
+
+@no_alloc
+pub fn filter_series(data: [f64], initial: f64, variance: f64, process: f64, noise: f64, mut out: [f64]) -> Result<f64, KalmanScalarError> {
+    if out.len() < data.len() { return Err(.Capacity) }
+    if !finite(initial) || !finite(variance) || !finite(process) || !finite(noise) ||
+        variance < 0.0f64 || process < 0.0f64 || noise <= 0.0f64 { return Err(.InvalidInput) }
+    let mut mean = initial
+    let mut v = variance
+    for i in 0usize..data.len() {
+        if !finite(data[i]) { return Err(.InvalidInput) }
+        let prior = v+process
+        if !finite(prior) { return Err(.Overflow) }
+        // Scale both weights without forming a potentially overflowing sum.
+        let scale = max(prior,noise)
+        let p = prior/scale
+        let r = noise/scale
+        let gain = p/(p+r)
+        let retain = r/(p+r)
+        mean = retain*mean + gain*data[i]
+        v = if prior < noise { retain*prior } else { gain*noise }
+        if !finite(mean) { return Err(.Overflow) }
+        out[i] = mean
+    }
+    Ok(v)
+}
+
+test "example" {
+    let mut out = [0.0f64; 1]
+    let v = filter_series([6.0f64],2.0f64,1.0f64,0.0f64,1.0f64,mut out)?
+    assert v == 0.5f64 && out[0usize] == 4.0f64
+}
+
+test "invalid inputs and bounds" {
+    let mut out = [0.0f64; 1]
+    assert filter_series([1.0f64],0.0f64,0.0f64,0.0f64,0.0f64,mut out).is_err()
+    assert filter_series([1.0f64],0.0f64,1.0e300f64,0.0f64,1.0f64,mut out)? == 1.0f64
+}

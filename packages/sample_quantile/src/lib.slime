@@ -1,0 +1,70 @@
+//! Find an inclusive sample quantile (type 7) by linear interpolation of order statistics. Pass a nonempty sample, a probability in [0,1] and scratch space for the full sample. The input remains unchanged. Scratch receives the sorted values. Use finite binary64 inputs. Invalid data and arithmetic overflow return errors. Scratch and output buffers may change before an error.
+
+@copy
+pub enum SampleQuantileError {
+    Overflow,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn finite(x: f64) -> bool {
+    (x.to_bits() & 0x7ff0000000000000u64) != 0x7ff0000000000000u64
+}
+
+@no_alloc
+fn sift(mut data: [f64], start: usize, end: usize) {
+    let mut i = start
+    while i < end / 2usize {
+        let mut j = i*2usize + 1usize
+        if j+1usize < end && data[j+1usize] > data[j] { j += 1usize }
+        if data[i] >= data[j] { break }
+        let t = data[i]
+        data[i] = data[j]
+        data[j] = t
+        i = j
+    }
+}
+
+@no_alloc
+pub fn quantile(data: [f64], probability: f64, mut work: [f64]) -> Result<f64, SampleQuantileError> {
+    let n = data.len()
+    if n == 0usize || !finite(probability) || probability < 0.0f64 || probability > 1.0f64 { return Err(.InvalidInput) }
+    if work.len() < n { return Err(.Capacity) }
+    for i in 0usize..n {
+        if !finite(data[i]) { return Err(.InvalidInput) }
+        work[i] = data[i]
+    }
+    let mut k = n / 2usize
+    while k > 0usize {
+        k -= 1usize
+        sift(mut work,k,n)
+    }
+    let mut end = n
+    while end > 1usize {
+        end -= 1usize
+        let top = work[0usize]
+        work[0usize] = work[end]
+        work[end] = top
+        sift(mut work,0usize,end)
+    }
+    let pos = probability * (n-1usize).to_f64()
+    let index = pos.trunc_i64().to_usize()
+    if index >= n-1usize { return Ok(work[n-1usize]) }
+    let t = pos-index.to_f64()
+    let value = work[index]*(1.0f64-t) + work[index+1usize]*t
+    if !finite(value) { return Err(.Overflow) }
+    Ok(value)
+}
+
+test "example" {
+    let mut work = [0.0f64; 4]
+    assert quantile([8.0f64,0.0f64,4.0f64,12.0f64],0.75f64,mut work)? == 9.0f64
+}
+
+test "invalid inputs and bounds" {
+    let mut work = [0.0f64; 2]
+    assert quantile([2.0f64],-0.01f64,mut work).is_err()
+    assert quantile([2.0f64],1.0f64,mut work)? == 2.0f64
+    assert quantile([2.0f64,0.0f64,1.0f64],0.2f64,mut work).is_err()
+}
