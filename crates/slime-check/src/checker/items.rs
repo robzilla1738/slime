@@ -699,6 +699,32 @@ impl Checker<'_> {
                     self.reject_t10_in_restricted_fn(&init_ty, init.span);
                     init_ty
                 };
+                // A local `mut [T]` range borrows the backing elements directly.
+                // Keep the loan on the initializer, and type the binding like
+                // the mutable slice produced by as_mut_slice().
+                let final_ty = match (&init.kind, final_ty) {
+                    (HirExprKind::Index { base, index }, Ty::MutView(inner))
+                        if matches!(index.kind, HirExprKind::Range { .. }) && matches!(*inner, Ty::Slice(_)) =>
+                    {
+                        if !*is_mut {
+                            self.diagnostics.push(Diagnostic::error("exclusive slice requires a mutable binding")
+                                .with_code("E0405").with_primary(pattern.span, "use `let mut` for an exclusive range"));
+                        }
+                        if let Some(root) = self.place_root_local(base).filter(|id|
+                            !self.is_shared_view(base) && self.hir.local(*id).is_some_and(|l| l.is_mut)
+                            && !matches!(self.local_types.get(id), Some(Ty::View(_)))
+                        ) {
+                            self.mut_access_exprs.insert(base.id);
+                            self.invalidate_place_views(root, base, None, init.span);
+                        } else {
+                            self.diagnostics.push(Diagnostic::error("exclusive range requires mutable backing storage")
+                                .with_code("E0405").with_primary(base.span, "cannot borrow this buffer mutably"));
+                        }
+                        self.expr_types.insert(init.id, Ty::MutView(inner.clone()));
+                        *inner
+                    }
+                    (_, ty) => ty,
+                };
                 if matches!(
                     self.tctx.resolve(&final_ty),
                     Ty::ComptimeField | Ty::ComptimeVariant
@@ -926,6 +952,14 @@ impl Checker<'_> {
                 };
                 let is_shift = matches!(op, AssignOp::ShlAssign | AssignOp::ShrAssign);
                 let v_ty = self.check_binary_rhs(op_to_bin(*op), &t_ty, value);
+                if matches!(t_ty, Ty::Slice(_))
+                    && rebind.is_some_and(|id| !self.is_shared_binding(id) && self.borrowed_views.contains_key(&id))
+                    && (self.is_shared_view(value)
+                        || self.place_root_local(value).is_some_and(|id| self.hir.local(id).is_some_and(|l| !l.is_mut)))
+                {
+                    self.diagnostics.push(Diagnostic::error("cannot replace an exclusive slice with shared storage")
+                        .with_code("E0405").with_primary(value.span, "read-only slice"));
+                }
                 if *op == AssignOp::Assign {
                     self.record_move(value, &t_ty);
                 }

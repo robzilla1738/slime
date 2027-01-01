@@ -219,6 +219,9 @@ pub struct CheckResult {
 }
 
 fn exclusive_slice_init(hir: &HirModule, types: &HirIdMap<Ty>, expr: &HirExpr) -> bool {
+    if matches!(&expr.kind, HirExprKind::Index { index, .. } if matches!(index.kind, HirExprKind::Range { .. })) {
+        return matches!(types.get(&expr.id), Some(Ty::MutView(inner)) if matches!(**inner, Ty::Slice(_)));
+    }
     let HirExprKind::MethodCall { base, method, .. } = &expr.kind else { return false };
     method == "as_mut_slice"
         && views::collection_return_loan(hir, types, base, method, types.get(&expr.id)) == Some(true)
