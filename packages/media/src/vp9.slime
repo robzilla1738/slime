@@ -81,7 +81,7 @@ struct Stream {
     slots: [usize; 8],
     deltas: [i32; 6],
     contexts: Vec<Model>,
-    usable: [bool; 4],
+    previous_key: bool,
     previous: Field,
     pixels: Vec<u8>,
 }
@@ -90,7 +90,7 @@ fn stream(width: usize, height: usize) -> Stream {
     let mut contexts: Vec<Model> = Vec.new()
     for i in 0usize..4usize { contexts.push(Model.defaults()) }
     Stream { width: width, height: height, slots: [0usize; 8], deltas: DEFAULT_DELTA,
-             contexts: contexts, usable: [true; 4], previous: Field.new(0usize, 0usize), pixels: Vec.new() }
+             contexts: contexts, previous_key: true, previous: Field.new(0usize, 0usize), pixels: Vec.new() }
 }
 
 fn header(data: [u8], limits: MediaLimits, state: Stream) -> Result<Header, MediaError> {
@@ -446,7 +446,7 @@ impl Picture {
                     }
                 }
             }
-            uv = r.chroma(data, self.hdr.key, modes[3usize])
+            uv = r.chroma(data, self.model, self.hdr.key, modes[3usize])
         }
         self.field.store(reg, motion)
         let block = Block { motion: motion, x: x, y: y, w: w, h: h, tx: tx, skip: skip, modes: modes, uv: uv, tile_x: start }
@@ -494,8 +494,8 @@ impl Picture {
         Ok(())
     }
 
-    fn tile(mut self, state: Stream, data: [u8], i: usize, j: usize) -> Result<(), MediaError> {
-        let mut r = Range.new(data)?
+    fn tile(mut self, state: Stream, data: [u8], mut r: Range, i: usize, j: usize) -> Result<(), MediaError> {
+        r.start(data)?
         let nx = (self.y.width + 15usize) / 16usize
         let ny = (self.y.height + 15usize) / 16usize
         let start = i * nx / self.hdr.cols
@@ -512,23 +512,15 @@ impl Picture {
 fn append(data: [u8], hdr: Header, mut state: Stream) -> Result<(), MediaError> {
     if hdr.reset == 3usize {
         for i in 0usize..4usize { state.contexts[i] = Model.defaults() }
-        state.usable = [true; 4]
     } else if hdr.reset == 2usize {
         state.contexts[hdr.context] = Model.defaults()
-        state.usable[hdr.context] = true
     }
-    // Serial backward adaptation is not yet supported. A later independently
-    // reset context is valid. A frame depending on an adapted context is not.
-    if !state.usable[hdr.context] { return Err(media_err(.UnsupportedFeature, hdr.offset, 1854u32)) }
     let mut model = state.contexts[hdr.context].snapshot()
     let signs = hdr.params.signs
     let compounds = signs[1usize] != signs[2usize] || signs[1usize] != signs[3usize]
     probabilities(mut model, data[hdr.offset..hdr.end], hdr.lossless, hdr.key,
                   hdr.params.filter == 4usize, hdr.params.hp, compounds)?
-    if hdr.save {
-        state.usable[hdr.context] = hdr.parallel
-        state.contexts[hdr.context] = model.snapshot()
-    }
+    let mut r = Range.new(hdr.save && !hdr.parallel)
     state.deltas = hdr.deltas
     let w = (hdr.width + 7usize) / 8usize
     let h = (hdr.height + 7usize) / 8usize
@@ -548,10 +540,15 @@ fn append(data: [u8], hdr: Header, mut state: Stream) -> Result<(), MediaError> 
                 if size >= data.len() - pos { return Err(media_err(.Truncated, pos, 1832u32)) }
                 end = pos + size
             }
-            pic.tile(state, data[pos..end], i, j)?
+            pic.tile(state, data[pos..end], mut r, i, j)?
             pos = end
         }
     }
+    if hdr.save {
+        if hdr.parallel { state.contexts[hdr.context] = pic.model.snapshot() }
+        else { state.contexts[hdr.context].adapt(r, pic.model, hdr.key, state.previous_key) }
+    }
+    state.previous_key = hdr.key
     if hdr.level > 0i32 {
         pic.y.filter(hdr, false)
         pic.u.filter(hdr, true)
