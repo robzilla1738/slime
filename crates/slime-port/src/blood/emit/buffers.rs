@@ -406,9 +406,9 @@ impl BloodCtx<'_> {
                 "new" | "from_fn" | "filled" | "with_capacity" => {
                     let elem = types
                         .first()
-                        .map(|t| self.fmt_type(t))
+                        .map(|t| self.type_argument(t))
                         .or_else(|| matches!(args.get(1),Some((_,_,Expr::Tuple(values,_))) if values.is_empty())
-                            .then(|| "()".to_string()))
+                            .then(|| "_BloodUnit".to_string()))
                         .or_else(|| {
                             expected?
                                 .strip_prefix("Vec<")?

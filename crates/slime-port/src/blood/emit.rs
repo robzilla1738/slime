@@ -240,6 +240,9 @@ pub(super) fn emit_linked(
         }
         ctx.em.flush_remaining_comments();
     }
+    if ctx.em.out.contains("_BloodUnit") || ctx.helpers.values().any(|body|body.contains("_BloodUnit")) {
+        ctx.declare("unit","@copy\nstruct _BloodUnit {}");
+    }
     for body in ctx.helpers.values() {
         ctx.em.writeln(body);
     }
@@ -359,7 +362,11 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
             if args.is_empty() {
                 base
             } else {
-                let a: Vec<String> = args.iter().map(|t| fmt_scoped_type(t, namespace, nested)).collect();
+                let a: Vec<String> = args.iter().map(|t| {
+                    if matches!(t,TypeExpr::Unit) && base!="Result" {
+                        "_BloodUnit".to_owned()
+                    } else {fmt_scoped_type(t,namespace,nested)}
+                }).collect();
                 match (base.as_str(), a.as_slice()) {
                     ("Vec",[elem]) if elem=="str" => "Vec<String>".into(),
                     ("simd", [elem, lanes]) if elem == "i16" && lanes == "16" => "_Blood_i16x16".into(),
@@ -1120,6 +1127,12 @@ impl BloodCtx<'_> {
         }
     }
 
+    // Plain () is the return of a procedure. Slime forbids it in a Vec,
+    // so give data-bearing generic slots a distinct singleton type.
+    fn type_argument(&self, ty: &TypeExpr) -> String {
+        if matches!(ty,TypeExpr::Unit) { "_BloodUnit".to_owned() } else { self.fmt_type(ty) }
+    }
+
     fn fmt_type(&self, ty: &TypeExpr) -> String {
         fmt_scoped_type(ty, self.namespace, &self.nested)
     }
@@ -1840,7 +1853,7 @@ impl BloodCtx<'_> {
             Expr::StructLit { path, fields, type_args, .. } => {
                 let name = self.record_constructor(path, fields, None)?;
                 if !type_args.is_empty() {
-                    let args = type_args.iter().map(|t| self.fmt_type(t)).collect::<Vec<_>>().join(", ");
+                    let args = type_args.iter().map(|t| self.type_argument(t)).collect::<Vec<_>>().join(", ");
                     return Some(format!("{name}<{args}>"));
                 }
                 if let Some((owner, variant)) = name.rsplit_once('.') {
@@ -2113,6 +2126,7 @@ impl BloodCtx<'_> {
             Pattern::Wild => "_".to_owned(),
             Pattern::Ident(s) => safe_ident(s),
             Pattern::Tuple(elems) => {
+                if elems.is_empty() && expected.is_some_and(|t|t.trim_start_matches("view ")=="_BloodUnit") {return "_BloodUnit {}".into();}
                 let parts: Vec<String> = elems.iter().map(|e| self.render_pattern(e)).collect();
                 format!("({})", parts.join(", "))
             }
@@ -2377,6 +2391,7 @@ impl BloodCtx<'_> {
                 }
             }
             Expr::Tuple(elems, _) => {
+                if elems.is_empty() && expected_ty == Some("_BloodUnit") {return "_BloodUnit {}".into();}
                 let mut out = Vec::with_capacity(elems.len());
                 for e in elems {
                     out.push(self.render_expr(e, None));
@@ -2466,7 +2481,7 @@ impl BloodCtx<'_> {
                 }
                 let args = type_args
                     .iter()
-                    .map(|arg| self.fmt_type(arg))
+                    .map(|arg| self.type_argument(arg))
                     .collect::<Vec<_>>();
                 format!(
                     "{{ let _blood_instance: {sname}<{}> = {value}\n_blood_instance }}",
@@ -2954,7 +2969,7 @@ impl BloodCtx<'_> {
         let ta = if type_args.is_empty() {
             String::new()
         } else {
-            let ts: Vec<String> = type_args.iter().map(|t| self.fmt_type(t)).collect();
+            let ts: Vec<String> = type_args.iter().map(|t| self.type_argument(t)).collect();
             format!(".<{}>", ts.join(", "))
         };
         let call = self.projected_call(callee,&out_args).unwrap_or_else(||format!("{callee_s}{ta}({})", out_args.join(", ")));
