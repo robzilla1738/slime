@@ -1,0 +1,44 @@
+"""Cross-check the Q10 report against the selected source and order records."""
+
+import unittest
+
+from test_q10_candidate import MOD, REPO, _base_inputs
+
+
+class CandidateBindingTests(unittest.TestCase):
+    def setUp(self):
+        self.plan, self.ledger, self.workflow, self.evidence = _base_inputs()
+
+    def reject(self, expected):
+        report, code = MOD.verify_candidate(
+            REPO, plan=self.plan, ledger=self.ledger,
+            workflow_text=self.workflow, evidence_text=self.evidence,
+            verify_swarm=False, scan_dirs=False,
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(report["internal_decision"], "hold")
+        self.assertIn(expected, " ".join(report["errors"]))
+
+    def test_evidence_belongs_to_the_claimed_order(self):
+        orders = self.ledger["accepted"]
+        orders["B01"]["evidence"] = orders["B02"]["evidence"]
+        self.reject("B01")
+
+    def test_unrelated_existing_commit_is_not_proof(self):
+        self.ledger["accepted"]["B01"]["commit"] = MOD.subprocess.check_output(
+            ["git", "rev-parse", MOD.DEFAULT_LEDGER_REF], cwd=REPO, text=True,
+        ).strip()
+        self.reject("B01")
+
+    def test_conflicting_decision_is_rejected(self):
+        self.evidence += "\n- **Internal decision:** **RELEASE**\n"
+        self.reject("decision")
+
+    def test_gate_totals_must_match_ledger(self):
+        self.evidence = self.evidence.replace("176 (94/82/56)", "176 (176/0/0)")
+        self.reject("A01")
+
+    def test_author_cannot_be_reviewer(self):
+        order = self.ledger["accepted"]["B01"]
+        order["reviewer"] = order["author"]
+        self.reject("B01")
