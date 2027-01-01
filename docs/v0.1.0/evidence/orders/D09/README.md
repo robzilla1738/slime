@@ -1091,3 +1091,33 @@ time slime test packages/media --offline --no-record --json
 ```
 
 All 50 pictures across four adaptive quantization modes and the disabled control matched libvpx and FFmpeg, including six temporal cyclic refresh maps. Intra-only streams with and without an initial keyframe matched both decoders. Invalid slot and sync inputs preserved prior output. Locked resolution, superframes, alternative references, serial adaptation and 19 VM tests passed. Build 20.58 s, native driver 3,404,120 bytes (+368). Intra refresh, segmentation, superframes, alternative references, serial adaptation and VM checks took 0.32, 2.92, 0.81, 2.49, 2.80 and 3.35 seconds. The encoder samples exercise quantizer features. Independent vectors for forced references and skip features remain desirable. Scaled output, resolution changes, higher profiles and full conformance remain open.
+
+### D09 — bounded OpenType text shaping
+
+Control `72ca31fd` matched HarfBuzz for a plain font, then returned four glyphs for a run where two ligatures were expected. Test `db8de5a8` showed the pair path applied an inactive style lookup and missed adjustments to the second glyph (540/700 instead of 570/740). Implementation `4a15a7b0` follows [OpenType layout selection](https://learn.microsoft.com/en-us/typography/opentype/spec/chapter2) and [GSUB formats](https://learn.microsoft.com/en-us/typography/opentype/spec/gsub) for default Latin and DFLT horizontal runs. It applies single and ligature lookups in order, compacts glyphs and source clusters together, and handles both value records of individual and class pairs. The low-level glyph ID APIs remain available. Each mapped scalar reserves 32 output bytes before substitution.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, HarfBuzz 15.2.0. The installed system fonts were only used for local comparisons.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_font_shaping.py "$MCLI" /System/Library/Fonts/Supplemental/{Silom,Trattatello,Ayuthaya,Krungthep,KefaIII}.ttf
+time python3 -B packages/media/tests/test_font_pairs.py "$MCLI"
+time PYTHONPATH=packages/media/tests python3 -B - "$MCLI" <<'PY'
+from pathlib import Path
+import sys, tempfile
+from test_d09_codecs_gpu import test_opentype
+from test_w1f_d09 import test_gsub_ligature
+from test_w2d_d09 import test_gpos_format2_class_pairpos
+from test_w4g_d09 import test_opentype_w4g
+for test in (test_opentype, test_gsub_ligature, test_gpos_format2_class_pairpos, test_opentype_w4g):
+    with tempfile.TemporaryDirectory() as tmp:
+        test(sys.argv[1], Path(tmp))
+PY
+time slime test packages/media --offline --no-record --json
+```
+
+Synthetic and real comparisons matched the selected HarfBuzz glyph IDs, advances and byte clusters, with both pair offsets checked separately. An extended ligature lookup after a multibyte prefix retained byte offset two. A 63-byte budget failed for two glyphs, and 64 passed. Invalid lookup indices, glyph IDs and truncated ligature data were rejected. All four prior focused font controls, locked resolution and 19 VM checks passed. Build 18.25 s, driver grew from 3,404,120 to 3,421,656 bytes (+17,536). Shaping and pair comparisons 0.39 and 0.09 s, prior controls 0.17 s, VM 3.39 s. This does not establish support for contextual scripts, mark filtering, bidirectional layout, variable font adjustments, or general Unicode itemization. D09 fuzz and performance qualification remain separate.
