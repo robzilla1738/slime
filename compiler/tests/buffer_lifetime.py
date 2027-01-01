@@ -9,7 +9,7 @@ from native_order_lifetime import TRACE
 
 
 class BufferLifetime(unittest.TestCase):
-    def check_balance(self, source):
+    def check_balance(self, source, output=""):
         with tempfile.TemporaryDirectory(dir=".") as td:
             work = Path(td)
             path = work / "cache.slime"
@@ -25,7 +25,58 @@ class BufferLifetime(unittest.TestCase):
                             "-o", binary, "-lm"], check=True, timeout=15)
             result = subprocess.run([binary], capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, "0\n")
+            self.assertEqual(result.stdout, output + "0\n")
+
+    def test_read_paths(self):
+        self.check_balance("""
+            fn ok(s: String) -> bool { s.len() == 4usize }
+            pub fn main() {
+                let word = String.from("move")
+                assert true || ok(String.from("no"))
+                assert ok(String.from("word")) && ok(word)
+                assert word.as_str() == "move"
+                assert String.from("fifth").len() == 5usize
+                let _ = String.from("drop")
+                let mut data: Vec<i32> = Vec.new()
+                data.push(1i32)
+                for value in data { assert value == 1i32 }
+                assert data.len() == 1usize
+            }
+        """)
+
+    def test_print_borrows(self):
+        self.check_balance("""
+            pub fn main() {
+                let name = String.from("keep")
+                println(name)
+                println(name)
+            }
+        """, "keep\nkeep\n")
+
+    def test_exchange(self):
+        self.check_balance("""
+            pub fn main() {
+                let mut a = String.from("apple")
+                let mut b = String.from("bean")
+                swap(mut a, mut b)
+                let c = String.from("corn")
+                let old = replace(mut a, take c)
+                assert old.as_str() == "bean"
+                assert a.as_str() == "corn"
+                assert b.as_str() == "apple"
+            }
+        """)
+
+    def test_read_only_lookup(self):
+        self.check_balance("""
+            pub fn main() {
+                let mut map: Map<String, i32> = Map.new()
+                map.insert(String.from("chair"), 3i32)
+                let key = String.from("chair")
+                assert map.contains_key(key)
+                assert key.len() == 5usize
+            }
+        """)
 
     def test_empty_buffers(self):
         self.check_balance("""
