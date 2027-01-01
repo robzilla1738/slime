@@ -443,14 +443,27 @@ impl BloodCtx<'_> {
         let class = path(owner);
         let class = class.as_deref().unwrap_or_default();
         let method = method.as_str();
-        if class == "std.enc" && matches!(method, "push_hex"|"hex_decode"|"hex_32"|"hex_str") {
+        if class == "std.enc" && matches!(method, "push_hex" | "hex_decode" | "hex_32" | "hex_str")
+        {
             self.standard_error("std.Malformed");
             self.declare("push_hex_decoded", include_str!("hex.slime"));
-            return match (method,args) {
-                ("hex_decode", [s,(true,_,out)]) => Some(format!("_blood_hex_decode({}, mut {})",self.render_expr(&s.2,Some("str")),self.render_expr(out,None))),
-                ("push_hex", [(true,_,out),raw,count]) => Some(format!("_blood_append_hex(mut {}, {}, {})",self.render_expr(out,None),self.render_expr(&raw.2,Some("[u8]")),self.render_expr(&count.2,Some("u64")))),
-                ("hex_32"|"hex_str",[raw])=>Some(format!("_blood_hex_string({})",self.render_expr(&raw.2,Some("[u8]")))),
-                _=>None,
+            return match (method, args) {
+                ("hex_decode", [s, (true, _, out)]) => Some(format!(
+                    "_blood_hex_decode({}, mut {})",
+                    self.render_expr(&s.2, Some("str")),
+                    self.render_expr(out, None)
+                )),
+                ("push_hex", [(true, _, out), raw, count]) => Some(format!(
+                    "_blood_append_hex(mut {}, {}, {})",
+                    self.render_expr(out, None),
+                    self.render_expr(&raw.2, Some("[u8]")),
+                    self.render_expr(&count.2, Some("u64"))
+                )),
+                ("hex_32" | "hex_str", [raw]) => Some(format!(
+                    "_blood_hex_string({})",
+                    self.render_expr(&raw.2, Some("[u8]"))
+                )),
+                _ => None,
             };
         }
         match (class, method, args) {

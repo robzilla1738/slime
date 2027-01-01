@@ -188,7 +188,8 @@ impl BloodCtx<'_> {
                     let Some(ty) = self.infer_expr_type(owner) else {
                         return self.render_expr(inner, None);
                     };
-                    let Some(elem) = ty.strip_prefix("Vec<").and_then(|ty| ty.strip_suffix('>')) else {
+                    let Some(elem) = ty.strip_prefix("Vec<").and_then(|ty| ty.strip_suffix('>'))
+                    else {
                         return self.render_expr(inner, None);
                     };
                     self.declare("not_found", "@copy\npub struct NotFound {}");

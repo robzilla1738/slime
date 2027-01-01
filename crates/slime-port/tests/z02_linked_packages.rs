@@ -5210,7 +5210,10 @@ test "hash delimiters and raw paths do not interpolate" {
     let dir = source_tree(
         "path_literals",
         &[
-            ("package.blood", "Package { name: \"path_literals\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"path_literals\", caps: [] }\n",
+            ),
             ("path_literals.blood", source),
         ],
     );
@@ -5239,7 +5242,10 @@ test "named success and error fields retain their nested values" {
     let dir = source_tree(
         "record_results",
         &[
-            ("package.blood", "Package { name: \"record_results\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"record_results\", caps: [] }\n",
+            ),
             ("record_results.blood", source),
         ],
     );
@@ -5267,7 +5273,10 @@ test "nested enum paths are distinct from top-level Option" {
     let dir = source_tree(
         "nested_policy",
         &[
-            ("package.blood", "Package { name: \"nested_policy\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"nested_policy\", caps: [] }\n",
+            ),
             ("nested_policy.blood", source),
         ],
     );
@@ -5299,7 +5308,10 @@ test "try keeps failures inside the local expression in tests and pure functions
     let dir = source_tree(
         "explicit_try_result",
         &[
-            ("package.blood", "Package { name: \"explicit_try_result\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"explicit_try_result\", caps: [] }\n",
+            ),
             ("explicit_try_result.blood", source),
         ],
     );
@@ -5338,7 +5350,10 @@ test "standard hash wrappers preserve source streaming semantics" {
     let dir = source_tree(
         "digest_api",
         &[
-            ("package.blood", "Package { name: \"digest_api\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"digest_api\", caps: [] }\n",
+            ),
             ("digest_api.blood", source),
         ],
     );
@@ -5360,7 +5375,10 @@ test "equal length comparison accepts non-digest slices" {
     let dir = source_tree(
         "length_checks",
         &[
-            ("package.blood", "Package { name: \"length_checks\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"length_checks\", caps: [] }\n",
+            ),
             ("length_checks.blood", source),
         ],
     );
@@ -5387,7 +5405,10 @@ test "indexed stores preserve old values on error" {
     let dir = source_tree(
         "fallible_slot",
         &[
-            ("package.blood", "Package { name: \"fallible_slot\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"fallible_slot\", caps: [] }\n",
+            ),
             ("fallible_slot.blood", source),
         ],
     );
@@ -5422,7 +5443,10 @@ test "derived equality uses the user comparator and cloned rows are independent"
     let dir = source_tree(
         "rows_equal",
         &[
-            ("package.blood", "Package { name: \"rows_equal\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"rows_equal\", caps: [] }\n",
+            ),
             ("rows_equal.blood", source),
         ],
     );
@@ -5450,7 +5474,10 @@ test "named text rows and indexed appends stay live" {
     let dir = source_tree(
         "fixed_concat",
         &[
-            ("package.blood", "Package { name: \"fixed_concat\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"fixed_concat\", caps: [] }\n",
+            ),
             ("fixed_concat.blood", source),
         ],
     );
@@ -5486,7 +5513,10 @@ test "hex decode honors prefix writes and length checks" {
     let dir = source_tree(
         "hex_slices",
         &[
-            ("package.blood", "Package { name: \"hex_slices\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"hex_slices\", caps: [] }\n",
+            ),
             ("hex_slices.blood", source),
         ],
     );

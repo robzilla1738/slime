@@ -2061,7 +2061,9 @@ impl BloodCtx<'_> {
                 Some(name)
             }
             Expr::Ident(n, _) => self.lookup_type(&safe_ident(n)),
-            Expr::DotVariant{owner:Some(ty),..}=>Some(self.fmt_type(ty)),
+            Expr::DotVariant {
+                owner: Some(ty), ..
+            } => Some(self.fmt_type(ty)),
             Expr::Float(s, _) => {
                 if s.ends_with("f64") {
                     Some("f64".to_owned())
@@ -2314,12 +2316,12 @@ impl BloodCtx<'_> {
                 None
             }
             Expr::Unary("try", inner, _) => {
-                let inner=match inner.as_ref(){
-                    Expr::Block(body,_)=>match body.as_slice(){
-                        [Stmt::Expr(Expr::TryQ(call,_))]=>call,
-                        _=>inner,
+                let inner = match inner.as_ref() {
+                    Expr::Block(body, _) => match body.as_slice() {
+                        [Stmt::Expr(Expr::TryQ(call, _))] => call,
+                        _ => inner,
                     },
-                    _=>inner,
+                    _ => inner,
                 };
                 let ty = self.infer_expr_type(inner)?;
                 if let Expr::Call { callee, .. } = inner.as_ref() {
@@ -3744,11 +3746,16 @@ impl BloodCtx<'_> {
                 }
                 for elem in custom {
                     let id = format!("_blood_eq_rows_{elem}");
-                    self.declare(&id,&format!("fn {id}(a: Vec<{elem}>, b: Vec<{elem}>) -> bool {{
+                    self.declare(
+                        &id,
+                        &format!(
+                            "fn {id}(a: Vec<{elem}>, b: Vec<{elem}>) -> bool {{
     if a.len() != b.len() {{ return false }}
     for i in 0usize..a.len() {{ if !a[i].eq(b[i]) {{ return false }} }}
     true
-}}"));
+}}"
+                        ),
+                    );
                 }
                 self.declare_slice_eq();
                 let helper = format!("_blood_eq_{name}");

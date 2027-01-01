@@ -197,7 +197,10 @@ impl BloodCtx<'_> {
         if let Expr::Field(receiver, method, _) = callee {
             if let Expr::Ident(name, _) = receiver.as_ref() {
                 if self.mutable_methods.contains(method)
-                    || method == "push" && self.infer_expr_type(receiver).is_some_and(|ty|ty.starts_with("Vec<"))
+                    || method == "push"
+                        && self
+                            .infer_expr_type(receiver)
+                            .is_some_and(|ty| ty.starts_with("Vec<"))
                 {
                     reserved.push(name.as_str());
                 }
@@ -239,9 +242,15 @@ impl BloodCtx<'_> {
                 && self.infer_expr_type(arg_expr).as_deref() == Some("Vec<String>")
             {
                 self.view_row(idx, arg_expr)
-            } else if let (Some("[str]"), Expr::Call{callee,args,..})=(expected,arg_expr) {
+            } else if let (Some("[str]"), Expr::Call { callee, args, .. }) = (expected, arg_expr) {
                 match callee.as_ref() {
-                    Expr::Field(owner,method,_) if method=="view_of" && args.is_empty() && self.infer_expr_type(owner).as_deref()==Some("Vec<String>") => self.view_row(idx,owner),
+                    Expr::Field(owner, method, _)
+                        if method == "view_of"
+                            && args.is_empty()
+                            && self.infer_expr_type(owner).as_deref() == Some("Vec<String>") =>
+                    {
+                        self.view_row(idx, owner)
+                    }
                     _ => None,
                 }
             } else if let (Some("[str]"), Expr::Array(values, _)) = (expected, arg_expr) {
@@ -416,7 +425,9 @@ impl BloodCtx<'_> {
         let Some(ty) = self.infer_expr_type(init) else {
             return false;
         };
-        if self.copy_records.contains(&ty) { return false; }
+        if self.copy_records.contains(&ty) {
+            return false;
+        }
         let holds_record = self.struct_fields.iter().any(|((record, _), field)| {
             record == &ty
                 && (matches!(field.as_str(), "String" | "_BloodText")
@@ -661,14 +672,14 @@ impl BloodCtx<'_> {
     }
 
     fn declare_slice_copy(&mut self) {
-                        self.declare(
-                            "slice_copy",
-                            "fn _blood_slice_copy<T: Copy>(v: [T]) -> Vec<T> {
+        self.declare(
+            "slice_copy",
+            "fn _blood_slice_copy<T: Copy>(v: [T]) -> Vec<T> {
     let mut out: Vec<T> = Vec.with_capacity(v.len())
     for i in 0usize..v.len() { out.push(v[i]) }
     out
 }",
-                        );
+        );
     }
 
     pub(super) fn buffer_call(
@@ -682,9 +693,12 @@ impl BloodCtx<'_> {
             return None;
         };
         let class = path(receiver);
-        if let (Some("std.slice"),"to_vec",[source]) = (class.as_deref(),method.as_str(),args) {
+        if let (Some("std.slice"), "to_vec", [source]) = (class.as_deref(), method.as_str(), args) {
             self.declare_slice_copy();
-            return Some(format!("_blood_slice_copy({})",self.render_expr(&source.2,None)));
+            return Some(format!(
+                "_blood_slice_copy({})",
+                self.render_expr(&source.2, None)
+            ));
         }
         let method = method.as_str();
         if let ("view_range", [lo, hi]) = (method, args) {

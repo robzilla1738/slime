@@ -15,19 +15,19 @@ fn standard_container(expr:&Expr)->Option<&str>{
         Expr::Field(base,name,_) if matches!(base.as_ref(),Expr::Ident(root,_) if root=="std")=>name,
         _=>return None,
     };
-    matches!(name.as_str(),"Option"|"Result").then_some(name)
+    matches!(name.as_str(), "Option" | "Result").then_some(name)
 }
 
-fn variant_field(path:&[String])->Option<(&str,&'static str)>{
-    let path=match path {
-        [root,owner,variant] if root=="std" =>(owner,variant),
-        [owner,variant] =>(owner,variant),
-        _=>return None,
+fn variant_field(path: &[String]) -> Option<(&str, &'static str)> {
+    let path = match path {
+        [root, owner, variant] if root == "std" => (owner, variant),
+        [owner, variant] => (owner, variant),
+        _ => return None,
     };
-    match (path.0.as_str(),path.1.as_str()){
-        ("Result","Ok")|("Option","Some")=>Some((path.1,"value")),
-        ("Result","Err")=>Some((path.1,"error")),
-        _=>None
+    match (path.0.as_str(), path.1.as_str()) {
+        ("Result", "Ok") | ("Option", "Some") => Some((path.1, "value")),
+        ("Result", "Err") => Some((path.1, "error")),
+        _ => None,
     }
 }
 
@@ -124,8 +124,9 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn check_sym(&self, s:&str) -> bool {
-        self.symbol().is_some_and(|symbol| symbol == s || s == ">" && symbol.starts_with('>'))
+    fn check_sym(&self, s: &str) -> bool {
+        self.symbol()
+            .is_some_and(|symbol| symbol == s || s == ">" && symbol.starts_with('>'))
     }
 
     fn eat_sym(&mut self, s: &str) -> bool {
@@ -975,9 +976,9 @@ impl<'a> Parser<'a> {
             };
             self.expect_sym("=")?;
             let init = self.parse_expr(true)?;
-            let ty=ty.or_else(|| match (&pat,&init){
-                (Pattern::Ident(_),Expr::DotVariant{owner,..})=>owner.clone(),
-                _=>None,
+            let ty = ty.or_else(|| match (&pat, &init) {
+                (Pattern::Ident(_), Expr::DotVariant { owner, .. }) => owner.clone(),
+                _ => None,
             });
             let (pat, init) = if asserted
                 && !matches!(&pat,Pattern::Variant{name,args,..} if args.len()==1 && matches!(name.as_str(),"Some"|"Ok"|"Err"))
@@ -1194,7 +1195,11 @@ impl<'a> Parser<'a> {
                 [] if rest=>Pattern::Wild,
                 _=>return Err((self.line(),format!("expected one {field} field for {name}"))),
             };
-            return Ok(Pattern::Variant{prefix:None,name:name.into(),args:vec![payload]});
+            return Ok(Pattern::Variant {
+                prefix: None,
+                name: name.into(),
+                args: vec![payload],
+            });
         }
         Ok(Pattern::Record { path, fields, rest })
     }
@@ -1421,15 +1426,24 @@ impl<'a> Parser<'a> {
                 && standard_container(&expr).is_some()
             {
                 let saved = (self.pos, self.pending_symbol);
-                let qualified=self.parse_call_type_args();
-                if let Ok(generics)=qualified {
-                    if !self.eat_sym(".") { (self.pos,self.pending_symbol)=saved; break; }
-                    let owner=standard_container(&expr).map(|name|TypeExpr::Path{segments:vec![name.into()],args:generics});
+                let qualified = self.parse_call_type_args();
+                if let Ok(generics) = qualified {
+                    if !self.eat_sym(".") {
+                        (self.pos, self.pending_symbol) = saved;
+                        break;
+                    }
+                    let owner = standard_container(&expr).map(|name| TypeExpr::Path {
+                        segments: vec![name.into()],
+                        args: generics,
+                    });
                     let name = self.expect_ident()?;
-                    if allow_struct && self.check_sym("{") && self.looks_like_struct_lit(){
-                        let parent=standard_container(&expr).ok_or((line,"missing enum owner".to_owned()))?;
-                        expr=self.parse_struct_lit(vec![parent.to_owned(),name],line)?;
-                        if let Expr::DotVariant{owner:target,..}=&mut expr{*target=owner}
+                    if allow_struct && self.check_sym("{") && self.looks_like_struct_lit() {
+                        let parent = standard_container(&expr)
+                            .ok_or((line, "missing enum owner".to_owned()))?;
+                        expr = self.parse_struct_lit(vec![parent.to_owned(), name], line)?;
+                        if let Expr::DotVariant { owner: target, .. } = &mut expr {
+                            *target = owner
+                        }
                         continue;
                     }
                     let args = if self.check_sym("(") {
@@ -1938,7 +1952,12 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            return Ok(Expr::DotVariant { owner:None,name, args, line });
+            return Ok(Expr::DotVariant {
+                owner: None,
+                name,
+                args,
+                line,
+            });
         }
         if self.eat_sym("(") {
             if self.eat_sym(")") {
@@ -2087,13 +2106,13 @@ impl<'a> Parser<'a> {
             self.eat_sym(",");
         }
         self.expect_sym("}")?;
-        if let Some((name,field))=variant_field(&path){
+        if let Some((name, field)) = variant_field(&path) {
             if base.is_none() {
                 if let [(key,value)]=fields.as_slice() {
                     if key==field{return Ok(Expr::DotVariant{owner:None,name:name.into(),args:Some(vec![value.clone()]),line})}
                 }
             }
-            return Err((line,format!("expected one {field} field for {name}")));
+            return Err((line, format!("expected one {field} field for {name}")));
         }
         Ok(Expr::StructLit {
             path,
