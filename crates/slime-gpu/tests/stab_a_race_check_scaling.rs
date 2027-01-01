@@ -254,3 +254,20 @@ fn deeply_nested_loops_still_reject_a_missing_trailing_barrier() {
         nested_exchange(false),
     );
 }
+
+#[test]
+fn repeated_helper_checks_distinguish_lane_and_constant_arguments() {
+    let mut module = helper_chain(|out| vec![store(out, GpuExpr::Param(0), u32_lit(1))]);
+    let kernel = module.functions.last_mut().expect("entry");
+    let GpuStmt::Expr(GpuExpr::Call { func, .. }) = kernel.body[0] else {
+        panic!("expected helper call");
+    };
+    // The last two calls have the same incoming epoch and different indices.
+    for index in [lane_x(0), u32_lit(0)] {
+        kernel.body.push(GpuStmt::Expr(GpuExpr::Call {
+            func,
+            args: vec![index],
+        }));
+    }
+    assert_race("same helper, different argument", module);
+}
