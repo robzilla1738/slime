@@ -1176,3 +1176,41 @@ it("missing exception", () => { assert.throws(() => { measure(42); }); });
         2
     );
 }
+
+#[test]
+fn typescript_guarded_blocks_restore_outer_local_and_module_types() {
+    let dir = source_tree(
+        "checked_scope",
+        &[
+            ("package.json", r#"{"name":"scope","version":"1.0.0","type":"module"}"#),
+            ("scope.ts", r#"
+const scale = 3;
+export function units(input: number | string): number {
+    const count = 2;
+    { const count = 9; }
+    if (typeof input === "string") {
+        const scale = 7;
+        if (input.length === 2) { return scale; }
+    } else {
+        const scale = 5;
+        if (input === 1) { return scale; }
+    }
+    return count * scale;
+}
+"#),
+            ("scope.test.ts", r#"
+import { it } from "node:test";
+import assert from "node:assert";
+import { units } from "./scope.ts";
+it("restore", () => {
+    assert.strictEqual(units("hi"), 7);
+    assert.strictEqual(units(1), 5);
+    assert.strictEqual(units("abc"), 6);
+    assert.strictEqual(units(2), 6);
+});
+"#),
+        ],
+    );
+    run(&dir, "node", &["--test", "scope.test.ts"]);
+    check(SourceLang::TypeScript, &dir, 2, 1, 1);
+}
