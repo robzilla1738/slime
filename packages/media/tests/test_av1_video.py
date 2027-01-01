@@ -45,8 +45,8 @@ def split_groups(path):
     trace = subprocess.run(["ffmpeg", "-hide_banner", "-i", path, "-c:v", "copy",
                             "-bsf:v", "trace_headers", "-f", "null", "-"], check=True,
                            text=True, capture_output=True).stderr
-    start = int(re.search(r"(\d+) show_existing_frame ", trace)[1])
-    end = int(re.search(r"(\d+) reduced_tx_set ", trace)[1]) + 1
+    start = int(re.search(r"(\d+)\s+show_existing_frame ", trace)[1])
+    end = int(re.search(r"(\d+)\s+reduced_tx_set ", trace)[1]) + 1
     count = int(re.search(r"tile_size_bytes_minus1 .* = (\d+)", trace)[1]) + 1
     stream = path.read_bytes()
     assert stream.startswith(b"\x12\x00\x0a") and stream[3] < 128
