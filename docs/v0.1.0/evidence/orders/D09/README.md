@@ -514,3 +514,30 @@ python3 -B packages/media/tests/test_w2d_d09.py "$MCLI"
 - Existing WebP tests passed all 17 keyframe cases, mixed animation, alpha and rejection checks. The locked CLI check reported zero errors.
 
 Still open are WebM video lacing and encoded tracks, multiple unknown-sized live clusters, midstream dimension changes, AVIF/AV1 pixel synthesis, VP9, H.264, HEVC, Opus SILK/CELT, broader format and GPU coverage, the official conformance corpora, one billion fuzz cases per format, and the original 1.2× C decoder target. No acceptance or release decision follows from this evidence.
+
+## January 1 follow-up · H.264 intra decoding
+
+Implementation `2b2fb44844519d0da9e47bb0e667335a52d2678d` builds on the VP8 branch at `6792a1a5`. Platform macOS 27.3.1 arm64, Python 3.15.3, FFmpeg 9.1 with libx264, Slime 0.0.10 from the Q10 worktree.
+
+The new public `media.h264.decode_h264_idr` accepts a progressive, single-slice, 8-bit 4:2:0 Annex B IDR access unit. It reads in-band parameter sets, removes emulation-prevention bytes, decodes Exp-Golomb syntax and CAVLC residuals, reconstructs intra 4×4, 16×16, chroma and PCM blocks, filters edges, crops the result and returns planar I420. Coded dimensions, visible dimensions, output size, input size and NAL count are bounded. The implementation uses safe Slime without a host codec. The [ITU H.264 specification](https://www.itu.int/rec/T-REC-H.264-202108-S/en) supplies the numerical mappings in tables 8-15 through 8-17 and 9-4 through 9-10. The variable-length code tables are stored as binary trees.
+
+At `86b61079` the PNG control passed but the new decoder command returned exit 2. The current differential suite independently encodes with libx264, then compares each byte to FFmpeg's native H.264 decoder.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+slime test packages/media --offline --no-record --json
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+python3 -B packages/media/tests/test_h264.py "$MCLI"
+(
+  cd "$OUT"
+  ffmpeg -loglevel error -f lavfi -i testsrc=size=160x96 -pix_fmt yuv420p -c:v libx264 -threads 1 -frames:v 1 -profile:v baseline -qp 14 -x264-params keyint=1:deblock=0,0 test-4.h264
+  SLIME_GRANT_FS_ROOT="$PWD" leaks --atExit -- "$MCLI" h264-idr test-4.h264 leak.yuv
+  ffmpeg -loglevel error -c:v h264 -i test-4.h264 -pix_fmt yuv420p -f rawvideo - | cmp - leak.yuv
+)
+```
+
+- The VM passed 4/4 in 224 ms, including a full decoded picture, a one-byte-short output budget, a one-pixel-short limit and an insufficient NAL budget. The locked CLI check passed. The native dev CLI built in 12.91 s and grew from 1,379,928 to 1,431,784 bytes (+51,856). The Mac leaks check reported zero leaked bytes.
+- All 13 pictures matched exactly, including the cropped 70×50 picture, deblocking and seeded noise at eight quantizers from 1 to 51. The six negative streams covering truncated headers, damaged payloads, invalid prefixes, a forbidden header bit, CABAC and multiple pictures were rejected.
+- D09 stays provisional. This API is for one intra picture. Inter prediction, CABAC, High profile, multiple slices, interlaced pictures and MP4 sample extraction remain open alongside other codecs, official conformance suites, cross-engine and platform proofs, GPU coverage, one billion fuzz runs per format and the 1.2× decoder performance target.
