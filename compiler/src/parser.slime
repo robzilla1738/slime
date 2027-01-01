@@ -488,11 +488,17 @@ fn parse_type_params(toks: [Token], mut p: Parser) -> (u32, u32) {
         } else {
             names.push(tp)
         }
-        // Skip optional trait bounds `: A + B`
         if !is_const && eat(toks, mut p, .Colon) {
-            let _ = parse_dotted_path(toks, mut p)
-            while eat(toks, mut p, .Plus) {
-                let _ = parse_dotted_path(toks, mut p)
+            // Like the Rust checker, either built-in bound proves a copy.
+            let mut copy = false
+            loop {
+                let bound = parse_dotted_path(toks, mut p)
+                if bound == "Copy" || bound == "Ord" { copy = true }
+                if !eat(toks, mut p, .Plus) { break }
+            }
+            if copy {
+                let slot = p.ast.strs.len() + names.len() - 1usize
+                p.ast.copy_params.push(slot.to_u32())
             }
         }
         if p.pending_gt || !eat(toks, mut p, .Comma) { break }
@@ -1510,7 +1516,27 @@ fn parse_primary_expr(toks: [Token], mut p: Parser, allow_struct_lit: bool) -> u
                 })
             }
             let _ = expect(toks, mut p, .In, " in `for` loop")
-            let iter = parse_expr(toks, mut p, false)
+            let reflection = idx > 0usize && toks[idx - 1usize].text.as_str() == "comptime"
+            let iter = if reflection && check(toks, p, .Ident) && match peek_kind(toks, p, 1usize) { .Lt => true, _ => false } {
+                // In a reflection iterator, `Record<T>.fields` is a type
+                // application. Ordinary expressions keep comparison parsing.
+                let first = bump_idx(toks, mut p)
+                let mut base = make_expr(.Path, toks[first].start, toks[first].end)
+                base.text = toks[first].text.clone()
+                let path = push_expr(mut p, base)
+                let (ts, tl) = parse_type_args(toks, mut p)
+                let mut app = make_expr(.TypeApply, toks[first].start, prev_end(toks, p))
+                app.a = path
+                app.ty_start = ts
+                app.ty_len = tl
+                let receiver = push_expr(mut p, app)
+                let _ = expect(toks, mut p, .Dot, " before reflection selector")
+                let selector = expect_ident_str(toks, mut p, " in reflection selector")
+                let mut field = make_expr(.Field, toks[first].start, prev_end(toks, p))
+                field.a = receiver
+                field.text = selector
+                push_expr(mut p, field)
+            } else { parse_expr(toks, mut p, false) }
             let blk = parse_block(toks, mut p)
             let mut node = make_expr(.For, start, prev_end(toks, p))
             node.u32_val = pat

@@ -10,8 +10,11 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <math.h>
+#include <float.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -261,8 +264,93 @@ static inline size_t slime_sub_usize(size_t a, size_t b) {
 static inline size_t slime_mul_usize(size_t a, size_t b) {
     size_t r; if (__builtin_mul_overflow(a, b, &r)) slime_trap("usize mul overflow"); return r;
 }
-static inline void slime_bounds_check(size_t idx, size_t len) {
-    if (idx >= len) slime_trap("index out of bounds");
+
+#define SLIME_UNSIGNED_OPS(name, type)                                        \
+    static inline type slime_div_##name(type x, type y) {                    \
+        if (!y) slime_trap(#name " divide by zero");                         \
+        return x / y;                                                       \
+    }                                                                       \
+    static inline type slime_rem_##name(type x, type y) {                    \
+        if (!y) slime_trap(#name " remainder by zero");                      \
+        return x % y;                                                       \
+    }                                                                       \
+    static inline type slime_shl_##name(type x, uint64_t y) {                \
+        if (y >= CHAR_BIT * sizeof(type)) slime_trap(#name " shift overflow"); \
+        return (type)((uint64_t)x << y);                                    \
+    }                                                                       \
+    static inline type slime_shr_##name(type x, uint64_t y) {                \
+        if (y >= CHAR_BIT * sizeof(type)) slime_trap(#name " shift overflow"); \
+        return x >> y;                                                      \
+    }
+SLIME_UNSIGNED_OPS(u8, uint8_t)
+SLIME_UNSIGNED_OPS(u16, uint16_t)
+SLIME_UNSIGNED_OPS(u32, uint32_t)
+SLIME_UNSIGNED_OPS(u64, uint64_t)
+SLIME_UNSIGNED_OPS(usize, size_t)
+
+/* Integer overflow builtins check the mathematical value before truncation.
+ * Floating upper bounds are exclusive, including when MAX rounds to 2^64. */
+#define SLIME_CASTS(name, type, min, max)                                      \
+    static inline type slime_cast_##name##_signed(int64_t x) {                 \
+        type out;                                                              \
+        if (__builtin_add_overflow(x, 0, &out)) slime_trap(#name " cast overflow"); \
+        return out;                                                            \
+    }                                                                          \
+    static inline type slime_cast_##name##_unsigned(uint64_t x) {               \
+        type out;                                                              \
+        if (__builtin_add_overflow(x, 0, &out)) slime_trap(#name " cast overflow"); \
+        return out;                                                            \
+    }                                                                          \
+    static inline type slime_cast_##name##_float(double x) {                    \
+        if (!(x >= (double)(min) && x < (double)(max) + 1.0))                  \
+            slime_trap(#name " cast overflow");                                 \
+        return (type)x;                                                        \
+    }
+
+SLIME_CASTS(i8, int8_t, INT8_MIN, INT8_MAX)
+SLIME_CASTS(i16, int16_t, INT16_MIN, INT16_MAX)
+SLIME_CASTS(i32, int32_t, INT32_MIN, INT32_MAX)
+SLIME_CASTS(i64, int64_t, INT64_MIN, INT64_MAX)
+SLIME_CASTS(isize, ptrdiff_t, PTRDIFF_MIN, PTRDIFF_MAX)
+SLIME_CASTS(u8, uint8_t, 0, UINT8_MAX)
+SLIME_CASTS(u16, uint16_t, 0, UINT16_MAX)
+SLIME_CASTS(u32, uint32_t, 0, UINT32_MAX)
+SLIME_CASTS(u64, uint64_t, 0, UINT64_MAX)
+SLIME_CASTS(usize, size_t, 0, SIZE_MAX)
+
+/* _Generic's controlling expression is unevaluated. Unary + promotes smaller
+ * integer types, so no typedef aliases can produce duplicate associations. */
+#define SLIME_CAST(name, x) _Generic(+(x),                      \
+    unsigned int: slime_cast_##name##_unsigned,                  \
+    unsigned long: slime_cast_##name##_unsigned,                 \
+    unsigned long long: slime_cast_##name##_unsigned,            \
+    float: slime_cast_##name##_float,                            \
+    double: slime_cast_##name##_float,                           \
+    default: slime_cast_##name##_signed)(x)
+
+/* A view is passed by value, so the owner and bounds are evaluated once.
+ * Return a pointer so assignment and nested indexing share the same check. */
+#define SLIME_VIEW(view, elem)                                              \
+    static inline elem *view##_at(view v, size_t i) {                       \
+        if (i >= v.len) slime_trap("index out of bounds");                  \
+        return &v.ptr[i];                                                   \
+    }                                                                       \
+    static inline view view##_slice(view v, size_t lo, size_t hi, bool end) { \
+        if (end) hi = v.len;                                                \
+        if (lo > hi || hi > v.len) slime_trap("slice out of bounds");       \
+        if (lo) v.ptr += lo;                                                \
+        v.len = hi - lo;                                                    \
+        return v;                                                           \
+    }
+SLIME_VIEW(slime_str, const uint8_t)
+SLIME_VIEW(slime_bytes_slice, uint8_t)
+
+static inline slime_str slime_str_utf8_slice(slime_str s, size_t lo, size_t hi, bool end) {
+    slime_str part = slime_str_slice(s, lo, hi, end);
+    if ((lo < s.len && (s.ptr[lo] & 0xc0) == 0x80) ||
+        (!end && hi < s.len && (s.ptr[hi] & 0xc0) == 0x80))
+        slime_trap("str slice out of bounds");
+    return part;
 }
 
 /* str & String helpers */
@@ -278,11 +366,6 @@ static inline int slime_str_cmp(slime_str a, slime_str b) {
     int c = m ? memcmp(a.ptr, b.ptr, m) : 0;
     if (c != 0) return c;
     return (a.len < b.len) ? -1 : (a.len > b.len ? 1 : 0);
-}
-static inline slime_str slime_str_slice(slime_str s, size_t a, size_t b) {
-    if (a > b || b > s.len) slime_trap("str slice out of bounds");
-    slime_str r = { s.ptr + a, b - a };
-    return r;
 }
 static inline slime_bytes_slice slime_str_as_bytes(slime_str s) {
     slime_bytes_slice r = { (uint8_t *)s.ptr, s.len };
@@ -406,6 +489,101 @@ static uint64_t slime_fnv1a_bytes(const uint8_t *p, size_t n) {
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+/* Exact binary long division avoids overflowing x/y and keeps the C
+ * bootstrap self-contained on systems where libm is a separate library. */
+static inline double slime_float_rem(double x, double y) {
+    if (!isfinite(x) || isnan(y) || y == 0.0) return NAN;
+    double r = x < 0 ? -x : x;
+    double step = y < 0 ? -y : y;
+    if (r < step) return x;
+    while (step <= r / 2 && step <= DBL_MAX / 2) step *= 2;
+    for (;;) {
+        if (r >= step) r -= step;
+        if (step == (y < 0 ? -y : y)) break;
+        step /= 2;
+    }
+    return signbit(x) ? -r : r;
+}
+
+/* Parse only finite decimal input. strtof rounds a decimal directly to f32. */
+#define SLIME_PARSE_FLOAT(name, type, parse)                                     \
+    typedef struct { uint8_t tag; type ok; int32_t err; } slime_res_##name;      \
+    static inline slime_res_##name slime_parse_##name(slime_str s) {             \
+        slime_res_##name result = { .tag = 1 };                                 \
+        if (!s.len || s.len == SIZE_MAX) return result;                          \
+        for (size_t i = 0; i < s.len; ++i) {                                    \
+            uint8_t c = s.ptr[i];                                                \
+            if (!(c >= '0' && c <= '9') && c != '+' && c != '-' && c != '.' &&  \
+                c != 'e' && c != 'E') return result;                             \
+        }                                                                        \
+        char *text = slime_xmalloc(s.len + 1);                                     \
+        memcpy(text, s.ptr, s.len);                                              \
+        text[s.len] = 0;                                                         \
+        char *end;                                                               \
+        type number = parse(text, &end);                                         \
+        if (end == text + s.len && isfinite(number)) {                           \
+            result.tag = 0;                                                      \
+            result.ok = number;                                                  \
+        }                                                                        \
+        free(text);                                                              \
+        return result;                                                           \
+    }
+SLIME_PARSE_FLOAT(f32, float, strtof)
+SLIME_PARSE_FLOAT(f64, double, strtod)
+
+/* Find the shortest decimal precision which round-trips at the source
+ * width, then expand the exponent to Slime's plain decimal spelling.
+ * The longest possible rendering here is a negative f64 subnormal. */
+static size_t slime_format_float(char out[384], double value, bool single) {
+    if (isnan(value)) return (size_t)snprintf(out, 384, "NaN");
+    if (isinf(value)) return (size_t)snprintf(out, 384, "%sInf", signbit(value) ? "-" : "");
+    char digits[32];
+    int limit = single ? FLT_DECIMAL_DIG : DBL_DECIMAL_DIG;
+    for (int precision = 1; precision <= limit; ++precision) {
+        int n = snprintf(digits, sizeof(digits), "%.*g", precision, value);
+        if (n < 0 || (size_t)n >= sizeof(digits)) slime_trap("float formatting failed");
+        double parsed = single ? (double)strtof(digits, NULL) : strtod(digits, NULL);
+        if (parsed == value) break;
+    }
+    const char *exponent = strchr(digits, 'e');
+    if (!exponent) {
+        size_t n = strlen(digits);
+        memcpy(out, digits, n);
+        return n;
+    }
+    int point = 1 + atoi(exponent + 1);
+    char *dest = out;
+    const char *src = digits;
+    if (*src == '-') { *dest++ = '-'; ++src; }
+    if (point <= 0) {
+        *dest++ = '0';
+        *dest++ = '.';
+        for (int i = point; i < 0; ++i) *dest++ = '0';
+    }
+    int pos = 0;
+    for (; src < exponent; ++src) {
+        if (*src == '.') continue;
+        if (pos == point && point > 0) *dest++ = '.';
+        *dest++ = *src;
+        ++pos;
+    }
+    while (pos++ < point) *dest++ = '0';
+    return (size_t)(dest - out);
+}
+
+static inline slime_string slime_float_string(double value, bool single) {
+    char text[384];
+    size_t len = slime_format_float(text, value, single);
+    return slime_string_from(slime_str_lit(text, len));
+}
+
+static inline void slime_print_float(double value, bool single, bool newline) {
+    char text[384];
+    size_t len = slime_format_float(text, value, single);
+    fwrite(text, 1, len, stdout);
+    if (newline) fputc('\n', stdout);
 }
 
 /* Console & printing */

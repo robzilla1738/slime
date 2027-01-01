@@ -405,6 +405,7 @@ pub struct Ast {
     pub ty_ids: Vec<u32>,
     pub item_ids: Vec<u32>,
     pub strs: Vec<String>,
+    pub copy_params: Vec<u32>, // indices of Copy-bounded type parameters in strs
     pub is_v05: bool,
 }
 
@@ -429,6 +430,7 @@ pub fn ast_new(is_v05: bool) -> Ast {
         ty_ids: Vec.new(),
         item_ids: Vec.new(),
         strs: Vec.new(),
+        copy_params: Vec.new(),
         is_v05: is_v05,
     }
 }

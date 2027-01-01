@@ -35,6 +35,7 @@ pub enum RvalKind {
     Unary,
     Field,
     Index,
+    Slice,
     StructLit,
     EnumLit,
     TupleLit,
@@ -753,9 +754,10 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
         .Int => {
             let mut full = String.from(ebase.prefix())
             full.push_str(etext.as_str())
-            push_op(mut c, MirOp { kind: .IntLit, text: full, suffix: esuf, bool_val: false, u32_val: 0u32 })
+            let suffix = if esuf.len() > 0usize { esuf } else { ety }
+            push_op(mut c, MirOp { kind: .IntLit, text: full, suffix: suffix, bool_val: false, u32_val: 0u32 })
         }
-        .Float => push_op(mut c, MirOp { kind: .FloatLit, text: etext, suffix: esuf, bool_val: false, u32_val: 0u32 }),
+        .Float => push_op(mut c, MirOp { kind: .FloatLit, text: etext, suffix: ety, bool_val: false, u32_val: 0u32 }),
         .Bool => push_op(mut c, MirOp { kind: .BoolLit, text: String.new(), suffix: String.new(), bool_val: ebool, u32_val: 0u32 }),
         .Str => push_op(mut c, MirOp { kind: .StrLit, text: etext, suffix: String.new(), bool_val: false, u32_val: 0u32 }),
         .RawStr => push_op(mut c, MirOp { kind: .StrLit, text: etext, suffix: String.new(), bool_val: false, u32_val: 0u32 }),
@@ -933,8 +935,8 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             if ns_path {
                 let ns = ast.exprs[ea.to_usize()].text.clone()
                 let shadowed = match lookup_local(c, ns.as_str()) { Some(_) => true, None => false }
-                if !shadowed && (ns.as_str() == "String" || ns.as_str() == "Vec") {
-                    // Static constructor (`String.from(s)`, `Vec.new()`): a call, not a method on a value.
+                if checked.module_calls[off + eu] || (!shadowed && (ns.as_str() == "String" || ns.as_str() == "Vec")) {
+                    // Module functions and static constructors have no receiver argument.
                     let mut arg_ops: Vec<u32> = Vec.new()
                     let mut i = els.to_usize()
                     let ie = i + ell.to_usize()
@@ -947,7 +949,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                     let mut k = 0usize
                     while k < arg_ops.len() {
                         let _ = copy_op(mut c, arg_ops[k])
-                        c.f.arg_modes.push(.Read)
+                        c.f.arg_modes.push(ast.call_args[els.to_usize() + k].mode)
                         k += 1usize
                     }
                     let mut cn = ns
@@ -1010,6 +1012,21 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
         }
         .Index => {
             let base_op = lower_expr(ast, checked, off, mut c, ea)
+            let idx = eb.to_usize()
+            if match ast.exprs[idx].kind { .Range => true, _ => false } {
+                let a = ast.exprs[idx].a
+                let b = ast.exprs[idx].b
+                let lo = if a == NO_NODE { op_unit(mut c) } else { lower_expr(ast, checked, off, mut c, a) }
+                let hi = if b == NO_NODE { op_unit(mut c) } else { lower_expr(ast, checked, off, mut c, b) }
+                let os = c.f.ops.len().to_u32()
+                let _ = copy_op(mut c, base_op)
+                let _ = copy_op(mut c, lo)
+                let _ = copy_op(mut c, hi)
+                return emit_assign_rval(mut c, ety.as_str(), MirRval {
+                    kind: .Slice, op_code: if ast.exprs[idx].bool_val { 1u32 } else { 0u32 },
+                    name: String.new(), ops_start: os, ops_len: 3u32, modes_start: 0u32, names_start: 0u32,
+                })
+            }
             let idx_op = lower_expr(ast, checked, off, mut c, eb)
             let os = c.f.ops.len().to_u32()
             let _ = copy_op(mut c, base_op)
@@ -1820,6 +1837,7 @@ fn push_rval_fmt(mut out: String, k: RvalKind, name: str) {
         .Unary => { out.push_str("unary") }
         .Field => { out.push_str("field "); out.push_str(name) }
         .Index => { out.push_str("index") }
+        .Slice => { out.push_str("slice") }
         .StructLit => { out.push_str("struct "); out.push_str(name) }
         .EnumLit => { out.push_str("enum "); out.push_str(name) }
         .TupleLit => { out.push_str("tuple") }

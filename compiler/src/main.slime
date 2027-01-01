@@ -294,7 +294,7 @@ pub fn main() uses { Process, Fs, Console } {
             }
         }
         let rt_src = bytes_to_str_lossy(rt_bytes.as_slice())
-        let c_src = emit_c_program(res, rt_src.as_str())
+        let c_src = emit_c_program(res, take checked, rt_src.as_str())
         if cs == "emit-c" {
             if out_path.len() > 0usize {
                 match Fs.write_atomic(out_path.as_str(), c_src.as_bytes()) {
