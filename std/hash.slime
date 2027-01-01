@@ -1,4 +1,4 @@
-//! Layer 1 freestanding `@no_alloc` keyed SipHash-2-4.
+//! Layer 1 freestanding `@no_alloc` keyed SipHash-2-4 and unkeyed BLAKE3.
 //!
 //! Deterministic across every target (VM, JIT, native, Wasm32): callers supply
 //! `(k0, k1)` explicitly so hashing resists crafted collision inputs without
@@ -158,4 +158,180 @@ test "siphash24 matches official reference vector" {
     s.write_bytes(msg[0usize..5usize])
     s.write_bytes(msg[5usize..15usize])
     assert s.finish() == 0xa129ca6149be45e5u64
+}
+
+// BLAKE3 in ordinary, unkeyed mode. The chaining value is the low
+// eight output words. Digest bytes require a separate ROOT flag.
+const B3_IV: [u32; 8] = [
+    0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+    0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32
+]
+const B3_PERMUTE: [usize; 16] = [
+    2usize, 6usize, 3usize, 10usize, 7usize, 0usize, 4usize, 13usize,
+    1usize, 11usize, 12usize, 5usize, 9usize, 14usize, 15usize, 8usize
+]
+const B3_START: u32 = 1u32
+const B3_END: u32 = 2u32
+const B3_PARENT: u32 = 4u32
+const B3_ROOT: u32 = 8u32
+
+@no_alloc
+fn b3_rotr(x: u32, shift: u32) -> u32 {
+    (x >> shift) | (x << (32u32 - shift))
+}
+
+@no_alloc
+fn b3_mix(mut state: [u32], i: usize, j: usize, k: usize, l: usize, x: u32, y: u32) {
+    let mut a = state[i].wrapping_add(state[j]).wrapping_add(x)
+    let mut d = b3_rotr(state[l] ^ a, 16u32)
+    let mut c = state[k].wrapping_add(d)
+    let mut b = b3_rotr(state[j] ^ c, 12u32)
+    a = a.wrapping_add(b).wrapping_add(y)
+    d = b3_rotr(d ^ a, 8u32)
+    c = c.wrapping_add(d)
+    b = b3_rotr(b ^ c, 7u32)
+    state[i] = a
+    state[j] = b
+    state[k] = c
+    state[l] = d
+}
+
+@no_alloc
+fn b3_compress(cv: [u32; 8], block: [u32; 16], index: u64, len: u32, flags: u32) -> [u32; 8] {
+    let mut s = [
+        cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+        B3_IV[0], B3_IV[1], B3_IV[2], B3_IV[3],
+        (index & 0xffffffffu64).to_u32(), (index >> 32u32).to_u32(), len, flags
+    ]
+    let mut m = block
+    for round in 0usize..7usize {
+        b3_mix(mut s, 0, 4, 8, 12, m[0], m[1])
+        b3_mix(mut s, 1, 5, 9, 13, m[2], m[3])
+        b3_mix(mut s, 2, 6, 10, 14, m[4], m[5])
+        b3_mix(mut s, 3, 7, 11, 15, m[6], m[7])
+        b3_mix(mut s, 0, 5, 10, 15, m[8], m[9])
+        b3_mix(mut s, 1, 6, 11, 12, m[10], m[11])
+        b3_mix(mut s, 2, 7, 8, 13, m[12], m[13])
+        b3_mix(mut s, 3, 4, 9, 14, m[14], m[15])
+        if round != 6usize {
+            let prior = m
+            for i in 0usize..16usize { m[i] = prior[B3_PERMUTE[i]] }
+        }
+    }
+    let mut next = [0u32; 8]
+    for i in 0usize..8usize { next[i] = s[i] ^ s[i + 8usize] }
+    next
+}
+
+@no_alloc
+fn b3_chunk(bytes: [u8], counter: u64, root: bool) -> [u32; 8] {
+    assert bytes.len() <= 1024usize
+    let mut cv = B3_IV
+    let mut at = 0usize
+    let mut flags = B3_START
+    loop {
+        let n = (bytes.len() - at).min(64usize)
+        let mut block = [0u32; 16]
+        for i in 0usize..n {
+            let shift = (i % 4usize).to_u32() * 8u32
+            block[i / 4usize] |= bytes[at + i].to_u32() << shift
+        }
+        at += n
+        if at == bytes.len() {
+            flags |= B3_END
+            if root { flags |= B3_ROOT }
+            break b3_compress(cv, block, counter, n.to_u32(), flags)
+        }
+        cv = b3_compress(cv, block, counter, 64u32, flags)
+        flags = 0u32
+    }
+}
+
+@no_alloc
+fn b3_bytes(cv: [u32; 8]) -> [u8; 32] {
+    let mut out = [0u8; 32]
+    for i in 0usize..32usize {
+        let shift = (i % 4usize).to_u32() * 8u32
+        out[i] = ((cv[i / 4usize] >> shift) & 255u32).to_u8()
+    }
+    out
+}
+
+@no_alloc
+fn b3_parent(left: [u32; 8], right: [u32; 8], root: bool) -> [u32; 8] {
+    let mut words = [0u32; 16]
+    for i in 0usize..8usize {
+        words[i] = left[i]
+        words[i + 8usize] = right[i]
+    }
+    let flags = if root { B3_PARENT | B3_ROOT } else { B3_PARENT }
+    b3_compress(B3_IV, words, 0u64, 64u32, flags)
+}
+
+/// Return the non-root chaining value of one chunk of at most 1024 bytes.
+/// The counter counts chunks from the start of the complete message.
+@no_alloc
+pub fn blake3_chunk_cv(data: [u8], counter: u64) -> [u32; 8] {
+    b3_chunk(data, counter, false)
+}
+
+/// Join two non-root chaining values to form another non-root node.
+@no_alloc
+pub fn blake3_parent_cv(left: [u32; 8], right: [u32; 8]) -> [u32; 8] {
+    b3_parent(left, right, false)
+}
+
+/// Return the digest from the two top-level subtrees of a multi-chunk input.
+@no_alloc
+pub fn blake3_parent_root(left: [u32; 8], right: [u32; 8]) -> [u8; 32] {
+    b3_bytes(b3_parent(left, right, true))
+}
+
+// A 64-bit byte length spans at most 2^54 chunks. Each pending
+// subtree corresponds to a set bit in the completed chunk count.
+// Keep the rightmost chunk separate until the last join is known.
+@no_alloc
+fn b3_tree(data: [u8], counter: u64, root: bool) -> [u32; 8] {
+    if data.len() <= 1024usize { return b3_chunk(data, counter, root) }
+    let mut stack = [[0u32; 8]; 54]
+    let mut depth = 0usize
+    let mut at = 0usize
+    let mut chunks = 0u64
+    while data.len() - at > 1024usize {
+        let end = at + 1024usize
+        let mut node = blake3_chunk_cv(data[at..end], counter + chunks)
+        chunks += 1u64
+        let mut total = chunks
+        while (total & 1u64) == 0u64 {
+            depth -= 1usize
+            node = blake3_parent_cv(stack[depth], node)
+            total = total >> 1u32
+        }
+        stack[depth] = node
+        depth += 1usize
+        at = end
+    }
+    let mut result = blake3_chunk_cv(data[at..data.len()], counter + chunks)
+    while depth > 0usize {
+        depth -= 1usize
+        result = b3_parent(stack[depth], result, root && depth == 0usize)
+    }
+    result
+}
+
+/// Return a non-root subtree chaining value. Requires a positive power
+/// of two full chunks and a starting counter aligned to the subtree size.
+@no_alloc
+pub fn blake3_subtree_cv(data: [u8], counter: u64) -> [u32; 8] {
+    let count = data.len().to_u64() / 1024u64
+    assert count > 0u64 && data.len() % 1024usize == 0usize
+    assert (count & (count - 1u64)) == 0u64
+    assert (counter & (count - 1u64)) == 0u64
+    b3_tree(data, counter, false)
+}
+
+/// Compute the standard 32-byte unkeyed BLAKE3 digest.
+@no_alloc
+pub fn blake3(data: [u8]) -> [u8; 32] {
+    b3_bytes(b3_tree(data, 0u64, true))
 }
