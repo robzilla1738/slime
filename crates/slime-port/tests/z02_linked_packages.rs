@@ -2640,3 +2640,35 @@ test "frontier markers" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_option_read() {
+    let source = r#"namespace option_read
+pub struct Boxed<T> { pub values:Vec<T> }
+pub fn Boxed.lookup<T>(r:Boxed<T>, i:u64) -> Option<view T> {
+    r.values.get_view(i)
+}
+pub fn Boxed.bump(mut r:Boxed<u64>) {
+    let row:[u64] = r.values.slice_mut(1u64, 2u64)
+    row[0] += 4u64
+}
+test "read after write" {
+    let b=Boxed<u64> { values:Vec.filled(2u64, 33u64) }
+    b.bump()
+    assert b.lookup(0u64) is .Some(33)
+    assert b.lookup(1u64) is .Some(37)
+    assert b.lookup(2u64) is .None
+}
+"#;
+    let dir = source_tree(
+        "option_read",
+        &[
+            ("package.blood", "Package { name: \"option_read\", caps: [] }\n"),
+            ("option_read.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
