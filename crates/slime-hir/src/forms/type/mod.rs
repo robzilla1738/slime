@@ -266,12 +266,12 @@ impl<'a> LowerCtx<'a> {
                 if segments.len() == 1
                     && segments[0] == "Self"
                     && path.segments[0].generics.is_empty()
-                    && !self.in_self_builtin_expansion
+                    && !self.in_self_impl_expansion
                 {
-                    if let Some(target_ast) = self.self_builtin_target.last().and_then(|t| t.clone()) {
-                        self.in_self_builtin_expansion = true;
+                    if let Some(target_ast) = self.self_impl_target.last().and_then(|t| t.clone()) {
+                        self.in_self_impl_expansion = true;
                         let expanded = self.lower_type_at(&target_ast, parameter);
-                        self.in_self_builtin_expansion = false;
+                        self.in_self_impl_expansion = false;
                         return HirType {
                             id,
                             kind: expanded.kind,

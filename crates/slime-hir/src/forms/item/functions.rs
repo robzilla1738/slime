@@ -277,8 +277,8 @@ impl<'a> LowerCtx<'a> {
                     }
                 })
                 .or_else(|| {
-                    if p.is_self && builtin_owner.is_some() {
-                        let target_ast = self.self_builtin_target.last()?.clone()?;
+                    if p.is_self {
+                        let target_ast = self.self_impl_target.last()?.clone()?;
                         Some(self.lower_type_at(&target_ast, true))
                     } else {
                         None
