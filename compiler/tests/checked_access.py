@@ -7,7 +7,7 @@ import unittest
 
 
 class CheckedAccess(unittest.TestCase):
-    def check_program(self, text, *, stdout=None, trap=None, vm=True):
+    def check_program(self, text, *, stdout=None, trap=None):
         with tempfile.TemporaryDirectory(dir=".") as work:
             source = Path(work) / "fixture.slime"
             binary = Path(work) / "fixture"
@@ -16,9 +16,7 @@ class CheckedAccess(unittest.TestCase):
             compiler = os.environ["Z03_SLIMEC"]
             subprocess.run([compiler, "build", source, "--rt", "compiler/rt/slime_selfhost_rt.c",
                             "-o", binary], check=True)
-            engines = {"seed": [seed, "run", source], "native": [binary]}
-            if vm:
-                engines["vm"] = [compiler, "run", source]
+            engines = {"seed": [seed, "run", source], "native": [binary], "vm": [compiler, "run", source]}
             for engine, args in engines.items():
                 with self.subTest(engine=engine, program=text):
                     run = subprocess.run(args, capture_output=True, text=True, timeout=10)
@@ -69,8 +67,50 @@ class CheckedAccess(unittest.TestCase):
                               ("4294967296u64", "u32"), ("2147483648u32", "i32"),
                               ("18446744073709551615u64", "i64"), ("4294967296.0f64", "u32")]:
             self.check_program(f"pub fn main() {{ let n = {value}; println(n.to_{target}()) }}",
-                               trap=("IntegerOverflow", "cast overflow"),
-                               vm=value not in {"18446744073709551615u64", "4294967296.0f64"})
+                               trap=("IntegerOverflow", "cast overflow"))
+
+    def test_unsigned_high_bit(self):
+        self.check_program("""
+            pub fn main() {
+                let n = 18446744073709551615u64
+                println(n)
+                println(n >> 63u32)
+                println(n / 2u64)
+                println(n % 10u64)
+                println(n << 1u32)
+                println(n > 0u64)
+                println(n - 9223372036854775808u64)
+                println(9223372036854775807u64 + 1u64)
+                println(0xffff_ffff_ffff_ffffu64 == n)
+            }
+        """, stdout="18446744073709551615\n1\n9223372036854775807\n5\n18446744073709551614\ntrue\n9223372036854775807\n9223372036854775808\ntrue\n")
+
+    def test_unsigned_traps(self):
+        for expr, reference, reason in [
+            ("n / 0u64", "DivideByZero", "divide by zero"),
+            ("n % 0u64", "DivideByZero", "remainder by zero"),
+            ("n >> 64u32", "IntegerOverflow", "shift"),
+            ("n + 1u64", "IntegerOverflow", "add overflow"),
+            ("n * 2u64", "IntegerOverflow", "mul overflow"),
+        ]:
+            self.check_program(f"pub fn main() {{ let n = 18446744073709551615u64; println({expr}) }}",
+                               trap=(reference, reason))
+
+    def test_floating_point(self):
+        self.check_program("""
+            pub fn main() {
+                let precise = 3.141592653589793f64
+                let rounded = 16777216.0f32 + 1.0f32
+                println(precise)
+                println(rounded)
+                println(1.0e-6f64)
+                println((3.5f64 * 2.0f64).to_i64())
+                println(rounded > 3.0f32)
+                println(-0.0f32)
+                println(1.0f64 / 0.0f64)
+                println(0.0f64 / 0.0f64)
+            }
+        """, stdout="3.141592653589793\n16777216\n0.000001\n7\ntrue\n-0\nInf\nNaN\n")
 
     def test_slice_bounds(self):
         for init in ["let v = [10i32, 20i32]", 'let v = "ab".as_bytes()']:
