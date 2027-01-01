@@ -49,6 +49,20 @@ class Callables(unittest.TestCase):
             }
         """, "10\n6\n", "pub fn next(a: i32) -> i32 { a + 1 }")
 
+    def test_selection_and_generic_invocation(self):
+        self.compare("""
+            fn add(x: i32) -> i32 { x + 11 }
+            fn sub(x: i32) -> i32 { x - 4 }
+            fn pick(flag: bool) -> fn(i32) -> i32 { if flag { add } else { sub } }
+            fn apply<T, U>(x: T, f: fn(T) -> U) -> U { f(x) }
+            pub fn main() {
+                let selected = pick(false)
+                println(selected(22))
+                println(apply(2, add))
+                println(apply(7, pick(true)))
+            }
+        """, "18\n13\n18\n")
+
     def test_incompatible_callbacks(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             path = Path(work) / "main.slime"
