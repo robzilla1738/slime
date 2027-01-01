@@ -46,3 +46,34 @@ with the reviewer case available.
 export CARGO_TARGET_DIR="$PWD/target"
 python3 -B crates/slime-migrate/tests/review_mixed_forward.py
 ```
+
+## Child imports from private parent bindings
+
+At 58348308 both Rust callers returned 42. The Slime direct control
+returned 42, but the inherited case reported E0203 for a renamed
+private binding, an item from a glob and an omitted Rust HashMap.
+3af94ddc resolves each direct child binding to its source without
+exporting the private imports. Local glob reexports are followed to
+a fixed point. Conditional and ambiguous imports remain out of scope.
+
+On arm64 macOS with Rust 1.100.1, Python 3.15.3 and Slime 2fe420a5,
+both clients passed in 0.899 s, the five prior client cases and ten
+Rust regressions passed, and scoped strict Clippy passed. The translator
+was 10,970,112 debug bytes. The whole slime-hir translation now reaches
+17 checker errors in traits, constants and block items. No E0203 remains.
+Release overhead and full crate compatibility remain open.
+
+```sh
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
+export SLIME_BIN="$PWD/target/debug/slime"
+cargo build -q --offline --locked -p slime-migrate
+python3 -B crates/slime-migrate/tests/test_parent_bindings.py -v
+for case in forwarding prelude_export module_packages; do
+    python3 -B "crates/slime-migrate/tests/test_${case}.py"
+done
+cargo test -q --locked --offline -p slime-migrate --test z01_w4b_regressions --test z01_layout --test z01_review_layout_imports
+cargo clippy -q --locked --offline --no-deps -p slime-migrate --lib -- -D warnings
+wc -c target/debug/slime-migrate
+target/debug/slime-migrate crate crates/slime-hir -o target/parent-bindings --json >target/parent-bindings.json
+"$SLIME_BIN" check target/parent-bindings --offline
+```
