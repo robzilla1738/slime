@@ -4593,3 +4593,38 @@ test "visitor fails before reading later entries and preserves the payload" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_qualified_slots() {
+    let source = r#"namespace qualified_slots
+pub trait Append {
+    fn add(mut row:Self, n:u64)
+}
+impl Append for Vec<u64> {
+    fn add(mut row:Self, n:u64) { row.push(n+1u64) }
+}
+pub struct Bucket {pub total:u64}
+impl Append for Bucket {
+    fn add(mut row:Self,n:u64) { row.total+=n }
+}
+test "direct qualified calls use the selected concrete receiver type" {
+    let row=Vec.new<u64>()
+    let box1=Bucket {total:2u64}
+    Append.add(mut row, 7u64)
+    Append.add(mut box1, 9u64)
+    assert box1.total==11u64
+    assert row[0u64]==8u64
+}
+"#;
+    let dir = source_tree(
+        "qualified_slots",
+        &[
+            ("package.blood", "Package { name: \"qualified_slots\", caps: [] }\n"),
+            ("qualified_slots.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
