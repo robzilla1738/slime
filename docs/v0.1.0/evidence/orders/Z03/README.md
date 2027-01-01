@@ -2805,3 +2805,52 @@ stage two and stage three builds took 17.00, 5.99 and 5.56 s, with
 identical last two outputs. Relative to 95b3ae4c the compiler binary
 is unchanged at 1,019,224 bytes and C grew from 2,722,564 to 2,728,483
 bytes. Guarded size and performance qualification remain separate.
+
+## Local path dependencies
+
+Proofs dc5fbb71, 6f542787 and 68460183, implementation 216eb2ec.
+Darwin 27.3.1 arm64, Clang 23.1.8, Python 3.15.3 and Rust Slime
+0.0.10. Use a release Rust seed with str.view_utf8 (tested with
+44fc823d) as SLIME and a current Rust compiler as TABLE_SEED.
+Before repair a standalone client passed but transitive score dispatch
+failed. Cycles and missing manifest paths were accepted. An intermediate
+check revealed invalid UTF-8 still reached MIR translation.
+
+```sh
+"$TABLE_SEED" check compiler/src/main.slime
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/paths-final/$d; done
+root=target/z03/paths-final
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/path_packages.py
+python3 -B compiler/tests/module_calls.py
+python3 -B compiler/tests/leading_operators.py
+```
+
+Eight dependency checks, four module checks and five continuation
+checks passed. Path dependencies use the standard TOML parser, an
+iterative postorder walk and each library's own source entry. The
+consumer runs without including dependency test bodies. The graph
+rejects missing paths, name mismatches, cycles, implicit transitive
+imports and ungranted effects. audio_graph, cli_args, csv_table,
+db_postgres, db_sqlite, http_head and wal_frame ran in the VM and
+native backend. Rust, second and third stage builds took 19.90, 8.94
+and 7.09 s. Stages two and three matched byte for byte.
+
+Relative to a9f56950 the binary grew from 1,019,224 to 1,069,928
+bytes (+4.97%) and C from 2,728,483 to 2,842,963 bytes. This is over
+1% locally. Keep size and speed qualification open. This covers
+relative local paths, the manifest directory and its src folder,
+empty capability grants and distinct module names. Registry fetching,
+workspace and lock resolution, alternate dependency names, nonempty
+grants and general package-name disambiguation are outside this proof.
+Native execution of edge_science and parity for remaining consumers
+including dataframe are still open.
