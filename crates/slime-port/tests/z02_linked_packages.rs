@@ -5124,3 +5124,32 @@ pub fn broadcast(mut rows:[u64]) needs { std.tasks.Tasks } {
     assert_eq!(report.prod_fns_clean, 0);
     assert_eq!(report.diag_counts.get("M_BLOOD_WORKER"), Some(&1));
 }
+
+#[test]
+fn blood_associated_projection() {
+    let source = r#"namespace associated_projection
+pub trait Sample<P> {
+   fn at(xs:[Self], index:u64)->P
+}
+impl Sample<u64> for u32 {
+   fn at(xs:[u32], index:u64)->u64 { xs[index].to_u64()+1u64 }
+}
+pub fn second<T:std.Copy + std.Shareable + Sample<P>, P:std.Shareable>(data:[T])->P{
+    Sample.at(data,1u64)
+}
+test "associated operation uses a scalar receiver bound inferred from a slice" {
+    assert second<u32,u64>([3u32,8u32])==9u64
+}
+"#;
+    let dir = source_tree(
+        "associated_projection",
+        &[
+            ("package.blood", "Package { name: \"associated_projection\", caps: [] }\n"),
+            ("associated_projection.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
