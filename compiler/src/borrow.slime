@@ -11,7 +11,7 @@ use crate.token.{Diag, diag_new, unsigned_magnitude}
 use crate.ast.{
     Ast, ExprKind, ItemKind, NO_NODE, ParamMode, PatKind, StmtKind,
 }
-use crate.resolve.{ResolvedProgram, resolve_type, expand_use_paths, split_use_leaf}
+use crate.resolve.{ResolvedProgram, resolve_function, resolve_type, expand_use_paths, split_use_leaf}
 use crate.check.{CheckResult, array_elem_ty, base_type_head, generic_inner, is_copy_primitive, is_exchange, mutates_receiver, receiver_call, split_top_comma, ty_to_str, wrapped_method}
 
 @copy
@@ -60,6 +60,9 @@ struct TextLoan {
 }
 
 struct BorrowCtx {
+    table_params: Vec<bool>,
+    transfers: Vec<(usize, usize, usize)>,
+    item: usize,
     text_loans: Vec<TextLoan>,
     loans: Vec<CaptureLoan>,
     capture_limit: usize,
@@ -481,6 +484,23 @@ fn check_loan(mut ctx: BorrowCtx, idx: usize, write: bool, start: u32, end: u32)
     }
 }
 
+fn transfers_table(ctx: BorrowCtx, mi: usize, item: usize, index: usize) -> bool {
+    let mut i = 0usize
+    while i < ctx.transfers.len() {
+        if ctx.transfers[i].0 == mi && ctx.transfers[i].1 == item && ctx.transfers[i].2 == index { return true }
+        i += 1usize
+    }
+    false
+}
+
+fn move_table_result(ast: Ast, checked: CheckResult, off: usize, mut ctx: BorrowCtx, id: u32) {
+    let u = id.to_usize()
+    if id != NO_NODE && match ast.exprs[u].kind { .Path => true, _ => false } &&
+       checked.expr_types[off + u].starts_with("table<") {
+        check_move_or_mut(mut ctx, ast.exprs[u].text.as_str(), true, ast.exprs[u].start, ast.exprs[u].end)
+    }
+}
+
 fn check_move_or_mut(mut ctx: BorrowCtx, name: str, is_move: bool, start: u32, end: u32) {
     let conflict = view_conflict(ctx, name, end)
     if conflict.len() != 0usize {
@@ -497,6 +517,9 @@ fn check_move_or_mut(mut ctx: BorrowCtx, name: str, is_move: bool, start: u32, e
                 ctx.diags.push(diag_new("E0401", msg.as_str(), start, end))
             }
             if is_move && !ctx.locals[idx].is_copy {
+                if idx < ctx.table_params.len() && ctx.table_params[idx] && !transfers_table(ctx, ctx.mod_index, ctx.item, idx) {
+                    ctx.transfers.push((ctx.mod_index, ctx.item, idx))
+                }
                 ctx.locals[idx].moved = true
                 ctx.locals[idx].move_reason = if idx < ctx.capture_limit { MoveReason.Taken } else { MoveReason.Ordinary }
             }
@@ -765,6 +788,23 @@ fn borrow_call(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
                     ctx.diags.push(diag_new("E0406", "call site must mark argument `mut` for `mut` parameter", ast_s, ast_e))
                 }
                 borrow_expr(prog, checked, mod_off, ast, mut ctx, av, use_pos)
+                if checked.expr_types[mod_off + av.to_usize()].starts_with("table<") {
+                    let target = match site {
+                        Some(i) => Some((checked.receivers[i].module_id, checked.receivers[i].item)),
+                        None => {
+                            let mut name = ast.exprs[ea.to_usize()].text.clone()
+                            if checked.module_calls[mod_off + eu] {
+                                name.push_str("."); name.push_str(ast.exprs[eu].text.as_str())
+                            }
+                            resolve_function(prog, ctx.mod_index, name.as_str())
+                        }
+                    }
+                    if let Some((mi, item)) = target {
+                        if transfers_table(ctx, mi, item, arg_idx) {
+                            move_table_result(ast, checked, mod_off, mut ctx, av)
+                        }
+                    }
+                }
             }
         }
         arg_idx += 1usize
@@ -791,6 +831,25 @@ fn loop_edge(mut ctx: BorrowCtx, label: str, exits: bool, start: u32, end: u32) 
             li += 1usize
         }
         return
+    }
+}
+
+fn check_table_callback(ast: Ast, checked: CheckResult, off: usize, mut ctx: BorrowCtx, eu: usize) {
+    let n = ast.exprs[eu].list_len
+    if n == 0u32 { return }
+    let arg = ast.call_args[(ast.exprs[eu].list_start + n - 1u32).to_usize()].value
+    if arg == NO_NODE { return }
+    let callback = checked.closure_ids[off + arg.to_usize()]
+    if callback == NO_NODE { return }
+    let Some(owner) = root_ident_of_expr(ast, ast.exprs[eu].a) else { return }
+    let id = callback.to_usize()
+    let mut i = 0usize
+    while i < checked.lambdas[id].captures.len() {
+        if checked.lambdas[id].captures[i].name == owner {
+            ctx.diags.push(diag_new("E0404", "table callback cannot capture the mutating receiver", ast.exprs[eu].start, ast.exprs[eu].end))
+            return
+        }
+        i += 1usize
     }
 }
 
@@ -997,6 +1056,7 @@ fn visit_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: 
             if mutates_receiver(checked.expr_types[mod_off + ea.to_usize()].as_str(), method.as_str()) {
                 if checked.expr_types[mod_off + ea.to_usize()].starts_with("table<") {
                     check_table_access(ast, mut ctx, ea, est, een)
+                    check_table_callback(ast, checked, mod_off, mut ctx, eu)
                 }
                 match root_ident_of_expr(ast, ea) {
                     Some(name) => check_move_or_mut(mut ctx, name.as_str(), false, est, een),
@@ -1103,6 +1163,7 @@ fn visit_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: 
         .Continue => loop_edge(mut ctx, ast.exprs[eu].text.as_str(), false, est, een),
         .Return => {
             borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
+            move_table_result(ast, checked, mod_off, mut ctx, ea)
             check_text_escape(ast, checked, mod_off, mut ctx, ea, 2u32)
         }
         .Break => {
@@ -1267,6 +1328,7 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
         si += 1usize
     }
     borrow_expr(prog, checked, mod_off, ast, mut ctx, tail, use_pos)
+    move_table_result(ast, checked, mod_off, mut ctx, tail)
     let depth = ctx.scope_depth
     check_text_escape(ast, checked, mod_off, mut ctx, tail, depth)
     // A nested guard can capture both an outer registration's locals
@@ -1297,6 +1359,8 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
     if body == NO_NODE { return }
     ctx.locals.clear()
     ctx.text_loans.clear()
+    ctx.table_params.clear()
+    ctx.item = iu
     ctx.type_params.clear()
     collect_copy_bounds(ast, mut ctx, iu)
     ctx.scope_depth = 1u32
@@ -1313,6 +1377,7 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
         } else {
             ty_to_str(ast, ast.params[pi].ty)
         }
+        ctx.table_params.push(ty_name.starts_with("table<"))
         let tid = ast.params[pi].ty
         let writable = tid != NO_NODE && match ast.tys[tid.to_usize()].kind { .MutView => true, _ => false }
         let copy = is_copy_type_name(prog, ctx, ty_name.as_str())
@@ -1328,7 +1393,19 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
 }
 
 pub fn borrow_check_program(prog: ResolvedProgram, checked: CheckResult) -> Vec<Diag> {
-    let mut ctx = BorrowCtx { text_loans: Vec.new(), loans: Vec.new(), capture_limit: 0usize, deferred_reads: Vec.new(), locals: Vec.new(), type_params: Vec.new(), mod_index: 0usize, cur_mod: String.new(), scope_depth: 0u32, loops: Vec.new(), diags: Vec.new() }
+    let mut ctx = BorrowCtx { table_params: Vec.new(), transfers: Vec.new(), item: 0usize, text_loans: Vec.new(), loans: Vec.new(), capture_limit: 0usize, deferred_reads: Vec.new(), locals: Vec.new(), type_params: Vec.new(), mod_index: 0usize, cur_mod: String.new(), scope_depth: 0u32, loops: Vec.new(), diags: Vec.new() }
+    // Inferred ownership transfers propagate through mutually recursive
+    // functions. Each pass adds at least one new parameter or terminates.
+    loop {
+        let previous = ctx.transfers.len()
+        ctx.diags.clear()
+        borrow_modules(prog, checked, mut ctx)
+        if previous == ctx.transfers.len() { break }
+    }
+    ctx.diags
+}
+
+fn borrow_modules(prog: ResolvedProgram, checked: CheckResult, mut ctx: BorrowCtx) {
     let mut mi = 0usize
     while mi < prog.mods.len() {
         ctx.cur_mod = prog.mods[mi].name.clone()
@@ -1359,5 +1436,4 @@ pub fn borrow_check_program(prog: ResolvedProgram, checked: CheckResult) -> Vec<
         }
         mi += 1usize
     }
-    ctx.diags
 }

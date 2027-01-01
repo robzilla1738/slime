@@ -2,6 +2,7 @@
 //! CFG verifier, constant folding, and canonical deterministic printer.
 
 use crate.instantiate.{concrete_type, const_argument}
+use crate.table_layout.{stat_width}
 use crate.reflection.{Descriptor, dispatch, expand_schema, projection, property}
 use crate.token.{Diag, diag_new}
 use crate.ast.{
@@ -1334,10 +1335,15 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                 c.f.arg_modes.push(arg_modes_l[k])
                 k += 1usize
             }
+            let mut width = 0u32
+            if etext == "stats" && recv.starts_with("table<") {
+                let ty = concrete_type(ast, checked.instances, c.active, recv.as_str())
+                width = stat_width(checked, ty.as_str()).unwrap()
+            }
             let direct = target.len() > 0usize
             let result = emit_assign_rval(mut c, ety.as_str(), MirRval {
                 kind: if direct { RvalKind.Call } else { RvalKind.MethodCall },
-                op_code: 0u32, name: if direct { target } else { etext },
+                op_code: width, name: if direct { target } else { etext },
                 ops_start: os, ops_len: arg_ops.len().to_u32(), modes_start: ms, names_start: 0u32,
             })
             store_places(mut c, mut stores)

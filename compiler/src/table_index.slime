@@ -14,6 +14,9 @@ struct Slot {
 
 pub struct TableIndex {
     pub capacity: u32,
+    pub growth: u32,
+    pub retired: u32,
+    pub slot_capacity: u32,
     pub arena: u32,
     first: u32,
     last: u32,
@@ -21,13 +24,14 @@ pub struct TableIndex {
 }
 
 pub fn empty_table() -> TableIndex {
-    TableIndex { capacity: 0u32, arena: 0u32, first: END, last: END, slots: Vec.new() }
+    TableIndex { capacity: 0u32, growth: 0u32, retired: 0u32, slot_capacity: 0u32, arena: 0u32, first: END, last: END, slots: Vec.new() }
 }
 
 pub fn copy_table(index: TableIndex) -> TableIndex {
     let mut copy = TableIndex {
+        growth: index.growth, retired: index.retired, slot_capacity: index.slot_capacity,
         capacity: index.capacity, arena: index.arena, first: index.first, last: index.last,
-        slots: Vec.with_capacity(index.slots.len()),
+        slots: Vec.with_capacity(index.slot_capacity.to_usize()),
     }
     for i in 0usize..index.slots.len() { copy.slots.push(index.slots[i]) }
     copy
@@ -45,12 +49,32 @@ pub fn table_id(index: TableIndex, dense: usize) -> (u32, u32) {
     (slot, index.slots[slot.to_usize()].generation)
 }
 
+pub fn table_holes(index: TableIndex, len: usize) -> usize {
+    index.slots.len() - len - index.retired.to_usize()
+}
+
+pub fn table_reserve(mut index: TableIndex, need: u32) -> bool {
+    if need > END - index.retired { return false }
+    let slots = need + index.retired
+    if slots > index.slot_capacity {
+        index.slots.reserve(slots.to_usize() - index.slots.len())
+        index.slot_capacity = slots
+    }
+    if need > index.capacity {
+        index.capacity = need
+        index.growth += 1u32
+    }
+    true
+}
+
 pub fn table_insert(mut index: TableIndex, dense: usize, fixed: bool) -> bool {
-    if dense >= index.capacity.to_usize() || (index.first == END && index.slots.len() >= index.capacity.to_usize()) {
-        if fixed || index.capacity == END { return false }
-        index.capacity = if index.capacity == 0u32 { 1u32 }
-            else if index.capacity > END / 2u32 { END }
-            else { index.capacity * 2u32 }
+    if dense >= index.capacity.to_usize() || (index.first == END && index.slots.len() >= index.slot_capacity.to_usize()) {
+        if fixed || dense >= END.to_usize() { return false }
+        let need = if dense < index.capacity.to_usize() { dense.to_u32() + 1u32 }
+            else if dense == 0usize { 4u32 }
+            else if dense > (END / 2u32).to_usize() { return false }
+            else { dense.to_u32() * 2u32 }
+        if !table_reserve(mut index, need) { return false }
     }
     let mut slot = index.first
     if slot != END {
@@ -82,7 +106,7 @@ pub fn table_remove(mut index: TableIndex, dense: usize, count: usize, swap: boo
         if index.last == END { index.first = slot }
         else { index.slots[index.last.to_usize()].next = slot }
         index.last = slot
-    }
+    } else { index.retired += 1u32 }
     let last = count - 1usize
     if swap {
         if dense != last { relocate(mut index, dense, last) }

@@ -100,6 +100,204 @@ static inline void *slime_vec_reserve(void *ptr, size_t width, size_t *cap,
 
 enum slime_vec_op { SLIME_GET, SLIME_REMOVE, SLIME_SWAP_REMOVE };
 
+/* A table owns dense typed rows and a two-way index. The reverse mapping
+ * occupies the same slot array but is indexed by dense position. Slot reuse
+ * is FIFO, and a handle is valid only for one arena and generation. */
+typedef struct { uint32_t arena, slot, generation; } slime_table_id;
+typedef struct { uint32_t dense, reverse, generation, next; } slime_table_slot;
+typedef struct {
+    unsigned char *rows;
+    slime_table_slot *slots;
+    size_t width;
+    uint32_t len, capacity, slot_capacity, count, first, last, arena, retired, growth;
+    bool visiting;
+} slime_table;
+
+static void slime_table_require_exclusive(const slime_table *t) {
+    if (t->visiting) slime_trap("table callback alias");
+}
+
+static void slime_table_end(void **captures) {
+    slime_table *t = captures[0];
+    t->visiting = false;
+}
+
+static void slime_table_begin(slime_guard *guard, void **captures) {
+    slime_table *t = captures[0];
+    slime_table_require_exclusive(t);
+    t->visiting = true;
+    slime_push_guard(guard, slime_table_end, captures, false);
+}
+
+static uint32_t slime_table_arena;
+
+static slime_table slime_table_take(slime_table *source) {
+    slime_table_require_exclusive(source);
+    slime_table value = *source;
+    *source = (slime_table){0};
+    return value;
+}
+
+static void slime_table_replace(slime_table *target, slime_table value) {
+    slime_table_require_exclusive(target);
+    free(target->rows);
+    free(target->slots);
+    *target = value;
+}
+
+static void slime_table_drop(void **captures) {
+    slime_table_replace(captures[0], (slime_table){0});
+}
+
+typedef struct {
+    size_t f_len, f_capacity, f_holes, f_retired_slots, f_growth_count, f_bytes_used;
+} slime_table_stats;
+
+static slime_table_stats slime_table_snapshot(const slime_table *t, size_t width) {
+    if (width && t->len > SIZE_MAX / width) slime_trap("table byte count overflow");
+    return (slime_table_stats){t->len, t->capacity, t->count - t->retired - t->len,
+                               t->retired, t->growth, width * t->len};
+}
+
+static void slime_table_grow(slime_table *t, size_t cap) {
+    if (cap > UINT32_MAX - t->retired || !t->width || cap > SIZE_MAX / t->width)
+        slime_trap("table capacity overflow");
+    size_t need = cap + t->retired;
+    if (need > SIZE_MAX / sizeof(slime_table_slot)) slime_trap("table slot overflow");
+    bool dense = cap > t->capacity;
+    bool sparse = need > t->slot_capacity;
+    if (!dense && !sparse) return;
+    /* Leave both old buffers usable by unwinding guards on allocation failure. */
+    slime_table_slot *slots = sparse ? malloc(need * sizeof(*slots)) : NULL;
+    unsigned char *rows = dense ? malloc(cap * t->width) : NULL;
+    if ((sparse && !slots) || (dense && !rows)) {
+        free(slots);
+        free(rows);
+        slime_trap("out of memory");
+    }
+    if (dense) {
+        if (t->len) memcpy(rows, t->rows, t->len * t->width);
+        free(t->rows);
+        t->rows = rows;
+        t->capacity = (uint32_t)cap;
+        t->growth++;
+    }
+    if (sparse) {
+        if (t->count) memcpy(slots, t->slots, t->count * sizeof(*slots));
+        free(t->slots);
+        t->slots = slots;
+        t->slot_capacity = (uint32_t)need;
+    }
+}
+
+static slime_table slime_table_new(size_t width, size_t capacity) {
+    if (slime_table_arena == UINT32_MAX) slime_trap("table arena exhausted");
+    slime_table t = {.width = width, .arena = ++slime_table_arena,
+                     .first = UINT32_MAX, .last = UINT32_MAX};
+    slime_table_grow(&t, capacity);
+    t.growth = 0;
+    return t;
+}
+
+static void slime_table_reserve(slime_table *t, size_t extra) {
+    slime_table_require_exclusive(t);
+    size_t used = t->len;
+    if (extra > UINT32_MAX - used) slime_trap("table capacity overflow");
+    slime_table_grow(t, used + extra);
+}
+
+static slime_table_id slime_table_at(const slime_table *t, uint32_t dense) {
+    if (dense >= t->len) slime_trap("table index out of bounds");
+    uint32_t slot = t->slots[dense].reverse;
+    return (slime_table_id){t->arena, slot, t->slots[slot].generation};
+}
+
+static bool slime_table_equal(slime_table_id a, slime_table_id b) {
+    return a.arena == b.arena && a.slot == b.slot && a.generation == b.generation;
+}
+
+static void *slime_table_row(slime_table *t, uint32_t dense, size_t width) {
+    if (dense >= t->len || width != t->width) slime_trap("invalid table projection");
+    return t->rows + t->width * dense;
+}
+
+static uint32_t slime_table_lookup(const slime_table *t, slime_table_id id) {
+    if (id.arena != t->arena || id.slot >= t->count ||
+        id.generation != t->slots[id.slot].generation) return UINT32_MAX;
+    return t->slots[id.slot].dense;
+}
+
+static bool slime_table_insert(slime_table *t, const void *value, slime_table_id *out, bool fixed, size_t width) {
+    slime_table_require_exclusive(t);
+    if (width != t->width) slime_trap("table row width mismatch");
+    if (t->len == t->capacity || (t->first == UINT32_MAX && t->count >= t->slot_capacity)) {
+        if (fixed) return false;
+        slime_table_reserve(t, t->len < t->capacity ? 1 : (t->len ? t->len : 4));
+    }
+    uint32_t slot = t->first;
+    if (slot == UINT32_MAX) {
+        slot = t->count++;
+        t->slots[slot].generation = 1;
+    } else {
+        t->first = t->slots[slot].next;
+        if (t->first == UINT32_MAX) t->last = UINT32_MAX;
+    }
+    t->slots[slot].dense = t->len;
+    t->slots[t->len].reverse = slot;
+    memcpy(t->rows + t->width * t->len, value, t->width);
+    t->len++;
+    *out = slime_table_at(t, t->len - 1);
+    return true;
+}
+
+static bool slime_table_set(slime_table *t, slime_table_id id, const void *value, size_t width) {
+    slime_table_require_exclusive(t);
+    if (width != t->width) slime_trap("table row width mismatch");
+    uint32_t dense = slime_table_lookup(t, id);
+    if (dense == UINT32_MAX) return false;
+    memcpy(t->rows + t->width * dense, value, t->width);
+    return true;
+}
+
+static void slime_table_release_slot(slime_table *t, uint32_t dense) {
+    uint32_t slot = t->slots[dense].reverse;
+    slime_table_slot *entry = &t->slots[slot];
+    entry->dense = UINT32_MAX;
+    if (entry->generation == UINT32_MAX) { t->retired++; return; }
+    entry->generation++;
+    entry->next = UINT32_MAX;
+    if (t->last == UINT32_MAX) t->first = slot;
+    else t->slots[t->last].next = slot;
+    t->last = slot;
+}
+
+static void slime_table_relocate(slime_table *t, uint32_t dst, uint32_t src) {
+    if (dst == src) return;
+    memcpy(t->rows + t->width * dst, t->rows + t->width * src, t->width);
+    uint32_t moved = t->slots[src].reverse;
+    t->slots[dst].reverse = moved;
+    t->slots[moved].dense = dst;
+}
+
+static bool slime_table_read(slime_table *t, slime_table_id id, void *out, size_t width, enum slime_vec_op op) {
+    if (op != SLIME_GET) slime_table_require_exclusive(t);
+    if (width != t->width) slime_trap("table row width mismatch");
+    uint32_t dense = slime_table_lookup(t, id);
+    if (dense == UINT32_MAX) return false;
+    memcpy(out, t->rows + t->width * dense, t->width);
+    if (op == SLIME_GET) return true;
+    slime_table_release_slot(t, dense);
+    t->len--;
+    if (op == SLIME_SWAP_REMOVE) slime_table_relocate(t, dense, t->len);
+    else for (uint32_t i = dense; i < t->len; i++) slime_table_relocate(t, i, i + 1);
+    return true;
+}
+
+static void slime_table_clear(slime_table *t) {
+    slime_table_require_exclusive(t);
+    while (t->len) slime_table_release_slot(t, --t->len);
+}
+
 static inline bool slime_vec_read(void *data, size_t width, size_t *len,
                                   size_t index, void *out, enum slime_vec_op op) {
     if (index >= *len) return false;
