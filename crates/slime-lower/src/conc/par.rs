@@ -421,7 +421,34 @@ impl<'a> MirLowerCtx<'a> {
         );
         lbc.fork(cond, body_bb, done_bb, span);
         lbc.cur_block = body_bb;
+        let fork = matches!(mode, ParLeafMode::Fork { .. });
         match mode {
+            ParLeafMode::Fork { world, ordinal, retain_world } => {
+                let snapshot = lbc.locals[&world];
+                let world_ty = lbc.func.locals[snapshot.index()].ty.clone();
+                // Clone the immutable environment value inside the loop, once
+                // per index. Never mutate the snapshot shared by a whole chunk.
+                let local = lbc.func.add_local("__fork_world", world_ty, true, span);
+                lbc.emit(Statement::Assign {
+                    place: Place::local(local),
+                    rvalue: Rvalue::Use(Operand::copy_local(snapshot)),
+                    span,
+                });
+                lbc.locals.insert(world, local);
+                let index = lbc.value_local(Operand::copy_local(idx), Type::U64, span);
+                lbc.locals.insert(ordinal, index);
+                let out = synth_slot.expect("fork output slice");
+                let at = self.coerce_u32_index(&mut lbc, Operand::copy_local(idx), span);
+                let at = lbc.value_local(at, Type::U32, span);
+                let dest = Place::local(out).index(at);
+                let ty = self.place_ty(&lbc.func, &dest);
+                let result = self.lower_block_coerced(&mut lbc, body, (!retain_world).then_some(&ty));
+                if !lbc.terminated {
+                    let value = if retain_world { Operand::copy_local(local) }
+                        else { result.expect("checked non-unit fork step") };
+                    lbc.emit(Statement::Assign { place: dest, rvalue: Rvalue::Use(value), span });
+                }
+            }
             ParLeafMode::Range { idx_binder, item_binder, binder_ty, lo_source } => {
                 let raw_i = match lo_source {
                     LoSource::Const(0) => Operand::copy_local(idx),
@@ -494,7 +521,7 @@ impl<'a> MirLowerCtx<'a> {
                 span,
             );
             lbc.emit(Statement::Assign { place: Place::local(acc), rvalue: Rvalue::Use(next_acc), span });
-        } else {
+        } else if !fork {
             self.lower_block(&mut lbc, body);
         }
         let next_idx = lbc.value(

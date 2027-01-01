@@ -23,9 +23,16 @@ pub fn measure() -> i32 {
         false,
     );
     let mut vm = Vm::new(&mir);
-    let mut jit = LiveSession::new(mir.clone(), JitOptions::default()).unwrap();
-    assert_eq!(vm.call_by_name("measure", vec![]).unwrap(), Value::I32(0));
-    assert_eq!(jit.call_by_name("measure", vec![]).unwrap(), Value::I32(0));
+    let mut jit =
+        LiveSession::new(mir.clone(), JitOptions::default()).expect("compile measurement");
+    assert_eq!(
+        vm.call_by_name("measure", vec![]).expect("VM counters"),
+        Value::I32(0)
+    );
+    assert_eq!(
+        jit.call_by_name("measure", vec![]).expect("JIT counters"),
+        Value::I32(0)
+    );
     assert_eq!(
         [
             (vm.alloc_count, vm.free_count, vm.drop_count),
