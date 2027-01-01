@@ -1,0 +1,15 @@
+fn main() {
+    for i in 0usize..1114112usize {
+        if i >= 55296usize && i <= 57343usize { continue }
+        let cp = i.to_u32()
+        let f = _blood_fold_char(cp)
+        let l = _blood_lower_char(cp)
+        let u = _blood_upper_char(cp)
+        if cp != f || cp != l || cp != u {
+            println(cp)
+            println(f)
+            println(l)
+            println(u)
+        }
+    }
+}
