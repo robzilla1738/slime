@@ -10,6 +10,75 @@
 
 static inline uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
 
+/* Identical pure-f32 software exp/log/pow/sqrt matching ml_metal_train.m bit-for-bit. */
+static inline float soft_exp2_frac_f32(float f) {
+    /* Minimax degree-6 polynomial on [-0.5, 0.5] using explicit mul/add (no FMA). */
+    float p = 0.00015403530f;
+    p = p * f + 0.00133335581f;
+    p = p * f + 0.00961812911f;
+    p = p * f + 0.05550410866f;
+    p = p * f + 0.24022650696f;
+    p = p * f + 0.69314718056f;
+    return p * f + 1.0f;
+}
+
+static inline float soft_ldexp_f32(float x, int e) {
+    uint32_t bits;
+    std::memcpy(&bits, &x, 4);
+    int exp = int((bits >> 23) & 0xffu) + e;
+    if (exp <= 0) return 0.0f;
+    if (exp >= 255) return 3.402823466e38f;
+    bits = (bits & 0x807fffffu) | (uint32_t(exp) << 23);
+    float out;
+    std::memcpy(&out, &bits, 4);
+    return out;
+}
+
+static inline float soft_exp_f32(float x) {
+    if (x > 88.0f) return 3.402823466e38f;
+    if (x < -87.0f) return 0.0f;
+    float t = x * 1.4426950408889634f;
+    int k = (t >= 0.0f) ? int(t + 0.5f) : int(t - 0.5f);
+    float f = t - float(k);
+    return soft_ldexp_f32(soft_exp2_frac_f32(f), k);
+}
+
+static inline float soft_log_f32(float x) {
+    if (x <= 0.0f) return -88.0f;
+    uint32_t bits;
+    std::memcpy(&bits, &x, 4);
+    int e = int((bits >> 23) & 0xffu) - 127;
+    bits = (bits & 0x007fffffu) | (127u << 23);
+    float m;
+    std::memcpy(&m, &bits, 4);
+    if (m > 1.41421356237f) { m *= 0.5f; e += 1; }
+    float y = (m - 1.0f) / (m + 1.0f);
+    float y2 = y * y;
+    float s = y2 * 0.1111111111f + 0.1428571429f;
+    s = s * y2 + 0.2f;
+    s = s * y2 + 0.3333333333f;
+    s = s * y2 + 1.0f;
+    return 2.0f * y * s + float(e) * 0.69314718056f;
+}
+
+static inline float soft_pow_u32_f32(float base, uint64_t n) {
+    float r = 1.0f;
+    for (uint64_t i = 0; i < n; ++i) r = r * base;
+    return r;
+}
+
+static inline float soft_sqrt_f32(float x) {
+    if (x <= 0.0f) return 0.0f;
+    uint32_t bits;
+    std::memcpy(&bits, &x, 4);
+    bits = 0x5f3759dfu - (bits >> 1);
+    float inv;
+    std::memcpy(&inv, &bits, 4);
+    float g = 1.0f / inv;
+    for (int i = 0; i < 6; ++i) g = 0.5f * (g + x / g);
+    return g;
+}
+
 static std::string sha256_hex(const uint8_t *data, size_t len) {
     static const uint32_t K[64] = {
         0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
@@ -77,14 +146,14 @@ struct AdamF32 {
     explicit AdamF32(size_t n) : m(n, 0.0f), v(n, 0.0f) {}
     void step(std::vector<float> &p, const std::vector<float> &g, float lr) {
         t += 1;
-        float bc1 = 1.0f - std::pow(0.9f, float(t));
-        float bc2 = 1.0f - std::pow(0.999f, float(t));
+        float bc1 = 1.0f - soft_pow_u32_f32(0.9f, t);
+        float bc2 = 1.0f - soft_pow_u32_f32(0.999f, t);
         for (size_t i = 0; i < p.size(); ++i) {
             m[i] = 0.9f * m[i] + 0.1f * g[i];
             v[i] = 0.999f * v[i] + 0.001f * g[i] * g[i];
             float mh = m[i] / bc1;
             float vh = v[i] / bc2;
-            p[i] = p[i] - lr * mh / (std::sqrt(vh) + 1.0e-8f);
+            p[i] = p[i] - lr * mh / (soft_sqrt_f32(vh) + 1.0e-8f);
         }
     }
 };
@@ -145,11 +214,11 @@ static void run_image_cnn_f32(uint64_t seed, int steps, float lr, std::string &d
                 if (accv > maxv) maxv = accv;
             }
             float se = 0.0f;
-            for (int o = 0; o < 4; ++o) se += std::exp(logits[bi * 4 + o] - maxv);
-            float lse = maxv + std::log(se);
+            for (int o = 0; o < 4; ++o) se += soft_exp_f32(logits[bi * 4 + o] - maxv);
+            float lse = maxv + soft_log_f32(se);
             total_loss += lse - logits[bi * 4 + bi];
             for (int o = 0; o < 4; ++o) {
-                float p = std::exp(logits[bi * 4 + o] - lse);
+                float p = soft_exp_f32(logits[bi * 4 + o] - lse);
                 dlogits[bi * 4 + o] = ((o == bi) ? (p - 1.0f) : p) * 0.25f;
             }
         }

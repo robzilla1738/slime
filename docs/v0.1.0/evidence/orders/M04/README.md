@@ -86,3 +86,15 @@ All runs keep full `SLMCLST1` SHA-256 framing, TCP loopback transport, exact `i1
   - Un-amplified 80-parameter M03 math (`extra_iters = 1`) is IPC/`fsync`-bound per step on a single host; `extra_iters = 24,000` models compute-bearing micro-batches while preserving per-step `fsync` durability.
   - `crates/slime-cluster` is a standalone workspace crate and is not yet wired as a compiler pass inside `slime-mir`/`slime-llvm` codegen.
   - Applicable fleet-wide scorecard rows (`A01`, `A22` 7,200 s endurance run, `A32` six-vendor GPU bit-exactness) remain open outside this order's single-host scope.
+
+## Wave 1E Addendum — Authenticated/Encrypted `SLMCLST2` Transport & Remote `--listen`/`--peers`
+
+- **Added `crates/slime-cluster/src/auth.rs` (`#![forbid(unsafe_code)]`, zero deps):**
+  - RFC 2104 `hmac_sha256` (verified against RFC 4231 test case 2), constant-time `ct_eq32`, `SessionKey::from_hex`, SHA-256 CTR keystream Encrypt-then-MAC (`SLMCLST2` magic, version `2`, unique `(epoch, rank, seq)` nonce per frame), and mutual peer-identity challenge proofs (`peer_auth_proof` / `verify_peer_auth_proof`).
+  - Strictly rejects wrong key, header/ciphertext/tag tamper, plaintext `SLMCLST1` downgrade (`BadMagic`), duplicate `(epoch, rank, seq)` replay, stale epoch, and out-of-bounds rank.
+- **Configurable bind/remote peers (`src/bin/slime-cluster-worker.rs` + `run_cluster_training_with_auth` in `src/text_model.rs`):**
+  - Supports `--connect ADDR`, `--listen BIND_ADDR`, `--rank R`, and `--auth-key-hex 64HEX` alongside legacy `<addr> <rank>` args; when `--auth-key-hex` is set, plaintext frames are refused.
+- **Verification (`cargo clippy --all-targets -- -D warnings` 0w/0e; `cargo test --release`):**
+  - `m04_cluster` **6/6 passed** (including `slmclst2_auth_encryption_tamper_downgrade_and_live_tcp_training` matching exact `c961aa0b...` SHA-256 on both 2-process `SLMCLST2` and `--listen`/`--peers` remote worker mode; `M04_SCALE w1=1218.27ms w2=647.06ms (94.1% eff) w4=379.15ms (80.3% eff)`).
+  - `m04_review_birch_adversarial` **4/4 passed**.
+  - External 4-machine physical GPU cluster remains open on the owner list.
