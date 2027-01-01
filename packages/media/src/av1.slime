@@ -2,7 +2,7 @@
 //! Adaptive CDFs and filter tables from AV1 Specification sections 8-9.
 //! https://aomediacodec.github.io/av1-spec/
 use super.av1_restore.{Restoration, Unit, initial_unit}
-use super.mp4.{av1_track, Track}
+use super.mp4.{av1_track, Track, Mp4Timeline, AV01, timed_track}
 use super.ivf.{Ivf}
 use super.av1_blend.{Wedge, intra_weight}
 use super.av1_warp.{Global, Warp}
@@ -421,6 +421,8 @@ impl Bits {
 
 @copy
 struct Sequence {
+    intra_bit: usize,
+    loop_bit: usize,
     profile_level: u8,
     color_flags: u8,
     still: bool,
@@ -496,6 +498,7 @@ fn sequence(data: [u8], limits: MediaLimits) -> Result<Sequence, MediaError> {
         if id_bits > 16usize { return Err(media_err(.InvalidHeader, r.pos / 8usize, 1743u32)) }
     }
     let sb = if r.flag(data) { 32usize } else { 16usize }
+    let intra_bit = r.pos
     let filter = r.flag(data)
     let edge = r.flag(data)
     let mut hint_bits = 0usize
@@ -516,6 +519,7 @@ fn sequence(data: [u8], limits: MediaLimits) -> Result<Sequence, MediaError> {
         if order_hint { hint_bits = r.read(data, 3usize) + 1usize }
     }
     let superres = r.flag(data)
+    let loop_bit = r.pos
     let cdef = r.flag(data)
     let restoration = r.flag(data)
     if r.flag(data) { return Err(media_err(.UnsupportedFeature, 0usize, 1704u32)) }
@@ -537,7 +541,8 @@ fn sequence(data: [u8], limits: MediaLimits) -> Result<Sequence, MediaError> {
     let grain = r.flag(data)
     r.align(data, true)?
     if r.pos / 8usize != data.len() { return Err(media_err(.InvalidHeader, 0usize, 1706u32)) }
-    Ok(Sequence { profile_level: (profile * 32usize + level).to_u8(), color_flags: flags,
+    Ok(Sequence { intra_bit: intra_bit, loop_bit: loop_bit,
+                  profile_level: (profile * 32usize + level).to_u8(), color_flags: flags,
                   still: still, reduced: reduced, width_bits: wb, height_bits: hb, id_bits: id_bits,
                   force_integer: force_integer, tools: tools, use_mvs: use_mvs,
                   hint_bits: hint_bits, screen: screen, choose_integer: choose_integer, grain: grain, width: width, height: height, sb: sb, mono: mono, sub: sub,
@@ -3776,12 +3781,33 @@ pub struct Av1Packet {
     pub end: usize,
 }
 
-fn same_sequence(data: [u8], a: Av1Obu, b: Av1Obu) -> bool {
-    if a.size != b.size { return false }
+// Some encoders write av1C before selecting prediction and loop filters.
+// An in-band sequence at the very start takes precedence for these tools
+// only. Both headers must parse, and every structural bit must agree.
+fn same_sequence(data: [u8], a: Av1Obu, b: Av1Obu, initial: bool,
+                 limits: MediaLimits) -> Result<bool, MediaError> {
+    if a.size != b.size { return Ok(false) }
     for i in 0usize..a.size {
-        if data[a.offset + i] != data[b.offset + i] { return false }
+        if data[a.offset + i] == data[b.offset + i] { continue }
+        if !initial { return Ok(false) }
+        let config = sequence(data[a.offset..(a.offset + a.size)], limits)?
+        let stream = sequence(data[b.offset..(b.offset + b.size)], limits)?
+        if config.intra_bit != stream.intra_bit || config.loop_bit != stream.loop_bit {
+            return Ok(false)
+        }
+        let end = config.intra_bit + (if config.reduced { 2usize } else { 6usize })
+        for j in i..a.size {
+            let diff = data[a.offset + j] ^ data[b.offset + j]
+            for k in 0usize..8usize {
+                let bit = j * 8usize + k
+                if bit >= config.intra_bit && bit < end { continue }
+                if bit >= config.loop_bit && bit < config.loop_bit + 2usize { continue }
+                if (diff & (128u8 >> k.to_u32())) != 0u8 { return Ok(false) }
+            }
+        }
+        return Ok(true)
     }
-    true
+    Ok(true)
 }
 
 // Resolve sized and final unsized OBUs within each packet separately. Store
@@ -3836,7 +3862,7 @@ pub fn decode_av1_packets(data: [u8], packets: [Av1Packet], width: u32, height: 
                 if seen_seq || seen_frame { return Err(media_err(.InvalidHeader, entry.offset, 1766u32)) }
                 if private.is_some() {
                     if let Some(prior) = first {
-                        if !same_sequence(data, prior, entry) { return Err(media_err(.InvalidHeader, entry.offset, 1767u32)) }
+                        if !same_sequence(data, prior, entry, i == 0usize, limits)? { return Err(media_err(.InvalidHeader, entry.offset, 1767u32)) }
                     }
                     first = Some(entry)
                 }
@@ -3873,6 +3899,16 @@ pub fn decode_av1_ivf(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, 
 /// Decode the first self-contained av01 track in sample order.
 pub fn decode_mp4_av1(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
     decode_av1_track(data, av1_track(data, limits)?, limits)
+}
+
+/// One displayed picture per sample, sorted by presentation timestamp.
+pub fn decode_mp4_av1_timed(data: [u8], limits: MediaLimits) -> Result<(Vec<Av1Still>, Mp4Timeline), MediaError> {
+    let (track, times, budget) = timed_track(data, AV01, limits)?
+    let mut frames = decode_av1_track(data, track, budget)?
+    let count = frames.len()
+    let mut order = times.destinations(count)?
+    reorder(mut frames, mut order, count)
+    Ok((frames, times))
 }
 
 pub fn decode_av1_track(data: [u8], track: Track, limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {

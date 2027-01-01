@@ -1582,3 +1582,22 @@ time slime test packages/media --offline --no-record --json
 ```
 
 The new comparisons matched libdav1d for 51 pictures at three speeds with overlap enabled (10.23 s) and 48 pictures with positive and negative camera rotations, an unrotated control and an encoder-default stream (7.94 s). All three truncated containers failed. The 23 VM tests include hand-coded signed translation and six-parameter affine inheritance. Earlier compound and inter-intra comparisons passed during implementation. Native build 47.22 s, driver 4,249,512 bytes (+34,064 over 3bbc94af), VM 4.14 s. General affine and translation-only encoder conformance, segmentation, high bit depth, film grain, hardware, fuzz and throughput qualification remain open.
+
+### MP4 video presentation timelines
+
+Proof eda09df5 and implementation 7afd596c. macOS 27.3.1 arm64, Python 3.15.3, FFmpeg and FFprobe 9.1, Slime 0.0.10 with the LLVM storage-width fix 0a04814a. Rebuild Slime with that fix for native packed byte swaps. At 17d25bee the untimed H.264 control worked, but timed playback was absent. Direct SVT-AV1 files also hit 1767 because the container's initial sequence header preceded encoder tool selection. The decoder now parses both initial headers, accepts only prediction and loop-filter tool differences and uses the in-band header. Later repeats must match exactly.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_mp4_timeline.py "$MCLI"
+for t in test_mp4_video test_mp4_fragments test_av1_containers test_avif_playback
+do
+  time python3 -B "packages/media/tests/$t.py" "$MCLI"
+done
+time slime test packages/media --offline --no-record --json
+```
+
+The 80 pictures matched FFmpeg byte for byte, including signed composition offsets, fragmented AVC, hierarchical HEVC and SVT-AV1. All 80 sample indices, decode ticks, presentation ticks and durations matched the FFprobe media clock after normalizing its DTS origin. Six malformed timing tables or bases and two incompatible AV1 configurations failed without writing output. The new comparison took 1.27 s, retained controls 2.70 s and 24 VM tests 4.17 s. Native build 50.97 s, driver 4,300,680 bytes (+51,168 over 17d25bee, 1.20% on this test driver, pending size qualification against the guarded baseline). Sorting moves timestamps first, then reorders decoded frames in place. Output accounting includes 32 bytes per sample. Movie edits, discontinuity repair, independent hardware, throughput and fuzz qualification remain open.

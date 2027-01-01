@@ -1,7 +1,7 @@
 //! H.265 progressive 8-bit 4:2:0 I/P/B pictures in Annex B and MP4.
 //! ITU-T H.265 (08/2021), clauses 7.3.8, 8.4 and 8.5.
 use super.common.{MediaError, MediaLimits, media_err, read_u16_be}
-use super.mp4.{Span, hevc_track}
+use super.mp4.{Span, Track, Mp4Timeline, HVC1, timed_track, hevc_track}
 use super.nal.{cabac_end, Bits, NalStream, rbsp, picture_order, display_order}
 use super.hevc_header.{Sequence, Params, Lists, video_params, sequence, params, slice_header}
 use super.hevc_cabac.{Cabac, SPLIT_CU, PART, BYPASS, PREV, CHROMA, SPLIT_TU, CBF_Y, CBF_C, DELTA_QP}
@@ -536,7 +536,19 @@ pub fn decode_hevc_video(data: [u8], limits: MediaLimits) -> Result<HevcVideo, M
 /// Decode one I/P/B picture in decode order per indexed hvc1 or hev1 sample. hvc1 uses
 /// only the track parameter sets. hev1 can refresh them in each sample.
 pub fn decode_mp4_hevc(data: [u8], limits: MediaLimits) -> Result<HevcVideo, MediaError> {
-    let track = hevc_track(data, limits)?
+    decode_track(data, hevc_track(data, limits)?, limits)
+}
+
+/// Return pictures and timestamps in presentation order, on the raw media clock.
+pub fn decode_mp4_hevc_timed(data: [u8], limits: MediaLimits) -> Result<(HevcVideo, Mp4Timeline), MediaError> {
+    let (track, times, budget) = timed_track(data, HVC1, limits)?
+    let mut frames = decode_track(data, track, budget)?
+    let count = frames.frame_count
+    times.present(mut frames.pixels, count)?
+    Ok((frames, times))
+}
+
+fn decode_track(data: [u8], track: Track, limits: MediaLimits) -> Result<HevcVideo, MediaError> {
     let mut stream = NalStream { pos: track.config.start, end: track.config.end, limit: limits.max_chunks,
                                  length_bytes: 2usize, chunks: 0usize, kind: 0u8 }
     let mut state = State.create()

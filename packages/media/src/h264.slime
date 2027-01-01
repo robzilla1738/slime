@@ -5,7 +5,7 @@ use super.avc_transform.{add8}
 use super.avc_tables.{SCAN8}
 use super.avc_cabac.{Reader, SCAN}
 use super.nal.{picture_order, display_order, cabac_end, Bits, rbsp, NalStream}
-use super.mp4.{Span, avc_track}
+use super.mp4.{Span, Track, Mp4Timeline, AVC1, timed_track, avc_track}
 use super.common.{MediaError, MediaLimits, media_err, alloc_zeroed_bytes}
 
 pub struct AvcPicture {
@@ -1873,7 +1873,19 @@ pub fn decode_h264_video(data: [u8], limits: MediaLimits) -> Result<AvcVideo, Me
 /// Length fields in avcC are always two bytes. Within media samples the
 /// declared one-, two- or four-byte prefix applies to every NAL unit.
 pub fn decode_mp4_h264(data: [u8], limits: MediaLimits) -> Result<AvcVideo, MediaError> {
-    let track = avc_track(data, limits)?
+    decode_track(data, avc_track(data, limits)?, limits)
+}
+
+/// Return pictures and timestamps in presentation order, on the raw media clock.
+pub fn decode_mp4_h264_timed(data: [u8], limits: MediaLimits) -> Result<(AvcVideo, Mp4Timeline), MediaError> {
+    let (track, times, budget) = timed_track(data, AVC1, limits)?
+    let mut frames = decode_track(data, track, budget)?
+    let count = frames.frame_count
+    times.present(mut frames.pixels, count)?
+    Ok((frames, times))
+}
+
+fn decode_track(data: [u8], track: Track, limits: MediaLimits) -> Result<AvcVideo, MediaError> {
     let start = track.config.start
     let end = track.config.end
     if end - start < 12usize || data[start] != 1u8 || (data[start + 4usize] & 252u8) != 252u8 ||
