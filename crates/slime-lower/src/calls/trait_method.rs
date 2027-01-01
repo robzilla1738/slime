@@ -14,7 +14,11 @@ impl MirLowerCtx<'_> {
         call: HirId,
         span: MirSpan,
     ) -> Option<Operand> {
-        if !self.check.call_trait_ids.contains_key(&call) {
+        // A static T.method(...) selects an implementation using T, but
+        // never passes a runtime receiver to that function.
+        if !self.check.call_trait_ids.contains_key(&call)
+            || matches!(base.kind, HirExprKind::Path { res: Resolution::TypeParam(..), .. })
+        {
             return None;
         }
         let concrete = self.effective_expr_ty(base)?;
