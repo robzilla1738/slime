@@ -187,8 +187,12 @@ fn transform(mut t: [i32; 64], n: usize, kind: usize) {
 pub fn inverse(mut block: [i32; 4096], logw: usize, logh: usize, kind: usize) {
     let width = 1usize << logw.to_u32()
     let height = 1usize << logh.to_u32()
-    let rows = if kind == 9usize || kind == 10usize { 2usize } else if kind == 2usize || kind == 3usize { 1usize } else { 0usize }
-    let cols = if kind == 9usize || kind == 11usize { 2usize } else if kind == 1usize || kind == 3usize { 1usize } else { 0usize }
+    let row_kinds = [0usize,0usize,1usize,1usize,0usize,1usize,1usize,1usize,1usize,2usize,2usize,0usize,2usize,1usize,2usize,1usize]
+    let col_kinds = [0usize,1usize,0usize,1usize,1usize,0usize,1usize,1usize,1usize,2usize,0usize,2usize,1usize,2usize,1usize,2usize]
+    let rows = row_kinds[kind]
+    let cols = col_kinds[kind]
+    let flip_x = kind == 5usize || kind == 6usize || kind == 7usize || kind == 15usize
+    let flip_y = kind == 4usize || kind == 6usize || kind == 8usize || kind == 14usize
     let rectangular = width == 2usize * height || height == 2usize * width
     let area = width * height
     let shift = if area <= 32usize { 0u32 } else if area == 128usize || area == 64usize || rectangular { 1u32 } else { 2u32 }
@@ -200,12 +204,16 @@ pub fn inverse(mut block: [i32; 4096], logw: usize, logh: usize, kind: usize) {
         }
         transform(mut line, logw, rows)
         for x in 0usize..width {
-            block[y * width + x] = clamp16((line[x] + ((1i32 << shift) >> 1u32)) >> shift)
+            let col = if flip_x { width - 1usize - x } else { x }
+            block[y * width + col] = clamp16((line[x] + ((1i32 << shift) >> 1u32)) >> shift)
         }
     }
     for x in 0usize..width {
         for y in 0usize..height { line[y] = block[y * width + x] }
         transform(mut line, logh, cols)
-        for y in 0usize..height { block[y * width + x] = (line[y] + 8i32) >> 4u32 }
+        for y in 0usize..height {
+            let row = if flip_y { height - 1usize - y } else { y }
+            block[row * width + x] = (line[y] + 8i32) >> 4u32
+        }
     }
 }

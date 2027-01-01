@@ -73,3 +73,7 @@ if __name__ == "__main__":
         # Repeated labels use motion-compensated intra block copy.
         for w, h, quality in ((216, 139, 68), (256, 256, 85)):
             check(cli, Path(tmp), "charts", w, h, quality, "4:2:0")
+        for kind, w, h, quality, sub in (
+                ("charts", 480, 300, 100, "4:4:4"), ("charts", 480, 300, 75, "4:2:0"),
+                ("slime", 512, 384, 68, "4:2:0"), ("harbor", 512, 384, 88, "4:4:4")):
+            check(cli, Path(tmp), kind, w, h, quality, sub)

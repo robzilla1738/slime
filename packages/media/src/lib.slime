@@ -11,6 +11,7 @@ pub mod vp8
 pub mod h264
 mod av1_tables
 mod av1_transform
+mod av1_motion
 pub mod av1
 pub mod avif
 pub mod svg
@@ -368,4 +369,22 @@ test "AV1 inverse quantization and edge filtering" {
     assert frame.pixels.len() == expected.len()
     for i in 0usize..expected.len() { assert frame.pixels[i] == expected[i] }
     assert av1.decode_av1_still(input[0usize..42usize], limits).is_err()
+}
+
+test "AV1 copy vectors respect chroma footprints and the source delay" {
+    let field = av1_motion.Field.new(112usize, 32usize, 16usize, true)
+    let mut v = field.predict(80usize, 0usize, 1usize, 2usize)
+    assert v.dx == -320i32 && v.dy == 0i32
+    assert field.valid(v, 80usize, 0usize, false)
+    // 4x8 luma at an odd column also copies the preceding chroma pair.
+    assert field.valid(v, 81usize, 0usize, true)
+    v.dx = -324i32
+    assert field.valid(v, 81usize, 0usize, false)
+    assert !field.valid(v, 81usize, 0usize, true)
+    v.dx = -256i32
+    assert !field.valid(v, 80usize, 0usize, false)
+    v.dx = -321i32
+    assert !field.valid(v, 80usize, 0usize, false)
+    v = field.predict(16usize, 16usize, 2usize, 2usize)
+    assert v.dy == -64i32 && field.valid(v, 16usize, 16usize, true)
 }
