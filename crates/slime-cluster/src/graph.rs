@@ -138,10 +138,11 @@ impl ClusterGraph {
             order.push(u);
             if let Some(vs) = adj.get(&u) {
                 for &v in vs {
-                    let d = indeg.get_mut(&v).unwrap();
-                    *d -= 1;
-                    if *d == 0 {
-                        q.push_back(v);
+                    if let Some(d) = indeg.get_mut(&v) {
+                        *d -= 1;
+                        if *d == 0 {
+                            q.push_back(v);
+                        }
                     }
                 }
             }

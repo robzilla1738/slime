@@ -7,12 +7,21 @@
 
 #![forbid(unsafe_code)]
 
+#[allow(missing_docs)]
 pub mod auth;
+#[allow(missing_docs)]
 pub mod collectives;
+#[allow(missing_docs)]
 pub mod effect_log;
+#[allow(missing_docs)]
 pub mod graph;
+#[warn(missing_docs)]
+pub mod mir_bridge;
+#[allow(missing_docs)]
 pub mod sha256;
+#[allow(missing_docs)]
 pub mod text_model;
+#[allow(missing_docs)]
 pub mod wire;
 
 pub use auth::{
@@ -27,6 +36,10 @@ pub use effect_log::{CheckpointSnapshot, EffectId, EffectLedger, EffectOutcome};
 pub use graph::{
     ClusterGraph, ClusterNode, DeviceKind, DevicePlacement, LinkBytes, NodeId, StageId, StageOp,
     StageSpec, TensorEdge,
+};
+pub use mir_bridge::{
+    place_mir_compute_graph, ClusterError, ClusterTopology, MirClusterPlacement, MirLinkTransfer,
+    MirPurityTag, MirStageAnnotation,
 };
 pub use sha256::{sha256_bytes, sha256_f32_le, sha256_f64_le, sha256_hex};
 pub use text_model::{

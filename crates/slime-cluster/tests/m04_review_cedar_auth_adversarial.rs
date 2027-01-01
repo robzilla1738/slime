@@ -1,6 +1,8 @@
 //! Blind adversarial review tests for Wave 1E M04 (`SLMCLST2` auth/encryption,
 //! replay fencing, downgrade rejection, and live TCP worker behavior).
 
+#![allow(clippy::unwrap_used)]
+
 use slime_cluster::{
     auth::{
         ct_eq32, fence_frame_v2, hmac_sha256, open_frame_v2, open_frame_v2_expected_dir,

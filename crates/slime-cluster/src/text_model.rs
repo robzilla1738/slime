@@ -306,17 +306,17 @@ pub fn decode_shard_request(raw: &[u8]) -> Result<(u64, usize, usize, usize, Vec
     if raw.len() != 32 + TOTAL_PARAMS * 8 {
         return Err("E_BAD_SHARD_REQ".to_string());
     }
-    let step = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-    let s0 = u64::from_le_bytes(raw[8..16].try_into().unwrap()) as usize;
-    let s1 = u64::from_le_bytes(raw[16..24].try_into().unwrap()) as usize;
-    let extra = u64::from_le_bytes(raw[24..32].try_into().unwrap()) as usize;
+    let step = u64::from_le_bytes(raw[0..8].try_into().expect("8-byte step"));
+    let s0 = u64::from_le_bytes(raw[8..16].try_into().expect("8-byte s0")) as usize;
+    let s1 = u64::from_le_bytes(raw[16..24].try_into().expect("8-byte s1")) as usize;
+    let extra = u64::from_le_bytes(raw[24..32].try_into().expect("8-byte extra")) as usize;
     if s0 >= s1 || extra == 0 {
         return Err("E_BAD_SHARD_REQ: invalid slice or extra_iters".to_string());
     }
     let mut params = Vec::with_capacity(TOTAL_PARAMS);
     for i in 0..TOTAL_PARAMS {
         let o = 32 + i * 8;
-        let x = f64::from_le_bytes(raw[o..o + 8].try_into().unwrap());
+        let x = f64::from_le_bytes(raw[o..o + 8].try_into().expect("8-byte param"));
         if !x.is_finite() {
             return Err("E_NON_FINITE_PARAM".to_string());
         }
@@ -338,14 +338,14 @@ pub fn decode_grad_response(raw: &[u8]) -> Result<(f64, Vec<i128>), String> {
     if raw.len() != 8 + TOTAL_PARAMS * 16 {
         return Err("E_BAD_GRAD_RESP".to_string());
     }
-    let loss_sum = f64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let loss_sum = f64::from_le_bytes(raw[0..8].try_into().expect("8-byte loss"));
     if !loss_sum.is_finite() {
         return Err("E_NON_FINITE_LOSS".to_string());
     }
     let mut g = Vec::with_capacity(TOTAL_PARAMS);
     for i in 0..TOTAL_PARAMS {
         let o = 8 + i * 16;
-        g.push(i128::from_le_bytes(raw[o..o + 16].try_into().unwrap()));
+        g.push(i128::from_le_bytes(raw[o..o + 16].try_into().expect("16-byte grad")));
     }
     Ok((loss_sum, g))
 }

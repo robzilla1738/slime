@@ -143,7 +143,7 @@ impl CheckpointSnapshot {
             if end > body.len() {
                 return Err("E_CORRUPT_SNAPSHOT: truncated u64".to_string());
             }
-            let v = u64::from_le_bytes(body[*pos..end].try_into().unwrap());
+            let v = u64::from_le_bytes(body[*pos..end].try_into().expect("8-byte u64 slice"));
             *pos = end;
             Ok(v)
         };
@@ -152,7 +152,7 @@ impl CheckpointSnapshot {
             if end > body.len() {
                 return Err("E_CORRUPT_SNAPSHOT: truncated u32".to_string());
             }
-            let v = u32::from_le_bytes(body[*pos..end].try_into().unwrap());
+            let v = u32::from_le_bytes(body[*pos..end].try_into().expect("4-byte u32 slice"));
             *pos = end;
             Ok(v)
         };
@@ -167,7 +167,9 @@ impl CheckpointSnapshot {
             }
             let mut v = Vec::with_capacity(n);
             for _ in 0..n {
-                let x = f64::from_le_bytes(body[*pos..*pos + 8].try_into().unwrap());
+                let x = f64::from_le_bytes(
+                    body[*pos..*pos + 8].try_into().expect("8-byte f64 slice"),
+                );
                 if !x.is_finite() {
                     return Err("E_CORRUPT_SNAPSHOT: non-finite float".to_string());
                 }

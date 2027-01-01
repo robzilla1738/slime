@@ -1,6 +1,8 @@
 //! Blind adversarial review tests for `crates/slime-cluster` (Order M04, reviewer helium-birch).
 //! Written strictly before reading `crates/slime-cluster/tests/m04_cluster.rs`.
 
+#![allow(clippy::unwrap_used)]
+
 use slime_cluster::{
     all_gather_f64, all_reduce_exact_sum_i128, all_reduce_rank_ordered_f64, broadcast_f64,
     f64_to_fixed, reduce_scatter_f64, CheckpointSnapshot, ClusterGraph, ClusterNode, DeviceKind,

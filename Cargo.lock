@@ -828,6 +828,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "slime-cluster"
+version = "0.1.0"
+dependencies = [
+ "slime-check",
+ "slime-diagnostics",
+ "slime-hir",
+ "slime-lower",
+ "slime-mir",
+ "slime-syntax",
+]
+
+[[package]]
 name = "slime-cranelift"
 version = "0.0.10"
 dependencies = [
