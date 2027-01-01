@@ -5236,3 +5236,42 @@ test "try keeps failures inside the local expression in tests and pure functions
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_digest_api() {
+    let source = r#"namespace digest_api
+pub fn split(data:[u8])->bool {
+    let ctx=std.hash.Blake3.new()
+    ctx.update(data[0u64..1u64])
+    let first=ctx.finish()
+    ctx.update(data[1u64..data.len()])
+    let direct=std.hash.blake3(data)
+    std.crypto.ct_eq_fixed(direct,ctx.finish()) && !std.crypto.ct_eq_fixed(first,direct)
+}
+pub fn sha_wipe(data:[u8])->bool {
+    let ctx=std.crypto.Sha256.new()
+    ctx.update(data)
+    let digest=ctx.finish()
+    assert ctx.is_wiped()
+    ctx.reset()
+    assert !ctx.is_wiped()
+    ctx.update(data)
+    std.crypto.ct_eq_fixed(ctx.finish(),digest) && std.crypto.ct_eq_fixed(std.crypto.sha256(data), digest)
+}
+test "standard hash wrappers preserve source streaming semantics" {
+    assert split([65u8,66u8,67u8])
+    assert sha_wipe([65u8,66u8])
+}
+"#;
+    let dir = source_tree(
+        "digest_api",
+        &[
+            ("package.blood", "Package { name: \"digest_api\", caps: [] }\n"),
+            ("digest_api.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
