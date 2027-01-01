@@ -1,7 +1,7 @@
 //! Typed CFG Middle Intermediate Representation (MIR), AST->MIR lowering,
 //! CFG verifier, constant folding, and canonical deterministic printer.
 
-use crate.instantiate.{concrete_type, dispatch}
+use crate.instantiate.{concrete_type, const_argument, dispatch}
 use crate.reflection.{Descriptor, expand_schema, projection, property}
 use crate.token.{Diag, diag_new}
 use crate.ast.{
@@ -9,7 +9,7 @@ use crate.ast.{
     ParamMode, PatKind, StmtKind,
 }
 use crate.resolve.{ResolvedProgram}
-use crate.check.{CheckResult, ty_to_str}
+use crate.check.{CheckResult, imported_module, ty_to_str}
 
 @copy
 pub enum OpKind {
@@ -792,10 +792,15 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
         .Path => {
             match lookup_local(c, etext.as_str()) {
                 Some(lid) => op_local(mut c, lid),
-                None => emit_assign_rval(mut c, ety.as_str(), MirRval {
-                    kind: .EnumLit, op_code: 0u32, name: etext,
-                    ops_start: 0u32, ops_len: 0u32, modes_start: 0u32, names_start: 0u32,
-                }),
+                None => match const_argument(ast, checked.instances, c.active, etext.as_str()) {
+                    Some(value) => push_op(mut c, MirOp {
+                        kind: .IntLit, text: value, suffix: ety, bool_val: false, u32_val: 0u32,
+                    }),
+                    None => emit_assign_rval(mut c, ety.as_str(), MirRval {
+                        kind: .EnumLit, op_code: 0u32, name: etext,
+                        ops_start: 0u32, ops_len: 0u32, modes_start: 0u32, names_start: 0u32,
+                    }),
+                },
             }
         }
         .EnumShort => {
@@ -915,8 +920,16 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                 i += 1usize
             }
             let callee_name = match dispatch(checked.instances, c.active, off + eu) {
-                Some(id) => checked.instances.bodies[id].name.clone(),
-                None => callee_to_name(ast, ea),
+                Some(id) => instance_label(checked, id),
+                None => match imported_module(checked, off + eu) {
+                    Some(module) => {
+                        let mut path = module
+                        path.push_str(".")
+                        path.push_str(callee_to_name(ast, ea).as_str())
+                        path
+                    }
+                    None => callee_to_name(ast, ea),
+                },
             }
             let os = c.f.ops.len().to_u32()
             let ms = c.f.arg_modes.len().to_u32()
@@ -988,7 +1001,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                     let mut cn = ns
                     cn.push_str(".")
                     match dispatch(checked.instances, c.active, off + eu) {
-                        Some(id) => cn.push_str(checked.instances.bodies[id].name.as_str()),
+                        Some(id) => cn.push_str(instance_label(checked, id).as_str()),
                         None => cn.push_str(etext.as_str()),
                     }
                     let result = emit_assign_rval(mut c, ety.as_str(), MirRval {
@@ -1555,8 +1568,14 @@ fn callee_to_name(ast: Ast, eid: u32) -> String {
     }
 }
 
+fn instance_label(checked: CheckResult, id: usize) -> String {
+    let mut label = String.from("#")
+    label.push_str(checked.instances.bodies[id].name.as_str())
+    label
+}
+
 fn lower_fn(ast: Ast, checked: CheckResult, off: usize, mod_name: str, it_idx: usize, owner: str, enum_names: [String], active: u32) -> MirFunc {
-    let orig = if active == NO_NODE { ast.items[it_idx].name.clone() } else { checked.instances.bodies[active.to_usize()].name.clone() }
+    let orig = if active == NO_NODE { ast.items[it_idx].name.clone() } else { instance_label(checked, active.to_usize()) }
     let mut mangled = if owner.len() > 0usize {
         let mut s = String.from(owner)
         s.push_str("__")

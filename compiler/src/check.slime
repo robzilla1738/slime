@@ -9,7 +9,7 @@ use crate.ast.{
     Ast, ExprKind, ItemKind, NO_NODE, PatKind, StmtKind, TyKind,
 }
 use crate.instantiate.{GenericCall, Instances, build_instances, specialize_type, type_parameter}
-use crate.resolve.{ResolvedProgram, SymKind, resolve_type}
+use crate.resolve.{ResolvedProgram, SymKind, resolve_function, resolve_type}
 
 pub struct VarBinding {
     pub name: String,
@@ -20,6 +20,7 @@ pub struct VarBinding {
 
 pub struct CheckResult {
     pub instances: Instances,
+    pub imported_calls: Vec<(usize, String)>,
     pub diags: Vec<Diag>,
     pub expr_types: Vec<String>,
     pub module_calls: Vec<bool>,  // one slot per expression, indexed like expr_types
@@ -28,6 +29,7 @@ pub struct CheckResult {
 
 struct CheckCtx {
     generic_calls: Vec<GenericCall>,
+    imported_calls: Vec<(usize, String)>,
     caller_mod: usize,
     caller_item: usize,
     vars: Vec<VarBinding>,
@@ -486,20 +488,23 @@ fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usi
     Some((ret, arity))
 }
 
-fn lookup_fn_sig_args(prog: ResolvedProgram, name: str, cur_mod: str, arg_tys: [String]) -> Option<(String, u32)> {
-    match function_symbol(prog, name, cur_mod) {
-        Some(i) => return function_signature(prog, i, arg_tys),
-        None => {}
+pub fn imported_module(checked: CheckResult, slot: usize) -> Option<String> {
+    let mut i = 0usize
+    while i < checked.imported_calls.len() {
+        if checked.imported_calls[i].0 == slot { return Some(checked.imported_calls[i].1.clone()) }
+        i += 1usize
     }
-    match function_symbol(prog, name, "") {
-        Some(i) => function_signature(prog, i, arg_tys),
-        None => None,
-    }
+    None
 }
 
 fn lookup_fn_sig(prog: ResolvedProgram, name: str, cur_mod: str) -> Option<(String, u32)> {
+    let module = match find_mod_idx(prog, cur_mod) { Some(m) => m, None => return None }
+    let (mi, _) = match resolve_function(prog, module, name) { Some(info) => info, None => return None }
     let empty: Vec<String> = Vec.new()
-    lookup_fn_sig_args(prog, name, cur_mod, empty.as_slice())
+    match function_symbol(prog, name, prog.mods[mi].name.as_str()) {
+        Some(i) => function_signature(prog, i, empty.as_slice()),
+        None => None,
+    }
 }
 
 fn lookup_method_sig(prog: ResolvedProgram, owner: str, method: str) -> Option<String> {
@@ -949,9 +954,14 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     } else if fn_name == "Ok" || fn_name == "Err" {
                         ty = String.from(expected)
                     } else {
-                        let target: Option<usize> = match function_symbol(prog, fn_name, ctx.cur_mod.as_str()) {
-                            Some(id) => Some(id),
-                            None => function_symbol(prog, fn_name, ""),
+                        let target: Option<usize> = match resolve_function(prog, ctx.caller_mod, fn_name) {
+                            Some((mi, _)) => {
+                                if mi != ctx.caller_mod {
+                                    ctx.imported_calls.push((ctx.ty_off + eu, prog.mods[mi].name.clone()))
+                                }
+                                function_symbol(prog, fn_name, prog.mods[mi].name.as_str())
+                            }
+                            None => None,
                         }
                         let signature = match target {
                             Some(id) => checked_signature(prog, ast, mut ctx, eu, id, arg_tys.as_slice()),
@@ -1579,7 +1589,7 @@ fn check_fn(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, iu: usize, self_
 
 pub fn check_program(prog: ResolvedProgram) -> CheckResult {
     let mut ctx = CheckCtx {
-        generic_calls: Vec.new(), caller_mod: 0usize, caller_item: 0usize,
+        generic_calls: Vec.new(), imported_calls: Vec.new(), caller_mod: 0usize, caller_item: 0usize,
         vars: Vec.new(), scope_depth: 0u32,
         cur_ret_ty: String.from("()"), cur_self_ty: String.new(), cur_mod: String.new(),
         diags: Vec.new(), expr_tys: Vec.new(), module_calls: Vec.new(), ty_off: 0usize, ty_params: Vec.new(),
@@ -1637,5 +1647,5 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
         mi += 1usize
     }
     let instances = build_instances(prog, ctx.generic_calls.as_slice(), mut ctx.diags)
-    CheckResult { instances: instances, diags: ctx.diags, expr_types: ctx.expr_tys, module_calls: ctx.module_calls, mod_type_offsets: offsets }
+    CheckResult { instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, module_calls: ctx.module_calls, mod_type_offsets: offsets }
 }

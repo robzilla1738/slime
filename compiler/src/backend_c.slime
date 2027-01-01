@@ -4,7 +4,7 @@
 //! value types (`Vec<T>`, `[T]`, `Option<T>`, `Result<T, E>`, tuples, arrays),
 //! tagged enums, methods, `mut` pass-by-pointer, and `Fs`/`Process`/`Console`.
 
-use crate.instantiate.{concrete_type, dispatch}
+use crate.instantiate.{concrete_type, const_argument, dispatch}
 use crate.reflection.{Descriptor, expand_schema, projection, property}
 use crate.token.{IntBase, strip_underscores}
 use crate.ast.{
@@ -13,7 +13,7 @@ use crate.ast.{
 }
 use crate.resolve.{ResolvedProgram}
 use crate.mir.{lower_assign_op_to_bin}
-use crate.check.{CheckResult, is_float_ty, is_int_ty, slice_type, ty_to_str}
+use crate.check.{CheckResult, imported_module, is_float_ty, is_int_ty, slice_type, ty_to_str}
 
 struct GenReg {
     vecs: Vec<String>,
@@ -1077,12 +1077,23 @@ fn collect_fn_sigs(prog: ResolvedProgram, mut cg: Cg) {
     }
 }
 
+fn specialized_signature(ast: Ast, cg: Cg, eu: usize) -> Option<usize> {
+    match dispatch(cg.checked.instances, cg.active, cg.mod_off + eu) {
+        Some(id) => return Some(cg.first_instance + id),
+        None => {}
+    }
+    match imported_module(cg.checked, cg.mod_off + eu) {
+        Some(module) => find_module_fn(cg, ast.exprs[ast.exprs[eu].a.to_usize()].text.as_str(), "", module.as_str()),
+        None => None,
+    }
+}
+
 fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) -> String {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.from("()") }
     let eu = eid.to_usize()
     if match ast.exprs[eu].kind { .Call => true, .MethodCall => true, _ => false } {
-        match dispatch(cg.checked.instances, cg.active, cg.mod_off + eu) {
-            Some(id) => return cg.fns[cg.first_instance + id].ret_ty.clone(),
+        match specialized_signature(ast, cg, eu) {
+            Some(id) => return cg.fns[id].ret_ty.clone(),
             None => {}
         }
     }
@@ -1109,7 +1120,9 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             }
             match find_var(cg, nm) {
                 Some(vi) => cg.vars[vi].ty.clone(),
-                None => match find_const_info(prog, nm) {
+                None => match const_argument(ast, cg.checked.instances, cg.active, nm) {
+                    Some(_) => return cg.checked.expr_types[cg.mod_off + eu].clone(),
+                    None => match find_const_info(prog, nm) {
                     Some((cty, _, _, _)) => cty,
                     None => {
                         if nm == "String" || nm == "Vec" || nm == "Fs" || nm == "Process" || nm == "Console" || nm == "IoError" || is_enum_ty(prog, nm) || is_struct_ty(prog, nm) {
@@ -1118,6 +1131,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                             String.from(expected)
                         }
                     }
+                    },
                 },
             }
         }
@@ -1925,10 +1939,9 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.from("0") }
     let eu = eid.to_usize()
     if match ast.exprs[eu].kind { .Call => true, .MethodCall => true, _ => false } {
-        match dispatch(cg.checked.instances, cg.active, cg.mod_off + eu) {
+        match specialized_signature(ast, cg, eu) {
             Some(id) => {
-                let signature = cg.first_instance + id
-                return emit_fn_call(prog, ast, mut cg, signature, ast.exprs[eu].list_start, ast.exprs[eu].list_len)
+                return emit_fn_call(prog, ast, mut cg, id, ast.exprs[eu].list_start, ast.exprs[eu].list_len)
             },
             None => {}
         }
@@ -1981,9 +1994,12 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
                     }
                     return cg.vars[vi].c_name.clone()
                 }
-                None => match find_const_info(prog, nm) {
-                    Some((_, val, _, _)) => return val,
-                    None => String.from("0"),
+                None => match const_argument(ast, cg.checked.instances, cg.active, nm) {
+                    Some(value) => value,
+                    None => match find_const_info(prog, nm) {
+                        Some((_, val, _, _)) => val,
+                        None => String.from("0"),
+                    },
                 },
             }
         }

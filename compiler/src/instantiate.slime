@@ -77,6 +77,21 @@ pub fn concrete_type(ast: Ast, instances: Instances, active: u32, ty: str) -> St
     specialize_type(ast, instances.bodies[i].item_id, instances.bodies[i].args.as_slice(), ty)
 }
 
+pub fn const_argument(ast: Ast, instances: Instances, active: u32, name: str) -> Option<String> {
+    if active == NO_NODE { return None }
+    let id = active.to_usize()
+    let item = instances.bodies[id].item_id
+    let mut i = 0usize
+    while i < instances.bodies[id].args.len() {
+        let param = ast.items[item].ty_params_start.to_usize() + i
+        if ast.strs[param].starts_with("const ") && type_parameter(ast, item, i).as_str() == name {
+            return Some(instances.bodies[id].args[i].clone())
+        }
+        i += 1usize
+    }
+    None
+}
+
 pub fn dispatch(instances: Instances, active: u32, slot: usize) -> Option<usize> {
     let mut i = 0usize
     while i < instances.calls.len() {
