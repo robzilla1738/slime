@@ -16,7 +16,7 @@ fn bad() {
     let value: Option<[u8]> = .Some([1i64, 2i64])
 }
 """),
-    "mutate": ("E0404", """
+    "mutate": ("E0409", """
 fn change() -> u8 {
     let mut local = [11u8, 12u8]
     let maybe: Option<[u8]> = .Some(local)
