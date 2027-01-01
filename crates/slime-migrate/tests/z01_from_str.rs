@@ -96,3 +96,33 @@ fn answer() -> i32 {
         assert_eq!(out.stdout, expected.stdout, "{engine}");
     }
 }
+
+#[test]
+fn competing_methods_and_custom_parse_receivers_are_preserved() {
+    let standard = r#"
+struct Choice(i32);
+impl std::str::FromStr for Choice {
+    type Err = i32;
+    fn from_str(s: &str) -> Result<Self, Self::Err> { Err(7) }
+}
+"#;
+    let conflicting =
+        format!("{standard}\nimpl Choice {{ fn from_str(n: i32) -> Self {{ Choice(n) }} }}");
+    let output =
+        translate_source(&conflicting, "lib.rs", &MigrateOptions::default()).expect("parse");
+    assert!(
+        output
+            .slime_source
+            .contains("impl std.str.FromStr for Choice"),
+        "{}",
+        output.slime_source
+    );
+    let receiver = format!("{standard}\nfn read(x: Other) -> i32 {{ x.parse::<Choice>() }}");
+    let output = translate_source(&receiver, "lib.rs", &MigrateOptions::default()).expect("parse");
+    assert!(output.slime_source.contains("x.parse.<Choice>()"));
+    let shadow = format!("use custom as std;\n{standard}");
+    let output = translate_source(&shadow, "lib.rs", &MigrateOptions::default()).expect("parse");
+    assert!(output
+        .slime_source
+        .contains("impl std.str.FromStr for Choice"));
+}
