@@ -2180,7 +2180,21 @@ impl BloodCtx<'_> {
                 }
                 None
             }
-            Expr::Unary("try", inner, _) => self.infer_expr_type(inner),
+            Expr::Unary("try", inner, _) => {
+                let ty = self.infer_expr_type(inner)?;
+                if let Expr::Call {callee,..} = inner.as_ref() {
+                    let target = match callee.as_ref() {
+                        Expr::Field(base, name, _) => self.infer_expr_type(base)
+                            .map(|owner| format!("{owner}.{name}"))
+                            .or_else(||intrinsics::path(callee)),
+                        other => intrinsics::path(other),
+                    };
+                    if let Some(error) = target.and_then(|key| self.failures.get(&safe_ident(&key))) {
+                        return Some(format!("Result<{ty}, {error}>"));
+                    }
+                }
+                Some(ty)
+            },
             Expr::Match {
                 scrutinee, arms, ..
             } => {
@@ -2943,7 +2957,15 @@ impl BloodCtx<'_> {
                             _ => {
                                 if let Some(name)=arms.iter().find_map(|arm| {
                                     match &arm.pat {
-                                        Pattern::Record{path,..}=>self.record_name(path,None),
+                                        Pattern::Record{path,..}=> {
+                                            let key = self.record_name(path,None)?;
+                                            if let Some((owner,variant))=key.rsplit_once('.') {
+                                                if self.variants.get(variant).is_some_and(|set|set.contains(owner)){
+                                                    return Some(owner.to_owned());
+                                                }
+                                            }
+                                            Some(key)
+                                        },
                                         Pattern::Ident(name) if self.defaults.contains_key(name)=>Some(safe_ident(name)),
                                         _=>None,
                                     }
