@@ -1601,3 +1601,39 @@ time slime test packages/media --offline --no-record --json
 ```
 
 The 80 pictures matched FFmpeg byte for byte, including signed composition offsets, fragmented AVC, hierarchical HEVC and SVT-AV1. All 80 sample indices, decode ticks, presentation ticks and durations matched the FFprobe media clock after normalizing its DTS origin. Six malformed timing tables or bases and two incompatible AV1 configurations failed without writing output. The new comparison took 1.27 s, retained controls 2.70 s and 24 VM tests 4.17 s. Native build 50.97 s, driver 4,300,680 bytes (+51,168 over 17d25bee, 1.20% on this test driver, pending size qualification against the guarded baseline). Sorting moves timestamps first, then reorders decoded frames in place. Output accounting includes 32 bytes per sample. Movie edits, discontinuity repair, independent hardware, throughput and fuzz qualification remain open.
+
+### HEVC short-term reference sets
+
+Proof 8359aa34, implementation a1eb3e5b on macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3 and FFmpeg 9.1. The previous reader decoded the original x265 control exactly but failed the first indexed sequence with 1947. The test independently transforms the headers of low-delay and B-picture streams while retaining the compressed picture data. FFmpeg must reproduce the original pictures before comparing Slime output.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_hevc_sets.py "$MCLI"
+time python3 -B packages/media/tests/test_hevc_lists.py "$MCLI"
+time python3 -B packages/media/tests/test_hevc_mp4.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+All 121 pictures matched, including explicit and predicted slice sets, predictions of both signs in the sequence header, omitted predictors and replacement of 20 stored sets with one and then none. The three malformed count, index and backwards-distance cases kept prior output intact. Limits are 64 stored sets and 15 deltas per set. Parameter state holds one bounded vector shared by slices. Native build 43.28 s, driver 4,301,304 bytes (+624 over 7d03eadd), new comparison 1.31 s, retained list and MP4 comparisons 1.76 s and 0.58 s, 24 VM cases 3.67 s. HEVC long-term pictures, multiple slices, tiles, scaling matrices, high bit depth, hardware, fuzz and throughput qualification remain open.
+
+### AVC High profile scaling matrices
+
+Proof ef25ab73, oracle correction df378ea5 and implementation 54a5e689. macOS 27.3.1 arm64, Python 3.15.3, FFmpeg 9.1, Slime 0.0.10. The previous implementation passed flat weights and failed x264's default non-flat matrices at 2005. FFmpeg's raw H.264 mux timing duplicated each picture in one comparison. Passthrough decoding independently produced 403,326 bytes and SHA-256 7a6ccde6c99c4af353727cfa7f6a2edc9a428f9b6950880b9907a7106bbd0453 for both the original and relocated matrices. The comparison retains exact byte equality.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_avc_matrices.py "$MCLI"
+for t in test_h264_high test_h264_video test_h264_cabac test_mp4_timeline
+do
+  time python3 -B "packages/media/tests/$t.py" "$MCLI"
+done
+time slime test packages/media --offline --no-record --json
+```
+
+110 frames matched FFmpeg. Cases include B pictures, 4×4 only, mixed 4×4 and 8×8, CAVLC, CABAC, sequence inheritance, explicit defaults, picture overrides, chroma and MP4. A delta of +128 and truncated data both failed without replacing prior output. Matrix storage is 224 fixed weight bytes per active parameter set. Native build 44.87 s, driver 4,318,184 bytes (+16,880 over aa701f92). New cases 0.80 s, retained comparisons 2.88 s, 24 VM tests 3.64 s. Transform bypass, long-term references, high bit depth, hardware, fuzz and throughput qualification remain open.
