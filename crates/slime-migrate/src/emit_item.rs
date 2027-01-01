@@ -329,6 +329,11 @@ impl Emitter {
             // First rewrite `crate.<sym>` imports targeting extracted `_crate_root` items/modules,
             // then emit a forwarding shim module if the rewritten path names a known module.
             for rewritten in self.rewrite_crate_use(&line) {
+                if is_omitted_rust_std_import(&rewritten) {
+                    self.write_indent();
+                    self.out.push_str(&format!("// rust import omitted: {rewritten}\n"));
+                    continue;
+                }
                 if let Some(path) = rewritten.strip_suffix(".*") {
                     if self.emit_glob_modules(path, !matches!(iu.vis, Visibility::Inherited)) {
                         continue;
@@ -500,7 +505,8 @@ impl Emitter {
                 };
                 if let Some(target) = self.crate_use_rewrites.get(&lookup_key) {
                     if let Some(a) = alias {
-                        rewritten.push(format!("{target} as {a}"));
+                        let source = target.split_once(" as ").map_or(target.as_str(), |(s, _)| s);
+                        rewritten.push(format!("{source} as {a}"));
                     } else {
                         rewritten.push(target.clone());
                     }
@@ -543,6 +549,9 @@ impl Emitter {
         let best_match = crate::lookup_crate_use_rewrite(&lookup_path, &self.crate_use_rewrites);
         if let Some((key, target)) = best_match {
             let tail = lookup_path.strip_prefix(key).and_then(|t| t.strip_prefix('.'));
+            let target = if tail.is_some() || alias.is_some() {
+                target.split_once(" as ").map_or(target, |(s, _)| s)
+            } else { target };
             return match (tail, alias) {
                 (Some(t), Some(a)) => vec![format!("{target}.{t} as {a}")],
                 (Some(t), None) => vec![format!("{target}.{t}")],
