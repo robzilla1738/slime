@@ -3772,3 +3772,35 @@ test "qualified tags own their assigned text" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_bytes_window() {
+    let source = r#"namespace bytes_window
+pub fn append(mut bytes:std.bytes.Bytes, mut count:u64) -> u64 {
+    bytes.write_spare(6, |mut w: std.bytes.SpareWriter| -> () {
+        w.push('a')
+        w.push_bytes("bc")
+        count = w.written_len() + w.total_len()
+    })
+}
+test "the borrowed spare writer commits only its written prefix" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte('X')
+    let count = 0u64
+    assert append(mut bytes,mut count) == 3
+    assert count == 7
+    assert bytes.view_of().eq("Xabc")
+}
+"#;
+    let dir = source_tree(
+        "bytes_window",
+        &[
+            ("package.blood", "Package { name: \"bytes_window\", caps: [] }\n"),
+            ("bytes_window.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
