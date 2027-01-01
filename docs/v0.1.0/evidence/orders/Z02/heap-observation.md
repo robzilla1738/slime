@@ -33,3 +33,19 @@ serves as a control.
 python3 -B tools/spec_facts.py --check
 grep -F 'code: "E_BAD_GLOBAL"' crates/slime-diagnostics/src/explain.rs
 ```
+
+At 5aa71a06, regeneration and verification succeeded with 275 diagnostic
+entries. All nine specification tests passed in 1.74 s. The rebuilt debug
+CLI returns the new entry in both lookup and listing modes. The generated
+diagnostics page grew from 61,250 to 61,503 bytes. Machine and toolchain
+match the observation run above. No verifier, warning or test changed.
+
+```sh
+python3 -B tools/spec_facts.py --write
+python3 -B tools/spec_facts.py --check
+python3 -B -m unittest tools/tests/test_spec_facts.py
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 cargo build --locked --offline -p slime-cli
+target/debug/slime explain E_BAD_INTRINSIC --json
+target/debug/slime explain --list --json | python3 -c 'import sys,json; assert any(e["code"] == "E_BAD_INTRINSIC" for e in json.load(sys.stdin)["errors"])'
+wc -c docs/spec/generated/diagnostics.md
+```
