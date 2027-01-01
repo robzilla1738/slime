@@ -516,10 +516,8 @@ typedef struct rec_conn {
     char req_id[128];
 #ifdef SLIME_RECORD_HEAP
     size_t heap_index; /* One-based. Zero means outside a measured interval. */
-    uint64_t heap_start;
-    uint64_t heap_count_start, copy_ops_start_hi, copy_ops_start_lo;
-    uint64_t heap_bytes_start_hi, heap_bytes_start_lo;
-    uint64_t copy_bytes_start_hi, copy_bytes_start_lo;
+    uint64_t heap_start, heap_count_start;
+    rec_u128_t heap_bytes_start, copy_ops_start, copy_bytes_start;
     int heap_overflow;
     int has_retired_snap;
     heap_snap_t retired_snap;
@@ -883,14 +881,14 @@ static heap_snap_t conn_heap_snap_locked(const rec_conn_t *c) {
     if (!c->heap_index) return c->has_retired_snap ? c->retired_snap : (heap_snap_t){0};
     if (c->heap_overflow) return (heap_snap_t){0};
     uint64_t alloc_bytes = 0u;
-    if (!u128_delta_u64(s_global_alloc_bytes, (rec_u128_t){c->heap_bytes_start_hi, c->heap_bytes_start_lo}, &alloc_bytes)) {
+    if (!u128_delta_u64(s_global_alloc_bytes, c->heap_bytes_start, &alloc_bytes)) {
         /* Overflow retires the entire measurement interval (matching prior behavior). */
         return (heap_snap_t){0};
     }
     heap_snap_t s = {0};
     uint64_t copy_ops = 0u, copy_bytes = 0u;
-    if (u128_delta_u64(s_global_copy_ops, (rec_u128_t){c->copy_ops_start_hi, c->copy_ops_start_lo}, &copy_ops) &&
-        u128_delta_u64(s_global_copy_bytes, (rec_u128_t){c->copy_bytes_start_hi, c->copy_bytes_start_lo}, &copy_bytes)) {
+    if (u128_delta_u64(s_global_copy_ops, c->copy_ops_start, &copy_ops) &&
+        u128_delta_u64(s_global_copy_bytes, c->copy_bytes_start, &copy_bytes)) {
         s.has_copy = 1;
         s.copy_ops = copy_ops;
         s.copy_bytes = copy_bytes;
@@ -3669,12 +3667,9 @@ static void start_heap_window_locked(rec_conn_t *c) {
     }
     c->heap_start = s_heap_live;
     c->heap_count_start = s_global_alloc_count;
-    c->heap_bytes_start_hi = s_global_alloc_bytes.hi;
-    c->heap_bytes_start_lo = s_global_alloc_bytes.lo;
-    c->copy_ops_start_hi = s_global_copy_ops.hi;
-    c->copy_ops_start_lo = s_global_copy_ops.lo;
-    c->copy_bytes_start_hi = s_global_copy_bytes.hi;
-    c->copy_bytes_start_lo = s_global_copy_bytes.lo;
+    c->heap_bytes_start = s_global_alloc_bytes;
+    c->copy_ops_start = s_global_copy_ops;
+    c->copy_bytes_start = s_global_copy_bytes;
     c->heap_overflow = 0;
     c->has_retired_snap = 0;
     pthread_mutex_unlock(&s_heap_mu);
@@ -3698,10 +3693,8 @@ static int record_request_locked(rec_conn_t *head, rec_conn_t *c,
     uint64_t handle = head->handle;
     json_buf frame = {0};
     begin_event(&frame, SLIME_EV_REQUEST_START, "RequestStart", handle, 1, ns);
-    int pipeline_ok = 0, priv = 0;
-    build_request_payload(&frame, rx, hlen, clen, exact, c->req_id, &pipeline_ok, &priv);
-    c->pipeline_ok = pipeline_ok;
-    c->private_target = priv;
+    build_request_payload(&frame, rx, hlen, clen, exact, c->req_id,
+                          &c->pipeline_ok, &c->private_target);
     if (!c->req_id[0]) c->pipeline_ok = 0;
     if (c != head) {
         for (rec_conn_t *prev = head; prev; prev = prev->next) {
