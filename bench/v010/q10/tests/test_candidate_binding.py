@@ -69,3 +69,11 @@ class CandidateBindingTests(unittest.TestCase):
     def test_conflicting_source_pin(self):
         self.evidence += f"\n- **Candidate base revision:** `{MOD.LEDGER_SHA}`\n"
         self.reject("Candidate base revision")
+
+    def test_missing_ledger_reports_hold_as_json(self):
+        for ref in ("HEAD", "no-such-ledger-ref"):
+            report, code = MOD.verify_candidate(REPO, ledger_ref=ref, verify_swarm=False)
+            self.assertEqual(code, 1)
+            self.assertEqual(report["internal_decision"], "hold")
+            self.assertFalse(report["publication_authorized"])
+            self.assertTrue(any("ledger" in e for e in report["errors"]))
