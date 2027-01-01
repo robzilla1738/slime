@@ -461,7 +461,9 @@ impl BloodCtx<'_> {
                     self.struct_fields
                         .insert((safe_ident(alias.unwrap_or(&st.name)), fname.clone()), fty.clone());
                 }
-                if fields.iter().any(|(_,ty)|ty.starts_with('[')) && st.attrs.iter().any(|a|a.name=="derive" && a.args.iter().any(|v| v=="Eq")) {
+                if (fields.iter().any(|(_,ty)|ty.starts_with('['))
+                    || !fields.is_empty() && fields.iter().all(|(_,ty)|is_int_type_name(ty) || ty == "bool"))
+                    && st.attrs.iter().any(|a|a.name=="derive" && a.args.iter().any(|v| matches!(v.as_str(),"Eq" | "std.Eq"))) {
                     self.view_eq.insert(safe_ident(alias.unwrap_or(&st.name)));
                 }
                 if has_soa_derive(&st.attrs) {
@@ -2086,7 +2088,7 @@ impl BloodCtx<'_> {
                         }
                         "replace" if matches!(owner.as_deref(),Some("String" | "_BloodText" | "str"))=>return Some("String".into()),
                         "to_vec" if args.is_empty() => return owner?.strip_prefix('[')?.strip_suffix(']').map(|t|format!("Vec<{t}>")),
-                        "rotate_left" | "rotate_right" if args.len() == 1 => return owner,
+                        "rotate_left" | "rotate_right" | "wrapping_mul" | "wrapping_add" | "wrapping_sub" if args.len() == 1 && owner.as_deref().is_some_and(is_int_type_name) => return owner,
                         "to_u8" => return Some("u8".to_owned()),
                         "to_u16" => return Some("u16".to_owned()),
                         "to_u64" => return Some("u64".to_owned()),

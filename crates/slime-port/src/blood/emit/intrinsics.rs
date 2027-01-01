@@ -307,6 +307,12 @@ impl BloodCtx<'_> {
         ))
     }
 
+    fn ascending_sort(&mut self, elem:&str, window:&Expr) -> String {
+        let name = format!("_blood_sort_{elem}_window");
+        self.declare(&name,&format!("fn {name}(mut data: [{elem}]) {{ data.sort_by(|a, b| {{ a < b }}) }}"));
+        format!("{name}(mut {})", self.mutable_argument(window,None))
+    }
+
     pub(super) fn render_builtin(
         &mut self,
         callee: &Expr,
@@ -318,6 +324,14 @@ impl BloodCtx<'_> {
         let class = path(owner);
         let class = class.as_deref().unwrap_or_default();
         let method = method.as_str();
+        match (class, method, args) {
+            ("std.slice", "sort_u32", [(true, _, window)]) => return Some(self.ascending_sort("u32",window)),
+            (_, "sort_u32", []) => return Some(self.ascending_sort("u32",owner)),
+            (_, "rotate_left" | "rotate_right", [n]) if self.infer_expr_type(owner).as_deref().is_some_and(super::is_int_type_name) => {
+                return Some(format!("{}.{method}({})", self.render_expr(owner,None), self.render_shift_count(&n.2)));
+            }
+            _=>{}
+        }
         if let ("std.mem", "swap", [(true, _, a), (true, _, b)]) = (class, method, args) {
             return Some(format!(
                 "swap(mut {}, mut {})",
@@ -413,6 +427,9 @@ impl BloodCtx<'_> {
                 }
                 if matches!(method, "sort" | "sort_unstable") {
                     if let Some(elem) = ty.strip_prefix("Vec<").and_then(|t| t.strip_suffix('>')) {
+                        if elem == "u32" {
+                            return Some(format!("{}.sort_by(|a,b| {{ a < b }})", self.render_expr(owner,None)));
+                        }
                         if !super::is_int_type_name(elem) {
                             let sort = self.vector_sort(elem);
                             return Some(format!("{sort}(mut {})", self.render_expr(owner, None)));
@@ -1247,6 +1264,7 @@ impl BloodCtx<'_> {
                 | "resize"
                 | "push_u16_le"
                 | "push_u32_le"
+                | "put_u64_le"
                 | "push_u64_le"
                 | "push_u16_be"
                 | "push_u24_be"
@@ -1274,6 +1292,13 @@ impl BloodCtx<'_> {
                     self.render_as_usize(&start.2),
                     self.render_as_usize(&n.2)
                 ))
+            }
+            ("put_u64_le", [idx, value]) => {
+                self.declare(method, "fn _blood_put_u64_le(mut out: Vec<u8>, start: usize, value: u64) {
+    assert start <= out.len() && 8usize <= out.len() - start
+    for i in 0usize..8usize { out[start+i] = ((value >> (i.to_u32() * 8u32)) & 255u64).to_u8() }
+}");
+                Some(format!("_blood_put_u64_le(mut {recv}, {}, {})",self.render_as_usize(&idx.2), self.render_expr(&value.2,Some("u64"))))
             }
             ("copy_within", [dst, src, n]) => {
                 self.declare(

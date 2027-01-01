@@ -99,7 +99,7 @@ impl BloodCtx<'_> {
     for i in 0usize..n { dst[i] = src[i] }
     n.to_u64()
 }");
-                Some(format!("_blood_copy_into(mut {}, {})",self.render_expr(dst,None),self.render_expr(src,None)))
+                Some(format!("_blood_copy_into(mut {}, {})",self.mutable_argument(dst,None),self.render_expr(src,None)))
             }
             ("std.slice.eq", [a,b]) => {
                 self.declare_slice_eq();
