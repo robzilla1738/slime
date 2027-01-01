@@ -24,10 +24,10 @@ pub fn main() -> i32 {
 
 
 class TableCallbacks(unittest.TestCase):
-    def exercise(self, body, expected):
+    def exercise(self, body, expected, functions=""):
         with tempfile.TemporaryDirectory() as work:
             source = Path(work) / "main.slime"
-            source.write_text(HEADER + body + "\n}")
+            source.write_text(functions + HEADER + body + "\n}")
             for backend in ("vm", "jit", "native", "wasm"):
                 with self.subTest(backend=backend):
                     if backend == "wasm":
@@ -77,6 +77,48 @@ class TableCallbacks(unittest.TestCase):
             if t.get(a).is_some() || t.len() != 2usize { return 0 }
             visits * 100 + t.get(b).unwrap().n * 10 + t.get(c).unwrap().n
         """, 346)
+
+    def test_clear_owned_rows(self):
+        self.exercise("""
+            let mut lines: table<Line> = table.new()
+            let old = lines.insert(Line { text: String.from("alpha") })
+            let _ = lines.insert(Line { text: String.from("beta") })
+            lines.clear()
+            if !lines.is_empty() || lines.get(old).is_some() { return 0 }
+            let Ok(id) = lines.try_insert(Line { text: String.from("after") }) else { return 1 }
+            lines.remove(id).unwrap().text.len().to_i32()
+        """, 5, functions="struct Line { text: String }")
+
+    def test_named_callbacks(self):
+        self.exercise("""
+            let one = t.insert(Row { n: 2, flag: false })
+            let two = t.insert(Row { n: 4, flag: true })
+            let Some(answer) = t.pair_mut(one, two, combine) else { return 1 }
+            t.retain_id_mut(keep)
+            if t.get(one).is_some() { return 2 }
+            answer * 10 + t.get(two).unwrap().n
+        """, 138, functions="""
+            fn combine(mut first: Row, mut second: Row) -> i32 {
+                first.n += 4
+                second.n += 3
+                first.n + second.n
+            }
+            fn keep(id: Id<Row>, mut row: Row) -> bool {
+                row.n += 1
+                row.flag
+            }
+        """)
+
+    def test_owned_pair_payload(self):
+        self.exercise("""
+            let one = t.insert(Row { n: 2, flag: true })
+            let two = t.insert(Row { n: 4, flag: false })
+            let Some(answer) = t.pair_mut(one, two, |mut a, mut b| {
+                a.n += b.n
+                String.from("six")
+            }) else { return 1 }
+            answer.len().to_i32() + t.get(one).unwrap().n
+        """, 9)
 
     def test_pair_result(self):
         self.exercise("""
