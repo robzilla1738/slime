@@ -5147,3 +5147,32 @@ test "hash delimiters and raw paths do not interpolate" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_record_results() {
+    let source = r#"namespace record_results
+pub fn select(valid:bool)->std.Result<Option<Vec<u64>>,u32> {
+    if !valid { return std.Result<Option<Vec<u64>>,u32>.Err {error: 23u32} }
+    let values:Vec<u64> = [5u64,6u64]
+    let value=Option<Vec<u64>>.Some {value:move values}
+    Result<Option<Vec<u64>>,u32>.Ok {value:move value}
+}
+test "named success and error fields retain their nested values" {
+    let .Ok(xs)=select(true) else {assert false; return}
+    let .Some(row)=xs else {assert false; return}
+    assert row[1u64]==6u64
+    assert select(false) is .Err(code) && code==23u32
+}
+"#;
+    let dir = source_tree(
+        "record_results",
+        &[
+            ("package.blood", "Package { name: \"record_results\", caps: [] }\n"),
+            ("record_results.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
