@@ -550,3 +550,80 @@ fn invalid_local_includes_and_ambiguous_blood_exports_are_rejected() {
     )
     .is_err());
 }
+
+#[test]
+fn go_distribution_ascii_package_runs_all_original_tables() {
+    let env = Command::new("go")
+        .args(["env", "GOROOT"])
+        .output()
+        .expect("locate Go distribution");
+    assert!(env.status.success());
+    let root = PathBuf::from(String::from_utf8(env.stdout).expect("GOROOT path").trim());
+    let dir = root.join("src/net/http/internal/ascii");
+    run(&dir, "go", &["test", "-count=1", "."]);
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..PortOptions::default()
+    };
+    let out =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("go_ascii_{}", std::process::id()));
+    let report = port_package(SourceLang::Go, &dir, &out, &opts).expect("original Go package");
+    assert_eq!(report.parse_errors, 0);
+    assert_eq!(report.files_total, 2);
+    assert_eq!(report.prod_fns_clean, 5);
+    assert_eq!(report.test_fns_clean, 2);
+    assert!(report.diag_counts.is_empty(), "{report:?}");
+    let run = report.slime_check.expect("check original tests");
+    assert!(run.check_ok, "{run:?}");
+    assert_eq!(run.tests_passed, 2, "{run:?}");
+    assert_eq!(run.tests_failed, 0);
+}
+
+#[test]
+fn go_test_table_must_execute_each_row_and_preserve_escape_sequences() {
+    let dir = source_tree(
+        "ascii_control",
+        &[
+            ("go.mod", "module example.org/controls\ngo 1.21\n"),
+            (
+                "fold_test.go",
+                r#"package controls
+import "testing"
+func TestTable(t *testing.T) {
+    cases := []struct { name, input string; want bool }{
+        {name: "empty"},
+        {name: "byte escape", input: "\x41", want: true},
+        {name: "bad expectation", input: "A", want: false},
+    }
+    for _, tc := range cases {
+        t.Run(tc.name, func(t *testing.T) {
+            if (tc.input == "A") != tc.want { t.Error("table mismatch") }
+        })
+    }
+}
+"#,
+            ),
+        ],
+    );
+    let native = Command::new("go")
+        .args(["test", "-count=1", "."])
+        .current_dir(&dir)
+        .env("GOWORK", "off")
+        .env("GOPROXY", "off")
+        .output()
+        .expect("Go");
+    assert!(!native.status.success());
+    let stdout = String::from_utf8_lossy(&native.stdout);
+    assert!(stdout.contains("bad_expectation"), "{stdout}");
+    assert!(!stdout.contains("byte_escape"), "{stdout}");
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..PortOptions::default()
+    };
+    let report = port_package(SourceLang::Go, &dir, &dir.with_extension("out"), &opts)
+        .expect("table control");
+    let run = report.slime_check.expect("checked failing case");
+    assert!(run.check_ok, "{run:?}");
+    assert_eq!(run.tests_failed, 1, "{run:?}");
+    assert!(run.summary.contains("table mismatch"), "{run:?}");
+}
