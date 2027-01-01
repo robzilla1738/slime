@@ -565,3 +565,74 @@ SHA-256 was `9d7378b4e3a04e0e6365919c876a4b34103d12677a6d5bf8c416d34a81c6480b`
 and 1,366,164 byte source SHA-256 was
 `03b12123acfdda8db3c438fe67dd7d6f4171850f82103a6ef12203bcccf4c5eb`.
 The size increase, non-scalar entry results and prior open work remain.
+
+## January 1 generic free-function execution
+
+The implementation through `da76ff8a` follows proof commits `6ded33fb`,
+`fe8b5691`, `6e5499a5` and `f1ba3641` plus the nested container and Copy
+controls. Free functions now receive a separate instance for each set of
+concrete arguments. MIR and C use the same call dispatch, including
+generic calls from another generic body, explicit module qualification,
+imported functions, const array dimensions and local reflected shapes.
+The generator declares vector types before referring to them through
+nested containers. Normal recursion reuses an instance. Parameter flow
+detects cycles that would expand a type at every recursive call.
+
+Before the change, compiled generic calls emitted undeclared C types
+for T and U. The VM trapped on reflection of a generic receiver, const
+N printed as its own name and unqualified calls could pick a private
+function in an unrelated module. The latter also caused failures when
+the new audio codec added a private function named clamp. The tests
+compare explicit values with the Rust VM, self-hosted VM and generated C
+where supported. The growing-type test uses only the self-hosted checker.
+The Rust seed overflowed its stack on that input, a separate open defect.
+
+### Reproduction
+
+Same Darwin 27.3.0 arm64 machine, clang 23.1.8, Python 3.15.3 and
+`34fcce2f` seed. PREVIOUS points to the prior compiler at `45ae8235`.
+CORPUS is the combined checkout at `9f221ad4`.
+
+```sh
+"$SLIME" check compiler/src/main.slime
+mkdir -p target/z03
+export Z03_WORK=target/z03/final
+SLIMEC_CC="$(command -v clang)" bash compiler/tests/stage_bootstrap.sh >target/z03/bootstrap.log 2>&1
+shasum -a 256 target/z03/bootstrap.log
+export Z03_SLIMEC="$PWD/target/z03/final/s2/slimec"
+python3 -B -m unittest compiler/tests/copy_bounds.py compiler/tests/module_calls.py compiler/tests/checked_access.py compiler/tests/reflection_checks.py compiler/tests/mutable_places.py compiler/tests/library_types.py compiler/tests/generic_calls.py
+bash compiler/tests/w4a2_enums_for_checks.sh
+export CORPUS=../integrator
+git -C "$CORPUS" rev-parse HEAD
+python3 - <<'PY'
+import os, subprocess
+from pathlib import Path
+for exe in (os.environ["PREVIOUS"], os.environ["Z03_SLIMEC"]):
+    for pat in ("std/*.slime", "packages/*/src/*.slime", "examples/*.slime"):
+        files = sorted(Path(os.environ["CORPUS"]).glob(pat))
+        failed = [p for p in files if subprocess.run([exe, "check", p], capture_output=True).returncode]
+        print(pat, len(files) - len(failed), len(files), failed)
+PY
+```
+
+All 65 focused tests (11.529 s), 34 established checks, bootstrap
+controls, differential cases and 25 generated programs including
+3 traps passed. All 13 compiler modules self-checked. The log SHA-256 is
+`17076912abeeba326350ffc7303dce969179450c43502cc685aa8f7bd8957e91`.
+
+| Artifact | 45ae8235 bytes | da76ff8a bytes | Stage 2 and 3 SHA-256 |
+| --- | ---: | ---: | --- |
+| C | 1,366,164 | 1,427,445 | `bfd0cacdbe8eb2e014042860af433f62f26da07bc243a4ffd94cbaf0265a0a22` |
+| Binary | 509,080 | 526,360 | `b18d9580dc715b4504b6f100d04a42babb438a9b908014560a4d014286d56bbe` |
+
+The seed build took 6.091 s, followed by 2.773 and 2.709 s. The
+17,280 byte increase remains open for size qualification. Package
+source checks improved from 167/183 to 183/183 on the combined
+tree including the imaging additions. Both compilers checked 57/57
+standard library files and 8/8 examples.
+
+Checking a package still differs from executing it. Full generic
+nominal and method specialization, all trait and inference rules,
+same-named record types across modules in the backends, imported
+reflection, complete concurrency execution, all target ports and full
+stage parity remain open. A01, A17 and A41 retain their requirements.
