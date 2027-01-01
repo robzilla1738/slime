@@ -627,9 +627,67 @@ impl Grid {
     }
 }
 
+// AV1 §5.9.15. Segment features survive in the primary reference even
+// when a subsequent frame carries only an updated spatial map.
+@copy
+struct Segments {
+    enabled: bool,
+    update: bool,
+    temporal: bool,
+    last: usize,
+    quant: [i32; 8],
+    filter: [[i32; 4]; 8],
+}
+
+fn no_segments() -> Segments {
+    Segments { enabled: false, update: false, temporal: false, last: 0usize,
+               quant: [0i32; 8], filter: [[0i32; 4]; 8] }
+}
+
+fn read_segments(mut r: Bits, data: [u8], primary: usize, slots: [Slot]) -> Result<Segments, MediaError> {
+    if !r.flag(data) { return Ok(no_segments()) }
+    let update = primary == 8usize || r.flag(data)
+    let temporal = primary < 8usize && update && r.flag(data)
+    let fresh = primary == 8usize || r.flag(data)
+    let mut result = if fresh { no_segments() } else { slots[primary].segments }
+    result.enabled = true
+    result.update = update
+    result.temporal = temporal
+    if !fresh { return Ok(result) }
+    for i in 0usize..8usize {
+        for j in 0usize..8usize {
+            if !r.flag(data) { continue }
+            result.last = i
+            if j == 0usize {
+                let value = r.read(data, 9usize).to_i32()
+                result.quant[i] = if value == 256i32 { -255i32 }
+                                  else if value > 256i32 { value - 512i32 } else { value }
+            } else if j < 5usize {
+                let delta = r.signed(data)
+                result.filter[i][j - 1usize] = if delta < -63i32 { -63i32 } else { delta }
+            } else {
+                // Reference, skip and global-motion features change syntax
+                // before the skip flag and require a different block parser.
+                return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 1712u32))
+            }
+        }
+    }
+    Ok(result)
+}
+
+// Alternate above and below the predictor while both sides are valid.
+fn segment_id(diff: usize, pred: usize, last: usize) -> usize {
+    let edge = min(pred, last - pred)
+    if diff > 2usize * edge { return if pred <= edge { diff } else { last - diff } }
+    if diff % 2usize != 0usize { pred + (diff + 1usize) / 2usize }
+    else { pred - diff / 2usize }
+}
+
 // Reference slots point into the bounded decoded picture vector. Only
 // adaptation state and subsampled motion need separate storage.
 struct Slot {
+    segments: Segments,
+    map: Vec<u8>,
     models: [Global; 8],
     filter_deltas: [i32; 10],
     showable: bool,
@@ -643,6 +701,9 @@ struct Slot {
 
 @copy
 struct Header {
+    segments: Segments,
+    block_base: i32,
+    exact: [bool; 8],
     filter_adjust: bool,
     models: [Global; 8],
     filter_deltas: [i32; 10],
@@ -832,15 +893,21 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
         qm[1usize] = r.read(data, 4usize)
         qm[2usize] = if seq.separate { r.read(data, 4usize) } else { qm[1usize] }
     }
-    if r.flag(data) { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 1712u32)) }
+    let segments = read_segments(mut r, data, primary, slots)?
     let mut delta = 0i32
     if base > 0i32 && r.flag(data) {
         delta = 1i32 << r.read(data, 2usize).to_u32()
         if !copy && r.flag(data) { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 1730u32)) }
     }
-    let mut lossless = base == 0i32
+    let mut zero_delta = true
     for p in 0usize..3usize {
-        if dc[p] != 0i32 || ac[p] != 0i32 { lossless = false }
+        if dc[p] != 0i32 || ac[p] != 0i32 { zero_delta = false }
+    }
+    let mut exact = [false; 8]
+    let mut lossless = true
+    for i in 0usize..8usize {
+        exact[i] = zero_delta && clip(base + segments.quant[i]) == 0i32
+        if !exact[i] { lossless = false }
     }
     let mut filter_adjust = false
     let mut filter_deltas = if primary < 8usize { slots[primary].filter_deltas }
@@ -906,7 +973,7 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
     }
     if seq.grain && r.flag(data) { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 1705u32)) }
     r.align(data, split)?
-    Ok(Header { models: models, shown: shown, showable: showable, switchable: switchable, warped: warped,
+    Ok(Header { segments: segments, exact: exact, block_base: base, models: models, shown: shown, showable: showable, switchable: switchable, warped: warped,
                 skip_pair: skip, future: future, lr_type: lr_type, lr_size: lr_size, inter: inter, integer: integer, high: high, filter: filter, select_ref: select_ref, primary: primary,
                 temporal: temporal, refs: refs, ages: ages, indices: indices, hint: hint, refresh: refresh, update: update,
                 adapt: adapt, screen: screen, copy: copy, offset: r.pos / 8usize, lossless: lossless,
@@ -924,6 +991,7 @@ struct Entropy {
     cdf: Vec<u32>,
     mv_base: usize,
     video_base: usize,
+    segment_base: usize,
     adapt: bool,
     invalid: bool,
 }
@@ -938,7 +1006,8 @@ impl Entropy {
         // the same CDF offsets for every frame in a video sequence.
         let compact = header.lossless && still
         let mut r = Entropy { pos: 0usize, value: 0u32, width: 32768u32,
-                              mv_base: 0usize, video_base: 0usize, cdf: Vec.with_capacity(if compact { 2572usize } else { 7063usize }), adapt: header.adapt, invalid: false }
+                              mv_base: 0usize, video_base: 0usize, segment_base: 0usize,
+                              cdf: Vec.with_capacity(if compact { 2618usize } else { 8514usize }), adapt: header.adapt, invalid: false }
         r.initialize(DEFAULT_CDF)
         if !compact {
             r.initialize(TX_CDF)
@@ -956,6 +1025,12 @@ impl Entropy {
             r.initialize(BLEND_CDF)
             r.initialize(MASK_CDF)
         }
+        r.segment_base = r.cdf.len()
+        // Segment IDs have three spatial and three temporal contexts.
+        r.initialize([5622u32,7893u32,16093u32,18233u32,27809u32,28373u32,32533u32,32768u32,0u32,
+                      14274u32,18230u32,22557u32,24935u32,29980u32,30851u32,32344u32,32768u32,0u32,
+                      27527u32,28487u32,28723u32,28890u32,32397u32,32647u32,32679u32,32768u32,0u32,
+                      16384u32,32768u32,0u32,16384u32,32768u32,0u32,16384u32,32768u32,0u32])
         r.initialize([11570u32, 32768u32, 0u32, 16855u32, 32768u32, 0u32,
                       9413u32, 22581u32, 32768u32, 0u32])
         for i in 0usize..15usize { r.value = r.value * 2u32 + 1u32 - r.bit(data) }
@@ -1739,7 +1814,7 @@ impl Entropy {
             let types = [0usize,1usize,2usize,0usize,3usize,1usize,2usize,2usize,1usize,3usize,1usize,2usize,3usize,0usize]
             return types[mode.id]
         }
-        if header.base == 0i32 { return 0usize }
+        if header.block_base == 0i32 { return 0usize }
         let filtered = [0usize,1usize,2usize,6usize,0usize]
         let id = if mode.filter == 0usize { mode.id } else { filtered[mode.filter - 1usize] }
         let size = log2_size(min(t.w, t.h)) - 2usize
@@ -2852,6 +2927,9 @@ impl Tile {
 }
 
 struct Tile {
+    map: Vec<u8>,
+    running_q: i32,
+    coded_lossless: bool,
     motion: Field,
     quant: i32,
     cdef: Vec<u8>,
@@ -2936,6 +3014,55 @@ impl Tile {
         self.v.compensate(frames[index], mv, x0, y0, cw, ch, 2usize)
     }
 
+    // One byte per 4×4 cell. Low bits are the segment index. Bit 3
+    // carries the temporal-prediction context within this tile only.
+    fn segment(mut self, data: [u8], x: usize, y: usize, bw: usize, bh: usize, skipped: bool) -> Result<usize, MediaError> {
+        let config = self.header.segments
+        if !config.enabled { return Ok(0usize) }
+        let stride = self.y.width
+        let pos = y * stride + x
+        let end_x = min(stride, x + bw)
+        let end_y = min(self.y.height, y + bh)
+        let top = if y > 0usize { self.map[pos - stride] } else { 0u8 }
+        let left = if x > 0usize { self.map[pos - 1usize] } else { 0u8 }
+        let base = self.r.segment_base
+        let pred_context = (top / 8u8 + left / 8u8).to_usize()
+        let temporal = config.temporal && !skipped &&
+                       self.r.symbol(data, base + 27usize + 3usize * pred_context, 2usize) != 0usize
+        let mut id = 7usize
+        if !config.update || temporal {
+            // A partition covers only unvisited cells, so their inherited
+            // values are still available before this block replaces them.
+            for j in y..end_y {
+                for i in x..end_x { id = min(id, self.map[j * stride + i].to_usize()) }
+            }
+        } else {
+            let above = (top & 7u8).to_usize()
+            let side = (left & 7u8).to_usize()
+            let mut context = 0usize
+            let mut pred = if x == 0usize { above } else { side }
+            if x > 0usize && y > 0usize {
+                let diagonal = (self.map[pos - stride - 1usize] & 7u8).to_usize()
+                if diagonal == above { pred = above }
+                if diagonal == above && diagonal == side { context = 2usize }
+                else if diagonal == above || diagonal == side || above == side { context = 1usize }
+            }
+            id = pred
+            if !skipped {
+                let diff = self.r.symbol(data, base + context * 9usize, 8usize)
+                if diff > config.last || pred > config.last {
+                    return Err(media_err(.InvalidData, self.r.pos / 8usize, 2073u32))
+                }
+                id = segment_id(diff, pred, config.last)
+            }
+        }
+        let encoded = id.to_u8() + (if temporal { 8u8 } else { 0u8 })
+        for j in y..end_y {
+            for i in x..end_x { self.map[j * stride + i] = encoded }
+        }
+        Ok(id)
+    }
+
     fn block(mut self, data: [u8], frames: [Av1Still], x: usize, y: usize, bw: usize, bh: usize) -> Result<(), MediaError> {
         if x >= self.y.width || y >= self.y.height { return Ok(()) }
         let sub = self.seq.sub
@@ -2950,7 +3077,8 @@ impl Tile {
             skip = self.r.video_flag(data, SKIP_MODE, flag_value(above_skip) + flag_value(left_skip))
         }
         ctx.skip = if skip { 1usize } else { self.r.symbol(data, SKIP + 3usize * (top.skip + left.skip), 2usize) }
-        if !self.header.lossless {
+        let segment = self.segment(data, x, y, bw, bh, ctx.skip != 0usize)?
+        if !self.coded_lossless {
             let stride = (self.y.width + 15usize) / 16usize
             let k = (y / 16usize) * stride + x / 16usize
             if ctx.skip == 0usize && self.cdef[k] == 255u8 {
@@ -2971,11 +3099,15 @@ impl Tile {
                 if amount > 0usize {
                     let change = amount.to_i32() * self.header.delta
                     let delta = if self.r.literal(data) { -change } else { change }
-                    self.quant = clip(self.quant + delta)
-                    if self.quant == 0i32 { self.quant = 1i32 }
+                    self.running_q = clip(self.running_q + delta)
+                    if self.running_q == 0i32 { self.running_q = 1i32 }
                 }
             }
         }
+        let adjustment = self.header.segments.quant[segment]
+        self.quant = clip(self.running_q + adjustment)
+        self.header.block_base = clip(self.header.base + adjustment)
+        self.header.lossless = self.header.exact[segment]
         if self.header.copy && self.r.symbol(data, INTRA_BC, 2usize) != 0usize {
             return self.copied_block(data, x, y, bw, bh, chroma, ctx)
         }
@@ -3167,7 +3299,14 @@ fn signed_clip(x: i32) -> i32 { clip(x + 128i32) - 128i32 }
 
 // AV1 §7.14.5. The first prediction reference and the coded motion mode
 // each contribute one signed level delta. Intra blocks have no mode delta.
-fn filter_strength(base: i32, header: Header, field: Field, x: usize, y: usize) -> i32 {
+fn filter_strength(channel: usize, header: Header, field: Field, map: [u8], stride: usize, x: usize, y: usize) -> i32 {
+    let mut base = header.levels[channel]
+    if header.segments.enabled {
+        let segment = (map[y * stride + x] & 7u8).to_usize()
+        base += header.segments.filter[segment][channel]
+        if base < 0i32 { base = 0i32 }
+        if base > 63i32 { base = 63i32 }
+    }
     if !header.filter_adjust { return base }
     let mut reference = 0usize
     let mut mode = 0usize
@@ -3243,11 +3382,12 @@ impl Plane {
         for i in 0usize..width { self.pixels[base + (i + 1usize) * step] = buffer[i] }
     }
 
-    fn deblock(mut self, seq: Sequence, header: Header, plane: usize, field: Field) {
+    fn deblock(mut self, seq: Sequence, header: Header, plane: usize, field: Field, map: [u8]) {
         let sub = if plane == 0usize { 1usize } else { seq.sub }
         let stride = 4usize * self.width
         for pass in 0usize..2usize {
-            let base = header.levels[if plane == 0usize { pass } else { plane + 1usize }]
+            let channel = if plane == 0usize { pass } else { plane + 1usize }
+            let base = header.levels[channel]
             if plane != 0usize && base == 0i32 { continue }
             if header.levels[0usize] == 0i32 && header.levels[1usize] == 0i32 { continue }
             let step = if pass == 0usize { 1usize } else { stride }
@@ -3268,11 +3408,11 @@ impl Plane {
                     }
                     let col = x * sub + sub - 1usize
                     let row = y * sub + sub - 1usize
-                    let mut level = filter_strength(base, header, field, col, row)
+                    let mut level = filter_strength(channel, header, field, map, self.width * sub, col, row)
                     if level == 0i32 {
                         let left = if pass == 0usize { col - sub } else { col }
                         let top = if pass == 0usize { row } else { row - sub }
-                        level = filter_strength(base, header, field, left, top)
+                        level = filter_strength(channel, header, field, map, self.width * sub, left, top)
                         if level == 0i32 { continue }
                     }
                     let mut limit = level
@@ -3386,10 +3526,10 @@ impl Plane {
 
 impl Tile {
     fn postprocess(mut self, grid: Restoration) {
-        self.y.deblock(self.seq, self.header, 0usize, self.motion)
+        self.y.deblock(self.seq, self.header, 0usize, self.motion, self.map.as_slice())
         if !self.seq.mono {
-            self.u.deblock(self.seq, self.header, 1usize, self.motion)
-            self.v.deblock(self.seq, self.header, 2usize, self.motion)
+            self.u.deblock(self.seq, self.header, 1usize, self.motion, self.map.as_slice())
+            self.v.deblock(self.seq, self.header, 2usize, self.motion, self.map.as_slice())
         }
         let mut active = false
         for i in 0usize..16usize {
@@ -3497,6 +3637,13 @@ fn place_plane(mut dst: Plane, src: Plane, x: usize, y: usize) {
 
 impl Tile {
     fn place(mut self, part: Tile, x: usize, y: usize) {
+        if self.header.segments.enabled {
+            for j in 0usize..part.y.height {
+                for i in 0usize..part.y.width {
+                    self.map[(y + j) * self.y.width + x + i] = part.map[j * part.y.width + i]
+                }
+            }
+        }
         place_plane(mut self.y, part.y, x, y)
         if !self.seq.mono {
             let scale = self.seq.sub
@@ -3531,7 +3678,11 @@ fn init_tile(data: [u8], seq: Sequence, header: Header, w: usize, h: usize, acti
     let ch = if seq.mono { 0usize } else { h / seq.sub }
     let mut cdef: Vec<u8> = Vec.new()
     for i in 0usize..(((w + 15usize) / 16usize) * ((h + 15usize) / 16usize)) { cdef.push(255u8) }
-    Tile { motion: Field.new(w, h, seq.sb, active && (header.copy || header.inter)), seq: seq, header: header,
+    let cells = if header.segments.enabled { w * h } else { 0usize }
+    let mut map: Vec<u8> = Vec.with_capacity(cells)
+    for i in 0usize..cells { map.push(0u8) }
+    Tile { map: map, running_q: header.base, coded_lossless: header.lossless,
+           motion: Field.new(w, h, seq.sb, active && (header.copy || header.inter)), seq: seq, header: header,
            quant: header.base, cdef: cdef, r: Entropy.new(data, header, seq.still),
            y: Plane.new(w, h), u: Plane.new(cw, ch), v: Plane.new(cw, ch) }
 }
@@ -3548,6 +3699,11 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span],
             if idx >= frames.len() || frames[idx].width != seq.width || frames[idx].height != seq.height {
                 return Err(media_err(.InvalidDimensions, 0usize, 2029u32))
             }
+        }
+    }
+    if header.segments.enabled && header.primary < 8usize {
+        if slots[header.primary].map.len() == decoder.map.len() {
+            for i in 0usize..decoder.map.len() { decoder.map[i] = slots[header.primary].map[i] }
         }
     }
     decoder.motion.set_bias(header.future, 1usize << seq.hint_bits.to_u32())
@@ -3600,6 +3756,15 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span],
         }
     }
     if save {
+        // Preserve the unmodified reference map when update_map is false.
+        // A block's minimum segment may differ from individual source cells.
+        let mut inherited: Vec<u8> = Vec.new()
+        if header.segments.enabled && !header.segments.update && header.primary < 8usize {
+            if slots[header.primary].map.len() == decoder.map.len() {
+                inherited.reserve(decoder.map.len())
+                for j in 0usize..decoder.map.len() { inherited.push(slots[header.primary].map[j]) }
+            }
+        }
         let alt = if header.inter { slots[header.refs[6usize]].hint } else { 0usize }
         for i in 0usize..8usize {
             if header.refresh & (1usize << i.to_u32()) == 0usize { continue }
@@ -3620,7 +3785,12 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span],
             }
             let mut saved: Vec<Sample> = Vec.new()
             if seq.use_mvs && header.inter { saved = decoder.motion.save(header.ages) }
-            slots[i] = Slot { models: header.models, filter_deltas: header.filter_deltas, showable: header.showable, alt_hint: alt, saved: saved, index: frames.len(), hint: header.hint, valid: spans.len() == 1usize, cdf: cdf }
+            let mut map: Vec<u8> = Vec.with_capacity(decoder.map.len())
+            for j in 0usize..decoder.map.len() {
+                map.push(if header.segments.update { decoder.map[j] & 7u8 }
+                         else if inherited.len() > 0usize { inherited[j] } else { 0u8 })
+            }
+            slots[i] = Slot { segments: header.segments, map: map, models: header.models, filter_deltas: header.filter_deltas, showable: header.showable, alt_hint: alt, saved: saved, index: frames.len(), hint: header.hint, valid: spans.len() == 1usize, cdf: cdf }
         }
     }
     if !header.lossless { decoder.postprocess(restoration) }
@@ -3670,7 +3840,7 @@ fn decode_obus(data: [u8], obus: [Av1Obu], limits: MediaLimits,
     let mut order: Vec<usize> = Vec.new()
     let mut shown = 0usize
     let mut slots: Vec<Slot> = Vec.new()
-    for i in 0usize..8usize { slots.push(Slot { models: [Global.identity(); 8], filter_deltas: [0i32; 10], showable: false, alt_hint: 0usize, saved: Vec.new(), index: 0usize, hint: 0usize, valid: false, cdf: Vec.new() }) }
+    for i in 0usize..8usize { slots.push(Slot { segments: no_segments(), map: Vec.new(), models: [Global.identity(); 8], filter_deltas: [0i32; 10], showable: false, alt_hint: 0usize, saved: Vec.new(), index: 0usize, hint: 0usize, valid: false, cdf: Vec.new() }) }
     let mut current: Option<Sequence> = None
     let mut remaining = limits.max_output_bytes
     let mut i = 0usize
@@ -3952,4 +4122,21 @@ test "AV1 global parameters preserve signed translations and the previous refere
     assert r.pos == 27usize && !r.truncated && affine.warp().valid
     let (ax, ay) = affine.projected(32usize, 16usize, true, false)
     assert ax == 5i32 && ay == 1i32
+}
+
+test "AV1 alternating segment indices cover each permitted ID exactly once" {
+    for last in 0usize..8usize {
+        for pred in 0usize..(last + 1usize) {
+            let mut seen = [false; 8]
+            for d in 0usize..(last + 1usize) {
+                let id = segment_id(d, pred, last)
+                assert id <= last && !seen[id]
+                seen[id] = true
+            }
+            assert segment_id(0usize, pred, last) == pred
+        }
+    }
+    assert segment_id(1usize, 1usize, 7usize) == 2usize
+    assert segment_id(2usize, 1usize, 7usize) == 0usize
+    assert segment_id(3usize, 6usize, 7usize) == 4usize
 }
