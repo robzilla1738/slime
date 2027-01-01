@@ -5396,3 +5396,38 @@ test "indexed stores preserve old values on error" {
     }
     check(SourceLang::Blood, &dir, 1, 0, 1);
 }
+
+#[test]
+fn blood_rows_equal() {
+    let source = r#"namespace rows_equal
+@derive(Copy)
+struct Item { rank:u64, stamp:u64 }
+impl std.Eq for Item {
+    fn eq(a:Item,b:Item)->bool { a.rank==b.rank }
+}
+@derive(Eq)
+struct Group { data:Vec<Item>, seq:u64 }
+test "derived equality uses the user comparator and cloned rows are independent" {
+    let group=Group {data:[Item {rank:7u64,stamp:2u64},Item {rank:5u64,stamp:4u64}],seq:3u64}
+    let other=Group {data:[Item {rank:7u64,stamp:1u64},Item {rank:5u64,stamp:2u64}],seq:3u64}
+    assert group == other
+    let reversed=group.clone()
+    reversed.data.swap(0u64,1u64)
+    assert group!=reversed
+    assert group.data[0u64].rank==7u64
+    reversed.data.reverse()
+    assert group==reversed
+}
+"#;
+    let dir = source_tree(
+        "rows_equal",
+        &[
+            ("package.blood", "Package { name: \"rows_equal\", caps: [] }\n"),
+            ("rows_equal.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
