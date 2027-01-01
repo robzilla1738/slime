@@ -26,7 +26,9 @@ pub fn main() -> i32 {
     if grown <= before { return 4i32 }
     bytes.clear()
     if room(bytes) != more || heap_allocs() != grown { return 5i32 }
-    let mut wide: Vec<u64> = Vec.new()
+    let initial: Vec<u64> = Vec.new()
+    if initial.capacity() != 4usize { return 9i32 }
+    let mut wide: Vec<u64> = Vec.with_capacity(0usize)
     if wide.capacity() != 0usize { return 6i32 }
     wide.push(42u64)
     if wide.capacity() < 1usize || wide[0usize] != 42u64 { return 7i32 }
