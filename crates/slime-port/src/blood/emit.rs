@@ -6,6 +6,7 @@ mod branches;
 mod attempts;
 mod display;
 mod receiver;
+mod forwarding;
 mod checked;
 mod json;
 mod buffers;
@@ -50,6 +51,7 @@ struct BloodCtx<'a> {
     mut_locals: BTreeSet<String>,
     mutable_methods: BTreeSet<String>,
     display_types: BTreeSet<String>,
+    forwarding: BTreeMap<String, FnDecl>,
     projections: BTreeMap<String,receiver::Projection>,
     derived_show: BTreeMap<String,display::Fields>,
     read_params: BTreeSet<String>,
@@ -129,6 +131,7 @@ pub(super) fn emit_linked(
         mut_locals: BTreeSet::new(),
         display_types: BTreeSet::new(),
         projections: receiver::discover(items()),
+        forwarding: forwarding::discover(items()),
         derived_show: BTreeMap::new(),
         mutable_methods: items().filter_map(|item| {
             let Item::Fn(f)=item else { return None };
@@ -484,7 +487,15 @@ impl BloodCtx<'_> {
                 if let Some(projection)=self.projections.get(&f.name).cloned(){
                     self.emit_fn(&projection.helper,false);
                 } else {
-                    self.emit_fn(f, false);
+                    if let Some(expanded) = self.forwarding.remove(&f.name) {
+                        // The callee retains its own source comments. Its
+                        // inlined body must not consume intervening comments.
+                        let comments = std::mem::take(&mut self.em.comments);
+                        self.emit_fn(&expanded, false);
+                        self.em.comments = comments;
+                    } else {
+                        self.emit_fn(f, false);
+                    }
                 }
             }
             Item::Const(c) => {
