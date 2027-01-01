@@ -37,6 +37,16 @@ class TableStats(unittest.TestCase):
             43
         """, 43)
 
+    def test_initial_zero_capacity(self):
+        self.exercise("""
+            let mut xs: table<i32> = table.with_capacity(0usize)
+            if xs.capacity() != 0usize || xs.stats().growth_count != 0usize { return 1 }
+            if xs.try_insert(10).is_ok() { return 2 }
+            let a = xs.insert(14)
+            if xs.stats().growth_count != 1usize { return 3 }
+            xs.get(a).unwrap()
+        """, 14)
+
     def test_columns_conversion_and_repeated_growth(self):
         self.exercise("""
             let _ = t.insert(Row { n: 2, flag: true })
