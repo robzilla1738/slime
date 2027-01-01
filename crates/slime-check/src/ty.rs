@@ -712,6 +712,15 @@ impl Ty {
         })
     }
 
+    /// An ordinary read argument of this type borrows its existing storage.
+    /// This includes named non-Copy enums even when all payloads are scalars.
+    /// The checker and the calling convention must agree on these loans.
+    pub fn read_by_reference(&self, hir: &HirModule) -> bool {
+        matches!(self, Self::VecList(_) | Self::Map(..) | Self::Set(_) | Self::String)
+            || matches!(self, Self::Named(id, _) if
+                (hir.structs.contains_key(id) || hir.enums.contains_key(id)) && !self.is_copy(hir))
+    }
+
     /// Returns `true` if `self` is guaranteed `Copy` in Slime v0.1.
     pub fn is_copy(&self, hir: &HirModule) -> bool {
         let mut visiting = HashSet::new();

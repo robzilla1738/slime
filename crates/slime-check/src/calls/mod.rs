@@ -722,6 +722,17 @@ impl Checker<'_> {
         if arg.mode == ArgMode::Take || pmode == ParamMode::Take {
             self.mark_moved_if_non_copy(&arg.value, &got);
         }
+        // Read-mode aggregate parameters already borrow their storage.
+        // Forward an existing view of the exact aggregate to that loan.
+        // This is not a conversion to an owned value or a mutable reference.
+        if pmode == ParamMode::Read && arg.mode == ArgMode::Normal {
+            if let Ty::View(inner) | Ty::MutView(inner) = self.tctx.resolve(&got) {
+                let target = self.tctx.resolve(pty);
+                if target.read_by_reference(self.hir) && self.tctx.resolve(&inner) == target {
+                    return;
+                }
+            }
+        }
         let box_auto_deref = pmode != ParamMode::Take
             && matches!(self.tctx.resolve(&got), Ty::Box(_))
             && !matches!(self.tctx.resolve(pty), Ty::Box(_));

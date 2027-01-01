@@ -11,9 +11,9 @@ impl Checker<'_> {
     ) -> Ty {
         // Indexed patterns inspect an element in place. Non-copy payloads
         // are shared borrows, which MIR verifies cannot escape as owners.
-        if matches!(scrutinee.kind, HirExprKind::Index { .. }) {
-            self.borrowed_place_exprs.insert(scrutinee.id);
-        }
+        // A field selected from an indexed row stays in that same place.
+        // The checker propagates non_copy_index_ids through field accesses.
+        self.borrowed_place_exprs.insert(scrutinee.id);
         let previous = self.split_scrutinee.replace(scrutinee.id);
         let sc_ty = self.check_expr(scrutinee, None);
         self.split_scrutinee = previous;
@@ -24,7 +24,8 @@ impl Checker<'_> {
         };
         let sc_resolved = self.tctx.resolve(&sc_ty);
         let scrutinee_aliases = self.view_alias_places(scrutinee);
-        let indexed = matches!(scrutinee.kind, HirExprKind::Index { .. });
+        let indexed = self.non_copy_index_ids.contains(&scrutinee.id)
+            || matches!(scrutinee.kind, HirExprKind::Index { .. });
         if !indexed && matches!(&sc_resolved, Ty::Named(id, _) if self.hir.enums.contains_key(id)) {
             self.mark_moved_if_non_copy(scrutinee, &sc_resolved);
         }

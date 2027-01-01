@@ -747,7 +747,7 @@ impl<'a> MirLowerCtx<'a> {
             None if param_mode == ParamMode::Read
                 && (slice_param
                     || self.effective_expr_ty(expr).is_some_and(|ty| {
-                        self.read_by_reference(&ty)
+                        ty.read_by_reference(self.hir)
                             || (matches!(ty, Ty::Named(..) | Ty::Option(_) | Ty::Array(..)) && !ty.is_copy(self.hir))
                     })) =>
             {
