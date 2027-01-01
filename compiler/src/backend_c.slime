@@ -1796,6 +1796,16 @@ fn emit_bin_op_c(op: u32, l: str, r: str, lt: str, rt: str) -> String {
     if op == 8u32 { let mut o = String.from("("); o.push_str(l); o.push_str(" | "); o.push_str(r); o.push_str(")"); return o }
     if op == 9u32 { let mut o = String.from("("); o.push_str(l); o.push_str(" ^ "); o.push_str(r); o.push_str(")"); return o }
     if op == 10u32 { let mut o = String.from("("); o.push_str(l); o.push_str(" & "); o.push_str(r); o.push_str(")"); return o }
+    if ty.starts_with("u") && is_int_ty(ty) && (op == 11u32 || op == 12u32 || op == 16u32 || op == 17u32) {
+        let mut o = String.from("slime_")
+        if op == 11u32 { o.push_str("shl_") }
+        else if op == 12u32 { o.push_str("shr_") }
+        else if op == 16u32 { o.push_str("div_") }
+        else { o.push_str("rem_") }
+        o.push_str(ty)
+        o.push_str("("); o.push_str(l); o.push_str(", "); o.push_str(r); o.push_str(")")
+        return o
+    }
     if op == 11u32 { let mut o = String.from("("); o.push_str(l); o.push_str(" << "); o.push_str(r); o.push_str(")"); return o }
     if op == 12u32 { let mut o = String.from("("); o.push_str(l); o.push_str(" >> "); o.push_str(r); o.push_str(")"); return o }
     if op == 13u32 {

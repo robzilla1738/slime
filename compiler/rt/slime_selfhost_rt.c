@@ -263,6 +263,29 @@ static inline size_t slime_mul_usize(size_t a, size_t b) {
     size_t r; if (__builtin_mul_overflow(a, b, &r)) slime_trap("usize mul overflow"); return r;
 }
 
+#define SLIME_UNSIGNED_OPS(name, type)                                        \
+    static inline type slime_div_##name(type x, type y) {                    \
+        if (!y) slime_trap(#name " divide by zero");                         \
+        return x / y;                                                       \
+    }                                                                       \
+    static inline type slime_rem_##name(type x, type y) {                    \
+        if (!y) slime_trap(#name " remainder by zero");                      \
+        return x % y;                                                       \
+    }                                                                       \
+    static inline type slime_shl_##name(type x, uint64_t y) {                \
+        if (y >= CHAR_BIT * sizeof(type)) slime_trap(#name " shift overflow"); \
+        return (type)((uint64_t)x << y);                                    \
+    }                                                                       \
+    static inline type slime_shr_##name(type x, uint64_t y) {                \
+        if (y >= CHAR_BIT * sizeof(type)) slime_trap(#name " shift overflow"); \
+        return x >> y;                                                      \
+    }
+SLIME_UNSIGNED_OPS(u8, uint8_t)
+SLIME_UNSIGNED_OPS(u16, uint16_t)
+SLIME_UNSIGNED_OPS(u32, uint32_t)
+SLIME_UNSIGNED_OPS(u64, uint64_t)
+SLIME_UNSIGNED_OPS(usize, size_t)
+
 /* Integer overflow builtins check the mathematical value before truncation.
  * Floating upper bounds are exclusive, including when MAX rounds to 2^64. */
 #define SLIME_CASTS(name, type, min, max)                                      \
