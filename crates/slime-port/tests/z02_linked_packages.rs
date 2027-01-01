@@ -1734,3 +1734,31 @@ test "one effect and retained error" {
     }
     check(SourceLang::Blood, &dir, 1, 3, 1);
 }
+
+#[test]
+fn blood_record_codec_preserves_unicode_and_rejects_ambiguous_input() {
+    let source = r#"namespace envelopes
+@derive(std.Json, std.Eq)
+pub struct Pair {
+    pub left: str,
+    pub right: str,
+}
+test "escaped text, key order and invalid input" {
+    let pair: Pair = Pair { left: "a\"b", right: "😀" }
+    let wire: str = std.json.encode<Pair>(pair)
+    assert wire == "{\"left\":\"a\\\"b\",\"right\":\"😀\"}"
+    let decoded = std.json.decode<Pair>(" {\"right\" : \"\\uD83D\\uDE00\", \"left\" : \"a\\\"b\"} ")?
+    assert pair == decoded
+    assert (try std.json.decode<Pair>("{\"left\":\"x\",\"left\":\"y\",\"right\":\"z\"}")) is .Err(std.json.Bad { .. })
+    assert (try std.json.decode<Pair>("{\"left\":\"x\",\"right\":\"z\"} false")) is .Err(std.json.Bad { .. })
+}
+"#;
+    let dir = source_tree("envelopes", &[
+        ("package.blood", "Package { name: \"envelopes\", caps: [] }\n"),
+        ("envelopes.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
