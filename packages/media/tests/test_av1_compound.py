@@ -32,6 +32,8 @@ def encode_sequence(root, speed, masked):
     if masked:
         assert re.search(r"enable_masked_compound\s+1 = 1", trace)
         assert re.search(r"reference_select\s+1 = 1", trace)
+    if speed == 0:
+        assert re.search(r"enable_jnt_comp\s+1 = 1", trace)
     return video
 
 
@@ -40,7 +42,7 @@ def check(cli, root):
     encode(source, "176x120", 1)
     compare(cli, source, "av1-video")
     print("intra control exact", flush=True)
-    for speed, mask in [(8, False), (6, True), (4, True), (2, True), (1, True)]:
+    for speed, mask in [(8, False), (6, True), (4, True), (2, True), (1, True), (0, True)]:
         video = encode_sequence(root, speed, mask)
         compare(cli, video, "av1-ivf")
         print(video.name, "exact", flush=True)

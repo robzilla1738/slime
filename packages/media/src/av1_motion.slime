@@ -296,7 +296,9 @@ impl Field {
                     if c.second != 0u8 {
                         first.append(part, c.reference, self.future)
                         second.append(part, c.second, self.future)
-                    } else if c.count < 2usize {
+                    } else {
+                        // §7.10.2.13 checks the two-candidate threshold between
+                        // neighbors. Both lists of one neighbor may qualify.
                         let signed = signed_mv(part, c.reference, self.future)
                         c.add(signed, 2usize)
                     }
