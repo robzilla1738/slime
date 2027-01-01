@@ -289,3 +289,19 @@ All 101 manifests check and verify. There are 100 library import probes,
 and are not a qualification tally. Full three-agent proof, broader fuzzing,
 cross-target and downgrade validation, the 300/200 package goals and
 external maintainer and project evidence remain open.
+
+### Independent return on prefix overflow
+
+At `0c59362e` the first two Fenwick tests passed, but querying an interval
+after a prefix larger than u64 failed. An interval query now accumulates
+only covered nodes and subtracts excluded entries inside its leftmost node.
+The ten-library source size above is for the initial batch.
+
+```sh
+"$SLIME_BIN" test packages/fenwick_tree --offline --no-record
+"$SLIME_BIN" test packages/fenwick_tree --offline --no-record --backend jit
+```
+
+All three tests passed on VM (38 ms) and JIT (17 ms including compilation).
+They check every nonempty interval of a 113-element series, an empty query,
+a partial node, a failed update and genuine result overflow.
