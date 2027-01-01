@@ -341,8 +341,7 @@ impl CoroPlan {
 
         coro_fns.retain(|fid| !disqualified.contains(fid));
 
-        // Static scope entries with cancellation hooks use the same
-        // discard path as a dynamic spawn with a discard function.
+        // A discard hook runs at scope finalization, outside the worker frame.
         let mut roots = BTreeSet::new();
         let mut add_root = |id: FuncId| {
             let tf = &module.functions[id.index()];
@@ -355,9 +354,9 @@ impl CoroPlan {
         };
         for f in &module.functions {
             match &f.intrinsic {
-                Some(MirIntrinsic::TaskSpawn { task_fn, discard: None, .. }) => add_root(*task_fn),
-                Some(MirIntrinsic::TaskScopeRun { tasks, on_cancel }) => {
-                    for &id in tasks.iter().skip(on_cancel.len()) {
+                Some(MirIntrinsic::TaskSpawn { task_fn, .. }) => add_root(*task_fn),
+                Some(MirIntrinsic::TaskScopeRun { tasks, .. }) => {
+                    for &id in tasks {
                         add_root(id);
                     }
                 }

@@ -771,9 +771,7 @@ fn spawn_child(
             let module_step = Arc::clone(&module);
             let child_setup = Arc::clone(&child);
             let child_step = Arc::clone(&child);
-            let coro_entry = (discard_fid < 0)
-                .then_some(coro_table.as_ref())
-                .flatten()
+            let coro_entry = coro_table.as_ref()
                 .filter(|ct| ct.roots.contains(&task_func))
                 .and_then(|ct| {
                     ct.slots
