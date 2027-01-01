@@ -1794,3 +1794,33 @@ failed without changing output (1.53 s total). Matrix and temporal
 controls passed in 0.99 s and 1.91 s. 26 VM tests passed in 3.83 s.
 Native build 50.17 s, driver 4,402,504 bytes (-32,928 from cc3513eb).
 Dependent slices, mid-row breaks and tiles remain unsupported.
+
+## Explicit H.264 biprediction weights
+
+Proof e32c0548, implementation 952a5280. macOS 27.3.1 arm64, Slime
+0.0.10 with the packed-byte swap repair, Python 3.15.3, x264 and FFmpeg
+9.1. On b1288fc0 seven ordinary pictures matched. The same B slices with
+explicit identity tables failed with 1420. Both reference lists now
+share luma and chroma denominators. A bidirectional block stores its
+first prediction unweighted, then combines both samples and rounds once
+before applying the mean of the signed offsets.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_avc_bweights.py "$MCLI"
+time python3 -B packages/media/tests/test_avc_b.py "$MCLI"
+time python3 -B packages/media/tests/test_avc_refs.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+All 70 pictures matched FFmpeg exactly, including both entropy modes
+with two slices, identity weights and differing signed weights on either
+or both lists. Each nonidentity output differed from the control. All
+four invalid cases preserved output (0.98 s total). Prior B-picture
+and reference controls passed in 0.90 s and 1.34 s, 26 VM tests in 3.63 s.
+Native build 48.20 s, driver 4,402,648 bytes (+144 over b1288fc0).
+Long-term references, other order types and 4×4 direct inference
+remain open for B pictures.
