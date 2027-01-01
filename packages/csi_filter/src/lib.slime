@@ -1,0 +1,42 @@
+//! Strip ESC [ control sequences (parameter, intermediate and final bytes) from terminal logs while preserving all other bytes. Reject malformed or incomplete CSI. Returns the written length. Discard partial output on error. Other escapes pass through, so this is unsuitable for sanitizing untrusted terminal output.
+
+@copy
+pub enum CsiFilterError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn strip(src: [u8], mut dst: [u8]) -> Result<usize, CsiFilterError> {
+    let mut i = 0usize
+    let mut pos = 0usize
+    while i < src.len() {
+        if src[i] == 27u8 && src.len() - i >= 2usize && src[i+1usize] == 91u8 {
+            i += 2usize
+            while i < src.len() && src[i] >= 48u8 && src[i] <= 63u8 { i += 1usize }
+            while i < src.len() && src[i] >= 32u8 && src[i] <= 47u8 { i += 1usize }
+            if i == src.len() || src[i] < 64u8 || src[i] > 126u8 { return Err(.InvalidInput) }
+        } else {
+            if pos == dst.len() { return Err(.Capacity) }
+            dst[pos] = src[i]
+            pos += 1usize
+        }
+        i += 1usize
+    }
+    Ok(pos)
+}
+
+test "example" {
+    let mut out = [0u8; 2]
+    assert strip([65u8, 27u8, 91u8, 48u8, 109u8, 66u8], mut out)? == 2usize
+    assert out[1usize] == 66u8
+}
+
+test "boundaries" {
+    let mut out = [0u8; 1]
+    assert strip([27u8, 91u8, 63u8, 32u8, 64u8, 27u8], mut out)? == 1usize
+    assert out[0usize] == 27u8
+    assert strip([27u8, 91u8, 49u8], mut out).is_err()
+    assert strip([27u8, 91u8, 32u8, 49u8, 64u8], mut out).is_err()
+    assert strip([1u8, 2u8], mut out).is_err()
+}
