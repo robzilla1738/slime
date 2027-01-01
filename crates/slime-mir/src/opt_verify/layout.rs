@@ -423,6 +423,7 @@ pub fn verify_private_layout_equivalence(
                             | Rvalue::EnumTag(p)
                             | Rvalue::Len(p)
                             | Rvalue::TableLen { table: p }
+                            | Rvalue::BufferCapacity { table: p }
                             | Rvalue::BufferView { table: p, .. }
                             | Rvalue::FreezeBuffer { table: p }
                             | Rvalue::ColumnsLen { columns: p }

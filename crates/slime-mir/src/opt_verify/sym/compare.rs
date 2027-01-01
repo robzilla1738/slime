@@ -52,6 +52,7 @@ pub(crate) fn encode_other_rvalue(
             vec![read_op_via(capacity, arena, read_p)?],
         )),
         Rvalue::TableLen { table } => Some(("TableLen".into(), vec![read_p(arena, table)?])),
+        Rvalue::BufferCapacity { table } => Some(("BufferCapacity".into(), vec![read_p(arena, table)?])),
         Rvalue::BufferView { table, mutable } => {
             Some((format!("BufferView:{mutable}"), vec![read_p(arena, table)?]))
         }

@@ -304,6 +304,7 @@ fn fmt_rvalue(module: &Module, rv: &Rvalue) -> String {
             format!("table_new(id={}, cap={})", table_id.0, fmt_op(module, capacity))
         }
         Rvalue::TableLen { table } => format!("table_len({})", fmt_place(table)),
+        Rvalue::BufferCapacity { table } => format!("buffer_capacity({})", fmt_place(table)),
         Rvalue::SliceOffset { base, sub } => {
             format!("slice_offset({}, {})", fmt_place(base), fmt_place(sub))
         }

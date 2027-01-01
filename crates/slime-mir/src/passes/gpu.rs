@@ -464,6 +464,7 @@ fn check_gpu_impl(
                                 | Rvalue::FreezeBuffer { .. }
                                 | Rvalue::SliceOffset { .. }
                                 | Rvalue::TableLen { .. }
+                                | Rvalue::BufferCapacity { .. }
                                 | Rvalue::TableContains { .. }
                                 | Rvalue::TableGet { .. }
                                 | Rvalue::TableGetMut { .. }

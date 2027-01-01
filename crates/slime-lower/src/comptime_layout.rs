@@ -910,6 +910,7 @@ fn hash_rvalue_canonical(h: &mut Sha256, module: &Module, rv: &Rvalue) {
         Rvalue::EnumTag(p)
         | Rvalue::Len(p)
         | Rvalue::TableLen { table: p }
+        | Rvalue::BufferCapacity { table: p }
         | Rvalue::FreezeBuffer { table: p }
         | Rvalue::ColumnsLen { columns: p }
         | Rvalue::ColumnsCap { columns: p }
@@ -919,6 +920,7 @@ fn hash_rvalue_canonical(h: &mut Sha256, module: &Module, rv: &Rvalue) {
                 Rvalue::EnumTag(_) => 9,
                 Rvalue::Len(_) => 10,
                 Rvalue::TableLen { .. } => 15,
+                Rvalue::BufferCapacity { .. } => 40,
                 Rvalue::FreezeBuffer { .. } => 20,
                 Rvalue::ColumnsLen { .. } => 29,
                 Rvalue::ColumnsCap { .. } => 30,

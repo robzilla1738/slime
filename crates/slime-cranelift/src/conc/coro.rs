@@ -476,6 +476,7 @@ fn collect_rvalue_uses(rv: &Rvalue, uses: &mut HashSet<LocalId>, addr_taken: &mu
         Rvalue::EnumTag(p)
         | Rvalue::Len(p)
         | Rvalue::TableLen { table: p }
+        | Rvalue::BufferCapacity { table: p }
         | Rvalue::BufferView { table: p, .. }
         | Rvalue::FreezeBuffer { table: p }
         | Rvalue::TableIntoColumns { table: p }

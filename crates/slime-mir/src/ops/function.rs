@@ -858,6 +858,7 @@ impl Function {
                         | Rvalue::SliceOffset { .. }
                         | Rvalue::ReadGlobal(_)
                         | Rvalue::TableLen { .. }
+                        | Rvalue::BufferCapacity { .. }
                         | Rvalue::BufferView { .. }
                         | Rvalue::FreezeBuffer { .. }
                         | Rvalue::ColumnsLen { .. }
@@ -972,7 +973,7 @@ impl Function {
                 | Rvalue::HandleParts(capacity) => operand(capacity, map)?,
                 Rvalue::Borrow { .. } | Rvalue::EnumTag(_) | Rvalue::StaticBytes(_)
                 | Rvalue::Len(_) | Rvalue::SliceOffset { .. } | Rvalue::ReadGlobal(_)
-                | Rvalue::TableLen { .. } | Rvalue::BufferView { .. } | Rvalue::FreezeBuffer { .. }
+                | Rvalue::TableLen { .. } | Rvalue::BufferCapacity { .. } | Rvalue::BufferView { .. } | Rvalue::FreezeBuffer { .. }
                 | Rvalue::ColumnsLen { .. } | Rvalue::ColumnsCap { .. }
                 | Rvalue::ColumnsProject { .. } | Rvalue::ColumnsViewLen { .. }
                 | Rvalue::ColumnsViewField { .. } | Rvalue::TableIntoColumns { .. }

@@ -63,6 +63,8 @@ pub enum Rvalue {
     /// Allocates a new SoA table (counts as an allocation site for `@no_alloc`).
     TableNew { table_id: TableId, capacity: Operand },
     TableLen { table: Place },
+    /// Allocated element slots in a dense vector or string buffer.
+    BufferCapacity { table: Place },
     /// A scoped, zero-copy view of a contiguous collection.
     BufferView { table: Place, mutable: bool },
     /// Immutable backing view of an `Owned<V>` buffer (stable provenance across moves).

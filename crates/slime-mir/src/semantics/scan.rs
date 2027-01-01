@@ -178,6 +178,7 @@ impl<'a> MirContractScan<'a> {
             }
             Rvalue::EnumTag(place)
             | Rvalue::TableLen { table: place }
+            | Rvalue::BufferCapacity { table: place }
             | Rvalue::FreezeBuffer { table: place }
             | Rvalue::TableIntoColumns { table: place }
             | Rvalue::ColumnsLen { columns: place }

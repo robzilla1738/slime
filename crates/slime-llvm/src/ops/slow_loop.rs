@@ -227,6 +227,7 @@ pub(crate) fn analyze_slow_loop_outline(
                         | Rvalue::EnumTag(p)
                         | Rvalue::Len(p)
                         | Rvalue::TableLen { table: p }
+                        | Rvalue::BufferCapacity { table: p }
                         | Rvalue::BufferView { table: p, .. }
                         | Rvalue::FreezeBuffer { table: p }
                         | Rvalue::ColumnsLen { columns: p }

@@ -96,6 +96,19 @@ pub(crate) extern "C" fn rt_table_new(
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
+pub(crate) extern "C" fn rt_buffer_capacity(ctx: *mut JitContext, handle: u64, out: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        if let Err(st) = host.shadow_check_write(out, 4) {
+            return st;
+        }
+        let Some(buf) = host.read_buffer(handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        if write_raw_u32(out, buf.capacity) { ok() } else { err_code(TrapCode::Panic) }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
 pub(crate) extern "C" fn rt_table_len(ctx: *mut JitContext, tbl_handle: u64, out_len: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
         if let Err(st) = host.shadow_check_write(out_len, 4) {

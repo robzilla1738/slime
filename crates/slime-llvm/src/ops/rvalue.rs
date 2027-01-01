@@ -525,13 +525,14 @@ impl<'a> FnEmitter<'a> {
                 };
                 Ok(self.make_view(elem, buf_shape.as_ref(), None, &data, &length))
             }
-            Rvalue::TableLen { table } => {
+            Rvalue::TableLen { table } | Rvalue::BufferCapacity { table } => {
+                let field = if matches!(rv, Rvalue::BufferCapacity { .. }) { 2 } else { 1 };
                 let (tptr, _) = self.emit_place_ptr(table)?;
                 let lp = self.next_tmp();
                 let lv = self.next_tmp();
                 let _ = writeln!(
                     self.out,
-                    "  {} = getelementptr %slime.Table, ptr {}, i32 0, i32 1",
+                    "  {} = getelementptr %slime.Table, ptr {}, i32 0, i32 {field}",
                     lp, tptr
                 );
                 let _ = writeln!(self.out, "  {} = load i32, ptr {}{}", lv, lp, self.tbaa.hdr_suffix());
