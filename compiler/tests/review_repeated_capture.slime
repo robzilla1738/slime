@@ -1,0 +1,17 @@
+fn twice(f: fn(i32) -> i32, seed: i32) -> i32 {
+    let next = f(seed)
+    f(next)
+}
+
+fn main() {
+    for i in 1i32..4i32 {
+        let factor = i + 1i32
+        let mut calls = 0i32
+        let result = twice(|x| {
+            calls += 1i32
+            x * factor + calls
+        }, i)
+        println(result)
+        println(calls)
+    }
+}

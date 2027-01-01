@@ -1433,3 +1433,59 @@ A preliminary rebuild using the previous stage checked 57/57 standard,
 256/256 package and 8/8 example sources at 1506a7b2. Anonymous closures,
 captures, mutable callback parameters, broader execution, exact stage
 agreement and speed and size qualification remain open.
+
+### January anonymous callbacks and lexical capture lifetimes
+
+Proof commits b30e2bbf, 8402d024, 850da5fd and 5089669f exercise
+anonymous functions and the lifetime of their environments. The named
+callback control passed before 26da33ae introduced typed closure lifting,
+VM environments and C adapters. The initial implementation returned
+10/11/33/33 in the VM and 12/13/39/39 in C for the snapshot example.
+a947167c distinguishes immutable snapshots from mutable captures and
+checks conflicts up to the last alias use. ca6238ba tracks forwarded
+captures and rejects escaping callbacks even when a later declaration
+contains the return. Both engines now agree with the seed on 10/13/39/39.
+
+Machine and tools were macOS 27.3.1 arm64, Rust 1.100.1, Slime 0.0.10
+seed, Clang 23.1.8 and Python 3.15.3. SLIME names the absolute seed path.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/closure/$d; done
+root=target/z03/closure
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/callables.py
+python3 -B compiler/tests/generic_calls.py
+python3 -B compiler/tests/stage_testing.py
+python3 -B compiler/tests/anonymous.py
+# Run from the aggregate worktree with the same absolute Z03_SLIMEC
+python3 -B - <<'PY'
+import subprocess,json,os,glob
+for pattern in ('std/*.slime','packages/*/src/*.slime','examples/*.slime'):
+ files=sorted(glob.glob(pattern));bad=[]
+ for f in files:
+  p=subprocess.run([os.environ['Z03_SLIMEC'],'check',f],capture_output=True,text=True,timeout=8)
+  if p.returncode:
+   bad.append(f)
+   print(f,(p.stdout+p.stderr)[:165])
+ print(len(files)-len(bad),len(files),pattern)
+PY
+```
+
+The three builds took 10.235, 4.319 and 3.890 seconds. Stages two and
+three matched byte for byte in generated C and executable form. Stage
+two grew from 731,512 to 748,712 bytes and its C source from 2,037,464
+to 2,119,179 bytes. Keep the size increase open for qualification.
+All 40 focused methods passed, including 12 anonymous callback cases.
+Stage two checked 57/57 standard library sources, 270/270 package
+sources and 8/8 examples at ff479162. This count measures checking
+only. Full execution of the standard library tests, broader callback
+parity including indirect and generic use, exact diagnostic agreement,
+and performance and size qualification remain open.

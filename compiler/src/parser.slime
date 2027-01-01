@@ -277,7 +277,7 @@ fn push_str(mut p: Parser, take s: String) -> u32 {
     id
 }
 
-fn make_item(kind: ItemKind, is_pub: bool, start: u32) -> ItemNode {
+pub fn make_item(kind: ItemKind, is_pub: bool, start: u32) -> ItemNode {
     ItemNode {
         kind: kind,
         is_pub: is_pub,
@@ -613,7 +613,6 @@ fn parse_type(toks: [Token], mut p: Parser) -> u32 {
         let mut params: Vec<u32> = Vec.new()
         if expect(toks, mut p, .LParen, " in function type") {
             while !check(toks, p, .RParen) && !at_eof(toks, p) {
-                let _ = eat(toks, mut p, .Mut)
                 params.push(parse_type(toks, mut p))
                 if !eat(toks, mut p, .Comma) { break }
             }
@@ -1682,40 +1681,40 @@ fn parse_prefix_expr(toks: [Token], mut p: Parser, allow_struct_lit: bool) -> u3
         }
         .Pipe => {
             let _ = bump_idx(toks, mut p)
-            let ps0 = p.ast.strs.len().to_u32()
-            let mut plen = 0u32
-            let mut expect_name = true
-            let mut depth = 0u32
+            let mut names: Vec<String> = Vec.new()
+            let mut types: Vec<u32> = Vec.new()
+            let mut modes: Vec<ParamMode> = Vec.new()
             while !check(toks, p, .Pipe) && !at_eof(toks, p) {
-                let ck = cur_kind(toks, p)
-                let is_comma = match ck { .Comma => true, _ => false }
-                let is_colon = match ck { .Colon => true, _ => false }
-                let is_open = match ck { .LParen => true, .Lt => true, .LBracket => true, _ => false }
-                let is_close = match ck { .RParen => true, .Gt => true, .RBracket => true, _ => false }
-                let is_ident = match ck { .Ident => true, _ => false }
-                if is_open { depth += 1u32 }
-                else if is_close && depth > 0u32 { depth -= 1u32 }
-                if depth == 0u32 && is_comma {
-                    expect_name = true
-                    let _ = bump_idx(toks, mut p)
-                } else if depth == 0u32 && is_colon {
-                    expect_name = false
-                    let _ = bump_idx(toks, mut p)
-                } else if depth == 0u32 && expect_name && is_ident {
-                    let pidx = bump_idx(toks, mut p)
-                    p.ast.strs.push(toks[pidx].text.clone())
-                    plen += 1u32
-                    expect_name = false
-                } else {
-                    let _ = bump_idx(toks, mut p)
-                }
+                let mode = if eat(toks, mut p, .Mut) { ParamMode.Mut }
+                    else if eat(toks, mut p, .Take) { ParamMode.Take } else { ParamMode.Read }
+                modes.push(mode)
+                let name = if eat(toks, mut p, .Underscore) { String.from("_") }
+                    else { expect_ident_str(toks, mut p, " for closure parameter") }
+                names.push(name)
+                let hint = if eat(toks, mut p, .Colon) { parse_type(toks, mut p) } else { NO_NODE }
+                types.push(hint)
+                if !eat(toks, mut p, .Comma) { break }
             }
             let _ = expect(toks, mut p, .Pipe, " to close closure params")
+            let ps0 = p.ast.strs.len().to_u32()
+            let ts0 = p.ast.ty_ids.len().to_u32()
+            let plen = names.len().to_u32()
+            let ms0 = p.ast.closure_modes.len().to_u32()
+            let mut i = 0usize
+            while i < names.len() {
+                p.ast.strs.push(names[i].clone())
+                p.ast.ty_ids.push(types[i])
+                p.ast.closure_modes.push(modes[i])
+                i += 1usize
+            }
             let body = parse_expr(toks, mut p, true)
             let mut node = make_expr(.Closure, start, prev_end(toks, p))
             node.a = body
             node.list_start = ps0
             node.list_len = plen
+            node.ty_start = ts0
+            node.b = ms0
+            node.ty_len = plen
             push_expr(mut p, node)
         }
         .PipePipe => {

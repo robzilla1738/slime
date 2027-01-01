@@ -45,6 +45,7 @@ pub enum RvalKind {
     TupleLit,
     ArrayLit,
     Call,
+    Closure,
     MethodCall,
 }
 
@@ -938,6 +939,25 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
         .Str => push_op(mut c, MirOp { kind: .StrLit, text: etext, suffix: String.new(), bool_val: false, u32_val: 0u32 }),
         .RawStr => push_op(mut c, MirOp { kind: .StrLit, text: etext, suffix: String.new(), bool_val: false, u32_val: 0u32 }),
         .Char => push_op(mut c, MirOp { kind: .CharLit, text: String.new(), suffix: String.new(), bool_val: false, u32_val: eu32 }),
+        .Closure => {
+            let id = checked.closure_ids[off + eu].to_usize()
+            let mut name = c.f.mod_name.clone()
+            name.push_str("."); name.push_str(checked.lambdas[id].name.as_str())
+            let os = c.f.ops.len().to_u32()
+            let mut i = 0usize
+            while i < checked.lambdas[id].captures.len() {
+                let sym = checked.lambdas[id].captures[i].name.clone()
+                match lookup_local(c, sym.as_str()) {
+                    Some(lid) => { let _ = op_local(mut c, lid) }
+                    None => { let _ = op_unit(mut c) }
+                }
+                i += 1usize
+            }
+            emit_assign_rval(mut c, ety.as_str(), MirRval {
+                kind: .Closure, op_code: 0u32, name: name,
+                ops_start: os, ops_len: i.to_u32(), modes_start: 0u32, names_start: 0u32,
+            })
+        }
         .Path => {
             if ety.starts_with("fn<") && match lookup_local(c, etext.as_str()) { Some(_) => false, None => true } {
                 let mut path = match imported_module(checked, off + eu) {
@@ -2239,6 +2259,7 @@ fn push_rval_fmt(mut out: String, k: RvalKind, name: str) {
         .TupleLit => { out.push_str("tuple") }
         .ArrayLit => { out.push_str("array") }
         .Call => { out.push_str("call "); out.push_str(name) }
+        .Closure => { out.push_str("closure "); out.push_str(name) }
         .MethodCall => { out.push_str("method "); out.push_str(name) }
     }
 }
