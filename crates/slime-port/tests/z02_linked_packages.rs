@@ -2820,3 +2820,29 @@ test "unit payloads occupy slots, void returns remain void" {
     }
     check(SourceLang::Blood, &dir, 1, 3, 1);
 }
+
+#[test]
+fn blood_identity_inputs() {
+    let source = r#"namespace identity_inputs
+pub trait Lookup<T> { fn read(owner:Self) -> view T from { owner } }
+pub struct Row { pub value:u64 }
+impl Lookup<u64> for Row { fn read(owner:Row) -> view u64 { owner.value } }
+pub fn apply<T,G:Lookup<T>>(r:G, f:|view T| -> u64) -> u64 { f(r.read()) }
+pub fn score<G:Lookup<u64>>(r:G) -> u64 { apply(r, { x => x }) }
+test "read from constrained identity" {
+    let r=Row { value:45u64 }
+    assert score(r) == 45u64
+}
+"#;
+    let dir = source_tree(
+        "identity_inputs",
+        &[
+            ("package.blood", "Package { name: \"identity_inputs\", caps: [] }\n"),
+            ("identity_inputs.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
