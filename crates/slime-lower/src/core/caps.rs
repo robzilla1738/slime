@@ -1,44 +1,23 @@
 use super::*;
 
 pub(crate) fn collect_provided_caps_block(block: &HirBlock, caps: &mut CapabilitySet) {
-    for stmt in &block.stmts {
-        if let HirStmtKind::Expr { expr, .. }
-        | HirStmtKind::Defer { body: expr }
-        | HirStmtKind::ErrDefer { body: expr } = &stmt.kind
-        {
-            collect_provided_caps_expr(expr, caps);
-        }
-    }
-    if let Some(ref tail) = block.tail {
-        collect_provided_caps_expr(tail, caps);
-    }
-}
+    use super::super::fixed_clock::{cap_binding, fixed_delta};
 
-pub(crate) fn collect_provided_caps_expr(expr: &HirExpr, caps: &mut CapabilitySet) {
-    match &expr.kind {
-        HirExprKind::Provide { providers, body } => {
-            for p in providers {
-                if let Some((name, _)) = super::super::fixed_clock::cap_binding(p) {
-                    caps.insert(name.to_owned());
-                } else if let Some(name) = extract_cap_name(p) {
-                    caps.insert(name);
-                }
+    block.any_provider_scope(|providers, _| {
+        for provider in providers {
+            let explicit = cap_binding(provider);
+            let value = explicit.map_or(provider, |(_, value)| value);
+            if fixed_delta(value).is_some() {
+                continue;
             }
-            collect_provided_caps_block(body, caps);
-        }
-        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => collect_provided_caps_block(b, caps),
-        HirExprKind::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            collect_provided_caps_block(then_branch, caps);
-            if let Some(eb) = else_branch {
-                collect_provided_caps_expr(eb, caps);
+            if let Some((name, _)) = explicit {
+                caps.insert(name);
+            } else if let Some(name) = extract_cap_name(provider) {
+                caps.insert(name);
             }
         }
-        _ => {}
-    }
+        false
+    });
 }
 
 pub(crate) fn extract_cap_name(expr: &HirExpr) -> Option<String> {
