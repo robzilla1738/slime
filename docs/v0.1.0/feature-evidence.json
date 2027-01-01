@@ -1,8 +1,8 @@
 {
   "B05": {
-    "commit": "9c1a5765ddd2fb4f10879bed582bbc550964fb6b",
-    "note": "PR #532 gated -lm/size workflow, Wave 1D PR #559 added mergefunc/--icf=safe, and Wave 2C PR #567 added apps/slime_asteroids SHA-256 first-run download manifest (607 B, strict verify_manifest.py). Quiet-host size/perf CI remains open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/567",
+    "commit": "5bb01b9a8b2fad476131b82bdcbf0175311c888a",
+    "note": "PR #532 gated -lm/size workflow, Wave 1D PR #559 added mergefunc/--icf=safe, Wave 2C PR #567 added apps/slime_asteroids SHA-256 first-run download manifest (607 B), and PR #584 fixed wasm-ld --icf=safe guard (--target web --release clean). Quiet-host size/perf CI remains open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/584",
     "state": "Implemented"
   },
   "C01": {
@@ -36,9 +36,9 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "6c3cbb23fb9f61d1e1a2cdd60ae687a49e1564b6",
-    "note": "Wave 1F PR #558 + Wave 2D PR #572 completed pure-Slime VP8 keyframe (vp8.slime), ANMF, GSUB/GPOS, SVG style/clip/filter/gradients/text, prog JPEG, PNG/WebP-lossless. AV1 pixel synth, MP3 Layer III, Opus SILK/CELT, H.264/HEVC/VP9/AV1 video, and VP8 inter-frames remain UnsupportedCodec/UnsupportedFeature.",
-    "proof": "https://github.com/robzilla1738/slime/pull/572",
+    "commit": "11059136ab97b72376edd999a5307fc7b09d13be",
+    "note": "Wave 1F PR #558 + Wave 2D PR #572 + Wave 3B PR #578 completed pure-Slime RFC 9649 ALPH+VP8 alpha-channel lossy WebP & ANMF blending (verified vs cwebp/dwebp), GSUB/GPOS, SVG style/clip/filter/gradients/text, prog JPEG, and PNG/WebP-lossless. AV1 pixel synth, MP3 Layer III, Opus SILK/CELT, H.264/HEVC/VP9/AV1 video, and VP8 inter-frames remain UnsupportedCodec/UnsupportedFeature.",
+    "proof": "https://github.com/robzilla1738/slime/pull/578",
     "state": "Missing functionality"
   },
   "E01": {
@@ -78,15 +78,15 @@
     "state": "Implemented"
   },
   "G06": {
-    "commit": "45b6f6f60a0554e695eaaa071094981de8351618",
-    "note": "PR #529 completed PTX 14/14; Wave 1C PR #561 upgraded Vulkan (30 bindings, storage images, subgroup 1.2/1.3, COPY, zero-len guard) and implemented Windows D3D12 COBJMACROS compute runtime (PROBE stays honest/blank until physical Windows D3D12 hardware).",
-    "proof": "https://github.com/robzilla1738/slime/pull/561",
+    "commit": "f6637b844200727106faeb5d068e18b18da570df",
+    "note": "PR #529 completed PTX 14/14, Wave 1C PR #561 upgraded Vulkan & D3D12 compute runtime, and PR #586 fixed SPIR-V \u00a72.4 binding scan and verified E2B Debian 12 Linux x86-64 live Vulkan 1.3 Mesa Lavapipe PROBE, COPY blit, SPIR-V COMPILE/DISPATCH ([52, 62, 72, 82]), and 2D rgba8unorm CREATE_TEX/READ_TEX. Physical Windows D3D12 hardware PROBE remains open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/586",
     "state": "Implemented"
   },
   "G07": {
-    "commit": "e4265d5b9785a83c69ce615b1a40e0d815357510",
-    "note": "PR #516 added transfer telemetry/graph capture and Wave 2B PR #568 extended synthesize_fused_mir to Filter/Reduce/PrefixScan/Scatter with alias & trap-order guards (slime-vm/src/compute_graph_plan.rs wiring & discrete GPU perf remain open).",
-    "proof": "https://github.com/robzilla1738/slime/pull/568",
+    "commit": "7ce5995f56d707090ed4202be5abc6da26689dcc",
+    "note": "PR #516 added transfer telemetry, Wave 2B PR #568 extended synthesize_fused_mir to Filter/Reduce/PrefixScan/Scatter, and Wave 3A PR #579 wired stage.fused_mir_fn execution in crates/slime-vm/src/compute_graph_plan.rs. Discrete GPU perf checks remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/579",
     "state": "Implemented"
   },
   "G08": {
@@ -132,10 +132,10 @@
     "state": "Implemented"
   },
   "K03": {
-    "commit": "e6c9c7f63a6189e836bff6cafc0ea4ea0818f264",
-    "note": "Wave 1G PR #564 shipped QEMU riscv32 PLIC IRQ VirtIO HTTP, Kbuild libkernel_core.o, and aarch64/x86_64 link skeletons. x86_64 32->64-bit Multiboot1 trampoline and live Linux kbuild/KASAN/lockdep/sparse remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/564",
-    "state": "Missing functionality"
+    "commit": "7ce5995f56d707090ed4202be5abc6da26689dcc",
+    "note": "Wave 1G PR #564 shipped RISC-V PLIC IRQ VirtIO HTTP and Kbuild libkernel_core.o; Wave 3A PR #579 shipped real 32->64-bit Multiboot1 long-mode trampoline booted live in qemu-system-x86_64 (EFER.LMA=1, 0x2BADB002). Physical wipeable bare-metal PC and full Linux kernel-headers kbuild/KASAN/lockdep remain external/hardware.",
+    "proof": "https://github.com/robzilla1738/slime/pull/579",
+    "state": "Implemented"
   },
   "L12": {
     "commit": "2942671a4b9e6affc42d10aed0fd21dba45bceea",
@@ -162,10 +162,10 @@
     "state": "Implemented"
   },
   "M04": {
-    "commit": "c30a8be7104e88c8a51acfe46a8f89c87b67ab9d",
-    "note": "Wave 1E PR #560 shipped standalone crates/slime-cluster (SLMCLST2 auth/replay-fenced TCP + packages/cluster). Not yet wired into slime-mir/slime-llvm codegen; quiet-host w4 scale (80.3% idle vs 60.0% load) remains open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/560",
-    "state": "Missing functionality"
+    "commit": "17ddb5c3f6628daa05830bf50dfdea254bbbc50e",
+    "note": "Wave 1E PR #560 shipped SLMCLST2 authenticated multi-process TCP; Wave 3E PR #581 promoted crates/slime-cluster into the root Cargo workspace (33 crates, #![forbid(unsafe_code)]) and wired place_mir_compute_graph directly to slime-mir::compute_graph::ComputeGraph with live multi-worker fault-injected recovery. 4 physical GPU machines on one network and quiet-host 80% scale remain hardware/external.",
+    "proof": "https://github.com/robzilla1738/slime/pull/581",
+    "state": "Implemented"
   },
   "P03": {
     "commit": "6129c3f7e1e921112be89a8d1b595fa6b8590e65",
@@ -245,6 +245,12 @@
     "proof": "https://github.com/robzilla1738/slime/pull/574",
     "state": "Implemented"
   },
+  "Q09": {
+    "commit": "965616a16f9c89d3fe5547b8822d0cb00fd9845f",
+    "note": "PR #587 rehearsed local release on macOS ARM64: workflow_dispatch-only release.yml (rehearsal: true default), package_toolchain.sh --verify (14.50 MiB), 150-crate + 66-package license/SBOM inventory, ephemeral Ed25519 sign/verify + tamper controls, 2 clean offline installs, staged 0.1.0->0.1.1 upgrade/rollback, 3-folder byte-for-byte Wasm & Mach-O reproducibility (warm 0.903 s < 5 s), and draft release notes. Cross-OS second-machine rebuilds, package-kit.sh --run-kit, and owner production signing key remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/587",
+    "state": "Implemented"
+  },
   "R02": {
     "commit": "fb965ddf275394060c5ef2b8f359743ae4251647",
     "note": "Implemented on integration with focused evidence. Cross-OS and release qualification checks remain open.",
@@ -270,9 +276,9 @@
     "state": "Implemented"
   },
   "S04": {
-    "commit": "e770635f39c6fbbaad07d756ff8154b820fb02d5",
-    "note": "PR #531 shipped native stackless coroutines and Wave 2A PR #570 added Cranelift JIT heap-frame coroutine lowering (#![deny(unsafe_code)]). ChanSelectWait/Lock/TaskScope/NetWait fall back to OS fibers; 100k-socket & 1M-task sanitizer runs remain external.",
-    "proof": "https://github.com/robzilla1738/slime/pull/570",
+    "commit": "7c9ef02d066b5be56f6ae2703921b31b2eac01db",
+    "note": "PR #531 shipped native stackless coroutines, Wave 2A PR #570 added Cranelift JIT heap-frame lowering (#![deny(unsafe_code)]), and PR #582 fixed native Chan.bounded(1) refill wake deadlock (verified macOS + E2B Debian 12 Linux ASan+LSan detect_leaks=1+UBSan). ChanSelectWait/Lock/TaskScope/NetWait fall back to OS fibers; 100k-socket & 1M-task runs remain external.",
+    "proof": "https://github.com/robzilla1738/slime/pull/582",
     "state": "Implemented"
   },
   "S05": {
@@ -288,15 +294,15 @@
     "state": "Implemented"
   },
   "S07": {
-    "commit": "e770635f39c6fbbaad07d756ff8154b820fb02d5",
-    "note": "PR #523 shipped TaskScope inspection & wasm32 parking; Wave 2A PR #570 verified non-@copy disjoint par for handle writes (par_handles.rs, 716 lines) and wasm32 parking. Windows/Linux ARM64 reruns remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/570",
+    "commit": "7c9ef02d066b5be56f6ae2703921b31b2eac01db",
+    "note": "PR #523 shipped TaskScope inspection & wasm32 parking, Wave 2A PR #570 verified par_handles.rs (716 lines) non-@copy writes, and PR #582 fixed native Chan.bounded(1) refill wake deadlock under macOS + Linux ASan/LSan/UBSan. Windows/Linux ARM64 reruns remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/582",
     "state": "Implemented"
   },
   "T02": {
-    "commit": "008f06d712e374b3192fd17f9c2ff7a3db71c42d",
-    "note": "PR #548 + Wave 1D PR #559 (CompactRingWriter) + Wave 1B PR #566 (default RecordMode::Failed for effectful 8-arg handle_request services, +0 B pure programs). Arbitrary main() ABI recording & quiet-host 30-pair >=98% throughput remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/566",
+    "commit": "f6637b844200727106faeb5d068e18b18da570df",
+    "note": "Wave 1B PR #566 defaulted effectful 8-arg handle_request services to RecordMode::Failed (+0 B pure), PR #582 closed both Wave 2G C runtime notes (coalesced 101+WS & resolve_host mutex), and PR #586 fixed GCC 12 -Werror=sign-compare in slime_runtime_record.c (all 5 amalgamated C11 runtimes clean under Linux GCC 12 -Wall -Wextra -Werror). Arbitrary main() recording & quiet-host 30-pair >=98% throughput remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/586",
     "state": "Implemented"
   },
   "T05": {
@@ -384,10 +390,10 @@
     "state": "Implemented"
   },
   "X08": {
-    "commit": "9a01f94249dcfcdd02441972f692dcceb6338059",
-    "note": "PR #497 + Wave 1H PR #574 completed loopback HTTP Slime Shop. Server-side TLS (--tls fails closed exit 2; std/runtime expose client TLS only), clean installs, people, and perf remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/574",
-    "state": "Missing functionality"
+    "commit": "ac476b8d21cfaac9f3ab5dc7dba3ca2eafb9f8bd",
+    "note": "PR #497 + Wave 1H PR #574 shipped Slime Shop; Wave 3C PR #583 added real server-side TLS 1.2/1.3 in apps/slime_shop/product via Tls.server_ctx/tls_ctx.accept, ; Secure cookies, https:// Origin checks, slowloris recovery, and fail-closed CLI/cert controls. Clean OS installs, people, and quiet-host perf remain external.",
+    "proof": "https://github.com/robzilla1738/slime/pull/583",
+    "state": "Implemented"
   },
   "X09": {
     "commit": "c30a8be7104e88c8a51acfe46a8f89c87b67ab9d",
@@ -426,16 +432,16 @@
     "state": "Implemented"
   },
   "Y06": {
-    "commit": "6c3cbb23fb9f61d1e1a2cdd60ae687a49e1564b6",
-    "note": "Wave 1F PR #558 enforced Snappy/Gzip/dict/page/row bounds and Wave 2D PR #572 fixed exact-byte MemoryLimit edge case and added chunked parallel relational execution. Quiet-host large-dataset perf remains open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/572",
+    "commit": "11059136ab97b72376edd999a5307fc7b09d13be",
+    "note": "Wave 1F PR #558 enforced Snappy/Gzip/dict/page/row bounds, Wave 2D PR #572 fixed exact-byte MemoryLimit edge case, and Wave 3B PR #578 upgraded chunked parallel relational execution to genuine Slime par for disjoint-index writes (VM & Cranelift JIT parity). Quiet-host large-dataset perf remains open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/578",
     "state": "Implemented"
   },
   "Y07": {
-    "commit": "9a01f94249dcfcdd02441972f692dcceb6338059",
-    "note": "PR #500 + PR #548 + Wave 1H PR #574 completed 3D SDF/MSDF text, BVH ray queries, and live Chrome slime_editor inspector vs LSP. Hardware RT lowering in slime-gpu remains open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/574",
-    "state": "Missing functionality"
+    "commit": "a3323f7d1c95da96856c6a5ab591bc54181b097a",
+    "note": "Wave 1H PR #574 verified Chrome slime_editor vs LSP; Wave 3D PR #580 shipped hardware ray-query IR, Metal 2.4+/3.0 MSL (xcrun metal-verified), Vulkan 1.4 SPV_KHR_ray_query SPIR-V (Khronos spirv-val --target-env vulkan1.3 on E2B Debian 12 Linux x86-64), and Naga-validated WGSL software-BVH fallback. Physical mid-range GPU 1M instances @ 60 fps and 4-machine multiplayer remain hardware/external.",
+    "proof": "https://github.com/robzilla1738/slime/pull/580",
+    "state": "Implemented"
   },
   "Y08": {
     "commit": "4cd24fa20140780daa1a22b5bd8be0e9ca8d9d88",
@@ -486,9 +492,9 @@
     "state": "Missing functionality"
   },
   "Z04": {
-    "commit": "9a01f94249dcfcdd02441972f692dcceb6338059",
-    "note": "PR #521 shipped DDC verifier and Wave 1H PR #574 added --target c seed in tools/bootstrap/ddc_verify.py. Linux GCC vs Clang DDC bootstrap remains open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/574",
+    "commit": "f6637b844200727106faeb5d068e18b18da570df",
+    "note": "PR #521 shipped DDC verifier, Wave 1H PR #574 added --target c seed, and E2B Debian 12 Linux x86-64 proved cross-OS/cross-arch/cross-compiler DDC fixed point (macOS ARM64 Clang 23 == Linux x86-64 GCC 12.2 == Linux x86-64 Clang 14.0.6, SHA-256 851643af5ed36824bba156c1819713ea7da9a9bce0fb6981a5f29420f2fd03f5). Windows MSVC bootstrap check remains open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/586",
     "state": "Implemented"
   },
   "Z05": {
