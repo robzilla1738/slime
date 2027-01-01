@@ -2380,3 +2380,32 @@ test "generic edge identity and visitor state" {
     }
     check(SourceLang::Blood, &dir, 1, 3, 1);
 }
+
+#[test]
+fn blood_parametric_trait_dispatch_tracks_the_borrowed_owner() {
+    let source = r#"namespace grades
+pub struct Grade<T> { pub value:T }
+pub trait Lookup<T> {
+    fn read(owner:Self) -> view T from { owner }
+}
+impl<T> Lookup<T> for Grade<T> {
+    fn read(owner:Grade<T>) -> view T { owner.value }
+}
+pub fn score<P:Lookup<u64>>(owner:P)->u64 {
+    owner.read() + 7u64
+}
+test "borrowed grade" {
+    let value=Grade<u64> { value:35u64 }
+    assert score(value)==42u64
+    assert value.read()==35u64
+}
+"#;
+    let dir=source_tree("grades",&[
+        ("package.blood","Package { name: \"grades\", caps: [] }\n"),
+        ("grades.blood",source),
+    ]);
+    if let Ok(bin)=std::env::var("BLOOD_BIN") {
+        run(&dir,&bin,&["test","--offline"]);
+    }
+    check(SourceLang::Blood,&dir,1,2,1);
+}
