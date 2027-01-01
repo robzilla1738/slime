@@ -1,5 +1,8 @@
 """Exercise concrete named payloads and public package APIs without rewriting them."""
+import os
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 import generic_calls
@@ -68,6 +71,25 @@ class PackageExecution(unittest.TestCase):
                 println(score)
             }
         """, "73\n")
+
+    def test_malformed_named_payloads(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            for expr in [
+                "Event.Data { value: 42i32 }",
+                "Event.Data { value: 42i32, valid: 9i32 }",
+                "Event.Data { value: 42i32, other: false }",
+                "Event.Data { value: 42i32, value: 1i32 }",
+            ]:
+                path.write_text("""
+                    enum Event<T> { Data { value: T, valid: bool }, None }
+                    pub fn main() { let x: Event<i32> = """ + expr + " }")
+                for compiler in ("SLIME", "Z03_SLIMEC"):
+                    with self.subTest(compiler=compiler, expr=expr):
+                        result = subprocess.run([os.environ[compiler], "check", path],
+                                                capture_output=True, text=True, timeout=10)
+                        self.assertGreater(result.returncode, 0)
+                        self.assertIn("E0", result.stdout + result.stderr)
 
     def test_duplicate_receivers(self):
         self.compare("""
