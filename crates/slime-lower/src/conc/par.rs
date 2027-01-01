@@ -75,6 +75,7 @@ impl<'a> MirLowerCtx<'a> {
                 let len = crate::mir_lower::emit_cast(bc, slime_mir::CastKind::U32ToU64, len32, Type::U64, span);
                 let st = self.place_ty(&bc.func, &sp);
                 let holder = if sp.is_plain_local() { sp.local } else { bc.value_local(Operand::Copy(sp), st, span) };
+                self.record_view_width(bc, holder, iter);
                 (holder, len)
             }
             Some(Ty::ColumnsView { .. }) => {
@@ -267,6 +268,7 @@ impl<'a> MirLowerCtx<'a> {
                 place = place.deref();
             }
             let pty = self.place_ty(&bc.func, &place);
+            let shape = bc.func.place_narrow_shape(&self.module, &place);
             let slice_cap = match pty {
                 Type::Table(_) => {
                     let view = self.buffer_view(bc, place, true, span);
@@ -307,6 +309,9 @@ impl<'a> MirLowerCtx<'a> {
                 _ => None,
             };
             if let Some((ty, op)) = slice_cap {
+                if let (Some(shape), Operand::Move(view)) = (shape, &op) {
+                    crate::mir_lower::core::types::insert_local_shape(&mut bc.func, view.local, shape);
+                }
                 captured.retain(|&c| c != hl);
                 out_caps.push(EnvCap { hl: Some(hl), ty, op });
             }
