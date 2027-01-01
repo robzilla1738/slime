@@ -378,6 +378,7 @@ pub(crate) extern "C" fn rt_columns_reserve(
         let Some(mut cols) = host.columns.remove(&handle) else {
             return err_code(TrapCode::StaleHandle);
         };
+        let was_backed = cols.instance.capacity != 0;
         let mut can_st = 0;
         let mut charged = 0u64;
         let res = cols.flush_dirty(&module, &host.tables, &host.buffers, &host.columns).and_then(|()| {
@@ -410,6 +411,7 @@ pub(crate) extern "C" fn rt_columns_reserve(
             host.memory_budget.release(charged);
         }
         if can_st == 0 && did_alloc {
+            host.free_count += u64::from(was_backed);
             host.record_alloc(cols.requested_bytes(&module));
         }
         host.columns.insert(handle, cols);
@@ -455,6 +457,7 @@ pub(crate) extern "C" fn rt_columns_push(
             return err_code(TrapCode::StaleHandle);
         };
         let elem_ty = cols.elem_ty.clone();
+        let was_backed = cols.instance.capacity != 0;
         let mut can_st = 0;
         let mut charged = 0u64;
         let res = cols.flush_dirty(&module, &host.tables, &host.buffers, &host.columns).and_then(|()| {
@@ -502,6 +505,7 @@ pub(crate) extern "C" fn rt_columns_push(
             host.memory_budget.release(charged);
         }
         if can_st == 0 && did_alloc {
+            host.free_count += u64::from(was_backed);
             host.record_alloc(cols.requested_bytes(&module));
         }
         host.columns.insert(handle, cols);

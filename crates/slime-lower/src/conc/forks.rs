@@ -19,6 +19,16 @@ impl MirLowerCtx<'_> {
             && self.fork_fields_are_plain(ty)
     }
 
+    // The parent remains parked until every worker finishes. An immutable
+    // input slice can use the existing scoped worker ABI, but neither the
+    // world nor the result may carry a reference back to the caller.
+    fn fork_capture(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Slice { mutable: false, elem } => self.fork_value(elem),
+            other => self.fork_value(other),
+        }
+    }
+
     // is_type_copy permits shared borrows. A worker cannot follow those
     // through a tuple or enum into the caller's address space.
     fn fork_fields_are_plain(&self, ty: &Type) -> bool {
@@ -72,11 +82,11 @@ impl MirLowerCtx<'_> {
         let mut free = Vec::new();
         collect_free_locals_expr(body, &[world, ordinal], &mut free);
         let captures = dedup_outer_locals(bc, free);
-        // Do not transfer owned handles or references into a parallel context.
+        // Do not transfer owned handles or writable references into a parallel context.
         if !self.fork_value(&bc.func.locals[snapshot.index()].ty)
             || captures
                 .iter()
-                .any(|hl| !self.fork_value(&bc.func.locals[bc.locals[hl].index()].ty))
+                .any(|hl| !self.fork_capture(&bc.func.locals[bc.locals[hl].index()].ty))
         {
             return None;
         }
