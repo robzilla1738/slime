@@ -16,3 +16,5 @@ wc -c target/debug/slime-migrate
 ```
 
 All 29 tests passed in 1.54 seconds of execution. The generated mutable slice and vector sample matched rustc output on VM, JIT and native. Strict scoped Clippy passed. Development migrator size grew from 10,240,992 to 10,402,848 bytes. The broader corpus and performance requirements remain open.
+
+Review found that an extension trait could reverse array iteration. The initial dispatch guard covered only vectors. At bf95a043 both arrays and slices with uncertain iteration needed review. Method calls now check dispatch before lowering every receiver shape. Repeating the commands above passed all 30 cases in 2.93 seconds under load and strict scoped Clippy with unchanged binary size. Explicit reborrowing remains independent of extension methods.
