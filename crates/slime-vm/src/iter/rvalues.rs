@@ -361,8 +361,13 @@ impl<'m> Vm<'m> {
                 result_enum,
             } => {
                 let val = self.eval_operand(frame_idx, value, span)?;
-                let maybe_h =
-                    self.with_table_mut(frame_idx, table, span, |t| t.try_insert(val))?;
+                let maybe_h = if self.with_table(frame_idx, table, span, |t| Ok(t.has_spare_row()))? {
+                    self.with_table_mut(frame_idx, table, span, |t| t.try_insert(val))?
+                } else {
+                    // The call consumes its argument on both paths.
+                    self.drop_value(val);
+                    None
+                };
                 match maybe_h {
                     Some(h) => Ok(Value::Enum {
                         id: *result_enum,
@@ -393,7 +398,24 @@ impl<'m> Vm<'m> {
 
             Rvalue::TableGet { table, handle } => {
                 let h = as_handle(&self.eval_operand(frame_idx, handle, span)?, span)?;
-                self.with_table_diag(frame_idx, table, Some(h), None, span, |t| t.get(h))
+                let module = self.module;
+                let row = self.with_table_diag(frame_idx, table, Some(h), None, span, |t| {
+                    let id = module.tables[t.table_id as usize].elem_type;
+                    if module.type_needs_drop(&module.table_types[id.index()].elem_ty) {
+                        t.resolve_handle(h)?;
+                        Ok(None)
+                    } else {
+                        t.get(h).map(Some)
+                    }
+                })?;
+                match row {
+                    Some(value) => Ok(value),
+                    None => Ok(Value::Ref(RefTarget::TableRow {
+                        owner: Box::new(self.make_ref_target(frame_idx, table, span)?),
+                        slot: h.slot,
+                        row_steps: Vec::new(),
+                    })),
+                }
             }
 
             Rvalue::TableGetMut { table, handle } => {

@@ -642,6 +642,21 @@ pub(crate) fn check_stmt(
                     check_place_initialized(func, table, state, *span, diags);
                     check_read_exclusivity(func, table, false, state, *span, diags);
                     check_operand(module, func, handle, state, *span, diags);
+                    if destination.is_some() && place_type(module, func, place)
+                        .is_ok_and(|(ty, _)| matches!(ty, Type::Ref { mutable: false, .. }))
+                    {
+                        new_borrows.push(ActiveBorrow {
+                            borrower: place.local,
+                            borrower_path: Vec::new(),
+                            target: table.clone(),
+                            mutable: false,
+                            is_view: true,
+                            range: None,
+                            col_fields: None,
+                            span: *span,
+                        });
+                        state.inherit_loans(place.local, table, false, true, &mut new_borrows);
+                    }
                     if destination.is_some()
                         && place_type(module, func, place)
                             .is_ok_and(|(ty, _)| can_hold_borrow(module, &ty, &mut BTreeSet::new()))

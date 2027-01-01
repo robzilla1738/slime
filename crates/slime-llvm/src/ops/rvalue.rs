@@ -658,6 +658,15 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  store %slime.Handle {}, ptr {}", h, pay0);
                 let _ = writeln!(self.out, "  br label %{}", l_done);
                 let _ = writeln!(self.out, "{}:", l_err);
+                // The unsuccessful arm retains no owner and returns only
+                // CapacityError. The success arm moved the row into storage.
+                if self.m.type_needs_drop(&vty) {
+                    let rejected = self.next_tmp();
+                    let ty = llvm_type(self.m, &vty);
+                    let _ = writeln!(self.scratch, "  {rejected} = alloca {ty}");
+                    let _ = writeln!(self.out, "  store {ty} {v}, ptr {rejected}");
+                    self.emit_table_drops(&rejected, &vty);
+                }
                 let tag1 = self.next_tmp();
                 let _ = writeln!(
                     self.out,
@@ -694,6 +703,15 @@ impl<'a> FnEmitter<'a> {
                     tptr,
                     didx
                 );
+                if self.m.type_needs_drop(elem_ty) {
+                    // A structure-of-arrays read needs a contiguous descriptor
+                    // for its fields. Only the table owns the backing handles.
+                    let buf = self.next_tmp();
+                    let ty = llvm_type(self.m, elem_ty);
+                    let _ = writeln!(self.scratch, "  {buf} = alloca {ty}");
+                    let _ = writeln!(self.out, "  store {ty} {res}, ptr {buf}");
+                    return Ok(buf);
+                }
                 Ok(res)
             }
             Rvalue::TableGetMut { table, handle } => {
