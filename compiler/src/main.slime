@@ -15,6 +15,7 @@ mod integer
 mod lexer
 mod ast
 mod parser
+mod manifest
 mod resolve
 mod instantiate
 mod check
@@ -238,6 +239,11 @@ pub fn main() uses { Process, Fs, Console } {
     }
     if cs == "mir" {
         let mut res = resolve_entry(file_path.as_str(), edition)
+        if res.diags.len() > 0usize {
+            Console.eprintln(print_diags_json(res.diags.as_slice()).as_str())
+            Process.exit(1)
+            return
+        }
         let checked = check_program(res)
         let bdiags = borrow_check_program(res, checked)
         if checked.diags.len() > 0usize || bdiags.len() > 0usize {

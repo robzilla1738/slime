@@ -1060,7 +1060,7 @@ fn collect_fn_sigs(prog: ResolvedProgram, mut cg: Cg, testing: bool) {
             let iid = prog.mods[mi].ast.top_items[ti].to_usize()
             match prog.mods[mi].ast.items[iid].kind {
                 .Test => {
-                    if testing && prog.mods[mi].parent != "std" {
+                    if testing && prog.mods[mi].package == "crate" {
                         register_signature(prog.mods[mi].ast, mi, prog.mods[mi].name.as_str(), mut cg, iid, NO_NODE)
                     }
                 }
