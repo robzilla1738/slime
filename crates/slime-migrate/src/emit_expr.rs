@@ -396,6 +396,9 @@ impl Emitter {
             }
             Expr::MethodCall(mc) => {
                 let m = mc.method.to_string();
+                if let Some(ty) = self.first_text_type(mc) {
+                    return Some(ty.to_owned());
+                }
                 if let Some(raw_recv_ty) = self.infer_simple_expr_type(&mc.receiver) {
                     let recv_ty = self.index.resolve_type_alias(&raw_recv_ty).to_owned();
                     if let Some(ret) = self.index.method_ret(&recv_ty, &escape_ident(&m)) {

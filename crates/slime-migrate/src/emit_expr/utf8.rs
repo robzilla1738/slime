@@ -8,6 +8,18 @@ pub(crate) struct TextHelpers {
     rfind: bool,
 }
 
+enum FirstItem {
+    Byte,
+    Character,
+    Segment { scalar: bool },
+}
+
+struct FirstTextItem<'a> {
+    iter: &'a syn::ExprMethodCall,
+    item: FirstItem,
+    owned: bool,
+}
+
 impl Emitter {
     fn text_view(&self, call: &syn::ExprMethodCall, receiver: &str) -> Option<String> {
         let ty = self.infer_simple_expr_type(&call.receiver)?;
@@ -18,7 +30,9 @@ impl Emitter {
         }
     }
 
-    pub(super) fn first_text_item(&mut self, next: &syn::ExprMethodCall) -> Option<String> {
+    // Recognize the complete chain in one place. A following consumer such
+    // as map_or needs the same payload type as the expression we emit.
+    fn first_text_chain<'a>(&self, next: &'a syn::ExprMethodCall) -> Option<FirstTextItem<'a>> {
         if next.method != "next" || !next.args.is_empty() || next.turbofish.is_some() {
             return None;
         }
@@ -28,16 +42,17 @@ impl Emitter {
         if iter.turbofish.is_some() {
             return None;
         }
-        let method = iter.method.to_string();
-        let kind = match (method.as_str(), iter.args.len()) {
-            ("chars" | "bytes", 0) => None,
+        let item = match (iter.method.to_string().as_str(), iter.args.len()) {
+            ("chars", 0) => FirstItem::Character,
+            ("bytes", 0) => FirstItem::Byte,
             ("split", 1) => {
                 let ty = self.infer_simple_expr_type(&iter.args[0])?;
-                match self.index.resolve_type_alias(&ty) {
-                    "str" => Some(false),
-                    "char" => Some(true),
+                let scalar = match self.index.resolve_type_alias(&ty) {
+                    "str" => false,
+                    "char" => true,
                     _ => return None,
-                }
+                };
+                FirstItem::Segment { scalar }
             }
             _ => return None,
         };
@@ -47,12 +62,25 @@ impl Emitter {
             "String" if !self.custom_string() => true,
             _ => return None,
         };
+        Some(FirstTextItem { iter, item, owned })
+    }
+
+    pub(super) fn first_text_type(&self, next: &syn::ExprMethodCall) -> Option<&'static str> {
+        Some(match self.first_text_chain(next)?.item {
+            FirstItem::Character => "Option<char>",
+            FirstItem::Byte => "Option<u8>",
+            FirstItem::Segment { .. } => "Option<str>",
+        })
+    }
+
+    pub(super) fn first_text_item(&mut self, next: &syn::ExprMethodCall) -> Option<String> {
+        let FirstTextItem { iter, item, owned } = self.first_text_chain(next)?;
         let mut recv = self.render_expr(&iter.receiver);
         if owned {
             recv = format!("({recv}).as_str()");
         }
-        let Some(scalar) = kind else {
-            return Some(format!("({recv}).{method}().get(0usize)"));
+        let FirstItem::Segment { scalar } = item else {
+            return Some(format!("({recv}).{}().get(0usize)", iter.method));
         };
         let mut sep = self.render_expr(&iter.args[0]);
         if scalar {
