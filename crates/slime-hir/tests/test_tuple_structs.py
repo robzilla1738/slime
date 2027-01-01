@@ -94,6 +94,36 @@ impl Id {
 pub fn main() -> i32 { Id.build(42).0 }
 """)
 
+    def test_shadowing_local_remains_callable(self):
+        self.compare("shadow", """
+struct Id(pub i32)
+pub fn main() -> i32 {
+    let Id = |n: i32| n + 1
+    Id(41)
+}
+""")
+
+    def test_qualified_constant_and_import_alias(self):
+        package = OUT / "cross"
+        src = package / "src"
+        src.mkdir(exist_ok=True, parents=True)
+        (package / "slime.toml").write_text(
+            '[package]\nname="tuple_case"\nversion="0.1.0"\nedition="0.5"\n'
+            '[bin]\npath="src/main.slime"\n')
+        (src / "ids.slime").write_text("pub struct Id(pub i32)\n")
+        (src / "main.slime").write_text("""
+mod ids
+use ids.Id as Key
+const ZERO: Key = ids.Id(20)
+pub fn main() -> i32 {
+    let Key(a) = Key(22)
+    a + ZERO.0
+}
+""")
+        for engine in ["vm", "jit", "native"]:
+            self.assertEqual(command(CLI, "run", "--no-record", "--backend", engine, package),
+                             self.answer, engine)
+
     def test_pattern_requires_every_slot(self):
         (OUT / "bad_pattern.slime").write_text("""
 struct Id(pub i32, pub i32)

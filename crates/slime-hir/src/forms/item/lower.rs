@@ -253,7 +253,16 @@ impl<'a> LowerCtx<'a> {
                         self.self_type_stack.push(Some(def_id));
                         let fields = match &s.body {
                             StructBody::Named(fs) => fs.iter().map(|f| self.lower_field(f)).collect(),
-                            StructBody::Tuple(_) | StructBody::Unit => Vec::new(),
+                            StructBody::Tuple(fields) => fields.iter().enumerate().map(|(i, field)| HirField {
+                                name: i.to_string(),
+                                vis: field.vis,
+                                attrs: validate_attrs(&field.attrs, false, &mut self.diagnostics),
+                                ty: self.lower_type(&field.ty),
+                                refinement: None,
+                                default: None,
+                                span: field.span,
+                            }).collect(),
+                            StructBody::Unit => Vec::new(),
                         };
                         self.self_type_stack.pop();
                         self.type_param_scopes.pop();
