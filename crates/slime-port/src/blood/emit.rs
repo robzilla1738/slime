@@ -4,6 +4,7 @@
 
 mod branches;
 mod workers;
+mod heap;
 mod attempts;
 mod display;
 mod receiver;
@@ -81,6 +82,7 @@ struct BloodCtx<'a> {
     tuple_payloads: BTreeMap<(String, String), Vec<String>>,
     struct_fields: BTreeMap<(String, String), String>,
     compact_text: bool,
+    ord_fields:BTreeMap<String,Vec<(String,String)>>,
     copy_records: BTreeSet<String>,
     equality: BTreeSet<String>,
     aggregates: BTreeMap<String, crate::blood::ast::EnumDecl>,
@@ -191,6 +193,7 @@ pub(super) fn emit_linked(
             Item::Fn(f) if !f.ret_view => f.ret_ty.as_ref().is_some_and(|t|fmt_type_static(t,&[])=="Option<str>"),
             _=>false,
         }),
+        ord_fields:BTreeMap::new(),
         copy_records: items().filter_map(|item| match item {
             Item::Struct(st) if derives_copy(&st.attrs) => Some(safe_ident(&st.name)),
             _ => None,
@@ -498,6 +501,9 @@ impl BloodCtx<'_> {
                     .iter()
                     .map(|f| (safe_ident(&f.name), self.owned_type(&f.ty)))
                     .collect();
+                if st.attrs.iter().any(|a|a.name=="derive" && a.args.iter().any(|v| matches!(v.as_str(),"Ord" | "std.Ord"))) {
+                    self.ord_fields.insert(safe_ident(alias.unwrap_or(&st.name)),fields.clone());
+                }
                 for (fname, fty) in &fields {
                     self.struct_fields
                         .insert((safe_ident(alias.unwrap_or(&st.name)), fname.clone()), fty.clone());
@@ -2166,6 +2172,7 @@ impl BloodCtx<'_> {
             }
             Expr::Call { callee, type_args, args, .. } => {
                 match intrinsics::path(callee).as_deref() {
+                    Some("std.BinaryHeap.from_vec") => return self.heap_element(args).map(|elem|format!("_BloodHeap_{elem}")),
                     Some("std.tasks.par_map") => return Some(format!("Vec<{}>",self.owned_type(type_args.get(1)?))),
                     Some("std.hot.try_box_new_shared") => return Some(format!("Result<u64, {}>",self.fmt_type(type_args.first()?))),
                     Some("std.hot.try_box_take" | "std.hot.try_box_put" | "std.hot.try_box_into_inner") =>
@@ -2730,6 +2737,7 @@ impl BloodCtx<'_> {
                 format!("[{value}; {size}]")
             }
             Expr::Array(elems, _) => {
+                if elems.is_empty() && expected_ty.is_some_and(|ty|ty.starts_with("Set<")){return "Set.new()".into()}
                 if let Some(ty) = expected_ty.filter(|t| t.starts_with("Vec<")) {
                     if !elems.is_empty() {
                         let elem = &ty[4..ty.len()-1];
@@ -3380,6 +3388,9 @@ impl BloodCtx<'_> {
         if let Some(call) = self.json_call(callee,type_args,args) { return call; }
         if let Some(call) = self.verify_call(callee, args) {return call;}
         if let Some(call) = self.standard_call(callee,type_args,args) {return call;}
+        if intrinsics::path(callee).as_deref()==Some("std.BinaryHeap.from_vec"){
+            if let Some(code)=self.render_max_heap(args){return code}
+        }
         if let Some(call) = self.render_builtin(callee, args) { return call; }
         let resolved = self.namespace_value(callee).map(|name| Expr::Ident(name, _line));
         let callee = resolved.as_ref().unwrap_or(callee);

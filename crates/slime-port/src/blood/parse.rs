@@ -1729,10 +1729,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self, allow_struct: bool) -> Result<Expr, (usize, String)> {
-        if self.check_kw("loop") && self.peek(1).is_some_and(|t|matches!(t.kind,TokKind::Sym("("))) {
+        if self.check_kw("loop") {
             let line=self.line();
             self.pos+=1;
-            return self.parse_state_loop(line);
+            if self.check_sym("(") {return self.parse_state_loop(line)}
+            let outer=std::mem::take(&mut self.loop_params);
+            let body=self.parse_block();
+            self.loop_params=outer;
+            return Ok(Expr::Block(vec![Stmt::While{cond:Expr::Bool(true,line),body:body?,line}],line));
         }
         if self.check_kw("provide") && self.peek(1).is_some_and(|t|matches!(t.kind,TokKind::Sym("{"))) {
             let saved=self.pos;
