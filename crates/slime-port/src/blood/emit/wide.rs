@@ -55,6 +55,7 @@ impl BloodCtx<'_> {
 
     pub(super) fn standard_error(&mut self, ty: &str) {
         match ty {
+            "std.json.Bad" => self.declare_json(),
             "std.DivByZero" => self.declare("div_by_zero", "@copy\npub struct DivByZero {}"),
             "std.Malformed" => {
                 self.declare("malformed", "@copy\npub struct Malformed { pub at: u64 }")
@@ -130,6 +131,52 @@ impl BloodCtx<'_> {
         args: &[(bool, bool, Expr)],
     ) -> Option<String> {
         let args_ty: &[&str] = match (owner, op) {
+            ("std.u64", "add_carry" | "sub_borrow") => {
+                let source = if op == "add_carry" {
+                    "carrying_add"
+                } else {
+                    "borrowing_sub"
+                };
+                self.declare(
+                    op,
+                    &format!(
+                        "fn _blood_{op}(a: u64, b: u64, carry: u64) -> (u64, u64) {{
+    let (low, out) = _blood_{source}(a, b, carry != 0u64)
+    (low, if out {{ 1u64 }} else {{ 0u64 }})
+}}"
+                    ),
+                );
+                &["u64", "u64", "u64"]
+            }
+            ("std.u64", "mul_hi") => {
+                self.declare(
+                    op,
+                    "fn _blood_mul_hi(a: u64, b: u64) -> u64 { _blood_mul_wide(a, b).hi }",
+                );
+                &["u64", "u64"]
+            }
+            ("std.hash", "mix64") => {
+                self.declare(
+                    op,
+                    "fn _blood_mix64(x: u64) -> u64 {
+    let a = (x ^ (x >> 33u32)).wrapping_mul(18397679294719823053u64)
+    let b = (a ^ (a >> 33u32)).wrapping_mul(14181476777654086739u64)
+    b ^ (b >> 33u32)
+}",
+                );
+                &["u64"]
+            }
+            ("std.rand", "splitmix_mix") => {
+                self.declare(
+                    op,
+                    "fn _blood_splitmix_mix(x: u64) -> u64 {
+    let a = (x ^ (x >> 30u32)).wrapping_mul(13787848793156543929u64)
+    let b = (a ^ (a >> 27u32)).wrapping_mul(10723151780598845931u64)
+    b ^ (b >> 31u32)
+}",
+                );
+                &["u64"]
+            }
             ("std.u64", "mul_wide") => &["u64", "u64"],
             ("std.u64", "carrying_add" | "borrowing_sub") => &["u64", "u64", "bool"],
             ("std.i64", "unsigned_abs") => &["i64"],
@@ -166,5 +213,53 @@ impl BloodCtx<'_> {
             .collect::<Vec<_>>()
             .join(", ");
         Some(format!("_blood_{op}({values})"))
+    }
+}
+
+impl BloodCtx<'_> {
+    /// Blood permits an entire checked error set to flow into a larger
+    /// one. Slime's conversion is direct, so keep the tag and payload.
+    pub(super) fn propagate_errors(&mut self, inner: &Expr) {
+        let Some((outer, allowed)) = self.error_union.clone() else {
+            return;
+        };
+        if self
+            .infer_expr_type(inner)
+            .is_some_and(|t| t.ends_with(", _BloodNumError>"))
+            && allowed.iter().any(|e| e == "Overflow")
+            && allowed.iter().any(|e| e == "Malformed")
+        {
+            self.declare(
+                &format!("from_num_{outer}"),
+                &format!(
+                    "impl From<_BloodNumError> for {outer} {{
+    fn from(take e: _BloodNumError) -> {outer} {{
+        if e.kind == .Overflow {{ .From_Overflow(Overflow {{}}) }}
+        else {{ .From_Malformed(Malformed {{ at: e.offset.to_u64() }}) }}
+    }}
+}}"
+                ),
+            );
+        }
+        let Some(source) = self.call_errors(inner) else {
+            return;
+        };
+        if source == allowed || !source.iter().all(|e| allowed.contains(e)) {
+            return;
+        }
+        let from = format!("_BloodErrors_{}", source.join("_"));
+        let arms = source
+            .iter()
+            .map(|e| format!(".From_{e}(v) => {outer}.From_{e}(v)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.declare(
+            &format!("from_{from}_{outer}"),
+            &format!(
+                "impl From<{from}> for {outer} {{
+    fn from(take e: {from}) -> {outer} {{ match e {{ {arms} }} }}
+}}"
+            ),
+        );
     }
 }

@@ -410,6 +410,8 @@ pub enum Expr {
     Binary(&'static str, Box<Expr>, Box<Expr>, usize),
     /// Postfix `?`.
     TryQ(Box<Expr>, usize),
+    /// Re-propagate a caught error from a catch arm.
+    Rethrow(usize),
     /// Extract the payload of an asserted error, trapping on success.
     CheckedError(Box<Expr>, usize),
     /// `expr is pat`.
@@ -482,6 +484,7 @@ impl Expr {
             | Self::Unary(_, _, l)
             | Self::Binary(_, _, _, l)
             | Self::TryQ(_, l)
+            | Self::Rethrow(l)
             | Self::CheckedError(_, l)
             | Self::Is(_, _, l)
             | Self::Catch(_, _, l)

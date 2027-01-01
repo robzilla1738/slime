@@ -75,6 +75,32 @@ impl BloodCtx<'_> {
         method: &str,
         args: &[(bool, bool, Expr)],
     ) -> Option<String> {
+        if class == "std.text" && matches!(method, "write_i64" | "i64_len") {
+            self.declare("decimal_digits", include_str!("decimal_digits.slime"));
+            self.declare("wide", include_str!("wide.slime"));
+            self.declare("signed_decimal","fn _blood_i64_len(n:i64) -> u64 { _blood_decimal_len(_blood_unsigned_abs(n)) + if n < 0i64 {1u64} else {0u64} }
+fn _blood_write_i64(mut buf:[u8], start:u64, n:i64) -> u64 {
+    if n < 0i64 { buf[start.to_usize()] = 45u8; return _blood_write_decimal(mut buf,start+1u64,_blood_unsigned_abs(n)) }
+    _blood_write_decimal(mut buf,start,n.to_u64())
+}");
+            match (method, args) {
+                ("write_i64", [b, pos, n]) => {
+                    return Some(format!(
+                        "_blood_write_i64(mut {}, {}, {})",
+                        self.render_expr(&b.2, None),
+                        self.render_expr(&pos.2, Some("u64")),
+                        self.render_expr(&n.2, Some("i64"))
+                    ))
+                }
+                ("i64_len", [n]) => {
+                    return Some(format!(
+                        "_blood_i64_len({})",
+                        self.render_expr(&n.2, Some("i64"))
+                    ))
+                }
+                _ => {}
+            }
+        }
         if !self.compact_text && class == "std.text" {
             match (method, args) {
                 ("with_capacity", [n]) => {

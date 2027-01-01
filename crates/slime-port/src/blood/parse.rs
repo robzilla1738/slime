@@ -1121,8 +1121,18 @@ impl<'a> Parser<'a> {
         loop {
             if min_prec <= 1 && self.eat_kw("catch") {
                 let line = self.line();
-                let arms = self.parse_match_arms()?;
+                let arms = self.parse_match_arms(true)?;
                 lhs = Expr::Catch(Box::new(lhs), arms, line);
+                continue;
+            }
+            if min_prec <= 1 && self.check_sym("??") {
+                // A let with an early exit binds the success pattern in the outer scope.
+                if matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(s))
+                    if matches!(s.as_str(), "return" | "fail" | "continue" | "break")) { break; }
+                let line = self.line();
+                self.pos += 1;
+                let body = self.parse_binop(1, allow_struct)?;
+                lhs = Expr::Catch(Box::new(lhs), vec![MatchArm { pat: Pattern::Wild, guard: None, body }], line);
                 continue;
             }
             if min_prec <= 7 && self.eat_kw("is") {
@@ -1484,7 +1494,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("match") {
             let scrutinee = self.parse_expr(false)?;
-            let arms = self.parse_match_arms()?;
+            let arms = self.parse_match_arms(false)?;
             return Ok(Expr::Match {
                 scrutinee: Box::new(scrutinee),
                 arms,
@@ -1667,7 +1677,7 @@ impl<'a> Parser<'a> {
         Ok(Expr::StructLit { path, fields, base, line })
     }
 
-    fn parse_match_arms(&mut self) -> Result<Vec<MatchArm>, (usize, String)> {
+    fn parse_match_arms(&mut self, catch: bool) -> Result<Vec<MatchArm>, (usize, String)> {
         self.expect_sym("{")?;
         let mut arms = Vec::new();
         while !self.is_eof() && !self.check_sym("}") {
@@ -1682,7 +1692,9 @@ impl<'a> Parser<'a> {
             };
             self.expect_sym("=>")?;
             let line = self.line();
-            let body = if self.check_sym("{") {
+            let body = if catch && self.eat_sym("?") {
+                Expr::Rethrow(line)
+            } else if self.check_sym("{") {
                 Expr::Block(self.parse_block()?, line)
             } else if matches!(&self.cur().kind, TokKind::Ident(s) if matches!(
                 s.as_str(), "fail" | "return" | "assert" | "break" | "continue"

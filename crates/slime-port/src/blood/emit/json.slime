@@ -1,0 +1,110 @@
+// Source codecs use byte offsets, including while sizing a destination.
+@copy
+pub enum _BloodJsonToken {
+    Open, Close, OpenList, CloseList, Comma, Colon, Str,
+    Number, True, False, Null, End, Missing, Other,
+}
+pub struct _BloodJsonBad {
+    pub at: u64,
+    pub field: Option<String>,
+    pub expected: String,
+    pub found: _BloodJsonToken,
+}
+fn _blood_bad(at: u64, found: _BloodJsonToken) -> _BloodJsonBad {
+    _BloodJsonBad { at: at, field: None, expected: String.from("JSON"), found: found }
+}
+fn _blood_json_buf(n: usize) -> Vec<u8> {
+    let mut bytes = Vec.<u8>.with_capacity(n)
+    for _i in 0usize..n { bytes.push(0u8) }
+    bytes
+}
+fn _blood_json_put(mut out: [u8], mut at: u64, b: u8) {
+    if at < out.len().to_u64() { out[at.to_usize()] = b }
+    if at < 18446744073709551615u64 { at += 1u64 }
+}
+fn _blood_json_skip_ws(bytes: [u8], start: u64) -> u64 {
+    let mut at = start
+    while at < bytes.len().to_u64() {
+        let c = bytes[at.to_usize()]
+        if c != 32u8 && c != 10u8 && c != 13u8 && c != 9u8 { break }
+        at += 1u64
+    }
+    at
+}
+fn _blood_json_find_escape(bytes: [u8], start: u64) -> u64 {
+    let mut at = start
+    while at < bytes.len().to_u64() {
+        let c = bytes[at.to_usize()]
+        if c == 34u8 || c == 92u8 || c < 32u8 { break }
+        at += 1u64
+    }
+    at
+}
+fn _blood_json_lex(bytes: [u8], mut at: u64) -> _BloodJsonToken {
+    let Some(src) = str.view_utf8(bytes) else { return .Other }
+    let mut reader = _BloodJsonCursor.new(src)
+    reader.pos = at.to_usize()
+    let Ok(next) = reader.next_token(src) else { return .Other }
+    at = reader.pos.to_u64()
+    let Some(t) = next else { return .End }
+    match t.kind {
+        .LBrace => .Open, .RBrace => .Close, .LBracket => .OpenList, .RBracket => .CloseList,
+        .Comma => .Comma, .Colon => .Colon, .StringTok => .Str, .NumberTok => .Number,
+        .TrueTok => .True, .FalseTok => .False, .NullTok => .Null,
+    }
+}
+fn _blood_json_get_str(bytes: [u8], mut at: u64) -> Result<String, _BloodJsonBad> {
+    let start = _blood_json_skip_ws(bytes, at)
+    let found = _blood_json_lex(bytes, mut at)
+    if found != .Str { return Err(_blood_bad(start, found)) }
+    let lo = start.to_usize() + 1usize
+    let hi = at.to_usize() - 1usize
+    if _blood_json_find_escape(bytes, lo.to_u64()) == hi.to_u64() {
+        return Ok(String.from(str.view_utf8(bytes[lo..hi]).unwrap()))
+    }
+    let mut tmp = _blood_json_buf(hi - lo)
+    let Ok(n) = _blood_unescape(bytes, lo, hi, mut tmp.as_mut_slice(), 0usize) else {
+        return Err(_blood_bad(start, .Other))
+    }
+    Ok(String.from(str.view_utf8(tmp.as_slice()[..n]).unwrap()))
+}
+fn _blood_json_string(text: str, mut out: [u8], mut at: u64) {
+    let mut buf = _blood_json_buf(text.len() * 6usize)
+    let n = _blood_escape(text.as_bytes(), 0usize, text.len(), mut buf.as_mut_slice(), 0usize).unwrap()
+    _blood_json_put(mut out, mut at, 34u8)
+    for i in 0usize..n { _blood_json_put(mut out, mut at, buf[i]) }
+    _blood_json_put(mut out, mut at, 34u8)
+}
+
+fn _blood_json_field_error(at: u64, key: str, expected: str, found: _BloodJsonToken) -> _BloodJsonBad {
+    _BloodJsonBad { at: at, field: Some(String.from(key)), expected: String.from(expected), found: found }
+}
+
+// An unrecognized record key still requires one complete, well-formed value.
+fn _blood_json_skip_value(bytes: [u8], mut at: u64, depth: u64) -> Result<(), _BloodJsonBad> {
+    let start = _blood_json_skip_ws(bytes, at)
+    let kind = _blood_json_lex(bytes, mut at)
+    if kind == .Str || kind == .Number || kind == .True || kind == .False || kind == .Null {
+        return Ok(())
+    }
+    if depth >= 128u64 || (kind != .Open && kind != .OpenList) {
+        return Err(_blood_bad(start, kind))
+    }
+    let object = kind == .Open
+    let close = if object { 125u8 } else { 93u8 }
+    at = _blood_json_skip_ws(bytes, at)
+    if at < bytes.len().to_u64() && bytes[at.to_usize()] == close {
+        at += 1u64
+        return Ok(())
+    }
+    loop {
+        if object {
+            if _blood_json_lex(bytes, mut at) != .Str { return Err(_blood_bad(at, .Other)) }
+            if _blood_json_lex(bytes, mut at) != .Colon { return Err(_blood_bad(at, .Other)) }
+        }
+        _blood_json_skip_value(bytes, mut at, depth + 1u64)?
+        let next = _blood_json_lex(bytes, mut at)
+        if (object && next == .Close) || (!object && next == .CloseList) { return Ok(()) }
+        if next != .Comma { return Err(_blood_bad(at, next)) }
+    }
+}
