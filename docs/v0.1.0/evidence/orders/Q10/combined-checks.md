@@ -150,3 +150,38 @@ python3 -B runtime/contracts/check_contracts.py
 cargo check --locked --offline --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
 cargo clippy --offline --locked --workspace --all-targets --keep-going -- -D warnings
 ```
+
+## Local milestone at 8aa223a4
+
+The combined Darwin arm64 tree built with Rust 1.100.1, LLVM 23.1.8
+and Python 3.15.3. All 22 targeted Rust tests, 13 cursor rejection
+cases, direct-return review, nested moves, four cursor programs and two
+recursive comparison programs passed. VM, JIT, native and Wasm returned
+zero. The three geometry suites, generated references, offline manual and
+strict workspace all-target Clippy passed. Build time 25.22 seconds,
+lint 50.17 seconds. This leaves the other platforms and performance open.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export SLIME_BIN="$PWD/target/debug/slime"
+cargo build --offline --locked -p slime-cli
+cargo test --offline --locked -p slime-check --test loop_move_join --test let_else_moves -p slime-lower --test review_fork_offsets --test t05_views_parity -p slime-mir --test l02_mir_borrow
+python3 -B crates/slime-lower/tests/cursor_owners.py
+python3 -B crates/slime-lower/tests/cursor_engines.py
+python3 -B crates/slime-lower/tests/review_token_origins.py "$SLIME_BIN"
+python3 -B crates/slime-check/tests/review_nested_break.py
+python3 -B - <<'PY'
+from pathlib import Path
+import runpy
+check = runpy.run_path("crates/slime-cli/tests/vec_capacity.py")["test_capacity"]
+for case in ["tree_eq", "review_recursive_siblings"]:
+    check.__globals__["PROGRAM"] = Path("crates/slime-lower/tests/" + case + ".slime").read_text()
+    check()
+PY
+python3 -B bench/v008/packages/tests/test_geometry_consumers.py
+python3 -B bench/v008/packages/tests/test_review_geometry_docs.py
+python3 -B bench/v008/packages/tests/test_review_geometry_edges.py
+python3 -B tools/spec_facts.py --check
+python3 -B tools/q05/build_offline_help.py --check
+cargo clippy --offline --locked --workspace --all-targets --keep-going -- -D warnings
+```

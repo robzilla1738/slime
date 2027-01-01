@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "a4549de19a6032c6f7c503e683b9c03fd2d6d1d8",
-    "note": "Gapless MP3, animated PNG and animated WebP passed independent encoder, palette and frame boundary checks. Other formats, broader profiles, bidi and device proof remain open.",
+    "commit": "efa87ba32430c18f3ae6d118e9c0264bd82d26ac",
+    "note": "Ogg Opus chains handle channel changes. AVIF playback handles timed color and alpha tracks. Independent shortened tails and auxiliary frame offsets passed. Text shaping, broader profiles and hardware remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -234,8 +234,8 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "fb5f0204faf71659cdae0e184ae9af90d742214c",
-    "note": "225 top-level packages. The audit verified 233 manifests, 227 grant-free, 232 independent imports and 474 tests. The remaining 75, external projects and qualification stay open.",
+    "commit": "e3376488a95991070efe5894972d47529e73474c",
+    "note": "235 top-level packages. The audit verified 243 manifests including 237 grant-free, 242 consumer imports and 494 tests. The remaining 65, external projects and qualification stay open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "fb5f0204faf71659cdae0e184ae9af90d742214c",
-    "note": "151 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "e3376488a95991070efe5894972d47529e73474c",
+    "note": "159 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -486,14 +486,14 @@
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "e1c4a85c81515a70a5a7f0e04cd341e6b1d0f6c5",
-    "note": "Eight of 20 pinned Blood packages passed. Cursor copies, loop move handling and recursive structural comparisons pass independent checks. MessagePack still needs mutable closure captures, slice coercions and return loan fixes.",
+    "commit": "5bfae0ee97da4d331a4d6efba50feab148af9b2e",
+    "note": "Eight of 20 Blood packages passed. The MessagePack path now supports nested loans, mutable receiver captures and typed slice payloads. Translation and JIT frame fixes under review. Other languages and qualification remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "2009c90d8e8d7e00c83981b75a1631621a5fa5ae",
-    "note": "Self-hosted standard tests reached 131/131 in VM and 98/131 in native execution. Stages two and three agree. Remaining native tests, broader coverage and qualification are open.",
+    "commit": "6a8aa6769a858317f0cddf25c15fe7009fb3314f",
+    "note": "Self-hosted standard tests reached 131/131 in VM and 122/131 in native builds. Stages two and three match. Nine native cases, intermittent runner diagnostics, size and broader qualification remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },

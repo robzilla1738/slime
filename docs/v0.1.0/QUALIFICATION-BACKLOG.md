@@ -6,6 +6,14 @@
 
 [Staging evidence and reproduction](evidence/orders/Q10/january-progress.md) · [Current status](HANDOFF.md)
 
+At 8aa223a4 the self-hosted compiler grew from 967,288 to 984,168 bytes
+(1.75% over the prior stage). Compare to the last qualified build and meet
+the 1% size guard before release. Two native client runs exited with empty
+stderr and passed unchanged on rerun. This also happened in the later
+mixed-layout reflection test. Investigate before qualification.
+The package audit at fb5f0204 found 225 top-level packages, 233 manifests
+and 227 grant-free manifests. Additional devices and external use remain open.
+
 Keep all five original gaps below open. Four additional provisional orders contain missing functionality. W03 rejects enclosing writes and runs plain worlds in parallel. Read-only slices of plain elements now run in parallel. Nested and owned state still need coverage. Column layout and GPU dispatch remain open. S04 needs compact continuations for the remaining wait shapes. S05 needs safe Slime access to protected HTTP/3. P07 needs platform coverage for its compiler bundle. The owner approved adding locked QUIC/TLS libraries and preparing a local companion Clang bundle with license notices. The native HTTP/3 transport and grant provider are staged. Safe Slime and cross-engine support remain open.
 
 At 8e71951f the AVIF grid driver reached 3,560,760 bytes, an increase of 34,624 over its parent. Measure the combined media footprint and filter stripe scratch allocations against the qualified build. Keep high bit depth, other derived images and inter streams open. Measure table growth and snapshot size with the extra counter. The relational batch brings the catalog to 205 top-level packages, 213 audited manifests and 207 grant-free manifests. Preserve the individual three-agent review and grant checks as the catalog grows.

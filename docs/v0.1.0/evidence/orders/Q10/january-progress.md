@@ -783,3 +783,49 @@ python3 -B bench/v008/packages/tests/test_review_geometry_docs.py
 python3 -B bench/v008/packages/tests/test_review_geometry_edges.py
 python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 ```
+
+## Checkpoint at e3376488
+
+Eight more reviewed changes bring the staging total to 159. The
+[combined local checks](combined-checks.md) at 8aa223a4 include strict
+workspace lint and the geometry and ownership proofs. All 177 orders
+and 45 gates are preserved.
+
+- d058e76f and efa87ba3 add [chained Opus and timed AVIF](../D09/README.md).
+  Mono, stereo and mono links of 1,447, 2,881 and 2,039 frames decoded
+  exactly like the separate streams. Truncation failed without partial output.
+  AVIF passed variable-duration 17 by 9 frames and rejected shifted alpha.
+- 8aa223a4 and 6a8aa676 add [native map, set and metadata operations](../Z03/README.md).
+  The native count reached 122 of 131. Independent tests covered offset
+  swaps, moved keys, and short-circuit evaluation. Intermittent process
+  failures and compiler size remain in the qualification backlog.
+- 85a04ad8, 67ba924c and 5bfae0ee cover [slice widths](../Z02/slice-width.md),
+  [array conversions](../Z02/enum-slices.md) and [captured writes](../Z02/cursor-flow.md).
+  Independent tests covered a mismatch only in a high byte, reversed named
+  fields, and a conditional method call inside a closure. The compiler
+  rejected a competing mutation with E0404. This leaves the migration
+  itself open pending translation and JIT frame fixes.
+- e3376488 adds [ten calendar and timing libraries](../Q06/calendars.md).
+  Independent clients passed for each. The 235 top-level packages leave 65.
+
+Use the linked setup commands for the media and self-hosted tools.
+
+```sh
+export SLIME_BIN="$PWD/target/debug/slime"
+python3 -B packages/media/tests/review_opus_mixed.py "$MCLI"
+python3 -B packages/media/tests/test_review_avif_timeline.py "$MCLI"
+python3 -B compiler/tests/review_order_swap.py "$SLIME" "$Z03_SLIMEC"
+python3 -B compiler/tests/review_metadata_predicates.py "$SLIME" "$Z03_SLIMEC"
+python3 -B crates/slime-lower/tests/review_capture_branch.py "$SLIME_BIN"
+python3 -B - <<'PY'
+from pathlib import Path
+import runpy
+check = runpy.run_path("crates/slime-cli/tests/vec_capacity.py")["test_capacity"]
+for name in ["review_reverse_fields", "review_high_bytes"]:
+    check.__globals__["PROGRAM"] = Path("crates/slime-lower/tests/" + name + ".slime").read_text()
+    check()
+PY
+python3 -B bench/v008/packages/tests/test_review_calendars_docs.py
+python3 -B bench/v008/packages/tests/test_review_calendars_edges.py
+python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+```
