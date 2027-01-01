@@ -894,3 +894,75 @@ func TestVerify(t *testing.T) {
     }
     check(SourceLang::Go, &dir, 2, 3, 1);
 }
+
+#[test]
+fn c_unsigned_state_round_trips_through_borrowed_structs() {
+    let dir = source_tree(
+        "meter",
+        &[
+            (
+                "pkg/meter.h",
+                r#"#ifndef METER_H
+#define METER_H 1
+#include <stdint.h>
+#if __cplusplus
+extern "C" {
+#endif
+struct counter { uint64_t total; uint32_t count; };
+typedef struct counter counter_t;
+uint32_t update(counter_t *c, uint32_t n);
+uint32_t advance(counter_t *c);
+#if __cplusplus
+}
+#endif
+#endif
+"#,
+            ),
+            (
+                "pkg/meter.c",
+                r#"#include "meter.h"
+uint32_t update(counter_t *c, uint32_t n) {
+    c->total += n;
+    c->count += 1u;
+    return c->total >> 2u;
+}
+uint32_t advance(counter_t *c) {
+    uint32_t r = update(c, 4u);
+    return (-r) & 31;
+}
+"#,
+            ),
+            (
+                "pkg/test_meter.c",
+                r#"#include <assert.h>
+#include "meter.h"
+void test_meter(void) {
+    counter_t c = { 0x400000000ULL, 0u };
+    assert(advance(&c) == 31u);
+    assert(update(&c, 5u) == 2u);
+    assert(c.count == 2u);
+    assert(c.total == 0x400000009ULL);
+}
+"#,
+            ),
+            (
+                "runner.c",
+                "void test_meter(void); int main(void) { test_meter(); return 0; }",
+            ),
+        ],
+    );
+    run(
+        &dir,
+        "clang",
+        &[
+            "-std=c11",
+            "pkg/meter.c",
+            "pkg/test_meter.c",
+            "runner.c",
+            "-o",
+            "meter",
+        ],
+    );
+    run(&dir, "./meter", &[]);
+    check(SourceLang::C, &dir.join("pkg"), 2, 2, 1);
+}
