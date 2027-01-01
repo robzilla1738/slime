@@ -373,3 +373,83 @@ execution. The largest u64 and floating conversion tests compare native
 output with the Rust VM. General mutable projections in VM calls, generic
 specialization, compile-time field expansion, the full corpus and other
 backend ports, cross-OS proofs and retirement of Rust remain open.
+
+## January 1 follow-up to review of 6866e159
+
+The implementation through `dce088d4` fixes the order-dependent Copy
+decision and the invalid float conversion that returned the original
+submission. The check now resolves the nominal declaration through local
+names, scoped imports and the parent module. Generic parameters shadow
+nominals. The move analysis checks backedges, records exits separately and
+keeps the original owner of a sliced view. Free functions and methods have
+separate lookup. Generic field and variant descriptors now type check
+through nested reflection loops.
+
+The interpreter preserves unsigned values above the signed maximum and
+executes floating arithmetic, comparison and checked conversions. The C
+runtime and emitter gained matching arithmetic, floating rendering and
+conversion checks. The regression programs compare with independently
+specified results, including required diagnostics and traps.
+
+Proof commits `ca978104`, `ec1c186c`, `d679bc80`, `16005e72`, `1bb8b324`,
+`4ef9ffe1` and `d349e08c` preceded their fixes. The original compiler
+failed twelve numeric cases, accepted an unrelated module's Copy marker
+and accepted an unsupported f64 to i8 method. Before the final parent
+lookup and loop fix, a grouped super import incorrectly failed E0403
+and an inner break suppressed E0404 on an outer backedge.
+
+### Focused reproduction
+
+Darwin 27.3.0 arm64, Homebrew clang 23.1.8, Python 3.15.3 and the same
+Rust seed at `34fcce2f`. Run from the repository root with SLIME pointing
+to the seed. Set PREVIOUS to the stage 2 compiler from `6866e159` to
+include the baseline in the sweep. The separate wire package check uses
+a sibling checkout of `574c0a5b`.
+
+```sh
+"$SLIME" check compiler/src/main.slime
+mkdir -p target/z03
+export Z03_WORK=target/z03/final
+SLIMEC_CC="$(command -v clang)" bash compiler/tests/stage_bootstrap.sh >target/z03/bootstrap.log 2>&1
+shasum -a 256 target/z03/bootstrap.log
+export Z03_SLIMEC="$PWD/target/z03/final/s2/slimec"
+python3 -B -m unittest compiler/tests/copy_bounds.py compiler/tests/module_calls.py compiler/tests/checked_access.py compiler/tests/reflection_checks.py
+bash compiler/tests/w4a2_enums_for_checks.sh
+python3 - <<'PY'
+import glob, os, subprocess
+for pattern in ("std/*.slime", "packages/*/src/*.slime", "examples/*.slime"):
+    files = sorted(glob.glob(pattern))
+    for exe in (os.getenv("PREVIOUS"), os.environ["Z03_SLIMEC"]):
+        if exe:
+            failed = [p for p in files if subprocess.run([exe, "check", p], capture_output=True).returncode]
+            print(pattern, len(files) - len(failed), len(files), failed)
+PY
+for f in $(git -C ../jan-ecosystem diff --name-only 68a02adc 574c0a5b | grep '^packages/.*/src/'); do
+    "$Z03_SLIMEC" check "../jan-ecosystem/$f" || exit 1
+done
+```
+
+All 30 focused tests passed in 6.410 s, as did 34 previous enum/loop
+checks, the Rust check, bootstrap controls, differential programs and
+25 generated cases including three traps. Log SHA-256
+`3512d2d461295f4e6e21471d2a74ef7e2a2b205d80eacf45f0ee740246ff3392`.
+The seed build took 6.422 s and self-builds took 2.489 and 2.461 s.
+
+| Stage 2 artifact | 6866e159 bytes | dce088d4 bytes | Stage 2 and 3 SHA-256 |
+| --- | ---: | ---: | --- |
+| C source | 1,216,557 | 1,281,466 | `f0a433402eb2b4508f064b1eb3e77fff69667e7c4a82eb9f054d205fede84b49` |
+| Binary | 457,992 | 475,352 | `e5c28c52883deff57fd66e9d82e9992eafe5799b7be134b67683f4f9d481eb7e` |
+
+The compiler grew by 17,360 bytes. This measurement is open for size
+qualification. Standard-library checks improved from 54/57 to 57/57 and
+package sources from 134/151 to 139/151. All 8 examples continued to
+check and all 10 additional wire package sources checked. No prior
+passing file regressed. These counts cover front-end checks only.
+
+Twelve standalone source files still fail in dataframe, dispatch_live,
+dsp_ring, game_sdk, media, scene_3d and tensor. Some use parent imports
+which need an entry module. The dispatch_live package entry checks.
+General mutable projections, disambiguation of repeated nested module
+names, generic specialization, actual unrolling of reflection loops, full
+corpus execution, other backend ports, cross-OS proof and retirement of
+Rust remain open. This is partial progress on A01, A17 and A41.
