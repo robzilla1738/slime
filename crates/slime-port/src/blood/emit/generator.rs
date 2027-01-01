@@ -66,13 +66,17 @@ impl BloodCtx<'_> {
         if self.lookup_type("_blood_tape").as_deref() != Some("_BloodTape") {
             return None;
         }
+        self.draw_from("_blood_tape", method, args)
+    }
+
+    pub(super) fn draw_from(&mut self, tape: &str, method: &str, args: &[(bool, bool, Expr)]) -> Option<String> {
         Some(match (method, args) {
-            ("below", [width]) => format!("_blood_pick(mut _blood_tape, {})", self.render_expr(&width.2,Some("u64"))),
-            ("range", [lo, hi]) => format!("_blood_uint_span(mut _blood_tape, {}, {})", self.render_expr(&lo.2,Some("u64")), self.render_expr(&hi.2,Some("u64"))),
-            ("bool", []) => "(_blood_pick(mut _blood_tape, 2u64) != 0u64)".into(),
-            ("cursor", []) => "_blood_tape.at".into(),
-            ("reject", []) => "{ _blood_tape.rejected = true }".into(),
-            ("is_rejected", []) => "_blood_tape.rejected".into(),
+            ("below" | "pick", [width]) => format!("_blood_pick(mut {tape}, {})", self.render_expr(&width.2,Some("u64"))),
+            ("range" | "uint_span", [lo, hi]) => format!("_blood_uint_span(mut {tape}, {}, {})", self.render_expr(&lo.2,Some("u64")), self.render_expr(&hi.2,Some("u64"))),
+            ("bool", []) => format!("(_blood_pick(mut {tape}, 2u64) != 0u64)"),
+            ("cursor", []) => format!("{tape}.at"),
+            ("reject", []) => format!("{{ {tape}.rejected = true }}"),
+            ("is_rejected", []) => format!("{tape}.rejected"),
             _ => return None,
         })
     }

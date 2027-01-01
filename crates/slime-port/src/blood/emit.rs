@@ -374,6 +374,7 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
                 "bigint.BigInt" => "BigInt".into(),
                 "buf" => "Vec".to_owned(),
                 "bytes.SpareWriter" => "_BloodSpareWriter".to_owned(),
+                "Tape" if segments.first().is_some_and(|s| s == "std") => "_BloodTape".into(),
                 "rand.Rng" => "_BloodRng".to_owned(),
                 "BitSet" if segments.first().is_some_and(|s| s == "std") => "_BloodBitSet".into(),
                 "Bytes" | "bytes.Bytes" => "Vec<u8>".to_owned(),

@@ -171,6 +171,10 @@ impl BloodCtx<'_> {
                 "popcount" | "alignr" | "load" | "splat" | "swizzle" | "load_slice" | "widen_u8"
                 | "max" | "select" | "from_array",
             ) => Some(format!("_Blood_{}", class.strip_prefix("std.simd.")?)),
+            ("std.tape", "fresh" | "fresh_biased") => Some("_BloodTape".into()),
+            (_, "pick" | "uint_span" | "bool") if self.infer_expr_type(owner).as_deref() == Some("_BloodTape") => {
+                Some(if method == "bool" { "bool" } else { "u64" }.into())
+            }
             ("std.Gen", "below" | "range" | "cursor") => Some("u64".into()),
             ("std.Gen", "bool" | "is_rejected") => Some("bool".into()),
             ("std.rand", "stream_bytes") => Some("Vec<u8>".into()),
@@ -1030,6 +1034,10 @@ impl BloodCtx<'_> {
                     self.render_expr(&src.2, Some("[u8]"))
                 ));
             }
+            ("std.tape", "fresh" | "fresh_biased", [seed]) => {
+                self.declare_type("_BloodTape");
+                return Some(format!("_blood_fresh({}, false, {})",self.render_expr(&seed.2,Some("u64")),method=="fresh_biased"));
+            }
             ("std.Gen", name, args) => return self.render_draw(name, args),
             ("std.rand", "stream_bytes", [seed, count]) => {
                 self.declare_type("_BloodRng");
@@ -1158,6 +1166,10 @@ impl BloodCtx<'_> {
                 "bitmask",
                 [],
             ) => Some(self.render_expr(owner, None)),
+            ("_BloodTape", "pick" | "uint_span" | "bool", _) => {
+                let name = self.render_expr(owner, None);
+                self.draw_from(&name, method, args)
+            }
             ("_BloodRng", "unit" | "unit_f32", []) => {
                 self.declare("next", NEXT);
                 let (shift, ty, scale) = if method == "unit" {
