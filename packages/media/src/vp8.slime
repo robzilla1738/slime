@@ -1,14 +1,14 @@
-//! Pure-Slime RFC 6386 VP8 intra/keyframe decoder for lossy WebP (`VP8 `).
+//! Pure-Slime RFC 6386 VP8 decoder for lossy WebP and IVF video.
 //! Implements the boolean entropy decoder, segmentation & loop-filter headers,
 //! coefficient probability updates, DCT partitions, Y2 Walsh-Hadamard & 4x4 DCT
 //! inverse transforms, 16x16 / 8x8 / all 10 4x4 `B_PRED` intra prediction modes,
 //! simple & normal loop filtering, and BT.601 YUV420 -> RGBA8 conversion.
-//! Strictly bounded by caller-supplied `MediaLimits`; inter-frames are rejected.
+//! Strictly bounded by caller-supplied `MediaLimits`.
 
 use super.common.{
     MediaError, MediaLimits, ImageRgba, media_err,
     checked_add_usize, checked_mul_u64, validate_image_rgba_bytes,
-    read_u24_le, alloc_zeroed_bytes,
+    read_u16_le, read_u24_le, read_u32_le, match_fourcc, alloc_zeroed_bytes,
 }
 
 const DC_QLOOKUP: [i32; 128] = [
@@ -252,6 +252,9 @@ impl Vp8Bool {
             self.pos += 1usize
             return v
         }
+        // One lookahead byte may cross the partition boundary. Count
+        // synthetic reads so a truncated stream cannot decode as zeroes.
+        self.pos += 1usize
         0u32
     }
 
@@ -328,26 +331,25 @@ fn decode_kf_ymode(mut b: Vp8Bool) -> u8 {
     if b.read_bool(KF_YMODE_PROBS[3usize]) == 0u32 { 2u8 } else { 3u8 } // H_PRED | TM_PRED
 }
 
-fn decode_kf_uvmode(mut b: Vp8Bool) -> u8 {
-    if b.read_bool(KF_UV_PROBS[0usize]) == 0u32 { return 0u8 } // DC_PRED
-    if b.read_bool(KF_UV_PROBS[1usize]) == 0u32 { return 1u8 } // V_PRED
-    if b.read_bool(KF_UV_PROBS[2usize]) == 0u32 { return 2u8 } // H_PRED
+fn decode_uvmode(mut b: Vp8Bool, probs: [u8; 3]) -> u8 {
+    if b.read_bool(probs[0usize]) == 0u32 { return 0u8 } // DC_PRED
+    if b.read_bool(probs[1usize]) == 0u32 { return 1u8 } // V_PRED
+    if b.read_bool(probs[2usize]) == 0u32 { return 2u8 } // H_PRED
     3u8 // TM_PRED
 }
 
-fn decode_kf_bmode(mut b: Vp8Bool, above: u8, left: u8) -> u8 {
-    let base = (above.to_usize() * 10usize + left.to_usize()) * 9usize
-    if b.read_bool(KF_BMODE_PROBS[base + 0usize]) == 0u32 { return 0u8 } // B_DC_PRED
-    if b.read_bool(KF_BMODE_PROBS[base + 1usize]) == 0u32 { return 1u8 } // B_TM_PRED
-    if b.read_bool(KF_BMODE_PROBS[base + 2usize]) == 0u32 { return 2u8 } // B_VE_PRED
-    if b.read_bool(KF_BMODE_PROBS[base + 3usize]) == 0u32 {
-        if b.read_bool(KF_BMODE_PROBS[base + 4usize]) == 0u32 { return 3u8 } // B_HE_PRED
-        if b.read_bool(KF_BMODE_PROBS[base + 5usize]) == 0u32 { return 5u8 } // B_RD_PRED
+fn decode_bmode(mut b: Vp8Bool, p: [u8; 9]) -> u8 {
+    if b.read_bool(p[0usize]) == 0u32 { return 0u8 } // B_DC_PRED
+    if b.read_bool(p[1usize]) == 0u32 { return 1u8 } // B_TM_PRED
+    if b.read_bool(p[2usize]) == 0u32 { return 2u8 } // B_VE_PRED
+    if b.read_bool(p[3usize]) == 0u32 {
+        if b.read_bool(p[4usize]) == 0u32 { return 3u8 } // B_HE_PRED
+        if b.read_bool(p[5usize]) == 0u32 { return 5u8 } // B_RD_PRED
         return 6u8 // B_VR_PRED
     }
-    if b.read_bool(KF_BMODE_PROBS[base + 6usize]) == 0u32 { return 4u8 } // B_LD_PRED
-    if b.read_bool(KF_BMODE_PROBS[base + 7usize]) == 0u32 { return 7u8 } // B_VL_PRED
-    if b.read_bool(KF_BMODE_PROBS[base + 8usize]) == 0u32 { return 8u8 } // B_HD_PRED
+    if b.read_bool(p[6usize]) == 0u32 { return 4u8 } // B_LD_PRED
+    if b.read_bool(p[7usize]) == 0u32 { return 7u8 } // B_VL_PRED
+    if b.read_bool(p[8usize]) == 0u32 { return 8u8 } // B_HD_PRED
     9u8 // B_HU_PRED
 }
 
@@ -468,6 +470,11 @@ fn vp8_iwht4x4(mut blk: [i32; 16]) {
     }
 }
 
+// Dequantization can produce 20-bit inputs. Shift before narrowing to i32.
+fn scale_q16(value: i32, factor: i32) -> i32 {
+    ((value.to_i64() * factor.to_i64()) >> 16u32).to_i32()
+}
+
 fn vp8_idct4x4(mut blk: [i32; 16]) {
     let c1 = 20091i32
     let c2 = 35468i32
@@ -480,11 +487,11 @@ fn vp8_idct4x4(mut blk: [i32; 16]) {
         let ip12 = blk[12usize + i]
         let a1 = ip0 + ip8
         let b1 = ip0 - ip8
-        let t1 = (ip4 * c2) >> 16u32
-        let t2 = ip12 + ((ip12 * c1) >> 16u32)
+        let t1 = scale_q16(ip4, c2)
+        let t2 = ip12 + scale_q16(ip12, c1)
         let c_ = t1 - t2
-        let t3 = ip4 + ((ip4 * c1) >> 16u32)
-        let t4 = (ip12 * c2) >> 16u32
+        let t3 = ip4 + scale_q16(ip4, c1)
+        let t4 = scale_q16(ip12, c2)
         let d_ = t3 + t4
         tmp[i] = a1 + d_
         tmp[12usize + i] = a1 - d_
@@ -501,11 +508,11 @@ fn vp8_idct4x4(mut blk: [i32; 16]) {
         let ip3 = tmp[r + 3usize]
         let a1 = ip0 + ip2
         let b1 = ip0 - ip2
-        let t1 = (ip1 * c2) >> 16u32
-        let t2 = ip3 + ((ip3 * c1) >> 16u32)
+        let t1 = scale_q16(ip1, c2)
+        let t2 = ip3 + scale_q16(ip3, c1)
         let c_ = t1 - t2
-        let t3 = ip1 + ((ip1 * c1) >> 16u32)
-        let t4 = (ip3 * c2) >> 16u32
+        let t3 = ip1 + scale_q16(ip1, c1)
+        let t4 = scale_q16(ip3, c2)
         let d_ = t3 + t4
         blk[r] = (a1 + d_ + 4i32) >> 3u32
         blk[r + 3usize] = (a1 - d_ + 4i32) >> 3u32
@@ -807,7 +814,7 @@ fn vp8_filter_edge(mut plane: Vec<u8>, p3: usize, p2: usize, p1: usize, p0: usiz
     }
 }
 
-fn vp8_filter_mb(mut y_plane: Vec<u8>, mut u_plane: Vec<u8>, mut v_plane: Vec<u8>, sy: usize, suv: usize, mbx: usize, mby: usize, simple: bool, level: i32, sharpness: i32, skip_sub: bool) {
+fn vp8_filter_mb(mut y_plane: Vec<u8>, mut u_plane: Vec<u8>, mut v_plane: Vec<u8>, sy: usize, suv: usize, mbx: usize, mby: usize, simple: bool, level: i32, sharpness: i32, skip_sub: bool, key: bool) {
     if level <= 0i32 { return }
     let mut ilim = level
     if sharpness > 0i32 {
@@ -815,11 +822,9 @@ fn vp8_filter_mb(mut y_plane: Vec<u8>, mut u_plane: Vec<u8>, mut v_plane: Vec<u8
         if ilim > 9i32 - sharpness { ilim = 9i32 - sharpness }
     }
     if ilim < 1i32 { ilim = 1i32 }
-    let hev_thr = if level >= 40i32 { 2i32 } else if level >= 15i32 { 1i32 } else { 0i32 }
+    let hev_thr = if !key && level >= 40i32 { 3i32 } else if level >= 40i32 || (!key && level >= 20i32) { 2i32 } else if level >= 15i32 { 1i32 } else { 0i32 }
     let mb_lim = (level + 2i32) * 2i32 + ilim
     let sub_lim = level * 2i32 + ilim
-    let s_mb_lim = level * 2i32 + ilim
-    let s_sub_lim = level * 2i32 + ilim
     let x0 = mbx * 16usize
     let y0 = mby * 16usize
     // Vertical edges (Y)
@@ -827,7 +832,7 @@ fn vp8_filter_mb(mut y_plane: Vec<u8>, mut u_plane: Vec<u8>, mut v_plane: Vec<u8
         let mut r = 0usize
         while r < 16usize {
             let b = (y0 + r) * sy + x0
-            vp8_filter_edge(mut y_plane, b - 4usize, b - 3usize, b - 2usize, b - 1usize, b, b + 1usize, b + 2usize, b + 3usize, simple, if simple { s_mb_lim } else { mb_lim }, ilim, hev_thr, true)
+            vp8_filter_edge(mut y_plane, b - 4usize, b - 3usize, b - 2usize, b - 1usize, b, b + 1usize, b + 2usize, b + 3usize, simple, mb_lim, ilim, hev_thr, true)
             r += 1usize
         }
     }
@@ -838,7 +843,7 @@ fn vp8_filter_mb(mut y_plane: Vec<u8>, mut u_plane: Vec<u8>, mut v_plane: Vec<u8
             let mut r = 0usize
             while r < 16usize {
                 let b = (y0 + r) * sy + ex
-                vp8_filter_edge(mut y_plane, b - 4usize, b - 3usize, b - 2usize, b - 1usize, b, b + 1usize, b + 2usize, b + 3usize, simple, if simple { s_sub_lim } else { sub_lim }, ilim, hev_thr, false)
+                vp8_filter_edge(mut y_plane, b - 4usize, b - 3usize, b - 2usize, b - 1usize, b, b + 1usize, b + 2usize, b + 3usize, simple, sub_lim, ilim, hev_thr, false)
                 r += 1usize
             }
             k += 1usize
@@ -849,7 +854,7 @@ fn vp8_filter_mb(mut y_plane: Vec<u8>, mut u_plane: Vec<u8>, mut v_plane: Vec<u8
         let mut c = 0usize
         while c < 16usize {
             let b = y0 * sy + x0 + c
-            vp8_filter_edge(mut y_plane, b - 4usize * sy, b - 3usize * sy, b - 2usize * sy, b - sy, b, b + sy, b + 2usize * sy, b + 3usize * sy, simple, if simple { s_mb_lim } else { mb_lim }, ilim, hev_thr, true)
+            vp8_filter_edge(mut y_plane, b - 4usize * sy, b - 3usize * sy, b - 2usize * sy, b - sy, b, b + sy, b + 2usize * sy, b + 3usize * sy, simple, mb_lim, ilim, hev_thr, true)
             c += 1usize
         }
     }
@@ -860,7 +865,7 @@ fn vp8_filter_mb(mut y_plane: Vec<u8>, mut u_plane: Vec<u8>, mut v_plane: Vec<u8
             let mut c = 0usize
             while c < 16usize {
                 let b = ey * sy + x0 + c
-                vp8_filter_edge(mut y_plane, b - 4usize * sy, b - 3usize * sy, b - 2usize * sy, b - sy, b, b + sy, b + 2usize * sy, b + 3usize * sy, simple, if simple { s_sub_lim } else { sub_lim }, ilim, hev_thr, false)
+                vp8_filter_edge(mut y_plane, b - 4usize * sy, b - 3usize * sy, b - 2usize * sy, b - sy, b, b + sy, b + 2usize * sy, b + 3usize * sy, simple, sub_lim, ilim, hev_thr, false)
                 c += 1usize
             }
             k += 1usize
@@ -907,43 +912,391 @@ fn vp8_filter_mb(mut y_plane: Vec<u8>, mut u_plane: Vec<u8>, mut v_plane: Vec<u8
     }
 }
 
-/// Decodes an RFC 6386 VP8 intra/keyframe payload into opaque RGBA8 pixels.
-pub fn decode_vp8_keyframe(payload: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
-    if payload.len() < 10usize {
-        return Err(media_err(.Truncated, 0usize, 710u32))
+// RFC 6386 sections 16–18. Vectors are in eighths of a luma sample.
+const MV_UPDATE: [u8; 38] = [
+    237u8,246u8,253u8,253u8,254u8,254u8,254u8,254u8,254u8,
+    254u8,254u8,254u8,254u8,254u8,250u8,250u8,252u8,254u8,254u8,
+    231u8,243u8,245u8,253u8,254u8,254u8,254u8,254u8,254u8,
+    254u8,254u8,254u8,254u8,254u8,251u8,251u8,254u8,254u8,254u8,
+]
+
+@copy
+struct ModeProbs {
+    y: [u8; 4],
+    uv: [u8; 3],
+    mv: [u8; 38],
+}
+
+fn initial_modes() -> ModeProbs {
+    ModeProbs {
+        y: [112u8, 86u8, 140u8, 37u8],
+        uv: [162u8, 101u8, 204u8],
+        mv: [
+            162u8,128u8,225u8,146u8,172u8,147u8,214u8,39u8,156u8,
+            128u8,129u8,132u8,75u8,145u8,178u8,206u8,239u8,254u8,254u8,
+            164u8,128u8,204u8,170u8,119u8,235u8,140u8,230u8,228u8,
+            128u8,130u8,130u8,74u8,148u8,180u8,203u8,236u8,254u8,254u8,
+        ],
     }
-    let tag = payload[0usize].to_u32() | (payload[1usize].to_u32() << 8u32) | (payload[2usize].to_u32() << 16u32)
-    let frame_type = tag & 1u32
-    if frame_type != 0u32 {
-        return Err(media_err(.UnsupportedFeature, 0usize, 711u32))
+}
+
+fn update_modes(mut b: Vp8Bool, mut probs: ModeProbs) {
+    if b.read_flag() != 0u32 {
+        let mut i = 0usize
+        while i < 4usize { probs.y[i] = b.read_literal(8u32).to_u8(); i += 1usize }
     }
-    let first_part_size = (tag >> 5u32).to_usize()
+    if b.read_flag() != 0u32 {
+        let mut i = 0usize
+        while i < 3usize { probs.uv[i] = b.read_literal(8u32).to_u8(); i += 1usize }
+    }
+    let mut i = 0usize
+    while i < 38usize {
+        if b.read_bool(MV_UPDATE[i]) != 0u32 {
+            let p = b.read_literal(7u32)
+            probs.mv[i] = if p == 0u32 { 1u8 } else { (p * 2u32).to_u8() }
+        }
+        i += 1usize
+    }
+}
+
+fn decode_ymode(mut b: Vp8Bool, probs: [u8; 4]) -> u8 {
+    if b.read_bool(probs[0usize]) == 0u32 { return 0u8 }
+    if b.read_bool(probs[1usize]) == 0u32 {
+        return if b.read_bool(probs[2usize]) == 0u32 { 1u8 } else { 2u8 }
+    }
+    if b.read_bool(probs[3usize]) == 0u32 { 3u8 } else { 4u8 }
+}
+
+fn motion_delta(mut b: Vp8Bool, p: [u8; 38], base: usize) -> i32 {
+    let mut mag = 0i32
+    if b.read_bool(p[base]) == 0u32 {
+        let half = b.read_bool(p[base + 2usize]).to_usize()
+        let pair = half * 2usize + b.read_bool(p[base + 3usize + half * 3usize]).to_usize()
+        mag = pair.to_i32() * 2i32 + b.read_bool(p[base + 4usize + half + pair]).to_i32()
+    } else {
+        let mut i = 0usize
+        while i < 3usize {
+            mag += b.read_bool(p[base + 9usize + i]).to_i32() << i.to_u32()
+            i += 1usize
+        }
+        i = 10usize
+        while i > 4usize {
+            i -= 1usize
+            mag += b.read_bool(p[base + 9usize + i]).to_i32() << i.to_u32()
+        }
+        if mag < 16i32 || b.read_bool(p[base + 12usize]) != 0u32 { mag += 8i32 }
+    }
+    if mag != 0i32 && b.read_bool(p[base + 1usize]) != 0u32 { -mag * 2i32 } else { mag * 2i32 }
+}
+
+@copy
+struct Motion {
+    source: usize,
+    mode: usize,
+    x: [i32; 16],
+    y: [i32; 16],
+}
+
+fn no_motion() -> Motion {
+    Motion { source: 0usize, mode: 0usize, x: [0i32; 16], y: [0i32; 16] }
+}
+
+const MODE_CONTEXT: [u8; 24] = [
+    7u8,1u8,1u8,143u8, 14u8,18u8,14u8,107u8,
+    135u8,64u8,57u8,68u8, 60u8,56u8,128u8,65u8,
+    159u8,134u8,128u8,34u8, 234u8,188u8,128u8,28u8,
+]
+
+const SUB_CONTEXT: [u8; 15] = [
+    147u8,136u8,18u8, 106u8,145u8,1u8, 179u8,121u8,1u8, 223u8,1u8,34u8, 208u8,1u8,1u8,
+]
+
+fn split_motion(mut b: Vp8Bool, mut motion: Motion, p: [u8; 38],
+                left: Motion, above: Motion, best_x: i32, best_y: i32) {
+    let mut w = 1usize
+    let mut h = 1usize
+    if b.read_bool(110u8) != 0u32 {
+        w = 2usize
+        h = 2usize
+        if b.read_bool(111u8) != 0u32 {
+            if b.read_bool(150u8) == 0u32 { w = 4usize } else { h = 4usize }
+        }
+    }
+    let mut row = 0usize
+    while row < 4usize {
+        let mut col = 0usize
+        while col < 4usize {
+            let i = row * 4usize + col
+            let lx = if col == 0usize { left.x[i + 3usize] } else { motion.x[i - 1usize] }
+            let ly = if col == 0usize { left.y[i + 3usize] } else { motion.y[i - 1usize] }
+            let ax = if row == 0usize { above.x[i + 12usize] } else { motion.x[i - 4usize] }
+            let ay = if row == 0usize { above.y[i + 12usize] } else { motion.y[i - 4usize] }
+            let ctx = if lx == ax && ly == ay {
+                if lx == 0i32 && ly == 0i32 { 12usize } else { 9usize }
+            } else if ax == 0i32 && ay == 0i32 { 6usize }
+              else if lx == 0i32 && ly == 0i32 { 3usize } else { 0usize }
+            let mut x = lx
+            let mut y = ly
+            if b.read_bool(SUB_CONTEXT[ctx]) != 0u32 {
+                if b.read_bool(SUB_CONTEXT[ctx + 1usize]) == 0u32 {
+                    x = ax
+                    y = ay
+                } else if b.read_bool(SUB_CONTEXT[ctx + 2usize]) == 0u32 {
+                    x = 0i32
+                    y = 0i32
+                } else {
+                    y = best_y + motion_delta(mut b, p, 0usize)
+                    x = best_x + motion_delta(mut b, p, 19usize)
+                }
+            }
+            let mut dy = 0usize
+            while dy < h {
+                let mut dx = 0usize
+                while dx < w {
+                    let j = i + dy * 4usize + dx
+                    motion.x[j] = x
+                    motion.y[j] = y
+                    dx += 1usize
+                }
+                dy += 1usize
+            }
+            col += w
+        }
+        row += h
+    }
+}
+
+fn decode_motion(mut b: Vp8Bool, p: [u8; 38], source: usize, bias: [u32; 4],
+                 above: Motion, left: Motion, diagonal: Motion,
+                 mbx: usize, mby: usize, cols: usize, rows: usize) -> Motion {
+    let mut motion = no_motion()
+    motion.source = source
+    // Count predictors in bitstream order, with the diagonal carrying half weight.
+    let mut count = [0usize; 4]
+    let mut xs = [0i32; 4]
+    let mut ys = [0i32; 4]
+    let mut last = 0usize
+    let mut splits = 0usize
+    let mut k = 0usize
+    while k < 3usize {
+        let prev = if k == 0usize { above } else if k == 1usize { left } else { diagonal }
+        let weight = if k == 2usize { 1usize } else { 2usize }
+        if prev.source != 0usize {
+            if prev.mode == 4usize { splits += weight }
+            let sign = if bias[prev.source] == bias[source] { 1i32 } else { -1i32 }
+            let x = sign * prev.x[15usize]
+            let y = sign * prev.y[15usize]
+            if x == 0i32 && y == 0i32 {
+                count[0usize] += weight
+            } else {
+                if x != xs[last] || y != ys[last] {
+                    last += 1usize
+                    xs[last] = x
+                    ys[last] = y
+                }
+                count[last] += weight
+            }
+        }
+        k += 1usize
+    }
+    if last == 3usize && xs[last] == xs[1usize] && ys[last] == ys[1usize] {
+        count[1usize] += 1usize
+    }
+    count[3usize] = splits
+    let nearest = if count[2usize] > count[1usize] { 2usize } else { 1usize }
+    let near = 3usize - nearest
+    let best = if count[nearest] >= count[0usize] { nearest } else { 0usize }
+    if b.read_bool(MODE_CONTEXT[count[0usize] * 4usize]) == 0u32 { return motion }
+    let mut idx = nearest
+    motion.mode = 1usize
+    if b.read_bool(MODE_CONTEXT[count[nearest] * 4usize + 1usize]) != 0u32 {
+        idx = near
+        motion.mode = 2usize
+        if b.read_bool(MODE_CONTEXT[count[near] * 4usize + 2usize]) != 0u32 {
+            idx = best
+            motion.mode = 3usize + b.read_bool(MODE_CONTEXT[splits * 4usize + 3usize]).to_usize()
+        }
+    }
+    let mut x = clamp_i32(xs[idx], -(mbx.to_i32() + 1i32) * 128i32, (cols - mbx).to_i32() * 128i32)
+    let mut y = clamp_i32(ys[idx], -(mby.to_i32() + 1i32) * 128i32, (rows - mby).to_i32() * 128i32)
+    if motion.mode == 4usize {
+        split_motion(mut b, mut motion, p, left, above, x, y)
+        return motion
+    }
+    if motion.mode == 3usize {
+        y += motion_delta(mut b, p, 0usize)
+        x += motion_delta(mut b, p, 19usize)
+    }
+    k = 0usize
+    while k < 16usize {
+        motion.x[k] = x
+        motion.y[k] = y
+        k += 1usize
+    }
+    motion
+}
+
+const SIX_TAP: [i32; 48] = [
+    0i32,0i32,128i32,0i32,0i32,0i32, 0i32,-6i32,123i32,12i32,-1i32,0i32,
+    2i32,-11i32,108i32,36i32,-8i32,1i32, 0i32,-9i32,93i32,50i32,-6i32,0i32,
+    3i32,-16i32,77i32,77i32,-16i32,3i32, 0i32,-6i32,50i32,93i32,-9i32,0i32,
+    1i32,-8i32,36i32,108i32,-11i32,2i32, 0i32,-1i32,12i32,123i32,-6i32,0i32,
+]
+
+fn tap(phase: usize, k: usize, bilinear: bool) -> i32 {
+    if !bilinear { return SIX_TAP[phase * 6usize + k] }
+    if k == 2usize { 128i32 - phase.to_i32() * 16i32 }
+    else if k == 3usize { phase.to_i32() * 16i32 } else { 0i32 }
+}
+
+fn predict_motion(mut plane: Vec<u8>, src: [u8], stride: usize, x0: usize, y0: usize,
+                  dx: i32, dy: i32, bilinear: bool) {
+    let sx = x0.to_i32() + (dx >> 3u32)
+    let sy = y0.to_i32() + (dy >> 3u32)
+    let fx = (dx & 7i32).to_usize()
+    let fy = (dy & 7i32).to_usize()
+    let xmax = stride.to_i32() - 1i32
+    let ymax = (src.len() / stride).to_i32() - 1i32
+    // Horizontal filtering must round and clip before the vertical pass.
+    let mut tmp = [0i32; 36]
+    let mut r = if fy == 0usize { 2usize } else { 0usize }
+    let end = if fy == 0usize { 6usize } else { 9usize }
+    while r < end {
+        let base = clamp_i32(sy + r.to_i32() - 2i32, 0i32, ymax).to_usize() * stride
+        let mut c = 0usize
+        while c < 4usize {
+            let x = sx + c.to_i32()
+            let mut v = 0i32
+            if fx == 0usize {
+                v = src[base + clamp_i32(x, 0i32, xmax).to_usize()].to_i32()
+            } else {
+                let mut k = 0usize
+                while k < 6usize {
+                    let ix = clamp_i32(x + k.to_i32() - 2i32, 0i32, xmax).to_usize()
+                    v += tap(fx, k, bilinear) * src[base + ix].to_i32()
+                    k += 1usize
+                }
+                v = clamp_i32((v + 64i32) >> 7u32, 0i32, 255i32)
+            }
+            tmp[r * 4usize + c] = v
+            c += 1usize
+        }
+        r += 1usize
+    }
+    r = 0usize
+    while r < 4usize {
+        let mut c = 0usize
+        while c < 4usize {
+            let mut v = tmp[(r + 2usize) * 4usize + c]
+            if fy != 0usize {
+                v = 0i32
+                let mut k = 0usize
+                while k < 6usize {
+                    v += tap(fy, k, bilinear) * tmp[(r + k) * 4usize + c]
+                    k += 1usize
+                }
+                v = (v + 64i32) >> 7u32
+            }
+            plane[(y0 + r) * stride + x0 + c] = clamp_u8(v)
+            c += 1usize
+        }
+        r += 1usize
+    }
+}
+
+fn chroma_delta(mv: [i32; 16], i: usize, version: u32) -> i32 {
+    let total = mv[i] + mv[i + 1usize] + mv[i + 4usize] + mv[i + 5usize]
+    let rounded = if total < 0i32 { -((4i32 - total) / 8i32) } else { (total + 4i32) / 8i32 }
+    if version == 3u32 { rounded & (-8i32) } else { rounded }
+}
+
+struct Planes {
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+}
+
+struct Vp8State {
+    width: u32,
+    height: u32,
+    frames: Vec<Planes>,
+    slots: [usize; 4],
+    coeff: Vec<u8>,
+    modes: ModeProbs,
+    segments: Vec<u8>,
+    absolute: bool,
+    q: [i32; 4],
+    filter: [i32; 4],
+    ref_delta: [i32; 4],
+    mode_delta: [i32; 4],
+}
+
+fn initial_state(width: u32, height: u32) -> Vp8State {
+    let cols = (width.to_usize() + 15usize) / 16usize
+    let rows = (height.to_usize() + 15usize) / 16usize
+    Vp8State {
+        width: width, height: height, frames: Vec.with_capacity(4usize), slots: [0usize; 4],
+        coeff: alloc_zeroed_bytes(1056usize), modes: initial_modes(),
+        segments: alloc_zeroed_bytes(cols * rows), absolute: false,
+        q: [0i32; 4], filter: [0i32; 4], ref_delta: [0i32; 4], mode_delta: [0i32; 4],
+    }
+}
+
+fn check_key(payload: [u8]) -> Result<(u32, u32), MediaError> {
+    if payload.len() < 10usize { return Err(media_err(.Truncated, 0usize, 710u32)) }
+    if payload[0usize] & 1u8 != 0u8 { return Err(media_err(.UnsupportedFeature, 0usize, 711u32)) }
     if payload[3usize] != 0x9du8 || payload[4usize] != 0x01u8 || payload[5usize] != 0x2au8 {
         return Err(media_err(.InvalidMagic, 3usize, 712u32))
     }
-    let width = (payload[6usize].to_u32() | (payload[7usize].to_u32() << 8u32)) & 0x3fffu32
-    let height = (payload[8usize].to_u32() | (payload[9usize].to_u32() << 8u32)) & 0x3fffu32
-    let out_bytes = validate_image_rgba_bytes(width, height, limits, 6usize)?
-    let p0_end = checked_add_usize(10usize, first_part_size, 0usize)?
-    if p0_end > payload.len() || first_part_size == 0usize {
-        return Err(media_err(.Truncated, 10usize, 713u32))
-    }
-    let mut b0 = Vp8Bool.new(payload, 10usize, p0_end)?
-    let _color_space = b0.read_flag()
-    let _clamp_type = b0.read_flag()
+    let width = read_u16_le(payload, 6usize)?.to_u32() & 0x3fffu32
+    let height = read_u16_le(payload, 8usize)?.to_u32() & 0x3fffu32
+    Ok((width, height))
+}
 
+fn decode_picture(payload: [u8], mut state: Vp8State) -> Result<usize, MediaError> {
+    let tag = read_u24_le(payload, 0usize)?
+    let key = tag & 1u32 == 0u32
+    let version = (tag >> 1u32) & 7u32
+    if version > 3u32 { return Err(media_err(.UnsupportedFeature, 0usize, 716u32)) }
+    let width = state.width
+    let height = state.height
+    if key {
+        let (w, h) = check_key(payload)?
+        if w != width || h != height { return Err(media_err(.InvalidDimensions, 6usize, 717u32)) }
+        state.modes = initial_modes()
+        state.absolute = false
+        state.q = [0i32; 4]
+        state.filter = [0i32; 4]
+        state.ref_delta = [0i32; 4]
+        state.mode_delta = [0i32; 4]
+    } else if state.frames.len() == 0usize {
+        return Err(media_err(.InvalidData, 0usize, 718u32))
+    }
+    let start = if key { 10usize } else { 3usize }
+    let first_part_size = (tag >> 5u32).to_usize()
+    let p0_end = checked_add_usize(start, first_part_size, 0usize)?
+    if p0_end > payload.len() || first_part_size == 0usize {
+        return Err(media_err(.Truncated, start, 713u32))
+    }
+    let mut b0 = Vp8Bool.new(payload, start, p0_end)?
+    if key {
+        let _color_space = b0.read_flag()
+        let _clamp_type = b0.read_flag()
+    }
     // Segmentation header (Section 9.3)
     let seg_enabled = b0.read_flag() != 0u32
     let mut seg_update_map = false
-    let mut seg_abs = false
-    let mut seg_q: [i32; 4] = [0i32; 4]
-    let mut seg_lf: [i32; 4] = [0i32; 4]
+    let mut seg_abs = state.absolute
+    let mut seg_q = state.q
+    let mut seg_lf = state.filter
     let mut seg_probs: [u8; 3] = [255u8; 3]
     if seg_enabled {
         seg_update_map = b0.read_flag() != 0u32
         let update_data = b0.read_flag() != 0u32
         if update_data {
             seg_abs = b0.read_flag() != 0u32
+            seg_q = [0i32; 4]
+            seg_lf = [0i32; 4]
             let mut s = 0usize
             while s < 4usize {
                 if b0.read_flag() != 0u32 { seg_q[s] = b0.read_signed_literal(7u32) }
@@ -964,13 +1317,17 @@ pub fn decode_vp8_keyframe(payload: [u8], limits: MediaLimits) -> Result<ImageRg
         }
     }
 
+    state.absolute = seg_abs
+    state.q = seg_q
+    state.filter = seg_lf
+
     // Loop filter header (Section 9.4)
     let lf_simple = b0.read_flag() != 0u32
     let lf_level = b0.read_literal(6u32).to_i32()
     let lf_sharpness = b0.read_literal(3u32).to_i32()
     let mut lf_delta_en = b0.read_flag() != 0u32
-    let mut ref_delta: [i32; 4] = [0i32; 4]
-    let mut mode_delta: [i32; 4] = [0i32; 4]
+    let mut ref_delta = state.ref_delta
+    let mut mode_delta = state.mode_delta
     if lf_delta_en {
         if b0.read_flag() != 0u32 {
             let mut i = 0usize
@@ -987,6 +1344,9 @@ pub fn decode_vp8_keyframe(payload: [u8], limits: MediaLimits) -> Result<ImageRg
     } else {
         lf_delta_en = false
     }
+
+    state.ref_delta = ref_delta
+    state.mode_delta = mode_delta
 
     // Token partitions (Section 9.5)
     let log2_parts = b0.read_literal(2u32)
@@ -1044,21 +1404,49 @@ pub fn decode_vp8_keyframe(payload: [u8], limits: MediaLimits) -> Result<ImageRg
         s += 1usize
     }
 
-    let _refresh_entropy = b0.read_flag()
+    let refresh_golden = key || b0.read_flag() != 0u32
+    let refresh_alt = key || b0.read_flag() != 0u32
+    let copy_golden = if refresh_golden { 0u32 } else { b0.read_literal(2u32) }
+    let copy_alt = if refresh_alt { 0u32 } else { b0.read_literal(2u32) }
+    if copy_golden == 3u32 || copy_alt == 3u32 {
+        return Err(media_err(.InvalidData, start, 719u32))
+    }
+    let mut bias = [0u32; 4]
+    if !key {
+        bias[2usize] = b0.read_flag()
+        bias[3usize] = b0.read_flag()
+    }
+    let refresh_entropy = b0.read_flag() != 0u32
+    let refresh_last = key || b0.read_flag() != 0u32
+
 
     // Coefficient probabilities (Section 9.9 / 13.4)
     let mut coeff_probs: Vec<u8> = Vec.with_capacity(1056usize)
     let mut ci = 0usize
     while ci < 1056usize {
+        if key { state.coeff[ci] = DEFAULT_COEFF_PROBS[ci] }
         if b0.read_bool(COEFF_UPDATE_PROBS[ci]) != 0u32 {
             coeff_probs.push(b0.read_literal(8u32).to_u8())
         } else {
-            coeff_probs.push(DEFAULT_COEFF_PROBS[ci])
+            coeff_probs.push(state.coeff[ci])
         }
+        if refresh_entropy { state.coeff[ci] = coeff_probs[ci] }
         ci += 1usize
     }
     let mb_no_skip_coeff = b0.read_flag() != 0u32
     let prob_skip_false = if mb_no_skip_coeff { b0.read_literal(8u32).to_u8() } else { 0u8 }
+
+    let mut modes = state.modes
+    let mut prob_intra = 0u8
+    let mut prob_last = 0u8
+    let mut prob_golden = 0u8
+    if !key {
+        prob_intra = b0.read_literal(8u32).to_u8()
+        prob_last = b0.read_literal(8u32).to_u8()
+        prob_golden = b0.read_literal(8u32).to_u8()
+        update_modes(mut b0, mut modes)
+        if refresh_entropy { state.modes = modes }
+    }
 
     // Allocate planes
     let mb_cols = (width.to_usize() + 15usize) / 16usize
@@ -1080,8 +1468,12 @@ pub fn decode_vp8_keyframe(payload: [u8], limits: MediaLimits) -> Result<ImageRg
     let mut mb_lf_levels: Vec<i32> = Vec.with_capacity(mb_cols * mb_rows)
     let mut mb_skip_sub: Vec<bool> = Vec.with_capacity(mb_cols * mb_rows)
 
+    let mut prior: Vec<Motion> = Vec.with_capacity(mb_cols)
+    while prior.len() < mb_cols { prior.push(no_motion()) }
     let mut mby = 0usize
     while mby < mb_rows {
+        let mut diagonal = no_motion()
+        let mut left = no_motion()
         let mut bmode_left: [u8; 4] = [0u8; 4]
         let mut nz_y_left: [u8; 4] = [0u8; 4]
         let mut nz_y2_left = 0u8
@@ -1090,7 +1482,8 @@ pub fn decode_vp8_keyframe(payload: [u8], limits: MediaLimits) -> Result<ImageRg
         let part_idx = mby % num_parts
         let mut mbx = 0usize
         while mbx < mb_cols {
-            let mut seg_id = 0usize
+            let mi = mby * mb_cols + mbx
+            let mut seg_id = if key { 0usize } else { state.segments[mi].to_usize() }
             if seg_enabled && seg_update_map {
                 if b0.read_bool(seg_probs[0usize]) == 0u32 {
                     seg_id = if b0.read_bool(seg_probs[1usize]) == 0u32 { 0usize } else { 1usize }
@@ -1098,8 +1491,26 @@ pub fn decode_vp8_keyframe(payload: [u8], limits: MediaLimits) -> Result<ImageRg
                     seg_id = if b0.read_bool(seg_probs[2usize]) == 0u32 { 2usize } else { 3usize }
                 }
             }
+            state.segments[mi] = seg_id.to_u8()
             let skip = if mb_no_skip_coeff { b0.read_bool(prob_skip_false) != 0u32 } else { false }
-            let y_mode = decode_kf_ymode(mut b0)
+            let mut motion = no_motion()
+            let mut y_mode = 0u8
+            if key {
+                y_mode = decode_kf_ymode(mut b0)
+            } else if b0.read_bool(prob_intra) == 0u32 {
+                y_mode = decode_ymode(mut b0, modes.y)
+            } else {
+                let source = if b0.read_bool(prob_last) == 0u32 { 1usize }
+                    else if b0.read_bool(prob_golden) == 0u32 { 2usize } else { 3usize }
+                motion = decode_motion(mut b0, modes.mv, source, bias, prior[mbx], left, diagonal,
+                                       mbx, mby, mb_cols, mb_rows)
+            }
+            diagonal = prior[mbx]
+            prior[mbx] = motion
+            left = motion
+            let inter = motion.source != 0usize
+            let has_y2 = y_mode != 4u8 && motion.mode != 4usize
+
             let mut sub_modes: [u8; 16] = [0u8; 16]
             if y_mode == 4u8 {
                 let mut by = 0usize
@@ -1108,7 +1519,13 @@ pub fn decode_vp8_keyframe(payload: [u8], limits: MediaLimits) -> Result<ImageRg
                     while bx < 4usize {
                         let ab = bmode_above[mbx * 4usize + bx]
                         let lf = bmode_left[by]
-                        let bm = decode_kf_bmode(mut b0, ab, lf)
+                        let mut bp = [120u8, 90u8, 79u8, 133u8, 87u8, 85u8, 80u8, 111u8, 151u8]
+                        if key {
+                            let base = (ab.to_usize() * 10usize + lf.to_usize()) * 9usize
+                            let mut j = 0usize
+                            while j < 9usize { bp[j] = KF_BMODE_PROBS[base + j]; j += 1usize }
+                        }
+                        let bm = decode_bmode(mut b0, bp)
                         sub_modes[by * 4usize + bx] = bm
                         bmode_above[mbx * 4usize + bx] = bm
                         bmode_left[by] = bm
@@ -1125,31 +1542,56 @@ pub fn decode_vp8_keyframe(payload: [u8], limits: MediaLimits) -> Result<ImageRg
                     k += 1usize
                 }
             }
-            let uv_mode = decode_kf_uvmode(mut b0)
+            let uv_mode = if inter { 0u8 } else if key {
+                decode_uvmode(mut b0, KF_UV_PROBS)
+            } else { decode_uvmode(mut b0, modes.uv) }
 
             let mut base_lf = lf_level
             if seg_enabled {
                 base_lf = if seg_abs { seg_lf[seg_id] } else { lf_level + seg_lf[seg_id] }
             }
             if lf_delta_en {
-                base_lf += ref_delta[0usize]
+                base_lf += ref_delta[motion.source]
+                if inter {
+                    let delta = if motion.mode == 0usize { 1usize } else if motion.mode == 4usize { 3usize } else { 2usize }
+                    base_lf += mode_delta[delta]
+                }
                 if y_mode == 4u8 { base_lf += mode_delta[0usize] }
             }
             mb_lf_levels.push(clamp_i32(base_lf, 0i32, 63i32))
-            mb_skip_sub.push(skip && y_mode != 4u8)
+            mb_skip_sub.push(skip && has_y2)
 
             let x0 = mbx * 16usize
             let y0 = mby * 16usize
-            if y_mode != 4u8 {
-                predict_16x16(mut y_plane, sy, x0, y0, y_mode)
+            if inter {
+                let slot = state.slots[motion.source]
+                let mut k = 0usize
+                while k < 16usize {
+                    predict_motion(mut y_plane, state.frames[slot].y.as_slice(), sy,
+                                   x0 + (k % 4usize) * 4usize, y0 + (k / 4usize) * 4usize,
+                                   motion.x[k], motion.y[k], version != 0u32)
+                    k += 1usize
+                }
+                k = 0usize
+                while k < 4usize {
+                    let i = (k / 2usize) * 8usize + (k % 2usize) * 2usize
+                    let dx = chroma_delta(motion.x, i, version)
+                    let dy = chroma_delta(motion.y, i, version)
+                    let cx = mbx * 8usize + (k % 2usize) * 4usize
+                    let cy = mby * 8usize + (k / 2usize) * 4usize
+                    predict_motion(mut u_plane, state.frames[slot].u.as_slice(), suv, cx, cy, dx, dy, version != 0u32)
+                    predict_motion(mut v_plane, state.frames[slot].v.as_slice(), suv, cx, cy, dx, dy, version != 0u32)
+                    k += 1usize
+                }
+            } else {
+                if y_mode != 4u8 { predict_16x16(mut y_plane, sy, x0, y0, y_mode) }
+                predict_8x8(mut u_plane, suv, mbx * 8usize, mby * 8usize, uv_mode)
+                predict_8x8(mut v_plane, suv, mbx * 8usize, mby * 8usize, uv_mode)
             }
-            predict_8x8(mut u_plane, suv, mbx * 8usize, mby * 8usize, uv_mode)
-            predict_8x8(mut v_plane, suv, mbx * 8usize, mby * 8usize, uv_mode)
-
             let mut y2_blk: [i32; 16] = [0i32; 16]
             let mut has_y_nz = false
             if skip {
-                if y_mode != 4u8 {
+                if has_y2 {
                     nz_y2_above[mbx] = 0u8
                     nz_y2_left = 0u8
                 }
@@ -1170,7 +1612,7 @@ pub fn decode_vp8_keyframe(payload: [u8], limits: MediaLimits) -> Result<ImageRg
                     }
                 }
             } else {
-                if y_mode != 4u8 {
+                if has_y2 {
                     let pctx = nz_y2_above[mbx].to_usize() + nz_y2_left.to_usize()
                     let nz2 = decode_block_coeffs(mut part_dec[part_idx], coeff_probs.as_slice(), 1usize, 0usize, q_y2_dc[seg_id], q_y2_ac[seg_id], pctx, mut y2_blk)
                     let f = if nz2 { 1u8 } else { 0u8 }
@@ -1184,9 +1626,9 @@ pub fn decode_vp8_keyframe(payload: [u8], limits: MediaLimits) -> Result<ImageRg
                     while bx < 4usize {
                         let bi = by * 4usize + bx
                         let mut blk: [i32; 16] = [0i32; 16]
-                        let first = if y_mode == 4u8 { 0usize } else { 1usize }
-                        let pt = if y_mode == 4u8 { 3usize } else { 0usize }
-                        if y_mode != 4u8 { blk[0usize] = y2_blk[bi] }
+                        let first = if !has_y2 { 0usize } else { 1usize }
+                        let pt = if !has_y2 { 3usize } else { 0usize }
+                        if has_y2 { blk[0usize] = y2_blk[bi] }
                         let pctx = nz_y_above[mbx * 4usize + bx].to_usize() + nz_y_left[by].to_usize()
                         let nz = decode_block_coeffs(mut part_dec[part_idx], coeff_probs.as_slice(), pt, first, q_y_dc[seg_id], q_y_ac[seg_id], pctx, mut blk)
                         let f = if nz { 1u8 } else { 0u8 }
@@ -1244,7 +1686,7 @@ pub fn decode_vp8_keyframe(payload: [u8], limits: MediaLimits) -> Result<ImageRg
                     }
                     by += 1usize
                 }
-                if !has_y_nz && y_mode != 4u8 {
+                if !has_y_nz && has_y2 {
                     let li = mb_skip_sub.len() - 1usize
                     mb_skip_sub[li] = true
                 }
@@ -1254,6 +1696,17 @@ pub fn decode_vp8_keyframe(payload: [u8], limits: MediaLimits) -> Result<ImageRg
         mby += 1usize
     }
 
+    if b0.pos > b0.end + 1usize {
+        return Err(media_err(.Truncated, p0_end, 731u32))
+    }
+    pi = 0usize
+    while pi < num_parts {
+        if part_dec[pi].pos > part_dec[pi].end + 1usize {
+            return Err(media_err(.Truncated, part_data_start, 732u32))
+        }
+        pi += 1usize
+    }
+
     // Loop filter pass (Section 15)
     mby = 0usize
     while mby < mb_rows {
@@ -1261,13 +1714,43 @@ pub fn decode_vp8_keyframe(payload: [u8], limits: MediaLimits) -> Result<ImageRg
         while mbx < mb_cols {
             let mi = mby * mb_cols + mbx
             let lvl = mb_lf_levels[mi]
-            if lvl > 0i32 {
-                vp8_filter_mb(mut y_plane, mut u_plane, mut v_plane, sy, suv, mbx, mby, lf_simple, lvl, lf_sharpness, mb_skip_sub[mi])
+            if lf_level > 0i32 && lvl > 0i32 {
+                vp8_filter_mb(mut y_plane, mut u_plane, mut v_plane, sy, suv, mbx, mby, lf_simple, lvl, lf_sharpness, mb_skip_sub[mi], key)
             }
             mbx += 1usize
         }
         mby += 1usize
     }
+
+    // Three logical references share up to four physical frame buffers.
+    let mut slot = 0usize
+    if !key {
+        while slot == state.slots[1usize] || slot == state.slots[2usize] || slot == state.slots[3usize] {
+            slot += 1usize
+        }
+    }
+    let planes = Planes { y: y_plane, u: u_plane, v: v_plane }
+    if slot == state.frames.len() { state.frames.push(planes) }
+    else { state.frames[slot] = planes }
+    if copy_alt == 1u32 { state.slots[3usize] = state.slots[1usize] }
+    if copy_alt == 2u32 { state.slots[3usize] = state.slots[2usize] }
+    if copy_golden == 1u32 { state.slots[2usize] = state.slots[1usize] }
+    if copy_golden == 2u32 { state.slots[2usize] = state.slots[3usize] }
+    if refresh_alt { state.slots[3usize] = slot }
+    if refresh_golden { state.slots[2usize] = slot }
+    if refresh_last { state.slots[1usize] = slot }
+    Ok(slot)
+}
+
+/// Decodes an RFC 6386 VP8 intra/keyframe payload into opaque RGBA8 pixels.
+pub fn decode_vp8_keyframe(payload: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
+    if payload.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 720u32)) }
+    let (width, height) = check_key(payload)?
+    let out_bytes = validate_image_rgba_bytes(width, height, limits, 6usize)?
+    let mut state = initial_state(width, height)
+    let slot = decode_picture(payload, mut state)?
+    let sy = ((width.to_usize() + 15usize) / 16usize) * 16usize
+    let suv = sy / 2usize
 
     // BT.601 limited-range YUV420 -> RGBA8
     let w = width.to_usize()
@@ -1279,9 +1762,9 @@ pub fn decode_vp8_keyframe(payload: [u8], limits: MediaLimits) -> Result<ImageRg
         let mut px = 0usize
         while px < w {
             let uvx = px >> 1u32
-            let yv = y_plane[py * sy + px].to_i32() - 16i32
-            let uv = u_plane[uvy * suv + uvx].to_i32() - 128i32
-            let vv = v_plane[uvy * suv + uvx].to_i32() - 128i32
+            let yv = state.frames[slot].y[py * sy + px].to_i32() - 16i32
+            let uv = state.frames[slot].u[uvy * suv + uvx].to_i32() - 128i32
+            let vv = state.frames[slot].v[uvy * suv + uvx].to_i32() - 128i32
             let c = 298i32 * yv
             rgba.push(clamp_u8((c + 409i32 * vv + 128i32) >> 8u32))
             rgba.push(clamp_u8((c - 100i32 * uv - 208i32 * vv + 128i32) >> 8u32))
@@ -1292,4 +1775,133 @@ pub fn decode_vp8_keyframe(payload: [u8], limits: MediaLimits) -> Result<ImageRg
         py += 1usize
     }
     Ok(ImageRgba { width: width, height: height, pixels: rgba })
+}
+
+/// Visible frames in display order, each a tightly packed Y, U, V triple (I420).
+pub struct Vp8Video {
+    pub width: u32,
+    pub height: u32,
+    pub frame_count: usize,
+    pub pixels: Vec<u8>,
+}
+
+fn append_plane(mut pixels: Vec<u8>, src: [u8], stride: usize, width: usize, height: usize) {
+    let mut row = 0usize
+    while row < height {
+        let mut col = 0usize
+        while col < width {
+            pixels.push(src[row * stride + col])
+            col += 1usize
+        }
+        row += 1usize
+    }
+}
+
+/// A VP8 payload in a bounded input buffer. Offsets exclude container metadata.
+@copy
+pub struct Vp8Packet {
+    pub start: usize,
+    pub end: usize,
+    pub invisible: bool,
+}
+
+/// Decode one fixed-resolution track. Packet offsets must be in decoding
+/// order and non-overlapping. Hidden pictures update the same reference state.
+pub fn decode_vp8_packets(data: [u8], packets: [Vp8Packet], width: u32, height: u32,
+                          limits: MediaLimits) -> Result<Vp8Video, MediaError> {
+    if data.len() > limits.max_input_bytes || packets.len() > limits.max_frames ||
+       packets.len() > limits.max_chunks {
+        return Err(media_err(.LimitExceeded, 0usize, 720u32))
+    }
+    if width == 0u32 || height == 0u32 || width > 16383u32 || height > 16383u32 {
+        return Err(media_err(.InvalidDimensions, 0usize, 725u32))
+    }
+    let area = width.to_u64() * height.to_u64()
+    if width > limits.max_width || height > limits.max_height || area > limits.max_pixels {
+        return Err(media_err(.LimitExceeded, 0usize, 726u32))
+    }
+    let w = width.to_usize()
+    let h = height.to_usize()
+    let cw = (w + 1usize) / 2usize
+    let ch = (h + 1usize) / 2usize
+    let frame_size = w * h + 2usize * cw * ch
+    let sy = ((w + 15usize) / 16usize) * 16usize
+    let mut visible = 0usize
+    let mut pos = 0usize
+    let mut i = 0usize
+    while i < packets.len() {
+        let packet = packets[i]
+        if packet.start < pos || packet.end > data.len() || packet.end.saturating_sub(packet.start) < 3usize {
+            return Err(media_err(.InvalidData, packet.start, 728u32))
+        }
+        if !packet.invisible && data[packet.start] & 16u8 != 0u8 { visible += 1usize }
+        pos = packet.end
+        i += 1usize
+    }
+    if visible == 0usize { return Err(media_err(.InvalidData, pos, 730u32)) }
+    if visible > limits.max_output_bytes / frame_size {
+        return Err(media_err(.LimitExceeded, pos, 729u32))
+    }
+    let mut state = initial_state(width, height)
+    let mut pixels: Vec<u8> = Vec.with_capacity(visible * frame_size)
+    i = 0usize
+    while i < packets.len() {
+        let packet = packets[i]
+        let slot = decode_picture(data[packet.start..packet.end], mut state)?
+        if !packet.invisible && data[packet.start] & 16u8 != 0u8 {
+            append_plane(mut pixels, state.frames[slot].y.as_slice(), sy, w, h)
+            append_plane(mut pixels, state.frames[slot].u.as_slice(), sy / 2usize, cw, ch)
+            append_plane(mut pixels, state.frames[slot].v.as_slice(), sy / 2usize, cw, ch)
+        }
+        i += 1usize
+    }
+    Ok(Vp8Video { width: width, height: height, frame_count: visible, pixels: pixels })
+}
+
+/// Decodes fixed-resolution VP8 video in an IVF stream. Hidden prediction
+/// frames update the reference buffers but are not returned to the caller.
+pub fn decode_vp8_ivf(data: [u8], limits: MediaLimits) -> Result<Vp8Video, MediaError> {
+    if data.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 720u32)) }
+    if data.len() < 32usize { return Err(media_err(.Truncated, 0usize, 721u32)) }
+    if !match_fourcc(data, 0usize, 68u8, 75u8, 73u8, 70u8) {
+        return Err(media_err(.InvalidMagic, 0usize, 722u32))
+    }
+    if read_u16_le(data, 4usize)? != 0u16 || read_u16_le(data, 6usize)? != 32u16 {
+        return Err(media_err(.InvalidHeader, 4usize, 723u32))
+    }
+    if !match_fourcc(data, 8usize, 86u8, 80u8, 56u8, 48u8) {
+        return Err(media_err(.UnsupportedCodec, 8usize, 724u32))
+    }
+    let width = read_u16_le(data, 12usize)?.to_u32()
+    let height = read_u16_le(data, 14usize)?.to_u32()
+    let expected = read_u32_le(data, 24usize)?.to_usize()
+    let mut packets: Vec<Vp8Packet> = Vec.new()
+    let mut pos = 32usize
+    while pos < data.len() {
+        if packets.len() >= limits.max_frames || packets.len() >= limits.max_chunks {
+            return Err(media_err(.LimitExceeded, pos, 727u32))
+        }
+        let n = read_u32_le(data, pos)?.to_usize()
+        pos = checked_add_usize(pos, 12usize, pos)?
+        let end = checked_add_usize(pos, n, pos)?
+        if end > data.len() || n < 3usize { return Err(media_err(.Truncated, pos, 728u32)) }
+        packets.push(Vp8Packet { start: pos, end: end, invisible: false })
+        pos = end
+    }
+    // IVF counts encoded packets, including hidden prediction frames.
+    if expected != 0usize && expected != 4294967295usize && packets.len() != expected {
+        return Err(media_err(.InvalidData, pos, 730u32))
+    }
+    decode_vp8_packets(data, packets.as_slice(), width, height, limits)
+}
+
+test "VP8 inverse transform preserves the high bits of a dequantized coefficient" {
+    // A single 2^16 coefficient cancels the fixed-point denominator exactly.
+    let mut block = [0i32; 16]
+    block[4usize] = 65536i32
+    vp8_idct4x4(mut block)
+    assert block[0usize] == 10703i32
+    assert block[4usize] == 4434i32
+    assert block[8usize] == -4433i32
+    assert block[12usize] == -10703i32
 }
