@@ -8,6 +8,7 @@
 //! every read, so the interpreter has plain value semantics. Any MIR the VM
 //! cannot execute fails with an explicit error instead of a silent default.
 
+use crate.check.{math_arity}
 use crate.token.{Diag, diag_new, strip_underscores}
 use crate.mir.{
     MStmtKind, MirFunc, MirModule, MirOp, MirRval, OpKind, RvalKind, TermKind,
@@ -166,16 +167,14 @@ fn find_func(m: MirModule, name: str, current: str) -> Option<usize> {
     let leaf = last_segment(name)
     let qualified = leaf.len() < name.len()
     let module_name = if qualified { name[0usize..name.len() - leaf.len() - 1usize] } else { current }
-    let mut other: Option<usize> = None
     let mut i = 0usize
     while i < m.funcs.len() {
         if m.funcs[i].name.as_str() == leaf {
             if m.funcs[i].mod_name.as_str() == module_name { return Some(i) }
-            if !qualified && match other { None => true, Some(_) => false } { other = Some(i) }
         }
         i += 1usize
     }
-    other
+    None
 }
 
 fn check_int_bounds(ty: str, val: i64, op_name: str) -> Option<String> {
@@ -459,6 +458,108 @@ fn float_binary(op: u32, a: Val, b: Val) -> (bool, Val, String) {
         return (false, val_unit(), String.from("unsupported float operation"))
     }
     (true, result, String.new())
+}
+
+fn eval_math(name: str, args: [Val], ty: str) -> (bool, Val, String) {
+    let arity = math_arity(name)
+    if arity == 0u32 { return (false, val_unit(), vm_err("unknown VM function", name)) }
+    if name == "abs" && args.len() == 1usize {
+        match args[0usize].kind {
+            .UInt => return (true, clone_val(args[0usize]), String.new()),
+            .Int => {
+                let n = args[0usize].i
+                if n == -9223372036854775807i64 - 1i64 {
+                    return (false, val_unit(), String.from("i64 abs overflow"))
+                }
+                let magnitude = if n < 0i64 { -n } else { n }
+                match check_int_bounds(ty, magnitude, "abs") {
+                    Some(msg) => return (false, val_unit(), msg),
+                    None => return (true, val_int(magnitude), String.new()),
+                }
+            }
+            _ => {}
+        }
+    }
+    if args.len() != arity.to_usize() || !is_float_value(args[0usize]) ||
+       (arity == 2u32 && !is_float_value(args[1usize])) {
+        return (false, val_unit(), vm_err("expected scalar float operands", name))
+    }
+    let x = args[0usize].f
+    let y = if arity == 2u32 { args[1usize].f } else { 0.0f64 }
+    let single = match args[0usize].kind { .F32 => true, _ => false }
+    if name == "abs" {
+        let out = if single { val_f32(abs(x.to_f32())) } else { val_f64(abs(x)) }
+        return (true, out, String.new())
+    }
+    if name == "sin" {
+        let out = if single { val_f32(sin(x.to_f32())) } else { val_f64(sin(x)) }
+        return (true, out, String.new())
+    }
+    if name == "cos" {
+        let out = if single { val_f32(cos(x.to_f32())) } else { val_f64(cos(x)) }
+        return (true, out, String.new())
+    }
+    if name == "tan" {
+        let out = if single { val_f32(tan(x.to_f32())) } else { val_f64(tan(x)) }
+        return (true, out, String.new())
+    }
+    if name == "asin" {
+        let out = if single { val_f32(asin(x.to_f32())) } else { val_f64(asin(x)) }
+        return (true, out, String.new())
+    }
+    if name == "acos" {
+        let out = if single { val_f32(acos(x.to_f32())) } else { val_f64(acos(x)) }
+        return (true, out, String.new())
+    }
+    if name == "atan" {
+        let out = if single { val_f32(atan(x.to_f32())) } else { val_f64(atan(x)) }
+        return (true, out, String.new())
+    }
+    if name == "log" {
+        let out = if single { val_f32(log(x.to_f32())) } else { val_f64(log(x)) }
+        return (true, out, String.new())
+    }
+    if name == "log2" {
+        let out = if single { val_f32(log2(x.to_f32())) } else { val_f64(log2(x)) }
+        return (true, out, String.new())
+    }
+    if name == "exp" {
+        let out = if single { val_f32(exp(x.to_f32())) } else { val_f64(exp(x)) }
+        return (true, out, String.new())
+    }
+    if name == "exp2" {
+        let out = if single { val_f32(exp2(x.to_f32())) } else { val_f64(exp2(x)) }
+        return (true, out, String.new())
+    }
+    if name == "floor" {
+        let out = if single { val_f32(floor(x.to_f32())) } else { val_f64(floor(x)) }
+        return (true, out, String.new())
+    }
+    if name == "ceil" {
+        let out = if single { val_f32(ceil(x.to_f32())) } else { val_f64(ceil(x)) }
+        return (true, out, String.new())
+    }
+    if name == "round" {
+        let out = if single { val_f32(round(x.to_f32())) } else { val_f64(round(x)) }
+        return (true, out, String.new())
+    }
+    if name == "sqrt" {
+        let out = if single { val_f32(sqrt(x.to_f32())) } else { val_f64(sqrt(x)) }
+        return (true, out, String.new())
+    }
+    if name == "atan2" {
+        let out = if single { val_f32(atan2(x.to_f32(), y.to_f32())) } else { val_f64(atan2(x, y)) }
+        return (true, out, String.new())
+    }
+    if name == "hypot" {
+        let out = if single { val_f32(hypot(x.to_f32(), y.to_f32())) } else { val_f64(hypot(x, y)) }
+        return (true, out, String.new())
+    }
+    if name == "pow" {
+        let out = if single { val_f32(pow(x.to_f32(), y.to_f32())) } else { val_f64(pow(x, y)) }
+        return (true, out, String.new())
+    }
+    return (false, val_unit(), vm_err("unimplemented math function", name))
 }
 
 fn unsigned_binary(op: u32, x: u64, y: u64) -> (bool, Val, String) {
@@ -814,7 +915,9 @@ fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, de
                                         out_v = rv
                                     }
                                     None => {
-                                        return (false, val_unit(), vm_err("unknown VM function", cname))
+                                        let (ok, result, err) = eval_math(cname, cargs.as_slice(), m.funcs[fi].locals[dst].ty.as_str())
+                                        if !ok { return (false, val_unit(), err) }
+                                        out_v = result
                                     }
                                 }
                             }

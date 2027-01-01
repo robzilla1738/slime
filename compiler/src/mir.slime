@@ -919,17 +919,18 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                 arg_modes_l.push(am)
                 i += 1usize
             }
-            let callee_name = match dispatch(checked.instances, c.active, off + eu) {
+            let leaf = match dispatch(checked.instances, c.active, off + eu) {
                 Some(id) => instance_label(checked, id),
-                None => match imported_module(checked, off + eu) {
-                    Some(module) => {
-                        let mut path = module
-                        path.push_str(".")
-                        path.push_str(callee_to_name(ast, ea).as_str())
-                        path
-                    }
-                    None => callee_to_name(ast, ea),
-                },
+                None => callee_to_name(ast, ea),
+            }
+            let callee_name = match imported_module(checked, off + eu) {
+                Some(module) => {
+                    let mut path = module
+                    path.push_str(".")
+                    path.push_str(leaf.as_str())
+                    path
+                }
+                None => leaf,
             }
             let os = c.f.ops.len().to_u32()
             let ms = c.f.arg_modes.len().to_u32()
@@ -1018,10 +1019,13 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             let mut has_self = true
             match receiver_call(checked, off + eu) {
                 Some(site) => {
-                    target = match dispatch(checked.instances, c.active, off + eu) {
+                    target = checked.receivers[site].module_name.clone()
+                    target.push_str(".")
+                    let leaf = match dispatch(checked.instances, c.active, off + eu) {
                         Some(id) => instance_label(checked, id),
                         None => checked.receivers[site].name.clone(),
                     }
+                    target.push_str(leaf.as_str())
                     mode = checked.receivers[site].mode
                     has_self = checked.receivers[site].has_self
                 }

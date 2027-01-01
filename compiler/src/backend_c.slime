@@ -13,7 +13,10 @@ use crate.ast.{
 }
 use crate.resolve.{ResolvedProgram}
 use crate.mir.{lower_assign_op_to_bin}
-use crate.check.{CheckResult, base_type_head, generic_inner, imported_module, receiver_call, is_float_ty, is_int_ty, slice_type, ty_to_str}
+use crate.check.{
+    CheckResult, base_type_head, generic_inner, imported_module, is_float_ty, is_int_ty,
+    math_arity, receiver_call, slice_type, ty_to_str,
+}
 
 struct GenReg {
     records: Vec<String>,
@@ -430,6 +433,9 @@ fn find_module_fn(cg: Cg, name: str, owner: str, module_name: str) -> Option<usi
 }
 
 fn find_fn_sig(cg: Cg, name: str, owner: str) -> Option<usize> {
+    // Imports are resolved by specialized_signature. Only methods can
+    // belong to a type implemented outside the current module.
+    if owner.len() == 0usize { return find_module_fn(cg, name, owner, cg.cur_mod.as_str()) }
     match find_module_fn(cg, name, owner, cg.cur_mod.as_str()) {
         Some(i) => return Some(i),
         None => {}
@@ -1226,7 +1232,10 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                     if fnm == "println" || fnm == "print" || fnm == "eprintln" { return String.from("()") }
                     match find_fn_sig(cg, fnm, "") {
                         Some(si) => cg.fns[si].ret_ty.clone(),
-                        None => String.from(expected),
+                        None => {
+                            if math_arity(fnm) > 0u32 { return cg.checked.expr_types[cg.mod_off + eu].clone() }
+                            String.from(expected)
+                        }
                     }
                 }
                 .Field => {
@@ -2743,7 +2752,39 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
             }
             match find_fn_sig(cg, fnm, "") {
                 Some(si) => return emit_fn_call(prog, ast, mut cg, si, els, ell),
-                None => return String.from("0"),
+                None => {
+                    if math_arity(fnm) == 0u32 || ell == 0u32 { return String.from("0") }
+                    let first = ast.call_args[els.to_usize()].value
+                    let ty = cg.checked.expr_types[cg.mod_off + first.to_usize()].clone()
+                    if fnm == "abs" && is_int_ty(ty.as_str()) {
+                        let arg = emit_expr(prog, ast, mut cg, first, ty.as_str())
+                        if ty.as_str().starts_with("u") { return arg }
+                        let tmp = fresh_tmp(mut cg)
+                        let mut init = c_ty(ty.as_str())
+                        init.push_str(" "); init.push_str(tmp.as_str()); init.push_str(" = ")
+                        init.push_str(arg.as_str()); init.push_str(";\n")
+                        emit_stmt(mut cg, init.as_str())
+                        let mut expression = String.from("(")
+                        expression.push_str(tmp.as_str()); expression.push_str(" < 0 ? slime_neg_")
+                        expression.push_str(if ty == "isize" { "i64" } else { ty.as_str() })
+                        expression.push_str("("); expression.push_str(tmp.as_str())
+                        expression.push_str(") : "); expression.push_str(tmp.as_str()); expression.push_str(")")
+                        return expression
+                    }
+                    let mut call = String.from(if fnm == "abs" { "fabs" } else { fnm })
+                    if ty == "f32" { call.push_str("f") }
+                    call.push_str("(")
+                    let mut i = 0u32
+                    while i < ell {
+                        if i > 0u32 { call.push_str(", ") }
+                        let aid = ast.call_args[(els + i).to_usize()].value
+                        let av = emit_expr(prog, ast, mut cg, aid, ty.as_str())
+                        call.push_str(av.as_str())
+                        i += 1u32
+                    }
+                    call.push_str(")")
+                    return call
+                }
             }
         }
         .Field => {
