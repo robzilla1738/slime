@@ -122,10 +122,22 @@ fn native_and_wasm_select_payloads_and_destroy_all_live_strings() {
             ..Default::default()
         };
         let llvm = emit_module(&module, &options).unwrap().llvm_ir;
-        // Count column destruction before the monotonic Wasm allocator's no-op free.
-        let marker = "  call void @__slime_free(ptr %cols)";
-        assert_eq!(llvm.matches(marker).count(), 1);
-        let mut ir = llvm.replace(marker, &format!("  %drops = load i32, ptr @count\n  %next_drop = add i32 %drops, 1\n  store i32 %next_drop, ptr @count\n{marker}"));
+        // Strings use compact byte buffers rather than column storage.
+        // Count real releases at the allocator, excluding null cleanup.
+        let mut ir = llvm;
+        let start = ir
+            .find("define internal void @__slime_free(ptr %p)")
+            .unwrap();
+        let branch = start + ir[start..].find("  br i1 %null").unwrap();
+        ir.insert_str(
+            branch,
+            r#"  %live_release = xor i1 %null, true
+  %delta_release = zext i1 %live_release to i32
+  %drops = load i32, ptr @count
+  %next_drop = add i32 %drops, %delta_release
+  store i32 %next_drop, ptr @count
+"#,
+        );
         ir.push_str(
             r#"
 @count = internal global i32 0
