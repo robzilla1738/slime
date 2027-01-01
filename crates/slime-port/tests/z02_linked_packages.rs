@@ -4693,7 +4693,10 @@ test "return transfers a payload from the consumed field" {
     let dir = source_tree(
         "selected_transfer",
         &[
-            ("package.blood", "Package { name: \"selected_transfer\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"selected_transfer\", caps: [] }\n",
+            ),
             ("selected_transfer.blood", source),
         ],
     );

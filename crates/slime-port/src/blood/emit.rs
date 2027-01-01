@@ -3124,8 +3124,13 @@ impl BloodCtx<'_> {
                     None => format!("if {c} {{ {t} }}"),
                 }
             }
-            Expr::Match { scrutinee, arms, .. } => {
-                let s = self.match_subject(scrutinee, expected_ty.or(self.infer_expr_type(expr).as_deref()));
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                let s = self.match_subject(
+                    scrutinee,
+                    expected_ty.or(self.infer_expr_type(expr).as_deref()),
+                );
                 let ty = self.infer_expr_type(scrutinee);
                 let mut parts = Vec::with_capacity(arms.len());
                 let owned = if expected_ty.is_none() {
