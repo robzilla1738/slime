@@ -250,6 +250,7 @@ impl Key {
             func_sigs,
             globals,
             functions,
+            test_step_limits,
             forall_tests,
             provider_tests,
             release_tests,

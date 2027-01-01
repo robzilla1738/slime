@@ -160,6 +160,8 @@ pub struct Module {
     pub forall_tests: std::collections::BTreeMap<String, Vec<ForallParam>>,
     /// Recorded provider fixtures keyed by generated test symbol.
     pub provider_tests: std::collections::BTreeMap<String, String>,
+    /// Nonzero test step limits keyed by symbol, stable under function renumbering.
+    pub test_step_limits: std::collections::BTreeMap<String, u64>,
     /// Expected collection release histories keyed by generated test symbol.
     pub release_tests: std::collections::BTreeMap<String, String>,
     /// Test roots receive the same implicit Console grant as main. Use IDs because
@@ -234,6 +236,7 @@ impl Module {
             specializations: Default::default(),
             forall_tests: Default::default(),
             provider_tests: Default::default(),
+            test_step_limits: Default::default(),
             release_tests: Default::default(),
             test_roots: Default::default(),
             entry_points: Vec::new(),

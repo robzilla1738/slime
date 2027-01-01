@@ -394,6 +394,9 @@ impl<'a> MirLowerCtx<'a> {
                     span,
                 });
             }
+            if let Some(limit) = hir.def(t.def_id).and_then(|d| d.attrs.max_steps).filter(|&n| n != 0) {
+                self.module.test_step_limits.insert(name.clone(), limit);
+            }
             if let Some(expected) = &t.releases {
                 self.module.release_tests.insert(name.clone(), expected.clone());
             }

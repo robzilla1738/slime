@@ -849,6 +849,7 @@ impl JitHostState {
             ("slime_rt_shared_clone", crate::calls::rt::rt_shared_clone as *const u8),
             ("slime_rt_shared_get", crate::calls::rt::rt_shared_get as *const u8),
             ("slime_rt_heap_allocs", crate::calls::rt::rt_heap_allocs as *const u8),
+            ("slime_rt_charge_step", crate::calls::rt::rt_charge_step as *const u8),
             ("slime_rt_buffer_copies", crate::calls::rt::rt_buffer_copies as *const u8),
             ("slime_rt_heap_bytes", crate::calls::rt::rt_heap_bytes as *const u8),
             ("slime_rt_shared_rc", crate::calls::rt::rt_shared_rc as *const u8),

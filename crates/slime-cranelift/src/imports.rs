@@ -119,6 +119,7 @@ runtime_api! {
     SharedClone => shared_clone(ptr, I64, ptr) -> I32,
     SharedGet => shared_get(ptr, I64, ptr, I32) -> I32,
     HeapAllocs => heap_allocs(ptr, ptr) -> I32,
+    ChargeStep => charge_step(ptr) -> I32,
     BufferCopies => buffer_copies(ptr, ptr) -> I32,
     HeapBytes => heap_bytes(ptr, ptr) -> I32,
     SharedRc => shared_rc(ptr, I64, ptr) -> I32,

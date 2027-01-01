@@ -537,6 +537,9 @@ fn compile_body_inner(
         let mut terminated = false;
         for (si, stmt) in bb.stmts.iter().enumerate() {
             lowerer.scratch_cursor = 0;
+            if !mir_module.test_step_limits.is_empty() {
+                lowerer.charge_step(stmt.span())?;
+            }
             if lowerer.lower_stmt(bb, si, stmt)? {
                 terminated = true;
                 break;
@@ -545,6 +548,9 @@ fn compile_body_inner(
         if !terminated {
             let drops = failures.get(&bb.id).map_or(&[][..], Vec::as_slice);
             lowerer.scratch_cursor = 0;
+            if !mir_module.test_step_limits.is_empty() {
+                lowerer.charge_step(bb.terminator.span())?;
+            }
             lowerer.lower_terminator(bb, drops)?;
         }
     }
@@ -939,6 +945,12 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             types::F64 => self.builder.ins().bitcast(types::I64, MemFlagsData::new(), v),
             _ => self.builder.ins().uextend(types::I64, v),
         }
+    }
+
+    fn charge_step(&mut self, span: Span) -> Result<(), String> {
+        let call = self.runtime_call(Helper::ChargeStep, &[self.ctx_ptr])?;
+        let status = self.builder.inst_results(call)[0];
+        self.emit_check_status(status, span)
     }
 
     pub(crate) fn emit_check_status(&mut self, status: ClValue, span: Span) -> Result<(), String> {

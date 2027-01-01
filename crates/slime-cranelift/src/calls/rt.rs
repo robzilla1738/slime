@@ -369,6 +369,13 @@ pub(crate) extern "C" fn rt_shared_get(
     })
     .unwrap_or(TrapCode::Panic as u32)
 }
+pub(crate) extern "C" fn rt_charge_step(ctx: *mut JitContext) -> u32 {
+    with_host_mut(ctx, |host| {
+        if host.sync.charge_step() { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
 pub(crate) extern "C" fn rt_buffer_copies(ctx: *mut JitContext, out: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
         if write_raw_u64(out, host.buffer_copies) { 0 } else { TrapCode::Panic as u32 }

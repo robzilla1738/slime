@@ -292,6 +292,9 @@ pub(super) fn rebuild_module(
         if let Some(fixture) = module.provider_tests.get(&f.name) {
             out.provider_tests.insert(f.name.clone(), fixture.clone());
         }
+        if let Some(&limit) = module.test_step_limits.get(&f.name) {
+            out.test_step_limits.insert(f.name.clone(), limit);
+        }
         if let Some(expected) = module.release_tests.get(&f.name) {
             out.release_tests.insert(f.name.clone(), expected.clone());
         }
