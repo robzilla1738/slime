@@ -4149,3 +4149,33 @@ test "conditional counts read the receiver before mutation" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_const_blocks() {
+    let source = r#"namespace const_blocks
+priv const COUNT: u64 = {
+    let pairs: [(u64, u64); 3] = [(1,4), (2,5), (3,6)]
+    let sum:u64 = 0u64
+    for (i,j) in pairs {
+        if i != 2u64 { sum += i+j }
+    }
+    sum
+}
+priv const TOTAL:u64 = COUNT+8u64
+pub fn constant() -> u64 { TOTAL }
+test "dependent constants see the computed local" {
+    assert constant()==22u64
+}
+"#;
+    let dir = source_tree(
+        "const_blocks",
+        &[
+            ("package.blood", "Package { name: \"const_blocks\", caps: [] }\n"),
+            ("const_blocks.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
