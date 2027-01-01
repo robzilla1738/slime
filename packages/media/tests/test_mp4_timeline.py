@@ -6,7 +6,7 @@ import sys
 import tempfile
 
 from test_h264 import ffmpeg, decode
-from test_mp4_video import word, be, replace
+from test_mp4_video import be, replace
 
 
 def encode(path, codec, flags):
@@ -72,6 +72,17 @@ def verify(cli, root):
         replace(frag, frag.index(b"tfdt") + 8, b"\xff" * 8),
         replace(frag, frag.rindex(b"tfdt") + 8, bytes(8)),
     ]
+    # The encoder's stream overrides initial av1C prediction tools only.
+    # Reject profile or maximum-dimension changes even before frame zero.
+    av1 = (root / "av1.mp4").read_bytes()
+    config = av1.index(b"av1C") + 4
+    assert av1[config+4] == 0x0a
+    for offset in (config + 1, config + 11):
+        bad = root / "invalid.mp4"
+        bad.write_bytes(replace(av1, offset, bytes([av1[offset] ^ 1])))
+        result = decode(cli, bad, root / "not-written.yuv", "timed-av1")
+        assert result.returncode == 1 and b"ERR " in result.stderr, result
+        assert not (root / "not-written.yuv").exists()
     prior = root / "prior.yuv"
     for body in edits:
         bad = root / "invalid.mp4"
