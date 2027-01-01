@@ -1,0 +1,52 @@
+//! First-order difference coding for unsigned byte frames with a zero predictor at the start of every frame. Decode validates the entire signed delta stream before committing output. Allocate one output element per input sample.
+
+@copy
+pub enum DeltaFrameError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn encode(src: [u8], mut deltas: [i16]) -> Result<(), DeltaFrameError> {
+    if deltas.len() < src.len() { return Err(.Capacity) }
+    let mut last = 0i16
+    for i in 0usize..src.len() {
+        let value = src[i].to_i16()
+        deltas[i] = value - last
+        last = value
+    }
+    Ok(())
+}
+
+@no_alloc
+pub fn decode(deltas: [i16], mut dst: [u8]) -> Result<(), DeltaFrameError> {
+    if dst.len() < deltas.len() { return Err(.Capacity) }
+    let mut value = 0i32
+    for i in 0usize..deltas.len() {
+        value += deltas[i].to_i32()
+        if value < 0i32 || value > 255i32 { return Err(.InvalidInput) }
+    }
+    value = 0i32
+    for i in 0usize..deltas.len() {
+        value += deltas[i].to_i32()
+        dst[i] = value.to_u8()
+    }
+    Ok(())
+}
+
+test "example" {
+    let mut data = [0i16; 3]
+    encode([0u8, 255u8, 1u8], mut data)?
+    assert data[2usize] == -254i16
+    let mut back = [0u8; 3]
+    decode(data, mut back)?
+    assert back[1usize] == 255u8 && back[2usize] == 1u8
+}
+
+test "invalid tail preserves the complete output" {
+    let mut back = [17u8; 2]
+    assert decode([255i16, 32767i16], mut back).is_err()
+    assert decode([0i16, -1i16], mut back).is_err()
+    assert back[0usize] == 17u8 && back[1usize] == 17u8
+}

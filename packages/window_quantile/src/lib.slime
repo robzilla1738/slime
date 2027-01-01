@@ -1,0 +1,45 @@
+//! Sliding order statistics on byte samples using a 256-bin frequency table. Supply a zero-based rank within each complete window. Rank zero takes the minimum. Rank width / 2 selects the upper median. Output needs length minus width plus one elements.
+
+@copy
+pub enum WindowQuantileError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn select_rank(src: [u8], width: usize, rank: usize, mut out: [u8]) -> Result<(), WindowQuantileError> {
+    if width > src.len() || rank >= width { return Err(.InvalidShape) }
+    let count = src.len() - width + 1usize
+    if out.len() < count { return Err(.Capacity) }
+    let mut bins = [0usize; 256]
+    for i in 0usize..width { bins[src[i].to_usize()] += 1usize }
+    for i in 0usize..count {
+        if i > 0usize {
+            bins[src[i - 1usize].to_usize()] -= 1usize
+            bins[src[i + width - 1usize].to_usize()] += 1usize
+        }
+        let mut left = rank
+        let mut x = 0usize
+        while left >= bins[x] {
+            left -= bins[x]
+            x += 1usize
+        }
+        out[i] = x.to_u8()
+    }
+    Ok(())
+}
+
+test "example" {
+    let mut medians = [0u8; 3]
+    select_rank([1u8, 9u8, 3u8, 5u8, 7u8], 3usize, 1usize, mut medians)?
+    assert medians[0usize] == 3u8 && medians[1usize] == 5u8 && medians[2usize] == 5u8
+}
+
+test "rank and bounds" {
+    let mut out = [17u8; 1]
+    assert select_rank([1u8], 0usize, 0usize, mut out).is_err()
+    assert select_rank([1u8], 1usize, 1usize, mut out).is_err()
+    assert select_rank([1u8, 2u8], 1usize, 0usize, mut out).is_err()
+    assert out[0usize] == 17u8
+}

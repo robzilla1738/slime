@@ -1,0 +1,41 @@
+//! Encode byte-valued observations as contiguous ascending zero-based ranks in linear time and constant scratch space. The returned vocabulary size can be used to size grouped aggregates. Ties retain equal ranks.
+
+@copy
+pub enum DenseRankError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn rank(values: [u8], mut ids: [usize]) -> Result<usize, DenseRankError> {
+    if ids.len() < values.len() { return Err(.Capacity) }
+    let mut levels = [0usize; 256]
+    for i in 0usize..values.len() { levels[values[i].to_usize()] = 1usize }
+    let mut distinct = 0usize
+    for i in 0usize..levels.len() {
+        if levels[i] != 0usize {
+            levels[i] = distinct
+            distinct += 1usize
+        }
+    }
+    for i in 0usize..values.len() { ids[i] = levels[values[i].to_usize()] }
+    Ok(distinct)
+}
+
+test "example" {
+    let mut ids = [0usize; 5]
+    let levels = rank([40u8, 3u8, 40u8, 0u8, 255u8], mut ids)?
+    assert levels == 4usize && ids[0usize] == ids[2usize]
+    assert ids[1usize] == 1usize && ids[3usize] == 0usize && ids[4usize] == 3usize
+}
+
+test "full byte alphabet" {
+    let mut values = [0u8; 256]
+    let mut ids = [0usize; 256]
+    for i in 0usize..values.len() { values[i] = (255usize - i).to_u8() }
+    assert rank(values, mut ids)? == 256usize
+    for i in 0usize..ids.len() { assert ids[i] == 255usize - i }
+    let mut short = [0usize; 1]
+    assert rank(values, mut short).is_err()
+}
