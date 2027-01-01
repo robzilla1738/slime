@@ -103,6 +103,9 @@ class Runtime(unittest.TestCase):
             ("a11y", 2), ("arrow", 1), ("bitset", 1), ("compress", 2),
             ("interner", 1), ("io", 5), ("msgpack", 1), ("parquet", 1),
             ("protobuf", 1), ("slotmap", 1), ("wire", 2), ("yaml", 1), ("zip", 1),
+            ("str", 1), ("path", 1), ("ordered_map", 1), ("http", 4),
+            ("io_stream", 1), ("rpc", 2), ("tar", 1), ("term", 1),
+            ("time", 1), ("utf8", 9), ("vec", 1),
         ]:
             self.vm_test(Path("std") / (module + ".slime"), count)
 
