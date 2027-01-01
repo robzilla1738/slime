@@ -177,7 +177,7 @@ pub fn slice_type(t: str) -> String {
     result
 }
 
-fn array_elem_ty(t: str) -> String {
+pub fn array_elem_ty(t: str) -> String {
     if !t.starts_with("[") || !t.ends_with("]") { return String.from("unknown") }
     let inner = t[1usize..t.len() - 1usize]
     let bs = inner.as_bytes()
@@ -451,6 +451,44 @@ fn lookup_method_sig(prog: ResolvedProgram, owner: str, method: str) -> Option<S
     None
 }
 
+/// Substitute entire identifiers simultaneously. Replacing substrings or
+/// reprocessing an already substituted name changes types such as Vec<T>.
+pub fn specialize_type(ast: Ast, iu: usize, args: [String], original: str) -> String {
+    if args.len() == 0usize || args.len() != ast.items[iu].ty_params_len.to_usize() {
+        return String.from(original)
+    }
+    let first = ast.items[iu].ty_params_start.to_usize()
+    let bytes = original.as_bytes()
+    let mut start = 0usize
+    let mut end = 0usize
+    let mut result = String.new()
+    while end <= bytes.len() {
+        let ch = if end == bytes.len() { 0u8 } else { bytes[end] }
+        if ch == 0u8 || ch == 60u8 || ch == 62u8 || ch == 91u8 || ch == 93u8 ||
+            ch == 40u8 || ch == 41u8 || ch == 44u8 || ch == 59u8 {
+            if end > start {
+                let ident = original[start..end]
+                let mut i = 0usize
+                while i < args.len() {
+                    let name = ast.strs[first + i].clone()
+                    if name.as_str() == ident { break }
+                    if name.starts_with("const ") {
+                        let mut pos = 6usize
+                        while pos < name.len() && name.as_bytes()[pos] != 58u8 { pos += 1usize }
+                        if name[6usize..pos] == ident { break }
+                    }
+                    i += 1usize
+                }
+                if i < args.len() { result.push_str(args[i].as_str()) } else { result.push_str(ident) }
+            }
+            if end < bytes.len() { result.push_str(original[end..end + 1usize]) }
+            start = end + 1usize
+        }
+        end += 1usize
+    }
+    result
+}
+
 fn lookup_struct_field(prog: ResolvedProgram, current: str, owner: str, field: str) -> Option<String> {
     let module = match find_mod_idx(prog, current) { Some(m) => m, None => return None }
     let (mi, iu) = match resolve_type(prog, module, base_type_head(owner)) {
@@ -462,7 +500,9 @@ fn lookup_struct_field(prog: ResolvedProgram, current: str, owner: str, field: s
     let fe = fi + prog.mods[mi].ast.items[iu].fields_len.to_usize()
     while fi < fe {
         if prog.mods[mi].ast.fields[fi].name.as_str() == field {
-            return Some(ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.fields[fi].ty))
+            let original = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.fields[fi].ty)
+            let args = split_top_comma(generic_inner(owner))
+            return Some(specialize_type(prog.mods[mi].ast, iu, args.as_slice(), original.as_str()))
         }
         fi += 1usize
     }
