@@ -146,7 +146,14 @@ pub(super) fn emit_linked(
         tuple_payloads: BTreeMap::new(),
         struct_fields: BTreeMap::new(),
         compact_text: items().any(|item|matches!(item,Item::Fn(f) if has_attr(&f.attrs,"budget")))
-            && items().any(|item|matches!(item,Item::Struct(s) if s.fields.iter().any(|f|fmt_type_static(&f.ty,&[])=="str")))
+            && items().any(|item| match item {
+                Item::Struct(s) => s.fields.iter().any(|f| fmt_type_static(&f.ty, &[]) == "str"),
+                Item::Enum(e) => e.variants.iter().any(|v| {
+                    v.tuple_fields.iter().chain(v.struct_fields.iter().map(|f| &f.ty))
+                        .any(|ty| fmt_type_static(ty, &[]) == "str")
+                }),
+                _ => false,
+            })
             || items().any(|item|match item {
             Item::Struct(s) => s.fields.iter().any(|f|fmt_type_static(&f.ty, &[])=="Option<str>"),
             Item::Fn(f) if !f.ret_view => f.ret_ty.as_ref().is_some_and(|t|fmt_type_static(t,&[])=="Option<str>"),
