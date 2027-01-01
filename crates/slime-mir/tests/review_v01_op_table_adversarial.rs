@@ -40,6 +40,7 @@ fn dummy_fn(name: &str, ret_ty: Type, stmts: Vec<Statement>, terminator: Termina
         entry_block: BlockId(0),
         is_pub: name == "main",
         is_no_alloc: false,
+        step_budget: None,
         is_real_time: false,
         is_may_park: false,
         is_worker_blocking: false,
