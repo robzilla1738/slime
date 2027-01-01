@@ -70,10 +70,12 @@ pub struct Key32 {
 }
 
 impl Key32 {
+    @no_alloc
     pub fn from_secret(raw: Secret<[u8; 32]>) -> Key32 {
         Key32 { raw: raw }
     }
 
+    @no_alloc
     pub fn from_bytes(bytes: [u8; 32]) -> Key32 {
         Key32 { raw: Secret.new(bytes) }
     }
@@ -85,10 +87,12 @@ pub struct SecretKey32 {
 }
 
 impl SecretKey32 {
+    @no_alloc
     pub fn from_secret(raw: Secret<[u8; 32]>) -> SecretKey32 {
         SecretKey32 { raw: raw }
     }
 
+    @no_alloc
     pub fn from_bytes(bytes: [u8; 32]) -> SecretKey32 {
         SecretKey32 { raw: Secret.new(bytes) }
     }
@@ -1922,6 +1926,7 @@ test "nonce_gen advances monotonically and refuses exhaustion" {
     assert last.next().is_err()
 }
 
+@no_alloc
 pub fn d05_kat_parity_mask() -> i32 {
     let mut mask: i32 = 0i32
     // 1. SHA-256
