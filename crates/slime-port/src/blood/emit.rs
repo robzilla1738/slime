@@ -142,7 +142,8 @@ pub(super) fn emit_linked(
             let Item::Fn(f)=item else { return None };
             let (owner,method)=f.name.rsplit_once('.')?;
             let receiver=f.params.first()?;
-            (receiver.is_mut && fmt_type_static(receiver.ty.as_ref()?,&[])==owner).then(||method.to_owned())
+            let TypeExpr::Path { segments, .. } = receiver.ty.as_ref()? else { return None };
+            (receiver.is_mut && segments.join(".") == owner).then(|| method.to_owned())
         }).collect(),
         read_params: BTreeSet::new(),
         local_types: vec![BTreeMap::new()],
@@ -818,8 +819,27 @@ impl BloodCtx<'_> {
         if !required {
             self.em.enter_fn(safe_ident(&f.name));
         }
+        let mut generics = f.generics.clone();
+        let mut owner_ty = None;
         if let Some((owner, _)) = method {
-            self.em.writeln(&format!("impl {} {{", safe_ident(owner)));
+            let mut params = Vec::new();
+            let mut instance = safe_ident(owner);
+            if let Some(ty @ TypeExpr::Path { segments, args }) = f.params.first().and_then(|p|p.ty.as_ref()) {
+                if segments.join(".") == owner {
+                    instance = self.fmt_type(ty);
+                    owner_ty = Some(instance.clone());
+                    let arguments = args.iter().map(|arg| self.fmt_type(arg)).collect::<BTreeSet<_>>();
+                    generics.retain(|param| {
+                        let name = param.split(':').next().unwrap_or(param);
+                        if arguments.contains(name) {
+                            params.push(param.clone());
+                            return false;
+                        }
+                        true
+                    });
+                }
+            }
+            self.em.writeln(&format!("impl{} {instance} {{", type_args(&params)));
             self.em.indent += 1;
         }
 
@@ -831,7 +851,6 @@ impl BloodCtx<'_> {
         let vis = if f.is_pub { "pub " } else { "" };
         // The calling benchmark harness owns the clock and decides when
         // a batch is complete. Preserve every step through a driver bound.
-        let mut generics = f.generics.clone();
         if f.params
             .iter()
             .filter_map(|p| p.ty.as_ref())
@@ -881,7 +900,7 @@ impl BloodCtx<'_> {
                     ""
                 };
                 if idx == 0
-                    && (receiver_type == Some(&ts) || method.is_some_and(|(owner, _)| owner == ts))
+                    && (receiver_type == Some(&ts) || owner_ty.as_ref() == Some(&ts))
                 {
                     params_out.push(format!("{kw}self"));
                     receiver = Some(pname);
