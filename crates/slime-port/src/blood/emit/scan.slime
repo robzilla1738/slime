@@ -1,0 +1,32 @@
+fn _blood_find_non_ascii(bytes:[u8], start:u64, end:u64) -> u64 {
+    assert start <= end && end <= bytes.len().to_u64()
+    for i in start..end {
+        if bytes[i.to_usize()] >= 128u8 {return i}
+    }
+    end
+}
+fn _blood_is_ascii(bytes:[u8]) -> bool {
+    let len = bytes.len().to_u64()
+    _blood_find_non_ascii(bytes,0u64,len) == len
+}
+fn _blood_mask64(bytes:[u8], start:u64, value:u8) -> u64 {
+    let at = start.to_usize()
+    assert at <= bytes.len() && bytes.len() - at >= 64usize
+    let mut mask = 0u64
+    for i in 0usize..64usize {
+        if bytes[at+i] == value { mask = mask | 1u64.wrapping_shl(i.to_u32()) }
+    }
+    mask
+}
+fn _blood_find_bytes(bytes:[u8], start:u64, end:u64, needle:[u8]) -> u64 {
+    assert start <= end && end <= bytes.len().to_u64()
+    if needle.len() == 0usize {return start}
+    if needle.len().to_u64() > end - start {return end}
+    let limit = end - needle.len().to_u64() + 1u64
+    for i in start..limit {
+        let mut n = 0usize
+        while n < needle.len() && bytes[i.to_usize()+n] == needle[n] { n += 1usize }
+        if n == needle.len() { return i }
+    }
+    end
+}

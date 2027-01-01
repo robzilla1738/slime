@@ -7,6 +7,7 @@ mod json;
 mod buffers;
 mod intrinsics;
 mod text;
+mod scalars;
 mod traits;
 mod wide;
 use buffers::View;
@@ -261,6 +262,8 @@ fn fmt_type_static(ty: &TypeExpr, namespace: &[String]) -> String {
                 segments.iter().map(|s| safe_ident(s)).collect::<Vec<_>>().join(".")
             };
             let base = match base.as_str() {
+                "text.Char" => "u32".into(),
+                "text.Decoded" => "_BloodDecoded".into(),
                 "json.Token" => "_BloodJsonToken".into(),
                 "json.Bad" => "_BloodJsonBad".into(),
                 "u64.Wide" => "_BloodWide".into(),
@@ -276,6 +279,7 @@ fn fmt_type_static(ty: &TypeExpr, namespace: &[String]) -> String {
             } else {
                 let a: Vec<String> = args.iter().map(|t| fmt_type_static(t, namespace)).collect();
                 match (base.as_str(), a.as_slice()) {
+                    ("simd", [elem, lanes]) if elem == "i16" && lanes == "16" => "_Blood_i16x16".into(),
                     ("simd", [elem, lanes]) if matches!(elem.as_str(), "u8" | "bool")
                         && matches!(lanes.as_str(), "16" | "32") => format!("_Blood_{elem}x{lanes}"),
                     _ => format!("{base}<{}>", a.join(", ")),

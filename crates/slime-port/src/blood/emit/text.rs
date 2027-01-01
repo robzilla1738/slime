@@ -195,6 +195,8 @@ fn _blood_write_i64(mut buf:[u8], start:u64, n:i64) -> u64 {
                     let (ret, value) = match op {
                         "is_ascii_lower" => ("bool", "x >= 97u8 && x <= 122u8"),
                         "is_ascii_upper" => ("bool", "x >= 65u8 && x <= 90u8"),
+                        "is_ascii_alnum" => ("bool", "(x >= 48u8 && x <= 57u8) || ((x | 32u8) >= 97u8 && (x | 32u8) <= 122u8)"),
+                        "is_ascii_space" => ("bool", "x == 32u8 || x == 9u8 || x == 10u8 || x == 12u8 || x == 13u8"),
                         "is_ascii_digit" => ("bool", "x >= 48u8 && x <= 57u8"),
                         "is_ascii_alpha" => ("bool", "(x | 32u8) >= 97u8 && (x | 32u8) <= 122u8"),
                         "ascii_lower" => {
