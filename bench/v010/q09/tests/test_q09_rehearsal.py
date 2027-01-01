@@ -150,14 +150,14 @@ class Q09RehearsalTests(unittest.TestCase):
 
     def test_dependency_and_license_inventory_complete(self) -> None:
         inv = rr.build_dependency_license_inventory(REPO_ROOT)
-        # Q06 added ten imaging packages after the 101-manifest data structure batch.
+        # Q06 added ten text packages after the 121-manifest series batch.
         discovered = sorted(
             m.parent.relative_to(REPO_ROOT).as_posix()
             for m in (REPO_ROOT / "packages").rglob("slime.toml")
             if "/tests/" not in m.relative_to(REPO_ROOT).as_posix()
         )
         self.assertGreater(inv["rust_crates"]["count"], 50)
-        self.assertEqual(len(discovered), 121)
+        self.assertEqual(len(discovered), 131)
         self.assertEqual(inv["slime_packages"]["count"], len(discovered))
         self.assertEqual(inv["slime_packages"]["missing_license_count"], 0)
 
