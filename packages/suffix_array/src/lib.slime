@@ -1,0 +1,83 @@
+//! Build a sorted index of all nonempty suffixes of a byte string. Output contains zero-based offsets in ascending unsigned lexicographic order, ties resolved by shortest suffix first. Each of order, ranks and temp needs at least n usize entries. Prefix doubling with merge sort takes O(n log² n) time.
+
+@copy
+pub enum SuffixArrayError {
+    Capacity,
+}
+
+@no_alloc
+fn less(rank: [usize], n: usize, k: usize, a: usize, b: usize) -> bool {
+    if rank[a] != rank[b] { return rank[a] < rank[b] }
+    if n - a <= k { return n - b > k }
+    if n - b <= k { return false }
+    rank[a + k] < rank[b + k]
+}
+
+@no_alloc
+fn advance(i: usize, step: usize, n: usize) -> usize {
+    if step >= n - i { n } else { i + step }
+}
+
+@no_alloc
+pub fn suffixes(src: [u8], mut order: [usize], mut rank: [usize], mut temp: [usize]) -> Result<(), SuffixArrayError> {
+    let n = src.len()
+    if order.len() < n || rank.len() < n || temp.len() < n { return Err(.Capacity) }
+    for i in 0usize..n {
+        order[i] = i
+        rank[i] = src[i].to_usize()
+    }
+    let mut k = 1usize
+    while k < n {
+        let mut width = 1usize
+        while width < n {
+            let mut start = 0usize
+            while start < n {
+                let mid = advance(start, width, n)
+                let end = advance(mid, width, n)
+                let mut a = start
+                let mut b = mid
+                for j in start..end {
+                    if b == end || (a < mid && less(rank, n, k, order[a], order[b])) {
+                        temp[j] = order[a]
+                        a += 1usize
+                    } else {
+                        temp[j] = order[b]
+                        b += 1usize
+                    }
+                }
+                start = end
+            }
+            for j in 0usize..n { order[j] = temp[j] }
+            width = advance(width, width, n)
+        }
+        let mut group = 0usize
+        for j in 0usize..n {
+            if j > 0usize && less(rank, n, k, order[j - 1usize], order[j]) { group += 1usize }
+            temp[order[j]] = group
+        }
+        for j in 0usize..n { rank[j] = temp[j] }
+        if group == n - 1usize { break }
+        k = advance(k, k, n)
+    }
+    Ok(())
+}
+
+test "example" {
+    let mut order = [0usize; 6]
+    let mut rank = [0usize; 6]
+    let mut temp = [0usize; 6]
+    suffixes("banana".as_bytes(), mut order, mut rank, mut temp)?
+    assert order[0usize] == 5usize && order[1usize] == 3usize
+    assert order[2usize] == 1usize && order[3usize] == 0usize
+}
+
+test "equal bytes and missing scratch" {
+    let mut order = [77usize; 5]
+    let mut rank = [0usize; 4]
+    let mut temp = [0usize; 4]
+    assert suffixes("aaaaa".as_bytes(), mut order, mut rank, mut temp).is_err()
+    assert order[0usize] == 77usize
+    suffixes("aaaa".as_bytes(), mut order, mut rank, mut temp)?
+    for i in 0usize..4usize { assert order[i] == 3usize - i }
+    assert order[4usize] == 77usize
+}

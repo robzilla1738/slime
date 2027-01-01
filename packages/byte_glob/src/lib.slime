@@ -1,0 +1,37 @@
+//! Match a whole byte string using shell-style question marks for one byte and stars for zero or more bytes. Every other byte is literal, including slash, bracket and backslash. No Unicode folding or escaping. Constant memory with no recursive backtracking. Worst case is quadratic.
+
+@no_alloc
+pub fn matches(text: [u8], pattern: [u8]) -> bool {
+    let mut i = 0usize
+    let mut j = 0usize
+    let mut resume = 0usize
+    let mut end = 0usize
+    while i < text.len() {
+        if j < pattern.len() && pattern[j] == 42u8 {
+            j += 1usize
+            resume = j
+            end = i
+        } else if j < pattern.len() && (pattern[j] == 63u8 || pattern[j] == text[i]) {
+            i += 1usize
+            j += 1usize
+        } else if resume > 0usize && end < text.len() {
+            end += 1usize
+            i = end
+            j = resume
+        } else { return false }
+    }
+    while j < pattern.len() && pattern[j] == 42u8 { j += 1usize }
+    j == pattern.len()
+}
+
+test "example" {
+    assert matches("a/b.txt".as_bytes(), "*/?.txt".as_bytes())
+    assert !matches("a/b.txt".as_bytes(), "*/??.txt".as_bytes())
+}
+
+test "empty and repeated stars and binary text" {
+    assert matches("".as_bytes(), "**".as_bytes())
+    assert !matches("".as_bytes(), "?*".as_bytes())
+    assert matches([255u8, 0u8, 42u8], [42u8, 0u8, 63u8])
+    assert matches("mississippi".as_bytes(), "*iss*ppi".as_bytes())
+}

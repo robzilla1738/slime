@@ -1,0 +1,46 @@
+//! Expand horizontal tabs to ASCII spaces aligned at multiples of a positive tab size. Columns count bytes, reset on CR or LF and advance by a full stop for a tab at column zero. Return the written length. Insufficient output leaves the entire buffer intact.
+
+@copy
+pub enum TabExpandError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn expand(src: [u8], tab: usize, mut dst: [u8]) -> Result<usize, TabExpandError> {
+    if tab == 0usize { return Err(.InvalidInput) }
+    let mut pos = 0usize
+    for pass in 0usize..2usize {
+        pos = 0usize
+        let mut column = 0usize
+        for i in 0usize..src.len() {
+            let b = src[i]
+            let n = if b == 9u8 { tab - column % tab } else { 1usize }
+            if n > dst.len() - pos { return Err(.Capacity) }
+            if pass == 1usize {
+                if b == 9u8 {
+                    for j in pos..pos + n { dst[j] = 32u8 }
+                } else { dst[pos] = b }
+            }
+            pos += n
+            if b == 10u8 || b == 13u8 { column = 0usize }
+            else { column += n }
+        }
+    }
+    Ok(pos)
+}
+
+test "example" {
+    let mut dst = [0u8; 9]
+    assert expand([97u8, 9u8, 9u8, 98u8], 4usize, mut dst)? == 9usize
+    assert dst[8usize] == 98u8 && dst[7usize] == 32u8
+}
+
+test "no output on failed preflight" {
+    let mut dst = [42u8; 4]
+    assert expand([97u8, 9u8], 5usize, mut dst).is_err()
+    assert expand([97u8], 0usize, mut dst).is_err()
+    assert dst[0usize] == 42u8
+    assert expand([9u8, 13u8, 9u8], 1usize, mut dst)? == 3usize
+    assert dst[3usize] == 42u8
+}
