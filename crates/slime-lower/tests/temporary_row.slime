@@ -1,0 +1,15 @@
+@copy
+enum Kind { Fast, Slow }
+struct Word { text: String, kind: Kind, index: i32 }
+fn parse() -> Vec<Word> {
+    let mut rows: Vec<Word> = Vec.new()
+    rows.push(Word {text:String.from("blue"), kind:.Fast, index:4i32})
+    rows
+}
+pub fn main()->i32 {
+    assert (match parse()[0usize].kind { .Fast => true, _ => false })
+    for i in 0usize..3usize {
+        if parse()[0usize].index != 4i32 { return 1i32 }
+    }
+    0i32
+}
