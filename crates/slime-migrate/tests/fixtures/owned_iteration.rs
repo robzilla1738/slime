@@ -13,9 +13,7 @@ impl IntoIterator for Bag {
 }
 
 fn bag() -> Bag {
-    let mut digits: Vec<i32> = Vec::new();
-    digits.push(4);
-    digits.push(2);
+    let digits: Vec<i32> = vec![4, 2];
     Bag { digits, tag: 9 }
 }
 
@@ -26,7 +24,7 @@ pub fn answer() -> i32 {
         n = n * 10 + digit;
     }
     let mut partial = bag().into_iter();
-    n = n * 10 + partial.next().unwrap();
+    n = n * 10 + partial.next().expect("first digit");
     for digit in partial {
         n = n * 10 + digit;
     }
