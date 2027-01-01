@@ -9,7 +9,7 @@ use super.hevc_cabac.{CU_SKIP, PRED_MODE}
 use super.hevc_motion.{Cell, Motion, Picture, zero, compensate, motion, continuous}
 use super.hevc_filter.{Boundary, Offsets, deblock, read_offsets, apply_offsets}
 use super.hevc_intra.{Plane, clip8}
-use super.hevc_transform.{residual}
+use super.hevc_transform.{Scaling, residual}
 
 pub struct HevcVideo {
     pub width: u32,
@@ -87,14 +87,14 @@ fn chroma_qp(qp: i32) -> usize {
 }
 
 fn block(mut r: Cabac, mut plane: Plane, x: usize, y: usize, log: usize, mode: usize,
-         color: bool, coded: bool, qp: usize, p: Params, strong: bool, bypass: bool, inter: bool) -> Result<(), MediaError> {
+         scaling: [Scaling], channel: usize, coded: bool, qp: usize, p: Params, strong: bool, bypass: bool, inter: bool) -> Result<(), MediaError> {
     let mut values = [0i32; 1024]
     if coded {
-        residual(mut r, log, color, mode, p.hide, bypass, p.skip, inter, qp, mut values)?
+        residual(mut r, scaling, log, channel, mode, p.hide, bypass, p.skip, inter, qp, mut values)?
     }
     let n = 1usize << log.to_u32()
     if !inter {
-        plane.reconstruct(x, y, n, mode, color, strong, mut values)
+        plane.reconstruct(x, y, n, mode, channel != 0usize, strong, mut values)
     } else if coded {
         for j in 0usize..n {
             for i in 0usize..n {
@@ -149,7 +149,7 @@ impl Frame {
         if chosen == luma { 34usize } else { chosen }
     }
 
-    fn transform(mut self, mut r: Cabac, x: usize, y: usize, log: usize, depth: usize,
+    fn transform(mut self, mut r: Cabac, scaling: [Scaling], x: usize, y: usize, log: usize, depth: usize,
                  parts: bool, color: usize, parent_u: bool, parent_v: bool, bypass: bool) -> Result<(), MediaError> {
         let inter = self.grid[self.at(x, y)].mv.available
         let max_depth = if inter { self.seq.inter_depth } else { self.seq.depth + (if parts { 1usize } else { 0usize }) }
@@ -161,7 +161,7 @@ impl Frame {
         let n = 1usize << log.to_u32()
         if split {
             for i in 0usize..4usize {
-                self.transform(mut r, x + (i % 2usize) * (n / 2usize), y + (i / 2usize) * (n / 2usize),
+                self.transform(mut r, scaling, x + (i % 2usize) * (n / 2usize), y + (i / 2usize) * (n / 2usize),
                                log - 1usize, depth + 1usize, parts, color, u, v, bypass)?
             }
             return Ok(())
@@ -181,16 +181,16 @@ impl Frame {
             for j in 0usize..(n / 4usize) { self.grid[first + i * stride + j].coded = coded }
         }
         let mode = self.grid[first].mode.to_usize()
-        block(mut r, mut self.y, x, y, log, mode, false, coded, self.qp.to_usize(), self.p, self.seq.strong, bypass, inter)?
+        block(mut r, mut self.y, x, y, log, mode, scaling, 0usize, coded, self.qp.to_usize(), self.p, self.seq.strong, bypass, inter)?
         if log == 2usize && (x % 8usize != 4usize || y % 8usize != 4usize) { return Ok(()) }
         let cx = x / 8usize * 4usize
         let cy = y / 8usize * 4usize
         let c = if log == 2usize { 2usize } else { log - 1usize }
-        block(mut r, mut self.u, cx, cy, c, color, true, u, chroma_qp(self.qp + self.p.cb), self.p, false, bypass, inter)?
-        block(mut r, mut self.v, cx, cy, c, color, true, v, chroma_qp(self.qp + self.p.cr), self.p, false, bypass, inter)
+        block(mut r, mut self.u, cx, cy, c, color, scaling, 1usize, u, chroma_qp(self.qp + self.p.cb), self.p, false, bypass, inter)?
+        block(mut r, mut self.v, cx, cy, c, color, scaling, 2usize, v, chroma_qp(self.qp + self.p.cr), self.p, false, bypass, inter)
     }
 
-    fn coding(mut self, mut r: Cabac, refs: [Picture], lists: Lists, x: usize, y: usize, log: usize) -> Result<(), MediaError> {
+    fn coding(mut self, mut r: Cabac, scaling: [Scaling], refs: [Picture], lists: Lists, x: usize, y: usize, log: usize) -> Result<(), MediaError> {
         if x >= self.seq.width || y >= self.seq.height { return Ok(()) }
         let n = 1usize << log.to_u32()
         let mut split = x + n > self.seq.width || y + n > self.seq.height
@@ -212,7 +212,7 @@ impl Frame {
         if split {
             if log <= self.seq.min_cu { return Err(media_err(.InvalidDimensions, r.bits.pos / 8usize, 1963u32)) }
             for i in 0usize..4usize {
-                self.coding(mut r, refs, lists, x + i % 2usize * (n / 2usize), y + i / 2usize * (n / 2usize), log - 1usize)?
+                self.coding(mut r, scaling, refs, lists, x + i % 2usize * (n / 2usize), y + i / 2usize * (n / 2usize), log - 1usize)?
             }
         } else {
             let bypass = self.p.bypass && r.bin(BYPASS)
@@ -223,14 +223,14 @@ impl Frame {
             if self.p.table == 0usize || (!skip && r.bin(PRED_MODE)) {
                 let parts = log == self.seq.min_cu && !r.bin(PART)
                 let color = self.prediction(mut r, x, y, log, parts, bypass)
-                self.transform(mut r, x, y, log, 0usize, parts, color, true, true, bypass)?
+                self.transform(mut r, scaling, x, y, log, 0usize, parts, color, true, true, bypass)?
             } else {
                 let (coded, parts) = motion(mut r, mut self.grid.as_mut_slice(), refs, lists,
                                             self.seq, self.p, x, y, log, skip, bypass)?
                 compensate(mut self.y, refs, lists, self.grid.as_slice(), x, y, n, 0usize)
                 compensate(mut self.u, refs, lists, self.grid.as_slice(), x, y, n, 1usize)
                 compensate(mut self.v, refs, lists, self.grid.as_slice(), x, y, n, 2usize)
-                if coded { self.transform(mut r, x, y, log, 0usize, parts, 1usize, true, true, bypass)? }
+                if coded { self.transform(mut r, scaling, x, y, log, 0usize, parts, 1usize, true, true, bypass)? }
             }
         }
         // A delta first signaled by a later coding unit does not change
@@ -283,7 +283,7 @@ impl Frame {
         }
     }
 
-    fn decode(mut self, mut r: Cabac, refs: [Picture], lists: Lists, entries: [usize]) -> Result<(), MediaError> {
+    fn decode(mut self, mut r: Cabac, scaling: [Scaling], refs: [Picture], lists: Lists, entries: [usize]) -> Result<(), MediaError> {
         let mut offsets: Vec<Offsets> = Vec.new()
         let n = 1usize << self.seq.ctu.to_u32()
         let log = self.seq.ctu
@@ -296,7 +296,7 @@ impl Frame {
                 let item = read_offsets(mut r, offsets.as_slice(), cols, self.p.sao_y, self.p.sao_c)
                 offsets.push(item)
             }
-            self.coding(mut r, refs, lists, (i % cols) * n, (i / cols) * n, log)?
+            self.coding(mut r, scaling, refs, lists, (i % cols) * n, (i / cols) * n, log)?
             if self.p.wavefront && i % cols == 1usize { r.synchronize() }
             let last = r.end()
             if r.bits.failed || last != (i + 1usize == cols * rows) {
@@ -341,6 +341,8 @@ struct State {
     video: Option<u32>,
     current: Option<Sequence>,
     sets: Vec<ShortSet>,
+    sps_scaling: Vec<Scaling>,
+    pps_scaling: Vec<Scaling>,
     settings: Option<Params>,
     pending: bool,
 }
@@ -348,7 +350,7 @@ struct State {
 impl State {
     fn create() -> State {
         State { refs: Vec.new(), previous: 0i64, poc_bits: 0u32, orders: Vec.new(), indexed: false,
-                video: None, current: None, sets: Vec.new(), settings: None, pending: false }
+                video: None, current: None, sets: Vec.new(), sps_scaling: Vec.new(), pps_scaling: Vec.new(), settings: None, pending: false }
     }
 
     fn resolve(mut self, mut lists: Lists, seq: Sequence, order: i64, at: usize) -> Result<(), MediaError> {
@@ -418,14 +420,14 @@ impl State {
         }
         if kind == 33u8 {
             let id = match self.video { Some(v) => v, None => return Err(media_err(.InvalidData, at, 1968u32)) }
-            self.current = Some(sequence(mut b, id, limits, mut self.sets)?)
+            self.current = Some(sequence(mut b, id, limits, mut self.sets, mut self.sps_scaling)?)
             self.settings = None
             self.pending = true
             return Ok(())
         }
         let seq = match self.current { Some(value) => value, None => return Err(media_err(.InvalidData, at, 1969u32)) }
         if kind == 34u8 {
-            self.settings = Some(params(mut b, seq)?)
+            self.settings = Some(params(mut b, seq, self.sps_scaling.len() > 0usize, mut self.pps_scaling)?)
             self.pending = true
             return Ok(())
         }
@@ -459,7 +461,9 @@ impl State {
         }
         let mut r = Cabac.start(take b, p.qp, p.table)
         let mut frame = Frame.create(seq, p)
-        frame.decode(mut r, self.refs.as_slice(), lists, entries.as_slice())?
+        let scaling = if self.pps_scaling.len() == 0usize { self.sps_scaling.as_slice() }
+                      else { self.pps_scaling.as_slice() }
+        frame.decode(mut r, scaling, self.refs.as_slice(), lists, entries.as_slice())?
         crop(frame.y, seq, 1usize, mut output.pixels)
         crop(frame.u, seq, 2usize, mut output.pixels)
         crop(frame.v, seq, 2usize, mut output.pixels)
