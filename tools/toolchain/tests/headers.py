@@ -51,6 +51,9 @@ typedef struct Widget Widget;
 typedef Widget *WidgetRef;
 WidgetRef panel_create(void);
 void panel_destroy(WidgetRef);
+typedef struct Session { int active; } Session;
+int session_open(Session *);
+void session_close(Session *);
 typedef struct Buffer Buffer;
 typedef Buffer *BufferRef;
 BufferRef image_create(void);
@@ -64,7 +67,7 @@ void resource_free(Resource *);
 """)
         source = bind(self.work, "lifecycle", header, self.work)
         destructors = re.findall(r"-> dtor `(\w+)`", source)
-        self.assertCountEqual(destructors, ["panel_destroy", "resource_free"])
+        self.assertCountEqual(destructors, ["panel_destroy", "resource_free", "session_close"])
         self.assertIn("pub fn image_destroy(", source)
         self.assertIn("pub fn hooks_destroy(", source)
 
