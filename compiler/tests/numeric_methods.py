@@ -73,6 +73,20 @@ class NumericMethods(unittest.TestCase):
             }
         """, "true\n48\n-5\n")
 
+    def test_nested_minimum_uses_argument_precision(self):
+        self.compare("""
+            fn damp(a: f32, b: f32, c: f32) -> f32 {
+                let x = clamp(min(a, b), 0.0, 1.0)
+                x * c
+            }
+            pub fn main() {
+                println(damp(2.0f32, 0.75f32, 4.0f32) == 3.0f32)
+                println(max(99u64, 18446744073709551615u64))
+                println(min(-1i16, 2i16))
+                println((-2.0f32).max(0.0f32) == 0.0f32)
+            }
+        """, "true\n18446744073709551615\n-1\ntrue\n")
+
     def test_invalid_methods(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             path = Path(work) / "main.slime"
