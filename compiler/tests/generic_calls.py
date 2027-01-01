@@ -140,6 +140,54 @@ class GenericCalls(unittest.TestCase):
                                     capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stdout)
 
+    def test_recursive_reuse_and_nested_container(self):
+        self.compare("""
+            fn recurse<T: Copy>(x: T, n: u32) -> T {
+                if n == 0u32 { x } else { recurse(x, n - 1u32) }
+            }
+            fn wrap<T>(x: T) -> Option<T> { Some(x) }
+            fn size<T>(rows: Vec<Vec<T>>) -> usize { rows.len() }
+            pub fn main() {
+                println(recurse(42i32, 4u32))
+                println(recurse(true, 3u32))
+                match wrap(66i32) { Some(y) => println(y), None => println(0i32) }
+                let mut row: Vec<i32> = Vec.new()
+                row.push(5i32)
+                let mut rows: Vec<Vec<i32>> = Vec.new()
+                rows.push(row)
+                println(size(rows))
+            }
+        """, "42\ntrue\n66\n1\n")
+
+    def test_copy_requirements(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            for body in [
+                'pub fn main() { println(id(String.from("hi"))) }',
+                'pub fn main() { println(id("text")) }',
+                'fn f(a: [i32]) { let b = id(a) }',
+                'fn f<T>(a: T) { let b = id(a) }',
+            ]:
+                path.write_text("fn id<T: Copy>(x:T) -> T { x }\n" + body)
+                for compiler in ("SLIME", "Z03_SLIMEC"):
+                    with self.subTest(compiler=compiler, body=body):
+                        run = subprocess.run([os.environ[compiler], "check", path],
+                                             capture_output=True, text=True, timeout=10)
+                        self.assertGreater(run.returncode, 0)
+                        self.assertIn("E0318", run.stdout + run.stderr)
+
+    def test_const_length_mismatch(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            path.write_text("""
+                fn count<T, const N: usize>(a: [T; N]) -> usize { N }
+                pub fn main() { println(count.<i32, 4>([4i32, 5i32])) }
+            """)
+            run = subprocess.run([os.environ["Z03_SLIMEC"], "check", path],
+                                 capture_output=True, text=True, timeout=10)
+            self.assertGreater(run.returncode, 0)
+            self.assertIn("E0301", run.stdout)
+
     def test_contradictory_arguments(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             path = Path(work) / "main.slime"
