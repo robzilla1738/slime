@@ -228,7 +228,8 @@ pub fn probe_opus_ogg(data: [u8], limits: MediaLimits) -> Result<OpusStreamInfo,
 fn decode_packet(packet: [u8], head: OpusHead, limits: MediaLimits, offset: usize, mut decoder: SilkDecoder) -> Result<(), MediaError> {
     let mut layout = Layout { start: 0usize, sizes: [0usize; 48] }
     let info = packet_layout(packet, offset, mut layout)?
-    if info.config >= 12u8 || head.mapping_family != 0u8 {
+    if info.config >= 12u8 { return Err(media_err(.UnsupportedCodec, offset, 1040u32)) }
+    if head.mapping_family != 0u8 {
         return Err(media_err(.UnsupportedFeature, offset, 1040u32))
     }
     let rate = info.bandwidth_khz.to_usize() * 2usize
@@ -254,6 +255,8 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: SilkDeco
     let tbl = make_ogg_crc32_table()
     let mut pos = 0usize
     let mut pages = 0usize
+    let mut sequence = 0u32
+    let mut ended = false
     let mut packets = 0usize
     let mut saw_head = false
     let mut saw_tags = false
@@ -322,8 +325,28 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: SilkDeco
             serial = pser
             head_latched = true
         } else if pser != serial {
+            if decode && ended && (data[pos + 5usize] & 2u8) != 0u8 &&
+               match_bytes8(data[body_start..page_end], 0usize, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8) {
+                return Err(media_err(.UnsupportedFeature, pos, 1042u32))
+            }
             pos = page_end
             continue
+        }
+        // Probing can inspect a partial stream. Synthesis requires an
+        // uninterrupted sequence so no missing samples go undetected.
+        if decode {
+            let flags = data[pos + 5usize]
+            if ended || flags & 0xf8u8 != 0u8 ||
+               ((flags & 1u8) != 0u8) != (pending_pkt.len() > 0usize) ||
+               ((flags & 2u8) != 0u8) != (pages == 0usize) ||
+               read_u32_le(data, pos + 18usize)? != sequence {
+                return Err(media_err(.InvalidData, pos, 1043u32))
+            }
+            sequence = sequence.wrapping_add(1u32)
+            ended = flags & 4u8 != 0u8
+            if (ended && granule == 0xffffffffffffffffu64) || granule < last_granule {
+                return Err(media_err(.InvalidData, pos, 1044u32))
+            }
         }
         pages += 1usize
         if granule != 0xffffffffffffffffu64 {
@@ -372,6 +395,7 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: SilkDeco
     if !saw_head {
         return Err(media_err(.InvalidHeader, 0usize, 1032u32))
     }
+    if decode && !ended { return Err(media_err(.Truncated, pos, 1045u32)) }
     Ok(OpusStreamInfo {
         head: head,
         serial_number: serial,
@@ -394,18 +418,21 @@ pub fn decode_opus_ogg(data: [u8], limits: MediaLimits) -> Result<AudioPcm, Medi
     }
     let start = (info.head.pre_skip.to_u64() * rate / 48u64).to_usize()
     let end = (info.last_granule * rate / 48u64).to_usize()
-    let mut samples: Vec<f32> = Vec.with_capacity((end - start) * channels)
+    let count = (end - start) * channels
     // RFC 6716 section 4.2.9, native-rate delay from the reference resampler.
     let delay = if rate == 8u64 { 4usize } else if rate == 12u64 { 9usize } else { 12usize }
     let gain = pow(10.0f64, info.head.output_gain_q8.to_f64() / 5120.0f64).to_f32()
-    for i in start..end {
-        for c in 0usize..channels {
-            let v = if i >= delay { decoder.samples[(i - delay) * channels + c] * gain } else { 0.0f32 }
-            samples.push(if v < -1.0f32 { -1.0f32 } else if v > 1.0f32 { 1.0f32 } else { v })
-        }
+    // Trim in place. If pre-skip is shorter than the decoder delay, copy
+    // backwards to preserve the unread samples while inserting silence.
+    for k in 0usize..count {
+        let dst = if start < delay { count - 1usize - k } else { k }
+        let src = start * channels + dst
+        let v = if src >= delay * channels { decoder.samples[src - delay * channels] * gain } else { 0.0f32 }
+        decoder.samples[dst] = if v < -1.0f32 { -1.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
     }
+    while decoder.samples.len() > count { let _ = decoder.samples.pop() }
     Ok(AudioPcm {
         sample_rate: rate.to_u32() * 1000u32, channels: channels.to_u32(), bits_per_sample: 16u32,
-        frames: (end - start).to_u64(), samples: samples,
+        frames: (end - start).to_u64(), samples: decoder.samples,
     })
 }

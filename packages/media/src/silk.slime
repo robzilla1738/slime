@@ -54,6 +54,8 @@ impl Range {
         }
     }
 
+    // SILK tables use a total of 256 even for uniform symbols.
+    // Dividing width by n directly would round the interval differently.
     fn uniform(mut self, n: u64) -> usize {
         let unit = (self.width >> 8u32) * (256u64 / n)
         let reversed = self.value / unit
@@ -69,7 +71,6 @@ impl Range {
         self.normalize()
         (n - 1u64 - reversed).to_usize()
     }
-
 }
 
 fn clamp(x: i32, lo: i32, hi: i32) -> i32 {
@@ -847,7 +848,6 @@ impl Channel {
         }
         for i in 0usize..320usize { self.history[i] = self.history[i + size] }
     }
-
 }
 
 // RFC 6716 section 4.2.7.1, tables 6 and 7.

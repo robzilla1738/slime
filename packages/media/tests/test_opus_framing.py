@@ -2,6 +2,7 @@
 import math
 import os
 from pathlib import Path
+import random
 import struct
 import subprocess
 import sys
@@ -69,7 +70,25 @@ def check(cli, root):
     for index, blob in enumerate(invalid):
         result = run(blob)
         assert result.returncode == 1 and b"ERR" in result.stderr, (index, result)
-    print("4 packed mono streams and", len(invalid), "rejection cases passed")
+    # Exercise malformed entropy payloads inside correctly framed, checksummed
+    # streams. SILK pads the final range with zeros and defines a waveform
+    # for any symbol sequence. Check bounds and duration, not fidelity.
+    rng = random.Random(1121)
+    skip = int.from_bytes(head[10:12], "little")
+    for band, hz in enumerate((8000, 12000, 16000)):
+        blob = bytearray(page(head, 0, 2) + page(tags, 1, 0))
+        ticks = 0
+        for n in range(768):
+            duration = rng.randrange(4)
+            length = rng.randint(2, 128)
+            toc = band * 32 + 8 * duration + rng.randrange(2) * 4
+            ticks += (480, 960, 1920, 2880)[duration]
+            blob.extend(page(bytes([toc]) + rng.randbytes(length), n + 2, 4 if n == 767 else 0, ticks))
+        result = run(blob)
+        assert result.returncode == 0, result
+        count = (ticks - skip) * hz // 48000
+        assert all(-1 <= v <= 1 for v in struct.unpack(f"<{count}f", out.read_bytes()))
+    print("4 packed streams,", len(invalid), "rejections and 2304 seeded entropy packets passed")
 
 
 if __name__ == "__main__":
