@@ -4458,3 +4458,31 @@ test "Self receiver fields keep concrete types in impl bodies" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_branch_text() {
+    let source = r#"namespace branch_text
+pub fn count(s:str, yes:bool) -> u64 {
+    let head = if yes { "" } else { s.concat("x") }
+    let cases:[(str,u64);3]=[("a$head",2u64), (s.clone(),3u64), (s.concat("b"),4u64)]
+    let n=0u64
+    for (name,k) in cases { n+=name.len*k }
+    n
+}
+test "tuple rows retain dynamic text through the loop" {
+    assert count("foo",true)==27u64
+    assert count("foo",false)==35u64
+}
+"#;
+    let dir = source_tree(
+        "branch_text",
+        &[
+            ("package.blood", "Package { name: \"branch_text\", caps: [] }\n"),
+            ("branch_text.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
