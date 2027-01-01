@@ -3054,3 +3054,49 @@ Stages two and three produced identical binaries and generated C.
 Builds took 18.65, 8.20 and 8.23 seconds. Stage two grew from 1,087,416
 to 1,104,088 bytes (+1.53%), with C growing from 2,910,389 to 2,927,126
 bytes. Binary size remains a qualification issue.
+
+### VM indexed places and linear scans
+
+Proof c2bdb262 and d86ece94, implementation 4eced3a5 and 734c2a3e,
+on arm64 macOS 27.3.1, Rust 1.100.1, Clang 23.1.8 and Python 3.15.3.
+Use release seed 44fc823d as SLIME and 0f02d33e as TABLE_SEED.
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/indexed/$d; done
+root=target/z03/indexed
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/vm_projection_cost.py
+python3 -B compiler/tests/collection_storage.py
+python3 -B compiler/tests/constant_arrays.py
+"$Z03_SLIMEC" test packages/mobile_core/src/lib.slime --json --no-record
+"$Z03_SLIMEC" test packages/mobile_core/src/lib.slime --json --no-record --backend native --rt compiler/rt/slime_selfhost_rt.c -o "$root/mobile"
+```
+
+Previously a 256-element array update and scan requested 50,552,971
+bytes, the push test 31,513,788 and indexed fields 50,626,456. Each
+doubling of input roughly quadrupled the allocation traffic. Scalar
+copies passed, but the borrow checker rejected a saved fixed array
+and the VM copied entire containers to read one item. The interpreter
+now borrows roots for projections and updates the selected value in
+place. MIR keeps a local field on its index for read and writeback.
+A saved fixed array of Copy elements remains independent, while a live
+slice of the same type prevents mutation. Index side effects run once.
+All three allocation probes passed the linear scaling check. The test
+measures requested bytes, not peak live allocations.
+
+All five projection cases, three collection cases, seven constant
+cases and the four mobile_core tests on both engines passed. Stages
+two and three produced identical C and binaries. Build times were
+20.46, 7.89 and 7.15 s. Binary size rose 368 bytes to 1,104,456,
+generated C grew 15,706 bytes to 2,942,832. Peak VM memory remains
+high on mobile workloads. Full temporary cleanup, deeper projections,
+the media package and release qualification remain open.
