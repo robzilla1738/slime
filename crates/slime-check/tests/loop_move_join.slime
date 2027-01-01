@@ -1,0 +1,53 @@
+enum Row { Numbers { data: Vec<u64> }, End }
+
+fn compact(mut stack: Vec<Row>, stop: usize) -> usize {
+    loop {
+        let .Some(row) = stack.pop() else { return 0usize }
+        match row {
+            Row.Numbers { data } => {
+                let mut nums = data
+                nums.push(11u64)
+                if nums.len() > stop {
+                    stack.push(Row.Numbers { data: nums })
+                    break
+                }
+                return nums.len()
+            },
+            .End => { return 0usize },
+        }
+    }
+    stack.len()
+}
+
+fn collect(mut out: Vec<String>, skip: bool) {
+    for i in 0usize..4usize {
+        let word = String.from("word")
+        if skip && i == 1usize {
+            out.push(take word)
+            continue
+        }
+        if word.len() == 4usize { out.push(take word) }
+    }
+    while out.len() < 5usize {
+        let marker = String.from("marker")
+        if skip {
+            out.push(take marker)
+            break
+        } else {
+            assert marker.len() == 6usize
+        }
+        out.push(take marker)
+    }
+}
+
+pub fn main() -> i32 {
+    let mut stack: Vec<Row> = Vec.new()
+    stack.push(Row.Numbers { data: Vec.new() })
+    if compact(mut stack, 0usize) != 1usize { return 1 }
+    if compact(mut stack, 9usize) != 2usize { return 2 }
+    let mut words: Vec<String> = Vec.new()
+    collect(mut words, true)
+    if words.len() != 5usize { return 3 }
+    if words[4usize].as_str() != "marker" { return 4 }
+    0
+}
