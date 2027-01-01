@@ -51,10 +51,70 @@ EOF
 "$S2" check "$TMP/e0406_ok.slime" >/dev/null
 echo "  PASS e0406_ok"
 
-# 3. Real corpus files exercising every Wave 4A parser/checker fix
+# 3. Round 2 soundness checks (no unsound generic unification, no type-param leak,
+#    module-isolated E0406 callee lookup, contextual `take(...)` call parsing)
+cat > "$TMP/r2_ab.slime" <<'EOF'
+struct A { x: i64 }
+struct B { y: i64 }
+pub fn main() {
+    let a: Vec<A> = Vec.new()
+    let b: Vec<B> = a
+}
+EOF
+set +e
+out_ab="$("$S2" check "$TMP/r2_ab.slime" 2>&1)"
+rc_ab=$?
+set -e
+if [ "$rc_ab" -eq 0 ] || ! printf '%s' "$out_ab" | grep -q 'E0301'; then
+    echo "FAIL r2_ab: rc=$rc_ab out=$out_ab" >&2
+    exit 1
+fi
+echo "  PASS r2_ab -> E0301"
+
+cat > "$TMP/r2_leak.slime" <<'EOF'
+fn leak<T>(x: i64) -> usize { T }
+pub fn main() { let _ = leak<i64>(1i64) }
+EOF
+set +e
+out_leak="$("$S2" check "$TMP/r2_leak.slime" 2>&1)"
+rc_leak=$?
+set -e
+if [ "$rc_leak" -eq 0 ] || ! printf '%s' "$out_leak" | grep -q 'E0302'; then
+    echo "FAIL r2_leak: rc=$rc_leak out=$out_leak" >&2
+    exit 1
+fi
+echo "  PASS r2_leak -> E0302"
+
+mkdir -p "$TMP/r2mod"
+cat > "$TMP/r2mod/other.slime" <<'EOF'
+pub fn foo(mut x: i64) -> i64 { x }
+EOF
+cat > "$TMP/r2mod/main.slime" <<'EOF'
+mod other
+fn foo(x: i64) -> i64 { x }
+pub fn main() -> i64 {
+    let x = 1i64
+    foo(x)
+}
+EOF
+"$S2" check "$TMP/r2mod/main.slime" >/dev/null
+echo "  PASS r2_mod_isolation"
+
+cat > "$TMP/r2_take.slime" <<'EOF'
+fn take(v: i64) -> i64 { v }
+fn id(v: i64) -> i64 { v }
+pub fn main() -> i64 { id(take(1i64)) + id((take(2i64))) }
+EOF
+"$S2" check "$TMP/r2_take.slime" >/dev/null
+echo "  PASS r2_take_call"
+
+# 4. Real corpus files exercising every Wave 4A parser/checker fix
 cd "$ROOT"
 for f in \
     std/cli.slime \
+    std/toml.slime \
+    std/xml.slime \
+    std/yaml.slime \
     std/io_stream.slime \
     std/http.slime \
     std/result.slime \
@@ -75,10 +135,6 @@ for f in \
     std/iter.slime \
     std/map.slime \
     std/set.slime \
-    std/cli.slime \
-    std/toml.slime \
-    std/xml.slime \
-    std/yaml.slime \
     packages/color_oklab/src/lib.slime \
     packages/crc_hash/src/lib.slime \
     packages/hex_base64/src/lib.slime \

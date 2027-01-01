@@ -911,7 +911,7 @@ fn parse_call_args(toks: [Token], mut p: Parser) -> (u32, u32) {
             let nk = peek_kind(toks, p, 1usize)
             let is_mod = match nk {
                 .Ident => true, .SelfLower => true, .Take => true, .Test => true,
-                .LParen => true, .LBracket => true,
+                .LBracket => true,
                 _ => false,
             }
             if is_mod { let _ = bump_idx(toks, mut p); mode = .Take }
