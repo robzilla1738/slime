@@ -1965,9 +1965,18 @@ impl BloodCtx<'_> {
                         .into(),
                 )
             }
-            Expr::If { then_body, .. } => match then_body.last() {
-                Some(Stmt::Expr(expr)) => self.infer_expr_type(expr),
-                _ => None,
+            Expr::If { then_body, else_body, .. } => {
+                let ty = match then_body.last() {
+                    Some(Stmt::Expr(expr)) => self.infer_expr_type(expr),
+                    _ => None,
+                };
+                ty.or_else(|| match else_body.as_deref()? {
+                    Expr::Block(stmts, _) => match stmts.last()? {
+                        Stmt::Expr(value) => self.infer_expr_type(value),
+                        _ => None,
+                    }
+                    other => self.infer_expr_type(other),
+                })
             },
             Expr::Char(_, _) => Some("u8".to_owned()),
             Expr::Field(base, field, _) => {
@@ -3012,6 +3021,11 @@ impl BloodCtx<'_> {
 
     fn render_as_usize(&mut self, expr: &Expr) -> String {
         let ty = self.infer_expr_type(expr);
+        if matches!(expr,Expr::If{..}|Expr::Match{..}|Expr::Block(..)) {
+            let width = ty.as_deref().filter(|t|is_int_type_name(t)).unwrap_or("u64");
+            let value = self.render_expr(expr,Some(width));
+            return if width == "usize" { format!("({value})") } else { format!("({value}).to_usize()") };
+        }
         if ty.as_deref().is_some_and(|t| t != "usize" && is_int_type_name(t)) ||
             (ty.is_none() && matches!(expr, Expr::Ident(..) | Expr::Field(..) | Expr::Binary(..) | Expr::Call { .. })) {
             let s = self.render_expr(expr, ty.as_deref());
