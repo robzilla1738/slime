@@ -551,6 +551,62 @@ pub(crate) fn call_dispatch_with_child(
     call_dispatch(ptr::from_mut(&mut ctx), func_id, args, ret_buf)
 }
 
+/// Invokes a compiled coroutine entry point using an existing caller `JitContext`.
+pub(crate) fn call_coro_child(
+    ctx_ptr: *mut JitContext,
+    dispatch: &DispatchTable,
+    slot_id: u32,
+    func_id: u32,
+    ret_buf: &mut [u8],
+) -> u32 {
+    if ctx_ptr.is_null() {
+        return TrapCode::Panic as u32;
+    }
+    let code_addr = dispatch.load(FuncId(slot_id));
+    if code_addr == 0 {
+        return TrapCode::Panic as u32;
+    }
+    invoke_code_addr(ctx_ptr, func_id, code_addr, &[], ret_buf)
+}
+
+/// Invokes a root compiled coroutine entry point on a worker `JitHostState`.
+pub(crate) fn call_coro_with_child(
+    hdr: DispatchHeader,
+    coro_dispatch: &DispatchTable,
+    slot_id: u32,
+    host: &mut JitHostState,
+    func_id: u32,
+    ret_buf: &mut [u8],
+) -> u32 {
+    let needed = hdr.max_call_depth as usize;
+    if host.frame_stack.len() < needed {
+        host.frame_stack.resize(needed, TrapFrameSlot::default());
+    }
+    let frame_stack_ptr = host.frame_stack.as_mut_ptr();
+    let frame_stack_len = host.frame_stack.len() as u32;
+    let host_ptr = ptr::from_mut(host);
+    let mut ctx = JitContext {
+        dispatch_table: hdr.dispatch_table as *const AtomicUsize,
+        dispatch_len: hdr.dispatch_len,
+        trap_span_file: 0,
+        trap_span_start: 0,
+        trap_span_end: 0,
+        trap_code: 0,
+        call_depth: 0,
+        max_call_depth: hdr.max_call_depth,
+        host_ptr,
+        edit_words: hdr.edit_words as *const usize,
+        trap_operand_kind: 0,
+        trap_val0: 0,
+        trap_val1: 0,
+        frame_stack_ptr,
+        frame_stack_len,
+        stack_bytes: 0,
+        max_stack_bytes: safe_max_stack_bytes(),
+    };
+    call_coro_child(ptr::from_mut(&mut ctx), coro_dispatch, slot_id, func_id, ret_buf)
+}
+
 /// Invokes the compiled function currently stored at `func_id` in `ctx`'s dispatch table.
 ///
 /// Returns `0` on success, or `TrapCode as u32` on trap.

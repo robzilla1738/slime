@@ -105,6 +105,55 @@ pub(crate) fn compile_body_with_osr(
     verify_memory: bool,
     osr_entry: Option<(slime_mir::BlockId, &[bool])>,
 ) -> Result<ClFuncId, String> {
+    compile_body_inner(jit, imports, fb_ctx, mir_module, mir_func, intern_type, literals, edit_words, verify_memory, osr_entry, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_coro_body(
+    jit: &mut JITModule,
+    imports: &RuntimeImports,
+    fb_ctx: &mut FunctionBuilderContext,
+    mir_module: &Module,
+    mir_func: &Function,
+    intern_type: &mut impl FnMut(&Type) -> u32,
+    literals: &mut Vec<(cranelift_module::DataId, std::sync::Arc<[u8]>)>,
+    layout: std::sync::Arc<crate::conc::coro::CoroFrameLayout>,
+    suspend_blocks: Vec<(slime_mir::BlockId, u32, crate::conc::coro::CoroSuspendKind)>,
+) -> Result<ClFuncId, String> {
+    compile_body_inner(
+        jit,
+        imports,
+        fb_ctx,
+        mir_module,
+        mir_func,
+        intern_type,
+        literals,
+        0,
+        false,
+        None,
+        Some((layout, suspend_blocks)),
+    )
+}
+
+type CoroCompileSpec = (
+    std::sync::Arc<crate::conc::coro::CoroFrameLayout>,
+    Vec<(slime_mir::BlockId, u32, crate::conc::coro::CoroSuspendKind)>,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn compile_body_inner(
+    jit: &mut JITModule,
+    imports: &RuntimeImports,
+    fb_ctx: &mut FunctionBuilderContext,
+    mir_module: &Module,
+    mir_func: &Function,
+    intern_type: &mut impl FnMut(&Type) -> u32,
+    literals: &mut Vec<(cranelift_module::DataId, std::sync::Arc<[u8]>)>,
+    edit_words: usize,
+    verify_memory: bool,
+    osr_entry: Option<(slime_mir::BlockId, &[bool])>,
+    coro_spec: Option<CoroCompileSpec>,
+) -> Result<ClFuncId, String> {
     if let Some((header, present)) = osr_entry {
         if mir_func.extern_c.is_some() || mir_func.intrinsic.is_some() || edit_words > 0 {
             return Err(format!("OSR entry unsupported for `{}`", mir_func.name));
@@ -114,14 +163,15 @@ pub(crate) fn compile_body_with_osr(
         }
     }
     let sig = unified_signature(jit);
-    let sym_name = match osr_entry {
-        Some((header, _)) => format!(
+    let sym_name = match (&osr_entry, &coro_spec) {
+        (Some((header, _)), _) => format!(
             "__slime_osr_{}_{}_{}",
             mir_func.id.0,
             header.0,
             sanitize_name(&mir_func.name)
         ),
-        None => format!("__slime_fn_{}_{}", mir_func.id.0, sanitize_name(&mir_func.name)),
+        (None, Some(_)) => format!("__slime_jcoro_{}_{}", mir_func.id.0, sanitize_name(&mir_func.name)),
+        (None, None) => format!("__slime_fn_{}_{}", mir_func.id.0, sanitize_name(&mir_func.name)),
     };
     let cl_fid = jit
         .declare_function(&sym_name, Linkage::Export, &sig)
@@ -345,7 +395,10 @@ pub(crate) fn compile_body_with_osr(
     }
 
     let shadow_prologue_blk = verify_memory.then(|| builder.create_block());
-    if shadow_prologue_blk.is_none() {
+    let is_coro = coro_spec.is_some();
+    if is_coro {
+        // Defer coro frame-pointer lookup + state dispatch until `FnLowerer` is built.
+    } else if shadow_prologue_blk.is_none() {
         if let Some((_, present)) = osr_entry {
             for (i, &is_live) in present.iter().enumerate() {
                 let sz = local_sizes[i];
@@ -402,7 +455,7 @@ pub(crate) fn compile_body_with_osr(
         .get(target_mir_block.index())
         .copied()
         .ok_or_else(|| format!("invalid entry block {:?} in `{}`", target_mir_block, mir_func.name))?;
-    if shadow_prologue_blk.is_none() {
+    if !is_coro && shadow_prologue_blk.is_none() {
         builder.ins().jump(entry_target, &[]);
     }
 
@@ -429,7 +482,42 @@ pub(crate) fn compile_body_with_osr(
         verify_memory,
         current_span: mir_func.span,
         temp_slots: Vec::new(),
+        coro_layout: None,
+        coro_suspend_blocks: HashMap::new(),
     };
+
+    if let Some((layout, sblks)) = coro_spec {
+        let fp_call = lowerer.runtime_call(Helper::CoroFramePtr, &[lowerer.ctx_ptr])?;
+        let fp = lowerer.builder.inst_results(fp_call)[0];
+        let st_call = lowerer.runtime_call(Helper::CoroGetState, &[lowerer.ctx_ptr])?;
+        let st = lowerer.builder.inst_results(st_call)[0];
+        let init_blk = lowerer.builder.create_block();
+        let mut sw = Switch::new();
+        for (bid, state_id, kind) in sblks {
+            let resume_blk = lowerer.builder.create_block();
+            sw.set_entry(u128::from(state_id), resume_blk);
+            lowerer
+                .coro_suspend_blocks
+                .insert(bid, (state_id, resume_blk, kind));
+        }
+        sw.emit(&mut lowerer.builder, st, init_blk);
+        lowerer.builder.switch_to_block(init_blk);
+        for i in 0..lowerer.local_slots.len() {
+            if layout.local_offsets.get(i).copied().flatten().is_none() {
+                let sz = lowerer.local_sizes[i];
+                if sz > 0 {
+                    let slot_addr =
+                        lowerer
+                            .builder
+                            .ins()
+                            .stack_addr(lowerer.ptr_ty, lowerer.local_slots[i], 0);
+                    emit_memzero_raw(&mut lowerer.builder, slot_addr, sz);
+                }
+            }
+        }
+        lowerer.builder.ins().jump(entry_target, &[]);
+        lowerer.coro_layout = Some((fp, layout));
+    }
 
     // Failure returns skip the normal successor and its drops. Use the
     // verified ownership state *after* argument moves, excluding the result.
@@ -498,9 +586,25 @@ pub(crate) struct FnLowerer<'a, 'f> {
     pub(crate) verify_memory: bool,
     pub(crate) current_span: Span,
     pub(crate) temp_slots: Vec<(StackSlot, u32)>,
+    pub(crate) coro_layout: Option<(ClValue, std::sync::Arc<crate::conc::coro::CoroFrameLayout>)>,
+    pub(crate) coro_suspend_blocks:
+        HashMap<slime_mir::BlockId, (u32, Block, crate::conc::coro::CoroSuspendKind)>,
 }
 
 impl<'a, 'f> FnLowerer<'a, 'f> {
+    pub(crate) fn local_addr(&mut self, index: usize) -> ClValue {
+        if let Some((fp, ref layout)) = self.coro_layout {
+            if let Some(off) = layout.local_offsets.get(index).copied().flatten() {
+                return if off == 0 {
+                    fp
+                } else {
+                    self.builder.ins().iadd_imm_s(fp, i64::from(off))
+                };
+            }
+        }
+        self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[index], 0)
+    }
+
     pub(crate) fn type_align(&self, ty: &Type) -> u32 {
         type_size_align_abi(self.module, ty).map_or(1, |(_, a)| a.max(1))
     }
@@ -855,7 +959,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         // The original failure remains the observable status. Run lexical
         // cleanup of scalar handles before dropping collection storage.
         for &(local, fid) in glue {
-            let slot = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[local.index()], 0);
+            let slot = self.local_addr(local.index());
             let arg = if self.module.functions[fid.index()].intrinsic.is_some() {
                 slot
             } else {
@@ -868,7 +972,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             emit_stub_dispatch_fid(&mut self.builder, self.ptr_ty, self.indirect_sig_ref, self.ctx_ptr, fid, arg, ret);
         }
         for &local in drops {
-            let slot = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[local.index()], 0);
+            let slot = self.local_addr(local.index());
             self.emit_drop_at(slot, &self.func.locals[local.index()].ty, self.current_span)?;
         }
         self.emit_return_code(status)?;
@@ -921,7 +1025,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 self.current_span = *span;
                 let sz = self.local_sizes[local.index()];
                 if sz > 0 {
-                    let addr = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[local.index()], 0);
+                    let addr = self.local_addr(local.index());
                     emit_memzero_raw(&mut self.builder, addr, sz);
                     self.emit_shadow_mark(addr, sz, SlotAction::MarkUninit)?;
                 }
@@ -930,7 +1034,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             Statement::StorageDead { local, span } => {
                 self.current_span = *span;
                 let ty = self.func.locals[local.index()].ty.clone();
-                let addr = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[local.index()], 0);
+                let addr = self.local_addr(local.index());
                 self.emit_drop_at(addr, &ty, *span)?;
                 let sz = self.local_sizes[local.index()];
                 if sz > 0 {

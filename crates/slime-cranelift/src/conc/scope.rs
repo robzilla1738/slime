@@ -569,7 +569,7 @@ pub(crate) extern "C" fn rt_task_spawn(
     let Some(hdr) = snapshot_dispatch_header(ctx) else {
         return TrapCode::Panic as u32;
     };
-    let Some((scope, module, sync)) = with_host_mut(ctx, |host| {
+    let Some((scope, module, sync, coro_table)) = with_host_mut(ctx, |host| {
         let scope = host
             .sync
             .scopes
@@ -577,7 +577,12 @@ pub(crate) extern "C" fn rt_task_spawn(
             .unwrap_or_else(|e| e.into_inner())
             .get(&scope_id)
             .cloned();
-        (scope, Arc::clone(&host.module), Arc::clone(&host.sync))
+        (
+            scope,
+            Arc::clone(&host.module),
+            Arc::clone(&host.sync),
+            host.coro_table.clone(),
+        )
     }) else {
         return TrapCode::Panic as u32;
     };
@@ -645,10 +650,188 @@ pub(crate) extern "C" fn rt_task_spawn(
             let module_step = Arc::clone(&module);
             let child_setup = Arc::clone(&child);
             let child_step = Arc::clone(&child);
-            let mut fiber: Option<Box<crate::trampoline::fiber::TaskFiber>> = None;
-            let mut has_permit = false;
-            let mut waiting_permit = false;
-            let step = Box::new(move |frame: &mut slime_tasks::TaskFrame| -> TaskPoll {
+            let coro_entry = (discard_fid < 0)
+                .then_some(coro_table.as_ref())
+                .flatten()
+                .filter(|ct| ct.roots.contains(&task_func))
+                .and_then(|ct| {
+                    ct.slots
+                        .get(&task_func)
+                        .map(|(slot, layout)| (Arc::clone(ct), *slot, Arc::clone(layout)))
+                });
+            let step: Box<dyn FnMut(&mut slime_tasks::TaskFrame) -> TaskPoll + Send> =
+                if let Some((coro_tbl, coro_slot, coro_layout)) = coro_entry {
+                    sync_step.coro_spawned.fetch_add(1, Ordering::Relaxed);
+                    let mut root_frame: Option<Box<super::coro::CoroFrame>> = None;
+                    let mut parked_host: Option<Box<JitHostState>> = None;
+                    let mut has_permit = false;
+                    let mut waiting_permit = false;
+                    Box::new(move |frame: &mut slime_tasks::TaskFrame| -> TaskPoll {
+                        if child_step.finished.load(Ordering::Acquire) {
+                            return TaskPoll::Completed;
+                        }
+                        let canceled = frame.cancelled || scope_failed.load(Ordering::Acquire) != 0;
+                        if !has_permit {
+                            match try_acquire_running(&scope_rt, frame.id, canceled) {
+                                RunningPermit::Free => {}
+                                RunningPermit::Acquired => has_permit = true,
+                                RunningPermit::Blocked => {
+                                    if !waiting_permit {
+                                        child_step.wait_slot.begin(
+                                            &format!("task running limit in scope #{}", scope_rt.id),
+                                            false,
+                                            false,
+                                        );
+                                        waiting_permit = true;
+                                    }
+                                    return TaskPoll::Pending;
+                                }
+                            }
+                        }
+                        if waiting_permit {
+                            child_step.wait_slot.end();
+                            waiting_permit = false;
+                        }
+                        if root_frame.is_none() {
+                            sync_step
+                                .task_waits
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(frame.id, Arc::clone(&child_step.wait_slot));
+                            if canceled {
+                                finish_child(&scope_rt, &child_step, &sync_step, has_permit, true, false);
+                                has_permit = false;
+                                return TaskPoll::Cancelled;
+                            }
+                            let mut rf = Box::new(super::coro::CoroFrame::new(
+                                &coro_layout,
+                                Arc::clone(&sync_step.coro_live_frame_bytes),
+                            ));
+                            rf.write_root_arg(&coro_layout, ctx_arg);
+                            root_frame = Some(rf);
+                            child_step.started.store(true, Ordering::Release);
+                        }
+                        let Some(rf) = root_frame.take() else {
+                            return TaskPoll::Completed;
+                        };
+                        let mut host = parked_host.take().unwrap_or_else(|| {
+                            let reused = sync_step
+                                .idle_hosts
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .pop();
+                            let mut h = reused.unwrap_or_else(|| {
+                                spawn_child_host(
+                                    Arc::clone(&module_step),
+                                    Arc::clone(&sync_step),
+                                    child_step.caps.share(),
+                                )
+                            });
+                            if !Arc::ptr_eq(&h.module, &module_step) {
+                                h.module = Arc::clone(&module_step);
+                            }
+                            h.caps_slot = child_step.caps.share();
+                            h.inherit_inputs(child_step.inputs.clone());
+                            h.scope_failure = Some(Arc::clone(&scope_failed));
+                            h.current_scope_id = scope_rt.id;
+                            Box::new(h)
+                        });
+                        host.coro_exec = Some(super::coro::CoroExecState {
+                            cur_frame: Some(rf),
+                            table: Arc::clone(&coro_tbl),
+                            tid: frame.id,
+                            cancelled: canceled,
+                            live_bytes: Arc::clone(&sync_step.coro_live_frame_bytes),
+                        });
+                        let mut ret = [0u8; 4];
+                        let st = crate::trampoline::call_coro_with_child(
+                            hdr,
+                            &coro_tbl.dispatch,
+                            coro_slot,
+                            &mut host,
+                            task_func.0,
+                            &mut ret,
+                        );
+                        let returned_frame = host.coro_exec.take().and_then(|mut ex| ex.cur_frame.take());
+                        child_step.result.lock().unwrap_or_else(|e| e.into_inner()).add(&host);
+                        if st == super::coro::CORO_PENDING {
+                            root_frame = returned_frame;
+                            if host.is_coro_recyclable() {
+                                host.reset_for_coro_recycle();
+                                let mut idle = sync_step
+                                    .idle_hosts
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if idle.len() < 64 {
+                                    idle.push(*host);
+                                }
+                            } else {
+                                host.alloc_count = 0;
+                                host.free_count = 0;
+                                host.drop_count = 0;
+                                host.stdout.clear();
+                                parked_host = Some(host);
+                            }
+                            if has_permit {
+                                release_running(&scope_rt);
+                                has_permit = false;
+                            }
+                            frame.resumable = true;
+                            TaskPoll::Pending
+                        } else {
+                            drop(returned_frame);
+                            let rc = if st != 0 {
+                                st as i32
+                            } else {
+                                i32::from_ne_bytes(ret)
+                            };
+                            if st != 0 {
+                                child_step.trapped.store(true, Ordering::Release);
+                                let code = TrapCode::from_u32(st).unwrap_or(TrapCode::Panic);
+                                host.unwind_held_locks_with_poison(
+                                    code,
+                                    slime_mir::Span::synthetic(),
+                                    code.as_str(),
+                                );
+                            }
+                            if rc != 0 {
+                                let _ = scope_failed.compare_exchange(
+                                    0,
+                                    rc,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                );
+                                scope_cancel();
+                            }
+                            if host.is_coro_recyclable() {
+                                host.reset_for_coro_recycle();
+                                let mut idle = sync_step
+                                    .idle_hosts
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if idle.len() < 64 {
+                                    idle.push(*host);
+                                }
+                            }
+                            let was_t = child_step.trapped.load(Ordering::Acquire);
+                            finish_child(
+                                &scope_rt,
+                                &child_step,
+                                &sync_step,
+                                has_permit,
+                                frame.cancelled,
+                                was_t,
+                            );
+                            has_permit = false;
+                            TaskPoll::Completed
+                        }
+                    })
+                } else {
+                    sync_step.fiber_spawned.fetch_add(1, Ordering::Relaxed);
+                    let mut fiber: Option<Box<crate::trampoline::fiber::TaskFiber>> = None;
+                    let mut has_permit = false;
+                    let mut waiting_permit = false;
+                    Box::new(move |frame: &mut slime_tasks::TaskFrame| -> TaskPoll {
                 if child_step.finished.load(Ordering::Acquire) {
                     return TaskPoll::Completed;
                 }
@@ -764,7 +947,8 @@ pub(crate) extern "C" fn rt_task_spawn(
                     }
                     TaskPoll::Pending
                 }
-            });
+            })
+            };
             let tid = {
                 let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if inner.scope.is_none() || inner.joining {
