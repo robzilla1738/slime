@@ -1,8 +1,8 @@
 //! A scoped child with a discard hook still uses the compact JIT frame.
 use slime_cranelift::{JitOptions, LiveSession};
 use slime_mir::{
-    verify_module, ConstValue, FuncId, Function, MirIntrinsic, Module, Operand, Place, Span,
-    Terminator, Type,
+    verify_module, ConstValue, FuncId, Function, MirIntrinsic, Module, Operand, Place, PrintFormat,
+    Span, Statement, Terminator, Type,
 };
 use slime_vm::Value;
 
@@ -116,8 +116,31 @@ fn run(n: usize, status: i32, with_discard: bool, static_scope: bool) -> LiveSes
         let mut f = Function::new("discard", Type::Unit, sp());
         f.add_param("ctx", Type::U64, false, sp());
         let bb = f.add_block();
+        f.block_mut(bb).push(Statement::Print {
+            format: PrintFormat::Signed,
+            value: Some(Operand::Const(ConstValue::I32(1))),
+            newline: true,
+            span: sp(),
+        });
         f.block_mut(bb).set_term(Terminator::Return {
-            value: Operand::Const(ConstValue::Unit), span: sp(),
+            value: Operand::Const(ConstValue::Unit),
+            span: sp(),
+        });
+        m.add_function(f)
+    };
+    let on_cancel = {
+        let mut f = Function::new("on_cancel", Type::Unit, sp());
+        f.add_param("ctx", Type::U64, false, sp());
+        let bb = f.add_block();
+        f.block_mut(bb).push(Statement::Print {
+            format: PrintFormat::Signed,
+            value: Some(Operand::Const(ConstValue::I32(2))),
+            newline: true,
+            span: sp(),
+        });
+        f.block_mut(bb).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::Unit),
+            span: sp(),
         });
         m.add_function(f)
     };
@@ -129,7 +152,7 @@ fn run(n: usize, status: i32, with_discard: bool, static_scope: bool) -> LiveSes
         MirIntrinsic::TaskSpawn {
             task_fn,
             discard: with_discard.then_some(discard),
-            on_cancel: None,
+            on_cancel: with_discard.then_some(on_cancel),
         },
     );
     let mut parent = Function::new("parent", Type::I32, sp());
@@ -145,10 +168,17 @@ fn run(n: usize, status: i32, with_discard: bool, static_scope: bool) -> LiveSes
             Type::I32,
             MirIntrinsic::TaskScopeRun {
                 tasks: vec![task_fn, task_fn],
-                on_cancel: vec![discard, discard],
+                on_cancel: vec![on_cancel, on_cancel],
             },
         );
-        call_ret(&mut parent, start, run_scope, vec![Operand::copy_local(h)], Some(rc), end);
+        call_ret(
+            &mut parent,
+            start,
+            run_scope,
+            vec![Operand::copy_local(h)],
+            Some(rc),
+            end,
+        );
     } else {
         let sc = parent.add_local("sc", Type::U64, false, sp());
         let tid = parent.add_local("tid", Type::U64, true, sp());
@@ -168,7 +198,7 @@ fn run(n: usize, status: i32, with_discard: bool, static_scope: bool) -> LiveSes
             vec![
                 Operand::copy_local(sc),
                 Operand::Const(ConstValue::U64(1)),
-                Operand::Const(ConstValue::Bool(false)),
+                Operand::Const(ConstValue::Bool(true)),
             ],
             None,
             b[1],
@@ -297,7 +327,26 @@ fn dynamic_discard_keeps_compact_workers() {
     assert_eq!(static_hooked.fiber_spawned_count(), 0);
     assert_eq!(static_hooked.alloc_count(), static_hooked.free_count());
 
-    let failed = run(2, 17, true, false);
+    let mut failed = run(1, 17, true, false);
+    assert_eq!(failed.coro_spawned_count(), 3);
     assert_eq!(failed.fiber_spawned_count(), 0);
     assert_eq!(failed.alloc_count(), failed.free_count());
+    let output = failed.take_stdout();
+    let mut hooks: Vec<_> = output.lines().collect();
+    hooks.sort_unstable();
+    assert_eq!(
+        hooks,
+        ["1", "2"],
+        "one pre-start discard and one started cancellation hook"
+    );
+
+    let mut static_failed = run(1, 17, true, true);
+    assert_eq!(static_failed.coro_spawned_count(), 3);
+    assert_eq!(static_failed.fiber_spawned_count(), 0);
+    assert_eq!(static_failed.alloc_count(), static_failed.free_count());
+    assert_eq!(
+        static_failed.take_stdout(),
+        "2\n2\n",
+        "both started tasks get one cancellation hook"
+    );
 }
