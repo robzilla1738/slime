@@ -1206,3 +1206,32 @@ cargo clippy -q --offline --locked -p slime-migrate --lib --test z01_generated -
 ```
 
 Package-wide migration, static storage and qualification remain open. The individual order evidence has the local command context and measured results.
+
+## Staging merges 257–260
+
+- cd1f9929 translates Rust text patterns, including UTF-8 character cases.
+  The independent reviewer cases and source commands are in
+  [Z01 text patterns](../Z01/text-patterns.md).
+- e28b06f1 resolves generic static trait methods for concrete receiver types.
+  The independent u32/u64 reviewer case passed VM, JIT, native and Wasm.
+- ae986d86 translates inline Rust glob imports and Option callback patterns.
+  The independent Rust and translated Slime cases passed; see
+  [Z01 Option patterns](../Z01/option-patterns.md).
+- ef6736b6 admits pollable S04 tasks with discard and cancellation hooks to
+  compact JIT frames. A new reviewer case covered zero, one and seven parent
+  scopes and a failed single parent. The existing discard and mixed-route
+  cases passed. See [S04 discard](../S04/discard.md). Network waits and the
+  million-task qualification remain open.
+
+The S04 reviewer used these focused commands on macOS arm64 with Rust 1.100.1
+and LLVM 23.1.8. The other order pages record their exact commands.
+
+```sh
+PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/opt/lld@23/bin:$PATH" CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=../jan-dispatch/target cargo test --locked --offline -p slime-cranelift --test s04_review_discard_boundaries compact_discard_handles_empty_single_and_many_parents -- --nocapture
+PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/opt/lld@23/bin:$PATH" CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=../jan-dispatch/target cargo test --locked --offline -q -p slime-cranelift --test s04_discard
+PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/opt/lld@23/bin:$PATH" CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=../jan-dispatch/target cargo test --locked --offline -q -p slime-cranelift --test s04_review_aspen_jit_coro_adversarial mixed_coro_and_fiber_fallbacks_plus_verify_memory
+PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/opt/lld@23/bin:$PATH" CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=../jan-dispatch/target cargo clippy --locked --offline -q -p slime-cranelift --test s04_review_discard_boundaries --no-deps -- -D warnings
+```
+
+All four checks passed. These are staged implementation checks, not formal
+acceptance or final candidate qualification.

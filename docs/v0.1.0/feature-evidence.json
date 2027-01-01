@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "218bf46783c5398fde25709438e1db673fbeb798",
-    "note": "256 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "ef6736b6ff1d4d6644172e0a2c33ead44a123cb6",
+    "note": "260 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -282,8 +282,8 @@
     "state": "Implemented"
   },
   "S04": {
-    "commit": "02602cf20a902768a594ad0b3efe1a6d734016ee",
-    "note": "Compact JIT admission, joins, static task scopes and leaf lock callbacks passed focused checks. Network waits, discard paths, other engines and the million-task proof remain open.",
+    "commit": "ef6736b6ff1d4d6644172e0a2c33ead44a123cb6",
+    "note": "Pollable tasks with discard and cancellation hooks use compact JIT frames in dynamic and static scopes. Independent boundary, hook-once and unsupported fiber controls passed; network waits and million-task qualification remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -480,14 +480,14 @@
     "state": "Implemented"
   },
   "Z01": {
-    "commit": "218bf46783c5398fde25709438e1db673fbeb798",
-    "note": "Owning iteration, Hasher dispatch, nested visibility and checked Cargo-generated includes pass focused Rust/Slime review. Checked HIR translation has three remaining errors at this checkpoint.",
+    "commit": "ae986d86e9953b59409d52f97952fcbb53cf344e",
+    "note": "Text patterns, inline globs and Option callbacks passed independent Rust and translated Slime checks. UTF-8 boundary and map_or follow-ups remain under review.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "473b5a082b3106ff4f2863f5b94852a7b44266de",
-    "note": "Package-qualified task providers and streaming BLAKE3 pass independent proof. K-means static trait dispatch and broader package coverage remain open.",
+    "commit": "e28b06f171f91726ba948a0415e9026a7a9f7bb0",
+    "note": "Concrete generic static trait dispatch passed independent four-engine review. The K-means package reached 77/77 JIT tests; a 78th independent case exposed a nested provider check gap still being repaired.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
