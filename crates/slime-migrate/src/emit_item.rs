@@ -1,6 +1,7 @@
 //! Rust item emitter: modules, uses, structs, enums, traits, impls, functions, tests, and derives.
 
 pub(crate) mod display;
+pub(crate) mod into_text;
 
 use crate::emit::Emitter;
 use crate::keywords::{escape_ident, escape_path_seg};
@@ -21,6 +22,7 @@ use syn::{
 impl Emitter {
     /// Emits a full parsed Rust file, preserving inner docs, comments, and item ordering.
     pub fn emit_file(&mut self, file: &syn::File) {
+        self.text_bound = into_text::TextBound::for_items(&file.items);
         self.display_paths = display::paths(&file.items);
         syn::visit::Visit::visit_file(&mut self.dispatch, file);
         if let Some(first) = file.items.first() {
@@ -116,6 +118,7 @@ impl Emitter {
             self.emit_item(item);
         }
         self.emit_float_helpers();
+        self.text_bound.emit(&mut self.out, self.indent);
         if only_set.is_none() {
             self.flush_eof_comments();
         }
@@ -524,6 +527,7 @@ impl Emitter {
         let name = escape_ident(&im.ident.to_string());
         if let Some((_, items)) = &im.content {
             let parent_display = std::mem::replace(&mut self.display_paths, display::paths(items));
+            let parent_text = std::mem::replace(&mut self.text_bound, into_text::TextBound::for_items(items));
             let parent_casts = std::mem::take(&mut self.float_casts);
             let prev_test = self.in_test_context;
             if is_cfg_test {
@@ -539,6 +543,8 @@ impl Emitter {
                 self.emit_item(sub);
             }
             self.emit_float_helpers();
+            self.text_bound.emit(&mut self.out, self.indent);
+            self.text_bound = parent_text;
             self.float_casts = parent_casts;
             self.display_paths = parent_display;
             let end_line = im
@@ -1016,7 +1022,8 @@ impl Emitter {
         }
         self.write_indent();
         self.emit_vis(vis);
-        let prelude = self.emit_fn_sig(&mf.sig, true);
+        let specialized = self.text_bound.specialize(&mf.sig);
+        let prelude = self.emit_fn_sig(specialized.as_ref().unwrap_or(&mf.sig), true);
         self.out.push(' ');
         self.emit_block_with_prelude(&mf.block, &prelude);
         self.out.push('\n');
@@ -1073,7 +1080,8 @@ impl Emitter {
 
         self.write_indent();
         self.emit_vis(&func.vis);
-        let prelude = self.emit_fn_sig(&func.sig, true);
+        let specialized = self.text_bound.specialize(&func.sig);
+        let prelude = self.emit_fn_sig(specialized.as_ref().unwrap_or(&func.sig), true);
         self.out.push(' ');
         self.emit_block_with_prelude(&func.block, &prelude);
         self.out.push('\n');
