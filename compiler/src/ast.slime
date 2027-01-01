@@ -388,6 +388,7 @@ pub struct ItemNode {
 }
 
 pub struct Ast {
+    pub type_keys: Vec<(String, String)>, // ambiguous leaf spelling -> resolved module path
     pub items: Vec<ItemNode>,
     pub top_items: Vec<u32>,
     pub params: Vec<Param>,
@@ -411,9 +412,22 @@ pub struct Ast {
     pub is_v05: bool,
 }
 
+pub fn type_key(ast: Ast, name: str) -> String {
+    let mut i = 0usize
+    while i < ast.type_keys.len() {
+        if ast.type_keys[i].0.as_str() == name { return ast.type_keys[i].1.clone() }
+        i += 1usize
+    }
+    String.from(name)
+}
+
+pub fn nominal_name(ast: Ast, item: usize) -> String {
+    type_key(ast, ast.items[item].name.as_str())
+}
+
 pub fn ast_new(is_v05: bool) -> Ast {
     Ast {
-        items: Vec.new(),
+        type_keys: Vec.new(), items: Vec.new(),
         top_items: Vec.new(),
         params: Vec.new(),
         fields: Vec.new(),

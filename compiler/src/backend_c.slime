@@ -8,13 +8,14 @@ use crate.instantiate.{concrete_type, const_argument, dispatch, specialize_type}
 use crate.reflection.{Descriptor, expand_schema, projection, property}
 use crate.token.{IntBase, strip_underscores}
 use crate.ast.{
+    nominal_name, type_key,
     AssignOp, Ast, BlockNode, ExprKind, ItemKind, ItemNode, NO_NODE,
     ParamMode, PatKind, StmtKind, TyKind,
 }
 use crate.resolve.{ResolvedProgram}
 use crate.mir.{lower_assign_op_to_bin}
 use crate.check.{
-    CheckResult, base_type_head, generic_inner, imported_module, is_float_ty, is_int_ty,
+    CheckResult, ScalarConstant, base_type_head, constant_at, generic_inner, imported_module, is_float_ty, is_int_ty,
     math_arity, receiver_call, slice_type, ty_to_str,
 }
 
@@ -189,9 +190,13 @@ fn mangle_ty(t: str) -> String {
     let mut i = 0usize
     while i < b.len() {
         let c = b[i]
-        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 {
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) {
             let _ = o.push_scalar(c.to_u32())
         } else {
+            // Escape every separator including underscores, so a name like
+            // Pair_i32_ cannot alias the generated name for Pair<i32>.
+            o.push_str("_")
+            o.push_u64_dec(c.to_u64())
             o.push_str("_")
         }
         i += 1usize
@@ -465,7 +470,7 @@ fn find_struct_field_ty(prog: ResolvedProgram, st_name: str, field: str) -> Stri
             let iid = prog.mods[mi].ast.top_items[ti].to_usize()
             match prog.mods[mi].ast.items[iid].kind {
                 .Struct => {
-                    if prog.mods[mi].ast.items[iid].name.as_str() == base_type_head(st_name) {
+                    if nominal_name(prog.mods[mi].ast, iid).as_str() == base_type_head(st_name) {
                         let fs = prog.mods[mi].ast.items[iid].fields_start.to_usize()
                         let fl = prog.mods[mi].ast.items[iid].fields_len.to_usize()
                         let mut fi = 0usize
@@ -486,47 +491,45 @@ fn find_struct_field_ty(prog: ResolvedProgram, st_name: str, field: str) -> Stri
     String.from("unknown")
 }
 
-fn find_const_info(prog: ResolvedProgram, name: str) -> Option<(String, String, String, bool)> {
-    let mut mi = 0usize
-    while mi < prog.mods.len() {
-        let mut ti = 0usize
-        while ti < prog.mods[mi].ast.top_items.len() {
-            let iid = prog.mods[mi].ast.top_items[ti].to_usize()
-            match prog.mods[mi].ast.items[iid].kind {
-                .Const => {
-                    if prog.mods[mi].ast.items[iid].name.as_str() == name {
-                        let cty = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iid].ret_ty)
-                        let bid = prog.mods[mi].ast.items[iid].body
-                        if bid != NO_NODE && bid.to_usize() < prog.mods[mi].ast.exprs.len() {
-                            let bu = bid.to_usize()
-                            match prog.mods[mi].ast.exprs[bu].kind {
-                                .Int => {
-                                    let val = c_int_lit(
-                                        prog.mods[mi].ast.exprs[bu].base,
-                                        prog.mods[mi].ast.exprs[bu].text.as_str(),
-                                        prog.mods[mi].ast.exprs[bu].suffix.as_str(),
-                                    )
-                                    return Some((cty, val, String.new(), false))
-                                }
-                                .Str => {
-                                    return Some((cty, c_str_lit(prog.mods[mi].ast.exprs[bu].text.as_str()), String.new(), true))
-                                }
-                                .Bool => {
-                                    let bv = if prog.mods[mi].ast.exprs[bu].bool_val { "true" } else { "false" }
-                                    return Some((cty, String.from(bv), String.new(), false))
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            ti += 1usize
+/// Signed minima are literals. Narrowing the positive magnitude first
+/// would turn a legal minimum into an overflowing runtime negation.
+fn negated_literal(base: IntBase, text: str, ty: str) -> String {
+    let mut o = String.from("SLIME_CAST(")
+    o.push_str(ty)
+    o.push_str(", slime_negative_literal(")
+    o.push_str(base.prefix())
+    o.push_str(strip_underscores(text).as_str())
+    o.push_str("ULL))")
+    o
+}
+
+fn c_float_lit(text: str, single: bool) -> String {
+    let mut out = strip_underscores(text)
+    if !out.contains(".") && !out.contains("e") && !out.contains("E") { out.push_str(".0") }
+    if single { out.push_str("f") }
+    out
+}
+
+fn emit_constant(literal: ScalarConstant, ty: str) -> String {
+    let text = literal.text.as_str()
+    match literal.kind {
+        .Int => if literal.negative { negated_literal(literal.base, text, ty) }
+            else { c_int_lit(literal.base, text, ty) },
+        .Float => {
+            let mut out = String.new()
+            if literal.negative { out.push_str("-") }
+            out.push_str(c_float_lit(text, ty == "f32").as_str())
+            out
         }
-        mi += 1usize
+        .Char => {
+            let mut out = String.new()
+            out.push_u64_dec(literal.scalar.to_u64())
+            out.push_str("u")
+            out
+        }
+        .Bool => if literal.flag { String.from("true") } else { String.from("false") },
+        _ => c_str_lit(text),
     }
-    None
 }
 
 fn find_enum_tag(prog: ResolvedProgram, en_name: str, var_name: str) -> Option<u32> {
@@ -550,7 +553,7 @@ fn find_enum_tag(prog: ResolvedProgram, en_name: str, var_name: str) -> Option<u
             let iid = prog.mods[mi].ast.top_items[ti].to_usize()
             match prog.mods[mi].ast.items[iid].kind {
                 .Enum => {
-                    if prog.mods[mi].ast.items[iid].name.as_str() == en_name {
+                    if nominal_name(prog.mods[mi].ast, iid).as_str() == base_type_head(en_name) {
                         let vs = prog.mods[mi].ast.items[iid].fields_start.to_usize()
                         let vl = prog.mods[mi].ast.items[iid].fields_len.to_usize()
                         let mut vi = 0usize
@@ -600,7 +603,7 @@ fn enum_variant_info(prog: ResolvedProgram, en_name: str, var_name: str) -> Opti
         while ti < prog.mods[mi].ast.top_items.len() {
             let iid = prog.mods[mi].ast.top_items[ti].to_usize()
             let is_en = match prog.mods[mi].ast.items[iid].kind { .Enum => true, _ => false }
-            if is_en && prog.mods[mi].ast.items[iid].name.as_str() == en_name {
+            if is_en && nominal_name(prog.mods[mi].ast, iid).as_str() == base_type_head(en_name) {
                 let vs = prog.mods[mi].ast.items[iid].fields_start.to_usize()
                 let vl = prog.mods[mi].ast.items[iid].fields_len.to_usize()
                 let mut vi = 0usize
@@ -612,7 +615,7 @@ fn enum_variant_info(prog: ResolvedProgram, en_name: str, var_name: str) -> Opti
                         let fl = prog.mods[mi].ast.variants[vs + vi].fields_len.to_usize()
                         let mut fi = 0usize
                         while fi < fl {
-                            tys.push(ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.fields[f0 + fi].ty))
+                            tys.push(concrete_field(prog.mods[mi].ast, iid, f0 + fi, en_name))
                             names.push(prog.mods[mi].ast.fields[f0 + fi].name.clone())
                             fi += 1usize
                         }
@@ -637,7 +640,7 @@ fn enum_has_payload(prog: ResolvedProgram, en_name: str) -> bool {
         while ti < prog.mods[mi].ast.top_items.len() {
             let iid = prog.mods[mi].ast.top_items[ti].to_usize()
             let is_en = match prog.mods[mi].ast.items[iid].kind { .Enum => true, _ => false }
-            if is_en && prog.mods[mi].ast.items[iid].name.as_str() == en_name {
+            if is_en && nominal_name(prog.mods[mi].ast, iid).as_str() == base_type_head(en_name) {
                 let vs = prog.mods[mi].ast.items[iid].fields_start.to_usize()
                 let vl = prog.mods[mi].ast.items[iid].fields_len.to_usize()
                 let mut vi = 0usize
@@ -658,6 +661,7 @@ fn enum_has_payload(prog: ResolvedProgram, en_name: str) -> bool {
 /// its declared payload type. An unknown variant emits an undeclared C
 /// identifier so the native build fails loudly instead of picking a tag.
 fn emit_enum_ctor(prog: ResolvedProgram, ast: Ast, mut cg: Cg, en: str, vn: str, els: u32, ell: u32) -> String {
+    register_ty(mut cg.reg, en)
     match enum_variant_info(prog, en, vn) {
         Some((tag, ftys, _)) => {
             let mut o = String.from("((")
@@ -727,7 +731,7 @@ fn is_struct_ty(prog: ResolvedProgram, name: str) -> bool {
             let iid = prog.mods[mi].ast.top_items[ti].to_usize()
             match prog.mods[mi].ast.items[iid].kind {
                 .Struct => {
-                    if prog.mods[mi].ast.items[iid].name.as_str() == name { return true }
+                    if nominal_name(prog.mods[mi].ast, iid).as_str() == name { return true }
                 }
                 _ => {}
             }
@@ -776,7 +780,7 @@ fn is_enum_ty(prog: ResolvedProgram, name: str) -> bool {
             let iid = prog.mods[mi].ast.top_items[ti].to_usize()
             match prog.mods[mi].ast.items[iid].kind {
                 .Enum => {
-                    if prog.mods[mi].ast.items[iid].name.as_str() == name { return true }
+                    if nominal_name(prog.mods[mi].ast, iid).as_str() == base_type_head(name) { return true }
                 }
                 _ => {}
             }
@@ -1122,6 +1126,12 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             None => {}
         }
     }
+    if match ast.exprs[eu].kind { .MethodCall => true, .Field => true, .EnumShort => true, _ => false } {
+        let raw = cg.checked.expr_types[cg.mod_off + eu].clone()
+        if raw.contains("<") && is_enum_ty(prog, raw.as_str()) {
+            return concrete_type(ast, cg.checked.instances, cg.active, raw.as_str())
+        }
+    }
     match ast.exprs[eu].kind {
         .Int => {
             if ast.exprs[eu].suffix.len() > 0usize { return ast.exprs[eu].suffix.clone() }
@@ -1147,11 +1157,11 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                 Some(vi) => cg.vars[vi].ty.clone(),
                 None => match const_argument(ast, cg.checked.instances, cg.active, nm) {
                     Some(_) => return cg.checked.expr_types[cg.mod_off + eu].clone(),
-                    None => match find_const_info(prog, nm) {
-                        Some((cty, _, _, _)) => cty,
+                    None => match constant_at(cg.checked, cg.mod_off + eu) {
+                        Some(_) => cg.checked.expr_types[cg.mod_off + eu].clone(),
                         None => {
-                            if nm == "String" || nm == "Vec" || nm == "Fs" || nm == "Process" || nm == "Console" || nm == "IoError" || is_enum_ty(prog, nm) || is_struct_ty(prog, nm) {
-                                String.from(nm)
+                            if nm == "String" || nm == "Vec" || nm == "Fs" || nm == "Process" || nm == "Console" || nm == "IoError" || is_enum_ty(prog, type_key(ast, nm).as_str()) || is_struct_ty(prog, type_key(ast, nm).as_str()) {
+                                type_key(ast, nm)
                             } else {
                                 String.from(expected)
                             }
@@ -1164,7 +1174,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
         .StructLit => {
             let checked = cg.checked.expr_types[cg.mod_off + eu].clone()
             if checked.contains("<") { return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str()) }
-            ast.exprs[eu].text.clone()
+            type_key(ast, ast.exprs[eu].text.as_str())
         }
         .Unary => {
             if ast.exprs[eu].u32_val == 1u32 { return String.from("bool") }
@@ -1192,7 +1202,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                 if fnm == "1" && parts.len() > 1usize { return parts[1usize].clone() }
                 if fnm == "2" && parts.len() > 2usize { return parts[2usize].clone() }
             }
-            if is_enum_ty(prog, bt.as_str()) { return bt }
+            if is_enum_ty(prog, bt.as_str()) { return type_key(ast, bt.as_str()) }
             find_struct_field_ty(prog, bt.as_str(), fnm)
         }
         .Index => {
@@ -1260,7 +1270,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                         return String.from("Result<(),IoError>")
                     }
                     if ns == "Console" { return String.from("()") }
-                    if is_enum_ty(prog, ns) { return String.from(ns) }
+                    if is_enum_ty(prog, type_key(ast, ns).as_str()) { return type_key(ast, ns) }
                     match find_fn_sig(cg, m, ns) {
                         Some(si) => cg.fns[si].ret_ty.clone(),
                         None => String.from(expected),
@@ -1296,7 +1306,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                 Some(si) => return cg.fns[si].ret_ty.clone(),
                 None => {}
             }
-            if is_enum_ty(prog, bt.as_str()) { return bt }
+            if is_enum_ty(prog, bt.as_str()) { return type_key(ast, bt.as_str()) }
             if m == "to_u8" { return String.from("u8") }
             if m == "to_u16" { return String.from("u16") }
             if m == "to_u32" { return String.from("u32") }
@@ -1304,7 +1314,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             if m == "to_usize" { return String.from("usize") }
             if m == "to_i8" { return String.from("i8") }
             if m == "to_i16" { return String.from("i16") }
-            if m == "to_i32" { return String.from("i32") }
+            if m == "to_i32" || m == "round_i32" { return String.from("i32") }
             if m == "to_i64" { return String.from("i64") }
             if m == "to_isize" { return String.from("isize") }
             if m == "to_f32" { return String.from("f32") }
@@ -1405,6 +1415,16 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
         .Block => {
             let bid = ast.exprs[eu].a.to_usize()
             if bid < ast.blocks.len() && ast.blocks[bid].tail != NO_NODE {
+                // This pass runs before entering the block. A name in its
+                // tail may refer to a local that has no C variable yet, or
+                // shadows a same-named outer variable of another type.
+                let tail = ast.blocks[bid].tail.to_usize()
+                if match ast.exprs[tail].kind { .Path => true, _ => false } {
+                    let raw = cg.checked.expr_types[cg.mod_off + tail].clone()
+                    if raw.len() > 0usize && !raw.contains("unknown") && raw != "float" {
+                        return concrete_type(ast, cg.checked.instances, cg.active, raw.as_str())
+                    }
+                }
                 return infer_ty(prog, ast, cg, ast.blocks[bid].tail, expected)
             }
             String.from("()")
@@ -1421,9 +1441,14 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             let mut n = String.new()
             if ast.exprs[eu].bool_val {
                 et = infer_ty(prog, ast, cg, ast.exprs[eu].a, hint.as_str())
-                let cu = ast.exprs[eu].b.to_usize()
-                let is_int = cu < ast.exprs.len() && match ast.exprs[cu].kind { .Int => true, _ => false }
-                if is_int { n = strip_underscores(ast.exprs[cu].text.as_str()) }
+                // Type checking already selected the literal or imported
+                // binding. Only a generic dimension needs instantiation.
+                let raw = cg.checked.expr_types[cg.mod_off + eu].clone()
+                let array = concrete_type(ast, cg.checked.instances, cg.active, raw.as_str())
+                if array.starts_with("[") && array.ends_with("]") {
+                    let (_, len) = split_array_ty(array.as_str())
+                    n = len
+                }
             } else {
                 if ell_a > 0u32 {
                     et = infer_ty(prog, ast, cg, ast.expr_ids[ast.exprs[eu].list_start.to_usize()], hint.as_str())
@@ -2001,12 +2026,7 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
 
     match ek {
         .Int => c_int_lit(ebase, etext.as_str(), esuf.as_str()),
-        .Float => {
-            let mut o = strip_underscores(etext.as_str())
-            if !o.contains(".") && !o.contains("e") && !o.contains("E") { o.push_str(".0") }
-            if esuf.as_str() == "f32" || (esuf.len() == 0usize && expected == "f32") { o.push_str("f") }
-            o
-        }
+        .Float => c_float_lit(etext.as_str(), esuf.as_str() == "f32" || (esuf.len() == 0usize && expected == "f32")),
         .Bool => if ebool { String.from("true") } else { String.from("false") },
         .Str => c_str_lit(etext.as_str()),
         .RawStr => c_str_lit(etext.as_str()),
@@ -2037,8 +2057,8 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
                 }
                 None => match const_argument(ast, cg.checked.instances, cg.active, nm) {
                     Some(value) => value,
-                    None => match find_const_info(prog, nm) {
-                        Some((_, val, _, _)) => val,
+                    None => match constant_at(cg.checked, cg.mod_off + eu) {
+                        Some(i) => emit_constant(cg.checked.constants[i], cg.checked.expr_types[cg.mod_off + eu].as_str()),
                         None => String.from("0"),
                     },
                 },
@@ -2072,6 +2092,10 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
         }
         .Unary => {
             let ut = infer_ty(prog, ast, cg, ea, expected)
+            if eu32 == 0u32 && is_int_ty(ut.as_str()) && ut.starts_with("i") &&
+                match ast.exprs[ea.to_usize()].kind { .Int => true, _ => false } {
+                return negated_literal(ast.exprs[ea.to_usize()].base, ast.exprs[ea.to_usize()].text.as_str(), ut.as_str())
+            }
             let inner = emit_expr(prog, ast, mut cg, ea, ut.as_str())
             if eu32 == 0u32 {
                 if ut == "i8" || ut == "i16" || ut == "i32" || ut == "i64" {
@@ -2128,13 +2152,15 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
 
             let bt = infer_ty(prog, ast, cg, ea, "unknown")
             if is_enum_ty(prog, bt.as_str()) {
+                let instance = infer_ty(prog, ast, cg, eid, expected)
+                register_ty(mut cg.reg, instance.as_str())
                 let mut tag = 0u32
                 match find_enum_tag(prog, bt.as_str(), field.as_str()) {
                     Some(t) => { tag = t }
                     None => {}
                 }
                 let mut o = String.from("((")
-                o.push_str(c_ty(bt.as_str()).as_str())
+                o.push_str(c_ty(instance.as_str()).as_str())
                 o.push_str("){ .tag = ")
                 o.push_u64_dec(tag.to_u64())
                 o.push_str("u })")
@@ -2343,8 +2369,9 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
             if mc_is_path {
                 let mc_nm = ast.exprs[mc_base].text.clone()
                 let mc_local = match find_var(cg, mc_nm.as_str()) { Some(_) => true, None => false }
-                if !mc_local && is_enum_ty(prog, mc_nm.as_str()) {
-                    return emit_enum_ctor(prog, ast, mut cg, mc_nm.as_str(), etext.as_str(), els, ell)
+                if !mc_local && is_enum_ty(prog, type_key(ast, mc_nm.as_str()).as_str()) {
+                    let instance = infer_ty(prog, ast, cg, eid, expected)
+                    return emit_enum_ctor(prog, ast, mut cg, instance.as_str(), etext.as_str(), els, ell)
                 }
             }
             emit_method_call(prog, ast, mut cg, ea, etext.as_str(), els, ell, expected)
@@ -2708,7 +2735,7 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
                     return String.from("0")
                 }
                 let aid = ast.call_args[els.to_usize()].value
-                let at = infer_ty(prog, ast, cg, aid, "str")
+                let at = infer_ty(prog, ast, cg, aid, "unknown")
                 let av = emit_expr(prog, ast, mut cg, aid, at.as_str())
                 let line = print_value(fnm, at.as_str(), av.as_str())
                 emit_stmt(mut cg, line.as_str())
@@ -3020,6 +3047,12 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
         return String.from("0")
     }
     let base = emit_expr(prog, ast, mut cg, ea, "unknown")
+    if m == "round_i32" {
+        let mut call = String.from("SLIME_CAST(i32, round(")
+        call.push_str(base.as_str())
+        call.push_str("))")
+        return call
+    }
     if m.starts_with("to_") && is_int_ty(m[3usize..m.len()]) {
         let mut o = String.from("SLIME_CAST(")
         o.push_str(m[3usize..m.len()])
@@ -3247,7 +3280,7 @@ fn collect_record_layouts(prog: ResolvedProgram, mut reg: GenReg) -> Vec<(usize,
             let item = prog.mods[mi].ast.top_items[ti].to_usize()
             if prog.mods[mi].ast.items[item].ty_params_len == 0u32 &&
                 match prog.mods[mi].ast.items[item].kind { .Struct => true, _ => false } {
-                layouts.push((mi, item, prog.mods[mi].ast.items[item].name.clone()))
+                layouts.push((mi, item, nominal_name(prog.mods[mi].ast, item)))
             }
             ti += 1usize
         }
@@ -3262,10 +3295,11 @@ fn collect_record_layouts(prog: ResolvedProgram, mut reg: GenReg) -> Vec<(usize,
             let mut ti = 0usize
             while ti < prog.mods[mi].ast.top_items.len() {
                 let item = prog.mods[mi].ast.top_items[ti].to_usize()
-                if prog.mods[mi].ast.items[item].name.as_str() == head &&
-                    match prog.mods[mi].ast.items[item].kind { .Struct => true, _ => false } {
+                let nominal = match prog.mods[mi].ast.items[item].kind { .Struct => true, .Enum => true, _ => false }
+                if nominal && nominal_name(prog.mods[mi].ast, item).as_str() == head {
                     layouts.push((mi, item, key.clone()))
-                    let fields = def_dep_tys(prog, 0u32, mi, item, key.as_str())
+                    let kind = match prog.mods[mi].ast.items[item].kind { .Enum => 1u32, _ => 0u32 }
+                    let fields = def_dep_tys(prog, kind, mi, item, key.as_str())
                     let mut j = 0usize
                     while j < fields.len() {
                         register_ty(mut reg, fields[j].as_str())
@@ -3389,8 +3423,10 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
             let iid = prog.mods[mi].ast.top_items[ti].to_usize()
             match prog.mods[mi].ast.items[iid].kind {
                 .Enum => {
-                    let ename = mangle_ty(prog.mods[mi].ast.items[iid].name.as_str())
-                    if enum_has_payload(prog, prog.mods[mi].ast.items[iid].name.as_str()) {
+                    if prog.mods[mi].ast.items[iid].ty_params_len > 0u32 { ti += 1usize; continue }
+                    let identity = nominal_name(prog.mods[mi].ast, iid)
+                    let ename = mangle_ty(identity.as_str())
+                    if enum_has_payload(prog, identity.as_str()) {
                         out.push_str("typedef struct sl_s_"); out.push_str(ename.as_str()); out.push_str(" sl_t_"); out.push_str(ename.as_str()); out.push_str(";\n")
                     } else {
                         out.push_str("typedef struct { uint32_t tag; } sl_t_"); out.push_str(ename.as_str()); out.push_str(";\n")
@@ -3476,10 +3512,10 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         let mut ti = 0usize
         while ti < prog.mods[mi].ast.top_items.len() {
             let iid = prog.mods[mi].ast.top_items[ti].to_usize()
-            let nm = prog.mods[mi].ast.items[iid].name.clone()
+            let nm = nominal_name(prog.mods[mi].ast, iid)
             match prog.mods[mi].ast.items[iid].kind {
                 .Enum => {
-                    if enum_has_payload(prog, nm.as_str()) { d_kind.push(1u32); d_key.push(nm); d_mi.push(mi); d_iid.push(iid) }
+                    if prog.mods[mi].ast.items[iid].ty_params_len == 0u32 && enum_has_payload(prog, nm.as_str()) { d_kind.push(1u32); d_key.push(nm); d_mi.push(mi); d_iid.push(iid) }
                 }
                 _ => {}
             }
@@ -3489,7 +3525,8 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
     }
     li = 0usize
     while li < layouts.len() {
-        d_kind.push(0u32)
+        let kind = match prog.mods[layouts[li].0].ast.items[layouts[li].1].kind { .Enum => 1u32, _ => 0u32 }
+        d_kind.push(kind)
         d_key.push(layouts[li].2.clone())
         d_mi.push(layouts[li].0)
         d_iid.push(layouts[li].1)
@@ -3607,7 +3644,7 @@ fn def_dep_tys(prog: ResolvedProgram, kind: u32, mi: usize, iid: usize, key: str
         let fl = prog.mods[mi].ast.variants[vs + vi].fields_len.to_usize()
         let mut fi = 0usize
         while fi < fl {
-            out.push(ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.fields[f0 + fi].ty))
+            out.push(concrete_field(prog.mods[mi].ast, iid, f0 + fi, key))
             fi += 1usize
         }
         vi += 1usize
@@ -3647,7 +3684,7 @@ fn emit_type_def(prog: ResolvedProgram, cg: Cg, mut out: String, kind: u32, mi: 
             let fl = prog.mods[mi].ast.variants[vs + vi].fields_len.to_usize()
             let mut fi = 0usize
             while fi < fl {
-                let fty = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.fields[f0 + fi].ty)
+                let fty = concrete_field(prog.mods[mi].ast, iid, f0 + fi, key)
                 out.push_str("  "); out.push_str(c_ty(fty.as_str()).as_str()); out.push_str(" ")
                 out.push_str(payload_field(vi.to_u32(), fi).as_str()); out.push_str(";\n")
                 fi += 1usize

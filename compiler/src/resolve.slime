@@ -2,7 +2,7 @@
 //! Supports `mod name` file loading (relative to entry directory), `use` imports,
 //! cycle detection (`E0212`), duplicate item checks (`E0204`), and undefined names (`E0201`).
 
-use crate.token.{Diag, Edition, diag_new}
+use crate.token.{Diag, Edition, diag_new, unsigned_magnitude}
 use crate.ast.{Ast, ItemKind, ItemNode, NO_NODE, ast_new}
 use crate.parser.{ParseResult, parse_bytes}
 
@@ -282,21 +282,122 @@ pub fn resolve_entry(entry_path: str, edition: Edition) -> ResolvedProgram uses 
         mi += 1usize
     }
 
-    ResolvedProgram {
+    let mut program = ResolvedProgram {
         mods: mods,
         syms: syms,
         imports: imports,
         diags: diags,
     }
+    resolve_nominal_keys(mut program)
+    resolve_array_lengths(mut program)
+    program
 }
 
-fn declared_item(prog: ResolvedProgram, module_name: str, name: str, requester: str, function: bool) -> Option<(usize, usize)> {
+/// A const generic in the enclosing declaration shadows a same-named
+/// module constant. Its length stays symbolic until specialization.
+fn generic_dimension(ast: Ast, site: u32, name: str) -> bool {
+    let mut prefix = String.from("const ")
+    prefix.push_str(name)
+    prefix.push_str(":")
+    let mut i = 0usize
+    while i < ast.items.len() {
+        if ast.items[i].start <= site && site < ast.items[i].end {
+            let mut j = ast.items[i].ty_params_start.to_usize()
+            let end = j + ast.items[i].ty_params_len.to_usize()
+            while j < end {
+                if ast.strs[j].starts_with(prefix.as_str()) { return true }
+                j += 1usize
+            }
+        }
+        i += 1usize
+    }
+    false
+}
+
+fn declared_width(prog: ResolvedProgram, mi: usize, t: usize) -> Option<u64> {
+    let dimension = prog.mods[mi].ast.tys[t].array_len.clone()
+    let name = dimension.as_str()
+    if name.len() == 0usize { return None }
+    let (owner, item) = match resolve_constant(prog, mi, name) {
+        Some(binding) => binding, None => return None,
+    }
+    if generic_dimension(prog.mods[mi].ast, prog.mods[mi].ast.tys[t].start, name) { return None }
+    let id = prog.mods[owner].ast.items[item].body
+    if id == NO_NODE { return None }
+    let e = id.to_usize()
+    match prog.mods[owner].ast.exprs[e].kind {
+        .Int => unsigned_magnitude(prog.mods[owner].ast.exprs[e].base, prog.mods[owner].ast.exprs[e].text.as_str()),
+        _ => None,
+    }
+}
+
+/// Apply module lookup to declared dimensions before building signatures,
+/// so [T; WIDTH] and [T; 3] share one layout even across module imports.
+fn resolve_array_lengths(mut prog: ResolvedProgram) {
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        let mut t = 0usize
+        while t < prog.mods[mi].ast.tys.len() {
+            match declared_width(prog, mi, t) {
+                Some(width) => {
+                    let mut size = String.new()
+                    size.push_u64_dec(width)
+                    prog.mods[mi].ast.tys[t].array_len = size
+                }
+                None => {}
+            }
+            t += 1usize
+        }
+        mi += 1usize
+    }
+}
+
+/// Backend layout keys must distinguish declarations, even when both
+/// modules use the same private name. Bind imports before lowering types.
+fn resolve_nominal_keys(mut prog: ResolvedProgram) {
+    if prog.mods.len() < 2usize { return }
+    let mut names: Vec<String> = Vec.new()
+    let mut repeated: Vec<String> = Vec.new()
+    let mut i = 0usize
+    while i < prog.syms.len() {
+        if match prog.syms[i].kind { .Struct => true, .Enum => true, _ => false } {
+            let name = prog.syms[i].name.clone()
+            if !contains_str(names.as_slice(), name.as_str()) { names.push(name) }
+            else if !contains_str(repeated.as_slice(), name.as_str()) { repeated.push(name) }
+        }
+        i += 1usize
+    }
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        i = 0usize
+        while i < repeated.len() {
+            match resolve_type(prog, mi, repeated[i].as_str()) {
+                Some((owner, item)) => {
+                    let mut key = prog.mods[owner].name.clone()
+                    key.push_str(".")
+                    key.push_str(prog.mods[owner].ast.items[item].name.as_str())
+                    prog.mods[mi].ast.type_keys.push((repeated[i].clone(), key))
+                }
+                None => {}
+            }
+            i += 1usize
+        }
+        mi += 1usize
+    }
+}
+
+@copy
+enum Namespace { Nominal, Function, Constant }
+
+fn declared_item(prog: ResolvedProgram, module_name: str, name: str, requester: str, namespace: Namespace) -> Option<(usize, usize)> {
     let mut si = 0usize
     while si < prog.syms.len() {
         if prog.syms[si].name.as_str() == name && prog.syms[si].mod_name.as_str() == module_name {
-            let matches = match prog.syms[si].kind {
-                .Struct => !function, .Enum => !function,
-                .Fn => function, .ExternFn => function, _ => false,
+            let kind = prog.syms[si].kind
+            let matches = match namespace {
+                .Nominal => match kind { .Struct => true, .Enum => true, _ => false },
+                .Function => match kind { .Fn => true, .ExternFn => true, _ => false },
+                .Constant => match kind { .Const => true, _ => false },
             }
             if matches && (module_name == requester || prog.syms[si].is_pub) {
                 let mut mi = 0usize
@@ -314,18 +415,22 @@ fn declared_item(prog: ResolvedProgram, module_name: str, name: str, requester: 
 }
 
 pub fn resolve_type(prog: ResolvedProgram, mod_index: usize, name: str) -> Option<(usize, usize)> {
-    resolve_item(prog, mod_index, name, false)
+    resolve_item(prog, mod_index, name, .Nominal)
 }
 
 pub fn resolve_function(prog: ResolvedProgram, mod_index: usize, name: str) -> Option<(usize, usize)> {
-    resolve_item(prog, mod_index, name, true)
+    resolve_item(prog, mod_index, name, .Function)
 }
 
-fn resolve_item(prog: ResolvedProgram, mod_index: usize, name: str, function: bool) -> Option<(usize, usize)> {
+pub fn resolve_constant(prog: ResolvedProgram, mod_index: usize, name: str) -> Option<(usize, usize)> {
+    resolve_item(prog, mod_index, name, .Constant)
+}
+
+fn resolve_item(prog: ResolvedProgram, mod_index: usize, name: str, namespace: Namespace) -> Option<(usize, usize)> {
     let cur_mod = prog.mods[mod_index].name.clone()
     let current = cur_mod.as_str()
     let (module_name, leaf) = split_use_leaf(prog, name, current)
-    let local = declared_item(prog, module_name.as_str(), leaf.as_str(), current, function)
+    let local = declared_item(prog, module_name.as_str(), leaf.as_str(), current, namespace)
     if name.contains(".") || match local { Some(_) => true, _ => false } { return local }
     let mut found: Option<(usize, usize)> = None
     let mut named = false
@@ -340,7 +445,7 @@ fn resolve_item(prog: ResolvedProgram, mod_index: usize, name: str, function: bo
                 let (src, imported) = split_use_leaf(prog, paths[pi].as_str(), current)
                 let explicit = imported.as_str() == name
                 if explicit || (!named && imported == "*") {
-                    match declared_item(prog, src.as_str(), name, current, function) {
+                    match declared_item(prog, src.as_str(), name, current, namespace) {
                         Some((mi, item)) => {
                             if explicit && !named { found = None; ambiguous = false; named = true }
                             match found {

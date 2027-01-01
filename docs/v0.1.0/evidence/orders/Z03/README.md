@@ -699,3 +699,98 @@ enum layouts, disambiguating same-named generic C record tags from different
 modules, exact diagnostic code parity, other hosts and the full stage oracle
 remain open. Rust currently reports a return mismatch when an impl renames
 the record's parameter. This is tracked separately from receiver execution.
+
+### Generic enums, scoped literals and package execution
+
+On Darwin 27.3 arm64 with the Slime 0.0.10 Rust seed, Clang 23.1.8
+and Python 3.15.3, the plain generic record control in `9df6e76e`
+already passed with the stage-two compiler from `7640dd56`. Generic
+variant payloads produced undeclared C types. Same-named records
+collided in C and the interpreter read the wrong module's layout.
+The unchanged fixed-point package hit a zero divisor in the interpreter
+and overflowed on a valid negative minimum in C. The DSP program indexed
+an empty array in the interpreter and emitted an unknown array bound in C.
+
+Further controls in `a3f01c05`, `65874f87`, `a3087202`, `b579c577`
+and `4610245f` cover the smallest i64 literal, a generated name matching
+a user identifier, duplicate enum names, a conflicting shorthand payload
+and local values returned from branches. With the same constant name in
+two modules the interpreter printed LEVEL instead of -31, and C printed
+-31 instead of 12 for the second module. The vector branch test reduced
+a bootstrap failure to a branch-local tail expression.
+
+The repairs through `74c8d2e2` use concrete payload types, distinguish
+module declarations, and bind scalar constants in the checker before
+lowering. The C backend escapes identifier separators and uses checked
+subtraction before narrowing a negative magnitude. The interpreter keeps
+that magnitude unsigned until applying its sign. Both backends use the
+expected result to infer missing generic dimensions. The C backend reads
+the checked type of a local even before the branch has been emitted.
+
+Use an absolute path to the Rust seed in SLIME and fresh work directories.
+For the before comparison set Z03_SLIMEC to the previous stage-two compiler.
+
+```sh
+python3 -B compiler/tests/nominal_execution.py -v
+"$SLIME" check compiler/src/main.slime
+export Z03_WORK=target/z03/nominal
+export SLIMEC_CC="$(command -v clang)"
+bash compiler/tests/stage_bootstrap.sh
+export Z03_SLIMEC="$PWD/$Z03_WORK/s2/slimec"
+python3 -B -m unittest discover -s compiler/tests -p '*.py'
+```
+
+All 98 focused tests passed in 17.821 seconds, including 14 nominal and
+execution cases. The seed and both self-hosted paths produced 7, 12,
+2147483647 and -2147483648 for the fixed-point calculations, and 2950
+for the DSP kernel. The bootstrap matched 25/25 generated programs with
+three traps. All 13 compiler modules checked. Stages two and three matched
+byte-for-byte for C (SHA-256 `435624040c21211d2bca3af85de5ae55ed2e503b88fe0bd7b03bbb414474059a`)
+and the binary (`df0ab1869741048a720a19284f9e441686ee4ffe352c0044f96ed41a42f3c208`).
+The three builds took 7.248, 3.289 and 3.003 seconds. Relative to
+`7640dd56` the local stage-two binary grew from 544,488 to 562,744 bytes
+and C from 1,501,671 to 1,562,259 bytes. Size and performance qualification
+are open.
+
+The source check command above for aggregate paths, run at `75005f1e`
+with this new stage two, passed for 57/57 standard library files, 196/196
+package files and 8/8 examples. Those counts cover checking. Remaining
+work includes broader package execution, named struct-like variant
+payloads, nonliteral constant evaluation, alias and diagnostic parity,
+the complete stage oracle and platform coverage.
+
+#### Returned review, imported array dimensions
+
+The reviewer showed two legal arrays failing C generation when their
+length came from an imported constant. The controls in `6081a1b6`
+also cover a local constant, an imported hexadecimal width in a function
+signature and an identically named const generic. Before the repair the
+literal and generic controls passed while the imported C case failed.
+At `5d46accf`, declared dimensions use module lookup, keeping shadowing
+generics symbolic. Repeats take the checked length, including the resolved
+value of a local or imported integer literal. Nonliteral const evaluation
+remains open.
+
+On the same machine and tools, all 3 dimension cases, all 14 nominal
+cases and the independent reviewer challenge at `1d847acb` passed. The
+challenge returned 101 for explicit and inferred arrays on all three
+paths and rejected the foreign variant. Seed and self-builds took 8.225,
+3.373 and 3.478 seconds. Both stages matched for C (1,570,243 bytes) and
+binary (562,728 bytes). The review file resides in a separate checkout.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/repair/$d; done
+root=target/z03/repair
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/constant_widths.py
+python3 -B compiler/tests/nominal_execution.py
+python3 -B ../jan-z03f-read/compiler/tests/review_series_nominal.py "$SLIME" "$Z03_SLIMEC"
+```
