@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 struct GoCtx {
     em: PortEmitter,
-    local_imports: BTreeMap<String, String>,
+    local_imports: super::FileImports,
     imported_members: BTreeSet<String>,
     /// Local variable simplified Slime types.
     local_types: Vec<BTreeMap<String, String>>,
@@ -51,7 +51,7 @@ pub(crate) fn emit_linked(
     capacity_hint: usize,
     path_label: &str,
     is_test_file: bool,
-    local_imports: BTreeMap<String, String>,
+    local_imports: super::FileImports,
 ) -> PortModule {
     let comments_total = comments.len();
     let mut ctx = GoCtx {
@@ -1010,11 +1010,13 @@ impl GoCtx {
                 "nil" => "None".to_owned(),
                 other => safe_ident(other),
             },
-            Expr::Selector(base, sel, _) => {
-                if let Expr::Ident(pkg, _) = base.as_ref() {
-                    if let Some(module) = self.local_imports.get(pkg).filter(|_| self.lookup_type(&safe_ident(pkg)).is_none()) {
+            Expr::Selector(base, sel, line) => {
+                if let (Expr::Ident(pkg, _), Some((file, imports))) =
+                    (base.as_ref(), self.local_imports.range(..=*line).next_back())
+                {
+                    if let Some(module) = imports.get(pkg).filter(|_| self.lookup_type(&safe_ident(pkg)).is_none()) {
                         let name = safe_ident(sel);
-                        let local = format!("_pkg_{}_{name}", safe_ident(pkg));
+                        let local = format!("_pkg_{file}_{}_{name}", safe_ident(pkg));
                         self.imported_members.insert(format!("use {module}.{name} as {local}\n"));
                         return local;
                     }

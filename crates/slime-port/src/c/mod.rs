@@ -17,18 +17,26 @@ pub fn translate(src: &str, path_label: &str, is_test_file: bool) -> Result<Port
     translate_unit(src, path_label, is_test_file).map(|(module, _)| module)
 }
 
-pub(crate) fn translate_unit(src: &str, path_label: &str, is_test_file: bool) -> Result<(PortModule, ast::CUnit), PortError> {
+pub(crate) fn translate_unit(
+    src: &str,
+    path_label: &str,
+    is_test_file: bool,
+) -> Result<(PortModule, ast::CUnit), PortError> {
     let lexed = lex::tokenize(src).map_err(|(line, message)| PortError::Parse {
         lang: SourceLang::C,
         file: path_label.to_owned(),
         line,
         message,
     })?;
-    let unit = parse::parse(&lexed.tokens, lexed.defines).map_err(|(line, message)| PortError::Parse {
-        lang: SourceLang::C,
-        file: path_label.to_owned(),
-        line,
-        message,
-    })?;
-    Ok((emit::emit_unit(&unit, lexed.comments, src.len(), path_label, is_test_file), unit))
+    let unit =
+        parse::parse(&lexed.tokens, lexed.defines).map_err(|(line, message)| PortError::Parse {
+            lang: SourceLang::C,
+            file: path_label.to_owned(),
+            line,
+            message,
+        })?;
+    Ok((
+        emit::emit_unit(&unit, lexed.comments, src.len(), path_label, is_test_file),
+        unit,
+    ))
 }

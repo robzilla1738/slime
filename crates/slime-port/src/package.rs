@@ -14,7 +14,10 @@ fn module_name(raw: &str) -> String {
 }
 
 fn module_path(relative: &Path) -> PathBuf {
-    relative.components().map(|s| module_name(&s.as_os_str().to_string_lossy())).collect()
+    relative
+        .components()
+        .map(|s| module_name(&s.as_os_str().to_string_lossy()))
+        .collect()
 }
 
 /// Resolve an ES module specifier within its own source tree.
@@ -31,7 +34,10 @@ pub(crate) fn relative_module(source: &str, specifier: &str) -> Option<String> {
             _ => return None,
         }
     }
-    if matches!(path.extension().and_then(|ext| ext.to_str()), Some("ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs")) {
+    if matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs")
+    ) {
         path.set_extension("");
     }
     Some(dotted(&module_path(&path)))
@@ -59,13 +65,25 @@ pub(crate) struct Package {
 }
 
 impl Package {
-    pub(crate) fn add_file(&mut self, rel: &Path, module: PortModule, report: &mut PortPackageReport) -> Result<PathBuf, PortError> {
-        let main = module.functions.iter().any(|f| f.name == "main" && !f.is_test);
+    pub(crate) fn add_file(
+        &mut self,
+        rel: &Path,
+        module: PortModule,
+        report: &mut PortPackageReport,
+    ) -> Result<PathBuf, PortError> {
+        let main = module
+            .functions
+            .iter()
+            .any(|f| f.name == "main" && !f.is_test);
         let path = if module.lang == SourceLang::Go {
             module_path(rel)
         } else if (main && (report.files_total == 1 || rel.components().count() == 1))
-            || (report.files_total == 1 && rel.components().count() == 1
-                && matches!(rel.file_stem().and_then(|s| s.to_str()), Some("lib" | "main" | "index" | "mod")))
+            || (report.files_total == 1
+                && rel.components().count() == 1
+                && matches!(
+                    rel.file_stem().and_then(|s| s.to_str()),
+                    Some("lib" | "main" | "index" | "mod")
+                ))
         {
             PathBuf::new()
         } else {
@@ -76,7 +94,9 @@ impl Package {
         }
         if self.modules.contains_key(&path) {
             return Err(PortError::InvalidInput(format!(
-                "multiple source modules resolve to {} (including {})", dotted(&path), rel.display()
+                "multiple source modules resolve to {} (including {})",
+                dotted(&path),
+                rel.display()
             )));
         }
 
@@ -106,13 +126,18 @@ impl Package {
 
     pub(crate) fn link_c(&mut self, path: PathBuf, unit: &crate::c::ast::CUnit) {
         for item in &unit.items {
-            let crate::c::ast::Item::Fn(f) = item else { continue };
+            let crate::c::ast::Item::Fn(f) = item else {
+                continue;
+            };
             if f.is_static {
                 continue;
             }
             let name = crate::common::safe_ident(&f.name);
             if f.body.is_some() {
-                self.c_definitions.entry(name).and_modify(|p| *p = None).or_insert_with(|| Some(path.clone()));
+                self.c_definitions
+                    .entry(name)
+                    .and_modify(|p| *p = None)
+                    .or_insert_with(|| Some(path.clone()));
             } else {
                 self.c_declarations.push((path.clone(), name));
             }
@@ -126,7 +151,10 @@ impl Package {
             let mut cursor = module.as_path();
             while let (Some(parent), Some(name)) = (cursor.parent(), cursor.file_name()) {
                 let line = format!("pub mod {}\n", name.to_string_lossy());
-                headers.entry(parent.to_path_buf()).or_default().insert(line);
+                headers
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .insert(line);
                 cursor = parent;
             }
         }
@@ -140,11 +168,18 @@ impl Package {
         }
         let mut modules = self.modules;
         for (path, lines) in headers {
-            modules.entry(path).or_default().insert_str(0, &lines.into_iter().collect::<String>());
+            modules
+                .entry(path)
+                .or_default()
+                .insert_str(0, &lines.into_iter().collect::<String>());
         }
         for (module, text) in modules {
             let path = if module.as_os_str().is_empty() {
-                output.join(if self.has_main { "src/main.slime" } else { "src/lib.slime" })
+                output.join(if self.has_main {
+                    "src/main.slime"
+                } else {
+                    "src/lib.slime"
+                })
             } else {
                 output.join("src").join(module).with_extension("slime")
             };

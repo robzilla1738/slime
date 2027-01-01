@@ -11,7 +11,7 @@ pub mod parse;
 
 use crate::{PortError, PortModule, SourceLang};
 use std::collections::BTreeMap;
-use std::path::{Path,PathBuf};
+use std::path::{Path, PathBuf};
 
 /// Translates one Go source file into readable Slime source text.
 pub fn translate(src: &str, path_label: &str, is_test_file: bool) -> Result<PortModule, PortError> {
@@ -27,17 +27,27 @@ pub fn translate(src: &str, path_label: &str, is_test_file: bool) -> Result<Port
         line,
         message,
     })?;
-    Ok(emit::emit_file(&file, lexed.comments, src.len(), path_label, is_test_file))
+    Ok(emit::emit_file(
+        &file,
+        lexed.comments,
+        src.len(),
+        path_label,
+        is_test_file,
+    ))
 }
 
 /// Every Go file in one directory and package shares a declaration scope.
 /// Token offsets keep comments from different files in source order.
 #[derive(Default)]
-pub(crate) struct PackageFiles {
+struct PackageFiles {
+    imports: FileImports,
     file: ast::GoFile,
     comments: Vec<crate::SourceComment>,
     bytes: usize,
 }
+
+// File-local imports indexed by the first source line after offsetting.
+type FileImports = BTreeMap<usize, BTreeMap<String, String>>;
 
 #[derive(Default)]
 pub(crate) struct Packages {
@@ -48,13 +58,17 @@ pub(crate) struct Packages {
 impl Packages {
     pub(crate) fn push(&mut self, dir: &Path, src: &str, label: &str) -> Result<(), PortError> {
         let error = |(line, message)| PortError::Parse {
-            lang: SourceLang::Go, file: label.to_owned(), line, message,
+            lang: SourceLang::Go,
+            file: label.to_owned(),
+            line,
+            message,
         };
         let mut lexed = lex::tokenize(src).map_err(error)?;
         for token in &mut lexed.tokens {
             token.line += self.lines;
         }
-        let parsed = parse::parse(&lexed.tokens).map_err(|(line, msg)| error((line.saturating_sub(self.lines), msg)))?;
+        let parsed = parse::parse(&lexed.tokens)
+            .map_err(|(line, msg)| error((line.saturating_sub(self.lines), msg)))?;
         // Go external tests use a separate namespace and can see only exports.
         let path = if label.ends_with("_test.go") && parsed.package.ends_with("_test") {
             dir.join(&parsed.package)
@@ -63,11 +77,14 @@ impl Packages {
         };
         let group = self.groups.entry(path).or_default();
         if !group.file.package.is_empty() && parsed.package != group.file.package {
-            return Err(PortError::InvalidInput(format!("distinct Go packages in the same source directory at {label}")));
+            return Err(PortError::InvalidInput(format!(
+                "distinct Go packages in the same source directory at {label}"
+            )));
         }
         for comment in &mut lexed.comments {
             comment.line += self.lines;
         }
+        group.imports.insert(self.lines + 1, BTreeMap::new());
         self.lines += src.lines().count() + 1;
         group.bytes += src.len();
         group.comments.extend(lexed.comments);
@@ -79,29 +96,54 @@ impl Packages {
 
     pub(crate) fn emit(self, root: &Path) -> Vec<(PathBuf, PortModule)> {
         let manifest = std::fs::read_to_string(root.join("go.mod")).ok();
-        let module = manifest.as_ref().and_then(|text| text.lines().find_map(|line| {
-            let mut words = line.split_whitespace();
-            if words.next()? == "module" { words.next() } else { None }
-        }));
-        let paths: BTreeMap<_, _> = self.groups.iter().map(|(dir, group)| {
-            let suffix = dir.to_string_lossy().replace('\\', "/");
-            let key = match module {
-                Some(m) if !suffix.is_empty() => format!("{m}/{suffix}"),
-                Some(m) => m.to_owned(),
-                None => String::new(),
-            };
-            (key, (group.file.package.clone(), crate::package::go_module(dir)))
-        }).collect();
-        self.groups.into_iter().map(|(dir, group)| {
-            let mut imports = BTreeMap::new();
-            for (alias, path, _) in &group.file.imports {
-                if let Some((pkg, target)) = paths.get(path) {
-                    let local = alias.as_ref().unwrap_or(pkg);
-                    imports.insert(local.clone(), target.clone());
+        let module = manifest.as_ref().and_then(|text| {
+            text.lines().find_map(|line| {
+                let mut words = line.split_whitespace();
+                if words.next()? == "module" {
+                    words.next()
+                } else {
+                    None
                 }
-            }
-            let module = emit::emit_linked(&group.file, group.comments, group.bytes, &dir.to_string_lossy(), false, imports);
-            (dir, module)
-        }).collect()
+            })
+        });
+        let paths: BTreeMap<_, _> = self
+            .groups
+            .iter()
+            .map(|(dir, group)| {
+                let suffix = dir.to_string_lossy().replace('\\', "/");
+                let key = match module {
+                    Some(m) if !suffix.is_empty() => format!("{m}/{suffix}"),
+                    Some(m) => m.to_owned(),
+                    None => String::new(),
+                };
+                (
+                    key,
+                    (group.file.package.clone(), crate::package::go_module(dir)),
+                )
+            })
+            .collect();
+        self.groups
+            .into_iter()
+            .map(|(dir, group)| {
+                let mut imports = group.imports;
+                for (alias, path, line) in &group.file.imports {
+                    if let Some((pkg, target)) = paths.get(path) {
+                        let local = alias.as_ref().unwrap_or(pkg);
+                        if let Some((_, scope)) = imports.range_mut(..=*line).next_back() {
+                            scope.insert(local.clone(), target.clone());
+                        }
+                    }
+                }
+                let module = emit::emit_linked(
+                    &group.file,
+                    group.comments,
+                    group.bytes,
+                    &dir.to_string_lossy(),
+                    false,
+                    imports,
+                );
+                (dir, module)
+            })
+            .collect()
     }
 }
