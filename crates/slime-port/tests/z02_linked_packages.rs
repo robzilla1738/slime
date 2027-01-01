@@ -3446,3 +3446,65 @@ test "recorded choices are offsets with advancing cursor" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_vector_edits() {
+    let source = r#"namespace vector_edits
+test "ordered edits preserve the source and reject invalid slots" {
+    let base:Vec<u64> = [1, 2, 3]
+    let rows:Vec<u64> = [5]
+    rows.append_copy(base)
+    assert rows.view_of()[1..].eq(base.view_of())
+    assert rows.remove_copy(1)? == 1
+    rows.insert_copy(2, 9)?
+    assert rows[0] == 5 && rows[1] == 2 && rows[2] == 9 && rows[3] == 3
+    assert base.len() == 3 && base[0] == 1
+    assert !(rows.view_of().eq(base.view_of()))
+    match try rows.remove_copy(4) { .Ok(_) => assert false, .Err => assert true }
+    assert rows.len() == 4
+}
+"#;
+    let dir = source_tree(
+        "vector_edits",
+        &[
+            ("package.blood", "Package { name: \"vector_edits\", caps: [] }\n"),
+            ("vector_edits.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
+
+#[test]
+fn blood_byte_edits() {
+    let source = r#"namespace byte_edits
+test "decimal boundaries and ranged byte queries" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64(0)
+    bytes.push_u64(std.u64.MAX)
+    let data = bytes.view_of()
+    assert data.eq("018446744073709551615")
+    assert !data.eq("018446744073709551616")
+    assert std.bytes.count_byte(data, '0') == 3
+    assert std.bytes.find(data, 1, data.len(), "44") == 3
+    assert std.bytes.find(data, 1, 3, "44") == 3
+    assert std.bytes.find(data, 2, 7, "") == 2
+    assert std.bytes.rfind_byte(data, '0') == .Some(13)
+    assert std.bytes.find_any2(data,'4','8') == .Some(2)
+    assert std.bytes.find_any2(data,'a','b') == .None
+}
+"#;
+    let dir = source_tree(
+        "byte_edits",
+        &[
+            ("package.blood", "Package { name: \"byte_edits\", caps: [] }\n"),
+            ("byte_edits.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
