@@ -1,0 +1,211 @@
+//! Canonical RFC 8949 CBOR encoder/decoder (zero grants, no `trusted`, `@no_alloc`).
+
+@copy
+pub enum CborError {
+    Truncated,
+    BufferFull,
+    NonCanonical,
+    IndefiniteLength,
+    InvalidMajor,
+    DepthExceeded,
+    TrailingBytes,
+}
+
+@copy
+pub struct CborHead {
+    pub major: u8,
+    pub arg: u64,
+}
+
+@no_alloc
+pub fn encode_head(major: u8, arg: u64, mut out: [u8], pos: usize) -> Result<usize, CborError> {
+    if major > 7u8 { return Err(CborError.InvalidMajor) }
+    let mt = major << 5u32
+    if arg < 24u64 {
+        if pos + 1usize > out.len() { return Err(CborError.BufferFull) }
+        out[pos] = mt | ((arg & 255u64).to_u8())
+        Ok(pos + 1usize)
+    } else if arg <= 255u64 {
+        if pos + 2usize > out.len() { return Err(CborError.BufferFull) }
+        out[pos] = mt | 24u8
+        out[pos + 1usize] = (arg & 255u64).to_u8()
+        Ok(pos + 2usize)
+    } else if arg <= 65535u64 {
+        if pos + 3usize > out.len() { return Err(CborError.BufferFull) }
+        out[pos] = mt | 25u8
+        out[pos + 1usize] = ((arg >> 8u32) & 255u64).to_u8()
+        out[pos + 2usize] = (arg & 255u64).to_u8()
+        Ok(pos + 3usize)
+    } else if arg <= 4294967295u64 {
+        if pos + 5usize > out.len() { return Err(CborError.BufferFull) }
+        out[pos] = mt | 26u8
+        out[pos + 1usize] = ((arg >> 24u32) & 255u64).to_u8()
+        out[pos + 2usize] = ((arg >> 16u32) & 255u64).to_u8()
+        out[pos + 3usize] = ((arg >> 8u32) & 255u64).to_u8()
+        out[pos + 4usize] = (arg & 255u64).to_u8()
+        Ok(pos + 5usize)
+    } else {
+        if pos + 9usize > out.len() { return Err(CborError.BufferFull) }
+        out[pos] = mt | 27u8
+        for k in 0usize..8usize {
+            let shift = ((7usize - k) * 8usize).to_u32()
+            out[pos + 1usize + k] = ((arg >> shift.to_u32()) & 255u64).to_u8()
+        }
+        Ok(pos + 9usize)
+    }
+}
+
+@no_alloc
+pub fn decode_head(src: [u8], pos: usize) -> Result<(CborHead, usize), CborError> {
+    if pos >= src.len() { return Err(CborError.Truncated) }
+    let ib = src[pos]
+    let major = ib >> 5u32
+    let ai = ib & 31u8
+    if ai < 24u8 {
+        return Ok((CborHead { major: major, arg: (ai).to_u64() }, pos + 1usize))
+    }
+    if ai == 24u8 {
+        if pos + 2usize > src.len() { return Err(CborError.Truncated) }
+        let v = (src[pos + 1usize]).to_u64()
+        if major != 7u8 && v < 24u64 { return Err(CborError.NonCanonical) }
+        return Ok((CborHead { major: major, arg: v }, pos + 2usize))
+    }
+    if ai == 25u8 {
+        if pos + 3usize > src.len() { return Err(CborError.Truncated) }
+        let v = (src[pos + 1usize].to_u64() << 8u32) | ((src[pos + 2usize]).to_u64())
+        if major != 7u8 && v <= 255u64 { return Err(CborError.NonCanonical) }
+        return Ok((CborHead { major: major, arg: v }, pos + 3usize))
+    }
+    if ai == 26u8 {
+        if pos + 5usize > src.len() { return Err(CborError.Truncated) }
+        let v = (src[pos + 1usize].to_u64() << 24u32) |
+            (src[pos + 2usize].to_u64() << 16u32) |
+            (src[pos + 3usize].to_u64() << 8u32) |
+            ((src[pos + 4usize]).to_u64())
+        if major != 7u8 && v <= 65535u64 { return Err(CborError.NonCanonical) }
+        return Ok((CborHead { major: major, arg: v }, pos + 5usize))
+    }
+    if ai == 27u8 {
+        if pos + 9usize > src.len() { return Err(CborError.Truncated) }
+        let mut v = 0u64
+        for k in 0usize..8usize {
+            v = (v << 8u32) | ((src[pos + 1usize + k]).to_u64())
+        }
+        if major != 7u8 && v <= 4294967295u64 { return Err(CborError.NonCanonical) }
+        return Ok((CborHead { major: major, arg: v }, pos + 9usize))
+    }
+    if ai == 31u8 { return Err(CborError.IndefiniteLength) }
+    Err(CborError.NonCanonical)
+}
+
+@no_alloc
+pub fn encode_uint(v: u64, mut out: [u8], pos: usize) -> Result<usize, CborError> {
+    encode_head(0u8, v, mut out, pos)
+}
+
+@no_alloc
+pub fn encode_nint(v: i64, mut out: [u8], pos: usize) -> Result<usize, CborError> {
+    if v >= 0i64 { return Err(CborError.InvalidMajor) }
+    let mag = (-1i64 - v).to_u64()
+    encode_head(1u8, mag, mut out, pos)
+}
+
+@no_alloc
+pub fn encode_bytes(data: [u8], mut out: [u8], pos: usize) -> Result<usize, CborError> {
+    let p = encode_head(2u8, (data.len()).to_u64(), mut out, pos)?
+    if p + data.len() > out.len() { return Err(CborError.BufferFull) }
+    for i in 0usize..data.len() { out[p + i] = data[i] }
+    Ok(p + data.len())
+}
+
+@no_alloc
+pub fn encode_text(text: [u8], mut out: [u8], pos: usize) -> Result<usize, CborError> {
+    let p = encode_head(3u8, (text.len()).to_u64(), mut out, pos)?
+    if p + text.len() > out.len() { return Err(CborError.BufferFull) }
+    for i in 0usize..text.len() { out[p + i] = text[i] }
+    Ok(p + text.len())
+}
+
+@no_alloc
+pub fn encode_bool(v: bool, mut out: [u8], pos: usize) -> Result<usize, CborError> {
+    encode_head(7u8, if v { 21u64 } else { 20u64 }, mut out, pos)
+}
+
+@no_alloc
+pub fn encode_null(mut out: [u8], pos: usize) -> Result<usize, CborError> {
+    encode_head(7u8, 22u64, mut out, pos)
+}
+
+@no_alloc
+pub fn encode_f64_bits(bits: u64, mut out: [u8], pos: usize) -> Result<usize, CborError> {
+    if pos + 9usize > out.len() { return Err(CborError.BufferFull) }
+    out[pos] = 0xFBu8
+    for k in 0usize..8usize {
+        let shift = ((7usize - k) * 8usize).to_u32()
+        out[pos + 1usize + k] = ((bits >> shift.to_u32()) & 255u64).to_u8()
+    }
+    Ok(pos + 9usize)
+}
+
+@no_alloc
+pub fn validate_cbor_item(src: [u8], start: usize, max_depth: usize) -> Result<usize, CborError> {
+    // Iterative stack prevents stack overflow on deeply nested adversarial inputs.
+    let mut rem: [u64; 32] = [0u64; 32]
+    let mut sp = 1usize
+    rem[0] = 1u64
+    let mut pos = start
+    while sp > 0usize {
+        if rem[sp - 1usize] == 0u64 {
+            sp = sp - 1usize
+            continue
+        }
+        rem[sp - 1usize] = rem[sp - 1usize] - 1u64
+        let (head, next) = decode_head(src, pos)?
+        pos = next
+        if head.major == 2u8 || head.major == 3u8 {
+            if head.arg > (src.len() - pos).to_u64() { return Err(CborError.Truncated) }
+            pos = pos + ((head.arg).to_usize())
+        } else if head.major == 4u8 {
+            if sp >= max_depth || sp >= 32usize { return Err(CborError.DepthExceeded) }
+            if head.arg > (src.len() - pos).to_u64() { return Err(CborError.Truncated) }
+            rem[sp] = head.arg
+            sp = sp + 1usize
+        } else if head.major == 5u8 {
+            if sp >= max_depth || sp >= 32usize { return Err(CborError.DepthExceeded) }
+            if head.arg > ((src.len() - pos) / 2usize).to_u64() { return Err(CborError.Truncated) }
+            rem[sp] = head.arg * 2u64
+            sp = sp + 1usize
+        } else if head.major == 6u8 {
+            if sp >= max_depth || sp >= 32usize { return Err(CborError.DepthExceeded) }
+            rem[sp] = 1u64
+            sp = sp + 1usize
+        }
+    }
+    Ok(pos)
+}
+
+test "round-trips canonical CBOR major types 0..7" {
+    let mut buf: [u8; 64] = [0u8; 64]
+    let mut p = 0usize
+    p = encode_head(4u8, 5u64, mut buf, p).unwrap()
+    p = encode_uint(1000u64, mut buf, p).unwrap()
+    p = encode_nint(-100i64, mut buf, p).unwrap()
+    p = encode_text("ok".as_bytes(), mut buf, p).unwrap()
+    p = encode_bool(true, mut buf, p).unwrap()
+    p = encode_null(mut buf, p).unwrap()
+    let end = validate_cbor_item(buf[0usize..p], 0usize, 8usize).unwrap()
+    assert end == p
+    let (h, q) = decode_head(buf[0usize..p], 1usize).unwrap()
+    assert h.major == 0u8 && h.arg == 1000u64
+    let (h2, _) = decode_head(buf[0usize..p], q).unwrap()
+    assert h2.major == 1u8 && h2.arg == 99u64
+}
+
+test "rejects non-canonical, indefinite, truncated, and deep CBOR" {
+    let overlong: [u8; 2] = [0x18u8, 0x05u8]
+    assert decode_head(overlong, 0usize).is_err()
+    let indef: [u8; 1] = [0x9Fu8]
+    assert decode_head(indef, 0usize).is_err()
+    let deep: [u8; 5] = [0x81u8, 0x81u8, 0x81u8, 0x81u8, 0x00u8]
+    assert validate_cbor_item(deep, 0usize, 3usize).is_err()
+}

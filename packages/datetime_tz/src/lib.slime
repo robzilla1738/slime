@@ -1,0 +1,206 @@
+//! ISO 8601 / RFC 3339 civil date/time and Howard Hinnant Gregorian math (zero grants, no `trusted`).
+
+@copy
+pub enum DateError {
+    BadFormat,
+    OutOfRange,
+    BufferFull,
+}
+
+@copy
+pub struct DateTime {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub offset_minutes: i32,
+}
+
+@no_alloc
+pub fn is_leap_year(y: i32) -> bool {
+    (y % 4i32 == 0i32 && y % 100i32 != 0i32) || y % 400i32 == 0i32
+}
+
+@no_alloc
+pub fn days_in_month(y: i32, m: u8) -> u8 {
+    match m {
+        1u8 | 3u8 | 5u8 | 7u8 | 8u8 | 10u8 | 12u8 => 31u8,
+        4u8 | 6u8 | 9u8 | 11u8 => 30u8,
+        2u8 => if is_leap_year(y) { 29u8 } else { 28u8 },
+        _ => 0u8,
+    }
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+@no_alloc
+pub fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let m = (month).to_i64()
+    let d = (day).to_i64()
+    let y = ((year).to_i64()) - (if m <= 2i64 { 1i64 } else { 0i64 })
+    let era = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe = y - era * 400i64
+    let mp = m + (if m > 2i64 { -3i64 } else { 9i64 })
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+/// Howard Hinnant's days-to-civil inverse (returns (year, month, day)).
+@no_alloc
+pub fn civil_from_days(days_since_epoch: i64) -> (i32, u8, u8) {
+    let z = days_since_epoch + 719468i64
+    let era = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let yr = y + (if m <= 2i64 { 1i64 } else { 0i64 })
+    ((yr).to_i32(), (m).to_u8(), (d).to_u8())
+}
+
+/// Day of week (0 = Sunday .. 6 = Saturday).
+@no_alloc
+pub fn day_of_week(days_since_epoch: i64) -> u8 {
+    let r = (days_since_epoch + 4i64) % 7i64
+    (if r < 0i64 { r + 7i64 } else { r }).to_u8()
+}
+
+@no_alloc
+pub fn to_unix_seconds(dt: DateTime) -> Result<i64, DateError> {
+    let dim = days_in_month(dt.year, dt.month)
+    if dim == 0u8 || dt.day < 1u8 || dt.day > dim || dt.hour > 23u8 || dt.minute > 59u8 || dt.second > 59u8 {
+        return Err(DateError.OutOfRange)
+    }
+    if dt.offset_minutes < -1439i32 || dt.offset_minutes > 1439i32 {
+        return Err(DateError.OutOfRange)
+    }
+    let days = days_from_civil(dt.year, dt.month, dt.day)
+    let secs = days * 86400i64
+        + ((dt.hour).to_i64()) * 3600i64
+        + ((dt.minute).to_i64()) * 60i64
+        + ((dt.second).to_i64())
+        - ((dt.offset_minutes).to_i64()) * 60i64
+    Ok(secs)
+}
+
+@no_alloc
+pub fn from_unix_seconds(secs: i64, offset_minutes: i32) -> Result<DateTime, DateError> {
+    if offset_minutes < -1439i32 || offset_minutes > 1439i32 {
+        return Err(DateError.OutOfRange)
+    }
+    let local = secs + ((offset_minutes).to_i64()) * 60i64
+    let mut days = local / 86400i64
+    let mut sod = local % 86400i64
+    if sod < 0i64 {
+        sod = sod + 86400i64
+        days = days - 1i64
+    }
+    let (y, m, d) = civil_from_days(days)
+    Ok(DateTime {
+        year: y,
+        month: m,
+        day: d,
+        hour: (sod / 3600i64).to_u8(),
+        minute: ((sod % 3600i64) / 60i64).to_u8(),
+        second: (sod % 60i64).to_u8(),
+        offset_minutes: offset_minutes,
+    })
+}
+
+@no_alloc
+fn parse_digits(s: [u8], pos: usize, count: usize) -> Result<i32, DateError> {
+    if pos + count > s.len() { return Err(DateError.BadFormat) }
+    let mut acc = 0i32
+    for i in 0usize..count {
+        let b = s[pos + i]
+        if b < 48u8 || b > 57u8 { return Err(DateError.BadFormat) }
+        acc = acc * 10i32 + ((b - 48u8).to_i32())
+    }
+    Ok(acc)
+}
+
+@no_alloc
+pub fn parse_rfc3339(s: [u8]) -> Result<DateTime, DateError> {
+    if s.len() != 20usize && s.len() != 25usize { return Err(DateError.BadFormat) }
+    if s[4] != 45u8 || s[7] != 45u8 || (s[10] != 84u8 && s[10] != 116u8) || s[13] != 58u8 || s[16] != 58u8 {
+        return Err(DateError.BadFormat)
+    }
+    let year = parse_digits(s, 0usize, 4usize)?
+    let month = (parse_digits(s, 5usize, 2usize)?).to_u8()
+    let day = (parse_digits(s, 8usize, 2usize)?).to_u8()
+    let hour = (parse_digits(s, 11usize, 2usize)?).to_u8()
+    let minute = (parse_digits(s, 14usize, 2usize)?).to_u8()
+    let second = (parse_digits(s, 17usize, 2usize)?).to_u8()
+    let mut off = 0i32
+    if s.len() == 20usize {
+        if s[19] != 90u8 && s[19] != 122u8 { return Err(DateError.BadFormat) }
+    } else {
+        let sign = s[19]
+        if (sign != 43u8 && sign != 45u8) || s[22] != 58u8 { return Err(DateError.BadFormat) }
+        let oh = parse_digits(s, 20usize, 2usize)?
+        let om = parse_digits(s, 23usize, 2usize)?
+        if oh > 23i32 || om > 59i32 { return Err(DateError.OutOfRange) }
+        off = oh * 60i32 + om
+        if sign == 45u8 { off = 0i32 - off }
+    }
+    let dt = DateTime { year: year, month: month, day: day, hour: hour, minute: minute, second: second, offset_minutes: off }
+    let _ = to_unix_seconds(dt)?
+    Ok(dt)
+}
+
+@no_alloc
+fn write_2d(v: i32, mut out: [u8], pos: usize) {
+    out[pos] = 48u8 + ((v / 10i32) % 10i32).to_u8()
+    out[pos + 1usize] = 48u8 + (v % 10i32).to_u8()
+}
+
+@no_alloc
+pub fn format_rfc3339(dt: DateTime, mut out: [u8]) -> Result<usize, DateError> {
+    let need = if dt.offset_minutes == 0i32 { 20usize } else { 25usize }
+    if out.len() < need || dt.year < 0i32 || dt.year > 9999i32 { return Err(DateError.BufferFull) }
+    out[0] = 48u8 + ((dt.year / 1000i32) % 10i32).to_u8()
+    out[1] = 48u8 + ((dt.year / 100i32) % 10i32).to_u8()
+    out[2] = 48u8 + ((dt.year / 10i32) % 10i32).to_u8()
+    out[3] = 48u8 + (dt.year % 10i32).to_u8()
+    out[4] = 45u8
+    write_2d((dt.month).to_i32(), mut out, 5usize)
+    out[7] = 45u8
+    write_2d((dt.day).to_i32(), mut out, 8usize)
+    out[10] = 84u8
+    write_2d((dt.hour).to_i32(), mut out, 11usize)
+    out[13] = 58u8
+    write_2d((dt.minute).to_i32(), mut out, 14usize)
+    out[16] = 58u8
+    write_2d((dt.second).to_i32(), mut out, 17usize)
+    if dt.offset_minutes == 0i32 {
+        out[19] = 90u8
+    } else {
+        let neg = dt.offset_minutes < 0i32
+        let mag = if neg { 0i32 - dt.offset_minutes } else { dt.offset_minutes }
+        out[19] = if neg { 45u8 } else { 43u8 }
+        write_2d(mag / 60i32, mut out, 20usize)
+        out[22] = 58u8
+        write_2d(mag % 60i32, mut out, 23usize)
+    }
+    Ok(need)
+}
+
+test "round-trips epoch, leap day, and UTC offset RFC 3339 timestamps" {
+    let dt = parse_rfc3339("2024-02-29T23:30:00-05:00".as_bytes()).unwrap()
+    let secs = to_unix_seconds(dt).unwrap()
+    let utc = from_unix_seconds(secs, 0i32).unwrap()
+    assert utc.year == 2024i32 && utc.month == 3u8 && utc.day == 1u8 && utc.hour == 4u8 && utc.minute == 30u8
+    let mut buf: [u8; 25] = [0u8; 25]
+    assert format_rfc3339(dt, mut buf).unwrap() == 25usize
+    assert day_of_week(days_from_civil(1970i32, 1u8, 1u8)) == 4u8
+}
+
+test "rejects invalid leap day and bad offsets" {
+    assert parse_rfc3339("2023-02-29T00:00:00Z".as_bytes()).is_err()
+    assert parse_rfc3339("2024-01-01T00:00:00+25:00".as_bytes()).is_err()
+}

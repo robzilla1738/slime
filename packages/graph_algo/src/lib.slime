@@ -1,0 +1,189 @@
+//! Directed/weighted CSR graph algorithms: BFS, Kahn topo, Dijkstra, Tarjan SCC (`@no_alloc`).
+
+const INF_DIST: u64 = 0x3FFFFFFFFFFFFFFFu64
+const UNVISITED: u32 = 0xFFFFFFFFu32
+
+@copy
+pub enum GraphError {
+    CycleDetected,
+    InvalidIndex,
+    BufferTooSmall,
+}
+
+@no_alloc
+pub fn bfs_distances(offsets: [usize], targets: [usize], n: usize, start: usize, mut dist: [u32]) -> Result<(), GraphError> {
+    if start >= n || offsets.len() < n + 1usize || dist.len() < n { return Err(GraphError.InvalidIndex) }
+    if n > 64usize { return Err(GraphError.BufferTooSmall) }
+    for i in 0usize..n { dist[i] = UNVISITED }
+    let mut queue: [usize; 64] = [0usize; 64]
+    let mut head = 0usize
+    let mut tail = 1usize
+    queue[0] = start
+    dist[start] = 0u32
+    while head < tail {
+        let u = queue[head]
+        head = head + 1usize
+        for e in offsets[u]..offsets[u + 1usize] {
+            let v = targets[e]
+            if v >= n { return Err(GraphError.InvalidIndex) }
+            if dist[v] == UNVISITED {
+                dist[v] = dist[u] + 1u32
+                queue[tail] = v
+                tail = tail + 1usize
+            }
+        }
+    }
+    Ok(())
+}
+
+@no_alloc
+pub fn kahn_topo_sort(offsets: [usize], targets: [usize], n: usize, mut order: [usize]) -> Result<usize, GraphError> {
+    if offsets.len() < n + 1usize || order.len() < n { return Err(GraphError.InvalidIndex) }
+    if n > 64usize { return Err(GraphError.BufferTooSmall) }
+    let mut indeg: [usize; 64] = [0usize; 64]
+    for u in 0usize..n {
+        for e in offsets[u]..offsets[u + 1usize] {
+            let v = targets[e]
+            if v >= n { return Err(GraphError.InvalidIndex) }
+            indeg[v] = indeg[v] + 1usize
+        }
+    }
+    let mut queue: [usize; 64] = [0usize; 64]
+    let mut head = 0usize
+    let mut tail = 0usize
+    for i in 0usize..n {
+        if indeg[i] == 0usize { queue[tail] = i; tail = tail + 1usize }
+    }
+    let mut out_len = 0usize
+    while head < tail {
+        let u = queue[head]
+        head = head + 1usize
+        order[out_len] = u
+        out_len = out_len + 1usize
+        for e in offsets[u]..offsets[u + 1usize] {
+            let v = targets[e]
+            indeg[v] = indeg[v] - 1usize
+            if indeg[v] == 0usize { queue[tail] = v; tail = tail + 1usize }
+        }
+    }
+    if out_len != n { return Err(GraphError.CycleDetected) }
+    Ok(out_len)
+}
+
+@no_alloc
+pub fn dijkstra(
+    offsets: [usize],
+    targets: [usize],
+    weights: [u64],
+    n: usize,
+    start: usize,
+    mut dist: [u64],
+) -> Result<(), GraphError> {
+    if start >= n || offsets.len() < n + 1usize || dist.len() < n || weights.len() < targets.len() {
+        return Err(GraphError.InvalidIndex)
+    }
+    if n > 64usize { return Err(GraphError.BufferTooSmall) }
+    let mut used: [bool; 64] = [false; 64]
+    for i in 0usize..n { dist[i] = INF_DIST }
+    dist[start] = 0u64
+    for _ in 0usize..n {
+        let mut best_u = n
+        let mut best_d = INF_DIST
+        for i in 0usize..n {
+            if !used[i] && dist[i] < best_d { best_d = dist[i]; best_u = i }
+        }
+        if best_u == n { break }
+        used[best_u] = true
+        for e in offsets[best_u]..offsets[best_u + 1usize] {
+            let v = targets[e]
+            if v >= n { return Err(GraphError.InvalidIndex) }
+            let cand = best_d + weights[e]
+            if cand < dist[v] { dist[v] = cand }
+        }
+    }
+    Ok(())
+}
+
+/// Iterative Tarjan SCC algorithm; returns number of SCCs and assigns `comp_out[u]`.
+@no_alloc
+pub fn tarjan_scc_count(offsets: [usize], targets: [usize], n: usize, mut comp_out: [u32]) -> Result<u32, GraphError> {
+    if offsets.len() < n + 1usize || comp_out.len() < n { return Err(GraphError.InvalidIndex) }
+    if n > 64usize { return Err(GraphError.BufferTooSmall) }
+    let mut index: [u32; 64] = [UNVISITED; 64]
+    let mut low: [u32; 64] = [0u32; 64]
+    let mut on_stk: [bool; 64] = [false; 64]
+    let mut tstk: [usize; 64] = [0usize; 64]
+    let mut tsp = 0usize
+    let mut call_u: [usize; 64] = [0usize; 64]
+    let mut call_e: [usize; 64] = [0usize; 64]
+    let mut csp = 0usize
+    let mut cur_idx = 0u32
+    let mut scc_count = 0u32
+
+    for root in 0usize..n {
+        if index[root] != UNVISITED { continue }
+        call_u[0] = root; call_e[0] = offsets[root]; csp = 1usize
+        index[root] = cur_idx; low[root] = cur_idx; cur_idx = cur_idx + 1u32
+        tstk[tsp] = root; tsp = tsp + 1usize; on_stk[root] = true
+
+        while csp > 0usize {
+            let u = call_u[csp - 1usize]
+            let e = call_e[csp - 1usize]
+            if e < offsets[u + 1usize] {
+                call_e[csp - 1usize] = e + 1usize
+                let v = targets[e]
+                if v >= n { return Err(GraphError.InvalidIndex) }
+                if index[v] == UNVISITED {
+                    call_u[csp] = v; call_e[csp] = offsets[v]; csp = csp + 1usize
+                    index[v] = cur_idx; low[v] = cur_idx; cur_idx = cur_idx + 1u32
+                    tstk[tsp] = v; tsp = tsp + 1usize; on_stk[v] = true
+                } else if on_stk[v] && index[v] < low[u] {
+                    low[u] = index[v]
+                }
+            } else {
+                csp = csp - 1usize
+                if csp > 0usize {
+                    let parent = call_u[csp - 1usize]
+                    if low[u] < low[parent] { low[parent] = low[u] }
+                }
+                if low[u] == index[u] {
+                    while true {
+                        tsp = tsp - 1usize
+                        let w = tstk[tsp]
+                        on_stk[w] = false
+                        comp_out[w] = scc_count
+                        if w == u { break }
+                    }
+                    scc_count = scc_count + 1u32
+                }
+            }
+        }
+    }
+    Ok(scc_count)
+}
+
+test "BFS, Kahn topo, and Dijkstra on weighted DAG" {
+    let off: [usize; 5] = [0usize, 2usize, 3usize, 4usize, 4usize]
+    let tgt: [usize; 4] = [1usize, 2usize, 3usize, 3usize]
+    let wt: [u64; 4] = [10u64, 2u64, 1u64, 3u64]
+    let mut bdist: [u32; 4] = [0u32; 4]
+    bfs_distances(off, tgt, 4usize, 0usize, mut bdist).unwrap()
+    assert bdist[0] == 0u32 && bdist[1] == 1u32 && bdist[3] == 2u32
+    let mut order: [usize; 4] = [0usize; 4]
+    assert kahn_topo_sort(off, tgt, 4usize, mut order).unwrap() == 4usize
+    assert order[0] == 0usize && order[3] == 3usize
+    let mut ddist: [u64; 4] = [0u64; 4]
+    dijkstra(off, tgt, wt, 4usize, 0usize, mut ddist).unwrap()
+    assert ddist[3] == 5u64
+}
+
+test "Tarjan SCC and cycle rejection in Kahn topo" {
+    // 0->1->0 (SCC), 1->2 (SCC)
+    let off: [usize; 4] = [0usize, 1usize, 3usize, 3usize]
+    let tgt: [usize; 3] = [1usize, 0usize, 2usize]
+    let mut order: [usize; 3] = [0usize; 3]
+    assert kahn_topo_sort(off, tgt, 3usize, mut order).is_err()
+    let mut comp: [u32; 3] = [0u32; 3]
+    assert tarjan_scc_count(off, tgt, 3usize, mut comp).unwrap() == 2u32
+    assert comp[0] == comp[1] && comp[0] != comp[2]
+}
