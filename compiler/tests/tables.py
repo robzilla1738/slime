@@ -75,5 +75,45 @@ class Tables(unittest.TestCase):
         """, "2\n3\n4\n4\n3\n3\n4\n")
 
 
+    def test_mutable_iteration(self):
+        self.compare("""
+            let mut t = create()
+            let a = t.insert(Row { n: 1 })
+            let b = t.insert(Row { n: 3 })
+            let c = t.insert(Row { n: 5 })
+            for _, mut row in t {
+                row.n += 10
+                if row.n == 11 { continue }
+                row.n += 1
+                if row.n == 14 { break }
+            }
+            println(t.get(a).unwrap().n)
+            println(t.get(b).unwrap().n)
+            println(t.get(c).unwrap().n)
+        """, "11\n14\n5\n")
+
+    def test_pair_and_retain(self):
+        self.compare("""
+            let mut t = create()
+            let a = t.insert(Row { n: 1 })
+            let b = t.insert(Row { n: 3 })
+            let c = t.insert(Row { n: 5 })
+            t.for_each_pair_mut(|mut first, mut second| {
+                first.n += 1
+                second.n += 2
+            })
+            println(t.get(a).unwrap().n)
+            println(t.get(b).unwrap().n)
+            println(t.get(c).unwrap().n)
+            t.retain_mut(|mut row| {
+                row.n += 10
+                row.n != 16
+            })
+            assert t.get(b).is_none()
+            println(t.get(c).unwrap().n)
+            println(t.len())
+        """, "3\n6\n9\n19\n2\n")
+
+
 if __name__ == "__main__":
     unittest.main()
