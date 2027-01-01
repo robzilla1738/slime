@@ -447,6 +447,8 @@ pub struct Function {
     pub name: String,
     pub is_pub: bool,
     pub is_no_alloc: bool,
+    /// Inclusive MIR execution limit for each invocation and its callees.
+    pub step_budget: Option<u64>,
     pub is_real_time: bool,
     pub is_may_park: bool,
     pub is_worker_blocking: bool,
@@ -1074,6 +1076,7 @@ impl Function {
             name: name.into(),
             is_pub: false,
             is_no_alloc: false,
+            step_budget: None,
             is_real_time: false,
             is_may_park: false,
             is_worker_blocking: false,

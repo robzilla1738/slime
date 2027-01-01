@@ -130,7 +130,8 @@ fn block_has_adapted_mut_borrow(module: &Module, func: &Function, bb: &BasicBloc
 }
 
 fn is_inlineable_callee(module: &Module, callee: &Function, cfg: &ProvedOptConfig) -> bool {
-    if callee.intrinsic.is_some()
+    if callee.step_budget.is_some()
+        || callee.intrinsic.is_some()
         || callee.extern_c.is_some()
         || callee.gpu_stage.is_some()
         || !callee.call_cleanup.is_empty()

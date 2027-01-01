@@ -358,6 +358,7 @@ impl FnEmitter<'_> {
             let _ = writeln!(self.out, "  ret i32 0");
             return;
         }
+        self.restore_step_budget();
         crate::limits::emit_return_restore(
             &mut self.out,
             self.opts.trap_mode,

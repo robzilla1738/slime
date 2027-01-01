@@ -158,6 +158,8 @@ pub struct JitHostState {
     /// Set whenever an `extern "c"` call carrying `MutPtr<T>` executes.
     pub boundary_tainted: bool,
     /// Shared T12b concurrency primitives across scoped worker threads.
+    /// A worker inherits only its spawning call chain, never sibling limits.
+    pub(crate) step_scopes: Vec<Arc<std::sync::atomic::AtomicU64>>,
     pub(crate) sync: Arc<JitSyncState>,
     /// First failed sibling of this particular synchronous task scope.
     pub(crate) scope_failure: Option<Arc<std::sync::atomic::AtomicI32>>,
@@ -243,6 +245,7 @@ impl JitHostState {
             extern_scratch: HashMap::new(),
             next_extern_scratch_id: 1,
             boundary_tainted: false,
+            step_scopes: Vec::new(),
             sync: Arc::new(JitSyncState::new()),
             scope_failure: None,
             current_scope_id: 0,
@@ -849,6 +852,8 @@ impl JitHostState {
             ("slime_rt_shared_clone", crate::calls::rt::rt_shared_clone as *const u8),
             ("slime_rt_shared_get", crate::calls::rt::rt_shared_get as *const u8),
             ("slime_rt_heap_allocs", crate::calls::rt::rt_heap_allocs as *const u8),
+            ("slime_rt_enter_steps", crate::calls::rt::rt_enter_steps as *const u8),
+            ("slime_rt_leave_steps", crate::calls::rt::rt_leave_steps as *const u8),
             ("slime_rt_charge_step", crate::calls::rt::rt_charge_step as *const u8),
             ("slime_rt_buffer_copies", crate::calls::rt::rt_buffer_copies as *const u8),
             ("slime_rt_heap_bytes", crate::calls::rt::rt_heap_bytes as *const u8),

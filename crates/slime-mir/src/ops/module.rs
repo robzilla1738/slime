@@ -192,6 +192,11 @@ pub struct Module {
 }
 
 impl Module {
+    /// Meter ordinary callees too, since their callers may have active limits.
+    pub fn has_function_budgets(&self) -> bool {
+        self.functions.iter().any(|f| f.step_budget.is_some())
+    }
+
     /// Logical paths paired with the actual bytes consumed by each embed site.
     pub fn asset_inputs(&self) -> impl Iterator<Item = (Span, &std::path::Path, &[u8])> {
         self.functions.iter()

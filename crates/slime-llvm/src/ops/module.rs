@@ -774,6 +774,10 @@ entry:
         .enumerate()
         .map(|(fi, func)| crate::limits::needs_stack_guard(&depth_plan, func_frame_bytes[fi], func))
         .collect();
+    if m.has_function_budgets() {
+        let tls = if options.target == Target::Native { "thread_local " } else { "" };
+        let _ = writeln!(out, "@__slime_steps_remaining = internal {tls}global i64 -1, align 8");
+    }
     crate::limits::emit_depth_globals(
         &mut out,
         options.target,

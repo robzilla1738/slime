@@ -367,6 +367,7 @@ pub struct VmImage<'m> {
     literals: LiteralPool,
     step: Option<FuncId>,
     needs_parking: bool,
+    function_budgets: bool,
 }
 
 impl<'m> VmImage<'m> {
@@ -384,6 +385,7 @@ impl<'m> VmImage<'m> {
             literals: cache.literals.clone(),
             step: cache.step,
             needs_parking: cache.needs_parking,
+            function_budgets: module.has_function_budgets(),
         }
     }
 
@@ -417,6 +419,7 @@ pub struct Vm<'m> {
     // The public module reference can be replaced. Only reuse preflight for
     // the exact immutable module checked when constructing the image.
     pub(crate) checked_module: &'m Module,
+    function_budgets: bool,
     pub(crate) needs_parking: bool,
     pub config: VmConfig,
     pub globals: Vec<Value>,
@@ -480,6 +483,7 @@ impl<'m> Vm<'m> {
         Self {
             literals: image.literals.clone(),
             checked_module: module,
+            function_budgets: image.function_budgets,
             needs_parking: image.needs_parking,
             module,
             config,
@@ -850,6 +854,20 @@ impl<'m> Vm<'m> {
             let cur_depth = self.frames.len();
             if cur_depth <= target_depth {
                 return Ok(StepOutcome::Returned(Value::Unit));
+            }
+            if self.function_budgets || !std::ptr::eq(self.checked_module, self.module) {
+                // Invocation is the first step of the frame and survives replay.
+                // A recursive child cannot reset an ancestor's limit.
+                for frame in &self.frames {
+                    let owner = &self.module.functions[frame.func_id.index()];
+                    if owner.step_budget.is_some_and(|limit| self.steps.saturating_sub(frame.invocation) >= limit) {
+                        return Err(VmError::Trap {
+                            code: TrapCode::Panic,
+                            message: format!("function step limit exceeded in {}", owner.name),
+                            span: owner.span,
+                        });
+                    }
+                }
             }
             let frame_idx = cur_depth - 1;
             let (func_id, block_id, stmt_idx) = {

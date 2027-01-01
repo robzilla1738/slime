@@ -51,7 +51,7 @@ pub struct BudgetAttr {
 pub struct ValidatedAttrs {
     /// `@copy` opt-in POD marker.
     pub is_copy: bool,
-    /// Per-test VM execution budget. Zero explicitly disables the limit.
+    /// Test step override (zero disables) or function step cap (zero traps).
     pub max_steps: Option<u64>,
     /// `@linear` opt-in must-consume resource marker.
     pub is_linear: bool,
@@ -489,6 +489,21 @@ fn validate_for_site(
                                     .with_primary(arg.span, "unsupported budget operator"),
                             );
                         } else {
+                            if metric.name == "steps" {
+                                let bound = match &arg.value.kind {
+                                    ExprKind::Literal(Literal::Int { text, base, suffix: None }) =>
+                                        u64::from_str_radix(&text.replace('_', ""), base.radix()).ok(),
+                                    _ => None,
+                                };
+                                if site != AttrSite::Fn || op != AttrArgOp::Le || bound.is_none()
+                                    || out.max_steps.is_some()
+                                {
+                                    diagnostics.push(Diagnostic::error("expected one @budget(steps <= N) on a function")
+                                        .with_code("E0207").with_primary(arg.span, "use an unsigned integer step bound"));
+                                    continue;
+                                }
+                                out.max_steps = bound;
+                            }
                             out.budgets.push(BudgetAttr {
                                 metric: metric.name.clone(),
                                 op,

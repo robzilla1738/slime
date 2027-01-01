@@ -407,6 +407,7 @@ fn finalize_scope(
         if let Some(cf) = cleanup {
             let mut ret = [0u8; 4];
             let mut child = spawn_child_host(Arc::clone(module), Arc::clone(sync), item.caps.share());
+            child.step_scopes.clone_from(&item.step_scopes);
             child.inherit_inputs(item.inputs.clone());
             let _ = call_dispatch_with_child(hdr, &mut child, cf.0, &[item.ctx_arg], &mut ret);
             totals.add(&child);
@@ -731,14 +732,14 @@ fn spawn_child(
             return TrapCode::StaleHandle as u32;
         }
         if limit.is_none_or(|lim| live < lim) {
-            let (caps, buffers, parent_inputs, next_handle) = match with_host_mut(ctx, |host| {
+            let (caps, buffers, parent_inputs, next_handle, step_scopes) = match with_host_mut(ctx, |host| {
                 let caps = host.caps_slot.share();
                 let buffers = host
                     .buffers
                     .iter()
                     .map(|(&id, buf)| (id, buf.share_for_scope()))
                     .collect();
-                (caps, buffers, host.parent_inputs.clone(), host.next_table_handle)
+                (caps, buffers, host.parent_inputs.clone(), host.next_table_handle, host.step_scopes.clone())
             }) {
                 Some(v) => v,
                 None => return TrapCode::Panic as u32,
@@ -754,6 +755,7 @@ fn spawn_child(
                     next_handle,
                 })),
                 caps: caps.share(),
+                step_scopes,
                 result: Mutex::default(),
                 discard: (discard_fid >= 0).then_some(FuncId(discard_fid as u32)),
                 started: AtomicBool::new(false),
@@ -850,6 +852,7 @@ fn spawn_child(
                                 h.module = Arc::clone(&module_step);
                             }
                             h.caps_slot = child_step.caps.share();
+                            h.step_scopes.clone_from(&child_step.step_scopes);
                             h.inherit_inputs(child_step.inputs.clone());
                             h.scope_failure = Some(Arc::clone(&scope_failed));
                             h.current_scope_id = scope_rt.id;
@@ -992,6 +995,7 @@ fn spawn_child(
                     let mod_f = Arc::clone(&module_step);
                     let sync_f = Arc::clone(&sync_step);
                     let caps_f = child_step.caps.share();
+                    let scopes_f = child_step.step_scopes.clone();
                     let fail_f = Arc::clone(&scope_failed);
                     let cancel_f = Arc::clone(&scope_cancel);
                     let child_f = Arc::clone(&child_step);
@@ -1002,6 +1006,7 @@ fn spawn_child(
                         Box::new(move |handle| {
                             let mut ret = [0u8; 4];
                             let mut host = spawn_child_host(mod_f, sync_f, caps_f);
+                            host.step_scopes = scopes_f;
                             host.inherit_inputs(inputs_f.clone());
                             host.scope_failure = Some(Arc::clone(&fail_f));
                             host.current_scope_id = cur_sid;
@@ -1211,6 +1216,7 @@ pub(crate) extern "C" fn rt_par_for_reduce(
         return TrapCode::Panic as u32;
     };
     let trapped = Arc::new(AtomicU64::new(0));
+    let scopes = with_host_mut(ctx, |host| host.step_scopes.clone()).unwrap_or_default();
     let res = par_for_reduce(
         threads as usize,
         len as usize,
@@ -1224,6 +1230,7 @@ pub(crate) extern "C" fn rt_par_for_reduce(
                 Arc::clone(&sync),
                 crate::trampoline::ScopedCapsSlot::default(),
             );
+            child.step_scopes.clone_from(&scopes);
             if child_inputs.is_some() {
                 child.inherit_inputs(child_inputs.clone());
             }
@@ -1261,6 +1268,7 @@ pub(crate) extern "C" fn rt_par_for_reduce(
                 Arc::clone(&sync),
                 crate::trampoline::ScopedCapsSlot::default(),
             );
+            child.step_scopes.clone_from(&scopes);
             let mut dummy = [0u8; 8];
             let st = call_dispatch_with_child(
                 hdr,
