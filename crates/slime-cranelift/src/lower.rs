@@ -481,6 +481,8 @@ fn compile_body_inner(
         alloc_type_ids,
         verify_memory,
         current_span: mir_func.span,
+        scratch: Vec::new(),
+        scratch_cursor: 0,
         temp_slots: Vec::new(),
         coro_layout: None,
         coro_suspend_blocks: HashMap::new(),
@@ -540,6 +542,7 @@ fn compile_body_inner(
         }
         let mut terminated = false;
         for (si, stmt) in bb.stmts.iter().enumerate() {
+            lowerer.scratch_cursor = 0;
             if lowerer.lower_stmt(bb, si, stmt)? {
                 terminated = true;
                 break;
@@ -547,6 +550,7 @@ fn compile_body_inner(
         }
         if !terminated {
             let drops = failures.get(&bb.id).map_or(&[][..], Vec::as_slice);
+            lowerer.scratch_cursor = 0;
             lowerer.lower_terminator(bb, drops)?;
         }
     }
@@ -585,6 +589,9 @@ pub(crate) struct FnLowerer<'a, 'f> {
     pub(crate) alloc_type_ids: HashMap<Type, u32>,
     pub(crate) verify_memory: bool,
     pub(crate) current_span: Span,
+    // Instruction-local copies, distinct from addressable MIR locals.
+    scratch: Vec<StackSlot>,
+    scratch_cursor: usize,
     pub(crate) temp_slots: Vec<(StackSlot, u32)>,
     pub(crate) coro_layout: Option<(ClValue, std::sync::Arc<crate::conc::coro::CoroFrameLayout>)>,
     pub(crate) coro_suspend_blocks:
@@ -819,11 +826,28 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
 
     pub(crate) fn temp_slot(&mut self, bytes: u32) -> (StackSlot, ClValue) {
         let size = bytes.max(1);
+        // A statement completes all reads of its operands, argument buffer
+        // and result staging area before control passes to its successor.
+        // Simultaneously live operands still require disjoint slots. Shadow
+        // memory tracks exact bounds, and suspended calls keep separate state.
+        let reuse = !self.verify_memory && self.coro_layout.is_none();
+        if reuse {
+            let index = self.scratch_cursor;
+            self.scratch_cursor += 1;
+            if let Some(&ss) = self.scratch.get(index) {
+                let slot = &mut self.builder.func.sized_stack_slots[ss];
+                slot.size = slot.size.max(size);
+                return (ss, self.builder.ins().stack_addr(self.ptr_ty, ss, 0));
+            }
+        }
         let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
             size,
             4,
         ));
+        if reuse {
+            self.scratch.push(ss);
+        }
         if self.verify_memory {
             self.temp_slots.push((ss, size));
         }
