@@ -1682,3 +1682,65 @@ order (raw JIT reports include run-specific paths and durations) were
 `847ae06d90c94f8db2ac48d00c6fc359f3f8a91fabb2e340b8e5e78b14efa833`,
 `c02af90c9bd348bc1b98486105628c56ef12f4b2a7a74c0ba3e27b2805e73cd5` and
 `82c0c829901c94e1a250d500f9a7a9dc5a24e460cc5423dae4577d14abe5ed43`.
+
+## CSV records, streaming and projections
+
+The reader at `7c6dc499` parsed all thirteen source files but the first
+compiler diagnostic was E0321 at SHIFTED. Control `9da916a5` captures
+the loop and dependent constants. Local mutation now happens inside
+comptime. The next failures included mixed-size byte and text rows
+without persistent storage, bit boundaries, mutable ranges selected by
+a branch, early visitor failures and whole-owner writes during a sibling
+loan. Controls `4ab996c2` and `f1f115c0` isolate sibling writes and
+escaping failures. `3df378f7` checks explicit trait selection on both
+a record and a vector. `fce9ac01` and `61484986` distinguish repeated
+field reads from returning an owned payload. The latter also restored
+the Rational package after an intermediate change borrowed owned results.
+
+Reader `5cf7bec9` projects mutable fields only after proving the uses
+through private helpers. It preserves full signatures and avoids copying
+the owner. Inline visitors propagate the concrete caller error and stop
+before the next element. The compiler includes the separate
+[fill](window-fill.md) and [reborrow](nested-windows.md) fixes.
+
+On macOS arm64 27.3.1, Rust 1.100.1 and LLVM 23.1.8, Blood 0.0.27
+reported 74 passed, zero skipped and zero refused in 11.07 s. The
+translated CSV module retained 303 functions, 74 tests and 317 comments
+with zero reader diagnostics. All 74 JIT tests executed and passed with
+zero reuse in 147.75 s using the debug CLI from `5e44e3c0`. The reader
+passed strict lint. The linked test run passed all 104 then-current Blood
+fixtures in 50.00 s. Both field controls passed after the last fixture
+was added. The release reader built in 26.54 s, growing from 2,707,552
+to 2,767,424 bytes (+2.21%). Release size and speed remain open.
+
+Use a local Blood source clone, the Blood executable, a fresh output
+directory and a separate compiler checkout containing the fixes above.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_JOBS=2 BLOOD_NO_VERDICT_CACHE=1
+(cd "$ENGINE_TREE" && CARGO_TARGET_DIR="$ENGINE_TREE/target" cargo build --locked --offline -p slime-cli)
+export SLIME_BIN="$ENGINE_TREE/target/debug/slime"
+cargo build --locked --offline --release -p slime-port
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+cargo test --locked --offline -p slime-port --test z02_linked_packages blood_
+export PORT="${CARGO_TARGET_DIR:-target}/release/slime-port"
+mkdir -p "$OUT/source" "$OUT/orig"
+pin=b3b3ac58df3326d9992321c99a4e23195970d8d3
+git -C "$BLOOD_SRC" archive "$pin" LICENSE pkg/csv | tar -x -C "$OUT/source"
+git -C "$BLOOD_SRC" archive "$pin" LICENSE pkg/csv | tar -x -C "$OUT/orig"
+(cd "$OUT/orig/pkg/csv" && "$BLOOD_BIN" test --offline) >"$OUT/native" 2>&1
+"$PORT" pkg blood "$OUT/source/pkg/csv" -o "$OUT/csv" --json >"$OUT/csv.json"
+"$SLIME_BIN" test "$OUT/csv" --backend jit --no-record --json --jobs 2 >"$OUT/csv.jit"
+wc -c "$PORT" "$OUT/csv/src/count.slime"
+shasum -a 256 "$OUT/csv/src/count.slime" "$OUT/native" "$OUT/csv.jit"
+```
+
+The translated source is 483,390 bytes. In command order the hashes are
+`00619e7bd54febff0de27b14825f3523d6ea829dbfafed9e9fe2f1f10694173a`,
+`1bb28669912d62d35d21ee027267793a0b7aff47e227bce02235b41878507ba7` and
+`76467a7925b39f768a3a6c13466623ce8c25d1c4a5595370f19ce62ecdbba2f7`.
+Raw reports include run-specific values. Repeating the twenty-package
+comparison above and rechecking changed modules now gives thirteen clean
+package checks. JSON-RPC, JWT, k-means, KV, log, math and Merkle remain
+incomplete. This is implementation evidence and leaves qualification open.
