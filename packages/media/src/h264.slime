@@ -1,6 +1,8 @@
-//! H.264 Baseline and Main, progressive 8-bit 4:2:0 I/P video in Annex B and MP4.
+//! H.264 Baseline, Main and High, progressive 8-bit 4:2:0 I/P video in Annex B and MP4.
 //! Fixed-resolution pictures with ordered slices and one short-term reference. Output is planar I420.
 
+use super.avc_transform.{add8}
+use super.avc_tables.{SCAN8}
 use super.avc_cabac.{Reader, SCAN}
 use super.nal.{cabac_end, Bits, rbsp, NalStream}
 use super.mp4.{Span, avc_track}
@@ -51,6 +53,8 @@ struct PictureParams {
     constrained: bool,
     qp: i32,
     chroma_offset: i32,
+    cr_offset: i32,
+    transform8: bool,
     filter: bool,
 }
 
@@ -91,10 +95,16 @@ fn skip_vui(mut b: Bits) {
 
 fn read_sequence(mut b: Bits, limits: MediaLimits) -> Result<Sequence, MediaError> {
     let profile = b.read(8u32)
-    if profile != 66u32 && profile != 77u32 { return Err(media_err(.UnsupportedFeature, 0usize, 1402u32)) }
+    if profile != 66u32 && profile != 77u32 && profile != 100u32 { return Err(media_err(.UnsupportedFeature, 0usize, 1402u32)) }
     let flags = b.read(8u32)
     b.read(8u32)
     let id = b.ue()
+    if profile == 100u32 {
+        // Progressive 8-bit 4:2:0 without bypass or custom scaling lists.
+        if b.ue() != 1u32 || b.ue() != 0u32 || b.ue() != 0u32 || b.flag() || b.flag() {
+            return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 2004u32))
+        }
+    }
     let frame_bits = b.ue() + 4u32
     let poc_type = b.ue()
     let mut poc_bits = 0u32
@@ -169,11 +179,21 @@ fn read_params(mut b: Bits, seq: Sequence) -> Result<PictureParams, MediaError> 
     let filter = b.flag()
     let constrained = b.flag()
     if b.flag() { return Err(media_err(.UnsupportedFeature, 0usize, 1410u32)) }
-    if !b.finish() || id > 255u32 || parent != seq.id || qp < 0i32 || qp > 51i32 ||
+    let mut transform8 = false
+    let mut cr_offset = offset
+    if b.pos < b.data_end() {
+        transform8 = b.flag()
+        if seq.profile != 100u32 || b.flag() {
+            return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 2005u32))
+        }
+        cr_offset = b.se()
+    }
+    if !b.finish() || cr_offset < -12i32 || cr_offset > 12i32 || id > 255u32 || parent != seq.id || qp < 0i32 || qp > 51i32 ||
        offset < -12i32 || offset > 12i32 || l0 > 31u32 || l1 > 31u32 {
         return Err(media_err(.InvalidHeader, b.pos / 8usize, 1411u32))
     }
-    Ok(PictureParams { cabac: cabac, id: id, bottom_poc: bottom_poc, l0: l0, weighted: weighted, constrained: constrained, qp: qp, chroma_offset: offset, filter: filter })
+    Ok(PictureParams { cabac: cabac, id: id, bottom_poc: bottom_poc, l0: l0, weighted: weighted, constrained: constrained, qp: qp, chroma_offset: offset,
+                       cr_offset: cr_offset, transform8: transform8, filter: filter })
 }
 
 fn residual(mut b: Bits, nc: usize, max_coeff: usize, mut coeff: [i64; 16]) -> Result<u8, MediaError> {
@@ -389,17 +409,17 @@ fn mean(a: i32, b: i32) -> i32 { (a + b + 1i32) >> 1u32 }
 
 fn smooth(a: i32, b: i32, c: i32) -> i32 { (a + 2i32 * b + c + 2i32) >> 2u32 }
 
-// Index 8 is the corner. Increasing indices walk right along the top,
+// Index 16 is the corner. Increasing indices walk right along the top,
 // decreasing indices walk down the left. Transpose symmetric modes.
-fn directional(edge: [i32; 17], x: usize, y: usize, mode: usize) -> i32 {
-    if mode == 0usize { return edge[9usize + x] }
-    if mode == 1usize { return edge[7usize - y] }
+fn directional(edge: [i32; 33], x: usize, y: usize, mode: usize) -> i32 {
+    if mode == 0usize { return edge[17usize + x] }
+    if mode == 1usize { return edge[15usize - y] }
     if mode == 3usize {
-        let i = 9usize + x + y
-        return smooth(edge[i], edge[i + 1usize], edge[if i == 15usize { 16usize } else { i + 2usize }])
+        let i = 17usize + x + y
+        return smooth(edge[i], edge[i + 1usize], edge[if i == 31usize { 32usize } else { i + 2usize }])
     }
     if mode == 4usize {
-        let i = 8usize + x - y
+        let i = 16usize + x - y
         return smooth(edge[i - 1usize], edge[i], edge[i + 1usize])
     }
     let transpose = mode == 6usize || mode == 8usize
@@ -407,18 +427,18 @@ fn directional(edge: [i32; 17], x: usize, y: usize, mode: usize) -> i32 {
     let b = if transpose { x.to_i32() } else { y.to_i32() }
     let dir = if transpose { -1i32 } else { 1i32 }
     if mode >= 7usize {
-        let i = 8i32 + dir * (1i32 + a + (b >> 1u32))
+        let i = 16i32 + dir * (1i32 + a + (b >> 1u32))
         let j = (i + dir).to_usize()
         if b % 2i32 == 0i32 { return mean(edge[i.to_usize()], edge[j]) }
         return smooth(edge[i.to_usize()], edge[j], edge[(i + 2i32 * dir).to_usize()])
     }
     let z = 2i32 * a - b
     if z >= 0i32 && z % 2i32 == 0i32 {
-        let i = 8i32 + dir * (z / 2i32)
+        let i = 16i32 + dir * (z / 2i32)
         return mean(edge[i.to_usize()], edge[(i + dir).to_usize()])
     }
     let delta = if z < 0i32 { z + 1i32 } else { (z + 1i32) / 2i32 }
-    let i = (8i32 + dir * delta).to_usize()
+    let i = (16i32 + dir * delta).to_usize()
     smooth(edge[i - 1usize], edge[i], edge[i + 1usize])
 }
 
@@ -437,38 +457,46 @@ fn within_mb(mb: Neighbors, x: usize, y: usize) -> Neighbors {
     Neighbors { left: left, top: top, corner: left && top && (x != 0usize || y != 0usize || mb.corner) }
 }
 
-fn predict4(mut plane: Vec<u8>, stride: usize, x: usize, y: usize, mode: usize, adj: Neighbors) -> Result<(), MediaError> {
+fn predict_small(mut plane: Vec<u8>, stride: usize, x: usize, y: usize, size: usize, mode: usize, adj: Neighbors) -> Result<(), MediaError> {
     let need_left = mode == 1usize || mode == 8usize || (mode >= 4usize && mode <= 6usize)
     let need_top = mode != 1usize && mode != 2usize && mode != 8usize
     if (need_left && !adj.left) || (need_top && !adj.top) ||
        (mode >= 4usize && mode <= 6usize && !adj.corner) {
         return Err(media_err(.InvalidData, y * stride + x, 1417u32))
     }
-    let mut edge = [128i32; 17]
-    let mut sum = 0i32
-    let mut count = 0i32
-    if adj.corner { edge[8usize] = plane[(y - 1usize) * stride + x - 1usize].to_i32() }
+    let mut edge = [128i32; 33]
+    if adj.corner { edge[16usize] = plane[(y - 1usize) * stride + x - 1usize].to_i32() }
     if adj.left {
-        for i in 0usize..4usize {
-            edge[7usize - i] = plane[(y + i) * stride + x - 1usize].to_i32()
-            sum += edge[7usize - i]
-        }
-        for i in 0usize..4usize { edge[i] = edge[4usize] }
-        count += 4i32
+        for i in 0usize..size { edge[15usize - i] = plane[(y + i) * stride + x - 1usize].to_i32() }
     }
     if adj.top {
-        let extend = x + 4usize == stride || (x % 16usize == 12usize && y % 16usize != 0usize) ||
-                     (x % 8usize == 4usize && y % 8usize == 4usize)
-        for i in 0usize..8usize {
-            edge[9usize + i] = if i >= 4usize && extend { edge[12usize] }
+        let extend = x + size == stride || (x % 16usize + size == 16usize && y % 16usize != 0usize) ||
+                     (size == 4usize && x % 8usize == 4usize && y % 8usize == 4usize)
+        for i in 0usize..(2usize * size) {
+            edge[17usize + i] = if i >= size && extend { edge[16usize + size] }
                 else { plane[(y - 1usize) * stride + x + i].to_i32() }
-            if i < 4usize { sum += edge[9usize + i] }
         }
-        count += 4i32
+    }
+    if size == 4usize { edge[25usize] = edge[24usize] }
+    if size == 8usize {
+        // Intra_8x8 filters references before prediction (8.3.2.2.1).
+        let raw = edge
+        for i in 8usize..33usize {
+            let prev = if i == 8usize || (i == 17usize && !adj.corner) { i } else { i - 1usize }
+            let next = if i == 32usize || (i == 15usize && !adj.corner) { i } else { i + 1usize }
+            edge[i] = smooth(raw[prev], raw[i], raw[next])
+        }
+    }
+    for i in 0usize..(16usize - size) { edge[i] = edge[16usize - size] }
+    let mut sum = 0i32
+    let mut count = 0i32
+    for i in 0usize..size {
+        if adj.left { sum += edge[15usize - i]; count += 1i32 }
+        if adj.top { sum += edge[17usize + i]; count += 1i32 }
     }
     let dc = if count == 0i32 { 128i32 } else { (sum + count / 2i32) / count }
-    for j in 0usize..4usize {
-        for i in 0usize..4usize {
+    for j in 0usize..size {
+        for i in 0usize..size {
             let v = if mode == 2usize { dc } else { directional(edge, i, j, mode) }
             plane[(y + j) * stride + x + i] = v.to_u8()
         }
@@ -563,12 +591,15 @@ fn block_coefficients(mut b: Bits, mut reader: Reader, counts: [u8], stride: usi
     reader.coefficients(mut b, category, a, t, mut coeff)
 }
 
-fn intra_modes(mut b: Bits, mut reader: Reader, mut modes: Vec<u8>, stride: usize, start: usize, small: bool, adj: Neighbors) -> Result<(), MediaError> {
+fn intra_modes(mut b: Bits, mut reader: Reader, mut modes: Vec<u8>, stride: usize, start: usize, small: bool, transform8: bool, adj: Neighbors) -> Result<(), MediaError> {
     for k in 0usize..16usize {
         let i = BLOCKS[k]
         let idx = start + i / 4usize * stride + i % 4usize
         let mut mode = 2u8
-        if small {
+        if transform8 && k % 4usize != 0usize {
+            let first = BLOCKS[k - k % 4usize]
+            mode = modes[start + first / 4usize * stride + first % 4usize]
+        } else if small {
             let nb = within_mb(adj, i % 4usize, i / 4usize)
             if nb.top && nb.left {
                 let a = modes[idx - stride]
@@ -585,6 +616,39 @@ fn intra_modes(mut b: Bits, mut reader: Reader, mut modes: Vec<u8>, stride: usiz
         modes[idx] = mode
     }
     if b.failed { return Err(media_err(.Truncated, b.pos / 8usize, 1419u32)) }
+    Ok(())
+}
+
+fn luma8(mut b: Bits, mut reader: Reader, mut plane: Vec<u8>, mut counts: Vec<u8>, modes: [u8],
+         stride: usize, x: usize, y: usize, pattern: usize, qp: i32, adj: Neighbors, inter: bool) -> Result<(), MediaError> {
+    let grid = stride / 4usize
+    for k in 0usize..4usize {
+        let bx = x + k % 2usize * 8usize
+        let by = y + k / 2usize * 8usize
+        let start = by / 4usize * grid + bx / 4usize
+        if !inter {
+            let nb = within_mb(adj, bx - x, by - y)
+            predict_small(mut plane, stride, bx, by, 8usize, modes[start].to_usize(), nb)?
+        }
+        if (pattern & (1usize << k.to_u32())) == 0usize { continue }
+        let mut block = [0i64; 64]
+        if reader.enabled {
+            let total = reader.coefficients8(mut b, mut block)?
+            for i in 0usize..4usize { counts[start + i / 2usize * grid + i % 2usize] = total }
+        } else {
+            // CAVLC interleaves four 16-coefficient lists. Keep each list's
+            // own total for the following residual context until deblocking.
+            for i in 0usize..4usize {
+                let nb = within_mb(adj, bx - x + i % 2usize, by - y + i / 2usize)
+                let at = start + i / 2usize * grid + i % 2usize
+                let mut list = [0i64; 16]
+                let nc_value = nc(counts.as_slice(), grid, at, nb)
+                counts[at] = residual(mut b, nc_value, 16usize, mut list)?
+                for j in 0usize..16usize { block[SCAN8[4usize * j + i]] = list[SCAN[j]] }
+            }
+        }
+        add8(mut plane, stride, bx, by, qp, mut block)?
+    }
     Ok(())
 }
 
@@ -605,7 +669,7 @@ fn luma(mut b: Bits, mut reader: Reader, mut plane: Vec<u8>, mut counts: Vec<u8>
         let bx = x + (i % 4usize) * 4usize
         let by = y + (i / 4usize) * 4usize
         let nb = within_mb(adj, i % 4usize, i / 4usize)
-        if kind == 0usize && !inter { predict4(mut plane, stride, bx, by, modes[idx].to_usize(), nb)? }
+        if kind == 0usize && !inter { predict_small(mut plane, stride, bx, by, 4usize, modes[idx].to_usize(), nb)? }
         let mut block = [0i64; 16]
         if pattern & (1usize << (k / 4usize).to_u32()) != 0usize {
             let category = if kind == 0usize { 2usize } else { 1usize }
@@ -727,7 +791,7 @@ fn predict_vector(mvs: [Motion], stride: usize, first: usize, x: i32, y: i32,
 }
 
 fn read_motion(mut b: Bits, mut reader: Reader, mut mvs: Vec<Motion>, stride: usize, first: usize,
-               x: usize, y: usize, kind: usize, skip: bool) -> Result<(), MediaError> {
+               x: usize, y: usize, kind: usize, skip: bool) -> Result<bool, MediaError> {
     let mut sub = [0u32; 4]
     let count = if kind == 0usize { 1usize } else if kind <= 2usize { 2usize } else { 4usize }
     if count == 4usize {
@@ -769,7 +833,7 @@ fn read_motion(mut b: Bits, mut reader: Reader, mut mvs: Vec<Motion>, stride: us
             row += sh
         }
     }
-    Ok(())
+    Ok(sub[0usize] == 0u32 && sub[1usize] == 0u32 && sub[2usize] == 0u32 && sub[3usize] == 0u32)
 }
 
 fn sample(src: [u8], stride: usize, x: i32, y: i32) -> i32 {
@@ -939,6 +1003,7 @@ fn deblock(mut plane: Vec<u8>, stride: usize, x: usize, y: usize, size: usize, v
 
 @copy
 struct SliceFilter {
+    transform8: bool,
     first: usize,
     disable: u32,
     alpha: i32,
@@ -964,6 +1029,7 @@ fn filter_plane(mut plane: Vec<u8>, cols: usize, size: usize, qps: [u8], filters
         for axis in 0usize..2usize {
             let vertical = axis == 0usize
             for j in 0usize..(size / 4usize) {
+                if filter.transform8 && size == 16usize && j % 2usize == 1usize { continue }
                 let mut q = qps[mb].to_i32()
                 if j == 0usize {
                     if (vertical && x == 0usize) || (!vertical && y == 0usize) { continue }
@@ -1006,6 +1072,7 @@ struct Frame {
     modes: Vec<u8>,
     q_y: Vec<u8>,
     q_c: Vec<u8>,
+    q_cr: Vec<u8>,
     filters: Vec<SliceFilter>,
     id: u32,
     poc: i32,
@@ -1028,6 +1095,7 @@ fn new_frame(seq: Sequence) -> Frame {
         modes: alloc_zeroed_bytes(count * 16usize),
         q_y: alloc_zeroed_bytes(count),
         q_c: alloc_zeroed_bytes(count),
+        q_cr: alloc_zeroed_bytes(count),
         filters: Vec.with_capacity(count),
         id: 0u32, poc: 0i32, delta: 0i32, marking: 0u32,
     }
@@ -1114,7 +1182,7 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
     while !done && (pps.cabac || b.pos < data_end || skip != 0usize) {
         let mb = frame.filters.len()
         if mb >= count { return Err(media_err(.InvalidData, b.pos / 8usize, 1439u32)) }
-        frame.filters.push(SliceFilter { first: first, disable: disable, alpha: alpha, beta: beta })
+        frame.filters.push(SliceFilter { transform8: false, first: first, disable: disable, alpha: alpha, beta: beta })
         let adj = Neighbors {
             left: mb > first && mb % seq.cols != 0usize,
             top: mb >= first + seq.cols,
@@ -1136,13 +1204,17 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
         if b.failed || kind > 25usize { return Err(media_err(.InvalidData, b.pos / 8usize, 1423u32)) }
         let grid = stride / 4usize
         let start = y / 4usize * grid + x / 4usize
-        intra_modes(mut b, mut reader, mut frame.modes, grid, start, kind == 0usize && !inter, adj)?
+        let small = kind == 0usize && !inter
+        let mut transform8 = small && pps.transform8 && reader.transform8(mut b)
+        let mut large_parts = false
+        intra_modes(mut b, mut reader, mut frame.modes, grid, start, small, transform8, adj)?
         if inter {
-            read_motion(mut b, mut reader, mut frame.mvs, grid, first, x / 4usize, y / 4usize, mb_type, skipped)?
+            large_parts = read_motion(mut b, mut reader, mut frame.mvs, grid, first, x / 4usize, y / 4usize, mb_type, skipped)?
             predict_inter(mut frame, refs, x, y, stride, weights)
             if skipped {
                 frame.q_y[mb] = qp.to_u8()
                 frame.q_c[mb] = chroma_qp(qp, pps.chroma_offset).to_u8()
+                frame.q_cr[mb] = chroma_qp(qp, pps.cr_offset).to_u8()
                 if pps.cabac { done = reader.end(mut b) }
                 continue
             }
@@ -1159,6 +1231,7 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
             pcm(mut b, mut frame.u_plane, mut frame.u_counts, stride / 2usize, x / 2usize, y / 2usize, 8usize)
             pcm(mut b, mut frame.v_plane, mut frame.v_counts, stride / 2usize, x / 2usize, y / 2usize, 8usize)
             frame.q_c[mb] = chroma_qp(0i32, pps.chroma_offset).to_u8()
+            frame.q_cr[mb] = chroma_qp(0i32, pps.cr_offset).to_u8()
             if pps.cabac { reader.restart(mut b); done = reader.end(mut b) }
             continue
         }
@@ -1175,6 +1248,10 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
             pattern = ((kind - 1usize) / 4usize % 3usize) * 16usize
             if kind > 12usize { pattern += 15usize }
         }
+        if inter && pps.transform8 && large_parts && pattern % 16usize != 0usize {
+            transform8 = reader.transform8(mut b)
+        }
+        frame.filters[mb].transform8 = transform8
         if pattern != 0usize || kind != 0usize {
             let delta = if pps.cabac { reader.delta(mut b) } else { b.se() }
             if delta < -26i32 || delta > 25i32 { return Err(media_err(.InvalidData, b.pos / 8usize, 1427u32)) }
@@ -1183,7 +1260,15 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
         let cq = chroma_qp(qp, pps.chroma_offset)
         frame.q_y[mb] = qp.to_u8()
         frame.q_c[mb] = cq.to_u8()
-        luma(mut b, mut reader, mut frame.y_plane, mut frame.y_counts, frame.modes.as_slice(), stride, x, y, kind, pattern, qp, adj, inter)?
+        let cr = chroma_qp(qp, pps.cr_offset)
+        frame.q_cr[mb] = cr.to_u8()
+        if transform8 {
+            luma8(mut b, mut reader, mut frame.y_plane, mut frame.y_counts, frame.modes.as_slice(),
+                  stride, x, y, pattern, qp, adj, inter)?
+        } else {
+            luma(mut b, mut reader, mut frame.y_plane, mut frame.y_counts, frame.modes.as_slice(),
+                 stride, x, y, kind, pattern, qp, adj, inter)?
+        }
         let mut u_dc = [0i64; 16]
         let mut v_dc = [0i64; 16]
         if pattern >= 16usize && pps.cabac {
@@ -1194,7 +1279,7 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
             let _ = residual(mut b, 0usize, 4usize, mut v_dc)?
         }
         chroma(mut b, mut reader, mut frame.u_plane, mut frame.u_counts, stride / 2usize, x / 2usize, y / 2usize, pattern, cq, c_mode, u_dc, adj)?
-        chroma(mut b, mut reader, mut frame.v_plane, mut frame.v_counts, stride / 2usize, x / 2usize, y / 2usize, pattern, cq, c_mode, v_dc, adj)?
+        chroma(mut b, mut reader, mut frame.v_plane, mut frame.v_counts, stride / 2usize, x / 2usize, y / 2usize, pattern, cr, c_mode, v_dc, adj)?
         if pps.cabac { done = reader.end(mut b) }
     }
     // CABAC consumes the stop bit as part of the terminating decision.
@@ -1213,9 +1298,22 @@ fn finish_frame(mut frame: Frame, seq: Sequence, mut result: Vec<u8>) -> Result<
     if frame.filters.len() != seq.cols * seq.rows {
         return Err(media_err(.Truncated, 0usize, 1440u32))
     }
+    // The deblocker tests for any nonzero coefficient in the transform
+    // containing each edge. CAVLC's individual counts are no longer needed.
+    let stride = seq.cols * 4usize
+    for mb in 0usize..frame.filters.len() {
+        if !frame.filters[mb].transform8 { continue }
+        let start = (mb / seq.cols * stride + mb % seq.cols) * 4usize
+        for k in 0usize..4usize {
+            let i = start + (k / 2usize * stride + k % 2usize) * 2usize
+            let any = frame.y_counts[i] | frame.y_counts[i + 1usize] |
+                      frame.y_counts[i + stride] | frame.y_counts[i + stride + 1usize]
+            for j in 0usize..4usize { frame.y_counts[i + j / 2usize * stride + j % 2usize] = any }
+        }
+    }
     filter_plane(mut frame.y_plane, seq.cols, 16usize, frame.q_y.as_slice(), frame.filters.as_slice(), frame.mvs.as_slice(), frame.y_counts.as_slice())
     filter_plane(mut frame.u_plane, seq.cols, 8usize, frame.q_c.as_slice(), frame.filters.as_slice(), frame.mvs.as_slice(), frame.y_counts.as_slice())
-    filter_plane(mut frame.v_plane, seq.cols, 8usize, frame.q_c.as_slice(), frame.filters.as_slice(), frame.mvs.as_slice(), frame.y_counts.as_slice())
+    filter_plane(mut frame.v_plane, seq.cols, 8usize, frame.q_cr.as_slice(), frame.filters.as_slice(), frame.mvs.as_slice(), frame.y_counts.as_slice())
     append_cropped(mut result, frame.y_plane.as_slice(), seq, 1usize)
     append_cropped(mut result, frame.u_plane.as_slice(), seq, 2usize)
     append_cropped(mut result, frame.v_plane.as_slice(), seq, 2usize)
@@ -1389,6 +1487,13 @@ pub fn decode_mp4_h264(data: [u8], limits: MediaLimits) -> Result<AvcVideo, Medi
     }
     stream.pos += 1usize
     let unit = stream.unit(data)?
+    if seq.profile == 100u32 && end - stream.pos == 4usize {
+        let p = stream.pos
+        if data[p] != 253u8 || data[p + 1usize] != 248u8 || data[p + 2usize] != 248u8 || data[p + 3usize] != 0u8 {
+            return Err(media_err(.UnsupportedFeature, p, 2006u32))
+        }
+        stream.pos = end
+    }
     if (data[unit.start] & 159u8) != 8u8 || (data[unit.start] & 96u8) == 0u8 || stream.pos != end {
         return Err(media_err(.InvalidHeader, unit.start, 1937u32))
     }

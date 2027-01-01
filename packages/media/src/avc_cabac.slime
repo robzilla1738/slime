@@ -2,7 +2,7 @@
 //! Only the current and preceding rows of macroblock state are needed.
 use super.cabac.{Arithmetic}
 use super.nal.{Bits}
-use super.avc_tables.{INIT}
+use super.avc_tables.{INIT, HIGH_INIT, SCAN8, SIGNIFICANT8, LAST8}
 use super.common.{MediaError, media_err}
 
 pub const SCAN: [usize; 16] = [0usize, 1usize, 4usize, 8usize, 5usize, 2usize, 3usize, 6usize,
@@ -13,6 +13,7 @@ struct Context {
     available: bool,
     coded: bool,
     large: bool,
+    transform8: bool,
     chroma: bool,
     pattern: usize,
     dc: u8,
@@ -22,7 +23,7 @@ struct Context {
 }
 
 fn empty() -> Context {
-    Context { available: false, coded: false, large: false, chroma: false,
+    Context { available: false, coded: false, large: false, transform8: false, chroma: false,
               pattern: 15usize, dc: 0u8, delta: false, dx: [0u8; 16], dy: [0u8; 16] }
 }
 
@@ -38,7 +39,7 @@ fn number(b: bool) -> usize { if b { 1usize } else { 0usize } }
 pub struct Reader {
     pub enabled: bool,
     engine: Arithmetic,
-    states: [u8; 276],
+    states: [u8; 436],
     row: Vec<Context>,
     col: usize,
     left: Context,
@@ -49,7 +50,7 @@ pub struct Reader {
 
 impl Reader {
     pub fn start(mut b: Bits, enabled: bool, table: usize, qp: i32, cols: usize) -> Result<Reader, MediaError> {
-        let mut states = [0u8; 276]
+        let mut states = [0u8; 436]
         let mut row: Vec<Context> = Vec.new()
         let mut engine = Arithmetic.create()
         if enabled {
@@ -59,8 +60,11 @@ impl Reader {
             }
             engine.start(mut b)
             for i in 0usize..cols { row.push(empty()) }
-            for i in 0usize..276usize {
-                let pair = INIT[table * 276usize + i] + 128i32
+            for i in 0usize..436usize {
+                if i >= 276usize && i < 399usize { continue }
+                let init = if i < 276usize { INIT[table * 276usize + i] }
+                           else { HIGH_INIT[table * 37usize + i - 399usize] }
+                let pair = init + 128i32
                 let m = pair >> 8u32
                 let n = (pair & 255i32) - 128i32
                 let raw = ((m * qp) >> 4u32) + n
@@ -127,6 +131,13 @@ impl Reader {
         if self.bin(mut b, 21usize) { return 0u32 }
         if !self.bin(mut b, 22usize) { return 1u32 }
         if self.bin(mut b, 23usize) { 2u32 } else { 3u32 }
+    }
+
+    pub fn transform8(mut self, mut b: Bits) -> bool {
+        if !self.enabled { return b.flag() }
+        let ctx = 399usize + number(self.left.transform8) + number(self.top.transform8)
+        self.current.transform8 = self.bin(mut b, ctx)
+        self.current.transform8
     }
 
     pub fn mode(mut self, mut b: Bits, predicted: u8) -> u8 {
@@ -257,10 +268,28 @@ impl Reader {
                 if i + 1usize == count || self.bin(mut b, 166usize + ctx) { break }
             }
         }
+        let max_greater = if category == 3usize { 3usize } else { 4usize }
+        self.levels(mut b, indices, n, bases[category], max_greater, mut coeff)
+    }
+
+    // ctxBlockCat 5 has no separate coded_block_flag in 4:2:0 pictures.
+    pub fn coefficients8(mut self, mut b: Bits, mut coeff: [i64; 64]) -> Result<u8, MediaError> {
+        let mut indices = [0usize; 64]
+        let mut n = 0usize
+        for i in 0usize..64usize {
+            if i == 63usize || self.bin(mut b, 402usize + SIGNIFICANT8[i]) {
+                indices[n] = SCAN8[i]
+                n += 1usize
+                if i == 63usize || self.bin(mut b, 417usize + LAST8[i]) { break }
+            }
+        }
+        self.levels(mut b, indices, n, 426usize, 4usize, mut coeff)
+    }
+
+    fn levels(mut self, mut b: Bits, indices: [usize], n: usize, base: usize,
+              max_greater: usize, mut coeff: [i64]) -> Result<u8, MediaError> {
         let mut single = 1usize
         let mut greater = 0usize
-        let max_greater = if category == 3usize { 3usize } else { 4usize }
-        let base = bases[category]
         for i in 0usize..n {
             let mut level = 1i32
             if self.bin(mut b, base + single) {

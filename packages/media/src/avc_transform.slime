@@ -1,0 +1,76 @@
+//! H.264 §8.5.9 and §8.5.13, 8x8 luma with the flat scaling list.
+
+use super.common.{MediaError, media_err}
+
+// Select a column of the inverse quantization matrix by 4x4 periodicity.
+const COLUMN: [usize; 16] = [
+    0usize, 3usize, 4usize, 3usize,
+    3usize, 1usize, 5usize, 1usize,
+    4usize, 5usize, 2usize, 5usize,
+    3usize, 1usize, 5usize, 1usize,
+]
+const LEVEL: [i64; 36] = [
+    20i64, 18i64, 32i64, 19i64, 25i64, 24i64,
+    22i64, 19i64, 35i64, 21i64, 28i64, 26i64,
+    26i64, 23i64, 42i64, 24i64, 33i64, 31i64,
+    28i64, 25i64, 45i64, 26i64, 35i64, 33i64,
+    32i64, 28i64, 51i64, 30i64, 40i64, 38i64,
+    36i64, 32i64, 58i64, 34i64, 46i64, 43i64,
+]
+
+fn butterfly(mut block: [i64; 64], i: usize, step: usize) {
+    let d0 = block[i]
+    let d1 = block[i + step]
+    let d2 = block[i + 2usize * step]
+    let d3 = block[i + 3usize * step]
+    let d4 = block[i + 4usize * step]
+    let d5 = block[i + 5usize * step]
+    let d6 = block[i + 6usize * step]
+    let d7 = block[i + 7usize * step]
+    let e0 = d0 + d4
+    let e1 = d5 - d3 - d7 - (d7 >> 1u32)
+    let e2 = d0 - d4
+    let e3 = d1 + d7 - d3 - (d3 >> 1u32)
+    let e4 = (d2 >> 1u32) - d6
+    let e5 = d7 - d1 + d5 + (d5 >> 1u32)
+    let e6 = d2 + (d6 >> 1u32)
+    let e7 = d3 + d5 + d1 + (d1 >> 1u32)
+    let f0 = e0 + e6
+    let f1 = e1 + (e7 >> 2u32)
+    let f2 = e2 + e4
+    let f3 = e3 + (e5 >> 2u32)
+    let f4 = e2 - e4
+    let f5 = (e3 >> 2u32) - e5
+    let f6 = e0 - e6
+    let f7 = e7 - (e1 >> 2u32)
+    block[i] = f0 + f7
+    block[i + step] = f2 + f5
+    block[i + 2usize * step] = f4 + f3
+    block[i + 3usize * step] = f6 + f1
+    block[i + 4usize * step] = f6 - f1
+    block[i + 5usize * step] = f4 - f3
+    block[i + 6usize * step] = f2 - f5
+    block[i + 7usize * step] = f0 - f7
+}
+
+pub fn add8(mut plane: Vec<u8>, stride: usize, x: usize, y: usize, qp: i32,
+            mut block: [i64; 64]) -> Result<(), MediaError> {
+    let row = (qp % 6i32).to_usize() * 6usize
+    for i in 0usize..64usize {
+        let factor = LEVEL[row + COLUMN[i / 8usize % 4usize * 4usize + i % 4usize]]
+        // Scaling list 16 cancels four of the six fractional bits.
+        let value = (((block[i] * factor) << (qp / 6i32).to_u32()) + 2i64) >> 2u32
+        if value < -32768i64 || value > 32767i64 {
+            return Err(media_err(.InvalidData, y * stride + x, 2003u32))
+        }
+        block[i] = value
+    }
+    for i in 0usize..8usize { butterfly(mut block, i * 8usize, 1usize) }
+    for i in 0usize..8usize { butterfly(mut block, i, 8usize) }
+    for i in 0usize..64usize {
+        let pos = (y + i / 8usize) * stride + x + i % 8usize
+        let value = plane[pos].to_i64() + ((block[i] + 32i64) >> 6u32)
+        plane[pos] = if value < 0i64 { 0u8 } else if value > 255i64 { 255u8 } else { value.to_u8() }
+    }
+    Ok(())
+}
