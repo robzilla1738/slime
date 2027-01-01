@@ -17,7 +17,7 @@ impl Checker<'_> {
         mid: DefId,
     ) -> Option<Ty> {
         let sig = self.fn_sigs.get(&mid).cloned()?;
-        self.record_call_edge(mid);
+        self.record_call_edge(mid, call_span);
         if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut) {
             if recv_view_mut == Some(false) {
                 self.diagnostics.push(
@@ -92,7 +92,7 @@ impl Checker<'_> {
         let Some(sig) = self.fn_sigs.get(&mid).cloned() else {
             return Ty::Error;
         };
-        self.record_call_edge(mid);
+        self.record_call_edge(mid, call_span);
         if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut) {
             self.mut_access_exprs.insert(base.id);
             self.check_receiver_mut_exclusivity(base, args, call_span);

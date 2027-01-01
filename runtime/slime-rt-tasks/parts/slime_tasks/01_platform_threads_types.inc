@@ -190,6 +190,7 @@ typedef enum st_task_status_t {
 
 typedef struct st_fiber_t st_fiber_t;
 
+enum { ST_WAIT_EXTERNAL, ST_CHAN_RECV, ST_CHAN_SEND };
 typedef struct st_task_entry_t {
     slime_task_id_t id;
     slime_task_scope_t *scope;
@@ -199,6 +200,7 @@ typedef struct st_task_entry_t {
     bool use_fiber;
     bool fiber_started;
     bool permit_reserved;
+    uint8_t chan_wait;
     st_fiber_t *fiber;
     slime_lock_t *waiting_lock;
     slime_chan_t *waiting_chan;

@@ -240,3 +240,33 @@ test "ok" (forall n:u32) { assert count(n) == n }
     assert!(result.contains("trap") && result.contains("q1"), "{result}");
     Ok(())
 }
+
+#[test]
+fn edition_and_dependency_share_one_reversible_manifest_edit() -> io::Result<()> {
+    use slime_replay::mini_json::parse;
+
+    let pair = Pair::create("combined-manifest", FUNC)?;
+    let path = pair.0.join("app/slime.toml");
+    let before = fs::read_to_string(&path)?
+        .replace("edition = \"0.4\"", "edition = \"0.4\" # retain edition note")
+        .replace('\n', "\r\n");
+    fs::write(&path, &before)?;
+    let expected = before.replace("0.4", "0.5").replace("../old", "../new");
+    for action in ["--plan", "--apply"] {
+        let report = pair.run(&["old", "new", "--consumer", "app", "--edition", "0.5", action], 0)?;
+        let json = parse(&report).expect("upgrade report");
+        let proposal = json.get("proposal").expect("proposal");
+        let [edit] = proposal.get("edits").and_then(|v| v.as_arr()).expect("edits") else {
+            panic!("expected one combined edit: {report}");
+        };
+        assert_eq!(edit.get("before").and_then(|v| v.as_str()), Some(before.as_str()));
+        assert_eq!(edit.get("after").and_then(|v| v.as_str()), Some(expected.as_str()));
+        if action == "--apply" {
+            assert_eq!(fs::read_to_string(&path)?, expected);
+            let token = proposal.get("restore").and_then(|v| v.as_str()).expect("restore");
+            pair.run(&["app", "--restore", token], 0)?;
+        }
+        assert_eq!(fs::read_to_string(&path)?, before);
+    }
+    Ok(())
+}

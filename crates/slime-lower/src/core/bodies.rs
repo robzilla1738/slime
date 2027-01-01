@@ -403,6 +403,7 @@ impl<'a> MirLowerCtx<'a> {
                 self.module.forall_tests.insert(name, forall_params);
             }
             let fid = self.module.add_function(bc.func);
+            self.module.test_roots.insert(fid);
             self.module.entry_points.push(fid);
         }
     }
