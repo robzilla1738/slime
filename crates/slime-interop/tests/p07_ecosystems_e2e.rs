@@ -2383,16 +2383,47 @@ print("I06_PY_OK")
             no_alloc: true,
         });
         assert!(emit_kotlin_package(&kt_ret_ac, &KotlinEmitOptions::default()).is_ok());
+        // Wave 1G (29fb7e44) implemented returned native callbacks with Str params;
+        // verify genuinely unsupported non-scalar callback params and Java->C borrowed-Str
+        // callback returns remain rejected.
+        let mut kt_str_cb = m.clone();
+        kt_str_cb.functions.push(AbiFunc {
+            name: "ret_str_cb".to_owned(),
+            export_symbol: "i06_ret_str_cb".to_owned(),
+            doc: None,
+            params: vec![],
+            ret: AbiType::Callback { params: vec![AbiType::Str], ret: Box::new(AbiType::I32), thread_safe: false, reentrant: false },
+            no_alloc: true,
+        });
+        assert!(emit_kotlin_package(&kt_str_cb, &KotlinEmitOptions::default()).is_ok());
         let mut kt_bad_cb = m.clone();
         kt_bad_cb.functions.push(AbiFunc {
             name: "ret_bad_cb".to_owned(),
             export_symbol: "i06_ret_bad_cb".to_owned(),
             doc: None,
             params: vec![],
-            ret: AbiType::Callback { params: vec![AbiType::Str], ret: Box::new(AbiType::I32), thread_safe: false, reentrant: false },
+            ret: AbiType::Callback {
+                params: vec![AbiType::Slice { elem: Box::new(AbiType::I32), mutable: false }],
+                ret: Box::new(AbiType::I32),
+                thread_safe: false,
+                reentrant: false,
+            },
             no_alloc: true,
         });
         assert!(emit_kotlin_package(&kt_bad_cb, &KotlinEmitOptions::default()).is_err());
+        let mut kt_bad_param_str_ret = m.clone();
+        kt_bad_param_str_ret.functions.push(AbiFunc {
+            name: "set_bad_cb".to_owned(),
+            export_symbol: "i06_set_bad_cb".to_owned(),
+            doc: None,
+            params: vec![AbiParam {
+                name: "cb".to_owned(),
+                ty: AbiType::Callback { params: vec![AbiType::I32], ret: Box::new(AbiType::Str), thread_safe: false, reentrant: false },
+            }],
+            ret: AbiType::Void,
+            no_alloc: true,
+        });
+        assert!(emit_kotlin_package(&kt_bad_param_str_ret, &KotlinEmitOptions::default()).is_err());
         for bad_ty in [AbiType::Str, AbiType::Slice { elem: Box::new(AbiType::I32), mutable: false }, AbiType::Array(Box::new(AbiType::I32), 4)] {
             let mut gm = ExportModule {
                 name: "gobad".to_owned(),
