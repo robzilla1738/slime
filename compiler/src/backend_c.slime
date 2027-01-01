@@ -16,7 +16,7 @@ use crate.ast.{
 use crate.resolve.{ResolvedProgram}
 use crate.mir.{lower_assign_op_to_bin}
 use crate.check.{is_exchange,
-    CheckResult, ScalarConstant, base_type_head, constant_at, enum_variant_info, field_position, generic_inner, imported_module, is_copy_primitive, is_float_ty, is_int_ty,
+    CheckResult, LiteralConstant, base_type_head, constant_at, enum_variant_info, field_position, generic_inner, imported_module, is_copy_primitive, is_float_ty, is_int_ty,
     is_float_vector, matrix_width, vector_component, vector_method, vector_width,
     arithmetic_method, scalar_method, shift_method, float_method, math_arity, method_leaf, instance_receiver, slice_type, ty_to_str, wrapped_method,
 }
@@ -568,9 +568,28 @@ fn c_float_lit(text: str, single: bool) -> String {
     out
 }
 
-fn emit_constant(literal: ScalarConstant, ty: str) -> String {
+fn emit_constant(literal: LiteralConstant, ty: str) -> String {
     let text = literal.text.as_str()
     match literal.kind {
+        .Array => {
+            let (elem, _) = split_array_ty(ty)
+            if literal.flag {
+                let mut call = c_ty(ty)
+                call.push_str("_filled(")
+                call.push_str(emit_constant(literal.elements[0usize], elem.as_str()).as_str())
+                call.push_str(")")
+                return call
+            }
+            let mut out = String.from("((")
+            out.push_str(c_ty(ty).as_str()); out.push_str("){ .ptr = { ")
+            if literal.elements.len() == 0usize { out.push_str("0") }
+            for i in 0usize..literal.elements.len() {
+                if i > 0usize { out.push_str(", ") }
+                out.push_str(emit_constant(literal.elements[i], elem.as_str()).as_str())
+            }
+            out.push_str(" }, .len = "); out.push_str(text); out.push_str(" })")
+            out
+        }
         .Int => if literal.negative { negated_literal(literal.base, text, ty) }
             else { c_int_lit(literal.base, text, ty) },
         .Float => {
@@ -767,6 +786,11 @@ fn emit_array_typedef(mut out: String, arr_ty: str) {
     // ISO C requires physical storage even for a logical zero-length array.
     out.push_str(if al == "0" { "1" } else { al.as_str() })
     out.push_str("]; size_t len; };\n")
+    let ct = c_ty(arr_ty)
+    out.push_str("static inline "); out.push_str(ct.as_str()); out.push_str(" ")
+    out.push_str(ct.as_str()); out.push_str("_filled("); out.push_str(c_ty(et.as_str()).as_str())
+    out.push_str(" value) { "); out.push_str(ct.as_str()); out.push_str(" a = {.len = ")
+    out.push_str(al.as_str()); out.push_str("}; for (size_t i=0;i<a.len;i++) a.ptr[i]=value; return a; }\n")
 }
 
 fn is_struct_ty(prog: ResolvedProgram, name: str) -> bool {
@@ -3069,7 +3093,11 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
                 None => match const_argument(ast, cg.checked.instances, cg.active, nm) {
                     Some(value) => value,
                     None => match constant_at(cg.checked, cg.mod_off + eu) {
-                        Some(i) => emit_constant(cg.checked.constants[i], cg.checked.expr_types[cg.mod_off + eu].as_str()),
+                        Some(i) => {
+                            let ty = cg.checked.expr_types[cg.mod_off + eu].clone()
+                            register_ty(mut cg.reg, ty.as_str())
+                            emit_constant(cg.checked.constants[i], ty.as_str())
+                        }
                         None => String.from("0"),
                     },
                 },
@@ -3165,7 +3193,11 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
         }
         .Field => {
             match constant_at(cg.checked, cg.mod_off + eu) {
-                Some(i) => return emit_constant(cg.checked.constants[i], cg.checked.expr_types[cg.mod_off + eu].as_str()),
+                Some(i) => {
+                    let ty = cg.checked.expr_types[cg.mod_off + eu].clone()
+                    register_ty(mut cg.reg, ty.as_str())
+                    return emit_constant(cg.checked.constants[i], ty.as_str())
+                }
                 None => {}
             }
             if cg.descriptors.len() > 0usize {

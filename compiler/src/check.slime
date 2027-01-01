@@ -12,7 +12,7 @@ use crate.ast.{
 use crate.instantiate.{GenericCall, Instances, expands_recursively, specialize_type, type_parameter}
 use crate.parser.{make_item}
 use crate.integer.{arithmetic_op, bits, checked, ready}
-use crate.resolve.{module_target, visible_module, ResolvedProgram, SymKind, array_width, constant_reference, generic_dimension, integer_binding, integer_type, resolve_function, resolve_trait, resolve_type}
+use crate.resolve.{evaluate, module_target, visible_module, ResolvedProgram, SymKind, array_width, constant_reference, generic_dimension, integer_binding, integer_type, resolve_function, resolve_trait, resolve_type}
 
 pub struct VarBinding {
     pub initializer: u32,
@@ -45,9 +45,10 @@ pub struct ReceiverCall {
     pub mode: ParamMode,
 }
 
-/// Copy a resolved scalar literal into the typed program. A bare name no
+/// Copy a resolved literal tree into the typed program. A bare name no
 /// longer needs a second, potentially different lookup in either backend.
-pub struct ScalarConstant {
+pub struct LiteralConstant {
+    pub elements: Vec<LiteralConstant>,
     pub site: usize,
     pub kind: ExprKind,
     pub base: IntBase,
@@ -80,7 +81,7 @@ pub struct CheckResult {
     pub exchanges: Vec<usize>,
     pub lambdas: Vec<Lambda>,
     pub closure_ids: Vec<u32>,
-    pub constants: Vec<ScalarConstant>,
+    pub constants: Vec<LiteralConstant>,
     pub receivers: Vec<ReceiverCall>,
     pub instances: Instances,
     pub imported_calls: Vec<(usize, String)>,
@@ -198,7 +199,7 @@ struct CheckCtx {
     lambdas: Vec<Lambda>,
     closure_ids: Vec<u32>,
     active_closures: Vec<usize>,
-    constants: Vec<ScalarConstant>,
+    constants: Vec<LiteralConstant>,
     receivers: Vec<ReceiverCall>,
     generic_calls: Vec<GenericCall>,
     imported_calls: Vec<(usize, String)>,
@@ -1617,34 +1618,85 @@ fn bind_constant(prog: ResolvedProgram, mi: usize, item: usize, mut ctx: CheckCt
             if ready(value) {
                 let mut digits = String.new()
                 digits.push_u64_dec(value.magnitude)
-                ctx.constants.push(ScalarConstant {
-                    site: ctx.ty_off + eu, kind: .Int, base: .Decimal,
+                ctx.constants.push(LiteralConstant {
+                    elements: Vec.new(), site: ctx.ty_off + eu, kind: .Int, base: .Decimal,
                     text: digits, scalar: 0u32, flag: false, negative: value.negative,
                 })
             }
             prog.integers[index].ty.clone()
         }
-        None => bind_literal(prog.mods[mi].ast, item, mut ctx, eu),
+        None => bind_literal(prog, mi, item, mut ctx, eu),
     }
 }
 
-fn bind_literal(ast: Ast, item: usize, mut ctx: CheckCtx, eu: usize) -> String {
-    let ty = ty_to_str(ast, ast.items[item].ret_ty)
-    let body = ast.items[item].body
-    if body == NO_NODE { return ty }
+fn constant_tree(prog: ResolvedProgram, mi: usize, ast: Ast, body: u32, site: usize, ty: str) -> Option<LiteralConstant> {
+    if body == NO_NODE { return None }
     let mut value = body.to_usize()
+    if match ast.exprs[value].kind { .Array => true, _ => false } {
+        if !ty.starts_with("[") || !ty.ends_with("]") { return None }
+        let elem = array_elem_ty(ty)
+        let repeated = ast.exprs[value].bool_val
+        let len = if repeated { array_width(prog, mi, ast.exprs[value].b)? }
+            else { ast.exprs[value].list_len.to_u64() }
+        let mut count = String.new()
+        count.push_u64_dec(len)
+        let mut declared = String.from("[")
+        declared.push_str(elem.as_str()); declared.push_str(";")
+        declared.push_str(count.as_str()); declared.push_str("]")
+        if declared != ty { return None }
+        let mut entries: Vec<LiteralConstant> = Vec.new()
+        let start = ast.exprs[value].list_start.to_usize()
+        let limit = if repeated { 1usize } else { ast.exprs[value].list_len.to_usize() }
+        for i in 0usize..limit {
+            let child = if repeated { ast.exprs[value].a } else { ast.expr_ids[start + i] }
+            entries.push(constant_tree(prog, mi, ast, child, site, elem.as_str())?)
+        }
+        return Some(LiteralConstant {
+            elements: entries, site: site, kind: .Array, base: .Decimal, text: count,
+            scalar: 0u32, flag: repeated, negative: false,
+        })
+    }
+    if bits(ty) > 0u32 {
+        let n = evaluate(prog, mi, body, ty)
+        if !ready(n) { return None }
+        let mut digits = String.new()
+        digits.push_u64_dec(n.magnitude)
+        return Some(LiteralConstant {
+            elements: Vec.new(), site: site, kind: .Int, base: .Decimal, text: digits,
+            scalar: 0u32, flag: false, negative: n.negative,
+        })
+    }
     let negative = match ast.exprs[value].kind { .Unary => ast.exprs[value].u32_val == 0u32, _ => false }
     if negative { value = ast.exprs[value].a.to_usize() }
     let kind = ast.exprs[value].kind
-    match kind {
-        .Int => {}, .Float => {}, .Bool => {}, .Str => {}, .RawStr => {}, .Char => {},
-        _ => return ty,
+    let compatible = match kind {
+        .Int => is_int_ty(ty),
+        .Float => is_float_ty(ty) && (ast.exprs[value].suffix.len() == 0usize || ast.exprs[value].suffix == ty),
+        .Bool => ty == "bool" && !negative,
+        .Str | .RawStr => ty == "str" && !negative,
+        .Char => ty == "char" && !negative,
+        _ => false,
     }
-    ctx.constants.push(ScalarConstant {
-        site: ctx.ty_off + eu, kind: kind, base: ast.exprs[value].base,
+    if !compatible { return None }
+    Some(LiteralConstant {
+        elements: Vec.new(), site: site, kind: kind, base: ast.exprs[value].base,
         text: ast.exprs[value].text.clone(), scalar: ast.exprs[value].u32_val,
         flag: ast.exprs[value].bool_val, negative: negative,
     })
+}
+
+fn bind_literal(prog: ResolvedProgram, mi: usize, item: usize, mut ctx: CheckCtx, eu: usize) -> String {
+    let ty = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].ret_ty)
+    let body = prog.mods[mi].ast.items[item].body
+    match constant_tree(prog, mi, prog.mods[mi].ast, body, ctx.ty_off + eu, ty.as_str()) {
+        Some(literal) => ctx.constants.push(take literal),
+        None => {
+            if ty.starts_with("[") && body != NO_NODE && match prog.mods[mi].ast.exprs[body.to_usize()].kind { .Array => true, _ => false } {
+                ctx.diags.push(diag_new("E0301", "invalid constant array elements or length",
+                    prog.mods[mi].ast.items[item].start, prog.mods[mi].ast.items[item].end))
+            }
+        }
+    }
     ty
 }
 
@@ -1652,7 +1704,7 @@ pub fn constant_at(checked: CheckResult, site: usize) -> Option<usize> {
     constant_position(checked.constants.as_slice(), site)
 }
 
-fn constant_position(values: [ScalarConstant], site: usize) -> Option<usize> {
+fn constant_position(values: [LiteralConstant], site: usize) -> Option<usize> {
     let mut i = values.len()
     while i > 0usize {
         i -= 1usize
