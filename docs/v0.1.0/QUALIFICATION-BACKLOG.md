@@ -6,6 +6,18 @@
 
 [Staging evidence and reproduction](evidence/orders/Q10/january-progress.md) · [Current status](HANDOFF.md)
 
+At 1e489627 the stage-two and stage-three compilers matched at 1,002,248
+bytes on the process-launch branch. Keep the 1% size guard. The new
+launcher passed the native interner and 12 process checks. Recheck the
+previously intermittent cases at the next combined milestone. The audit
+counts 235 top-level packages and 243 manifests, including 237 grant-free.
+
+Open correctness work includes by-value Option payload transfers in
+scoped_collections, deep removal in the debug VM and ownership of nested
+rows returned by table.get. Resolve these before candidate review.
+
+Earlier observations follow for comparison.
+
 At 8aa223a4 the self-hosted compiler grew from 967,288 to 984,168 bytes
 (1.75% over the prior stage). Compare to the last qualified build and meet
 the 1% size guard before release. Two native client runs exited with empty

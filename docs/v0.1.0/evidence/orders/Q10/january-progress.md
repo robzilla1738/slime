@@ -829,3 +829,50 @@ python3 -B bench/v008/packages/tests/test_review_calendars_docs.py
 python3 -B bench/v008/packages/tests/test_review_calendars_edges.py
 python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 ```
+
+## Through 167 staging merges at 1e489627
+
+| Merge | Independent result |
+| --- | --- |
+| d2ade981 | [JIT frame reuse](../Z02/stack-slots.md) preserves a live borrowed slice over a loop on VM and JIT. |
+| a9e99064, 33e28413 | [Process execution](../Z03/README.md) preserves both streams, a genuine status 127 and process groups with stdin closed. The native interner passed. |
+| 71cd701f | [MessagePack](../Z02/README.md) brings Blood to 9/20. With an independent case the original Blood compiler, optimized Slime VM and JIT each passed 93/93. The debug VM overflowed on a nested value. A separate row transfer change is under review. |
+| aaa143d5 | [Text shaping](../D09/README.md) matched HarfBuzz on 14 additional Hebrew cases including reordered marks. |
+| 882afbc5, 800a7255 | Nested defaults, sibling writes and wide Option and Result payloads match the Rust VM. Cumulative native coverage rose to 125/131. |
+| 1e489627 | [Delayed type inference](../Z02/trait-probes.md) passed 36 checker and three lowering cases. Two author programs and a nested receiver with two specializations returned zero on VM, JIT, native and Wasm. |
+
+Use the optimized CLI and port tool from Z02, stage two from Z03,
+the media driver and Arial font from D09. BLOOD_SRC is the pinned
+source checkout and BLOOD_BIN is the 0.0.27 executable. Each check
+ran at the corresponding submission plus its independent case.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+"$SLIME_BIN" run crates/slime-cranelift/tests/review_spanning_loans.slime --backend vm --no-record
+"$SLIME_BIN" run crates/slime-cranelift/tests/review_spanning_loans.slime --backend jit --no-record
+python3 -B compiler/tests/review_process_streams.py
+python3 -B compiler/tests/review_spawn_group.py
+python3 -B compiler/tests/review_defaults_nested.py "$SLIME_BIN" "$Z03_SLIMEC"
+python3 -B compiler/tests/review_optional_wide.py "$SLIME_BIN" "$Z03_SLIMEC"
+python3 -B packages/media/tests/test_review_hebrew_marks.py "$MCLI" "$FONT"
+OUT=$(mktemp -d)
+mkdir -p "$OUT/source"
+git -C "$BLOOD_SRC" archive b3b3ac58df3326d9992321c99a4e23195970d8d3 pkg/msgpack | tar -xf - --strip-components=2 -C "$OUT/source"
+cp crates/slime-port/tests/review_msgpack.blood "$OUT/source/"
+(cd "$OUT/source" && "$BLOOD_BIN" test --offline)
+"$PORT" pkg blood "$OUT/source" -o "$OUT/translated" --json
+"$SLIME_BIN" test "$OUT/translated" --backend vm --offline --no-record
+"$SLIME_BIN" test "$OUT/translated" --backend jit --jobs 2 --offline --no-record
+cargo test --locked --offline -p slime-check --test deferred_trait_inputs --test l04_review_adversarial --test l04_trait_conformance_30 --test l04_traits_and_inference
+cargo test --locked --offline -p slime-lower --test trait_generics --test l04_lowering_parity -- generic_trait static_trait_loop
+export SLIME_BIN
+python3 -B - <<'PY'
+from pathlib import Path
+import runpy
+check = runpy.run_path("crates/slime-cli/tests/vec_capacity.py")["test_capacity"]
+for name in ("deferred_trait_dispatch", "deferred_trait_assoc", "review_jar"):
+    check.__globals__["PROGRAM"] = Path(f"crates/slime-check/tests/{name}.slime").read_text()
+    check()
+PY
+python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+```

@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "efa87ba32430c18f3ae6d118e9c0264bd82d26ac",
-    "note": "Ogg Opus chains handle channel changes. AVIF playback handles timed color and alpha tracks. Independent shortened tails and auxiliary frame offsets passed. Text shaping, broader profiles and hardware remain open.",
+    "commit": "aaa143d5207b6406df9f82e27affb03ff741581f",
+    "note": "Hebrew mark ordering and positioning passed 14 independent comparisons. AV1 compound work is under review. More formats, profiles and device checks remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "e3376488a95991070efe5894972d47529e73474c",
-    "note": "159 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "1e489627c7e2518400b3a1ad7383dc9bcc904199",
+    "note": "167 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -486,14 +486,14 @@
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "5bfae0ee97da4d331a4d6efba50feab148af9b2e",
-    "note": "Eight of 20 Blood packages passed. The MessagePack path now supports nested loans, mutable receiver captures and typed slice payloads. Translation and JIT frame fixes under review. Other languages and qualification remain open.",
+    "commit": "1e489627c7e2518400b3a1ad7383dc9bcc904199",
+    "note": "Nine of 20 Blood packages passed, including MessagePack on optimized VM and JIT. Graph exposed trait inference and dispatch failures now fixed. Debug recursive removal, nested table accounting, Option transfers and other language migrations remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "6a8aa6769a858317f0cddf25c15fe7009fb3314f",
-    "note": "Self-hosted standard tests reached 131/131 in VM and 122/131 in native builds. Stages two and three match. Nine native cases, intermittent runner diagnostics, size and broader qualification remain open.",
+    "commit": "33e28413344d160593c1d89f88f82d1ac5cf7066",
+    "note": "Self-hosted standard tests reached 131/131 in VM and 125/131 in native builds. Stages two and three match. Process launch now uses posix_spawnp. Six native files, size and broader qualification remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
