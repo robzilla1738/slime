@@ -2,6 +2,8 @@
 
 pub(crate) mod display;
 mod from_str;
+pub(crate) mod hasher;
+pub(crate) mod owned_iter;
 pub(crate) mod into_text;
 
 use crate::emit::Emitter;
@@ -69,6 +71,8 @@ impl Emitter {
         self.text_bound = into_text::TextBound::for_items(&file.items);
         self.display_paths = display::paths(&file.items);
         self.text_parsers = from_str::adapters(&file.items);
+        self.hasher = hasher::Hasher::for_items(&file.items);
+        self.owned_iter = owned_iter::OwnedIter::for_items(&file.items, &self.index);
         syn::visit::Visit::visit_file(&mut self.dispatch, file);
         if let Some(first) = file.items.first() {
             if self.only_items.is_none() {
@@ -172,6 +176,8 @@ impl Emitter {
         }
         self.emit_float_helpers();
         self.text_bound.emit(&mut self.out, self.indent);
+        self.owned_iter.emit(&mut self.out, self.indent);
+        self.hasher.emit(&mut self.out, self.indent);
         if only_set.is_none() {
             self.flush_eof_comments();
         }
@@ -201,6 +207,12 @@ impl Emitter {
 
     /// Emits one Rust top-level or nested item as readable Slime.
     pub fn emit_item(&mut self, item: &Item) {
+        self.emit_scoped_item(item, false);
+    }
+
+    // Only module items can be shared through an extracted module. Slime
+    // block items remain lexical even when Rust spells a visibility there.
+    pub(crate) fn emit_scoped_item(&mut self, item: &Item, in_block: bool) {
         match item {
             Item::Use(iu) => self.emit_use(iu),
             Item::Mod(im) => self.emit_mod(im),
@@ -222,7 +234,7 @@ impl Emitter {
                 let val = self.render_expr(&ic.expr);
                 self.flush_pending_obligations();
                 self.write_indent();
-                self.emit_vis(&ic.vis);
+                if !in_block { self.emit_vis(&ic.vis); }
                 self.out.push_str(&format!("const {name}: {} = {val}\n", ty.text));
             }
             Item::Static(ist) => {
@@ -241,7 +253,7 @@ impl Emitter {
                 let val = self.render_expr(&ist.expr);
                 self.flush_pending_obligations();
                 self.write_indent();
-                self.emit_vis(&ist.vis);
+                if !in_block { self.emit_vis(&ist.vis); }
                 self.out.push_str(&format!("const {name}: {ty} = {val}\n"));
             }
             Item::Type(it) => {
@@ -262,7 +274,7 @@ impl Emitter {
             Item::Enum(ie) => self.emit_enum(ie),
             Item::Trait(tr) => self.emit_trait(tr),
             Item::Impl(imp) => self.emit_impl(imp),
-            Item::Fn(func) => self.emit_fn(func, None),
+            Item::Fn(func) => self.emit_fn(func, None, in_block),
             Item::ForeignMod(fm) => {
                 let line = fm.abi.extern_token.span.start().line;
                 let obs = obligations_for_foreign_mod(fm, &mut self.obligation_counter);
@@ -623,6 +635,8 @@ impl Emitter {
             self.module_path.push_str("::");
             self.module_path.push_str(&name);
             let parent_names = std::mem::replace(&mut self.file_local_names, crate::collect_file_local_names(items));
+            let parent_hasher = std::mem::replace(&mut self.hasher, hasher::Hasher::for_items(items));
+            let parent_iter = std::mem::replace(&mut self.owned_iter, owned_iter::OwnedIter::for_items(items, &self.index));
             let parent_parsers = std::mem::replace(&mut self.text_parsers, from_str::adapters(items));
             let parent_display = std::mem::replace(&mut self.display_paths, display::paths(items));
             let parent_text = std::mem::replace(&mut self.text_bound, into_text::TextBound::for_items(items));
@@ -642,6 +656,10 @@ impl Emitter {
             }
             self.emit_float_helpers();
             self.text_bound.emit(&mut self.out, self.indent);
+            self.owned_iter.emit(&mut self.out, self.indent);
+            self.hasher.emit(&mut self.out, self.indent);
+            self.hasher = parent_hasher;
+            self.owned_iter = parent_iter;
             self.text_bound = parent_text;
             self.float_casts = parent_casts;
             self.display_paths = parent_display;
@@ -1009,7 +1027,8 @@ impl Emitter {
     }
 
     fn emit_impl(&mut self, imp: &ItemImpl) {
-        let inherent = from_str::inherent(imp, &self.text_parsers);
+        let inherent = from_str::inherent(imp, &self.text_parsers)
+            .or_else(|| self.owned_iter.inherent(imp));
         let imp = inherent.as_ref().unwrap_or(imp);
         let line = imp.impl_token.span.start().line;
         self.emit_doc_attrs(&imp.attrs);
@@ -1041,6 +1060,7 @@ impl Emitter {
         };
         let trait_prefix = match &imp.trait_ {
             Some(_) if default_impl || adapter.is_some() => String::new(),
+            Some(_) if self.hasher.matches(imp) => "RustHasher for ".to_owned(),
             Some((_, path, _)) => {
                 let tp = crate::types::translate_type_path(path, Some(&target.text));
                 if let Some((code, msg)) = tp.note {
@@ -1136,7 +1156,7 @@ impl Emitter {
         self.end_fn(qname.to_owned(), line, is_test);
     }
 
-    fn emit_fn(&mut self, func: &ItemFn, qprefix: Option<&str>) {
+    fn emit_fn(&mut self, func: &ItemFn, qprefix: Option<&str>, in_block: bool) {
         let line = func.sig.fn_token.span.start().line;
         let raw_name = func.sig.ident.to_string();
         let qname = match qprefix {
@@ -1183,7 +1203,7 @@ impl Emitter {
         }
 
         self.write_indent();
-        self.emit_vis(&func.vis);
+        if !in_block { self.emit_vis(&func.vis); }
         let specialized = self.text_bound.specialize(&func.sig);
         let prelude = self.emit_fn_sig(specialized.as_ref().unwrap_or(&func.sig), true);
         self.out.push(' ');
@@ -1195,6 +1215,8 @@ impl Emitter {
     }
 
     fn emit_fn_sig(&mut self, sig: &Signature, include_from: bool) -> Vec<String> {
+        let hasher = self.hasher.specialize(sig);
+        let sig = hasher.as_ref().unwrap_or(sig);
         let line = sig.fn_token.span.start().line;
         let fname = escape_ident(&sig.ident.to_string());
         let self_ty_owned = self.self_ty_name.clone();
@@ -1211,7 +1233,7 @@ impl Emitter {
                 FnArg::Receiver(r) => {
                     if let Some(st) = self_ty {
                         let depth = if r.reference.is_some() && !self.in_unsafe { 1 } else { 0 };
-                        self.bind_local_info("self", st, depth);
+                        self.bind_reference("self", st, depth, r.reference.is_some() && r.mutability.is_some());
                     }
                     if r.reference.is_some() && r.mutability.is_some() {
                         params.push("mut self".to_owned());

@@ -1175,3 +1175,34 @@ SLIME_BIN="$PWD/target/debug/slime" python3 -B crates/slime-migrate/tests/test_r
 ```
 
 The exact worktree, tool versions, measured cost and open limits are in each order's evidence page. These checks target the changed behavior. Qualification and independent package-wide coverage remain open.
+
+## Staging merges 252–254
+
+- cbe2fa26 lets explicitly provided task capabilities reach the test MIR wrapper. An independent nested provider test confirmed calls outside the scope remain denied.
+- 35eec71a decodes Adobe YCCK JPEG scans. Twelve independent codec comparisons and a separate restart challenge passed. The neutral chroma oracle was corrected using JPEG round trips while retaining exact equality. Physical GPU dispatch remains open.
+- a4d79c18 adds streaming BLAKE3. Twenty-one vectors and four invalid-size controls passed across the relevant engines, with 19 independent boundary prefixes against locked Rust. The pinned Blood Merkle checks passed 28/28.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
+cargo test -q --offline --locked -p slime-lower --test test_provider_scope
+SLIME_BIN="$PWD/target/debug/slime" python3 -B crates/slime-cli/tests/review_dynamic_providers.py
+slime build packages/media/tests/cli --out target/media_cli --target native --offline
+python3 -B packages/media/tests/test_jpeg_ycck.py target/media_cli/media_cli
+python3 -B crates/slime-port/tests/hash_vectors/review_prefix.py
+```
+
+The order evidence records exact setup, compiler revisions, checks and remaining limits. These are implementation checks, with formal qualification still open.
+
+## Staging merges 255–256
+
+- 473b5a08 checks package-qualified capability declarations against the local provider scope. The independent reviewer confirmed that an undeclared sibling capability and a call outside the scope remain rejected. The K-means package snapshot no longer reports E0315.
+- 218bf467 advances the Rust translator with owning vector iterators, Hasher trait dispatch, nested item visibility and checked Cargo generated includes. A new independent Cargo crate generated Rust source, text and binary data. Rust and translated Slime each passed its test with zero conversion obligations. Four author suites and strict lint passed. Checked slime-hir translation reported three errors at this checkpoint, all related to remaining static storage.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
+SLIME_BIN="$PWD/target/debug/slime" python3 -B crates/slime-cli/tests/review_package_provider.py
+cargo test -q --offline --locked -p slime-migrate --test z01_generated --test z01_block_visibility --test z01_owned_iteration --test z01_from_str
+cargo clippy -q --offline --locked -p slime-migrate --lib --test z01_generated --test z01_block_visibility --test z01_owned_iteration --no-deps -- -D warnings
+```
+
+Package-wide migration, static storage and qualification remain open. The individual order evidence has the local command context and measured results.
