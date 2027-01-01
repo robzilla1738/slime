@@ -7,3 +7,6 @@ slime = ">=0.0.10"
 
 [lib]
 path = "src/lib.slime"
+
+[dependencies]
+text = { path = "../../std/text", capabilities = [] }

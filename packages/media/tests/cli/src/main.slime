@@ -8,7 +8,7 @@ use media.webp.{decode_webp, decode_webp_animation, probe_webp}
 use media.av1.{decode_av1_still, decode_av1_video, decode_av1_ivf}
 use media.avif.{decode_avif, decode_avif_animation, probe_avif}
 use media.svg.{render_svg}
-use media.opentype.{probe_font, shape_text, read_glyph_outline, rasterize_glyph_outline, apply_gsub_single, apply_gsub_ligature, gpos_pair_adjust}
+use media.opentype.{probe_font, shape_text, layout_text, read_glyph_outline, rasterize_glyph_outline, apply_gsub_single, apply_gsub_ligature, gpos_pair_adjust}
 use media.gpu.{composite_over_u8, convert_jpeg_ycbcr_packed_to_rgba}
 use media.wav.{decode_wav, probe_wav, encode_wav_pcm16}
 use media.flac.{decode_flac, probe_flac}
@@ -718,7 +718,9 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
         if cmd == "font-layout" && Process.arg_count() >= 5u32 {
             bounds.max_output_bytes = parse_u64(Process.arg(4u32)).to_usize()
         }
-        match shape_text(sl, Process.arg(3u32), bounds) {
+        let result = if cmd == "font-layout" { layout_text(sl, Process.arg(3u32), bounds) }
+                     else { shape_text(sl, Process.arg(3u32), bounds) }
+        match result {
             Ok(gs) => {
                 let mut s = String.from("OK count=")
                 s.push_u64_dec(gs.len().to_u64())
