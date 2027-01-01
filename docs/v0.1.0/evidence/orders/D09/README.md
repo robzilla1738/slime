@@ -773,3 +773,25 @@ time python3 -B packages/media/tests/test_vp9.py "$MCLI"
 Seven clips containing 54 frames plus seven appended repeat displays matched both FFmpeg's VP9 decoder and libvpx-vp9 byte for byte. The streams exercise ordinary motion, low delay, lossless coding, real-time encoding, error resilience, partial blocks, four tiles and a second keyframe. All 21 checks for missing references, truncation and standalone predicted frames failed as expected with the last successful output intact. The 33 keyframe comparisons and malformed cases still passed. The VM passed 12/12 in 2.34 s. The locked package check passed and the six-frame clip reported zero leaked bytes. Native test driver size grew from 2,724,472 to 3,024,520 bytes (+300,048). Build took 21.08 s, the motion comparison took 3.67 s and the keyframe regression took 2.80 s.
 
 WebM, compound prediction, hidden frames, segmentation, serial adaptation, superframes, rescaling and higher profiles remain open. The footprint of the native test driver warrants review during optimization. This proof does not close hardware, performance, conformance or billion-run fuzz targets.
+
+### VP9 WebM playback
+
+At `0fca9bc7` the IVF control from `3b0a660c` matched both VP9 decoders, while the WebM driver returned unknown command. Implementation `a8dcd617` shares bounded WebM traversal between VP8 and VP9, selects the requested video track across clusters and accepts SimpleBlock and unlaced BlockGroup records. IVF and WebM use a common validated VP9 packet path. Container-invisible pictures consume the frame and output budgets. Their samples are retained for prediction until the last packet, then the output is compacted in place.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 and libvpx 1.17.0.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+slime test packages/media --offline --no-record --json
+time python3 -B packages/media/tests/test_vp9_webm.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9_video.py "$MCLI"
+time python3 -B packages/media/tests/test_vp8_video.py "$MCLI"
+```
+
+The six-frame audio-first WebM, matching BlockGroup stream and four visible frames after suppressing two references matched every expected byte. Nine malformed or unsupported inputs and two wrong-codec calls failed without partial output. Seven VP9 motion clips, VP8 video and WebM, four hidden VP8 reference packets, the 13 VM tests (2.36 s) and the locked dependency check passed. Native driver size grew from 3,024,520 to 3,041,080 bytes (+16,560). Initial build took 18.57 s and the final incremental one took 3.14 s. WebM proof took 0.55 s, VP9 video 3.09 s and VP8 video 0.65 s.
+
+This does not add laced or encrypted tracks, codec-level hidden pictures, VP9 superframes, compound prediction, segmentation, serial adaptation, rescaling, high bit depth, AV1 container playback or HEVC. Broader conformance, hardware, performance and fuzz targets remain open.

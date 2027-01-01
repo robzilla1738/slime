@@ -448,3 +448,34 @@ test "VP9 keyframe budgets, arithmetic termination and lossless planes" {
     input[41usize] = 1u8
     assert vp9.decode_vp9_keyframe(input, limits).is_err()
 }
+
+test "VP9 packet ranges and invisible reference budgets" {
+    // The keyframe is hidden by the container. The next two packets display
+    // reference slots zero and seven, both initialized by the same keyframe.
+    let input: [u8; 44] = [
+        130u8, 73u8, 131u8, 66u8, 0u8, 0u8, 240u8, 0u8, 246u8, 0u8, 56u8, 36u8,
+        28u8, 24u8, 0u8, 0u8, 0u8, 32u8, 0u8, 0u8, 16u8, 191u8, 255u8, 255u8,
+        200u8, 215u8, 128u8, 49u8, 255u8, 255u8, 255u8, 236u8, 252u8, 135u8,
+        15u8, 255u8, 255u8, 255u8, 108u8, 140u8, 0u8, 0u8, 136u8, 143u8,
+    ]
+    let mut packets = [
+        vp9.Vp9Packet { start: 0usize, end: 42usize, invisible: true },
+        vp9.Vp9Packet { start: 42usize, end: 43usize, invisible: false },
+        vp9.Vp9Packet { start: 43usize, end: 44usize, invisible: false },
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_frames = 2usize
+    assert vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits).is_err()
+    limits.max_frames = 3usize
+    limits.max_output_bytes = 1151usize
+    assert vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits).is_err()
+    limits.max_output_bytes = 1152usize
+    let result = vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits)?
+    assert result.frame_count == 2usize && result.pixels.len() == 768usize
+    assert result.pixels[0usize] == 81u8 && result.pixels[767usize] == 240u8
+    packets[2usize].end = 45usize
+    assert vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits).is_err()
+    packets[2usize].end = 44usize
+    packets[2usize].start = 42usize
+    assert vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits).is_err()
+}
