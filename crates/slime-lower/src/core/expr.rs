@@ -434,10 +434,10 @@ impl<'a> MirLowerCtx<'a> {
                 };
                 let init_ty = ann_ty.unwrap_or_else(|| self.operand_ty(&bc.func, &init_op));
                 let init_op = self.shared_slice_operand(bc, init_op, &init_ty, span);
-                // An irrefutable pattern can inspect a borrowed enum without
-                // materializing (and consuming) the complete discriminated value.
+                // As in match, both the discriminant and successful bindings
+                // must refer to the same borrowed element. Evaluate indices once.
                 if let Operand::Move(place) = &init_op {
-                    if place.projections.contains(&Projection::Deref)
+                    if place.projections.iter().any(|p| matches!(p, Projection::Deref | Projection::Index(_)))
                         && !matches!(pattern.kind, HirPatternKind::Binding { subpattern: None, .. })
                     {
                         if let Some(fallback) = else_branch {
