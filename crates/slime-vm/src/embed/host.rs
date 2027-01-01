@@ -1273,6 +1273,9 @@ fn step_loop(
                     if vm.stdout.len() > prev_stdout_len {
                         let delta = (vm.stdout.len() - prev_stdout_len) as u64;
                         if let Err(err) = vm.charge_memory(delta, Span::synthetic()) {
+                            if array_charge > 0 {
+                                vm.release_memory(array_charge);
+                            }
                             vm.stdout.truncate(prev_stdout_len);
                             return Err(map_vm_error(instance, vm, budget, err));
                         }

@@ -1950,6 +1950,10 @@ fn parse_cli() -> (Config, String, String, String) uses { Process } {
         } else if flag == "--secure-cookies" {
             cfg.secure_cookies = true
             i = i + 1u32
+        } else if flag == "--tls" {
+            Console.eprintln("error: --tls server listener unavailable (Slime std/runtime currently provides client TLS only; terminate TLS at a reverse proxy)")
+            cfg.bad_arg = true
+            i = i + 1u32
         } else {
             cfg.bad_arg = true
             i = i + 1u32

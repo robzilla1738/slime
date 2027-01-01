@@ -388,6 +388,7 @@ if [ "$RUNTIME_ONLY" -eq 0 ]; then
   run_step "docs: tools/check_docs_codeblocks.sh" ./tools/check_docs_codeblocks.sh
   run_step "spec: tools/spec_facts.py --check" python3 tools/spec_facts.py --check
   run_step "spec: tools/tests/test_spec_facts.py" python3 -B -m unittest tools/tests/test_spec_facts.py
+  run_step "docs: offline help reproducible" python3 -B tools/q05/build_offline_help.py --check
   run_step "ci: exact-commit result gate and workflow wiring" \
     node --test --test-reporter=tap tools/tests/*.test.mjs
 
