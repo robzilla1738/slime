@@ -1,8 +1,9 @@
 //! OpenType / TrueType (sfnt) font parser, text shaper, and `glyf` contour reader.
 //! Supports `head`, `maxp`, `hhea`, `hmtx`, `cmap` (formats 0, 4, 6, 12), `loca`
 //! (short & long), `glyf` (simple + compound with recursion limit), `kern`
-//! (format 0), default Latin GSUB single and ligature substitutions and GPOS pair advances.
+//! (format 0), default Latin and Arabic GSUB single and ligature substitutions and GPOS pair advances.
 
+use super.arabic.{block, joining, forms, ISOL, FINA, MEDI, INIT, MARK, HIDDEN}
 use super.common.{
     MediaError, MediaLimits, ImageRgba, media_err,
     checked_add_usize, checked_mul_u64, validate_image_rgba_bytes,
@@ -387,9 +388,13 @@ fn latin_run_character(cp: u32) -> bool {
     (cp >= 0xab30u32 && cp <= 0xab6fu32) || (cp >= 0xfb00u32 && cp <= 0xfb06u32)
 }
 
-/// Shape a horizontal run. Preserve source byte clusters while applying
-/// default Latin or DFLT single and ligature substitutions before advances.
-/// Does not perform bidirectional layout or contextual script shaping.
+const ARAB: u32 = 0x61726162u32
+const LATN: u32 = 0x6c61746eu32
+const DFLT: u32 = 0x44464c54u32
+
+/// Shape one horizontal script run, preserving UTF-8 byte clusters.
+/// Arabic text is supplied in logical order and returned in visual order.
+/// Split mixed-direction paragraphs into runs before calling.
 pub fn shape_text(data: [u8], text: str, limits: MediaLimits) -> Result<Vec<ShapedGlyph>, MediaError> {
     let tables = parse_sfnt_tables(data, limits)?
     let metrics = probe_font(data, limits)?
@@ -410,6 +415,9 @@ pub fn shape_text(data: [u8], text: str, limits: MediaLimits) -> Result<Vec<Shap
     let mut gids: Vec<u16> = Vec.new()
     let mut clusters: Vec<usize> = Vec.new()
     let mut latin = true
+    let mut arabic = true
+    let mut has_arabic = false
+    let mut masks: Vec<u8> = Vec.new()
     let mut i = 0usize
     while i < tb.len() {
         if gids.len() >= capacity { return Err(media_err(.LimitExceeded, i, 1031u32)) }
@@ -434,17 +442,33 @@ pub fn shape_text(data: [u8], text: str, limits: MediaLimits) -> Result<Vec<Shap
         }
         let gid = cmap_lookup(data, cmap.offset, cmap.length, sub_off, fmt, cp, metrics.num_glyphs)?
         if !latin_run_character(cp) { latin = false }
+        if block(cp) { has_arabic = true }
+        else if !((cp >= 0x20u32 && cp <= 0x40u32) || (cp >= 0x2000u32 && cp <= 0x206fu32)) {
+            arabic = false
+        }
+        masks.push(joining(cp))
         gids.push(gid)
         clusters.push(cluster)
     }
+    let rtl = arabic && has_arabic
+    let script = if rtl { ARAB } else if latin { LATN } else { DFLT }
+    let mut components: Vec<u16> = Vec.new()
+    if rtl {
+        forms(mut masks, mut clusters)
+        for i in 0usize..masks.len() { components.push(0u16) }
+    }
     if let Some(gsub) = find_table(tables.as_slice(), tag4(71u8, 83u8, 85u8, 66u8)) {
-        let enabled = default_lookups(data, gsub, latin, limits)?
-        substitute(data, gsub, mut gids, mut clusters, enabled.as_slice(), 0u16, metrics.num_glyphs, limits)?
+        let enabled = default_lookups(data, gsub, script, limits)?
+        substitute(data, gsub, mut gids, mut clusters, mut masks, mut components, rtl, enabled.as_slice(), 0u16, metrics.num_glyphs, limits)?
     }
     let mut out: Vec<ShapedGlyph> = Vec.with_capacity(gids.len())
+    let space = if rtl {
+        cmap_lookup(data, cmap.offset, cmap.length, sub_off, fmt, 32u32, metrics.num_glyphs)?
+    } else { 0u16 }
     for index in 0usize..gids.len() {
-        let gid = gids[index]
-        let adv = glyph_advance(data, hmtx, metrics.num_hmetrics, gid)?
+        let gid = if rtl && masks[index] & HIDDEN != 0u8 { space } else { gids[index] }
+        let adv = if rtl && masks[index] & (MARK | HIDDEN) != 0u8 { 0i32 }
+                  else { glyph_advance(data, hmtx, metrics.num_hmetrics, gid)? }
         out.push(ShapedGlyph {
             glyph_id: gid,
             cluster: clusters[index],
@@ -456,8 +480,11 @@ pub fn shape_text(data: [u8], text: str, limits: MediaLimits) -> Result<Vec<Shap
     }
     let mut positioned = false
     if let Some(gpos) = gpos_opt {
-        let enabled = default_lookups(data, gpos, latin, limits)?
+        let enabled = default_lookups(data, gpos, script, limits)?
         positioned = position_pairs(data, gpos, mut out, enabled.as_slice(), limits)?
+        if rtl {
+            position_marks(data, gpos, mut out, masks.as_slice(), components.as_slice(), enabled.as_slice(), limits)?
+        }
     }
     if !positioned {
         if let Some(kt) = kern_opt {
@@ -467,6 +494,14 @@ pub fn shape_text(data: [u8], text: str, limits: MediaLimits) -> Result<Vec<Shap
                 glyph.x_advance += k
                 out[i - 1usize] = glyph
             }
+        }
+    }
+    if rtl {
+        for left in 0usize..(out.len() / 2usize) {
+            let right = out.len() - 1usize - left
+            let glyph = out[left]
+            out[left] = out[right]
+            out[right] = glyph
         }
     }
     Ok(out)
@@ -1133,6 +1168,89 @@ fn pair_at(data: [u8], sub: usize, end: usize, first: u16, second: u16, limits: 
 
 // Position in lookup order. A successful subtable ends the search in that
 // lookup. A second value record consumes both glyphs for the current pass.
+// Anchor formats 2 and 3 add grid-fitting hints. This API reports unscaled
+// design units, so use the explicit coordinates in all three formats.
+fn anchor(data: [u8], at: usize, end: usize) -> Result<(i32, i32), MediaError> {
+    let kind = read_u16_be(data, at)?
+    if kind < 1u16 || kind > 3u16 { return Err(media_err(.InvalidData, at, 1042u32)) }
+    if end - at < 4usize + kind.to_usize() * 2usize { return Err(media_err(.Truncated, at, 1043u32)) }
+    Ok((read_i16_be(data, at + 2usize)?.to_i32(), read_i16_be(data, at + 4usize)?.to_i32()))
+}
+
+fn attach_mark(data: [u8], sub: usize, end: usize, kind: u16, base: ShapedGlyph,
+               mark: ShapedGlyph, component: u16, limits: MediaLimits) -> Result<Option<ShapedGlyph>, MediaError> {
+    if end - sub < 12usize { return Err(media_err(.Truncated, sub, 1044u32)) }
+    if read_u16_be(data, sub)? != 1u16 { return Err(media_err(.UnsupportedFeature, sub, 1045u32)) }
+    let mark_cov = relative(data, sub, sub + 2usize, end, 4usize)?
+    let mark_idx = ot_coverage_index(data, mark_cov, end, mark.glyph_id)?
+    if mark_idx < 0i32 { return Ok(None) }
+    let base_cov = relative(data, sub, sub + 4usize, end, 4usize)?
+    let base_idx = ot_coverage_index(data, base_cov, end, base.glyph_id)?
+    if base_idx < 0i32 { return Ok(None) }
+    let classes = read_u16_be(data, sub + 6usize)?.to_usize()
+    let marks = relative(data, sub, sub + 8usize, end, 2usize)?
+    let bases = relative(data, sub, sub + 10usize, end, 2usize)?
+    if mark_idx.to_usize() >= layout_count(data, marks, end, 4usize, limits)? {
+        return Err(media_err(.InvalidData, marks, 1046u32))
+    }
+    let record = marks + 2usize + 4usize * mark_idx.to_usize()
+    let class = read_u16_be(data, record)?.to_usize()
+    if class >= classes { return Err(media_err(.InvalidData, record, 1047u32)) }
+    let mark_anchor = relative(data, marks, record + 2usize, end, 6usize)?
+    let mut rows = bases
+    let mut row = base_idx.to_usize()
+    if kind == 5u16 {
+        if row >= layout_count(data, bases, end, 2usize, limits)? {
+            return Err(media_err(.InvalidData, bases, 1048u32))
+        }
+        rows = relative(data, bases, bases + 2usize + row * 2usize, end, 2usize)?
+        let parts = read_u16_be(data, rows)?.to_usize()
+        if parts == 0usize { return Err(media_err(.InvalidData, rows, 1049u32)) }
+        row = if component == 0u16 { parts - 1usize } else { component.to_usize() - 1usize }
+    }
+    if row >= layout_count(data, rows, end, classes * 2usize, limits)? {
+        return Err(media_err(.InvalidData, rows, 1050u32))
+    }
+    let target = rows + 2usize + (row * classes + class) * 2usize
+    if read_u16_be(data, target)? == 0u16 { return Ok(None) }
+    let base_anchor = relative(data, rows, target, end, 6usize)?
+    let (mx, my) = anchor(data, mark_anchor, end)?
+    let (bx, by) = anchor(data, base_anchor, end)?
+    let mut out = mark
+    out.x_offset = checked_coord_i32(base.x_offset.to_f64() + (bx - mx).to_f64(), target)?
+    out.y_offset = checked_coord_i32(base.y_offset.to_f64() + (by - my).to_f64(), target)?
+    Ok(Some(out))
+}
+
+// A zero-advance RTL mark and its parent share an origin after reversal.
+fn position_marks(data: [u8], table: SfntTable, mut glyphs: Vec<ShapedGlyph>, masks: [u8],
+                  components: [u16], enabled: [u8], limits: MediaLimits) -> Result<(), MediaError> {
+    let (list, end) = ot_lookup_list_offset(data, table)?
+    for i in 0usize..enabled.len() {
+        if enabled[i] == 0u8 { continue }
+        let lookup = relative(data, list, list + 2usize + i * 2usize, end, 6usize)?
+        let kind = read_u16_be(data, lookup)?
+        if kind != 4u16 && kind != 5u16 && kind != 6u16 && kind != 9u16 { continue }
+        let length = layout_count(data, lookup + 4usize, end, 2usize, limits)?
+        let mut base = glyphs.len()
+        for pos in 0usize..glyphs.len() {
+            if masks[pos] != MARK { base = pos; continue }
+            if base == glyphs.len() { continue }
+            for j in 0usize..length {
+                let (op, sub) = layout_subtable(data, lookup, end, kind, j, 9u16)?
+                if op != 4u16 && op != 5u16 && op != 6u16 { continue }
+                if op == 6u16 && pos == base + 1usize { continue }
+                let parent = if op == 6u16 { pos - 1usize } else { base }
+                if let Some(mark) = attach_mark(data, sub, end, op, glyphs[parent], glyphs[pos], components[pos], limits)? {
+                    glyphs[pos] = mark
+                    break
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn position_pairs(data: [u8], table: SfntTable, mut glyphs: Vec<ShapedGlyph>,
                   enabled: [u8], limits: MediaLimits) -> Result<bool, MediaError> {
     let (list, end) = ot_lookup_list_offset(data, table)?
@@ -1187,7 +1305,7 @@ fn layout_count(data: [u8], at: usize, end: usize, stride: usize, limits: MediaL
     if end.saturating_sub(at) < 2usize { return Err(media_err(.Truncated, at, 1032u32)) }
     let count = read_u16_be(data, at)?.to_usize()
     if count > limits.max_chunks { return Err(media_err(.LimitExceeded, at, 1033u32)) }
-    if count * stride > end - at - 2usize { return Err(media_err(.Truncated, at, 1034u32)) }
+    if stride != 0usize && count > (end - at - 2usize) / stride { return Err(media_err(.Truncated, at, 1034u32)) }
     Ok(count)
 }
 
@@ -1208,7 +1326,7 @@ fn default_feature(tag: u32, positioning: bool) -> bool {
 
 // Resolve ScriptList -> default LangSys -> FeatureList. A lookup referenced
 // by more than one selected feature is applied once in LookupList order.
-fn default_lookups(data: [u8], table: SfntTable, latin: bool, limits: MediaLimits) -> Result<Vec<u8>, MediaError> {
+fn default_lookups(data: [u8], table: SfntTable, requested: u32, limits: MediaLimits) -> Result<Vec<u8>, MediaError> {
     let (lookups, end) = ot_lookup_list_offset(data, table)?
     let count = layout_count(data, lookups, end, 2usize, limits)?
     let mut active = alloc_zeroed_bytes(count)
@@ -1227,8 +1345,8 @@ fn default_lookups(data: [u8], table: SfntTable, latin: bool, limits: MediaLimit
     for i in 0usize..n {
         let item = scripts + 2usize + 6usize * i
         let tag = read_u32_be(data, item)?
-        if latin && tag == 0x6c61746eu32 { script = item; break }
-        if tag == 0x44464c54u32 { script = item }
+        if tag == requested { script = item; break }
+        if tag == DFLT { script = item }
     }
     if script == 0usize { return Ok(active) }
     let record = relative(data, scripts, script + 4usize, end, 4usize)?
@@ -1242,7 +1360,21 @@ fn default_lookups(data: [u8], table: SfntTable, latin: bool, limits: MediaLimit
         if i == 0usize && idx == 65535usize { continue }
         if idx >= feature_count { return Err(media_err(.InvalidData, at, 1037u32)) }
         let entry = features + 2usize + 6usize * idx
-        if i != 0usize && !default_feature(read_u32_be(data, entry)?, positioning) { continue }
+        let tag = read_u32_be(data, entry)?
+        let mut phase = if i == 0usize || default_feature(tag, positioning) { 1u8 } else { 0u8 }
+        if requested == ARAB {
+            if positioning {
+                if tag == 0x6d61726bu32 || tag == 0x6d6b6d6bu32 { phase = 1u8 }
+            } else {
+                if tag == 0x69736f6cu32 { phase = ISOL }
+                if tag == 0x66696e61u32 { phase = FINA }
+                if tag == 0x6d656469u32 { phase = MEDI }
+                if tag == 0x696e6974u32 { phase = INIT }
+                if tag == 0x726c6967u32 { phase = 32u8 } // rlig before liga
+                if tag == 0x6c696761u32 || tag == 0x636c6967u32 { phase = 64u8 }
+            }
+        }
+        if phase == 0u8 { continue }
         let feature = relative(data, features, entry + 4usize, end, 4usize)?
         let length = layout_count(data, feature + 2usize, end, 2usize, limits)?
         if length > budget { return Err(media_err(.LimitExceeded, feature, 1033u32)) }
@@ -1251,7 +1383,7 @@ fn default_lookups(data: [u8], table: SfntTable, latin: bool, limits: MediaLimit
             let pos = feature + 4usize + 2usize * j
             let lookup = read_u16_be(data, pos)?.to_usize()
             if lookup >= count { return Err(media_err(.InvalidData, pos, 1038u32)) }
-            active[lookup] = 1u8
+            active[lookup] = active[lookup] | phase
         }
     }
     Ok(active)
@@ -1269,7 +1401,7 @@ fn single_at(data: [u8], sub: usize, end: usize, gid: u16, index: usize, limits:
     read_u16_be(data, sub + 6usize + 2usize * index)
 }
 
-fn ligature_at(data: [u8], sub: usize, end: usize, gids: [u16], pos: usize,
+fn ligature_at(data: [u8], sub: usize, end: usize, gids: [u16], pos: usize, masks: [u8], ignore_marks: bool,
                index: usize, limits: MediaLimits) -> Result<(u16, usize), MediaError> {
     if read_u16_be(data, sub)? != 1u16 { return Err(media_err(.UnsupportedFeature, sub, 1039u32)) }
     let count = layout_count(data, sub + 4usize, end, 2usize, limits)?
@@ -1283,10 +1415,18 @@ fn ligature_at(data: [u8], sub: usize, end: usize, gids: [u16], pos: usize,
         if end - entry - 4usize < 2usize * (length - 1usize) { return Err(media_err(.Truncated, entry, 1030u32)) }
         if length > gids.len() - pos { continue }
         let mut matched = true
+        let mut cursor = pos + 1usize
         for j in 1usize..length {
-            if gids[pos + j] != read_u16_be(data, entry + 2usize + j * 2usize)? { matched = false; break }
+            if ignore_marks {
+                while cursor < gids.len() && masks[cursor] == MARK { cursor += 1usize }
+            }
+            if cursor == gids.len() || gids[cursor] != read_u16_be(data, entry + 2usize + j * 2usize)? {
+                matched = false
+                break
+            }
+            cursor += 1usize
         }
-        if matched { return Ok((read_u16_be(data, entry)?, length)) }
+        if matched { return Ok((read_u16_be(data, entry)?, cursor - pos)) }
     }
     Ok((0u16, 0usize))
 }
@@ -1308,7 +1448,7 @@ fn layout_subtable(data: [u8], lookup: usize, end: usize, kind: u16,
 }
 
 fn match_substitution(data: [u8], lookup: usize, end: usize, kind: u16, count: usize,
-                      gids: [u16], pos: usize, only: u16, limits: MediaLimits) -> Result<(u16, usize), MediaError> {
+                      gids: [u16], pos: usize, masks: [u8], ignore_marks: bool, only: u16, limits: MediaLimits) -> Result<(u16, usize), MediaError> {
     let gid = gids[pos]
     for i in 0usize..count {
         let (op, sub) = layout_subtable(data, lookup, end, kind, i, 7u16)?
@@ -1317,7 +1457,7 @@ fn match_substitution(data: [u8], lookup: usize, end: usize, kind: u16, count: u
         let index = ot_coverage_index(data, coverage, end, gid)?
         if index < 0i32 { continue }
         if op == 1u16 { return Ok((single_at(data, sub, end, gid, index.to_usize(), limits)?, 1usize)) }
-        let (replacement, length) = ligature_at(data, sub, end, gids, pos, index.to_usize(), limits)?
+        let (replacement, length) = ligature_at(data, sub, end, gids, pos, masks, ignore_marks, index.to_usize(), limits)?
         if length > 0usize { return Ok((replacement, length)) }
     }
     Ok((gid, 1usize))
@@ -1326,29 +1466,68 @@ fn match_substitution(data: [u8], lookup: usize, end: usize, kind: u16, count: u
 // Single and ligature substitutions never expand the run. Compact in place
 // and carry the leading cluster of each match to the next lookup.
 fn substitute(data: [u8], table: SfntTable, mut gids: Vec<u16>, mut clusters: Vec<usize>,
-              active: [u8], only: u16, glyph_count: u16, limits: MediaLimits) -> Result<(), MediaError> {
+              mut masks: Vec<u8>, mut components: Vec<u16>, rtl: bool, active: [u8], only: u16, glyph_count: u16, limits: MediaLimits) -> Result<(), MediaError> {
     let (list, end) = ot_lookup_list_offset(data, table)?
     let count = layout_count(data, list, end, 2usize, limits)?
-    for i in 0usize..count {
-        if only == 0u16 && active[i] == 0u8 { continue }
-        let lookup = relative(data, list, list + 2usize + 2usize * i, end, 6usize)?
-        let kind = read_u16_be(data, lookup)?
-        if kind != 1u16 && kind != 4u16 && kind != 7u16 { continue }
-        if only != 0u16 && kind != 7u16 && only != kind { continue }
-        let n = layout_count(data, lookup + 4usize, end, 2usize, limits)?
-        let mut src = 0usize
-        let mut dst = 0usize
-        while src < gids.len() {
-            let (gid, consumed) = match_substitution(data, lookup, end, kind, n, gids.as_slice(), src, only, limits)?
-            if only == 0u16 && gid >= glyph_count { return Err(media_err(.InvalidData, lookup, 1041u32)) }
-            gids[dst] = gid
-            if only == 0u16 { clusters[dst] = clusters[src] }
-            src += consumed
-            dst += 1usize
-        }
-        while gids.len() > dst {
-            let _ = gids.pop()
-            if only == 0u16 { let _ = clusters.pop() }
+    // Apply joining features after composition but before required ligatures,
+    // independent of how a font happened to order its lookup records.
+    let stages = if rtl { 7u32 } else { 1u32 }
+    for stage in 0u32..stages {
+        let phase = 1u8 << stage
+        for i in 0usize..count {
+            if only == 0u16 && active[i] & phase == 0u8 { continue }
+            let lookup = relative(data, list, list + 2usize + 2usize * i, end, 6usize)?
+            let kind = read_u16_be(data, lookup)?
+            if kind != 1u16 && kind != 4u16 && kind != 7u16 { continue }
+            if only != 0u16 && kind != 7u16 && only != kind { continue }
+            let n = layout_count(data, lookup + 4usize, end, 2usize, limits)?
+            let ignore_marks = rtl && read_u16_be(data, lookup + 2usize)? & 8u16 != 0u16
+            let mut src = 0usize
+            let mut dst = 0usize
+            while src < gids.len() {
+                let (gid, consumed) = if (phase >= ISOL && phase <= INIT && masks[src] != phase) ||
+                                          (ignore_marks && masks[src] == MARK) {
+                    (gids[src], 1usize)
+                } else {
+                    match_substitution(data, lookup, end, kind, n, gids.as_slice(), src, masks.as_slice(), ignore_marks, only, limits)?
+                }
+                if only == 0u16 && gid >= glyph_count { return Err(media_err(.InvalidData, lookup, 1041u32)) }
+                gids[dst] = gid
+                if only == 0u16 {
+                    clusters[dst] = clusters[src]
+                    masks[dst] = masks[src]
+                }
+                if rtl { components[dst] = components[src] }
+                dst += 1usize
+                // Restore skipped marks after the ligature and remember
+                // which input component supplies each attachment anchor.
+                if ignore_marks && consumed > 1usize {
+                    let cluster = clusters[src]
+                    // Marks on the last component follow the match in the
+                    // glyph stream but belong to the merged source cluster.
+                    let mut tail = src + consumed
+                    let last = clusters[tail - 1usize]
+                    while tail < clusters.len() && clusters[tail] == last && masks[tail] == MARK {
+                        clusters[tail] = cluster
+                        tail += 1usize
+                    }
+                    let mut part = 1u16
+                    for j in (src + 1usize)..(src + consumed) {
+                        if masks[j] != MARK { part += 1u16; continue }
+                        gids[dst] = gids[j]
+                        clusters[dst] = cluster
+                        masks[dst] = MARK
+                        components[dst] = part
+                        dst += 1usize
+                    }
+                }
+                src += consumed
+            }
+            while gids.len() > dst {
+                let _ = gids.pop()
+                if rtl { let _ = components.pop() }
+                if only == 0u16 { let _ = clusters.pop(); let _ = masks.pop() }
+            }
         }
     }
     Ok(())
@@ -1362,7 +1541,9 @@ fn raw_substitutions(data: [u8], gids: [u16], kind: u16, limits: MediaLimits) ->
     if let Some(table) = find_table(tables.as_slice(), tag4(71u8, 83u8, 85u8, 66u8)) {
         let mut clusters: Vec<usize> = Vec.new()
         let active: Vec<u8> = Vec.new()
-        substitute(data, table, mut out, mut clusters, active.as_slice(), kind, 0u16, limits)?
+        let mut masks: Vec<u8> = Vec.new()
+        let mut components: Vec<u16> = Vec.new()
+        substitute(data, table, mut out, mut clusters, mut masks, mut components, false, active.as_slice(), kind, 0u16, limits)?
     }
     Ok(out)
 }

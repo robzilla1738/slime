@@ -1,0 +1,116 @@
+//! Joining classes for horizontal Arabic runs. Unicode 17 Joining_Type
+//! from ICU 78, see UNICODE-NOTICE. The low two bits indicate connections
+//! to the preceding and following letters in logical order.
+pub const ISOL: u8 = 2u8
+pub const FINA: u8 = 4u8
+pub const MEDI: u8 = 8u8
+pub const INIT: u8 = 16u8
+pub const MARK: u8 = 128u8
+pub const HIDDEN: u8 = 64u8
+
+pub fn block(cp: u32) -> bool {
+    (cp >= 0x600u32 && cp <= 0x6ffu32) || (cp >= 0x750u32 && cp <= 0x77fu32) ||
+    (cp >= 0x870u32 && cp <= 0x8ffu32) || (cp >= 0x10ec0u32 && cp <= 0x10effu32)
+}
+
+pub fn joining(cp: u32) -> u8 {
+    if cp == 0x200du32 { return HIDDEN | 3u8 }
+    if cp == 0x200cu32 { return HIDDEN }
+    if cp == 0x61cu32 { return HIDDEN | MARK }
+    if !block(cp) { return 0u8 }
+    if cp >= 0x610u32 && cp <= 0x61au32 { return MARK }
+    if cp == 0x620u32 { return 3u8 }
+    if cp >= 0x622u32 && cp <= 0x625u32 { return 1u8 }
+    if cp == 0x626u32 { return 3u8 }
+    if cp == 0x627u32 { return 1u8 }
+    if cp == 0x628u32 { return 3u8 }
+    if cp == 0x629u32 { return 1u8 }
+    if cp >= 0x62au32 && cp <= 0x62eu32 { return 3u8 }
+    if cp >= 0x62fu32 && cp <= 0x632u32 { return 1u8 }
+    if cp >= 0x633u32 && cp <= 0x63fu32 { return 3u8 }
+    if cp == 0x640u32 { return 3u8 }
+    if cp >= 0x641u32 && cp <= 0x647u32 { return 3u8 }
+    if cp == 0x648u32 { return 1u8 }
+    if cp >= 0x649u32 && cp <= 0x64au32 { return 3u8 }
+    if cp >= 0x64bu32 && cp <= 0x65fu32 { return MARK }
+    if cp >= 0x66eu32 && cp <= 0x66fu32 { return 3u8 }
+    if cp == 0x670u32 { return MARK }
+    if cp >= 0x671u32 && cp <= 0x673u32 { return 1u8 }
+    if cp >= 0x675u32 && cp <= 0x677u32 { return 1u8 }
+    if cp >= 0x678u32 && cp <= 0x687u32 { return 3u8 }
+    if cp >= 0x688u32 && cp <= 0x699u32 { return 1u8 }
+    if cp >= 0x69au32 && cp <= 0x6bfu32 { return 3u8 }
+    if cp == 0x6c0u32 { return 1u8 }
+    if cp >= 0x6c1u32 && cp <= 0x6c2u32 { return 3u8 }
+    if cp >= 0x6c3u32 && cp <= 0x6cbu32 { return 1u8 }
+    if cp == 0x6ccu32 { return 3u8 }
+    if cp == 0x6cdu32 { return 1u8 }
+    if cp == 0x6ceu32 { return 3u8 }
+    if cp == 0x6cfu32 { return 1u8 }
+    if cp >= 0x6d0u32 && cp <= 0x6d1u32 { return 3u8 }
+    if cp >= 0x6d2u32 && cp <= 0x6d3u32 { return 1u8 }
+    if cp == 0x6d5u32 { return 1u8 }
+    if cp >= 0x6d6u32 && cp <= 0x6dcu32 { return MARK }
+    if cp >= 0x6dfu32 && cp <= 0x6e4u32 { return MARK }
+    if cp >= 0x6e7u32 && cp <= 0x6e8u32 { return MARK }
+    if cp >= 0x6eau32 && cp <= 0x6edu32 { return MARK }
+    if cp >= 0x6eeu32 && cp <= 0x6efu32 { return 1u8 }
+    if cp >= 0x6fau32 && cp <= 0x6fcu32 { return 3u8 }
+    if cp == 0x6ffu32 { return 3u8 }
+    if cp >= 0x750u32 && cp <= 0x758u32 { return 3u8 }
+    if cp >= 0x759u32 && cp <= 0x75bu32 { return 1u8 }
+    if cp >= 0x75cu32 && cp <= 0x76au32 { return 3u8 }
+    if cp >= 0x76bu32 && cp <= 0x76cu32 { return 1u8 }
+    if cp >= 0x76du32 && cp <= 0x770u32 { return 3u8 }
+    if cp == 0x771u32 { return 1u8 }
+    if cp == 0x772u32 { return 3u8 }
+    if cp >= 0x773u32 && cp <= 0x774u32 { return 1u8 }
+    if cp >= 0x775u32 && cp <= 0x777u32 { return 3u8 }
+    if cp >= 0x778u32 && cp <= 0x779u32 { return 1u8 }
+    if cp >= 0x77au32 && cp <= 0x77fu32 { return 3u8 }
+    if cp >= 0x870u32 && cp <= 0x882u32 { return 1u8 }
+    if cp >= 0x883u32 && cp <= 0x885u32 { return 3u8 }
+    if cp == 0x886u32 { return 3u8 }
+    if cp >= 0x889u32 && cp <= 0x88du32 { return 3u8 }
+    if cp == 0x88eu32 { return 1u8 }
+    if cp == 0x88fu32 { return 3u8 }
+    if cp >= 0x897u32 && cp <= 0x89fu32 { return MARK }
+    if cp >= 0x8a0u32 && cp <= 0x8a9u32 { return 3u8 }
+    if cp >= 0x8aau32 && cp <= 0x8acu32 { return 1u8 }
+    if cp == 0x8aeu32 { return 1u8 }
+    if cp >= 0x8afu32 && cp <= 0x8b0u32 { return 3u8 }
+    if cp >= 0x8b1u32 && cp <= 0x8b2u32 { return 1u8 }
+    if cp >= 0x8b3u32 && cp <= 0x8b8u32 { return 3u8 }
+    if cp == 0x8b9u32 { return 1u8 }
+    if cp >= 0x8bau32 && cp <= 0x8c8u32 { return 3u8 }
+    if cp >= 0x8cau32 && cp <= 0x8e1u32 { return MARK }
+    if cp >= 0x8e3u32 && cp <= 0x8ffu32 { return MARK }
+    if cp == 0x10ec2u32 { return 1u8 }
+    if cp >= 0x10ec3u32 && cp <= 0x10ec4u32 { return 3u8 }
+    if cp >= 0x10ec6u32 && cp <= 0x10ec7u32 { return 3u8 }
+    if cp >= 0x10efau32 && cp <= 0x10effu32 { return MARK }
+    0u8
+}
+
+// Transparent marks keep their base's source cluster. Only a character
+// that can join forwards can supply the preceding connection.
+pub fn forms(mut classes: Vec<u8>, mut clusters: Vec<usize>) {
+    let mut previous = 0usize
+    let mut can_join = false
+    for i in 0usize..classes.len() {
+        let current = classes[i]
+        if i > 0usize && (current & MARK != 0u8 || current == (HIDDEN | 3u8)) {
+            clusters[i] = clusters[i - 1usize]
+        }
+        if current & MARK != 0u8 { continue }
+        let connected = can_join && current & 1u8 != 0u8
+        if connected && classes[previous] & HIDDEN == 0u8 {
+            classes[previous] = if classes[previous] == FINA { MEDI } else { INIT }
+        }
+        can_join = current & 2u8 != 0u8
+        classes[i] = if current & HIDDEN != 0u8 { HIDDEN }
+                     else if connected { FINA }
+                     else if current != 0u8 { ISOL } else { 0u8 }
+        previous = i
+    }
+}

@@ -1338,3 +1338,21 @@ time slime test packages/media --offline --no-record --json
 ```
 
 Four audio-first AVC layouts, two video-only layouts and the indexed original each produced the same 12 pictures as FFmpeg. Covered initial indexed samples, explicit and inherited bases, empty initialization, separate track fragments, negative data offsets, multiple runs and sample sizes inherited from track and fragment defaults. Four HEVC and four AV1 pictures matched FFmpeg and libdav1d exactly. Fourteen damaged inputs failed without replacing prior output. Indexed controls, locked resolution and 21 VM tests passed. Build 50.47 s, test driver 4,027,896 bytes (+1,072), fragment proof 0.88 s, previous comparisons 1.52 s, VM 3.55 s. External initialization, encrypted fragments, presentation timestamps, edit lists, hardware verification and D09 fuzz and speed qualification remain open.
+
+## Horizontal Arabic-script shaping
+
+Proof 4e6253eb, implementation e3e506b4. macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, HarfBuzz 15.2.0. The previous shaper matched the Latin control but produced four isolated glyphs in source order for “سلام” in Arial. HarfBuzz returned three glyphs with a lam-alef ligature. ICU 78.3 supplied Unicode 17 joining classes during development. The shipped implementation uses the Slime interval table and needs no ICU runtime.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+FONT_DIR=/System/Library/Fonts/Supplemental
+time python3 -B packages/media/tests/test_arabic_layout.py "$MCLI" "$FONT_DIR/Arial.ttf" "$FONT_DIR/Tahoma.ttf" "$FONT_DIR/Times New Roman.ttf" "$FONT_DIR/Courier New.ttf"
+time python3 -B packages/media/tests/test_font_pairs.py "$MCLI"
+time python3 -B packages/media/tests/test_font_shaping.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+All 68 Arabic-script cases and four Latin controls matched glyph IDs, advances, UTF-8 clusters and both offsets. Includes Persian, transparent marks, join controls, component attachments inside ligatures and stacked marks. Invalid active mark coverage offsets failed on every face. The four-scalar ligature run failed at 127 bytes and passed at 128. Previous pair and substitution controls, locked resolution and 21 VM tests passed. Build 46.18 s, driver 4,044,904 bytes (+17,008), new proof 1.25 s, controls 0.25 s, VM 3.51 s. Inputs are single script runs. Full bidirectional itemization, normalization, contextual lookup types, hardware coverage and D09 fuzz and speed qualification remain open.
