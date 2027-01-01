@@ -871,6 +871,36 @@ fn stereo_weights(mut r: Range) -> [f64; 2] {
     [first - second, second]
 }
 
+fn redundant_mask(mut r: Range, frames: usize, present: bool) -> usize {
+    if !present { return 0usize }
+    if frames == 1usize { return 1usize }
+    let flags = [53u32, 53u32, 150u32, 41u32, 20u32, 29u32, 41u32, 15u32, 28u32, 82u32]
+    1usize + r.symbol(flags, if frames == 2usize { 0usize } else { 3usize })
+}
+
+// RFC 6716 sections 4.2.4-5. In continuous playback the preceding audio
+// has already been played. These frames share the entropy stream but must
+// not replace the predictor history of the regular frames.
+fn read_redundancy(mut r: Range, rate: usize, frames: usize, subframes: usize,
+                   stereo: bool, mid_flags: usize, side_flags: usize) {
+    let mut mid = Channel.new(rate)
+    let mut side = Channel.new(rate)
+    let mid_only = [192u32, 64u32]
+    for i in 0usize..frames {
+        let bit = 1usize << i.to_u32()
+        if mid_flags & bit != 0usize {
+            if stereo {
+                let _ = stereo_weights(mut r)
+                if side_flags & bit == 0usize { let _ = r.symbol(mid_only, 0usize) }
+            }
+            mid.frame(mut r, true, (mid_flags & (bit >> 1u32)) == 0usize, subframes)
+        }
+        if side_flags & bit != 0usize {
+            side.frame(mut r, true, (side_flags & (bit >> 1u32)) == 0usize, subframes)
+        }
+    }
+}
+
 pub struct SilkDecoder {
     pub khz: usize,
     pub samples: Vec<f32>,
@@ -933,10 +963,16 @@ impl SilkDecoder {
         let mut vad = [false; 3]
         let mut side_vad = [false; 3]
         for i in 0usize..frames { vad[i] = r.uniform(2u64) != 0usize }
-        if r.uniform(2u64) != 0usize { return Err(media_err(.UnsupportedFeature, 0usize, 1052u32)) }
+        let mid_fec = r.uniform(2u64) != 0usize
+        let mut side_fec = false
         if stereo {
             for i in 0usize..frames { side_vad[i] = r.uniform(2u64) != 0usize }
-            if r.uniform(2u64) != 0usize { return Err(media_err(.UnsupportedFeature, 0usize, 1052u32)) }
+            side_fec = r.uniform(2u64) != 0usize
+        }
+        if mid_fec || side_fec {
+            let mid_mask = redundant_mask(mut r, frames, mid_fec)
+            let side_mask = redundant_mask(mut r, frames, side_fec)
+            read_redundancy(mut r, rate, frames, subframes, stereo, mid_mask, side_mask)
         }
         let mid_only = [192u32, 64u32]
         for i in 0usize..frames {
