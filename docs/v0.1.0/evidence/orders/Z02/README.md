@@ -1491,3 +1491,98 @@ Eleven pinned packages now have native Blood and Slime JIT proof. CSV,
 Diff, JSON-RPC, JWT, k-means, KV, Log, Math and Merkle remain open.
 Packed operations use scalar Slime loops. Performance and native
 vectorization have not been qualified.
+
+## January 1 · Blood Diff, generated tests and scalar property campaigns
+
+Reader `14de1fec` builds on `b5f7c396`. The latter lost an entire test
+file at an assertion followed by alternatives, omitted a generated
+property and produced 11 parser errors. With this change all 23 Diff
+files translate. That restores 41 more functions and 28 tests for
+359 functions and 150 tests. All 852 comments were retained.
+
+This slice adds conditional range bounds, raw identifiers, list
+comprehensions, vector edits, byte search, scalar arithmetic and
+32-lane ASCII transforms. Runtime counters wrap early returns. The VM
+observes actual executed steps at return. Four compiled step limits
+in the package remain explicit review obligations. A return check
+cannot interrupt a diverging callee.
+
+The property probe `875ddd89` requires the zero probe and all twelve
+subsequent SplitMix inputs including biased edges. The last-draw
+negative control fails only on trial 13. Probe `b8283b92` captures
+21 successful trials, one falsifying trial, 14 shrink steps and one
+final tracing replay against the pinned verify library. Both VM and
+JIT produced the same 37 calls and rolling trace
+`9175259178303411586`. Incorrect operation and failure-kind filters
+each fail their translated test. Fresh scalar tape campaigns support
+offset recording, bounded replay, drift repair, deletion, zero,
+halving, scan, and a final traced witness. Explicit token inputs,
+collection marks, fiber scheduling, and other verify APIs remain
+outside this path.
+
+Reproduction on Apple silicon, macOS 27.3.1, Rust 1.100.1 and Blood
+0.0.27 uses compiler tree `63f4c9c9`, pinned upstream repository
+`BLOOD_SRC`, an absolute `BLOOD_BIN` and an empty `OUT`. Keep the
+reader target separate from the compiler target.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_JOBS=2 BLOOD_NO_VERDICT_CACHE=1
+(cd "$ENGINE_TREE" && CARGO_TARGET_DIR="$ENGINE_TREE/target" cargo build --locked --offline -p slime-cli)
+export SLIME_BIN="$ENGINE_TREE/target/debug/slime"
+cargo build --locked --offline --release -p slime-port
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+cargo test --locked --offline -p slime-port --test z02_linked_packages blood_
+export PORT="${CARGO_TARGET_DIR:-target}/release/slime-port"
+mkdir -p "$OUT/source" "$OUT/ports" "$OUT/campaign/pkg/campaign"
+pin=b3b3ac58df3326d9992321c99a4e23195970d8d3
+paths=$(python3 -c 'import json; print(" ".join(x["path"] for x in json.load(open("docs/v0.1.0/evidence/orders/Z02/open20_manifest.json"))["blood"]))')
+git -C "$BLOOD_SRC" archive "$pin" LICENSE $paths pkg/verify | tar -x -C "$OUT/source"
+echo 'Workspace { members:["pkg/diff","pkg/verify"] }' > "$OUT/source/workspace.blood"
+(cd "$OUT/source" && "$BLOOD_BIN" test pkg/diff --offline) >"$OUT/diff.native" 2>&1
+(cd "$OUT/source" && "$BLOOD_BIN" test pkg/diff --offline --engine native) >"$OUT/native.engine" 2>&1
+git -C "$BLOOD_SRC" archive "$pin" LICENSE pkg/verify | tar -x -C "$OUT/campaign"
+echo 'Workspace { members:["pkg/campaign","pkg/verify"] }' > "$OUT/campaign/workspace.blood"
+echo 'Package { name:"campaign", src:".", caps:[], deps:[Dep { name:"verify" }] }' > "$OUT/campaign/pkg/campaign/package.blood"
+python3 - "$OUT/campaign/pkg/campaign/campaign.blood" <<'PY'
+import sys
+from pathlib import Path
+s = Path("crates/slime-port/tests/z02_linked_packages.rs").read_text()
+source = s.split('fn blood_verify_campaign()', 1)[1].split('r#"', 1)[1].split('"#;', 1)[0]
+Path(sys.argv[1]).write_text(source)
+PY
+(cd "$OUT/campaign" && "$BLOOD_BIN" test pkg/campaign --offline) >"$OUT/verify.log" 2>&1
+for case in campaign generated_draws record_draws mask_operations; do
+    file=$(find "${CARGO_TARGET_DIR:-target}/tmp" -name "$case.slime" -print0 | xargs -0 ls -t | head -1)
+    "$SLIME_BIN" test "$file" --backend jit --no-record
+done
+for src in "$OUT/source/pkg/"*; do
+    if [ "$(basename "$src")" = verify ]; then continue; fi
+    dst="$OUT/ports/$(basename "$src")"
+    "$PORT" pkg blood "$src" -o "$dst" --json >"$dst.json"
+    "$SLIME_BIN" check "$dst" --json >"$dst.check" || echo "incomplete $dst"
+done
+wc -c "$PORT" "$OUT/ports/diff/src/align.slime"
+shasum -a 256 "$OUT/diff.native" "$OUT/native.engine" "$OUT/ports/diff/src/align.slime" "$OUT/verify.log"
+```
+
+Blood default execution passed 149 and refused one due to its VM
+step budget. Forced native execution passed 148 and refused both
+campaigns that depend on fiber scheduling. No cap changed. The
+reader passed 75 linked tests in 19.50 s and one additional
+comprehension shadowing control in 1.77 s. Strict lint passed.
+The four focused JIT tests passed. The optimized build took 25.04 s
+and grew from 2,586,368 to 2,620,720 bytes (+1.33%). Qualification
+remains open. SHA-256 digests in command order were
+`da624e6452dda6a63734905d1108d213639dd7300189b00d864c71d00977279a`,
+`fef75ea0b49f459e4096d1a2ab751586c123867d9228aac3e3e015dce3ea4563`,
+`fa029f0b6d458bd918c72196e9dbf681330417dfc5819b76787f9038b9644108` and
+`5a936ed1cb1c3225467947d2fd901078a0089449ce6264eddfd80c35dc3f0ec6`.
+
+The 672,336-byte translated module reaches type checking and still
+has 123 diagnostics including text ownership and search, variant
+construction, mutable writers, typed handles and view lifetimes.
+Diff remains open pending those repairs and whole-package execution.
+Across 20 pinned packages the scan parsed 195 of 247 files, identified
+4,550 functions and 1,071 tests, and retained all eleven previously
+clean package checks.
