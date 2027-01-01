@@ -1430,6 +1430,12 @@ impl BloodCtx<'_> {
             Stmt::Fail(expr, line) => {
                 self.em.flush_comments_before(*line);
                 let mut s = self.render_expr(expr, None);
+                if self.in_test_body {
+                    self.em.writeln(&format!("let _ = {s}"));
+                    self.em.writeln("assert false");
+                    self.em.writeln("return");
+                    return;
+                }
                 if let Some((id,errors))=&self.error_union {
                     if let Some(ty)=self.infer_expr_type(expr).filter(|t|errors.contains(t)) {
                         s=format!("{id}.From_{ty}({s})");
@@ -1721,16 +1727,7 @@ impl BloodCtx<'_> {
                     if matches!(&arm.pat,Pattern::Record{..}) {
                         self.read_params.extend(scope.keys().cloned());
                     }
-                    let mut_bindings = if let Expr::Block(stmts, _) = &arm.body {
-                        let writes = self.collect_mut_locals(stmts);
-                        scope
-                            .keys()
-                            .filter(|name| writes.contains(*name))
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    } else {
-                        Vec::new()
-                    };
+                    let mut_bindings = self.mutated_bindings(&arm.body,scope.keys());
                     self.local_types.push(scope);
                     let p = if is_checked_opt {
                         render_option_pat(&self.render_pattern(&arm.pat))
@@ -1756,7 +1753,7 @@ impl BloodCtx<'_> {
                             self.em.writeln("},");
                         }
                         other => {
-                            let b = self.render_expr(other, tail_ret.as_deref());
+                            let b = self.render_arm(other, tail_ret.as_deref(), &mut_bindings);
                             if is_tail && self.in_fails_fn {
                                 self.em.writeln(&format!("{head} => Ok({b}),"));
                             } else {
@@ -2219,6 +2216,7 @@ impl BloodCtx<'_> {
         match pat {
             Pattern::Assert(p) => self.render_pattern(p),
             Pattern::Wild => "_".to_owned(),
+            Pattern::Ident(s) if matches!(s.as_str(),"true"|"false") => s.to_owned(),
             Pattern::Ident(s) => safe_ident(s),
             Pattern::Tuple(elems) => {
                 if elems.is_empty()
@@ -2743,8 +2741,11 @@ impl BloodCtx<'_> {
                 let mut scoped=None;
                 let mut success = "Ok(_ok) => _ok".to_owned();
                 let mut target = scrut.as_ref();
-                if let Expr::Unary("try", body, _) = target {
-                    if let Expr::Block(stmts, _) = body.as_ref() {
+                let block = match target {
+                    Expr::Unary("try", body, _) => body.as_ref(),
+                    other => other,
+                };
+                if let Expr::Block(stmts, _) = block {
                         match stmts.as_slice() {
                             [Stmt::Expr(Expr::TryQ(call, _))] => target = call,
                             [Stmt::Expr(Expr::DotVariant {name, args:Some(values), ..})] => {
@@ -2773,7 +2774,6 @@ impl BloodCtx<'_> {
                                 }
                             }
                         }
-                    }
                 }
                 let multi = self.call_errors(target);
                 let decoded = matches!(target,Expr::Call{callee,..} if intrinsics::path(callee).as_deref().is_some_and(|name|matches!(name,"std.text.from_utf8_slice"|"std.bytes.to_str")));
@@ -2859,12 +2859,10 @@ impl BloodCtx<'_> {
                     let mut scope=BTreeMap::new();
                     bind_match_pat_type(&arm.pat,ty.as_deref(),&mut scope);
                     self.bind_record_fields(&arm.pat,ty.as_deref(),&mut scope);
+                    let changed = self.mutated_bindings(&arm.body,scope.keys());
                     self.local_types.push(scope);
                     let p = self.pattern_at(&arm.pat,ty.as_deref());
-                    let b = match &arm.body {
-                        Expr::Block(bstmts, _) => format!("{{ {} }}", self.render_block_with_type(bstmts, expected_ty)),
-                        other => self.render_expr(other, expected_ty),
-                    };
+                    let b = self.render_arm(&arm.body,expected_ty,&changed);
                     if let Some(g) = &arm.guard {
                         let gs = self.render_expr(g, Some("bool"));
                         parts.push(format!("{p} if {gs} => {b}"));
