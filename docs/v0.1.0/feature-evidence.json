@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "4261c3220d4bfee24e853bee83890232ffa0c0d3",
-    "note": "VP8 inter frames, baseline AVC I/P and Opus SILK, CELT and Hybrid now decode. Multistream, packet loss, other video profiles, AV1, HEVC, VP9 and conformance remain open.",
+    "commit": "014f6f74f750a85a53d42353001e54d4b6bf07e1",
+    "note": "VP8 inter frames, baseline AVC I/P, Opus and lossless AV1 stills with AVIF alpha decode. Lossy AV1, inter, HEVC, VP9, remaining profiles and conformance stay open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -186,9 +186,9 @@
     "state": "Implemented"
   },
   "P07": {
-    "commit": "13544accac96acdf209b700afa65a14e78b81104",
-    "note": "Linux confinement and binding repairs landed. Header import still uses a host compiler. The required standalone C toolchain is missing.",
-    "proof": "evidence/orders/P07/README.md",
+    "commit": "c3f329035412380f174271f968dbcc0244b858d6",
+    "note": "A relocatable macOS Clang companion works with six unmodified headers. Platform SDK dependency, other hosts, direct ABI parity and host project coverage remain open.",
+    "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "P08": {
@@ -234,8 +234,8 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "9f221ad46dd4332bcf392234b921bf4b8a31cd85",
-    "note": "111 manifests, 105 grant-free. Still need 300 useful packages, 200 grant-free, five external projects and maintainers.",
+    "commit": "4811b08339a66dc14f3f53e32c407ad521c38a27",
+    "note": "121 manifests, 115 grant-free and 120 library clients. Still need 300 useful packages, 200 grant-free, five external projects and maintainers.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "bba8245a4427362b169a9d5d3b92f3eacd2c44b0",
-    "note": "20 follow-up submissions staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "4811b08339a66dc14f3f53e32c407ad521c38a27",
+    "note": "26 follow-up submissions staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -492,8 +492,8 @@
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "59fe06a89fb571948ccb866aeb937e995def6fef",
-    "note": "Generic free functions, reflection and disjoint writes execute. The checker passed 183/183 package paths before the new CELT code. A shared math typing defect affects 17 paths. Full backend, language and tooling parity remain open.",
+    "commit": "2952c8329540cf545878c4988c7bfe716d88ea8f",
+    "note": "Generic free functions, receiver methods, reflection, disjoint writes and scalar math execute. Source checks pass for 196 package paths, 57 standard modules and eight examples. Full language and backend parity remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },

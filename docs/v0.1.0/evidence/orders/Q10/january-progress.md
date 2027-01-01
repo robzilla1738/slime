@@ -71,3 +71,42 @@ python3 -B -m unittest discover -s bench/v010/q09/tests -p 'test_*py' -k invento
 ```
 
 Both inventory checks passed after fetching the locked cross-target dependencies. The first offline run lacked js-sys in the Cargo cache.
+
+## Combined implementation through 4811b083
+
+| Staging merge | Reviewed change | Result |
+| --- | --- | --- |
+| 0655596d | [#630](https://github.com/robzilla1738/slime/pull/630) · [specialization growth](../Z03/generic-growth.md) | The Rust seed diagnoses growing generic recursion. A separate indirect array cycle failed safely while a concrete reset passed. |
+| b872a4e7 | [#631](https://github.com/robzilla1738/slime/pull/631) · [scalar math](../Z03/math.md) | Returned for an unrelated private function overriding a builtin. After correction, both blind examples matched the seed. The CELT checker failures are resolved. |
+| c3f32903 | [#632](https://github.com/robzilla1738/slime/pull/632) · [compiler packaging](../P07/compiler.md) | Returned for symlink discovery. The rebuilt companion linked C and C++ via a symlink on an empty PATH, passed four installation checks and imported six real headers. The measurements predate the final two repairs. |
+| 2952c832 | [#633](https://github.com/robzilla1738/slime/pull/633) · [generic receivers](../Z03/README.md) | All 12 focused tests passed. Repeated integer and boolean receivers printed 42, false and 39 in all three paths. |
+| 014f6f74 | [#634](https://github.com/robzilla1738/slime/pull/634) · [AV1 and AVIF](../D09/README.md) | Lossless still pictures passed all 24 plane comparisons. Three reference alpha cases and four independent narrow or uneven alpha planes matched. Truncated files were rejected without overwriting the previous output. |
+| 4811b083 | [#635](https://github.com/robzilla1738/slime/pull/635) · [series libraries](../Q06/series.md) | Two independent clients covered each library, one from the README alone. Ten examples and 70 generated comparisons passed. |
+
+The combined Darwin arm64 development build passed the following checks. Set Z03_SLIMEC to the stage-two compiler built from 7640dd56 using the Z03 instructions. Repeat the file sweep above with that compiler. It passed 57/57 standard library files, 196/196 package files and 8/8 examples. The independent package audit passed all 121 manifests and 120 library consumers, with 235 tests across 118 packages and 115 grant-free packages. The self-hosted file sweep checks source only. Qualification remains open.
+
+```sh
+cargo build --locked --offline -p slime-cli
+cargo test --locked --offline -p slime-check --test review_array_growth --test generic_growth
+cargo test --locked --offline -p slime-cli --test p07_closure_bind_cli
+python3 -B bench/v008/packages/ecosystem_audit.py --slime "$PWD/target/debug/slime" --strict-trusted --json-out ../jan26.json
+python3 -B tools/spec_facts.py --check
+python3 -B tools/q05/build_offline_help.py --check
+python3 -B -m unittest discover -s bench/v010/q09/tests -p 'test_*py' -k inventory
+python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+```
+
+Additional independent commands on the respective pulled branches, with the test files from the staging merges. Set PREFIX to the rebuilt local compiler installation, MCLI to the native media test client, and SLIME and Z03_SLIMEC to the seed and stage-two compilers.
+
+```sh
+python3 -B tools/toolchain/tests/review_mixed_objects.py "$PREFIX"
+python3 -B tools/toolchain/tests/installed.py "$PREFIX" -v
+python3 -B compiler/tests/generic_receivers.py -v
+"$SLIME" run compiler/tests/review_jan_nested_receiver.slime --no-record
+"$Z03_SLIMEC" run compiler/tests/review_jan_nested_receiver.slime
+"$Z03_SLIMEC" build compiler/tests/review_jan_nested_receiver.slime --rt compiler/rt/slime_selfhost_rt.c -o target/receiver
+target/receiver
+python3 -B packages/media/tests/test_review_avif_edges.py "$MCLI"
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_jan_series.py
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_series_docs_only.py
+```

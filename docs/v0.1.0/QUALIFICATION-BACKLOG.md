@@ -6,7 +6,7 @@
 
 [Staging evidence and reproduction](evidence/orders/Q10/january-progress.md) · [Current status](HANDOFF.md)
 
-Keep all five original gaps below open. Three additional provisional orders contain missing functionality. S04 needs compact continuations for the remaining wait shapes. S05 needs a maintained protected QUIC transport and interoperable HTTP/3. P07 requires a bundled C compiler. The owner approved adding locked QUIC/TLS libraries and preparing a local companion Clang bundle with license notices. The native HTTP/3 transport is staged. Safe Slime and cross-engine support remain open.
+Keep all five original gaps below open. Three additional provisional orders contain missing functionality. S04 needs compact continuations for the remaining wait shapes. S05 needs safe Slime access to protected HTTP/3. P07 needs platform coverage for its compiler bundle. The owner approved adding locked QUIC/TLS libraries and preparing a local companion Clang bundle with license notices. The native HTTP/3 transport is staged. Safe Slime and cross-engine support remain open.
 
 The following measurements guide optimization. They do not waive the 2% time and 1% size limits for guarded programs. Compare guarded artifacts with the last qualified build on a quiet host.
 
@@ -16,6 +16,8 @@ The following measurements guide optimization. They do not waive the 2% time and
 
 - The development migrator went from 9,770,096 to 10,089,552 bytes. The optimized port tool went from 1,451,088 to 1,544,176 to 1,582,992 bytes.
 - Later self-hosted binaries measured 509,080 then 526,360 bytes. Opus decoding grew the media development client to 2,100,376 bytes. The JIT development archive measured 14,402,272 bytes after direct lock support. The separate debug HTTP/3 echo example was 11,255,440 bytes.
+
+- At 4811b083 the self-hosted binary measured 544,488 bytes and the AV1 development client 2,252,584 bytes. A macOS rehearsal measured a 15,364,492-byte core and a separate 90,933,475-byte Clang archive before two subsequent fixes. Rebuild both together for qualification. The Apple SDK, direct ABI parity and other host platforms remain open.
 
 ## December 31 history
 
