@@ -1047,7 +1047,8 @@ impl<'a> MirLowerCtx<'a> {
             (Place::local(tmp), &b_ty)
         };
         let idx = self.field_idx_for_ty(&bty_chk, field).unwrap_or(0) as u32;
-        Operand::Copy(vectors::lane(place, eff_ty, idx, bc, span))
+        let field = vectors::lane(place, eff_ty, idx, bc, span);
+        self.read_place_op(&bc.func, field)
     }
 
     pub(crate) fn lower_index_expr(

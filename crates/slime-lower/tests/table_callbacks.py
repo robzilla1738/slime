@@ -78,6 +78,26 @@ class TableCallbacks(unittest.TestCase):
             visits * 100 + t.get(b).unwrap().n * 10 + t.get(c).unwrap().n
         """, 346)
 
+    def test_id_after_reuse_and_compaction(self):
+        self.exercise("""
+            let stale = t.insert(Row { n: 1, flag: true })
+            let first = t.insert(Row { n: 2, flag: true })
+            let middle = t.insert(Row { n: 3, flag: true })
+            let _ = t.remove(stale)
+            let reused = t.insert(Row { n: 4, flag: true })
+            let mut foreign: table<Row> = table.new()
+            let other = foreign.insert(Row { n: 1, flag: true })
+            let mut trace = 0i32
+            t.retain_id_mut(|id, mut row| {
+                if id == stale || id == other { return false }
+                if id == middle { row.n += 5 }
+                trace = 10 * trace + row.n
+                id != first
+            })
+            if t.len() != 2usize || t.get(first).is_some() { return 0 }
+            trace + t.get(middle).unwrap().n + t.get(reused).unwrap().n
+        """, 296)
+
     def test_clear_owned_rows(self):
         self.exercise("""
             let mut lines: table<Line> = table.new()

@@ -210,21 +210,28 @@ pub(crate) fn verify_stmt(
             extra_args,
             span,
         } => {
-            let elem_ty = match check_table_place(module, func, table, true) {
-                Ok((_, et)) => et,
+            let (etid, elem_ty) = match check_table_place(module, func, table, true) {
+                Ok(pair) => pair,
                 Err(m) => {
                     diags.push(err("E_TABLE_OP", m, *span));
                     return;
                 }
             };
+            let mut fixed = Vec::with_capacity(2);
+            if let Some(id) = module.functions.get(callback.index()).and_then(Function::retain_handle) {
+                if module.tables.get(id.index()).is_none_or(|def| def.elem_type != etid)
+                    || module.table_types[etid.index()].buffer.is_some()
+                {
+                    diags.push(err("E_WRONG_TABLE_HANDLE", "retain callback ID does not match this table".into(), *span));
+                }
+                fixed.push(Type::Handle(id));
+            }
+            fixed.push(Type::Ref { mutable: true, inner: Box::new(elem_ty) });
             verify_table_callback(
                 module,
                 func,
                 *callback,
-                &[Type::Ref {
-                    mutable: true,
-                    inner: Box::new(elem_ty),
-                }],
+                &fixed,
                 extra_args,
                 &Type::Bool,
                 "TableRetainMut",
