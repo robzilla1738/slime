@@ -1,4 +1,4 @@
-//! Zero-dependency HTTP/1.1, RFC 9113 HTTP/2 + RFC 7541 HPACK, RFC 6455 WebSocket,
+//! HTTP/1.1, RFC 9113 HTTP/2 + RFC 7541 HPACK, RFC 6455 WebSocket,
 //! and interface-hash-checked capability RPC engine (`Http.serve` / `Cap.Remote`).
 
 #![forbid(unsafe_code)]
@@ -6,6 +6,8 @@
 
 extern crate alloc;
 
+#[cfg(all(feature = "secure-h3", not(target_arch = "wasm32")))]
+pub mod secure_h3;
 pub mod crypto;
 #[cfg(feature = "std")]
 pub mod hpack;
