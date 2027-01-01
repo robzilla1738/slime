@@ -61,3 +61,11 @@ class CandidateBindingTests(unittest.TestCase):
 
     def test_pinned_audit_rejects_unrelated_source_history(self):
         self.assertTrue(MOD.check_source(REPO, MOD.LEDGER_SHA))
+
+    def test_conflicting_publication_flag(self):
+        self.evidence += "\n- **Publication authorized:** true\n"
+        self.reject("Publication authorized")
+
+    def test_conflicting_source_pin(self):
+        self.evidence += f"\n- **Candidate base revision:** `{MOD.LEDGER_SHA}`\n"
+        self.reject("Candidate base revision")
