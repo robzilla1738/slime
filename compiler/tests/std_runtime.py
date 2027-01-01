@@ -1,0 +1,65 @@
+"""Independent numerical controls and standard library execution checks."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import generic_calls
+
+
+class Runtime(unittest.TestCase):
+    compare = generic_calls.GenericCalls.compare
+
+    def test_checked_control(self):
+        self.compare("pub fn main() { println(247u32.to_u8().to_u32()) }", "247\n")
+
+    def test_byte_methods(self):
+        self.compare("""
+            pub fn main() {
+                println((-258i32).wrap_u8().to_u32())
+                println(257u64.wrap_u8().to_u32())
+                println(511u32.clamp_u8().to_u32())
+                println((-77i64).clamp_u8().to_u32())
+                println((-767.125f64).wrap_u8().to_u32())
+                println(257.75f32.wrap_u8().to_u32())
+                println(254.875f64.clamp_u8().to_u32())
+                println(4294967296.25f64.clamp_u8().to_u32())
+            }
+        """, "254\n1\n255\n0\n1\n1\n254\n255\n")
+
+    def vm_test(self, file, wanted):
+        for key in ("SLIME", "Z03_SLIMEC"):
+            with self.subTest(compiler=key, file=file):
+                run = subprocess.run([os.environ[key], "test", file, "--json", "--no-record"],
+                                     capture_output=True, text=True, timeout=15)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                data = json.loads(run.stdout)
+                self.assertEqual(data["passed"], wanted)
+                self.assertEqual(data["failed"], 0)
+
+    def test_aggregate_payload_comparison(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            src = Path(work) / "comparisons.slime"
+            src.write_text("""
+                test "alternatives and fields" {
+                    let a: Option<i32> = Some(42)
+                    let b: Option<i32> = Some(41)
+                    let c: Option<i32> = None
+                    assert a == Some(42)
+                    assert b != a
+                    assert c != b
+                    let x: Result<Option<i32>, i32> = Ok(a)
+                    let y: Result<Option<i32>, i32> = Ok(b)
+                    let z: Result<Option<i32>, i32> = Err(42)
+                    assert x != y
+                    assert x != z
+                    assert x == Ok(Some(42))
+                }
+            """)
+            self.vm_test(src, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
