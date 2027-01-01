@@ -685,28 +685,56 @@ fn vector_storage(mut locals: Vec<Val>, lid: usize, op: str, arg: Val, other: Va
     (true, result, String.new())
 }
 
-// The range occupies constant space regardless of its length. Difference
-// arithmetic on unsigned bits also handles signed ranges crossing zero.
-fn range_count(r: Val) -> (bool, u64) {
-    let first = r.kids[0usize].i
-    let last = r.kids[1usize].i
-    if match r.kids[0usize].kind { .UInt => unsigned_bits(first) > unsigned_bits(last), _ => first > last } {
-        return (true, 0u64)
+fn range_bits(value: Val) -> u128 {
+    if value.i < 0i64 && match value.kind { .Int => true, _ => false } {
+        return 340282366920938463463374607431768211455u128 - (~value.i).to_u128()
     }
-    let distance = unsigned_bits(last).wrapping_sub(unsigned_bits(first))
-    if !r.b { return (true, distance) }
-    if distance == 18446744073709551615u64 { return (false, 0u64) }
-    (true, distance + 1u64)
+    unsigned_value(value)
 }
 
-fn range_at(r: Val, index: u64) -> (bool, Val, String) {
-    let (ok, len) = range_count(r)
-    if !ok || index >= len { return (false, val_unit(), String.from("range index out of bounds")) }
-    let pos = if r.c == 1u32 { len - 1u64 - index } else { index }
-    let n = unsigned_bits(r.kids[0usize].i).wrapping_add(pos)
-    let mut value = val_uint(n)
-    value.kind = r.kids[0usize].kind
-    (true, value, String.new())
+// Keep the number of remaining advances, not a count. Even an inclusive
+// range spanning every u64 then fits in a word. The two raw operands
+// remain available to the index/slice instructions.
+fn range_value(take first: Val, take end: Val, inclusive: bool) -> Val {
+    let mut r = val_agg("#range")
+    let low = range_bits(first)
+    let high = range_bits(end)
+    let before = match first.kind { .Int => first.i < end.i, _ => low < high }
+    let active = before || (inclusive && low == high)
+    let delta = high.wrapping_sub(low)
+    r.b = inclusive
+    r.c = if active { 1u32 } else { 0u32 }
+    r.kids.push(take first)
+    r.kids.push(take end)
+    r.kids.push(val_wide(1u128))
+    r.kids.push(val_wide(if active && !inclusive { delta - 1u128 } else { delta }))
+    r
+}
+
+fn range_at(r: Val, index: u128) -> (bool, Val, String) {
+    if r.c == 0u32 || index > r.kids[3usize].wide {
+        return (false, val_unit(), String.from("range index out of bounds"))
+    }
+    let distance = index.wrapping_mul(r.kids[2usize].wide)
+    let bits = range_bits(r.kids[0usize]).wrapping_add(distance)
+    if match r.kids[0usize].kind { .Wide => true, _ => false } {
+        return (true, val_wide(bits), String.new())
+    }
+    let mut result = val_uint((bits & 18446744073709551615u128).to_u64())
+    result.kind = r.kids[0usize].kind
+    (true, result, String.new())
+}
+
+fn advance_range(mut r: Val) -> (bool, Val, String) {
+    let current = clone_val(r.kids[0usize])
+    let remaining = r.kids[3usize].wide
+    if remaining == 0u128 { r.c = 0u32 }
+    else {
+        let (_, next, _) = range_at(r, 1u128)
+        r.kids[0usize] = next
+        r.kids[3usize] = val_wide(remaining - 1u128)
+    }
+    (true, current, String.new())
 }
 
 // Collection keys use structural equality. Include lengths and variant
@@ -991,6 +1019,9 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
     if ol == 0u32 { return (false, val_unit(), vm_err("VM method call without receiver", mname)) }
     if match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } {
         let lid = m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()
+        if mname == "#range_take" && lid < locals.len() && locals[lid].s == "#range" {
+            return advance_range(mut locals[lid])
+        }
         if lid < locals.len() && (collection(locals[lid]) || locals[lid].table.arena != 0u32) {
             let key = if ol > 1u32 { eval_op(m, fi, os + 1u32, locals.as_slice()) } else { val_unit() }
             let item = if ol > 2u32 { eval_op(m, fi, os + 2u32, locals.as_slice()) } else { val_unit() }
@@ -1003,15 +1034,34 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
     }
     let recv = eval_op(m, fi, os, locals.as_slice())
     if recv.s == "#range" && match recv.kind { .Agg => true, _ => false } {
+        let remaining = recv.kids[3usize].wide
+        let stride = recv.kids[2usize].wide
+        if mname == "#range_more" { return (true, val_bool(recv.c != 0u32), String.new()) }
         if mname == "rev" {
             let mut reversed = recv
-            reversed.c = 1u32 - reversed.c
+            if reversed.c != 0u32 {
+                let (_, last, _) = range_at(reversed, remaining)
+                reversed.kids[0usize] = last
+                reversed.kids[2usize] = val_wide(0u128.wrapping_sub(stride))
+            }
             return (true, reversed, String.new())
         }
-        if mname == "len" || mname == "is_empty" {
-            let (ok, len) = range_count(recv)
-            if !ok { return (false, val_unit(), String.from("range too long")) }
-            return (true, if mname == "len" { val_uint(len) } else { val_bool(len == 0u64) }, String.new())
+        if mname == "step_by" && ol == 2u32 {
+            let step = eval_op(m, fi, os + 1u32, locals.as_slice())
+            let amount = unsigned_value(step)
+            if amount == 0u128 || (step.i < 0i64 && match step.kind { .Int => true, _ => false }) {
+                return (false, val_unit(), String.from("INVALID_REFINEMENT"))
+            }
+            let mut stepped = recv
+            stepped.kids[2usize] = val_wide(stride.wrapping_mul(amount))
+            stepped.kids[3usize] = val_wide(remaining / amount)
+            return (true, stepped, String.new())
+        }
+        if mname == "is_empty" { return (true, val_bool(recv.c == 0u32), String.new()) }
+        if mname == "len" {
+            if recv.c == 0u32 { return (true, val_uint(0u64), String.new()) }
+            if remaining >= 18446744073709551615u128 { return (false, val_unit(), String.from("range too long")) }
+            return (true, val_uint(remaining.to_u64() + 1u64), String.new())
         }
     }
     if match recv.kind { .Str => true, _ => false } {
@@ -1514,6 +1564,7 @@ fn sync_environments(depth: u32, mut locals: Vec<Val>, mut env: Vec<Environment>
 // Arena identities belong to a whole run, including nested calls. Row
 // memory is owned by the table value and is dropped with the value.
 struct Runtime {
+    diagnostics: Vec<String>,
     env: Vec<Environment>,
     last_arena: u32,
 }
@@ -1811,11 +1862,9 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                             out_v = agg
                         }
                         .Range => {
-                            let mut r = val_agg("#range")
-                            r.b = oc == 1u32
-                            r.kids.push(eval_op(m, fi, os, locals.as_slice()))
-                            r.kids.push(eval_op(m, fi, os + 1u32, locals.as_slice()))
-                            out_v = r
+                            let first = eval_op(m, fi, os, locals.as_slice())
+                            let end = eval_op(m, fi, os + 1u32, locals.as_slice())
+                            out_v = range_value(take first, take end, oc == 1u32)
                         }
                         .StructLit => {
                             let sn = m.funcs[fi].rvals[rvi].name.clone()
@@ -1912,7 +1961,7 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                         if row == 0u32 { return (false, val_unit(), String.from("index out of bounds")) }
                                         out_v = clone_val(base.kids[row.to_usize() - 1usize].kids[1usize])
                                     } else if base.s == "#range" {
-                                        let (ok, item, error) = range_at(base, unsigned_bits(idx.i))
+                                        let (ok, item, error) = range_at(base, unsigned_value(idx))
                                         if !ok { return (false, val_unit(), error) }
                                         out_v = item
                                     } else if idx.s == "#range" && match idx.kind { .Agg => true, _ => false } {
@@ -1973,7 +2022,9 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                 cargs.push(eval_op(m, fi, os + ai, locals.as_slice()))
                                 ai += 1u32
                             }
-                            if cname == "println" {
+                            if cname == "Console.eprintln" {
+                                runtime.diagnostics.push(cargs[0usize].s.clone())
+                            } else if cname == "println" {
                                 if cargs.len() > 0usize {
                                     let line = val_to_string(clone_val(cargs[0usize]))
                                     stdout.push_str(line.as_str())
@@ -2145,18 +2196,21 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
 
 pub fn run_test(m: MirModule, fi: usize, mut args: Vec<Val>) -> VmResult {
     let mut stdout = String.new()
-    let mut runtime = Runtime { env: Vec.new(), last_arena: 0u32 }
+    let mut runtime = Runtime { diagnostics: Vec.new(), env: Vec.new(), last_arena: 0u32 }
     let (ok, _, error) = exec_func(m, fi, mut args, mut stdout, 0u32, mut runtime)
     VmResult { ok: ok, ret: 0i64, stdout: stdout, error: error }
 }
 
-pub fn run_mir_main(m: MirModule) -> VmResult {
+pub fn run_mir_main(m: MirModule) -> VmResult uses { Console } {
     match find_func(m, "crate.main", "crate") {
         Some(fi) => {
             let mut stdout = String.new()
             let mut empty: Vec<Val> = Vec.new()
-            let mut runtime = Runtime { env: Vec.new(), last_arena: 0u32 }
+            let mut runtime = Runtime { diagnostics: Vec.new(), env: Vec.new(), last_arena: 0u32 }
             let (ok, rv, err) = exec_func(m, fi, mut empty, mut stdout, 0u32, mut runtime)
+            for i in 0usize..runtime.diagnostics.len() {
+                Console.eprintln(runtime.diagnostics[i].as_str())
+            }
             if ok && m.funcs[fi].ret_ty != "()" {
                 let line = val_to_string(clone_val(rv))
                 stdout.push_str(line.as_str())

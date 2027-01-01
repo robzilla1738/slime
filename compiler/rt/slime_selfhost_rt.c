@@ -486,6 +486,43 @@ SLIME_MATRIX(slime_mat4, slime_vec4, 4)
  * Keep both limbs through checked casts and shifts. */
 typedef unsigned __int128 slime_u128;
 
+/* Count advances after the first element. A full inclusive domain still
+ * fits in one unsigned word. Traversal wraps only in the unsigned ring. */
+typedef struct {
+    slime_u128 first, stride, advances;
+    bool nonempty;
+} slime_range;
+
+static inline slime_range slime_range_new(slime_u128 first, slime_u128 end,
+                                          bool inclusive, bool nonempty) {
+    return (slime_range){first, 1, nonempty ? end - first - !inclusive : 0, nonempty};
+}
+static inline slime_range slime_range_reverse(slime_range value) {
+    value.first += value.stride * value.advances;
+    value.stride = 0 - value.stride;
+    return value;
+}
+static inline slime_range slime_range_step(slime_range value, slime_u128 step) {
+    if (!step) slime_trap("INVALID_REFINEMENT");
+    value.advances /= step;
+    value.stride *= step;
+    return value;
+}
+static inline slime_u128 slime_range_next(slime_range *value) {
+    slime_u128 first = value->first;
+    if (!value->advances) value->nonempty = false;
+    else {
+        value->first += value->stride;
+        --value->advances;
+    }
+    return first;
+}
+static inline int64_t slime_range_signed(slime_range *value) {
+    uint64_t bits = (uint64_t)slime_range_next(value);
+    return bits <= INT64_MAX ? (int64_t)bits : -1 - (int64_t)(UINT64_MAX - bits);
+}
+
+
 /* The overflow intrinsics store the low bits even when the exact result
  * is out of range. Wrapping consumes those bits, checked consumes the flag
  * and saturating selects a bound by the sign of the exact result. */

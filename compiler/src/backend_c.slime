@@ -211,6 +211,7 @@ fn is_ordered(ty: str) -> bool {
 }
 
 fn c_ty(t: str) -> String {
+    if t.starts_with("Range<") { return String.from("slime_range") }
     if is_ordered(t) { return String.from("slime_order") }
     if t == "TableStats" { return String.from("slime_table_stats") }
     if t.starts_with("table<") { return String.from("slime_table") }
@@ -263,6 +264,7 @@ fn c_ty(t: str) -> String {
 }
 
 fn register_ty(mut reg: GenReg, t: str) {
+    if t.starts_with("Range<") { return }
     if is_ordered(t) {
         let args = split_top_comma(generic_inner(t))
         let mut i = 0usize
@@ -1210,6 +1212,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str())
         }
     }
+    if checked.starts_with("Range<") { return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str()) }
     if is_float_vector(checked.as_str()) || matrix_width(checked.as_str()) > 0usize { return checked }
     if checked == "f32" {
         if match ast.exprs[eu].kind { .Field => true, .MethodCall => true, .Call => true, .Float => true, _ => false } {
@@ -1682,6 +1685,27 @@ fn emit_for(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32) -> String {
         return String.from("0")
     }
     let coll_ty = infer_ty(prog, ast, cg, ea, "unknown")
+    if coll_ty.starts_with("Range<") {
+        let value = emit_expr(prog, ast, mut cg, ea, coll_ty.as_str())
+        let state = save_value(mut cg, coll_ty.as_str(), value.as_str())
+        let et = generic_inner(coll_ty.as_str())
+        let mut header = String.from("  while (")
+        header.push_str(state.as_str()); header.push_str(".nonempty) {\n")
+        emit_stmt(mut cg, header.as_str())
+        let mut next = String.from("(")
+        next.push_str(c_ty(et).as_str()); next.push_str(")")
+        next.push_str(if et.starts_with("i") { "slime_range_signed(&" } else { "slime_range_next(&" })
+        next.push_str(state.as_str()); next.push_str(")")
+        let elem = save_value(mut cg, et, next.as_str())
+        cg.depth += 1u32
+        let depth = cg.depth
+        emit_pat_binds(prog, ast, mut cg, pat, elem.as_str(), et)
+        emit_loop_body(prog, ast, mut cg, eb, ast.exprs[eu].text.as_str())
+        pop_vars(mut cg, depth)
+        cg.depth -= 1u32
+        emit_stmt(mut cg, "  }\n")
+        return String.from("0")
+    }
     if is_ordered(coll_ty.as_str()) { return emit_ordered_for(prog, ast, mut cg, eu, coll_ty.as_str()) }
     if coll_ty.starts_with("table<") {
         return emit_table_for(prog, ast, mut cg, eu, coll_ty.as_str())
@@ -2930,6 +2954,20 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
         }
         .Float => c_float_lit(etext.as_str(), esuf.as_str() == "f32" || (esuf.len() == 0usize && expected == "f32")),
         .Bool => if ebool { String.from("true") } else { String.from("false") },
+        .Range => {
+            let ty = infer_ty(prog, ast, cg, eid, expected)
+            let element = generic_inner(ty.as_str())
+            let a = emit_expr(prog, ast, mut cg, ea, element)
+            let first = save_value(mut cg, element, a.as_str())
+            let b = emit_expr(prog, ast, mut cg, eb, element)
+            let end = save_value(mut cg, element, b.as_str())
+            let mut out = String.from("slime_range_new(")
+            out.push_str(first.as_str()); out.push_str(", "); out.push_str(end.as_str())
+            out.push_str(if ebool { ", true, " } else { ", false, " })
+            out.push_str(first.as_str()); out.push_str(if ebool { " <= " } else { " < " })
+            out.push_str(end.as_str()); out.push_str(")")
+            out
+        },
         .Str => c_str_lit(etext.as_str()),
         .RawStr => c_str_lit(etext.as_str()),
         .Char => {
@@ -4677,6 +4715,22 @@ fn emit_table_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, sourc
 
 fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str, els: u32, ell: u32, expected: str) -> String {
     let bt = infer_ty(prog, ast, cg, ea, "unknown")
+    if bt.starts_with("Range<") && (m == "rev" || m == "step_by") {
+        let value = emit_expr(prog, ast, mut cg, ea, bt.as_str())
+        let range = save_value(mut cg, bt.as_str(), value.as_str())
+        let mut out = String.from(if m == "rev" { "slime_range_reverse(" } else { "slime_range_step(" })
+        out.push_str(range.as_str())
+        if m == "step_by" {
+            let arg = ast.call_args[els.to_usize()].value
+            let ty = infer_ty(prog, ast, cg, arg, "i32")
+            let expr = emit_expr(prog, ast, mut cg, arg, ty.as_str())
+            let step = save_value(mut cg, ty.as_str(), expr.as_str())
+            out.push_str(", "); out.push_str(step.as_str()); out.push_str(" > 0 ? ")
+            out.push_str(step.as_str()); out.push_str(" : 0")
+        }
+        out.push_str(")")
+        return out
+    }
     if (m == "identity" || m == "from_cols") && match ast.exprs[ea.to_usize()].kind { .Path => true, _ => false } {
         let ty = ast.exprs[ea.to_usize()].text.clone()
         if matrix_width(ty.as_str()) > 0usize {
