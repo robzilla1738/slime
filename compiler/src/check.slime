@@ -2182,6 +2182,18 @@ fn propagated_type(ast: Ast, ctx: CheckCtx, eid: u32, expected: str, inferred: s
     out
 }
 
+fn check_sum_join(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, left: str, right: str, eid: u32) {
+    if (left.starts_with("Result<") || left.starts_with("Option<")) &&
+       (right.starts_with("Result<") || right.starts_with("Option<")) &&
+       !tys_compatible(prog, left, right) {
+        let mut msg = String.from("incompatible payloads: expected ")
+        msg.push_str(left)
+        msg.push_str(", found ")
+        msg.push_str(right)
+        ctx.diags.push(diag_new("E0301", msg.as_str(), ast.exprs[eid.to_usize()].start, ast.exprs[eid.to_usize()].end))
+    }
+}
+
 // A partially known return type (for example Result<unknown, E>)
 // constrains one branch while the other supplies the missing payload.
 // Retain the outer shape and every already-resolved type argument.
@@ -2415,6 +2427,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                             ty.push_str(arg_tys[0usize].as_str())
                             if fn_name == "Ok" { ty.push_str(",unknown") }
                             ty.push_str(">")
+                            check_sum_join(prog, ast, mut ctx, expected, ty.as_str(), eid)
                             ty = complete_type(expected, ty.as_str())
                         }
                     } else {
@@ -2985,6 +2998,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             pop_scope(mut ctx)
             if ec != NO_NODE {
                 let et = check_expr(prog, ast, mut ctx, ec, expected)
+                check_sum_join(prog, ast, mut ctx, tt.as_str(), et.as_str(), ec)
                 if (tt == "float" && is_float_ty(et.as_str())) || (tt == "int" && is_int_ty(et.as_str())) {
                     set_expr_ty(mut ctx, eb, et.as_str())
                     if match ast.exprs[eb.to_usize()].kind { .Block => true, _ => false } {
@@ -3010,6 +3024,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 bind_pat(prog, ast, mut ctx, ap, st.as_str(), false)
                 if ag != NO_NODE { let _ = check_expr(prog, ast, mut ctx, ag, "bool") }
                 let bt = check_expr(prog, ast, mut ctx, ab, arm_ty.as_str())
+                check_sum_join(prog, ast, mut ctx, arm_ty.as_str(), bt.as_str(), ab)
                 check_lifetime(ast, mut ctx, ab)
                 if arm_ty.contains("unknown") && bt.as_str() != "never" {
                     arm_ty = complete_type(arm_ty.as_str(), bt.as_str())
