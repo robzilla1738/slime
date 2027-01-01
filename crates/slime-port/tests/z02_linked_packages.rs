@@ -5176,3 +5176,31 @@ test "named success and error fields retain their nested values" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_nested_policy() {
+    let source = r#"namespace nested_policy
+@derive(Copy)
+pub struct Rule { policy:Rule.Policy }
+@derive(Copy)
+pub enum Rule.Policy { None, Flag(u64) }
+pub fn value(input:Rule)->u64{
+    match input.policy { .Flag(n)=>n, .None=>0u64 }
+}
+test "nested enum paths are distinct from top-level Option" {
+    assert value(Rule {policy: Rule.Policy.Flag(9u64)})==9u64
+    assert value(Rule {policy: .None})==0u64
+}
+"#;
+    let dir = source_tree(
+        "nested_policy",
+        &[
+            ("package.blood", "Package { name: \"nested_policy\", caps: [] }\n"),
+            ("nested_policy.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
