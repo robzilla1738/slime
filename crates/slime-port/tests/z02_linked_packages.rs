@@ -627,3 +627,34 @@ func TestTable(t *testing.T) {
     assert_eq!(run.tests_failed, 1, "{run:?}");
     assert!(run.summary.contains("table mismatch"), "{run:?}");
 }
+
+#[test]
+fn go_owned_simple_case_mapping_preserves_unicode_and_file_local_aliases() {
+    let dir = source_tree(
+        "mapped",
+        &[
+            ("go.mod", "module example.org/mapped\ngo 1.21\n"),
+            (
+                "lower.go",
+                r#"package mapped
+import text "strings"
+func Fold(s string) string { return text.ToLower(s) }
+"#,
+            ),
+            (
+                "lower_test.go",
+                r#"package mapped
+import "testing"
+import text "unicode"
+func TestUnicode(t *testing.T) {
+    if Fold("AİΣKGÖ") != "aiσkgö" { t.Fatal("simple Unicode mapping") }
+    if Fold("\xC3\x89\u00C5\U00010400") != "éå𐐨" { t.Fatal("escaped text") }
+    if text.MaxASCII != 127 { t.Fatal("ASCII boundary") }
+}
+"#,
+            ),
+        ],
+    );
+    run(&dir, "go", &["test", "-count=1", "."]);
+    check(SourceLang::Go, &dir, 2, 1, 1);
+}
