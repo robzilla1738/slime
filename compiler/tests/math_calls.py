@@ -5,11 +5,11 @@ import subprocess
 import tempfile
 import unittest
 
-from generic_calls import GenericCalls as _Calls
+import generic_calls
 
 
 class MathCalls(unittest.TestCase):
-    compare = _Calls.compare
+    compare = generic_calls.GenericCalls.compare
 
     def test_control(self):
         self.compare("fn main() { let a = 1.0f64; let b = a; println(a == b) }", "true\n")
@@ -48,10 +48,28 @@ class MathCalls(unittest.TestCase):
                 body.append(f"println({fn}({values}) == {float(result)}{width})")
             self.compare("fn main() {\n" + "\n".join(body) + "\n}", "true\n" * len(cases))
 
+    def test_vector_reduction(self):
+        with tempfile.TemporaryDirectory(dir=".") as temp:
+            path = Path(temp) / "main.slime"
+            path.write_text("""
+                fn length(x: vec3) -> f32 {
+                    let d = dot(x, x) + 0.01
+                    sqrt(d) * 2.0f32
+                }
+                fn main() {}
+            """)
+            for tool in ("SLIME", "Z03_SLIMEC"):
+                with self.subTest(tool=tool):
+                    result = subprocess.run([os.environ[tool], "check", path], text=True,
+                                            capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_invalid(self):
         with tempfile.TemporaryDirectory(dir=".") as temp:
             path = Path(temp) / "main.slime"
             for call, code in (("cos(2i32)", "E0301"), ("pow(1.0f32, 2.0f64)", "E0301"),
+                               ("dot(vec2(0.0, 0.0), vec3(0.0, 0.0, 0.0))", "E0301"),
+                               ("dot(1.0, 1.0)", "E0301"), ("dot()", "E0309"),
                                ("sin()", "E0309"), ("hypot(3.0f64)", "E0309")):
                 path.write_text("fn main() { println(" + call + ") }")
                 for tool in ("SLIME", "Z03_SLIMEC"):
@@ -62,6 +80,5 @@ class MathCalls(unittest.TestCase):
                         self.assertIn(code, p.stdout + p.stderr)
 
 
-del _Calls
 if __name__ == "__main__":
     unittest.main()
