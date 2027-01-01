@@ -4518,3 +4518,48 @@ test "borrowed data outlives sibling writes through a private helper" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_early_visitor() {
+    let source = r#"namespace early_visitor
+@derive(Copy)
+pub struct Empty {}
+@derive(Copy)
+pub struct Stop {pub n:u64}
+@inline
+pub fn each(row:[u64], visit:(u64)->()) fails { Empty } {
+    if row.len==0 {fail Empty {}}
+    for x in row {visit(x)}
+}
+pub fn stop_on_four(row:[u64]) fails {Empty, Stop} {
+    let count:u64=0
+    each(row) {x =>
+        count+=1
+        if x==4u64 {fail Stop {n:count}}
+        if x==0u64 {fail Empty {}}
+    }?
+}
+test "visitor fails before reading later entries and preserves the payload" {
+    let row=[8u64,4u64,0u64]
+    let index:u64=try {stop_on_four(row)?;0u64} catch {
+        Stop {n}=>n,
+        e=>fail e,
+    }
+    assert index==2u64
+    let visits:u64=0
+    each(row) {x => visits+=x }?
+    assert visits==12u64
+}
+"#;
+    let dir = source_tree(
+        "early_visitor",
+        &[
+            ("package.blood", "Package { name: \"early_visitor\", caps: [] }\n"),
+            ("early_visitor.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
