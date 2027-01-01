@@ -633,17 +633,21 @@ impl<'a> MirLowerCtx<'a> {
     }
 }
 
+fn record_write_target(target: &HirExpr, out: &mut Vec<HirLocal>) {
+    if let HirExprKind::Index { base, .. } = &target.kind {
+        if let HirExprKind::Path { res: Resolution::Local(lid), .. } = &base.kind {
+            if !out.contains(lid) {
+                out.push(*lid);
+            }
+        }
+    }
+}
+
 fn collect_disjoint_write_targets_block(block: &HirBlock, out: &mut Vec<HirLocal>) {
     for stmt in &block.stmts {
         match &stmt.kind {
             HirStmtKind::Assign { target, value, .. } => {
-                if let HirExprKind::Index { base, .. } = &target.kind {
-                    if let HirExprKind::Path { res: Resolution::Local(lid), .. } = &base.kind {
-                        if !out.contains(lid) {
-                            out.push(*lid);
-                        }
-                    }
-                }
+                record_write_target(target, out);
                 collect_disjoint_write_targets_expr(value, out);
             }
             HirStmtKind::Let { init, else_branch, .. } => {
@@ -720,15 +724,12 @@ fn collect_disjoint_write_targets_expr(expr: &HirExpr, out: &mut Vec<HirLocal>) 
             collect_disjoint_write_targets_expr(lhs, out);
             collect_disjoint_write_targets_expr(rhs, out);
         }
-        HirExprKind::Call { callee, args, .. } => {
-            collect_disjoint_write_targets_expr(callee, out);
-            for a in args {
-                collect_disjoint_write_targets_expr(&a.value, out);
-            }
-        }
-        HirExprKind::MethodCall { base, args, .. } => {
+        HirExprKind::Call { callee: base, args, .. } | HirExprKind::MethodCall { base, args, .. } => {
             collect_disjoint_write_targets_expr(base, out);
             for a in args {
+                if a.mode == slime_syntax::ast::ArgMode::Mut {
+                    record_write_target(&a.value, out);
+                }
                 collect_disjoint_write_targets_expr(&a.value, out);
             }
         }
