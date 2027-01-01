@@ -49,7 +49,6 @@ pub struct ReceiverCall {
 /// longer needs a second, potentially different lookup in either backend.
 pub struct LiteralConstant {
     pub elements: Vec<LiteralConstant>,
-    pub site: usize,
     pub kind: ExprKind,
     pub base: IntBase,
     pub text: String,
@@ -82,6 +81,7 @@ pub struct CheckResult {
     pub lambdas: Vec<Lambda>,
     pub closure_ids: Vec<u32>,
     pub constants: Vec<LiteralConstant>,
+    pub constant_sites: Vec<(usize, usize)>,
     pub receivers: Vec<ReceiverCall>,
     pub instances: Instances,
     pub imported_calls: Vec<(usize, String)>,
@@ -200,6 +200,8 @@ struct CheckCtx {
     closure_ids: Vec<u32>,
     active_closures: Vec<usize>,
     constants: Vec<LiteralConstant>,
+    constant_sites: Vec<(usize, usize)>,
+    constant_origins: Vec<(usize, usize)>,
     receivers: Vec<ReceiverCall>,
     generic_calls: Vec<GenericCall>,
     imported_calls: Vec<(usize, String)>,
@@ -1611,25 +1613,54 @@ fn is_struct_name(prog: ResolvedProgram, name: str) -> bool {
     false
 }
 
-fn bind_constant(prog: ResolvedProgram, mi: usize, item: usize, mut ctx: CheckCtx, eu: usize) -> String {
-    match integer_binding(prog, mi, item) {
+// Record each declaration only once. A large literal table may appear in
+// many use sites, each of which still keeps its own checker identity.
+fn intern_literal(prog: ResolvedProgram, mi: usize, item: usize, mut ctx: CheckCtx, ty: str) -> Option<usize> {
+    for i in 0usize..ctx.constant_origins.len() {
+        if ctx.constant_origins[i].0 == mi && ctx.constant_origins[i].1 == item { return Some(i) }
+    }
+    let body = prog.mods[mi].ast.items[item].body
+    let literal = match integer_binding(prog, mi, item) {
         Some(index) => {
             let value = prog.integers[index].value
-            if ready(value) {
-                let mut digits = String.new()
-                digits.push_u64_dec(value.magnitude)
-                ctx.constants.push(LiteralConstant {
-                    elements: Vec.new(), site: ctx.ty_off + eu, kind: .Int, base: .Decimal,
-                    text: digits, scalar: 0u32, flag: false, negative: value.negative,
-                })
+            if !ready(value) { return None }
+            let mut digits = String.new()
+            digits.push_u64_dec(value.magnitude)
+            LiteralConstant {
+                elements: Vec.new(), kind: .Int, base: .Decimal,
+                text: digits, scalar: 0u32, flag: false, negative: value.negative,
             }
-            prog.integers[index].ty.clone()
         }
-        None => bind_literal(prog, mi, item, mut ctx, eu),
+        None => match constant_tree(prog, mi, prog.mods[mi].ast, body, ty) {
+            Some(value) => value,
+            None => {
+                if ty.starts_with("[") && body != NO_NODE && match prog.mods[mi].ast.exprs[body.to_usize()].kind { .Array => true, _ => false } {
+                    ctx.diags.push(diag_new("E0301", "invalid constant array elements or length",
+                        prog.mods[mi].ast.items[item].start, prog.mods[mi].ast.items[item].end))
+                }
+                return None
+            }
+        },
     }
+    let index = ctx.constants.len()
+    ctx.constant_origins.push((mi, item))
+    ctx.constants.push(take literal)
+    Some(index)
 }
 
-fn constant_tree(prog: ResolvedProgram, mi: usize, ast: Ast, body: u32, site: usize, ty: str) -> Option<LiteralConstant> {
+fn bind_constant(prog: ResolvedProgram, mi: usize, item: usize, mut ctx: CheckCtx, eu: usize) -> String {
+    let ty = match integer_binding(prog, mi, item) {
+        Some(index) => prog.integers[index].ty.clone(),
+        None => ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].ret_ty),
+    }
+    match intern_literal(prog, mi, item, mut ctx, ty.as_str()) {
+        Some(index) => ctx.constant_sites.push((ctx.ty_off + eu, index)),
+        None => {}
+    }
+    ty
+}
+
+fn constant_tree(prog: ResolvedProgram, mi: usize, ast: Ast, body: u32, ty: str) -> Option<LiteralConstant> {
     if body == NO_NODE { return None }
     let mut value = body.to_usize()
     if match ast.exprs[value].kind { .Array => true, _ => false } {
@@ -1649,10 +1680,10 @@ fn constant_tree(prog: ResolvedProgram, mi: usize, ast: Ast, body: u32, site: us
         let limit = if repeated { 1usize } else { ast.exprs[value].list_len.to_usize() }
         for i in 0usize..limit {
             let child = if repeated { ast.exprs[value].a } else { ast.expr_ids[start + i] }
-            entries.push(constant_tree(prog, mi, ast, child, site, elem.as_str())?)
+            entries.push(constant_tree(prog, mi, ast, child, elem.as_str())?)
         }
         return Some(LiteralConstant {
-            elements: entries, site: site, kind: .Array, base: .Decimal, text: count,
+            elements: entries, kind: .Array, base: .Decimal, text: count,
             scalar: 0u32, flag: repeated, negative: false,
         })
     }
@@ -1662,7 +1693,7 @@ fn constant_tree(prog: ResolvedProgram, mi: usize, ast: Ast, body: u32, site: us
         let mut digits = String.new()
         digits.push_u64_dec(n.magnitude)
         return Some(LiteralConstant {
-            elements: Vec.new(), site: site, kind: .Int, base: .Decimal, text: digits,
+            elements: Vec.new(), kind: .Int, base: .Decimal, text: digits,
             scalar: 0u32, flag: false, negative: n.negative,
         })
     }
@@ -1679,36 +1710,17 @@ fn constant_tree(prog: ResolvedProgram, mi: usize, ast: Ast, body: u32, site: us
     }
     if !compatible { return None }
     Some(LiteralConstant {
-        elements: Vec.new(), site: site, kind: kind, base: ast.exprs[value].base,
+        elements: Vec.new(), kind: kind, base: ast.exprs[value].base,
         text: ast.exprs[value].text.clone(), scalar: ast.exprs[value].u32_val,
         flag: ast.exprs[value].bool_val, negative: negative,
     })
 }
 
-fn bind_literal(prog: ResolvedProgram, mi: usize, item: usize, mut ctx: CheckCtx, eu: usize) -> String {
-    let ty = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].ret_ty)
-    let body = prog.mods[mi].ast.items[item].body
-    match constant_tree(prog, mi, prog.mods[mi].ast, body, ctx.ty_off + eu, ty.as_str()) {
-        Some(literal) => ctx.constants.push(take literal),
-        None => {
-            if ty.starts_with("[") && body != NO_NODE && match prog.mods[mi].ast.exprs[body.to_usize()].kind { .Array => true, _ => false } {
-                ctx.diags.push(diag_new("E0301", "invalid constant array elements or length",
-                    prog.mods[mi].ast.items[item].start, prog.mods[mi].ast.items[item].end))
-            }
-        }
-    }
-    ty
-}
-
 pub fn constant_at(checked: CheckResult, site: usize) -> Option<usize> {
-    constant_position(checked.constants.as_slice(), site)
-}
-
-fn constant_position(values: [LiteralConstant], site: usize) -> Option<usize> {
-    let mut i = values.len()
+    let mut i = checked.constant_sites.len()
     while i > 0usize {
         i -= 1usize
-        if values[i].site == site { return Some(i) }
+        if checked.constant_sites[i].0 == site { return Some(checked.constant_sites[i].1) }
     }
     None
 }
@@ -4002,7 +4014,7 @@ pub fn check_bodies(prog: ResolvedProgram) -> (CheckResult, Vec<GenericCall>) {
         exchanges: Vec.new(),
         origins: Vec.new(), forwards: Vec.new(), escaped: Vec.new(),
         lambdas: Vec.new(), closure_ids: Vec.new(), active_closures: Vec.new(),
-        constants: Vec.new(), receivers: Vec.new(), generic_calls: Vec.new(), imported_calls: Vec.new(), caller_mod: 0usize, caller_item: 0usize,
+        constants: Vec.new(), constant_sites: Vec.new(), constant_origins: Vec.new(), receivers: Vec.new(), generic_calls: Vec.new(), imported_calls: Vec.new(), caller_mod: 0usize, caller_item: 0usize,
         in_cleanup: false, cleanup_loops: Vec.new(),
         vars: Vec.new(), scope_depth: 0u32,
         cur_ret_ty: String.from("()"), cur_self_ty: String.new(), cur_mod: String.new(),
@@ -4029,6 +4041,12 @@ pub fn check_bodies(prog: ResolvedProgram) -> (CheckResult, Vec<GenericCall>) {
         while ti < prog.mods[mi].ast.top_items.len() {
             let iu = prog.mods[mi].ast.top_items[ti].to_usize()
             match prog.mods[mi].ast.items[iu].kind {
+                .Const => {
+                    let ty = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iu].ret_ty)
+                    if ty.starts_with("[") {
+                        let _ = intern_literal(prog, mi, iu, mut ctx, ty.as_str())
+                    }
+                }
                 .Enum => {
                     if prog.mods[mi].ast.items[iu].ty_params_len > 0u32 {
                         let mut vi = prog.mods[mi].ast.items[iu].fields_start.to_usize()
@@ -4101,5 +4119,5 @@ pub fn check_bodies(prog: ResolvedProgram) -> (CheckResult, Vec<GenericCall>) {
         li += 1usize
     }
     let instances = Instances { bodies: Vec.new(), calls: Vec.new() }
-    (CheckResult { table_sites: ctx.table_sites, table_widths: Vec.new(), exchanges: ctx.exchanges, lambdas: ctx.lambdas, closure_ids: ctx.closure_ids, constants: ctx.constants, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, view_sources: ctx.view_sources, module_calls: ctx.module_calls, mod_type_offsets: offsets }, ctx.generic_calls)
+    (CheckResult { table_sites: ctx.table_sites, table_widths: Vec.new(), exchanges: ctx.exchanges, lambdas: ctx.lambdas, closure_ids: ctx.closure_ids, constants: ctx.constants, constant_sites: ctx.constant_sites, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, view_sources: ctx.view_sources, module_calls: ctx.module_calls, mod_type_offsets: offsets }, ctx.generic_calls)
 }
