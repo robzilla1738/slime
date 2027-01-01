@@ -8,10 +8,13 @@ import tempfile
 from test_av1_quantized import run, sample
 
 
-def check(cli, folder, kind, speed, w, h):
+def check(cli, folder, kind, speed, w, h, *, split=False, tiled=False):
     path = folder / f"{kind}-{speed}-{w}.avif"
-    sample(kind, w, h).save(path, quality=48, speed=speed, codec="aom", subsampling="4:2:0",
-                            advanced={"enable-restoration": "1"})
+    image = sample(kind, w, h)
+    if split:
+        image.paste(sample("slime", w // 2, h), (0, 0))
+    image.save(path, quality=48, speed=speed, codec="aom", subsampling="4:2:0",
+               tile_cols=int(tiled), tile_rows=int(tiled), advanced={"enable-restoration": "1"})
     ff = ["ffmpeg", "-loglevel", "error", "-c:v", "libdav1d", "-i", str(path)]
     expected = subprocess.check_output(ff + ["-frames:v", "1", "-c:v", "rawvideo", "-f", "rawvideo", "-"])
     obu = path.with_suffix(".obu")
@@ -19,6 +22,10 @@ def check(cli, folder, kind, speed, w, h):
     trace = subprocess.run(["ffmpeg", "-i", obu, "-c:v", "copy", "-bsf:v", "trace_headers",
                             "-f", "null", "-"], text=True, capture_output=True, check=True)
     filters = set(map(int, re.findall(r"lr_type.* = (\d)", trace.stderr))) - {0}
+    if tiled:
+        for field in ("tile_cols_log2", "tile_rows_log2"):
+            assert re.search(field + ".* = 1", trace.stderr)
+        assert filters
     result = run(cli, obu, "av1-still")
     assert result.returncode == 0, (path.name, filters, result)
     output = folder / "out.raw"
@@ -45,4 +52,6 @@ if __name__ == "__main__":
         for kind in ("slime", "harbor", "gradient", "noise"):
             seen.update(check(cli, folder, kind, 3, 322, 242))
         seen.update(check(cli, folder, "harbor", 3, 642, 482))
-        assert {2, 3} <= seen, "fixture encoder must exercise Wiener and self-guided restoration"
+        seen.update(check(cli, folder, "harbor", 4, 1024, 440, split=True))
+        seen.update(check(cli, folder, "harbor", 3, 706, 480, tiled=True))
+        assert {1, 2, 3} <= seen, "fixture encoder must exercise switchable, Wiener and self-guided restoration"

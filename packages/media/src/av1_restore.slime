@@ -1,0 +1,224 @@
+//! AV1 loop restoration for 8-bit frames (AV1 Specification §7.17).
+//! Keep the deblocked and CDEF inputs immutable while writing output.
+//! Only one stripe of one unit needs intermediate filter storage.
+
+@copy
+pub struct Unit {
+    pub kind: usize,
+    pub taps: [i32; 6],
+    pub set: usize,
+    pub wide: i32,
+    pub source: i32,
+}
+
+pub fn initial_unit() -> Unit {
+    Unit { kind: 0usize, taps: [3i32, -7i32, 15i32, 3i32, -7i32, 15i32],
+           set: 0usize, wide: -32i32, source: 31i32 }
+}
+
+@copy
+pub struct Layout {
+    pub mode: usize,
+    pub size: usize,
+    pub scale: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub start: usize,
+    w: usize,
+    h: usize,
+}
+
+pub struct Restoration {
+    pub planes: [Layout; 3],
+    pub units: Vec<Unit>,
+}
+
+fn min(a: usize, b: usize) -> usize { if a < b { a } else { b } }
+
+fn count(n: usize, size: usize) -> usize {
+    let units = (n + size / 2usize) / size
+    if units == 0usize { 1usize } else { units }
+}
+
+fn clip(v: i32) -> u8 {
+    if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
+}
+
+@copy
+struct Stripe {
+    stride: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+}
+
+impl Restoration {
+    pub fn new(width: usize, height: usize, sub: usize, modes: [usize; 3], sizes: [usize; 3]) -> Restoration {
+        let empty = Layout { mode: 0usize, size: 0usize, scale: 0usize, rows: 0usize, cols: 0usize,
+                             start: 0usize, w: 0usize, h: 0usize }
+        let mut planes = [empty; 3]
+        let mut units: Vec<Unit> = Vec.new()
+        for p in 0usize..3usize {
+            if modes[p] == 0usize { continue }
+            let scale = if p == 0usize { 1usize } else { sub }
+            let w = (width + scale - 1usize) / scale
+            let h = (height + scale - 1usize) / scale
+            let cols = count(w, sizes[p])
+            let rows = count(h, sizes[p])
+            planes[p] = Layout { mode: modes[p], size: sizes[p], scale: scale, rows: rows, cols: cols,
+                                 start: units.len(), w: w, h: h }
+            for i in 0usize..(cols * rows) { units.push(initial_unit()) }
+        }
+        Restoration { planes: planes, units: units }
+    }
+
+    pub fn apply(self, p: usize, mut pixels: Vec<u8>, deblocked: [u8], stride: usize) {
+        let plane = self.planes[p]
+        if plane.mode == 0usize { return }
+        let mut cdef: Vec<u8> = Vec.with_capacity(pixels.len())
+        for i in 0usize..pixels.len() { cdef.push(pixels[i]) }
+        let offset = 8usize / plane.scale
+        let mut y = 0usize
+        while y < plane.h {
+            let row = min((y + offset) / plane.size, plane.rows - 1usize)
+            let height = if y == 0usize { 56usize / plane.scale } else { 64usize / plane.scale }
+            for col in 0usize..plane.cols {
+                let unit = self.units[plane.start + row * plane.cols + col]
+                if unit.kind == 0usize { continue }
+                let x = col * plane.size
+                let w = if col + 1usize == plane.cols { plane.w - x } else { plane.size }
+                let stripe = Stripe { stride: stride, x: x, y: y, w: w, h: min(height, plane.h - y) }
+                let src = stripe.samples(cdef.as_slice(), deblocked, plane)
+                if unit.kind == 1usize { stripe.wiener(mut pixels, src.as_slice(), unit) }
+                else { stripe.guided(mut pixels, src.as_slice(), unit) }
+            }
+            y += height
+        }
+    }
+}
+
+impl Stripe {
+    // Extend frame edges first. Across a stripe boundary only the two
+    // closest deblocked rows participate, with the farther row repeated.
+    fn samples(self, cdef: [u8], deblocked: [u8], plane: Layout) -> Vec<u8> {
+        let mut src: Vec<u8> = Vec.with_capacity((self.w + 6usize) * (self.h + 6usize))
+        for j in 0usize..(self.h + 6usize) {
+            let mut y = if self.y + j < 3usize { 0usize } else { min(plane.h - 1usize, self.y + j - 3usize) }
+            let outside = y < self.y || y >= self.y + self.h
+            if y + 2usize < self.y { y = self.y - 2usize }
+            y = min(y, self.y + self.h + 1usize)
+            for i in 0usize..(self.w + 6usize) {
+                let x = if self.x + i < 3usize { 0usize } else { min(plane.w - 1usize, self.x + i - 3usize) }
+                let index = y * self.stride + x
+                src.push(if outside { deblocked[index] } else { cdef[index] })
+            }
+        }
+        src
+    }
+
+    fn wiener(self, mut dst: Vec<u8>, src: [u8], unit: Unit) {
+        let v = taps(unit, 0usize)
+        let h = taps(unit, 3usize)
+        let mut intermediate: Vec<i32> = Vec.with_capacity(self.w * (self.h + 6usize))
+        for j in 0usize..(self.h + 6usize) {
+            for i in 0usize..self.w {
+                let pos = j * (self.w + 6usize) + i
+                let mut sum = 0i32
+                for k in 0usize..7usize { sum += src[pos + k].to_i32() * h[k] }
+                let value = (sum + 4i32) >> 3u32
+                intermediate.push(if value < -2048i32 { -2048i32 } else if value > 6143i32 { 6143i32 } else { value })
+            }
+        }
+        for j in 0usize..self.h {
+            for i in 0usize..self.w {
+                let mut sum = 0i32
+                for k in 0usize..7usize { sum += intermediate[(j + k) * self.w + i] * v[k] }
+                dst[(self.y + j) * self.stride + self.x + i] = clip((sum + 1024i32) >> 11u32)
+            }
+        }
+    }
+}
+
+fn taps(unit: Unit, start: usize) -> [i32; 7] {
+    let a = unit.taps[start]
+    let b = unit.taps[start + 1usize]
+    let c = unit.taps[start + 2usize]
+    [a, b, c, 128i32 - 2i32 * (a + b + c), c, b, a]
+}
+
+const WIDE: [i32; 16] = [12i32, 15i32, 18i32, 21i32, 24i32, 29i32, 36i32, 45i32,
+                         56i32, 68i32, 0i32, 0i32, 0i32, 0i32, 30i32, 75i32]
+const NARROW: [i32; 16] = [4i32, 6i32, 8i32, 9i32, 10i32, 11i32, 12i32, 13i32,
+                           14i32, 15i32, 5i32, 8i32, 11i32, 14i32, 0i32, 0i32]
+
+@copy
+struct Model {
+    a: i32,
+    b: i32,
+}
+
+impl Stripe {
+    // Fit a linear model at each box center, including the one-pixel
+    // support border for the weighted average in the projection step.
+    fn models(self, src: [u8], radius: usize, epsilon: i32) -> Vec<Model> {
+        let mut values: Vec<Model> = Vec.new()
+        if epsilon == 0i32 { return values }
+        let width = 2usize * radius + 1usize
+        let n = (width * width).to_i32()
+        let denom = n * n * epsilon
+        let scale = (1048576i32 + denom / 2i32) / denom
+        let recip = (4096i32 + n / 2i32) / n
+        for j in 0usize..(self.h + 2usize) {
+            for i in 0usize..(self.w + 2usize) {
+                let mut squares = 0i32
+                let mut sum = 0i32
+                for y in 0usize..width {
+                    let index = (j + 2usize - radius + y) * (self.w + 6usize) + i + 2usize - radius
+                    for x in 0usize..width {
+                        let v = src[index + x].to_i32()
+                        sum += v
+                        squares += v * v
+                    }
+                }
+                let variance = squares * n - sum * sum
+                let z = ((variance.to_i64() * scale.to_i64() + 524288i64) >> 20u32).to_i32()
+                let a = if z >= 255i32 { 256i32 } else if z == 0i32 { 1i32 }
+                        else { (z * 256i32 + z / 2i32) / (z + 1i32) }
+                let b = ((256i32 - a) * sum * recip + 2048i32) >> 12u32
+                values.push(Model { a: a, b: b })
+            }
+        }
+        values
+    }
+
+    fn project(self, values: [Model], wide: bool, x: usize, y: usize, pixel: i32) -> i32 {
+        if values.len() == 0usize { return pixel * 16i32 }
+        let mut sum = 0i32
+        for j in 0usize..3usize {
+            if wide && (y + j) % 2usize == 1usize { continue }
+            for i in 0usize..3usize {
+                let model = values[(y + j) * (self.w + 2usize) + x + i]
+                let weight = if wide { if i == 1usize { 6i32 } else { 5i32 } }
+                             else if i == 1usize || j == 1usize { 4i32 } else { 3i32 }
+                sum += weight * (model.a * pixel + model.b)
+            }
+        }
+        if wide && y % 2usize == 1usize { (sum + 128i32) >> 8u32 } else { (sum + 256i32) >> 9u32 }
+    }
+
+    fn guided(self, mut dst: Vec<u8>, src: [u8], unit: Unit) {
+        let wide = self.models(src, 2usize, WIDE[unit.set])
+        let narrow = self.models(src, 1usize, NARROW[unit.set])
+        let remaining = 128i32 - unit.wide - unit.source
+        for j in 0usize..self.h {
+            for i in 0usize..self.w {
+                let pixel = src[(j + 3usize) * (self.w + 6usize) + i + 3usize].to_i32()
+                let a = self.project(wide.as_slice(), true, i, j, pixel)
+                let b = self.project(narrow.as_slice(), false, i, j, pixel)
+                let sum = unit.wide * a + unit.source * pixel * 16i32 + remaining * b
+                dst[(self.y + j) * self.stride + self.x + i] = clip((sum + 1024i32) >> 11u32)
+            }
+        }
+    }
+}
