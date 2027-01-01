@@ -1798,3 +1798,55 @@ Source and run reports in command order have SHA-256
 The aggregate implementation count is fourteen, including the thirteen
 previously checked packages. JSON-RPC, JWT, KV, log, math and Merkle
 remain incomplete. Full qualification is separate.
+
+## Merkle tree construction and proof verification
+
+Reader `916f0675` and Slime `0d420951` translated all four files, 83
+production functions, 27 tests and 311 comments. The previous reader
+lacked the digest bindings, typed record cloning and fallible stores.
+The importer uses the bundled [BLAKE3](blake3.md) and [SHA-256](sha-context.md)
+implementations. Source digest equality uses the standard constant-time
+byte comparison with the original equal-length precondition. Derived
+comparisons of vectors honor element equality. Linked cases check
+streaming, clearing, malformed hex offsets, prefix writes, independent
+record clones, preserving array annotations and checked vector updates.
+
+On macOS 27.3.1 arm64, Rust 1.100.1 and LLVM 23.1.8, native Blood 0.0.27
+passed 27/27 in 5.09 s with zero skipped or refused. Slime JIT executed
+27/27 with no reuse in 18.64 s, including the allocation assertions.
+The 128 linked Blood fixtures passed in 55.26 s. Strict reader lint
+passed. The release reader built in 41.61 s, growing from 2,823,136 to
+2,857,152 bytes (+1.20%). Both readers emitted identical 105,505-byte
+source. Release costs and the bundled crypto VM step-limit gap remain
+open. This does not constitute a cryptographic audit.
+
+Use a fresh output directory and the same environment as K-means, with
+the compiler checkout at the revision above.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_JOBS=2 BLOOD_NO_VERDICT_CACHE=1
+(cd "$ENGINE_TREE" && CARGO_TARGET_DIR="$ENGINE_TREE/target" cargo build --locked --offline -p slime-cli)
+export SLIME_BIN="$ENGINE_TREE/target/debug/slime"
+cargo build --locked --offline --release -p slime-port
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+cargo test --locked --offline -p slime-port --test z02_linked_packages blood_
+export PORT="${CARGO_TARGET_DIR:-target}/release/slime-port"
+mkdir -p "$OUT/source" "$OUT/orig"
+pin=b3b3ac58df3326d9992321c99a4e23195970d8d3
+git -C "$BLOOD_SRC" archive "$pin" LICENSE pkg/merkle | tar -x -C "$OUT/source"
+git -C "$BLOOD_SRC" archive "$pin" LICENSE pkg/merkle | tar -x -C "$OUT/orig"
+(cd "$OUT/orig/pkg/merkle" && "$BLOOD_BIN" test --offline) >"$OUT/native" 2>&1
+"$PORT" pkg blood "$OUT/source/pkg/merkle" -o "$OUT/merkle" --json >"$OUT/merkle.json"
+"$SLIME_BIN" check "$OUT/merkle" --json
+"$SLIME_BIN" test "$OUT/merkle" --backend jit --no-record --json --jobs 2 >"$OUT/merkle.jit"
+wc -c "$PORT" "$OUT/merkle/src/merkle.slime"
+shasum -a 256 "$OUT/merkle/src/merkle.slime" "$OUT/native" "$OUT/merkle.jit"
+```
+
+SHA-256 in command order is
+`2fd1fdd4276ee49e52ce19b1e31a22090679595515c1c76f7b160e595e894fb8`,
+`4d16e90a96d9bfaa20a931f8650b14adc7ffb489c9fc20841f3a0c122c125c89` and
+`4ef1a626c63e75232856eb0b3da623b90813f4def13ed4163f731a90f18abd43`.
+The cumulative implementation count reaches fifteen. JSON-RPC, JWT, KV,
+log and math have outstanding implementation work.
