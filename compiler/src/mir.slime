@@ -721,9 +721,22 @@ fn lower_pat_cond(ast: Ast, mut c: LowerCtx, pat_id: u32, scrut_op: u32) -> u32 
         }
         .Int => {
             let itxt = ast.pats[pu].name.clone()
+            let negative = itxt.starts_with("-")
+            let digits = if negative { itxt[1usize..itxt.len()] } else { itxt.as_str() }
+            let mut suffix = ast.pats[pu].int_suffix.clone()
+            if suffix.len() == 0usize { suffix = String.from(if negative { "i64" } else { "u64" }) }
+            let magnitude = push_op(mut c, MirOp {
+                kind: .IntLit, text: String.from(digits), suffix: suffix.clone(), bool_val: false, u32_val: 0u32,
+            })
+            let value = if negative {
+                emit_assign_rval(mut c, suffix.as_str(), MirRval {
+                    kind: .Unary, op_code: 0u32, name: String.new(),
+                    ops_start: magnitude, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+                })
+            } else { magnitude }
             let op_s = c.f.ops.len().to_u32()
             let _ = copy_op(mut c, scrut_op)
-            let _ = push_op(mut c, MirOp { kind: .IntLit, text: itxt, suffix: String.new(), bool_val: false, u32_val: 0u32 })
+            let _ = copy_op(mut c, value)
             emit_assign_rval(mut c, "bool", MirRval {
                 kind: .Binary, op_code: 2u32, name: String.new(),
                 ops_start: op_s, ops_len: 2u32, modes_start: 0u32, names_start: 0u32,

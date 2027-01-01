@@ -901,3 +901,41 @@ passed 57/57 standard library, 199/199 package and 8/8 example paths.
 These tests compare code sets. Exact source spans, all diagnostic text,
 128-bit integer bounds, nonliteral constants, wider execution parity,
 other hosts and guarded performance and size targets remain open.
+
+#### Returned review, numeric match patterns
+
+The review at `d9a0d479` showed that the checker rejected 256u8 in the
+constructor but allowed it in a pattern. Further tests at `36ada74f`
+found that hexadecimal bounds lost their radix, negative patterns matched
+positive values in the interpreter, and both execution paths treated a
+binary pattern as decimal. The repair at `3019f55c` carries the suffix
+through parsing, checks the declared payload width and normalizes digits
+without losing the sign. Patterns use the same range rules as expressions.
+
+On the same host and tools the four independent reviewer cases, six
+additional pattern bounds, one execution case and all 26 package, nominal
+and declaration methods passed. The execution case printed 8, 17 and -1
+across all three paths. The aggregate check loop at `d9f9ad3f` passed
+57/57 standard library, 199/199 package and 8/8 example paths. The stage
+builds took 7.152, 3.369 and 3.002 seconds. Both stages matched, with
+1,611,654 bytes of C and a 579,720 byte binary.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/pattern/$d; done
+root=target/z03/pattern
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/package_execution.py
+python3 -B compiler/tests/nominal_execution.py
+python3 -B compiler/tests/declaration_failures.py
+python3 -B compiler/tests/pattern_numbers.py
+git show d9a0d479:compiler/tests/review_enum_bounds.py >target/z03/review_enum_bounds.py
+python3 -B target/z03/review_enum_bounds.py "$SLIME" "$Z03_SLIMEC" >target/z03/reviewer.log
+```
