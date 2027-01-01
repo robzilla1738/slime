@@ -150,8 +150,15 @@ class Q09RehearsalTests(unittest.TestCase):
 
     def test_dependency_and_license_inventory_complete(self) -> None:
         inv = rr.build_dependency_license_inventory(REPO_ROOT)
+        # Wave 4H (Q06, PR #592, 9b4a15e9) grew in-tree packages from 66 -> 81.
+        discovered = sorted(
+            m.parent.relative_to(REPO_ROOT).as_posix()
+            for m in (REPO_ROOT / "packages").rglob("slime.toml")
+            if "/tests/" not in m.relative_to(REPO_ROOT).as_posix()
+        )
         self.assertGreater(inv["rust_crates"]["count"], 50)
-        self.assertEqual(inv["slime_packages"]["count"], 66)
+        self.assertEqual(len(discovered), 81)
+        self.assertEqual(inv["slime_packages"]["count"], len(discovered))
         self.assertEqual(inv["slime_packages"]["missing_license_count"], 0)
 
 
