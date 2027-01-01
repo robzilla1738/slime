@@ -1578,7 +1578,14 @@ fn visit_table(m: MirModule, fi: usize, os: u32, ol: u32, name: str, mut locals:
     let retain = name == "retain_mut" || name == "retain_id_mut"
     let mut i = 0usize
     let mut j = 1usize
-    if name == "pair_mut" {
+    let single = name == "with_mut"
+    let paired = !single && !retain
+    let ids = name == "for_each_pair_id_mut"
+    if single {
+        let key = eval_op(m, fi, os + 1u32, locals.as_slice())
+        let Some(a) = resolve_row(locals[lid], key) else { return (true, val_agg("None"), String.new()) }
+        i = a
+    } else if name == "pair_mut" {
         let left = eval_op(m, fi, os + 1u32, locals.as_slice())
         let right = eval_op(m, fi, os + 2u32, locals.as_slice())
         let Some(a) = resolve_row(locals[lid], left) else { return (true, val_agg("None"), String.new()) }
@@ -1588,21 +1595,23 @@ fn visit_table(m: MirModule, fi: usize, os: u32, ol: u32, name: str, mut locals:
         j = b
     }
     while i < locals[lid].kids.len() {
-        if !retain && j >= locals[lid].kids.len() {
+        if paired && j >= locals[lid].kids.len() {
             i += 1usize
             j = i + 1usize
             continue
         }
         let mut args: Vec<Val> = Vec.new()
-        if name == "retain_id_mut" { args.push(row_handle(locals[lid], i)) }
+        if ids || name == "retain_id_mut" { args.push(row_handle(locals[lid], i)) }
         let first = args.len()
         args.push(clone_val(locals[lid].kids[i]))
-        if !retain { args.push(clone_val(locals[lid].kids[j])) }
+        if ids { args.push(row_handle(locals[lid], j)) }
+        let second = args.len()
+        if paired { args.push(clone_val(locals[lid].kids[j])) }
         let (ok, result, error) = invoke(m, tfi, callback.c, mut args, mut stdout, depth, mut runtime)
         locals[lid].kids[i] = clone_val(args[first])
-        if !retain { locals[lid].kids[j] = clone_val(args[first + 1usize]) }
+        if paired { locals[lid].kids[j] = clone_val(args[second]) }
         if !ok { return (false, val_unit(), error) }
-        if name == "pair_mut" {
+        if single || name == "pair_mut" {
             let mut value = val_agg("Some")
             value.kids.push(result)
             return (true, value, String.new())
@@ -1913,7 +1922,8 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                         }
                         .MethodCall => {
                             let method = m.funcs[fi].rvals[rvi].name.clone()
-                            let callback = method == "for_each_pair_mut" || method == "pair_mut" ||
+                            let callback = method == "with_mut" || method == "for_each_pair_id_mut" ||
+                                method == "for_each_pair_mut" || method == "pair_mut" ||
                                 method == "retain_mut" || method == "retain_id_mut"
                             let (ok, rv, err) = if callback && ol > 1u32 &&
                                 match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } &&

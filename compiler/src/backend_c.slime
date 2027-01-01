@@ -3992,36 +3992,49 @@ fn emit_table_for(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, ty: st
 fn emit_table_callback(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, ptr: str, row: str, ty: str) -> String {
     let method = ast.exprs[eu].text.clone()
     let pair = method == "pair_mut"
-    let all = method == "for_each_pair_mut"
-    let left = if pair { table_arg(prog, ast, mut cg, eu, 0usize) } else { String.new() }
+    let single = method == "with_mut"
+    let ids = method == "for_each_pair_id_mut"
+    let all = ids || method == "for_each_pair_mut"
+    let left = if single || pair { table_arg(prog, ast, mut cg, eu, 0usize) } else { String.new() }
     let right = if pair { table_arg(prog, ast, mut cg, eu, 1usize) } else { String.new() }
-    let cb = table_arg(prog, ast, mut cg, eu, if pair { 2usize } else { 0usize })
+    let cb = table_arg(prog, ast, mut cg, eu, if pair { 2usize } else if single { 1usize } else { 0usize })
     let i = fresh_tmp(mut cg)
     let j = fresh_tmp(mut cg)
     let mut call = cb.clone()
     call.push_str(".call("); call.push_str(cb.as_str()); call.push_str(".env, ")
-    if method == "retain_id_mut" {
+    if ids || method == "retain_id_mut" {
         call.push_str("slime_table_at("); call.push_str(ptr); call.push_str(", "); call.push_str(i.as_str()); call.push_str("), ")
     }
     call.push_str(table_row_ptr(ptr, row, i.as_str()).as_str())
     if pair || all {
-        call.push_str(", "); call.push_str(table_row_ptr(ptr, row, j.as_str()).as_str())
+        call.push_str(", ")
+        if ids {
+            call.push_str("slime_table_at("); call.push_str(ptr); call.push_str(", "); call.push_str(j.as_str()); call.push_str("), ")
+        }
+        call.push_str(table_row_ptr(ptr, row, j.as_str()).as_str())
     }
     call.push_str(")")
-    let mut line = String.new()
-    if pair {
+    let mut line = String.from("  {\n    slime_guard visit;\n    void *owner[] = { ")
+    line.push_str(ptr); line.push_str(" };\n    slime_table_begin(&visit, owner);\n")
+    let finish = "    slime_pop_guard(false);\n  }\n"
+    if single || pair {
         let out = save_value(mut cg, ty, "{0}")
         line.push_str("  uint32_t "); line.push_str(i.as_str()); line.push_str(" = slime_table_lookup(")
         line.push_str(ptr); line.push_str(", "); line.push_str(left.as_str()); line.push_str(");\n")
-        line.push_str("  uint32_t "); line.push_str(j.as_str()); line.push_str(" = slime_table_lookup(")
-        line.push_str(ptr); line.push_str(", "); line.push_str(right.as_str()); line.push_str(");\n")
-        line.push_str("  if ("); line.push_str(i.as_str()); line.push_str(" != UINT32_MAX && ")
-        line.push_str(j.as_str()); line.push_str(" != UINT32_MAX) {\n    if (")
-        line.push_str(i.as_str()); line.push_str(" == "); line.push_str(j.as_str())
-        line.push_str(") slime_trap(\"AliasedPairMut\");\n    ")
+        if single {
+            line.push_str("  if ("); line.push_str(i.as_str()); line.push_str(" != UINT32_MAX) {\n    ")
+        } else {
+            line.push_str("  uint32_t "); line.push_str(j.as_str()); line.push_str(" = slime_table_lookup(")
+            line.push_str(ptr); line.push_str(", "); line.push_str(right.as_str()); line.push_str(");\n")
+            line.push_str("  if ("); line.push_str(i.as_str()); line.push_str(" != UINT32_MAX && ")
+            line.push_str(j.as_str()); line.push_str(" != UINT32_MAX) {\n    if (")
+            line.push_str(i.as_str()); line.push_str(" == "); line.push_str(j.as_str())
+            line.push_str(") slime_trap(\"AliasedPairMut\");\n    ")
+        }
         line.push_str(out.as_str()); line.push_str(".tag = 1;\n    ")
         if ty != "Option<()>" { line.push_str(out.as_str()); line.push_str(".val = ") }
         line.push_str(call.as_str()); line.push_str(";\n  }\n")
+        line.push_str(finish)
         emit_stmt(mut cg, line.as_str())
         return out
     }
@@ -4040,6 +4053,7 @@ fn emit_table_callback(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, p
         line.push_str(ptr); line.push_str(", "); line.push_str(i.as_str()); line.push_str(");\n  }\n  ")
         line.push_str(ptr); line.push_str("->len = "); line.push_str(j.as_str()); line.push_str(";\n")
     }
+    line.push_str(finish)
     emit_stmt(mut cg, line.as_str())
     String.from("0")
 }
@@ -4095,7 +4109,8 @@ fn emit_table_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, sourc
         emit_stmt(mut cg, line.as_str())
         return String.from("0")
     }
-    if name == "retain_mut" || name == "retain_id_mut" || name == "pair_mut" || name == "for_each_pair_mut" {
+    if name == "with_mut" || name == "for_each_pair_id_mut" ||
+       name == "retain_mut" || name == "retain_id_mut" || name == "pair_mut" || name == "for_each_pair_mut" {
         return emit_table_callback(prog, ast, mut cg, eu, ptr.as_str(), generic_inner(source), ty.as_str())
     }
     let arg = table_arg(prog, ast, mut cg, eu, 0usize)

@@ -110,17 +110,36 @@ typedef struct {
     slime_table_slot *slots;
     size_t width;
     uint32_t len, capacity, count, first, last, arena, retired, growth;
+    bool visiting;
 } slime_table;
+
+static void slime_table_require_exclusive(const slime_table *t) {
+    if (t->visiting) slime_trap("table callback alias");
+}
+
+static void slime_table_end(void **captures) {
+    slime_table *t = captures[0];
+    t->visiting = false;
+}
+
+static void slime_table_begin(slime_guard *guard, void **captures) {
+    slime_table *t = captures[0];
+    slime_table_require_exclusive(t);
+    t->visiting = true;
+    slime_push_guard(guard, slime_table_end, captures, false);
+}
 
 static uint32_t slime_table_arena;
 
 static slime_table slime_table_take(slime_table *source) {
+    slime_table_require_exclusive(source);
     slime_table value = *source;
     *source = (slime_table){0};
     return value;
 }
 
 static void slime_table_replace(slime_table *target, slime_table value) {
+    slime_table_require_exclusive(target);
     free(target->rows);
     free(target->slots);
     *target = value;
@@ -163,6 +182,7 @@ static slime_table slime_table_new(size_t width, size_t capacity) {
 }
 
 static void slime_table_reserve(slime_table *t, size_t extra) {
+    slime_table_require_exclusive(t);
     size_t used = t->len + t->retired;
     if (extra > UINT32_MAX - used) slime_trap("table capacity overflow");
     slime_table_grow(t, used + extra);
@@ -190,6 +210,7 @@ static uint32_t slime_table_lookup(const slime_table *t, slime_table_id id) {
 }
 
 static bool slime_table_insert(slime_table *t, const void *value, slime_table_id *out, bool fixed, size_t width) {
+    slime_table_require_exclusive(t);
     if (width != t->width) slime_trap("table row width mismatch");
     if (t->len + t->retired == t->capacity) {
         if (fixed) return false;
@@ -214,6 +235,7 @@ static bool slime_table_insert(slime_table *t, const void *value, slime_table_id
 }
 
 static bool slime_table_set(slime_table *t, slime_table_id id, const void *value, size_t width) {
+    slime_table_require_exclusive(t);
     if (width != t->width) slime_trap("table row width mismatch");
     uint32_t dense = slime_table_lookup(t, id);
     if (dense == UINT32_MAX) return false;
@@ -242,6 +264,7 @@ static void slime_table_relocate(slime_table *t, uint32_t dst, uint32_t src) {
 }
 
 static bool slime_table_read(slime_table *t, slime_table_id id, void *out, size_t width, enum slime_vec_op op) {
+    if (op != SLIME_GET) slime_table_require_exclusive(t);
     if (width != t->width) slime_trap("table row width mismatch");
     uint32_t dense = slime_table_lookup(t, id);
     if (dense == UINT32_MAX) return false;
@@ -255,6 +278,7 @@ static bool slime_table_read(slime_table *t, slime_table_id id, void *out, size_
 }
 
 static void slime_table_clear(slime_table *t) {
+    slime_table_require_exclusive(t);
     while (t->len) slime_table_release_slot(t, --t->len);
 }
 

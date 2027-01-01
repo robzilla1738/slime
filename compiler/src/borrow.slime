@@ -834,6 +834,25 @@ fn loop_edge(mut ctx: BorrowCtx, label: str, exits: bool, start: u32, end: u32) 
     }
 }
 
+fn check_table_callback(ast: Ast, checked: CheckResult, off: usize, mut ctx: BorrowCtx, eu: usize) {
+    let n = ast.exprs[eu].list_len
+    if n == 0u32 { return }
+    let arg = ast.call_args[(ast.exprs[eu].list_start + n - 1u32).to_usize()].value
+    if arg == NO_NODE { return }
+    let callback = checked.closure_ids[off + arg.to_usize()]
+    if callback == NO_NODE { return }
+    let Some(owner) = root_ident_of_expr(ast, ast.exprs[eu].a) else { return }
+    let id = callback.to_usize()
+    let mut i = 0usize
+    while i < checked.lambdas[id].captures.len() {
+        if checked.lambdas[id].captures[i].name == owner {
+            ctx.diags.push(diag_new("E0404", "table callback cannot capture the mutating receiver", ast.exprs[eu].start, ast.exprs[eu].end))
+            return
+        }
+        i += 1usize
+    }
+}
+
 fn check_table_access(ast: Ast, mut ctx: BorrowCtx, eid: u32, start: u32, end: u32) {
     let Some(name) = root_ident_of_expr(ast, eid) else { return }
     let Some(target) = find_local(ctx, name.as_str()) else { return }
@@ -1037,6 +1056,7 @@ fn visit_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: 
             if mutates_receiver(checked.expr_types[mod_off + ea.to_usize()].as_str(), method.as_str()) {
                 if checked.expr_types[mod_off + ea.to_usize()].starts_with("table<") {
                     check_table_access(ast, mut ctx, ea, est, een)
+                    check_table_callback(ast, checked, mod_off, mut ctx, eu)
                 }
                 match root_ident_of_expr(ast, ea) {
                     Some(name) => check_move_or_mut(mut ctx, name.as_str(), false, est, een),
