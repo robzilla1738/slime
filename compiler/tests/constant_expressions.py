@@ -64,6 +64,23 @@ class ConstantExpressions(unittest.TestCase):
             }
         """, "3\n3\n5\n7\n", {"dims": "pub const WIDTH: usize = 1usize + 2usize"})
 
+    def test_block_constants_and_dimension_type(self):
+        self.compare("""
+            const WIDTH: u8 = 5u8
+            pub fn main() {
+                println(WIDTH)
+                if true {
+                    let a: [i32; 1 + WIDTH] = [4i32; 1 + WIDTH]
+                    println(a.len())
+                    const WIDTH: u8 = BASE + 1u8
+                    const BASE: u8 = 1u8
+                }
+                println(WIDTH)
+                let b = [1i32; 1 + 2u8]
+                println(b.len())
+            }
+        """, "5\n3\n5\n3\n")
+
     def test_inline_dimension_expression(self):
         self.compare("""
             pub fn main() {
@@ -88,6 +105,9 @@ class ConstantExpressions(unittest.TestCase):
             ("const X: u64 = 5u8 + 3u64", "E0301"),
             ("fn f() { let n = 2usize; let xs = [0i32; n] }", "E0320"),
             ("const N: usize = 2usize\nfn f() { let N = 1usize; let xs = [0i32; N + 2usize] }", "E0320"),
+            ("const N: usize = 2usize\nfn f() { let N = 2usize; let xs: [i32; N] = [0i32; 2usize] }", "E0320"),
+            ("fn f() { const N: usize = N + 1usize }", "E0321"),
+            ("fn f() { const N: usize = 1usize; const N: usize = 2usize }", "E0210"),
             ("fn f() { let xs = [0i32; -1i32] }", "E0320"),
             ("fn f() { let xs = [0i32; true] }", "E0320"),
             ("fn f() { let xs = [0i32; 4294967296u64] }", "E0320"),
