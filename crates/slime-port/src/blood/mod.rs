@@ -18,7 +18,7 @@ use std::path::PathBuf;
 /// Translates one Blood source file into readable Slime source text.
 pub fn translate(src: &str, path_label: &str, is_test_file: bool) -> Result<PortModule, PortError> {
     let module = parse_module(src, path_label, is_test_file)?;
-    Ok(module.emit(&Exports::default()))
+    Ok(module.emit(&Exports::default(), &[]))
 }
 
 fn parse_module(src: &str, path_label: &str, is_test_file: bool) -> Result<Module, PortError> {
@@ -54,13 +54,36 @@ impl Package {
 
     pub(crate) fn emit(self) -> Result<Vec<(PathBuf, PortModule)>, PortError> {
         let exports = Exports::build(&self.0)?;
-        Ok(self
-            .0
-            .iter()
-            .map(|m| {
-                let path = m.path.clone();
-                (path, m.emit(&exports))
-            })
-            .collect())
+        // Private names are shared by the files in a Blood namespace. Keep
+        // internal tests in their implementation module without publishing
+        // private helpers or changing where public imports resolve.
+        let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+        let mut output = Vec::new();
+        for file in &self.0 {
+            if let Some(ns) = &file.file.namespace {
+                groups.entry(ns).or_default().push(file);
+            } else {
+                output.push((file.path.clone(), file.emit(&exports, &[])));
+            }
+        }
+        for files in groups.into_values() {
+            let (tests, sources): (Vec<_>, Vec<_>) = files.into_iter().partition(|m| {
+                m.file.items.iter().any(|item| matches!(item, ast::Item::Test(_)))
+                    && m.file.items.iter().all(|item| match item {
+                        ast::Item::Test(_) => true,
+                        ast::Item::Fn(f) => !f.is_pub,
+                        ast::Item::Const(c) => !c.is_pub,
+                        _ => false,
+                    })
+            });
+            if let [source] = sources.as_slice() {
+                output.push((source.path.clone(), source.emit(&exports, &tests)));
+            } else {
+                for file in sources.into_iter().chain(tests) {
+                    output.push((file.path.clone(), file.emit(&exports, &[])));
+                }
+            }
+        }
+        Ok(output)
     }
 }
