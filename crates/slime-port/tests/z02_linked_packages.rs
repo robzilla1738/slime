@@ -726,3 +726,43 @@ fn blood_0027_qualified_namespace_values_and_local_calls() {
     }
     check(SourceLang::Blood, &dir, 5, 3, 1);
 }
+
+#[test]
+fn blood_lane_masks_byte_buffers_and_repetition() {
+    let dir = source_tree("lane_mask", &[
+        ("package.blood", "Package { name: \"lanes\", src: \"src\" }\n"),
+        ("src/lane.blood", r#"namespace lanes
+priv fn marks(v: simd<u8, 16>) -> u32 {
+    ((v == 0x1Bu8) | (v == 0xFFu8)).bitmask()
+}
+pub fn copy_marks(b: [u8], at: u64, mut dst: std.bytes.Bytes) -> u32 {
+    let v: simd<u8, 16> = std.simd.u8x16.load(b, at)
+    let block: [u8; 18] = [0x11u8; 18]
+    std.simd.u8x16.store(v, mut block, 2u64)
+    dst.push_bytes(block[1u64..18u64])
+    marks(v)
+}
+"#),
+        ("src/lane_tests.blood", r#"namespace lanes
+test "first and last lane" {
+    let out = std.bytes.Bytes.new()
+    let bits: u32 = copy_marks(b"z\x1b00000000000000\xff", 1u64, mut out)
+    assert bits == 0x8001u32
+    assert out.len() == 17u64
+    assert out.view_of()[0u64] == 0x11u8
+    assert out.view_of()[16u64] == 0xFFu8
+}
+"#),
+    ]);
+    if let Some(exe) = std::env::var_os("BLOOD_BIN") {
+        let native = Command::new(exe)
+            .current_dir(&dir)
+            .args(["test", "--offline"])
+            .env("BLOOD_JOBS", "2")
+            .output()
+            .expect("Blood compiler");
+        let log = format!("{}{}", String::from_utf8_lossy(&native.stdout), String::from_utf8_lossy(&native.stderr));
+        assert!(native.status.success() && log.contains("executed=1 passed=1 failed=0"), "{log}");
+    }
+    check(SourceLang::Blood, &dir, 2, 2, 1);
+}
