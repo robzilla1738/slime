@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 struct CCtx {
     em: PortEmitter,
+    referenced: BTreeSet<String>,
     /// Local variable Slime types (for unsigned wrapping and cast selection).
     local_types: Vec<BTreeMap<String, String>>,
     /// Local variable C types (for `sizeof(var)` layout evaluation).
@@ -47,9 +48,21 @@ pub fn emit_unit(
     path_label: &str,
     is_test_file: bool,
 ) -> PortModule {
+    emit_linked(unit, comments, capacity_hint, path_label, is_test_file, &BTreeMap::new()).0
+}
+
+pub(super) fn emit_linked(
+    unit: &CUnit,
+    comments: Vec<SourceComment>,
+    capacity_hint: usize,
+    path_label: &str,
+    is_test_file: bool,
+    imports: &BTreeMap<usize, String>,
+) -> (PortModule, BTreeSet<String>) {
     let comments_total = comments.len();
     let mut ctx = CCtx {
         em: PortEmitter::new(comments, capacity_hint),
+        referenced: BTreeSet::new(),
         local_types: vec![BTreeMap::new()],
         local_ctypes: vec![BTreeMap::new()],
         global_ctypes: BTreeMap::new(),
@@ -148,12 +161,15 @@ pub fn emit_unit(
         }
     }
 
-    for item in &unit.items {
-        ctx.emit_item(item);
+    for import in imports.values() { ctx.em.out.push_str(import); }
+    for (index, item) in unit.items.iter().enumerate() {
+        if !imports.contains_key(&index) {
+            ctx.emit_item(item);
+        }
     }
     ctx.em.flush_remaining_comments();
 
-    PortModule {
+    let module = PortModule {
         lang: SourceLang::C,
         source_path: path_label.to_owned(),
         slime_source: ctx.em.out,
@@ -165,7 +181,8 @@ pub fn emit_unit(
         functions: ctx.em.fn_records,
         diagnostics: ctx.em.diagnostics,
         obligations: ctx.em.obligations,
-    }
+    };
+    (module, ctx.referenced)
 }
 
 fn classify_define_const(body: &str) -> Option<(&'static str, String)> {
@@ -902,6 +919,9 @@ impl CCtx {
                 "true" | "false" => n.clone(),
                 other => {
                     let s = safe_ident(other);
+                    if self.fn_ret_types.contains_key(&s) && self.lookup_type(&s).is_none() {
+                        self.referenced.insert(s.clone());
+                    }
                     if self.union_globals.contains(&s) && self.lookup_type(&s).is_none() {
                         self.flag_union_use(*line, format!("accesses union-backed global `{other}`"));
                     }
@@ -951,6 +971,9 @@ impl CCtx {
                     self.em
                         .diag("M_C_ADDR_OF", *line, "address-of `&` requires explicit `mut` parameter or slice");
                     self.render_expr(inner, None)
+                }
+                "-" if matches!(inner.as_ref(), Expr::Binary(..)) => {
+                    format!("-({})", self.render_expr(inner, expected_ty))
                 }
                 "-" => format!("-{}", self.render_expr(inner, expected_ty)),
                 "+" => self.render_expr(inner, expected_ty),
@@ -1013,7 +1036,7 @@ impl CCtx {
         let l_atom = if matches!(lhs, Expr::Binary(..)) {
             format!("({l})")
         } else {
-            l.clone()
+            l
         };
         if is_wrap {
             match op {
@@ -1025,7 +1048,12 @@ impl CCtx {
                 _ => {}
             }
         }
-        format!("{l} {op} {r}")
+        let r_atom = if matches!(rhs, Expr::Binary(..)) {
+            format!("({r})")
+        } else {
+            r
+        };
+        format!("{l_atom} {op} {r_atom}")
     }
 
     fn render_call(&mut self, callee: &Expr, args: &[Expr], line: usize) -> String {
@@ -1051,6 +1079,7 @@ impl CCtx {
                 self.em
                     .diag("M_C_PRINTF", line, format!("verify `{name}` format string conversion"));
             }
+            self.referenced.insert(safe_ident(name));
             let ptypes = self.fn_param_types.get(&safe_ident(name)).cloned().unwrap_or_default();
             let rendered: Vec<String> = args
                 .iter()

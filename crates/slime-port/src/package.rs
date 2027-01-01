@@ -124,8 +124,8 @@ impl Package {
         Ok(path)
     }
 
-    pub(crate) fn link_c(&mut self, path: PathBuf, unit: &crate::c::ast::CUnit) {
-        for item in &unit.items {
+    pub(crate) fn link_c(&mut self, path: PathBuf, link: &crate::c::Link) {
+        for item in &link.unit.items {
             let crate::c::ast::Item::Fn(f) = item else {
                 continue;
             };
@@ -138,7 +138,7 @@ impl Package {
                     .entry(name)
                     .and_modify(|p| *p = None)
                     .or_insert_with(|| Some(path.clone()));
-            } else {
+            } else if link.referenced.contains(&name) {
                 self.c_declarations.push((path.clone(), name));
             }
         }

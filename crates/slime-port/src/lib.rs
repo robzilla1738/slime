@@ -450,6 +450,7 @@ pub fn port_package(
 
     report.files_total = files.len();
     let mut package = package::Package::default();
+    let mut c_headers = c::Headers::default();
     let mut go_groups = go::Packages::default();
     let mut blood_package = blood::Package::default();
     for rel in &files {
@@ -470,7 +471,7 @@ pub fn port_package(
             continue;
         }
         let translated = if lang == SourceLang::C {
-            c::translate_unit(&text, &label, is_test).map(|(m, unit)| (m, Some(unit)))
+            c::translate_unit(src_dir, &mut c_headers, &text, &label, is_test).map(|(m, unit)| (m, Some(unit)))
         } else {
             port_source(lang, &text, &label, is_test).map(|m| (m, None))
         };
@@ -494,6 +495,9 @@ pub fn port_package(
         for (path, module) in blood_package.emit()? {
             package.add_file(&path, module, &mut report)?;
         }
+    }
+    for (path, module) in c_headers.emit() {
+        package.add_file(&path, module, &mut report)?;
     }
     let has_main = package.write(out_dir)?;
 
