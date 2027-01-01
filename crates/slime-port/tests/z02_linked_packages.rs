@@ -365,3 +365,80 @@ fn c_missing_local_header_is_not_silently_ignored() {
     .expect("report diagnostic");
     assert_eq!(report.parse_errors, 1);
 }
+
+#[test]
+fn grouped_arithmetic_preserves_the_operand_tree() {
+    let expr = "-(x - (y - z)) * (x + y)";
+    let dir = source_tree(
+        "operands",
+        &[
+            ("go/go.mod", "module example.org/operands\ngo 1.21\n"),
+            (
+                "go/operands_test.go",
+                &format!(
+                    r#"package operands
+import "testing"
+func Score(x,y,z float64) float64 {{ return {expr} }}
+func TestScore(t *testing.T) {{ if Score(8,5,3) != -78 {{ t.Fatal("score") }} }}
+"#
+                ),
+            ),
+            (
+                "ts/package.json",
+                r#"{"name": "operands", "version": "0.1.0", "type":"module"}"#,
+            ),
+            (
+                "ts/operands.test.ts",
+                &format!(
+                    r#"import test from "node:test";
+import assert from "node:assert";
+export function score(x:number, y:number, z:number): number {{ return {expr}; }}
+test("score", () => {{ assert.strictEqual(score(8,5,3), -78); }});
+"#
+                ),
+            ),
+            (
+                "blood/operands.blood",
+                &format!(
+                    r#"pub fn score(x:i32, y:i32, z:i32) -> i32 {{ {expr} }}
+test "score" {{ assert score(8,5,3) == -78; }}
+"#
+                ),
+            ),
+            (
+                "c/operands.c",
+                &format!(
+                    r#"#include <assert.h>
+int score(int x, int y, int z) {{ return {expr}; }}
+void test_score(void) {{ assert(score(8,5,3) == -78); }}
+"#
+                ),
+            ),
+            (
+                "runner.c",
+                "void test_score(void); int main(void) { test_score(); return 0; }",
+            ),
+        ],
+    );
+    run(&dir.join("go"), "go", &["test", "."]);
+    run(&dir.join("ts"), "node", &["--test", "operands.test.ts"]);
+    run(
+        &dir,
+        "clang",
+        &["c/operands.c", "runner.c", "-o", "reference"],
+    );
+    run(&dir, "./reference", &[]);
+    for lang in [
+        SourceLang::Blood,
+        SourceLang::C,
+        SourceLang::Go,
+        SourceLang::TypeScript,
+    ] {
+        let folder = if lang == SourceLang::TypeScript {
+            "ts"
+        } else {
+            lang.as_str()
+        };
+        check(lang, &dir.join(folder), 1, 1, 1);
+    }
+}
