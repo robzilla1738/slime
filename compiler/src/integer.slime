@@ -1,0 +1,117 @@
+//! Checked arithmetic for integer declarations and array dimensions.
+//! Sign and magnitude are separate so the full u64 range and the most
+//! negative i64 can both be represented without a narrowing cast.
+
+@copy
+pub enum Status { Ready, Waiting, Invalid, Mismatch, Overflow, ZeroDivisor }
+
+@copy
+pub struct Number {
+    pub magnitude: u64,
+    pub negative: bool,
+    pub status: Status,
+}
+
+pub fn failed(reason: Status) -> Number {
+    Number { magnitude: 0u64, negative: false, status: reason }
+}
+
+pub fn ready(value: Number) -> bool {
+    match value.status { .Ready => true, _ => false }
+}
+
+pub fn bits(ty: str) -> u32 {
+    if ty == "i8" || ty == "u8" { return 8u32 }
+    if ty == "i16" || ty == "u16" { return 16u32 }
+    if ty == "i32" || ty == "u32" { return 32u32 }
+    if ty == "i64" || ty == "u64" || ty == "usize" || ty == "isize" { return 64u32 }
+    0u32
+}
+
+fn mask(ty: str) -> u64 {
+    let bit = 1u64 << (bits(ty) - 1u32)
+    bit + (bit - 1u64)
+}
+
+pub fn checked(ty: str, magnitude: u64, negative: bool) -> Number {
+    let width = bits(ty)
+    if width == 0u32 { return failed(.Invalid) }
+    let high = 1u64 << (width - 1u32)
+    let limit = if ty.starts_with("u") {
+        if negative { 0u64 } else { mask(ty) }
+    } else if negative { high } else { high - 1u64 }
+    if magnitude > limit { return failed(.Overflow) }
+    Number { magnitude: magnitude, negative: negative && magnitude != 0u64, status: .Ready }
+}
+
+fn encoded(ty: str, value: Number) -> u64 {
+    if value.negative { mask(ty) - (value.magnitude - 1u64) } else { value.magnitude }
+}
+
+fn decoded(ty: str, raw: u64) -> Number {
+    let all = mask(ty)
+    let value = raw & all
+    if ty.starts_with("i") && value > (all >> 1u32) {
+        return checked(ty, all - value + 1u64, true)
+    }
+    checked(ty, value, false)
+}
+
+pub fn unary(ty: str, op: u32, value: Number) -> Number {
+    if !ready(value) { return value }
+    if op == 0u32 { return checked(ty, value.magnitude, !value.negative) }
+    if op == 2u32 { return decoded(ty, ~encoded(ty, value)) }
+    failed(.Invalid)
+}
+
+fn sum(ty: str, left: Number, right: Number, subtract: bool) -> Number {
+    let a = left.magnitude
+    let b = right.magnitude
+    let rhs_negative = right.negative != subtract
+    if left.negative != rhs_negative {
+        if a >= b { return checked(ty, a - b, left.negative) }
+        return checked(ty, b - a, rhs_negative)
+    }
+    if a > 18446744073709551615u64 - b { return failed(.Overflow) }
+    checked(ty, a + b, left.negative)
+}
+
+fn shifted(ty: str, left: Number, right: Number, toward_high: bool) -> Number {
+    if right.negative || right.magnitude >= bits(ty).to_u64() { return failed(.Overflow) }
+    let count = right.magnitude.to_u32()
+    let value = encoded(ty, left)
+    if toward_high { return decoded(ty, value << count) }
+    let fill = if left.negative { mask(ty) ^ (mask(ty) >> count) } else { 0u64 }
+    decoded(ty, (value >> count) | fill)
+}
+
+pub fn binary(ty: str, op: u32, left: Number, right: Number) -> Number {
+    if !ready(left) { return left }
+    if !ready(right) { return right }
+    let a = left.magnitude
+    let b = right.magnitude
+    let negative = left.negative != right.negative
+    match op {
+        8u32 => decoded(ty, encoded(ty, left) | encoded(ty, right)),
+        9u32 => decoded(ty, encoded(ty, left) ^ encoded(ty, right)),
+        10u32 => decoded(ty, encoded(ty, left) & encoded(ty, right)),
+        11u32 => shifted(ty, left, right, true),
+        12u32 => shifted(ty, left, right, false),
+        13u32 => sum(ty, left, right, false),
+        14u32 => sum(ty, left, right, true),
+        15u32 => {
+            if b != 0u64 && a > 18446744073709551615u64 / b { return failed(.Overflow) }
+            checked(ty, a * b, negative)
+        }
+        16u32 => {
+            if b == 0u64 { return failed(.ZeroDivisor) }
+            checked(ty, a / b, negative)
+        }
+        17u32 => {
+            if b == 0u64 { return failed(.ZeroDivisor) }
+            if !ready(checked(ty, a / b, negative)) { return failed(.Overflow) }
+            checked(ty, a % b, left.negative)
+        }
+        _ => failed(.Invalid),
+    }
+}

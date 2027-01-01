@@ -1104,6 +1104,10 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             result
         }
         .Field => {
+            match constant_at(checked, off + eu) {
+                Some(i) => return lower_constant(mut c, checked.constants[i], ety.as_str()),
+                None => {}
+            }
             if c.descriptors.len() > 0usize {
                 match property(ast, eu, c.descriptors.as_slice()) {
                     Some((ty, text)) => {

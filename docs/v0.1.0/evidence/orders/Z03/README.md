@@ -939,3 +939,53 @@ python3 -B compiler/tests/pattern_numbers.py
 git show d9a0d479:compiler/tests/review_enum_bounds.py >target/z03/review_enum_bounds.py
 python3 -B target/z03/review_enum_bounds.py "$SLIME" "$Z03_SLIMEC" >target/z03/reviewer.log
 ```
+
+#### Checked integer constants and array dimensions
+
+On Darwin 27.3 arm64 with the Slime 0.0.10 Rust seed, Rust 1.100.1,
+Clang 23.1.8 and Python 3.15.3, the literal control in `17dc3412`
+passed. The interpreter printed the identifiers TOTAL and FINAL and C
+printed zeroes where the seed printed -22 and -3. All 16 initial invalid
+programs slipped through. `a44d2095` and `fac12efb` added independent
+failures for qualified and forward block constants, scope and width.
+
+`da4d4293` evaluates integer expressions before forming signatures and
+layouts. Both backends consume the same typed scalar at each use.
+Signed minimum values, unsigned high bits, checked intermediate values,
+shifts, cycles, zero divisors and lexical shadowing are covered. Run from
+the repository root with SLIME pointing to the absolute Rust seed path.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/repair/$d; done
+root=target/z03/repair
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/constant_expressions.py
+python3 -B compiler/tests/constant_widths.py
+python3 -B compiler/tests/nominal_execution.py
+python3 -B compiler/tests/declaration_failures.py
+python3 -B compiler/tests/pattern_numbers.py
+python3 -B compiler/tests/generic_calls.py
+```
+
+All 43 methods passed, including 20 malformed constant or dimension
+cases in the rejection method. The three builds took 7.154, 3.623 and
+3.114 seconds. Stage two and three C and executables were byte-identical.
+Compared with `4a225db7`, the stage two executable grew from 579,720 to
+596,856 bytes and C grew from 1,611,654 to 1,656,725 bytes. Track the
+17,136-byte compiler increase during final qualification. These are
+development compiler measurements. Guarded binary and speed acceptance
+remain open. The aggregate source check loop above at `534b691e` passed
+57/57 standard library, 213/213 package and 8/8 example paths.
+
+The evaluator covers integer types through 64 bits on this host.
+Noninteger expression folding, 128-bit and other target widths, compound
+symbolic dimensions with unspecialized generics, exhaustive corpus parity
+and cross-host qualification remain open.

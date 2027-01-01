@@ -10,6 +10,7 @@
 //!   build   - Full pipeline -> C11 -> clang native executable
 
 mod token
+mod integer
 mod lexer
 mod ast
 mod parser

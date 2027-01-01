@@ -1151,6 +1151,10 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             infer_ty(prog, ast, cg, ast.exprs[eu].a, expected)
         }
         .Field => {
+            match constant_at(cg.checked, cg.mod_off + eu) {
+                Some(_) => return cg.checked.expr_types[cg.mod_off + eu].clone(),
+                None => {}
+            }
             if cg.descriptors.len() > 0usize {
                 match property(ast, eu, cg.descriptors.as_slice()) {
                     Some((ty, _)) => return ty,
@@ -2163,6 +2167,10 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
             emit_bin_op_c(eu32, lv.as_str(), rv.as_str(), lt.as_str(), rt.as_str())
         }
         .Field => {
+            match constant_at(cg.checked, cg.mod_off + eu) {
+                Some(i) => return emit_constant(cg.checked.constants[i], cg.checked.expr_types[cg.mod_off + eu].as_str()),
+                None => {}
+            }
             if cg.descriptors.len() > 0usize {
                 match property(ast, eu, cg.descriptors.as_slice()) {
                     Some((ty, text)) => {

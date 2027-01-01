@@ -4,6 +4,7 @@
 
 use crate.token.{Diag, Edition, diag_new, unsigned_magnitude}
 use crate.ast.{Ast, ItemKind, ItemNode, NO_NODE, ast_new}
+use crate.integer.{Number, Status, binary, bits, checked, failed, ready, unary}
 use crate.parser.{ParseResult, parse_bytes}
 
 @copy
@@ -36,7 +37,22 @@ pub struct LoadedMod {
     pub diags: Vec<Diag>,
 }
 
+pub struct IntegerBinding {
+    pub owner: usize,
+    pub item: usize,
+    pub ty: String,
+    pub value: Number,
+}
+
+pub struct BlockConstant {
+    pub owner: usize,
+    pub block: usize,
+    pub item: usize,
+}
+
 pub struct ResolvedProgram {
+    pub block_constants: Vec<BlockConstant>,
+    pub integers: Vec<IntegerBinding>,
     pub mods: Vec<LoadedMod>,
     pub syms: Vec<SymEntry>,
     pub imports: Vec<String>,
@@ -283,19 +299,249 @@ pub fn resolve_entry(entry_path: str, edition: Edition) -> ResolvedProgram uses 
     }
 
     let mut program = ResolvedProgram {
+        block_constants: Vec.new(), integers: Vec.new(),
         mods: mods,
         syms: syms,
         imports: imports,
         diags: diags,
     }
     resolve_nominal_keys(mut program)
+    resolve_integers(mut program)
     resolve_array_lengths(mut program)
     program
 }
 
+pub fn integer_binding(prog: ResolvedProgram, owner: usize, item: usize) -> Option<usize> {
+    let mut i = 0usize
+    while i < prog.integers.len() {
+        if prog.integers[i].owner == owner && prog.integers[i].item == item { return Some(i) }
+        i += 1usize
+    }
+    None
+}
+
+fn number_token(ast: Ast, e: usize, ty: str, negative: bool) -> Number {
+    if ast.exprs[e].suffix.len() > 0usize && ast.exprs[e].suffix.as_str() != ty { return failed(.Mismatch) }
+    match unsigned_magnitude(ast.exprs[e].base, ast.exprs[e].text.as_str()) {
+        Some(mag) => checked(ty, mag, negative),
+        None => failed(.Overflow),
+    }
+}
+
+/// Items are visible throughout the enclosing block, including forward
+/// references. Lexical scope takes precedence over module imports.
+fn block_constant(prog: ResolvedProgram, mi: usize, site: u32, name: str) -> Option<usize> {
+    let mut inner = 0u32
+    let mut found: Option<usize> = None
+    let mut i = 0usize
+    while i < prog.block_constants.len() {
+        if prog.block_constants[i].owner == mi {
+            let b = prog.block_constants[i].block
+            let item = prog.block_constants[i].item
+            let start = prog.mods[mi].ast.blocks[b].start
+            if start >= inner && start <= site && site < prog.mods[mi].ast.blocks[b].end &&
+                prog.mods[mi].ast.items[item].name.as_str() == name {
+                inner = start
+                found = Some(item)
+            }
+        }
+        i += 1usize
+    }
+    found
+}
+
+pub fn constant_reference(prog: ResolvedProgram, mi: usize, e: usize) -> Option<(usize, usize)> {
+    let mut path = prog.mods[mi].ast.exprs[e].text.clone()
+    let mut parent = prog.mods[mi].ast.exprs[e].a
+    if parent == NO_NODE {
+        match block_constant(prog, mi, prog.mods[mi].ast.exprs[e].start, path.as_str()) {
+            Some(item) => return Some((mi, item)),
+            None => {}
+        }
+    }
+    while parent != NO_NODE && parent.to_usize() < prog.mods[mi].ast.exprs.len() {
+        let i = parent.to_usize()
+        if !match prog.mods[mi].ast.exprs[i].kind { .Path => true, .Field => true, _ => false } { return None }
+        let mut prefix = prog.mods[mi].ast.exprs[i].text.clone()
+        prefix.push_str("."); prefix.push_str(path.as_str())
+        path = prefix
+        parent = prog.mods[mi].ast.exprs[i].a
+    }
+    resolve_constant(prog, mi, path.as_str())
+}
+
+fn reference(prog: ResolvedProgram, mi: usize, e: usize) -> Option<usize> {
+    match constant_reference(prog, mi, e) {
+        Some((owner, item)) => integer_binding(prog, owner, item),
+        None => None,
+    }
+}
+
+pub fn integer_type(prog: ResolvedProgram, mi: usize, e: usize, fallback: str) -> String {
+    if e >= prog.mods[mi].ast.exprs.len() { return String.from(fallback) }
+    if prog.mods[mi].ast.exprs[e].suffix.len() > 0usize { return prog.mods[mi].ast.exprs[e].suffix.clone() }
+    let kind = prog.mods[mi].ast.exprs[e].kind
+    if match kind { .Path => true, .Field => true, _ => false } {
+        match reference(prog, mi, e) {
+            Some(i) => return prog.integers[i].ty.clone(),
+            None => {}
+        }
+    }
+    if match kind { .Unary => true, .Binary => true, _ => false } {
+        let left = prog.mods[mi].ast.exprs[e].a
+        let first = integer_type(prog, mi, left.to_usize(), "")
+        if first.len() != 0usize { return first }
+        let op = prog.mods[mi].ast.exprs[e].u32_val
+        let right = prog.mods[mi].ast.exprs[e].b
+        if right != NO_NODE && op != 11u32 && op != 12u32 {
+            return integer_type(prog, mi, right.to_usize(), fallback)
+        }
+    }
+    String.from(fallback)
+}
+
+fn evaluate(prog: ResolvedProgram, mi: usize, eid: u32, ty: str) -> Number {
+    let e = eid.to_usize()
+    if e >= prog.mods[mi].ast.exprs.len() || bits(ty) == 0u32 { return failed(.Invalid) }
+    let op = prog.mods[mi].ast.exprs[e].u32_val
+    let a = prog.mods[mi].ast.exprs[e].a
+    let b = prog.mods[mi].ast.exprs[e].b
+    match prog.mods[mi].ast.exprs[e].kind {
+        .Int => number_token(prog.mods[mi].ast, e, ty, false),
+        .Unary => {
+            if op == 0u32 && a != NO_NODE &&
+                match prog.mods[mi].ast.exprs[a.to_usize()].kind { .Int => true, _ => false } {
+                return number_token(prog.mods[mi].ast, a.to_usize(), ty, true)
+            }
+            unary(ty, op, evaluate(prog, mi, a, ty))
+        }
+        .Binary => {
+            let lhs = evaluate(prog, mi, a, ty)
+            if !ready(lhs) { return lhs }
+            let rhs_ty = if (op == 11u32 || op == 12u32) && b != NO_NODE {
+                integer_type(prog, mi, b.to_usize(), "u32")
+            } else { String.from(ty) }
+            binary(ty, op, lhs, evaluate(prog, mi, b, rhs_ty.as_str()))
+        }
+        .Path => bound_number(prog, mi, e, ty),
+        .Field => bound_number(prog, mi, e, ty),
+        _ => failed(.Invalid),
+    }
+}
+
+fn bound_number(prog: ResolvedProgram, mi: usize, e: usize, ty: str) -> Number {
+    match reference(prog, mi, e) {
+        Some(i) => {
+            if prog.integers[i].ty.as_str() != ty { return failed(.Mismatch) }
+            prog.integers[i].value
+        }
+        None => failed(.Invalid),
+    }
+}
+
+fn register_integer(mut prog: ResolvedProgram, mi: usize, item: usize) {
+    let t = prog.mods[mi].ast.items[item].ret_ty
+    if t == NO_NODE { return }
+    let ty = prog.mods[mi].ast.tys[t.to_usize()].name.clone()
+    if bits(ty.as_str()) > 0u32 {
+        prog.integers.push(IntegerBinding { owner: mi, item: item, ty: ty, value: failed(.Waiting) })
+    }
+}
+
+fn register_block_constants(mut prog: ResolvedProgram, mi: usize, b: usize) {
+    let mut i = prog.mods[mi].ast.blocks[b].stmts_start.to_usize()
+    let end = i + prog.mods[mi].ast.blocks[b].stmts_len.to_usize()
+    let first = prog.block_constants.len()
+    while i < end {
+        let stmt = prog.mods[mi].ast.stmt_ids[i].to_usize()
+        i += 1usize
+        if !match prog.mods[mi].ast.stmts[stmt].kind { .Item => true, _ => false } { continue }
+        let item = prog.mods[mi].ast.stmts[stmt].expr.to_usize()
+        if !match prog.mods[mi].ast.items[item].kind { .Const => true, _ => false } { continue }
+        let mut j = first
+        while j < prog.block_constants.len() {
+            let other = prog.block_constants[j].item
+            if prog.mods[mi].ast.items[item].name.as_str() == prog.mods[mi].ast.items[other].name.as_str() {
+                prog.diags.push(diag_new("E0210", "duplicate block constant",
+                    prog.mods[mi].ast.items[item].start, prog.mods[mi].ast.items[item].end))
+                break
+            }
+            j += 1usize
+        }
+        prog.block_constants.push(BlockConstant { owner: mi, item: item, block: b })
+        register_integer(mut prog, mi, item)
+    }
+}
+
+/// Evaluate forward dependencies without recursively walking declarations.
+/// A pass that makes no progress leaves a cycle or an unresolved dependent.
+fn resolve_integers(mut prog: ResolvedProgram) {
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        let mut n = 0usize
+        while n < prog.mods[mi].ast.top_items.len() {
+            let item = prog.mods[mi].ast.top_items[n].to_usize()
+            if match prog.mods[mi].ast.items[item].kind { .Const => true, _ => false } {
+                register_integer(mut prog, mi, item)
+            }
+            n += 1usize
+        }
+        let mut b = 0usize
+        while b < prog.mods[mi].ast.blocks.len() {
+            register_block_constants(mut prog, mi, b)
+            b += 1usize
+        }
+        mi += 1usize
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut i = 0usize
+        while i < prog.integers.len() {
+            if match prog.integers[i].value.status { .Waiting => true, _ => false } {
+                let owner = prog.integers[i].owner
+                let item = prog.integers[i].item
+                let body = prog.mods[owner].ast.items[item].body
+                let value = evaluate(prog, owner, body, prog.integers[i].ty.as_str())
+                if !match value.status { .Waiting => true, _ => false } {
+                    prog.integers[i].value = value
+                    changed = true
+                }
+            }
+            i += 1usize
+        }
+    }
+    let mut i = 0usize
+    while i < prog.integers.len() {
+        let value = prog.integers[i].value
+        if !ready(value) {
+            let owner = prog.integers[i].owner
+            let item = prog.integers[i].item
+            let code = match value.status { .Mismatch => "E0301", _ => "E0321" }
+            let reason = match value.status {
+                .Mismatch => "constant type mismatch",
+                .Waiting => "cyclic constant definition",
+                .Overflow => "integer overflow in constant expression",
+                .ZeroDivisor => "division by zero in constant expression",
+                _ => "expected a compile-time integer",
+            }
+            prog.diags.push(diag_new(code, reason, prog.mods[owner].ast.items[item].start, prog.mods[owner].ast.items[item].end))
+        }
+        i += 1usize
+    }
+}
+
+pub fn array_width(prog: ResolvedProgram, mi: usize, id: u32) -> Option<u64> {
+    if id == NO_NODE || id.to_usize() >= prog.mods[mi].ast.exprs.len() { return None }
+    let ty = integer_type(prog, mi, id.to_usize(), "usize")
+    let n = evaluate(prog, mi, id, ty.as_str())
+    if !ready(n) || n.negative || n.magnitude > 4294967295u64 { return None }
+    Some(n.magnitude)
+}
+
 /// A const generic in the enclosing declaration shadows a same-named
 /// module constant. Its length stays symbolic until specialization.
-fn generic_dimension(ast: Ast, site: u32, name: str) -> bool {
+pub fn generic_dimension(ast: Ast, site: u32, name: str) -> bool {
     let mut prefix = String.from("const ")
     prefix.push_str(name)
     prefix.push_str(":")
@@ -314,23 +560,6 @@ fn generic_dimension(ast: Ast, site: u32, name: str) -> bool {
     false
 }
 
-fn declared_width(prog: ResolvedProgram, mi: usize, t: usize) -> Option<u64> {
-    let dimension = prog.mods[mi].ast.tys[t].array_len.clone()
-    let name = dimension.as_str()
-    if name.len() == 0usize { return None }
-    let (owner, item) = match resolve_constant(prog, mi, name) {
-        Some(binding) => binding, None => return None,
-    }
-    if generic_dimension(prog.mods[mi].ast, prog.mods[mi].ast.tys[t].start, name) { return None }
-    let id = prog.mods[owner].ast.items[item].body
-    if id == NO_NODE { return None }
-    let e = id.to_usize()
-    match prog.mods[owner].ast.exprs[e].kind {
-        .Int => unsigned_magnitude(prog.mods[owner].ast.exprs[e].base, prog.mods[owner].ast.exprs[e].text.as_str()),
-        _ => None,
-    }
-}
-
 /// Apply module lookup to declared dimensions before building signatures,
 /// so [T; WIDTH] and [T; 3] share one layout even across module imports.
 fn resolve_array_lengths(mut prog: ResolvedProgram) {
@@ -338,13 +567,16 @@ fn resolve_array_lengths(mut prog: ResolvedProgram) {
     while mi < prog.mods.len() {
         let mut t = 0usize
         while t < prog.mods[mi].ast.tys.len() {
-            match declared_width(prog, mi, t) {
+            let count = prog.mods[mi].ast.tys[t].array_expr
+            if count == NO_NODE || generic_dimension(prog.mods[mi].ast, prog.mods[mi].ast.tys[t].start,
+                prog.mods[mi].ast.tys[t].array_len.as_str()) { t += 1usize; continue }
+            match array_width(prog, mi, count) {
                 Some(width) => {
                     let mut size = String.new()
                     size.push_u64_dec(width)
                     prog.mods[mi].ast.tys[t].array_len = size
                 }
-                None => {}
+                None => prog.diags.push(diag_new("E0320", "invalid array length", prog.mods[mi].ast.tys[t].start, prog.mods[mi].ast.tys[t].end)),
             }
             t += 1usize
         }
