@@ -3126,3 +3126,37 @@ test "consume a payload once and catch bare block errors" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_mask_any() {
+    let source = r#"namespace mask_any
+pub enum Mode { Use, Invert }
+pub fn detected(raw:[u8], mode:Mode) -> bool {
+    let a = std.simd.u8x64.load(raw,0u64)
+    let zero = std.simd.u8x64.splat(0u8)
+    let hit = match mode {
+        .Use => a & a,
+        .Invert => a & ~a,
+    }
+    (hit != zero).any()
+}
+test "match arms preserve high vector mask" {
+    let bytes:[u8;64] = [0u8;64]
+    assert !detected(bytes,.Use)
+    bytes[63] = 1u8
+    assert detected(bytes,.Use)
+    assert !detected(bytes,.Invert)
+}
+"#;
+    let dir = source_tree(
+        "mask_any",
+        &[
+            ("package.blood", "Package { name: \"mask_any\", caps: [] }\n"),
+            ("mask_any.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
