@@ -144,7 +144,81 @@ fn run_offset(data: [u8], pos: usize, base: usize) -> Result<usize, MediaError> 
     Ok(base + raw.to_usize())
 }
 
+const PICT: u32 = 0x70696374u32
+const AUXV: u32 = 0x61757876u32
+const TREF: u32 = 0x74726566u32
+const AUXL: u32 = 0x6175786cu32
+const AUXI: u32 = 0x61757869u32
+const MDHD: u32 = 0x6d646864u32
+const STTS: u32 = 0x73747473u32
+const CTTS: u32 = 0x63747473u32
+const EDTS: u32 = 0x65647473u32
+const ELST: u32 = 0x656c7374u32
+
+pub struct Timing {
+    pub scale: u32,
+    pub durations: Vec<u32>,
+    pub plays: u64,
+    pub auxiliary: Option<Span>,
+}
+
+// AVIF repeats use a single rate-one edit. Both track duration and
+// segment duration are in movie ticks, independent of the sample clock.
+fn repetitions(data: [u8], header: Span, edit: Span) -> Result<u64, MediaError> {
+    edit.require(20usize)?
+    let version = data[edit.start]
+    let flags = read_u32_be(data, edit.start)? & 0xffffffu32
+    let stride = if version == 1u8 { 8usize } else { 4usize }
+    if version > 1u8 || flags > 1u32 || read_u32_be(data, edit.start + 4usize)? != 1u32 ||
+       edit.size() != 12usize + stride * 2usize || read_u32_be(data, edit.end - 4usize)? != 65536u32 {
+        return Err(media_err(.UnsupportedFeature, edit.start, 1960u32))
+    }
+    let start = edit.start + 8usize
+    let segment = if version == 1u8 { read_u64_be(data, start)? } else { read_u32_be(data, start)?.to_u64() }
+    let origin = if version == 1u8 { read_u64_be(data, start + stride)? } else { read_u32_be(data, start + stride)?.to_u64() }
+    if segment == 0u64 || origin != 0u64 { return Err(media_err(.UnsupportedFeature, start, 1961u32)) }
+    let wide = data[header.start] == 1u8
+    header.require(if wide { 36usize } else { 24usize })?
+    let duration = if wide { read_u64_be(data, header.start + 28usize)? }
+                   else { read_u32_be(data, header.start + 20usize)?.to_u64() }
+    if flags == 0u32 { return Ok(1u64) }
+    if (wide && (duration == 0xffffffffffffffffu64 || duration == 0x7fffffffffffffffu64)) ||
+       (!wide && duration == 0xffffffffu64) { return Ok(0u64) }
+    if duration == 0u64 || duration % segment != 0u64 {
+        return Err(media_err(.UnsupportedFeature, start, 1962u32))
+    }
+    Ok(duration / segment)
+}
+
+fn sample_clock(data: [u8], media: Span, table: Span, samples: usize) -> Result<Timing, MediaError> {
+    media.require(20usize)?
+    let wide = data[media.start] == 1u8
+    if data[media.start] > 1u8 { return Err(media_err(.InvalidHeader, media.start, 1963u32)) }
+    let at = media.start + (if wide { 20usize } else { 12usize })
+    media.require(if wide { 32usize } else { 20usize })?
+    let scale = read_u32_be(data, at)?
+    let length = if wide { read_u64_be(data, at + 4usize)? } else { read_u32_be(data, at + 4usize)?.to_u64() }
+    let count = table.entries(data, 8usize)?
+    if scale == 0u32 || count > samples { return Err(media_err(.InvalidHeader, table.start, 1964u32)) }
+    let mut durations: Vec<u32> = Vec.with_capacity(samples)
+    let mut total = 0u64
+    for i in 0usize..count {
+        let pos = table.start + 8usize + i * 8usize
+        let run = read_u32_be(data, pos)?.to_usize()
+        let delta = read_u32_be(data, pos + 4usize)?
+        if run == 0usize || run > samples - durations.len() || delta == 0u32 {
+            return Err(media_err(.InvalidData, pos, 1965u32))
+        }
+        total += run.to_u64() * delta.to_u64()
+        for j in 0usize..run { durations.push(delta) }
+    }
+    if durations.len() != samples || length != total { return Err(media_err(.InvalidData, at, 1966u32)) }
+    Ok(Timing { scale: scale, durations: durations, plays: 1u64, auxiliary: None })
+}
+
 pub struct Track {
+    parent: u32,
+    pub timing: Option<Timing>,
     id: u32,
     pub width: u32,
     pub height: u32,
@@ -206,7 +280,11 @@ impl Reader {
         Ok(())
     }
 
-    fn track(mut self, data: [u8], trak: Span, wanted: u32) -> Result<Option<Track>, MediaError> {
+    fn track(mut self, data: [u8], trak: Span, wanted: u32, picture: bool) -> Result<Option<Track>, MediaError> {
+        let mut edits: Option<Span> = None
+        let mut reference_to: Option<Span> = None
+        let mut clock: Option<Span> = None
+        let mut deltas: Option<Span> = None
         let mut rest = trak
         let mut media: Option<Span> = None
         let mut header: Option<Span> = None
@@ -214,6 +292,8 @@ impl Reader {
             let (kind, item) = self.next(data, rest, 2usize)?
             if kind == MDIA { media = once(media, item)? }
             if kind == TKHD { header = once(header, item)? }
+            if picture && kind == TREF { reference_to = once(reference_to, item)? }
+            if picture && kind == EDTS { edits = once(edits, item)? }
             rest.start = item.end
         }
         let mdia = required(media, trak.start)?
@@ -223,12 +303,16 @@ impl Reader {
         while rest.start < rest.end {
             let (kind, item) = self.next(data, rest, 3usize)?
             if kind == HDLR { handler = once(handler, item)? }
+            if picture && kind == MDHD { clock = once(clock, item)? }
             if kind == MINF { container = once(container, item)? }
             rest.start = item.end
         }
         let hdlr = required(handler, mdia.start)?
         hdlr.require(12usize)?
-        if read_u32_be(data, hdlr.start + 8usize)? != VIDE { return Ok(None) }
+        let role = read_u32_be(data, hdlr.start + 8usize)?
+        if picture {
+            if role != PICT && role != AUXV { return Ok(None) }
+        } else if role != VIDE { return Ok(None) }
         let minf = required(container, mdia.start)?
         rest = minf
         let mut reference: Option<Span> = None
@@ -249,6 +333,8 @@ impl Reader {
         while rest.start < rest.end {
             let (kind, item) = self.next(data, rest, 5usize)?
             if kind == STSD { description = once(description, item)? }
+            if picture && kind == STTS { deltas = once(deltas, item)? }
+            if picture && kind == CTTS { return Err(media_err(.UnsupportedFeature, item.start, 1973u32)) }
             if kind == STSC { runs = once(runs, item)? }
             if kind == STSZ { sizes = once(sizes, item)? }
             if kind == STCO || kind == CO64 {
@@ -292,7 +378,22 @@ impl Reader {
             Some(value) => track_id(data, value)?,
             None => 0u32,
         }
-        Ok(Some(Track { id: id, width: w, height: h, in_band: codec == HEV1, config: config, samples: samples }))
+        let mut timing: Option<Timing> = None
+        let mut parent_id = 0u32
+        if picture {
+            let tkhd = required(header, trak.start)?
+            let mut time = sample_clock(data, required(clock, mdia.start)?, required(deltas, stbl.start)?, samples.len())?
+            if let Some(edts) = edits { time.plays = repetitions(data, tkhd, self.child(data, edts, 3usize, ELST)?)? }
+            if role == AUXV {
+                let parent = self.child(data, required(reference_to, trak.start)?, 3usize, AUXL)?
+                if parent.size() != 4usize { return Err(media_err(.InvalidHeader, parent.start, 1974u32)) }
+                parent_id = read_u32_be(data, parent.start)?
+                if parent_id == 0u32 { return Err(media_err(.InvalidHeader, parent.start, 1974u32)) }
+                time.auxiliary = Some(self.child(data, entry.suffix(78usize)?, 7usize, AUXI)?)
+            }
+            timing = Some(time)
+        }
+        Ok(Some(Track { parent: parent_id, timing: timing, id: id, width: w, height: h, in_band: codec == HEV1, config: config, samples: samples }))
     }
 
     fn index(self, data: [u8], offsets: Span, wide: bool, runs: Span, sizes: Span) -> Result<Vec<Span>, MediaError> {
@@ -570,7 +671,7 @@ impl Reader {
         while rest.start < rest.end {
             let (kind, item) = self.next(data, rest, 1usize)?
             if kind == MVEX { extensions = once(extensions, item)? }
-            if kind == TRAK && track.is_none() { track = self.track(data, item, wanted)? }
+            if kind == TRAK && track.is_none() { track = self.track(data, item, wanted, false)? }
             rest.start = item.end
         }
         let mut selected = match track {
@@ -641,4 +742,48 @@ test "fixed-size samples span two stsc runs and stay inside their mdat" {
     data[11usize] = 60u8
     data[39usize] = 1u8
     assert reader.index(data, offsets, false, runs, sizes).is_err()
+}
+
+// Select picture tracks separately from ordinary video. Keep all track
+// parsing on one reader so the box cap includes auxiliary alpha metadata.
+pub fn avif_tracks(data: [u8], limits: MediaLimits) -> Result<(Track, Option<Track>), MediaError> {
+    if data.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1918u32)) }
+    let mut reader = Reader { remaining: limits.max_chunks, limits: limits, media: Vec.new() }
+    let mut rest = Span { start: 0usize, end: data.len() }
+    let mut movie: Option<Span> = None
+    while rest.start < rest.end {
+        let (kind, item) = reader.next(data, rest, 0usize)?
+        if rest.start == 0usize && (kind != FTYP || item.size() < 8usize || read_u32_be(data, item.start)? != 0x61766973u32) {
+            return Err(media_err(.InvalidMagic, 0usize, 1967u32))
+        }
+        if kind == MOOF { return Err(media_err(.UnsupportedFeature, item.start, 1968u32)) }
+        if kind == MDAT { reader.media.push(item) }
+        if kind == MOOV { movie = once(movie, item)? }
+        rest.start = item.end
+    }
+    rest = required(movie, 0usize)?
+    let mut primary: Option<Track> = None
+    let mut auxiliary: Option<Track> = None
+    let mut id = 0u32
+    let mut parent = 0u32
+    while rest.start < rest.end {
+        let (kind, item) = reader.next(data, rest, 1usize)?
+        if kind == TRAK {
+            if let Some(track) = reader.track(data, item, AV01, true)? {
+                if track.parent != 0u32 {
+                    if auxiliary.is_some() || track.id == track.parent { return Err(media_err(.InvalidHeader, item.start, 1969u32)) }
+                    parent = track.parent
+                    auxiliary = Some(track)
+                } else {
+                    if primary.is_some() { return Err(media_err(.UnsupportedFeature, item.start, 1970u32)) }
+                    id = track.id
+                    primary = Some(track)
+                }
+            }
+        }
+        rest.start = item.end
+    }
+    if auxiliary.is_some() && parent != id { return Err(media_err(.InvalidHeader, 0usize, 1971u32)) }
+    let Some(main) = primary else { return Err(media_err(.InvalidHeader, 0usize, 1972u32)) }
+    Ok((main, auxiliary))
 }

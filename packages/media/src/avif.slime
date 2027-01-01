@@ -6,7 +6,8 @@
 //! AV1 still image decoding and full- or limited-range color conversion.
 
 pub use super.av1.{Av1Obu, parse_av1_obus}
-use super.av1.{Av1Still, decode_av1_still}
+use super.av1.{Av1Still, decode_av1_still, decode_av1_track}
+use super.mp4.{avif_tracks}
 
 use super.common.{
     MediaError, MediaLimits, ImageRgba, media_err,
@@ -977,8 +978,13 @@ pub fn decode_avif(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
         }
         mask = alpha.pixels
     }
-    let offset = info.item_offset
     let frame = meta.colour_grid.decode(data, meta.main, limits, meta.layout)?
+    rgba(meta, frame, mask.as_slice(), limits)
+}
+
+fn rgba(meta: Metadata, frame: Av1Still, mask: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
+    let info = meta.info
+    let offset = info.item_offset
     if frame.width != meta.layout.width.to_usize() || frame.height != meta.layout.height.to_usize() {
         return Err(media_err(.InvalidDimensions, offset, 751u32))
     }
@@ -1027,4 +1033,60 @@ pub fn decode_avif(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
         pixels.push(alpha)
     }
     Ok(ImageRgba { width: info.width, height: info.height, pixels: pixels })
+}
+
+/// Straight RGBA8 frames in presentation order. Each duration is in
+/// ticks of the media timescale. Zero plays means repeat indefinitely.
+pub struct AvifAnimation {
+    pub timescale: u32,
+    pub plays: u64,
+    pub durations: Vec<u32>,
+    pub frames: Vec<ImageRgba>,
+}
+
+/// Decode the picture and optional synchronized auxiliary alpha tracks
+/// of an avis sequence. A still-image primary item remains independently
+/// accessible through decode_avif.
+pub fn decode_avif_animation(data: [u8], limits: MediaLimits) -> Result<AvifAnimation, MediaError> {
+    let meta = parse_avif(data, limits)?
+    if meta.unsupported { return Err(media_err(.UnsupportedFeature, 0usize, 750u32)) }
+    let (primary, auxiliary) = avif_tracks(data, limits)?
+    let size = validate_image_rgba_bytes(meta.info.width, meta.info.height, limits, 0usize)?
+    if primary.samples.len() > limits.max_output_bytes / size {
+        return Err(media_err(.LimitExceeded, 0usize, 1975u32))
+    }
+    if primary.width != meta.layout.width || primary.height != meta.layout.height ||
+       auxiliary.is_some() != meta.info.has_alpha_item {
+        return Err(media_err(.InvalidDimensions, 0usize, 1976u32))
+    }
+    let colour = decode_av1_track(data, primary, limits)?
+    let Some(clock) = primary.timing else { return Err(media_err(.InvalidHeader, 0usize, 1977u32)) }
+    if colour.len() != clock.durations.len() { return Err(media_err(.InvalidData, 0usize, 1978u32)) }
+    let mut alpha: Vec<Av1Still> = Vec.new()
+    if let Some(mask) = auxiliary {
+        if mask.width != meta.layout.width || mask.height != meta.layout.height || mask.samples.len() != colour.len() {
+            return Err(media_err(.InvalidDimensions, 0usize, 1979u32))
+        }
+        alpha = decode_av1_track(data, mask, limits)?
+        let Some(time) = mask.timing else { return Err(media_err(.InvalidHeader, 0usize, 1980u32)) }
+        let Some(role) = time.auxiliary else { return Err(media_err(.InvalidHeader, 0usize, 1981u32)) }
+        if !alpha_property(data, Property { typ: role.start - 4usize, start: role.start, end: role.end }) ||
+           time.plays != clock.plays || alpha.len() != colour.len() {
+            return Err(media_err(.InvalidHeader, role.start, 1982u32))
+        }
+        for i in 0usize..colour.len() {
+            if time.durations[i].to_u64() * clock.scale.to_u64() != clock.durations[i].to_u64() * time.scale.to_u64() ||
+               !alpha[i].mono || alpha[i].width != colour[i].width || alpha[i].height != colour[i].height {
+                return Err(media_err(.InvalidData, role.start, 1983u32))
+            }
+        }
+    }
+    let mut frames: Vec<ImageRgba> = Vec.with_capacity(colour.len())
+    let empty: Vec<u8> = Vec.new()
+    for i in 0usize..colour.len() {
+        let plane = if alpha.is_empty() { empty.as_slice() } else { alpha[i].pixels.as_slice() }
+        let image = rgba(meta, colour[i], plane, limits)?
+        frames.push(take image)
+    }
+    Ok(AvifAnimation { timescale: clock.scale, plays: clock.plays, durations: clock.durations, frames: frames })
 }

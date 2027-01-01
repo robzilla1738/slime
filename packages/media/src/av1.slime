@@ -2,7 +2,7 @@
 //! Adaptive CDFs and filter tables from AV1 Specification sections 8-9.
 //! https://aomediacodec.github.io/av1-spec/
 use super.av1_restore.{Restoration, Unit, initial_unit}
-use super.mp4.{av1_track}
+use super.mp4.{av1_track, Track}
 use super.ivf.{Ivf}
 use super.av1_blend.{Wedge, intra_weight}
 use super.av1_warp.{Warp}
@@ -879,15 +879,18 @@ impl Entropy {
         for i in 0usize..values.len() { self.cdf.push(values[i]) }
     }
 
-    fn new(data: [u8], header: Header) -> Entropy {
+    fn new(data: [u8], header: Header, still: bool) -> Entropy {
+        // A lossless keyframe can seed a quantized or inter picture. Keep
+        // the same CDF offsets for every frame in a video sequence.
+        let compact = header.lossless && still
         let mut r = Entropy { pos: 0usize, value: 0u32, width: 32768u32,
-                              mv_base: 0usize, video_base: 0usize, cdf: Vec.with_capacity(if header.lossless { 2572usize } else { 7063usize }), adapt: header.adapt, invalid: false }
+                              mv_base: 0usize, video_base: 0usize, cdf: Vec.with_capacity(if compact { 2572usize } else { 7063usize }), adapt: header.adapt, invalid: false }
         r.initialize(DEFAULT_CDF)
-        if !header.lossless {
+        if !compact {
             r.initialize(TX_CDF)
             setup_coefficients(mut r.cdf, header.base)
         }
-        if !header.lossless || header.copy || header.inter {
+        if !compact || header.copy || header.inter {
             r.mv_base = r.cdf.len()
             r.initialize(JOINT_CDF)
             r.initialize(MV_CDF)
@@ -3261,7 +3264,7 @@ fn init_tile(data: [u8], seq: Sequence, header: Header, w: usize, h: usize, acti
     let mut cdef: Vec<u8> = Vec.new()
     for i in 0usize..(((w + 15usize) / 16usize) * ((h + 15usize) / 16usize)) { cdef.push(255u8) }
     Tile { motion: Field.new(w, h, seq.sb, active && (header.copy || header.inter)), seq: seq, header: header,
-           quant: header.base, cdef: cdef, r: Entropy.new(data, header),
+           quant: header.base, cdef: cdef, r: Entropy.new(data, header, seq.still),
            y: Plane.new(w, h), u: Plane.new(cw, ch), v: Plane.new(cw, ch) }
 }
 
@@ -3603,7 +3606,10 @@ pub fn decode_av1_ivf(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, 
 
 /// Decode the first self-contained av01 track in sample order.
 pub fn decode_mp4_av1(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
-    let track = av1_track(data, limits)?
+    decode_av1_track(data, av1_track(data, limits)?, limits)
+}
+
+pub fn decode_av1_track(data: [u8], track: Track, limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
     let config = Av1Packet { start: track.config.start, end: track.config.end }
     let mut packets: Vec<Av1Packet> = Vec.new()
     for i in 0usize..track.samples.len() {
