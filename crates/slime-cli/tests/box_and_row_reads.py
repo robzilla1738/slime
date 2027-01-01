@@ -60,17 +60,28 @@ REJECT = [
         if let .Label {text} = rows[0usize].key { rows.clear(); println(text.as_str()) }
     }""",
     "fn bad(rows:Vec<Entry>)->Key { rows[0usize].key }",
+    """fn read(x:Node, mut whole:Box<Node>) {}
+    fn bad(mut b:Box<Node>) { read(b.get(),mut b) }""",
+    """struct Text { s:String }
+    fn read(x:Text) -> str from x { x.s.as_str() }
+    fn bad()->str {
+        let b=Box.new(Text {s:String.from("hi")})
+        read(b.get())
+    }""",
 ]
 
 
 def test_box_and_row_reads():
     with tempfile.TemporaryDirectory() as work:
         source = Path(work) / "main.slime"
-        for case in REJECT:
+        codes = ["E0301", "E0301", "E0409", "E_MOVE_OUT_OF_BORROW",
+                 "E0409", "E0401", "E0404", "E0409"]
+        for case, expected in zip(REJECT, codes, strict=True):
             source.write_text(TYPES + case + "\nfn main() {}")
             check = subprocess.run([SLIME, "check", source, "--json"], cwd=work, capture_output=True)
             errors = [d["code"] for d in json.loads(check.stdout) if d["severity"] == "error"]
             print("reject", errors)
+            assert expected in errors, (case, errors)
             assert check.returncode and errors and all(not e.startswith("E01") for e in errors), case
         source.write_text(PROGRAM)
         for engine in ["vm", "jit", "native"]:
