@@ -1,0 +1,26 @@
+@copy
+enum Datum { Missing, Record([u8]), Pair([u8], u64), Row { tag:u64, data:[u8] } }
+
+pub fn main() -> i32 {
+    let source = [4u8, 7u8]
+    let payload: Datum = .Record(source[..])
+    if payload != .Record([4u8, 7u8]) { return 1 }
+    if payload == .Record([4u8]) { return 2 }
+    let maybe: Option<[u8]> = .Some(source[..])
+    if maybe != .Some([4u8, 7u8]) { return 3 }
+    if maybe == .Some([]) { return 4 }
+    let pair: Datum = .Pair(source[..], 11u64)
+    if pair != .Pair([4u8, 7u8], 11u64) { return 5 }
+    let err: Result<usize, [u8]> = .Err(source[..])
+    if err != .Err([4u8, 7u8]) { return 6 }
+    let numbers: Option<[i64]> = .Some([11i64, -17i64])
+    let .Some(data) = numbers else { return 7 }
+    if data[1usize] != -17i64 { return 8 }
+    if payload != Datum.Record([4u8, 7u8]) { return 9 }
+    if maybe != Some([4u8, 7u8]) { return 10 }
+    if err != Err([4u8, 7u8]) { return 11 }
+    let row = Datum.Row { data: [5u8, 6u8, 7u8], tag: 3u64 }
+    let .Row { tag, data } = row else { return 12 }
+    if tag != 3u64 || data[2usize] != 7u8 { return 13 }
+    0
+}
