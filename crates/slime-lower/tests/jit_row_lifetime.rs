@@ -1,0 +1,66 @@
+//! Unstable dense positions must not change ownership of nested handles.
+#[allow(dead_code)]
+#[path = "support/t11_t12_parity.rs"]
+mod support;
+use slime_cranelift::{JitOptions, LiveSession};
+use slime_vm::Value;
+
+fn exercise(program: &str) {
+    let mir = support::compile_mir_opts(
+        "jit_row_lifetime",
+        program,
+        slime_check::PointerWidth::W64,
+        slime_check::Edition::V05,
+        None,
+        false,
+    );
+    let mut jit = LiveSession::new(mir, JitOptions::default()).expect("compile");
+    assert_eq!(
+        jit.call_by_name("run", vec![]).expect("execute"),
+        Value::I32(27)
+    );
+    assert!(jit.alloc_count() > 0);
+    assert_eq!(
+        jit.free_count(),
+        jit.alloc_count(),
+        "leaked backing allocations"
+    );
+}
+
+#[test]
+fn scalar_control() {
+    exercise(
+        r#"
+        pub fn run() -> i32 {
+            let mut t = table.<i32>.new()
+            let id = t.insert(27)
+            t.remove(id)
+            27
+        }"#,
+    );
+}
+
+#[test]
+fn nested_rows_survive_compaction() {
+    exercise(
+        r#"
+        struct Row { label: String, data: Vec<i32> }
+        fn row(n: i32) -> Row {
+            let mut data: Vec<i32> = Vec.new()
+            data.push(n)
+            Row { label: String.from("live"), data: data }
+        }
+        pub fn run() -> i32 {
+            let mut t = table.<Row>.new()
+            let a = t.insert(row(1))
+            let b = t.insert(row(2))
+            let _ = t.insert(row(3))
+            t.remove(b)
+            t.swap_remove(a)
+            let _ = t.insert(row(4))
+            t.clear()
+            let _ = t.insert(row(5))
+            27
+        }"#,
+    );
+}
