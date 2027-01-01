@@ -1251,11 +1251,9 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
         }
         .EnumShort => String.from(expected),
         .StructLit => {
-            let checked = cg.checked.expr_types[cg.mod_off + eu].clone()
-            if checked.contains("<") || is_enum_ty(prog, checked.as_str()) {
-                return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str())
-            }
-            type_key(ast, ast.exprs[eu].text.as_str())
+            // Module qualification is a spelling, not an additional layout.
+            // The checker resolves both structures and payload variants.
+            concrete_type(ast, cg.checked.instances, cg.active, checked.as_str())
         }
         .Unary => {
             if ast.exprs[eu].u32_val == 1u32 { return String.from("bool") }
