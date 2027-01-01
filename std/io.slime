@@ -996,7 +996,7 @@ fn pow10_exact_f64(k: i32) -> f64 {
 /// malformed exponents, and finite overflow to infinity.
 @no_alloc
 pub fn parse_f64_slice(bytes: [u8], start: usize, end: usize) -> Result<f64, NumParseError> {
-    parse_finite_decimal(bytes, start, end, false, false)
+    parse_decimal_token(bytes, start, end, .Strict, false)
 }
 
 /// Parses a finite decimal with optional sign and optional integer digits
@@ -1004,14 +1004,14 @@ pub fn parse_f64_slice(bytes: [u8], start: usize, end: usize) -> Result<f64, Num
 /// must have a digit after it. Error offsets refer to the original input.
 @no_alloc
 pub fn parse_signed_decimal_slice(bytes: [u8], start: usize, end: usize) -> Result<f64, NumParseError> {
-    parse_finite_decimal(bytes, start, end, true, false)
+    parse_decimal_token(bytes, start, end, .Signed, false)
 }
 
 /// Parses the signed decimal grammar directly at binary32 precision.
 /// No intermediate binary64 rounding is applied to the input.
 @no_alloc
 pub fn parse_signed_f32_slice(bytes: [u8], start: usize, end: usize) -> Result<f32, NumParseError> {
-    let value = parse_finite_decimal(bytes, start, end, true, true)?
+    let value = parse_decimal_token(bytes, start, end, .Signed, true)?
     Ok(value.to_f32())
 }
 
@@ -1163,8 +1163,36 @@ fn decimal_magnitude(bytes: [u8], first: usize, end: usize, mantissa: u64, digit
     Ok(value)
 }
 
+/// Parses an IEEE token at binary32 precision. Accepts an optional sign,
+/// a trailing decimal point, and case-insensitive nan, inf and infinity.
+/// Overflow produces a signed infinity. Whitespace is not consumed.
 @no_alloc
-fn parse_finite_decimal(bytes: [u8], start: usize, end: usize, signed_fraction: bool, narrow: bool) -> Result<f64, NumParseError> {
+pub fn parse_ieee_f32_slice(bytes: [u8], start: usize, end: usize) -> Result<f32, NumParseError> {
+    let value = parse_decimal_token(bytes, start, end, .Ieee, true)?
+    Ok(value.to_f32())
+}
+
+/// As parse_ieee_f32_slice, with direct binary64 rounding.
+@no_alloc
+pub fn parse_ieee_f64_slice(bytes: [u8], start: usize, end: usize) -> Result<f64, NumParseError> {
+    parse_decimal_token(bytes, start, end, .Ieee, false)
+}
+
+enum DecimalGrammar { Strict, Signed, Ieee }
+
+@no_alloc
+fn decimal_word(bytes: [u8], pos: usize, end: usize, word: str) -> bool {
+    if end - pos != word.len() { return false }
+    let expected = word.as_bytes()
+    for i in 0usize..expected.len() {
+        if (bytes[pos + i] | 32u8) != expected[i] { return false }
+    }
+    true
+}
+
+@no_alloc
+fn parse_decimal_token(bytes: [u8], start: usize, end: usize, grammar: DecimalGrammar, narrow: bool) -> Result<f64, NumParseError> {
+    let signed_fraction = grammar != .Strict
     if start >= end || end > bytes.len() {
         return Err(NumParseError { offset: start, kind: .Empty })
     }
@@ -1181,6 +1209,16 @@ fn parse_finite_decimal(bytes: [u8], start: usize, end: usize, signed_fraction: 
     if signed_fraction && !neg && bytes[pos] == 43u8 {
         pos += 1usize
         if pos == end { return Err(NumParseError { offset: pos, kind: .InvalidDigit }) }
+    }
+    if grammar == .Ieee {
+        if decimal_word(bytes, pos, end, "nan") {
+            let nan = f64.from_bits(0x7ff8000000000000u64)
+            return Ok(if neg { -nan } else { nan })
+        }
+        if decimal_word(bytes, pos, end, "inf") || decimal_word(bytes, pos, end, "infinity") {
+            let inf = f64.from_bits(0x7ff0000000000000u64)
+            return Ok(if neg { -inf } else { inf })
+        }
     }
     let first_d = ascii_digit_u64(bytes[pos])
     if first_d >= 10u64 && !(signed_fraction && bytes[pos] == 46u8) {
@@ -1203,7 +1241,8 @@ fn parse_finite_decimal(bytes: [u8], start: usize, end: usize, signed_fraction: 
             }
         } else if !point && bytes[pos] == 46u8 {
             point = true
-            if pos + 1usize >= end || ascii_digit_u64(bytes[pos + 1usize]) >= 10u64 {
+            if (grammar != .Ieee || first_d >= 10u64) &&
+                (pos + 1usize >= end || ascii_digit_u64(bytes[pos + 1usize]) >= 10u64) {
                 return Err(NumParseError { offset: pos + 1usize, kind: .InvalidDigit })
             }
         } else {
@@ -1233,7 +1272,13 @@ fn parse_finite_decimal(bytes: [u8], start: usize, end: usize, signed_fraction: 
     if pos != end {
         return Err(NumParseError { offset: pos, kind: .InvalidDigit })
     }
-    let val = decimal_magnitude(bytes, first, limit, mantissa, digits, order, narrow, start)?
+    let val = match decimal_magnitude(bytes, first, limit, mantissa, digits, order, narrow, start) {
+        Ok(magnitude) => magnitude,
+        Err(err) => {
+            if grammar != .Ieee || err.kind != .Overflow { return Err(err) }
+            f64.from_bits(0x7ff0000000000000u64)
+        },
+    }
     if neg { Ok(-val) } else { Ok(val) }
 }
 
