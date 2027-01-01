@@ -35,8 +35,8 @@ for name in ["dense_children","dense_budget"]:
 PY
 wc -c "$SLIME_BIN"
 cargo test --offline --locked -q -p slime-cli --test l03_recursive_structures -- deep_mutual_recursion_and_vec_tree_drop_native_and_jit native_recursive_drop_uses_iterative_scc_worklist_ir control_table_stale_and_wrong_table_rejected_safely round2_table_remove_non_copy_row_no_uaf
-cargo test --offline --locked -q -p slime-llvm --test l11_alloc_and_zst --test l11_review_alloc_adversarial 
-cargo test --offline --locked -q -p slime-lower --test d05_secret_wipe_holes enum_secret_payloads_mark_and_wipe_buffers_with_plain_control 
+cargo test --offline --locked -q -p slime-llvm --test l11_alloc_and_zst --test l11_review_alloc_adversarial
+cargo test --offline --locked -q -p slime-lower --test d05_secret_wipe_holes enum_secret_payloads_mark_and_wipe_buffers_with_plain_control
 ```
 
 Both programs returned zero on VM, JIT, native and Wasm. The 1,024-row
