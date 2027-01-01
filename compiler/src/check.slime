@@ -65,6 +65,8 @@ pub struct Lambda {
 }
 
 pub struct CheckResult {
+    pub table_sites: Vec<(usize, usize, String)>,
+    pub table_widths: Vec<(String, u32)>,
     pub exchanges: Vec<usize>,
     pub lambdas: Vec<Lambda>,
     pub closure_ids: Vec<u32>,
@@ -92,6 +94,7 @@ struct Forward {
 }
 
 struct CheckCtx {
+    table_sites: Vec<(usize, usize, String)>,
     exchanges: Vec<usize>,
     origins: Vec<u32>,
     forwards: Vec<Forward>,
@@ -335,6 +338,7 @@ pub fn is_num_ty(t: str) -> bool {
 }
 
 pub fn is_copy_primitive(t: str) -> bool {
+    if t == "TableStats" { return true }
     if t.starts_with("Id<") { return true }
     if t.starts_with("fn<") { return true }
     is_num_ty(t) || t == "bool" || t == "char" || t == "str" || t == "()" ||
@@ -1518,6 +1522,8 @@ fn table_type(prefix: str, row: str, suffix: str) -> String {
 }
 
 fn table_signature(row: str, name: str, mut params: Vec<String>) -> Option<String> {
+    if name == "stats" { return Some(String.from("TableStats")) }
+    if name == "capacity" { return Some(String.from("usize")) }
     if name == "len" { return Some(String.from("usize")) }
     if name == "is_empty" { return Some(String.from("bool")) }
     if name == "insert" || name == "try_insert" {
@@ -2593,6 +2599,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             match table_result {
                 Some(result) => {
                     if storage.len() != ell.to_usize() { ctx.diags.push(diag_new("E0309", "wrong table method arity", est, een)) }
+                    if etext == "stats" { ctx.table_sites.push((ctx.caller_mod, ctx.caller_item, base_ty.clone())) }
                     if (etext == "pair_mut" || etext == "with_mut") && first.starts_with("Option<") {
                         set_expr_ty(mut ctx, eid, first.as_str())
                         return first
@@ -2765,6 +2772,14 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 }
                 set_expr_ty(mut ctx, eid, expected)
                 return String.from(expected)
+            }
+            if bt == "TableStats" {
+                if fnm != "len" && fnm != "capacity" && fnm != "holes" && fnm != "retired_slots" &&
+                   fnm != "growth_count" && fnm != "bytes_used" {
+                    ctx.diags.push(diag_new("E0306", "unknown table statistic", est, een))
+                }
+                set_expr_ty(mut ctx, eid, "usize")
+                return String.from("usize")
             }
             if is_vec_ty(bt.as_str()) {
                 let swizzle = match swizzle_type(bt.as_str(), fnm) {
@@ -3087,6 +3102,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 let hint = if pi.to_usize() + 1usize < fields.len() { fields[pi.to_usize() + 1usize].clone() } else { String.from("unknown") }
                 let mut pt = if tid != NO_NODE { ty_to_str(ast, tid) } else { hint.clone() }
                 let mode = ast.closure_modes[(ast.exprs[eu].b + pi).to_usize()]
+                if hint.starts_with("mut ") && !match mode { .Mut => true, _ => false } {
+                    ctx.diags.push(diag_new("E0301", "closure must mark mutable parameters with mut", est, een))
+                }
                 if match mode { .Mut => true, _ => false } && !pt.starts_with("mut ") {
                     let mut arg = String.from("mut ")
                     arg.push_str(pt.as_str())
@@ -3512,6 +3530,7 @@ pub fn lift_closures(mut prog: ResolvedProgram, checked: CheckResult) {
 
 pub fn check_bodies(prog: ResolvedProgram) -> (CheckResult, Vec<GenericCall>) {
     let mut ctx = CheckCtx {
+        table_sites: Vec.new(),
         exchanges: Vec.new(),
         origins: Vec.new(), forwards: Vec.new(), escaped: Vec.new(),
         lambdas: Vec.new(), closure_ids: Vec.new(), active_closures: Vec.new(),
@@ -3614,5 +3633,5 @@ pub fn check_bodies(prog: ResolvedProgram) -> (CheckResult, Vec<GenericCall>) {
         li += 1usize
     }
     let instances = Instances { bodies: Vec.new(), calls: Vec.new() }
-    (CheckResult { exchanges: ctx.exchanges, lambdas: ctx.lambdas, closure_ids: ctx.closure_ids, constants: ctx.constants, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, view_sources: ctx.view_sources, module_calls: ctx.module_calls, mod_type_offsets: offsets }, ctx.generic_calls)
+    (CheckResult { table_sites: ctx.table_sites, table_widths: Vec.new(), exchanges: ctx.exchanges, lambdas: ctx.lambdas, closure_ids: ctx.closure_ids, constants: ctx.constants, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, view_sources: ctx.view_sources, module_calls: ctx.module_calls, mod_type_offsets: offsets }, ctx.generic_calls)
 }

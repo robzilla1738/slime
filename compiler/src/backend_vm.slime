@@ -10,7 +10,7 @@
 
 use crate.ast.{NO_NODE}
 use crate.lexer.{decode_utf8}
-use crate.table_index.{TableIndex, empty_table, copy_table, table_lookup, table_id, table_insert, table_remove}
+use crate.table_index.{TableIndex, empty_table, copy_table, table_holes, table_reserve, table_lookup, table_id, table_insert, table_remove}
 use crate.order_index.{IndexSlot, append_row, copy_index, erase_row, reserve_rows}
 use crate.check.{arithmetic_method, float_method, generic_inner, math_arity, is_float_vector, matrix_width, vector_component, vector_method, vector_width}
 use crate.integer.{arithmetic, arithmetic_op, checked, ready}
@@ -316,6 +316,15 @@ fn is_digits(s: str) -> bool {
 /// Index of a named field in the aggregate `agg_name` (struct declared order),
 /// tuple position (`0`, `1`, ...), or enum payload position (`__payloadN`).
 fn field_index(m: MirModule, agg_name: str, fname: str) -> Option<usize> {
+    if agg_name == "TableStats" {
+        if fname == "len" { return Some(0usize) }
+        if fname == "capacity" { return Some(1usize) }
+        if fname == "holes" { return Some(2usize) }
+        if fname == "retired_slots" { return Some(3usize) }
+        if fname == "growth_count" { return Some(4usize) }
+        if fname == "bytes_used" { return Some(5usize) }
+        return None
+    }
     if is_float_vector(agg_name) && fname.len() == 1usize {
         return Some(vector_component(fname.as_bytes()[0usize]))
     }
@@ -903,8 +912,19 @@ fn remove_row(mut data: Val, dense: usize, swap: bool) {
     }
 }
 
-fn table_method(mut data: Val, name: str, take key: Val, take item: Val) -> (bool, Val, String) {
+fn table_method(mut data: Val, name: str, width: u32, take key: Val, take item: Val) -> (bool, Val, String) {
     let count = data.kids.len()
+    if name == "capacity" { return (true, val_uint(data.table.capacity.to_u64()), String.new()) }
+    if name == "stats" {
+        let mut stats = val_agg("TableStats")
+        stats.kids.push(val_uint(count.to_u64()))
+        stats.kids.push(val_uint(data.table.capacity.to_u64()))
+        stats.kids.push(val_uint(table_holes(data.table, count).to_u64()))
+        stats.kids.push(val_uint(data.table.retired.to_u64()))
+        stats.kids.push(val_uint(data.table.growth.to_u64()))
+        stats.kids.push(val_uint(width.to_u64() * count.to_u64()))
+        return (true, stats, String.new())
+    }
     if name == "len" { return (true, val_uint(count.to_u64()), String.new()) }
     if name == "is_empty" { return (true, val_bool(count == 0usize), String.new()) }
     if name == "clear" {
@@ -919,7 +939,8 @@ fn table_method(mut data: Val, name: str, take key: Val, take item: Val) -> (boo
             return (false, val_unit(), String.from("table capacity overflow"))
         }
         let need = count.to_u32() + key.i.to_u32()
-        if need > data.table.capacity { data.table.capacity = need }
+        if !table_reserve(mut data.table, need) { return (false, val_unit(), String.from("table slot overflow")) }
+        data.kids.reserve(key.i.to_usize())
         return (true, val_unit(), String.new())
     }
     if name == "#rows" {
@@ -974,7 +995,7 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
             let key = if ol > 1u32 { eval_op(m, fi, os + 1u32, locals.as_slice()) } else { val_unit() }
             let item = if ol > 2u32 { eval_op(m, fi, os + 2u32, locals.as_slice()) } else { val_unit() }
             if locals[lid].table.arena != 0u32 {
-                return table_method(mut locals[lid], mname, take key, take item)
+                return table_method(mut locals[lid], mname, m.funcs[fi].rvals[rvi].op_code, take key, take item)
             }
             return collection_method(mut locals[lid], mname, ol - 1u32, take key, take item)
         }
@@ -1972,14 +1993,16 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                             } else if cname == "String.from" || cname == "String.new" || cname == "String.with_capacity" {
                                 out_v = if cname == "String.from" && cargs.len() > 0usize { val_str(cargs[0usize].s.as_str()) } else { val_str("") }
                             } else if cname == "table.new" || cname == "table.with_capacity" {
-                                let limit = if cargs.len() == 1usize { cargs[0usize].i } else { 0i64 }
+                                let limit = if cargs.len() == 1usize { cargs[0usize].i } else { 8i64 }
                                 if limit < 0i64 || limit > 4294967295i64 || runtime.last_arena == 4294967295u32 {
                                     return (false, val_unit(), String.from("table capacity or arena id overflow"))
                                 }
                                 runtime.last_arena += 1u32
                                 let mut data = val_agg("#table")
                                 data.table.arena = runtime.last_arena
-                                data.table.capacity = limit.to_u32()
+                                let _ = table_reserve(mut data.table, limit.to_u32())
+                                data.table.growth = 0u32
+                                data.kids.reserve(limit.to_usize())
                                 out_v = data
                             } else if cname == "Map.new" || cname == "Map.with_capacity" || cname == "Set.new" || cname == "Set.with_capacity" {
                                 let mut data = val_agg(if cname.starts_with("Map.") { "#map" } else { "#set" })

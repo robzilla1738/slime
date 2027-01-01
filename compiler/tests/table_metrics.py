@@ -35,6 +35,20 @@ class TableMetrics(unittest.TestCase):
             }
         """, "8\n21\n0\n4\n1\n4\n")
 
+    def test_generic_width(self):
+        self.compare("""
+            fn byte_count<T>(items: table<T>) -> usize { items.stats().bytes_used }
+            pub fn main() {
+                let mut numbers: table<i64> = table.new()
+                let mut flags: table<bool> = table.new()
+                let _ = numbers.insert(7i64)
+                let _ = flags.insert(true)
+                let _ = flags.insert(false)
+                println(byte_count(numbers))
+                println(byte_count(flags))
+            }
+        """, "8\n2\n")
+
     def test_snapshot(self):
         self.compare("""
             @copy struct Row { id: i32, live: bool }

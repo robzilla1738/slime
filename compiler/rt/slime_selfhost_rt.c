@@ -109,7 +109,7 @@ typedef struct {
     unsigned char *rows;
     slime_table_slot *slots;
     size_t width;
-    uint32_t len, capacity, count, first, last, arena, retired, growth;
+    uint32_t len, capacity, slot_capacity, count, first, last, arena, retired, growth;
     bool visiting;
 } slime_table;
 
@@ -149,27 +149,45 @@ static void slime_table_drop(void **captures) {
     slime_table_replace(captures[0], (slime_table){0});
 }
 
+typedef struct {
+    size_t f_len, f_capacity, f_holes, f_retired_slots, f_growth_count, f_bytes_used;
+} slime_table_stats;
+
+static slime_table_stats slime_table_snapshot(const slime_table *t, size_t width) {
+    if (width && t->len > SIZE_MAX / width) slime_trap("table byte count overflow");
+    return (slime_table_stats){t->len, t->capacity, t->count - t->retired - t->len,
+                               t->retired, t->growth, width * t->len};
+}
+
 static void slime_table_grow(slime_table *t, size_t cap) {
-    if (cap <= t->capacity) return;
-    if (cap > UINT32_MAX || !t->width || cap > SIZE_MAX / t->width ||
-        cap > SIZE_MAX / sizeof(slime_table_slot))
+    if (cap > UINT32_MAX - t->retired || !t->width || cap > SIZE_MAX / t->width)
         slime_trap("table capacity overflow");
+    size_t need = cap + t->retired;
+    if (need > SIZE_MAX / sizeof(slime_table_slot)) slime_trap("table slot overflow");
+    bool dense = cap > t->capacity;
+    bool sparse = need > t->slot_capacity;
+    if (!dense && !sparse) return;
     /* Leave both old buffers usable by unwinding guards on allocation failure. */
-    slime_table_slot *slots = malloc(cap * sizeof(*slots));
-    unsigned char *rows = malloc(cap * t->width);
-    if (!slots || !rows) {
+    slime_table_slot *slots = sparse ? malloc(need * sizeof(*slots)) : NULL;
+    unsigned char *rows = dense ? malloc(cap * t->width) : NULL;
+    if ((sparse && !slots) || (dense && !rows)) {
         free(slots);
         free(rows);
         slime_trap("out of memory");
     }
-    if (t->len) memcpy(rows, t->rows, t->len * t->width);
-    if (t->count) memcpy(slots, t->slots, t->count * sizeof(*slots));
-    free(t->rows);
-    free(t->slots);
-    t->slots = slots;
-    t->rows = rows;
-    t->capacity = (uint32_t)cap;
-    t->growth++;
+    if (dense) {
+        if (t->len) memcpy(rows, t->rows, t->len * t->width);
+        free(t->rows);
+        t->rows = rows;
+        t->capacity = (uint32_t)cap;
+        t->growth++;
+    }
+    if (sparse) {
+        if (t->count) memcpy(slots, t->slots, t->count * sizeof(*slots));
+        free(t->slots);
+        t->slots = slots;
+        t->slot_capacity = (uint32_t)need;
+    }
 }
 
 static slime_table slime_table_new(size_t width, size_t capacity) {
@@ -183,7 +201,7 @@ static slime_table slime_table_new(size_t width, size_t capacity) {
 
 static void slime_table_reserve(slime_table *t, size_t extra) {
     slime_table_require_exclusive(t);
-    size_t used = t->len + t->retired;
+    size_t used = t->len;
     if (extra > UINT32_MAX - used) slime_trap("table capacity overflow");
     slime_table_grow(t, used + extra);
 }
@@ -212,11 +230,9 @@ static uint32_t slime_table_lookup(const slime_table *t, slime_table_id id) {
 static bool slime_table_insert(slime_table *t, const void *value, slime_table_id *out, bool fixed, size_t width) {
     slime_table_require_exclusive(t);
     if (width != t->width) slime_trap("table row width mismatch");
-    if (t->len + t->retired == t->capacity) {
+    if (t->len == t->capacity || (t->first == UINT32_MAX && t->count >= t->slot_capacity)) {
         if (fixed) return false;
-        if (t->capacity == UINT32_MAX) slime_trap("table capacity overflow");
-        uint32_t cap = t->capacity > UINT32_MAX / 2 ? UINT32_MAX : t->capacity * 2;
-        slime_table_grow(t, cap ? cap : 1);
+        slime_table_reserve(t, t->len < t->capacity ? 1 : (t->len ? t->len : 4));
     }
     uint32_t slot = t->first;
     if (slot == UINT32_MAX) {

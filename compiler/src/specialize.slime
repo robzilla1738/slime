@@ -1,5 +1,6 @@
 //! Expand checked generic calls, including per-field descriptor dispatch.
 use crate.ast.{NO_NODE}
+use crate.table_layout.{collect_widths}
 use crate.token.{Diag, diag_new}
 use crate.resolve.{ResolvedProgram}
 use crate.check.{check_bodies, CheckResult, formal_type, infer_generic}
@@ -10,6 +11,7 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
     let (initial, calls) = check_bodies(prog)
     let mut result = initial
     result.instances = build_instances(prog, calls.as_slice(), mut result.diags)
+    collect_widths(prog, mut result)
     result
 }
 

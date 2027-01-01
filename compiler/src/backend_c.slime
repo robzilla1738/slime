@@ -5,6 +5,7 @@
 //! tagged enums, methods, `mut` pass-by-pointer, and `Fs`/`Process`/`Console`.
 
 use crate.instantiate.{concrete_type, const_argument, specialize_type}
+use crate.table_layout.{stat_width}
 use crate.reflection.{Descriptor, dispatch, expand_schema, projection, property}
 use crate.token.{IntBase, strip_underscores, wide_magnitude}
 use crate.ast.{
@@ -216,6 +217,7 @@ fn mangle_ty(t: str) -> String {
 }
 
 fn c_ty(t: str) -> String {
+    if t == "TableStats" { return String.from("slime_table_stats") }
     if t.starts_with("table<") { return String.from("slime_table") }
     if t.starts_with("Id<") { return String.from("slime_table_id") }
     if t == "CapacityError" { return String.from("uint8_t") }
@@ -1229,6 +1231,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             }
 
             let bt = infer_ty(prog, ast, cg, ast.exprs[eu].a, "unknown")
+            if bt == "TableStats" { return String.from("usize") }
             let fnm_s = projection(ast, eu, cg.descriptors.as_slice())
             let fnm = fnm_s.as_str()
             if bt.starts_with("(") && bt.ends_with(")") {
@@ -2777,7 +2780,8 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
                 o.push_str(field.as_str())
             } else {
                 o.push_str("f_")
-                o.push_str(mangle_ty(field.as_str()).as_str())
+                if bt == "TableStats" { o.push_str(field.as_str()) }
+                else { o.push_str(mangle_ty(field.as_str()).as_str()) }
             }
             o
         }
@@ -4091,12 +4095,22 @@ fn emit_table_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, sourc
         let mut init = String.from("slime_table_new(sizeof(")
         init.push_str(c_ty(row).as_str()); init.push_str("), ")
         if name == "with_capacity" { init.push_str(table_arg(prog, ast, mut cg, eu, 0usize).as_str()) }
-        else { init.push_str("0") }
+        else { init.push_str("8") }
         init.push_str(")")
         return init
     }
     let ptr = table_place(prog, ast, mut cg, ast.exprs[eu].a, source)
     let mut line = String.from("  ")
+    if name == "capacity" {
+        line.push_str(ptr.as_str()); line.push_str("->capacity")
+        return line
+    }
+    if name == "stats" {
+        line.push_str("slime_table_snapshot("); line.push_str(ptr.as_str()); line.push_str(", ")
+        line.push_u64_dec(stat_width(cg.checked, source).unwrap().to_u64())
+        line.push_str(")")
+        return line
+    }
     if name == "len" || name == "is_empty" {
         line.push_str(ptr.as_str()); line.push_str("->len")
         if name == "is_empty" { line.push_str(" == 0") }
