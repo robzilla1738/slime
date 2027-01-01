@@ -30,6 +30,7 @@ class PackageModules(unittest.TestCase):
             )
             (root / "src/lib.rs").write_text("pub mod model;\n")
             (model / "mod.rs").write_text("""
+mod _left_recursive;
 mod left;
 mod right;
 mod third;
@@ -37,6 +38,7 @@ pub use left::*;
 pub use right::*;
 pub use third::*;
 """)
+            (model / "_left_recursive.rs").write_text("pub const UNRELATED: i32 = 17;\n")
             (model / "left.rs").write_text("""
 use super::*;
 /// First turn.
@@ -62,6 +64,7 @@ fn main() { println!("{}", model::first(12) + model::second(2)); }
             out = root / "translated"
             self.run_checked(MIGRATE, "crate", root, "-o", out, "--check-rust")
             self.run_checked(SLIME, "check", out, "--offline")
+            self.assertIn("UNRELATED", (out / "src/model/_left_recursive.slime").read_text())
             client = root / "consumer"
             client.mkdir()
             (client / "slime.toml").write_text(
