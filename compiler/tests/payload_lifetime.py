@@ -89,6 +89,25 @@ class PayloadLifetime(unittest.TestCase):
             }
         """)
 
+    def test_while_let_cleanup(self):
+        self.check_balance("""
+            pub fn main() {
+                let mut names: Vec<String> = Vec.new()
+                names.push(String.from("alpha"))
+                names.push(String.from("beta"))
+                names.push(String.from("gamma"))
+                while let Some(name) = names.pop() {
+                    if name.as_str() == "gamma" { continue }
+                    if name.as_str() == "beta" { break }
+                }
+                assert names.len() == 1usize
+                while let Some(name) = names.pop() {
+                    assert name.as_str() == "alpha"
+                }
+                assert names.is_empty()
+            }
+        """)
+
     def test_result_and_drop(self):
         self.check_balance("""
             fn parse(ok: bool) -> Result<String,String> {
