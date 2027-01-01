@@ -284,7 +284,7 @@ def check_evidence_dossier(
     for gate in plan["gates"]:
         gid = gate["id"]
         counts = summary.get("gate_counts", {}).get(gid)
-        if f"| `{gid}` | {gate['metric']} | {counts} |" not in text:
+        if counts is not None and f"| `{gid}` | {gate['metric']} | {counts} |" not in text:
             errors.append(f"{gid} metric or counts do not match the plan and ledger")
 
     headers = {
@@ -355,8 +355,15 @@ def verify_candidate(
     errors: list[str] = []
     if plan is None:
         plan = loads_strict_json((repo / DEFAULT_PLAN_REL).read_text(encoding="utf-8"))
-    if ledger is None:
-        ledger = _load_ledger(repo, ledger_ref)
+    resolved = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "--end-of-options", f"{ledger_ref}^{{commit}}"],
+        text=True, capture_output=True,
+    )
+    if resolved.returncode or resolved.stdout.strip() != LEDGER_SHA:
+        errors.append("ledger revision differs from the reviewed snapshot or is unavailable")
+        ledger = None
+    elif ledger is None:
+        ledger = _load_ledger(repo, LEDGER_SHA)
     if workflow_text is None:
         workflow_text = (repo / DEFAULT_WORKFLOW_REL).read_text(encoding="utf-8")
     if evidence_text is None:
@@ -364,11 +371,11 @@ def verify_candidate(
 
     if verify_git:
         errors.extend(check_source(repo, CANDIDATE_BASE_SHA))
-        if _git(repo, "rev-parse", ledger_ref) != LEDGER_SHA:
-            errors.append("ledger revision differs from the reviewed snapshot")
     errors.extend(check_plan(plan))
-    ledger_errors, summary = check_ledger(repo, plan, ledger, verify_git=verify_git)
-    errors.extend(ledger_errors)
+    summary = {}
+    if ledger is not None:
+        ledger_errors, summary = check_ledger(repo, plan, ledger, verify_git=verify_git)
+        errors.extend(ledger_errors)
 
     rehearsal = _load_module(repo / "bench/v010/q09/rehearse_release.py")
     errors.extend(rehearsal.check_release_workflow(workflow_text))

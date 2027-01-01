@@ -152,7 +152,7 @@ Note on `Z06` moonshot column (`bench/v010/moonshot/results-macos-arm64.json`, v
 
 ## Missed Targets, External Open Checks & Owner Decisions
 
-Per `origin/v0.1.0/ledger` (`d9d6ec594691`): **`82` provisional orders** remain open (`56` with `missed: true`), **`50` orders** carry `external` owner-list items ([OWNER-LIST.md](../../../OWNER-LIST.md)), and **`5` moonshot orders** stay honestly `Missing functionality`:
+The pinned ledger `9ad5a5901fcc` records 82 provisional orders including 56 missed targets. The plan lists external dependencies for 50 orders in the [owner list](../../../OWNER-LIST.md). Five tracked areas still have missing functionality.
 
 1. **Five remaining software moonshots (Section A):** `D09` (AV1 pixel synth, Opus SILK/CELT, H.264/HEVC/VP9/AV1 video, VP8 inter-frames), `Q06` (`300`-package target + `5` external projects/maintainers; currently `81/81`), `Z01` (`>=90%` unedited fns + `0/26` whole-package `slime check`; currently `73.94%`), `Z02` (`>=85%` across `80` external open packages), `Z03` (full 285k-LOC Rust parity; currently `std` `49/57` `86.0%`, `packages` `131/150` `87.3%`).
 2. **Hardware (`OWNER-LIST.md`):** 6-vendor GPUs (NVIDIA, AMD, Intel, Apple, Qualcomm, ARM; discrete/resettable), physical iPhone & Android devices, Cortex-M / RISC-V / 3-family boards, wipeable PC & switchable power-cut host, real audio interface & DAW host, 64-core host, 4 GPU cluster machines, AVX-512/SVE/RVV hosts, clean Mac/Windows/Linux desktops & IME keyboards, quiet dual-host benchmark rigs.
