@@ -54,3 +54,14 @@ test "enum fields are evaluated left to right" {
         .Empty => { assert false },
     }
 }
+
+pub fn main() -> i32 {
+    let mut n = 6
+    let (first, second) = (n, bump(mut n))
+    let data = [n, bump(mut n)]
+    let difference = n - bump(mut n)
+    if first == 6 && second == 7 && data[0usize] == 7 && data[1usize] == 8 && difference == -1 && n == 9 {
+        return 0
+    }
+    1
+}

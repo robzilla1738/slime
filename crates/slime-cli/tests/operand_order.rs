@@ -1,3 +1,5 @@
+//! Observable evaluation order across mutations in value expressions.
+
 use std::process::Command;
 
 #[test]
