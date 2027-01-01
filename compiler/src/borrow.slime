@@ -12,7 +12,7 @@ use crate.ast.{
     Ast, ExprKind, ItemKind, NO_NODE, ParamMode, PatKind, StmtKind,
 }
 use crate.resolve.{ResolvedProgram, resolve_type, expand_use_paths, split_use_leaf}
-use crate.check.{CheckResult, array_elem_ty, base_type_head, generic_inner, is_copy_primitive, mutates_receiver, receiver_call, split_top_comma, ty_to_str, wrapped_method}
+use crate.check.{CheckResult, array_elem_ty, base_type_head, generic_inner, is_copy_primitive, is_exchange, mutates_receiver, receiver_call, split_top_comma, ty_to_str, wrapped_method}
 
 @copy
 enum MoveReason { Ordinary, Taken, Extracted }
@@ -574,7 +574,8 @@ fn borrow_call(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
                         if places_overlap(ast, projections[start..], projections[starts[di]..starts[di + 1usize]]) {
                             let mut msg = String.from("cannot pass `")
                             msg.push_str(rn.as_str()); msg.push_str("` as `mut` more than once in the same call")
-                            ctx.diags.push(diag_new("E0405", msg.as_str(), ast_s, ast_e))
+                            let code = if is_exchange(checked, mod_off + eu) { "E0404" } else { "E0405" }
+                            ctx.diags.push(diag_new(code, msg.as_str(), ast_s, ast_e))
                         }
                         di += 1usize
                     }

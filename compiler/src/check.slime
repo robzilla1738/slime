@@ -63,6 +63,7 @@ pub struct Lambda {
 }
 
 pub struct CheckResult {
+    pub exchanges: Vec<usize>,
     pub lambdas: Vec<Lambda>,
     pub closure_ids: Vec<u32>,
     pub constants: Vec<ScalarConstant>,
@@ -88,6 +89,7 @@ struct Forward {
 }
 
 struct CheckCtx {
+    exchanges: Vec<usize>,
     origins: Vec<u32>,
     forwards: Vec<Forward>,
     escaped: Vec<(usize, u32)>,
@@ -654,6 +656,50 @@ fn callable_type(ast: Ast, item: usize) -> String {
     }
     ty.push_str(">")
     ty
+}
+
+pub fn is_exchange(checked: CheckResult, slot: usize) -> bool {
+    let mut i = 0usize
+    while i < checked.exchanges.len() {
+        if checked.exchanges[i] == slot { return true }
+        i += 1usize
+    }
+    false
+}
+
+fn check_exchange(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, replace: bool, types: [String]) -> String {
+    let start = ast.exprs[eu].start
+    let end = ast.exprs[eu].end
+    let first = ast.exprs[eu].list_start.to_usize()
+    if types.len() != 2usize || ast.exprs[eu].ty_len != 0u32 ||
+       ast.call_args[first].label.len() > 0usize || ast.call_args[first + 1usize].label.len() > 0usize {
+        ctx.diags.push(diag_new("E0309", "exchange needs two positional arguments", start, end))
+        return String.from("unknown")
+    }
+    let mut i = first
+    while i < first + 2usize {
+        let value = ast.call_args[i].value
+        let arg = value.to_usize()
+        if i != first && replace {
+            if !match ast.call_args[i].mode { .Take => true, _ => false } {
+                ctx.diags.push(diag_new("E0406", "replacement value requires take", ast.exprs[arg].start, ast.exprs[arg].end))
+            }
+            check_lifetime(ast, mut ctx, value)
+        } else {
+            let mut root = arg
+            while match ast.exprs[root].kind { .Field => true, _ => false } { root = ast.exprs[root].a.to_usize() }
+            if !match ast.exprs[root].kind { .Path => true, _ => false } ||
+               !match ast.call_args[i].mode { .Mut => true, _ => false } {
+                ctx.diags.push(diag_new("E0405", "exchange requires a mutable local or field", ast.exprs[arg].start, ast.exprs[arg].end))
+            }
+        }
+        i += 1usize
+    }
+    if !tys_compatible(prog, types[0usize].as_str(), types[1usize].as_str()) {
+        ctx.diags.push(diag_new("E0301", "exchange requires identical storage types", start, end))
+    }
+    ctx.exchanges.push(ctx.ty_off + eu)
+    if replace { types[0usize].clone() } else { String.from("()") }
 }
 
 fn check_indirect(prog: ResolvedProgram, ast: Ast, els: u32, mut ctx: CheckCtx, signature: str, args: [String], start: u32, end: u32) -> String {
@@ -2131,7 +2177,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                             }
                             None => {
                                 let arity = math_arity(fn_name)
-                                if fn_name == "dot" {
+                                if fn_name == "swap" || fn_name == "replace" {
+                                    ty = check_exchange(prog, ast, mut ctx, eu, fn_name == "replace", arg_tys.as_slice())
+                                } else if fn_name == "dot" {
                                     ty = check_dot(mut ctx, arg_tys.as_slice(), est, een)
                                 } else if fn_name == "length" || fn_name == "normalize" || fn_name == "cross" {
                                     let cross = fn_name == "cross"
@@ -3169,6 +3217,7 @@ pub fn lift_closures(mut prog: ResolvedProgram, checked: CheckResult) {
 
 pub fn check_program(prog: ResolvedProgram) -> CheckResult {
     let mut ctx = CheckCtx {
+        exchanges: Vec.new(),
         origins: Vec.new(), forwards: Vec.new(), escaped: Vec.new(),
         lambdas: Vec.new(), closure_ids: Vec.new(), active_closures: Vec.new(),
         constants: Vec.new(), receivers: Vec.new(), generic_calls: Vec.new(), imported_calls: Vec.new(), caller_mod: 0usize, caller_item: 0usize,
@@ -3269,5 +3318,5 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
         li += 1usize
     }
     let instances = build_instances(prog, ctx.generic_calls.as_slice(), mut ctx.diags)
-    CheckResult { lambdas: ctx.lambdas, closure_ids: ctx.closure_ids, constants: ctx.constants, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, module_calls: ctx.module_calls, mod_type_offsets: offsets }
+    CheckResult { exchanges: ctx.exchanges, lambdas: ctx.lambdas, closure_ids: ctx.closure_ids, constants: ctx.constants, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, module_calls: ctx.module_calls, mod_type_offsets: offsets }
 }
