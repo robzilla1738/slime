@@ -1889,3 +1889,34 @@ test "predicate scope and early break" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_compact_record_return_stays_inline_and_receiver_mutates() {
+    let source = r#"namespace notes
+pub struct Note { pub text: str, pub count: u64 }
+@budget(max_heap_allocs: 0, runtime: true)
+pub fn note(source: str) -> Note {
+    Note { text: source.clone(), count: 0 }
+}
+pub fn Note.bump(mut n: Note) -> u64 {
+    n.count += 1u64
+    n.count
+}
+test "23 byte inline record and mutable receiver" {
+    let before = std.perf.heap_allocs()
+    let v = note("inline01234567890123456")
+    assert std.perf.heap_allocs() == before
+    assert v.text == "inline01234567890123456"
+    assert v.bump() == 1u64
+    assert v.bump() == 2u64
+}
+"#;
+    let dir = source_tree("notes", &[
+        ("package.blood", "Package { name: \"notes\", caps: [] }\n"),
+        ("notes.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
