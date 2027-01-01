@@ -664,7 +664,7 @@
    "agent": "codex-candidate",
    "branch": "v0.1.0/work/Q10-decide-v0-1-0-on-one-immutable-candidate",
    "since": "2027-01-01T12:00:52Z",
-   "until": "2027-01-02T02:02:01Z",
+   "until": "2027-01-02T02:06:35Z",
    "writes": [
     "Cargo.lock",
     "bench/v008/packages",
@@ -706,6 +706,7 @@
     "docs/v0.1.0/evidence/orders/Z03",
     "docs/v0.1.0/feature-evidence.json",
     "packages",
+    "tools/dist/pack_archive.py",
     "tools/dist/package_toolchain.sh",
     "tools/spec_facts.py",
     "tools/toolchain"
