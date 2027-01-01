@@ -45,7 +45,7 @@ def reference(data, rate, channels=1, mode="silk"):
     try:
         for packet in audio:
             config = packet[0] >> 3
-            assert {"silk": config < 12, "hybrid": 12 <= config < 16, "celt": config >= 16}[mode]
+            assert {"silk": config < 12, "hybrid": 12 <= config < 16, "celt": config >= 16, "mixed": 0 <= config <= 31}[mode]
             output = (ct.c_float * (5760 * channels))()
             n = lib.opus_decode_float(handle, packet, len(packet), output, 5760, 0)
             assert n > 0
