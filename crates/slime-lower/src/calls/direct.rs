@@ -549,20 +549,39 @@ impl<'a> MirLowerCtx<'a> {
         }
     }
 
-    pub(crate) fn is_pure_deferred_call_arg(&self, arg: &HirCallArg, mode: ParamMode) -> bool {
-        if !Self::is_pure_place_read(&arg.value) {
+    // Compute value arguments before activating pending exclusive loans.
+    // A user call, including an overloaded operator, can have effects and
+    // must remain a boundary even when its result is scalar.
+    fn pure_call_value(&self, expr: &HirExpr) -> bool {
+        if self.check.call_trait_ids.contains_key(&expr.id)
+            || !matches!(self.effective_expr_ty(expr),
+                Some(Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Vec(_, _) | Ty::Mat(_)))
+        {
             return false;
         }
-        if mode == ParamMode::Mut {
-            return true;
+        match &expr.kind {
+            HirExprKind::Literal(_) => true,
+            HirExprKind::Unary { expr, .. } => self.pure_call_value(expr),
+            HirExprKind::Binary { lhs, rhs, .. } => self.pure_call_value(lhs) && self.pure_call_value(rhs),
+            HirExprKind::MethodCall { base, method, args, .. } => {
+                args.is_empty()
+                    && matches!(method.as_str(),
+                        "to_u8" | "to_u16" | "to_u32" | "to_u64" | "to_usize"
+                        | "to_i8" | "to_i16" | "to_i32" | "to_i64" | "to_isize"
+                        | "to_f32" | "to_f64")
+                    && matches!(self.effective_expr_ty(base), Some(Ty::Int(_) | Ty::Float(_) | Ty::Bool))
+                    && self.pure_call_value(base)
+            }
+            _ => Self::is_pure_place_read(expr),
         }
-        self.check.expr_types.get(&arg.value.id).is_some_and(|ty| {
-            let concrete = slime_check::ty::subst_ty(ty, &self.type_args);
-            matches!(
-                concrete,
-                Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Vec(_, _) | Ty::Mat(_)
-            )
-        })
+    }
+
+    pub(crate) fn is_pure_deferred_call_arg(&self, arg: &HirCallArg, mode: ParamMode) -> bool {
+        if mode == ParamMode::Mut {
+            Self::is_pure_place_read(&arg.value)
+        } else {
+            self.pure_call_value(&arg.value)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
