@@ -4320,3 +4320,40 @@ test "saturate at word width and read the sign position" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_mut_choice() {
+    let source = r#"namespace mut_choice
+priv struct Pool { items:Vec<u8> }
+priv fn mark(mut buf:[u8]) {
+    if buf.len()>0u64 { buf[0u64]=88u8 }
+}
+priv fn visit(mut p:Pool,yes:bool,mut n:u64) {
+    let row:[u8]=if yes {
+        n+=1u64
+        p.items.slice_mut(n,3u64)
+    } else { p.items.slice_mut(0u64,0u64) }
+    mark(mut row)
+}
+test "evaluate the selected range endpoints once and retain mutable storage" {
+    let n:u64=0u64
+    let p=Pool {items:Vec.filled(4u64,0u8)}
+    visit(mut p,false,mut n)
+    assert n==0u64
+    visit(mut p,true,mut n)
+    assert n==1u64
+    assert p.items[1u64]==88u8
+}
+"#;
+    let dir = source_tree(
+        "mut_choice",
+        &[
+            ("package.blood", "Package { name: \"mut_choice\", caps: [] }\n"),
+            ("mut_choice.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
