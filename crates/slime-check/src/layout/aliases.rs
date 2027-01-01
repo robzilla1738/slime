@@ -280,8 +280,10 @@ impl Checker<'_> {
                     || else_branch.as_ref().is_some_and(|e| self.view_overlaps(e, other)),
             HirExprKind::Block(block) => block.tail.as_ref().is_some_and(|e| self.view_overlaps(e, other)),
             _ => match self.extract_place_path(expr) {
-                Some(place) if !self.borrowed_views.contains_key(&place.root) => place.overlaps(other),
-                _ => self.view_owners(expr).contains(&other.root),
+                Some(place) => self.places_alias(&place, other),
+                None => self.view_sources(expr).iter().any(|source| {
+                    source.same_storage(other) || self.places_alias(source, other)
+                }),
             }
         }
     }

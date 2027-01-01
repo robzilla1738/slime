@@ -49,7 +49,7 @@ impl Checker<'_> {
                 }
                 // Scalar and vector arguments are evaluated into values before
                 // the exclusive call loan begins. They retain no alias.
-                let aliased_views = p_i.root != p_j.root && self.views_alias(p_i.root, p_j.root);
+                let aliased_views = p_i.root != p_j.root && self.places_alias(p_i, p_j);
                 let col_overlap = col_name_sets_overlap(
                     self.effective_col_fields(p_i.root, fi.as_deref()),
                     self.effective_col_fields(p_j.root, fj.as_deref()),
@@ -178,7 +178,7 @@ impl Checker<'_> {
         for a in args {
             if let Some(arg_place) = self.extract_place_path(&a.value) {
                 if base_place.overlaps(&arg_place)
-                    || (base_place.root != arg_place.root && self.views_alias(base_place.root, arg_place.root))
+                    || (base_place.root != arg_place.root && self.places_alias(&base_place, &arg_place))
                 {
                     let bs = base_place.display(self.hir);
                     let as_s = arg_place.display(self.hir);
