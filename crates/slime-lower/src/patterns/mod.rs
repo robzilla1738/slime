@@ -486,6 +486,29 @@ impl MirLowerCtx<'_> {
         Operand::copy_local(result)
     }
 
+    // MIR uses the same integer carrier for u8, u16 and u32. Retain
+    // nominal field types when projecting slices so their loads use the
+    // element stride from the source declaration, including substitutions.
+    fn comparison_field(
+        &self,
+        owner: Option<&Ty>,
+        variant: Option<usize>,
+        index: usize,
+    ) -> Option<Ty> {
+        let Ty::Named(id, args) = owner? else { return None };
+        let field = if let Some(i) = variant {
+            match &self.hir.enums.get(id)?.variants.get(i)?.kind {
+                HirVariantKind::Unit => return None,
+                HirVariantKind::Tuple(fields) => fields.get(index)?,
+                HirVariantKind::Struct(fields) => &fields.get(index)?.ty,
+            }
+        } else {
+            &self.hir.structs.get(id)?.fields.get(index)?.ty
+        };
+        let ty = slime_check::resolve_hir_type(self.hir, field);
+        Some(slime_check::ty::subst_ty(&ty, args))
+    }
+
     fn require_equal(
         &self,
         bc: &mut BodyCtx,
@@ -519,12 +542,13 @@ impl MirLowerCtx<'_> {
                     targets.push((i as u64, bc.cur_block));
                     for (j, t) in v.payload.iter().enumerate() {
                         let project = |p: Place| p.downcast(i as u32).field(j as u32);
+                        let nominal = self.comparison_field(chk_ty, Some(i), j);
                         let payload_chk = match chk_ty {
                             Some(Ty::Option(inner)) if j == 0 => Some(inner.as_ref()),
                             Some(Ty::Result(ok, err)) if j == 0 => {
                                 Some(if i == 0 { ok.as_ref() } else { err.as_ref() })
                             }
-                            _ => None,
+                            _ => nominal.as_ref(),
                         };
                         self.require_equal(
                             bc,
@@ -568,18 +592,22 @@ impl MirLowerCtx<'_> {
                 self.require_equal(bc, [lhs, rhs], &view_ty, chk_ty, fail, span);
             }
             Type::Array(elem, _) | Type::Slice { elem, .. } => {
-                // Narrow byte slices (`str`, `String`, `[u8]`) projected from aggregates
-                // lose `narrow_views` on the root local, so bind them to byte-typed temps.
-                let is_byte_slice = matches!(ty, Type::Slice { .. })
-                    && matches!(chk_ty, Some(Ty::Str | Ty::String))
-                    || matches!(chk_ty, Some(Ty::Slice(e)) if matches!(e.as_ref(), Ty::Int(IntTy::U8)));
-                let (l, r) = if is_byte_slice {
+                let width = match chk_ty {
+                    Some(Ty::Str | Ty::String) => Some(8),
+                    Some(Ty::Slice(elem)) => match elem.as_ref() {
+                        Ty::Int(IntTy::U8 | IntTy::I8) => Some(8),
+                        Ty::Int(IntTy::U16 | IntTy::I16) => Some(16),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let (l, r) = if let (Type::Slice { .. }, Some(bits)) = (ty, width) {
                     let bind = |bc: &mut BodyCtx, p: Place| {
-                        if p.is_plain_local() && bc.func.narrow_views.get(&p.local) == Some(&8) {
+                        if p.is_plain_local() && bc.func.narrow_views.get(&p.local) == Some(&bits) {
                             return p;
                         }
                         let tmp = bc.new_temp(ty.clone(), span);
-                        bc.func.narrow_views.insert(tmp, 8);
+                        bc.func.narrow_views.insert(tmp, bits);
                         bc.emit(Statement::Assign {
                             place: Place::local(tmp),
                             rvalue: Rvalue::Use(Operand::Copy(p)),
@@ -639,7 +667,7 @@ impl MirLowerCtx<'_> {
                         bc,
                         [l.clone().field(i as u32), r.clone().field(i as u32)],
                         &f.ty,
-                        None,
+                        self.comparison_field(chk_ty, None, i).as_ref(),
                         fail,
                         span,
                     );
