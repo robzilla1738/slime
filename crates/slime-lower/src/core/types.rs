@@ -1301,11 +1301,12 @@ impl<'a> MirLowerCtx<'a> {
                     && !matches!(base_ty, Type::Ref { .. }))
                 || (p.mode == ParamMode::Read && !self.module.is_type_copy(&base_ty)
                     && (matches!(base_ty, Type::Struct(_))
-                        // A read of an owning enum borrows its storage,
-                        // including built-in Option and Result. Only take
-                        // parameters may transfer the payload to an arm.
+                        // A read-only match borrows. Built-in Option and
+                        // Result also permit by-value payload transfers.
+                        // Keep the call ABI consistent with the body.
                         || (matches!(base_ty, Type::Enum(_))
-                            && self.module.type_needs_drop(&base_ty))
+                            && self.module.type_needs_drop(&base_ty)
+                            && !self.check.transfers.consumes_param(f.def_id, i))
                         || self.module.is_type_linear(&base_ty)
                         || p.ty.as_ref().is_some_and(|t|
                             slime_check::resolve_hir_type(self.hir, t).read_by_reference(self.hir))))

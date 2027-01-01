@@ -460,6 +460,8 @@ struct Checker<'a> {
     active_mut_iters: Vec<ActiveMutIter>,
     /// Straight-line moved non-Copy locals.
     moved_locals: HashMap<LocalId, Span>,
+    // Pattern locals that refer to a read-mode Option or Result parameter.
+    sum_bindings: HashMap<LocalId, usize>,
     /// Borrowed slice/view locals tracked back to their owner for refill/escape checks.
     borrowed_views: HashMap<LocalId, BorrowedViewInfo>,
     view_access: Option<view_fields::Access>,
@@ -569,6 +571,7 @@ impl<'a> Checker<'a> {
             inferred_caps: t11::infer_private_uses(hir),
             active_mut_iters: Vec::new(),
             moved_locals: HashMap::new(),
+            sum_bindings: HashMap::new(),
             borrowed_views: HashMap::new(),
             view_access: None,
             conditional_writes: false,

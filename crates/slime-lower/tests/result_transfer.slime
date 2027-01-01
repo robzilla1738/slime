@@ -1,0 +1,15 @@
+struct Parcel { stamp: String }
+fn inspect(r: Result<Parcel,u64>) -> usize {
+    match r { Ok(p) => p.stamp.len(), Err(_) => 0usize }
+}
+fn unpack(r: Result<Parcel,u64>) -> String {
+    match r { Ok(p) => p.stamp, Err(_) => String.from("absent") }
+}
+pub fn main() -> i32 {
+    let item: Result<Parcel,u64> = Ok(Parcel { stamp: String.from("ticket") })
+    if inspect(item) != 6usize { return 1i32 }
+    if inspect(item) != 6usize { return 2i32 }
+    let stamp = unpack(item)
+    if stamp.as_str() != "ticket" { return 3i32 }
+    0i32
+}

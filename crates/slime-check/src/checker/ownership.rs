@@ -52,6 +52,7 @@ impl Checker<'_> {
                     if !matches!(ty, Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::Fn { .. })
                         && !self.copy_proven(&ty)
                     {
+                        self.record_sum_transfer(place.root);
                         self.move_access_exprs.insert(expr.id);
                         self.check_captured_write(&place, expr.span);
                     }
@@ -68,6 +69,7 @@ impl Checker<'_> {
         {
             if segments.len() == 1 && !self.copy_proven(&self.tctx.zonk(ty, true)) {
                 self.move_access_exprs.insert(expr.id);
+                self.record_sum_transfer(*lid);
                 self.invalidate_borrowed_views(*lid, expr.span);
                 self.moved_locals.insert(*lid, expr.span);
             }

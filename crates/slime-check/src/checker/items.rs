@@ -208,6 +208,7 @@ impl Checker<'_> {
         self.temp_row_view_ids.clear();
         self.mut_access_exprs.clear();
         self.move_access_exprs.clear();
+        self.sum_bindings.clear();
         self.opaque_locals.clear();
         for p in &t.params {
             let ty = self.lower_hir_type(&p.ty);
@@ -276,6 +277,7 @@ impl Checker<'_> {
         self.temp_row_view_ids.clear();
         self.mut_access_exprs.clear();
         self.move_access_exprs.clear();
+        self.sum_bindings.clear();
     }
 
     pub(crate) fn check_fn(&mut self, f: &HirFn) {
@@ -387,6 +389,7 @@ impl Checker<'_> {
         self.temp_row_view_ids.clear();
         self.mut_access_exprs.clear();
         self.move_access_exprs.clear();
+        self.sum_bindings.clear();
         self.opaque_locals.clear();
 
         let saved_moved = self.moved_locals.clone();
@@ -626,6 +629,7 @@ impl Checker<'_> {
         self.temp_row_view_ids.clear();
         self.mut_access_exprs.clear();
         self.move_access_exprs.clear();
+        self.sum_bindings.clear();
     }
 
     pub(crate) fn check_block(&mut self, block: &HirBlock, expected: Option<&Ty>) -> Ty {
