@@ -280,3 +280,56 @@ reader. SIMD generic widths and array repetition remain open. Non-UTF-8 Go
 strings, parallel subtests, cross-version Unicode differences, unusual array
 initializers and complete Blood type paths require more work. No full
 corpus rate, platform qualification or release acceptance is claimed.
+
+## Blood 0.0.27 · complete ANSI package
+
+Control `9256b5ba` passed the native two-file lane test while both files
+failed to parse in the reader. The four preexisting linked Blood cases
+passed. The same two-file failure affected the original ANSI package.
+
+At `d8ae85fa` both original files of `anomalyco/blood` package `pkg/ansi`
+at `b3b3ac58df3326d9992321c99a4e23195970d8d3` translated without edits.
+The reader preserved 166/166 comments, all 50 functions (46 implementation
+functions plus four private test helpers) and 14/14 tests. All 14 passed in
+both native Blood and Slime JIT. Cases cover split control strings,
+malformed bytes, differential scans and buffers larger than 32 KiB. A
+second independent test checks little-endian loads and writes, resize,
+private helper visibility, invalid UTF-8 replacement and a four-byte scalar.
+
+Darwin 27.3 arm64, Rust and Cargo 1.100.1, Clang 23.1.8, Go 1.27.5,
+Node 26.15.1, Blood 0.0.27 (`fcb6d629`), optimized Slime `34fcce2f`.
+Set ANSI to the pinned package directory, BLOOD_BIN and SLIME_BIN to
+absolute compiler paths and CARGO_TARGET_DIR to an isolated build directory.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_NO_VERDICT_CACHE=1
+cargo test --locked --offline -p slime-port --tests --no-fail-fast
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+cargo build --locked --offline --release -p slime-port
+PORT="$CARGO_TARGET_DIR/release/slime-port"
+OUT="$CARGO_TARGET_DIR/check-ansi"
+wc -c "$PORT"
+(cd "$ANSI" && BLOOD_JOBS=2 "$BLOOD_BIN" test --offline)
+/usr/bin/time -p "$PORT" pkg blood "$ANSI" -o "$OUT" --json
+"$SLIME_BIN" check "$OUT" --offline
+"$SLIME_BIN" test "$OUT" --offline --no-record --backend jit
+wc -c "$OUT"/src/*.slime
+```
+
+All 50 reader tests passed including 19 linked-package tests in 1.91 s.
+Strict Clippy passed. The 16.46 s release build produced a 1,637,024-byte
+reader, up 54,032 bytes from 1,582,992 (+3.41%). Translation took 0.08 s
+and emitted 97,551 bytes. Slime checked with zero errors and tested in
+1,639.88 ms including 400.61 ms compilation. Reader log SHA-256
+`2257dd52616d91449b2d97e967879bd86d591d889f680c1c9f606e3d686ed232`.
+Slime test log SHA-256
+`4c28327b593cd14de82bc6e3c7f1352701686ebcdcc4b6e5566c5db95b102760`.
+
+This establishes one pinned package. The 20-package threshold for each
+language, cross-platform qualification, size and performance remain open.
+Lane operations use portable fixed arrays with scalar loops for u8x16
+and u8x32. Hardware vectorization is unverified. Automatic private test
+placement currently covers one implementation file per namespace and
+internal test files with no exports or imports. More complex array length
+expressions produce parse errors. Go tidwall/match still needs work.
