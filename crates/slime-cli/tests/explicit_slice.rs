@@ -24,5 +24,8 @@ fn same_named_user_method_cannot_grant_exclusive_access() {
         .output()
         .expect("check shared access");
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("E0405"), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("E0405"),
+        "{output:?}"
+    );
 }

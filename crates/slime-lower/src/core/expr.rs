@@ -378,7 +378,17 @@ impl<'a> MirLowerCtx<'a> {
                         }
                     }
                 }
-                let ann_ty = ty.as_ref().map(|t| self.lower_hir_type(t));
+                let mut ann_ty = ty.as_ref().map(|t| self.lower_hir_type(t));
+                // A local [T] annotation describes the element type. The
+                // exclusive borrow comes from as_mut_slice, just as for an
+                // inferred binding. Preserve it before coercion can turn
+                // the operand into a shared view. A mutable binding alone
+                // never upgrades a shared source.
+                if let Some(Type::Slice { mutable, .. }) = &mut ann_ty {
+                    if *is_mut && self.check.is_exclusive_slice_init(self.hir, init) {
+                        *mutable = true;
+                    }
+                }
                 let init_op = if matches!(self.check.expr_types.get(&init.id), Some(Ty::VecList(_) | Ty::String))
                     && ann_ty.as_ref().is_some_and(Type::is_slice)
                 {

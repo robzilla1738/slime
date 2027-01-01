@@ -759,7 +759,7 @@ impl Checker<'_> {
                     self.invalid_pattern(pattern.span, "refutable binding requires if let, let else or match");
                 }
                 if matches!(self.tctx.resolve(&final_ty), Ty::Slice(_))
-                    && !matches!(&init.kind, HirExprKind::MethodCall { method, .. } if method=="as_mut_slice") {
+                    && !exclusive_slice_init(self.hir, &self.expr_types, init) {
                     collect_pat_locals(pattern, &mut self.shared_slices);
                 }
                 // Track borrowed slice/view bindings back to their owner for refill/escape safety
