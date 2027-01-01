@@ -1,3 +1,4 @@
+//! Check that the optional test clock does not grant unrelated capabilities.
 use std::process::{Command, Output};
 
 fn run(source: &str, backend: &str, flags: &[&str]) -> Output {
@@ -12,7 +13,7 @@ fn run(source: &str, backend: &str, flags: &[&str]) -> Output {
         ])
         .args(flags)
         .output()
-        .unwrap()
+        .expect("invoke slime test")
 }
 
 fn denied(run: Output) {

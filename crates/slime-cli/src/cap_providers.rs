@@ -680,8 +680,9 @@ pub(crate) enum HostCapabilities {
     Failing {
         trace: Vec<RecordedCapCall>,
     },
-    /// Default `slime test` sandbox: allows ONLY `Console` at runtime.
+    /// Test-local providers. No system clock unless explicitly granted.
     TestSandbox {
+        clock: Option<OsClock>,
         console: CaptureConsole,
         input: ScriptedInput,
         window: VirtualWindow,
@@ -861,9 +862,15 @@ impl HostCapabilities {
         Self::Failing { trace: Vec::new() }
     }
 
-    /// Constructs the default `slime test` sandbox allowing only `Console`.
+    #[cfg(test)]
     pub(crate) fn test_sandbox() -> Self {
+        Self::test_providers(false)
+    }
+
+    /// Construct a fresh isolated sandbox per test, including parallel workers.
+    pub(crate) fn test_providers(allow_clock: bool) -> Self {
         Self::TestSandbox {
+            clock: allow_clock.then(OsClock::new),
             console: CaptureConsole::new(),
             input: ScriptedInput::default(),
             window: VirtualWindow::default(),
@@ -970,7 +977,8 @@ impl CapabilityProvider for HostCapabilities {
                 "Stdio" => Ok(res_err(IoErrorKind::Io)),
                 _ => Err(TrapCode::MissingCapability),
             },
-            Self::TestSandbox { console, input, window, audio, .. } => match cap {
+            Self::TestSandbox { console, input, window, audio, clock, .. } => match cap {
+                "Clock" => clock.as_mut().ok_or(TrapCode::MissingCapability).and_then(|c| call_clock(c, method, args)),
                 "Console" => call_console_mem(console, method, args),
                 "Stdio" => call_stdio(method, args, false),
                 "Input" => input.call(method, args),
@@ -1183,7 +1191,8 @@ impl CapabilityProvider for HostCapabilities {
         match self {
             Self::RealOs { providers, .. } => Some(providers.clock.now_ns()),
             Self::Memory(m) => Some(m.clock.now_ns()),
-            Self::Recorded(_) | Self::TestSandbox { .. } | Self::Failing { .. } => None,
+            Self::TestSandbox { clock, .. } => clock.as_mut().map(ClockCap::now_ns),
+            Self::Recorded(_) | Self::Failing { .. } => None,
         }
     }
 
