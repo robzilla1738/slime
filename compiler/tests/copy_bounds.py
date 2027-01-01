@@ -67,6 +67,41 @@ class CopyBounds(unittest.TestCase):
         self.check("fn set(a: [u8]) { a[0usize] = 1u8 }", "E0402")
         self.check("fn set(a: mut [u8], b: mut [u8]) { a = b }", "E0402")
 
+    def test_copy_is_bound_to_the_defining_module(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            root = Path(work)
+            record = "pub struct Token { value: i32 }"
+            consume = """
+                pub fn consume(mut source: Vec<Token>, next: Token) -> i32 {
+                    let old = source[0usize]
+                    source[0usize] = next
+                    old.value
+                }
+            """
+            (root / "extra.slime").write_text("@copy\n" + record)
+            (root / "owned.slime").write_text(record)
+            entry = root / "main.slime"
+            for modules in ("mod extra\nmod owned", "mod owned\nmod extra"):
+                entry.write_text(modules + "\nmod other\npub fn main() {}")
+                for declaration, copy in [
+                    (record, False), ("@copy\n" + record, True),
+                    ("use crate.owned.{Token}", False), ("use crate.extra.{Token}", True),
+                    ("use crate.owned.*", False), ("use crate.extra.*", True),
+                ]:
+                    with self.subTest(modules=modules, declaration=declaration):
+                        (root / "other.slime").write_text(declaration + "\n" + consume)
+                        run = subprocess.run([os.environ["Z03_SLIMEC"], "check", entry],
+                                             capture_output=True, text=True, timeout=10)
+                        diagnostics = json.loads(run.stdout)["diags"]
+                        if copy:
+                            self.assertEqual(run.returncode, 0, diagnostics)
+                        else:
+                            self.assertGreater(run.returncode, 0)
+                            self.assertIn("E0403", [d["code"] for d in diagnostics])
+
+    def test_invalid_float_cast(self):
+        self.check("pub fn main() { println((-128.25f64).to_i8()) }", "E0310")
+
     def test_library(self):
         for path in ("std/ring.slime", "std/ordered_map.slime", "std/slotmap.slime",
                      "std/smallvec.slime", "packages/media/src/webp.slime"):
