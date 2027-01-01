@@ -1,0 +1,56 @@
+fn bump(mut n: i32) -> i32 {
+    n += 1
+    n
+}
+
+test "control reads after mutation" {
+    let mut n = 6
+    let (first, second) = (bump(mut n), n)
+    assert first == 7 && second == 7
+}
+
+test "tuple captures each value before the next mutation" {
+    let mut n = 6
+    let (a, b, c, d) = (n, bump(mut n), n, bump(mut n))
+    assert a == 6 && b == 7 && c == 7 && d == 8
+    assert n == 8
+}
+
+test "annotated tuple freezes before coercion" {
+    let mut n = 6
+    let pair: (i32, i32) = (n, bump(mut n))
+    let (old, new) = pair
+    assert old == 6 && new == 7
+}
+
+test "array captures before mutating call" {
+    let mut n = 6
+    let data = [n, bump(mut n), n]
+    assert data[0usize] == 6 && data[1usize] == 7 && data[2usize] == 7
+}
+
+test "binary expression reads the left operand first" {
+    let mut n = 6
+    let difference = n - bump(mut n)
+    assert difference == -1
+}
+
+test "array projection captures the original element" {
+    let mut values = [6, 12]
+    let (a, b) = (values[0usize], bump(mut values[0usize]))
+    assert a == 6 && b == 7
+}
+
+enum Sample {
+    Pair(i32, i32),
+    Empty,
+}
+
+test "enum fields are evaluated left to right" {
+    let mut n = 6
+    let sample: Sample = .Pair(n, bump(mut n))
+    match sample {
+        .Pair(a, b) => { assert a == 6 && b == 7 },
+        .Empty => { assert false },
+    }
+}
