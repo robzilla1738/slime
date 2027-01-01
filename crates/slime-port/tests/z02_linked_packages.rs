@@ -2183,3 +2183,30 @@ test "nonoverlapping receiver paths" {
     }
     check(SourceLang::Blood, &dir, 1, 3, 1);
 }
+
+#[test]
+fn blood_invalid_utf8_reports_the_offending_continuation_or_end() {
+    let source = r#"namespace offsets
+pub fn malformed(input:[u8])->u64 {
+    try { std.bytes.validate_utf8(input)?; 99u64 } catch { std.Malformed { at } => at }
+}
+test "reject at first unavailable or illegal byte" {
+    let truncated: [u8; 2] = [65u8, 194]
+    let bad: [u8; 3] = [224u8, 143, 191]
+    let noncontinuation: [u8; 3] = [239u8, 190, 65]
+    let valid: [u8;3] = [239u8, 190, 128]
+    assert malformed(truncated) == 2
+    assert malformed(bad) == 1
+    assert malformed(noncontinuation) == 2
+    assert malformed(valid) == 99
+}
+"#;
+    let dir = source_tree("offsets_utf8", &[
+        ("package.blood", "Package { name: \"offsets\", caps: [] }\n"),
+        ("offsets.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
