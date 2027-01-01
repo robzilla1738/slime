@@ -2053,6 +2053,33 @@ impl Emitter {
         }
     }
 
+    fn text_pattern(&self, method: &str, call: &syn::ExprMethodCall, rendered: &str) -> Option<String> {
+        if call.turbofish.is_some() || !matches!((method, call.args.len()),
+            ("contains" | "starts_with" | "ends_with" | "find" | "split" | "split_once"
+                | "strip_prefix" | "strip_suffix", 1) | ("replace", 2))
+        {
+            return None;
+        }
+        let receiver = self.infer_simple_expr_type(&call.receiver)?;
+        let custom_string = self.file_local_names.contains("String") || self.index.copy_types.contains_key("String");
+        match self.index.resolve_type_alias(&receiver) {
+            "str" => {}
+            "String" if !custom_string => {}
+            _ => return None,
+        }
+        let pattern = call.args.first()?;
+        if let Expr::Lit(syn::ExprLit { lit: Lit::Char(c), .. }) = unwrap_parens(pattern) {
+            return Some(escape_slime_plain_string(&c.value().to_string()));
+        }
+        // An iterator can retain the separator, so restrict temporary text
+        // to calls that finish using the pattern before returning.
+        if method == "split" || custom_string || self.infer_simple_expr_type(pattern)? != "char" {
+            return None;
+        }
+        let text = self.fresh_slice_tmp("_pattern", &[]);
+        Some(format!("({{ let mut {text} = String.new(); {text}.push({rendered}); {text} }}).as_str()"))
+    }
+
     fn render_method_call(&mut self, emc: &syn::ExprMethodCall) -> String {
         if let Some(value) = self.copied_lookup(emc) {
             return value;
@@ -2113,7 +2140,10 @@ impl Emitter {
         } else {
             self.render_call_args(&emc.args)
         };
-        if !args.is_empty() {
+        if let Some(first) = args.first_mut() {
+            if let Some(pattern) = self.text_pattern(&method, emc, first) {
+                *first = pattern;
+            }
             if let Some(ty) = self.infer_simple_expr_type(&emc.receiver) {
                 let owner = self.index.resolve_type_alias(&ty).to_owned();
                 self.forward_reborrows((owner, escape_ident(&method)), true, &emc.args, &mut args);
