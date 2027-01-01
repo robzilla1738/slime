@@ -121,6 +121,47 @@ class GenericReceivers(unittest.TestCase):
                     if exe == "Z03_SLIMEC":
                         self.assertIn(code, result.stdout)
 
+    def test_returning_branch_view_lifetime(self):
+        source = """
+            struct Editor { line: String, cursor: i32 }
+            impl Editor {
+                fn advance(mut self) { self.cursor += 1i32 }
+                fn visit(mut self, exit: bool) {
+                    let text = self.line.as_str()
+                    if exit { self.advance(); return }
+                    println(text)
+                }
+            }
+            pub fn main() {
+                let mut e = Editor { line: String.from("inside"), cursor: 0i32 }
+                e.visit(true)
+                e.visit(false)
+                println(e.cursor)
+            }
+        """
+        self.compare(source, "inside\n1\n")
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            path.write_text(source.replace("advance(); return", "advance(); println(text); return"))
+            result = subprocess.run([os.environ["Z03_SLIMEC"], "check", path], capture_output=True,
+                                    text=True, timeout=5)
+            self.assertGreater(result.returncode, 0)
+            self.assertIn("E0403", result.stdout)
+
+    def test_inherited_copy_bound(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            path.write_text("""
+                struct Slot<T> { value: T }
+                impl<T: Copy> Slot<T> { fn read(self) -> T { self.value } }
+                pub fn main() { let slot = Slot { value: String.from("owned") }; let x = slot.read() }
+            """)
+            for tool in ["SLIME", "Z03_SLIMEC"]:
+                result = subprocess.run([os.environ[tool], "check", path], capture_output=True,
+                                        text=True, timeout=5)
+                self.assertGreater(result.returncode, 0)
+                self.assertIn("E0318", result.stdout + result.stderr)
+
     def test_unbounded_nominal_substitution(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             path = Path(work) / "main.slime"
