@@ -1586,3 +1586,23 @@ Diff remains open pending those repairs and whole-package execution.
 Across 20 pinned packages the scan parsed 195 of 247 files, identified
 4,550 functions and 1,071 tests, and retained all eleven previously
 clean package checks.
+
+### Signed comprehension review
+
+The independent `-120i8..120i8` case exposed an overflow in capacity
+calculation before a single item could be generated. Probe `db86abf9`
+also failed on a 253-element span. Repair `e08014d3` splits a signed
+range at minus one and widens both nonnegative distances before
+summing in index width, keeping exact capacity and single evaluation.
+The new linked control passes in 1.72 s, including all-negative and
+reversed ranges. The reviewer's fixture passed VM and JIT on
+`20c630e8` in 17.79 and 31.61 ms respectively. Reader lint passed.
+`REVIEW` names the independent reviewer tree.
+
+```sh
+cargo test --locked --offline -p slime-port --test z02_linked_packages blood_signed_spans
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+cargo build --offline --locked -p slime-port
+"${CARGO_TARGET_DIR:-target}/debug/slime-port" file "$REVIEW/crates/slime-port/tests/review_ranges.blood" -o "$OUT/review.slime" --json
+for b in vm jit; do "$SLIME_BIN" test "$OUT/review.slime" --no-record --backend "$b"; done
+```
