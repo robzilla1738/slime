@@ -16,7 +16,8 @@ def exercise(cli, folder, arial, georgia):
         for text in ("Å\u0323", "ö\u0323", "é\u0323", "ǎ\u0323", "q\u0344", "x\u0341",
                      "Å", "K", "Ω", "PÅQ", "q\u0344j", "s\u0323\u0307"):
             compare(cli, folder, font, text)
-    for text in ("ǰ", "ά", "ẛ", "ǰǰ"):
+    for text in ("ǰ", "ά", "ẛ", "ǰǰ", "x\u0323", "x\u0327", "x\u0328",
+                 "x\u0301\u0301", "x\u0323\u0323", "x\u0301\u0323"):
         compare(cli, folder, font, text)
     # The original count is still charged even when an accent is
     # absorbed. Missing letters expanding to two glyphs also need room.
